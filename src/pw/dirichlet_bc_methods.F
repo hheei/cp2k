@@ -495,12 +495,9 @@ CONTAINS
          xub = xub + thickness*0.5_dp
       END SELECT
 
-      forb_xtnt1 = xlb < cell_xtnts(1, 1)
-      forb_xtnt2 = xub > cell_xtnts(2, 1)
-      forb_xtnt3 = ylb < cell_xtnts(1, 2)
-      forb_xtnt4 = yub > cell_xtnts(2, 2)
-      forb_xtnt5 = zlb < cell_xtnts(1, 3)
-      forb_xtnt6 = zub > cell_xtnts(2, 3)
+      CALL sanitize_xtnt_1d(cell_xtnts(1, 1), cell_xtnts(2, 1), xlb, xub, forb_xtnt1, forb_xtnt2)
+      CALL sanitize_xtnt_1d(cell_xtnts(1, 2), cell_xtnts(2, 2), ylb, yub, forb_xtnt3, forb_xtnt4)
+      CALL sanitize_xtnt_1d(cell_xtnts(1, 3), cell_xtnts(2, 3), zlb, zub, forb_xtnt5, forb_xtnt6)
       n_forb_xtnts = COUNT([forb_xtnt1, forb_xtnt2, forb_xtnt3, &
                             forb_xtnt4, forb_xtnt5, forb_xtnt6] .EQV. test_forb_xtnts)
       IF (n_forb_xtnts > 0) THEN
@@ -572,6 +569,7 @@ CONTAINS
       INTEGER                                            :: handle, i, n_forb_xtnts, unit_nr
       LOGICAL                                            :: forb_xtnt1, forb_xtnt2, forb_xtnt3, &
                                                             forb_xtnt4, forb_xtnt5, forb_xtnt6
+      REAL(dp)                                           :: xlb, xub, ylb, yub, zlb, zub
       TYPE(cp_logger_type), POINTER                      :: logger
 
       CALL timeset(routineN, handle)
@@ -583,12 +581,13 @@ CONTAINS
          unit_nr = -1
       END IF
 
-      forb_xtnt1 = x_xtnt(1) < cell_xtnts(1, 1)
-      forb_xtnt2 = x_xtnt(2) > cell_xtnts(2, 1)
-      forb_xtnt3 = y_xtnt(1) < cell_xtnts(1, 2)
-      forb_xtnt4 = y_xtnt(2) > cell_xtnts(2, 2)
-      forb_xtnt5 = z_xtnt(1) < cell_xtnts(1, 3)
-      forb_xtnt6 = z_xtnt(2) > cell_xtnts(2, 3)
+      xlb = x_xtnt(1); xub = x_xtnt(2)
+      ylb = y_xtnt(1); yub = y_xtnt(2)
+      zlb = z_xtnt(1); zub = z_xtnt(2)
+
+      CALL sanitize_xtnt_1d(cell_xtnts(1, 1), cell_xtnts(2, 1), xlb, xub, forb_xtnt1, forb_xtnt2)
+      CALL sanitize_xtnt_1d(cell_xtnts(1, 2), cell_xtnts(2, 2), ylb, yub, forb_xtnt3, forb_xtnt4)
+      CALL sanitize_xtnt_1d(cell_xtnts(1, 3), cell_xtnts(2, 3), zlb, zub, forb_xtnt5, forb_xtnt6)
       n_forb_xtnts = COUNT([forb_xtnt1, forb_xtnt2, forb_xtnt3, &
                             forb_xtnt4, forb_xtnt5, forb_xtnt6] .EQV. test_forb_xtnts)
       IF (n_forb_xtnts > 0) THEN
@@ -606,14 +605,14 @@ CONTAINS
       dirichlet_bc%smoothing_width = sigma
       dirichlet_bc%n_tiles = 1
 
-      dirichlet_bc%vertices(1:3, 1) = [x_xtnt(1), y_xtnt(1), z_xtnt(1)]
-      dirichlet_bc%vertices(1:3, 2) = [x_xtnt(2), y_xtnt(1), z_xtnt(1)]
-      dirichlet_bc%vertices(1:3, 3) = [x_xtnt(2), y_xtnt(2), z_xtnt(1)]
-      dirichlet_bc%vertices(1:3, 4) = [x_xtnt(1), y_xtnt(2), z_xtnt(1)]
-      dirichlet_bc%vertices(1:3, 5) = [x_xtnt(1), y_xtnt(2), z_xtnt(2)]
-      dirichlet_bc%vertices(1:3, 6) = [x_xtnt(1), y_xtnt(1), z_xtnt(2)]
-      dirichlet_bc%vertices(1:3, 7) = [x_xtnt(2), y_xtnt(1), z_xtnt(2)]
-      dirichlet_bc%vertices(1:3, 8) = [x_xtnt(2), y_xtnt(2), z_xtnt(2)]
+      dirichlet_bc%vertices(1:3, 1) = [xlb, ylb, zlb]
+      dirichlet_bc%vertices(1:3, 2) = [xub, ylb, zlb]
+      dirichlet_bc%vertices(1:3, 3) = [xub, yub, zlb]
+      dirichlet_bc%vertices(1:3, 4) = [xlb, yub, zlb]
+      dirichlet_bc%vertices(1:3, 5) = [xlb, yub, zub]
+      dirichlet_bc%vertices(1:3, 6) = [xlb, ylb, zub]
+      dirichlet_bc%vertices(1:3, 7) = [xub, ylb, zub]
+      dirichlet_bc%vertices(1:3, 8) = [xub, yub, zub]
 
       IF ((unit_nr > 0) .AND. verbose) THEN
          WRITE (unit_nr, '(T3,A,A)') "======== verbose ", REPEAT('=', 61)
@@ -808,9 +807,10 @@ CONTAINS
 
       INTEGER                                            :: handle, i, intern_apx_type, j, n_dbcs, &
                                                             unit_nr
-      LOGICAL                                            :: forb_xtnt1, forb_xtnt2, forb_xtnt3, &
-                                                            forb_xtnt4
-      REAL(dp)                                           :: cntrlaxis_lb, cntrlaxis_ub, h, Lx, Ly, &
+      LOGICAL                                            :: forb_axis1, forb_axis2, forb_xtnt1, &
+                                                            forb_xtnt2, forb_xtnt3, forb_xtnt4
+      REAL(dp)                                           :: c1_lb, c1_ub, c2_lb, c2_ub, &
+                                                            cntrlaxis_lb, cntrlaxis_ub, h, Lx, Ly, &
                                                             Lz, theta
       REAL(dp), DIMENSION(3)                             :: A, B, C, D, normal_vec, unit_normal
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -830,43 +830,50 @@ CONTAINS
       Ly = cell_xtnts(2, 2) - cell_xtnts(1, 2)
       Lz = cell_xtnts(2, 3) - cell_xtnts(1, 3)
 
+      cntrlaxis_lb = xtnt(1)
+      cntrlaxis_ub = xtnt(2)
+      c1_lb = base_center(1) - base_radius
+      c1_ub = base_center(1) + base_radius
+      c2_lb = base_center(2) - base_radius
+      c2_ub = base_center(2) + base_radius
+
       SELECT CASE (parallel_axis)
       CASE (x_axis)
-         IF (xtnt(1) < cell_xtnts(1, 1) .OR. xtnt(2) > cell_xtnts(2, 1)) THEN
+         CALL sanitize_xtnt_1d(cell_xtnts(1, 1), cell_xtnts(2, 1), cntrlaxis_lb, cntrlaxis_ub, &
+                               forb_axis1, forb_axis2)
+         IF (forb_axis1 .OR. forb_axis2) THEN
             CALL cp_abort(__LOCATION__, &
                           "The length of the cylindrical Dirichlet region is larger than the "// &
                           "x range of the simulation cell.")
          END IF
-         forb_xtnt1 = base_center(1) - base_radius < cell_xtnts(1, 2)
-         forb_xtnt2 = base_center(1) + base_radius > cell_xtnts(2, 2)
-         forb_xtnt3 = base_center(2) - base_radius < cell_xtnts(1, 3)
-         forb_xtnt4 = base_center(2) + base_radius > cell_xtnts(2, 3)
+         CALL sanitize_xtnt_1d(cell_xtnts(1, 2), cell_xtnts(2, 2), c1_lb, c1_ub, forb_xtnt1, forb_xtnt2)
+         CALL sanitize_xtnt_1d(cell_xtnts(1, 3), cell_xtnts(2, 3), c2_lb, c2_ub, forb_xtnt3, forb_xtnt4)
          IF (forb_xtnt1 .OR. forb_xtnt2 .OR. forb_xtnt3 .OR. forb_xtnt4) THEN
             CPABORT("The cylinder does not fit entirely inside the simulation cell.")
          END IF
       CASE (y_axis)
-         IF (xtnt(1) < cell_xtnts(1, 2) .OR. xtnt(2) > cell_xtnts(2, 2)) THEN
+         CALL sanitize_xtnt_1d(cell_xtnts(1, 2), cell_xtnts(2, 2), cntrlaxis_lb, cntrlaxis_ub, &
+                               forb_axis1, forb_axis2)
+         IF (forb_axis1 .OR. forb_axis2) THEN
             CALL cp_abort(__LOCATION__, &
                           "The length of the cylindrical Dirichlet region is larger than the "// &
                           "y range of the simulation cell.")
          END IF
-         forb_xtnt1 = base_center(1) - base_radius < cell_xtnts(1, 1)
-         forb_xtnt2 = base_center(1) + base_radius > cell_xtnts(2, 1)
-         forb_xtnt3 = base_center(2) - base_radius < cell_xtnts(1, 3)
-         forb_xtnt4 = base_center(2) + base_radius > cell_xtnts(2, 3)
+         CALL sanitize_xtnt_1d(cell_xtnts(1, 1), cell_xtnts(2, 1), c1_lb, c1_ub, forb_xtnt1, forb_xtnt2)
+         CALL sanitize_xtnt_1d(cell_xtnts(1, 3), cell_xtnts(2, 3), c2_lb, c2_ub, forb_xtnt3, forb_xtnt4)
          IF (forb_xtnt1 .OR. forb_xtnt2 .OR. forb_xtnt3 .OR. forb_xtnt4) THEN
             CPABORT("The cylinder does not fit entirely inside the simulation cell.")
          END IF
       CASE (z_axis)
-         IF (xtnt(1) < cell_xtnts(1, 3) .OR. xtnt(2) > cell_xtnts(2, 3)) THEN
+         CALL sanitize_xtnt_1d(cell_xtnts(1, 3), cell_xtnts(2, 3), cntrlaxis_lb, cntrlaxis_ub, &
+                               forb_axis1, forb_axis2)
+         IF (forb_axis1 .OR. forb_axis2) THEN
             CALL cp_abort(__LOCATION__, &
                           "The length of the cylindrical Dirichlet region is larger than the "// &
                           "z range of the simulation cell.")
          END IF
-         forb_xtnt1 = base_center(1) - base_radius < cell_xtnts(1, 1)
-         forb_xtnt2 = base_center(1) + base_radius > cell_xtnts(2, 1)
-         forb_xtnt3 = base_center(2) - base_radius < cell_xtnts(1, 2)
-         forb_xtnt4 = base_center(2) + base_radius > cell_xtnts(2, 2)
+         CALL sanitize_xtnt_1d(cell_xtnts(1, 1), cell_xtnts(2, 1), c1_lb, c1_ub, forb_xtnt1, forb_xtnt2)
+         CALL sanitize_xtnt_1d(cell_xtnts(1, 2), cell_xtnts(2, 2), c2_lb, c2_ub, forb_xtnt3, forb_xtnt4)
          IF (forb_xtnt1 .OR. forb_xtnt2 .OR. forb_xtnt3 .OR. forb_xtnt4) THEN
             CPABORT("The cylinder does not fit entirely inside the simulation cell.")
          END IF
@@ -876,9 +883,6 @@ CONTAINS
       IF (PRESENT(apx_type)) intern_apx_type = apx_type
 
       n_dbcs = SIZE(dbcs)
-
-      cntrlaxis_lb = xtnt(1)
-      cntrlaxis_ub = xtnt(2)
 
       theta = twopi/n_dbcs
 
@@ -1563,5 +1567,29 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE arbitrary_tile_pw_compute
+
+! **************************************************************************************************
+!> \brief Check 1D region extents against cell bounds with floating-point rounding tolerance
+!>        and clamp accepted values into [lb_cell, ub_cell].
+!> \param lb_cell    cell lower bound along the axis
+!> \param ub_cell    cell upper bound along the axis
+!> \param xtnt_lb    region lower bound (clamped if within tolerance)
+!> \param xtnt_ub    region upper bound (clamped if within tolerance)
+!> \param is_forb_lb .TRUE. if xtnt_lb lies below lb_cell - tol
+!> \param is_forb_ub .TRUE. if xtnt_ub lies above ub_cell + tol
+! **************************************************************************************************
+   PURE SUBROUTINE sanitize_xtnt_1d(lb_cell, ub_cell, xtnt_lb, xtnt_ub, is_forb_lb, is_forb_ub)
+      REAL(dp), INTENT(IN)                               :: lb_cell, ub_cell
+      REAL(dp), INTENT(INOUT)                            :: xtnt_lb, xtnt_ub
+      LOGICAL, INTENT(OUT)                               :: is_forb_lb, is_forb_ub
+
+      REAL(dp)                                           :: tol
+
+      tol = 100.0_dp*EPSILON(1.0_dp)*MAX(1.0_dp, ABS(lb_cell), ABS(ub_cell))
+      is_forb_lb = xtnt_lb < lb_cell - tol
+      is_forb_ub = xtnt_ub > ub_cell + tol
+      IF (.NOT. is_forb_lb) xtnt_lb = MAX(xtnt_lb, lb_cell)
+      IF (.NOT. is_forb_ub) xtnt_ub = MIN(xtnt_ub, ub_cell)
+   END SUBROUTINE sanitize_xtnt_1d
 
 END MODULE dirichlet_bc_methods
