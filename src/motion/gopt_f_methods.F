@@ -84,7 +84,7 @@ MODULE gopt_f_methods
    PUBLIC :: gopt_f_create_x0, &
              print_geo_opt_header, print_geo_opt_nc, &
              gopt_f_io_init, gopt_f_io, gopt_f_io_finalize, gopt_f_ii, &
-             apply_cell_change
+             apply_cell_change, check_converg
 
 CONTAINS
 

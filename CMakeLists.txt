@@ -26,7 +26,7 @@ project(
   cp2k
   DESCRIPTION "CP2K"
   HOMEPAGE_URL "https://www.cp2k.org"
-  VERSION "2026.2"
+  VERSION "2026.2.1"
   LANGUAGES Fortran C CXX)
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake/modules")
@@ -142,6 +142,7 @@ option(CP2K_USE_LIBXS
 option(CP2K_USE_SPGLIB "Enable Spglib support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_TREXIO "Enable TREXIO support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_VORI "Enable Libvori support" ${CP2K_USE_EVERYTHING})
+option(CP2K_USE_TRIC "Enable native TRIC geometry/cell optimizer support" OFF)
 option(CP2K_USE_CRAY_PM_ENERGY "Enable Cray PM energy framework" OFF)
 option(BUILD_SHARED_LIBS "Build CP2K shared library" ON)
 option(
@@ -1006,6 +1007,13 @@ include(CheckCompilerSupport)
 include(GNUInstallDirs)
 
 # subdirectories
+if(CP2K_USE_TRIC)
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugins/tric/CMakeLists.txt")
+    message(
+      FATAL_ERROR "CP2K_USE_TRIC=ON requires plugins/tric/CMakeLists.txt.")
+  endif()
+  add_subdirectory(plugins/tric)
+endif()
 add_subdirectory(src)
 
 get_target_property(CP2K_LIBS cp2k_link_libs INTERFACE_LINK_LIBRARIES)
@@ -1238,6 +1246,11 @@ if(CP2K_USE_GREENX)
           "    - Libraries: ${CP2K_GREENX_LINK_LIBRARIES}\n")
 endif()
 
+if(CP2K_USE_TRIC)
+  message("  - TRIC\n"
+          "    - Target: cp2k::tric (in-tree plugins/tric)\n")
+endif()
+
 message(
   "--------------------------------------------------------------------\n"
   "-                                                                  -\n"
@@ -1367,6 +1380,10 @@ endif()
 
 if(NOT CP2K_USE_GREENX)
   message("  - GreenX")
+endif()
+
+if(NOT CP2K_USE_TRIC)
+  message("  - TRIC")
 endif()
 
 message(

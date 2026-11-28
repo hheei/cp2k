@@ -61,6 +61,7 @@ QS/regtest-gpw-3
 DFTB/regtest-scc                                            spglib
 DFTB/regtest-scc-spglib                                     spglib
 Fist/regtest-opt
+QS/regtest-tric                                             tric
 QS/regtest-ec                                               libint libvori !ifx
 QS/regtest-as-1                                             libint !ifx
 QS/regtest-gpw-1                                            libint libvori !ifx

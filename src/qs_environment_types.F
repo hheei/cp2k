@@ -232,6 +232,7 @@ MODULE qs_environment_types
       LOGICAL :: energy_correction = .FALSE.
       LOGICAL :: harris_method = .FALSE.
       LOGICAL :: do_rixs = .FALSE.
+      LOGICAL :: defer_tric_cubes = .FALSE.
       REAL(KIND=dp)                                         :: sim_time = -1.0_dp
       REAL(KIND=dp) :: start_time = -1.0_dp, target_time = -1.0_dp
       REAL(KIND=dp), DIMENSION(:, :), POINTER               :: image_matrix => NULL()
@@ -526,7 +527,7 @@ CONTAINS
                          WannierCentres, atprop, ls_scf_env, do_transport, transport_env, v_hartree_rspace, &
                          s_mstruct_changed, rho_changed, potential_changed, forces_up_to_date, mscfg_env, almo_scf_env, &
                          gradient_history, variable_history, embed_pot, spin_embed_pot, polar_env, mos_last_converged, &
-                         eeq, rhs, do_rixs, tb_tblite)
+                         eeq, rhs, do_rixs, tb_tblite, defer_tric_cubes)
 
       TYPE(qs_environment_type), INTENT(IN)              :: qs_env
       TYPE(atomic_kind_type), DIMENSION(:), OPTIONAL, &
@@ -667,6 +668,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:), OPTIONAL, POINTER     :: eeq, rhs
       LOGICAL, OPTIONAL                                  :: do_rixs
       TYPE(tblite_type), OPTIONAL, POINTER               :: tb_tblite
+      LOGICAL, INTENT(OUT), OPTIONAL                     :: defer_tric_cubes
 
       TYPE(rho0_mpole_type), POINTER                     :: rho0_m
 
@@ -879,6 +881,7 @@ CONTAINS
                       nelectron_spin=nelectron_spin)
 
       IF (PRESENT(tb_tblite)) tb_tblite => qs_env%tb_tblite
+      IF (PRESENT(defer_tric_cubes)) defer_tric_cubes = qs_env%defer_tric_cubes
 
    END SUBROUTINE get_qs_env
 
@@ -1102,7 +1105,8 @@ CONTAINS
                          do_transport, transport_env, lri_env, lri_density, exstate_env, ec_env, dispersion_env, &
                          harris_env, gcp_env, mp2_env, bs_env, kg_env, force, &
                          kpoints, WannierCentres, almo_scf_env, gradient_history, variable_history, embed_pot, &
-                         spin_embed_pot, polar_env, mos_last_converged, eeq, rhs, do_rixs, tb_tblite)
+                         spin_embed_pot, polar_env, mos_last_converged, eeq, rhs, do_rixs, tb_tblite, &
+                         defer_tric_cubes)
 
       TYPE(qs_environment_type), INTENT(INOUT)           :: qs_env
       TYPE(cell_type), OPTIONAL, POINTER                 :: super_cell
@@ -1183,6 +1187,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:), OPTIONAL, POINTER     :: eeq, rhs
       LOGICAL, OPTIONAL                                  :: do_rixs
       TYPE(tblite_type), OPTIONAL, POINTER               :: tb_tblite
+      LOGICAL, INTENT(IN), OPTIONAL                      :: defer_tric_cubes
 
       TYPE(qs_subsys_type), POINTER                      :: subsys
 
@@ -1423,6 +1428,7 @@ CONTAINS
       END IF
 
       IF (PRESENT(tb_tblite)) qs_env%tb_tblite => tb_tblite
+      IF (PRESENT(defer_tric_cubes)) qs_env%defer_tric_cubes = defer_tric_cubes
 
    END SUBROUTINE set_qs_env
 

@@ -1,0 +1,90 @@
+# Reference-source notices
+
+The C numerical implementation ports behavior from the local `tric-plugin`
+reference fce401c53a17b0155e01f67ed7e644e3cd387a5f and geomeTRIC 1.1.1:
+translation/rotation coordinates, quaternion derivatives, primitive coordinates,
+initial Hessians, and trust-region updates. It also uses covalent-radius data
+from ASE and geomeTRIC. No Python runtime is linked into libtric.
+
+The geomeTRIC source files carry the BSD-3-Clause notice reproduced below.
+The installed 1.1.1 distribution additionally supplies a non-AI license with a
+fourth condition. Both original notices are retained here. This local build
+has not resolved that source/distribution license discrepancy for redistribution
+with GPL CP2K; resolve it with the relevant copyright holders before publishing
+or distributing a combined binary.
+
+## Notice in geomeTRIC source files
+
+```text
+Copyright 2016-2024 Regents of the University of California and the Authors
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+may be used to endorse or promote products derived from this software
+without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```
+
+## License supplied with the installed geomeTRIC distribution
+
+```text
+            BSD 3-clause (aka BSD 2.0) Non-AI License
+
+Copyright 2016-2024 Regents of the University of California and the Authors
+
+Authors: Lee-Ping Wang, Chenchen Song, Heejune Park
+
+Contributors: Yudong Qiu, Daniel G. A. Smith, Tamas Stenczel,
+Sebastian Lee, Chaya Stern, Qiming Sun, Alberto Gobbi, Josh Horton, Akhil Shajan
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+may be used to endorse or promote products derived from this software
+without specific prior written permission.
+
+4. The source code and the binary form, and any modifications made to them may
+not be included in training datasets for improving machine learning algorithms,
+including but not limited to artificial intelligence, natural language processing,
+or data mining. This condition applies to any derivatives, modifications, or updates
+based on the Software code. Any usage of the source code or the binary form in an
+AI-training dataset is considered a breach of this License.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```

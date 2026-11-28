@@ -545,7 +545,24 @@ MODULE input_constants
 
    INTEGER, PARAMETER, PUBLIC               :: default_lbfgs_method_id = 1, &
                                                default_bfgs_method_id = 2, &
-                                               default_cg_method_id = 3
+                                               default_cg_method_id = 3, &
+                                               default_tric_method_id = 4
+
+   INTEGER, PARAMETER, PUBLIC               :: tric_hessian_default = 0, &
+                                               tric_hessian_lbfgs = 1, &
+                                               tric_hessian_dense = 2
+
+   INTEGER, PARAMETER, PUBLIC               :: tric_coord_auto = 0, &
+                                               tric_coord_block = 1, &
+                                               tric_coord_global = 2
+
+   INTEGER, PARAMETER, PUBLIC               :: tric_cell_auto = 0, &
+                                               tric_cell_fixed = 1, &
+                                               tric_cell_full = 2, &
+                                               tric_cell_z_only = 3, &
+                                               tric_cell_orthorhombic = 4, &
+                                               tric_cell_in_plane_iso = 5, &
+                                               tric_cell_custom = 6
 
    INTEGER, PARAMETER, PUBLIC               :: default_minimization_method_id = 1, &
                                                default_ts_method_id = 2, &

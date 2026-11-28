@@ -1,0 +1,3 @@
+# Both encodings of the same two water clusters must follow the same trajectory.
+"cluster_list.inp" = [{matcher="M011", tol=3e-8, ref=-34.29676110}]
+"cluster_ids.inp"  = [{matcher="M011", tol=3e-8, ref=-34.29676110}]

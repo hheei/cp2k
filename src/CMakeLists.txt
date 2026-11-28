@@ -714,6 +714,7 @@ list(
   qs_scf_methods.F
   qs_scf_output.F
   qs_scf_post_gpw.F
+  qs_tric_state.F
   qs_scf_post_scf.F
   qs_scf_post_se.F
   qs_scf_post_tb.F
@@ -1178,6 +1179,8 @@ list(
   motion/pint_gle.F
   motion/pint_io.F
   motion/pint_methods.F
+  motion/tric_interface.F
+  motion/tric_optimizer.F
   motion/pint_normalmode.F
   motion/pint_piglet.F
   motion/pint_pile.F
@@ -1536,6 +1539,7 @@ set(CP2K_PROGS_F
     metadyn_tools/graph.F
     motion/dumpdcd.F
     motion/xyz2dcd.F
+    motion/tric_unittest.F
     nequip_unittest.F
     gx_ac_unittest.F)
 
@@ -1827,6 +1831,9 @@ if(CP2K_DATA_DIR STREQUAL "default")
 endif()
 
 target_link_libraries(cp2k PUBLIC cp2k_link_libs)
+if(CP2K_USE_TRIC)
+  target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::tric>)
+endif()
 target_compile_definitions(
   cp2k
   PUBLIC
@@ -1836,6 +1843,7 @@ target_compile_definitions(
     __DATA_DIR=\"${CP2K_DATA_DIR}\"
     __COMPILE_ARCH=\"${CMAKE_SYSTEM_PROCESSOR}\"
     $<$<BOOL:${CP2K_USE_PLUMED}>:__PLUMED2>
+    $<$<BOOL:${CP2K_USE_TRIC}>:__TRIC>
     $<$<BOOL:${CP2K_USE_MAXWELL}>:__LIBMAXWELL>
     $<$<BOOL:${CP2K_USE_VORI}>:__LIBVORI>
     $<$<BOOL:${CP2K_USE_SPGLIB}>:__SPGLIB>
@@ -1937,7 +1945,8 @@ list(
   "nequip_unittest"
   "dbt_unittest"
   "dbt_tas_unittest"
-  "gx_ac_unittest")
+  "gx_ac_unittest"
+  "tric_unittest")
 
 add_executable(cp2k-bin start/cp2k.F)
 # for linking
@@ -1956,6 +1965,7 @@ add_executable(nequip_unittest nequip_unittest.F)
 add_executable(dbt_unittest dbt/dbt_unittest.F)
 add_executable(dbt_tas_unittest dbt/tas/dbt_tas_unittest.F)
 add_executable(gx_ac_unittest gx_ac_unittest.F)
+add_executable(tric_unittest motion/tric_unittest.F)
 
 set_target_properties(
   cp2k-bin

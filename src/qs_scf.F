@@ -131,7 +131,8 @@ MODULE qs_scf
                                               qs_ks_did_change,&
                                               qs_ks_env_type
    USE qs_mo_io,                        ONLY: write_mo_set_to_restart
-   USE qs_mo_methods,                   ONLY: make_basis_simple,&
+   USE qs_mo_methods,                   ONLY: calculate_subspace_eigenvalues,&
+                                              make_basis_simple,&
                                               make_basis_sm
    USE qs_mo_occupation,                ONLY: set_mo_occupation
    USE qs_mo_types,                     ONLY: deallocate_mo_set,&
@@ -497,6 +498,7 @@ CONTAINS
 
          CALL qs_scf_set_loop_flags(scf_env, diis_step, &
                                     energy_only, just_energy, exit_inner_loop)
+         exit_outer_loop = .FALSE.
 
          ! decide whether to switch off dipole correction for convergence purposes
          dft_control%surf_dip_correct_switch = dft_control%correct_surf_dip
@@ -620,10 +622,34 @@ CONTAINS
             END IF
 
             IF (do_kpoints) THEN
-               CALL write_kpoints_restart(rho_ao_kp, kpoints, scf_env, dft_section, particle_set, qs_kind_set)
+               IF (.NOT. qs_env%defer_tric_cubes) THEN
+                  CALL write_kpoints_restart(rho_ao_kp, kpoints, scf_env, dft_section, particle_set, qs_kind_set)
+               END IF
             ELSE
                ! Write wavefunction restart file
-               IF (scf_env%method == ot_method_nr) THEN
+               IF (qs_env%defer_tric_cubes) THEN
+                  IF (exit_inner_loop .AND. exit_outer_loop .AND. scf_env%method == ot_method_nr) THEN
+                     ! With OT: prepare MO subspace eigenvalues while matrix_ks is valid;
+                     ! actual WFN write is deferred until TRIC accepts the step.
+                     CALL get_ks_env(ks_env=ks_env, matrix_ks=matrix_ks)
+                     IF (ASSOCIATED(matrix_ks)) THEN
+                        IF (mos(1)%use_mo_coeff_b) THEN
+                           DO ispin = 1, SIZE(mos)
+                              CPASSERT(ASSOCIATED(mos(ispin)%mo_coeff_b))
+                              CALL copy_dbcsr_to_fm(mos(ispin)%mo_coeff_b, mos(ispin)%mo_coeff)
+                           END DO
+                        END IF
+                        DO ispin = 1, SIZE(mos)
+                           IF (mos(ispin)%nmo > 0) THEN
+                              CALL calculate_subspace_eigenvalues(orbitals=mos(ispin)%mo_coeff, &
+                                                                  ks_matrix=matrix_ks(ispin)%matrix, &
+                                                                  evals_arg=mos(ispin)%eigenvalues, &
+                                                                  do_rotation=.FALSE.)
+                           END IF
+                        END DO
+                     END IF
+                  END IF
+               ELSE IF (scf_env%method == ot_method_nr) THEN
                   ! With OT: provide the Kohn-Sham matrix for the calculation of the MO eigenvalues
                   CALL get_ks_env(ks_env=ks_env, matrix_ks=matrix_ks)
                   CALL write_mo_set_to_restart(mos, particle_set, dft_section=dft_section, qs_kind_set=qs_kind_set, &

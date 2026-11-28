@@ -17,6 +17,7 @@ MODULE gopt_param_types
                                               default_cell_method_id,&
                                               default_cg_method_id,&
                                               default_lbfgs_method_id,&
+                                              default_tric_method_id,&
                                               default_ts_method_id,&
                                               none_ts_method_id
    USE input_section_types,             ONLY: section_vals_type,&
@@ -113,6 +114,8 @@ CONTAINS
          END IF
       CASE (default_bfgs_method_id)
          ! Do nothing
+      CASE (default_tric_method_id)
+         ! Read directly by tric_optimizer from geo_section%TRIC
       CASE (default_cg_method_id)
          CALL section_vals_val_get(gopt_section, "CG%FLETCHER_REEVES", l_val=gopt_param%Fletcher_Reeves)
          CALL section_vals_val_get(gopt_section, "CG%MAX_STEEP_STEPS", i_val=gopt_param%max_steep_steps)

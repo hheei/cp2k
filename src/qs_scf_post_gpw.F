@@ -223,7 +223,9 @@ MODULE qs_scf_post_gpw
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_scf_post_gpw'
    PUBLIC :: make_lumo_gpw, &
              scf_post_calculation_gpw, &
+             qs_scf_post_e_density_cube, &
              qs_scf_post_moments, &
+             qs_scf_post_v_hartree_cube, &
              write_mo_dependent_results, &
              write_mo_free_results
 
@@ -2475,60 +2477,44 @@ CONTAINS
       CHARACTER(len=*), PARAMETER :: routineN = 'write_mo_free_results'
       CHARACTER(len=1), DIMENSION(3), PARAMETER          :: cdir = ["x", "y", "z"]
 
-      CHARACTER(LEN=2)                                   :: element_symbol
-      CHARACTER(LEN=default_path_length)                 :: filename, mpi_filename, my_pos_cube, &
-                                                            my_pos_voro
-      CHARACTER(LEN=default_string_length)               :: name, print_density
-      INTEGER :: after, handle, i, iat, iatom, id, ikind, img, iso, ispin, iw, l, n_rep_hf, nat, &
-         natom, nd(3), ngto, niso, nkind, np, nr, output_unit, print_level, should_print_bqb, &
-         should_print_voro, unit_nr, unit_nr_voro
+      CHARACTER(LEN=default_path_length)                 :: filename, my_pos_cube, my_pos_voro
+      INTEGER :: after, handle, i, iat, iatom, id, ikind, img, ispin, iw, n_rep_hf, nat, natom, &
+         nd(3), nkind, output_unit, print_level, should_print_bqb, should_print_voro, unit_nr, &
+         unit_nr_voro
       LOGICAL :: append_cube, append_voro, do_hfx, do_kpoints, mpi_io, omit_headers, print_it, &
-         rho_r_valid, voro_print_txt, write_ks, write_xc, xrd_interface
-      REAL(KIND=dp)                                      :: norm_factor, q_max, rho_hard, rho_soft, &
-                                                            rho_total, rho_total_rspace, udvol, &
-                                                            volume, zeff
+         rho_r_valid, voro_print_txt, write_ks, write_xc
+      REAL(KIND=dp)                                      :: udvol, zeff
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: zcharge
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: bfun
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: aedens, ccdens, ppdens
-      REAL(KIND=dp), DIMENSION(3)                        :: dr
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: my_Q0
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
-      TYPE(atomic_kind_type), POINTER                    :: atomic_kind
       TYPE(cell_type), POINTER                           :: cell
       TYPE(cp_logger_type), POINTER                      :: logger
-      TYPE(cp_section_key)                               :: e_density_section
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_hr
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: ks_rmpv, matrix_vxc, rho_ao
       TYPE(dft_control_type), POINTER                    :: dft_control
-      TYPE(grid_atom_type), POINTER                      :: grid_atom
       TYPE(iao_env_type)                                 :: iao_env
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(particle_list_type), POINTER                  :: particles
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
-      TYPE(pw_c1d_gs_type)                               :: aux_g, rho_elec_gspace
+      TYPE(pw_c1d_gs_type)                               :: aux_g
       TYPE(pw_c1d_gs_type), POINTER                      :: rho0_s_gs, rho_core, rhoz_cneo_s_gs
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_pool_p_type), DIMENSION(:), POINTER        :: pw_pools
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
-      TYPE(pw_r3d_rs_type)                               :: aux_r, rho_elec_rspace, wf_r
+      TYPE(pw_r3d_rs_type)                               :: aux_r, wf_r
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r
       TYPE(pw_r3d_rs_type), POINTER                      :: mb_rho, v_hartree_rspace, vee
       TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
-      TYPE(qs_kind_type), POINTER                        :: qs_kind
       TYPE(qs_rho_type), POINTER                         :: rho
       TYPE(qs_subsys_type), POINTER                      :: subsys
-      TYPE(rho0_mpole_type), POINTER                     :: rho0_mpole
-      TYPE(rho_atom_type), DIMENSION(:), POINTER         :: rho_atom_set
-      TYPE(rho_atom_type), POINTER                       :: rho_atom
       TYPE(section_vals_type), POINTER                   :: dft_section, hfx_section, input, &
                                                             print_key, print_key_bqb, &
-                                                            print_key_voro, xc_section
+                                                            print_key_voro
 
       CALL timeset(routineN, handle)
-      NULLIFY (cell, dft_control, pw_env, auxbas_pw_pool, pw_pools, hfx_section, &
-               atomic_kind_set, qs_kind_set, particle_set, rho, ks_rmpv, rho_ao, rho_r, &
-               dft_section, xc_section, input, particles, subsys, matrix_vxc, v_hartree_rspace, &
-               vee)
+      NULLIFY (cell, dft_control, pw_env, auxbas_pw_pool, pw_pools, &
+               hfx_section, atomic_kind_set, qs_kind_set, particle_set, rho, &
+               ks_rmpv, rho_ao, rho_r, dft_section, input, particles, subsys, &
+               matrix_vxc, v_hartree_rspace, vee)
 
       logger => cp_get_default_logger()
       output_unit = cp_logger_get_default_io_unit(logger)
@@ -2617,497 +2603,9 @@ CONTAINS
          CALL auxbas_pw_pool%give_back_pw(wf_r)
       END IF
 
-      e_density_section = cube_or_openpmd(input, str_e_density_cubes, str_e_density_openpmd, logger)
-
-      ! Write cube file with electron density
-      IF (e_density_section%do_output) THEN
-         CALL section_vals_val_get(dft_section, &
-                                   keyword_name=e_density_section%concat_to_relative("%DENSITY_INCLUDE"), &
-                                   c_val=print_density)
-         print_density = TRIM(print_density)
-         ! For openPMD, refer to access modes instead of APPEND key
-         IF (e_density_section%grid_output == grid_output_cubes) THEN
-            append_cube = section_get_lval(input, e_density_section%concat_to_absolute("%APPEND"))
-         END IF
-         my_pos_cube = "REWIND"
-         IF (append_cube) THEN
-            my_pos_cube = "APPEND"
-         END IF
-         ! Write the info on core densities for the interface between cp2k and the XRD code
-         ! together with the valence density they are used to compute the form factor (Fourier transform)
-         IF (e_density_section%grid_output == grid_output_cubes) THEN
-            xrd_interface = section_get_lval(input, e_density_section%concat_to_absolute("%XRD_INTERFACE"))
-         ELSE
-            ! Unimplemented for openPMD, since this does not use the regular routines
-            xrd_interface = .FALSE.
-         END IF
-
-         IF (xrd_interface) THEN
-            !cube file only contains soft density (GAPW)
-            IF (dft_control%qs_control%gapw) print_density = "SOFT_DENSITY"
-
-            filename = "ELECTRON_DENSITY"
-            unit_nr = cp_print_key_unit_nr(logger, input, e_density_section%absolute_section_key, &
-                                           extension=".xrd", middle_name=TRIM(filename), &
-                                           file_position=my_pos_cube, log_filename=.FALSE.)
-            ngto = section_get_ival(input, e_density_section%concat_to_absolute("%NGAUSS"))
-            IF (output_unit > 0) THEN
-               INQUIRE (UNIT=unit_nr, NAME=filename)
-               WRITE (UNIT=output_unit, FMT="(/,T2,A,/,/,T2,A)") &
-                  "The electron density (atomic part) is written to the file:", &
-                  TRIM(filename)
-            END IF
-
-            xc_section => section_vals_get_subs_vals(input, "DFT%XC")
-            nkind = SIZE(atomic_kind_set)
-            IF (unit_nr > 0) THEN
-               WRITE (unit_nr, *) "Atomic (core) densities"
-               WRITE (unit_nr, *) "Unit cell"
-               WRITE (unit_nr, FMT="(3F20.12)") cell%hmat(1, 1), cell%hmat(1, 2), cell%hmat(1, 3)
-               WRITE (unit_nr, FMT="(3F20.12)") cell%hmat(2, 1), cell%hmat(2, 2), cell%hmat(2, 3)
-               WRITE (unit_nr, FMT="(3F20.12)") cell%hmat(3, 1), cell%hmat(3, 2), cell%hmat(3, 3)
-               WRITE (unit_nr, *) "Atomic types"
-               WRITE (unit_nr, *) nkind
-            END IF
-            ! calculate atomic density and core density
-            ALLOCATE (ppdens(ngto, 2, nkind), aedens(ngto, 2, nkind), ccdens(ngto, 2, nkind))
-            DO ikind = 1, nkind
-               atomic_kind => atomic_kind_set(ikind)
-               qs_kind => qs_kind_set(ikind)
-               CALL get_atomic_kind(atomic_kind, name=name, element_symbol=element_symbol)
-               CALL calculate_atomic_density(ppdens(:, :, ikind), atomic_kind, qs_kind, ngto, &
-                                             iunit=output_unit, confine=.TRUE.)
-               CALL calculate_atomic_density(aedens(:, :, ikind), atomic_kind, qs_kind, ngto, &
-                                             iunit=output_unit, allelectron=.TRUE., confine=.TRUE.)
-               ccdens(:, 1, ikind) = aedens(:, 1, ikind)
-               ccdens(:, 2, ikind) = 0._dp
-               CALL project_function_a(ccdens(1:ngto, 2, ikind), ccdens(1:ngto, 1, ikind), &
-                                       ppdens(1:ngto, 2, ikind), ppdens(1:ngto, 1, ikind), 0)
-               ccdens(:, 2, ikind) = aedens(:, 2, ikind) - ccdens(:, 2, ikind)
-               IF (unit_nr > 0) THEN
-                  WRITE (unit_nr, FMT="(I6,A10,A20)") ikind, TRIM(element_symbol), TRIM(name)
-                  WRITE (unit_nr, FMT="(I6)") ngto
-                  WRITE (unit_nr, *) "   Total density"
-                  WRITE (unit_nr, FMT="(2G24.12)") (aedens(i, 1, ikind), aedens(i, 2, ikind), i=1, ngto)
-                  WRITE (unit_nr, *) "    Core density"
-                  WRITE (unit_nr, FMT="(2G24.12)") (ccdens(i, 1, ikind), ccdens(i, 2, ikind), i=1, ngto)
-               END IF
-               NULLIFY (atomic_kind)
-            END DO
-
-            IF (dft_control%qs_control%gapw) THEN
-               CALL get_qs_env(qs_env=qs_env, rho_atom_set=rho_atom_set)
-
-               IF (unit_nr > 0) THEN
-                  WRITE (unit_nr, *) "Coordinates and GAPW density"
-               END IF
-               np = particles%n_els
-               DO iat = 1, np
-                  CALL get_atomic_kind(particles%els(iat)%atomic_kind, kind_number=ikind)
-                  CALL get_qs_kind(qs_kind_set(ikind), grid_atom=grid_atom)
-                  rho_atom => rho_atom_set(iat)
-                  IF (ASSOCIATED(rho_atom%rho_rad_h(1)%r_coef)) THEN
-                     nr = SIZE(rho_atom%rho_rad_h(1)%r_coef, 1)
-                     niso = SIZE(rho_atom%rho_rad_h(1)%r_coef, 2)
-                  ELSE
-                     nr = 0
-                     niso = 0
-                  END IF
-                  CALL para_env%sum(nr)
-                  CALL para_env%sum(niso)
-
-                  ALLOCATE (bfun(nr, niso))
-                  bfun = 0._dp
-                  DO ispin = 1, dft_control%nspins
-                     IF (ASSOCIATED(rho_atom%rho_rad_h(1)%r_coef)) THEN
-                        bfun(:, :) = bfun + rho_atom%rho_rad_h(ispin)%r_coef - rho_atom%rho_rad_s(ispin)%r_coef
-                     END IF
-                  END DO
-                  CALL para_env%sum(bfun)
-                  ccdens(:, 1, ikind) = ppdens(:, 1, ikind)
-                  ccdens(:, 2, ikind) = 0._dp
-                  IF (unit_nr > 0) THEN
-                     WRITE (unit_nr, '(I10,I5,3f12.6)') iat, ikind, particles%els(iat)%r
-                  END IF
-                  DO iso = 1, niso
-                     l = indso(1, iso)
-                     CALL project_function_b(ccdens(:, 2, ikind), ccdens(:, 1, ikind), bfun(:, iso), grid_atom, l)
-                     IF (unit_nr > 0) THEN
-                        WRITE (unit_nr, FMT="(3I6)") iso, l, ngto
-                        WRITE (unit_nr, FMT="(2G24.12)") (ccdens(i, 1, ikind), ccdens(i, 2, ikind), i=1, ngto)
-                     END IF
-                  END DO
-                  DEALLOCATE (bfun)
-               END DO
-            ELSE
-               IF (unit_nr > 0) THEN
-                  WRITE (unit_nr, *) "Coordinates"
-                  np = particles%n_els
-                  DO iat = 1, np
-                     CALL get_atomic_kind(particles%els(iat)%atomic_kind, kind_number=ikind)
-                     WRITE (unit_nr, '(I10,I5,3f12.6)') iat, ikind, particles%els(iat)%r
-                  END DO
-               END IF
-            END IF
-
-            DEALLOCATE (ppdens, aedens, ccdens)
-
-            CALL cp_print_key_finished_output(unit_nr, logger, input, &
-                                              e_density_section%absolute_section_key)
-
-         END IF
-         IF (dft_control%qs_control%gapw .AND. print_density == "TOTAL_DENSITY") THEN
-            ! total density in g-space not implemented for k-points
-            CPASSERT(.NOT. do_kpoints)
-            ! Print total electronic density
-            CALL get_qs_env(qs_env=qs_env, &
-                            pw_env=pw_env)
-            CALL pw_env_get(pw_env=pw_env, &
-                            auxbas_pw_pool=auxbas_pw_pool, &
-                            pw_pools=pw_pools)
-            CALL auxbas_pw_pool%create_pw(pw=rho_elec_rspace)
-            CALL pw_zero(rho_elec_rspace)
-            CALL auxbas_pw_pool%create_pw(pw=rho_elec_gspace)
-            CALL pw_zero(rho_elec_gspace)
-            CALL get_pw_grid_info(pw_grid=rho_elec_gspace%pw_grid, &
-                                  dr=dr, &
-                                  vol=volume)
-            q_max = SQRT(SUM((pi/dr(:))**2))
-            CALL calculate_rhotot_elec_gspace(qs_env=qs_env, &
-                                              auxbas_pw_pool=auxbas_pw_pool, &
-                                              rhotot_elec_gspace=rho_elec_gspace, &
-                                              q_max=q_max, &
-                                              rho_hard=rho_hard, &
-                                              rho_soft=rho_soft)
-            rho_total = rho_hard + rho_soft
-            CALL get_pw_grid_info(pw_grid=rho_elec_gspace%pw_grid, &
-                                  vol=volume)
-            ! rhotot pw coefficients are by default scaled by grid volume
-            ! need to undo this to get proper charge from printed cube
-            CALL pw_scale(rho_elec_gspace, 1.0_dp/volume)
-
-            CALL pw_transfer(rho_elec_gspace, rho_elec_rspace)
-            rho_total_rspace = pw_integrate_function(rho_elec_rspace, isign=-1)
-            filename = "TOTAL_ELECTRON_DENSITY"
-            mpi_io = .TRUE.
-            unit_nr = e_density_section%print_key_unit_nr( &
-                      logger, &
-                      input, &
-                      e_density_section%absolute_section_key, &
-                      extension=".cube", &
-                      middle_name=TRIM(filename), &
-                      file_position=my_pos_cube, &
-                      log_filename=.FALSE., &
-                      mpi_io=mpi_io, &
-                      fout=mpi_filename, &
-                      openpmd_basename="dft-total-electron-density", &
-                      openpmd_unit_dimension=openpmd_unit_dimension_density, &
-                      openpmd_unit_si=openpmd_unit_si_density, &
-                      sim_time=qs_env%sim_time)
-            IF (output_unit > 0) THEN
-               IF (.NOT. mpi_io) THEN
-                  INQUIRE (UNIT=unit_nr, NAME=filename)
-               ELSE
-                  filename = mpi_filename
-               END IF
-               CALL print_density_output_message(output_unit, "The total electron density", &
-                                                 e_density_section, filename)
-               WRITE (UNIT=output_unit, FMT="(/,(T2,A,F20.10))") &
-                  "q(max) [1/Angstrom]              :", q_max/angstrom, &
-                  "Soft electronic charge (G-space) :", rho_soft, &
-                  "Hard electronic charge (G-space) :", rho_hard, &
-                  "Total electronic charge (G-space):", rho_total, &
-                  "Total electronic charge (R-space):", rho_total_rspace
-            END IF
-            CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "TOTAL ELECTRON DENSITY", &
-                                            particles=particles, zeff=zcharge, &
-                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
-            CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
-                                                             e_density_section%absolute_section_key, mpi_io=mpi_io)
-            ! Print total spin density for spin-polarized systems
-            IF (dft_control%nspins > 1) THEN
-               CALL pw_zero(rho_elec_gspace)
-               CALL pw_zero(rho_elec_rspace)
-               CALL calculate_rhotot_elec_gspace(qs_env=qs_env, &
-                                                 auxbas_pw_pool=auxbas_pw_pool, &
-                                                 rhotot_elec_gspace=rho_elec_gspace, &
-                                                 q_max=q_max, &
-                                                 rho_hard=rho_hard, &
-                                                 rho_soft=rho_soft, &
-                                                 fsign=-1.0_dp)
-               rho_total = rho_hard + rho_soft
-
-               ! rhotot pw coefficients are by default scaled by grid volume
-               ! need to undo this to get proper charge from printed cube
-               CALL pw_scale(rho_elec_gspace, 1.0_dp/volume)
-
-               CALL pw_transfer(rho_elec_gspace, rho_elec_rspace)
-               rho_total_rspace = pw_integrate_function(rho_elec_rspace, isign=-1)
-               filename = "TOTAL_SPIN_DENSITY"
-               mpi_io = .TRUE.
-               unit_nr = e_density_section%print_key_unit_nr( &
-                         logger, &
-                         input, &
-                         e_density_section%absolute_section_key, &
-                         extension=".cube", &
-                         middle_name=TRIM(filename), &
-                         file_position=my_pos_cube, &
-                         log_filename=.FALSE., &
-                         mpi_io=mpi_io, &
-                         fout=mpi_filename, &
-                         openpmd_basename="dft-total-spin-density", &
-                         openpmd_unit_dimension=openpmd_unit_dimension_density, &
-                         openpmd_unit_si=openpmd_unit_si_density, &
-                         sim_time=qs_env%sim_time)
-               IF (output_unit > 0) THEN
-                  IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
-                     INQUIRE (UNIT=unit_nr, NAME=filename)
-                  ELSE
-                     filename = mpi_filename
-                  END IF
-                  CALL print_density_output_message(output_unit, "The total spin density", &
-                                                    e_density_section, filename)
-                  WRITE (UNIT=output_unit, FMT="(/,(T2,A,F20.10))") &
-                     "q(max) [1/Angstrom]                    :", q_max/angstrom, &
-                     "Soft part of the spin density (G-space):", rho_soft, &
-                     "Hard part of the spin density (G-space):", rho_hard, &
-                     "Total spin density (G-space)           :", rho_total, &
-                     "Total spin density (R-space)           :", rho_total_rspace
-               END IF
-               CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "TOTAL SPIN DENSITY", &
-                                               particles=particles, zeff=zcharge, &
-                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
-               CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
-                                                                e_density_section%absolute_section_key, mpi_io=mpi_io)
-            END IF
-            CALL auxbas_pw_pool%give_back_pw(rho_elec_gspace)
-            CALL auxbas_pw_pool%give_back_pw(rho_elec_rspace)
-
-         ELSE IF (print_density == "SOFT_DENSITY" .OR. .NOT. dft_control%qs_control%gapw) THEN
-            IF (dft_control%nspins > 1) THEN
-               CALL get_qs_env(qs_env=qs_env, &
-                               pw_env=pw_env)
-               CALL pw_env_get(pw_env=pw_env, &
-                               auxbas_pw_pool=auxbas_pw_pool, &
-                               pw_pools=pw_pools)
-               CALL auxbas_pw_pool%create_pw(pw=rho_elec_rspace)
-               CALL pw_copy(rho_r(1), rho_elec_rspace)
-               CALL pw_axpy(rho_r(2), rho_elec_rspace)
-               filename = "ELECTRON_DENSITY"
-               mpi_io = .TRUE.
-               unit_nr = e_density_section%print_key_unit_nr( &
-                         logger, &
-                         input, &
-                         e_density_section%absolute_section_key, &
-                         extension=".cube", &
-                         middle_name=TRIM(filename), &
-                         file_position=my_pos_cube, &
-                         log_filename=.FALSE., &
-                         mpi_io=mpi_io, &
-                         fout=mpi_filename, &
-                         openpmd_basename="dft-electron-density", &
-                         openpmd_unit_dimension=openpmd_unit_dimension_density, &
-                         openpmd_unit_si=openpmd_unit_si_density, &
-                         sim_time=qs_env%sim_time)
-               IF (output_unit > 0) THEN
-                  IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
-                     INQUIRE (UNIT=unit_nr, NAME=filename)
-                  ELSE
-                     filename = mpi_filename
-                  END IF
-                  CALL print_density_output_message(output_unit, "The sum of alpha and beta density", &
-                                                    e_density_section, filename)
-               END IF
-               CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "SUM OF ALPHA AND BETA DENSITY", &
-        particles=particles, zeff=zcharge, stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), &
-                                               mpi_io=mpi_io)
-               CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
-                                                                e_density_section%absolute_section_key, mpi_io=mpi_io)
-               CALL pw_copy(rho_r(1), rho_elec_rspace)
-               CALL pw_axpy(rho_r(2), rho_elec_rspace, alpha=-1.0_dp)
-               filename = "SPIN_DENSITY"
-               mpi_io = .TRUE.
-               unit_nr = e_density_section%print_key_unit_nr( &
-                         logger, &
-                         input, &
-                         e_density_section%absolute_section_key, &
-                         extension=".cube", &
-                         middle_name=TRIM(filename), &
-                         file_position=my_pos_cube, &
-                         log_filename=.FALSE., &
-                         mpi_io=mpi_io, &
-                         fout=mpi_filename, &
-                         openpmd_basename="dft-spin-density", &
-                         openpmd_unit_dimension=openpmd_unit_dimension_density, &
-                         openpmd_unit_si=openpmd_unit_si_density, &
-                         sim_time=qs_env%sim_time)
-               IF (output_unit > 0) THEN
-                  IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
-                     INQUIRE (UNIT=unit_nr, NAME=filename)
-                  ELSE
-                     filename = mpi_filename
-                  END IF
-                  CALL print_density_output_message(output_unit, "The spin density", &
-                                                    e_density_section, filename)
-               END IF
-               CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "SPIN DENSITY", &
-                                               particles=particles, zeff=zcharge, &
-                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
-               CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
-                                                                e_density_section%absolute_section_key, mpi_io=mpi_io)
-               CALL auxbas_pw_pool%give_back_pw(rho_elec_rspace)
-            ELSE
-               filename = "ELECTRON_DENSITY"
-               mpi_io = .TRUE.
-               unit_nr = e_density_section%print_key_unit_nr( &
-                         logger, &
-                         input, &
-                         e_density_section%absolute_section_key, &
-                         extension=".cube", &
-                         middle_name=TRIM(filename), &
-                         file_position=my_pos_cube, &
-                         log_filename=.FALSE., &
-                         mpi_io=mpi_io, &
-                         fout=mpi_filename, &
-                         openpmd_basename="dft-electron-density", &
-                         openpmd_unit_dimension=openpmd_unit_dimension_density, &
-                         openpmd_unit_si=openpmd_unit_si_density, &
-                         sim_time=qs_env%sim_time)
-               IF (output_unit > 0) THEN
-                  IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
-                     INQUIRE (UNIT=unit_nr, NAME=filename)
-                  ELSE
-                     filename = mpi_filename
-                  END IF
-                  CALL print_density_output_message(output_unit, "The electron density", &
-                                                    e_density_section, filename)
-               END IF
-               CALL e_density_section%write_pw(rho_r(1), unit_nr, "ELECTRON DENSITY", &
-                                               particles=particles, zeff=zcharge, &
-                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
-               CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
-                                                                e_density_section%absolute_section_key, mpi_io=mpi_io)
-            END IF ! nspins
-
-         ELSE IF (dft_control%qs_control%gapw .AND. print_density == "TOTAL_HARD_APPROX") THEN
-            CALL get_qs_env(qs_env=qs_env, pw_env=pw_env, rho0_mpole=rho0_mpole, natom=natom)
-            CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool, pw_pools=pw_pools)
-            CALL auxbas_pw_pool%create_pw(rho_elec_rspace)
-
-            NULLIFY (my_Q0)
-            ALLOCATE (my_Q0(natom))
-            my_Q0 = 0.0_dp
-
-            ! (eta/pi)**3: normalization for 3d gaussian of form exp(-eta*r**2)
-            norm_factor = SQRT((rho0_mpole%zet0_h/pi)**3)
-
-            ! store hard part of electronic density in array
-            DO iat = 1, natom
-               my_Q0(iat) = SUM(rho0_mpole%mp_rho(iat)%Q0(1:dft_control%nspins))*norm_factor
-            END DO
-            ! multiply coeff with gaussian and put on realspace grid
-            ! coeff is the gaussian prefactor, eta the gaussian exponent
-            CALL calculate_rho_resp_all(rho_elec_rspace, coeff=my_Q0, natom=natom, eta=rho0_mpole%zet0_h, qs_env=qs_env)
-            rho_hard = pw_integrate_function(rho_elec_rspace, isign=-1)
-
-            rho_soft = 0.0_dp
-            DO ispin = 1, dft_control%nspins
-               CALL pw_axpy(rho_r(ispin), rho_elec_rspace)
-               rho_soft = rho_soft + pw_integrate_function(rho_r(ispin), isign=-1)
-            END DO
-
-            rho_total_rspace = rho_soft + rho_hard
-
-            filename = "ELECTRON_DENSITY"
-            mpi_io = .TRUE.
-            unit_nr = e_density_section%print_key_unit_nr( &
-                      logger, &
-                      input, &
-                      e_density_section%absolute_section_key, &
-                      extension=".cube", &
-                      middle_name=TRIM(filename), &
-                      file_position=my_pos_cube, &
-                      log_filename=.FALSE., &
-                      mpi_io=mpi_io, &
-                      fout=mpi_filename, &
-                      openpmd_basename="dft-electron-density", &
-                      openpmd_unit_dimension=openpmd_unit_dimension_density, &
-                      openpmd_unit_si=openpmd_unit_si_density, &
-                      sim_time=qs_env%sim_time)
-            IF (output_unit > 0) THEN
-               IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
-                  INQUIRE (UNIT=unit_nr, NAME=filename)
-               ELSE
-                  filename = mpi_filename
-               END IF
-               CALL print_density_output_message(output_unit, "The electron density", &
-                                                 e_density_section, filename)
-               WRITE (UNIT=output_unit, FMT="(/,(T2,A,F20.10))") &
-                  "Soft electronic charge (R-space) :", rho_soft, &
-                  "Hard electronic charge (R-space) :", rho_hard, &
-                  "Total electronic charge (R-space):", rho_total_rspace
-            END IF
-            CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "ELECTRON DENSITY", &
-        particles=particles, zeff=zcharge, stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), &
-                                            mpi_io=mpi_io)
-            CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
-                                                             e_density_section%absolute_section_key, mpi_io=mpi_io)
-
-            !------------
-            IF (dft_control%nspins > 1) THEN
-            DO iat = 1, natom
-               my_Q0(iat) = (rho0_mpole%mp_rho(iat)%Q0(1) - rho0_mpole%mp_rho(iat)%Q0(2))*norm_factor
-            END DO
-            CALL pw_zero(rho_elec_rspace)
-            CALL calculate_rho_resp_all(rho_elec_rspace, coeff=my_Q0, natom=natom, eta=rho0_mpole%zet0_h, qs_env=qs_env)
-            rho_hard = pw_integrate_function(rho_elec_rspace, isign=-1)
-
-            CALL pw_axpy(rho_r(1), rho_elec_rspace)
-            CALL pw_axpy(rho_r(2), rho_elec_rspace, alpha=-1.0_dp)
-            rho_soft = pw_integrate_function(rho_r(1), isign=-1) &
-                       - pw_integrate_function(rho_r(2), isign=-1)
-
-            rho_total_rspace = rho_soft + rho_hard
-
-            filename = "SPIN_DENSITY"
-            mpi_io = .TRUE.
-            unit_nr = e_density_section%print_key_unit_nr( &
-                      logger, &
-                      input, &
-                      e_density_section%absolute_section_key, &
-                      extension=".cube", &
-                      middle_name=TRIM(filename), &
-                      file_position=my_pos_cube, &
-                      log_filename=.FALSE., &
-                      mpi_io=mpi_io, &
-                      fout=mpi_filename, &
-                      openpmd_basename="dft-spin-density", &
-                      openpmd_unit_dimension=openpmd_unit_dimension_density, &
-                      openpmd_unit_si=openpmd_unit_si_density, &
-                      sim_time=qs_env%sim_time)
-            IF (output_unit > 0) THEN
-               IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
-                  INQUIRE (UNIT=unit_nr, NAME=filename)
-               ELSE
-                  filename = mpi_filename
-               END IF
-               CALL print_density_output_message(output_unit, "The spin density", &
-                                                 e_density_section, filename)
-               WRITE (UNIT=output_unit, FMT="(/,(T2,A,F20.10))") &
-                  "Soft part of the spin density          :", rho_soft, &
-                  "Hard part of the spin density          :", rho_hard, &
-                  "Total spin density (R-space)           :", rho_total_rspace
-            END IF
-            CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "SPIN DENSITY", &
-                                            particles=particles, zeff=zcharge, &
-                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
-            CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
-                                                             e_density_section%absolute_section_key, mpi_io=mpi_io)
-            END IF ! nspins
-            CALL auxbas_pw_pool%give_back_pw(rho_elec_rspace)
-            DEALLOCATE (my_Q0)
-         END IF ! print_density
-      END IF ! print key
+      IF (.NOT. qs_env%defer_tric_cubes) THEN
+         CALL qs_scf_post_e_density_cube(qs_env)
+      END IF
 
       IF (BTEST(cp_print_key_should_output(logger%iter_info, &
                                            dft_section, "PRINT%ENERGY_WINDOWS"), cp_p_file) .AND. .NOT. do_kpoints) THEN
@@ -3115,38 +2613,8 @@ CONTAINS
       END IF
 
       ! Print the hartree potential
-      IF (BTEST(cp_print_key_should_output(logger%iter_info, input, &
-                                           "DFT%PRINT%V_HARTREE_CUBE"), cp_p_file)) THEN
-
-         CALL get_qs_env(qs_env=qs_env, &
-                         pw_env=pw_env, &
-                         v_hartree_rspace=v_hartree_rspace)
-         CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
-         CALL auxbas_pw_pool%create_pw(aux_r)
-
-         append_cube = section_get_lval(input, "DFT%PRINT%V_HARTREE_CUBE%APPEND")
-         my_pos_cube = "REWIND"
-         IF (append_cube) THEN
-            my_pos_cube = "APPEND"
-         END IF
-         mpi_io = .TRUE.
-         CALL get_qs_env(qs_env=qs_env, pw_env=pw_env)
-         CALL pw_env_get(pw_env)
-         unit_nr = cp_print_key_unit_nr(logger, input, "DFT%PRINT%V_HARTREE_CUBE", &
-                                        extension=".cube", middle_name="v_hartree", file_position=my_pos_cube, mpi_io=mpi_io)
-         udvol = 1.0_dp/v_hartree_rspace%pw_grid%dvol
-
-         CALL pw_copy(v_hartree_rspace, aux_r)
-         CALL pw_scale(aux_r, udvol)
-
-         CALL cp_pw_to_cube(aux_r, unit_nr, "HARTREE POTENTIAL", particles=particles, zeff=zcharge, &
-                            stride=section_get_ivals(dft_section, "PRINT%V_HARTREE_CUBE%STRIDE"), &
-                            max_file_size_mb=section_get_rval(dft_section, "PRINT%V_HARTREE_CUBE%MAX_FILE_SIZE_MB"), &
-                            mpi_io=mpi_io)
-         CALL cp_print_key_finished_output(unit_nr, logger, input, &
-                                           "DFT%PRINT%V_HARTREE_CUBE", mpi_io=mpi_io)
-
-         CALL auxbas_pw_pool%give_back_pw(aux_r)
+      IF (.NOT. qs_env%defer_tric_cubes) THEN
+         CALL qs_scf_post_v_hartree_cube(qs_env)
       END IF
 
       ! Print the external potential
@@ -4216,5 +3684,678 @@ CONTAINS
       END IF
 
    END SUBROUTINE update_hartree_with_mp2
+
+! **************************************************************************************************
+!> \brief Writes the electron density cube/openPMD output from the current Quickstep state.
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE qs_scf_post_e_density_cube(qs_env)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      CHARACTER(len=*), PARAMETER :: routineN = 'qs_scf_post_e_density_cube'
+
+      CHARACTER(LEN=2)                                   :: element_symbol
+      CHARACTER(LEN=default_path_length)                 :: filename, mpi_filename, my_pos_cube
+      CHARACTER(LEN=default_string_length)               :: name, print_density
+      INTEGER                                            :: handle, i, iat, iatom, ikind, iso, &
+                                                            ispin, l, nat, natom, ngto, niso, &
+                                                            nkind, np, nr, output_unit, unit_nr
+      LOGICAL                                            :: append_cube, do_kpoints, mpi_io, &
+                                                            xrd_interface
+      REAL(KIND=dp)                                      :: norm_factor, q_max, rho_hard, rho_soft, &
+                                                            rho_total, rho_total_rspace, volume, &
+                                                            zeff
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: zcharge
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: bfun
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: aedens, ccdens, ppdens
+      REAL(KIND=dp), DIMENSION(3)                        :: dr
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: my_Q0
+      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
+      TYPE(atomic_kind_type), POINTER                    :: atomic_kind
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(cp_section_key)                               :: e_density_section
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(grid_atom_type), POINTER                      :: grid_atom
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(particle_list_type), POINTER                  :: particles
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(pw_c1d_gs_type)                               :: rho_elec_gspace
+      TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_pool_p_type), DIMENSION(:), POINTER        :: pw_pools
+      TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
+      TYPE(pw_r3d_rs_type)                               :: rho_elec_rspace
+      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r
+      TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
+      TYPE(qs_kind_type), POINTER                        :: qs_kind
+      TYPE(qs_rho_type), POINTER                         :: rho
+      TYPE(qs_subsys_type), POINTER                      :: subsys
+      TYPE(rho0_mpole_type), POINTER                     :: rho0_mpole
+      TYPE(rho_atom_type), DIMENSION(:), POINTER         :: rho_atom_set
+      TYPE(rho_atom_type), POINTER                       :: rho_atom
+      TYPE(section_vals_type), POINTER                   :: dft_section, input, xc_section
+
+      CALL timeset(routineN, handle)
+      NULLIFY (atomic_kind_set, atomic_kind, cell, dft_control, grid_atom, para_env, particles, &
+               particle_set, pw_env, pw_pools, auxbas_pw_pool, rho_r, qs_kind_set, qs_kind, rho, &
+               subsys, rho0_mpole, rho_atom_set, rho_atom, dft_section, input, xc_section, my_Q0)
+
+      CPASSERT(ASSOCIATED(qs_env))
+      logger => cp_get_default_logger()
+      output_unit = cp_logger_get_default_io_unit(logger)
+
+      CALL get_qs_env(qs_env, &
+                      atomic_kind_set=atomic_kind_set, &
+                      qs_kind_set=qs_kind_set, &
+                      particle_set=particle_set, &
+                      cell=cell, &
+                      para_env=para_env, &
+                      dft_control=dft_control, &
+                      input=input, &
+                      do_kpoints=do_kpoints, &
+                      subsys=subsys, &
+                      rho=rho, &
+                      nkind=nkind, &
+                      natom=natom)
+      dft_section => section_vals_get_subs_vals(input, "DFT")
+      e_density_section = cube_or_openpmd(input, str_e_density_cubes, str_e_density_openpmd, logger)
+
+      ! Write cube file with electron density
+      IF (e_density_section%do_output) THEN
+         CALL qs_subsys_get(subsys, particles=particles)
+         CALL qs_rho_get(rho, rho_r=rho_r)
+         ALLOCATE (zcharge(natom))
+         DO ikind = 1, nkind
+            CALL get_qs_kind(qs_kind_set(ikind), zeff=zeff)
+            CALL get_atomic_kind(atomic_kind_set(ikind), natom=nat)
+            DO iatom = 1, nat
+               iat = atomic_kind_set(ikind)%atom_list(iatom)
+               zcharge(iat) = zeff
+            END DO
+         END DO
+
+         CALL section_vals_val_get(dft_section, &
+                                   keyword_name=e_density_section%concat_to_relative("%DENSITY_INCLUDE"), &
+                                   c_val=print_density)
+         print_density = TRIM(print_density)
+         append_cube = .FALSE.
+         ! For openPMD, refer to access modes instead of APPEND key
+         IF (e_density_section%grid_output == grid_output_cubes) THEN
+            append_cube = section_get_lval(input, e_density_section%concat_to_absolute("%APPEND"))
+         END IF
+         my_pos_cube = "REWIND"
+         IF (append_cube) THEN
+            my_pos_cube = "APPEND"
+         END IF
+         ! Write the info on core densities for the interface between cp2k and the XRD code
+         ! together with the valence density they are used to compute the form factor (Fourier transform)
+         IF (e_density_section%grid_output == grid_output_cubes) THEN
+            xrd_interface = section_get_lval(input, e_density_section%concat_to_absolute("%XRD_INTERFACE"))
+         ELSE
+            ! Unimplemented for openPMD, since this does not use the regular routines
+            xrd_interface = .FALSE.
+         END IF
+
+         IF (xrd_interface) THEN
+            !cube file only contains soft density (GAPW)
+            IF (dft_control%qs_control%gapw) print_density = "SOFT_DENSITY"
+
+            filename = "ELECTRON_DENSITY"
+            unit_nr = cp_print_key_unit_nr(logger, input, e_density_section%absolute_section_key, &
+                                           extension=".xrd", middle_name=TRIM(filename), &
+                                           file_position=my_pos_cube, log_filename=.FALSE.)
+            ngto = section_get_ival(input, e_density_section%concat_to_absolute("%NGAUSS"))
+            IF (output_unit > 0) THEN
+               INQUIRE (UNIT=unit_nr, NAME=filename)
+               WRITE (UNIT=output_unit, FMT="(/,T2,A,/,/,T2,A)") &
+                  "The electron density (atomic part) is written to the file:", &
+                  TRIM(filename)
+            END IF
+
+            xc_section => section_vals_get_subs_vals(input, "DFT%XC")
+            nkind = SIZE(atomic_kind_set)
+            IF (unit_nr > 0) THEN
+               WRITE (unit_nr, *) "Atomic (core) densities"
+               WRITE (unit_nr, *) "Unit cell"
+               WRITE (unit_nr, FMT="(3F20.12)") cell%hmat(1, 1), cell%hmat(1, 2), cell%hmat(1, 3)
+               WRITE (unit_nr, FMT="(3F20.12)") cell%hmat(2, 1), cell%hmat(2, 2), cell%hmat(2, 3)
+               WRITE (unit_nr, FMT="(3F20.12)") cell%hmat(3, 1), cell%hmat(3, 2), cell%hmat(3, 3)
+               WRITE (unit_nr, *) "Atomic types"
+               WRITE (unit_nr, *) nkind
+            END IF
+            ! calculate atomic density and core density
+            ALLOCATE (ppdens(ngto, 2, nkind), aedens(ngto, 2, nkind), ccdens(ngto, 2, nkind))
+            DO ikind = 1, nkind
+               atomic_kind => atomic_kind_set(ikind)
+               qs_kind => qs_kind_set(ikind)
+               CALL get_atomic_kind(atomic_kind, name=name, element_symbol=element_symbol)
+               CALL calculate_atomic_density(ppdens(:, :, ikind), atomic_kind, qs_kind, ngto, &
+                                             iunit=output_unit, confine=.TRUE.)
+               CALL calculate_atomic_density(aedens(:, :, ikind), atomic_kind, qs_kind, ngto, &
+                                             iunit=output_unit, allelectron=.TRUE., confine=.TRUE.)
+               ccdens(:, 1, ikind) = aedens(:, 1, ikind)
+               ccdens(:, 2, ikind) = 0._dp
+               CALL project_function_a(ccdens(1:ngto, 2, ikind), ccdens(1:ngto, 1, ikind), &
+                                       ppdens(1:ngto, 2, ikind), ppdens(1:ngto, 1, ikind), 0)
+               ccdens(:, 2, ikind) = aedens(:, 2, ikind) - ccdens(:, 2, ikind)
+               IF (unit_nr > 0) THEN
+                  WRITE (unit_nr, FMT="(I6,A10,A20)") ikind, TRIM(element_symbol), TRIM(name)
+                  WRITE (unit_nr, FMT="(I6)") ngto
+                  WRITE (unit_nr, *) "   Total density"
+                  WRITE (unit_nr, FMT="(2G24.12)") (aedens(i, 1, ikind), aedens(i, 2, ikind), i=1, ngto)
+                  WRITE (unit_nr, *) "    Core density"
+                  WRITE (unit_nr, FMT="(2G24.12)") (ccdens(i, 1, ikind), ccdens(i, 2, ikind), i=1, ngto)
+               END IF
+               NULLIFY (atomic_kind)
+            END DO
+
+            IF (dft_control%qs_control%gapw) THEN
+               CALL get_qs_env(qs_env=qs_env, rho_atom_set=rho_atom_set)
+
+               IF (unit_nr > 0) THEN
+                  WRITE (unit_nr, *) "Coordinates and GAPW density"
+               END IF
+               np = particles%n_els
+               DO iat = 1, np
+                  CALL get_atomic_kind(particles%els(iat)%atomic_kind, kind_number=ikind)
+                  CALL get_qs_kind(qs_kind_set(ikind), grid_atom=grid_atom)
+                  rho_atom => rho_atom_set(iat)
+                  IF (ASSOCIATED(rho_atom%rho_rad_h(1)%r_coef)) THEN
+                     nr = SIZE(rho_atom%rho_rad_h(1)%r_coef, 1)
+                     niso = SIZE(rho_atom%rho_rad_h(1)%r_coef, 2)
+                  ELSE
+                     nr = 0
+                     niso = 0
+                  END IF
+                  CALL para_env%sum(nr)
+                  CALL para_env%sum(niso)
+
+                  ALLOCATE (bfun(nr, niso))
+                  bfun = 0._dp
+                  DO ispin = 1, dft_control%nspins
+                     IF (ASSOCIATED(rho_atom%rho_rad_h(1)%r_coef)) THEN
+                        bfun(:, :) = bfun + rho_atom%rho_rad_h(ispin)%r_coef - rho_atom%rho_rad_s(ispin)%r_coef
+                     END IF
+                  END DO
+                  CALL para_env%sum(bfun)
+                  ccdens(:, 1, ikind) = ppdens(:, 1, ikind)
+                  ccdens(:, 2, ikind) = 0._dp
+                  IF (unit_nr > 0) THEN
+                     WRITE (unit_nr, '(I10,I5,3f12.6)') iat, ikind, particles%els(iat)%r
+                  END IF
+                  DO iso = 1, niso
+                     l = indso(1, iso)
+                     CALL project_function_b(ccdens(:, 2, ikind), ccdens(:, 1, ikind), bfun(:, iso), grid_atom, l)
+                     IF (unit_nr > 0) THEN
+                        WRITE (unit_nr, FMT="(3I6)") iso, l, ngto
+                        WRITE (unit_nr, FMT="(2G24.12)") (ccdens(i, 1, ikind), ccdens(i, 2, ikind), i=1, ngto)
+                     END IF
+                  END DO
+                  DEALLOCATE (bfun)
+               END DO
+            ELSE
+               IF (unit_nr > 0) THEN
+                  WRITE (unit_nr, *) "Coordinates"
+                  np = particles%n_els
+                  DO iat = 1, np
+                     CALL get_atomic_kind(particles%els(iat)%atomic_kind, kind_number=ikind)
+                     WRITE (unit_nr, '(I10,I5,3f12.6)') iat, ikind, particles%els(iat)%r
+                  END DO
+               END IF
+            END IF
+
+            DEALLOCATE (ppdens, aedens, ccdens)
+
+            CALL cp_print_key_finished_output(unit_nr, logger, input, &
+                                              e_density_section%absolute_section_key)
+
+         END IF
+         IF (dft_control%qs_control%gapw .AND. print_density == "TOTAL_DENSITY") THEN
+            ! total density in g-space not implemented for k-points
+            CPASSERT(.NOT. do_kpoints)
+            ! Print total electronic density
+            CALL get_qs_env(qs_env=qs_env, &
+                            pw_env=pw_env)
+            CALL pw_env_get(pw_env=pw_env, &
+                            auxbas_pw_pool=auxbas_pw_pool, &
+                            pw_pools=pw_pools)
+            CALL auxbas_pw_pool%create_pw(pw=rho_elec_rspace)
+            CALL pw_zero(rho_elec_rspace)
+            CALL auxbas_pw_pool%create_pw(pw=rho_elec_gspace)
+            CALL pw_zero(rho_elec_gspace)
+            CALL get_pw_grid_info(pw_grid=rho_elec_gspace%pw_grid, &
+                                  dr=dr, &
+                                  vol=volume)
+            q_max = SQRT(SUM((pi/dr(:))**2))
+            CALL calculate_rhotot_elec_gspace(qs_env=qs_env, &
+                                              auxbas_pw_pool=auxbas_pw_pool, &
+                                              rhotot_elec_gspace=rho_elec_gspace, &
+                                              q_max=q_max, &
+                                              rho_hard=rho_hard, &
+                                              rho_soft=rho_soft)
+            rho_total = rho_hard + rho_soft
+            CALL get_pw_grid_info(pw_grid=rho_elec_gspace%pw_grid, &
+                                  vol=volume)
+            ! rhotot pw coefficients are by default scaled by grid volume
+            ! need to undo this to get proper charge from printed cube
+            CALL pw_scale(rho_elec_gspace, 1.0_dp/volume)
+
+            CALL pw_transfer(rho_elec_gspace, rho_elec_rspace)
+            rho_total_rspace = pw_integrate_function(rho_elec_rspace, isign=-1)
+            filename = "TOTAL_ELECTRON_DENSITY"
+            mpi_io = .TRUE.
+            unit_nr = e_density_section%print_key_unit_nr( &
+                      logger, &
+                      input, &
+                      e_density_section%absolute_section_key, &
+                      extension=".cube", &
+                      middle_name=TRIM(filename), &
+                      file_position=my_pos_cube, &
+                      log_filename=.FALSE., &
+                      mpi_io=mpi_io, &
+                      fout=mpi_filename, &
+                      openpmd_basename="dft-total-electron-density", &
+                      openpmd_unit_dimension=openpmd_unit_dimension_density, &
+                      openpmd_unit_si=openpmd_unit_si_density, &
+                      sim_time=qs_env%sim_time)
+            IF (output_unit > 0) THEN
+               IF (.NOT. mpi_io) THEN
+                  INQUIRE (UNIT=unit_nr, NAME=filename)
+               ELSE
+                  filename = mpi_filename
+               END IF
+               CALL print_density_output_message(output_unit, "The total electron density", &
+                                                 e_density_section, filename)
+               WRITE (UNIT=output_unit, FMT="(/,(T2,A,F20.10))") &
+                  "q(max) [1/Angstrom]              :", q_max/angstrom, &
+                  "Soft electronic charge (G-space) :", rho_soft, &
+                  "Hard electronic charge (G-space) :", rho_hard, &
+                  "Total electronic charge (G-space):", rho_total, &
+                  "Total electronic charge (R-space):", rho_total_rspace
+            END IF
+            CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "TOTAL ELECTRON DENSITY", &
+                                            particles=particles, zeff=zcharge, &
+                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
+            CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
+                                                             e_density_section%absolute_section_key, mpi_io=mpi_io)
+            ! Print total spin density for spin-polarized systems
+            IF (dft_control%nspins > 1) THEN
+               CALL pw_zero(rho_elec_gspace)
+               CALL pw_zero(rho_elec_rspace)
+               CALL calculate_rhotot_elec_gspace(qs_env=qs_env, &
+                                                 auxbas_pw_pool=auxbas_pw_pool, &
+                                                 rhotot_elec_gspace=rho_elec_gspace, &
+                                                 q_max=q_max, &
+                                                 rho_hard=rho_hard, &
+                                                 rho_soft=rho_soft, &
+                                                 fsign=-1.0_dp)
+               rho_total = rho_hard + rho_soft
+
+               ! rhotot pw coefficients are by default scaled by grid volume
+               ! need to undo this to get proper charge from printed cube
+               CALL pw_scale(rho_elec_gspace, 1.0_dp/volume)
+
+               CALL pw_transfer(rho_elec_gspace, rho_elec_rspace)
+               rho_total_rspace = pw_integrate_function(rho_elec_rspace, isign=-1)
+               filename = "TOTAL_SPIN_DENSITY"
+               mpi_io = .TRUE.
+               unit_nr = e_density_section%print_key_unit_nr( &
+                         logger, &
+                         input, &
+                         e_density_section%absolute_section_key, &
+                         extension=".cube", &
+                         middle_name=TRIM(filename), &
+                         file_position=my_pos_cube, &
+                         log_filename=.FALSE., &
+                         mpi_io=mpi_io, &
+                         fout=mpi_filename, &
+                         openpmd_basename="dft-total-spin-density", &
+                         openpmd_unit_dimension=openpmd_unit_dimension_density, &
+                         openpmd_unit_si=openpmd_unit_si_density, &
+                         sim_time=qs_env%sim_time)
+               IF (output_unit > 0) THEN
+                  IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
+                     INQUIRE (UNIT=unit_nr, NAME=filename)
+                  ELSE
+                     filename = mpi_filename
+                  END IF
+                  CALL print_density_output_message(output_unit, "The total spin density", &
+                                                    e_density_section, filename)
+                  WRITE (UNIT=output_unit, FMT="(/,(T2,A,F20.10))") &
+                     "q(max) [1/Angstrom]                    :", q_max/angstrom, &
+                     "Soft part of the spin density (G-space):", rho_soft, &
+                     "Hard part of the spin density (G-space):", rho_hard, &
+                     "Total spin density (G-space)           :", rho_total, &
+                     "Total spin density (R-space)           :", rho_total_rspace
+               END IF
+               CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "TOTAL SPIN DENSITY", &
+                                               particles=particles, zeff=zcharge, &
+                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
+               CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
+                                                                e_density_section%absolute_section_key, mpi_io=mpi_io)
+            END IF
+            CALL auxbas_pw_pool%give_back_pw(rho_elec_gspace)
+            CALL auxbas_pw_pool%give_back_pw(rho_elec_rspace)
+
+         ELSE IF (print_density == "SOFT_DENSITY" .OR. .NOT. dft_control%qs_control%gapw) THEN
+            IF (dft_control%nspins > 1) THEN
+               CALL get_qs_env(qs_env=qs_env, &
+                               pw_env=pw_env)
+               CALL pw_env_get(pw_env=pw_env, &
+                               auxbas_pw_pool=auxbas_pw_pool, &
+                               pw_pools=pw_pools)
+               CALL auxbas_pw_pool%create_pw(pw=rho_elec_rspace)
+               CALL pw_copy(rho_r(1), rho_elec_rspace)
+               CALL pw_axpy(rho_r(2), rho_elec_rspace)
+               filename = "ELECTRON_DENSITY"
+               mpi_io = .TRUE.
+               unit_nr = e_density_section%print_key_unit_nr( &
+                         logger, &
+                         input, &
+                         e_density_section%absolute_section_key, &
+                         extension=".cube", &
+                         middle_name=TRIM(filename), &
+                         file_position=my_pos_cube, &
+                         log_filename=.FALSE., &
+                         mpi_io=mpi_io, &
+                         fout=mpi_filename, &
+                         openpmd_basename="dft-electron-density", &
+                         openpmd_unit_dimension=openpmd_unit_dimension_density, &
+                         openpmd_unit_si=openpmd_unit_si_density, &
+                         sim_time=qs_env%sim_time)
+               IF (output_unit > 0) THEN
+                  IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
+                     INQUIRE (UNIT=unit_nr, NAME=filename)
+                  ELSE
+                     filename = mpi_filename
+                  END IF
+                  CALL print_density_output_message(output_unit, "The sum of alpha and beta density", &
+                                                    e_density_section, filename)
+               END IF
+               CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "SUM OF ALPHA AND BETA DENSITY", &
+        particles=particles, zeff=zcharge, stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), &
+                                               mpi_io=mpi_io)
+               CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
+                                                                e_density_section%absolute_section_key, mpi_io=mpi_io)
+               CALL pw_copy(rho_r(1), rho_elec_rspace)
+               CALL pw_axpy(rho_r(2), rho_elec_rspace, alpha=-1.0_dp)
+               filename = "SPIN_DENSITY"
+               mpi_io = .TRUE.
+               unit_nr = e_density_section%print_key_unit_nr( &
+                         logger, &
+                         input, &
+                         e_density_section%absolute_section_key, &
+                         extension=".cube", &
+                         middle_name=TRIM(filename), &
+                         file_position=my_pos_cube, &
+                         log_filename=.FALSE., &
+                         mpi_io=mpi_io, &
+                         fout=mpi_filename, &
+                         openpmd_basename="dft-spin-density", &
+                         openpmd_unit_dimension=openpmd_unit_dimension_density, &
+                         openpmd_unit_si=openpmd_unit_si_density, &
+                         sim_time=qs_env%sim_time)
+               IF (output_unit > 0) THEN
+                  IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
+                     INQUIRE (UNIT=unit_nr, NAME=filename)
+                  ELSE
+                     filename = mpi_filename
+                  END IF
+                  CALL print_density_output_message(output_unit, "The spin density", &
+                                                    e_density_section, filename)
+               END IF
+               CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "SPIN DENSITY", &
+                                               particles=particles, zeff=zcharge, &
+                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
+               CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
+                                                                e_density_section%absolute_section_key, mpi_io=mpi_io)
+               CALL auxbas_pw_pool%give_back_pw(rho_elec_rspace)
+            ELSE
+               filename = "ELECTRON_DENSITY"
+               mpi_io = .TRUE.
+               unit_nr = e_density_section%print_key_unit_nr( &
+                         logger, &
+                         input, &
+                         e_density_section%absolute_section_key, &
+                         extension=".cube", &
+                         middle_name=TRIM(filename), &
+                         file_position=my_pos_cube, &
+                         log_filename=.FALSE., &
+                         mpi_io=mpi_io, &
+                         fout=mpi_filename, &
+                         openpmd_basename="dft-electron-density", &
+                         openpmd_unit_dimension=openpmd_unit_dimension_density, &
+                         openpmd_unit_si=openpmd_unit_si_density, &
+                         sim_time=qs_env%sim_time)
+               IF (output_unit > 0) THEN
+                  IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
+                     INQUIRE (UNIT=unit_nr, NAME=filename)
+                  ELSE
+                     filename = mpi_filename
+                  END IF
+                  CALL print_density_output_message(output_unit, "The electron density", &
+                                                    e_density_section, filename)
+               END IF
+               CALL e_density_section%write_pw(rho_r(1), unit_nr, "ELECTRON DENSITY", &
+                                               particles=particles, zeff=zcharge, &
+                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
+               CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
+                                                                e_density_section%absolute_section_key, mpi_io=mpi_io)
+            END IF ! nspins
+
+         ELSE IF (dft_control%qs_control%gapw .AND. print_density == "TOTAL_HARD_APPROX") THEN
+            CALL get_qs_env(qs_env=qs_env, pw_env=pw_env, rho0_mpole=rho0_mpole, natom=natom)
+            CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool, pw_pools=pw_pools)
+            CALL auxbas_pw_pool%create_pw(rho_elec_rspace)
+
+            NULLIFY (my_Q0)
+            ALLOCATE (my_Q0(natom))
+            my_Q0 = 0.0_dp
+
+            ! (eta/pi)**3: normalization for 3d gaussian of form exp(-eta*r**2)
+            norm_factor = SQRT((rho0_mpole%zet0_h/pi)**3)
+
+            ! store hard part of electronic density in array
+            DO iat = 1, natom
+               my_Q0(iat) = SUM(rho0_mpole%mp_rho(iat)%Q0(1:dft_control%nspins))*norm_factor
+            END DO
+            ! multiply coeff with gaussian and put on realspace grid
+            ! coeff is the gaussian prefactor, eta the gaussian exponent
+            CALL calculate_rho_resp_all(rho_elec_rspace, coeff=my_Q0, natom=natom, eta=rho0_mpole%zet0_h, qs_env=qs_env)
+            rho_hard = pw_integrate_function(rho_elec_rspace, isign=-1)
+
+            rho_soft = 0.0_dp
+            DO ispin = 1, dft_control%nspins
+               CALL pw_axpy(rho_r(ispin), rho_elec_rspace)
+               rho_soft = rho_soft + pw_integrate_function(rho_r(ispin), isign=-1)
+            END DO
+
+            rho_total_rspace = rho_soft + rho_hard
+
+            filename = "ELECTRON_DENSITY"
+            mpi_io = .TRUE.
+            unit_nr = e_density_section%print_key_unit_nr( &
+                      logger, &
+                      input, &
+                      e_density_section%absolute_section_key, &
+                      extension=".cube", &
+                      middle_name=TRIM(filename), &
+                      file_position=my_pos_cube, &
+                      log_filename=.FALSE., &
+                      mpi_io=mpi_io, &
+                      fout=mpi_filename, &
+                      openpmd_basename="dft-electron-density", &
+                      openpmd_unit_dimension=openpmd_unit_dimension_density, &
+                      openpmd_unit_si=openpmd_unit_si_density, &
+                      sim_time=qs_env%sim_time)
+            IF (output_unit > 0) THEN
+               IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
+                  INQUIRE (UNIT=unit_nr, NAME=filename)
+               ELSE
+                  filename = mpi_filename
+               END IF
+               CALL print_density_output_message(output_unit, "The electron density", &
+                                                 e_density_section, filename)
+               WRITE (UNIT=output_unit, FMT="(/,(T2,A,F20.10))") &
+                  "Soft electronic charge (R-space) :", rho_soft, &
+                  "Hard electronic charge (R-space) :", rho_hard, &
+                  "Total electronic charge (R-space):", rho_total_rspace
+            END IF
+            CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "ELECTRON DENSITY", &
+        particles=particles, zeff=zcharge, stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), &
+                                            mpi_io=mpi_io)
+            CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
+                                                             e_density_section%absolute_section_key, mpi_io=mpi_io)
+
+            !------------
+            IF (dft_control%nspins > 1) THEN
+            DO iat = 1, natom
+               my_Q0(iat) = (rho0_mpole%mp_rho(iat)%Q0(1) - rho0_mpole%mp_rho(iat)%Q0(2))*norm_factor
+            END DO
+            CALL pw_zero(rho_elec_rspace)
+            CALL calculate_rho_resp_all(rho_elec_rspace, coeff=my_Q0, natom=natom, eta=rho0_mpole%zet0_h, qs_env=qs_env)
+            rho_hard = pw_integrate_function(rho_elec_rspace, isign=-1)
+
+            CALL pw_axpy(rho_r(1), rho_elec_rspace)
+            CALL pw_axpy(rho_r(2), rho_elec_rspace, alpha=-1.0_dp)
+            rho_soft = pw_integrate_function(rho_r(1), isign=-1) &
+                       - pw_integrate_function(rho_r(2), isign=-1)
+
+            rho_total_rspace = rho_soft + rho_hard
+
+            filename = "SPIN_DENSITY"
+            mpi_io = .TRUE.
+            unit_nr = e_density_section%print_key_unit_nr( &
+                      logger, &
+                      input, &
+                      e_density_section%absolute_section_key, &
+                      extension=".cube", &
+                      middle_name=TRIM(filename), &
+                      file_position=my_pos_cube, &
+                      log_filename=.FALSE., &
+                      mpi_io=mpi_io, &
+                      fout=mpi_filename, &
+                      openpmd_basename="dft-spin-density", &
+                      openpmd_unit_dimension=openpmd_unit_dimension_density, &
+                      openpmd_unit_si=openpmd_unit_si_density, &
+                      sim_time=qs_env%sim_time)
+            IF (output_unit > 0) THEN
+               IF (.NOT. mpi_io .AND. e_density_section%grid_output == grid_output_cubes) THEN
+                  INQUIRE (UNIT=unit_nr, NAME=filename)
+               ELSE
+                  filename = mpi_filename
+               END IF
+               CALL print_density_output_message(output_unit, "The spin density", &
+                                                 e_density_section, filename)
+               WRITE (UNIT=output_unit, FMT="(/,(T2,A,F20.10))") &
+                  "Soft part of the spin density          :", rho_soft, &
+                  "Hard part of the spin density          :", rho_hard, &
+                  "Total spin density (R-space)           :", rho_total_rspace
+            END IF
+            CALL e_density_section%write_pw(rho_elec_rspace, unit_nr, "SPIN DENSITY", &
+                                            particles=particles, zeff=zcharge, &
+                              stride=section_get_ivals(dft_section, e_density_section%concat_to_relative("%STRIDE")), mpi_io=mpi_io)
+            CALL e_density_section%print_key_finished_output(unit_nr, logger, input, &
+                                                             e_density_section%absolute_section_key, mpi_io=mpi_io)
+            END IF ! nspins
+            CALL auxbas_pw_pool%give_back_pw(rho_elec_rspace)
+            DEALLOCATE (my_Q0)
+         END IF ! print_density
+         DEALLOCATE (zcharge)
+      END IF ! print key
+
+      CALL timestop(handle)
+
+   END SUBROUTINE qs_scf_post_e_density_cube
+
+! **************************************************************************************************
+!> \brief Writes the Hartree potential cube output from the current Quickstep state.
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE qs_scf_post_v_hartree_cube(qs_env)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      CHARACTER(len=*), PARAMETER :: routineN = 'qs_scf_post_v_hartree_cube'
+
+      CHARACTER(LEN=default_path_length)                 :: my_pos_cube
+      INTEGER                                            :: handle, iat, iatom, ikind, nat, natom, &
+                                                            nkind, unit_nr
+      LOGICAL                                            :: append_cube, mpi_io
+      REAL(KIND=dp)                                      :: udvol, zeff
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: zcharge
+      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
+      TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(particle_list_type), POINTER                  :: particles
+      TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
+      TYPE(pw_r3d_rs_type)                               :: aux_r
+      TYPE(pw_r3d_rs_type), POINTER                      :: v_hartree_rspace
+      TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
+      TYPE(qs_subsys_type), POINTER                      :: subsys
+      TYPE(section_vals_type), POINTER                   :: dft_section, input
+
+      CALL timeset(routineN, handle)
+      NULLIFY (atomic_kind_set, particles, pw_env, auxbas_pw_pool, v_hartree_rspace, qs_kind_set, &
+               subsys, dft_section, input)
+
+      CPASSERT(ASSOCIATED(qs_env))
+      logger => cp_get_default_logger()
+
+      CALL get_qs_env(qs_env=qs_env, input=input)
+
+      ! Print the hartree potential
+      IF (BTEST(cp_print_key_should_output(logger%iter_info, input, &
+                                           "DFT%PRINT%V_HARTREE_CUBE"), cp_p_file)) THEN
+         CALL get_qs_env(qs_env=qs_env, &
+                         atomic_kind_set=atomic_kind_set, &
+                         qs_kind_set=qs_kind_set, &
+                         subsys=subsys, &
+                         pw_env=pw_env, &
+                         v_hartree_rspace=v_hartree_rspace, &
+                         nkind=nkind, &
+                         natom=natom)
+         dft_section => section_vals_get_subs_vals(input, "DFT")
+         CALL qs_subsys_get(subsys, particles=particles)
+
+         ALLOCATE (zcharge(natom))
+         DO ikind = 1, nkind
+            CALL get_qs_kind(qs_kind_set(ikind), zeff=zeff)
+            CALL get_atomic_kind(atomic_kind_set(ikind), natom=nat)
+            DO iatom = 1, nat
+               iat = atomic_kind_set(ikind)%atom_list(iatom)
+               zcharge(iat) = zeff
+            END DO
+         END DO
+
+         CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
+         CALL auxbas_pw_pool%create_pw(aux_r)
+
+         append_cube = section_get_lval(input, "DFT%PRINT%V_HARTREE_CUBE%APPEND")
+         my_pos_cube = "REWIND"
+         IF (append_cube) THEN
+            my_pos_cube = "APPEND"
+         END IF
+         mpi_io = .TRUE.
+         unit_nr = cp_print_key_unit_nr(logger, input, "DFT%PRINT%V_HARTREE_CUBE", &
+                                        extension=".cube", middle_name="v_hartree", file_position=my_pos_cube, mpi_io=mpi_io)
+         udvol = 1.0_dp/v_hartree_rspace%pw_grid%dvol
+
+         CALL pw_copy(v_hartree_rspace, aux_r)
+         CALL pw_scale(aux_r, udvol)
+
+         CALL cp_pw_to_cube(aux_r, unit_nr, "HARTREE POTENTIAL", particles=particles, zeff=zcharge, &
+                            stride=section_get_ivals(dft_section, "PRINT%V_HARTREE_CUBE%STRIDE"), &
+                            max_file_size_mb=section_get_rval(dft_section, "PRINT%V_HARTREE_CUBE%MAX_FILE_SIZE_MB"), &
+                            mpi_io=mpi_io)
+         CALL cp_print_key_finished_output(unit_nr, logger, input, &
+                                           "DFT%PRINT%V_HARTREE_CUBE", mpi_io=mpi_io)
+
+         CALL auxbas_pw_pool%give_back_pw(aux_r)
+         DEALLOCATE (zcharge)
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE qs_scf_post_v_hartree_cube
 
 END MODULE qs_scf_post_gpw

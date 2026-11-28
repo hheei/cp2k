@@ -21,6 +21,13 @@ MODULE input_cp2k_motion
                            Henkelman2014, &
                            Kapil2016, &
                            Lindh1995
+   USE cell_types, ONLY: use_perd_x, &
+                         use_perd_xy, &
+                         use_perd_xyz, &
+                         use_perd_xz, &
+                         use_perd_y, &
+                         use_perd_yz, &
+                         use_perd_z
    USE cp_output_handling, ONLY: add_last_numeric, &
                                  cp_print_key_section_create, &
                                  debug_print_level, &
@@ -30,8 +37,8 @@ MODULE input_cp2k_motion
    USE cp_units, ONLY: cp_unit_to_cp2k
    USE input_constants, ONLY: &
       debug_lbfgs, default_bfgs_method_id, default_cg_method_id, default_dimer_method_id, &
-      default_lbfgs_method_id, default_minimization_method_id, default_ts_method_id, &
-      dimer_init_molden, dimer_init_random, &
+      default_lbfgs_method_id, default_minimization_method_id, default_tric_method_id, &
+      default_ts_method_id, dimer_init_molden, dimer_init_random, &
       do_mc_gemc_npt, do_mc_gemc_nvt, do_mc_traditional, do_mc_virial, fix_none, fix_x, fix_xy, &
       fix_xz, fix_y, fix_yz, fix_z, fmt_id_pdb, fmt_id_xyz, gaussian, helium_cell_shape_cube, &
       helium_cell_shape_octahedron, helium_forces_average, helium_forces_last, &
@@ -41,7 +48,9 @@ MODULE input_cp2k_motion
       helium_solute_intpot_none, high_lbfgs, integrate_exact, integrate_numeric, low_lbfgs, ls_2pnt, ls_3pnt, ls_fit, &
       ls_gold, ls_none, matrix_init_cholesky, matrix_init_diagonal, medium_lbfgs, numerical, perm_cycle, &
       perm_plain, propagator_pimd, propagator_rpmd, propagator_cmd, propagator_bcmd, silent_lbfgs, &
-      transformation_normal, transformation_stage
+      transformation_normal, transformation_stage, tric_cell_auto, tric_cell_custom, tric_cell_fixed, &
+      tric_cell_full, tric_cell_in_plane_iso, tric_cell_orthorhombic, tric_cell_z_only, &
+      tric_coord_auto, tric_coord_block, tric_coord_global, tric_hessian_dense, tric_hessian_lbfgs
    USE input_cp2k_constraints, ONLY: create_constraint_section
    USE input_cp2k_free_energy, ONLY: create_fe_section
    USE input_cp2k_md, ONLY: create_md_section
@@ -101,7 +110,8 @@ CONTAINS
       CALL create_geoopt_section(subsection, __LOCATION__, label="GEO_OPT", &
                                  description="This section sets the environment of the geometry optimizer.", &
                                  just_optimizers=.FALSE., &
-                                 use_model_hessian=.TRUE.)
+                                 use_model_hessian=.TRUE., &
+                                 allow_tric=.TRUE.)
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
 
@@ -783,15 +793,20 @@ CONTAINS
 !>      01.2020 keywords related to Space Group Symmetry added [pcazade]
 !> \author teo
 ! **************************************************************************************************
-   RECURSIVE SUBROUTINE create_geoopt_section(section, location, label, description, just_optimizers, use_model_hessian)
+   RECURSIVE SUBROUTINE create_geoopt_section(section, location, label, description, just_optimizers, &
+                                            use_model_hessian, allow_tric)
       TYPE(section_type), POINTER                        :: section
       CHARACTER(LEN=*), INTENT(IN)                       :: location, label, description
       LOGICAL, INTENT(IN)                                :: just_optimizers, use_model_hessian
+      LOGICAL, INTENT(IN), OPTIONAL                      :: allow_tric
 
+      LOGICAL                                            :: my_allow_tric
       TYPE(keyword_type), POINTER                        :: keyword
       TYPE(section_type), POINTER                        :: print_key, subsection
 
       CPASSERT(.NOT. ASSOCIATED(section))
+      my_allow_tric = .FALSE.
+      IF (PRESENT(allow_tric)) my_allow_tric = allow_tric
       CALL section_create(section, location=location, name=label, description=description, &
                           n_keywords=1, n_subsections=1, repeats=.FALSE.)
 
@@ -809,20 +824,39 @@ CONTAINS
          CALL keyword_release(keyword)
       END IF
 
-      CALL keyword_create( &
-         keyword, __LOCATION__, name="OPTIMIZER", &
-         variants=["MINIMIZER"], &
-         citations=[Byrd1995], &
-         description="Specify which method to use to perform a geometry optimization.", &
-         usage="OPTIMIZER {BFGS|LBFGS|CG}", &
-         enum_c_vals=s2a("BFGS", "LBFGS", "CG"), &
-         enum_desc=s2a("Most efficient minimizer, but only for 'small' systems, "// &
-                       "as it relies on diagonalization of a full Hessian matrix", &
-                       "Limited-memory variant of BFGS suitable for large systems. "// &
-                       "Not as well fine-tuned but can be more robust.", &
-                       "conjugate gradients, robust minimizer (depending on the line search) also OK for large systems"), &
-         enum_i_vals=[default_bfgs_method_id, default_lbfgs_method_id, default_cg_method_id], &
-         default_i_val=default_bfgs_method_id)
+      IF (my_allow_tric) THEN
+         CALL keyword_create( &
+            keyword, __LOCATION__, name="OPTIMIZER", &
+            variants=["MINIMIZER"], &
+            citations=[Byrd1995], &
+            description="Specify which method to use to perform a geometry optimization.", &
+            usage="OPTIMIZER {BFGS|LBFGS|CG|TRIC}", &
+            enum_c_vals=s2a("BFGS", "LBFGS", "CG", "TRIC"), &
+            enum_desc=s2a("Most efficient minimizer, but only for 'small' systems, "// &
+                          "as it relies on diagonalization of a full Hessian matrix", &
+                          "Limited-memory variant of BFGS suitable for large systems. "// &
+                          "Not as well fine-tuned but can be more robust.", &
+                          "conjugate gradients, robust minimizer (depending on the line search) also OK for large systems", &
+                          "Translation-Rotation Internal Coordinates optimizer using native libtric"), &
+            enum_i_vals=[default_bfgs_method_id, default_lbfgs_method_id, default_cg_method_id, &
+                         default_tric_method_id], &
+            default_i_val=default_bfgs_method_id)
+      ELSE
+         CALL keyword_create( &
+            keyword, __LOCATION__, name="OPTIMIZER", &
+            variants=["MINIMIZER"], &
+            citations=[Byrd1995], &
+            description="Specify which method to use to perform a geometry optimization.", &
+            usage="OPTIMIZER {BFGS|LBFGS|CG}", &
+            enum_c_vals=s2a("BFGS", "LBFGS", "CG"), &
+            enum_desc=s2a("Most efficient minimizer, but only for 'small' systems, "// &
+                          "as it relies on diagonalization of a full Hessian matrix", &
+                          "Limited-memory variant of BFGS suitable for large systems. "// &
+                          "Not as well fine-tuned but can be more robust.", &
+                          "conjugate gradients, robust minimizer (depending on the line search) also OK for large systems"), &
+            enum_i_vals=[default_bfgs_method_id, default_lbfgs_method_id, default_cg_method_id], &
+            default_i_val=default_bfgs_method_id)
+      END IF
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -944,6 +978,12 @@ CONTAINS
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
 
+      IF (my_allow_tric) THEN
+         CALL create_tric_section(subsection)
+         CALL section_add_subsection(section, subsection)
+         CALL section_release(subsection)
+      END IF
+
       IF (.NOT. just_optimizers) THEN
          ! Transition states section
          CALL create_ts_section(subsection)
@@ -1026,7 +1066,8 @@ CONTAINS
                                  "upper triangular components during a cell optimization; please "// &
                                  "prepare input accordingly with these three components precisely 0 "// &
                                  "even for cases like the primitive rhombohedral cell of the FCC lattice.", &
-                                 just_optimizers=.TRUE., use_model_hessian=.FALSE.)
+                                 just_optimizers=.TRUE., use_model_hessian=.FALSE., &
+                                 allow_tric=.TRUE.)
 
       NULLIFY (keyword, print_key, subsection)
       CALL keyword_create( &
@@ -1583,6 +1624,242 @@ CONTAINS
       CALL keyword_release(keyword)
 
    END SUBROUTINE create_lbfgs_section
+
+! **************************************************************************************************
+!> \brief creates the TRIC section for native libtric optimization
+!> \param section the section to be created
+! **************************************************************************************************
+   SUBROUTINE create_tric_section(section)
+      TYPE(section_type), POINTER                        :: section
+
+      TYPE(keyword_type), POINTER                        :: keyword
+      TYPE(section_type), POINTER                        :: subsection
+
+      NULLIFY (section, keyword, subsection)
+      CALL section_create(section, __LOCATION__, name="TRIC", &
+                          description="Provides parameters to configure the native TRIC optimizer.", &
+                          n_keywords=0, n_subsections=3, repeats=.FALSE.)
+
+      CALL keyword_create(keyword, __LOCATION__, name="MAX_EVALUATIONS", &
+                          description="Maximum number of total energy/force evaluations including "// &
+                          "the initial geometry and rejected trials. Zero disables the separate "// &
+                          "evaluation cap (only MAX_ITER and consecutive-rejection limits apply).", &
+                          usage="MAX_EVALUATIONS {integer}", &
+                          default_i_val=0)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="MAX_CONSECUTIVE_REJECTS", &
+                          description="Maximum number of consecutive rejected trial geometries before stopping.", &
+                          usage="MAX_CONSECUTIVE_REJECTS {integer}", &
+                          default_i_val=5)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="HESSIAN_MODE", &
+                          description="Selects the internal Hessian approximation used by libtric.", &
+                          usage="HESSIAN_MODE (LBFGS|DENSE)", &
+                          enum_c_vals=s2a("LBFGS", "DENSE"), &
+                          enum_desc=s2a("Use limited-memory BFGS Hessian.", &
+                                        "Use dense quasi-Newton Hessian."), &
+                          enum_i_vals=[tric_hessian_lbfgs, tric_hessian_dense], &
+                          default_i_val=tric_hessian_lbfgs)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="COORDINATE_MODE", &
+                          description="Selects the TRIC DLC solver mode.", &
+                          usage="COORDINATE_MODE (AUTO|BLOCK|GLOBAL)", &
+                          enum_c_vals=s2a("AUTO", "BLOCK", "GLOBAL"), &
+                          enum_desc=s2a("Automatically choose block or global DLC solver.", &
+                                        "Force block-diagonal DLC solver.", &
+                                        "Force global DLC solver."), &
+                          enum_i_vals=[tric_coord_auto, tric_coord_block, tric_coord_global], &
+                          default_i_val=tric_coord_auto)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LBFGS_HISTORY", &
+                          description="Number of L-BFGS history pairs. Zero selects the mode default.", &
+                          usage="LBFGS_HISTORY {integer}", &
+                          default_i_val=0)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="TRUST_INITIAL", &
+                          description="Initial trust radius. For relaxed cells, this is a fixed cap on "// &
+                          "the joint internal-coordinate step. Zero selects the libtric default.", &
+                          usage="TRUST_INITIAL {real}", unit_str="bohr", &
+                          default_r_val=0.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="TRUST_MIN", &
+                          description="Minimum trust radius. Zero selects the libtric default.", &
+                          usage="TRUST_MIN {real}", unit_str="bohr", &
+                          default_r_val=0.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="TRUST_MAX", &
+                          description="Maximum trust radius. Zero selects the libtric default.", &
+                          usage="TRUST_MAX {real}", unit_str="bohr", &
+                          default_r_val=0.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="MAX_DISPLACEMENT", &
+                          description="Maximum per-atom Cartesian step for fixed-cell TRIC. "// &
+                          "Zero selects the libtric default.", &
+                          usage="MAX_DISPLACEMENT {real}", unit_str="bohr", &
+                          default_r_val=0.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="BOND_SCALE", &
+                          description="Covalent radius scale factor for bond graph construction. "// &
+                          "Zero selects the libtric default.", &
+                          usage="BOND_SCALE {real}", &
+                          default_r_val=0.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="ENERGY_TOLERANCE", &
+                          description="Energy acceptance tolerance. Zero selects the libtric default.", &
+                          usage="ENERGY_TOLERANCE {real}", unit_str="hartree", &
+                          default_r_val=0.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="CELL_STIFFNESS", &
+                          description="Initial cell elastic stiffness scale for variable-cell TRIC. "// &
+                          "Zero selects the libtric default.", &
+                          usage="CELL_STIFFNESS {real}", unit_str="au_p", &
+                          default_r_val=0.0_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="CELL_MODE", &
+                          description="Strain subspace mode for CELL_OPT. AUTO derives the strain "// &
+                          "subspace from CP2K CELL_OPT constraints, symmetry, and KEEP_* flags.", &
+                          usage="CELL_MODE (AUTO|FIXED|FULL|Z_ONLY|ORTHORHOMBIC|IN_PLANE_ISOTROPIC|CUSTOM)", &
+                          enum_c_vals=s2a("AUTO", "FIXED", "FULL", "Z_ONLY", "ORTHORHOMBIC", &
+                                          "IN_PLANE_ISOTROPIC", "CUSTOM"), &
+                          enum_desc=s2a("Derive strain subspace from CP2K CELL_OPT settings.", &
+                                        "Freeze all cell degrees of freedom.", &
+                                        "Allow all 6 symmetric strain components.", &
+                                        "Allow only uniaxial zz strain.", &
+                                        "Allow xx, yy, zz strains with no shear.", &
+                                        "Couple xx=yy with independent zz strain.", &
+                                        "Use explicit STRAIN_BASIS or STRAIN_MASK."), &
+                          enum_i_vals=[tric_cell_auto, tric_cell_fixed, tric_cell_full, tric_cell_z_only, &
+                                       tric_cell_orthorhombic, tric_cell_in_plane_iso, tric_cell_custom], &
+                          default_i_val=tric_cell_auto)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="STRAIN_MASK", &
+                          description="Six integer flags (0 or 1) for [xx, yy, zz, xy, xz, yz] "// &
+                          "active strain components when CELL_MODE is CUSTOM.", &
+                          usage="STRAIN_MASK 1 1 1 0 0 0", &
+                          repeats=.FALSE., n_var=6, type_of_var=integer_t, &
+                          default_i_vals=[0, 0, 0, 0, 0, 0])
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="STRAIN_BASIS", &
+                          description="Repeatable 6-component symmetric strain basis tensor "// &
+                          "[exx, eyy, ezz, exy, exz, eyz] when CELL_MODE is CUSTOM.", &
+                          usage="STRAIN_BASIS 1.0 1.0 0.0 0.0 0.0 0.0", &
+                          repeats=.TRUE., n_var=6, type_of_var=real_t)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      ! Single optional &CLUSTER subsection
+      NULLIFY (subsection)
+      CALL section_create(subsection, __LOCATION__, name="CLUSTER", &
+                          description="Defines explicit atomic groups for TRIC. Omit to leave all "// &
+                          "atoms ungrouped (ID 0). Use either one or more LIST entries or a single IDS entry.", &
+                          n_keywords=2, n_subsections=0, repeats=.FALSE.)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LIST", &
+                          description="1-based atom indices (ranges like 2..3 allowed) forming one TRIC cluster. "// &
+                          "Each occurrence is assigned a sequential group ID starting at 1.", &
+                          usage="LIST {integer} .. {integer}", &
+                          repeats=.TRUE., n_var=-1, type_of_var=integer_t)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="IDS", &
+                          description="Per-atom cluster IDs in CP2K atom order (length = natoms). "// &
+                          "0 marks ungrouped atoms; positive integers identify clusters.", &
+                          usage="IDS {integer} .. {integer}", &
+                          repeats=.FALSE., n_var=-1, type_of_var=integer_t)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
+      ! Optional repeatable &PAIR_CUTOFF subsection
+      NULLIFY (subsection)
+      CALL section_create(subsection, __LOCATION__, name="PAIR_CUTOFF", &
+                          description="Overrides the bond detection cutoff for an element pair.", &
+                          n_keywords=2, n_subsections=0, repeats=.TRUE.)
+
+      CALL keyword_create(keyword, __LOCATION__, name="ELEMENTS", &
+                          description="Two element symbols or atomic numbers specifying the pair.", &
+                          usage="ELEMENTS O H", &
+                          repeats=.FALSE., n_var=2, type_of_var=char_t)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="CUTOFF", &
+                          description="Pair bond cutoff distance.", &
+                          usage="CUTOFF {real}", unit_str="bohr", &
+                          repeats=.FALSE., type_of_var=real_t)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
+      ! Optional repeatable &FIXED_FRACTIONAL subsection
+      NULLIFY (subsection)
+      CALL section_create(subsection, __LOCATION__, name="FIXED_FRACTIONAL", &
+                          description="Fixes fractional coordinate components for selected atoms in TRIC.", &
+                          n_keywords=2, n_subsections=0, repeats=.TRUE.)
+
+      CALL keyword_create(keyword, __LOCATION__, name="COMPONENTS_TO_FIX", &
+                          description="Fractional components (X, Y, Z or combinations) to fix.", &
+                          usage="COMPONENTS_TO_FIX (x|y|z|xy|xz|yz|xyz)", &
+                          default_i_val=use_perd_xyz, &
+                          enum_c_vals=s2a("x", "y", "z", "xy", "xz", "yz", "xyz"), &
+                          enum_i_vals=[use_perd_x, use_perd_y, use_perd_z, &
+                                       use_perd_xy, use_perd_xz, use_perd_yz, &
+                                       use_perd_xyz], &
+                          enum_desc=s2a("Fix first fractional component", &
+                                        "Fix second fractional component", &
+                                        "Fix third fractional component", &
+                                        "Fix first and second fractional components", &
+                                        "Fix first and third fractional components", &
+                                        "Fix second and third fractional components", &
+                                        "Fix all three fractional components"), &
+                          repeats=.FALSE.)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LIST", &
+                          description="1-based atom indices (ranges allowed) whose fractional components are fixed.", &
+                          usage="LIST {integer} .. {integer}", &
+                          repeats=.TRUE., n_var=-1, type_of_var=integer_t)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
+   END SUBROUTINE create_tric_section
 
 ! **************************************************************************************************
 !> \brief creates the flexible_partitioning section

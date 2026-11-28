@@ -31,12 +31,14 @@ MODULE geo_opt
    USE hfx_ace_methods,                 ONLY: hfx_ace_set_dynamic_mode
    USE input_constants,                 ONLY: default_bfgs_method_id,&
                                               default_cg_method_id,&
-                                              default_lbfgs_method_id
+                                              default_lbfgs_method_id,&
+                                              default_tric_method_id
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
                                               section_vals_type,&
                                               section_vals_val_get,&
                                               section_vals_val_set
    USE kinds,                           ONLY: dp
+   USE tric_optimizer,                  ONLY: geoopt_tric
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -185,6 +187,9 @@ CONTAINS
       CASE (default_cg_method_id)
          CALL geoopt_cg(force_env, gopt_param, globenv, &
                         geo_section, gopt_env, x0)
+      CASE (default_tric_method_id)
+         CALL geoopt_tric(force_env, gopt_param, globenv, &
+                          geo_section, gopt_env, x0)
       CASE DEFAULT
          CPABORT("Invalid or not yet implemented method for optimization")
       END SELECT

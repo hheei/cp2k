@@ -1,0 +1,15 @@
+@SET PROJECT cluster_list
+@INCLUDE "water_dimer.inc"
+
+&MOTION
+  &GEO_OPT
+    MAX_ITER 3
+    OPTIMIZER TRIC
+    &TRIC
+      &CLUSTER
+        LIST 1..3
+        LIST 4..6
+      &END CLUSTER
+    &END TRIC
+  &END GEO_OPT
+&END MOTION

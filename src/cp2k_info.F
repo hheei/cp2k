@@ -46,7 +46,7 @@ MODULE cp2k_info
 #endif
 
    !!! Keep version in sync with CMakeLists.txt !!!
-   CHARACTER(LEN=*), PARAMETER :: cp2k_version = "CP2K version 2026.2"
+   CHARACTER(LEN=*), PARAMETER :: cp2k_version = "CP2K version 2026.2.1"
    CHARACTER(LEN=*), PARAMETER :: cp2k_year = "2026"
    CHARACTER(LEN=*), PARAMETER :: cp2k_home = "https://www.cp2k.org/"
 
@@ -207,6 +207,9 @@ CONTAINS
 #endif
 #if defined(__PLUMED2)
       flags = TRIM(flags)//" plumed2"
+#endif
+#if defined(__TRIC)
+      flags = TRIM(flags)//" tric"
 #endif
 #if defined(__HAS_IEEE_EXCEPTIONS)
       flags = TRIM(flags)//" has_ieee_exceptions"
