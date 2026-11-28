@@ -48,6 +48,11 @@ MODULE qs_tric_state
                                               pw_env_type
    USE pw_grid_types,                   ONLY: pw_grid_type
    USE pw_types,                        ONLY: pw_r3d_rs_type
+   USE qs_cdft_types,                   ONLY: cdft_checkpoint_capture,&
+                                              cdft_checkpoint_release,&
+                                              cdft_checkpoint_restore,&
+                                              cdft_checkpoint_type,&
+                                              cdft_control_type
    USE qs_density_mixing_types,         ONLY: mixing_storage_release
    USE qs_environment_methods,          ONLY: qs_env_rebuild_pw_env
    USE qs_environment_types,            ONLY: get_qs_env,&
@@ -177,6 +182,7 @@ MODULE qs_tric_state
       REAL(KIND=dp)                                      :: ddapc_strength = 0.0_dp
       LOGICAL                                            :: has_s2_strength = .FALSE.
       REAL(KIND=dp)                                      :: s2_strength = 0.0_dp
+      TYPE(cdft_checkpoint_type)                         :: cdft_snap = cdft_checkpoint_type()
       ! Accepted cell, grid layout, and pool-independent local 3D grid data
       REAL(KIND=dp), DIMENSION(3, 3)                     :: cell_hmat = 0.0_dp
       LOGICAL                                            :: has_grid_layout = .FALSE.
@@ -201,14 +207,16 @@ CONTAINS
 !> \param qs_env ...
 !> \param state ...
 ! **************************************************************************************************
-   SUBROUTINE qs_tric_state_init(qs_env, state)
+   SUBROUTINE qs_tric_state_init(qs_env, state, is_cell_opt)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(qs_tric_state_type), INTENT(INOUT)            :: state
+      LOGICAL, INTENT(IN), OPTIONAL                      :: is_cell_opt
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_tric_state_init'
 
       INTEGER                                            :: handle
-      LOGICAL                                            :: do_kpoints
+      LOGICAL                                            :: do_kpoints, my_is_cell_opt
+      TYPE(cdft_control_type), POINTER                   :: cdft_control
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(section_vals_type), POINTER                   :: dft_section, input
@@ -216,11 +224,14 @@ CONTAINS
       CALL timeset(routineN, handle)
       CPASSERT(ASSOCIATED(qs_env))
 
+      my_is_cell_opt = .FALSE.
+      IF (PRESENT(is_cell_opt)) my_is_cell_opt = is_cell_opt
+
       IF (state%active) THEN
          CALL qs_tric_state_release(state, qs_env=qs_env)
       END IF
 
-      NULLIFY (dft_control, input, dft_section, logger)
+      NULLIFY (cdft_control, dft_control, input, dft_section, logger)
       logger => cp_get_default_logger()
       CALL get_qs_env(qs_env, &
                       dft_control=dft_control, &
@@ -235,8 +246,24 @@ CONTAINS
                        "TRIC Quickstep electronic-state rollback does not support k-point calculations.")
       END IF
       IF (dft_control%qs_control%cdft) THEN
-         CALL cp_abort(__LOCATION__, &
-                       "TRIC Quickstep electronic-state rollback does not support CDFT.")
+         cdft_control => dft_control%qs_control%cdft_control
+         CPASSERT(ASSOCIATED(cdft_control))
+         IF (my_is_cell_opt) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "TRIC Quickstep electronic-state rollback does not support CELL_OPT with CDFT.")
+         END IF
+         IF (cdft_control%do_et .OR. cdft_control%external_control .OR. cdft_control%transfer_pot) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "TRIC Quickstep electronic-state rollback does not support multi-state/shared-potential CDFT.")
+         END IF
+         IF (cdft_control%purge_history) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "TRIC Quickstep electronic-state rollback does not support CDFT PURGE_HISTORY.")
+         END IF
+         IF (cdft_control%reuse_precond) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "TRIC Quickstep electronic-state rollback does not support CDFT REUSE_PRECOND.")
+         END IF
       END IF
       IF (dft_control%qs_control%do_ls_scf) THEN
          CALL cp_abort(__LOCATION__, &
@@ -500,6 +527,7 @@ CONTAINS
       IF (ALLOCATED(state%outer_scf_history)) DEALLOCATE (state%outer_scf_history)
       IF (ALLOCATED(state%gradient_history)) DEALLOCATE (state%gradient_history)
       IF (ALLOCATED(state%variable_history)) DEALLOCATE (state%variable_history)
+      CALL cdft_checkpoint_release(state%cdft_snap)
 
       IF (ALLOCATED(state%rho_r)) THEN
          DO i = 1, SIZE(state%rho_r)
@@ -688,6 +716,13 @@ CONTAINS
                END IF
             END SELECT
          END IF
+      END IF
+
+      IF (dft_control%qs_control%cdft .AND. ASSOCIATED(dft_control%qs_control%cdft_control) .AND. &
+          ASSOCIATED(scf_env) .AND. ASSOCIATED(scf_control)) THEN
+         CALL cdft_checkpoint_capture(dft_control%qs_control%cdft_control, &
+                                      scf_env%outer_scf, scf_control%outer_scf, &
+                                      state%cdft_snap)
       END IF
 
       ! 4. Output-driven density and Hartree grids (pool-independent local 3D buffers)
@@ -888,6 +923,13 @@ CONTAINS
          IF (state%has_s2_strength .AND. ASSOCIATED(dft_control%qs_control%s2_restraint_control)) THEN
             dft_control%qs_control%s2_restraint_control%strength = state%s2_strength
          END IF
+      END IF
+
+      IF (dft_control%qs_control%cdft .AND. ASSOCIATED(dft_control%qs_control%cdft_control) .AND. &
+          ASSOCIATED(scf_env) .AND. ASSOCIATED(scf_control)) THEN
+         CALL cdft_checkpoint_restore(state%cdft_snap, &
+                                      dft_control%qs_control%cdft_control, &
+                                      scf_env%outer_scf, scf_control%outer_scf)
       END IF
 
       ! 5. Invalidate derived trial caches via native Quickstep ownership APIs

@@ -256,7 +256,8 @@ CONTAINS
                                 converged=converged, should_stop=should_stop, total_scf_steps=tsteps)
          ELSE
             ! Third SCF loop needed for CDFT with OT to properly restart OT inner loop
-            CALL cdft_scf(qs_env=qs_env, should_stop=should_stop)
+            CALL cdft_scf(qs_env=qs_env, should_stop=should_stop, &
+                          has_converged=converged, total_scf_steps=tsteps)
          END IF
 
          ! If SCF has not converged, then we should not start MP2
@@ -1159,9 +1160,11 @@ CONTAINS
 !>      12.2015 Created
 !> \author Nico Holmberg
 ! **************************************************************************************************
-   SUBROUTINE cdft_scf(qs_env, should_stop)
+   SUBROUTINE cdft_scf(qs_env, should_stop, has_converged, total_scf_steps)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       LOGICAL, INTENT(OUT)                               :: should_stop
+      LOGICAL, INTENT(OUT), OPTIONAL                     :: has_converged
+      INTEGER, INTENT(OUT), OPTIONAL                     :: total_scf_steps
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'cdft_scf'
 
@@ -1217,6 +1220,8 @@ CONTAINS
          reuse_precond = .FALSE.
          cdft_control%nreused = 0
       END IF
+      converged = .FALSE.
+      cdft_loop_converged = .FALSE.
       cdft_outer_loop: DO
          ! Change outer_scf settings to OT settings
          CALL outer_loop_switch(scf_env, scf_control, cdft_control, cdft2ot)
@@ -1272,6 +1277,20 @@ CONTAINS
          CALL outer_loop_update_qs_env(qs_env, scf_env)
          CALL qs_ks_did_change(ks_env, potential_changed=.TRUE.)
       END DO cdft_outer_loop
+
+      converged = converged .AND. cdft_loop_converged
+      IF (PRESENT(has_converged)) has_converged = converged
+      IF (PRESENT(total_scf_steps)) total_scf_steps = cdft_control%total_steps
+
+      IF (.NOT. converged) THEN
+         IF (scf_control%ignore_convergence_failure .OR. should_stop) THEN
+            CALL cp_warn(__LOCATION__, "CDFT SCF run NOT converged")
+         ELSE
+            CALL cp_abort(__LOCATION__, &
+                          "CDFT SCF run NOT converged. To continue the calculation "// &
+                          "regardless, please set the keyword IGNORE_CONVERGENCE_FAILURE.")
+         END IF
+      END IF
 
       cdft_control%ienergy = cdft_control%ienergy + 1
 

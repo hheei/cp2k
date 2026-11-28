@@ -23,6 +23,7 @@ PROGRAM tric_unittest
                                               cell_sym_tetragonal_ab,&
                                               cell_sym_triclinic,&
                                               cell_type
+   USE cp_control_types,                ONLY: dft_control_type
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
                                               cp_logger_type
    USE cp_output_handling,              ONLY: cp_add_iter_level,&
@@ -74,17 +75,20 @@ PROGRAM tric_unittest
    USE particle_types,                  ONLY: particle_type
    USE pw_env_types,                    ONLY: pw_env_type
    USE pw_types,                        ONLY: pw_r3d_rs_type
+   USE qs_cdft_types,                   ONLY: cdft_control_type
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
    USE qs_mo_types,                     ONLY: mo_set_type
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
+   USE qs_scf_types,                    ONLY: qs_scf_env_type
    USE qs_tric_state,                   ONLY: qs_tric_state_get_stats,&
                                               qs_tric_state_init,&
                                               qs_tric_state_release,&
                                               qs_tric_state_resolve,&
                                               qs_tric_state_type,&
                                               qs_tric_state_write_outputs
+   USE scf_control_types,               ONLY: scf_control_type
    USE tric_interface,                  ONLY: TRIC_STATUS_OK,&
                                               tric_create_f,&
                                               tric_destroy_f,&
@@ -133,6 +137,12 @@ PROGRAM tric_unittest
    IF (has_basis .AND. has_pot) THEN
       CALL test_qs_cell_opt_changed_fft_rollback(para_env, TRIM(data_dir), use_cell_ref=.FALSE.)
       CALL test_qs_cell_opt_changed_fft_rollback(para_env, TRIM(data_dir), use_cell_ref=.TRUE.)
+      CALL test_qs_cdft_rollback_equivalence(para_env, TRIM(data_dir), "HIRSHFELD", &
+                                             test_jac_restart=.FALSE.)
+      CALL test_qs_cdft_rollback_equivalence(para_env, TRIM(data_dir), "BECKE", &
+                                             test_jac_restart=.FALSE.)
+      CALL test_qs_cdft_rollback_equivalence(para_env, TRIM(data_dir), "HIRSHFELD", &
+                                             test_jac_restart=.TRUE.)
    END IF
 
    IF (para_env%is_source()) THEN
@@ -1063,5 +1073,342 @@ CONTAINS
       END IF
 
    END SUBROUTINE test_qs_cell_opt_changed_fft_rollback
+
+! **************************************************************************************************
+!> \brief Verifies CDFT rollback equivalence: (A -> reject B x2 -> eval C) == (A -> eval C),
+!>        including unconsumed jacobian_vector preservation when test_jac_restart is enabled.
+! **************************************************************************************************
+   SUBROUTINE test_qs_cdft_rollback_equivalence(para_env, data_dir, constraint_kind, test_jac_restart)
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      CHARACTER(LEN=*), INTENT(IN)                       :: data_dir, constraint_kind
+      LOGICAL, INTENT(IN)                                :: test_jac_restart
+
+      INTEGER, PARAMETER                                 :: nat = 6
+
+      CHARACTER(LEN=default_path_length)                 :: inp_file, out_file, proj_rb, proj_ref
+      INTEGER                                            :: env_rb, env_ref, f_handle, i, ierr, &
+                                                            ien_rb, ien_ref, ijac_rb(2), &
+                                                            ijac_ref(2), trial, unit_nr
+      LOGICAL                                            :: had_jvec_a, had_jvec_after_rb
+      REAL(KIND=dp)                                      :: e_rb, e_ref, f_diff, f_rb(3, nat), &
+                                                            f_ref(3, nat), str_rb, str_ref, &
+                                                            val_rb, val_ref, xyz_a(3, nat), &
+                                                            xyz_b(3, nat), xyz_c(3, nat)
+      TYPE(cdft_control_type), POINTER                   :: cdft_ctrl
+      TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(dft_control_type), POINTER                    :: dft_ctrl
+      TYPE(f_env_type), POINTER                          :: f_env
+      TYPE(force_env_type), POINTER                      :: force_env
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(qs_scf_env_type), POINTER                     :: scf_env
+      TYPE(qs_tric_state_type)                           :: qs_state
+      TYPE(scf_control_type), POINTER                    :: scf_ctrl
+      TYPE(section_type), POINTER                        :: root_section
+
+      IF (test_jac_restart) THEN
+         proj_rb = "/tmp/tric_cdft_jvec_rb"
+         proj_ref = "/tmp/tric_cdft_jvec_ref"
+      ELSE IF (TRIM(constraint_kind) == "HIRSHFELD") THEN
+         proj_rb = "/tmp/tric_cdft_hirsh_rb"
+         proj_ref = "/tmp/tric_cdft_hirsh_ref"
+      ELSE
+         proj_rb = "/tmp/tric_cdft_becke_rb"
+         proj_ref = "/tmp/tric_cdft_becke_ref"
+      END IF
+
+      ! Helper write of identical CDFT input for both rollback and reference runs
+      DO i = 1, 2
+         IF (i == 1) THEN
+            inp_file = TRIM(proj_rb)//".inp"
+         ELSE
+            inp_file = TRIM(proj_ref)//".inp"
+         END IF
+         IF (para_env%is_source()) THEN
+            OPEN (NEWUNIT=unit_nr, FILE=TRIM(inp_file), STATUS="REPLACE", ACTION="WRITE")
+            WRITE (unit_nr, '(A)') "&GLOBAL"
+            IF (i == 1) THEN
+               WRITE (unit_nr, '(A)') "  PROJECT "//TRIM(proj_rb)
+            ELSE
+               WRITE (unit_nr, '(A)') "  PROJECT "//TRIM(proj_ref)
+            END IF
+            WRITE (unit_nr, '(A)') "  RUN_TYPE GEO_OPT"
+            WRITE (unit_nr, '(A)') "  PRINT_LEVEL LOW"
+            WRITE (unit_nr, '(A)') "&END GLOBAL"
+            WRITE (unit_nr, '(A)') "&MOTION"
+            WRITE (unit_nr, '(A)') "  &GEO_OPT"
+            WRITE (unit_nr, '(A)') "    OPTIMIZER TRIC"
+            WRITE (unit_nr, '(A)') "    MAX_ITER 2"
+            WRITE (unit_nr, '(A)') "  &END GEO_OPT"
+            WRITE (unit_nr, '(A)') "&END MOTION"
+            WRITE (unit_nr, '(A)') "&FORCE_EVAL"
+            WRITE (unit_nr, '(A)') "  METHOD Quickstep"
+            WRITE (unit_nr, '(A)') "  &DFT"
+            WRITE (unit_nr, '(A)') "    BASIS_SET_FILE_NAME "//TRIM(data_dir)//"/BASIS_MOLOPT"
+            WRITE (unit_nr, '(A)') "    POTENTIAL_FILE_NAME "//TRIM(data_dir)//"/GTH_POTENTIALS"
+            WRITE (unit_nr, '(A)') "    CHARGE 1"
+            WRITE (unit_nr, '(A)') "    UKS T"
+            WRITE (unit_nr, '(A)') "    MULTIPLICITY 2"
+            WRITE (unit_nr, '(A)') "    &MGRID"
+            WRITE (unit_nr, '(A)') "      CUTOFF 160"
+            WRITE (unit_nr, '(A)') "      REL_CUTOFF 40"
+            WRITE (unit_nr, '(A)') "    &END MGRID"
+            WRITE (unit_nr, '(A)') "    &QS"
+            WRITE (unit_nr, '(A)') "      EPS_DEFAULT 1.0E-10"
+            WRITE (unit_nr, '(A)') "      &CDFT"
+            WRITE (unit_nr, '(A)') "        TYPE_OF_CONSTRAINT "//TRIM(constraint_kind)
+            WRITE (unit_nr, '(A)') "        STRENGTH 0.0"
+            IF (test_jac_restart) THEN
+               WRITE (unit_nr, '(A)') "        TARGET 7.5"
+            ELSE
+               WRITE (unit_nr, '(A)') "        TARGET 7.2"
+            END IF
+            WRITE (unit_nr, '(A)') "        &ATOM_GROUP"
+            WRITE (unit_nr, '(A)') "          ATOMS 1 2 3"
+            WRITE (unit_nr, '(A)') "          COEFF 1 1 1"
+            WRITE (unit_nr, '(A)') "          CONSTRAINT_TYPE CHARGE"
+            WRITE (unit_nr, '(A)') "        &END ATOM_GROUP"
+            IF (TRIM(constraint_kind) == "HIRSHFELD") THEN
+               WRITE (unit_nr, '(A)') "        &HIRSHFELD_CONSTRAINT"
+               WRITE (unit_nr, '(A)') "          SHAPE_FUNCTION GAUSSIAN"
+               WRITE (unit_nr, '(A)') "          GAUSSIAN_SHAPE DEFAULT"
+               WRITE (unit_nr, '(A)') "        &END HIRSHFELD_CONSTRAINT"
+            ELSE
+               WRITE (unit_nr, '(A)') "        &BECKE_CONSTRAINT"
+               WRITE (unit_nr, '(A)') "          CUTOFF_TYPE GLOBAL"
+               WRITE (unit_nr, '(A)') "          GLOBAL_CUTOFF 3.0"
+               WRITE (unit_nr, '(A)') "        &END BECKE_CONSTRAINT"
+            END IF
+            WRITE (unit_nr, '(A)') "        &OUTER_SCF ON"
+            WRITE (unit_nr, '(A)') "          TYPE CDFT_CONSTRAINT"
+            IF (test_jac_restart) THEN
+               WRITE (unit_nr, '(A)') "          EPS_SCF 0.30"
+            ELSE
+               WRITE (unit_nr, '(A)') "          EPS_SCF 1.0E-4"
+            END IF
+            WRITE (unit_nr, '(A)') "          MAX_SCF 25"
+            IF (TRIM(constraint_kind) == "BECKE") THEN
+               WRITE (unit_nr, '(A)') "          OPTIMIZER BISECT"
+               WRITE (unit_nr, '(A)') "          BISECT_TRUST_COUNT 8"
+               WRITE (unit_nr, '(A)') "          STEP_SIZE -0.2"
+            ELSE
+               WRITE (unit_nr, '(A)') "          OPTIMIZER BROYDEN"
+               WRITE (unit_nr, '(A)') "          STEP_SIZE -0.5"
+               WRITE (unit_nr, '(A)') "          &CDFT_OPT"
+               WRITE (unit_nr, '(A)') "            BROYDEN_TYPE BT1"
+               WRITE (unit_nr, '(A)') "            JACOBIAN_STEP 1.0E-2"
+               WRITE (unit_nr, '(A)') "            JACOBIAN_FREQ 10 3"
+               IF (test_jac_restart) THEN
+                  WRITE (unit_nr, '(A)') "            JACOBIAN_RESTART T"
+                  WRITE (unit_nr, '(A)') "            JACOBIAN_VECTOR -0.1"
+               END IF
+               WRITE (unit_nr, '(A)') "          &END CDFT_OPT"
+            END IF
+            WRITE (unit_nr, '(A)') "        &END OUTER_SCF"
+            WRITE (unit_nr, '(A)') "      &END CDFT"
+            WRITE (unit_nr, '(A)') "    &END QS"
+            WRITE (unit_nr, '(A)') "    &SCF"
+            WRITE (unit_nr, '(A)') "      SCF_GUESS ATOMIC"
+            WRITE (unit_nr, '(A)') "      EPS_SCF 1.0E-6"
+            WRITE (unit_nr, '(A)') "      MAX_SCF 40"
+            WRITE (unit_nr, '(A)') "      &OT"
+            IF (TRIM(constraint_kind) == "BECKE") THEN
+               WRITE (unit_nr, '(A)') "        MINIMIZER CG"
+               WRITE (unit_nr, '(A)') "        LINESEARCH 2PNT"
+            ELSE
+               WRITE (unit_nr, '(A)') "        MINIMIZER DIIS"
+            END IF
+            WRITE (unit_nr, '(A)') "        PRECONDITIONER FULL_SINGLE_INVERSE"
+            WRITE (unit_nr, '(A)') "      &END OT"
+            WRITE (unit_nr, '(A)') "      &OUTER_SCF"
+            WRITE (unit_nr, '(A)') "        EPS_SCF 1.0E-6"
+            WRITE (unit_nr, '(A)') "        MAX_SCF 10"
+            WRITE (unit_nr, '(A)') "      &END OUTER_SCF"
+            WRITE (unit_nr, '(A)') "    &END SCF"
+            WRITE (unit_nr, '(A)') "    &XC"
+            WRITE (unit_nr, '(A)') "      &XC_FUNCTIONAL PBE"
+            WRITE (unit_nr, '(A)') "      &END XC_FUNCTIONAL"
+            WRITE (unit_nr, '(A)') "    &END XC"
+            WRITE (unit_nr, '(A)') "  &END DFT"
+            WRITE (unit_nr, '(A)') "  &SUBSYS"
+            WRITE (unit_nr, '(A)') "    &CELL"
+            WRITE (unit_nr, '(A)') "      ABC 9.0 9.0 9.0"
+            WRITE (unit_nr, '(A)') "    &END CELL"
+            WRITE (unit_nr, '(A)') "    &COORD"
+            WRITE (unit_nr, '(A)') "      O  2.500000  4.000000  2.500000"
+            WRITE (unit_nr, '(A)') "      H  3.460000  4.000000  2.500000"
+            WRITE (unit_nr, '(A)') "      H  2.260000  4.920000  2.500000"
+            WRITE (unit_nr, '(A)') "      O  5.600000  4.000000  2.500000"
+            WRITE (unit_nr, '(A)') "      H  6.560000  4.000000  2.500000"
+            WRITE (unit_nr, '(A)') "      H  5.360000  4.920000  2.500000"
+            WRITE (unit_nr, '(A)') "    &END COORD"
+            WRITE (unit_nr, '(A)') "    &KIND H"
+            WRITE (unit_nr, '(A)') "      BASIS_SET SZV-MOLOPT-GTH"
+            WRITE (unit_nr, '(A)') "      POTENTIAL GTH-PBE-q1"
+            WRITE (unit_nr, '(A)') "    &END KIND"
+            WRITE (unit_nr, '(A)') "    &KIND O"
+            WRITE (unit_nr, '(A)') "      BASIS_SET SZV-MOLOPT-GTH"
+            WRITE (unit_nr, '(A)') "      POTENTIAL GTH-PBE-q6"
+            WRITE (unit_nr, '(A)') "    &END KIND"
+            WRITE (unit_nr, '(A)') "  &END SUBSYS"
+            WRITE (unit_nr, '(A)') "&END FORCE_EVAL"
+            CLOSE (unit_nr)
+         END IF
+      END DO
+      CALL para_env%sync()
+
+      ! ---- Path 1: A -> reject B (twice) -> eval C ----
+      inp_file = TRIM(proj_rb)//".inp"
+      out_file = TRIM(proj_rb)//".out"
+      NULLIFY (root_section)
+      CALL create_cp2k_root_section(root_section)
+      CALL create_force_env(env_rb, root_section, TRIM(inp_file), TRIM(out_file), ierr=ierr)
+      CALL section_release(root_section)
+      IF (ierr /= 0) CPABORT("create_force_env failed for CDFT rollback path.")
+
+      CALL f_env_add_defaults(env_rb, f_env, f_handle)
+      force_env => f_env%force_env
+      qs_env => force_env%qs_env
+      logger => cp_get_default_logger()
+      CALL cp_add_iter_level(logger%iter_info, "GEO_OPT")
+      CALL cp_iterate(logger%iter_info, iter_nr=0, last=.FALSE.)
+
+      CALL qs_tric_state_init(qs_env, qs_state, is_cell_opt=.FALSE.)
+
+      ! Evaluate and accept A
+      CALL force_env_calc_energy_force(force_env, calc_force=.TRUE.)
+      CALL qs_tric_state_resolve(qs_env, qs_state, accepted=.TRUE.)
+
+      CALL get_qs_env(qs_env, particle_set=particle_set, dft_control=dft_ctrl, &
+                      scf_env=scf_env, scf_control=scf_ctrl)
+      cdft_ctrl => dft_ctrl%qs_control%cdft_control
+      DO i = 1, nat
+         xyz_a(1:3, i) = particle_set(i)%r(1:3)
+      END DO
+      xyz_b = xyz_a
+      xyz_b(1, 4:6) = xyz_a(1, 4:6) - 0.45_dp ! substantial rejected move
+      xyz_c = xyz_a
+      xyz_c(1, 4:6) = xyz_a(1, 4:6) + 0.18_dp ! clean follow-up step C
+
+      had_jvec_a = .FALSE.
+      IF (ASSOCIATED(scf_ctrl%outer_scf%cdft_opt_control)) THEN
+         had_jvec_a = scf_ctrl%outer_scf%cdft_opt_control%jacobian_restart .AND. &
+                      ASSOCIATED(scf_ctrl%outer_scf%cdft_opt_control%jacobian_vector)
+      END IF
+      IF (test_jac_restart .AND. .NOT. had_jvec_a) THEN
+         CPABORT("Expected unconsumed jacobian_vector after step-0 convergence.")
+      END IF
+
+      ! Evaluate and reject B twice (consecutive rejections)
+      DO trial = 1, 2
+         DO i = 1, nat
+            particle_set(i)%r(1:3) = xyz_b(1:3, i)
+         END DO
+         CALL force_env_calc_energy_force(force_env, calc_force=.TRUE.)
+         ! Roll back geometry then Quickstep + CDFT state
+         DO i = 1, nat
+            particle_set(i)%r(1:3) = xyz_a(1:3, i)
+         END DO
+         CALL qs_tric_state_resolve(qs_env, qs_state, accepted=.FALSE.)
+
+         IF (test_jac_restart) THEN
+            had_jvec_after_rb = scf_ctrl%outer_scf%cdft_opt_control%jacobian_restart .AND. &
+                                ASSOCIATED(scf_ctrl%outer_scf%cdft_opt_control%jacobian_vector)
+            IF (.NOT. had_jvec_after_rb) THEN
+               CPABORT("CDFT rollback failed to restore unconsumed jacobian_vector.")
+            END IF
+         END IF
+      END DO
+
+      ! Evaluate C after rollback
+      DO i = 1, nat
+         particle_set(i)%r(1:3) = xyz_c(1:3, i)
+      END DO
+      CALL force_env_calc_energy_force(force_env, calc_force=.TRUE.)
+      CALL force_env_get(force_env, potential_energy=e_rb)
+      DO i = 1, nat
+         f_rb(1:3, i) = particle_set(i)%f(1:3)
+      END DO
+      str_rb = cdft_ctrl%strength(1)
+      val_rb = cdft_ctrl%value(1)
+      ien_rb = cdft_ctrl%ienergy
+      ijac_rb(:) = 0
+      IF (ASSOCIATED(scf_ctrl%outer_scf%cdft_opt_control)) THEN
+         ijac_rb(:) = scf_ctrl%outer_scf%cdft_opt_control%ijacobian(:)
+      END IF
+
+      CALL qs_tric_state_release(qs_state, qs_env=qs_env)
+      CALL cp_rm_iter_level(logger%iter_info, "GEO_OPT")
+      CALL f_env_rm_defaults(f_env, ierr, f_handle)
+      IF (ierr /= 0) CPABORT("f_env_rm_defaults failed (CDFT rb).")
+      CALL destroy_force_env(env_rb, ierr=ierr)
+      IF (ierr /= 0) CPABORT("destroy_force_env failed (CDFT rb).")
+
+      ! ---- Path 2: Fresh reference A -> directly eval same C ----
+      inp_file = TRIM(proj_ref)//".inp"
+      out_file = TRIM(proj_ref)//".out"
+      NULLIFY (root_section)
+      CALL create_cp2k_root_section(root_section)
+      CALL create_force_env(env_ref, root_section, TRIM(inp_file), TRIM(out_file), ierr=ierr)
+      CALL section_release(root_section)
+      IF (ierr /= 0) CPABORT("create_force_env failed for CDFT reference path.")
+
+      CALL f_env_add_defaults(env_ref, f_env, f_handle)
+      force_env => f_env%force_env
+      qs_env => force_env%qs_env
+      logger => cp_get_default_logger()
+      CALL cp_add_iter_level(logger%iter_info, "GEO_OPT")
+      CALL cp_iterate(logger%iter_info, iter_nr=0, last=.FALSE.)
+
+      CALL force_env_calc_energy_force(force_env, calc_force=.TRUE.)
+      CALL get_qs_env(qs_env, particle_set=particle_set, dft_control=dft_ctrl, &
+                      scf_control=scf_ctrl)
+      cdft_ctrl => dft_ctrl%qs_control%cdft_control
+      DO i = 1, nat
+         particle_set(i)%r(1:3) = xyz_c(1:3, i)
+      END DO
+      CALL force_env_calc_energy_force(force_env, calc_force=.TRUE.)
+      CALL force_env_get(force_env, potential_energy=e_ref)
+      DO i = 1, nat
+         f_ref(1:3, i) = particle_set(i)%f(1:3)
+      END DO
+      str_ref = cdft_ctrl%strength(1)
+      val_ref = cdft_ctrl%value(1)
+      ien_ref = cdft_ctrl%ienergy
+      ijac_ref(:) = 0
+      IF (ASSOCIATED(scf_ctrl%outer_scf%cdft_opt_control)) THEN
+         ijac_ref(:) = scf_ctrl%outer_scf%cdft_opt_control%ijacobian(:)
+      END IF
+
+      CALL cp_rm_iter_level(logger%iter_info, "GEO_OPT")
+      CALL f_env_rm_defaults(f_env, ierr, f_handle)
+      IF (ierr /= 0) CPABORT("f_env_rm_defaults failed (CDFT ref).")
+      CALL destroy_force_env(env_ref, ierr=ierr)
+      IF (ierr /= 0) CPABORT("destroy_force_env failed (CDFT ref).")
+
+      ! Assert equivalence between (A -> reject B x2 -> eval C) and (A -> eval C)
+      ! within outer CDFT convergence tolerance (EPS_SCF = 1e-4)
+      f_diff = MAXVAL(ABS(f_rb - f_ref))
+      IF (ABS(e_rb - e_ref) > 1.0E-8_dp) &
+         CPABORT("CDFT rollback energy mismatch: (A->reject B->C) /= (A->C).")
+      IF (f_diff > 1.0E-4_dp) &
+         CPABORT("CDFT rollback force mismatch: (A->reject B->C) /= (A->C).")
+      IF (ABS(str_rb - str_ref) > 2.0E-4_dp) &
+         CPABORT("CDFT rollback strength mismatch: (A->reject B->C) /= (A->C).")
+      IF (ABS(val_rb - val_ref) > 2.0E-4_dp) &
+         CPABORT("CDFT rollback constraint value mismatch: (A->reject B->C) /= (A->C).")
+      IF (ien_rb /= ien_ref) &
+         CPABORT("CDFT rollback ienergy mismatch: (A->reject B->C) /= (A->C).")
+      IF (ANY(ijac_rb /= ijac_ref)) &
+         CPABORT("CDFT rollback ijacobian mismatch: (A->reject B->C) /= (A->C).")
+
+      IF (para_env%is_source()) THEN
+         WRITE (*, '(A,A,L1,A,ES10.2,A,ES10.2,A,ES10.2)') &
+            "  [PASS] QS CDFT rollback equivalence (", TRIM(constraint_kind), &
+            test_jac_restart, "): |dE|=", ABS(e_rb - e_ref), &
+            " |dF|=", f_diff, " |dStrength|=", ABS(str_rb - str_ref)
+      END IF
+
+   END SUBROUTINE test_qs_cdft_rollback_equivalence
 
 END PROGRAM tric_unittest

@@ -31,11 +31,15 @@ MODULE qs_cdft_opt_types
 
    ! Public data types
 
-   PUBLIC :: cdft_opt_type
+   PUBLIC :: cdft_opt_checkpoint_type, &
+             cdft_opt_type
 
    ! Public subroutines
 
-   PUBLIC :: cdft_opt_type_create, &
+   PUBLIC :: cdft_opt_checkpoint_capture, &
+             cdft_opt_checkpoint_release, &
+             cdft_opt_checkpoint_restore, &
+             cdft_opt_type_create, &
              cdft_opt_type_release, &
              cdft_opt_type_read, &
              cdft_opt_type_write, &
@@ -80,6 +84,17 @@ MODULE qs_cdft_opt_types
       INTEGER                              :: ijacobian(2) = -1
       INTEGER                              :: max_ls = -1
    END TYPE cdft_opt_type
+
+   TYPE cdft_opt_checkpoint_type
+      LOGICAL                              :: associated_opt = .FALSE.
+      LOGICAL                              :: build_jacobian = .FALSE.
+      LOGICAL                              :: broyden_update = .FALSE.
+      LOGICAL                              :: jacobian_restart = .FALSE.
+      REAL(KIND=dp)                        :: newton_step = 0.0_dp
+      INTEGER                              :: ijacobian(2) = 0
+      REAL(KIND=dp), DIMENSION(:), &
+         ALLOCATABLE                       :: jacobian_vector
+   END TYPE cdft_opt_checkpoint_type
 
 CONTAINS
 
@@ -338,5 +353,83 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE cdft_opt_type_copy
+
+! **************************************************************************************************
+!> \brief Captures mutable cross-step state of cdft_opt_type without mutating the source object.
+!> \param cdft_opt_control ...
+!> \param checkpoint ...
+! **************************************************************************************************
+   SUBROUTINE cdft_opt_checkpoint_capture(cdft_opt_control, checkpoint)
+      TYPE(cdft_opt_type), POINTER                       :: cdft_opt_control
+      TYPE(cdft_opt_checkpoint_type), INTENT(INOUT)      :: checkpoint
+
+      IF (ALLOCATED(checkpoint%jacobian_vector)) DEALLOCATE (checkpoint%jacobian_vector)
+      IF (.NOT. ASSOCIATED(cdft_opt_control)) THEN
+         checkpoint%associated_opt = .FALSE.
+         RETURN
+      END IF
+
+      checkpoint%associated_opt = .TRUE.
+      checkpoint%build_jacobian = cdft_opt_control%build_jacobian
+      checkpoint%broyden_update = cdft_opt_control%broyden_update
+      checkpoint%jacobian_restart = cdft_opt_control%jacobian_restart
+      checkpoint%newton_step = cdft_opt_control%newton_step
+      checkpoint%ijacobian(:) = cdft_opt_control%ijacobian(:)
+      IF (ASSOCIATED(cdft_opt_control%jacobian_vector)) THEN
+         ALLOCATE (checkpoint%jacobian_vector(SIZE(cdft_opt_control%jacobian_vector)))
+         checkpoint%jacobian_vector(:) = cdft_opt_control%jacobian_vector(:)
+      END IF
+
+   END SUBROUTINE cdft_opt_checkpoint_capture
+
+! **************************************************************************************************
+!> \brief Restores mutable cross-step state of cdft_opt_type from a checkpoint.
+!> \param checkpoint ...
+!> \param cdft_opt_control ...
+! **************************************************************************************************
+   SUBROUTINE cdft_opt_checkpoint_restore(checkpoint, cdft_opt_control)
+      TYPE(cdft_opt_checkpoint_type), INTENT(IN)         :: checkpoint
+      TYPE(cdft_opt_type), POINTER                       :: cdft_opt_control
+
+      IF (.NOT. checkpoint%associated_opt) THEN
+         IF (ASSOCIATED(cdft_opt_control)) CALL cdft_opt_type_release(cdft_opt_control)
+         RETURN
+      END IF
+
+      CPASSERT(ASSOCIATED(cdft_opt_control))
+      cdft_opt_control%build_jacobian = checkpoint%build_jacobian
+      cdft_opt_control%broyden_update = checkpoint%broyden_update
+      cdft_opt_control%jacobian_restart = checkpoint%jacobian_restart
+      cdft_opt_control%newton_step = checkpoint%newton_step
+      cdft_opt_control%ijacobian(:) = checkpoint%ijacobian(:)
+      IF (ALLOCATED(checkpoint%jacobian_vector)) THEN
+         IF (ASSOCIATED(cdft_opt_control%jacobian_vector)) THEN
+            IF (SIZE(cdft_opt_control%jacobian_vector) /= SIZE(checkpoint%jacobian_vector)) THEN
+               DEALLOCATE (cdft_opt_control%jacobian_vector)
+               ALLOCATE (cdft_opt_control%jacobian_vector(SIZE(checkpoint%jacobian_vector)))
+            END IF
+         ELSE
+            ALLOCATE (cdft_opt_control%jacobian_vector(SIZE(checkpoint%jacobian_vector)))
+         END IF
+         cdft_opt_control%jacobian_vector(:) = checkpoint%jacobian_vector(:)
+      ELSE
+         IF (ASSOCIATED(cdft_opt_control%jacobian_vector)) THEN
+            DEALLOCATE (cdft_opt_control%jacobian_vector)
+         END IF
+      END IF
+
+   END SUBROUTINE cdft_opt_checkpoint_restore
+
+! **************************************************************************************************
+!> \brief Releases storage held by a cdft_opt_checkpoint_type.
+!> \param checkpoint ...
+! **************************************************************************************************
+   SUBROUTINE cdft_opt_checkpoint_release(checkpoint)
+      TYPE(cdft_opt_checkpoint_type), INTENT(INOUT)      :: checkpoint
+
+      IF (ALLOCATED(checkpoint%jacobian_vector)) DEALLOCATE (checkpoint%jacobian_vector)
+      checkpoint%associated_opt = .FALSE.
+
+   END SUBROUTINE cdft_opt_checkpoint_release
 
 END MODULE qs_cdft_opt_types

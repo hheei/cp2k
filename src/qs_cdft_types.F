@@ -28,7 +28,11 @@ MODULE qs_cdft_types
    USE outer_scf_control_types,         ONLY: outer_scf_control_type,&
                                               qs_outer_scf_type
    USE pw_types,                        ONLY: pw_r3d_rs_type
-   USE qs_cdft_opt_types,               ONLY: cdft_opt_type_release
+   USE qs_cdft_opt_types,               ONLY: cdft_opt_checkpoint_capture,&
+                                              cdft_opt_checkpoint_release,&
+                                              cdft_opt_checkpoint_restore,&
+                                              cdft_opt_checkpoint_type,&
+                                              cdft_opt_type_release
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -258,18 +262,37 @@ MODULE qs_cdft_types
       TYPE(pw_r3d_rs_type)                 :: hw_rho_total = pw_r3d_rs_type()
    END TYPE cdft_control_type
 
+   TYPE cdft_checkpoint_type
+      LOGICAL                                      :: active = .FALSE.
+      INTEGER                                      :: ienergy = 0
+      REAL(KIND=dp), DIMENSION(:), ALLOCATABLE     :: strength
+      REAL(KIND=dp), DIMENSION(:), ALLOCATABLE     :: value
+      LOGICAL                                      :: has_constraint_inv_jac = .FALSE.
+      LOGICAL                                      :: constraint_deallocate_jacobian = .FALSE.
+      REAL(KIND=dp), DIMENSION(:, :), ALLOCATABLE  :: constraint_inv_jacobian
+      LOGICAL                                      :: has_scf_inv_jac = .FALSE.
+      LOGICAL                                      :: scf_deallocate_jacobian = .FALSE.
+      REAL(KIND=dp), DIMENSION(:, :), ALLOCATABLE  :: scf_inv_jacobian
+      TYPE(cdft_opt_checkpoint_type)               :: constraint_opt = cdft_opt_checkpoint_type()
+      TYPE(cdft_opt_checkpoint_type)               :: active_opt = cdft_opt_checkpoint_type()
+   END TYPE cdft_checkpoint_type
+
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_cdft_types'
 
    ! Public data types
 
    PUBLIC :: becke_constraint_type, &
+             cdft_checkpoint_type, &
              cdft_control_type, &
              cdft_group_type, &
              hirshfeld_constraint_type
 
    ! Public subroutines
 
-   PUBLIC :: cdft_control_create, &
+   PUBLIC :: cdft_checkpoint_capture, &
+             cdft_checkpoint_release, &
+             cdft_checkpoint_restore, &
+             cdft_control_create, &
              cdft_control_release
 
 CONTAINS
@@ -548,5 +571,177 @@ CONTAINS
       CALL release_hirshfeld_type(hirshfeld_control%hirshfeld_env)
 
    END SUBROUTINE hirshfeld_control_release
+
+! **************************************************************************************************
+!> \brief Captures cross-step mutable CDFT state (multipliers, value, ienergy, active+stash
+!>        inverse Jacobians and cdft_opt_control) without duplicating transient working arrays.
+!> \param cdft_control ...
+!> \param outer_scf ...
+!> \param outer_scf_control ...
+!> \param checkpoint ...
+! **************************************************************************************************
+   SUBROUTINE cdft_checkpoint_capture(cdft_control, outer_scf, outer_scf_control, checkpoint)
+      TYPE(cdft_control_type), INTENT(IN)                :: cdft_control
+      TYPE(qs_outer_scf_type), INTENT(IN)                :: outer_scf
+      TYPE(outer_scf_control_type), INTENT(IN)           :: outer_scf_control
+      TYPE(cdft_checkpoint_type), INTENT(INOUT)          :: checkpoint
+
+      checkpoint%active = .TRUE.
+      checkpoint%ienergy = cdft_control%ienergy
+
+      IF (ASSOCIATED(cdft_control%strength)) THEN
+         IF (ALLOCATED(checkpoint%strength)) THEN
+            IF (SIZE(checkpoint%strength) /= SIZE(cdft_control%strength)) DEALLOCATE (checkpoint%strength)
+         END IF
+         IF (.NOT. ALLOCATED(checkpoint%strength)) ALLOCATE (checkpoint%strength(SIZE(cdft_control%strength)))
+         checkpoint%strength(:) = cdft_control%strength(:)
+      ELSE IF (ALLOCATED(checkpoint%strength)) THEN
+         DEALLOCATE (checkpoint%strength)
+      END IF
+
+      IF (ASSOCIATED(cdft_control%value)) THEN
+         IF (ALLOCATED(checkpoint%value)) THEN
+            IF (SIZE(checkpoint%value) /= SIZE(cdft_control%value)) DEALLOCATE (checkpoint%value)
+         END IF
+         IF (.NOT. ALLOCATED(checkpoint%value)) ALLOCATE (checkpoint%value(SIZE(cdft_control%value)))
+         checkpoint%value(:) = cdft_control%value(:)
+      ELSE IF (ALLOCATED(checkpoint%value)) THEN
+         DEALLOCATE (checkpoint%value)
+      END IF
+
+      ! Stash Jacobian slot: cdft_control%constraint
+      checkpoint%constraint_deallocate_jacobian = cdft_control%constraint%deallocate_jacobian
+      checkpoint%has_constraint_inv_jac = ASSOCIATED(cdft_control%constraint%inv_jacobian)
+      IF (checkpoint%has_constraint_inv_jac) THEN
+         IF (ALLOCATED(checkpoint%constraint_inv_jacobian)) THEN
+            IF (ANY(SHAPE(checkpoint%constraint_inv_jacobian) /= SHAPE(cdft_control%constraint%inv_jacobian))) &
+               DEALLOCATE (checkpoint%constraint_inv_jacobian)
+         END IF
+         IF (.NOT. ALLOCATED(checkpoint%constraint_inv_jacobian)) THEN
+            ALLOCATE (checkpoint%constraint_inv_jacobian(SIZE(cdft_control%constraint%inv_jacobian, 1), &
+                                                         SIZE(cdft_control%constraint%inv_jacobian, 2)))
+         END IF
+         checkpoint%constraint_inv_jacobian(:, :) = cdft_control%constraint%inv_jacobian(:, :)
+      ELSE IF (ALLOCATED(checkpoint%constraint_inv_jacobian)) THEN
+         DEALLOCATE (checkpoint%constraint_inv_jacobian)
+      END IF
+
+      ! Active Jacobian slot: scf_env%outer_scf
+      checkpoint%scf_deallocate_jacobian = outer_scf%deallocate_jacobian
+      checkpoint%has_scf_inv_jac = ASSOCIATED(outer_scf%inv_jacobian)
+      IF (checkpoint%has_scf_inv_jac) THEN
+         IF (ALLOCATED(checkpoint%scf_inv_jacobian)) THEN
+            IF (ANY(SHAPE(checkpoint%scf_inv_jacobian) /= SHAPE(outer_scf%inv_jacobian))) &
+               DEALLOCATE (checkpoint%scf_inv_jacobian)
+         END IF
+         IF (.NOT. ALLOCATED(checkpoint%scf_inv_jacobian)) THEN
+            ALLOCATE (checkpoint%scf_inv_jacobian(SIZE(outer_scf%inv_jacobian, 1), &
+                                                  SIZE(outer_scf%inv_jacobian, 2)))
+         END IF
+         checkpoint%scf_inv_jacobian(:, :) = outer_scf%inv_jacobian(:, :)
+      ELSE IF (ALLOCATED(checkpoint%scf_inv_jacobian)) THEN
+         DEALLOCATE (checkpoint%scf_inv_jacobian)
+      END IF
+
+      ! Both stash and active cdft_opt_control copies (non-destructive deep copy)
+      CALL cdft_opt_checkpoint_capture(cdft_control%constraint_control%cdft_opt_control, checkpoint%constraint_opt)
+      CALL cdft_opt_checkpoint_capture(outer_scf_control%cdft_opt_control, checkpoint%active_opt)
+
+   END SUBROUTINE cdft_checkpoint_capture
+
+! **************************************************************************************************
+!> \brief Restores cross-step mutable CDFT state from a checkpoint.
+!> \param checkpoint ...
+!> \param cdft_control ...
+!> \param outer_scf ...
+!> \param outer_scf_control ...
+! **************************************************************************************************
+   SUBROUTINE cdft_checkpoint_restore(checkpoint, cdft_control, outer_scf, outer_scf_control)
+      TYPE(cdft_checkpoint_type), INTENT(IN)             :: checkpoint
+      TYPE(cdft_control_type), INTENT(INOUT)             :: cdft_control
+      TYPE(qs_outer_scf_type), INTENT(INOUT)             :: outer_scf
+      TYPE(outer_scf_control_type), INTENT(INOUT)        :: outer_scf_control
+
+      IF (.NOT. checkpoint%active) RETURN
+
+      ! Post-evaluation invariant: native force/KS cleanup must have released trial weights
+      CPASSERT(.NOT. cdft_control%save_pot)
+
+      cdft_control%ienergy = checkpoint%ienergy
+
+      IF (ALLOCATED(checkpoint%strength)) THEN
+         CPASSERT(ASSOCIATED(cdft_control%strength))
+         CPASSERT(SIZE(cdft_control%strength) == SIZE(checkpoint%strength))
+         cdft_control%strength(:) = checkpoint%strength(:)
+      END IF
+      IF (ALLOCATED(checkpoint%value)) THEN
+         CPASSERT(ASSOCIATED(cdft_control%value))
+         CPASSERT(SIZE(cdft_control%value) == SIZE(checkpoint%value))
+         cdft_control%value(:) = checkpoint%value(:)
+      END IF
+
+      ! Restore stash Jacobian slot
+      cdft_control%constraint%deallocate_jacobian = checkpoint%constraint_deallocate_jacobian
+      IF (checkpoint%has_constraint_inv_jac) THEN
+         IF (ASSOCIATED(cdft_control%constraint%inv_jacobian)) THEN
+            IF (ANY(SHAPE(cdft_control%constraint%inv_jacobian) /= SHAPE(checkpoint%constraint_inv_jacobian))) THEN
+               DEALLOCATE (cdft_control%constraint%inv_jacobian)
+               ALLOCATE (cdft_control%constraint%inv_jacobian(SIZE(checkpoint%constraint_inv_jacobian, 1), &
+                                                              SIZE(checkpoint%constraint_inv_jacobian, 2)))
+            END IF
+         ELSE
+            ALLOCATE (cdft_control%constraint%inv_jacobian(SIZE(checkpoint%constraint_inv_jacobian, 1), &
+                                                           SIZE(checkpoint%constraint_inv_jacobian, 2)))
+         END IF
+         cdft_control%constraint%inv_jacobian(:, :) = checkpoint%constraint_inv_jacobian(:, :)
+      ELSE IF (ASSOCIATED(cdft_control%constraint%inv_jacobian)) THEN
+         DEALLOCATE (cdft_control%constraint%inv_jacobian)
+      END IF
+
+      ! Restore active Jacobian slot
+      outer_scf%deallocate_jacobian = checkpoint%scf_deallocate_jacobian
+      IF (checkpoint%has_scf_inv_jac) THEN
+         IF (ASSOCIATED(outer_scf%inv_jacobian)) THEN
+            IF (ANY(SHAPE(outer_scf%inv_jacobian) /= SHAPE(checkpoint%scf_inv_jacobian))) THEN
+               DEALLOCATE (outer_scf%inv_jacobian)
+               ALLOCATE (outer_scf%inv_jacobian(SIZE(checkpoint%scf_inv_jacobian, 1), &
+                                                SIZE(checkpoint%scf_inv_jacobian, 2)))
+            END IF
+         ELSE
+            ALLOCATE (outer_scf%inv_jacobian(SIZE(checkpoint%scf_inv_jacobian, 1), &
+                                             SIZE(checkpoint%scf_inv_jacobian, 2)))
+         END IF
+         outer_scf%inv_jacobian(:, :) = checkpoint%scf_inv_jacobian(:, :)
+      ELSE IF (ASSOCIATED(outer_scf%inv_jacobian)) THEN
+         DEALLOCATE (outer_scf%inv_jacobian)
+      END IF
+
+      ! Restore both stash and active cdft_opt_control copies
+      CALL cdft_opt_checkpoint_restore(checkpoint%constraint_opt, cdft_control%constraint_control%cdft_opt_control)
+      CALL cdft_opt_checkpoint_restore(checkpoint%active_opt, outer_scf_control%cdft_opt_control)
+
+   END SUBROUTINE cdft_checkpoint_restore
+
+! **************************************************************************************************
+!> \brief Releases all storage held by a cdft_checkpoint_type.
+!> \param checkpoint ...
+! **************************************************************************************************
+   SUBROUTINE cdft_checkpoint_release(checkpoint)
+      TYPE(cdft_checkpoint_type), INTENT(INOUT)          :: checkpoint
+
+      IF (ALLOCATED(checkpoint%strength)) DEALLOCATE (checkpoint%strength)
+      IF (ALLOCATED(checkpoint%value)) DEALLOCATE (checkpoint%value)
+      IF (ALLOCATED(checkpoint%constraint_inv_jacobian)) DEALLOCATE (checkpoint%constraint_inv_jacobian)
+      IF (ALLOCATED(checkpoint%scf_inv_jacobian)) DEALLOCATE (checkpoint%scf_inv_jacobian)
+      CALL cdft_opt_checkpoint_release(checkpoint%constraint_opt)
+      CALL cdft_opt_checkpoint_release(checkpoint%active_opt)
+      checkpoint%active = .FALSE.
+      checkpoint%ienergy = 0
+      checkpoint%has_constraint_inv_jac = .FALSE.
+      checkpoint%constraint_deallocate_jacobian = .FALSE.
+      checkpoint%has_scf_inv_jac = .FALSE.
+      checkpoint%scf_deallocate_jacobian = .FALSE.
+
+   END SUBROUTINE cdft_checkpoint_release
 
 END MODULE qs_cdft_types

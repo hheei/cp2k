@@ -375,7 +375,7 @@ CONTAINS
       ! Initialize per-rank Quickstep accepted-state manager and defer trial electronic outputs
       has_qs_state = (force_env%in_use == use_qs_force .AND. ASSOCIATED(force_env%qs_env))
       IF (has_qs_state) THEN
-         CALL qs_tric_state_init(force_env%qs_env, qs_state)
+         CALL qs_tric_state_init(force_env%qs_env, qs_state, is_cell_opt=is_cell_opt)
       END IF
 
       CALL cp_iterate(logger%iter_info, increment=0, iter_nr_out=iter_nr)
