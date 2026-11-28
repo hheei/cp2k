@@ -29,16 +29,26 @@ if(NOT CP2K_GIT_HASH)
   set(CP2K_GIT_HASH "unknown")
 endif()
 
-set(CP2K_BUILD_INFO_CONTENT
-    "#define __COMPILE_DATE \"${CP2K_BUILD_TIMESTAMP}\"\n#define __COMPILE_REVISION \"${CP2K_GIT_HASH}\"\n"
-)
-
+set(CP2K_OLD_DATE "")
+set(CP2K_OLD_GIT_HASH "")
 if(EXISTS "${OUTPUT_FILE}")
   file(READ "${OUTPUT_FILE}" CP2K_OLD_BUILD_INFO_CONTENT)
-else()
-  set(CP2K_OLD_BUILD_INFO_CONTENT "")
+  if(CP2K_OLD_BUILD_INFO_CONTENT MATCHES "#define __COMPILE_DATE \"([^\"]*)\"")
+    set(CP2K_OLD_DATE "${CMAKE_MATCH_1}")
+  endif()
+  if(CP2K_OLD_BUILD_INFO_CONTENT MATCHES "#define __COMPILE_REVISION \"([^\"]*)\"")
+    set(CP2K_OLD_GIT_HASH "${CMAKE_MATCH_1}")
+  endif()
 endif()
 
-if(NOT CP2K_BUILD_INFO_CONTENT STREQUAL CP2K_OLD_BUILD_INFO_CONTENT)
+# Only rewrite when the header is missing/uninitialized or the git revision changed.
+# Rewriting the timestamp on every build invalidates cp2k_info.mod with Flang and
+# triggers a ~600-file Fortran rebuild on incremental builds.
+if(NOT CP2K_OLD_DATE
+   OR CP2K_OLD_DATE STREQUAL "unknown"
+   OR NOT CP2K_OLD_GIT_HASH STREQUAL CP2K_GIT_HASH)
+  set(CP2K_BUILD_INFO_CONTENT
+      "#define __COMPILE_DATE \"${CP2K_BUILD_TIMESTAMP}\"\n#define __COMPILE_REVISION \"${CP2K_GIT_HASH}\"\n"
+  )
   file(WRITE "${OUTPUT_FILE}" "${CP2K_BUILD_INFO_CONTENT}")
 endif()
