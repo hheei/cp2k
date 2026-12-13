@@ -945,6 +945,7 @@ CONTAINS
       TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
 
       INTEGER                                            :: i, idir, j, my_rs_rank, np
+      INTEGER(KIND=int_8)                                :: n_pts
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: bounds
       INTEGER, DIMENSION(2)                              :: pos
       INTEGER, DIMENSION(3)                              :: coords, lb_send, ub_send
@@ -997,9 +998,11 @@ CONTAINS
          desc%rs2pw_recv_tasks(i, 4) = MIN(ub_send(2), bounds(my_rs_rank, 4))
          desc%rs2pw_recv_tasks(i, 5) = lb_send(3)
          desc%rs2pw_recv_tasks(i, 6) = ub_send(3)
-         desc%rs2pw_recv_sizes(i) = (desc%rs2pw_recv_tasks(i, 2) - desc%rs2pw_recv_tasks(i, 1) + 1)* &
-                                    (desc%rs2pw_recv_tasks(i, 4) - desc%rs2pw_recv_tasks(i, 3) + 1)* &
-                                    (desc%rs2pw_recv_tasks(i, 6) - desc%rs2pw_recv_tasks(i, 5) + 1)
+         n_pts = INT(desc%rs2pw_recv_tasks(i, 2) - desc%rs2pw_recv_tasks(i, 1) + 1, KIND=int_8)* &
+                 INT(desc%rs2pw_recv_tasks(i, 4) - desc%rs2pw_recv_tasks(i, 3) + 1, KIND=int_8)* &
+                 INT(desc%rs2pw_recv_tasks(i, 6) - desc%rs2pw_recv_tasks(i, 5) + 1, KIND=int_8)
+         CPASSERT(n_pts <= INT(HUGE(desc%rs2pw_recv_sizes), KIND=int_8))
+         desc%rs2pw_recv_sizes(i) = INT(n_pts)
       END DO
 
       ! send to every pw rank j the part of my rs block inside its pw block
@@ -1023,12 +1026,15 @@ CONTAINS
          desc%rs2pw_send_tasks(j, 4) = MIN(ub_send(2), bounds(j, 4))
          desc%rs2pw_send_tasks(j, 5) = lb_send(3)
          desc%rs2pw_send_tasks(j, 6) = ub_send(3)
-         desc%rs2pw_send_sizes(j) = (desc%rs2pw_send_tasks(j, 2) - desc%rs2pw_send_tasks(j, 1) + 1)* &
-                                    (desc%rs2pw_send_tasks(j, 4) - desc%rs2pw_send_tasks(j, 3) + 1)* &
-                                    (desc%rs2pw_send_tasks(j, 6) - desc%rs2pw_send_tasks(j, 5) + 1)
+         n_pts = INT(desc%rs2pw_send_tasks(j, 2) - desc%rs2pw_send_tasks(j, 1) + 1, KIND=int_8)* &
+                 INT(desc%rs2pw_send_tasks(j, 4) - desc%rs2pw_send_tasks(j, 3) + 1, KIND=int_8)* &
+                 INT(desc%rs2pw_send_tasks(j, 6) - desc%rs2pw_send_tasks(j, 5) + 1, KIND=int_8)
+         CPASSERT(n_pts <= INT(HUGE(desc%rs2pw_send_sizes), KIND=int_8))
+         desc%rs2pw_send_sizes(j) = INT(n_pts)
       END DO
 
-      CPASSERT(SUM(desc%rs2pw_send_sizes) == PRODUCT(ub_send - lb_send + 1))
+      n_pts = PRODUCT(INT(ub_send - lb_send + 1, KIND=int_8))
+      CPASSERT(SUM(INT(desc%rs2pw_send_sizes, KIND=int_8)) == n_pts)
 
       DEALLOCATE (bounds)
       desc%rs2pw_plan_ready = .TRUE.
@@ -1547,7 +1553,7 @@ CONTAINS
       ! do packing, one contiguous x row at a time
 !$OMP PARALLEL DO DEFAULT(NONE), &
 !$OMP             PRIVATE(k,z,y,x1,x2,nx,ny), &
-!$OMP             SHARED(pw,send_tasks,send_sizes,send_bufs,self_direct,my_rs_rank)
+!$OMP             SHARED(pw,rs,send_tasks,send_sizes,send_bufs,self_direct,my_rs_rank)
       DO i = 0, rs%desc%group_size - 1
          IF (send_sizes(i) == 0 .OR. (self_direct .AND. i == my_rs_rank)) CYCLE
          x1 = send_tasks(i, 1)
