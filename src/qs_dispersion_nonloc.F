@@ -37,8 +37,10 @@ MODULE qs_dispersion_nonloc
    USE pw_grid_types,                   ONLY: HALFSPACE,&
                                               pw_grid_type
    USE pw_methods,                      ONLY: pw_axpy,&
+                                              pw_copy,&
                                               pw_derive,&
-                                              pw_transfer
+                                              pw_transfer,&
+                                              pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
                                               pw_r3d_rs_type
@@ -185,17 +187,16 @@ CONTAINS
                                                             np, nspin, p, q, r, s
       INTEGER, DIMENSION(1:3)                            :: hi, lo, n
       INTEGER(int_4), ALLOCATABLE                        :: spline_bin(:)
-      LOGICAL                                            :: stream_thetas, use_virial
+      LOGICAL                                            :: same_xc_grid, stream_thetas, use_virial
       REAL(KIND=dp)                                      :: b_value, beta, const, Ec_nl, sumnp
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dq0_dgradrho, dq0_drho, hpot, potential, &
                                                             q0, rho
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: drho, thetas
       REAL(KIND=dp), CONTIGUOUS, POINTER                 :: theta_r(:)
-      TYPE(pw_c1d_gs_type)                               :: tmp_g, vxc_g
+      TYPE(pw_c1d_gs_type)                               :: div_g, rho_tot_g, tmp_g, vxc_g
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: thetas_g
       TYPE(pw_grid_type), POINTER                        :: grid
       TYPE(pw_r3d_rs_type)                               :: tmp_r, vxc_r
-      TYPE(pw_r3d_rs_type), ALLOCATABLE, DIMENSION(:, :) :: drho_r
 
       CALL timeset(routineN, handle)
 
@@ -228,17 +229,8 @@ CONTAINS
       CALL pw_pool%create_pw(tmp_g)
       CALL pw_pool%create_pw(tmp_r)
 
-      ! get density derivatives
-      ALLOCATE (drho_r(3, nspin))
-      DO ispin = 1, nspin
-         DO idir = 1, 3
-            CALL pw_pool%create_pw(drho_r(idir, ispin))
-            CALL pw_transfer(rho_g(ispin), tmp_g)
-            CALL pw_derive(tmp_g, nd(:, idir))
-            CALL pw_transfer(tmp_g, drho_r(idir, ispin))
-         END DO
-      END DO
-
+      ! total density and its gradient; all three are linear in the spin densities,
+      ! so the spins are summed in reciprocal space first
       np = SIZE(tmp_r%array)
       ALLOCATE (rho(np), drho(np, 3)) !in the following loops, rho and drho _will_ have the same bounds
       DO i = 1, 3
@@ -246,62 +238,45 @@ CONTAINS
          hi(i) = UBOUND(tmp_r%array, i)
          n(i) = hi(i) - lo(i) + 1
       END DO
-!$OMP PARALLEL DO DEFAULT(NONE)              &
-!$OMP             SHARED(n,rho)              &
+      CALL pw_pool%create_pw(rho_tot_g)
+      CALL pw_transfer(rho_g(1), rho_tot_g)
+      DO ispin = 2, nspin
+         CALL pw_transfer(rho_g(ispin), tmp_g)
+         CALL pw_axpy(tmp_g, rho_tot_g)
+      END DO
+      CALL pw_transfer(rho_tot_g, tmp_r)
+!$OMP PARALLEL DO DEFAULT(NONE)            &
+!$OMP             SHARED(n,lo,rho,tmp_r)   &
+!$OMP             PRIVATE(s)               &
 !$OMP             COLLAPSE(3)
       DO r = 0, n(3) - 1
          DO q = 0, n(2) - 1
             DO p = 0, n(1) - 1
-               rho(r*n(2)*n(1) + q*n(1) + p + 1) = 0.0_dp
+               s = r*n(2)*n(1) + q*n(1) + p + 1
+               rho(s) = tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
             END DO
          END DO
       END DO
 !$OMP END PARALLEL DO
-      DO i = 1, 3
-!$OMP PARALLEL DO DEFAULT(NONE)              &
-!$OMP             SHARED(n,i,drho)           &
-!$OMP             COLLAPSE(3)
-         DO r = 0, n(3) - 1
-            DO q = 0, n(2) - 1
-               DO p = 0, n(1) - 1
-                  drho(r*n(2)*n(1) + q*n(1) + p + 1, i) = 0.0_dp
-               END DO
-            END DO
-         END DO
-!$OMP END PARALLEL DO
-      END DO
-      DO ispin = 1, nspin
-         CALL pw_transfer(rho_g(ispin), tmp_g)
+      DO idir = 1, 3
+         CALL pw_copy(rho_tot_g, tmp_g)
+         CALL pw_derive(tmp_g, nd(:, idir))
          CALL pw_transfer(tmp_g, tmp_r)
-!$OMP PARALLEL DO DEFAULT(NONE)            &
-!$OMP             SHARED(n,lo,rho,tmp_r)   &
-!$OMP             PRIVATE(s)               &
+!$OMP PARALLEL DO DEFAULT(NONE)                  &
+!$OMP             SHARED(n,lo,drho,tmp_r,idir)   &
+!$OMP             PRIVATE(s)                     &
 !$OMP             COLLAPSE(3)
          DO r = 0, n(3) - 1
             DO q = 0, n(2) - 1
                DO p = 0, n(1) - 1
                   s = r*n(2)*n(1) + q*n(1) + p + 1
-                  rho(s) = rho(s) + tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
+                  drho(s, idir) = tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
                END DO
             END DO
          END DO
 !$OMP END PARALLEL DO
-         DO i = 1, 3
-!$OMP PARALLEL DO DEFAULT(NONE)                      &
-!$OMP             SHARED(ispin,i,n,lo,drho,drho_r)   &
-!$OMP             PRIVATE(s)                         &
-!$OMP             COLLAPSE(3)
-            DO r = 0, n(3) - 1
-               DO q = 0, n(2) - 1
-                  DO p = 0, n(1) - 1
-                     s = r*n(2)*n(1) + q*n(1) + p + 1
-                     drho(s, i) = drho(s, i) + drho_r(i, ispin)%array(p + lo(1), q + lo(2), r + lo(3))
-                  END DO
-               END DO
-            END DO
-!$OMP END PARALLEL DO
-         END DO
       END DO
+      CALL pw_pool%give_back_pw(rho_tot_g)
       !! ---------------------------------------------------------------------------------
       !! Find the value of q0 for all assigned grid points.  q is defined in equations
       !! 11 and 12 of DION and q0 is the saturated version of q defined in equation
@@ -504,71 +479,84 @@ CONTAINS
             potential(:) = (0.5_dp*potential(:) + beta)*dispersion_env%scale_rvv10
             hpot(:) = 0.5_dp*dispersion_env%scale_rvv10*hpot(:)
          END SELECT
-         CALL pw_pool%create_pw(vxc_r)
-         DO i = 1, 3
-            lo(i) = LBOUND(vxc_r%array, i)
-            hi(i) = UBOUND(vxc_r%array, i)
-            n(i) = hi(i) - lo(i) + 1
-         END DO
-!$OMP PARALLEL DO DEFAULT(NONE)                         &
-!$OMP             SHARED(i,n,lo,potential,vxc_r)        &
-!$OMP             COLLAPSE(3)
-         DO r = 0, n(3) - 1
-            DO q = 0, n(2) - 1
-               DO p = 0, n(1) - 1
-                  vxc_r%array(p + lo(1), q + lo(2), r + lo(3)) = potential(r*n(2)*n(1) + q*n(1) + p + 1)
-               END DO
-            END DO
-         END DO
-!$OMP END PARALLEL DO
          DO i = 1, 3
             lo(i) = LBOUND(tmp_r%array, i)
             hi(i) = UBOUND(tmp_r%array, i)
             n(i) = hi(i) - lo(i) + 1
          END DO
+         ! -div(hpot*grad rho), summed over the directions in reciprocal space
+         CALL pw_pool%create_pw(div_g)
+         CALL pw_zero(div_g)
          DO idir = 1, 3
-!$OMP PARALLEL DO DEFAULT(NONE)                     &
-!$OMP             SHARED(n,lo,tmp_r)                &
+!$OMP PARALLEL DO DEFAULT(NONE)                       &
+!$OMP             SHARED(n,lo,tmp_r,hpot,drho,idir)   &
+!$OMP             PRIVATE(s)                          &
 !$OMP             COLLAPSE(3)
             DO r = 0, n(3) - 1
                DO q = 0, n(2) - 1
                   DO p = 0, n(1) - 1
-                     tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) = 0.0_dp
+                     s = r*n(2)*n(1) + q*n(1) + p + 1
+                     tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) = hpot(s)*drho(s, idir)
                   END DO
                END DO
             END DO
 !$OMP END PARALLEL DO
+            CALL pw_transfer(tmp_r, tmp_g)
+            CALL pw_derive(tmp_g, nd(:, idir))
+            CALL pw_axpy(tmp_g, div_g, -1._dp)
+         END DO
+         ! Back to real space before adding the potential: the real part keeps only the
+         ! Hermitian part of the derivatives (Nyquist planes of even grids), as before.
+         CALL pw_transfer(div_g, tmp_r)
+         CALL pw_pool%give_back_pw(div_g)
+         same_xc_grid = ASSOCIATED(pw_pool%pw_grid, xc_pw_pool%pw_grid)
+         IF (same_xc_grid) same_xc_grid = .NOT. pw_pool%pw_grid%spherical
+         IF (same_xc_grid) THEN
+            ! a real-space round trip through a full non-spherical grid is the identity
             DO ispin = 1, nspin
-!$OMP PARALLEL DO DEFAULT(NONE)                              &
-!$OMP             SHARED(n,lo,tmp_r,hpot,drho_r,idir,ispin)  &
+               CPASSERT(ALL(LBOUND(vxc_rho(ispin)%array) == lo))
+               CPASSERT(ALL(UBOUND(vxc_rho(ispin)%array) == hi))
+!$OMP PARALLEL DO DEFAULT(NONE)                             &
+!$OMP             SHARED(n,lo,tmp_r,potential,vxc_rho,ispin) &
+!$OMP             PRIVATE(s)                                 &
 !$OMP             COLLAPSE(3)
                DO r = 0, n(3) - 1
                   DO q = 0, n(2) - 1
                      DO p = 0, n(1) - 1
-                        tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) = tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) &
-                                                                       + hpot(r*n(2)*n(1) + q*n(1) + p + 1) &
-                                                                       *drho_r(idir, ispin)%array(p + lo(1), q + lo(2), r + lo(3))
+                        s = r*n(2)*n(1) + q*n(1) + p + 1
+                        vxc_rho(ispin)%array(p + lo(1), q + lo(2), r + lo(3)) = &
+                           vxc_rho(ispin)%array(p + lo(1), q + lo(2), r + lo(3)) &
+                           + (potential(s) + tmp_r%array(p + lo(1), q + lo(2), r + lo(3)))
                      END DO
                   END DO
                END DO
 !$OMP END PARALLEL DO
             END DO
+         ELSE
+!$OMP PARALLEL DO DEFAULT(NONE)                  &
+!$OMP             SHARED(n,lo,tmp_r,potential)   &
+!$OMP             PRIVATE(s)                     &
+!$OMP             COLLAPSE(3)
+            DO r = 0, n(3) - 1
+               DO q = 0, n(2) - 1
+                  DO p = 0, n(1) - 1
+                     s = r*n(2)*n(1) + q*n(1) + p + 1
+                     tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) = potential(s) + tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
+                  END DO
+               END DO
+            END DO
+!$OMP END PARALLEL DO
             CALL pw_transfer(tmp_r, tmp_g)
-            CALL pw_derive(tmp_g, nd(:, idir))
-            CALL pw_transfer(tmp_g, tmp_r)
-            CALL pw_axpy(tmp_r, vxc_r, -1._dp)
-         END DO
-         CALL pw_transfer(vxc_r, tmp_g)
-         CALL pw_pool%give_back_pw(vxc_r)
-         CALL xc_pw_pool%create_pw(vxc_r)
-         CALL xc_pw_pool%create_pw(vxc_g)
-         CALL pw_transfer(tmp_g, vxc_g)
-         CALL pw_transfer(vxc_g, vxc_r)
-         DO ispin = 1, nspin
-            CALL pw_axpy(vxc_r, vxc_rho(ispin), 1._dp)
-         END DO
-         CALL xc_pw_pool%give_back_pw(vxc_r)
-         CALL xc_pw_pool%give_back_pw(vxc_g)
+            CALL xc_pw_pool%create_pw(vxc_r)
+            CALL xc_pw_pool%create_pw(vxc_g)
+            CALL pw_transfer(tmp_g, vxc_g)
+            CALL pw_transfer(vxc_g, vxc_r)
+            DO ispin = 1, nspin
+               CALL pw_axpy(vxc_r, vxc_rho(ispin), 1._dp)
+            END DO
+            CALL xc_pw_pool%give_back_pw(vxc_r)
+            CALL xc_pw_pool%give_back_pw(vxc_g)
+         END IF
          DEALLOCATE (q0, dq0_drho, dq0_dgradrho)
       END IF
 
@@ -584,15 +572,10 @@ CONTAINS
             CALL pw_pool%give_back_pw(thetas_g(i))
          END DO
       END IF
-      DO ispin = 1, nspin
-         DO idir = 1, 3
-            CALL pw_pool%give_back_pw(drho_r(idir, ispin))
-         END DO
-      END DO
       CALL pw_pool%give_back_pw(tmp_r)
       CALL pw_pool%give_back_pw(tmp_g)
 
-      DEALLOCATE (rho, drho, drho_r, thetas_g)
+      DEALLOCATE (rho, drho, thetas_g)
 
       CALL timestop(handle)
 
