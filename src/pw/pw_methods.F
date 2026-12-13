@@ -1474,7 +1474,8 @@ CONTAINS
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
-                                                        pw1%pw_grid%para%bo, debug=test)
+                                                        pw1%pw_grid%para%bo, debug=test, &
+                                                        yz_lin=pw1%pw_grid%para%yz_lin)
                                           ELSE
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%bo, debug=test)
@@ -1500,7 +1501,8 @@ CONTAINS
                                              IF (pw1%pw_grid%para%ray_distribution) THEN
                                                 CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                            pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
-                                                           pw1%pw_grid%para%bo, debug=test)
+                                                           pw1%pw_grid%para%bo, debug=test, &
+                                                           yz_lin=pw1%pw_grid%para%yz_lin)
                                              ELSE
                                                 CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                            pw1%pw_grid%para%bo, debug=test)
@@ -1526,7 +1528,8 @@ CONTAINS
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
                                              CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
-                                                        pw1%pw_grid%para%bo, debug=test)
+                                                        pw1%pw_grid%para%bo, debug=test, &
+                                                        yz_lin=pw1%pw_grid%para%yz_lin)
                                           ELSE
                                              CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%bo, debug=test)
@@ -1550,7 +1553,8 @@ CONTAINS
                                              IF (pw1%pw_grid%para%ray_distribution) THEN
                                                 CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                            pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
-                                                           pw1%pw_grid%para%bo, debug=test)
+                                                           pw1%pw_grid%para%bo, debug=test, &
+                                                           yz_lin=pw1%pw_grid%para%yz_lin)
                                              ELSE
                                                 CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                            pw1%pw_grid%para%bo, debug=test)

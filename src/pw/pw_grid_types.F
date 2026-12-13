@@ -41,6 +41,7 @@ MODULE pw_grid_types
       LOGICAL :: blocked = .FALSE. ! block or pencil distribution
       INTEGER, DIMENSION(:, :, :), ALLOCATABLE :: yzp ! g-space rays (xy,k,pe)
       INTEGER, DIMENSION(:, :), ALLOCATABLE :: yzq ! local inverse pointer of yzp
+      INTEGER, DIMENSION(:, :), ALLOCATABLE :: yz_lin ! linear yz offset of yzp rays (ray,pe), 0x0 if unusable
       INTEGER, DIMENSION(:), ALLOCATABLE :: nyzray ! number of g-space rays (pe)
       TYPE(mp_cart_type) :: group = mp_cart_type() ! real space group (2-dim cart)
       INTEGER, DIMENSION(:, :, :, :), ALLOCATABLE :: bo ! list of axis distribution

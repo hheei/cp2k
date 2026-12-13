@@ -618,6 +618,8 @@ CONTAINS
 
       CALL pw_grid_remap(pw_grid, yz_mask)
 
+      CALL pw_grid_create_yz_lin(pw_grid)
+
       DEALLOCATE (yz_mask)
 
       CALL cell2grid(cell_hmat, cell_h_inv, cell_deth, pw_grid)
@@ -2100,6 +2102,38 @@ CONTAINS
    END SUBROUTINE pw_grid_remap
 
 ! **************************************************************************************************
+!> \brief Linear yz-plane offsets iy + npts(2)*(iz - 1) of all rays (yzp is final after remap).
+!>        Left 0x0 when the yz plane does not fit a default integer.
+!> \param pw_grid ...
+! **************************************************************************************************
+   SUBROUTINE pw_grid_create_yz_lin(pw_grid)
+
+      TYPE(pw_grid_type), INTENT(INOUT)                  :: pw_grid
+
+      INTEGER                                            :: ip, ir, ny
+
+      IF (pw_grid%para%mode /= PW_MODE_DISTRIBUTED) RETURN
+      IF (.NOT. ALLOCATED(pw_grid%para%yzp)) RETURN
+
+      ny = pw_grid%npts(2)
+      IF (INT(ny, KIND=int_8)*INT(pw_grid%npts(3), KIND=int_8) > INT(HUGE(0), KIND=int_8)) THEN
+         ALLOCATE (pw_grid%para%yz_lin(0, 0))
+         RETURN
+      END IF
+
+      ASSOCIATE (yzp => pw_grid%para%yzp, nyzray => pw_grid%para%nyzray)
+         ALLOCATE (pw_grid%para%yz_lin(SIZE(yzp, 2), 0:SIZE(yzp, 3) - 1))
+         pw_grid%para%yz_lin = 0
+         DO ip = 0, SIZE(yzp, 3) - 1
+            DO ir = 1, nyzray(ip)
+               pw_grid%para%yz_lin(ir, ip) = yzp(1, ir, ip) + ny*(yzp(2, ir, ip) - 1)
+            END DO
+         END DO
+      END ASSOCIATE
+
+   END SUBROUTINE pw_grid_create_yz_lin
+
+! **************************************************************************************************
 !> \brief Recalculate the g-vectors after a change of the box
 !> \param cell_hmat ...
 !> \param pw_grid ...
@@ -2241,6 +2275,9 @@ CONTAINS
                END IF
                IF (ALLOCATED(pw_grid%para%yzq)) THEN
                   DEALLOCATE (pw_grid%para%yzq)
+               END IF
+               IF (ALLOCATED(pw_grid%para%yz_lin)) THEN
+                  DEALLOCATE (pw_grid%para%yz_lin)
                END IF
                IF (ALLOCATED(pw_grid%para%nyzray)) THEN
                   DEALLOCATE (pw_grid%para%nyzray)

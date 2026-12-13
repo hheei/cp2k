@@ -491,9 +491,10 @@ CONTAINS
 !> \param bo ...
 !> \param status ...
 !> \param debug ...
+!> \param yz_lin optional linear yz offsets of the rays (iy + n(2)*(iz - 1)), same layout as yzp
 ! **************************************************************************************************
    SUBROUTINE fft3d_ps(fsign, n, cin, gin, rs_group, yzp, nyzray, &
-                       bo, status, debug)
+                       bo, status, debug, yz_lin)
 
       INTEGER, INTENT(IN)                                :: fsign
       INTEGER, DIMENSION(:), INTENT(IN)                  :: n
@@ -509,6 +510,8 @@ CONTAINS
          INTENT(IN)                                      :: bo
       INTEGER, INTENT(OUT), OPTIONAL                     :: status
       LOGICAL, INTENT(IN), OPTIONAL                      :: debug
+      INTEGER, CONTIGUOUS, DIMENSION(:, 0:), &
+         INTENT(IN), OPTIONAL                            :: yz_lin
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'fft3d_ps'
 
@@ -519,7 +522,7 @@ CONTAINS
       INTEGER :: g_pos, handle, lg, lmax, mcx2, mcz1, mcz2, mg, mmax, mx1, mx2, my1, mz2, n1, n2, &
          nmax, numtask, nx, ny, nz, output_unit, r_dim(2), r_pos(2), rp, sign, stat
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: p2p
-      LOGICAL                                            :: test
+      LOGICAL                                            :: test, use_yz_lin
       REAL(KIND=dp)                                      :: norm, sum_data
       TYPE(fft_scratch_sizes)                            :: fft_scratch_size
       TYPE(fft_scratch_type), POINTER                    :: fft_scratch
@@ -554,6 +557,10 @@ CONTAINS
       nx = SIZE(cin, 1)
       ny = SIZE(cin, 2)
       nz = SIZE(cin, 3)
+
+      ! yz_lin offsets assume the (n(2), n(3)) yz plane that tbuf spans.
+      use_yz_lin = .FALSE.
+      IF (PRESENT(yz_lin)) use_yz_lin = (ny == n(2) .AND. nz == n(3))
 
       IF (mg == 0) THEN
          mmax = 1
@@ -849,8 +856,13 @@ CONTAINS
             END IF
 
             ! Exchange data ( transpose of matrix ) and sort
-            CALL yz_to_x(tbuf, rs_group, g_pos, p2p, yzp, nyzray, &
-                         bo(:, :, :, 2), sbuf, fft_scratch)
+            IF (use_yz_lin) THEN
+               CALL yz_to_x(tbuf, rs_group, g_pos, p2p, yzp, nyzray, &
+                            bo(:, :, :, 2), sbuf, fft_scratch, yz_lin)
+            ELSE
+               CALL yz_to_x(tbuf, rs_group, g_pos, p2p, yzp, nyzray, &
+                            bo(:, :, :, 2), sbuf, fft_scratch)
+            END IF
 
             IF (test) THEN
                sum_data = ABS(SUM(sbuf))
@@ -896,8 +908,13 @@ CONTAINS
             END IF
 
             ! Exchange data ( transpose of matrix ) and sort
-            CALL x_to_yz(sbuf, rs_group, g_pos, p2p, yzp, nyzray, &
-                         bo(:, :, :, 2), tbuf, fft_scratch)
+            IF (use_yz_lin) THEN
+               CALL x_to_yz(sbuf, rs_group, g_pos, p2p, yzp, nyzray, &
+                            bo(:, :, :, 2), tbuf, fft_scratch, yz_lin)
+            ELSE
+               CALL x_to_yz(sbuf, rs_group, g_pos, p2p, yzp, nyzray, &
+                            bo(:, :, :, 2), tbuf, fft_scratch)
+            END IF
 
             IF (test) THEN
                sum_data = ABS(SUM(tbuf))
@@ -1363,6 +1380,25 @@ CONTAINS
    END SUBROUTINE fft3d_pb
 
 ! **************************************************************************************************
+!> \brief True when the optional yz_lin table covers every ray of every rank.
+!> \param yz_lin ...
+!> \param nm maximum number of rays per rank
+!> \param np number of ranks
+!> \return ...
+! **************************************************************************************************
+   PURE FUNCTION yz_lin_usable(yz_lin, nm, np) RESULT(usable)
+      INTEGER, CONTIGUOUS, DIMENSION(:, 0:), &
+         INTENT(IN), OPTIONAL                            :: yz_lin
+      INTEGER, INTENT(IN)                                :: nm, np
+      LOGICAL                                            :: usable
+
+      usable = .FALSE.
+      IF (.NOT. PRESENT(yz_lin)) RETURN
+      usable = SIZE(yz_lin, 1) >= nm .AND. SIZE(yz_lin, 2) == np
+
+   END FUNCTION yz_lin_usable
+
+! **************************************************************************************************
 !> \brief ...
 !> \param sb ...
 !> \param group ...
@@ -1373,11 +1409,12 @@ CONTAINS
 !> \param bo ...
 !> \param tb ...
 !> \param fft_scratch ...
+!> \param yz_lin ...
 !> \par History
 !>      15. Feb. 2006 : single precision all_to_all
 !> \author JGH (14-Jan-2001)
 ! **************************************************************************************************
-   SUBROUTINE x_to_yz(sb, group, my_pos, p2p, yzp, nray, bo, tb, fft_scratch)
+   SUBROUTINE x_to_yz(sb, group, my_pos, p2p, yzp, nray, bo, tb, fft_scratch, yz_lin)
 
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
          INTENT(IN)                                      :: sb
@@ -1391,13 +1428,15 @@ CONTAINS
       INTEGER, CONTIGUOUS, DIMENSION(:, :, 0:), &
          INTENT(IN)                                      :: bo
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         INTENT(INOUT)                                   :: tb
+         INTENT(INOUT), TARGET                           :: tb
       TYPE(fft_scratch_type), INTENT(IN)                 :: fft_scratch
+      INTEGER, CONTIGUOUS, DIMENSION(:, 0:), INTENT(IN), &
+         OPTIONAL                                        :: yz_lin
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'x_to_yz'
 
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
-         POINTER                                         :: rr
+         POINTER                                         :: rr, tb_yz
       COMPLEX(KIND=sp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: ss, tt
       INTEGER                                            :: handle, ip, ir, ix, ixx, iy, iz, mpr, &
@@ -1451,28 +1490,51 @@ CONTAINS
       END IF
 
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
+      ! ix outermost: each x plane of tb is filled in one sweep over all sources.
+      IF (yz_lin_usable(yz_lin, nm, np)) THEN
+         tb_yz(1:SIZE(tb, 1)*SIZE(tb, 2), 1:SIZE(tb, 3)) => tb
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
-!$OMP             PRIVATE(ixx,ir,iy,iz,ix) &
-!$OMP             SHARED(np,nray,nx,alltoall_sgl,yzp,tt,rr,tb)
-      DO ip = 0, np - 1
+!$OMP             PRIVATE(ixx,ir,ix,ip) &
+!$OMP             SHARED(np,nray,nx,alltoall_sgl,yz_lin,tt,rr,tb_yz)
          DO ix = 1, nx
-            ixx = nray(ip)*(ix - 1)
-            IF (alltoall_sgl) THEN
-               DO ir = 1, nray(ip)
-                  iy = yzp(1, ir, ip)
-                  iz = yzp(2, ir, ip)
-                  tb(iy, iz, ix) = tt(ir + ixx, ip)
-               END DO
-            ELSE
-               DO ir = 1, nray(ip)
-                  iy = yzp(1, ir, ip)
-                  iz = yzp(2, ir, ip)
-                  tb(iy, iz, ix) = rr(ir + ixx, ip)
-               END DO
-            END IF
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               IF (alltoall_sgl) THEN
+                  DO ir = 1, nray(ip)
+                     tb_yz(yz_lin(ir, ip), ix) = tt(ir + ixx, ip)
+                  END DO
+               ELSE
+                  DO ir = 1, nray(ip)
+                     tb_yz(yz_lin(ir, ip), ix) = rr(ir + ixx, ip)
+                  END DO
+               END IF
+            END DO
          END DO
-      END DO
 !$OMP END PARALLEL DO
+      ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
+!$OMP             PRIVATE(ixx,ir,iy,iz,ix,ip) &
+!$OMP             SHARED(np,nray,nx,alltoall_sgl,yzp,tt,rr,tb)
+         DO ix = 1, nx
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               IF (alltoall_sgl) THEN
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     tb(iy, iz, ix) = tt(ir + ixx, ip)
+                  END DO
+               ELSE
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     tb(iy, iz, ix) = rr(ir + ixx, ip)
+                  END DO
+               END IF
+            END DO
+         END DO
+!$OMP END PARALLEL DO
+      END IF
 
       CALL timestop(handle)
 
@@ -1489,14 +1551,15 @@ CONTAINS
 !> \param bo ...
 !> \param sb ...
 !> \param fft_scratch ...
+!> \param yz_lin ...
 !> \par History
 !>      15. Feb. 2006 : single precision all_to_all
 !> \author JGH (14-Jan-2001)
 ! **************************************************************************************************
-   SUBROUTINE yz_to_x(tb, group, my_pos, p2p, yzp, nray, bo, sb, fft_scratch)
+   SUBROUTINE yz_to_x(tb, group, my_pos, p2p, yzp, nray, bo, sb, fft_scratch, yz_lin)
 
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         INTENT(IN)                                      :: tb
+         INTENT(IN), TARGET                              :: tb
 
       CLASS(mp_comm_type), INTENT(IN)                    :: group
       INTEGER, INTENT(IN)                                :: my_pos
@@ -1508,11 +1571,13 @@ CONTAINS
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
          INTENT(INOUT)                                   :: sb
       TYPE(fft_scratch_type), INTENT(IN)                 :: fft_scratch
+      INTEGER, CONTIGUOUS, DIMENSION(:, 0:), INTENT(IN), &
+         OPTIONAL                                        :: yz_lin
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'yz_to_x'
 
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
-         POINTER                                         :: rr
+         POINTER                                         :: rr, tb_yz
       COMPLEX(KIND=sp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: ss, tt
       INTEGER                                            :: handle, ip, ir, ix, ixx, iy, iz, mpr, &
@@ -1538,29 +1603,52 @@ CONTAINS
       END IF
 
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
+      nm = MAXVAL(nray(0:np - 1))
+      ! ix outermost: each x plane of tb is read in one sweep over all destinations.
+      IF (yz_lin_usable(yz_lin, nm, np)) THEN
+         tb_yz(1:SIZE(tb, 1)*SIZE(tb, 2), 1:SIZE(tb, 3)) => tb
+!$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
+!$OMP             PRIVATE(ip, ixx, ir, ix) &
+!$OMP             SHARED(np,nray,nx,alltoall_sgl,yz_lin,tb_yz,tt,rr)
+         DO ix = 1, nx
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               IF (alltoall_sgl) THEN
+                  DO ir = 1, nray(ip)
+                     tt(ir + ixx, ip) = CMPLX(tb_yz(yz_lin(ir, ip), ix), KIND=sp)
+                  END DO
+               ELSE
+                  DO ir = 1, nray(ip)
+                     rr(ir + ixx, ip) = tb_yz(yz_lin(ir, ip), ix)
+                  END DO
+               END IF
+            END DO
+         END DO
+!$OMP END PARALLEL DO
+      ELSE
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ip, ixx, ir, iy, iz, ix) &
 !$OMP             SHARED(np,nray,nx,alltoall_sgl,yzp,tb,tt,rr)
-      DO ip = 0, np - 1
          DO ix = 1, nx
-            ixx = nray(ip)*(ix - 1)
-            IF (alltoall_sgl) THEN
-               DO ir = 1, nray(ip)
-                  iy = yzp(1, ir, ip)
-                  iz = yzp(2, ir, ip)
-                  tt(ir + ixx, ip) = CMPLX(tb(iy, iz, ix), KIND=sp)
-               END DO
-            ELSE
-               DO ir = 1, nray(ip)
-                  iy = yzp(1, ir, ip)
-                  iz = yzp(2, ir, ip)
-                  rr(ir + ixx, ip) = tb(iy, iz, ix)
-               END DO
-            END IF
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               IF (alltoall_sgl) THEN
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     tt(ir + ixx, ip) = CMPLX(tb(iy, iz, ix), KIND=sp)
+                  END DO
+               ELSE
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     rr(ir + ixx, ip) = tb(iy, iz, ix)
+                  END DO
+               END IF
+            END DO
          END DO
-      END DO
 !$OMP END PARALLEL DO
-      nm = MAXVAL(nray(0:np - 1))
+      END IF
       nr = nray(my_pos)
 !$OMP PARALLEL DO DEFAULT(NONE), &
 !$OMP             PRIVATE(ix,nx), &
