@@ -45,7 +45,8 @@ MODULE pw_methods
                      pw_gpu_c1dr3d_3d_ps, &
                      pw_gpu_r3dc1d_3d, &
                      pw_gpu_r3dc1d_3d_ps
-   USE pw_grid_types, ONLY: HALFSPACE, &
+   USE pw_grid_types, ONLY: FULLSPACE, &
+                            HALFSPACE, &
                             PW_MODE_DISTRIBUTED, &
                             PW_MODE_LOCAL, &
                             pw_grid_type
@@ -484,7 +485,12 @@ CONTAINS
             ASSOCIATE (mapl => pw%pw_grid%mapl%pos, mapm => pw%pw_grid%mapm%pos, mapn => pw%pw_grid%mapn%pos, &
                        ghat => pw%pw_grid%g_hat, yzq => pw%pw_grid%para%yzq, ngpts => SIZE(pw%pw_grid%gsq))
 
-               IF (.NOT. PRESENT(scale)) c = z_zero
+               ! A non-spherical FULLSPACE grid owns every point of its rays, so the
+               ! g-vector loop below overwrites all of c and the zero fill is dead.
+               IF (.NOT. PRESENT(scale)) THEN
+                  IF (pw%pw_grid%grid_span /= FULLSPACE .OR. pw%pw_grid%spherical .OR. &
+                      ngpts /= SIZE(c)) c = z_zero
+               END IF
 
                IF (PRESENT(scale)) THEN
 !$OMP PARALLEL DO DEFAULT(NONE) &
@@ -1377,7 +1383,7 @@ CONTAINS
                                        #:if kind=="c3d" and kind2=="c1d"
                                           !..prepare input
                                           c_in => pw1%array
-                                          grays = z_zero
+                                          IF (.NOT. ps_plane_fills_grays(pw1%pw_grid, grays)) grays = z_zero
                                           !..transform
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
@@ -1403,7 +1409,7 @@ CONTAINS
                                              nloc = pw1%pw_grid%npts_local
                                              ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
                                              CALL pw_copy_to_array(pw1, c_in)
-                                             grays = z_zero
+                                             IF (.NOT. ps_plane_fills_grays(pw1%pw_grid, grays)) grays = z_zero
                                              !..transform
                                              IF (pw1%pw_grid%para%ray_distribution) THEN
                                                 CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
@@ -1428,7 +1434,6 @@ CONTAINS
                                           !..prepare input
                                           IF (test .AND. out_unit > 0) &
                                              WRITE (out_unit, '(A)') "  PW_SCATTER : 2d -> 1d "
-                                          grays = z_zero
                                           CALL pw_scatter_p_${kind}$ (pw1, grays)
                                           c_in => pw2%array
                                           !..transform
@@ -1452,7 +1457,6 @@ CONTAINS
 !..   prepare input
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  PW_SCATTER : 2d -> 1d "
-                                             grays = z_zero
                                              CALL pw_scatter_p_${kind}$ (pw1, grays)
                                              nloc = pw2%pw_grid%npts_local
                                              ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
@@ -2252,5 +2256,27 @@ CONTAINS
                      CALL timestop(handle)
 
                   END SUBROUTINE pw_structure_factor
+
+! **************************************************************************************************
+!> \brief True when the distributed forward FFT is guaranteed to overwrite all of grays:
+!>        fft3d_ps plane distribution, where the final x-transform writes n(1)*nrays points.
+!> \param pw_grid ...
+!> \param grays ...
+!> \return ...
+! **************************************************************************************************
+                  FUNCTION ps_plane_fills_grays(pw_grid, grays) RESULT(fills)
+                     TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+                     COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: grays
+                     LOGICAL                                            :: fills
+
+                     INTEGER                                            :: nrays
+
+                     fills = .FALSE.
+                     IF (.NOT. pw_grid%para%ray_distribution) RETURN
+                     IF (pw_grid%para%group%num_pe_cart(2) /= 1) RETURN
+                     nrays = pw_grid%para%nyzray(pw_grid%para%group%mepos)
+                     fills = nrays > 0 .AND. SIZE(grays, 1) == pw_grid%npts(1) .AND. SIZE(grays, 2) == nrays
+
+                  END FUNCTION ps_plane_fills_grays
 
                   END MODULE pw_methods

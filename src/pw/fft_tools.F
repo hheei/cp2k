@@ -810,8 +810,17 @@ CONTAINS
          sbuf => fft_scratch%r1buf
          tbuf => fft_scratch%tbuf
 
-         sbuf = z_zero
-         tbuf = z_zero
+         ! Zero fills are only needed where a stage reads points no earlier stage wrote.
+         ! FWFFT: plan(1) fills nx*ny*nz of sbuf, plan(2) all of tbuf, yz_to_x n(1)*mg of sbuf.
+         ! BWFFT: plan(4) fills n(1)*mg of sbuf, plan(5) nx*ny*nz of sbuf; x_to_yz covers tbuf
+         ! only when the rays span the full yz plane. Debug sums and the single-precision
+         ! all-to-all read whole buffers, so they keep the fills.
+         IF (test .OR. alltoall_sgl .OR. mg == 0) THEN
+            sbuf = z_zero
+            tbuf = z_zero
+         ELSE IF (sign == BWFFT .AND. SUM(nyzray) /= ny*nz) THEN
+            tbuf = z_zero
+         END IF
 
          IF (sign == FWFFT) THEN
             ! cin -> gin
@@ -3092,6 +3101,9 @@ CONTAINS
                                         fft_scratch_new%fft_scratch%r1buf, fft_scratch_new%fft_scratch%r2buf, fft_plan_style)
                CALL fft_create_plan_1dm(fft_scratch_new%fft_scratch%fft_plan(4), fft_type, BWFFT, .TRUE., n(1), nyzray, &
                                         fft_scratch_new%fft_scratch%r2buf, fft_scratch_new%fft_scratch%r1buf, fft_plan_style)
+               ! r2buf only stands in for gin while planning; execution always passes gin itself.
+               CALL fft_dealloc(fft_scratch_new%fft_scratch%r2buf)
+               NULLIFY (fft_scratch_new%fft_scratch%r2buf)
                CALL fft_create_plan_1dm(fft_scratch_new%fft_scratch%fft_plan(5), fft_type, BWFFT, .TRUE., ny, nx*nz, &
                                         fft_scratch_new%fft_scratch%tbuf, fft_scratch_new%fft_scratch%r1buf, fft_plan_style)
                CALL fft_create_plan_1dm(fft_scratch_new%fft_scratch%fft_plan(6), fft_type, BWFFT, .TRUE., nz, nx*ny, &
