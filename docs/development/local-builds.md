@@ -15,8 +15,21 @@ to update that profile's `install/`, or `deps` to build only DBCSR and Libxc.
 Set `CMAKE_BUILD_PARALLEL_LEVEL` to limit concurrency. `RECONFIGURE=1` reruns
 CMake with the existing cache. Each profile keeps its own `build/`, `deps/`,
 `install/`, and `cache/`; no cache or object directory needs to be cleared.
-Use the matching `mpiexec` with each installation: `/usr/bin/mpiexec` for GNU
-and the AOCC OpenMPI launcher for AMD-CUDA.
+
+## Local launchers
+
+The local commands in `~/.local/bin` link to each profile's
+`install/bin/cp2k.psmp`. All three builds include TRIC. Use the matching MPI
+launcher, especially when switching between GNU and AOCC:
+
+| Command | Profile | MPI launcher |
+| --- | --- | --- |
+| `cp2k.psmp`, `cp2k-cpu.psmp`, `cp2k-tric.psmp` | CPU | `/usr/bin/mpiexec` |
+| `cp2k-debug.psmp` | Debug | `/usr/bin/mpiexec` |
+| `cp2k-amd-cuda.psmp` | AMD-CUDA | `~/.local/share/openmpi/install/4.1.8-aocc/bin/mpiexec` |
+
+Check the installed revision and features with `cp2k.psmp --version`.
+Changing a branch alone does not update the installed executable.
 
 The GNU debug build uses `-O1 -g`; the CPU production build uses `-O3` and
 native tuning. AMD-CUDA targets Zen 5 and CUDA `sm_120`. The build uses DBCSR
