@@ -513,10 +513,11 @@ CONTAINS
       REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
                                                             pres_error, tol
-      REAL(dp), ALLOCATABLE, DIMENSION(:) :: Btxlambda_new, Btxlambda_old, Bxv_bar, Bxv_new, &
-         lambda0, lambda_new, lambda_newNeta, lambda_old, QSxlambda, v_bar1D, v_D, v_new1D, w
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: B, Bt, QS, Rinv
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :, :)          :: Btxlambda_new3D, Btxlambda_old3D
+      REAL(dp), ALLOCATABLE, DIMENSION(:) :: Bxv_bar, Bxv_new, lambda0, lambda_new, lambda_newNeta, &
+         lambda_old, QSxlambda, v_D, w
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: QS, Rinv
+      REAL(dp), ALLOCATABLE, TARGET, DIMENSION(:, :, :)  :: Btxlambda_new3D, Btxlambda_old3D
+      REAL(dp), CONTIGUOUS, POINTER, DIMENSION(:)        :: Btxlambda_new, Btxlambda_old, v_new1D
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
@@ -560,13 +561,9 @@ CONTAINS
 ! check if this is the first scf iteration
       IF (times_called == 0) CALL ps_implicit_initial_guess_create(ps_implicit_env, pw_pool)
 
-      ALLOCATE (B(n_tiles_tot, data_size))
-      ALLOCATE (Bt(data_size, n_tiles_tot))
       ALLOCATE (QS(n_tiles_tot, n_tiles_tot))
       ALLOCATE (Rinv(n_tiles_tot + 1, n_tiles_tot + 1))
 
-      B(:, :) = ps_implicit_env%B
-      Bt(:, :) = ps_implicit_env%Bt
       QS(:, :) = ps_implicit_env%QS
       Rinv(:, :) = ps_implicit_env%Rinv
       CALL get_voltage(poisson_env%parameters%dbc_params%time, ps_implicit_env%v_D, ps_implicit_env%osc_frac, &
@@ -577,15 +574,12 @@ CONTAINS
       lb3 = bounds_local(1, 3); ub3 = bounds_local(2, 3)
 
       ALLOCATE (lambda0(n_tiles_tot), lambda_old(n_tiles_tot), lambda_new(n_tiles_tot))
-      ALLOCATE (Btxlambda_old(data_size), Btxlambda_new(data_size))
       ALLOCATE (Btxlambda_old3D(lb1:ub1, lb2:ub2, lb3:ub3), Btxlambda_new3D(lb1:ub1, lb2:ub2, lb3:ub3))
       ALLOCATE (QSxlambda(n_tiles_tot))
       ALLOCATE (w(n_tiles_tot + 1))
       ALLOCATE (lambda_newNeta(n_tiles_tot + 1))
-      ALLOCATE (v_bar1D(data_size))
       ALLOCATE (Bxv_bar(n_tiles_tot))
 
-      ALLOCATE (v_new1D(data_size))
       ALLOCATE (Bxv_new(n_tiles_tot))
 
       CALL pw_pool%create_pw(g)
@@ -595,6 +589,13 @@ CONTAINS
       CALL pw_pool%create_pw(QAinvxres)
       CALL pw_pool%create_pw(PxQAinvxres)
       CALL pw_pool%create_pw(Axvbar)
+
+      ! idx_1dto3d is generated in Fortran storage order; these views use that same order.
+      IF (data_size /= 0) THEN
+         Btxlambda_old(1:data_size) => Btxlambda_old3D
+         Btxlambda_new(1:data_size) => Btxlambda_new3D
+         v_new1D(1:data_size) => v_new%array
+      END IF
 
       IF (use_zero_initial_guess) THEN
          CALL pw_zero(v_old)
@@ -614,9 +615,9 @@ CONTAINS
       CALL pw_scale(res_old, -1.0_dp)
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
-         CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, Bt, data_size, lambda_old, 1, 0.0_dp, Btxlambda_old, 1)
+         CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
+                    lambda_old, 1, 0.0_dp, Btxlambda_old, 1)
       END IF
-      CALL convert_1dto3d(ps_implicit_env%idx_1dto3d, Btxlambda_old, Btxlambda_old3D)
       res_old%array = res_old%array - Btxlambda_old3D
 
 ! evaluate \Delta^-1(res_old)
@@ -639,8 +640,12 @@ CONTAINS
 
 ! evaluate Q_S * \lambda + v_D - B * \bar{v}
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, QS, n_tiles_tot, lambda_old, 1, 0.0_dp, QSxlambda, 1)
-         v_bar1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new%array, [data_size])
-         CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_bar1D, 1, 0.0_dp, Bxv_bar, 1)
+         IF (data_size /= 0) THEN
+            CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, ps_implicit_env%B, n_tiles_tot, &
+                       v_new1D, 1, 0.0_dp, Bxv_bar, 1)
+         ELSE
+            Bxv_bar = 0.0_dp
+         END IF
          CALL pw_grid%para%group%sum(Bxv_bar)
 ! solve R [\lambda; \eta] = [Q_S * \lambda + v_D - B * \bar{v}; 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))]
          w = 0.0_dp
@@ -654,9 +659,9 @@ CONTAINS
 
 ! evaluate B^t * \lambda_new
          IF (data_size /= 0) THEN
-            CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, Bt, data_size, lambda_new, 1, 0.0_dp, Btxlambda_new, 1)
+            CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
+                       lambda_new, 1, 0.0_dp, Btxlambda_new, 1)
          END IF
-         CALL convert_1dto3d(ps_implicit_env%idx_1dto3d, Btxlambda_new, Btxlambda_new3D)
 
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
 !         = (1 - \omega) * res_old - \omega * P(QAinvxres_old) - B^t * ( \lambda_new - \lambda_old )
@@ -682,8 +687,12 @@ CONTAINS
 
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
-            v_new1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new%array, [data_size])
-            CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_new1D, 1, 0.0_dp, Bxv_new, 1)
+            IF (data_size /= 0) THEN
+               CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, ps_implicit_env%B, n_tiles_tot, &
+                          v_new1D, 1, 0.0_dp, Bxv_new, 1)
+            ELSE
+               Bxv_new = 0.0_dp
+            END IF
             CALL pw_grid%para%group%sum(Bxv_new)
             IF (outp_unit > 0) THEN
                WRITE (outp_unit, '(T3,A,A)') "======== verbose ", REPEAT('=', 61)
@@ -775,10 +784,11 @@ CONTAINS
       REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
                                                             pres_error, tol, vol_scfac
-      REAL(dp), ALLOCATABLE, DIMENSION(:) :: Btxlambda_new, Btxlambda_old, Bxv_bar, Bxv_new, &
-         lambda0, lambda_new, lambda_newNeta, lambda_old, QSxlambda, v_bar1D, v_D, v_new1D, w
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: B, Bt, QS, Rinv
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :, :)          :: Btxlambda_new3D, Btxlambda_old3D
+      REAL(dp), ALLOCATABLE, DIMENSION(:) :: Bxv_bar, Bxv_new, lambda0, lambda_new, lambda_newNeta, &
+         lambda_old, QSxlambda, v_D, w
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: QS, Rinv
+      REAL(dp), ALLOCATABLE, TARGET, DIMENSION(:, :, :)  :: Btxlambda_new3D, Btxlambda_old3D
+      REAL(dp), CONTIGUOUS, POINTER, DIMENSION(:)        :: Btxlambda_new, Btxlambda_old, v_new1D
       TYPE(dct_type), POINTER                            :: dct_env
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
@@ -838,13 +848,9 @@ CONTAINS
 ! check if this is the first scf iteration
       IF (times_called == 0) CALL ps_implicit_initial_guess_create(ps_implicit_env, pw_pool_xpndd)
 
-      ALLOCATE (B(n_tiles_tot, data_size))
-      ALLOCATE (Bt(data_size, n_tiles_tot))
       ALLOCATE (QS(n_tiles_tot, n_tiles_tot))
       ALLOCATE (Rinv(n_tiles_tot + 1, n_tiles_tot + 1))
 
-      B(:, :) = ps_implicit_env%B
-      Bt(:, :) = ps_implicit_env%Bt
       QS(:, :) = ps_implicit_env%QS
       Rinv(:, :) = ps_implicit_env%Rinv
       CALL get_voltage(poisson_env%parameters%dbc_params%time, ps_implicit_env%v_D, ps_implicit_env%osc_frac, &
@@ -855,15 +861,12 @@ CONTAINS
       lb3 = bounds_local(1, 3); ub3 = bounds_local(2, 3)
 
       ALLOCATE (lambda0(n_tiles_tot), lambda_old(n_tiles_tot), lambda_new(n_tiles_tot))
-      ALLOCATE (Btxlambda_old(data_size), Btxlambda_new(data_size))
       ALLOCATE (Btxlambda_old3D(lb1:ub1, lb2:ub2, lb3:ub3), Btxlambda_new3D(lb1:ub1, lb2:ub2, lb3:ub3))
       ALLOCATE (QSxlambda(n_tiles_tot))
       ALLOCATE (w(n_tiles_tot + 1))
       ALLOCATE (lambda_newNeta(n_tiles_tot + 1))
-      ALLOCATE (v_bar1D(data_size))
       ALLOCATE (Bxv_bar(n_tiles_tot))
 
-      ALLOCATE (v_new1D(data_size))
       ALLOCATE (Bxv_new(n_tiles_tot))
 
       CALL pw_pool_xpndd%create_pw(g)
@@ -876,6 +879,13 @@ CONTAINS
       CALL pw_pool_xpndd%create_pw(density_xpndd)
       CALL pw_pool_xpndd%create_pw(v_new_xpndd)
       CALL pw_pool_xpndd%create_pw(v_eps_xpndd)
+
+      ! idx_1dto3d is generated in Fortran storage order; these views use that same order.
+      IF (data_size /= 0) THEN
+         Btxlambda_old(1:data_size) => Btxlambda_old3D
+         Btxlambda_new(1:data_size) => Btxlambda_new3D
+         v_new1D(1:data_size) => v_new_xpndd%array
+      END IF
 
       IF (use_zero_initial_guess) THEN
          CALL pw_zero(v_old)
@@ -902,9 +912,9 @@ CONTAINS
       CALL pw_scale(res_old, -1.0_dp)
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
-         CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, Bt, data_size, lambda_old, 1, 0.0_dp, Btxlambda_old, 1)
+         CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
+                    lambda_old, 1, 0.0_dp, Btxlambda_old, 1)
       END IF
-      CALL convert_1dto3d(ps_implicit_env%idx_1dto3d, Btxlambda_old, Btxlambda_old3D)
       res_old%array = res_old%array - Btxlambda_old3D
 
 ! evaluate \Delta^-1(res_old)
@@ -927,8 +937,12 @@ CONTAINS
 
 ! evaluate Q_S * \lambda + v_D - B * \bar{v}
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, QS, n_tiles_tot, lambda_old, 1, 0.0_dp, QSxlambda, 1)
-         v_bar1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new_xpndd%array, [data_size])
-         CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_bar1D, 1, 0.0_dp, Bxv_bar, 1)
+         IF (data_size /= 0) THEN
+            CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, ps_implicit_env%B, n_tiles_tot, &
+                       v_new1D, 1, 0.0_dp, Bxv_bar, 1)
+         ELSE
+            Bxv_bar = 0.0_dp
+         END IF
          CALL dct_pw_grid%para%group%sum(Bxv_bar)
 ! solve R [\lambda; \eta] = [Q_S * \lambda + v_D - B * \bar{v}; 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))]
          w = 0.0_dp
@@ -942,9 +956,9 @@ CONTAINS
 
 ! evaluate B^t * \lambda_new
          IF (data_size /= 0) THEN
-            CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, Bt, data_size, lambda_new, 1, 0.0_dp, Btxlambda_new, 1)
+            CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
+                       lambda_new, 1, 0.0_dp, Btxlambda_new, 1)
          END IF
-         CALL convert_1dto3d(ps_implicit_env%idx_1dto3d, Btxlambda_new, Btxlambda_new3D)
 
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
 !         = (1 - \omega) * res_old - \omega * P(QAinvxres_old) - B^t * ( \lambda_new - \lambda_old )
@@ -971,8 +985,12 @@ CONTAINS
 
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
-            v_new1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new_xpndd%array, [data_size])
-            CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_new1D, 1, 0.0_dp, Bxv_new, 1)
+            IF (data_size /= 0) THEN
+               CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, ps_implicit_env%B, n_tiles_tot, &
+                          v_new1D, 1, 0.0_dp, Bxv_new, 1)
+            ELSE
+               Bxv_new = 0.0_dp
+            END IF
             CALL pw_grid%para%group%sum(Bxv_new)
             IF (outp_unit > 0) THEN
                WRITE (outp_unit, '(T3,A)') "======== verbose "//REPEAT('=', 61)
@@ -2097,45 +2115,6 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE ps_implicit_print_convergence_msg
-
-! **************************************************************************************************
-!> \brief  converts a 1D array to a 3D array (contiguous layout)
-!> \param idx_1dto3d mapping of indices
-!> \param arr1d input 1D array
-!> \param arr3d input 3D array
-! **************************************************************************************************
-   SUBROUTINE convert_1dto3d(idx_1dto3d, arr1d, arr3d)
-
-      INTEGER, DIMENSION(:), INTENT(IN)                  :: idx_1dto3d
-      REAL(dp), DIMENSION(:), INTENT(IN)                 :: arr1d
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :, :), &
-         INTENT(INOUT)                                   :: arr3d
-
-      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'convert_1dto3d'
-
-      INTEGER                                            :: handle, i, j, k, l, lb1, lb2, lb3, &
-                                                            npts1, npts2, npts3, ub1, ub2, ub3
-
-      CALL timeset(routineN, handle)
-
-      lb1 = LBOUND(arr3d, 1); ub1 = UBOUND(arr3d, 1)
-      lb2 = LBOUND(arr3d, 2); ub2 = UBOUND(arr3d, 2)
-      lb3 = LBOUND(arr3d, 3); ub3 = UBOUND(arr3d, 3)
-
-      npts1 = ub1 - lb1 + 1
-      npts2 = ub2 - lb2 + 1
-      npts3 = ub3 - lb3 + 1
-
-      DO l = 1, SIZE(idx_1dto3d)
-         k = ((idx_1dto3d(l) - 1)/(npts1*npts2)) + lb3
-         j = ((idx_1dto3d(l) - 1) - (k - lb3)*npts1*npts2)/npts1 + lb2
-         i = idx_1dto3d(l) - ((j - lb2)*npts1 + (k - lb3)*npts1*npts2) + lb1 - 1
-         arr3d(i, j, k) = arr1d(l)
-      END DO
-
-      CALL timestop(handle)
-
-   END SUBROUTINE convert_1dto3d
 
 ! **************************************************************************************************
 !> \brief Returns the voltage of a tile. In case an alternating field is used, the oltage is a function of time
