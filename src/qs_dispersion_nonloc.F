@@ -39,8 +39,8 @@ MODULE qs_dispersion_nonloc
    USE pw_grid_types,                   ONLY: HALFSPACE,&
                                               pw_grid_type
    USE pw_methods,                      ONLY: pw_axpy,&
-                                              pw_copy,&
-                                              pw_derive,&
+                                              pw_copy_derive,&
+                                              pw_derive_axpy,&
                                               pw_transfer,&
                                               pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
@@ -204,18 +204,17 @@ CONTAINS
       TYPE(virial_type), OPTIONAL, POINTER               :: virial
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'calculate_dispersion_nonloc'
-      INTEGER, DIMENSION(3, 3), PARAMETER :: nd = RESHAPE([1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
 
       INTEGER                                            :: handle, i, i_grid, idir, ispin, nl_type, &
-                                                            np, nspin, p, q, r, s
+                                                            np, nspin, s
       INTEGER(int_4), ALLOCATABLE                        :: spline_bin(:)
-      INTEGER, DIMENSION(1:3)                            :: hi, lo, n
+      INTEGER, DIMENSION(1:3)                            :: hi, lo
       LOGICAL                                            :: same_xc_grid, stream_thetas, use_virial
       REAL(KIND=dp)                                      :: b_value, beta, const, Ec_nl, sumnp
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dq0_dgradrho, dq0_drho, hpot, potential, &
                                                             q0, rho
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: drho, thetas
-      REAL(KIND=dp), CONTIGUOUS, POINTER                 :: theta_r(:)
+      REAL(KIND=dp), CONTIGUOUS, POINTER                 :: theta_r(:), tmp_r1d(:), vxc_r1d(:)
       TYPE(pw_c1d_gs_type)                               :: div_g, rho_tot_g, tmp_g, vxc_g
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: thetas_g
       TYPE(pw_grid_type), POINTER                        :: grid
@@ -256,11 +255,10 @@ CONTAINS
       ! so the spins are summed in reciprocal space first
       np = SIZE(tmp_r%array)
       ALLOCATE (rho(np), drho(np, 3)) !in the following loops, rho and drho _will_ have the same bounds
-      DO i = 1, 3
-         lo(i) = LBOUND(tmp_r%array, i)
-         hi(i) = UBOUND(tmp_r%array, i)
-         n(i) = hi(i) - lo(i) + 1
-      END DO
+      ! the point index s of rho, drho, thetas, potential and hpot is the storage order of tmp_r
+      tmp_r1d(1:np) => tmp_r%array
+      lo(:) = LBOUND(tmp_r%array)
+      hi(:) = UBOUND(tmp_r%array)
       CALL pw_pool%create_pw(rho_tot_g)
       CALL pw_transfer(rho_g(1), rho_tot_g)
       DO ispin = 2, nspin
@@ -268,34 +266,17 @@ CONTAINS
          CALL pw_axpy(tmp_g, rho_tot_g)
       END DO
       CALL pw_transfer(rho_tot_g, tmp_r)
-!$OMP PARALLEL DO DEFAULT(NONE)            &
-!$OMP             SHARED(n,lo,rho,tmp_r)   &
-!$OMP             PRIVATE(s)               &
-!$OMP             COLLAPSE(3)
-      DO r = 0, n(3) - 1
-         DO q = 0, n(2) - 1
-            DO p = 0, n(1) - 1
-               s = r*n(2)*n(1) + q*n(1) + p + 1
-               rho(s) = tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
-            END DO
-         END DO
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, rho, tmp_r1d)
+      DO s = 1, np
+         rho(s) = tmp_r1d(s)
       END DO
 !$OMP END PARALLEL DO
       DO idir = 1, 3
-         CALL pw_copy(rho_tot_g, tmp_g)
-         CALL pw_derive(tmp_g, nd(:, idir))
+         CALL pw_copy_derive(rho_tot_g, tmp_g, idir)
          CALL pw_transfer(tmp_g, tmp_r)
-!$OMP PARALLEL DO DEFAULT(NONE)                  &
-!$OMP             SHARED(n,lo,drho,tmp_r,idir)   &
-!$OMP             PRIVATE(s)                     &
-!$OMP             COLLAPSE(3)
-         DO r = 0, n(3) - 1
-            DO q = 0, n(2) - 1
-               DO p = 0, n(1) - 1
-                  s = r*n(2)*n(1) + q*n(1) + p + 1
-                  drho(s, idir) = tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
-               END DO
-            END DO
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, drho, tmp_r1d, idir)
+         DO s = 1, np
+            drho(s, idir) = tmp_r1d(s)
          END DO
 !$OMP END PARALLEL DO
       END DO
@@ -348,7 +329,7 @@ CONTAINS
       IF (stream_thetas) THEN
          ALLOCATE (spline_bin(np))
          CALL spline_intervals(dispersion_env%q_mesh, q0, spline_bin, forward=.TRUE.)
-         theta_r(1:np) => tmp_r%array
+         theta_r => tmp_r1d
          DO i = 1, dispersion_env%nqs
             CALL spline_theta_channel(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, rho, spline_bin, i, theta_r)
             CALL pw_pool%create_pw(thetas_g(i))
@@ -391,21 +372,10 @@ CONTAINS
          END SELECT
          !! ------------------------------------------------------------------------------------
          !! Get thetas in reciprocal space.
-         DO i = 1, 3
-            lo(i) = LBOUND(tmp_r%array, i)
-            hi(i) = UBOUND(tmp_r%array, i)
-            n(i) = hi(i) - lo(i) + 1
-         END DO
          DO i = 1, dispersion_env%nqs
-!$OMP PARALLEL DO DEFAULT(NONE)                   &
-!$OMP             SHARED(i,n,lo,thetas,tmp_r)     &
-!$OMP             COLLAPSE(3)
-            DO r = 0, n(3) - 1
-               DO q = 0, n(2) - 1
-                  DO p = 0, n(1) - 1
-                     tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) = thetas(r*n(2)*n(1) + q*n(1) + p + 1, i)
-                  END DO
-               END DO
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(i, np, thetas, tmp_r1d)
+            DO s = 1, np
+               tmp_r1d(s) = thetas(s, i)
             END DO
 !$OMP END PARALLEL DO
             CALL pw_pool%create_pw(thetas_g(i))
@@ -461,22 +431,11 @@ CONTAINS
             !! ----------------------------------------------------------------------------
             !! Inverse Fourier transform the u_i(k) to get the u_i(r) of SOLER equation 11.
             !!-----------------------------------------------------------------------------
-            DO i = 1, 3
-               lo(i) = LBOUND(tmp_r%array, i)
-               hi(i) = UBOUND(tmp_r%array, i)
-               n(i) = hi(i) - lo(i) + 1
-            END DO
             DO i = 1, dispersion_env%nqs
                CALL pw_transfer(thetas_g(i), tmp_r)
-!$OMP PARALLEL DO DEFAULT(NONE)                        &
-!$OMP             SHARED(i,n,lo,thetas,tmp_r)          &
-!$OMP             COLLAPSE(3)
-               DO r = 0, n(3) - 1
-                  DO q = 0, n(2) - 1
-                     DO p = 0, n(1) - 1
-                        thetas(r*n(2)*n(1) + q*n(1) + p + 1, i) = tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
-                     END DO
-                  END DO
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(i, np, thetas, tmp_r1d)
+               DO s = 1, np
+                  thetas(s, i) = tmp_r1d(s)
                END DO
 !$OMP END PARALLEL DO
             END DO
@@ -502,31 +461,17 @@ CONTAINS
             potential(:) = (0.5_dp*potential(:) + beta)*dispersion_env%scale_rvv10
             hpot(:) = 0.5_dp*dispersion_env%scale_rvv10*hpot(:)
          END SELECT
-         DO i = 1, 3
-            lo(i) = LBOUND(tmp_r%array, i)
-            hi(i) = UBOUND(tmp_r%array, i)
-            n(i) = hi(i) - lo(i) + 1
-         END DO
          ! -div(hpot*grad rho), summed over the directions in reciprocal space
          CALL pw_pool%create_pw(div_g)
          CALL pw_zero(div_g)
          DO idir = 1, 3
-!$OMP PARALLEL DO DEFAULT(NONE)                       &
-!$OMP             SHARED(n,lo,tmp_r,hpot,drho,idir)   &
-!$OMP             PRIVATE(s)                          &
-!$OMP             COLLAPSE(3)
-            DO r = 0, n(3) - 1
-               DO q = 0, n(2) - 1
-                  DO p = 0, n(1) - 1
-                     s = r*n(2)*n(1) + q*n(1) + p + 1
-                     tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) = hpot(s)*drho(s, idir)
-                  END DO
-               END DO
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, hpot, drho, idir)
+            DO s = 1, np
+               tmp_r1d(s) = hpot(s)*drho(s, idir)
             END DO
 !$OMP END PARALLEL DO
             CALL pw_transfer(tmp_r, tmp_g)
-            CALL pw_derive(tmp_g, nd(:, idir))
-            CALL pw_axpy(tmp_g, div_g, -1._dp)
+            CALL pw_derive_axpy(tmp_g, div_g, idir, -1.0_dp)
          END DO
          ! Back to real space before adding the potential: the real part keeps only the
          ! Hermitian part of the derivatives (Nyquist planes of even grids), as before.
@@ -539,34 +484,18 @@ CONTAINS
             DO ispin = 1, nspin
                CPASSERT(ALL(LBOUND(vxc_rho(ispin)%array) == lo))
                CPASSERT(ALL(UBOUND(vxc_rho(ispin)%array) == hi))
-!$OMP PARALLEL DO DEFAULT(NONE)                             &
-!$OMP             SHARED(n,lo,tmp_r,potential,vxc_rho,ispin) &
-!$OMP             PRIVATE(s)                                 &
-!$OMP             COLLAPSE(3)
-               DO r = 0, n(3) - 1
-                  DO q = 0, n(2) - 1
-                     DO p = 0, n(1) - 1
-                        s = r*n(2)*n(1) + q*n(1) + p + 1
-                        vxc_rho(ispin)%array(p + lo(1), q + lo(2), r + lo(3)) = &
-                           vxc_rho(ispin)%array(p + lo(1), q + lo(2), r + lo(3)) &
-                           + (potential(s) + tmp_r%array(p + lo(1), q + lo(2), r + lo(3)))
-                     END DO
-                  END DO
+               vxc_r1d(1:np) => vxc_rho(ispin)%array
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, potential, vxc_r1d)
+               DO s = 1, np
+                  vxc_r1d(s) = vxc_r1d(s) + (potential(s) + tmp_r1d(s))
                END DO
 !$OMP END PARALLEL DO
+               NULLIFY (vxc_r1d)
             END DO
          ELSE
-!$OMP PARALLEL DO DEFAULT(NONE)                  &
-!$OMP             SHARED(n,lo,tmp_r,potential)   &
-!$OMP             PRIVATE(s)                     &
-!$OMP             COLLAPSE(3)
-            DO r = 0, n(3) - 1
-               DO q = 0, n(2) - 1
-                  DO p = 0, n(1) - 1
-                     s = r*n(2)*n(1) + q*n(1) + p + 1
-                     tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) = potential(s) + tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
-                  END DO
-               END DO
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, potential)
+            DO s = 1, np
+               tmp_r1d(s) = potential(s) + tmp_r1d(s)
             END DO
 !$OMP END PARALLEL DO
             CALL pw_transfer(tmp_r, tmp_g)
@@ -583,6 +512,7 @@ CONTAINS
          DEALLOCATE (q0, dq0_drho, dq0_dgradrho)
       END IF
 
+      NULLIFY (tmp_r1d)
       IF (stream_thetas) THEN
          DEALLOCATE (spline_bin)
          NULLIFY (theta_r)

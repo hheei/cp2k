@@ -67,6 +67,7 @@ MODULE pw_methods
    PUBLIC :: pw_zero, pw_structure_factor, pw_smoothing
    PUBLIC :: pw_copy, pw_axpy, pw_transfer, pw_scale
    PUBLIC :: pw_gauss_damp, pw_compl_gauss_damp, pw_derive, pw_laplace, pw_dr2, pw_write, pw_multiply
+   PUBLIC :: pw_copy_derive, pw_derive_axpy
    PUBLIC :: pw_log_deriv_gauss, pw_log_deriv_compl_gauss, pw_log_deriv_mix_cl, pw_log_deriv_trunc
    PUBLIC :: pw_gauss_damp_mix, pw_multiply_with
    PUBLIC :: pw_integral_ab, pw_integral_a2b
@@ -2094,8 +2095,9 @@ CONTAINS
 
                      CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_derive'
 
-                     COMPLEX(KIND=dp)                                   :: im
+                     COMPLEX(KIND=dp)                                   :: im, z
                      INTEGER                                            :: handle, m, idx, idir
+                     REAL(KIND=dp)                                      :: g
 
                      CALL timeset(routineN, handle)
 
@@ -2105,12 +2107,14 @@ CONTAINS
                      m = SUM(n)
                      im = gaussi**m
 
-                     ! first derivative: one pass with the same per-element operations as the general path
+                     ! first derivative: one pass, i*(z*g) = (-Im(z)*g, Re(z)*g)
                      IF (m == 1) THEN
                         idir = MAXLOC(n, 1)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw, idir, im) PRIVATE(idx)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw, idir) PRIVATE(idx, g, z)
                         DO idx = 1, SIZE(pw%array)
-                           pw%array(idx) = im*(pw%array(idx)*pw%pw_grid%g(idir, idx))
+                           g = pw%pw_grid%g(idir, idx)
+                           z = pw%array(idx)
+                           pw%array(idx) = CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
                         END DO
 !$OMP END PARALLEL DO
                         CALL timestop(handle)
@@ -2144,6 +2148,90 @@ CONTAINS
                      CALL timestop(handle)
 
                   END SUBROUTINE pw_derive
+
+! **************************************************************************************************
+!> \brief pw_out = d/dx_idir pw_in, i.e. pw_copy followed by a first-order pw_derive
+!> \param pw_in input function in reciprocal space
+!> \param pw_out derivative, on the same grid as pw_in
+!> \param idir direction of the derivative
+! **************************************************************************************************
+                  SUBROUTINE pw_copy_derive(pw_in, pw_out, idir)
+
+                     TYPE(pw_c1d_gs_type), INTENT(IN)                   :: pw_in
+                     TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: pw_out
+                     INTEGER, INTENT(IN)                                :: idir
+
+                     CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_copy_derive'
+
+                     COMPLEX(KIND=dp)                                   :: z
+                     INTEGER                                            :: handle, idx
+                     REAL(KIND=dp)                                      :: g
+
+                     CALL timeset(routineN, handle)
+
+                     CPASSERT(idir >= 1 .AND. idir <= 3)
+                     CPASSERT(ASSOCIATED(pw_in%pw_grid, pw_out%pw_grid))
+
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_in, pw_out, idir) PRIVATE(idx, g, z)
+                     DO idx = 1, SIZE(pw_out%array)
+                        g = pw_out%pw_grid%g(idir, idx)
+                        z = pw_in%array(idx)
+                        pw_out%array(idx) = CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
+                     END DO
+!$OMP END PARALLEL DO
+
+                     CALL timestop(handle)
+
+                  END SUBROUTINE pw_copy_derive
+
+! **************************************************************************************************
+!> \brief pw_out = pw_out + alpha * d/dx_idir pw_in, i.e. a first-order pw_derive followed by
+!>        pw_axpy, without modifying pw_in
+!> \param pw_in input function in reciprocal space
+!> \param pw_out accumulated result, on the same grid as pw_in
+!> \param idir direction of the derivative
+!> \param alpha scaling factor
+! **************************************************************************************************
+                  SUBROUTINE pw_derive_axpy(pw_in, pw_out, idir, alpha)
+
+                     TYPE(pw_c1d_gs_type), INTENT(IN)                   :: pw_in
+                     TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: pw_out
+                     INTEGER, INTENT(IN)                                :: idir
+                     REAL(KIND=dp), INTENT(IN)                          :: alpha
+
+                     CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_derive_axpy'
+
+                     COMPLEX(KIND=dp)                                   :: z
+                     INTEGER                                            :: handle, idx
+                     REAL(KIND=dp)                                      :: g
+
+                     CALL timeset(routineN, handle)
+
+                     CPASSERT(idir >= 1 .AND. idir <= 3)
+                     CPASSERT(ASSOCIATED(pw_in%pw_grid, pw_out%pw_grid))
+
+                     ! same branches as pw_axpy
+                     IF (alpha == 1.0_dp) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_in, pw_out, idir) PRIVATE(idx, g, z)
+                        DO idx = 1, SIZE(pw_out%array)
+                           g = pw_out%pw_grid%g(idir, idx)
+                           z = pw_in%array(idx)
+                           pw_out%array(idx) = pw_out%array(idx) + CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
+                        END DO
+!$OMP END PARALLEL DO
+                     ELSE IF (alpha /= 0.0_dp) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_in, pw_out, idir, alpha) PRIVATE(idx, g, z)
+                        DO idx = 1, SIZE(pw_out%array)
+                           g = pw_out%pw_grid%g(idir, idx)
+                           z = pw_in%array(idx)
+                           pw_out%array(idx) = pw_out%array(idx) + alpha*CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
+                        END DO
+!$OMP END PARALLEL DO
+                     END IF
+
+                     CALL timestop(handle)
+
+                  END SUBROUTINE pw_derive_axpy
 
 ! **************************************************************************************************
 !> \brief Calculate the Laplacian of a plane wave vector

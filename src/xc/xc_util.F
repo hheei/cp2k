@@ -12,9 +12,12 @@
 !> \author Frederick Stein
 ! **************************************************************************************************
 MODULE xc_util
+   USE kinds, ONLY: dp
    USE pw_methods, ONLY: pw_axpy, &
                          pw_copy, &
+                         pw_copy_derive, &
                          pw_derive, &
+                         pw_derive_axpy, &
                          pw_laplace, &
                          pw_transfer, &
                          pw_zero
@@ -218,6 +221,14 @@ CONTAINS
       IF (ASSOCIATED(vxc_g%pw_grid)) CALL pw_zero(vxc_g)
 
       DO idir = 1, 3
+         IF (xc_deriv_method_id == xc_deriv_pw .AND. ASSOCIATED(vxc_g%pw_grid)) THEN
+            IF (ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid)) THEN
+               ! derivative added to vxc_g directly, tmp_g keeps the transformed input
+               CALL pw_transfer(pw_to_deriv(idir), tmp_g)
+               CALL pw_derive_axpy(tmp_g, vxc_g, idir, 1.0_dp)
+               CYCLE
+            END IF
+         END IF
          CALL xc_pw_derive(pw_to_deriv(idir), tmp_g, vxc_r, idir, xc_deriv_method_id, copy_to_vxcr=.FALSE.)
          IF (ASSOCIATED(tmp_g%pw_grid) .AND. ASSOCIATED(vxc_g%pw_grid)) CALL pw_axpy(tmp_g, vxc_g)
       END DO
@@ -254,7 +265,7 @@ CONTAINS
          INTEGER, DIMENSION(3, 3), PARAMETER :: nd = RESHAPE([1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
 
          INTEGER                                            :: handle
-         LOGICAL                                            :: my_copy_to_vxcr
+         LOGICAL                                            :: derived, my_copy_to_vxcr
          #:if kind=="c1d_gs"
             TYPE(pw_r3d_rs_type) :: tmp_r
          #:endif
@@ -266,9 +277,15 @@ CONTAINS
 
          IF (xc_requires_tmp_g(xc_deriv_method_id)) THEN
 
+            derived = .FALSE.
             IF (PRESENT(pw_g)) THEN
                IF (ASSOCIATED(pw_g%pw_grid)) THEN
-                  CALL pw_copy(pw_g, tmp_g)
+                  IF (xc_deriv_method_id == xc_deriv_pw .AND. ASSOCIATED(pw_g%pw_grid, tmp_g%pw_grid)) THEN
+                     CALL pw_copy_derive(pw_g, tmp_g, idir)
+                     derived = .TRUE.
+                  ELSE
+                     CALL pw_copy(pw_g, tmp_g)
+                  END IF
                ELSE
                   CALL pw_transfer(pw, tmp_g)
                END IF
@@ -278,7 +295,7 @@ CONTAINS
 
             SELECT CASE (xc_deriv_method_id)
             CASE (xc_deriv_pw)
-               CALL pw_derive(tmp_g, nd(:, idir))
+               IF (.NOT. derived) CALL pw_derive(tmp_g, nd(:, idir))
             CASE (xc_deriv_spline2)
                CALL pw_spline2_interpolate_values_g(tmp_g)
                CALL pw_spline2_deriv_g(tmp_g, idir=idir)
