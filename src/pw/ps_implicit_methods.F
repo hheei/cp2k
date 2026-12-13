@@ -74,6 +74,17 @@ MODULE ps_implicit_methods
 CONTAINS
 
 ! **************************************************************************************************
+!> \brief Only an absent DIELECTRIC section selects the mixed-periodic vacuum solver.
+!> \param params Poisson solver parameters
+! **************************************************************************************************
+   PURE LOGICAL FUNCTION mixed_periodic_vacuum(params)
+      TYPE(pw_poisson_parameter_type), INTENT(IN)        :: params
+
+      mixed_periodic_vacuum = params%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC .AND. &
+                              .NOT. params%has_dielectric
+   END FUNCTION mixed_periodic_vacuum
+
+! **************************************************************************************************
 !> \brief  Creates implicit Poisson solver environment
 !> \param pw_pool pool of pw grid
 !> \param poisson_params poisson_env parameters
@@ -113,10 +124,12 @@ CONTAINS
          NULLIFY (ps_implicit_env%dielectric)
          SELECT CASE (boundary_condition)
          CASE (PERIODIC_BC, MIXED_PERIODIC_BC)
-            CALL dielectric_create(ps_implicit_env%dielectric, pw_pool, poisson_params%dielectric_params)
+            CALL dielectric_create(ps_implicit_env%dielectric, pw_pool, poisson_params%dielectric_params, &
+                                   need_derivatives=.NOT. mixed_periodic_vacuum(poisson_params))
          CASE (NEUMANN_BC, MIXED_BC)
             CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
-            CALL dielectric_create(ps_implicit_env%dielectric, pw_pool_xpndd, poisson_params%dielectric_params)
+            CALL dielectric_create(ps_implicit_env%dielectric, pw_pool_xpndd, poisson_params%dielectric_params, &
+                                   need_derivatives=.TRUE.)
             CALL pw_pool_release(pw_pool_xpndd)
          END SELECT
 
@@ -509,7 +522,7 @@ CONTAINS
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
       LOGICAL                                            :: reached_max_iter, reached_tol, &
-                                                            use_zero_initial_guess
+                                                            use_zero_initial_guess, vacuum
       REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
                                                             pres_error, tol
@@ -528,6 +541,7 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
+      vacuum = mixed_periodic_vacuum(poisson_env%parameters)
       pw_pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
       pw_grid => pw_pool%pw_grid
       dielectric => poisson_env%implicit_env%dielectric
@@ -587,8 +601,10 @@ CONTAINS
       CALL pw_pool%create_pw(res_old)
       CALL pw_pool%create_pw(res_new)
       CALL pw_pool%create_pw(QAinvxres)
-      CALL pw_pool%create_pw(PxQAinvxres)
-      CALL pw_pool%create_pw(Axvbar)
+      IF (.NOT. vacuum) THEN
+         CALL pw_pool%create_pw(PxQAinvxres)
+         CALL pw_pool%create_pw(Axvbar)
+      END IF
 
       ! idx_1dto3d is generated in Fortran storage order; these views use that same order.
       IF (data_size /= 0) THEN
@@ -611,7 +627,11 @@ CONTAINS
       lambda_old(:) = lambda0
 
 ! res_old = g - \Delta(v_old) - P(v_old) - B^t * \lambda_old
-      CALL apply_poisson_operator_fft(pw_pool, green, dielectric, v_old, res_old)
+      IF (vacuum) THEN
+         CALL apply_laplace_operator_fft(pw_pool, green, v_old, res_old)
+      ELSE
+         CALL apply_poisson_operator_fft(pw_pool, green, dielectric, v_old, res_old)
+      END IF
       CALL pw_scale(res_old, -1.0_dp)
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
@@ -633,8 +653,12 @@ CONTAINS
 
 ! evaluate 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))
 !        = 1^t * (g - P(\bar{v}))
-         CALL apply_P_operator(pw_pool, dielectric, v_new, Axvbar)
-         Axvbar_avg = accurate_sum(Axvbar%array)/ngpts
+         IF (vacuum) THEN
+            Axvbar_avg = 0.0_dp
+         ELSE
+            CALL apply_P_operator(pw_pool, dielectric, v_new, Axvbar)
+            Axvbar_avg = accurate_sum(Axvbar%array)/ngpts
+         END IF
          gminusAxvbar_avg = g_avg - Axvbar_avg
          CALL pw_grid%para%group%sum(gminusAxvbar_avg)
 
@@ -666,8 +690,10 @@ CONTAINS
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
 !         = (1 - \omega) * res_old - \omega * P(QAinvxres_old) - B^t * ( \lambda_new - \lambda_old )
          CALL pw_zero(res_new)
-         CALL apply_P_operator(pw_pool, dielectric, QAinvxres, PxQAinvxres)
-         CALL pw_axpy(PxQAinvxres, res_new, -1.0_dp)
+         IF (.NOT. vacuum) THEN
+            CALL apply_P_operator(pw_pool, dielectric, QAinvxres, PxQAinvxres)
+            CALL pw_axpy(PxQAinvxres, res_new, -1.0_dp)
+         END IF
          CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
          res_new%array = res_new%array + Btxlambda_old3D - Btxlambda_new3D
 
@@ -735,20 +761,26 @@ CONTAINS
       ps_implicit_env%cstr_charge%array = Btxlambda_new3D
       IF (PRESENT(electric_enthalpy)) electric_enthalpy = ps_implicit_env%electric_enthalpy
 ! compute the extra contribution to the Hamiltonian due to the presence of dielectric
-      BLOCK
-         TYPE(pw_r3d_rs_type) :: tmp
-         tmp%pw_grid => ps_implicit_env%v_eps%pw_grid
-         tmp%array => ps_implicit_env%v_eps%array
-         CALL ps_implicit_compute_veps(pw_pool, dielectric, v_new, tmp)
-      END BLOCK
+      IF (vacuum) THEN
+         CALL pw_zero(ps_implicit_env%v_eps)
+      ELSE
+         BLOCK
+            TYPE(pw_r3d_rs_type) :: tmp
+            tmp%pw_grid => ps_implicit_env%v_eps%pw_grid
+            tmp%array => ps_implicit_env%v_eps%array
+            CALL ps_implicit_compute_veps(pw_pool, dielectric, v_new, tmp)
+         END BLOCK
+      END IF
 
       CALL pw_pool%give_back_pw(g)
       CALL pw_pool%give_back_pw(v_old)
       CALL pw_pool%give_back_pw(res_old)
       CALL pw_pool%give_back_pw(res_new)
       CALL pw_pool%give_back_pw(QAinvxres)
-      CALL pw_pool%give_back_pw(PxQAinvxres)
-      CALL pw_pool%give_back_pw(Axvbar)
+      IF (.NOT. vacuum) THEN
+         CALL pw_pool%give_back_pw(PxQAinvxres)
+         CALL pw_pool%give_back_pw(Axvbar)
+      END IF
 
       CALL timestop(handle)
 

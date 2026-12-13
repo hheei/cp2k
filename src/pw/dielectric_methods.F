@@ -60,14 +60,16 @@ CONTAINS
 !> \param dielectric  the dielectric data type to be allocated
 !> \param pw_pool pool of pw grid
 !> \param dielectric_params dielectric parameters read from input file
+!> \param need_derivatives allocate the dielectric gradient and density derivative
 !> \par History
 !>       06.2014 created [Hossein Bani-Hashemian]
 !> \author Mohammad Hossein Bani-Hashemian
 ! **************************************************************************************************
-   SUBROUTINE dielectric_create(dielectric, pw_pool, dielectric_params)
+   SUBROUTINE dielectric_create(dielectric, pw_pool, dielectric_params, need_derivatives)
       TYPE(dielectric_type), INTENT(INOUT), POINTER      :: dielectric
       TYPE(pw_pool_type), POINTER                        :: pw_pool
       TYPE(dielectric_parameters), INTENT(IN)            :: dielectric_params
+      LOGICAL, INTENT(IN)                                :: need_derivatives
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'dielectric_create'
 
@@ -77,17 +79,18 @@ CONTAINS
 
       IF (.NOT. ASSOCIATED(dielectric)) THEN
          ALLOCATE (dielectric)
-         NULLIFY (dielectric%eps)
-         NULLIFY (dielectric%deps_drho)
-         ALLOCATE (dielectric%eps, dielectric%deps_drho)
+         ALLOCATE (dielectric%eps)
          CALL pw_pool%create_pw(dielectric%eps)
-         CALL pw_pool%create_pw(dielectric%deps_drho)
          CALL pw_set(dielectric%eps, 1.0_dp)
-         CALL pw_zero(dielectric%deps_drho)
-         DO i = 1, 3
-            CALL pw_pool%create_pw(dielectric%dln_eps(i))
-            CALL pw_zero(dielectric%dln_eps(i))
-         END DO
+         IF (need_derivatives) THEN
+            ALLOCATE (dielectric%deps_drho)
+            CALL pw_pool%create_pw(dielectric%deps_drho)
+            CALL pw_zero(dielectric%deps_drho)
+            DO i = 1, 3
+               CALL pw_pool%create_pw(dielectric%dln_eps(i))
+               CALL pw_zero(dielectric%dln_eps(i))
+            END DO
+         END IF
          dielectric%params = dielectric_params
          dielectric%params%times_called = 0
       END IF
