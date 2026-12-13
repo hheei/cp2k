@@ -16,7 +16,7 @@ cp2k_set_default_paths(SCALAPACK "SCALAPACK")
 
 # check if we have mkl as blas library or not and pick the scalapack from mkl
 # distro if found
-if(NOT CP2K_CONFIG_PACKAGE)
+if(NOT CP2K_CONFIG_PACKAGE AND NOT CP2K_SCALAPACK_LINK_LIBRARIES)
   if(CP2K_SCALAPACK_VENDOR MATCHES "MKL|auto"
      AND TARGET cp2k::BLAS::MKL::scalapack_link)
     # we have mkl check for the different mkl target
