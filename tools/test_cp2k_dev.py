@@ -319,15 +319,15 @@ class TestRoutingAndPlans(unittest.TestCase):
         self.assertEqual(p_c_quick.regtest_batches_runnable, [])
         self.assertEqual(p_c_quick.build_targets_to_run, ["test_tric_unit", "test_tric_golden"])
 
-        # Fortran TRIC check: CTest + UNIT/tric_unittest + QS/regtest-tric
+        # Ordinary L1 checks avoid the multi-minute electronic rollback suite.
         p_f_check = cp2k_dev.build_plan(
             self.repo, self.build, "check", ["src/motion/tric_optimizer.F"]
         )
         self.assertEqual(p_f_check.ctests_runnable, ["tric_unit", "tric_golden"])
-        self.assertEqual(p_f_check.regtest_batches_runnable, ["UNIT/tric_unittest", "QS/regtest-tric"])
+        self.assertEqual(p_f_check.regtest_batches_runnable, ["QS/regtest-tric"])
         self.assertEqual(
             p_f_check.build_targets_to_run,
-            ["test_tric_unit", "test_tric_golden", "tric_unittest", "cp2k-bin"],
+            ["test_tric_unit", "test_tric_golden", "cp2k-bin"],
         )
 
         # tric_unittest.F quick runs UNIT/tric_unittest
@@ -342,6 +342,15 @@ class TestRoutingAndPlans(unittest.TestCase):
         )
         self.assertIn("Fist/regtest-opt", p_verify.regtest_batches_runnable)
         self.assertIn("QS/regtest-cdft-hirshfeld", p_verify.regtest_batches_runnable)
+        self.assertIn("UNIT/tric_unittest", p_verify.regtest_batches_runnable)
+
+    def test_rollback_selection_and_timeout(self):
+        for path, level in (("src/qs_tric_state.F", "check"), ("src/qs_scf.F", "verify")):
+            for override, expected in ((None, "1200"), (700, "700")):
+                plan = cp2k_dev.build_plan(self.repo, self.build, level, [path], timeout=override)
+                self.assertIn("UNIT/tric_unittest", plan.regtest_batches_runnable)
+                cmd = plan.commands[-1]
+                self.assertEqual(cmd[cmd.index("--timeout") + 1], expected)
 
     def test_vdw_implicit_cdft_scf_and_skip_reasons(self):
         p_vdw = cp2k_dev.build_plan(
@@ -388,11 +397,11 @@ class TestRoutingAndPlans(unittest.TestCase):
         self.assertEqual(p_reuse.build_targets_to_run, [])
         self.assertFalse(p_reuse.smoketest)
 
-        # Quick on direct test dir enables smoketest
+        # A smoke run of the first input could miss edits to subsequent cases.
         p_quick_dir = cp2k_dev.build_plan(
             self.repo, self.build, "quick", ["tests/QS/regtest-custom/a.inp"]
         )
-        self.assertTrue(p_quick_dir.smoketest)
+        self.assertFalse(p_quick_dir.smoketest)
 
         # Remove cp2k.psmp -> builds only missing target
         (self.bdir / "bin" / "cp2k.psmp").unlink()
@@ -406,7 +415,8 @@ class TestRoutingAndPlans(unittest.TestCase):
             self.repo, self.build, "check", ["src/qs_environment.F"]
         )
         self.assertEqual(p_core.domains, ["core"])
-        self.assertIn("UNIT/tric_unittest", p_core.regtest_batches_runnable)
+        self.assertIn("UNIT/realspace_grid_cube_unittest", p_core.regtest_batches_runnable)
+        self.assertIn("QS/regtest-tric", p_core.regtest_batches_runnable)
         self.assertIn("QS/regtest-gpw-2-1", p_core.regtest_batches_runnable)
 
     def test_git_staged_unstaged_untracked_and_base(self):
@@ -561,6 +571,16 @@ class TestExecutionFailureAndLocking(unittest.TestCase):
         )
         self.assertEqual(r.returncode, cp2k_dev.EXIT_FAIL)
         self.assertIn("not", r.stderr)
+
+    def test_source_mismatch_blocks_reuse(self):
+        other = self.root / "other_worktree"
+        other.mkdir()
+        build = _create_fake_build(self.root / "other_build", other, create_binaries=True)
+        for command in (["test", "QS/regtest-custom", "--no-build"], ["check"]):
+            (self.repo / "tests/QS/regtest-custom/a.inp").write_text("changed")
+            result = self._run_cli(*command, "--repo", str(self.repo), "--build-dir", str(build))
+            self.assertEqual(result.returncode, cp2k_dev.EXIT_FAIL)
+            self.assertIn("configured for", result.stderr)
 
     def test_docs_only_cli_execution_exits_zero(self):
         (self.repo / "docs" / "guide.md").write_text("# Edited\n", encoding="utf-8")

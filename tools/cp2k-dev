@@ -60,7 +60,7 @@ DOMAINS: Dict[str, DomainSpec] = {
         check_ctests=("tric_unit", "tric_golden"),
         verify_ctests=("tric_unit", "tric_golden"),
         quick_batches=("QS/regtest-tric",),
-        check_batches=("UNIT/tric_unittest", "QS/regtest-tric"),
+        check_batches=("QS/regtest-tric",),
         verify_batches=(
             "UNIT/tric_unittest",
             "QS/regtest-tric",
@@ -143,6 +143,7 @@ DOMAINS: Dict[str, DomainSpec] = {
             "QS/regtest-gcscf",
             "QS/regtest-dm-ls-scf-1",
             "QS/regtest-cdft-1",
+            "UNIT/tric_unittest",
         ),
         quick_smoketest=True,
     ),
@@ -150,7 +151,7 @@ DOMAINS: Dict[str, DomainSpec] = {
         name="motion",
         description="Geometry and cell optimization drivers",
         quick_batches=("Fist/regtest-opt", "QS/regtest-tric"),
-        check_batches=("Fist/regtest-opt", "QS/regtest-tric", "UNIT/tric_unittest"),
+        check_batches=("Fist/regtest-opt", "QS/regtest-tric"),
         verify_ctests=("tric_unit", "tric_golden"),
         verify_batches=(
             "UNIT/tric_unittest",
@@ -173,7 +174,6 @@ DOMAINS: Dict[str, DomainSpec] = {
             "QS/regtest-gpw-2-1",
         ),
         check_batches=(
-            "UNIT/tric_unittest",
             "UNIT/memory_utilities_unittest",
             "UNIT/parallel_rng_types_unittest",
             "UNIT/realspace_grid_cube_unittest",
@@ -987,7 +987,7 @@ def build_plan(
     mpiranks: int = 2,
     ompthreads: int = 1,
     maxtasks: int = 2,
-    timeout: int = 400,
+    timeout: Optional[int] = None,
     workbasedir: Optional[Path] = None,
     jobs: int = 1,
     force_smoketest: bool = False,
@@ -1003,7 +1003,6 @@ def build_plan(
     run_tools_tests = False
 
     tric_c_only = False
-    tric_unittest_edited = False
 
     if explicit_targets:
         mode = "explicit"
@@ -1066,8 +1065,11 @@ def build_plan(
             matched_domains = [
                 dom for pat, dom in PATH_DOMAIN_RULES if _glob_match(f, pat)
             ]
-            if f == "src/motion/tric_unittest.F":
-                tric_unittest_edited = True
+            if f == "src/motion/tric_unittest.F" or (
+                f == "src/qs_tric_state.F" and level != "quick"
+            ):
+                direct_batches.append("UNIT/tric_unittest")
+                reasons.append(f"{f} -> rollback unit test")
             tdir = match_registered_test_dir(f, registry)
             if tdir:
                 direct_batches.append(tdir)
@@ -1117,8 +1119,6 @@ def build_plan(
             if dom_name == "tric" and tric_c_only:
                 # L0 quick for plugins/tric C17-only changes: fast CTest only.
                 pass
-            elif dom_name == "tric" and tric_unittest_edited:
-                desired_batches.append("UNIT/tric_unittest")
             else:
                 desired_batches.extend(spec.quick_batches)
             if spec.quick_smoketest:
@@ -1190,6 +1190,12 @@ def build_plan(
         else:
             skipped.append(SkippedItem("regtest", batch, "; ".join(unmet)))
 
+    # The native smoke mode runs only the first input, which may not be the
+    # file being edited. Keep direct test edits covered, even at L0.
+    if not force_smoketest and any(
+        not batch.startswith("UNIT/") for batch in direct_batches
+    ):
+        smoketest = False
     # --smoketest only applies to input-based regtest dirs, not UNIT/* binaries.
     if smoketest and not any(not b.startswith("UNIT/") for b in regtest_batches_runnable):
         smoketest = False
@@ -1254,6 +1260,8 @@ def build_plan(
             ]
         )
     if regtest_batches_runnable:
+        if timeout is None:
+            timeout = 1200 if "UNIT/tric_unittest" in regtest_batches_runnable else 400
         wdir = workbasedir or (Path(tempfile.gettempdir()) / "cp2k-dev-regtesting")
         cmd = [
             sys.executable,
@@ -1483,10 +1491,17 @@ def run_cmake_build(
         *targets,
     ]
     print(f"[cp2k-dev] Acquiring build lock: {lock_path}", flush=True)
+    env = _child_env()
+    # Reuse an existing local-build.sh profile cache without overriding the user.
+    cache = build.build_dir.parent.parent / "cache"
+    if (build.build_dir / "local.args").is_file():
+        for key, subdir in (("CCACHE_DIR", "ccache"), ("CUDA_CACHE_PATH", "cuda")):
+            if (cache / subdir).is_dir():
+                env.setdefault(key, str(cache / subdir))
     with acquire_build_lock(lock_path, wait=wait_lock):
         print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
         try:
-            res = subprocess.run(cmd, env=_child_env())
+            res = subprocess.run(cmd, env=env)
         except FileNotFoundError as exc:
             raise RuntimeError(f"Required executable not found: {cmd[0]}") from exc
         return res.returncode
@@ -1499,7 +1514,6 @@ def execute_plan(
     jobs: int,
     wait_lock: bool = False,
     allow_mismatch: bool = False,
-    no_build: bool = False,
 ) -> int:
     print(render_plan(plan, build, as_json=False), flush=True)
 
@@ -1542,7 +1556,9 @@ def execute_plan(
         if rc != 0:
             print(f"[cp2k-dev] Build failed with exit code {rc}.", file=sys.stderr)
             return rc
-    elif no_build and plan.build_targets_required:
+    elif plan.build_targets_required:
+        # Reusing binaries must enforce the same worktree boundary as building.
+        ensure_build_ready(repo, build, allow_mismatch=allow_mismatch)
         missing = [
             t
             for t in plan.build_targets_required
@@ -1550,7 +1566,7 @@ def execute_plan(
         ]
         if missing:
             print(
-                "[cp2k-dev] ERROR: --no-build specified but required binaries are missing for target(s): "
+                "[cp2k-dev] ERROR: required binaries are missing for target(s): "
                 + ", ".join(missing),
                 file=sys.stderr,
             )
@@ -1597,6 +1613,12 @@ def execute_plan(
 # ======================================================================================
 # CLI Parsing
 # ======================================================================================
+def available_cpus() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
 def default_jobs(env: Optional[Dict[str, str]] = None) -> int:
     env_map = env if env is not None else os.environ
     raw = env_map.get("CMAKE_BUILD_PARALLEL_LEVEL")
@@ -1607,13 +1629,13 @@ def default_jobs(env: Optional[Dict[str, str]] = None) -> int:
                 return val
         except ValueError:
             pass
-    return max(1, os.cpu_count() or 1)
+    return available_cpus()
 
 
 def default_mpiranks(use_mpi: bool) -> int:
     if not use_mpi:
         return 1
-    return 2 if (os.cpu_count() or 1) >= 2 else 1
+    return min(2, available_cpus())
 
 
 def _add_common_args(target: argparse.ArgumentParser, suppress_defaults: bool = False) -> None:
@@ -1676,8 +1698,8 @@ def _add_common_args(target: argparse.ArgumentParser, suppress_defaults: bool = 
     target.add_argument(
         "--timeout",
         type=int,
-        help="Per-test timeout in seconds for tests/do_regtest.py (default: 400)",
-        **kw(400),
+        help="Per-test timeout in seconds (400, or 1200 for runs including TRIC rollback)",
+        **kw(),
     )
     target.add_argument(
         "--workbasedir",
@@ -1824,7 +1846,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         maxtasks = (
             args.maxtasks
             if args.maxtasks is not None
-            else max(mpiranks * ompthreads, os.cpu_count() or 1)
+            else max(mpiranks * ompthreads, available_cpus())
         )
         workbasedir = (
             Path(args.workbasedir).expanduser().resolve()
@@ -1960,7 +1982,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 jobs=jobs,
                 wait_lock=args.wait_lock,
                 allow_mismatch=args.allow_source_mismatch,
-                no_build=args.no_build,
             )
 
         if args.command == "test":
@@ -1988,7 +2009,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 jobs=jobs,
                 wait_lock=args.wait_lock,
                 allow_mismatch=args.allow_source_mismatch,
-                no_build=args.no_build,
             )
 
     except RuntimeError as exc:

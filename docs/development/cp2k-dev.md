@@ -11,7 +11,7 @@ dependencies such as DBCSR or Libxc.
 
 ## Prerequisites
 
-- Python 3 (standard library only)
+- Python 3.11+ on POSIX (standard library, including `fcntl` and `tomllib`)
 - A configured CMake build directory (`CMakeCache.txt` + `build.ninja` or `Makefile`)
 - `cmake`, plus `ctest` when running standalone CTest targets (for example `plugins/tric`)
 - Native CP2K regression harness (`tests/do_regtest.py`)
@@ -36,6 +36,11 @@ or hardcoded CPU counts:
    present, or `<build-dir>/.cp2k-dev.lock` otherwise. By default it fails fast
    (exit code `4`) if another build is active; pass `--wait-lock` to wait.
    `status` and `plan` are strictly read-only and never create lock files.
+
+Build and test parallelism respect CPU affinity where available. Override with
+`-j` or `CMAKE_BUILD_PARALLEL_LEVEL` for builds and `--maxtasks` for tests.
+Existing profile caches are used unless `CCACHE_DIR` or `CUDA_CACHE_PATH`
+is set. The source checkout must match the build even with `--no-build`.
 
 ## Commands
 
@@ -71,17 +76,20 @@ or hardcoded CPU counts:
 
 | Domain | `quick` (L0) | `check` (L1) | `verify` (L2) |
 | --- | --- | --- | --- |
-| `tric` | CTest `tric_unit`, `tric_golden` (+ `QS/regtest-tric --smoketest` for Fortran changes, or `UNIT/tric_unittest` if `tric_unittest.F` changed) | CTest + `UNIT/tric_unittest` + `QS/regtest-tric` | `check` + `Fist/regtest-opt` + `QS/regtest-cdft-hirshfeld` |
+| `tric` | CTest `tric_unit`, `tric_golden` (+ `QS/regtest-tric --smoketest` for Fortran changes) | CTest + `QS/regtest-tric` | `check` + `UNIT/tric_unittest` + `Fist/regtest-opt` + `QS/regtest-cdft-hirshfeld` |
 | `vdw` | `QS/regtest-dft-vdw-corr-1 --smoketest` | `corr-1`, `corr-3` | `corr-1..4`, `DFTB/regtest-vdw` |
 | `implicit` | `QS/regtest-ps-implicit-1-1 --smoketest` | `1-1`, `2-1` | `1-1..1-3`, `2-1..2-3`, `UNIT/realspace_grid_cube_unittest` |
 | `cdft` | `QS/regtest-cdft-hirshfeld --smoketest` | `cdft-1`, `cdft-hirshfeld`, `hirshfeld` | `cdft-1..3`, `cdft-hirshfeld{,-2,-3}`, `hirshfeld`, `UNIT/tric_unittest` |
-| `scf` | `QS/regtest-gpw-2-1 --smoketest` | `gpw-2-1`, `ot`, `gcscf` | `gpw-2-{1,2}`, `ot`, `ot-1`, `gcscf`, `dm-ls-scf-1`, `cdft-1` |
-| `motion` | `Fist/regtest-opt`, `QS/regtest-tric` (`--smoketest`) | `Fist/regtest-opt`, `QS/regtest-tric`, `UNIT/tric_unittest` | CTest TRIC + `check` + `QS/regtest-gpw-2-1` |
-| `core` | CTest TRIC + lightweight unit tests + `QS/regtest-tric`, `QS/regtest-gpw-2-1` (`--smoketest`) | CTest TRIC + core unit tests + `UNIT/tric_unittest` + `QS/regtest-tric` + `QS/regtest-gpw-2-1` | `check` + `ps-implicit-1-1`, `dft-vdw-corr-1`, `cdft-hirshfeld` |
+| `scf` | `QS/regtest-gpw-2-1 --smoketest` | `gpw-2-1`, `ot`, `gcscf` | `gpw-2-{1,2}`, `ot`, `ot-1`, `gcscf`, `dm-ls-scf-1`, `cdft-1`, `UNIT/tric_unittest` |
+| `motion` | `Fist/regtest-opt`, `QS/regtest-tric` (`--smoketest`) | `Fist/regtest-opt`, `QS/regtest-tric` | CTest TRIC + `check` + `UNIT/tric_unittest` + `QS/regtest-gpw-2-1` |
+| `core` | CTest TRIC + lightweight unit tests + `QS/regtest-tric`, `QS/regtest-gpw-2-1` (`--smoketest`) | CTest TRIC + core unit tests + `QS/regtest-tric` + `QS/regtest-gpw-2-1` | `check` + `UNIT/tric_unittest`, `ps-implicit-1-1`, `dft-vdw-corr-1`, `cdft-hirshfeld` |
 | `tools` | `tools/test_cp2k_dev.py` | `tools/test_cp2k_dev.py` | `tools/test_cp2k_dev.py` |
 
 Edited files under any registered `tests/<dir>/` are also routed directly to
-that test directory.
+that test directory. Even `quick` runs the whole edited directory unless
+`--smoketest` is explicit: smoke mode would test only the first input.
+Edits to `qs_tric_state.F` trigger rollback checks starting at `check`;
+edits to `tric_unittest.F` trigger them even at `quick`.
 
 ## Common Examples
 
@@ -92,8 +100,11 @@ tools/cp2k-dev status
 # Preview what check would build and run relative to main (read-only)
 tools/cp2k-dev plan --base main --level check
 
-# Run focused TRIC verification (CTest + UNIT/tric_unittest + QS/regtest-tric)
+# Run focused TRIC verification (CTest + QS/regtest-tric)
 tools/cp2k-dev test tric --ranks 2 --threads 1
+
+# Run the more expensive rollback suite explicitly
+tools/cp2k-dev test UNIT/tric_unittest
 
 # Run explicit build dir and custom regtest scratch directory under /tmp
 tools/cp2k-dev test implicit --build-dir /path/to/build/cp2k --workbasedir /tmp/cp2k-regtest
@@ -111,9 +122,6 @@ python3 tools/test_cp2k_dev.py
   verification is always performed by CTest and `tests/do_regtest.py`.
 - `UNIT/tric_unittest` executes Quickstep CELL_OPT and CDFT rollback checks
   when `CP2K_DATA_DIR` contains `BASIS_MOLOPT` and `GTH_POTENTIALS` (supplied
-  automatically by `tests/do_regtest.py`). On unoptimized (`-O1 -g`) debug
-  builds this unit test takes several minutes (especially the Becke CDFT
-  rollback check) and may exceed `do_regtest.py`'s default 400 s timeout at
-  low core counts (`--ranks 2 --threads 1`). Use more ranks/threads (e.g.
-  `--ranks 4 --threads 2`) and/or a larger `--timeout` (e.g. `600`) when
-  running `UNIT/tric_unittest` on debug builds.
+  automatically by `tests/do_regtest.py`). This can take several minutes.
+  `cp2k-dev` sets the per-test timeout to 1200 seconds for runs including
+  this suite, otherwise 400 seconds. Override with `--timeout`.
