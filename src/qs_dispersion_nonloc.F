@@ -1450,13 +1450,22 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: channel
       REAL(dp), INTENT(OUT)                              :: theta(:)
 
-      INTEGER                                            :: hi, i, lo
-      REAL(dp)                                           :: a, b, c, const, d, dx, value, y_hi, y_lo
+      INTEGER                                            :: hi, i, lo, nx
+      REAL(dp)                                           :: a, b, c, const, d, dx, value, x_end, &
+                                                            y_hi, y_lo
 
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, d2y_dx2, q0, rho, lower, channel, theta) &
+      nx = SIZE(x)
+      x_end = x(nx)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, d2y_dx2, q0, rho, lower, channel, theta, nx, x_end) &
 !$OMP             PRIVATE(hi, lo, A, b, c, const, d, dx, value, y_hi, y_lo)
       DO i = 1, SIZE(q0)
          lo = lower(i)
+         ! saturated q0 at the last knot: a = 0, b = 1, c = d = 0, so the spline is exactly 0 or 1
+         IF (q0(i) == x_end .AND. lo == nx - 1) THEN
+            value = MERGE(1.0_dp, 0.0_dp, channel == nx)
+            theta(i) = value*rho(i)
+            CYCLE
+         END IF
          hi = lo + 1
          dx = x(hi) - x(lo)
          const = dx*dx/6.0_dp
@@ -1504,6 +1513,14 @@ CONTAINS
 !$OMP             PRIVATE(hi, lo, A, b, c, d, dP_dq0, dq, dq_6, e, f, P, prefactor, y_hi, y_lo)
       DO i = 1, SIZE(q0)
          lo = lower(i)
+         ! saturated q0 at the last knot with zero q0 derivatives: P is exactly 0 or 1, dP_dq0 drops
+         ! out of the potential, and h_prefactor is skipped at q0 == x(nqs) below anyway
+         IF (q0(i) == x(nqs) .AND. lo == nqs - 1) THEN
+            IF (dq0_drho(i) == 0.0_dp .AND. dq0_dgradrho(i) == 0.0_dp) THEN
+               IF (channel == nqs) potential(i) = potential(i) + u_vdw(i)
+               CYCLE
+            END IF
+         END IF
          hi = lo + 1
          dq = x(hi) - x(lo)
          dq_6 = dq/6.0_dp

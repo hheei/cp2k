@@ -143,6 +143,7 @@ MODULE fft_tools
    PUBLIC :: FWFFT, BWFFT
    PUBLIC :: FFT_RADIX_CLOSEST, FFT_RADIX_NEXT
    PUBLIC :: FFT_RADIX_NEXT_ODD
+   PUBLIC :: fft_c3d_buffer_get, fft_c3d_buffer_put
 
    INTEGER, PARAMETER :: FWFFT = +1, BWFFT = -1
    INTEGER, PARAMETER :: FFT_RADIX_CLOSEST = 493, FFT_RADIX_NEXT = 494
@@ -156,6 +157,10 @@ MODULE fft_tools
    LOGICAL, SAVE :: alltoall_sgl = .FALSE.
    LOGICAL, SAVE :: use_fftsg_sizes = .TRUE.
    INTEGER, SAVE :: fft_plan_style = 1
+
+   ! one cached complex buffer for the 3D input/output of parallel real <-> complex transfers
+   COMPLEX(KIND=dp), DIMENSION(:), CONTIGUOUS, POINTER, SAVE :: c3d_buffer => NULL()
+   LOGICAL, SAVE :: c3d_buffer_in_use = .FALSE.
 
    ! these are only needed for pw_gpu (-D__OFFLOAD)
    PUBLIC :: get_fft_scratch, release_fft_scratch
@@ -221,11 +226,64 @@ CONTAINS
 
       CALL release_fft_scratch_pool()
 
+      CPASSERT(.NOT. c3d_buffer_in_use)
+      IF (ASSOCIATED(c3d_buffer)) DEALLOCATE (c3d_buffer)
+
       ! finalize fft libs
 
       CALL fft_do_cleanup(fft_type, wisdom_file, para_env%is_source())
 
    END SUBROUTINE finalize_fft
+
+! **************************************************************************************************
+!> \brief Get a complex array of shape nloc, viewing the cached buffer if it is free.
+!> \param nloc shape of the array
+!> \param c3d the array
+!> \param leased whether c3d views the cached buffer; pass it to fft_c3d_buffer_put
+!> \note The buffer is grown to the largest size requested and kept until finalize_fft.
+!>       Nested or threaded requests and empty arrays get a separate allocation.
+! **************************************************************************************************
+   SUBROUTINE fft_c3d_buffer_get(nloc, c3d, leased)
+      INTEGER, DIMENSION(3), INTENT(IN)                  :: nloc
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         POINTER                                         :: c3d
+      LOGICAL, INTENT(OUT)                               :: leased
+
+      INTEGER(KIND=int_8)                                :: ntot
+
+      ntot = PRODUCT(INT(MAX(nloc, 0), KIND=int_8))
+      leased = ntot > 0 .AND. .NOT. c3d_buffer_in_use
+!$    IF (omp_in_parallel()) leased = .FALSE.
+      IF (.NOT. leased) THEN
+         ALLOCATE (c3d(nloc(1), nloc(2), nloc(3)))
+         RETURN
+      END IF
+      IF (ASSOCIATED(c3d_buffer)) THEN
+         IF (SIZE(c3d_buffer, KIND=int_8) < ntot) DEALLOCATE (c3d_buffer)
+      END IF
+      IF (.NOT. ASSOCIATED(c3d_buffer)) ALLOCATE (c3d_buffer(ntot))
+      c3d_buffer_in_use = .TRUE.
+      c3d(1:nloc(1), 1:nloc(2), 1:nloc(3)) => c3d_buffer(1:ntot)
+   END SUBROUTINE fft_c3d_buffer_get
+
+! **************************************************************************************************
+!> \brief Return an array obtained from fft_c3d_buffer_get.
+!> \param c3d the array, nullified on return
+!> \param leased the value returned by fft_c3d_buffer_get
+! **************************************************************************************************
+   SUBROUTINE fft_c3d_buffer_put(c3d, leased)
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         POINTER                                         :: c3d
+      LOGICAL, INTENT(IN)                                :: leased
+
+      IF (leased) THEN
+         CPASSERT(c3d_buffer_in_use)
+         c3d_buffer_in_use = .FALSE.
+         NULLIFY (c3d)
+      ELSE
+         DEALLOCATE (c3d)
+      END IF
+   END SUBROUTINE fft_c3d_buffer_put
 
 ! **************************************************************************************************
 !> \brief Determine the allowed lengths of FFT's   '''

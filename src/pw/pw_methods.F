@@ -28,7 +28,9 @@ MODULE pw_methods
                               cp_to_string
    USE fft_tools, ONLY: BWFFT, &
                         FWFFT, &
-                        fft3d
+                        fft3d, &
+                        fft_c3d_buffer_get, &
+                        fft_c3d_buffer_put
    USE kahan_sum, ONLY: accurate_dot_product, &
                         accurate_sum
    USE kinds, ONLY: dp, &
@@ -1279,6 +1281,7 @@ CONTAINS
                                                                                        out_unit
                                  #:if (space=="rs" and kind=="r3d" and kind2=="c1d") or (space=="gs" and kind=="c1d" and kind2=="r3d")
                                     INTEGER, DIMENSION(3)                              :: nloc
+                                    LOGICAL                                            :: c_in_leased
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
                                     LOGICAL                                            :: use_pw_gpu
 #endif
@@ -1494,7 +1497,7 @@ CONTAINS
 #endif
 !..   prepare input
                                              nloc = pw1%pw_grid%npts_local
-                                             ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
+                                             CALL fft_c3d_buffer_get(nloc, c_in, c_in_leased)
                                              CALL pw_copy_to_array(pw1, c_in)
                                              IF (.NOT. ps_plane_fills_grays(pw1%pw_grid, grays)) grays = z_zero
                                              !..transform
@@ -1511,7 +1514,7 @@ CONTAINS
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  PW_GATHER : 2d -> 1d "
                                              CALL pw_gather_p_${kind2}$ (pw2, grays)
-                                             DEALLOCATE (c_in)
+                                             CALL fft_c3d_buffer_put(c_in, c_in_leased)
 
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
                                           END IF
@@ -1548,7 +1551,7 @@ CONTAINS
                                                 WRITE (out_unit, '(A)') "  PW_SCATTER : 2d -> 1d "
                                              CALL pw_scatter_p_${kind}$ (pw1, grays)
                                              nloc = pw2%pw_grid%npts_local
-                                             ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
+                                             CALL fft_c3d_buffer_get(nloc, c_in, c_in_leased)
                                              !..transform
                                              IF (pw1%pw_grid%para%ray_distribution) THEN
                                                 CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
@@ -1563,7 +1566,7 @@ CONTAINS
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  Real part "
                                              CALL pw_copy_from_array(pw2, c_in)
-                                             DEALLOCATE (c_in)
+                                             CALL fft_c3d_buffer_put(c_in, c_in_leased)
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
                                           END IF
 #endif
@@ -2101,6 +2104,18 @@ CONTAINS
 
                      m = SUM(n)
                      im = gaussi**m
+
+                     ! first derivative: one pass with the same per-element operations as the general path
+                     IF (m == 1) THEN
+                        idir = MAXLOC(n, 1)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw, idir, im) PRIVATE(idx)
+                        DO idx = 1, SIZE(pw%array)
+                           pw%array(idx) = im*(pw%array(idx)*pw%pw_grid%g(idir, idx))
+                        END DO
+!$OMP END PARALLEL DO
+                        CALL timestop(handle)
+                        RETURN
+                     END IF
 
                      DO idir = 1, 3
                         IF (n(idir) == 1) THEN
