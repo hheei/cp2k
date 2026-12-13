@@ -29,6 +29,8 @@ def unchanged(old: Path, new: Path) -> bool:
 
 
 def main(cmd: list[str]) -> int:
+    if cmd[0].startswith('-march='):
+        cmd.append(cmd.pop(0))
     if '-c' not in cmd or '-o' not in cmd:
         os.execvp(cmd[0], cmd)
     ddi = Path(cmd[cmd.index('-o') + 1] + '.ddi')

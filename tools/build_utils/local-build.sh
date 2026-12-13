@@ -34,7 +34,8 @@ case "$profile" in
     else
       common+=(-DCMAKE_BUILD_TYPE=Release)
       arch=-march=native
-    fi ;;
+    fi
+    farch=$arch ;;
   2026.2.1-amd-cuda)
     aocc=$share/aocc/5.2.0/opt/AMD/aocc-compiler-5.2.0
     aocl=$share/aocl/5.2.0/opt/AMD/aocl/aocl-linux-aocc-5.2.0/aocc/lib_LP64
@@ -42,13 +43,14 @@ case "$profile" in
     cuda=/usr/local/cuda-13.2
     export PATH="$mpi/bin:$aocc/bin:$PATH"
     cc=$aocc/bin/clang cxx=$aocc/bin/clang++ fc=$aocc/bin/flang
-    arch=-march=znver5
+    # Classic flang accepts -march on compilation but rejects it on -E.
+    arch=-march=znver5 farch=''
     blas=$aocl/libblis.so
     lapack="$aocl/libflame.so;$blas;-Wl,--no-as-needed;$aocl/libaoclutils.so;$aocl/libblis-mt.so;-Wl,--as-needed"
     scalapack=$aocl/libscalapack.so
     rpath="\$ORIGIN/../lib;$deps/lib;$mpi/lib;$aocl;$aocc/lib;$cuda/targets/x86_64-linux/lib"
     common+=(-DCMAKE_BUILD_TYPE=Release -DMPI_HOME="$mpi" -DCMAKE_BUILD_RPATH="$rpath"
-             -DCMAKE_Fortran_COMPILER_LAUNCHER="$src/tools/build_utils/flang-mod.py"
+             -DCMAKE_Fortran_COMPILER_LAUNCHER="$src/tools/build_utils/flang-mod.py;$arch"
              -DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--disable-new-dtags)
     for lang in C CXX Fortran; do
       common+=("-DMPI_${lang}_LINK_FLAGS=-Wl,-rpath -Wl,$mpi/lib -Wl,--disable-new-dtags")
@@ -71,19 +73,19 @@ configure() {
   fi
 }
 configure "$build/dbcsr" "$share/dbcsr/dbcsr-2.10.0" -DCMAKE_INSTALL_PREFIX="$deps" \
-  -DCMAKE_Fortran_FLAGS="$arch" -DPython_EXECUTABLE=/usr/bin/python3 -DFYPP_EXECUTABLE="$src/tools/build_utils/fypp" \
+  -DCMAKE_Fortran_FLAGS="$farch" -DPython_EXECUTABLE=/usr/bin/python3 -DFYPP_EXECUTABLE="$src/tools/build_utils/fypp" \
   -DUSE_MPI=ON -DUSE_OPENMP=ON -DUSE_ACCEL=none -DWITH_EXAMPLES=OFF -DBUILD_TESTING=OFF \
   -DBLAS_LIBRARIES="$blas" -DLAPACK_LIBRARIES="$lapack"
 cmake --build "$build/dbcsr" -j "$jobs"
 cmake --install "$build/dbcsr" --prefix "$deps" > "$build/dbcsr-install.log"
 configure "$build/libxc" "$root/dependencies/libxc-7.0.0" -DCMAKE_INSTALL_PREFIX="$deps" \
-  -DCMAKE_Fortran_FLAGS="$arch" -DENABLE_FORTRAN=ON -DENABLE_XHOST=OFF -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=OFF
+  -DCMAKE_Fortran_FLAGS="$farch" -DENABLE_FORTRAN=ON -DENABLE_XHOST=OFF -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=OFF
 cmake --build "$build/libxc" -j "$jobs"
 cmake --install "$build/libxc" > "$build/libxc-install.log"
 [[ ${1:-} != deps ]] || exit 0
 export PKG_CONFIG_PATH="$deps/lib/pkgconfig"
 configure "$build/cp2k" "$src" -DCMAKE_INSTALL_PREFIX="$variant/install" -DCMAKE_PREFIX_PATH="$deps" \
-  -DCMAKE_Fortran_FLAGS="$arch -ffree-form -I$build/dbcsr/src" -DBUILD_SHARED_LIBS=ON \
+  -DCMAKE_Fortran_FLAGS="$farch -ffree-form -I$build/dbcsr/src" -DBUILD_SHARED_LIBS=ON \
   -DCP2K_USE_EVERYTHING=OFF -DCP2K_USE_MPI=ON -DCP2K_USE_DBCSR_CONFIG=ON -DDBCSR_DIR="$deps/lib/cmake/dbcsr" \
   -DCP2K_USE_FFTW3=ON -DCP2K_USE_TRIC=ON -DTRIC_BUILD_TESTS=ON -DCP2K_USE_LIBXC=ON -DLibxc_DIR="$deps/lib/cmake/Libxc" \
   -DCP2K_BLAS_VENDOR=CUSTOM -DCP2K_BLAS_LINK_LIBRARIES="$blas" -DCP2K_LAPACK_LINK_LIBRARIES="$lapack" \
