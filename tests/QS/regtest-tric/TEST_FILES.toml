@@ -1,3 +1,5 @@
-# Both encodings of the same two water clusters must follow the same trajectory.
+# Both cluster encodings must reproduce the original dense BFGS trajectory.
 "cluster_list.inp" = [{matcher="M011", tol=3e-8, ref=-34.29676110}]
 "cluster_ids.inp"  = [{matcher="M011", tol=3e-8, ref=-34.29676110}]
+# The default LBFGS optimizer follows a different trajectory.
+"cluster_default.inp" = [{matcher="M011", tol=3e-8, ref=-34.29933541}]

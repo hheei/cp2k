@@ -6,6 +6,7 @@
     MAX_ITER 3
     OPTIMIZER TRIC
     &TRIC
+      HESSIAN_MODE DENSE
       &CLUSTER
         IDS 1 1 1 2 2 2
       &END CLUSTER
