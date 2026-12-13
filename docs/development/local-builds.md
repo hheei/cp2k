@@ -24,9 +24,9 @@ launcher, especially when switching between GNU and AOCC:
 
 | Command | Profile | MPI launcher |
 | --- | --- | --- |
-| `cp2k.psmp`, `cp2k-cpu.psmp`, `cp2k-tric.psmp` | CPU | `/usr/bin/mpiexec` |
+| `cp2k.psmp`, `cp2k-cpu.psmp` | CPU | `/usr/bin/mpiexec` |
 | `cp2k-debug.psmp` | Debug | `/usr/bin/mpiexec` |
-| `cp2k-amd-cuda.psmp` | AMD-CUDA | `~/.local/share/openmpi/install/4.1.8-aocc/bin/mpiexec` |
+| `cp2k-gpu.psmp` | AMD-CUDA | `~/.local/share/openmpi/install/4.1.8-aocc/bin/mpiexec` |
 
 Check the installed revision and features with `cp2k.psmp --version`.
 Changing a branch alone does not update the installed executable.
