@@ -37,3 +37,5 @@ native tuning. AMD-CUDA targets Zen 5 and CUDA `sm_120`. The build uses DBCSR
 `<cp2k-root>/dependencies/libxc-7.0.0`. The patch
 `tools/build_utils/libxc-7-stable-header.patch` is applied to that Libxc source
 so reconfiguration preserves the generated header when its content is equal.
+
+For incremental target builds and change-aware local testing without reinstalling, see `docs/development/cp2k-dev.md`.

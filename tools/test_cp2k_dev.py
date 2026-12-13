@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Automated tests for tools/cp2k-dev (host-neutrality, routing, locking, failure propagation)."""
+
+from __future__ import annotations
+
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOLS_DIR = Path(__file__).resolve().parent
+CLI_PATH = TOOLS_DIR / "cp2k-dev"
+
+
+def load_cli_module():
+    loader = importlib.machinery.SourceFileLoader("cp2k_dev_cli", str(CLI_PATH))
+    spec = importlib.util.spec_from_loader("cp2k_dev_cli", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+cp2k_dev = load_cli_module()
+
+
+def _make_executable(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    os.chmod(path, path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _create_fake_repo(root: Path, init_git: bool = True) -> Path:
+    repo = root / "worktree"
+    (repo / "src" / "motion").mkdir(parents=True)
+    (repo / "src" / "pw").mkdir(parents=True)
+    (repo / "plugins" / "tric" / "src").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+    (repo / "data").mkdir(parents=True)
+    (repo / "tools").mkdir(parents=True)
+    (repo / "tests" / "QS" / "regtest-tric").mkdir(parents=True)
+    (repo / "tests" / "QS" / "regtest-custom").mkdir(parents=True)
+
+    (repo / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.22)\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Fake CP2K\n", encoding="utf-8")
+    (repo / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    (repo / "plugins" / "tric" / "README.md").write_text("# TRIC\n", encoding="utf-8")
+    (repo / "plugins" / "tric" / "src" / "api.c").write_text("int f(void){return 0;}\n", encoding="utf-8")
+    (repo / "src" / "motion" / "tric_optimizer.F").write_text("! tric\n", encoding="utf-8")
+    (repo / "src" / "motion" / "tric_unittest.F").write_text("! ut\n", encoding="utf-8")
+    (repo / "src" / "qs_environment.F").write_text("! core\n", encoding="utf-8")
+    (repo / "tests" / "QS" / "regtest-tric" / "cluster_list.inp").write_text("&GLOBAL\n", encoding="utf-8")
+    (repo / "tests" / "QS" / "regtest-custom" / "a.inp").write_text("&GLOBAL\n", encoding="utf-8")
+
+    (repo / "tests" / "UNIT_TESTS").write_text(
+        "\n".join(
+            [
+                "memory_utilities_unittest",
+                "parallel_rng_types_unittest",
+                "realspace_grid_cube_unittest",
+                "tric_unittest                                            tric",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "TEST_DIRS").write_text(
+        "\n".join(
+            [
+                "QS/regtest-tric                                          tric",
+                "QS/regtest-custom",
+                "QS/regtest-dft-vdw-corr-1",
+                "QS/regtest-dft-vdw-corr-2                                libxc libint !ifx",
+                "QS/regtest-dft-vdw-corr-3                                libxc",
+                "QS/regtest-dft-vdw-corr-4                                libdftd4",
+                "DFTB/regtest-vdw",
+                "QS/regtest-ps-implicit-1-1                               fftw3",
+                "QS/regtest-ps-implicit-1-2                               fftw3",
+                "QS/regtest-ps-implicit-1-3                               fftw3",
+                "QS/regtest-ps-implicit-2-1",
+                "QS/regtest-ps-implicit-2-2",
+                "QS/regtest-ps-implicit-2-3",
+                "QS/regtest-cdft-1",
+                "QS/regtest-cdft-2",
+                "QS/regtest-cdft-3                                        parallel mpiranks%2==0",
+                "QS/regtest-cdft-hirshfeld",
+                "QS/regtest-cdft-hirshfeld-2                              parallel mpiranks>1",
+                "QS/regtest-cdft-hirshfeld-3",
+                "QS/regtest-hirshfeld",
+                "QS/regtest-gpw-2-1",
+                "QS/regtest-gpw-2-2",
+                "QS/regtest-ot",
+                "QS/regtest-ot-1",
+                "QS/regtest-gcscf",
+                "QS/regtest-dm-ls-scf-1",
+                "Fist/regtest-opt",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _make_executable(
+        repo / "tests" / "do_regtest.py",
+        "#!/usr/bin/env python3\nimport os, sys\nsys.exit(int(os.environ.get('FAKE_REGTEST_RC', '0')))\n",
+    )
+    _make_executable(
+        repo / "tools" / "test_cp2k_dev.py",
+        "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+    )
+
+    if init_git:
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True)
+
+    return repo
+
+
+def _create_fake_build(
+    build_dir: Path,
+    repo: Path,
+    *,
+    use_mpi: bool = True,
+    use_tric: bool = True,
+    tric_tests: bool = True,
+    build_type: str = "RelWithDebInfo",
+    flags: str = "omp fftw3 libxc parallel scalapack tric",
+    mpiexec_path: Path | None = None,
+    create_binaries: bool = True,
+    create_parent_lock: bool = False,
+) -> Path:
+    build_dir.mkdir(parents=True, exist_ok=True)
+    (build_dir / "build.ninja").write_text("# fake ninja\n", encoding="utf-8")
+
+    ext = ("pdbg" if build_type == "Debug" else "psmp") if use_mpi else (
+        "sdbg" if build_type == "Debug" else "ssmp"
+    )
+
+    cache_lines = [
+        f"CMAKE_HOME_DIRECTORY:INTERNAL={repo}",
+        "CMAKE_GENERATOR:INTERNAL=Ninja",
+        f"CMAKE_BUILD_TYPE:STRING={build_type}",
+        f"CP2K_USE_MPI:BOOL={'ON' if use_mpi else 'OFF'}",
+        "CP2K_USE_ACCEL:STRING=NONE",
+        f"CP2K_USE_TRIC:BOOL={'ON' if use_tric else 'OFF'}",
+        f"TRIC_BUILD_TESTS:BOOL={'ON' if tric_tests else 'OFF'}",
+        "CP2K_USE_FFTW3:BOOL=ON",
+        "CP2K_USE_LIBXC:BOOL=ON",
+        "CP2K_USE_LIBINT2:BOOL=OFF",
+        "CP2K_USE_DFTD4:BOOL=OFF",
+    ]
+    if use_mpi and mpiexec_path is not None:
+        cache_lines.append(f"MPIEXEC_EXECUTABLE:FILEPATH={mpiexec_path}")
+        cache_lines.append("MPIEXEC_NUMPROC_FLAG:STRING=-n")
+    (build_dir / "CMakeCache.txt").write_text("\n".join(cache_lines) + "\n", encoding="utf-8")
+
+    if use_tric and tric_tests:
+        tric_ctest_dir = build_dir / "plugins" / "tric"
+        tric_ctest_dir.mkdir(parents=True, exist_ok=True)
+        (tric_ctest_dir / "CTestTestfile.cmake").write_text(
+            f'add_test([=[tric_unit]=] "{build_dir / "bin" / "test_tric_unit"}")\n'
+            f'add_test([=[tric_golden]=] "{build_dir / "bin" / "test_tric_golden"}")\n',
+            encoding="utf-8",
+        )
+
+    if create_binaries:
+        bin_dir = build_dir / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        _make_executable(
+            bin_dir / f"cp2k.{ext}",
+            f"#!/usr/bin/env python3\nprint(' CP2K version 0.0')\nprint(' cp2kflags: {flags}')\n",
+        )
+        _make_executable(
+            bin_dir / f"tric_unittest.{ext}",
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+        _make_executable(
+            bin_dir / "test_tric_unit",
+            "#!/usr/bin/env python3\nimport os, sys\nsys.exit(int(os.environ.get('FAKE_CTEST_RC', '0')))\n",
+        )
+        _make_executable(
+            bin_dir / "test_tric_golden",
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+
+    if create_parent_lock:
+        (build_dir.parent / "local.lock").touch()
+
+    return build_dir
+
+
+class TestHostNeutrality(unittest.TestCase):
+    def test_no_hardcoded_host_strings_in_cli(self):
+        source = CLI_PATH.read_text(encoding="utf-8")
+        forbidden_patterns = [
+            r"/home/",
+            r"2026\.2\.1-(debug|cpu|amd-cuda|tric)",
+            r"aocc-compiler",
+            r"znver5",
+            r"sm_120",
+            r"/\.venv/",
+            r"cuda-13",
+        ]
+        for pat in forbidden_patterns:
+            self.assertIsNone(
+                re.search(pat, source),
+                f"Host-specific pattern {pat!r} found in tools/cp2k-dev",
+            )
+
+    def test_build_dir_discovery_order_and_serial_build(self):
+        with tempfile.TemporaryDirectory(prefix="cp2k_dev_disc_") as td:
+            root = Path(td)
+            repo = _create_fake_repo(root, init_git=False)
+            # Sibling ../build/cp2k auto-discovery
+            sibling_build = _create_fake_build(
+                root / "build" / "cp2k",
+                repo,
+                use_mpi=False,
+                use_tric=False,
+                tric_tests=False,
+                build_type="Release",
+                flags="omp fftw3 libxc",
+            )
+            found, mode = cp2k_dev.discover_build_dir(repo, None, env={})
+            self.assertEqual(found, sibling_build.resolve())
+            self.assertIn("../build/cp2k", mode)
+
+            # Env override beats auto-discovery
+            alt = root / "custom-build"
+            found_env, mode_env = cp2k_dev.discover_build_dir(
+                repo, None, env={"CP2K_DEV_BUILD_DIR": str(alt)}
+            )
+            self.assertEqual(found_env, alt.resolve())
+            self.assertEqual(mode_env, "CP2K_DEV_BUILD_DIR")
+
+            # Serial build requires no MPI launcher and no CUDA
+            info = cp2k_dev.inspect_build(repo, str(sibling_build), env={})
+            self.assertFalse(info.use_mpi)
+            self.assertEqual(info.cp2k_ext, "ssmp")
+            self.assertIsNone(info.mpiexec)
+            self.assertEqual(info.accel, "NONE")
+
+    def test_mpi_launcher_from_cmake_cache_and_mismatch_warning(self):
+        with tempfile.TemporaryDirectory(prefix="cp2k_dev_mpi_") as td:
+            root = Path(td)
+            repo = _create_fake_repo(root, init_git=False)
+            mpi_a = root / "mpi_a" / "bin" / "mpiexec"
+            mpi_b = root / "mpi_b" / "bin" / "mpiexec"
+            _make_executable(mpi_a, "#!/bin/sh\necho 'mpiexec (OpenRTE) 4.1.8'\n")
+            _make_executable(mpi_b, "#!/bin/sh\necho 'HYDRA MPICH'\n")
+
+            bdir = _create_fake_build(root / "build" / "cp2k", repo, use_mpi=True, mpiexec_path=mpi_a)
+            info = cp2k_dev.inspect_build(repo, str(bdir), env={})
+            self.assertEqual(info.mpiexec, f"{mpi_a} -n {{N}} --bind-to none")
+            self.assertIsNone(info.mpiexec_warning)
+
+            # Overriding with a different MPI launcher produces a mismatch warning
+            info_override = cp2k_dev.inspect_build(
+                repo, str(bdir), explicit_mpiexec=str(mpi_b), env={}
+            )
+            self.assertEqual(info_override.mpiexec, str(mpi_b))
+            self.assertIsNotNone(info_override.mpiexec_warning)
+
+
+class TestRoutingAndPlans(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="cp2k_dev_route_")
+        self.root = Path(self._tmp.name)
+        self.repo = _create_fake_repo(self.root, init_git=True)
+        self.mpiexec = self.root / "bin" / "mpiexec"
+        _make_executable(self.mpiexec, "#!/bin/sh\necho 'Open MPI 4.1'\n")
+        self.bdir = _create_fake_build(
+            self.root / "build" / "cp2k",
+            self.repo,
+            use_mpi=True,
+            use_tric=True,
+            tric_tests=True,
+            mpiexec_path=self.mpiexec,
+            create_binaries=True,
+            create_parent_lock=True,
+        )
+        self.build = cp2k_dev.inspect_build(self.repo, str(self.bdir), env={})
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_docs_only_skips_build_and_tests(self):
+        plan = cp2k_dev.build_plan(
+            self.repo, self.build, "check", ["docs/guide.md", "README.md", "plugins/tric/README.md"]
+        )
+        self.assertEqual(plan.mode, "docs-only")
+        self.assertEqual(plan.build_targets_to_run, [])
+        self.assertEqual(plan.ctests_runnable, [])
+        self.assertEqual(plan.regtest_batches_runnable, [])
+
+    def test_cmakelists_is_not_docs_only(self):
+        plan = cp2k_dev.build_plan(self.repo, self.build, "check", ["CMakeLists.txt"])
+        self.assertEqual(plan.mode, "build-and-test")
+        self.assertEqual(plan.domains, ["core"])
+
+    def test_tric_tiers_c17_fortran_and_unittest(self):
+        # C17-only quick: CTest only, no cp2k-bin rebuild
+        p_c_quick = cp2k_dev.build_plan(
+            self.repo, self.build, "quick", ["plugins/tric/src/api.c"]
+        )
+        self.assertEqual(p_c_quick.ctests_runnable, ["tric_unit", "tric_golden"])
+        self.assertEqual(p_c_quick.regtest_batches_runnable, [])
+        self.assertEqual(p_c_quick.build_targets_to_run, ["test_tric_unit", "test_tric_golden"])
+
+        # Fortran TRIC check: CTest + UNIT/tric_unittest + QS/regtest-tric
+        p_f_check = cp2k_dev.build_plan(
+            self.repo, self.build, "check", ["src/motion/tric_optimizer.F"]
+        )
+        self.assertEqual(p_f_check.ctests_runnable, ["tric_unit", "tric_golden"])
+        self.assertEqual(p_f_check.regtest_batches_runnable, ["UNIT/tric_unittest", "QS/regtest-tric"])
+        self.assertEqual(
+            p_f_check.build_targets_to_run,
+            ["test_tric_unit", "test_tric_golden", "tric_unittest", "cp2k-bin"],
+        )
+
+        # tric_unittest.F quick runs UNIT/tric_unittest
+        p_ut_quick = cp2k_dev.build_plan(
+            self.repo, self.build, "quick", ["src/motion/tric_unittest.F"]
+        )
+        self.assertIn("UNIT/tric_unittest", p_ut_quick.regtest_batches_runnable)
+
+        # verify expands to related domains
+        p_verify = cp2k_dev.build_plan(
+            self.repo, self.build, "verify", ["src/motion/tric_optimizer.F"]
+        )
+        self.assertIn("Fist/regtest-opt", p_verify.regtest_batches_runnable)
+        self.assertIn("QS/regtest-cdft-hirshfeld", p_verify.regtest_batches_runnable)
+
+    def test_vdw_implicit_cdft_scf_and_skip_reasons(self):
+        p_vdw = cp2k_dev.build_plan(
+            self.repo, self.build, "verify", ["src/qs_dispersion_d3.F"]
+        )
+        self.assertEqual(p_vdw.domains, ["vdw"])
+        self.assertIn("QS/regtest-dft-vdw-corr-1", p_vdw.regtest_batches_runnable)
+        self.assertIn("QS/regtest-dft-vdw-corr-3", p_vdw.regtest_batches_runnable)
+        skipped_names = {s.name: s.reason for s in p_vdw.skipped}
+        self.assertIn("QS/regtest-dft-vdw-corr-2", skipped_names)
+        self.assertIn("libint", skipped_names["QS/regtest-dft-vdw-corr-2"])
+        self.assertIn("QS/regtest-dft-vdw-corr-4", skipped_names)
+        self.assertIn("libdftd4", skipped_names["QS/regtest-dft-vdw-corr-4"])
+
+        p_imp = cp2k_dev.build_plan(
+            self.repo, self.build, "check", ["src/pw/ps_implicit_methods.F"]
+        )
+        self.assertEqual(p_imp.domains, ["implicit"])
+        self.assertEqual(
+            p_imp.regtest_batches_runnable,
+            ["QS/regtest-ps-implicit-1-1", "QS/regtest-ps-implicit-2-1"],
+        )
+
+        # CDFT with mpiranks=1 skips mpiranks>1 and mpiranks%2==0 cleanly
+        p_cdft = cp2k_dev.build_plan(
+            self.repo, self.build, "verify", ["src/qs_cdft_methods.F"], mpiranks=1
+        )
+        self.assertEqual(p_cdft.domains, ["cdft"])
+        cdft_skipped = {s.name: s.reason for s in p_cdft.skipped}
+        self.assertIn("QS/regtest-cdft-3", cdft_skipped)
+        self.assertIn("QS/regtest-cdft-hirshfeld-2", cdft_skipped)
+
+        p_scf = cp2k_dev.build_plan(self.repo, self.build, "check", ["src/qs_scf.F"])
+        self.assertEqual(p_scf.domains, ["scf"])
+        self.assertIn("QS/regtest-ot", p_scf.regtest_batches_runnable)
+
+    def test_tests_only_reuses_existing_binaries_or_builds_missing(self):
+        # Binaries exist -> reuse
+        p_reuse = cp2k_dev.build_plan(
+            self.repo, self.build, "check", ["tests/QS/regtest-custom/a.inp"]
+        )
+        self.assertEqual(p_reuse.mode, "tests-only")
+        self.assertEqual(p_reuse.regtest_batches_runnable, ["QS/regtest-custom"])
+        self.assertEqual(p_reuse.build_targets_to_run, [])
+        self.assertFalse(p_reuse.smoketest)
+
+        # Quick on direct test dir enables smoketest
+        p_quick_dir = cp2k_dev.build_plan(
+            self.repo, self.build, "quick", ["tests/QS/regtest-custom/a.inp"]
+        )
+        self.assertTrue(p_quick_dir.smoketest)
+
+        # Remove cp2k.psmp -> builds only missing target
+        (self.bdir / "bin" / "cp2k.psmp").unlink()
+        p_missing = cp2k_dev.build_plan(
+            self.repo, self.build, "check", ["tests/QS/regtest-custom/a.inp"]
+        )
+        self.assertEqual(p_missing.build_targets_to_run, ["cp2k-bin"])
+
+    def test_unknown_core_change_conservatively_expands(self):
+        p_core = cp2k_dev.build_plan(
+            self.repo, self.build, "check", ["src/qs_environment.F"]
+        )
+        self.assertEqual(p_core.domains, ["core"])
+        self.assertIn("UNIT/tric_unittest", p_core.regtest_batches_runnable)
+        self.assertIn("QS/regtest-gpw-2-1", p_core.regtest_batches_runnable)
+
+    def test_git_staged_unstaged_untracked_and_base(self):
+        # Committed change relative to base
+        base_sha = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (self.repo / "src" / "qs_scf.F").write_text("! scf\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "src/qs_scf.F"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "scf"], check=True)
+
+        # Staged + unstaged + untracked
+        (self.repo / "src" / "pw" / "ps_implicit_methods.F").write_text("! imp\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "add", "src/pw/ps_implicit_methods.F"], check=True
+        )
+        (self.repo / "docs" / "guide.md").write_text("# Updated\n", encoding="utf-8")
+        (self.repo / "src" / "qs_cdft_methods.F").write_text("! cdft\n", encoding="utf-8")
+
+        changes = cp2k_dev.collect_git_changes(self.repo, base=base_sha)
+        self.assertIn("src/qs_scf.F", changes.base_diff)
+        self.assertIn("src/pw/ps_implicit_methods.F", changes.staged)
+        self.assertIn("docs/guide.md", changes.unstaged)
+        self.assertIn("src/qs_cdft_methods.F", changes.untracked)
+        self.assertEqual(
+            set(changes.all_files),
+            {"src/qs_scf.F", "src/pw/ps_implicit_methods.F", "docs/guide.md", "src/qs_cdft_methods.F"},
+        )
+
+
+class TestExecutionFailureAndLocking(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="cp2k_dev_exec_")
+        self.root = Path(self._tmp.name)
+        self.repo = _create_fake_repo(self.root, init_git=True)
+        self.mpiexec = self.root / "bin" / "mpiexec"
+        _make_executable(self.mpiexec, "#!/bin/sh\necho 'Open MPI 4.1'\n")
+        self.bdir = _create_fake_build(
+            self.root / "build" / "cp2k",
+            self.repo,
+            use_mpi=True,
+            use_tric=True,
+            tric_tests=True,
+            mpiexec_path=self.mpiexec,
+            create_binaries=True,
+            create_parent_lock=True,
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run_cli(self, *args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(CLI_PATH), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_status_and_plan_are_readonly_and_support_global_flag_positions(self):
+        # Remove lock file to verify read-only commands never create it
+        lock_file = self.bdir.parent / "local.lock"
+        lock_file.unlink()
+        wdir = self.root / "regtest-work"
+
+        r1 = self._run_cli("--repo", str(self.repo), "--build-dir", str(self.bdir), "status", "--json")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        data = json.loads(r1.stdout)
+        self.assertEqual(data["build"]["cp2k_ext"], "psmp")
+        self.assertFalse(lock_file.exists())
+
+        r2 = self._run_cli(
+            "plan", "--repo", str(self.repo), "--build-dir", str(self.bdir),
+            "--workbasedir", str(wdir), "--domain", "tric", "--json"
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse(lock_file.exists())
+        self.assertFalse(wdir.exists())
+
+    def test_clean_tree_never_silently_passes(self):
+        r = self._run_cli("check", "--repo", str(self.repo), "--build-dir", str(self.bdir))
+        self.assertEqual(r.returncode, cp2k_dev.EXIT_NO_CHANGES)
+        self.assertIn("No local changes found", r.stderr)
+
+    def test_all_skipped_never_silently_passes(self):
+        # Build without TRIC
+        no_tric_dir = _create_fake_build(
+            self.root / "build_no_tric",
+            self.repo,
+            use_mpi=False,
+            use_tric=False,
+            tric_tests=False,
+            flags="omp fftw3 libxc",
+        )
+        r = self._run_cli(
+            "test", "tric", "--no-build",
+            "--repo", str(self.repo),
+            "--build-dir", str(no_tric_dir),
+        )
+        self.assertEqual(r.returncode, cp2k_dev.EXIT_ALL_SKIPPED)
+        self.assertIn("CP2K_USE_TRIC is OFF", r.stdout)
+        self.assertIn("missing flag 'tric'", r.stdout)
+
+    def test_do_regtest_failure_propagates(self):
+        r = self._run_cli(
+            "test", "QS/regtest-custom", "--no-build",
+            "--repo", str(self.repo),
+            "--build-dir", str(self.bdir),
+            "--workbasedir", str(self.root / "wdir"),
+            env_extra={"FAKE_REGTEST_RC": "7"},
+        )
+        self.assertEqual(r.returncode, 7)
+
+    def test_local_lock_busy_blocks_concurrent_build(self):
+        lock_file = self.bdir.parent / "local.lock"
+        fd = os.open(str(lock_file), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # status reports busy read-only
+            st = self._run_cli(
+                "status", "--json", "--repo", str(self.repo), "--build-dir", str(self.bdir)
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            self.assertEqual(json.loads(st.stdout)["build"]["lock_state"], "busy")
+
+            # build fails fast with EXIT_LOCK_BUSY
+            b = self._run_cli(
+                "build", "--target", "cp2k-bin",
+                "--repo", str(self.repo), "--build-dir", str(self.bdir),
+            )
+            self.assertEqual(b.returncode, cp2k_dev.EXIT_LOCK_BUSY)
+            self.assertIn("Build lock is held", b.stderr)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_source_mismatch_blocks_build(self):
+        other_repo = self.root / "other_worktree"
+        other_repo.mkdir()
+        mismatch_build = _create_fake_build(
+            self.root / "mismatch_build", other_repo, create_binaries=False
+        )
+        r = self._run_cli(
+            "build", "--target", "cp2k-bin",
+            "--repo", str(self.repo), "--build-dir", str(mismatch_build),
+        )
+        self.assertEqual(r.returncode, cp2k_dev.EXIT_FAIL)
+        self.assertIn("not", r.stderr)
+
+    def test_docs_only_cli_execution_exits_zero(self):
+        (self.repo / "docs" / "guide.md").write_text("# Edited\n", encoding="utf-8")
+        r = self._run_cli("check", "--repo", str(self.repo), "--build-dir", str(self.bdir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Docs-only changes", r.stdout)
+
+    def test_invalid_base_fails(self):
+        r = self._run_cli(
+            "plan", "--base", "nonexistent-ref-xyz",
+            "--repo", str(self.repo), "--build-dir", str(self.bdir),
+        )
+        self.assertEqual(r.returncode, cp2k_dev.EXIT_FAIL)
+        self.assertIn("Invalid --base", r.stderr)
+
+
+
+    def test_ctest_failure_propagates(self):
+        import shutil
+        if not shutil.which("ctest"):
+            self.skipTest("ctest not installed")
+        r = self._run_cli(
+            "test", "tric", "--level", "quick", "--no-build",
+            "--repo", str(self.repo),
+            "--build-dir", str(self.bdir),
+            "--workbasedir", str(self.root / "wdir_ctest"),
+            env_extra={"FAKE_CTEST_RC": "1"},
+        )
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_no_build_fails_when_binary_missing(self):
+        (self.bdir / "bin" / "cp2k.psmp").unlink()
+        r = self._run_cli(
+            "test", "QS/regtest-custom", "--no-build",
+            "--repo", str(self.repo),
+            "--build-dir", str(self.bdir),
+            "--workbasedir", str(self.root / "wdir_missing"),
+        )
+        self.assertEqual(r.returncode, cp2k_dev.EXIT_FAIL)
+        self.assertIn("missing", r.stderr)
+
+
+
+    def test_multi_arg_target_and_domain_flags(self):
+        parser = cp2k_dev.build_parser()
+        ns_b = parser.parse_args(["build", "--target", "test_tric_unit", "test_tric_golden"])
+        self.assertEqual(ns_b.targets, ["test_tric_unit", "test_tric_golden"])
+        ns_b2 = parser.parse_args(["build", "--target", "a", "--target", "b"])
+        self.assertEqual(ns_b2.targets, ["a", "b"])
+        ns_p = parser.parse_args(["plan", "--domain", "tric", "vdw"])
+        self.assertEqual(ns_p.domains, ["tric", "vdw"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

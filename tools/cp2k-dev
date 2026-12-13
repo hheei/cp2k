@@ -1,0 +1,2002 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Host-neutral development CLI for incremental CP2K builds and targeted tests.
+
+Phase 1 scope:
+- Read-only workspace inspection (`status`) and test/build routing (`plan`)
+- Incremental CMake/Ninja target builds (`build`) coordinating with `local.lock`
+- Change-aware test tiers (`quick`, `check`, `verify`) and explicit domain runs (`test`)
+- Native verification via CTest and `tests/do_regtest.py --restrictdir`
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+import fcntl
+import fnmatch
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+
+# Exit codes
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_NO_CHANGES = 2
+EXIT_ALL_SKIPPED = 3
+EXIT_LOCK_BUSY = 4
+
+
+# ======================================================================================
+# Maintainable Domain & Path Routing Table
+# ======================================================================================
+@dataclass(frozen=True)
+class DomainSpec:
+    name: str
+    description: str
+    quick_ctests: Tuple[str, ...] = ()
+    check_ctests: Tuple[str, ...] = ()
+    verify_ctests: Tuple[str, ...] = ()
+    quick_batches: Tuple[str, ...] = ()
+    check_batches: Tuple[str, ...] = ()
+    verify_batches: Tuple[str, ...] = ()
+    quick_smoketest: bool = True
+    runs_tools_tests: bool = False
+
+
+DOMAINS: Dict[str, DomainSpec] = {
+    "tric": DomainSpec(
+        name="tric",
+        description="Native TRIC C17 optimizer, Fortran interface, and Quickstep rollback",
+        quick_ctests=("tric_unit", "tric_golden"),
+        check_ctests=("tric_unit", "tric_golden"),
+        verify_ctests=("tric_unit", "tric_golden"),
+        quick_batches=("QS/regtest-tric",),
+        check_batches=("UNIT/tric_unittest", "QS/regtest-tric"),
+        verify_batches=(
+            "UNIT/tric_unittest",
+            "QS/regtest-tric",
+            "Fist/regtest-opt",
+            "QS/regtest-cdft-hirshfeld",
+        ),
+        quick_smoketest=True,
+    ),
+    "vdw": DomainSpec(
+        name="vdw",
+        description="Dispersion / van der Waals corrections (D2/D3/D4/nonlocal)",
+        quick_batches=("QS/regtest-dft-vdw-corr-1",),
+        check_batches=(
+            "QS/regtest-dft-vdw-corr-1",
+            "QS/regtest-dft-vdw-corr-3",
+        ),
+        verify_batches=(
+            "QS/regtest-dft-vdw-corr-1",
+            "QS/regtest-dft-vdw-corr-2",
+            "QS/regtest-dft-vdw-corr-3",
+            "QS/regtest-dft-vdw-corr-4",
+            "DFTB/regtest-vdw",
+        ),
+        quick_smoketest=True,
+    ),
+    "implicit": DomainSpec(
+        name="implicit",
+        description="IMPLICIT Poisson solver, Dirichlet boundaries, and dielectric models",
+        quick_batches=("QS/regtest-ps-implicit-1-1",),
+        check_batches=(
+            "QS/regtest-ps-implicit-1-1",
+            "QS/regtest-ps-implicit-2-1",
+        ),
+        verify_batches=(
+            "QS/regtest-ps-implicit-1-1",
+            "QS/regtest-ps-implicit-1-2",
+            "QS/regtest-ps-implicit-1-3",
+            "QS/regtest-ps-implicit-2-1",
+            "QS/regtest-ps-implicit-2-2",
+            "QS/regtest-ps-implicit-2-3",
+            "UNIT/realspace_grid_cube_unittest",
+        ),
+        quick_smoketest=True,
+    ),
+    "cdft": DomainSpec(
+        name="cdft",
+        description="Constrained DFT and Hirshfeld weight functions",
+        quick_batches=("QS/regtest-cdft-hirshfeld",),
+        check_batches=(
+            "QS/regtest-cdft-1",
+            "QS/regtest-cdft-hirshfeld",
+            "QS/regtest-hirshfeld",
+        ),
+        verify_batches=(
+            "QS/regtest-cdft-1",
+            "QS/regtest-cdft-2",
+            "QS/regtest-cdft-3",
+            "QS/regtest-cdft-hirshfeld",
+            "QS/regtest-cdft-hirshfeld-2",
+            "QS/regtest-cdft-hirshfeld-3",
+            "QS/regtest-hirshfeld",
+            "UNIT/tric_unittest",
+        ),
+        quick_smoketest=True,
+    ),
+    "scf": DomainSpec(
+        name="scf",
+        description="Quickstep SCF, OT, outer SCF, mixing, and LS-SCF",
+        quick_batches=("QS/regtest-gpw-2-1",),
+        check_batches=(
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-ot",
+            "QS/regtest-gcscf",
+        ),
+        verify_batches=(
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-gpw-2-2",
+            "QS/regtest-ot",
+            "QS/regtest-ot-1",
+            "QS/regtest-gcscf",
+            "QS/regtest-dm-ls-scf-1",
+            "QS/regtest-cdft-1",
+        ),
+        quick_smoketest=True,
+    ),
+    "motion": DomainSpec(
+        name="motion",
+        description="Geometry and cell optimization drivers",
+        quick_batches=("Fist/regtest-opt", "QS/regtest-tric"),
+        check_batches=("Fist/regtest-opt", "QS/regtest-tric", "UNIT/tric_unittest"),
+        verify_ctests=("tric_unit", "tric_golden"),
+        verify_batches=(
+            "UNIT/tric_unittest",
+            "QS/regtest-tric",
+            "Fist/regtest-opt",
+            "QS/regtest-gpw-2-1",
+        ),
+        quick_smoketest=True,
+    ),
+    "core": DomainSpec(
+        name="core",
+        description="Conservative fallback for core source, build system, or unmapped changes",
+        quick_ctests=("tric_unit", "tric_golden"),
+        check_ctests=("tric_unit", "tric_golden"),
+        verify_ctests=("tric_unit", "tric_golden"),
+        quick_batches=(
+            "UNIT/memory_utilities_unittest",
+            "UNIT/parallel_rng_types_unittest",
+            "QS/regtest-tric",
+            "QS/regtest-gpw-2-1",
+        ),
+        check_batches=(
+            "UNIT/tric_unittest",
+            "UNIT/memory_utilities_unittest",
+            "UNIT/parallel_rng_types_unittest",
+            "UNIT/realspace_grid_cube_unittest",
+            "QS/regtest-tric",
+            "QS/regtest-gpw-2-1",
+        ),
+        verify_batches=(
+            "UNIT/tric_unittest",
+            "UNIT/memory_utilities_unittest",
+            "UNIT/parallel_rng_types_unittest",
+            "UNIT/realspace_grid_cube_unittest",
+            "QS/regtest-tric",
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-ps-implicit-1-1",
+            "QS/regtest-dft-vdw-corr-1",
+            "QS/regtest-cdft-hirshfeld",
+        ),
+        quick_smoketest=True,
+    ),
+    "tools": DomainSpec(
+        name="tools",
+        description="cp2k-dev CLI automated self-tests",
+        quick_smoketest=False,
+        runs_tools_tests=True,
+    ),
+}
+
+# Ordered glob rules mapping repository-relative POSIX paths to domain names.
+# A path may match multiple rules; unmatched non-doc paths fall back to "core".
+PATH_DOMAIN_RULES: Tuple[Tuple[str, str], ...] = (
+    # Tools self-tests
+    ("tools/cp2k-dev", "tools"),
+    ("tools/test_cp2k_dev.py", "tools"),
+    # TRIC
+    ("plugins/tric/*", "tric"),
+    ("plugins/tric/**", "tric"),
+    ("src/motion/tric_*", "tric"),
+    ("src/qs_tric_state.*", "tric"),
+    ("tests/QS/regtest-tric/*", "tric"),
+    ("tests/QS/regtest-tric/**", "tric"),
+    # vdW / Dispersion
+    ("src/qs_dispersion_*", "vdw"),
+    ("src/qs_dftb_dispersion.*", "vdw"),
+    ("src/uff_vdw_radii_table.*", "vdw"),
+    ("tests/QS/regtest-dft-vdw-corr-*", "vdw"),
+    ("tests/QS/regtest-dft-vdw-corr-*/**", "vdw"),
+    ("tests/QS/regtest-dft-d*", "vdw"),
+    ("tests/QS/regtest-dft-d*/**", "vdw"),
+    ("tests/DFTB/regtest-vdw/*", "vdw"),
+    ("tests/DFTB/regtest-vdw/**", "vdw"),
+    # IMPLICIT Poisson / Dirichlet / Dielectric
+    ("src/pw/ps_implicit_*", "implicit"),
+    ("src/pw/dirichlet_bc_*", "implicit"),
+    ("src/pw/dielectric_*", "implicit"),
+    ("src/pw/dct.*", "implicit"),
+    ("src/pw/pw_poisson_*", "implicit"),
+    ("src/pw_poisson_read_input.*", "implicit"),
+    ("src/input_cp2k_poisson.*", "implicit"),
+    ("tests/QS/regtest-ps-implicit-*", "implicit"),
+    ("tests/QS/regtest-ps-implicit-*/**", "implicit"),
+    # CDFT & Hirshfeld
+    ("src/qs_cdft_*", "cdft"),
+    ("src/mixed_cdft_*", "cdft"),
+    ("src/hirshfeld_*", "cdft"),
+    ("tests/QS/regtest-cdft-*", "cdft"),
+    ("tests/QS/regtest-cdft-*/**", "cdft"),
+    ("tests/QS/regtest-hirshfeld/*", "cdft"),
+    ("tests/QS/regtest-hirshfeld/**", "cdft"),
+    ("tests/QMMM/QS/regtest-cdft/*", "cdft"),
+    ("tests/QMMM/QS/regtest-cdft/**", "cdft"),
+    # SCF / OT / Mixing
+    ("src/qs_scf*", "scf"),
+    ("src/qs_ot*", "scf"),
+    ("src/qs_outer_scf.*", "scf"),
+    ("src/outer_scf_control_types.*", "scf"),
+    ("src/scf_control_types.*", "scf"),
+    ("src/input_cp2k_scf.*", "scf"),
+    ("src/qs_diis*", "scf"),
+    ("src/qs_charge_mixing.*", "scf"),
+    ("src/qs_density_mixing_types.*", "scf"),
+    ("src/dm_ls_scf*", "scf"),
+    ("tests/QS/regtest-ot*", "scf"),
+    ("tests/QS/regtest-ot*/**", "scf"),
+    ("tests/QS/regtest-gcscf/*", "scf"),
+    ("tests/QS/regtest-gcscf/**", "scf"),
+    ("tests/QS/regtest-dm-ls-scf-*", "scf"),
+    ("tests/QS/regtest-dm-ls-scf-*/**", "scf"),
+    # Motion / Geo & Cell optimization
+    ("src/motion/geo_opt.*", "motion"),
+    ("src/motion/cell_opt*", "motion"),
+    ("src/motion/gopt_*", "motion"),
+    ("src/motion/bfgs_*", "motion"),
+    ("src/motion/cg_*", "motion"),
+    ("src/motion/cp_lbfgs*", "motion"),
+    ("src/start/input_cp2k_motion.*", "motion"),
+    ("tests/Fist/regtest-opt/*", "motion"),
+    ("tests/Fist/regtest-opt/**", "motion"),
+)
+
+CTEST_TO_CMAKE_TARGET: Dict[str, str] = {
+    "tric_unit": "test_tric_unit",
+    "tric_golden": "test_tric_golden",
+}
+
+DOC_ROOT_FILES: Set[str] = {
+    "README.md",
+    "INSTALL.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "CODEOWNERS",
+    "AUTHORS",
+    ".gitattributes",
+    ".git-blame-ignore-revs",
+}
+
+CMAKE_FLAG_TO_CP2K_FLAG: Tuple[Tuple[str, str], ...] = (
+    ("CP2K_USE_MPI", "parallel"),
+    ("CP2K_USE_TRIC", "tric"),
+    ("CP2K_USE_FFTW3", "fftw3"),
+    ("CP2K_USE_LIBXC", "libxc"),
+    ("CP2K_USE_LIBINT2", "libint"),
+    ("CP2K_USE_DFTD4", "libdftd4"),
+    ("CP2K_USE_LIBTORCH", "libtorch"),
+    ("CP2K_USE_GREENX", "greenx"),
+    ("CP2K_USE_GAUXC", "gauxc"),
+    ("CP2K_USE_VORI", "libvori"),
+    ("CP2K_USE_SPGLIB", "spglib"),
+    ("CP2K_USE_ELPA", "elpa"),
+    ("CP2K_USE_PLUMED", "plumed"),
+    ("CP2K_USE_COSMA", "cosma"),
+    ("CP2K_USE_SIRIUS", "sirius"),
+    ("CP2K_USE_TBLITE", "tblite"),
+)
+
+
+# ======================================================================================
+# Data Models
+# ======================================================================================
+@dataclass
+class GitChanges:
+    branch: str
+    head: str
+    base: Optional[str]
+    staged: List[str] = field(default_factory=list)
+    unstaged: List[str] = field(default_factory=list)
+    untracked: List[str] = field(default_factory=list)
+    base_diff: List[str] = field(default_factory=list)
+
+    @property
+    def all_files(self) -> List[str]:
+        return sorted(set(self.staged + self.unstaged + self.untracked + self.base_diff))
+
+
+@dataclass
+class BuildInfo:
+    build_dir: Path
+    source_mode: str
+    configured: bool
+    generator: Optional[str] = None
+    build_type: Optional[str] = None
+    cmake_source_dir: Optional[Path] = None
+    source_mismatch: bool = False
+    use_mpi: bool = False
+    accel: str = "NONE"
+    use_tric: bool = False
+    tric_build_tests: bool = False
+    cp2k_ext: str = "ssmp"
+    bin_dir: Optional[Path] = None
+    ctest_dir: Optional[Path] = None
+    ctest_names: List[str] = field(default_factory=list)
+    mpiexec: Optional[str] = None
+    mpiexec_source: str = "none"
+    mpiexec_warning: Optional[str] = None
+    lock_path: Optional[Path] = None
+    lock_state: str = "unlocked"
+    cp2k_flags: Optional[List[str]] = None
+    cp2k_flags_source: str = "unknown"
+    cache: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class SkippedItem:
+    kind: str  # "ctest" or "regtest"
+    name: str
+    reason: str
+
+
+@dataclass
+class Plan:
+    level: str
+    mode: str  # "empty", "docs-only", "tests-only", "tools-only", "build-and-test", "explicit"
+    changed_files: List[str]
+    domains: List[str]
+    reasons: List[str]
+    build_targets_required: List[str]
+    build_targets_to_run: List[str]
+    build_note: str
+    ctests_runnable: List[str]
+    regtest_batches_runnable: List[str]
+    skipped: List[SkippedItem]
+    run_tools_tests: bool
+    smoketest: bool
+    commands: List[List[str]]
+
+
+# ======================================================================================
+# Helpers: Path, CMakeCache, Lock, Git, Capabilities
+# ======================================================================================
+def normalize_relpath(path: str) -> str:
+    return path.replace("\\", "/").lstrip("./")
+
+
+def is_cmake_true(val: Optional[str]) -> bool:
+    if val is None:
+        return False
+    return val.strip().upper() in {"ON", "TRUE", "1", "YES"}
+
+
+def parse_cmake_cache(cache_path: Path) -> Dict[str, str]:
+    data: Dict[str, str] = {}
+    if not cache_path.is_file():
+        return data
+    for raw in cache_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if "=" not in line:
+            continue
+        lhs, val = line.split("=", 1)
+        key = lhs.split(":", 1)[0].strip()
+        if key:
+            data[key] = val.strip()
+    return data
+
+
+def discover_repo_root(explicit_repo: Optional[str], script_path: Optional[Path] = None) -> Path:
+    if explicit_repo:
+        root = Path(explicit_repo).expanduser().resolve()
+        if not (root / "CMakeLists.txt").is_file():
+            raise RuntimeError(f"--repo does not look like a CP2K source tree: {root}")
+        return root
+
+    sp = (script_path or Path(__file__)).resolve()
+    candidate = sp.parent.parent
+    if (candidate / "CMakeLists.txt").is_file() and (candidate / "tests" / "do_regtest.py").is_file():
+        return candidate
+
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        git_root = Path(proc.stdout.strip()).resolve()
+        if (git_root / "CMakeLists.txt").is_file():
+            return git_root
+
+    raise RuntimeError(
+        "Could not locate CP2K source root. Run inside a CP2K checkout or pass --repo."
+    )
+
+
+def discover_build_dir(
+    repo: Path, explicit_build_dir: Optional[str], env: Optional[Dict[str, str]] = None
+) -> Tuple[Path, str]:
+    env_map = env if env is not None else os.environ
+    if explicit_build_dir:
+        return Path(explicit_build_dir).expanduser().resolve(), "--build-dir"
+    env_dir = env_map.get("CP2K_DEV_BUILD_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve(), "CP2K_DEV_BUILD_DIR"
+
+    candidates = [
+        (repo.parent / "build" / "cp2k", "auto (../build/cp2k)"),
+        (repo.parent / "build", "auto (../build)"),
+        (repo / "build", "auto (./build)"),
+    ]
+
+    # Prefer configured candidate matching this exact source tree.
+    first_configured: Optional[Tuple[Path, str]] = None
+    for cand, label in candidates:
+        cache_path = cand / "CMakeCache.txt"
+        if cache_path.is_file():
+            cache = parse_cmake_cache(cache_path)
+            home = cache.get("CMAKE_HOME_DIRECTORY")
+            if home and Path(home).resolve() == repo.resolve():
+                return cand.resolve(), label
+            if first_configured is None:
+                first_configured = (cand.resolve(), label)
+
+    if first_configured is not None:
+        return first_configured
+
+    if (repo.parent / "build").is_dir():
+        return (repo.parent / "build" / "cp2k").resolve(), "default (../build/cp2k)"
+    return (repo / "build").resolve(), "default (./build)"
+
+
+def resolve_lock_path(build_dir: Path) -> Path:
+    parent_lock = build_dir.parent / "local.lock"
+    if parent_lock.exists():
+        return parent_lock
+    if build_dir.name == "cp2k" and (
+        (build_dir.parent / "dbcsr").is_dir() or (build_dir.parent / "libxc").is_dir()
+    ):
+        return parent_lock
+    return build_dir / ".cp2k-dev.lock"
+
+
+def probe_lock_state_readonly(lock_path: Path) -> str:
+    """Check lock state without creating any file."""
+    if not lock_path.exists():
+        return "none"
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+    except OSError:
+        return "unknown"
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return "idle"
+        except BlockingIOError:
+            return "busy"
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def acquire_build_lock(lock_path: Path, wait: bool = False) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o664)
+    try:
+        flags = fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, flags)
+        except BlockingIOError as exc:
+            raise LockBusyError(
+                f"Build lock is held by another process: {lock_path}. "
+                "Wait for the active build to finish or retry with --wait-lock."
+            ) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+class LockBusyError(RuntimeError):
+    """Raised when the build directory lock is held by another build."""
+
+
+def parse_ctest_file(ctest_file: Path) -> List[str]:
+    names: List[str] = []
+    if not ctest_file.is_file():
+        return names
+    text = ctest_file.read_text(encoding="utf-8", errors="replace")
+    # Matches: add_test([=[name]=] ...), add_test("name" ...), add_test(name ...)
+    pattern = re.compile(
+        r"""^\s*add_test\(\s*(?:\[=\[(?P<bracket>[^\]]+)\]=\]|"(?P<quoted>[^"]+)"|(?P<bare>[^\s\)]+))""",
+        re.MULTILINE,
+    )
+    for m in pattern.finditer(text):
+        name = m.group("bracket") or m.group("quoted") or m.group("bare")
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def discover_ctest_dir(build_dir: Path) -> Tuple[Optional[Path], List[str]]:
+    for cand in (build_dir, build_dir / "plugins" / "tric"):
+        ctest_file = cand / "CTestTestfile.cmake"
+        if ctest_file.is_file():
+            names = parse_ctest_file(ctest_file)
+            if names:
+                return cand, names
+    return None, []
+
+
+def infer_cp2k_ext(
+    build_dir: Path, cache: Dict[str, str], explicit_ext: Optional[str]
+) -> str:
+    if explicit_ext:
+        return explicit_ext
+    if "CP2K_USE_MPI" in cache:
+        use_mpi = is_cmake_true(cache.get("CP2K_USE_MPI"))
+        is_debug = cache.get("CMAKE_BUILD_TYPE", "") == "Debug"
+        if use_mpi:
+            return "pdbg" if is_debug else "psmp"
+        return "sdbg" if is_debug else "ssmp"
+    bin_dir = build_dir / "bin"
+    if bin_dir.is_dir():
+        for ext in ("pdbg", "psmp", "sdbg", "ssmp"):
+            if (bin_dir / f"cp2k.{ext}").is_file():
+                return ext
+    return "psmp"
+
+
+def format_mpiexec_template(exe: str, numproc_flag: str = "-n") -> str:
+    if "{N}" in exe:
+        return exe
+    tokens = shlex.split(exe)
+    if not tokens:
+        return exe
+    launcher = tokens[0]
+    is_openmpi = False
+    try:
+        res = subprocess.run(
+            [launcher, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        out = (res.stdout or "") + (res.stderr or "")
+        if "Open MPI" in out or "OpenRTE" in out:
+            is_openmpi = True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if len(tokens) == 1:
+        if is_openmpi:
+            return f"{launcher} {numproc_flag} {{N}} --bind-to none"
+        return f"{launcher} {numproc_flag} {{N}}"
+    return f"{exe} {numproc_flag} {{N}}"
+
+
+def detect_mpiexec(
+    use_mpi: bool,
+    cache: Dict[str, str],
+    explicit_mpiexec: Optional[str],
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[str], str, Optional[str]]:
+    if not use_mpi:
+        return None, "disabled (serial build)", None
+
+    env_map = env if env is not None else os.environ
+    numproc_flag = cache.get("MPIEXEC_NUMPROC_FLAG") or "-n"
+
+    # Determine the CMake-configured launcher executable for mismatch detection.
+    cmake_exe: Optional[str] = None
+    cmake_source = ""
+    raw_mpiexec = cache.get("MPIEXEC_EXECUTABLE", "")
+    if raw_mpiexec and Path(raw_mpiexec).is_file() and os.access(raw_mpiexec, os.X_OK):
+        cmake_exe = raw_mpiexec
+        cmake_source = "CMakeCache (MPIEXEC_EXECUTABLE)"
+    else:
+        for key in ("MPI_HOME",):
+            base = cache.get(key, "")
+            if base:
+                cand = Path(base) / "bin" / "mpiexec"
+                if cand.is_file() and os.access(str(cand), os.X_OK):
+                    cmake_exe = str(cand)
+                    cmake_source = f"CMakeCache ({key})"
+                    break
+        if not cmake_exe:
+            for key in ("MPI_Fortran_COMPILER", "MPI_C_COMPILER", "MPI_CXX_COMPILER"):
+                comp = cache.get(key, "")
+                if comp:
+                    cand = Path(comp).parent / "mpiexec"
+                    if cand.is_file() and os.access(str(cand), os.X_OK):
+                        cmake_exe = str(cand)
+                        cmake_source = f"CMakeCache ({key} sibling)"
+                        break
+
+    override = explicit_mpiexec or env_map.get("CP2K_DEV_MPIEXEC")
+    override_src = "--mpiexec" if explicit_mpiexec else "CP2K_DEV_MPIEXEC"
+    if override:
+        warning = None
+        if cmake_exe:
+            override_first = shlex.split(override)[0]
+            resolved_override = shutil.which(override_first) or override_first
+            try:
+                if Path(resolved_override).resolve() != Path(cmake_exe).resolve():
+                    warning = (
+                        f"MPI launcher override ({override_first}) differs from "
+                        f"build-configured launcher ({cmake_exe}); verify MPI ABI matches."
+                    )
+            except OSError:
+                pass
+        return override, override_src, warning
+
+    if cmake_exe:
+        return format_mpiexec_template(cmake_exe, numproc_flag), cmake_source, None
+
+    found = shutil.which("mpiexec") or shutil.which("mpirun")
+    if found:
+        return format_mpiexec_template(found, numproc_flag), "PATH fallback", None
+    return None, "missing", "MPI build detected but no mpiexec launcher was found."
+
+
+def query_cp2k_flags(
+    bin_dir: Path, cp2k_ext: str, cache: Dict[str, str]
+) -> Tuple[List[str], str]:
+    exe = bin_dir / f"cp2k.{cp2k_ext}"
+    if exe.is_file() and os.access(str(exe), os.X_OK):
+        try:
+            proc = subprocess.run(
+                [str(exe), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            m = re.search(r"cp2kflags:(.*)", proc.stdout)
+            if proc.returncode == 0 and m:
+                return m.group(1).split(), f"{exe.name} --version"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # Fallback: infer from CMakeCache.txt (read-only approximation before first build)
+    inferred: List[str] = ["omp"]
+    for cmake_key, cp2k_flag in CMAKE_FLAG_TO_CP2K_FLAG:
+        if is_cmake_true(cache.get(cmake_key)):
+            inferred.append(cp2k_flag)
+    if is_cmake_true(cache.get("CP2K_USE_MPI")):
+        inferred.append("scalapack")
+    return sorted(set(inferred)), "inferred from CMakeCache.txt"
+
+
+def inspect_build(
+    repo: Path,
+    explicit_build_dir: Optional[str],
+    explicit_ext: Optional[str] = None,
+    explicit_mpiexec: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> BuildInfo:
+    build_dir, source_mode = discover_build_dir(repo, explicit_build_dir, env=env)
+    cache_path = build_dir / "CMakeCache.txt"
+    cache = parse_cmake_cache(cache_path)
+    has_build_file = (build_dir / "build.ninja").is_file() or (build_dir / "Makefile").is_file()
+    configured = cache_path.is_file() and has_build_file
+
+    cmake_src_raw = cache.get("CMAKE_HOME_DIRECTORY")
+    cmake_src = Path(cmake_src_raw).resolve() if cmake_src_raw else None
+    source_mismatch = bool(cmake_src and cmake_src != repo.resolve())
+
+    use_mpi = is_cmake_true(cache.get("CP2K_USE_MPI"))
+    if "CP2K_USE_MPI" not in cache:
+        ext_guess = infer_cp2k_ext(build_dir, cache, explicit_ext)
+        use_mpi = ext_guess.startswith("p")
+    cp2k_ext = infer_cp2k_ext(build_dir, cache, explicit_ext)
+    if explicit_ext:
+        use_mpi = explicit_ext.startswith("p")
+
+    accel = cache.get("CP2K_USE_ACCEL", "NONE")
+    use_tric = is_cmake_true(cache.get("CP2K_USE_TRIC"))
+    tric_build_tests = is_cmake_true(cache.get("TRIC_BUILD_TESTS"))
+    bin_dir = build_dir / "bin"
+    ctest_dir, ctest_names = discover_ctest_dir(build_dir)
+    mpiexec, mpiexec_src, mpiexec_warn = detect_mpiexec(
+        use_mpi, cache, explicit_mpiexec, env=env
+    )
+    lock_path = resolve_lock_path(build_dir)
+    lock_state = probe_lock_state_readonly(lock_path)
+    cp2k_flags, flags_source = query_cp2k_flags(bin_dir, cp2k_ext, cache)
+
+    return BuildInfo(
+        build_dir=build_dir,
+        source_mode=source_mode,
+        configured=configured,
+        generator=cache.get("CMAKE_GENERATOR"),
+        build_type=cache.get("CMAKE_BUILD_TYPE"),
+        cmake_source_dir=cmake_src,
+        source_mismatch=source_mismatch,
+        use_mpi=use_mpi,
+        accel=accel,
+        use_tric=use_tric,
+        tric_build_tests=tric_build_tests,
+        cp2k_ext=cp2k_ext,
+        bin_dir=bin_dir,
+        ctest_dir=ctest_dir,
+        ctest_names=ctest_names,
+        mpiexec=mpiexec,
+        mpiexec_source=mpiexec_src,
+        mpiexec_warning=mpiexec_warn,
+        lock_path=lock_path,
+        lock_state=lock_state,
+        cp2k_flags=cp2k_flags,
+        cp2k_flags_source=flags_source,
+        cache=cache,
+    )
+
+
+# ======================================================================================
+# Git Change Analysis
+# ======================================================================================
+def _git_lines_z(repo: Path, args: Sequence[str]) -> List[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git {' '.join(args)} failed: {err}")
+    raw = proc.stdout.decode("utf-8", errors="replace")
+    return [normalize_relpath(p) for p in raw.split("\0") if p]
+
+
+def collect_git_changes(repo: Path, base: Optional[str] = None) -> GitChanges:
+    branch_proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    head_proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if branch_proc.returncode != 0 or head_proc.returncode != 0:
+        raise RuntimeError(f"Not a valid git worktree: {repo}")
+
+    staged = _git_lines_z(repo, ["diff", "--cached", "--name-only", "--no-renames", "-z"])
+    unstaged = _git_lines_z(repo, ["diff", "--name-only", "--no-renames", "-z"])
+    untracked = _git_lines_z(repo, ["ls-files", "--others", "--exclude-standard", "-z"])
+    base_diff: List[str] = []
+    if base:
+        # Validate base rev explicitly so typos never silently return empty diffs.
+        verify = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"{base}^{{commit}}"],
+            capture_output=True,
+            text=True,
+        )
+        if verify.returncode != 0:
+            raise RuntimeError(f"Invalid --base revision '{base}': {verify.stderr.strip()}")
+        base_diff = _git_lines_z(
+            repo, ["diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD"]
+        )
+
+    return GitChanges(
+        branch=branch_proc.stdout.strip(),
+        head=head_proc.stdout.strip(),
+        base=base,
+        staged=staged,
+        unstaged=unstaged,
+        untracked=untracked,
+        base_diff=base_diff,
+    )
+
+
+# ======================================================================================
+# CP2K Test Registry (tests/TEST_DIRS & tests/UNIT_TESTS) + Requirement Evaluator
+# ======================================================================================
+def load_test_registry(repo: Path) -> Dict[str, List[str]]:
+    registry: Dict[str, List[str]] = {}
+
+    unit_file = repo / "tests" / "UNIT_TESTS"
+    if unit_file.is_file():
+        for raw in unit_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            registry[f"UNIT/{parts[0]}"] = parts[1:]
+
+    dirs_file = repo / "tests" / "TEST_DIRS"
+    if dirs_file.is_file():
+        for raw in dirs_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            registry[parts[0]] = parts[1:]
+
+    return registry
+
+
+def _eval_mpiranks_atom(expr: str, mpiranks: int) -> bool:
+    expr = expr.strip()
+    m = re.fullmatch(
+        r"mpiranks(?:\s*%\s*(\d+))?\s*(==|!=|<=|>=|<|>)\s*(\d+)", expr
+    )
+    if not m:
+        # Unknown expression form: treat conservatively as satisfied so do_regtest.py decides.
+        return True
+    mod_str, op, rhs_str = m.groups()
+    lhs = (mpiranks % int(mod_str)) if mod_str else mpiranks
+    rhs = int(rhs_str)
+    if op == "==":
+        return lhs == rhs
+    if op == "!=":
+        return lhs != rhs
+    if op == "<=":
+        return lhs <= rhs
+    if op == ">=":
+        return lhs >= rhs
+    if op == "<":
+        return lhs < rhs
+    if op == ">":
+        return lhs > rhs
+    return True
+
+
+def _eval_mpiranks_expr(expr: str, mpiranks: int) -> bool:
+    or_terms = expr.split("||")
+    return any(
+        all(_eval_mpiranks_atom(atom, mpiranks) for atom in term.split("&&"))
+        for term in or_terms
+    )
+
+
+def evaluate_requirements(
+    reqs: Sequence[str], flags: Sequence[str], mpiranks: int
+) -> Tuple[bool, List[str]]:
+    flag_set = set(flags)
+    unmet: List[str] = []
+    for req in reqs:
+        if "mpiranks" in req:
+            if not _eval_mpiranks_expr(req, mpiranks):
+                unmet.append(f"requires {req} (mpiranks={mpiranks})")
+        elif req.startswith("!"):
+            forbidden = req[1:]
+            if forbidden in flag_set:
+                unmet.append(f"incompatible with flag '{forbidden}'")
+        else:
+            if req not in flag_set:
+                unmet.append(f"missing flag '{req}'")
+    return (len(unmet) == 0), unmet
+
+
+# ======================================================================================
+# Routing & Planning
+# ======================================================================================
+def is_doc_only_path(path: str) -> bool:
+    p = normalize_relpath(path)
+    name = Path(p).name
+    if name == "CMakeLists.txt":
+        return False
+    if p in DOC_ROOT_FILES:
+        return True
+    if p.startswith("docs/"):
+        return True
+    if p.startswith("plugins/") and name.lower().endswith((".md", ".rst")):
+        return True
+    return False
+
+
+def is_test_input_path(path: str) -> bool:
+    p = normalize_relpath(path)
+    return p.startswith("tests/")
+
+
+def match_registered_test_dir(path: str, registry: Dict[str, List[str]]) -> Optional[str]:
+    p = normalize_relpath(path)
+    if not p.startswith("tests/"):
+        return None
+    rel = p[len("tests/") :]
+    best: Optional[str] = None
+    for entry in registry:
+        if entry.startswith("UNIT/"):
+            continue
+        if rel == entry or rel.startswith(entry + "/"):
+            if best is None or len(entry) > len(best):
+                best = entry
+    return best
+
+
+def _glob_match(path: str, pattern: str) -> bool:
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3]
+        return path == prefix or path.startswith(prefix + "/")
+    return fnmatch.fnmatch(path, pattern)
+
+
+def _dedup_ordered(items: Iterable[str]) -> List[str]:
+    seen: Set[str] = set()
+    out: List[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def target_binary_path(build: BuildInfo, target: str) -> Path:
+    bin_dir = build.bin_dir or (build.build_dir / "bin")
+    if target == "cp2k-bin":
+        return bin_dir / f"cp2k.{build.cp2k_ext}"
+    if target in ("test_tric_unit", "test_tric_golden"):
+        cand = bin_dir / target
+        if cand.exists():
+            return cand
+        alt = build.build_dir / target
+        return alt if alt.exists() else cand
+    return bin_dir / f"{target}.{build.cp2k_ext}"
+
+
+def required_targets_for_tests(
+    ctests: Sequence[str], regtest_batches: Sequence[str]
+) -> List[str]:
+    targets: List[str] = []
+    for ct in ctests:
+        t = CTEST_TO_CMAKE_TARGET.get(ct)
+        if t:
+            targets.append(t)
+    need_cp2k = False
+    for batch in regtest_batches:
+        need_cp2k = True
+        if batch.startswith("UNIT/"):
+            targets.append(batch[len("UNIT/") :])
+    if need_cp2k:
+        targets.append("cp2k-bin")
+    return _dedup_ordered(targets)
+
+
+def build_plan(
+    repo: Path,
+    build: BuildInfo,
+    level: str,
+    changed_files: Sequence[str],
+    explicit_targets: Optional[Sequence[str]] = None,
+    mpiranks: int = 2,
+    ompthreads: int = 1,
+    maxtasks: int = 2,
+    timeout: int = 400,
+    workbasedir: Optional[Path] = None,
+    jobs: int = 1,
+    force_smoketest: bool = False,
+    keepalive: bool = False,
+    no_build: bool = False,
+    num_gpus: Optional[int] = None,
+) -> Plan:
+    registry = load_test_registry(repo)
+    files = [normalize_relpath(f) for f in changed_files]
+    reasons: List[str] = []
+    domains: List[str] = []
+    direct_batches: List[str] = []
+    run_tools_tests = False
+
+    tric_c_only = False
+    tric_unittest_edited = False
+
+    if explicit_targets:
+        mode = "explicit"
+        for tok in explicit_targets:
+            if tok in DOMAINS:
+                domains.append(tok)
+                reasons.append(f"explicit domain '{tok}'")
+            elif tok in registry:
+                direct_batches.append(tok)
+                reasons.append(f"explicit CP2K test batch '{tok}'")
+            else:
+                valid = ", ".join(sorted(DOMAINS.keys()))
+                raise RuntimeError(
+                    f"Unknown test target '{tok}'. Valid domains: {valid} "
+                    "(or an exact entry from tests/TEST_DIRS or UNIT/<name>)."
+                )
+        domains = _dedup_ordered(domains)
+    else:
+        if not files:
+            return Plan(
+                level=level,
+                mode="empty",
+                changed_files=[],
+                domains=[],
+                reasons=["no changed files detected (working tree clean and no --base)"],
+                build_targets_required=[],
+                build_targets_to_run=[],
+                build_note="nothing to build (no changes)",
+                ctests_runnable=[],
+                regtest_batches_runnable=[],
+                skipped=[],
+                run_tools_tests=False,
+                smoketest=False,
+                commands=[],
+            )
+
+        if all(is_doc_only_path(f) for f in files):
+            return Plan(
+                level=level,
+                mode="docs-only",
+                changed_files=files,
+                domains=[],
+                reasons=["all changed files are documentation-only; skipping build and physics tests"],
+                build_targets_required=[],
+                build_targets_to_run=[],
+                build_note="skipped (docs-only changes)",
+                ctests_runnable=[],
+                regtest_batches_runnable=[],
+                skipped=[],
+                run_tools_tests=False,
+                smoketest=False,
+                commands=[],
+            )
+
+        non_doc_files = [f for f in files if not is_doc_only_path(f)]
+        all_tests_only = all(is_test_input_path(f) for f in non_doc_files)
+        unmatched_files: List[str] = []
+
+        for f in non_doc_files:
+            matched_domains = [
+                dom for pat, dom in PATH_DOMAIN_RULES if _glob_match(f, pat)
+            ]
+            if f == "src/motion/tric_unittest.F":
+                tric_unittest_edited = True
+            tdir = match_registered_test_dir(f, registry)
+            if tdir:
+                direct_batches.append(tdir)
+                reasons.append(f"{f} -> test dir '{tdir}'")
+            if matched_domains:
+                for dom in matched_domains:
+                    domains.append(dom)
+                    reasons.append(f"{f} -> domain '{dom}'")
+            elif not tdir:
+                unmatched_files.append(f)
+
+        if unmatched_files:
+            domains.append("core")
+            sample = ", ".join(unmatched_files[:4])
+            extra = f" (+{len(unmatched_files) - 4} more)" if len(unmatched_files) > 4 else ""
+            reasons.append(
+                f"unmapped/core change ({sample}{extra}) -> conservative 'core' scope"
+            )
+
+        domains = _dedup_ordered(domains)
+        if (
+            domains == ["tric"]
+            and not direct_batches
+            and all(f.startswith("plugins/tric/") for f in non_doc_files)
+        ):
+            tric_c_only = True
+            reasons.append("plugins/tric C17-only change: L0 quick runs CTest only")
+
+        if domains == ["tools"] and not direct_batches:
+            mode = "tools-only"
+        elif all_tests_only:
+            mode = "tests-only"
+        else:
+            mode = "build-and-test"
+
+    # Assemble desired CTests and CP2K batches for the requested level.
+    desired_ctests: List[str] = []
+    desired_batches: List[str] = list(direct_batches)
+    smoketest = force_smoketest or (level == "quick" and bool(direct_batches) and not domains)
+
+    for dom_name in domains:
+        spec = DOMAINS[dom_name]
+        if spec.runs_tools_tests:
+            run_tools_tests = True
+        if level == "quick":
+            desired_ctests.extend(spec.quick_ctests)
+            if dom_name == "tric" and tric_c_only:
+                # L0 quick for plugins/tric C17-only changes: fast CTest only.
+                pass
+            elif dom_name == "tric" and tric_unittest_edited:
+                desired_batches.append("UNIT/tric_unittest")
+            else:
+                desired_batches.extend(spec.quick_batches)
+            if spec.quick_smoketest:
+                smoketest = True
+        elif level == "check":
+            desired_ctests.extend(spec.check_ctests)
+            desired_batches.extend(spec.check_batches)
+        elif level == "verify":
+            desired_ctests.extend(spec.verify_ctests)
+            desired_batches.extend(spec.verify_batches)
+        else:
+            raise RuntimeError(f"Unsupported test level: {level}")
+
+    desired_ctests = _dedup_ordered(desired_ctests)
+    desired_batches = _dedup_ordered(desired_batches)
+
+    # Filter CTests with explicit skip reasons.
+    ctests_runnable: List[str] = []
+    skipped: List[SkippedItem] = []
+    if desired_ctests:
+        if not build.configured:
+            for ct in desired_ctests:
+                skipped.append(
+                    SkippedItem("ctest", ct, f"build directory not configured ({build.build_dir})")
+                )
+        elif not build.use_tric:
+            for ct in desired_ctests:
+                skipped.append(SkippedItem("ctest", ct, "CP2K_USE_TRIC is OFF"))
+        elif not build.tric_build_tests or build.ctest_dir is None:
+            for ct in desired_ctests:
+                skipped.append(
+                    SkippedItem(
+                        "ctest",
+                        ct,
+                        "TRIC_BUILD_TESTS is OFF or no CTestTestfile.cmake found",
+                    )
+                )
+        else:
+            for ct in desired_ctests:
+                if ct in build.ctest_names:
+                    ctests_runnable.append(ct)
+                else:
+                    skipped.append(
+                        SkippedItem(
+                            "ctest",
+                            ct,
+                            f"test '{ct}' not registered in {build.ctest_dir / 'CTestTestfile.cmake'}",
+                        )
+                    )
+
+    # Filter CP2K regtest/unittest batches against build capability flags & MPI ranks.
+    regtest_batches_runnable: List[str] = []
+    flags = build.cp2k_flags or []
+    effective_ranks = mpiranks if build.use_mpi else 1
+    for batch in desired_batches:
+        if batch not in registry:
+            skipped.append(
+                SkippedItem(
+                    "regtest",
+                    batch,
+                    "not registered in tests/TEST_DIRS or tests/UNIT_TESTS",
+                )
+            )
+            continue
+        reqs = registry[batch]
+        ok, unmet = evaluate_requirements(reqs, flags, effective_ranks)
+        if ok:
+            regtest_batches_runnable.append(batch)
+        else:
+            skipped.append(SkippedItem("regtest", batch, "; ".join(unmet)))
+
+    # --smoketest only applies to input-based regtest dirs, not UNIT/* binaries.
+    if smoketest and not any(not b.startswith("UNIT/") for b in regtest_batches_runnable):
+        smoketest = False
+
+    # Determine required CMake build targets.
+    targets_required = required_targets_for_tests(ctests_runnable, regtest_batches_runnable)
+
+    if no_build:
+        targets_to_run: List[str] = []
+        build_note = "skipped (--no-build)"
+    elif mode == "tools-only":
+        targets_to_run = []
+        build_note = "skipped (tools-only changes)"
+    elif mode == "tests-only":
+        missing = [
+            t for t in targets_required if not target_binary_path(build, t).is_file()
+        ]
+        if missing:
+            targets_to_run = missing
+            build_note = (
+                "tests-only changes: building missing target(s) only: "
+                + ", ".join(missing)
+            )
+        else:
+            targets_to_run = []
+            build_note = "tests-only changes: reusing existing built binaries"
+    else:
+        targets_to_run = list(targets_required)
+        build_note = (
+            f"incremental build via CMake/Ninja ({', '.join(targets_to_run)})"
+            if targets_to_run
+            else "no build targets required"
+        )
+
+    # Assemble exact command preview.
+    commands: List[List[str]] = []
+    if targets_to_run:
+        commands.append(
+            [
+                "cmake",
+                "--build",
+                str(build.build_dir),
+                "--parallel",
+                str(jobs),
+                "--target",
+                *targets_to_run,
+            ]
+        )
+    if run_tools_tests:
+        commands.append([sys.executable, str(repo / "tools" / "test_cp2k_dev.py")])
+    if ctests_runnable and build.ctest_dir is not None:
+        regex = "^(" + "|".join(re.escape(c) for c in ctests_runnable) + ")$"
+        commands.append(
+            [
+                "ctest",
+                "--test-dir",
+                str(build.ctest_dir),
+                "--output-on-failure",
+                "--no-tests=error",
+                "-R",
+                regex,
+            ]
+        )
+    if regtest_batches_runnable:
+        wdir = workbasedir or (Path(tempfile.gettempdir()) / "cp2k-dev-regtesting")
+        cmd = [
+            sys.executable,
+            str(repo / "tests" / "do_regtest.py"),
+            "--mpiranks",
+            str(effective_ranks),
+            "--ompthreads",
+            str(ompthreads),
+            "--maxtasks",
+            str(maxtasks),
+            "--timeout",
+            str(timeout),
+            "--workbasedir",
+            str(wdir),
+            "--cp2kdatadir",
+            str(repo / "data"),
+        ]
+        if build.use_mpi and build.mpiexec:
+            cmd.extend(["--mpiexec", build.mpiexec])
+        if smoketest:
+            cmd.append("--smoketest")
+        if keepalive:
+            cmd.append("--keepalive")
+        if num_gpus is not None:
+            cmd.extend(["--num_gpus", str(num_gpus)])
+        for batch in regtest_batches_runnable:
+            cmd.extend(["--restrictdir", re.escape(batch)])
+        cmd.extend([str(build.bin_dir or (build.build_dir / "bin")), build.cp2k_ext])
+        commands.append(cmd)
+
+    return Plan(
+        level=level,
+        mode=mode,
+        changed_files=files,
+        domains=domains,
+        reasons=_dedup_ordered(reasons),
+        build_targets_required=targets_required,
+        build_targets_to_run=targets_to_run,
+        build_note=build_note,
+        ctests_runnable=ctests_runnable,
+        regtest_batches_runnable=regtest_batches_runnable,
+        skipped=skipped,
+        run_tools_tests=run_tools_tests,
+        smoketest=smoketest,
+        commands=commands,
+    )
+
+
+# ======================================================================================
+# Formatting & Execution
+# ======================================================================================
+def _fmt_cmd(cmd: Sequence[str]) -> str:
+    return " ".join(shlex.quote(c) for c in cmd)
+
+
+def render_status(repo: Path, changes: GitChanges, build: BuildInfo, as_json: bool) -> str:
+    bin_dir = build.bin_dir or (build.build_dir / "bin")
+    key_bins = {
+        f"cp2k.{build.cp2k_ext}": (bin_dir / f"cp2k.{build.cp2k_ext}").is_file(),
+        f"tric_unittest.{build.cp2k_ext}": (
+            bin_dir / f"tric_unittest.{build.cp2k_ext}"
+        ).is_file(),
+        "test_tric_unit": target_binary_path(build, "test_tric_unit").is_file(),
+        "test_tric_golden": target_binary_path(build, "test_tric_golden").is_file(),
+    }
+    if as_json:
+        payload = {
+            "repo": str(repo),
+            "git": {
+                "branch": changes.branch,
+                "head": changes.head,
+                "base": changes.base,
+                "staged": changes.staged,
+                "unstaged": changes.unstaged,
+                "untracked": changes.untracked,
+                "base_diff": changes.base_diff,
+                "all_changed": changes.all_files,
+            },
+            "build": {
+                "build_dir": str(build.build_dir),
+                "discovery": build.source_mode,
+                "configured": build.configured,
+                "generator": build.generator,
+                "build_type": build.build_type,
+                "cmake_source_dir": str(build.cmake_source_dir) if build.cmake_source_dir else None,
+                "source_mismatch": build.source_mismatch,
+                "cp2k_ext": build.cp2k_ext,
+                "use_mpi": build.use_mpi,
+                "mpiexec": build.mpiexec,
+                "mpiexec_source": build.mpiexec_source,
+                "mpiexec_warning": build.mpiexec_warning,
+                "accel": build.accel,
+                "use_tric": build.use_tric,
+                "tric_build_tests": build.tric_build_tests,
+                "ctest_dir": str(build.ctest_dir) if build.ctest_dir else None,
+                "ctest_names": build.ctest_names,
+                "cp2k_flags": build.cp2k_flags,
+                "cp2k_flags_source": build.cp2k_flags_source,
+                "lock_path": str(build.lock_path) if build.lock_path else None,
+                "lock_state": build.lock_state,
+                "binaries": key_bins,
+            },
+        }
+        return json.dumps(payload, indent=2)
+
+    lines = [
+        "=== cp2k-dev status (read-only) ===",
+        f"Repo:        {repo}",
+        f"Git:         {changes.branch} @ {changes.head}"
+        + (f" (base: {changes.base})" if changes.base else ""),
+        f"Changes:     total={len(changes.all_files)} "
+        f"(staged={len(changes.staged)}, unstaged={len(changes.unstaged)}, "
+        f"untracked={len(changes.untracked)}"
+        + (f", base_diff={len(changes.base_diff)}" if changes.base else "")
+        + ")",
+        f"Build dir:   {build.build_dir} [{build.source_mode}]",
+        f"Configured:  {'yes' if build.configured else 'NO'}"
+        + (f" ({build.generator or '?'} / {build.build_type or '?'})" if build.configured else ""),
+    ]
+    if build.source_mismatch:
+        lines.append(
+            f"WARNING:     build dir CMAKE_HOME_DIRECTORY is {build.cmake_source_dir} != {repo}"
+        )
+    lines.extend(
+        [
+            f"CP2K ext:    {build.cp2k_ext} (MPI={'ON' if build.use_mpi else 'OFF'}, "
+            f"ACCEL={build.accel}, TRIC={'ON' if build.use_tric else 'OFF'})",
+            f"MPI exec:    {build.mpiexec or 'none'} [{build.mpiexec_source}]",
+        ]
+    )
+    if build.mpiexec_warning:
+        lines.append(f"WARNING:     {build.mpiexec_warning}")
+    lines.extend(
+        [
+            f"CTest:       {build.ctest_dir or 'none'} "
+            + (f"({', '.join(build.ctest_names)})" if build.ctest_names else "(none)"),
+            f"CP2K flags:  {', '.join(build.cp2k_flags or []) or 'none'} [{build.cp2k_flags_source}]",
+            f"Build lock:  {build.lock_path} [{build.lock_state}]",
+            "Binaries:    "
+            + ", ".join(f"{k}={'ok' if v else 'missing'}" for k, v in key_bins.items()),
+        ]
+    )
+    if changes.all_files:
+        lines.append("Changed files:")
+        for f in changes.all_files[:20]:
+            lines.append(f"  - {f}")
+        if len(changes.all_files) > 20:
+            lines.append(f"  ... (+{len(changes.all_files) - 20} more)")
+    return "\n".join(lines)
+
+
+def render_plan(plan: Plan, build: BuildInfo, as_json: bool) -> str:
+    if as_json:
+        payload = asdict(plan)
+        payload["build_dir"] = str(build.build_dir)
+        payload["configured"] = build.configured
+        payload["mpiexec"] = build.mpiexec
+        return json.dumps(payload, indent=2)
+
+    lines = [
+        f"=== cp2k-dev plan (level={plan.level}, mode={plan.mode}) ===",
+        f"Build dir:   {build.build_dir} ({'configured' if build.configured else 'NOT configured'})",
+        f"Domains:     {', '.join(plan.domains) if plan.domains else 'none'}",
+        f"Build:       {plan.build_note}",
+        f"CTest:       {', '.join(plan.ctests_runnable) if plan.ctests_runnable else 'none'}",
+        f"Regtests:    {', '.join(plan.regtest_batches_runnable) if plan.regtest_batches_runnable else 'none'}"
+        + (" [smoketest]" if plan.smoketest and plan.regtest_batches_runnable else ""),
+    ]
+    if plan.run_tools_tests:
+        lines.append("Tools tests: tools/test_cp2k_dev.py")
+    if plan.reasons:
+        lines.append("Routing reasons:")
+        for r in plan.reasons:
+            lines.append(f"  - {r}")
+    if plan.skipped:
+        lines.append("Skipped tests:")
+        for sk in plan.skipped:
+            lines.append(f"  - [{sk.kind}] {sk.name}: {sk.reason}")
+    if plan.commands:
+        lines.append("Commands:")
+        for cmd in plan.commands:
+            lines.append(f"  $ {_fmt_cmd(cmd)}")
+    return "\n".join(lines)
+
+
+def _child_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def ensure_build_ready(repo: Path, build: BuildInfo, allow_mismatch: bool = False) -> None:
+    if not build.configured:
+        hint = ""
+        local_script = repo / "tools" / "build_utils" / "local-build.sh"
+        if local_script.is_file():
+            hint = f" (hint: configure first with CMake or {local_script})"
+        raise RuntimeError(
+            f"Build directory is not configured: {build.build_dir}{hint}"
+        )
+    if build.source_mismatch and not allow_mismatch:
+        raise RuntimeError(
+            f"Build directory {build.build_dir} is configured for {build.cmake_source_dir}, "
+            f"not {repo}. Pass --build-dir for the matching build tree or --allow-source-mismatch."
+        )
+
+
+def run_cmake_build(
+    repo: Path,
+    build: BuildInfo,
+    targets: Sequence[str],
+    jobs: int,
+    wait_lock: bool = False,
+    allow_mismatch: bool = False,
+) -> int:
+    if not targets:
+        return EXIT_OK
+    ensure_build_ready(repo, build, allow_mismatch=allow_mismatch)
+    lock_path = build.lock_path or resolve_lock_path(build.build_dir)
+    cmd = [
+        "cmake",
+        "--build",
+        str(build.build_dir),
+        "--parallel",
+        str(jobs),
+        "--target",
+        *targets,
+    ]
+    print(f"[cp2k-dev] Acquiring build lock: {lock_path}", flush=True)
+    with acquire_build_lock(lock_path, wait=wait_lock):
+        print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
+        try:
+            res = subprocess.run(cmd, env=_child_env())
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Required executable not found: {cmd[0]}") from exc
+        return res.returncode
+
+
+def execute_plan(
+    repo: Path,
+    build: BuildInfo,
+    plan: Plan,
+    jobs: int,
+    wait_lock: bool = False,
+    allow_mismatch: bool = False,
+    no_build: bool = False,
+) -> int:
+    print(render_plan(plan, build, as_json=False), flush=True)
+
+    if plan.mode == "empty":
+        print(
+            "[cp2k-dev] No local changes found and no --base specified; no tests were run. "
+            "Pass --base <rev> or run 'cp2k-dev test <domain>'.",
+            file=sys.stderr,
+        )
+        return EXIT_NO_CHANGES
+
+    if plan.mode == "docs-only":
+        print("[cp2k-dev] Docs-only changes: build and physics tests skipped (OK).")
+        return EXIT_OK
+
+    has_any_test = bool(
+        plan.run_tools_tests or plan.ctests_runnable or plan.regtest_batches_runnable
+    )
+    if not has_any_test:
+        print(
+            "[cp2k-dev] ERROR: All selected tests were skipped due to unmet requirements "
+            "(see 'Skipped tests' above). Refusing to report success.",
+            file=sys.stderr,
+        )
+        return EXIT_ALL_SKIPPED
+
+    if plan.build_targets_to_run:
+        try:
+            rc = run_cmake_build(
+                repo,
+                build,
+                plan.build_targets_to_run,
+                jobs=jobs,
+                wait_lock=wait_lock,
+                allow_mismatch=allow_mismatch,
+            )
+        except LockBusyError as exc:
+            print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+            return EXIT_LOCK_BUSY
+        if rc != 0:
+            print(f"[cp2k-dev] Build failed with exit code {rc}.", file=sys.stderr)
+            return rc
+    elif no_build and plan.build_targets_required:
+        missing = [
+            t
+            for t in plan.build_targets_required
+            if not target_binary_path(build, t).is_file()
+        ]
+        if missing:
+            print(
+                "[cp2k-dev] ERROR: --no-build specified but required binaries are missing for target(s): "
+                + ", ".join(missing),
+                file=sys.stderr,
+            )
+            return EXIT_FAIL
+
+    # Execute test commands (everything after optional cmake --build).
+    test_cmds = [
+        c for c in plan.commands if not (len(c) >= 2 and c[0] == "cmake" and c[1] == "--build")
+    ]
+    if plan.regtest_batches_runnable and build.use_mpi and not build.mpiexec:
+        print(
+            "[cp2k-dev] ERROR: MPI build requires an MPI launcher, but none was found. "
+            "Pass --mpiexec <launcher>.",
+            file=sys.stderr,
+        )
+        return EXIT_FAIL
+
+    if plan.regtest_batches_runnable and build.mpiexec_warning:
+        print(f"[cp2k-dev] WARNING: {build.mpiexec_warning}", file=sys.stderr)
+
+    overall_rc = EXIT_OK
+    for cmd in test_cmds:
+        # Ensure workbasedir exists if running do_regtest.py.
+        if "--workbasedir" in cmd:
+            idx = cmd.index("--workbasedir") + 1
+            if idx < len(cmd):
+                Path(cmd[idx]).mkdir(parents=True, exist_ok=True)
+        print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
+        try:
+            res = subprocess.run(cmd, env=_child_env())
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Required executable not found: {cmd[0]}") from exc
+        if res.returncode != 0:
+            print(
+                f"[cp2k-dev] Command failed (exit {res.returncode}): {_fmt_cmd(cmd)}",
+                file=sys.stderr,
+            )
+            overall_rc = res.returncode
+            break
+
+    return overall_rc
+
+
+# ======================================================================================
+# CLI Parsing
+# ======================================================================================
+def default_jobs(env: Optional[Dict[str, str]] = None) -> int:
+    env_map = env if env is not None else os.environ
+    raw = env_map.get("CMAKE_BUILD_PARALLEL_LEVEL")
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return max(1, os.cpu_count() or 1)
+
+
+def default_mpiranks(use_mpi: bool) -> int:
+    if not use_mpi:
+        return 1
+    return 2 if (os.cpu_count() or 1) >= 2 else 1
+
+
+def _add_common_args(target: argparse.ArgumentParser, suppress_defaults: bool = False) -> None:
+    def kw(default_val=None):
+        if suppress_defaults:
+            return {"default": argparse.SUPPRESS}
+        return {} if default_val is None else {"default": default_val}
+
+    target.add_argument("--repo", help="Path to CP2K source checkout (default: auto-detect)", **kw())
+    target.add_argument(
+        "--build-dir",
+        help="Path to configured CMake build dir (default: CP2K_DEV_BUILD_DIR or auto-detect)",
+        **kw(),
+    )
+    target.add_argument(
+        "--base",
+        help="Optional git base revision to include committed changes (<base>...HEAD)",
+        **kw(),
+    )
+    target.add_argument(
+        "--cp2k-version",
+        dest="cp2k_version",
+        help="Override CP2K binary extension (psmp, pdbg, ssmp, sdbg)",
+        **kw(),
+    )
+    target.add_argument(
+        "--mpiexec",
+        help="Override MPI launcher executable or template (default: auto from CMakeCache)",
+        **kw(),
+    )
+    target.add_argument(
+        "--ranks",
+        "--mpiranks",
+        dest="mpiranks",
+        type=int,
+        help="Number of MPI ranks for CP2K regtests (default: 2 for MPI, 1 for serial)",
+        **kw(),
+    )
+    target.add_argument(
+        "--threads",
+        "--ompthreads",
+        dest="ompthreads",
+        type=int,
+        help="OpenMP threads per rank for CP2K regtests (default: 1)",
+        **kw(1),
+    )
+    target.add_argument(
+        "--maxtasks",
+        type=int,
+        help="Max concurrent tasks passed to tests/do_regtest.py (default: CPU count)",
+        **kw(),
+    )
+    target.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        help="Build parallelism (default: CMAKE_BUILD_PARALLEL_LEVEL or CPU count)",
+        **kw(),
+    )
+    target.add_argument(
+        "--timeout",
+        type=int,
+        help="Per-test timeout in seconds for tests/do_regtest.py (default: 400)",
+        **kw(400),
+    )
+    target.add_argument(
+        "--workbasedir",
+        help="Work base dir for tests/do_regtest.py (default: <tmpdir>/cp2k-dev-regtesting)",
+        **kw(),
+    )
+    target.add_argument(
+        "--num-gpus",
+        dest="num_gpus",
+        type=int,
+        help="Optional GPU count forwarded to tests/do_regtest.py --num_gpus",
+        **kw(),
+    )
+    target.add_argument(
+        "--wait-lock",
+        action="store_true",
+        help="Wait for build lock instead of failing immediately when busy",
+        **kw(False),
+    )
+    target.add_argument(
+        "--allow-source-mismatch",
+        action="store_true",
+        help="Allow building when CMakeCache CMAKE_HOME_DIRECTORY differs from --repo",
+        **kw(False),
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    _add_common_args(common, suppress_defaults=True)
+
+    parser = argparse.ArgumentParser(
+        prog="cp2k-dev",
+        description="Host-neutral incremental build and targeted test CLI for CP2K.",
+    )
+    _add_common_args(parser, suppress_defaults=False)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser(
+        "status", parents=[common], help="Read-only git and build tree status"
+    )
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_plan = sub.add_parser(
+        "plan", parents=[common], help="Read-only build and test routing plan"
+    )
+    p_plan.add_argument(
+        "--level",
+        choices=("quick", "check", "verify"),
+        default="check",
+        help="Validation tier to plan (default: check)",
+    )
+    p_plan.add_argument(
+        "--domain",
+        dest="domains",
+        action="extend",
+        nargs="+",
+        help="Plan explicit domain(s) or CP2K test batch(es) instead of git diff",
+    )
+    p_plan.add_argument(
+        "--files",
+        nargs="+",
+        help="Simulate routing for explicit repo-relative paths (read-only)",
+    )
+    p_plan.add_argument("--no-build", action="store_true", help="Plan without build step")
+    p_plan.add_argument("--smoketest", action="store_true", help="Force --smoketest")
+    p_plan.add_argument("--keepalive", action="store_true", help="Pass --keepalive")
+    p_plan.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_build = sub.add_parser(
+        "build", parents=[common], help="Incremental CMake/Ninja build of needed targets"
+    )
+    p_build.add_argument(
+        "--target",
+        dest="targets",
+        action="extend",
+        nargs="+",
+        help="Explicit CMake target(s) to build (repeatable or space-separated)",
+    )
+    p_build.add_argument(
+        "--domain",
+        dest="domains",
+        action="extend",
+        nargs="+",
+        help="Build targets required by named domain(s) (repeatable or space-separated)",
+    )
+    p_build.add_argument(
+        "--level",
+        choices=("quick", "check", "verify"),
+        default="check",
+        help="Routing tier when deriving targets from git diff (default: check)",
+    )
+
+    for cmd_name, desc in (
+        ("quick", "L0 lightweight change-aware build and test"),
+        ("check", "L1 focused change-aware build and test"),
+        ("verify", "L2 expanded change-aware build and related-domain verification"),
+    ):
+        p_tier = sub.add_parser(cmd_name, parents=[common], help=desc)
+        p_tier.add_argument("--no-build", action="store_true", help="Skip build step")
+        p_tier.add_argument("--smoketest", action="store_true", help="Force --smoketest")
+        p_tier.add_argument("--keepalive", action="store_true", help="Pass --keepalive")
+
+    p_test = sub.add_parser(
+        "test",
+        parents=[common],
+        help="Run explicit domain(s) (tric, vdw, implicit, cdft, scf, motion, core, tools) or CP2K batch(es)",
+    )
+    p_test.add_argument(
+        "targets",
+        nargs="+",
+        help="Domain name(s) or exact CP2K test batch(es) (e.g. tric, vdw, QS/regtest-tric)",
+    )
+    p_test.add_argument(
+        "--level",
+        choices=("quick", "check", "verify"),
+        default="check",
+        help="Suite depth for named domains (default: check)",
+    )
+    p_test.add_argument("--no-build", action="store_true", help="Skip build step")
+    p_test.add_argument("--smoketest", action="store_true", help="Force --smoketest")
+    p_test.add_argument("--keepalive", action="store_true", help="Pass --keepalive")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        repo = discover_repo_root(args.repo)
+        build = inspect_build(
+            repo,
+            explicit_build_dir=args.build_dir,
+            explicit_ext=args.cp2k_version,
+            explicit_mpiexec=args.mpiexec,
+        )
+        jobs = args.jobs if args.jobs is not None else default_jobs()
+        mpiranks = (
+            args.mpiranks if args.mpiranks is not None else default_mpiranks(build.use_mpi)
+        )
+        ompthreads = max(1, args.ompthreads)
+        maxtasks = (
+            args.maxtasks
+            if args.maxtasks is not None
+            else max(mpiranks * ompthreads, os.cpu_count() or 1)
+        )
+        workbasedir = (
+            Path(args.workbasedir).expanduser().resolve()
+            if args.workbasedir
+            else (Path(tempfile.gettempdir()) / "cp2k-dev-regtesting")
+        )
+
+        if args.command == "status":
+            changes = collect_git_changes(repo, base=args.base)
+            print(render_status(repo, changes, build, as_json=args.json))
+            return EXIT_OK
+
+        if args.command == "plan":
+            files = (
+                list(args.files)
+                if args.files is not None
+                else ([] if args.domains else collect_git_changes(repo, base=args.base).all_files)
+            )
+            plan = build_plan(
+                repo=repo,
+                build=build,
+                level=args.level,
+                changed_files=files,
+                explicit_targets=args.domains,
+                mpiranks=mpiranks,
+                ompthreads=ompthreads,
+                maxtasks=maxtasks,
+                timeout=args.timeout,
+                workbasedir=workbasedir,
+                jobs=jobs,
+                force_smoketest=args.smoketest,
+                keepalive=args.keepalive,
+                no_build=args.no_build,
+                num_gpus=args.num_gpus,
+            )
+            print(render_plan(plan, build, as_json=args.json))
+            return EXIT_OK
+
+        if args.command == "build":
+            if args.targets:
+                targets = _dedup_ordered(args.targets)
+                try:
+                    return run_cmake_build(
+                        repo,
+                        build,
+                        targets,
+                        jobs=jobs,
+                        wait_lock=args.wait_lock,
+                        allow_mismatch=args.allow_source_mismatch,
+                    )
+                except LockBusyError as exc:
+                    print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+                    return EXIT_LOCK_BUSY
+
+            changes = collect_git_changes(repo, base=args.base) if not args.domains else None
+            files = changes.all_files if changes else []
+            if not args.domains and not files:
+                default_targets = ["cp2k-bin"]
+                if build.use_tric:
+                    default_targets.append("tric_unittest")
+                    if build.tric_build_tests:
+                        default_targets.extend(["test_tric_unit", "test_tric_golden"])
+                print(
+                    "[cp2k-dev] No uncommitted changes detected; building default targets: "
+                    + ", ".join(default_targets),
+                    flush=True,
+                )
+                try:
+                    return run_cmake_build(
+                        repo,
+                        build,
+                        default_targets,
+                        jobs=jobs,
+                        wait_lock=args.wait_lock,
+                        allow_mismatch=args.allow_source_mismatch,
+                    )
+                except LockBusyError as exc:
+                    print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+                    return EXIT_LOCK_BUSY
+
+            plan = build_plan(
+                repo=repo,
+                build=build,
+                level=args.level,
+                changed_files=files,
+                explicit_targets=args.domains,
+                mpiranks=mpiranks,
+                ompthreads=ompthreads,
+                maxtasks=maxtasks,
+                timeout=args.timeout,
+                workbasedir=workbasedir,
+                jobs=jobs,
+                num_gpus=args.num_gpus,
+            )
+            print(f"[cp2k-dev] Build plan: {plan.build_note}", flush=True)
+            if not plan.build_targets_to_run:
+                return EXIT_OK
+            try:
+                return run_cmake_build(
+                    repo,
+                    build,
+                    plan.build_targets_to_run,
+                    jobs=jobs,
+                    wait_lock=args.wait_lock,
+                    allow_mismatch=args.allow_source_mismatch,
+                )
+            except LockBusyError as exc:
+                print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+                return EXIT_LOCK_BUSY
+
+        if args.command in ("quick", "check", "verify"):
+            changes = collect_git_changes(repo, base=args.base)
+            plan = build_plan(
+                repo=repo,
+                build=build,
+                level=args.command,
+                changed_files=changes.all_files,
+                mpiranks=mpiranks,
+                ompthreads=ompthreads,
+                maxtasks=maxtasks,
+                timeout=args.timeout,
+                workbasedir=workbasedir,
+                jobs=jobs,
+                force_smoketest=args.smoketest,
+                keepalive=args.keepalive,
+                no_build=args.no_build,
+                num_gpus=args.num_gpus,
+            )
+            return execute_plan(
+                repo,
+                build,
+                plan,
+                jobs=jobs,
+                wait_lock=args.wait_lock,
+                allow_mismatch=args.allow_source_mismatch,
+                no_build=args.no_build,
+            )
+
+        if args.command == "test":
+            plan = build_plan(
+                repo=repo,
+                build=build,
+                level=args.level,
+                changed_files=[],
+                explicit_targets=args.targets,
+                mpiranks=mpiranks,
+                ompthreads=ompthreads,
+                maxtasks=maxtasks,
+                timeout=args.timeout,
+                workbasedir=workbasedir,
+                jobs=jobs,
+                force_smoketest=args.smoketest,
+                keepalive=args.keepalive,
+                no_build=args.no_build,
+                num_gpus=args.num_gpus,
+            )
+            return execute_plan(
+                repo,
+                build,
+                plan,
+                jobs=jobs,
+                wait_lock=args.wait_lock,
+                allow_mismatch=args.allow_source_mismatch,
+                no_build=args.no_build,
+            )
+
+    except RuntimeError as exc:
+        print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+        return EXIT_FAIL
+
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
