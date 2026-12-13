@@ -526,11 +526,12 @@ CONTAINS
       REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
                                                             pres_error, tol
-      REAL(dp), ALLOCATABLE, DIMENSION(:) :: Bxv_bar, Bxv_new, lambda0, lambda_new, lambda_newNeta, &
-         lambda_old, QSxlambda, v_D, w
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
+                                                            lambda_newNeta, lambda_old, QSxlambda, &
+                                                            v_D, w
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: QS, Rinv
-      REAL(dp), ALLOCATABLE, TARGET, DIMENSION(:, :, :)  :: Btxlambda_new3D, Btxlambda_old3D
-      REAL(dp), CONTIGUOUS, POINTER, DIMENSION(:)        :: Btxlambda_new, Btxlambda_old, v_new1D
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :, :), TARGET  :: Btxlambda_new3D, Btxlambda_old3D
+      REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: Btxlambda_new, Btxlambda_old, v_new1D
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
@@ -800,7 +801,7 @@ CONTAINS
       INTEGER(KIND=int_8)                                :: ngpts
       REAL(dp)                                           :: ehartree, eta, g_avg
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_new, lambda_newNeta, v_D, w
-      REAL(dp), CONTIGUOUS, POINTER, DIMENSION(:)        :: Btxlambda, v_new1D
+      REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: Btxlambda, v_new1D
       TYPE(greens_fn_type), POINTER                      :: green
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
       TYPE(pw_c1d_gs_type)                               :: v_gs
@@ -905,7 +906,9 @@ CONTAINS
       END IF
 
       ps_implicit_env%times_called = ps_implicit_env%times_called + 1
-      CALL ps_implicit_print_convergence_msg(2, poisson_env%parameters%ps_implicit_params%max_iter, outp_unit)
+      IF (outp_unit > 0) THEN
+         WRITE (outp_unit, '(T3,A)') "POISSON| Direct mixed-periodic vacuum Poisson solver completed."
+      END IF
 
       IF (PRESENT(electric_enthalpy)) electric_enthalpy = ps_implicit_env%electric_enthalpy
 ! no dielectric, so no polarization contribution to the Hamiltonian
@@ -945,11 +948,12 @@ CONTAINS
       REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
                                                             pres_error, tol, vol_scfac
-      REAL(dp), ALLOCATABLE, DIMENSION(:) :: Bxv_bar, Bxv_new, lambda0, lambda_new, lambda_newNeta, &
-         lambda_old, QSxlambda, v_D, w
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
+                                                            lambda_newNeta, lambda_old, QSxlambda, &
+                                                            v_D, w
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: QS, Rinv
-      REAL(dp), ALLOCATABLE, TARGET, DIMENSION(:, :, :)  :: Btxlambda_new3D, Btxlambda_old3D
-      REAL(dp), CONTIGUOUS, POINTER, DIMENSION(:)        :: Btxlambda_new, Btxlambda_old, v_new1D
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :, :), TARGET  :: Btxlambda_new3D, Btxlambda_old3D
+      REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: Btxlambda_new, Btxlambda_old, v_new1D
       TYPE(dct_type), POINTER                            :: dct_env
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
@@ -1414,6 +1418,8 @@ CONTAINS
             CALL DGEMM('N', 'N', n_tiles_tot, n_tiles_tot, data_size, &
                        -1.0_dp, ps_implicit_env%B, n_tiles_tot, QAinvxBt, &
                        data_size, 0.0_dp, ps_implicit_env%QS, n_tiles_tot)
+         ELSE
+            ps_implicit_env%QS = 0.0_dp
          END IF
          CALL pw_grid_orig%para%group%sum(ps_implicit_env%QS)
 
@@ -1543,6 +1549,8 @@ CONTAINS
             CALL DGEMM('N', 'N', n_tiles_tot, n_tiles_tot, data_size, &
                        -1.0_dp, ps_implicit_env%B, n_tiles_tot, QAinvxBt, &
                        data_size, 0.0_dp, ps_implicit_env%QS, n_tiles_tot)
+         ELSE
+            ps_implicit_env%QS = 0.0_dp
          END IF
          CALL pw_grid_orig%para%group%sum(ps_implicit_env%QS)
 

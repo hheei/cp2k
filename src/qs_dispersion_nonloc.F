@@ -29,7 +29,8 @@ MODULE qs_dispersion_nonloc
                                               xc_vdw_fun_nonloc
    USE kinds,                           ONLY: default_path_length,&
                                               dp,&
-                                              int_4
+                                              int_4,&
+                                              int_8
    USE mathconstants,                   ONLY: pi,&
                                               rootpi,&
                                               z_zero
@@ -608,9 +609,9 @@ CONTAINS
 
       COMPLEX(KIND=dp)                                   :: t1, t2
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: theta, theta2, u, u2
-      INTEGER                                            :: handle, ig, ig_end, ig_start, iq, l, m, &
-                                                            nchunk, nl_type, nqs, nrem, nth, q1_i, &
-                                                            q2_i, tid
+      INTEGER                                            :: handle, iq, l, m, nl_type, nqs, nth, &
+                                                            q1_i, q2_i, tid
+      INTEGER(KIND=int_8)                                :: ig, ig_end, ig_start, nchunk, nrem
       LOGICAL                                            :: use_virial
       REAL(KIND=dp)                                      :: g, g2, g2_last, g_multiplier, gm, kval
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: dkernel_of_dk, kernel_of_k
@@ -656,15 +657,15 @@ CONTAINS
       nth = 1
 !$    tid = omp_get_thread_num()
 !$    nth = omp_get_num_threads()
-      nchunk = grid%ngpts_cut_local/nth
-      nrem = MOD(grid%ngpts_cut_local, nth)
-      IF (tid < nrem) THEN
-         nchunk = nchunk + 1
-         ig_start = tid*nchunk + 1
+      nchunk = INT(grid%ngpts_cut_local, KIND=int_8)/INT(nth, KIND=int_8)
+      nrem = MOD(INT(grid%ngpts_cut_local, KIND=int_8), INT(nth, KIND=int_8))
+      IF (INT(tid, KIND=int_8) < nrem) THEN
+         nchunk = nchunk + 1_int_8
+         ig_start = INT(tid, KIND=int_8)*nchunk + 1_int_8
       ELSE
-         ig_start = tid*nchunk + nrem + 1
+         ig_start = INT(tid, KIND=int_8)*nchunk + nrem + 1_int_8
       END IF
-      ig_end = ig_start + nchunk - 1
+      ig_end = ig_start + nchunk - 1_int_8
 
       ig = ig_start
       DO WHILE (ig <= ig_end)
@@ -675,12 +676,12 @@ CONTAINS
             CALL interpolate_kernel(g, kernel_of_k, dispersion_env)
             IF (use_virial) CALL interpolate_dkernel_dk(g, dkernel_of_dk, dispersion_env)
          END IF
-         IF (.NOT. use_virial .AND. ig >= grid%first_gne0 .AND. ig + 1 <= ig_end) THEN
-            IF (ABS(grid%gsq(ig + 1) - g2_last) <= 1.e-10) THEN
+         IF (.NOT. use_virial .AND. ig >= INT(grid%first_gne0, KIND=int_8) .AND. ig + 1_int_8 <= ig_end) THEN
+            IF (ABS(grid%gsq(ig + 1_int_8) - g2_last) <= 1.e-10) THEN
                ! ig and ig + 1 share the same shell kernel: one sweep over kernel_of_k for both
                DO iq = 1, nqs
                   theta(iq) = thetas_g(iq)%array(ig)
-                  theta2(iq) = thetas_g(iq)%array(ig + 1)
+                  theta2(iq) = thetas_g(iq)%array(ig + 1_int_8)
                END DO
                u(:) = z_zero
                u2(:) = z_zero
@@ -702,10 +703,10 @@ CONTAINS
                IF (.NOT. energy_only) THEN
                   DO q2_i = 1, nqs
                      thetas_g(q2_i)%array(ig) = u(q2_i)
-                     thetas_g(q2_i)%array(ig + 1) = u2(q2_i)
+                     thetas_g(q2_i)%array(ig + 1_int_8) = u2(q2_i)
                   END DO
                END IF
-               ig = ig + 2
+               ig = ig + 2_int_8
                CYCLE
             END IF
          END IF
@@ -742,7 +743,7 @@ CONTAINS
             END IF
 
          END DO
-         ig = ig + 1
+         ig = ig + 1_int_8
       END DO
 
       DEALLOCATE (theta, u, theta2, u2)

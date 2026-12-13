@@ -37,7 +37,8 @@ MODULE xc_libxc
                                   section_vals_type, &
                                   section_vals_val_get
    USE kinds, ONLY: default_string_length, &
-                    dp
+                    dp, &
+                    int_8
    USE xc_derivative_set_types, ONLY: xc_derivative_set_type, &
                                       xc_dset_get_derivative
    USE xc_derivative_types, ONLY: xc_derivative_get, &
@@ -1356,8 +1357,9 @@ CONTAINS
       TYPE(xc_f03_func_info_t), INTENT(IN)               :: xc_info
       LOGICAL, INTENT(IN)                                :: no_exc, has_laplace
 
-      INTEGER                                            :: ib, ie, ii, k, nb
+      INTEGER                                            :: ii, k, nb
       INTEGER(KIND=c_size_t)                             :: np_c
+      INTEGER(KIND=int_8)                                :: ib, ie
       INTEGER, DIMENSION(libxc_batch)                    :: idx_b
       REAL(KIND=dp), DIMENSION(1) :: exc, my_tau, sigma, v2lapl2, v2lapltau, v2rho2, v2rholapl, &
          v2rhosigma, v2rhotau, v2sigma2, v2sigmalapl, v2sigmatau, v2tau2, v3rho3, vlapl, vrho, &
@@ -1371,10 +1373,10 @@ CONTAINS
       CASE (XC_FAMILY_LDA, XC_FAMILY_HYB_LDA)
          IF (grad_deriv == 0) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   IF (rho(ii) > epsilon_rho) THEN
                      nb = nb + 1
                      idx_b(nb) = ii
@@ -1393,10 +1395,10 @@ CONTAINS
 !$OMP           END DO
          ELSE IF (grad_deriv == -1) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   IF (rho(ii) > epsilon_rho) THEN
                      nb = nb + 1
                      idx_b(nb) = ii
@@ -1415,10 +1417,10 @@ CONTAINS
 !$OMP           END DO
          ELSE IF (grad_deriv == 1) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   IF (rho(ii) > epsilon_rho) THEN
                      nb = nb + 1
                      idx_b(nb) = ii
@@ -1480,34 +1482,36 @@ CONTAINS
          END IF
       CASE (XC_FAMILY_GGA, XC_FAMILY_HYB_GGA)
          IF (grad_deriv == 0) THEN
+            IF (.NOT. no_exc) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
-               nb = 0
-               DO ii = ib, ie
-                  IF (rho(ii) > epsilon_rho) THEN
-                     nb = nb + 1
-                     idx_b(nb) = ii
-                     rho_b(nb) = rho(ii)
-                     sigma_b(nb) = norm_drho(ii)**2
+               DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+                  ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
+                  nb = 0
+                  DO ii = INT(ib), INT(ie)
+                     IF (rho(ii) > epsilon_rho) THEN
+                        nb = nb + 1
+                        idx_b(nb) = ii
+                        rho_b(nb) = rho(ii)
+                        sigma_b(nb) = norm_drho(ii)**2
+                     END IF
+                  END DO
+                  IF (nb > 0) THEN
+                     np_c = INT(nb, KIND=c_size_t)
+                     CALL xc_f03_gga_exc(xc_func, np_c, rho_b, sigma_b, exc_b)
+                     DO k = 1, nb
+                        ii = idx_b(k)
+                        e_0(ii) = e_0(ii) + sc*exc_b(k)*rho(ii)
+                     END DO
                   END IF
                END DO
-               IF (nb > 0) THEN
-                  np_c = INT(nb, KIND=c_size_t)
-                  CALL xc_f03_gga_exc(xc_func, np_c, rho_b, sigma_b, exc_b)
-                  DO k = 1, nb
-                     ii = idx_b(k)
-                     e_0(ii) = e_0(ii) + sc*exc_b(k)*rho(ii)
-                  END DO
-               END IF
-            END DO
 !$OMP           END DO
+            END IF
          ELSE IF (grad_deriv == -1) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   IF (rho(ii) > epsilon_rho) THEN
                      nb = nb + 1
                      idx_b(nb) = ii
@@ -1528,10 +1532,10 @@ CONTAINS
 !$OMP           END DO
          ELSE IF (grad_deriv == 1) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   IF (rho(ii) > epsilon_rho) THEN
                      nb = nb + 1
                      idx_b(nb) = ii
@@ -1871,8 +1875,9 @@ CONTAINS
       TYPE(xc_f03_func_info_t), INTENT(IN)               :: xc_info
       LOGICAL, INTENT(IN)                                :: no_exc, has_laplace
 
-      INTEGER                                            :: ib, ie, ii, k, nb
+      INTEGER                                            :: ii, k, nb
       INTEGER(KIND=c_size_t)                             :: np_c
+      INTEGER(KIND=int_8)                                :: ib, ie
       INTEGER, DIMENSION(libxc_batch)                    :: idx_b
       REAL(KIND=dp)                                      :: my_norm_drho, my_norm_drhoa, &
                                                             my_norm_drhob, my_rhoa, my_rhob, &
@@ -1895,10 +1900,10 @@ CONTAINS
       CASE (XC_FAMILY_LDA, XC_FAMILY_HYB_LDA)
          IF (grad_deriv == 0) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   my_rhoa = MAX(rhoa(ii), 0.0_dp)
                   my_rhob = MAX(rhob(ii), 0.0_dp)
                   IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
@@ -1920,10 +1925,10 @@ CONTAINS
 !$OMP           END DO
          ELSE IF (grad_deriv == -1) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   my_rhoa = MAX(rhoa(ii), 0.0_dp)
                   my_rhob = MAX(rhob(ii), 0.0_dp)
                   IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
@@ -1946,10 +1951,10 @@ CONTAINS
 !$OMP           END DO
          ELSE IF (grad_deriv == 1) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   my_rhoa = MAX(rhoa(ii), 0.0_dp)
                   my_rhob = MAX(rhob(ii), 0.0_dp)
                   IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
@@ -2045,42 +2050,44 @@ CONTAINS
          END IF
       CASE (XC_FAMILY_GGA, XC_FAMILY_HYB_GGA)
          IF (grad_deriv == 0) THEN
+            IF (.NOT. no_exc) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
-               nb = 0
-               DO ii = ib, ie
-                  my_rhoa = MAX(rhoa(ii), 0.0_dp)
-                  my_rhob = MAX(rhob(ii), 0.0_dp)
-                  IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
-                     nb = nb + 1
-                     idx_b(nb) = ii
-                     rhov_b(1, nb) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
-                     rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
-                     ndrhoa_b(nb) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
-                     ndrhob_b(nb) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
-                     ndrho_b(nb) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
-                     sigmav_b(1, nb) = ndrhoa_b(nb)**2
-                     sigmav_b(3, nb) = ndrhob_b(nb)**2
-                     sigmav_b(2, nb) = 0.5_dp*(ndrho_b(nb)**2 - sigmav_b(1, nb) - sigmav_b(3, nb))
+               DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+                  ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
+                  nb = 0
+                  DO ii = INT(ib), INT(ie)
+                     my_rhoa = MAX(rhoa(ii), 0.0_dp)
+                     my_rhob = MAX(rhob(ii), 0.0_dp)
+                     IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
+                        nb = nb + 1
+                        idx_b(nb) = ii
+                        rhov_b(1, nb) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
+                        rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
+                        ndrhoa_b(nb) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
+                        ndrhob_b(nb) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
+                        ndrho_b(nb) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
+                        sigmav_b(1, nb) = ndrhoa_b(nb)**2
+                        sigmav_b(3, nb) = ndrhob_b(nb)**2
+                        sigmav_b(2, nb) = 0.5_dp*(ndrho_b(nb)**2 - sigmav_b(1, nb) - sigmav_b(3, nb))
+                     END IF
+                  END DO
+                  IF (nb > 0) THEN
+                     np_c = INT(nb, KIND=c_size_t)
+                     CALL xc_f03_gga_exc(xc_func, np_c, rhov_b, sigmav_b, exc_b)
+                     DO k = 1, nb
+                        ii = idx_b(k)
+                        e_0(ii) = e_0(ii) + sc*exc_b(k)*(rhov_b(1, k) + rhov_b(2, k))
+                     END DO
                   END IF
                END DO
-               IF (nb > 0) THEN
-                  np_c = INT(nb, KIND=c_size_t)
-                  CALL xc_f03_gga_exc(xc_func, np_c, rhov_b, sigmav_b, exc_b)
-                  DO k = 1, nb
-                     ii = idx_b(k)
-                     e_0(ii) = e_0(ii) + sc*exc_b(k)*(rhov_b(1, k) + rhov_b(2, k))
-                  END DO
-               END IF
-            END DO
 !$OMP           END DO
+            END IF
          ELSE IF (grad_deriv == -1) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   my_rhoa = MAX(rhoa(ii), 0.0_dp)
                   my_rhob = MAX(rhob(ii), 0.0_dp)
                   IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
@@ -2114,10 +2121,10 @@ CONTAINS
 !$OMP           END DO
          ELSE IF (grad_deriv == 1) THEN
 !$OMP           DO
-            DO ib = 1, npoints, libxc_batch
-               ie = MIN(ib + libxc_batch - 1, npoints)
+            DO ib = 1_int_8, INT(npoints, KIND=int_8), INT(libxc_batch, KIND=int_8)
+               ie = MIN(ib + INT(libxc_batch - 1, KIND=int_8), INT(npoints, KIND=int_8))
                nb = 0
-               DO ii = ib, ie
+               DO ii = INT(ib), INT(ie)
                   my_rhoa = MAX(rhoa(ii), 0.0_dp)
                   my_rhob = MAX(rhob(ii), 0.0_dp)
                   IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
