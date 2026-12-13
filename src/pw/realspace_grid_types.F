@@ -131,6 +131,12 @@ MODULE realspace_grid_types
 
       INTEGER, DIMENSION(:), ALLOCATABLE :: virtual2real, real2virtual
 
+      ! rs -> pw redistribution plan, built on the first distributed transfer; pw -> rs uses
+      ! its transpose. It depends on real2virtual, so rs_grid_reorder_ranks drops it.
+      LOGICAL :: rs2pw_plan_ready = .FALSE.
+      INTEGER, DIMENSION(:, :), ALLOCATABLE :: rs2pw_send_tasks, rs2pw_recv_tasks
+      INTEGER, DIMENSION(:), ALLOCATABLE :: rs2pw_send_sizes, rs2pw_recv_sizes
+
    END TYPE realspace_grid_desc_type
 
    TYPE realspace_grid_type
@@ -567,6 +573,8 @@ CONTAINS
          desc%virtual_group_coor(:) = desc%rank2coord(:, desc%my_virtual_pos)
       END IF
 
+      CALL rs_pw_plan_drop(desc)
+
    END SUBROUTINE rs_grid_reorder_ranks
 
 ! **************************************************************************************************
@@ -927,6 +935,122 @@ CONTAINS
    END SUBROUTINE transfer_pw2rs_replicated
 
 ! **************************************************************************************************
+!> \brief Builds the cached rs -> pw redistribution plan of a distributed descriptor, if missing.
+!>        Rank i of the rs group is assumed to be rank i of the pw group.
+!> \param desc ...
+!> \param pw_grid the pw grid of desc
+! **************************************************************************************************
+   SUBROUTINE rs_pw_plan_ensure(desc, pw_grid)
+      TYPE(realspace_grid_desc_type), INTENT(INOUT)      :: desc
+      TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+
+      INTEGER                                            :: i, idir, j, my_rs_rank, np
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: bounds
+      INTEGER, DIMENSION(2)                              :: pos
+      INTEGER, DIMENSION(3)                              :: coords, lb_send, ub_send
+
+      IF (desc%rs2pw_plan_ready) RETURN
+
+      np = pw_grid%para%group%num_pe
+      CPASSERT(desc%group_size == np)
+
+      ALLOCATE (bounds(0:np - 1, 1:4))
+      DO i = 0, np - 1
+         bounds(i, 1:2) = pw_grid%para%bo(1:2, 1, i, 1)
+         bounds(i, 3:4) = pw_grid%para%bo(1:2, 2, i, 1)
+         bounds(i, 1:2) = bounds(i, 1:2) - pw_grid%npts(1)/2 - 1
+         bounds(i, 3:4) = bounds(i, 3:4) - pw_grid%npts(2)/2 - 1
+      END DO
+
+      CALL rs_pw_plan_drop(desc)
+      ALLOCATE (desc%rs2pw_send_tasks(0:np - 1, 1:6), desc%rs2pw_recv_tasks(0:np - 1, 1:6))
+      ALLOCATE (desc%rs2pw_send_sizes(0:np - 1), desc%rs2pw_recv_sizes(0:np - 1))
+      ! empty boxes: x, y and z ranges 1:0
+      DO idir = 1, 3
+         desc%rs2pw_send_tasks(:, 2*idir - 1) = 1
+         desc%rs2pw_send_tasks(:, 2*idir) = 0
+      END DO
+      desc%rs2pw_recv_tasks(:, :) = desc%rs2pw_send_tasks(:, :)
+      desc%rs2pw_send_sizes = 0
+      desc%rs2pw_recv_sizes = 0
+
+      my_rs_rank = desc%my_pos
+
+      ! receive from every rs rank i the part of its rs block inside my pw block
+      DO i = 0, desc%group_size - 1
+         coords(:) = desc%rank2coord(:, desc%real2virtual(i))
+         DO idir = 1, 3
+            pos(:) = get_limit(desc%npts(idir), desc%group_dim(idir), coords(idir))
+            pos(:) = pos(:) - desc%npts(idir)/2 - 1
+            lb_send(idir) = pos(1)
+            ub_send(idir) = pos(2)
+         END DO
+
+         IF (lb_send(1) > bounds(my_rs_rank, 2)) CYCLE
+         IF (ub_send(1) < bounds(my_rs_rank, 1)) CYCLE
+         IF (lb_send(2) > bounds(my_rs_rank, 4)) CYCLE
+         IF (ub_send(2) < bounds(my_rs_rank, 3)) CYCLE
+
+         desc%rs2pw_recv_tasks(i, 1) = MAX(lb_send(1), bounds(my_rs_rank, 1))
+         desc%rs2pw_recv_tasks(i, 2) = MIN(ub_send(1), bounds(my_rs_rank, 2))
+         desc%rs2pw_recv_tasks(i, 3) = MAX(lb_send(2), bounds(my_rs_rank, 3))
+         desc%rs2pw_recv_tasks(i, 4) = MIN(ub_send(2), bounds(my_rs_rank, 4))
+         desc%rs2pw_recv_tasks(i, 5) = lb_send(3)
+         desc%rs2pw_recv_tasks(i, 6) = ub_send(3)
+         desc%rs2pw_recv_sizes(i) = (desc%rs2pw_recv_tasks(i, 2) - desc%rs2pw_recv_tasks(i, 1) + 1)* &
+                                    (desc%rs2pw_recv_tasks(i, 4) - desc%rs2pw_recv_tasks(i, 3) + 1)* &
+                                    (desc%rs2pw_recv_tasks(i, 6) - desc%rs2pw_recv_tasks(i, 5) + 1)
+      END DO
+
+      ! send to every pw rank j the part of my rs block inside its pw block
+      coords(:) = desc%rank2coord(:, desc%real2virtual(my_rs_rank))
+      DO idir = 1, 3
+         pos(:) = get_limit(desc%npts(idir), desc%group_dim(idir), coords(idir))
+         pos(:) = pos(:) - desc%npts(idir)/2 - 1
+         lb_send(idir) = pos(1)
+         ub_send(idir) = pos(2)
+      END DO
+
+      DO j = 0, np - 1
+         IF (lb_send(1) > bounds(j, 2)) CYCLE
+         IF (ub_send(1) < bounds(j, 1)) CYCLE
+         IF (lb_send(2) > bounds(j, 4)) CYCLE
+         IF (ub_send(2) < bounds(j, 3)) CYCLE
+
+         desc%rs2pw_send_tasks(j, 1) = MAX(lb_send(1), bounds(j, 1))
+         desc%rs2pw_send_tasks(j, 2) = MIN(ub_send(1), bounds(j, 2))
+         desc%rs2pw_send_tasks(j, 3) = MAX(lb_send(2), bounds(j, 3))
+         desc%rs2pw_send_tasks(j, 4) = MIN(ub_send(2), bounds(j, 4))
+         desc%rs2pw_send_tasks(j, 5) = lb_send(3)
+         desc%rs2pw_send_tasks(j, 6) = ub_send(3)
+         desc%rs2pw_send_sizes(j) = (desc%rs2pw_send_tasks(j, 2) - desc%rs2pw_send_tasks(j, 1) + 1)* &
+                                    (desc%rs2pw_send_tasks(j, 4) - desc%rs2pw_send_tasks(j, 3) + 1)* &
+                                    (desc%rs2pw_send_tasks(j, 6) - desc%rs2pw_send_tasks(j, 5) + 1)
+      END DO
+
+      CPASSERT(SUM(desc%rs2pw_send_sizes) == PRODUCT(ub_send - lb_send + 1))
+
+      DEALLOCATE (bounds)
+      desc%rs2pw_plan_ready = .TRUE.
+
+   END SUBROUTINE rs_pw_plan_ensure
+
+! **************************************************************************************************
+!> \brief Drops the cached rs -> pw redistribution plan.
+!> \param desc ...
+! **************************************************************************************************
+   PURE SUBROUTINE rs_pw_plan_drop(desc)
+      TYPE(realspace_grid_desc_type), INTENT(INOUT)      :: desc
+
+      IF (ALLOCATED(desc%rs2pw_send_tasks)) DEALLOCATE (desc%rs2pw_send_tasks)
+      IF (ALLOCATED(desc%rs2pw_recv_tasks)) DEALLOCATE (desc%rs2pw_recv_tasks)
+      IF (ALLOCATED(desc%rs2pw_send_sizes)) DEALLOCATE (desc%rs2pw_send_sizes)
+      IF (ALLOCATED(desc%rs2pw_recv_sizes)) DEALLOCATE (desc%rs2pw_recv_sizes)
+      desc%rs2pw_plan_ready = .FALSE.
+
+   END SUBROUTINE rs_pw_plan_drop
+
+! **************************************************************************************************
 !> \brief does the rs2pw transfer in the case where the rs grid is
 !>       distributed (3D domain decomposition)
 !> \param rs ...
@@ -953,14 +1077,15 @@ CONTAINS
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pw
 
       CHARACTER(LEN=200)                                 :: error_string
-      INTEGER :: completed, dest_down, dest_up, i, idir, j, k, lb, my_id, my_pw_rank, my_rs_rank, &
-         n_shifts, nn, num_threads, position, source_down, source_up, ub, x, y, z
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_disps, recv_sizes, &
-                                                            send_disps, send_sizes, ushifts
-      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: bounds, recv_tasks, send_tasks
-      INTEGER, DIMENSION(2)                              :: neighbours, pos
-      INTEGER, DIMENSION(3) :: coords, lb_recv, lb_recv_down, lb_recv_up, lb_send, lb_send_down, &
-         lb_send_up, ub_recv, ub_recv_down, ub_recv_up, ub_send, ub_send_down, ub_send_up
+      INTEGER :: completed, dest_down, dest_up, i, idir, k, lb, my_id, my_pw_rank, my_rs_rank, &
+         n_shifts, nn, num_threads, nx, ny, position, source_down, source_up, ub, x1, x2, y, z
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_sizes, send_sizes, ushifts
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: recv_tasks, send_tasks
+      INTEGER, DIMENSION(2)                              :: neighbours
+      INTEGER, DIMENSION(3)                              :: lb_recv_down, lb_recv_up, lb_send_down, &
+                                                            lb_send_up, ub_recv_down, ub_recv_up, &
+                                                            ub_send_down, ub_send_up
+      LOGICAL                                            :: self_direct
       LOGICAL, DIMENSION(3)                              :: halo_swapped
       REAL(KIND=dp)                                      :: pw_sum, rs_sum
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: recv_buf_3d_down, recv_buf_3d_up, &
@@ -1202,122 +1327,30 @@ CONTAINS
       END DO
 
       ! This is the real redistribution
-      ALLOCATE (bounds(0:pw%pw_grid%para%group%num_pe - 1, 1:4))
-
-      ! work out the pw grid points each proc holds
-      DO i = 0, pw%pw_grid%para%group%num_pe - 1
-         bounds(i, 1:2) = pw%pw_grid%para%bo(1:2, 1, i, 1)
-         bounds(i, 3:4) = pw%pw_grid%para%bo(1:2, 2, i, 1)
-         bounds(i, 1:2) = bounds(i, 1:2) - pw%pw_grid%npts(1)/2 - 1
-         bounds(i, 3:4) = bounds(i, 3:4) - pw%pw_grid%npts(2)/2 - 1
-      END DO
-
-      ALLOCATE (send_tasks(0:pw%pw_grid%para%group%num_pe - 1, 1:6))
-      ALLOCATE (send_sizes(0:pw%pw_grid%para%group%num_pe - 1))
-      ALLOCATE (send_disps(0:pw%pw_grid%para%group%num_pe - 1))
-      ALLOCATE (recv_tasks(0:pw%pw_grid%para%group%num_pe - 1, 1:6))
-      ALLOCATE (recv_sizes(0:pw%pw_grid%para%group%num_pe - 1))
-      ALLOCATE (recv_disps(0:pw%pw_grid%para%group%num_pe - 1))
-      send_tasks(:, 1) = 1
-      send_tasks(:, 2) = 0
-      send_tasks(:, 3) = 1
-      send_tasks(:, 4) = 0
-      send_tasks(:, 5) = 1
-      send_tasks(:, 6) = 0
-      send_sizes = 0
-      recv_sizes = 0
+      CALL rs_pw_plan_ensure(rs%desc, pw%pw_grid)
+      send_tasks = rs%desc%rs2pw_send_tasks
+      send_sizes = rs%desc%rs2pw_send_sizes
+      recv_tasks = rs%desc%rs2pw_recv_tasks
+      recv_sizes = rs%desc%rs2pw_recv_sizes
 
       my_rs_rank = rs%desc%my_pos
       my_pw_rank = pw%pw_grid%para%group%mepos
 
-      ! find the processors that should hold our data
-      ! should be part of the rs grid type
-      ! this is a loop over real ranks (i.e. the in-order cartesian ranks)
-      ! do the recv and send tasks in two separate loops which will
-      ! load balance better for OpenMP with large numbers of MPI tasks
-
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(coords,idir,pos,lb_send,ub_send), &
-!$OMP             SHARED(rs,bounds,my_rs_rank,recv_tasks,recv_sizes)
-      DO i = 0, rs%desc%group_size - 1
-
-         coords(:) = rs%desc%rank2coord(:, rs%desc%real2virtual(i))
-         !calculate the rs grid points on each processor
-         !coords is the part of the grid that rank i actually holds
-         DO idir = 1, 3
-            pos(:) = get_limit(rs%desc%npts(idir), rs%desc%group_dim(idir), coords(idir))
-            pos(:) = pos(:) - rs%desc%npts(idir)/2 - 1
-            lb_send(idir) = pos(1)
-            ub_send(idir) = pos(2)
-         END DO
-
-         IF (lb_send(1) > bounds(my_rs_rank, 2)) CYCLE
-         IF (ub_send(1) < bounds(my_rs_rank, 1)) CYCLE
-         IF (lb_send(2) > bounds(my_rs_rank, 4)) CYCLE
-         IF (ub_send(2) < bounds(my_rs_rank, 3)) CYCLE
-
-         recv_tasks(i, 1) = MAX(lb_send(1), bounds(my_rs_rank, 1))
-         recv_tasks(i, 2) = MIN(ub_send(1), bounds(my_rs_rank, 2))
-         recv_tasks(i, 3) = MAX(lb_send(2), bounds(my_rs_rank, 3))
-         recv_tasks(i, 4) = MIN(ub_send(2), bounds(my_rs_rank, 4))
-         recv_tasks(i, 5) = lb_send(3)
-         recv_tasks(i, 6) = ub_send(3)
-         recv_sizes(i) = (recv_tasks(i, 2) - recv_tasks(i, 1) + 1)* &
-                         (recv_tasks(i, 4) - recv_tasks(i, 3) + 1)*(recv_tasks(i, 6) - recv_tasks(i, 5) + 1)
-
-      END DO
-!$OMP END PARALLEL DO
-
-      coords(:) = rs%desc%rank2coord(:, rs%desc%real2virtual(my_rs_rank))
-      DO idir = 1, 3
-         pos(:) = get_limit(rs%desc%npts(idir), rs%desc%group_dim(idir), coords(idir))
-         pos(:) = pos(:) - rs%desc%npts(idir)/2 - 1
-         lb_send(idir) = pos(1)
-         ub_send(idir) = pos(2)
-      END DO
-
-      lb_recv(:) = lb_send(:)
-      ub_recv(:) = ub_send(:)
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             SHARED(pw,lb_send,ub_send,bounds,send_tasks,send_sizes)
-      DO j = 0, pw%pw_grid%para%group%num_pe - 1
-
-         IF (lb_send(1) > bounds(j, 2)) CYCLE
-         IF (ub_send(1) < bounds(j, 1)) CYCLE
-         IF (lb_send(2) > bounds(j, 4)) CYCLE
-         IF (ub_send(2) < bounds(j, 3)) CYCLE
-
-         send_tasks(j, 1) = MAX(lb_send(1), bounds(j, 1))
-         send_tasks(j, 2) = MIN(ub_send(1), bounds(j, 2))
-         send_tasks(j, 3) = MAX(lb_send(2), bounds(j, 3))
-         send_tasks(j, 4) = MIN(ub_send(2), bounds(j, 4))
-         send_tasks(j, 5) = lb_send(3)
-         send_tasks(j, 6) = ub_send(3)
-         send_sizes(j) = (send_tasks(j, 2) - send_tasks(j, 1) + 1)* &
-                         (send_tasks(j, 4) - send_tasks(j, 3) + 1)*(send_tasks(j, 6) - send_tasks(j, 5) + 1)
-
-      END DO
-!$OMP END PARALLEL DO
-
-      send_disps(0) = 0
-      recv_disps(0) = 0
-      DO i = 1, pw%pw_grid%para%group%num_pe - 1
-         send_disps(i) = send_disps(i - 1) + send_sizes(i - 1)
-         recv_disps(i) = recv_disps(i - 1) + recv_sizes(i - 1)
-      END DO
-
-      CPASSERT(SUM(send_sizes) == PRODUCT(ub_recv - lb_recv + 1))
+      ! The block this rank keeps for itself is copied directly instead of messaged.
+      self_direct = my_rs_rank == my_pw_rank
+      IF (self_direct) self_direct = send_sizes(my_rs_rank) /= 0 .AND. &
+                                     ALL(send_tasks(my_rs_rank, :) == recv_tasks(my_rs_rank, :))
 
       ALLOCATE (send_bufs(0:rs%desc%group_size - 1))
       ALLOCATE (recv_bufs(0:rs%desc%group_size - 1))
 
       DO i = 0, rs%desc%group_size - 1
-         IF (send_sizes(i) /= 0) THEN
+         IF (send_sizes(i) /= 0 .AND. .NOT. (self_direct .AND. i == my_rs_rank)) THEN
             ALLOCATE (send_bufs(i)%array(send_sizes(i)))
          ELSE
             NULLIFY (send_bufs(i)%array)
          END IF
-         IF (recv_sizes(i) /= 0) THEN
+         IF (recv_sizes(i) /= 0 .AND. .NOT. (self_direct .AND. i == my_rs_rank)) THEN
             ALLOCATE (recv_bufs(i)%array(recv_sizes(i)))
          ELSE
             NULLIFY (recv_bufs(i)%array)
@@ -1328,23 +1361,25 @@ CONTAINS
       recv_reqs = mp_request_null
 
       DO i = 0, rs%desc%group_size - 1
-         IF (recv_sizes(i) /= 0) THEN
+         IF (ASSOCIATED(recv_bufs(i)%array)) THEN
             CALL rs%desc%group%irecv(recv_bufs(i)%array, i, recv_reqs(i))
          END IF
       END DO
 
-      ! do packing
+      ! do packing, one contiguous x row at a time
 !$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(k,z,y,x), &
-!$OMP             SHARED(rs,send_tasks,send_bufs,send_disps)
+!$OMP             PRIVATE(k,z,y,x1,x2,nx,ny), &
+!$OMP             SHARED(rs,send_tasks,send_sizes,send_bufs,self_direct,my_rs_rank)
       DO i = 0, rs%desc%group_size - 1
-         k = 0
+         IF (send_sizes(i) == 0 .OR. (self_direct .AND. i == my_rs_rank)) CYCLE
+         x1 = send_tasks(i, 1)
+         x2 = send_tasks(i, 2)
+         nx = x2 - x1 + 1
+         ny = send_tasks(i, 4) - send_tasks(i, 3) + 1
          DO z = send_tasks(i, 5), send_tasks(i, 6)
             DO y = send_tasks(i, 3), send_tasks(i, 4)
-               DO x = send_tasks(i, 1), send_tasks(i, 2)
-                  k = k + 1
-                  send_bufs(i)%array(k) = rs%r(x, y, z)
-               END DO
+               k = ((z - send_tasks(i, 5))*ny + (y - send_tasks(i, 3)))*nx
+               send_bufs(i)%array(k + 1:k + nx) = rs%r(x1:x2, y, z)
             END DO
          END DO
       END DO
@@ -1354,24 +1389,34 @@ CONTAINS
       send_reqs = mp_request_null
 
       DO i = 0, rs%desc%group_size - 1
-         IF (send_sizes(i) /= 0) THEN
+         IF (ASSOCIATED(send_bufs(i)%array)) THEN
             CALL rs%desc%group%isend(send_bufs(i)%array, i, send_reqs(i))
          END IF
       END DO
 
+      IF (self_direct) THEN
+         pw%array(send_tasks(my_rs_rank, 1):send_tasks(my_rs_rank, 2), &
+                  send_tasks(my_rs_rank, 3):send_tasks(my_rs_rank, 4), &
+                  send_tasks(my_rs_rank, 5):send_tasks(my_rs_rank, 6)) = &
+            rs%r(send_tasks(my_rs_rank, 1):send_tasks(my_rs_rank, 2), &
+                 send_tasks(my_rs_rank, 3):send_tasks(my_rs_rank, 4), &
+                 send_tasks(my_rs_rank, 5):send_tasks(my_rs_rank, 6))
+      END IF
+
       ! do unpacking
       ! no OMP here so we can unpack each message as it arrives
       DO i = 0, rs%desc%group_size - 1
-         IF (recv_sizes(i) == 0) CYCLE
+         IF (.NOT. ASSOCIATED(recv_bufs(i)%array)) CYCLE
 
          CALL mp_waitany(recv_reqs, completed)
-         k = 0
+         x1 = recv_tasks(completed - 1, 1)
+         x2 = recv_tasks(completed - 1, 2)
+         nx = x2 - x1 + 1
+         ny = recv_tasks(completed - 1, 4) - recv_tasks(completed - 1, 3) + 1
          DO z = recv_tasks(completed - 1, 5), recv_tasks(completed - 1, 6)
             DO y = recv_tasks(completed - 1, 3), recv_tasks(completed - 1, 4)
-               DO x = recv_tasks(completed - 1, 1), recv_tasks(completed - 1, 2)
-                  k = k + 1
-                  pw%array(x, y, z) = recv_bufs(completed - 1)%array(k)
-               END DO
+               k = ((z - recv_tasks(completed - 1, 5))*ny + (y - recv_tasks(completed - 1, 3)))*nx
+               pw%array(x1:x2, y, z) = recv_bufs(completed - 1)%array(k + 1:k + nx)
             END DO
          END DO
       END DO
@@ -1394,10 +1439,8 @@ CONTAINS
       DEALLOCATE (recv_bufs)
       DEALLOCATE (send_tasks)
       DEALLOCATE (send_sizes)
-      DEALLOCATE (send_disps)
       DEALLOCATE (recv_tasks)
       DEALLOCATE (recv_sizes)
-      DEALLOCATE (recv_disps)
 
       IF (debug_this_module) THEN
          ! safety check, to be removed once we're absolute sure the routine is correct
@@ -1439,14 +1482,15 @@ CONTAINS
       TYPE(realspace_grid_type), INTENT(IN)              :: rs
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pw
 
-      INTEGER :: completed, dest_down, dest_up, i, idir, j, k, lb, my_id, my_pw_rank, my_rs_rank, &
-         n_shifts, nn, num_threads, position, source_down, source_up, ub, x, y, z
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_disps, recv_sizes, &
-                                                            send_disps, send_sizes, ushifts
-      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: bounds, recv_tasks, send_tasks
-      INTEGER, DIMENSION(2)                              :: neighbours, pos
-      INTEGER, DIMENSION(3) :: coords, lb_recv, lb_recv_down, lb_recv_up, lb_send, lb_send_down, &
-         lb_send_up, ub_recv, ub_recv_down, ub_recv_up, ub_send, ub_send_down, ub_send_up
+      INTEGER :: completed, dest_down, dest_up, i, idir, k, lb, my_id, my_pw_rank, my_rs_rank, &
+         n_shifts, nn, num_threads, nx, ny, position, source_down, source_up, ub, x1, x2, y, z
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_sizes, send_sizes, ushifts
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: recv_tasks, send_tasks
+      INTEGER, DIMENSION(2)                              :: neighbours
+      INTEGER, DIMENSION(3)                              :: lb_recv_down, lb_recv_up, lb_send_down, &
+                                                            lb_send_up, ub_recv_down, ub_recv_up, &
+                                                            ub_send_down, ub_send_up
+      LOGICAL                                            :: self_direct
       LOGICAL, DIMENSION(3)                              :: halo_swapped
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: recv_buf_3d_down, recv_buf_3d_up, &
                                                             send_buf_3d_down, send_buf_3d_up
@@ -1460,135 +1504,31 @@ CONTAINS
       CALL rs_grid_zero(rs)
 
       ! This is the real redistribution
-
-      ALLOCATE (bounds(0:pw%pw_grid%para%group%num_pe - 1, 1:4))
-
-      DO i = 0, pw%pw_grid%para%group%num_pe - 1
-         bounds(i, 1:2) = pw%pw_grid%para%bo(1:2, 1, i, 1)
-         bounds(i, 3:4) = pw%pw_grid%para%bo(1:2, 2, i, 1)
-         bounds(i, 1:2) = bounds(i, 1:2) - pw%pw_grid%npts(1)/2 - 1
-         bounds(i, 3:4) = bounds(i, 3:4) - pw%pw_grid%npts(2)/2 - 1
-      END DO
-
-      ALLOCATE (send_tasks(0:pw%pw_grid%para%group%num_pe - 1, 1:6))
-      ALLOCATE (send_sizes(0:pw%pw_grid%para%group%num_pe - 1))
-      ALLOCATE (send_disps(0:pw%pw_grid%para%group%num_pe - 1))
-      ALLOCATE (recv_tasks(0:pw%pw_grid%para%group%num_pe - 1, 1:6))
-      ALLOCATE (recv_sizes(0:pw%pw_grid%para%group%num_pe - 1))
-      ALLOCATE (recv_disps(0:pw%pw_grid%para%group%num_pe - 1))
-
-      send_tasks = 0
-      send_tasks(:, 1) = 1
-      send_tasks(:, 2) = 0
-      send_tasks(:, 3) = 1
-      send_tasks(:, 4) = 0
-      send_tasks(:, 5) = 1
-      send_tasks(:, 6) = 0
-      send_sizes = 0
-
-      recv_tasks = 0
-      recv_tasks(:, 1) = 1
-      recv_tasks(:, 2) = 0
-      send_tasks(:, 3) = 1
-      send_tasks(:, 4) = 0
-      send_tasks(:, 5) = 1
-      send_tasks(:, 6) = 0
-      recv_sizes = 0
+      CALL rs_pw_plan_ensure(rs%desc, pw%pw_grid)
+      ! pw -> rs is the transpose of the cached rs -> pw plan
+      send_tasks = rs%desc%rs2pw_recv_tasks
+      send_sizes = rs%desc%rs2pw_recv_sizes
+      recv_tasks = rs%desc%rs2pw_send_tasks
+      recv_sizes = rs%desc%rs2pw_send_sizes
 
       my_rs_rank = rs%desc%my_pos
       my_pw_rank = pw%pw_grid%para%group%mepos
 
-      ! find the processors that should hold our data
-      ! should be part of the rs grid type
-      ! this is a loop over real ranks (i.e. the in-order cartesian ranks)
-      ! do the recv and send tasks in two separate loops which will
-      ! load balance better for OpenMP with large numbers of MPI tasks
-
-      ! this is the reverse of rs2pw: what were the sends are now the recvs
-
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(coords,idir,pos,lb_send,ub_send), &
-!$OMP             SHARED(rs,bounds,my_rs_rank,send_tasks,send_sizes,pw)
-      DO i = 0, pw%pw_grid%para%group%num_pe - 1
-
-         coords(:) = rs%desc%rank2coord(:, rs%desc%real2virtual(i))
-         !calculate the real rs grid points on each processor
-         !coords is the part of the grid that rank i actually holds
-         DO idir = 1, 3
-            pos(:) = get_limit(rs%desc%npts(idir), rs%desc%group_dim(idir), coords(idir))
-            pos(:) = pos(:) - rs%desc%npts(idir)/2 - 1
-            lb_send(idir) = pos(1)
-            ub_send(idir) = pos(2)
-         END DO
-
-         IF (ub_send(1) < bounds(my_rs_rank, 1)) CYCLE
-         IF (lb_send(1) > bounds(my_rs_rank, 2)) CYCLE
-         IF (ub_send(2) < bounds(my_rs_rank, 3)) CYCLE
-         IF (lb_send(2) > bounds(my_rs_rank, 4)) CYCLE
-
-         send_tasks(i, 1) = MAX(lb_send(1), bounds(my_rs_rank, 1))
-         send_tasks(i, 2) = MIN(ub_send(1), bounds(my_rs_rank, 2))
-         send_tasks(i, 3) = MAX(lb_send(2), bounds(my_rs_rank, 3))
-         send_tasks(i, 4) = MIN(ub_send(2), bounds(my_rs_rank, 4))
-         send_tasks(i, 5) = lb_send(3)
-         send_tasks(i, 6) = ub_send(3)
-         send_sizes(i) = (send_tasks(i, 2) - send_tasks(i, 1) + 1)* &
-                         (send_tasks(i, 4) - send_tasks(i, 3) + 1)*(send_tasks(i, 6) - send_tasks(i, 5) + 1)
-
-      END DO
-!$OMP END PARALLEL DO
-
-      coords(:) = rs%desc%rank2coord(:, rs%desc%real2virtual(my_rs_rank))
-      DO idir = 1, 3
-         pos(:) = get_limit(rs%desc%npts(idir), rs%desc%group_dim(idir), coords(idir))
-         pos(:) = pos(:) - rs%desc%npts(idir)/2 - 1
-         lb_send(idir) = pos(1)
-         ub_send(idir) = pos(2)
-      END DO
-
-      lb_recv(:) = lb_send(:)
-      ub_recv(:) = ub_send(:)
-
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             SHARED(pw,lb_send,ub_send,bounds,recv_tasks,recv_sizes)
-      DO j = 0, pw%pw_grid%para%group%num_pe - 1
-
-         IF (ub_send(1) < bounds(j, 1)) CYCLE
-         IF (lb_send(1) > bounds(j, 2)) CYCLE
-         IF (ub_send(2) < bounds(j, 3)) CYCLE
-         IF (lb_send(2) > bounds(j, 4)) CYCLE
-
-         recv_tasks(j, 1) = MAX(lb_send(1), bounds(j, 1))
-         recv_tasks(j, 2) = MIN(ub_send(1), bounds(j, 2))
-         recv_tasks(j, 3) = MAX(lb_send(2), bounds(j, 3))
-         recv_tasks(j, 4) = MIN(ub_send(2), bounds(j, 4))
-         recv_tasks(j, 5) = lb_send(3)
-         recv_tasks(j, 6) = ub_send(3)
-         recv_sizes(j) = (recv_tasks(j, 2) - recv_tasks(j, 1) + 1)* &
-                         (recv_tasks(j, 4) - recv_tasks(j, 3) + 1)*(recv_tasks(j, 6) - recv_tasks(j, 5) + 1)
-
-      END DO
-!$OMP END PARALLEL DO
-
-      send_disps(0) = 0
-      recv_disps(0) = 0
-      DO i = 1, pw%pw_grid%para%group%num_pe - 1
-         send_disps(i) = send_disps(i - 1) + send_sizes(i - 1)
-         recv_disps(i) = recv_disps(i - 1) + recv_sizes(i - 1)
-      END DO
-
-      CPASSERT(SUM(recv_sizes) == PRODUCT(ub_recv - lb_recv + 1))
+      ! The block this rank keeps for itself is copied directly instead of messaged.
+      self_direct = my_rs_rank == my_pw_rank
+      IF (self_direct) self_direct = send_sizes(my_rs_rank) /= 0 .AND. &
+                                     ALL(send_tasks(my_rs_rank, :) == recv_tasks(my_rs_rank, :))
 
       ALLOCATE (send_bufs(0:rs%desc%group_size - 1))
       ALLOCATE (recv_bufs(0:rs%desc%group_size - 1))
 
       DO i = 0, rs%desc%group_size - 1
-         IF (send_sizes(i) /= 0) THEN
+         IF (send_sizes(i) /= 0 .AND. .NOT. (self_direct .AND. i == my_rs_rank)) THEN
             ALLOCATE (send_bufs(i)%array(send_sizes(i)))
          ELSE
             NULLIFY (send_bufs(i)%array)
          END IF
-         IF (recv_sizes(i) /= 0) THEN
+         IF (recv_sizes(i) /= 0 .AND. .NOT. (self_direct .AND. i == my_rs_rank)) THEN
             ALLOCATE (recv_bufs(i)%array(recv_sizes(i)))
          ELSE
             NULLIFY (recv_bufs(i)%array)
@@ -1599,23 +1539,25 @@ CONTAINS
       recv_reqs = mp_request_null
 
       DO i = 0, rs%desc%group_size - 1
-         IF (recv_sizes(i) /= 0) THEN
+         IF (ASSOCIATED(recv_bufs(i)%array)) THEN
             CALL rs%desc%group%irecv(recv_bufs(i)%array, i, recv_reqs(i))
          END IF
       END DO
 
-      ! do packing
+      ! do packing, one contiguous x row at a time
 !$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(k,z,y,x), &
-!$OMP             SHARED(pw,rs,send_tasks,send_bufs,send_disps)
+!$OMP             PRIVATE(k,z,y,x1,x2,nx,ny), &
+!$OMP             SHARED(pw,send_tasks,send_sizes,send_bufs,self_direct,my_rs_rank)
       DO i = 0, rs%desc%group_size - 1
-         k = 0
+         IF (send_sizes(i) == 0 .OR. (self_direct .AND. i == my_rs_rank)) CYCLE
+         x1 = send_tasks(i, 1)
+         x2 = send_tasks(i, 2)
+         nx = x2 - x1 + 1
+         ny = send_tasks(i, 4) - send_tasks(i, 3) + 1
          DO z = send_tasks(i, 5), send_tasks(i, 6)
             DO y = send_tasks(i, 3), send_tasks(i, 4)
-               DO x = send_tasks(i, 1), send_tasks(i, 2)
-                  k = k + 1
-                  send_bufs(i)%array(k) = pw%array(x, y, z)
-               END DO
+               k = ((z - send_tasks(i, 5))*ny + (y - send_tasks(i, 3)))*nx
+               send_bufs(i)%array(k + 1:k + nx) = pw%array(x1:x2, y, z)
             END DO
          END DO
       END DO
@@ -1625,25 +1567,34 @@ CONTAINS
       send_reqs = mp_request_null
 
       DO i = 0, rs%desc%group_size - 1
-         IF (send_sizes(i) /= 0) THEN
+         IF (ASSOCIATED(send_bufs(i)%array)) THEN
             CALL rs%desc%group%isend(send_bufs(i)%array, i, send_reqs(i))
          END IF
       END DO
 
+      IF (self_direct) THEN
+         rs%r(send_tasks(my_rs_rank, 1):send_tasks(my_rs_rank, 2), &
+              send_tasks(my_rs_rank, 3):send_tasks(my_rs_rank, 4), &
+              send_tasks(my_rs_rank, 5):send_tasks(my_rs_rank, 6)) = &
+            pw%array(send_tasks(my_rs_rank, 1):send_tasks(my_rs_rank, 2), &
+                     send_tasks(my_rs_rank, 3):send_tasks(my_rs_rank, 4), &
+                     send_tasks(my_rs_rank, 5):send_tasks(my_rs_rank, 6))
+      END IF
+
       ! do unpacking
       ! no OMP here so we can unpack each message as it arrives
-
       DO i = 0, rs%desc%group_size - 1
-         IF (recv_sizes(i) == 0) CYCLE
+         IF (.NOT. ASSOCIATED(recv_bufs(i)%array)) CYCLE
 
          CALL mp_waitany(recv_reqs, completed)
-         k = 0
+         x1 = recv_tasks(completed - 1, 1)
+         x2 = recv_tasks(completed - 1, 2)
+         nx = x2 - x1 + 1
+         ny = recv_tasks(completed - 1, 4) - recv_tasks(completed - 1, 3) + 1
          DO z = recv_tasks(completed - 1, 5), recv_tasks(completed - 1, 6)
             DO y = recv_tasks(completed - 1, 3), recv_tasks(completed - 1, 4)
-               DO x = recv_tasks(completed - 1, 1), recv_tasks(completed - 1, 2)
-                  k = k + 1
-                  rs%r(x, y, z) = recv_bufs(completed - 1)%array(k)
-               END DO
+               k = ((z - recv_tasks(completed - 1, 5))*ny + (y - recv_tasks(completed - 1, 3)))*nx
+               rs%r(x1:x2, y, z) = recv_bufs(completed - 1)%array(k + 1:k + nx)
             END DO
          END DO
       END DO
@@ -1666,10 +1617,8 @@ CONTAINS
       DEALLOCATE (recv_bufs)
       DEALLOCATE (send_tasks)
       DEALLOCATE (send_sizes)
-      DEALLOCATE (send_disps)
       DEALLOCATE (recv_tasks)
       DEALLOCATE (recv_sizes)
-      DEALLOCATE (recv_disps)
 
       ! now pass wings around
       halo_swapped = .FALSE.
@@ -2055,6 +2004,8 @@ CONTAINS
                DEALLOCATE (rs_desc%y2coord)
                DEALLOCATE (rs_desc%z2coord)
             END IF
+
+            CALL rs_pw_plan_drop(rs_desc)
 
             DEALLOCATE (rs_desc)
          END IF
