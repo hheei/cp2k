@@ -1,9 +1,14 @@
 # Local CP2K 2026.2.1 builds
 
-Work in `2026.2.1-debug`. Advance `2026.2.1-cpu` and `2026.2.1-amd-cuda`
-from a tested debug commit with `git merge --ff-only`. Each branch is checked
-out at `<cp2k-root>/source/<branch>/worktree` so promotion preserves all three
-build trees.
+Develop and integrate selected updates from `upstream` (cp2k/cp2k) in
+`2026.2.1-debug`. Run tests locally and check that upstream merges have not
+restored CI configuration. Fast-forward `my/2026.2.1` to a tested commit and
+publish that branch to `origin` (hheei/cp2k).
+
+In each production worktree, run `git merge --ff-only my/2026.2.1` when ready
+to update `2026.2.1-cpu` or `2026.2.1-amd-cuda`. Keep the three local worktrees
+at `<cp2k-root>/source/<branch>/worktree` so promotion preserves their build
+trees. The published branch needs no separate build directory.
 
 Run `tools/build_utils/local-build.sh` from the desired checkout. Add `install`
 to update that profile's `install/`, or `deps` to build only DBCSR and Libxc.

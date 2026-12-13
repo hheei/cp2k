@@ -1,5 +1,10 @@
 # CP2K
 
+This fork of [CP2K v2026.2](https://github.com/cp2k/cp2k/tree/v2026.2) includes
+[TRIC geometry optimization](docs/technologies/tric.md) and
+[incremental local builds](docs/development/local-builds.md). Tests are run
+manually. The release and package badges below refer to upstream CP2K.
+
 [![Release Status][release-badge]][release-link] [![Debian Status][debian-badge]][debian-link]
 [![Fedora Status][fedora-badge]][fedora-link] [![Ubuntu Status][ubuntu-badge]][ubuntu-link]
 [![Homebrew Status][homebrew-badge]][homebrew-link] [![Docker Status][docker-badge]][docker-link]

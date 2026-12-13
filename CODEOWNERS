@@ -18,7 +18,6 @@
 # Testing + Conventions
 /tools/conventions/          @mkrack @oschuett
 /tools/precommit/            @mkrack @oschuett
-/tools/dashboard/            @mkrack @oschuett
 /tools/docker/               @mkrack @oschuett
 
 # Load bearing APIs and files

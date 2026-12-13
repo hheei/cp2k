@@ -45,7 +45,6 @@ run_test ./tools/vibronic_spec/main.py ./tools/vibronic_spec/example/example_con
 
 run_test mypy --strict ./tools/pao-ml/
 run_test mypy --strict ./tools/minimax_tools/minimax_to_fortran_source.py
-run_test mypy --strict ./tools/dashboard/generate_dashboard.py
 run_test mypy --strict ./tools/regtesting/optimize_test_dirs.py
 run_test mypy --strict ./tools/regtesting/compare_wannier90_mmn.py
 run_test mypy --strict ./tools/regtesting/validate_wannier90_export.py
@@ -77,17 +76,6 @@ cat > "${W90_TEST_DIR}/test.wout" << EOF
 EOF
 run_test ./tools/regtesting/validate_wannier90_export.py run test \
   --workdir "${W90_TEST_DIR}" --require-all-done --max-omega-total 2.0
-
-# TODO: Find a way to test generate_dashboard.py without git repository.
-#
-# # Test generate_dashboard.py. Running it twice to also execute its caching.
-# mkdir -p /workspace/artifacts/dashboard
-# for _ in {1..2}; do
-#   run_test ./tools/dashboard/generate_dashboard.py \
-#     ./tools/dashboard/dashboard.conf \
-#     /workspace/artifacts/dashboard/status.pickle \
-#     /workspace/artifacts/dashboard/
-# done
 
 run_test cmake -S . -B build -DCP2K_ENABLE_CONSISTENCY_CHECKS=ON
 
