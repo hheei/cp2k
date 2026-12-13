@@ -441,7 +441,8 @@ CONTAINS
       END DO
 
       IF (MAXVAL(ABS(h_rebuilt - h_canon)) > 1.0E-12_dp) CPABORT("Packed cell roundtrip mismatch.")
-      IF (MAXVAL(ABS(xyz_out - xyz_canon)) > 1.0E-12_dp) CPABORT("Packed coords roundtrip mismatch.")
+      IF (MAXVAL(ABS(xyz_out - xyz_canon)) > 1.0E-12_dp) &
+         CPABORT("Packed coords roundtrip mismatch.")
 
       IF (para_env%is_source()) WRITE (*, '(A)') "  [PASS] CELL_OPT canonicalization & packing"
    END SUBROUTINE test_cell_canonicalization_and_packing
@@ -978,15 +979,21 @@ CONTAINS
                          v_hartree_rspace=v_hartree, mos=mos)
          CALL qs_rho_get(rho, rho_r=rho_r)
          IF (MAXVAL(ABS(cell%hmat - hmat_a)) > 1.0E-12_dp) CPABORT("Restored cell%hmat mismatch.")
-         IF (MAXVAL(ABS(pw_env%cell_hmat - hmat_a)) > 1.0E-12_dp) CPABORT("Restored pw_env%cell_hmat mismatch.")
+         IF (MAXVAL(ABS(pw_env%cell_hmat - hmat_a)) > 1.0E-12_dp) &
+            CPABORT("Restored pw_env%cell_hmat mismatch.")
          IF (ANY(rho_r(1)%pw_grid%npts /= npts_a)) CPABORT("Restored rho_r npts mismatch.")
          IF (ANY(rho_r(1)%pw_grid%bounds /= bo_a)) CPABORT("Restored rho_r bounds mismatch.")
-         IF (ANY(rho_r(1)%pw_grid%bounds_local /= bo_loc_a)) CPABORT("Restored rho_r bounds_local mismatch.")
-         IF (MAXVAL(ABS(rho_r(1)%pw_grid%dh - dh_a)) > 1.0E-12_dp) CPABORT("Restored rho_r dh mismatch.")
-         IF (ABS(rho_r(1)%pw_grid%dvol - dvol_a) > 1.0E-12_dp) CPABORT("Restored rho_r dvol mismatch.")
+         IF (ANY(rho_r(1)%pw_grid%bounds_local /= bo_loc_a)) &
+            CPABORT("Restored rho_r bounds_local mismatch.")
+         IF (MAXVAL(ABS(rho_r(1)%pw_grid%dh - dh_a)) > 1.0E-12_dp) &
+            CPABORT("Restored rho_r dh mismatch.")
+         IF (ABS(rho_r(1)%pw_grid%dvol - dvol_a) > 1.0E-12_dp) &
+            CPABORT("Restored rho_r dvol mismatch.")
          IF (ANY(v_hartree%pw_grid%npts /= npts_a)) CPABORT("Restored v_hartree npts mismatch.")
-         IF (ANY(v_hartree%pw_grid%bounds_local /= bo_loc_a)) CPABORT("Restored v_hartree bounds_local mismatch.")
-         IF (ABS(v_hartree%pw_grid%dvol - dvol_a) > 1.0E-12_dp) CPABORT("Restored v_hartree dvol mismatch.")
+         IF (ANY(v_hartree%pw_grid%bounds_local /= bo_loc_a)) &
+            CPABORT("Restored v_hartree bounds_local mismatch.")
+         IF (ABS(v_hartree%pw_grid%dvol - dvol_a) > 1.0E-12_dp) &
+            CPABORT("Restored v_hartree dvol mismatch.")
 
          diff_max = MAXVAL(ABS(rho_r(1)%array - rho_a))
          CALL para_env%max(diff_max)
@@ -994,7 +1001,8 @@ CONTAINS
 
          diff_max = MAXVAL(ABS(v_hartree%array - vh_a))
          CALL para_env%max(diff_max)
-         IF (diff_max > 1.0E-14_dp) CPABORT("Restored per-rank v_hartree values mismatch accepted A.")
+         IF (diff_max > 1.0E-14_dp) &
+            CPABORT("Restored per-rank v_hartree values mismatch accepted A.")
 
          diff_max = 0.0_dp
          IF (SIZE(mo_a) > 0) diff_max = MAXVAL(ABS(mos(1)%mo_coeff%local_data - mo_a))
