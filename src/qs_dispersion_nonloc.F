@@ -17,6 +17,8 @@
 !> \author JGH
 ! **************************************************************************************************
 MODULE qs_dispersion_nonloc
+   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+                                              C_INT
    USE bibliography,                    ONLY: Dion2004,&
                                               Romanperez2009,&
                                               Sabatini2013,&
@@ -32,8 +34,7 @@ MODULE qs_dispersion_nonloc
                                               int_4,&
                                               int_8
    USE mathconstants,                   ONLY: pi,&
-                                              rootpi,&
-                                              z_zero
+                                              rootpi
    USE message_passing,                 ONLY: mp_para_env_type
    USE pw_grid_types,                   ONLY: HALFSPACE,&
                                               pw_grid_type
@@ -61,6 +62,24 @@ MODULE qs_dispersion_nonloc
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_dispersion_nonloc'
 
    PUBLIC :: qs_dispersion_nonloc_init, calculate_dispersion_nonloc
+
+   ! u = kernel*theta for one or two theta vectors, split real/imaginary parts (C kernels)
+   INTERFACE
+      SUBROUTINE cp2k_vdw_matvec_b2(nqs, kernel, t1_re, t1_im, t2_re, t2_im, u1_re, u1_im, u2_re, u2_im) &
+         BIND(C, name="cp2k_vdw_matvec_b2")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: nqs
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: kernel, t1_re, t1_im, t2_re, t2_im
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: u1_re, u1_im, u2_re, u2_im
+      END SUBROUTINE cp2k_vdw_matvec_b2
+      SUBROUTINE cp2k_vdw_matvec_b1(nqs, kernel, t_re, t_im, u_re, u_im) &
+         BIND(C, name="cp2k_vdw_matvec_b1")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: nqs
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: kernel, t_re, t_im
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: u_re, u_im
+      END SUBROUTINE cp2k_vdw_matvec_b1
+   END INTERFACE
 
 ! **************************************************************************************************
 
@@ -607,13 +626,13 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdW_energy'
 
-      COMPLEX(KIND=dp)                                   :: t1, t2
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: theta, theta2, u, u2
       INTEGER                                            :: handle, iq, l, m, nl_type, nqs, nth, &
                                                             q1_i, q2_i, tid
       INTEGER(KIND=int_8)                                :: ig, ig_end, ig_start, nchunk, nrem
       LOGICAL                                            :: use_virial
-      REAL(KIND=dp)                                      :: g, g2, g2_last, g_multiplier, gm, kval
+      REAL(KIND=dp)                                      :: g, g2, g2_last, g_multiplier, gm
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: t1_im, t1_re, t2_im, t2_re, u1_im, &
+                                                            u1_re, u2_im, u2_re
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: dkernel_of_dk, kernel_of_k
       REAL(KIND=dp), DIMENSION(3, 3)                     :: virial_thread
       TYPE(pw_grid_type), POINTER                        :: grid
@@ -639,8 +658,9 @@ CONTAINS
 !$OMP           SHARED( nqs, energy_only, grid, dispersion_env             &
 !$OMP                 , use_virial, thetas_g, g_multiplier, nl_type        &
 !$OMP                 )                                                    &
-!$OMP          PRIVATE( g2_last, kernel_of_k, dkernel_of_dk, theta, u      &
-!$OMP                 , theta2, u2, t1, t2, kval                           &
+!$OMP          PRIVATE( g2_last, kernel_of_k, dkernel_of_dk                &
+!$OMP                 , t1_re, t1_im, t2_re, t2_im                         &
+!$OMP                 , u1_re, u1_im, u2_re, u2_im                         &
 !$OMP                 , g2, g, iq, ig, ig_start, ig_end, tid, nth          &
 !$OMP                 , nchunk, nrem, q2_i, q1_i, gm, l, m                 &
 !$OMP                 )                                                    &
@@ -650,7 +670,8 @@ CONTAINS
       g2_last = HUGE(0._dp)
 
       ALLOCATE (kernel_of_k(nqs, nqs), dkernel_of_dk(nqs, nqs))
-      ALLOCATE (theta(nqs), u(nqs), theta2(nqs), u2(nqs))
+      ALLOCATE (t1_re(nqs), t1_im(nqs), t2_re(nqs), t2_im(nqs))
+      ALLOCATE (u1_re(nqs), u1_im(nqs), u2_re(nqs), u2_im(nqs))
 
       ! static contiguous partition of the G vectors, same split as the default !$OMP DO schedule
       tid = 0
@@ -680,30 +701,24 @@ CONTAINS
             IF (ABS(grid%gsq(ig + 1_int_8) - g2_last) <= 1.e-10) THEN
                ! ig and ig + 1 share the same shell kernel: one sweep over kernel_of_k for both
                DO iq = 1, nqs
-                  theta(iq) = thetas_g(iq)%array(ig)
-                  theta2(iq) = thetas_g(iq)%array(ig + 1_int_8)
+                  t1_re(iq) = REAL(thetas_g(iq)%array(ig), KIND=dp)
+                  t1_im(iq) = AIMAG(thetas_g(iq)%array(ig))
+                  t2_re(iq) = REAL(thetas_g(iq)%array(ig + 1_int_8), KIND=dp)
+                  t2_im(iq) = AIMAG(thetas_g(iq)%array(ig + 1_int_8))
                END DO
-               u(:) = z_zero
-               u2(:) = z_zero
-               DO q1_i = 1, nqs
-                  t1 = theta(q1_i)
-                  t2 = theta2(q1_i)
-                  DO q2_i = 1, nqs
-                     kval = kernel_of_k(q2_i, q1_i)
-                     u(q2_i) = u(q2_i) + kval*t1
-                     u2(q2_i) = u2(q2_i) + kval*t2
-                  END DO
+               CALL cp2k_vdw_matvec_b2(INT(nqs, KIND=C_INT), kernel_of_k, t1_re, t1_im, t2_re, t2_im, &
+                                       u1_re, u1_im, u2_re, u2_im)
+               ! REAL(u*CONJG(theta)) = u_re*theta_re + u_im*theta_im
+               DO q2_i = 1, nqs
+                  vdW_xc_energy = vdW_xc_energy + g_multiplier*(u1_re(q2_i)*t1_re(q2_i) + u1_im(q2_i)*t1_im(q2_i))
                END DO
                DO q2_i = 1, nqs
-                  vdW_xc_energy = vdW_xc_energy + g_multiplier*REAL(u(q2_i)*CONJG(theta(q2_i)), KIND=dp)
-               END DO
-               DO q2_i = 1, nqs
-                  vdW_xc_energy = vdW_xc_energy + g_multiplier*REAL(u2(q2_i)*CONJG(theta2(q2_i)), KIND=dp)
+                  vdW_xc_energy = vdW_xc_energy + g_multiplier*(u2_re(q2_i)*t2_re(q2_i) + u2_im(q2_i)*t2_im(q2_i))
                END DO
                IF (.NOT. energy_only) THEN
                   DO q2_i = 1, nqs
-                     thetas_g(q2_i)%array(ig) = u(q2_i)
-                     thetas_g(q2_i)%array(ig + 1_int_8) = u2(q2_i)
+                     thetas_g(q2_i)%array(ig) = CMPLX(u1_re(q2_i), u1_im(q2_i), KIND=dp)
+                     thetas_g(q2_i)%array(ig + 1_int_8) = CMPLX(u2_re(q2_i), u2_im(q2_i), KIND=dp)
                   END DO
                END IF
                ig = ig + 2_int_8
@@ -711,26 +726,23 @@ CONTAINS
             END IF
          END IF
          DO iq = 1, nqs
-            theta(iq) = thetas_g(iq)%array(ig)
+            t1_re(iq) = REAL(thetas_g(iq)%array(ig), KIND=dp)
+            t1_im(iq) = AIMAG(thetas_g(iq)%array(ig))
          END DO
          ! u = kernel_of_k*theta, each u(q2_i) summed over q1_i in increasing order
-         u(:) = z_zero
-         DO q1_i = 1, nqs
-            DO q2_i = 1, nqs
-               u(q2_i) = u(q2_i) + kernel_of_k(q2_i, q1_i)*theta(q1_i)
-            END DO
-         END DO
+         CALL cp2k_vdw_matvec_b1(INT(nqs, KIND=C_INT), kernel_of_k, t1_re, t1_im, u1_re, u1_im)
          DO q2_i = 1, nqs
             IF (ig < grid%first_gne0) THEN
-               vdW_xc_energy = vdW_xc_energy + REAL(u(q2_i)*CONJG(theta(q2_i)), KIND=dp)
+               vdW_xc_energy = vdW_xc_energy + (u1_re(q2_i)*t1_re(q2_i) + u1_im(q2_i)*t1_im(q2_i))
             ELSE
-               vdW_xc_energy = vdW_xc_energy + g_multiplier*REAL(u(q2_i)*CONJG(theta(q2_i)), KIND=dp)
+               vdW_xc_energy = vdW_xc_energy + g_multiplier*(u1_re(q2_i)*t1_re(q2_i) + u1_im(q2_i)*t1_im(q2_i))
             END IF
-            IF (.NOT. energy_only) thetas_g(q2_i)%array(ig) = u(q2_i)
+            IF (.NOT. energy_only) thetas_g(q2_i)%array(ig) = CMPLX(u1_re(q2_i), u1_im(q2_i), KIND=dp)
 
             IF (use_virial .AND. ig >= grid%first_gne0) THEN
                DO q1_i = 1, nqs
-                  gm = 0.5_dp*g_multiplier*grid%vol*dkernel_of_dk(q1_i, q2_i)*REAL(theta(q1_i)*CONJG(theta(q2_i)), KIND=dp)
+                  gm = 0.5_dp*g_multiplier*grid%vol*dkernel_of_dk(q1_i, q2_i)* &
+                       (t1_re(q1_i)*t1_re(q2_i) + t1_im(q1_i)*t1_im(q2_i))
                   IF (nl_type == vdw_nl_RVV10) THEN
                      gm = 0.5_dp*gm
                   END IF
@@ -746,7 +758,7 @@ CONTAINS
          ig = ig + 1_int_8
       END DO
 
-      DEALLOCATE (theta, u, theta2, u2)
+      DEALLOCATE (t1_re, t1_im, t2_re, t2_im, u1_re, u1_im, u2_re, u2_im)
       DEALLOCATE (kernel_of_k, dkernel_of_dk)
 
 !$OMP END PARALLEL

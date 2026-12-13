@@ -1419,6 +1419,7 @@ list(
   APPEND
   CP2K_SRCS_C
   sockets.c
+  qs_dispersion_nonloc_kernels.c
   base/machine_cpuid.c
   base/openmp_trace.c
   base/openmp_trace.c
