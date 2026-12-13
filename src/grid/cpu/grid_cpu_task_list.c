@@ -286,6 +286,11 @@ static void collocate_one_grid_level(
 
   grid_cpu_task_list_internal *task_list = (grid_cpu_task_list_internal *)ptr;
 
+  const int64_t npts_local_total =
+      (int64_t)npts_local[0] * npts_local[1] * npts_local[2];
+  const size_t grid_size = (size_t)npts_local_total * sizeof(double);
+  assert(grid->size >= grid_size);
+
 // Using default(shared) because with GCC 9 the behavior around const changed:
 // https://www.gnu.org/software/gcc/gcc-9/porting_to.html
 #pragma omp parallel default(shared)
@@ -299,21 +304,26 @@ static void collocate_one_grid_level(
     // Matrix pab is re-used across tasks.
     double pab[imax(task_list->maxco * task_list->maxco, 1)];
 
-    // Ensure that grid can fit into thread-local storage, reallocate if needed.
-    const int npts_local_total = npts_local[0] * npts_local[1] * npts_local[2];
-    const size_t grid_size = npts_local_total * sizeof(double);
-    if (task_list->threadlocal_sizes[ithread] < grid_size) {
-      if (task_list->threadlocals[ithread] != NULL) {
-        free(task_list->threadlocals[ithread]);
+    // Thread 0 collocates directly into the shared grid, which also receives
+    // the reduction result. The other threads use thread-local grids, which are
+    // reallocated if too small. threadlocals[0] stays unused (NULL).
+    double *my_grid;
+    if (ithread == 0) {
+      my_grid = grid->host_buffer;
+    } else {
+      if (grid_size > 0 && task_list->threadlocal_sizes[ithread] < grid_size) {
+        if (task_list->threadlocals[ithread] != NULL) {
+          free(task_list->threadlocals[ithread]);
+        }
+        task_list->threadlocals[ithread] = malloc(grid_size);
+        assert(task_list->threadlocals[ithread] != NULL);
+        task_list->threadlocal_sizes[ithread] = grid_size;
       }
-      task_list->threadlocals[ithread] = malloc(grid_size);
-      assert(task_list->threadlocals[ithread] != NULL);
-      task_list->threadlocal_sizes[ithread] = grid_size;
+      my_grid = task_list->threadlocals[ithread];
     }
-
-    // Zero thread-local copy of the grid.
-    double *const my_grid = task_list->threadlocals[ithread];
-    memset(my_grid, 0, grid_size);
+    if (grid_size > 0) {
+      memset(my_grid, 0, grid_size);
+    }
 
     // Parallelize over blocks to avoid unnecessary calls to load_pab.
     const int chunk_size = imax(1, task_list->nblocks / (nthreads * 50));
@@ -407,22 +417,19 @@ static void collocate_one_grid_level(
       const int64_t ub =
           ((int64_t)npts_local_total * (rank + 1)) / actual_group_size;
       if (src_thread < nthreads) {
+        // src_thread >= 1 always; thread 0's grid is the shared grid.
+        double *const dest_buf = (dest_thread == 0)
+                                     ? grid->host_buffer
+                                     : task_list->threadlocals[dest_thread];
+        const double *const src_buf = task_list->threadlocals[src_thread];
         GRID_PRAGMA_SIMD_LOOP
-        for (int i = (int)lb; i < (int)ub; i++) {
-          task_list->threadlocals[dest_thread][i] +=
-              task_list->threadlocals[src_thread][i];
+        for (int64_t i = lb; i < ub; i++) {
+          dest_buf[i] += src_buf[i];
         }
       }
 #pragma omp barrier
     }
-
-    // Copy final result from first thread into shared grid.
-    const int64_t lb = ((int64_t)npts_local_total * ithread) / nthreads;
-    const int64_t ub = ((int64_t)npts_local_total * (ithread + 1)) / nthreads;
-    GRID_PRAGMA_SIMD_LOOP
-    for (int i = (int)lb; i < (int)ub; i++) {
-      grid->host_buffer[i] = task_list->threadlocals[0][i];
-    }
+    // The reduced result is already in the shared grid.
 
   } // end of omp parallel region
 }
