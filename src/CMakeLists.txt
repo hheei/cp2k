@@ -1810,6 +1810,29 @@ target_link_libraries(
     $<$<BOOL:${CP2K_USE_OPENPMD}>:openPMD::openPMD>
     $<$<AND:$<CONFIG:COVERAGE>,$<Fortran_COMPILER_ID:GNU>>:gcov>)
 
+# Ninja's Fortran scanner only connects providers in the same build graph.
+# Track installed interfaces separately from the library used at link time.
+function(cp2k_imported_module target module)
+  get_target_property(dirs ${target} INTERFACE_INCLUDE_DIRECTORIES)
+  foreach(dir IN LISTS dirs)
+    if(EXISTS "${dir}/${module}.mod")
+      foreach(src IN LISTS ARGN)
+        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/${src}"
+                     APPEND PROPERTY OBJECT_DEPENDS "${dir}/${module}.mod")
+      endforeach()
+      return()
+    endif()
+  endforeach()
+endfunction()
+
+if(CP2K_USE_DBCSR_CONFIG)
+  cp2k_imported_module(DBCSR::dbcsr dbcsr_api dbx/cp_dbcsr_api.F
+                       start/input_cp2k.F)
+endif()
+if(CP2K_USE_LIBXC)
+  cp2k_imported_module(Libxc::xcf03 xc_f03_lib_m xc/xc_libxc_wrap.F)
+endif()
+
 set(CP2K_BUILD_INFO_FILE "${CMAKE_CURRENT_BINARY_DIR}/cp2k_build_info.h")
 add_custom_target(
   cp2k_build_info

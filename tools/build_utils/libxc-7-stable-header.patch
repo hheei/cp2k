@@ -1,0 +1,11 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -478,7 +478,7 @@
+ #   system to be found
+ file(READ ${src_prefix}xc.h _src_contents)
+ string(REPLACE "<xc_version.h>" "\"xc_version.h\"" _quoted_src "${_src_contents}")
+-file(WRITE ${PROJECT_BINARY_DIR}/${src_prefix}xc.h "${_quoted_src}")
++file(CONFIGURE OUTPUT "${PROJECT_BINARY_DIR}/${src_prefix}xc.h" CONTENT "@_quoted_src@" @ONLY)
+ 
+ # provide basic installed rpath, so Fortran lib can find C lib
+ if (APPLE)

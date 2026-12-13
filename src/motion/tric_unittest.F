@@ -1115,14 +1115,14 @@ CONTAINS
       TYPE(section_type), POINTER                        :: root_section
 
       IF (test_jac_restart) THEN
-         proj_rb = "/tmp/tric_cdft_jvec_rb"
-         proj_ref = "/tmp/tric_cdft_jvec_ref"
+         proj_rb = "tric_cdft_jvec_rb"
+         proj_ref = "tric_cdft_jvec_ref"
       ELSE IF (TRIM(constraint_kind) == "HIRSHFELD") THEN
-         proj_rb = "/tmp/tric_cdft_hirsh_rb"
-         proj_ref = "/tmp/tric_cdft_hirsh_ref"
+         proj_rb = "tric_cdft_hirsh_rb"
+         proj_ref = "tric_cdft_hirsh_ref"
       ELSE
-         proj_rb = "/tmp/tric_cdft_becke_rb"
-         proj_ref = "/tmp/tric_cdft_becke_ref"
+         proj_rb = "tric_cdft_becke_rb"
+         proj_ref = "tric_cdft_becke_ref"
       END IF
 
       ! Helper write of identical CDFT input for both rollback and reference runs
