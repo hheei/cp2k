@@ -125,6 +125,8 @@ MODULE xc_libxc
 
 #if defined (__LIBXC)
    INTEGER(C_SIZE_T), PARAMETER, PRIVATE :: one = 1
+   ! points per libxc call in the batched LDA/GGA energy and potential loops
+   INTEGER, PARAMETER, PRIVATE :: libxc_batch = 256
 #endif
 
 CONTAINS
@@ -1354,10 +1356,13 @@ CONTAINS
       TYPE(xc_f03_func_info_t), INTENT(IN)               :: xc_info
       LOGICAL, INTENT(IN)                                :: no_exc, has_laplace
 
-      INTEGER                                            :: ii
+      INTEGER                                            :: ib, ie, ii, k, nb
+      INTEGER(KIND=c_size_t)                             :: np_c
+      INTEGER, DIMENSION(libxc_batch)                    :: idx_b
       REAL(KIND=dp), DIMENSION(1) :: exc, my_tau, sigma, v2lapl2, v2lapltau, v2rho2, v2rholapl, &
          v2rhosigma, v2rhotau, v2sigma2, v2sigmalapl, v2sigmatau, v2tau2, v3rho3, vlapl, vrho, &
          vsigma, vtau
+      REAL(KIND=dp), DIMENSION(libxc_batch)              :: exc_b, rho_b, sigma_b, vrho_b, vsigma_b
 
       ! init vlapl (prevent libxc-4.0.x bug)
       vlapl = 0.0_dp
@@ -1366,30 +1371,69 @@ CONTAINS
       CASE (XC_FAMILY_LDA, XC_FAMILY_HYB_LDA)
          IF (grad_deriv == 0) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-            IF (rho(ii) > epsilon_rho) THEN
-               CALL xc_f03_lda_exc(xc_func, one, rho(ii), exc)
-               e_0(ii) = e_0(ii) + sc*exc(1)*rho(ii)
-            END IF
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  IF (rho(ii) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rho_b(nb) = rho(ii)
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_lda_exc(xc_func, np_c, rho_b, exc_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_0(ii) = e_0(ii) + sc*exc_b(k)*rho(ii)
+                  END DO
+               END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == -1) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-            IF (rho(ii) > epsilon_rho) THEN
-               CALL xc_f03_lda_vxc(xc_func, one, rho(ii), vrho)
-               e_rho(ii) = e_rho(ii) + sc*vrho(1)
-            END IF
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  IF (rho(ii) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rho_b(nb) = rho(ii)
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_lda_vxc(xc_func, np_c, rho_b, vrho_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_rho(ii) = e_rho(ii) + sc*vrho_b(k)
+                  END DO
+               END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == 1) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-            IF (rho(ii) > epsilon_rho) THEN
-               CALL xc_f03_lda_exc_vxc(xc_func, one, rho(ii), exc, vrho)
-               e_0(ii) = e_0(ii) + sc*exc(1)*rho(ii)
-               e_rho(ii) = e_rho(ii) + sc*vrho(1)
-            END IF
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  IF (rho(ii) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rho_b(nb) = rho(ii)
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_lda_exc_vxc(xc_func, np_c, rho_b, exc_b, vrho_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_0(ii) = e_0(ii) + sc*exc_b(k)*rho(ii)
+                     e_rho(ii) = e_rho(ii) + sc*vrho_b(k)
+                  END DO
+               END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == -2) THEN
@@ -1437,41 +1481,79 @@ CONTAINS
       CASE (XC_FAMILY_GGA, XC_FAMILY_HYB_GGA)
          IF (grad_deriv == 0) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-            IF (rho(ii) > epsilon_rho) THEN
-               sigma = norm_drho(ii)**2
-               CALL xc_f03_gga_exc(xc_func, one, rho(ii), sigma, exc)
-               e_0(ii) = e_0(ii) + sc*exc(1)*rho(ii)
-            END IF
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  IF (rho(ii) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rho_b(nb) = rho(ii)
+                     sigma_b(nb) = norm_drho(ii)**2
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_gga_exc(xc_func, np_c, rho_b, sigma_b, exc_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_0(ii) = e_0(ii) + sc*exc_b(k)*rho(ii)
+                  END DO
+               END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == -1) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-            IF (rho(ii) > epsilon_rho) THEN
-               sigma = norm_drho(ii)**2
-               CALL xc_f03_gga_vxc(xc_func, one, rho(ii), sigma, vrho, vsigma)
-               e_rho(ii) = e_rho(ii) + sc*vrho(1)
-               e_ndrho(ii) = e_ndrho(ii) + sc*2.0_dp*vsigma(1)*norm_drho(ii)
-            END IF
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  IF (rho(ii) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rho_b(nb) = rho(ii)
+                     sigma_b(nb) = norm_drho(ii)**2
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_gga_vxc(xc_func, np_c, rho_b, sigma_b, vrho_b, vsigma_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_rho(ii) = e_rho(ii) + sc*vrho_b(k)
+                     e_ndrho(ii) = e_ndrho(ii) + sc*2.0_dp*vsigma_b(k)*norm_drho(ii)
+                  END DO
+               END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == 1) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-            IF (rho(ii) > epsilon_rho) THEN
-               sigma = norm_drho(ii)**2
-               IF (no_exc) THEN
-                  CALL xc_f03_gga_vxc(xc_func, one, rho(ii), sigma, vrho, vsigma)
-                  exc = 0.0_dp
-               ELSE
-                  CALL xc_f03_gga_exc_vxc(xc_func, one, rho(ii), sigma, &
-                                          exc, vrho, vsigma)
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  IF (rho(ii) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rho_b(nb) = rho(ii)
+                     sigma_b(nb) = norm_drho(ii)**2
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  IF (no_exc) THEN
+                     CALL xc_f03_gga_vxc(xc_func, np_c, rho_b, sigma_b, vrho_b, vsigma_b)
+                     exc_b(1:nb) = 0.0_dp
+                  ELSE
+                     CALL xc_f03_gga_exc_vxc(xc_func, np_c, rho_b, sigma_b, exc_b, vrho_b, vsigma_b)
+                  END IF
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_0(ii) = e_0(ii) + sc*exc_b(k)*rho(ii)
+                     e_rho(ii) = e_rho(ii) + sc*vrho_b(k)
+                     e_ndrho(ii) = e_ndrho(ii) + sc*2.0_dp*vsigma_b(k)*norm_drho(ii)
+                  END DO
                END IF
-               e_0(ii) = e_0(ii) + sc*exc(1)*rho(ii)
-               e_rho(ii) = e_rho(ii) + sc*vrho(1)
-               e_ndrho(ii) = e_ndrho(ii) + sc*2.0_dp*vsigma(1)*norm_drho(ii)
-            END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == -2) THEN
@@ -1789,17 +1871,22 @@ CONTAINS
       TYPE(xc_f03_func_info_t), INTENT(IN)               :: xc_info
       LOGICAL, INTENT(IN)                                :: no_exc, has_laplace
 
-      INTEGER                                            :: ii
+      INTEGER                                            :: ib, ie, ii, k, nb
+      INTEGER(KIND=c_size_t)                             :: np_c
+      INTEGER, DIMENSION(libxc_batch)                    :: idx_b
       REAL(KIND=dp)                                      :: my_norm_drho, my_norm_drhoa, &
                                                             my_norm_drhob, my_rhoa, my_rhob, &
                                                             my_tau_a, my_tau_b
       REAL(KIND=dp), DIMENSION(1)                        :: exc
       REAL(KIND=dp), DIMENSION(2, 1)                     :: laplace_rhov, rhov, tauv, vlapl, vrho, &
                                                             vtau
+      REAL(KIND=dp), DIMENSION(2, libxc_batch)           :: rhov_b, vrho_b
       REAL(KIND=dp), DIMENSION(3, 1)                     :: sigmav, v2lapl2, v2rho2, v2tau2, vsigma
+      REAL(KIND=dp), DIMENSION(3, libxc_batch)           :: sigmav_b, vsigma_b
       REAL(KIND=dp), DIMENSION(4, 1)                     :: v2lapltau, v2rholapl, v2rhotau, v3rho3
       REAL(KIND=dp), DIMENSION(6, 1)                     :: v2rhosigma, v2sigma2, v2sigmalapl, &
                                                             v2sigmatau
+      REAL(KIND=dp), DIMENSION(libxc_batch)              :: exc_b, ndrho_b, ndrhoa_b, ndrhob_b
 
       vlapl(1, 1) = 0.0_dp
       vlapl(2, 1) = 0.0_dp
@@ -1808,43 +1895,79 @@ CONTAINS
       CASE (XC_FAMILY_LDA, XC_FAMILY_HYB_LDA)
          IF (grad_deriv == 0) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-               my_rhoa = MAX(rhoa(ii), 0.0_dp)
-               my_rhob = MAX(rhob(ii), 0.0_dp)
-               IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
-                  rhov(1, 1) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
-                  rhov(2, 1) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
-                  CALL xc_f03_lda_exc(xc_func, one, rhov(1, 1), exc)
-                  e_0(ii) = e_0(ii) + sc*exc(1)*(rhov(1, 1) + rhov(2, 1))
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  my_rhoa = MAX(rhoa(ii), 0.0_dp)
+                  my_rhob = MAX(rhob(ii), 0.0_dp)
+                  IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rhov_b(1, nb) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
+                     rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_lda_exc(xc_func, np_c, rhov_b, exc_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_0(ii) = e_0(ii) + sc*exc_b(k)*(rhov_b(1, k) + rhov_b(2, k))
+                  END DO
                END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == -1) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-               my_rhoa = MAX(rhoa(ii), 0.0_dp)
-               my_rhob = MAX(rhob(ii), 0.0_dp)
-               IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
-                  rhov(1, 1) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
-                  rhov(2, 1) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
-                  CALL xc_f03_lda_vxc(xc_func, one, rhov(1, 1), vrho(1, 1))
-                  e_rhoa(ii) = e_rhoa(ii) + sc*vrho(1, 1)
-                  e_rhob(ii) = e_rhob(ii) + sc*vrho(2, 1)
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  my_rhoa = MAX(rhoa(ii), 0.0_dp)
+                  my_rhob = MAX(rhob(ii), 0.0_dp)
+                  IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rhov_b(1, nb) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
+                     rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_lda_vxc(xc_func, np_c, rhov_b, vrho_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_rhoa(ii) = e_rhoa(ii) + sc*vrho_b(1, k)
+                     e_rhob(ii) = e_rhob(ii) + sc*vrho_b(2, k)
+                  END DO
                END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == 1) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-               my_rhoa = MAX(rhoa(ii), 0.0_dp)
-               my_rhob = MAX(rhob(ii), 0.0_dp)
-               IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
-                  rhov(1, 1) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
-                  rhov(2, 1) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
-                  CALL xc_f03_lda_exc_vxc(xc_func, one, rhov(1, 1), exc, vrho(1, 1))
-                  e_0(ii) = e_0(ii) + sc*exc(1)*(rhov(1, 1) + rhov(2, 1))
-                  e_rhoa(ii) = e_rhoa(ii) + sc*vrho(1, 1)
-                  e_rhob(ii) = e_rhob(ii) + sc*vrho(2, 1)
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  my_rhoa = MAX(rhoa(ii), 0.0_dp)
+                  my_rhob = MAX(rhob(ii), 0.0_dp)
+                  IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rhov_b(1, nb) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
+                     rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_lda_exc_vxc(xc_func, np_c, rhov_b, exc_b, vrho_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_0(ii) = e_0(ii) + sc*exc_b(k)*(rhov_b(1, k) + rhov_b(2, k))
+                     e_rhoa(ii) = e_rhoa(ii) + sc*vrho_b(1, k)
+                     e_rhob(ii) = e_rhob(ii) + sc*vrho_b(2, k)
+                  END DO
                END IF
             END DO
 !$OMP           END DO
@@ -1923,76 +2046,112 @@ CONTAINS
       CASE (XC_FAMILY_GGA, XC_FAMILY_HYB_GGA)
          IF (grad_deriv == 0) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-               my_rhoa = MAX(rhoa(ii), 0.0_dp)
-               my_rhob = MAX(rhob(ii), 0.0_dp)
-               IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
-                  rhov(1, 1) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
-                  rhov(2, 1) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
-                  my_norm_drhoa = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
-                  my_norm_drhob = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
-                  my_norm_drho = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
-                  sigmav(1, 1) = my_norm_drhoa**2
-                  sigmav(3, 1) = my_norm_drhob**2
-                  sigmav(2, 1) = 0.5_dp*(my_norm_drho**2 - sigmav(1, 1) - sigmav(3, 1))
-                  CALL xc_f03_gga_exc(xc_func, one, rhov(1, 1), sigmav(1, 1), exc)
-                  e_0(ii) = e_0(ii) + sc*exc(1)*(rhov(1, 1) + rhov(2, 1))
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  my_rhoa = MAX(rhoa(ii), 0.0_dp)
+                  my_rhob = MAX(rhob(ii), 0.0_dp)
+                  IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rhov_b(1, nb) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
+                     rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
+                     ndrhoa_b(nb) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
+                     ndrhob_b(nb) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
+                     ndrho_b(nb) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
+                     sigmav_b(1, nb) = ndrhoa_b(nb)**2
+                     sigmav_b(3, nb) = ndrhob_b(nb)**2
+                     sigmav_b(2, nb) = 0.5_dp*(ndrho_b(nb)**2 - sigmav_b(1, nb) - sigmav_b(3, nb))
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_gga_exc(xc_func, np_c, rhov_b, sigmav_b, exc_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_0(ii) = e_0(ii) + sc*exc_b(k)*(rhov_b(1, k) + rhov_b(2, k))
+                  END DO
                END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == -1) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-               my_rhoa = MAX(rhoa(ii), 0.0_dp)
-               my_rhob = MAX(rhob(ii), 0.0_dp)
-               IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
-                  rhov(1, 1) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
-                  rhov(2, 1) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
-                  my_norm_drhoa = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
-                  my_norm_drhob = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
-                  my_norm_drho = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
-                  sigmav(1, 1) = my_norm_drhoa**2
-                  sigmav(3, 1) = my_norm_drhob**2
-                  sigmav(2, 1) = 0.5_dp*(my_norm_drho**2 - sigmav(1, 1) - sigmav(3, 1))
-                  CALL xc_f03_gga_vxc(xc_func, one, rhov(1, 1), sigmav(1, 1), vrho(1, 1), vsigma(1, 1))
-                  e_rhoa(ii) = e_rhoa(ii) + sc*vrho(1, 1)
-                  e_rhob(ii) = e_rhob(ii) + sc*vrho(2, 1)
-                  e_ndrho(ii) = e_ndrho(ii) + sc*vsigma(2, 1)*my_norm_drho
-                  e_ndrhoa(ii) = e_ndrhoa(ii) + &
-                                 sc*(2.0_dp*vsigma(1, 1) - vsigma(2, 1))*my_norm_drhoa
-                  e_ndrhob(ii) = e_ndrhob(ii) + &
-                                 sc*(2.0_dp*vsigma(3, 1) - vsigma(2, 1))*my_norm_drhob
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  my_rhoa = MAX(rhoa(ii), 0.0_dp)
+                  my_rhob = MAX(rhob(ii), 0.0_dp)
+                  IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rhov_b(1, nb) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
+                     rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
+                     ndrhoa_b(nb) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
+                     ndrhob_b(nb) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
+                     ndrho_b(nb) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
+                     sigmav_b(1, nb) = ndrhoa_b(nb)**2
+                     sigmav_b(3, nb) = ndrhob_b(nb)**2
+                     sigmav_b(2, nb) = 0.5_dp*(ndrho_b(nb)**2 - sigmav_b(1, nb) - sigmav_b(3, nb))
+                  END IF
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  CALL xc_f03_gga_vxc(xc_func, np_c, rhov_b, sigmav_b, vrho_b, vsigma_b)
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_rhoa(ii) = e_rhoa(ii) + sc*vrho_b(1, k)
+                     e_rhob(ii) = e_rhob(ii) + sc*vrho_b(2, k)
+                     e_ndrho(ii) = e_ndrho(ii) + sc*vsigma_b(2, k)*ndrho_b(k)
+                     e_ndrhoa(ii) = e_ndrhoa(ii) + &
+                                    sc*(2.0_dp*vsigma_b(1, k) - vsigma_b(2, k))*ndrhoa_b(k)
+                     e_ndrhob(ii) = e_ndrhob(ii) + &
+                                    sc*(2.0_dp*vsigma_b(3, k) - vsigma_b(2, k))*ndrhob_b(k)
+                  END DO
                END IF
             END DO
 !$OMP           END DO
          ELSE IF (grad_deriv == 1) THEN
 !$OMP           DO
-            DO ii = 1, npoints
-               my_rhoa = MAX(rhoa(ii), 0.0_dp)
-               my_rhob = MAX(rhob(ii), 0.0_dp)
-               IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
-                  rhov(1, 1) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
-                  rhov(2, 1) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
-                  my_norm_drhoa = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
-                  my_norm_drhob = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
-                  my_norm_drho = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
-                  sigmav(1, 1) = my_norm_drhoa**2
-                  sigmav(3, 1) = my_norm_drhob**2
-                  sigmav(2, 1) = 0.5_dp*(my_norm_drho**2 - sigmav(1, 1) - sigmav(3, 1))
-                  IF (no_exc) THEN
-                     CALL xc_f03_gga_vxc(xc_func, one, rhov(1, 1), sigmav(1, 1), vrho(1, 1), vsigma(1, 1))
-                     exc = 0.0_dp
-                  ELSE
-                     CALL xc_f03_gga_exc_vxc(xc_func, one, rhov(1, 1), sigmav(1, 1), exc, vrho(1, 1), vsigma(1, 1))
+            DO ib = 1, npoints, libxc_batch
+               ie = MIN(ib + libxc_batch - 1, npoints)
+               nb = 0
+               DO ii = ib, ie
+                  my_rhoa = MAX(rhoa(ii), 0.0_dp)
+                  my_rhob = MAX(rhob(ii), 0.0_dp)
+                  IF ((my_rhoa + my_rhob) > epsilon_rho) THEN
+                     nb = nb + 1
+                     idx_b(nb) = ii
+                     rhov_b(1, nb) = MAX(my_rhoa, EPSILON(0.0_dp)*1.e4_dp)
+                     rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
+                     ndrhoa_b(nb) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
+                     ndrhob_b(nb) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
+                     ndrho_b(nb) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
+                     sigmav_b(1, nb) = ndrhoa_b(nb)**2
+                     sigmav_b(3, nb) = ndrhob_b(nb)**2
+                     sigmav_b(2, nb) = 0.5_dp*(ndrho_b(nb)**2 - sigmav_b(1, nb) - sigmav_b(3, nb))
                   END IF
-                  e_0(ii) = e_0(ii) + sc*exc(1)*(rhov(1, 1) + rhov(2, 1))
-                  e_rhoa(ii) = e_rhoa(ii) + sc*vrho(1, 1)
-                  e_rhob(ii) = e_rhob(ii) + sc*vrho(2, 1)
-                  e_ndrho(ii) = e_ndrho(ii) + sc*vsigma(2, 1)*my_norm_drho
-                  e_ndrhoa(ii) = e_ndrhoa(ii) + &
-                                 sc*(2.0_dp*vsigma(1, 1) - vsigma(2, 1))*my_norm_drhoa
-                  e_ndrhob(ii) = e_ndrhob(ii) + &
-                                 sc*(2.0_dp*vsigma(3, 1) - vsigma(2, 1))*my_norm_drhob
+               END DO
+               IF (nb > 0) THEN
+                  np_c = INT(nb, KIND=c_size_t)
+                  IF (no_exc) THEN
+                     CALL xc_f03_gga_vxc(xc_func, np_c, rhov_b, sigmav_b, vrho_b, vsigma_b)
+                     exc_b(1:nb) = 0.0_dp
+                  ELSE
+                     CALL xc_f03_gga_exc_vxc(xc_func, np_c, rhov_b, sigmav_b, exc_b, vrho_b, vsigma_b)
+                  END IF
+                  DO k = 1, nb
+                     ii = idx_b(k)
+                     e_0(ii) = e_0(ii) + sc*exc_b(k)*(rhov_b(1, k) + rhov_b(2, k))
+                     e_rhoa(ii) = e_rhoa(ii) + sc*vrho_b(1, k)
+                     e_rhob(ii) = e_rhob(ii) + sc*vrho_b(2, k)
+                     e_ndrho(ii) = e_ndrho(ii) + sc*vsigma_b(2, k)*ndrho_b(k)
+                     e_ndrhoa(ii) = e_ndrhoa(ii) + &
+                                    sc*(2.0_dp*vsigma_b(1, k) - vsigma_b(2, k))*ndrhoa_b(k)
+                     e_ndrhob(ii) = e_ndrhob(ii) + &
+                                    sc*(2.0_dp*vsigma_b(3, k) - vsigma_b(2, k))*ndrhob_b(k)
+                  END DO
                END IF
             END DO
 !$OMP           END DO
