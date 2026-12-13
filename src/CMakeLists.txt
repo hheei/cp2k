@@ -1830,7 +1830,7 @@ if(CP2K_USE_DBCSR_CONFIG)
                        start/input_cp2k.F)
 endif()
 if(CP2K_USE_LIBXC)
-  cp2k_imported_module(Libxc::xcf03 xc_f03_lib_m xc/xc_libxc_wrap.F)
+  cp2k_imported_module(Libxc::xc xc_f03_lib_m xc/xc_libxc_wrap.F)
 endif()
 
 set(CP2K_BUILD_INFO_FILE "${CMAKE_CURRENT_BINARY_DIR}/cp2k_build_info.h")
