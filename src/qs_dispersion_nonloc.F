@@ -28,7 +28,8 @@ MODULE qs_dispersion_nonloc
                                               vdw_nl_RVV10,&
                                               xc_vdw_fun_nonloc
    USE kinds,                           ONLY: default_path_length,&
-                                              dp
+                                              dp,&
+                                              int_4
    USE mathconstants,                   ONLY: pi,&
                                               rootpi,&
                                               z_zero
@@ -178,11 +179,13 @@ CONTAINS
       INTEGER                                            :: handle, i, i_grid, idir, ispin, nl_type, &
                                                             np, nspin, p, q, r, s
       INTEGER, DIMENSION(1:3)                            :: hi, lo, n
-      LOGICAL                                            :: use_virial
+      INTEGER(int_4), ALLOCATABLE                        :: spline_bin(:)
+      LOGICAL                                            :: stream_thetas, use_virial
       REAL(KIND=dp)                                      :: b_value, beta, const, Ec_nl, sumnp
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dq0_dgradrho, dq0_drho, hpot, potential, &
                                                             q0, rho
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: drho, thetas
+      REAL(KIND=dp), CONTIGUOUS, POINTER                 :: theta_r(:)
       TYPE(pw_c1d_gs_type)                               :: tmp_g, vxc_g
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: thetas_g
       TYPE(pw_grid_type), POINTER                        :: grid
@@ -208,6 +211,7 @@ CONTAINS
       END IF
 
       nl_type = dispersion_env%nl_type
+      stream_thetas = (.NOT. use_virial) .AND. (nl_type == vdw_nl_DRSLL .OR. nl_type == vdw_nl_LMKLL)
 
       b_value = dispersion_env%b_value
       beta = 0.03125_dp*(3.0_dp/(b_value**2.0_dp))**0.75_dp
@@ -337,63 +341,74 @@ CONTAINS
       !! thetas are stored in reciprocal space as  theta_i(k) because this is the way they are used later
       !! for the convolution (equation 11 of SOLER).
       !! --------------------------------------------------------------------------------------------------
-      ALLOCATE (thetas(np, dispersion_env%nqs))
-      !! Interpolate the P_i polynomials defined in equation 3 in SOLER for the particular
-      !! q0 values we have.
-      CALL spline_interpolation(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, thetas)
+      ALLOCATE (thetas_g(dispersion_env%nqs))
+      IF (stream_thetas) THEN
+         ALLOCATE (spline_bin(np))
+         CALL spline_intervals(dispersion_env%q_mesh, q0, spline_bin, forward=.TRUE.)
+         theta_r(1:np) => tmp_r%array
+         DO i = 1, dispersion_env%nqs
+            CALL spline_theta_channel(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, rho, spline_bin, i, theta_r)
+            CALL pw_pool%create_pw(thetas_g(i))
+            CALL pw_transfer(tmp_r, thetas_g(i))
+         END DO
+      ELSE
+         ALLOCATE (thetas(np, dispersion_env%nqs))
+         !! Interpolate the P_i polynomials defined in equation 3 in SOLER for the particular
+         !! q0 values we have.
+         CALL spline_interpolation(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, thetas)
 
-      !! Form the thetas where theta is defined as rho*p_i(q0) for vdW and vdW2 or
-      !! constant*rho^(3/4)*p_i(q0) for rVV10
-      !! ------------------------------------------------------------------------------------
-      SELECT CASE (nl_type)
-      CASE DEFAULT
-         CPABORT("Unknown vdW-DF functional")
-      CASE (vdw_nl_DRSLL, vdw_nl_LMKLL)
+         !! Form the thetas where theta is defined as rho*p_i(q0) for vdW and vdW2 or
+         !! constant*rho^(3/4)*p_i(q0) for rVV10
+         !! ------------------------------------------------------------------------------------
+         SELECT CASE (nl_type)
+         CASE DEFAULT
+            CPABORT("Unknown vdW-DF functional")
+         CASE (vdw_nl_DRSLL, vdw_nl_LMKLL)
 !$OMP PARALLEL DO DEFAULT( NONE )                          &
 !$OMP             SHARED( dispersion_env, thetas, rho)
-         DO i = 1, dispersion_env%nqs
-            thetas(:, i) = thetas(:, i)*rho(:)
-         END DO
+            DO i = 1, dispersion_env%nqs
+               thetas(:, i) = thetas(:, i)*rho(:)
+            END DO
 !$OMP END PARALLEL DO
-      CASE (vdw_nl_RVV10)
+         CASE (vdw_nl_RVV10)
 !$OMP PARALLEL DO DEFAULT( NONE )                                  &
 !$OMP             SHARED( np, rho, dispersion_env, thetas, const ) &
 !$OMP             PRIVATE( i )                                     &
 !$OMP             SCHEDULE(DYNAMIC)    ! use dynamic to allow for possibility of cases having   (rho(i_grid) <= epsr)
-         DO i_grid = 1, np
-            IF (rho(i_grid) > epsr) THEN
-               DO i = 1, dispersion_env%nqs
-                  thetas(i_grid, i) = thetas(i_grid, i)*const*rho(i_grid)**(0.75_dp)
-               END DO
-            ELSE
-               thetas(i_grid, :) = 0.0_dp
-            END IF
-         END DO
+            DO i_grid = 1, np
+               IF (rho(i_grid) > epsr) THEN
+                  DO i = 1, dispersion_env%nqs
+                     thetas(i_grid, i) = thetas(i_grid, i)*const*rho(i_grid)**(0.75_dp)
+                  END DO
+               ELSE
+                  thetas(i_grid, :) = 0.0_dp
+               END IF
+            END DO
 !$OMP END PARALLEL DO
-      END SELECT
-      !! ------------------------------------------------------------------------------------
-      !! Get thetas in reciprocal space.
-      DO i = 1, 3
-         lo(i) = LBOUND(tmp_r%array, i)
-         hi(i) = UBOUND(tmp_r%array, i)
-         n(i) = hi(i) - lo(i) + 1
-      END DO
-      ALLOCATE (thetas_g(dispersion_env%nqs))
-      DO i = 1, dispersion_env%nqs
+         END SELECT
+         !! ------------------------------------------------------------------------------------
+         !! Get thetas in reciprocal space.
+         DO i = 1, 3
+            lo(i) = LBOUND(tmp_r%array, i)
+            hi(i) = UBOUND(tmp_r%array, i)
+            n(i) = hi(i) - lo(i) + 1
+         END DO
+         DO i = 1, dispersion_env%nqs
 !$OMP PARALLEL DO DEFAULT(NONE)                   &
 !$OMP             SHARED(i,n,lo,thetas,tmp_r)     &
 !$OMP             COLLAPSE(3)
-         DO r = 0, n(3) - 1
-            DO q = 0, n(2) - 1
-               DO p = 0, n(1) - 1
-                  tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) = thetas(r*n(2)*n(1) + q*n(1) + p + 1, i)
+            DO r = 0, n(3) - 1
+               DO q = 0, n(2) - 1
+                  DO p = 0, n(1) - 1
+                     tmp_r%array(p + lo(1), q + lo(2), r + lo(3)) = thetas(r*n(2)*n(1) + q*n(1) + p + 1, i)
+                  END DO
                END DO
             END DO
-         END DO
 !$OMP END PARALLEL DO
-         CALL pw_pool%create_pw(thetas_g(i))
-         CALL pw_transfer(tmp_r, thetas_g(i))
-      END DO
+            CALL pw_pool%create_pw(thetas_g(i))
+            CALL pw_transfer(tmp_r, thetas_g(i))
+         END DO
+      END IF
       grid => thetas_g(1)%pw_grid
       !! ---------------------------------------------------------------------------------------------
       !! Carry out the integration in equation 8 of SOLER.  This also turns the thetas array into the
@@ -428,44 +443,56 @@ CONTAINS
       IF (energy_only) THEN
          DEALLOCATE (q0)
       ELSE
-         !! ----------------------------------------------------------------------------
-         !! Inverse Fourier transform the u_i(k) to get the u_i(r) of SOLER equation 11.
-         !!-----------------------------------------------------------------------------
-         DO i = 1, 3
-            lo(i) = LBOUND(tmp_r%array, i)
-            hi(i) = UBOUND(tmp_r%array, i)
-            n(i) = hi(i) - lo(i) + 1
-         END DO
-         DO i = 1, dispersion_env%nqs
-            CALL pw_transfer(thetas_g(i), tmp_r)
+         ALLOCATE (potential(np), hpot(np))
+         IF (stream_thetas) THEN
+            CALL spline_intervals(dispersion_env%q_mesh, q0, spline_bin, forward=.FALSE.)
+            potential = 0.0_dp
+            hpot = 0.0_dp
+            DO i = 1, dispersion_env%nqs
+               CALL pw_transfer(thetas_g(i), tmp_r)
+               CALL pw_pool%give_back_pw(thetas_g(i))
+               CALL accumulate_vdw_potential(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, &
+                                             dq0_drho, dq0_dgradrho, spline_bin, i, theta_r, potential, hpot)
+            END DO
+         ELSE
+            !! ----------------------------------------------------------------------------
+            !! Inverse Fourier transform the u_i(k) to get the u_i(r) of SOLER equation 11.
+            !!-----------------------------------------------------------------------------
+            DO i = 1, 3
+               lo(i) = LBOUND(tmp_r%array, i)
+               hi(i) = UBOUND(tmp_r%array, i)
+               n(i) = hi(i) - lo(i) + 1
+            END DO
+            DO i = 1, dispersion_env%nqs
+               CALL pw_transfer(thetas_g(i), tmp_r)
 !$OMP PARALLEL DO DEFAULT(NONE)                        &
 !$OMP             SHARED(i,n,lo,thetas,tmp_r)          &
 !$OMP             COLLAPSE(3)
-            DO r = 0, n(3) - 1
-               DO q = 0, n(2) - 1
-                  DO p = 0, n(1) - 1
-                     thetas(r*n(2)*n(1) + q*n(1) + p + 1, i) = tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
+               DO r = 0, n(3) - 1
+                  DO q = 0, n(2) - 1
+                     DO p = 0, n(1) - 1
+                        thetas(r*n(2)*n(1) + q*n(1) + p + 1, i) = tmp_r%array(p + lo(1), q + lo(2), r + lo(3))
+                     END DO
                   END DO
                END DO
-            END DO
 !$OMP END PARALLEL DO
-         END DO
-         !! -------------------------------------------------------------------------
-         !! Here we allocate the array to hold the potential. This is calculated via
-         !! equation 10 of SOLER, using the u_i(r) calculated from equations 11 and
-         !! 12 of SOLER.  Each processor allocates the array to be the size of the
-         !! full grid  because, as can be seen in SOLER equation 9, processors need
-         !! to access grid points outside their allocated regions.
-         !! -------------------------------------------------------------------------
-         ALLOCATE (potential(np), hpot(np))
-         IF (use_virial) THEN
-            ! calculates gradient contribution to stress
-            grid => tmp_g%pw_grid
-            CALL get_potential(q0, dq0_drho, dq0_dgradrho, rho, thetas, potential, hpot, &
-                               dispersion_env, drho, grid%dvol, virial)
-         ELSE
-            CALL get_potential(q0, dq0_drho, dq0_dgradrho, rho, thetas, potential, hpot, &
-                               dispersion_env)
+            END DO
+            !! -------------------------------------------------------------------------
+            !! Here we allocate the array to hold the potential. This is calculated via
+            !! equation 10 of SOLER, using the u_i(r) calculated from equations 11 and
+            !! 12 of SOLER.  Each processor allocates the array to be the size of the
+            !! full grid  because, as can be seen in SOLER equation 9, processors need
+            !! to access grid points outside their allocated regions.
+            !! -------------------------------------------------------------------------
+            IF (use_virial) THEN
+               ! calculates gradient contribution to stress
+               grid => tmp_g%pw_grid
+               CALL get_potential(q0, dq0_drho, dq0_dgradrho, rho, thetas, potential, hpot, &
+                                  dispersion_env, drho, grid%dvol, virial)
+            ELSE
+               CALL get_potential(q0, dq0_drho, dq0_dgradrho, rho, thetas, potential, hpot, &
+                                  dispersion_env)
+            END IF
          END IF
          SELECT CASE (nl_type)
          CASE (vdw_nl_RVV10)
@@ -540,11 +567,18 @@ CONTAINS
          DEALLOCATE (q0, dq0_drho, dq0_dgradrho)
       END IF
 
-      DEALLOCATE (thetas)
+      IF (stream_thetas) THEN
+         DEALLOCATE (spline_bin)
+         NULLIFY (theta_r)
+      ELSE
+         DEALLOCATE (thetas)
+      END IF
 
-      DO i = 1, dispersion_env%nqs
-         CALL pw_pool%give_back_pw(thetas_g(i))
-      END DO
+      IF ((.NOT. stream_thetas) .OR. energy_only) THEN
+         DO i = 1, dispersion_env%nqs
+            CALL pw_pool%give_back_pw(thetas_g(i))
+         END DO
+      END IF
       DO ispin = 1, nspin
          DO idir = 1, 3
             CALL pw_pool%give_back_pw(drho_r(idir, ispin))
@@ -1312,6 +1346,136 @@ CONTAINS
       DEALLOCATE (y)
 !$OMP END PARALLEL
    END SUBROUTINE spline_interpolation
+
+! **************************************************************************************************
+!> \brief Cache the lower spline interval index for each real-space grid point.
+!> \param x Spline knots
+!> \param q0 Values to interpolate
+!> \param lower Lower index of each interval
+!> \param forward Use the forward interpolation convention at interior knots
+! **************************************************************************************************
+   SUBROUTINE spline_intervals(x, q0, lower, forward)
+      REAL(dp), INTENT(IN)                               :: x(:), q0(:)
+      INTEGER(int_4), INTENT(OUT)                        :: lower(:)
+      LOGICAL, INTENT(IN)                                :: forward
+
+      INTEGER                                           :: hi, i, lo, mid, nx
+
+      nx = SIZE(x)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, q0, lower, forward, nx) PRIVATE(hi, lo, mid)
+      DO i = 1, SIZE(q0)
+         lo = 1
+         hi = nx
+         DO WHILE (hi - lo > 1)
+            mid = (hi + lo)/2
+            ! spline_interpolation takes the left interval at a knot; get_potential takes the right.
+            IF (forward) THEN
+               IF (q0(i) > x(mid)) THEN
+                  lo = mid
+               ELSE
+                  hi = mid
+               END IF
+            ELSE
+               IF (x(mid) > q0(i)) THEN
+                  hi = mid
+               ELSE
+                  lo = mid
+               END IF
+            END IF
+         END DO
+         lower(i) = lo
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE spline_intervals
+
+! **************************************************************************************************
+!> \brief Build one real-space DRSLL/LMKLL theta channel directly in the FFT buffer.
+!> \param x Spline knots
+!> \param d2y_dx2 Second derivatives of the spline basis
+!> \param q0 Values to interpolate
+!> \param rho Total density
+!> \param lower Lower index of each forward interval
+!> \param channel Spline basis function index
+!> \param theta Theta channel
+! **************************************************************************************************
+   SUBROUTINE spline_theta_channel(x, d2y_dx2, q0, rho, lower, channel, theta)
+      REAL(dp), INTENT(IN)                               :: x(:), d2y_dx2(:, :), q0(:), rho(:)
+      INTEGER(int_4), INTENT(IN)                         :: lower(:)
+      INTEGER, INTENT(IN)                                :: channel
+      REAL(dp), INTENT(OUT)                              :: theta(:)
+
+      INTEGER                                           :: hi, i, lo
+      REAL(dp)                                          :: a, b, c, const, d, dx, value, y_hi, y_lo
+
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, d2y_dx2, q0, rho, lower, channel, theta) &
+!$OMP             PRIVATE(hi, lo, a, b, c, const, d, dx, value, y_hi, y_lo)
+      DO i = 1, SIZE(q0)
+         lo = lower(i)
+         hi = lo + 1
+         dx = x(hi) - x(lo)
+         const = dx*dx/6.0_dp
+         a = (x(hi) - q0(i))/dx
+         b = (q0(i) - x(lo))/dx
+         c = (a**3 - a)*const
+         d = (b**3 - b)*const
+         y_lo = MERGE(1.0_dp, 0.0_dp, channel == lo)
+         y_hi = MERGE(1.0_dp, 0.0_dp, channel == hi)
+         value = a*y_lo + b*y_hi + (c*d2y_dx2(channel, lo) + d*d2y_dx2(channel, hi))
+         theta(i) = value*rho(i)
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE spline_theta_channel
+
+! **************************************************************************************************
+!> \brief Accumulate one inverse-transformed DRSLL/LMKLL channel in ascending channel order.
+!> \param x Spline knots
+!> \param d2y_dx2 Second derivatives of the spline basis
+!> \param q0 Values to interpolate
+!> \param dq0_drho Density derivative of q0
+!> \param dq0_dgradrho Density-gradient derivative of q0
+!> \param lower Lower index of each backward interval
+!> \param channel Spline basis function index
+!> \param u_vdw Inverse-transformed theta channel
+!> \param potential Accumulated potential
+!> \param h_prefactor Accumulated gradient prefactor
+! **************************************************************************************************
+   SUBROUTINE accumulate_vdw_potential(x, d2y_dx2, q0, dq0_drho, dq0_dgradrho, lower, channel, &
+                                       u_vdw, potential, h_prefactor)
+      REAL(dp), INTENT(IN)                               :: x(:), d2y_dx2(:, :), q0(:), dq0_drho(:), dq0_dgradrho(:), u_vdw(:)
+      INTEGER(int_4), INTENT(IN)                         :: lower(:)
+      INTEGER, INTENT(IN)                                :: channel
+      REAL(dp), INTENT(INOUT)                            :: potential(:), h_prefactor(:)
+
+      INTEGER                                           :: hi, i, lo, nqs
+      REAL(dp)                                          :: a, b, c, d, dP_dq0, dq, dq_6, e, f, P, prefactor, y_hi, y_lo
+
+      nqs = SIZE(x)
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             SHARED(x, d2y_dx2, q0, dq0_drho, dq0_dgradrho, lower, channel, u_vdw, potential, h_prefactor, nqs) &
+!$OMP             PRIVATE(hi, lo, a, b, c, d, dP_dq0, dq, dq_6, e, f, P, prefactor, y_hi, y_lo)
+      DO i = 1, SIZE(q0)
+         lo = lower(i)
+         hi = lo + 1
+         dq = x(hi) - x(lo)
+         dq_6 = dq/6.0_dp
+         a = (x(hi) - q0(i))/dq
+         b = (q0(i) - x(lo))/dq
+         c = (a**3 - a)*dq*dq_6
+         d = (b**3 - b)*dq*dq_6
+         e = (3.0_dp*a**2 - 1.0_dp)*dq_6
+         f = (3.0_dp*b**2 - 1.0_dp)*dq_6
+         y_lo = MERGE(1.0_dp, 0.0_dp, channel == lo)
+         y_hi = MERGE(1.0_dp, 0.0_dp, channel == hi)
+         dP_dq0 = (y_hi - y_lo)/dq - e*d2y_dx2(channel, lo) + f*d2y_dx2(channel, hi)
+         P = a*y_lo + b*y_hi + c*d2y_dx2(channel, lo) + d*d2y_dx2(channel, hi)
+         potential(i) = potential(i) + u_vdw(i)*(P + dP_dq0*dq0_drho(i))
+         prefactor = u_vdw(i)*dP_dq0*dq0_dgradrho(i)
+         IF (q0(i) /= x(nqs)) THEN
+            h_prefactor(i) = h_prefactor(i) + prefactor
+         END IF
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE accumulate_vdw_potential
 
 ! **************************************************************************************************
 !> \brief This routine is modeled after an algorithm from "Numerical Recipes in C" by Cambridge
