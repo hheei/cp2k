@@ -522,7 +522,7 @@ CONTAINS
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
       LOGICAL                                            :: reached_max_iter, reached_tol, &
-                                                            use_zero_initial_guess, vacuum
+                                                            use_zero_initial_guess
       REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
                                                             pres_error, tol
@@ -541,7 +541,12 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-      vacuum = mixed_periodic_vacuum(poisson_env%parameters)
+      IF (mixed_periodic_vacuum(poisson_env%parameters)) THEN
+         CALL solve_mixed_periodic_vacuum(poisson_env, density, v_new, electric_enthalpy)
+         CALL timestop(handle)
+         RETURN
+      END IF
+
       pw_pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
       pw_grid => pw_pool%pw_grid
       dielectric => poisson_env%implicit_env%dielectric
@@ -601,10 +606,8 @@ CONTAINS
       CALL pw_pool%create_pw(res_old)
       CALL pw_pool%create_pw(res_new)
       CALL pw_pool%create_pw(QAinvxres)
-      IF (.NOT. vacuum) THEN
-         CALL pw_pool%create_pw(PxQAinvxres)
-         CALL pw_pool%create_pw(Axvbar)
-      END IF
+      CALL pw_pool%create_pw(PxQAinvxres)
+      CALL pw_pool%create_pw(Axvbar)
 
       ! idx_1dto3d is generated in Fortran storage order; these views use that same order.
       IF (data_size /= 0) THEN
@@ -621,23 +624,13 @@ CONTAINS
          lambda0(:) = ps_implicit_env%initial_lambda
       END IF
 
-      ! In vacuum eps is the pw_set(1.0) field from dielectric_create, never recomputed,
-      ! and x/1.0 == x, so the division is skipped.
-      IF (vacuum) THEN
-         g%array = fourpi*density%array
-      ELSE
-         g%array = fourpi*density%array/dielectric%eps%array
-      END IF
+      g%array = fourpi*density%array/dielectric%eps%array
       g_avg = accurate_sum(g%array)/ngpts
 
       lambda_old(:) = lambda0
 
 ! res_old = g - \Delta(v_old) - P(v_old) - B^t * \lambda_old
-      IF (vacuum) THEN
-         CALL apply_laplace_operator_fft(pw_pool, green, v_old, res_old)
-      ELSE
-         CALL apply_poisson_operator_fft(pw_pool, green, dielectric, v_old, res_old)
-      END IF
+      CALL apply_poisson_operator_fft(pw_pool, green, dielectric, v_old, res_old)
       CALL pw_scale(res_old, -1.0_dp)
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
@@ -659,12 +652,8 @@ CONTAINS
 
 ! evaluate 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))
 !        = 1^t * (g - P(\bar{v}))
-         IF (vacuum) THEN
-            Axvbar_avg = 0.0_dp
-         ELSE
-            CALL apply_P_operator(pw_pool, dielectric, v_new, Axvbar)
-            Axvbar_avg = accurate_sum(Axvbar%array)/ngpts
-         END IF
+         CALL apply_P_operator(pw_pool, dielectric, v_new, Axvbar)
+         Axvbar_avg = accurate_sum(Axvbar%array)/ngpts
          gminusAxvbar_avg = g_avg - Axvbar_avg
          CALL pw_grid%para%group%sum(gminusAxvbar_avg)
 
@@ -696,10 +685,8 @@ CONTAINS
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
 !         = (1 - \omega) * res_old - \omega * P(QAinvxres_old) - B^t * ( \lambda_new - \lambda_old )
          CALL pw_zero(res_new)
-         IF (.NOT. vacuum) THEN
-            CALL apply_P_operator(pw_pool, dielectric, QAinvxres, PxQAinvxres)
-            CALL pw_axpy(PxQAinvxres, res_new, -1.0_dp)
-         END IF
+         CALL apply_P_operator(pw_pool, dielectric, QAinvxres, PxQAinvxres)
+         CALL pw_axpy(PxQAinvxres, res_new, -1.0_dp)
          CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
          res_new%array = res_new%array + Btxlambda_old3D - Btxlambda_new3D
 
@@ -767,30 +754,166 @@ CONTAINS
       ps_implicit_env%cstr_charge%array = Btxlambda_new3D
       IF (PRESENT(electric_enthalpy)) electric_enthalpy = ps_implicit_env%electric_enthalpy
 ! compute the extra contribution to the Hamiltonian due to the presence of dielectric
-      IF (vacuum) THEN
-         CALL pw_zero(ps_implicit_env%v_eps)
-      ELSE
-         BLOCK
-            TYPE(pw_r3d_rs_type) :: tmp
-            tmp%pw_grid => ps_implicit_env%v_eps%pw_grid
-            tmp%array => ps_implicit_env%v_eps%array
-            CALL ps_implicit_compute_veps(pw_pool, dielectric, v_new, tmp)
-         END BLOCK
-      END IF
+      BLOCK
+         TYPE(pw_r3d_rs_type) :: tmp
+         tmp%pw_grid => ps_implicit_env%v_eps%pw_grid
+         tmp%array => ps_implicit_env%v_eps%array
+         CALL ps_implicit_compute_veps(pw_pool, dielectric, v_new, tmp)
+      END BLOCK
 
       CALL pw_pool%give_back_pw(g)
       CALL pw_pool%give_back_pw(v_old)
       CALL pw_pool%give_back_pw(res_old)
       CALL pw_pool%give_back_pw(res_new)
       CALL pw_pool%give_back_pw(QAinvxres)
-      IF (.NOT. vacuum) THEN
-         CALL pw_pool%give_back_pw(PxQAinvxres)
-         CALL pw_pool%give_back_pw(Axvbar)
-      END IF
+      CALL pw_pool%give_back_pw(PxQAinvxres)
+      CALL pw_pool%give_back_pw(Axvbar)
 
       CALL timestop(handle)
 
    END SUBROUTINE implicit_poisson_solver_mixed_periodic
+
+! **************************************************************************************************
+!> \brief  Direct mixed-periodic (periodic + Dirichlet) solver in vacuum (eps = 1, no polarization)
+!> \param poisson_env poisson environment
+!> \param density electron density
+!> \param v_new electrostatic potential
+!> \param electric_enthalpy electric enthalpy
+!> \note   With P = 0 the constrained system  \Delta v + B^t \lambda = 4 \pi \rho,  B v = v_D,
+!>         1^t (4 \pi \rho - B^t \lambda) = 0  is solved exactly in one step:
+!>           v_free = \Delta^-1 (4 \pi \rho)                   (2 FFTs)
+!>           [\lambda; \eta] = R^-1 [v_D - B v_free; 1^t 4 \pi \rho / ngpts]
+!>           v = v_free - (\Delta^-1 B^t) \lambda + \eta / ngpts
+!>         This is the fixed point of the iteration in implicit_poisson_solver_mixed_periodic.
+! **************************************************************************************************
+   SUBROUTINE solve_mixed_periodic_vacuum(poisson_env, density, v_new, electric_enthalpy)
+
+      TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: density
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: v_new
+      REAL(dp), INTENT(OUT), OPTIONAL                    :: electric_enthalpy
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_mixed_periodic_vacuum'
+
+      INTEGER                                            :: data_size, handle, j, n_contacts, &
+                                                            n_tiles_tot, ng, nt, nt_tot, outp_unit
+      INTEGER(KIND=int_8)                                :: ngpts
+      REAL(dp)                                           :: ehartree, eta, g_avg
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_new, lambda_newNeta, v_D, w
+      REAL(dp), CONTIGUOUS, POINTER, DIMENSION(:)        :: Btxlambda, v_new1D
+      TYPE(greens_fn_type), POINTER                      :: green
+      TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
+      TYPE(pw_c1d_gs_type)                               :: v_gs
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+      TYPE(pw_pool_type), POINTER                        :: pw_pool
+
+      CALL timeset(routineN, handle)
+
+      pw_pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
+      pw_grid => pw_pool%pw_grid
+      green => poisson_env%green_fft
+      ps_implicit_env => poisson_env%implicit_env
+      CPASSERT(ALLOCATED(ps_implicit_env%QAinvxBt))
+
+      ngpts = pw_grid%ngpts
+      n_contacts = SIZE(ps_implicit_env%contacts)
+      n_tiles_tot = 0
+      DO j = 1, n_contacts
+         n_tiles_tot = n_tiles_tot + ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
+      END DO
+      data_size = SIZE(ps_implicit_env%Bt, 1)
+      CPASSERT(data_size == SIZE(v_new%array))
+
+      CALL get_voltage(poisson_env%parameters%dbc_params%time, ps_implicit_env%v_D, ps_implicit_env%osc_frac, &
+                       ps_implicit_env%frequency, ps_implicit_env%phase, v_D)
+      ALLOCATE (Bxv(n_tiles_tot), lambda_new(n_tiles_tot), lambda_newNeta(n_tiles_tot + 1), w(n_tiles_tot + 1))
+
+! v_new = \Delta^-1 (4 \pi \rho); influence_fn = 4 \pi / G^2 already carries the 4 \pi
+      ng = SIZE(pw_grid%gsq)
+      CALL pw_pool%create_pw(v_gs)
+      CALL pw_transfer(density, v_gs)
+      v_gs%array(1:ng) = v_gs%array(1:ng)*green%influence_fn%array(1:ng)
+      CALL pw_transfer(v_gs, v_new)
+      CALL pw_pool%give_back_pw(v_gs)
+
+! 1^t * g / ngpts with g = 4 \pi \rho
+      g_avg = fourpi*accurate_sum(density%array)/ngpts
+      CALL pw_grid%para%group%sum(g_avg)
+
+! B * v_free
+      ! idx_1dto3d is generated in Fortran storage order; these views use that same order.
+      IF (data_size /= 0) THEN
+         v_new1D(1:data_size) => v_new%array
+         Btxlambda(1:data_size) => ps_implicit_env%cstr_charge%array
+         CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, ps_implicit_env%B, n_tiles_tot, &
+                    v_new1D, 1, 0.0_dp, Bxv, 1)
+      ELSE
+         Bxv = 0.0_dp
+      END IF
+      CALL pw_grid%para%group%sum(Bxv)
+
+! solve R [\lambda; \eta] = [v_D - B * v_free; 1^t * g / ngpts]
+      w(:) = [v_D - Bxv, g_avg]
+      CALL DGEMV('N', n_tiles_tot + 1, n_tiles_tot + 1, 1.0_dp, ps_implicit_env%Rinv, n_tiles_tot + 1, &
+                 w, 1, 0.0_dp, lambda_newNeta, 1)
+      lambda_new(:) = lambda_newNeta(1:n_tiles_tot)
+      eta = lambda_newNeta(n_tiles_tot + 1)
+
+! v_new = v_free - (\Delta^-1 B^t) * \lambda + 1 * \eta / ngpts; constraint charge B^t * \lambda
+      IF (data_size /= 0) THEN
+         CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
+                    lambda_new, 1, 1.0_dp, v_new1D, 1)
+         CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
+                    lambda_new, 1, 0.0_dp, Btxlambda, 1)
+      END IF
+      v_new%array = v_new%array + eta/ngpts
+
+! output, reported as one converged iteration
+      CALL ps_implicit_output(1, 0.0_dp, 0.0_dp, outp_unit)
+      IF (PRESENT(electric_enthalpy)) THEN
+         CALL ps_implicit_compute_ehartree(ps_implicit_env%dielectric, density, ps_implicit_env%cstr_charge%array, &
+                                           v_new, ehartree, electric_enthalpy)
+         CALL ps_implicit_report_ehartree(ps_implicit_env, outp_unit, ehartree)
+         ps_implicit_env%ehartree = ehartree
+         ps_implicit_env%electric_enthalpy = electric_enthalpy
+      ELSE
+         IF (outp_unit > 0) WRITE (outp_unit, '(A1,/)')
+      END IF
+
+! verbose output
+      IF (poisson_env%parameters%dbc_params%verbose_output) THEN
+         IF (data_size /= 0) THEN
+            CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, ps_implicit_env%B, n_tiles_tot, &
+                       v_new1D, 1, 0.0_dp, Bxv, 1)
+         ELSE
+            Bxv = 0.0_dp
+         END IF
+         CALL pw_grid%para%group%sum(Bxv)
+         IF (outp_unit > 0) THEN
+            WRITE (outp_unit, '(T3,A,A)') "======== verbose ", REPEAT('=', 61)
+            WRITE (outp_unit, '(T20,A)') "Drgn       tile      vhartree      lambda "
+            WRITE (outp_unit, '(T19,A)') REPEAT('-', 46)
+            nt_tot = 1
+            DO ng = 1, n_contacts
+               DO nt = 1, ps_implicit_env%contacts(ng)%dirichlet_bc%n_tiles
+                  WRITE (outp_unit, '(T17,I6,5X,I6,3X,E13.4,E13.4)') ng, nt, Bxv(nt_tot), lambda_new(nt_tot)
+                  nt_tot = nt_tot + 1
+               END DO
+            END DO
+            WRITE (outp_unit, '(T3,A)') REPEAT('=', 78)
+         END IF
+      END IF
+
+      ps_implicit_env%times_called = ps_implicit_env%times_called + 1
+      CALL ps_implicit_print_convergence_msg(2, poisson_env%parameters%ps_implicit_params%max_iter, outp_unit)
+
+      IF (PRESENT(electric_enthalpy)) electric_enthalpy = ps_implicit_env%electric_enthalpy
+! no dielectric, so no polarization contribution to the Hamiltonian
+      CALL pw_zero(ps_implicit_env%v_eps)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE solve_mixed_periodic_vacuum
 
 ! **************************************************************************************************
 !> \brief  implicit Poisson solver for mixed boundary conditions (Neumann + Dirichlet)
@@ -1442,7 +1565,13 @@ CONTAINS
          IF (info /= 0) &
             CPABORT("Inversion of R failed!")
 
-         DEALLOCATE (QAinvxBt, Bxunit_vec, R, work_arr, ipiv)
+         ! the direct vacuum solver needs (\Delta^-1)*B^t at every call
+         IF (mixed_periodic_vacuum(poisson_params)) THEN
+            CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
+         ELSE
+            DEALLOCATE (QAinvxBt)
+         END IF
+         DEALLOCATE (Bxunit_vec, R, work_arr, ipiv)
 
          done_preparing = .TRUE.
          CALL pw_grid_orig%para%group%sum(done_preparing)
@@ -1901,8 +2030,7 @@ CONTAINS
 
       TYPE(dielectric_type), INTENT(IN), POINTER         :: dielectric
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: density
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :, :), &
-         INTENT(IN)                                      :: Btxlambda
+      REAL(dp), DIMENSION(:, :, :), INTENT(IN)           :: Btxlambda
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: v
       REAL(dp), INTENT(OUT)                              :: ehartree, electric_enthalpy
 
