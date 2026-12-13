@@ -1138,6 +1138,12 @@ CONTAINS
 
          CALL timeset(routineN, handle)
 
+         ! The derivatives only feed dvhartree and h_stress.
+         IF (.NOT. PRESENT(dvhartree) .AND. .NOT. PRESENT(h_stress)) THEN
+            CALL timestop(handle)
+            RETURN
+         END IF
+
          pw_pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
 
          DO i = 1, 3

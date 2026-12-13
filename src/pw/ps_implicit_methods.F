@@ -621,7 +621,13 @@ CONTAINS
          lambda0(:) = ps_implicit_env%initial_lambda
       END IF
 
-      g%array = fourpi*density%array/dielectric%eps%array
+      ! In vacuum eps is the pw_set(1.0) field from dielectric_create, never recomputed,
+      ! and x/1.0 == x, so the division is skipped.
+      IF (vacuum) THEN
+         g%array = fourpi*density%array
+      ELSE
+         g%array = fourpi*density%array/dielectric%eps%array
+      END IF
       g_avg = accurate_sum(g%array)/ngpts
 
       lambda_old(:) = lambda0

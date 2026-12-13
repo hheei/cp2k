@@ -1105,9 +1105,11 @@ static inline void cab_to_cxyz(const int la_max, const int la_min,
               const int ico = coset(lxa, lya, lza);
               const int jco = coset(lxb, lyb, lzb);
               const int cab_index = jco * ncoset(la_max) + ico; // [jco, ico]
+              // alpha[i][lb][la][l] is zero for l > la + lb, so those terms
+              // only add +-0 to sums that start at +0 and are skipped.
               for (int lzp = 0; lzp <= lza + lzb; lzp++) {
-                for (int lyp = 0; lyp <= lp - lza - lzb; lyp++) {
-                  for (int lxp = 0; lxp <= lp - lza - lzb - lyp; lxp++) {
+                for (int lyp = 0; lyp <= lya + lyb; lyp++) {
+                  for (int lxp = 0; lxp <= lxa + lxb; lxp++) {
                     const double p = alpha[0][lxb][lxa][lxp] *
                                      alpha[1][lyb][lya][lyp] *
                                      alpha[2][lzb][lza][lzp] * prefactor;
