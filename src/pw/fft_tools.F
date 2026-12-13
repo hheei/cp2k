@@ -38,6 +38,7 @@ MODULE fft_tools
    USE fft_plan,                        ONLY: fft_plan_type
    USE kinds,                           ONLY: dp,&
                                               dp_size,&
+                                              int_8,&
                                               sp
    USE mathconstants,                   ONLY: z_zero
    USE message_passing,                 ONLY: mp_cart_type,&
@@ -825,7 +826,7 @@ CONTAINS
          IF (test .OR. alltoall_sgl .OR. mg == 0) THEN
             sbuf = z_zero
             tbuf = z_zero
-         ELSE IF (sign == BWFFT .AND. SUM(nyzray) /= ny*nz) THEN
+         ELSE IF (sign == BWFFT .AND. SUM(INT(nyzray, KIND=int_8)) /= INT(ny, KIND=int_8)*INT(nz, KIND=int_8)) THEN
             tbuf = z_zero
          END IF
 

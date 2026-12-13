@@ -520,7 +520,7 @@ CONTAINS
             ! g-vector loops below overwrite all of c and the zero fill is dead.
             IF (.NOT. PRESENT(scale)) THEN
                IF (pw%pw_grid%grid_span /= FULLSPACE .OR. pw%pw_grid%spherical .OR. &
-                   SIZE(pw%pw_grid%gsq) /= SIZE(c)) c = z_zero
+                   SIZE(pw%pw_grid%gsq, KIND=int_8) /= SIZE(c, KIND=int_8)) c = z_zero
             END IF
 
             nmaps = 1
