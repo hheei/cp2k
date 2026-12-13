@@ -11,25 +11,12 @@
 MODULE realspace_grid_openpmd
 
 #ifdef __OPENPMD
-   USE cp_files, ONLY: close_file, &
-                       open_file
-   USE cp_log_handling, ONLY: cp_logger_get_default_io_unit
    USE cp_output_handling_openpmd, ONLY: cp_openpmd_get_value_unit_nr, &
                                          cp_openpmd_per_call_value_type
    USE kinds, ONLY: default_string_length, &
                     dp
-   USE message_passing, ONLY: &
-      file_amode_rdonly, file_offset, mp_comm_type, mp_file_descriptor_type, mp_file_type, &
-      mp_file_type_free, mp_file_type_hindexed_make_chv, mp_file_type_set_view_chv, &
-      mpi_character_size
-   USE physcon, ONLY: a_bohr, e_charge, seconds
-#if defined(__parallel)
-#if defined(__MPI_F08)
-   USE mpi_f08, ONLY: mpi_allreduce, mpi_integer, mpi_bxor, mpi_allgather
-#else
-   USE mpi, ONLY: mpi_allreduce, mpi_integer, mpi_bxor, mpi_allgather
-#endif
-#endif
+   USE message_passing, ONLY: mp_comm_type
+   USE physcon, ONLY: a_bohr, e_charge
 
    USE openpmd_api, ONLY: &
       openpmd_attributable_type, &
@@ -39,7 +26,6 @@ MODULE realspace_grid_openpmd
       openpmd_particle_species_type, &
       openpmd_record_component_type, &
       openpmd_record_type, openpmd_type_double, openpmd_type_int
-   USE pw_grid_types, ONLY: PW_MODE_LOCAL
    USE pw_types, ONLY: pw_r3d_rs_type
    USE util, ONLY: sort_unique
 
@@ -200,10 +186,10 @@ CONTAINS
 
       ! Resolve Spans for a second time to allow for internal reallocations in BP4 engine of ADIOS2
       DO k = 1, SIZE(dims)
-         write_buffers(k)%buffer = unresolved_write_buffers(k)%resolve_double(DEALLOCATE=.TRUE.)
+         write_buffers(k)%buffer => unresolved_write_buffers(k)%resolve_double(DEALLOCATE=.TRUE.)
       END DO
       IF (PRESENT(particles_zeff)) THEN
-         charge_write_buffer%buffer = unresolved_charge_write_buffer%resolve_double(DEALLOCATE=.TRUE.)
+         charge_write_buffer%buffer => unresolved_charge_write_buffer%resolve_double(DEALLOCATE=.TRUE.)
       END IF
       IF (do_write_data) THEN
          j = 1
@@ -313,13 +299,13 @@ CONTAINS
 
       CHARACTER(LEN=default_string_length)               :: my_title
       INTEGER                                            :: count1, count2, count3, handle, i, I1, &
-                                                            I2, I3, iat, L1, L2, L3, my_rank, &
-                                                            my_stride(3), np, num_atom_types, &
-                                                            num_pe, U1, U2, U3
+                                                            I2, I3, iat, L1, L2, L3, my_stride(3), &
+                                                            num_atom_types, U1, U2, U3
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_counts, atom_types
       INTEGER, DIMENSION(3)                              :: global_extent, local_extent, offset
       LOGICAL                                            :: be_silent, my_zero_tails, parallel_write
       REAL(KIND=dp), DIMENSION(3)                        :: grid_spacing
+      REAL(KIND=dp), DIMENSION(9)                        :: grid_vectors
       REAL(KIND=dp), POINTER                             :: write_buffer(:, :, :)
       TYPE(cp_openpmd_per_call_value_type)               :: openpmd_data
       TYPE(mp_comm_type)                                 :: gid
@@ -358,20 +344,19 @@ CONTAINS
       openpmd_data = cp_openpmd_get_value_unit_nr(unit_nr)
 
       CPASSERT(PRESENT(particles_z) .EQV. PRESENT(particles_r))
-      np = 0
       IF (PRESENT(particles_z)) THEN
          CALL pw_get_atom_types(particles_z, atom_types, atom_counts, num_atom_types)
          CPASSERT(SIZE(particles_z) == SIZE(particles_r, dim=2))
-         np = SIZE(particles_z)
       END IF
 
       DO i = 1, 3
-         ! Notes:
-         ! 1. This loses information on the rotation of the mesh, the mesh is stored
-         !    without reference to a global coordinate system
-         ! 2. This assumes that the coordinate system is not sheared
+         ! Standard openPMD Cartesian gridSpacing stores only scalar norms (losing shear/rotation).
          grid_spacing(i) = SQRT(SUM(pw%pw_grid%dh(:, i)**2))*REAL(my_stride(i), dp)
       END DO
+      ! Full strided voxel basis vectors in CP2K X/Y/Z order (units: Bohr, gridUnitSI = a_bohr).
+      grid_vectors(1:3) = pw%pw_grid%dh(:, 1)*REAL(my_stride(1), dp)
+      grid_vectors(4:6) = pw%pw_grid%dh(:, 2)*REAL(my_stride(2), dp)
+      grid_vectors(7:9) = pw%pw_grid%dh(:, 3)*REAL(my_stride(3), dp)
 
       IF (PRESENT(particles_z)) THEN
          IF (parallel_write) THEN
@@ -410,69 +395,73 @@ CONTAINS
 
       mesh = openpmd_data%iteration%get_mesh(TRIM(openpmd_data%name_prefix))
       CALL mesh%set_axis_labels(["x", "y", "z"])
-      CALL mesh%set_position([0.5_dp, 0.5_dp, 0.5_dp])
+      CALL mesh%set_position([0.0_dp, 0.0_dp, 0.0_dp])
       CALL mesh%set_grid_global_offset([0._dp, 0._dp, 0._dp])
       CALL mesh%set_grid_spacing(grid_spacing)
       CALL mesh%set_grid_unit_SI(a_bohr)
       CALL mesh%set_unit_dimension(openpmd_data%unit_dimension)
+      ! Store the full 3x3 strided voxel step vectors in Bohr (gridUnitSI = a_bohr)
+      ! in flattened [v1x,v1y,v1z, v2x,v2y,v2z, v3x,v3y,v3z] order so non-orthorhombic
+      ! cells retain shear and rotation beyond scalar gridSpacing.
+      attr = mesh%as_attributable()
+      CALL attr%set_attribute_vec_double("cp2k_grid_vectors", grid_vectors)
       scalar_mesh = mesh%as_record_component()
       CALL scalar_mesh%set_unit_SI(openpmd_data%unit_si)
       CALL scalar_mesh%reset_dataset(openpmd_type_double, global_extent)
 
-      ! shortcut
-      ! need to adjust L1/U1 for uneven distributions across MPI ranks
-      ! (when working with a stride, we might have to skip the first n values)
-      ! so keep this consistent with the offset and local_extent computed above
-      ! L1 = pw%pw_grid%bounds_local(1, 1)
+      ! Adjust L1:L3 and U1:U3 consistently with the global strided lattice,
+      ! offset, and local_extent so uneven MPI decompositions sample the exact
+      ! global strided indices on every axis without buffer overruns.
       L1 = pw%pw_grid%bounds(1, 1) + offset(1)*my_stride(1)
-      L2 = pw%pw_grid%bounds_local(1, 2)
-      L3 = pw%pw_grid%bounds_local(1, 3)
+      L2 = pw%pw_grid%bounds(1, 2) + offset(2)*my_stride(2)
+      L3 = pw%pw_grid%bounds(1, 3) + offset(3)*my_stride(3)
       ! offset + local_extent is the start index for the next rank already
       ! since the indexes are inclusive, subtract 1 from the boundary index
       U1 = pw%pw_grid%bounds(1, 1) + (offset(1) + local_extent(1) - 1)*my_stride(1)
-      U2 = pw%pw_grid%bounds_local(2, 2)
-      U3 = pw%pw_grid%bounds_local(2, 3)
-
-      my_rank = pw%pw_grid%para%group%mepos
-      num_pe = pw%pw_grid%para%group%num_pe
+      U2 = pw%pw_grid%bounds(1, 2) + (offset(2) + local_extent(2) - 1)*my_stride(2)
+      U3 = pw%pw_grid%bounds(1, 3) + (offset(3) + local_extent(3) - 1)*my_stride(3)
 
       IF (ALL(my_stride == 1)) THEN
-         CALL scalar_mesh%store_chunk(pw%array(L1:U1, L2:U2, L3:U3), offset)
-         ! Are there some conditions under which we can skip this flush?
+         IF (ALL(local_extent > 0)) THEN
+            CALL scalar_mesh%store_chunk(pw%array(L1:U1, L2:U2, L3:U3), offset)
+         END IF
+         ! Collective flush must run on all MPI ranks even when a rank has an empty chunk
          attr = openpmd_data%iteration%as_attributable()
          CALL attr%series_flush("hdf5.independent_stores = false")
       ELSE
-         count3 = 0
-         DO I3 = L3, U3, my_stride(3)
-            ! maybe add an overload to provide `buf` here for HDF5, might have better performance
-            ! for intermittent flushing
-            ! or just call the buffer in the outer function if memory is no problem...
-            unresolved_write_buffer = scalar_mesh%store_chunk_span_3d_double( &
-                                      [offset(1), offset(2), offset(3) + count3], &
-                                      [local_extent(1), local_extent(2), 1])
-            write_buffer => unresolved_write_buffer%resolve_double(DEALLOCATE=.TRUE.)
+         IF (ALL(local_extent > 0)) THEN
+            count3 = 0
+            DO I3 = L3, U3, my_stride(3)
+               ! maybe add an overload to provide `buf` here for HDF5, might have better performance
+               ! for intermittent flushing
+               ! or just call the buffer in the outer function if memory is no problem...
+               unresolved_write_buffer = scalar_mesh%store_chunk_span_3d_double( &
+                                         [offset(1), offset(2), offset(3) + count3], &
+                                         [local_extent(1), local_extent(2), 1])
+               write_buffer => unresolved_write_buffer%resolve_double(DEALLOCATE=.TRUE.)
 
-            ! Sanity checks: ensure buffer is associated and matches expected shape
-            CPASSERT(ASSOCIATED(write_buffer))
-            CPASSERT(SIZE(write_buffer, 1) == local_extent(1))
-            CPASSERT(SIZE(write_buffer, 2) == local_extent(2))
-            CPASSERT(SIZE(write_buffer, 3) == 1)
+               ! Sanity checks: ensure buffer is associated and matches expected shape
+               CPASSERT(ASSOCIATED(write_buffer))
+               CPASSERT(SIZE(write_buffer, 1) == local_extent(1))
+               CPASSERT(SIZE(write_buffer, 2) == local_extent(2))
+               CPASSERT(SIZE(write_buffer, 3) == 1)
 
-            count2 = 0
-            DO I2 = L2, U2, my_stride(2)
-               ! This loop deals with ray (:, count2, count3) of the local subspace
-               ! The write buffer itself has been allocated for slice (:, :, count3)
-               count1 = 0
-               DO I1 = L1, U1, my_stride(1)
-                  write_buffer(count1 + 1, count2 + 1, 1) = pw%array(I1, I2, I3)
-                  ! Debug: print the target indices in write_buffer to the command line
-                  ! WRITE(*,*) 'write_buffer index:', count1 + 1, ',', count2 + 1, ',', 1
-                  count1 = count1 + 1
+               count2 = 0
+               DO I2 = L2, U2, my_stride(2)
+                  ! This loop deals with ray (:, count2, count3) of the local subspace
+                  ! The write buffer itself has been allocated for slice (:, :, count3)
+                  count1 = 0
+                  DO I1 = L1, U1, my_stride(1)
+                     write_buffer(count1 + 1, count2 + 1, 1) = pw%array(I1, I2, I3)
+                     ! Debug: print the target indices in write_buffer to the command line
+                     ! WRITE(*,*) 'write_buffer index:', count1 + 1, ',', count2 + 1, ',', 1
+                     count1 = count1 + 1
+                  END DO
+                  count2 = count2 + 1
                END DO
-               count2 = count2 + 1
+               count3 = count3 + 1
             END DO
-            count3 = count3 + 1
-         END DO
+         END IF
       END IF
 
       CALL timestop(handle)

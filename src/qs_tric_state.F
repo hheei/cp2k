@@ -33,6 +33,7 @@ MODULE qs_tric_state
         add_last_symbolic, cp_add_iter_level, cp_iterate, cp_p_file, cp_p_file_each, cp_p_file_if, &
         cp_print_key_finished_output, cp_print_key_should_output, cp_print_key_unit_nr, &
         cp_printkey_is_on, cp_rm_iter_level
+   USE cp_output_handling_openpmd,      ONLY: cp_openpmd_close_iterations
    USE input_constants,                 ONLY: do_ddapc_constraint,&
                                               outer_scf_ddapc_constraint,&
                                               outer_scf_s2_constraint,&
@@ -330,7 +331,8 @@ CONTAINS
       IF (state%cubes_eligible) THEN
          state%need_e_density_grid = print_key_could_output(logger, input, "DFT%PRINT%E_DENSITY_CUBE") .OR. &
                                      print_key_could_output(logger, input, "DFT%PRINT%E_DENSITY_OPENPMD")
-         state%need_v_hartree_grid = print_key_could_output(logger, input, "DFT%PRINT%V_HARTREE_CUBE")
+         state%need_v_hartree_grid = print_key_could_output(logger, input, "DFT%PRINT%V_HARTREE_CUBE") .OR. &
+                                     print_key_could_output(logger, input, "DFT%PRINT%V_HARTREE_OPENPMD")
       ELSE
          state%need_e_density_grid = .FALSE.
          state%need_v_hartree_grid = .FALSE.
@@ -423,7 +425,8 @@ CONTAINS
 
       INTEGER                                            :: add_last, handle
       LOGICAL                                            :: do_cube, do_openpmd, my_finalize, &
-                                                            should_write_e, should_write_v
+                                                            should_write_e, should_write_v, &
+                                                            wrote_openpmd
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(section_vals_type), POINTER                   :: input, pk
 
@@ -436,6 +439,7 @@ CONTAINS
 
       my_finalize = .FALSE.
       IF (PRESENT(is_finalize)) my_finalize = is_finalize
+      wrote_openpmd = .FALSE.
 
       NULLIFY (input, pk, logger)
       logger => cp_get_default_logger()
@@ -450,38 +454,51 @@ CONTAINS
                                                           "DFT%PRINT%E_DENSITY_OPENPMD"), cp_p_file)
             should_write_e = do_cube .OR. do_openpmd
             IF (should_write_e .AND. my_finalize .AND. state%last_e_dens_its == accepted_its) THEN
-               IF (do_cube) THEN
+               IF (do_openpmd .AND. .NOT. do_cube) THEN
+                  should_write_e = .FALSE.
+               ELSE IF (do_cube .AND. .NOT. do_openpmd) THEN
                   pk => section_vals_get_subs_vals(input, "DFT%PRINT%E_DENSITY_CUBE")
-               ELSE
-                  pk => section_vals_get_subs_vals(input, "DFT%PRINT%E_DENSITY_OPENPMD")
+                  CALL section_vals_val_get(pk, "ADD_LAST", i_val=add_last)
+                  IF (add_last /= add_last_symbolic) should_write_e = .FALSE.
                END IF
-               CALL section_vals_val_get(pk, "ADD_LAST", i_val=add_last)
-               IF (add_last /= add_last_symbolic) should_write_e = .FALSE.
             END IF
             IF (should_write_e) THEN
                CALL qs_scf_post_e_density_cube(qs_env)
                state%last_e_dens_its = accepted_its
+               IF (do_openpmd) wrote_openpmd = .TRUE.
             END IF
          END IF
 
-         ! V_HARTREE_CUBE
+         ! V_HARTREE_CUBE / V_HARTREE_OPENPMD
          IF (state%need_v_hartree_grid) THEN
-            should_write_v = BTEST(cp_print_key_should_output(logger%iter_info, input, &
-                                                              "DFT%PRINT%V_HARTREE_CUBE"), cp_p_file)
+            do_cube = BTEST(cp_print_key_should_output(logger%iter_info, input, &
+                                                       "DFT%PRINT%V_HARTREE_CUBE"), cp_p_file)
+            do_openpmd = BTEST(cp_print_key_should_output(logger%iter_info, input, &
+                                                          "DFT%PRINT%V_HARTREE_OPENPMD"), cp_p_file)
+            should_write_v = do_cube .OR. do_openpmd
             IF (should_write_v .AND. my_finalize .AND. state%last_v_hart_its == accepted_its) THEN
-               pk => section_vals_get_subs_vals(input, "DFT%PRINT%V_HARTREE_CUBE")
-               CALL section_vals_val_get(pk, "ADD_LAST", i_val=add_last)
-               IF (add_last /= add_last_symbolic) should_write_v = .FALSE.
+               IF (do_openpmd .AND. .NOT. do_cube) THEN
+                  should_write_v = .FALSE.
+               ELSE IF (do_cube .AND. .NOT. do_openpmd) THEN
+                  pk => section_vals_get_subs_vals(input, "DFT%PRINT%V_HARTREE_CUBE")
+                  CALL section_vals_val_get(pk, "ADD_LAST", i_val=add_last)
+                  IF (add_last /= add_last_symbolic) should_write_v = .FALSE.
+               END IF
             END IF
             IF (should_write_v) THEN
                CALL qs_scf_post_v_hartree_cube(qs_env)
                state%last_v_hart_its = accepted_its
+               IF (do_openpmd) wrote_openpmd = .TRUE.
             END IF
          END IF
       END IF
 
       IF (state%need_wfn_output) THEN
          CALL write_accepted_wfn(qs_env, state, accepted_its, my_finalize)
+      END IF
+
+      IF (wrote_openpmd) THEN
+         CALL cp_openpmd_close_iterations()
       END IF
 
       CALL timestop(handle)

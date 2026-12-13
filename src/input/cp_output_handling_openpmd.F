@@ -347,11 +347,15 @@ CONTAINS
       END IF
 
       IF (.NOT. has_root) THEN
-         root = TRIM(logger%iter_info%project_name)
+         IF (outName /= "") THEN
+            root = TRIM(logger%iter_info%project_name)//"-"//TRIM(outName)
+         ELSE
+            root = TRIM(logger%iter_info%project_name)
+         END IF
       ELSE IF (outName == "") THEN
          root = outPath(1:my_ind1)//TRIM(logger%iter_info%project_name)
       ELSE
-         root = outPath(1:my_ind1)
+         root = outPath(1:my_ind1)//TRIM(outName)
       END IF
 
       filename = ADJUSTL(TRIM(root)//"_"//TRIM(openpmd_basename)//TRIM(extension))

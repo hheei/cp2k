@@ -146,6 +146,11 @@ int openPMD_attributable_set_attribute_vec_int(openPMD_Attributable attr,
                                                char const *attr_name,
                                                int const *begin, int length);
 
+void openPMD_attributable_set_attribute_vec_double(openPMD_Attributable attr,
+                                                   char const *attr_name,
+                                                   double const *begin,
+                                                   int length);
+
 int openPMD_attributable_set_attribute_vec_string(openPMD_Attributable attr,
                                                   char const *attr_name,
                                                   char const **begin,
@@ -210,6 +215,12 @@ int openPMD_Mesh_upcast_to_MeshRecordComponent(
     openPMD_Mesh mesh,
     // out
     openPMD_MeshRecordComponent *mrc);
+
+void openPMD_Mesh_upcast_to_Attributable(
+    // in
+    openPMD_Mesh mesh,
+    // out
+    openPMD_Attributable *attr);
 
 int openPMD_Mesh_set_axis_labels(
     // in
@@ -348,6 +359,7 @@ char *openPMD_json_merge(char const *into, char const *from,
 #include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -709,6 +721,15 @@ int openPMD_attributable_set_attribute_vec_int(openPMD_Attributable attr,
   return 0;
 }
 
+void openPMD_attributable_set_attribute_vec_double(openPMD_Attributable attr,
+                                                   char const *attr_name,
+                                                   double const *begin,
+                                                   int length) {
+  auto attributable = reinterpret_cast<openPMD::Attributable *>(attr);
+  attributable->setAttribute(
+      attr_name, std::vector<double>{begin, begin + size_t(length)});
+}
+
 int openPMD_attributable_set_attribute_vec_string(openPMD_Attributable attr,
                                                   char const *attr_name,
                                                   char const **begin,
@@ -808,6 +829,15 @@ int openPMD_Mesh_upcast_to_MeshRecordComponent(
       mesh, mrc);
 }
 
+void openPMD_Mesh_upcast_to_Attributable(
+    // in
+    openPMD_Mesh mesh,
+    // out
+    openPMD_Attributable *attr) {
+  (void)implementation::do_upcast<openPMD::Mesh, openPMD::Attributable>(mesh,
+                                                                        attr);
+}
+
 int openPMD_Mesh_set_axis_labels(
     // in
     openPMD_Mesh mesh_param, char const **labels, int len_labels, int invert) {
@@ -856,9 +886,21 @@ int openPMD_Mesh_setUnitDimension(
     // in
     openPMD_Mesh mesh_param, double const *unitDimension) {
   auto mesh = reinterpret_cast<openPMD::Mesh *>(mesh_param);
+#if OPENPMDAPI_VERSION_GE(0, 17, 0)
   std::array<double, 7> unitDim{};
   std::copy_n(unitDimension, 7, unitDim.begin());
   mesh->setUnitDimension(unitDim);
+#else
+  std::map<openPMD::UnitDimension, double> unitDim{
+      {openPMD::UnitDimension::L, unitDimension[0]},
+      {openPMD::UnitDimension::M, unitDimension[1]},
+      {openPMD::UnitDimension::T, unitDimension[2]},
+      {openPMD::UnitDimension::I, unitDimension[3]},
+      {openPMD::UnitDimension::theta, unitDimension[4]},
+      {openPMD::UnitDimension::N, unitDimension[5]},
+      {openPMD::UnitDimension::J, unitDimension[6]}};
+  mesh->setUnitDimension(unitDim);
+#endif
   return 0;
 }
 
@@ -1010,9 +1052,21 @@ int openPMD_Record_setUnitDimension(
     // in
     openPMD_Record record_param, double const *unitDimension) {
   auto record = reinterpret_cast<openPMD::Record *>(record_param);
+#if OPENPMDAPI_VERSION_GE(0, 17, 0)
   std::array<double, 7> unitDim{};
   std::copy_n(unitDimension, 7, unitDim.begin());
   record->setUnitDimension(unitDim);
+#else
+  std::map<openPMD::UnitDimension, double> unitDim{
+      {openPMD::UnitDimension::L, unitDimension[0]},
+      {openPMD::UnitDimension::M, unitDimension[1]},
+      {openPMD::UnitDimension::T, unitDimension[2]},
+      {openPMD::UnitDimension::I, unitDimension[3]},
+      {openPMD::UnitDimension::theta, unitDimension[4]},
+      {openPMD::UnitDimension::N, unitDimension[5]},
+      {openPMD::UnitDimension::J, unitDimension[6]}};
+  record->setUnitDimension(unitDim);
+#endif
   return 0;
 }
 

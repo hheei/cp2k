@@ -681,8 +681,10 @@ CONTAINS
 
       ! Print the hartree potential
       IF (BTEST(cp_print_key_should_output(logger%iter_info, input, &
-                                           "DFT%PRINT%V_HARTREE_CUBE"), cp_p_file)) THEN
-         CPWARN("V_HARTREE_CUBE not implemented for Semi-Empirical calculations!")
+                                           "DFT%PRINT%V_HARTREE_CUBE"), cp_p_file) .OR. &
+          BTEST(cp_print_key_should_output(logger%iter_info, input, &
+                                           "DFT%PRINT%V_HARTREE_OPENPMD"), cp_p_file)) THEN
+         CPWARN("V_HARTREE_CUBE/V_HARTREE_OPENPMD not implemented for Semi-Empirical calculations!")
       END IF
 
       ! Print the XC potential

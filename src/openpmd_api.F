@@ -74,7 +74,9 @@ MODULE openpmd_api
    #:set dataset_types_f = ['REAL(kind=dp)']
    #:set dataset_types_enum = ['double']
    #:set dimensions = [1, 2, 3]
-   #:set upcasts = [("Series", "Attributable"), ("Iteration", "Attributable"), ("RecordComponent", "Attributable"), ("Mesh", "RecordComponent"), ("Record", "RecordComponent"), ("Mesh", "MeshRecordComponent"), ("MeshRecordComponent", "RecordComponent")]
+   #:set upcasts = [("Series", "Attributable"), ("Iteration", "Attributable"), ("RecordComponent", "Attributable"), &
+      ("Mesh", "RecordComponent"), ("Record", "RecordComponent"), ("Mesh", "MeshRecordComponent"), &
+      ("MeshRecordComponent", "RecordComponent"), ("Mesh", "Attributable")]
    #:set fortran_names = {"RecordComponent": "record_component", "MeshRecordComponent": "mesh_record_component"}
 
    TYPE openpmd_attributable_type
@@ -82,6 +84,7 @@ MODULE openpmd_api
       TYPE(C_PTR) :: c_ptr = C_NULL_PTR
    CONTAINS
       PROCEDURE, PUBLIC :: set_attribute_vec_int => openpmd_attributable_set_attribute_vec_int
+      PROCEDURE, PUBLIC :: set_attribute_vec_double => openpmd_attributable_set_attribute_vec_double
       PROCEDURE, PUBLIC :: series_flush => openpmd_attributable_series_flush
    END TYPE openpmd_attributable_type
 
@@ -116,6 +119,7 @@ MODULE openpmd_api
       PRIVATE
       TYPE(C_PTR) :: c_ptr = C_NULL_PTR
    CONTAINS
+      PROCEDURE, PUBLIC :: as_attributable => openpmd_mesh_as_attributable
       PROCEDURE, PUBLIC :: as_record_component => openpmd_mesh_as_record_component
       PROCEDURE, PUBLIC :: set_axis_labels => openpmd_mesh_set_axis_labels
       PROCEDURE, PUBLIC :: set_grid_global_offset => openpmd_mesh_set_grid_global_offset
@@ -586,6 +590,40 @@ MODULE openpmd_api
             this%c_ptr, name//C_NULL_CHAR, C_LOC(vec(1)), size_)
 
       END SUBROUTINE openpmd_attributable_set_attribute_vec_int
+
+! **************************************************************************************************
+!> \brief ...
+!> \param this ...
+!> \param name ...
+!> \param vec ...
+! **************************************************************************************************
+      SUBROUTINE openpmd_attributable_set_attribute_vec_double(this, name, vec)
+         CLASS(openpmd_attributable_type)                   :: this
+         CHARACTER(len=*), INTENT(IN)                       :: name
+         REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: vec
+
+         INTEGER(kind=C_INT)                                :: size_
+         INTERFACE
+            SUBROUTINE openpmd_c_attributable_set_attribute_vec_double(attributable, name, vec, length) &
+               BIND(C, NAME="openPMD_attributable_set_attribute_vec_double")
+               IMPORT :: C_CHAR, C_DOUBLE, C_INT, C_PTR
+               TYPE(C_PTR), VALUE :: attributable
+               CHARACTER(kind=C_CHAR), DIMENSION(*) :: name
+               REAL(kind=C_DOUBLE), DIMENSION(*), INTENT(IN) :: vec
+               INTEGER(kind=C_INT), VALUE :: length
+            END SUBROUTINE openpmd_c_attributable_set_attribute_vec_double
+         END INTERFACE
+
+         size_ = SIZE(vec, KIND=C_INT)
+         IF (size_ > 0) THEN
+            CALL openpmd_c_attributable_set_attribute_vec_double( &
+               this%c_ptr, name//C_NULL_CHAR, REAL(vec, KIND=C_DOUBLE), size_)
+         ELSE
+            CALL openpmd_c_attributable_set_attribute_vec_double( &
+               this%c_ptr, name//C_NULL_CHAR, [0.0_C_DOUBLE], 0_C_INT)
+         END IF
+
+      END SUBROUTINE openpmd_attributable_set_attribute_vec_double
 
       SUBROUTINE openpmd_attributable_series_flush(this, backendconfig)
          CLASS(openpmd_attributable_type)                   :: this

@@ -566,6 +566,12 @@ CONTAINS
          END IF
       END IF
 
+      ! V_Hartree openPMD FILE
+      print_key => section_vals_get_subs_vals(print_section, "V_HARTREE_OPENPMD")
+      IF (BTEST(cp_print_key_should_output(logger%iter_info, print_key), cp_p_file)) THEN
+         CPWARN("V_HARTREE_OPENPMD not implemented for TB methods.")
+      END IF
+
       ! EFIELD CUBE FILE
       print_key => section_vals_get_subs_vals(print_section, "EFIELD_CUBE")
       IF (BTEST(cp_print_key_should_output(logger%iter_info, print_key), cp_p_file)) THEN

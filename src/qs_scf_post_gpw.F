@@ -235,7 +235,9 @@ MODULE qs_scf_post_gpw
       str_elf_cubes = "PRINT%ELF_CUBE", &
       str_elf_openpmd = "PRINT%ELF_OPENPMD", &
       str_e_density_cubes = "PRINT%E_DENSITY_CUBE", &
-      str_e_density_openpmd = "PRINT%E_DENSITY_OPENPMD"
+      str_e_density_openpmd = "PRINT%E_DENSITY_OPENPMD", &
+      str_v_hartree_cubes = "PRINT%V_HARTREE_CUBE", &
+      str_v_hartree_openpmd = "PRINT%V_HARTREE_OPENPMD"
 
    INTEGER, PARAMETER :: grid_output_cubes = 1, grid_output_openpmd = 2
 
@@ -245,9 +247,12 @@ MODULE qs_scf_post_gpw
                                              [0, 0, 0, 0, 0, 0, 0]
    REAL(kind=dp), DIMENSION(7), PARAMETER :: openpmd_unit_dimension_wavefunction = &
                                              [-1.5_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp]
+   REAL(kind=dp), DIMENSION(7), PARAMETER :: openpmd_unit_dimension_potential = &
+                                             [2.0_dp, 1.0_dp, -3.0_dp, -1.0_dp, 0.0_dp, 0.0_dp, 0.0_dp]
    REAL(kind=dp), PARAMETER :: openpmd_unit_si_density = a_bohr**(-3)
    REAL(kind=dp), PARAMETER :: openpmd_unit_si_dimensionless = 1.0_dp
    REAL(kind=dp), PARAMETER :: openpmd_unit_si_wavefunction = a_bohr**(-1.5_dp)
+   REAL(kind=dp), PARAMETER :: openpmd_unit_si_potential = evolt
 
    ! Generic information on whether a certain output section has been activated
    ! or not, and on whether it has been activated in the Cube or openPMD variant.
@@ -4277,14 +4282,15 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'qs_scf_post_v_hartree_cube'
 
-      CHARACTER(LEN=default_path_length)                 :: my_pos_cube
+      CHARACTER(LEN=default_path_length)                 :: mpi_filename, my_pos_cube
       INTEGER                                            :: handle, iat, iatom, ikind, nat, natom, &
-                                                            nkind, unit_nr
+                                                            nkind, output_unit, unit_nr
       LOGICAL                                            :: append_cube, mpi_io
-      REAL(KIND=dp)                                      :: udvol, zeff
+      REAL(KIND=dp)                                      :: max_file_size_mb, udvol, zeff
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: zcharge
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(cp_section_key)                               :: v_hartree_section
       TYPE(particle_list_type), POINTER                  :: particles
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
@@ -4300,12 +4306,13 @@ CONTAINS
 
       CPASSERT(ASSOCIATED(qs_env))
       logger => cp_get_default_logger()
+      output_unit = cp_logger_get_default_io_unit(logger)
 
       CALL get_qs_env(qs_env=qs_env, input=input)
 
       ! Print the hartree potential
-      IF (BTEST(cp_print_key_should_output(logger%iter_info, input, &
-                                           "DFT%PRINT%V_HARTREE_CUBE"), cp_p_file)) THEN
+      v_hartree_section = cube_or_openpmd(input, str_v_hartree_cubes, str_v_hartree_openpmd, logger)
+      IF (v_hartree_section%do_output) THEN
          CALL get_qs_env(qs_env=qs_env, &
                          atomic_kind_set=atomic_kind_set, &
                          qs_kind_set=qs_kind_set, &
@@ -4330,25 +4337,41 @@ CONTAINS
          CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
          CALL auxbas_pw_pool%create_pw(aux_r)
 
-         append_cube = section_get_lval(input, "DFT%PRINT%V_HARTREE_CUBE%APPEND")
+         append_cube = .FALSE.
+         max_file_size_mb = 0.0_dp
+         IF (v_hartree_section%do_cubes()) THEN
+            append_cube = section_get_lval(input, "DFT%PRINT%V_HARTREE_CUBE%APPEND")
+            max_file_size_mb = section_get_rval(dft_section, "PRINT%V_HARTREE_CUBE%MAX_FILE_SIZE_MB")
+         END IF
          my_pos_cube = "REWIND"
          IF (append_cube) THEN
             my_pos_cube = "APPEND"
          END IF
          mpi_io = .TRUE.
-         unit_nr = cp_print_key_unit_nr(logger, input, "DFT%PRINT%V_HARTREE_CUBE", &
-                                        extension=".cube", middle_name="v_hartree", file_position=my_pos_cube, mpi_io=mpi_io)
+         mpi_filename = ""
+         unit_nr = v_hartree_section%print_key_unit_nr( &
+                   logger, input, v_hartree_section%absolute_section_key, &
+                   extension=".cube", middle_name="v_hartree", file_position=my_pos_cube, mpi_io=mpi_io, &
+                   fout=mpi_filename, &
+                   openpmd_basename="dft-v-hartree", &
+                   openpmd_unit_dimension=openpmd_unit_dimension_potential, &
+                   openpmd_unit_si=openpmd_unit_si_potential, &
+                   sim_time=qs_env%sim_time)
+         IF (v_hartree_section%do_openpmd() .AND. output_unit > 0) THEN
+            CALL print_density_output_message(output_unit, "The Hartree potential", &
+                                              v_hartree_section, mpi_filename)
+         END IF
          udvol = 1.0_dp/v_hartree_rspace%pw_grid%dvol
 
          CALL pw_copy(v_hartree_rspace, aux_r)
          CALL pw_scale(aux_r, udvol)
 
-         CALL cp_pw_to_cube(aux_r, unit_nr, "HARTREE POTENTIAL", particles=particles, zeff=zcharge, &
-                            stride=section_get_ivals(dft_section, "PRINT%V_HARTREE_CUBE%STRIDE"), &
-                            max_file_size_mb=section_get_rval(dft_section, "PRINT%V_HARTREE_CUBE%MAX_FILE_SIZE_MB"), &
-                            mpi_io=mpi_io)
-         CALL cp_print_key_finished_output(unit_nr, logger, input, &
-                                           "DFT%PRINT%V_HARTREE_CUBE", mpi_io=mpi_io)
+         CALL v_hartree_section%write_pw( &
+            aux_r, unit_nr, "HARTREE POTENTIAL", particles=particles, zeff=zcharge, &
+            stride=section_get_ivals(dft_section, v_hartree_section%concat_to_relative("%STRIDE")), &
+            max_file_size_mb=max_file_size_mb, mpi_io=mpi_io)
+         CALL v_hartree_section%print_key_finished_output( &
+            unit_nr, logger, input, v_hartree_section%absolute_section_key, mpi_io=mpi_io)
 
          CALL auxbas_pw_pool%give_back_pw(aux_r)
          DEALLOCATE (zcharge)
