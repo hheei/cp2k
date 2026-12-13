@@ -1,7 +1,8 @@
 # Reference-source notices
 
-The C numerical implementation ports behavior from the local `tric-plugin`
-reference fce401c53a17b0155e01f67ed7e644e3cd387a5f and geomeTRIC 1.1.1:
+The optimizer was rewritten in C and extended for CP2K. Numerical references
+include `tric-plugin` at fce401c53a17b0155e01f67ed7e644e3cd387a5f and
+[geomeTRIC](https://github.com/leeping/geomeTRIC) 1.1.1 for
 translation/rotation coordinates, quaternion derivatives, primitive coordinates,
 initial Hessians, and trust-region updates. It also uses covalent-radius data
 from ASE and geomeTRIC. No Python runtime is linked into libtric.

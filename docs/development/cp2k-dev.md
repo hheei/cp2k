@@ -4,10 +4,9 @@
 development builds and change-aware testing against an existing CMake/Ninja
 build tree.
 
-It complements — and never replaces or modifies — `tools/build_utils/local-build.sh`
-(or any host-specific CMake configure/install workflow). `cp2k-dev` never clears
-CMake caches, never runs `cmake --install`, and never rebuilds external
-dependencies such as DBCSR or Libxc.
+Configure the build and its dependencies separately. `cp2k-dev` never clears
+CMake caches, runs `cmake --install`, or rebuilds external dependencies such
+as DBCSR or Libxc.
 
 ## Prerequisites
 
@@ -33,7 +32,7 @@ or hardcoded CPU counts:
    against the cached launcher emits a warning).
 4. **Build & shared resource locking (no daemon)**:
    - Builds (`cmake --build`) acquire an exclusive POSIX `flock` (`LOCK_EX`) on
-     `<build-parent>/local.lock` (matching `local-build.sh`) when present, or
+     `<build-parent>/local.lock` when present, or
      `<build-dir>/.cp2k-dev.lock` otherwise.
    - Test executions against a build tree acquire a shared `flock` (`LOCK_SH`)
      on the build lock, plus exclusive `flock` locks on
