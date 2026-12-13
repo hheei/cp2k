@@ -2,10 +2,10 @@
 
 Develop and integrate selected updates from `upstream` (cp2k/cp2k) in
 `2026.2.1-debug`. Run tests locally and check that upstream merges have not
-restored CI configuration. Fast-forward `my/2026.2.1` to a tested commit and
+restored CI configuration. Fast-forward `main` to a tested commit and
 publish that branch to `origin` (hheei/cp2k).
 
-In each production worktree, run `git merge --ff-only my/2026.2.1` when ready
+In each production worktree, run `git merge --ff-only main` when ready
 to update `2026.2.1-cpu` or `2026.2.1-amd-cuda`. Keep the three local worktrees
 at `<cp2k-root>/source/<branch>/worktree` so promotion preserves their build
 trees. The published branch needs no separate build directory.
