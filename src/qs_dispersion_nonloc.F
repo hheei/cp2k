@@ -191,9 +191,14 @@ CONTAINS
 !> \param xc_pw_pool ...
 !> \param para_env ...
 !> \param virial ...
+!> \param drho_tot optional gradient of the total density, as computed for the XC functional
+!>        on the same grid from rho_g (XC_DERIV PW, no smoothing, no core density), in the
+!>        storage order of the local grid; if allocated it is used (and deallocated) instead
+!>        of transforming the gradient again
 ! **************************************************************************************************
    SUBROUTINE calculate_dispersion_nonloc(vxc_rho, rho_r, rho_g, edispersion, &
-                                          dispersion_env, energy_only, pw_pool, xc_pw_pool, para_env, virial)
+                                          dispersion_env, energy_only, pw_pool, xc_pw_pool, para_env, virial, &
+                                          drho_tot)
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_rho, rho_r
       TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER        :: rho_g
       REAL(KIND=dp), INTENT(OUT)                         :: edispersion
@@ -202,6 +207,8 @@ CONTAINS
       TYPE(pw_pool_type), POINTER                        :: pw_pool, xc_pw_pool
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(virial_type), OPTIONAL, POINTER               :: virial
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
+         INTENT(INOUT), OPTIONAL                         :: drho_tot
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'calculate_dispersion_nonloc'
 
@@ -209,7 +216,8 @@ CONTAINS
                                                             np, nspin, s
       INTEGER(int_4), ALLOCATABLE                        :: spline_bin(:)
       INTEGER, DIMENSION(1:3)                            :: hi, lo
-      LOGICAL                                            :: same_xc_grid, stream_thetas, use_virial
+      LOGICAL                                            :: have_drho, same_xc_grid, stream_thetas, &
+                                                            use_virial
       REAL(KIND=dp)                                      :: b_value, beta, const, Ec_nl, sumnp
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dq0_dgradrho, dq0_drho, hpot, potential, &
                                                             q0, rho
@@ -254,7 +262,16 @@ CONTAINS
       ! total density and its gradient; all three are linear in the spin densities,
       ! so the spins are summed in reciprocal space first
       np = SIZE(tmp_r%array)
-      ALLOCATE (rho(np), drho(np, 3)) !in the following loops, rho and drho _will_ have the same bounds
+      have_drho = .FALSE.
+      IF (PRESENT(drho_tot)) have_drho = ALLOCATED(drho_tot)
+      IF (have_drho) THEN
+         ! the gradient the XC part computed from the same rho_g on this grid
+         CPASSERT(SIZE(drho_tot, 1) == np .AND. SIZE(drho_tot, 2) == 3)
+         CALL MOVE_ALLOC(drho_tot, drho)
+         ALLOCATE (rho(np))
+      ELSE
+         ALLOCATE (rho(np), drho(np, 3)) !in the following loops, rho and drho _will_ have the same bounds
+      END IF
       ! the point index s of rho, drho, thetas, potential and hpot is the storage order of tmp_r
       tmp_r1d(1:np) => tmp_r%array
       lo(:) = LBOUND(tmp_r%array)
@@ -271,15 +288,17 @@ CONTAINS
          rho(s) = tmp_r1d(s)
       END DO
 !$OMP END PARALLEL DO
-      DO idir = 1, 3
-         CALL pw_copy_derive(rho_tot_g, tmp_g, idir)
-         CALL pw_transfer(tmp_g, tmp_r)
+      IF (.NOT. have_drho) THEN
+         DO idir = 1, 3
+            CALL pw_copy_derive(rho_tot_g, tmp_g, idir)
+            CALL pw_transfer(tmp_g, tmp_r)
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, drho, tmp_r1d, idir)
-         DO s = 1, np
-            drho(s, idir) = tmp_r1d(s)
-         END DO
+            DO s = 1, np
+               drho(s, idir) = tmp_r1d(s)
+            END DO
 !$OMP END PARALLEL DO
-      END DO
+         END DO
+      END IF
       CALL pw_pool%give_back_pw(rho_tot_g)
       !! ---------------------------------------------------------------------------------
       !! Find the value of q0 for all assigned grid points.  q is defined in equations

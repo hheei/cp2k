@@ -61,6 +61,8 @@ MODULE xc
    USE xc_derivatives, ONLY: xc_functionals_eval, &
                              xc_functionals_get_needs
    USE xc_gauxc_functional, ONLY: xc_section_uses_gauxc
+   USE xc_input_constants, ONLY: xc_deriv_pw, &
+                                 xc_rho_no_smooth
    USE xc_rho_cflags_types, ONLY: xc_rho_cflags_type
    USE xc_rho_set_types, ONLY: xc_rho_set_create, &
                                xc_rho_set_get, &
@@ -457,6 +459,10 @@ CONTAINS
 !> \param compute_virial ...
 !> \param virial_xc ...
 !> \param exc_r the value of the xc functional in the real space
+!> \param drho_tot if present, returns the plane-wave gradient of the total density
+!>        (sum over spins) as drho_tot(s, idir), s the storage order of the local grid,
+!>        when it is computed for the functional with XC_DERIV PW and no density
+!>        smoothing; left unallocated otherwise
 !> \par History
 !>      JGH (13-Jun-2002): adaptation to new functionals
 !>      Fawzi (11.2002): drho_g(1:3)->drho_g
@@ -471,7 +477,7 @@ CONTAINS
 !>      energy should be kept consistent with xc_exc_calc
 ! **************************************************************************************************
    SUBROUTINE xc_vxc_pw_create(vxc_rho, vxc_tau, exc, rho_r, rho_g, tau, xc_section, weights, &
-                               pw_pool, compute_virial, virial_xc, exc_r)
+                               pw_pool, compute_virial, virial_xc, exc_r, drho_tot)
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_rho, vxc_tau
       REAL(KIND=dp), INTENT(out)                         :: exc
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r, tau
@@ -482,11 +488,13 @@ CONTAINS
       LOGICAL                                            :: compute_virial
       REAL(KIND=dp), DIMENSION(3, 3), INTENT(OUT)        :: virial_xc
       TYPE(pw_r3d_rs_type), INTENT(INOUT), OPTIONAL      :: exc_r
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
+         INTENT(INOUT), OPTIONAL                         :: drho_tot
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'xc_vxc_pw_create'
       INTEGER, DIMENSION(2), PARAMETER :: norm_drho_spin_name = [deriv_norm_drhoa, deriv_norm_drhob]
 
-      INTEGER                                            :: handle, idir, ispin, jdir, &
+      INTEGER                                            :: handle, idir, ip, ispin, jdir, &
                                                             npoints, nspins, &
                                                             xc_deriv_method_id, xc_rho_smooth_id, deriv_id
       INTEGER, DIMENSION(2, 3)                           :: bo
@@ -497,6 +505,8 @@ CONTAINS
                                                             rho_cutoff
       REAL(kind=dp), DIMENSION(:, :, :), POINTER         :: deriv_data, norm_drho, norm_drho_spin, &
                                                             rho, rhoa, rhob
+      REAL(KIND=dp), CONTIGUOUS, POINTER                 :: a1d(:), b1d(:)
+      TYPE(cp_3d_r_cp_type), DIMENSION(3)                :: drho_set, drhoa_set, drhob_set
       TYPE(cp_sll_xc_deriv_type), POINTER                :: pos
       TYPE(pw_grid_type), POINTER                        :: pw_grid
       TYPE(pw_r3d_rs_type), DIMENSION(3)                 :: pw_to_deriv, pw_to_deriv_rho
@@ -543,6 +553,45 @@ CONTAINS
 
       CALL xc_rho_set_get(rho_set, rho_cutoff=rho_cutoff, &
                           drho_cutoff=drho_cutoff)
+
+      ! gradient of the total density for the caller, before the gradients
+      ! below are overwritten by the potential terms
+      IF (PRESENT(drho_tot)) THEN
+         IF (xc_deriv_method_id == xc_deriv_pw .AND. xc_rho_smooth_id == xc_rho_no_smooth) THEN
+            CALL xc_rho_set_get(rho_set, drho=drho_set, drhoa=drhoa_set, drhob=drhob_set, &
+                                can_return_null=.TRUE.)
+            IF (lsd) THEN
+               IF (ASSOCIATED(drhoa_set(1)%array) .AND. ASSOCIATED(drhob_set(1)%array)) THEN
+                  ALLOCATE (drho_tot(npoints, 3))
+                  DO idir = 1, 3
+                     CPASSERT(SIZE(drhoa_set(idir)%array) == npoints)
+                     CPASSERT(SIZE(drhob_set(idir)%array) == npoints)
+                     a1d(1:npoints) => drhoa_set(idir)%array
+                     b1d(1:npoints) => drhob_set(idir)%array
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(npoints, drho_tot, a1d, b1d, idir)
+                     DO ip = 1, npoints
+                        drho_tot(ip, idir) = a1d(ip) + b1d(ip)
+                     END DO
+!$OMP END PARALLEL DO
+                  END DO
+               END IF
+            ELSE
+               IF (ASSOCIATED(drho_set(1)%array)) THEN
+                  ALLOCATE (drho_tot(npoints, 3))
+                  DO idir = 1, 3
+                     CPASSERT(SIZE(drho_set(idir)%array) == npoints)
+                     a1d(1:npoints) => drho_set(idir)%array
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(npoints, drho_tot, a1d, idir)
+                     DO ip = 1, npoints
+                        drho_tot(ip, idir) = a1d(ip)
+                     END DO
+!$OMP END PARALLEL DO
+                  END DO
+               END IF
+            END IF
+            NULLIFY (a1d, b1d)
+         END IF
+      END IF
 
       CALL check_for_derivatives(deriv_set, lsd, has_rho, has_gradient, has_tau, has_laplace)
       ! check for unknown derivatives

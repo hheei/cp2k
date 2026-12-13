@@ -53,6 +53,8 @@ MODULE qs_vxc
    USE xc,                              ONLY: calc_xc_density,&
                                               xc_exc_calc,&
                                               xc_vxc_pw_create
+   USE xc_input_constants,              ONLY: xc_deriv_pw,&
+                                              xc_rho_no_smooth
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -116,12 +118,14 @@ CONTAINS
       CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_vxc_create'
 
       INTEGER                                            :: handle, ispin, mspin, myfun, &
-                                                            nelec_spin(2), vdw
+                                                            nelec_spin(2), vdw, xc_deriv_id, &
+                                                            xc_smooth_id
       LOGICAL :: compute_virial, do_adiabatic_rescaling, my_just_energy, native_skala_grid, &
-         rho_g_valid, sic_scaling_b_zero, tau_g_valid, tau_r_valid, uf_grid, vdW_nl
+         reuse_drho, rho_g_valid, sic_scaling_b_zero, tau_g_valid, tau_r_valid, uf_grid, vdW_nl
       REAL(KIND=dp)                                      :: exc_m, factor, &
                                                             my_adiabatic_rescale_factor, &
                                                             my_scaling, nelec_s_inv
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: drho_vdw
       REAL(KIND=dp), DIMENSION(3, 3)                     :: virial_xc_tmp
       TYPE(cell_type), POINTER                           :: cell
       TYPE(dft_control_type), POINTER                    :: dft_control
@@ -327,6 +331,27 @@ CONTAINS
             END DO
          END IF
 
+         ! The non-local vdW part needs the gradient of the total density. It can take
+         ! it from the XC part if both use the same grid and the same plane-wave
+         ! derivative of rho_g (no core density, no smoothing, XC_DERIV PW).
+         reuse_drho = vdW_nl .AND. (.NOT. my_just_energy) .AND. (.NOT. native_skala_grid)
+         IF (reuse_drho) reuse_drho = (.NOT. ASSOCIATED(rho_nlcc_use)) .AND. ASSOCIATED(rho_g)
+         IF (reuse_drho) THEN
+            CALL pw_env_get(pw_env, vdw_pw_pool=vdw_pw_pool)
+            reuse_drho = ASSOCIATED(vdw_pw_pool%pw_grid, xc_pw_pool%pw_grid)
+         END IF
+         IF (reuse_drho) THEN
+            CALL section_vals_val_get(xc_section, "XC_GRID%XC_DERIV", i_val=xc_deriv_id)
+            CALL section_vals_val_get(xc_section, "XC_GRID%XC_SMOOTH_RHO", i_val=xc_smooth_id)
+            reuse_drho = (xc_deriv_id == xc_deriv_pw) .AND. (xc_smooth_id == xc_rho_no_smooth)
+         END IF
+         IF (reuse_drho) THEN
+            reuse_drho = (SIZE(rho_g) == SIZE(rho_r))
+            DO ispin = 1, SIZE(rho_g)
+               IF (.NOT. ASSOCIATED(rho_g(ispin)%pw_grid, xc_pw_pool%pw_grid)) reuse_drho = .FALSE.
+            END DO
+         END IF
+
          !
          ! here the rho_r, rho_g, tau is what it should be
          ! we get back the right my_vxc_rho and my_vxc_tau as required
@@ -343,6 +368,13 @@ CONTAINS
                               rho_g=rho_g, xc_section=xc_section, &
                               weights=weights_use, pw_pool=xc_pw_pool)
 
+         ELSE IF (reuse_drho) THEN
+            CALL xc_vxc_pw_create(vxc_rho=my_vxc_rho, vxc_tau=my_vxc_tau, rho_r=rho_r, &
+                                  rho_g=rho_g, tau=tau, exc=exc, &
+                                  xc_section=xc_section, &
+                                  weights=weights_use, pw_pool=xc_pw_pool, &
+                                  compute_virial=compute_virial, &
+                                  virial_xc=virial%pv_xc, drho_tot=drho_vdw)
          ELSE
             CALL xc_vxc_pw_create(vxc_rho=my_vxc_rho, vxc_tau=my_vxc_tau, rho_r=rho_r, &
                                   rho_g=rho_g, tau=tau, exc=exc, &
@@ -374,11 +406,16 @@ CONTAINS
             IF (my_just_energy) THEN
                CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                 my_just_energy, vdw_pw_pool, xc_pw_pool, para_env)
+            ELSE IF (reuse_drho) THEN
+               CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
+                                                my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, virial=virial, &
+                                                drho_tot=drho_vdw)
             ELSE
                CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                 my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, virial=virial)
             END IF
          END IF
+         IF (ALLOCATED(drho_vdw)) DEALLOCATE (drho_vdw)
 
          !! Apply rescaling to the potential if requested
          IF (.NOT. my_just_energy) THEN
