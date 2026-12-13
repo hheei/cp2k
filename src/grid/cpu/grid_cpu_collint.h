@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #include <immintrin.h>
 #endif
 
@@ -155,6 +155,148 @@ ortho_cx_to_grid_avx2(const int lp, const int cmax, const int i,
 }
 #endif // __AVX2__ && __FMA__
 
+#if defined(__AVX512F__)
+#if (GRID_DO_COLLOCATE)
+/*******************************************************************************
+ * \brief Collocate loop body for ortho_cx_to_grid using AVX-512.
+ *        Processes 8 * NV (NV = 1 or 2) consecutive grid elements at once with
+ *        the same per-element operations as ortho_cx_to_grid_avx2.
+ ******************************************************************************/
+static inline void __attribute__((always_inline))
+ortho_cx_to_grid_avx512(const int nv, const int lp, const int cmax, const int i,
+                        const double pol[3][lp + 1][2 * cmax + 1],
+                        const double *cx, double *grid_0, double *grid_1,
+                        double *grid_2, double *grid_3) {
+
+  const int icmax = i + cmax;
+  __m512d r_vec[2][4];
+
+  // First iteration for lxp == 0 does not need add instructions.
+  for (int v = 0; v < nv; v++) {
+    const __m512d p_vec = _mm512_loadu_pd(&pol[0][0][icmax + 8 * v]);
+    for (int k = 0; k < 4; k++) {
+      r_vec[v][k] = _mm512_mul_pd(p_vec, _mm512_set1_pd(cx[k]));
+    }
+  }
+
+  // Remaining iterations for lxp > 0 use fused multiply adds.
+  GRID_PRAGMA_UNROLL_UP_TO(GRID_MAX_LP_OPTIMIZED)
+  for (int lxp = 1; lxp <= lp; lxp++) {
+    const double *cx_base = &cx[lxp * 4];
+    __m512d c_vec[4];
+    for (int k = 0; k < 4; k++) {
+      c_vec[k] = _mm512_set1_pd(cx_base[k]);
+    }
+    for (int v = 0; v < nv; v++) {
+      const __m512d p_vec = _mm512_loadu_pd(&pol[0][lxp][icmax + 8 * v]);
+      for (int k = 0; k < 4; k++) {
+        r_vec[v][k] = _mm512_fmadd_pd(p_vec, c_vec[k], r_vec[v][k]);
+      }
+    }
+  }
+
+  // Add vectors to grid one grid line at a time, because the lines can aliase
+  // when cube wraps. Elements within one line never aliase.
+  double *grid[4] = {grid_0, grid_1, grid_2, grid_3};
+  for (int k = 0; k < 4; k++) {
+    for (int v = 0; v < nv; v++) {
+      double *g = grid[k] + 8 * v;
+      _mm512_storeu_pd(g, _mm512_add_pd(_mm512_loadu_pd(g), r_vec[v][k]));
+    }
+  }
+}
+
+#else
+/*******************************************************************************
+ * \brief Integrate loop for ortho_cx_to_grid using AVX-512, for a strip of NL
+ *        (1 <= NL <= 4) consecutive lxp starting at LXP0. Accumulates the
+ *        products vertically over all chunks of 8 grid elements and reduces
+ *        once at the end.
+ ******************************************************************************/
+static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx512_strip(
+    const int nl, const int lxp0, const int lp, const int cmax,
+    const int istart, const int istop_vec, const int cube2grid,
+    const double pol[3][lp + 1][2 * cmax + 1], double *cx, const double *grid_0,
+    const double *grid_1, const double *grid_2, const double *grid_3) {
+
+  __m512d acc[4][4];
+  for (int l = 0; l < nl; l++) {
+    for (int k = 0; k < 4; k++) {
+      acc[l][k] = _mm512_setzero_pd();
+    }
+  }
+
+  for (int i = istart; i <= istop_vec; i += 8) {
+    const int ig = i + cube2grid;
+    const __m512d g_vec[4] = {
+        _mm512_loadu_pd(&grid_0[ig]), _mm512_loadu_pd(&grid_1[ig]),
+        _mm512_loadu_pd(&grid_2[ig]), _mm512_loadu_pd(&grid_3[ig])};
+    for (int l = 0; l < nl; l++) {
+      const __m512d p_vec = _mm512_loadu_pd(&pol[0][lxp0 + l][i + cmax]);
+      for (int k = 0; k < 4; k++) {
+        acc[l][k] = _mm512_fmadd_pd(p_vec, g_vec[k], acc[l][k]);
+      }
+    }
+  }
+
+  for (int l = 0; l < nl; l++) {
+    // Fold each accumulator to 256 bit, then do 4 dot products at once.
+    __m256d xy[4];
+    for (int k = 0; k < 4; k++) {
+      xy[k] = _mm256_add_pd(_mm512_castpd512_pd256(acc[l][k]),
+                            _mm512_extractf64x4_pd(acc[l][k], 1));
+    }
+    const __m256d temp01 = _mm256_hadd_pd(xy[0], xy[1]);
+    const __m256d temp23 = _mm256_hadd_pd(xy[2], xy[3]);
+    const __m256d swapped = _mm256_permute2f128_pd(temp01, temp23, 0x21);
+    const __m256d blended = _mm256_blend_pd(temp01, temp23, 0b1100);
+    const __m256d r_vec = _mm256_add_pd(swapped, blended);
+    double *cx_base = &cx[(lxp0 + l) * 4];
+    _mm256_storeu_pd(cx_base, _mm256_add_pd(r_vec, _mm256_loadu_pd(cx_base)));
+  }
+}
+
+/*******************************************************************************
+ * \brief Integrate loop for ortho_cx_to_grid using AVX-512 over all lxp, with
+ *        compile-time strip widths so the accumulators stay in registers.
+ ******************************************************************************/
+static inline void __attribute__((always_inline))
+ortho_cx_to_grid_avx512(const int lp, const int cmax, const int istart,
+                        const int istop_vec, const int cube2grid,
+                        const double pol[3][lp + 1][2 * cmax + 1], double *cx,
+                        const double *grid_0, const double *grid_1,
+                        const double *grid_2, const double *grid_3) {
+
+  // Strips of 4 lxp (16 accumulators), so no accumulator spills for any lp.
+  int lxp0 = 0;
+  for (; lxp0 + 3 <= lp; lxp0 += 4) {
+    ortho_cx_to_grid_avx512_strip(4, lxp0, lp, cmax, istart, istop_vec,
+                                  cube2grid, pol, cx, grid_0, grid_1, grid_2,
+                                  grid_3);
+  }
+  switch (lp - lxp0 + 1) {
+  case 1:
+    ortho_cx_to_grid_avx512_strip(1, lxp0, lp, cmax, istart, istop_vec,
+                                  cube2grid, pol, cx, grid_0, grid_1, grid_2,
+                                  grid_3);
+    break;
+  case 2:
+    ortho_cx_to_grid_avx512_strip(2, lxp0, lp, cmax, istart, istop_vec,
+                                  cube2grid, pol, cx, grid_0, grid_1, grid_2,
+                                  grid_3);
+    break;
+  case 3:
+    ortho_cx_to_grid_avx512_strip(3, lxp0, lp, cmax, istart, istop_vec,
+                                  cube2grid, pol, cx, grid_0, grid_1, grid_2,
+                                  grid_3);
+    break;
+  default:
+    break;
+  }
+}
+#endif
+#endif // __AVX512F__
+
 /*******************************************************************************
  * \brief Collocates coefficients C_x onto the grid for orthorhombic case.
  * \author Ole Schuett
@@ -188,6 +330,36 @@ ortho_cx_to_grid(const int lp, const int kg1, const int kg2, const int jg1,
     GRID_CONST_WHEN_INTEGRATE double *grid_base_1 = &grid[grid_index_1];
     GRID_CONST_WHEN_INTEGRATE double *grid_base_2 = &grid[grid_index_2];
     GRID_CONST_WHEN_INTEGRATE double *grid_base_3 = &grid[grid_index_3];
+
+#if defined(__AVX512F__)
+#if (GRID_DO_COLLOCATE)
+    // Use AVX-512 to process grid points in chunks of 16 and then 8.
+    const int istop_vec16 = istart + 16 * ((istop - istart + 1) / 16) - 1;
+    for (int i = istart; i <= istop_vec16; i += 16) {
+      const int ig = i + cube2grid;
+      ortho_cx_to_grid_avx512(2, lp, cmax, i, pol, cx, &grid_base_0[ig],
+                              &grid_base_1[ig], &grid_base_2[ig],
+                              &grid_base_3[ig]);
+    }
+    istart = istop_vec16 + 1;
+    if (istop - istart + 1 >= 8) {
+      const int ig = istart + cube2grid;
+      ortho_cx_to_grid_avx512(1, lp, cmax, istart, pol, cx, &grid_base_0[ig],
+                              &grid_base_1[ig], &grid_base_2[ig],
+                              &grid_base_3[ig]);
+      istart += 8;
+    }
+#else
+    // Use AVX-512 to accumulate chunks of 8 grid points over the whole span.
+    if (istop - istart + 1 >= 8) {
+      const int istop_vec8 = istart + 8 * ((istop - istart + 1) / 8) - 1;
+      ortho_cx_to_grid_avx512(lp, cmax, istart, istop_vec8, cube2grid, pol, cx,
+                              grid_base_0, grid_base_1, grid_base_2,
+                              grid_base_3);
+      istart = istop_vec8 + 1;
+    }
+#endif
+#endif
 
     // Use AVX2 to process grid points in chunks of four, ie. 256 bit vectors.
 #if defined(__AVX2__) && defined(__FMA__)
