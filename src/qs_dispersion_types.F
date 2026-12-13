@@ -102,11 +102,11 @@ MODULE qs_dispersion_types
       REAL(KIND=dp), DIMENSION(:, :, :), POINTER &
          :: kernel => NULL() !! A matrix holding the Fourier transformed kernel function
       !! for each pair of q values.  The ordering is
-      !! kernel(k_point, q1_value, q2_value)
+      !! kernel(q1_value, q2_value, k_point)
       REAL(KIND=dp), DIMENSION(:, :, :), POINTER &
          :: d2phi_dk2 => NULL() !! A matrix holding the second derivatives of the above
       !! kernel matrix at each of the q points.  Stored as
-      !! d2phi_dk2(k_point, q1_value, q2_value)
+      !! d2phi_dk2(q1_value, q2_value, k_point)
       REAL(KIND=dp), DIMENSION(:, :), POINTER  :: d2y_dx2 => NULL() !! 2nd derivatives of q_mesh for interpolation
       INTEGER, DIMENSION(:, :), POINTER  :: d3_exclude_pair => NULL()
       INTEGER  :: nd3_exclude_pair = -1

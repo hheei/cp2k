@@ -74,6 +74,7 @@ CONTAINS
       CHARACTER(LEN=default_path_length)                 :: filename
       INTEGER                                            :: funit, handle, nqs, nr_points, q1_i, &
                                                             q2_i, vdw_type
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: phi
 
       CALL timeset(routineN, handle)
 
@@ -103,11 +104,12 @@ CONTAINS
          CALL para_env%bcast(nqs)
          CALL para_env%bcast(nr_points)
          CALL para_env%bcast(dispersion_env%r_max)
-         ALLOCATE (dispersion_env%q_mesh(nqs), dispersion_env%kernel(0:nr_points, nqs, nqs), &
-                   dispersion_env%d2phi_dk2(0:nr_points, nqs, nqs))
+         ALLOCATE (dispersion_env%q_mesh(nqs), dispersion_env%kernel(nqs, nqs, 0:nr_points), &
+                   dispersion_env%d2phi_dk2(nqs, nqs, 0:nr_points))
          dispersion_env%nqs = nqs
          dispersion_env%nr_points = nr_points
          IF (para_env%is_source()) THEN
+            ALLOCATE (phi(0:nr_points))
             !! Read in the values of the q points used to generate this kernel
             READ (funit, "(1p, 4e23.14)") dispersion_env%q_mesh
             !! For each pair of q values, read in the function phi_q1_q2(k).
@@ -115,8 +117,9 @@ CONTAINS
             !! for all the values of r used.
             DO q1_i = 1, nqs
                DO q2_i = 1, q1_i
-                  READ (funit, "(1p, 4e23.14)") dispersion_env%kernel(0:nr_points, q1_i, q2_i)
-                  dispersion_env%kernel(0:nr_points, q2_i, q1_i) = dispersion_env%kernel(0:nr_points, q1_i, q2_i)
+                  READ (funit, "(1p, 4e23.14)") phi
+                  dispersion_env%kernel(q1_i, q2_i, 0:nr_points) = phi
+                  dispersion_env%kernel(q2_i, q1_i, 0:nr_points) = phi
                END DO
             END DO
             !! Again, for each pair of q values (q1 and q2), read in the value
@@ -125,11 +128,13 @@ CONTAINS
             !! interpolation of the Fourier transformed kernel.
             DO q1_i = 1, nqs
                DO q2_i = 1, q1_i
-                  READ (funit, "(1p, 4e23.14)") dispersion_env%d2phi_dk2(0:nr_points, q1_i, q2_i)
-                  dispersion_env%d2phi_dk2(0:nr_points, q2_i, q1_i) = dispersion_env%d2phi_dk2(0:nr_points, q1_i, q2_i)
+                  READ (funit, "(1p, 4e23.14)") phi
+                  dispersion_env%d2phi_dk2(q1_i, q2_i, 0:nr_points) = phi
+                  dispersion_env%d2phi_dk2(q2_i, q1_i, 0:nr_points) = phi
                END DO
             END DO
             CALL close_file(unit_number=funit)
+            DEALLOCATE (phi)
          END IF
          CALL para_env%bcast(dispersion_env%q_mesh)
          CALL para_env%bcast(dispersion_env%kernel)
@@ -615,8 +620,7 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdW_energy'
 
-      COMPLEX(KIND=dp)                                   :: uu
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: theta
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: theta, u
       INTEGER                                            :: handle, ig, iq, l, m, nl_type, nqs, &
                                                             q1_i, q2_i
       LOGICAL                                            :: use_virial
@@ -646,9 +650,9 @@ CONTAINS
 !$OMP           SHARED( nqs, energy_only, grid, dispersion_env             &
 !$OMP                 , use_virial, thetas_g, g_multiplier, nl_type        &
 !$OMP                 )                                                    &
-!$OMP          PRIVATE( g2_last, kernel_of_k, dkernel_of_dk, theta         &
+!$OMP          PRIVATE( g2_last, kernel_of_k, dkernel_of_dk, theta, u      &
 !$OMP                 , g2, g, iq                                          &
-!$OMP                 , q2_i, uu, q1_i, gm, l, m                           &
+!$OMP                 , q2_i, q1_i, gm, l, m                               &
 !$OMP                 )                                                    &
 !$OMP        REDUCTION( +: vdW_xc_energy, virial_thread                    &
 !$OMP                 )
@@ -656,7 +660,7 @@ CONTAINS
       g2_last = HUGE(0._dp)
 
       ALLOCATE (kernel_of_k(nqs, nqs), dkernel_of_dk(nqs, nqs))
-      ALLOCATE (theta(nqs))
+      ALLOCATE (theta(nqs), u(nqs))
 
 !$OMP DO
       DO ig = 1, grid%ngpts_cut_local
@@ -670,17 +674,20 @@ CONTAINS
          DO iq = 1, nqs
             theta(iq) = thetas_g(iq)%array(ig)
          END DO
-         DO q2_i = 1, nqs
-            uu = z_zero
-            DO q1_i = 1, nqs
-               uu = uu + kernel_of_k(q2_i, q1_i)*theta(q1_i)
+         ! u = kernel_of_k*theta, each u(q2_i) summed over q1_i in increasing order
+         u(:) = z_zero
+         DO q1_i = 1, nqs
+            DO q2_i = 1, nqs
+               u(q2_i) = u(q2_i) + kernel_of_k(q2_i, q1_i)*theta(q1_i)
             END DO
+         END DO
+         DO q2_i = 1, nqs
             IF (ig < grid%first_gne0) THEN
-               vdW_xc_energy = vdW_xc_energy + REAL(uu*CONJG(theta(q2_i)), KIND=dp)
+               vdW_xc_energy = vdW_xc_energy + REAL(u(q2_i)*CONJG(theta(q2_i)), KIND=dp)
             ELSE
-               vdW_xc_energy = vdW_xc_energy + g_multiplier*REAL(uu*CONJG(theta(q2_i)), KIND=dp)
+               vdW_xc_energy = vdW_xc_energy + g_multiplier*REAL(u(q2_i)*CONJG(theta(q2_i)), KIND=dp)
             END IF
-            IF (.NOT. energy_only) thetas_g(q2_i)%array(ig) = uu
+            IF (.NOT. energy_only) thetas_g(q2_i)%array(ig) = u(q2_i)
 
             IF (use_virial .AND. ig >= grid%first_gne0) THEN
                DO q1_i = 1, nqs
@@ -700,7 +707,7 @@ CONTAINS
       END DO
 !$OMP END DO
 
-      DEALLOCATE (theta)
+      DEALLOCATE (theta, u)
       DEALLOCATE (kernel_of_k, dkernel_of_dk)
 
 !$OMP END PARALLEL
@@ -1571,7 +1578,6 @@ CONTAINS
       !! -------------------------------------------------------------------------------------
       CPASSERT(k < Nr_points*dk)
       !! -------------------------------------------------------------------------------------
-      kernel_of_k = 0.0_dp
       !! This integer division figures out which bin k is in since the kernel
       !! is set on a uniform grid.
       k_i = INT(k/dk)
@@ -1583,8 +1589,8 @@ CONTAINS
       IF (MOD(k, dk) == 0) THEN
          DO q1_i = 1, dispersion_env%Nqs
             DO q2_i = 1, q1_i
-               kernel_of_k(q1_i, q2_i) = kernel(k_i, q1_i, q2_i)
-               kernel_of_k(q2_i, q1_i) = kernel(k_i, q2_i, q1_i)
+               kernel_of_k(q2_i, q1_i) = kernel(q2_i, q1_i, k_i)
+               kernel_of_k(q1_i, q2_i) = kernel(q1_i, q2_i, k_i)
             END DO
          END DO
          RETURN
@@ -1599,9 +1605,9 @@ CONTAINS
       D = (B**3 - B)*const
       DO q1_i = 1, dispersion_env%Nqs
          DO q2_i = 1, q1_i
-            kernel_of_k(q1_i, q2_i) = A*kernel(k_i, q1_i, q2_i) + B*kernel(k_i + 1, q1_i, q2_i) &
-                                      + (C*d2phi_dk2(k_i, q1_i, q2_i) + D*d2phi_dk2(k_i + 1, q1_i, q2_i))
-            kernel_of_k(q2_i, q1_i) = kernel_of_k(q1_i, q2_i)
+            kernel_of_k(q2_i, q1_i) = A*kernel(q2_i, q1_i, k_i) + B*kernel(q2_i, q1_i, k_i + 1) &
+                                      + (C*d2phi_dk2(q2_i, q1_i, k_i) + D*d2phi_dk2(q2_i, q1_i, k_i + 1))
+            kernel_of_k(q1_i, q2_i) = kernel_of_k(q2_i, q1_i)
          END DO
       END DO
 
@@ -1632,7 +1638,6 @@ CONTAINS
 
       CPASSERT(k < Nr_points*dk)
 
-      dkernel_of_dk = 0.0_dp
       k_i = INT(k/dk)
 
       A = (dk*(k_i + 1.0_dp) - k)/dk
@@ -1643,9 +1648,9 @@ CONTAINS
       dDdk = (3*B**2 - 1.0_dp)*dk_6
       DO q1_i = 1, dispersion_env%Nqs
          DO q2_i = 1, q1_i
-            dkernel_of_dk(q1_i, q2_i) = dAdk*kernel(k_i, q1_i, q2_i) + dBdk*kernel(k_i + 1, q1_i, q2_i) &
-                                        + dCdk*d2phi_dk2(k_i, q1_i, q2_i) + dDdk*d2phi_dk2(k_i + 1, q1_i, q2_i)
-            dkernel_of_dk(q2_i, q1_i) = dkernel_of_dk(q1_i, q2_i)
+            dkernel_of_dk(q2_i, q1_i) = dAdk*kernel(q2_i, q1_i, k_i) + dBdk*kernel(q2_i, q1_i, k_i + 1) &
+                                        + dCdk*d2phi_dk2(q2_i, q1_i, k_i) + dDdk*d2phi_dk2(q2_i, q1_i, k_i + 1)
+            dkernel_of_dk(q1_i, q2_i) = dkernel_of_dk(q2_i, q1_i)
          END DO
       END DO
 
