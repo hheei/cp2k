@@ -31,7 +31,8 @@ MODULE pw_methods
                         fft3d
    USE kahan_sum, ONLY: accurate_dot_product, &
                         accurate_sum
-   USE kinds, ONLY: dp
+   USE kinds, ONLY: dp, &
+                    int_8
    USE machine, ONLY: m_memory
    USE mathconstants, ONLY: gaussi, &
                             z_zero
@@ -413,17 +414,47 @@ CONTAINS
          SUBROUTINE pw_gather_p_${kind}$ (pw, c, scale)
 
             TYPE(pw_${kind}$_gs_type), INTENT(INOUT)                       :: pw
-            COMPLEX(KIND=dp), DIMENSION(:, :), CONTIGUOUS, INTENT(IN)      :: c
+            COMPLEX(KIND=dp), DIMENSION(:, :), CONTIGUOUS, INTENT(IN), &
+               TARGET                                                      :: c
             REAL(KIND=dp), INTENT(IN), OPTIONAL                :: scale
 
             CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_gather_p'
 
-            INTEGER                                            :: gpt, handle, l, m, mn, n
+            COMPLEX(KIND=dp), DIMENSION(:), CONTIGUOUS, POINTER :: c1d
+            INTEGER                                            :: gpt, handle, idx, l, m, mn, n
 
             CALL timeset(routineN, handle)
 
             IF (pw%pw_grid%para%mode /= PW_MODE_DISTRIBUTED) THEN
                CPABORT("This grid type is not distributed")
+            END IF
+
+            IF (ghatmap_fits(pw%pw_grid, c, 1)) THEN
+               ! Precomputed linear ray index replaces the ghat -> map -> yzq lookups.
+               c1d(1:SIZE(c)) => c
+               ASSOCIATE (gmap => pw%pw_grid%g_hatmap, ngpts => SIZE(pw%pw_grid%gsq))
+                  IF (PRESENT(scale)) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             PRIVATE(idx) &
+!$OMP             SHARED(c1d, pw, scale)
+                     DO gpt = 1, ngpts
+                        idx = gmap(gpt, 1) + 1
+                        pw%array(gpt) = scale*${type2type("c1d(idx)", "c3d", kind)}$
+                     END DO
+!$OMP END PARALLEL DO
+                  ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             PRIVATE(idx) &
+!$OMP             SHARED(c1d, pw)
+                     DO gpt = 1, ngpts
+                        idx = gmap(gpt, 1) + 1
+                        pw%array(gpt) = ${type2type("c1d(idx)", "c3d", kind)}$
+                     END DO
+!$OMP END PARALLEL DO
+                  END IF
+               END ASSOCIATE
+               CALL timestop(handle)
+               RETURN
             END IF
 
             ASSOCIATE (mapl => pw%pw_grid%mapl%pos, mapm => pw%pw_grid%mapm%pos, mapn => pw%pw_grid%mapn%pos, &
@@ -469,12 +500,15 @@ CONTAINS
 ! **************************************************************************************************
          SUBROUTINE pw_scatter_p_${kind}$ (pw, c, scale)
             TYPE(pw_${kind}$_gs_type), INTENT(IN)                          :: pw
-            COMPLEX(KIND=dp), DIMENSION(:, :), CONTIGUOUS, INTENT(INOUT)   :: c
+            COMPLEX(KIND=dp), DIMENSION(:, :), CONTIGUOUS, INTENT(INOUT), &
+               TARGET                                                      :: c
             REAL(KIND=dp), INTENT(IN), OPTIONAL                :: scale
 
             CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_scatter_p'
 
-            INTEGER                                            :: gpt, handle, l, m, mn, n
+            COMPLEX(KIND=dp), DIMENSION(:), CONTIGUOUS, POINTER :: c1d
+            INTEGER                                            :: gpt, handle, idx, l, m, mn, n, &
+                                                                  nmaps
 
             CALL timeset(routineN, handle)
 
@@ -482,15 +516,67 @@ CONTAINS
                CPABORT("This grid type is not distributed")
             END IF
 
+            ! A non-spherical FULLSPACE grid owns every point of its rays, so the
+            ! g-vector loops below overwrite all of c and the zero fill is dead.
+            IF (.NOT. PRESENT(scale)) THEN
+               IF (pw%pw_grid%grid_span /= FULLSPACE .OR. pw%pw_grid%spherical .OR. &
+                   SIZE(pw%pw_grid%gsq) /= SIZE(c)) c = z_zero
+            END IF
+
+            nmaps = 1
+            IF (pw%pw_grid%grid_span == HALFSPACE) nmaps = 2
+            IF (ghatmap_fits(pw%pw_grid, c, nmaps)) THEN
+               ! Precomputed linear ray index replaces the ghat -> map -> yzq lookups,
+               ! in the same pass order (positive map, then HALFSPACE negative map).
+               c1d(1:SIZE(c)) => c
+               ASSOCIATE (gmap => pw%pw_grid%g_hatmap, ngpts => SIZE(pw%pw_grid%gsq))
+                  IF (PRESENT(scale)) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             PRIVATE(idx) &
+!$OMP             SHARED(c1d, pw, scale)
+                     DO gpt = 1, ngpts
+                        idx = gmap(gpt, 1) + 1
+                        c1d(idx) = ${type2type("scale*pw%array(gpt)", kind, "c3d")}$
+                     END DO
+!$OMP END PARALLEL DO
+                  ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             PRIVATE(idx) &
+!$OMP             SHARED(c1d, pw)
+                     DO gpt = 1, ngpts
+                        idx = gmap(gpt, 1) + 1
+                        c1d(idx) = ${type2type("pw%array(gpt)", kind, "c3d")}$
+                     END DO
+!$OMP END PARALLEL DO
+                  END IF
+                  IF (nmaps == 2) THEN
+                     IF (PRESENT(scale)) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             PRIVATE(idx) &
+!$OMP             SHARED(c1d, pw, scale)
+                        DO gpt = 1, ngpts
+                           idx = gmap(gpt, 2) + 1
+                           c1d(idx) = scale*#{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw%array(gpt)", kind, "c3d")}$)
+                        END DO
+!$OMP END PARALLEL DO
+                     ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             PRIVATE(idx) &
+!$OMP             SHARED(c1d, pw)
+                        DO gpt = 1, ngpts
+                           idx = gmap(gpt, 2) + 1
+                           c1d(idx) = #{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw%array(gpt)", kind, "c3d")}$)
+                        END DO
+!$OMP END PARALLEL DO
+                     END IF
+                  END IF
+               END ASSOCIATE
+               CALL timestop(handle)
+               RETURN
+            END IF
+
             ASSOCIATE (mapl => pw%pw_grid%mapl%pos, mapm => pw%pw_grid%mapm%pos, mapn => pw%pw_grid%mapn%pos, &
                        ghat => pw%pw_grid%g_hat, yzq => pw%pw_grid%para%yzq, ngpts => SIZE(pw%pw_grid%gsq))
-
-               ! A non-spherical FULLSPACE grid owns every point of its rays, so the
-               ! g-vector loop below overwrites all of c and the zero fill is dead.
-               IF (.NOT. PRESENT(scale)) THEN
-                  IF (pw%pw_grid%grid_span /= FULLSPACE .OR. pw%pw_grid%spherical .OR. &
-                      ngpts /= SIZE(c)) c = z_zero
-               END IF
 
                IF (PRESENT(scale)) THEN
 !$OMP PARALLEL DO DEFAULT(NONE) &
@@ -2256,6 +2342,31 @@ CONTAINS
                      CALL timestop(handle)
 
                   END SUBROUTINE pw_structure_factor
+
+! **************************************************************************************************
+!> \brief True when the grid's precomputed g_hatmap can index the ray buffer c directly:
+!>        map built for every local g-vector (nmaps columns) and c shaped (npts(1), nrays).
+!> \param pw_grid ...
+!> \param c ...
+!> \param nmaps ...
+!> \return ...
+! **************************************************************************************************
+                  FUNCTION ghatmap_fits(pw_grid, c, nmaps) RESULT(fits)
+                     TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+                     COMPLEX(KIND=dp), DIMENSION(:, :), INTENT(IN)      :: c
+                     INTEGER, INTENT(IN)                                :: nmaps
+                     LOGICAL                                            :: fits
+
+                     fits = .FALSE.
+                     IF (.NOT. ASSOCIATED(pw_grid%g_hatmap)) RETURN
+                     IF (SIZE(pw_grid%gsq) == 0) RETURN
+                     IF (SIZE(pw_grid%g_hatmap, 1) /= SIZE(pw_grid%gsq)) RETURN
+                     IF (SIZE(pw_grid%g_hatmap, 2) < nmaps) RETURN
+                     IF (SIZE(c, 1) /= pw_grid%npts(1)) RETURN
+                     IF (SIZE(c, 2) /= pw_grid%para%nyzray(pw_grid%para%group%mepos)) RETURN
+                     fits = SIZE(c, KIND=int_8) <= INT(HUGE(0), KIND=int_8)
+
+                  END FUNCTION ghatmap_fits
 
 ! **************************************************************************************************
 !> \brief True when the distributed forward FFT is guaranteed to overwrite all of grays:

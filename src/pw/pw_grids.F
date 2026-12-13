@@ -419,17 +419,14 @@ CONTAINS
       CALL pw_grid_setup_internal(cell_hmat, cell_h_inv, cell_deth, pw_grid, mp_comm, bounds_local=bounds_local, &
                                   blocked=blocked, ref_grid=ref_grid, rs_dims=rs_dims, iounit=iounit)
 
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
       CALL pw_grid_create_ghatmap(pw_grid)
-#endif
 
       CALL timestop(handle)
 
    END SUBROUTINE pw_grid_create_extended
 
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
 ! **************************************************************************************************
-!> \brief sets up a combined index for CUDA gather and scatter
+!> \brief sets up a combined index for gather and scatter (GPU, and CPU when it fits int32)
 !> \param pw_grid ...
 !> \author Gloess Andreas (xx-Dec-2012)
 ! **************************************************************************************************
@@ -440,11 +437,35 @@ CONTAINS
       CHARACTER(len=*), PARAMETER :: routineN = 'pw_grid_create_ghatmap'
 
       INTEGER                                            :: gpt, handle, l, m, mn, n
+#if !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
+      INTEGER                                            :: nmaps
+      INTEGER(KIND=int_8)                                :: max_size
+#endif
 
       CALL timeset(routineN, handle)
 
       ! some checks
       CPASSERT(pw_grid%ref_count > 0)
+
+#if !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
+      ! On CPU the map is an optional shortcut: build it only if every 0-based index
+      ! and its 1-based counterpart fit in a default integer, else keep the slow path.
+      IF (pw_grid%para%mode == PW_MODE_DISTRIBUTED) THEN
+         max_size = INT(pw_grid%npts(1), KIND=int_8)* &
+                    INT(pw_grid%para%nyzray(pw_grid%para%group%mepos), KIND=int_8)
+      ELSE
+         max_size = INT(pw_grid%npts(1), KIND=int_8)*INT(pw_grid%npts(2), KIND=int_8)* &
+                    INT(pw_grid%npts(3), KIND=int_8)
+      END IF
+      IF (SIZE(pw_grid%gsq) == 0 .OR. max_size > INT(HUGE(0), KIND=int_8)) THEN
+         CALL timestop(handle)
+         RETURN
+      END IF
+      nmaps = 1
+      IF (pw_grid%grid_span == HALFSPACE) nmaps = 2
+      CPASSERT(.NOT. ASSOCIATED(pw_grid%g_hatmap))
+      ALLOCATE (pw_grid%g_hatmap(SIZE(pw_grid%gsq), nmaps))
+#endif
 
       ! mapping of map_x( g_hat(i,j)) to g_hatmap
       ! the second index is for switching from gather(1) to scatter(2)
@@ -501,7 +522,6 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE pw_grid_create_ghatmap
-#endif
 
 ! **************************************************************************************************
 !> \brief sets up a pw_grid, needs valid bounds as input, it is up to you to
@@ -1694,8 +1714,8 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'pw_grid_allocate'
 
-      INTEGER                                    :: nmaps
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
+      INTEGER                                    :: nmaps
       INTEGER(KIND=C_SIZE_T)                     :: length
       TYPE(C_PTR)                                :: cptr_g_hatmap
       INTEGER                                    :: stat
@@ -1709,17 +1729,15 @@ CONTAINS
       ALLOCATE (pw_grid%gsq(ng))
       ALLOCATE (pw_grid%g_hat(3, ng))
 
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
       nmaps = 1
       IF (pw_grid%grid_span == HALFSPACE) nmaps = 2
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
       CALL offload_activate_chosen_device()
 
       length = INT(int_size*MAX(ng, 1)*MAX(nmaps, 1), KIND=C_SIZE_T)
       stat = offload_malloc_pinned_mem(cptr_g_hatmap, length)
       CPASSERT(stat == 0)
       CALL c_f_pointer(cptr_g_hatmap, pw_grid%g_hatmap, [MAX(ng, 1), MAX(nmaps, 1)])
-#else
-      ALLOCATE (pw_grid%g_hatmap(1, 1))
 #endif
 
       IF (pw_grid%para%mode == PW_MODE_DISTRIBUTED) THEN
