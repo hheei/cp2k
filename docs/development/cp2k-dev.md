@@ -139,14 +139,20 @@ python3 tools/test_cp2k_dev.py
      required binaries, and linked/build-tree shared library metadata).
   3. Selected test inputs (`tests/TEST_DIRS`, `tests/UNIT_TESTS`,
      `tests/do_regtest.py`, `tests/matchers.py`, selected `TEST_FILES.toml` and
-     batch input files, plus `CP2K_DATA_DIR` if overridden).
+     batch input files, plus metadata for the checkout's `data/` directory
+     passed to `do_regtest.py` via `--cp2kdatadir`).
   4. Execution options & capability environment (test level, runnable CTests and
      batches, `--smoketest`, effective `--keepalive`, MPI ranks, OpenMP threads,
      `--maxtasks`, `--timeout`, `--num-gpus`, MPI launcher, `cp2kflags`, CPU
-     architecture, and runtime env such as `CUDA_VISIBLE_DEVICES` / `LD_LIBRARY_PATH`).
+     architecture, host name, CPU affinity and runtime variables including
+     `OMP_*`, `CUDA_VISIBLE_DEVICES` and `LD_LIBRARY_PATH`).
 - Cache writes use temp-file + `fsync` + POSIX atomic `os.replace`, store only
   compact metadata (bounded to 256 entries), and print `CACHED` with key and
   reason on hits. Control via `--no-cache`, `--refresh-cache`, and `--cache-dir`.
+  `--no-cache` bypasses reads and writes. `--refresh-cache` retires the old
+  pass before running the tests, so a failure or timeout forces the next run
+  to execute again. Results are stored only if the fingerprint is unchanged
+  at the end of the run.
 
 ## Native `--keepalive` Gating (Phase 2)
 

@@ -68,10 +68,6 @@ CACHE_RELEVANT_ENV_KEYS: Tuple[str, ...] = (
     "CUDA_VISIBLE_DEVICES",
     "HIP_VISIBLE_DEVICES",
     "ROCR_VISIBLE_DEVICES",
-    "OMP_PROC_BIND",
-    "OMP_PLACES",
-    "OMP_STACKSIZE",
-    "OMP_WAIT_POLICY",
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
     "BLIS_NUM_THREADS",
@@ -83,6 +79,9 @@ CACHE_RELEVANT_ENV_KEYS: Tuple[str, ...] = (
     "UCX_NET_DEVICES",
 )
 CACHE_RELEVANT_ENV_PREFIXES: Tuple[str, ...] = (
+    "OMP_",
+    "KMP_",
+    "GOMP_",
     "OMPI_MCA_",
     "PMIX_",
     "I_MPI_",
@@ -474,7 +473,7 @@ class CacheLookup:
 # Helpers: Path, CMakeCache, Lock, Git, Capabilities
 # ======================================================================================
 def normalize_relpath(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./")
+    return path.replace("\\", "/").removeprefix("./")
 
 
 def is_cmake_true(val: Optional[str]) -> bool:
@@ -1061,10 +1060,7 @@ def _collect_build_identity(build: BuildInfo, plan: Plan) -> Dict[str, Any]:
     }
 
 
-def _collect_test_inputs_identity(
-    repo: Path, plan: Plan, env: Optional[Dict[str, str]] = None
-) -> Dict[str, Any]:
-    env_map = env if env is not None else os.environ
+def _collect_test_inputs_identity(repo: Path, plan: Plan) -> Dict[str, Any]:
     batches_meta: Dict[str, List[Dict[str, Any]]] = {}
     for batch in sorted(plan.regtest_batches_runnable):
         if batch.startswith("UNIT/"):
@@ -1094,25 +1090,17 @@ def _collect_test_inputs_identity(
             repo / "tools" / "test_cp2k_dev.py"
         )
 
-    data_dir_raw = env_map.get("CP2K_DATA_DIR")
-    data_dir_meta: Dict[str, Any] = {"env_cp2k_data_dir": data_dir_raw}
-    if data_dir_raw:
-        dp = Path(data_dir_raw).expanduser()
-        try:
-            dres = dp.resolve()
-            data_dir_meta["realpath"] = str(dres)
-            if dres.is_dir():
-                data_dir_meta["files"] = [
-                    {
-                        "name": f.name,
-                        "size": f.stat().st_size,
-                        "mtime_ns": f.stat().st_mtime_ns,
-                    }
-                    for f in sorted(dres.iterdir())
-                    if f.is_file()
-                ][:128]
-        except OSError:
-            pass
+    # do_regtest receives an explicit --cp2kdatadir. Track even ignored files
+    # there, not just the first entries of an unrelated environment directory.
+    data_dir_meta = {}
+    if plan.regtest_batches_runnable:
+        data_dir = repo / "data"
+        for path in sorted(data_dir.rglob("*")):
+            if path.is_file():
+                st = path.stat()
+                data_dir_meta[path.relative_to(data_dir).as_posix()] = (
+                    st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino
+                )
 
     return {
         "TEST_DIRS_sha256": _sha256_file(repo / "tests" / "TEST_DIRS"),
@@ -1173,6 +1161,8 @@ def _collect_execution_identity(
         "mpiexec_launcher": launcher_meta,
         "cp2k_flags": sorted(build.cp2k_flags or []),
         "arch": os.uname().machine if hasattr(os, "uname") else sys.platform,
+        "host": os.uname().nodename,
+        "affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
         "python_minor": f"{sys.version_info.major}.{sys.version_info.minor}",
         "relevant_env": relevant_env,
     }
@@ -1204,7 +1194,7 @@ def compute_test_cache_key(
         return CacheKeyResult(False, None, src_reason)
 
     build_payload = _collect_build_identity(build, plan)
-    inputs_payload = _collect_test_inputs_identity(repo, plan, env=env)
+    inputs_payload = _collect_test_inputs_identity(repo, plan)
     exec_payload = _collect_execution_identity(build, plan, env=env)
 
     components = {
@@ -1294,7 +1284,7 @@ def lookup_test_cache_readonly(
     if ep.is_file():
         try:
             data = json.loads(ep.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             data = None
         if (
             isinstance(data, dict)
@@ -2773,6 +2763,14 @@ def execute_plan(
                     )
                 )
 
+            # A replacement run supersedes a previous pass even if it fails
+            # or is interrupted. Don't invalidate anything on lock contention.
+            if lookup.state == "refresh" and lookup.entry_path is not None:
+                try:
+                    lookup.entry_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise RuntimeError(f"Cannot invalidate previous test result: {exc}") from exc
+
             overall_rc = EXIT_OK
             start_t = time.monotonic()
             for cmd in test_cmds:
@@ -2796,6 +2794,11 @@ def execute_plan(
 
             if overall_rc == EXIT_OK and cache_enabled and lookup.eligible and lookup.key:
                 try:
+                    # A concurrent edit during a long run invalidates the
+                    # result for both the old and new inputs.
+                    if compute_test_cache_key(repo, build, plan).key != lookup.key:
+                        print("[cp2k-dev] Cache skipped: inputs changed during test execution.")
+                        return overall_rc
                     store_test_cache_atomic(cache_dir, lookup, plan, build, duration_sec)
                     print(
                         f"[cp2k-dev] Cache stored: key={lookup.key[:16]} ({cache_dir})",

@@ -829,6 +829,47 @@ class TestCacheBehavior(unittest.TestCase):
         self.assertIn("Cache stored:", r4.stdout)
         self.assertEqual(self._run_count(), 3)
 
+    def test_failed_refresh_invalidates_previous_success(self):
+        args = [
+            "test", "QS/regtest-custom", "--no-build",
+            "--repo", str(self.repo), "--build-dir", str(self.bdir),
+            "--cache-dir", str(self.cache_dir), "--workbasedir", str(self.wdir),
+        ]
+        self.assertEqual(self._run_cli(*args).returncode, 0)
+        failed = self._run_cli(*args, "--refresh-cache", env_extra={"FAKE_REGTEST_RC": "1"})
+        self.assertEqual(failed.returncode, 1)
+        retry = self._run_cli(*args)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertNotIn("CACHED", retry.stdout)
+        self.assertEqual(self._run_count(), 3)
+
+    def test_source_edit_during_run_is_not_cached(self):
+        _make_executable(
+            self.repo / "tests/do_regtest.py",
+            "from pathlib import Path\n"
+            "Path(__file__).with_name('UNIT_TESTS').write_text('# updated\\n')\n",
+        )
+        result = self._run_cli(
+            "test", "QS/regtest-custom", "--no-build", "--repo", str(self.repo),
+            "--build-dir", str(self.bdir), "--cache-dir", str(self.cache_dir),
+            "--workbasedir", str(self.wdir),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(list(self.cache_dir.rglob("*.json")))
+
+    def test_regtest_data_directory_includes_ignored_files(self):
+        (self.repo / ".git/info/exclude").write_text("data/private/\n")
+        data = self.repo / "data/private/basis"
+        data.parent.mkdir()
+        data.write_text("original")
+        build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
+        plan = cp2k_dev.build_plan(
+            self.repo, build, "check", [], explicit_targets=["QS/regtest-custom"]
+        )
+        first = cp2k_dev.compute_test_cache_key(self.repo, build, plan)
+        data.write_text("replacement")
+        self.assertNotEqual(first.key, cp2k_dev.compute_test_cache_key(self.repo, build, plan).key)
+
     def test_failures_and_all_skipped_never_write_cache(self):
         fail_cache = self.root / "fail_cache"
         # Non-zero regtest exit (covers runtime failure & timeout)
@@ -911,6 +952,7 @@ class TestCacheBehavior(unittest.TestCase):
         self.assertNotEqual(k0, get_key(smoketest=True))
         self.assertNotEqual(k0, get_key(env={"CUDA_VISIBLE_DEVICES": "0"}))
         self.assertNotEqual(k0, get_key(env={"LD_LIBRARY_PATH": "/opt/alt"}))
+        self.assertNotEqual(k0, get_key(env={"OMP_DYNAMIC": "TRUE"}))
 
         # Untracked file invalidates
         untracked = self.repo / "untracked_note.txt"
@@ -919,6 +961,13 @@ class TestCacheBehavior(unittest.TestCase):
         self.assertNotEqual(k0, k_untracked)
         untracked.unlink()
         self.assertEqual(k0, get_key())
+
+        hidden = self.repo / ".local-input"
+        hidden.write_text("one")
+        first = get_key()
+        hidden.write_text("two")
+        self.assertNotEqual(first, get_key())
+        hidden.unlink()
 
         # Unstaged test input edit invalidates
         inp = self.repo / "tests" / "QS" / "regtest-custom" / "a.inp"
