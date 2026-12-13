@@ -30,7 +30,9 @@ MODULE pw_methods
                         FWFFT, &
                         fft3d, &
                         fft_c3d_buffer_get, &
-                        fft_c3d_buffer_put
+                        fft_c3d_buffer_put, &
+                        fft_copy_c2r, &
+                        fft_copy_r2c
    USE kahan_sum, ONLY: accurate_dot_product, &
                         accurate_sum
    USE kinds, ONLY: dp, &
@@ -442,7 +444,11 @@ CONTAINS
 !$OMP             SHARED(c1d, pw, scale)
                      DO gpt = 1, ngpts
                         idx = gmap(gpt, 1) + 1
-                        pw%array(gpt) = scale*${type2type("c1d(idx)", "c3d", kind)}$
+                        #:if kind=="c1d"
+                           pw%array(gpt) = CMPLX(scale*REAL(c1d(idx), KIND=dp), scale*AIMAG(c1d(idx)), KIND=dp)
+                        #:else
+                           pw%array(gpt) = scale*${type2type("c1d(idx)", "c3d", kind)}$
+                        #:endif
                      END DO
 !$OMP END PARALLEL DO
                   ELSE
@@ -472,7 +478,11 @@ CONTAINS
                      m = mapm(ghat(2, gpt)) + 1
                      n = mapn(ghat(3, gpt)) + 1
                      mn = yzq(m, n)
-                     pw%array(gpt) = scale*${type2type("c(l, mn)", "c3d", kind)}$
+                     #:if kind=="c1d"
+                        pw%array(gpt) = CMPLX(scale*REAL(c(l, mn), KIND=dp), scale*AIMAG(c(l, mn)), KIND=dp)
+                     #:else
+                        pw%array(gpt) = scale*${type2type("c(l, mn)", "c3d", kind)}$
+                     #:endif
                   END DO
 !$OMP END PARALLEL DO
                ELSE
@@ -793,6 +803,9 @@ CONTAINS
 !$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw, array)
                array(:) = ${type2type("pw%array(:)", kind, kind2)}$
 !$OMP END PARALLEL WORKSHARE
+            #:elif kind=="r3d" and kind2=="c3d"
+               CPASSERT(ALL(SHAPE(array) == SHAPE(pw%array)))
+               CALL fft_copy_r2c(SIZE(pw%array, KIND=int_8), pw%array, array)
             #:else
 !$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw, array)
                array(:, :, :) = ${type2type("pw%array(:, :, :)", kind, kind2)}$
@@ -817,9 +830,14 @@ CONTAINS
 
             CALL timeset(routineN, handle)
 
+            #:if kind=="r3d" and kind2=="c3d"
+               CPASSERT(ALL(SHAPE(array) == SHAPE(pw%array)))
+               CALL fft_copy_c2r(SIZE(pw%array, KIND=int_8), array, pw%array)
+            #:else
 !$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw, array)
-            pw%array = ${type2type("array", kind2, kind)}$
+               pw%array = ${type2type("array", kind2, kind)}$
 !$OMP END PARALLEL WORKSHARE
+            #:endif
 
             CALL timestop(handle)
          END SUBROUTINE pw_copy_from_array_${kind}$_${kind2}$_${space}$
@@ -1287,6 +1305,9 @@ CONTAINS
                                     LOGICAL                                            :: use_pw_gpu
 #endif
                                  #:endif
+                                 #:if space=="rs" and (kind=="r3d" or kind=="c3d") and kind2=="c1d"
+                                    REAL(KIND=dp)                                      :: gscale
+                                 #:endif
                                  INTEGER, DIMENSION(:), POINTER                     :: n
                                  LOGICAL                                            :: test
 
@@ -1475,11 +1496,12 @@ CONTAINS
                                           c_in => pw1%array
                                           IF (.NOT. ps_plane_fills_grays(pw1%pw_grid, grays)) grays = z_zero
                                           !..transform
+                                          gscale = 1.0_dp
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                         pw1%pw_grid%para%bo, debug=test, &
-                                                        yz_lin=pw1%pw_grid%para%yz_lin)
+                                                        yz_lin=pw1%pw_grid%para%yz_lin, scale_out=gscale)
                                           ELSE
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%bo, debug=test)
@@ -1487,7 +1509,8 @@ CONTAINS
                                           !..prepare output
                                           IF (test .AND. out_unit > 0) &
                                              WRITE (out_unit, '(A)') "  PW_GATHER : 2d -> 1d "
-                                          CALL pw_gather_p_${kind2}$ (pw2, grays)
+                                          ! gscale is 1 unless fft3d left the normalization to the gather (exact either way)
+                                          CALL pw_gather_p_${kind2}$ (pw2, grays, scale=gscale)
                                        #:elif kind=="r3d" and kind2=="c1d"
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
                                           ! (no ray dist. is not efficient in CUDA)
@@ -1496,26 +1519,28 @@ CONTAINS
                                              CALL pw_gpu_r3dc1d_3d_ps(pw1, pw2)
                                           ELSE
 #endif
-!..   prepare input
-                                             nloc = pw1%pw_grid%npts_local
-                                             CALL fft_c3d_buffer_get(nloc, c_in, c_in_leased)
-                                             CALL pw_copy_to_array(pw1, c_in)
                                              IF (.NOT. ps_plane_fills_grays(pw1%pw_grid, grays)) grays = z_zero
-                                             !..transform
+                                             gscale = 1.0_dp
                                              IF (pw1%pw_grid%para%ray_distribution) THEN
-                                                CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
-                                                           pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
-                                                           pw1%pw_grid%para%bo, debug=test, &
-                                                           yz_lin=pw1%pw_grid%para%yz_lin)
+                                                ! fft3d stages the real input itself
+                                                CALL fft3d(FWFFT, n, gin=grays, rs_group=pw1%pw_grid%para%group, &
+                                                           yzp=pw1%pw_grid%para%yzp, nyzray=pw1%pw_grid%para%nyzray, &
+                                                           bo=pw1%pw_grid%para%bo, debug=test, &
+                                                           yz_lin=pw1%pw_grid%para%yz_lin, r3d=pw1%array, scale_out=gscale)
                                              ELSE
+!..   prepare input
+                                                nloc = pw1%pw_grid%npts_local
+                                                CALL fft_c3d_buffer_get(nloc, c_in, c_in_leased)
+                                                CALL pw_copy_to_array(pw1, c_in)
                                                 CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                            pw1%pw_grid%para%bo, debug=test)
+                                                CALL fft_c3d_buffer_put(c_in, c_in_leased)
                                              END IF
                                              !..prepare output
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  PW_GATHER : 2d -> 1d "
-                                             CALL pw_gather_p_${kind2}$ (pw2, grays)
-                                             CALL fft_c3d_buffer_put(c_in, c_in_leased)
+                                             ! gscale is 1 unless fft3d left the normalization to the gather (exact either way)
+                                             CALL pw_gather_p_${kind2}$ (pw2, grays, scale=gscale)
 
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
                                           END IF
@@ -1551,23 +1576,26 @@ CONTAINS
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  PW_SCATTER : 2d -> 1d "
                                              CALL pw_scatter_p_${kind}$ (pw1, grays)
-                                             nloc = pw2%pw_grid%npts_local
-                                             CALL fft_c3d_buffer_get(nloc, c_in, c_in_leased)
                                              !..transform
                                              IF (pw1%pw_grid%para%ray_distribution) THEN
-                                                CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
-                                                           pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
-                                                           pw1%pw_grid%para%bo, debug=test, &
-                                                           yz_lin=pw1%pw_grid%para%yz_lin)
+                                                ! fft3d writes the real part of the result itself
+                                                IF (test .AND. out_unit > 0) &
+                                                   WRITE (out_unit, '(A)') "  Real part "
+                                                CALL fft3d(BWFFT, n, gin=grays, rs_group=pw1%pw_grid%para%group, &
+                                                           yzp=pw1%pw_grid%para%yzp, nyzray=pw1%pw_grid%para%nyzray, &
+                                                           bo=pw1%pw_grid%para%bo, debug=test, &
+                                                           yz_lin=pw1%pw_grid%para%yz_lin, r3d=pw2%array)
                                              ELSE
+                                                nloc = pw2%pw_grid%npts_local
+                                                CALL fft_c3d_buffer_get(nloc, c_in, c_in_leased)
                                                 CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                            pw1%pw_grid%para%bo, debug=test)
+                                                !..prepare output
+                                                IF (test .AND. out_unit > 0) &
+                                                   WRITE (out_unit, '(A)') "  Real part "
+                                                CALL pw_copy_from_array(pw2, c_in)
+                                                CALL fft_c3d_buffer_put(c_in, c_in_leased)
                                              END IF
-                                             !..prepare output
-                                             IF (test .AND. out_unit > 0) &
-                                                WRITE (out_unit, '(A)') "  Real part "
-                                             CALL pw_copy_from_array(pw2, c_in)
-                                             CALL fft_c3d_buffer_put(c_in, c_in_leased)
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
                                           END IF
 #endif

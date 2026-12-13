@@ -27,7 +27,10 @@
 !> \author JGH
 ! **************************************************************************************************
 MODULE fft_tools
-   USE ISO_C_BINDING,                   ONLY: C_F_POINTER,&
+   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+                                              C_DOUBLE_COMPLEX,&
+                                              C_F_POINTER,&
+                                              C_INT64_T,&
                                               C_LOC,&
                                               C_PTR,&
                                               C_SIZE_T
@@ -144,6 +147,7 @@ MODULE fft_tools
    PUBLIC :: FFT_RADIX_CLOSEST, FFT_RADIX_NEXT
    PUBLIC :: FFT_RADIX_NEXT_ODD
    PUBLIC :: fft_c3d_buffer_get, fft_c3d_buffer_put
+   PUBLIC :: fft_copy_r2c, fft_copy_c2r
 
    INTEGER, PARAMETER :: FWFFT = +1, BWFFT = -1
    INTEGER, PARAMETER :: FFT_RADIX_CLOSEST = 493, FFT_RADIX_NEXT = 494
@@ -171,6 +175,24 @@ MODULE fft_tools
 
    INTERFACE fft3d
       MODULE PROCEDURE fft3d_s, fft3d_ps, fft3d_pb
+   END INTERFACE
+
+   ! real <-> complex copies (pw_copy_kernels.c)
+   INTERFACE
+      SUBROUTINE cp2k_real_to_complex_dp(n, src, dst) BIND(C, name="cp2k_real_to_complex_dp")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: src
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(INOUT)                                   :: dst
+      END SUBROUTINE cp2k_real_to_complex_dp
+      SUBROUTINE cp2k_complex_to_real_dp(n, src, dst) BIND(C, name="cp2k_complex_to_real_dp")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: src
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: dst
+      END SUBROUTINE cp2k_complex_to_real_dp
    END INTERFACE
 
 ! **************************************************************************************************
@@ -284,6 +306,62 @@ CONTAINS
          DEALLOCATE (c3d)
       END IF
    END SUBROUTINE fft_c3d_buffer_put
+
+! **************************************************************************************************
+!> \brief c(i) = CMPLX(r(i), 0.0_dp) for i = 1..n, threaded over contiguous chunks.
+!> \param n number of elements
+!> \param r real input
+!> \param c complex output
+! **************************************************************************************************
+   SUBROUTINE fft_copy_r2c(n, r, c)
+      INTEGER(KIND=int_8), INTENT(IN)                    :: n
+      REAL(KIND=dp), DIMENSION(*), INTENT(IN)            :: r
+      COMPLEX(KIND=dp), DIMENSION(*), INTENT(INOUT)      :: c
+
+      INTEGER                                            :: it, nt
+      INTEGER(KIND=int_8)                                :: i0, i1
+
+      IF (n <= 0) RETURN
+      nt = 1
+!$    IF (n >= 4096_int_8) THEN
+!$       IF (.NOT. omp_in_parallel()) nt = omp_get_max_threads()
+!$    END IF
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, nt, r, c) PRIVATE(i0, i1) NUM_THREADS(nt) IF(nt > 1)
+      DO it = 0, nt - 1
+         i0 = (n*it)/nt + 1
+         i1 = (n*(it + 1))/nt
+         IF (i1 >= i0) CALL cp2k_real_to_complex_dp(i1 - i0 + 1, r(i0), c(i0))
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE fft_copy_r2c
+
+! **************************************************************************************************
+!> \brief r(i) = REAL(c(i)) for i = 1..n, threaded over contiguous chunks.
+!> \param n number of elements
+!> \param c complex input
+!> \param r real output
+! **************************************************************************************************
+   SUBROUTINE fft_copy_c2r(n, c, r)
+      INTEGER(KIND=int_8), INTENT(IN)                    :: n
+      COMPLEX(KIND=dp), DIMENSION(*), INTENT(IN)         :: c
+      REAL(KIND=dp), DIMENSION(*), INTENT(INOUT)         :: r
+
+      INTEGER                                            :: it, nt
+      INTEGER(KIND=int_8)                                :: i0, i1
+
+      IF (n <= 0) RETURN
+      nt = 1
+!$    IF (n >= 4096_int_8) THEN
+!$       IF (.NOT. omp_in_parallel()) nt = omp_get_max_threads()
+!$    END IF
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, nt, r, c) PRIVATE(i0, i1) NUM_THREADS(nt) IF(nt > 1)
+      DO it = 0, nt - 1
+         i0 = (n*it)/nt + 1
+         i1 = (n*(it + 1))/nt
+         IF (i1 >= i0) CALL cp2k_complex_to_real_dp(i1 - i0 + 1, c(i0), r(i0))
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE fft_copy_c2r
 
 ! **************************************************************************************************
 !> \brief Determine the allowed lengths of FFT's   '''
@@ -551,14 +629,17 @@ CONTAINS
 !> \param status ...
 !> \param debug ...
 !> \param yz_lin optional linear yz offsets of the rays (iy + n(2)*(iz - 1)), same layout as yzp
+!> \param r3d real-space data as real array, instead of cin
+!> \param scale_out if present, a forward transform may leave the normalization to the caller:
+!>        gin then has to be multiplied by scale_out (1 if already normalized)
 ! **************************************************************************************************
    SUBROUTINE fft3d_ps(fsign, n, cin, gin, rs_group, yzp, nyzray, &
-                       bo, status, debug, yz_lin)
+                       bo, status, debug, yz_lin, r3d, scale_out)
 
       INTEGER, INTENT(IN)                                :: fsign
       INTEGER, DIMENSION(:), INTENT(IN)                  :: n
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         INTENT(INOUT)                                   :: cin
+         INTENT(INOUT), OPTIONAL, TARGET                 :: cin
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
          INTENT(INOUT)                                   :: gin
       TYPE(mp_cart_type), INTENT(IN)                     :: rs_group
@@ -571,18 +652,22 @@ CONTAINS
       LOGICAL, INTENT(IN), OPTIONAL                      :: debug
       INTEGER, CONTIGUOUS, DIMENSION(:, 0:), &
          INTENT(IN), OPTIONAL                            :: yz_lin
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(INOUT), OPTIONAL                         :: r3d
+      REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: scale_out
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'fft3d_ps'
 
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: pbuf, qbuf, rbuf, sbuf
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         POINTER                                         :: tbuf
+         POINTER                                         :: c3d, tbuf
       INTEGER :: g_pos, handle, lg, lmax, mcx2, mcz1, mcz2, mg, mmax, mx1, mx2, my1, mz2, n1, n2, &
          nmax, numtask, nx, ny, nz, output_unit, r_dim(2), r_pos(2), rp, sign, stat
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: p2p
-      LOGICAL                                            :: test, use_yz_lin
-      REAL(KIND=dp)                                      :: norm, sum_data
+      LOGICAL                                            :: c3d_leased, test, use_r3d_tbuf, &
+                                                            use_yz_lin
+      REAL(KIND=dp)                                      :: norm, norm_x, sum_data
       TYPE(fft_scratch_sizes)                            :: fft_scratch_size
       TYPE(fft_scratch_type), POINTER                    :: fft_scratch
 
@@ -613,9 +698,31 @@ CONTAINS
       lg = SIZE(gin, 1)
       mg = SIZE(gin, 2)
 
-      nx = SIZE(cin, 1)
-      ny = SIZE(cin, 2)
-      nz = SIZE(cin, 3)
+      ! The real-space data is either the complex cin, or the real r3d. For the plane
+      ! distribution r3d is staged through tbuf, which has the layout of cin as seen by
+      ! fft_plan(1) and fft_plan(6); otherwise through a complex copy of r3d.
+      c3d_leased = .FALSE.
+      use_r3d_tbuf = .FALSE.
+      NULLIFY (c3d)
+      IF (PRESENT(cin)) THEN
+         CPASSERT(.NOT. PRESENT(r3d))
+         c3d => cin
+         nx = SIZE(cin, 1)
+         ny = SIZE(cin, 2)
+         nz = SIZE(cin, 3)
+      ELSE
+         CPASSERT(PRESENT(r3d))
+         nx = SIZE(r3d, 1)
+         ny = SIZE(r3d, 2)
+         nz = SIZE(r3d, 3)
+         use_r3d_tbuf = r_dim(2) == 1 .AND. .NOT. test .AND. .NOT. alltoall_sgl .AND. mg > 0 .AND. &
+                        SIZE(r3d, KIND=int_8) > 0
+         IF (.NOT. use_r3d_tbuf) THEN
+            CALL fft_c3d_buffer_get([nx, ny, nz], c3d, c3d_leased)
+            IF (fsign == FWFFT) CALL fft_copy_r2c(SIZE(r3d, KIND=int_8), r3d, c3d)
+         END IF
+      END IF
+      IF (PRESENT(scale_out)) scale_out = 1.0_dp
 
       ! yz_lin offsets assume the (n(2), n(3)) yz plane that tbuf spans.
       use_yz_lin = .FALSE.
@@ -678,7 +785,7 @@ CONTAINS
             WRITE (output_unit, '(A)') "  Parallel 3D FFT : fft3d_ps"
             WRITE (output_unit, '(A,T60,3I7)') "     Transform lengths ", n
             WRITE (output_unit, '(A,T67,2I7)') "     Array dimensions (gin) ", lg, mg
-            WRITE (output_unit, '(A,T60,3I7)') "     Array dimensions (cin) ", nx, ny, nz
+            WRITE (output_unit, '(A,T60,3I7)') "     Array dimensions (c3d) ", nx, ny, nz
          END IF
       END IF
 
@@ -695,10 +802,10 @@ CONTAINS
          CALL get_fft_scratch(fft_scratch, tf_type=300, n=n, fft_sizes=fft_scratch_size)
 
          IF (sign == FWFFT) THEN
-            ! cin -> gin
+            ! c3d -> gin
 
             IF (test) THEN
-               sum_data = ABS(SUM(cin))
+               sum_data = ABS(SUM(c3d))
                CALL rs_group%sum(sum_data)
                IF (g_pos == 0 .AND. output_unit > 0) THEN
                   WRITE (output_unit, '(A)') "  Two step communication algorithm "
@@ -713,7 +820,7 @@ CONTAINS
             qbuf => fft_scratch%p2buf
 
             ! FFT along z
-            CALL fft_1dm(fft_scratch%fft_plan(1), cin, qbuf, norm, stat)
+            CALL fft_1dm(fft_scratch%fft_plan(1), c3d, qbuf, norm, stat)
 
             rbuf => fft_scratch%p3buf
 
@@ -775,7 +882,7 @@ CONTAINS
             END IF
 
          ELSE IF (sign == BWFFT) THEN
-            ! gin -> cin
+            ! gin -> c3d
 
             IF (test) THEN
                sum_data = ABS(SUM(gin))
@@ -845,10 +952,10 @@ CONTAINS
             qbuf => fft_scratch%p1buf
 
             ! FFT along z
-            CALL fft_1dm(fft_scratch%fft_plan(6), pbuf, cin, 1.0_dp, stat)
+            CALL fft_1dm(fft_scratch%fft_plan(6), pbuf, c3d, 1.0_dp, stat)
 
             IF (test) THEN
-               sum_data = ABS(SUM(cin))
+               sum_data = ABS(SUM(c3d))
                CALL rs_group%sum(sum_data)
                IF (g_pos == 0 .AND. output_unit > 0) THEN
                   WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(6) ", sum_data
@@ -889,10 +996,10 @@ CONTAINS
          END IF
 
          IF (sign == FWFFT) THEN
-            ! cin -> gin
+            ! c3d -> gin
 
             IF (test) THEN
-               sum_data = ABS(SUM(cin))
+               sum_data = ABS(SUM(c3d))
                CALL rs_group%sum(sum_data)
                IF (g_pos == 0 .AND. output_unit > 0) THEN
                   WRITE (output_unit, '(A)') "     One step communication algorithm "
@@ -903,7 +1010,13 @@ CONTAINS
             END IF
 
             ! FFT along y and z
-            CALL fft_1dm(fft_scratch%fft_plan(1), cin, sbuf, 1._dp, stat)
+            IF (use_r3d_tbuf) THEN
+               ! tbuf is free until fft_plan(2) writes it
+               CALL fft_copy_r2c(SIZE(r3d, KIND=int_8), r3d, tbuf)
+               CALL fft_1dm(fft_scratch%fft_plan(1), tbuf, sbuf, 1._dp, stat)
+            ELSE
+               CALL fft_1dm(fft_scratch%fft_plan(1), c3d, sbuf, 1._dp, stat)
+            END IF
             CALL fft_1dm(fft_scratch%fft_plan(2), sbuf, tbuf, 1._dp, stat)
 
             IF (test) THEN
@@ -930,8 +1043,14 @@ CONTAINS
                   WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(3) TS", sum_data
                END IF
             END IF
-            ! FFT along x
-            CALL fft_1dm(fft_scratch%fft_plan(3), sbuf, gin, norm, stat)
+            ! FFT along x; FFTW scales the output with zdscal, which the caller can do
+            ! instead while gathering
+            norm_x = norm
+            IF (PRESENT(scale_out) .AND. .NOT. test .AND. fft_scratch%fft_plan(3)%fft_type == 3) THEN
+               scale_out = norm
+               norm_x = 1.0_dp
+            END IF
+            CALL fft_1dm(fft_scratch%fft_plan(3), sbuf, gin, norm_x, stat)
 
             IF (test) THEN
                sum_data = ABS(SUM(gin))
@@ -942,7 +1061,7 @@ CONTAINS
             END IF
 
          ELSE IF (sign == BWFFT) THEN
-            ! gin -> cin
+            ! gin -> c3d
 
             IF (test) THEN
                sum_data = ABS(SUM(gin))
@@ -985,10 +1104,16 @@ CONTAINS
 
             ! FFT along y and z
             CALL fft_1dm(fft_scratch%fft_plan(5), tbuf, sbuf, 1._dp, stat)
-            CALL fft_1dm(fft_scratch%fft_plan(6), sbuf, cin, 1._dp, stat)
+            IF (use_r3d_tbuf) THEN
+               ! tbuf is free after fft_plan(5) read it
+               CALL fft_1dm(fft_scratch%fft_plan(6), sbuf, tbuf, 1._dp, stat)
+               CALL fft_copy_c2r(SIZE(r3d, KIND=int_8), tbuf, r3d)
+            ELSE
+               CALL fft_1dm(fft_scratch%fft_plan(6), sbuf, c3d, 1._dp, stat)
+            END IF
 
             IF (test) THEN
-               sum_data = ABS(SUM(cin))
+               sum_data = ABS(SUM(c3d))
                CALL rs_group%sum(sum_data)
                IF (g_pos == 0 .AND. output_unit > 0) THEN
                   WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(4) ", sum_data
@@ -1003,6 +1128,11 @@ CONTAINS
       END IF
 
       DEALLOCATE (p2p)
+
+      IF (PRESENT(r3d) .AND. .NOT. use_r3d_tbuf) THEN
+         IF (fsign == BWFFT) CALL fft_copy_c2r(SIZE(r3d, KIND=int_8), c3d, r3d)
+         CALL fft_c3d_buffer_put(c3d, c3d_leased)
+      END IF
 
       IF (PRESENT(status)) THEN
          status = stat
