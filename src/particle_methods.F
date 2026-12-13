@@ -1300,7 +1300,7 @@ CONTAINS
                "_audit_creation_date", timestamp(:10)
             WRITE (UNIT=file_unit, FMT="(A,/,A,/,A)") &
                "_audit_creation_method", ";", &
-               TRIM(cp2k_version)//" (revision "//TRIM(compile_revision)//")"
+               TRIM(cp2k_version)//" (revision "//TRIM(compile_revision())//")"
             WRITE (UNIT=file_unit, FMT="(A,/,A,/,A,/,A)") &
                "Project name "//TRIM(logger%iter_info%project_name), &
                "submitted by "//TRIM(r_user_name)//"@"//TRIM(r_host_name), &

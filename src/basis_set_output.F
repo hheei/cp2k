@@ -78,7 +78,7 @@ CONTAINS
          WRITE (UNIT=ounit, FMT='((T2,A))') REPEAT("-", 79)
          CALL open_file(filename, unit_number=iunit, file_status="UNKNOWN", file_action="WRITE")
          WRITE (UNIT=iunit, FMT="(A8,T11,A)") &
-            "# TITLE ", "Basis set file created by "//TRIM(cp2k_version)//" (revision "//TRIM(compile_revision)//")", &
+            "# TITLE ", "Basis set file created by "//TRIM(cp2k_version)//" (revision "//TRIM(compile_revision())//")", &
             "# AUTHOR", TRIM(r_user_name)//"@"//TRIM(r_host_name)//" "//r_timestamp(:19)
 
       END IF

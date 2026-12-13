@@ -191,7 +191,7 @@ CONTAINS
             "CP2K| version string: ", ADJUSTR(TRIM(cp2k_version))
          WRITE (UNIT=my_output_unit, FMT="(T2,A,T41,A40)") &
             "CP2K| source code revision number:", &
-            ADJUSTR(compile_revision)
+            ADJUSTR(TRIM(compile_revision()))
          cp_flags = cp2k_flags()
          ilen = LEN_TRIM(cp_flags)
          WRITE (UNIT=my_output_unit, FMT="(T2,A)") &
@@ -207,7 +207,7 @@ CONTAINS
             ADJUSTR(TRIM(cp2k_home))
          WRITE (UNIT=my_output_unit, FMT="(T2,A,T31,A50)") &
             "CP2K| Program compiled at", &
-            ADJUSTR(compile_date(1:MIN(50, LEN(compile_date))))
+            ADJUSTR(compile_date())
          WRITE (UNIT=my_output_unit, FMT="(T2,A,T31,A50)") &
             "CP2K| Program compiled on", &
             ADJUSTR(compile_host(1:MIN(50, LEN(compile_host))))

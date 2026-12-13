@@ -328,7 +328,7 @@ PROGRAM cp2k
          IF (print_version) THEN
             IF (default_para_env%is_source()) THEN
                WRITE (output_unit, "(T2,A)") cp2k_version, &
-                  "Source code revision "//TRIM(compile_revision), &
+                  "Source code revision "//TRIM(compile_revision()), &
                   TRIM(cp2k_flags())
                compiler_options_string = compiler_options()
                WRITE (output_unit, "(T2,A,A)") "compiler: ", compiler_version()

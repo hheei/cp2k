@@ -403,7 +403,7 @@ CONTAINS
                WRITE (UNIT=traj_unit) id_dcd, 0, it, iskip, 0, 0, 0, 0, 0, 0, REAL(dtime, KIND=sp), &
                   1, 0, 0, 0, 0, 0, 0, 0, 0, 24
                remark(1) = "REMARK "//id_dcd//" DCD file created by "//TRIM(cp2k_version(:i))// &
-                           " (revision "//TRIM(compile_revision)//")"
+                           " (revision "//TRIM(compile_revision())//")"
                remark(2) = "REMARK "//TRIM(r_user_name)//"@"//TRIM(r_host_name)//" "//timestamp(:19)
                WRITE (UNIT=traj_unit) SIZE(remark), remark(:)
                WRITE (UNIT=traj_unit) nat
@@ -455,7 +455,7 @@ CONTAINS
                !  9 - 10        Continuation    continuation   Allows concatenation
                ! 11 - 70        String          title          Title of the experiment
                WRITE (UNIT=traj_unit, FMT="(A6,T11,A)") &
-                  "TITLE ", "PDB file created by "//TRIM(cp2k_version)//" (revision "//TRIM(compile_revision)//")", &
+                  "TITLE ", "PDB file created by "//TRIM(cp2k_version)//" (revision "//TRIM(compile_revision())//")", &
                   "AUTHOR", TRIM(r_user_name)//"@"//TRIM(r_host_name)//" "//timestamp(:19)
             END IF
             my_extended_xmol_title = .FALSE.

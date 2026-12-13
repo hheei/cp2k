@@ -96,6 +96,7 @@ list(
   core_ppl.F
   core_ppnl.F
   cp2k_debug.F
+  cp2k_build_info.F
   cp2k_info.F
   cp_control_types.F
   cp_control_utils.F
@@ -1810,10 +1811,6 @@ target_link_libraries(
     $<$<AND:$<CONFIG:COVERAGE>,$<Fortran_COMPILER_ID:GNU>>:gcov>)
 
 set(CP2K_BUILD_INFO_FILE "${CMAKE_CURRENT_BINARY_DIR}/cp2k_build_info.h")
-file(
-  WRITE "${CP2K_BUILD_INFO_FILE}"
-  "#define __COMPILE_DATE \"unknown\"\n#define __COMPILE_REVISION \"unknown\"\n"
-)
 add_custom_target(
   cp2k_build_info
   COMMAND
@@ -1823,7 +1820,7 @@ add_custom_target(
   BYPRODUCTS ${CP2K_BUILD_INFO_FILE}
   COMMENT "Updating CP2K build timestamp and git revision"
   VERBATIM)
-set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/cp2k_info.F
+set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/cp2k_build_info.F
                             PROPERTIES OBJECT_DEPENDS "${CP2K_BUILD_INFO_FILE}")
 
 if(CP2K_DATA_DIR STREQUAL "default")

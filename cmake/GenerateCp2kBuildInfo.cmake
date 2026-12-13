@@ -42,8 +42,7 @@ if(EXISTS "${OUTPUT_FILE}")
 endif()
 
 # Only rewrite when the header is missing/uninitialized or the git revision changed.
-# Rewriting the timestamp on every build invalidates cp2k_info.mod with Flang and
-# triggers a ~600-file Fortran rebuild on incremental builds.
+# Keep the object and its dependents up to date on no-op builds and reconfigures.
 if(NOT CP2K_OLD_DATE
    OR CP2K_OLD_DATE STREQUAL "unknown"
    OR NOT CP2K_OLD_GIT_HASH STREQUAL CP2K_GIT_HASH)

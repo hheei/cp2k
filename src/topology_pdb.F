@@ -323,7 +323,7 @@ CONTAINS
       ! Write file header
       CALL m_timestamp(timestamp)
       WRITE (UNIT=file_unit, FMT="(A6,T11,A)") &
-         "TITLE ", "PDB file created by "//TRIM(cp2k_version)//" (revision "//TRIM(compile_revision)//")", &
+         "TITLE ", "PDB file created by "//TRIM(cp2k_version)//" (revision "//TRIM(compile_revision())//")", &
          "AUTHOR", TRIM(r_user_name)//"@"//TRIM(r_host_name)//" "//timestamp(:19)
       ! Write cell information
       CALL get_cell(cell=topology%cell, alpha=angle_alpha, beta=angle_beta, gamma=angle_gamma, abc=abc)

@@ -880,8 +880,8 @@ CONTAINS
          "<CP2K_INPUT>", &
          " <CP2K_VERSION>"//TRIM(cp2k_version)//"</CP2K_VERSION>", &
          " <CP2K_YEAR>"//TRIM(cp2k_year)//"</CP2K_YEAR>", &
-         " <COMPILE_DATE>"//TRIM(compile_date)//"</COMPILE_DATE>", &
-         " <COMPILE_REVISION>"//TRIM(compile_revision)//"</COMPILE_REVISION>"
+         " <COMPILE_DATE>"//TRIM(compile_date())//"</COMPILE_DATE>", &
+         " <COMPILE_REVISION>"//TRIM(compile_revision())//"</COMPILE_REVISION>"
 
       CALL export_references_as_xml(unit_number)
       CALL export_units_as_xml(unit_number)

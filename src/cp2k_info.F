@@ -9,8 +9,6 @@
 #include "gauxc/gauxc_config.f"
 #endif
 
-#include "cp2k_build_info.h"
-
 ! **************************************************************************************************
 !> \brief some minimal info about CP2K, including its version and license
 !> \par History
@@ -39,11 +37,18 @@ MODULE cp2k_info
    PUBLIC :: compile_arch, compile_date, compile_host, compile_revision
    PUBLIC :: print_cp2k_license, get_runtime_info, write_restart_header
 
-#if defined(__COMPILE_REVISION)
-   CHARACTER(LEN=*), PARAMETER :: compile_revision = __COMPILE_REVISION
-#else
-   CHARACTER(LEN=*), PARAMETER :: compile_revision = "unknown"
-#endif
+   ! The implementations live outside this module so a new revision only
+   ! invalidates one object file, even with compilers that rewrite .mod files.
+   INTERFACE
+      FUNCTION compile_revision() RESULT(revision)
+         IMPLICIT NONE
+         CHARACTER(LEN=40) :: revision
+      END FUNCTION compile_revision
+      FUNCTION compile_date() RESULT(build_date)
+         IMPLICIT NONE
+         CHARACTER(LEN=50) :: build_date
+      END FUNCTION compile_date
+   END INTERFACE
 
    !!! Keep version in sync with CMakeLists.txt !!!
    CHARACTER(LEN=*), PARAMETER :: cp2k_version = "CP2K version 2026.2.1"
@@ -55,12 +60,6 @@ MODULE cp2k_info
    CHARACTER(LEN=*), PARAMETER :: compile_arch = __COMPILE_ARCH
 #else
    CHARACTER(LEN=*), PARAMETER :: compile_arch = "unknown: -D__COMPILE_ARCH=?"
-#endif
-
-#if defined(__COMPILE_DATE)
-   CHARACTER(LEN=default_string_length), SAVE :: compile_date = __COMPILE_DATE
-#else
-   CHARACTER(LEN=default_string_length), SAVE :: compile_date = "unknown: -D__COMPILE_DATE=?"
 #endif
 
 #if defined(__COMPILE_HOST)
@@ -415,7 +414,7 @@ CONTAINS
 
       WRITE (UNIT=iunit, FMT="(T2,A,T31,A50)") &
          "# Program compiled at", &
-         ADJUSTR(compile_date(1:MIN(50, LEN(compile_date))))
+         ADJUSTR(compile_date())
       WRITE (UNIT=iunit, FMT="(T2,A,T31,A50)") &
          "# Program compiled on", &
          ADJUSTR(compile_host(1:MIN(50, LEN(compile_host))))
@@ -424,7 +423,7 @@ CONTAINS
          ADJUSTR(compile_arch(1:MIN(50, LEN(compile_arch))))
       WRITE (UNIT=iunit, FMT="(T2,A,T31,A50)") &
          "# Source code revision number", &
-         ADJUSTR(compile_revision)
+         ADJUSTR(TRIM(compile_revision()))
 
    END SUBROUTINE write_restart_header
 
