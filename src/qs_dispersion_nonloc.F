@@ -583,7 +583,6 @@ CONTAINS
 
       COMPLEX(KIND=dp)                                   :: uu
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: theta
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: u_vdw(:, :)
       INTEGER                                            :: handle, ig, iq, l, m, nl_type, nqs, &
                                                             q1_i, q2_i
       LOGICAL                                            :: use_virial
@@ -609,15 +608,9 @@ CONTAINS
 
       nl_type = dispersion_env%nl_type
 
-      IF (.NOT. energy_only) THEN
-         ALLOCATE (u_vdW(grid%ngpts_cut_local, nqs))
-         u_vdW(:, :) = z_zero
-      END IF
-
 !$OMP PARALLEL DEFAULT( NONE )                                             &
 !$OMP           SHARED( nqs, energy_only, grid, dispersion_env             &
 !$OMP                 , use_virial, thetas_g, g_multiplier, nl_type        &
-!$OMP                 , u_vdW                                              &
 !$OMP                 )                                                    &
 !$OMP          PRIVATE( g2_last, kernel_of_k, dkernel_of_dk, theta         &
 !$OMP                 , g2, g, iq                                          &
@@ -653,7 +646,7 @@ CONTAINS
             ELSE
                vdW_xc_energy = vdW_xc_energy + g_multiplier*REAL(uu*CONJG(theta(q2_i)), KIND=dp)
             END IF
-            IF (.NOT. energy_only) u_vdW(ig, q2_i) = uu
+            IF (.NOT. energy_only) thetas_g(q2_i)%array(ig) = uu
 
             IF (use_virial .AND. ig >= grid%first_gne0) THEN
                DO q1_i = 1, nqs
@@ -676,21 +669,7 @@ CONTAINS
       DEALLOCATE (theta)
       DEALLOCATE (kernel_of_k, dkernel_of_dk)
 
-      IF (.NOT. energy_only) THEN
-!$OMP DO
-         DO ig = 1, grid%ngpts_cut_local
-            DO iq = 1, nqs
-               thetas_g(iq)%array(ig) = u_vdW(ig, iq)
-            END DO
-         END DO
-!$OMP END DO
-      END IF
-
 !$OMP END PARALLEL
-
-      IF (.NOT. energy_only) THEN
-         DEALLOCATE (u_vdW)
-      END IF
 
       vdW_xc_energy = vdW_xc_energy*grid%vol*0.5_dp
 
