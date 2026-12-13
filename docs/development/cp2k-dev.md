@@ -31,11 +31,21 @@ or hardcoded CPU counts:
    incompatible MPI implementations. Serial builds (`CP2K_USE_MPI=OFF`) require
    no MPI launcher. Override with `--mpiexec` or `CP2K_DEV_MPIEXEC` (a mismatch
    against the cached launcher emits a warning).
-4. **Build locking**: before `cmake --build`, `cp2k-dev` acquires an exclusive
-   `flock` on `<build-parent>/local.lock` (matching `local-build.sh`) when
-   present, or `<build-dir>/.cp2k-dev.lock` otherwise. By default it fails fast
-   (exit code `4`) if another build is active; pass `--wait-lock` to wait.
-   `status` and `plan` are strictly read-only and never create lock files.
+4. **Build & shared resource locking (no daemon)**:
+   - Builds (`cmake --build`) acquire an exclusive POSIX `flock` (`LOCK_EX`) on
+     `<build-parent>/local.lock` (matching `local-build.sh`) when present, or
+     `<build-dir>/.cp2k-dev.lock` otherwise.
+   - Test executions against a build tree acquire a shared `flock` (`LOCK_SH`)
+     on the build lock, plus exclusive `flock` locks on
+     `<build-dir>/.cp2k-dev-ctest.lock` (when running CTest) and
+     `<workbasedir>/.cp2k-dev-resource.lock` (when running `tests/do_regtest.py`).
+     Default `workbasedir` is scoped per build directory under
+     `<tmpdir>/cp2k-dev-regtesting/<slug>`, so independent worktrees run in
+     parallel without blocking each other.
+   - By default all locks fail fast (exit code `4`); pass `--wait-resource`
+     (or `--wait-lock` for builds) to wait until busy locks are released.
+   - `status` and `plan` are strictly read-only and never create lock files,
+     scratch directories, or cache directories.
 
 Build and test parallelism respect CPU affinity where available. Override with
 `-j` or `CMAKE_BUILD_PARALLEL_LEVEL` for builds and `--maxtasks` for tests.
@@ -113,10 +123,44 @@ tools/cp2k-dev test implicit --build-dir /path/to/build/cp2k --workbasedir /tmp/
 python3 tools/test_cp2k_dev.py
 ```
 
-## Phase 1 Scope & Limitations
+## Test Result Cache (Phase 2)
 
-- Phase 1 intentionally omits result caching, job/resource schedulers,
-  benchmark orchestration, and release/deployment automation.
+- `cp2k-dev` maintains a conservative, invalidatable cache of **passing** test
+  results only. Failed runs, timeouts, all-skipped runs, docs-only runs, and
+  performance benchmark targets are never cached.
+- **Cache location** (never defaults to `$HOME` or inside the source checkout):
+  `--cache-dir`, then `CP2K_DEV_CACHE_DIR`, then an existing external sibling
+  `../cache/cp2k-dev/test-cache`, then `<build-dir>/.cp2k-dev-cache` (only when
+  out-of-tree), and finally `<tmpdir>/cp2k-dev-cache/<slug>`.
+- **Cache key** hashes:
+  1. Worktree source identity (`git HEAD`, staged diff, unstaged diff, and
+     untracked file contents).
+  2. Build identity (`CMakeCache.txt`, build files, `CTestTestfile.cmake`,
+     required binaries, and linked/build-tree shared library metadata).
+  3. Selected test inputs (`tests/TEST_DIRS`, `tests/UNIT_TESTS`,
+     `tests/do_regtest.py`, `tests/matchers.py`, selected `TEST_FILES.toml` and
+     batch input files, plus `CP2K_DATA_DIR` if overridden).
+  4. Execution options & capability environment (test level, runnable CTests and
+     batches, `--smoketest`, effective `--keepalive`, MPI ranks, OpenMP threads,
+     `--maxtasks`, `--timeout`, `--num-gpus`, MPI launcher, `cp2kflags`, CPU
+     architecture, and runtime env such as `CUDA_VISIBLE_DEVICES` / `LD_LIBRARY_PATH`).
+- Cache writes use temp-file + `fsync` + POSIX atomic `os.replace`, store only
+  compact metadata (bounded to 256 entries), and print `CACHED` with key and
+  reason on hits. Control via `--no-cache`, `--refresh-cache`, and `--cache-dir`.
+
+## Native `--keepalive` Gating (Phase 2)
+
+- `--keepalive` / `--no-keepalive` defaults conservatively to **off**.
+- When `--keepalive` is requested, `cp2k-dev` forwards it to `tests/do_regtest.py`
+  only when at least one selected non-`UNIT/` regtest directory is compatible
+  (not in `do_regtest.py`'s `KEEPALIVE_SKIP_DIRS`), has `>= 2` entries in
+  `TEST_FILES.toml`, and `--smoketest` is off. Otherwise `--keepalive` is
+  conservatively suppressed with an explicit note in `plan`.
+
+## Scope & Limitations
+
+- Benchmark orchestration and release/deployment automation (Phase 3) are
+  intentionally out of scope.
 - Capability filtering reads `cp2k.<ext> --version` when built (or approximates
   flags from `CMakeCache.txt` before the first build); final authoritative
   verification is always performed by CTest and `tests/do_regtest.py`.

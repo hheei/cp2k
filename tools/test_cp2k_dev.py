@@ -15,6 +15,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -60,7 +62,16 @@ def _create_fake_repo(root: Path, init_git: bool = True) -> Path:
     (repo / "src" / "motion" / "tric_unittest.F").write_text("! ut\n", encoding="utf-8")
     (repo / "src" / "qs_environment.F").write_text("! core\n", encoding="utf-8")
     (repo / "tests" / "QS" / "regtest-tric" / "cluster_list.inp").write_text("&GLOBAL\n", encoding="utf-8")
+    (repo / "tests" / "QS" / "regtest-tric" / "cluster_ids.inp").write_text("&GLOBAL\n", encoding="utf-8")
+    (repo / "tests" / "QS" / "regtest-tric" / "TEST_FILES.toml").write_text(
+        '"cluster_list.inp" = []\n"cluster_ids.inp" = []\n',
+        encoding="utf-8",
+    )
     (repo / "tests" / "QS" / "regtest-custom" / "a.inp").write_text("&GLOBAL\n", encoding="utf-8")
+    (repo / "tests" / "QS" / "regtest-custom" / "TEST_FILES.toml").write_text(
+        '"a.inp" = []\n',
+        encoding="utf-8",
+    )
 
     (repo / "tests" / "UNIT_TESTS").write_text(
         "\n".join(
@@ -212,6 +223,8 @@ class TestHostNeutrality(unittest.TestCase):
             r"sm_120",
             r"/\.venv/",
             r"cuda-13",
+            r"Path\.home\(",
+            r"XDG_CACHE_HOME",
         ]
         for pat in forbidden_patterns:
             self.assertIsNone(
@@ -632,6 +645,665 @@ class TestExecutionFailureAndLocking(unittest.TestCase):
         self.assertEqual(ns_b2.targets, ["a", "b"])
         ns_p = parser.parse_args(["plan", "--domain", "tric", "vdw"])
         self.assertEqual(ns_p.domains, ["tric", "vdw"])
+
+
+
+class TestCacheBehavior(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="cp2k_dev_cache_")
+        self.root = Path(self._tmp.name)
+        self.repo = _create_fake_repo(self.root, init_git=True)
+        # Replace fake do_regtest.py with one that logs invocations to a counter file
+        self.count_file = self.root / "regtest_runs.log"
+        _make_executable(
+            self.repo / "tests" / "do_regtest.py",
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "log = os.environ.get('FAKE_RUN_LOG')\n"
+            "if log:\n"
+            "    with open(log, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(int(os.environ.get('FAKE_REGTEST_RC', '0')))\n",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "tests/do_regtest.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "commit", "-q", "-m", "instrument fake regtest"],
+            check=True,
+        )
+        self.mpiexec = self.root / "bin" / "mpiexec"
+        _make_executable(self.mpiexec, "#!/bin/sh\necho 'Open MPI 4.1'\n")
+        self.bdir = _create_fake_build(
+            self.root / "build" / "cp2k",
+            self.repo,
+            use_mpi=True,
+            use_tric=True,
+            tric_tests=True,
+            mpiexec_path=self.mpiexec,
+            create_binaries=True,
+            create_parent_lock=True,
+        )
+        # Add a fake shared library inside build/src to test shared-lib invalidation
+        (self.bdir / "src").mkdir(parents=True, exist_ok=True)
+        (self.bdir / "src" / "libcp2k.so.0").write_bytes(b"fake-libcp2k-v1")
+        self.cache_dir = self.root / "explicit-cache"
+        self.wdir = self.root / "scratch"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run_cli(self, *args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env["FAKE_RUN_LOG"] = str(self.count_file)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(CLI_PATH), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def _run_count(self) -> int:
+        if not self.count_file.is_file():
+            return 0
+        return len(self.count_file.read_text(encoding="utf-8").splitlines())
+
+    def test_default_cache_dir_never_uses_home_or_source_checkout(self):
+        fake_home = self.root / "fake_home"
+        fake_home.mkdir()
+        env = {"HOME": str(fake_home), "XDG_CACHE_HOME": str(fake_home / ".cache")}
+
+        # 1. Out-of-tree build with sibling ../cache -> ../cache/cp2k-dev/test-cache
+        sibling_cache = self.root / "cache"
+        sibling_cache.mkdir()
+        cdir, src = cp2k_dev.discover_cache_dir(self.repo, self.bdir, env=env)
+        self.assertEqual(cdir, (sibling_cache / "cp2k-dev" / "test-cache").resolve())
+        self.assertIn("../cache", src)
+        self.assertFalse(cp2k_dev._is_relative_to(cdir, fake_home))
+        self.assertFalse(cp2k_dev._is_relative_to(cdir, self.repo))
+
+        # 2. Out-of-tree build without sibling cache -> build_dir/.cp2k-dev-cache
+        sibling_cache.rmdir()
+        cdir2, src2 = cp2k_dev.discover_cache_dir(self.repo, self.bdir, env=env)
+        self.assertEqual(cdir2, (self.bdir / ".cp2k-dev-cache").resolve())
+        self.assertIn("build-dir", src2)
+        self.assertFalse(cp2k_dev._is_relative_to(cdir2, fake_home))
+
+        # 3. In-tree build (inside source checkout) -> tmpdir fallback, NEVER source or HOME
+        in_tree_build = self.repo / "build"
+        in_tree_build.mkdir()
+        cdir3, src3 = cp2k_dev.discover_cache_dir(self.repo, in_tree_build, env=env)
+        self.assertIn("tmpdir", src3)
+        self.assertFalse(cp2k_dev._is_relative_to(cdir3, self.repo))
+        self.assertFalse(cp2k_dev._is_relative_to(cdir3, fake_home))
+
+        # 4. Env override CP2K_DEV_CACHE_DIR and explicit --cache-dir
+        env_cache = self.root / "env_cache"
+        cdir4, src4 = cp2k_dev.discover_cache_dir(
+            self.repo, self.bdir, env={**env, "CP2K_DEV_CACHE_DIR": str(env_cache)}
+        )
+        self.assertEqual(cdir4, env_cache.resolve())
+        self.assertEqual(src4, "CP2K_DEV_CACHE_DIR")
+
+    def test_status_and_plan_never_create_cache_or_locks(self):
+        nonexistent_cache = self.root / "never_created_cache"
+        nonexistent_wdir = self.root / "never_created_scratch"
+        lock_file = self.bdir.parent / "local.lock"
+        lock_file.unlink()
+
+        r_st = self._run_cli(
+            "status", "--json",
+            "--repo", str(self.repo),
+            "--build-dir", str(self.bdir),
+            "--cache-dir", str(nonexistent_cache),
+            "--workbasedir", str(nonexistent_wdir),
+        )
+        self.assertEqual(r_st.returncode, 0, r_st.stderr)
+        st_data = json.loads(r_st.stdout)
+        self.assertEqual(st_data["cache"]["state"], "none")
+        self.assertEqual(st_data["cache"]["entries"], 0)
+        self.assertEqual(st_data["resources"]["locks"]["scratch"]["state"], "none")
+        self.assertFalse(nonexistent_cache.exists())
+        self.assertFalse(nonexistent_wdir.exists())
+        self.assertFalse(lock_file.exists())
+
+        r_pl = self._run_cli(
+            "plan", "--domain", "QS/regtest-custom", "--no-build", "--json",
+            "--repo", str(self.repo),
+            "--build-dir", str(self.bdir),
+            "--cache-dir", str(nonexistent_cache),
+            "--workbasedir", str(nonexistent_wdir),
+        )
+        self.assertEqual(r_pl.returncode, 0, r_pl.stderr)
+        pl_data = json.loads(r_pl.stdout)
+        self.assertEqual(pl_data["cache"]["state"], "miss")
+        self.assertTrue(pl_data["cache"]["eligible"])
+        self.assertFalse(nonexistent_cache.exists())
+        self.assertFalse(nonexistent_wdir.exists())
+        self.assertFalse(lock_file.exists())
+
+    def test_cache_miss_store_hit_and_flags(self):
+        base_args = [
+            "test", "QS/regtest-custom", "--no-build",
+            "--repo", str(self.repo),
+            "--build-dir", str(self.bdir),
+            "--cache-dir", str(self.cache_dir),
+            "--workbasedir", str(self.wdir),
+        ]
+        # 1. Miss -> executes and stores cache
+        r1 = self._run_cli(*base_args)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("Cache stored:", r1.stdout)
+        self.assertEqual(self._run_count(), 1)
+
+        # Read-only plan now sees HIT
+        p_hit = self._run_cli(
+            "plan", "--domain", "QS/regtest-custom", "--no-build", "--json",
+            "--repo", str(self.repo),
+            "--build-dir", str(self.bdir),
+            "--cache-dir", str(self.cache_dir),
+            "--workbasedir", str(self.wdir),
+        )
+        self.assertEqual(p_hit.returncode, 0, p_hit.stderr)
+        self.assertEqual(json.loads(p_hit.stdout)["cache"]["state"], "hit")
+
+        # 2. Second identical run -> CACHED hit, does NOT re-execute do_regtest.py
+        r2 = self._run_cli(*base_args)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("CACHED", r2.stdout)
+        self.assertIn("key=", r2.stdout)
+        self.assertIn("reason=", r2.stdout)
+        self.assertEqual(self._run_count(), 1)
+
+        # 3. --no-cache -> bypasses hit and re-executes without writing
+        r3 = self._run_cli(*base_args, "--no-cache")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertNotIn("CACHED", r3.stdout)
+        self.assertNotIn("Cache stored:", r3.stdout)
+        self.assertEqual(self._run_count(), 2)
+
+        # 4. --refresh-cache -> bypasses hit, re-executes, refreshes entry on success
+        r4 = self._run_cli(*base_args, "--refresh-cache")
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        self.assertIn("Cache bypassed (--refresh-cache)", r4.stdout)
+        self.assertIn("Cache stored:", r4.stdout)
+        self.assertEqual(self._run_count(), 3)
+
+    def test_failures_and_all_skipped_never_write_cache(self):
+        fail_cache = self.root / "fail_cache"
+        # Non-zero regtest exit (covers runtime failure & timeout)
+        r_fail = self._run_cli(
+            "test", "QS/regtest-custom", "--no-build",
+            "--repo", str(self.repo),
+            "--build-dir", str(self.bdir),
+            "--cache-dir", str(fail_cache),
+            "--workbasedir", str(self.wdir),
+            env_extra={"FAKE_REGTEST_RC": "1"},
+        )
+        self.assertEqual(r_fail.returncode, 1)
+        self.assertFalse(fail_cache.exists())
+
+        # All skipped never writes cache
+        no_tric = _create_fake_build(
+            self.root / "build_no_tric",
+            self.repo,
+            use_mpi=False,
+            use_tric=False,
+            tric_tests=False,
+            flags="omp fftw3 libxc",
+        )
+        r_skip = self._run_cli(
+            "test", "tric", "--no-build",
+            "--repo", str(self.repo),
+            "--build-dir", str(no_tric),
+            "--cache-dir", str(fail_cache),
+        )
+        self.assertEqual(r_skip.returncode, cp2k_dev.EXIT_ALL_SKIPPED)
+        self.assertFalse(fail_cache.exists())
+
+        # CTest failure never writes cache
+        import shutil
+        if shutil.which("ctest"):
+            r_ct_fail = self._run_cli(
+                "test", "tric", "--level", "quick", "--no-build",
+                "--repo", str(self.repo),
+                "--build-dir", str(self.bdir),
+                "--cache-dir", str(fail_cache),
+                "--workbasedir", str(self.wdir),
+                env_extra={"FAKE_CTEST_RC": "1"},
+            )
+            self.assertNotEqual(r_ct_fail.returncode, 0)
+            self.assertFalse(fail_cache.exists())
+
+    def test_cache_key_invalidates_on_source_binary_lib_inputs_and_options(self):
+        build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
+
+        def get_key(**kwargs) -> str:
+            env = kwargs.pop("env", {})
+            plan = cp2k_dev.build_plan(
+                self.repo,
+                build,
+                level=kwargs.pop("level", "check"),
+                changed_files=[],
+                explicit_targets=["QS/regtest-custom"],
+                mpiranks=kwargs.pop("mpiranks", 2),
+                ompthreads=kwargs.pop("ompthreads", 1),
+                maxtasks=kwargs.pop("maxtasks", 4),
+                num_gpus=kwargs.pop("num_gpus", None),
+                force_smoketest=kwargs.pop("smoketest", False),
+                keepalive=kwargs.pop("keepalive", False),
+                no_build=True,
+                workbasedir=self.wdir,
+            )
+            kr = cp2k_dev.compute_test_cache_key(self.repo, build, plan, env=env)
+            self.assertTrue(kr.eligible, kr.reason)
+            assert kr.key is not None
+            return kr.key
+
+        k0 = get_key()
+
+        # Option changes invalidate
+        self.assertNotEqual(k0, get_key(level="verify"))
+        self.assertNotEqual(k0, get_key(mpiranks=1))
+        self.assertNotEqual(k0, get_key(ompthreads=2))
+        self.assertNotEqual(k0, get_key(maxtasks=8))
+        self.assertNotEqual(k0, get_key(num_gpus=1))
+        self.assertNotEqual(k0, get_key(smoketest=True))
+        self.assertNotEqual(k0, get_key(env={"CUDA_VISIBLE_DEVICES": "0"}))
+        self.assertNotEqual(k0, get_key(env={"LD_LIBRARY_PATH": "/opt/alt"}))
+
+        # Untracked file invalidates
+        untracked = self.repo / "untracked_note.txt"
+        untracked.write_text("hello\n", encoding="utf-8")
+        k_untracked = get_key()
+        self.assertNotEqual(k0, k_untracked)
+        untracked.unlink()
+        self.assertEqual(k0, get_key())
+
+        # Unstaged test input edit invalidates
+        inp = self.repo / "tests" / "QS" / "regtest-custom" / "a.inp"
+        orig_inp = inp.read_text(encoding="utf-8")
+        inp.write_text("&GLOBAL\n  PRINT_LEVEL MEDIUM\n", encoding="utf-8")
+        k_unstaged = get_key()
+        self.assertNotEqual(k0, k_unstaged)
+
+        # Staging changes index diff -> invalidates vs unstaged
+        subprocess.run(["git", "-C", str(self.repo), "add", "tests/QS/regtest-custom/a.inp"], check=True)
+        k_staged = get_key()
+        self.assertNotEqual(k0, k_staged)
+        self.assertNotEqual(k_unstaged, k_staged)
+
+        # Committing changes git HEAD -> invalidates
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "edit inp"], check=True)
+        k_head = get_key()
+        self.assertNotEqual(k0, k_head)
+        self.assertNotEqual(k_staged, k_head)
+
+        # Shared library modification invalidates
+        lib = self.bdir / "src" / "libcp2k.so.0"
+        lib.write_bytes(b"fake-libcp2k-v2-rebuilt")
+        k_lib = get_key()
+        self.assertNotEqual(k_head, k_lib)
+
+        # Binary modification invalidates
+        exe = self.bdir / "bin" / "cp2k.psmp"
+        exe.write_text(exe.read_text(encoding="utf-8") + "# rebuilt\n", encoding="utf-8")
+        k_bin = get_key()
+        self.assertNotEqual(k_lib, k_bin)
+
+        # TEST_FILES.toml edit invalidates
+        toml_f = self.repo / "tests" / "QS" / "regtest-custom" / "TEST_FILES.toml"
+        toml_f.write_text('"a.inp" = [{matcher="M001", tol=1e-6, ref=0.0}]\n', encoding="utf-8")
+        k_toml = get_key()
+        self.assertNotEqual(k_bin, k_toml)
+
+        # TEST_DIRS and UNIT_TESTS edits invalidate
+        tdirs = self.repo / "tests" / "TEST_DIRS"
+        tdirs.write_text(tdirs.read_text(encoding="utf-8") + "# comment\n", encoding="utf-8")
+        k_tdirs = get_key()
+        self.assertNotEqual(k_toml, k_tdirs)
+
+        utests = self.repo / "tests" / "UNIT_TESTS"
+        utests.write_text(utests.read_text(encoding="utf-8") + "# comment\n", encoding="utf-8")
+        k_utests = get_key()
+        self.assertNotEqual(k_tdirs, k_utests)
+
+        # MPI launcher change invalidates
+        alt_mpi = self.root / "bin" / "mpiexec_alt"
+        _make_executable(alt_mpi, "#!/bin/sh\necho 'MPICH 4.0'\n")
+        build_alt_mpi = cp2k_dev.inspect_build(self.repo, str(self.bdir), explicit_mpiexec=str(alt_mpi))
+        plan_alt_mpi = cp2k_dev.build_plan(
+            self.repo,
+            build_alt_mpi,
+            level="check",
+            changed_files=[],
+            explicit_targets=["QS/regtest-custom"],
+            mpiranks=2,
+            ompthreads=1,
+            maxtasks=4,
+            no_build=True,
+            workbasedir=self.wdir,
+        )
+        kr_alt = cp2k_dev.compute_test_cache_key(self.repo, build_alt_mpi, plan_alt_mpi, env={})
+        self.assertTrue(kr_alt.eligible)
+        self.assertNotEqual(k_utests, kr_alt.key)
+
+    def test_benchmark_targets_never_cached(self):
+        # Register a synthetic benchmark batch
+        tdirs = self.repo / "tests" / "TEST_DIRS"
+        tdirs.write_text(tdirs.read_text(encoding="utf-8") + "QS/benchmark-h2o\n", encoding="utf-8")
+        (self.repo / "tests" / "QS" / "benchmark-h2o").mkdir(parents=True, exist_ok=True)
+        build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
+        plan = cp2k_dev.build_plan(
+            self.repo, build, "check", [], explicit_targets=["QS/benchmark-h2o"], no_build=True
+        )
+        kr = cp2k_dev.compute_test_cache_key(self.repo, build, plan)
+        self.assertFalse(kr.eligible)
+        self.assertIn("benchmark", kr.reason.lower())
+
+    def test_atomic_cache_writes_and_corrupt_entry_recovery(self):
+        build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
+        plan = cp2k_dev.build_plan(
+            self.repo, build, "check", [], explicit_targets=["QS/regtest-custom"], no_build=True
+        )
+        lookup = cp2k_dev.lookup_test_cache_readonly(
+            self.repo, build, plan, self.cache_dir, "--cache-dir"
+        )
+        self.assertEqual(lookup.state, "miss")
+
+        # Concurrent writers to the same key must never leave partial JSON or .tmp files
+        errors: list[Exception] = []
+
+        def writer(idx: int) -> None:
+            try:
+                for j in range(10):
+                    cp2k_dev.store_test_cache_atomic(
+                        self.cache_dir, lookup, plan, build, duration_sec=0.1 * (idx + j)
+                    )
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+        assert lookup.key is not None
+        ep = cp2k_dev.cache_entry_path(self.cache_dir, lookup.key)
+        self.assertTrue(ep.is_file())
+        tmp_leftovers = list(ep.parent.glob(".tmp-*"))
+        self.assertEqual(tmp_leftovers, [])
+        parsed = json.loads(ep.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["status"], "passed")
+        self.assertEqual(parsed["key"], lookup.key)
+
+        # Corrupt entry is safely treated as a miss (never crashes or false-hits)
+        ep.write_text("{corrupt json", encoding="utf-8")
+        lookup_corrupt = cp2k_dev.lookup_test_cache_readonly(
+            self.repo, build, plan, self.cache_dir, "--cache-dir"
+        )
+        self.assertEqual(lookup_corrupt.state, "miss")
+
+
+class TestKeepaliveGating(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="cp2k_dev_ka_")
+        self.root = Path(self._tmp.name)
+        self.repo = _create_fake_repo(self.root, init_git=False)
+        # Add an incompatible keepalive dir with >= 2 inputs
+        incompat_dir = self.repo / "tests" / "QS" / "regtest-gpw-1"
+        incompat_dir.mkdir(parents=True)
+        (incompat_dir / "TEST_FILES.toml").write_text(
+            '"a.inp" = []\n"b.inp" = []\n', encoding="utf-8"
+        )
+        tdirs = self.repo / "tests" / "TEST_DIRS"
+        tdirs.write_text(tdirs.read_text(encoding="utf-8") + "QS/regtest-gpw-1\n", encoding="utf-8")
+        self.bdir = _create_fake_build(self.root / "build" / "cp2k", self.repo)
+        self.build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_keepalive_default_off_and_explicit_flags(self):
+        parser = cp2k_dev.build_parser()
+        ns_def = parser.parse_args(["test", "tric"])
+        self.assertFalse(ns_def.keepalive)
+        ns_on = parser.parse_args(["test", "tric", "--keepalive"])
+        self.assertTrue(ns_on.keepalive)
+        ns_off = parser.parse_args(["test", "tric", "--keepalive", "--no-keepalive"])
+        self.assertFalse(ns_off.keepalive)
+
+    def test_keepalive_only_enabled_for_compatible_multi_input_suites(self):
+        # 1. Multi-input compatible suite (QS/regtest-tric has 2 inputs in fake repo)
+        p_ok = cp2k_dev.build_plan(
+            self.repo, self.build, "check", [], explicit_targets=["QS/regtest-tric"], keepalive=True
+        )
+        self.assertTrue(p_ok.keepalive_effective)
+        self.assertIn("--keepalive", p_ok.commands[-1])
+
+        # 2. Smoketest suppresses keepalive (only 1 input runs per dir)
+        p_smoke = cp2k_dev.build_plan(
+            self.repo,
+            self.build,
+            "quick",
+            [],
+            explicit_targets=["tric"],
+            force_smoketest=True,
+            keepalive=True,
+        )
+        self.assertFalse(p_smoke.keepalive_effective)
+        self.assertNotIn("--keepalive", p_smoke.commands[-1])
+
+        # 3. Single-input dir suppresses keepalive
+        p_single = cp2k_dev.build_plan(
+            self.repo, self.build, "check", [], explicit_targets=["QS/regtest-custom"], keepalive=True
+        )
+        self.assertFalse(p_single.keepalive_effective)
+        self.assertNotIn("--keepalive", p_single.commands[-1])
+
+        # 4. UNIT-only suppresses keepalive
+        p_unit = cp2k_dev.build_plan(
+            self.repo, self.build, "check", [], explicit_targets=["UNIT/tric_unittest"], keepalive=True
+        )
+        self.assertFalse(p_unit.keepalive_effective)
+        self.assertNotIn("--keepalive", p_unit.commands[-1])
+
+        # 5. Incompatible dir (QS/regtest-gpw-1) suppresses keepalive
+        p_incompat = cp2k_dev.build_plan(
+            self.repo, self.build, "check", [], explicit_targets=["QS/regtest-gpw-1"], keepalive=True
+        )
+        self.assertFalse(p_incompat.keepalive_effective)
+        self.assertNotIn("--keepalive", p_incompat.commands[-1])
+
+
+class TestResourceCoordination(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="cp2k_dev_res_")
+        self.root = Path(self._tmp.name)
+        self.repo = _create_fake_repo(self.root, init_git=True)
+        self.mpiexec = self.root / "bin" / "mpiexec"
+        _make_executable(self.mpiexec, "#!/bin/sh\necho 'Open MPI 4.1'\n")
+        self.bdir = _create_fake_build(
+            self.root / "build" / "cp2k",
+            self.repo,
+            mpiexec_path=self.mpiexec,
+            create_parent_lock=True,
+        )
+        self.wdir = self.root / "scratch"
+        self.cache_dir = self.root / "cache"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run_cli(self, *args: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(CLI_PATH), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_scratch_lock_busy_failfast_and_wait_resource(self):
+        self.wdir.mkdir(parents=True, exist_ok=True)
+        scratch_lock = cp2k_dev.resolve_scratch_lock_path(self.wdir)
+        fd = os.open(str(scratch_lock), os.O_CREAT | os.O_RDWR, 0o664)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.write(fd, json.dumps({"pid": 999999, "role": "scratch"}).encode("utf-8"))
+
+            # status sees scratch lock busy read-only
+            st = self._run_cli(
+                "status", "--json",
+                "--repo", str(self.repo),
+                "--build-dir", str(self.bdir),
+                "--workbasedir", str(self.wdir),
+                "--cache-dir", str(self.cache_dir),
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            st_json = json.loads(st.stdout)
+            self.assertEqual(st_json["resources"]["locks"]["scratch"]["state"], "busy")
+            self.assertEqual(st_json["resources"]["locks"]["scratch"]["holder"]["pid"], 999999)
+
+            # Without --wait-resource, test fails fast with EXIT_LOCK_BUSY
+            r_busy = self._run_cli(
+                "test", "QS/regtest-custom", "--no-build", "--no-cache",
+                "--repo", str(self.repo),
+                "--build-dir", str(self.bdir),
+                "--workbasedir", str(self.wdir),
+            )
+            self.assertEqual(r_busy.returncode, cp2k_dev.EXIT_LOCK_BUSY)
+            self.assertIn("scratch", r_busy.stderr.lower())
+
+            # With --wait-resource, test waits until lock is released and then succeeds
+            def release_soon() -> None:
+                time.sleep(0.25)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+            t = threading.Thread(target=release_soon)
+            t.start()
+            r_wait = self._run_cli(
+                "test", "QS/regtest-custom", "--no-build", "--no-cache", "--wait-resource",
+                "--repo", str(self.repo),
+                "--build-dir", str(self.bdir),
+                "--workbasedir", str(self.wdir),
+            )
+            t.join()
+            self.assertEqual(r_wait.returncode, 0, r_wait.stderr)
+            self.assertIn("Waiting for scratch lock", r_wait.stdout)
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+    def test_build_lock_blocks_test_on_same_build_but_allows_parallel_tests(self):
+        lock_file = self.bdir.parent / "local.lock"
+        fd = os.open(str(lock_file), os.O_RDWR)
+        try:
+            # 1. Exclusive build lock blocks tests on the same build (fail-fast)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r_blocked = self._run_cli(
+                "test", "QS/regtest-custom", "--no-build", "--no-cache",
+                "--repo", str(self.repo),
+                "--build-dir", str(self.bdir),
+                "--workbasedir", str(self.wdir),
+            )
+            self.assertEqual(r_blocked.returncode, cp2k_dev.EXIT_LOCK_BUSY)
+
+            # 1b. --wait-resource waits until build lock releases and succeeds
+            def release_build() -> None:
+                time.sleep(0.25)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+            t = threading.Thread(target=release_build)
+            t.start()
+            r_waited = self._run_cli(
+                "test", "QS/regtest-custom", "--no-build", "--no-cache", "--wait-resource",
+                "--repo", str(self.repo),
+                "--build-dir", str(self.bdir),
+                "--workbasedir", str(self.wdir),
+            )
+            t.join()
+            self.assertEqual(r_waited.returncode, 0, r_waited.stderr)
+            self.assertIn("Waiting for build-shared lock", r_waited.stdout)
+
+            # 2. Shared lock (simulating another test on same build) allows another test
+            #    using a separate workbasedir to run in parallel without blocking!
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            r_parallel = self._run_cli(
+                "test", "QS/regtest-custom", "--no-build", "--no-cache",
+                "--repo", str(self.repo),
+                "--build-dir", str(self.bdir),
+                "--workbasedir", str(self.root / "scratch_other"),
+            )
+            self.assertEqual(r_parallel.returncode, 0, r_parallel.stderr)
+
+            # 3. Shared test lock blocks concurrent build (prevents clobbering binaries)
+            r_build_blocked = self._run_cli(
+                "build", "--target", "cp2k-bin",
+                "--repo", str(self.repo),
+                "--build-dir", str(self.bdir),
+            )
+            self.assertEqual(r_build_blocked.returncode, cp2k_dev.EXIT_LOCK_BUSY)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_distinct_worktrees_have_independent_default_scratch_and_locks(self):
+        root_b = self.root / "worktree_b"
+        repo_b = _create_fake_repo(root_b, init_git=True)
+        bdir_b = _create_fake_build(
+            root_b / "build" / "cp2k",
+            repo_b,
+            mpiexec_path=self.mpiexec,
+            create_parent_lock=True,
+        )
+        wdir_a = cp2k_dev.default_workbasedir(self.bdir)
+        wdir_b = cp2k_dev.default_workbasedir(bdir_b)
+        self.assertNotEqual(wdir_a, wdir_b)
+
+        # Holding build & scratch locks on worktree A must NOT block worktree B
+        wdir_a.mkdir(parents=True, exist_ok=True)
+        fd_a = os.open(str(cp2k_dev.resolve_scratch_lock_path(wdir_a)), os.O_CREAT | os.O_RDWR, 0o664)
+        fd_b_lock = os.open(str(self.bdir.parent / "local.lock"), os.O_RDWR)
+        try:
+            fcntl.flock(fd_a, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd_b_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r_b = self._run_cli(
+                "test", "QS/regtest-custom", "--no-build", "--no-cache",
+                "--repo", str(repo_b),
+                "--build-dir", str(bdir_b),
+            )
+            self.assertEqual(r_b.returncode, 0, r_b.stderr)
+        finally:
+            fcntl.flock(fd_a, fcntl.LOCK_UN)
+            fcntl.flock(fd_b_lock, fcntl.LOCK_UN)
+            os.close(fd_a)
+            os.close(fd_b_lock)
+
+    def test_resource_budget_respects_env_and_user_options(self):
+        self.assertEqual(cp2k_dev.default_jobs({"CMAKE_BUILD_PARALLEL_LEVEL": "7"}), 7)
+        st = self._run_cli(
+            "status", "--json",
+            "--repo", str(self.repo),
+            "--build-dir", str(self.bdir),
+            "--maxtasks", "6",
+            "--ranks", "2",
+            "--threads", "2",
+            env_extra={"CMAKE_BUILD_PARALLEL_LEVEL": "5"},
+        )
+        self.assertEqual(st.returncode, 0, st.stderr)
+        res = json.loads(st.stdout)["resources"]
+        self.assertEqual(res["jobs"], 5)
+        self.assertEqual(res["maxtasks"], 6)
+        self.assertEqual(res["mpiranks"], 2)
+        self.assertEqual(res["ompthreads"], 2)
 
 
 if __name__ == "__main__":

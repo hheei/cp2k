@@ -2,20 +2,25 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Host-neutral development CLI for incremental CP2K builds and targeted tests.
 
-Phase 1 scope:
+Scope (Phase 1 + Phase 2):
 - Read-only workspace inspection (`status`) and test/build routing (`plan`)
 - Incremental CMake/Ninja target builds (`build`) coordinating with `local.lock`
 - Change-aware test tiers (`quick`, `check`, `verify`) and explicit domain runs (`test`)
 - Native verification via CTest and `tests/do_regtest.py --restrictdir`
+- Conservative, invalidatable test-result cache (atomic POSIX writes, success-only)
+- Safe opt-in `--keepalive` / `--no-keepalive` gating (default conservative off)
+- Host-neutral POSIX `flock` build/test/scratch resource coordination (no daemon)
 """
 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,7 +30,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+import time
+import tomllib
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 # Exit codes
 EXIT_OK = 0
@@ -33,6 +40,56 @@ EXIT_FAIL = 1
 EXIT_NO_CHANGES = 2
 EXIT_ALL_SKIPPED = 3
 EXIT_LOCK_BUSY = 4
+
+# Phase 2 test-result cache & keepalive constants
+CACHE_SCHEMA_VERSION = "cp2k-dev-test-cache-v1"
+CACHE_MAX_ENTRIES = 256
+BINARY_FULL_HASH_MAX_BYTES = 32 * 1024 * 1024
+
+# Mirrors KEEPALIVE_SKIP_DIRS in tests/do_regtest.py so keepalive is only enabled
+# for explicitly compatible multi-input regtest directories.
+KEEPALIVE_INCOMPATIBLE_DIRS: FrozenSet[str] = frozenset(
+    {
+        "TMC/regtest",
+        "TMC/regtest_ana_on_the_fly",
+        "TMC/regtest_ana_post_proc",
+        "LIBTEST/libvori",
+        "LIBTEST/libbqb",
+        "QS/regtest-ec",
+        "QS/regtest-gapw",
+        "QS/regtest-gapw_xc",
+        "QS/regtest-gpw-1",
+        "QS/regtest-mp2-grad-1",
+        "QS/regtest-mp2-grad-2",
+    }
+)
+
+CACHE_RELEVANT_ENV_KEYS: Tuple[str, ...] = (
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "OMP_PROC_BIND",
+    "OMP_PLACES",
+    "OMP_STACKSIZE",
+    "OMP_WAIT_POLICY",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "CP2K_DATA_DIR",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "FI_PROVIDER",
+    "UCX_TLS",
+    "UCX_NET_DEVICES",
+)
+CACHE_RELEVANT_ENV_PREFIXES: Tuple[str, ...] = (
+    "OMPI_MCA_",
+    "PMIX_",
+    "I_MPI_",
+    "MPICH_",
+    "MV2_",
+    "SLURM_CPU_BIND",
+)
 
 
 # ======================================================================================
@@ -377,6 +434,40 @@ class Plan:
     run_tools_tests: bool
     smoketest: bool
     commands: List[List[str]]
+    keepalive_requested: bool = False
+    keepalive_effective: bool = False
+    keepalive_note: str = "disabled (default conservative off)"
+    mpiranks: int = 1
+    ompthreads: int = 1
+    maxtasks: int = 1
+    timeout: Optional[int] = None
+    num_gpus: Optional[int] = None
+    workbasedir: Optional[str] = None
+
+
+@dataclass
+class CacheKeyResult:
+    eligible: bool
+    key: Optional[str]
+    reason: str
+    git_head: Optional[str] = None
+    component_digests: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class CacheLookup:
+    enabled: bool
+    refresh: bool
+    cache_dir: Path
+    cache_dir_source: str
+    eligible: bool
+    key: Optional[str]
+    state: str  # "hit", "miss", "disabled", "refresh", "ineligible"
+    reason: str
+    entry_path: Optional[Path] = None
+    entry: Optional[Dict[str, Any]] = None
+    git_head: Optional[str] = None
+    component_digests: Dict[str, str] = field(default_factory=dict)
 
 
 # ======================================================================================
@@ -472,6 +563,26 @@ def discover_build_dir(
     return (repo / "build").resolve(), "default (./build)"
 
 
+def _is_relative_to(path: Path, base: Path) -> bool:
+    try:
+        path.resolve().relative_to(base.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _workspace_slug(path: Path) -> str:
+    resolved = str(path.resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:12]
+    hint_raw = path.parent.name if path.name == "cp2k" else path.name
+    hint = re.sub(r"[^A-Za-z0-9._-]+", "-", hint_raw or "build").strip("-")[:24] or "build"
+    return f"{hint}-{digest}"
+
+
+def default_workbasedir(build_dir: Path) -> Path:
+    return Path(tempfile.gettempdir()) / "cp2k-dev-regtesting" / _workspace_slug(build_dir)
+
+
 def resolve_lock_path(build_dir: Path) -> Path:
     parent_lock = build_dir.parent / "local.lock"
     if parent_lock.exists():
@@ -483,48 +594,874 @@ def resolve_lock_path(build_dir: Path) -> Path:
     return build_dir / ".cp2k-dev.lock"
 
 
-def probe_lock_state_readonly(lock_path: Path) -> str:
-    """Check lock state without creating any file."""
+def resolve_ctest_lock_path(build_dir: Path) -> Path:
+    return build_dir / ".cp2k-dev-ctest.lock"
+
+
+def resolve_scratch_lock_path(workbasedir: Path) -> Path:
+    return workbasedir / ".cp2k-dev-resource.lock"
+
+
+def _read_lock_holder_metadata(lock_path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        raw = lock_path.read_bytes()[:4096]
+    except OSError:
+        return None
+    if not raw.strip():
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+
+def probe_lock_info_readonly(lock_path: Path) -> Dict[str, Any]:
+    """Check lock state and holder metadata without creating or modifying any file."""
     if not lock_path.exists():
-        return "none"
+        return {"path": str(lock_path), "state": "none", "holder": None}
     try:
         fd = os.open(str(lock_path), os.O_RDONLY)
     except OSError:
-        return "unknown"
+        return {"path": str(lock_path), "state": "unknown", "holder": None}
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_UN)
-            return "idle"
+            return {"path": str(lock_path), "state": "idle", "holder": None}
         except BlockingIOError:
-            return "busy"
+            holder = _read_lock_holder_metadata(lock_path)
+            return {"path": str(lock_path), "state": "busy", "holder": holder}
+    finally:
+        os.close(fd)
+
+
+def probe_lock_state_readonly(lock_path: Path) -> str:
+    """Check lock state without creating any file."""
+    return str(probe_lock_info_readonly(lock_path)["state"])
+
+
+def _format_holder_hint(holder: Optional[Dict[str, Any]]) -> str:
+    if not holder:
+        return ""
+    parts: List[str] = []
+    if holder.get("pid") is not None:
+        parts.append(f"pid={holder['pid']}")
+    if holder.get("role"):
+        parts.append(f"role={holder['role']}")
+    if holder.get("mode"):
+        parts.append(f"mode={holder['mode']}")
+    if holder.get("mpiranks") is not None:
+        parts.append(
+            f"ranks={holder['mpiranks']}x{holder.get('ompthreads', 1)}"
+        )
+    if holder.get("started_at_utc"):
+        parts.append(f"since={holder['started_at_utc']}")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+@contextmanager
+def acquire_file_lock(
+    lock_path: Path,
+    *,
+    exclusive: bool = True,
+    wait: bool = False,
+    role: str = "resource",
+    metadata: Optional[Dict[str, Any]] = None,
+    write_metadata: bool = False,
+) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o664)
+    op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    try:
+        try:
+            fcntl.flock(fd, op | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            holder = _read_lock_holder_metadata(lock_path)
+            holder_txt = _format_holder_hint(holder)
+            if not wait:
+                hint = (
+                    "retry with --wait-lock or --wait-resource"
+                    if role == "build"
+                    else "retry with --wait-resource"
+                )
+                label = "Build" if role == "build" else f"Resource ({role})"
+                raise LockBusyError(
+                    f"{label} lock is held by another process{holder_txt}: {lock_path}. "
+                    f"Wait for it to finish or {hint}."
+                ) from exc
+            print(
+                f"[cp2k-dev] Waiting for {role} lock{holder_txt}: {lock_path}",
+                flush=True,
+            )
+            fcntl.flock(fd, op)
+
+        wrote_meta = False
+        if exclusive and write_metadata and metadata is not None:
+            payload = (json.dumps(metadata, sort_keys=True) + "\n").encode("utf-8")
+            try:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, payload)
+                os.fsync(fd)
+                wrote_meta = True
+            except OSError:
+                pass
+        try:
+            yield
+        finally:
+            if wrote_meta:
+                try:
+                    os.ftruncate(fd, 0)
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
 
 
 @contextmanager
 def acquire_build_lock(lock_path: Path, wait: bool = False) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o664)
-    try:
-        flags = fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            fcntl.flock(fd, flags)
-        except BlockingIOError as exc:
-            raise LockBusyError(
-                f"Build lock is held by another process: {lock_path}. "
-                "Wait for the active build to finish or retry with --wait-lock."
-            ) from exc
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    with acquire_file_lock(
+        lock_path,
+        exclusive=True,
+        wait=wait,
+        role="build",
+        write_metadata=False,
+    ):
+        yield
 
 
 class LockBusyError(RuntimeError):
-    """Raised when the build directory lock is held by another build."""
+    """Raised when a build or shared resource lock is held by another process."""
+
+
+def detect_visible_gpus_readonly(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env_map = env if env is not None else os.environ
+    out: Dict[str, str] = {}
+    for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        val = env_map.get(key)
+        if val is not None:
+            out[key] = val
+    return out
+
+
+# ======================================================================================
+# Phase 2: Test Result Cache (Conservative, Invalidatable, Atomic, Host-Neutral)
+# ======================================================================================
+def discover_cache_dir(
+    repo: Path,
+    build_dir: Path,
+    explicit_cache_dir: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[Path, str]:
+    """Resolve test result cache dir without defaulting to $HOME or source checkout."""
+    env_map = env if env is not None else os.environ
+    if explicit_cache_dir:
+        return Path(explicit_cache_dir).expanduser().resolve(), "--cache-dir"
+    env_dir = env_map.get("CP2K_DEV_CACHE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve(), "CP2K_DEV_CACHE_DIR"
+
+    repo_res = repo.resolve()
+    bdir_res = build_dir.resolve()
+
+    # 1. Existing external sibling cache dir (e.g. ../cache next to ../build/cp2k)
+    for cand, label in (
+        (bdir_res.parent.parent / "cache", "auto (../cache/cp2k-dev/test-cache)"),
+        (bdir_res.parent / "cache", "auto (sibling cache/cp2k-dev/test-cache)"),
+    ):
+        if cand.is_dir() and not _is_relative_to(cand, repo_res):
+            return (cand / "cp2k-dev" / "test-cache").resolve(), label
+
+    # 2. Out-of-tree build directory cache (strictly outside source checkout)
+    if (bdir_res.is_dir() or bdir_res.parent.is_dir()) and not _is_relative_to(bdir_res, repo_res):
+        return (bdir_res / ".cp2k-dev-cache").resolve(), "auto (build-dir)"
+
+    # 3. Tempdir fallback when build dir is inside source checkout
+    return (
+        (Path(tempfile.gettempdir()) / "cp2k-dev-cache" / _workspace_slug(bdir_res)).resolve(),
+        "auto (tmpdir)",
+    )
+
+
+def inspect_cache_dir_readonly(cache_dir: Path, source: str) -> Dict[str, Any]:
+    """Inspect cache directory state strictly read-only without creating anything."""
+    if not cache_dir.exists():
+        return {
+            "path": str(cache_dir),
+            "source": source,
+            "exists": False,
+            "state": "none",
+            "entries": 0,
+        }
+    v1_dir = cache_dir / "v1"
+    count = 0
+    if v1_dir.is_dir():
+        try:
+            for sub in v1_dir.iterdir():
+                if sub.is_dir():
+                    for f in sub.iterdir():
+                        if f.is_file() and f.suffix == ".json" and not f.name.startswith(".tmp-"):
+                            count += 1
+        except OSError:
+            pass
+    return {
+        "path": str(cache_dir),
+        "source": source,
+        "exists": True,
+        "state": "ready",
+        "entries": count,
+    }
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> Optional[str]:
+    if not path.is_file():
+        return None
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def _fingerprint_binary(
+    path: Path,
+    *,
+    full_hash_limit: int = BINARY_FULL_HASH_MAX_BYTES,
+    stat_only: bool = False,
+) -> Dict[str, Any]:
+    info: Dict[str, Any] = {"path": str(path)}
+    try:
+        resolved = path.resolve()
+        st = resolved.stat()
+    except OSError:
+        info["exists"] = False
+        return info
+    info.update(
+        {
+            "exists": True,
+            "realpath": str(resolved),
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "ctime_ns": st.st_ctime_ns,
+            "ino": st.st_ino,
+        }
+    )
+    if stat_only or not resolved.is_file():
+        return info
+    if st.st_size <= full_hash_limit:
+        info["sha256"] = _sha256_file(resolved)
+    else:
+        # Large shared library/binary: stat metadata + head/mid/tail 64 KiB sample
+        sample_size = 65536
+        h = hashlib.sha256()
+        try:
+            with resolved.open("rb") as fh:
+                h.update(fh.read(sample_size))
+                mid = max(0, (st.st_size // 2) - (sample_size // 2))
+                fh.seek(mid)
+                h.update(fh.read(sample_size))
+                tail = max(0, st.st_size - sample_size)
+                fh.seek(tail)
+                h.update(fh.read(sample_size))
+            info["sampled_sha256"] = h.hexdigest()
+        except OSError:
+            pass
+    return info
+
+
+def _parse_ldd_output(text: str) -> List[Path]:
+    paths: List[Path] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or "not found" in line:
+            continue
+        m = re.search(r"=>\s+(/\S+)\s+\(", line)
+        if m:
+            paths.append(Path(m.group(1)))
+            continue
+        m2 = re.match(r"^(/\S+)\s+\(", line)
+        if m2:
+            paths.append(Path(m2.group(1)))
+    return paths
+
+
+def _discover_shared_libs(build: BuildInfo, bin_paths: Sequence[Path]) -> List[Path]:
+    found: Dict[str, Path] = {}
+    ldd_exe = shutil.which("ldd")
+    if ldd_exe:
+        for bp in bin_paths:
+            if not bp.is_file():
+                continue
+            try:
+                proc = subprocess.run(
+                    [ldd_exe, str(bp)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if proc.returncode == 0:
+                for lp in _parse_ldd_output(proc.stdout):
+                    try:
+                        res = lp.resolve()
+                    except OSError:
+                        res = lp
+                    if res.is_file():
+                        found[str(res)] = res
+
+    # Also capture project-built shared libraries directly from the build tree
+    # (handles non-ELF/script test stubs and uninstalled plugin libs).
+    lib_dirs = [
+        build.build_dir / "src",
+        build.build_dir / "lib",
+        build.build_dir / "plugins",
+    ]
+    for ldir in lib_dirs:
+        if not ldir.is_dir():
+            continue
+        candidates: List[Path] = []
+        try:
+            for item in ldir.iterdir():
+                if item.is_file():
+                    candidates.append(item)
+                elif item.is_dir() and ldir.name == "plugins":
+                    for sub in item.iterdir():
+                        if sub.is_file():
+                            candidates.append(sub)
+        except OSError:
+            continue
+        for cand in candidates:
+            name = cand.name
+            if (
+                name.endswith(".so")
+                or ".so." in name
+                or name.endswith(".dylib")
+            ):
+                try:
+                    res = cand.resolve()
+                except OSError:
+                    res = cand
+                if res.is_file():
+                    found[str(res)] = res
+
+    return [found[k] for k in sorted(found)]
+
+
+def _is_benchmark_batch(batch: str) -> bool:
+    low = batch.lower()
+    return low.startswith("benchmarks/") or "benchmark" in low
+
+
+def _collect_source_identity(repo: Path) -> Tuple[Optional[str], Optional[Dict[str, Any]], str]:
+    head_proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if head_proc.returncode != 0:
+        return None, None, "not a git worktree; cannot compute conservative source identity"
+    head_sha = head_proc.stdout.strip()
+
+    staged_proc = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--cached", "--binary", "--no-ext-diff"],
+        capture_output=True,
+    )
+    unstaged_proc = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--binary", "--no-ext-diff"],
+        capture_output=True,
+    )
+    if staged_proc.returncode != 0 or unstaged_proc.returncode != 0:
+        return None, None, "git diff failed; cannot compute source identity"
+
+    untracked_rel = sorted(
+        _git_lines_z(repo, ["ls-files", "--others", "--exclude-standard", "-z"])
+    )
+    untracked_entries: List[Dict[str, Any]] = []
+    for rel in untracked_rel:
+        p = repo / rel
+        if p.is_symlink():
+            try:
+                target = os.readlink(p)
+            except OSError:
+                target = "<unreadable>"
+            untracked_entries.append({"path": rel, "type": "symlink", "target": target})
+        elif p.is_file():
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = -1
+            untracked_entries.append(
+                {"path": rel, "type": "file", "size": size, "sha256": _sha256_file(p)}
+            )
+        else:
+            untracked_entries.append({"path": rel, "type": "other"})
+
+    payload = {
+        "git_head": head_sha,
+        "staged_diff_sha256": _sha256_bytes(staged_proc.stdout),
+        "unstaged_diff_sha256": _sha256_bytes(unstaged_proc.stdout),
+        "untracked": untracked_entries,
+    }
+    return head_sha, payload, "ok"
+
+
+def _collect_build_identity(build: BuildInfo, plan: Plan) -> Dict[str, Any]:
+    bdir = build.build_dir.resolve()
+    build_file_meta: Dict[str, Any] = {}
+    for fname in ("build.ninja", "Makefile"):
+        fp = bdir / fname
+        if fp.is_file():
+            try:
+                st = fp.stat()
+                build_file_meta[fname] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+            except OSError:
+                pass
+
+    targets = list(plan.build_targets_required)
+    if plan.regtest_batches_runnable and "cp2k-bin" not in targets:
+        targets.append("cp2k-bin")
+    targets = _dedup_ordered(targets)
+
+    bin_paths: List[Path] = []
+    binaries_meta: Dict[str, Any] = {}
+    for t in sorted(targets):
+        bp = target_binary_path(build, t)
+        bin_paths.append(bp)
+        binaries_meta[t] = _fingerprint_binary(bp)
+
+    shared_libs_meta: List[Dict[str, Any]] = []
+    project_prefix = bdir.parent.parent if bdir.name == "cp2k" else bdir.parent
+    for lp in _discover_shared_libs(build, bin_paths):
+        is_local = _is_relative_to(lp, bdir) or _is_relative_to(lp, project_prefix)
+        shared_libs_meta.append(_fingerprint_binary(lp, stat_only=not is_local))
+
+    ctest_file_sha = None
+    if plan.ctests_runnable and build.ctest_dir is not None:
+        ctest_file_sha = _sha256_file(build.ctest_dir / "CTestTestfile.cmake")
+
+    return {
+        "build_dir": str(bdir),
+        "cp2k_ext": build.cp2k_ext,
+        "cmake_cache_sha256": _sha256_file(bdir / "CMakeCache.txt"),
+        "build_files": build_file_meta,
+        "ctest_file_sha256": ctest_file_sha,
+        "binaries": binaries_meta,
+        "shared_libraries": shared_libs_meta,
+    }
+
+
+def _collect_test_inputs_identity(
+    repo: Path, plan: Plan, env: Optional[Dict[str, str]] = None
+) -> Dict[str, Any]:
+    env_map = env if env is not None else os.environ
+    batches_meta: Dict[str, List[Dict[str, Any]]] = {}
+    for batch in sorted(plan.regtest_batches_runnable):
+        if batch.startswith("UNIT/"):
+            batches_meta[batch] = []
+            continue
+        bdir = repo / "tests" / batch
+        entries: List[Dict[str, Any]] = []
+        if bdir.is_dir():
+            for root_dir, dirnames, filenames in os.walk(bdir):
+                dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+                for fn in sorted(filenames):
+                    fp = Path(root_dir) / fn
+                    rel = fp.relative_to(bdir).as_posix()
+                    try:
+                        size = fp.stat().st_size
+                    except OSError:
+                        size = -1
+                    entries.append(
+                        {"rel": rel, "size": size, "sha256": _sha256_file(fp)}
+                    )
+        batches_meta[batch] = entries
+
+    tools_meta: Dict[str, Optional[str]] = {}
+    if plan.run_tools_tests:
+        tools_meta["tools/cp2k-dev"] = _sha256_file(repo / "tools" / "cp2k-dev")
+        tools_meta["tools/test_cp2k_dev.py"] = _sha256_file(
+            repo / "tools" / "test_cp2k_dev.py"
+        )
+
+    data_dir_raw = env_map.get("CP2K_DATA_DIR")
+    data_dir_meta: Dict[str, Any] = {"env_cp2k_data_dir": data_dir_raw}
+    if data_dir_raw:
+        dp = Path(data_dir_raw).expanduser()
+        try:
+            dres = dp.resolve()
+            data_dir_meta["realpath"] = str(dres)
+            if dres.is_dir():
+                data_dir_meta["files"] = [
+                    {
+                        "name": f.name,
+                        "size": f.stat().st_size,
+                        "mtime_ns": f.stat().st_mtime_ns,
+                    }
+                    for f in sorted(dres.iterdir())
+                    if f.is_file()
+                ][:128]
+        except OSError:
+            pass
+
+    return {
+        "TEST_DIRS_sha256": _sha256_file(repo / "tests" / "TEST_DIRS"),
+        "UNIT_TESTS_sha256": _sha256_file(repo / "tests" / "UNIT_TESTS"),
+        "do_regtest_sha256": (
+            _sha256_file(repo / "tests" / "do_regtest.py")
+            if plan.regtest_batches_runnable
+            else None
+        ),
+        "matchers_sha256": (
+            _sha256_file(repo / "tests" / "matchers.py")
+            if plan.regtest_batches_runnable
+            else None
+        ),
+        "batches": batches_meta,
+        "tools": tools_meta,
+        "data_dir": data_dir_meta,
+    }
+
+
+def _collect_execution_identity(
+    build: BuildInfo, plan: Plan, env: Optional[Dict[str, str]] = None
+) -> Dict[str, Any]:
+    env_map = env if env is not None else os.environ
+    relevant_env: Dict[str, str] = {}
+    for k in sorted(env_map):
+        if k in CACHE_RELEVANT_ENV_KEYS or any(
+            k.startswith(p) for p in CACHE_RELEVANT_ENV_PREFIXES
+        ):
+            relevant_env[k] = env_map[k]
+
+    launcher_meta: Optional[Dict[str, Any]] = None
+    if build.use_mpi and build.mpiexec:
+        try:
+            first_tok = shlex.split(build.mpiexec)[0]
+            resolved_launcher = shutil.which(first_tok) or first_tok
+            launcher_meta = _fingerprint_binary(Path(resolved_launcher), stat_only=True)
+        except (ValueError, OSError):
+            launcher_meta = None
+
+    return {
+        "schema": CACHE_SCHEMA_VERSION,
+        "level": plan.level,
+        "ctests_runnable": list(plan.ctests_runnable),
+        "regtest_batches_runnable": list(plan.regtest_batches_runnable),
+        "run_tools_tests": plan.run_tools_tests,
+        "smoketest": plan.smoketest,
+        "keepalive_effective": plan.keepalive_effective,
+        "mpiranks": plan.mpiranks,
+        "ompthreads": plan.ompthreads,
+        "maxtasks": plan.maxtasks,
+        "timeout": plan.timeout,
+        "num_gpus": plan.num_gpus,
+        "use_mpi": build.use_mpi,
+        "accel": build.accel,
+        "use_tric": build.use_tric,
+        "mpiexec": build.mpiexec,
+        "mpiexec_launcher": launcher_meta,
+        "cp2k_flags": sorted(build.cp2k_flags or []),
+        "arch": os.uname().machine if hasattr(os, "uname") else sys.platform,
+        "python_minor": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "relevant_env": relevant_env,
+    }
+
+
+def compute_test_cache_key(
+    repo: Path,
+    build: BuildInfo,
+    plan: Plan,
+    env: Optional[Dict[str, str]] = None,
+) -> CacheKeyResult:
+    if plan.mode in ("empty", "docs-only"):
+        return CacheKeyResult(False, None, f"no cacheable tests in mode '{plan.mode}'")
+    has_any_test = bool(
+        plan.run_tools_tests or plan.ctests_runnable or plan.regtest_batches_runnable
+    )
+    if not has_any_test:
+        return CacheKeyResult(False, None, "no runnable tests (all skipped)")
+    bench = [b for b in plan.regtest_batches_runnable if _is_benchmark_batch(b)]
+    if bench:
+        return CacheKeyResult(
+            False,
+            None,
+            f"performance benchmark targets are never cached as acceptance results ({', '.join(bench)})",
+        )
+
+    git_head, source_payload, src_reason = _collect_source_identity(repo)
+    if source_payload is None:
+        return CacheKeyResult(False, None, src_reason)
+
+    build_payload = _collect_build_identity(build, plan)
+    inputs_payload = _collect_test_inputs_identity(repo, plan, env=env)
+    exec_payload = _collect_execution_identity(build, plan, env=env)
+
+    components = {
+        "source": source_payload,
+        "build": build_payload,
+        "test_inputs": inputs_payload,
+        "execution": exec_payload,
+    }
+    component_digests = {
+        name: _sha256_bytes(
+            json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        )
+        for name, obj in components.items()
+    }
+    combined = {
+        "schema": CACHE_SCHEMA_VERSION,
+        "components": component_digests,
+    }
+    full_key = _sha256_bytes(
+        json.dumps(combined, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    return CacheKeyResult(
+        eligible=True,
+        key=full_key,
+        reason="exact match for source, build/binaries, test inputs, and execution options",
+        git_head=git_head,
+        component_digests={k: v[:16] for k, v in component_digests.items()},
+    )
+
+
+def cache_entry_path(cache_dir: Path, key: str) -> Path:
+    return cache_dir / "v1" / key[:2] / f"{key}.json"
+
+
+def lookup_test_cache_readonly(
+    repo: Path,
+    build: BuildInfo,
+    plan: Plan,
+    cache_dir: Path,
+    cache_dir_source: str,
+    *,
+    cache_enabled: bool = True,
+    refresh_cache: bool = False,
+    env: Optional[Dict[str, str]] = None,
+) -> CacheLookup:
+    if not cache_enabled:
+        return CacheLookup(
+            enabled=False,
+            refresh=refresh_cache,
+            cache_dir=cache_dir,
+            cache_dir_source=cache_dir_source,
+            eligible=False,
+            key=None,
+            state="disabled",
+            reason="disabled via --no-cache",
+        )
+
+    kr = compute_test_cache_key(repo, build, plan, env=env)
+    if not kr.eligible or not kr.key:
+        return CacheLookup(
+            enabled=True,
+            refresh=refresh_cache,
+            cache_dir=cache_dir,
+            cache_dir_source=cache_dir_source,
+            eligible=False,
+            key=None,
+            state="ineligible",
+            reason=kr.reason,
+        )
+
+    ep = cache_entry_path(cache_dir, kr.key)
+    if refresh_cache:
+        return CacheLookup(
+            enabled=True,
+            refresh=True,
+            cache_dir=cache_dir,
+            cache_dir_source=cache_dir_source,
+            eligible=True,
+            key=kr.key,
+            state="refresh",
+            reason="bypassed via --refresh-cache (will overwrite on success)",
+            entry_path=ep,
+            git_head=kr.git_head,
+            component_digests=kr.component_digests,
+        )
+
+    if ep.is_file():
+        try:
+            data = json.loads(ep.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+        if (
+            isinstance(data, dict)
+            and data.get("schema") == CACHE_SCHEMA_VERSION
+            and data.get("key") == kr.key
+            and data.get("status") == "passed"
+        ):
+            return CacheLookup(
+                enabled=True,
+                refresh=False,
+                cache_dir=cache_dir,
+                cache_dir_source=cache_dir_source,
+                eligible=True,
+                key=kr.key,
+                state="hit",
+                reason=kr.reason,
+                entry_path=ep,
+                entry=data,
+                git_head=kr.git_head,
+                component_digests=kr.component_digests,
+            )
+
+    return CacheLookup(
+        enabled=True,
+        refresh=False,
+        cache_dir=cache_dir,
+        cache_dir_source=cache_dir_source,
+        eligible=True,
+        key=kr.key,
+        state="miss",
+        reason="no matching passing cache entry",
+        entry_path=ep,
+        git_head=kr.git_head,
+        component_digests=kr.component_digests,
+    )
+
+
+def _prune_cache_entries_best_effort(cache_dir: Path, max_entries: int = CACHE_MAX_ENTRIES) -> None:
+    v1_dir = cache_dir / "v1"
+    if not v1_dir.is_dir():
+        return
+    entries: List[Tuple[int, Path]] = []
+    try:
+        for sub in v1_dir.iterdir():
+            if not sub.is_dir():
+                continue
+            for f in sub.iterdir():
+                if f.is_file() and f.suffix == ".json" and not f.name.startswith(".tmp-"):
+                    try:
+                        entries.append((f.stat().st_mtime_ns, f))
+                    except OSError:
+                        pass
+    except OSError:
+        return
+    if len(entries) <= max_entries:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _, old_path in entries[: len(entries) - max_entries]:
+        try:
+            old_path.unlink()
+        except OSError:
+            pass
+
+
+def store_test_cache_atomic(
+    cache_dir: Path,
+    lookup: CacheLookup,
+    plan: Plan,
+    build: BuildInfo,
+    duration_sec: float,
+) -> Path:
+    """Atomically write a compact passing test-result metadata entry."""
+    if not lookup.key:
+        raise RuntimeError("Cannot store cache entry without a computed key.")
+    ep = cache_entry_path(cache_dir, lookup.key)
+    ep.parent.mkdir(parents=True, exist_ok=True)
+
+    record = {
+        "schema": CACHE_SCHEMA_VERSION,
+        "key": lookup.key,
+        "status": "passed",
+        "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "duration_sec": round(max(0.0, duration_sec), 3),
+        "level": plan.level,
+        "domains": list(plan.domains),
+        "ctests": list(plan.ctests_runnable),
+        "regtest_batches": list(plan.regtest_batches_runnable),
+        "run_tools_tests": plan.run_tools_tests,
+        "smoketest": plan.smoketest,
+        "keepalive": plan.keepalive_effective,
+        "mpiranks": plan.mpiranks,
+        "ompthreads": plan.ompthreads,
+        "maxtasks": plan.maxtasks,
+        "timeout": plan.timeout,
+        "num_gpus": plan.num_gpus,
+        "cp2k_ext": build.cp2k_ext,
+        "git_head": lookup.git_head,
+        "component_digests": dict(lookup.component_digests),
+    }
+    payload = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".tmp-{lookup.key[:12]}-", suffix=".json", dir=str(ep.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, ep)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+    _prune_cache_entries_best_effort(cache_dir)
+    return ep
+
+
+def evaluate_keepalive(
+    repo: Path,
+    regtest_batches: Sequence[str],
+    requested: bool,
+    smoketest: bool,
+) -> Tuple[bool, str]:
+    """Conservatively gate native do_regtest.py --keepalive to compatible multi-input suites."""
+    if not requested:
+        return False, "disabled (default conservative off)"
+    if not regtest_batches:
+        return False, "suppressed (no CP2K regtest batches selected)"
+    if smoketest:
+        return False, "suppressed (--smoketest runs only one input per directory)"
+    non_unit = [b for b in regtest_batches if not b.startswith("UNIT/")]
+    if not non_unit:
+        return False, "suppressed (only UNIT/* binaries selected)"
+
+    incompat = [b for b in non_unit if b in KEEPALIVE_INCOMPATIBLE_DIRS]
+    compat = [b for b in non_unit if b not in KEEPALIVE_INCOMPATIBLE_DIRS]
+    if not compat:
+        return (
+            False,
+            f"suppressed (incompatible with --keepalive: {', '.join(incompat)})",
+        )
+
+    multi_input: List[str] = []
+    for batch in compat:
+        toml_path = repo / "tests" / batch / "TEST_FILES.toml"
+        if not toml_path.is_file():
+            continue
+        try:
+            parsed = tomllib.loads(toml_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if isinstance(parsed, dict) and len(parsed) >= 2:
+            multi_input.append(batch)
+
+    if not multi_input:
+        return False, "suppressed (no compatible regtest directory has >= 2 inputs)"
+
+    note = f"enabled for {', '.join(multi_input)}"
+    if incompat:
+        note += f" (do_regtest.py classic fallback for {', '.join(incompat)})"
+    return True, note
 
 
 def parse_ctest_file(ctest_file: Path) -> List[str]:
@@ -1259,10 +2196,17 @@ def build_plan(
                 regex,
             ]
         )
+    keepalive_effective, keepalive_note = evaluate_keepalive(
+        repo, regtest_batches_runnable, requested=keepalive, smoketest=smoketest
+    )
+    effective_timeout: Optional[int] = None
+    effective_wdir = workbasedir or default_workbasedir(build.build_dir)
     if regtest_batches_runnable:
-        if timeout is None:
-            timeout = 1200 if "UNIT/tric_unittest" in regtest_batches_runnable else 400
-        wdir = workbasedir or (Path(tempfile.gettempdir()) / "cp2k-dev-regtesting")
+        effective_timeout = (
+            timeout
+            if timeout is not None
+            else (1200 if "UNIT/tric_unittest" in regtest_batches_runnable else 400)
+        )
         cmd = [
             sys.executable,
             str(repo / "tests" / "do_regtest.py"),
@@ -1273,9 +2217,9 @@ def build_plan(
             "--maxtasks",
             str(maxtasks),
             "--timeout",
-            str(timeout),
+            str(effective_timeout),
             "--workbasedir",
-            str(wdir),
+            str(effective_wdir),
             "--cp2kdatadir",
             str(repo / "data"),
         ]
@@ -1283,7 +2227,7 @@ def build_plan(
             cmd.extend(["--mpiexec", build.mpiexec])
         if smoketest:
             cmd.append("--smoketest")
-        if keepalive:
+        if keepalive_effective:
             cmd.append("--keepalive")
         if num_gpus is not None:
             cmd.extend(["--num_gpus", str(num_gpus)])
@@ -1307,6 +2251,15 @@ def build_plan(
         run_tools_tests=run_tools_tests,
         smoketest=smoketest,
         commands=commands,
+        keepalive_requested=keepalive,
+        keepalive_effective=keepalive_effective,
+        keepalive_note=keepalive_note,
+        mpiranks=effective_ranks,
+        ompthreads=ompthreads,
+        maxtasks=maxtasks,
+        timeout=effective_timeout,
+        num_gpus=num_gpus,
+        workbasedir=str(effective_wdir),
     )
 
 
@@ -1317,7 +2270,78 @@ def _fmt_cmd(cmd: Sequence[str]) -> str:
     return " ".join(shlex.quote(c) for c in cmd)
 
 
-def render_status(repo: Path, changes: GitChanges, build: BuildInfo, as_json: bool) -> str:
+def _cache_lookup_to_dict(lookup: CacheLookup) -> Dict[str, Any]:
+    return {
+        "enabled": lookup.enabled,
+        "refresh": lookup.refresh,
+        "cache_dir": str(lookup.cache_dir),
+        "cache_dir_source": lookup.cache_dir_source,
+        "eligible": lookup.eligible,
+        "key": lookup.key,
+        "short_key": lookup.key[:16] if lookup.key else None,
+        "state": lookup.state,
+        "reason": lookup.reason,
+        "component_digests": dict(lookup.component_digests),
+        "hit_metadata": lookup.entry,
+    }
+
+
+def _collect_resource_status_readonly(
+    build: BuildInfo,
+    workbasedir: Optional[Path] = None,
+    *,
+    jobs: Optional[int] = None,
+    mpiranks: Optional[int] = None,
+    ompthreads: Optional[int] = None,
+    maxtasks: Optional[int] = None,
+    num_gpus: Optional[int] = None,
+) -> Dict[str, Any]:
+    wdir = workbasedir or default_workbasedir(build.build_dir)
+    build_lock_info = probe_lock_info_readonly(
+        build.lock_path or resolve_lock_path(build.build_dir)
+    )
+    ctest_lock_info = probe_lock_info_readonly(resolve_ctest_lock_path(build.build_dir))
+    scratch_lock_info = probe_lock_info_readonly(resolve_scratch_lock_path(wdir))
+    cpus = available_cpus()
+    eff_jobs = jobs if jobs is not None else default_jobs()
+    eff_ranks = mpiranks if mpiranks is not None else default_mpiranks(build.use_mpi)
+    eff_threads = ompthreads if ompthreads is not None else 1
+    eff_maxtasks = (
+        maxtasks if maxtasks is not None else max(eff_ranks * eff_threads, cpus)
+    )
+    return {
+        "affinity_cpus": cpus,
+        "cmake_build_parallel_level": os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL"),
+        "jobs": eff_jobs,
+        "mpiranks": eff_ranks,
+        "ompthreads": eff_threads,
+        "maxtasks": eff_maxtasks,
+        "num_gpus": num_gpus,
+        "visible_gpus": detect_visible_gpus_readonly(),
+        "workbasedir": str(wdir),
+        "locks": {
+            "build": build_lock_info,
+            "ctest": ctest_lock_info,
+            "scratch": scratch_lock_info,
+        },
+    }
+
+
+def render_status(
+    repo: Path,
+    changes: GitChanges,
+    build: BuildInfo,
+    as_json: bool,
+    *,
+    cache_dir: Optional[Path] = None,
+    cache_dir_source: str = "auto",
+    workbasedir: Optional[Path] = None,
+    jobs: Optional[int] = None,
+    mpiranks: Optional[int] = None,
+    ompthreads: Optional[int] = None,
+    maxtasks: Optional[int] = None,
+    num_gpus: Optional[int] = None,
+) -> str:
     bin_dir = build.bin_dir or (build.build_dir / "bin")
     key_bins = {
         f"cp2k.{build.cp2k_ext}": (bin_dir / f"cp2k.{build.cp2k_ext}").is_file(),
@@ -1327,6 +2351,19 @@ def render_status(repo: Path, changes: GitChanges, build: BuildInfo, as_json: bo
         "test_tric_unit": target_binary_path(build, "test_tric_unit").is_file(),
         "test_tric_golden": target_binary_path(build, "test_tric_golden").is_file(),
     }
+    if cache_dir is None:
+        cache_dir, cache_dir_source = discover_cache_dir(repo, build.build_dir)
+    cache_info = inspect_cache_dir_readonly(cache_dir, cache_dir_source)
+    resource_info = _collect_resource_status_readonly(
+        build,
+        workbasedir=workbasedir,
+        jobs=jobs,
+        mpiranks=mpiranks,
+        ompthreads=ompthreads,
+        maxtasks=maxtasks,
+        num_gpus=num_gpus,
+    )
+
     if as_json:
         payload = {
             "repo": str(repo),
@@ -1364,9 +2401,17 @@ def render_status(repo: Path, changes: GitChanges, build: BuildInfo, as_json: bo
                 "lock_state": build.lock_state,
                 "binaries": key_bins,
             },
+            "cache": cache_info,
+            "resources": resource_info,
         }
         return json.dumps(payload, indent=2)
 
+    scratch_lock = resource_info["locks"]["scratch"]
+    ctest_lock = resource_info["locks"]["ctest"]
+    gpu_env = resource_info["visible_gpus"]
+    gpu_str = (
+        ", ".join(f"{k}={v}" for k, v in gpu_env.items()) if gpu_env else "unset"
+    )
     lines = [
         "=== cp2k-dev status (read-only) ===",
         f"Repo:        {repo}",
@@ -1400,6 +2445,13 @@ def render_status(repo: Path, changes: GitChanges, build: BuildInfo, as_json: bo
             + (f"({', '.join(build.ctest_names)})" if build.ctest_names else "(none)"),
             f"CP2K flags:  {', '.join(build.cp2k_flags or []) or 'none'} [{build.cp2k_flags_source}]",
             f"Build lock:  {build.lock_path} [{build.lock_state}]",
+            f"Test locks:  ctest={ctest_lock['state']}{_format_holder_hint(ctest_lock['holder'])}, "
+            f"scratch={scratch_lock['state']}{_format_holder_hint(scratch_lock['holder'])} "
+            f"({resource_info['workbasedir']})",
+            f"Resources:   cpus={resource_info['affinity_cpus']}, jobs={resource_info['jobs']}, "
+            f"ranks={resource_info['mpiranks']}x{resource_info['ompthreads']}, "
+            f"maxtasks={resource_info['maxtasks']}, visible_gpus={gpu_str}",
+            f"Test cache:  {cache_info['path']} [{cache_info['state']}, entries={cache_info['entries']}; {cache_info['source']}]",
             "Binaries:    "
             + ", ".join(f"{k}={'ok' if v else 'missing'}" for k, v in key_bins.items()),
         ]
@@ -1413,12 +2465,23 @@ def render_status(repo: Path, changes: GitChanges, build: BuildInfo, as_json: bo
     return "\n".join(lines)
 
 
-def render_plan(plan: Plan, build: BuildInfo, as_json: bool) -> str:
+def render_plan(
+    plan: Plan,
+    build: BuildInfo,
+    as_json: bool,
+    *,
+    cache_lookup: Optional[CacheLookup] = None,
+    resource_status: Optional[Dict[str, Any]] = None,
+) -> str:
     if as_json:
         payload = asdict(plan)
         payload["build_dir"] = str(build.build_dir)
         payload["configured"] = build.configured
         payload["mpiexec"] = build.mpiexec
+        if cache_lookup is not None:
+            payload["cache"] = _cache_lookup_to_dict(cache_lookup)
+        if resource_status is not None:
+            payload["resources"] = resource_status
         return json.dumps(payload, indent=2)
 
     lines = [
@@ -1429,9 +2492,30 @@ def render_plan(plan: Plan, build: BuildInfo, as_json: bool) -> str:
         f"CTest:       {', '.join(plan.ctests_runnable) if plan.ctests_runnable else 'none'}",
         f"Regtests:    {', '.join(plan.regtest_batches_runnable) if plan.regtest_batches_runnable else 'none'}"
         + (" [smoketest]" if plan.smoketest and plan.regtest_batches_runnable else ""),
+        f"Keepalive:   {'ON' if plan.keepalive_effective else 'OFF'} ({plan.keepalive_note})",
     ]
     if plan.run_tools_tests:
         lines.append("Tools tests: tools/test_cp2k_dev.py")
+    if cache_lookup is not None:
+        ktxt = f" key={cache_lookup.key[:16]}" if cache_lookup.key else ""
+        pending = (
+            " (checked against current binaries; re-evaluated after build)"
+            if plan.build_targets_to_run and cache_lookup.eligible
+            else ""
+        )
+        lines.append(
+            f"Test cache:  {cache_lookup.state.upper()}{ktxt} "
+            f"({cache_lookup.reason}; dir={cache_lookup.cache_dir}){pending}"
+        )
+    if resource_status is not None:
+        locks = resource_status["locks"]
+        lines.append(
+            f"Resources:   cpus={resource_status['affinity_cpus']}, jobs={resource_status['jobs']}, "
+            f"ranks={resource_status['mpiranks']}x{resource_status['ompthreads']}, "
+            f"maxtasks={resource_status['maxtasks']}, "
+            f"locks=[build:{locks['build']['state']}, ctest:{locks['ctest']['state']}, "
+            f"scratch:{locks['scratch']['state']}]"
+        )
     if plan.reasons:
         lines.append("Routing reasons:")
         for r in plan.reasons:
@@ -1514,7 +2598,16 @@ def execute_plan(
     jobs: int,
     wait_lock: bool = False,
     allow_mismatch: bool = False,
+    *,
+    wait_resource: bool = False,
+    cache_dir: Optional[Path] = None,
+    cache_dir_source: str = "auto",
+    cache_enabled: bool = True,
+    refresh_cache: bool = False,
 ) -> int:
+    if cache_dir is None:
+        cache_dir, cache_dir_source = discover_cache_dir(repo, build.build_dir)
+
     print(render_plan(plan, build, as_json=False), flush=True)
 
     if plan.mode == "empty":
@@ -1540,6 +2633,7 @@ def execute_plan(
         )
         return EXIT_ALL_SKIPPED
 
+    did_build = False
     if plan.build_targets_to_run:
         try:
             rc = run_cmake_build(
@@ -1547,7 +2641,7 @@ def execute_plan(
                 build,
                 plan.build_targets_to_run,
                 jobs=jobs,
-                wait_lock=wait_lock,
+                wait_lock=(wait_lock or wait_resource),
                 allow_mismatch=allow_mismatch,
             )
         except LockBusyError as exc:
@@ -1556,6 +2650,7 @@ def execute_plan(
         if rc != 0:
             print(f"[cp2k-dev] Build failed with exit code {rc}.", file=sys.stderr)
             return rc
+        did_build = True
     elif plan.build_targets_required:
         # Reusing binaries must enforce the same worktree boundary as building.
         ensure_build_ready(repo, build, allow_mismatch=allow_mismatch)
@@ -1587,27 +2682,134 @@ def execute_plan(
     if plan.regtest_batches_runnable and build.mpiexec_warning:
         print(f"[cp2k-dev] WARNING: {build.mpiexec_warning}", file=sys.stderr)
 
-    overall_rc = EXIT_OK
-    for cmd in test_cmds:
-        # Ensure workbasedir exists if running do_regtest.py.
-        if "--workbasedir" in cmd:
-            idx = cmd.index("--workbasedir") + 1
-            if idx < len(cmd):
-                Path(cmd[idx]).mkdir(parents=True, exist_ok=True)
-        print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
-        try:
-            res = subprocess.run(cmd, env=_child_env())
-        except FileNotFoundError as exc:
-            raise RuntimeError(f"Required executable not found: {cmd[0]}") from exc
-        if res.returncode != 0:
-            print(
-                f"[cp2k-dev] Command failed (exit {res.returncode}): {_fmt_cmd(cmd)}",
-                file=sys.stderr,
-            )
-            overall_rc = res.returncode
-            break
+    # Refresh runtime flags after a build so the cache key reflects the newly built binary.
+    if did_build and plan.build_targets_required:
+        bin_dir = build.bin_dir or (build.build_dir / "bin")
+        build.cp2k_flags, build.cp2k_flags_source = query_cp2k_flags(
+            bin_dir, build.cp2k_ext, build.cache
+        )
 
-    return overall_rc
+    lock_meta_base = {
+        "pid": os.getpid(),
+        "level": plan.level,
+        "mode": plan.mode,
+        "build_dir": str(build.build_dir),
+        "mpiranks": plan.mpiranks,
+        "ompthreads": plan.ompthreads,
+        "maxtasks": plan.maxtasks,
+        "num_gpus": plan.num_gpus,
+        "started_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+    try:
+        with ExitStack() as stack:
+            # Fixed lock ordering: build_lock (LOCK_SH) -> ctest_lock (LOCK_EX) -> scratch_lock (LOCK_EX).
+            if plan.build_targets_required:
+                build_lock_path = build.lock_path or resolve_lock_path(build.build_dir)
+                stack.enter_context(
+                    acquire_file_lock(
+                        build_lock_path,
+                        exclusive=False,
+                        wait=wait_resource,
+                        role="build-shared",
+                        write_metadata=False,
+                    )
+                )
+
+            lookup = lookup_test_cache_readonly(
+                repo,
+                build,
+                plan,
+                cache_dir,
+                cache_dir_source,
+                cache_enabled=cache_enabled,
+                refresh_cache=refresh_cache,
+            )
+            if lookup.state == "hit" and lookup.key:
+                entry = lookup.entry or {}
+                cached_at = entry.get("created_at_utc", "unknown")
+                orig_dur = entry.get("duration_sec")
+                dur_txt = f", original={orig_dur:.2f}s" if isinstance(orig_dur, (int, float)) else ""
+                print(
+                    f"[cp2k-dev] CACHED (key={lookup.key[:16]}, reason={lookup.reason}; "
+                    f"cached={cached_at}{dur_txt}; pass --refresh-cache or --no-cache to rerun)",
+                    flush=True,
+                )
+                return EXIT_OK
+            if lookup.state == "refresh" and lookup.key:
+                print(
+                    f"[cp2k-dev] Cache bypassed (--refresh-cache); key={lookup.key[:16]} "
+                    "will be updated on success.",
+                    flush=True,
+                )
+            elif lookup.state == "ineligible" and cache_enabled:
+                print(f"[cp2k-dev] Cache skipped: {lookup.reason}", flush=True)
+
+            if plan.ctests_runnable:
+                ctest_lock_path = resolve_ctest_lock_path(build.build_dir)
+                stack.enter_context(
+                    acquire_file_lock(
+                        ctest_lock_path,
+                        exclusive=True,
+                        wait=wait_resource,
+                        role="ctest",
+                        metadata={**lock_meta_base, "role": "ctest"},
+                        write_metadata=True,
+                    )
+                )
+
+            if plan.regtest_batches_runnable:
+                wdir = Path(plan.workbasedir) if plan.workbasedir else default_workbasedir(build.build_dir)
+                wdir.mkdir(parents=True, exist_ok=True)
+                scratch_lock_path = resolve_scratch_lock_path(wdir)
+                stack.enter_context(
+                    acquire_file_lock(
+                        scratch_lock_path,
+                        exclusive=True,
+                        wait=wait_resource,
+                        role="scratch",
+                        metadata={**lock_meta_base, "role": "scratch", "workbasedir": str(wdir)},
+                        write_metadata=True,
+                    )
+                )
+
+            overall_rc = EXIT_OK
+            start_t = time.monotonic()
+            for cmd in test_cmds:
+                if "--workbasedir" in cmd:
+                    idx = cmd.index("--workbasedir") + 1
+                    if idx < len(cmd):
+                        Path(cmd[idx]).mkdir(parents=True, exist_ok=True)
+                print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
+                try:
+                    res = subprocess.run(cmd, env=_child_env())
+                except FileNotFoundError as exc:
+                    raise RuntimeError(f"Required executable not found: {cmd[0]}") from exc
+                if res.returncode != 0:
+                    print(
+                        f"[cp2k-dev] Command failed (exit {res.returncode}): {_fmt_cmd(cmd)}",
+                        file=sys.stderr,
+                    )
+                    overall_rc = res.returncode
+                    break
+            duration_sec = time.monotonic() - start_t
+
+            if overall_rc == EXIT_OK and cache_enabled and lookup.eligible and lookup.key:
+                try:
+                    store_test_cache_atomic(cache_dir, lookup, plan, build, duration_sec)
+                    print(
+                        f"[cp2k-dev] Cache stored: key={lookup.key[:16]} ({cache_dir})",
+                        flush=True,
+                    )
+                except OSError as exc:
+                    print(
+                        f"[cp2k-dev] WARNING: failed to write test cache ({exc}); continuing.",
+                        file=sys.stderr,
+                    )
+            return overall_rc
+    except LockBusyError as exc:
+        print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+        return EXIT_LOCK_BUSY
 
 
 # ======================================================================================
@@ -1703,7 +2905,7 @@ def _add_common_args(target: argparse.ArgumentParser, suppress_defaults: bool = 
     )
     target.add_argument(
         "--workbasedir",
-        help="Work base dir for tests/do_regtest.py (default: <tmpdir>/cp2k-dev-regtesting)",
+        help="Work base dir for tests/do_regtest.py (default: per-build dir under <tmpdir>/cp2k-dev-regtesting)",
         **kw(),
     )
     target.add_argument(
@@ -1714,9 +2916,36 @@ def _add_common_args(target: argparse.ArgumentParser, suppress_defaults: bool = 
         **kw(),
     )
     target.add_argument(
+        "--cache-dir",
+        dest="cache_dir",
+        help="Override test-result cache directory (default: CP2K_DEV_CACHE_DIR, sibling cache, build-dir, or tmpdir; never $HOME or source checkout)",
+        **kw(),
+    )
+    target.add_argument(
+        "--no-cache",
+        dest="no_cache",
+        action="store_true",
+        help="Disable reading and writing the test-result cache",
+        **kw(False),
+    )
+    target.add_argument(
+        "--refresh-cache",
+        dest="refresh_cache",
+        action="store_true",
+        help="Bypass existing test-result cache entries and overwrite on success",
+        **kw(False),
+    )
+    target.add_argument(
         "--wait-lock",
         action="store_true",
         help="Wait for build lock instead of failing immediately when busy",
+        **kw(False),
+    )
+    target.add_argument(
+        "--wait-resource",
+        dest="wait_resource",
+        action="store_true",
+        help="Wait for build, CTest, and scratch resource locks instead of failing fast",
         **kw(False),
     )
     target.add_argument(
@@ -1766,7 +2995,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_plan.add_argument("--no-build", action="store_true", help="Plan without build step")
     p_plan.add_argument("--smoketest", action="store_true", help="Force --smoketest")
-    p_plan.add_argument("--keepalive", action="store_true", help="Pass --keepalive")
+    p_plan.add_argument(
+        "--keepalive",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable/disable native do_regtest.py --keepalive for compatible multi-input suites (default: off)",
+    )
     p_plan.add_argument("--json", action="store_true", help="Output JSON")
 
     p_build = sub.add_parser(
@@ -1801,7 +3035,12 @@ def build_parser() -> argparse.ArgumentParser:
         p_tier = sub.add_parser(cmd_name, parents=[common], help=desc)
         p_tier.add_argument("--no-build", action="store_true", help="Skip build step")
         p_tier.add_argument("--smoketest", action="store_true", help="Force --smoketest")
-        p_tier.add_argument("--keepalive", action="store_true", help="Pass --keepalive")
+        p_tier.add_argument(
+            "--keepalive",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="Enable/disable native do_regtest.py --keepalive for compatible multi-input suites (default: off)",
+        )
 
     p_test = sub.add_parser(
         "test",
@@ -1821,7 +3060,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_test.add_argument("--no-build", action="store_true", help="Skip build step")
     p_test.add_argument("--smoketest", action="store_true", help="Force --smoketest")
-    p_test.add_argument("--keepalive", action="store_true", help="Pass --keepalive")
+    p_test.add_argument(
+        "--keepalive",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable/disable native do_regtest.py --keepalive for compatible multi-input suites (default: off)",
+    )
 
     return parser
 
@@ -1851,12 +3095,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         workbasedir = (
             Path(args.workbasedir).expanduser().resolve()
             if args.workbasedir
-            else (Path(tempfile.gettempdir()) / "cp2k-dev-regtesting")
+            else default_workbasedir(build.build_dir)
         )
+        cache_dir, cache_dir_source = discover_cache_dir(
+            repo, build.build_dir, explicit_cache_dir=args.cache_dir
+        )
+        cache_enabled = not args.no_cache
+        wait_build = bool(args.wait_lock or args.wait_resource)
 
         if args.command == "status":
             changes = collect_git_changes(repo, base=args.base)
-            print(render_status(repo, changes, build, as_json=args.json))
+            print(
+                render_status(
+                    repo,
+                    changes,
+                    build,
+                    as_json=args.json,
+                    cache_dir=cache_dir,
+                    cache_dir_source=cache_dir_source,
+                    workbasedir=workbasedir,
+                    jobs=jobs,
+                    mpiranks=mpiranks,
+                    ompthreads=ompthreads,
+                    maxtasks=maxtasks,
+                    num_gpus=args.num_gpus,
+                )
+            )
             return EXIT_OK
 
         if args.command == "plan":
@@ -1882,7 +3146,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 no_build=args.no_build,
                 num_gpus=args.num_gpus,
             )
-            print(render_plan(plan, build, as_json=args.json))
+            cache_lookup = lookup_test_cache_readonly(
+                repo,
+                build,
+                plan,
+                cache_dir,
+                cache_dir_source,
+                cache_enabled=cache_enabled,
+                refresh_cache=args.refresh_cache,
+            )
+            resource_status = _collect_resource_status_readonly(
+                build,
+                workbasedir=workbasedir,
+                jobs=jobs,
+                mpiranks=plan.mpiranks,
+                ompthreads=plan.ompthreads,
+                maxtasks=plan.maxtasks,
+                num_gpus=plan.num_gpus,
+            )
+            print(
+                render_plan(
+                    plan,
+                    build,
+                    as_json=args.json,
+                    cache_lookup=cache_lookup,
+                    resource_status=resource_status,
+                )
+            )
             return EXIT_OK
 
         if args.command == "build":
@@ -1894,7 +3184,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         build,
                         targets,
                         jobs=jobs,
-                        wait_lock=args.wait_lock,
+                        wait_lock=wait_build,
                         allow_mismatch=args.allow_source_mismatch,
                     )
                 except LockBusyError as exc:
@@ -1920,7 +3210,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         build,
                         default_targets,
                         jobs=jobs,
-                        wait_lock=args.wait_lock,
+                        wait_lock=wait_build,
                         allow_mismatch=args.allow_source_mismatch,
                     )
                 except LockBusyError as exc:
@@ -1950,7 +3240,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     build,
                     plan.build_targets_to_run,
                     jobs=jobs,
-                    wait_lock=args.wait_lock,
+                    wait_lock=wait_build,
                     allow_mismatch=args.allow_source_mismatch,
                 )
             except LockBusyError as exc:
@@ -1982,6 +3272,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 jobs=jobs,
                 wait_lock=args.wait_lock,
                 allow_mismatch=args.allow_source_mismatch,
+                wait_resource=args.wait_resource,
+                cache_dir=cache_dir,
+                cache_dir_source=cache_dir_source,
+                cache_enabled=cache_enabled,
+                refresh_cache=args.refresh_cache,
             )
 
         if args.command == "test":
@@ -2009,6 +3304,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 jobs=jobs,
                 wait_lock=args.wait_lock,
                 allow_mismatch=args.allow_source_mismatch,
+                wait_resource=args.wait_resource,
+                cache_dir=cache_dir,
+                cache_dir_source=cache_dir_source,
+                cache_enabled=cache_enabled,
+                refresh_cache=args.refresh_cache,
             )
 
     except RuntimeError as exc:
