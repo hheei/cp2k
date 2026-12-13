@@ -46,6 +46,9 @@ MODULE qs_dispersion_nonloc
                                               pw_r3d_rs_type
    USE qs_dispersion_types,             ONLY: qs_dispersion_type
    USE virial_types,                    ONLY: virial_type
+
+!$ USE OMP_LIB, ONLY: omp_get_num_threads, omp_get_thread_num
+
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -185,8 +188,8 @@ CONTAINS
 
       INTEGER                                            :: handle, i, i_grid, idir, ispin, nl_type, &
                                                             np, nspin, p, q, r, s
-      INTEGER, DIMENSION(1:3)                            :: hi, lo, n
       INTEGER(int_4), ALLOCATABLE                        :: spline_bin(:)
+      INTEGER, DIMENSION(1:3)                            :: hi, lo, n
       LOGICAL                                            :: same_xc_grid, stream_thetas, use_virial
       REAL(KIND=dp)                                      :: b_value, beta, const, Ec_nl, sumnp
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dq0_dgradrho, dq0_drho, hpot, potential, &
@@ -603,11 +606,13 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdW_energy'
 
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: theta, u
-      INTEGER                                            :: handle, ig, iq, l, m, nl_type, nqs, &
-                                                            q1_i, q2_i
+      COMPLEX(KIND=dp)                                   :: t1, t2
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: theta, theta2, u, u2
+      INTEGER                                            :: handle, ig, ig_end, ig_start, iq, l, m, &
+                                                            nchunk, nl_type, nqs, nrem, nth, q1_i, &
+                                                            q2_i, tid
       LOGICAL                                            :: use_virial
-      REAL(KIND=dp)                                      :: g, g2, g2_last, g_multiplier, gm
+      REAL(KIND=dp)                                      :: g, g2, g2_last, g_multiplier, gm, kval
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: dkernel_of_dk, kernel_of_k
       REAL(KIND=dp), DIMENSION(3, 3)                     :: virial_thread
       TYPE(pw_grid_type), POINTER                        :: grid
@@ -634,8 +639,9 @@ CONTAINS
 !$OMP                 , use_virial, thetas_g, g_multiplier, nl_type        &
 !$OMP                 )                                                    &
 !$OMP          PRIVATE( g2_last, kernel_of_k, dkernel_of_dk, theta, u      &
-!$OMP                 , g2, g, iq                                          &
-!$OMP                 , q2_i, q1_i, gm, l, m                               &
+!$OMP                 , theta2, u2, t1, t2, kval                           &
+!$OMP                 , g2, g, iq, ig, ig_start, ig_end, tid, nth          &
+!$OMP                 , nchunk, nrem, q2_i, q1_i, gm, l, m                 &
 !$OMP                 )                                                    &
 !$OMP        REDUCTION( +: vdW_xc_energy, virial_thread                    &
 !$OMP                 )
@@ -643,16 +649,65 @@ CONTAINS
       g2_last = HUGE(0._dp)
 
       ALLOCATE (kernel_of_k(nqs, nqs), dkernel_of_dk(nqs, nqs))
-      ALLOCATE (theta(nqs), u(nqs))
+      ALLOCATE (theta(nqs), u(nqs), theta2(nqs), u2(nqs))
 
-!$OMP DO
-      DO ig = 1, grid%ngpts_cut_local
+      ! static contiguous partition of the G vectors, same split as the default !$OMP DO schedule
+      tid = 0
+      nth = 1
+!$    tid = omp_get_thread_num()
+!$    nth = omp_get_num_threads()
+      nchunk = grid%ngpts_cut_local/nth
+      nrem = MOD(grid%ngpts_cut_local, nth)
+      IF (tid < nrem) THEN
+         nchunk = nchunk + 1
+         ig_start = tid*nchunk + 1
+      ELSE
+         ig_start = tid*nchunk + nrem + 1
+      END IF
+      ig_end = ig_start + nchunk - 1
+
+      ig = ig_start
+      DO WHILE (ig <= ig_end)
          g2 = grid%gsq(ig)
          IF (ABS(g2 - g2_last) > 1.e-10) THEN
             g2_last = g2
             g = SQRT(g2)
             CALL interpolate_kernel(g, kernel_of_k, dispersion_env)
             IF (use_virial) CALL interpolate_dkernel_dk(g, dkernel_of_dk, dispersion_env)
+         END IF
+         IF (.NOT. use_virial .AND. ig >= grid%first_gne0 .AND. ig + 1 <= ig_end) THEN
+            IF (ABS(grid%gsq(ig + 1) - g2_last) <= 1.e-10) THEN
+               ! ig and ig + 1 share the same shell kernel: one sweep over kernel_of_k for both
+               DO iq = 1, nqs
+                  theta(iq) = thetas_g(iq)%array(ig)
+                  theta2(iq) = thetas_g(iq)%array(ig + 1)
+               END DO
+               u(:) = z_zero
+               u2(:) = z_zero
+               DO q1_i = 1, nqs
+                  t1 = theta(q1_i)
+                  t2 = theta2(q1_i)
+                  DO q2_i = 1, nqs
+                     kval = kernel_of_k(q2_i, q1_i)
+                     u(q2_i) = u(q2_i) + kval*t1
+                     u2(q2_i) = u2(q2_i) + kval*t2
+                  END DO
+               END DO
+               DO q2_i = 1, nqs
+                  vdW_xc_energy = vdW_xc_energy + g_multiplier*REAL(u(q2_i)*CONJG(theta(q2_i)), KIND=dp)
+               END DO
+               DO q2_i = 1, nqs
+                  vdW_xc_energy = vdW_xc_energy + g_multiplier*REAL(u2(q2_i)*CONJG(theta2(q2_i)), KIND=dp)
+               END DO
+               IF (.NOT. energy_only) THEN
+                  DO q2_i = 1, nqs
+                     thetas_g(q2_i)%array(ig) = u(q2_i)
+                     thetas_g(q2_i)%array(ig + 1) = u2(q2_i)
+                  END DO
+               END IF
+               ig = ig + 2
+               CYCLE
+            END IF
          END IF
          DO iq = 1, nqs
             theta(iq) = thetas_g(iq)%array(ig)
@@ -687,10 +742,10 @@ CONTAINS
             END IF
 
          END DO
+         ig = ig + 1
       END DO
-!$OMP END DO
 
-      DEALLOCATE (theta, u)
+      DEALLOCATE (theta, u, theta2, u2)
       DEALLOCATE (kernel_of_k, dkernel_of_dk)
 
 !$OMP END PARALLEL
@@ -1349,7 +1404,7 @@ CONTAINS
       INTEGER(int_4), INTENT(OUT)                        :: lower(:)
       LOGICAL, INTENT(IN)                                :: forward
 
-      INTEGER                                           :: hi, i, lo, mid, nx
+      INTEGER                                            :: hi, i, lo, mid, nx
 
       nx = SIZE(x)
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, q0, lower, forward, nx) PRIVATE(hi, lo, mid)
@@ -1394,11 +1449,11 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: channel
       REAL(dp), INTENT(OUT)                              :: theta(:)
 
-      INTEGER                                           :: hi, i, lo
-      REAL(dp)                                          :: a, b, c, const, d, dx, value, y_hi, y_lo
+      INTEGER                                            :: hi, i, lo
+      REAL(dp)                                           :: a, b, c, const, d, dx, value, y_hi, y_lo
 
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, d2y_dx2, q0, rho, lower, channel, theta) &
-!$OMP             PRIVATE(hi, lo, a, b, c, const, d, dx, value, y_hi, y_lo)
+!$OMP             PRIVATE(hi, lo, A, b, c, const, d, dx, value, y_hi, y_lo)
       DO i = 1, SIZE(q0)
          lo = lower(i)
          hi = lo + 1
@@ -1431,18 +1486,21 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE accumulate_vdw_potential(x, d2y_dx2, q0, dq0_drho, dq0_dgradrho, lower, channel, &
                                        u_vdw, potential, h_prefactor)
-      REAL(dp), INTENT(IN)                               :: x(:), d2y_dx2(:, :), q0(:), dq0_drho(:), dq0_dgradrho(:), u_vdw(:)
+      REAL(dp), INTENT(IN)                               :: x(:), d2y_dx2(:, :), q0(:), dq0_drho(:), &
+                                                            dq0_dgradrho(:)
       INTEGER(int_4), INTENT(IN)                         :: lower(:)
       INTEGER, INTENT(IN)                                :: channel
+      REAL(dp), INTENT(IN)                               :: u_vdw(:)
       REAL(dp), INTENT(INOUT)                            :: potential(:), h_prefactor(:)
 
-      INTEGER                                           :: hi, i, lo, nqs
-      REAL(dp)                                          :: a, b, c, d, dP_dq0, dq, dq_6, e, f, P, prefactor, y_hi, y_lo
+      INTEGER                                            :: hi, i, lo, nqs
+      REAL(dp)                                           :: a, b, c, d, dP_dq0, dq, dq_6, e, f, P, &
+                                                            prefactor, y_hi, y_lo
 
       nqs = SIZE(x)
 !$OMP PARALLEL DO DEFAULT(NONE) &
 !$OMP             SHARED(x, d2y_dx2, q0, dq0_drho, dq0_dgradrho, lower, channel, u_vdw, potential, h_prefactor, nqs) &
-!$OMP             PRIVATE(hi, lo, a, b, c, d, dP_dq0, dq, dq_6, e, f, P, prefactor, y_hi, y_lo)
+!$OMP             PRIVATE(hi, lo, A, b, c, d, dP_dq0, dq, dq_6, e, f, P, prefactor, y_hi, y_lo)
       DO i = 1, SIZE(q0)
          lo = lower(i)
          hi = lo + 1
