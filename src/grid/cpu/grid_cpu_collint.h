@@ -153,6 +153,73 @@ ortho_cx_to_grid_avx2(const int lp, const int cmax, const int i,
   }
 #endif
 }
+
+#if !defined(__AVX512F__) && !(GRID_DO_COLLOCATE)
+/*******************************************************************************
+ * \brief Integrate loop for ortho_cx_to_grid using AVX2, for a strip of NL
+ *        (1 <= NL <= 2) consecutive lxp starting at LXP0. Accumulates the
+ *        products vertically over all chunks of 4 grid elements and reduces
+ *        once at the end.
+ ******************************************************************************/
+static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx2_strip(
+    const int nl, const int lxp0, const int lp, const int cmax,
+    const int istart, const int istop_vec, const int cube2grid,
+    const double pol[3][lp + 1][2 * cmax + 1], double *cx, const double *grid_0,
+    const double *grid_1, const double *grid_2, const double *grid_3) {
+
+  __m256d acc[2][4];
+  for (int l = 0; l < nl; l++) {
+    for (int k = 0; k < 4; k++) {
+      acc[l][k] = _mm256_setzero_pd();
+    }
+  }
+
+  for (int i = istart; i <= istop_vec; i += 4) {
+    const int ig = i + cube2grid;
+    const __m256d g_vec[4] = {
+        _mm256_loadu_pd(&grid_0[ig]), _mm256_loadu_pd(&grid_1[ig]),
+        _mm256_loadu_pd(&grid_2[ig]), _mm256_loadu_pd(&grid_3[ig])};
+    for (int l = 0; l < nl; l++) {
+      const __m256d p_vec = _mm256_loadu_pd(&pol[0][lxp0 + l][i + cmax]);
+      for (int k = 0; k < 4; k++) {
+        acc[l][k] = _mm256_fmadd_pd(p_vec, g_vec[k], acc[l][k]);
+      }
+    }
+  }
+
+  for (int l = 0; l < nl; l++) {
+    // Do 4 dot products at once, as in ortho_cx_to_grid_avx2.
+    const __m256d temp01 = _mm256_hadd_pd(acc[l][0], acc[l][1]);
+    const __m256d temp23 = _mm256_hadd_pd(acc[l][2], acc[l][3]);
+    const __m256d swapped = _mm256_permute2f128_pd(temp01, temp23, 0x21);
+    const __m256d blended = _mm256_blend_pd(temp01, temp23, 0b1100);
+    const __m256d r_vec = _mm256_add_pd(swapped, blended);
+    double *cx_base = &cx[(lxp0 + l) * 4];
+    _mm256_storeu_pd(cx_base, _mm256_add_pd(r_vec, _mm256_loadu_pd(cx_base)));
+  }
+}
+
+/*******************************************************************************
+ * \brief Integrate loop for ortho_cx_to_grid using AVX2 over all lxp, in strips
+ *        of two lxp (8 accumulators), so no ymm register spills for any lp.
+ ******************************************************************************/
+static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx2_lines(
+    const int lp, const int cmax, const int istart, const int istop_vec,
+    const int cube2grid, const double pol[3][lp + 1][2 * cmax + 1], double *cx,
+    const double *grid_0, const double *grid_1, const double *grid_2,
+    const double *grid_3) {
+
+  int lxp0 = 0;
+  for (; lxp0 + 1 <= lp; lxp0 += 2) {
+    ortho_cx_to_grid_avx2_strip(2, lxp0, lp, cmax, istart, istop_vec, cube2grid,
+                                pol, cx, grid_0, grid_1, grid_2, grid_3);
+  }
+  if (lxp0 == lp) {
+    ortho_cx_to_grid_avx2_strip(1, lxp0, lp, cmax, istart, istop_vec, cube2grid,
+                                pol, cx, grid_0, grid_1, grid_2, grid_3);
+  }
+}
+#endif
 #endif // __AVX2__ && __FMA__
 
 #if defined(__AVX512F__)
@@ -363,6 +430,16 @@ ortho_cx_to_grid(const int lp, const int kg1, const int kg2, const int jg1,
 
     // Use AVX2 to process grid points in chunks of four, ie. 256 bit vectors.
 #if defined(__AVX2__) && defined(__FMA__)
+#if !defined(__AVX512F__) && !(GRID_DO_COLLOCATE)
+    // Accumulate chunks of 4 grid points over the whole span.
+    if (istop - istart + 1 >= 4) {
+      const int istop_vec4 = istart + 4 * ((istop - istart + 1) / 4) - 1;
+      ortho_cx_to_grid_avx2_lines(lp, cmax, istart, istop_vec4, cube2grid, pol,
+                                  cx, grid_base_0, grid_base_1, grid_base_2,
+                                  grid_base_3);
+      istart = istop_vec4 + 1;
+    }
+#else
     const int istop_vec = istart + 4 * ((istop - istart + 1) / 4) - 1;
     for (int i = istart; i <= istop_vec; i += 4) {
       const int ig = i + cube2grid;
@@ -371,6 +448,7 @@ ortho_cx_to_grid(const int lp, const int kg1, const int kg2, const int jg1,
                             &grid_base_3[ig]);
     }
     istart = istop_vec + 1;
+#endif
 #endif
 
     // Process up to 3 remaining points - or everything if AVX2 isn't available.
