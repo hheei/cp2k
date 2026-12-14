@@ -1857,6 +1857,9 @@ target_link_libraries(cp2k PUBLIC cp2k_link_libs)
 if(CP2K_USE_TRIC)
   target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::tric>)
 endif()
+if(CP2K_USE_MLIR_PILOT)
+  target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir_pilot>)
+endif()
 target_compile_definitions(
   cp2k
   PUBLIC
@@ -1867,6 +1870,7 @@ target_compile_definitions(
     __COMPILE_ARCH=\"${CMAKE_SYSTEM_PROCESSOR}\"
     $<$<BOOL:${CP2K_USE_PLUMED}>:__PLUMED2>
     $<$<BOOL:${CP2K_USE_TRIC}>:__TRIC>
+    $<$<BOOL:${CP2K_USE_MLIR_PILOT}>:__MLIR_PILOT>
     $<$<BOOL:${CP2K_USE_MAXWELL}>:__LIBMAXWELL>
     $<$<BOOL:${CP2K_USE_VORI}>:__LIBVORI>
     $<$<BOOL:${CP2K_USE_SPGLIB}>:__SPGLIB>

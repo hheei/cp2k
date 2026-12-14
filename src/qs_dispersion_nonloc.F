@@ -22,6 +22,12 @@ MODULE qs_dispersion_nonloc
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
                                               C_DOUBLE_COMPLEX,&
                                               C_INT
+#if defined(__MLIR_PILOT)
+   USE ISO_C_BINDING,                   ONLY: C_INT32_T,&
+                                              C_INT64_T,&
+                                              C_LOC,&
+                                              C_PTR
+#endif
    USE bibliography,                    ONLY: Dion2004,&
                                               Romanperez2009,&
                                               Sabatini2013,&
@@ -128,6 +134,28 @@ MODULE qs_dispersion_nonloc
          INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: spline_bin
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: potential, hpot
       END SUBROUTINE cp2k_vdw_accum_pot_plane
+#if defined(__MLIR_PILOT)
+      FUNCTION cp2k_mlir_vdw_is_enabled() RESULT(enabled) &
+         BIND(C, name="cp2k_mlir_vdw_is_enabled")
+         IMPORT :: C_INT32_T
+         INTEGER(KIND=C_INT32_T)                            :: enabled
+      END FUNCTION cp2k_mlir_vdw_is_enabled
+      FUNCTION cp2k_mlir_vdw_energy_half(nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, &
+                                         nqs, nr_points, dk, b2, inv_N, energy_only, &
+                                         kernel_ptr, d2phi_ptr, thetas_h, e_acc_out) RESULT(status) &
+         BIND(C, name="cp2k_mlir_vdw_energy_half")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT32_T, C_INT64_T, C_PTR
+         INTEGER(KIND=C_INT64_T), VALUE                     :: nx, ny, nz, nz_h, nray_loc, &
+                                                               nray_alloc, ray_off_loc, nqs, nr_points
+         REAL(KIND=C_DOUBLE), VALUE                         :: dk, inv_N
+         REAL(KIND=C_DOUBLE), DIMENSION(3), INTENT(IN)      :: b2
+         INTEGER(KIND=C_INT32_T), VALUE                     :: energy_only
+         TYPE(C_PTR), VALUE                                 :: kernel_ptr, d2phi_ptr
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(INOUT) :: thetas_h
+         REAL(KIND=C_DOUBLE), INTENT(OUT)                   :: e_acc_out
+         INTEGER(KIND=C_INT32_T)                            :: status
+      END FUNCTION cp2k_mlir_vdw_energy_half
+#endif
    END INTERFACE
 
 ! **************************************************************************************************
@@ -1658,6 +1686,10 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: t1_im, t1_re, t2_im, t2_re, u1_im, &
                                                             u1_re, u2_im, u2_re
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: kernel_of_k
+#if defined(__MLIR_PILOT)
+      INTEGER(KIND=C_INT32_T)                            :: mlir_eo, mlir_rc
+      REAL(KIND=C_DOUBLE)                                :: mlir_b2(3), mlir_e_acc
+#endif
 
       CALL timeset(routineN, handle)
 
@@ -1682,6 +1714,42 @@ CONTAINS
       inv_N = 1.0_dp/REAL(ngpts, KIND=dp)
       inv_N2 = inv_N*inv_N
       e_acc = 0.0_dp
+
+#if defined(__MLIR_PILOT)
+      IF (nray_loc > 0 .AND. nqs == 20 .AND. dispersion_env%nr_points >= 1 .AND. &
+          SIZE(thetas_h, 1) == nx .AND. SIZE(thetas_h, 2) >= nray_loc .AND. &
+          SIZE(thetas_h, 3) == nqs .AND. &
+          ASSOCIATED(dispersion_env%kernel) .AND. ASSOCIATED(dispersion_env%d2phi_dk2) .AND. &
+          LBOUND(dispersion_env%kernel, 3) == 0 .AND. &
+          UBOUND(dispersion_env%kernel, 3) >= dispersion_env%nr_points .AND. &
+          LBOUND(dispersion_env%d2phi_dk2, 3) == 0 .AND. &
+          UBOUND(dispersion_env%d2phi_dk2, 3) >= dispersion_env%nr_points .AND. &
+          IS_CONTIGUOUS(dispersion_env%kernel) .AND. IS_CONTIGUOUS(dispersion_env%d2phi_dk2)) THEN
+         IF (cp2k_mlir_vdw_is_enabled() /= 0_C_INT32_T) THEN
+            mlir_eo = MERGE(1_C_INT32_T, 0_C_INT32_T, energy_only)
+            mlir_b2(:) = REAL(b2(:), KIND=C_DOUBLE)
+            mlir_e_acc = 0.0_C_DOUBLE
+            mlir_rc = cp2k_mlir_vdw_energy_half( &
+                      INT(nx, KIND=C_INT64_T), INT(ny, KIND=C_INT64_T), &
+                      INT(nz, KIND=C_INT64_T), INT(nz_h, KIND=C_INT64_T), &
+                      INT(nray_loc, KIND=C_INT64_T), INT(SIZE(thetas_h, 2), KIND=C_INT64_T), &
+                      INT(ray_off_loc, KIND=C_INT64_T), INT(nqs, KIND=C_INT64_T), &
+                      INT(dispersion_env%nr_points, KIND=C_INT64_T), &
+                      REAL(dispersion_env%dk, KIND=C_DOUBLE), &
+                      mlir_b2, REAL(inv_N, KIND=C_DOUBLE), mlir_eo, &
+                      C_LOC(dispersion_env%kernel(1, 1, 0)), &
+                      C_LOC(dispersion_env%d2phi_dk2(1, 1, 0)), &
+                      thetas_h, mlir_e_acc)
+            IF (mlir_rc == 0_C_INT32_T) THEN
+               vdW_xc_energy = REAL(mlir_e_acc, KIND=dp)*(0.5_dp*grid%vol*inv_N2)
+               CALL timestop(handle)
+               RETURN
+            ELSE IF (mlir_rc == 2_C_INT32_T) THEN
+               CPABORT("vdW_energy_half MLIR kernel: |G| >= nr_points * dk")
+            END IF
+         END IF
+      END IF
+#endif
 
       IF (nray_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) &

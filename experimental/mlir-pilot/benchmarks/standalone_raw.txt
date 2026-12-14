@@ -1,0 +1,120 @@
+# Standalone Correctness & Microbenchmark Raw Results
+# Date: 2026-12-14T16:33:08Z
+# CPU: AMD Ryzen 9 9950X 16-Core Processor
+# Reps: 9
+
+=== [Schedule 1: tile8+16w AVX-512] Correctness Suite ===
+=== Correctness Suite (vdW_kernel_table.dat: nqs=20, nr_points=1024, dk=0.0628318531) ===
+[PASS] even_even_even             eo=0  rel_dE(mlir)=6.322e-16  rel_dTheta(mlir)=4.881e-16  rel_dE(cpp_u)=1.580e-16  rel_dE(cpp_f)=6.322e-16
+[PASS] even_even_even             eo=1  rel_dE(mlir)=7.838e-16  rel_dTheta(mlir)=0.000e+00  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=6.271e-16
+[PASS] odd_odd_odd                eo=0  rel_dE(mlir)=1.747e-16  rel_dTheta(mlir)=6.122e-16  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=1.747e-16
+[PASS] odd_odd_odd                eo=1  rel_dE(mlir)=2.512e-15  rel_dTheta(mlir)=0.000e+00  rel_dE(cpp_u)=1.675e-16  rel_dE(cpp_f)=2.512e-15
+[PASS] even_odd_odd               eo=0  rel_dE(mlir)=0.000e+00  rel_dTheta(mlir)=7.218e-17  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=2.573e-16
+[PASS] odd_even_even              eo=0  rel_dE(mlir)=1.099e-15  rel_dTheta(mlir)=5.258e-16  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=1.237e-15
+[PASS] exact_knots_m*dk           eo=0  rel_dE(mlir)=4.430e-16  rel_dTheta(mlir)=2.011e-17  rel_dE(cpp_u)=1.477e-16  rel_dE(cpp_f)=5.906e-16
+[PASS] exact_knots_m*dk           eo=1  rel_dE(mlir)=2.374e-16  rel_dTheta(mlir)=0.000e+00  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=3.561e-16
+[PASS] prod_slice_400x360x625     eo=0  rel_dE(mlir)=9.340e-16  rel_dTheta(mlir)=1.832e-20  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=8.172e-16
+[PASS] error_guards               rc_nqs=1 (expect 1), rc_oob=2 (expect 2)
+
+=== [Schedule 2: tile4 AVX2] Correctness Suite ===
+=== Correctness Suite (vdW_kernel_table.dat: nqs=20, nr_points=1024, dk=0.0628318531) ===
+[PASS] even_even_even             eo=0  rel_dE(mlir)=7.902e-16  rel_dTheta(mlir)=4.881e-16  rel_dE(cpp_u)=1.580e-16  rel_dE(cpp_f)=7.902e-16
+[PASS] even_even_even             eo=1  rel_dE(mlir)=6.271e-16  rel_dTheta(mlir)=0.000e+00  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=7.838e-16
+[PASS] odd_odd_odd                eo=0  rel_dE(mlir)=1.747e-16  rel_dTheta(mlir)=6.122e-16  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=0.000e+00
+[PASS] odd_odd_odd                eo=1  rel_dE(mlir)=2.512e-15  rel_dTheta(mlir)=0.000e+00  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=2.512e-15
+[PASS] even_odd_odd               eo=0  rel_dE(mlir)=1.286e-16  rel_dTheta(mlir)=7.218e-17  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=2.573e-16
+[PASS] odd_even_even              eo=0  rel_dE(mlir)=1.099e-15  rel_dTheta(mlir)=5.258e-16  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=1.237e-15
+[PASS] exact_knots_m*dk           eo=0  rel_dE(mlir)=5.906e-16  rel_dTheta(mlir)=2.011e-17  rel_dE(cpp_u)=1.477e-16  rel_dE(cpp_f)=5.906e-16
+[PASS] exact_knots_m*dk           eo=1  rel_dE(mlir)=2.374e-16  rel_dTheta(mlir)=0.000e+00  rel_dE(cpp_u)=1.187e-16  rel_dE(cpp_f)=3.561e-16
+[PASS] prod_slice_400x360x625     eo=0  rel_dE(mlir)=9.340e-16  rel_dTheta(mlir)=1.832e-20  rel_dE(cpp_u)=0.000e+00  rel_dE(cpp_f)=8.172e-16
+[PASS] error_guards               rc_nqs=1 (expect 1), rc_oob=2 (expect 2)
+
+=== [Schedule 1: tile8+16w AVX-512] Isolated Kernel Benchmark (GCC C++ control vs MLIR) ===
+
+=== Isolated Kernel Benchmark (700,000 paired-mode b2_full evals, real symmetrized table, reps=9) ===
+Unfused (interp+AVX512mv+dot)  median=117.27 ms (mean=115.98 ± 1.90 ms)  167.53 ns/mode   34.9 GFLOP/s  acc=2.7946453842e+09
+C++ Fused Control              median= 76.40 ms (mean= 77.29 ± 1.31 ms)  109.14 ns/mode   53.5 GFLOP/s  acc=2.7946453842e+09
+   -> speedup vs Unfused: 1.53x  (|dE|/|E|=0.000e+00)
+MLIR AOT Single-Mode           median= 77.18 ms (mean= 76.85 ± 1.53 ms)  110.26 ns/mode   53.0 GFLOP/s  acc=2.7946453842e+09
+   -> speedup vs Unfused: 1.52x  (|dE|/|E|=0.000e+00)
+MLIR AOT Batched-16            median= 73.52 ms (mean= 73.03 ± 1.51 ms)  105.03 ns/mode   55.6 GFLOP/s  acc=2.7946453842e+09
+   -> speedup vs Unfused: 1.60x  (|dE|/|E|=0.000e+00)
+
+=== [Schedule 2: tile4 AVX2] Isolated Kernel Benchmark ===
+
+=== Isolated Kernel Benchmark (700,000 paired-mode b2_full evals, real symmetrized table, reps=9) ===
+Unfused (interp+AVX512mv+dot)  median=114.96 ms (mean=114.91 ± 0.19 ms)  164.23 ns/mode   35.6 GFLOP/s  acc=2.7946453842e+09
+C++ Fused Control              median= 74.85 ms (mean= 74.84 ± 0.03 ms)  106.92 ns/mode   54.6 GFLOP/s  acc=2.7946453842e+09
+   -> speedup vs Unfused: 1.54x  (|dE|/|E|=0.000e+00)
+MLIR AOT Single-Mode           median= 97.22 ms (mean= 97.21 ± 1.53 ms)  138.89 ns/mode   42.0 GFLOP/s  acc=2.7946453842e+09
+   -> speedup vs Unfused: 1.18x  (|dE|/|E|=0.000e+00)
+MLIR AOT Batched-16            median= 99.47 ms (mean= 99.58 ± 0.36 ms)  142.10 ns/mode   41.1 GFLOP/s  acc=2.7946453842e+09
+   -> speedup vs Unfused: 1.16x  (|dE|/|E|=0.000e+00)
+
+=== [Clang++-20 Control, 1T] Isolated Kernel & Optimization-Region Benchmark ===
+
+=== Isolated Kernel Benchmark (700,000 paired-mode b2_full evals, real symmetrized table, reps=9) ===
+Unfused (interp+AVX512mv+dot)  median=132.94 ms (mean=133.37 ± 0.70 ms)  189.91 ns/mode   30.8 GFLOP/s  acc=2.7946453842e+09
+C++ Fused Control              median=108.53 ms (mean=108.66 ± 0.31 ms)  155.04 ns/mode   37.7 GFLOP/s  acc=2.7946453842e+09
+   -> speedup vs Unfused: 1.22x  (|dE|/|E|=0.000e+00)
+MLIR AOT Single-Mode           median= 75.07 ms (mean= 74.97 ± 0.48 ms)  107.24 ns/mode   54.5 GFLOP/s  acc=2.7946453842e+09
+   -> speedup vs Unfused: 1.77x  (|dE|/|E|=0.000e+00)
+MLIR AOT Batched-16            median= 76.96 ms (mean= 77.01 ± 0.29 ms)  109.94 ns/mode   53.1 GFLOP/s  acc=2.7946453842e+09
+   -> speedup vs Unfused: 1.73x  (|dE|/|E|=0.000e+00)
+
+=== Optimization-Region Benchmark (nx=400 ny=360 nz=625, nray_loc=3521, thetas_h=429.9 MiB, reps=9) ===
+CP2K Fortran (213fd76)   median= 189.57 ms  mean= 190.22 ±  2.62 ms  [min=187.56, max=196.88]  21.7 GFLOP/s  eff_theta_BW= 4.75 GB/s  e=-6.308364444826e+07
+C++ Unfused Control      median= 173.54 ms  mean= 173.74 ±  0.56 ms  [min=172.95, max=174.86]  23.7 GFLOP/s  eff_theta_BW= 5.19 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.09x  (|dE|/|E|=0.000e+00)
+C++ Fused Control        median= 172.80 ms  mean= 172.63 ±  2.63 ms  [min=168.18, max=175.82]  23.8 GFLOP/s  eff_theta_BW= 5.22 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.10x  (|dE|/|E|=1.162e-13)
+MLIR AOT Fused (Pilot)   median= 131.87 ms  mean= 132.11 ±  0.58 ms  [min=131.17, max=132.93]  31.3 GFLOP/s  eff_theta_BW= 6.84 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.44x  (|dE|/|E|=1.168e-13)
+
+=== [Schedule 1: tile8+16w AVX-512] Optimization-Region Benchmark (OMP_NUM_THREADS=1) ===
+
+=== Optimization-Region Benchmark (nx=400 ny=360 nz=625, nray_loc=3521, thetas_h=429.9 MiB, reps=9) ===
+CP2K Fortran (213fd76)   median= 187.24 ms  mean= 187.52 ±  2.35 ms  [min=185.41, max=192.20]  22.0 GFLOP/s  eff_theta_BW= 4.81 GB/s  e=-6.308364444826e+07
+C++ Unfused Control      median= 161.51 ms  mean= 162.54 ±  3.45 ms  [min=160.87, max=171.67]  25.5 GFLOP/s  eff_theta_BW= 5.58 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.16x  (|dE|/|E|=0.000e+00)
+C++ Fused Control        median= 135.63 ms  mean= 135.80 ±  0.46 ms  [min=135.33, max=136.55]  30.4 GFLOP/s  eff_theta_BW= 6.65 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.38x  (|dE|/|E|=1.162e-13)
+MLIR AOT Fused (Pilot)   median= 130.73 ms  mean= 130.84 ±  0.73 ms  [min=129.83, max=132.42]  31.5 GFLOP/s  eff_theta_BW= 6.89 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.43x  (|dE|/|E|=1.168e-13)
+
+=== [Schedule 2: tile4 AVX2] Optimization-Region Benchmark (OMP_NUM_THREADS=1, MLIR only) ===
+
+=== Optimization-Region Benchmark (nx=400 ny=360 nz=625, nray_loc=3521, thetas_h=429.9 MiB, reps=9) ===
+MLIR AOT Fused (Pilot)   median= 164.34 ms  mean= 163.63 ±  3.16 ms  [min=159.41, max=170.14]  25.1 GFLOP/s  eff_theta_BW= 5.48 GB/s  e=-6.308364444826e+07
+
+=== [Schedule 1: tile8+16w AVX-512] Optimization-Region Benchmark (OMP_NUM_THREADS=4) ===
+
+=== Optimization-Region Benchmark (nx=400 ny=360 nz=625, nray_loc=3521, thetas_h=429.9 MiB, reps=9) ===
+CP2K Fortran (213fd76)   median=  51.00 ms  mean=  51.03 ±  0.42 ms  [min= 50.62, max= 51.85]  80.8 GFLOP/s  eff_theta_BW=17.67 GB/s  e=-6.308364444826e+07
+C++ Unfused Control      median=  42.73 ms  mean=  43.45 ±  1.76 ms  [min= 42.25, max= 46.95]  96.4 GFLOP/s  eff_theta_BW=21.09 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.19x  (|dE|/|E|=0.000e+00)
+C++ Fused Control        median=  36.78 ms  mean=  37.91 ±  2.32 ms  [min= 36.26, max= 43.28]  112.0 GFLOP/s  eff_theta_BW=24.51 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.39x  (|dE|/|E|=1.949e-14)
+MLIR AOT Fused (Pilot)   median=  35.54 ms  mean=  36.70 ±  2.57 ms  [min= 34.87, max= 41.65]  116.0 GFLOP/s  eff_theta_BW=25.36 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.44x  (|dE|/|E|=1.949e-14)
+
+=== [Schedule 2: tile4 AVX2] Optimization-Region Benchmark (OMP_NUM_THREADS=4, MLIR only) ===
+
+=== Optimization-Region Benchmark (nx=400 ny=360 nz=625, nray_loc=3521, thetas_h=429.9 MiB, reps=9) ===
+MLIR AOT Fused (Pilot)   median=  42.73 ms  mean=  42.79 ±  0.71 ms  [min= 41.75, max= 43.99]  96.4 GFLOP/s  eff_theta_BW=21.10 GB/s  e=-6.308364444826e+07
+
+=== [Schedule 1: tile8+16w AVX-512] Optimization-Region Benchmark (OMP_NUM_THREADS=8) ===
+
+=== Optimization-Region Benchmark (nx=400 ny=360 nz=625, nray_loc=3521, thetas_h=429.9 MiB, reps=9) ===
+CP2K Fortran (213fd76)   median=  30.13 ms  mean=  30.58 ±  2.45 ms  [min= 28.35, max= 35.17]  136.8 GFLOP/s  eff_theta_BW=29.92 GB/s  e=-6.308364444825e+07
+C++ Unfused Control      median=  25.37 ms  mean=  26.30 ±  4.04 ms  [min= 23.16, max= 35.42]  162.4 GFLOP/s  eff_theta_BW=35.53 GB/s  e=-6.308364444825e+07
+   -> speedup vs CP2K Fortran: 1.19x  (|dE|/|E|=0.000e+00)
+C++ Fused Control        median=  21.32 ms  mean=  21.85 ±  2.10 ms  [min= 19.97, max= 27.19]  193.3 GFLOP/s  eff_theta_BW=42.27 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.41x  (|dE|/|E|=4.039e-14)
+MLIR AOT Fused (Pilot)   median=  23.87 ms  mean=  23.80 ±  2.70 ms  [min= 20.39, max= 28.13]  172.7 GFLOP/s  eff_theta_BW=37.77 GB/s  e=-6.308364444826e+07
+   -> speedup vs CP2K Fortran: 1.26x  (|dE|/|E|=4.051e-14)
+
+=== [Schedule 2: tile4 AVX2] Optimization-Region Benchmark (OMP_NUM_THREADS=8, MLIR only) ===
+
+=== Optimization-Region Benchmark (nx=400 ny=360 nz=625, nray_loc=3521, thetas_h=429.9 MiB, reps=9) ===
+MLIR AOT Fused (Pilot)   median=  22.54 ms  mean=  22.73 ±  0.49 ms  [min= 22.23, max= 23.59]  182.8 GFLOP/s  eff_theta_BW=39.99 GB/s  e=-6.308364444826e+07

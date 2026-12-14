@@ -1,0 +1,2 @@
+# Generated AOT object binaries (rebuilt reproducibly via scripts/build_mlir_kernels.sh)
+ir/*.o
