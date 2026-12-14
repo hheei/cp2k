@@ -207,20 +207,31 @@ CONTAINS
 !> \param zin ...
 !> \param zout ...
 !> \param plan_style ...
+!> \param pitch leading dimension (>= m) of the strided side of a transposed plan, by default m:
+!>        the input zin(pitch, n) of a forward, the output zout(pitch, n) of a backward transform
 ! **************************************************************************************************
-   SUBROUTINE fft_create_plan_1dm(plan, fft_type, fsign, trans, n, m, zin, zout, plan_style)
+   SUBROUTINE fft_create_plan_1dm(plan, fft_type, fsign, trans, n, m, zin, zout, plan_style, pitch)
       TYPE(fft_plan_type), INTENT(INOUT)                 :: plan
       INTEGER, INTENT(IN)                                :: fft_type, fsign
       LOGICAL, INTENT(IN)                                :: trans
       INTEGER, INTENT(IN)                                :: n, m
       COMPLEX(KIND=dp), DIMENSION(*), INTENT(IN)         :: zin, zout
       INTEGER, INTENT(IN)                                :: plan_style
+      INTEGER, INTENT(IN), OPTIONAL                      :: pitch
 
       plan%fft_type = fft_type
       plan%fsign = fsign
       plan%trans = trans
       plan%n = n
       plan%m = m
+      plan%pitch = m
+      IF (PRESENT(pitch)) THEN
+         ! only the FFTW3 plans know about a pitch
+         IF (pitch /= m) THEN
+            CPASSERT(fft_type == 3 .AND. trans .AND. pitch > m)
+         END IF
+         plan%pitch = pitch
+      END IF
 !$    plan%need_alt_plan = .FALSE.
 
       ! Planning only needed for FFTW3

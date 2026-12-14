@@ -30,6 +30,8 @@ MODULE fft_plan
       INTEGER                             :: fsign = 0
       LOGICAL                             :: trans = .FALSE., fft_in_place = .FALSE., valid = .FALSE., separated_plans = .FALSE.
       INTEGER                             :: n = -1, m = -1
+!   Leading dimension of the strided side of a transposed 1D plan (m, or more for padded rows)
+      INTEGER                             :: pitch = -1
       INTEGER, DIMENSION(3)               :: n_3d = -1
 
 !   Handle for the FFTW plan

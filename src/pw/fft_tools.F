@@ -73,6 +73,8 @@ MODULE fft_tools
       INTEGER                              :: lg = 0, mg = 0
       INTEGER                              :: nbx = 0, nbz = 0
       INTEGER                              :: nmray = 0, nyzray = 0
+      ! plane distribution: rays of each rank stored ray_pitch(nray, ray_align) apart (0: nray)
+      INTEGER                              :: ray_align = 0
       TYPE(mp_cart_type)                   :: rs_group = mp_cart_type()
       INTEGER, DIMENSION(2)                :: g_pos = 0, r_pos = 0, r_dim = 0
       INTEGER                              :: numtask = 0
@@ -155,6 +157,10 @@ MODULE fft_tools
    INTEGER, PARAMETER :: FFT_RADIX_NEXT_ODD = 497
 
    REAL(KIND=dp), PARAMETER :: ratio_sparse_alltoall = 0.5_dp
+
+   ! FFTW3 x transforms of the plane distribution read and write their rows padded to a
+   ! multiple of this many rays (64 bytes); the pad rows are zero. See ray_pitch.
+   INTEGER, PARAMETER :: ps_ray_align = 4
 
    ! these saved variables are FFT globals
    INTEGER, SAVE :: fft_type = 0
@@ -664,7 +670,7 @@ CONTAINS
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          POINTER                                         :: c3d, tbuf
       INTEGER :: g_pos, handle, lg, lmax, mcx2, mcz1, mcz2, mg, mmax, mx1, mx2, my1, mz2, n1, n2, &
-         nmax, numtask, nx, ny, nz, output_unit, r_dim(2), r_pos(2), rp, sign, stat
+         nmax, numtask, nx, ny, nz, output_unit, pitch, r_dim(2), r_pos(2), rp, sign, stat
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: p2p
       LOGICAL                                            :: c3d_leased, test, use_r3d_tbuf, &
                                                             use_yz_lin
@@ -979,6 +985,12 @@ CONTAINS
          ! direction x
          !
 
+         ! The x transforms of FFTW3 work on rows padded to ps_ray_align: sbuf(pitch, n(1)).
+#if !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
+         IF (fft_type == 3 .AND. .NOT. test .AND. .NOT. alltoall_sgl) fft_scratch_size%ray_align = ps_ray_align
+#endif
+         pitch = ray_pitch(nyzray(g_pos), fft_scratch_size%ray_align)
+
          CALL get_fft_scratch(fft_scratch, tf_type=200, n=n, fft_sizes=fft_scratch_size)
 
          sbuf => fft_scratch%r1buf
@@ -986,7 +998,8 @@ CONTAINS
 
          ! Zero fills are only needed where a stage reads points no earlier stage wrote.
          ! FWFFT: plan(1) fills nx*ny*nz of sbuf, plan(2) all of tbuf, yz_to_x n(1)*mg of sbuf.
-         ! BWFFT: plan(4) fills n(1)*mg of sbuf, plan(5) nx*ny*nz of sbuf; x_to_yz covers tbuf
+         ! BWFFT: plan(4) fills n(1)*pitch of sbuf (pad rows zeroed after it), plan(5) nx*ny*nz
+         ! of sbuf; x_to_yz covers tbuf
          ! only when the rays span the full yz plane. Debug sums and the single-precision
          ! all-to-all read whole buffers, so they keep the fills.
          IF (test .OR. alltoall_sgl .OR. mg == 0) THEN
@@ -1077,6 +1090,8 @@ CONTAINS
 
             ! FFT along x
             CALL fft_1dm(fft_scratch%fft_plan(4), gin, sbuf, norm, stat)
+            ! the pad rows are sent along with the rays
+            IF (pitch > nyzray(g_pos)) CALL zero_pad_rows(nyzray(g_pos), pitch, n(1), sbuf)
 
             IF (test) THEN
                sum_data = ABS(SUM(sbuf))
@@ -1570,6 +1585,49 @@ CONTAINS
    END SUBROUTINE fft3d_pb
 
 ! **************************************************************************************************
+!> \brief Storage distance of the nray rays of a rank: nray rounded up to a multiple of align,
+!>        but not to a multiple of 4*align (0 stays 0); nray itself for align <= 1.
+!> \param nray ...
+!> \param align ...
+!> \return ...
+!> \note The x transforms step through memory by the pitch. A pitch of a multiple of 16 complex
+!>       numbers (256 bytes) puts these accesses into at most 1/4 of the cache sets: on Zen 5 a
+!>       pitch of 4096, 2048 or 1408 slows the backward transform down 8 to 30 times.
+! **************************************************************************************************
+   ELEMENTAL FUNCTION ray_pitch(nray, align) RESULT(pitch)
+      INTEGER, INTENT(IN)                                :: nray, align
+      INTEGER                                            :: pitch
+
+      IF (align > 1 .AND. nray > 0) THEN
+         pitch = ((nray + align - 1)/align)*align
+         IF (MOD(pitch, 4*align) == 0) pitch = pitch + align
+      ELSE
+         pitch = nray
+      END IF
+
+   END FUNCTION ray_pitch
+
+! **************************************************************************************************
+!> \brief Zeroes the pad rows nr+1..ld of z(ld, ncol).
+!> \param nr ...
+!> \param ld ...
+!> \param ncol ...
+!> \param z ...
+! **************************************************************************************************
+   SUBROUTINE zero_pad_rows(nr, ld, ncol, z)
+      INTEGER, INTENT(IN)                                :: nr, ld, ncol
+      COMPLEX(KIND=dp), DIMENSION(ld, ncol), &
+         INTENT(INOUT)                                   :: z
+
+      INTEGER                                            :: k
+
+      DO k = 1, ncol
+         z(nr + 1:ld, k) = z_zero
+      END DO
+
+   END SUBROUTINE zero_pad_rows
+
+! **************************************************************************************************
 !> \brief True when the optional yz_lin table covers every ray of every rank.
 !> \param yz_lin ...
 !> \param nm maximum number of rays per rank
@@ -1615,7 +1673,7 @@ CONTAINS
    END FUNCTION yz_tile_usable
 
 ! **************************************************************************************************
-!> \brief tb(yz_lin(ir, ip), ix) = rr(ir + nray(ip)*(ix - 1), ip), one yz-plane tile of each
+!> \brief tb(yz_lin(ir, ip), ix) = rr(ir + ld(ip)*(ix - 1), ip), one yz-plane tile of each
 !>        x plane at a time.
 !> \param nx number of x planes
 !> \param np number of ranks
@@ -1623,15 +1681,15 @@ CONTAINS
 !> \param ldr leading dimension of rr
 !> \param ldl leading dimension of yz_lin
 !> \param ntb number of tile bounds (tiles + 1)
-!> \param nray rays per rank
+!> \param ld distance of the x planes of each rank in rr (its rays, maybe padded)
 !> \param yz_lin linear yz offsets of the rays
 !> \param yz_tile first ray of each tile
 !> \param rr received rays
 !> \param tb yz planes
 ! **************************************************************************************************
-   SUBROUTINE rays_to_yz_tiled(nx, np, nyz, ldr, ldl, ntb, nray, yz_lin, yz_tile, rr, tb)
+   SUBROUTINE rays_to_yz_tiled(nx, np, nyz, ldr, ldl, ntb, ld, yz_lin, yz_tile, rr, tb)
       INTEGER, INTENT(IN)                                :: nx, np, nyz, ldr, ldl, ntb
-      INTEGER, DIMENSION(0:np-1), INTENT(IN)             :: nray
+      INTEGER, DIMENSION(0:np-1), INTENT(IN)             :: ld
       INTEGER, DIMENSION(ldl, 0:np-1), INTENT(IN)        :: yz_lin
       INTEGER, DIMENSION(ntb, 0:np-1), INTENT(IN)        :: yz_tile
       COMPLEX(KIND=dp), DIMENSION(ldr, 0:np-1), &
@@ -1643,11 +1701,11 @@ CONTAINS
 
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ip, ir, it, ix, ixx) &
-!$OMP             SHARED(nx, np, ntb, nray, yz_lin, yz_tile, rr, tb)
+!$OMP             SHARED(nx, np, ntb, ld, yz_lin, yz_tile, rr, tb)
       DO ix = 1, nx
          DO it = 1, ntb - 1
             DO ip = 0, np - 1
-               ixx = nray(ip)*(ix - 1)
+               ixx = ld(ip)*(ix - 1)
                DO ir = yz_tile(it, ip), yz_tile(it + 1, ip) - 1
                   tb(yz_lin(ir, ip), ix) = rr(ir + ixx, ip)
                END DO
@@ -1659,7 +1717,7 @@ CONTAINS
    END SUBROUTINE rays_to_yz_tiled
 
 ! **************************************************************************************************
-!> \brief rr(ir + nray(ip)*(ix - 1), ip) = tb(yz_lin(ir, ip), ix), one yz-plane tile of each
+!> \brief rr(ir + ld(ip)*(ix - 1), ip) = tb(yz_lin(ir, ip), ix), one yz-plane tile of each
 !>        x plane at a time.
 !> \param nx number of x planes
 !> \param np number of ranks
@@ -1667,15 +1725,15 @@ CONTAINS
 !> \param ldr leading dimension of rr
 !> \param ldl leading dimension of yz_lin
 !> \param ntb number of tile bounds (tiles + 1)
-!> \param nray rays per rank
+!> \param ld distance of the x planes of each rank in rr (its rays, maybe padded)
 !> \param yz_lin linear yz offsets of the rays
 !> \param yz_tile first ray of each tile
 !> \param tb yz planes
 !> \param rr rays to send
 ! **************************************************************************************************
-   SUBROUTINE yz_to_rays_tiled(nx, np, nyz, ldr, ldl, ntb, nray, yz_lin, yz_tile, tb, rr)
+   SUBROUTINE yz_to_rays_tiled(nx, np, nyz, ldr, ldl, ntb, ld, yz_lin, yz_tile, tb, rr)
       INTEGER, INTENT(IN)                                :: nx, np, nyz, ldr, ldl, ntb
-      INTEGER, DIMENSION(0:np-1), INTENT(IN)             :: nray
+      INTEGER, DIMENSION(0:np-1), INTENT(IN)             :: ld
       INTEGER, DIMENSION(ldl, 0:np-1), INTENT(IN)        :: yz_lin
       INTEGER, DIMENSION(ntb, 0:np-1), INTENT(IN)        :: yz_tile
       COMPLEX(KIND=dp), DIMENSION(nyz, nx), INTENT(IN)   :: tb
@@ -1686,11 +1744,11 @@ CONTAINS
 
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ip, ir, it, ix, ixx) &
-!$OMP             SHARED(nx, np, ntb, nray, yz_lin, yz_tile, rr, tb)
+!$OMP             SHARED(nx, np, ntb, ld, yz_lin, yz_tile, rr, tb)
       DO ix = 1, nx
          DO it = 1, ntb - 1
             DO ip = 0, np - 1
-               ixx = nray(ip)*(ix - 1)
+               ixx = ld(ip)*(ix - 1)
                DO ir = yz_tile(it, ip), yz_tile(it + 1, ip) - 1
                   rr(ir + ixx, ip) = tb(yz_lin(ir, ip), ix)
                END DO
@@ -1744,12 +1802,15 @@ CONTAINS
       COMPLEX(KIND=sp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: ss, tt
       INTEGER                                            :: handle, ip, ir, ix, ixx, iy, iz, mpr, &
-                                                            nm, np, nr, nx
+                                                            nm, nmp, np, nx, pr
       INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: rcount, rdispl, scount, sdispl
+      INTEGER, DIMENSION(0:SIZE(p2p) - 1)                :: pitch
 
       CALL timeset(routineN, handle)
 
       np = SIZE(p2p)
+      ! rays of rank ip are pitch(ip) apart in sb and rr
+      pitch(:) = ray_pitch(nray(0:np - 1), fft_scratch%sizes%ray_align)
       scount => fft_scratch%scount
       rcount => fft_scratch%rcount
       sdispl => fft_scratch%sdispl
@@ -1766,18 +1827,19 @@ CONTAINS
 
       mpr = p2p(my_pos)
       nm = MAXVAL(nray(0:np - 1))
-      nr = nray(my_pos)
+      nmp = MAXVAL(pitch)
+      pr = pitch(my_pos)
       ! np entries: not worth a parallel region
       DO ip = 0, np - 1
          ix = p2p(ip)
          nx = bo(2, 1, ix) - bo(1, 1, ix) + 1
-         scount(ip) = nr*nx
-         sdispl(ip) = nr*(bo(1, 1, ix) - 1)
+         scount(ip) = pr*nx
+         sdispl(ip) = pr*(bo(1, 1, ix) - 1)
       END DO
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
       DO ip = 0, np - 1
-         rcount(ip) = nray(ip)*nx
-         rdispl(ip) = nm*nx*ip
+         rcount(ip) = pitch(ip)*nx
+         rdispl(ip) = nmp*nx*ip
       END DO
       IF (alltoall_sgl) THEN
          CALL group%alltoall(ss, scount, sdispl, tt, rcount, rdispl)
@@ -1789,15 +1851,15 @@ CONTAINS
       ! ix outermost: each x plane of tb is filled in one sweep over all sources.
       IF (.NOT. alltoall_sgl .AND. yz_lin_usable(yz_lin, nm, np) .AND. yz_tile_usable(yz_tile, nray, np)) THEN
          CALL rays_to_yz_tiled(nx, np, SIZE(tb, 1)*SIZE(tb, 2), SIZE(rr, 1), SIZE(yz_lin, 1), SIZE(yz_tile, 1), &
-                               nray, yz_lin, yz_tile, rr, tb)
+                               pitch, yz_lin, yz_tile, rr, tb)
       ELSE IF (yz_lin_usable(yz_lin, nm, np)) THEN
          tb_yz(1:SIZE(tb, 1)*SIZE(tb, 2), 1:SIZE(tb, 3)) => tb
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ixx,ir,ix,ip) &
-!$OMP             SHARED(np,nray,nx,alltoall_sgl,yz_lin,tt,rr,tb_yz)
+!$OMP             SHARED(np,nray,pitch,nx,alltoall_sgl,yz_lin,tt,rr,tb_yz)
          DO ix = 1, nx
             DO ip = 0, np - 1
-               ixx = nray(ip)*(ix - 1)
+               ixx = pitch(ip)*(ix - 1)
                IF (alltoall_sgl) THEN
                   DO ir = 1, nray(ip)
                      tb_yz(yz_lin(ir, ip), ix) = tt(ir + ixx, ip)
@@ -1813,10 +1875,10 @@ CONTAINS
       ELSE
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ixx,ir,iy,iz,ix,ip) &
-!$OMP             SHARED(np,nray,nx,alltoall_sgl,yzp,tt,rr,tb)
+!$OMP             SHARED(np,nray,pitch,nx,alltoall_sgl,yzp,tt,rr,tb)
          DO ix = 1, nx
             DO ip = 0, np - 1
-               ixx = nray(ip)*(ix - 1)
+               ixx = pitch(ip)*(ix - 1)
                IF (alltoall_sgl) THEN
                   DO ir = 1, nray(ip)
                      iy = yzp(1, ir, ip)
@@ -1881,12 +1943,15 @@ CONTAINS
       COMPLEX(KIND=sp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: ss, tt
       INTEGER                                            :: handle, ip, ir, ix, ixx, iy, iz, mpr, &
-                                                            nm, np, nr, nx
+                                                            nm, nmp, np, nx, pr
       INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: rcount, rdispl, scount, sdispl
+      INTEGER, DIMENSION(0:SIZE(p2p) - 1)                :: pitch
 
       CALL timeset(routineN, handle)
 
       np = SIZE(p2p)
+      ! rays of rank ip are pitch(ip) apart in rr and sb
+      pitch(:) = ray_pitch(nray(0:np - 1), fft_scratch%sizes%ray_align)
       mpr = p2p(my_pos)
       scount => fft_scratch%scount
       rcount => fft_scratch%rcount
@@ -1907,15 +1972,15 @@ CONTAINS
       ! ix outermost: each x plane of tb is read in one sweep over all destinations.
       IF (.NOT. alltoall_sgl .AND. yz_lin_usable(yz_lin, nm, np) .AND. yz_tile_usable(yz_tile, nray, np)) THEN
          CALL yz_to_rays_tiled(nx, np, SIZE(tb, 1)*SIZE(tb, 2), SIZE(rr, 1), SIZE(yz_lin, 1), SIZE(yz_tile, 1), &
-                               nray, yz_lin, yz_tile, tb, rr)
+                               pitch, yz_lin, yz_tile, tb, rr)
       ELSE IF (yz_lin_usable(yz_lin, nm, np)) THEN
          tb_yz(1:SIZE(tb, 1)*SIZE(tb, 2), 1:SIZE(tb, 3)) => tb
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ip, ixx, ir, ix) &
-!$OMP             SHARED(np,nray,nx,alltoall_sgl,yz_lin,tb_yz,tt,rr)
+!$OMP             SHARED(np,nray,pitch,nx,alltoall_sgl,yz_lin,tb_yz,tt,rr)
          DO ix = 1, nx
             DO ip = 0, np - 1
-               ixx = nray(ip)*(ix - 1)
+               ixx = pitch(ip)*(ix - 1)
                IF (alltoall_sgl) THEN
                   DO ir = 1, nray(ip)
                      tt(ir + ixx, ip) = CMPLX(tb_yz(yz_lin(ir, ip), ix), KIND=sp)
@@ -1931,10 +1996,10 @@ CONTAINS
       ELSE
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ip, ixx, ir, iy, iz, ix) &
-!$OMP             SHARED(np,nray,nx,alltoall_sgl,yzp,tb,tt,rr)
+!$OMP             SHARED(np,nray,pitch,nx,alltoall_sgl,yzp,tb,tt,rr)
          DO ix = 1, nx
             DO ip = 0, np - 1
-               ixx = nray(ip)*(ix - 1)
+               ixx = pitch(ip)*(ix - 1)
                IF (alltoall_sgl) THEN
                   DO ir = 1, nray(ip)
                      iy = yzp(1, ir, ip)
@@ -1952,18 +2017,27 @@ CONTAINS
          END DO
 !$OMP END PARALLEL DO
       END IF
-      nr = nray(my_pos)
+      ! the pad rows go along with the rays: zero them
+      DO ip = 0, np - 1
+         IF (pitch(ip) > nray(ip)) THEN
+            DO ix = 1, nx
+               rr(nray(ip) + 1 + pitch(ip)*(ix - 1):pitch(ip)*ix, ip) = z_zero
+            END DO
+         END IF
+      END DO
+      nmp = MAXVAL(pitch)
+      pr = pitch(my_pos)
       ! np entries: not worth a parallel region
       DO ip = 0, np - 1
          ix = p2p(ip)
          nx = bo(2, 1, ix) - bo(1, 1, ix) + 1
-         rcount(ip) = nr*nx
-         rdispl(ip) = nr*(bo(1, 1, ix) - 1)
+         rcount(ip) = pr*nx
+         rdispl(ip) = pr*(bo(1, 1, ix) - 1)
       END DO
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
       DO ip = 0, np - 1
-         scount(ip) = nray(ip)*nx
-         sdispl(ip) = nm*nx*ip
+         scount(ip) = pitch(ip)*nx
+         sdispl(ip) = nmp*nx*ip
       END DO
 
       IF (alltoall_sgl) THEN
@@ -3266,9 +3340,9 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'get_fft_scratch'
 
-      INTEGER :: coord(2), DIM(2), handle, i, ix, iz, lg, lmax, m1, m2, &
+      INTEGER :: coord(2), DIM(2), handle, i, ix, iz, lg, lmax, lsb, m1, m2, &
                  mcx2, mcy3, mcz1, mcz2, mg, mmax, mx1, mx2, my1, my3, mz1, mz2, mz3, &
-                 nbx, nbz, nm, nmax, nmray, np, nx, ny, nyzray, nz, pos(2)
+                 nbx, nbz, nm, nmax, nmray, np, nx, ny, nyzray, nz, pitch, pos(2)
       INTEGER, DIMENSION(3)                    :: pcoord
       LOGICAL                                  :: equal
       LOGICAL, DIMENSION(2)                    :: dims
@@ -3452,6 +3526,10 @@ CONTAINS
                np = fft_sizes%numtask
                nmray = fft_sizes%nmray
                nyzray = fft_sizes%nyzray
+               ! the x transforms see r1buf as (pitch, n(1)); rr holds the padded rays of each rank
+               pitch = ray_pitch(nyzray, fft_sizes%ray_align)
+               lsb = INT(MAX(INT(mmax, KIND=int_8)*INT(lmax, KIND=int_8), &
+                             INT(pitch, KIND=int_8)*INT(n(1), KIND=int_8) + mmax - 1)/mmax)
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
                length = INT(2*dp_size*MAX(mmax, 1)*MAX(lmax, 1), KIND=C_SIZE_T)
                ierr = offload_malloc_pinned_mem(cptr_r1buf, length)
@@ -3462,12 +3540,12 @@ CONTAINS
                CPASSERT(ierr == 0)
                CALL c_f_pointer(cptr_tbuf, fft_scratch_new%fft_scratch%tbuf, [MAX(ny, 1), MAX(nz, 1), MAX(nx, 1)])
 #else
-               CALL fft_alloc(fft_scratch_new%fft_scratch%r1buf, [mmax, lmax])
+               CALL fft_alloc(fft_scratch_new%fft_scratch%r1buf, [mmax, lsb])
                CALL fft_alloc(fft_scratch_new%fft_scratch%tbuf, [ny, nz, nx])
 #endif
                fft_scratch_new%fft_scratch%group = fft_sizes%rs_group
                CALL fft_alloc(fft_scratch_new%fft_scratch%r2buf, [lg, mg])
-               nm = nmray*mx2
+               nm = ray_pitch(nmray, fft_sizes%ray_align)*mx2
                IF (alltoall_sgl) THEN
                   ALLOCATE (fft_scratch_new%fft_scratch%ss(mmax, lmax))
                   ALLOCATE (fft_scratch_new%fft_scratch%tt(nm, 0:np - 1))
@@ -3481,9 +3559,11 @@ CONTAINS
                CALL fft_create_plan_1dm(fft_scratch_new%fft_scratch%fft_plan(2), fft_type, FWFFT, .TRUE., ny, nx*nz, &
                                         fft_scratch_new%fft_scratch%r1buf, fft_scratch_new%fft_scratch%tbuf, fft_plan_style)
                CALL fft_create_plan_1dm(fft_scratch_new%fft_scratch%fft_plan(3), fft_type, FWFFT, .TRUE., n(1), nyzray, &
-                                        fft_scratch_new%fft_scratch%r1buf, fft_scratch_new%fft_scratch%r2buf, fft_plan_style)
+                                        fft_scratch_new%fft_scratch%r1buf, fft_scratch_new%fft_scratch%r2buf, fft_plan_style, &
+                                        pitch=pitch)
                CALL fft_create_plan_1dm(fft_scratch_new%fft_scratch%fft_plan(4), fft_type, BWFFT, .TRUE., n(1), nyzray, &
-                                        fft_scratch_new%fft_scratch%r2buf, fft_scratch_new%fft_scratch%r1buf, fft_plan_style)
+                                        fft_scratch_new%fft_scratch%r2buf, fft_scratch_new%fft_scratch%r1buf, fft_plan_style, &
+                                        pitch=pitch)
                ! r2buf only stands in for gin while planning; execution always passes gin itself.
                CALL fft_dealloc(fft_scratch_new%fft_scratch%r2buf)
                NULLIFY (fft_scratch_new%fft_scratch%r2buf)
@@ -3768,6 +3848,7 @@ CONTAINS
 
       equal = equal .AND. fft_size_1%nmray == fft_size_2%nmray
       equal = equal .AND. fft_size_1%nyzray == fft_size_2%nyzray
+      equal = equal .AND. fft_size_1%ray_align == fft_size_2%ray_align
 
       equal = equal .AND. fft_size_1%rs_group == fft_size_2%rs_group
 

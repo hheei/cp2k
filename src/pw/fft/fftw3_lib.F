@@ -1037,10 +1037,10 @@ CONTAINS
       ostride = 1
       odist = plan%n
       IF (plan%fsign == +1 .AND. plan%trans) THEN
-         istride = plan%m
+         istride = plan%pitch
          idist = 1
       ELSEIF (plan%fsign == -1 .AND. plan%trans) THEN
-         ostride = plan%m
+         ostride = plan%pitch
          odist = 1
       END IF
 
@@ -1120,9 +1120,9 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: scale
       INTEGER, INTENT(OUT)                               :: stat
 
-      INTEGER                                            :: in_offset, my_id, num_rows, out_offset, &
-                                                            scal_offset
-      LOGICAL                                            :: rescale
+      INTEGER                                            :: in_offset, in_size, my_id, num_rows, &
+                                                            out_offset, out_size, scal_offset
+      LOGICAL                                            :: rescale, rows_out
       TYPE(C_PTR)                                        :: fftw_plan
 #if defined(__FFTW3)
       COMPLEX(KIND=dp), DIMENSION(:), POINTER            :: zin_slice, zout_slice
@@ -1133,14 +1133,27 @@ CONTAINS
       my_id = 0
       num_rows = plan%m
       rescale = scale /= 1.0_dp
+      ! The output rows of a transposed backward plan are pitch apart, so a padded
+      ! zout(pitch, n) is scaled row block by row block instead of contiguously.
+      rows_out = plan%trans .AND. plan%fsign == -1 .AND. plan%pitch /= plan%m
 
 #if defined(__FFTW3)
       IF (plan%m <= 1) THEN
          stat = 1
-         CALL C_F_POINTER(C_LOC(zin(1)), zin_slice, [plan%n*plan%m])
-         CALL C_F_POINTER(C_LOC(zout(1)), zout_slice, [plan%n*plan%m])
+         in_size = plan%n*plan%m
+         out_size = plan%n*plan%m
+         IF (plan%trans .AND. plan%fsign == +1) in_size = plan%n*plan%pitch
+         IF (plan%trans .AND. plan%fsign == -1) out_size = plan%n*plan%pitch
+         CALL C_F_POINTER(C_LOC(zin(1)), zin_slice, [in_size])
+         CALL C_F_POINTER(C_LOC(zout(1)), zout_slice, [out_size])
          CALL dfftw_execute_dft(plan%fftw_plan, zin_slice, zout_slice)
-         IF (rescale) CALL zdscal(plan%n*plan%m, scale, zout, 1)
+         IF (rescale) THEN
+            IF (rows_out) THEN
+               CALL fftw3_scale_rows(plan%n, plan%m, plan%pitch, scale, zout(1))
+            ELSE
+               CALL zdscal(plan%n*plan%m, scale, zout, 1)
+            END IF
+         END IF
          RETURN
       END IF
       ! A plan made for one thread covers all rows: the work of thread 0 of the
@@ -1148,15 +1161,24 @@ CONTAINS
 !$    IF (plan%num_threads_needed <= 1 .AND. .NOT. plan%need_alt_plan) THEN
 !$       stat = 1
 !$       CALL dfftw_execute_dft(plan%fftw_plan, zin(1:1), zout(1:1))
-!$       IF (rescale) CALL zdscal(plan%n*plan%num_rows, scale, zout(1:1), 1)
+!$       IF (rescale) THEN
+!$          IF (rows_out) THEN
+!$             CALL fftw3_scale_rows(plan%n, plan%num_rows, plan%pitch, scale, zout(1))
+!$          ELSE
+!$             CALL zdscal(plan%n*plan%num_rows, scale, zout(1:1), 1)
+!$          END IF
+!$       END IF
 !$       RETURN
 !$    END IF
+#else
+      MARK_USED(in_size)
+      MARK_USED(out_size)
 #endif
 
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(my_id,num_rows,in_offset,out_offset,scal_offset,fftw_plan), &
 !$OMP          SHARED(zin,zout), &
-!$OMP          SHARED(plan,scale,rescale,stat)
+!$OMP          SHARED(plan,scale,rescale,rows_out,stat)
 !$    my_id = omp_get_thread_num()
 
 !$    if (my_id < plan%num_threads_needed) then
@@ -1191,7 +1213,14 @@ CONTAINS
 ! all threads need to meet at this barrier
 !$OMP BARRIER
 !$    if (my_id < plan%num_threads_needed) then
-         IF (rescale) CALL zdscal(plan%n*num_rows, scale, zout(scal_offset:scal_offset), 1)
+         IF (rescale) THEN
+            IF (rows_out) THEN
+               ! the rows of this thread: out_offset is the first one
+               CALL fftw3_scale_rows(plan%n, num_rows, plan%pitch, scale, zout(out_offset))
+            ELSE
+               CALL zdscal(plan%n*num_rows, scale, zout(scal_offset:scal_offset), 1)
+            END IF
+         END IF
 !$    end if
 
 #else
@@ -1209,5 +1238,28 @@ CONTAINS
 !$OMP END PARALLEL
 
       END SUBROUTINE fftw31dm
+
+! **************************************************************************************************
+!> \brief Scales the first rows of z(pitch, n), column by column with the same zdscal as the
+!>        contiguous case.
+!> \param n number of columns
+!> \param rows number of rows to scale
+!> \param pitch leading dimension of z
+!> \param scale ...
+!> \param z ...
+! **************************************************************************************************
+      SUBROUTINE fftw3_scale_rows(n, rows, pitch, scale, z)
+         INTEGER, INTENT(IN)                                :: n, rows, pitch
+         REAL(KIND=dp), INTENT(IN)                          :: scale
+         COMPLEX(KIND=dp), DIMENSION(pitch, n), &
+            INTENT(INOUT)                                   :: z
+
+         INTEGER                                            :: k
+
+         DO k = 1, n
+            CALL zdscal(rows, scale, z(1, k), 1)
+         END DO
+
+      END SUBROUTINE fftw3_scale_rows
 
    END MODULE fftw3_lib
