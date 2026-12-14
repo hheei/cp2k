@@ -1987,6 +1987,7 @@ static void vdw_get_q0_vdw_exact_point(const double rho, const double gxi,
                                        double *dg_out) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
+#pragma clang fp exceptions(strict)
 #endif
   if (rho < epsr) {
     *q0_out = q_cut;
