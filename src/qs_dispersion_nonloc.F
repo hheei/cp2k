@@ -107,6 +107,25 @@ MODULE qs_dispersion_nonloc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: kernel, t_re, t_im
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: u_re, u_im
       END SUBROUTINE cp2k_vdw_matvec_b1
+      SUBROUTINE cp2k_vdw_spline_theta_plane(n_plane, nqs, ch0, q_mesh, d2y_ch, q0, rho, &
+                                             spline_bin, r_pl) &
+         BIND(C, name="cp2k_vdw_spline_theta_plane")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: n_plane, nqs, ch0
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, d2y_ch, q0, rho
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: spline_bin
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: r_pl
+      END SUBROUTINE cp2k_vdw_spline_theta_plane
+      SUBROUTINE cp2k_vdw_accum_pot_plane(n_plane, nqs, ch0, q_mesh, d2y_ch, q0, dq0_drho, &
+                                          dq0_dgradrho, spline_bin, u_pl, potential, hpot) &
+         BIND(C, name="cp2k_vdw_accum_pot_plane")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: n_plane, nqs, ch0
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, d2y_ch, q0, dq0_drho, &
+                                                               dq0_dgradrho, u_pl
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: spline_bin
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: potential, hpot
+      END SUBROUTINE cp2k_vdw_accum_pot_plane
    END INTERFACE
 
 ! **************************************************************************************************
@@ -1319,8 +1338,10 @@ CONTAINS
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: q_mesh
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: q0_t, rho_t
-      INTEGER(int_4), DIMENSION(:, :, :), INTENT(IN)     :: spline_bin_t
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(IN)                                      :: q0_t, rho_t
+      INTEGER(int_4), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(IN)                                      :: spline_bin_t
       INTEGER, INTENT(IN)                                :: channel
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
          INTENT(INOUT)                                   :: pbuf
@@ -1335,14 +1356,12 @@ CONTAINS
          DIMENSION(:), POINTER                           :: c_flat
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), POINTER                        :: c_pl
-      INTEGER                                            :: base, handle, hi, ip, ix, iy, iz, lo, &
-                                                            nqs, nr, num_pe, nx_loc, ny, nz, nz_h, &
-                                                            ro, stat, tid
+      INTEGER                                            :: base, handle, ip, ix, lo, n_plane, nqs, &
+                                                            nr, num_pe, nx_loc, ny, nz, nz_h, ro, &
+                                                            stat, tid
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl
-      REAL(KIND=dp)                                      :: a, b, c, const, d, dx, q0_val, val, &
-                                                            x_end, y_hi, y_lo
-      REAL(KIND=dp), DIMENSION(SIZE(q_mesh)-1)           :: dx2_6, dx_lo
+      REAL(KIND=C_DOUBLE), DIMENSION(SIZE(q_mesh))       :: d2y_ch, q_mesh_loc
 
       CALL timeset(routineN, handle)
 
@@ -1352,18 +1371,18 @@ CONTAINS
       nz_h = plan%nz_h
       num_pe = plan%num_pe
       nqs = SIZE(q_mesh)
-      x_end = q_mesh(nqs)
-      DO lo = 1, nqs - 1
-         dx_lo(lo) = q_mesh(lo + 1) - q_mesh(lo)
-         dx2_6(lo) = dx_lo(lo)*dx_lo(lo)/6.0_dp
+      CPASSERT(INT(nz, int_8)*INT(ny, int_8) <= INT(HUGE(0_C_INT), int_8))
+      n_plane = nz*ny
+      DO lo = 1, nqs
+         q_mesh_loc(lo) = q_mesh(lo)
+         d2y_ch(lo) = d2y_dx2(channel, lo)
       END DO
 
       IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, q_mesh, d2y_dx2, q0_t, rho_t, spline_bin_t, channel, pbuf, rr_h, &
-!$OMP                 nx_loc, ny, nz, nz_h, num_pe, nqs, x_end, dx_lo, dx2_6) &
-!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, lo, hi, q0_val, dx, const, &
-!$OMP                  A, b, c, d, y_lo, y_hi, val, ip, nr, base, ro)
+!$OMP          SHARED(plan, q_mesh_loc, d2y_ch, q0_t, rho_t, spline_bin_t, channel, pbuf, rr_h, &
+!$OMP                 nx_loc, ny, nz_h, n_plane, num_pe, nqs) &
+!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, ip, nr, base, ro)
          tid = 0
 !$       tid = omp_get_thread_num()
          r_pl => pbuf(tid)%r_pl
@@ -1371,28 +1390,10 @@ CONTAINS
          c_flat(1:nz_h*ny) => c_pl
 !$OMP DO SCHEDULE(STATIC)
          DO ix = 1, nx_loc
-            DO iy = 1, ny
-               DO iz = 1, nz
-                  lo = spline_bin_t(iz, iy, ix)
-                  q0_val = q0_t(iz, iy, ix)
-                  IF (q0_val == x_end .AND. lo == nqs - 1) THEN
-                     val = MERGE(1.0_dp, 0.0_dp, channel == nqs)
-                     r_pl(iz, iy) = val*rho_t(iz, iy, ix)
-                     CYCLE
-                  END IF
-                  hi = lo + 1
-                  dx = dx_lo(lo)
-                  const = dx2_6(lo)
-                  a = (q_mesh(hi) - q0_val)/dx
-                  b = (q0_val - q_mesh(lo))/dx
-                  c = (a**3 - a)*const
-                  d = (b**3 - b)*const
-                  y_lo = MERGE(1.0_dp, 0.0_dp, channel == lo)
-                  y_hi = MERGE(1.0_dp, 0.0_dp, channel == hi)
-                  val = a*y_lo + b*y_hi + (c*d2y_dx2(channel, lo) + d*d2y_dx2(channel, hi))
-                  r_pl(iz, iy) = val*rho_t(iz, iy, ix)
-               END DO
-            END DO
+            CALL cp2k_vdw_spline_theta_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
+                                             INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch, &
+                                             q0_t(:, :, ix), rho_t(:, :, ix), &
+                                             spline_bin_t(:, :, ix), r_pl)
             CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl, c_pl)
             DO ip = 0, num_pe - 1
                nr = plan%nray_h(ip)
@@ -1442,8 +1443,10 @@ CONTAINS
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: q_mesh
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: q0_t, dq0_drho_t, dq0_dgradrho_t
-      INTEGER(int_4), DIMENSION(:, :, :), INTENT(IN)     :: spline_bin_t
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(IN)                                      :: q0_t, dq0_drho_t, dq0_dgradrho_t
+      INTEGER(int_4), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(IN)                                      :: spline_bin_t
       INTEGER, INTENT(IN)                                :: channel
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), INTENT(INOUT)                  :: g_2d
@@ -1451,7 +1454,8 @@ CONTAINS
          DIMENSION(:), INTENT(INOUT)                     :: sbuf_h, rr_h
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
          INTENT(INOUT)                                   :: pbuf
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT)   :: potential_t, hpot_t
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(INOUT)                                   :: potential_t, hpot_t
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_bw_1ch'
 
@@ -1459,15 +1463,12 @@ CONTAINS
          DIMENSION(:), POINTER                           :: c_flat
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), POINTER                        :: c_pl
-      INTEGER                                            :: base, handle, hi, ip, ix, iy, iz, lo, &
-                                                            nqs, nr, nray_loc, num_pe, nx, nx_loc, &
-                                                            ny, nz, nz_h, pitch_loc, ro, stat, tid
+      INTEGER                                            :: base, handle, ip, ix, lo, n_plane, nqs, &
+                                                            nr, nray_loc, num_pe, nx, nx_loc, ny, &
+                                                            nz, nz_h, pitch_loc, ro, stat, tid
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl
-      REAL(KIND=dp)                                      :: a, b, c, d, dP_dq0, dq, dq_6, e, f, P, &
-                                                            prefactor, q0_val, u_val, x_end, y_hi, &
-                                                            y_lo
-      REAL(KIND=dp), DIMENSION(SIZE(q_mesh)-1)           :: dq_6_lo, dq_lo
+      REAL(KIND=C_DOUBLE), DIMENSION(SIZE(q_mesh))       :: d2y_ch, q_mesh_loc
 
       CALL timeset(routineN, handle)
 
@@ -1480,10 +1481,11 @@ CONTAINS
       nray_loc = plan%nray_loc
       pitch_loc = plan%pitch_loc
       nqs = SIZE(q_mesh)
-      x_end = q_mesh(nqs)
-      DO lo = 1, nqs - 1
-         dq_lo(lo) = q_mesh(lo + 1) - q_mesh(lo)
-         dq_6_lo(lo) = dq_lo(lo)/6.0_dp
+      CPASSERT(INT(nz, int_8)*INT(ny, int_8) <= INT(HUGE(0_C_INT), int_8))
+      n_plane = nz*ny
+      DO lo = 1, nqs
+         q_mesh_loc(lo) = q_mesh(lo)
+         d2y_ch(lo) = d2y_dx2(channel, lo)
       END DO
 
       IF (nray_loc > 0) THEN
@@ -1502,11 +1504,10 @@ CONTAINS
 
       IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, q_mesh, d2y_dx2, q0_t, dq0_drho_t, dq0_dgradrho_t, spline_bin_t, &
-!$OMP                 channel, rr_h, pbuf, potential_t, hpot_t, nx_loc, ny, nz, nz_h, num_pe, &
-!$OMP                 nqs, x_end, dq_lo, dq_6_lo) &
-!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro, lo, hi, &
-!$OMP                  q0_val, u_val, dq, dq_6, A, b, c, d, e, f, y_lo, y_hi, dP_dq0, P, prefactor)
+!$OMP          SHARED(plan, q_mesh_loc, d2y_ch, q0_t, dq0_drho_t, dq0_dgradrho_t, spline_bin_t, &
+!$OMP                 channel, rr_h, pbuf, potential_t, hpot_t, nx_loc, ny, nz_h, n_plane, &
+!$OMP                 num_pe, nqs) &
+!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, ip, nr, base, ro)
          tid = 0
 !$       tid = omp_get_thread_num()
          r_pl => pbuf(tid)%r_pl
@@ -1522,37 +1523,11 @@ CONTAINS
                c_flat(ro + 1:ro + nr) = rr_h(base + 1:base + nr)
             END DO
             CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl)
-            DO iy = 1, ny
-               DO iz = 1, nz
-                  u_val = r_pl(iz, iy)
-                  lo = spline_bin_t(iz, iy, ix)
-                  q0_val = q0_t(iz, iy, ix)
-                  IF (q0_val == x_end .AND. lo == nqs - 1) THEN
-                     IF (dq0_drho_t(iz, iy, ix) == 0.0_dp .AND. dq0_dgradrho_t(iz, iy, ix) == 0.0_dp) THEN
-                        IF (channel == nqs) potential_t(iz, iy, ix) = potential_t(iz, iy, ix) + u_val
-                        CYCLE
-                     END IF
-                  END IF
-                  hi = lo + 1
-                  dq = dq_lo(lo)
-                  dq_6 = dq_6_lo(lo)
-                  a = (q_mesh(hi) - q0_val)/dq
-                  b = (q0_val - q_mesh(lo))/dq
-                  c = (a**3 - a)*dq*dq_6
-                  d = (b**3 - b)*dq*dq_6
-                  e = (3.0_dp*a**2 - 1.0_dp)*dq_6
-                  f = (3.0_dp*b**2 - 1.0_dp)*dq_6
-                  y_lo = MERGE(1.0_dp, 0.0_dp, channel == lo)
-                  y_hi = MERGE(1.0_dp, 0.0_dp, channel == hi)
-                  dP_dq0 = (y_hi - y_lo)/dq - e*d2y_dx2(channel, lo) + f*d2y_dx2(channel, hi)
-                  P = a*y_lo + b*y_hi + c*d2y_dx2(channel, lo) + d*d2y_dx2(channel, hi)
-                  potential_t(iz, iy, ix) = potential_t(iz, iy, ix) + u_val*(P + dP_dq0*dq0_drho_t(iz, iy, ix))
-                  prefactor = u_val*dP_dq0*dq0_dgradrho_t(iz, iy, ix)
-                  IF (q0_val /= x_end) THEN
-                     hpot_t(iz, iy, ix) = hpot_t(iz, iy, ix) + prefactor
-                  END IF
-               END DO
-            END DO
+            CALL cp2k_vdw_accum_pot_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
+                                          INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch, &
+                                          q0_t(:, :, ix), dq0_drho_t(:, :, ix), &
+                                          dq0_dgradrho_t(:, :, ix), spline_bin_t(:, :, ix), &
+                                          r_pl, potential_t(:, :, ix), hpot_t(:, :, ix))
          END DO
 !$OMP END DO
 !$OMP END PARALLEL
