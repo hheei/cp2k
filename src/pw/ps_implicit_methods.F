@@ -27,6 +27,7 @@ MODULE ps_implicit_methods
    USE dielectric_types,                ONLY: dielectric_type
    USE dirichlet_bc_methods,            ONLY: dirichlet_boundary_region_setup
    USE dirichlet_bc_types,              ONLY: dbc_tile_release
+   USE fft_tools,                       ONLY: fft_get_config
    USE kahan_sum,                       ONLY: accurate_sum
    USE kinds,                           ONLY: dp,&
                                               int_8
@@ -77,14 +78,18 @@ MODULE ps_implicit_methods
 CONTAINS
 
 ! **************************************************************************************************
-!> \brief Only an absent DIELECTRIC section selects the mixed-periodic vacuum solver.
+!> \brief Only an absent DIELECTRIC section (and non-ALLTOALL_SGL FFT) selects the
+!>        direct mixed-periodic vacuum solver.
 !> \param params Poisson solver parameters
 ! **************************************************************************************************
-   PURE LOGICAL FUNCTION mixed_periodic_vacuum(params)
+   LOGICAL FUNCTION mixed_periodic_vacuum(params)
       TYPE(pw_poisson_parameter_type), INTENT(IN)        :: params
 
-      mixed_periodic_vacuum = params%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC .AND. &
-                              .NOT. params%has_dielectric
+      LOGICAL                                            :: a2a_sgl
+
+      CALL fft_get_config(a2a_sgl=a2a_sgl)
+      mixed_periodic_vacuum = (params%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .AND. &
+                              (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl)
    END FUNCTION mixed_periodic_vacuum
 
 ! **************************************************************************************************
@@ -811,11 +816,12 @@ CONTAINS
       INTEGER                                            :: data_size, handle, j, n_contacts, &
                                                             n_tiles_tot, ng, nt, nt_tot, outp_unit
       INTEGER(KIND=int_8)                                :: ngpts
-      LOGICAL                                            :: use_density_g
-      REAL(dp)                                           :: ehartree, ehartree_rho, &
+      LOGICAL                                            :: need_Bxv, use_density_g
+      REAL(dp)                                           :: cstr_error, ehartree, ehartree_rho, &
                                                             ehartree_rho_cstr, eta, g_avg
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_new, lambda_newNeta, v_D, w
       REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_new1D
+      TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(greens_fn_type), POINTER                      :: green
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
       TYPE(pw_c1d_gs_type)                               :: v_gs
@@ -903,18 +909,25 @@ CONTAINS
       ps_implicit_env%latest_lambda(:) = lambda_new(:)
       ps_implicit_env%cstr_charge_valid = .FALSE.
 
-! B * v_new is used for vacuum constraint energy (dvol/(8*pi) * lambda^t (B v_new)) and verbose output
-      IF (PRESENT(electric_enthalpy) .OR. poisson_env%parameters%dbc_params%verbose_output) THEN
+! B * v_new is used for vacuum constraint energy (dvol/(8*pi) * lambda^t (B v_new)),
+! constraint residual ||B*v_new - v_D||_inf when reporting, and verbose output
+      logger => cp_get_default_logger()
+      need_Bxv = PRESENT(electric_enthalpy) .OR. &
+                 poisson_env%parameters%dbc_params%verbose_output .OR. &
+                 (logger%iter_info%print_level > 1)
+      cstr_error = 0.0_dp
+      IF (need_Bxv) THEN
          IF (data_size /= 0) THEN
             CALL apply_B_sparse(ps_implicit_env, v_new1D, Bxv)
          ELSE
             Bxv = 0.0_dp
          END IF
          CALL pw_grid%para%group%sum(Bxv)
+         IF (n_tiles_tot > 0) cstr_error = MAXVAL(ABS(Bxv - v_D))
       END IF
 
-! output, reported as one converged iteration
-      CALL ps_implicit_output(1, 0.0_dp, 0.0_dp, outp_unit)
+! direct-solve diagnostic output with actual constraint residual (no fabricated pres/nabs errors)
+      CALL ps_implicit_output_direct(cstr_error, outp_unit)
       IF (PRESENT(electric_enthalpy)) THEN
          ehartree_rho = 0.5_dp*accurate_sum(density%array*v_new%array)*pw_grid%dvol
          CALL pw_grid%para%group%sum(ehartree_rho)
@@ -2379,6 +2392,44 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE ps_implicit_output
+
+! **************************************************************************************************
+!> \brief  reports the direct vacuum Schur solve constraint residual ||B*v - v_D||_inf
+!> \param cstr_error maximum constraint residual over all Dirichlet tiles
+!> \param outp_unit output unit
+! **************************************************************************************************
+   SUBROUTINE ps_implicit_output_direct(cstr_error, outp_unit)
+
+      REAL(dp), INTENT(IN)                               :: cstr_error
+      INTEGER, INTENT(OUT)                               :: outp_unit
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_output_direct'
+      INTEGER, PARAMETER                                 :: low_print_level = 1
+
+      INTEGER                                            :: handle
+      TYPE(cp_logger_type), POINTER                      :: logger
+
+      CALL timeset(routineN, handle)
+
+      logger => cp_get_default_logger()
+      IF (logger%para_env%is_source()) THEN
+         outp_unit = cp_logger_get_default_unit_nr(logger, local=.TRUE.)
+      ELSE
+         outp_unit = -1
+      END IF
+
+      IF (logger%iter_info%print_level > low_print_level) THEN
+         IF (outp_unit > 0) THEN
+            WRITE (outp_unit, '(T3,A)') &
+               "POISSON| direct              cstr error        E_hartree    delta E"
+            WRITE (outp_unit, '(T3,A,10X,E13.4)', ADVANCE='NO') &
+               "POISSON| direct", cstr_error
+         END IF
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE ps_implicit_output_direct
 
 ! **************************************************************************************************
 !> \brief  reports the Hartree energy in every iteration

@@ -51,6 +51,7 @@ MODULE qs_ks_methods
    USE cp_output_handling,              ONLY: cp_p_file,&
                                               cp_print_key_should_output
    USE dft_plus_u,                      ONLY: plus_u
+   USE fft_tools,                       ONLY: fft_get_config
    USE gce_methods,                     ONLY: planar_averaged_v_hartree_3d,&
                                               planar_counter_charge
    USE hartree_local_methods,           ONLY: Vh_1c_gg_integrals
@@ -205,8 +206,8 @@ CONTAINS
                                                             iatom, ikind, img, ispin, natom, &
                                                             nimages, nspins, output_unit
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of
-      LOGICAL :: ace_active, do_adiabatic_rescaling, do_ddapc, do_hfx, do_kpoints, do_ppl, dokp, &
-         gapw, gapw_xc, just_energy_xc, lrigpw, my_print, native_grid_diagnostics, &
+      LOGICAL :: a2a_sgl, ace_active, do_adiabatic_rescaling, do_ddapc, do_hfx, do_kpoints, &
+         do_ppl, dokp, gapw, gapw_xc, just_energy_xc, lrigpw, my_print, native_grid_diagnostics, &
          native_grid_use_cuda, native_skala_restore_exc, rigpw, use_gauxc_matrix, &
          use_rspace_vhartree, use_virial
       LOGICAL, SAVE :: native_grid_cpu_kpoints_warned = .FALSE.
@@ -383,7 +384,9 @@ CONTAINS
       END IF
 
       ! Calculate the Hartree potential
-      use_rspace_vhartree = (poisson_env%parameters%solver == pw_poisson_implicit) .AND. &
+      CALL fft_get_config(a2a_sgl=a2a_sgl)
+      use_rspace_vhartree = (.NOT. a2a_sgl) .AND. &
+                            (poisson_env%parameters%solver == pw_poisson_implicit) .AND. &
                             (poisson_env%parameters%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .AND. &
                             (.NOT. poisson_env%parameters%has_dielectric) .AND. &
                             (.NOT. dft_control%do_sccs) .AND. &

@@ -59,6 +59,7 @@ MODULE qs_dispersion_nonloc
                                               pw_grid_type
    USE pw_methods,                      ONLY: pw_axpy,&
                                               pw_copy_derive,&
+                                              pw_derive,&
                                               pw_derive_axpy,&
                                               pw_transfer,&
                                               pw_zero
@@ -262,6 +263,7 @@ CONTAINS
       LOGICAL, INTENT(IN), OPTIONAL                      :: rho_r_valid
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'calculate_dispersion_nonloc'
+      INTEGER, DIMENSION(3, 3), PARAMETER :: nd = RESHAPE([1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
 
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:), POINTER                           :: rr_h, sbuf_h
@@ -347,8 +349,10 @@ CONTAINS
       fft_type_cur = 0
       alltoall_sgl_cur = .FALSE.
       plan_style_cur = 1
-#if defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
       CALL fft_get_config(ftype=fft_type_cur, a2a_sgl=alltoall_sgl_cur, pstyle=plan_style_cur)
+      ! ALLTOALL_SGL uses single-precision FFT alltoall; disable linear-combination FFT shortcuts
+      IF (alltoall_sgl_cur) have_drho = .FALSE.
+#if defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
       use_r2c = (fft_type_cur == 3) .AND. (.NOT. alltoall_sgl_cur) .AND. &
                 grid%orthorhombic .AND. (grid%grid_span == FULLSPACE) .AND. (.NOT. grid%spherical) .AND. &
                 (grid%para%mode == PW_MODE_DISTRIBUTED) .AND. (.NOT. grid%para%blocked) .AND. &
@@ -579,30 +583,61 @@ CONTAINS
       END IF
       ! the point index s of rho, drho, thetas, potential and hpot is the storage order of tmp_r
       tmp_r1d(1:np) => tmp_r%array
-      CALL pw_pool%create_pw(rho_tot_g)
-      CALL pw_transfer(rho_g(1), rho_tot_g)
-      DO ispin = 2, nspin
-         CALL pw_transfer(rho_g(ispin), tmp_g)
-         CALL pw_axpy(tmp_g, rho_tot_g)
-      END DO
-      CALL pw_transfer(rho_tot_g, tmp_r)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, rho, tmp_r1d)
-      DO s = 1, np
-         rho(s) = tmp_r1d(s)
-      END DO
+      IF (alltoall_sgl_cur) THEN
+         ! ALLTOALL_SGL fallback: exact per-spin density and gradient FFTs
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, rho, drho)
+         DO s = 1, np
+            rho(s) = 0.0_dp
+            drho(s, 1) = 0.0_dp
+            drho(s, 2) = 0.0_dp
+            drho(s, 3) = 0.0_dp
+         END DO
 !$OMP END PARALLEL DO
-      IF (.NOT. have_drho) THEN
-         DO idir = 1, 3
-            CALL pw_copy_derive(rho_tot_g, tmp_g, idir)
+         DO ispin = 1, nspin
+            CALL pw_transfer(rho_g(ispin), tmp_g)
             CALL pw_transfer(tmp_g, tmp_r)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, drho, tmp_r1d, idir)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, rho, tmp_r1d)
             DO s = 1, np
-               drho(s, idir) = tmp_r1d(s)
+               rho(s) = rho(s) + tmp_r1d(s)
             END DO
 !$OMP END PARALLEL DO
+            DO idir = 1, 3
+               CALL pw_transfer(rho_g(ispin), tmp_g)
+               CALL pw_derive(tmp_g, nd(:, idir))
+               CALL pw_transfer(tmp_g, tmp_r)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, drho, tmp_r1d, idir)
+               DO s = 1, np
+                  drho(s, idir) = drho(s, idir) + tmp_r1d(s)
+               END DO
+!$OMP END PARALLEL DO
+            END DO
          END DO
+      ELSE
+         CALL pw_pool%create_pw(rho_tot_g)
+         CALL pw_transfer(rho_g(1), rho_tot_g)
+         DO ispin = 2, nspin
+            CALL pw_transfer(rho_g(ispin), tmp_g)
+            CALL pw_axpy(tmp_g, rho_tot_g)
+         END DO
+         CALL pw_transfer(rho_tot_g, tmp_r)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, rho, tmp_r1d)
+         DO s = 1, np
+            rho(s) = tmp_r1d(s)
+         END DO
+!$OMP END PARALLEL DO
+         IF (.NOT. have_drho) THEN
+            DO idir = 1, 3
+               CALL pw_copy_derive(rho_tot_g, tmp_g, idir)
+               CALL pw_transfer(tmp_g, tmp_r)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, drho, tmp_r1d, idir)
+               DO s = 1, np
+                  drho(s, idir) = tmp_r1d(s)
+               END DO
+!$OMP END PARALLEL DO
+            END DO
+         END IF
+         CALL pw_pool%give_back_pw(rho_tot_g)
       END IF
-      CALL pw_pool%give_back_pw(rho_tot_g)
       !! ---------------------------------------------------------------------------------
       !! Find the value of q0 for all assigned grid points.  q is defined in equations
       !! 11 and 12 of DION and q0 is the saturated version of q defined in equation
@@ -784,44 +819,29 @@ CONTAINS
             potential(:) = (0.5_dp*potential(:) + beta)*dispersion_env%scale_rvv10
             hpot(:) = 0.5_dp*dispersion_env%scale_rvv10*hpot(:)
          END SELECT
-         ! -div(hpot*grad rho), summed over the directions in reciprocal space
-         CALL pw_pool%create_pw(div_g)
-         CALL pw_zero(div_g)
-         DO idir = 1, 3
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, hpot, drho, idir)
+         IF (alltoall_sgl_cur) THEN
+            ! ALLTOALL_SGL fallback: per-direction divergence FFTs and full end round-trip
+            CALL pw_pool%create_pw(vxc_r)
+            vxc_r1d(1:np) => vxc_r%array
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, vxc_r1d, potential)
             DO s = 1, np
-               tmp_r1d(s) = hpot(s)*drho(s, idir)
+               vxc_r1d(s) = potential(s)
             END DO
 !$OMP END PARALLEL DO
-            CALL pw_transfer(tmp_r, tmp_g)
-            CALL pw_derive_axpy(tmp_g, div_g, idir, -1.0_dp)
-         END DO
-         ! Back to real space before adding the potential: the real part keeps only the
-         ! Hermitian part of the derivatives (Nyquist planes of even grids), as before.
-         CALL pw_transfer(div_g, tmp_r)
-         CALL pw_pool%give_back_pw(div_g)
-         same_xc_grid = ASSOCIATED(pw_pool%pw_grid, xc_pw_pool%pw_grid)
-         IF (same_xc_grid) same_xc_grid = .NOT. pw_pool%pw_grid%spherical
-         IF (same_xc_grid) THEN
-            ! a real-space round trip through a full non-spherical grid is the identity
-            DO ispin = 1, nspin
-               CPASSERT(ALL(LBOUND(vxc_rho(ispin)%array) == lo))
-               CPASSERT(ALL(UBOUND(vxc_rho(ispin)%array) == hi))
-               vxc_r1d(1:np) => vxc_rho(ispin)%array
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, potential, vxc_r1d)
+            NULLIFY (vxc_r1d)
+            DO idir = 1, 3
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, hpot, drho, idir)
                DO s = 1, np
-                  vxc_r1d(s) = vxc_r1d(s) + (potential(s) + tmp_r1d(s))
+                  tmp_r1d(s) = hpot(s)*drho(s, idir)
                END DO
 !$OMP END PARALLEL DO
-               NULLIFY (vxc_r1d)
+               CALL pw_transfer(tmp_r, tmp_g)
+               CALL pw_derive(tmp_g, nd(:, idir))
+               CALL pw_transfer(tmp_g, tmp_r)
+               CALL pw_axpy(tmp_r, vxc_r, -1._dp)
             END DO
-         ELSE
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, potential)
-            DO s = 1, np
-               tmp_r1d(s) = potential(s) + tmp_r1d(s)
-            END DO
-!$OMP END PARALLEL DO
-            CALL pw_transfer(tmp_r, tmp_g)
+            CALL pw_transfer(vxc_r, tmp_g)
+            CALL pw_pool%give_back_pw(vxc_r)
             CALL xc_pw_pool%create_pw(vxc_r)
             CALL xc_pw_pool%create_pw(vxc_g)
             CALL pw_transfer(tmp_g, vxc_g)
@@ -831,6 +851,55 @@ CONTAINS
             END DO
             CALL xc_pw_pool%give_back_pw(vxc_r)
             CALL xc_pw_pool%give_back_pw(vxc_g)
+         ELSE
+            ! -div(hpot*grad rho), summed over the directions in reciprocal space
+            CALL pw_pool%create_pw(div_g)
+            CALL pw_zero(div_g)
+            DO idir = 1, 3
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, hpot, drho, idir)
+               DO s = 1, np
+                  tmp_r1d(s) = hpot(s)*drho(s, idir)
+               END DO
+!$OMP END PARALLEL DO
+               CALL pw_transfer(tmp_r, tmp_g)
+               CALL pw_derive_axpy(tmp_g, div_g, idir, -1.0_dp)
+            END DO
+            ! Back to real space before adding the potential: the real part keeps only the
+            ! Hermitian part of the derivatives (Nyquist planes of even grids), as before.
+            CALL pw_transfer(div_g, tmp_r)
+            CALL pw_pool%give_back_pw(div_g)
+            same_xc_grid = ASSOCIATED(pw_pool%pw_grid, xc_pw_pool%pw_grid)
+            IF (same_xc_grid) same_xc_grid = .NOT. pw_pool%pw_grid%spherical
+            IF (same_xc_grid) THEN
+               ! a real-space round trip through a full non-spherical grid is the identity
+               DO ispin = 1, nspin
+                  CPASSERT(ALL(LBOUND(vxc_rho(ispin)%array) == lo))
+                  CPASSERT(ALL(UBOUND(vxc_rho(ispin)%array) == hi))
+                  vxc_r1d(1:np) => vxc_rho(ispin)%array
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, potential, vxc_r1d)
+                  DO s = 1, np
+                     vxc_r1d(s) = vxc_r1d(s) + (potential(s) + tmp_r1d(s))
+                  END DO
+!$OMP END PARALLEL DO
+                  NULLIFY (vxc_r1d)
+               END DO
+            ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, potential)
+               DO s = 1, np
+                  tmp_r1d(s) = potential(s) + tmp_r1d(s)
+               END DO
+!$OMP END PARALLEL DO
+               CALL pw_transfer(tmp_r, tmp_g)
+               CALL xc_pw_pool%create_pw(vxc_r)
+               CALL xc_pw_pool%create_pw(vxc_g)
+               CALL pw_transfer(tmp_g, vxc_g)
+               CALL pw_transfer(vxc_g, vxc_r)
+               DO ispin = 1, nspin
+                  CALL pw_axpy(vxc_r, vxc_rho(ispin), 1._dp)
+               END DO
+               CALL xc_pw_pool%give_back_pw(vxc_r)
+               CALL xc_pw_pool%give_back_pw(vxc_g)
+            END IF
          END IF
          DEALLOCATE (q0, dq0_drho, dq0_dgradrho)
       END IF
@@ -2804,8 +2873,9 @@ CONTAINS
       CPASSERT(k < Nr_points*dk)
       !! -------------------------------------------------------------------------------------
       !! This integer division figures out which bin k is in since the kernel
-      !! is set on a uniform grid.
-      k_i = INT(k/dk)
+      !! is set on a uniform grid. Clamp to Nr_points - 1 in case k < Nr_points*dk
+      !! rounds k/dk up to Nr_points in floating point.
+      k_i = MIN(MAX(INT(k/dk), 0), Nr_points - 1)
 
       !! Test to see if we are trying to interpolate a k that is one of the actual
       !! function points we have.  The value is just the value of the function in that
@@ -2863,7 +2933,7 @@ CONTAINS
 
       CPASSERT(k < Nr_points*dk)
 
-      k_i = INT(k/dk)
+      k_i = MIN(MAX(INT(k/dk), 0), Nr_points - 1)
 
       A = (dk*(k_i + 1.0_dp) - k)/dk
       B = (k - dk*k_i)/dk

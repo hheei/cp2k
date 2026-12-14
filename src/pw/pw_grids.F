@@ -448,15 +448,14 @@ CONTAINS
       CPASSERT(pw_grid%ref_count > 0)
 
 #if !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
-      ! On CPU the map is an optional shortcut: build it only if every 0-based index
-      ! and its 1-based counterpart fit in a default integer, else keep the slow path.
-      IF (pw_grid%para%mode == PW_MODE_DISTRIBUTED) THEN
-         max_size = INT(pw_grid%npts(1), KIND=int_8)* &
-                    INT(pw_grid%para%nyzray(pw_grid%para%group%mepos), KIND=int_8)
-      ELSE
-         max_size = INT(pw_grid%npts(1), KIND=int_8)*INT(pw_grid%npts(2), KIND=int_8)* &
-                    INT(pw_grid%npts(3), KIND=int_8)
+      ! On CPU the map is an optional shortcut only used for distributed grids;
+      ! build it only if every 0-based index and its 1-based counterpart fit in a default integer.
+      IF (pw_grid%para%mode /= PW_MODE_DISTRIBUTED) THEN
+         CALL timestop(handle)
+         RETURN
       END IF
+      max_size = INT(pw_grid%npts(1), KIND=int_8)* &
+                 INT(pw_grid%para%nyzray(pw_grid%para%group%mepos), KIND=int_8)
       IF (SIZE(pw_grid%gsq) == 0 .OR. max_size > INT(HUGE(0), KIND=int_8)) THEN
          CALL timestop(handle)
          RETURN

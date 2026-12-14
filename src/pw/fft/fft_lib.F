@@ -6,6 +6,7 @@
 !--------------------------------------------------------------------------------------------------!
 MODULE fft_lib
 
+   USE ISO_FORTRAN_ENV,                 ONLY: int64
    USE fft_kinds,                       ONLY: dp
    USE fft_plan,                        ONLY: fft_plan_type
    USE fftsg_lib,                       ONLY: fftsg1dm,&
@@ -219,6 +220,9 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: plan_style
       INTEGER, INTENT(IN), OPTIONAL                      :: pitch
 
+      INTEGER(KIND=int64)                                :: n_tot
+
+      CPASSERT(n >= 0 .AND. m >= 0)
       plan%fft_type = fft_type
       plan%fsign = fsign
       plan%trans = trans
@@ -232,10 +236,12 @@ CONTAINS
          END IF
          plan%pitch = pitch
       END IF
+      n_tot = INT(n, KIND=int64)*INT(plan%pitch, KIND=int64)
+      CPASSERT(n_tot <= INT(HUGE(0), KIND=int64))
 !$    plan%need_alt_plan = .FALSE.
 
       ! Planning only needed for FFTW3
-      IF ((fft_type == 3) .AND. (n*m /= 0)) THEN
+      IF ((fft_type == 3) .AND. (n > 0 .AND. m > 0)) THEN
          CALL fftw3_create_plan_1dm(plan, zin, zout, plan_style)
          plan%valid = .TRUE.
       ELSE
@@ -274,8 +280,13 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: scale
       INTEGER, INTENT(OUT)                               :: stat
 
+      INTEGER(KIND=int64)                                :: n_tot
+
       stat = plan%fsign
-      IF (plan%n*plan%m > 0) THEN
+      CPASSERT(plan%n >= 0 .AND. plan%m >= 0)
+      n_tot = INT(plan%n, KIND=int64)*INT(MAX(plan%m, plan%pitch), KIND=int64)
+      CPASSERT(n_tot <= INT(HUGE(0), KIND=int64))
+      IF (plan%n > 0 .AND. plan%m > 0) THEN
          SELECT CASE (plan%fft_type)
          CASE DEFAULT
             CPABORT("fft_1dm")
