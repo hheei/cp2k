@@ -79,6 +79,7 @@ MODULE qs_ks_methods
    USE mathlib,                         ONLY: abnormal_value
    USE message_passing,                 ONLY: mp_para_env_type
    USE particle_types,                  ONLY: particle_type
+   USE ps_implicit_types,               ONLY: MIXED_PERIODIC_BC
    USE pw_env_types,                    ONLY: pw_env_get,&
                                               pw_env_type
    USE pw_methods,                      ONLY: pw_axpy,&
@@ -206,7 +207,8 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of
       LOGICAL :: ace_active, do_adiabatic_rescaling, do_ddapc, do_hfx, do_kpoints, do_ppl, dokp, &
          gapw, gapw_xc, just_energy_xc, lrigpw, my_print, native_grid_diagnostics, &
-         native_grid_use_cuda, native_skala_restore_exc, rigpw, use_gauxc_matrix, use_virial
+         native_grid_use_cuda, native_skala_restore_exc, rigpw, use_gauxc_matrix, &
+         use_rspace_vhartree, use_virial
       LOGICAL, SAVE :: native_grid_cpu_kpoints_warned = .FALSE.
       REAL(KIND=dp)                                      :: ecore_ppl, edisp, ee_ener, ekin_mol, &
                                                             mulliken_order_p, &
@@ -381,7 +383,20 @@ CONTAINS
       END IF
 
       ! Calculate the Hartree potential
-      CALL auxbas_pw_pool%create_pw(v_hartree_gspace)
+      use_rspace_vhartree = (poisson_env%parameters%solver == pw_poisson_implicit) .AND. &
+                            (poisson_env%parameters%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .AND. &
+                            (.NOT. poisson_env%parameters%has_dielectric) .AND. &
+                            (.NOT. dft_control%do_sccs) .AND. &
+                            (.NOT. (use_virial .AND. calculate_forces)) .AND. &
+                            (.NOT. dft_control%do_paep) .AND. &
+                            (.NOT. qs_env%scf_control%gce%do_gce) .AND. &
+                            (.NOT. do_ddapc) .AND. &
+                            (.NOT. just_energy) .AND. &
+                            (.NOT. dft_control%apply_external_density) .AND. &
+                            ASSOCIATED(v_hartree_rspace)
+      IF (.NOT. use_rspace_vhartree) THEN
+         CALL auxbas_pw_pool%create_pw(v_hartree_gspace)
+      END IF
       CALL auxbas_pw_pool%create_pw(rho_tot_gspace)
 
       scf_section => section_vals_get_subs_vals(input, "DFT%SCF")
@@ -435,7 +450,10 @@ CONTAINS
       ELSE
          ! Getting the Hartree energy and Hartree potential.  Also getting the stress tensor
          ! from the Hartree term if needed.  No nuclear force information here
-         IF (use_virial .AND. calculate_forces) THEN
+         IF (use_rspace_vhartree) THEN
+            CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                  v_hartree_rspace, rho_core=rho_core)
+         ELSE IF (use_virial .AND. calculate_forces) THEN
             h_stress(:, :) = 0.0_dp
             CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
                                   v_hartree_gspace, h_stress=h_stress, &
@@ -463,11 +481,15 @@ CONTAINS
          dft_control%qs_control%ddapc_explicit_potential = .FALSE.
          dft_control%qs_control%ddapc_restraint_is_spin = .FALSE.
          IF (.NOT. just_energy) THEN
-            CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
+            IF (.NOT. use_rspace_vhartree) THEN
+               CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
+            END IF
             CALL pw_scale(v_hartree_rspace, v_hartree_rspace%pw_grid%dvol)
          END IF
       END IF
-      CALL auxbas_pw_pool%give_back_pw(v_hartree_gspace)
+      IF (.NOT. use_rspace_vhartree) THEN
+         CALL auxbas_pw_pool%give_back_pw(v_hartree_gspace)
+      END IF
 
       IF (dft_control%correct_surf_dip) THEN
          IF (dft_control%surf_dip_correct_switch) THEN

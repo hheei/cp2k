@@ -50,6 +50,8 @@ MODULE ps_implicit_types
       TYPE(pw_r3d_rs_type), POINTER            :: initial_guess => NULL()
       TYPE(pw_r3d_rs_type), POINTER            :: v_eps => NULL()
       TYPE(pw_r3d_rs_type), POINTER            :: cstr_charge => NULL()
+      LOGICAL                           :: cstr_charge_valid = .TRUE.
+      REAL(dp), DIMENSION(:), ALLOCATABLE :: latest_lambda
       REAL(dp), DIMENSION(:), ALLOCATABLE :: initial_lambda
       REAL(dp)                          :: ehartree = 0.0_dp
       REAL(dp)                          :: electric_enthalpy = 0.0_dp
@@ -62,6 +64,10 @@ MODULE ps_implicit_types
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Bt
       ! (\Delta^-1)*B^t, kept only for the direct mixed-periodic vacuum solver
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: QAinvxBt
+      ! contiguous exact-nonzero runs per tile of B^t, for the direct vacuum solver
+      INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_ptr
+      INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_start
+      INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_end
       REAL(dp), DIMENSION(:), ALLOCATABLE :: v_D
       REAL(dp), DIMENSION(:), ALLOCATABLE :: osc_frac
       REAL(dp), DIMENSION(:), ALLOCATABLE :: frequency
@@ -124,9 +130,13 @@ CONTAINS
          END IF
 
          IF (ALLOCATED(ps_implicit_env%initial_lambda)) DEALLOCATE (ps_implicit_env%initial_lambda)
+         IF (ALLOCATED(ps_implicit_env%latest_lambda)) DEALLOCATE (ps_implicit_env%latest_lambda)
          DEALLOCATE (ps_implicit_env%B)
          DEALLOCATE (ps_implicit_env%Bt)
          IF (ALLOCATED(ps_implicit_env%QAinvxBt)) DEALLOCATE (ps_implicit_env%QAinvxBt)
+         IF (ALLOCATED(ps_implicit_env%B_run_ptr)) DEALLOCATE (ps_implicit_env%B_run_ptr)
+         IF (ALLOCATED(ps_implicit_env%B_run_start)) DEALLOCATE (ps_implicit_env%B_run_start)
+         IF (ALLOCATED(ps_implicit_env%B_run_end)) DEALLOCATE (ps_implicit_env%B_run_end)
          DEALLOCATE (ps_implicit_env%QS)
          DEALLOCATE (ps_implicit_env%Rinv)
          DEALLOCATE (ps_implicit_env%v_D)

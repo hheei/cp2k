@@ -409,8 +409,14 @@ CONTAINS
                   CALL implicit_poisson_solver_neumann(poisson_env, rhor, vhartree_rs, &
                                                        ehartree=ehartree)
                CASE (MIXED_PERIODIC_BC)
-                  CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
-                                                              electric_enthalpy=ehartree)
+                  #:if kindd == "c1d_gs"
+                     CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
+                                                                 electric_enthalpy=ehartree, &
+                                                                 density_g=density)
+                  #:else
+                     CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
+                                                                 electric_enthalpy=ehartree)
+                  #:endif
                CASE (MIXED_BC)
                   CALL implicit_poisson_solver_mixed(poisson_env, rhor, vhartree_rs, &
                                                      electric_enthalpy=ehartree)
@@ -524,8 +530,11 @@ CONTAINS
             LOGICAL                                            :: has_dielectric
             TYPE(pw_grid_type), POINTER                        :: pw_grid
             TYPE(pw_pool_type), POINTER                        :: pw_pool
-            TYPE(pw_r3d_rs_type)                                      :: &
-               rhor, vhartree_rs
+            #:if kindv == "r3d_rs"
+               TYPE(pw_r3d_rs_type) :: rhor
+            #:else
+               TYPE(pw_r3d_rs_type) :: rhor, vhartree_rs
+            #:endif
             TYPE(pw_c1d_gs_type) :: influence_fn, rhog, rhog_aux
 
             CALL timeset(routineN, handle)
@@ -614,34 +623,47 @@ CONTAINS
                      END SELECT
                   END IF
 
+                  #:set vout = "vhartree" if kindv == "r3d_rs" else "vhartree_rs"
                   CALL pw_pool%create_pw(rhor)
-                  CALL pw_pool%create_pw(vhartree_rs)
+                  #:if kindv != "r3d_rs"
+                     CALL pw_pool%create_pw(vhartree_rs)
+                  #:endif
                   CALL pw_transfer(density, rhor)
 
                   SELECT CASE (poisson_env%parameters%ps_implicit_params%boundary_condition)
                   CASE (PERIODIC_BC)
-                     CALL implicit_poisson_solver_periodic(poisson_env, rhor, vhartree_rs, &
+                     CALL implicit_poisson_solver_periodic(poisson_env, rhor, ${vout}$, &
                                                            ehartree=ehartree)
                   CASE (NEUMANN_BC)
-                     CALL implicit_poisson_solver_neumann(poisson_env, rhor, vhartree_rs, &
+                     CALL implicit_poisson_solver_neumann(poisson_env, rhor, ${vout}$, &
                                                           ehartree=ehartree)
                   CASE (MIXED_PERIODIC_BC)
-                     CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
-                                                                 electric_enthalpy=ehartree)
+                     #:if kindd == "c1d_gs"
+                        CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, ${vout}$, &
+                                                                    electric_enthalpy=ehartree, &
+                                                                    density_g=density)
+                     #:else
+                        CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, ${vout}$, &
+                                                                    electric_enthalpy=ehartree)
+                     #:endif
                   CASE (MIXED_BC)
-                     CALL implicit_poisson_solver_mixed(poisson_env, rhor, vhartree_rs, &
+                     CALL implicit_poisson_solver_mixed(poisson_env, rhor, ${vout}$, &
                                                         electric_enthalpy=ehartree)
                   END SELECT
 
                   IF (PRESENT(aux_density)) THEN
                      CALL pw_transfer(aux_density, rhor)
-                     ehartree = 0.5_dp*pw_integral_ab(rhor, vhartree_rs)
+                     ehartree = 0.5_dp*pw_integral_ab(rhor, ${vout}$)
                   END IF
 
-                  CALL pw_transfer(vhartree_rs, vhartree)
+                  #:if kindv != "r3d_rs"
+                     CALL pw_transfer(vhartree_rs, vhartree)
+                  #:endif
 
                   CALL pw_pool%give_back_pw(rhor)
-                  CALL pw_pool%give_back_pw(vhartree_rs)
+                  #:if kindv != "r3d_rs"
+                     CALL pw_pool%give_back_pw(vhartree_rs)
+                  #:endif
 
                CASE DEFAULT
                   CALL cp_abort(__LOCATION__, &
@@ -836,8 +858,14 @@ CONTAINS
                      CALL implicit_poisson_solver_neumann(poisson_env, rhor, vhartree_rs, &
                                                           ehartree=ehartree)
                   CASE (MIXED_PERIODIC_BC)
-                     CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
-                                                                 electric_enthalpy=ehartree)
+                     #:if kindd == "c1d_gs"
+                        CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
+                                                                    electric_enthalpy=ehartree, &
+                                                                    density_g=density)
+                     #:else
+                        CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
+                                                                    electric_enthalpy=ehartree)
+                     #:endif
                   CASE (MIXED_BC)
                      CALL implicit_poisson_solver_mixed(poisson_env, rhor, vhartree_rs, &
                                                         electric_enthalpy=ehartree)
@@ -1038,8 +1066,14 @@ CONTAINS
                         CALL implicit_poisson_solver_neumann(poisson_env, rhor, vhartree_rs, &
                                                              ehartree=ehartree)
                      CASE (MIXED_PERIODIC_BC)
-                        CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
-                                                                    electric_enthalpy=ehartree)
+                        #:if kindd == "c1d_gs"
+                           CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
+                                                                       electric_enthalpy=ehartree, &
+                                                                       density_g=density)
+                        #:else
+                           CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
+                                                                       electric_enthalpy=ehartree)
+                        #:endif
                      CASE (MIXED_BC)
                         CALL implicit_poisson_solver_mixed(poisson_env, rhor, vhartree_rs, &
                                                            electric_enthalpy=ehartree)

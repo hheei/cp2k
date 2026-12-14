@@ -109,6 +109,7 @@ MODULE qs_scf_post_gpw
    USE population_analyses,             ONLY: lowdin_population_analysis,&
                                               mulliken_population_analysis
    USE preconditioner_types,            ONLY: preconditioner_type
+   USE ps_implicit_methods,             ONLY: ps_implicit_update_cstr_charge
    USE ps_implicit_types,               ONLY: MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
@@ -3420,6 +3421,7 @@ CONTAINS
                                         mpi_io=mpi_io)
          CALL pw_env_get(pw_env, poisson_env=poisson_env, auxbas_pw_pool=auxbas_pw_pool)
          CALL auxbas_pw_pool%create_pw(aux_r)
+         CALL ps_implicit_update_cstr_charge(poisson_env%implicit_env)
 
          boundary_condition = pw_env%poisson_env%parameters%ps_implicit_params%boundary_condition
          SELECT CASE (boundary_condition)
