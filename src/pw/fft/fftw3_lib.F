@@ -39,10 +39,24 @@ MODULE fftw3_lib
    PUBLIC :: fftw3_destroy_plan, fftw3_create_plan_1dm, fftw3_create_plan_3d
    PUBLIC :: fftw3_create_plan_r2c_2d, fftw3_create_plan_c2r_2d, fftw3_destroy_raw_plan
    PUBLIC :: fftw3_execute_r2c_2d, fftw3_execute_c2r_2d
+   PUBLIC :: fftw3_can_export_wisdom, fftw3_export_wisdom_to_string, fftw3_import_wisdom_from_string
    PUBLIC :: fftw_alloc, fftw_dealloc
 
 #if defined(__FFTW3)
 #include "fftw3.f03"
+
+   INTERFACE
+      SUBROUTINE c_free(ptr) BIND(C, NAME="free")
+         IMPORT :: C_PTR
+         TYPE(C_PTR), VALUE                                 :: ptr
+      END SUBROUTINE c_free
+
+      FUNCTION c_strlen(str) RESULT(len) BIND(C, NAME="strlen")
+         IMPORT :: C_PTR, C_SIZE_T
+         TYPE(C_PTR), VALUE                                 :: str
+         INTEGER(KIND=C_SIZE_T)                             :: len
+      END FUNCTION c_strlen
+   END INTERFACE
 #endif
 
    INTERFACE fftw_alloc
@@ -371,6 +385,107 @@ CONTAINS
 #endif
 
    END SUBROUTINE fftw3_do_cleanup
+
+! **************************************************************************************************
+!> \brief Check whether FFTW3 wisdom can be exported to wisdom_file on the calling rank.
+!> \param wisdom_file path to wisdom file
+!> \return .TRUE. if FFTW3 is enabled and wisdom_file is non-empty and writable
+! **************************************************************************************************
+   FUNCTION fftw3_can_export_wisdom(wisdom_file) RESULT(can_export)
+      CHARACTER(LEN=*), INTENT(IN)                       :: wisdom_file
+      LOGICAL                                            :: can_export
+
+#if defined(__FFTW3)
+      INTEGER                                            :: istat, iunit
+
+      can_export = .FALSE.
+      IF (LEN_TRIM(wisdom_file) == 0) RETURN
+      iunit = get_unit_number()
+      OPEN (UNIT=iunit, FILE=wisdom_file, STATUS="UNKNOWN", FORM="FORMATTED", &
+            POSITION="APPEND", ACTION="WRITE", IOSTAT=istat)
+      IF (istat == 0) THEN
+         CLOSE (iunit)
+         can_export = .TRUE.
+      END IF
+#else
+      can_export = .FALSE.
+      MARK_USED(wisdom_file)
+#endif
+   END FUNCTION fftw3_can_export_wisdom
+
+! **************************************************************************************************
+!> \brief Export local FFTW3 wisdom into an allocatable C_CHAR buffer (without trailing NUL).
+!> \param wisdom_str exported wisdom bytes (size 0 if unavailable)
+! **************************************************************************************************
+   SUBROUTINE fftw3_export_wisdom_to_string(wisdom_str)
+      CHARACTER(LEN=1, KIND=C_CHAR), ALLOCATABLE, &
+         DIMENSION(:), INTENT(OUT)                       :: wisdom_str
+
+#if defined(__FFTW3)
+      CHARACTER(LEN=1, KIND=C_CHAR), DIMENSION(:), &
+         POINTER                                         :: cbuf
+      INTEGER                                            :: nlen
+      INTEGER(KIND=C_SIZE_T)                             :: slen
+      TYPE(C_PTR)                                        :: cptr
+
+      cptr = fftw_export_wisdom_to_string()
+      IF (.NOT. C_ASSOCIATED(cptr)) THEN
+         ALLOCATE (wisdom_str(0))
+         RETURN
+      END IF
+
+      slen = c_strlen(cptr)
+      IF (slen > 0_C_SIZE_T .AND. slen <= INT(HUGE(0) - 1, KIND=C_SIZE_T)) THEN
+         nlen = INT(slen)
+         CALL C_F_POINTER(cptr, cbuf, [nlen])
+         ALLOCATE (wisdom_str(nlen))
+         wisdom_str(:) = cbuf(:)
+      ELSE
+         ALLOCATE (wisdom_str(0))
+      END IF
+      CALL c_free(cptr)
+#else
+      ALLOCATE (wisdom_str(0))
+#endif
+   END SUBROUTINE fftw3_export_wisdom_to_string
+
+! **************************************************************************************************
+!> \brief Import FFTW3 wisdom from a C_CHAR buffer (ensuring NUL termination).
+!> \param wisdom_str wisdom bytes (with or without trailing NUL)
+!> \param success .TRUE. if FFTW3 successfully imported the wisdom
+! **************************************************************************************************
+   SUBROUTINE fftw3_import_wisdom_from_string(wisdom_str, success)
+      CHARACTER(LEN=1, KIND=C_CHAR), DIMENSION(:), &
+         INTENT(IN)                                      :: wisdom_str
+      LOGICAL, INTENT(OUT)                               :: success
+
+#if defined(__FFTW3)
+      CHARACTER(LEN=1, KIND=C_CHAR), ALLOCATABLE, &
+         DIMENSION(:)                                    :: cstr
+      INTEGER                                            :: n
+      INTEGER(KIND=C_INT)                                :: ret
+
+      success = .FALSE.
+      n = SIZE(wisdom_str)
+      IF (n <= 0) RETURN
+
+      IF (wisdom_str(n) == C_NULL_CHAR) THEN
+         ALLOCATE (cstr(n))
+         cstr(:) = wisdom_str(:)
+      ELSE
+         IF (n >= HUGE(0)) RETURN
+         ALLOCATE (cstr(n + 1))
+         cstr(1:n) = wisdom_str(:)
+         cstr(n + 1) = C_NULL_CHAR
+      END IF
+
+      ret = fftw_import_wisdom_from_string(cstr)
+      success = (ret /= 0_C_INT)
+#else
+      success = .FALSE.
+      MARK_USED(wisdom_str)
+#endif
+   END SUBROUTINE fftw3_import_wisdom_from_string
 
 ! **************************************************************************************************
 !> \brief ...

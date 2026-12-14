@@ -27,20 +27,20 @@
 !> \author JGH
 ! **************************************************************************************************
 MODULE fft_tools
-   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
-                                              C_DOUBLE_COMPLEX,&
-                                              C_F_POINTER,&
-                                              C_INT64_T,&
-                                              C_LOC,&
-                                              C_PTR,&
-                                              C_SIZE_T
+   USE ISO_C_BINDING,                   ONLY: &
+        C_CHAR, C_DOUBLE, C_DOUBLE_COMPLEX, C_F_POINTER, C_INT64_T, C_LOC, C_NULL_CHAR, C_PTR, &
+        C_SIZE_T
    USE cp_log_handling,                 ONLY: cp_logger_get_default_io_unit
    USE fft_lib,                         ONLY: &
         fft_1dm, fft_3d, fft_alloc, fft_create_plan_1dm, fft_create_plan_3d, fft_dealloc, &
         fft_destroy_plan, fft_do_cleanup, fft_do_init, fft_get_lengths, fft_library
    USE fft_plan,                        ONLY: fft_plan_type
+   USE fftw3_lib,                       ONLY: fftw3_can_export_wisdom,&
+                                              fftw3_export_wisdom_to_string,&
+                                              fftw3_import_wisdom_from_string
    USE kinds,                           ONLY: dp,&
                                               dp_size,&
+                                              int_4,&
                                               int_8,&
                                               sp
    USE mathconstants,                   ONLY: z_zero
@@ -274,11 +274,137 @@ CONTAINS
       CPASSERT(.NOT. c3d_buffer_in_use)
       IF (ASSOCIATED(c3d_buffer)) DEALLOCATE (c3d_buffer)
 
+      ! merge FFTW3 wisdom across ranks onto the export rank before writing
+      IF (fft_type == 3 .AND. para_env%num_pe > 1) THEN
+         CALL merge_fftw3_wisdom(para_env, wisdom_file)
+      END IF
+
       ! finalize fft libs
 
       CALL fft_do_cleanup(fft_type, wisdom_file, para_env%is_source())
 
    END SUBROUTINE finalize_fft
+
+! **************************************************************************************************
+!> \brief Gather FFTW3 wisdom strings from all ranks onto the export rank and merge them into its
+!>        in-memory FFTW3 wisdom before fftw3_do_cleanup writes the wisdom file.
+!> \param para_env MPI communicator whose source rank exports wisdom_file
+!> \param wisdom_file path to wisdom file
+! **************************************************************************************************
+   SUBROUTINE merge_fftw3_wisdom(para_env, wisdom_file)
+      CLASS(mp_comm_type), INTENT(IN)                    :: para_env
+      CHARACTER(LEN=*), INTENT(IN)                       :: wisdom_file
+
+      CHARACTER(LEN=1, KIND=C_CHAR), ALLOCATABLE, &
+         DIMENSION(:)                                    :: local_wisdom, remote_wisdom
+      INTEGER                                            :: i, ib, irank, iw, nfailed
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: displs, rcounts
+      INTEGER(KIND=int_4)                                :: my_nbytes, my_nwords, rbytes
+      INTEGER(KIND=int_4), ALLOCATABLE, DIMENSION(:)     :: all_nbytes, recvbuf, sendbuf
+      INTEGER(KIND=int_8)                                :: max_words, rwords, total_words
+      LOGICAL                                            :: do_export, do_gather, import_ok, &
+                                                            overflow
+
+      do_export = .FALSE.
+      IF (para_env%is_source()) THEN
+         do_export = fftw3_can_export_wisdom(wisdom_file)
+      END IF
+      CALL para_env%bcast(do_export)
+      IF (.NOT. do_export) RETURN
+
+      IF (.NOT. para_env%is_source()) THEN
+         CALL fftw3_export_wisdom_to_string(local_wisdom)
+         my_nbytes = INT(SIZE(local_wisdom), KIND=int_4)
+      ELSE
+         my_nbytes = 0_int_4
+      END IF
+      my_nwords = INT((INT(my_nbytes, KIND=int_8) + 3_int_8)/4_int_8, KIND=int_4)
+
+      IF (para_env%is_source()) THEN
+         ALLOCATE (all_nbytes(para_env%num_pe))
+      ELSE
+         ALLOCATE (all_nbytes(1))
+      END IF
+      CALL para_env%gather(my_nbytes, all_nbytes)
+
+      do_gather = .FALSE.
+      total_words = 0_int_8
+      IF (para_env%is_source()) THEN
+         ALLOCATE (rcounts(para_env%num_pe), displs(para_env%num_pe))
+         max_words = MIN(INT(HUGE(0), KIND=int_8), INT(HUGE(0_int_4), KIND=int_8))
+         overflow = .FALSE.
+         DO irank = 1, para_env%num_pe
+            rbytes = all_nbytes(irank)
+            IF (rbytes > 0_int_4) THEN
+               rwords = (INT(rbytes, KIND=int_8) + 3_int_8)/4_int_8
+               IF (total_words > max_words - rwords) THEN
+                  overflow = .TRUE.
+                  EXIT
+               END IF
+               rcounts(irank) = INT(rwords)
+               displs(irank) = INT(total_words)
+               total_words = total_words + rwords
+            ELSE
+               rcounts(irank) = 0
+               displs(irank) = INT(total_words)
+            END IF
+         END DO
+         IF (overflow) THEN
+            CALL cp_warn(__LOCATION__, &
+                         "Total multi-rank FFTW3 wisdom size exceeds 32-bit MPI gatherv limit; "// &
+                         "skipping multi-rank wisdom merge.")
+         ELSE IF (total_words > 0_int_8) THEN
+            do_gather = .TRUE.
+         END IF
+      ELSE
+         ALLOCATE (rcounts(1), displs(1))
+      END IF
+
+      CALL para_env%bcast(do_gather)
+      IF (.NOT. do_gather) RETURN
+
+      ALLOCATE (sendbuf(my_nwords))
+      IF (my_nbytes > 0_int_4) THEN
+         sendbuf(:) = 0_int_4
+         DO i = 1, my_nbytes
+            iw = (i - 1)/4 + 1
+            ib = MOD(i - 1, 4)*8
+            CALL MVBITS(INT(ICHAR(local_wisdom(i)), KIND=int_4), 0, 8, sendbuf(iw), ib)
+         END DO
+      END IF
+      IF (ALLOCATED(local_wisdom)) DEALLOCATE (local_wisdom)
+
+      IF (para_env%is_source()) THEN
+         ALLOCATE (recvbuf(INT(total_words)))
+      ELSE
+         ALLOCATE (recvbuf(1))
+      END IF
+
+      CALL para_env%gatherv(sendbuf, recvbuf, rcounts, displs)
+      DEALLOCATE (sendbuf)
+
+      IF (para_env%is_source()) THEN
+         nfailed = 0
+         DO irank = 1, para_env%num_pe
+            rbytes = all_nbytes(irank)
+            IF (irank - 1 == para_env%source .OR. rbytes <= 0_int_4) CYCLE
+            ALLOCATE (remote_wisdom(rbytes + 1))
+            DO i = 1, rbytes
+               iw = displs(irank) + (i - 1)/4 + 1
+               ib = MOD(i - 1, 4)*8
+               remote_wisdom(i) = CHAR(IBITS(recvbuf(iw), ib, 8), KIND=C_CHAR)
+            END DO
+            remote_wisdom(rbytes + 1) = C_NULL_CHAR
+            CALL fftw3_import_wisdom_from_string(remote_wisdom, import_ok)
+            IF (.NOT. import_ok) nfailed = nfailed + 1
+            DEALLOCATE (remote_wisdom)
+         END DO
+         IF (nfailed > 0) THEN
+            CALL cp_warn(__LOCATION__, &
+                         "Failed to import FFTW3 wisdom from one or more MPI ranks during wisdom merge.")
+         END IF
+      END IF
+   END SUBROUTINE merge_fftw3_wisdom
 
 ! **************************************************************************************************
 !> \brief Get a complex array of shape nloc, viewing the cached buffer if it is free.
