@@ -25,6 +25,9 @@
 
 #if defined(__AVX512F__) || defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#include <xmmintrin.h>
 #endif
 
 /*******************************************************************************
@@ -453,6 +456,255 @@ void cp2k_ig_mul_ortho_dp(const int64_t ng, const double *restrict g_nyq,
       const double zout[2] = {-(zin[1] * g), zin[0] * g};
       memcpy(z_out + i, zout, sizeof(zout));
     }
+  }
+}
+
+/*******************************************************************************
+ * \brief Gather 1D complex G-space coefficients from 0-based ray map:
+ *          pw[i] = c[gmap[i]]  (or scale * c[gmap[i]] when has_scale != 0).
+ *        Uses 4x-unrolled 128-bit loads/stores (never split-complex vgatherqpd).
+ ******************************************************************************/
+void cp2k_pw_gather_map_c1d(const int64_t ngpts, const int *restrict gmap,
+                            const double _Complex *restrict c,
+                            double _Complex *restrict pw, const int has_scale,
+                            const double scale) {
+  if (ngpts <= 0) {
+    return;
+  }
+  const double *cd = (const double *)c;
+  double *pwd = (double *)pw;
+  int64_t i = 0;
+#if defined(__SSE2__)
+  if (has_scale) {
+    const __m128d vscale = _mm_set1_pd(scale);
+    for (; i <= ngpts - 20; i += 4) {
+      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 16]), _MM_HINT_T0);
+      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 17]), _MM_HINT_T0);
+      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 18]), _MM_HINT_T0);
+      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 19]), _MM_HINT_T0);
+      const __m128d v0 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 0]));
+      const __m128d v1 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 1]));
+      const __m128d v2 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 2]));
+      const __m128d v3 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 3]));
+      _mm_storeu_pd(pwd + 2 * (i + 0), v0);
+      _mm_storeu_pd(pwd + 2 * (i + 1), v1);
+      _mm_storeu_pd(pwd + 2 * (i + 2), v2);
+      _mm_storeu_pd(pwd + 2 * (i + 3), v3);
+    }
+    for (; i <= ngpts - 4; i += 4) {
+      const __m128d v0 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 0]));
+      const __m128d v1 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 1]));
+      const __m128d v2 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 2]));
+      const __m128d v3 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 3]));
+      _mm_storeu_pd(pwd + 2 * (i + 0), v0);
+      _mm_storeu_pd(pwd + 2 * (i + 1), v1);
+      _mm_storeu_pd(pwd + 2 * (i + 2), v2);
+      _mm_storeu_pd(pwd + 2 * (i + 3), v3);
+    }
+  } else {
+    for (; i <= ngpts - 20; i += 4) {
+      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 16]), _MM_HINT_T0);
+      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 17]), _MM_HINT_T0);
+      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 18]), _MM_HINT_T0);
+      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 19]), _MM_HINT_T0);
+      const __m128d v0 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 0]);
+      const __m128d v1 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 1]);
+      const __m128d v2 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 2]);
+      const __m128d v3 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 3]);
+      _mm_storeu_pd(pwd + 2 * (i + 0), v0);
+      _mm_storeu_pd(pwd + 2 * (i + 1), v1);
+      _mm_storeu_pd(pwd + 2 * (i + 2), v2);
+      _mm_storeu_pd(pwd + 2 * (i + 3), v3);
+    }
+    for (; i <= ngpts - 4; i += 4) {
+      const __m128d v0 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 0]);
+      const __m128d v1 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 1]);
+      const __m128d v2 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 2]);
+      const __m128d v3 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 3]);
+      _mm_storeu_pd(pwd + 2 * (i + 0), v0);
+      _mm_storeu_pd(pwd + 2 * (i + 1), v1);
+      _mm_storeu_pd(pwd + 2 * (i + 2), v2);
+      _mm_storeu_pd(pwd + 2 * (i + 3), v3);
+    }
+  }
+#endif
+  if (has_scale) {
+    for (; i < ngpts; i++) {
+      double v[2];
+      memcpy(v, cd + 2 * (int64_t)gmap[i], sizeof(v));
+      v[0] = scale * v[0];
+      v[1] = scale * v[1];
+      memcpy(pwd + 2 * i, v, sizeof(v));
+    }
+  } else {
+    for (; i < ngpts; i++) {
+      memcpy(pwd + 2 * i, cd + 2 * (int64_t)gmap[i], 2 * sizeof(double));
+    }
+  }
+}
+
+/*******************************************************************************
+ * \brief Scatter 1D complex G-space coefficients to 0-based ray map:
+ *          c[gmap[i]] = [scale *] [CONJG(] pw[i] [)]
+ *        Uses 4x-unrolled 128-bit loads/stores (never split-complex vscatterqpd).
+ ******************************************************************************/
+void cp2k_pw_scatter_map_c1d(const int64_t ngpts, const int *restrict gmap,
+                             const double _Complex *restrict pw,
+                             double _Complex *restrict c, const int negative,
+                             const int has_scale, const double scale) {
+  if (ngpts <= 0) {
+    return;
+  }
+  const double *pwd = (const double *)pw;
+  double *cd = (double *)c;
+  int64_t i = 0;
+#if defined(__SSE2__)
+  if (!negative) {
+    if (has_scale) {
+      const __m128d vscale = _mm_set1_pd(scale);
+      for (; i <= ngpts - 4; i += 4) {
+        const __m128d v0 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 0)));
+        const __m128d v1 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 1)));
+        const __m128d v2 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 2)));
+        const __m128d v3 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 3)));
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
+      }
+    } else {
+      for (; i <= ngpts - 4; i += 4) {
+        const __m128d v0 = _mm_loadu_pd(pwd + 2 * (i + 0));
+        const __m128d v1 = _mm_loadu_pd(pwd + 2 * (i + 1));
+        const __m128d v2 = _mm_loadu_pd(pwd + 2 * (i + 2));
+        const __m128d v3 = _mm_loadu_pd(pwd + 2 * (i + 3));
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
+      }
+    }
+  } else {
+    const __m128d conj_mask = _mm_setr_pd(0.0, -0.0);
+    if (has_scale) {
+      const __m128d vscale = _mm_set1_pd(scale);
+      for (; i <= ngpts - 4; i += 4) {
+        const __m128d v0 = _mm_mul_pd(
+            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask));
+        const __m128d v1 = _mm_mul_pd(
+            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 1)), conj_mask));
+        const __m128d v2 = _mm_mul_pd(
+            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 2)), conj_mask));
+        const __m128d v3 = _mm_mul_pd(
+            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 3)), conj_mask));
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
+      }
+    } else {
+      for (; i <= ngpts - 4; i += 4) {
+        const __m128d v0 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask);
+        const __m128d v1 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 1)), conj_mask);
+        const __m128d v2 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 2)), conj_mask);
+        const __m128d v3 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 3)), conj_mask);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
+      }
+    }
+  }
+#endif
+  for (; i < ngpts; i++) {
+    double v[2];
+    memcpy(v, pwd + 2 * i, sizeof(v));
+    if (negative) {
+      v[1] = -v[1];
+    }
+    if (has_scale) {
+      v[0] = scale * v[0];
+      v[1] = scale * v[1];
+    }
+    memcpy(cd + 2 * (int64_t)gmap[i], v, sizeof(v));
+  }
+}
+
+/*******************************************************************************
+ * \brief Scatter one tile of rays into a yz plane using 1-based yz_lin offsets:
+ *          tb_plane[yz_lin[k] - 1] = rr_seg[k]  for 0 <= k < len.
+ *        Uses memcpy when strictly_increasing and contiguous, else 4x-unrolled
+ *        128-bit moves (never split-complex vscatterqpd).
+ ******************************************************************************/
+void cp2k_rays_to_yz_tile_dp(const int64_t len, const int *restrict yz_lin,
+                             const double _Complex *restrict rr_seg,
+                             double _Complex *restrict tb_plane,
+                             const int strictly_increasing) {
+  if (len <= 0) {
+    return;
+  }
+  if (strictly_increasing &&
+      ((int64_t)yz_lin[len - 1] - (int64_t)yz_lin[0] == len - 1)) {
+    memcpy(tb_plane + ((int64_t)yz_lin[0] - 1), rr_seg,
+           (size_t)len * sizeof(double _Complex));
+    return;
+  }
+  const double *src = (const double *)rr_seg;
+  double *dst = (double *)tb_plane;
+  int64_t k = 0;
+#if defined(__SSE2__)
+  for (; k <= len - 4; k += 4) {
+    const __m128d v0 = _mm_loadu_pd(src + 2 * (k + 0));
+    const __m128d v1 = _mm_loadu_pd(src + 2 * (k + 1));
+    const __m128d v2 = _mm_loadu_pd(src + 2 * (k + 2));
+    const __m128d v3 = _mm_loadu_pd(src + 2 * (k + 3));
+    _mm_storeu_pd(dst + 2 * ((int64_t)yz_lin[k + 0] - 1), v0);
+    _mm_storeu_pd(dst + 2 * ((int64_t)yz_lin[k + 1] - 1), v1);
+    _mm_storeu_pd(dst + 2 * ((int64_t)yz_lin[k + 2] - 1), v2);
+    _mm_storeu_pd(dst + 2 * ((int64_t)yz_lin[k + 3] - 1), v3);
+  }
+#endif
+  for (; k < len; k++) {
+    memcpy(dst + 2 * ((int64_t)yz_lin[k] - 1), src + 2 * k, 2 * sizeof(double));
+  }
+}
+
+/*******************************************************************************
+ * \brief Gather one tile of rays from a yz plane using 1-based yz_lin offsets:
+ *          rr_seg[k] = tb_plane[yz_lin[k] - 1]  for 0 <= k < len.
+ *        Uses memcpy when strictly_increasing and contiguous, else 4x-unrolled
+ *        128-bit moves (never split-complex vgatherqpd).
+ ******************************************************************************/
+void cp2k_yz_to_rays_tile_dp(const int64_t len, const int *restrict yz_lin,
+                             const double _Complex *restrict tb_plane,
+                             double _Complex *restrict rr_seg,
+                             const int strictly_increasing) {
+  if (len <= 0) {
+    return;
+  }
+  if (strictly_increasing &&
+      ((int64_t)yz_lin[len - 1] - (int64_t)yz_lin[0] == len - 1)) {
+    memcpy(rr_seg, tb_plane + ((int64_t)yz_lin[0] - 1),
+           (size_t)len * sizeof(double _Complex));
+    return;
+  }
+  const double *src = (const double *)tb_plane;
+  double *dst = (double *)rr_seg;
+  int64_t k = 0;
+#if defined(__SSE2__)
+  for (; k <= len - 4; k += 4) {
+    const __m128d v0 = _mm_loadu_pd(src + 2 * ((int64_t)yz_lin[k + 0] - 1));
+    const __m128d v1 = _mm_loadu_pd(src + 2 * ((int64_t)yz_lin[k + 1] - 1));
+    const __m128d v2 = _mm_loadu_pd(src + 2 * ((int64_t)yz_lin[k + 2] - 1));
+    const __m128d v3 = _mm_loadu_pd(src + 2 * ((int64_t)yz_lin[k + 3] - 1));
+    _mm_storeu_pd(dst + 2 * (k + 0), v0);
+    _mm_storeu_pd(dst + 2 * (k + 1), v1);
+    _mm_storeu_pd(dst + 2 * (k + 2), v2);
+    _mm_storeu_pd(dst + 2 * (k + 3), v3);
+  }
+#endif
+  for (; k < len; k++) {
+    memcpy(dst + 2 * k, src + 2 * ((int64_t)yz_lin[k] - 1), 2 * sizeof(double));
   }
 }
 

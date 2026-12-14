@@ -16,7 +16,7 @@
 !> \author JGH (18-Mar-2001)
 ! **************************************************************************************************
 MODULE realspace_grid_types
-   USE cp_array_utils,                  ONLY: cp_1d_r_p_type
+   USE cp_array_utils,                  ONLY: cp_1d_r_cp_type
    USE cp_log_handling,                 ONLY: cp_to_string
    USE kahan_sum,                       ONLY: accurate_sum
    USE kinds,                           ONLY: dp,&
@@ -1083,8 +1083,8 @@ CONTAINS
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pw
 
       CHARACTER(LEN=200)                                 :: error_string
-      INTEGER :: completed, dest_down, dest_up, i, idir, k, lb, my_id, my_pw_rank, my_rs_rank, &
-         n_shifts, nn, num_threads, nx, ny, position, source_down, source_up, ub, x1, x2, y, z
+      INTEGER :: completed, dest_down, dest_up, i, idir, lb, my_id, my_pw_rank, my_rs_rank, &
+         n_shifts, nn, num_threads, position, source_down, source_up, ub
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_sizes, send_sizes, ushifts
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: recv_tasks, send_tasks
       INTEGER, DIMENSION(2)                              :: neighbours
@@ -1098,7 +1098,7 @@ CONTAINS
                                                             send_buf_3d_down, send_buf_3d_up
       REAL(KIND=dp), ASYNCHRONOUS, CONTIGUOUS, &
          DIMENSION(:, :, :), POINTER                     :: send_slab_down, send_slab_up
-      TYPE(cp_1d_r_p_type), ALLOCATABLE, DIMENSION(:)    :: recv_bufs, send_bufs
+      TYPE(cp_1d_r_cp_type), ALLOCATABLE, DIMENSION(:)   :: recv_bufs, send_bufs
       TYPE(mp_request_type), ALLOCATABLE, DIMENSION(:)   :: recv_reqs, send_reqs
       TYPE(mp_request_type), DIMENSION(4)                :: req
 
@@ -1392,22 +1392,15 @@ CONTAINS
          END IF
       END DO
 
-      ! do packing, one contiguous x row at a time
+      ! do packing, one contiguous x row at a time via non-aliasing helper
 !$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(k,z,y,x1,x2,nx,ny), &
 !$OMP             SHARED(rs,send_tasks,send_sizes,send_bufs,self_direct,my_rs_rank)
       DO i = 0, rs%desc%group_size - 1
          IF (send_sizes(i) == 0 .OR. (self_direct .AND. i == my_rs_rank)) CYCLE
-         x1 = send_tasks(i, 1)
-         x2 = send_tasks(i, 2)
-         nx = x2 - x1 + 1
-         ny = send_tasks(i, 4) - send_tasks(i, 3) + 1
-         DO z = send_tasks(i, 5), send_tasks(i, 6)
-            DO y = send_tasks(i, 3), send_tasks(i, 4)
-               k = ((z - send_tasks(i, 5))*ny + (y - send_tasks(i, 3)))*nx
-               send_bufs(i)%array(k + 1:k + nx) = rs%r(x1:x2, y, z)
-            END DO
-         END DO
+         CALL pack_3d_box(rs%r, LBOUND(rs%r, 1), LBOUND(rs%r, 2), LBOUND(rs%r, 3), &
+                          send_tasks(i, 1), send_tasks(i, 2), &
+                          send_tasks(i, 3), send_tasks(i, 4), &
+                          send_tasks(i, 5), send_tasks(i, 6), send_bufs(i)%array)
       END DO
 !$OMP END PARALLEL DO
 
@@ -1435,16 +1428,11 @@ CONTAINS
          IF (.NOT. ASSOCIATED(recv_bufs(i)%array)) CYCLE
 
          CALL mp_waitany(recv_reqs, completed)
-         x1 = recv_tasks(completed - 1, 1)
-         x2 = recv_tasks(completed - 1, 2)
-         nx = x2 - x1 + 1
-         ny = recv_tasks(completed - 1, 4) - recv_tasks(completed - 1, 3) + 1
-         DO z = recv_tasks(completed - 1, 5), recv_tasks(completed - 1, 6)
-            DO y = recv_tasks(completed - 1, 3), recv_tasks(completed - 1, 4)
-               k = ((z - recv_tasks(completed - 1, 5))*ny + (y - recv_tasks(completed - 1, 3)))*nx
-               pw%array(x1:x2, y, z) = recv_bufs(completed - 1)%array(k + 1:k + nx)
-            END DO
-         END DO
+         CALL unpack_3d_box(recv_bufs(completed - 1)%array, pw%array, &
+                            LBOUND(pw%array, 1), LBOUND(pw%array, 2), LBOUND(pw%array, 3), &
+                            recv_tasks(completed - 1, 1), recv_tasks(completed - 1, 2), &
+                            recv_tasks(completed - 1, 3), recv_tasks(completed - 1, 4), &
+                            recv_tasks(completed - 1, 5), recv_tasks(completed - 1, 6))
       END DO
 
       CALL mp_waitall(send_reqs)
@@ -1483,6 +1471,78 @@ CONTAINS
    END SUBROUTINE transfer_rs2pw_distributed
 
 ! **************************************************************************************************
+!> \brief Contiguous non-aliasing box pack from a 3D realspace/PW array into a 1D send buffer.
+!> \param src 3D source array with explicit lower bounds
+!> \param lb1 lower bound of dim 1
+!> \param lb2 lower bound of dim 2
+!> \param lb3 lower bound of dim 3
+!> \param x1 box start x
+!> \param x2 box end x
+!> \param y1 box start y
+!> \param y2 box end y
+!> \param z1 box start z
+!> \param z2 box end z
+!> \param buf contiguous 1D send buffer
+! **************************************************************************************************
+   SUBROUTINE pack_3d_box(src, lb1, lb2, lb3, x1, x2, y1, y2, z1, z2, buf)
+      INTEGER, INTENT(IN)                                :: lb1, lb2, lb3, x1, x2, y1, y2, z1, z2
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(lb1:, lb2:, lb3:), &
+         INTENT(IN)                                      :: src
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+         INTENT(OUT)                                     :: buf
+
+      INTEGER                                            :: k, nx, ny, x, y, z
+
+      nx = x2 - x1 + 1
+      ny = y2 - y1 + 1
+      IF (nx <= 0 .OR. ny <= 0 .OR. z2 < z1) RETURN
+      DO z = z1, z2
+         DO y = y1, y2
+            k = ((z - z1)*ny + (y - y1))*nx
+            DO x = 1, nx
+               buf(k + x) = src(x1 - 1 + x, y, z)
+            END DO
+         END DO
+      END DO
+   END SUBROUTINE pack_3d_box
+
+! **************************************************************************************************
+!> \brief Contiguous non-aliasing box unpack from a 1D receive buffer into a 3D realspace/PW array.
+!> \param buf contiguous 1D receive buffer
+!> \param dst 3D destination array with explicit lower bounds
+!> \param lb1 lower bound of dim 1
+!> \param lb2 lower bound of dim 2
+!> \param lb3 lower bound of dim 3
+!> \param x1 box start x
+!> \param x2 box end x
+!> \param y1 box start y
+!> \param y2 box end y
+!> \param z1 box start z
+!> \param z2 box end z
+! **************************************************************************************************
+   SUBROUTINE unpack_3d_box(buf, dst, lb1, lb2, lb3, x1, x2, y1, y2, z1, z2)
+      INTEGER, INTENT(IN)                                :: lb1, lb2, lb3, x1, x2, y1, y2, z1, z2
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+         INTENT(IN)                                      :: buf
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(lb1:, lb2:, lb3:), &
+         INTENT(INOUT)                                   :: dst
+
+      INTEGER                                            :: k, nx, ny, x, y, z
+
+      nx = x2 - x1 + 1
+      ny = y2 - y1 + 1
+      IF (nx <= 0 .OR. ny <= 0 .OR. z2 < z1) RETURN
+      DO z = z1, z2
+         DO y = y1, y2
+            k = ((z - z1)*ny + (y - y1))*nx
+            DO x = 1, nx
+               dst(x1 - 1 + x, y, z) = buf(k + x)
+            END DO
+         END DO
+      END DO
+   END SUBROUTINE unpack_3d_box
+
+! **************************************************************************************************
 !> \brief does the pw2rs transfer in the case where the rs grid is
 !>       distributed (3D domain decomposition)
 !> \param rs ...
@@ -1508,8 +1568,8 @@ CONTAINS
       TYPE(realspace_grid_type), INTENT(IN)              :: rs
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pw
 
-      INTEGER :: completed, dest_down, dest_up, i, idir, k, lb, my_id, my_pw_rank, my_rs_rank, &
-         n_shifts, nn, num_threads, nx, ny, position, source_down, source_up, ub, x1, x2, y, z
+      INTEGER :: completed, dest_down, dest_up, i, idir, lb, my_id, my_pw_rank, my_rs_rank, &
+         n_shifts, nn, num_threads, position, source_down, source_up, ub
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_sizes, send_sizes, ushifts
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: recv_tasks, send_tasks
       INTEGER, DIMENSION(2)                              :: neighbours
@@ -1523,7 +1583,7 @@ CONTAINS
       REAL(KIND=dp), ASYNCHRONOUS, CONTIGUOUS, &
          DIMENSION(:, :, :), POINTER                     :: recv_slab_down, recv_slab_up, &
                                                             send_slab_down, send_slab_up
-      TYPE(cp_1d_r_p_type), ALLOCATABLE, DIMENSION(:)    :: recv_bufs, send_bufs
+      TYPE(cp_1d_r_cp_type), ALLOCATABLE, DIMENSION(:)   :: recv_bufs, send_bufs
       TYPE(mp_request_type), ALLOCATABLE, DIMENSION(:)   :: recv_reqs, send_reqs
       TYPE(mp_request_type), DIMENSION(4)                :: req
 
@@ -1574,22 +1634,15 @@ CONTAINS
          END IF
       END DO
 
-      ! do packing, one contiguous x row at a time
+      ! do packing, one contiguous x row at a time via non-aliasing helper
 !$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(k,z,y,x1,x2,nx,ny), &
 !$OMP             SHARED(pw,rs,send_tasks,send_sizes,send_bufs,self_direct,my_rs_rank)
       DO i = 0, rs%desc%group_size - 1
          IF (send_sizes(i) == 0 .OR. (self_direct .AND. i == my_rs_rank)) CYCLE
-         x1 = send_tasks(i, 1)
-         x2 = send_tasks(i, 2)
-         nx = x2 - x1 + 1
-         ny = send_tasks(i, 4) - send_tasks(i, 3) + 1
-         DO z = send_tasks(i, 5), send_tasks(i, 6)
-            DO y = send_tasks(i, 3), send_tasks(i, 4)
-               k = ((z - send_tasks(i, 5))*ny + (y - send_tasks(i, 3)))*nx
-               send_bufs(i)%array(k + 1:k + nx) = pw%array(x1:x2, y, z)
-            END DO
-         END DO
+         CALL pack_3d_box(pw%array, LBOUND(pw%array, 1), LBOUND(pw%array, 2), LBOUND(pw%array, 3), &
+                          send_tasks(i, 1), send_tasks(i, 2), &
+                          send_tasks(i, 3), send_tasks(i, 4), &
+                          send_tasks(i, 5), send_tasks(i, 6), send_bufs(i)%array)
       END DO
 !$OMP END PARALLEL DO
 
@@ -1617,16 +1670,11 @@ CONTAINS
          IF (.NOT. ASSOCIATED(recv_bufs(i)%array)) CYCLE
 
          CALL mp_waitany(recv_reqs, completed)
-         x1 = recv_tasks(completed - 1, 1)
-         x2 = recv_tasks(completed - 1, 2)
-         nx = x2 - x1 + 1
-         ny = recv_tasks(completed - 1, 4) - recv_tasks(completed - 1, 3) + 1
-         DO z = recv_tasks(completed - 1, 5), recv_tasks(completed - 1, 6)
-            DO y = recv_tasks(completed - 1, 3), recv_tasks(completed - 1, 4)
-               k = ((z - recv_tasks(completed - 1, 5))*ny + (y - recv_tasks(completed - 1, 3)))*nx
-               rs%r(x1:x2, y, z) = recv_bufs(completed - 1)%array(k + 1:k + nx)
-            END DO
-         END DO
+         CALL unpack_3d_box(recv_bufs(completed - 1)%array, rs%r, &
+                            LBOUND(rs%r, 1), LBOUND(rs%r, 2), LBOUND(rs%r, 3), &
+                            recv_tasks(completed - 1, 1), recv_tasks(completed - 1, 2), &
+                            recv_tasks(completed - 1, 3), recv_tasks(completed - 1, 4), &
+                            recv_tasks(completed - 1, 5), recv_tasks(completed - 1, 6))
       END DO
 
       CALL mp_waitall(send_reqs)

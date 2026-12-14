@@ -884,8 +884,8 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
   }
 }
 
-#define GRID_GENERAL_STACK_1D_SUM 1536
-#define GRID_GENERAL_STACK_2D_TOTAL 4096
+#define GRID_GENERAL_STACK_1D_SUM 384
+#define GRID_GENERAL_STACK_2D_TOTAL 1024
 
 static inline bool grid_size_mul_overflow(const size_t a, const size_t b,
                                           size_t *out) {
@@ -1069,14 +1069,15 @@ general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
   //
   const double dj = (double)j - gp[1];
   const double dk = (double)k - gp[2];
-  double a = 0.0, b_half = 0.0, c = 0.0;
-  for (int i = 0; i < 3; i++) {
-    const double w = dj * dh[1][i] + dk * dh[2][i];
-    a += dh[0][i] * dh[0][i];
-    b_half += w * dh[0][i];
-    c += w * w;
-  }
-  const double d_quarter = b_half * b_half - a * (c - radius * radius);
+  const double w0 = dj * dh[1][0] + dk * dh[2][0];
+  const double w1 = dj * dh[1][1] + dk * dh[2][1];
+  const double w2 = dj * dh[1][2] + dk * dh[2][2];
+  const double a =
+      dh[0][0] * dh[0][0] + dh[0][1] * dh[0][1] + dh[0][2] * dh[0][2];
+  const double b_half = w0 * dh[0][0] + w1 * dh[0][1] + w2 * dh[0][2];
+  const double c = w0 * w0 + w1 * w1 + w2 * w2;
+  const double r2_max = radius * radius;
+  const double d_quarter = b_half * b_half - a * (c - r2_max);
 
   if (!(0.0 < d_quarter) || !(a > 0.0)) {
     return false;
@@ -1087,16 +1088,49 @@ general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
   const double xmax = gp[0] + (-b_half + sqrt_dq) * inv_a;
   const double lo = (double)index_min_i;
   const double hi = (double)index_max_i;
-  if (!(xmin <= hi && xmax >= lo)) {
+  if (!(xmin <= hi + 1.0 && xmax >= lo - 1.0)) {
     return false;
   }
-  const double cmin = (xmin < lo) ? lo : ceil(xmin);
-  const double cmax = (xmax > hi) ? hi : floor(xmax);
-  if (!(cmin <= cmax) || cmin > hi || cmax < lo) {
+  int64_t imin_i = (xmin < lo)
+                       ? (int64_t)index_min_i
+                       : ((xmin > hi) ? ((int64_t)index_max_i + 1)
+                                      : (int64_t)ceil(xmin));
+  int64_t imax_i = (xmax > hi)
+                       ? (int64_t)index_max_i
+                       : ((xmax < lo) ? ((int64_t)index_min_i - 1)
+                                      : (int64_t)floor(xmax));
+  // Re-check adjacent integer endpoints only when a root lies within rounding
+  // tolerance of an integer, so exact spherical boundaries are never dropped.
+  if (__builtin_expect(imin_i > (int64_t)index_min_i &&
+                           (xmin - (double)(imin_i - 1)) <=
+                               1e-9 * (fabs(xmin) + 1.0),
+                       0)) {
+    const double t = (double)(imin_i - 1) - gp[0];
+    const double r0 = t * dh[0][0] + w0;
+    const double r1 = t * dh[0][1] + w1;
+    const double r2 = t * dh[0][2] + w2;
+    if (r0 * r0 + r1 * r1 + r2 * r2 <= r2_max) {
+      imin_i--;
+    }
+  }
+  if (__builtin_expect(imax_i < (int64_t)index_max_i &&
+                           ((double)(imax_i + 1) - xmax) <=
+                               1e-9 * (fabs(xmax) + 1.0),
+                       0)) {
+    const double t = (double)(imax_i + 1) - gp[0];
+    const double r0 = t * dh[0][0] + w0;
+    const double r1 = t * dh[0][1] + w1;
+    const double r2 = t * dh[0][2] + w2;
+    if (r0 * r0 + r1 * r1 + r2 * r2 <= r2_max) {
+      imax_i++;
+    }
+  }
+  if (imin_i > imax_i || imin_i > (int64_t)index_max_i ||
+      imax_i < (int64_t)index_min_i) {
     return false;
   }
-  *ismin = (int64_t)cmin;
-  *ismax = (int64_t)cmax;
+  *ismin = imin_i;
+  *ismax = imax_i;
   return true;
 }
 
@@ -1413,7 +1447,7 @@ static inline void general_c000_to_grid_diag(
         const double *grid_line = &grid[base + (size_t)ig];
         double part[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         int m = 0;
-        for (; m + 8 <= n; m += 8) {
+        for (; m <= n - 8; m += 8) {
           for (int l = 0; l < 8; l++) {
             part[l] += grid_line[m + l] * exp_line[m + l];
           }
@@ -1439,7 +1473,101 @@ static inline void general_c000_to_grid_diag(
 #endif
   }
 
-  free(exp_heap);
+  if (exp_heap != NULL) {
+    free(exp_heap);
+  }
+}
+
+/*******************************************************************************
+ * \brief Non-diagonal / lp > 0 path of general_cijk_to_grid using 2D exp
+ *        tables. Kept out of general_cijk_to_grid's frame so the lp == 0
+ *        diagonal fast path avoids reserving the 2D stack buffer.
+ ******************************************************************************/
+static void general_cijk_to_grid_2d(
+    const int lp, const double zetp, const double dh[3][3], const double gp[3],
+    const int npts_local[3], const int index_min[3], const int index_max[3],
+    const size_t range_i, const size_t range_j, const size_t range_k,
+    const int map_i[], const int map_j[], const int map_k[],
+    const int sections_i[], const int sections_j[], const int sections_k[],
+    const double radius, GRID_CONST_WHEN_COLLOCATE double *cijk,
+    GRID_CONST_WHEN_INTEGRATE double *grid, uint8_t *touched_z,
+    int *map_heap) {
+  size_t sz_ij = 0, sz_jk = 0, sz_ki = 0, sz_tmp = 0, sz_total = 0;
+  if (grid_size_mul_overflow(range_i, range_j, &sz_ij) ||
+      grid_size_mul_overflow(range_j, range_k, &sz_jk) ||
+      grid_size_mul_overflow(range_k, range_i, &sz_ki) ||
+      grid_size_add_overflow(sz_ij, sz_jk, &sz_tmp) ||
+      grid_size_add_overflow(sz_tmp, sz_ki, &sz_total)) {
+    if (map_heap != NULL) {
+      free(map_heap);
+    }
+    fprintf(stderr, "Error: Cube 2D exp table size overflow.\n");
+    abort();
+  }
+  double exp_2d_stack[GRID_GENERAL_STACK_2D_TOTAL];
+  double *exp_2d_heap = NULL;
+  double *exp_2d_buf = exp_2d_stack;
+  if (sz_total > GRID_GENERAL_STACK_2D_TOTAL) {
+    size_t bytes = 0;
+    if (grid_size_mul_overflow(sz_total, sizeof(double), &bytes)) {
+      if (map_heap != NULL) {
+        free(map_heap);
+      }
+      fprintf(stderr, "Error: Cube 2D exp table byte size overflow.\n");
+      abort();
+    }
+    exp_2d_heap = (double *)malloc(bytes);
+    if (exp_2d_heap == NULL) {
+      if (map_heap != NULL) {
+        free(map_heap);
+      }
+      fprintf(stderr, "Error: Out of memory allocating 2D exp tables.\n");
+      abort();
+    }
+    exp_2d_buf = exp_2d_heap;
+  }
+  double *exp_ij = exp_2d_buf;
+  double *exp_jk = exp_ij + sz_ij;
+  double *exp_ki = exp_jk + sz_jk;
+
+  general_fill_exp_table(0, 1, index_min, index_max, zetp, dh, gp, exp_ij);
+  general_fill_exp_table(1, 2, index_min, index_max, zetp, dh, gp, exp_jk);
+  general_fill_exp_table(2, 0, index_min, index_max, zetp, dh, gp, exp_ki);
+
+  const int cij_size = (lp + 1) * (lp + 1);
+  double cij[cij_size];
+#if (GRID_DO_COLLOCATE)
+  const size_t plane_size = (size_t)npts_local[0] * (size_t)npts_local[1];
+#else
+  (void)touched_z;
+#endif
+  for (int64_t k = index_min[2]; k <= index_max[2]; k++) {
+    const int64_t rk = k - (int64_t)index_min[2];
+    const int kg = map_k[rk];
+    if (kg < 0) {
+      k += sections_k[rk]; // skip over out-of-bounds indicies
+      continue;
+    }
+
+    memset(cij, 0, cij_size * sizeof(double));
+
+#if (GRID_DO_COLLOCATE)
+    general_cijk_to_cij(lp, (double)k - gp[2], cijk, cij);
+    ensure_z_plane_zeroed(grid, plane_size, touched_z, kg);
+    general_cij_to_grid(lp, k, kg, npts_local, index_min, index_max, map_i,
+                        map_j, sections_i, sections_j, dh, gp, radius, exp_ij,
+                        exp_jk, exp_ki, cij, grid);
+#else
+    general_cij_to_grid(lp, k, kg, npts_local, index_min, index_max, map_i,
+                        map_j, sections_i, sections_j, dh, gp, radius, exp_ij,
+                        exp_jk, exp_ki, cij, grid);
+    general_cijk_to_cij(lp, (double)k - gp[2], cijk, cij);
+#endif
+  }
+
+  if (exp_2d_heap != NULL) {
+    free(exp_2d_heap);
+  }
 }
 
 /*******************************************************************************
@@ -1593,7 +1721,9 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
   // Nothing to do if the cube misses the local bounds along any axis. This
   // leaves touched_z unchanged, as no Z-plane would receive a contribution.
   if (!inbounds_i || !inbounds_j || !inbounds_k) {
-    free(map_heap);
+    if (map_heap != NULL) {
+      free(map_heap);
+    }
     return;
   }
 
@@ -1604,84 +1734,20 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
     general_c000_to_grid_diag(zetp, dh, gp, npts_local, index_min, index_max,
                               map_i, map_j, map_k, sections_i, sections_j,
                               sections_k, radius, cijk, grid, touched_z);
-    free(map_heap);
+    if (map_heap != NULL) {
+      free(map_heap);
+    }
     return;
   }
 
-  // Precompute 2D exponentials (stack fast path, heap fallback for large cubes).
-  size_t sz_ij = 0, sz_jk = 0, sz_ki = 0, sz_tmp = 0, sz_total = 0;
-  if (grid_size_mul_overflow(range_i, range_j, &sz_ij) ||
-      grid_size_mul_overflow(range_j, range_k, &sz_jk) ||
-      grid_size_mul_overflow(range_k, range_i, &sz_ki) ||
-      grid_size_add_overflow(sz_ij, sz_jk, &sz_tmp) ||
-      grid_size_add_overflow(sz_tmp, sz_ki, &sz_total)) {
+  general_cijk_to_grid_2d(lp, zetp, dh, gp, npts_local, index_min, index_max,
+                          range_i, range_j, range_k, map_i, map_j, map_k,
+                          sections_i, sections_j, sections_k, radius, cijk,
+                          grid, touched_z, map_heap);
+
+  if (map_heap != NULL) {
     free(map_heap);
-    fprintf(stderr, "Error: Cube 2D exp table size overflow.\n");
-    abort();
   }
-  double exp_2d_stack[GRID_GENERAL_STACK_2D_TOTAL];
-  double *exp_2d_heap = NULL;
-  double *exp_2d_buf = exp_2d_stack;
-  if (sz_total > GRID_GENERAL_STACK_2D_TOTAL) {
-    size_t bytes = 0;
-    if (grid_size_mul_overflow(sz_total, sizeof(double), &bytes)) {
-      free(map_heap);
-      fprintf(stderr, "Error: Cube 2D exp table byte size overflow.\n");
-      abort();
-    }
-    exp_2d_heap = (double *)malloc(bytes);
-    if (exp_2d_heap == NULL) {
-      free(map_heap);
-      fprintf(stderr, "Error: Out of memory allocating 2D exp tables.\n");
-      abort();
-    }
-    exp_2d_buf = exp_2d_heap;
-  }
-  double *exp_ij = exp_2d_buf;
-  double *exp_jk = exp_ij + sz_ij;
-  double *exp_ki = exp_jk + sz_jk;
-
-  general_fill_exp_table(0, 1, index_min, index_max, zetp, dh, gp, exp_ij);
-  general_fill_exp_table(1, 2, index_min, index_max, zetp, dh, gp, exp_jk);
-  general_fill_exp_table(2, 0, index_min, index_max, zetp, dh, gp, exp_ki);
-
-  // go over the grid, but cycle if the point is not within the radius
-  const int cij_size = (lp + 1) * (lp + 1);
-  double cij[cij_size];
-#if (GRID_DO_COLLOCATE)
-  const size_t plane_size = (size_t)npts_local[0] * (size_t)npts_local[1];
-#else
-  (void)touched_z;
-#endif
-  for (int64_t k = index_min[2]; k <= index_max[2]; k++) {
-    const int64_t rk = k - (int64_t)index_min[2];
-    const int kg = map_k[rk];
-    if (kg < 0) {
-      k += sections_k[rk]; // skip over out-of-bounds indicies
-      continue;
-    }
-
-    // zero coef_xyt
-    memset(cij, 0, cij_size * sizeof(double));
-
-#if (GRID_DO_COLLOCATE)
-    // collocate
-    general_cijk_to_cij(lp, (double)k - gp[2], cijk, cij);
-    ensure_z_plane_zeroed(grid, plane_size, touched_z, kg);
-    general_cij_to_grid(lp, k, kg, npts_local, index_min, index_max, map_i,
-                        map_j, sections_i, sections_j, dh, gp, radius, exp_ij,
-                        exp_jk, exp_ki, cij, grid);
-#else
-    // integrate
-    general_cij_to_grid(lp, k, kg, npts_local, index_min, index_max, map_i,
-                        map_j, sections_i, sections_j, dh, gp, radius, exp_ij,
-                        exp_jk, exp_ki, cij, grid);
-    general_cijk_to_cij(lp, (double)k - gp[2], cijk, cij);
-#endif
-  }
-
-  free(exp_2d_heap);
-  free(map_heap);
 }
 
 /*******************************************************************************

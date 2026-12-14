@@ -1555,8 +1555,10 @@ void cp2k_vdw_accum_pot_plane_b8(
 #define VDW_PI 3.14159265358979323846264338
 #define VDW_C_KF 3.09366772628013598e+00   // (3*pi^2)^(1/3)
 #define VDW_C_RS 6.20350490899399976e-01   // (3/(4*pi))^(1/3)
-#define VDW_CBRT2 1.25992104989487319e+00  // 2^(1/3)
-#define VDW_CBRT4 1.58740105196819958e+00  // 4^(1/3)
+#define VDW_CBRT2 1.25992104989487319e+00     // hi(2^(1/3))
+#define VDW_CBRT2_LO (-2.58993337530050692e-17) // lo(2^(1/3))
+#define VDW_CBRT4 1.58740105196819958e+00     // hi(4^(1/3))
+#define VDW_CBRT4_LO (-1.08690081941978230e-16) // lo(4^(1/3))
 #define VDW_INV_LN2 1.44269504088896339e+00
 #define VDW_LN2_HI 6.93147180485539138e-01 // bottom 20 mantissa bits zero
 #define VDW_LN2_LO 7.44061711001239685e-11
@@ -1568,7 +1570,9 @@ void cp2k_vdw_accum_pot_plane_b8(
 #define VDW_LDA_B4 0.49294
 
 // Degree-5 Chebyshev approximation of m^(1/3) on [1, 2]; max rel err < 1.8e-6,
-// refined to <= 2 ULP by one Halley iteration on m in [1, 2).
+// refined by one Dekker-compensated residual Halley iteration on m in [1, 2)
+// and hi+lo 2^(r/3) scaling (measured max <= 1 ULP vs true x^(1/3) and <= 3 ULP
+// vs glibc cbrt across 1,048,576 random normal doubles on AVX-512 and AVX2).
 #define VDW_CBRT_P0 4.75146936240594231e-01
 #define VDW_CBRT_P1 8.31743144241996801e-01
 #define VDW_CBRT_P2 (-4.60297726761411674e-01)
@@ -1642,12 +1646,14 @@ static inline __m512d vdw_cbrt_avx512(const __m512d x) {
                                       _mm512_set1_pd(VDW_CBRT_P4));
   __m512d y = _mm512_fmadd_pd(m4, p45, _mm512_fmadd_pd(m2, p23, p01));
 
-  // One Halley iteration on m in [1, 2): y *= (y^3 + 2m) / (2y^3 + m)
-  const __m512d y3 = _mm512_mul_pd(_mm512_mul_pd(y, y), y);
-  const __m512d two = _mm512_set1_pd(2.0);
-  const __m512d num = _mm512_fmadd_pd(two, m, y3);
-  const __m512d den = _mm512_fmadd_pd(two, y3, m);
-  y = _mm512_mul_pd(y, _mm512_div_pd(num, den));
+  // One Dekker-compensated residual Halley iteration on m in [1, 2):
+  // corr = y * (y^3 - m) / (2*y^3 + m) with exact y^2 = y2 + y2_lo.
+  const __m512d y2 = _mm512_mul_pd(y, y);
+  const __m512d y2_lo = _mm512_fmsub_pd(y, y, y2);
+  const __m512d y3 = _mm512_mul_pd(y2, y);
+  const __m512d res_m = _mm512_fmadd_pd(y, y2_lo, _mm512_fmsub_pd(y2, y, m));
+  const __m512d den = _mm512_fmadd_pd(_mm512_set1_pd(2.0), y3, m);
+  const __m512d corr = _mm512_mul_pd(y, _mm512_div_pd(res_m, den));
 
   // Exact biased exponent division by 3 (1023 = 3 * 341): eu = 3*q + r
   const __m512i eu_safe = _mm512_mask_mov_epi64(_mm512_set1_epi64(1023), m_ok, eu);
@@ -1657,9 +1663,15 @@ static inline __m512d vdw_cbrt_avx512(const __m512d x) {
   const __m512i r = _mm512_sub_epi64(eu_safe, q3);
   const __m512d scale_r = _mm512_permutexvar_pd(
       r, _mm512_setr_pd(1.0, VDW_CBRT2, VDW_CBRT4, 1.0, 1.0, 1.0, 1.0, 1.0));
+  const __m512d scale_r_lo = _mm512_permutexvar_pd(
+      r, _mm512_setr_pd(0.0, VDW_CBRT2_LO, VDW_CBRT4_LO, 0.0, 0.0, 0.0, 0.0, 0.0));
   const __m512d pow2q = _mm512_castsi512_pd(
       _mm512_slli_epi64(_mm512_add_epi64(q, _mm512_set1_epi64(682)), 52));
-  __m512d res = _mm512_mul_pd(_mm512_mul_pd(y, scale_r), pow2q);
+  const __m512d p_hi = _mm512_mul_pd(y, scale_r);
+  const __m512d p_lo = _mm512_fmsub_pd(y, scale_r, p_hi);
+  const __m512d scaled = _mm512_add_pd(
+      p_hi, _mm512_fmadd_pd(y, scale_r_lo, _mm512_fnmadd_pd(corr, scale_r, p_lo)));
+  __m512d res = _mm512_mul_pd(scaled, pow2q);
 
   if (__builtin_expect(m_spec != 0, 0)) {
     double xin[8], rout[8];
@@ -1803,11 +1815,14 @@ static inline __m256d vdw_cbrt_avx2(const __m256d x) {
                                       _mm256_set1_pd(VDW_CBRT_P4));
   __m256d y = _mm256_fmadd_pd(m4, p45, _mm256_fmadd_pd(m2, p23, p01));
 
-  const __m256d y3 = _mm256_mul_pd(_mm256_mul_pd(y, y), y);
-  const __m256d two = _mm256_set1_pd(2.0);
-  const __m256d num = _mm256_fmadd_pd(two, m, y3);
-  const __m256d den = _mm256_fmadd_pd(two, y3, m);
-  y = _mm256_mul_pd(y, _mm256_div_pd(num, den));
+  // One Dekker-compensated residual Halley iteration on m in [1, 2):
+  // corr = y * (y^3 - m) / (2*y^3 + m) with exact y^2 = y2 + y2_lo.
+  const __m256d y2 = _mm256_mul_pd(y, y);
+  const __m256d y2_lo = _mm256_fmsub_pd(y, y, y2);
+  const __m256d y3 = _mm256_mul_pd(y2, y);
+  const __m256d res_m = _mm256_fmadd_pd(y, y2_lo, _mm256_fmsub_pd(y2, y, m));
+  const __m256d den = _mm256_fmadd_pd(_mm256_set1_pd(2.0), y3, m);
+  const __m256d corr = _mm256_mul_pd(y, _mm256_div_pd(res_m, den));
 
   const __m256i eu_safe = _mm256_or_si256(
       _mm256_and_si256(m_ok_i, eu),
@@ -1823,9 +1838,16 @@ static inline __m256d vdw_cbrt_avx2(const __m256d x) {
   __m256d scale_r =
       _mm256_blendv_pd(_mm256_set1_pd(1.0), _mm256_set1_pd(VDW_CBRT2), m_r1);
   scale_r = _mm256_blendv_pd(scale_r, _mm256_set1_pd(VDW_CBRT4), m_r2);
+  __m256d scale_r_lo =
+      _mm256_blendv_pd(_mm256_setzero_pd(), _mm256_set1_pd(VDW_CBRT2_LO), m_r1);
+  scale_r_lo = _mm256_blendv_pd(scale_r_lo, _mm256_set1_pd(VDW_CBRT4_LO), m_r2);
   const __m256d pow2q = _mm256_castsi256_pd(
       _mm256_slli_epi64(_mm256_add_epi64(q, _mm256_set1_epi64x(682)), 52));
-  __m256d res = _mm256_mul_pd(_mm256_mul_pd(y, scale_r), pow2q);
+  const __m256d p_hi = _mm256_mul_pd(y, scale_r);
+  const __m256d p_lo = _mm256_fmsub_pd(y, scale_r, p_hi);
+  const __m256d scaled = _mm256_add_pd(
+      p_hi, _mm256_fmadd_pd(y, scale_r_lo, _mm256_fnmadd_pd(corr, scale_r, p_lo)));
+  __m256d res = _mm256_mul_pd(scaled, pow2q);
 
   if (__builtin_expect(ok_bits != 0xF, 0)) {
     double xin[4], rout[4];
@@ -1943,6 +1965,82 @@ static inline __m256d vdw_exp_avx2(const __m256d x) {
 
 #endif
 
+// Exact original Fortran sequence for rare boundary/extreme lanes:
+// - saturation boundary exponent in [35, 40] (around 54*ln(2) ~ 37.43 where
+//   1 - exp(-exponent) transitions to 1.0 and controls q0 /= q_cut for hpot),
+// - |q / q_cut| >= 1e24 or non-finite (where factored (1+a)(1+a^2)(1+a^4+a^8)
+//   could overflow earlier than the Fortran summation loop).
+#if defined(__GNUC__)
+__attribute__((noinline, cold))
+#endif
+static void vdw_get_q0_vdw_exact_point(const double rho, const double gxi,
+                                       const double gyi, const double gzi,
+                                       const double q_cut, const double q_min,
+                                       const double Z_ab, const double epsr,
+                                       double *q0_out, double *dr_out,
+                                       double *dg_out) {
+  if (rho < epsr) {
+    *q0_out = q_cut;
+    *dr_out = 0.0;
+    *dg_out = 0.0;
+    return;
+  }
+  const double kF = pow(3.0 * VDW_PI * VDW_PI * rho, 1.0 / 3.0);
+  const double r_s = pow(3.0 / (4.0 * VDW_PI * rho), 1.0 / 3.0);
+  const double sqrt_r_s = sqrt(r_s);
+  const double g2 = gxi * gxi + gyi * gyi + gzi * gzi;
+  const double grad_corr = (-Z_ab) / (36.0 * kF * (rho * rho)) * g2;
+  const double lda1 = 8.0 * VDW_PI / 3.0 * (VDW_LDA_A * (1.0 + VDW_LDA_A1 * r_s));
+  const double lda2 =
+      2.0 * VDW_LDA_A *
+      (VDW_LDA_B1 * sqrt_r_s + VDW_LDA_B2 * r_s +
+       VDW_LDA_B3 * r_s * sqrt_r_s + VDW_LDA_B4 * r_s * r_s);
+  const double log_term = log(1.0 + 1.0 / lda2);
+  const double q = kF + lda1 * log_term + grad_corr;
+  const double alpha = q / q_cut;
+  double deriv = 0.0, mult = 1.0, exponent = 0.0;
+  for (int m = 1; m <= 12; m++) {
+    deriv += mult;
+    mult *= alpha;
+    exponent += mult / (double)m;
+  }
+  const double exp_neg = exp(-exponent);
+  double q0_val = q_cut * (1.0 - exp_neg);
+  const double dq0_dq = deriv * exp_neg;
+  if (q0_val < q_min) {
+    q0_val = q_min;
+  }
+  *q0_out = q0_val;
+  *dr_out = dq0_dq *
+            (kF / 3.0 - 7.0 / 3.0 * grad_corr -
+             8.0 * VDW_PI / 9.0 * VDW_LDA_A * VDW_LDA_A1 * r_s * log_term +
+             lda1 / (lda2 * (1.0 + lda2)) *
+                 (2.0 * VDW_LDA_A *
+                  (VDW_LDA_B1 / 6.0 * sqrt_r_s + VDW_LDA_B2 / 3.0 * r_s +
+                   VDW_LDA_B3 / 2.0 * r_s * sqrt_r_s +
+                   2.0 * VDW_LDA_B4 / 3.0 * r_s * r_s)));
+  *dg_out = rho * dq0_dq * 2.0 * (-Z_ab) / (36.0 * kF * (rho * rho));
+}
+
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
+#if defined(__GNUC__)
+__attribute__((noinline, cold))
+#endif
+static void vdw_get_q0_vdw_exact_lanes(
+    const unsigned mask, const int nlane, const double q_cut,
+    const double q_min, const double Z_ab, const double epsr,
+    const double *total_rho, const double *gx, const double *gy,
+    const double *gz, double *q0, double *dq0_drho, double *dq0_dgradrho) {
+  for (int l = 0; l < nlane; l++) {
+    if ((mask >> l) & 1U) {
+      vdw_get_q0_vdw_exact_point(total_rho[l], gx[l], gy[l], gz[l], q_cut,
+                                 q_min, Z_ab, epsr, q0 + l, dq0_drho + l,
+                                 dq0_dgradrho + l);
+    }
+  }
+}
+#endif
+
 static inline void vdw_get_q0_vdw_scalar(
     int i, const int n, const double q_cut, const double q_min,
     const double Z_ab, const double epsr, const double *restrict total_rho,
@@ -1995,6 +2093,11 @@ static inline void vdw_get_q0_vdw_scalar(
 
     const double q = kF + MULADD(lda1, log_term, grad_corr);
     const double a = q * inv_q_cut;
+    if (__builtin_expect(!(fabs(a) < 1.0e24), 0)) {
+      vdw_get_q0_vdw_exact_point(rho, gxi, gyi, gzi, q_cut, q_min, Z_ab, epsr,
+                                 q0 + i, dq0_drho + i, dq0_dgradrho + i);
+      continue;
+    }
     const double a2 = a * a;
     const double a4 = a2 * a2;
     const double a8 = a4 * a4;
@@ -2003,6 +2106,11 @@ static inline void vdw_get_q0_vdw_scalar(
     const double p2 =
         MULADD(a2, MULADD(inv12, a, inv11), MULADD(inv10, a, inv9));
     const double exponent = a * MULADD(a8, p2, MULADD(a4, p1, p0));
+    if (__builtin_expect(exponent >= 35.0 && exponent <= 40.0, 0)) {
+      vdw_get_q0_vdw_exact_point(rho, gxi, gyi, gzi, q_cut, q_min, Z_ab, epsr,
+                                 q0 + i, dq0_drho + i, dq0_dgradrho + i);
+      continue;
+    }
     const double dq0_dq_poly = (1.0 + a) * (1.0 + a2) * (1.0 + a4 + a8);
 
     const double exp_neg = exp(-exponent);
@@ -2169,6 +2277,19 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
       _mm512_storeu_pd(q0 + i, _mm512_mask_blend_pd(m_vac, vq0, v_qcut));
       _mm512_storeu_pd(dq0_drho + i, _mm512_maskz_mov_pd(m_act, vdr));
       _mm512_storeu_pd(dq0_dgradrho + i, _mm512_maskz_mov_pd(m_act, vdg));
+
+      const __mmask8 m_a_ok =
+          _mm512_cmp_pd_mask(a, _mm512_set1_pd(-1.0e24), _CMP_GT_OQ) &
+          _mm512_cmp_pd_mask(a, _mm512_set1_pd(1.0e24), _CMP_LT_OQ);
+      const __mmask8 m_sat =
+          _mm512_cmp_pd_mask(exponent, _mm512_set1_pd(35.0), _CMP_GE_OQ) &
+          _mm512_cmp_pd_mask(exponent, _mm512_set1_pd(40.0), _CMP_LE_OQ);
+      const __mmask8 m_edge = m_act & ((__mmask8)(~m_a_ok) | m_sat);
+      if (__builtin_expect(m_edge != 0, 0)) {
+        vdw_get_q0_vdw_exact_lanes((unsigned)m_edge, 8, q_cut, q_min, Z_ab,
+                                   epsr, total_rho + i, gx + i, gy + i, gz + i,
+                                   q0 + i, dq0_drho + i, dq0_dgradrho + i);
+      }
     }
   }
 #elif defined(__AVX2__) && defined(__FMA__)
@@ -2299,6 +2420,21 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
       _mm256_storeu_pd(q0 + i, _mm256_blendv_pd(vq0, v_qcut, m_vac));
       _mm256_storeu_pd(dq0_drho + i, _mm256_andnot_pd(m_vac, vdr));
       _mm256_storeu_pd(dq0_dgradrho + i, _mm256_andnot_pd(m_vac, vdg));
+
+      const __m256d m_a_ok = _mm256_and_pd(
+          _mm256_cmp_pd(a, _mm256_set1_pd(-1.0e24), _CMP_GT_OQ),
+          _mm256_cmp_pd(a, _mm256_set1_pd(1.0e24), _CMP_LT_OQ));
+      const __m256d m_sat = _mm256_and_pd(
+          _mm256_cmp_pd(exponent, _mm256_set1_pd(35.0), _CMP_GE_OQ),
+          _mm256_cmp_pd(exponent, _mm256_set1_pd(40.0), _CMP_LE_OQ));
+      const int edge_bits =
+          (~_mm256_movemask_pd(m_vac)) &
+          ((~_mm256_movemask_pd(m_a_ok) | _mm256_movemask_pd(m_sat)) & 0xF);
+      if (__builtin_expect(edge_bits != 0, 0)) {
+        vdw_get_q0_vdw_exact_lanes((unsigned)edge_bits, 4, q_cut, q_min, Z_ab,
+                                   epsr, total_rho + i, gx + i, gy + i, gz + i,
+                                   q0 + i, dq0_drho + i, dq0_dgradrho + i);
+      }
     }
   }
 #endif
