@@ -924,8 +924,8 @@ static inline void vdw_spline_theta_b8_scalar(
     const double q_hi = q_mesh[hi0];
     const double inv = tab[VDW_TAB_W * lo0 + 0];
     const double c26 = tab[VDW_TAB_W * lo0 + 2];
-    const double a = (q_hi - q0_val) * inv;
-    const double b = (q0_val - q_lo) * inv;
+    const double a = (q0_val == q_lo) ? 1.0 : (q_hi - q0_val) * inv;
+    const double b = (q0_val == q_hi) ? 1.0 : (q0_val - q_lo) * inv;
     const double c = ((a * a) * a - a) * c26;
     const double d = ((b * b) * b - b) * c26;
     const double y_lo = (ch0 == lo0) ? 1.0 : 0.0;
@@ -974,8 +974,8 @@ static inline void vdw_accum_pot_b8_scalar(
     const double inv = tab[VDW_TAB_W * lo0 + 0];
     const double dq_6 = tab[VDW_TAB_W * lo0 + 1];
     const double c26 = tab[VDW_TAB_W * lo0 + 2];
-    const double a = (q_hi - q0_val) * inv;
-    const double b = (q0_val - q_lo) * inv;
+    const double a = (q0_val == q_lo) ? 1.0 : (q_hi - q0_val) * inv;
+    const double b = (q0_val == q_hi) ? 1.0 : (q0_val - q_lo) * inv;
     const double a2 = a * a;
     const double b2 = b * b;
     const double c = (a2 * a - a) * c26;
@@ -1224,8 +1224,12 @@ void cp2k_vdw_spline_theta_plane_b8(
       vdw_lookup8(in_regs, &rt, q_mesh, d2y_ch, tab, lo0, &q_lo, &q_hi, &d2_lo,
                   &d2_hi, &inv, &dq_6v, &c26);
       (void)dq_6v;
-      const __m512d a = _mm512_mul_pd(_mm512_sub_pd(q_hi, vq0), inv);
-      const __m512d b = _mm512_mul_pd(_mm512_sub_pd(vq0, q_lo), inv);
+      const __m512d a = _mm512_mask_mov_pd(
+          _mm512_mul_pd(_mm512_sub_pd(q_hi, vq0), inv),
+          _mm512_cmp_pd_mask(vq0, q_lo, _CMP_EQ_OQ), v_one);
+      const __m512d b = _mm512_mask_mov_pd(
+          _mm512_mul_pd(_mm512_sub_pd(vq0, q_lo), inv),
+          _mm512_cmp_pd_mask(vq0, q_hi, _CMP_EQ_OQ), v_one);
       const __m512d c = _mm512_mul_pd(
           _mm512_sub_pd(_mm512_mul_pd(_mm512_mul_pd(a, a), a), a), c26);
       const __m512d d = _mm512_mul_pd(
@@ -1281,8 +1285,12 @@ void cp2k_vdw_spline_theta_plane_b8(
       vdw_rows4(tab, idx, &inv, &dq_6v, &c26);
       (void)dq_6v;
       const __m128i hi0 = _mm_add_epi32(lo0, v_one_i);
-      const __m256d a = _mm256_mul_pd(_mm256_sub_pd(q_hi, vq0), inv);
-      const __m256d b = _mm256_mul_pd(_mm256_sub_pd(vq0, q_lo), inv);
+      const __m256d a = _mm256_blendv_pd(
+          _mm256_mul_pd(_mm256_sub_pd(q_hi, vq0), inv), v_one_d,
+          _mm256_cmp_pd(vq0, q_lo, _CMP_EQ_OQ));
+      const __m256d b = _mm256_blendv_pd(
+          _mm256_mul_pd(_mm256_sub_pd(vq0, q_lo), inv), v_one_d,
+          _mm256_cmp_pd(vq0, q_hi, _CMP_EQ_OQ));
       const __m256d c = _mm256_mul_pd(
           _mm256_sub_pd(_mm256_mul_pd(_mm256_mul_pd(a, a), a), a), c26);
       const __m256d d = _mm256_mul_pd(
@@ -1371,8 +1379,12 @@ void cp2k_vdw_accum_pot_plane_b8(
       __m512d q_lo, q_hi, d2_lo, d2_hi, inv, dq_6v, c26;
       vdw_lookup8(in_regs, &rt, q_mesh, d2y_ch, tab, lo0, &q_lo, &q_hi, &d2_lo,
                   &d2_hi, &inv, &dq_6v, &c26);
-      const __m512d a = _mm512_mul_pd(_mm512_sub_pd(q_hi, vq0), inv);
-      const __m512d b = _mm512_mul_pd(_mm512_sub_pd(vq0, q_lo), inv);
+      const __m512d a = _mm512_mask_mov_pd(
+          _mm512_mul_pd(_mm512_sub_pd(q_hi, vq0), inv),
+          _mm512_cmp_pd_mask(vq0, q_lo, _CMP_EQ_OQ), v_one);
+      const __m512d b = _mm512_mask_mov_pd(
+          _mm512_mul_pd(_mm512_sub_pd(vq0, q_lo), inv),
+          _mm512_cmp_pd_mask(vq0, q_hi, _CMP_EQ_OQ), v_one);
       const __m512d a2 = _mm512_mul_pd(a, a);
       const __m512d b2 = _mm512_mul_pd(b, b);
       const __m512d c =
@@ -1469,8 +1481,12 @@ void cp2k_vdw_accum_pot_plane_b8(
       vdw_pairs4(d2y_ch, idx, &d2_lo, &d2_hi);
       vdw_rows4(tab, idx, &inv, &dq_6v, &c26);
       const __m128i hi0 = _mm_add_epi32(lo0, v_one_i);
-      const __m256d a = _mm256_mul_pd(_mm256_sub_pd(q_hi, vq0), inv);
-      const __m256d b = _mm256_mul_pd(_mm256_sub_pd(vq0, q_lo), inv);
+      const __m256d a = _mm256_blendv_pd(
+          _mm256_mul_pd(_mm256_sub_pd(q_hi, vq0), inv), v_one_d,
+          _mm256_cmp_pd(vq0, q_lo, _CMP_EQ_OQ));
+      const __m256d b = _mm256_blendv_pd(
+          _mm256_mul_pd(_mm256_sub_pd(vq0, q_lo), inv), v_one_d,
+          _mm256_cmp_pd(vq0, q_hi, _CMP_EQ_OQ));
       const __m256d a2 = _mm256_mul_pd(a, a);
       const __m256d b2 = _mm256_mul_pd(b, b);
       const __m256d c =

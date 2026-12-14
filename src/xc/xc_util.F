@@ -64,6 +64,15 @@ MODULE xc_util
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(OUT)                                     :: dst
       END SUBROUTINE cp2k_pack_r2c_pair_dp
+      SUBROUTINE cp2k_pack_r2c_pair_scaled_dp(n, a, b, scale_a, scale_b, sa, sb, dst) &
+         BIND(C, name="cp2k_pack_r2c_pair_scaled_dp")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b, scale_a, scale_b
+         REAL(KIND=C_DOUBLE), VALUE                         :: sa, sb
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(OUT)                                     :: dst
+      END SUBROUTINE cp2k_pack_r2c_pair_scaled_dp
       SUBROUTINE cp2k_unpack_c2r_pair_dp(n, src, a, b, add_mode) &
          BIND(C, name="cp2k_unpack_c2r_pair_dp")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
@@ -73,6 +82,17 @@ MODULE xc_util
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: a, b
          INTEGER(KIND=C_INT), VALUE                         :: add_mode
       END SUBROUTINE cp2k_unpack_c2r_pair_dp
+      SUBROUTINE cp2k_ig_mul_ortho_dp(ng, g_nyq, z_in, z_out, accum) &
+         BIND(C, name="cp2k_ig_mul_ortho_dp")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: ng
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: g_nyq
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: z_in
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(INOUT)                                   :: z_out
+         INTEGER(KIND=C_INT), VALUE                         :: accum
+      END SUBROUTINE cp2k_ig_mul_ortho_dp
    END INTERFACE
 
    INTERFACE xc_pw_derive
@@ -171,6 +191,42 @@ CONTAINS
    END SUBROUTINE xc_pack_r2c_pair
 
 ! **************************************************************************************************
+!> \brief OMP-parallel SIMD fused scaled pack into complex (sa*(scale_a*a), sb*(scale_b*b)).
+!> \param n number of elements
+!> \param a real part source
+!> \param b imag part source
+!> \param scale_a per-element scale for a
+!> \param scale_b per-element scale for b
+!> \param sa global sign/scale for a
+!> \param sb global sign/scale for b
+!> \param c complex destination
+! **************************************************************************************************
+   SUBROUTINE xc_pack_r2c_pair_scaled(n, a, b, scale_a, scale_b, sa, sb, c)
+      INTEGER(KIND=int_8), INTENT(IN)                    :: n
+      REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: a, b, scale_a, scale_b
+      REAL(KIND=dp), INTENT(IN)                          :: sa, sb
+      COMPLEX(KIND=dp), DIMENSION(n), INTENT(OUT)        :: c
+
+      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, tid
+
+      IF (n <= 0_int_8) RETURN
+!$OMP PARALLEL DEFAULT(NONE) SHARED(n, a, b, scale_a, scale_b, sa, sb, c) &
+!$OMP PRIVATE(tid, nth, chunk, i0, i1)
+      tid = 0_int_8
+      nth = 1_int_8
+!$    tid = INT(omp_get_thread_num(), KIND=int_8)
+!$    nth = INT(omp_get_num_threads(), KIND=int_8)
+      chunk = (n + nth - 1_int_8)/nth
+      i0 = tid*chunk + 1_int_8
+      i1 = MIN(n, i0 + chunk - 1_int_8)
+      IF (i1 >= i0) THEN
+         CALL cp2k_pack_r2c_pair_scaled_dp(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
+                                           a(i0), b(i0), scale_a(i0), scale_b(i0), sa, sb, c(i0))
+      END IF
+!$OMP END PARALLEL
+   END SUBROUTINE xc_pack_r2c_pair_scaled
+
+! **************************************************************************************************
 !> \brief OMP-parallel SIMD unpack of a contiguous complex array into two real arrays.
 !> \param n number of elements
 !> \param c complex source
@@ -203,6 +259,43 @@ CONTAINS
       END IF
 !$OMP END PARALLEL
    END SUBROUTINE xc_unpack_c2r_pair
+
+! **************************************************************************************************
+!> \brief OMP-parallel SIMD orthorhombic Nyquist-safe i*G multiplication using contiguous g_nyq.
+!> \param ng number of G vectors
+!> \param g_nyq_dir contiguous Nyquist-zeroed G component along one axis
+!> \param z_in input complex G-space array
+!> \param z_out output complex G-space array (overwritten or accumulated)
+!> \param accum .TRUE. to accumulate (+=), .FALSE. to overwrite (=)
+! **************************************************************************************************
+   SUBROUTINE xc_ig_mul_ortho_cached(ng, g_nyq_dir, z_in, z_out, accum)
+      INTEGER, INTENT(IN)                                :: ng
+      REAL(KIND=dp), DIMENSION(ng), INTENT(IN)           :: g_nyq_dir
+      COMPLEX(KIND=dp), DIMENSION(ng), INTENT(IN)        :: z_in
+      COMPLEX(KIND=dp), DIMENSION(ng), INTENT(INOUT)     :: z_out
+      LOGICAL, INTENT(IN)                                :: accum
+
+      INTEGER(KIND=C_INT)                                :: iaccum
+      INTEGER(KIND=int_8)                                :: chunk, i0, i1, ng8, nth, tid
+
+      IF (ng <= 0) RETURN
+      ng8 = INT(ng, KIND=int_8)
+      iaccum = MERGE(1_C_INT, 0_C_INT, accum)
+!$OMP PARALLEL DEFAULT(NONE) SHARED(ng8, g_nyq_dir, z_in, z_out, iaccum) &
+!$OMP PRIVATE(tid, nth, chunk, i0, i1)
+      tid = 0_int_8
+      nth = 1_int_8
+!$    tid = INT(omp_get_thread_num(), KIND=int_8)
+!$    nth = INT(omp_get_num_threads(), KIND=int_8)
+      chunk = (ng8 + nth - 1_int_8)/nth
+      i0 = tid*chunk + 1_int_8
+      i1 = MIN(ng8, i0 + chunk - 1_int_8)
+      IF (i1 >= i0) THEN
+         CALL cp2k_ig_mul_ortho_dp(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
+                                   g_nyq_dir(i0), z_in(i0), z_out(i0), iaccum)
+      END IF
+!$OMP END PARALLEL
+   END SUBROUTINE xc_ig_mul_ortho_cached
 
 ! **************************************************************************************************
 !> \brief Vectorizable orthorhombic Nyquist-safe i*G multiplication in G space.
@@ -375,8 +468,13 @@ CONTAINS
 
       DO idir = 1, 3
          IF (pw_grid%orthorhombic) THEN
-            CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
-                                 z_g%array, tmp_g%array, .FALSE.)
+            IF (ALLOCATED(pw_grid%g_nyq)) THEN
+               CALL xc_ig_mul_ortho_cached(ng, pw_grid%g_nyq(:, idir), &
+                                           z_g%array, tmp_g%array, .FALSE.)
+            ELSE
+               CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
+                                    z_g%array, tmp_g%array, .FALSE.)
+            END IF
          ELSE
             b1 = twopi*h_inv(1, idir); b2 = twopi*h_inv(2, idir); b3 = twopi*h_inv(3, idir)
             CALL xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, pw_grid%g_hat, pw_grid%g, &
@@ -414,18 +512,21 @@ CONTAINS
 !> \param vxc_b beta XC potential (updated in place)
 ! **************************************************************************************************
    SUBROUTINE xc_pw_divergence_spin_paired(pw_a, pw_b, negated_a, negated_b, tmp_g, vxc_g, &
-                                           pw_pool, vxc_a, vxc_b)
+                                           pw_pool, vxc_a, vxc_b, scale_a, scale_b)
       TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(IN)     :: pw_a, pw_b
       LOGICAL, INTENT(IN)                                :: negated_a, negated_b
       TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: tmp_g, vxc_g
       TYPE(pw_pool_type), INTENT(IN)                     :: pw_pool
       TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: vxc_a, vxc_b
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(IN), OPTIONAL                            :: scale_a, scale_b
 
       CHARACTER(len=*), PARAMETER :: routineN = 'xc_pw_divergence_spin_paired'
 
       INTEGER                                            :: handle, idir, ng
       INTEGER(KIND=int_8)                                :: npts
       INTEGER, DIMENSION(3)                              :: nyq
+      LOGICAL                                            :: has_scale
       REAL(KIND=dp)                                      :: b1, b2, b3, sa, sb
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
       TYPE(pw_c3d_rs_type)                               :: tmp_c
@@ -438,6 +539,8 @@ CONTAINS
       CPASSERT(ASSOCIATED(vxc_a%pw_grid, pw_grid))
       CPASSERT(ASSOCIATED(vxc_b%pw_grid, pw_grid))
       CPASSERT(xc_pw_can_spin_pair(pw_grid))
+      has_scale = PRESENT(scale_a)
+      CPASSERT(has_scale .EQV. PRESENT(scale_b))
 
       CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
       sa = MERGE(1.0_dp, -1.0_dp, negated_a)
@@ -447,6 +550,14 @@ CONTAINS
       CALL pw_pool%create_pw(tmp_c)
       CALL pw_zero(vxc_g)
       npts = SIZE(tmp_c%array, KIND=int_8)
+      IF (has_scale) THEN
+         CPASSERT(SIZE(scale_a, KIND=int_8) == npts)
+         CPASSERT(SIZE(scale_b, KIND=int_8) == npts)
+         IF (npts > 0_int_8) THEN
+            CPASSERT(ALL(LBOUND(scale_a) == LBOUND(tmp_c%array)))
+            CPASSERT(ALL(LBOUND(scale_b) == LBOUND(tmp_c%array)))
+         END IF
+      END IF
 
       DO idir = 1, 3
          CPASSERT(SIZE(pw_a(idir)%array, KIND=int_8) == npts)
@@ -454,14 +565,24 @@ CONTAINS
          IF (npts > 0_int_8) THEN
             CPASSERT(ALL(LBOUND(pw_a(idir)%array) == LBOUND(tmp_c%array)))
             CPASSERT(ALL(LBOUND(pw_b(idir)%array) == LBOUND(tmp_c%array)))
-            CALL xc_pack_r2c_pair(npts, pw_a(idir)%array, pw_b(idir)%array, sa, sb, tmp_c%array)
+            IF (has_scale) THEN
+               CALL xc_pack_r2c_pair_scaled(npts, pw_a(idir)%array, pw_b(idir)%array, &
+                                            scale_a, scale_b, sa, sb, tmp_c%array)
+            ELSE
+               CALL xc_pack_r2c_pair(npts, pw_a(idir)%array, pw_b(idir)%array, sa, sb, tmp_c%array)
+            END IF
          END IF
 
          CALL pw_transfer(tmp_c, tmp_g)
 
          IF (pw_grid%orthorhombic) THEN
-            CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
-                                 tmp_g%array, vxc_g%array, .TRUE.)
+            IF (ALLOCATED(pw_grid%g_nyq)) THEN
+               CALL xc_ig_mul_ortho_cached(ng, pw_grid%g_nyq(:, idir), &
+                                           tmp_g%array, vxc_g%array, .TRUE.)
+            ELSE
+               CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
+                                    tmp_g%array, vxc_g%array, .TRUE.)
+            END IF
          ELSE
             b1 = twopi*h_inv(1, idir); b2 = twopi*h_inv(2, idir); b3 = twopi*h_inv(3, idir)
             CALL xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, pw_grid%g_hat, pw_grid%g, &
