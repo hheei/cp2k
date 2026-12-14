@@ -72,10 +72,35 @@ configure() {
     printf '%s\n' "$args" > "$dir/local.args"
   fi
 }
+dbcsr_extra=()
+if [[ $profile == 2026.2.1-cpu && -d $root/dependencies/fftw-3.3.10 ]]; then
+  if [[ ! -f $deps/lib/libfftw3.so || ${RECONFIGURE:-0} == 1 ]]; then
+    mkdir -p "$build/fftw3"
+    (cd "$build/fftw3" && CC="$cc" F77="$fc" CFLAGS="-O3 $arch" "$root/dependencies/fftw-3.3.10/configure" \
+      --prefix="$deps" --enable-shared --enable-static --enable-openmp --enable-threads \
+      --enable-sse2 --enable-avx --enable-avx2 --enable-avx512 --enable-avx-128-fma \
+      > "$build/fftw3-configure.log" 2>&1 && \
+     make -j "$jobs" > "$build/fftw3-build.log" 2>&1 && \
+     make install > "$build/fftw3-install.log" 2>&1)
+  fi
+fi
+if [[ $profile == 2026.2.1-cpu && -d $root/dependencies/libxs-1.0.0 && -d $root/dependencies/libxsmm-2.0.0 ]]; then
+  configure "$build/libxs" "$root/dependencies/libxs-1.0.0" -DCMAKE_INSTALL_PREFIX="$deps" \
+    -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_Fortran_FLAGS="$farch" -DBUILD_SHARED_LIBS=ON -DLIBXS_FORTRAN=ON
+  cmake --build "$build/libxs" -j "$jobs"
+  cmake --install "$build/libxs" > "$build/libxs-install.log"
+  configure "$build/libxsmm" "$root/dependencies/libxsmm-2.0.0" -DCMAKE_INSTALL_PREFIX="$deps" \
+    -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_Fortran_FLAGS="$farch" -DBUILD_SHARED_LIBS=ON -DLIBXSMM_FORTRAN=ON
+  cmake --build "$build/libxsmm" -j "$jobs"
+  cmake --install "$build/libxsmm" > "$build/libxsmm-install.log"
+  dbcsr_extra+=(-DCMAKE_PREFIX_PATH="$deps" -DUSE_LIBXS=ON -DUSE_LIBXSMM=ON)
+  extra+=(-DCP2K_USE_LIBXS=ON -DCP2K_USE_LIBXSMM=ON)
+fi
+export PKG_CONFIG_PATH="$deps/lib/pkgconfig"
 configure "$build/dbcsr" "$share/dbcsr/dbcsr-2.10.0" -DCMAKE_INSTALL_PREFIX="$deps" \
   -DCMAKE_Fortran_FLAGS="$farch" -DPython_EXECUTABLE=/usr/bin/python3 -DFYPP_EXECUTABLE="$src/tools/build_utils/fypp" \
   -DUSE_MPI=ON -DUSE_OPENMP=ON -DUSE_ACCEL=none -DWITH_EXAMPLES=OFF -DBUILD_TESTING=OFF \
-  -DBLAS_LIBRARIES="$blas" -DLAPACK_LIBRARIES="$lapack"
+  -DBLAS_LIBRARIES="$blas" -DLAPACK_LIBRARIES="$lapack" "${dbcsr_extra[@]}"
 cmake --build "$build/dbcsr" -j "$jobs"
 cmake --install "$build/dbcsr" --prefix "$deps" > "$build/dbcsr-install.log"
 configure "$build/libxc" "$root/dependencies/libxc-7.0.0" -DCMAKE_INSTALL_PREFIX="$deps" \
@@ -83,7 +108,6 @@ configure "$build/libxc" "$root/dependencies/libxc-7.0.0" -DCMAKE_INSTALL_PREFIX
 cmake --build "$build/libxc" -j "$jobs"
 cmake --install "$build/libxc" > "$build/libxc-install.log"
 [[ ${1:-} != deps ]] || exit 0
-export PKG_CONFIG_PATH="$deps/lib/pkgconfig"
 configure "$build/cp2k" "$src" -DCMAKE_INSTALL_PREFIX="$variant/install" -DCMAKE_PREFIX_PATH="$deps" \
   -DCMAKE_Fortran_FLAGS="$farch -ffree-form -I$build/dbcsr/src" -DBUILD_SHARED_LIBS=ON \
   -DCP2K_USE_EVERYTHING=OFF -DCP2K_USE_MPI=ON -DCP2K_USE_DBCSR_CONFIG=ON -DDBCSR_DIR="$deps/lib/cmake/dbcsr" \
