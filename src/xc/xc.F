@@ -69,7 +69,8 @@ MODULE xc
                                xc_rho_set_release, &
                                xc_rho_set_type, &
                                xc_rho_set_update, xc_rho_set_recover_pw
-   USE xc_util, ONLY: xc_pw_smooth, xc_pw_laplace, xc_pw_divergence, xc_requires_tmp_g
+   USE xc_util, ONLY: xc_pw_can_spin_pair, xc_pw_divergence, xc_pw_divergence_spin_paired, &
+                      xc_pw_laplace, xc_pw_smooth, xc_requires_tmp_g
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -512,7 +513,8 @@ CONTAINS
       LOGICAL                                            :: dealloc_pw_to_deriv, has_laplace, &
                                                             has_tau, lsd, use_virial, has_gradient, &
                                                             has_derivs, has_rho, dealloc_pw_to_deriv_rho, &
-                                                            negated, my_gs_vxc
+                                                            negated, my_gs_vxc, pair_div
+      LOGICAL, DIMENSION(2)                              :: dealloc_pw_to_deriv_s, negated_s
       REAL(KIND=dp)                                      :: density_smooth_cut_range, drho_cutoff, &
                                                             rho_cutoff
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
@@ -523,6 +525,7 @@ CONTAINS
       TYPE(cp_sll_xc_deriv_type), POINTER                :: pos
       TYPE(pw_grid_type), POINTER                        :: pw_grid
       TYPE(pw_r3d_rs_type), DIMENSION(3)                 :: pw_to_deriv, pw_to_deriv_rho
+      TYPE(pw_r3d_rs_type), DIMENSION(3, 2)              :: pw_to_deriv_s
       TYPE(pw_c1d_gs_type)                               :: tmp_g, vxc_g
       TYPE(pw_r3d_rs_type)                               :: v_drho_r, virial_pw
       TYPE(xc_derivative_set_type)                       :: deriv_set
@@ -669,89 +672,190 @@ CONTAINS
          END IF
       END IF
 
-      DO ispin = 1, nspins
+      pair_div = lsd .AND. my_gs_vxc .AND. has_gradient .AND. &
+                 (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                 (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                 xc_pw_can_spin_pair(pw_grid) .AND. &
+                 ASSOCIATED(vxc_g%pw_grid) .AND. &
+                 ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid) .AND. &
+                 ASSOCIATED(vxc_rho(1)%pw_grid, pw_grid) .AND. &
+                 ASSOCIATED(vxc_rho(2)%pw_grid, pw_grid)
 
-         ! pw_to_deriv already holds the negative of the potential term
-         negated = .FALSE.
-         IF (lsd) THEN
+      IF (pair_div) THEN
+         DO ispin = 1, 2
+            negated_s(ispin) = .FALSE.
+            dealloc_pw_to_deriv_s(ispin) = .FALSE.
             IF (ispin == 1) THEN
                CALL xc_rho_set_get(rho_set, norm_drhoa=norm_drho_spin, &
                                    can_return_null=.TRUE.)
                IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
-                  rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv, drhoa=pw_to_deriv)
+                  rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_s(1), drhoa=pw_to_deriv_s(:, 1))
             ELSE
                CALL xc_rho_set_get(rho_set, norm_drhob=norm_drho_spin, &
                                    can_return_null=.TRUE.)
                IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
-                  rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv, drhob=pw_to_deriv)
+                  rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_s(2), drhob=pw_to_deriv_s(:, 2))
             END IF
 
             deriv_att => xc_dset_get_derivative(deriv_set, [norm_drho_spin_name(ispin)])
             IF (ASSOCIATED(deriv_att)) THEN
-               CPASSERT(lsd)
                CALL xc_derivative_get(deriv_att, deriv_data=deriv_data)
 
                IF (use_virial) THEN
                   CALL pw_pool%create_pw(virial_pw)
                   CALL pw_zero(virial_pw)
                   DO idir = 1, 3
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_data,pw_to_deriv,virial_pw,idir)
-                     virial_pw%array(:, :, :) = pw_to_deriv(idir)%array(:, :, :)*deriv_data(:, :, :)
+!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_data,pw_to_deriv_s,virial_pw,idir,ispin)
+                     virial_pw%array(:, :, :) = pw_to_deriv_s(idir, ispin)%array(:, :, :)*deriv_data(:, :, :)
 !$OMP END PARALLEL WORKSHARE
                      DO jdir = 1, idir
                         virial_xc(idir, jdir) = virial_xc(idir, jdir) - pw_grid%dvol* &
                                                 accurate_dot_product(virial_pw%array(:, :, :), &
-                                                                     pw_to_deriv(jdir)%array(:, :, :))
+                                                                     pw_to_deriv_s(jdir, ispin)%array(:, :, :))
                         virial_xc(jdir, idir) = virial_xc(idir, jdir)
                      END DO
                   END DO
                   CALL pw_pool%give_back_pw(virial_pw)
                END IF ! use_virial
 
-               ! without a norm_drho term to add, store -(deriv*gradient) right away: the
-               ! same numbers as the product scaled by -1 below
-               negated = .NOT. ASSOCIATED(pw_to_deriv_rho(1)%array)
+               negated_s(ispin) = .NOT. ASSOCIATED(pw_to_deriv_rho(1)%array)
                DO idir = 1, 3
-                  CALL xc_mul_deriv(SIZE(deriv_data), deriv_data, pw_to_deriv(idir)%array, negated)
+                  CALL xc_mul_deriv(SIZE(deriv_data), deriv_data, pw_to_deriv_s(idir, ispin)%array, negated_s(ispin))
                END DO
             END IF ! deriv_att
 
-         END IF ! LSD
-
-         IF (ASSOCIATED(pw_to_deriv_rho(1)%array)) THEN
-            IF (.NOT. ASSOCIATED(pw_to_deriv(1)%array)) THEN
-               pw_to_deriv = pw_to_deriv_rho
-               dealloc_pw_to_deriv = ((.NOT. lsd) .OR. (ispin == 2))
-               dealloc_pw_to_deriv = dealloc_pw_to_deriv .AND. dealloc_pw_to_deriv_rho
-            ELSE
-               ! This branch is called in case of open-shell systems
-               ! Add the contributions from norm_drho and norm_drho_spin
-               DO idir = 1, 3
-                  CALL pw_axpy(pw_to_deriv_rho(idir), pw_to_deriv(idir))
-                  IF (ispin == 2) THEN
-                     IF (dealloc_pw_to_deriv_rho) THEN
-                        CALL pw_pool%give_back_pw(pw_to_deriv_rho(idir))
+            IF (ASSOCIATED(pw_to_deriv_rho(1)%array)) THEN
+               IF (.NOT. ASSOCIATED(pw_to_deriv_s(1, ispin)%array)) THEN
+                  pw_to_deriv_s(:, ispin) = pw_to_deriv_rho
+                  dealloc_pw_to_deriv_s(ispin) = (ispin == 2) .AND. dealloc_pw_to_deriv_rho
+               ELSE
+                  DO idir = 1, 3
+                     CALL pw_axpy(pw_to_deriv_rho(idir), pw_to_deriv_s(idir, ispin))
+                     IF (ispin == 2) THEN
+                        IF (dealloc_pw_to_deriv_rho) THEN
+                           CALL pw_pool%give_back_pw(pw_to_deriv_rho(idir))
+                        END IF
                      END IF
+                  END DO
+               END IF
+            END IF
+         END DO
+
+         IF (ASSOCIATED(pw_to_deriv_s(1, 1)%array) .AND. ASSOCIATED(pw_to_deriv_s(1, 2)%array)) THEN
+            CALL xc_pw_divergence_spin_paired(pw_to_deriv_s(:, 1), pw_to_deriv_s(:, 2), &
+                                              negated_s(1), negated_s(2), tmp_g, vxc_g, &
+                                              pw_pool, vxc_rho(1), vxc_rho(2))
+            DO ispin = 1, 2
+               IF (dealloc_pw_to_deriv_s(ispin)) THEN
+                  DO idir = 1, 3
+                     CALL pw_pool%give_back_pw(pw_to_deriv_s(idir, ispin))
+                  END DO
+               END IF
+            END DO
+         ELSE
+            DO ispin = 1, 2
+               IF (ASSOCIATED(pw_to_deriv_s(1, ispin)%array)) THEN
+                  IF (.NOT. negated_s(ispin)) THEN
+                     DO idir = 1, 3
+                        CALL pw_scale(pw_to_deriv_s(idir, ispin), -1.0_dp)
+                     END DO
                   END IF
-               END DO
-            END IF
+                  CALL xc_pw_divergence(xc_deriv_method_id, pw_to_deriv_s(:, ispin), tmp_g, vxc_g, vxc_rho(ispin))
+                  IF (dealloc_pw_to_deriv_s(ispin)) THEN
+                     DO idir = 1, 3
+                        CALL pw_pool%give_back_pw(pw_to_deriv_s(idir, ispin))
+                     END DO
+                  END IF
+               END IF
+            END DO
          END IF
+      END IF
 
-         IF (ASSOCIATED(pw_to_deriv(1)%array)) THEN
-            IF (.NOT. negated) THEN
-               DO idir = 1, 3
-                  CALL pw_scale(pw_to_deriv(idir), -1.0_dp)
-               END DO
+      DO ispin = 1, nspins
+
+         IF (.NOT. pair_div) THEN
+            ! pw_to_deriv already holds the negative of the potential term
+            negated = .FALSE.
+            IF (lsd) THEN
+               IF (ispin == 1) THEN
+                  CALL xc_rho_set_get(rho_set, norm_drhoa=norm_drho_spin, &
+                                      can_return_null=.TRUE.)
+                  IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
+                     rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv, drhoa=pw_to_deriv)
+               ELSE
+                  CALL xc_rho_set_get(rho_set, norm_drhob=norm_drho_spin, &
+                                      can_return_null=.TRUE.)
+                  IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
+                     rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv, drhob=pw_to_deriv)
+               END IF
+
+               deriv_att => xc_dset_get_derivative(deriv_set, [norm_drho_spin_name(ispin)])
+               IF (ASSOCIATED(deriv_att)) THEN
+                  CPASSERT(lsd)
+                  CALL xc_derivative_get(deriv_att, deriv_data=deriv_data)
+
+                  IF (use_virial) THEN
+                     CALL pw_pool%create_pw(virial_pw)
+                     CALL pw_zero(virial_pw)
+                     DO idir = 1, 3
+!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_data,pw_to_deriv,virial_pw,idir)
+                        virial_pw%array(:, :, :) = pw_to_deriv(idir)%array(:, :, :)*deriv_data(:, :, :)
+!$OMP END PARALLEL WORKSHARE
+                        DO jdir = 1, idir
+                           virial_xc(idir, jdir) = virial_xc(idir, jdir) - pw_grid%dvol* &
+                                                   accurate_dot_product(virial_pw%array(:, :, :), &
+                                                                        pw_to_deriv(jdir)%array(:, :, :))
+                           virial_xc(jdir, idir) = virial_xc(idir, jdir)
+                        END DO
+                     END DO
+                     CALL pw_pool%give_back_pw(virial_pw)
+                  END IF ! use_virial
+
+                  ! without a norm_drho term to add, store -(deriv*gradient) right away: the
+                  ! same numbers as the product scaled by -1 below
+                  negated = .NOT. ASSOCIATED(pw_to_deriv_rho(1)%array)
+                  DO idir = 1, 3
+                     CALL xc_mul_deriv(SIZE(deriv_data), deriv_data, pw_to_deriv(idir)%array, negated)
+                  END DO
+               END IF ! deriv_att
+
+            END IF ! LSD
+
+            IF (ASSOCIATED(pw_to_deriv_rho(1)%array)) THEN
+               IF (.NOT. ASSOCIATED(pw_to_deriv(1)%array)) THEN
+                  pw_to_deriv = pw_to_deriv_rho
+                  dealloc_pw_to_deriv = ((.NOT. lsd) .OR. (ispin == 2))
+                  dealloc_pw_to_deriv = dealloc_pw_to_deriv .AND. dealloc_pw_to_deriv_rho
+               ELSE
+                  ! This branch is called in case of open-shell systems
+                  ! Add the contributions from norm_drho and norm_drho_spin
+                  DO idir = 1, 3
+                     CALL pw_axpy(pw_to_deriv_rho(idir), pw_to_deriv(idir))
+                     IF (ispin == 2) THEN
+                        IF (dealloc_pw_to_deriv_rho) THEN
+                           CALL pw_pool%give_back_pw(pw_to_deriv_rho(idir))
+                        END IF
+                     END IF
+                  END DO
+               END IF
             END IF
 
-            CALL xc_pw_divergence(xc_deriv_method_id, pw_to_deriv, tmp_g, vxc_g, vxc_rho(ispin))
+            IF (ASSOCIATED(pw_to_deriv(1)%array)) THEN
+               IF (.NOT. negated) THEN
+                  DO idir = 1, 3
+                     CALL pw_scale(pw_to_deriv(idir), -1.0_dp)
+                  END DO
+               END IF
 
-            IF (dealloc_pw_to_deriv) THEN
-               DO idir = 1, 3
-                  CALL pw_pool%give_back_pw(pw_to_deriv(idir))
-               END DO
+               CALL xc_pw_divergence(xc_deriv_method_id, pw_to_deriv, tmp_g, vxc_g, vxc_rho(ispin))
+
+               IF (dealloc_pw_to_deriv) THEN
+                  DO idir = 1, 3
+                     CALL pw_pool%give_back_pw(pw_to_deriv(idir))
+                  END DO
+               END IF
             END IF
-         END IF
+         END IF ! .NOT. pair_div
 
          ! Add laplace part to vxc_rho
          IF (has_laplace) THEN
