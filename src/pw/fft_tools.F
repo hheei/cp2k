@@ -688,6 +688,7 @@ CONTAINS
          POINTER                                         :: c3d, tbuf
       INTEGER :: g_pos, handle, lg, lmax, mcx2, mcz1, mcz2, mg, mmax, mx1, mx2, my1, mz2, n1, n2, &
          nmax, numtask, nx, ny, nz, output_unit, pitch, r_dim(2), r_pos(2), rp, sign, stat
+      INTEGER(KIND=int_8)                                :: lmax_8
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: p2p
       LOGICAL                                            :: c3d_leased, test, use_r3d_tbuf, &
                                                             use_yz_lin
@@ -710,7 +711,7 @@ CONTAINS
       r_pos = rs_group%mepos_cart
 
       IF (fsign == FWFFT) THEN
-         norm = 1.0_dp/REAL(PRODUCT(n), KIND=dp)
+         norm = 1.0_dp/REAL(PRODUCT(INT(n, KIND=int_8)), KIND=dp)
       ELSE IF (fsign == BWFFT) THEN
          norm = 1.0_dp
       ELSE
@@ -757,7 +758,10 @@ CONTAINS
       ELSE
          mmax = mg
       END IF
-      lmax = MAX(lg, (nx*ny*nz)/mmax + 1)
+      lmax_8 = MAX(INT(lg, KIND=int_8), &
+                   (INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8))/INT(mmax, KIND=int_8) + 1_int_8)
+      CPASSERT(lmax_8 <= INT(HUGE(0), KIND=int_8))
+      lmax = INT(lmax_8)
 
       ALLOCATE (p2p(0:numtask - 1))
 

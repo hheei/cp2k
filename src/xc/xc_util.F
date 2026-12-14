@@ -12,6 +12,7 @@
 !> \author Frederick Stein
 ! **************************************************************************************************
 MODULE xc_util
+   USE fft_tools, ONLY: fft_get_config
    USE kinds, ONLY: dp
    USE mathconstants, ONLY: twopi
    USE pw_grid_types, ONLY: FULLSPACE, &
@@ -76,10 +77,14 @@ CONTAINS
 !> \param pw_grid plane-wave grid
 !> \return .TRUE. on FULLSPACE non-spherical grids
 ! **************************************************************************************************
-   PURE LOGICAL FUNCTION xc_pw_can_spin_pair(pw_grid)
+   LOGICAL FUNCTION xc_pw_can_spin_pair(pw_grid)
       TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
 
-      xc_pw_can_spin_pair = (pw_grid%grid_span == FULLSPACE) .AND. (.NOT. pw_grid%spherical)
+      LOGICAL                                            :: alltoall_sgl
+
+      CALL fft_get_config(a2a_sgl=alltoall_sgl)
+      xc_pw_can_spin_pair = (.NOT. alltoall_sgl) .AND. (pw_grid%grid_span == FULLSPACE) .AND. &
+                            (.NOT. pw_grid%spherical)
    END FUNCTION xc_pw_can_spin_pair
 
 ! **************************************************************************************************

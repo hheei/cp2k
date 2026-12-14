@@ -683,13 +683,16 @@ CONTAINS
             IF (needs_rho_g) THEN
                CALL pw_pool%create_pw(tmp_g)
             END IF
-            pair_grad = (nspins == 2) .AND. (.NOT. do_sf) .AND. borrow .AND. &
-                        gradient_f .AND. (.NOT. needs_laplace) .AND. &
-                        (xc_deriv_method_id == xc_deriv_pw) .AND. &
-                        (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
-                        xc_pw_can_spin_pair(pw_pool%pw_grid) .AND. &
-                        ASSOCIATED(rho_r(1)%pw_grid, pw_pool%pw_grid) .AND. &
-                        ASSOCIATED(rho_r(2)%pw_grid, pw_pool%pw_grid)
+            pair_grad = .FALSE.
+            IF (nspins == 2) THEN
+               pair_grad = (.NOT. do_sf) .AND. borrow .AND. &
+                           gradient_f .AND. (.NOT. needs_laplace) .AND. &
+                           (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                           (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                           xc_pw_can_spin_pair(pw_pool%pw_grid) .AND. &
+                           ASSOCIATED(rho_r(1)%pw_grid, pw_pool%pw_grid) .AND. &
+                           ASSOCIATED(rho_r(2)%pw_grid, pw_pool%pw_grid)
+            END IF
             IF (pair_grad) THEN
                my_rho_r(1) = rho_r(1)
                my_rho_r(2) = rho_r(2)

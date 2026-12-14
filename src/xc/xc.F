@@ -672,14 +672,17 @@ CONTAINS
          END IF
       END IF
 
-      pair_div = lsd .AND. my_gs_vxc .AND. has_gradient .AND. &
-                 (xc_deriv_method_id == xc_deriv_pw) .AND. &
-                 (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
-                 xc_pw_can_spin_pair(pw_grid) .AND. &
-                 ASSOCIATED(vxc_g%pw_grid) .AND. &
-                 ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid) .AND. &
-                 ASSOCIATED(vxc_rho(1)%pw_grid, pw_grid) .AND. &
-                 ASSOCIATED(vxc_rho(2)%pw_grid, pw_grid)
+      pair_div = .FALSE.
+      IF (lsd) THEN
+         pair_div = my_gs_vxc .AND. has_gradient .AND. (.NOT. has_laplace) .AND. &
+                    (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                    (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                    xc_pw_can_spin_pair(pw_grid) .AND. &
+                    ASSOCIATED(vxc_g%pw_grid) .AND. &
+                    ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid) .AND. &
+                    ASSOCIATED(vxc_rho(1)%pw_grid, pw_grid) .AND. &
+                    ASSOCIATED(vxc_rho(2)%pw_grid, pw_grid)
+      END IF
 
       IF (pair_div) THEN
          DO ispin = 1, 2

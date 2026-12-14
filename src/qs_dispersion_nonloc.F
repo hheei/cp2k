@@ -70,7 +70,7 @@ MODULE qs_dispersion_nonloc
                                               vdw_r2c_plan_type
    USE virial_types,                    ONLY: virial_type
 
-!$ USE OMP_LIB, ONLY: omp_get_num_threads, omp_get_thread_num
+!$ USE OMP_LIB, ONLY: omp_get_max_threads, omp_get_num_threads, omp_get_thread_num
 
 #include "./base/base_uses.f90"
 
@@ -457,7 +457,7 @@ CONTAINS
             CALL fftw_dealloc(thetas_h)
 
             ! -div(hpot * grad rho) in half-spectrum R2C/C2R (3 FW + 1 BW)
-            CALL vdw_r2c_div_hpot(dispersion_env%r2c_plan, grid, hpot, drho, tmp_r, tmp_r1d, &
+            CALL vdw_r2c_div_hpot(dispersion_env%r2c_plan, grid, hpot, drho, tmp_r, &
                                   pbuf, rr_h, sbuf_h)
 
             DO ispin = 1, nspin
@@ -897,7 +897,8 @@ CONTAINS
                                                             nray_tot, nthreads, num_pe, nx, &
                                                             nx_loc, ny, nz, nz_h, off_r, rem_r, &
                                                             x_off_loc
-      INTEGER(KIND=int_8)                                :: cnt_8, disp_8, max_int4
+      INTEGER(KIND=int_8)                                :: cnt_8, disp_8, max_int4, nray_alloc_8, &
+                                                            nray_tot_8
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: x_cnt, x_off
       LOGICAL                                            :: need_rebuild
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
@@ -919,11 +920,7 @@ CONTAINS
       END IF
 
       nthreads = 1
-!$OMP PARALLEL DEFAULT(NONE) SHARED(nthreads)
-!$OMP MASTER
-!$    nthreads = omp_get_num_threads()
-!$OMP END MASTER
-!$OMP END PARALLEL
+!$    nthreads = MAX(1, omp_get_max_threads())
 
       ALLOCATE (x_cnt(0:num_pe - 1), x_off(0:num_pe - 1))
       CALL grid%para%group%allgather(nx_loc, x_cnt)
@@ -967,13 +964,17 @@ CONTAINS
       plan%x_off(:) = x_off(:)
       DEALLOCATE (x_cnt, x_off)
 
+      max_int4 = INT(HUGE(0), KIND=int_8)
       ALLOCATE (plan%nray_h(0:num_pe - 1), plan%ray_off(0:num_pe - 1), plan%pitch_h(0:num_pe - 1))
-      nray_tot = ny*nz_h
+      nray_tot_8 = INT(ny, KIND=int_8)*INT(nz_h, KIND=int_8)
+      CPASSERT(nray_tot_8 <= max_int4)
+      nray_tot = INT(nray_tot_8)
       base_r = nray_tot/num_pe
       rem_r = MOD(nray_tot, num_pe)
       off_r = 0
       DO ip = 0, num_pe - 1
          nr = base_r + MERGE(1, 0, ip < rem_r)
+         CPASSERT(INT(nr, KIND=int_8) <= max_int4 - 7_int_8)
          plan%nray_h(ip) = nr
          plan%ray_off(ip) = off_r
          plan%pitch_h(ip) = ray_pitch(nr, ps_ray_align)
@@ -982,11 +983,12 @@ CONTAINS
       plan%nray_loc = plan%nray_h(my_pos)
       plan%pitch_loc = plan%pitch_h(my_pos)
       ! 64-byte aligned channel stride for thetas_h(nx, nray_alloc, nqs)
-      plan%nray_alloc = ((MAX(1, plan%nray_loc) + 3)/4)*4
+      nray_alloc_8 = ((INT(MAX(1, plan%nray_loc), KIND=int_8) + 3_int_8)/4_int_8)*4_int_8
+      CPASSERT(nray_alloc_8 <= max_int4)
+      plan%nray_alloc = INT(nray_alloc_8)
 
       ALLOCATE (plan%scount(0:num_pe - 1), plan%sdispl(0:num_pe - 1), &
                 plan%rcount(0:num_pe - 1), plan%rdispl(0:num_pe - 1))
-      max_int4 = INT(HUGE(0), KIND=int_8)
       disp_8 = 0_int_8
       DO ip = 0, num_pe - 1
          cnt_8 = INT(plan%pitch_h(ip), KIND=int_8)*INT(nx_loc, KIND=int_8)
@@ -1084,7 +1086,7 @@ CONTAINS
       num_pe = plan%num_pe
 
       IF (nx_loc > 0) THEN
-!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
 !$OMP          SHARED(plan, r_3d, pbuf, rr_h, nx_loc, ny, nz, nz_h, num_pe) &
 !$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro)
          tid = 0
@@ -1182,7 +1184,7 @@ CONTAINS
       CALL plan%group%alltoall(sbuf_h, plan%rcount, plan%rdispl, rr_h, plan%scount, plan%sdispl)
 
       IF (nx_loc > 0) THEN
-!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
 !$OMP          SHARED(plan, rr_h, pbuf, r_3d, nx_loc, ny, nz, nz_h, num_pe) &
 !$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro)
          tid = 0
@@ -1385,19 +1387,16 @@ CONTAINS
 !> \param hpot gradient prefactor on local real-space points
 !> \param drho total density gradient (np, 3)
 !> \param tmp_r real-space scratch / output buffer
-!> \param tmp_r1d 1D view of tmp_r%array
 !> \param pbuf thread-local aligned 2D scratch buffers
 !> \param rr_h packed MPI send/recv buffer
 !> \param sbuf_h X-ray buffer
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_div_hpot(plan, grid, hpot, drho, tmp_r, tmp_r1d, pbuf, rr_h, sbuf_h)
+   SUBROUTINE vdw_r2c_div_hpot(plan, grid, hpot, drho, tmp_r, pbuf, rr_h, sbuf_h)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       TYPE(pw_grid_type), INTENT(IN)                     :: grid
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: hpot
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: drho
       TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: tmp_r
-      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), &
-         INTENT(INOUT)                                   :: tmp_r1d
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
          INTENT(INOUT)                                   :: pbuf
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
@@ -1412,6 +1411,7 @@ CONTAINS
          nray_loc, nx, ny, nyq_x, nyq_y, nyq_z, nz, nz_h, ray_off_loc, s
       INTEGER(KIND=int_8)                                :: ngpts
       REAL(KIND=dp)                                      :: b_vec(3, 3), g_scaled, inv_N
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: tmp_r1d
 
       CALL timeset(routineN, handle)
 
@@ -1421,7 +1421,7 @@ CONTAINS
       nz_h = plan%nz_h
       nray_loc = plan%nray_loc
       ray_off_loc = plan%ray_off(plan%my_pos)
-      np = SIZE(tmp_r1d)
+      np = SIZE(tmp_r%array)
 
       ngpts = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
       inv_N = 1.0_dp/REAL(ngpts, KIND=dp)
@@ -1433,17 +1433,19 @@ CONTAINS
       nyq_y = MERGE(-ny/2, HUGE(1), MOD(ny, 2) == 0)
       nyq_z = MERGE(nz/2, HUGE(1), MOD(nz, 2) == 0)
 
-      NULLIFY (div_h, tmp_h)
+      NULLIFY (div_h, tmp_h, tmp_r1d)
       CALL fftw_alloc(div_h, [nx, plan%nray_alloc])
       CALL fftw_alloc(tmp_h, [nx, plan%nray_alloc])
       div_h = z_zero
 
       DO idir = 1, 3
+         tmp_r1d(1:np) => tmp_r%array
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, hpot, drho, idir) PRIVATE(s)
          DO s = 1, np
             tmp_r1d(s) = hpot(s)*drho(s, idir)
          END DO
 !$OMP END PARALLEL DO
+         NULLIFY (tmp_r1d)
 
          CALL vdw_r2c_fw_1ch(plan, tmp_r%array, pbuf, rr_h, sbuf_h, tmp_h)
 
