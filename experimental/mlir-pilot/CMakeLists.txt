@@ -9,7 +9,10 @@ project(cp2k_mlir_pilot LANGUAGES C)
 
 set(CP2K_MLIR_PILOT_SCHEDULE
     "${CMAKE_CURRENT_SOURCE_DIR}/mlir/vdw_energy_schedule.mlir"
-    CACHE FILEPATH "Transform Dialect schedule for MLIR vdW_energy_half kernels")
+    CACHE FILEPATH "Transform Dialect schedule for MLIR vdW_energy_half v1 kernels")
+set(CP2K_MLIR_PILOT_TARGET
+    "x86_avx512"
+    CACHE STRING "Schedule Library target (x86_avx512, x86_avx2, arm_sve)")
 set(CP2K_MLIR_PILOT_MCPU
     "native"
     CACHE STRING "Target CPU passed to LLVM opt/llc for AOT MLIR codegen")
@@ -18,24 +21,47 @@ set(CP2K_MLIR_ROOT
     CACHE PATH "Optional local prefix containing usr/lib/llvm-20/bin/mlir-opt")
 
 set(_mlir_ir_dir "${CMAKE_CURRENT_BINARY_DIR}/ir")
-set(_mlir_obj "${_mlir_ir_dir}/vdw_energy_mlir.o")
+set(_mlir_objs
+    "${_mlir_ir_dir}/vdw_energy_mlir.o"
+    "${_mlir_ir_dir}/vdw_spline_batch_mlir.o"
+    "${_mlir_ir_dir}/vdw_accum_batch_mlir.o"
+    "${_mlir_ir_dir}/vdw_energy_inplace_mlir.o"
+)
 set(_mlir_build_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_mlir_kernels.sh")
-set(_mlir_payload "${CMAKE_CURRENT_SOURCE_DIR}/mlir/vdw_energy_payload.mlir")
+set(_mlir_deps
+    "${_mlir_build_script}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/mlir/vdw_energy_payload.mlir"
+    "${CP2K_MLIR_PILOT_SCHEDULE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/payloads/vdw_spline_batch.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/payloads/vdw_accum_batch.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/payloads/vdw_energy_inplace.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/multi_consumer_fusion.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/producer_consumer_fusion.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/register_tiling.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/small_contraction.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/vector_reduction.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/buffer_elimination.sh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/targets/${CP2K_MLIR_PILOT_TARGET}.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/targets/${CP2K_MLIR_PILOT_TARGET}.env"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/pipelines/cpu_compute_bound.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/pipelines/cpu_memory_bound.mlir"
+)
 
 add_custom_command(
-  OUTPUT "${_mlir_obj}"
+  OUTPUT ${_mlir_objs}
   COMMAND ${CMAKE_COMMAND} -E env
           "MLIR_ROOT=${CP2K_MLIR_ROOT}"
           "SCHEDULE=${CP2K_MLIR_PILOT_SCHEDULE}"
+          "TARGET=${CP2K_MLIR_PILOT_TARGET}"
           "MCPU=${CP2K_MLIR_PILOT_MCPU}"
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
-  DEPENDS "${_mlir_build_script}" "${_mlir_payload}" "${CP2K_MLIR_PILOT_SCHEDULE}"
-  COMMENT "AOT compiling MLIR vdW_energy_half kernels (${CP2K_MLIR_PILOT_MCPU})"
+  DEPENDS ${_mlir_deps}
+  COMMENT "AOT compiling MLIR Region 1 + 2A + 2B vdW kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
   VERBATIM
 )
 
 set_source_files_properties(
-  "${_mlir_obj}"
+  ${_mlir_objs}
   PROPERTIES
     GENERATED TRUE
     EXTERNAL_OBJECT TRUE
@@ -43,7 +69,8 @@ set_source_files_properties(
 
 add_library(mlir_pilot STATIC
   csrc/cp2k_mlir_vdw_bridge.c
-  "${_mlir_obj}"
+  csrc/cp2k_mlir_vdw_r2_bridge.c
+  ${_mlir_objs}
 )
 add_library(cp2k::mlir_pilot ALIAS mlir_pilot)
 

@@ -11,16 +11,20 @@
 ! **************************************************************************************************
 MODULE qs_dispersion_types
 
-   USE ISO_C_BINDING,                   ONLY: C_NULL_PTR,&
+   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+                                              C_DOUBLE_COMPLEX,&
+                                              C_NULL_PTR,&
                                               C_PTR
    USE eeq_input,                       ONLY: eeq_solver_type
    USE fft_lib,                         ONLY: fft_destroy_plan
    USE fft_plan,                        ONLY: fft_plan_type
-   USE fftw3_lib,                       ONLY: fftw3_destroy_raw_plan
+   USE fftw3_lib,                       ONLY: fftw3_destroy_raw_plan,&
+                                              fftw_dealloc
    USE input_section_types,             ONLY: section_vals_type
    USE kinds,                           ONLY: default_path_length,&
                                               default_string_length,&
-                                              dp
+                                              dp,&
+                                              int_4
    USE message_passing,                 ONLY: mp_comm_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type,&
                                               release_neighbor_list_sets
@@ -37,7 +41,19 @@ MODULE qs_dispersion_types
    INTEGER, PARAMETER                       :: dftd3_pp = 2
    INTEGER, PARAMETER                       :: dftd4_pp = 3
 
-   ! Cached FFTW3 half-Z R2C/C2R plans and ray layout for non-local vdW
+   ! Thread-local aligned 2D R2C/C2R and ray-tiled 1D C2C scratch buffers
+   TYPE r2c_plane_buf_type
+      REAL(KIND=C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER    :: r_pl => NULL()
+      REAL(KIND=C_DOUBLE), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: r_pl_blk => NULL()
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:, :), CONTIGUOUS, &
+         POINTER                                                   :: c_pl => NULL()
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, &
+         POINTER                                                   :: x_tmp_a => NULL()
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, &
+         POINTER                                                   :: x_tmp_b => NULL()
+   END TYPE r2c_plane_buf_type
+
+   ! Cached FFTW3 half-Z R2C/C2R plans, ray layout, and reusable persistent workspace for non-local vdW
    TYPE vdw_r2c_plan_type
       LOGICAL                                :: valid = .FALSE.
       INTEGER                                :: nx = 0, ny = 0, nz = 0, nz_h = 0
@@ -54,6 +70,37 @@ MODULE qs_dispersion_types
       TYPE(C_PTR)                            :: plan_c2r_2d = C_NULL_PTR
       TYPE(fft_plan_type)                    :: plan_x_fw = fft_plan_type()
       TYPE(fft_plan_type)                    :: plan_x_bw = fft_plan_type()
+      ! Ray-tiled batched C2C plans (bcur = 3, 4, 8; r_tile = 8) for Region 2A + 2B
+      INTEGER                                :: r_tile = 8
+      INTEGER                                :: nrt_loc = 0, pitch_rt_loc = 0
+      INTEGER, DIMENSION(:), ALLOCATABLE     :: nrt_h, pitch_rt_h
+      INTEGER, DIMENSION(:), ALLOCATABLE     :: scount_rt, sdispl_rt, rcount_rt, rdispl_rt
+      INTEGER                                :: send_total_rt = 0, recv_total_rt = 0
+      TYPE(C_PTR)                            :: plan_x_fw_b3 = C_NULL_PTR
+      TYPE(C_PTR)                            :: plan_x_fw_b4 = C_NULL_PTR
+      TYPE(C_PTR)                            :: plan_x_bw_b4 = C_NULL_PTR
+      TYPE(C_PTR)                            :: plan_x_fw_b8 = C_NULL_PTR
+      TYPE(C_PTR)                            :: plan_x_bw_b8 = C_NULL_PTR
+      ! Persistent reusable workspace (allocated lazily, freed in vdw_r2c_plan_release)
+      LOGICAL                                :: ws_valid = .FALSE.
+      INTEGER                                :: ws_batch = 0, ws_layout = 0
+      INTEGER                                :: ws_nqs = 0, ws_nqs_pad = 0
+      INTEGER                                :: ws_rr_cap = 0, ws_sbuf_cap = 0
+      TYPE(r2c_plane_buf_type), DIMENSION(:), ALLOCATABLE :: ws_pbuf
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, POINTER :: ws_rr_h => NULL()
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, POINTER :: ws_sbuf_h => NULL()
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: ws_thetas_h => NULL()
+      REAL(KIND=C_DOUBLE), DIMENSION(:, :, :, :), CONTIGUOUS, POINTER :: ws_thetas_ri => NULL()
+      ! Disjoint-lifetime shared real-space slabs: ws_slab_a serves rho_t (Stage 1-4) & potential_t (Stage 6-8)
+      REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_slab_a
+      REAL(KIND=dp), DIMENSION(:, :, :, :), ALLOCATABLE :: ws_drho_t
+      REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_q0_t
+      REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_dq0_drho_t, ws_dq0_dgradrho_t, ws_hpot_t
+      INTEGER(KIND=int_4), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin_t
+      ! Cached padded kernel/d2phi_dk2 tables for NQS_PAD = 24 (built once per dispersion_env)
+      INTEGER                                :: ws_kpad_nr = -1
+      REAL(KIND=C_DOUBLE), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: ws_kernel_pad => NULL()
+      REAL(KIND=C_DOUBLE), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: ws_d2phi_pad => NULL()
    END TYPE vdw_r2c_plan_type
 
    TYPE qs_dispersion_type
@@ -157,9 +204,9 @@ MODULE qs_dispersion_types
 
 ! **************************************************************************************************
 
-   PUBLIC :: qs_atom_dispersion_type, qs_dispersion_type, vdw_r2c_plan_type
+   PUBLIC :: qs_atom_dispersion_type, qs_dispersion_type, r2c_plane_buf_type, vdw_r2c_plan_type
    PUBLIC :: dftd2_pp, dftd3_pp, dftd4_pp
-   PUBLIC :: qs_dispersion_release, vdw_r2c_plan_release
+   PUBLIC :: qs_dispersion_release, vdw_r2c_plan_release, vdw_r2c_ws_release
 
 ! **************************************************************************************************
 CONTAINS
@@ -245,11 +292,56 @@ CONTAINS
 !> \brief Destroy cached FFTW3 half-Z R2C/C2R plans and metadata for non-local vdW.
 !> \param plan cached R2C plan container
 ! **************************************************************************************************
+   SUBROUTINE vdw_r2c_ws_release(plan)
+      TYPE(vdw_r2c_plan_type), INTENT(INOUT)             :: plan
+
+      INTEGER                                            :: tid
+
+      IF (ALLOCATED(plan%ws_pbuf)) THEN
+         DO tid = LBOUND(plan%ws_pbuf, 1), UBOUND(plan%ws_pbuf, 1)
+            IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl_blk)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl_blk)
+            NULLIFY (plan%ws_pbuf(tid)%r_pl)
+            IF (ASSOCIATED(plan%ws_pbuf(tid)%c_pl)) CALL fftw_dealloc(plan%ws_pbuf(tid)%c_pl)
+            IF (ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_a)) CALL fftw_dealloc(plan%ws_pbuf(tid)%x_tmp_a)
+            IF (ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_b)) CALL fftw_dealloc(plan%ws_pbuf(tid)%x_tmp_b)
+         END DO
+         DEALLOCATE (plan%ws_pbuf)
+      END IF
+      IF (ASSOCIATED(plan%ws_rr_h)) CALL fftw_dealloc(plan%ws_rr_h)
+      IF (ASSOCIATED(plan%ws_sbuf_h)) CALL fftw_dealloc(plan%ws_sbuf_h)
+      IF (ASSOCIATED(plan%ws_thetas_h)) CALL fftw_dealloc(plan%ws_thetas_h)
+      IF (ASSOCIATED(plan%ws_thetas_ri)) CALL fftw_dealloc(plan%ws_thetas_ri)
+      IF (ASSOCIATED(plan%ws_kernel_pad)) CALL fftw_dealloc(plan%ws_kernel_pad)
+      IF (ASSOCIATED(plan%ws_d2phi_pad)) CALL fftw_dealloc(plan%ws_d2phi_pad)
+      IF (ALLOCATED(plan%ws_slab_a)) DEALLOCATE (plan%ws_slab_a)
+      IF (ALLOCATED(plan%ws_drho_t)) DEALLOCATE (plan%ws_drho_t)
+      IF (ALLOCATED(plan%ws_q0_t)) DEALLOCATE (plan%ws_q0_t)
+      IF (ALLOCATED(plan%ws_dq0_drho_t)) DEALLOCATE (plan%ws_dq0_drho_t)
+      IF (ALLOCATED(plan%ws_dq0_dgradrho_t)) DEALLOCATE (plan%ws_dq0_dgradrho_t)
+      IF (ALLOCATED(plan%ws_hpot_t)) DEALLOCATE (plan%ws_hpot_t)
+      IF (ALLOCATED(plan%ws_spline_bin_t)) DEALLOCATE (plan%ws_spline_bin_t)
+      plan%ws_valid = .FALSE.
+      plan%ws_batch = 0; plan%ws_layout = 0
+      plan%ws_nqs = 0; plan%ws_nqs_pad = 0
+      plan%ws_rr_cap = 0; plan%ws_sbuf_cap = 0
+      plan%ws_kpad_nr = -1
+   END SUBROUTINE vdw_r2c_ws_release
+
+! **************************************************************************************************
+!> \brief Destroy cached FFTW3 half-Z R2C/C2R plans and metadata for non-local vdW.
+!> \param plan cached R2C plan container
+! **************************************************************************************************
    SUBROUTINE vdw_r2c_plan_release(plan)
       TYPE(vdw_r2c_plan_type), INTENT(INOUT)             :: plan
 
+      CALL vdw_r2c_ws_release(plan)
       CALL fftw3_destroy_raw_plan(plan%plan_r2c_2d)
       CALL fftw3_destroy_raw_plan(plan%plan_c2r_2d)
+      CALL fftw3_destroy_raw_plan(plan%plan_x_fw_b3)
+      CALL fftw3_destroy_raw_plan(plan%plan_x_fw_b4)
+      CALL fftw3_destroy_raw_plan(plan%plan_x_bw_b4)
+      CALL fftw3_destroy_raw_plan(plan%plan_x_fw_b8)
+      CALL fftw3_destroy_raw_plan(plan%plan_x_bw_b8)
       CALL fft_destroy_plan(plan%plan_x_fw)
       CALL fft_destroy_plan(plan%plan_x_bw)
       IF (ALLOCATED(plan%x_cnt)) DEALLOCATE (plan%x_cnt)
@@ -261,6 +353,12 @@ CONTAINS
       IF (ALLOCATED(plan%sdispl)) DEALLOCATE (plan%sdispl)
       IF (ALLOCATED(plan%rcount)) DEALLOCATE (plan%rcount)
       IF (ALLOCATED(plan%rdispl)) DEALLOCATE (plan%rdispl)
+      IF (ALLOCATED(plan%nrt_h)) DEALLOCATE (plan%nrt_h)
+      IF (ALLOCATED(plan%pitch_rt_h)) DEALLOCATE (plan%pitch_rt_h)
+      IF (ALLOCATED(plan%scount_rt)) DEALLOCATE (plan%scount_rt)
+      IF (ALLOCATED(plan%sdispl_rt)) DEALLOCATE (plan%sdispl_rt)
+      IF (ALLOCATED(plan%rcount_rt)) DEALLOCATE (plan%rcount_rt)
+      IF (ALLOCATED(plan%rdispl_rt)) DEALLOCATE (plan%rdispl_rt)
       plan%valid = .FALSE.
       plan%nx = 0; plan%ny = 0; plan%nz = 0; plan%nz_h = 0
       plan%num_pe = 0; plan%my_pos = 0; plan%nthreads = 0
@@ -268,6 +366,8 @@ CONTAINS
       plan%nx_loc = 0; plan%x_off_loc = 0
       plan%nray_loc = 0; plan%pitch_loc = 0; plan%nray_alloc = 0
       plan%send_total = 0; plan%recv_total = 0
+      plan%nrt_loc = 0; plan%pitch_rt_loc = 0
+      plan%send_total_rt = 0; plan%recv_total_rt = 0
    END SUBROUTINE vdw_r2c_plan_release
 
 END MODULE qs_dispersion_types

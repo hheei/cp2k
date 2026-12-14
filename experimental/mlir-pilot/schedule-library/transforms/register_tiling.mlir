@@ -52,12 +52,14 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 
-  // Fuse first two sibling q1 loops (q2=0..7 and q2=8..15) per function (handles both
-  // 3-loop peeled shapes like 20x20 and 2-loop divisible shapes like 16x16 cleanly).
+  // Fuse first two sibling q1 loops (q2=0..7 and q2=8..15) per contraction function (handles
+  // 3-loop peeled shapes like 20x20, 3-loop 24x20, and 2-loop divisible shapes like 16x16 cleanly).
   transform.named_sequence @fuse_pair_q1_loops(
       %root: !transform.any_op {transform.readonly}
   ) {
-    %funcs = transform.structured.match ops{["func.func"]} in %root : (!transform.any_op) -> !transform.any_op
+    %f2 = transform.structured.match ops{["func.func"]} attributes{pilot.pattern = "contraction_2cons"} in %root : (!transform.any_op) -> !transform.any_op
+    %f1 = transform.structured.match ops{["func.func"]} attributes{pilot.pattern = "contraction_1cons"} in %root : (!transform.any_op) -> !transform.any_op
+    %funcs = transform.merge_handles %f2, %f1 : !transform.any_op
     transform.foreach %funcs : !transform.any_op {
     ^bb0(%f: !transform.any_op):
       transform.alternatives %f : !transform.any_op {
@@ -79,6 +81,10 @@ module attributes {transform.with_named_sequence} {
             : (!transform.op<"scf.for">, !transform.op<"scf.for">) -> !transform.op<"scf.for">
         transform.apply_patterns to %cand { transform.apply_patterns.canonicalization } : !transform.any_op
         transform.apply_cse to %cand : !transform.any_op
+        transform.yield
+      }, {
+      ^bb0(%cand: !transform.any_op):
+        // Fallback for driver/helper functions without 2+ sibling q1 loops
         transform.yield
       }
     }

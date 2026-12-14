@@ -106,9 +106,9 @@ run_gpu_case() {
   python3 - "$dir/04_nvvm.mlir" "$dir/04_kernel_only.mlir" << 'PY'
 import re, sys
 txt = open(sys.argv[1]).read()
-m = re.search(r"gpu\.module @\w+.*?\{(.*?)\n  \}\n", txt, re.S)
-assert m, "gpu.module not found in " + sys.argv[1]
-open(sys.argv[2], "w").write("module {\n" + m.group(1) + "\n}\n")
+mods = re.findall(r"gpu\.module @\w+.*?\{(.*?)\n  \}\n", txt, re.S)
+assert mods, "gpu.module not found in " + sys.argv[1]
+open(sys.argv[2], "w").write("module {\n" + "\n".join(mods) + "\n}\n")
 PY
 
   "$MLIR_TR" --mlir-to-llvmir "$dir/04_kernel_only.mlir" -o "$dir/05_raw.ll"
@@ -127,15 +127,15 @@ PY
     "$payload" "gpu_fused_compute" "nvidia_gpu" "$entries" "$fmas" "$ptx_lines"
 }
 
-echo "=== Reusable MLIR Schedule Library Verification Matrix (4 Payloads x 4 Targets = 16 Compilations) ==="
-for payload in vdw_energy weighted_contraction; do
+echo "=== Reusable MLIR Schedule Library Verification Matrix (7 Payloads x 4 Targets = 28 Compilations) ==="
+for payload in vdw_energy weighted_contraction vdw_energy_inplace; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_compute_bound" "$target"
   done
   run_gpu_case "$payload" "stage1_gpu_compute"
 done
 
-for payload in vdw_spline xc_postprocess; do
+for payload in vdw_spline xc_postprocess vdw_spline_batch vdw_accum_batch; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_memory_bound" "$target"
   done

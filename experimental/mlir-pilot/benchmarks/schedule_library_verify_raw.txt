@@ -1,4 +1,4 @@
-=== Reusable MLIR Schedule Library Verification Matrix (4 Payloads x 4 Targets = 16 Compilations) ===
+=== Reusable MLIR Schedule Library Verification Matrix (7 Payloads x 4 Targets = 28 Compilations) ===
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx512 | allocs=0 | malloc=0 | asm= 271 LOC | target_SIMD_insns=64
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx2   | allocs=0 | malloc=0 | asm= 144 LOC | target_SIMD_insns=30
 [PASS] vdw_energy             | cpu_compute_bound  | arm_sve    | allocs=0 | malloc=0 | asm= 210 LOC | target_SIMD_insns=40
@@ -7,6 +7,10 @@
 [PASS] weighted_contraction   | cpu_compute_bound  | x86_avx2   | allocs=0 | malloc=0 | asm=  74 LOC | target_SIMD_insns=15
 [PASS] weighted_contraction   | cpu_compute_bound  | arm_sve    | allocs=0 | malloc=0 | asm= 110 LOC | target_SIMD_insns=18
 [PASS] weighted_contraction   | gpu_fused_compute  | nvidia_gpu | entries=1 | fp64_ops= 5 | ptx= 299 LOC
+[PASS] vdw_energy_inplace     | cpu_compute_bound  | x86_avx512 | allocs=0 | malloc=0 | asm=1996 LOC | target_SIMD_insns=490
+[PASS] vdw_energy_inplace     | cpu_compute_bound  | x86_avx2   | allocs=0 | malloc=0 | asm=1992 LOC | target_SIMD_insns=351
+[PASS] vdw_energy_inplace     | cpu_compute_bound  | arm_sve    | allocs=0 | malloc=0 | asm=2095 LOC | target_SIMD_insns=338
+[PASS] vdw_energy_inplace     | gpu_fused_compute  | nvidia_gpu | entries=4 | fp64_ops=28 | ptx=1245 LOC
 [PASS] vdw_spline             | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=  53 LOC | target_SIMD_insns=11
 [PASS] vdw_spline             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=  53 LOC | target_SIMD_insns=11
 [PASS] vdw_spline             | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=  62 LOC | target_SIMD_insns=18
@@ -15,22 +19,33 @@
 [PASS] xc_postprocess         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=  25 LOC | target_SIMD_insns=2
 [PASS] xc_postprocess         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=  32 LOC | target_SIMD_insns=4
 [PASS] xc_postprocess         | gpu_fused_compute  | nvidia_gpu | entries=1 | fp64_ops= 3 | ptx= 102 LOC
+[PASS] vdw_spline_batch       | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1205 LOC | target_SIMD_insns=144
+[PASS] vdw_spline_batch       | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=2115 LOC | target_SIMD_insns=164
+[PASS] vdw_spline_batch       | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=1312 LOC | target_SIMD_insns=211
+[PASS] vdw_spline_batch       | gpu_fused_compute  | nvidia_gpu | entries=2 | fp64_ops=86 | ptx= 739 LOC
+[PASS] vdw_accum_batch        | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=3134 LOC | target_SIMD_insns=612
+[PASS] vdw_accum_batch        | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=5493 LOC | target_SIMD_insns=612
+[PASS] vdw_accum_batch        | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=4187 LOC | target_SIMD_insns=785
+[PASS] vdw_accum_batch        | gpu_fused_compute  | nvidia_gpu | entries=4 | fp64_ops=356 | ptx=2057 LOC
 
 === Exact LOC Accounting (Schedule Library) ===
 --- payloads/ ---
-  131 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_energy.mlir
-   67 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_spline.mlir
-   76 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/weighted_contraction.mlir
-   39 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/xc_postprocess.mlir
-  313 total
+  1568 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_accum_batch.mlir
+   720 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_energy_inplace.mlir
+   131 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_energy.mlir
+   585 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_spline_batch.mlir
+    67 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_spline.mlir
+    76 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/weighted_contraction.mlir
+    39 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/xc_postprocess.mlir
+  3186 total
 --- transforms/ ---
    21 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/transforms/buffer_elimination.sh
    56 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/transforms/multi_consumer_fusion.mlir
    49 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/transforms/producer_consumer_fusion.mlir
-   87 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/transforms/register_tiling.mlir
+   93 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/transforms/register_tiling.mlir
    76 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/transforms/small_contraction.mlir
    66 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/transforms/vector_reduction.mlir
-  355 total
+  361 total
 --- targets/ ---
    6 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/targets/arm_sve.env
   27 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/targets/arm_sve.mlir

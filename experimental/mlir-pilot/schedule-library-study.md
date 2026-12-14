@@ -14,7 +14,7 @@
 > 1. **CP2K 既有手寫 SIMD C**（如 [src/qs_dispersion_nonloc_kernels.c](../../src/qs_dispersion_nonloc_kernels.c)）：以 `#if defined(__AVX512F__) / #elif defined(__AVX2__) / #else` 維護，才能跨編譯器穩定榨出峰值效能。
 > 2. **可移植融合 C++（無 intrinsics）**（如 [tests/cpp_controls.cpp](tests/cpp_controls.cpp)）：程式碼精簡，但實測高度依賴編譯器啟發式——在 `clang++-20 -O3` 下比 MLIR 慢 **`1.48×`**（`108.5 ms` vs `73.5 ms`），且在 16 暫存器 AVX2（`g++ -march=znver2`）下因 `u[4][20]` 溢位產生 **`22.3×`** 更多核心寫入（`18.02M` vs `0.81M`）。
 
-> **結論適用邊界聲明（重要）**：本文表 1 中的 **`O(1)` backend 成本**與 **`100%` 跨算子 schedule 重用**，**僅嚴格限定於目前實測的兩類計算模式（`small_contraction` 與 `mem_producer_consumer`）及四個已驗證 payload**（`vdw_energy`、`weighted_contraction`、`vdw_spline`、`xc_postprocess`；其中後三者目前僅為靜態維度離線編譯驗證，尚未接入真實 CP2K 執行）。是否能推廣至含間接 gather、動態維度、複雜分支或非規則歸約的其他 CP2K 算子，必須透過繼續接入真實 CP2K 計算區域並以 [vdw-lifecycle-analysis.md](vdw-lifecycle-analysis.md) 第 4 節的 8 指標計分卡逐一實測驗證。
+> **結論適用邊界聲明（已更新至 Region 2A + 2B 實測）**：本文初始表 1 的 16 組矩陣涵蓋 2 類模式 / 4 個概念 payload；現已於 **Region 2A + 2B** 擴充並接入 **3 個真實 CP2K 生產 payload**（`vdw_spline_batch.mlir`、`vdw_accum_batch.mlir`、`vdw_energy_inplace.mlir`，總計 **7 payload × 4 target = 28 / 28 PASS**，見 [benchmarks/schedule_library_verify_raw.txt](benchmarks/schedule_library_verify_raw.txt) 與 [region2-report.md](region2-report.md)）。實測證實：含 `tensor.extract` 間接 `vgatherdpd`、飽和分支與雙輸出的真實實空間算子達成 **`100%` 既有排程重用（`0` 新增 transform/target LOC）**；原地覆寫收縮僅需 **`+8` net LOC**（`register_tiling.mlir` + 1 行 stack-promotion 上限）且 **`0` 新增 target/pipeline LOC**。進一步跨模組泛化（如 `xc.F` 或其他非規則歸約）仍須以 8 指標計分卡逐一實測。
 
 | 指標 | 手寫 SIMD C（CP2K 實務基準：`qs_dispersion_nonloc_kernels.c`） | 可移植融合 C++（無 intrinsics：`cpp_controls.cpp`） | MLIR（單算子 Pilot v1） | MLIR（可重用 Schedule Library PoC） |
 |---|---|---|---|---|

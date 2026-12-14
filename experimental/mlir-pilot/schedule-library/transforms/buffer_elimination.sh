@@ -11,7 +11,7 @@ MLIR_BUFFER_ELIM_PASSES=(
   --canonicalize
   --cse
   --drop-equivalent-buffer-results
-  --promote-buffers-to-stack
+  --promote-buffers-to-stack="max-rank-of-allocated-memref=2 max-alloc-size-in-bytes=2048"
   --buffer-deallocation-pipeline
   --convert-bufferization-to-memref
   --mem2reg

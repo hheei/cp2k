@@ -1,0 +1,58 @@
+# Valgrind Cachegrind Memory-Traffic & Heap-Allocation Verification (AVX2 znver2 target)
+
+=== Mode: r2a_1ch ===
+r2a_1ch checksum=5.390762e-01
+==45876== I refs:        702,125,186
+==45876== D refs:        122,510,903  (101,899,056 rd   + 20,611,847 wr)
+==45876== D1  misses:      7,084,140  (  5,951,816 rd   +  1,132,324 wr)
+==45876== LLd misses:         98,005  (      1,335 rd   +     96,670 wr)
+==45876== LL refs:         7,085,721  (  5,953,397 rd   +  1,132,324 wr)
+==45876== LL misses:          99,554  (      2,884 rd   +     96,670 wr)
+=== Mode: r2a_b8 ===
+r2a_b8 checksum=5.390762e-01
+==46019== I refs:        181,548,432
+==46019== D refs:         67,760,470  (55,759,038 rd   + 12,001,432 wr)
+==46019== D1  misses:      3,406,615  ( 2,213,927 rd   +  1,192,688 wr)
+==46019== LLd misses:         96,987  (     1,340 rd   +     95,647 wr)
+==46019== LL refs:         3,408,510  ( 2,215,822 rd   +  1,192,688 wr)
+==46019== LL misses:          98,822  (     3,175 rd   +     95,647 wr)
+=== Mode: r1 ===
+r1 e=4.252198e+03
+==46146== I refs:        19,648,236
+==46146== D refs:        13,071,101  (10,138,361 rd   + 2,932,740 wr)
+==46146== D1  misses:       836,367  (   565,379 rd   +   270,988 wr)
+==46146== LLd misses:        86,896  (     1,307 rd   +    85,589 wr)
+==46146== LL refs:          838,030  (   567,042 rd   +   270,988 wr)
+==46146== LL misses:         88,524  (     2,935 rd   +    85,589 wr)
+=== Mode: r2b_p20 ===
+r2b_p20 e=3.133399e+03
+==46269== I refs:        17,685,807
+==46269== D refs:        10,292,045  (9,211,236 rd   + 1,080,809 wr)
+==46269== D1  misses:       605,587  (  440,270 rd   +   165,317 wr)
+==46269== LLd misses:        85,321  (    1,305 rd   +    84,016 wr)
+==46269== LL refs:          607,194  (  441,877 rd   +   165,317 wr)
+==46269== LL misses:         86,897  (    2,881 rd   +    84,016 wr)
+=== Mode: r2b_p24 ===
+r2b_p24 e=2.814482e+03
+==46391== I refs:        20,663,719
+==46391== D refs:        12,142,929  (10,939,686 rd   + 1,203,243 wr)
+==46391== D1  misses:       826,798  (   637,930 rd   +   188,868 wr)
+==46391== LLd misses:        96,873  (     1,305 rd   +    95,568 wr)
+==46391== LL refs:          828,399  (   639,531 rd   +   188,868 wr)
+==46391== LL misses:         98,444  (     2,876 rd   +    95,568 wr)
+
+=== Exact LOC Audit (Region 2A + 2B Files) ===
+   585 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_spline_batch.mlir
+  1568 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_accum_batch.mlir
+   720 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_energy_inplace.mlir
+  1005 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/csrc/cp2k_mlir_vdw_r2_bridge.c
+   605 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/tests/test_region2_legality.c
+  4483 total
+
+=== Git Diff Stat vs HEAD (736fbb0) ===
+ .../transforms/buffer_elimination.sh               |    2 +-
+ .../transforms/register_tiling.mlir                |   12 +-
+ src/pw/fft/fftw3_lib.F                             |  127 +-
+ src/qs_dispersion_nonloc.F                         | 1216 +++++++++++++++++++-
+ src/qs_dispersion_types.F                          |  112 +-
+ 5 files changed, 1427 insertions(+), 42 deletions(-)
