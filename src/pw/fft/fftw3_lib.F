@@ -43,6 +43,7 @@ MODULE fftw3_lib
    PUBLIC :: fftw_alloc, fftw_dealloc
 
 #if defined(__FFTW3)
+   INTEGER(KIND=C_INT), SAVE :: fftw3_planner_nth = 1_C_INT
 #include "fftw3.f03"
 
    INTERFACE
@@ -174,10 +175,16 @@ CONTAINS
       CASE DEFAULT
          CPABORT("fftw3_create_plan_r2c_2d")
       END SELECT
-!$    old_nthreads = fftw_planner_nthreads()
-!$    CALL fftw_plan_with_nthreads(1_C_INT)
+!$    old_nthreads = fftw3_planner_nth
+!$    IF (old_nthreads /= 1_C_INT) THEN
+!$       CALL fftw_plan_with_nthreads(1_C_INT)
+!$       fftw3_planner_nth = 1_C_INT
+!$    END IF
       plan_ptr = fftw_plan_dft_r2c_2d(INT(n2, KIND=C_INT), INT(n1, KIND=C_INT), r_pl, c_pl, fftw_flag)
-!$    CALL fftw_plan_with_nthreads(old_nthreads)
+!$    IF (old_nthreads /= 1_C_INT) THEN
+!$       CALL fftw_plan_with_nthreads(old_nthreads)
+!$       fftw3_planner_nth = old_nthreads
+!$    END IF
       CPASSERT(C_ASSOCIATED(plan_ptr))
 #else
       plan_ptr = C_NULL_PTR
@@ -222,11 +229,17 @@ CONTAINS
       CASE DEFAULT
          CPABORT("fftw3_create_plan_c2r_2d")
       END SELECT
-!$    old_nthreads = fftw_planner_nthreads()
-!$    CALL fftw_plan_with_nthreads(1_C_INT)
+!$    old_nthreads = fftw3_planner_nth
+!$    IF (old_nthreads /= 1_C_INT) THEN
+!$       CALL fftw_plan_with_nthreads(1_C_INT)
+!$       fftw3_planner_nth = 1_C_INT
+!$    END IF
       plan_ptr = fftw_plan_dft_c2r_2d(INT(n2, KIND=C_INT), INT(n1, KIND=C_INT), c_pl, r_pl, &
                                       IOR(fftw_flag, FFTW_DESTROY_INPUT))
-!$    CALL fftw_plan_with_nthreads(old_nthreads)
+!$    IF (old_nthreads /= 1_C_INT) THEN
+!$       CALL fftw_plan_with_nthreads(old_nthreads)
+!$       fftw3_planner_nth = old_nthreads
+!$    END IF
       CPASSERT(C_ASSOCIATED(plan_ptr))
 #else
       plan_ptr = C_NULL_PTR
@@ -504,6 +517,7 @@ CONTAINS
       isuccess = fftw_init_threads()
       IF (isuccess == 0) &
          CPABORT("Error initializing FFTW with threads")
+      fftw3_planner_nth = 1_C_INT
 
       ! Read FFTW wisdom (if available)
       ! all nodes are opening the file here...
@@ -1019,6 +1033,7 @@ CONTAINS
 
          plan%separated_plans = .FALSE.
 !$       CALL fftw_plan_with_nthreads(nt)
+!$       fftw3_planner_nth = INT(nt, KIND=C_INT)
 
          IF (plan%fft_in_place) THEN
             plan%fftw_plan = fftw_plan_dft_3d(n3, n2, n1, zin, zin, fft_direction, fftw_plan_type)

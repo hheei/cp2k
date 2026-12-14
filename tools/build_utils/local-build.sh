@@ -74,14 +74,17 @@ configure() {
 }
 dbcsr_extra=()
 if [[ $profile == 2026.2.1-cpu && -d $root/dependencies/fftw-3.3.10 ]]; then
-  if [[ ! -f $deps/lib/libfftw3.so || ${RECONFIGURE:-0} == 1 ]]; then
+  fftw_cfg=(--prefix="$deps" --enable-shared --enable-static --enable-openmp --enable-threads
+            --enable-sse2 --enable-avx --enable-avx2 --enable-avx512 --enable-avx-128-fma)
+  printf -v fftw_args '%q ' "$cc" "$fc" "-O3 $arch" "${fftw_cfg[@]}"
+  if [[ ! -f $deps/lib/libfftw3.so || ! -f $deps/lib/libfftw3_omp.so || ! -f $build/fftw3/local.args || $(<"$build/fftw3/local.args") != "$fftw_args" || ${RECONFIGURE:-0} == 1 ]]; then
     mkdir -p "$build/fftw3"
     (cd "$build/fftw3" && CC="$cc" F77="$fc" CFLAGS="-O3 $arch" "$root/dependencies/fftw-3.3.10/configure" \
-      --prefix="$deps" --enable-shared --enable-static --enable-openmp --enable-threads \
-      --enable-sse2 --enable-avx --enable-avx2 --enable-avx512 --enable-avx-128-fma \
+      "${fftw_cfg[@]}" \
       > "$build/fftw3-configure.log" 2>&1 && \
      make -j "$jobs" > "$build/fftw3-build.log" 2>&1 && \
      make install > "$build/fftw3-install.log" 2>&1)
+    printf '%s\n' "$fftw_args" > "$build/fftw3/local.args"
   fi
 fi
 if [[ $profile == 2026.2.1-cpu && -d $root/dependencies/libxs-1.0.0 && -d $root/dependencies/libxsmm-2.0.0 ]]; then
@@ -95,6 +98,9 @@ if [[ $profile == 2026.2.1-cpu && -d $root/dependencies/libxs-1.0.0 && -d $root/
   cmake --install "$build/libxsmm" > "$build/libxsmm-install.log"
   dbcsr_extra+=(-DCMAKE_PREFIX_PATH="$deps" -DUSE_LIBXS=ON -DUSE_LIBXSMM=ON)
   extra+=(-DCP2K_USE_LIBXS=ON -DCP2K_USE_LIBXSMM=ON)
+else
+  dbcsr_extra+=(-DUSE_LIBXS=OFF -DUSE_LIBXSMM=OFF)
+  extra+=(-DCP2K_USE_LIBXS=OFF -DCP2K_USE_LIBXSMM=OFF)
 fi
 export PKG_CONFIG_PATH="$deps/lib/pkgconfig"
 configure "$build/dbcsr" "$share/dbcsr/dbcsr-2.10.0" -DCMAKE_INSTALL_PREFIX="$deps" \

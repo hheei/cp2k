@@ -13,6 +13,7 @@
  ******************************************************************************/
 
 #include <math.h>
+#include <stddef.h>
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #include <immintrin.h>
@@ -54,7 +55,7 @@ static void matvec_b2_nqs20(const double *restrict kernel,
   __m512d u2i0 = _mm512_setzero_pd(), u2i1 = _mm512_setzero_pd(),
           u2i2 = _mm512_setzero_pd();
   for (int q1 = 0; q1 < 20; q1++) {
-    const double *col = kernel + 20 * q1;
+    const double *col = kernel + (size_t)20 * (size_t)q1;
     const __m512d k0 = _mm512_loadu_pd(col);
     const __m512d k1 = _mm512_loadu_pd(col + 8);
     const __m512d k2 = _mm512_maskz_loadu_pd(mask4, col + 16);
@@ -64,16 +65,16 @@ static void matvec_b2_nqs20(const double *restrict kernel,
     const __m512d b_i = _mm512_set1_pd(t2_im[q1]);
     u1r0 = _mm512_fmadd_pd(k0, a_r, u1r0);
     u1r1 = _mm512_fmadd_pd(k1, a_r, u1r1);
-    u1r2 = _mm512_fmadd_pd(k2, a_r, u1r2);
+    u1r2 = _mm512_mask3_fmadd_pd(k2, a_r, u1r2, mask4);
     u1i0 = _mm512_fmadd_pd(k0, a_i, u1i0);
     u1i1 = _mm512_fmadd_pd(k1, a_i, u1i1);
-    u1i2 = _mm512_fmadd_pd(k2, a_i, u1i2);
+    u1i2 = _mm512_mask3_fmadd_pd(k2, a_i, u1i2, mask4);
     u2r0 = _mm512_fmadd_pd(k0, b_r, u2r0);
     u2r1 = _mm512_fmadd_pd(k1, b_r, u2r1);
-    u2r2 = _mm512_fmadd_pd(k2, b_r, u2r2);
+    u2r2 = _mm512_mask3_fmadd_pd(k2, b_r, u2r2, mask4);
     u2i0 = _mm512_fmadd_pd(k0, b_i, u2i0);
     u2i1 = _mm512_fmadd_pd(k1, b_i, u2i1);
-    u2i2 = _mm512_fmadd_pd(k2, b_i, u2i2);
+    u2i2 = _mm512_mask3_fmadd_pd(k2, b_i, u2i2, mask4);
   }
   _mm512_storeu_pd(u1_re, u1r0);
   _mm512_storeu_pd(u1_re + 8, u1r1);
@@ -102,7 +103,7 @@ static void matvec_b1_nqs20(const double *restrict kernel,
   __m512d ui0 = _mm512_setzero_pd(), ui1 = _mm512_setzero_pd(),
           ui2 = _mm512_setzero_pd();
   for (int q1 = 0; q1 < 20; q1++) {
-    const double *col = kernel + 20 * q1;
+    const double *col = kernel + (size_t)20 * (size_t)q1;
     const __m512d k0 = _mm512_loadu_pd(col);
     const __m512d k1 = _mm512_loadu_pd(col + 8);
     const __m512d k2 = _mm512_maskz_loadu_pd(mask4, col + 16);
@@ -110,10 +111,10 @@ static void matvec_b1_nqs20(const double *restrict kernel,
     const __m512d a_i = _mm512_set1_pd(t_im[q1]);
     ur0 = _mm512_fmadd_pd(k0, a_r, ur0);
     ur1 = _mm512_fmadd_pd(k1, a_r, ur1);
-    ur2 = _mm512_fmadd_pd(k2, a_r, ur2);
+    ur2 = _mm512_mask3_fmadd_pd(k2, a_r, ur2, mask4);
     ui0 = _mm512_fmadd_pd(k0, a_i, ui0);
     ui1 = _mm512_fmadd_pd(k1, a_i, ui1);
-    ui2 = _mm512_fmadd_pd(k2, a_i, ui2);
+    ui2 = _mm512_mask3_fmadd_pd(k2, a_i, ui2, mask4);
   }
   _mm512_storeu_pd(u_re, ur0);
   _mm512_storeu_pd(u_re + 8, ur1);
@@ -279,11 +280,12 @@ void cp2k_vdw_matvec_b2(const int nqs, const double *restrict kernel,
     __m512d u1r = _mm512_setzero_pd(), u1i = _mm512_setzero_pd();
     __m512d u2r = _mm512_setzero_pd(), u2i = _mm512_setzero_pd();
     for (int q1 = 0; q1 < nqs; q1++) {
-      const __m512d k = _mm512_maskz_loadu_pd(mask, kernel + nqs * q1 + q2);
-      u1r = _mm512_fmadd_pd(k, _mm512_set1_pd(t1_re[q1]), u1r);
-      u1i = _mm512_fmadd_pd(k, _mm512_set1_pd(t1_im[q1]), u1i);
-      u2r = _mm512_fmadd_pd(k, _mm512_set1_pd(t2_re[q1]), u2r);
-      u2i = _mm512_fmadd_pd(k, _mm512_set1_pd(t2_im[q1]), u2i);
+      const __m512d k = _mm512_maskz_loadu_pd(
+          mask, kernel + (size_t)nqs * (size_t)q1 + (size_t)q2);
+      u1r = _mm512_mask3_fmadd_pd(k, _mm512_set1_pd(t1_re[q1]), u1r, mask);
+      u1i = _mm512_mask3_fmadd_pd(k, _mm512_set1_pd(t1_im[q1]), u1i, mask);
+      u2r = _mm512_mask3_fmadd_pd(k, _mm512_set1_pd(t2_re[q1]), u2r, mask);
+      u2i = _mm512_mask3_fmadd_pd(k, _mm512_set1_pd(t2_im[q1]), u2i, mask);
     }
     _mm512_mask_storeu_pd(u1_re + q2, mask, u1r);
     _mm512_mask_storeu_pd(u1_im + q2, mask, u1i);
@@ -301,7 +303,7 @@ void cp2k_vdw_matvec_b2(const int nqs, const double *restrict kernel,
   for (int q2 = 0; q2 < nqs; q2++) {
     double s1_re = 0.0, s1_im = 0.0, s2_re = 0.0, s2_im = 0.0;
     for (int q1 = 0; q1 < nqs; q1++) {
-      const double k = kernel[nqs * q1 + q2];
+      const double k = kernel[(size_t)nqs * (size_t)q1 + (size_t)q2];
       s1_re = MULADD(k, t1_re[q1], s1_re);
       s1_im = MULADD(k, t1_im[q1], s1_im);
       s2_re = MULADD(k, t2_re[q1], s2_re);
@@ -332,9 +334,10 @@ void cp2k_vdw_matvec_b1(const int nqs, const double *restrict kernel,
     const __mmask8 mask = lane_mask(nlane);
     __m512d ur = _mm512_setzero_pd(), ui = _mm512_setzero_pd();
     for (int q1 = 0; q1 < nqs; q1++) {
-      const __m512d k = _mm512_maskz_loadu_pd(mask, kernel + nqs * q1 + q2);
-      ur = _mm512_fmadd_pd(k, _mm512_set1_pd(t_re[q1]), ur);
-      ui = _mm512_fmadd_pd(k, _mm512_set1_pd(t_im[q1]), ui);
+      const __m512d k = _mm512_maskz_loadu_pd(
+          mask, kernel + (size_t)nqs * (size_t)q1 + (size_t)q2);
+      ur = _mm512_mask3_fmadd_pd(k, _mm512_set1_pd(t_re[q1]), ur, mask);
+      ui = _mm512_mask3_fmadd_pd(k, _mm512_set1_pd(t_im[q1]), ui, mask);
     }
     _mm512_mask_storeu_pd(u_re + q2, mask, ur);
     _mm512_mask_storeu_pd(u_im + q2, mask, ui);
@@ -349,7 +352,7 @@ void cp2k_vdw_matvec_b1(const int nqs, const double *restrict kernel,
   for (int q2 = 0; q2 < nqs; q2++) {
     double s_re = 0.0, s_im = 0.0;
     for (int q1 = 0; q1 < nqs; q1++) {
-      const double k = kernel[nqs * q1 + q2];
+      const double k = kernel[(size_t)nqs * (size_t)q1 + (size_t)q2];
       s_re = MULADD(k, t_re[q1], s_re);
       s_im = MULADD(k, t_im[q1], s_im);
     }

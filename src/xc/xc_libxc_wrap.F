@@ -68,6 +68,8 @@ MODULE xc_libxc_wrap
                            xc_f03_lda_fxc, &
                            xc_f03_lda_kxc, &
                            xc_f03_lda_vxc, &
+                           xc_f03_lda_vxc_fxc, &
+                           xc_f03_lda_vxc_fxc_kxc, &
                            !
                            xc_f03_mgga => xc_f03_mgga_exc_vxc_fxc, &
                            xc_f03_mgga_exc, &
@@ -125,7 +127,8 @@ MODULE xc_libxc_wrap
              xc_f03_gga_vxc, xc_f03_gga_vxc_fxc
    PUBLIC :: xc_f03_lda, &
              xc_f03_lda_exc, xc_f03_lda_exc_vxc, xc_f03_lda_exc_vxc_fxc, &
-             xc_f03_lda_fxc, xc_f03_lda_kxc, xc_f03_lda_vxc
+             xc_f03_lda_fxc, xc_f03_lda_kxc, xc_f03_lda_vxc, &
+             xc_f03_lda_vxc_fxc, xc_f03_lda_vxc_fxc_kxc
    PUBLIC :: xc_f03_mgga, xc_f03_mgga_exc, xc_f03_mgga_exc_vxc, xc_f03_mgga_fxc, &
              xc_f03_mgga_vxc, xc_f03_mgga_vxc_fxc
 

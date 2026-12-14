@@ -17,7 +17,8 @@
 !> \author JGH
 ! **************************************************************************************************
 MODULE qs_dispersion_nonloc
-   USE IEEE_ARITHMETIC,                 ONLY: IEEE_IS_NAN
+   USE IEEE_ARITHMETIC,                 ONLY: IEEE_IS_FINITE,&
+                                              IEEE_IS_NAN
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
                                               C_DOUBLE_COMPLEX,&
                                               C_INT
@@ -145,8 +146,8 @@ CONTAINS
       CHARACTER(len=*), PARAMETER :: routineN = 'qs_dispersion_nonloc_init'
 
       CHARACTER(LEN=default_path_length)                 :: filename
-      INTEGER                                            :: funit, handle, nqs, nr_points, q1_i, &
-                                                            q2_i, vdw_type
+      INTEGER                                            :: funit, handle, nqs, nr_points, q1_i, q2_i
+      INTEGER(KIND=int_8)                                :: table_size, vdw_type
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: phi
 
       CALL timeset(routineN, handle)
@@ -177,6 +178,9 @@ CONTAINS
          CALL para_env%bcast(nqs)
          CPASSERT(nqs >= 2)
          CALL para_env%bcast(nr_points)
+         CPASSERT(nr_points >= 0)
+         table_size = INT(nqs, KIND=int_8)*INT(nqs, KIND=int_8)*INT(nr_points + 1, KIND=int_8)
+         CPASSERT(table_size <= INT(HUGE(0), KIND=int_8))
          CALL para_env%bcast(dispersion_env%r_max)
          ALLOCATE (dispersion_env%q_mesh(nqs), dispersion_env%kernel(nqs, nqs, 0:nr_points), &
                    dispersion_env%d2phi_dk2(nqs, nqs, 0:nr_points))
@@ -276,6 +280,7 @@ CONTAINS
       INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          TARGET                                          :: spline_bin_t
       INTEGER(int_4), CONTIGUOUS, DIMENSION(:), POINTER  :: spline_bin_t1d
+      INTEGER(KIND=int_8)                                :: np_8, np_r2c_8
       INTEGER, DIMENSION(1:3)                            :: hi, iok_flags, lo
       LOGICAL :: alltoall_sgl_cur, have_drho, my_rho_r_valid, same_xc_grid, stream_thetas, &
          use_direct_rho_r, use_r2c, use_virial
@@ -342,7 +347,10 @@ CONTAINS
       nx_loc = grid%npts_local(1)
       ny = grid%npts(2)
       nz = grid%npts(3)
-      np = PRODUCT(grid%npts_local)
+      np_8 = PRODUCT(INT(grid%npts_local, KIND=int_8))
+      np_r2c_8 = INT(nx_loc, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
+      CPASSERT(np_8 <= INT(HUGE(0), KIND=int_8))
+      np = INT(np_8)
 
       use_r2c = .FALSE.
       use_direct_rho_r = .FALSE.
@@ -354,6 +362,7 @@ CONTAINS
       IF (alltoall_sgl_cur) have_drho = .FALSE.
 #if defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
       use_r2c = (fft_type_cur == 3) .AND. (.NOT. alltoall_sgl_cur) .AND. &
+                (np_r2c_8 <= INT(HUGE(0), KIND=int_8)) .AND. &
                 grid%orthorhombic .AND. (grid%grid_span == FULLSPACE) .AND. (.NOT. grid%spherical) .AND. &
                 (grid%para%mode == PW_MODE_DISTRIBUTED) .AND. (.NOT. grid%para%blocked) .AND. &
                 (grid%para%group%num_pe == para_env%num_pe) .AND. &
@@ -1013,14 +1022,15 @@ CONTAINS
       ig = ig_start
       DO WHILE (ig <= ig_end)
          g2 = grid%gsq(ig)
-         IF (ABS(g2 - g2_last) > 1.e-10) THEN
+         IF ((.NOT. IEEE_IS_FINITE(g2)) .OR. ABS(g2 - g2_last) > 1.e-10_dp) THEN
             g2_last = g2
             g = SQRT(g2)
             CALL interpolate_kernel(g, kernel_of_k, dispersion_env)
             IF (use_virial) CALL interpolate_dkernel_dk(g, dkernel_of_dk, dispersion_env)
          END IF
          IF (.NOT. use_virial .AND. ig >= INT(grid%first_gne0, KIND=int_8) .AND. ig + 1_int_8 <= ig_end) THEN
-            IF (ABS(grid%gsq(ig + 1_int_8) - g2_last) <= 1.e-10) THEN
+            IF (IEEE_IS_FINITE(g2_last) .AND. IEEE_IS_FINITE(grid%gsq(ig + 1_int_8)) .AND. &
+                ABS(grid%gsq(ig + 1_int_8) - g2_last) <= 1.e-10_dp) THEN
                ! ig and ig + 1 share the same shell kernel: one sweep over kernel_of_k for both
                DO iq = 1, nqs
                   t1_re(iq) = REAL(thetas_g(iq)%array(ig), KIND=dp)

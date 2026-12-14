@@ -1745,9 +1745,17 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: nray, align
       INTEGER                                            :: pitch
 
+      INTEGER(KIND=int_8)                                :: align_8, pitch_8
+
       IF (align > 1 .AND. nray > 0) THEN
-         pitch = ((nray + align - 1)/align)*align
-         IF (MOD(pitch, 4*align) == 0) pitch = pitch + align
+         align_8 = INT(align, KIND=int_8)
+         pitch_8 = ((INT(nray, KIND=int_8) + align_8 - 1_int_8)/align_8)*align_8
+         IF (MOD(pitch_8, 4_int_8*align_8) == 0_int_8) pitch_8 = pitch_8 + align_8
+         IF (pitch_8 <= INT(HUGE(0), KIND=int_8)) THEN
+            pitch = INT(pitch_8)
+         ELSE
+            pitch = nray
+         END IF
       ELSE
          pitch = nray
       END IF
