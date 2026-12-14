@@ -21,7 +21,8 @@ MODULE qs_dispersion_nonloc
                                               IEEE_IS_NAN
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
                                               C_DOUBLE_COMPLEX,&
-                                              C_INT
+                                              C_INT,&
+                                              C_INT8_T
    USE bibliography,                    ONLY: Dion2004,&
                                               Romanperez2009,&
                                               Sabatini2013,&
@@ -128,6 +129,33 @@ MODULE qs_dispersion_nonloc
          INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: spline_bin
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: potential, hpot
       END SUBROUTINE cp2k_vdw_accum_pot_plane
+      SUBROUTINE cp2k_vdw_spline_theta_plane_b8(n_plane, nqs, ch0, q_mesh, d2y_ch, q0, rho, &
+                                                bin8, r_pl) &
+         BIND(C, name="cp2k_vdw_spline_theta_plane_b8")
+         IMPORT :: C_DOUBLE, C_INT, C_INT8_T
+         INTEGER(KIND=C_INT), VALUE                         :: n_plane, nqs, ch0
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, d2y_ch, q0, rho
+         INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(IN)   :: bin8
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: r_pl
+      END SUBROUTINE cp2k_vdw_spline_theta_plane_b8
+      SUBROUTINE cp2k_vdw_accum_pot_plane_b8(n_plane, nqs, ch0, q_mesh, d2y_ch, q0, dq0_drho, &
+                                             dq0_dgradrho, bin8, u_pl, potential, hpot) &
+         BIND(C, name="cp2k_vdw_accum_pot_plane_b8")
+         IMPORT :: C_DOUBLE, C_INT, C_INT8_T
+         INTEGER(KIND=C_INT), VALUE                         :: n_plane, nqs, ch0
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, d2y_ch, q0, dq0_drho, &
+                                                               dq0_dgradrho, u_pl
+         INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(IN)   :: bin8
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: potential, hpot
+      END SUBROUTINE cp2k_vdw_accum_pot_plane_b8
+      SUBROUTINE cp2k_vdw_interp_kernel(n, a, b, c, d, k_lo, k_hi, d2_lo, d2_hi, kernel_of_k) &
+         BIND(C, name="cp2k_vdw_interp_kernel")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: n
+         REAL(KIND=C_DOUBLE), VALUE                         :: a, b, c, d
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: k_lo, k_hi, d2_lo, d2_hi
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: kernel_of_k
+      END SUBROUTINE cp2k_vdw_interp_kernel
    END INTERFACE
 
 ! **************************************************************************************************
@@ -147,8 +175,8 @@ CONTAINS
 
       CHARACTER(LEN=default_path_length)                 :: filename
       INTEGER                                            :: funit, handle, nqs, nr_points, q1_i, q2_i
-      INTEGER(KIND=int_8)                                :: max_table_size, nqs2, nqs8, &
-                                                            nr_pts8, table_size, vdw_type
+      INTEGER(KIND=int_8)                                :: max_table_size, nqs2, nqs8, nr_pts8, &
+                                                            table_size, vdw_type
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: phi
 
       CALL timeset(routineN, handle)
@@ -287,6 +315,10 @@ CONTAINS
       INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          TARGET                                          :: spline_bin_t
       INTEGER(int_4), CONTIGUOUS, DIMENSION(:), POINTER  :: spline_bin_t1d
+      INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
+         DIMENSION(:, :, :), TARGET                      :: spline_bin8_t
+      INTEGER(KIND=C_INT8_T), CONTIGUOUS, DIMENSION(:), &
+         POINTER                                         :: spline_bin8_t1d
       INTEGER(KIND=int_8)                                :: np_8, np_r2c_8
       INTEGER, DIMENSION(1:3)                            :: hi, iok_flags, lo
       LOGICAL :: alltoall_sgl_cur, have_drho, my_rho_r_valid, same_xc_grid, stream_thetas, &
@@ -454,7 +486,8 @@ CONTAINS
             CALL pw_pool%give_back_pw(tmp_g)
          END IF
 
-         NULLIFY (rho_t1d, drho_t2d, q0_t1d, dq0_drho_t1d, dq0_dgradrho_t1d, spline_bin_t1d)
+         NULLIFY (rho_t1d, drho_t2d, q0_t1d, dq0_drho_t1d, dq0_dgradrho_t1d, spline_bin_t1d, &
+                  spline_bin8_t1d)
          IF (energy_only) THEN
             ALLOCATE (q0_t(nz, ny, nx_loc))
             IF (np > 0) THEN
@@ -481,10 +514,17 @@ CONTAINS
 
          CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur)
          ALLOCATE (spline_bin_t(nz, ny, nx_loc))
+         ! int8 spline bins with vacuum sentinel if they can hold all intervals, int32 otherwise
+         IF (dispersion_env%nqs <= 128) ALLOCATE (spline_bin8_t(nz, ny, nx_loc))
          IF (np > 0) THEN
             q0_t1d(1:np) => q0_t
             spline_bin_t1d(1:np) => spline_bin_t
             CALL spline_intervals(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d)
+            IF (ALLOCATED(spline_bin8_t)) THEN
+               spline_bin8_t1d(1:np) => spline_bin8_t
+               CALL spline_bins8_forward(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d, spline_bin8_t1d)
+               NULLIFY (spline_bin8_t1d)
+            END IF
             NULLIFY (q0_t1d, spline_bin_t1d)
          END IF
 
@@ -503,8 +543,8 @@ CONTAINS
 
          DO i = 1, dispersion_env%nqs
             CALL vdw_r2c_fw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                dispersion_env%d2y_dx2, q0_t, rho_t, spline_bin_t, i, &
-                                pbuf, rr_h, sbuf_h, thetas_h(:, :, i))
+                                dispersion_env%d2y_dx2, q0_t, rho_t, spline_bin_t, spline_bin8_t, &
+                                i, pbuf, rr_h, sbuf_h, thetas_h(:, :, i))
          END DO
          ! Early free: rho_t is no longer needed after the forward theta sweep
          DEALLOCATE (rho_t)
@@ -516,12 +556,21 @@ CONTAINS
          IF (energy_only) THEN
             CALL fftw_dealloc(thetas_h)
             DEALLOCATE (q0_t, spline_bin_t)
+            IF (ALLOCATED(spline_bin8_t)) DEALLOCATE (spline_bin8_t)
          ELSE
             ALLOCATE (potential_t(nz, ny, nx_loc), hpot_t(nz, ny, nx_loc))
             IF (np > 0) THEN
                q0_t1d(1:np) => q0_t
                spline_bin_t1d(1:np) => spline_bin_t
                CALL spline_intervals_backward(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d)
+               IF (ALLOCATED(spline_bin8_t)) THEN
+                  dq0_drho_t1d(1:np) => dq0_drho_t
+                  dq0_dgradrho_t1d(1:np) => dq0_dgradrho_t
+                  spline_bin8_t1d(1:np) => spline_bin8_t
+                  CALL spline_bins8_backward(dispersion_env%q_mesh, q0_t1d, dq0_drho_t1d, &
+                                             dq0_dgradrho_t1d, spline_bin_t1d, spline_bin8_t1d)
+                  NULLIFY (dq0_drho_t1d, dq0_dgradrho_t1d, spline_bin8_t1d)
+               END IF
                NULLIFY (q0_t1d, spline_bin_t1d)
             END IF
             IF (nx_loc > 0) THEN
@@ -536,12 +585,13 @@ CONTAINS
             DO i = 1, dispersion_env%nqs
                CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
                                    dispersion_env%d2y_dx2, q0_t, dq0_drho_t, dq0_dgradrho_t, &
-                                   spline_bin_t, i, thetas_h(:, :, i), sbuf_h, rr_h, pbuf, &
-                                   potential_t, hpot_t)
+                                   spline_bin_t, spline_bin8_t, i, thetas_h(:, :, i), sbuf_h, rr_h, &
+                                   pbuf, potential_t, hpot_t)
             END DO
             CALL fftw_dealloc(thetas_h)
             ! Early free: spline/q0 arrays are no longer needed before div(hpot * grad rho)
             DEALLOCATE (q0_t, dq0_drho_t, dq0_dgradrho_t, spline_bin_t)
+            IF (ALLOCATED(spline_bin8_t)) DEALLOCATE (spline_bin8_t)
 
             ! -div(hpot * grad rho) in half-spectrum R2C/C2R, accumulated into potential_t
             CALL vdw_r2c_div_hpot(dispersion_env%r2c_plan, grid, hpot_t, drho_t, potential_t, &
@@ -576,6 +626,7 @@ CONTAINS
          IF (ALLOCATED(dq0_drho_t)) DEALLOCATE (dq0_drho_t)
          IF (ALLOCATED(dq0_dgradrho_t)) DEALLOCATE (dq0_dgradrho_t)
          IF (ALLOCATED(spline_bin_t)) DEALLOCATE (spline_bin_t)
+         IF (ALLOCATED(spline_bin8_t)) DEALLOCATE (spline_bin8_t)
          IF (ALLOCATED(potential_t)) DEALLOCATE (potential_t)
          IF (ALLOCATED(hpot_t)) DEALLOCATE (hpot_t)
          IF (ALLOCATED(drho)) DEALLOCATE (drho)
@@ -1414,14 +1465,15 @@ CONTAINS
 !> \param q0_t transposed q0(nz, ny, nx_loc)
 !> \param rho_t transposed total density rho(nz, ny, nx_loc)
 !> \param spline_bin_t transposed forward spline bin indices(nz, ny, nx_loc)
+!> \param spline_bin8_t if allocated: int8 forward spline bins with vacuum sentinel, used instead
 !> \param channel spline channel index (1..nqs)
 !> \param pbuf thread-local aligned 2D scratch buffers
 !> \param rr_h packed send buffer
 !> \param sbuf_h received X-ray buffer
 !> \param g_2d half-spectrum output (nx, nray_alloc)
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_fw_1ch(plan, q_mesh, d2y_dx2, q0_t, rho_t, spline_bin_t, channel, &
-                             pbuf, rr_h, sbuf_h, g_2d)
+   SUBROUTINE vdw_r2c_fw_1ch(plan, q_mesh, d2y_dx2, q0_t, rho_t, spline_bin_t, spline_bin8_t, &
+                             channel, pbuf, rr_h, sbuf_h, g_2d)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: q_mesh
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
@@ -1429,6 +1481,8 @@ CONTAINS
          INTENT(IN)                                      :: q0_t, rho_t
       INTEGER(int_4), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: spline_bin_t
+      INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
+         DIMENSION(:, :, :), INTENT(IN)                  :: spline_bin8_t
       INTEGER, INTENT(IN)                                :: channel
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
          INTENT(INOUT)                                   :: pbuf
@@ -1446,12 +1500,14 @@ CONTAINS
       INTEGER                                            :: base, handle, ip, ix, lo, n_plane, nqs, &
                                                             nr, num_pe, nx_loc, ny, nz, nz_h, ro, &
                                                             stat, tid
+      LOGICAL                                            :: use_bin8
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl
       REAL(KIND=C_DOUBLE), DIMENSION(SIZE(q_mesh))       :: d2y_ch, q_mesh_loc
 
       CALL timeset(routineN, handle)
 
+      use_bin8 = ALLOCATED(spline_bin8_t)
       nx_loc = plan%nx_loc
       ny = plan%ny
       nz = plan%nz
@@ -1468,8 +1524,8 @@ CONTAINS
 
       IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, q_mesh_loc, d2y_ch, q0_t, rho_t, spline_bin_t, channel, pbuf, rr_h, &
-!$OMP                 nx_loc, ny, nz_h, n_plane, num_pe, nqs) &
+!$OMP          SHARED(plan, q_mesh_loc, d2y_ch, q0_t, rho_t, spline_bin_t, spline_bin8_t, use_bin8, &
+!$OMP                 channel, pbuf, rr_h, nx_loc, ny, nz_h, n_plane, num_pe, nqs) &
 !$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, ip, nr, base, ro)
          tid = 0
 !$       tid = omp_get_thread_num()
@@ -1478,10 +1534,17 @@ CONTAINS
          c_flat(1:nz_h*ny) => c_pl
 !$OMP DO SCHEDULE(STATIC)
          DO ix = 1, nx_loc
-            CALL cp2k_vdw_spline_theta_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                             INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch, &
-                                             q0_t(:, :, ix), rho_t(:, :, ix), &
-                                             spline_bin_t(:, :, ix), r_pl)
+            IF (use_bin8) THEN
+               CALL cp2k_vdw_spline_theta_plane_b8(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
+                                                   INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch, &
+                                                   q0_t(:, :, ix), rho_t(:, :, ix), &
+                                                   spline_bin8_t(:, :, ix), r_pl)
+            ELSE
+               CALL cp2k_vdw_spline_theta_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
+                                                INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch, &
+                                                q0_t(:, :, ix), rho_t(:, :, ix), &
+                                                spline_bin_t(:, :, ix), r_pl)
+            END IF
             CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl, c_pl)
             DO ip = 0, num_pe - 1
                nr = plan%nray_h(ip)
@@ -1518,6 +1581,7 @@ CONTAINS
 !> \param dq0_drho_t transposed dq0_drho(nz, ny, nx_loc)
 !> \param dq0_dgradrho_t transposed dq0_dgradrho(nz, ny, nx_loc)
 !> \param spline_bin_t transposed backward spline bin indices(nz, ny, nx_loc)
+!> \param spline_bin8_t if allocated: int8 backward spline bins with vacuum sentinel, used instead
 !> \param channel spline channel index (1..nqs, ascending order)
 !> \param g_2d half-spectrum input (nx, nray_alloc)
 !> \param sbuf_h X-ray send buffer
@@ -1527,7 +1591,8 @@ CONTAINS
 !> \param hpot_t transposed accumulated gradient prefactor(nz, ny, nx_loc)
 ! **************************************************************************************************
    SUBROUTINE vdw_r2c_bw_1ch(plan, q_mesh, d2y_dx2, q0_t, dq0_drho_t, dq0_dgradrho_t, &
-                             spline_bin_t, channel, g_2d, sbuf_h, rr_h, pbuf, potential_t, hpot_t)
+                             spline_bin_t, spline_bin8_t, channel, g_2d, sbuf_h, rr_h, pbuf, &
+                             potential_t, hpot_t)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: q_mesh
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
@@ -1535,6 +1600,8 @@ CONTAINS
          INTENT(IN)                                      :: q0_t, dq0_drho_t, dq0_dgradrho_t
       INTEGER(int_4), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: spline_bin_t
+      INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
+         DIMENSION(:, :, :), INTENT(IN)                  :: spline_bin8_t
       INTEGER, INTENT(IN)                                :: channel
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), INTENT(INOUT)                  :: g_2d
@@ -1554,12 +1621,14 @@ CONTAINS
       INTEGER                                            :: base, handle, ip, ix, lo, n_plane, nqs, &
                                                             nr, nray_loc, num_pe, nx, nx_loc, ny, &
                                                             nz, nz_h, pitch_loc, ro, stat, tid
+      LOGICAL                                            :: use_bin8
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl
       REAL(KIND=C_DOUBLE), DIMENSION(SIZE(q_mesh))       :: d2y_ch, q_mesh_loc
 
       CALL timeset(routineN, handle)
 
+      use_bin8 = ALLOCATED(spline_bin8_t)
       nx = plan%nx
       nx_loc = plan%nx_loc
       ny = plan%ny
@@ -1594,8 +1663,8 @@ CONTAINS
       IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
 !$OMP          SHARED(plan, q_mesh_loc, d2y_ch, q0_t, dq0_drho_t, dq0_dgradrho_t, spline_bin_t, &
-!$OMP                 channel, rr_h, pbuf, potential_t, hpot_t, nx_loc, ny, nz_h, n_plane, &
-!$OMP                 num_pe, nqs) &
+!$OMP                 spline_bin8_t, use_bin8, channel, rr_h, pbuf, potential_t, hpot_t, nx_loc, ny, &
+!$OMP                 nz_h, n_plane, num_pe, nqs) &
 !$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, ip, nr, base, ro)
          tid = 0
 !$       tid = omp_get_thread_num()
@@ -1612,11 +1681,19 @@ CONTAINS
                c_flat(ro + 1:ro + nr) = rr_h(base + 1:base + nr)
             END DO
             CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl)
-            CALL cp2k_vdw_accum_pot_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                          INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch, &
-                                          q0_t(:, :, ix), dq0_drho_t(:, :, ix), &
-                                          dq0_dgradrho_t(:, :, ix), spline_bin_t(:, :, ix), &
-                                          r_pl, potential_t(:, :, ix), hpot_t(:, :, ix))
+            IF (use_bin8) THEN
+               CALL cp2k_vdw_accum_pot_plane_b8(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
+                                                INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch, &
+                                                q0_t(:, :, ix), dq0_drho_t(:, :, ix), &
+                                                dq0_dgradrho_t(:, :, ix), spline_bin8_t(:, :, ix), &
+                                                r_pl, potential_t(:, :, ix), hpot_t(:, :, ix))
+            ELSE
+               CALL cp2k_vdw_accum_pot_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
+                                             INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch, &
+                                             q0_t(:, :, ix), dq0_drho_t(:, :, ix), &
+                                             dq0_dgradrho_t(:, :, ix), spline_bin_t(:, :, ix), &
+                                             r_pl, potential_t(:, :, ix), hpot_t(:, :, ix))
+            END IF
          END DO
 !$OMP END DO
 !$OMP END PARALLEL
@@ -2674,6 +2751,70 @@ CONTAINS
    END SUBROUTINE spline_intervals_backward
 
 ! **************************************************************************************************
+!> \brief Int8 forward spline intervals with vacuum sentinel: -1 where q0 is saturated at the last
+!>        knot in the last interval, whose theta is exactly 0 or 1 times rho (any rho is kept).
+!> \param x Spline knots, at most 128
+!> \param q0 Values to interpolate
+!> \param lower Forward lower interval index from spline_intervals
+!> \param bin8 Lower interval index, or -1
+! **************************************************************************************************
+   SUBROUTINE spline_bins8_forward(x, q0, lower, bin8)
+      REAL(dp), INTENT(IN)                               :: x(:), q0(:)
+      INTEGER(int_4), INTENT(IN)                         :: lower(:)
+      INTEGER(KIND=C_INT8_T), INTENT(OUT)                :: bin8(:)
+
+      INTEGER                                            :: i, nx
+      REAL(dp)                                           :: x_end
+
+      nx = SIZE(x)
+      CPASSERT(nx <= 128)
+      x_end = x(nx)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(q0, lower, bin8, nx, x_end)
+      DO i = 1, SIZE(q0)
+         IF (q0(i) == x_end .AND. lower(i) == nx - 1) THEN
+            bin8(i) = -1_C_INT8_T
+         ELSE
+            bin8(i) = INT(lower(i), KIND=C_INT8_T)
+         END IF
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE spline_bins8_forward
+
+! **************************************************************************************************
+!> \brief Int8 backward spline intervals with vacuum sentinel: -1 where q0 is saturated at the last
+!>        knot in the last interval with zero q0 derivatives, i.e. where only the last channel
+!>        adds u to the potential and h_prefactor is unchanged.
+!> \param x Spline knots, at most 128
+!> \param q0 Values to interpolate
+!> \param dq0_drho Density derivative of q0
+!> \param dq0_dgradrho Density-gradient derivative of q0
+!> \param lower Backward lower interval index from spline_intervals_backward
+!> \param bin8 Lower interval index, or -1
+! **************************************************************************************************
+   SUBROUTINE spline_bins8_backward(x, q0, dq0_drho, dq0_dgradrho, lower, bin8)
+      REAL(dp), INTENT(IN)                               :: x(:), q0(:), dq0_drho(:), dq0_dgradrho(:)
+      INTEGER(int_4), INTENT(IN)                         :: lower(:)
+      INTEGER(KIND=C_INT8_T), INTENT(OUT)                :: bin8(:)
+
+      INTEGER                                            :: i, nx
+      REAL(dp)                                           :: x_end
+
+      nx = SIZE(x)
+      CPASSERT(nx <= 128)
+      x_end = x(nx)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(q0, dq0_drho, dq0_dgradrho, lower, bin8, nx, x_end)
+      DO i = 1, SIZE(q0)
+         IF (q0(i) == x_end .AND. lower(i) == nx - 1 .AND. &
+             dq0_drho(i) == 0.0_dp .AND. dq0_dgradrho(i) == 0.0_dp) THEN
+            bin8(i) = -1_C_INT8_T
+         ELSE
+            bin8(i) = INT(lower(i), KIND=C_INT8_T)
+         END IF
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE spline_bins8_backward
+
+! **************************************************************************************************
 !> \brief Build one real-space DRSLL/LMKLL theta channel directly in the FFT buffer.
 !> \param x Spline knots
 !> \param d2y_dx2 Second derivatives of the spline basis
@@ -2869,13 +3010,15 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE interpolate_kernel(k, kernel_of_k, dispersion_env)
       REAL(dp), INTENT(in)                               :: k
-      REAL(dp), INTENT(out)                              :: kernel_of_k(:, :)
+      REAL(dp), CONTIGUOUS, INTENT(out)                  :: kernel_of_k(:, :)
       TYPE(qs_dispersion_type), POINTER                  :: dispersion_env
 
-      INTEGER                                            :: k_i, Nr_points, q1_i, q2_i
+      INTEGER                                            :: k_i, nqs, Nr_points, q1_i, q2_i
       REAL(dp)                                           :: A, B, C, const, D, dk, r_max
-      REAL(dp), DIMENSION(:, :, :), POINTER              :: d2phi_dk2, kernel
+      REAL(dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER  :: d2phi_dk2, kernel
 
+      nqs = dispersion_env%Nqs
+      CPASSERT(SIZE(kernel_of_k, 1) == nqs .AND. SIZE(kernel_of_k, 2) == nqs)
       Nr_points = dispersion_env%nr_points
       r_max = dispersion_env%r_max
       dk = dispersion_env%dk
@@ -2915,13 +3058,12 @@ CONTAINS
       B = (k - dk*k_i)/dk
       C = (A**3 - A)*const
       D = (B**3 - B)*const
-      DO q1_i = 1, dispersion_env%Nqs
-         DO q2_i = 1, q1_i
-            kernel_of_k(q2_i, q1_i) = A*kernel(q2_i, q1_i, k_i) + B*kernel(q2_i, q1_i, k_i + 1) &
-                                      + (C*d2phi_dk2(q2_i, q1_i, k_i) + D*d2phi_dk2(q2_i, q1_i, k_i + 1))
-            kernel_of_k(q1_i, q2_i) = kernel_of_k(q2_i, q1_i)
-         END DO
-      END DO
+      ! kernel_of_k = A*kernel(k_i) + B*kernel(k_i + 1) + (C*d2phi_dk2(k_i) + D*d2phi_dk2(k_i + 1)),
+      ! element by element over the full matrix: the tables are stored symmetric, which gives the
+      ! upper triangle mirrored to the lower one
+      CALL cp2k_vdw_interp_kernel(INT(nqs*nqs, KIND=C_INT), A, B, C, D, kernel(:, :, k_i), &
+                                  kernel(:, :, k_i + 1), d2phi_dk2(:, :, k_i), &
+                                  d2phi_dk2(:, :, k_i + 1), kernel_of_k)
 
    END SUBROUTINE interpolate_kernel
 

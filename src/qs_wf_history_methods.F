@@ -40,9 +40,10 @@ MODULE qs_wf_history_methods
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: &
         dbcsr_add, dbcsr_copy, dbcsr_create, dbcsr_deallocate_matrix, dbcsr_desymmetrize, &
-        dbcsr_get_info, dbcsr_get_matrix_type, dbcsr_multiply, dbcsr_p_type, dbcsr_release, &
-        dbcsr_set, dbcsr_type, dbcsr_type_antisymmetric, dbcsr_type_no_symmetry, &
-        dbcsr_type_symmetric
+        dbcsr_get_info, dbcsr_get_matrix_type, dbcsr_iterator_blocks_left, &
+        dbcsr_iterator_next_block, dbcsr_iterator_readonly_start, dbcsr_iterator_stop, &
+        dbcsr_iterator_type, dbcsr_multiply, dbcsr_p_type, dbcsr_release, dbcsr_set, dbcsr_type, &
+        dbcsr_type_antisymmetric, dbcsr_type_no_symmetry, dbcsr_type_symmetric
    USE cp_dbcsr_contrib,                ONLY: dbcsr_dot,&
                                               dbcsr_frobenius_norm,&
                                               dbcsr_trace
@@ -2900,7 +2901,8 @@ CONTAINS
 !> \brief Whether the GEXT fittings may compute Tr(X Y) as the dot product <X, Y> of the overlap
 !>        combinations: requires symmetric (not antisymmetric) real overlaps that all share the
 !>        block sizes and the distribution of the current overlap, since dbcsr_dot only looks up
-!>        the local blocks of its second argument. Collective, all processes get the same answer.
+!>        the local blocks of its second argument, and that have no transposed local blocks, which
+!>        dbcsr_dot rejects. Collective, all processes get the same answer.
 !> \param wf_history wavefunction history buffer, containing the previous overlaps
 !> \param current_overlap current overlap in dbcsr format
 !> \param nvec number of previous overlaps
@@ -2919,6 +2921,9 @@ CONTAINS
       ! All DBCSR matrices of the CP2K API are of type dbcsr_type_real_8.
       local_ok = 1
       IF (dbcsr_get_matrix_type(current_overlap) /= dbcsr_type_symmetric) local_ok = 0
+      IF (local_ok == 1) THEN
+         IF (has_transposed_blocks(current_overlap)) local_ok = 0
+      END IF
       DO i = 1, nvec
          IF (local_ok == 0) EXIT
          state => wfi_get_snapshot(wf_history, wf_index=i)
@@ -2928,6 +2933,8 @@ CONTAINS
             local_ok = 0
          ELSE IF (.NOT. cp_dbcsr_same_layout(current_overlap, state%overlap)) THEN
             local_ok = 0
+         ELSE IF (has_transposed_blocks(state%overlap)) THEN
+            local_ok = 0
          END IF
       END DO
 
@@ -2936,5 +2943,30 @@ CONTAINS
       compatible = (local_ok == 1)
 
    END FUNCTION gext_overlaps_dot_compatible
+
+! **************************************************************************************************
+!> \brief Whether any local block of the matrix is stored transposed. Not collective.
+!> \param matrix ...
+!> \return ...
+! **************************************************************************************************
+   FUNCTION has_transposed_blocks(matrix) RESULT(found)
+      TYPE(dbcsr_type), INTENT(IN)                       :: matrix
+      LOGICAL                                            :: found
+
+      LOGICAL                                            :: tr
+      TYPE(dbcsr_iterator_type)                          :: iter
+
+      found = .FALSE.
+      CALL dbcsr_iterator_readonly_start(iter, matrix)
+      DO WHILE (dbcsr_iterator_blocks_left(iter))
+         CALL dbcsr_iterator_next_block(iter, transposed=tr)
+         IF (tr) THEN
+            found = .TRUE.
+            EXIT
+         END IF
+      END DO
+      CALL dbcsr_iterator_stop(iter)
+
+   END FUNCTION has_transposed_blocks
 
 END MODULE qs_wf_history_methods

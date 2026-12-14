@@ -14,6 +14,8 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #include <immintrin.h>
@@ -360,6 +362,63 @@ void cp2k_vdw_matvec_b1(const int nqs, const double *restrict kernel,
     u_im[q2] = s_im;
   }
 #endif
+}
+
+/*******************************************************************************
+ * \brief Cubic spline interpolation of the vdW kernel table between two
+ *        neighboring k points, element by element over the full matrix:
+ *        out = (a*k_lo + b*k_hi) + (c*d2_lo + d*d2_hi).
+ *        The kernel table is stored symmetric, hence this equals the upper
+ *        triangle interpolation mirrored to the lower triangle.
+ ******************************************************************************/
+void cp2k_vdw_interp_kernel(const int n, const double a, const double b,
+                            const double c, const double d,
+                            const double *restrict k_lo,
+                            const double *restrict k_hi,
+                            const double *restrict d2_lo,
+                            const double *restrict d2_hi,
+                            double *restrict out) {
+  int i = 0;
+#if defined(__AVX512F__)
+  const __m512d va = _mm512_set1_pd(a), vb = _mm512_set1_pd(b);
+  const __m512d vc = _mm512_set1_pd(c), vd = _mm512_set1_pd(d);
+  for (; i <= n - 8; i += 8) {
+    const __m512d t1 =
+        _mm512_fmadd_pd(vb, _mm512_loadu_pd(k_hi + i),
+                        _mm512_mul_pd(va, _mm512_loadu_pd(k_lo + i)));
+    const __m512d t2 =
+        _mm512_fmadd_pd(vd, _mm512_loadu_pd(d2_hi + i),
+                        _mm512_mul_pd(vc, _mm512_loadu_pd(d2_lo + i)));
+    _mm512_storeu_pd(out + i, _mm512_add_pd(t1, t2));
+  }
+  if (i < n) {
+    const __mmask8 mask = lane_mask(n - i);
+    const __m512d t1 = _mm512_fmadd_pd(
+        vb, _mm512_maskz_loadu_pd(mask, k_hi + i),
+        _mm512_mul_pd(va, _mm512_maskz_loadu_pd(mask, k_lo + i)));
+    const __m512d t2 = _mm512_fmadd_pd(
+        vd, _mm512_maskz_loadu_pd(mask, d2_hi + i),
+        _mm512_mul_pd(vc, _mm512_maskz_loadu_pd(mask, d2_lo + i)));
+    _mm512_mask_storeu_pd(out + i, mask, _mm512_add_pd(t1, t2));
+  }
+  return;
+#elif defined(__AVX2__) && defined(__FMA__)
+  const __m256d va = _mm256_set1_pd(a), vb = _mm256_set1_pd(b);
+  const __m256d vc = _mm256_set1_pd(c), vd = _mm256_set1_pd(d);
+  for (; i <= n - 4; i += 4) {
+    const __m256d t1 =
+        _mm256_fmadd_pd(vb, _mm256_loadu_pd(k_hi + i),
+                        _mm256_mul_pd(va, _mm256_loadu_pd(k_lo + i)));
+    const __m256d t2 =
+        _mm256_fmadd_pd(vd, _mm256_loadu_pd(d2_hi + i),
+                        _mm256_mul_pd(vc, _mm256_loadu_pd(d2_lo + i)));
+    _mm256_storeu_pd(out + i, _mm256_add_pd(t1, t2));
+  }
+#endif
+  for (; i < n; i++) {
+    out[i] =
+        MULADD(b, k_hi[i], a * k_lo[i]) + MULADD(d, d2_hi[i], c * d2_lo[i]);
+  }
 }
 
 /*******************************************************************************
@@ -781,6 +840,690 @@ void cp2k_vdw_accum_pot_plane(const int n_plane, const int nqs, const int ch0,
   vdw_accum_pot_scalar(0, n_plane, nqs, ch0, q_mesh, d2y_ch, q0, dq0_drho,
                        dq0_dgradrho, spline_bin, u_pl, potential, hpot);
 #endif
+}
+
+/*******************************************************************************
+ * Int8 spline bins with vacuum sentinel (nqs <= 128)
+ *
+ * bin8[i] > 0 is the 1-based lower spline interval as for the int32 kernels.
+ * bin8[i] == -1 marks points which take the saturated branch:
+ *   forward:  q0 == q_mesh[nqs-1] and lower interval nqs-1,
+ *             theta = (ch0 == nqs-1 ? 1 : 0) * rho  (rho of any sign kept),
+ *   backward: additionally dq0_drho == 0 and dq0_dgradrho == 0,
+ *             only the last channel adds u to the potential.
+ * The sentinel is decoded before any interval is looked up, so that no lane
+ * ever reads outside of the spline tables.
+ *
+ * Per interval lo the divisions of the int32 kernels are replaced by the row
+ *   tab[4*lo + 0..2] = {1/dq, dq/6, dq**2/6},  dq = q[lo+1] - q[lo].
+ * The SIMD paths look the tables up without gathers: AVX-512 keeps all tables
+ * of nqs <= 24 in registers (vpermi2pd), otherwise the adjacent pairs
+ * (q[lo], q[lo+1]), (d2y[lo], d2y[lo+1]) and the rows of tab are read with
+ * 16/32-byte loads and transposed (4-wide AVX2, two halves on AVX-512).
+ ******************************************************************************/
+
+#if defined(__AVX2__) && (defined(__FMA__) || defined(__AVX512F__))
+#define VDW_B8_AVX2 1
+#endif
+
+#define VDW_TAB_W 4
+
+/*******************************************************************************
+ * \brief Interval table of the spline knots, see above.
+ ******************************************************************************/
+static inline void vdw_interval_table(const int nqs,
+                                      const double *restrict q_mesh,
+                                      double *restrict tab) {
+  for (int lo = 0; lo < nqs - 1; lo++) {
+    const double dq = q_mesh[lo + 1] - q_mesh[lo];
+    tab[VDW_TAB_W * lo + 0] = 1.0 / dq;
+    tab[VDW_TAB_W * lo + 1] = dq / 6.0;
+    tab[VDW_TAB_W * lo + 2] = (dq * dq) / 6.0;
+    tab[VDW_TAB_W * lo + 3] = 0.0;
+  }
+}
+
+/*******************************************************************************
+ * \brief Decoded lower interval (0-based) of a non-sentinel bin.
+ ******************************************************************************/
+static inline int vdw_bin8_lo0(const int bin, const int max_lo0) {
+  int lo0 = bin - 1;
+  if (lo0 < 0)
+    lo0 = 0;
+  if (lo0 > max_lo0)
+    lo0 = max_lo0;
+  return lo0;
+}
+
+/*******************************************************************************
+ * \brief Scalar reference and SIMD tail of cp2k_vdw_spline_theta_plane_b8.
+ ******************************************************************************/
+static inline void vdw_spline_theta_b8_scalar(
+    const int n_start, const int n_plane, const int nqs, const int ch0,
+    const double *restrict q_mesh, const double *restrict d2y_ch,
+    const double *restrict tab, const double *restrict q0,
+    const double *restrict rho, const int8_t *restrict bin8,
+    double *restrict r_pl) {
+  const int max_lo0 = nqs - 2;
+  const double x_end = q_mesh[nqs - 1];
+  const double val_end = (ch0 == nqs - 1) ? 1.0 : 0.0;
+  for (int i = n_start; i < n_plane; i++) {
+    const int bin = bin8[i];
+    if (bin < 0) { // sentinel: saturated q0
+      r_pl[i] = val_end * rho[i];
+      continue;
+    }
+    const int lo0 = vdw_bin8_lo0(bin, max_lo0);
+    const double q0_val = q0[i];
+    if (q0_val == x_end && lo0 == max_lo0) {
+      r_pl[i] = val_end * rho[i];
+      continue;
+    }
+    const int hi0 = lo0 + 1;
+    const double q_lo = q_mesh[lo0];
+    const double q_hi = q_mesh[hi0];
+    const double inv = tab[VDW_TAB_W * lo0 + 0];
+    const double c26 = tab[VDW_TAB_W * lo0 + 2];
+    const double a = (q_hi - q0_val) * inv;
+    const double b = (q0_val - q_lo) * inv;
+    const double c = ((a * a) * a - a) * c26;
+    const double d = ((b * b) * b - b) * c26;
+    const double y_lo = (ch0 == lo0) ? 1.0 : 0.0;
+    const double y_hi = (ch0 == hi0) ? 1.0 : 0.0;
+    const double val =
+        (a * y_lo + b * y_hi) + (c * d2y_ch[lo0] + d * d2y_ch[hi0]);
+    r_pl[i] = val * rho[i];
+  }
+}
+
+/*******************************************************************************
+ * \brief Scalar reference and SIMD tail of cp2k_vdw_accum_pot_plane_b8.
+ ******************************************************************************/
+static inline void vdw_accum_pot_b8_scalar(
+    const int n_start, const int n_plane, const int nqs, const int ch0,
+    const double *restrict q_mesh, const double *restrict d2y_ch,
+    const double *restrict tab, const double *restrict q0,
+    const double *restrict dq0_drho, const double *restrict dq0_dgradrho,
+    const int8_t *restrict bin8, const double *restrict u_pl,
+    double *restrict potential, double *restrict hpot) {
+  const int max_lo0 = nqs - 2;
+  const double x_end = q_mesh[nqs - 1];
+  const int is_last_ch = (ch0 == nqs - 1);
+  for (int i = n_start; i < n_plane; i++) {
+    const double u_val = u_pl[i];
+    const int bin = bin8[i];
+    if (bin < 0) { // sentinel: saturated q0 with zero q0 derivatives
+      if (is_last_ch) {
+        potential[i] = potential[i] + u_val;
+      }
+      continue;
+    }
+    const int lo0 = vdw_bin8_lo0(bin, max_lo0);
+    const double q0_val = q0[i];
+    const double dr = dq0_drho[i];
+    const double dg = dq0_dgradrho[i];
+    if (q0_val == x_end && lo0 == max_lo0 && dr == 0.0 && dg == 0.0) {
+      if (is_last_ch) {
+        potential[i] = potential[i] + u_val;
+      }
+      continue;
+    }
+    const int hi0 = lo0 + 1;
+    const double q_lo = q_mesh[lo0];
+    const double q_hi = q_mesh[hi0];
+    const double inv = tab[VDW_TAB_W * lo0 + 0];
+    const double dq_6 = tab[VDW_TAB_W * lo0 + 1];
+    const double c26 = tab[VDW_TAB_W * lo0 + 2];
+    const double a = (q_hi - q0_val) * inv;
+    const double b = (q0_val - q_lo) * inv;
+    const double a2 = a * a;
+    const double b2 = b * b;
+    const double c = (a2 * a - a) * c26;
+    const double d = (b2 * b - b) * c26;
+    const double e = (3.0 * a2 - 1.0) * dq_6;
+    const double f = (3.0 * b2 - 1.0) * dq_6;
+    const double y_lo = (ch0 == lo0) ? 1.0 : 0.0;
+    const double y_hi = (ch0 == hi0) ? 1.0 : 0.0;
+    const double d2_lo = d2y_ch[lo0];
+    const double d2_hi = d2y_ch[hi0];
+    const double dP_dq0 = (((y_hi - y_lo) * inv) - e * d2_lo) + f * d2_hi;
+    const double P = (((a * y_lo) + (b * y_hi)) + (c * d2_lo)) + (d * d2_hi);
+    potential[i] = potential[i] + u_val * (P + dP_dq0 * dr);
+    if (q0_val != x_end) {
+      hpot[i] = hpot[i] + (u_val * dP_dq0) * dg;
+    }
+  }
+}
+
+#if defined(VDW_B8_AVX2)
+
+/*******************************************************************************
+ * \brief Load 4 int8 bins, return the sentinel lanes and the decoded 0-based
+ *        lower intervals (sentinel lanes decoded to the last interval).
+ ******************************************************************************/
+static inline __m128i vdw_bin8_load4(const int8_t *bin8,
+                                     const __m128i v_max_lo0, __m128i *m_sent) {
+  int32_t raw;
+  memcpy(&raw, bin8, 4);
+  const __m128i bin = _mm_cvtepi8_epi32(_mm_cvtsi32_si128(raw));
+  const __m128i zero = _mm_setzero_si128();
+  *m_sent = _mm_cmplt_epi32(bin, zero);
+  __m128i lo0 = _mm_sub_epi32(bin, _mm_set1_epi32(1));
+  lo0 = _mm_min_epi32(_mm_max_epi32(lo0, zero), v_max_lo0);
+  return _mm_blendv_epi8(lo0, v_max_lo0, *m_sent);
+}
+
+/*******************************************************************************
+ * \brief lo = (x[idx[0..3]]), hi = (x[idx[0..3] + 1]) from four 16-byte loads.
+ ******************************************************************************/
+static inline void vdw_pairs4(const double *x, const int *idx, __m256d *lo,
+                              __m256d *hi) {
+  const __m256d a =
+      _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(x + idx[0])),
+                           _mm_loadu_pd(x + idx[2]), 1);
+  const __m256d b =
+      _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(x + idx[1])),
+                           _mm_loadu_pd(x + idx[3]), 1);
+  *lo = _mm256_unpacklo_pd(a, b);
+  *hi = _mm256_unpackhi_pd(a, b);
+}
+
+/*******************************************************************************
+ * \brief Rows tab[4*idx[0..3] + 0..2] transposed to (1/dq, dq/6, dq**2/6).
+ ******************************************************************************/
+static inline void vdw_rows4(const double *tab, const int *idx, __m256d *inv,
+                             __m256d *dq_6, __m256d *dq2_6) {
+  const __m256d r0 = _mm256_loadu_pd(tab + VDW_TAB_W * idx[0]);
+  const __m256d r1 = _mm256_loadu_pd(tab + VDW_TAB_W * idx[1]);
+  const __m256d r2 = _mm256_loadu_pd(tab + VDW_TAB_W * idx[2]);
+  const __m256d r3 = _mm256_loadu_pd(tab + VDW_TAB_W * idx[3]);
+  const __m256d t0 = _mm256_unpacklo_pd(r0, r1);
+  const __m256d t1 = _mm256_unpackhi_pd(r0, r1);
+  const __m256d t2 = _mm256_unpacklo_pd(r2, r3);
+  const __m256d t3 = _mm256_unpackhi_pd(r2, r3);
+  *inv = _mm256_permute2f128_pd(t0, t2, 0x20);
+  *dq_6 = _mm256_permute2f128_pd(t1, t3, 0x20);
+  *dq2_6 = _mm256_permute2f128_pd(t0, t2, 0x31);
+}
+
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+
+/*******************************************************************************
+ * \brief Lookup table of up to 24 doubles held in three zmm registers,
+ *        element k = src[stride*k] for k < n, zero otherwise.
+ ******************************************************************************/
+typedef struct {
+  __m512d t0, t1, t2;
+} vdw_tab24;
+
+static inline vdw_tab24 vdw_tab24_load(const double *src, const int stride,
+                                       const int n) {
+  double buf[24] = {0.0};
+  for (int k = 0; k < n; k++) {
+    buf[k] = src[stride * k];
+  }
+  vdw_tab24 t;
+  t.t0 = _mm512_loadu_pd(buf);
+  t.t1 = _mm512_loadu_pd(buf + 8);
+  t.t2 = _mm512_loadu_pd(buf + 16);
+  return t;
+}
+
+/*******************************************************************************
+ * \brief Table lookup for indices 0 <= idx < 24 (vpermi2pd + vpermpd), m_hi
+ *        selects the lanes with idx >= 16.
+ ******************************************************************************/
+static inline __m512d vdw_tab24_get(const vdw_tab24 *t, const __m512i idx,
+                                    const __mmask8 m_hi) {
+  const __m512d lo = _mm512_permutex2var_pd(t->t0, idx, t->t1);
+  const __m512d hi = _mm512_permutexvar_pd(idx, t->t2);
+  return _mm512_mask_blend_pd(m_hi, lo, hi);
+}
+
+/*******************************************************************************
+ * \brief Load 8 int8 bins, return the sentinel mask and the decoded 0-based
+ *        lower intervals (sentinel lanes decoded to the last interval).
+ ******************************************************************************/
+static inline __m512i vdw_bin8_load8(const int8_t *bin8, const int max_lo0,
+                                     __mmask8 *m_sent) {
+  int64_t raw;
+  memcpy(&raw, bin8, 8);
+  const __m512i bin = _mm512_cvtepi8_epi64(_mm_cvtsi64_si128(raw));
+  const __m512i v_max = _mm512_set1_epi64(max_lo0);
+  *m_sent = _mm512_cmplt_epi64_mask(bin, _mm512_setzero_si512());
+  __m512i lo0 = _mm512_sub_epi64(bin, _mm512_set1_epi64(1));
+  lo0 = _mm512_min_epi64(_mm512_max_epi64(lo0, _mm512_setzero_si512()), v_max);
+  return _mm512_mask_mov_epi64(lo0, *m_sent, v_max);
+}
+
+/*******************************************************************************
+ * \brief 8-lane versions of vdw_pairs4 / vdw_rows4 for tables that do not fit
+ *        into registers (nqs > 24).
+ ******************************************************************************/
+static inline void vdw_pairs8(const double *x, const int *idx, __m512d *lo,
+                              __m512d *hi) {
+  __m256d lo0, hi0, lo1, hi1;
+  vdw_pairs4(x, idx, &lo0, &hi0);
+  vdw_pairs4(x, idx + 4, &lo1, &hi1);
+  *lo = _mm512_insertf64x4(_mm512_castpd256_pd512(lo0), lo1, 1);
+  *hi = _mm512_insertf64x4(_mm512_castpd256_pd512(hi0), hi1, 1);
+}
+
+static inline void vdw_rows8(const double *tab, const int *idx, __m512d *inv,
+                             __m512d *dq_6, __m512d *dq2_6) {
+  __m256d inv0, dq60, c260, inv1, dq61, c261;
+  vdw_rows4(tab, idx, &inv0, &dq60, &c260);
+  vdw_rows4(tab, idx + 4, &inv1, &dq61, &c261);
+  *inv = _mm512_insertf64x4(_mm512_castpd256_pd512(inv0), inv1, 1);
+  *dq_6 = _mm512_insertf64x4(_mm512_castpd256_pd512(dq60), dq61, 1);
+  *dq2_6 = _mm512_insertf64x4(_mm512_castpd256_pd512(c260), c261, 1);
+}
+
+/*******************************************************************************
+ * \brief Register tables of one channel for nqs <= 24, see vdw_tab24.
+ ******************************************************************************/
+typedef struct {
+  vdw_tab24 q, d2, inv, dq_6, dq2_6;
+} vdw_regtabs;
+
+static inline void vdw_regtabs_init(vdw_regtabs *t, const int in_regs,
+                                    const int nqs, const double *q_mesh,
+                                    const double *d2y_ch, const double *tab) {
+  if (in_regs) {
+    t->q = vdw_tab24_load(q_mesh, 1, nqs);
+    t->d2 = vdw_tab24_load(d2y_ch, 1, nqs);
+    t->inv = vdw_tab24_load(tab + 0, VDW_TAB_W, nqs - 1);
+    t->dq_6 = vdw_tab24_load(tab + 1, VDW_TAB_W, nqs - 1);
+    t->dq2_6 = vdw_tab24_load(tab + 2, VDW_TAB_W, nqs - 1);
+  } else {
+    const vdw_tab24 zero = {_mm512_setzero_pd(), _mm512_setzero_pd(),
+                            _mm512_setzero_pd()};
+    t->q = t->d2 = t->inv = t->dq_6 = t->dq2_6 = zero;
+  }
+}
+
+/*******************************************************************************
+ * \brief Spline data of the intervals lo0 (8 lanes), from the register tables
+ *        for nqs <= 24, from 16-byte pair and row loads otherwise.
+ ******************************************************************************/
+static inline void vdw_lookup8(const int in_regs, const vdw_regtabs *t,
+                               const double *q_mesh, const double *d2y_ch,
+                               const double *tab, const __m512i lo0,
+                               __m512d *q_lo, __m512d *q_hi, __m512d *d2_lo,
+                               __m512d *d2_hi, __m512d *inv, __m512d *dq_6,
+                               __m512d *dq2_6) {
+  if (in_regs) {
+    const __m512i v_16 = _mm512_set1_epi64(16);
+    const __m512i hi0 = _mm512_add_epi64(lo0, _mm512_set1_epi64(1));
+    const __mmask8 m_lo16 = _mm512_cmpge_epi64_mask(lo0, v_16);
+    const __mmask8 m_hi16 = _mm512_cmpge_epi64_mask(hi0, v_16);
+    *q_lo = vdw_tab24_get(&t->q, lo0, m_lo16);
+    *q_hi = vdw_tab24_get(&t->q, hi0, m_hi16);
+    *d2_lo = vdw_tab24_get(&t->d2, lo0, m_lo16);
+    *d2_hi = vdw_tab24_get(&t->d2, hi0, m_hi16);
+    *inv = vdw_tab24_get(&t->inv, lo0, m_lo16);
+    *dq_6 = vdw_tab24_get(&t->dq_6, lo0, m_lo16);
+    *dq2_6 = vdw_tab24_get(&t->dq2_6, lo0, m_lo16);
+  } else {
+    int idx[8];
+    _mm256_storeu_si256((__m256i *)idx, _mm512_cvtepi64_epi32(lo0));
+    vdw_pairs8(q_mesh, idx, q_lo, q_hi);
+    vdw_pairs8(d2y_ch, idx, d2_lo, d2_hi);
+    vdw_rows8(tab, idx, inv, dq_6, dq2_6);
+  }
+}
+
+#endif
+
+/*******************************************************************************
+ * \brief Forward spline theta of one plane, int8 bins with vacuum sentinel.
+ ******************************************************************************/
+void cp2k_vdw_spline_theta_plane_b8(
+    const int n_plane, const int nqs, const int ch0,
+    const double *restrict q_mesh, const double *restrict d2y_ch,
+    const double *restrict q0, const double *restrict rho,
+    const int8_t *restrict bin8, double *restrict r_pl) {
+  if (n_plane <= 0 || nqs < 2) {
+    return;
+  }
+  double tab[VDW_TAB_W * (nqs - 1)];
+  vdw_interval_table(nqs, q_mesh, tab);
+  int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+  {
+    const int max_lo0 = nqs - 2;
+    const int in_regs = (nqs <= 24);
+    vdw_regtabs rt;
+    vdw_regtabs_init(&rt, in_regs, nqs, q_mesh, d2y_ch, tab);
+    const __m512i v_max_lo0 = _mm512_set1_epi64(max_lo0);
+    const __m512i v_ch0 = _mm512_set1_epi64(ch0);
+    const __m512i v_one_i = _mm512_set1_epi64(1);
+    const __m512d v_x_end = _mm512_set1_pd(q_mesh[nqs - 1]);
+    const __m512d v_val_end = _mm512_set1_pd((ch0 == nqs - 1) ? 1.0 : 0.0);
+    const __m512d v_one = _mm512_set1_pd(1.0);
+    for (; i <= n_plane - 8; i += 8) {
+      __mmask8 m_sent;
+      const __m512i lo0 = vdw_bin8_load8(bin8 + i, max_lo0, &m_sent);
+      const __m512d vrho = _mm512_loadu_pd(rho + i);
+      if (m_sent == (__mmask8)0xFF) {
+        _mm512_storeu_pd(r_pl + i, _mm512_mul_pd(v_val_end, vrho));
+        continue;
+      }
+      const __m512d vq0 = _mm512_loadu_pd(q0 + i);
+      const __mmask8 m_end =
+          m_sent | (_mm512_cmp_pd_mask(vq0, v_x_end, _CMP_EQ_OQ) &
+                    _mm512_cmpeq_epi64_mask(lo0, v_max_lo0));
+      if (m_end == (__mmask8)0xFF) {
+        _mm512_storeu_pd(r_pl + i, _mm512_mul_pd(v_val_end, vrho));
+        continue;
+      }
+      const __m512i hi0 = _mm512_add_epi64(lo0, v_one_i);
+      __m512d q_lo, q_hi, d2_lo, d2_hi, inv, dq_6v, c26;
+      vdw_lookup8(in_regs, &rt, q_mesh, d2y_ch, tab, lo0, &q_lo, &q_hi, &d2_lo,
+                  &d2_hi, &inv, &dq_6v, &c26);
+      (void)dq_6v;
+      const __m512d a = _mm512_mul_pd(_mm512_sub_pd(q_hi, vq0), inv);
+      const __m512d b = _mm512_mul_pd(_mm512_sub_pd(vq0, q_lo), inv);
+      const __m512d c = _mm512_mul_pd(
+          _mm512_sub_pd(_mm512_mul_pd(_mm512_mul_pd(a, a), a), a), c26);
+      const __m512d d = _mm512_mul_pd(
+          _mm512_sub_pd(_mm512_mul_pd(_mm512_mul_pd(b, b), b), b), c26);
+      const __m512d y_lo =
+          _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(lo0, v_ch0), v_one);
+      const __m512d y_hi =
+          _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(hi0, v_ch0), v_one);
+      const __m512d t1 =
+          _mm512_add_pd(_mm512_mul_pd(a, y_lo), _mm512_mul_pd(b, y_hi));
+      const __m512d t2 =
+          _mm512_add_pd(_mm512_mul_pd(c, d2_lo), _mm512_mul_pd(d, d2_hi));
+      const __m512d val =
+          _mm512_mask_blend_pd(m_end, _mm512_add_pd(t1, t2), v_val_end);
+      _mm512_storeu_pd(r_pl + i, _mm512_mul_pd(val, vrho));
+    }
+  }
+#endif
+#if defined(VDW_B8_AVX2)
+  {
+    const int max_lo0 = nqs - 2;
+    const __m128i v_one_i = _mm_set1_epi32(1);
+    const __m128i v_max_lo0_i = _mm_set1_epi32(max_lo0);
+    const __m128i v_ch0_i = _mm_set1_epi32(ch0);
+    const __m256d v_x_end = _mm256_set1_pd(q_mesh[nqs - 1]);
+    const __m256d v_val_end = _mm256_set1_pd((ch0 == nqs - 1) ? 1.0 : 0.0);
+    const __m256d v_one_d = _mm256_set1_pd(1.0);
+    for (; i <= n_plane - 4; i += 4) {
+      __m128i m_sent_i;
+      const __m128i lo0 = vdw_bin8_load4(bin8 + i, v_max_lo0_i, &m_sent_i);
+      const __m256d vrho = _mm256_loadu_pd(rho + i);
+      if (_mm_movemask_ps(_mm_castsi128_ps(m_sent_i)) == 0xF) {
+        _mm256_storeu_pd(r_pl + i, _mm256_mul_pd(v_val_end, vrho));
+        continue;
+      }
+      const __m256d m_sent =
+          _mm256_castsi256_pd(_mm256_cvtepi32_epi64(m_sent_i));
+      const __m256d vq0 = _mm256_loadu_pd(q0 + i);
+      const __m256d m_loend = _mm256_castsi256_pd(
+          _mm256_cvtepi32_epi64(_mm_cmpeq_epi32(lo0, v_max_lo0_i)));
+      const __m256d m_end = _mm256_or_pd(
+          m_sent,
+          _mm256_and_pd(_mm256_cmp_pd(vq0, v_x_end, _CMP_EQ_OQ), m_loend));
+      if (_mm256_movemask_pd(m_end) == 0xF) {
+        _mm256_storeu_pd(r_pl + i, _mm256_mul_pd(v_val_end, vrho));
+        continue;
+      }
+      int idx[4];
+      _mm_storeu_si128((__m128i *)idx, lo0);
+      __m256d q_lo, q_hi, d2_lo, d2_hi, inv, dq_6v, c26;
+      vdw_pairs4(q_mesh, idx, &q_lo, &q_hi);
+      vdw_pairs4(d2y_ch, idx, &d2_lo, &d2_hi);
+      vdw_rows4(tab, idx, &inv, &dq_6v, &c26);
+      (void)dq_6v;
+      const __m128i hi0 = _mm_add_epi32(lo0, v_one_i);
+      const __m256d a = _mm256_mul_pd(_mm256_sub_pd(q_hi, vq0), inv);
+      const __m256d b = _mm256_mul_pd(_mm256_sub_pd(vq0, q_lo), inv);
+      const __m256d c = _mm256_mul_pd(
+          _mm256_sub_pd(_mm256_mul_pd(_mm256_mul_pd(a, a), a), a), c26);
+      const __m256d d = _mm256_mul_pd(
+          _mm256_sub_pd(_mm256_mul_pd(_mm256_mul_pd(b, b), b), b), c26);
+      const __m256d y_lo =
+          _mm256_and_pd(_mm256_castsi256_pd(_mm256_cvtepi32_epi64(
+                            _mm_cmpeq_epi32(lo0, v_ch0_i))),
+                        v_one_d);
+      const __m256d y_hi =
+          _mm256_and_pd(_mm256_castsi256_pd(_mm256_cvtepi32_epi64(
+                            _mm_cmpeq_epi32(hi0, v_ch0_i))),
+                        v_one_d);
+      const __m256d t1 =
+          _mm256_add_pd(_mm256_mul_pd(a, y_lo), _mm256_mul_pd(b, y_hi));
+      const __m256d t2 =
+          _mm256_add_pd(_mm256_mul_pd(c, d2_lo), _mm256_mul_pd(d, d2_hi));
+      const __m256d val =
+          _mm256_blendv_pd(_mm256_add_pd(t1, t2), v_val_end, m_end);
+      _mm256_storeu_pd(r_pl + i, _mm256_mul_pd(val, vrho));
+    }
+  }
+#endif
+  vdw_spline_theta_b8_scalar(i, n_plane, nqs, ch0, q_mesh, d2y_ch, tab, q0, rho,
+                             bin8, r_pl);
+}
+
+/*******************************************************************************
+ * \brief Backward potential and gradient-prefactor accumulation of one plane,
+ *        int8 bins with vacuum sentinel.
+ ******************************************************************************/
+void cp2k_vdw_accum_pot_plane_b8(
+    const int n_plane, const int nqs, const int ch0,
+    const double *restrict q_mesh, const double *restrict d2y_ch,
+    const double *restrict q0, const double *restrict dq0_drho,
+    const double *restrict dq0_dgradrho, const int8_t *restrict bin8,
+    const double *restrict u_pl, double *restrict potential,
+    double *restrict hpot) {
+  if (n_plane <= 0 || nqs < 2) {
+    return;
+  }
+  double tab[VDW_TAB_W * (nqs - 1)];
+  vdw_interval_table(nqs, q_mesh, tab);
+  int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+  {
+    const int max_lo0 = nqs - 2;
+    const int is_last_ch = (ch0 == nqs - 1);
+    const int in_regs = (nqs <= 24);
+    vdw_regtabs rt;
+    vdw_regtabs_init(&rt, in_regs, nqs, q_mesh, d2y_ch, tab);
+    const __m512i v_max_lo0 = _mm512_set1_epi64(max_lo0);
+    const __m512i v_ch0 = _mm512_set1_epi64(ch0);
+    const __m512i v_one_i = _mm512_set1_epi64(1);
+    const __m512d v_zero = _mm512_setzero_pd();
+    const __m512d v_one = _mm512_set1_pd(1.0);
+    const __m512d v_three = _mm512_set1_pd(3.0);
+    const __m512d v_x_end = _mm512_set1_pd(q_mesh[nqs - 1]);
+    for (; i <= n_plane - 8; i += 8) {
+      __mmask8 m_sent;
+      const __m512i lo0 = vdw_bin8_load8(bin8 + i, max_lo0, &m_sent);
+      if (m_sent == (__mmask8)0xFF) { // all vacuum: q0 and derivatives unused
+        if (is_last_ch) {
+          _mm512_storeu_pd(potential + i,
+                           _mm512_add_pd(_mm512_loadu_pd(potential + i),
+                                         _mm512_loadu_pd(u_pl + i)));
+        }
+        continue;
+      }
+      const __m512d vq0 = _mm512_loadu_pd(q0 + i);
+      const __m512d vdr = _mm512_loadu_pd(dq0_drho + i);
+      const __m512d vdg = _mm512_loadu_pd(dq0_dgradrho + i);
+      const __mmask8 m_qend = _mm512_cmp_pd_mask(vq0, v_x_end, _CMP_EQ_OQ);
+      const __mmask8 m_skip =
+          m_sent | (m_qend & _mm512_cmpeq_epi64_mask(lo0, v_max_lo0) &
+                    _mm512_cmp_pd_mask(vdr, v_zero, _CMP_EQ_OQ) &
+                    _mm512_cmp_pd_mask(vdg, v_zero, _CMP_EQ_OQ));
+      const __m512d vu = _mm512_loadu_pd(u_pl + i);
+      if (m_skip == (__mmask8)0xFF) {
+        if (is_last_ch) {
+          _mm512_storeu_pd(potential + i,
+                           _mm512_add_pd(_mm512_loadu_pd(potential + i), vu));
+        }
+        continue;
+      }
+      const __m512i hi0 = _mm512_add_epi64(lo0, v_one_i);
+      __m512d q_lo, q_hi, d2_lo, d2_hi, inv, dq_6v, c26;
+      vdw_lookup8(in_regs, &rt, q_mesh, d2y_ch, tab, lo0, &q_lo, &q_hi, &d2_lo,
+                  &d2_hi, &inv, &dq_6v, &c26);
+      const __m512d a = _mm512_mul_pd(_mm512_sub_pd(q_hi, vq0), inv);
+      const __m512d b = _mm512_mul_pd(_mm512_sub_pd(vq0, q_lo), inv);
+      const __m512d a2 = _mm512_mul_pd(a, a);
+      const __m512d b2 = _mm512_mul_pd(b, b);
+      const __m512d c =
+          _mm512_mul_pd(_mm512_sub_pd(_mm512_mul_pd(a2, a), a), c26);
+      const __m512d d =
+          _mm512_mul_pd(_mm512_sub_pd(_mm512_mul_pd(b2, b), b), c26);
+      const __m512d e = _mm512_mul_pd(
+          _mm512_sub_pd(_mm512_mul_pd(v_three, a2), v_one), dq_6v);
+      const __m512d f = _mm512_mul_pd(
+          _mm512_sub_pd(_mm512_mul_pd(v_three, b2), v_one), dq_6v);
+      const __m512d y_lo =
+          _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(lo0, v_ch0), v_one);
+      const __m512d y_hi =
+          _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(hi0, v_ch0), v_one);
+      const __m512d dP_dq0 = _mm512_add_pd(
+          _mm512_sub_pd(_mm512_mul_pd(_mm512_sub_pd(y_hi, y_lo), inv),
+                        _mm512_mul_pd(e, d2_lo)),
+          _mm512_mul_pd(f, d2_hi));
+      const __m512d P =
+          _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(a, y_lo),
+                                                    _mm512_mul_pd(b, y_hi)),
+                                      _mm512_mul_pd(c, d2_lo)),
+                        _mm512_mul_pd(d, d2_hi));
+      const __m512d pot_add =
+          _mm512_mul_pd(vu, _mm512_add_pd(P, _mm512_mul_pd(dP_dq0, vdr)));
+      const __m512d vpot = _mm512_loadu_pd(potential + i);
+      if (is_last_ch) {
+        const __m512d upd = _mm512_mask_blend_pd(m_skip, pot_add, vu);
+        _mm512_storeu_pd(potential + i, _mm512_add_pd(vpot, upd));
+      } else {
+        _mm512_storeu_pd(
+            potential + i,
+            _mm512_mask_add_pd(vpot, (__mmask8)(~m_skip), vpot, pot_add));
+      }
+      // hpot for q0 != q_cut (incl. NaN); sentinel lanes have q0 == q_cut
+      const __mmask8 m_hpot =
+          _mm512_cmp_pd_mask(vq0, v_x_end, _CMP_NEQ_UQ) & (__mmask8)(~m_sent);
+      if (m_hpot != 0) {
+        const __m512d prefactor = _mm512_mul_pd(_mm512_mul_pd(vu, dP_dq0), vdg);
+        const __m512d vhpot = _mm512_loadu_pd(hpot + i);
+        _mm512_storeu_pd(hpot + i,
+                         _mm512_mask_add_pd(vhpot, m_hpot, vhpot, prefactor));
+      }
+    }
+  }
+#endif
+#if defined(VDW_B8_AVX2)
+  {
+    const int max_lo0 = nqs - 2;
+    const int is_last_ch = (ch0 == nqs - 1);
+    const __m128i v_one_i = _mm_set1_epi32(1);
+    const __m128i v_max_lo0_i = _mm_set1_epi32(max_lo0);
+    const __m128i v_ch0_i = _mm_set1_epi32(ch0);
+    const __m256d v_zero_d = _mm256_setzero_pd();
+    const __m256d v_one_d = _mm256_set1_pd(1.0);
+    const __m256d v_three = _mm256_set1_pd(3.0);
+    const __m256d v_x_end = _mm256_set1_pd(q_mesh[nqs - 1]);
+    for (; i <= n_plane - 4; i += 4) {
+      __m128i m_sent_i;
+      const __m128i lo0 = vdw_bin8_load4(bin8 + i, v_max_lo0_i, &m_sent_i);
+      if (_mm_movemask_ps(_mm_castsi128_ps(m_sent_i)) == 0xF) {
+        if (is_last_ch) {
+          _mm256_storeu_pd(potential + i,
+                           _mm256_add_pd(_mm256_loadu_pd(potential + i),
+                                         _mm256_loadu_pd(u_pl + i)));
+        }
+        continue;
+      }
+      const __m256d m_sent =
+          _mm256_castsi256_pd(_mm256_cvtepi32_epi64(m_sent_i));
+      const __m256d vq0 = _mm256_loadu_pd(q0 + i);
+      const __m256d vdr = _mm256_loadu_pd(dq0_drho + i);
+      const __m256d vdg = _mm256_loadu_pd(dq0_dgradrho + i);
+      const __m256d m_qend = _mm256_cmp_pd(vq0, v_x_end, _CMP_EQ_OQ);
+      const __m256d m_loend = _mm256_castsi256_pd(
+          _mm256_cvtepi32_epi64(_mm_cmpeq_epi32(lo0, v_max_lo0_i)));
+      const __m256d m_skip = _mm256_or_pd(
+          m_sent, _mm256_and_pd(
+                      _mm256_and_pd(m_qend, m_loend),
+                      _mm256_and_pd(_mm256_cmp_pd(vdr, v_zero_d, _CMP_EQ_OQ),
+                                    _mm256_cmp_pd(vdg, v_zero_d, _CMP_EQ_OQ))));
+      const __m256d vu = _mm256_loadu_pd(u_pl + i);
+      if (_mm256_movemask_pd(m_skip) == 0xF) {
+        if (is_last_ch) {
+          _mm256_storeu_pd(potential + i,
+                           _mm256_add_pd(_mm256_loadu_pd(potential + i), vu));
+        }
+        continue;
+      }
+      int idx[4];
+      _mm_storeu_si128((__m128i *)idx, lo0);
+      __m256d q_lo, q_hi, d2_lo, d2_hi, inv, dq_6v, c26;
+      vdw_pairs4(q_mesh, idx, &q_lo, &q_hi);
+      vdw_pairs4(d2y_ch, idx, &d2_lo, &d2_hi);
+      vdw_rows4(tab, idx, &inv, &dq_6v, &c26);
+      const __m128i hi0 = _mm_add_epi32(lo0, v_one_i);
+      const __m256d a = _mm256_mul_pd(_mm256_sub_pd(q_hi, vq0), inv);
+      const __m256d b = _mm256_mul_pd(_mm256_sub_pd(vq0, q_lo), inv);
+      const __m256d a2 = _mm256_mul_pd(a, a);
+      const __m256d b2 = _mm256_mul_pd(b, b);
+      const __m256d c =
+          _mm256_mul_pd(_mm256_sub_pd(_mm256_mul_pd(a2, a), a), c26);
+      const __m256d d =
+          _mm256_mul_pd(_mm256_sub_pd(_mm256_mul_pd(b2, b), b), c26);
+      const __m256d e = _mm256_mul_pd(
+          _mm256_sub_pd(_mm256_mul_pd(v_three, a2), v_one_d), dq_6v);
+      const __m256d f = _mm256_mul_pd(
+          _mm256_sub_pd(_mm256_mul_pd(v_three, b2), v_one_d), dq_6v);
+      const __m256d y_lo =
+          _mm256_and_pd(_mm256_castsi256_pd(_mm256_cvtepi32_epi64(
+                            _mm_cmpeq_epi32(lo0, v_ch0_i))),
+                        v_one_d);
+      const __m256d y_hi =
+          _mm256_and_pd(_mm256_castsi256_pd(_mm256_cvtepi32_epi64(
+                            _mm_cmpeq_epi32(hi0, v_ch0_i))),
+                        v_one_d);
+      const __m256d dP_dq0 = _mm256_add_pd(
+          _mm256_sub_pd(_mm256_mul_pd(_mm256_sub_pd(y_hi, y_lo), inv),
+                        _mm256_mul_pd(e, d2_lo)),
+          _mm256_mul_pd(f, d2_hi));
+      const __m256d P =
+          _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(a, y_lo),
+                                                    _mm256_mul_pd(b, y_hi)),
+                                      _mm256_mul_pd(c, d2_lo)),
+                        _mm256_mul_pd(d, d2_hi));
+      const __m256d pot_add =
+          _mm256_mul_pd(vu, _mm256_add_pd(P, _mm256_mul_pd(dP_dq0, vdr)));
+      const __m256d vpot = _mm256_loadu_pd(potential + i);
+      if (is_last_ch) {
+        const __m256d upd = _mm256_blendv_pd(pot_add, vu, m_skip);
+        _mm256_storeu_pd(potential + i, _mm256_add_pd(vpot, upd));
+      } else {
+        _mm256_storeu_pd(
+            potential + i,
+            _mm256_blendv_pd(_mm256_add_pd(vpot, pot_add), vpot, m_skip));
+      }
+      // hpot for q0 != q_cut (incl. NaN); sentinel lanes have q0 == q_cut
+      const __m256d m_hpot =
+          _mm256_andnot_pd(m_sent, _mm256_cmp_pd(vq0, v_x_end, _CMP_NEQ_UQ));
+      if (_mm256_movemask_pd(m_hpot) != 0) {
+        const __m256d prefactor = _mm256_mul_pd(_mm256_mul_pd(vu, dP_dq0), vdg);
+        const __m256d vhpot = _mm256_loadu_pd(hpot + i);
+        _mm256_storeu_pd(
+            hpot + i,
+            _mm256_blendv_pd(vhpot, _mm256_add_pd(vhpot, prefactor), m_hpot));
+      }
+    }
+  }
+#endif
+  vdw_accum_pot_b8_scalar(i, n_plane, nqs, ch0, q_mesh, d2y_ch, tab, q0,
+                          dq0_drho, dq0_dgradrho, bin8, u_pl, potential, hpot);
 }
 
 // EOF
