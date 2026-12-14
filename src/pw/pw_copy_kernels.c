@@ -14,6 +14,10 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#if !defined(__GNUC__) || defined(__clang__) || defined(__INTEL_LLVM_COMPILER)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 #include <complex.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -372,14 +376,15 @@ void cp2k_pack_r2c_pair_scaled_dp(const int64_t n, const double *restrict a,
  *        FP contraction is explicitly disabled so multiply and add never fuse
  *        into FMA, preserving exact IEEE-754 parity with xc_ig_mul_ortho.
  ******************************************************************************/
-#if defined(__clang__) || defined(__INTEL_LLVM_COMPILER)
-#pragma STDC FP_CONTRACT OFF
-#elif defined(__GNUC__)
+#if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
 void cp2k_ig_mul_ortho_dp(const int64_t ng, const double *restrict g_nyq,
                           const double _Complex *restrict z_in,
                           double _Complex *restrict z_out, const int accum) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   int64_t i = 0;
 #if defined(__AVX512F__)
   const __m512i g_dup_idx = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
@@ -437,6 +442,9 @@ void cp2k_ig_mul_ortho_dp(const int64_t ng, const double *restrict g_nyq,
   }
 #endif
   if (accum) {
+#if defined(__clang__) && (defined(__AVX512F__) || defined(__AVX2__))
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
     for (; i < ng; i++) {
       const double g = g_nyq[i];
       double zin[2], zout[2];
@@ -449,6 +457,9 @@ void cp2k_ig_mul_ortho_dp(const int64_t ng, const double *restrict g_nyq,
       memcpy(z_out + i, zout, sizeof(zout));
     }
   } else {
+#if defined(__clang__) && (defined(__AVX512F__) || defined(__AVX2__))
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
     for (; i < ng; i++) {
       const double g = g_nyq[i];
       double zin[2];

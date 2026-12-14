@@ -554,8 +554,8 @@ CONTAINS
          CPASSERT(SIZE(scale_a, KIND=int_8) == npts)
          CPASSERT(SIZE(scale_b, KIND=int_8) == npts)
          IF (npts > 0_int_8) THEN
-            CPASSERT(ALL(LBOUND(scale_a) == LBOUND(tmp_c%array)))
-            CPASSERT(ALL(LBOUND(scale_b) == LBOUND(tmp_c%array)))
+            CPASSERT(ALL(SHAPE(scale_a) == SHAPE(tmp_c%array)))
+            CPASSERT(ALL(SHAPE(scale_b) == SHAPE(tmp_c%array)))
          END IF
       END IF
 

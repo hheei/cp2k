@@ -677,7 +677,7 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Build or refresh the contiguous DP Nyquist-zeroed G-vector cache (ng, 3) for
-!>        orthorhombic grids; deallocates on oblique or empty grids.
+!>        orthorhombic FULLSPACE non-spherical grids; deallocates otherwise.
 !> \param pw_grid plane-wave grid
 ! **************************************************************************************************
    SUBROUTINE pw_grid_update_g_nyq(pw_grid)
@@ -689,6 +689,7 @@ CONTAINS
          DEALLOCATE (pw_grid%g_nyq)
       END IF
       IF (.NOT. pw_grid%orthorhombic) RETURN
+      IF (pw_grid%grid_span /= FULLSPACE .OR. pw_grid%spherical) RETURN
       IF (.NOT. ASSOCIATED(pw_grid%g)) RETURN
       ng = SIZE(pw_grid%g, 2)
       IF (ng <= 0) RETURN

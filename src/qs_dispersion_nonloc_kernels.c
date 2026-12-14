@@ -12,6 +12,10 @@
  *        summed over q1 in increasing order.
  ******************************************************************************/
 
+#if !defined(__GNUC__) || defined(__clang__) || defined(__INTEL_LLVM_COMPILER)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1970,7 +1974,9 @@ static inline __m256d vdw_exp_avx2(const __m256d x) {
 //   1 - exp(-exponent) transitions to 1.0 and controls q0 /= q_cut for hpot),
 // - |q / q_cut| >= 1e24 or non-finite (where factored (1+a)(1+a^2)(1+a^4+a^8)
 //   could overflow earlier than the Fortran summation loop).
-#if defined(__GNUC__)
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, cold, optimize("fp-contract=off")))
+#elif defined(__GNUC__)
 __attribute__((noinline, cold))
 #endif
 static void vdw_get_q0_vdw_exact_point(const double rho, const double gxi,
@@ -1979,6 +1985,9 @@ static void vdw_get_q0_vdw_exact_point(const double rho, const double gxi,
                                        const double Z_ab, const double epsr,
                                        double *q0_out, double *dr_out,
                                        double *dg_out) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   if (rho < epsr) {
     *q0_out = q_cut;
     *dr_out = 0.0;
@@ -2231,20 +2240,26 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
       const __m512d q =
           _mm512_add_pd(kF, _mm512_fmadd_pd(lda1, log_term, grad_corr));
       const __m512d a = _mm512_mul_pd(q, v_inv_qcut);
-      const __m512d a2 = _mm512_mul_pd(a, a);
+      const __mmask8 m_a_ok =
+          _mm512_cmp_pd_mask(a, _mm512_set1_pd(-1.0e24), _CMP_GT_OQ) &
+          _mm512_cmp_pd_mask(a, _mm512_set1_pd(1.0e24), _CMP_LT_OQ);
+      const __m512d a_safe = _mm512_maskz_mov_pd(m_a_ok, a);
+      const __m512d a2 = _mm512_mul_pd(a_safe, a_safe);
       const __m512d a4 = _mm512_mul_pd(a2, a2);
       const __m512d a8 = _mm512_mul_pd(a4, a4);
-      const __m512d p0 = _mm512_fmadd_pd(a2, _mm512_fmadd_pd(v_inv4, a, v_inv3),
-                                         _mm512_fmadd_pd(v_inv2, a, v_one));
-      const __m512d p1 = _mm512_fmadd_pd(a2, _mm512_fmadd_pd(v_inv8, a, v_inv7),
-                                         _mm512_fmadd_pd(v_inv6, a, v_inv5));
+      const __m512d p0 =
+          _mm512_fmadd_pd(a2, _mm512_fmadd_pd(v_inv4, a_safe, v_inv3),
+                          _mm512_fmadd_pd(v_inv2, a_safe, v_one));
+      const __m512d p1 =
+          _mm512_fmadd_pd(a2, _mm512_fmadd_pd(v_inv8, a_safe, v_inv7),
+                          _mm512_fmadd_pd(v_inv6, a_safe, v_inv5));
       const __m512d p2 =
-          _mm512_fmadd_pd(a2, _mm512_fmadd_pd(v_inv12, a, v_inv11),
-                          _mm512_fmadd_pd(v_inv10, a, v_inv9));
+          _mm512_fmadd_pd(a2, _mm512_fmadd_pd(v_inv12, a_safe, v_inv11),
+                          _mm512_fmadd_pd(v_inv10, a_safe, v_inv9));
       const __m512d exponent = _mm512_mul_pd(
-          a, _mm512_fmadd_pd(a8, p2, _mm512_fmadd_pd(a4, p1, p0)));
+          a_safe, _mm512_fmadd_pd(a8, p2, _mm512_fmadd_pd(a4, p1, p0)));
       const __m512d dq0_dq_poly = _mm512_mul_pd(
-          _mm512_mul_pd(_mm512_add_pd(v_one, a), _mm512_add_pd(v_one, a2)),
+          _mm512_mul_pd(_mm512_add_pd(v_one, a_safe), _mm512_add_pd(v_one, a2)),
           _mm512_add_pd(_mm512_add_pd(v_one, a4), a8));
 
       const __m512d exp_neg = vdw_exp_avx512(_mm512_sub_pd(v_zero, exponent));
@@ -2278,9 +2293,6 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
       _mm512_storeu_pd(dq0_drho + i, _mm512_maskz_mov_pd(m_act, vdr));
       _mm512_storeu_pd(dq0_dgradrho + i, _mm512_maskz_mov_pd(m_act, vdg));
 
-      const __mmask8 m_a_ok =
-          _mm512_cmp_pd_mask(a, _mm512_set1_pd(-1.0e24), _CMP_GT_OQ) &
-          _mm512_cmp_pd_mask(a, _mm512_set1_pd(1.0e24), _CMP_LT_OQ);
       const __mmask8 m_sat =
           _mm512_cmp_pd_mask(exponent, _mm512_set1_pd(35.0), _CMP_GE_OQ) &
           _mm512_cmp_pd_mask(exponent, _mm512_set1_pd(40.0), _CMP_LE_OQ);
@@ -2374,20 +2386,26 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
       const __m256d q =
           _mm256_add_pd(kF, _mm256_fmadd_pd(lda1, log_term, grad_corr));
       const __m256d a = _mm256_mul_pd(q, v_inv_qcut);
-      const __m256d a2 = _mm256_mul_pd(a, a);
+      const __m256d m_a_ok = _mm256_and_pd(
+          _mm256_cmp_pd(a, _mm256_set1_pd(-1.0e24), _CMP_GT_OQ),
+          _mm256_cmp_pd(a, _mm256_set1_pd(1.0e24), _CMP_LT_OQ));
+      const __m256d a_safe = _mm256_and_pd(a, m_a_ok);
+      const __m256d a2 = _mm256_mul_pd(a_safe, a_safe);
       const __m256d a4 = _mm256_mul_pd(a2, a2);
       const __m256d a8 = _mm256_mul_pd(a4, a4);
-      const __m256d p0 = _mm256_fmadd_pd(a2, _mm256_fmadd_pd(v_inv4, a, v_inv3),
-                                         _mm256_fmadd_pd(v_inv2, a, v_one));
-      const __m256d p1 = _mm256_fmadd_pd(a2, _mm256_fmadd_pd(v_inv8, a, v_inv7),
-                                         _mm256_fmadd_pd(v_inv6, a, v_inv5));
+      const __m256d p0 =
+          _mm256_fmadd_pd(a2, _mm256_fmadd_pd(v_inv4, a_safe, v_inv3),
+                          _mm256_fmadd_pd(v_inv2, a_safe, v_one));
+      const __m256d p1 =
+          _mm256_fmadd_pd(a2, _mm256_fmadd_pd(v_inv8, a_safe, v_inv7),
+                          _mm256_fmadd_pd(v_inv6, a_safe, v_inv5));
       const __m256d p2 =
-          _mm256_fmadd_pd(a2, _mm256_fmadd_pd(v_inv12, a, v_inv11),
-                          _mm256_fmadd_pd(v_inv10, a, v_inv9));
+          _mm256_fmadd_pd(a2, _mm256_fmadd_pd(v_inv12, a_safe, v_inv11),
+                          _mm256_fmadd_pd(v_inv10, a_safe, v_inv9));
       const __m256d exponent = _mm256_mul_pd(
-          a, _mm256_fmadd_pd(a8, p2, _mm256_fmadd_pd(a4, p1, p0)));
+          a_safe, _mm256_fmadd_pd(a8, p2, _mm256_fmadd_pd(a4, p1, p0)));
       const __m256d dq0_dq_poly = _mm256_mul_pd(
-          _mm256_mul_pd(_mm256_add_pd(v_one, a), _mm256_add_pd(v_one, a2)),
+          _mm256_mul_pd(_mm256_add_pd(v_one, a_safe), _mm256_add_pd(v_one, a2)),
           _mm256_add_pd(_mm256_add_pd(v_one, a4), a8));
 
       const __m256d exp_neg = vdw_exp_avx2(_mm256_sub_pd(v_zero, exponent));
@@ -2421,9 +2439,6 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
       _mm256_storeu_pd(dq0_drho + i, _mm256_andnot_pd(m_vac, vdr));
       _mm256_storeu_pd(dq0_dgradrho + i, _mm256_andnot_pd(m_vac, vdg));
 
-      const __m256d m_a_ok = _mm256_and_pd(
-          _mm256_cmp_pd(a, _mm256_set1_pd(-1.0e24), _CMP_GT_OQ),
-          _mm256_cmp_pd(a, _mm256_set1_pd(1.0e24), _CMP_LT_OQ));
       const __m256d m_sat = _mm256_and_pd(
           _mm256_cmp_pd(exponent, _mm256_set1_pd(35.0), _CMP_GE_OQ),
           _mm256_cmp_pd(exponent, _mm256_set1_pd(40.0), _CMP_LE_OQ));

@@ -1099,11 +1099,12 @@ general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
                        ? (int64_t)index_max_i
                        : ((xmax < lo) ? ((int64_t)index_min_i - 1)
                                       : (int64_t)floor(xmax));
-  // Re-check adjacent integer endpoints only when a root lies within rounding
-  // tolerance of an integer, so exact spherical boundaries are never dropped.
+  // Re-check near-integer endpoints against exact r^2 <= radius^2 (both
+  // outward so exact spherical boundary points are never dropped, and inward
+  // so 1-ULP outward rounding never includes points with r^2 > radius^2).
+  const double tol_min = fmin(0.25, 1e-11 * (fabs(xmin) + 1.0));
   if (__builtin_expect(imin_i > (int64_t)index_min_i &&
-                           (xmin - (double)(imin_i - 1)) <=
-                               1e-9 * (fabs(xmin) + 1.0),
+                           (xmin - (double)(imin_i - 1)) <= tol_min,
                        0)) {
     const double t = (double)(imin_i - 1) - gp[0];
     const double r0 = t * dh[0][0] + w0;
@@ -1112,10 +1113,23 @@ general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
     if (r0 * r0 + r1 * r1 + r2 * r2 <= r2_max) {
       imin_i--;
     }
+  } else if (__builtin_expect(imin_i <= imax_i &&
+                                  fabs((double)imin_i - xmin) <= tol_min,
+                              0)) {
+    while (imin_i <= imax_i) {
+      const double t = (double)imin_i - gp[0];
+      const double r0 = t * dh[0][0] + w0;
+      const double r1 = t * dh[0][1] + w1;
+      const double r2 = t * dh[0][2] + w2;
+      if (r0 * r0 + r1 * r1 + r2 * r2 <= r2_max) {
+        break;
+      }
+      imin_i++;
+    }
   }
+  const double tol_max = fmin(0.25, 1e-11 * (fabs(xmax) + 1.0));
   if (__builtin_expect(imax_i < (int64_t)index_max_i &&
-                           ((double)(imax_i + 1) - xmax) <=
-                               1e-9 * (fabs(xmax) + 1.0),
+                           ((double)(imax_i + 1) - xmax) <= tol_max,
                        0)) {
     const double t = (double)(imax_i + 1) - gp[0];
     const double r0 = t * dh[0][0] + w0;
@@ -1123,6 +1137,19 @@ general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
     const double r2 = t * dh[0][2] + w2;
     if (r0 * r0 + r1 * r1 + r2 * r2 <= r2_max) {
       imax_i++;
+    }
+  } else if (__builtin_expect(imin_i <= imax_i &&
+                                  fabs((double)imax_i - xmax) <= tol_max,
+                              0)) {
+    while (imin_i <= imax_i) {
+      const double t = (double)imax_i - gp[0];
+      const double r0 = t * dh[0][0] + w0;
+      const double r1 = t * dh[0][1] + w1;
+      const double r2 = t * dh[0][2] + w2;
+      if (r0 * r0 + r1 * r1 + r2 * r2 <= r2_max) {
+        break;
+      }
+      imax_i--;
     }
   }
   if (imin_i > imax_i || imin_i > (int64_t)index_max_i ||
