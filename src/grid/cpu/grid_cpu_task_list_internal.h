@@ -12,6 +12,7 @@
 #include "../common/grid_basis_set.h"
 #include "../common/grid_constants.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 /*******************************************************************************
  * \brief Internal representation of a task.
@@ -64,8 +65,11 @@ typedef struct {
   int *first_level_block_task;
   int *last_level_block_task;
   int maxco;
+  int threadlocals_capacity;
   double **threadlocals;
   size_t *threadlocal_sizes;
+  uint8_t **touched_z;
+  int *touched_z_caps;
 } grid_cpu_task_list_internal;
 
 #endif

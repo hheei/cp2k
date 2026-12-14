@@ -169,14 +169,24 @@ void grid_cpu_create_task_list(
   }
 
   // Initialize thread-local storage.
-  size = omp_get_max_threads() * sizeof(double *);
+  const int capacity = imax(omp_get_max_threads(), 1);
+  task_list->threadlocals_capacity = capacity;
+  size = (size_t)capacity * sizeof(double *);
   task_list->threadlocals = malloc(size);
   assert(task_list->threadlocals != NULL);
   memset(task_list->threadlocals, 0, size);
-  size = omp_get_max_threads() * sizeof(size_t);
+  size = (size_t)capacity * sizeof(size_t);
   task_list->threadlocal_sizes = malloc(size);
   assert(task_list->threadlocal_sizes != NULL);
   memset(task_list->threadlocal_sizes, 0, size);
+  size = (size_t)capacity * sizeof(uint8_t *);
+  task_list->touched_z = malloc(size);
+  assert(task_list->touched_z != NULL);
+  memset(task_list->touched_z, 0, size);
+  size = (size_t)capacity * sizeof(int);
+  task_list->touched_z_caps = malloc(size);
+  assert(task_list->touched_z_caps != NULL);
+  memset(task_list->touched_z_caps, 0, size);
 
   *task_list_out = task_list;
 }
@@ -199,13 +209,18 @@ void grid_cpu_free_task_list(grid_cpu_task_list *ptr) {
   free(task_list->layouts);
   free(task_list->first_level_block_task);
   free(task_list->last_level_block_task);
-  for (int i = 0; i < omp_get_max_threads(); i++) {
+  for (int i = 0; i < task_list->threadlocals_capacity; i++) {
     if (task_list->threadlocals[i] != NULL) {
       free(task_list->threadlocals[i]);
+    }
+    if (task_list->touched_z[i] != NULL) {
+      free(task_list->touched_z[i]);
     }
   }
   free(task_list->threadlocals);
   free(task_list->threadlocal_sizes);
+  free(task_list->touched_z);
+  free(task_list->touched_z_caps);
   free(task_list);
 }
 
@@ -286,10 +301,51 @@ static void collocate_one_grid_level(
 
   grid_cpu_task_list_internal *task_list = (grid_cpu_task_list_internal *)ptr;
 
+  const int nz = npts_local[2];
+  const size_t plane_size = (size_t)npts_local[0] * (size_t)npts_local[1];
   const int64_t npts_local_total =
       (int64_t)npts_local[0] * npts_local[1] * npts_local[2];
   const size_t grid_size = (size_t)npts_local_total * sizeof(double);
   assert(grid->size >= grid_size);
+  if (grid_size == 0) {
+    return;
+  }
+
+  // Grow thread-local pointer tables if omp_get_max_threads() increased after
+  // task_list creation.
+  const int max_threads = imax(omp_get_max_threads(), 1);
+  if (max_threads > task_list->threadlocals_capacity) {
+    const int old_cap = task_list->threadlocals_capacity;
+    double **new_tl =
+        realloc(task_list->threadlocals, (size_t)max_threads * sizeof(double *));
+    assert(new_tl != NULL);
+    memset(new_tl + old_cap, 0,
+           (size_t)(max_threads - old_cap) * sizeof(double *));
+    task_list->threadlocals = new_tl;
+
+    size_t *new_sizes = realloc(task_list->threadlocal_sizes,
+                                (size_t)max_threads * sizeof(size_t));
+    assert(new_sizes != NULL);
+    memset(new_sizes + old_cap, 0,
+           (size_t)(max_threads - old_cap) * sizeof(size_t));
+    task_list->threadlocal_sizes = new_sizes;
+
+    uint8_t **new_tz =
+        realloc(task_list->touched_z, (size_t)max_threads * sizeof(uint8_t *));
+    assert(new_tz != NULL);
+    memset(new_tz + old_cap, 0,
+           (size_t)(max_threads - old_cap) * sizeof(uint8_t *));
+    task_list->touched_z = new_tz;
+
+    int *new_tz_caps =
+        realloc(task_list->touched_z_caps, (size_t)max_threads * sizeof(int));
+    assert(new_tz_caps != NULL);
+    memset(new_tz_caps + old_cap, 0,
+           (size_t)(max_threads - old_cap) * sizeof(int));
+    task_list->touched_z_caps = new_tz_caps;
+
+    task_list->threadlocals_capacity = max_threads;
+  }
 
 // Using default(shared) because with GCC 9 the behavior around const changed:
 // https://www.gnu.org/software/gcc/gcc-9/porting_to.html
@@ -297,6 +353,7 @@ static void collocate_one_grid_level(
   {
     const int ithread = omp_get_thread_num();
     const int nthreads = omp_get_num_threads();
+    assert(nthreads <= task_list->threadlocals_capacity);
 
     // Initialize variables to detect when a new subblock has to be fetched.
     int old_offset = -1, old_iset = -1, old_jset = -1;
@@ -304,14 +361,24 @@ static void collocate_one_grid_level(
     // Matrix pab is re-used across tasks.
     double pab[imax(task_list->maxco * task_list->maxco, 1)];
 
-    // Thread 0 collocates directly into the shared grid, which also receives
-    // the reduction result. The other threads use thread-local grids, which are
-    // reallocated if too small. threadlocals[0] stays unused (NULL).
+    // Zero the shared output grid in parallel across all threads so even empty
+    // levels and untouched Z-planes are cleanly zeroed.
+    const int64_t z0 = ((int64_t)npts_local_total * ithread) / nthreads;
+    const int64_t z1 = ((int64_t)npts_local_total * (ithread + 1)) / nthreads;
+    if (z1 > z0) {
+      memset(&grid->host_buffer[z0], 0, (size_t)(z1 - z0) * sizeof(double));
+    }
+
+    // Thread 0 collocates directly into the shared grid (touched_z = NULL).
+    // Worker threads use unzeroed thread-local grids with exact per-Z-plane
+    // first-touch zeroing tracked by touched_z[ithread][0..nz-1].
     double *my_grid;
+    uint8_t *my_touched_z;
     if (ithread == 0) {
       my_grid = grid->host_buffer;
+      my_touched_z = NULL;
     } else {
-      if (grid_size > 0 && task_list->threadlocal_sizes[ithread] < grid_size) {
+      if (task_list->threadlocal_sizes[ithread] < grid_size) {
         if (task_list->threadlocals[ithread] != NULL) {
           free(task_list->threadlocals[ithread]);
         }
@@ -319,11 +386,19 @@ static void collocate_one_grid_level(
         assert(task_list->threadlocals[ithread] != NULL);
         task_list->threadlocal_sizes[ithread] = grid_size;
       }
+      if (task_list->touched_z_caps[ithread] < nz) {
+        if (task_list->touched_z[ithread] != NULL) {
+          free(task_list->touched_z[ithread]);
+        }
+        task_list->touched_z[ithread] = malloc((size_t)nz * sizeof(uint8_t));
+        assert(task_list->touched_z[ithread] != NULL);
+        task_list->touched_z_caps[ithread] = nz;
+      }
       my_grid = task_list->threadlocals[ithread];
+      my_touched_z = task_list->touched_z[ithread];
+      memset(my_touched_z, 0, (size_t)nz * sizeof(uint8_t));
     }
-    if (grid_size > 0) {
-      memset(my_grid, 0, grid_size);
-    }
+#pragma omp barrier
 
     // Parallelize over blocks to avoid unnecessary calls to load_pab.
     const int chunk_size = imax(1, task_list->nblocks / (nthreads * 50));
@@ -366,7 +441,7 @@ static void collocate_one_grid_level(
           load_pab(ibasis, jbasis, iset, jset, transpose, block, pab);
         }
 
-        grid_cpu_collocate_pgf_product(
+        grid_cpu_collocate_pgf_product_touched(
             /*orthorhombic=*/task_list->orthorhombic,
             /*border_mask=*/task->border_mask,
             /*func=*/func,
@@ -391,7 +466,8 @@ static void collocate_one_grid_level(
             /*n1=*/ncoa,
             /*n2=*/ncob,
             /*pab=*/(const double(*)[ncoa])pab,
-            /*grid=*/my_grid);
+            /*grid=*/my_grid,
+            /*touched_z=*/my_touched_z);
 
       } // end of task loop
     } // end of block loop
@@ -400,8 +476,11 @@ static void collocate_one_grid_level(
 // explicit barrier eliminates occasional seg faults with icc compiled binaries.
 #pragma omp barrier
 
-    // Merge thread-local grids via an efficient tree reduction.
-    const int nreduction_cycles = ceil(log(nthreads) / log(2)); // tree depth
+    // Merge thread-local grids via a touched-Z-plane binary tree reduction.
+    int nreduction_cycles = 0;
+    while ((1 << nreduction_cycles) < nthreads) {
+      nreduction_cycles++;
+    }
     for (int icycle = 1; icycle <= nreduction_cycles; icycle++) {
       // Threads are divided into groups, whose size doubles with each cycle.
       // After a cycle the reduced data is stored at first thread of each group.
@@ -411,20 +490,36 @@ static void collocate_one_grid_level(
       const int src_thread = dest_thread + group_size / 2;
       // The last group might actually be a bit smaller.
       const int actual_group_size = imin(group_size, nthreads - dest_thread);
-      // Parallelize summation by dividing grid points across group members.
+      // Partition Z-planes across group members so each thread exclusively
+      // owns both dest_buf and dest_tz entries for its plane range [k_lb, k_ub).
       const int rank = modulo(ithread, group_size); // position within the group
-      const int64_t lb = ((int64_t)npts_local_total * rank) / actual_group_size;
-      const int64_t ub =
-          ((int64_t)npts_local_total * (rank + 1)) / actual_group_size;
+      const int k_lb = (int)(((int64_t)nz * rank) / actual_group_size);
+      const int k_ub = (int)(((int64_t)nz * (rank + 1)) / actual_group_size);
       if (src_thread < nthreads) {
         // src_thread >= 1 always; thread 0's grid is the shared grid.
         double *const dest_buf = (dest_thread == 0)
                                      ? grid->host_buffer
                                      : task_list->threadlocals[dest_thread];
+        uint8_t *const dest_tz =
+            (dest_thread == 0) ? NULL : task_list->touched_z[dest_thread];
         const double *const src_buf = task_list->threadlocals[src_thread];
-        GRID_PRAGMA_SIMD_LOOP
-        for (int64_t i = lb; i < ub; i++) {
-          dest_buf[i] += src_buf[i];
+        const uint8_t *const src_tz = task_list->touched_z[src_thread];
+        for (int k = k_lb; k < k_ub; k++) {
+          if (!src_tz[k]) {
+            continue;
+          }
+          const size_t offset = (size_t)k * plane_size;
+          double *const dplane = dest_buf + offset;
+          const double *const splane = src_buf + offset;
+          if (dest_tz != NULL && !dest_tz[k]) {
+            memcpy(dplane, splane, plane_size * sizeof(double));
+            dest_tz[k] = 1;
+          } else {
+            GRID_PRAGMA_SIMD_LOOP
+            for (size_t i = 0; i < plane_size; i++) {
+              dplane[i] += splane[i];
+            }
+          }
         }
       }
 #pragma omp barrier

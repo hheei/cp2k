@@ -153,7 +153,7 @@ static void collocate_internal(
     const double rab[3], const int npts_global[3], const int npts_local[3],
     const int shift_local[3], const int border_width[3], const double radius,
     const int o1, const int o2, const int n1, const int n2,
-    const double pab[n2][n1], double *grid) {
+    const double pab[n2][n1], double *grid, uint8_t *touched_z) {
 
   int la_min_diff, la_max_diff, lb_min_diff, lb_max_diff;
   grid_cpu_prepare_get_ldiffs(func, &la_min_diff, &la_max_diff, &lb_min_diff,
@@ -181,7 +181,27 @@ static void collocate_internal(
   }
   cab_to_grid(orthorhombic, border_mask, la_max_cab, la_min_cab, lb_max_cab,
               lb_min_cab, zeta, zetb, rscale, dh, dh_inv, ra, rab, npts_global,
-              npts_local, shift_local, border_width, radius, cab, grid);
+              npts_local, shift_local, border_width, radius, cab, grid,
+              touched_z);
+}
+
+/*******************************************************************************
+ * \brief Internal entry point with optional per-Z-plane first-touch zeroing.
+ ******************************************************************************/
+void grid_cpu_collocate_pgf_product_touched(
+    const bool orthorhombic, const int border_mask, const enum grid_func func,
+    const int la_max, const int la_min, const int lb_max, const int lb_min,
+    const double zeta, const double zetb, const double rscale,
+    const double dh[3][3], const double dh_inv[3][3], const double ra[3],
+    const double rab[3], const int npts_global[3], const int npts_local[3],
+    const int shift_local[3], const int border_width[3], const double radius,
+    const int o1, const int o2, const int n1, const int n2,
+    const double pab[n2][n1], double *grid, uint8_t *touched_z) {
+
+  collocate_internal(orthorhombic, border_mask, func, la_max, la_min, lb_max,
+                     lb_min, zeta, zetb, rscale, dh, dh_inv, ra, rab,
+                     npts_global, npts_local, shift_local, border_width, radius,
+                     o1, o2, n1, n2, pab, grid, touched_z);
 }
 
 /*******************************************************************************
@@ -216,7 +236,7 @@ void grid_cpu_collocate_pgf_product(
   collocate_internal(orthorhombic, border_mask, func, la_max, la_min, lb_max,
                      lb_min, zeta, zetb, rscale, dh, dh_inv, ra, rab,
                      npts_global, npts_local, shift_local, border_width, radius,
-                     o1, o2, n1, n2, pab, grid);
+                     o1, o2, n1, n2, pab, grid, NULL);
 
   if (DUMP_TASKS) {
     write_task_file(orthorhombic, border_mask, func, la_max, la_min, lb_max,

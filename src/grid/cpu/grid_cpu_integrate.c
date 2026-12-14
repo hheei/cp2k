@@ -74,7 +74,7 @@ void grid_cpu_integrate_pgf_product(
   cab_to_grid(orthorhombic, border_mask, la_max_local, la_min_local,
               lb_max_local, lb_min_local, zeta, zetb, rscale, dh, dh_inv, ra,
               rab, npts_global, npts_local, shift_local, border_width, radius,
-              cab, grid);
+              cab, grid, NULL);
 
   //  cab contains all the information needed to find the elements of hab
   //  and optionally of derivatives of these elements
