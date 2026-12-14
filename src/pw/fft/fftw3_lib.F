@@ -11,6 +11,7 @@ MODULE fftw3_lib
                             C_DOUBLE_COMPLEX, &
                             C_INT, &
                             C_INTPTR_T, &
+                            C_NULL_PTR, &
                             C_PTR
 #if defined(__FFTW3)
    USE ISO_C_BINDING, ONLY: &
@@ -36,6 +37,8 @@ MODULE fftw3_lib
 
    PUBLIC :: fftw3_do_init, fftw3_do_cleanup, fftw3_get_lengths, fftw33d, fftw31dm
    PUBLIC :: fftw3_destroy_plan, fftw3_create_plan_1dm, fftw3_create_plan_3d
+   PUBLIC :: fftw3_create_plan_r2c_2d, fftw3_create_plan_c2r_2d, fftw3_destroy_raw_plan
+   PUBLIC :: fftw3_execute_r2c_2d, fftw3_execute_c2r_2d
    PUBLIC :: fftw_alloc, fftw_dealloc
 
 #if defined(__FFTW3)
@@ -46,12 +49,14 @@ MODULE fftw3_lib
       MODULE PROCEDURE :: fftw_alloc_complex_1d
       MODULE PROCEDURE :: fftw_alloc_complex_2d
       MODULE PROCEDURE :: fftw_alloc_complex_3d
+      MODULE PROCEDURE :: fftw_alloc_real_2d
    END INTERFACE fftw_alloc
 
    INTERFACE fftw_dealloc
       MODULE PROCEDURE :: fftw_dealloc_complex_1d
       MODULE PROCEDURE :: fftw_dealloc_complex_2d
       MODULE PROCEDURE :: fftw_dealloc_complex_3d
+      MODULE PROCEDURE :: fftw_dealloc_real_2d
    END INTERFACE fftw_dealloc
 
 CONTAINS
@@ -88,6 +93,191 @@ CONTAINS
 
       END SUBROUTINE fftw_dealloc_complex_${dim}$d
    #:endfor
+
+! **************************************************************************************************
+!> \brief Allocate a SIMD-aligned 2D real(C_DOUBLE) array via fftw_alloc_real.
+!> \param array allocated pointer
+!> \param n dimensions [n1, n2]
+! **************************************************************************************************
+   SUBROUTINE fftw_alloc_real_2d(array, n)
+      REAL(C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER, INTENT(OUT) :: array
+      INTEGER, DIMENSION(2), INTENT(IN)                                 :: n
+
+#if defined(__FFTW3)
+      TYPE(C_PTR) :: data_ptr
+      data_ptr = fftw_alloc_real(PRODUCT(INT(n, KIND=C_SIZE_T)))
+      CALL C_F_POINTER(data_ptr, array, n)
+#else
+      ALLOCATE (array(n(1), n(2)))
+#endif
+   END SUBROUTINE fftw_alloc_real_2d
+
+! **************************************************************************************************
+!> \brief Free a 2D real(C_DOUBLE) array allocated by fftw_alloc_real_2d.
+!> \param array pointer to free and nullify
+! **************************************************************************************************
+   SUBROUTINE fftw_dealloc_real_2d(array)
+      REAL(C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER, INTENT(INOUT) :: array
+
+#if defined(__FFTW3)
+      CALL fftw_free(C_LOC(array))
+      NULLIFY (array)
+#else
+      DEALLOCATE (array)
+#endif
+   END SUBROUTINE fftw_dealloc_real_2d
+
+! **************************************************************************************************
+!> \brief Create a single-threaded 2D R2C FFTW3 plan for Fortran arrays r_pl(n1, n2) -> c_pl(n1/2+1, n2).
+!> \param plan_ptr created FFTW plan handle
+!> \param n1 inner (contiguous, halved) dimension
+!> \param n2 outer dimension
+!> \param r_pl aligned real scratch buffer of shape (n1, n2)
+!> \param c_pl aligned complex scratch buffer of shape (n1/2+1, n2)
+!> \param plan_style CP2K plan style (1..4)
+! **************************************************************************************************
+   SUBROUTINE fftw3_create_plan_r2c_2d(plan_ptr, n1, n2, r_pl, c_pl, plan_style)
+      TYPE(C_PTR), INTENT(OUT)                           :: plan_ptr
+      INTEGER, INTENT(IN)                                :: n1, n2, plan_style
+      REAL(C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, &
+         INTENT(INOUT)                                   :: r_pl
+      COMPLEX(C_DOUBLE_COMPLEX), DIMENSION(:, :), &
+         CONTIGUOUS, INTENT(INOUT)                       :: c_pl
+
+#if defined(__FFTW3)
+      INTEGER(KIND=C_INT)                                :: fftw_flag
+
+      SELECT CASE (plan_style)
+      CASE (1)
+         fftw_flag = FFTW_ESTIMATE
+      CASE (2)
+         fftw_flag = FFTW_MEASURE
+      CASE (3)
+         fftw_flag = FFTW_PATIENT
+      CASE (4)
+         fftw_flag = FFTW_EXHAUSTIVE
+      CASE DEFAULT
+         CPABORT("fftw3_create_plan_r2c_2d")
+      END SELECT
+!$    CALL fftw_plan_with_nthreads(1_C_INT)
+      plan_ptr = fftw_plan_dft_r2c_2d(INT(n2, KIND=C_INT), INT(n1, KIND=C_INT), r_pl, c_pl, fftw_flag)
+      CPASSERT(C_ASSOCIATED(plan_ptr))
+#else
+      plan_ptr = C_NULL_PTR
+      MARK_USED(n1)
+      MARK_USED(n2)
+      MARK_USED(plan_style)
+      MARK_USED(r_pl)
+      MARK_USED(c_pl)
+#endif
+   END SUBROUTINE fftw3_create_plan_r2c_2d
+
+! **************************************************************************************************
+!> \brief Create a single-threaded 2D C2R FFTW3 plan for Fortran arrays c_pl(n1/2+1, n2) -> r_pl(n1, n2).
+!> \param plan_ptr created FFTW plan handle
+!> \param n1 inner (contiguous, restored) dimension
+!> \param n2 outer dimension
+!> \param c_pl aligned complex scratch buffer of shape (n1/2+1, n2) (may be overwritten)
+!> \param r_pl aligned real scratch buffer of shape (n1, n2)
+!> \param plan_style CP2K plan style (1..4)
+! **************************************************************************************************
+   SUBROUTINE fftw3_create_plan_c2r_2d(plan_ptr, n1, n2, c_pl, r_pl, plan_style)
+      TYPE(C_PTR), INTENT(OUT)                           :: plan_ptr
+      INTEGER, INTENT(IN)                                :: n1, n2, plan_style
+      COMPLEX(C_DOUBLE_COMPLEX), DIMENSION(:, :), &
+         CONTIGUOUS, INTENT(INOUT)                       :: c_pl
+      REAL(C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, &
+         INTENT(INOUT)                                   :: r_pl
+
+#if defined(__FFTW3)
+      INTEGER(KIND=C_INT)                                :: fftw_flag
+
+      SELECT CASE (plan_style)
+      CASE (1)
+         fftw_flag = FFTW_ESTIMATE
+      CASE (2)
+         fftw_flag = FFTW_MEASURE
+      CASE (3)
+         fftw_flag = FFTW_PATIENT
+      CASE (4)
+         fftw_flag = FFTW_EXHAUSTIVE
+      CASE DEFAULT
+         CPABORT("fftw3_create_plan_c2r_2d")
+      END SELECT
+!$    CALL fftw_plan_with_nthreads(1_C_INT)
+      plan_ptr = fftw_plan_dft_c2r_2d(INT(n2, KIND=C_INT), INT(n1, KIND=C_INT), c_pl, r_pl, &
+                                      IOR(fftw_flag, FFTW_DESTROY_INPUT))
+      CPASSERT(C_ASSOCIATED(plan_ptr))
+#else
+      plan_ptr = C_NULL_PTR
+      MARK_USED(n1)
+      MARK_USED(n2)
+      MARK_USED(plan_style)
+      MARK_USED(c_pl)
+      MARK_USED(r_pl)
+#endif
+   END SUBROUTINE fftw3_create_plan_c2r_2d
+
+! **************************************************************************************************
+!> \brief Execute a 2D R2C FFTW3 plan on thread-local aligned buffers.
+!> \param plan_ptr FFTW plan handle
+!> \param r_pl real input array
+!> \param c_pl complex half-spectrum output array
+! **************************************************************************************************
+   SUBROUTINE fftw3_execute_r2c_2d(plan_ptr, r_pl, c_pl)
+      TYPE(C_PTR), INTENT(IN)                            :: plan_ptr
+      REAL(C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, &
+         INTENT(INOUT)                                   :: r_pl
+      COMPLEX(C_DOUBLE_COMPLEX), DIMENSION(:, :), &
+         CONTIGUOUS, INTENT(INOUT)                       :: c_pl
+
+#if defined(__FFTW3)
+      CALL fftw_execute_dft_r2c(plan_ptr, r_pl, c_pl)
+#else
+      MARK_USED(plan_ptr)
+      MARK_USED(r_pl)
+      MARK_USED(c_pl)
+#endif
+   END SUBROUTINE fftw3_execute_r2c_2d
+
+! **************************************************************************************************
+!> \brief Execute a 2D C2R FFTW3 plan on thread-local aligned buffers (destroys c_pl).
+!> \param plan_ptr FFTW plan handle
+!> \param c_pl complex half-spectrum input array (overwritten)
+!> \param r_pl real output array
+! **************************************************************************************************
+   SUBROUTINE fftw3_execute_c2r_2d(plan_ptr, c_pl, r_pl)
+      TYPE(C_PTR), INTENT(IN)                            :: plan_ptr
+      COMPLEX(C_DOUBLE_COMPLEX), DIMENSION(:, :), &
+         CONTIGUOUS, INTENT(INOUT)                       :: c_pl
+      REAL(C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, &
+         INTENT(INOUT)                                   :: r_pl
+
+#if defined(__FFTW3)
+      CALL fftw_execute_dft_c2r(plan_ptr, c_pl, r_pl)
+#else
+      MARK_USED(plan_ptr)
+      MARK_USED(c_pl)
+      MARK_USED(r_pl)
+#endif
+   END SUBROUTINE fftw3_execute_c2r_2d
+
+! **************************************************************************************************
+!> \brief Destroy a raw FFTW3 C_PTR plan handle and reset it to C_NULL_PTR.
+!> \param plan_ptr FFTW plan handle
+! **************************************************************************************************
+   SUBROUTINE fftw3_destroy_raw_plan(plan_ptr)
+      TYPE(C_PTR), INTENT(INOUT)                         :: plan_ptr
+
+#if defined(__FFTW3)
+      IF (C_ASSOCIATED(plan_ptr)) THEN
+         CALL fftw_destroy_plan(plan_ptr)
+         plan_ptr = C_NULL_PTR
+      END IF
+#else
+      plan_ptr = C_NULL_PTR
+#endif
+   END SUBROUTINE fftw3_destroy_raw_plan
 
 #if defined(__FFTW3)
 ! **************************************************************************************************

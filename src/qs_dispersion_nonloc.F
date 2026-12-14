@@ -19,6 +19,7 @@
 MODULE qs_dispersion_nonloc
    USE IEEE_ARITHMETIC,                 ONLY: IEEE_IS_NAN
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+                                              C_DOUBLE_COMPLEX,&
                                               C_INT
    USE bibliography,                    ONLY: Dion2004,&
                                               Romanperez2009,&
@@ -26,6 +27,19 @@ MODULE qs_dispersion_nonloc
                                               cite_reference
    USE cp_files,                        ONLY: close_file,&
                                               open_file
+   USE fft_lib,                         ONLY: fft_1dm,&
+                                              fft_create_plan_1dm
+   USE fft_tools,                       ONLY: BWFFT,&
+                                              FWFFT,&
+                                              fft_get_config,&
+                                              ps_ray_align,&
+                                              ray_pitch
+   USE fftw3_lib,                       ONLY: fftw3_create_plan_c2r_2d,&
+                                              fftw3_create_plan_r2c_2d,&
+                                              fftw3_execute_c2r_2d,&
+                                              fftw3_execute_r2c_2d,&
+                                              fftw_alloc,&
+                                              fftw_dealloc
    USE input_constants,                 ONLY: vdw_nl_DRSLL,&
                                               vdw_nl_LMKLL,&
                                               vdw_nl_RVV10,&
@@ -35,9 +49,13 @@ MODULE qs_dispersion_nonloc
                                               int_4,&
                                               int_8
    USE mathconstants,                   ONLY: pi,&
-                                              rootpi
+                                              rootpi,&
+                                              twopi,&
+                                              z_zero
    USE message_passing,                 ONLY: mp_para_env_type
-   USE pw_grid_types,                   ONLY: HALFSPACE,&
+   USE pw_grid_types,                   ONLY: FULLSPACE,&
+                                              HALFSPACE,&
+                                              PW_MODE_DISTRIBUTED,&
                                               pw_grid_type
    USE pw_methods,                      ONLY: pw_axpy,&
                                               pw_copy_derive,&
@@ -47,7 +65,9 @@ MODULE qs_dispersion_nonloc
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
                                               pw_r3d_rs_type
-   USE qs_dispersion_types,             ONLY: qs_dispersion_type
+   USE qs_dispersion_types,             ONLY: qs_dispersion_type,&
+                                              vdw_r2c_plan_release,&
+                                              vdw_r2c_plan_type
    USE virial_types,                    ONLY: virial_type
 
 !$ USE OMP_LIB, ONLY: omp_get_num_threads, omp_get_thread_num
@@ -63,6 +83,13 @@ MODULE qs_dispersion_nonloc
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_dispersion_nonloc'
 
    PUBLIC :: qs_dispersion_nonloc_init, calculate_dispersion_nonloc
+
+   ! Thread-local aligned 2D R2C/C2R scratch buffers
+   TYPE r2c_plane_buf_type
+      REAL(KIND=C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER    :: r_pl => NULL()
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:, :), CONTIGUOUS, &
+         POINTER                                                   :: c_pl => NULL()
+   END TYPE r2c_plane_buf_type
 
    ! u = kernel*theta for one or two theta vectors, split real/imaginary parts (C kernels)
    INTERFACE
@@ -213,11 +240,17 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'calculate_dispersion_nonloc'
 
-      INTEGER                                            :: handle, i, i_grid, idir, ispin, nl_type, &
-                                                            np, nspin, s
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:), POINTER                           :: rr_h, sbuf_h
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :, :), POINTER                     :: thetas_h
+      INTEGER                                            :: fft_type_cur, handle, i, i_grid, idir, &
+                                                            iok, ispin, nl_type, np, nspin, &
+                                                            plan_style_cur, s, tid
       INTEGER(int_4), ALLOCATABLE                        :: spline_bin(:)
       INTEGER, DIMENSION(1:3)                            :: hi, lo
-      LOGICAL                                            :: have_drho, same_xc_grid, stream_thetas, &
+      LOGICAL                                            :: alltoall_sgl_cur, have_drho, &
+                                                            same_xc_grid, stream_thetas, use_r2c, &
                                                             use_virial
       REAL(KIND=dp)                                      :: b_value, beta, const, Ec_nl, sumnp
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dq0_dgradrho, dq0_drho, hpot, potential, &
@@ -228,6 +261,8 @@ CONTAINS
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: thetas_g
       TYPE(pw_grid_type), POINTER                        :: grid
       TYPE(pw_r3d_rs_type)                               :: tmp_r, vxc_r
+      TYPE(r2c_plane_buf_type), ALLOCATABLE, &
+         DIMENSION(:)                                    :: pbuf
 
       CALL timeset(routineN, handle)
 
@@ -345,6 +380,119 @@ CONTAINS
       !! thetas are stored in reciprocal space as  theta_i(k) because this is the way they are used later
       !! for the convolution (equation 11 of SOLER).
       !! --------------------------------------------------------------------------------------------------
+      grid => tmp_g%pw_grid
+      same_xc_grid = ASSOCIATED(xc_pw_pool)
+      IF (same_xc_grid) same_xc_grid = ASSOCIATED(pw_pool%pw_grid, xc_pw_pool%pw_grid)
+      IF (same_xc_grid) same_xc_grid = .NOT. grid%spherical
+
+      use_r2c = .FALSE.
+      fft_type_cur = 0
+      alltoall_sgl_cur = .FALSE.
+      plan_style_cur = 1
+#if defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
+      CALL fft_get_config(ftype=fft_type_cur, a2a_sgl=alltoall_sgl_cur, pstyle=plan_style_cur)
+      use_r2c = (fft_type_cur == 3) .AND. (.NOT. alltoall_sgl_cur) .AND. &
+                grid%orthorhombic .AND. (grid%grid_span == FULLSPACE) .AND. (.NOT. grid%spherical) .AND. &
+                (grid%para%mode == PW_MODE_DISTRIBUTED) .AND. (.NOT. grid%para%blocked) .AND. &
+                (grid%para%group%num_pe == para_env%num_pe) .AND. &
+                stream_thetas .AND. same_xc_grid
+      IF (use_r2c .AND. grid%npts_local(1) > 0) THEN
+         use_r2c = (grid%npts_local(2) == grid%npts(2)) .AND. (grid%npts_local(3) == grid%npts(3))
+      END IF
+      iok = MERGE(1, 0, use_r2c)
+      CALL grid%para%group%min(iok)
+      use_r2c = (iok == 1)
+#else
+      MARK_USED(fft_type_cur)
+      MARK_USED(alltoall_sgl_cur)
+      MARK_USED(plan_style_cur)
+      MARK_USED(iok)
+      MARK_USED(tid)
+#endif
+
+      IF (use_r2c) THEN
+         CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur)
+         ALLOCATE (spline_bin(np))
+         CALL spline_intervals(dispersion_env%q_mesh, q0, spline_bin)
+         theta_r => tmp_r1d
+
+         NULLIFY (rr_h, sbuf_h, thetas_h)
+         CALL fftw_alloc(rr_h, [MAX(1, dispersion_env%r2c_plan%send_total)])
+         CALL fftw_alloc(sbuf_h, [MAX(1, dispersion_env%r2c_plan%recv_total)])
+         CALL fftw_alloc(thetas_h, [dispersion_env%r2c_plan%nx, &
+                                    dispersion_env%r2c_plan%nray_alloc, dispersion_env%nqs])
+         ALLOCATE (pbuf(0:dispersion_env%r2c_plan%nthreads - 1))
+         IF (dispersion_env%r2c_plan%nx_loc > 0) THEN
+            DO tid = 0, dispersion_env%r2c_plan%nthreads - 1
+               CALL fftw_alloc(pbuf(tid)%r_pl, [dispersion_env%r2c_plan%nz, dispersion_env%r2c_plan%ny])
+               CALL fftw_alloc(pbuf(tid)%c_pl, [dispersion_env%r2c_plan%nz_h, dispersion_env%r2c_plan%ny])
+            END DO
+         END IF
+
+         DO i = 1, dispersion_env%nqs
+            CALL spline_theta_channel(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, rho, &
+                                      spline_bin, i, theta_r)
+            CALL vdw_r2c_fw_1ch(dispersion_env%r2c_plan, tmp_r%array, pbuf, rr_h, sbuf_h, &
+                                thetas_h(:, :, i))
+         END DO
+
+         CALL vdW_energy_half(thetas_h, dispersion_env%r2c_plan, grid, dispersion_env, Ec_nl, energy_only)
+         CALL para_env%sum(Ec_nl)
+         edispersion = Ec_nl
+
+         IF (energy_only) THEN
+            CALL fftw_dealloc(thetas_h)
+            DEALLOCATE (q0)
+         ELSE
+            ALLOCATE (potential(np), hpot(np))
+            CALL spline_intervals_backward(dispersion_env%q_mesh, q0, spline_bin)
+            potential = 0.0_dp
+            hpot = 0.0_dp
+            DO i = 1, dispersion_env%nqs
+               CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, thetas_h(:, :, i), sbuf_h, rr_h, &
+                                   pbuf, tmp_r%array)
+               CALL accumulate_vdw_potential(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, &
+                                             dq0_drho, dq0_dgradrho, spline_bin, i, theta_r, potential, hpot)
+            END DO
+            CALL fftw_dealloc(thetas_h)
+
+            ! -div(hpot * grad rho) in half-spectrum R2C/C2R (3 FW + 1 BW)
+            CALL vdw_r2c_div_hpot(dispersion_env%r2c_plan, grid, hpot, drho, tmp_r, tmp_r1d, &
+                                  pbuf, rr_h, sbuf_h)
+
+            DO ispin = 1, nspin
+               CPASSERT(ALL(LBOUND(vxc_rho(ispin)%array) == lo))
+               CPASSERT(ALL(UBOUND(vxc_rho(ispin)%array) == hi))
+               vxc_r1d(1:np) => vxc_rho(ispin)%array
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, potential, vxc_r1d)
+               DO s = 1, np
+                  vxc_r1d(s) = vxc_r1d(s) + (potential(s) + tmp_r1d(s))
+               END DO
+!$OMP END PARALLEL DO
+               NULLIFY (vxc_r1d)
+            END DO
+            DEALLOCATE (q0, dq0_drho, dq0_dgradrho, potential, hpot)
+         END IF
+
+         IF (dispersion_env%r2c_plan%nx_loc > 0) THEN
+            DO tid = 0, dispersion_env%r2c_plan%nthreads - 1
+               CALL fftw_dealloc(pbuf(tid)%r_pl)
+               CALL fftw_dealloc(pbuf(tid)%c_pl)
+            END DO
+         END IF
+         DEALLOCATE (pbuf)
+         CALL fftw_dealloc(rr_h)
+         CALL fftw_dealloc(sbuf_h)
+         DEALLOCATE (spline_bin)
+         NULLIFY (theta_r)
+         NULLIFY (tmp_r1d)
+         CALL pw_pool%give_back_pw(tmp_r)
+         CALL pw_pool%give_back_pw(tmp_g)
+         DEALLOCATE (rho, drho)
+         CALL timestop(handle)
+         RETURN
+      END IF
+
       ALLOCATE (thetas_g(dispersion_env%nqs))
       IF (stream_thetas) THEN
          ALLOCATE (spline_bin(np))
@@ -729,6 +877,614 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE vdW_energy
+
+! **************************************************************************************************
+!> \brief Build or validate the cached half-Z R2C/C2R plan and ray layout on dispersion_env.
+!> \param plan cached plan structure
+!> \param grid plane-wave grid
+!> \param plan_style CP2K FFTW plan style (1..4)
+! **************************************************************************************************
+   SUBROUTINE vdw_r2c_plan_ensure(plan, grid, plan_style)
+      TYPE(vdw_r2c_plan_type), INTENT(INOUT)             :: plan
+      TYPE(pw_grid_type), INTENT(IN)                     :: grid
+      INTEGER, INTENT(IN)                                :: plan_style
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'vdw_r2c_plan_ensure'
+
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :), POINTER                        :: c_pl, sbuf_tmp, th_tmp
+      INTEGER                                            :: base_r, handle, ip, my_pos, nr, &
+                                                            nray_tot, nthreads, num_pe, nx, &
+                                                            nx_loc, ny, nz, nz_h, off_r, rem_r, &
+                                                            x_off_loc
+      INTEGER(KIND=int_8)                                :: cnt_8, disp_8, max_int4
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: x_cnt, x_off
+      LOGICAL                                            :: need_rebuild
+      REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
+         POINTER                                         :: r_pl
+
+      CALL timeset(routineN, handle)
+
+      nx = grid%npts(1)
+      ny = grid%npts(2)
+      nz = grid%npts(3)
+      nz_h = nz/2 + 1
+      num_pe = grid%para%group%num_pe
+      my_pos = grid%para%group%mepos
+      nx_loc = grid%npts_local(1)
+      IF (nx_loc > 0) THEN
+         x_off_loc = grid%bounds_local(1, 1) - grid%bounds(1, 1)
+      ELSE
+         x_off_loc = 0
+      END IF
+
+      nthreads = 1
+!$OMP PARALLEL DEFAULT(NONE) SHARED(nthreads)
+!$OMP MASTER
+!$    nthreads = omp_get_num_threads()
+!$OMP END MASTER
+!$OMP END PARALLEL
+
+      ALLOCATE (x_cnt(0:num_pe - 1), x_off(0:num_pe - 1))
+      CALL grid%para%group%allgather(nx_loc, x_cnt)
+      CALL grid%para%group%allgather(x_off_loc, x_off)
+      CPASSERT(SUM(x_cnt) == nx)
+
+      need_rebuild = .NOT. plan%valid
+      IF (.NOT. need_rebuild) THEN
+         need_rebuild = (plan%nx /= nx) .OR. (plan%ny /= ny) .OR. (plan%nz /= nz) .OR. &
+                        (plan%num_pe /= num_pe) .OR. (plan%my_pos /= my_pos) .OR. &
+                        (plan%nthreads /= nthreads) .OR. (plan%plan_style /= plan_style) .OR. &
+                        (plan%group /= grid%para%group) .OR. &
+                        (plan%nx_loc /= nx_loc) .OR. (plan%x_off_loc /= x_off_loc)
+      END IF
+      IF (.NOT. need_rebuild) THEN
+         need_rebuild = ANY(plan%x_cnt /= x_cnt) .OR. ANY(plan%x_off /= x_off)
+      END IF
+
+      IF (.NOT. need_rebuild) THEN
+         DEALLOCATE (x_cnt, x_off)
+         CALL timestop(handle)
+         RETURN
+      END IF
+
+      CALL vdw_r2c_plan_release(plan)
+
+      plan%nx = nx
+      plan%ny = ny
+      plan%nz = nz
+      plan%nz_h = nz_h
+      plan%num_pe = num_pe
+      plan%my_pos = my_pos
+      plan%nthreads = nthreads
+      plan%plan_style = plan_style
+      plan%group = grid%para%group
+      plan%nx_loc = nx_loc
+      plan%x_off_loc = x_off_loc
+
+      ALLOCATE (plan%x_cnt(0:num_pe - 1), plan%x_off(0:num_pe - 1))
+      plan%x_cnt(:) = x_cnt(:)
+      plan%x_off(:) = x_off(:)
+      DEALLOCATE (x_cnt, x_off)
+
+      ALLOCATE (plan%nray_h(0:num_pe - 1), plan%ray_off(0:num_pe - 1), plan%pitch_h(0:num_pe - 1))
+      nray_tot = ny*nz_h
+      base_r = nray_tot/num_pe
+      rem_r = MOD(nray_tot, num_pe)
+      off_r = 0
+      DO ip = 0, num_pe - 1
+         nr = base_r + MERGE(1, 0, ip < rem_r)
+         plan%nray_h(ip) = nr
+         plan%ray_off(ip) = off_r
+         plan%pitch_h(ip) = ray_pitch(nr, ps_ray_align)
+         off_r = off_r + nr
+      END DO
+      plan%nray_loc = plan%nray_h(my_pos)
+      plan%pitch_loc = plan%pitch_h(my_pos)
+      ! 64-byte aligned channel stride for thetas_h(nx, nray_alloc, nqs)
+      plan%nray_alloc = ((MAX(1, plan%nray_loc) + 3)/4)*4
+
+      ALLOCATE (plan%scount(0:num_pe - 1), plan%sdispl(0:num_pe - 1), &
+                plan%rcount(0:num_pe - 1), plan%rdispl(0:num_pe - 1))
+      max_int4 = INT(HUGE(0), KIND=int_8)
+      disp_8 = 0_int_8
+      DO ip = 0, num_pe - 1
+         cnt_8 = INT(plan%pitch_h(ip), KIND=int_8)*INT(nx_loc, KIND=int_8)
+         CPASSERT(cnt_8 <= max_int4 .AND. disp_8 <= max_int4)
+         plan%scount(ip) = INT(cnt_8)
+         plan%sdispl(ip) = INT(disp_8)
+         disp_8 = disp_8 + cnt_8
+      END DO
+      CPASSERT(disp_8 <= max_int4)
+      plan%send_total = INT(disp_8)
+
+      DO ip = 0, num_pe - 1
+         cnt_8 = INT(plan%pitch_loc, KIND=int_8)*INT(plan%x_cnt(ip), KIND=int_8)
+         disp_8 = INT(plan%pitch_loc, KIND=int_8)*INT(plan%x_off(ip), KIND=int_8)
+         CPASSERT(cnt_8 <= max_int4 .AND. disp_8 <= max_int4)
+         plan%rcount(ip) = INT(cnt_8)
+         plan%rdispl(ip) = INT(disp_8)
+      END DO
+      cnt_8 = INT(plan%pitch_loc, KIND=int_8)*INT(nx, KIND=int_8)
+      CPASSERT(cnt_8 <= max_int4)
+      plan%recv_total = INT(cnt_8)
+
+      ! 2D single-threaded R2C/C2R plans for each local X-plane (nz contiguous, ny outer)
+      IF (nx_loc > 0) THEN
+         NULLIFY (r_pl, c_pl)
+         CALL fftw_alloc(r_pl, [nz, ny])
+         CALL fftw_alloc(c_pl, [nz_h, ny])
+         r_pl = 0.0_dp
+         c_pl = z_zero
+         CALL fftw3_create_plan_r2c_2d(plan%plan_r2c_2d, nz, ny, r_pl, c_pl, plan_style)
+         CALL fftw3_create_plan_c2r_2d(plan%plan_c2r_2d, nz, ny, c_pl, r_pl, plan_style)
+         CALL fftw_dealloc(r_pl)
+         CALL fftw_dealloc(c_pl)
+      END IF
+
+      ! 1D batched C2C X-plans with anti-aliasing ray pitch
+      IF (plan%nray_loc > 0) THEN
+         NULLIFY (sbuf_tmp, th_tmp)
+         CALL fftw_alloc(sbuf_tmp, [plan%pitch_loc, nx])
+         CALL fftw_alloc(th_tmp, [nx, plan%nray_alloc])
+         sbuf_tmp = z_zero
+         th_tmp = z_zero
+         CALL fft_create_plan_1dm(plan%plan_x_fw, 3, FWFFT, .TRUE., nx, plan%nray_loc, &
+                                  sbuf_tmp, th_tmp, plan_style, pitch=plan%pitch_loc)
+         CALL fft_create_plan_1dm(plan%plan_x_bw, 3, BWFFT, .TRUE., nx, plan%nray_loc, &
+                                  th_tmp, sbuf_tmp, plan_style, pitch=plan%pitch_loc)
+         CALL fftw_dealloc(sbuf_tmp)
+         CALL fftw_dealloc(th_tmp)
+      END IF
+
+      plan%valid = .TRUE.
+
+      CALL timestop(handle)
+
+   END SUBROUTINE vdw_r2c_plan_ensure
+
+! **************************************************************************************************
+!> \brief Forward 3D half-Z R2C FFT for one real-space channel -> g_2d(nx, nray_alloc).
+!>        Unnormalized (scale = 1.0); normalization by 1/N is applied in G space.
+!> \param plan cached R2C plan
+!> \param r_3d local real-space slab (nx_loc, ny, nz)
+!> \param pbuf thread-local aligned 2D scratch buffers
+!> \param rr_h packed send buffer
+!> \param sbuf_h received X-ray buffer
+!> \param g_2d half-spectrum output (nx, nray_alloc)
+! **************************************************************************************************
+   SUBROUTINE vdw_r2c_fw_1ch(plan, r_3d, pbuf, rr_h, sbuf_h, g_2d)
+      TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: r_3d
+      TYPE(r2c_plane_buf_type), DIMENSION(0:), &
+         INTENT(INOUT)                                   :: pbuf
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:), INTENT(INOUT)                     :: rr_h, sbuf_h
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :), INTENT(INOUT)                  :: g_2d
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_fw_1ch'
+
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:), POINTER                           :: c_flat
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :), POINTER                        :: c_pl
+      INTEGER                                            :: base, handle, ip, ix, iy, iz, nr, &
+                                                            num_pe, nx_loc, ny, nz, nz_h, ro, &
+                                                            stat, tid
+      REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
+         POINTER                                         :: r_pl
+
+      CALL timeset(routineN, handle)
+
+      nx_loc = plan%nx_loc
+      ny = plan%ny
+      nz = plan%nz
+      nz_h = plan%nz_h
+      num_pe = plan%num_pe
+
+      IF (nx_loc > 0) THEN
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          SHARED(plan, r_3d, pbuf, rr_h, nx_loc, ny, nz, nz_h, num_pe) &
+!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro)
+         tid = 0
+!$       tid = omp_get_thread_num()
+         r_pl => pbuf(tid)%r_pl
+         c_pl => pbuf(tid)%c_pl
+         c_flat(1:nz_h*ny) => c_pl
+!$OMP DO SCHEDULE(STATIC)
+         DO ix = 1, nx_loc
+            DO iy = 1, ny
+               DO iz = 1, nz
+                  r_pl(iz, iy) = r_3d(ix, iy, iz)
+               END DO
+            END DO
+            CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl, c_pl)
+            DO ip = 0, num_pe - 1
+               nr = plan%nray_h(ip)
+               IF (nr == 0) CYCLE
+               base = plan%sdispl(ip) + plan%pitch_h(ip)*(ix - 1)
+               ro = plan%ray_off(ip)
+               rr_h(base + 1:base + nr) = c_flat(ro + 1:ro + nr)
+               IF (plan%pitch_h(ip) > nr) THEN
+                  rr_h(base + nr + 1:base + plan%pitch_h(ip)) = z_zero
+               END IF
+            END DO
+         END DO
+!$OMP END DO
+!$OMP END PARALLEL
+      END IF
+
+      CALL plan%group%alltoall(rr_h, plan%scount, plan%sdispl, sbuf_h, plan%rcount, plan%rdispl)
+
+      IF (plan%nray_loc > 0) THEN
+         CALL fft_1dm(plan%plan_x_fw, sbuf_h, g_2d, 1.0_dp, stat)
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE vdw_r2c_fw_1ch
+
+! **************************************************************************************************
+!> \brief Backward 3D half-Z C2R FFT for one half-spectrum channel g_2d(nx, nray_alloc) -> r_3d.
+!> \param plan cached R2C plan
+!> \param g_2d half-spectrum input (nx, nray_alloc)
+!> \param sbuf_h X-ray send buffer
+!> \param rr_h received YZ buffer
+!> \param pbuf thread-local aligned 2D scratch buffers
+!> \param r_3d local real-space slab output (nx_loc, ny, nz)
+! **************************************************************************************************
+   SUBROUTINE vdw_r2c_bw_1ch(plan, g_2d, sbuf_h, rr_h, pbuf, r_3d)
+      TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :), INTENT(INOUT)                  :: g_2d
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:), INTENT(INOUT)                     :: sbuf_h, rr_h
+      TYPE(r2c_plane_buf_type), DIMENSION(0:), &
+         INTENT(INOUT)                                   :: pbuf
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: r_3d
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_bw_1ch'
+
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:), POINTER                           :: c_flat
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :), POINTER                        :: c_pl
+      INTEGER                                            :: base, handle, ip, ix, iy, iz, nr, &
+                                                            nray_loc, num_pe, nx, nx_loc, ny, nz, &
+                                                            nz_h, pitch_loc, ro, stat, tid
+      REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
+         POINTER                                         :: r_pl
+
+      CALL timeset(routineN, handle)
+
+      nx = plan%nx
+      nx_loc = plan%nx_loc
+      ny = plan%ny
+      nz = plan%nz
+      nz_h = plan%nz_h
+      num_pe = plan%num_pe
+      nray_loc = plan%nray_loc
+      pitch_loc = plan%pitch_loc
+
+      IF (nray_loc > 0) THEN
+         CALL fft_1dm(plan%plan_x_bw, g_2d, sbuf_h, 1.0_dp, stat)
+         IF (pitch_loc > nray_loc) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(nx, nray_loc, pitch_loc, sbuf_h) PRIVATE(ix, base)
+            DO ix = 1, nx
+               base = pitch_loc*(ix - 1)
+               sbuf_h(base + nray_loc + 1:base + pitch_loc) = z_zero
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+      END IF
+
+      CALL plan%group%alltoall(sbuf_h, plan%rcount, plan%rdispl, rr_h, plan%scount, plan%sdispl)
+
+      IF (nx_loc > 0) THEN
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          SHARED(plan, rr_h, pbuf, r_3d, nx_loc, ny, nz, nz_h, num_pe) &
+!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro)
+         tid = 0
+!$       tid = omp_get_thread_num()
+         r_pl => pbuf(tid)%r_pl
+         c_pl => pbuf(tid)%c_pl
+         c_flat(1:nz_h*ny) => c_pl
+!$OMP DO SCHEDULE(STATIC)
+         DO ix = 1, nx_loc
+            DO ip = 0, num_pe - 1
+               nr = plan%nray_h(ip)
+               IF (nr == 0) CYCLE
+               base = plan%sdispl(ip) + plan%pitch_h(ip)*(ix - 1)
+               ro = plan%ray_off(ip)
+               c_flat(ro + 1:ro + nr) = rr_h(base + 1:base + nr)
+            END DO
+            CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl)
+            DO iz = 1, nz
+               DO iy = 1, ny
+                  r_3d(ix, iy, iz) = r_pl(iz, iy)
+               END DO
+            END DO
+         END DO
+!$OMP END DO
+!$OMP END PARALLEL
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE vdw_r2c_bw_1ch
+
+! **************************************************************************************************
+!> \brief Half-spectrum non-local vdW energy and u_i(k) convolution on orthorhombic NS-FULLSPACE.
+!>        Pairs (+kx, -kx) with identical |G| via cp2k_vdw_matvec_b2 and folds 1/N normalization
+!>        into energy (1/N^2) and u_h (1/N) without scaling u_h by the Hermitian weight w.
+!> \param thetas_h half-spectrum theta(nx, nray_alloc, nqs) on input, u_h on output
+!> \param plan cached R2C plan
+!> \param grid plane-wave grid (supplies live dh_inv and vol on every call)
+!> \param dispersion_env dispersion environment
+!> \param vdW_xc_energy local energy contribution (caller sums across ranks)
+!> \param energy_only skip writing u_h back into thetas_h if true
+! **************************************************************************************************
+   SUBROUTINE vdW_energy_half(thetas_h, plan, grid, dispersion_env, vdW_xc_energy, energy_only)
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :, :), INTENT(INOUT)               :: thetas_h
+      TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
+      TYPE(pw_grid_type), INTENT(IN)                     :: grid
+      TYPE(qs_dispersion_type), POINTER                  :: dispersion_env
+      REAL(KIND=dp), INTENT(OUT)                         :: vdW_xc_energy
+      LOGICAL, INTENT(IN)                                :: energy_only
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdW_energy_half'
+
+      INTEGER                                            :: g_ray, handle, iq, iray, ix1, ix2, iy0, &
+                                                            iz_h0, j, ky, l, l_half, nqs, &
+                                                            nray_loc, nx, ny, nz, nz_h, ray_off_loc
+      INTEGER(KIND=int_8)                                :: ngpts
+      LOGICAL                                            :: even_nx, even_nz
+      REAL(KIND=dp)                                      :: b2(3), b_vec(3), e_acc, g, g2, g2_yz, &
+                                                            inv_N, inv_N2, w
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: t1_im, t1_re, t2_im, t2_re, u1_im, &
+                                                            u1_re, u2_im, u2_re
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: kernel_of_k
+
+      CALL timeset(routineN, handle)
+
+      nqs = dispersion_env%nqs
+      nx = plan%nx
+      ny = plan%ny
+      nz = plan%nz
+      nz_h = plan%nz_h
+      nray_loc = plan%nray_loc
+      ray_off_loc = plan%ray_off(plan%my_pos)
+      even_nx = (MOD(nx, 2) == 0)
+      even_nz = (MOD(nz, 2) == 0)
+      l_half = (nx - 1)/2
+
+      ! Recompute reciprocal lattice squared lengths on every call (cell-change safe)
+      DO j = 1, 3
+         b_vec(:) = twopi*grid%dh_inv(j, :)/REAL(grid%npts(j), KIND=dp)
+         b2(j) = DOT_PRODUCT(b_vec, b_vec)
+      END DO
+
+      ngpts = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
+      inv_N = 1.0_dp/REAL(ngpts, KIND=dp)
+      inv_N2 = inv_N*inv_N
+      e_acc = 0.0_dp
+
+      IF (nray_loc > 0) THEN
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          SHARED(thetas_h, dispersion_env, energy_only, nqs, nx, ny, nz, nz_h, nray_loc, &
+!$OMP                 ray_off_loc, even_nx, even_nz, l_half, b2, inv_N) &
+!$OMP          PRIVATE(kernel_of_k, t1_re, t1_im, t2_re, t2_im, u1_re, u1_im, u2_re, u2_im, &
+!$OMP                  iray, g_ray, iz_h0, iy0, ky, g2_yz, w, g2, g, l, ix1, ix2, iq) &
+!$OMP          REDUCTION(+: e_acc)
+
+         ALLOCATE (kernel_of_k(nqs, nqs))
+         ALLOCATE (t1_re(nqs), t1_im(nqs), t2_re(nqs), t2_im(nqs))
+         ALLOCATE (u1_re(nqs), u1_im(nqs), u2_re(nqs), u2_im(nqs))
+
+!$OMP DO SCHEDULE(STATIC)
+         DO iray = 1, nray_loc
+            g_ray = ray_off_loc + iray
+            iz_h0 = MOD(g_ray - 1, nz_h)
+            iy0 = (g_ray - 1)/nz_h
+            ky = iy0
+            IF (ky > (ny - 1)/2) ky = ky - ny
+            g2_yz = REAL(ky, dp)**2*b2(2) + REAL(iz_h0, dp)**2*b2(3)
+            IF (iz_h0 == 0 .OR. (even_nz .AND. iz_h0 == nz/2)) THEN
+               w = 1.0_dp
+            ELSE
+               w = 2.0_dp
+            END IF
+
+            ! l = 0 (ix = 1, kx = 0)
+            g = SQRT(g2_yz)
+            CALL interpolate_kernel(g, kernel_of_k, dispersion_env)
+            DO iq = 1, nqs
+               t1_re(iq) = REAL(thetas_h(1, iray, iq), KIND=dp)
+               t1_im(iq) = AIMAG(thetas_h(1, iray, iq))
+            END DO
+            CALL cp2k_vdw_matvec_b1(INT(nqs, KIND=C_INT), kernel_of_k, t1_re, t1_im, u1_re, u1_im)
+            DO iq = 1, nqs
+               e_acc = e_acc + w*(u1_re(iq)*t1_re(iq) + u1_im(iq)*t1_im(iq))
+            END DO
+            IF (.NOT. energy_only) THEN
+               DO iq = 1, nqs
+                  thetas_h(1, iray, iq) = CMPLX(inv_N*u1_re(iq), inv_N*u1_im(iq), KIND=C_DOUBLE_COMPLEX)
+               END DO
+            END IF
+
+            ! l = 1 .. (nx - 1)/2: pair kx = +l (ix1 = l + 1) and kx = -l (ix2 = nx + 1 - l)
+            DO l = 1, l_half
+               ix1 = l + 1
+               ix2 = nx + 1 - l
+               g2 = REAL(l, dp)**2*b2(1) + g2_yz
+               g = SQRT(g2)
+               CALL interpolate_kernel(g, kernel_of_k, dispersion_env)
+               DO iq = 1, nqs
+                  t1_re(iq) = REAL(thetas_h(ix1, iray, iq), KIND=dp)
+                  t1_im(iq) = AIMAG(thetas_h(ix1, iray, iq))
+                  t2_re(iq) = REAL(thetas_h(ix2, iray, iq), KIND=dp)
+                  t2_im(iq) = AIMAG(thetas_h(ix2, iray, iq))
+               END DO
+               CALL cp2k_vdw_matvec_b2(INT(nqs, KIND=C_INT), kernel_of_k, t1_re, t1_im, t2_re, t2_im, &
+                                       u1_re, u1_im, u2_re, u2_im)
+               DO iq = 1, nqs
+                  e_acc = e_acc + w*(u1_re(iq)*t1_re(iq) + u1_im(iq)*t1_im(iq))
+               END DO
+               DO iq = 1, nqs
+                  e_acc = e_acc + w*(u2_re(iq)*t2_re(iq) + u2_im(iq)*t2_im(iq))
+               END DO
+               IF (.NOT. energy_only) THEN
+                  DO iq = 1, nqs
+                     thetas_h(ix1, iray, iq) = CMPLX(inv_N*u1_re(iq), inv_N*u1_im(iq), KIND=C_DOUBLE_COMPLEX)
+                     thetas_h(ix2, iray, iq) = CMPLX(inv_N*u2_re(iq), inv_N*u2_im(iq), KIND=C_DOUBLE_COMPLEX)
+                  END DO
+               END IF
+            END DO
+
+            ! Even nx Nyquist mode: l = nx/2 (ix = nx/2 + 1)
+            IF (even_nx) THEN
+               ix1 = nx/2 + 1
+               g2 = REAL(nx/2, dp)**2*b2(1) + g2_yz
+               g = SQRT(g2)
+               CALL interpolate_kernel(g, kernel_of_k, dispersion_env)
+               DO iq = 1, nqs
+                  t1_re(iq) = REAL(thetas_h(ix1, iray, iq), KIND=dp)
+                  t1_im(iq) = AIMAG(thetas_h(ix1, iray, iq))
+               END DO
+               CALL cp2k_vdw_matvec_b1(INT(nqs, KIND=C_INT), kernel_of_k, t1_re, t1_im, u1_re, u1_im)
+               DO iq = 1, nqs
+                  e_acc = e_acc + w*(u1_re(iq)*t1_re(iq) + u1_im(iq)*t1_im(iq))
+               END DO
+               IF (.NOT. energy_only) THEN
+                  DO iq = 1, nqs
+                     thetas_h(ix1, iray, iq) = CMPLX(inv_N*u1_re(iq), inv_N*u1_im(iq), KIND=C_DOUBLE_COMPLEX)
+                  END DO
+               END IF
+            END IF
+         END DO
+!$OMP END DO
+
+         DEALLOCATE (t1_re, t1_im, t2_re, t2_im, u1_re, u1_im, u2_re, u2_im)
+         DEALLOCATE (kernel_of_k)
+!$OMP END PARALLEL
+      END IF
+
+      vdW_xc_energy = e_acc*(0.5_dp*grid%vol*inv_N2)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE vdW_energy_half
+
+! **************************************************************************************************
+!> \brief Half-spectrum R2C/C2R evaluation of -div(hpot * drho) into tmp_r.
+!>        Zeroes only the Nyquist axis component on even axes so C2R matches Re(BWFFT(-i*G*F)).
+!> \param plan cached R2C plan
+!> \param grid plane-wave grid
+!> \param hpot gradient prefactor on local real-space points
+!> \param drho total density gradient (np, 3)
+!> \param tmp_r real-space scratch / output buffer
+!> \param tmp_r1d 1D view of tmp_r%array
+!> \param pbuf thread-local aligned 2D scratch buffers
+!> \param rr_h packed MPI send/recv buffer
+!> \param sbuf_h X-ray buffer
+! **************************************************************************************************
+   SUBROUTINE vdw_r2c_div_hpot(plan, grid, hpot, drho, tmp_r, tmp_r1d, pbuf, rr_h, sbuf_h)
+      TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
+      TYPE(pw_grid_type), INTENT(IN)                     :: grid
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: hpot
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: drho
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: tmp_r
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+         INTENT(INOUT)                                   :: tmp_r1d
+      TYPE(r2c_plane_buf_type), DIMENSION(0:), &
+         INTENT(INOUT)                                   :: pbuf
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:), INTENT(INOUT)                     :: rr_h, sbuf_h
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_div_hpot'
+
+      COMPLEX(KIND=C_DOUBLE_COMPLEX)                     :: z
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :), POINTER                        :: div_h, tmp_h
+      INTEGER :: g_ray, handle, idir, iray, ix, iy0, iz_h0, j, kx, kx_eff, ky, ky_eff, kz_eff, np, &
+         nray_loc, nx, ny, nyq_x, nyq_y, nyq_z, nz, nz_h, ray_off_loc, s
+      INTEGER(KIND=int_8)                                :: ngpts
+      REAL(KIND=dp)                                      :: b_vec(3, 3), g_scaled, inv_N
+
+      CALL timeset(routineN, handle)
+
+      nx = plan%nx
+      ny = plan%ny
+      nz = plan%nz
+      nz_h = plan%nz_h
+      nray_loc = plan%nray_loc
+      ray_off_loc = plan%ray_off(plan%my_pos)
+      np = SIZE(tmp_r1d)
+
+      ngpts = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
+      inv_N = 1.0_dp/REAL(ngpts, KIND=dp)
+
+      DO j = 1, 3
+         b_vec(:, j) = twopi*grid%dh_inv(j, :)/REAL(grid%npts(j), KIND=dp)
+      END DO
+      nyq_x = MERGE(-nx/2, HUGE(1), MOD(nx, 2) == 0)
+      nyq_y = MERGE(-ny/2, HUGE(1), MOD(ny, 2) == 0)
+      nyq_z = MERGE(nz/2, HUGE(1), MOD(nz, 2) == 0)
+
+      NULLIFY (div_h, tmp_h)
+      CALL fftw_alloc(div_h, [nx, plan%nray_alloc])
+      CALL fftw_alloc(tmp_h, [nx, plan%nray_alloc])
+      div_h = z_zero
+
+      DO idir = 1, 3
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, hpot, drho, idir) PRIVATE(s)
+         DO s = 1, np
+            tmp_r1d(s) = hpot(s)*drho(s, idir)
+         END DO
+!$OMP END PARALLEL DO
+
+         CALL vdw_r2c_fw_1ch(plan, tmp_r%array, pbuf, rr_h, sbuf_h, tmp_h)
+
+         IF (nray_loc > 0) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             SHARED(nray_loc, ray_off_loc, nx, ny, nz_h, nyq_x, nyq_y, nyq_z, &
+!$OMP                    b_vec, idir, inv_N, tmp_h, div_h) &
+!$OMP             PRIVATE(iray, g_ray, iz_h0, iy0, ky, ky_eff, kz_eff, ix, kx, kx_eff, g_scaled, z)
+            DO iray = 1, nray_loc
+               g_ray = ray_off_loc + iray
+               iz_h0 = MOD(g_ray - 1, nz_h)
+               iy0 = (g_ray - 1)/nz_h
+               ky = iy0
+               IF (ky > (ny - 1)/2) ky = ky - ny
+               ky_eff = MERGE(0, ky, ky == nyq_y)
+               kz_eff = MERGE(0, iz_h0, iz_h0 == nyq_z)
+               DO ix = 1, nx
+                  kx = ix - 1
+                  IF (kx > (nx - 1)/2) kx = kx - nx
+                  kx_eff = MERGE(0, kx, kx == nyq_x)
+                  g_scaled = (REAL(kx_eff, dp)*b_vec(idir, 1) + &
+                              REAL(ky_eff, dp)*b_vec(idir, 2) + &
+                              REAL(kz_eff, dp)*b_vec(idir, 3))*inv_N
+                  z = tmp_h(ix, iray)
+                  ! -i * g_eff * inv_N * z
+                  div_h(ix, iray) = div_h(ix, iray) + &
+                                    CMPLX(AIMAG(z)*g_scaled, -REAL(z, KIND=dp)*g_scaled, KIND=C_DOUBLE_COMPLEX)
+               END DO
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+      END DO
+
+      CALL vdw_r2c_bw_1ch(plan, div_h, sbuf_h, rr_h, pbuf, tmp_r%array)
+
+      CALL fftw_dealloc(div_h)
+      CALL fftw_dealloc(tmp_h)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE vdw_r2c_div_hpot
 
 ! **************************************************************************************************
 !> \brief This routine finds the non-local correlation contribution to the potential

@@ -150,6 +150,7 @@ MODULE fft_tools
    PUBLIC :: FFT_RADIX_NEXT_ODD
    PUBLIC :: fft_c3d_buffer_get, fft_c3d_buffer_put
    PUBLIC :: fft_copy_r2c, fft_copy_c2r
+   PUBLIC :: fft_get_config, ray_pitch, ps_ray_align
 
    INTEGER, PARAMETER :: FWFFT = +1, BWFFT = -1
    INTEGER, PARAMETER :: FFT_RADIX_CLOSEST = 493, FFT_RADIX_NEXT = 494
@@ -238,6 +239,22 @@ CONTAINS
       CALL init_fft_scratch_pool() ! CALLs release_fft_scratch_pool()
 
    END SUBROUTINE init_fft
+
+! **************************************************************************************************
+!> \brief Read-only getter for global FFT configuration flags.
+!> \param ftype active FFT library id (3 = FFTW3)
+!> \param a2a_sgl whether single-precision MPI alltoall is enabled
+!> \param pstyle active FFTW plan style (1..4)
+! **************************************************************************************************
+   SUBROUTINE fft_get_config(ftype, a2a_sgl, pstyle)
+      INTEGER, INTENT(OUT), OPTIONAL                     :: ftype
+      LOGICAL, INTENT(OUT), OPTIONAL                     :: a2a_sgl
+      INTEGER, INTENT(OUT), OPTIONAL                     :: pstyle
+
+      IF (PRESENT(ftype)) ftype = fft_type
+      IF (PRESENT(a2a_sgl)) a2a_sgl = alltoall_sgl
+      IF (PRESENT(pstyle)) pstyle = fft_plan_style
+   END SUBROUTINE fft_get_config
 
 ! **************************************************************************************************
 !> \brief does whatever is needed to finalize the current fft setup
