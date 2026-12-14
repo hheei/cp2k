@@ -159,6 +159,7 @@ CONTAINS
 
       INTEGER                                            :: auxbas_grid, handle, igrid_level, &
                                                             interp_kind
+      LOGICAL                                            :: v_direct
       REAL(KIND=dp)                                      :: scale
       TYPE(gridlevel_info_type), POINTER                 :: gridlevel_info
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: mgrid_gspace
@@ -166,6 +167,8 @@ CONTAINS
       TYPE(pw_r3d_rs_type), ALLOCATABLE, DIMENSION(:)    :: mgrid_rspace
 
       CALL timeset(routineN, handle)
+      ! transfer v_rspace itself to the rs grid of auxbas_grid instead of a copy of it
+      v_direct = .FALSE.
 
       ! *** set up of the potential on the multigrids
       CALL pw_env_get(pw_env, pw_pools=pw_pools, gridlevel_info=gridlevel_info, &
@@ -186,6 +189,9 @@ CONTAINS
             ELSE
                IF (mgrid_gspace(auxbas_grid)%pw_grid%spherical) THEN
                   CALL pw_transfer(mgrid_gspace(auxbas_grid), mgrid_rspace(auxbas_grid))
+               ELSE IF (ASSOCIATED(v_rspace%pw_grid, rs_v(auxbas_grid)%desc%pw)) THEN
+                  ! fft forward + backward should be identical: v_rspace goes to the rs grid as is
+                  v_direct = .TRUE.
                ELSE ! fft forward + backward should be identical
                   CALL pw_copy(v_rspace, mgrid_rspace(auxbas_grid))
                END IF
@@ -217,8 +223,12 @@ CONTAINS
       END SELECT
 
       DO igrid_level = 1, gridlevel_info%ngrid_levels
-         CALL transfer_pw2rs(rs_v(igrid_level), &
-                             mgrid_rspace(igrid_level))
+         IF (v_direct .AND. igrid_level == auxbas_grid) THEN
+            CALL transfer_pw2rs(rs_v(igrid_level), v_rspace)
+         ELSE
+            CALL transfer_pw2rs(rs_v(igrid_level), &
+                                mgrid_rspace(igrid_level))
+         END IF
       END DO
       ! *** give back the pw multi-grids
       CALL pw_pools_give_back_pws(pw_pools, mgrid_rspace)

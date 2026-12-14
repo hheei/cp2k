@@ -40,7 +40,7 @@ MODULE realspace_grid_types
    USE pw_types,                        ONLY: pw_r3d_rs_type
    USE util,                            ONLY: get_limit
 
-!$ USE OMP_LIB, ONLY: omp_get_max_threads, omp_get_thread_num, omp_get_num_threads
+!$ USE OMP_LIB, ONLY: omp_get_thread_num, omp_get_num_threads
 
 #include "../base/base_uses.f90"
 
@@ -1091,7 +1091,7 @@ CONTAINS
       INTEGER, DIMENSION(3)                              :: lb_recv_down, lb_recv_up, lb_send_down, &
                                                             lb_send_up, ub_recv_down, ub_recv_up, &
                                                             ub_send_down, ub_send_up
-      LOGICAL                                            :: self_direct
+      LOGICAL                                            :: self_direct, z_direct
       LOGICAL, DIMENSION(3)                              :: halo_swapped
       REAL(KIND=dp)                                      :: pw_sum, rs_sum
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: recv_buf_3d_down, recv_buf_3d_up, &
@@ -1123,6 +1123,9 @@ CONTAINS
 
             ushifts = 0
             dshifts = 0
+
+            ! z slabs spanning the whole local x-y plane are contiguous in rs%r
+            z_direct = idir == 3 .AND. .NOT. ANY(halo_swapped)
 
             ! check that we don't try to send data to ourself
             DO n_shifts = 1, MIN(rs%desc%neighbours(idir), rs%desc%group_dim(idir) - 1)
@@ -1177,27 +1180,33 @@ CONTAINS
                                           lb_recv_down(2):ub_recv_down(2), lb_recv_down(3):ub_recv_down(3)))
                CALL rs%desc%group%irecv(recv_buf_3d_down, source_down, req(1))
 
-               ! now allocate, pack and send the send buffer
-               nn = PRODUCT(ub_send_down - lb_send_down + 1)
-               ALLOCATE (send_buf_3d_down(lb_send_down(1):ub_send_down(1), &
-                                          lb_send_down(2):ub_send_down(2), lb_send_down(3):ub_send_down(3)))
+               IF (z_direct) THEN
+                  ! the z halo is sent in place, it is not written before the send completes
+                  CALL rs%desc%group%isend(rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                                lb_send_down(3):ub_send_down(3)), dest_down, req(3))
+               ELSE
+                  ! now allocate, pack and send the send buffer
+                  nn = PRODUCT(ub_send_down - lb_send_down + 1)
+                  ALLOCATE (send_buf_3d_down(lb_send_down(1):ub_send_down(1), &
+                                             lb_send_down(2):ub_send_down(2), lb_send_down(3):ub_send_down(3)))
 
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
 !$OMP          SHARED(send_buf_3d_down,rs,lb_send_down,ub_send_down)
-!$             num_threads = MIN(omp_get_max_threads(), ub_send_down(3) - lb_send_down(3) + 1)
-!$             my_id = omp_get_thread_num()
-               IF (my_id < num_threads) THEN
-                  lb = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*my_id)/num_threads
-                  ub = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*(my_id + 1))/num_threads - 1
+!$                num_threads = MIN(omp_get_num_threads(), ub_send_down(3) - lb_send_down(3) + 1)
+!$                my_id = omp_get_thread_num()
+                  IF (my_id < num_threads) THEN
+                     lb = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*my_id)/num_threads
+                     ub = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*(my_id + 1))/num_threads - 1
 
-                  send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
-                                   lb:ub) = rs%r(lb_send_down(1):ub_send_down(1), &
-                                                 lb_send_down(2):ub_send_down(2), lb:ub)
-               END IF
+                     send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                      lb:ub) = rs%r(lb_send_down(1):ub_send_down(1), &
+                                                    lb_send_down(2):ub_send_down(2), lb:ub)
+                  END IF
 !$OMP END PARALLEL
 
-               CALL rs%desc%group%isend(send_buf_3d_down, dest_down, req(3))
+                  CALL rs%desc%group%isend(send_buf_3d_down, dest_down, req(3))
+               END IF
 
                ! Now for the other direction
                CALL cart_shift(rs, idir, n_shifts, source_up, dest_up)
@@ -1237,27 +1246,32 @@ CONTAINS
                                         lb_recv_up(2):ub_recv_up(2), lb_recv_up(3):ub_recv_up(3)))
                CALL rs%desc%group%irecv(recv_buf_3d_up, source_up, req(2))
 
-               ! now allocate,pack and send the send buffer
-               nn = PRODUCT(ub_send_up - lb_send_up + 1)
-               ALLOCATE (send_buf_3d_up(lb_send_up(1):ub_send_up(1), &
-                                        lb_send_up(2):ub_send_up(2), lb_send_up(3):ub_send_up(3)))
+               IF (z_direct) THEN
+                  CALL rs%desc%group%isend(rs%r(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
+                                                lb_send_up(3):ub_send_up(3)), dest_up, req(4))
+               ELSE
+                  ! now allocate,pack and send the send buffer
+                  nn = PRODUCT(ub_send_up - lb_send_up + 1)
+                  ALLOCATE (send_buf_3d_up(lb_send_up(1):ub_send_up(1), &
+                                           lb_send_up(2):ub_send_up(2), lb_send_up(3):ub_send_up(3)))
 
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
 !$OMP          SHARED(send_buf_3d_up,rs,lb_send_up,ub_send_up)
-!$             num_threads = MIN(omp_get_max_threads(), ub_send_up(3) - lb_send_up(3) + 1)
-!$             my_id = omp_get_thread_num()
-               IF (my_id < num_threads) THEN
-                  lb = lb_send_up(3) + ((ub_send_up(3) - lb_send_up(3) + 1)*my_id)/num_threads
-                  ub = lb_send_up(3) + ((ub_send_up(3) - lb_send_up(3) + 1)*(my_id + 1))/num_threads - 1
+!$                num_threads = MIN(omp_get_num_threads(), ub_send_up(3) - lb_send_up(3) + 1)
+!$                my_id = omp_get_thread_num()
+                  IF (my_id < num_threads) THEN
+                     lb = lb_send_up(3) + ((ub_send_up(3) - lb_send_up(3) + 1)*my_id)/num_threads
+                     ub = lb_send_up(3) + ((ub_send_up(3) - lb_send_up(3) + 1)*(my_id + 1))/num_threads - 1
 
-                  send_buf_3d_up(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
-                                 lb:ub) = rs%r(lb_send_up(1):ub_send_up(1), &
-                                               lb_send_up(2):ub_send_up(2), lb:ub)
-               END IF
+                     send_buf_3d_up(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
+                                    lb:ub) = rs%r(lb_send_up(1):ub_send_up(1), &
+                                                  lb_send_up(2):ub_send_up(2), lb:ub)
+                  END IF
 !$OMP END PARALLEL
 
-               CALL rs%desc%group%isend(send_buf_3d_up, dest_up, req(4))
+                  CALL rs%desc%group%isend(send_buf_3d_up, dest_up, req(4))
+               END IF
 
                ! wait for a recv to complete, then we can unpack
 
@@ -1273,7 +1287,7 @@ CONTAINS
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
 !$OMP          SHARED(recv_buf_3d_down,rs,lb_recv_down,ub_recv_down)
-!$                      num_threads = MIN(omp_get_max_threads(), ub_recv_down(3) - lb_recv_down(3) + 1)
+!$                      num_threads = MIN(omp_get_num_threads(), ub_recv_down(3) - lb_recv_down(3) + 1)
 !$                      my_id = omp_get_thread_num()
                         IF (my_id < num_threads) THEN
                            lb = lb_recv_down(3) + ((ub_recv_down(3) - lb_recv_down(3) + 1)*my_id)/num_threads
@@ -1296,7 +1310,7 @@ CONTAINS
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
 !$OMP          SHARED(recv_buf_3d_up,rs,lb_recv_up,ub_recv_up)
-!$                      num_threads = MIN(omp_get_max_threads(), ub_recv_up(3) - lb_recv_up(3) + 1)
+!$                      num_threads = MIN(omp_get_num_threads(), ub_recv_up(3) - lb_recv_up(3) + 1)
 !$                      my_id = omp_get_thread_num()
                         IF (my_id < num_threads) THEN
                            lb = lb_recv_up(3) + ((ub_recv_up(3) - lb_recv_up(3) + 1)*my_id)/num_threads
@@ -1319,8 +1333,10 @@ CONTAINS
 
                CALL mp_waitall(req(3:4))
 
-               DEALLOCATE (send_buf_3d_down)
-               DEALLOCATE (send_buf_3d_up)
+               IF (.NOT. z_direct) THEN
+                  DEALLOCATE (send_buf_3d_down)
+                  DEALLOCATE (send_buf_3d_up)
+               END IF
             END DO
 
             DEALLOCATE (dshifts)
@@ -1496,7 +1512,7 @@ CONTAINS
       INTEGER, DIMENSION(3)                              :: lb_recv_down, lb_recv_up, lb_send_down, &
                                                             lb_send_up, ub_recv_down, ub_recv_up, &
                                                             ub_send_down, ub_send_up
-      LOGICAL                                            :: self_direct
+      LOGICAL                                            :: self_direct, z_direct
       LOGICAL, DIMENSION(3)                              :: halo_swapped
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: recv_buf_3d_down, recv_buf_3d_up, &
                                                             send_buf_3d_down, send_buf_3d_up
@@ -1507,7 +1523,8 @@ CONTAINS
       num_threads = 1
       my_id = 0
 
-      CALL rs_grid_zero(rs)
+      ! No rs_grid_zero: the pw blocks cover the real part of rs%r and the halo
+      ! exchange below overwrites all of the borders.
 
       ! This is the real redistribution
       CALL rs_pw_plan_ensure(rs%desc, pw%pw_grid)
@@ -1638,6 +1655,10 @@ CONTAINS
             ushifts = 0
             dshifts = 0
 
+            ! z slabs spanning the whole local x-y plane are contiguous in rs%r: the
+            ! interior is sent and the halos are received in place (disjoint z ranges)
+            z_direct = idir == 3 .AND. halo_swapped(1) .AND. halo_swapped(2)
+
             DO n_shifts = 1, rs%desc%neighbours(idir)
 
                ! need to take into account the possible varying widths of neighbouring cells
@@ -1686,35 +1707,42 @@ CONTAINS
                   END IF
                END DO
 
-               ! allocate the recv buffer
-               nn = PRODUCT(ub_recv_down - lb_recv_down + 1)
-               ALLOCATE (recv_buf_3d_down(lb_recv_down(1):ub_recv_down(1), &
-                                          lb_recv_down(2):ub_recv_down(2), lb_recv_down(3):ub_recv_down(3)))
+               IF (z_direct) THEN
+                  CALL rs%desc%group%irecv(rs%r(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
+                                                lb_recv_down(3):ub_recv_down(3)), source_down, req(1))
+                  CALL rs%desc%group%isend(rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                                lb_send_down(3):ub_send_down(3)), dest_down, req(3))
+               ELSE
+                  ! allocate the recv buffer
+                  nn = PRODUCT(ub_recv_down - lb_recv_down + 1)
+                  ALLOCATE (recv_buf_3d_down(lb_recv_down(1):ub_recv_down(1), &
+                                             lb_recv_down(2):ub_recv_down(2), lb_recv_down(3):ub_recv_down(3)))
 
-               ! recv buffer is now ready, so post the receive
-               CALL rs%desc%group%irecv(recv_buf_3d_down, source_down, req(1))
+                  ! recv buffer is now ready, so post the receive
+                  CALL rs%desc%group%irecv(recv_buf_3d_down, source_down, req(1))
 
-               ! now allocate,pack and send the send buffer
-               nn = PRODUCT(ub_send_down - lb_send_down + 1)
-               ALLOCATE (send_buf_3d_down(lb_send_down(1):ub_send_down(1), &
-                                          lb_send_down(2):ub_send_down(2), lb_send_down(3):ub_send_down(3)))
+                  ! now allocate,pack and send the send buffer
+                  nn = PRODUCT(ub_send_down - lb_send_down + 1)
+                  ALLOCATE (send_buf_3d_down(lb_send_down(1):ub_send_down(1), &
+                                             lb_send_down(2):ub_send_down(2), lb_send_down(3):ub_send_down(3)))
 
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
 !$OMP          SHARED(send_buf_3d_down,rs,lb_send_down,ub_send_down)
-!$             num_threads = MIN(omp_get_max_threads(), ub_send_down(3) - lb_send_down(3) + 1)
-!$             my_id = omp_get_thread_num()
-               IF (my_id < num_threads) THEN
-                  lb = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*my_id)/num_threads
-                  ub = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*(my_id + 1))/num_threads - 1
+!$                num_threads = MIN(omp_get_num_threads(), ub_send_down(3) - lb_send_down(3) + 1)
+!$                my_id = omp_get_thread_num()
+                  IF (my_id < num_threads) THEN
+                     lb = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*my_id)/num_threads
+                     ub = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*(my_id + 1))/num_threads - 1
 
-                  send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
-                                   lb:ub) = rs%r(lb_send_down(1):ub_send_down(1), &
-                                                 lb_send_down(2):ub_send_down(2), lb:ub)
-               END IF
+                     send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                      lb:ub) = rs%r(lb_send_down(1):ub_send_down(1), &
+                                                    lb_send_down(2):ub_send_down(2), lb:ub)
+                  END IF
 !$OMP END PARALLEL
 
-               CALL rs%desc%group%isend(send_buf_3d_down, dest_down, req(3))
+                  CALL rs%desc%group%isend(send_buf_3d_down, dest_down, req(3))
+               END IF
 
                ! Now for the other direction
 
@@ -1749,6 +1777,15 @@ CONTAINS
                   END IF
                END DO
 
+               IF (z_direct) THEN
+                  CALL rs%desc%group%irecv(rs%r(lb_recv_up(1):ub_recv_up(1), lb_recv_up(2):ub_recv_up(2), &
+                                                lb_recv_up(3):ub_recv_up(3)), source_up, req(2))
+                  CALL rs%desc%group%isend(rs%r(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
+                                                lb_send_up(3):ub_send_up(3)), dest_up, req(4))
+                  CALL mp_waitall(req)
+                  CYCLE
+               END IF
+
                ! allocate the recv buffer
                nn = PRODUCT(ub_recv_up - lb_recv_up + 1)
                ALLOCATE (recv_buf_3d_up(lb_recv_up(1):ub_recv_up(1), &
@@ -1766,7 +1803,7 @@ CONTAINS
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
 !$OMP          SHARED(send_buf_3d_up,rs,lb_send_up,ub_send_up)
-!$             num_threads = MIN(omp_get_max_threads(), ub_send_up(3) - lb_send_up(3) + 1)
+!$             num_threads = MIN(omp_get_num_threads(), ub_send_up(3) - lb_send_up(3) + 1)
 !$             my_id = omp_get_thread_num()
                IF (my_id < num_threads) THEN
                   lb = lb_send_up(3) + ((ub_send_up(3) - lb_send_up(3) + 1)*my_id)/num_threads
@@ -1795,7 +1832,7 @@ CONTAINS
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
 !$OMP          SHARED(recv_buf_3d_down,rs,lb_recv_down,ub_recv_down)
-!$                      num_threads = MIN(omp_get_max_threads(), ub_recv_down(3) - lb_recv_down(3) + 1)
+!$                      num_threads = MIN(omp_get_num_threads(), ub_recv_down(3) - lb_recv_down(3) + 1)
 !$                      my_id = omp_get_thread_num()
                         IF (my_id < num_threads) THEN
                            lb = lb_recv_down(3) + ((ub_recv_down(3) - lb_recv_down(3) + 1)*my_id)/num_threads
@@ -1817,7 +1854,7 @@ CONTAINS
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
 !$OMP          SHARED(recv_buf_3d_up,rs,lb_recv_up,ub_recv_up)
-!$                      num_threads = MIN(omp_get_max_threads(), ub_recv_up(3) - lb_recv_up(3) + 1)
+!$                      num_threads = MIN(omp_get_num_threads(), ub_recv_up(3) - lb_recv_up(3) + 1)
 !$                      my_id = omp_get_thread_num()
                         IF (my_id < num_threads) THEN
                            lb = lb_recv_up(3) + ((ub_recv_up(3) - lb_recv_up(3) + 1)*my_id)/num_threads
