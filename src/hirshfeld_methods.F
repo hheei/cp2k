@@ -37,7 +37,8 @@ MODULE hirshfeld_methods
                                               shape_function_density,&
                                               shape_function_gaussian
    USE kinds,                           ONLY: default_string_length,&
-                                              dp
+                                              dp,&
+                                              int_8
    USE mathconstants,                   ONLY: pi
    USE message_passing,                 ONLY: mp_para_env_type
    USE particle_types,                  ONLY: particle_type
@@ -329,6 +330,8 @@ CONTAINS
       CPASSERT(n2 == SIZE(fun2, 2))
       CPASSERT(n3 == SIZE(fun2, 3))
 
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(fout, fun1, fun2, n1, n2, n3) &
+!$OMP             PRIVATE(i1, i2, i3) COLLAPSE(2) SCHEDULE(STATIC)
       DO i3 = 1, n3
          DO i2 = 1, n2
             DO i1 = 1, n1
@@ -340,6 +343,7 @@ CONTAINS
             END DO
          END DO
       END DO
+!$OMP END PARALLEL DO
 
    END SUBROUTINE hfun_scale
 
@@ -422,6 +426,100 @@ CONTAINS
    END SUBROUTINE comp_hirshfeld_i_charges
 
 ! **************************************************************************************************
+!> \brief Compute local interior bounds of a realspace grid matching grid_cpu_collint.h with
+!>        use_subpatch=.TRUE., subpatch_pattern=0 (border_mask = 63).
+!> \param rs_grid realspace grid
+!> \param npts_global global grid dimensions
+!> \param shift_local shift of local grid wrt global grid
+!> \param b_lo lower owned interior index (0-based)
+!> \param b_hi upper owned interior index (0-based)
+!> \param perd per-axis replication flags (1 = full axis local, 0 = distributed)
+!> \param has_interior true if this rank owns at least one interior grid point
+! **************************************************************************************************
+   PURE SUBROUTINE hirshfeld_rsgrid_bounds(rs_grid, npts_global, shift_local, b_lo, b_hi, perd, &
+                                           has_interior)
+      TYPE(realspace_grid_type), INTENT(IN)              :: rs_grid
+      INTEGER, DIMENSION(3), INTENT(OUT)                 :: npts_global, shift_local, b_lo, b_hi, &
+                                                            perd
+      LOGICAL, INTENT(OUT)                               :: has_interior
+
+      INTEGER                                            :: bw, idir, npts_local
+
+      has_interior = .TRUE.
+      DO idir = 1, 3
+         npts_global(idir) = rs_grid%desc%ub(idir) - rs_grid%desc%lb(idir) + 1
+         npts_local = rs_grid%ub_local(idir) - rs_grid%lb_local(idir) + 1
+         shift_local(idir) = rs_grid%lb_local(idir) - rs_grid%desc%lb(idir)
+         perd(idir) = rs_grid%desc%perd(idir)
+         IF (perd(idir) == 1) THEN
+            bw = 0
+         ELSE
+            bw = rs_grid%desc%border
+         END IF
+         b_lo(idir) = bw
+         b_hi(idir) = npts_local - 1 - bw
+         IF (b_lo(idir) > b_hi(idir)) has_interior = .FALSE.
+      END DO
+
+   END SUBROUTINE hirshfeld_rsgrid_bounds
+
+! **************************************************************************************************
+!> \brief Exact conservative bounding-box intersection test between a Gaussian sphere (ra, radius)
+!>        and this rank's owned interior domain under periodic grid wrapping (orthorhombic & oblique).
+!>        Returns .FALSE. only when general_precompute_mapping maps zero points on at least one axis.
+!> \param ra PBC-wrapped atom position
+!> \param radius Gaussian cutoff radius
+!> \param dh_inv inverse grid spacing matrix (rows = reciprocal grid basis)
+!> \param npts_global global grid dimensions
+!> \param shift_local local grid shift wrt global grid
+!> \param b_lo lower owned interior index (0-based)
+!> \param b_hi upper owned interior index (0-based)
+!> \param perd per-axis replication flags
+!> \return .TRUE. if the bounding box may intersect this rank's owned interior
+! **************************************************************************************************
+   PURE FUNCTION hirshfeld_intersects_rsgrid(ra, radius, dh_inv, npts_global, shift_local, &
+                                             b_lo, b_hi, perd) RESULT(intersects)
+      REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: ra
+      REAL(KIND=dp), INTENT(IN)                          :: radius
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(IN)         :: dh_inv
+      INTEGER, DIMENSION(3), INTENT(IN)                  :: npts_global, shift_local, b_lo, b_hi, &
+                                                            perd
+      LOGICAL                                            :: intersects
+
+      INTEGER                                            :: idir, idx_max, idx_min, m0, m1, n
+      INTEGER(KIND=int_8)                                :: span
+      REAL(KIND=dp)                                      :: gp_c, hw, r_pos
+
+      intersects = .TRUE.
+      r_pos = MAX(0.0_dp, radius)
+      DO idir = 1, 3
+         IF (perd(idir) == 1) CYCLE
+         n = npts_global(idir)
+         hw = r_pos*(ABS(dh_inv(idir, 1)) + ABS(dh_inv(idir, 2)) + ABS(dh_inv(idir, 3)))
+         IF (2.0_dp*hw + 3.0_dp >= REAL(n, KIND=dp)) CYCLE
+         gp_c = dh_inv(idir, 1)*ra(1) + dh_inv(idir, 2)*ra(2) + dh_inv(idir, 3)*ra(3)
+         idx_min = FLOOR(gp_c - hw) - 1
+         idx_max = CEILING(gp_c + hw) + 1
+         span = INT(idx_max, KIND=int_8) - INT(idx_min, KIND=int_8) + 1_int_8
+         IF (span >= INT(n, KIND=int_8)) CYCLE
+         m0 = MODULO(idx_min - shift_local(idir), n)
+         m1 = MODULO(idx_max - shift_local(idir), n)
+         IF (m0 <= m1) THEN
+            IF (m1 < b_lo(idir) .OR. m0 > b_hi(idir)) THEN
+               intersects = .FALSE.
+               RETURN
+            END IF
+         ELSE
+            IF (b_hi(idir) < m0 .AND. b_lo(idir) > m1) THEN
+               intersects = .FALSE.
+               RETURN
+            END IF
+         END IF
+      END DO
+
+   END FUNCTION hirshfeld_intersects_rsgrid
+
+! **************************************************************************************************
 !> \brief ...
 !> \param qs_env ...
 !> \param hirshfeld_env ...
@@ -433,12 +531,16 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'calculate_hirshfeld_normalization'
 
-      INTEGER                                            :: atom_a, handle, iatom, iex, ikind, &
-                                                            ithread, j, natom, npme, nthread, &
-                                                            numexp, subpatch_pattern
+      INTEGER                                            :: atom_a, handle, iatom, iex, ikind, j, &
+                                                            natom, npme, numexp, subpatch_pattern
+      INTEGER, DIMENSION(3)                              :: b_hi, b_lo, npts_global, perd, &
+                                                            shift_local
       INTEGER, DIMENSION(:), POINTER                     :: atom_list, cores
+      LOGICAL                                            :: has_interior
       REAL(KIND=dp)                                      :: alpha, coef, eps_rho_rspace, radius
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: ra_list
       REAL(KIND=dp), DIMENSION(3)                        :: ra
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: dh_inv
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: pab
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(cell_type), POINTER                           :: cell
@@ -460,57 +562,64 @@ CONTAINS
       CALL rs_grid_zero(rs_rho)
 
       eps_rho_rspace = dft_control%qs_control%eps_rho_rspace
-      ALLOCATE (pab(1, 1))
-      nthread = 1
-      ithread = 0
+      CALL hirshfeld_rsgrid_bounds(rs_rho, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
+      dh_inv(:, :) = rs_rho%desc%dh_inv(:, :)
 
-      DO ikind = 1, SIZE(atomic_kind_set)
-         numexp = hirshfeld_env%kind_shape_fn(ikind)%numexp
-         IF (numexp <= 0) CYCLE
-         CALL get_atomic_kind(atomic_kind_set(ikind), natom=natom, atom_list=atom_list)
-         ALLOCATE (cores(natom))
+      IF (has_interior) THEN
+         ALLOCATE (pab(1, 1))
+         subpatch_pattern = 0
 
-         DO iex = 1, numexp
-            alpha = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
-            coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)
+         DO ikind = 1, SIZE(atomic_kind_set)
+            numexp = hirshfeld_env%kind_shape_fn(ikind)%numexp
+            IF (numexp <= 0) CYCLE
+            CALL get_atomic_kind(atomic_kind_set(ikind), natom=natom, atom_list=atom_list)
+            ALLOCATE (cores(natom), ra_list(3, natom))
+
             npme = 0
-            cores = 0
             DO iatom = 1, natom
                atom_a = atom_list(iatom)
-               ra(:) = pbc(particle_set(atom_a)%r, cell)
                IF (rs_rho%desc%parallel .AND. .NOT. rs_rho%desc%distributed) THEN
                   ! replicated realspace grid, split the atoms up between procs
                   IF (MODULO(iatom, rs_rho%desc%group_size) == rs_rho%desc%my_pos) THEN
                      npme = npme + 1
                      cores(npme) = iatom
+                     ra_list(:, npme) = pbc(particle_set(atom_a)%r, cell)
                   END IF
                ELSE
                   npme = npme + 1
                   cores(npme) = iatom
+                  ra_list(:, npme) = pbc(particle_set(atom_a)%r, cell)
                END IF
             END DO
-            DO j = 1, npme
-               iatom = cores(j)
-               atom_a = atom_list(iatom)
-               pab(1, 1) = hirshfeld_env%charges(atom_a)*coef
-               ra(:) = pbc(particle_set(atom_a)%r, cell)
-               subpatch_pattern = 0
-               radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
-                                                 ra=ra, rb=ra, rp=ra, zetp=alpha, eps=eps_rho_rspace, &
-                                                 pab=pab, o1=0, o2=0, &  ! without map_consistent
-                                                 prefactor=1.0_dp, cutoff=0.0_dp)
 
-               ! la_max==0 so set lmax_global to 0
-               CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
-                                          [0.0_dp, 0.0_dp, 0.0_dp], 1.0_dp, pab, 0, 0, rs_rho, &
-                                          radius=radius, ga_gb_function=GRID_FUNC_AB, &
-                                          use_subpatch=.TRUE., subpatch_pattern=subpatch_pattern)
+            DO iex = 1, numexp
+               alpha = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
+               coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)
+               DO j = 1, npme
+                  iatom = cores(j)
+                  atom_a = atom_list(iatom)
+                  pab(1, 1) = hirshfeld_env%charges(atom_a)*coef
+                  ra(:) = ra_list(:, j)
+                  radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
+                                                    ra=ra, rb=ra, rp=ra, zetp=alpha, eps=eps_rho_rspace, &
+                                                    pab=pab, o1=0, o2=0, &  ! without map_consistent
+                                                    prefactor=1.0_dp, cutoff=0.0_dp)
+
+                  IF (.NOT. hirshfeld_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
+                                                        shift_local, b_lo, b_hi, perd)) CYCLE
+
+                  ! la_max==0 so set lmax_global to 0
+                  CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
+                                             [0.0_dp, 0.0_dp, 0.0_dp], 1.0_dp, pab, 0, 0, rs_rho, &
+                                             radius=radius, ga_gb_function=GRID_FUNC_AB, &
+                                             use_subpatch=.TRUE., subpatch_pattern=subpatch_pattern)
+               END DO
             END DO
-         END DO
 
-         DEALLOCATE (cores)
-      END DO
-      DEALLOCATE (pab)
+            DEALLOCATE (cores, ra_list)
+         END DO
+         DEALLOCATE (pab)
+      END IF
 
       NULLIFY (fnorm)
       CALL get_hirshfeld_info(hirshfeld_env, fnorm=fnorm)
@@ -547,14 +656,18 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'hirshfeld_integration'
 
-      INTEGER                                            :: atom_a, handle, iatom, iex, ikind, &
-                                                            ithread, j, natom, npme, nthread, &
-                                                            numexp
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: cores
+      INTEGER                                            :: atom_a, handle, iatom, iex, ikind, it, &
+                                                            natom, ntask, numexp
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: task_atom, task_kind
+      INTEGER, DIMENSION(3)                              :: b_hi, b_lo, npts_global, perd, &
+                                                            shift_local
       INTEGER, DIMENSION(:), POINTER                     :: atom_list
-      LOGICAL                                            :: do_force
-      REAL(KIND=dp)                                      :: alpha, coef, dvol, eps_rho_rspace, radius
-      REAL(KIND=dp), DIMENSION(3)                        :: force_a, force_b, ra
+      LOGICAL                                            :: do_force, has_interior
+      REAL(KIND=dp)                                      :: alpha, coef, dvol, eps_rho_rspace, &
+                                                            fval_acc, radius
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: fderiv_acc, task_ra
+      REAL(KIND=dp), DIMENSION(3)                        :: fderiv_loc, force_a, force_b, ra
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: dh_inv
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: hab, pab
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(cell_type), POINTER                           :: cell
@@ -580,70 +693,106 @@ CONTAINS
       CALL get_qs_env(qs_env=qs_env, atomic_kind_set=atomic_kind_set, cell=cell, &
                       dft_control=dft_control, particle_set=particle_set)
       eps_rho_rspace = dft_control%qs_control%eps_rho_rspace
+      CALL hirshfeld_rsgrid_bounds(rs_v, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
+      dh_inv(:, :) = rs_v%desc%dh_inv(:, :)
 
-      nthread = 1
-      ithread = 0
-      ALLOCATE (hab(1, 1), pab(1, 1))
-
-      DO ikind = 1, SIZE(atomic_kind_set)
-         numexp = hirshfeld_env%kind_shape_fn(ikind)%numexp
-         IF (numexp <= 0) CYCLE
-         CALL get_atomic_kind(atomic_kind_set(ikind), natom=natom, atom_list=atom_list)
-         ALLOCATE (cores(natom))
-
-         DO iex = 1, numexp
-            alpha = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
-            coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)
-            npme = 0
-            cores = 0
-            DO iatom = 1, natom
-               atom_a = atom_list(iatom)
-               ra(:) = pbc(particle_set(atom_a)%r, cell)
-               IF (rs_v%desc%parallel .AND. .NOT. rs_v%desc%distributed) THEN
-                  ! replicated realspace grid, split the atoms up between procs
-                  IF (MODULO(iatom, rs_v%desc%group_size) == rs_v%desc%my_pos) THEN
-                     npme = npme + 1
-                     cores(npme) = iatom
-                  END IF
-               ELSE
-                  npme = npme + 1
-                  cores(npme) = iatom
-               END IF
-            END DO
-
-            DO j = 1, npme
-               iatom = cores(j)
-               atom_a = atom_list(iatom)
-               ra(:) = pbc(particle_set(atom_a)%r, cell)
-               pab(1, 1) = coef
-               hab(1, 1) = 0.0_dp
-               force_a(:) = 0.0_dp
-               force_b(:) = 0.0_dp
-
-               radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
-                                                 ra=ra, rb=ra, rp=ra, &
-                                                 zetp=alpha, eps=eps_rho_rspace, &
-                                                 pab=pab, o1=0, o2=0, &  ! without map_consistent
-                                                 prefactor=1.0_dp, cutoff=1.0_dp)
-
-               CALL integrate_pgf_product(0, alpha, 0, &
-                                          0, 0.0_dp, 0, ra, [0.0_dp, 0.0_dp, 0.0_dp], &
-                                          rs_v, hab, pab=pab, o1=0, o2=0, &
-                                          radius=radius, calculate_forces=do_force, &
-                                          force_a=force_a, force_b=force_b, use_virial=.FALSE., &
-                                          use_subpatch=.TRUE., subpatch_pattern=0)
-               fval(atom_a) = fval(atom_a) + hab(1, 1)*dvol*coef
-               IF (do_force) THEN
-                  fderiv(:, atom_a) = fderiv(:, atom_a) + force_a(:)*dvol
-               END IF
-            END DO
-
+      IF (has_interior) THEN
+         ! Build flat per-atom task list across all kinds for balanced OpenMP execution
+         ntask = 0
+         DO ikind = 1, SIZE(atomic_kind_set)
+            IF (hirshfeld_env%kind_shape_fn(ikind)%numexp <= 0) CYCLE
+            CALL get_atomic_kind(atomic_kind_set(ikind), natom=natom)
+            IF (rs_v%desc%parallel .AND. .NOT. rs_v%desc%distributed) THEN
+               DO iatom = 1, natom
+                  IF (MODULO(iatom, rs_v%desc%group_size) == rs_v%desc%my_pos) ntask = ntask + 1
+               END DO
+            ELSE
+               ntask = ntask + natom
+            END IF
          END DO
-         DEALLOCATE (cores)
 
-      END DO
+         IF (ntask > 0) THEN
+            ALLOCATE (task_kind(ntask), task_atom(ntask), task_ra(3, ntask))
+            IF (do_force) THEN
+               ALLOCATE (fderiv_acc(3, ntask))
+            ELSE
+               ALLOCATE (fderiv_acc(3, 0))
+            END IF
+            it = 0
+            DO ikind = 1, SIZE(atomic_kind_set)
+               IF (hirshfeld_env%kind_shape_fn(ikind)%numexp <= 0) CYCLE
+               CALL get_atomic_kind(atomic_kind_set(ikind), natom=natom, atom_list=atom_list)
+               DO iatom = 1, natom
+                  IF (rs_v%desc%parallel .AND. .NOT. rs_v%desc%distributed) THEN
+                     IF (MODULO(iatom, rs_v%desc%group_size) /= rs_v%desc%my_pos) CYCLE
+                  END IF
+                  it = it + 1
+                  atom_a = atom_list(iatom)
+                  task_kind(it) = ikind
+                  task_atom(it) = atom_a
+                  task_ra(:, it) = pbc(particle_set(atom_a)%r, cell)
+               END DO
+            END DO
 
-      DEALLOCATE (hab, pab)
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          SHARED(ntask, task_kind, task_atom, task_ra, hirshfeld_env, rs_v, &
+!$OMP                 eps_rho_rspace, dvol, do_force, fval, fderiv_acc, &
+!$OMP                 dh_inv, npts_global, shift_local, b_lo, b_hi, perd) &
+!$OMP          PRIVATE(it, ikind, atom_a, numexp, iex, alpha, coef, ra, radius, &
+!$OMP                  hab, pab, force_a, force_b, fval_acc, fderiv_loc)
+            ALLOCATE (hab(1, 1), pab(1, 1))
+!$OMP DO SCHEDULE(DYNAMIC)
+            DO it = 1, ntask
+               ikind = task_kind(it)
+               atom_a = task_atom(it)
+               ra(:) = task_ra(:, it)
+               numexp = hirshfeld_env%kind_shape_fn(ikind)%numexp
+               fval_acc = 0.0_dp
+               fderiv_loc(:) = 0.0_dp
+               DO iex = 1, numexp
+                  alpha = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
+                  coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)
+                  pab(1, 1) = coef
+                  radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
+                                                    ra=ra, rb=ra, rp=ra, &
+                                                    zetp=alpha, eps=eps_rho_rspace, &
+                                                    pab=pab, o1=0, o2=0, &  ! without map_consistent
+                                                    prefactor=1.0_dp, cutoff=1.0_dp)
+
+                  IF (.NOT. hirshfeld_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
+                                                        shift_local, b_lo, b_hi, perd)) CYCLE
+
+                  hab(1, 1) = 0.0_dp
+                  force_a(:) = 0.0_dp
+                  force_b(:) = 0.0_dp
+
+                  CALL integrate_pgf_product(0, alpha, 0, &
+                                             0, 0.0_dp, 0, ra, [0.0_dp, 0.0_dp, 0.0_dp], &
+                                             rs_v, hab, pab=pab, o1=0, o2=0, &
+                                             radius=radius, calculate_forces=do_force, &
+                                             force_a=force_a, force_b=force_b, use_virial=.FALSE., &
+                                             use_subpatch=.TRUE., subpatch_pattern=0)
+                  fval_acc = fval_acc + hab(1, 1)*dvol*coef
+                  IF (do_force) THEN
+                     fderiv_loc(:) = fderiv_loc(:) + force_a(:)*dvol
+                  END IF
+               END DO
+               fval(atom_a) = fval_acc
+               IF (do_force) fderiv_acc(:, it) = fderiv_loc(:)
+            END DO
+!$OMP END DO
+            DEALLOCATE (hab, pab)
+!$OMP END PARALLEL
+
+            IF (do_force) THEN
+               DO it = 1, ntask
+                  atom_a = task_atom(it)
+                  fderiv(:, atom_a) = fderiv(:, atom_a) + fderiv_acc(:, it)
+               END DO
+            END IF
+            DEALLOCATE (task_kind, task_atom, task_ra, fderiv_acc)
+         END IF
+      END IF
 
       CALL get_qs_env(qs_env=qs_env, para_env=para_env)
       CALL para_env%sum(fval)
