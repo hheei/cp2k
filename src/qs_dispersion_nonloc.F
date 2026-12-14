@@ -17,6 +17,7 @@
 !> \author JGH
 ! **************************************************************************************************
 MODULE qs_dispersion_nonloc
+   USE IEEE_ARITHMETIC,                 ONLY: IEEE_IS_NAN
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
                                               C_INT
    USE bibliography,                    ONLY: Dion2004,&
@@ -347,7 +348,7 @@ CONTAINS
       ALLOCATE (thetas_g(dispersion_env%nqs))
       IF (stream_thetas) THEN
          ALLOCATE (spline_bin(np))
-         CALL spline_intervals(dispersion_env%q_mesh, q0, spline_bin, forward=.TRUE.)
+         CALL spline_intervals(dispersion_env%q_mesh, q0, spline_bin)
          theta_r => tmp_r1d
          DO i = 1, dispersion_env%nqs
             CALL spline_theta_channel(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, rho, spline_bin, i, theta_r)
@@ -437,7 +438,7 @@ CONTAINS
       ELSE
          ALLOCATE (potential(np), hpot(np))
          IF (stream_thetas) THEN
-            CALL spline_intervals(dispersion_env%q_mesh, q0, spline_bin, forward=.FALSE.)
+            CALL spline_intervals_backward(dispersion_env%q_mesh, q0, spline_bin)
             potential = 0.0_dp
             hpot = 0.0_dp
             DO i = 1, dispersion_env%nqs
@@ -997,11 +998,8 @@ CONTAINS
          Z_ab = -1.887_dp
       END SELECT
 
-      ! initialize q0-related arrays ...
-      q0(:) = q_cut
-      dq0_drho(:) = 0.0_dp
-      dq0_dgradrho(:) = 0.0_dp
-
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(total_rho, gradient_rho, q0, dq0_drho, dq0_dgradrho, q_cut, q_min, Z_ab) &
+!$OMP             PRIVATE(dq0_dq, exponent, gradient_correction, kF, LDA_1, LDA_2, q, q__q_cut, r_s, sqrt_r_s)
       DO i_grid = 1, SIZE(total_rho)
 
          !! This prevents numerical problems.  If the charge density is negative (an
@@ -1010,7 +1008,12 @@ CONTAINS
          !! dq0_dq will be 0 so we set q0 = q_cut and dq0_drho = dq0_dgradrho = 0 and go on
          !! to the next point.
          !! ------------------------------------------------------------------------------------
-         IF (total_rho(i_grid) < epsr) CYCLE
+         IF (total_rho(i_grid) < epsr) THEN
+            q0(i_grid) = q_cut
+            dq0_drho(i_grid) = 0.0_dp
+            dq0_dgradrho(i_grid) = 0.0_dp
+            CYCLE
+         END IF
          !! ------------------------------------------------------------------------------------
          !! Calculate some intermediate values needed to find q
          !! ------------------------------------------------------------------------------------
@@ -1063,6 +1066,7 @@ CONTAINS
          dq0_dgradrho(i_grid) = total_rho(i_grid)*dq0_dq*2.0_dp*(-Z_ab)/(36.0_dp*kF*total_rho(i_grid)**2)
 
       END DO
+!$OMP END PARALLEL DO
 
    END SUBROUTINE get_q0_on_grid_vdw
 
@@ -1075,7 +1079,7 @@ CONTAINS
 !> \param dq0_dgradrho ...
 !> \param dispersion_env ...
 ! **************************************************************************************************
-   PURE SUBROUTINE get_q0_on_grid_rvv10(total_rho, gradient_rho, q0, dq0_drho, dq0_dgradrho, dispersion_env)
+   SUBROUTINE get_q0_on_grid_rvv10(total_rho, gradient_rho, q0, dq0_drho, dq0_dgradrho, dispersion_env)
       !!
       !! more specifically it calculates the following
       !!
@@ -1099,11 +1103,9 @@ CONTAINS
       b_value = dispersion_env%b_value
       C_value = dispersion_env%c_value
 
-      ! initialize q0-related arrays ...
-      q0(:) = q_cut
-      dq0_drho(:) = 0.0_dp
-      dq0_dgradrho(:) = 0.0_dp
-
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             SHARED(total_rho, gradient_rho, q0, dq0_drho, dq0_dgradrho, q_cut, q_min, b_value, C_value) &
+!$OMP             PRIVATE(dk_dn, dq0_dq, dw0_dn, exponent, gmod2, k, mod_grad, q, q__q_cut, w0, wg2, wp2)
       DO i_grid = 1, SIZE(total_rho)
 
          gmod2 = gradient_rho(i_grid, 1)**2 + gradient_rho(i_grid, 2)**2 + gradient_rho(i_grid, 3)**2
@@ -1141,9 +1143,14 @@ CONTAINS
 
             dq0_drho(i_grid) = dq0_dq*1.0_dp/(k**2.0)*(dw0_dn*k - dk_dn*w0)
             dq0_dgradrho(i_grid) = dq0_dq*1.0_dp/(2.0_dp*k*w0)*4.0_dp*wg2/gmod2
+         ELSE
+            q0(i_grid) = q_cut
+            dq0_drho(i_grid) = 0.0_dp
+            dq0_dgradrho(i_grid) = 0.0_dp
          END IF
 
       END DO
+!$OMP END PARALLEL DO
 
    END SUBROUTINE get_q0_on_grid_rvv10
 
@@ -1180,8 +1187,8 @@ CONTAINS
          Z_ab = -1.887_dp
       END SELECT
 
-      ! initialize q0-related arrays ...
-      q0(:) = q_cut
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(total_rho, gradient_rho, q0, q_cut, q_min, Z_ab) &
+!$OMP             PRIVATE(exponent, gradient_correction, kF, LDA_1, LDA_2, q, q__q_cut, r_s, sqrt_r_s)
       DO i_grid = 1, SIZE(total_rho)
          !! This prevents numerical problems.  If the charge density is negative (an
          !! unphysical situation), we simply treat it as very small.  In that case,
@@ -1189,7 +1196,10 @@ CONTAINS
          !! dq0_dq will be 0 so we set q0 = q_cut and dq0_drho = dq0_dgradrho = 0 and go on
          !! to the next point.
          !! ------------------------------------------------------------------------------------
-         IF (total_rho(i_grid) < epsr) CYCLE
+         IF (total_rho(i_grid) < epsr) THEN
+            q0(i_grid) = q_cut
+            CYCLE
+         END IF
          !! ------------------------------------------------------------------------------------
          !! Calculate some intermediate values needed to find q
          !! ------------------------------------------------------------------------------------
@@ -1223,6 +1233,7 @@ CONTAINS
             q0(i_grid) = q_min
          END IF
       END DO
+!$OMP END PARALLEL DO
 
    END SUBROUTINE get_q0_on_grid_eo_vdw
 
@@ -1233,7 +1244,7 @@ CONTAINS
 !> \param q0 ...
 !> \param dispersion_env ...
 ! **************************************************************************************************
-   PURE SUBROUTINE get_q0_on_grid_eo_rvv10(total_rho, gradient_rho, q0, dispersion_env)
+   SUBROUTINE get_q0_on_grid_eo_rvv10(total_rho, gradient_rho, q0, dispersion_env)
 
       REAL(dp), INTENT(IN)                               :: total_rho(:), gradient_rho(:, :)
       REAL(dp), INTENT(OUT)                              :: q0(:)
@@ -1250,9 +1261,8 @@ CONTAINS
       b_value = dispersion_env%b_value
       C_value = dispersion_env%c_value
 
-      ! initialize q0-related arrays ...
-      q0(:) = q_cut
-
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(total_rho, gradient_rho, q0, q_cut, q_min, b_value, C_value) &
+!$OMP             PRIVATE(exponent, gmod2, k, q, q__q_cut, w0, wg2, wp2)
       DO i_grid = 1, SIZE(total_rho)
 
          gmod2 = gradient_rho(i_grid, 1)**2 + gradient_rho(i_grid, 2)**2 + gradient_rho(i_grid, 3)**2
@@ -1280,9 +1290,12 @@ CONTAINS
                q0(i_grid) = q_min
             END IF
 
+         ELSE
+            q0(i_grid) = q_cut
          END IF
 
       END DO
+!$OMP END PARALLEL DO
 
    END SUBROUTINE get_q0_on_grid_eo_rvv10
 
@@ -1355,45 +1368,65 @@ CONTAINS
    END SUBROUTINE spline_interpolation
 
 ! **************************************************************************************************
-!> \brief Cache the lower spline interval index for each real-space grid point.
+!> \brief Cache the lower spline interval index for each real-space grid point, with the
+!>        convention of spline_interpolation: x(lower) < q0 <= x(lower + 1).
 !> \param x Spline knots
 !> \param q0 Values to interpolate
 !> \param lower Lower index of each interval
-!> \param forward Use the forward interpolation convention at interior knots
 ! **************************************************************************************************
-   SUBROUTINE spline_intervals(x, q0, lower, forward)
+   SUBROUTINE spline_intervals(x, q0, lower)
       REAL(dp), INTENT(IN)                               :: x(:), q0(:)
       INTEGER(int_4), INTENT(OUT)                        :: lower(:)
-      LOGICAL, INTENT(IN)                                :: forward
 
       INTEGER                                            :: hi, i, lo, mid, nx
 
       nx = SIZE(x)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, q0, lower, forward, nx) PRIVATE(hi, lo, mid)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, q0, lower, nx) PRIVATE(hi, lo, mid)
       DO i = 1, SIZE(q0)
          lo = 1
          hi = nx
          DO WHILE (hi - lo > 1)
             mid = (hi + lo)/2
-            ! spline_interpolation takes the left interval at a knot; get_potential takes the right.
-            IF (forward) THEN
-               IF (q0(i) > x(mid)) THEN
-                  lo = mid
-               ELSE
-                  hi = mid
-               END IF
+            IF (q0(i) > x(mid)) THEN
+               lo = mid
             ELSE
-               IF (x(mid) > q0(i)) THEN
-                  hi = mid
-               ELSE
-                  lo = mid
-               END IF
+               hi = mid
             END IF
          END DO
          lower(i) = lo
       END DO
 !$OMP END PARALLEL DO
    END SUBROUTINE spline_intervals
+
+! **************************************************************************************************
+!> \brief Turn the intervals of spline_intervals into the convention of get_potential,
+!>        x(lower) <= q0 < x(lower + 1), which is what its bisection gives: the two differ
+!>        only for q0 at an interior knot (one interval to the right) and for NaN (last interval).
+!> \param x Spline knots
+!> \param q0 Values to interpolate
+!> \param lower Lower interval index from spline_intervals on entry, for get_potential on exit
+! **************************************************************************************************
+   SUBROUTINE spline_intervals_backward(x, q0, lower)
+      REAL(dp), INTENT(IN)                               :: x(:), q0(:)
+      INTEGER(int_4), INTENT(INOUT)                      :: lower(:)
+
+      INTEGER                                            :: i, lo, nx
+
+      nx = SIZE(x)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, q0, lower, nx) PRIVATE(lo)
+      DO i = 1, SIZE(q0)
+         IF (IEEE_IS_NAN(q0(i))) THEN
+            lower(i) = INT(nx - 1, KIND=int_4)
+         ELSE
+            lo = lower(i)
+            ! q0 <= x(lo + 1) holds here unless lo == nx - 1, so >= means q0 is that knot
+            IF (lo < nx - 1) THEN
+               IF (q0(i) >= x(lo + 1)) lower(i) = INT(lo + 1, KIND=int_4)
+            END IF
+         END IF
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE spline_intervals_backward
 
 ! **************************************************************************************************
 !> \brief Build one real-space DRSLL/LMKLL theta channel directly in the FFT buffer.
@@ -1414,10 +1447,16 @@ CONTAINS
       INTEGER                                            :: hi, i, lo, nx
       REAL(dp)                                           :: a, b, c, const, d, dx, value, x_end, &
                                                             y_hi, y_lo
+      REAL(dp), DIMENSION(SIZE(x)-1)                     :: dx2_6, dx_lo
 
       nx = SIZE(x)
       x_end = x(nx)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, d2y_dx2, q0, rho, lower, channel, theta, nx, x_end) &
+      ! interval widths and the factor dx*dx/6 of each interval
+      DO lo = 1, nx - 1
+         dx_lo(lo) = x(lo + 1) - x(lo)
+         dx2_6(lo) = dx_lo(lo)*dx_lo(lo)/6.0_dp
+      END DO
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(x, d2y_dx2, q0, rho, lower, channel, theta, nx, x_end, dx_lo, dx2_6) &
 !$OMP             PRIVATE(hi, lo, A, b, c, const, d, dx, value, y_hi, y_lo)
       DO i = 1, SIZE(q0)
          lo = lower(i)
@@ -1428,8 +1467,8 @@ CONTAINS
             CYCLE
          END IF
          hi = lo + 1
-         dx = x(hi) - x(lo)
-         const = dx*dx/6.0_dp
+         dx = dx_lo(lo)
+         const = dx2_6(lo)
          a = (x(hi) - q0(i))/dx
          b = (q0(i) - x(lo))/dx
          c = (a**3 - a)*const
@@ -1467,10 +1506,17 @@ CONTAINS
       INTEGER                                            :: hi, i, lo, nqs
       REAL(dp)                                           :: a, b, c, d, dP_dq0, dq, dq_6, e, f, P, &
                                                             prefactor, y_hi, y_lo
+      REAL(dp), DIMENSION(SIZE(x)-1)                     :: dq_6_lo, dq_lo
 
       nqs = SIZE(x)
+      ! interval widths and their sixths
+      DO lo = 1, nqs - 1
+         dq_lo(lo) = x(lo + 1) - x(lo)
+         dq_6_lo(lo) = dq_lo(lo)/6.0_dp
+      END DO
 !$OMP PARALLEL DO DEFAULT(NONE) &
 !$OMP             SHARED(x, d2y_dx2, q0, dq0_drho, dq0_dgradrho, lower, channel, u_vdw, potential, h_prefactor, nqs) &
+!$OMP             SHARED(dq_lo, dq_6_lo) &
 !$OMP             PRIVATE(hi, lo, A, b, c, d, dP_dq0, dq, dq_6, e, f, P, prefactor, y_hi, y_lo)
       DO i = 1, SIZE(q0)
          lo = lower(i)
@@ -1483,8 +1529,8 @@ CONTAINS
             END IF
          END IF
          hi = lo + 1
-         dq = x(hi) - x(lo)
-         dq_6 = dq/6.0_dp
+         dq = dq_lo(lo)
+         dq_6 = dq_6_lo(lo)
          a = (x(hi) - q0(i))/dq
          b = (q0(i) - x(lo))/dq
          c = (a**3 - a)*dq*dq_6
