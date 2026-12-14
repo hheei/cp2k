@@ -121,7 +121,8 @@ CONTAINS
                                                             nelec_spin(2), vdw, xc_deriv_id, &
                                                             xc_smooth_id
       LOGICAL :: compute_virial, do_adiabatic_rescaling, my_just_energy, native_skala_grid, &
-         reuse_drho, rho_g_valid, sic_scaling_b_zero, tau_g_valid, tau_r_valid, uf_grid, vdW_nl
+         reuse_drho, rho_g_valid, rho_r_is_valid, rho_r_ok, rho_struct_r_valid, &
+         sic_scaling_b_zero, tau_g_valid, tau_r_valid, uf_grid, vdW_nl
       REAL(KIND=dp)                                      :: exc_m, factor, &
                                                             my_adiabatic_rescale_factor, &
                                                             my_scaling, nelec_s_inv
@@ -180,6 +181,7 @@ CONTAINS
       CALL qs_rho_get(rho_struct, &
                       tau_r_valid=tau_r_valid, &
                       tau_g_valid=tau_g_valid, &
+                      rho_r_valid=rho_struct_r_valid, &
                       rho_g_valid=rho_g_valid, &
                       rho_r=rho_struct_r, &
                       rho_g=rho_struct_g, &
@@ -253,6 +255,7 @@ CONTAINS
 
          IF (.NOT. uf_grid) THEN
             rho_r => rho_struct_r
+            rho_r_is_valid = rho_struct_r_valid
 
             IF (tau_r_valid) THEN
                tau => tau_struct_r
@@ -265,6 +268,7 @@ CONTAINS
             END IF
          ELSE
             CPASSERT(rho_g_valid)
+            rho_r_is_valid = .TRUE.
             ALLOCATE (rho_r(mspin))
             ALLOCATE (rho_g(mspin))
             DO ispin = 1, mspin
@@ -407,9 +411,15 @@ CONTAINS
                CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                 my_just_energy, vdw_pw_pool, xc_pw_pool, para_env)
             ELSE IF (reuse_drho) THEN
+               rho_r_ok = rho_r_is_valid .AND. (.NOT. ASSOCIATED(rho_nlcc_use)) .AND. ASSOCIATED(rho_r)
+               IF (rho_r_ok) THEN
+                  DO ispin = 1, SIZE(rho_r)
+                     IF (.NOT. ASSOCIATED(rho_r(ispin)%pw_grid, vdw_pw_pool%pw_grid)) rho_r_ok = .FALSE.
+                  END DO
+               END IF
                CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                 my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, virial=virial, &
-                                                drho_tot=drho_vdw)
+                                                drho_tot=drho_vdw, rho_r_valid=rho_r_ok)
             ELSE
                CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                 my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, virial=virial)

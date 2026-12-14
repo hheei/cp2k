@@ -223,10 +223,12 @@ CONTAINS
 !>        on the same grid from rho_g (XC_DERIV PW, no smoothing, no core density), in the
 !>        storage order of the local grid; if allocated it is used (and deallocated) instead
 !>        of transforming the gradient again
+!> \param rho_r_valid optional explicit flag asserting that rho_r is valid, unsmoothed, NLCC-free,
+!>        and co-sourced with rho_g on the same grid (enables skipping rho_tot_g -> tmp_r BWFFT)
 ! **************************************************************************************************
    SUBROUTINE calculate_dispersion_nonloc(vxc_rho, rho_r, rho_g, edispersion, &
                                           dispersion_env, energy_only, pw_pool, xc_pw_pool, para_env, virial, &
-                                          drho_tot)
+                                          drho_tot, rho_r_valid)
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_rho, rho_r
       TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER        :: rho_g
       REAL(KIND=dp), INTENT(OUT)                         :: edispersion
@@ -237,6 +239,7 @@ CONTAINS
       TYPE(virial_type), OPTIONAL, POINTER               :: virial
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
          INTENT(INOUT), OPTIONAL                         :: drho_tot
+      LOGICAL, INTENT(IN), OPTIONAL                      :: rho_r_valid
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'calculate_dispersion_nonloc'
 
@@ -245,16 +248,16 @@ CONTAINS
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :, :), POINTER                     :: thetas_h
       INTEGER                                            :: fft_type_cur, handle, i, i_grid, idir, &
-                                                            iok, ispin, ix, nl_type, np, nspin, &
-                                                            nx_loc, ny, nz, plan_style_cur, s, tid
+                                                            ispin, ix, nl_type, np, nspin, nx_loc, &
+                                                            ny, nz, plan_style_cur, s, tid
       INTEGER(int_4), ALLOCATABLE                        :: spline_bin(:)
       INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          TARGET                                          :: spline_bin_t
       INTEGER(int_4), CONTIGUOUS, DIMENSION(:), POINTER  :: spline_bin_t1d
+      INTEGER, DIMENSION(1:2)                            :: iok_pair
       INTEGER, DIMENSION(1:3)                            :: hi, lo
-      LOGICAL                                            :: alltoall_sgl_cur, have_drho, &
-                                                            same_xc_grid, stream_thetas, use_r2c, &
-                                                            use_virial
+      LOGICAL :: alltoall_sgl_cur, have_drho, my_rho_r_valid, same_xc_grid, stream_thetas, &
+         use_direct_rho_r, use_r2c, use_virial
       REAL(KIND=dp)                                      :: b_value, beta, const, Ec_nl, sumnp
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dq0_dgradrho, dq0_drho, hpot, potential, &
                                                             q0, rho
@@ -303,16 +306,25 @@ CONTAINS
 
       const = 1.0_dp/(3.0_dp*rootpi*b_value**1.5_dp)/(pi**0.75_dp)
 
-      ! temporary arrays for FFT
-      CALL pw_pool%create_pw(tmp_g)
-      CALL pw_pool%create_pw(tmp_r)
-
-      grid => tmp_g%pw_grid
+      grid => pw_pool%pw_grid
       same_xc_grid = ASSOCIATED(xc_pw_pool)
       IF (same_xc_grid) same_xc_grid = ASSOCIATED(pw_pool%pw_grid, xc_pw_pool%pw_grid)
       IF (same_xc_grid) same_xc_grid = .NOT. grid%spherical
 
+      have_drho = .FALSE.
+      IF (PRESENT(drho_tot)) have_drho = ALLOCATED(drho_tot)
+      my_rho_r_valid = .FALSE.
+      IF (PRESENT(rho_r_valid)) my_rho_r_valid = rho_r_valid
+
+      lo(:) = grid%bounds_local(1, :)
+      hi(:) = grid%bounds_local(2, :)
+      nx_loc = grid%npts_local(1)
+      ny = grid%npts(2)
+      nz = grid%npts(3)
+      np = PRODUCT(grid%npts_local)
+
       use_r2c = .FALSE.
+      use_direct_rho_r = .FALSE.
       fft_type_cur = 0
       alltoall_sgl_cur = .FALSE.
       plan_style_cur = 1
@@ -323,47 +335,46 @@ CONTAINS
                 (grid%para%mode == PW_MODE_DISTRIBUTED) .AND. (.NOT. grid%para%blocked) .AND. &
                 (grid%para%group%num_pe == para_env%num_pe) .AND. &
                 stream_thetas .AND. same_xc_grid
-      IF (use_r2c .AND. grid%npts_local(1) > 0) THEN
-         use_r2c = (grid%npts_local(2) == grid%npts(2)) .AND. (grid%npts_local(3) == grid%npts(3))
+      IF (use_r2c .AND. nx_loc > 0) THEN
+         use_r2c = (grid%npts_local(2) == ny) .AND. (grid%npts_local(3) == nz)
       END IF
-      iok = MERGE(1, 0, use_r2c)
-      CALL grid%para%group%min(iok)
-      use_r2c = (iok == 1)
+      use_direct_rho_r = use_r2c .AND. have_drho .AND. same_xc_grid .AND. my_rho_r_valid .AND. &
+                         (nspin == 1 .OR. nspin == 2)
+      IF (use_direct_rho_r) THEN
+         DO ispin = 1, nspin
+            IF (.NOT. ASSOCIATED(rho_r(ispin)%pw_grid, grid)) THEN
+               use_direct_rho_r = .FALSE.
+            ELSE IF (np > 0) THEN
+               IF (ANY(LBOUND(rho_r(ispin)%array) /= lo) .OR. &
+                   ANY(UBOUND(rho_r(ispin)%array) /= hi)) use_direct_rho_r = .FALSE.
+            ELSE
+               IF (SIZE(rho_r(ispin)%array) /= 0) use_direct_rho_r = .FALSE.
+            END IF
+         END DO
+      END IF
+      iok_pair(1) = MERGE(1, 0, use_r2c)
+      iok_pair(2) = MERGE(1, 0, use_direct_rho_r)
+      CALL grid%para%group%min(iok_pair)
+      use_r2c = (iok_pair(1) == 1)
+      use_direct_rho_r = use_r2c .AND. (iok_pair(2) == 1)
 #else
       MARK_USED(fft_type_cur)
       MARK_USED(alltoall_sgl_cur)
       MARK_USED(plan_style_cur)
-      MARK_USED(iok)
+      MARK_USED(iok_pair)
       MARK_USED(tid)
 #endif
 
-      ! total density and its gradient; all three are linear in the spin densities,
-      ! so the spins are summed in reciprocal space first
-      np = SIZE(tmp_r%array)
-      lo(:) = LBOUND(tmp_r%array)
-      hi(:) = UBOUND(tmp_r%array)
-      have_drho = .FALSE.
-      IF (PRESENT(drho_tot)) have_drho = ALLOCATED(drho_tot)
-
       IF (use_r2c) THEN
-         nx_loc = grid%npts_local(1)
-         ny = grid%npts(2)
-         nz = grid%npts(3)
-
-         CALL pw_pool%create_pw(rho_tot_g)
-         CALL pw_transfer(rho_g(1), rho_tot_g)
-         DO ispin = 2, nspin
-            CALL pw_transfer(rho_g(ispin), tmp_g)
-            CALL pw_axpy(tmp_g, rho_tot_g)
-         END DO
-         CALL pw_transfer(rho_tot_g, tmp_r)
-
-         ! Single tiled transpose (nx_loc, ny, nz) -> (nz, ny, nx_loc) into rho_t
          ALLOCATE (rho_t(nz, ny, nx_loc))
-         CALL transpose_xyz_to_zyx(nx_loc, ny, nz, tmp_r%array, rho_t)
-
          ALLOCATE (drho_t(nz, ny, nx_loc, 3))
-         IF (have_drho) THEN
+         IF (use_direct_rho_r) THEN
+            ! Direct real-space transpose(+sum) from valid XC rho_r: skips rho_tot_g -> tmp_r BWFFT
+            IF (nspin == 1) THEN
+               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, rho_r(1)%array, rho_t)
+            ELSE
+               CALL transpose_xyz_sum2_to_zyx(nx_loc, ny, nz, rho_r(1)%array, rho_r(2)%array, rho_t)
+            END IF
             CPASSERT(SIZE(drho_tot, 1) == np .AND. SIZE(drho_tot, 2) == 3)
             CALL MOVE_ALLOC(drho_tot, drho)
             DO idir = 1, 3
@@ -371,16 +382,37 @@ CONTAINS
             END DO
             DEALLOCATE (drho)
          ELSE
-            DO idir = 1, 3
-               CALL pw_copy_derive(rho_tot_g, tmp_g, idir)
-               CALL pw_transfer(tmp_g, tmp_r)
-               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, tmp_r%array, drho_t(:, :, :, idir))
+            CALL pw_pool%create_pw(tmp_g)
+            CALL pw_pool%create_pw(tmp_r)
+            CALL pw_pool%create_pw(rho_tot_g)
+            CALL pw_transfer(rho_g(1), rho_tot_g)
+            DO ispin = 2, nspin
+               CALL pw_transfer(rho_g(ispin), tmp_g)
+               CALL pw_axpy(tmp_g, rho_tot_g)
             END DO
+            CALL pw_transfer(rho_tot_g, tmp_r)
+
+            ! Single tiled transpose (nx_loc, ny, nz) -> (nz, ny, nx_loc) into rho_t
+            CALL transpose_xyz_to_zyx(nx_loc, ny, nz, tmp_r%array, rho_t)
+
+            IF (have_drho) THEN
+               CPASSERT(SIZE(drho_tot, 1) == np .AND. SIZE(drho_tot, 2) == 3)
+               CALL MOVE_ALLOC(drho_tot, drho)
+               DO idir = 1, 3
+                  CALL transpose_xyz_to_zyx(nx_loc, ny, nz, drho(:, idir), drho_t(:, :, :, idir))
+               END DO
+               DEALLOCATE (drho)
+            ELSE
+               DO idir = 1, 3
+                  CALL pw_copy_derive(rho_tot_g, tmp_g, idir)
+                  CALL pw_transfer(tmp_g, tmp_r)
+                  CALL transpose_xyz_to_zyx(nx_loc, ny, nz, tmp_r%array, drho_t(:, :, :, idir))
+               END DO
+            END IF
+            CALL pw_pool%give_back_pw(rho_tot_g)
+            CALL pw_pool%give_back_pw(tmp_r)
+            CALL pw_pool%give_back_pw(tmp_g)
          END IF
-         CALL pw_pool%give_back_pw(rho_tot_g)
-         CALL pw_pool%give_back_pw(tmp_r)
-         CALL pw_pool%give_back_pw(tmp_g)
-         grid => pw_pool%pw_grid
 
          NULLIFY (rho_t1d, drho_t2d, q0_t1d, dq0_drho_t1d, dq0_dgradrho_t1d, spline_bin_t1d)
          IF (energy_only) THEN
@@ -478,8 +510,12 @@ CONTAINS
 
             ! Single tiled transpose back (nz, ny, nx_loc) -> (nx_loc, ny, nz), adding to vxc_rho
             DO ispin = 1, nspin
-               CPASSERT(ALL(LBOUND(vxc_rho(ispin)%array) == lo))
-               CPASSERT(ALL(UBOUND(vxc_rho(ispin)%array) == hi))
+               IF (np > 0) THEN
+                  CPASSERT(ALL(LBOUND(vxc_rho(ispin)%array) == lo))
+                  CPASSERT(ALL(UBOUND(vxc_rho(ispin)%array) == hi))
+               ELSE
+                  CPASSERT(SIZE(vxc_rho(ispin)%array) == 0)
+               END IF
                CALL transpose_zyx_add_to_xyz(nx_loc, ny, nz, potential_t, vxc_rho(ispin)%array)
             END DO
             DEALLOCATE (potential_t)
@@ -506,6 +542,12 @@ CONTAINS
          CALL timestop(handle)
          RETURN
       END IF
+
+      ! temporary arrays for FFT (fallback path when use_r2c is false)
+      CALL pw_pool%create_pw(tmp_g)
+      CALL pw_pool%create_pw(tmp_r)
+      lo(:) = LBOUND(tmp_r%array)
+      hi(:) = UBOUND(tmp_r%array)
 
       IF (have_drho) THEN
          ! the gradient the XC part computed from the same rho_g on this grid
@@ -1176,6 +1218,46 @@ CONTAINS
 !$OMP END PARALLEL DO
 
    END SUBROUTINE transpose_xyz_to_zyx
+
+! **************************************************************************************************
+!> \brief Cache-blocked OMP transpose+sum of two (nx_loc, ny, nz) slabs into (nz, ny, nx_loc).
+!> \param nx_loc local X slab thickness
+!> \param ny global Y grid points
+!> \param nz global Z grid points
+!> \param src1 first contiguous input slab in (nx_loc, ny, nz) storage order
+!> \param src2 second contiguous input slab in (nx_loc, ny, nz) storage order
+!> \param dst contiguous output slab in (nz, ny, nx_loc) storage order
+! **************************************************************************************************
+   SUBROUTINE transpose_xyz_sum2_to_zyx(nx_loc, ny, nz, src1, src2, dst)
+      INTEGER, INTENT(IN)                                :: nx_loc, ny, nz
+      REAL(KIND=dp), DIMENSION(nx_loc, ny, nz), &
+         INTENT(IN)                                      :: src1, src2
+      REAL(KIND=dp), DIMENSION(nz, ny, nx_loc), &
+         INTENT(OUT)                                     :: dst
+
+      INTEGER, PARAMETER                                 :: tile = 16
+
+      INTEGER                                            :: ix, ix0, ix1, iy, iz, iz0, iz1
+
+      IF (nx_loc <= 0 .OR. ny <= 0 .OR. nz <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(src1, src2, dst, nx_loc, ny, nz) &
+!$OMP             PRIVATE(iy, iz0, iz1, ix0, ix1, ix, iz) SCHEDULE(STATIC)
+      DO iy = 1, ny
+         DO iz0 = 1, nz, tile
+            iz1 = MIN(iz0 + tile - 1, nz)
+            DO ix0 = 1, nx_loc, tile
+               ix1 = MIN(ix0 + tile - 1, nx_loc)
+               DO ix = ix0, ix1
+                  DO iz = iz0, iz1
+                     dst(iz, iy, ix) = src1(ix, iy, iz) + src2(ix, iy, iz)
+                  END DO
+               END DO
+            END DO
+         END DO
+      END DO
+!$OMP END PARALLEL DO
+
+   END SUBROUTINE transpose_xyz_sum2_to_zyx
 
 ! **************************************************************************************************
 !> \brief Cache-blocked OMP transpose-add from (nz, ny, nx_loc) into (nx_loc, ny, nz).
