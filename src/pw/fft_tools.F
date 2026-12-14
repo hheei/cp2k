@@ -629,12 +629,13 @@ CONTAINS
 !> \param status ...
 !> \param debug ...
 !> \param yz_lin optional linear yz offsets of the rays (iy + n(2)*(iz - 1)), same layout as yzp
+!> \param yz_tile optional first ray of each yz-plane tile per rank (with yz_lin)
 !> \param r3d real-space data as real array, instead of cin
 !> \param scale_out if present, a forward transform may leave the normalization to the caller:
 !>        gin then has to be multiplied by scale_out (1 if already normalized)
 ! **************************************************************************************************
    SUBROUTINE fft3d_ps(fsign, n, cin, gin, rs_group, yzp, nyzray, &
-                       bo, status, debug, yz_lin, r3d, scale_out)
+                       bo, status, debug, yz_lin, yz_tile, r3d, scale_out)
 
       INTEGER, INTENT(IN)                                :: fsign
       INTEGER, DIMENSION(:), INTENT(IN)                  :: n
@@ -651,7 +652,7 @@ CONTAINS
       INTEGER, INTENT(OUT), OPTIONAL                     :: status
       LOGICAL, INTENT(IN), OPTIONAL                      :: debug
       INTEGER, CONTIGUOUS, DIMENSION(:, 0:), &
-         INTENT(IN), OPTIONAL                            :: yz_lin
+         INTENT(IN), OPTIONAL                            :: yz_lin, yz_tile
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(INOUT), OPTIONAL                         :: r3d
       REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: scale_out
@@ -1030,7 +1031,7 @@ CONTAINS
             ! Exchange data ( transpose of matrix ) and sort
             IF (use_yz_lin) THEN
                CALL yz_to_x(tbuf, rs_group, g_pos, p2p, yzp, nyzray, &
-                            bo(:, :, :, 2), sbuf, fft_scratch, yz_lin)
+                            bo(:, :, :, 2), sbuf, fft_scratch, yz_lin, yz_tile)
             ELSE
                CALL yz_to_x(tbuf, rs_group, g_pos, p2p, yzp, nyzray, &
                             bo(:, :, :, 2), sbuf, fft_scratch)
@@ -1088,7 +1089,7 @@ CONTAINS
             ! Exchange data ( transpose of matrix ) and sort
             IF (use_yz_lin) THEN
                CALL x_to_yz(sbuf, rs_group, g_pos, p2p, yzp, nyzray, &
-                            bo(:, :, :, 2), tbuf, fft_scratch, yz_lin)
+                            bo(:, :, :, 2), tbuf, fft_scratch, yz_lin, yz_tile)
             ELSE
                CALL x_to_yz(sbuf, rs_group, g_pos, p2p, yzp, nyzray, &
                             bo(:, :, :, 2), tbuf, fft_scratch)
@@ -1588,6 +1589,119 @@ CONTAINS
    END FUNCTION yz_lin_usable
 
 ! **************************************************************************************************
+!> \brief True when the optional yz_tile table covers the rays nray of every rank.
+!> \param yz_tile ...
+!> \param nray ...
+!> \param np number of ranks
+!> \return ...
+! **************************************************************************************************
+   PURE FUNCTION yz_tile_usable(yz_tile, nray, np) RESULT(usable)
+      INTEGER, CONTIGUOUS, DIMENSION(:, 0:), &
+         INTENT(IN), OPTIONAL                            :: yz_tile
+      INTEGER, CONTIGUOUS, DIMENSION(0:), INTENT(IN)     :: nray
+      INTEGER, INTENT(IN)                                :: np
+      LOGICAL                                            :: usable
+
+      INTEGER                                            :: ip
+
+      usable = .FALSE.
+      IF (.NOT. PRESENT(yz_tile)) RETURN
+      IF (SIZE(yz_tile, 1) < 2 .OR. SIZE(yz_tile, 2) /= np) RETURN
+      DO ip = 0, np - 1
+         IF (yz_tile(1, ip) /= 1 .OR. yz_tile(SIZE(yz_tile, 1), ip) /= nray(ip) + 1) RETURN
+      END DO
+      usable = .TRUE.
+
+   END FUNCTION yz_tile_usable
+
+! **************************************************************************************************
+!> \brief tb(yz_lin(ir, ip), ix) = rr(ir + nray(ip)*(ix - 1), ip), one yz-plane tile of each
+!>        x plane at a time.
+!> \param nx number of x planes
+!> \param np number of ranks
+!> \param nyz points of a yz plane
+!> \param ldr leading dimension of rr
+!> \param ldl leading dimension of yz_lin
+!> \param ntb number of tile bounds (tiles + 1)
+!> \param nray rays per rank
+!> \param yz_lin linear yz offsets of the rays
+!> \param yz_tile first ray of each tile
+!> \param rr received rays
+!> \param tb yz planes
+! **************************************************************************************************
+   SUBROUTINE rays_to_yz_tiled(nx, np, nyz, ldr, ldl, ntb, nray, yz_lin, yz_tile, rr, tb)
+      INTEGER, INTENT(IN)                                :: nx, np, nyz, ldr, ldl, ntb
+      INTEGER, DIMENSION(0:np-1), INTENT(IN)             :: nray
+      INTEGER, DIMENSION(ldl, 0:np-1), INTENT(IN)        :: yz_lin
+      INTEGER, DIMENSION(ntb, 0:np-1), INTENT(IN)        :: yz_tile
+      COMPLEX(KIND=dp), DIMENSION(ldr, 0:np-1), &
+         INTENT(IN)                                      :: rr
+      COMPLEX(KIND=dp), DIMENSION(nyz, nx), &
+         INTENT(INOUT)                                   :: tb
+
+      INTEGER                                            :: ip, ir, it, ix, ixx
+
+!$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
+!$OMP             PRIVATE(ip, ir, it, ix, ixx) &
+!$OMP             SHARED(nx, np, ntb, nray, yz_lin, yz_tile, rr, tb)
+      DO ix = 1, nx
+         DO it = 1, ntb - 1
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               DO ir = yz_tile(it, ip), yz_tile(it + 1, ip) - 1
+                  tb(yz_lin(ir, ip), ix) = rr(ir + ixx, ip)
+               END DO
+            END DO
+         END DO
+      END DO
+!$OMP END PARALLEL DO
+
+   END SUBROUTINE rays_to_yz_tiled
+
+! **************************************************************************************************
+!> \brief rr(ir + nray(ip)*(ix - 1), ip) = tb(yz_lin(ir, ip), ix), one yz-plane tile of each
+!>        x plane at a time.
+!> \param nx number of x planes
+!> \param np number of ranks
+!> \param nyz points of a yz plane
+!> \param ldr leading dimension of rr
+!> \param ldl leading dimension of yz_lin
+!> \param ntb number of tile bounds (tiles + 1)
+!> \param nray rays per rank
+!> \param yz_lin linear yz offsets of the rays
+!> \param yz_tile first ray of each tile
+!> \param tb yz planes
+!> \param rr rays to send
+! **************************************************************************************************
+   SUBROUTINE yz_to_rays_tiled(nx, np, nyz, ldr, ldl, ntb, nray, yz_lin, yz_tile, tb, rr)
+      INTEGER, INTENT(IN)                                :: nx, np, nyz, ldr, ldl, ntb
+      INTEGER, DIMENSION(0:np-1), INTENT(IN)             :: nray
+      INTEGER, DIMENSION(ldl, 0:np-1), INTENT(IN)        :: yz_lin
+      INTEGER, DIMENSION(ntb, 0:np-1), INTENT(IN)        :: yz_tile
+      COMPLEX(KIND=dp), DIMENSION(nyz, nx), INTENT(IN)   :: tb
+      COMPLEX(KIND=dp), DIMENSION(ldr, 0:np-1), &
+         INTENT(INOUT)                                   :: rr
+
+      INTEGER                                            :: ip, ir, it, ix, ixx
+
+!$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
+!$OMP             PRIVATE(ip, ir, it, ix, ixx) &
+!$OMP             SHARED(nx, np, ntb, nray, yz_lin, yz_tile, rr, tb)
+      DO ix = 1, nx
+         DO it = 1, ntb - 1
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               DO ir = yz_tile(it, ip), yz_tile(it + 1, ip) - 1
+                  rr(ir + ixx, ip) = tb(yz_lin(ir, ip), ix)
+               END DO
+            END DO
+         END DO
+      END DO
+!$OMP END PARALLEL DO
+
+   END SUBROUTINE yz_to_rays_tiled
+
+! **************************************************************************************************
 !> \brief ...
 !> \param sb ...
 !> \param group ...
@@ -1599,11 +1713,12 @@ CONTAINS
 !> \param tb ...
 !> \param fft_scratch ...
 !> \param yz_lin ...
+!> \param yz_tile ...
 !> \par History
 !>      15. Feb. 2006 : single precision all_to_all
 !> \author JGH (14-Jan-2001)
 ! **************************************************************************************************
-   SUBROUTINE x_to_yz(sb, group, my_pos, p2p, yzp, nray, bo, tb, fft_scratch, yz_lin)
+   SUBROUTINE x_to_yz(sb, group, my_pos, p2p, yzp, nray, bo, tb, fft_scratch, yz_lin, yz_tile)
 
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
          INTENT(IN)                                      :: sb
@@ -1620,7 +1735,7 @@ CONTAINS
          INTENT(INOUT), TARGET                           :: tb
       TYPE(fft_scratch_type), INTENT(IN)                 :: fft_scratch
       INTEGER, CONTIGUOUS, DIMENSION(:, 0:), INTENT(IN), &
-         OPTIONAL                                        :: yz_lin
+         OPTIONAL                                        :: yz_lin, yz_tile
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'x_to_yz'
 
@@ -1652,26 +1767,18 @@ CONTAINS
       mpr = p2p(my_pos)
       nm = MAXVAL(nray(0:np - 1))
       nr = nray(my_pos)
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(ix,nx), &
-!$OMP             SHARED(np,p2p,bo,nr,scount,sdispl)
+      ! np entries: not worth a parallel region
       DO ip = 0, np - 1
          ix = p2p(ip)
          nx = bo(2, 1, ix) - bo(1, 1, ix) + 1
          scount(ip) = nr*nx
          sdispl(ip) = nr*(bo(1, 1, ix) - 1)
       END DO
-!$OMP END PARALLEL DO
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(nr), &
-!$OMP             SHARED(np,nray,nx,rcount,rdispl,nm)
       DO ip = 0, np - 1
-         nr = nray(ip)
-         rcount(ip) = nr*nx
+         rcount(ip) = nray(ip)*nx
          rdispl(ip) = nm*nx*ip
       END DO
-!$OMP END PARALLEL DO
       IF (alltoall_sgl) THEN
          CALL group%alltoall(ss, scount, sdispl, tt, rcount, rdispl)
       ELSE
@@ -1680,7 +1787,10 @@ CONTAINS
 
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
       ! ix outermost: each x plane of tb is filled in one sweep over all sources.
-      IF (yz_lin_usable(yz_lin, nm, np)) THEN
+      IF (.NOT. alltoall_sgl .AND. yz_lin_usable(yz_lin, nm, np) .AND. yz_tile_usable(yz_tile, nray, np)) THEN
+         CALL rays_to_yz_tiled(nx, np, SIZE(tb, 1)*SIZE(tb, 2), SIZE(rr, 1), SIZE(yz_lin, 1), SIZE(yz_tile, 1), &
+                               nray, yz_lin, yz_tile, rr, tb)
+      ELSE IF (yz_lin_usable(yz_lin, nm, np)) THEN
          tb_yz(1:SIZE(tb, 1)*SIZE(tb, 2), 1:SIZE(tb, 3)) => tb
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ixx,ir,ix,ip) &
@@ -1741,11 +1851,12 @@ CONTAINS
 !> \param sb ...
 !> \param fft_scratch ...
 !> \param yz_lin ...
+!> \param yz_tile ...
 !> \par History
 !>      15. Feb. 2006 : single precision all_to_all
 !> \author JGH (14-Jan-2001)
 ! **************************************************************************************************
-   SUBROUTINE yz_to_x(tb, group, my_pos, p2p, yzp, nray, bo, sb, fft_scratch, yz_lin)
+   SUBROUTINE yz_to_x(tb, group, my_pos, p2p, yzp, nray, bo, sb, fft_scratch, yz_lin, yz_tile)
 
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(IN), TARGET                              :: tb
@@ -1761,7 +1872,7 @@ CONTAINS
          INTENT(INOUT)                                   :: sb
       TYPE(fft_scratch_type), INTENT(IN)                 :: fft_scratch
       INTEGER, CONTIGUOUS, DIMENSION(:, 0:), INTENT(IN), &
-         OPTIONAL                                        :: yz_lin
+         OPTIONAL                                        :: yz_lin, yz_tile
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'yz_to_x'
 
@@ -1794,7 +1905,10 @@ CONTAINS
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
       nm = MAXVAL(nray(0:np - 1))
       ! ix outermost: each x plane of tb is read in one sweep over all destinations.
-      IF (yz_lin_usable(yz_lin, nm, np)) THEN
+      IF (.NOT. alltoall_sgl .AND. yz_lin_usable(yz_lin, nm, np) .AND. yz_tile_usable(yz_tile, nray, np)) THEN
+         CALL yz_to_rays_tiled(nx, np, SIZE(tb, 1)*SIZE(tb, 2), SIZE(rr, 1), SIZE(yz_lin, 1), SIZE(yz_tile, 1), &
+                               nray, yz_lin, yz_tile, tb, rr)
+      ELSE IF (yz_lin_usable(yz_lin, nm, np)) THEN
          tb_yz(1:SIZE(tb, 1)*SIZE(tb, 2), 1:SIZE(tb, 3)) => tb
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ip, ixx, ir, ix) &
@@ -1839,26 +1953,18 @@ CONTAINS
 !$OMP END PARALLEL DO
       END IF
       nr = nray(my_pos)
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(ix,nx), &
-!$OMP             SHARED(np,p2p,bo,rcount,rdispl,nr)
+      ! np entries: not worth a parallel region
       DO ip = 0, np - 1
          ix = p2p(ip)
          nx = bo(2, 1, ix) - bo(1, 1, ix) + 1
          rcount(ip) = nr*nx
          rdispl(ip) = nr*(bo(1, 1, ix) - 1)
       END DO
-!$OMP END PARALLEL DO
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
-!$OMP PARALLEL DO DEFAULT(NONE), &
-!$OMP             PRIVATE(nr), &
-!$OMP             SHARED(np,nray,scount,sdispl,nx,nm)
       DO ip = 0, np - 1
-         nr = nray(ip)
-         scount(ip) = nr*nx
+         scount(ip) = nray(ip)*nx
          sdispl(ip) = nm*nx*ip
       END DO
-!$OMP END PARALLEL DO
 
       IF (alltoall_sgl) THEN
          CALL group%alltoall(tt, scount, sdispl, ss, rcount, rdispl)

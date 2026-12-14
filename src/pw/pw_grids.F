@@ -2106,13 +2106,20 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Linear yz-plane offsets iy + npts(2)*(iz - 1) of all rays (yzp is final after remap).
 !>        Left 0x0 when the yz plane does not fit a default integer.
+!>        Also the tiles of yz_lin: the yz plane is cut into tiles of 8192 points (128 KiB of
+!>        COMPLEX(dp)), and yz_tile(it, ip) is the first ray of rank ip with yz_lin in tile it
+!>        or later (yz_tile(ntiles + 1, ip) = nyzray(ip) + 1). Needs yz_lin increasing along
+!>        the rays of each rank; otherwise yz_tile is left 0x0.
 !> \param pw_grid ...
 ! **************************************************************************************************
    SUBROUTINE pw_grid_create_yz_lin(pw_grid)
 
       TYPE(pw_grid_type), INTENT(INOUT)                  :: pw_grid
 
-      INTEGER                                            :: ip, ir, ny
+      INTEGER, PARAMETER                                 :: yz_tile_size = 8192
+
+      INTEGER                                            :: ip, ir, it, ntiles, ny
+      LOGICAL                                            :: increasing
 
       IF (pw_grid%para%mode /= PW_MODE_DISTRIBUTED) RETURN
       IF (.NOT. ALLOCATED(pw_grid%para%yzp)) RETURN
@@ -2120,6 +2127,7 @@ CONTAINS
       ny = pw_grid%npts(2)
       IF (INT(ny, KIND=int_8)*INT(pw_grid%npts(3), KIND=int_8) > INT(HUGE(0), KIND=int_8)) THEN
          ALLOCATE (pw_grid%para%yz_lin(0, 0))
+         ALLOCATE (pw_grid%para%yz_tile(0, 0))
          RETURN
       END IF
 
@@ -2131,6 +2139,31 @@ CONTAINS
                pw_grid%para%yz_lin(ir, ip) = yzp(1, ir, ip) + ny*(yzp(2, ir, ip) - 1)
             END DO
          END DO
+
+         increasing = .TRUE.
+         DO ip = 0, SIZE(yzp, 3) - 1
+            DO ir = 2, nyzray(ip)
+               IF (pw_grid%para%yz_lin(ir, ip) <= pw_grid%para%yz_lin(ir - 1, ip)) increasing = .FALSE.
+            END DO
+         END DO
+         IF (increasing) THEN
+            ntiles = (ny*pw_grid%npts(3) - 1)/yz_tile_size + 1
+            ALLOCATE (pw_grid%para%yz_tile(ntiles + 1, 0:SIZE(yzp, 3) - 1))
+            DO ip = 0, SIZE(yzp, 3) - 1
+               ir = 1
+               DO it = 1, ntiles
+                  ! first ray at or after the start (it - 1)*yz_tile_size + 1 of tile it
+                  DO WHILE (ir <= nyzray(ip))
+                     IF (pw_grid%para%yz_lin(ir, ip) > (it - 1)*yz_tile_size) EXIT
+                     ir = ir + 1
+                  END DO
+                  pw_grid%para%yz_tile(it, ip) = ir
+               END DO
+               pw_grid%para%yz_tile(ntiles + 1, ip) = nyzray(ip) + 1
+            END DO
+         ELSE
+            ALLOCATE (pw_grid%para%yz_tile(0, 0))
+         END IF
       END ASSOCIATE
 
    END SUBROUTINE pw_grid_create_yz_lin
@@ -2280,6 +2313,9 @@ CONTAINS
                END IF
                IF (ALLOCATED(pw_grid%para%yz_lin)) THEN
                   DEALLOCATE (pw_grid%para%yz_lin)
+               END IF
+               IF (ALLOCATED(pw_grid%para%yz_tile)) THEN
+                  DEALLOCATE (pw_grid%para%yz_tile)
                END IF
                IF (ALLOCATED(pw_grid%para%nyzray)) THEN
                   DEALLOCATE (pw_grid%para%nyzray)

@@ -1122,6 +1122,7 @@ CONTAINS
 
       INTEGER                                            :: in_offset, my_id, num_rows, out_offset, &
                                                             scal_offset
+      LOGICAL                                            :: rescale
       TYPE(C_PTR)                                        :: fftw_plan
 #if defined(__FFTW3)
       COMPLEX(KIND=dp), DIMENSION(:), POINTER            :: zin_slice, zout_slice
@@ -1131,6 +1132,7 @@ CONTAINS
 
       my_id = 0
       num_rows = plan%m
+      rescale = scale /= 1.0_dp
 
 #if defined(__FFTW3)
       IF (plan%m <= 1) THEN
@@ -1138,15 +1140,23 @@ CONTAINS
          CALL C_F_POINTER(C_LOC(zin(1)), zin_slice, [plan%n*plan%m])
          CALL C_F_POINTER(C_LOC(zout(1)), zout_slice, [plan%n*plan%m])
          CALL dfftw_execute_dft(plan%fftw_plan, zin_slice, zout_slice)
-         IF (scale /= 1.0_dp) CALL zdscal(plan%n*plan%m, scale, zout, 1)
+         IF (rescale) CALL zdscal(plan%n*plan%m, scale, zout, 1)
          RETURN
       END IF
+      ! A plan made for one thread covers all rows: the work of thread 0 of the
+      ! parallel region below, without starting the region.
+!$    IF (plan%num_threads_needed <= 1 .AND. .NOT. plan%need_alt_plan) THEN
+!$       stat = 1
+!$       CALL dfftw_execute_dft(plan%fftw_plan, zin(1:1), zout(1:1))
+!$       IF (rescale) CALL zdscal(plan%n*plan%num_rows, scale, zout(1:1), 1)
+!$       RETURN
+!$    END IF
 #endif
 
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP          PRIVATE(my_id,num_rows,in_offset,out_offset,scal_offset,fftw_plan), &
 !$OMP          SHARED(zin,zout), &
-!$OMP          SHARED(plan,scale,stat)
+!$OMP          SHARED(plan,scale,rescale,stat)
 !$    my_id = omp_get_thread_num()
 
 !$    if (my_id < plan%num_threads_needed) then
@@ -1181,7 +1191,7 @@ CONTAINS
 ! all threads need to meet at this barrier
 !$OMP BARRIER
 !$    if (my_id < plan%num_threads_needed) then
-         IF (scale /= 1.0_dp) CALL zdscal(plan%n*num_rows, scale, zout(scal_offset:scal_offset), 1)
+         IF (rescale) CALL zdscal(plan%n*num_rows, scale, zout(scal_offset:scal_offset), 1)
 !$    end if
 
 #else

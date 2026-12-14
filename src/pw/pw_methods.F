@@ -425,8 +425,7 @@ CONTAINS
 
             CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_gather_p'
 
-            COMPLEX(KIND=dp), DIMENSION(:), CONTIGUOUS, POINTER :: c1d
-            INTEGER                                            :: gpt, handle, idx, l, m, mn, n
+            INTEGER                                            :: gpt, handle, l, m, mn, n
 
             CALL timeset(routineN, handle)
 
@@ -436,32 +435,7 @@ CONTAINS
 
             IF (ghatmap_fits(pw%pw_grid, c, 1)) THEN
                ! Precomputed linear ray index replaces the ghat -> map -> yzq lookups.
-               c1d(1:SIZE(c)) => c
-               ASSOCIATE (gmap => pw%pw_grid%g_hatmap, ngpts => SIZE(pw%pw_grid%gsq))
-                  IF (PRESENT(scale)) THEN
-!$OMP PARALLEL DO DEFAULT(NONE) &
-!$OMP             PRIVATE(idx) &
-!$OMP             SHARED(c1d, pw, scale)
-                     DO gpt = 1, ngpts
-                        idx = gmap(gpt, 1) + 1
-                        #:if kind=="c1d"
-                           pw%array(gpt) = CMPLX(scale*REAL(c1d(idx), KIND=dp), scale*AIMAG(c1d(idx)), KIND=dp)
-                        #:else
-                           pw%array(gpt) = scale*${type2type("c1d(idx)", "c3d", kind)}$
-                        #:endif
-                     END DO
-!$OMP END PARALLEL DO
-                  ELSE
-!$OMP PARALLEL DO DEFAULT(NONE) &
-!$OMP             PRIVATE(idx) &
-!$OMP             SHARED(c1d, pw)
-                     DO gpt = 1, ngpts
-                        idx = gmap(gpt, 1) + 1
-                        pw%array(gpt) = ${type2type("c1d(idx)", "c3d", kind)}$
-                     END DO
-!$OMP END PARALLEL DO
-                  END IF
-               END ASSOCIATE
+               CALL pw_gather_map_${kind}$ (SIZE(pw%pw_grid%gsq), pw%pw_grid%g_hatmap(:, 1), c, pw%array, scale)
                CALL timestop(handle)
                RETURN
             END IF
@@ -519,9 +493,7 @@ CONTAINS
 
             CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_scatter_p'
 
-            COMPLEX(KIND=dp), DIMENSION(:), CONTIGUOUS, POINTER :: c1d
-            INTEGER                                            :: gpt, handle, idx, l, m, mn, n, &
-                                                                  nmaps
+            INTEGER                                            :: gpt, handle, l, m, mn, n, nmaps
 
             CALL timeset(routineN, handle)
 
@@ -541,49 +513,12 @@ CONTAINS
             IF (ghatmap_fits(pw%pw_grid, c, nmaps)) THEN
                ! Precomputed linear ray index replaces the ghat -> map -> yzq lookups,
                ! in the same pass order (positive map, then HALFSPACE negative map).
-               c1d(1:SIZE(c)) => c
-               ASSOCIATE (gmap => pw%pw_grid%g_hatmap, ngpts => SIZE(pw%pw_grid%gsq))
-                  IF (PRESENT(scale)) THEN
-!$OMP PARALLEL DO DEFAULT(NONE) &
-!$OMP             PRIVATE(idx) &
-!$OMP             SHARED(c1d, pw, scale)
-                     DO gpt = 1, ngpts
-                        idx = gmap(gpt, 1) + 1
-                        c1d(idx) = ${type2type("scale*pw%array(gpt)", kind, "c3d")}$
-                     END DO
-!$OMP END PARALLEL DO
-                  ELSE
-!$OMP PARALLEL DO DEFAULT(NONE) &
-!$OMP             PRIVATE(idx) &
-!$OMP             SHARED(c1d, pw)
-                     DO gpt = 1, ngpts
-                        idx = gmap(gpt, 1) + 1
-                        c1d(idx) = ${type2type("pw%array(gpt)", kind, "c3d")}$
-                     END DO
-!$OMP END PARALLEL DO
-                  END IF
-                  IF (nmaps == 2) THEN
-                     IF (PRESENT(scale)) THEN
-!$OMP PARALLEL DO DEFAULT(NONE) &
-!$OMP             PRIVATE(idx) &
-!$OMP             SHARED(c1d, pw, scale)
-                        DO gpt = 1, ngpts
-                           idx = gmap(gpt, 2) + 1
-                           c1d(idx) = scale*#{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw%array(gpt)", kind, "c3d")}$)
-                        END DO
-!$OMP END PARALLEL DO
-                     ELSE
-!$OMP PARALLEL DO DEFAULT(NONE) &
-!$OMP             PRIVATE(idx) &
-!$OMP             SHARED(c1d, pw)
-                        DO gpt = 1, ngpts
-                           idx = gmap(gpt, 2) + 1
-                           c1d(idx) = #{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw%array(gpt)", kind, "c3d")}$)
-                        END DO
-!$OMP END PARALLEL DO
-                     END IF
-                  END IF
-               END ASSOCIATE
+               CALL pw_scatter_map_${kind}$ (SIZE(pw%pw_grid%gsq), pw%pw_grid%g_hatmap(:, 1), pw%array, c, &
+                                             .FALSE., scale)
+               IF (nmaps == 2) THEN
+                  CALL pw_scatter_map_${kind}$ (SIZE(pw%pw_grid%gsq), pw%pw_grid%g_hatmap(:, 2), pw%array, c, &
+                                                .TRUE., scale)
+               END IF
                CALL timestop(handle)
                RETURN
             END IF
@@ -655,6 +590,96 @@ CONTAINS
             CALL timestop(handle)
 
          END SUBROUTINE pw_scatter_p_${kind}$
+
+! **************************************************************************************************
+!> \brief pw = c(gmap) for the 0-based linear ray indices gmap of the g-vectors, with an
+!>        optional scale applied to the real and imaginary parts.
+!> \param ngpts number of g-vectors
+!> \param gmap 0-based index into c of each g-vector
+!> \param c rays, as one contiguous array
+!> \param pw coefficients
+!> \param scale ...
+! **************************************************************************************************
+         SUBROUTINE pw_gather_map_${kind}$ (ngpts, gmap, c, pw, scale)
+            INTEGER, INTENT(IN)                                :: ngpts
+            INTEGER, DIMENSION(ngpts), INTENT(IN)              :: gmap
+            COMPLEX(KIND=dp), DIMENSION(0:*), INTENT(IN)       :: c
+            ${type.split(",")[0]}$, DIMENSION(ngpts), INTENT(INOUT) :: pw
+            REAL(KIND=dp), INTENT(IN), OPTIONAL                :: scale
+
+            INTEGER                                            :: gpt
+
+            IF (PRESENT(scale)) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw, scale)
+               DO gpt = 1, ngpts
+                  #:if kind=="c1d"
+                     pw(gpt) = CMPLX(scale*REAL(c(gmap(gpt)), KIND=dp), scale*AIMAG(c(gmap(gpt))), KIND=dp)
+                  #:else
+                     pw(gpt) = scale*${type2type("c(gmap(gpt))", "c3d", kind)}$
+                  #:endif
+               END DO
+!$OMP END PARALLEL DO
+            ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw)
+               DO gpt = 1, ngpts
+                  pw(gpt) = ${type2type("c(gmap(gpt))", "c3d", kind)}$
+               END DO
+!$OMP END PARALLEL DO
+            END IF
+
+         END SUBROUTINE pw_gather_map_${kind}$
+
+! **************************************************************************************************
+!> \brief c(gmap) = pw (or its complex conjugate for the negative HALFSPACE map), with an
+!>        optional scale, for the 0-based linear ray indices gmap of the g-vectors.
+!> \param ngpts number of g-vectors
+!> \param gmap 0-based index into c of each g-vector
+!> \param pw coefficients
+!> \param c rays, as one contiguous array
+!> \param negative map of -G: store the complex conjugate
+!> \param scale ...
+! **************************************************************************************************
+         SUBROUTINE pw_scatter_map_${kind}$ (ngpts, gmap, pw, c, negative, scale)
+            INTEGER, INTENT(IN)                                :: ngpts
+            INTEGER, DIMENSION(ngpts), INTENT(IN)              :: gmap
+            ${type.split(",")[0]}$, DIMENSION(ngpts), INTENT(IN) :: pw
+            COMPLEX(KIND=dp), DIMENSION(0:*), INTENT(INOUT)    :: c
+            LOGICAL, INTENT(IN)                                :: negative
+            REAL(KIND=dp), INTENT(IN), OPTIONAL                :: scale
+
+            INTEGER                                            :: gpt
+
+            IF (.NOT. negative) THEN
+               IF (PRESENT(scale)) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw, scale)
+                  DO gpt = 1, ngpts
+                     c(gmap(gpt)) = ${type2type("scale*pw(gpt)", kind, "c3d")}$
+                  END DO
+!$OMP END PARALLEL DO
+               ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw)
+                  DO gpt = 1, ngpts
+                     c(gmap(gpt)) = ${type2type("pw(gpt)", kind, "c3d")}$
+                  END DO
+!$OMP END PARALLEL DO
+               END IF
+            ELSE
+               IF (PRESENT(scale)) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw, scale)
+                  DO gpt = 1, ngpts
+                     c(gmap(gpt)) = scale*#{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw(gpt)", kind, "c3d")}$)
+                  END DO
+!$OMP END PARALLEL DO
+               ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw)
+                  DO gpt = 1, ngpts
+                     c(gmap(gpt)) = #{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw(gpt)", kind, "c3d")}$)
+                  END DO
+!$OMP END PARALLEL DO
+               END IF
+            END IF
+
+         END SUBROUTINE pw_scatter_map_${kind}$
       #:endif
    #:endfor
 
@@ -1501,7 +1526,8 @@ CONTAINS
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                         pw1%pw_grid%para%bo, debug=test, &
-                                                        yz_lin=pw1%pw_grid%para%yz_lin, scale_out=gscale)
+                                                        yz_lin=pw1%pw_grid%para%yz_lin, &
+                                                        yz_tile=pw1%pw_grid%para%yz_tile, scale_out=gscale)
                                           ELSE
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%bo, debug=test)
@@ -1526,7 +1552,8 @@ CONTAINS
                                                 CALL fft3d(FWFFT, n, gin=grays, rs_group=pw1%pw_grid%para%group, &
                                                            yzp=pw1%pw_grid%para%yzp, nyzray=pw1%pw_grid%para%nyzray, &
                                                            bo=pw1%pw_grid%para%bo, debug=test, &
-                                                           yz_lin=pw1%pw_grid%para%yz_lin, r3d=pw1%array, scale_out=gscale)
+                                                           yz_lin=pw1%pw_grid%para%yz_lin, &
+                                                           yz_tile=pw1%pw_grid%para%yz_tile, r3d=pw1%array, scale_out=gscale)
                                              ELSE
 !..   prepare input
                                                 nloc = pw1%pw_grid%npts_local
@@ -1558,7 +1585,8 @@ CONTAINS
                                              CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                         pw1%pw_grid%para%bo, debug=test, &
-                                                        yz_lin=pw1%pw_grid%para%yz_lin)
+                                                        yz_lin=pw1%pw_grid%para%yz_lin, &
+                                                        yz_tile=pw1%pw_grid%para%yz_tile)
                                           ELSE
                                              CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%bo, debug=test)
@@ -1584,7 +1612,8 @@ CONTAINS
                                                 CALL fft3d(BWFFT, n, gin=grays, rs_group=pw1%pw_grid%para%group, &
                                                            yzp=pw1%pw_grid%para%yzp, nyzray=pw1%pw_grid%para%nyzray, &
                                                            bo=pw1%pw_grid%para%bo, debug=test, &
-                                                           yz_lin=pw1%pw_grid%para%yz_lin, r3d=pw2%array)
+                                                           yz_lin=pw1%pw_grid%para%yz_lin, &
+                                                           yz_tile=pw1%pw_grid%para%yz_tile, r3d=pw2%array)
                                              ELSE
                                                 nloc = pw2%pw_grid%npts_local
                                                 CALL fft_c3d_buffer_get(nloc, c_in, c_in_leased)
