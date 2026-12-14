@@ -245,9 +245,12 @@ CONTAINS
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :, :), POINTER                     :: thetas_h
       INTEGER                                            :: fft_type_cur, handle, i, i_grid, idir, &
-                                                            iok, ispin, nl_type, np, nspin, &
-                                                            plan_style_cur, s, tid
+                                                            iok, ispin, ix, nl_type, np, nspin, &
+                                                            nx_loc, ny, nz, plan_style_cur, s, tid
       INTEGER(int_4), ALLOCATABLE                        :: spline_bin(:)
+      INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
+         TARGET                                          :: spline_bin_t
+      INTEGER(int_4), CONTIGUOUS, DIMENSION(:), POINTER  :: spline_bin_t1d
       INTEGER, DIMENSION(1:3)                            :: hi, lo
       LOGICAL                                            :: alltoall_sgl_cur, have_drho, &
                                                             same_xc_grid, stream_thetas, use_r2c, &
@@ -256,6 +259,15 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dq0_dgradrho, dq0_drho, hpot, potential, &
                                                             q0, rho
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: drho, thetas
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :), &
+         TARGET                                          :: dq0_dgradrho_t, dq0_drho_t, hpot_t, &
+                                                            potential_t, q0_t, rho_t
+      REAL(KIND=dp), ALLOCATABLE, &
+         DIMENSION(:, :, :, :), TARGET                   :: drho_t
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: dq0_dgradrho_t1d, dq0_drho_t1d, q0_t1d, &
+                                                            rho_t1d
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
+         POINTER                                         :: drho_t2d
       REAL(KIND=dp), CONTIGUOUS, POINTER                 :: theta_r(:), tmp_r1d(:), vxc_r1d(:)
       TYPE(pw_c1d_gs_type)                               :: div_g, rho_tot_g, tmp_g, vxc_g
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: thetas_g
@@ -295,11 +307,206 @@ CONTAINS
       CALL pw_pool%create_pw(tmp_g)
       CALL pw_pool%create_pw(tmp_r)
 
+      grid => tmp_g%pw_grid
+      same_xc_grid = ASSOCIATED(xc_pw_pool)
+      IF (same_xc_grid) same_xc_grid = ASSOCIATED(pw_pool%pw_grid, xc_pw_pool%pw_grid)
+      IF (same_xc_grid) same_xc_grid = .NOT. grid%spherical
+
+      use_r2c = .FALSE.
+      fft_type_cur = 0
+      alltoall_sgl_cur = .FALSE.
+      plan_style_cur = 1
+#if defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
+      CALL fft_get_config(ftype=fft_type_cur, a2a_sgl=alltoall_sgl_cur, pstyle=plan_style_cur)
+      use_r2c = (fft_type_cur == 3) .AND. (.NOT. alltoall_sgl_cur) .AND. &
+                grid%orthorhombic .AND. (grid%grid_span == FULLSPACE) .AND. (.NOT. grid%spherical) .AND. &
+                (grid%para%mode == PW_MODE_DISTRIBUTED) .AND. (.NOT. grid%para%blocked) .AND. &
+                (grid%para%group%num_pe == para_env%num_pe) .AND. &
+                stream_thetas .AND. same_xc_grid
+      IF (use_r2c .AND. grid%npts_local(1) > 0) THEN
+         use_r2c = (grid%npts_local(2) == grid%npts(2)) .AND. (grid%npts_local(3) == grid%npts(3))
+      END IF
+      iok = MERGE(1, 0, use_r2c)
+      CALL grid%para%group%min(iok)
+      use_r2c = (iok == 1)
+#else
+      MARK_USED(fft_type_cur)
+      MARK_USED(alltoall_sgl_cur)
+      MARK_USED(plan_style_cur)
+      MARK_USED(iok)
+      MARK_USED(tid)
+#endif
+
       ! total density and its gradient; all three are linear in the spin densities,
       ! so the spins are summed in reciprocal space first
       np = SIZE(tmp_r%array)
+      lo(:) = LBOUND(tmp_r%array)
+      hi(:) = UBOUND(tmp_r%array)
       have_drho = .FALSE.
       IF (PRESENT(drho_tot)) have_drho = ALLOCATED(drho_tot)
+
+      IF (use_r2c) THEN
+         nx_loc = grid%npts_local(1)
+         ny = grid%npts(2)
+         nz = grid%npts(3)
+
+         CALL pw_pool%create_pw(rho_tot_g)
+         CALL pw_transfer(rho_g(1), rho_tot_g)
+         DO ispin = 2, nspin
+            CALL pw_transfer(rho_g(ispin), tmp_g)
+            CALL pw_axpy(tmp_g, rho_tot_g)
+         END DO
+         CALL pw_transfer(rho_tot_g, tmp_r)
+
+         ! Single tiled transpose (nx_loc, ny, nz) -> (nz, ny, nx_loc) into rho_t
+         ALLOCATE (rho_t(nz, ny, nx_loc))
+         CALL transpose_xyz_to_zyx(nx_loc, ny, nz, tmp_r%array, rho_t)
+
+         ALLOCATE (drho_t(nz, ny, nx_loc, 3))
+         IF (have_drho) THEN
+            CPASSERT(SIZE(drho_tot, 1) == np .AND. SIZE(drho_tot, 2) == 3)
+            CALL MOVE_ALLOC(drho_tot, drho)
+            DO idir = 1, 3
+               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, drho(:, idir), drho_t(:, :, :, idir))
+            END DO
+            DEALLOCATE (drho)
+         ELSE
+            DO idir = 1, 3
+               CALL pw_copy_derive(rho_tot_g, tmp_g, idir)
+               CALL pw_transfer(tmp_g, tmp_r)
+               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, tmp_r%array, drho_t(:, :, :, idir))
+            END DO
+         END IF
+         CALL pw_pool%give_back_pw(rho_tot_g)
+         CALL pw_pool%give_back_pw(tmp_r)
+         CALL pw_pool%give_back_pw(tmp_g)
+         grid => pw_pool%pw_grid
+
+         NULLIFY (rho_t1d, drho_t2d, q0_t1d, dq0_drho_t1d, dq0_dgradrho_t1d, spline_bin_t1d)
+         IF (energy_only) THEN
+            ALLOCATE (q0_t(nz, ny, nx_loc))
+            IF (np > 0) THEN
+               rho_t1d(1:np) => rho_t
+               drho_t2d(1:np, 1:3) => drho_t
+               q0_t1d(1:np) => q0_t
+               CALL get_q0_on_grid_eo_vdw(rho_t1d, drho_t2d, q0_t1d, dispersion_env)
+               NULLIFY (rho_t1d, drho_t2d, q0_t1d)
+            END IF
+            DEALLOCATE (drho_t)
+         ELSE
+            ALLOCATE (q0_t(nz, ny, nx_loc), dq0_drho_t(nz, ny, nx_loc), dq0_dgradrho_t(nz, ny, nx_loc))
+            IF (np > 0) THEN
+               rho_t1d(1:np) => rho_t
+               drho_t2d(1:np, 1:3) => drho_t
+               q0_t1d(1:np) => q0_t
+               dq0_drho_t1d(1:np) => dq0_drho_t
+               dq0_dgradrho_t1d(1:np) => dq0_dgradrho_t
+               CALL get_q0_on_grid_vdw(rho_t1d, drho_t2d, q0_t1d, dq0_drho_t1d, dq0_dgradrho_t1d, &
+                                       dispersion_env)
+               NULLIFY (rho_t1d, drho_t2d, q0_t1d, dq0_drho_t1d, dq0_dgradrho_t1d)
+            END IF
+         END IF
+
+         CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur)
+         ALLOCATE (spline_bin_t(nz, ny, nx_loc))
+         IF (np > 0) THEN
+            q0_t1d(1:np) => q0_t
+            spline_bin_t1d(1:np) => spline_bin_t
+            CALL spline_intervals(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d)
+            NULLIFY (q0_t1d, spline_bin_t1d)
+         END IF
+
+         NULLIFY (rr_h, sbuf_h, thetas_h)
+         CALL fftw_alloc(rr_h, [MAX(1, dispersion_env%r2c_plan%send_total)])
+         CALL fftw_alloc(sbuf_h, [MAX(1, dispersion_env%r2c_plan%recv_total)])
+         CALL fftw_alloc(thetas_h, [dispersion_env%r2c_plan%nx, &
+                                    dispersion_env%r2c_plan%nray_alloc, dispersion_env%nqs])
+         ALLOCATE (pbuf(0:dispersion_env%r2c_plan%nthreads - 1))
+         IF (nx_loc > 0) THEN
+            DO tid = 0, dispersion_env%r2c_plan%nthreads - 1
+               CALL fftw_alloc(pbuf(tid)%r_pl, [nz, ny])
+               CALL fftw_alloc(pbuf(tid)%c_pl, [dispersion_env%r2c_plan%nz_h, ny])
+            END DO
+         END IF
+
+         DO i = 1, dispersion_env%nqs
+            CALL vdw_r2c_fw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
+                                dispersion_env%d2y_dx2, q0_t, rho_t, spline_bin_t, i, &
+                                pbuf, rr_h, sbuf_h, thetas_h(:, :, i))
+         END DO
+         ! Early free: rho_t is no longer needed after the forward theta sweep
+         DEALLOCATE (rho_t)
+
+         CALL vdW_energy_half(thetas_h, dispersion_env%r2c_plan, grid, dispersion_env, Ec_nl, energy_only)
+         CALL para_env%sum(Ec_nl)
+         edispersion = Ec_nl
+
+         IF (energy_only) THEN
+            CALL fftw_dealloc(thetas_h)
+            DEALLOCATE (q0_t, spline_bin_t)
+         ELSE
+            ALLOCATE (potential_t(nz, ny, nx_loc), hpot_t(nz, ny, nx_loc))
+            IF (np > 0) THEN
+               q0_t1d(1:np) => q0_t
+               spline_bin_t1d(1:np) => spline_bin_t
+               CALL spline_intervals_backward(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d)
+               NULLIFY (q0_t1d, spline_bin_t1d)
+            END IF
+            IF (nx_loc > 0) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) NUM_THREADS(dispersion_env%r2c_plan%nthreads) &
+!$OMP             SHARED(nx_loc, potential_t, hpot_t) PRIVATE(ix) SCHEDULE(STATIC)
+               DO ix = 1, nx_loc
+                  potential_t(:, :, ix) = 0.0_dp
+                  hpot_t(:, :, ix) = 0.0_dp
+               END DO
+!$OMP END PARALLEL DO
+            END IF
+            DO i = 1, dispersion_env%nqs
+               CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
+                                   dispersion_env%d2y_dx2, q0_t, dq0_drho_t, dq0_dgradrho_t, &
+                                   spline_bin_t, i, thetas_h(:, :, i), sbuf_h, rr_h, pbuf, &
+                                   potential_t, hpot_t)
+            END DO
+            CALL fftw_dealloc(thetas_h)
+            ! Early free: spline/q0 arrays are no longer needed before div(hpot * grad rho)
+            DEALLOCATE (q0_t, dq0_drho_t, dq0_dgradrho_t, spline_bin_t)
+
+            ! -div(hpot * grad rho) in half-spectrum R2C/C2R, accumulated into potential_t
+            CALL vdw_r2c_div_hpot(dispersion_env%r2c_plan, grid, hpot_t, drho_t, potential_t, &
+                                  pbuf, rr_h, sbuf_h)
+            DEALLOCATE (hpot_t, drho_t)
+
+            ! Single tiled transpose back (nz, ny, nx_loc) -> (nx_loc, ny, nz), adding to vxc_rho
+            DO ispin = 1, nspin
+               CPASSERT(ALL(LBOUND(vxc_rho(ispin)%array) == lo))
+               CPASSERT(ALL(UBOUND(vxc_rho(ispin)%array) == hi))
+               CALL transpose_zyx_add_to_xyz(nx_loc, ny, nz, potential_t, vxc_rho(ispin)%array)
+            END DO
+            DEALLOCATE (potential_t)
+         END IF
+
+         IF (nx_loc > 0) THEN
+            DO tid = 0, dispersion_env%r2c_plan%nthreads - 1
+               CALL fftw_dealloc(pbuf(tid)%r_pl)
+               CALL fftw_dealloc(pbuf(tid)%c_pl)
+            END DO
+         END IF
+         DEALLOCATE (pbuf)
+         CALL fftw_dealloc(rr_h)
+         CALL fftw_dealloc(sbuf_h)
+         IF (ALLOCATED(rho_t)) DEALLOCATE (rho_t)
+         IF (ALLOCATED(drho_t)) DEALLOCATE (drho_t)
+         IF (ALLOCATED(q0_t)) DEALLOCATE (q0_t)
+         IF (ALLOCATED(dq0_drho_t)) DEALLOCATE (dq0_drho_t)
+         IF (ALLOCATED(dq0_dgradrho_t)) DEALLOCATE (dq0_dgradrho_t)
+         IF (ALLOCATED(spline_bin_t)) DEALLOCATE (spline_bin_t)
+         IF (ALLOCATED(potential_t)) DEALLOCATE (potential_t)
+         IF (ALLOCATED(hpot_t)) DEALLOCATE (hpot_t)
+         IF (ALLOCATED(drho)) DEALLOCATE (drho)
+         CALL timestop(handle)
+         RETURN
+      END IF
+
       IF (have_drho) THEN
          ! the gradient the XC part computed from the same rho_g on this grid
          CPASSERT(SIZE(drho_tot, 1) == np .AND. SIZE(drho_tot, 2) == 3)
@@ -310,8 +517,6 @@ CONTAINS
       END IF
       ! the point index s of rho, drho, thetas, potential and hpot is the storage order of tmp_r
       tmp_r1d(1:np) => tmp_r%array
-      lo(:) = LBOUND(tmp_r%array)
-      hi(:) = UBOUND(tmp_r%array)
       CALL pw_pool%create_pw(rho_tot_g)
       CALL pw_transfer(rho_g(1), rho_tot_g)
       DO ispin = 2, nspin
@@ -380,118 +585,6 @@ CONTAINS
       !! thetas are stored in reciprocal space as  theta_i(k) because this is the way they are used later
       !! for the convolution (equation 11 of SOLER).
       !! --------------------------------------------------------------------------------------------------
-      grid => tmp_g%pw_grid
-      same_xc_grid = ASSOCIATED(xc_pw_pool)
-      IF (same_xc_grid) same_xc_grid = ASSOCIATED(pw_pool%pw_grid, xc_pw_pool%pw_grid)
-      IF (same_xc_grid) same_xc_grid = .NOT. grid%spherical
-
-      use_r2c = .FALSE.
-      fft_type_cur = 0
-      alltoall_sgl_cur = .FALSE.
-      plan_style_cur = 1
-#if defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
-      CALL fft_get_config(ftype=fft_type_cur, a2a_sgl=alltoall_sgl_cur, pstyle=plan_style_cur)
-      use_r2c = (fft_type_cur == 3) .AND. (.NOT. alltoall_sgl_cur) .AND. &
-                grid%orthorhombic .AND. (grid%grid_span == FULLSPACE) .AND. (.NOT. grid%spherical) .AND. &
-                (grid%para%mode == PW_MODE_DISTRIBUTED) .AND. (.NOT. grid%para%blocked) .AND. &
-                (grid%para%group%num_pe == para_env%num_pe) .AND. &
-                stream_thetas .AND. same_xc_grid
-      IF (use_r2c .AND. grid%npts_local(1) > 0) THEN
-         use_r2c = (grid%npts_local(2) == grid%npts(2)) .AND. (grid%npts_local(3) == grid%npts(3))
-      END IF
-      iok = MERGE(1, 0, use_r2c)
-      CALL grid%para%group%min(iok)
-      use_r2c = (iok == 1)
-#else
-      MARK_USED(fft_type_cur)
-      MARK_USED(alltoall_sgl_cur)
-      MARK_USED(plan_style_cur)
-      MARK_USED(iok)
-      MARK_USED(tid)
-#endif
-
-      IF (use_r2c) THEN
-         CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur)
-         ALLOCATE (spline_bin(np))
-         CALL spline_intervals(dispersion_env%q_mesh, q0, spline_bin)
-         theta_r => tmp_r1d
-
-         NULLIFY (rr_h, sbuf_h, thetas_h)
-         CALL fftw_alloc(rr_h, [MAX(1, dispersion_env%r2c_plan%send_total)])
-         CALL fftw_alloc(sbuf_h, [MAX(1, dispersion_env%r2c_plan%recv_total)])
-         CALL fftw_alloc(thetas_h, [dispersion_env%r2c_plan%nx, &
-                                    dispersion_env%r2c_plan%nray_alloc, dispersion_env%nqs])
-         ALLOCATE (pbuf(0:dispersion_env%r2c_plan%nthreads - 1))
-         IF (dispersion_env%r2c_plan%nx_loc > 0) THEN
-            DO tid = 0, dispersion_env%r2c_plan%nthreads - 1
-               CALL fftw_alloc(pbuf(tid)%r_pl, [dispersion_env%r2c_plan%nz, dispersion_env%r2c_plan%ny])
-               CALL fftw_alloc(pbuf(tid)%c_pl, [dispersion_env%r2c_plan%nz_h, dispersion_env%r2c_plan%ny])
-            END DO
-         END IF
-
-         DO i = 1, dispersion_env%nqs
-            CALL spline_theta_channel(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, rho, &
-                                      spline_bin, i, theta_r)
-            CALL vdw_r2c_fw_1ch(dispersion_env%r2c_plan, tmp_r%array, pbuf, rr_h, sbuf_h, &
-                                thetas_h(:, :, i))
-         END DO
-
-         CALL vdW_energy_half(thetas_h, dispersion_env%r2c_plan, grid, dispersion_env, Ec_nl, energy_only)
-         CALL para_env%sum(Ec_nl)
-         edispersion = Ec_nl
-
-         IF (energy_only) THEN
-            CALL fftw_dealloc(thetas_h)
-            DEALLOCATE (q0)
-         ELSE
-            ALLOCATE (potential(np), hpot(np))
-            CALL spline_intervals_backward(dispersion_env%q_mesh, q0, spline_bin)
-            potential = 0.0_dp
-            hpot = 0.0_dp
-            DO i = 1, dispersion_env%nqs
-               CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, thetas_h(:, :, i), sbuf_h, rr_h, &
-                                   pbuf, tmp_r%array)
-               CALL accumulate_vdw_potential(dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0, &
-                                             dq0_drho, dq0_dgradrho, spline_bin, i, theta_r, potential, hpot)
-            END DO
-            CALL fftw_dealloc(thetas_h)
-
-            ! -div(hpot * grad rho) in half-spectrum R2C/C2R (3 FW + 1 BW)
-            CALL vdw_r2c_div_hpot(dispersion_env%r2c_plan, grid, hpot, drho, tmp_r, &
-                                  pbuf, rr_h, sbuf_h)
-
-            DO ispin = 1, nspin
-               CPASSERT(ALL(LBOUND(vxc_rho(ispin)%array) == lo))
-               CPASSERT(ALL(UBOUND(vxc_rho(ispin)%array) == hi))
-               vxc_r1d(1:np) => vxc_rho(ispin)%array
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, potential, vxc_r1d)
-               DO s = 1, np
-                  vxc_r1d(s) = vxc_r1d(s) + (potential(s) + tmp_r1d(s))
-               END DO
-!$OMP END PARALLEL DO
-               NULLIFY (vxc_r1d)
-            END DO
-            DEALLOCATE (q0, dq0_drho, dq0_dgradrho, potential, hpot)
-         END IF
-
-         IF (dispersion_env%r2c_plan%nx_loc > 0) THEN
-            DO tid = 0, dispersion_env%r2c_plan%nthreads - 1
-               CALL fftw_dealloc(pbuf(tid)%r_pl)
-               CALL fftw_dealloc(pbuf(tid)%c_pl)
-            END DO
-         END IF
-         DEALLOCATE (pbuf)
-         CALL fftw_dealloc(rr_h)
-         CALL fftw_dealloc(sbuf_h)
-         DEALLOCATE (spline_bin)
-         NULLIFY (theta_r)
-         NULLIFY (tmp_r1d)
-         CALL pw_pool%give_back_pw(tmp_r)
-         CALL pw_pool%give_back_pw(tmp_g)
-         DEALLOCATE (rho, drho)
-         CALL timestop(handle)
-         RETURN
-      END IF
 
       ALLOCATE (thetas_g(dispersion_env%nqs))
       IF (stream_thetas) THEN
@@ -1046,18 +1139,107 @@ CONTAINS
    END SUBROUTINE vdw_r2c_plan_ensure
 
 ! **************************************************************************************************
-!> \brief Forward 3D half-Z R2C FFT for one real-space channel -> g_2d(nx, nray_alloc).
+!> \brief Cache-blocked OMP transpose from (nx_loc, ny, nz) to (nz, ny, nx_loc).
+!> \param nx_loc local X slab thickness
+!> \param ny global Y grid points
+!> \param nz global Z grid points
+!> \param src contiguous input slab in (nx_loc, ny, nz) storage order
+!> \param dst contiguous output slab in (nz, ny, nx_loc) storage order
+! **************************************************************************************************
+   SUBROUTINE transpose_xyz_to_zyx(nx_loc, ny, nz, src, dst)
+      INTEGER, INTENT(IN)                                :: nx_loc, ny, nz
+      REAL(KIND=dp), DIMENSION(nx_loc, ny, nz), &
+         INTENT(IN)                                      :: src
+      REAL(KIND=dp), DIMENSION(nz, ny, nx_loc), &
+         INTENT(OUT)                                     :: dst
+
+      INTEGER, PARAMETER                                 :: tile = 16
+
+      INTEGER                                            :: ix, ix0, ix1, iy, iz, iz0, iz1
+
+      IF (nx_loc <= 0 .OR. ny <= 0 .OR. nz <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(src, dst, nx_loc, ny, nz) &
+!$OMP             PRIVATE(iy, iz0, iz1, ix0, ix1, ix, iz) SCHEDULE(STATIC)
+      DO iy = 1, ny
+         DO iz0 = 1, nz, tile
+            iz1 = MIN(iz0 + tile - 1, nz)
+            DO ix0 = 1, nx_loc, tile
+               ix1 = MIN(ix0 + tile - 1, nx_loc)
+               DO ix = ix0, ix1
+                  DO iz = iz0, iz1
+                     dst(iz, iy, ix) = src(ix, iy, iz)
+                  END DO
+               END DO
+            END DO
+         END DO
+      END DO
+!$OMP END PARALLEL DO
+
+   END SUBROUTINE transpose_xyz_to_zyx
+
+! **************************************************************************************************
+!> \brief Cache-blocked OMP transpose-add from (nz, ny, nx_loc) into (nx_loc, ny, nz).
+!> \param nx_loc local X slab thickness
+!> \param ny global Y grid points
+!> \param nz global Z grid points
+!> \param src contiguous input slab in (nz, ny, nx_loc) storage order
+!> \param dst contiguous target slab in (nx_loc, ny, nz) storage order (accumulated in place)
+! **************************************************************************************************
+   SUBROUTINE transpose_zyx_add_to_xyz(nx_loc, ny, nz, src, dst)
+      INTEGER, INTENT(IN)                                :: nx_loc, ny, nz
+      REAL(KIND=dp), DIMENSION(nz, ny, nx_loc), &
+         INTENT(IN)                                      :: src
+      REAL(KIND=dp), DIMENSION(nx_loc, ny, nz), &
+         INTENT(INOUT)                                   :: dst
+
+      INTEGER, PARAMETER                                 :: tile = 16
+
+      INTEGER                                            :: ix, ix0, ix1, iy, iz, iz0, iz1
+
+      IF (nx_loc <= 0 .OR. ny <= 0 .OR. nz <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(src, dst, nx_loc, ny, nz) &
+!$OMP             PRIVATE(iy, iz0, iz1, ix0, ix1, iz, ix) SCHEDULE(STATIC)
+      DO iy = 1, ny
+         DO iz0 = 1, nz, tile
+            iz1 = MIN(iz0 + tile - 1, nz)
+            DO ix0 = 1, nx_loc, tile
+               ix1 = MIN(ix0 + tile - 1, nx_loc)
+               DO iz = iz0, iz1
+                  DO ix = ix0, ix1
+                     dst(ix, iy, iz) = dst(ix, iy, iz) + src(iz, iy, ix)
+                  END DO
+               END DO
+            END DO
+         END DO
+      END DO
+!$OMP END PARALLEL DO
+
+   END SUBROUTINE transpose_zyx_add_to_xyz
+
+! **************************************************************************************************
+!> \brief Fused spline theta evaluation + forward 3D half-Z R2C FFT for one channel -> g_2d.
+!>        Evaluates each X-plane directly into thread-local r_pl(nz, ny) from transposed arrays.
 !>        Unnormalized (scale = 1.0); normalization by 1/N is applied in G space.
 !> \param plan cached R2C plan
-!> \param r_3d local real-space slab (nx_loc, ny, nz)
+!> \param q_mesh spline knots
+!> \param d2y_dx2 second derivatives of spline basis
+!> \param q0_t transposed q0(nz, ny, nx_loc)
+!> \param rho_t transposed total density rho(nz, ny, nx_loc)
+!> \param spline_bin_t transposed forward spline bin indices(nz, ny, nx_loc)
+!> \param channel spline channel index (1..nqs)
 !> \param pbuf thread-local aligned 2D scratch buffers
 !> \param rr_h packed send buffer
 !> \param sbuf_h received X-ray buffer
 !> \param g_2d half-spectrum output (nx, nray_alloc)
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_fw_1ch(plan, r_3d, pbuf, rr_h, sbuf_h, g_2d)
+   SUBROUTINE vdw_r2c_fw_1ch(plan, q_mesh, d2y_dx2, q0_t, rho_t, spline_bin_t, channel, &
+                             pbuf, rr_h, sbuf_h, g_2d)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: r_3d
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: q_mesh
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: q0_t, rho_t
+      INTEGER(int_4), DIMENSION(:, :, :), INTENT(IN)     :: spline_bin_t
+      INTEGER, INTENT(IN)                                :: channel
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
          INTENT(INOUT)                                   :: pbuf
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
@@ -1071,11 +1253,14 @@ CONTAINS
          DIMENSION(:), POINTER                           :: c_flat
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), POINTER                        :: c_pl
-      INTEGER                                            :: base, handle, ip, ix, iy, iz, nr, &
-                                                            num_pe, nx_loc, ny, nz, nz_h, ro, &
-                                                            stat, tid
+      INTEGER                                            :: base, handle, hi, ip, ix, iy, iz, lo, &
+                                                            nqs, nr, num_pe, nx_loc, ny, nz, nz_h, &
+                                                            ro, stat, tid
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl
+      REAL(KIND=dp)                                      :: a, b, c, const, d, dx, q0_val, val, &
+                                                            x_end, y_hi, y_lo
+      REAL(KIND=dp), DIMENSION(SIZE(q_mesh)-1)           :: dx2_6, dx_lo
 
       CALL timeset(routineN, handle)
 
@@ -1084,11 +1269,19 @@ CONTAINS
       nz = plan%nz
       nz_h = plan%nz_h
       num_pe = plan%num_pe
+      nqs = SIZE(q_mesh)
+      x_end = q_mesh(nqs)
+      DO lo = 1, nqs - 1
+         dx_lo(lo) = q_mesh(lo + 1) - q_mesh(lo)
+         dx2_6(lo) = dx_lo(lo)*dx_lo(lo)/6.0_dp
+      END DO
 
       IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, r_3d, pbuf, rr_h, nx_loc, ny, nz, nz_h, num_pe) &
-!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro)
+!$OMP          SHARED(plan, q_mesh, d2y_dx2, q0_t, rho_t, spline_bin_t, channel, pbuf, rr_h, &
+!$OMP                 nx_loc, ny, nz, nz_h, num_pe, nqs, x_end, dx_lo, dx2_6) &
+!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, lo, hi, q0_val, dx, const, &
+!$OMP                  A, b, c, d, y_lo, y_hi, val, ip, nr, base, ro)
          tid = 0
 !$       tid = omp_get_thread_num()
          r_pl => pbuf(tid)%r_pl
@@ -1098,7 +1291,24 @@ CONTAINS
          DO ix = 1, nx_loc
             DO iy = 1, ny
                DO iz = 1, nz
-                  r_pl(iz, iy) = r_3d(ix, iy, iz)
+                  lo = spline_bin_t(iz, iy, ix)
+                  q0_val = q0_t(iz, iy, ix)
+                  IF (q0_val == x_end .AND. lo == nqs - 1) THEN
+                     val = MERGE(1.0_dp, 0.0_dp, channel == nqs)
+                     r_pl(iz, iy) = val*rho_t(iz, iy, ix)
+                     CYCLE
+                  END IF
+                  hi = lo + 1
+                  dx = dx_lo(lo)
+                  const = dx2_6(lo)
+                  a = (q_mesh(hi) - q0_val)/dx
+                  b = (q0_val - q_mesh(lo))/dx
+                  c = (a**3 - a)*const
+                  d = (b**3 - b)*const
+                  y_lo = MERGE(1.0_dp, 0.0_dp, channel == lo)
+                  y_hi = MERGE(1.0_dp, 0.0_dp, channel == hi)
+                  val = a*y_lo + b*y_hi + (c*d2y_dx2(channel, lo) + d*d2y_dx2(channel, hi))
+                  r_pl(iz, iy) = val*rho_t(iz, iy, ix)
                END DO
             END DO
             CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl, c_pl)
@@ -1128,23 +1338,38 @@ CONTAINS
    END SUBROUTINE vdw_r2c_fw_1ch
 
 ! **************************************************************************************************
-!> \brief Backward 3D half-Z C2R FFT for one half-spectrum channel g_2d(nx, nray_alloc) -> r_3d.
+!> \brief Backward 3D half-Z C2R FFT + fused potential/hpot accumulation for one channel.
+!>        Accumulates each X-plane directly from thread-local r_pl(nz, ny) into transposed arrays.
 !> \param plan cached R2C plan
+!> \param q_mesh spline knots
+!> \param d2y_dx2 second derivatives of spline basis
+!> \param q0_t transposed q0(nz, ny, nx_loc)
+!> \param dq0_drho_t transposed dq0_drho(nz, ny, nx_loc)
+!> \param dq0_dgradrho_t transposed dq0_dgradrho(nz, ny, nx_loc)
+!> \param spline_bin_t transposed backward spline bin indices(nz, ny, nx_loc)
+!> \param channel spline channel index (1..nqs, ascending order)
 !> \param g_2d half-spectrum input (nx, nray_alloc)
 !> \param sbuf_h X-ray send buffer
 !> \param rr_h received YZ buffer
 !> \param pbuf thread-local aligned 2D scratch buffers
-!> \param r_3d local real-space slab output (nx_loc, ny, nz)
+!> \param potential_t transposed accumulated potential(nz, ny, nx_loc)
+!> \param hpot_t transposed accumulated gradient prefactor(nz, ny, nx_loc)
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_bw_1ch(plan, g_2d, sbuf_h, rr_h, pbuf, r_3d)
+   SUBROUTINE vdw_r2c_bw_1ch(plan, q_mesh, d2y_dx2, q0_t, dq0_drho_t, dq0_dgradrho_t, &
+                             spline_bin_t, channel, g_2d, sbuf_h, rr_h, pbuf, potential_t, hpot_t)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: q_mesh
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: q0_t, dq0_drho_t, dq0_dgradrho_t
+      INTEGER(int_4), DIMENSION(:, :, :), INTENT(IN)     :: spline_bin_t
+      INTEGER, INTENT(IN)                                :: channel
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), INTENT(INOUT)                  :: g_2d
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:), INTENT(INOUT)                     :: sbuf_h, rr_h
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
          INTENT(INOUT)                                   :: pbuf
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: r_3d
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT)   :: potential_t, hpot_t
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_bw_1ch'
 
@@ -1152,11 +1377,15 @@ CONTAINS
          DIMENSION(:), POINTER                           :: c_flat
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), POINTER                        :: c_pl
-      INTEGER                                            :: base, handle, ip, ix, iy, iz, nr, &
-                                                            nray_loc, num_pe, nx, nx_loc, ny, nz, &
-                                                            nz_h, pitch_loc, ro, stat, tid
+      INTEGER                                            :: base, handle, hi, ip, ix, iy, iz, lo, &
+                                                            nqs, nr, nray_loc, num_pe, nx, nx_loc, &
+                                                            ny, nz, nz_h, pitch_loc, ro, stat, tid
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl
+      REAL(KIND=dp)                                      :: a, b, c, d, dP_dq0, dq, dq_6, e, f, P, &
+                                                            prefactor, q0_val, u_val, x_end, y_hi, &
+                                                            y_lo
+      REAL(KIND=dp), DIMENSION(SIZE(q_mesh)-1)           :: dq_6_lo, dq_lo
 
       CALL timeset(routineN, handle)
 
@@ -1168,6 +1397,12 @@ CONTAINS
       num_pe = plan%num_pe
       nray_loc = plan%nray_loc
       pitch_loc = plan%pitch_loc
+      nqs = SIZE(q_mesh)
+      x_end = q_mesh(nqs)
+      DO lo = 1, nqs - 1
+         dq_lo(lo) = q_mesh(lo + 1) - q_mesh(lo)
+         dq_6_lo(lo) = dq_lo(lo)/6.0_dp
+      END DO
 
       IF (nray_loc > 0) THEN
          CALL fft_1dm(plan%plan_x_bw, g_2d, sbuf_h, 1.0_dp, stat)
@@ -1185,8 +1420,11 @@ CONTAINS
 
       IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, rr_h, pbuf, r_3d, nx_loc, ny, nz, nz_h, num_pe) &
-!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro)
+!$OMP          SHARED(plan, q_mesh, d2y_dx2, q0_t, dq0_drho_t, dq0_dgradrho_t, spline_bin_t, &
+!$OMP                 channel, rr_h, pbuf, potential_t, hpot_t, nx_loc, ny, nz, nz_h, num_pe, &
+!$OMP                 nqs, x_end, dq_lo, dq_6_lo) &
+!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro, lo, hi, &
+!$OMP                  q0_val, u_val, dq, dq_6, A, b, c, d, e, f, y_lo, y_hi, dP_dq0, P, prefactor)
          tid = 0
 !$       tid = omp_get_thread_num()
          r_pl => pbuf(tid)%r_pl
@@ -1202,9 +1440,35 @@ CONTAINS
                c_flat(ro + 1:ro + nr) = rr_h(base + 1:base + nr)
             END DO
             CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl)
-            DO iz = 1, nz
-               DO iy = 1, ny
-                  r_3d(ix, iy, iz) = r_pl(iz, iy)
+            DO iy = 1, ny
+               DO iz = 1, nz
+                  u_val = r_pl(iz, iy)
+                  lo = spline_bin_t(iz, iy, ix)
+                  q0_val = q0_t(iz, iy, ix)
+                  IF (q0_val == x_end .AND. lo == nqs - 1) THEN
+                     IF (dq0_drho_t(iz, iy, ix) == 0.0_dp .AND. dq0_dgradrho_t(iz, iy, ix) == 0.0_dp) THEN
+                        IF (channel == nqs) potential_t(iz, iy, ix) = potential_t(iz, iy, ix) + u_val
+                        CYCLE
+                     END IF
+                  END IF
+                  hi = lo + 1
+                  dq = dq_lo(lo)
+                  dq_6 = dq_6_lo(lo)
+                  a = (q_mesh(hi) - q0_val)/dq
+                  b = (q0_val - q_mesh(lo))/dq
+                  c = (a**3 - a)*dq*dq_6
+                  d = (b**3 - b)*dq*dq_6
+                  e = (3.0_dp*a**2 - 1.0_dp)*dq_6
+                  f = (3.0_dp*b**2 - 1.0_dp)*dq_6
+                  y_lo = MERGE(1.0_dp, 0.0_dp, channel == lo)
+                  y_hi = MERGE(1.0_dp, 0.0_dp, channel == hi)
+                  dP_dq0 = (y_hi - y_lo)/dq - e*d2y_dx2(channel, lo) + f*d2y_dx2(channel, hi)
+                  P = a*y_lo + b*y_hi + c*d2y_dx2(channel, lo) + d*d2y_dx2(channel, hi)
+                  potential_t(iz, iy, ix) = potential_t(iz, iy, ix) + u_val*(P + dP_dq0*dq0_drho_t(iz, iy, ix))
+                  prefactor = u_val*dP_dq0*dq0_dgradrho_t(iz, iy, ix)
+                  IF (q0_val /= x_end) THEN
+                     hpot_t(iz, iy, ix) = hpot_t(iz, iy, ix) + prefactor
+                  END IF
                END DO
             END DO
          END DO
@@ -1380,23 +1644,24 @@ CONTAINS
    END SUBROUTINE vdW_energy_half
 
 ! **************************************************************************************************
-!> \brief Half-spectrum R2C/C2R evaluation of -div(hpot * drho) into tmp_r.
-!>        Zeroes only the Nyquist axis component on even axes so C2R matches Re(BWFFT(-i*G*F)).
+!> \brief Half-spectrum R2C/C2R evaluation of -div(hpot_t * drho_t), accumulated into potential_t.
+!>        Fuses hpot_t * drho_t directly into thread-local r_pl(nz, ny) per X-plane and zeroes only
+!>        the Nyquist axis component on even axes so C2R matches Re(BWFFT(-i*G*F)).
 !> \param plan cached R2C plan
 !> \param grid plane-wave grid
-!> \param hpot gradient prefactor on local real-space points
-!> \param drho total density gradient (np, 3)
-!> \param tmp_r real-space scratch / output buffer
+!> \param hpot_t transposed gradient prefactor(nz, ny, nx_loc)
+!> \param drho_t transposed total density gradient(nz, ny, nx_loc, 3)
+!> \param potential_t transposed potential(nz, ny, nx_loc), updated in place with -div(hpot*drho)
 !> \param pbuf thread-local aligned 2D scratch buffers
 !> \param rr_h packed MPI send/recv buffer
 !> \param sbuf_h X-ray buffer
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_div_hpot(plan, grid, hpot, drho, tmp_r, pbuf, rr_h, sbuf_h)
+   SUBROUTINE vdw_r2c_div_hpot(plan, grid, hpot_t, drho_t, potential_t, pbuf, rr_h, sbuf_h)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       TYPE(pw_grid_type), INTENT(IN)                     :: grid
-      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: hpot
-      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: drho
-      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: tmp_r
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: hpot_t
+      REAL(KIND=dp), DIMENSION(:, :, :, :), INTENT(IN)   :: drho_t
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT)   :: potential_t
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
          INTENT(INOUT)                                   :: pbuf
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
@@ -1406,22 +1671,28 @@ CONTAINS
 
       COMPLEX(KIND=C_DOUBLE_COMPLEX)                     :: z
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:, :), POINTER                        :: div_h, tmp_h
-      INTEGER :: g_ray, handle, idir, iray, ix, iy0, iz_h0, j, kx, kx_eff, ky, ky_eff, kz_eff, np, &
-         nray_loc, nx, ny, nyq_x, nyq_y, nyq_z, nz, nz_h, ray_off_loc, s
+         DIMENSION(:), POINTER                           :: c_flat
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :), POINTER                        :: c_pl, div_h, tmp_h
+      INTEGER :: base, g_ray, handle, idir, ip, iray, ix, iy, iy0, iz, iz_h0, j, kx, kx_eff, ky, &
+         ky_eff, kz_eff, nr, nray_loc, num_pe, nx, nx_loc, ny, nyq_x, nyq_y, nyq_z, nz, nz_h, &
+         pitch_loc, ray_off_loc, ro, stat, tid
       INTEGER(KIND=int_8)                                :: ngpts
+      REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
+         POINTER                                         :: r_pl
       REAL(KIND=dp)                                      :: b_vec(3, 3), g_scaled, inv_N
-      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: tmp_r1d
 
       CALL timeset(routineN, handle)
 
       nx = plan%nx
+      nx_loc = plan%nx_loc
       ny = plan%ny
       nz = plan%nz
       nz_h = plan%nz_h
+      num_pe = plan%num_pe
       nray_loc = plan%nray_loc
+      pitch_loc = plan%pitch_loc
       ray_off_loc = plan%ray_off(plan%my_pos)
-      np = SIZE(tmp_r%array)
 
       ngpts = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
       inv_N = 1.0_dp/REAL(ngpts, KIND=dp)
@@ -1433,23 +1704,48 @@ CONTAINS
       nyq_y = MERGE(-ny/2, HUGE(1), MOD(ny, 2) == 0)
       nyq_z = MERGE(nz/2, HUGE(1), MOD(nz, 2) == 0)
 
-      NULLIFY (div_h, tmp_h, tmp_r1d)
+      NULLIFY (div_h, tmp_h)
       CALL fftw_alloc(div_h, [nx, plan%nray_alloc])
       CALL fftw_alloc(tmp_h, [nx, plan%nray_alloc])
       div_h = z_zero
 
       DO idir = 1, 3
-         tmp_r1d(1:np) => tmp_r%array
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(np, tmp_r1d, hpot, drho, idir) PRIVATE(s)
-         DO s = 1, np
-            tmp_r1d(s) = hpot(s)*drho(s, idir)
-         END DO
-!$OMP END PARALLEL DO
-         NULLIFY (tmp_r1d)
+         IF (nx_loc > 0) THEN
+!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
+!$OMP          SHARED(plan, hpot_t, drho_t, idir, pbuf, rr_h, nx_loc, ny, nz, nz_h, num_pe) &
+!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro)
+            tid = 0
+!$          tid = omp_get_thread_num()
+            r_pl => pbuf(tid)%r_pl
+            c_pl => pbuf(tid)%c_pl
+            c_flat(1:nz_h*ny) => c_pl
+!$OMP DO SCHEDULE(STATIC)
+            DO ix = 1, nx_loc
+               DO iy = 1, ny
+                  DO iz = 1, nz
+                     r_pl(iz, iy) = hpot_t(iz, iy, ix)*drho_t(iz, iy, ix, idir)
+                  END DO
+               END DO
+               CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl, c_pl)
+               DO ip = 0, num_pe - 1
+                  nr = plan%nray_h(ip)
+                  IF (nr == 0) CYCLE
+                  base = plan%sdispl(ip) + plan%pitch_h(ip)*(ix - 1)
+                  ro = plan%ray_off(ip)
+                  rr_h(base + 1:base + nr) = c_flat(ro + 1:ro + nr)
+                  IF (plan%pitch_h(ip) > nr) THEN
+                     rr_h(base + nr + 1:base + plan%pitch_h(ip)) = z_zero
+                  END IF
+               END DO
+            END DO
+!$OMP END DO
+!$OMP END PARALLEL
+         END IF
 
-         CALL vdw_r2c_fw_1ch(plan, tmp_r%array, pbuf, rr_h, sbuf_h, tmp_h)
+         CALL plan%group%alltoall(rr_h, plan%scount, plan%sdispl, sbuf_h, plan%rcount, plan%rdispl)
 
          IF (nray_loc > 0) THEN
+            CALL fft_1dm(plan%plan_x_fw, sbuf_h, tmp_h, 1.0_dp, stat)
 !$OMP PARALLEL DO DEFAULT(NONE) &
 !$OMP             SHARED(nray_loc, ray_off_loc, nx, ny, nz_h, nyq_x, nyq_y, nyq_z, &
 !$OMP                    b_vec, idir, inv_N, tmp_h, div_h) &
@@ -1479,7 +1775,48 @@ CONTAINS
          END IF
       END DO
 
-      CALL vdw_r2c_bw_1ch(plan, div_h, sbuf_h, rr_h, pbuf, tmp_r%array)
+      IF (nray_loc > 0) THEN
+         CALL fft_1dm(plan%plan_x_bw, div_h, sbuf_h, 1.0_dp, stat)
+         IF (pitch_loc > nray_loc) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(nx, nray_loc, pitch_loc, sbuf_h) PRIVATE(ix, base)
+            DO ix = 1, nx
+               base = pitch_loc*(ix - 1)
+               sbuf_h(base + nray_loc + 1:base + pitch_loc) = z_zero
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+      END IF
+
+      CALL plan%group%alltoall(sbuf_h, plan%rcount, plan%rdispl, rr_h, plan%scount, plan%sdispl)
+
+      IF (nx_loc > 0) THEN
+!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
+!$OMP          SHARED(plan, rr_h, pbuf, potential_t, nx_loc, ny, nz, nz_h, num_pe) &
+!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, iy, iz, ip, nr, base, ro)
+         tid = 0
+!$       tid = omp_get_thread_num()
+         r_pl => pbuf(tid)%r_pl
+         c_pl => pbuf(tid)%c_pl
+         c_flat(1:nz_h*ny) => c_pl
+!$OMP DO SCHEDULE(STATIC)
+         DO ix = 1, nx_loc
+            DO ip = 0, num_pe - 1
+               nr = plan%nray_h(ip)
+               IF (nr == 0) CYCLE
+               base = plan%sdispl(ip) + plan%pitch_h(ip)*(ix - 1)
+               ro = plan%ray_off(ip)
+               c_flat(ro + 1:ro + nr) = rr_h(base + 1:base + nr)
+            END DO
+            CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl)
+            DO iy = 1, ny
+               DO iz = 1, nz
+                  potential_t(iz, iy, ix) = potential_t(iz, iy, ix) + r_pl(iz, iy)
+               END DO
+            END DO
+         END DO
+!$OMP END DO
+!$OMP END PARALLEL
+      END IF
 
       CALL fftw_dealloc(div_h)
       CALL fftw_dealloc(tmp_h)
