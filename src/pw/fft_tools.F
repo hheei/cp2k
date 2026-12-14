@@ -301,7 +301,8 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: displs, rcounts
       INTEGER(KIND=int_4)                                :: my_nbytes, my_nwords, rbytes
       INTEGER(KIND=int_4), ALLOCATABLE, DIMENSION(:)     :: all_nbytes, recvbuf, sendbuf
-      INTEGER(KIND=int_8)                                :: max_words, rwords, total_words
+      INTEGER(KIND=int_8)                                :: alloc_len, max_words, rwords, &
+                                                            total_words
       LOGICAL                                            :: do_export, do_gather, import_ok, &
                                                             overflow
 
@@ -336,6 +337,10 @@ CONTAINS
          DO irank = 1, para_env%num_pe
             rbytes = all_nbytes(irank)
             IF (rbytes > 0_int_4) THEN
+               IF (INT(rbytes, KIND=int_8) >= INT(HUGE(0), KIND=int_8)) THEN
+                  overflow = .TRUE.
+                  EXIT
+               END IF
                rwords = (INT(rbytes, KIND=int_8) + 3_int_8)/4_int_8
                IF (total_words > max_words - rwords) THEN
                   overflow = .TRUE.
@@ -388,13 +393,15 @@ CONTAINS
          DO irank = 1, para_env%num_pe
             rbytes = all_nbytes(irank)
             IF (irank - 1 == para_env%source .OR. rbytes <= 0_int_4) CYCLE
-            ALLOCATE (remote_wisdom(rbytes + 1))
+            alloc_len = INT(rbytes, KIND=int_8) + 1_int_8
+            CPASSERT(alloc_len > 1_int_8 .AND. alloc_len <= INT(HUGE(0), KIND=int_8))
+            ALLOCATE (remote_wisdom(alloc_len))
             DO i = 1, rbytes
                iw = displs(irank) + (i - 1)/4 + 1
                ib = MOD(i - 1, 4)*8
                remote_wisdom(i) = CHAR(IBITS(recvbuf(iw), ib, 8), KIND=C_CHAR)
             END DO
-            remote_wisdom(rbytes + 1) = C_NULL_CHAR
+            remote_wisdom(alloc_len) = C_NULL_CHAR
             CALL fftw3_import_wisdom_from_string(remote_wisdom, import_ok)
             IF (.NOT. import_ok) nfailed = nfailed + 1
             DEALLOCATE (remote_wisdom)

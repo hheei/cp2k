@@ -10,9 +10,18 @@
  *        imaginary parts) for the real-space side of the plane-wave FFTs.
  ******************************************************************************/
 
+#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <complex.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #if defined(__AVX512F__) || defined(__AVX2__)
 #include <immintrin.h>
@@ -224,6 +233,153 @@ void cp2k_unpack_c2r_pair_dp(const int64_t n,
       b[i] = v[1];
     }
   }
+}
+
+static int cp2k_effective_access(const char *path, const int mode) {
+#if defined(AT_EACCESS) && defined(AT_FDCWD)
+  return faccessat(AT_FDCWD, path, mode, AT_EACCESS);
+#else
+  return access(path, mode);
+#endif
+}
+
+/*******************************************************************************
+ * \brief Check whether path can be opened for writing without creating it.
+ ******************************************************************************/
+int cp2k_path_can_write(const char *path) {
+  if (path == NULL || path[0] == '\0') {
+    return 0;
+  }
+
+  size_t cur_len = strlen(path);
+  char *cur = (char *)malloc(cur_len + 1);
+  if (cur == NULL) {
+    return 0;
+  }
+  memcpy(cur, path, cur_len + 1);
+
+  int ok = 0;
+  const int max_hops = 40;
+  for (int hop = 0; hop <= max_hops; hop++) {
+    cur_len = strlen(cur);
+    if (cur_len == 0 || cur[cur_len - 1] == '/') {
+      ok = 0;
+      break;
+    }
+
+    struct stat st;
+    if (lstat(cur, &st) == 0) {
+      if (S_ISLNK(st.st_mode)) {
+        if (hop == max_hops) {
+          ok = 0;
+          break;
+        }
+        size_t cap = (st.st_size > 0 && (size_t)st.st_size < (size_t)65536)
+                         ? ((size_t)st.st_size + 2)
+                         : (size_t)256;
+        char *link_buf = NULL;
+        ssize_t nread = -1;
+        for (;;) {
+          char *tmp = (char *)realloc(link_buf, cap);
+          if (tmp == NULL) {
+            free(link_buf);
+            link_buf = NULL;
+            break;
+          }
+          link_buf = tmp;
+          nread = readlink(cur, link_buf, cap - 1);
+          if (nread < 0) {
+            free(link_buf);
+            link_buf = NULL;
+            break;
+          }
+          if ((size_t)nread < cap - 1) {
+            link_buf[nread] = '\0';
+            break;
+          }
+          if (cap > ((size_t)1 << 20)) {
+            free(link_buf);
+            link_buf = NULL;
+            break;
+          }
+          cap *= 2;
+        }
+        if (link_buf == NULL || nread == 0) {
+          free(link_buf);
+          ok = 0;
+          break;
+        }
+
+        char *next = NULL;
+        if (link_buf[0] == '/') {
+          next = link_buf;
+        } else {
+          const char *slash = strrchr(cur, '/');
+          if (slash == NULL) {
+            next = link_buf;
+          } else {
+            const size_t prefix_len = (size_t)(slash - cur) + 1;
+            const size_t target_len = (size_t)nread;
+            next = (char *)malloc(prefix_len + target_len + 1);
+            if (next != NULL) {
+              memcpy(next, cur, prefix_len);
+              memcpy(next + prefix_len, link_buf, target_len + 1);
+            }
+            free(link_buf);
+          }
+        }
+        if (next == NULL) {
+          ok = 0;
+          break;
+        }
+        free(cur);
+        cur = next;
+        continue;
+      }
+
+      if (S_ISDIR(st.st_mode)) {
+        ok = 0;
+      } else {
+        ok = (cp2k_effective_access(cur, W_OK) == 0) ? 1 : 0;
+      }
+      break;
+    }
+
+    if (errno != ENOENT) {
+      ok = 0;
+      break;
+    }
+
+    const char *slash = strrchr(cur, '/');
+    const char *dir = ".";
+    char *dir_buf = NULL;
+    if (slash != NULL) {
+      if (slash == cur) {
+        dir = "/";
+      } else {
+        const size_t dir_len = (size_t)(slash - cur);
+        dir_buf = (char *)malloc(dir_len + 1);
+        if (dir_buf == NULL) {
+          ok = 0;
+          break;
+        }
+        memcpy(dir_buf, cur, dir_len);
+        dir_buf[dir_len] = '\0';
+        dir = dir_buf;
+      }
+    }
+
+    struct stat dst;
+    ok = (stat(dir, &dst) == 0 && S_ISDIR(dst.st_mode) &&
+          cp2k_effective_access(dir, W_OK | X_OK) == 0)
+             ? 1
+             : 0;
+    free(dir_buf);
+    break;
+  }
+
+  free(cur);
+  return ok;
 }
 
 // EOF

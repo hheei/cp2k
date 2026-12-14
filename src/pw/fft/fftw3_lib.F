@@ -57,6 +57,12 @@ MODULE fftw3_lib
          TYPE(C_PTR), VALUE                                 :: str
          INTEGER(KIND=C_SIZE_T)                             :: len
       END FUNCTION c_strlen
+
+      FUNCTION cp2k_path_can_write(path) RESULT(can_write) BIND(C, NAME="cp2k_path_can_write")
+         IMPORT :: C_CHAR, C_INT
+         CHARACTER(KIND=C_CHAR), DIMENSION(*), INTENT(IN)   :: path
+         INTEGER(KIND=C_INT)                                :: can_write
+      END FUNCTION cp2k_path_can_write
    END INTERFACE
 #endif
 
@@ -409,17 +415,20 @@ CONTAINS
       LOGICAL                                            :: can_export
 
 #if defined(__FFTW3)
-      INTEGER                                            :: istat, iunit
+      CHARACTER(LEN=1, KIND=C_CHAR), ALLOCATABLE, &
+         DIMENSION(:)                                    :: path_c
+      INTEGER                                            :: i, nlen
 
       can_export = .FALSE.
-      IF (LEN_TRIM(wisdom_file) == 0) RETURN
-      iunit = get_unit_number()
-      OPEN (UNIT=iunit, FILE=wisdom_file, STATUS="UNKNOWN", FORM="FORMATTED", &
-            POSITION="APPEND", ACTION="WRITE", IOSTAT=istat)
-      IF (istat == 0) THEN
-         CLOSE (iunit)
-         can_export = .TRUE.
-      END IF
+      nlen = LEN_TRIM(wisdom_file)
+      IF (nlen == 0) RETURN
+      ALLOCATE (path_c(nlen + 1))
+      DO i = 1, nlen
+         path_c(i) = wisdom_file(i:i)
+      END DO
+      path_c(nlen + 1) = C_NULL_CHAR
+      can_export = (cp2k_path_can_write(path_c) /= 0_C_INT)
+      DEALLOCATE (path_c)
 #else
       can_export = .FALSE.
       MARK_USED(wisdom_file)

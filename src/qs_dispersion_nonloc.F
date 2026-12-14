@@ -147,7 +147,8 @@ CONTAINS
 
       CHARACTER(LEN=default_path_length)                 :: filename
       INTEGER                                            :: funit, handle, nqs, nr_points, q1_i, q2_i
-      INTEGER(KIND=int_8)                                :: table_size, vdw_type
+      INTEGER(KIND=int_8)                                :: max_table_size, nqs2, nqs8, &
+                                                            nr_pts8, table_size, vdw_type
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: phi
 
       CALL timeset(routineN, handle)
@@ -179,8 +180,14 @@ CONTAINS
          CPASSERT(nqs >= 2)
          CALL para_env%bcast(nr_points)
          CPASSERT(nr_points >= 0)
-         table_size = INT(nqs, KIND=int_8)*INT(nqs, KIND=int_8)*INT(nr_points + 1, KIND=int_8)
-         CPASSERT(table_size <= INT(HUGE(0), KIND=int_8))
+         max_table_size = INT(HUGE(0), KIND=int_8)
+         nqs8 = INT(nqs, KIND=int_8)
+         nr_pts8 = INT(nr_points, KIND=int_8) + 1_int_8
+         CPASSERT(nqs8 <= max_table_size/nqs8)
+         nqs2 = nqs8*nqs8
+         CPASSERT(nr_pts8 <= max_table_size/nqs2)
+         table_size = nqs2*nr_pts8
+         CPASSERT(table_size <= max_table_size)
          CALL para_env%bcast(dispersion_env%r_max)
          ALLOCATE (dispersion_env%q_mesh(nqs), dispersion_env%kernel(nqs, nqs, 0:nr_points), &
                    dispersion_env%d2phi_dk2(nqs, nqs, 0:nr_points))
