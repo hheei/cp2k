@@ -148,6 +148,10 @@ CONTAINS
 !> \param calc_potential if the basic components of the arguments
 !>        should be kept in rho set (a basic component is for example drho
 !>        when with lda a functional needs norm_drho)
+!> \param gs_vxc the sets are only used for the first derivatives of a ground-state
+!>        potential and released before rho_r changes (xc_vxc_pw_create): drops inputs
+!>        whose derivatives vanish and, without density smoothing, lets the rho set
+!>        point to rho_r instead of copying it. Defaults to false.
 !> \author fawzi
 !> \note
 !>      if any of the functionals is gradient corrected the full gradient is
@@ -155,7 +159,7 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE xc_rho_set_and_dset_create(rho_set, deriv_set, deriv_order, &
                                          rho_r, rho_g, tau, xc_section, pw_pool, &
-                                         weights, calc_potential)
+                                         weights, calc_potential, gs_vxc)
 
       TYPE(xc_rho_set_type)                              :: rho_set
       TYPE(xc_derivative_set_type)                       :: deriv_set
@@ -166,11 +170,12 @@ CONTAINS
       TYPE(pw_pool_type), POINTER                        :: pw_pool
       TYPE(pw_r3d_rs_type), POINTER                      :: weights
       LOGICAL, INTENT(in)                                :: calc_potential
+      LOGICAL, INTENT(in), OPTIONAL                      :: gs_vxc
 
       CHARACTER(len=*), PARAMETER :: routineN = 'xc_rho_set_and_dset_create'
 
       INTEGER                                            :: handle, nspins
-      LOGICAL                                            :: lsd
+      LOGICAL                                            :: lsd, my_gs_vxc
       TYPE(xc_derivative_type), POINTER                  :: deriv_att
       TYPE(cp_sll_xc_deriv_type), POINTER                :: pos
       TYPE(section_vals_type), POINTER                   :: xc_fun_sections
@@ -183,6 +188,8 @@ CONTAINS
 
       nspins = SIZE(rho_r)
       lsd = (nspins /= 1)
+      my_gs_vxc = .FALSE.
+      IF (PRESENT(gs_vxc)) my_gs_vxc = gs_vxc
 
       xc_fun_sections => section_vals_get_subs_vals(xc_section, "XC_FUNCTIONAL")
 
@@ -198,10 +205,10 @@ CONTAINS
 
       ! Calculate density stuff, for example the gradient of rho, according to the functional needs
       CALL xc_rho_set_update(rho_set, rho_r, rho_g, tau, &
-                             xc_functionals_get_needs(xc_fun_sections, lsd, calc_potential), &
+                             xc_functionals_get_needs(xc_fun_sections, lsd, calc_potential, gs_vxc=my_gs_vxc), &
                              section_get_ival(xc_section, "XC_GRID%XC_DERIV"), &
                              section_get_ival(xc_section, "XC_GRID%XC_SMOOTH_RHO"), &
-                             pw_pool)
+                             pw_pool, borrow_rho_r=my_gs_vxc)
 
       ! Calculate values of the functional on the grid
       CALL xc_functionals_eval(xc_fun_sections, &
@@ -463,6 +470,9 @@ CONTAINS
 !>        (sum over spins) as drho_tot(s, idir), s the storage order of the local grid,
 !>        when it is computed for the functional with XC_DERIV PW and no density
 !>        smoothing; left unallocated otherwise
+!> \param gs_vxc the potential of a ground-state density (default): the rho_set may skip
+!>        norm_drho where no functional needs it and may borrow rho_r; .FALSE. for the
+!>        numerical second derivatives
 !> \par History
 !>      JGH (13-Jun-2002): adaptation to new functionals
 !>      Fawzi (11.2002): drho_g(1:3)->drho_g
@@ -477,7 +487,7 @@ CONTAINS
 !>      energy should be kept consistent with xc_exc_calc
 ! **************************************************************************************************
    SUBROUTINE xc_vxc_pw_create(vxc_rho, vxc_tau, exc, rho_r, rho_g, tau, xc_section, weights, &
-                               pw_pool, compute_virial, virial_xc, exc_r, drho_tot)
+                               pw_pool, compute_virial, virial_xc, exc_r, drho_tot, gs_vxc)
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_rho, vxc_tau
       REAL(KIND=dp), INTENT(out)                         :: exc
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r, tau
@@ -490,6 +500,7 @@ CONTAINS
       TYPE(pw_r3d_rs_type), INTENT(INOUT), OPTIONAL      :: exc_r
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
          INTENT(INOUT), OPTIONAL                         :: drho_tot
+      LOGICAL, INTENT(IN), OPTIONAL                      :: gs_vxc
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'xc_vxc_pw_create'
       INTEGER, DIMENSION(2), PARAMETER :: norm_drho_spin_name = [deriv_norm_drhoa, deriv_norm_drhob]
@@ -500,10 +511,12 @@ CONTAINS
       INTEGER, DIMENSION(2, 3)                           :: bo
       LOGICAL                                            :: dealloc_pw_to_deriv, has_laplace, &
                                                             has_tau, lsd, use_virial, has_gradient, &
-                                                            has_derivs, has_rho, dealloc_pw_to_deriv_rho
+                                                            has_derivs, has_rho, dealloc_pw_to_deriv_rho, &
+                                                            negated, my_gs_vxc
       REAL(KIND=dp)                                      :: density_smooth_cut_range, drho_cutoff, &
                                                             rho_cutoff
-      REAL(kind=dp), DIMENSION(:, :, :), POINTER         :: deriv_data, norm_drho, norm_drho_spin, &
+      REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         POINTER                                         :: deriv_data, norm_drho, norm_drho_spin, &
                                                             rho, rhoa, rhob
       REAL(KIND=dp), CONTIGUOUS, POINTER                 :: a1d(:), b1d(:)
       TYPE(cp_3d_r_cp_type), DIMENSION(3)                :: drho_set, drhoa_set, drhob_set
@@ -518,6 +531,8 @@ CONTAINS
 
       CALL timeset(routineN, handle)
       NULLIFY (norm_drho_spin, norm_drho, pos)
+      my_gs_vxc = .TRUE.
+      IF (PRESENT(gs_vxc)) my_gs_vxc = gs_vxc
 
       pw_grid => rho_r(1)%pw_grid
 
@@ -542,7 +557,7 @@ CONTAINS
                                       deriv_order=1, rho_r=rho_r, rho_g=rho_g, tau=tau, &
                                       xc_section=xc_section, &
                                       pw_pool=pw_pool, weights=weights, &
-                                      calc_potential=.TRUE.)
+                                      calc_potential=.TRUE., gs_vxc=my_gs_vxc)
 
       CALL section_vals_val_get(xc_section, "XC_GRID%XC_DERIV", &
                                 i_val=xc_deriv_method_id)
@@ -639,9 +654,7 @@ CONTAINS
          END IF ! use_virial
          DO idir = 1, 3
             CPASSERT(ASSOCIATED(pw_to_deriv_rho(idir)%array))
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_data,pw_to_deriv_rho,idir)
-            pw_to_deriv_rho(idir)%array(:, :, :) = pw_to_deriv_rho(idir)%array(:, :, :)*deriv_data(:, :, :)
-!$OMP END PARALLEL WORKSHARE
+            CALL xc_mul_deriv(SIZE(deriv_data), deriv_data, pw_to_deriv_rho(idir)%array, .FALSE.)
          END DO
 
          ! Deallocate pw to save memory
@@ -658,6 +671,8 @@ CONTAINS
 
       DO ispin = 1, nspins
 
+         ! pw_to_deriv already holds the negative of the potential term
+         negated = .FALSE.
          IF (lsd) THEN
             IF (ispin == 1) THEN
                CALL xc_rho_set_get(rho_set, norm_drhoa=norm_drho_spin, &
@@ -693,10 +708,11 @@ CONTAINS
                   CALL pw_pool%give_back_pw(virial_pw)
                END IF ! use_virial
 
+               ! without a norm_drho term to add, store -(deriv*gradient) right away: the
+               ! same numbers as the product scaled by -1 below
+               negated = .NOT. ASSOCIATED(pw_to_deriv_rho(1)%array)
                DO idir = 1, 3
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_data,idir,pw_to_deriv)
-                  pw_to_deriv(idir)%array(:, :, :) = deriv_data(:, :, :)*pw_to_deriv(idir)%array(:, :, :)
-!$OMP END PARALLEL WORKSHARE
+                  CALL xc_mul_deriv(SIZE(deriv_data), deriv_data, pw_to_deriv(idir)%array, negated)
                END DO
             END IF ! deriv_att
 
@@ -722,9 +738,11 @@ CONTAINS
          END IF
 
          IF (ASSOCIATED(pw_to_deriv(1)%array)) THEN
-            DO idir = 1, 3
-               CALL pw_scale(pw_to_deriv(idir), -1.0_dp)
-            END DO
+            IF (.NOT. negated) THEN
+               DO idir = 1, 3
+                  CALL pw_scale(pw_to_deriv(idir), -1.0_dp)
+               END DO
+            END IF
 
             CALL xc_pw_divergence(xc_deriv_method_id, pw_to_deriv, tmp_g, vxc_g, vxc_rho(ispin))
 
@@ -768,10 +786,13 @@ CONTAINS
                             rho_cutoff=rho_cutoff*density_smooth_cut_range, &
                             rho_smooth_cutoff_range=density_smooth_cut_range)
 
-         v_drho_r = vxc_rho(ispin)
-         CALL pw_pool%create_pw(vxc_rho(ispin))
-         CALL xc_pw_smooth(v_drho_r, vxc_rho(ispin), xc_rho_smooth_id)
-         CALL pw_pool%give_back_pw(v_drho_r)
+         ! without smoothing xc_pw_smooth would only copy vxc_rho(ispin)
+         IF (xc_rho_smooth_id /= xc_rho_no_smooth) THEN
+            v_drho_r = vxc_rho(ispin)
+            CALL pw_pool%create_pw(vxc_rho(ispin))
+            CALL xc_pw_smooth(v_drho_r, vxc_rho(ispin), xc_rho_smooth_id)
+            CALL pw_pool%give_back_pw(v_drho_r)
+         END IF
       END DO
 
       CALL pw_pool%give_back_pw(vxc_g)
@@ -1239,7 +1260,7 @@ CONTAINS
             END IF
 !$OMP END PARALLEL
             CALL xc_vxc_pw_create(vxc_rho, vxc_tau, exc, rho_r, rho_g, tau_r, xc_section, &
-                                  weights, pw_pool, .FALSE., virial_dummy)
+                                  weights, pw_pool, .FALSE., virial_dummy, gs_vxc=.FALSE.)
             CALL pw_axpy(vxc_rho(1), v_xc(1), rweight)
             IF (ASSOCIATED(vxc_tau) .AND. ASSOCIATED(v_tau)) THEN
                CALL pw_axpy(vxc_tau(1), v_tau(1), rweight)
@@ -1272,7 +1293,7 @@ CONTAINS
             END IF
 !$OMP END PARALLEL
             CALL xc_vxc_pw_create(vxc_rho, vxc_tau, exc, rho_r, rho_g, tau_r, xc_section, &
-                                  weights, pw_pool, .FALSE., virial_dummy)
+                                  weights, pw_pool, .FALSE., virial_dummy, gs_vxc=.FALSE.)
             CALL pw_axpy(vxc_rho(1), v_xc(1), rweight)
             IF (ASSOCIATED(vxc_tau) .AND. ASSOCIATED(v_tau)) THEN
                CALL pw_axpy(vxc_tau(1), v_tau(1), rweight)
@@ -1312,7 +1333,7 @@ CONTAINS
             END IF
 !$OMP END PARALLEL
             CALL xc_vxc_pw_create(vxc_rho, vxc_tau, exc, rho_r, rho_g, tau_r, xc_section, &
-                                  weights, pw_pool, .FALSE., virial_dummy)
+                                  weights, pw_pool, .FALSE., virial_dummy, gs_vxc=.FALSE.)
             CALL pw_axpy(vxc_rho(1), v_xc(1), rweight)
             IF (ASSOCIATED(vxc_tau) .AND. ASSOCIATED(v_tau)) THEN
                CALL pw_axpy(vxc_tau(1), v_tau(1), rweight)
@@ -1787,7 +1808,7 @@ CONTAINS
       END IF
 !$OMP END PARALLEL
       CALL xc_vxc_pw_create(vxc_rho, vxc_tau, exc, rho_r, rho_g, tau_r, xc_section, &
-                            weights, pw_pool, .FALSE., virial_dummy)
+                            weights, pw_pool, .FALSE., virial_dummy, gs_vxc=.FALSE.)
 
       CALL timestop(handle)
 
@@ -3551,6 +3572,37 @@ CONTAINS
    END SUBROUTINE xc_prep_3rd_deriv
 
 ! **************************************************************************************************
+!> \brief a(i) = deriv(i)*a(i), or -(deriv(i)*a(i)) if negate
+!> \param n number of points
+!> \param deriv ...
+!> \param a ...
+!> \param negate ...
+! **************************************************************************************************
+   SUBROUTINE xc_mul_deriv(n, deriv, a, negate)
+      INTEGER, INTENT(IN)                                :: n
+      REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: deriv
+      REAL(KIND=dp), DIMENSION(n), INTENT(INOUT)         :: a
+      LOGICAL, INTENT(IN)                                :: negate
+
+      INTEGER                                            :: i
+
+      IF (negate) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, deriv, a)
+         DO i = 1, n
+            a(i) = -(deriv(i)*a(i))
+         END DO
+!$OMP END PARALLEL DO
+      ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, deriv, a)
+         DO i = 1, n
+            a(i) = deriv(i)*a(i)
+         END DO
+!$OMP END PARALLEL DO
+      END IF
+
+   END SUBROUTINE xc_mul_deriv
+
+! **************************************************************************************************
 !> \brief divides derivatives from deriv_set by norm_drho
 !> \param deriv_set ...
 !> \param rho_set ...
@@ -3566,7 +3618,8 @@ CONTAINS
       INTEGER                                            :: idesc
       INTEGER, DIMENSION(2, 3)                           :: bo
       REAL(KIND=dp)                                      :: drho_cutoff
-      REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: norm_drho, norm_drhoa, norm_drhob
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         POINTER                                         :: norm_drho, norm_drhoa, norm_drhob
       TYPE(cp_3d_r_cp_type), DIMENSION(3)                 :: drho, drhoa, drhob
       TYPE(cp_sll_xc_deriv_type), POINTER                :: pos
       TYPE(xc_derivative_type), POINTER                  :: deriv_att

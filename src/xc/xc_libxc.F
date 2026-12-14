@@ -128,6 +128,9 @@ MODULE xc_libxc
    INTEGER(C_SIZE_T), PARAMETER, PRIVATE :: one = 1
    ! points per libxc call in the batched LDA/GGA energy and potential loops
    INTEGER, PARAMETER, PRIVATE :: libxc_batch = 256
+   ! Libxc id of GGA_X_OPTB86B_VDW (xc_funcs.h): spin-scaled exchange, so its derivative
+   ! by sigma_ab vanishes identically
+   INTEGER, PARAMETER, PRIVATE :: libxc_gga_x_optb86b_vdw = 171
 #endif
 
 CONTAINS
@@ -418,21 +421,24 @@ CONTAINS
 !>        true (does not set the unneeded components to false)
 !> \param max_deriv maximum implemented derivative of the xc functional
 !> \param print_warn whether to print warning about development status of a functional
+!> \param gs_vxc the needs are for the first derivatives of a ground-state potential only
+!>        (xc_vxc_pw_create): GGA_X_OPTB86B_VDW then does not need norm_drho
 !> \author F. Tran
 ! **************************************************************************************************
-   SUBROUTINE libxc_lsd_info(libxc_params, reference, shortform, needs, max_deriv, print_warn)
+   SUBROUTINE libxc_lsd_info(libxc_params, reference, shortform, needs, max_deriv, print_warn, gs_vxc)
 
       TYPE(section_vals_type), POINTER         :: libxc_params
       CHARACTER(LEN=*), INTENT(OUT), OPTIONAL  :: reference, shortform
       TYPE(xc_rho_cflags_type), &
          INTENT(inout), OPTIONAL               :: needs
       INTEGER, INTENT(out), OPTIONAL           :: max_deriv
-      LOGICAL, INTENT(IN), OPTIONAL            :: print_warn
+      LOGICAL, INTENT(IN), OPTIONAL            :: print_warn, gs_vxc
 
 #if defined (__LIBXC)
       CHARACTER(LEN=128)                       :: s1, s2
       CHARACTER(LEN=default_string_length)     :: func_name
       INTEGER                                  :: func_id
+      LOGICAL                                  :: skip_ndrho
       REAL(KIND=dp)                            :: func_scale
       TYPE(xc_f03_func_t)                      :: xc_func
       TYPE(xc_f03_func_info_t)                 :: xc_info
@@ -473,7 +479,10 @@ CONTAINS
             needs%rho_spin = .TRUE.
          CASE (XC_FAMILY_GGA, XC_FAMILY_HYB_GGA)
             needs%rho_spin = .TRUE.
-            needs%norm_drho = .TRUE.
+            ! libxc_lsd_eval then leaves out the vanishing norm_drho term of the potential
+            skip_ndrho = .FALSE.
+            IF (PRESENT(gs_vxc)) skip_ndrho = gs_vxc .AND. func_id == libxc_gga_x_optb86b_vdw
+            IF (.NOT. skip_ndrho) needs%norm_drho = .TRUE.
             needs%norm_drho_spin = .TRUE.
          CASE (XC_FAMILY_MGGA, XC_FAMILY_HYB_MGGA)
             needs%rho_spin = .TRUE.
@@ -511,6 +520,7 @@ CONTAINS
       MARK_USED(needs)
       MARK_USED(max_deriv)
       MARK_USED(print_warn)
+      MARK_USED(gs_vxc)
 
       CALL cp_abort(__LOCATION__, "Unknown functional! If you are "// &
                     "asking for a functional of the LibXC library, "// &
@@ -795,7 +805,7 @@ CONTAINS
       CHARACTER(LEN=default_string_length)     :: func_name
       INTEGER                                  :: func_id, handle, npoints
       INTEGER, DIMENSION(2, 3)                 :: bo
-      LOGICAL                                  :: has_laplace, no_exc
+      LOGICAL                                  :: has_laplace, has_ndrho, no_exc
       REAL(KIND=dp)                            :: epsilon_rho, epsilon_tau, func_scale
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER :: dummy, e_0, e_laplace_rhoa, &
                                                                 e_laplace_rhoa_laplace_rhoa, e_laplace_rhoa_laplace_rhob, &
@@ -844,6 +854,18 @@ CONTAINS
                           tau_a=tau_a, tau_b=tau_b, local_bounds=bo)
 
       npoints = (bo(2, 1) - bo(1, 1) + 1)*(bo(2, 2) - bo(1, 2) + 1)*(bo(2, 3) - bo(1, 3) + 1)
+
+      ! Without norm_drho (see libxc_lsd_info), GGA_X_OPTB86B_VDW gets sigma_ab = 0 and the
+      ! first derivatives leave out e_ndrho, which is zero for this exchange functional.
+      has_ndrho = .TRUE.
+      SELECT CASE (xc_f03_func_info_get_family(xc_info))
+      CASE (XC_FAMILY_GGA, XC_FAMILY_HYB_GGA)
+         IF (.NOT. ASSOCIATED(norm_drho)) THEN
+            IF (func_id /= libxc_gga_x_optb86b_vdw .OR. (grad_deriv /= 1 .AND. grad_deriv /= -1)) &
+               CPABORT(TRIM(func_name)//": norm_drho is missing")
+            has_ndrho = .FALSE.
+         END IF
+      END SELECT
 
       dummy => rhoa
 
@@ -941,9 +963,11 @@ CONTAINS
             deriv => xc_dset_get_derivative(deriv_set, [deriv_rhob], &
                                             allocate_deriv=.TRUE.)
             CALL xc_derivative_get(deriv, deriv_data=e_rhob)
-            deriv => xc_dset_get_derivative(deriv_set, [deriv_norm_drho], &
-                                            allocate_deriv=.TRUE.)
-            CALL xc_derivative_get(deriv, deriv_data=e_ndrho)
+            IF (has_ndrho) THEN
+               deriv => xc_dset_get_derivative(deriv_set, [deriv_norm_drho], &
+                                               allocate_deriv=.TRUE.)
+               CALL xc_derivative_get(deriv, deriv_data=e_ndrho)
+            END IF
             deriv => xc_dset_get_derivative(deriv_set, [deriv_norm_drhoa], &
                                             allocate_deriv=.TRUE.)
             CALL xc_derivative_get(deriv, deriv_data=e_ndrhoa)
@@ -1232,7 +1256,7 @@ CONTAINS
 !$OMP SHARED(e_rhoa_rhoa_rhoa,e_rhoa_rhoa_rhob,e_rhoa_rhob_rhob,e_rhob_rhob_rhob),&
 !$OMP SHARED(grad_deriv,npoints),&
 !$OMP SHARED(epsilon_rho,epsilon_tau),&
-!$OMP SHARED(func_name,func_scale,xc_func,xc_info, no_exc, has_laplace)
+!$OMP SHARED(func_name,func_scale,xc_func,xc_info, no_exc, has_laplace, has_ndrho)
 
       CALL libxc_lsd_calc(rhoa=rhoa, rhob=rhob, norm_drho=norm_drho, &
                           norm_drhoa=norm_drhoa, norm_drhob=norm_drhob, laplace_rhoa=laplace_rhoa, &
@@ -1279,7 +1303,8 @@ CONTAINS
                           grad_deriv=grad_deriv, npoints=npoints, &
                           epsilon_rho=epsilon_rho, &
                           epsilon_tau=epsilon_tau, func_name=func_name, &
-                          sc=func_scale, xc_func=xc_func, xc_info=xc_info, no_exc=no_exc, has_laplace=has_laplace)
+                          sc=func_scale, xc_func=xc_func, xc_info=xc_info, no_exc=no_exc, has_laplace=has_laplace, &
+                          has_ndrho=has_ndrho)
 
 !$OMP END PARALLEL
 
@@ -1819,6 +1844,8 @@ CONTAINS
 !> \param xc_info libxc functional info object
 !> \param no_exc whether the EXC function is not available for the given functional
 !> \param has_laplace ...
+!> \param has_ndrho if false (GGA first derivatives only), norm_drho and e_ndrho are not
+!>        used: sigma_ab is set to zero and e_ndrho is not updated
 !> \author F. Tran
 ! **************************************************************************************************
 #if defined (__LIBXC)
@@ -1849,7 +1876,7 @@ CONTAINS
                              e_rhoa_rhoa_rhoa, e_rhoa_rhoa_rhob, &
                              e_rhoa_rhob_rhob, e_rhob_rhob_rhob, &
                              grad_deriv, npoints, epsilon_rho, &
-                             epsilon_tau, func_name, sc, xc_func, xc_info, no_exc, has_laplace)
+                             epsilon_tau, func_name, sc, xc_func, xc_info, no_exc, has_laplace, has_ndrho)
 
       REAL(KIND=dp), DIMENSION(*), INTENT(IN)            :: rhoa, rhob, norm_drho, norm_drhoa, &
                                                             norm_drhob, laplace_rhoa, &
@@ -1873,7 +1900,7 @@ CONTAINS
       REAL(KIND=dp), INTENT(in)                          :: sc
       TYPE(xc_f03_func_t), INTENT(IN)                    :: xc_func
       TYPE(xc_f03_func_info_t), INTENT(IN)               :: xc_info
-      LOGICAL, INTENT(IN)                                :: no_exc, has_laplace
+      LOGICAL, INTENT(IN)                                :: no_exc, has_laplace, has_ndrho
 
       INTEGER                                            :: ii, k, nb
       INTEGER(KIND=c_size_t)                             :: np_c
@@ -2097,10 +2124,14 @@ CONTAINS
                      rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
                      ndrhoa_b(nb) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
                      ndrhob_b(nb) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
-                     ndrho_b(nb) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
                      sigmav_b(1, nb) = ndrhoa_b(nb)**2
                      sigmav_b(3, nb) = ndrhob_b(nb)**2
-                     sigmav_b(2, nb) = 0.5_dp*(ndrho_b(nb)**2 - sigmav_b(1, nb) - sigmav_b(3, nb))
+                     IF (has_ndrho) THEN
+                        ndrho_b(nb) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
+                        sigmav_b(2, nb) = 0.5_dp*(ndrho_b(nb)**2 - sigmav_b(1, nb) - sigmav_b(3, nb))
+                     ELSE
+                        sigmav_b(2, nb) = 0.0_dp
+                     END IF
                   END IF
                END DO
                IF (nb > 0) THEN
@@ -2110,7 +2141,7 @@ CONTAINS
                      ii = idx_b(k)
                      e_rhoa(ii) = e_rhoa(ii) + sc*vrho_b(1, k)
                      e_rhob(ii) = e_rhob(ii) + sc*vrho_b(2, k)
-                     e_ndrho(ii) = e_ndrho(ii) + sc*vsigma_b(2, k)*ndrho_b(k)
+                     IF (has_ndrho) e_ndrho(ii) = e_ndrho(ii) + sc*vsigma_b(2, k)*ndrho_b(k)
                      e_ndrhoa(ii) = e_ndrhoa(ii) + &
                                     sc*(2.0_dp*vsigma_b(1, k) - vsigma_b(2, k))*ndrhoa_b(k)
                      e_ndrhob(ii) = e_ndrhob(ii) + &
@@ -2134,10 +2165,14 @@ CONTAINS
                      rhov_b(2, nb) = MAX(my_rhob, EPSILON(0.0_dp)*1.e4_dp)
                      ndrhoa_b(nb) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
                      ndrhob_b(nb) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
-                     ndrho_b(nb) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
                      sigmav_b(1, nb) = ndrhoa_b(nb)**2
                      sigmav_b(3, nb) = ndrhob_b(nb)**2
-                     sigmav_b(2, nb) = 0.5_dp*(ndrho_b(nb)**2 - sigmav_b(1, nb) - sigmav_b(3, nb))
+                     IF (has_ndrho) THEN
+                        ndrho_b(nb) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
+                        sigmav_b(2, nb) = 0.5_dp*(ndrho_b(nb)**2 - sigmav_b(1, nb) - sigmav_b(3, nb))
+                     ELSE
+                        sigmav_b(2, nb) = 0.0_dp
+                     END IF
                   END IF
                END DO
                IF (nb > 0) THEN
@@ -2153,7 +2188,7 @@ CONTAINS
                      e_0(ii) = e_0(ii) + sc*exc_b(k)*(rhov_b(1, k) + rhov_b(2, k))
                      e_rhoa(ii) = e_rhoa(ii) + sc*vrho_b(1, k)
                      e_rhob(ii) = e_rhob(ii) + sc*vrho_b(2, k)
-                     e_ndrho(ii) = e_ndrho(ii) + sc*vsigma_b(2, k)*ndrho_b(k)
+                     IF (has_ndrho) e_ndrho(ii) = e_ndrho(ii) + sc*vsigma_b(2, k)*ndrho_b(k)
                      e_ndrhoa(ii) = e_ndrhoa(ii) + &
                                     sc*(2.0_dp*vsigma_b(1, k) - vsigma_b(2, k))*ndrhoa_b(k)
                      e_ndrhob(ii) = e_ndrhob(ii) + &

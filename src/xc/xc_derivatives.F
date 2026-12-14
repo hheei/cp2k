@@ -141,16 +141,18 @@ CONTAINS
 !>        functional are set to true (the flags not needed aren't touched)
 !> \param max_deriv the maximal derivative available
 !> \param print_warn whether to print warnings (mainly relevant for libxc)
+!> \param gs_vxc needs only for the first derivatives of a ground-state potential
+!>        (see libxc_lsd_info)
 !> \author fawzi
 ! **************************************************************************************************
    SUBROUTINE xc_functional_get_info(functional, lsd, reference, shortform, &
-                                     needs, max_deriv, print_warn)
+                                     needs, max_deriv, print_warn, gs_vxc)
       TYPE(section_vals_type), POINTER                   :: functional
       LOGICAL, INTENT(in)                                :: lsd
       CHARACTER(LEN=*), INTENT(OUT), OPTIONAL            :: reference, shortform
       TYPE(xc_rho_cflags_type), INTENT(inout), OPTIONAL  :: needs
       INTEGER, INTENT(out), OPTIONAL                     :: max_deriv
-      LOGICAL, INTENT(IN), OPTIONAL                      :: print_warn
+      LOGICAL, INTENT(IN), OPTIONAL                      :: print_warn, gs_vxc
 
       INTEGER                                            :: i_param
       REAL(kind=dp)                                      :: r_param
@@ -317,7 +319,7 @@ CONTAINS
       CASE default
          ! If the functional has not been implemented internally, it's from LibXC
          IF (lsd) THEN
-            CALL libxc_lsd_info(functional, reference, shortform, needs, max_deriv, print_warn)
+            CALL libxc_lsd_info(functional, reference, shortform, needs, max_deriv, print_warn, gs_vxc)
          ELSE
             CALL libxc_lda_info(functional, reference, shortform, needs, max_deriv, print_warn)
          END IF
@@ -602,14 +604,16 @@ CONTAINS
 !> \param lsd if a local spin desnity is performed
 !> \param calc_potential set, if potential calculation will be carried out later.
 !>        helps to save memory and flops. defaults to false.
+!> \param gs_vxc only the first derivatives of a ground-state potential will be
+!>        evaluated (xc_vxc_pw_create); defaults to false
 !> \return ...
 !> \author fawzi
 ! **************************************************************************************************
-   FUNCTION xc_functionals_get_needs(functionals, lsd, calc_potential) &
+   FUNCTION xc_functionals_get_needs(functionals, lsd, calc_potential, gs_vxc) &
       RESULT(needs)
       TYPE(section_vals_type), POINTER                   :: functionals
       LOGICAL, INTENT(in)                                :: lsd
-      LOGICAL, INTENT(in), OPTIONAL                      :: calc_potential
+      LOGICAL, INTENT(in), OPTIONAL                      :: calc_potential, gs_vxc
       TYPE(xc_rho_cflags_type)                           :: needs
 
       INTEGER                                            :: ifun
@@ -627,7 +631,7 @@ CONTAINS
          ifun = ifun + 1
          xc_fun => section_vals_get_subs_vals2(functionals, i_section=ifun)
          IF (.NOT. ASSOCIATED(xc_fun)) EXIT
-         CALL xc_functional_get_info(xc_fun, lsd=lsd, needs=needs)
+         CALL xc_functional_get_info(xc_fun, lsd=lsd, needs=needs, gs_vxc=gs_vxc)
       END DO
 
       IF (my_calc_potential) THEN
