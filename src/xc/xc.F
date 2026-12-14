@@ -506,7 +506,7 @@ CONTAINS
       CHARACTER(len=*), PARAMETER                        :: routineN = 'xc_vxc_pw_create'
       INTEGER, DIMENSION(2), PARAMETER :: norm_drho_spin_name = [deriv_norm_drhoa, deriv_norm_drhob]
 
-      INTEGER                                            :: handle, idir, ip, ispin, jdir, &
+      INTEGER                                            :: handle, idir, ispin, jdir, &
                                                             npoints, nspins, &
                                                             xc_deriv_method_id, xc_rho_smooth_id, deriv_id
       INTEGER, DIMENSION(2, 3)                           :: bo
@@ -520,7 +520,6 @@ CONTAINS
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          POINTER                                         :: deriv_data, norm_drho, norm_drho_spin, &
                                                             rho, rhoa, rhob
-      REAL(KIND=dp), CONTIGUOUS, POINTER                 :: a1d(:), b1d(:)
       TYPE(cp_3d_r_cp_type), DIMENSION(3)                :: drho_set, drhoa_set, drhob_set
       TYPE(cp_sll_xc_deriv_type), POINTER                :: pos
       TYPE(pw_grid_type), POINTER                        :: pw_grid
@@ -584,13 +583,10 @@ CONTAINS
                   DO idir = 1, 3
                      CPASSERT(SIZE(drhoa_set(idir)%array) == npoints)
                      CPASSERT(SIZE(drhob_set(idir)%array) == npoints)
-                     a1d(1:npoints) => drhoa_set(idir)%array
-                     b1d(1:npoints) => drhob_set(idir)%array
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(npoints, drho_tot, a1d, b1d, idir)
-                     DO ip = 1, npoints
-                        drho_tot(ip, idir) = a1d(ip) + b1d(ip)
-                     END DO
-!$OMP END PARALLEL DO
+                     IF (npoints > 0) THEN
+                        CALL xc_add_r1d(npoints, drhoa_set(idir)%array, drhob_set(idir)%array, &
+                                        drho_tot(:, idir))
+                     END IF
                   END DO
                END IF
             ELSE
@@ -598,16 +594,12 @@ CONTAINS
                   ALLOCATE (drho_tot(npoints, 3))
                   DO idir = 1, 3
                      CPASSERT(SIZE(drho_set(idir)%array) == npoints)
-                     a1d(1:npoints) => drho_set(idir)%array
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(npoints, drho_tot, a1d, idir)
-                     DO ip = 1, npoints
-                        drho_tot(ip, idir) = a1d(ip)
-                     END DO
-!$OMP END PARALLEL DO
+                     IF (npoints > 0) THEN
+                        CALL xc_copy_r1d(npoints, drho_set(idir)%array, drho_tot(:, idir))
+                     END IF
                   END DO
                END IF
             END IF
-            NULLIFY (a1d, b1d)
          END IF
       END IF
 
@@ -637,15 +629,16 @@ CONTAINS
                              drho_cutoff=drho_cutoff, &
                              can_return_null=.TRUE.)
          CALL xc_rho_set_recover_pw(rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_rho, drho=pw_to_deriv_rho)
+         IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
+            CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+         END IF
 
          CPASSERT(ASSOCIATED(deriv_data))
          IF (use_virial) THEN
             CALL pw_pool%create_pw(virial_pw)
             CALL pw_zero(virial_pw)
             DO idir = 1, 3
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(virial_pw,pw_to_deriv_rho,deriv_data,idir)
-               virial_pw%array(:, :, :) = pw_to_deriv_rho(idir)%array(:, :, :)*deriv_data(:, :, :)
-!$OMP END PARALLEL WORKSHARE
+               CALL xc_mul_r1d(SIZE(deriv_data), pw_to_deriv_rho(idir)%array, deriv_data, virial_pw%array)
                DO jdir = 1, idir
                   virial_xc(idir, jdir) = -pw_grid%dvol* &
                                           accurate_dot_product(virial_pw%array(:, :, :), &
@@ -693,11 +686,17 @@ CONTAINS
                                    can_return_null=.TRUE.)
                IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
                   rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_s(1), drhoa=pw_to_deriv_s(:, 1))
+               IF (rho_set%owns%norm_drho_spin .AND. ASSOCIATED(rho_set%norm_drhoa)) THEN
+                  CALL pw_pool%give_back_cr3d(rho_set%norm_drhoa)
+               END IF
             ELSE
                CALL xc_rho_set_get(rho_set, norm_drhob=norm_drho_spin, &
                                    can_return_null=.TRUE.)
                IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
                   rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_s(2), drhob=pw_to_deriv_s(:, 2))
+               IF (rho_set%owns%norm_drho_spin .AND. ASSOCIATED(rho_set%norm_drhob)) THEN
+                  CALL pw_pool%give_back_cr3d(rho_set%norm_drhob)
+               END IF
             END IF
 
             deriv_att => xc_dset_get_derivative(deriv_set, [norm_drho_spin_name(ispin)])
@@ -708,9 +707,8 @@ CONTAINS
                   CALL pw_pool%create_pw(virial_pw)
                   CALL pw_zero(virial_pw)
                   DO idir = 1, 3
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_data,pw_to_deriv_s,virial_pw,idir,ispin)
-                     virial_pw%array(:, :, :) = pw_to_deriv_s(idir, ispin)%array(:, :, :)*deriv_data(:, :, :)
-!$OMP END PARALLEL WORKSHARE
+                     CALL xc_mul_r1d(SIZE(deriv_data), pw_to_deriv_s(idir, ispin)%array, deriv_data, &
+                                     virial_pw%array)
                      DO jdir = 1, idir
                         virial_xc(idir, jdir) = virial_xc(idir, jdir) - pw_grid%dvol* &
                                                 accurate_dot_product(virial_pw%array(:, :, :), &
@@ -725,6 +723,7 @@ CONTAINS
                DO idir = 1, 3
                   CALL xc_mul_deriv(SIZE(deriv_data), deriv_data, pw_to_deriv_s(idir, ispin)%array, negated_s(ispin))
                END DO
+               CALL pw_pool%give_back_cr3d(deriv_att%deriv_data)
             END IF ! deriv_att
 
             IF (ASSOCIATED(pw_to_deriv_rho(1)%array)) THEN
@@ -785,11 +784,17 @@ CONTAINS
                                       can_return_null=.TRUE.)
                   IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
                      rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv, drhoa=pw_to_deriv)
+                  IF (rho_set%owns%norm_drho_spin .AND. ASSOCIATED(rho_set%norm_drhoa)) THEN
+                     CALL pw_pool%give_back_cr3d(rho_set%norm_drhoa)
+                  END IF
                ELSE
                   CALL xc_rho_set_get(rho_set, norm_drhob=norm_drho_spin, &
                                       can_return_null=.TRUE.)
                   IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
                      rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv, drhob=pw_to_deriv)
+                  IF (rho_set%owns%norm_drho_spin .AND. ASSOCIATED(rho_set%norm_drhob)) THEN
+                     CALL pw_pool%give_back_cr3d(rho_set%norm_drhob)
+                  END IF
                END IF
 
                deriv_att => xc_dset_get_derivative(deriv_set, [norm_drho_spin_name(ispin)])
@@ -801,9 +806,7 @@ CONTAINS
                      CALL pw_pool%create_pw(virial_pw)
                      CALL pw_zero(virial_pw)
                      DO idir = 1, 3
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_data,pw_to_deriv,virial_pw,idir)
-                        virial_pw%array(:, :, :) = pw_to_deriv(idir)%array(:, :, :)*deriv_data(:, :, :)
-!$OMP END PARALLEL WORKSHARE
+                        CALL xc_mul_r1d(SIZE(deriv_data), pw_to_deriv(idir)%array, deriv_data, virial_pw%array)
                         DO jdir = 1, idir
                            virial_xc(idir, jdir) = virial_xc(idir, jdir) - pw_grid%dvol* &
                                                    accurate_dot_product(virial_pw%array(:, :, :), &
@@ -820,6 +823,7 @@ CONTAINS
                   DO idir = 1, 3
                      CALL xc_mul_deriv(SIZE(deriv_data), deriv_data, pw_to_deriv(idir)%array, negated)
                   END DO
+                  CALL pw_pool%give_back_cr3d(deriv_att%deriv_data)
                END IF ! deriv_att
 
             END IF ! LSD
@@ -3708,6 +3712,71 @@ CONTAINS
       END IF
 
    END SUBROUTINE xc_mul_deriv
+
+! **************************************************************************************************
+!> \brief Contiguous 1D OMP sum out(i) = a(i) + b(i).
+!> \param n number of elements
+!> \param a first source array
+!> \param b second source array
+!> \param out destination array
+! **************************************************************************************************
+   SUBROUTINE xc_add_r1d(n, a, b, out)
+      INTEGER, INTENT(IN)                                :: n
+      REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: a, b
+      REAL(KIND=dp), DIMENSION(n), INTENT(OUT)           :: out
+
+      INTEGER                                            :: i
+
+      IF (n <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, a, b, out) PRIVATE(i)
+      DO i = 1, n
+         out(i) = a(i) + b(i)
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE xc_add_r1d
+
+! **************************************************************************************************
+!> \brief Contiguous 1D OMP copy out(i) = a(i).
+!> \param n number of elements
+!> \param a source array
+!> \param out destination array
+! **************************************************************************************************
+   SUBROUTINE xc_copy_r1d(n, a, out)
+      INTEGER, INTENT(IN)                                :: n
+      REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: a
+      REAL(KIND=dp), DIMENSION(n), INTENT(OUT)           :: out
+
+      INTEGER                                            :: i
+
+      IF (n <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, a, out) PRIVATE(i)
+      DO i = 1, n
+         out(i) = a(i)
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE xc_copy_r1d
+
+! **************************************************************************************************
+!> \brief Contiguous 1D OMP elementwise product out(i) = a(i) * b(i).
+!> \param n number of elements
+!> \param a first factor
+!> \param b second factor
+!> \param out product destination
+! **************************************************************************************************
+   SUBROUTINE xc_mul_r1d(n, a, b, out)
+      INTEGER, INTENT(IN)                                :: n
+      REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: a, b
+      REAL(KIND=dp), DIMENSION(n), INTENT(OUT)           :: out
+
+      INTEGER                                            :: i
+
+      IF (n <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, a, b, out) PRIVATE(i)
+      DO i = 1, n
+         out(i) = a(i)*b(i)
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE xc_mul_r1d
 
 ! **************************************************************************************************
 !> \brief divides derivatives from deriv_set by norm_drho

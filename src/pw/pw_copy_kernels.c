@@ -84,4 +84,146 @@ void cp2k_complex_to_real_dp(const int64_t n,
   }
 }
 
+/*******************************************************************************
+ * \brief dst[i] = (sa * a[i], sb * b[i]) for i < n.
+ ******************************************************************************/
+void cp2k_pack_r2c_pair_dp(const int64_t n, const double *restrict a,
+                           const double *restrict b, const double sa,
+                           const double sb, double _Complex *restrict dst) {
+  int64_t i = 0;
+  const int unit_scale = (sa == 1.0 && sb == 1.0);
+#if defined(__AVX512F__)
+  const __m512i idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+  const __m512i idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+  if (unit_scale) {
+    for (; i + 8 <= n; i += 8) {
+      const __m512d xa = _mm512_loadu_pd(a + i);
+      const __m512d xb = _mm512_loadu_pd(b + i);
+      const __m512d lo = _mm512_permutex2var_pd(xa, idx_lo, xb);
+      const __m512d hi = _mm512_permutex2var_pd(xa, idx_hi, xb);
+      memcpy(dst + i, &lo, sizeof(lo));
+      memcpy(dst + i + 4, &hi, sizeof(hi));
+    }
+  } else {
+    const __m512d vsa = _mm512_set1_pd(sa);
+    const __m512d vsb = _mm512_set1_pd(sb);
+    for (; i + 8 <= n; i += 8) {
+      const __m512d xa = _mm512_mul_pd(vsa, _mm512_loadu_pd(a + i));
+      const __m512d xb = _mm512_mul_pd(vsb, _mm512_loadu_pd(b + i));
+      const __m512d lo = _mm512_permutex2var_pd(xa, idx_lo, xb);
+      const __m512d hi = _mm512_permutex2var_pd(xa, idx_hi, xb);
+      memcpy(dst + i, &lo, sizeof(lo));
+      memcpy(dst + i + 4, &hi, sizeof(hi));
+    }
+  }
+#elif defined(__AVX2__)
+  if (unit_scale) {
+    for (; i + 4 <= n; i += 4) {
+      const __m256d xa = _mm256_loadu_pd(a + i);
+      const __m256d xb = _mm256_loadu_pd(b + i);
+      const __m256d lo = _mm256_unpacklo_pd(xa, xb); // a0 b0 a2 b2
+      const __m256d hi = _mm256_unpackhi_pd(xa, xb); // a1 b1 a3 b3
+      const __m256d r0 = _mm256_permute2f128_pd(lo, hi, 0x20);
+      const __m256d r1 = _mm256_permute2f128_pd(lo, hi, 0x31);
+      memcpy(dst + i, &r0, sizeof(r0));
+      memcpy(dst + i + 2, &r1, sizeof(r1));
+    }
+  } else {
+    const __m256d vsa = _mm256_set1_pd(sa);
+    const __m256d vsb = _mm256_set1_pd(sb);
+    for (; i + 4 <= n; i += 4) {
+      const __m256d xa = _mm256_mul_pd(vsa, _mm256_loadu_pd(a + i));
+      const __m256d xb = _mm256_mul_pd(vsb, _mm256_loadu_pd(b + i));
+      const __m256d lo = _mm256_unpacklo_pd(xa, xb);
+      const __m256d hi = _mm256_unpackhi_pd(xa, xb);
+      const __m256d r0 = _mm256_permute2f128_pd(lo, hi, 0x20);
+      const __m256d r1 = _mm256_permute2f128_pd(lo, hi, 0x31);
+      memcpy(dst + i, &r0, sizeof(r0));
+      memcpy(dst + i + 2, &r1, sizeof(r1));
+    }
+  }
+#endif
+  if (unit_scale) {
+    for (; i < n; i++) {
+      const double v[2] = {a[i], b[i]};
+      memcpy(dst + i, v, sizeof(v));
+    }
+  } else {
+    for (; i < n; i++) {
+      const double v[2] = {sa * a[i], sb * b[i]};
+      memcpy(dst + i, v, sizeof(v));
+    }
+  }
+}
+
+/*******************************************************************************
+ * \brief Unpack src[i] -> (a[i], b[i]) (add_mode==0) or accumulate (add_mode!=0).
+ ******************************************************************************/
+void cp2k_unpack_c2r_pair_dp(const int64_t n,
+                             const double _Complex *restrict src,
+                             double *restrict a, double *restrict b,
+                             const int add_mode) {
+  int64_t i = 0;
+#if defined(__AVX512F__)
+  const __m512i idx_re = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+  const __m512i idx_im = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+  if (add_mode) {
+    for (; i + 8 <= n; i += 8) {
+      __m512d c0, c1;
+      memcpy(&c0, src + i, sizeof(c0));
+      memcpy(&c1, src + i + 4, sizeof(c1));
+      const __m512d re = _mm512_permutex2var_pd(c0, idx_re, c1);
+      const __m512d im = _mm512_permutex2var_pd(c0, idx_im, c1);
+      _mm512_storeu_pd(a + i, _mm512_add_pd(_mm512_loadu_pd(a + i), re));
+      _mm512_storeu_pd(b + i, _mm512_add_pd(_mm512_loadu_pd(b + i), im));
+    }
+  } else {
+    for (; i + 8 <= n; i += 8) {
+      __m512d c0, c1;
+      memcpy(&c0, src + i, sizeof(c0));
+      memcpy(&c1, src + i + 4, sizeof(c1));
+      _mm512_storeu_pd(a + i, _mm512_permutex2var_pd(c0, idx_re, c1));
+      _mm512_storeu_pd(b + i, _mm512_permutex2var_pd(c0, idx_im, c1));
+    }
+  }
+#elif defined(__AVX2__)
+  if (add_mode) {
+    for (; i + 4 <= n; i += 4) {
+      __m256d c0, c1;
+      memcpy(&c0, src + i, sizeof(c0));
+      memcpy(&c1, src + i + 2, sizeof(c1));
+      const __m256d re = _mm256_permute4x64_pd(_mm256_unpacklo_pd(c0, c1), 0xD8);
+      const __m256d im = _mm256_permute4x64_pd(_mm256_unpackhi_pd(c0, c1), 0xD8);
+      _mm256_storeu_pd(a + i, _mm256_add_pd(_mm256_loadu_pd(a + i), re));
+      _mm256_storeu_pd(b + i, _mm256_add_pd(_mm256_loadu_pd(b + i), im));
+    }
+  } else {
+    for (; i + 4 <= n; i += 4) {
+      __m256d c0, c1;
+      memcpy(&c0, src + i, sizeof(c0));
+      memcpy(&c1, src + i + 2, sizeof(c1));
+      const __m256d re = _mm256_permute4x64_pd(_mm256_unpacklo_pd(c0, c1), 0xD8);
+      const __m256d im = _mm256_permute4x64_pd(_mm256_unpackhi_pd(c0, c1), 0xD8);
+      _mm256_storeu_pd(a + i, re);
+      _mm256_storeu_pd(b + i, im);
+    }
+  }
+#endif
+  if (add_mode) {
+    for (; i < n; i++) {
+      double v[2];
+      memcpy(v, src + i, sizeof(v));
+      a[i] += v[0];
+      b[i] += v[1];
+    }
+  } else {
+    for (; i < n; i++) {
+      double v[2];
+      memcpy(v, src + i, sizeof(v));
+      a[i] = v[0];
+      b[i] = v[1];
+    }
+  }
+}
+
 // EOF

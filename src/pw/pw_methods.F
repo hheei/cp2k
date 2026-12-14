@@ -914,9 +914,13 @@ CONTAINS
                IF (my_beta == 0.0_dp) THEN
                   CALL pw_zero(pw2)
                ELSE
+                  #:if kind == 'r3d' and kind2 == 'r3d'
+                     CALL pw_scale_r1d(SIZE(pw2%array), pw2%array, my_beta)
+                  #:else
 !$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw2,my_beta)
-                  pw2%array = pw2%array*my_beta
+                     pw2%array = pw2%array*my_beta
 !$OMP END PARALLEL WORKSHARE
+                  #:endif
                END IF
             END IF
 
@@ -1026,30 +1030,38 @@ CONTAINS
                   END IF
                   #:else
                   IF (ASSOCIATED(pw1%pw_grid, pw2%pw_grid)) THEN
-                     IF (my_alpha == 1.0_dp) THEN
+                     #:if kind == 'r3d' and kind2 == 'r3d'
+                        CALL pw_axpy_r1d(SIZE(pw2%array), pw1%array, pw2%array, my_alpha)
+                     #:else
+                        IF (my_alpha == 1.0_dp) THEN
 !$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw1, pw2)
-                        pw2%array = pw2%array + ${type2type("pw1%array", kind, kind2)}$
+                           pw2%array = pw2%array + ${type2type("pw1%array", kind, kind2)}$
 !$OMP END PARALLEL WORKSHARE
-                     ELSE IF (my_alpha /= 0.0_dp) THEN
+                        ELSE IF (my_alpha /= 0.0_dp) THEN
 !$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw1, pw2, my_alpha)
-                        pw2%array = pw2%array + my_alpha*${type2type("pw1%array", kind, kind2)}$
+                           pw2%array = pw2%array + my_alpha*${type2type("pw1%array", kind, kind2)}$
 !$OMP END PARALLEL WORKSHARE
-                     END IF
+                        END IF
+                     #:endif
 
                   ELSE IF (pw_compatible(pw1%pw_grid, pw2%pw_grid) .OR. my_allow_noncompatible_grids) THEN
 
                      IF (ANY(SHAPE(pw1%array) /= SHAPE(pw2%array))) &
                         CPABORT("Noncommensurate grids not implemented for 3D grids!")
 
-                     IF (my_alpha == 1.0_dp) THEN
+                     #:if kind == 'r3d' and kind2 == 'r3d'
+                        CALL pw_axpy_r1d(SIZE(pw2%array), pw1%array, pw2%array, my_alpha)
+                     #:else
+                        IF (my_alpha == 1.0_dp) THEN
 !$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw1,pw2)
-                        pw2%array = pw2%array + ${type2type("pw1%array", kind, kind2)}$
+                           pw2%array = pw2%array + ${type2type("pw1%array", kind, kind2)}$
 !$OMP END PARALLEL WORKSHARE
-                     ELSE
+                        ELSE IF (my_alpha /= 0.0_dp) THEN
 !$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw1,pw2,my_alpha)
-                        pw2%array = pw2%array + my_alpha*${type2type("pw1%array", kind, kind2)}$
+                           pw2%array = pw2%array + my_alpha*${type2type("pw1%array", kind, kind2)}$
 !$OMP END PARALLEL WORKSHARE
-                     END IF
+                        END IF
+                     #:endif
                      #:endif
 
                   ELSE
@@ -2553,5 +2565,63 @@ CONTAINS
                      fills = nrays > 0 .AND. SIZE(grays, 1) == pw_grid%npts(1) .AND. SIZE(grays, 2) == nrays
 
                   END FUNCTION ps_plane_fills_grays
+
+! **************************************************************************************************
+!> \brief Contiguous 1D OMP scaling y(i) = y(i) * beta.
+!> \param n number of elements
+!> \param y target array
+!> \param beta scaling factor
+! **************************************************************************************************
+                  SUBROUTINE pw_scale_r1d(n, y, beta)
+                     INTEGER, INTENT(IN)                                :: n
+                     REAL(KIND=dp), DIMENSION(n), INTENT(INOUT)         :: y
+                     REAL(KIND=dp), INTENT(IN)                          :: beta
+
+                     INTEGER                                            :: i
+
+                     IF (n <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, y, beta) PRIVATE(i)
+                     DO i = 1, n
+                        y(i) = y(i)*beta
+                     END DO
+!$OMP END PARALLEL DO
+                  END SUBROUTINE pw_scale_r1d
+
+! **************************************************************************************************
+!> \brief Contiguous 1D OMP axpy y(i) = y(i) + alpha * x(i).
+!> \param n number of elements
+!> \param x source array
+!> \param y target array
+!> \param alpha scaling factor
+! **************************************************************************************************
+                  SUBROUTINE pw_axpy_r1d(n, x, y, alpha)
+                     INTEGER, INTENT(IN)                                :: n
+                     REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: x
+                     REAL(KIND=dp), DIMENSION(n), INTENT(INOUT)         :: y
+                     REAL(KIND=dp), INTENT(IN)                          :: alpha
+
+                     INTEGER                                            :: i
+
+                     IF (n <= 0 .OR. alpha == 0.0_dp) RETURN
+                     IF (alpha == 1.0_dp) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, x, y) PRIVATE(i)
+                        DO i = 1, n
+                           y(i) = y(i) + x(i)
+                        END DO
+!$OMP END PARALLEL DO
+                     ELSE IF (alpha == -1.0_dp) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, x, y) PRIVATE(i)
+                        DO i = 1, n
+                           y(i) = y(i) - x(i)
+                        END DO
+!$OMP END PARALLEL DO
+                     ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, x, y, alpha) PRIVATE(i)
+                        DO i = 1, n
+                           y(i) = y(i) + alpha*x(i)
+                        END DO
+!$OMP END PARALLEL DO
+                     END IF
+                  END SUBROUTINE pw_axpy_r1d
 
                   END MODULE pw_methods

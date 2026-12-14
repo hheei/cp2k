@@ -12,8 +12,12 @@
 !> \author Frederick Stein
 ! **************************************************************************************************
 MODULE xc_util
+   USE ISO_C_BINDING, ONLY: C_DOUBLE, &
+                            C_DOUBLE_COMPLEX, &
+                            C_INT, &
+                            C_INT64_T
    USE fft_tools, ONLY: fft_get_config
-   USE kinds, ONLY: dp
+   USE kinds, ONLY: dp, int_8
    USE mathconstants, ONLY: twopi
    USE pw_grid_types, ONLY: FULLSPACE, &
                             pw_grid_type
@@ -39,6 +43,8 @@ MODULE xc_util
       xc_rho_nn50, xc_rho_no_smooth, xc_rho_spline2_smooth, xc_rho_spline3_smooth
 #include "../base/base_uses.f90"
 
+!$ USE OMP_LIB, ONLY: omp_get_num_threads, omp_get_thread_num
+
    IMPLICIT NONE
 
    PRIVATE
@@ -47,6 +53,27 @@ MODULE xc_util
              xc_pw_gradient, xc_pw_can_spin_pair, xc_pw_gradient_spin_paired, &
              xc_pw_divergence_spin_paired
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'xc_util'
+
+   INTERFACE
+      SUBROUTINE cp2k_pack_r2c_pair_dp(n, a, b, sa, sb, dst) &
+         BIND(C, name="cp2k_pack_r2c_pair_dp")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b
+         REAL(KIND=C_DOUBLE), VALUE                         :: sa, sb
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(OUT)                                     :: dst
+      END SUBROUTINE cp2k_pack_r2c_pair_dp
+      SUBROUTINE cp2k_unpack_c2r_pair_dp(n, src, a, b, add_mode) &
+         BIND(C, name="cp2k_unpack_c2r_pair_dp")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: src
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: a, b
+         INTEGER(KIND=C_INT), VALUE                         :: add_mode
+      END SUBROUTINE cp2k_unpack_c2r_pair_dp
+   END INTERFACE
 
    INTERFACE xc_pw_derive
       MODULE PROCEDURE xc_pw_derive_r3d_rs, xc_pw_derive_c1d_gs
@@ -111,6 +138,190 @@ CONTAINS
    END SUBROUTINE pw_grid_nyquist_info
 
 ! **************************************************************************************************
+!> \brief OMP-parallel SIMD pack of two contiguous real arrays into complex (sa*a, sb*b).
+!> \param n number of elements
+!> \param a real part source
+!> \param b imag part source
+!> \param sa scale factor for a
+!> \param sb scale factor for b
+!> \param c complex destination
+! **************************************************************************************************
+   SUBROUTINE xc_pack_r2c_pair(n, a, b, sa, sb, c)
+      INTEGER(KIND=int_8), INTENT(IN)                    :: n
+      REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: a, b
+      REAL(KIND=dp), INTENT(IN)                          :: sa, sb
+      COMPLEX(KIND=dp), DIMENSION(n), INTENT(OUT)        :: c
+
+      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, tid
+
+      IF (n <= 0_int_8) RETURN
+!$OMP PARALLEL DEFAULT(NONE) SHARED(n, a, b, sa, sb, c) PRIVATE(tid, nth, chunk, i0, i1)
+      tid = 0_int_8
+      nth = 1_int_8
+!$    tid = INT(omp_get_thread_num(), KIND=int_8)
+!$    nth = INT(omp_get_num_threads(), KIND=int_8)
+      chunk = (n + nth - 1_int_8)/nth
+      i0 = tid*chunk + 1_int_8
+      i1 = MIN(n, i0 + chunk - 1_int_8)
+      IF (i1 >= i0) THEN
+         CALL cp2k_pack_r2c_pair_dp(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
+                                    a(i0), b(i0), sa, sb, c(i0))
+      END IF
+!$OMP END PARALLEL
+   END SUBROUTINE xc_pack_r2c_pair
+
+! **************************************************************************************************
+!> \brief OMP-parallel SIMD unpack of a contiguous complex array into two real arrays.
+!> \param n number of elements
+!> \param c complex source
+!> \param a real part destination
+!> \param b imag part destination
+!> \param add_mode .TRUE. to accumulate (+=), .FALSE. to overwrite (=)
+! **************************************************************************************************
+   SUBROUTINE xc_unpack_c2r_pair(n, c, a, b, add_mode)
+      INTEGER(KIND=int_8), INTENT(IN)                    :: n
+      COMPLEX(KIND=dp), DIMENSION(n), INTENT(IN)         :: c
+      REAL(KIND=dp), DIMENSION(n), INTENT(INOUT)         :: a, b
+      LOGICAL, INTENT(IN)                                :: add_mode
+
+      INTEGER(KIND=C_INT)                                :: imode
+      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, tid
+
+      IF (n <= 0_int_8) RETURN
+      imode = MERGE(1_C_INT, 0_C_INT, add_mode)
+!$OMP PARALLEL DEFAULT(NONE) SHARED(n, c, a, b, imode) PRIVATE(tid, nth, chunk, i0, i1)
+      tid = 0_int_8
+      nth = 1_int_8
+!$    tid = INT(omp_get_thread_num(), KIND=int_8)
+!$    nth = INT(omp_get_num_threads(), KIND=int_8)
+      chunk = (n + nth - 1_int_8)/nth
+      i0 = tid*chunk + 1_int_8
+      i1 = MIN(n, i0 + chunk - 1_int_8)
+      IF (i1 >= i0) THEN
+         CALL cp2k_unpack_c2r_pair_dp(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
+                                      c(i0), a(i0), b(i0), imode)
+      END IF
+!$OMP END PARALLEL
+   END SUBROUTINE xc_unpack_c2r_pair
+
+! **************************************************************************************************
+!> \brief Vectorizable orthorhombic Nyquist-safe i*G multiplication in G space.
+!> \param ng number of G vectors
+!> \param idir Cartesian direction (1..3)
+!> \param nyq_d Nyquist Miller index along idir
+!> \param g_hat integer Miller indices (3, ng)
+!> \param g_vec Cartesian G vectors (3, ng)
+!> \param z_in input complex G-space array
+!> \param z_out output complex G-space array (overwritten or accumulated)
+!> \param accum .TRUE. to accumulate (+=), .FALSE. to overwrite (=)
+! **************************************************************************************************
+   SUBROUTINE xc_ig_mul_ortho(ng, idir, nyq_d, g_hat, g_vec, z_in, z_out, accum)
+      INTEGER, INTENT(IN)                                :: ng, idir, nyq_d
+      INTEGER, DIMENSION(3, ng), INTENT(IN)              :: g_hat
+      REAL(KIND=dp), DIMENSION(3, ng), INTENT(IN)        :: g_vec
+      COMPLEX(KIND=dp), DIMENSION(ng), INTENT(IN)        :: z_in
+      COMPLEX(KIND=dp), DIMENSION(ng), INTENT(INOUT)     :: z_out
+      LOGICAL, INTENT(IN)                                :: accum
+
+      INTEGER                                            :: idx
+      REAL(KIND=dp)                                      :: g, z_im, z_re
+
+      IF (ng <= 0) RETURN
+      IF (accum) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ng, idir, nyq_d, g_hat, g_vec, z_in, z_out) &
+!$OMP PRIVATE(idx, g, z_re, z_im)
+         DO idx = 1, ng
+            g = MERGE(0.0_dp, g_vec(idir, idx), g_hat(idir, idx) == nyq_d)
+            z_re = REAL(z_in(idx), KIND=dp)
+            z_im = AIMAG(z_in(idx))
+            z_out(idx) = z_out(idx) + CMPLX(-z_im*g, z_re*g, KIND=dp)
+         END DO
+!$OMP END PARALLEL DO
+      ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ng, idir, nyq_d, g_hat, g_vec, z_in, z_out) &
+!$OMP PRIVATE(idx, g, z_re, z_im)
+         DO idx = 1, ng
+            g = MERGE(0.0_dp, g_vec(idir, idx), g_hat(idir, idx) == nyq_d)
+            z_re = REAL(z_in(idx), KIND=dp)
+            z_im = AIMAG(z_in(idx))
+            z_out(idx) = CMPLX(-z_im*g, z_re*g, KIND=dp)
+         END DO
+!$OMP END PARALLEL DO
+      END IF
+   END SUBROUTINE xc_ig_mul_ortho
+
+! **************************************************************************************************
+!> \brief Oblique-cell Nyquist-safe i*G multiplication in G space (preserves exact g_vec off-Nyquist).
+!> \param ng number of G vectors
+!> \param idir Cartesian direction (1..3)
+!> \param nyq Nyquist Miller indices (3)
+!> \param b1 reciprocal basis component 1 along idir (2*pi*h_inv(1, idir))
+!> \param b2 reciprocal basis component 2 along idir (2*pi*h_inv(2, idir))
+!> \param b3 reciprocal basis component 3 along idir (2*pi*h_inv(3, idir))
+!> \param g_hat integer Miller indices (3, ng)
+!> \param g_vec Cartesian G vectors (3, ng)
+!> \param z_in input complex G-space array
+!> \param z_out output complex G-space array
+!> \param accum .TRUE. to accumulate (+=), .FALSE. to overwrite (=)
+! **************************************************************************************************
+   SUBROUTINE xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, g_hat, g_vec, z_in, z_out, accum)
+      INTEGER, INTENT(IN)                                :: ng, idir
+      INTEGER, DIMENSION(3), INTENT(IN)                  :: nyq
+      REAL(KIND=dp), INTENT(IN)                          :: b1, b2, b3
+      INTEGER, DIMENSION(3, ng), INTENT(IN)              :: g_hat
+      REAL(KIND=dp), DIMENSION(3, ng), INTENT(IN)        :: g_vec
+      COMPLEX(KIND=dp), DIMENSION(ng), INTENT(IN)        :: z_in
+      COMPLEX(KIND=dp), DIMENSION(ng), INTENT(INOUT)     :: z_out
+      LOGICAL, INTENT(IN)                                :: accum
+
+      COMPLEX(KIND=dp)                                   :: z
+      INTEGER                                            :: idx, k1, k2, k3, n1, n2, n3
+      REAL(KIND=dp)                                      :: g
+
+      IF (ng <= 0) RETURN
+      n1 = nyq(1); n2 = nyq(2); n3 = nyq(3)
+      IF (accum) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ng, idir, n1, n2, n3, b1, b2, b3, g_hat, g_vec, z_in, z_out) &
+!$OMP PRIVATE(idx, g, z, k1, k2, k3)
+         DO idx = 1, ng
+            k1 = g_hat(1, idx)
+            k2 = g_hat(2, idx)
+            k3 = g_hat(3, idx)
+            IF (k1 == n1 .OR. k2 == n2 .OR. k3 == n3) THEN
+               IF (k1 == n1) k1 = 0
+               IF (k2 == n2) k2 = 0
+               IF (k3 == n3) k3 = 0
+               g = REAL(k1, dp)*b1 + REAL(k2, dp)*b2 + REAL(k3, dp)*b3
+            ELSE
+               g = g_vec(idir, idx)
+            END IF
+            z = z_in(idx)
+            z_out(idx) = z_out(idx) + CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
+         END DO
+!$OMP END PARALLEL DO
+      ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ng, idir, n1, n2, n3, b1, b2, b3, g_hat, g_vec, z_in, z_out) &
+!$OMP PRIVATE(idx, g, z, k1, k2, k3)
+         DO idx = 1, ng
+            k1 = g_hat(1, idx)
+            k2 = g_hat(2, idx)
+            k3 = g_hat(3, idx)
+            IF (k1 == n1 .OR. k2 == n2 .OR. k3 == n3) THEN
+               IF (k1 == n1) k1 = 0
+               IF (k2 == n2) k2 = 0
+               IF (k3 == n3) k3 = 0
+               g = REAL(k1, dp)*b1 + REAL(k2, dp)*b2 + REAL(k3, dp)*b3
+            ELSE
+               g = g_vec(idir, idx)
+            END IF
+            z = z_in(idx)
+            z_out(idx) = CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
+         END DO
+!$OMP END PARALLEL DO
+      END IF
+   END SUBROUTINE xc_ig_mul_oblique
+
+! **************************************************************************************************
 !> \brief Spin-paired PW gradient for UKS on NS-FULLSPACE (1 C2C FWFFT + 3 C2C BWFFTs instead of 6).
 !>        Transforms the strictly real densities rho_ra + i*rho_rb first so each spin is Hermitian
 !>        even when multigrid rho_g carries unpaired coarse-grid Nyquist modes.
@@ -129,12 +340,10 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'xc_pw_gradient_spin_paired'
 
-      COMPLEX(KIND=dp)                                   :: z
-      INTEGER                                            :: handle, i, idir, idx, j, k, k1, k2, &
-                                                            k3, lb1, lb2, lb3, n1, n2, n3, ng, &
-                                                            nyq_d, ub1, ub2, ub3
+      INTEGER                                            :: handle, idir, ng
+      INTEGER(KIND=int_8)                                :: npts
       INTEGER, DIMENSION(3)                              :: nyq
-      REAL(KIND=dp)                                      :: b1, b2, b3, g
+      REAL(KIND=dp)                                      :: b1, b2, b3
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
       TYPE(pw_c1d_gs_type)                               :: z_g
       TYPE(pw_c3d_rs_type)                               :: tmp_c
@@ -149,78 +358,40 @@ CONTAINS
 
       CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
       ng = SIZE(tmp_g%array)
-      lb1 = pw_grid%bounds_local(1, 1); ub1 = pw_grid%bounds_local(2, 1)
-      lb2 = pw_grid%bounds_local(1, 2); ub2 = pw_grid%bounds_local(2, 2)
-      lb3 = pw_grid%bounds_local(1, 3); ub3 = pw_grid%bounds_local(2, 3)
 
       CALL pw_pool%create_pw(tmp_c)
       CALL pw_pool%create_pw(z_g)
 
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, rho_ra, rho_rb) &
-!$OMP PRIVATE(i, j, k)
-      DO k = lb3, ub3
-         DO j = lb2, ub2
-            DO i = lb1, ub1
-               tmp_c%array(i, j, k) = CMPLX(rho_ra%array(i, j, k), rho_rb%array(i, j, k), KIND=dp)
-            END DO
-         END DO
-      END DO
-!$OMP END PARALLEL DO
+      npts = SIZE(tmp_c%array, KIND=int_8)
+      CPASSERT(SIZE(rho_ra%array, KIND=int_8) == npts)
+      CPASSERT(SIZE(rho_rb%array, KIND=int_8) == npts)
+      IF (npts > 0_int_8) THEN
+         CPASSERT(ALL(LBOUND(rho_ra%array) == LBOUND(tmp_c%array)))
+         CPASSERT(ALL(LBOUND(rho_rb%array) == LBOUND(tmp_c%array)))
+         CALL xc_pack_r2c_pair(npts, rho_ra%array, rho_rb%array, 1.0_dp, 1.0_dp, tmp_c%array)
+      END IF
 
       CALL pw_transfer(tmp_c, z_g)
 
       DO idir = 1, 3
          IF (pw_grid%orthorhombic) THEN
-            nyq_d = nyq(idir)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ng, pw_grid, z_g, tmp_g, idir, nyq_d) &
-!$OMP PRIVATE(idx, g, z)
-            DO idx = 1, ng
-               IF (pw_grid%g_hat(idir, idx) == nyq_d) THEN
-                  g = 0.0_dp
-               ELSE
-                  g = pw_grid%g(idir, idx)
-               END IF
-               z = z_g%array(idx)
-               tmp_g%array(idx) = CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
-            END DO
-!$OMP END PARALLEL DO
+            CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
+                                 z_g%array, tmp_g%array, .FALSE.)
          ELSE
-            n1 = nyq(1); n2 = nyq(2); n3 = nyq(3)
             b1 = twopi*h_inv(1, idir); b2 = twopi*h_inv(2, idir); b3 = twopi*h_inv(3, idir)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ng, pw_grid, z_g, tmp_g, idir, n1, n2, n3, b1, b2, b3) &
-!$OMP PRIVATE(idx, g, z, k1, k2, k3)
-            DO idx = 1, ng
-               k1 = pw_grid%g_hat(1, idx)
-               k2 = pw_grid%g_hat(2, idx)
-               k3 = pw_grid%g_hat(3, idx)
-               IF (k1 == n1 .OR. k2 == n2 .OR. k3 == n3) THEN
-                  IF (k1 == n1) k1 = 0
-                  IF (k2 == n2) k2 = 0
-                  IF (k3 == n3) k3 = 0
-                  g = REAL(k1, dp)*b1 + REAL(k2, dp)*b2 + REAL(k3, dp)*b3
-               ELSE
-                  g = pw_grid%g(idir, idx)
-               END IF
-               z = z_g%array(idx)
-               tmp_g%array(idx) = CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
-            END DO
-!$OMP END PARALLEL DO
+            CALL xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, pw_grid%g_hat, pw_grid%g, &
+                                   z_g%array, tmp_g%array, .FALSE.)
          END IF
 
          CALL pw_transfer(tmp_g, tmp_c)
 
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, drho_a, drho_b, idir) &
-!$OMP PRIVATE(i, j, k, z)
-         DO k = lb3, ub3
-            DO j = lb2, ub2
-               DO i = lb1, ub1
-                  z = tmp_c%array(i, j, k)
-                  drho_a(idir)%array(i, j, k) = REAL(z, KIND=dp)
-                  drho_b(idir)%array(i, j, k) = AIMAG(z)
-               END DO
-            END DO
-         END DO
-!$OMP END PARALLEL DO
+         CPASSERT(SIZE(drho_a(idir)%array, KIND=int_8) == npts)
+         CPASSERT(SIZE(drho_b(idir)%array, KIND=int_8) == npts)
+         IF (npts > 0_int_8) THEN
+            CPASSERT(ALL(LBOUND(drho_a(idir)%array) == LBOUND(tmp_c%array)))
+            CPASSERT(ALL(LBOUND(drho_b(idir)%array) == LBOUND(tmp_c%array)))
+            CALL xc_unpack_c2r_pair(npts, tmp_c%array, drho_a(idir)%array, drho_b(idir)%array, .FALSE.)
+         END IF
       END DO
 
       CALL pw_pool%give_back_pw(z_g)
@@ -252,12 +423,10 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'xc_pw_divergence_spin_paired'
 
-      COMPLEX(KIND=dp)                                   :: z
-      INTEGER                                            :: handle, i, idir, idx, j, k, k1, k2, &
-                                                            k3, lb1, lb2, lb3, n1, n2, n3, ng, &
-                                                            nyq_d, ub1, ub2, ub3
+      INTEGER                                            :: handle, idir, ng
+      INTEGER(KIND=int_8)                                :: npts
       INTEGER, DIMENSION(3)                              :: nyq
-      REAL(KIND=dp)                                      :: b1, b2, b3, g, sa, sb
+      REAL(KIND=dp)                                      :: b1, b2, b3, sa, sb
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
       TYPE(pw_c3d_rs_type)                               :: tmp_c
       TYPE(pw_grid_type), POINTER                        :: pw_grid
@@ -274,79 +443,41 @@ CONTAINS
       sa = MERGE(1.0_dp, -1.0_dp, negated_a)
       sb = MERGE(1.0_dp, -1.0_dp, negated_b)
       ng = SIZE(vxc_g%array)
-      lb1 = pw_grid%bounds_local(1, 1); ub1 = pw_grid%bounds_local(2, 1)
-      lb2 = pw_grid%bounds_local(1, 2); ub2 = pw_grid%bounds_local(2, 2)
-      lb3 = pw_grid%bounds_local(1, 3); ub3 = pw_grid%bounds_local(2, 3)
 
       CALL pw_pool%create_pw(tmp_c)
       CALL pw_zero(vxc_g)
+      npts = SIZE(tmp_c%array, KIND=int_8)
 
       DO idir = 1, 3
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, pw_a, pw_b, idir, sa, sb) &
-!$OMP PRIVATE(i, j, k)
-         DO k = lb3, ub3
-            DO j = lb2, ub2
-               DO i = lb1, ub1
-                  tmp_c%array(i, j, k) = CMPLX(sa*pw_a(idir)%array(i, j, k), &
-                                               sb*pw_b(idir)%array(i, j, k), KIND=dp)
-               END DO
-            END DO
-         END DO
-!$OMP END PARALLEL DO
+         CPASSERT(SIZE(pw_a(idir)%array, KIND=int_8) == npts)
+         CPASSERT(SIZE(pw_b(idir)%array, KIND=int_8) == npts)
+         IF (npts > 0_int_8) THEN
+            CPASSERT(ALL(LBOUND(pw_a(idir)%array) == LBOUND(tmp_c%array)))
+            CPASSERT(ALL(LBOUND(pw_b(idir)%array) == LBOUND(tmp_c%array)))
+            CALL xc_pack_r2c_pair(npts, pw_a(idir)%array, pw_b(idir)%array, sa, sb, tmp_c%array)
+         END IF
 
          CALL pw_transfer(tmp_c, tmp_g)
 
          IF (pw_grid%orthorhombic) THEN
-            nyq_d = nyq(idir)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ng, pw_grid, tmp_g, vxc_g, idir, nyq_d) PRIVATE(idx, g, z)
-            DO idx = 1, ng
-               IF (pw_grid%g_hat(idir, idx) == nyq_d) THEN
-                  g = 0.0_dp
-               ELSE
-                  g = pw_grid%g(idir, idx)
-               END IF
-               z = tmp_g%array(idx)
-               vxc_g%array(idx) = vxc_g%array(idx) + CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
-            END DO
-!$OMP END PARALLEL DO
+            CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
+                                 tmp_g%array, vxc_g%array, .TRUE.)
          ELSE
-            n1 = nyq(1); n2 = nyq(2); n3 = nyq(3)
             b1 = twopi*h_inv(1, idir); b2 = twopi*h_inv(2, idir); b3 = twopi*h_inv(3, idir)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ng, pw_grid, tmp_g, vxc_g, idir, n1, n2, n3, b1, b2, b3) &
-!$OMP PRIVATE(idx, g, z, k1, k2, k3)
-            DO idx = 1, ng
-               k1 = pw_grid%g_hat(1, idx)
-               k2 = pw_grid%g_hat(2, idx)
-               k3 = pw_grid%g_hat(3, idx)
-               IF (k1 == n1 .OR. k2 == n2 .OR. k3 == n3) THEN
-                  IF (k1 == n1) k1 = 0
-                  IF (k2 == n2) k2 = 0
-                  IF (k3 == n3) k3 = 0
-                  g = REAL(k1, dp)*b1 + REAL(k2, dp)*b2 + REAL(k3, dp)*b3
-               ELSE
-                  g = pw_grid%g(idir, idx)
-               END IF
-               z = tmp_g%array(idx)
-               vxc_g%array(idx) = vxc_g%array(idx) + CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
-            END DO
-!$OMP END PARALLEL DO
+            CALL xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, pw_grid%g_hat, pw_grid%g, &
+                                   tmp_g%array, vxc_g%array, .TRUE.)
          END IF
       END DO
 
       CALL pw_transfer(vxc_g, tmp_c)
 
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, vxc_a, vxc_b) &
-!$OMP PRIVATE(i, j, k, z)
-      DO k = lb3, ub3
-         DO j = lb2, ub2
-            DO i = lb1, ub1
-               z = tmp_c%array(i, j, k)
-               vxc_a%array(i, j, k) = vxc_a%array(i, j, k) + REAL(z, KIND=dp)
-               vxc_b%array(i, j, k) = vxc_b%array(i, j, k) + AIMAG(z)
-            END DO
-         END DO
-      END DO
-!$OMP END PARALLEL DO
+      CPASSERT(SIZE(vxc_a%array, KIND=int_8) == npts)
+      CPASSERT(SIZE(vxc_b%array, KIND=int_8) == npts)
+      IF (npts > 0_int_8) THEN
+         CPASSERT(ALL(LBOUND(vxc_a%array) == LBOUND(tmp_c%array)))
+         CPASSERT(ALL(LBOUND(vxc_b%array) == LBOUND(tmp_c%array)))
+         CALL xc_unpack_c2r_pair(npts, tmp_c%array, vxc_a%array, vxc_b%array, .TRUE.)
+      END IF
 
       CALL pw_pool%give_back_pw(tmp_c)
 
