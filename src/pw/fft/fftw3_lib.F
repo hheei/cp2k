@@ -10,6 +10,7 @@ MODULE fftw3_lib
                             C_DOUBLE, &
                             C_DOUBLE_COMPLEX, &
                             C_INT, &
+                            C_INTPTR_T, &
                             C_PTR
 #if defined(__FFTW3)
    USE ISO_C_BINDING, ONLY: &
@@ -17,7 +18,6 @@ MODULE fftw3_lib
       C_FLOAT_COMPLEX, &
       C_FUNPTR, &
       C_INT32_T, &
-      C_INTPTR_T, &
       C_LOC, &
       C_NULL_CHAR, &
       C_SIZE_T, C_F_POINTER
@@ -66,7 +66,7 @@ CONTAINS
 
 #if defined(__FFTW3)
          TYPE(C_PTR) :: data_ptr
-         data_ptr = fftw_alloc_complex(INT(PRODUCT(n), KIND=C_SIZE_T))
+         data_ptr = fftw_alloc_complex(PRODUCT(INT(n, KIND=C_SIZE_T)))
          CALL C_F_POINTER(data_ptr, array, n)
 #else
 ! Just allocate the array
@@ -1120,8 +1120,9 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: scale
       INTEGER, INTENT(OUT)                               :: stat
 
-      INTEGER                                            :: in_offset, in_size, my_id, num_rows, &
-                                                            out_offset, out_size, scal_offset
+      INTEGER                                            :: in_size, itid, nchunks, num_rows, &
+                                                            out_size
+      INTEGER(KIND=C_INTPTR_T)                           :: in_offset, out_offset, scal_offset
       LOGICAL                                            :: rescale, rows_out
       TYPE(C_PTR)                                        :: fftw_plan
 #if defined(__FFTW3)
@@ -1130,8 +1131,9 @@ CONTAINS
 
 !------------------------------------------------------------------------------
 
-      my_id = 0
       num_rows = plan%m
+      nchunks = 1
+!$    nchunks = plan%num_threads_needed
       rescale = scale /= 1.0_dp
       ! The output rows of a transposed backward plan are pitch apart, so a padded
       ! zout(pitch, n) is scaled row block by row block instead of contiguously.
@@ -1156,16 +1158,16 @@ CONTAINS
          END IF
          RETURN
       END IF
-      ! A plan made for one thread covers all rows: the work of thread 0 of the
+      ! A plan made for one thread covers all rows: the work of chunk 0 of the
       ! parallel region below, without starting the region.
 !$    IF (plan%num_threads_needed <= 1 .AND. .NOT. plan%need_alt_plan) THEN
 !$       stat = 1
-!$       CALL dfftw_execute_dft(plan%fftw_plan, zin(1:1), zout(1:1))
+!$       CALL dfftw_execute_dft(plan%fftw_plan, zin, zout)
 !$       IF (rescale) THEN
 !$          IF (rows_out) THEN
 !$             CALL fftw3_scale_rows(plan%n, plan%num_rows, plan%pitch, scale, zout(1))
 !$          ELSE
-!$             CALL zdscal(plan%n*plan%num_rows, scale, zout(1:1), 1)
+!$             CALL zdscal(plan%n*plan%num_rows, scale, zout, 1)
 !$          END IF
 !$       END IF
 !$       RETURN
@@ -1175,72 +1177,84 @@ CONTAINS
       MARK_USED(out_size)
 #endif
 
+#if defined(__FFTW3)
+      stat = 1
 !$OMP PARALLEL DEFAULT(NONE), &
-!$OMP          PRIVATE(my_id,num_rows,in_offset,out_offset,scal_offset,fftw_plan), &
+!$OMP          PRIVATE(itid,num_rows,in_offset,out_offset,scal_offset,fftw_plan), &
 !$OMP          SHARED(zin,zout), &
-!$OMP          SHARED(plan,scale,rescale,rows_out,stat)
-!$    my_id = omp_get_thread_num()
-
-!$    if (my_id < plan%num_threads_needed) then
-
+!$OMP          SHARED(plan,nchunks,scale,rescale,rows_out)
+!$OMP DO SCHEDULE(STATIC)
+      DO itid = 0, nchunks - 1
          fftw_plan = plan%fftw_plan
 
-         in_offset = 1
-         out_offset = 1
-         scal_offset = 1
+         in_offset = 1_C_INTPTR_T
+         out_offset = 1_C_INTPTR_T
 
-!$       in_offset = 1 + plan%num_rows*my_id*plan%n
-!$       out_offset = 1 + plan%num_rows*my_id*plan%n
+!$       in_offset = 1_C_INTPTR_T + INT(plan%num_rows, KIND=C_INTPTR_T)*INT(itid, KIND=C_INTPTR_T)*INT(plan%n, KIND=C_INTPTR_T)
+!$       out_offset = 1_C_INTPTR_T + INT(plan%num_rows, KIND=C_INTPTR_T)*INT(itid, KIND=C_INTPTR_T)*INT(plan%n, KIND=C_INTPTR_T)
 !$       IF (plan%fsign == +1 .AND. plan%trans) THEN
-!$          in_offset = 1 + plan%num_rows*my_id
+!$          in_offset = 1_C_INTPTR_T + INT(plan%num_rows, KIND=C_INTPTR_T)*INT(itid, KIND=C_INTPTR_T)
 !$       ELSEIF (plan%fsign == -1 .AND. plan%trans) THEN
-!$          out_offset = 1 + plan%num_rows*my_id
+!$          out_offset = 1_C_INTPTR_T + INT(plan%num_rows, KIND=C_INTPTR_T)*INT(itid, KIND=C_INTPTR_T)
 !$       END IF
-!$       scal_offset = 1 + plan%n*plan%num_rows*my_id
-!$       IF (plan%need_alt_plan .AND. my_id == plan%num_threads_needed - 1) THEN
-!$          num_rows = plan%alt_num_rows
+!$       IF (plan%need_alt_plan .AND. itid == nchunks - 1) THEN
 !$          fftw_plan = plan%alt_fftw_plan
-!$       ELSE
-!$          num_rows = plan%num_rows
 !$       END IF
 
-#if defined(__FFTW3)
-!$OMP MASTER
-         stat = 1
-!$OMP END MASTER
-         CALL dfftw_execute_dft(fftw_plan, zin(in_offset:in_offset), zout(out_offset:out_offset))
-!$    end if
-! all threads need to meet at this barrier
-!$OMP BARRIER
-!$    if (my_id < plan%num_threads_needed) then
-         IF (rescale) THEN
+         CALL dfftw_execute_dft(fftw_plan, zin(in_offset), zout(out_offset))
+      END DO
+!$OMP END DO
+      ! Implicit barrier at END DO ensures all DFT chunks complete before scaling.
+      IF (rescale) THEN
+!$OMP DO SCHEDULE(STATIC)
+         DO itid = 0, nchunks - 1
+            num_rows = plan%m
+            out_offset = 1_C_INTPTR_T
+            scal_offset = 1_C_INTPTR_T
+
+!$          out_offset = 1_C_INTPTR_T + INT(plan%num_rows, KIND=C_INTPTR_T)*INT(itid, KIND=C_INTPTR_T)*INT(plan%n, KIND=C_INTPTR_T)
+!$          IF (plan%fsign == -1 .AND. plan%trans) THEN
+!$             out_offset = 1_C_INTPTR_T + INT(plan%num_rows, KIND=C_INTPTR_T)*INT(itid, KIND=C_INTPTR_T)
+!$          END IF
+!$          scal_offset = 1_C_INTPTR_T + INT(plan%n, KIND=C_INTPTR_T)*INT(plan%num_rows, KIND=C_INTPTR_T)*INT(itid, KIND=C_INTPTR_T)
+!$          IF (plan%need_alt_plan .AND. itid == nchunks - 1) THEN
+!$             num_rows = plan%alt_num_rows
+!$          ELSE
+!$             num_rows = plan%num_rows
+!$          END IF
+
             IF (rows_out) THEN
-               ! the rows of this thread: out_offset is the first one
+               ! the rows of this chunk: out_offset is the first one
                CALL fftw3_scale_rows(plan%n, num_rows, plan%pitch, scale, zout(out_offset))
             ELSE
-               CALL zdscal(plan%n*num_rows, scale, zout(scal_offset:scal_offset), 1)
+               CALL zdscal(plan%n*num_rows, scale, zout(scal_offset), 1)
             END IF
-         END IF
-!$    end if
+         END DO
+!$OMP END DO
+      END IF
+!$OMP END PARALLEL
 
 #else
       MARK_USED(plan)
       MARK_USED(scale)
+      MARK_USED(nchunks)
+      MARK_USED(num_rows)
+      MARK_USED(rescale)
+      MARK_USED(rows_out)
+      MARK_USED(itid)
+      MARK_USED(in_offset)
+      MARK_USED(out_offset)
+      MARK_USED(scal_offset)
+      MARK_USED(fftw_plan)
       !MARK_USED does not work with assumed size arguments
       IF (.FALSE.) THEN; DO; IF (ABS(zin(1)) > ABS(zout(1))) EXIT; END DO; END IF
       stat = 0
-
-!$    else
-!$    end if
-
 #endif
 
-!$OMP END PARALLEL
-
-      END SUBROUTINE fftw31dm
+   END SUBROUTINE fftw31dm
 
 ! **************************************************************************************************
-!> \brief Scales the first rows of z(pitch, n), column by column with the same zdscal as the
+!> \brief Scales the first rows of z(pitch, *), column by column with the same zdscal as the
 !>        contiguous case.
 !> \param n number of columns
 !> \param rows number of rows to scale
@@ -1248,18 +1262,18 @@ CONTAINS
 !> \param scale ...
 !> \param z ...
 ! **************************************************************************************************
-      SUBROUTINE fftw3_scale_rows(n, rows, pitch, scale, z)
-         INTEGER, INTENT(IN)                                :: n, rows, pitch
-         REAL(KIND=dp), INTENT(IN)                          :: scale
-         COMPLEX(KIND=dp), DIMENSION(pitch, n), &
-            INTENT(INOUT)                                   :: z
+   SUBROUTINE fftw3_scale_rows(n, rows, pitch, scale, z)
+      INTEGER, INTENT(IN)                                :: n, rows, pitch
+      REAL(KIND=dp), INTENT(IN)                          :: scale
+      COMPLEX(KIND=dp), DIMENSION(pitch, *), &
+         INTENT(INOUT)                                   :: z
 
-         INTEGER                                            :: k
+      INTEGER                                            :: k
 
-         DO k = 1, n
-            CALL zdscal(rows, scale, z(1, k), 1)
-         END DO
+      DO k = 1, n
+         CALL zdscal(rows, scale, z(1, k), 1)
+      END DO
 
-      END SUBROUTINE fftw3_scale_rows
+   END SUBROUTINE fftw3_scale_rows
 
-   END MODULE fftw3_lib
+END MODULE fftw3_lib

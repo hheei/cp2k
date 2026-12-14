@@ -1803,6 +1803,7 @@ CONTAINS
          POINTER                                         :: ss, tt
       INTEGER                                            :: handle, ip, ir, ix, ixx, iy, iz, mpr, &
                                                             nm, nmp, np, nx, pr
+      INTEGER(KIND=int_8)                                :: cnt_8, disp_8, max_int4
       INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: rcount, rdispl, scount, sdispl
       INTEGER, DIMENSION(0:SIZE(p2p) - 1)                :: pitch
 
@@ -1829,17 +1830,24 @@ CONTAINS
       nm = MAXVAL(nray(0:np - 1))
       nmp = MAXVAL(pitch)
       pr = pitch(my_pos)
+      max_int4 = INT(HUGE(0), KIND=int_8)
       ! np entries: not worth a parallel region
       DO ip = 0, np - 1
          ix = p2p(ip)
          nx = bo(2, 1, ix) - bo(1, 1, ix) + 1
-         scount(ip) = pr*nx
-         sdispl(ip) = pr*(bo(1, 1, ix) - 1)
+         cnt_8 = INT(pr, KIND=int_8)*INT(nx, KIND=int_8)
+         disp_8 = INT(pr, KIND=int_8)*INT(bo(1, 1, ix) - 1, KIND=int_8)
+         CPASSERT(cnt_8 <= max_int4 .AND. disp_8 <= max_int4)
+         scount(ip) = INT(cnt_8)
+         sdispl(ip) = INT(disp_8)
       END DO
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
       DO ip = 0, np - 1
-         rcount(ip) = pitch(ip)*nx
-         rdispl(ip) = nmp*nx*ip
+         cnt_8 = INT(pitch(ip), KIND=int_8)*INT(nx, KIND=int_8)
+         disp_8 = INT(nmp, KIND=int_8)*INT(nx, KIND=int_8)*INT(ip, KIND=int_8)
+         CPASSERT(cnt_8 <= max_int4 .AND. disp_8 <= max_int4)
+         rcount(ip) = INT(cnt_8)
+         rdispl(ip) = INT(disp_8)
       END DO
       IF (alltoall_sgl) THEN
          CALL group%alltoall(ss, scount, sdispl, tt, rcount, rdispl)
@@ -1944,6 +1952,7 @@ CONTAINS
          POINTER                                         :: ss, tt
       INTEGER                                            :: handle, ip, ir, ix, ixx, iy, iz, mpr, &
                                                             nm, nmp, np, nx, pr
+      INTEGER(KIND=int_8)                                :: cnt_8, disp_8, max_int4
       INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: rcount, rdispl, scount, sdispl
       INTEGER, DIMENSION(0:SIZE(p2p) - 1)                :: pitch
 
@@ -2027,17 +2036,24 @@ CONTAINS
       END DO
       nmp = MAXVAL(pitch)
       pr = pitch(my_pos)
+      max_int4 = INT(HUGE(0), KIND=int_8)
       ! np entries: not worth a parallel region
       DO ip = 0, np - 1
          ix = p2p(ip)
          nx = bo(2, 1, ix) - bo(1, 1, ix) + 1
-         rcount(ip) = pr*nx
-         rdispl(ip) = pr*(bo(1, 1, ix) - 1)
+         cnt_8 = INT(pr, KIND=int_8)*INT(nx, KIND=int_8)
+         disp_8 = INT(pr, KIND=int_8)*INT(bo(1, 1, ix) - 1, KIND=int_8)
+         CPASSERT(cnt_8 <= max_int4 .AND. disp_8 <= max_int4)
+         rcount(ip) = INT(cnt_8)
+         rdispl(ip) = INT(disp_8)
       END DO
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
       DO ip = 0, np - 1
-         scount(ip) = pitch(ip)*nx
-         sdispl(ip) = nmp*nx*ip
+         cnt_8 = INT(pitch(ip), KIND=int_8)*INT(nx, KIND=int_8)
+         disp_8 = INT(nmp, KIND=int_8)*INT(nx, KIND=int_8)*INT(ip, KIND=int_8)
+         CPASSERT(cnt_8 <= max_int4 .AND. disp_8 <= max_int4)
+         scount(ip) = INT(cnt_8)
+         sdispl(ip) = INT(disp_8)
       END DO
 
       IF (alltoall_sgl) THEN
@@ -3343,6 +3359,7 @@ CONTAINS
       INTEGER :: coord(2), DIM(2), handle, i, ix, iz, lg, lmax, lsb, m1, m2, &
                  mcx2, mcy3, mcz1, mcz2, mg, mmax, mx1, mx2, my1, my3, mz1, mz2, mz3, &
                  nbx, nbz, nm, nmax, nmray, np, nx, ny, nyzray, nz, pitch, pos(2)
+      INTEGER(KIND=int_8)                      :: lsb_8, max_int4, nm_8
       INTEGER, DIMENSION(3)                    :: pcoord
       LOGICAL                                  :: equal
       LOGICAL, DIMENSION(2)                    :: dims
@@ -3528,8 +3545,12 @@ CONTAINS
                nyzray = fft_sizes%nyzray
                ! the x transforms see r1buf as (pitch, n(1)); rr holds the padded rays of each rank
                pitch = ray_pitch(nyzray, fft_sizes%ray_align)
-               lsb = INT(MAX(INT(mmax, KIND=int_8)*INT(lmax, KIND=int_8), &
-                             INT(pitch, KIND=int_8)*INT(n(1), KIND=int_8) + mmax - 1)/mmax)
+               max_int4 = INT(HUGE(0), KIND=int_8)
+               lsb_8 = MAX(INT(mmax, KIND=int_8)*INT(lmax, KIND=int_8), &
+                           INT(pitch, KIND=int_8)*INT(n(1), KIND=int_8) + INT(mmax, KIND=int_8) - 1_int_8)/ &
+                       INT(mmax, KIND=int_8)
+               CPASSERT(lsb_8 <= max_int4)
+               lsb = INT(lsb_8)
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)
                length = INT(2*dp_size*MAX(mmax, 1)*MAX(lmax, 1), KIND=C_SIZE_T)
                ierr = offload_malloc_pinned_mem(cptr_r1buf, length)
@@ -3545,7 +3566,9 @@ CONTAINS
 #endif
                fft_scratch_new%fft_scratch%group = fft_sizes%rs_group
                CALL fft_alloc(fft_scratch_new%fft_scratch%r2buf, [lg, mg])
-               nm = ray_pitch(nmray, fft_sizes%ray_align)*mx2
+               nm_8 = INT(ray_pitch(nmray, fft_sizes%ray_align), KIND=int_8)*INT(mx2, KIND=int_8)
+               CPASSERT(nm_8 <= max_int4)
+               nm = INT(nm_8)
                IF (alltoall_sgl) THEN
                   ALLOCATE (fft_scratch_new%fft_scratch%ss(mmax, lmax))
                   ALLOCATE (fft_scratch_new%fft_scratch%tt(nm, 0:np - 1))

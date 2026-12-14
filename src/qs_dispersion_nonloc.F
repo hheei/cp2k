@@ -1142,7 +1142,11 @@ CONTAINS
             dk_dn = k/(6.0_dp*total_rho(i_grid))
 
             dq0_drho(i_grid) = dq0_dq*1.0_dp/(k**2.0)*(dw0_dn*k - dk_dn*w0)
-            dq0_dgradrho(i_grid) = dq0_dq*1.0_dp/(2.0_dp*k*w0)*4.0_dp*wg2/gmod2
+            IF (gmod2 > 0.0_dp) THEN
+               dq0_dgradrho(i_grid) = dq0_dq*1.0_dp/(2.0_dp*k*w0)*4.0_dp*wg2/gmod2
+            ELSE
+               dq0_dgradrho(i_grid) = 0.0_dp
+            END IF
          ELSE
             q0(i_grid) = q_cut
             dq0_drho(i_grid) = 0.0_dp

@@ -1096,6 +1096,8 @@ CONTAINS
       REAL(KIND=dp)                                      :: pw_sum, rs_sum
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: recv_buf_3d_down, recv_buf_3d_up, &
                                                             send_buf_3d_down, send_buf_3d_up
+      REAL(KIND=dp), ASYNCHRONOUS, CONTIGUOUS, &
+         DIMENSION(:, :, :), POINTER                     :: send_slab_down, send_slab_up
       TYPE(cp_1d_r_p_type), ALLOCATABLE, DIMENSION(:)    :: recv_bufs, send_bufs
       TYPE(mp_request_type), ALLOCATABLE, DIMENSION(:)   :: recv_reqs, send_reqs
       TYPE(mp_request_type), DIMENSION(4)                :: req
@@ -1182,8 +1184,9 @@ CONTAINS
 
                IF (z_direct) THEN
                   ! the z halo is sent in place, it is not written before the send completes
-                  CALL rs%desc%group%isend(rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
-                                                lb_send_down(3):ub_send_down(3)), dest_down, req(3))
+                  send_slab_down => rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                         lb_send_down(3):ub_send_down(3))
+                  CALL rs%desc%group%isend(send_slab_down, dest_down, req(3))
                ELSE
                   ! now allocate, pack and send the send buffer
                   nn = PRODUCT(ub_send_down - lb_send_down + 1)
@@ -1247,8 +1250,9 @@ CONTAINS
                CALL rs%desc%group%irecv(recv_buf_3d_up, source_up, req(2))
 
                IF (z_direct) THEN
-                  CALL rs%desc%group%isend(rs%r(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
-                                                lb_send_up(3):ub_send_up(3)), dest_up, req(4))
+                  send_slab_up => rs%r(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
+                                       lb_send_up(3):ub_send_up(3))
+                  CALL rs%desc%group%isend(send_slab_up, dest_up, req(4))
                ELSE
                   ! now allocate,pack and send the send buffer
                   nn = PRODUCT(ub_send_up - lb_send_up + 1)
@@ -1516,6 +1520,9 @@ CONTAINS
       LOGICAL, DIMENSION(3)                              :: halo_swapped
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: recv_buf_3d_down, recv_buf_3d_up, &
                                                             send_buf_3d_down, send_buf_3d_up
+      REAL(KIND=dp), ASYNCHRONOUS, CONTIGUOUS, &
+         DIMENSION(:, :, :), POINTER                     :: recv_slab_down, recv_slab_up, &
+                                                            send_slab_down, send_slab_up
       TYPE(cp_1d_r_p_type), ALLOCATABLE, DIMENSION(:)    :: recv_bufs, send_bufs
       TYPE(mp_request_type), ALLOCATABLE, DIMENSION(:)   :: recv_reqs, send_reqs
       TYPE(mp_request_type), DIMENSION(4)                :: req
@@ -1708,10 +1715,12 @@ CONTAINS
                END DO
 
                IF (z_direct) THEN
-                  CALL rs%desc%group%irecv(rs%r(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
-                                                lb_recv_down(3):ub_recv_down(3)), source_down, req(1))
-                  CALL rs%desc%group%isend(rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
-                                                lb_send_down(3):ub_send_down(3)), dest_down, req(3))
+                  recv_slab_down => rs%r(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
+                                         lb_recv_down(3):ub_recv_down(3))
+                  send_slab_down => rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                         lb_send_down(3):ub_send_down(3))
+                  CALL rs%desc%group%irecv(recv_slab_down, source_down, req(1))
+                  CALL rs%desc%group%isend(send_slab_down, dest_down, req(3))
                ELSE
                   ! allocate the recv buffer
                   nn = PRODUCT(ub_recv_down - lb_recv_down + 1)
@@ -1778,11 +1787,14 @@ CONTAINS
                END DO
 
                IF (z_direct) THEN
-                  CALL rs%desc%group%irecv(rs%r(lb_recv_up(1):ub_recv_up(1), lb_recv_up(2):ub_recv_up(2), &
-                                                lb_recv_up(3):ub_recv_up(3)), source_up, req(2))
-                  CALL rs%desc%group%isend(rs%r(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
-                                                lb_send_up(3):ub_send_up(3)), dest_up, req(4))
+                  recv_slab_up => rs%r(lb_recv_up(1):ub_recv_up(1), lb_recv_up(2):ub_recv_up(2), &
+                                       lb_recv_up(3):ub_recv_up(3))
+                  send_slab_up => rs%r(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
+                                       lb_send_up(3):ub_send_up(3))
+                  CALL rs%desc%group%irecv(recv_slab_up, source_up, req(2))
+                  CALL rs%desc%group%isend(send_slab_up, dest_up, req(4))
                   CALL mp_waitall(req)
+                  NULLIFY (recv_slab_down, recv_slab_up, send_slab_down, send_slab_up)
                   CYCLE
                END IF
 
