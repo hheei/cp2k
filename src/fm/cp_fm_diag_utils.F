@@ -50,21 +50,25 @@ MODULE cp_fm_diag_utils
       PROCEDURE, PASS(self) :: write => cp_fm_redistribute_info_write
    END TYPE cp_fm_redistribute_info
 
-   ! Container for redistribution settings and temporary work structs
-   TYPE cp_fm_redistribute_type
-      ! Settings
-      INTEGER                                  :: a = -1, x = -1
+   ! Persistent redistribution settings (initialized via cp_fm_redistribute_init)
+   TYPE cp_fm_redistribute_settings_type
+      INTEGER                                  :: a = 4, x = 60
       LOGICAL                                  :: should_print = .FALSE.
       LOGICAL                                  :: elpa_force_redistribute = .FALSE.
-      ! Temporaries
+   END TYPE cp_fm_redistribute_settings_type
+
+   ! Temporary work structs for an active redistribution
+   TYPE cp_fm_redistribute_work_type
       INTEGER, DIMENSION(:), POINTER           :: group_distribution => NULL(), &
                                                   group_partition => NULL()
       TYPE(cp_blacs_env_type), POINTER         :: blacs_env_new => NULL()
       TYPE(mp_para_env_type), POINTER          :: para_env_new => NULL()
-   END TYPE cp_fm_redistribute_type
+   END TYPE cp_fm_redistribute_work_type
 
-   ! Permanent instance of the redistribute type
-   TYPE(cp_fm_redistribute_type), PRIVATE, &
+   ! Permanent module-level settings and transient redistribution workspace
+   TYPE(cp_fm_redistribute_settings_type), PRIVATE, &
+      SAVE                                     :: settings_redistribute
+   TYPE(cp_fm_redistribute_work_type), PRIVATE, &
       SAVE                                     :: work_redistribute
 
    ! Public subroutines
@@ -126,8 +130,8 @@ CONTAINS
          DEALLOCATE (work_redistribute%group_distribution)
          DEALLOCATE (work_redistribute%group_partition)
       END IF
-      ! Return work to its initial state
-      work_redistribute = cp_fm_redistribute_type()
+      ! Return transient work storage to its initial state (preserve persistent settings)
+      work_redistribute = cp_fm_redistribute_work_type()
 
    END SUBROUTINE cp_fm_redistribute_work_finalize
 
@@ -148,12 +152,16 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: a, x
       LOGICAL, INTENT(IN)                                :: should_print, elpa_force_redistribute
 
-      work_redistribute%a = a
-      work_redistribute%x = x
-      work_redistribute%should_print = should_print
-      work_redistribute%elpa_force_redistribute = elpa_force_redistribute
-      ! Init work
-      work_redistribute = cp_fm_redistribute_type()
+      CPASSERT(a > 0)
+      CPASSERT(x > 0)
+      CPASSERT(.NOT. ASSOCIATED(work_redistribute%group_distribution))
+
+      settings_redistribute%a = a
+      settings_redistribute%x = x
+      settings_redistribute%should_print = should_print
+      settings_redistribute%elpa_force_redistribute = elpa_force_redistribute
+      ! Ensure transient work pointers are in their initial state
+      work_redistribute = cp_fm_redistribute_work_type()
 
    END SUBROUTINE cp_fm_redistribute_init
 
@@ -167,8 +175,8 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: size
       INTEGER                                            :: ncpu
 
-      ncpu = ((size + work_redistribute%a*work_redistribute%x - 1)/ &
-              (work_redistribute%a*work_redistribute%x))*work_redistribute%a
+      ncpu = ((size + settings_redistribute%a*settings_redistribute%x - 1)/ &
+              (settings_redistribute%a*settings_redistribute%x))*settings_redistribute%a
 
    END FUNCTION cp_fm_diag_get_optimal_ncpu
 
@@ -324,7 +332,7 @@ CONTAINS
          rdinfo%num_pe_max_nz_col = cp_fm_max_ncpu_non_zero_column(matrix)
 
          ! if the user wants to redistribute to the ScaLAPACK optimal number of CPUs anyway, let him if it's safe.
-         IF (work_redistribute%elpa_force_redistribute .AND. rdinfo%num_pe_opt < rdinfo%num_pe_max_nz_col) THEN
+         IF (settings_redistribute%elpa_force_redistribute .AND. rdinfo%num_pe_opt < rdinfo%num_pe_max_nz_col) THEN
             ! Use heuristics to determine the need for redistribution (when num_pe_opt is smaller than the safe maximum)
             ! in this case we can also take the block size used for ScaLAPACK
             rdinfo%num_pe_new = rdinfo%num_pe_opt
@@ -352,9 +360,9 @@ CONTAINS
       rdinfo%redistribute = (rdinfo%num_pe_old > rdinfo%num_pe_new) .OR. (blksize >= 0 .AND. &
                                    ((blksize /= matrix%matrix_struct%ncol_block) .OR. (blksize /= matrix%matrix_struct%nrow_block)))
 
-      IF (work_redistribute%should_print .AND. io_unit > 0) THEN
+      IF (settings_redistribute%should_print .AND. io_unit > 0) THEN
          IF (is_elpa) THEN
-            IF (work_redistribute%elpa_force_redistribute) THEN
+            IF (settings_redistribute%elpa_force_redistribute) THEN
                WRITE (UNIT=io_unit, FMT="(T2,A,T78,A3)") &
                   "CP_FM_DIAG| Force redistribute (ELPA):", "YES"
             ELSE
@@ -368,6 +376,7 @@ CONTAINS
 
       ! if the optimal is smaller than num_pe, we will redistribute the input matrix
       IF (rdinfo%redistribute) THEN
+         CPASSERT(.NOT. ASSOCIATED(work_redistribute%group_distribution))
          ! split comm, the first num_pe_new tasks will do the work
          ALLOCATE (work_redistribute%group_distribution(0:rdinfo%num_pe_old - 1))
          ALLOCATE (work_redistribute%group_partition(0:1))
