@@ -22,6 +22,7 @@ MODULE arnoldi_vector
         dbcsr_type_antisymmetric, dbcsr_type_no_symmetry, dbcsr_type_symmetric
    USE cp_dbcsr_contrib,                ONLY: dbcsr_reserve_all_blocks
    USE kinds,                           ONLY: dp,&
+                                              int_8,&
                                               real_8
    USE message_passing,                 ONLY: mp_comm_type
 #include "../base/base_uses.f90"
@@ -913,11 +914,18 @@ CONTAINS
       TYPE(dbcsr_type)                                   :: work_row, work_col
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'dbcsr_sym_matrix_vector_mult'
+      INTEGER(KIND=int_8), PARAMETER :: max_shared_buf_bytes = 33554432_int_8
 
-      INTEGER                                            :: col, handle, handle1, ithread, mypcol, &
-                                                            myprow, ncols, nrows, pcol, &
-                                                            pcol_handle, prow, row, rpcol, rprow, &
-                                                            vec_dim
+      INTEGER :: coff, col, handle, handle1, i, it, ithread, j, m, mypcol, myprow, n, &
+         nblkcols_tot, nblkrows_tot, ncols, nfullcols_loc, nfullrows_loc, nrows, nth, off, pcol, &
+         pcol_handle, prow, roff, row, rpcol, rprow, tid1, vec_dim, ycol_blk, yrow_blk
+      INTEGER(KIND=int_8)                                :: buf_bytes
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: col_off, col_thr, row_off, row_thr
+      LOGICAL                                            :: do_ycol, do_yrow, tr, use_normal, &
+                                                            use_shared
+      REAL(kind=real_8)                                  :: acc, aij, xj
+      REAL(kind=real_8), ALLOCATABLE, DIMENSION(:)       :: x_col, x_row, y_col, y_row
+      REAL(kind=real_8), ALLOCATABLE, DIMENSION(:, :)    :: y_col_t, y_row_t
       REAL(kind=real_8), DIMENSION(:), POINTER           :: data_vec
       REAL(kind=real_8), DIMENSION(:, :), POINTER        :: data_d, vec_res
       TYPE(dbcsr_distribution_type)                      :: dist
@@ -938,7 +946,8 @@ CONTAINS
       CALL dbcsr_copy(result_row, work_row)
 
       ! Collect some data about the parallel environment. We will use them later to move the vector around
-      CALL dbcsr_get_info(matrix=matrix, distribution=dist)
+      CALL dbcsr_get_info(matrix=matrix, distribution=dist, &
+                          nblkrows_total=nblkrows_tot, nblkcols_total=nblkcols_tot)
       CALL dbcsr_distribution_get(dist, pcol_group=pcol_handle, myprow=myprow, mypcol=mypcol)
 
       CALL pcol_group%set_handle(pcol_handle)
@@ -957,45 +966,370 @@ CONTAINS
       ! It is important to note, that the input and result vector are distributed differently (row wise, col wise respectively)
       CALL timeset(routineN//"_local_mm", handle1)
 
-      !------ perform the multiplication, we have to take car to take the correct blocks ----------
+      !------ perform the multiplication, we have to take care to take the correct blocks ----------
+      IF (vec_dim == 1) THEN
+         CALL dbcsr_get_info(matrix=work_col, nfullrows_local=nfullrows_loc)
+         CALL dbcsr_get_info(matrix=work_row, nfullcols_local=nfullcols_loc)
 
+         ALLOCATE (row_off(nblkrows_tot), col_off(nblkcols_tot))
+         ALLOCATE (row_thr(nblkrows_tot), col_thr(nblkcols_tot))
+         row_off(:) = 0
+         col_off(:) = 0
+         row_thr(:) = -1
+         col_thr(:) = -1
+         ALLOCATE (x_col(nfullrows_loc), x_row(nfullcols_loc))
+
+         off = 1
+         CALL dbcsr_iterator_start(iter, work_col)
+         DO WHILE (dbcsr_iterator_blocks_left(iter))
+            CALL dbcsr_iterator_next_block(iter, row, col, data_d)
+            m = SIZE(data_d, 1)
+            IF (m > 0) THEN
+               row_off(row) = off
+               rprow = hash_table_get(res_fast_vec_col%hash_table, row)
+               row_thr(row) = res_fast_vec_col%blk_map(rprow)%assigned_thread
+               x_col(off:off + m - 1) = data_d(1:m, 1)
+               off = off + m
+            END IF
+         END DO
+         CALL dbcsr_iterator_stop(iter)
+         CPASSERT(off - 1 == nfullrows_loc)
+
+         off = 1
+         CALL dbcsr_iterator_start(iter, work_row)
+         DO WHILE (dbcsr_iterator_blocks_left(iter))
+            CALL dbcsr_iterator_next_block(iter, row, col, data_d)
+            n = SIZE(data_d, 2)
+            IF (n > 0) THEN
+               col_off(col) = off
+               rpcol = hash_table_get(res_fast_vec_row%hash_table, col)
+               col_thr(col) = res_fast_vec_row%blk_map(rpcol)%assigned_thread
+               x_row(off:off + n - 1) = data_d(1, 1:n)
+               off = off + n
+            END IF
+         END DO
+         CALL dbcsr_iterator_stop(iter)
+         CPASSERT(off - 1 == nfullcols_loc)
+
+         nth = 1
+!$       nth = MAX(1, omp_get_max_threads())
+         buf_bytes = INT(nth, KIND=int_8)*INT(nfullrows_loc + nfullcols_loc, KIND=int_8)*8_int_8
+         use_shared = (nth > 1) .AND. (buf_bytes <= max_shared_buf_bytes)
+
+         ALLOCATE (y_col(nfullrows_loc), y_row(nfullcols_loc))
+
+         IF (use_shared) THEN
+            ALLOCATE (y_col_t(nfullrows_loc, nth), y_row_t(nfullcols_loc, nth))
+!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(nth) &
+!$OMP          SHARED(matrix, row_off, col_off, x_col, x_row, y_col_t, y_row_t) &
+!$OMP          PRIVATE(iter, row, col, data_d, tr, ithread, tid1, m, n, roff, coff, &
+!$OMP                  use_normal, i, j, xj, acc, aij)
+            ithread = 0
+!$          ithread = omp_get_thread_num()
+            tid1 = ithread + 1
+            y_col_t(:, tid1) = 0.0_real_8
+            y_row_t(:, tid1) = 0.0_real_8
+            CALL dbcsr_iterator_start(iter, matrix, shared=.TRUE.)
+            DO WHILE (dbcsr_iterator_blocks_left(iter))
+               CALL dbcsr_iterator_next_block(iter, row, col, data_d, transposed=tr)
+               m = SIZE(data_d, 1)
+               n = SIZE(data_d, 2)
+               IF (m == 0 .OR. n == 0) CYCLE
+               IF (col_off(col) > 0 .AND. row_off(row) > 0) THEN
+                  roff = row_off(row)
+                  coff = col_off(col)
+                  use_normal = .NOT. tr
+               ELSE
+                  roff = row_off(col)
+                  coff = col_off(row)
+                  IF (roff == 0 .OR. coff == 0) CYCLE
+                  use_normal = tr
+               END IF
+               IF (use_normal) THEN
+                  IF (row /= col) THEN
+                     DO j = 1, n
+                        xj = x_row(coff + j - 1)
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           aij = data_d(i, j)
+                           y_col_t(roff + i - 1, tid1) = y_col_t(roff + i - 1, tid1) + aij*xj
+                           acc = acc + aij*x_col(roff + i - 1)
+                        END DO
+                        y_row_t(coff + j - 1, tid1) = y_row_t(coff + j - 1, tid1) + acc
+                     END DO
+                  ELSE
+                     DO j = 1, n
+                        xj = x_row(coff + j - 1)
+                        DO i = 1, m
+                           y_col_t(roff + i - 1, tid1) = y_col_t(roff + i - 1, tid1) + data_d(i, j)*xj
+                        END DO
+                     END DO
+                  END IF
+               ELSE
+                  IF (row /= col) THEN
+                     DO j = 1, n
+                        xj = x_col(roff + j - 1)
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           aij = data_d(i, j)
+                           acc = acc + aij*x_row(coff + i - 1)
+                           y_row_t(coff + i - 1, tid1) = y_row_t(coff + i - 1, tid1) + aij*xj
+                        END DO
+                        y_col_t(roff + j - 1, tid1) = y_col_t(roff + j - 1, tid1) + acc
+                     END DO
+                  ELSE
+                     DO j = 1, n
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           acc = acc + data_d(i, j)*x_row(coff + i - 1)
+                        END DO
+                        y_col_t(roff + j - 1, tid1) = y_col_t(roff + j - 1, tid1) + acc
+                     END DO
+                  END IF
+               END IF
+            END DO
+            CALL dbcsr_iterator_stop(iter)
+!$OMP END PARALLEL
+
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(nfullrows_loc, nth, y_col, y_col_t) PRIVATE(i, it, acc)
+            DO i = 1, nfullrows_loc
+               acc = 0.0_real_8
+               DO it = 1, nth
+                  acc = acc + y_col_t(i, it)
+               END DO
+               y_col(i) = acc
+            END DO
+!$OMP END PARALLEL DO
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(nfullcols_loc, nth, y_row, y_row_t) PRIVATE(i, it, acc)
+            DO i = 1, nfullcols_loc
+               acc = 0.0_real_8
+               DO it = 1, nth
+                  acc = acc + y_row_t(i, it)
+               END DO
+               y_row(i) = acc
+            END DO
+!$OMP END PARALLEL DO
+            DEALLOCATE (y_col_t, y_row_t)
+         ELSE IF (nth == 1) THEN
+            y_col(:) = 0.0_real_8
+            y_row(:) = 0.0_real_8
+            CALL dbcsr_iterator_start(iter, matrix, shared=.FALSE.)
+            DO WHILE (dbcsr_iterator_blocks_left(iter))
+               CALL dbcsr_iterator_next_block(iter, row, col, data_d, transposed=tr)
+               m = SIZE(data_d, 1)
+               n = SIZE(data_d, 2)
+               IF (m == 0 .OR. n == 0) CYCLE
+               IF (col_off(col) > 0 .AND. row_off(row) > 0) THEN
+                  roff = row_off(row)
+                  coff = col_off(col)
+                  use_normal = .NOT. tr
+               ELSE
+                  roff = row_off(col)
+                  coff = col_off(row)
+                  IF (roff == 0 .OR. coff == 0) CYCLE
+                  use_normal = tr
+               END IF
+               IF (use_normal) THEN
+                  IF (row /= col) THEN
+                     DO j = 1, n
+                        xj = x_row(coff + j - 1)
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           aij = data_d(i, j)
+                           y_col(roff + i - 1) = y_col(roff + i - 1) + aij*xj
+                           acc = acc + aij*x_col(roff + i - 1)
+                        END DO
+                        y_row(coff + j - 1) = y_row(coff + j - 1) + acc
+                     END DO
+                  ELSE
+                     DO j = 1, n
+                        xj = x_row(coff + j - 1)
+                        DO i = 1, m
+                           y_col(roff + i - 1) = y_col(roff + i - 1) + data_d(i, j)*xj
+                        END DO
+                     END DO
+                  END IF
+               ELSE
+                  IF (row /= col) THEN
+                     DO j = 1, n
+                        xj = x_col(roff + j - 1)
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           aij = data_d(i, j)
+                           acc = acc + aij*x_row(coff + i - 1)
+                           y_row(coff + i - 1) = y_row(coff + i - 1) + aij*xj
+                        END DO
+                        y_col(roff + j - 1) = y_col(roff + j - 1) + acc
+                     END DO
+                  ELSE
+                     DO j = 1, n
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           acc = acc + data_d(i, j)*x_row(coff + i - 1)
+                        END DO
+                        y_col(roff + j - 1) = y_col(roff + j - 1) + acc
+                     END DO
+                  END IF
+               END IF
+            END DO
+            CALL dbcsr_iterator_stop(iter)
+         ELSE
+            ! Above 32 MiB thread-buffer cap: flat O(1) maps + per-block owner filter, zero MATMUL/hash
+            y_col(:) = 0.0_real_8
+            y_row(:) = 0.0_real_8
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          SHARED(matrix, row_off, col_off, row_thr, col_thr, x_col, x_row, y_col, y_row) &
+!$OMP          PRIVATE(iter, row, col, data_d, tr, ithread, m, n, roff, coff, &
+!$OMP                  ycol_blk, yrow_blk, do_ycol, do_yrow, use_normal, i, j, xj, acc, aij)
+            ithread = 0
+!$          ithread = omp_get_thread_num()
+            CALL dbcsr_iterator_start(iter, matrix, shared=.FALSE.)
+            DO WHILE (dbcsr_iterator_blocks_left(iter))
+               CALL dbcsr_iterator_next_block(iter, row, col, data_d, transposed=tr)
+               m = SIZE(data_d, 1)
+               n = SIZE(data_d, 2)
+               IF (m == 0 .OR. n == 0) CYCLE
+               IF (col_off(col) > 0 .AND. row_off(row) > 0) THEN
+                  ycol_blk = row
+                  yrow_blk = col
+                  roff = row_off(row)
+                  coff = col_off(col)
+                  use_normal = .NOT. tr
+               ELSE
+                  ycol_blk = col
+                  yrow_blk = row
+                  roff = row_off(col)
+                  coff = col_off(row)
+                  IF (roff == 0 .OR. coff == 0) CYCLE
+                  use_normal = tr
+               END IF
+               do_ycol = (row_thr(ycol_blk) == ithread)
+               do_yrow = (row /= col) .AND. (col_thr(yrow_blk) == ithread)
+               IF (.NOT. (do_ycol .OR. do_yrow)) CYCLE
+               IF (use_normal) THEN
+                  IF (do_ycol .AND. do_yrow) THEN
+                     DO j = 1, n
+                        xj = x_row(coff + j - 1)
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           aij = data_d(i, j)
+                           y_col(roff + i - 1) = y_col(roff + i - 1) + aij*xj
+                           acc = acc + aij*x_col(roff + i - 1)
+                        END DO
+                        y_row(coff + j - 1) = y_row(coff + j - 1) + acc
+                     END DO
+                  ELSE IF (do_ycol) THEN
+                     DO j = 1, n
+                        xj = x_row(coff + j - 1)
+                        DO i = 1, m
+                           y_col(roff + i - 1) = y_col(roff + i - 1) + data_d(i, j)*xj
+                        END DO
+                     END DO
+                  ELSE
+                     DO j = 1, n
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           acc = acc + data_d(i, j)*x_col(roff + i - 1)
+                        END DO
+                        y_row(coff + j - 1) = y_row(coff + j - 1) + acc
+                     END DO
+                  END IF
+               ELSE
+                  IF (do_ycol .AND. do_yrow) THEN
+                     DO j = 1, n
+                        xj = x_col(roff + j - 1)
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           aij = data_d(i, j)
+                           acc = acc + aij*x_row(coff + i - 1)
+                           y_row(coff + i - 1) = y_row(coff + i - 1) + aij*xj
+                        END DO
+                        y_col(roff + j - 1) = y_col(roff + j - 1) + acc
+                     END DO
+                  ELSE IF (do_ycol) THEN
+                     DO j = 1, n
+                        acc = 0.0_real_8
+                        DO i = 1, m
+                           acc = acc + data_d(i, j)*x_row(coff + i - 1)
+                        END DO
+                        y_col(roff + j - 1) = y_col(roff + j - 1) + acc
+                     END DO
+                  ELSE
+                     DO j = 1, n
+                        xj = x_col(roff + j - 1)
+                        DO i = 1, m
+                           y_row(coff + i - 1) = y_row(coff + i - 1) + data_d(i, j)*xj
+                        END DO
+                     END DO
+                  END IF
+               END IF
+            END DO
+            CALL dbcsr_iterator_stop(iter)
+!$OMP END PARALLEL
+         END IF
+
+         CALL dbcsr_iterator_start(iter, result_col)
+         DO WHILE (dbcsr_iterator_blocks_left(iter))
+            CALL dbcsr_iterator_next_block(iter, row, col, data_d)
+            m = SIZE(data_d, 1)
+            IF (m > 0) THEN
+               roff = row_off(row)
+               data_d(1:m, 1) = y_col(roff:roff + m - 1)
+            END IF
+         END DO
+         CALL dbcsr_iterator_stop(iter)
+
+         CALL dbcsr_iterator_start(iter, result_row)
+         DO WHILE (dbcsr_iterator_blocks_left(iter))
+            CALL dbcsr_iterator_next_block(iter, row, col, data_d)
+            n = SIZE(data_d, 2)
+            IF (n > 0) THEN
+               coff = col_off(col)
+               data_d(1, 1:n) = y_row(coff:coff + n - 1)
+            END IF
+         END DO
+         CALL dbcsr_iterator_stop(iter)
+
+         DEALLOCATE (row_off, col_off, row_thr, col_thr, x_col, x_row, y_col, y_row)
+      ELSE
 !$OMP PARALLEL DEFAULT(NONE) PRIVATE(row,col,iter,data_d,ithread,pcol,prow,rpcol,rprow) &
 !$OMP          SHARED(matrix,fast_vec_row,res_fast_vec_col,res_fast_vec_row,fast_vec_col)
-!$    ithread = omp_get_thread_num()
-      CALL dbcsr_iterator_start(iter, matrix, shared=.FALSE.)
-      DO WHILE (dbcsr_iterator_blocks_left(iter))
-         CALL dbcsr_iterator_next_block(iter, row, col, data_d)
-         pcol = hash_table_get(fast_vec_row%hash_table, col)
-         rprow = hash_table_get(res_fast_vec_col%hash_table, row)
-         IF (ASSOCIATED(fast_vec_row%blk_map(pcol)%ptr) .AND. &
-             ASSOCIATED(res_fast_vec_col%blk_map(rprow)%ptr)) THEN
-            IF (res_fast_vec_col%blk_map(rprow)%assigned_thread == ithread) THEN
-               res_fast_vec_col%blk_map(rprow)%ptr = res_fast_vec_col%blk_map(rprow)%ptr + &
-                                                     MATMUL(data_d, TRANSPOSE(fast_vec_row%blk_map(pcol)%ptr))
+!$       ithread = omp_get_thread_num()
+         CALL dbcsr_iterator_start(iter, matrix, shared=.FALSE.)
+         DO WHILE (dbcsr_iterator_blocks_left(iter))
+            CALL dbcsr_iterator_next_block(iter, row, col, data_d)
+            pcol = hash_table_get(fast_vec_row%hash_table, col)
+            rprow = hash_table_get(res_fast_vec_col%hash_table, row)
+            IF (ASSOCIATED(fast_vec_row%blk_map(pcol)%ptr) .AND. &
+                ASSOCIATED(res_fast_vec_col%blk_map(rprow)%ptr)) THEN
+               IF (res_fast_vec_col%blk_map(rprow)%assigned_thread == ithread) THEN
+                  res_fast_vec_col%blk_map(rprow)%ptr = res_fast_vec_col%blk_map(rprow)%ptr + &
+                                                        MATMUL(data_d, TRANSPOSE(fast_vec_row%blk_map(pcol)%ptr))
+               END IF
+               prow = hash_table_get(fast_vec_col%hash_table, row)
+               rpcol = hash_table_get(res_fast_vec_row%hash_table, col)
+               IF (res_fast_vec_row%blk_map(rpcol)%assigned_thread == ithread .AND. row /= col) THEN
+                  res_fast_vec_row%blk_map(rpcol)%ptr = res_fast_vec_row%blk_map(rpcol)%ptr + &
+                                                        MATMUL(TRANSPOSE(fast_vec_col%blk_map(prow)%ptr), data_d)
+               END IF
+            ELSE
+               rpcol = hash_table_get(res_fast_vec_col%hash_table, col)
+               prow = hash_table_get(fast_vec_row%hash_table, row)
+               IF (res_fast_vec_col%blk_map(rpcol)%assigned_thread == ithread) THEN
+                  res_fast_vec_col%blk_map(rpcol)%ptr = res_fast_vec_col%blk_map(rpcol)%ptr + &
+                                                        TRANSPOSE(MATMUL(fast_vec_row%blk_map(prow)%ptr, data_d))
+               END IF
+               rprow = hash_table_get(res_fast_vec_row%hash_table, row)
+               pcol = hash_table_get(fast_vec_col%hash_table, col)
+               IF (res_fast_vec_row%blk_map(rprow)%assigned_thread == ithread .AND. row /= col) THEN
+                  res_fast_vec_row%blk_map(rprow)%ptr = res_fast_vec_row%blk_map(rprow)%ptr + &
+                                                        TRANSPOSE(MATMUL(data_d, fast_vec_col%blk_map(pcol)%ptr))
+               END IF
             END IF
-            prow = hash_table_get(fast_vec_col%hash_table, row)
-            rpcol = hash_table_get(res_fast_vec_row%hash_table, col)
-            IF (res_fast_vec_row%blk_map(rpcol)%assigned_thread == ithread .AND. row /= col) THEN
-               res_fast_vec_row%blk_map(rpcol)%ptr = res_fast_vec_row%blk_map(rpcol)%ptr + &
-                                                     MATMUL(TRANSPOSE(fast_vec_col%blk_map(prow)%ptr), data_d)
-            END IF
-         ELSE
-            rpcol = hash_table_get(res_fast_vec_col%hash_table, col)
-            prow = hash_table_get(fast_vec_row%hash_table, row)
-            IF (res_fast_vec_col%blk_map(rpcol)%assigned_thread == ithread) THEN
-               res_fast_vec_col%blk_map(rpcol)%ptr = res_fast_vec_col%blk_map(rpcol)%ptr + &
-                                                     TRANSPOSE(MATMUL(fast_vec_row%blk_map(prow)%ptr, data_d))
-            END IF
-            rprow = hash_table_get(res_fast_vec_row%hash_table, row)
-            pcol = hash_table_get(fast_vec_col%hash_table, col)
-            IF (res_fast_vec_row%blk_map(rprow)%assigned_thread == ithread .AND. row /= col) THEN
-               res_fast_vec_row%blk_map(rprow)%ptr = res_fast_vec_row%blk_map(rprow)%ptr + &
-                                                     TRANSPOSE(MATMUL(data_d, fast_vec_col%blk_map(pcol)%ptr))
-            END IF
-         END IF
-      END DO
-      CALL dbcsr_iterator_stop(iter)
+         END DO
+         CALL dbcsr_iterator_stop(iter)
 !$OMP END PARALLEL
+      END IF
 
       CALL timestop(handle1)
 
