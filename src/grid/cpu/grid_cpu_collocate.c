@@ -168,10 +168,17 @@ static void collocate_internal(
 
   const size_t cab_size = n2_cab * n1_cab;
   double cab[cab_size];
-  memset(cab, 0, cab_size * sizeof(double));
-
-  grid_cpu_prepare_pab(func, o1, o2, la_max, la_min, lb_max, lb_min, zeta, zetb,
-                       n1, n2, pab, n1_cab, n2_cab, (double(*)[n1_cab])cab);
+  if (func == GRID_FUNC_AB && la_min == 0 && lb_min == 0) {
+    for (int b = 0; b < n2_cab; b++) {
+      memcpy(&cab[b * n1_cab], &pab[o2 + b][o1],
+             (size_t)n1_cab * sizeof(double));
+    }
+  } else {
+    memset(cab, 0, cab_size * sizeof(double));
+    grid_cpu_prepare_pab(func, o1, o2, la_max, la_min, lb_max, lb_min, zeta,
+                         zetb, n1, n2, pab, n1_cab, n2_cab,
+                         (double(*)[n1_cab])cab);
+  }
   cab_to_grid(orthorhombic, border_mask, la_max_cab, la_min_cab, lb_max_cab,
               lb_min_cab, zeta, zetb, rscale, dh, dh_inv, ra, rab, npts_global,
               npts_local, shift_local, border_width, radius, cab, grid);

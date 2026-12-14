@@ -472,27 +472,89 @@ ortho_cxy_to_cx(const int lp, const int j1, const int j2, const int cmax,
                 GRID_CONST_WHEN_COLLOCATE double *cxy,
                 GRID_CONST_WHEN_INTEGRATE double *cx) {
 
-  for (int lyp = 0; lyp <= lp; lyp++) {
-    for (int lxp = 0; lxp <= lp - lyp; lxp++) {
-      const double p1 = pol[1][lyp][j1 + cmax];
-      const double p2 = pol[1][lyp][j2 + cmax];
-      const int cxy_index = lyp * (lp + 1) * 2 + lxp * 2; // [lyp, lxp, 0]
-
 #if (GRID_DO_COLLOCATE)
-      // collocate
+  // collocate: lyp == 0 initializes all 4 * (lp + 1) entries of cx directly
+#if defined(__AVX2__) && defined(__FMA__)
+  {
+    const double p1 = pol[1][0][j1 + cmax];
+    const double p2 = pol[1][0][j2 + cmax];
+    const __m256d vp = _mm256_set_pd(p2, p2, p1, p1);
+    for (int lxp = 0; lxp <= lp; lxp++) {
+      const __m128d cxy_pair = _mm_loadu_pd(&cxy[lxp * 2]);
+      const __m256d vcxy = _mm256_set_m128d(cxy_pair, cxy_pair);
+      _mm256_storeu_pd(&cx[lxp * 4], _mm256_mul_pd(vcxy, vp));
+    }
+  }
+  for (int lyp = 1; lyp <= lp; lyp++) {
+    const double p1 = pol[1][lyp][j1 + cmax];
+    const double p2 = pol[1][lyp][j2 + cmax];
+    const __m256d vp = _mm256_set_pd(p2, p2, p1, p1);
+    const int cxy_row = lyp * (lp + 1) * 2;
+    for (int lxp = 0; lxp <= lp - lyp; lxp++) {
+      const __m128d cxy_pair = _mm_loadu_pd(&cxy[cxy_row + lxp * 2]);
+      const __m256d vcxy = _mm256_set_m128d(cxy_pair, cxy_pair);
+      const __m256d vcx = _mm256_loadu_pd(&cx[lxp * 4]);
+      _mm256_storeu_pd(&cx[lxp * 4], _mm256_fmadd_pd(vcxy, vp, vcx));
+    }
+  }
+#else
+  {
+    const double p1 = pol[1][0][j1 + cmax];
+    const double p2 = pol[1][0][j2 + cmax];
+    for (int lxp = 0; lxp <= lp; lxp++) {
+      const int cxy_index = lxp * 2; // [0, lxp, 0]
+      cx[lxp * 4 + 0] = cxy[cxy_index + 0] * p1;
+      cx[lxp * 4 + 1] = cxy[cxy_index + 1] * p1;
+      cx[lxp * 4 + 2] = cxy[cxy_index + 0] * p2;
+      cx[lxp * 4 + 3] = cxy[cxy_index + 1] * p2;
+    }
+  }
+  for (int lyp = 1; lyp <= lp; lyp++) {
+    const double p1 = pol[1][lyp][j1 + cmax];
+    const double p2 = pol[1][lyp][j2 + cmax];
+    const int cxy_row = lyp * (lp + 1) * 2;
+    for (int lxp = 0; lxp <= lp - lyp; lxp++) {
+      const int cxy_index = cxy_row + lxp * 2; // [lyp, lxp, 0]
       cx[lxp * 4 + 0] += cxy[cxy_index + 0] * p1;
       cx[lxp * 4 + 1] += cxy[cxy_index + 1] * p1;
       cx[lxp * 4 + 2] += cxy[cxy_index + 0] * p2;
       cx[lxp * 4 + 3] += cxy[cxy_index + 1] * p2;
+    }
+  }
+#endif
 #else
-      // integrate
+  // integrate
+#if defined(__AVX2__) && defined(__FMA__)
+  for (int lyp = 0; lyp <= lp; lyp++) {
+    const __m128d vp1 = _mm_set1_pd(pol[1][lyp][j1 + cmax]);
+    const __m128d vp2 = _mm_set1_pd(pol[1][lyp][j2 + cmax]);
+    const int cxy_row = lyp * (lp + 1) * 2;
+    for (int lxp = 0; lxp <= lp - lyp; lxp++) {
+      const int cxy_index = cxy_row + lxp * 2; // [lyp, lxp, 0]
+      const __m256d vcx = _mm256_loadu_pd(&cx[lxp * 4]);
+      const __m128d cx01 = _mm256_castpd256_pd128(vcx);
+      const __m128d cx23 = _mm256_extractf128_pd(vcx, 1);
+      __m128d vcxy = _mm_loadu_pd(&cxy[cxy_index]);
+      vcxy = _mm_fmadd_pd(cx01, vp1, vcxy);
+      vcxy = _mm_fmadd_pd(cx23, vp2, vcxy);
+      _mm_storeu_pd(&cxy[cxy_index], vcxy);
+    }
+  }
+#else
+  for (int lyp = 0; lyp <= lp; lyp++) {
+    const double p1 = pol[1][lyp][j1 + cmax];
+    const double p2 = pol[1][lyp][j2 + cmax];
+    const int cxy_row = lyp * (lp + 1) * 2;
+    for (int lxp = 0; lxp <= lp - lyp; lxp++) {
+      const int cxy_index = cxy_row + lxp * 2; // [lyp, lxp, 0]
       cxy[cxy_index + 0] += cx[lxp * 4 + 0] * p1;
       cxy[cxy_index + 1] += cx[lxp * 4 + 1] * p1;
       cxy[cxy_index + 0] += cx[lxp * 4 + 2] * p2;
       cxy[cxy_index + 1] += cx[lxp * 4 + 3] * p2;
-#endif
     }
   }
+#endif
+#endif
 }
 
 /*******************************************************************************
@@ -544,7 +606,9 @@ static inline void ortho_cxy_to_grid(
     const int jg1 = map[1][j1 + cmax];
     const int jg2 = map[1][j2 + cmax];
 
+#if (!GRID_DO_COLLOCATE)
     memset(cx, 0, cx_size * sizeof(double));
+#endif
 
     // Generate separate branches for low values of lp gives up to 30% speedup.
     if (lp <= GRID_MAX_LP_OPTIMIZED) {
