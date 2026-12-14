@@ -123,7 +123,13 @@ GRID_HOST_DEVICE static inline int imax(int x, int y) {
  * \author Ole Schuett
  ******************************************************************************/
 GRID_HOST_DEVICE static inline int modulo(int a, int m) {
-  return ((a % m + m) % m);
+  // Same result as ((a % m + m) % m), but without the intermediate a % m + m,
+  // which overflows e.g. for modulo(1, INT_MAX).
+  int r = a % m;
+  if (r != 0 && ((r < 0) != (m < 0))) {
+    r += m; // r and m have opposite signs, hence this cannot overflow.
+  }
+  return r;
 }
 
 /*******************************************************************************

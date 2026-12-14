@@ -23,6 +23,19 @@
 
 #define GRID_MAX_LP_OPTIMIZED 9
 
+/*******************************************************************************
+ * \brief Fortran-like MODULO for a 64-bit dividend and a positive int modulus.
+ *        Unlike modulo(int, int), the dividend can be formed from sums or
+ *        differences of int values without signed integer overflow.
+ ******************************************************************************/
+static inline int modulo_i64(const int64_t a, const int m) {
+  int64_t r = a % (int64_t)m;
+  if (r < 0) {
+    r += m;
+  }
+  return (int)r;
+}
+
 #if (GRID_DO_COLLOCATE)
 #define GRID_CONST_WHEN_COLLOCATE const
 #define GRID_CONST_WHEN_INTEGRATE
@@ -594,36 +607,41 @@ static inline void __attribute__((always_inline)) ortho_cxy_to_grid_low(
 #endif
 }
 
-/*******************************************************************************
- * \brief Loop over grid index j of ortho_cxy_to_grid, to be inlined for low
- *        values of lp so that the size of cx is a compile-time constant.
- ******************************************************************************/
-static inline void __attribute__((always_inline)) ortho_cxy_to_grid_lines(
-    const int lp, const int jstart, const int kg1, const int kg2,
-    const int cmax, const double pol[3][lp + 1][2 * cmax + 1],
-    const int map[3][2 * cmax + 1], const int sections[3][2 * cmax + 1],
-    const int npts_local[3], int **sphere_bounds_iter, double *cx,
-    GRID_CONST_WHEN_COLLOCATE double *cxy,
-    GRID_CONST_WHEN_INTEGRATE double *grid) {
-
-  for (int j1 = jstart; j1 <= 0; j1++) {
-    const int j2 = 1 - j1;
-    const int jg1 = map[1][j1 + cmax];
-    const int jg2 = map[1][j2 + cmax];
-
 #if (!GRID_DO_COLLOCATE)
-    // integrate: cx accumulates over all sections of the i loop, hence it is
-    // reset for every j1. A fixed-size loop avoids a library memset call.
-    for (int m = 0; m < 4 * (lp + 1); m++) {
-      cx[m] = 0.0;
-    }
+/*******************************************************************************
+ * \brief Zeros the (lp+1)*4 coefficients C_x. Low values of lp get a
+ *        compile-time constant length, which compilers lower to inline stores
+ *        instead of a library memset call.
+ ******************************************************************************/
+static inline void __attribute__((always_inline)) ortho_zero_cx(const int lp,
+                                                                double *cx) {
+#if GRID_MAX_LP_OPTIMIZED != 9
+#error "Update the cases of ortho_zero_cx."
 #endif
-
-    ortho_cxy_to_grid_low(lp, j1, j2, kg1, kg2, jg1, jg2, cmax, pol, map,
-                          sections, npts_local, sphere_bounds_iter, cx, cxy,
-                          grid);
+#define GRID_ZERO_CX_CASE(LP)                                                  \
+  case LP:                                                                     \
+    for (int m = 0; m < 4 * (LP + 1); m++) {                                   \
+      cx[m] = 0.0;                                                             \
+    }                                                                          \
+    break;
+  switch (lp) {
+    GRID_ZERO_CX_CASE(0)
+    GRID_ZERO_CX_CASE(1)
+    GRID_ZERO_CX_CASE(2)
+    GRID_ZERO_CX_CASE(3)
+    GRID_ZERO_CX_CASE(4)
+    GRID_ZERO_CX_CASE(5)
+    GRID_ZERO_CX_CASE(6)
+    GRID_ZERO_CX_CASE(7)
+    GRID_ZERO_CX_CASE(8)
+    GRID_ZERO_CX_CASE(9)
+  default:
+    memset(cx, 0, (size_t)(lp + 1) * 4 * sizeof(double));
+    break;
   }
+#undef GRID_ZERO_CX_CASE
 }
+#endif
 
 /*******************************************************************************
  * \brief Collocates coefficients C_xy onto the grid for orthorhombic case.
@@ -642,69 +660,33 @@ static inline void ortho_cxy_to_grid(
   // the formular distance=(2*index-1)/2.
 
   const int jstart = *((*sphere_bounds_iter)++);
-  double cx[(lp + 1) * 4];
+  const size_t cx_size = (lp + 1) * 4;
+  double cx[cx_size];
+  for (int j1 = jstart; j1 <= 0; j1++) {
+    const int j2 = 1 - j1;
+    const int jg1 = map[1][j1 + cmax];
+    const int jg2 = map[1][j2 + cmax];
 
-  // Generate separate branches for low values of lp gives up to 30% speedup.
-#define GRID_ORTHO_CXY_LINES(LP)                                               \
-  ortho_cxy_to_grid_lines(LP, jstart, kg1, kg2, cmax, pol, map, sections,      \
-                          npts_local, sphere_bounds_iter, cx, cxy, grid)
-#if (GRID_DO_COLLOCATE)
-  // collocate
-  if (lp <= GRID_MAX_LP_OPTIMIZED) {
-    GRID_PRAGMA_UNROLL(GRID_MAX_LP_OPTIMIZED + 1)
-    for (int ilp = 0; ilp <= GRID_MAX_LP_OPTIMIZED; ilp++) {
-      if (lp == ilp) {
-        GRID_ORTHO_CXY_LINES(ilp);
+#if (!GRID_DO_COLLOCATE)
+    ortho_zero_cx(lp, cx);
+#endif
+
+    // Generate separate branches for low values of lp gives up to 30% speedup.
+    if (lp <= GRID_MAX_LP_OPTIMIZED) {
+      GRID_PRAGMA_UNROLL(GRID_MAX_LP_OPTIMIZED + 1)
+      for (int ilp = 0; ilp <= GRID_MAX_LP_OPTIMIZED; ilp++) {
+        if (lp == ilp) {
+          ortho_cxy_to_grid_low(ilp, j1, j2, kg1, kg2, jg1, jg2, cmax, pol, map,
+                                sections, npts_local, sphere_bounds_iter, cx,
+                                cxy, grid);
+        }
       }
+    } else {
+      ortho_cxy_to_grid_low(lp, j1, j2, kg1, kg2, jg1, jg2, cmax, pol, map,
+                            sections, npts_local, sphere_bounds_iter, cx, cxy,
+                            grid);
     }
-  } else {
-    GRID_ORTHO_CXY_LINES(lp);
   }
-#else
-  // integrate: an explicit switch guarantees with every compiler that lp, and
-  // hence the size of cx to be zeroed per j1, is a compile-time constant. An
-  // unrolled dispatch loop may be left rolled (e.g. by Clang), which leaves a
-  // library memset call in the loop over j1.
-#if GRID_MAX_LP_OPTIMIZED != 9
-#error "Update the lp dispatch in ortho_cxy_to_grid."
-#endif
-  switch (lp) {
-  case 0:
-    GRID_ORTHO_CXY_LINES(0);
-    break;
-  case 1:
-    GRID_ORTHO_CXY_LINES(1);
-    break;
-  case 2:
-    GRID_ORTHO_CXY_LINES(2);
-    break;
-  case 3:
-    GRID_ORTHO_CXY_LINES(3);
-    break;
-  case 4:
-    GRID_ORTHO_CXY_LINES(4);
-    break;
-  case 5:
-    GRID_ORTHO_CXY_LINES(5);
-    break;
-  case 6:
-    GRID_ORTHO_CXY_LINES(6);
-    break;
-  case 7:
-    GRID_ORTHO_CXY_LINES(7);
-    break;
-  case 8:
-    GRID_ORTHO_CXY_LINES(8);
-    break;
-  case 9:
-    GRID_ORTHO_CXY_LINES(9);
-    break;
-  default:
-    GRID_ORTHO_CXY_LINES(lp);
-    break;
-  }
-#endif
-#undef GRID_ORTHO_CXY_LINES
 }
 
 /*******************************************************************************
@@ -788,11 +770,14 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
     ub_cube[i] = 1 - lb_cube[i];
     // If grid is not period check that cube fits without wrapping.
     if (npts_global[i] != npts_local[i]) {
-      const int offset =
-          modulo(cubecenter[i] + lb_cube[i] - shift_local[i], npts_global[i]) -
-          lb_cube[i];
+      const int64_t offset =
+          (int64_t)modulo_i64((int64_t)cubecenter[i] + (int64_t)lb_cube[i] -
+                                  (int64_t)shift_local[i],
+                              npts_global[i]) -
+          (int64_t)lb_cube[i];
       assert(offset + ub_cube[i] < npts_local[i]);
       assert(offset + lb_cube[i] >= 0);
+      (void)offset; // unused when NDEBUG is defined
     }
   }
 
@@ -843,13 +828,9 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
   int map_mutable[3][2 * cmax + 1];
   for (int i = 0; i < 3; i++) {
     const int npts = npts_global[i];
-    const int64_t first =
-        (int64_t)cubecenter[i] - (int64_t)cmax - (int64_t)shift_local[i];
-    int64_t first_wrapped = first % npts;
-    if (first_wrapped < 0) {
-      first_wrapped += npts;
-    }
-    int idx = (int)first_wrapped; // == modulo(cubecenter - cmax - shift, npts)
+    // == modulo(cubecenter - cmax - shift, npts)
+    int idx = modulo_i64(
+        (int64_t)cubecenter[i] - (int64_t)cmax - (int64_t)shift_local[i], npts);
     for (int k = 0; k <= 2 * cmax; k++) {
       map_mutable[i][k] = idx;
       idx = (idx + 1 == npts) ? 0 : idx + 1;
@@ -1025,6 +1006,55 @@ static inline void __attribute__((always_inline)) general_cij_to_grid_low(
 }
 
 /*******************************************************************************
+ * \brief Finds the bounds ismin, ismax of the loop over grid index i, such that
+ *        the grid points (i,j,k) lie within the given radius.
+ * \return False if no grid point of the line (j,k) lies within the radius.
+ * \author Ole Schuett
+ ******************************************************************************/
+static inline bool __attribute__((always_inline))
+general_line_bounds(const int j, const int k, const double dh[3][3],
+                    const double gp[3], const double radius, int *ismin,
+                    int *ismax) {
+  //--------------------------------------------------------------------
+  // Find bounds for the inner loop based on a quadratic equation in i.
+  //
+  // The real-space vector from the center of the gaussian to the
+  // grid point i,j,k is given by:
+  //   r = (i-gp[0])*dh[0,:] + (j-gp[1])*dh[1,:] + (k-gp[2])*dh[2,:]
+  //
+  // Separating the term that depends on i:
+  //   r = i*dh[0,:] - gp[0]*dh[0,:] + (j-gp[1])*dh[1,:] + (k-gp[2])*dh[2,:]
+  //     = i*dh[0,:] + v
+  //
+  // The squared distance works out to:
+  //   r**2 = dh[0,:]**2 * i**2  +  2 * v * dh[0,:] * i  +  v**2
+  //        = a * i**2           +  b * i                +  c
+  //
+  // Solving r**2==radius**2 for i yields:
+  //    d =  b**2  -  4 * a * (c - radius**2)
+  //    i = (-b \pm sqrt(d)) / (2*a)
+  //
+  double a = 0.0, b = 0.0, c = 0.0;
+  for (int i = 0; i < 3; i++) {
+    const double v = (0 - gp[0]) * dh[0][i] + (j - gp[1]) * dh[1][i] +
+                     (k - gp[2]) * dh[2][i];
+    a += dh[0][i] * dh[0][i];
+    b += 2.0 * v * dh[0][i];
+    c += v * v;
+  }
+  const double d = b * b - 4.0 * a * (c - radius * radius);
+
+  if (0.0 < d) {
+    const double sqrt_d = sqrt(d);
+    const double inv_2a = 1.0 / (2.0 * a);
+    *ismin = (int)ceil((-b - sqrt_d) * inv_2a);
+    *ismax = (int)floor((-b + sqrt_d) * inv_2a);
+    return true;
+  }
+  return false;
+}
+
+/*******************************************************************************
  * \brief Collocates coefficients C_ij onto the grid for general case.
  * \author Ole Schuett
  ******************************************************************************/
@@ -1044,40 +1074,8 @@ static inline void general_cij_to_grid(
       continue;
     }
 
-    //--------------------------------------------------------------------
-    // Find bounds for the inner loop based on a quadratic equation in i.
-    //
-    // The real-space vector from the center of the gaussian to the
-    // grid point i,j,k is given by:
-    //   r = (i-gp[0])*dh[0,:] + (j-gp[1])*dh[1,:] + (k-gp[2])*dh[2,:]
-    //
-    // Separating the term that depends on i:
-    //   r = i*dh[0,:] - gp[0]*dh[0,:] + (j-gp[1])*dh[1,:] + (k-gp[2])*dh[2,:]
-    //     = i*dh[0,:] + v
-    //
-    // The squared distance works out to:
-    //   r**2 = dh[0,:]**2 * i**2  +  2 * v * dh[0,:] * i  +  v**2
-    //        = a * i**2           +  b * i                +  c
-    //
-    // Solving r**2==radius**2 for i yields:
-    //    d =  b**2  -  4 * a * (c - radius**2)
-    //    i = (-b \pm sqrt(d)) / (2*a)
-    //
-    double a = 0.0, b = 0.0, c = 0.0;
-    for (int i = 0; i < 3; i++) {
-      const double v = (0 - gp[0]) * dh[0][i] + (j - gp[1]) * dh[1][i] +
-                       (k - gp[2]) * dh[2][i];
-      a += dh[0][i] * dh[0][i];
-      b += 2.0 * v * dh[0][i];
-      c += v * v;
-    }
-    const double d = b * b - 4.0 * a * (c - radius * radius);
-
-    if (0.0 < d) {
-      const double sqrt_d = sqrt(d);
-      const double inv_2a = 1.0 / (2.0 * a);
-      const int ismin = (int)ceil((-b - sqrt_d) * inv_2a);
-      const int ismax = (int)floor((-b + sqrt_d) * inv_2a);
+    int ismin, ismax;
+    if (general_line_bounds(j, k, dh, gp, radius, &ismin, &ismax)) {
       const double dj = j - gp[1];
 
       double ci[lp + 1];
@@ -1137,10 +1135,17 @@ general_precompute_mapping(const int index_min, const int index_max,
                            const int shift_local, const int npts_global,
                            const int bounds[2], int map[], int sections[]) {
 
+  // All index arithmetic is done in 64 bit to avoid signed integer overflow
+  // for extreme values of index_min, index_max, and shift_local.
+  const int64_t range = (int64_t)index_max - (int64_t)index_min + 1;
+  if (range <= 0) {
+    return false; // empty range - map and sections are not touched
+  }
+
   // Precompute mapping from continous grid indices to pbc wraped.
   bool any_inbounds = false;
-  for (int k = index_min; k <= index_max; k++) {
-    const int kg = modulo(k - shift_local, npts_global);
+  for (int64_t k = index_min; k <= index_max; k++) {
+    const int kg = modulo_i64(k - (int64_t)shift_local, npts_global);
     if (bounds[0] <= kg && kg <= bounds[1]) {
       map[k - index_min] = kg;
       any_inbounds = true;
@@ -1152,15 +1157,12 @@ general_precompute_mapping(const int index_min, const int index_max,
   // Precompute length of sections with homogeneous cube to grid mapping.
   // A section is either a run of consecutive in-bounds grid indices or a run
   // of out-of-bounds indices. The comparison never evaluates INT_MIN - 1.
-  const int range = index_max - index_min + 1;
-  if (range > 0) {
-    sections[range - 1] = 0;
-    for (int kg = range - 2; kg >= 0; --kg) {
-      const int a = map[kg];
-      const int b = map[kg + 1];
-      const bool same = (a < 0) ? (b < 0) : (b >= 0 && a == b - 1);
-      sections[kg] = same ? sections[kg + 1] + 1 : 0;
-    }
+  sections[range - 1] = 0;
+  for (int64_t kg = range - 2; kg >= 0; --kg) {
+    const int a = map[kg];
+    const int b = map[kg + 1];
+    const bool same = (a < 0) ? (b < 0) : (b >= 0 && a == b - 1);
+    sections[kg] = same ? sections[kg + 1] + 1 : 0;
   }
   return any_inbounds;
 }
@@ -1209,6 +1211,141 @@ general_fill_exp_table(const int idir, const int jdir, const int index_min[3],
       exp_table[idx] = exp_ij; // exp(-zetp * (di*di*h_ii + 2*di*dj*h_ij));
       exp_ij *= exp_ij_unit_inv;
     }
+  }
+}
+
+/*******************************************************************************
+ * \brief Fill a 1D table exp(-zetp * (i-gp[idir])**2 * |dh[idir,:]|**2).
+ *        For diagonal dh it equals the 2D tables of general_fill_exp_table,
+ *        whose cross terms vanish.
+ ******************************************************************************/
+static inline void
+general_fill_exp_table_1d(const int idir, const int index_min[3],
+                          const int index_max[3], const double zetp,
+                          const double dh[3][3], const double gp[3],
+                          double exp_table[]) {
+  const double h_ii = dh[idir][0] * dh[idir][0] + dh[idir][1] * dh[idir][1] +
+                      dh[idir][2] * dh[idir][2];
+  for (int i = index_min[idir]; i <= index_max[idir]; i++) {
+    const double di = i - gp[idir];
+    const double rii = di * di * h_ii;
+    exp_table[i - index_min[idir]] = exp(-zetp * rii);
+  }
+}
+
+/*******************************************************************************
+ * \brief Collocates coefficient C_000 onto the grid for the general case with
+ *        lp == 0 and diagonal dh. The Gaussian then factorizes into 1D tables,
+ *        exp(-zetp*r**2) = E_i(i) * E_j(j) * E_k(k), hence the innermost loop
+ *        runs contiguously over each section of the grid without gathers.
+ *        The cube to grid mapping, its sections, the spherical bounds, and the
+ *        handling of touched_z are identical to the general_cijk_to_grid path.
+ ******************************************************************************/
+static inline void general_c000_to_grid_diag(
+    const double zetp, const double dh[3][3], const double gp[3],
+    const int npts_local[3], const int index_min[3], const int index_max[3],
+    const int map_i[], const int map_j[], const int map_k[],
+    const int sections_i[], const int sections_j[], const int sections_k[],
+    const double radius, GRID_CONST_WHEN_COLLOCATE double *cijk,
+    GRID_CONST_WHEN_INTEGRATE double *grid, uint8_t *touched_z) {
+
+  const int range_i = index_max[0] - index_min[0] + 1;
+  const int range_j = index_max[1] - index_min[1] + 1;
+  const int range_k = index_max[2] - index_min[2] + 1;
+  double exp_i[range_i], exp_j[range_j], exp_k[range_k];
+  general_fill_exp_table_1d(0, index_min, index_max, zetp, dh, gp, exp_i);
+  general_fill_exp_table_1d(1, index_min, index_max, zetp, dh, gp, exp_j);
+  general_fill_exp_table_1d(2, index_min, index_max, zetp, dh, gp, exp_k);
+
+#if (GRID_DO_COLLOCATE)
+  const size_t plane_size = (size_t)npts_local[0] * (size_t)npts_local[1];
+#else
+  (void)touched_z;
+#endif
+
+  for (int k = index_min[2]; k <= index_max[2]; k++) {
+    const int kg = map_k[k - index_min[2]];
+    if (kg < 0) {
+      k += sections_k[k - index_min[2]]; // skip over out-of-bounds indicies
+      continue;
+    }
+
+#if (GRID_DO_COLLOCATE)
+    ensure_z_plane_zeroed(grid, plane_size, touched_z, kg);
+    const double cij = cijk[0] * exp_k[k - index_min[2]];
+#else
+    double cij = 0.0;
+#endif
+
+    for (int j = index_min[1]; j <= index_max[1]; j++) {
+      const int jg = map_j[j - index_min[1]];
+      if (jg < 0) {
+        j += sections_j[j - index_min[1]]; // skip over out-of-bounds indicies
+        continue;
+      }
+
+      int ismin, ismax;
+      if (!general_line_bounds(j, k, dh, gp, radius, &ismin, &ismax)) {
+        continue;
+      }
+
+      const size_t base = ((size_t)kg * (size_t)npts_local[1] + (size_t)jg) *
+                          (size_t)npts_local[0];
+#if (GRID_DO_COLLOCATE)
+      const double ci = cij * exp_j[j - index_min[1]];
+#else
+      double ci = 0.0;
+#endif
+
+      // Loop over sections with homogeneous cube to grid mapping, as in
+      // general_ci_to_grid.
+      for (int istart = ismin; istart <= ismax; istart++) {
+        const int istop =
+            imin(ismax, istart + sections_i[istart - index_min[0]]);
+        const int ig = map_i[istart - index_min[0]];
+        if (ig < 0) {
+          istart = istop; // skip over out-of-bounds indicies
+          continue;
+        }
+
+        const int n = istop - istart + 1;
+        const double *exp_line = &exp_i[istart - index_min[0]];
+#if (GRID_DO_COLLOCATE)
+        double *grid_line = &grid[base + (size_t)ig];
+        GRID_PRAGMA_SIMD_LOOP
+        for (int m = 0; m < n; m++) {
+          grid_line[m] += ci * exp_line[m];
+        }
+#else
+        // Independent partial sums allow for vectorization of the reduction
+        // without reordering of floating-point operations by the compiler.
+        const double *grid_line = &grid[base + (size_t)ig];
+        double part[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        int m = 0;
+        for (; m + 8 <= n; m += 8) {
+          for (int l = 0; l < 8; l++) {
+            part[l] += grid_line[m + l] * exp_line[m + l];
+          }
+        }
+        double sum = 0.0;
+        for (; m < n; m++) {
+          sum += grid_line[m] * exp_line[m];
+        }
+        sum += ((part[0] + part[4]) + (part[1] + part[5])) +
+               ((part[2] + part[6]) + (part[3] + part[7]));
+        ci += sum;
+#endif
+        istart = istop;
+      }
+
+#if (!GRID_DO_COLLOCATE)
+      cij += ci * exp_j[j - index_min[1]];
+#endif
+    }
+
+#if (!GRID_DO_COLLOCATE)
+    cijk[0] += cij * exp_k[k - index_min[2]];
+#endif
   }
 }
 
@@ -1277,6 +1414,23 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
     }
   }
 
+  // Validate the cube ranges before they are used as VLA sizes. They are
+  // computed in 64 bit, as index_max - index_min may overflow int.
+  // The upper limit keeps all products of two ranges within int.
+  const int64_t max_range = 1 << 15;
+  for (int idir = 0; idir < 3; idir++) {
+    const int64_t range =
+        (int64_t)index_max[idir] - (int64_t)index_min[idir] + 1;
+    if (range <= 0) {
+      return; // empty cube - nothing to do
+    }
+    if (range > max_range) {
+      fprintf(stderr, "Error: Cube range %lld exceeds limit of %lld.\n",
+              (long long)range, (long long)max_range);
+      abort();
+    }
+  }
+
   // Precompute mappings
   const int range_i = index_max[0] - index_min[0] + 1;
   int map_i[range_i], sections_i[range_i];
@@ -1297,6 +1451,16 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
   // Nothing to do if the cube misses the local bounds along any axis. This
   // leaves touched_z unchanged, as no Z-plane would receive a contribution.
   if (!inbounds_i || !inbounds_j || !inbounds_k) {
+    return;
+  }
+
+  // Separable kernel for lp == 0 and diagonal dh. Calls which require
+  // derivatives, e.g. forces, virials, or tau, have lp > 0 and are excluded.
+  if (lp == 0 && dh[0][1] == 0.0 && dh[0][2] == 0.0 && dh[1][0] == 0.0 &&
+      dh[1][2] == 0.0 && dh[2][0] == 0.0 && dh[2][1] == 0.0) {
+    general_c000_to_grid_diag(zetp, dh, gp, npts_local, index_min, index_max,
+                              map_i, map_j, map_k, sections_i, sections_j,
+                              sections_k, radius, cijk, grid, touched_z);
     return;
   }
 
