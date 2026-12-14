@@ -40,15 +40,17 @@ MODULE qs_wf_history_methods
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: &
         dbcsr_add, dbcsr_copy, dbcsr_create, dbcsr_deallocate_matrix, dbcsr_desymmetrize, &
-        dbcsr_get_info, dbcsr_multiply, dbcsr_p_type, dbcsr_release, dbcsr_set, dbcsr_type, &
-        dbcsr_type_antisymmetric, dbcsr_type_no_symmetry, dbcsr_type_symmetric
-   USE cp_dbcsr_contrib,                ONLY: dbcsr_frobenius_norm,&
+        dbcsr_get_info, dbcsr_get_matrix_type, dbcsr_multiply, dbcsr_p_type, dbcsr_release, &
+        dbcsr_set, dbcsr_type, dbcsr_type_antisymmetric, dbcsr_type_no_symmetry, &
+        dbcsr_type_symmetric
+   USE cp_dbcsr_contrib,                ONLY: dbcsr_dot,&
+                                              dbcsr_frobenius_norm,&
                                               dbcsr_trace
    USE cp_dbcsr_cp2k_link,              ONLY: cp_dbcsr_alloc_block_from_nbl
-   USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
-                                              cp_dbcsr_sm_fm_multiply,&
-                                              dbcsr_allocate_matrix_set,&
-                                              dbcsr_deallocate_matrix_set
+   USE cp_dbcsr_operations,             ONLY: &
+        copy_dbcsr_to_fm, cp_dbcsr_same_layout, cp_dbcsr_sm_fm_multiply, &
+        cp_dbcsr_sm_fm_multiply_rhs, cp_dbcsr_sm_fm_rhs_create, cp_dbcsr_sm_fm_rhs_release, &
+        cp_dbcsr_sm_fm_rhs_type, dbcsr_allocate_matrix_set, dbcsr_deallocate_matrix_set
    USE cp_fm_basic_linalg,              ONLY: cp_fm_scale,&
                                               cp_fm_scale_and_add
    USE cp_fm_pool_types,                ONLY: cp_fm_pool_p_type,&
@@ -88,7 +90,8 @@ MODULE qs_wf_history_methods
                                               z_one,&
                                               z_zero
    USE mathlib,                         ONLY: binomial
-   USE message_passing,                 ONLY: mp_para_env_type
+   USE message_passing,                 ONLY: mp_comm_type,&
+                                              mp_para_env_type
    USE parallel_gemm_api,               ONLY: parallel_gemm
    USE particle_types,                  ONLY: particle_type
    USE pw_env_types,                    ONLY: pw_env_get,&
@@ -712,6 +715,7 @@ CONTAINS
       LOGICAL                                            :: do_kpoints, my_orthogonal_wf, use_overlap
       REAL(KIND=dp)                                      :: alpha, t0, t1, t2
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: coeffs
+      TYPE(cp_dbcsr_sm_fm_rhs_type)                      :: rhs_wf
       TYPE(cp_fm_pool_p_type), DIMENSION(:), POINTER     :: ao_mo_fm_pools
       TYPE(cp_fm_struct_type), POINTER                   :: matrix_struct, matrix_struct_new
       TYPE(cp_fm_type)                                   :: csc, fm_tmp
@@ -1188,15 +1192,25 @@ CONTAINS
 
                t1_state => wfi_get_snapshot(wf_history, wf_index=1)
 
+               ! The right-hand side C_1 is the same for all snapshots: convert it to DBCSR once.
+               IF (nvec > 1) &
+                  CALL cp_dbcsr_sm_fm_rhs_create(rhs_wf, t1_state%overlap, t1_state%wf(ispin), k)
+
                ! do the linear combination of previous PSs
                CALL cp_fm_set_all(mo_coeff, 0.0_dp)
                DO i = 1, nvec
                   t0_state => wfi_get_snapshot(wf_history, wf_index=i)
-                  CALL cp_dbcsr_sm_fm_multiply(t0_state%overlap, t1_state%wf(ispin), fm_tmp, k)
+                  IF (nvec > 1) THEN
+                     CALL cp_dbcsr_sm_fm_multiply_rhs(t0_state%overlap, rhs_wf, t1_state%wf(ispin), &
+                                                      fm_tmp, k)
+                  ELSE
+                     CALL cp_dbcsr_sm_fm_multiply(t0_state%overlap, t1_state%wf(ispin), fm_tmp, k)
+                  END IF
                   CALL parallel_gemm('T', 'N', k, k, n, 1.0_dp, t0_state%wf(ispin), fm_tmp, 0.0_dp, csc)
                   CALL parallel_gemm('N', 'N', n, k, k, 1.0_dp, t0_state%wf(ispin), csc, 0.0_dp, fm_tmp)
                   CALL cp_fm_scale_and_add(1.0_dp, mo_coeff, coeffs(i), fm_tmp)
                END DO
+               IF (nvec > 1) CALL cp_dbcsr_sm_fm_rhs_release(rhs_wf)
                CALL cp_fm_release(csc)
                CALL cp_fm_release(fm_tmp)
                CALL reorthogonalize_vectors(qs_env, &
@@ -1262,15 +1276,25 @@ CONTAINS
 
                t1_state => wfi_get_snapshot(wf_history, wf_index=1)
 
+               ! The right-hand side C_1 is the same for all snapshots: convert it to DBCSR once.
+               IF (nvec > 1) &
+                  CALL cp_dbcsr_sm_fm_rhs_create(rhs_wf, t1_state%overlap, t1_state%wf(ispin), k)
+
                ! do the linear combination of previous PSs
                CALL cp_fm_set_all(mo_coeff, 0.0_dp)
                DO i = 1, nvec
                   t0_state => wfi_get_snapshot(wf_history, wf_index=i)
-                  CALL cp_dbcsr_sm_fm_multiply(t0_state%overlap, t1_state%wf(ispin), fm_tmp, k)
+                  IF (nvec > 1) THEN
+                     CALL cp_dbcsr_sm_fm_multiply_rhs(t0_state%overlap, rhs_wf, t1_state%wf(ispin), &
+                                                      fm_tmp, k)
+                  ELSE
+                     CALL cp_dbcsr_sm_fm_multiply(t0_state%overlap, t1_state%wf(ispin), fm_tmp, k)
+                  END IF
                   CALL parallel_gemm('T', 'N', k, k, n, 1.0_dp, t0_state%wf(ispin), fm_tmp, 0.0_dp, csc)
                   CALL parallel_gemm('N', 'N', n, k, k, 1.0_dp, t0_state%wf(ispin), csc, 0.0_dp, fm_tmp)
                   CALL cp_fm_scale_and_add(1.0_dp, mo_coeff, coeffs(i), fm_tmp)
                END DO
+               IF (nvec > 1) CALL cp_dbcsr_sm_fm_rhs_release(rhs_wf)
                CALL cp_fm_release(csc)
                CALL cp_fm_release(fm_tmp)
                CALL reorthogonalize_vectors(qs_env, &
@@ -2363,6 +2387,7 @@ CONTAINS
       TYPE(cp_cfm_type)                                  :: target_diff_cfm, tmp_conj_cfm, &
                                                             tmp_i_cfm, tmp_j_cfm
       TYPE(dbcsr_type)                                   :: target_diff, tmp_i, tmp_j, tmp_k
+      TYPE(dbcsr_type), ALLOCATABLE, DIMENSION(:)        :: diff
       TYPE(qs_wf_snapshot_type), POINTER                 :: ref_state, state
 
       IF (nvec <= 0) THEN
@@ -2501,26 +2526,55 @@ CONTAINS
       CALL dbcsr_copy(target_diff, current_overlap)
       CALL dbcsr_add(target_diff, ref_state%overlap, 1.0_dp, -1.0_dp)
 
-      ! allocate tmp_k
-      CALL dbcsr_copy(tmp_k, current_overlap)
-
-      ! assemble the matrix A and the RHS b
-      DO i = 2, nvec
-         state => wfi_get_snapshot(wf_history, wf_index=i)
-         CALL dbcsr_copy(tmp_i, state%overlap)
-         CALL dbcsr_add(tmp_i, ref_state%overlap, 1.0_dp, -1.0_dp)
-         CALL dbcsr_multiply("N", "N", 1.0_dp, tmp_i, target_diff, 0.0_dp, tmp_k)
-         CALL dbcsr_trace(tmp_k, b(i - 1))
-
-         DO j = 2, i
-            state => wfi_get_snapshot(wf_history, wf_index=j)
-            CALL dbcsr_copy(tmp_j, state%overlap)
-            CALL dbcsr_add(tmp_j, ref_state%overlap, 1.0_dp, -1.0_dp)
-            CALL dbcsr_multiply("N", "N", 1.0_dp, tmp_i, tmp_j, 0.0_dp, tmp_k)
-            CALL dbcsr_trace(tmp_k, A(j - 1, i - 1))
-            A(i - 1, j - 1) = A(j - 1, i - 1)
+      IF (gext_overlaps_dot_compatible(wf_history, current_overlap, nvec)) THEN
+         ! For symmetric X and Y Tr(X Y) = <X, Y>: build every difference only once and compute
+         ! the traces as dot products, which avoids all sparse matrix products.
+         ALLOCATE (diff(2:nvec))
+         DO i = 2, nvec
+            state => wfi_get_snapshot(wf_history, wf_index=i)
+            CALL dbcsr_copy(diff(i), state%overlap)
+            CALL dbcsr_add(diff(i), ref_state%overlap, 1.0_dp, -1.0_dp)
          END DO
-      END DO
+
+         ! assemble the matrix A and the RHS b
+         DO i = 2, nvec
+            CALL dbcsr_dot(diff(i), target_diff, b(i - 1))
+            DO j = 2, i
+               CALL dbcsr_dot(diff(i), diff(j), A(j - 1, i - 1))
+               A(i - 1, j - 1) = A(j - 1, i - 1)
+            END DO
+         END DO
+
+         DO i = 2, nvec
+            CALL dbcsr_release(diff(i))
+         END DO
+         DEALLOCATE (diff)
+      ELSE
+         ! allocate tmp_k
+         CALL dbcsr_copy(tmp_k, current_overlap)
+
+         ! assemble the matrix A and the RHS b
+         DO i = 2, nvec
+            state => wfi_get_snapshot(wf_history, wf_index=i)
+            CALL dbcsr_copy(tmp_i, state%overlap)
+            CALL dbcsr_add(tmp_i, ref_state%overlap, 1.0_dp, -1.0_dp)
+            CALL dbcsr_multiply("N", "N", 1.0_dp, tmp_i, target_diff, 0.0_dp, tmp_k)
+            CALL dbcsr_trace(tmp_k, b(i - 1))
+
+            DO j = 2, i
+               state => wfi_get_snapshot(wf_history, wf_index=j)
+               CALL dbcsr_copy(tmp_j, state%overlap)
+               CALL dbcsr_add(tmp_j, ref_state%overlap, 1.0_dp, -1.0_dp)
+               CALL dbcsr_multiply("N", "N", 1.0_dp, tmp_i, tmp_j, 0.0_dp, tmp_k)
+               CALL dbcsr_trace(tmp_k, A(j - 1, i - 1))
+               A(i - 1, j - 1) = A(j - 1, i - 1)
+            END DO
+         END DO
+
+         CALL dbcsr_release(tmp_i)
+         CALL dbcsr_release(tmp_j)
+         CALL dbcsr_release(tmp_k)
+      END IF
 
       ! add the Tikhonov regularization
       DO i = 1, nvec - 1
@@ -2549,12 +2603,10 @@ CONTAINS
          IF (io_unit > 0) THEN
             WRITE (UNIT=io_unit, FMT="(/,T2,A,F20.10)") "GEXT overlap fitting error:", error
          END IF
+         CALL dbcsr_release(tmp_i)
       END IF
 
       ! free the memory
-      CALL dbcsr_release(tmp_i)
-      CALL dbcsr_release(tmp_j)
-      CALL dbcsr_release(tmp_k)
       CALL dbcsr_release(target_diff)
       DEALLOCATE (A, b)
 
@@ -2602,6 +2654,7 @@ CONTAINS
       TYPE(cp_cfm_type)                                  :: target_overlap_cfm, tmp_conj_cfm, &
                                                             tmp_i_cfm, tmp_j_cfm
       TYPE(dbcsr_type)                                   :: target_overlap, tmp_i, tmp_j, tmp_k
+      TYPE(dbcsr_type), ALLOCATABLE, DIMENSION(:)        :: sum_mat
       TYPE(qs_wf_snapshot_type), POINTER                 :: ref_state, state
 
       IF (nvec <= 0) THEN
@@ -2749,29 +2802,59 @@ CONTAINS
       CALL dbcsr_copy(target_overlap, current_overlap)
       CALL dbcsr_add(target_overlap, ref_state%overlap, 1.0_dp, 1.0_dp)
 
-      ! allocate tmp_k
-      CALL dbcsr_copy(tmp_k, current_overlap)
-
-      ! assemble the matrix A and the RHS b
-      DO i = 1, ntr
-         state => wfi_get_snapshot(wf_history, wf_index=i)
-         CALL dbcsr_copy(tmp_i, state%overlap)
-         state => wfi_get_snapshot(wf_history, wf_index=nvec - i)
-         CALL dbcsr_add(tmp_i, state%overlap, 1.0_dp, 1.0_dp)
-
-         CALL dbcsr_multiply("N", "N", 1.0_dp, tmp_i, target_overlap, &
-                             0.0_dp, tmp_k)
-         CALL dbcsr_trace(tmp_k, b(i))
-         DO j = 1, i
-            state => wfi_get_snapshot(wf_history, wf_index=j)
-            CALL dbcsr_copy(tmp_j, state%overlap)
-            state => wfi_get_snapshot(wf_history, wf_index=nvec - j)
-            CALL dbcsr_add(tmp_j, state%overlap, 1.0_dp, 1.0_dp)
-            CALL dbcsr_multiply("N", "N", 1.0_dp, tmp_i, tmp_j, 0.0_dp, tmp_k)
-            CALL dbcsr_trace(tmp_k, A(j, i))
-            A(i, j) = A(j, i)
+      IF (gext_overlaps_dot_compatible(wf_history, current_overlap, nvec)) THEN
+         ! For symmetric X and Y Tr(X Y) = <X, Y>: build every sum S_i + S_{nvec-i} only once
+         ! (2*S_i for the central term if nvec is even) and compute the traces as dot products.
+         ALLOCATE (sum_mat(ntr))
+         DO i = 1, ntr
+            state => wfi_get_snapshot(wf_history, wf_index=i)
+            CALL dbcsr_copy(sum_mat(i), state%overlap)
+            state => wfi_get_snapshot(wf_history, wf_index=nvec - i)
+            CALL dbcsr_add(sum_mat(i), state%overlap, 1.0_dp, 1.0_dp)
          END DO
-      END DO
+
+         ! assemble the matrix A and the RHS b
+         DO i = 1, ntr
+            CALL dbcsr_dot(sum_mat(i), target_overlap, b(i))
+            DO j = 1, i
+               CALL dbcsr_dot(sum_mat(i), sum_mat(j), A(j, i))
+               A(i, j) = A(j, i)
+            END DO
+         END DO
+
+         DO i = 1, ntr
+            CALL dbcsr_release(sum_mat(i))
+         END DO
+         DEALLOCATE (sum_mat)
+      ELSE
+         ! allocate tmp_k
+         CALL dbcsr_copy(tmp_k, current_overlap)
+
+         ! assemble the matrix A and the RHS b
+         DO i = 1, ntr
+            state => wfi_get_snapshot(wf_history, wf_index=i)
+            CALL dbcsr_copy(tmp_i, state%overlap)
+            state => wfi_get_snapshot(wf_history, wf_index=nvec - i)
+            CALL dbcsr_add(tmp_i, state%overlap, 1.0_dp, 1.0_dp)
+
+            CALL dbcsr_multiply("N", "N", 1.0_dp, tmp_i, target_overlap, &
+                                0.0_dp, tmp_k)
+            CALL dbcsr_trace(tmp_k, b(i))
+            DO j = 1, i
+               state => wfi_get_snapshot(wf_history, wf_index=j)
+               CALL dbcsr_copy(tmp_j, state%overlap)
+               state => wfi_get_snapshot(wf_history, wf_index=nvec - j)
+               CALL dbcsr_add(tmp_j, state%overlap, 1.0_dp, 1.0_dp)
+               CALL dbcsr_multiply("N", "N", 1.0_dp, tmp_i, tmp_j, 0.0_dp, tmp_k)
+               CALL dbcsr_trace(tmp_k, A(j, i))
+               A(i, j) = A(j, i)
+            END DO
+         END DO
+
+         CALL dbcsr_release(tmp_i)
+         CALL dbcsr_release(tmp_j)
+         CALL dbcsr_release(tmp_k)
+      END IF
 
       ! add the Tikhonov regularization
       DO i = 1, ntr
@@ -2804,15 +2887,54 @@ CONTAINS
          IF (io_unit > 0) THEN
             WRITE (UNIT=io_unit, FMT="(/,T2,A,F20.10)") "GEXT overlap fitting error:", error
          END IF
+         CALL dbcsr_release(tmp_i)
       END IF
 
       ! free the memory
-      CALL dbcsr_release(tmp_i)
-      CALL dbcsr_release(tmp_j)
-      CALL dbcsr_release(tmp_k)
       CALL dbcsr_release(target_overlap)
       DEALLOCATE (A, b)
 
    END SUBROUTINE tr_fitting
+
+! **************************************************************************************************
+!> \brief Whether the GEXT fittings may compute Tr(X Y) as the dot product <X, Y> of the overlap
+!>        combinations: requires symmetric (not antisymmetric) real overlaps that all share the
+!>        block sizes and the distribution of the current overlap, since dbcsr_dot only looks up
+!>        the local blocks of its second argument. Collective, all processes get the same answer.
+!> \param wf_history wavefunction history buffer, containing the previous overlaps
+!> \param current_overlap current overlap in dbcsr format
+!> \param nvec number of previous overlaps
+!> \return ...
+! **************************************************************************************************
+   FUNCTION gext_overlaps_dot_compatible(wf_history, current_overlap, nvec) RESULT(compatible)
+      TYPE(qs_wf_history_type), POINTER                  :: wf_history
+      TYPE(dbcsr_type), INTENT(IN)                       :: current_overlap
+      INTEGER, INTENT(IN)                                :: nvec
+      LOGICAL                                            :: compatible
+
+      INTEGER                                            :: i, local_ok
+      TYPE(mp_comm_type)                                 :: group
+      TYPE(qs_wf_snapshot_type), POINTER                 :: state
+
+      ! All DBCSR matrices of the CP2K API are of type dbcsr_type_real_8.
+      local_ok = 1
+      IF (dbcsr_get_matrix_type(current_overlap) /= dbcsr_type_symmetric) local_ok = 0
+      DO i = 1, nvec
+         IF (local_ok == 0) EXIT
+         state => wfi_get_snapshot(wf_history, wf_index=i)
+         IF (.NOT. ASSOCIATED(state%overlap)) THEN
+            local_ok = 0
+         ELSE IF (dbcsr_get_matrix_type(state%overlap) /= dbcsr_type_symmetric) THEN
+            local_ok = 0
+         ELSE IF (.NOT. cp_dbcsr_same_layout(current_overlap, state%overlap)) THEN
+            local_ok = 0
+         END IF
+      END DO
+
+      CALL dbcsr_get_info(current_overlap, group=group)
+      CALL group%min(local_ok)
+      compatible = (local_ok == 1)
+
+   END FUNCTION gext_overlaps_dot_compatible
 
 END MODULE qs_wf_history_methods
