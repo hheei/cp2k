@@ -15,6 +15,7 @@
 !> \author Joost VandeVondele (2003-08)
 ! **************************************************************************************************
 MODULE cp_fm_diag
+   USE ISO_C_BINDING, ONLY: C_INT
    USE cp_blacs_types, ONLY: cp_blacs_type
    USE cp_blacs_env, ONLY: cp_blacs_env_type
    USE cp_fm_basic_linalg, ONLY: cp_fm_column_scale, &
@@ -80,6 +81,17 @@ MODULE cp_fm_diag
    PRIVATE
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'cp_fm_diag'
+
+   INTERFACE
+      SUBROUTINE cp_blas_threads_push(prev) BIND(C, name="cp_blas_threads_push")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), INTENT(OUT)                   :: prev
+      END SUBROUTINE cp_blas_threads_push
+      SUBROUTINE cp_blas_threads_pop(prev) BIND(C, name="cp_blas_threads_pop")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: prev
+      END SUBROUTINE cp_blas_threads_pop
+   END INTERFACE
 
    REAL(KIND=dp), PARAMETER, PUBLIC :: eps_check_diag_default = 5.0E-14_dp
 
@@ -682,6 +694,7 @@ CONTAINS
       INTEGER                                  :: handle, myinfo
 #if defined(__parallel)
       TYPE(cp_blacs_env_type), POINTER         :: context
+      INTEGER(KIND=C_INT)                      :: blas_prev
       INTEGER                                  :: liwork, lwork, n
       INTEGER, DIMENSION(9)                    :: descm, descv
       INTEGER, DIMENSION(:), POINTER           :: iwork
@@ -714,8 +727,10 @@ CONTAINS
       lwork = -1
       work => w
 
+      CALL cp_blas_threads_push(blas_prev)
       CALL pdsyevd('V', 'U', n, m(1, 1), 1, 1, descm, eigenvalues(1), v(1, 1), 1, 1, descv, &
                    work(1), lwork, iwork(1), liwork, myinfo)
+      CALL cp_blas_threads_pop(blas_prev)
 
       IF (matrix%matrix_struct%para_env%is_source() .AND. (myinfo /= 0)) THEN
          CALL cp_fm_error("ERROR in PDSYEVD: Work space query failed", myinfo, PRESENT(info))
@@ -751,8 +766,10 @@ CONTAINS
       CALL ieee_set_halting_mode(IEEE_ALL, .FALSE.)
 #endif
 
+      CALL cp_blas_threads_push(blas_prev)
       CALL pdsyevd('V', 'U', n, m(1, 1), 1, 1, descm, eigenvalues(1), v(1, 1), 1, 1, descv, &
                    work(1), lwork, iwork(1), liwork, myinfo)
+      CALL cp_blas_threads_pop(blas_prev)
 
 #if defined (__HAS_IEEE_EXCEPTIONS)
       CALL ieee_set_halting_mode(IEEE_ALL, halt)
@@ -826,6 +843,7 @@ CONTAINS
       REAL(KIND=dp), EXTERNAL                      :: dlamch
 
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                          :: blas_prev
       INTEGER                                      :: nn, np0, npe, nq0, nz
       INTEGER, DIMENSION(9)                        :: desca, descz
       INTEGER, DIMENSION(:), ALLOCATABLE           :: iclustr
@@ -922,8 +940,10 @@ CONTAINS
       CALL ieee_get_halting_mode(IEEE_ALL, halt)
       CALL ieee_set_halting_mode(IEEE_ALL, .FALSE.)
 #endif
+      CALL cp_blas_threads_push(blas_prev)
       CALL pdsyevx(job_type, "I", "U", n, a(1, 1), 1, 1, desca, vl, vu, 1, neig_local, abstol, m, nz, w(1), orfac, &
                    z(1, 1), 1, 1, descz, work(1), lwork, iwork(1), liwork, ifail(1), iclustr(1), gap, info)
+      CALL cp_blas_threads_pop(blas_prev)
 #if defined (__HAS_IEEE_EXCEPTIONS)
       CALL ieee_set_halting_mode(IEEE_ALL, halt)
 #endif
@@ -1592,6 +1612,7 @@ CONTAINS
 
       INTEGER                                            :: handle, info, liwork, lwork, m, n, nb, &
                                                             neig, npcol, nprow, nz
+      INTEGER(KIND=C_INT)                                :: blas_prev
       INTEGER, DIMENSION(9)                              :: desca, descb, descz
       INTEGER, DIMENSION(:), ALLOCATABLE                 :: iclustr, ifail, iwork
       REAL(KIND=dp)                                      :: abstol
@@ -1658,9 +1679,11 @@ CONTAINS
       CALL ieee_get_halting_mode(IEEE_ALL, halt)
       CALL ieee_set_halting_mode(IEEE_ALL, .FALSE.)
 #endif
+      CALL cp_blas_threads_push(blas_prev)
       CALL pdsygvx(1, "V", "I", "U", n, a(1, 1), 1, 1, desca, b(1, 1), 1, 1, descb, &
                    vl, vu, 1, neig, abstol, m, nz, w(1), orfac, z(1, 1), 1, 1, descz, &
                    work(1), lwork, iwork(1), liwork, ifail(1), iclustr(1), gap(1), info)
+      CALL cp_blas_threads_pop(blas_prev)
 #if defined (__HAS_IEEE_EXCEPTIONS)
       CALL ieee_set_halting_mode(IEEE_ALL, halt)
 #endif

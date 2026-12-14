@@ -12,6 +12,7 @@
 !> \author Fawzi Mohamed
 ! **************************************************************************************************
 MODULE cp_fm_cholesky
+   USE ISO_C_BINDING,                   ONLY: C_INT
    USE cp_dlaf_utils_api,               ONLY: cp_dlaf_create_grid,&
                                               cp_dlaf_initialize
    USE cp_fm_dlaf_api,                  ONLY: cp_pdpotrf_dlaf,&
@@ -26,6 +27,17 @@ MODULE cp_fm_cholesky
 
    LOGICAL, PRIVATE, PARAMETER :: debug_this_module = .TRUE.
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'cp_fm_cholesky'
+
+   INTERFACE
+      SUBROUTINE cp_blas_threads_push(prev) BIND(C, name="cp_blas_threads_push")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), INTENT(OUT)                   :: prev
+      END SUBROUTINE cp_blas_threads_push
+      SUBROUTINE cp_blas_threads_pop(prev) BIND(C, name="cp_blas_threads_pop")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: prev
+      END SUBROUTINE cp_blas_threads_pop
+   END INTERFACE
 
    PUBLIC :: cp_fm_cholesky_decompose, cp_fm_cholesky_invert, &
              cp_fm_cholesky_reduce, cp_fm_cholesky_restore, &
@@ -67,6 +79,7 @@ CONTAINS
       INTEGER                                  :: handle, info, my_n
       REAL(KIND=dp), DIMENSION(:, :), POINTER  :: a
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                      :: blas_prev
       INTEGER, DIMENSION(9)                    :: desca
 #endif
 
@@ -94,7 +107,9 @@ CONTAINS
          CALL cp_pdpotrf_dlaf('U', my_n, a(:, :), 1, 1, desca, info)
       ELSE
 #endif
+         CALL cp_blas_threads_push(blas_prev)
          CALL pdpotrf('U', my_n, a(1, 1), 1, 1, desca, info)
+         CALL cp_blas_threads_pop(blas_prev)
 #if defined(__DLAF)
       END IF
 #endif
@@ -133,6 +148,7 @@ CONTAINS
       INTEGER                                  :: handle, info, my_n, nrhs
       REAL(KIND=dp), DIMENSION(:, :), POINTER  :: a, b
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                      :: blas_prev
       INTEGER, DIMENSION(9)                    :: desca, descb
 #endif
 
@@ -152,7 +168,9 @@ CONTAINS
 #if defined(__parallel)
       desca(:) = matrix%matrix_struct%descriptor(:)
       descb(:) = matrixb%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_push(blas_prev)
       CALL pdpotrs('U', my_n, nrhs, a(1, 1), 1, 1, desca, b(1, 1), 1, 1, descb, info)
+      CALL cp_blas_threads_pop(blas_prev)
 #else
       CALL dpotrs('U', my_n, nrhs, a(1, 1), SIZE(a, 1), b(1, 1), SIZE(b, 1), info)
 #endif
@@ -187,6 +205,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), POINTER   :: a
       INTEGER                                   :: info, handle, my_n
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                       :: blas_prev
       INTEGER, DIMENSION(9)                     :: desca
 #endif
 
@@ -216,7 +235,9 @@ CONTAINS
          CALL cp_pdpotri_dlaf('U', my_n, a(:, :), 1, 1, desca, info)
       ELSE
 #endif
+         CALL cp_blas_threads_push(blas_prev)
          CALL pdpotri('U', my_n, a(1, 1), 1, 1, desca, info)
+         CALL cp_blas_threads_pop(blas_prev)
 #if defined(__DLAF)
       END IF
 #endif
@@ -260,6 +281,7 @@ CONTAINS
       INTEGER                                   :: info, handle
       INTEGER                                   :: n, my_itype
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                       :: blas_prev
       REAL(KIND=dp)                             :: scale
       INTEGER, DIMENSION(9)                     :: desca, descb
 #endif
@@ -279,7 +301,9 @@ CONTAINS
       desca(:) = matrix%matrix_struct%descriptor(:)
       descb(:) = matrixb%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_push(blas_prev)
       CALL pdsygst(my_itype, 'U', n, a(1, 1), 1, 1, desca, b(1, 1), 1, 1, descb, scale, info)
+      CALL cp_blas_threads_pop(blas_prev)
 
       ! this is supposed to be one in current version of lapack
       ! if not, eigenvalues have to be scaled by this number
@@ -322,6 +346,7 @@ CONTAINS
       INTEGER                                   :: handle, mdim, n
       CHARACTER                                 :: chol_pos, chol_transa
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                       :: blas_prev
       INTEGER                                   :: i
       INTEGER, DIMENSION(9)                     :: desca, descb, descout
 #elif defined(__MKL) && (2025 <= __INTEL_MKL__)
@@ -355,11 +380,13 @@ CONTAINS
       DO i = 1, neig
          CALL pdcopy(n, a(1, 1), 1, i, desca, 1, outm(1, 1), 1, i, descout, 1)
       END DO
+      CALL cp_blas_threads_push(blas_prev)
       IF (op == "SOLVE") THEN
          CALL pdtrsm(chol_pos, 'U', chol_transa, 'N', n, neig, alpha, b(1, 1), 1, 1, descb, outm(1, 1), 1, 1, descout)
       ELSE
          CALL pdtrmm(chol_pos, 'U', chol_transa, 'N', n, neig, alpha, b(1, 1), 1, 1, descb, outm(1, 1), 1, 1, descout)
       END IF
+      CALL cp_blas_threads_pop(blas_prev)
 #elif defined(__MKL) && (2025 <= __INTEL_MKL__)
       beta = 0.0_dp
       IF (op == "SOLVE") THEN

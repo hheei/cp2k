@@ -12,6 +12,7 @@
 !> \author Fawzi Mohamed
 ! **************************************************************************************************
 MODULE cp_fm_basic_linalg
+   USE ISO_C_BINDING, ONLY: C_INT
    USE cp_blacs_env, ONLY: cp_blacs_env_type
    USE cp_fm_struct, ONLY: cp_fm_struct_equivalent
    USE cp_fm_types, ONLY: &
@@ -40,6 +41,17 @@ MODULE cp_fm_basic_linalg
 
    LOGICAL, PRIVATE, PARAMETER :: debug_this_module = .TRUE.
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'cp_fm_basic_linalg'
+
+   INTERFACE
+      SUBROUTINE cp_blas_threads_push(prev) BIND(C, name="cp_blas_threads_push")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), INTENT(OUT)                   :: prev
+      END SUBROUTINE cp_blas_threads_push
+      SUBROUTINE cp_blas_threads_pop(prev) BIND(C, name="cp_blas_threads_pop")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: prev
+      END SUBROUTINE cp_blas_threads_pop
+   END INTERFACE
 
    PUBLIC :: cp_fm_scale, & ! scale a matrix
              cp_fm_scale_and_add, & ! scale and add two matrices
@@ -489,6 +501,7 @@ CONTAINS
                                                   j_b, j_c
       REAL(KIND=dp), DIMENSION(:, :), POINTER  :: a, b, c
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                      :: blas_prev
       INTEGER, DIMENSION(9)                    :: desca, descb, descc
 #else
       INTEGER                                  :: lda, ldb, ldc
@@ -527,8 +540,10 @@ CONTAINS
       descb(:) = matrix_b%matrix_struct%descriptor(:)
       descc(:) = matrix_c%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_push(blas_prev)
       CALL pdgemm(transa, transb, m, n, k, alpha, a, i_a, j_a, desca, b, i_b, j_b, &
                   descb, beta, c, i_c, j_c, descc)
+      CALL cp_blas_threads_pop(blas_prev)
 
 #else
 
@@ -578,6 +593,7 @@ CONTAINS
       INTEGER                                  :: handle
       REAL(KIND=dp), DIMENSION(:, :), POINTER  :: a, b, c
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                      :: blas_prev
       INTEGER, DIMENSION(9)                    :: desca, descb, descc
 #else
       INTEGER                                  :: lda, ldb, ldc
@@ -1240,6 +1256,9 @@ CONTAINS
                                                   ncol_block, ncol_local, &
                                                   nrow_block, nrow_local
       INTEGER, DIMENSION(9)                    :: desca, descc
+      INTEGER, DIMENSION(:), POINTER           :: col_indices, row_indices
+      LOGICAL                                  :: upper
+      REAL(KIND=dp)                            :: val
       REAL(KIND=dp), DIMENSION(:, :), POINTER  :: c
 #endif
 
@@ -1272,23 +1291,47 @@ CONTAINS
       c => matrix%local_data
       descc(:) = matrix%matrix_struct%descriptor(:)
 
-      DO icol_local = 1, ncol_local
-         icol_global = matrix%matrix_struct%col_indices(icol_local)
-         DO irow_local = 1, nrow_local
-            irow_global = matrix%matrix_struct%row_indices(irow_local)
-            IF (MERGE(irow_global > icol_global, irow_global < icol_global, (myuplo == "U") .OR. (myuplo == "u"))) THEN
-               c(irow_local, icol_local) = 0.0_dp
-            ELSE IF (irow_global == icol_global) THEN
-               c(irow_local, icol_local) = 0.5_dp*c(irow_local, icol_local)
-            END IF
-         END DO
-      END DO
+      upper = (myuplo == "U") .OR. (myuplo == "u")
+      row_indices => matrix%matrix_struct%row_indices
+      col_indices => matrix%matrix_struct%col_indices
 
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP SHARED(a, c, col_indices, ncol_local, nrow_local, row_indices, upper) &
+!$OMP PRIVATE(icol_global, icol_local, irow_global, irow_local, val) &
+!$OMP IF(INT(nrow_local, KIND=int_8)*INT(ncol_local, KIND=int_8) >= 4096_int_8)
       DO icol_local = 1, ncol_local
-      DO irow_local = 1, nrow_local
-         a(irow_local, icol_local) = c(irow_local, icol_local)
+         icol_global = col_indices(icol_local)
+         IF (upper) THEN
+            DO irow_local = 1, nrow_local
+               irow_global = row_indices(irow_local)
+               IF (irow_global > icol_global) THEN
+                  c(irow_local, icol_local) = 0.0_dp
+                  a(irow_local, icol_local) = 0.0_dp
+               ELSE IF (irow_global == icol_global) THEN
+                  val = 0.5_dp*c(irow_local, icol_local)
+                  c(irow_local, icol_local) = val
+                  a(irow_local, icol_local) = val
+               ELSE
+                  a(irow_local, icol_local) = c(irow_local, icol_local)
+               END IF
+            END DO
+         ELSE
+            DO irow_local = 1, nrow_local
+               irow_global = row_indices(irow_local)
+               IF (irow_global < icol_global) THEN
+                  c(irow_local, icol_local) = 0.0_dp
+                  a(irow_local, icol_local) = 0.0_dp
+               ELSE IF (irow_global == icol_global) THEN
+                  val = 0.5_dp*c(irow_local, icol_local)
+                  c(irow_local, icol_local) = val
+                  a(irow_local, icol_local) = val
+               ELSE
+                  a(irow_local, icol_local) = c(irow_local, icol_local)
+               END IF
+            END DO
+         END IF
       END DO
-      END DO
+!$OMP END PARALLEL DO
 
       CALL pdtran(nrow_global, ncol_global, 1.0_dp, a(1, 1), 1, 1, desca, 1.0_dp, c(1, 1), 1, 1, descc)
 
@@ -2442,6 +2485,7 @@ CONTAINS
       INTEGER                                  :: info
       REAL(KIND=dp), DIMENSION(:, :), POINTER  :: a
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                      :: blas_prev
       INTEGER, DIMENSION(9)                    :: desca
 #endif
 
@@ -2451,7 +2495,9 @@ CONTAINS
       a => fm_matrix%local_data
 #if defined(__parallel)
       desca(:) = fm_matrix%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_push(blas_prev)
       CALL pdpotrf(myuplo, n, a(1, 1), 1, 1, desca, info)
+      CALL cp_blas_threads_pop(blas_prev)
 #else
       CALL dpotrf(myuplo, n, a(1, 1), SIZE(a, 1), info)
 #endif
@@ -2475,6 +2521,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), POINTER  :: a
       INTEGER                                  :: info
 #if defined(__parallel)
+      INTEGER(KIND=C_INT)                      :: blas_prev
       INTEGER, DIMENSION(9)                    :: desca
 #endif
 
@@ -2484,7 +2531,9 @@ CONTAINS
       a => fm_matrix%local_data
 #if defined(__parallel)
       desca(:) = fm_matrix%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_push(blas_prev)
       CALL pdpotri(myuplo, n, a(1, 1), 1, 1, desca, info)
+      CALL cp_blas_threads_pop(blas_prev)
 #else
       CALL dpotri(myuplo, n, a(1, 1), SIZE(a, 1), info)
 #endif
