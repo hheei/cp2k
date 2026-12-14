@@ -174,6 +174,7 @@ CONTAINS
             READ (funit, *) dispersion_env%r_max
          END IF
          CALL para_env%bcast(nqs)
+         CPASSERT(nqs >= 2)
          CALL para_env%bcast(nr_points)
          CALL para_env%bcast(dispersion_env%r_max)
          ALLOCATE (dispersion_env%q_mesh(nqs), dispersion_env%kernel(nqs, nqs, 0:nr_points), &
@@ -273,8 +274,7 @@ CONTAINS
       INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          TARGET                                          :: spline_bin_t
       INTEGER(int_4), CONTIGUOUS, DIMENSION(:), POINTER  :: spline_bin_t1d
-      INTEGER, DIMENSION(1:2)                            :: iok_pair
-      INTEGER, DIMENSION(1:3)                            :: hi, lo
+      INTEGER, DIMENSION(1:3)                            :: hi, iok_flags, lo
       LOGICAL :: alltoall_sgl_cur, have_drho, my_rho_r_valid, same_xc_grid, stream_thetas, &
          use_direct_rho_r, use_r2c, use_virial
       REAL(KIND=dp)                                      :: b_value, beta, const, Ec_nl, sumnp
@@ -371,18 +371,19 @@ CONTAINS
             END IF
          END DO
       END IF
-      iok_pair(1) = MERGE(1, 0, use_r2c)
-      iok_pair(2) = MERGE(1, 0, use_direct_rho_r)
-      CALL grid%para%group%min(iok_pair)
-      use_r2c = (iok_pair(1) == 1)
-      use_direct_rho_r = use_r2c .AND. (iok_pair(2) == 1)
 #else
       MARK_USED(fft_type_cur)
       MARK_USED(alltoall_sgl_cur)
       MARK_USED(plan_style_cur)
-      MARK_USED(iok_pair)
       MARK_USED(tid)
 #endif
+      iok_flags(1) = MERGE(1, 0, use_r2c)
+      iok_flags(2) = MERGE(1, 0, use_direct_rho_r)
+      iok_flags(3) = MERGE(1, 0, have_drho)
+      CALL grid%para%group%min(iok_flags)
+      use_r2c = (iok_flags(1) == 1)
+      have_drho = (iok_flags(3) == 1)
+      use_direct_rho_r = use_r2c .AND. have_drho .AND. (iok_flags(2) == 1)
 
       IF (use_r2c) THEN
          ALLOCATE (rho_t(nz, ny, nx_loc))
@@ -1371,6 +1372,7 @@ CONTAINS
       nz_h = plan%nz_h
       num_pe = plan%num_pe
       nqs = SIZE(q_mesh)
+      CPASSERT(nqs >= 2)
       CPASSERT(INT(nz, int_8)*INT(ny, int_8) <= INT(HUGE(0_C_INT), int_8))
       n_plane = nz*ny
       DO lo = 1, nqs
@@ -1481,6 +1483,7 @@ CONTAINS
       nray_loc = plan%nray_loc
       pitch_loc = plan%pitch_loc
       nqs = SIZE(q_mesh)
+      CPASSERT(nqs >= 2)
       CPASSERT(INT(nz, int_8)*INT(ny, int_8) <= INT(HUGE(0_C_INT), int_8))
       n_plane = nz*ny
       DO lo = 1, nqs

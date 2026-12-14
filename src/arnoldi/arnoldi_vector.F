@@ -916,9 +916,9 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'dbcsr_sym_matrix_vector_mult'
       INTEGER(KIND=int_8), PARAMETER :: max_shared_buf_bytes = 33554432_int_8
 
-      INTEGER :: coff, col, handle, handle1, i, it, ithread, j, m, mypcol, myprow, n, &
-         nblkcols_tot, nblkrows_tot, ncols, nfullcols_loc, nfullrows_loc, nrows, nth, off, pcol, &
-         pcol_handle, prow, roff, row, rpcol, rprow, tid1, vec_dim, ycol_blk, yrow_blk
+      INTEGER :: actual_nth, coff, col, handle, handle1, i, iblk, it, ithread, j, m, mypcol, &
+         myprow, n, nblkcols_tot, nblkrows_tot, ncols, nfullcols_loc, nfullrows_loc, nrows, nth, &
+         off, pcol, pcol_handle, prow, roff, row, rpcol, rprow, tid1, vec_dim, ycol_blk, yrow_blk
       INTEGER(KIND=int_8)                                :: buf_bytes
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: col_off, col_thr, row_off, row_thr
       LOGICAL                                            :: do_ycol, do_yrow, tr, use_normal, &
@@ -980,14 +980,15 @@ CONTAINS
          ALLOCATE (x_col(nfullrows_loc), x_row(nfullcols_loc))
 
          off = 1
+         iblk = 0
          CALL dbcsr_iterator_start(iter, work_col)
          DO WHILE (dbcsr_iterator_blocks_left(iter))
             CALL dbcsr_iterator_next_block(iter, row, col, data_d)
             m = SIZE(data_d, 1)
             IF (m > 0) THEN
+               iblk = iblk + 1
                row_off(row) = off
-               rprow = hash_table_get(res_fast_vec_col%hash_table, row)
-               row_thr(row) = res_fast_vec_col%blk_map(rprow)%assigned_thread
+               row_thr(row) = iblk
                x_col(off:off + m - 1) = data_d(1:m, 1)
                off = off + m
             END IF
@@ -996,14 +997,15 @@ CONTAINS
          CPASSERT(off - 1 == nfullrows_loc)
 
          off = 1
+         iblk = 0
          CALL dbcsr_iterator_start(iter, work_row)
          DO WHILE (dbcsr_iterator_blocks_left(iter))
             CALL dbcsr_iterator_next_block(iter, row, col, data_d)
             n = SIZE(data_d, 2)
             IF (n > 0) THEN
+               iblk = iblk + 1
                col_off(col) = off
-               rpcol = hash_table_get(res_fast_vec_row%hash_table, col)
-               col_thr(col) = res_fast_vec_row%blk_map(rpcol)%assigned_thread
+               col_thr(col) = iblk
                x_row(off:off + n - 1) = data_d(1, 1:n)
                off = off + n
             END IF
@@ -1013,19 +1015,22 @@ CONTAINS
 
          nth = 1
 !$       nth = MAX(1, omp_get_max_threads())
-         buf_bytes = INT(nth, KIND=int_8)*INT(nfullrows_loc + nfullcols_loc, KIND=int_8)*8_int_8
+         buf_bytes = INT(nth, KIND=int_8)* &
+                     (INT(nfullrows_loc, KIND=int_8) + INT(nfullcols_loc, KIND=int_8))*8_int_8
          use_shared = (nth > 1) .AND. (buf_bytes <= max_shared_buf_bytes)
 
          ALLOCATE (y_col(nfullrows_loc), y_row(nfullcols_loc))
 
          IF (use_shared) THEN
+            actual_nth = 1
             ALLOCATE (y_col_t(nfullrows_loc, nth), y_row_t(nfullcols_loc, nth))
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(nth) &
-!$OMP          SHARED(matrix, row_off, col_off, x_col, x_row, y_col_t, y_row_t) &
+!$OMP          SHARED(matrix, row_off, col_off, x_col, x_row, y_col_t, y_row_t, actual_nth) &
 !$OMP          PRIVATE(iter, row, col, data_d, tr, ithread, tid1, m, n, roff, coff, &
 !$OMP                  use_normal, i, j, xj, acc, aij)
             ithread = 0
 !$          ithread = omp_get_thread_num()
+!$          IF (ithread == 0) actual_nth = omp_get_num_threads()
             tid1 = ithread + 1
             y_col_t(:, tid1) = 0.0_real_8
             y_row_t(:, tid1) = 0.0_real_8
@@ -1090,20 +1095,21 @@ CONTAINS
             END DO
             CALL dbcsr_iterator_stop(iter)
 !$OMP END PARALLEL
+            CPASSERT(actual_nth >= 1 .AND. actual_nth <= nth)
 
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(nfullrows_loc, nth, y_col, y_col_t) PRIVATE(i, it, acc)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(nfullrows_loc, actual_nth, y_col, y_col_t) PRIVATE(i, it, acc)
             DO i = 1, nfullrows_loc
                acc = 0.0_real_8
-               DO it = 1, nth
+               DO it = 1, actual_nth
                   acc = acc + y_col_t(i, it)
                END DO
                y_col(i) = acc
             END DO
 !$OMP END PARALLEL DO
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(nfullcols_loc, nth, y_row, y_row_t) PRIVATE(i, it, acc)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(nfullcols_loc, actual_nth, y_row, y_row_t) PRIVATE(i, it, acc)
             DO i = 1, nfullcols_loc
                acc = 0.0_real_8
-               DO it = 1, nth
+               DO it = 1, actual_nth
                   acc = acc + y_row_t(i, it)
                END DO
                y_row(i) = acc
@@ -1179,10 +1185,12 @@ CONTAINS
             y_row(:) = 0.0_real_8
 !$OMP PARALLEL DEFAULT(NONE) &
 !$OMP          SHARED(matrix, row_off, col_off, row_thr, col_thr, x_col, x_row, y_col, y_row) &
-!$OMP          PRIVATE(iter, row, col, data_d, tr, ithread, m, n, roff, coff, &
+!$OMP          PRIVATE(iter, row, col, data_d, tr, ithread, actual_nth, m, n, roff, coff, &
 !$OMP                  ycol_blk, yrow_blk, do_ycol, do_yrow, use_normal, i, j, xj, acc, aij)
             ithread = 0
+            actual_nth = 1
 !$          ithread = omp_get_thread_num()
+!$          actual_nth = MAX(1, omp_get_num_threads())
             CALL dbcsr_iterator_start(iter, matrix, shared=.FALSE.)
             DO WHILE (dbcsr_iterator_blocks_left(iter))
                CALL dbcsr_iterator_next_block(iter, row, col, data_d, transposed=tr)
@@ -1203,8 +1211,8 @@ CONTAINS
                   IF (roff == 0 .OR. coff == 0) CYCLE
                   use_normal = tr
                END IF
-               do_ycol = (row_thr(ycol_blk) == ithread)
-               do_yrow = (row /= col) .AND. (col_thr(yrow_blk) == ithread)
+               do_ycol = (MOD(row_thr(ycol_blk), actual_nth) == ithread)
+               do_yrow = (row /= col) .AND. (MOD(col_thr(yrow_blk), actual_nth) == ithread)
                IF (.NOT. (do_ycol .OR. do_yrow)) CYCLE
                IF (use_normal) THEN
                   IF (do_ycol .AND. do_yrow) THEN

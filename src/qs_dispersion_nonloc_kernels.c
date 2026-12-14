@@ -424,7 +424,7 @@ void cp2k_vdw_spline_theta_plane(const int n_plane, const int nqs,
   const __m512d v_one_d = _mm512_set1_pd(1.0);
   const __m512d v_six = _mm512_set1_pd(6.0);
   int i = 0;
-  for (; i + 8 <= n_plane; i += 8) {
+  for (; i <= n_plane - 8; i += 8) {
     __m256i lo0 = _mm256_sub_epi32(
         _mm256_loadu_si256((const __m256i *)(spline_bin + i)), v_one_i);
     lo0 = _mm256_min_epi32(_mm256_max_epi32(lo0, v_zero_i), v_max_lo0_i);
@@ -475,7 +475,7 @@ void cp2k_vdw_spline_theta_plane(const int n_plane, const int nqs,
   const __m256d v_one_d = _mm256_set1_pd(1.0);
   const __m256d v_six = _mm256_set1_pd(6.0);
   int i = 0;
-  for (; i + 4 <= n_plane; i += 4) {
+  for (; i <= n_plane - 4; i += 4) {
     __m128i lo0 = _mm_sub_epi32(
         _mm_loadu_si128((const __m128i *)(spline_bin + i)), v_one_i);
     lo0 = _mm_min_epi32(_mm_max_epi32(lo0, v_zero_i), v_max_lo0_i);
@@ -610,7 +610,7 @@ void cp2k_vdw_accum_pot_plane(const int n_plane, const int nqs, const int ch0,
   const __m512d v_six = _mm512_set1_pd(6.0);
   const __m512d v_x_end = _mm512_set1_pd(q_mesh[nqs - 1]);
   int i = 0;
-  for (; i + 8 <= n_plane; i += 8) {
+  for (; i <= n_plane - 8; i += 8) {
     __m256i lo0 = _mm256_sub_epi32(
         _mm256_loadu_si256((const __m256i *)(spline_bin + i)), v_one_i);
     lo0 = _mm256_min_epi32(_mm256_max_epi32(lo0, v_zero_i), v_max_lo0_i);
@@ -696,7 +696,7 @@ void cp2k_vdw_accum_pot_plane(const int n_plane, const int nqs, const int ch0,
   const __m256d v_six = _mm256_set1_pd(6.0);
   const __m256d v_x_end = _mm256_set1_pd(q_mesh[nqs - 1]);
   int i = 0;
-  for (; i + 4 <= n_plane; i += 4) {
+  for (; i <= n_plane - 4; i += 4) {
     __m128i lo0 = _mm_sub_epi32(
         _mm_loadu_si128((const __m128i *)(spline_bin + i)), v_one_i);
     lo0 = _mm_min_epi32(_mm_max_epi32(lo0, v_zero_i), v_max_lo0_i);

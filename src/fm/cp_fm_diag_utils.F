@@ -27,7 +27,8 @@ MODULE cp_fm_diag_utils
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
                                               cp_logger_get_default_io_unit,&
                                               cp_logger_type
-   USE kinds,                           ONLY: dp
+   USE kinds,                           ONLY: dp,&
+                                              int_8
    USE mathlib,                         ONLY: gcd
    USE message_passing,                 ONLY: mp_para_env_type
 #include "../base/base_uses.f90"
@@ -175,12 +176,61 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: size
       INTEGER                                            :: ncpu
 
-      ncpu = ((size + settings_redistribute%a*settings_redistribute%x - 1)/ &
-              (settings_redistribute%a*settings_redistribute%x))*settings_redistribute%a
+      INTEGER(KIND=int_8)                                :: ax, ncpu8
+
+      ax = INT(settings_redistribute%a, KIND=int_8)*INT(settings_redistribute%x, KIND=int_8)
+      ncpu8 = ((INT(size, KIND=int_8) + ax - 1_int_8)/ax)*INT(settings_redistribute%a, KIND=int_8)
+      ncpu = INT(MIN(ncpu8, INT(HUGE(0), KIND=int_8)))
 
    END FUNCTION cp_fm_diag_get_optimal_ncpu
 
 #if defined(__parallel)
+! **************************************************************************************************
+!> \brief  Checks whether the square BLACS grid created for npe ranks leaves any empty column or
+!>         row for a square matrix of order nglobal with block size nblock.
+!> \param  npe     candidate number of MPI ranks
+!> \param  nglobal global matrix order
+!> \param  nblock  block size (row and column)
+!> \return .TRUE. if any BLACS grid column or row has zero local elements
+! **************************************************************************************************
+   FUNCTION cp_fm_blacs_has_zero_column(npe, nglobal, nblock) RESULT(has_zero)
+      INTEGER, INTENT(IN)                                :: npe, nglobal, nblock
+      LOGICAL                                            :: has_zero
+
+      INTEGER                                            :: gcd_max, ipe, jpe, npcol, nprow
+      INTEGER, EXTERNAL                                  :: numroc
+
+      has_zero = .FALSE.
+      IF (npe <= 1) RETURN
+
+      ! Match cp_blacs_env.F:cp_blacs_env_create_low (BLACS_GRID_SQUARE)
+      gcd_max = -1
+      nprow = 1
+      npcol = npe
+      DO ipe = 1, CEILING(SQRT(REAL(npe, dp)))
+         jpe = npe/ipe
+         IF (ipe*jpe /= npe) CYCLE
+         IF (gcd(ipe, jpe) >= gcd_max) THEN
+            nprow = ipe
+            npcol = jpe
+            gcd_max = gcd(ipe, jpe)
+         END IF
+      END DO
+
+      DO ipe = 0, npcol - 1
+         IF (numroc(nglobal, nblock, ipe, 0, npcol) == 0) THEN
+            has_zero = .TRUE.
+            RETURN
+         END IF
+      END DO
+      DO ipe = 0, nprow - 1
+         IF (numroc(nglobal, nblock, ipe, 0, nprow) == 0) THEN
+            has_zero = .TRUE.
+            RETURN
+         END IF
+      END DO
+
+   END FUNCTION cp_fm_blacs_has_zero_column
 ! **************************************************************************************************
 !> \brief  Determines the largest number of CPUs a matrix can be distributed on without any of the
 !>         processors getting a zero-width column (currently only needed for ELPA).
@@ -283,7 +333,8 @@ CONTAINS
 #if defined(__parallel)
       REAL(KIND=dp)                            :: fake_local_data(1, 1)
       INTEGER                                  :: fake_descriptor(9), mepos_old, &
-                                                  io_unit, ngroups, ncol_block, blksize, nrow_block
+                                                  io_unit, ngroups, ncol_block, blksize, nrow_block, &
+                                                  ncpu_cand
       TYPE(cp_fm_struct_type), POINTER         :: fm_struct_new
       TYPE(mp_para_env_type), POINTER          :: para_env
       TYPE(cp_logger_type), POINTER            :: logger
@@ -326,25 +377,6 @@ CONTAINS
          ! with ELPA we don't have to redistribute if not necessary (scales, unlike ScaLAPACK)
          rdinfo%num_pe_new = rdinfo%num_pe_old
 
-         ! BUT: Diagonalization with ELPA fails when a processor column has zero width
-         ! Determine the maximum number of CPUs the matrix can be distributed without zero-width columns
-         ! for the current block size.
-         rdinfo%num_pe_max_nz_col = cp_fm_max_ncpu_non_zero_column(matrix)
-
-         ! if the user wants to redistribute to the ScaLAPACK optimal number of CPUs anyway, let him if it's safe.
-         IF (settings_redistribute%elpa_force_redistribute .AND. rdinfo%num_pe_opt < rdinfo%num_pe_max_nz_col) THEN
-            ! Use heuristics to determine the need for redistribution (when num_pe_opt is smaller than the safe maximum)
-            ! in this case we can also take the block size used for ScaLAPACK
-            rdinfo%num_pe_new = rdinfo%num_pe_opt
-         ELSE IF (rdinfo%num_pe_old > rdinfo%num_pe_max_nz_col) THEN
-            ! Otherwise, only redistribute if we have to
-            rdinfo%num_pe_new = rdinfo%num_pe_max_nz_col
-            ! do NOT let cp_fm_struct_create automatically adjust the block size because the
-            ! calculated number of processors such that no block has 0 columns wouldn't match (see #578):
-            ! if the automatically chosen block size is larger than the present one we would still end
-            ! up with empty processors
-         END IF
-
          CALL cp_fm_get_info(matrix, ncol_block=ncol_block, nrow_block=nrow_block)
 
          ! On GPUs, ELPA requires the block size to be a power of 2
@@ -354,6 +386,30 @@ CONTAINS
          END DO
          nrow_block = blksize
          ncol_block = blksize
+
+         ! BUT: Diagonalization with ELPA fails when a processor column has zero width
+         ! Determine the maximum number of CPUs the matrix can be distributed without zero-width columns
+         ! for the current block size.
+         rdinfo%num_pe_max_nz_col = cp_fm_max_ncpu_non_zero_column(matrix)
+
+         ! if the user wants to redistribute to the ScaLAPACK optimal number of CPUs anyway, let him if it's safe.
+         IF (settings_redistribute%elpa_force_redistribute .AND. rdinfo%num_pe_opt < rdinfo%num_pe_max_nz_col) THEN
+            ! Column non-emptiness is non-monotonic in rank count (e.g. prime npe gives a 1 x npe
+            ! BLACS grid). Validate the candidate square BLACS layout with NUMROC and shrink if needed.
+            ncpu_cand = MAX(1, rdinfo%num_pe_opt)
+            DO WHILE (ncpu_cand > 1)
+               IF (.NOT. cp_fm_blacs_has_zero_column(ncpu_cand, rdinfo%matrix_order, ncol_block)) EXIT
+               ncpu_cand = ncpu_cand - 1
+            END DO
+            rdinfo%num_pe_new = ncpu_cand
+         ELSE IF (rdinfo%num_pe_old > rdinfo%num_pe_max_nz_col) THEN
+            ! Otherwise, only redistribute if we have to
+            rdinfo%num_pe_new = rdinfo%num_pe_max_nz_col
+            ! do NOT let cp_fm_struct_create automatically adjust the block size because the
+            ! calculated number of processors such that no block has 0 columns wouldn't match (see #578):
+            ! if the automatically chosen block size is larger than the present one we would still end
+            ! up with empty processors
+         END IF
       END IF
 
       ! finally, only redistribute if we're going to use less CPUs than before or changed the block size
