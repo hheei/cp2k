@@ -595,6 +595,37 @@ static inline void __attribute__((always_inline)) ortho_cxy_to_grid_low(
 }
 
 /*******************************************************************************
+ * \brief Loop over grid index j of ortho_cxy_to_grid, to be inlined for low
+ *        values of lp so that the size of cx is a compile-time constant.
+ ******************************************************************************/
+static inline void __attribute__((always_inline)) ortho_cxy_to_grid_lines(
+    const int lp, const int jstart, const int kg1, const int kg2,
+    const int cmax, const double pol[3][lp + 1][2 * cmax + 1],
+    const int map[3][2 * cmax + 1], const int sections[3][2 * cmax + 1],
+    const int npts_local[3], int **sphere_bounds_iter, double *cx,
+    GRID_CONST_WHEN_COLLOCATE double *cxy,
+    GRID_CONST_WHEN_INTEGRATE double *grid) {
+
+  for (int j1 = jstart; j1 <= 0; j1++) {
+    const int j2 = 1 - j1;
+    const int jg1 = map[1][j1 + cmax];
+    const int jg2 = map[1][j2 + cmax];
+
+#if (!GRID_DO_COLLOCATE)
+    // integrate: cx accumulates over all sections of the i loop, hence it is
+    // reset for every j1. A fixed-size loop avoids a library memset call.
+    for (int m = 0; m < 4 * (lp + 1); m++) {
+      cx[m] = 0.0;
+    }
+#endif
+
+    ortho_cxy_to_grid_low(lp, j1, j2, kg1, kg2, jg1, jg2, cmax, pol, map,
+                          sections, npts_local, sphere_bounds_iter, cx, cxy,
+                          grid);
+  }
+}
+
+/*******************************************************************************
  * \brief Collocates coefficients C_xy onto the grid for orthorhombic case.
  * \author Ole Schuett
  ******************************************************************************/
@@ -611,33 +642,69 @@ static inline void ortho_cxy_to_grid(
   // the formular distance=(2*index-1)/2.
 
   const int jstart = *((*sphere_bounds_iter)++);
-  const size_t cx_size = (lp + 1) * 4;
-  double cx[cx_size];
-  for (int j1 = jstart; j1 <= 0; j1++) {
-    const int j2 = 1 - j1;
-    const int jg1 = map[1][j1 + cmax];
-    const int jg2 = map[1][j2 + cmax];
+  double cx[(lp + 1) * 4];
 
-#if (!GRID_DO_COLLOCATE)
-    memset(cx, 0, cx_size * sizeof(double));
-#endif
-
-    // Generate separate branches for low values of lp gives up to 30% speedup.
-    if (lp <= GRID_MAX_LP_OPTIMIZED) {
-      GRID_PRAGMA_UNROLL(GRID_MAX_LP_OPTIMIZED + 1)
-      for (int ilp = 0; ilp <= GRID_MAX_LP_OPTIMIZED; ilp++) {
-        if (lp == ilp) {
-          ortho_cxy_to_grid_low(ilp, j1, j2, kg1, kg2, jg1, jg2, cmax, pol, map,
-                                sections, npts_local, sphere_bounds_iter, cx,
-                                cxy, grid);
-        }
+  // Generate separate branches for low values of lp gives up to 30% speedup.
+#define GRID_ORTHO_CXY_LINES(LP)                                               \
+  ortho_cxy_to_grid_lines(LP, jstart, kg1, kg2, cmax, pol, map, sections,      \
+                          npts_local, sphere_bounds_iter, cx, cxy, grid)
+#if (GRID_DO_COLLOCATE)
+  // collocate
+  if (lp <= GRID_MAX_LP_OPTIMIZED) {
+    GRID_PRAGMA_UNROLL(GRID_MAX_LP_OPTIMIZED + 1)
+    for (int ilp = 0; ilp <= GRID_MAX_LP_OPTIMIZED; ilp++) {
+      if (lp == ilp) {
+        GRID_ORTHO_CXY_LINES(ilp);
       }
-    } else {
-      ortho_cxy_to_grid_low(lp, j1, j2, kg1, kg2, jg1, jg2, cmax, pol, map,
-                            sections, npts_local, sphere_bounds_iter, cx, cxy,
-                            grid);
     }
+  } else {
+    GRID_ORTHO_CXY_LINES(lp);
   }
+#else
+  // integrate: an explicit switch guarantees with every compiler that lp, and
+  // hence the size of cx to be zeroed per j1, is a compile-time constant. An
+  // unrolled dispatch loop may be left rolled (e.g. by Clang), which leaves a
+  // library memset call in the loop over j1.
+#if GRID_MAX_LP_OPTIMIZED != 9
+#error "Update the lp dispatch in ortho_cxy_to_grid."
+#endif
+  switch (lp) {
+  case 0:
+    GRID_ORTHO_CXY_LINES(0);
+    break;
+  case 1:
+    GRID_ORTHO_CXY_LINES(1);
+    break;
+  case 2:
+    GRID_ORTHO_CXY_LINES(2);
+    break;
+  case 3:
+    GRID_ORTHO_CXY_LINES(3);
+    break;
+  case 4:
+    GRID_ORTHO_CXY_LINES(4);
+    break;
+  case 5:
+    GRID_ORTHO_CXY_LINES(5);
+    break;
+  case 6:
+    GRID_ORTHO_CXY_LINES(6);
+    break;
+  case 7:
+    GRID_ORTHO_CXY_LINES(7);
+    break;
+  case 8:
+    GRID_ORTHO_CXY_LINES(8);
+    break;
+  case 9:
+    GRID_ORTHO_CXY_LINES(9);
+    break;
+  default:
+    GRID_ORTHO_CXY_LINES(lp);
+    break;
+  }
+#endif
+#undef GRID_ORTHO_CXY_LINES
 }
 
 /*******************************************************************************
@@ -771,11 +838,21 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
       (const double(*)[lp + 1][2 * cmax + 1]) pol_mutable;
 
   // Precompute mapping from cube to grid indices for each direction
+  // The first index is wrapped once, the remaining ones are stepped without
+  // integer divisions; this also handles multiple wraps if 2*cmax+1 > npts.
   int map_mutable[3][2 * cmax + 1];
   for (int i = 0; i < 3; i++) {
-    for (int k = -cmax; k <= +cmax; k++) {
-      map_mutable[i][k + cmax] =
-          modulo(cubecenter[i] + k - shift_local[i], npts_global[i]);
+    const int npts = npts_global[i];
+    const int64_t first =
+        (int64_t)cubecenter[i] - (int64_t)cmax - (int64_t)shift_local[i];
+    int64_t first_wrapped = first % npts;
+    if (first_wrapped < 0) {
+      first_wrapped += npts;
+    }
+    int idx = (int)first_wrapped; // == modulo(cubecenter - cmax - shift, npts)
+    for (int k = 0; k <= 2 * cmax; k++) {
+      map_mutable[i][k] = idx;
+      idx = (idx + 1 == npts) ? 0 : idx + 1;
     }
   }
   const int(*map)[2 * cmax + 1] = (const int(*)[2 * cmax + 1]) map_mutable;
@@ -1055,30 +1132,37 @@ static inline void general_cijk_to_cij(const int lp, const double dk,
  * \brief Precompute mapping of grid indices and its homogeneous sections.
  * \author Ole Schuett
  ******************************************************************************/
-static inline void
+static inline bool
 general_precompute_mapping(const int index_min, const int index_max,
                            const int shift_local, const int npts_global,
                            const int bounds[2], int map[], int sections[]) {
 
   // Precompute mapping from continous grid indices to pbc wraped.
+  bool any_inbounds = false;
   for (int k = index_min; k <= index_max; k++) {
     const int kg = modulo(k - shift_local, npts_global);
     if (bounds[0] <= kg && kg <= bounds[1]) {
       map[k - index_min] = kg;
+      any_inbounds = true;
     } else {
       map[k - index_min] = INT_MIN; // out of bounds - not mapped
     }
   }
 
   // Precompute length of sections with homogeneous cube to grid mapping.
+  // A section is either a run of consecutive in-bounds grid indices or a run
+  // of out-of-bounds indices. The comparison never evaluates INT_MIN - 1.
   const int range = index_max - index_min + 1;
-  for (int kg = range - 1; kg >= 0; kg--) {
-    if (kg == range - 1 || map[kg] != map[kg + 1] - 1) {
-      sections[kg] = 0;
-    } else {
-      sections[kg] = sections[kg + 1] + 1;
+  if (range > 0) {
+    sections[range - 1] = 0;
+    for (int kg = range - 2; kg >= 0; --kg) {
+      const int a = map[kg];
+      const int b = map[kg + 1];
+      const bool same = (a < 0) ? (b < 0) : (b >= 0 && a == b - 1);
+      sections[kg] = same ? sections[kg + 1] + 1 : 0;
     }
   }
+  return any_inbounds;
 }
 
 /*******************************************************************************
@@ -1196,16 +1280,25 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
   // Precompute mappings
   const int range_i = index_max[0] - index_min[0] + 1;
   int map_i[range_i], sections_i[range_i];
-  general_precompute_mapping(index_min[0], index_max[0], shift_local[0],
-                             npts_global[0], bounds_i, map_i, sections_i);
+  const bool inbounds_i =
+      general_precompute_mapping(index_min[0], index_max[0], shift_local[0],
+                                 npts_global[0], bounds_i, map_i, sections_i);
   const int range_j = index_max[1] - index_min[1] + 1;
   int map_j[range_j], sections_j[range_j];
-  general_precompute_mapping(index_min[1], index_max[1], shift_local[1],
-                             npts_global[1], bounds_j, map_j, sections_j);
+  const bool inbounds_j =
+      general_precompute_mapping(index_min[1], index_max[1], shift_local[1],
+                                 npts_global[1], bounds_j, map_j, sections_j);
   const int range_k = index_max[2] - index_min[2] + 1;
   int map_k[range_k], sections_k[range_k];
-  general_precompute_mapping(index_min[2], index_max[2], shift_local[2],
-                             npts_global[2], bounds_k, map_k, sections_k);
+  const bool inbounds_k =
+      general_precompute_mapping(index_min[2], index_max[2], shift_local[2],
+                                 npts_global[2], bounds_k, map_k, sections_k);
+
+  // Nothing to do if the cube misses the local bounds along any axis. This
+  // leaves touched_z unchanged, as no Z-plane would receive a contribution.
+  if (!inbounds_i || !inbounds_j || !inbounds_k) {
+    return;
+  }
 
   // Precompute exponentials
   double exp_ij[range_i * range_j];
