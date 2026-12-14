@@ -1526,4 +1526,768 @@ void cp2k_vdw_accum_pot_plane_b8(
                           dq0_drho, dq0_dgradrho, bin8, u_pl, potential, hpot);
 }
 
+/*******************************************************************************
+ * \brief Vectorized get_q0_on_grid_vdw kernel (Dion eqs. 11-12, Soler eq. 5)
+ *        for DRSLL and LMKLL non-local vdW-DF functionals.
+ *
+ *        Replaces 2x pow(..., 1/3) with 1x cbrt(rho) + exact r_s identity,
+ *        reuses log(1 + 1/LDA_2) and exp(-exponent), eliminates all runtime
+ *        divisions in the m_cut = 12 saturation polynomial, and skips all-
+ *        vacuum vector chunks (rho < epsr) without loading gradients.
+ ******************************************************************************/
+
+#define VDW_PI 3.14159265358979323846264338
+#define VDW_C_KF 3.09366772628013598e+00   // (3*pi^2)^(1/3)
+#define VDW_C_RS 6.20350490899399976e-01   // (3/(4*pi))^(1/3)
+#define VDW_CBRT2 1.25992104989487319e+00  // 2^(1/3)
+#define VDW_CBRT4 1.58740105196819958e+00  // 4^(1/3)
+#define VDW_INV_LN2 1.44269504088896339e+00
+#define VDW_LN2_HI 6.93147180485539138e-01 // bottom 20 mantissa bits zero
+#define VDW_LN2_LO 7.44061711001239685e-11
+#define VDW_LDA_A 0.031091
+#define VDW_LDA_A1 0.2137
+#define VDW_LDA_B1 7.5957
+#define VDW_LDA_B2 3.5876
+#define VDW_LDA_B3 1.6382
+#define VDW_LDA_B4 0.49294
+
+// Degree-5 Chebyshev approximation of m^(1/3) on [1, 2]; max rel err < 1.8e-6,
+// refined to <= 2 ULP by one Halley iteration on m in [1, 2).
+#define VDW_CBRT_P0 4.75146936240594231e-01
+#define VDW_CBRT_P1 8.31743144241996801e-01
+#define VDW_CBRT_P2 (-4.60297726761411674e-01)
+#define VDW_CBRT_P3 1.96654797007998539e-01
+#define VDW_CBRT_P4 (-4.83183206797737838e-02)
+#define VDW_CBRT_P5 5.07295332502621932e-03
+
+// Degree-6 Chebyshev approximation of (log((1+s)/(1-s))/(2*s) - 1)/w on
+// w = s^2 in [0, (3 - 2*sqrt(2))^2]; max error <= 2 ULP on [sqrt(0.5), sqrt(2)].
+#define VDW_LOG_P0 3.33333333333333259e-01
+#define VDW_LOG_P1 1.99999999999551148e-01
+#define VDW_LOG_P2 1.42857143127516462e-01
+#define VDW_LOG_P3 1.11111055182857757e-01
+#define VDW_LOG_P4 9.09145090015862356e-02
+#define VDW_LOG_P5 7.66560092188171838e-02
+#define VDW_LOG_P6 7.31176284758713740e-02
+
+// Degree-13 Taylor polynomial of exp(r) on [-ln(2)/2, ln(2)/2]; max error <= 1 ULP.
+#define VDW_EXP_C2 (1.0 / 2.0)
+#define VDW_EXP_C3 (1.0 / 6.0)
+#define VDW_EXP_C4 (1.0 / 24.0)
+#define VDW_EXP_C5 (1.0 / 120.0)
+#define VDW_EXP_C6 (1.0 / 720.0)
+#define VDW_EXP_C7 (1.0 / 5040.0)
+#define VDW_EXP_C8 (1.0 / 40320.0)
+#define VDW_EXP_C9 (1.0 / 362880.0)
+#define VDW_EXP_C10 (1.0 / 3628800.0)
+#define VDW_EXP_C11 (1.0 / 39916800.0)
+#define VDW_EXP_C12 (1.0 / 479001600.0)
+#define VDW_EXP_C13 (1.0 / 6227020800.0)
+
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
+#if defined(__GNUC__)
+__attribute__((noinline, cold))
+#endif
+static void vdw_math_fixup(const double *xin, double *rout,
+                           const unsigned mask, const int nlane,
+                           double (*fn)(double)) {
+  for (int l = 0; l < nlane; l++) {
+    if ((mask >> l) & 1U) {
+      rout[l] = fn(xin[l]);
+    }
+  }
+}
+#endif
+
+#if defined(__AVX512F__)
+
+static inline __m512d vdw_cbrt_avx512(const __m512d x) {
+  const __m512i bits = _mm512_castpd_si512(x);
+  const __m512i eu = _mm512_srli_epi64(bits, 52);
+  const __mmask8 m_ok =
+      _mm512_cmpgt_epi64_mask(eu, _mm512_setzero_si512()) &
+      _mm512_cmpgt_epi64_mask(_mm512_set1_epi64(2047), eu);
+  const __mmask8 m_spec = (__mmask8)(~m_ok);
+
+  // Mantissa m in [1, 2)
+  const __m512i m_bits = _mm512_or_si512(
+      _mm512_and_si512(bits, _mm512_set1_epi64(0x000FFFFFFFFFFFFFLL)),
+      _mm512_set1_epi64(0x3FF0000000000000LL));
+  const __m512d m = _mm512_castsi512_pd(m_bits);
+
+  // Initial degree-5 polynomial on [1, 2)
+  const __m512d m2 = _mm512_mul_pd(m, m);
+  const __m512d m4 = _mm512_mul_pd(m2, m2);
+  const __m512d p01 = _mm512_fmadd_pd(_mm512_set1_pd(VDW_CBRT_P1), m,
+                                      _mm512_set1_pd(VDW_CBRT_P0));
+  const __m512d p23 = _mm512_fmadd_pd(_mm512_set1_pd(VDW_CBRT_P3), m,
+                                      _mm512_set1_pd(VDW_CBRT_P2));
+  const __m512d p45 = _mm512_fmadd_pd(_mm512_set1_pd(VDW_CBRT_P5), m,
+                                      _mm512_set1_pd(VDW_CBRT_P4));
+  __m512d y = _mm512_fmadd_pd(m4, p45, _mm512_fmadd_pd(m2, p23, p01));
+
+  // One Halley iteration on m in [1, 2): y *= (y^3 + 2m) / (2y^3 + m)
+  const __m512d y3 = _mm512_mul_pd(_mm512_mul_pd(y, y), y);
+  const __m512d two = _mm512_set1_pd(2.0);
+  const __m512d num = _mm512_fmadd_pd(two, m, y3);
+  const __m512d den = _mm512_fmadd_pd(two, y3, m);
+  y = _mm512_mul_pd(y, _mm512_div_pd(num, den));
+
+  // Exact biased exponent division by 3 (1023 = 3 * 341): eu = 3*q + r
+  const __m512i eu_safe = _mm512_mask_mov_epi64(_mm512_set1_epi64(1023), m_ok, eu);
+  const __m512i q = _mm512_srli_epi64(
+      _mm512_mullo_epi32(eu_safe, _mm512_set1_epi64(21846)), 16);
+  const __m512i q3 = _mm512_add_epi64(_mm512_slli_epi64(q, 1), q);
+  const __m512i r = _mm512_sub_epi64(eu_safe, q3);
+  const __m512d scale_r = _mm512_permutexvar_pd(
+      r, _mm512_setr_pd(1.0, VDW_CBRT2, VDW_CBRT4, 1.0, 1.0, 1.0, 1.0, 1.0));
+  const __m512d pow2q = _mm512_castsi512_pd(
+      _mm512_slli_epi64(_mm512_add_epi64(q, _mm512_set1_epi64(682)), 52));
+  __m512d res = _mm512_mul_pd(_mm512_mul_pd(y, scale_r), pow2q);
+
+  if (__builtin_expect(m_spec != 0, 0)) {
+    double xin[8], rout[8];
+    _mm512_storeu_pd(xin, x);
+    _mm512_storeu_pd(rout, res);
+    vdw_math_fixup(xin, rout, (unsigned)m_spec, 8, cbrt);
+    res = _mm512_loadu_pd(rout);
+  }
+  return res;
+}
+
+static inline __m512d vdw_log_avx512(const __m512d u) {
+  const __m512i bits = _mm512_castpd_si512(u);
+  const __m512i eu = _mm512_srli_epi64(bits, 52);
+  const __mmask8 m_ok =
+      _mm512_cmpgt_epi64_mask(eu, _mm512_setzero_si512()) &
+      _mm512_cmpgt_epi64_mask(_mm512_set1_epi64(2047), eu);
+  const __mmask8 m_spec = (__mmask8)(~m_ok);
+
+  // Branchless range reduction to m in [sqrt(0.5), sqrt(2)]
+  const __m512i adj =
+      _mm512_add_epi64(bits, _mm512_set1_epi64(0x00095F619980C433LL));
+  const __m512i e_adj = _mm512_srli_epi64(adj, 52);
+  const __m512d e_d = _mm512_sub_pd(
+      _mm512_castsi512_pd(
+          _mm512_or_si512(e_adj, _mm512_set1_epi64(0x4330000000000000LL))),
+      _mm512_set1_pd(4503599627371519.0)); // 2^52 + 1023
+  const __m512d m = _mm512_castsi512_pd(_mm512_add_epi64(
+      _mm512_and_si512(adj, _mm512_set1_epi64(0x000FFFFFFFFFFFFFLL)),
+      _mm512_set1_epi64(0x3FE6A09E667F3BCDLL)));
+
+  const __m512d one = _mm512_set1_pd(1.0);
+  const __m512d s = _mm512_div_pd(_mm512_sub_pd(m, one), _mm512_add_pd(m, one));
+  const __m512d w = _mm512_mul_pd(s, s);
+  const __m512d w2 = _mm512_mul_pd(w, w);
+  const __m512d w4 = _mm512_mul_pd(w2, w2);
+
+  const __m512d q01 = _mm512_fmadd_pd(_mm512_set1_pd(VDW_LOG_P1), w,
+                                      _mm512_set1_pd(VDW_LOG_P0));
+  const __m512d q23 = _mm512_fmadd_pd(_mm512_set1_pd(VDW_LOG_P3), w,
+                                      _mm512_set1_pd(VDW_LOG_P2));
+  const __m512d q45 = _mm512_fmadd_pd(_mm512_set1_pd(VDW_LOG_P5), w,
+                                      _mm512_set1_pd(VDW_LOG_P4));
+  const __m512d q456 =
+      _mm512_fmadd_pd(_mm512_set1_pd(VDW_LOG_P6), w2, q45);
+  const __m512d poly =
+      _mm512_fmadd_pd(w4, q456, _mm512_fmadd_pd(w2, q23, q01));
+
+  const __m512d s2 = _mm512_add_pd(s, s);
+  const __m512d lo = _mm512_fmadd_pd(
+      e_d, _mm512_set1_pd(VDW_LN2_LO),
+      _mm512_fmadd_pd(_mm512_mul_pd(s2, w), poly, s2));
+  __m512d res = _mm512_fmadd_pd(e_d, _mm512_set1_pd(VDW_LN2_HI), lo);
+
+  if (__builtin_expect(m_spec != 0, 0)) {
+    double uin[8], rout[8];
+    _mm512_storeu_pd(uin, u);
+    _mm512_storeu_pd(rout, res);
+    vdw_math_fixup(uin, rout, (unsigned)m_spec, 8, log);
+    res = _mm512_loadu_pd(rout);
+  }
+  return res;
+}
+
+static inline __m512d vdw_exp_avx512(const __m512d x) {
+  const __mmask8 m_under =
+      _mm512_cmp_pd_mask(x, _mm512_set1_pd(-746.0), _CMP_LE_OQ);
+  const __mmask8 m_norm =
+      _mm512_cmp_pd_mask(x, _mm512_set1_pd(-708.0), _CMP_GE_OQ) &
+      _mm512_cmp_pd_mask(x, _mm512_set1_pd(708.0), _CMP_LE_OQ);
+  const __mmask8 m_spec = (__mmask8)(~(m_under | m_norm));
+
+  // Zero out non-normal lanes so rounding/cvtpd_epi32 never sees out-of-range x
+  const __m512d xc = _mm512_maskz_mov_pd(m_norm, x);
+  const __m512d k = _mm512_roundscale_pd(
+      _mm512_mul_pd(xc, _mm512_set1_pd(VDW_INV_LN2)),
+      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m512d r = _mm512_fnmadd_pd(k, _mm512_set1_pd(VDW_LN2_HI), xc);
+  r = _mm512_fnmadd_pd(k, _mm512_set1_pd(VDW_LN2_LO), r);
+
+  const __m512d r2 = _mm512_mul_pd(r, r);
+  const __m512d r4 = _mm512_mul_pd(r2, r2);
+  const __m512d r8 = _mm512_mul_pd(r4, r4);
+  const __m512d p0 = _mm512_fmadd_pd(
+      r2,
+      _mm512_fmadd_pd(_mm512_set1_pd(VDW_EXP_C3), r, _mm512_set1_pd(VDW_EXP_C2)),
+      r);
+  const __m512d p1 = _mm512_fmadd_pd(
+      r2,
+      _mm512_fmadd_pd(_mm512_set1_pd(VDW_EXP_C7), r, _mm512_set1_pd(VDW_EXP_C6)),
+      _mm512_fmadd_pd(_mm512_set1_pd(VDW_EXP_C5), r, _mm512_set1_pd(VDW_EXP_C4)));
+  const __m512d p2 = _mm512_fmadd_pd(
+      r2,
+      _mm512_fmadd_pd(_mm512_set1_pd(VDW_EXP_C11), r, _mm512_set1_pd(VDW_EXP_C10)),
+      _mm512_fmadd_pd(_mm512_set1_pd(VDW_EXP_C9), r, _mm512_set1_pd(VDW_EXP_C8)));
+  const __m512d p3 = _mm512_fmadd_pd(_mm512_set1_pd(VDW_EXP_C13), r,
+                                     _mm512_set1_pd(VDW_EXP_C12));
+  const __m512d poly = _mm512_add_pd(
+      _mm512_set1_pd(1.0),
+      _mm512_fmadd_pd(r8, _mm512_fmadd_pd(r4, p3, p2),
+                      _mm512_fmadd_pd(r4, p1, p0)));
+
+  const __m512i ki = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(k));
+  const __m512d pow2k = _mm512_castsi512_pd(
+      _mm512_slli_epi64(_mm512_add_epi64(ki, _mm512_set1_epi64(1023)), 52));
+  __m512d res = _mm512_maskz_mov_pd((__mmask8)(~m_under),
+                                    _mm512_mul_pd(poly, pow2k));
+
+  if (__builtin_expect(m_spec != 0, 0)) {
+    double xin[8], rout[8];
+    _mm512_storeu_pd(xin, x);
+    _mm512_storeu_pd(rout, res);
+    vdw_math_fixup(xin, rout, (unsigned)m_spec, 8, exp);
+    res = _mm512_loadu_pd(rout);
+  }
+  return res;
+}
+
+#elif defined(__AVX2__) && defined(__FMA__)
+
+static inline __m256d vdw_cbrt_avx2(const __m256d x) {
+  const __m256i bits = _mm256_castpd_si256(x);
+  const __m256i eu = _mm256_srli_epi64(bits, 52);
+  const __m256i m_ok_i = _mm256_and_si256(
+      _mm256_cmpgt_epi64(eu, _mm256_setzero_si256()),
+      _mm256_cmpgt_epi64(_mm256_set1_epi64x(2047), eu));
+  const int ok_bits = _mm256_movemask_pd(_mm256_castsi256_pd(m_ok_i));
+
+  const __m256i m_bits = _mm256_or_si256(
+      _mm256_and_si256(bits, _mm256_set1_epi64x(0x000FFFFFFFFFFFFFLL)),
+      _mm256_set1_epi64x(0x3FF0000000000000LL));
+  const __m256d m = _mm256_castsi256_pd(m_bits);
+
+  const __m256d m2 = _mm256_mul_pd(m, m);
+  const __m256d m4 = _mm256_mul_pd(m2, m2);
+  const __m256d p01 = _mm256_fmadd_pd(_mm256_set1_pd(VDW_CBRT_P1), m,
+                                      _mm256_set1_pd(VDW_CBRT_P0));
+  const __m256d p23 = _mm256_fmadd_pd(_mm256_set1_pd(VDW_CBRT_P3), m,
+                                      _mm256_set1_pd(VDW_CBRT_P2));
+  const __m256d p45 = _mm256_fmadd_pd(_mm256_set1_pd(VDW_CBRT_P5), m,
+                                      _mm256_set1_pd(VDW_CBRT_P4));
+  __m256d y = _mm256_fmadd_pd(m4, p45, _mm256_fmadd_pd(m2, p23, p01));
+
+  const __m256d y3 = _mm256_mul_pd(_mm256_mul_pd(y, y), y);
+  const __m256d two = _mm256_set1_pd(2.0);
+  const __m256d num = _mm256_fmadd_pd(two, m, y3);
+  const __m256d den = _mm256_fmadd_pd(two, y3, m);
+  y = _mm256_mul_pd(y, _mm256_div_pd(num, den));
+
+  const __m256i eu_safe = _mm256_or_si256(
+      _mm256_and_si256(m_ok_i, eu),
+      _mm256_andnot_si256(m_ok_i, _mm256_set1_epi64x(1023)));
+  const __m256i q = _mm256_srli_epi64(
+      _mm256_mullo_epi32(eu_safe, _mm256_set1_epi64x(21846)), 16);
+  const __m256i q3 = _mm256_add_epi64(_mm256_slli_epi64(q, 1), q);
+  const __m256i r = _mm256_sub_epi64(eu_safe, q3);
+  const __m256d m_r1 =
+      _mm256_castsi256_pd(_mm256_cmpeq_epi64(r, _mm256_set1_epi64x(1)));
+  const __m256d m_r2 =
+      _mm256_castsi256_pd(_mm256_cmpeq_epi64(r, _mm256_set1_epi64x(2)));
+  __m256d scale_r =
+      _mm256_blendv_pd(_mm256_set1_pd(1.0), _mm256_set1_pd(VDW_CBRT2), m_r1);
+  scale_r = _mm256_blendv_pd(scale_r, _mm256_set1_pd(VDW_CBRT4), m_r2);
+  const __m256d pow2q = _mm256_castsi256_pd(
+      _mm256_slli_epi64(_mm256_add_epi64(q, _mm256_set1_epi64x(682)), 52));
+  __m256d res = _mm256_mul_pd(_mm256_mul_pd(y, scale_r), pow2q);
+
+  if (__builtin_expect(ok_bits != 0xF, 0)) {
+    double xin[4], rout[4];
+    _mm256_storeu_pd(xin, x);
+    _mm256_storeu_pd(rout, res);
+    vdw_math_fixup(xin, rout, (unsigned)(~ok_bits & 0xF), 4, cbrt);
+    res = _mm256_loadu_pd(rout);
+  }
+  return res;
+}
+
+static inline __m256d vdw_log_avx2(const __m256d u) {
+  const __m256i bits = _mm256_castpd_si256(u);
+  const __m256i eu = _mm256_srli_epi64(bits, 52);
+  const __m256i m_ok_i = _mm256_and_si256(
+      _mm256_cmpgt_epi64(eu, _mm256_setzero_si256()),
+      _mm256_cmpgt_epi64(_mm256_set1_epi64x(2047), eu));
+  const int ok_bits = _mm256_movemask_pd(_mm256_castsi256_pd(m_ok_i));
+
+  const __m256i adj =
+      _mm256_add_epi64(bits, _mm256_set1_epi64x(0x00095F619980C433LL));
+  const __m256i e_adj = _mm256_srli_epi64(adj, 52);
+  const __m256d e_d = _mm256_sub_pd(
+      _mm256_castsi256_pd(
+          _mm256_or_si256(e_adj, _mm256_set1_epi64x(0x4330000000000000LL))),
+      _mm256_set1_pd(4503599627371519.0));
+  const __m256d m = _mm256_castsi256_pd(_mm256_add_epi64(
+      _mm256_and_si256(adj, _mm256_set1_epi64x(0x000FFFFFFFFFFFFFLL)),
+      _mm256_set1_epi64x(0x3FE6A09E667F3BCDLL)));
+
+  const __m256d one = _mm256_set1_pd(1.0);
+  const __m256d s = _mm256_div_pd(_mm256_sub_pd(m, one), _mm256_add_pd(m, one));
+  const __m256d w = _mm256_mul_pd(s, s);
+  const __m256d w2 = _mm256_mul_pd(w, w);
+  const __m256d w4 = _mm256_mul_pd(w2, w2);
+
+  const __m256d q01 = _mm256_fmadd_pd(_mm256_set1_pd(VDW_LOG_P1), w,
+                                      _mm256_set1_pd(VDW_LOG_P0));
+  const __m256d q23 = _mm256_fmadd_pd(_mm256_set1_pd(VDW_LOG_P3), w,
+                                      _mm256_set1_pd(VDW_LOG_P2));
+  const __m256d q45 = _mm256_fmadd_pd(_mm256_set1_pd(VDW_LOG_P5), w,
+                                      _mm256_set1_pd(VDW_LOG_P4));
+  const __m256d q456 =
+      _mm256_fmadd_pd(_mm256_set1_pd(VDW_LOG_P6), w2, q45);
+  const __m256d poly =
+      _mm256_fmadd_pd(w4, q456, _mm256_fmadd_pd(w2, q23, q01));
+
+  const __m256d s2 = _mm256_add_pd(s, s);
+  const __m256d lo = _mm256_fmadd_pd(
+      e_d, _mm256_set1_pd(VDW_LN2_LO),
+      _mm256_fmadd_pd(_mm256_mul_pd(s2, w), poly, s2));
+  __m256d res = _mm256_fmadd_pd(e_d, _mm256_set1_pd(VDW_LN2_HI), lo);
+
+  if (__builtin_expect(ok_bits != 0xF, 0)) {
+    double uin[4], rout[4];
+    _mm256_storeu_pd(uin, u);
+    _mm256_storeu_pd(rout, res);
+    vdw_math_fixup(uin, rout, (unsigned)(~ok_bits & 0xF), 4, log);
+    res = _mm256_loadu_pd(rout);
+  }
+  return res;
+}
+
+static inline __m256d vdw_exp_avx2(const __m256d x) {
+  const __m256d m_under =
+      _mm256_cmp_pd(x, _mm256_set1_pd(-746.0), _CMP_LE_OQ);
+  const __m256d m_norm = _mm256_and_pd(
+      _mm256_cmp_pd(x, _mm256_set1_pd(-708.0), _CMP_GE_OQ),
+      _mm256_cmp_pd(x, _mm256_set1_pd(708.0), _CMP_LE_OQ));
+  const int ok_bits = _mm256_movemask_pd(_mm256_or_pd(m_under, m_norm));
+
+  const __m256d xc = _mm256_and_pd(x, m_norm);
+  const __m256d k = _mm256_round_pd(
+      _mm256_mul_pd(xc, _mm256_set1_pd(VDW_INV_LN2)),
+      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256d r = _mm256_fnmadd_pd(k, _mm256_set1_pd(VDW_LN2_HI), xc);
+  r = _mm256_fnmadd_pd(k, _mm256_set1_pd(VDW_LN2_LO), r);
+
+  const __m256d r2 = _mm256_mul_pd(r, r);
+  const __m256d r4 = _mm256_mul_pd(r2, r2);
+  const __m256d r8 = _mm256_mul_pd(r4, r4);
+  const __m256d p0 = _mm256_fmadd_pd(
+      r2,
+      _mm256_fmadd_pd(_mm256_set1_pd(VDW_EXP_C3), r, _mm256_set1_pd(VDW_EXP_C2)),
+      r);
+  const __m256d p1 = _mm256_fmadd_pd(
+      r2,
+      _mm256_fmadd_pd(_mm256_set1_pd(VDW_EXP_C7), r, _mm256_set1_pd(VDW_EXP_C6)),
+      _mm256_fmadd_pd(_mm256_set1_pd(VDW_EXP_C5), r, _mm256_set1_pd(VDW_EXP_C4)));
+  const __m256d p2 = _mm256_fmadd_pd(
+      r2,
+      _mm256_fmadd_pd(_mm256_set1_pd(VDW_EXP_C11), r, _mm256_set1_pd(VDW_EXP_C10)),
+      _mm256_fmadd_pd(_mm256_set1_pd(VDW_EXP_C9), r, _mm256_set1_pd(VDW_EXP_C8)));
+  const __m256d p3 = _mm256_fmadd_pd(_mm256_set1_pd(VDW_EXP_C13), r,
+                                     _mm256_set1_pd(VDW_EXP_C12));
+  const __m256d poly = _mm256_add_pd(
+      _mm256_set1_pd(1.0),
+      _mm256_fmadd_pd(r8, _mm256_fmadd_pd(r4, p3, p2),
+                      _mm256_fmadd_pd(r4, p1, p0)));
+
+  const __m256i ki = _mm256_cvtepi32_epi64(_mm256_cvtpd_epi32(k));
+  const __m256d pow2k = _mm256_castsi256_pd(
+      _mm256_slli_epi64(_mm256_add_epi64(ki, _mm256_set1_epi64x(1023)), 52));
+  __m256d res = _mm256_andnot_pd(m_under, _mm256_mul_pd(poly, pow2k));
+
+  if (__builtin_expect(ok_bits != 0xF, 0)) {
+    double xin[4], rout[4];
+    _mm256_storeu_pd(xin, x);
+    _mm256_storeu_pd(rout, res);
+    vdw_math_fixup(xin, rout, (unsigned)(~ok_bits & 0xF), 4, exp);
+    res = _mm256_loadu_pd(rout);
+  }
+  return res;
+}
+
+#endif
+
+static inline void vdw_get_q0_vdw_scalar(
+    int i, const int n, const double q_cut, const double q_min,
+    const double Z_ab, const double epsr, const double *restrict total_rho,
+    const double *restrict gx, const double *restrict gy,
+    const double *restrict gz, double *restrict q0, double *restrict dq0_drho,
+    double *restrict dq0_dgradrho) {
+  const double c_lda1 = (8.0 * VDW_PI / 3.0) * VDW_LDA_A;
+  const double c_2a = 2.0 * VDW_LDA_A;
+  const double c_dlda1 = (8.0 * VDW_PI / 9.0) * VDW_LDA_A * VDW_LDA_A1;
+  const double c_b1_6 = VDW_LDA_B1 / 6.0;
+  const double c_b2_3 = VDW_LDA_B2 / 3.0;
+  const double c_b3_2 = VDW_LDA_B3 / 2.0;
+  const double c_2b4_3 = (2.0 * VDW_LDA_B4) / 3.0;
+  const double inv_3 = 1.0 / 3.0;
+  const double c_7_3 = 7.0 / 3.0;
+  const double neg_zab = -Z_ab;
+  const double inv_q_cut = 1.0 / q_cut;
+  const double inv2 = 1.0 / 2.0, inv3 = 1.0 / 3.0, inv4 = 1.0 / 4.0;
+  const double inv5 = 1.0 / 5.0, inv6 = 1.0 / 6.0, inv7 = 1.0 / 7.0;
+  const double inv8 = 1.0 / 8.0, inv9 = 1.0 / 9.0, inv10 = 1.0 / 10.0;
+  const double inv11 = 1.0 / 11.0, inv12 = 1.0 / 12.0;
+
+  for (; i < n; i++) {
+    const double rho = total_rho[i];
+    if (rho < epsr) {
+      q0[i] = q_cut;
+      dq0_drho[i] = 0.0;
+      dq0_dgradrho[i] = 0.0;
+      continue;
+    }
+    const double cbrt_rho = cbrt(rho);
+    const double kF = VDW_C_KF * cbrt_rho;
+    const double r_s = VDW_C_RS / cbrt_rho;
+    const double sqrt_r_s = sqrt(r_s);
+    const double r_s_32 = r_s * sqrt_r_s;
+    const double r_s2 = r_s * r_s;
+
+    const double gxi = gx[i], gyi = gy[i], gzi = gz[i];
+    const double g2 = MULADD(gxi, gxi, MULADD(gyi, gyi, gzi * gzi));
+    const double gpref = neg_zab / (36.0 * kF * (rho * rho));
+    const double grad_corr = gpref * g2;
+
+    const double lda1 = c_lda1 * MULADD(VDW_LDA_A1, r_s, 1.0);
+    const double lda2 =
+        c_2a * MULADD(VDW_LDA_B4, r_s2,
+                      MULADD(VDW_LDA_B3, r_s_32,
+                             MULADD(VDW_LDA_B2, r_s, VDW_LDA_B1 * sqrt_r_s)));
+    const double inv_lda2 = 1.0 / lda2;
+    const double log_term = log(1.0 + inv_lda2);
+
+    const double q = kF + MULADD(lda1, log_term, grad_corr);
+    const double a = q * inv_q_cut;
+    const double a2 = a * a;
+    const double a4 = a2 * a2;
+    const double a8 = a4 * a4;
+    const double p0 = MULADD(a2, MULADD(inv4, a, inv3), MULADD(inv2, a, 1.0));
+    const double p1 = MULADD(a2, MULADD(inv8, a, inv7), MULADD(inv6, a, inv5));
+    const double p2 =
+        MULADD(a2, MULADD(inv12, a, inv11), MULADD(inv10, a, inv9));
+    const double exponent = a * MULADD(a8, p2, MULADD(a4, p1, p0));
+    const double dq0_dq_poly = (1.0 + a) * (1.0 + a2) * (1.0 + a4 + a8);
+
+    const double exp_neg = exp(-exponent);
+    double q0_val = q_cut * (1.0 - exp_neg);
+    const double dq0_dq = dq0_dq_poly * exp_neg;
+
+    if (q0_val < q_min) {
+      q0_val = q_min;
+    }
+    q0[i] = q0_val;
+
+    const double dlda2 =
+        c_2a * MULADD(c_2b4_3, r_s2,
+                      MULADD(c_b3_2, r_s_32,
+                             MULADD(c_b2_3, r_s, c_b1_6 * sqrt_r_s)));
+    const double t4 = (lda1 * dlda2) * inv_lda2 / (1.0 + lda2);
+    const double dq_drho_rho =
+        kF * inv_3 - c_7_3 * grad_corr - c_dlda1 * r_s * log_term + t4;
+    dq0_drho[i] = dq0_dq * dq_drho_rho;
+    dq0_dgradrho[i] = (2.0 * rho * gpref) * dq0_dq;
+  }
+}
+
+void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
+                         const double Z_ab, const double epsr,
+                         const double *restrict total_rho,
+                         const double *restrict gx, const double *restrict gy,
+                         const double *restrict gz, double *restrict q0,
+                         double *restrict dq0_drho,
+                         double *restrict dq0_dgradrho) {
+  if (n <= 0) {
+    return;
+  }
+  int i = 0;
+
+#if defined(__AVX512F__)
+  {
+    const __m512d v_zero = _mm512_setzero_pd();
+    const __m512d v_one = _mm512_set1_pd(1.0);
+    const __m512d v_two = _mm512_set1_pd(2.0);
+    const __m512d v_36 = _mm512_set1_pd(36.0);
+    const __m512d v_epsr = _mm512_set1_pd(epsr);
+    const __m512d v_qcut = _mm512_set1_pd(q_cut);
+    const __m512d v_qmin = _mm512_set1_pd(q_min);
+    const __m512d v_inv_qcut = _mm512_set1_pd(1.0 / q_cut);
+    const __m512d v_neg_zab = _mm512_set1_pd(-Z_ab);
+    const __m512d v_c_kf = _mm512_set1_pd(VDW_C_KF);
+    const __m512d v_c_rs = _mm512_set1_pd(VDW_C_RS);
+    const __m512d v_c_lda1 = _mm512_set1_pd((8.0 * VDW_PI / 3.0) * VDW_LDA_A);
+    const __m512d v_a1 = _mm512_set1_pd(VDW_LDA_A1);
+    const __m512d v_c_2a = _mm512_set1_pd(2.0 * VDW_LDA_A);
+    const __m512d v_b1 = _mm512_set1_pd(VDW_LDA_B1);
+    const __m512d v_b2 = _mm512_set1_pd(VDW_LDA_B2);
+    const __m512d v_b3 = _mm512_set1_pd(VDW_LDA_B3);
+    const __m512d v_b4 = _mm512_set1_pd(VDW_LDA_B4);
+    const __m512d v_b1_6 = _mm512_set1_pd(VDW_LDA_B1 / 6.0);
+    const __m512d v_b2_3 = _mm512_set1_pd(VDW_LDA_B2 / 3.0);
+    const __m512d v_b3_2 = _mm512_set1_pd(VDW_LDA_B3 / 2.0);
+    const __m512d v_2b4_3 = _mm512_set1_pd((2.0 * VDW_LDA_B4) / 3.0);
+    const __m512d v_c_dlda1 =
+        _mm512_set1_pd((8.0 * VDW_PI / 9.0) * VDW_LDA_A * VDW_LDA_A1);
+    const __m512d v_inv3 = _mm512_set1_pd(1.0 / 3.0);
+    const __m512d v_7_3 = _mm512_set1_pd(7.0 / 3.0);
+    const __m512d v_inv2 = _mm512_set1_pd(1.0 / 2.0);
+    const __m512d v_inv4 = _mm512_set1_pd(1.0 / 4.0);
+    const __m512d v_inv5 = _mm512_set1_pd(1.0 / 5.0);
+    const __m512d v_inv6 = _mm512_set1_pd(1.0 / 6.0);
+    const __m512d v_inv7 = _mm512_set1_pd(1.0 / 7.0);
+    const __m512d v_inv8 = _mm512_set1_pd(1.0 / 8.0);
+    const __m512d v_inv9 = _mm512_set1_pd(1.0 / 9.0);
+    const __m512d v_inv10 = _mm512_set1_pd(1.0 / 10.0);
+    const __m512d v_inv11 = _mm512_set1_pd(1.0 / 11.0);
+    const __m512d v_inv12 = _mm512_set1_pd(1.0 / 12.0);
+
+    for (; i <= n - 8; i += 8) {
+      const __m512d vrho = _mm512_loadu_pd(total_rho + i);
+      const __mmask8 m_vac = _mm512_cmp_pd_mask(vrho, v_epsr, _CMP_LT_OQ);
+      if (m_vac == (__mmask8)0xFF) {
+        _mm512_storeu_pd(q0 + i, v_qcut);
+        _mm512_storeu_pd(dq0_drho + i, v_zero);
+        _mm512_storeu_pd(dq0_dgradrho + i, v_zero);
+        continue;
+      }
+      const __mmask8 m_act = (__mmask8)(~m_vac);
+      // Sanitize vacuum lanes before any math so negative/zero rho or Inf/NaN
+      // gradients in masked-out lanes cannot trigger exceptions or poison output
+      const __m512d rho_s = _mm512_mask_blend_pd(m_vac, vrho, v_one);
+      const __m512d vgx = _mm512_maskz_loadu_pd(m_act, gx + i);
+      const __m512d vgy = _mm512_maskz_loadu_pd(m_act, gy + i);
+      const __m512d vgz = _mm512_maskz_loadu_pd(m_act, gz + i);
+
+      const __m512d cbrt_rho = vdw_cbrt_avx512(rho_s);
+      const __m512d kF = _mm512_mul_pd(v_c_kf, cbrt_rho);
+      const __m512d r_s = _mm512_div_pd(v_c_rs, cbrt_rho);
+      const __m512d sqrt_r_s = _mm512_sqrt_pd(r_s);
+      const __m512d r_s_32 = _mm512_mul_pd(r_s, sqrt_r_s);
+      const __m512d r_s2 = _mm512_mul_pd(r_s, r_s);
+
+      const __m512d g2 = _mm512_fmadd_pd(
+          vgx, vgx, _mm512_fmadd_pd(vgy, vgy, _mm512_mul_pd(vgz, vgz)));
+      const __m512d rho2 = _mm512_mul_pd(rho_s, rho_s);
+      const __m512d gpref =
+          _mm512_div_pd(v_neg_zab, _mm512_mul_pd(_mm512_mul_pd(v_36, kF), rho2));
+      const __m512d grad_corr = _mm512_mul_pd(gpref, g2);
+
+      const __m512d lda1 =
+          _mm512_mul_pd(v_c_lda1, _mm512_fmadd_pd(v_a1, r_s, v_one));
+      const __m512d lda2 = _mm512_mul_pd(
+          v_c_2a,
+          _mm512_fmadd_pd(
+              v_b4, r_s2,
+              _mm512_fmadd_pd(
+                  v_b3, r_s_32,
+                  _mm512_fmadd_pd(v_b2, r_s, _mm512_mul_pd(v_b1, sqrt_r_s)))));
+      const __m512d inv_lda2 = _mm512_div_pd(v_one, lda2);
+      const __m512d log_term = vdw_log_avx512(_mm512_add_pd(v_one, inv_lda2));
+
+      const __m512d q =
+          _mm512_add_pd(kF, _mm512_fmadd_pd(lda1, log_term, grad_corr));
+      const __m512d a = _mm512_mul_pd(q, v_inv_qcut);
+      const __m512d a2 = _mm512_mul_pd(a, a);
+      const __m512d a4 = _mm512_mul_pd(a2, a2);
+      const __m512d a8 = _mm512_mul_pd(a4, a4);
+      const __m512d p0 = _mm512_fmadd_pd(a2, _mm512_fmadd_pd(v_inv4, a, v_inv3),
+                                         _mm512_fmadd_pd(v_inv2, a, v_one));
+      const __m512d p1 = _mm512_fmadd_pd(a2, _mm512_fmadd_pd(v_inv8, a, v_inv7),
+                                         _mm512_fmadd_pd(v_inv6, a, v_inv5));
+      const __m512d p2 =
+          _mm512_fmadd_pd(a2, _mm512_fmadd_pd(v_inv12, a, v_inv11),
+                          _mm512_fmadd_pd(v_inv10, a, v_inv9));
+      const __m512d exponent = _mm512_mul_pd(
+          a, _mm512_fmadd_pd(a8, p2, _mm512_fmadd_pd(a4, p1, p0)));
+      const __m512d dq0_dq_poly = _mm512_mul_pd(
+          _mm512_mul_pd(_mm512_add_pd(v_one, a), _mm512_add_pd(v_one, a2)),
+          _mm512_add_pd(_mm512_add_pd(v_one, a4), a8));
+
+      const __m512d exp_neg = vdw_exp_avx512(_mm512_sub_pd(v_zero, exponent));
+      __m512d vq0 = _mm512_mul_pd(v_qcut, _mm512_sub_pd(v_one, exp_neg));
+      const __m512d dq0_dq = _mm512_mul_pd(dq0_dq_poly, exp_neg);
+      vq0 = _mm512_mask_mov_pd(
+          vq0, _mm512_cmp_pd_mask(vq0, v_qmin, _CMP_LT_OQ), v_qmin);
+
+      const __m512d dlda2 = _mm512_mul_pd(
+          v_c_2a,
+          _mm512_fmadd_pd(
+              v_2b4_3, r_s2,
+              _mm512_fmadd_pd(
+                  v_b3_2, r_s_32,
+                  _mm512_fmadd_pd(v_b2_3, r_s,
+                                  _mm512_mul_pd(v_b1_6, sqrt_r_s)))));
+      const __m512d t4 = _mm512_div_pd(
+          _mm512_mul_pd(_mm512_mul_pd(lda1, dlda2), inv_lda2),
+          _mm512_add_pd(v_one, lda2));
+      const __m512d dq_drho_rho = _mm512_add_pd(
+          _mm512_fnmadd_pd(
+              _mm512_mul_pd(v_c_dlda1, r_s), log_term,
+              _mm512_fnmadd_pd(v_7_3, grad_corr, _mm512_mul_pd(kF, v_inv3))),
+          t4);
+      const __m512d vdr = _mm512_mul_pd(dq0_dq, dq_drho_rho);
+      const __m512d vdg =
+          _mm512_mul_pd(_mm512_mul_pd(_mm512_mul_pd(v_two, rho_s), gpref),
+                        dq0_dq);
+
+      _mm512_storeu_pd(q0 + i, _mm512_mask_blend_pd(m_vac, vq0, v_qcut));
+      _mm512_storeu_pd(dq0_drho + i, _mm512_maskz_mov_pd(m_act, vdr));
+      _mm512_storeu_pd(dq0_dgradrho + i, _mm512_maskz_mov_pd(m_act, vdg));
+    }
+  }
+#elif defined(__AVX2__) && defined(__FMA__)
+  {
+    const __m256d v_zero = _mm256_setzero_pd();
+    const __m256d v_one = _mm256_set1_pd(1.0);
+    const __m256d v_two = _mm256_set1_pd(2.0);
+    const __m256d v_36 = _mm256_set1_pd(36.0);
+    const __m256d v_epsr = _mm256_set1_pd(epsr);
+    const __m256d v_qcut = _mm256_set1_pd(q_cut);
+    const __m256d v_qmin = _mm256_set1_pd(q_min);
+    const __m256d v_inv_qcut = _mm256_set1_pd(1.0 / q_cut);
+    const __m256d v_neg_zab = _mm256_set1_pd(-Z_ab);
+    const __m256d v_c_kf = _mm256_set1_pd(VDW_C_KF);
+    const __m256d v_c_rs = _mm256_set1_pd(VDW_C_RS);
+    const __m256d v_c_lda1 = _mm256_set1_pd((8.0 * VDW_PI / 3.0) * VDW_LDA_A);
+    const __m256d v_a1 = _mm256_set1_pd(VDW_LDA_A1);
+    const __m256d v_c_2a = _mm256_set1_pd(2.0 * VDW_LDA_A);
+    const __m256d v_b1 = _mm256_set1_pd(VDW_LDA_B1);
+    const __m256d v_b2 = _mm256_set1_pd(VDW_LDA_B2);
+    const __m256d v_b3 = _mm256_set1_pd(VDW_LDA_B3);
+    const __m256d v_b4 = _mm256_set1_pd(VDW_LDA_B4);
+    const __m256d v_b1_6 = _mm256_set1_pd(VDW_LDA_B1 / 6.0);
+    const __m256d v_b2_3 = _mm256_set1_pd(VDW_LDA_B2 / 3.0);
+    const __m256d v_b3_2 = _mm256_set1_pd(VDW_LDA_B3 / 2.0);
+    const __m256d v_2b4_3 = _mm256_set1_pd((2.0 * VDW_LDA_B4) / 3.0);
+    const __m256d v_c_dlda1 =
+        _mm256_set1_pd((8.0 * VDW_PI / 9.0) * VDW_LDA_A * VDW_LDA_A1);
+    const __m256d v_inv3 = _mm256_set1_pd(1.0 / 3.0);
+    const __m256d v_7_3 = _mm256_set1_pd(7.0 / 3.0);
+    const __m256d v_inv2 = _mm256_set1_pd(1.0 / 2.0);
+    const __m256d v_inv4 = _mm256_set1_pd(1.0 / 4.0);
+    const __m256d v_inv5 = _mm256_set1_pd(1.0 / 5.0);
+    const __m256d v_inv6 = _mm256_set1_pd(1.0 / 6.0);
+    const __m256d v_inv7 = _mm256_set1_pd(1.0 / 7.0);
+    const __m256d v_inv8 = _mm256_set1_pd(1.0 / 8.0);
+    const __m256d v_inv9 = _mm256_set1_pd(1.0 / 9.0);
+    const __m256d v_inv10 = _mm256_set1_pd(1.0 / 10.0);
+    const __m256d v_inv11 = _mm256_set1_pd(1.0 / 11.0);
+    const __m256d v_inv12 = _mm256_set1_pd(1.0 / 12.0);
+
+    for (; i <= n - 4; i += 4) {
+      const __m256d vrho = _mm256_loadu_pd(total_rho + i);
+      const __m256d m_vac = _mm256_cmp_pd(vrho, v_epsr, _CMP_LT_OQ);
+      if (_mm256_movemask_pd(m_vac) == 0xF) {
+        _mm256_storeu_pd(q0 + i, v_qcut);
+        _mm256_storeu_pd(dq0_drho + i, v_zero);
+        _mm256_storeu_pd(dq0_dgradrho + i, v_zero);
+        continue;
+      }
+      const __m256d rho_s = _mm256_blendv_pd(vrho, v_one, m_vac);
+      const __m256d vgx = _mm256_andnot_pd(m_vac, _mm256_loadu_pd(gx + i));
+      const __m256d vgy = _mm256_andnot_pd(m_vac, _mm256_loadu_pd(gy + i));
+      const __m256d vgz = _mm256_andnot_pd(m_vac, _mm256_loadu_pd(gz + i));
+
+      const __m256d cbrt_rho = vdw_cbrt_avx2(rho_s);
+      const __m256d kF = _mm256_mul_pd(v_c_kf, cbrt_rho);
+      const __m256d r_s = _mm256_div_pd(v_c_rs, cbrt_rho);
+      const __m256d sqrt_r_s = _mm256_sqrt_pd(r_s);
+      const __m256d r_s_32 = _mm256_mul_pd(r_s, sqrt_r_s);
+      const __m256d r_s2 = _mm256_mul_pd(r_s, r_s);
+
+      const __m256d g2 = _mm256_fmadd_pd(
+          vgx, vgx, _mm256_fmadd_pd(vgy, vgy, _mm256_mul_pd(vgz, vgz)));
+      const __m256d rho2 = _mm256_mul_pd(rho_s, rho_s);
+      const __m256d gpref =
+          _mm256_div_pd(v_neg_zab, _mm256_mul_pd(_mm256_mul_pd(v_36, kF), rho2));
+      const __m256d grad_corr = _mm256_mul_pd(gpref, g2);
+
+      const __m256d lda1 =
+          _mm256_mul_pd(v_c_lda1, _mm256_fmadd_pd(v_a1, r_s, v_one));
+      const __m256d lda2 = _mm256_mul_pd(
+          v_c_2a,
+          _mm256_fmadd_pd(
+              v_b4, r_s2,
+              _mm256_fmadd_pd(
+                  v_b3, r_s_32,
+                  _mm256_fmadd_pd(v_b2, r_s, _mm256_mul_pd(v_b1, sqrt_r_s)))));
+      const __m256d inv_lda2 = _mm256_div_pd(v_one, lda2);
+      const __m256d log_term = vdw_log_avx2(_mm256_add_pd(v_one, inv_lda2));
+
+      const __m256d q =
+          _mm256_add_pd(kF, _mm256_fmadd_pd(lda1, log_term, grad_corr));
+      const __m256d a = _mm256_mul_pd(q, v_inv_qcut);
+      const __m256d a2 = _mm256_mul_pd(a, a);
+      const __m256d a4 = _mm256_mul_pd(a2, a2);
+      const __m256d a8 = _mm256_mul_pd(a4, a4);
+      const __m256d p0 = _mm256_fmadd_pd(a2, _mm256_fmadd_pd(v_inv4, a, v_inv3),
+                                         _mm256_fmadd_pd(v_inv2, a, v_one));
+      const __m256d p1 = _mm256_fmadd_pd(a2, _mm256_fmadd_pd(v_inv8, a, v_inv7),
+                                         _mm256_fmadd_pd(v_inv6, a, v_inv5));
+      const __m256d p2 =
+          _mm256_fmadd_pd(a2, _mm256_fmadd_pd(v_inv12, a, v_inv11),
+                          _mm256_fmadd_pd(v_inv10, a, v_inv9));
+      const __m256d exponent = _mm256_mul_pd(
+          a, _mm256_fmadd_pd(a8, p2, _mm256_fmadd_pd(a4, p1, p0)));
+      const __m256d dq0_dq_poly = _mm256_mul_pd(
+          _mm256_mul_pd(_mm256_add_pd(v_one, a), _mm256_add_pd(v_one, a2)),
+          _mm256_add_pd(_mm256_add_pd(v_one, a4), a8));
+
+      const __m256d exp_neg = vdw_exp_avx2(_mm256_sub_pd(v_zero, exponent));
+      __m256d vq0 = _mm256_mul_pd(v_qcut, _mm256_sub_pd(v_one, exp_neg));
+      const __m256d dq0_dq = _mm256_mul_pd(dq0_dq_poly, exp_neg);
+      vq0 = _mm256_blendv_pd(vq0, v_qmin,
+                             _mm256_cmp_pd(vq0, v_qmin, _CMP_LT_OQ));
+
+      const __m256d dlda2 = _mm256_mul_pd(
+          v_c_2a,
+          _mm256_fmadd_pd(
+              v_2b4_3, r_s2,
+              _mm256_fmadd_pd(
+                  v_b3_2, r_s_32,
+                  _mm256_fmadd_pd(v_b2_3, r_s,
+                                  _mm256_mul_pd(v_b1_6, sqrt_r_s)))));
+      const __m256d t4 = _mm256_div_pd(
+          _mm256_mul_pd(_mm256_mul_pd(lda1, dlda2), inv_lda2),
+          _mm256_add_pd(v_one, lda2));
+      const __m256d dq_drho_rho = _mm256_add_pd(
+          _mm256_fnmadd_pd(
+              _mm256_mul_pd(v_c_dlda1, r_s), log_term,
+              _mm256_fnmadd_pd(v_7_3, grad_corr, _mm256_mul_pd(kF, v_inv3))),
+          t4);
+      const __m256d vdr = _mm256_mul_pd(dq0_dq, dq_drho_rho);
+      const __m256d vdg =
+          _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(v_two, rho_s), gpref),
+                        dq0_dq);
+
+      _mm256_storeu_pd(q0 + i, _mm256_blendv_pd(vq0, v_qcut, m_vac));
+      _mm256_storeu_pd(dq0_drho + i, _mm256_andnot_pd(m_vac, vdr));
+      _mm256_storeu_pd(dq0_dgradrho + i, _mm256_andnot_pd(m_vac, vdg));
+    }
+  }
+#endif
+  vdw_get_q0_vdw_scalar(i, n, q_cut, q_min, Z_ab, epsr, total_rho, gx, gy, gz,
+                        q0, dq0_drho, dq0_dgradrho);
+}
+
 // EOF

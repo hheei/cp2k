@@ -884,41 +884,74 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
   }
 }
 
+#define GRID_GENERAL_STACK_1D_SUM 1536
+#define GRID_GENERAL_STACK_2D_TOTAL 4096
+
+static inline bool grid_size_mul_overflow(const size_t a, const size_t b,
+                                          size_t *out) {
+  if (a > 0 && b > SIZE_MAX / a) {
+    return true;
+  }
+  *out = a * b;
+  return false;
+}
+
+static inline bool grid_size_add_overflow(const size_t a, const size_t b,
+                                          size_t *out) {
+  if (b > SIZE_MAX - a) {
+    return true;
+  }
+  *out = a + b;
+  return false;
+}
+
 /*******************************************************************************
  * \brief Collocates coefficients C_i onto the grid for general case.
  * \author Ole Schuett
  ******************************************************************************/
 static inline void __attribute__((always_inline)) general_ci_to_grid(
-    const int lp, const int jg, const int kg, const int ismin, const int ismax,
-    const int npts_local[3], const int index_min[3], const int index_max[3],
-    const int map_i[], const int sections_i[], const double gp[3], const int k,
-    const int j, const double exp_ij[], const double exp_jk[],
-    const double exp_ki[], GRID_CONST_WHEN_COLLOCATE double *ci,
+    const int lp, const int jg, const int kg, const int64_t ismin,
+    const int64_t ismax, const int npts_local[3], const int index_min[3],
+    const int index_max[3], const int map_i[], const int sections_i[],
+    const double gp[3], const int64_t k, const int64_t j, const double exp_ij[],
+    const double exp_jk[], const double exp_ki[],
+    GRID_CONST_WHEN_COLLOCATE double *ci,
     GRID_CONST_WHEN_INTEGRATE double *grid) {
 
-  const int base = kg * npts_local[1] * npts_local[0] + jg * npts_local[0];
+  const size_t base =
+      ((size_t)kg * (size_t)npts_local[1] + (size_t)jg) * (size_t)npts_local[0];
+  const size_t stride_i =
+      (size_t)((int64_t)index_max[0] - (int64_t)index_min[0] + 1);
+  const size_t stride_j =
+      (size_t)((int64_t)index_max[1] - (int64_t)index_min[1] + 1);
+  const size_t stride_k =
+      (size_t)((int64_t)index_max[2] - (int64_t)index_min[2] + 1);
+  const size_t rj = (size_t)(j - (int64_t)index_min[1]);
+  const size_t rk = (size_t)(k - (int64_t)index_min[2]);
+  const double exp_jk_val = exp_jk[rk * stride_j + rj];
 
   // AVX instructions can only load/store from evenly spaced memory locations.
   // Since the cube can wrap around due to the grid's periodicity,
   // the inner loop runs over sections with homogeneous cube to grid mapping.
-  for (int istart = ismin; istart <= ismax; istart++) {
-    const int istop = imin(ismax, istart + sections_i[istart - index_min[0]]);
-    if (map_i[istart - index_min[0]] < 0) {
+  for (int64_t istart = ismin; istart <= ismax; istart++) {
+    const int64_t ri0 = istart - (int64_t)index_min[0];
+    const int64_t istop_cand = istart + (int64_t)sections_i[ri0];
+    const int64_t istop = (ismax < istop_cand) ? ismax : istop_cand;
+    const int ig0 = map_i[ri0];
+    if (ig0 < 0) {
       istart = istop; // skip over out-of-bounds indicies
       continue;
     }
 
-    const int cube2grid = map_i[istart - index_min[0]] - istart;
-    for (int i = istart; i <= istop; i++) {
-      const int ig = i + cube2grid;
-      const double di = i - gp[0];
+    const int64_t n = istop - istart + 1;
+    for (int64_t m = 0; m < n; m++) {
+      const int64_t i = istart + m;
+      const size_t ri = (size_t)(ri0 + m);
+      const size_t ig = (size_t)ig0 + (size_t)m;
+      const double di = (double)i - gp[0];
 
-      const int stride_i = index_max[0] - index_min[0] + 1;
-      const int stride_j = index_max[1] - index_min[1] + 1;
-      const int stride_k = index_max[2] - index_min[2] + 1;
-      const int idx_ij = (j - index_min[1]) * stride_i + i - index_min[0];
-      const int idx_jk = (k - index_min[2]) * stride_j + j - index_min[1];
-      const int idx_ki = (i - index_min[0]) * stride_k + k - index_min[2];
+      const size_t idx_ij = rj * stride_i + ri;
+      const size_t idx_ki = ri * stride_k + rk;
 
       // Mathieu's trick: Calculate 3D Gaussian from three precomputed 2D tables
       //
@@ -929,9 +962,9 @@ static inline void __attribute__((always_inline)) general_ci_to_grid(
       //
       // exp(-r**2)  =  exp(-a(a+2b)) * exp(-b*(b+2c)) * exp(-c*(c+2a))
       //
-      const double gaussian = exp_ij[idx_ij] * exp_jk[idx_jk] * exp_ki[idx_ki];
+      const double gaussian = exp_ij[idx_ij] * exp_jk_val * exp_ki[idx_ki];
 
-      const int grid_index = base + ig; // [kg, jg, ig]
+      const size_t grid_index = base + ig; // [kg, jg, ig]
       double dip = gaussian;
 
 #if (GRID_DO_COLLOCATE)
@@ -982,11 +1015,11 @@ general_cij_to_ci(const int lp, const double dj,
  * \author Ole Schuett
  ******************************************************************************/
 static inline void __attribute__((always_inline)) general_cij_to_grid_low(
-    const int lp, const int jg, const int kg, const int ismin, const int ismax,
-    const int npts_local[3], const int index_min[3], const int index_max[3],
-    const int map_i[], const int sections_i[], const double gp[3], const int k,
-    const int j, const double exp_ij[], const double exp_jk[],
-    const double exp_ki[], const double dj, double *ci,
+    const int lp, const int jg, const int kg, const int64_t ismin,
+    const int64_t ismax, const int npts_local[3], const int index_min[3],
+    const int index_max[3], const int map_i[], const int sections_i[],
+    const double gp[3], const int64_t k, const int64_t j, const double exp_ij[],
+    const double exp_jk[], const double exp_ki[], const double dj, double *ci,
     GRID_CONST_WHEN_COLLOCATE double *cij,
     GRID_CONST_WHEN_INTEGRATE double *grid) {
 
@@ -1007,51 +1040,64 @@ static inline void __attribute__((always_inline)) general_cij_to_grid_low(
 
 /*******************************************************************************
  * \brief Finds the bounds ismin, ismax of the loop over grid index i, such that
- *        the grid points (i,j,k) lie within the given radius.
- * \return False if no grid point of the line (j,k) lies within the radius.
+ *        the grid points (i,j,k) lie within the given radius and within
+ *        [index_min_i, index_max_i].
+ * \return False if no grid point of the line (j,k) lies within the radius
+ *         and cube bounds.
  * \author Ole Schuett
  ******************************************************************************/
 static inline bool __attribute__((always_inline))
-general_line_bounds(const int j, const int k, const double dh[3][3],
-                    const double gp[3], const double radius, int *ismin,
-                    int *ismax) {
+general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
+                    const double gp[3], const double radius,
+                    const int index_min_i, const int index_max_i,
+                    int64_t *ismin, int64_t *ismax) {
   //--------------------------------------------------------------------
-  // Find bounds for the inner loop based on a quadratic equation in i.
+  // Find bounds for the inner loop based on a quadratic equation in
+  // t = i - gp[0] to avoid catastrophic cancellation for large gp[0].
   //
   // The real-space vector from the center of the gaussian to the
   // grid point i,j,k is given by:
-  //   r = (i-gp[0])*dh[0,:] + (j-gp[1])*dh[1,:] + (k-gp[2])*dh[2,:]
-  //
-  // Separating the term that depends on i:
-  //   r = i*dh[0,:] - gp[0]*dh[0,:] + (j-gp[1])*dh[1,:] + (k-gp[2])*dh[2,:]
-  //     = i*dh[0,:] + v
+  //   r = t*dh[0,:] + (j-gp[1])*dh[1,:] + (k-gp[2])*dh[2,:]
+  //     = t*dh[0,:] + w
   //
   // The squared distance works out to:
-  //   r**2 = dh[0,:]**2 * i**2  +  2 * v * dh[0,:] * i  +  v**2
-  //        = a * i**2           +  b * i                +  c
+  //   r**2 = a * t**2 + 2 * b_half * t + c
   //
-  // Solving r**2==radius**2 for i yields:
-  //    d =  b**2  -  4 * a * (c - radius**2)
-  //    i = (-b \pm sqrt(d)) / (2*a)
+  // Solving r**2 == radius**2 for t yields:
+  //   d_quarter = b_half**2 - a * (c - radius**2)
+  //   i = gp[0] + (-b_half \pm sqrt(d_quarter)) / a
   //
-  double a = 0.0, b = 0.0, c = 0.0;
+  const double dj = (double)j - gp[1];
+  const double dk = (double)k - gp[2];
+  double a = 0.0, b_half = 0.0, c = 0.0;
   for (int i = 0; i < 3; i++) {
-    const double v = (0 - gp[0]) * dh[0][i] + (j - gp[1]) * dh[1][i] +
-                     (k - gp[2]) * dh[2][i];
+    const double w = dj * dh[1][i] + dk * dh[2][i];
     a += dh[0][i] * dh[0][i];
-    b += 2.0 * v * dh[0][i];
-    c += v * v;
+    b_half += w * dh[0][i];
+    c += w * w;
   }
-  const double d = b * b - 4.0 * a * (c - radius * radius);
+  const double d_quarter = b_half * b_half - a * (c - radius * radius);
 
-  if (0.0 < d) {
-    const double sqrt_d = sqrt(d);
-    const double inv_2a = 1.0 / (2.0 * a);
-    *ismin = (int)ceil((-b - sqrt_d) * inv_2a);
-    *ismax = (int)floor((-b + sqrt_d) * inv_2a);
-    return true;
+  if (!(0.0 < d_quarter) || !(a > 0.0)) {
+    return false;
   }
-  return false;
+  const double sqrt_dq = sqrt(d_quarter);
+  const double inv_a = 1.0 / a;
+  const double xmin = gp[0] + (-b_half - sqrt_dq) * inv_a;
+  const double xmax = gp[0] + (-b_half + sqrt_dq) * inv_a;
+  const double lo = (double)index_min_i;
+  const double hi = (double)index_max_i;
+  if (!(xmin <= hi && xmax >= lo)) {
+    return false;
+  }
+  const double cmin = (xmin < lo) ? lo : ceil(xmin);
+  const double cmax = (xmax > hi) ? hi : floor(xmax);
+  if (!(cmin <= cmax) || cmin > hi || cmax < lo) {
+    return false;
+  }
+  *ismin = (int64_t)cmin;
+  *ismax = (int64_t)cmax;
+  return true;
 }
 
 /*******************************************************************************
@@ -1059,7 +1105,7 @@ general_line_bounds(const int j, const int k, const double dh[3][3],
  * \author Ole Schuett
  ******************************************************************************/
 static inline void general_cij_to_grid(
-    const int lp, const int k, const int kg, const int npts_local[3],
+    const int lp, const int64_t k, const int kg, const int npts_local[3],
     const int index_min[3], const int index_max[3], const int map_i[],
     const int map_j[], const int sections_i[], const int sections_j[],
     const double dh[3][3], const double gp[3], const double radius,
@@ -1067,16 +1113,18 @@ static inline void general_cij_to_grid(
     GRID_CONST_WHEN_COLLOCATE double *cij,
     GRID_CONST_WHEN_INTEGRATE double *grid) {
 
-  for (int j = index_min[1]; j <= index_max[1]; j++) {
-    const int jg = map_j[j - index_min[1]];
+  for (int64_t j = index_min[1]; j <= index_max[1]; j++) {
+    const int64_t rj = j - (int64_t)index_min[1];
+    const int jg = map_j[rj];
     if (jg < 0) {
-      j += sections_j[j - index_min[1]]; // skip over out-of-bounds indicies
+      j += sections_j[rj]; // skip over out-of-bounds indicies
       continue;
     }
 
-    int ismin, ismax;
-    if (general_line_bounds(j, k, dh, gp, radius, &ismin, &ismax)) {
-      const double dj = j - gp[1];
+    int64_t ismin, ismax;
+    if (general_line_bounds(j, k, dh, gp, radius, index_min[0], index_max[0],
+                            &ismin, &ismax)) {
+      const double dj = (double)j - gp[1];
 
       double ci[lp + 1];
       memset(ci, 0, sizeof(ci));
@@ -1147,10 +1195,10 @@ general_precompute_mapping(const int index_min, const int index_max,
   for (int64_t k = index_min; k <= index_max; k++) {
     const int kg = modulo_i64(k - (int64_t)shift_local, npts_global);
     if (bounds[0] <= kg && kg <= bounds[1]) {
-      map[k - index_min] = kg;
+      map[k - (int64_t)index_min] = kg;
       any_inbounds = true;
     } else {
-      map[k - index_min] = INT_MIN; // out of bounds - not mapped
+      map[k - (int64_t)index_min] = INT_MIN; // out of bounds - not mapped
     }
   }
 
@@ -1177,28 +1225,37 @@ general_fill_exp_table(const int idir, const int jdir, const int index_min[3],
                        const double dh[3][3], const double gp[3],
                        double exp_table[]) {
 
-  const int stride_i = index_max[idir] - index_min[idir] + 1;
+  const size_t stride_i =
+      (size_t)((int64_t)index_max[idir] - (int64_t)index_min[idir] + 1);
   const double h_ii = dh[idir][0] * dh[idir][0] + dh[idir][1] * dh[idir][1] +
                       dh[idir][2] * dh[idir][2];
   const double h_ij = dh[idir][0] * dh[jdir][0] + dh[idir][1] * dh[jdir][1] +
                       dh[idir][2] * dh[jdir][2];
 
-  for (int i = index_min[idir]; i <= index_max[idir]; i++) {
-    const double di = i - gp[idir];
+  const double gp_j = gp[jdir];
+  const int64_t j_center =
+      (gp_j <= (double)index_min[jdir])
+          ? (int64_t)index_min[jdir]
+          : ((gp_j >= (double)index_max[jdir]) ? (int64_t)index_max[jdir]
+                                               : (int64_t)gp_j);
+  const double dj_center = (double)j_center - gp_j;
+
+  for (int64_t i = index_min[idir]; i <= index_max[idir]; i++) {
+    const size_t ri = (size_t)(i - (int64_t)index_min[idir]);
+    const double di = (double)i - gp[idir];
     const double rii = di * di * h_ii;
     const double rij_unit = di * h_ij;
     const double exp_ij_unit = exp(-zetp * 2.0 * rij_unit);
 
     // compute exponentials symmetrically around cube center
-    const int j_center = (int)gp[jdir];
-    const double dj_center = j_center - gp[jdir];
     const double rij_center = dj_center * rij_unit;
     const double exp_ij_center = exp(-zetp * (rii + 2.0 * rij_center));
 
     // above center
     double exp_ij = exp_ij_center;
-    for (int j = j_center; j <= index_max[jdir]; j++) {
-      const int idx = (j - index_min[jdir]) * stride_i + i - index_min[idir];
+    for (int64_t j = j_center; j <= index_max[jdir]; j++) {
+      const size_t idx =
+          (size_t)(j - (int64_t)index_min[jdir]) * stride_i + ri;
       exp_table[idx] = exp_ij; // exp(-zetp * (di*di*h_ii + 2*di*dj*h_ij));
       exp_ij *= exp_ij_unit;
     }
@@ -1206,8 +1263,9 @@ general_fill_exp_table(const int idir, const int jdir, const int index_min[3],
     // below center
     const double exp_ij_unit_inv = 1.0 / exp_ij_unit;
     exp_ij = exp_ij_center * exp_ij_unit_inv;
-    for (int j = j_center - 1; j >= index_min[jdir]; j--) {
-      const int idx = (j - index_min[jdir]) * stride_i + i - index_min[idir];
+    for (int64_t j = j_center - 1; j >= index_min[jdir]; j--) {
+      const size_t idx =
+          (size_t)(j - (int64_t)index_min[jdir]) * stride_i + ri;
       exp_table[idx] = exp_ij; // exp(-zetp * (di*di*h_ii + 2*di*dj*h_ij));
       exp_ij *= exp_ij_unit_inv;
     }
@@ -1226,10 +1284,11 @@ general_fill_exp_table_1d(const int idir, const int index_min[3],
                           double exp_table[]) {
   const double h_ii = dh[idir][0] * dh[idir][0] + dh[idir][1] * dh[idir][1] +
                       dh[idir][2] * dh[idir][2];
-  for (int i = index_min[idir]; i <= index_max[idir]; i++) {
-    const double di = i - gp[idir];
+  const int64_t range = (int64_t)index_max[idir] - (int64_t)index_min[idir] + 1;
+  for (int64_t r = 0; r < range; r++) {
+    const double di = (double)((int64_t)index_min[idir] + r) - gp[idir];
     const double rii = di * di * h_ii;
-    exp_table[i - index_min[idir]] = exp(-zetp * rii);
+    exp_table[r] = exp(-zetp * rii);
   }
 }
 
@@ -1249,10 +1308,38 @@ static inline void general_c000_to_grid_diag(
     const double radius, GRID_CONST_WHEN_COLLOCATE double *cijk,
     GRID_CONST_WHEN_INTEGRATE double *grid, uint8_t *touched_z) {
 
-  const int range_i = index_max[0] - index_min[0] + 1;
-  const int range_j = index_max[1] - index_min[1] + 1;
-  const int range_k = index_max[2] - index_min[2] + 1;
-  double exp_i[range_i], exp_j[range_j], exp_k[range_k];
+  const size_t range_i =
+      (size_t)((int64_t)index_max[0] - (int64_t)index_min[0] + 1);
+  const size_t range_j =
+      (size_t)((int64_t)index_max[1] - (int64_t)index_min[1] + 1);
+  const size_t range_k =
+      (size_t)((int64_t)index_max[2] - (int64_t)index_min[2] + 1);
+  size_t sum_ij = 0, sum_ranges = 0;
+  if (grid_size_add_overflow(range_i, range_j, &sum_ij) ||
+      grid_size_add_overflow(sum_ij, range_k, &sum_ranges)) {
+    fprintf(stderr, "Error: Cube 1D table size overflow.\n");
+    abort();
+  }
+  double exp_stack[GRID_GENERAL_STACK_1D_SUM];
+  double *exp_heap = NULL;
+  double *exp_buf = exp_stack;
+  if (sum_ranges > GRID_GENERAL_STACK_1D_SUM) {
+    size_t bytes = 0;
+    if (grid_size_mul_overflow(sum_ranges, sizeof(double), &bytes)) {
+      fprintf(stderr, "Error: Cube 1D table byte size overflow.\n");
+      abort();
+    }
+    exp_heap = (double *)malloc(bytes);
+    if (exp_heap == NULL) {
+      fprintf(stderr, "Error: Out of memory allocating 1D exp tables.\n");
+      abort();
+    }
+    exp_buf = exp_heap;
+  }
+  double *exp_i = exp_buf;
+  double *exp_j = exp_i + range_i;
+  double *exp_k = exp_j + range_j;
+
   general_fill_exp_table_1d(0, index_min, index_max, zetp, dh, gp, exp_i);
   general_fill_exp_table_1d(1, index_min, index_max, zetp, dh, gp, exp_j);
   general_fill_exp_table_1d(2, index_min, index_max, zetp, dh, gp, exp_k);
@@ -1263,53 +1350,57 @@ static inline void general_c000_to_grid_diag(
   (void)touched_z;
 #endif
 
-  for (int k = index_min[2]; k <= index_max[2]; k++) {
-    const int kg = map_k[k - index_min[2]];
+  for (int64_t k = index_min[2]; k <= index_max[2]; k++) {
+    const int64_t rk = k - (int64_t)index_min[2];
+    const int kg = map_k[rk];
     if (kg < 0) {
-      k += sections_k[k - index_min[2]]; // skip over out-of-bounds indicies
+      k += sections_k[rk]; // skip over out-of-bounds indicies
       continue;
     }
 
 #if (GRID_DO_COLLOCATE)
     ensure_z_plane_zeroed(grid, plane_size, touched_z, kg);
-    const double cij = cijk[0] * exp_k[k - index_min[2]];
+    const double cij = cijk[0] * exp_k[rk];
 #else
     double cij = 0.0;
 #endif
 
-    for (int j = index_min[1]; j <= index_max[1]; j++) {
-      const int jg = map_j[j - index_min[1]];
+    for (int64_t j = index_min[1]; j <= index_max[1]; j++) {
+      const int64_t rj = j - (int64_t)index_min[1];
+      const int jg = map_j[rj];
       if (jg < 0) {
-        j += sections_j[j - index_min[1]]; // skip over out-of-bounds indicies
+        j += sections_j[rj]; // skip over out-of-bounds indicies
         continue;
       }
 
-      int ismin, ismax;
-      if (!general_line_bounds(j, k, dh, gp, radius, &ismin, &ismax)) {
+      int64_t ismin, ismax;
+      if (!general_line_bounds(j, k, dh, gp, radius, index_min[0], index_max[0],
+                               &ismin, &ismax)) {
         continue;
       }
 
       const size_t base = ((size_t)kg * (size_t)npts_local[1] + (size_t)jg) *
                           (size_t)npts_local[0];
 #if (GRID_DO_COLLOCATE)
-      const double ci = cij * exp_j[j - index_min[1]];
+      const double ci = cij * exp_j[rj];
 #else
       double ci = 0.0;
 #endif
 
       // Loop over sections with homogeneous cube to grid mapping, as in
       // general_ci_to_grid.
-      for (int istart = ismin; istart <= ismax; istart++) {
-        const int istop =
-            imin(ismax, istart + sections_i[istart - index_min[0]]);
-        const int ig = map_i[istart - index_min[0]];
+      for (int64_t istart = ismin; istart <= ismax; istart++) {
+        const int64_t ri0 = istart - (int64_t)index_min[0];
+        const int64_t istop_cand = istart + (int64_t)sections_i[ri0];
+        const int64_t istop = (ismax < istop_cand) ? ismax : istop_cand;
+        const int ig = map_i[ri0];
         if (ig < 0) {
           istart = istop; // skip over out-of-bounds indicies
           continue;
         }
 
-        const int n = istop - istart + 1;
-        const double *exp_line = &exp_i[istart - index_min[0]];
+        const int n = (int)(istop - istart + 1);
+        const double *exp_line = &exp_i[ri0];
 #if (GRID_DO_COLLOCATE)
         double *grid_line = &grid[base + (size_t)ig];
         GRID_PRAGMA_SIMD_LOOP
@@ -1339,14 +1430,16 @@ static inline void general_c000_to_grid_diag(
       }
 
 #if (!GRID_DO_COLLOCATE)
-      cij += ci * exp_j[j - index_min[1]];
+      cij += ci * exp_j[rj];
 #endif
     }
 
 #if (!GRID_DO_COLLOCATE)
-    cijk[0] += cij * exp_k[k - index_min[2]];
+    cijk[0] += cij * exp_k[rk];
 #endif
   }
+
+  free(exp_heap);
 }
 
 /*******************************************************************************
@@ -1396,8 +1489,8 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
   // sphere around rp of radius radius if the cell is very non-orthogonal this
   // implies that many useless points are included this estimate can be improved
   // (i.e. not box but sphere should be used)
-  int index_min[3] = {INT_MAX, INT_MAX, INT_MAX};
-  int index_max[3] = {INT_MIN, INT_MIN, INT_MIN};
+  double min_d[3] = {HUGE_VAL, HUGE_VAL, HUGE_VAL};
+  double max_d[3] = {-HUGE_VAL, -HUGE_VAL, -HUGE_VAL};
   for (int i = -1; i <= 1; i++) {
     for (int j = -1; j <= 1; j++) {
       for (int k = -1; k <= 1; k++) {
@@ -1407,43 +1500,92 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
         for (int idir = 0; idir < 3; idir++) {
           const double resc =
               dh_inv[0][idir] * x + dh_inv[1][idir] * y + dh_inv[2][idir] * z;
-          index_min[idir] = imin(index_min[idir], (int)floor(resc));
-          index_max[idir] = imax(index_max[idir], (int)ceil(resc));
+          if (!isfinite(resc)) {
+            fprintf(stderr,
+                    "Error: Non-finite grid coordinate in general_cijk_to_grid.\n");
+            abort();
+          }
+          const double fl = floor(resc);
+          const double cl = ceil(resc);
+          if (fl < min_d[idir]) {
+            min_d[idir] = fl;
+          }
+          if (cl > max_d[idir]) {
+            max_d[idir] = cl;
+          }
         }
       }
     }
   }
 
-  // Validate the cube ranges before they are used as VLA sizes. They are
-  // computed in 64 bit, as index_max - index_min may overflow int.
-  // The upper limit keeps all products of two ranges within int.
-  const int64_t max_range = 1 << 15;
+  // Validate bounds against int representability before casting, then check
+  // each axis range in 64 bit (sections[] stores int lengths <= range - 1).
+  int index_min[3], index_max[3];
+  size_t ranges[3];
   for (int idir = 0; idir < 3; idir++) {
+    if (min_d[idir] < (double)INT_MIN || min_d[idir] > (double)INT_MAX ||
+        max_d[idir] < (double)INT_MIN || max_d[idir] > (double)INT_MAX) {
+      fprintf(stderr,
+              "Error: Cube index bounds [%g, %g] exceed int range.\n",
+              min_d[idir], max_d[idir]);
+      abort();
+    }
+    index_min[idir] = (int)min_d[idir];
+    index_max[idir] = (int)max_d[idir];
     const int64_t range =
         (int64_t)index_max[idir] - (int64_t)index_min[idir] + 1;
     if (range <= 0) {
       return; // empty cube - nothing to do
     }
-    if (range > max_range) {
-      fprintf(stderr, "Error: Cube range %lld exceeds limit of %lld.\n",
-              (long long)range, (long long)max_range);
+    if (range > INT_MAX) {
+      fprintf(stderr, "Error: Cube range %lld exceeds INT_MAX.\n",
+              (long long)range);
       abort();
     }
+    ranges[idir] = (size_t)range;
   }
 
-  // Precompute mappings
-  const int range_i = index_max[0] - index_min[0] + 1;
-  int map_i[range_i], sections_i[range_i];
+  const size_t range_i = ranges[0];
+  const size_t range_j = ranges[1];
+  const size_t range_k = ranges[2];
+  size_t sum_ij = 0, sum_ranges = 0;
+  if (grid_size_add_overflow(range_i, range_j, &sum_ij) ||
+      grid_size_add_overflow(sum_ij, range_k, &sum_ranges)) {
+    fprintf(stderr, "Error: Cube mapping size overflow.\n");
+    abort();
+  }
+
+  // Precompute mappings (stack fast path, heap fallback for large cubes).
+  int map_stack[2 * GRID_GENERAL_STACK_1D_SUM];
+  int *map_heap = NULL;
+  int *map_buf = map_stack;
+  if (sum_ranges > GRID_GENERAL_STACK_1D_SUM) {
+    size_t total_ints = 0, bytes = 0;
+    if (grid_size_mul_overflow(sum_ranges, 2, &total_ints) ||
+        grid_size_mul_overflow(total_ints, sizeof(int), &bytes)) {
+      fprintf(stderr, "Error: Cube mapping allocation size overflow.\n");
+      abort();
+    }
+    map_heap = (int *)malloc(bytes);
+    if (map_heap == NULL) {
+      fprintf(stderr, "Error: Out of memory allocating cube mapping tables.\n");
+      abort();
+    }
+    map_buf = map_heap;
+  }
+  int *map_i = map_buf;
+  int *sections_i = map_i + range_i;
+  int *map_j = sections_i + range_i;
+  int *sections_j = map_j + range_j;
+  int *map_k = sections_j + range_j;
+  int *sections_k = map_k + range_k;
+
   const bool inbounds_i =
       general_precompute_mapping(index_min[0], index_max[0], shift_local[0],
                                  npts_global[0], bounds_i, map_i, sections_i);
-  const int range_j = index_max[1] - index_min[1] + 1;
-  int map_j[range_j], sections_j[range_j];
   const bool inbounds_j =
       general_precompute_mapping(index_min[1], index_max[1], shift_local[1],
                                  npts_global[1], bounds_j, map_j, sections_j);
-  const int range_k = index_max[2] - index_min[2] + 1;
-  int map_k[range_k], sections_k[range_k];
   const bool inbounds_k =
       general_precompute_mapping(index_min[2], index_max[2], shift_local[2],
                                  npts_global[2], bounds_k, map_k, sections_k);
@@ -1451,6 +1593,7 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
   // Nothing to do if the cube misses the local bounds along any axis. This
   // leaves touched_z unchanged, as no Z-plane would receive a contribution.
   if (!inbounds_i || !inbounds_j || !inbounds_k) {
+    free(map_heap);
     return;
   }
 
@@ -1461,15 +1604,45 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
     general_c000_to_grid_diag(zetp, dh, gp, npts_local, index_min, index_max,
                               map_i, map_j, map_k, sections_i, sections_j,
                               sections_k, radius, cijk, grid, touched_z);
+    free(map_heap);
     return;
   }
 
-  // Precompute exponentials
-  double exp_ij[range_i * range_j];
+  // Precompute 2D exponentials (stack fast path, heap fallback for large cubes).
+  size_t sz_ij = 0, sz_jk = 0, sz_ki = 0, sz_tmp = 0, sz_total = 0;
+  if (grid_size_mul_overflow(range_i, range_j, &sz_ij) ||
+      grid_size_mul_overflow(range_j, range_k, &sz_jk) ||
+      grid_size_mul_overflow(range_k, range_i, &sz_ki) ||
+      grid_size_add_overflow(sz_ij, sz_jk, &sz_tmp) ||
+      grid_size_add_overflow(sz_tmp, sz_ki, &sz_total)) {
+    free(map_heap);
+    fprintf(stderr, "Error: Cube 2D exp table size overflow.\n");
+    abort();
+  }
+  double exp_2d_stack[GRID_GENERAL_STACK_2D_TOTAL];
+  double *exp_2d_heap = NULL;
+  double *exp_2d_buf = exp_2d_stack;
+  if (sz_total > GRID_GENERAL_STACK_2D_TOTAL) {
+    size_t bytes = 0;
+    if (grid_size_mul_overflow(sz_total, sizeof(double), &bytes)) {
+      free(map_heap);
+      fprintf(stderr, "Error: Cube 2D exp table byte size overflow.\n");
+      abort();
+    }
+    exp_2d_heap = (double *)malloc(bytes);
+    if (exp_2d_heap == NULL) {
+      free(map_heap);
+      fprintf(stderr, "Error: Out of memory allocating 2D exp tables.\n");
+      abort();
+    }
+    exp_2d_buf = exp_2d_heap;
+  }
+  double *exp_ij = exp_2d_buf;
+  double *exp_jk = exp_ij + sz_ij;
+  double *exp_ki = exp_jk + sz_jk;
+
   general_fill_exp_table(0, 1, index_min, index_max, zetp, dh, gp, exp_ij);
-  double exp_jk[range_j * range_k];
   general_fill_exp_table(1, 2, index_min, index_max, zetp, dh, gp, exp_jk);
-  double exp_ki[range_k * range_i];
   general_fill_exp_table(2, 0, index_min, index_max, zetp, dh, gp, exp_ki);
 
   // go over the grid, but cycle if the point is not within the radius
@@ -1480,10 +1653,11 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
 #else
   (void)touched_z;
 #endif
-  for (int k = index_min[2]; k <= index_max[2]; k++) {
-    const int kg = map_k[k - index_min[2]];
+  for (int64_t k = index_min[2]; k <= index_max[2]; k++) {
+    const int64_t rk = k - (int64_t)index_min[2];
+    const int kg = map_k[rk];
     if (kg < 0) {
-      k += sections_k[k - index_min[2]]; // skip over out-of-bounds indicies
+      k += sections_k[rk]; // skip over out-of-bounds indicies
       continue;
     }
 
@@ -1505,6 +1679,9 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
     general_cijk_to_cij(lp, (double)k - gp[2], cijk, cij);
 #endif
   }
+
+  free(exp_2d_heap);
+  free(map_heap);
 }
 
 /*******************************************************************************

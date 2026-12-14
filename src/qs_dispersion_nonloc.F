@@ -156,6 +156,15 @@ MODULE qs_dispersion_nonloc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: k_lo, k_hi, d2_lo, d2_hi
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: kernel_of_k
       END SUBROUTINE cp2k_vdw_interp_kernel
+      SUBROUTINE cp2k_vdw_get_q0_vdw(n, q_cut, q_min, Z_ab, epsr_in, total_rho, gx, gy, gz, &
+                                     q0, dq0_drho, dq0_dgradrho) &
+         BIND(C, name="cp2k_vdw_get_q0_vdw")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: n
+         REAL(KIND=C_DOUBLE), VALUE                         :: q_cut, q_min, Z_ab, epsr_in
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: total_rho, gx, gy, gz
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: q0, dq0_drho, dq0_dgradrho
+      END SUBROUTINE cp2k_vdw_get_q0_vdw
    END INTERFACE
 
 ! **************************************************************************************************
@@ -2275,6 +2284,44 @@ CONTAINS
    !! This routine first calculates the q value defined in (DION equations 11 and 12), then
    !! saturates it according to (SOLER equation 5).
 ! **************************************************************************************************
+!> \brief OpenMP-chunked C kernel dispatch for contiguous get_q0_on_grid_vdw arrays.
+!> \param n ...
+!> \param q_cut ...
+!> \param q_min ...
+!> \param Z_ab ...
+!> \param total_rho ...
+!> \param gx ...
+!> \param gy ...
+!> \param gz ...
+!> \param q0 ...
+!> \param dq0_drho ...
+!> \param dq0_dgradrho ...
+! **************************************************************************************************
+   SUBROUTINE get_q0_on_grid_vdw_contig(n, q_cut, q_min, Z_ab, total_rho, gx, gy, gz, &
+                                        q0, dq0_drho, dq0_dgradrho)
+      INTEGER, INTENT(IN)                                :: n
+      REAL(dp), INTENT(IN)                               :: q_cut, q_min, Z_ab
+      REAL(dp), DIMENSION(n), INTENT(IN)                 :: total_rho, gx, gy, gz
+      REAL(dp), DIMENSION(n), INTENT(OUT)                :: q0, dq0_drho, dq0_dgradrho
+
+      INTEGER, PARAMETER                                 :: chunk_size = 4096
+
+      INTEGER                                            :: chunk_len, i_grid
+
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC, 1) &
+!$OMP             SHARED(total_rho, gx, gy, gz, q0, dq0_drho, dq0_dgradrho, n, q_cut, q_min, Z_ab) &
+!$OMP             PRIVATE(i_grid, chunk_len)
+      DO i_grid = 1, n, chunk_size
+         chunk_len = MIN(chunk_size, n - i_grid + 1)
+         CALL cp2k_vdw_get_q0_vdw(INT(chunk_len, KIND=C_INT), q_cut, q_min, Z_ab, epsr, &
+                                  total_rho(i_grid), gx(i_grid), gy(i_grid), gz(i_grid), &
+                                  q0(i_grid), dq0_drho(i_grid), dq0_dgradrho(i_grid))
+      END DO
+!$OMP END PARALLEL DO
+
+   END SUBROUTINE get_q0_on_grid_vdw_contig
+
+! **************************************************************************************************
 !> \brief This routine first calculates the q value defined in (DION equations 11 and 12), then
 !> saturates it according to (SOLER equation 5).
 !> \param total_rho ...
@@ -2300,7 +2347,7 @@ CONTAINS
       REAL(dp), PARAMETER :: LDA_A = 0.031091_dp, LDA_a1 = 0.2137_dp, LDA_b1 = 7.5957_dp, &
          LDA_b2 = 3.5876_dp, LDA_b3 = 1.6382_dp, LDA_b4 = 0.49294_dp
 
-      INTEGER                                            :: i_grid
+      INTEGER                                            :: i_grid, n
       REAL(dp)                                           :: dq0_dq, exponent, gradient_correction, &
                                                             kF, LDA_1, LDA_2, q, q__q_cut, q_cut, &
                                                             q_min, r_s, sqrt_r_s, Z_ab
@@ -2315,6 +2362,21 @@ CONTAINS
       CASE (vdw_nl_LMKLL)
          Z_ab = -1.887_dp
       END SELECT
+
+      n = SIZE(total_rho)
+      IF (n <= 0) RETURN
+      IF (IS_CONTIGUOUS(total_rho) .AND. &
+          IS_CONTIGUOUS(gradient_rho(1:n, 1)) .AND. &
+          IS_CONTIGUOUS(gradient_rho(1:n, 2)) .AND. &
+          IS_CONTIGUOUS(gradient_rho(1:n, 3)) .AND. &
+          IS_CONTIGUOUS(q0) .AND. &
+          IS_CONTIGUOUS(dq0_drho) .AND. &
+          IS_CONTIGUOUS(dq0_dgradrho)) THEN
+         CALL get_q0_on_grid_vdw_contig(n, q_cut, q_min, Z_ab, total_rho, &
+                                        gradient_rho(1:n, 1), gradient_rho(1:n, 2), &
+                                        gradient_rho(1:n, 3), q0, dq0_drho, dq0_dgradrho)
+         RETURN
+      END IF
 
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(total_rho, gradient_rho, q0, dq0_drho, dq0_dgradrho, q_cut, q_min, Z_ab) &
 !$OMP             PRIVATE(dq0_dq, exponent, gradient_correction, kF, LDA_1, LDA_2, q, q__q_cut, r_s, sqrt_r_s)
