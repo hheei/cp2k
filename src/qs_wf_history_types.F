@@ -37,7 +37,7 @@ MODULE qs_wf_history_types
 
    PUBLIC :: qs_wf_snapshot_type, &
              qs_wf_history_type, qs_wf_history_p_type
-   PUBLIC :: wfi_retain, wfi_release, wfi_clear, wfi_get_snapshot
+   PUBLIC :: wfi_retain, wfi_release, wfi_clear, wfi_get_snapshot, wfs_clear_sc
 
 ! **************************************************************************************************
 !> \brief represent a past snapshot of the wavefunction.
@@ -59,6 +59,8 @@ MODULE qs_wf_history_types
 ! **************************************************************************************************
    TYPE qs_wf_snapshot_type
       TYPE(cp_fm_type), DIMENSION(:), POINTER :: wf => NULL()
+      TYPE(cp_fm_type), DIMENSION(:), ALLOCATABLE :: sc
+      LOGICAL, DIMENSION(:), ALLOCATABLE :: sc_valid
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER :: rho_r => NULL()
       TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER :: rho_g => NULL()
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER :: rho_ao => NULL()
@@ -122,6 +124,31 @@ MODULE qs_wf_history_types
 CONTAINS
 
 ! **************************************************************************************************
+!> \brief Releases cached S_i * C_i products on a snapshot and resets per-spin validity flags.
+!> \param snapshot the snapshot whose cached SC matrices should be cleared
+! **************************************************************************************************
+   SUBROUTINE wfs_clear_sc(snapshot)
+      TYPE(qs_wf_snapshot_type), INTENT(INOUT)           :: snapshot
+
+      INTEGER                                            :: ispin
+
+      IF (ALLOCATED(snapshot%sc)) THEN
+         DO ispin = 1, SIZE(snapshot%sc)
+            IF (ALLOCATED(snapshot%sc_valid)) THEN
+               IF (ispin <= SIZE(snapshot%sc_valid)) THEN
+                  IF (snapshot%sc_valid(ispin)) CALL cp_fm_release(snapshot%sc(ispin))
+               END IF
+            ELSE
+               CALL cp_fm_release(snapshot%sc(ispin))
+            END IF
+         END DO
+         DEALLOCATE (snapshot%sc)
+      END IF
+      IF (ALLOCATED(snapshot%sc_valid)) DEALLOCATE (snapshot%sc_valid)
+
+   END SUBROUTINE wfs_clear_sc
+
+! **************************************************************************************************
 !> \brief releases a snapshot of a wavefunction (see doc/ReferenceCounting.html)
 !> \param snapshot the snapshot to release
 !> \par History
@@ -134,6 +161,7 @@ CONTAINS
 
       INTEGER                                            :: i, ic, ikp, ispin
 
+      CALL wfs_clear_sc(snapshot)
       CALL cp_fm_release(snapshot%wf)
       ! snapshot%rho_r & snapshot%rho_g is deallocated in wfs_update
       ! of qs_wf_history_methods, in case you wonder about it.

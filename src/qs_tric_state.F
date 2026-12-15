@@ -77,7 +77,8 @@ MODULE qs_tric_state
    USE qs_wf_history_methods,           ONLY: wfi_create
    USE qs_wf_history_types,             ONLY: qs_wf_history_type,&
                                               qs_wf_snapshot_type,&
-                                              wfi_release
+                                              wfi_release,&
+                                              wfs_clear_sc
    USE scf_control_types,               ONLY: scf_control_type
 #include "./base/base_uses.f90"
 
@@ -1432,6 +1433,8 @@ CONTAINS
          ALLOCATE (dst)
       END IF
 
+      CALL wfs_clear_sc(dst)
+
       dst%dt = src%dt
 
       ! FM wavefunctions
@@ -1514,6 +1517,7 @@ CONTAINS
 
       INTEGER                                            :: i
 
+      CALL wfs_clear_sc(snapshot)
       CALL cp_fm_release(snapshot%wf)
       IF (ASSOCIATED(snapshot%rho_r)) THEN
          DO i = 1, SIZE(snapshot%rho_r)

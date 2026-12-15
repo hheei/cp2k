@@ -123,7 +123,8 @@ MODULE qs_wf_history_methods
    USE qs_wf_history_types,             ONLY: qs_wf_history_type,&
                                               qs_wf_snapshot_type,&
                                               wfi_get_snapshot,&
-                                              wfi_release
+                                              wfi_release,&
+                                              wfs_clear_sc
    USE scf_control_types,               ONLY: scf_control_type
 #include "./base/base_uses.f90"
 
@@ -154,6 +155,7 @@ CONTAINS
                snapshot%rho_g, snapshot%rho_ao, snapshot%rho_ao_kp, &
                snapshot%overlap, snapshot%wf_kp, snapshot%overlap_cfm_kp, &
                snapshot%kp_pbc_shift, snapshot%rho_frozen)
+      CALL wfs_clear_sc(snapshot)
       snapshot%dt = 1.0_dp
    END SUBROUTINE wfs_create
 
@@ -231,6 +233,7 @@ CONTAINS
       nspins = dft_control%nspins
       snapshot%dt = 1.0_dp
       IF (PRESENT(dt)) snapshot%dt = dt
+      CALL wfs_clear_sc(snapshot)
       IF (wf_history%store_wf) THEN
          CALL get_qs_env(qs_env, mos=mos)
          IF (.NOT. ASSOCIATED(snapshot%wf)) THEN
@@ -712,8 +715,10 @@ CONTAINS
 
       INTEGER                                            :: actual_extrapolation_method_nr, handle, &
                                                             i, img, io_unit, ispin, k, n, nmo, &
-                                                            nvec, print_level
-      LOGICAL                                            :: do_kpoints, my_orthogonal_wf, use_overlap
+                                                            nspins_snap, nvec, print_level, &
+                                                            sc_handle
+      LOGICAL                                            :: do_kpoints, my_orthogonal_wf, &
+                                                            use_overlap, use_sc_cache
       REAL(KIND=dp)                                      :: alpha, t0, t1, t2
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: coeffs
       TYPE(cp_dbcsr_sm_fm_rhs_type)                      :: rhs_wf
@@ -725,11 +730,12 @@ CONTAINS
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s, rho_ao, rho_frozen_ao
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: rho_ao_kp
       TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos
+      TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(qs_rho_type), POINTER                         :: rho
       TYPE(qs_wf_snapshot_type), POINTER                 :: t0_state, t1_state
 
       NULLIFY (mos, ao_mo_fm_pools, t0_state, t1_state, mo_coeff, &
-               rho, rho_ao, rho_frozen_ao)
+               rho, rho_ao, rho_frozen_ao, para_env)
 
       use_overlap = wf_history%store_overlap
 
@@ -742,7 +748,7 @@ CONTAINS
       CPASSERT(ASSOCIATED(wf_history))
       CPASSERT(wf_history%ref_count > 0)
       CPASSERT(ASSOCIATED(qs_env))
-      CALL get_qs_env(qs_env, mos=mos, rho=rho, do_kpoints=do_kpoints)
+      CALL get_qs_env(qs_env, mos=mos, rho=rho, do_kpoints=do_kpoints, para_env=para_env)
       CALL mpools_get(qs_env%mpools, ao_mo_fm_pools=ao_mo_fm_pools)
       ! chooses the method for this extrapolation
       IF (wf_history%snapshot_count < 1) THEN
@@ -1193,25 +1199,65 @@ CONTAINS
 
                t1_state => wfi_get_snapshot(wf_history, wf_index=1)
 
-               ! The right-hand side C_1 is the same for all snapshots: convert it to DBCSR once.
-               IF (nvec > 1) &
-                  CALL cp_dbcsr_sm_fm_rhs_create(rhs_wf, t1_state%overlap, t1_state%wf(ispin), k)
+               use_sc_cache = wfi_gext_can_cache_sc(wf_history, nvec, ispin, matrix_struct, &
+                                                    n, k, use_overlap, para_env)
 
                ! do the linear combination of previous PSs
                CALL cp_fm_set_all(mo_coeff, 0.0_dp)
-               DO i = 1, nvec
-                  t0_state => wfi_get_snapshot(wf_history, wf_index=i)
-                  IF (nvec > 1) THEN
-                     CALL cp_dbcsr_sm_fm_multiply_rhs(t0_state%overlap, rhs_wf, t1_state%wf(ispin), &
-                                                      fm_tmp, k)
-                  ELSE
-                     CALL cp_dbcsr_sm_fm_multiply(t0_state%overlap, t1_state%wf(ispin), fm_tmp, k)
-                  END IF
-                  CALL parallel_gemm('T', 'N', k, k, n, 1.0_dp, t0_state%wf(ispin), fm_tmp, 0.0_dp, csc)
-                  CALL parallel_gemm('N', 'N', n, k, k, 1.0_dp, t0_state%wf(ispin), csc, 0.0_dp, fm_tmp)
-                  CALL cp_fm_scale_and_add(1.0_dp, mo_coeff, coeffs(i), fm_tmp)
-               END DO
-               IF (nvec > 1) CALL cp_dbcsr_sm_fm_rhs_release(rhs_wf)
+               IF (use_sc_cache) THEN
+                  DO i = 1, nvec
+                     t0_state => wfi_get_snapshot(wf_history, wf_index=i)
+                     nspins_snap = SIZE(t0_state%wf)
+                     IF (.NOT. ALLOCATED(t0_state%sc)) THEN
+                        ALLOCATE (t0_state%sc(nspins_snap))
+                        ALLOCATE (t0_state%sc_valid(nspins_snap))
+                        t0_state%sc_valid(:) = .FALSE.
+                     ELSE IF (SIZE(t0_state%sc) /= nspins_snap .OR. &
+                              .NOT. ALLOCATED(t0_state%sc_valid)) THEN
+                        CALL wfs_clear_sc(t0_state)
+                        ALLOCATE (t0_state%sc(nspins_snap))
+                        ALLOCATE (t0_state%sc_valid(nspins_snap))
+                        t0_state%sc_valid(:) = .FALSE.
+                     END IF
+                     IF (.NOT. t0_state%sc_valid(ispin)) THEN
+                        CALL timeset("wfi_gext_sc_build", sc_handle)
+                        CALL cp_fm_create(t0_state%sc(ispin), t0_state%wf(ispin)%matrix_struct, &
+                                          name="ws_snap-sc")
+                        CALL cp_dbcsr_sm_fm_multiply(t0_state%overlap, t0_state%wf(ispin), &
+                                                     t0_state%sc(ispin), k)
+                        t0_state%sc_valid(ispin) = .TRUE.
+                        CALL timestop(sc_handle)
+                     END IF
+                     IF (i == 1) THEN
+                        ! Preserve exact C_1^T * (S_1 * C_1) multiplication order for i = 1
+                        CALL parallel_gemm('T', 'N', k, k, n, 1.0_dp, t1_state%wf(ispin), &
+                                           t0_state%sc(ispin), 0.0_dp, csc)
+                     ELSE
+                        ! Symmetric overlap identity: C_i^T * (S_i * C_1) = (S_i * C_i)^T * C_1
+                        CALL parallel_gemm('T', 'N', k, k, n, 1.0_dp, t0_state%sc(ispin), &
+                                           t1_state%wf(ispin), 0.0_dp, csc)
+                     END IF
+                     CALL parallel_gemm('N', 'N', n, k, k, 1.0_dp, t0_state%wf(ispin), csc, 0.0_dp, fm_tmp)
+                     CALL cp_fm_scale_and_add(1.0_dp, mo_coeff, coeffs(i), fm_tmp)
+                  END DO
+               ELSE
+                  ! The right-hand side C_1 is the same for all snapshots: convert it to DBCSR once.
+                  IF (nvec > 1) &
+                     CALL cp_dbcsr_sm_fm_rhs_create(rhs_wf, t1_state%overlap, t1_state%wf(ispin), k)
+                  DO i = 1, nvec
+                     t0_state => wfi_get_snapshot(wf_history, wf_index=i)
+                     IF (nvec > 1) THEN
+                        CALL cp_dbcsr_sm_fm_multiply_rhs(t0_state%overlap, rhs_wf, t1_state%wf(ispin), &
+                                                         fm_tmp, k)
+                     ELSE
+                        CALL cp_dbcsr_sm_fm_multiply(t0_state%overlap, t1_state%wf(ispin), fm_tmp, k)
+                     END IF
+                     CALL parallel_gemm('T', 'N', k, k, n, 1.0_dp, t0_state%wf(ispin), fm_tmp, 0.0_dp, csc)
+                     CALL parallel_gemm('N', 'N', n, k, k, 1.0_dp, t0_state%wf(ispin), csc, 0.0_dp, fm_tmp)
+                     CALL cp_fm_scale_and_add(1.0_dp, mo_coeff, coeffs(i), fm_tmp)
+                  END DO
+                  IF (nvec > 1) CALL cp_dbcsr_sm_fm_rhs_release(rhs_wf)
+               END IF
                CALL cp_fm_release(csc)
                CALL cp_fm_release(fm_tmp)
                CALL reorthogonalize_vectors(qs_env, &
@@ -2968,5 +3014,123 @@ CONTAINS
       CALL dbcsr_iterator_stop(iter)
 
    END FUNCTION has_transposed_blocks
+
+! **************************************************************************************************
+!> \brief Strictly compares two FM matrix structures, including BOTH ScaLAPACK descriptors
+!>        (avoids cp_fm_struct_equivalent's self-comparison bug in descriptor check).
+!> \param s1 first FM structure
+!> \param s2 second FM structure
+!> \return .TRUE. iff s1 and s2 are strictly compatible
+! **************************************************************************************************
+   FUNCTION fm_structs_strictly_compatible(s1, s2) RESULT(compat)
+      TYPE(cp_fm_struct_type), POINTER                   :: s1, s2
+      LOGICAL                                            :: compat
+
+      compat = .FALSE.
+      IF (.NOT. ASSOCIATED(s1) .OR. .NOT. ASSOCIATED(s2)) RETURN
+      IF (ASSOCIATED(s1, s2)) THEN
+         compat = .TRUE.
+         RETURN
+      END IF
+      IF (.NOT. ASSOCIATED(s1%context) .OR. .NOT. ASSOCIATED(s2%context)) RETURN
+      compat = (s1%context == s2%context) .AND. &
+               (s1%nrow_global == s2%nrow_global) .AND. &
+               (s1%ncol_global == s2%ncol_global) .AND. &
+               (s1%nrow_block == s2%nrow_block) .AND. &
+               (s1%ncol_block == s2%ncol_block) .AND. &
+               (s1%local_leading_dimension == s2%local_leading_dimension) .AND. &
+               ALL(s1%first_p_pos == s2%first_p_pos) .AND. &
+               ALL(s1%descriptor(1:9) == s2%descriptor(1:9))
+   END FUNCTION fm_structs_strictly_compatible
+
+! **************************************************************************************************
+!> \brief Collective eligibility check for lazily caching S_i * C_i across GEXT_PROJ snapshots.
+!> \param wf_history wavefunction history
+!> \param nvec number of snapshots used
+!> \param ispin spin channel index
+!> \param ref_struct target FM matrix_struct (nao x nmo) for this spin
+!> \param n global AO dimension
+!> \param k global MO dimension for this spin
+!> \param use_overlap whether overlap matrices are stored
+!> \param para_env MPI communicator for collective consensus
+!> \return .TRUE. iff all ranks agree that cached SC path is safe for all i = 1..nvec
+! **************************************************************************************************
+   FUNCTION wfi_gext_can_cache_sc(wf_history, nvec, ispin, ref_struct, n, k, &
+                                  use_overlap, para_env) RESULT(can_cache)
+      TYPE(qs_wf_history_type), POINTER                  :: wf_history
+      INTEGER, INTENT(IN)                                :: nvec, ispin
+      TYPE(cp_fm_struct_type), POINTER                   :: ref_struct
+      INTEGER, INTENT(IN)                                :: n, k
+      LOGICAL, INTENT(IN)                                :: use_overlap
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      LOGICAL                                            :: can_cache
+
+      INTEGER                                            :: i, local_ok, s_ncol, s_nrow
+      LOGICAL                                            :: ok
+      TYPE(qs_wf_snapshot_type), POINTER                 :: snap, snap1
+
+      ok = use_overlap .AND. (nvec >= 1) .AND. ASSOCIATED(ref_struct) .AND. ASSOCIATED(para_env)
+      IF (ok) ok = (ref_struct%nrow_global == n) .AND. (ref_struct%ncol_global == k)
+
+      NULLIFY (snap1)
+      IF (ok) THEN
+         snap1 => wfi_get_snapshot(wf_history, wf_index=1)
+         ok = ASSOCIATED(snap1)
+         IF (ok) ok = ASSOCIATED(snap1%overlap) .AND. ASSOCIATED(snap1%wf)
+      END IF
+
+      IF (ok) THEN
+         DO i = 1, nvec
+            snap => wfi_get_snapshot(wf_history, wf_index=i)
+            IF (.NOT. ASSOCIATED(snap)) THEN
+               ok = .FALSE.
+               EXIT
+            END IF
+            IF (.NOT. ASSOCIATED(snap%overlap) .OR. .NOT. ASSOCIATED(snap%wf)) THEN
+               ok = .FALSE.
+               EXIT
+            END IF
+            IF (ispin < 1 .OR. ispin > SIZE(snap%wf)) THEN
+               ok = .FALSE.
+               EXIT
+            END IF
+            IF (dbcsr_get_matrix_type(snap%overlap) /= dbcsr_type_symmetric) THEN
+               ok = .FALSE.
+               EXIT
+            END IF
+            CALL dbcsr_get_info(snap%overlap, nfullrows_total=s_nrow, nfullcols_total=s_ncol)
+            IF (s_nrow /= n .OR. s_ncol /= n) THEN
+               ok = .FALSE.
+               EXIT
+            END IF
+            IF (i > 1) THEN
+               IF (.NOT. cp_dbcsr_same_layout(snap%overlap, snap1%overlap)) THEN
+                  ok = .FALSE.
+                  EXIT
+               END IF
+            END IF
+            IF (.NOT. fm_structs_strictly_compatible(snap%wf(ispin)%matrix_struct, ref_struct)) THEN
+               ok = .FALSE.
+               EXIT
+            END IF
+            IF (ALLOCATED(snap%sc) .AND. ALLOCATED(snap%sc_valid)) THEN
+               IF (ispin <= SIZE(snap%sc) .AND. ispin <= SIZE(snap%sc_valid)) THEN
+                  IF (snap%sc_valid(ispin)) THEN
+                     IF (.NOT. fm_structs_strictly_compatible(snap%sc(ispin)%matrix_struct, &
+                                                              ref_struct)) THEN
+                        ok = .FALSE.
+                        EXIT
+                     END IF
+                  END IF
+               END IF
+            END IF
+         END DO
+      END IF
+
+      local_ok = MERGE(1, 0, ok)
+      IF (ASSOCIATED(para_env)) CALL para_env%min(local_ok)
+      can_cache = (local_ok == 1)
+
+   END FUNCTION wfi_gext_can_cache_sc
 
 END MODULE qs_wf_history_methods

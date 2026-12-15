@@ -137,6 +137,11 @@ MODULE realspace_grid_types
       INTEGER, DIMENSION(:, :), ALLOCATABLE :: rs2pw_send_tasks, rs2pw_recv_tasks
       INTEGER, DIMENSION(:), ALLOCATABLE :: rs2pw_send_sizes, rs2pw_recv_sizes
 
+      ! Reusable flat scratch buffer for distributed halo exchanges (4 disjoint slices).
+      ! Guarded by halo_scratch_in_use because multiple rs_grid instances share one desc.
+      REAL(KIND=dp), DIMENSION(:), ALLOCATABLE :: halo_scratch
+      LOGICAL :: halo_scratch_in_use = .FALSE.
+
    END TYPE realspace_grid_desc_type
 
    TYPE realspace_grid_type
@@ -237,6 +242,7 @@ CONTAINS
       desc%dh_inv = pw_grid%dh_inv
       desc%orthorhombic = pw_grid%orthorhombic
       desc%ref_count = 1
+      desc%halo_scratch_in_use = .FALSE.
 
       IF (pw_grid%para%mode == PW_MODE_LOCAL) THEN
          ! The corresponding group has dimension 1
@@ -574,6 +580,7 @@ CONTAINS
       END IF
 
       CALL rs_pw_plan_drop(desc)
+      CALL rs_halo_scratch_drop(desc)
 
    END SUBROUTINE rs_grid_reorder_ranks
 
@@ -1057,6 +1064,201 @@ CONTAINS
    END SUBROUTINE rs_pw_plan_drop
 
 ! **************************************************************************************************
+!> \brief Drops the shared flat halo scratch buffer on a descriptor.
+!> \param desc ...
+! **************************************************************************************************
+   PURE SUBROUTINE rs_halo_scratch_drop(desc)
+      TYPE(realspace_grid_desc_type), INTENT(INOUT)      :: desc
+
+      IF (ALLOCATED(desc%halo_scratch)) DEALLOCATE (desc%halo_scratch)
+      desc%halo_scratch_in_use = .FALSE.
+
+   END SUBROUTINE rs_halo_scratch_drop
+
+! **************************************************************************************************
+!> \brief Computes the element count of a 3D halo box in int_8 with overflow checking.
+!> \param lb lower bounds (3)
+!> \param ub upper bounds (3)
+!> \return element count (0 if empty along any axis)
+! **************************************************************************************************
+   FUNCTION halo_box_size(lb, ub) RESULT(n)
+      INTEGER, DIMENSION(3), INTENT(IN)                  :: lb, ub
+      INTEGER(KIND=int_8)                                :: n
+
+      INTEGER(KIND=int_8)                                :: n1, n2, n3
+
+      IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) THEN
+         n = 0_int_8
+         RETURN
+      END IF
+      n1 = INT(ub(1) - lb(1) + 1, KIND=int_8)
+      n2 = INT(ub(2) - lb(2) + 1, KIND=int_8)
+      n3 = INT(ub(3) - lb(3) + 1, KIND=int_8)
+      CPASSERT(n1 <= HUGE(0_int_8)/n2)
+      n = n1*n2
+      CPASSERT(n <= HUGE(0_int_8)/n3)
+      n = n*n3
+   END FUNCTION halo_box_size
+
+! **************************************************************************************************
+!> \brief Sums 4 halo slice sizes in int_8 with overflow checks and ensures flat scratch capacity.
+!>        Must ONLY be called when no MPI requests referencing scratch are in flight.
+!> \param scratch allocatable flat scratch buffer
+!> \param n1 ...
+!> \param n2 ...
+!> \param n3 ...
+!> \param n4 ...
+! **************************************************************************************************
+   SUBROUTINE rs_halo_scratch_ensure(scratch, n1, n2, n3, n4)
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:), &
+         INTENT(INOUT)                                   :: scratch
+      INTEGER(KIND=int_8), INTENT(IN)                    :: n1, n2, n3, n4
+
+      INTEGER(KIND=int_8)                                :: cap, total
+
+      CPASSERT(n1 >= 0_int_8 .AND. n2 >= 0_int_8)
+      CPASSERT(n3 >= 0_int_8 .AND. n4 >= 0_int_8)
+      CPASSERT(n1 <= HUGE(0_int_8) - n2)
+      total = n1 + n2
+      CPASSERT(total <= HUGE(0_int_8) - n3)
+      total = total + n3
+      CPASSERT(total <= HUGE(0_int_8) - n4)
+      total = total + n4
+      cap = MAX(1_int_8, total)
+      IF (ALLOCATED(scratch)) THEN
+         IF (SIZE(scratch, KIND=int_8) < cap) THEN
+            DEALLOCATE (scratch)
+            ALLOCATE (scratch(cap))
+         END IF
+      ELSE
+         ALLOCATE (scratch(cap))
+      END IF
+   END SUBROUTINE rs_halo_scratch_ensure
+
+! **************************************************************************************************
+!> \brief Packs a 3D halo box from a contiguous 3D realspace grid into a contiguous 3D halo buffer.
+!> \param src contiguous source grid with explicit lower bounds
+!> \param lb1 ...
+!> \param lb2 ...
+!> \param lb3 ...
+!> \param lb box lower bounds
+!> \param ub box upper bounds
+!> \param dst contiguous destination halo buffer with bounds lb:ub
+! **************************************************************************************************
+   SUBROUTINE halo_pack_3d(src, lb1, lb2, lb3, lb, ub, dst)
+      INTEGER, INTENT(IN)                                :: lb1, lb2, lb3
+      REAL(KIND=dp), CONTIGUOUS, &
+         DIMENSION(lb1:, lb2:, lb3:), INTENT(IN)         :: src
+      INTEGER, DIMENSION(3), INTENT(IN)                  :: lb, ub
+      REAL(KIND=dp), CONTIGUOUS, &
+         DIMENSION(lb(1):, lb(2):, lb(3):), INTENT(OUT)  :: dst
+
+      INTEGER                                            :: my_id, num_threads, y, z, z_lo, z_hi
+
+      IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
+
+      num_threads = 1
+      my_id = 0
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          PRIVATE(z_lo, z_hi, y, z, my_id, num_threads) &
+!$OMP          SHARED(src, dst, lb, ub)
+!$    num_threads = MIN(omp_get_num_threads(), ub(3) - lb(3) + 1)
+!$    my_id = omp_get_thread_num()
+      IF (my_id < num_threads) THEN
+         z_lo = lb(3) + ((ub(3) - lb(3) + 1)*my_id)/num_threads
+         z_hi = lb(3) + ((ub(3) - lb(3) + 1)*(my_id + 1))/num_threads - 1
+         DO z = z_lo, z_hi
+            DO y = lb(2), ub(2)
+               dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
+            END DO
+         END DO
+      END IF
+!$OMP END PARALLEL
+   END SUBROUTINE halo_pack_3d
+
+! **************************************************************************************************
+!> \brief Adds a contiguous 3D halo buffer into a contiguous 3D realspace grid.
+!> \param src contiguous received halo buffer with bounds lb:ub
+!> \param lb box lower bounds
+!> \param ub box upper bounds
+!> \param lb1 ...
+!> \param lb2 ...
+!> \param lb3 ...
+!> \param dst contiguous destination grid with explicit lower bounds
+! **************************************************************************************************
+   SUBROUTINE halo_unpack_add_3d(src, lb, ub, lb1, lb2, lb3, dst)
+      INTEGER, DIMENSION(3), INTENT(IN)                  :: lb, ub
+      REAL(KIND=dp), CONTIGUOUS, &
+         DIMENSION(lb(1):, lb(2):, lb(3):), INTENT(IN)   :: src
+      INTEGER, INTENT(IN)                                :: lb1, lb2, lb3
+      REAL(KIND=dp), CONTIGUOUS, &
+         DIMENSION(lb1:, lb2:, lb3:), INTENT(INOUT)      :: dst
+
+      INTEGER                                            :: my_id, num_threads, y, z, z_lo, z_hi
+
+      IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
+
+      num_threads = 1
+      my_id = 0
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          PRIVATE(z_lo, z_hi, y, z, my_id, num_threads) &
+!$OMP          SHARED(src, dst, lb, ub)
+!$    num_threads = MIN(omp_get_num_threads(), ub(3) - lb(3) + 1)
+!$    my_id = omp_get_thread_num()
+      IF (my_id < num_threads) THEN
+         z_lo = lb(3) + ((ub(3) - lb(3) + 1)*my_id)/num_threads
+         z_hi = lb(3) + ((ub(3) - lb(3) + 1)*(my_id + 1))/num_threads - 1
+         DO z = z_lo, z_hi
+            DO y = lb(2), ub(2)
+               dst(lb(1):ub(1), y, z) = dst(lb(1):ub(1), y, z) + src(lb(1):ub(1), y, z)
+            END DO
+         END DO
+      END IF
+!$OMP END PARALLEL
+   END SUBROUTINE halo_unpack_add_3d
+
+! **************************************************************************************************
+!> \brief Copies a contiguous 3D halo buffer into a contiguous 3D realspace grid.
+!> \param src contiguous received halo buffer with bounds lb:ub
+!> \param lb box lower bounds
+!> \param ub box upper bounds
+!> \param lb1 ...
+!> \param lb2 ...
+!> \param lb3 ...
+!> \param dst contiguous destination grid with explicit lower bounds
+! **************************************************************************************************
+   SUBROUTINE halo_unpack_copy_3d(src, lb, ub, lb1, lb2, lb3, dst)
+      INTEGER, DIMENSION(3), INTENT(IN)                  :: lb, ub
+      REAL(KIND=dp), CONTIGUOUS, &
+         DIMENSION(lb(1):, lb(2):, lb(3):), INTENT(IN)   :: src
+      INTEGER, INTENT(IN)                                :: lb1, lb2, lb3
+      REAL(KIND=dp), CONTIGUOUS, &
+         DIMENSION(lb1:, lb2:, lb3:), INTENT(INOUT)      :: dst
+
+      INTEGER                                            :: my_id, num_threads, y, z, z_lo, z_hi
+
+      IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
+
+      num_threads = 1
+      my_id = 0
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          PRIVATE(z_lo, z_hi, y, z, my_id, num_threads) &
+!$OMP          SHARED(src, dst, lb, ub)
+!$    num_threads = MIN(omp_get_num_threads(), ub(3) - lb(3) + 1)
+!$    my_id = omp_get_thread_num()
+      IF (my_id < num_threads) THEN
+         z_lo = lb(3) + ((ub(3) - lb(3) + 1)*my_id)/num_threads
+         z_hi = lb(3) + ((ub(3) - lb(3) + 1)*(my_id + 1))/num_threads - 1
+         DO z = z_lo, z_hi
+            DO y = lb(2), ub(2)
+               dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
+            END DO
+         END DO
+      END IF
+!$OMP END PARALLEL
+   END SUBROUTINE halo_unpack_copy_3d
+
+! **************************************************************************************************
 !> \brief does the rs2pw transfer in the case where the rs grid is
 !>       distributed (3D domain decomposition)
 !> \param rs ...
@@ -1083,33 +1285,38 @@ CONTAINS
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pw
 
       CHARACTER(LEN=200)                                 :: error_string
-      INTEGER :: completed, dest_down, dest_up, i, idir, lb, my_id, my_pw_rank, my_rs_rank, &
-         n_shifts, nn, num_threads, position, source_down, source_up, ub
+      INTEGER :: completed, dest_down, dest_up, i, idir, my_pw_rank, my_rs_rank, n_shifts, &
+         position, source_down, source_up
+      INTEGER(KIND=int_8)                                :: n_rd, n_ru, n_sd, n_su, o1, o2, o3, o4
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_sizes, send_sizes, ushifts
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: recv_tasks, send_tasks
       INTEGER, DIMENSION(2)                              :: neighbours
       INTEGER, DIMENSION(3)                              :: lb_recv_down, lb_recv_up, lb_send_down, &
                                                             lb_send_up, ub_recv_down, ub_recv_up, &
                                                             ub_send_down, ub_send_up
-      LOGICAL                                            :: self_direct, z_direct
+      LOGICAL                                            :: self_direct, use_halo_scratch, z_direct
       LOGICAL, DIMENSION(3)                              :: halo_swapped
       REAL(KIND=dp)                                      :: pw_sum, rs_sum
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: recv_buf_3d_down, recv_buf_3d_up, &
-                                                            send_buf_3d_down, send_buf_3d_up
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:), TARGET   :: local_halo_scratch
       REAL(KIND=dp), ASYNCHRONOUS, CONTIGUOUS, &
-         DIMENSION(:, :, :), POINTER                     :: send_slab_down, send_slab_up
+         DIMENSION(:, :, :), POINTER :: recv_buf_3d_down, recv_buf_3d_up, send_buf_3d_down, &
+         send_buf_3d_up, send_slab_down, send_slab_up
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: halo_buf
       TYPE(cp_1d_r_cp_type), ALLOCATABLE, DIMENSION(:)   :: recv_bufs, send_bufs
       TYPE(mp_request_type), ALLOCATABLE, DIMENSION(:)   :: recv_reqs, send_reqs
       TYPE(mp_request_type), DIMENSION(4)                :: req
 
-      num_threads = 1
-      my_id = 0
+      NULLIFY (recv_buf_3d_down, recv_buf_3d_up, send_buf_3d_down, send_buf_3d_up, &
+               send_slab_down, send_slab_up, halo_buf)
 
       ! safety check, to be removed once we're absolute sure the routine is correct
       IF (debug_this_module) THEN
          rs_sum = accurate_sum(rs%r)*ABS(det_3x3(rs%desc%dh))
          CALL rs%desc%group%sum(rs_sum)
       END IF
+
+      use_halo_scratch = .NOT. rs%desc%halo_scratch_in_use
+      IF (use_halo_scratch) rs%desc%halo_scratch_in_use = .TRUE.
 
       halo_swapped = .FALSE.
       ! We don't need to send the 'edges' of the halos that have already been sent
@@ -1142,10 +1349,8 @@ CONTAINS
                neighbours = get_limit(rs%desc%npts(idir), rs%desc%group_dim(idir), position)
                ushifts(n_shifts) = ushifts(n_shifts - 1) + (neighbours(2) - neighbours(1) + 1)
 
-               ! The border data has to be send/received from the neighbours
-               ! First we calculate the source and destination processes for the shift
-               ! We do both shifts at once to allow for more overlap of communication and buffer packing/unpacking
-
+               ! Compute BOTH down and up bounds before ensuring flat scratch capacity so
+               ! halo_scratch is never reallocated while any MPI request is in flight.
                CALL cart_shift(rs, idir, -1*n_shifts, source_down, dest_down)
 
                lb_send_down(:) = rs%lb_local(:)
@@ -1177,41 +1382,6 @@ CONTAINS
                   END IF
                END DO
 
-               ! post the receive
-               ALLOCATE (recv_buf_3d_down(lb_recv_down(1):ub_recv_down(1), &
-                                          lb_recv_down(2):ub_recv_down(2), lb_recv_down(3):ub_recv_down(3)))
-               CALL rs%desc%group%irecv(recv_buf_3d_down, source_down, req(1))
-
-               IF (z_direct) THEN
-                  ! the z halo is sent in place, it is not written before the send completes
-                  send_slab_down => rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
-                                         lb_send_down(3):ub_send_down(3))
-                  CALL rs%desc%group%isend(send_slab_down, dest_down, req(3))
-               ELSE
-                  ! now allocate, pack and send the send buffer
-                  nn = PRODUCT(ub_send_down - lb_send_down + 1)
-                  ALLOCATE (send_buf_3d_down(lb_send_down(1):ub_send_down(1), &
-                                             lb_send_down(2):ub_send_down(2), lb_send_down(3):ub_send_down(3)))
-
-!$OMP PARALLEL DEFAULT(NONE), &
-!$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
-!$OMP          SHARED(send_buf_3d_down,rs,lb_send_down,ub_send_down)
-!$                num_threads = MIN(omp_get_num_threads(), ub_send_down(3) - lb_send_down(3) + 1)
-!$                my_id = omp_get_thread_num()
-                  IF (my_id < num_threads) THEN
-                     lb = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*my_id)/num_threads
-                     ub = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*(my_id + 1))/num_threads - 1
-
-                     send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
-                                      lb:ub) = rs%r(lb_send_down(1):ub_send_down(1), &
-                                                    lb_send_down(2):ub_send_down(2), lb:ub)
-                  END IF
-!$OMP END PARALLEL
-
-                  CALL rs%desc%group%isend(send_buf_3d_down, dest_down, req(3))
-               END IF
-
-               ! Now for the other direction
                CALL cart_shift(rs, idir, n_shifts, source_up, dest_up)
 
                lb_send_up(:) = rs%lb_local(:)
@@ -1244,9 +1414,66 @@ CONTAINS
                   END IF
                END DO
 
-               ! post the receive
-               ALLOCATE (recv_buf_3d_up(lb_recv_up(1):ub_recv_up(1), &
-                                        lb_recv_up(2):ub_recv_up(2), lb_recv_up(3):ub_recv_up(3)))
+               n_rd = halo_box_size(lb_recv_down, ub_recv_down)
+               n_ru = halo_box_size(lb_recv_up, ub_recv_up)
+               IF (z_direct) THEN
+                  n_sd = 0_int_8
+                  n_su = 0_int_8
+               ELSE
+                  n_sd = halo_box_size(lb_send_down, ub_send_down)
+                  n_su = halo_box_size(lb_send_up, ub_send_up)
+               END IF
+
+               IF (use_halo_scratch) THEN
+                  CALL rs_halo_scratch_ensure(rs%desc%halo_scratch, n_rd, n_ru, n_sd, n_su)
+                  halo_buf => rs%desc%halo_scratch
+               ELSE
+                  CALL rs_halo_scratch_ensure(local_halo_scratch, n_rd, n_ru, n_sd, n_su)
+                  halo_buf => local_halo_scratch
+               END IF
+
+               o1 = 1_int_8
+               o2 = o1 + n_rd
+               o3 = o2 + n_ru
+               o4 = o3 + n_sd
+
+               IF (n_rd > 0_int_8) THEN
+                  recv_buf_3d_down(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
+                                   lb_recv_down(3):ub_recv_down(3)) => halo_buf(o1:o1 + n_rd - 1_int_8)
+               ELSE
+                  recv_buf_3d_down(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
+                                   lb_recv_down(3):ub_recv_down(3)) => halo_buf(1:0)
+               END IF
+               IF (n_ru > 0_int_8) THEN
+                  recv_buf_3d_up(lb_recv_up(1):ub_recv_up(1), lb_recv_up(2):ub_recv_up(2), &
+                                 lb_recv_up(3):ub_recv_up(3)) => halo_buf(o2:o2 + n_ru - 1_int_8)
+               ELSE
+                  recv_buf_3d_up(lb_recv_up(1):ub_recv_up(1), lb_recv_up(2):ub_recv_up(2), &
+                                 lb_recv_up(3):ub_recv_up(3)) => halo_buf(1:0)
+               END IF
+
+               ! post the downward receive
+               CALL rs%desc%group%irecv(recv_buf_3d_down, source_down, req(1))
+
+               IF (z_direct) THEN
+                  ! the z halo is sent in place, it is not written before the send completes
+                  send_slab_down => rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                         lb_send_down(3):ub_send_down(3))
+                  CALL rs%desc%group%isend(send_slab_down, dest_down, req(3))
+               ELSE
+                  IF (n_sd > 0_int_8) THEN
+                     send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                      lb_send_down(3):ub_send_down(3)) => halo_buf(o3:o3 + n_sd - 1_int_8)
+                  ELSE
+                     send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                      lb_send_down(3):ub_send_down(3)) => halo_buf(1:0)
+                  END IF
+                  CALL halo_pack_3d(rs%r, rs%lb_local(1), rs%lb_local(2), rs%lb_local(3), &
+                                    lb_send_down, ub_send_down, send_buf_3d_down)
+                  CALL rs%desc%group%isend(send_buf_3d_down, dest_down, req(3))
+               END IF
+
+               ! post the upward receive
                CALL rs%desc%group%irecv(recv_buf_3d_up, source_up, req(2))
 
                IF (z_direct) THEN
@@ -1254,93 +1481,39 @@ CONTAINS
                                        lb_send_up(3):ub_send_up(3))
                   CALL rs%desc%group%isend(send_slab_up, dest_up, req(4))
                ELSE
-                  ! now allocate,pack and send the send buffer
-                  nn = PRODUCT(ub_send_up - lb_send_up + 1)
-                  ALLOCATE (send_buf_3d_up(lb_send_up(1):ub_send_up(1), &
-                                           lb_send_up(2):ub_send_up(2), lb_send_up(3):ub_send_up(3)))
-
-!$OMP PARALLEL DEFAULT(NONE), &
-!$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
-!$OMP          SHARED(send_buf_3d_up,rs,lb_send_up,ub_send_up)
-!$                num_threads = MIN(omp_get_num_threads(), ub_send_up(3) - lb_send_up(3) + 1)
-!$                my_id = omp_get_thread_num()
-                  IF (my_id < num_threads) THEN
-                     lb = lb_send_up(3) + ((ub_send_up(3) - lb_send_up(3) + 1)*my_id)/num_threads
-                     ub = lb_send_up(3) + ((ub_send_up(3) - lb_send_up(3) + 1)*(my_id + 1))/num_threads - 1
-
+                  IF (n_su > 0_int_8) THEN
                      send_buf_3d_up(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
-                                    lb:ub) = rs%r(lb_send_up(1):ub_send_up(1), &
-                                                  lb_send_up(2):ub_send_up(2), lb:ub)
+                                    lb_send_up(3):ub_send_up(3)) => halo_buf(o4:o4 + n_su - 1_int_8)
+                  ELSE
+                     send_buf_3d_up(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
+                                    lb_send_up(3):ub_send_up(3)) => halo_buf(1:0)
                   END IF
-!$OMP END PARALLEL
-
+                  CALL halo_pack_3d(rs%r, rs%lb_local(1), rs%lb_local(2), rs%lb_local(3), &
+                                    lb_send_up, ub_send_up, send_buf_3d_up)
                   CALL rs%desc%group%isend(send_buf_3d_up, dest_up, req(4))
                END IF
 
                ! wait for a recv to complete, then we can unpack
-
                DO i = 1, 2
-
                   CALL mp_waitany(req(1:2), completed)
-
                   IF (completed == 1) THEN
-
-                     ! only some procs may need later shifts
                      IF (ub_recv_down(idir) >= lb_recv_down(idir)) THEN
-                        ! Sum the data in the RS Grid
-!$OMP PARALLEL DEFAULT(NONE), &
-!$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
-!$OMP          SHARED(recv_buf_3d_down,rs,lb_recv_down,ub_recv_down)
-!$                      num_threads = MIN(omp_get_num_threads(), ub_recv_down(3) - lb_recv_down(3) + 1)
-!$                      my_id = omp_get_thread_num()
-                        IF (my_id < num_threads) THEN
-                           lb = lb_recv_down(3) + ((ub_recv_down(3) - lb_recv_down(3) + 1)*my_id)/num_threads
-                           ub = lb_recv_down(3) + ((ub_recv_down(3) - lb_recv_down(3) + 1)*(my_id + 1))/num_threads - 1
-
-                           rs%r(lb_recv_down(1):ub_recv_down(1), &
-                                lb_recv_down(2):ub_recv_down(2), lb:ub) = &
-                              rs%r(lb_recv_down(1):ub_recv_down(1), &
-                                   lb_recv_down(2):ub_recv_down(2), lb:ub) + &
-                              recv_buf_3d_down(:, :, lb:ub)
-                        END IF
-!$OMP END PARALLEL
+                        CALL halo_unpack_add_3d(recv_buf_3d_down, lb_recv_down, ub_recv_down, &
+                                                rs%lb_local(1), rs%lb_local(2), rs%lb_local(3), rs%r)
                      END IF
-                     DEALLOCATE (recv_buf_3d_down)
                   ELSE
-
-                     ! only some procs may need later shifts
                      IF (ub_recv_up(idir) >= lb_recv_up(idir)) THEN
-                        ! Sum the data in the RS Grid
-!$OMP PARALLEL DEFAULT(NONE), &
-!$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
-!$OMP          SHARED(recv_buf_3d_up,rs,lb_recv_up,ub_recv_up)
-!$                      num_threads = MIN(omp_get_num_threads(), ub_recv_up(3) - lb_recv_up(3) + 1)
-!$                      my_id = omp_get_thread_num()
-                        IF (my_id < num_threads) THEN
-                           lb = lb_recv_up(3) + ((ub_recv_up(3) - lb_recv_up(3) + 1)*my_id)/num_threads
-                           ub = lb_recv_up(3) + ((ub_recv_up(3) - lb_recv_up(3) + 1)*(my_id + 1))/num_threads - 1
-
-                           rs%r(lb_recv_up(1):ub_recv_up(1), &
-                                lb_recv_up(2):ub_recv_up(2), lb:ub) = &
-                              rs%r(lb_recv_up(1):ub_recv_up(1), &
-                                   lb_recv_up(2):ub_recv_up(2), lb:ub) + &
-                              recv_buf_3d_up(:, :, lb:ub)
-                        END IF
-!$OMP END PARALLEL
+                        CALL halo_unpack_add_3d(recv_buf_3d_up, lb_recv_up, ub_recv_up, &
+                                                rs%lb_local(1), rs%lb_local(2), rs%lb_local(3), rs%r)
                      END IF
-                     DEALLOCATE (recv_buf_3d_up)
                   END IF
-
                END DO
 
-               ! make sure the sends have completed before we deallocate
-
+               ! make sure the sends have completed before reusing or releasing scratch
                CALL mp_waitall(req(3:4))
 
-               IF (.NOT. z_direct) THEN
-                  DEALLOCATE (send_buf_3d_down)
-                  DEALLOCATE (send_buf_3d_up)
-               END IF
+               NULLIFY (recv_buf_3d_down, recv_buf_3d_up, send_buf_3d_down, send_buf_3d_up, &
+                        send_slab_down, send_slab_up, halo_buf)
             END DO
 
             DEALLOCATE (dshifts)
@@ -1351,6 +1524,9 @@ CONTAINS
          halo_swapped(idir) = .TRUE.
 
       END DO
+
+      IF (use_halo_scratch) rs%desc%halo_scratch_in_use = .FALSE.
+      IF (ALLOCATED(local_halo_scratch)) DEALLOCATE (local_halo_scratch)
 
       ! This is the real redistribution
       CALL rs_pw_plan_ensure(rs%desc, pw%pw_grid)
@@ -1568,27 +1744,28 @@ CONTAINS
       TYPE(realspace_grid_type), INTENT(IN)              :: rs
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pw
 
-      INTEGER :: completed, dest_down, dest_up, i, idir, lb, my_id, my_pw_rank, my_rs_rank, &
-         n_shifts, nn, num_threads, position, source_down, source_up, ub
+      INTEGER :: completed, dest_down, dest_up, i, idir, my_pw_rank, my_rs_rank, n_shifts, &
+         position, source_down, source_up
+      INTEGER(KIND=int_8)                                :: n_rd, n_ru, n_sd, n_su, o1, o2, o3, o4
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_sizes, send_sizes, ushifts
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: recv_tasks, send_tasks
       INTEGER, DIMENSION(2)                              :: neighbours
       INTEGER, DIMENSION(3)                              :: lb_recv_down, lb_recv_up, lb_send_down, &
                                                             lb_send_up, ub_recv_down, ub_recv_up, &
                                                             ub_send_down, ub_send_up
-      LOGICAL                                            :: self_direct, z_direct
+      LOGICAL                                            :: self_direct, use_halo_scratch, z_direct
       LOGICAL, DIMENSION(3)                              :: halo_swapped
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: recv_buf_3d_down, recv_buf_3d_up, &
-                                                            send_buf_3d_down, send_buf_3d_up
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:), TARGET   :: local_halo_scratch
       REAL(KIND=dp), ASYNCHRONOUS, CONTIGUOUS, &
-         DIMENSION(:, :, :), POINTER                     :: recv_slab_down, recv_slab_up, &
-                                                            send_slab_down, send_slab_up
+         DIMENSION(:, :, :), POINTER :: recv_buf_3d_down, recv_buf_3d_up, recv_slab_down, &
+         recv_slab_up, send_buf_3d_down, send_buf_3d_up, send_slab_down, send_slab_up
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: halo_buf
       TYPE(cp_1d_r_cp_type), ALLOCATABLE, DIMENSION(:)   :: recv_bufs, send_bufs
       TYPE(mp_request_type), ALLOCATABLE, DIMENSION(:)   :: recv_reqs, send_reqs
       TYPE(mp_request_type), DIMENSION(4)                :: req
 
-      num_threads = 1
-      my_id = 0
+      NULLIFY (recv_buf_3d_down, recv_buf_3d_up, send_buf_3d_down, send_buf_3d_up, &
+               recv_slab_down, recv_slab_up, send_slab_down, send_slab_up, halo_buf)
 
       ! No rs_grid_zero: the pw blocks cover the real part of rs%r and the halo
       ! exchange below overwrites all of the borders.
@@ -1699,6 +1876,8 @@ CONTAINS
       DEALLOCATE (recv_sizes)
 
       ! now pass wings around
+      use_halo_scratch = .NOT. rs%desc%halo_scratch_in_use
+      IF (use_halo_scratch) rs%desc%halo_scratch_in_use = .TRUE.
       halo_swapped = .FALSE.
 
       DO idir = 1, 3
@@ -1727,10 +1906,8 @@ CONTAINS
                neighbours = get_limit(rs%desc%npts(idir), rs%desc%group_dim(idir), position)
                ushifts(n_shifts) = ushifts(n_shifts - 1) + (neighbours(2) - neighbours(1) + 1)
 
-               ! The border data has to be send/received from the neighbors
-               ! First we calculate the source and destination processes for the shift
-               ! The first shift is "downwards"
-
+               ! Compute BOTH down and up bounds before ensuring flat scratch capacity so
+               ! halo_scratch is never reallocated while any MPI request is in flight.
                CALL cart_shift(rs, idir, -1*n_shifts, source_down, dest_down)
 
                lb_send_down(:) = rs%lb_local(:)
@@ -1761,47 +1938,6 @@ CONTAINS
                      ub_recv_down(i) = rs%ub_real(i)
                   END IF
                END DO
-
-               IF (z_direct) THEN
-                  recv_slab_down => rs%r(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
-                                         lb_recv_down(3):ub_recv_down(3))
-                  send_slab_down => rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
-                                         lb_send_down(3):ub_send_down(3))
-                  CALL rs%desc%group%irecv(recv_slab_down, source_down, req(1))
-                  CALL rs%desc%group%isend(send_slab_down, dest_down, req(3))
-               ELSE
-                  ! allocate the recv buffer
-                  nn = PRODUCT(ub_recv_down - lb_recv_down + 1)
-                  ALLOCATE (recv_buf_3d_down(lb_recv_down(1):ub_recv_down(1), &
-                                             lb_recv_down(2):ub_recv_down(2), lb_recv_down(3):ub_recv_down(3)))
-
-                  ! recv buffer is now ready, so post the receive
-                  CALL rs%desc%group%irecv(recv_buf_3d_down, source_down, req(1))
-
-                  ! now allocate,pack and send the send buffer
-                  nn = PRODUCT(ub_send_down - lb_send_down + 1)
-                  ALLOCATE (send_buf_3d_down(lb_send_down(1):ub_send_down(1), &
-                                             lb_send_down(2):ub_send_down(2), lb_send_down(3):ub_send_down(3)))
-
-!$OMP PARALLEL DEFAULT(NONE), &
-!$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
-!$OMP          SHARED(send_buf_3d_down,rs,lb_send_down,ub_send_down)
-!$                num_threads = MIN(omp_get_num_threads(), ub_send_down(3) - lb_send_down(3) + 1)
-!$                my_id = omp_get_thread_num()
-                  IF (my_id < num_threads) THEN
-                     lb = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*my_id)/num_threads
-                     ub = lb_send_down(3) + ((ub_send_down(3) - lb_send_down(3) + 1)*(my_id + 1))/num_threads - 1
-
-                     send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
-                                      lb:ub) = rs%r(lb_send_down(1):ub_send_down(1), &
-                                                    lb_send_down(2):ub_send_down(2), lb:ub)
-                  END IF
-!$OMP END PARALLEL
-
-                  CALL rs%desc%group%isend(send_buf_3d_down, dest_down, req(3))
-               END IF
-
-               ! Now for the other direction
 
                CALL cart_shift(rs, idir, n_shifts, source_up, dest_up)
 
@@ -1835,6 +1971,12 @@ CONTAINS
                END DO
 
                IF (z_direct) THEN
+                  recv_slab_down => rs%r(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
+                                         lb_recv_down(3):ub_recv_down(3))
+                  send_slab_down => rs%r(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                         lb_send_down(3):ub_send_down(3))
+                  CALL rs%desc%group%irecv(recv_slab_down, source_down, req(1))
+                  CALL rs%desc%group%isend(send_slab_down, dest_down, req(3))
                   recv_slab_up => rs%r(lb_recv_up(1):ub_recv_up(1), lb_recv_up(2):ub_recv_up(2), &
                                        lb_recv_up(3):ub_recv_up(3))
                   send_slab_up => rs%r(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
@@ -1846,94 +1988,84 @@ CONTAINS
                   CYCLE
                END IF
 
-               ! allocate the recv buffer
-               nn = PRODUCT(ub_recv_up - lb_recv_up + 1)
-               ALLOCATE (recv_buf_3d_up(lb_recv_up(1):ub_recv_up(1), &
-                                        lb_recv_up(2):ub_recv_up(2), lb_recv_up(3):ub_recv_up(3)))
+               n_rd = halo_box_size(lb_recv_down, ub_recv_down)
+               n_ru = halo_box_size(lb_recv_up, ub_recv_up)
+               n_sd = halo_box_size(lb_send_down, ub_send_down)
+               n_su = halo_box_size(lb_send_up, ub_send_up)
 
-               ! recv buffer is now ready, so post the receive
-
-               CALL rs%desc%group%irecv(recv_buf_3d_up, source_up, req(2))
-
-               ! now allocate,pack and send the send buffer
-               nn = PRODUCT(ub_send_up - lb_send_up + 1)
-               ALLOCATE (send_buf_3d_up(lb_send_up(1):ub_send_up(1), &
-                                        lb_send_up(2):ub_send_up(2), lb_send_up(3):ub_send_up(3)))
-
-!$OMP PARALLEL DEFAULT(NONE), &
-!$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
-!$OMP          SHARED(send_buf_3d_up,rs,lb_send_up,ub_send_up)
-!$             num_threads = MIN(omp_get_num_threads(), ub_send_up(3) - lb_send_up(3) + 1)
-!$             my_id = omp_get_thread_num()
-               IF (my_id < num_threads) THEN
-                  lb = lb_send_up(3) + ((ub_send_up(3) - lb_send_up(3) + 1)*my_id)/num_threads
-                  ub = lb_send_up(3) + ((ub_send_up(3) - lb_send_up(3) + 1)*(my_id + 1))/num_threads - 1
-
-                  send_buf_3d_up(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
-                                 lb:ub) = rs%r(lb_send_up(1):ub_send_up(1), &
-                                               lb_send_up(2):ub_send_up(2), lb:ub)
+               IF (use_halo_scratch) THEN
+                  CALL rs_halo_scratch_ensure(rs%desc%halo_scratch, n_rd, n_ru, n_sd, n_su)
+                  halo_buf => rs%desc%halo_scratch
+               ELSE
+                  CALL rs_halo_scratch_ensure(local_halo_scratch, n_rd, n_ru, n_sd, n_su)
+                  halo_buf => local_halo_scratch
                END IF
-!$OMP END PARALLEL
 
+               o1 = 1_int_8
+               o2 = o1 + n_rd
+               o3 = o2 + n_ru
+               o4 = o3 + n_sd
+
+               IF (n_rd > 0_int_8) THEN
+                  recv_buf_3d_down(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
+                                   lb_recv_down(3):ub_recv_down(3)) => halo_buf(o1:o1 + n_rd - 1_int_8)
+               ELSE
+                  recv_buf_3d_down(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
+                                   lb_recv_down(3):ub_recv_down(3)) => halo_buf(1:0)
+               END IF
+               IF (n_ru > 0_int_8) THEN
+                  recv_buf_3d_up(lb_recv_up(1):ub_recv_up(1), lb_recv_up(2):ub_recv_up(2), &
+                                 lb_recv_up(3):ub_recv_up(3)) => halo_buf(o2:o2 + n_ru - 1_int_8)
+               ELSE
+                  recv_buf_3d_up(lb_recv_up(1):ub_recv_up(1), lb_recv_up(2):ub_recv_up(2), &
+                                 lb_recv_up(3):ub_recv_up(3)) => halo_buf(1:0)
+               END IF
+               IF (n_sd > 0_int_8) THEN
+                  send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                   lb_send_down(3):ub_send_down(3)) => halo_buf(o3:o3 + n_sd - 1_int_8)
+               ELSE
+                  send_buf_3d_down(lb_send_down(1):ub_send_down(1), lb_send_down(2):ub_send_down(2), &
+                                   lb_send_down(3):ub_send_down(3)) => halo_buf(1:0)
+               END IF
+               IF (n_su > 0_int_8) THEN
+                  send_buf_3d_up(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
+                                 lb_send_up(3):ub_send_up(3)) => halo_buf(o4:o4 + n_su - 1_int_8)
+               ELSE
+                  send_buf_3d_up(lb_send_up(1):ub_send_up(1), lb_send_up(2):ub_send_up(2), &
+                                 lb_send_up(3):ub_send_up(3)) => halo_buf(1:0)
+               END IF
+
+               ! post downward recv, pack & send downward
+               CALL rs%desc%group%irecv(recv_buf_3d_down, source_down, req(1))
+               CALL halo_pack_3d(rs%r, rs%lb_local(1), rs%lb_local(2), rs%lb_local(3), &
+                                 lb_send_down, ub_send_down, send_buf_3d_down)
+               CALL rs%desc%group%isend(send_buf_3d_down, dest_down, req(3))
+
+               ! post upward recv, pack & send upward
+               CALL rs%desc%group%irecv(recv_buf_3d_up, source_up, req(2))
+               CALL halo_pack_3d(rs%r, rs%lb_local(1), rs%lb_local(2), rs%lb_local(3), &
+                                 lb_send_up, ub_send_up, send_buf_3d_up)
                CALL rs%desc%group%isend(send_buf_3d_up, dest_up, req(4))
 
                ! wait for a recv to complete, then we can unpack
-
                DO i = 1, 2
-
                   CALL mp_waitany(req(1:2), completed)
-
                   IF (completed == 1) THEN
-
-                     ! only some procs may need later shifts
                      IF (ub_recv_down(idir) >= lb_recv_down(idir)) THEN
-
-                        ! Add the data to the RS Grid
-!$OMP PARALLEL DEFAULT(NONE), &
-!$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
-!$OMP          SHARED(recv_buf_3d_down,rs,lb_recv_down,ub_recv_down)
-!$                      num_threads = MIN(omp_get_num_threads(), ub_recv_down(3) - lb_recv_down(3) + 1)
-!$                      my_id = omp_get_thread_num()
-                        IF (my_id < num_threads) THEN
-                           lb = lb_recv_down(3) + ((ub_recv_down(3) - lb_recv_down(3) + 1)*my_id)/num_threads
-                           ub = lb_recv_down(3) + ((ub_recv_down(3) - lb_recv_down(3) + 1)*(my_id + 1))/num_threads - 1
-
-                           rs%r(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
-                                lb:ub) = recv_buf_3d_down(:, :, lb:ub)
-                        END IF
-!$OMP END PARALLEL
+                        CALL halo_unpack_copy_3d(recv_buf_3d_down, lb_recv_down, ub_recv_down, &
+                                                 rs%lb_local(1), rs%lb_local(2), rs%lb_local(3), rs%r)
                      END IF
-
-                     DEALLOCATE (recv_buf_3d_down)
                   ELSE
-
-                     ! only some procs may need later shifts
                      IF (ub_recv_up(idir) >= lb_recv_up(idir)) THEN
-
-                        ! Add the data to the RS Grid
-!$OMP PARALLEL DEFAULT(NONE), &
-!$OMP          PRIVATE(lb,ub,my_id,NUM_THREADS), &
-!$OMP          SHARED(recv_buf_3d_up,rs,lb_recv_up,ub_recv_up)
-!$                      num_threads = MIN(omp_get_num_threads(), ub_recv_up(3) - lb_recv_up(3) + 1)
-!$                      my_id = omp_get_thread_num()
-                        IF (my_id < num_threads) THEN
-                           lb = lb_recv_up(3) + ((ub_recv_up(3) - lb_recv_up(3) + 1)*my_id)/num_threads
-                           ub = lb_recv_up(3) + ((ub_recv_up(3) - lb_recv_up(3) + 1)*(my_id + 1))/num_threads - 1
-
-                           rs%r(lb_recv_up(1):ub_recv_up(1), lb_recv_up(2):ub_recv_up(2), &
-                                lb:ub) = recv_buf_3d_up(:, :, lb:ub)
-                        END IF
-!$OMP END PARALLEL
+                        CALL halo_unpack_copy_3d(recv_buf_3d_up, lb_recv_up, ub_recv_up, &
+                                                 rs%lb_local(1), rs%lb_local(2), rs%lb_local(3), rs%r)
                      END IF
-
-                     DEALLOCATE (recv_buf_3d_up)
                   END IF
                END DO
 
                CALL mp_waitall(req(3:4))
 
-               DEALLOCATE (send_buf_3d_down)
-               DEALLOCATE (send_buf_3d_up)
+               NULLIFY (recv_buf_3d_down, recv_buf_3d_up, send_buf_3d_down, send_buf_3d_up, halo_buf)
             END DO
 
             DEALLOCATE (ushifts)
@@ -1943,6 +2075,9 @@ CONTAINS
          halo_swapped(idir) = .TRUE.
 
       END DO
+
+      IF (use_halo_scratch) rs%desc%halo_scratch_in_use = .FALSE.
+      IF (ALLOCATED(local_halo_scratch)) DEALLOCATE (local_halo_scratch)
 
    END SUBROUTINE transfer_pw2rs_distributed
 
@@ -2109,6 +2244,7 @@ CONTAINS
             END IF
 
             CALL rs_pw_plan_drop(rs_desc)
+            CALL rs_halo_scratch_drop(rs_desc)
 
             DEALLOCATE (rs_desc)
          END IF
