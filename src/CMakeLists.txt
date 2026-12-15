@@ -1713,14 +1713,15 @@ add_fypp_sources(CP2K_PROGS_F_FYPP ${CP2K_PROGS_F})
 
 # Intel oneAPI workarounds for known compiler optimization bugs
 if(CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM")
-  set_source_files_properties(
-    ${CMAKE_CURRENT_BINARY_DIR}/hfxbase/hfx_contraction_methods.F
-    PROPERTIES COMPILE_FLAGS "${COMPILE_FLAGS} -O1")
+  cp2k_resolve_fypp_source(_hfx_contraction_src
+                           "hfxbase/hfx_contraction_methods.F")
+  set_source_files_properties(${_hfx_contraction_src}
+                              PROPERTIES COMPILE_FLAGS "${COMPILE_FLAGS} -O1")
   if(CMAKE_Fortran_COMPILER_ID STREQUAL "Intel")
-    set_source_files_properties(
-      ${CMAKE_CURRENT_BINARY_DIR}/aobasis/paw_basis_types.F
-      ${CMAKE_CURRENT_BINARY_DIR}/mp2_optimize_ri_basis.F
-      PROPERTIES COMPILE_FLAGS "${COMPILE_FLAGS} -O1")
+    cp2k_resolve_fypp_source(_paw_basis_src "aobasis/paw_basis_types.F")
+    cp2k_resolve_fypp_source(_mp2_ri_src "mp2_optimize_ri_basis.F")
+    set_source_files_properties(${_paw_basis_src} ${_mp2_ri_src}
+                                PROPERTIES COMPILE_FLAGS "${COMPILE_FLAGS} -O1")
     set_source_files_properties(grid/dgemm/grid_dgemm_prepare_pab.c
                                 PROPERTIES COMPILE_FLAGS "${COMPILE_FLAGS} -O2")
   endif()
@@ -1738,8 +1739,13 @@ set_source_files_properties(
 
 # set the __SHORT_FILE__ per file for CP2K sources
 foreach(cp2k_src ${CP2K_SRCS} ${CP2K_PROGS_F_FYPP})
-  # add_fypp_sources returns a path in the current binary dir
-  file(RELATIVE_PATH short_file "${CMAKE_BINARY_DIR}/src" "${cp2k_src}")
+  # Sources routed through fypp live in CMAKE_CURRENT_BINARY_DIR; plain Fortran
+  # sources compiled directly live in CMAKE_CURRENT_SOURCE_DIR.
+  if(cp2k_src MATCHES "^${CMAKE_CURRENT_BINARY_DIR}/")
+    file(RELATIVE_PATH short_file "${CMAKE_CURRENT_BINARY_DIR}" "${cp2k_src}")
+  else()
+    file(RELATIVE_PATH short_file "${CMAKE_CURRENT_SOURCE_DIR}" "${cp2k_src}")
+  endif()
   set_source_files_properties(
     ${cp2k_src} PROPERTIES COMPILE_DEFINITIONS __SHORT_FILE__="${short_file}")
 endforeach()
@@ -1769,6 +1775,12 @@ set_target_properties(
              Fortran_MODULE_DIRECTORY mod_files
              POSITION_INDEPENDENT_CODE ON
              VERSION ${cp2k_VERSION})
+if(CP2K_LINK_JOB_POOL)
+  set_property(TARGET cp2k PROPERTY JOB_POOL_LINK "${CP2K_LINK_JOB_POOL}")
+endif()
+if(CP2K_COMPILE_JOB_POOL)
+  set_property(TARGET cp2k PROPERTY JOB_POOL_COMPILE "${CP2K_COMPILE_JOB_POOL}")
+endif()
 
 if(CP2K_USE_ACCEL MATCHES "CUDA")
   set_property(TARGET cp2k PROPERTY CUDA_ARCHITECTURES
@@ -1855,7 +1867,8 @@ function(cp2k_imported_module target module)
   foreach(dir IN LISTS dirs)
     if(EXISTS "${dir}/${module}.mod")
       foreach(src IN LISTS ARGN)
-        set_property(SOURCE "${CMAKE_CURRENT_BINARY_DIR}/${src}"
+        cp2k_resolve_fypp_source(_resolved_src "${src}")
+        set_property(SOURCE "${_resolved_src}"
                      APPEND PROPERTY OBJECT_DEPENDS "${dir}/${module}.mod")
       endforeach()
       return()
@@ -1881,7 +1894,8 @@ add_custom_target(
   BYPRODUCTS ${CP2K_BUILD_INFO_FILE}
   COMMENT "Updating CP2K build timestamp and git revision"
   VERBATIM)
-set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/cp2k_build_info.F
+cp2k_resolve_fypp_source(_cp2k_build_info_src "cp2k_build_info.F")
+set_source_files_properties(${_cp2k_build_info_src}
                             PROPERTIES OBJECT_DEPENDS "${CP2K_BUILD_INFO_FILE}")
 
 if(CP2K_DATA_DIR STREQUAL "default")
@@ -2043,6 +2057,9 @@ set_target_properties(
 
 target_link_libraries(cp2k-bin PRIVATE stdc++)
 target_link_libraries(cp2k-bin PUBLIC cp2k)
+if(CP2K_LINK_JOB_POOL)
+  set_property(TARGET cp2k-bin PROPERTY JOB_POOL_LINK "${CP2K_LINK_JOB_POOL}")
+endif()
 
 foreach(_app ${__CP2K_APPS})
   # libcp2k_unittest is a C main program; keep linking it with CXX
@@ -2069,6 +2086,9 @@ foreach(_app ${__CP2K_APPS})
   endif()
 
   target_link_libraries(${_app} PUBLIC cp2k)
+  if(CP2K_LINK_JOB_POOL)
+    set_property(TARGET ${_app} PROPERTY JOB_POOL_LINK "${CP2K_LINK_JOB_POOL}")
+  endif()
 endforeach()
 
 # ##############################################################################

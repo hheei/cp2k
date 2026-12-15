@@ -26,8 +26,28 @@ if((CMAKE_Fortran_COMPILER_ID STREQUAL "GNU") AND (CMAKE_VERSION
   set(fypp_flags --line-numbering --line-marker-format=gfortran5)
 endif()
 
+option(
+  CP2K_FYPP_SKIP_PLAIN
+  "Compile Fortran .F files without fypp directives directly without invoking fypp"
+  ON)
+
+function(CP2K_RESOLVE_FYPP_SOURCE OUTVAR RELPATH)
+  get_property(_resolved DIRECTORY PROPERTY "CP2K_FYPP_SRC_${RELPATH}")
+  if(_resolved)
+    set(${OUTVAR}
+        "${_resolved}"
+        PARENT_SCOPE)
+  else()
+    set(${OUTVAR}
+        "${CMAKE_CURRENT_BINARY_DIR}/${RELPATH}"
+        PARENT_SCOPE)
+  endif()
+endfunction()
+
 function(ADD_FYPP_SOURCES OUTVAR)
   set(outfiles)
+  set(_fypp_count 0)
+  set(_direct_count 0)
 
   foreach(f ${ARGN})
     # first we might need to make the input file absolute
@@ -38,41 +58,60 @@ function(ADD_FYPP_SOURCES OUTVAR)
     # set the output filename of fypped sources
     set(of "${CMAKE_CURRENT_BINARY_DIR}/${rf}")
 
-    # create the output directory if it doesn't exist
-    get_filename_component(d "${of}" PATH)
-    if(NOT IS_DIRECTORY "${d}")
-      file(MAKE_DIRECTORY "${d}")
-    endif()
+    if("${f}" MATCHES "\\.F$")
+      set(_needs_fypp TRUE)
+      if(CP2K_FYPP_SKIP_PLAIN)
+        file(READ "${f}" _fypp_src_content)
+        if(NOT _fypp_src_content MATCHES "(^|\n)[ \t]*(#:|\\$:|@:|#!)|\\$\\{|@\\{")
+          set(_needs_fypp FALSE)
+        endif()
+      endif()
 
-    if("${f}" MATCHES ".F$")
-      # append the output file to the list of outputs
+      if(_needs_fypp)
+        get_filename_component(d "${of}" PATH)
+        if(NOT IS_DIRECTORY "${d}")
+          file(MAKE_DIRECTORY "${d}")
+        endif()
+        list(APPEND outfiles "${of}")
+        set_property(DIRECTORY PROPERTY "CP2K_FYPP_SRC_${rf}" "${of}")
+        add_custom_command(
+          OUTPUT "${of}"
+          COMMAND ${Python_EXECUTABLE} ${FYPP_EXECUTABLE} ARGS ${fypp_flags}
+                  "${f}" "${of}"
+          MAIN_DEPENDENCY "${f}"
+          VERBATIM)
+        math(EXPR _fypp_count "${_fypp_count} + 1")
+      else()
+        list(APPEND outfiles "${f}")
+        set_property(DIRECTORY PROPERTY "CP2K_FYPP_SRC_${rf}" "${f}")
+        math(EXPR _direct_count "${_direct_count} + 1")
+      endif()
+    elseif("${f}" MATCHES "\\.h$")
+      get_filename_component(d "${of}" PATH)
+      if(NOT IS_DIRECTORY "${d}")
+        file(MAKE_DIRECTORY "${d}")
+      endif()
       list(APPEND outfiles "${of}")
-      # now add the custom command to generate the output file
-      add_custom_command(
-        OUTPUT "${of}"
-        COMMAND ${Python_EXECUTABLE} ${FYPP_EXECUTABLE} ARGS ${fypp_flags}
-                "${f}" "${of}"
-        MAIN_DEPENDENCY "${f}"
-        VERBATIM)
-    elseif("${f}" MATCHES ".h$")
-      # append the output file to the list of outputs
-      list(APPEND outfiles "${of}")
-      # now add the custom command to generate the output file
+      set_property(DIRECTORY PROPERTY "CP2K_FYPP_SRC_${rf}" "${of}")
       add_custom_command(
         OUTPUT "${of}"
         COMMAND ${Python_EXECUTABLE} ${FYPP_EXECUTABLE} ARGS "-F" "${f}" "${of}"
         DEPENDS "${f}")
     else()
+      get_filename_component(d "${of}" PATH)
+      if(NOT IS_DIRECTORY "${d}")
+        file(MAKE_DIRECTORY "${d}")
+      endif()
       configure_file("${f}" "${of}" COPYONLY)
     endif()
   endforeach()
 
-  # build a custom target to fypp seperately (required for example by the doc
-  # target) cmake 3.27.5 seems to have issues with these two next commands. I do
-  # not use the fypp target anyway
-
-  # add_custom_target("fypp_${OUTVAR}" DEPENDS ${outfiles})
-  # add_dependencies(fypp "fypp_${OUTVAR}")
+  if(_fypp_count GREATER 0 OR _direct_count GREATER 0)
+    message(
+      STATUS
+        "FYPP source routing (${OUTVAR}): ${_fypp_count} via fypp, ${_direct_count} direct Fortran"
+    )
+  endif()
 
   # set the output list in the calling scope
   set(${OUTVAR}

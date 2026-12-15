@@ -1005,6 +1005,7 @@ endif()
 # compiler configuration could have impacted package discovery (above)
 include(CompilerConfiguration)
 include(CheckCompilerSupport)
+include(BuildPerformance)
 
 include(GNUInstallDirs)
 
