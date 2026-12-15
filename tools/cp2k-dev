@@ -45,10 +45,17 @@ if _TOOLS_DIR not in sys.path:
 from cp2k_dev_lib import (  # noqa: E402
     build_configure_plan,
     collect_doctor_report,
+    collect_effective_config,
     detect_new_fypp_files,
+    enrich_provenance,
+    evaluate_comparability,
+    generate_shell_completion,
+    render_comparability_block,
     render_doctor_report,
+    render_effective_config,
     run_configure,
     run_install,
+    write_run_provenance,
 )
 from cp2k_dev_lib.configure_install import (  # noqa: E402
     default_mlir_env_dir,
@@ -4309,6 +4316,17 @@ def execute_plan(
                         f"[cp2k-dev] Command failed (exit {res.returncode}): {_fmt_cmd(cmd)}",
                         file=sys.stderr,
                     )
+                    print(
+                        f"[cp2k-dev] Minimal repro: {_fmt_cmd(cmd)}",
+                        file=sys.stderr,
+                    )
+                    if "--workbasedir" in cmd:
+                        w_idx = cmd.index("--workbasedir") + 1
+                        if w_idx < len(cmd):
+                            print(
+                                f"[cp2k-dev] Regtest logs/workdir: {cmd[w_idx]}",
+                                file=sys.stderr,
+                            )
                     overall_rc = res.returncode
                     break
             duration_sec = time.monotonic() - start_t
@@ -5089,7 +5107,7 @@ def collect_benchmark_provenance(
         ):
             relevant_runtime_env[k] = merged_env[k]
 
-    return {
+    base_prov = {
         "schema": BENCH_SCHEMA_VERSION,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "cp2k_dev_version": cp2k_dev_ver,
@@ -5119,6 +5137,13 @@ def collect_benchmark_provenance(
         "affinity_cpus": available_cpus(),
         "env_runtime": relevant_runtime_env,
     }
+    return enrich_provenance(
+        base_prov,
+        build,
+        input_path,
+        repo,
+        merged_env=merged_env,
+    )
 
 
 def _baselines_dir(shared_dir: Optional[Path]) -> Path:
@@ -5346,10 +5371,21 @@ def compare_benchmark_payloads(
             }
         )
 
+    comparability, extra_warnings = evaluate_comparability(
+        payload_a,
+        payload_b,
+        points,
+        energy_tol=energy_tol,
+    )
+    for w in extra_warnings:
+        if w not in warnings:
+            warnings.append(w)
+
     return {
         "label_A": label_a,
         "label_B": label_b,
         "comparable": len(warnings) == 0 and len(points) > 0,
+        "comparability": comparability,
         "warnings": warnings,
         "provenance_A": prov_a,
         "provenance_B": prov_b,
@@ -5367,11 +5403,13 @@ def render_benchmark_comparison(cmp_data: Dict[str, Any]) -> str:
         f"B: {pb.get('worktree', '?')} ({pb.get('git_branch', '?')} @ {pb.get('git_head', '?')}, "
         f"{pb.get('build_type', '?')}, dirty={pb.get('git_dirty', False)})",
     ]
+    if cmp_data.get("comparability"):
+        lines.extend(render_comparability_block(cmp_data["comparability"]))
     if cmp_data["warnings"]:
         lines.append("Comparability / accuracy warnings:")
         for w in cmp_data["warnings"]:
             lines.append(f"  ! {w}")
-    else:
+    elif not cmp_data.get("comparability"):
         lines.append("Comparability: OK (same profile, input hash, build type, host, launcher)")
 
     for pt in cmp_data["points"]:
@@ -5887,6 +5925,11 @@ def cmd_bench(
         "cp2k_ext": build.cp2k_ext,
         "workdir": str(bench_workdir),
         "dry_run": args.dry_run,
+        "measurement": {
+            "repeats": repeats,
+            "warmup": warmup,
+            "wisdom": bool(spec.wisdom),
+        },
         "provenance": provenance,
         "results": grid_results,
     }
@@ -6417,6 +6460,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cp2k-dev",
         description="Host-neutral incremental build, targeted test, run, benchmark, and profiling CLI for CP2K.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  cp2k-dev doctor                          Inspect compilers, MPI, deps, MLIR env\n"
+            "  cp2k-dev config --json                   Show effective configuration & sources\n"
+            "  cp2k-dev plan --level check              Preview change-aware build & tests\n"
+            "  cp2k-dev test scf xc --level quick       Run focused domain regtests\n"
+            "  cp2k-dev run case.inp --ranks 4          Run CP2K + emit provenance.json\n"
+            "  cp2k-dev compare base_a base_b           Compare benchmarks with comparability audit\n"
+            "  cp2k-dev completion bash                 Print shell completion script\n\n"
+            "Exit codes: 0=OK, 1=FAIL, 2=NO_CHANGES, 3=ALL_SKIPPED, 4=LOCK_BUSY"
+        ),
     )
     _add_common_args(parser, suppress_defaults=False)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -6879,6 +6934,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prof.add_argument("--json", action="store_true", help="Output profile summary as JSON")
 
+    p_eff_cfg = sub.add_parser(
+        "config",
+        parents=[common],
+        help="Show effective cp2k-dev configuration values and their exact provenance sources",
+    )
+    p_eff_cfg.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_comp = sub.add_parser(
+        "completion",
+        help="Print shell completion script for bash, zsh, or fish",
+    )
+    p_comp.add_argument("shell", choices=("bash", "zsh", "fish"), help="Target shell")
+
     return parser
 
 
@@ -6897,6 +6965,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pre_shared_dir, pre_shared_src = discover_shared_dir(
             None, explicit_shared_dir=args.shared_dir
         )
+
+        if args.command == "completion":
+            print(
+                generate_shell_completion(
+                    args.shell,
+                    (
+                        "status",
+                        "config",
+                        "doctor",
+                        "configure",
+                        "install",
+                        "plan",
+                        "build",
+                        "quick",
+                        "check",
+                        "verify",
+                        "test",
+                        "run",
+                        "bench",
+                        "compare",
+                        "profile",
+                        "completion",
+                    ),
+                ),
+                end="",
+            )
+            return EXIT_OK
 
         if args.command == "compare":
             return cmd_compare(args, shared_dir=pre_shared_dir)
@@ -7064,6 +7159,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             report = collect_doctor_report(repo, build.build_dir)
             print(render_doctor_report(report, as_json=args.json))
             return EXIT_FAIL if report["status"] == "error" else EXIT_OK
+
+        if args.command == "config":
+            eff_cfg = collect_effective_config(
+                repo,
+                build,
+                config,
+                budget,
+                shared_dir=shared_dir,
+                shared_dir_source=shared_dir_source,
+                cache_dir=cache_dir,
+                cache_dir_source=cache_dir_source,
+            )
+            if args.json:
+                print(json.dumps(eff_cfg, indent=2))
+            else:
+                print(render_effective_config(eff_cfg))
+            return EXIT_OK
 
         if args.command == "configure":
             cfg_profile_name = args.cfg_profile or args.build_profile
@@ -7477,6 +7589,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
                 return EXIT_LOCK_BUSY
 
+            run_prov = enrich_provenance(
+                collect_benchmark_provenance(
+                    repo,
+                    build,
+                    input_path,
+                    profile="run",
+                    level="single",
+                    env_overrides=res.env_overrides,
+                    config=config,
+                ),
+                build,
+                input_path,
+                repo,
+                ranks=res.ranks,
+                threads=res.threads,
+                build_profile=active_build_profile.name if active_build_profile else None,
+                merged_env={**os.environ, **res.env_overrides},
+                data_dir=Path(args.data_dir) if args.data_dir else None,
+            )
+            prov_file: Optional[Path] = None
+            if not args.dry_run:
+                prov_file = write_run_provenance(
+                    res.workdir,
+                    run_prov,
+                    {
+                        "returncode": res.returncode,
+                        "walltime_sec": round(res.walltime_sec, 6),
+                        "ranks": res.ranks,
+                        "threads": res.threads,
+                        "command": res.command,
+                        "input": str(res.input_path),
+                        "output": str(res.output_path) if res.output_path else None,
+                        "total_energy": res.parsed.get("total_energy"),
+                        "dispersion_energy": res.parsed.get("dispersion_energy"),
+                        "cp2k_walltime_max": res.parsed.get("cp2k_walltime_max"),
+                    },
+                )
+
             if args.json:
                 payload = {
                     "returncode": res.returncode,
@@ -7488,6 +7638,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "workdir": str(res.workdir),
                     "input": str(res.input_path),
                     "output": str(res.output_path) if res.output_path else None,
+                    "provenance_file": str(prov_file) if prov_file else None,
+                    "provenance": run_prov,
                     "dry_run": args.dry_run,
                     "total_energy": res.parsed.get("total_energy"),
                     "dispersion_energy": res.parsed.get("dispersion_energy"),
@@ -7501,10 +7653,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     else ""
                 )
                 out_txt = f", output={res.output_path}" if res.output_path else ""
+                prov_txt = f", provenance={prov_file}" if prov_file else ""
                 print(
                     f"[cp2k-dev] Finished in {res.walltime_sec:.3f}s "
                     f"(exit={res.returncode}, r{res.ranks}x{res.threads}{e_txt}, "
-                    f"workdir={res.workdir}{out_txt})",
+                    f"workdir={res.workdir}{out_txt}{prov_txt})",
                     flush=True,
                 )
             return res.returncode

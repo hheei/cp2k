@@ -56,9 +56,11 @@ def detect_host_target() -> str:
         if {"avx2", "fma"} <= flags:
             return "x86_avx2"
         if flags:
+            seen = ", ".join(sorted(f for f in flags if f.startswith(("avx", "fma", "sse")))) or "none"
             raise RuntimeError(
-                "Host x86_64 CPU lacks AVX2+FMA required by CP2K MLIR targets; "
-                "set CP2K_MLIR_TARGET explicitly or build with -DCP2K_USE_MLIR=OFF."
+                f"Host x86_64 CPU lacks AVX2+FMA required by CP2K MLIR targets (detected SIMD flags: {seen}). "
+                "Set -DCP2K_MLIR_TARGET=x86_avx2|x86_avx512 explicitly for cross-builds, "
+                "or configure with -DCP2K_USE_MLIR=OFF."
             )
         return "x86_avx2"
     if arch in ("aarch64", "arm64"):
@@ -66,8 +68,8 @@ def detect_host_target() -> str:
         if "sve" in features or not features:
             return "arm_sve"
         raise RuntimeError(
-            "Host aarch64 CPU lacks SVE required by arm_sve; "
-            "set CP2K_MLIR_TARGET explicitly or build with -DCP2K_USE_MLIR=OFF."
+            "Host aarch64 CPU lacks SVE required by arm_sve target. "
+            "Set -DCP2K_MLIR_TARGET explicitly for cross-builds or configure with -DCP2K_USE_MLIR=OFF."
         )
     raise RuntimeError(
         f"Unsupported host architecture '{arch}' for TARGET=auto; "
@@ -128,6 +130,25 @@ class Toolchain:
             pass
         return "unknown"
 
+    def major_version(self) -> Optional[int]:
+        summary = self.version_summary()
+        for tok in summary.split():
+            if tok[0].isdigit() and "." in tok:
+                try:
+                    return int(tok.split(".", 1)[0])
+                except ValueError:
+                    return None
+        return None
+
+    def verify_major_version(self) -> None:
+        found = self.major_version()
+        if found is not None and found != SUPPORTED_LLVM_MAJOR:
+            raise RuntimeError(
+                f"LLVM/MLIR version mismatch: discovered LLVM {found} ({self.version_summary()}) "
+                f"at '{self.llc}', but CP2K MLIR requires LLVM {SUPPORTED_LLVM_MAJOR}.x. "
+                "Set MLIR_TOOLCHAIN_BIN=/usr/lib/llvm-20/bin or provision mlir/toolchain/pixi.toml."
+            )
+
 
 def _resolve_in_dir(bin_dir: Path, names: Tuple[str, ...]) -> Optional[str]:
     for name in names:
@@ -175,19 +196,24 @@ def discover_toolchain() -> Toolchain:
             eff_ld = extra_ld if (extra_ld and str(bin_dir) in tr) else ""
             if ov_tr or ov_opt or ov_llc:
                 label = f"{label}+env-override"
-            return Toolchain(label, tr, opt, llc, eff_ld)
+            tc = Toolchain(label, tr, opt, llc, eff_ld)
+            tc.verify_major_version()
+            return tc
 
     # 2. PATH fallback
     tr = ov_tr or shutil.which(f"mlir-translate-{SUPPORTED_LLVM_MAJOR}") or shutil.which("mlir-translate")
     opt = ov_opt or shutil.which(f"opt-{SUPPORTED_LLVM_MAJOR}") or shutil.which("opt")
     llc = ov_llc or shutil.which(f"llc-{SUPPORTED_LLVM_MAJOR}") or shutil.which("llc")
     if tr and opt and llc:
-        return Toolchain("PATH", tr, opt, llc)
+        tc = Toolchain("PATH", tr, opt, llc)
+        tc.verify_major_version()
+        return tc
 
     missing = [
         name for name, val in (("mlir-translate", tr), ("opt", opt), ("llc", llc)) if not val
     ]
     raise FileNotFoundError(
         f"Incomplete LLVM {SUPPORTED_LLVM_MAJOR} toolchain (missing: {', '.join(missing)}). "
-        "Provision mlir/toolchain/pixi.toml or set MLIR_TOOLCHAIN_BIN."
+        "Provision mlir/toolchain/pixi.toml ('tools/cp2k-dev configure --mlir --setup-mlir') "
+        "or set MLIR_TOOLCHAIN_BIN=/usr/lib/llvm-20/bin."
     )

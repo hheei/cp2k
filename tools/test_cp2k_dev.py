@@ -1998,6 +1998,74 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertTrue(p_tools.run_tools_tests)
         self.assertEqual(p_tools.build_targets_to_run, [])
 
+    def test_provenance_comparability_config_and_completions(self):
+        # 1. `config --json` returns effective configuration values & provenance sources
+        r_cfg = self._run_cli("config", "--json")
+        self.assertEqual(r_cfg.returncode, 0, r_cfg.stderr)
+        cfg_data = json.loads(r_cfg.stdout)
+        self.assertIn("resources", cfg_data)
+        self.assertIn("jobs", cfg_data["resources"])
+        self.assertIn("source", cfg_data["resources"]["jobs"])
+
+        # 2. `completion bash|zsh|fish` generates non-empty shell completions
+        for sh in ("bash", "zsh", "fish"):
+            r_sh = self._run_cli("completion", sh)
+            self.assertEqual(r_sh.returncode, 0, r_sh.stderr)
+            self.assertIn("cp2k-dev", r_sh.stdout)
+            self.assertIn("compare", r_sh.stdout)
+
+        # 3. `run` emits provenance.json with enriched build/backend/external_inputs metadata
+        ext_basis = self.repo / "data" / "TEST_BASIS"
+        ext_basis.write_text("H BASIS\n", encoding="utf-8")
+        inp = self.repo / "tests" / "QS" / "regtest-custom" / "prov_test.inp"
+        inp.write_text(
+            "&FORCE_EVAL\n  &DFT\n    BASIS_SET_FILE_NAME TEST_BASIS\n  &END DFT\n&END FORCE_EVAL\n",
+            encoding="utf-8",
+        )
+        r_run = self._run_cli("run", str(inp), "--ranks", "2", "--threads", "1", "--json")
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        run_data = json.loads(r_run.stdout)
+        prov_path = Path(run_data["provenance_file"])
+        self.assertTrue(prov_path.is_file())
+        prov_doc = json.loads(prov_path.read_text(encoding="utf-8"))
+        self.assertEqual(prov_doc["schema"], "cp2k-dev-run-provenance-v1")
+        self.assertIn("TEST_BASIS", prov_doc["provenance"]["external_inputs"])
+        self.assertEqual(prov_doc["provenance"]["execution"]["ranks"], 2)
+
+        # 4. 6-dimension comparability catches compiler_flags & measurement differences
+        base_a = {
+            "profile": "vdw",
+            "level": "quick",
+            "measurement": {"repeats": 3, "warmup": 1, "wisdom": True},
+            "provenance": {
+                "input_sha256": "abc123",
+                "external_inputs": {"TEST_BASIS": "deadbeef"},
+                "build_type": "Release",
+                "compiler_c": "/usr/bin/gcc",
+                "compiler_flags": {"c": "-O3 -march=native", "cxx": "-O3", "fortran": "-O3"},
+                "host": "node01",
+                "arch": "x86_64",
+                "cpu_model": "Ryzen 9 9950X",
+                "cpu_isa": ["avx2", "avx512f"],
+                "mpiexec": "/usr/bin/mpiexec",
+                "affinity_cpus": 16,
+            },
+            "results": [{"ranks": 8, "threads": 2, "walltime": {"median": 15.0}, "total_energy": -100.0}],
+        }
+        base_b = json.loads(json.dumps(base_a))
+        base_b["provenance"]["compiler_flags"]["c"] = "-O2"
+        base_b["measurement"]["repeats"] = 1
+        base_b["results"][0]["walltime"]["median"] = 12.5
+        cmp_res = cp2k_dev.compare_benchmark_payloads(base_a, base_b, label_a="A", label_b="B")
+        self.assertFalse(cmp_res["comparable"])
+        self.assertEqual(cmp_res["comparability"]["input_and_geometry"]["status"], "MATCH")
+        self.assertEqual(cmp_res["comparability"]["numerical_accuracy"]["status"], "MATCH")
+        self.assertEqual(cmp_res["comparability"]["build_configuration"]["status"], "DIFFERENT")
+        self.assertEqual(cmp_res["comparability"]["measurement_protocol"]["status"], "DIFFERENT")
+        txt = cp2k_dev.render_benchmark_comparison(cmp_res)
+        self.assertIn("Build / compiler flags   DIFFERENT", txt)
+        self.assertIn("Input and geometry       MATCH", txt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

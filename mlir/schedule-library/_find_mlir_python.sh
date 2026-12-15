@@ -30,7 +30,11 @@ resolve_mlir_python() {
     return 0
   fi
 
-  echo "ERROR: Python with official MLIR bindings (import mlir.ir) not found." >&2
-  echo "       Provision mlir/toolchain/pixi.toml or set MLIR_PYTHON." >&2
+  echo "ERROR: Python with official MLIR 20 bindings ('mlir-python-bindings == 20.1.7', import mlir.ir) not found." >&2
+  echo "       Provision once outside git worktrees:" >&2
+  echo "         tools/cp2k-dev configure --mlir --setup-mlir" >&2
+  echo "       or manually via Pixi:" >&2
+  echo "         mkdir -p <cp2k-root>/dependencies/mlir-20-python && cp mlir/toolchain/pixi.{toml,lock} <cp2k-root>/dependencies/mlir-20-python/ && pixi install --locked --manifest-path <cp2k-root>/dependencies/mlir-20-python/pixi.toml" >&2
+  echo "       or pass MLIR_PYTHON=/path/to/python3 explicitly." >&2
   return 1
 }
