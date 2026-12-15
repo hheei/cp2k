@@ -22,6 +22,9 @@ if [[ -z "$DEPS_DIR" ]]; then
     if [[ -d "$dir/source/2026.2.1-cpu/deps/include" ]]; then
       DEPS_DIR="$dir/source/2026.2.1-cpu/deps"
       break
+    elif [[ -d "$dir/source/2026.2.1-debug/deps/include" ]]; then
+      DEPS_DIR="$dir/source/2026.2.1-debug/deps"
+      break
     fi
     parent="$(dirname "$dir")"
     [[ "$parent" == "$dir" ]] && break

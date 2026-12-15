@@ -71,7 +71,8 @@ Completed empirical milestone reports and raw benchmark artifacts under [benchma
 | Phase / Milestone | Report / Artifact |
 |---|---|
 | **Numerical Math Infrastructure (`expm1`/`log1p`, Cancellation-Free Algebra, Physical Limits)** | **[numerical-math-report.md](numerical-math-report.md)**, [tests/test_math_accuracy.cpp](tests/test_math_accuracy.cpp) |
-| **Unified Baseline Review, Integration Benchmarks, & Roadmap** | **[unified-baseline-report.md](unified-baseline-report.md)**, [benchmarks/unified_prodscale_results.json](benchmarks/unified_prodscale_results.json) |
+| **Unified Baseline Review, Integration Benchmarks, & Round 3B Roadmap** | **[unified-baseline-report.md](unified-baseline-report.md)**, [benchmarks/unified_prodscale_results.json](benchmarks/unified_prodscale_results.json) |
+| **Round 3A OT Modernization Notes & Pre-3A Architecture Roadmap** | [round3a-integration-notes.md](round3a-integration-notes.md), [modernization-roadmap-06b298e.md](modernization-roadmap-06b298e.md) |
 | MLIR Python Bindings Infrastructure Modernization & Consolidation | [mlir-python-report.md](mlir-python-report.md), [benchmarks/schedule_library_verify_raw.txt](benchmarks/schedule_library_verify_raw.txt) |
 | Round 2 System-Level Optimizations (Regions 6–8: SCF/OT, PBE/Ray-XC, Core PPL/PPNL) | [round2-system-opt-report.md](round2-system-opt-report.md), [benchmarks/round2_prodscale_results.json](benchmarks/round2_prodscale_results.json) |
 | Post-Region 5 Systematic Modernization (`-6,226 LOC`, `-85.6%` Handwritten SIMD) | [modernization-report.md](modernization-report.md), [benchmarks/modernization_prodscale_raw.txt](benchmarks/modernization_prodscale_raw.txt) |
