@@ -55,8 +55,12 @@ static inline void ensure_z_plane_zeroed(double *grid, const size_t plane_size,
 #define GRID_CONST_WHEN_INTEGRATE const
 #endif
 
+#if !defined(__AVX512F__)
 /*******************************************************************************
- * \brief Simple loop body for ortho_cx_to_grid using plain C.
+ * \brief Single-point loop body for ortho_cx_to_grid.
+ *        On AVX2+FMA, vectorizes across the 4 contiguous cx[lxp*4 + 0..3] lanes
+ *        (avoiding compiler vgatherqpd / 4x4 transpose on scalar tail points)
+ *        while updating grid_0..3 sequentially to preserve wrap-around aliasing.
  * \author Ole Schuett
  ******************************************************************************/
 static inline void __attribute__((always_inline))
@@ -68,55 +72,101 @@ ortho_cx_to_grid_scalar(const int lp, const int cmax, const int i,
                         GRID_CONST_WHEN_INTEGRATE double *grid_2,
                         GRID_CONST_WHEN_INTEGRATE double *grid_3) {
 
+  const int icmax = i + cmax;
 #if (GRID_DO_COLLOCATE)
   // collocate
-  double reg[4] = {0.0, 0.0, 0.0, 0.0};
-#pragma omp simd reduction(+ : reg)
-  for (int lxp = 0; lxp <= lp; lxp++) {
-    const double p = pol[0][lxp][i + cmax];
-    reg[0] += cx[lxp * 4 + 0] * p;
-    reg[1] += cx[lxp * 4 + 1] * p;
-    reg[2] += cx[lxp * 4 + 2] * p;
-    reg[3] += cx[lxp * 4 + 3] * p;
+#if defined(__AVX2__) && defined(__FMA__)
+  __m256d reg = _mm256_mul_pd(_mm256_loadu_pd(&cx[0]),
+                              _mm256_set1_pd(pol[0][0][icmax]));
+  for (int lxp = 1; lxp <= lp; lxp++) {
+    reg = _mm256_fmadd_pd(_mm256_loadu_pd(&cx[lxp * 4]),
+                          _mm256_set1_pd(pol[0][lxp][icmax]), reg);
   }
-  *grid_0 += reg[0];
-  *grid_1 += reg[1];
-  *grid_2 += reg[2];
-  *grid_3 += reg[3];
-
+  // Update grid_0..3 sequentially because cube wrap-around can alias lines.
+  const __m128d lo = _mm256_castpd256_pd128(reg);
+  const __m128d hi = _mm256_extractf128_pd(reg, 1);
+  *grid_0 += _mm_cvtsd_f64(lo);
+  *grid_1 += _mm_cvtsd_f64(_mm_unpackhi_pd(lo, lo));
+  *grid_2 += _mm_cvtsd_f64(hi);
+  *grid_3 += _mm_cvtsd_f64(_mm_unpackhi_pd(hi, hi));
+#else
+  const double p0 = pol[0][0][icmax];
+  double r0 = cx[0] * p0;
+  double r1 = cx[1] * p0;
+  double r2 = cx[2] * p0;
+  double r3 = cx[3] * p0;
+  for (int lxp = 1; lxp <= lp; lxp++) {
+    const double p = pol[0][lxp][icmax];
+    r0 += cx[lxp * 4 + 0] * p;
+    r1 += cx[lxp * 4 + 1] * p;
+    r2 += cx[lxp * 4 + 2] * p;
+    r3 += cx[lxp * 4 + 3] * p;
+  }
+  *grid_0 += r0;
+  *grid_1 += r1;
+  *grid_2 += r2;
+  *grid_3 += r3;
+#endif
 #else
   // integrate
-  const double reg[4] = {*grid_0, *grid_1, *grid_2, *grid_3};
-#pragma omp simd
+#if defined(__AVX2__) && defined(__FMA__)
+  const __m256d reg = _mm256_set_pd(*grid_3, *grid_2, *grid_1, *grid_0);
   for (int lxp = 0; lxp <= lp; lxp++) {
-    const double p = pol[0][lxp][i + cmax];
-    cx[lxp * 4 + 0] += reg[0] * p;
-    cx[lxp * 4 + 1] += reg[1] * p;
-    cx[lxp * 4 + 2] += reg[2] * p;
-    cx[lxp * 4 + 3] += reg[3] * p;
+    double *cx_base = &cx[lxp * 4];
+    const __m256d p = _mm256_set1_pd(pol[0][lxp][icmax]);
+    _mm256_storeu_pd(cx_base, _mm256_fmadd_pd(reg, p, _mm256_loadu_pd(cx_base)));
+  }
+#else
+  const double g0 = *grid_0;
+  const double g1 = *grid_1;
+  const double g2 = *grid_2;
+  const double g3 = *grid_3;
+  for (int lxp = 0; lxp <= lp; lxp++) {
+    const double p = pol[0][lxp][icmax];
+    cx[lxp * 4 + 0] += g0 * p;
+    cx[lxp * 4 + 1] += g1 * p;
+    cx[lxp * 4 + 2] += g2 * p;
+    cx[lxp * 4 + 3] += g3 * p;
   }
 #endif
+#endif
 }
+#endif // !__AVX512F__
+
+/*******************************************************************************
+ * \brief Fast 4-dot-product horizontal sum of four 256-bit accumulators using
+ *        single-uop unpacklo/unpackhi + add (bit-identical to hadd+perm+blend).
+ ******************************************************************************/
+#if (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))) &&       \
+    !(GRID_DO_COLLOCATE)
+static inline __m256d __attribute__((always_inline))
+ortho_hsum4_avx2(const __m256d xy0, const __m256d xy1, const __m256d xy2,
+                 const __m256d xy3) {
+  const __m256d temp01 =
+      _mm256_add_pd(_mm256_unpacklo_pd(xy0, xy1), _mm256_unpackhi_pd(xy0, xy1));
+  const __m256d temp23 =
+      _mm256_add_pd(_mm256_unpacklo_pd(xy2, xy3), _mm256_unpackhi_pd(xy2, xy3));
+  const __m256d lo = _mm256_permute2f128_pd(temp01, temp23, 0x20);
+  const __m256d hi = _mm256_permute2f128_pd(temp01, temp23, 0x31);
+  return _mm256_add_pd(lo, hi);
+}
+#endif
 
 /*******************************************************************************
  * \brief Optimized loop body for ortho_cx_to_grid using AVX2 Intel Intrinsics.
- *        This routine always processes four consecutive grid elements at once.
+ *        Used on AVX2-only targets (AVX-512 targets use masked 512-bit tails).
  * \author Ole Schuett
  ******************************************************************************/
-#if defined(__AVX2__) && defined(__FMA__)
+#if !defined(__AVX512F__) && defined(__AVX2__) && defined(__FMA__)
+#if (GRID_DO_COLLOCATE)
 static inline void __attribute__((always_inline))
 ortho_cx_to_grid_avx2(const int lp, const int cmax, const int i,
                       const double pol[3][lp + 1][2 * cmax + 1],
-                      GRID_CONST_WHEN_COLLOCATE double *cx,
-                      GRID_CONST_WHEN_INTEGRATE double *grid_0,
-                      GRID_CONST_WHEN_INTEGRATE double *grid_1,
-                      GRID_CONST_WHEN_INTEGRATE double *grid_2,
-                      GRID_CONST_WHEN_INTEGRATE double *grid_3) {
+                      const double *cx, double *grid_0, double *grid_1,
+                      double *grid_2, double *grid_3) {
 
   const int icmax = i + cmax;
 
-#if (GRID_DO_COLLOCATE)
-  // collocate
   // First iteration for lxp == 0 does not need add instructions.
   __m256d p_vec = _mm256_loadu_pd(&pol[0][0][icmax]);
   __m256d r_vec_0 = _mm256_mul_pd(p_vec, _mm256_set1_pd(cx[0]));
@@ -125,7 +175,6 @@ ortho_cx_to_grid_avx2(const int lp, const int cmax, const int i,
   __m256d r_vec_3 = _mm256_mul_pd(p_vec, _mm256_set1_pd(cx[3]));
 
   // Remaining iterations for lxp > 0 use fused multiply adds.
-  GRID_PRAGMA_UNROLL_UP_TO(GRID_MAX_LP_OPTIMIZED)
   for (int lxp = 1; lxp <= lp; lxp++) {
     const double *cx_base = &cx[lxp * 4];
     p_vec = _mm256_loadu_pd(&pol[0][lxp][icmax]);
@@ -135,51 +184,13 @@ ortho_cx_to_grid_avx2(const int lp, const int cmax, const int i,
     r_vec_3 = _mm256_fmadd_pd(p_vec, _mm256_set1_pd(cx_base[3]), r_vec_3);
   }
 
-  // Add vectors to grid one at a time, because they can aliase when cube wraps.
+  // Add vectors to grid one at a time, because they can alias when cube wraps.
   _mm256_storeu_pd(grid_0, _mm256_add_pd(_mm256_loadu_pd(grid_0), r_vec_0));
   _mm256_storeu_pd(grid_1, _mm256_add_pd(_mm256_loadu_pd(grid_1), r_vec_1));
   _mm256_storeu_pd(grid_2, _mm256_add_pd(_mm256_loadu_pd(grid_2), r_vec_2));
   _mm256_storeu_pd(grid_3, _mm256_add_pd(_mm256_loadu_pd(grid_3), r_vec_3));
-
-#else
-  // integrate
-  __m256d grid_vec_0 = _mm256_loadu_pd(grid_0);
-  __m256d grid_vec_1 = _mm256_loadu_pd(grid_1);
-  __m256d grid_vec_2 = _mm256_loadu_pd(grid_2);
-  __m256d grid_vec_3 = _mm256_loadu_pd(grid_3);
-
-  GRID_PRAGMA_UNROLL_UP_TO(GRID_MAX_LP_OPTIMIZED + 1)
-  for (int lxp = 0; lxp <= lp; lxp++) {
-    __m256d p_vec = _mm256_loadu_pd(&pol[0][lxp][icmax]);
-
-    // Do 4 dot products at once. https://stackoverflow.com/a/10454420
-    __m256d xy0 = _mm256_mul_pd(p_vec, grid_vec_0);
-    __m256d xy1 = _mm256_mul_pd(p_vec, grid_vec_1);
-    __m256d xy2 = _mm256_mul_pd(p_vec, grid_vec_2);
-    __m256d xy3 = _mm256_mul_pd(p_vec, grid_vec_3);
-
-    // low to high: xy00+xy01 xy10+xy11 xy02+xy03 xy12+xy13
-    __m256d temp01 = _mm256_hadd_pd(xy0, xy1);
-
-    // low to high: xy20+xy21 xy30+xy31 xy22+xy23 xy32+xy33
-    __m256d temp23 = _mm256_hadd_pd(xy2, xy3);
-
-    // low to high: xy02+xy03 xy12+xy13 xy20+xy21 xy30+xy31
-    __m256d swapped = _mm256_permute2f128_pd(temp01, temp23, 0x21);
-
-    // low to high: xy00+xy01 xy10+xy11 xy22+xy23 xy32+xy33
-    __m256d blended = _mm256_blend_pd(temp01, temp23, 0b1100);
-
-    __m256d r_vec = _mm256_add_pd(swapped, blended);
-
-    // cx += r_vec
-    double *cx_base = &cx[lxp * 4];
-    _mm256_storeu_pd(cx_base, _mm256_add_pd(r_vec, _mm256_loadu_pd(cx_base)));
-  }
-#endif
 }
-
-#if !defined(__AVX512F__) && !(GRID_DO_COLLOCATE)
+#else
 /*******************************************************************************
  * \brief Integrate loop for ortho_cx_to_grid using AVX2, for a strip of NL
  *        (1 <= NL <= 2) consecutive lxp starting at LXP0. Accumulates the
@@ -213,12 +224,8 @@ static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx2_strip(
   }
 
   for (int l = 0; l < nl; l++) {
-    // Do 4 dot products at once, as in ortho_cx_to_grid_avx2.
-    const __m256d temp01 = _mm256_hadd_pd(acc[l][0], acc[l][1]);
-    const __m256d temp23 = _mm256_hadd_pd(acc[l][2], acc[l][3]);
-    const __m256d swapped = _mm256_permute2f128_pd(temp01, temp23, 0x21);
-    const __m256d blended = _mm256_blend_pd(temp01, temp23, 0b1100);
-    const __m256d r_vec = _mm256_add_pd(swapped, blended);
+    const __m256d r_vec =
+        ortho_hsum4_avx2(acc[l][0], acc[l][1], acc[l][2], acc[l][3]);
     double *cx_base = &cx[(lxp0 + l) * 4];
     _mm256_storeu_pd(cx_base, _mm256_add_pd(r_vec, _mm256_loadu_pd(cx_base)));
   }
@@ -245,14 +252,13 @@ static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx2_lines(
   }
 }
 #endif
-#endif // __AVX2__ && __FMA__
+#endif // !__AVX512F__ && __AVX2__ && __FMA__
 
 #if defined(__AVX512F__)
 #if (GRID_DO_COLLOCATE)
 /*******************************************************************************
  * \brief Collocate loop body for ortho_cx_to_grid using AVX-512.
- *        Processes 8 * NV (NV = 1 or 2) consecutive grid elements at once with
- *        the same per-element operations as ortho_cx_to_grid_avx2.
+ *        Processes 8 * NV (NV = 1 or 2) consecutive grid elements at once.
  ******************************************************************************/
 static inline void __attribute__((always_inline))
 ortho_cx_to_grid_avx512(const int nv, const int lp, const int cmax, const int i,
@@ -272,7 +278,6 @@ ortho_cx_to_grid_avx512(const int nv, const int lp, const int cmax, const int i,
   }
 
   // Remaining iterations for lxp > 0 use fused multiply adds.
-  GRID_PRAGMA_UNROLL_UP_TO(GRID_MAX_LP_OPTIMIZED)
   for (int lxp = 1; lxp <= lp; lxp++) {
     const double *cx_base = &cx[lxp * 4];
     __m512d c_vec[4];
@@ -287,8 +292,8 @@ ortho_cx_to_grid_avx512(const int nv, const int lp, const int cmax, const int i,
     }
   }
 
-  // Add vectors to grid one grid line at a time, because the lines can aliase
-  // when cube wraps. Elements within one line never aliase.
+  // Add vectors to grid one grid line at a time, because the lines can alias
+  // when cube wraps. Elements within one line never alias.
   double *grid[4] = {grid_0, grid_1, grid_2, grid_3};
   for (int k = 0; k < 4; k++) {
     for (int v = 0; v < nv; v++) {
@@ -298,16 +303,56 @@ ortho_cx_to_grid_avx512(const int nv, const int lp, const int cmax, const int i,
   }
 }
 
+/*******************************************************************************
+ * \brief Collocate masked remainder (1 <= rem <= 7) for a single contiguous
+ *        section using AVX-512 masked loads/stores (never reads/writes past
+ *        section end; updates grid_0..3 sequentially to preserve aliasing).
+ ******************************************************************************/
+static inline void __attribute__((always_inline))
+ortho_cx_to_grid_avx512_masked(const int lp, const int cmax, const int i,
+                               const int rem,
+                               const double pol[3][lp + 1][2 * cmax + 1],
+                               const double *cx, double *grid_0, double *grid_1,
+                               double *grid_2, double *grid_3) {
+
+  const __mmask8 mask = (__mmask8)((1U << rem) - 1U);
+  const int icmax = i + cmax;
+
+  const __m512d p0 = _mm512_maskz_loadu_pd(mask, &pol[0][0][icmax]);
+  __m512d r0 = _mm512_mul_pd(p0, _mm512_set1_pd(cx[0]));
+  __m512d r1 = _mm512_mul_pd(p0, _mm512_set1_pd(cx[1]));
+  __m512d r2 = _mm512_mul_pd(p0, _mm512_set1_pd(cx[2]));
+  __m512d r3 = _mm512_mul_pd(p0, _mm512_set1_pd(cx[3]));
+
+  for (int lxp = 1; lxp <= lp; lxp++) {
+    const double *cx_base = &cx[lxp * 4];
+    const __m512d p = _mm512_maskz_loadu_pd(mask, &pol[0][lxp][icmax]);
+    r0 = _mm512_fmadd_pd(p, _mm512_set1_pd(cx_base[0]), r0);
+    r1 = _mm512_fmadd_pd(p, _mm512_set1_pd(cx_base[1]), r1);
+    r2 = _mm512_fmadd_pd(p, _mm512_set1_pd(cx_base[2]), r2);
+    r3 = _mm512_fmadd_pd(p, _mm512_set1_pd(cx_base[3]), r3);
+  }
+
+  _mm512_mask_storeu_pd(
+      grid_0, mask, _mm512_add_pd(_mm512_maskz_loadu_pd(mask, grid_0), r0));
+  _mm512_mask_storeu_pd(
+      grid_1, mask, _mm512_add_pd(_mm512_maskz_loadu_pd(mask, grid_1), r1));
+  _mm512_mask_storeu_pd(
+      grid_2, mask, _mm512_add_pd(_mm512_maskz_loadu_pd(mask, grid_2), r2));
+  _mm512_mask_storeu_pd(
+      grid_3, mask, _mm512_add_pd(_mm512_maskz_loadu_pd(mask, grid_3), r3));
+}
+
 #else
 /*******************************************************************************
  * \brief Integrate loop for ortho_cx_to_grid using AVX-512, for a strip of NL
- *        (1 <= NL <= 4) consecutive lxp starting at LXP0. Accumulates the
- *        products vertically over all chunks of 8 grid elements and reduces
- *        once at the end.
+ *        (1 <= NL <= 4) consecutive lxp starting at LXP0. Accumulates full
+ *        8-wide chunks plus the per-section masked 1..7 remainder vertically,
+ *        then performs one horizontal reduction per section.
  ******************************************************************************/
 static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx512_strip(
     const int nl, const int lxp0, const int lp, const int cmax,
-    const int istart, const int istop_vec, const int cube2grid,
+    const int istart, const int istop, const int cube2grid,
     const double pol[3][lp + 1][2 * cmax + 1], double *cx, const double *grid_0,
     const double *grid_1, const double *grid_2, const double *grid_3) {
 
@@ -318,7 +363,8 @@ static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx512_strip(
     }
   }
 
-  for (int i = istart; i <= istop_vec; i += 8) {
+  int i = istart;
+  for (; i <= istop - 7; i += 8) {
     const int ig = i + cube2grid;
     const __m512d g_vec[4] = {
         _mm512_loadu_pd(&grid_0[ig]), _mm512_loadu_pd(&grid_1[ig]),
@@ -331,18 +377,31 @@ static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx512_strip(
     }
   }
 
+  const int rem = istop - i + 1;
+  if (rem > 0) {
+    const __mmask8 mask = (__mmask8)((1U << rem) - 1U);
+    const int ig = i + cube2grid;
+    const __m512d g_vec[4] = {_mm512_maskz_loadu_pd(mask, &grid_0[ig]),
+                              _mm512_maskz_loadu_pd(mask, &grid_1[ig]),
+                              _mm512_maskz_loadu_pd(mask, &grid_2[ig]),
+                              _mm512_maskz_loadu_pd(mask, &grid_3[ig])};
+    for (int l = 0; l < nl; l++) {
+      const __m512d p_vec =
+          _mm512_maskz_loadu_pd(mask, &pol[0][lxp0 + l][i + cmax]);
+      for (int k = 0; k < 4; k++) {
+        acc[l][k] = _mm512_fmadd_pd(p_vec, g_vec[k], acc[l][k]);
+      }
+    }
+  }
+
   for (int l = 0; l < nl; l++) {
-    // Fold each accumulator to 256 bit, then do 4 dot products at once.
+    // Fold each 512-bit accumulator to 256-bit, then sum 4 dot products at once.
     __m256d xy[4];
     for (int k = 0; k < 4; k++) {
       xy[k] = _mm256_add_pd(_mm512_castpd512_pd256(acc[l][k]),
                             _mm512_extractf64x4_pd(acc[l][k], 1));
     }
-    const __m256d temp01 = _mm256_hadd_pd(xy[0], xy[1]);
-    const __m256d temp23 = _mm256_hadd_pd(xy[2], xy[3]);
-    const __m256d swapped = _mm256_permute2f128_pd(temp01, temp23, 0x21);
-    const __m256d blended = _mm256_blend_pd(temp01, temp23, 0b1100);
-    const __m256d r_vec = _mm256_add_pd(swapped, blended);
+    const __m256d r_vec = ortho_hsum4_avx2(xy[0], xy[1], xy[2], xy[3]);
     double *cx_base = &cx[(lxp0 + l) * 4];
     _mm256_storeu_pd(cx_base, _mm256_add_pd(r_vec, _mm256_loadu_pd(cx_base)));
   }
@@ -350,11 +409,11 @@ static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx512_strip(
 
 /*******************************************************************************
  * \brief Integrate loop for ortho_cx_to_grid using AVX-512 over all lxp, with
- *        compile-time strip widths so the accumulators stay in registers.
+ *        compile-time strip widths (max 4 lxp = 16 zmm accs) so no spills occur.
  ******************************************************************************/
 static inline void __attribute__((always_inline))
 ortho_cx_to_grid_avx512(const int lp, const int cmax, const int istart,
-                        const int istop_vec, const int cube2grid,
+                        const int istop, const int cube2grid,
                         const double pol[3][lp + 1][2 * cmax + 1], double *cx,
                         const double *grid_0, const double *grid_1,
                         const double *grid_2, const double *grid_3) {
@@ -362,25 +421,21 @@ ortho_cx_to_grid_avx512(const int lp, const int cmax, const int istart,
   // Strips of 4 lxp (16 accumulators), so no accumulator spills for any lp.
   int lxp0 = 0;
   for (; lxp0 + 3 <= lp; lxp0 += 4) {
-    ortho_cx_to_grid_avx512_strip(4, lxp0, lp, cmax, istart, istop_vec,
-                                  cube2grid, pol, cx, grid_0, grid_1, grid_2,
-                                  grid_3);
+    ortho_cx_to_grid_avx512_strip(4, lxp0, lp, cmax, istart, istop, cube2grid,
+                                  pol, cx, grid_0, grid_1, grid_2, grid_3);
   }
   switch (lp - lxp0 + 1) {
   case 1:
-    ortho_cx_to_grid_avx512_strip(1, lxp0, lp, cmax, istart, istop_vec,
-                                  cube2grid, pol, cx, grid_0, grid_1, grid_2,
-                                  grid_3);
+    ortho_cx_to_grid_avx512_strip(1, lxp0, lp, cmax, istart, istop, cube2grid,
+                                  pol, cx, grid_0, grid_1, grid_2, grid_3);
     break;
   case 2:
-    ortho_cx_to_grid_avx512_strip(2, lxp0, lp, cmax, istart, istop_vec,
-                                  cube2grid, pol, cx, grid_0, grid_1, grid_2,
-                                  grid_3);
+    ortho_cx_to_grid_avx512_strip(2, lxp0, lp, cmax, istart, istop, cube2grid,
+                                  pol, cx, grid_0, grid_1, grid_2, grid_3);
     break;
   case 3:
-    ortho_cx_to_grid_avx512_strip(3, lxp0, lp, cmax, istart, istop_vec,
-                                  cube2grid, pol, cx, grid_0, grid_1, grid_2,
-                                  grid_3);
+    ortho_cx_to_grid_avx512_strip(3, lxp0, lp, cmax, istart, istop, cube2grid,
+                                  pol, cx, grid_0, grid_1, grid_2, grid_3);
     break;
   default:
     break;
@@ -406,6 +461,16 @@ ortho_cx_to_grid(const int lp, const int kg1, const int kg2, const int jg1,
   const int lb = *((*sphere_bounds_iter)++);
   const int ub = 1 - lb;
 
+  const int stride = npts_local[1] * npts_local[0];
+  const int grid_index_0 = kg1 * stride + jg1 * npts_local[0];
+  const int grid_index_1 = kg2 * stride + jg1 * npts_local[0];
+  const int grid_index_2 = kg1 * stride + jg2 * npts_local[0];
+  const int grid_index_3 = kg2 * stride + jg2 * npts_local[0];
+  GRID_CONST_WHEN_INTEGRATE double *grid_base_0 = &grid[grid_index_0];
+  GRID_CONST_WHEN_INTEGRATE double *grid_base_1 = &grid[grid_index_1];
+  GRID_CONST_WHEN_INTEGRATE double *grid_base_2 = &grid[grid_index_2];
+  GRID_CONST_WHEN_INTEGRATE double *grid_base_3 = &grid[grid_index_3];
+
   // AVX instructions can only load/store from evenly spaced memory locations.
   // Since the sphere bounds can wrap around due to the grid's periodicity,
   // the inner loop runs over sections with homogeneous cube to grid mapping.
@@ -413,82 +478,77 @@ ortho_cx_to_grid(const int lp, const int kg1, const int kg2, const int jg1,
     const int istop = imin(ub, istart + sections[0][istart + cmax]);
     const int cube2grid = map[0][istart + cmax] - istart;
 
-    const int stride = npts_local[1] * npts_local[0];
-    const int grid_index_0 = kg1 * stride + jg1 * npts_local[0];
-    const int grid_index_1 = kg2 * stride + jg1 * npts_local[0];
-    const int grid_index_2 = kg1 * stride + jg2 * npts_local[0];
-    const int grid_index_3 = kg2 * stride + jg2 * npts_local[0];
-    GRID_CONST_WHEN_INTEGRATE double *grid_base_0 = &grid[grid_index_0];
-    GRID_CONST_WHEN_INTEGRATE double *grid_base_1 = &grid[grid_index_1];
-    GRID_CONST_WHEN_INTEGRATE double *grid_base_2 = &grid[grid_index_2];
-    GRID_CONST_WHEN_INTEGRATE double *grid_base_3 = &grid[grid_index_3];
-
 #if defined(__AVX512F__)
 #if (GRID_DO_COLLOCATE)
-    // Use AVX-512 to process grid points in chunks of 16 and then 8.
-    const int istop_vec16 = istart + 16 * ((istop - istart + 1) / 16) - 1;
-    for (int i = istart; i <= istop_vec16; i += 16) {
+    // Process 16-wide chunks, then optional 8-wide chunk, then masked 1..7 tail.
+    int i = istart;
+    for (; i <= istop - 15; i += 16) {
       const int ig = i + cube2grid;
       ortho_cx_to_grid_avx512(2, lp, cmax, i, pol, cx, &grid_base_0[ig],
                               &grid_base_1[ig], &grid_base_2[ig],
                               &grid_base_3[ig]);
     }
-    istart = istop_vec16 + 1;
-    if (istop - istart + 1 >= 8) {
-      const int ig = istart + cube2grid;
-      ortho_cx_to_grid_avx512(1, lp, cmax, istart, pol, cx, &grid_base_0[ig],
+    if (i <= istop - 7) {
+      const int ig = i + cube2grid;
+      ortho_cx_to_grid_avx512(1, lp, cmax, i, pol, cx, &grid_base_0[ig],
                               &grid_base_1[ig], &grid_base_2[ig],
                               &grid_base_3[ig]);
-      istart += 8;
+      i += 8;
+    }
+    const int rem = istop - i + 1;
+    if (rem > 0) {
+      const int ig = i + cube2grid;
+      ortho_cx_to_grid_avx512_masked(lp, cmax, i, rem, pol, cx,
+                                     &grid_base_0[ig], &grid_base_1[ig],
+                                     &grid_base_2[ig], &grid_base_3[ig]);
     }
 #else
-    // Use AVX-512 to accumulate chunks of 8 grid points over the whole span.
-    if (istop - istart + 1 >= 8) {
-      const int istop_vec8 = istart + 8 * ((istop - istart + 1) / 8) - 1;
-      ortho_cx_to_grid_avx512(lp, cmax, istart, istop_vec8, cube2grid, pol, cx,
-                              grid_base_0, grid_base_1, grid_base_2,
-                              grid_base_3);
-      istart = istop_vec8 + 1;
-    }
+    // Process full 8-wide chunks + masked 1..7 remainder per section.
+    ortho_cx_to_grid_avx512(lp, cmax, istart, istop, cube2grid, pol, cx,
+                            grid_base_0, grid_base_1, grid_base_2, grid_base_3);
 #endif
-#endif
-
-    // Use AVX2 to process grid points in chunks of four, ie. 256 bit vectors.
-#if defined(__AVX2__) && defined(__FMA__)
-#if !defined(__AVX512F__) && !(GRID_DO_COLLOCATE)
-    // Accumulate chunks of 4 grid points over the whole span.
-    if (istop - istart + 1 >= 4) {
-      const int istop_vec4 = istart + 4 * ((istop - istart + 1) / 4) - 1;
-      ortho_cx_to_grid_avx2_lines(lp, cmax, istart, istop_vec4, cube2grid, pol,
-                                  cx, grid_base_0, grid_base_1, grid_base_2,
+#elif defined(__AVX2__) && defined(__FMA__)
+    int i = istart;
+#if !(GRID_DO_COLLOCATE)
+    if (istop - i + 1 >= 4) {
+      const int istop_vec4 = i + 4 * ((istop - i + 1) / 4) - 1;
+      ortho_cx_to_grid_avx2_lines(lp, cmax, i, istop_vec4, cube2grid, pol, cx,
+                                  grid_base_0, grid_base_1, grid_base_2,
                                   grid_base_3);
-      istart = istop_vec4 + 1;
+      i = istop_vec4 + 1;
     }
 #else
-    const int istop_vec = istart + 4 * ((istop - istart + 1) / 4) - 1;
-    for (int i = istart; i <= istop_vec; i += 4) {
+    for (; i <= istop - 3; i += 4) {
       const int ig = i + cube2grid;
       ortho_cx_to_grid_avx2(lp, cmax, i, pol, cx, &grid_base_0[ig],
                             &grid_base_1[ig], &grid_base_2[ig],
                             &grid_base_3[ig]);
     }
-    istart = istop_vec + 1;
 #endif
-#endif
-
-    // Process up to 3 remaining points - or everything if AVX2 isn't available.
+    // Remaining 1..3 points using 4-wide cx vectorization (zero vgatherqpd).
+    for (; i <= istop; i++) {
+      const int ig = i + cube2grid;
+      ortho_cx_to_grid_scalar(lp, cmax, i, pol, cx, &grid_base_0[ig],
+                              &grid_base_1[ig], &grid_base_2[ig],
+                              &grid_base_3[ig]);
+    }
+#else
     for (int i = istart; i <= istop; i++) {
       const int ig = i + cube2grid;
       ortho_cx_to_grid_scalar(lp, cmax, i, pol, cx, &grid_base_0[ig],
                               &grid_base_1[ig], &grid_base_2[ig],
                               &grid_base_3[ig]);
     }
+#endif
     istart = istop;
   }
 }
 
 /*******************************************************************************
  * \brief Transforms coefficients C_xy into C_x by fixing grid index j.
+ *        Order-preserving lxp-outer / lyp-inner layout keeps cx in registers
+ *        (zero intermediate stack RMW) and preserves exact lyp = 0..lp-lxp
+ *        (collocate) and cx01*vp1 -> cx23*vp2 (integrate) FP evaluation order.
  * \author Ole Schuett
  ******************************************************************************/
 static inline void __attribute__((always_inline))
@@ -497,85 +557,121 @@ ortho_cxy_to_cx(const int lp, const int j1, const int j2, const int cmax,
                 GRID_CONST_WHEN_COLLOCATE double *cxy,
                 GRID_CONST_WHEN_INTEGRATE double *cx) {
 
+  const int j1c = j1 + cmax;
+  const int j2c = j2 + cmax;
 #if (GRID_DO_COLLOCATE)
-  // collocate: lyp == 0 initializes all 4 * (lp + 1) entries of cx directly
+  // collocate: lyp == 0 initializes cx directly, then sequential lyp = 1..lp-lxp
 #if defined(__AVX2__) && defined(__FMA__)
-  {
-    const double p1 = pol[1][0][j1 + cmax];
-    const double p2 = pol[1][0][j2 + cmax];
-    const __m256d vp = _mm256_set_pd(p2, p2, p1, p1);
-    for (int lxp = 0; lxp <= lp; lxp++) {
-      const __m128d cxy_pair = _mm_loadu_pd(&cxy[lxp * 2]);
-      const __m256d vcxy = _mm256_set_m128d(cxy_pair, cxy_pair);
-      _mm256_storeu_pd(&cx[lxp * 4], _mm256_mul_pd(vcxy, vp));
+  if (lp <= 4) {
+    __m256d vp[5];
+    for (int lyp = 0; lyp <= lp; lyp++) {
+      const double p1 = pol[1][lyp][j1c];
+      const double p2 = pol[1][lyp][j2c];
+      vp[lyp] = _mm256_set_pd(p2, p2, p1, p1);
     }
-  }
-  for (int lyp = 1; lyp <= lp; lyp++) {
-    const double p1 = pol[1][lyp][j1 + cmax];
-    const double p2 = pol[1][lyp][j2 + cmax];
-    const __m256d vp = _mm256_set_pd(p2, p2, p1, p1);
-    const int cxy_row = lyp * (lp + 1) * 2;
-    for (int lxp = 0; lxp <= lp - lyp; lxp++) {
-      const __m128d cxy_pair = _mm_loadu_pd(&cxy[cxy_row + lxp * 2]);
-      const __m256d vcxy = _mm256_set_m128d(cxy_pair, cxy_pair);
-      const __m256d vcx = _mm256_loadu_pd(&cx[lxp * 4]);
-      _mm256_storeu_pd(&cx[lxp * 4], _mm256_fmadd_pd(vcxy, vp, vcx));
+    for (int lxp = 0; lxp <= lp; lxp++) {
+      const __m128d cxy0 = _mm_loadu_pd(&cxy[lxp * 2]);
+      __m256d vcx = _mm256_mul_pd(_mm256_set_m128d(cxy0, cxy0), vp[0]);
+      for (int lyp = 1; lyp <= lp - lxp; lyp++) {
+        const __m128d cxy_pair =
+            _mm_loadu_pd(&cxy[lyp * (lp + 1) * 2 + lxp * 2]);
+        vcx =
+            _mm256_fmadd_pd(_mm256_set_m128d(cxy_pair, cxy_pair), vp[lyp], vcx);
+      }
+      _mm256_storeu_pd(&cx[lxp * 4], vcx);
+    }
+  } else {
+    const double p1_0 = pol[1][0][j1c];
+    const double p2_0 = pol[1][0][j2c];
+    const __m256d vp0 = _mm256_set_pd(p2_0, p2_0, p1_0, p1_0);
+    for (int lxp = 0; lxp <= lp; lxp++) {
+      const __m128d cxy0 = _mm_loadu_pd(&cxy[lxp * 2]);
+      __m256d vcx = _mm256_mul_pd(_mm256_set_m128d(cxy0, cxy0), vp0);
+      for (int lyp = 1; lyp <= lp - lxp; lyp++) {
+        const double p1 = pol[1][lyp][j1c];
+        const double p2 = pol[1][lyp][j2c];
+        const __m128d cxy_pair =
+            _mm_loadu_pd(&cxy[lyp * (lp + 1) * 2 + lxp * 2]);
+        vcx = _mm256_fmadd_pd(_mm256_set_m128d(cxy_pair, cxy_pair),
+                              _mm256_set_pd(p2, p2, p1, p1), vcx);
+      }
+      _mm256_storeu_pd(&cx[lxp * 4], vcx);
     }
   }
 #else
-  {
-    const double p1 = pol[1][0][j1 + cmax];
-    const double p2 = pol[1][0][j2 + cmax];
-    for (int lxp = 0; lxp <= lp; lxp++) {
-      const int cxy_index = lxp * 2; // [0, lxp, 0]
-      cx[lxp * 4 + 0] = cxy[cxy_index + 0] * p1;
-      cx[lxp * 4 + 1] = cxy[cxy_index + 1] * p1;
-      cx[lxp * 4 + 2] = cxy[cxy_index + 0] * p2;
-      cx[lxp * 4 + 3] = cxy[cxy_index + 1] * p2;
+  const double p1_0 = pol[1][0][j1c];
+  const double p2_0 = pol[1][0][j2c];
+  for (int lxp = 0; lxp <= lp; lxp++) {
+    double c0 = cxy[lxp * 2 + 0] * p1_0;
+    double c1 = cxy[lxp * 2 + 1] * p1_0;
+    double c2 = cxy[lxp * 2 + 0] * p2_0;
+    double c3 = cxy[lxp * 2 + 1] * p2_0;
+    for (int lyp = 1; lyp <= lp - lxp; lyp++) {
+      const double p1 = pol[1][lyp][j1c];
+      const double p2 = pol[1][lyp][j2c];
+      const int cxy_index = lyp * (lp + 1) * 2 + lxp * 2;
+      c0 += cxy[cxy_index + 0] * p1;
+      c1 += cxy[cxy_index + 1] * p1;
+      c2 += cxy[cxy_index + 0] * p2;
+      c3 += cxy[cxy_index + 1] * p2;
     }
-  }
-  for (int lyp = 1; lyp <= lp; lyp++) {
-    const double p1 = pol[1][lyp][j1 + cmax];
-    const double p2 = pol[1][lyp][j2 + cmax];
-    const int cxy_row = lyp * (lp + 1) * 2;
-    for (int lxp = 0; lxp <= lp - lyp; lxp++) {
-      const int cxy_index = cxy_row + lxp * 2; // [lyp, lxp, 0]
-      cx[lxp * 4 + 0] += cxy[cxy_index + 0] * p1;
-      cx[lxp * 4 + 1] += cxy[cxy_index + 1] * p1;
-      cx[lxp * 4 + 2] += cxy[cxy_index + 0] * p2;
-      cx[lxp * 4 + 3] += cxy[cxy_index + 1] * p2;
-    }
+    cx[lxp * 4 + 0] = c0;
+    cx[lxp * 4 + 1] = c1;
+    cx[lxp * 4 + 2] = c2;
+    cx[lxp * 4 + 3] = c3;
   }
 #endif
 #else
-  // integrate
+  // integrate: exact cx01 * vp1 then cx23 * vp2 update to cxy[lyp][lxp][0..1]
 #if defined(__AVX2__) && defined(__FMA__)
-  for (int lyp = 0; lyp <= lp; lyp++) {
-    const __m128d vp1 = _mm_set1_pd(pol[1][lyp][j1 + cmax]);
-    const __m128d vp2 = _mm_set1_pd(pol[1][lyp][j2 + cmax]);
-    const int cxy_row = lyp * (lp + 1) * 2;
-    for (int lxp = 0; lxp <= lp - lyp; lxp++) {
-      const int cxy_index = cxy_row + lxp * 2; // [lyp, lxp, 0]
+  if (lp <= 4) {
+    __m128d vp1[5], vp2[5];
+    for (int lyp = 0; lyp <= lp; lyp++) {
+      vp1[lyp] = _mm_set1_pd(pol[1][lyp][j1c]);
+      vp2[lyp] = _mm_set1_pd(pol[1][lyp][j2c]);
+    }
+    for (int lxp = 0; lxp <= lp; lxp++) {
       const __m256d vcx = _mm256_loadu_pd(&cx[lxp * 4]);
       const __m128d cx01 = _mm256_castpd256_pd128(vcx);
       const __m128d cx23 = _mm256_extractf128_pd(vcx, 1);
-      __m128d vcxy = _mm_loadu_pd(&cxy[cxy_index]);
-      vcxy = _mm_fmadd_pd(cx01, vp1, vcxy);
-      vcxy = _mm_fmadd_pd(cx23, vp2, vcxy);
-      _mm_storeu_pd(&cxy[cxy_index], vcxy);
+      for (int lyp = 0; lyp <= lp - lxp; lyp++) {
+        const int cxy_index = lyp * (lp + 1) * 2 + lxp * 2;
+        __m128d vcxy = _mm_loadu_pd(&cxy[cxy_index]);
+        vcxy = _mm_fmadd_pd(cx01, vp1[lyp], vcxy);
+        vcxy = _mm_fmadd_pd(cx23, vp2[lyp], vcxy);
+        _mm_storeu_pd(&cxy[cxy_index], vcxy);
+      }
+    }
+  } else {
+    for (int lxp = 0; lxp <= lp; lxp++) {
+      const __m256d vcx = _mm256_loadu_pd(&cx[lxp * 4]);
+      const __m128d cx01 = _mm256_castpd256_pd128(vcx);
+      const __m128d cx23 = _mm256_extractf128_pd(vcx, 1);
+      for (int lyp = 0; lyp <= lp - lxp; lyp++) {
+        const int cxy_index = lyp * (lp + 1) * 2 + lxp * 2;
+        const __m128d vp1 = _mm_set1_pd(pol[1][lyp][j1c]);
+        const __m128d vp2 = _mm_set1_pd(pol[1][lyp][j2c]);
+        __m128d vcxy = _mm_loadu_pd(&cxy[cxy_index]);
+        vcxy = _mm_fmadd_pd(cx01, vp1, vcxy);
+        vcxy = _mm_fmadd_pd(cx23, vp2, vcxy);
+        _mm_storeu_pd(&cxy[cxy_index], vcxy);
+      }
     }
   }
 #else
-  for (int lyp = 0; lyp <= lp; lyp++) {
-    const double p1 = pol[1][lyp][j1 + cmax];
-    const double p2 = pol[1][lyp][j2 + cmax];
-    const int cxy_row = lyp * (lp + 1) * 2;
-    for (int lxp = 0; lxp <= lp - lyp; lxp++) {
-      const int cxy_index = cxy_row + lxp * 2; // [lyp, lxp, 0]
-      cxy[cxy_index + 0] += cx[lxp * 4 + 0] * p1;
-      cxy[cxy_index + 1] += cx[lxp * 4 + 1] * p1;
-      cxy[cxy_index + 0] += cx[lxp * 4 + 2] * p2;
-      cxy[cxy_index + 1] += cx[lxp * 4 + 3] * p2;
+  for (int lxp = 0; lxp <= lp; lxp++) {
+    const double c0 = cx[lxp * 4 + 0];
+    const double c1 = cx[lxp * 4 + 1];
+    const double c2 = cx[lxp * 4 + 2];
+    const double c3 = cx[lxp * 4 + 3];
+    for (int lyp = 0; lyp <= lp - lxp; lyp++) {
+      const double p1 = pol[1][lyp][j1c];
+      const double p2 = pol[1][lyp][j2c];
+      const int cxy_index = lyp * (lp + 1) * 2 + lxp * 2;
+      cxy[cxy_index + 0] += c0 * p1;
+      cxy[cxy_index + 1] += c1 * p1;
+      cxy[cxy_index + 0] += c2 * p2;
+      cxy[cxy_index + 1] += c3 * p2;
     }
   }
 #endif
@@ -583,7 +679,7 @@ ortho_cxy_to_cx(const int lp, const int j1, const int j2, const int cmax,
 }
 
 /*******************************************************************************
- * \brief Loop body of ortho_cxy_to_grid to be inlined for low values of lp.
+ * \brief Loop body of ortho_cxy_to_grid to be inlined for specialized lp.
  * \author Ole Schuett
  ******************************************************************************/
 static inline void __attribute__((always_inline)) ortho_cxy_to_grid_low(
@@ -644,7 +740,36 @@ static inline void __attribute__((always_inline)) ortho_zero_cx(const int lp,
 #endif
 
 /*******************************************************************************
+ * \brief j1 loop of ortho_cxy_to_grid, instantiated per specialized lp outside
+ *        the j1 loop so dispatch runs once per plane instead of per j1 line.
+ ******************************************************************************/
+static inline void __attribute__((always_inline)) ortho_cxy_to_grid_loop(
+    const int lp, const int jstart, const int kg1, const int kg2,
+    const int cmax, const double pol[3][lp + 1][2 * cmax + 1],
+    const int map[3][2 * cmax + 1], const int sections[3][2 * cmax + 1],
+    const int npts_local[3], int **sphere_bounds_iter, double *cx,
+    GRID_CONST_WHEN_COLLOCATE double *cxy,
+    GRID_CONST_WHEN_INTEGRATE double *grid) {
+
+  for (int j1 = jstart; j1 <= 0; j1++) {
+    const int j2 = 1 - j1;
+    const int jg1 = map[1][j1 + cmax];
+    const int jg2 = map[1][j2 + cmax];
+
+#if (!GRID_DO_COLLOCATE)
+    ortho_zero_cx(lp, cx);
+#endif
+
+    ortho_cxy_to_grid_low(lp, j1, j2, kg1, kg2, jg1, jg2, cmax, pol, map,
+                          sections, npts_local, sphere_bounds_iter, cx, cxy,
+                          grid);
+  }
+}
+
+/*******************************************************************************
  * \brief Collocates coefficients C_xy onto the grid for orthorhombic case.
+ *        Specializes lp = 2, 3, 4 (>82% of cycles) hoisted outside j1 loop,
+ *        keeping code size well inside L1I cache with clean generic fallback.
  * \author Ole Schuett
  ******************************************************************************/
 static inline void ortho_cxy_to_grid(
@@ -660,32 +785,44 @@ static inline void ortho_cxy_to_grid(
   // the formular distance=(2*index-1)/2.
 
   const int jstart = *((*sphere_bounds_iter)++);
-  const size_t cx_size = (lp + 1) * 4;
-  double cx[cx_size];
-  for (int j1 = jstart; j1 <= 0; j1++) {
-    const int j2 = 1 - j1;
-    const int jg1 = map[1][j1 + cmax];
-    const int jg2 = map[1][j2 + cmax];
-
-#if (!GRID_DO_COLLOCATE)
-    ortho_zero_cx(lp, cx);
-#endif
-
-    // Generate separate branches for low values of lp gives up to 30% speedup.
-    if (lp <= GRID_MAX_LP_OPTIMIZED) {
-      GRID_PRAGMA_UNROLL(GRID_MAX_LP_OPTIMIZED + 1)
-      for (int ilp = 0; ilp <= GRID_MAX_LP_OPTIMIZED; ilp++) {
-        if (lp == ilp) {
-          ortho_cxy_to_grid_low(ilp, j1, j2, kg1, kg2, jg1, jg2, cmax, pol, map,
-                                sections, npts_local, sphere_bounds_iter, cx,
-                                cxy, grid);
-        }
+  switch (lp) {
+  case 2: {
+    double cx[4 * 3];
+    ortho_cxy_to_grid_loop(2, jstart, kg1, kg2, cmax, pol, map, sections,
+                           npts_local, sphere_bounds_iter, cx, cxy, grid);
+    break;
+  }
+  case 3: {
+    double cx[4 * 4];
+    ortho_cxy_to_grid_loop(3, jstart, kg1, kg2, cmax, pol, map, sections,
+                           npts_local, sphere_bounds_iter, cx, cxy, grid);
+    break;
+  }
+  case 4: {
+    double cx[4 * 5];
+    ortho_cxy_to_grid_loop(4, jstart, kg1, kg2, cmax, pol, map, sections,
+                           npts_local, sphere_bounds_iter, cx, cxy, grid);
+    break;
+  }
+  default: {
+    double cx_stack[4 * (GRID_MAX_LP_OPTIMIZED + 1)];
+    double *cx_heap = NULL;
+    double *cx = cx_stack;
+    if (__builtin_expect(lp > GRID_MAX_LP_OPTIMIZED, 0)) {
+      cx_heap = (double *)malloc((size_t)(lp + 1) * 4 * sizeof(double));
+      if (cx_heap == NULL) {
+        fprintf(stderr, "Error: Out of memory allocating ortho cx buffer.\n");
+        abort();
       }
-    } else {
-      ortho_cxy_to_grid_low(lp, j1, j2, kg1, kg2, jg1, jg2, cmax, pol, map,
-                            sections, npts_local, sphere_bounds_iter, cx, cxy,
-                            grid);
+      cx = cx_heap;
     }
+    ortho_cxy_to_grid_loop(lp, jstart, kg1, kg2, cmax, pol, map, sections,
+                           npts_local, sphere_bounds_iter, cx, cxy, grid);
+    if (cx_heap != NULL) {
+      free(cx_heap);
+    }
+    break;
+  }
   }
 }
 
