@@ -6,8 +6,10 @@
 /*  - Ray-tiled forward gather for 3-direction batched vdw_r2c_div_hpot_opt   */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_mlir_vdw.h"
-#include "cp2k_mlir_runtime.hpp"
+#include "cp2k_mlir_kernels_abi.h"
+#include "../../../src/common/cp2k_hpc_runtime.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,9 +17,15 @@
 
 namespace {
 
-constexpr int kPilotNqs = 20;
+constexpr int kPilotNqs = CP2K_MLIR_VDW_NQS;
 constexpr int kPilotBatch = 16;
-constexpr int kQ0Tile = 64;
+constexpr int kQ0Tile = CP2K_MLIR_TILE;
+static_assert(kPilotNqs == 20 && kQ0Tile == 64);
+
+cp2k::hpc::CachedEnvFlag g_vdw_enabled("CP2K_MLIR_VDW", 1);
+cp2k::hpc::CachedEnvFlag g_vdw_persist_ws("CP2K_VDW_PERSIST_WS", 1);
+cp2k::hpc::CachedEnvFlag g_vdw_persist_thetas("CP2K_VDW_PERSIST_THETAS", 1);
+std::atomic<int> g_vdw_batch{-1};
 
 constexpr double kVdwPi = 3.14159265358979323846264338;
 constexpr double kLdaA = 0.031091;
@@ -192,24 +200,26 @@ inline void unpack_ray_outer(double *__restrict__ thetas_h_ri, size_t ch_stride,
 
 extern "C" {
 
-int32_t cp2k_mlir_vdw_is_enabled(void) {
-  return cp2k::mlir::parse_env_int("CP2K_MLIR_VDW", 1) != 0 ? 1 : 0;
-}
+int32_t cp2k_mlir_vdw_is_enabled(void) { return g_vdw_enabled.get(); }
 
 int32_t cp2k_mlir_vdw_get_persist_ws(void) {
-  if (!cp2k_mlir_vdw_is_enabled()) return 0;
-  return cp2k::mlir::parse_env_int("CP2K_VDW_PERSIST_WS", 1) != 0 ? 1 : 0;
+  if (!g_vdw_enabled.enabled()) return 0;
+  return g_vdw_persist_ws.get();
 }
 
 int32_t cp2k_mlir_vdw_get_persist_thetas(void) {
   if (!cp2k_mlir_vdw_get_persist_ws()) return 0;
-  return cp2k::mlir::parse_env_int("CP2K_VDW_PERSIST_THETAS", 1) != 0 ? 1 : 0;
+  return g_vdw_persist_thetas.get();
 }
 
 int32_t cp2k_mlir_vdw_get_batch(void) {
   if (!cp2k_mlir_vdw_get_persist_ws()) return 1;
-  const int b = cp2k::mlir::parse_env_int("CP2K_VDW_BATCH", 2);
-  return (b == 1) ? 1 : 2;
+  int b = g_vdw_batch.load(std::memory_order_relaxed);
+  if (b < 0) {
+    b = (cp2k::hpc::parse_env_int("CP2K_VDW_BATCH", 2) == 1) ? 1 : 2;
+    g_vdw_batch.store(b, std::memory_order_relaxed);
+  }
+  return b;
 }
 
 void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
@@ -347,7 +357,7 @@ int32_t cp2k_mlir_vdw_energy_half(
   {
     const size_t pair_elems =
         (l_half > 0) ? (static_cast<size_t>(l_half) * 4U * kPilotNqs) : 80U;
-    cp2k::mlir::AlignedBuf<double> pair_in, pair_out;
+    cp2k::hpc::AlignedBuf<double> pair_in, pair_out;
     const bool ok_in = pair_in.allocate(pair_elems);
     const bool ok_out = energy_only ? true : pair_out.allocate(pair_elems);
 

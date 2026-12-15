@@ -14,61 +14,12 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__has_include)
-#if __has_include("cp2k_mlir_kernels_abi.h")
 #include "cp2k_mlir_kernels_abi.h"
-#define CP2K_XC_GGA_HAVE_ABI_H 1
-#endif
-#endif
-
-#ifndef CP2K_XC_GGA_HAVE_ABI_H
-extern "C" {
-void xc_grad_norm_lsd_full_tile64(const double *, const double *, const double *,
-                                  const double *, const double *, const double *,
-                                  double *, double *, double *, double *,
-                                  double *, double *);
-void xc_grad_norm_lsd_vdw_tile64(const double *, const double *, const double *,
-                                 const double *, const double *, const double *,
-                                 double *, double *, double *, double *,
-                                 double *);
-void xc_grad_norm_lsd_pbe_tile64(const double *, const double *, const double *,
-                                 const double *, const double *, const double *,
-                                 double *, double *, double *);
-void xc_grad_norm_lsd_spin_tile64(const double *, const double *, const double *,
-                                  const double *, const double *, const double *,
-                                  double *, double *);
-void xc_grad_norm_rks_vdw_tile64(const double *, const double *, const double *,
-                                 double *, double *, double *, double *);
-void xc_grad_norm_rks_tile64(const double *, const double *, const double *,
-                             double *);
-void xc_post_div_pack_spin_chunk64(const double *, const double *, double,
-                                   const double *, const double *, double *,
-                                   double *, double *);
-void xc_post_div_pack_full_chunk64(const double *, const double *, const double *,
-                                   double, const double *, const double *,
-                                   double *, double *, double *, double *);
-void xc_post_mul_pack_spin_tile64(const double *, const double *, const double *,
-                                  const double *, double *);
-void xc_post_mul_pack_full_tile64(const double *, const double *, const double *,
-                                  const double *, const double *, double *);
-void xc_post_div_scale_rks_tile64(const double *, const double *, double,
-                                  double *, double *, double *);
-void xc_ig_mul_ortho_over_tile64(const int32_t *, const double *, int64_t,
-                                 double, int32_t, double *);
-void xc_ig_mul_ortho_accum_tile64(const int32_t *, const double *, int64_t,
-                                  double, int32_t, double *);
-void xc_lda_c_pw_pol_tile64(const double *ra, const double *rb, double *zk,
-                            double *vra, double *vrb);
-void xc_gga_x_optb86b_pol_tile64(const double *ra, const double *rb,
-                                 const double *saa, const double *sbb,
-                                 double *zk, double *vra, double *vrb,
-                                 double *vsa, double *vsb, int8_t *edge);
-}
-#endif
 
 namespace {
 
-constexpr int64_t kXcTile = 64;
+constexpr int64_t kXcTile = CP2K_MLIR_TILE;
+static_assert(kXcTile == 64);
 constexpr int64_t kXcOmpMinChunks = 32; /* 2048 points */
 
 cp2k::hpc::CachedEnvFlag g_xc_enabled("CP2K_MLIR_XC", 1);

@@ -49,7 +49,6 @@ class PayloadSpec:
     generator: Optional[str] = None
     builder_fn: Optional[str] = None
     target_aware: bool = False
-    abi_aliases: Tuple[Tuple[str, str], ...] = ()
 
     @property
     def is_production(self) -> bool:
@@ -125,12 +124,6 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "linalg_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="linalg_kernels_mlir.o",
         generator="gen_linalg_payloads", builder_fn="build_linalg_kernels",
-        abi_aliases=(
-            ("ot_axpy_tile64", "linalg_axpby_tile64"),
-            ("ot_scale_dot_tile64", "linalg_scale_dot_tile64"),
-            ("ot_cg_dx_dot_tile64", "linalg_cg_update_dot_tile64"),
-            ("ot_diag_combine_b_tile64", "linalg_hadamard_sum2_tile64"),
-        ),
     ),
     PayloadSpec(
         "ot_kernels", "cpu_memory_bound", "gpu_memory",
@@ -190,10 +183,9 @@ def cmake_manifest(ir_dir: Path) -> Tuple[List[Path], List[Path], Path]:
 
 
 def verify_registry() -> None:
-    """Validate registry invariants (unique names/objects/aliases, existing fixtures/generators)."""
+    """Validate registry invariants (unique names/objects, existing fixtures/generators)."""
     seen_names: set[str] = set()
     seen_objs: set[str] = set()
-    seen_aliases: set[str] = set()
     for p in PAYLOADS:
         if p.name in seen_names:
             raise ValueError(f"Duplicate payload name in registry: {p.name}")
@@ -202,12 +194,6 @@ def verify_registry() -> None:
             if p.obj_name in seen_objs:
                 raise ValueError(f"Duplicate obj_name in registry: {p.obj_name}")
             seen_objs.add(p.obj_name)
-        for alias_name, canonical_name in p.abi_aliases:
-            if not alias_name or not canonical_name or alias_name == canonical_name:
-                raise ValueError(f"Invalid abi_alias ({alias_name!r} -> {canonical_name!r}) on '{p.name}'")
-            if alias_name in seen_aliases:
-                raise ValueError(f"Duplicate abi_alias symbol in registry: {alias_name}")
-            seen_aliases.add(alias_name)
         if p.is_programmatic:
             assert p.generator_path is not None and p.builder_fn is not None
             if not p.generator_path.is_file():

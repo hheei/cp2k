@@ -1,16 +1,14 @@
 /*----------------------------------------------------------------------------*/
 /*  CP2K MLIR Pilot — Phase 1 Linalg & OT Kernel Legality & ABI Parity Test   */
 /*  Verifies under ASan + UBSan against generated `cp2k_mlir_kernels_abi.h`:  */
-/*    1. Zero-overhead ELF alias identity (`ot_*` -> canonical `linalg_*`)    */
-/*    2. Reusable `linalg_kernels`: axpby, scale_dot, cg_update_dot,          */
-/*       hadamard_sum2 (incl. in-place aliasing)                              */
-/*    3. Specialized `ot_kernels`: ot_diis_comb_dot_m{1..7}_tile64 and        */
+/*    1. Reusable `linalg_kernels`: axpby, scale, scale_dot, cg_update_dot,   */
+/*       hadamard_sum2 (incl. in-place aliasing & NaN-safe overwrite)         */
+/*    2. Specialized `ot_kernels`: ot_diis_comb_dot_m{1..7}_tile64 and        */
 /*       zero-libm ot_p2m_b_row_tile64 across all 3 qs_ot_sincf branches      */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_mlir_kernels_abi.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -76,16 +74,6 @@ int main() {
   static_assert(CP2K_MLIR_TILE == 64);
   static_assert(CP2K_MLIR_OT_DIIS_MAX_M == 7);
 
-  /* 1. Zero-overhead ELF alias address identity */
-  assert(reinterpret_cast<void *>(ot_axpy_tile64) ==
-         reinterpret_cast<void *>(linalg_axpby_tile64));
-  assert(reinterpret_cast<void *>(ot_scale_dot_tile64) ==
-         reinterpret_cast<void *>(linalg_scale_dot_tile64));
-  assert(reinterpret_cast<void *>(ot_cg_dx_dot_tile64) ==
-         reinterpret_cast<void *>(linalg_cg_update_dot_tile64));
-  assert(reinterpret_cast<void *>(ot_diag_combine_b_tile64) ==
-         reinterpret_cast<void *>(linalg_hadamard_sum2_tile64));
-
   constexpr int T = CP2K_MLIR_TILE;
   alignas(64) double he[7][T], hx[7][T], gx[T], x[T], y0[T], ox[T], sb[T], oc[T], cb[T];
   const double c[7] = {0.31, -0.27, 0.45, -0.19, 0.22, 0.13, 0.35};
@@ -103,7 +91,7 @@ int main() {
     }
   }
 
-  /* 2. Reusable linalg_kernels (+ compatibility aliases) */
+  /* 1. Reusable linalg_kernels */
   {
     alignas(64) double got[T], ref[T];
     std::memcpy(got, y0, sizeof(got));
@@ -112,9 +100,9 @@ int main() {
     check_tol("linalg_axpby_tile64", got, ref, 1e-15);
 
     std::memcpy(got, y0, sizeof(got));
-    ot_axpy_tile64(x, 0.0, 2.5, got);
+    linalg_axpby_tile64(x, 0.0, 2.5, got);
     for (int i = 0; i < T; ++i) ref[i] = 2.5 * x[i];
-    check_tol("ot_axpy_tile64(alpha=0)", got, ref, 1e-15);
+    check_tol("linalg_axpby_tile64(alpha=0)", got, ref, 1e-15);
 
     /* Pure overwrite scale (zero load of y): poison dst with NaN */
     for (int i = 0; i < T; ++i) got[i] = std::numeric_limits<double>::quiet_NaN();
@@ -223,7 +211,7 @@ int main() {
     return 1;
   }
 
-  std::printf("PASS test_linalg_ot_kernels (5 linalg + 4 ELF aliases + 8 OT; p2m_b max_cb=%.3e max_sb=%.3e)\n",
+  std::printf("PASS test_linalg_ot_kernels (5 linalg + 8 OT; p2m_b max_cb=%.3e max_sb=%.3e)\n",
               max_cb, max_sb);
   return 0;
 }

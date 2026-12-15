@@ -10,7 +10,7 @@
 /*    6. G-space ig_mul_ortho x6   (g_hat+g_vec+pw_zero -> g_hat only)        */
 /*  Mode: ./bench [baseline|mlir|both] [n] [reps]                             */
 /*----------------------------------------------------------------------------*/
-#include "cp2k_mlir_xc.h"
+#include "cp2k_xc_c_api.h"
 
 #include <math.h>
 #include <stdint.h>

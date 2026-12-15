@@ -19,22 +19,7 @@
 #include <cstdint>
 #include <vector>
 
-#if defined(__has_include)
-#if __has_include("cp2k_mlir_kernels_abi.h")
 #include "cp2k_mlir_kernels_abi.h"
-#define CP2K_CORE_PPL_HAVE_ABI_H 1
-#endif
-#endif
-
-#ifndef CP2K_CORE_PPL_HAVE_ABI_H
-extern "C" {
-void core_ppl_aux_tile8(const double *rho, const double *t,
-                        const double *sab_arg,
-                        double zetc, double c1, double c2, double c3, double c4,
-                        double *cc, double *f, double *p0, double *p1,
-                        double *p2, double *p3, int8_t *ok);
-}
-#endif
 
 namespace {
 
@@ -47,10 +32,8 @@ using cp2k::aobasis::kOsMaxM;
 using cp2k::aobasis::ncoset;
 using cp2k::aobasis::os_tables;
 
-constexpr int kBatch = 8;
-#ifdef CP2K_MLIR_CORE_PPL_BATCH
-static_assert(kBatch == CP2K_MLIR_CORE_PPL_BATCH);
-#endif
+constexpr int kBatch = CP2K_MLIR_CORE_PPL_BATCH;
+static_assert(kBatch == 8);
 constexpr double kPi = 3.141592653589793238462643383279502884197;
 
 cp2k::hpc::CachedEnvFlag g_core_enabled("CP2K_MLIR_CORE", 1);

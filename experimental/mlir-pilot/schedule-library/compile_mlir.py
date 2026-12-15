@@ -115,7 +115,6 @@ def compile_one(
     import mlir.ir as ir
     from mlir.dialects.transform import interpreter as tinterp
     from mlir.passmanager import PassManager
-    from abi import format_llvm_ir_aliases
     from mlir_ir import create_module_in_context
     from schedules import (
         CPU_BUFFER_ELIM_PIPELINE,
@@ -141,7 +140,6 @@ def compile_one(
             flush=True,
         )
 
-    alias_ll = ""
     with ir.Context(), ir.Location.unknown():
         if spec.is_programmatic:
             mod = create_module_in_context(lambda: spec.build(tgt))
@@ -181,7 +179,6 @@ def compile_one(
 
             PassManager.parse(cpu_llvm_lowering_pipeline(tgt)).run(mod.operation)
             assert mod.operation.verify()
-            alias_ll = format_llvm_ir_aliases(mod, spec.abi_aliases)
             llvm_mlir = out_dir / "04_llvm.mlir"
             llvm_mlir.write_text(str(mod))
         else:
@@ -199,9 +196,6 @@ def compile_one(
     asm_path = out_dir / ("06_native.s" if emit_obj else f"06_out.{tgt.asm_ext}")
     eff_mcpu = None if (mcpu == "native" and tgt.name == "arm_sve") else mcpu
     _run([tc.mlir_translate, "--mlir-to-llvmir", str(llvm_mlir), "-o", str(raw_ll)], env, verbose=verbose)
-    if alias_ll:
-        with raw_ll.open("a", encoding="utf-8") as fh:
-            fh.write(alias_ll)
     _run([tc.opt, *tgt.opt_flags(eff_mcpu), "-S", str(raw_ll), "-o", str(opt_ll)], env, verbose=verbose)
     _run([tc.llc, *tgt.llc_flags(eff_mcpu, obj=False), str(opt_ll), "-o", str(asm_path)], env, verbose=verbose)
 

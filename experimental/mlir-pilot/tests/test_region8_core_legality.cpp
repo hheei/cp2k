@@ -4,7 +4,7 @@
 /*  CP2K reference algorithms under ASan + UBSan across all L, screening,     */
 /*  force, subnormal/underflow, and swap_ab combinations.                     */
 /*----------------------------------------------------------------------------*/
-#include "cp2k_mlir_core.h"
+#include "cp2k_core_pp_c_api.h"
 
 #include <algorithm>
 #include <cmath>

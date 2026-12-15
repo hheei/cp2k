@@ -3,7 +3,8 @@
 /*  Zero heap allocations, constexpr LUTs, fixed stack scratch (zero VLAs).   */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_mlir_grid.h"
-#include "cp2k_mlir_runtime.hpp"
+#include "cp2k_mlir_kernels_abi.h"
+#include "../../../src/common/cp2k_hpc_runtime.hpp"
 
 #include <array>
 #include <atomic>
@@ -13,7 +14,8 @@
 
 namespace {
 
-constexpr int kMcStride = 64;
+constexpr int kMcStride = CP2K_MLIR_GRID_MC_STRIDE;
+static_assert(kMcStride == 64);
 constexpr int kMcMaxL = 4;
 constexpr int kMaxNcoset = 35;
 constexpr int kZ2xyMaxLp = 6;
@@ -34,44 +36,6 @@ using int_plane_fn_t = void (*)(const double *, const double *, const int32_t *,
                                 const int32_t *, int64_t, int64_t, int64_t,
                                 int64_t, int64_t, int64_t, const double *,
                                 double *);
-
-extern "C" {
-#define DECL_MC(L)                                                             \
-  void mlir_grid_move_center_l##L##_fwd(const double *, double *, int64_t,     \
-                                        double, double, double);               \
-  void mlir_grid_move_center_l##L##_adj(const double *, double *, int64_t,     \
-                                        double, double, double)
-DECL_MC(1); DECL_MC(2); DECL_MC(3); DECL_MC(4);
-#undef DECL_MC
-
-#define DECL_Z2XY(LP)                                                          \
-  void mlir_grid_cxyz_to_cxy_col_lp##LP(const double *, int64_t, int64_t,      \
-                                        int64_t, const double *, double *);    \
-  void mlir_grid_cxy_to_cxyz_int_lp##LP(const double *, int64_t, int64_t,      \
-                                        int64_t, const double *, double *)
-DECL_Z2XY(0); DECL_Z2XY(1); DECL_Z2XY(2); DECL_Z2XY(3);
-DECL_Z2XY(4); DECL_Z2XY(5); DECL_Z2XY(6);
-#undef DECL_Z2XY
-
-#define DECL_COL(LP)                                                           \
-  void mlir_grid_plane_col_lp##LP(const double *, const double *,              \
-                                  const double *, const int32_t *,             \
-                                  const int32_t *, const int32_t *,            \
-                                  const int32_t *, int64_t, int64_t, int64_t,  \
-                                  int64_t, int64_t, int64_t, double *)
-DECL_COL(0); DECL_COL(1); DECL_COL(2); DECL_COL(3); DECL_COL(4); DECL_COL(5);
-#undef DECL_COL
-
-#define DECL_INT(LP)                                                           \
-  void mlir_grid_plane_int_lp##LP(const double *, const double *,              \
-                                  const int32_t *, const int32_t *,            \
-                                  const int32_t *, const int32_t *, int64_t,   \
-                                  int64_t, int64_t, int64_t, int64_t, int64_t, \
-                                  const double *, double *)
-DECL_INT(0); DECL_INT(1); DECL_INT(2); DECL_INT(3);
-DECL_INT(4); DECL_INT(5); DECL_INT(6);
-#undef DECL_INT
-}
 
 constexpr std::array<mc_fn_t, kMcMaxL + 1> kMcFwd = {
     nullptr, mlir_grid_move_center_l1_fwd, mlir_grid_move_center_l2_fwd,
@@ -117,7 +81,7 @@ extern "C" {
 int cp2k_mlir_grid_mode(void) {
   int v = g_grid_mode.load(std::memory_order_relaxed);
   if (v < 0) {
-    const int parsed = cp2k::mlir::parse_env_int("CP2K_MLIR_GRID", 7);
+    const int parsed = cp2k::hpc::parse_env_int("CP2K_MLIR_GRID", 7);
     if (parsed == 1)
       v = 7;
     else if (parsed >= 10)

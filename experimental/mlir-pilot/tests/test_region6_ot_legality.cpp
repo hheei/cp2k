@@ -1,7 +1,7 @@
 /*----------------------------------------------------------------------------*/
 /*  CP2K MLIR Pilot — Region 6 (SCF / OT / Preconditioner) MPI+ASan+UBSan Test*/
 /*----------------------------------------------------------------------------*/
-#include "cp2k_mlir_ot.h"
+#include "cp2k_ot_c_api.h"
 
 #include <algorithm>
 #include <cmath>

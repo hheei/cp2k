@@ -8,7 +8,7 @@
 /*    - G-space ig_mul_ortho (dir0 in {0,1,2}, accum={0,1}, Nyquist zeroing,  */
 /*      NaN-poison overwrite verification)                                    */
 /*----------------------------------------------------------------------------*/
-#include "cp2k_mlir_xc.h"
+#include "cp2k_xc_c_api.h"
 
 #ifdef HAVE_LIBXC
 #include <xc.h>

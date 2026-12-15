@@ -29,7 +29,7 @@ if [[ -z "$DEPS_DIR" ]]; then
   done
 fi
 
-INC_FLAGS=(-I"$PILOT_DIR/csrc" -I"$IR_DIR")
+INC_FLAGS=(-I"$PILOT_DIR/csrc" -I"$IR_DIR" -I"$SRC_DIR/aobasis" -I"$SRC_DIR/ot" -I"$SRC_DIR/pw" -I"$SRC_DIR/xc")
 LIB_FLAGS=()
 RPATH_FLAGS=()
 if [[ -n "$DEPS_DIR" && -d "$DEPS_DIR/include" ]]; then
@@ -58,7 +58,7 @@ bash "$PILOT_DIR/scripts/build_mlir_kernels.sh" "$IR_DIR"
 
 echo "=== [2/3] Compiling consolidated src/ subsystems + Regions 2-8 ASan/UBSan legality tests ==="
 # Remaining pilot bridges (vdW & Grid)
-"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__FFTW3 -c \
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -c \
   "$PILOT_DIR/csrc/cp2k_mlir_vdw_bridge.cpp" -o "$BIN_DIR/vdw_bridge.o"
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -c \
   "$PILOT_DIR/csrc/cp2k_mlir_grid_bridge.cpp" -o "$BIN_DIR/grid_bridge.o"
@@ -106,7 +106,7 @@ done
   "$IR_DIR/pw_kernels_mlir.o" "$IR_DIR/linalg_kernels_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_region5"
 
-# Region 6 MLIR kernel & ELF alias unit test
+# Region 6 MLIR linalg & OT kernel unit test
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" -I"$IR_DIR" \
   "$PILOT_DIR/tests/test_linalg_ot_kernels.cpp" \
   "$IR_DIR/linalg_kernels_mlir.o" "$IR_DIR/ot_kernels_mlir.o" \

@@ -1,12 +1,12 @@
-"""Internal C ABI header generation and zero-overhead LLVM IR alias helpers.
+"""Internal C ABI header generation from verified MLIR IR and `registry.py`.
 
-Derives C prototypes and LLVM alias declarations directly from verified MLIR IR
-(`func.func` / `llvm.func`) and `registry.py`, avoiding duplicated manual ABI tables
-or external schema files while preserving CP2K's `use-bare-ptr-memref-call-conv=1` ABI.
+Derives C prototypes directly from verified `func.func` operations without
+duplicated manual ABI tables or external schema files while preserving CP2K's
+`use-bare-ptr-memref-call-conv=1` ABI.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import List
 
 import mlir.ir as ir
 
@@ -25,27 +25,6 @@ def _scalar_c_type(ty: ir.Type) -> str:
         if width in (8, 16, 32, 64):
             return f"int{width}_t"
     raise TypeError(f"Unsupported scalar C ABI type: {ty}")
-
-
-_LLVM_TOK_TO_IR: Dict[str, str] = {
-    "void": "void",
-    "!llvm.void": "void",
-    "ptr": "ptr",
-    "!llvm.ptr": "ptr",
-    "f64": "double",
-    "f32": "float",
-    "i1": "i1",
-    "i8": "i8",
-    "i16": "i16",
-    "i32": "i32",
-    "i64": "i64",
-}
-
-
-def _llvm_tok_to_ir_str(tok: str) -> str:
-    if tok in _LLVM_TOK_TO_IR:
-        return _LLVM_TOK_TO_IR[tok]
-    raise TypeError(f"Unsupported LLVM dialect type token for alias emission: {tok!r}")
 
 
 def _is_tensor_arg_mutable(fn_op: ir.Operation, arg_idx: int, arg_val: ir.Value) -> bool:
@@ -87,12 +66,9 @@ def _is_tensor_arg_mutable(fn_op: ir.Operation, arg_idx: int, arg_val: ir.Value)
     return False
 
 
-def infer_c_abi_decls(
-    mod: ir.Module, abi_aliases: Sequence[Tuple[str, str]] = ()
-) -> List[str]:
+def infer_c_abi_decls(mod: ir.Module) -> List[str]:
     """Infer exact C ABI prototypes under `use-bare-ptr-memref-call-conv=1` from `func.func` ops."""
     decls: List[str] = []
-    by_name: Dict[str, Tuple[str, str]] = {}
 
     for op in mod.body.operations:
         if op.operation.name != "func.func":
@@ -116,59 +92,9 @@ def infer_c_abi_decls(
                 params.append(_scalar_c_type(arg_ty))
 
         param_str = ", ".join(params) if params else "void"
-        by_name[fn_name] = (ret_c, param_str)
         decls.append(f"{ret_c} {fn_name}({param_str});")
 
-    for alias_name, canonical_name in abi_aliases:
-        if canonical_name not in by_name:
-            raise KeyError(
-                f"ABI alias '{alias_name}' references missing canonical function '{canonical_name}'."
-            )
-        ret_c, param_str = by_name[canonical_name]
-        decls.append(
-            f"{ret_c} {alias_name}({param_str}); /* compatibility alias -> {canonical_name} */"
-        )
-
     return decls
-
-
-def format_llvm_ir_aliases(
-    llvm_mod: ir.Module, abi_aliases: Sequence[Tuple[str, str]]
-) -> str:
-    """Emit typed LLVM IR global function alias lines for `abi_aliases` from lowered `llvm.func` ops."""
-    if not abi_aliases:
-        return ""
-
-    fn_sigs: Dict[str, str] = {}
-    for op in llvm_mod.body.operations:
-        if op.operation.name != "llvm.func" or len(op.regions[0].blocks) == 0:
-            continue
-        sym = ir.StringAttr(op.attributes["sym_name"]).value
-        ft = ir.TypeAttr(op.attributes["function_type"]).value
-        # Parse `!llvm.func<ret (a0, a1, ...)>` structurally via MLIR type string:
-        s = str(ft)
-        assert s.startswith("!llvm.func<") and s.endswith(">"), f"Unexpected llvm.func type: {s}"
-        inner = s[len("!llvm.func<") : -1]
-        lparen = inner.index("(")
-        rparen = inner.rindex(")")
-        ret_s = inner[:lparen].strip()
-        args_s = inner[lparen + 1 : rparen].strip()
-        ret_ll = _llvm_tok_to_ir_str(ret_s)
-        arg_ll = (
-            ", ".join(_llvm_tok_to_ir_str(tok.strip()) for tok in args_s.split(","))
-            if args_s
-            else ""
-        )
-        fn_sigs[sym] = f"{ret_ll} ({arg_ll})"
-
-    lines: List[str] = ["", "; Zero-overhead external C ABI compatibility aliases"]
-    for alias_name, canonical_name in abi_aliases:
-        if canonical_name not in fn_sigs:
-            raise KeyError(
-                f"LLVM alias '{alias_name}' references missing lowered function '@{canonical_name}'."
-            )
-        lines.append(f"@{alias_name} = alias {fn_sigs[canonical_name]}, ptr @{canonical_name}")
-    return "\n".join(lines) + "\n"
 
 
 def generate_abi_header(target_name: str = "x86_avx512") -> str:
@@ -201,7 +127,7 @@ def generate_abi_header(target_name: str = "x86_avx512") -> str:
             mod = create_module_in_context(lambda s=spec: s.build(tgt))
             lines.append("")
             lines.append(f"/* --- {spec.name} ({spec.obj_name}) --- */")
-            lines.extend(infer_c_abi_decls(mod, spec.abi_aliases))
+            lines.extend(infer_c_abi_decls(mod))
 
     lines.extend([
         "",

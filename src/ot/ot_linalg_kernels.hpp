@@ -18,12 +18,10 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__has_include)
-#if __has_include("cp2k_mlir_kernels_abi.h")
 #include "cp2k_mlir_kernels_abi.h"
-#define CP2K_OT_HAVE_ABI_H 1
-#endif
-#endif
+
+static_assert(CP2K_MLIR_TILE == 64);
+static_assert(CP2K_MLIR_OT_DIIS_MAX_M == 7);
 
 extern "C" {
 /* Fortran-ABI BLAS / LAPACK */
@@ -47,54 +45,6 @@ void dgeev_(const char *jobvl, const char *jobvr, const int *n, double *a,
             const int *lda, double *wr, double *wi, double *vl, const int *ldvl,
             double *vr, const int *ldvr, double *work, const int *lwork,
             int *info);
-
-#ifndef CP2K_OT_HAVE_ABI_H
-/* External AOT MLIR Region 6 Kernels (linalg_kernels_mlir.o + ot_kernels_mlir.o) */
-void ot_diis_comb_dot_m1_tile64(const double *, const double *, double,
-                                const double *, double *, double *);
-void ot_diis_comb_dot_m2_tile64(const double *, const double *, const double *,
-                                const double *, double, double, const double *,
-                                double *, double *);
-void ot_diis_comb_dot_m3_tile64(const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                double, double, double, const double *,
-                                double *, double *);
-void ot_diis_comb_dot_m4_tile64(const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                const double *, const double *, double, double,
-                                double, double, const double *, double *,
-                                double *);
-void ot_diis_comb_dot_m5_tile64(const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                const double *, double, double, double, double,
-                                double, const double *, double *, double *);
-void ot_diis_comb_dot_m6_tile64(const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                double, double, double, double, double, double,
-                                const double *, double *, double *);
-void ot_diis_comb_dot_m7_tile64(const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                const double *, const double *, const double *,
-                                const double *, const double *, double, double,
-                                double, double, double, double, double,
-                                const double *, double *, double *);
-void linalg_scale_dot_tile64(const double *gx, const double *y_in, double alpha,
-                             double *y_out, double *dot_acc);
-void linalg_cg_update_dot_tile64(const double *gx, const double *dx_in,
-                                 double beta, double *dx_out, double *dot_acc);
-void linalg_axpby_tile64(const double *x, double alpha, double beta, double *y);
-void linalg_hadamard_sum2_tile64(const double *ox, const double *sinp_b,
-                                 const double *oc, const double *cosp_b,
-                                 double *out);
-void ot_p2m_b_row_tile64(double si, double sinc_i, double sh_i, double ch_i,
-                         const double *sj, const double *sinc_j,
-                         const double *sh_j, const double *ch_j,
-                         double *cosp_b_out, double *sinp_b_out);
-#endif
 }
 
 namespace cp2k::ot {

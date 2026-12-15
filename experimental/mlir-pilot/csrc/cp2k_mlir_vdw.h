@@ -10,35 +10,6 @@
 extern "C" {
 #endif
 
-/* AOT-compiled MLIR bare-pointer kernels (gen_vdw_payloads.py -> Schedule Library) */
-double vdw_kernel_b2_full(const double *K0, const double *K1, const double *D0,
-                          const double *D1, const double *T, double *Y,
-                          double A, double B, double C, double D, double inv_N);
-double vdw_kernel_b2_eo(const double *K0, const double *K1, const double *D0,
-                        const double *D1, const double *T, double A, double B,
-                        double C, double D);
-double vdw_kernel_b1_full(const double *K0, const double *K1, const double *D0,
-                          const double *D1, const double *T, double *Y,
-                          double A, double B, double C, double D, double inv_N);
-double vdw_kernel_b1_eo(const double *K0, const double *K1, const double *D0,
-                        const double *D1, const double *T, double A, double B,
-                        double C, double D);
-
-double vdw_batch_b2_full(const double *K_tab, const double *D_tab,
-                         const int64_t *k_idx, const double *Av,
-                         const double *Bv, const double *Cv, const double *Dv,
-                         const double *T_batch, double *Y_batch, int64_t n,
-                         double inv_N);
-double vdw_batch_b2_eo(const double *K_tab, const double *D_tab,
-                       const int64_t *k_idx, const double *Av,
-                       const double *Bv, const double *Cv, const double *Dv,
-                       const double *T_batch, int64_t n);
-
-void vdw_q0_tile64(const double *rho, const double *gx, const double *gy,
-                   const double *gz, double q_cut, double q_min, double Z_ab,
-                   double epsr, double *q0_out, double *dr_out, double *dg_out,
-                   int8_t *edge_out);
-
 /* Runtime controls (defaults: enabled=1, persist_ws=1, persist_thetas=1, batch=2) */
 int32_t cp2k_mlir_vdw_is_enabled(void);
 int32_t cp2k_mlir_vdw_get_persist_ws(void);

@@ -3,7 +3,7 @@
 /*  Verifies MLIR `xc_pbe_lda_d1_tile64` & `xc_pbe_lsd_d1_tile64` against     */
 /*  verbatim CP2K Maple reference formulas (`src/xc/xc_pbe.F`) under ASan+UB. */
 /*----------------------------------------------------------------------------*/
-#include "cp2k_mlir_xc.h"
+#include "cp2k_xc_c_api.h"
 
 #include <algorithm>
 #include <cmath>

@@ -9,7 +9,7 @@
 /*    5. Fused Ray-Space Spin-Paired XC Gradient & Divergence (MLIR kernels)  */
 /*    6. MLIR G-space derive + RS<->PW 3D box/halo kernels + 0-leak finalize  */
 /*----------------------------------------------------------------------------*/
-#include "cp2k_mlir_pw.h"
+#include "cp2k_pw_c_api.h"
 
 #include <fftw3.h>
 #include <math.h>

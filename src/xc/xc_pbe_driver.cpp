@@ -18,42 +18,12 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__has_include)
-#if __has_include("cp2k_mlir_kernels_abi.h")
 #include "cp2k_mlir_kernels_abi.h"
-#define CP2K_XC_PBE_HAVE_ABI_H 1
-#endif
-#endif
-
-#ifndef CP2K_XC_PBE_HAVE_ABI_H
-extern "C" {
-void xc_pbe_lda_d1_tile64(const double *rho, const double *ndrho,
-                          double eps_rho, double kappa, double beta, double mu,
-                          double scale_ex, double scale_ec,
-                          double *e0, double *erho, double *endrho);
-void xc_pbe_lda_d0_tile64(const double *rho, const double *ndrho,
-                          double eps_rho, double kappa, double beta, double mu,
-                          double scale_ex, double scale_ec,
-                          double *e0);
-void xc_pbe_lsd_d1_tile64(const double *rhoa, const double *rhob,
-                          const double *ndrho, const double *ndrhoa,
-                          const double *ndrhob,
-                          double eps_rho, double kappa, double beta, double mu,
-                          double scale_ex, double scale_ec,
-                          double *e0, double *era, double *erb,
-                          double *endr, double *endra, double *endrb);
-void xc_pbe_lsd_d0_tile64(const double *rhoa, const double *rhob,
-                          const double *ndrho, const double *ndrhoa,
-                          const double *ndrhob,
-                          double eps_rho, double kappa, double beta, double mu,
-                          double scale_ex, double scale_ec,
-                          double *e0);
-}
-#endif
 
 namespace {
 
-constexpr int64_t kXcTile = 64;
+constexpr int64_t kXcTile = CP2K_MLIR_TILE;
+static_assert(kXcTile == 64);
 constexpr int64_t kXcOmpMinChunks = 32; /* 2048 points */
 
 } // namespace

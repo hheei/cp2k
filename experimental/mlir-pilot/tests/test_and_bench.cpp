@@ -2,6 +2,7 @@
 /*  CP2K MLIR Pilot — Standalone Correctness Verification & Microbenchmark    */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_mlir_vdw.h"
+#include "cp2k_mlir_kernels_abi.h"
 
 #include <algorithm>
 #include <chrono>
