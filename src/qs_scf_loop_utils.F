@@ -43,6 +43,11 @@ MODULE qs_scf_loop_utils
    USE qs_mom_methods,                  ONLY: do_mom_diag
    USE qs_ot_scf,                       ONLY: ot_scf_destroy,&
                                               ot_scf_mini
+#if defined(__MLIR_PILOT)
+   USE qs_ot_mlir,                      ONLY: ot_mlir_compute_dm,&
+                                              ot_mlir_session_is_active,&
+                                              ot_mlir_sync_to_dbcsr
+#endif
    USE qs_outer_scf,                    ONLY: outer_loop_gradient
    USE qs_rho_methods,                  ONLY: qs_rho_update_rho
    USE qs_rho_types,                    ONLY: qs_rho_get,&
@@ -453,6 +458,9 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_scf_loop_do_ot'
 
       INTEGER                                            :: handle, ispin
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: mlir_handled
+#endif
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: rho_ao
       TYPE(dbcsr_type), POINTER                          :: orthogonality_metric
 
@@ -479,9 +487,23 @@ CONTAINS
       END DO
 
       DO ispin = 1, SIZE(mos)
+#if defined(__MLIR_PILOT)
+         mlir_handled = .FALSE.
+         IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+            CALL ot_mlir_compute_dm(scf_env%qs_ot_env, ispin, mos(ispin), &
+                                    rho_ao(ispin)%matrix, mlir_handled)
+            IF (.NOT. mlir_handled) THEN
+               CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos)
+            END IF
+         END IF
+         IF (.NOT. mlir_handled) THEN
+#endif
          CALL calculate_density_matrix(mos(ispin), &
                                        rho_ao(ispin)%matrix, &
                                        use_dbcsr=.TRUE.)
+#if defined(__MLIR_PILOT)
+         END IF
+#endif
       END DO
 
       scf_env%iter_method = scf_env%qs_ot_env(1)%OT_METHOD_FULL

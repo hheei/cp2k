@@ -76,6 +76,7 @@ MODULE xc
                                xc_rho_set_update, xc_rho_set_recover_pw
    USE xc_util, ONLY: xc_pw_can_spin_pair, xc_pw_divergence, xc_pw_divergence_spin_paired, &
 #if defined(__MLIR_PILOT)
+                      xc_pw_divergence_rks_fused, &
                       xc_pw_divergence_spin_paired_fused, &
 #endif
                       xc_pw_laplace, xc_pw_smooth, xc_requires_tmp_g
@@ -572,7 +573,7 @@ CONTAINS
                                                             has_derivs, has_rho, dealloc_pw_to_deriv_rho, &
                                                             negated, my_gs_vxc, pair_div, fused_scale
 #if defined(__MLIR_PILOT)
-      LOGICAL                                            :: mlir_xc_on, skip_div_norm, &
+      LOGICAL                                            :: mlir_xc_on, rks_div_done, skip_div_norm, &
                                                             uks_fused_done, rks_fused_done
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          POINTER                                         :: norm_drhoa_ptr, norm_drhob_ptr
@@ -625,6 +626,7 @@ CONTAINS
       skip_div_norm = mlir_xc_on .AND. (.NOT. use_virial) .AND. (.NOT. ASSOCIATED(weights))
       uks_fused_done = .FALSE.
       rks_fused_done = .FALSE.
+      rks_div_done = .FALSE.
       CALL xc_rho_set_and_dset_create(rho_set=rho_set, deriv_set=deriv_set, &
                                       deriv_order=1, rho_r=rho_r, rho_g=rho_g, tau=tau, &
                                       xc_section=xc_section, &
@@ -768,18 +770,38 @@ CONTAINS
          deriv_t => xc_dset_get_derivative(deriv_set, [deriv_norm_drho])
          CALL xc_rho_set_get(rho_set, norm_drho=norm_drho, drho=drho_set, can_return_null=.TRUE.)
          IF (ASSOCIATED(deriv_t) .AND. ASSOCIATED(norm_drho) .AND. ASSOCIATED(drho_set(1)%array)) THEN
-            CALL xc_rho_set_recover_pw(rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_rho, drho=pw_to_deriv_rho)
-            IF (npoints > 0) THEN
-               CALL cp2k_mlir_xc_post_div_scale_rks( &
-                  INT(npoints, KIND=C_INT64_T), drho_cutoff, &
-                  deriv_t%deriv_data, norm_drho, &
-                  pw_to_deriv_rho(1)%array, pw_to_deriv_rho(2)%array, pw_to_deriv_rho(3)%array)
+            IF (my_gs_vxc .AND. (.NOT. has_laplace) .AND. &
+                (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                ASSOCIATED(vxc_g%pw_grid) .AND. ASSOCIATED(vxc_rho(1)%pw_grid, pw_grid)) THEN
+               rks_div_done = xc_pw_divergence_rks_fused( &
+                  drho_cutoff, deriv_t%deriv_data, norm_drho, drho_set, vxc_rho(1))
             END IF
-            CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
-            IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
-               CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+            IF (rks_div_done) THEN
+               CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
+               IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
+                  CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+               END IF
+               IF (rho_set%owns%drho) THEN
+                  DO idir = 1, 3
+                     IF (ASSOCIATED(rho_set%drho(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drho(idir)%array)
+                  END DO
+               END IF
+               rks_fused_done = .TRUE.
+            ELSE
+               CALL xc_rho_set_recover_pw(rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_rho, drho=pw_to_deriv_rho)
+               IF (npoints > 0) THEN
+                  CALL cp2k_mlir_xc_post_div_scale_rks( &
+                     INT(npoints, KIND=C_INT64_T), drho_cutoff, &
+                     deriv_t%deriv_data, norm_drho, &
+                     pw_to_deriv_rho(1)%array, pw_to_deriv_rho(2)%array, pw_to_deriv_rho(3)%array)
+               END IF
+               CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
+               IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
+                  CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+               END IF
+               rks_fused_done = .TRUE.
             END IF
-            rks_fused_done = .TRUE.
          END IF
       END IF
       IF (skip_div_norm .AND. (.NOT. uks_fused_done) .AND. (.NOT. rks_fused_done)) THEN

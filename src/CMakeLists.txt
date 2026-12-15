@@ -688,6 +688,7 @@ list(
   qs_ot_eigensolver.F
   qs_ot.F
   qs_ot_minimizer.F
+  qs_ot_mlir.F
   qs_ot_scf.F
   qs_ot_types.F
   qs_outer_scf.F
@@ -1599,6 +1600,29 @@ list(APPEND CP2K_SRCS_F openpmd_api.F input/cp_output_handling_openpmd.F
      cp_realspace_grid_openpmd.F pw/realspace_grid_openpmd.F)
 list(APPEND CP2K_SRCS_CPP openpmd_c_api.cpp)
 
+set(CP2K_MLIR_SRCS_CPP
+    aobasis/core_ppl_integrals.cpp
+    aobasis/core_ppnl_contraction.cpp
+    ot/ot_distributed_ops.cpp
+    ot/ot_preconditioner.cpp
+    ot/ot_minimizer.cpp
+    ot/ot_c_api.cpp
+    pw/pw_fft_plan.cpp
+    pw/pw_fft_exec.cpp
+    pw/pw_ops.cpp
+    pw/pw_c_api.cpp
+    xc/xc_gga_ops.cpp
+    xc/xc_pbe_driver.cpp)
+if(CP2K_USE_MLIR_PILOT)
+  list(APPEND CP2K_SRCS_CPP ${CP2K_MLIR_SRCS_CPP})
+  set_source_files_properties(
+    ${CP2K_MLIR_SRCS_CPP}
+    PROPERTIES
+      COMPILE_OPTIONS
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,IntelLLVM>>:-Wall;-Wextra>"
+  )
+endif()
+
 # ##############################################################################
 # check that the files registered in CMakeLists.txt are all present and return
 # an error otherwise. cmake only runs this test nothing else below
@@ -1616,7 +1640,7 @@ if(CP2K_ENABLE_CONSISTENCY_CHECKS)
     "${CP2K_GRID_SRCS_GPU};${CP2K_GRID_SRCS_HIP};${CP2K_DBM_SRCS_GPU};${CP2K_PW_SRCS_GPU}"
     "*.cu"
     "")
-  cp2k_compare_src_with_list("${CP2K_SRCS_CPP}" "*.cpp" "")
+  cp2k_compare_src_with_list("${CP2K_SRCS_CPP};${CP2K_MLIR_SRCS_CPP}" "*.cpp" "")
   return()
 endif()
 
@@ -1869,6 +1893,7 @@ if(CP2K_USE_TRIC)
   target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::tric>)
 endif()
 if(CP2K_USE_MLIR_PILOT)
+  add_dependencies(cp2k mlir_pilot_codegen)
   target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir_pilot>)
 endif()
 target_compile_definitions(
@@ -1912,6 +1937,7 @@ target_compile_definitions(
     $<$<BOOL:${CP2K_USE_TREXIO}>:__TREXIO>
     $<$<BOOL:${CP2K_USE_GREENX}>:__GREENX>
     $<$<OR:$<BOOL:${CP2K_USE_FFTW3_}>,$<BOOL:${CP2K_USE_FFTW3_MKL_}>>:__FFTW3>
+    $<$<AND:$<BOOL:${CP2K_USE_FFTW3_}>,$<OR:$<BOOL:${CP2K_ENABLE_FFTW3_OPENMP_SUPPORT}>,$<BOOL:${CP2K_ENABLE_FFTW3_THREADS_SUPPORT}>>>:CP2K_PW_HAVE_FFTW_THREADS>
     $<$<BOOL:${CP2K_USE_LIBINT2}>:__LIBINT>
     $<$<BOOL:${CP2K_USE_LIBGINT}>:__LIBGINT>
     $<$<BOOL:${CP2K_USE_LIBFCI}>:__LIBFCI>

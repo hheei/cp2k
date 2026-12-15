@@ -29,7 +29,9 @@ MODULE xc_util
                          pw_derive_axpy, &
                          pw_laplace, &
 #if defined(__MLIR_PILOT)
+                         pw_mlir_xc_div_rks, &
                          pw_mlir_xc_div_spin_paired, &
+                         pw_mlir_xc_grad_rks, &
                          pw_mlir_xc_grad_spin_paired, &
 #endif
                          pw_transfer, &
@@ -58,7 +60,8 @@ MODULE xc_util
              xc_pw_gradient, xc_pw_can_spin_pair, xc_pw_gradient_spin_paired, &
              xc_pw_divergence_spin_paired
 #if defined(__MLIR_PILOT)
-   PUBLIC :: xc_pw_divergence_spin_paired_fused
+   PUBLIC :: xc_pw_divergence_spin_paired_fused, &
+             xc_pw_gradient_rks_ray, xc_pw_divergence_rks_fused
 #endif
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'xc_util'
 
@@ -858,6 +861,80 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE xc_pw_divergence_spin_paired_fused
+
+! **************************************************************************************************
+!> \brief Region 7 fused ray-space RKS XC gradient (Half-Z R2C/C2R, zero tmp_g, fused norm_drho).
+! **************************************************************************************************
+   FUNCTION xc_pw_gradient_rks_ray(rho_r, rho_g, drho, norm_drho, drho_tot) RESULT(done)
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_r
+      TYPE(pw_c1d_gs_type), INTENT(IN)                   :: rho_g
+      TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(INOUT)  :: drho
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(OUT), OPTIONAL                           :: norm_drho
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
+         INTENT(OUT), OPTIONAL                           :: drho_tot
+      LOGICAL                                            :: done
+
+      INTEGER, DIMENSION(3)                              :: nyq
+      LOGICAL                                            :: has_rho_g
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      done = .FALSE.
+      pw_grid => rho_r%pw_grid
+      IF (.NOT. pw_grid%orthorhombic .OR. pw_grid%spherical) RETURN
+      CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
+      IF (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
+          ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) /= 0.0_dp) RETURN
+
+      has_rho_g = ASSOCIATED(rho_g%pw_grid, pw_grid)
+      IF (PRESENT(norm_drho)) THEN
+         IF (PRESENT(drho_tot)) THEN
+            done = pw_mlir_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, &
+                                       [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
+                                       nyq, drho, norm_drho=norm_drho, has_tot=.TRUE., &
+                                       tx=drho_tot(:, 1), ty=drho_tot(:, 2), tz=drho_tot(:, 3))
+         ELSE
+            done = pw_mlir_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, &
+                                       [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
+                                       nyq, drho, norm_drho=norm_drho, has_tot=.FALSE.)
+         END IF
+      ELSE
+         done = pw_mlir_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, &
+                                    [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
+                                    nyq, drho)
+      END IF
+   END FUNCTION xc_pw_gradient_rks_ray
+
+! **************************************************************************************************
+!> \brief Region 7 fused ray-space RKS XC post-normalization + divergence adding directly to vxc_r.
+! **************************************************************************************************
+   FUNCTION xc_pw_divergence_rks_fused(drho_cutoff, dt, nt, drho, vxc_r) RESULT(done)
+      REAL(KIND=dp), INTENT(IN)                          :: drho_cutoff
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(INOUT)                                   :: dt
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(IN)                                      :: nt
+      TYPE(cp_3d_r_cp_type), DIMENSION(3), INTENT(IN)    :: drho
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: vxc_r
+      LOGICAL                                            :: done
+
+      INTEGER, DIMENSION(3)                              :: nyq
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      done = .FALSE.
+      pw_grid => vxc_r%pw_grid
+      IF (.NOT. pw_grid%orthorhombic .OR. pw_grid%spherical) RETURN
+      CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
+      IF (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
+          ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) /= 0.0_dp) RETURN
+
+      done = pw_mlir_xc_div_rks(pw_grid, 1, &
+                                [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
+                                nyq, drho(1)%array, drho(2)%array, drho(3)%array, &
+                                vxc_r, drho_cutoff=drho_cutoff, dt=dt, nt=nt)
+   END FUNCTION xc_pw_divergence_rks_fused
 #endif
 
 ! **************************************************************************************************
@@ -1005,7 +1082,10 @@ CONTAINS
 
       INTEGER                                            :: handle, idir
 #if defined(__MLIR_PILOT)
+      INTEGER, DIMENSION(3)                              :: nyq
       LOGICAL                                            :: fast_pw_div
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
 #endif
 
       CALL timeset(routineN, handle)
@@ -1016,6 +1096,24 @@ CONTAINS
       END IF
 
 #if defined(__MLIR_PILOT)
+      IF (xc_deriv_method_id == xc_deriv_pw .AND. ASSOCIATED(vxc_g%pw_grid) .AND. &
+          ASSOCIATED(vxc_r%pw_grid, vxc_g%pw_grid)) THEN
+         pw_grid => vxc_r%pw_grid
+         IF (pw_grid%orthorhombic .AND. (.NOT. pw_grid%spherical) .AND. &
+             ASSOCIATED(pw_to_deriv(1)%pw_grid, pw_grid)) THEN
+            CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
+            IF (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
+                ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp) THEN
+               IF (pw_mlir_xc_div_rks(pw_grid, 0, &
+                                      [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
+                                      nyq, pw_to_deriv(1)%array, pw_to_deriv(2)%array, &
+                                      pw_to_deriv(3)%array, vxc_r)) THEN
+                  CALL timestop(handle)
+                  RETURN
+               END IF
+            END IF
+         END IF
+      END IF
       fast_pw_div = (cp2k_mlir_xc_is_enabled() /= 0_C_INT) .AND. &
                     (xc_deriv_method_id == xc_deriv_pw) .AND. &
                     ASSOCIATED(vxc_g%pw_grid) .AND. ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid)

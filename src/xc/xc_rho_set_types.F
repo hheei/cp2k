@@ -37,6 +37,9 @@ MODULE xc_rho_set_types
                                   xc_rho_cflags_type
    USE xc_util, ONLY: xc_pw_can_spin_pair, &
                       xc_pw_gradient, &
+#if defined(__MLIR_PILOT)
+                      xc_pw_gradient_rks_ray, &
+#endif
                       xc_pw_gradient_spin_paired, &
                       xc_pw_laplace, &
                       xc_pw_smooth
@@ -660,7 +663,8 @@ CONTAINS
             INTEGER                                            :: i, idir, ispin, j, k, nspins
 #if defined(__MLIR_PILOT)
             INTEGER(KIND=int_8)                                :: npts
-            LOGICAL                                            :: mlir_grad_done, want_drho_tot
+            LOGICAL                                            :: mlir_grad_done, rks_norm_done, &
+                                                                  rks_ray_grad_done, want_drho_tot
 #endif
             LOGICAL                                            :: borrow, gradient_f, my_rho_g_local, &
                                                                   needs_laplace, needs_rho_g, do_sf, &
@@ -731,6 +735,10 @@ CONTAINS
                CALL pw_pool%create_pw(tmp_g)
             END IF
             pair_grad = .FALSE.
+#if defined(__MLIR_PILOT)
+            rks_ray_grad_done = .FALSE.
+            rks_norm_done = .FALSE.
+#endif
             IF (nspins == 2) THEN
                pair_grad = (.NOT. do_sf) .AND. borrow .AND. &
                            gradient_f .AND. (.NOT. needs_laplace) .AND. &
@@ -779,6 +787,37 @@ CONTAINS
                      DO idir = 1, 3
                         CALL pw_pool%create_pw(drho_r(idir, ispin))
                      END DO
+#if defined(__MLIR_PILOT)
+                     rks_ray_grad_done = .FALSE.
+                     IF (nspins == 1 .AND. (.NOT. do_sf) .AND. (.NOT. needs_laplace) .AND. &
+                         (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                         (xc_rho_smooth_id == xc_rho_no_smooth)) THEN
+                        IF (needs%norm_drho) THEN
+                           CALL pw_pool%create_cr3d(rho_set%norm_drho)
+                           npts = SIZE(rho_set%norm_drho, KIND=int_8)
+                           want_drho_tot = PRESENT(drho_tot) .AND. needs%drho
+                           IF (want_drho_tot) THEN
+                              ALLOCATE (drho_tot(npts, 3))
+                              rks_ray_grad_done = xc_pw_gradient_rks_ray( &
+                                 my_rho_r(1), my_rho_g, drho_r(:, 1), &
+                                 norm_drho=rho_set%norm_drho, drho_tot=drho_tot)
+                           ELSE
+                              rks_ray_grad_done = xc_pw_gradient_rks_ray( &
+                                 my_rho_r(1), my_rho_g, drho_r(:, 1), &
+                                 norm_drho=rho_set%norm_drho)
+                           END IF
+                           IF (rks_ray_grad_done) THEN
+                              rks_norm_done = .TRUE.
+                           ELSE
+                              CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+                              IF (want_drho_tot .AND. ALLOCATED(drho_tot)) DEALLOCATE (drho_tot)
+                           END IF
+                        ELSE
+                           rks_ray_grad_done = xc_pw_gradient_rks_ray(my_rho_r(1), my_rho_g, drho_r(:, 1))
+                        END IF
+                     END IF
+                     IF (.NOT. rks_ray_grad_done) THEN
+#endif
                      IF (needs_rho_g) THEN
                         IF (.NOT. ASSOCIATED(my_rho_g%pw_grid)) THEN
                            my_rho_g_local = .TRUE.
@@ -808,6 +847,9 @@ CONTAINS
                      IF (xc_deriv_method_id /= xc_deriv_pw) THEN
                         CALL pw_spline_scale_deriv(drho_r(:, ispin))
                      END IF
+#if defined(__MLIR_PILOT)
+                     END IF
+#endif
 
                   END IF
 
@@ -841,8 +883,9 @@ CONTAINS
                      rho_set%has%rho = .TRUE.
                   END IF
                   IF (needs%norm_drho) THEN
-                     CALL pw_pool%create_cr3d(rho_set%norm_drho)
 #if defined(__MLIR_PILOT)
+                     IF (.NOT. rks_norm_done) THEN
+                     CALL pw_pool%create_cr3d(rho_set%norm_drho)
                      IF (cp2k_mlir_xc_is_enabled() /= 0_C_INT) THEN
                         npts = SIZE(rho_set%norm_drho, KIND=int_8)
                         want_drho_tot = PRESENT(drho_tot) .AND. needs%drho .AND. &
@@ -875,7 +918,9 @@ CONTAINS
                            END DO
                         END DO
                      END IF
+                     END IF
 #else
+                     CALL pw_pool%create_cr3d(rho_set%norm_drho)
 !$OMP              PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)
                      DO k = rho_set%local_bounds(1, 3), rho_set%local_bounds(2, 3)
                         DO j = rho_set%local_bounds(1, 2), rho_set%local_bounds(2, 2)

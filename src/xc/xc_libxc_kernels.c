@@ -38,7 +38,7 @@
 #endif
 
 #if defined(__MLIR_PILOT)
-#include "cp2k_mlir_xc.h"
+#include "cp2k_xc_c_api.h"
 #endif
 
 #if defined(CP2K_LIBXC_FAST_V700)

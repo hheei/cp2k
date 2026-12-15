@@ -143,6 +143,12 @@ MODULE qs_scf
    USE qs_ot,                           ONLY: qs_ot_new_preconditioner
    USE qs_ot_scf,                       ONLY: ot_scf_init,&
                                               ot_scf_read_input
+#if defined(__MLIR_PILOT)
+   USE qs_ot_mlir,                      ONLY: ot_mlir_session_is_active,&
+                                              ot_mlir_session_set_active,&
+                                              ot_mlir_session_sync_preconds,&
+                                              ot_mlir_sync_to_dbcsr
+#endif
    USE qs_outer_scf,                    ONLY: outer_loop_gradient,&
                                               outer_loop_optimize,&
                                               outer_loop_purge_history,&
@@ -367,6 +373,10 @@ CONTAINS
       LOGICAL :: density_full_step, diis_step, do_kpoints, energy_only, exit_inner_loop, &
          exit_outer_loop, inner_loop_converged, internal_tblite_density_full_step, &
          internal_tblite_mixer, just_energy, outer_loop_converged, tblite_native_mixer
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: mlir_ot_ok
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: mo_derivs_mlir
+#endif
       REAL(KIND=dp)                                      :: t1, t2
       REAL(KIND=dp), DIMENSION(3)                        :: res_val_3
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -512,6 +522,21 @@ CONTAINS
             END IF
          END IF
 
+#if defined(__MLIR_PILOT)
+         IF (scf_env%method == ot_method_nr .AND. ASSOCIATED(scf_env%qs_ot_env) .AND. &
+             (.NOT. do_kpoints) .AND. (.NOT. dft_control%restricted) .AND. &
+             (.NOT. dft_control%roks) .AND. (.NOT. dft_control%low_spin_roks) .AND. &
+             (.NOT. dft_control%do_admm_mo) .AND. (.NOT. dft_control%apply_period_efield) .AND. &
+             (.NOT. dft_control%qs_control%s2_restraint) .AND. &
+             (dft_control%sic_method_id == 0) .AND. (.NOT. dft_control%qs_control%cdft) .AND. &
+             (.NOT. dft_control%qs_control%do_ls_scf) .AND. &
+             (.NOT. dft_control%qs_control%xtb_control%do_tblite) .AND. &
+             (scf_env%mixing_method <= 0)) THEN
+            CALL ot_mlir_session_sync_preconds(scf_env%qs_ot_env, mos, mlir_ot_ok)
+            CALL ot_mlir_session_set_active(scf_env%qs_ot_env(1), mlir_ot_ok)
+         END IF
+#endif
+
          scf_loop: DO
 
             CALL timeset(routineN//"_inner_loop", handle2)
@@ -529,6 +554,18 @@ CONTAINS
                                      calculate_forces=.FALSE.)
 
             ! print 'heavy weight' or relatively expensive quantities
+#if defined(__MLIR_PILOT)
+            IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
+               IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+                  IF (BTEST(cp_print_key_should_output(logger%iter_info, &
+                                                       scf_section, "PRINT%MO_ORTHONORMALITY"), cp_p_file) .OR. &
+                      BTEST(cp_print_key_should_output(logger%iter_info, &
+                                                       scf_section, "PRINT%MO_MAGNITUDE"), cp_p_file)) THEN
+                     CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos)
+                  END IF
+               END IF
+            END IF
+#endif
             CALL qs_scf_loop_print(qs_env, scf_env, para_env)
 
             IF (do_kpoints) THEN
@@ -551,6 +588,16 @@ CONTAINS
             END IF
 
             ! Print requested MO information (can be computationally expensive with OT)
+#if defined(__MLIR_PILOT)
+            IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
+               IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+                  IF (BTEST(cp_print_key_should_output(logger%iter_info, &
+                                                       dft_section, "PRINT%MO"), cp_p_file)) THEN
+                     CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos)
+                  END IF
+               END IF
+            END IF
+#endif
             CALL qs_scf_write_mos(qs_env, scf_env, final_mos=.FALSE.)
 
             IF (dft_control%qs_control%xtb_control%do_tblite) THEN
@@ -611,6 +658,16 @@ CONTAINS
             ! In case we decide to exit we perform few more check to see if this one
             ! is really the last SCF step
             IF (exit_inner_loop) THEN
+#if defined(__MLIR_PILOT)
+               IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
+                  IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+                     NULLIFY (mo_derivs_mlir)
+                     CALL get_qs_env(qs_env, mo_derivs=mo_derivs_mlir)
+                     CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos, mo_derivs_mlir)
+                     CALL ot_mlir_session_set_active(scf_env%qs_ot_env(1), .FALSE.)
+                  END IF
+               END IF
+#endif
 
                CALL qs_scf_inner_finalize(scf_env, qs_env, density_full_step, output_unit)
 
@@ -652,6 +709,18 @@ CONTAINS
                   END IF
                ELSE IF (scf_env%method == ot_method_nr) THEN
                   ! With OT: provide the Kohn-Sham matrix for the calculation of the MO eigenvalues
+#if defined(__MLIR_PILOT)
+                  IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
+                     IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+                        IF (BTEST(cp_print_key_should_output(logger%iter_info, &
+                                                             dft_section, "SCF%PRINT%RESTART_HISTORY"), cp_p_file) .OR. &
+                            BTEST(cp_print_key_should_output(logger%iter_info, &
+                                                             dft_section, "SCF%PRINT%RESTART"), cp_p_file)) THEN
+                           CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos)
+                        END IF
+                     END IF
+                  END IF
+#endif
                   CALL get_ks_env(ks_env=ks_env, matrix_ks=matrix_ks)
                   CALL write_mo_set_to_restart(mos, particle_set, dft_section=dft_section, qs_kind_set=qs_kind_set, &
                                                matrix_ks=matrix_ks)

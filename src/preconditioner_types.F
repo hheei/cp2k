@@ -22,6 +22,11 @@ MODULE preconditioner_types
                                               cp_fm_type
    USE input_constants,                 ONLY: cholesky_reduce,&
                                               ot_precond_solver_default
+#if defined(__MLIR_PILOT)
+   USE ISO_C_BINDING,                   ONLY: C_ASSOCIATED,&
+                                              C_NULL_PTR,&
+                                              C_PTR
+#endif
    USE kinds,                           ONLY: dp
    USE message_passing,                 ONLY: mp_para_env_release,&
                                               mp_para_env_type
@@ -53,12 +58,24 @@ MODULE preconditioner_types
       REAL(KIND=dp), DIMENSION(:), POINTER :: occ_evals => NULL(), full_evals => NULL()
       REAL(KIND=dp) :: energy_gap = -1.0_dp
       REAL(KIND=dp) :: condition_num = -1.0_dp
+#if defined(__MLIR_PILOT)
+      TYPE(C_PTR) :: mlir_ot_precond = C_NULL_PTR
+#endif
    END TYPE preconditioner_type
 
 ! **************************************************************************************************
    TYPE preconditioner_p_type
       TYPE(preconditioner_type), POINTER :: preconditioner => NULL()
    END TYPE preconditioner_p_type
+
+#if defined(__MLIR_PILOT)
+   INTERFACE
+      SUBROUTINE cp2k_mlir_ot_precond_destroy(handle) BIND(C, name="cp2k_mlir_ot_precond_destroy")
+         IMPORT :: C_PTR
+         TYPE(C_PTR), INTENT(INOUT) :: handle
+      END SUBROUTINE cp2k_mlir_ot_precond_destroy
+   END INTERFACE
+#endif
 
 CONTAINS
 
@@ -103,6 +120,9 @@ CONTAINS
       ! avoid filtering if the information is not available
       preconditioner_env%condition_num = -1.0_dp
       preconditioner_env%ihistory = 0
+#if defined(__MLIR_PILOT)
+      preconditioner_env%mlir_ot_precond = C_NULL_PTR
+#endif
 
       CALL preconditioner_env%para_env%retain()
       CALL preconditioner_env%ctxt%retain()
@@ -154,6 +174,11 @@ CONTAINS
          END DO
          DEALLOCATE (preconditioner_env%inverse_history)
       END IF
+#if defined(__MLIR_PILOT)
+      IF (C_ASSOCIATED(preconditioner_env%mlir_ot_precond)) THEN
+         CALL cp2k_mlir_ot_precond_destroy(preconditioner_env%mlir_ot_precond)
+      END IF
+#endif
       CALL mp_para_env_release(preconditioner_env%para_env)
       CALL cp_blacs_env_release(preconditioner_env%ctxt)
 

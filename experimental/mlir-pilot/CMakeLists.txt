@@ -105,6 +105,8 @@ add_custom_command(
   VERBATIM
 )
 
+add_custom_target(mlir_pilot_codegen DEPENDS ${_mlir_objs} ${_mlir_abi_header})
+
 set_source_files_properties(
   ${_mlir_objs}
   PROPERTIES
@@ -114,11 +116,10 @@ set_source_files_properties(
 
 add_library(mlir_pilot STATIC
   csrc/cp2k_mlir_vdw_bridge.cpp
-  csrc/cp2k_mlir_xc_bridge.cpp
   csrc/cp2k_mlir_grid_bridge.cpp
-  csrc/cp2k_mlir_pw.cpp
   ${_mlir_objs}
 )
+add_dependencies(mlir_pilot mlir_pilot_codegen)
 add_library(cp2k::mlir_pilot ALIAS mlir_pilot)
 
 set_target_properties(mlir_pilot PROPERTIES
@@ -131,8 +132,7 @@ set_target_properties(mlir_pilot PROPERTIES
 target_include_directories(mlir_pilot
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/csrc>
-  PRIVATE
-    "${_mlir_ir_dir}"
+    $<BUILD_INTERFACE:${_mlir_ir_dir}>
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|IntelLLVM")
@@ -143,6 +143,11 @@ if(TARGET OpenMP::OpenMP_CXX)
   target_link_libraries(mlir_pilot PRIVATE OpenMP::OpenMP_CXX)
 elseif(TARGET OpenMP::OpenMP_C)
   target_link_libraries(mlir_pilot PRIVATE OpenMP::OpenMP_C)
+endif()
+
+if(CP2K_USE_MPI AND TARGET MPI::MPI_CXX)
+  target_compile_definitions(mlir_pilot PRIVATE __parallel)
+  target_link_libraries(mlir_pilot PRIVATE MPI::MPI_CXX)
 endif()
 
 if(CP2K_USE_FFTW3_)
