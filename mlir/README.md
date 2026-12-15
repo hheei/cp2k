@@ -65,6 +65,10 @@ Single binary, no rebuild required (`1` = enabled by default when built with `-D
 - `CP2K_MLIR_XC=0|1`: GPW XC GGA real-space/G-space, MLIR LibXC (`LDA_C_PW`, `GGA_X_OPTB86B_VDW`), and built-in PBE RKS/UKS
 - `CP2K_MLIR_VDW=0|1`: Nonlocal vdW pipeline (`q0`, `vdW_energy_half`, persistent workspace, hybrid `K=2` LUT, batched 3-dir `div_hpot`)
 - `CP2K_VDW_PERSIST_WS=0|1`, `CP2K_VDW_PERSIST_THETAS=0|1`, `CP2K_VDW_BATCH=1|2` (**default `2`**)
+- `CP2K_MLIR_DIAG=0|1` (**default `0`**): Print per-subsystem dispatch/fallback percentages and tracked workspace peak memory at `cp2k_finalize` (zero hot-path overhead when `0`)
+- `CP2K_MLIR_MEM_STATS=0|1` (**default `0`**): Print tracked workspace peak/live MiB summary at `cp2k_finalize` without enabling dispatch counters
+
+See [docs/development/feature-coverage.md](../docs/development/feature-coverage.md) for the complete accelerated vs. fallback coverage matrix (or run `python3 mlir/schedule-library/compile_mlir.py coverage`).
 
 ## Technical Reports & Experimental Evidence
 

@@ -114,8 +114,8 @@ and [test registry](tests/TEST_DIRS) are available for broader validation.
 ## Documentation
 
 - [Installation and dependencies](INSTALL.md) · [CP2K input reference](https://manual.cp2k.org/)
-- [Development guide](DEVELOP.md) · [Engineering knowledge handbook](docs/development/engineering-knowledge-handbook.md)
-- [Incremental development and testing](docs/development/cp2k-dev.md) · [MLIR AOT compiler infrastructure](mlir/README.md)
+- [Development guide](DEVELOP.md) · [Engineering knowledge handbook](docs/development/engineering-knowledge-handbook.md) · [Feature coverage matrix](docs/development/feature-coverage.md)
+- [Incremental development and testing](docs/development/cp2k-dev.md) · [MLIR AOT compiler infrastructure](mlir/README.md) · [Diagnostic models](tools/benchmarks/diagnostic-models.md)
 
 ## License and citation
 

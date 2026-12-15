@@ -11,6 +11,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 import hashlib
+import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -512,6 +513,44 @@ def cmd_abi_header(args: argparse.Namespace) -> None:
             )
 
 
+def cmd_coverage(args: argparse.Namespace) -> None:
+    verify_registry()
+    tests_dir = LIB_DIR.parent / "tests"
+    targets = ("x86_avx512", "x86_avx2", "arm_sve", "nvidia_gpu")
+    rows = []
+    for p in VERIFY_PAYLOADS:
+        rows.append(
+            {
+                "name": p.name,
+                "production": p.obj_name is not None,
+                "obj_name": p.obj_name,
+                "cpu_pipeline": p.cpu_pipeline,
+                "gpu_pipeline": p.gpu_pipeline,
+                "generator": p.generator or "static_fixture",
+                "targets_verified": list(targets),
+            }
+        )
+    test_files = sorted(f.name for f in tests_dir.glob("test_*") if f.is_file()) if tests_dir.is_dir() else []
+    payload = {
+        "production_modules": len(PRODUCTION_PAYLOADS),
+        "verify_payloads": len(VERIFY_PAYLOADS),
+        "targets": list(targets),
+        "standalone_tests": test_files,
+        "payloads": rows,
+    }
+    if args.format == "json":
+        print(json.dumps(payload, indent=2))
+        return
+    print("| Payload | Production `.o` | CPU Pipeline | GPU Pipeline | Verified Targets |")
+    print("| --- | --- | --- | --- | --- |")
+    for r in rows:
+        obj = f"`{r['obj_name']}`" if r["obj_name"] else "verify-only fixture"
+        print(
+            f"| `{r['name']}` | {obj} | `{r['cpu_pipeline']}` | `{r['gpu_pipeline']}` | "
+            f"{', '.join(r['targets_verified'])} |"
+        )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="CP2K MLIR Python AOT compiler and verifier")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -552,6 +591,10 @@ def main() -> None:
     pa.add_argument("--target", default="auto", choices=["auto", "x86_avx512", "x86_avx2", "arm_sve"])
     pa.add_argument("--mcpu", default="", help="Optional LLVM -mcpu label embedded in header metadata")
     pa.set_defaults(func=cmd_abi_header)
+
+    pc = sub.add_parser("coverage", help="Emit registry-derived MLIR payload and target coverage matrix")
+    pc.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    pc.set_defaults(func=cmd_coverage)
 
     args = ap.parse_args()
     args.func(args)

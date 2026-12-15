@@ -139,7 +139,8 @@ Record and match across A/B comparisons:
 
 | Topic | Report / Data |
 | --- | --- |
-| **MLIR Entry Points & Runtime Switches** | [mlir/README.md](../../mlir/README.md) |
+| **MLIR Entry Points & Feature Coverage** | [mlir/README.md](../../mlir/README.md) · [feature-coverage.md](feature-coverage.md) |
+| **Diagnostic Models & Quality / Install Checks** | [diagnostic-models.md](../../tools/benchmarks/diagnostic-models.md) · [tools/check_install_smoke.sh](../../tools/check_install_smoke.sh) · [tools/check_quality.py](../../tools/check_quality.py) |
 | **Production-Scale Benchmarks & Profiling** | [baseline-benchmarks.md](../../mlir/reports/baseline-benchmarks.md) · [baseline_prodscale_results.json](../../mlir/benchmarks/baseline_prodscale_results.json) |
 | **113-Bit FP64 Math & Regularization Proofs** | [numerical-math-accuracy.md](../../mlir/reports/numerical-math-accuracy.md) |
 | **MLIR Python Compiler & Schedule Library** | [mlir-python-compiler.md](../../mlir/reports/mlir-python-compiler.md) · [schedule-library-study.md](../../mlir/reports/schedule-library-study.md) |
