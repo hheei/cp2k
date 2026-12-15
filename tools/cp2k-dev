@@ -38,6 +38,22 @@ import time
 import tomllib
 from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from cp2k_dev_lib import (  # noqa: E402
+    build_configure_plan,
+    collect_doctor_report,
+    render_doctor_report,
+    run_configure,
+    run_install,
+)
+from cp2k_dev_lib.configure_install import (  # noqa: E402
+    default_mlir_env_dir,
+    setup_mlir_pixi_env,
+)
+
 # Exit codes
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -3821,6 +3837,66 @@ def _set_cmake_var_arg(args: List[str], var_name: str, value: str) -> None:
     args.append(f"{prefix}{value}")
 
 
+def _has_cmake_var_arg(args: Sequence[str], var_name: str) -> bool:
+    prefix = f"-D{var_name}="
+    return any(tok.startswith(prefix) or tok.startswith(f"-D{var_name}:") for tok in args)
+
+
+def _strip_cmake_var_arg(args: List[str], var_name: str) -> None:
+    prefix = f"-D{var_name}="
+    typed_prefix = f"-D{var_name}:"
+    args[:] = [tok for tok in args if not (tok.startswith(prefix) or tok.startswith(typed_prefix))]
+
+
+_INHERIT_CACHE_KEYS: Tuple[str, ...] = (
+    "CMAKE_PREFIX_PATH",
+    "CMAKE_C_COMPILER",
+    "CMAKE_CXX_COMPILER",
+    "CMAKE_Fortran_COMPILER",
+    "CMAKE_C_COMPILER_LAUNCHER",
+    "CMAKE_CXX_COMPILER_LAUNCHER",
+    "CMAKE_Fortran_COMPILER_LAUNCHER",
+    "CMAKE_CUDA_COMPILER_LAUNCHER",
+    "CMAKE_C_FLAGS",
+    "CMAKE_CXX_FLAGS",
+    "CMAKE_Fortran_FLAGS",
+    "CMAKE_EXE_LINKER_FLAGS",
+    "CMAKE_SHARED_LINKER_FLAGS",
+    "CMAKE_LINKER_TYPE",
+    "CMAKE_INSTALL_PREFIX",
+    "CMAKE_INSTALL_RPATH",
+    "CMAKE_BUILD_RPATH",
+    "BUILD_SHARED_LIBS",
+    "DBCSR_DIR",
+    "Libxc_DIR",
+    "FFTW3_DIR",
+    "MPI_HOME",
+    "MPIEXEC_EXECUTABLE",
+    "CP2K_DATA_DIR",
+    "CP2K_BLAS_VENDOR",
+    "CP2K_BLAS_INTERFACE",
+    "CP2K_BLAS_THREADING",
+    "CP2K_BLAS_LINK_LIBRARIES",
+    "CP2K_LAPACK_LINK_LIBRARIES",
+    "CP2K_SCALAPACK_VENDOR",
+    "CP2K_SCALAPACK_LINK_LIBRARIES",
+    "CP2K_LINKER",
+    "CP2K_COMPILER_CACHE",
+    "CP2K_FYPP_SKIP_PLAIN",
+    "CP2K_OPTIMIZE_DEPENDENCIES",
+    "CP2K_LINK_DEPENDS_NO_SHARED",
+    "CP2K_LINK_JOBS",
+    "CP2K_COMPILE_JOBS",
+    "TRIC_BUILD_TESTS",
+)
+
+_INHERIT_CACHE_PREFIXES: Tuple[str, ...] = (
+    "CP2K_USE_",
+    "CP2K_ENABLE_",
+    "CP2K_MLIR_",
+)
+
+
 def build_cmake_configure_cmd(
     repo: Path,
     base_build_dir: Path,
@@ -3829,6 +3905,7 @@ def build_cmake_configure_cmd(
 ) -> List[str]:
     """Construct a host-neutral CMake configure command inheriting dependencies from base_build_dir."""
     base_args: List[str] = []
+    cache = parse_cmake_cache(base_build_dir / "CMakeCache.txt")
     local_args_file = base_build_dir / "local.args"
     if local_args_file.is_file():
         raw = local_args_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -3837,43 +3914,48 @@ def build_cmake_configure_cmd(
         if tokens and not tokens[0].startswith("-"):
             tokens = tokens[1:]
         base_args = list(tokens)
+        # Strip conflicting build-type-specific overrides from local.args (e.g. -O1 -g)
+        # whenever the target profile supplies explicit language optimization/sanitizer flags.
+        bt_upper = spec.cmake_build_type.upper()
+        for lang, flags in (
+            ("C", spec.c_flags),
+            ("CXX", spec.cxx_flags),
+            ("Fortran", spec.fortran_flags),
+        ):
+            if flags:
+                _strip_cmake_var_arg(base_args, f"CMAKE_{lang}_FLAGS_{bt_upper}")
+        # Backfill orthogonal feature/MLIR/build-perf options enabled later in CMakeCache.txt.
+        for key, val in sorted(cache.items()):
+            if (
+                any(key.startswith(pref) for pref in _INHERIT_CACHE_PREFIXES)
+                or key
+                in (
+                    "CP2K_LINKER",
+                    "CP2K_COMPILER_CACHE",
+                    "CP2K_FYPP_SKIP_PLAIN",
+                    "CP2K_OPTIMIZE_DEPENDENCIES",
+                    "CP2K_LINK_DEPENDS_NO_SHARED",
+                    "CP2K_LINK_JOBS",
+                    "CP2K_COMPILE_JOBS",
+                )
+            ) and val != "" and not _has_cmake_var_arg(base_args, key):
+                base_args.append(f"-D{key}={val}")
     else:
-        cache = parse_cmake_cache(base_build_dir / "CMakeCache.txt")
         if not cache:
             raise RuntimeError(
                 f"Cannot configure build profile '{spec.name}': base build directory "
                 f"{base_build_dir} has neither local.args nor CMakeCache.txt. "
-                "Configure the primary build tree first."
+                "Configure the primary build tree first (e.g. 'tools/cp2k-dev configure')."
             )
         gen = cache.get("CMAKE_GENERATOR")
         if gen:
             base_args.extend(["-G", gen])
-        inherit_keys = (
-            "CMAKE_PREFIX_PATH",
-            "CMAKE_C_COMPILER",
-            "CMAKE_CXX_COMPILER",
-            "CMAKE_Fortran_COMPILER",
-            "CMAKE_C_COMPILER_LAUNCHER",
-            "CMAKE_CXX_COMPILER_LAUNCHER",
-            "CMAKE_C_FLAGS",
-            "CMAKE_CXX_FLAGS",
-            "CMAKE_Fortran_FLAGS",
-            "BUILD_SHARED_LIBS",
-            "DBCSR_DIR",
-            "Libxc_DIR",
-            "CP2K_BLAS_VENDOR",
-            "CP2K_BLAS_LINK_LIBRARIES",
-            "CP2K_LAPACK_LINK_LIBRARIES",
-            "CP2K_SCALAPACK_VENDOR",
-            "CP2K_SCALAPACK_LINK_LIBRARIES",
-            "TRIC_BUILD_TESTS",
-        )
-        for key in inherit_keys:
+        for key in _INHERIT_CACHE_KEYS:
             val = cache.get(key)
             if val:
                 base_args.append(f"-D{key}={val}")
         for key, val in sorted(cache.items()):
-            if key.startswith("CP2K_USE_") and val:
+            if any(key.startswith(pref) for pref in _INHERIT_CACHE_PREFIXES) and val != "":
                 base_args.append(f"-D{key}={val}")
 
     _set_cmake_var_arg(base_args, "CMAKE_BUILD_TYPE", spec.cmake_build_type)
@@ -3987,12 +4069,13 @@ def run_cmake_build(
     ]
     print(f"[cp2k-dev] Acquiring build lock: {lock_path}", flush=True)
     env = _child_env()
-    # Reuse an existing local-build.sh profile cache without overriding the user.
+    # Reuse sibling worktree cache directories (ccache, cuda, mlir-aot) without overriding user env.
     cache = build.build_dir.parent.parent / "cache"
-    if (build.build_dir / "local.args").is_file():
+    if cache.is_dir():
         for key, subdir in (("CCACHE_DIR", "ccache"), ("CUDA_CACHE_PATH", "cuda")):
             if (cache / subdir).is_dir():
                 env.setdefault(key, str(cache / subdir))
+        env.setdefault("CP2K_MLIR_CACHE_DIR", str(cache / "mlir-aot"))
     with acquire_build_lock(lock_path, wait=wait_lock):
         print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
         try:
@@ -6328,6 +6411,131 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_status.add_argument("--json", action="store_true", help="Output JSON")
 
+    p_doctor = sub.add_parser(
+        "doctor",
+        parents=[common],
+        help="Read-only environment diagnostics (compilers, linker, cache, HPC deps, MLIR, RAM)",
+    )
+    p_doctor.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_cfg = sub.add_parser(
+        "configure",
+        parents=[common],
+        help="Configure a CP2K CMake build reusing discovered system/HPC/Spack/Pixi dependencies",
+    )
+    p_cfg.add_argument(
+        "--profile",
+        dest="cfg_profile",
+        help="Apply an existing tools/cp2k-dev.toml build profile (release, debug, sanitize, profile)",
+    )
+    p_cfg.add_argument(
+        "--build-type",
+        dest="cfg_build_type",
+        help="Native CMake build type (Release, RelWithDebInfo, Debug, Generic)",
+    )
+    p_cfg.add_argument("--prefix", dest="install_prefix", help="CMAKE_INSTALL_PREFIX target directory")
+    p_cfg.add_argument("--cc", help="C compiler path or executable name")
+    p_cfg.add_argument("--cxx", help="C++ compiler path or executable name")
+    p_cfg.add_argument("--fc", help="Fortran compiler path or executable name")
+    p_cfg.add_argument(
+        "--linker",
+        choices=("auto", "default", "mold", "lld", "gold", "bfd"),
+        default="auto",
+        help="Linker strategy passed to CP2K_LINKER (default: auto)",
+    )
+    p_cfg.add_argument(
+        "--compiler-cache",
+        choices=("auto", "ON", "OFF"),
+        default="auto",
+        help="C/C++ compiler cache launcher strategy (default: auto)",
+    )
+    p_cfg.add_argument(
+        "--mlir",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable CP2K_USE_MLIR (default: auto-enable if MLIR Python bindings are ready)",
+    )
+    p_cfg.add_argument(
+        "--mlir-target",
+        default="auto",
+        choices=("auto", "x86_avx512", "x86_avx2", "arm_sve"),
+        help="Schedule Library target (default: auto)",
+    )
+    p_cfg.add_argument("--mlir-mcpu", default="", help="Optional LLVM -mcpu override (empty = portable ISA)")
+    p_cfg.add_argument("--mlir-python", help="Explicit Python interpreter providing mlir.ir bindings")
+    p_cfg.add_argument(
+        "--setup-mlir",
+        action="store_true",
+        help="Provision locked mlir/toolchain/pixi.toml via pixi outside git worktrees before configuring",
+    )
+    p_cfg.add_argument("--mlir-env-dir", help="Custom destination directory for --setup-mlir")
+    p_cfg.add_argument(
+        "--mpi",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable CP2K_USE_MPI (default: auto-detect)",
+    )
+    p_cfg.add_argument(
+        "--tric",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable CP2K_USE_TRIC (default: auto-detect)",
+    )
+    p_cfg.add_argument(
+        "--libxc",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable CP2K_USE_LIBXC (default: auto-enable when Libxc >= 7 is found)",
+    )
+    p_cfg.add_argument(
+        "--fftw",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable CP2K_USE_FFTW3 (default: auto-detect)",
+    )
+    p_cfg.add_argument(
+        "--prefix-path",
+        dest="extra_prefix_paths",
+        action="append",
+        default=[],
+        help="Additional dependency prefix prepended to CMAKE_PREFIX_PATH (repeatable)",
+    )
+    p_cfg.add_argument(
+        "--cmake-arg",
+        dest="extra_cmake_args",
+        action="append",
+        default=[],
+        help="Extra raw CMake argument (repeatable, or pass after '--')",
+    )
+    p_cfg.add_argument("--reconfigure", action="store_true", help="Allow updating an already-configured build tree")
+    p_cfg.add_argument("--dry-run", action="store_true", help="Preview CMake configure command without executing")
+    p_cfg.add_argument("--json", action="store_true", help="Output configure plan as JSON (with --dry-run)")
+
+    p_inst = sub.add_parser(
+        "install",
+        parents=[common],
+        help="Build (optional), install CP2K to prefix, verify binary, and optionally create a release bundle",
+    )
+    p_inst.add_argument("--prefix", dest="install_prefix", help="Install prefix (default: CMAKE_INSTALL_PREFIX or ../install)")
+    p_inst.add_argument("--skip-build", action="store_true", help="Skip cmake --build before cmake --install")
+    p_inst.add_argument(
+        "--all-targets",
+        action="store_true",
+        help="Build all default CMake targets instead of only cp2k-bin before installing",
+    )
+    p_inst.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Verify installed cp2k.<ext> --version after installation (default: on)",
+    )
+    p_inst.add_argument(
+        "--bundle",
+        help="Optional output archive (.tar.gz or .tar.zst) packaging the installed prefix with BUILD_MANIFEST.json + SHA256SUMS.txt",
+    )
+    p_inst.add_argument("--dry-run", action="store_true", help="Preview build/install/bundle commands")
+    p_inst.add_argument("--json", action="store_true", help="Output install result as JSON")
+
     p_plan = sub.add_parser(
         "plan", parents=[common], help="Read-only build and test routing plan"
     )
@@ -6840,6 +7048,141 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cache_enabled = not args.no_cache
         wait_build = bool(args.wait_lock or args.wait_resource)
         eff_auto_base_mode = "off" if args.no_auto_base else config.auto_base_mode
+
+        if args.command == "doctor":
+            report = collect_doctor_report(repo, build.build_dir)
+            print(render_doctor_report(report, as_json=args.json))
+            return EXIT_FAIL if report["status"] == "error" else EXIT_OK
+
+        if args.command == "configure":
+            cfg_profile_name = args.cfg_profile or args.build_profile
+            cfg_profile_spec = None
+            target_bdir = build.build_dir
+            if cfg_profile_name:
+                if cfg_profile_name not in config.build_profiles:
+                    avail = ", ".join(sorted(config.build_profiles.keys()))
+                    raise RuntimeError(f"Unknown build profile '{cfg_profile_name}'. Available: {avail}")
+                cfg_profile_spec = config.build_profiles[cfg_profile_name]
+                if not args.build_dir:
+                    target_bdir, _, _ = resolve_profile_build_dir(
+                        repo, base_build_dir, cfg_profile_name, config
+                    )
+            mlir_py_override = args.mlir_python
+            if args.setup_mlir:
+                env_dir = Path(args.mlir_env_dir) if args.mlir_env_dir else default_mlir_env_dir(repo)
+                rc_px, px_py, px_cmd = setup_mlir_pixi_env(
+                    repo, env_dir=env_dir, dry_run=args.dry_run
+                )
+                if args.dry_run and not args.json:
+                    print(f"[cp2k-dev] MLIR setup (dry-run): {_fmt_cmd(px_cmd)}")
+                if rc_px != 0:
+                    return rc_px
+                if not mlir_py_override:
+                    mlir_py_override = str(px_py)
+
+            default_prefix = (
+                (repo.parent / "install")
+                if repo.name == "worktree"
+                else (repo / "install")
+            )
+            eff_prefix = (
+                Path(args.install_prefix).expanduser().resolve()
+                if args.install_prefix
+                else default_prefix.resolve()
+            )
+            sibling_cache = target_bdir.parent.parent / "cache"
+            mlir_cache = (sibling_cache / "mlir-aot") if sibling_cache.is_dir() else None
+            plan_cfg = build_configure_plan(
+                repo,
+                build_dir=target_bdir,
+                install_prefix=eff_prefix,
+                profile_spec=cfg_profile_spec,
+                build_type=args.cfg_build_type,
+                enable_mlir=args.mlir if args.mlir is not None else (True if args.setup_mlir else None),
+                mlir_target=args.mlir_target,
+                mlir_mcpu=args.mlir_mcpu,
+                mlir_python=mlir_py_override,
+                mlir_cache_dir=mlir_cache,
+                enable_mpi=args.mpi,
+                enable_tric=args.tric,
+                enable_libxc=args.libxc,
+                enable_fftw=args.fftw,
+                cc=args.cc,
+                cxx=args.cxx,
+                fc=args.fc,
+                linker=args.linker,
+                compiler_cache=args.compiler_cache,
+                extra_prefix_paths=args.extra_prefix_paths,
+                extra_cmake_args=[*args.extra_cmake_args, *passthrough_args],
+            )
+            try:
+                return run_configure(
+                    plan_cfg,
+                    reconfigure=args.reconfigure,
+                    dry_run=args.dry_run,
+                    as_json=args.json,
+                    lock_ctx_factory=lambda b: acquire_build_lock(
+                        resolve_lock_path(b), wait=wait_build
+                    ),
+                )
+            except LockBusyError as exc:
+                print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+                return EXIT_LOCK_BUSY
+
+        if args.command == "install":
+            ensure_build_ready(repo, build, allow_mismatch=args.allow_source_mismatch)
+            cache_prefix = build.cache.get("CMAKE_INSTALL_PREFIX")
+            default_prefix = (
+                Path(cache_prefix)
+                if cache_prefix
+                else ((repo.parent / "install") if repo.name == "worktree" else (repo / "install"))
+            )
+            eff_prefix = (
+                Path(args.install_prefix).expanduser().resolve()
+                if args.install_prefix
+                else default_prefix.resolve()
+            )
+            git_rev = None
+            res_rev = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res_rev.returncode == 0 and res_rev.stdout.strip():
+                git_rev = res_rev.stdout.strip()
+            meta = {
+                "git_revision": git_rev,
+                "cp2k_ext": build.cp2k_ext,
+                "cmake_build_type": build.build_type,
+                "use_mpi": build.use_mpi,
+                "use_mlir": is_cmake_true(build.cache.get("CP2K_USE_MLIR")),
+                "mlir_target": build.cache.get("CP2K_MLIR_TARGET") or None,
+                "mlir_mcpu": build.cache.get("CP2K_MLIR_MCPU") or "portable",
+                "cc": build.cache.get("CMAKE_C_COMPILER") or None,
+                "fc": build.cache.get("CMAKE_Fortran_COMPILER") or None,
+            }
+            try:
+                return run_install(
+                    repo,
+                    build.build_dir,
+                    cp2k_ext=build.cp2k_ext,
+                    prefix=eff_prefix,
+                    jobs=jobs,
+                    skip_build=args.skip_build,
+                    all_targets=args.all_targets,
+                    verify=args.verify,
+                    bundle_path=Path(args.bundle) if args.bundle else None,
+                    dry_run=args.dry_run,
+                    as_json=args.json,
+                    build_metadata=meta,
+                    lock_ctx_factory=lambda b: acquire_build_lock(
+                        build.lock_path or resolve_lock_path(b), wait=wait_build
+                    ),
+                )
+            except LockBusyError as exc:
+                print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+                return EXIT_LOCK_BUSY
 
         if args.command == "status":
             changes = collect_git_changes(

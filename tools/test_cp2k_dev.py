@@ -1905,6 +1905,103 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             other_test.resolve(),
         )
 
+    def test_profile_inheritance_backfills_mlir_and_strips_conflicting_local_args(self):
+        cfg = cp2k_dev.load_dev_config(self.repo)
+        # Write a CMakeCache with MLIR + linker options enabled after local.args was generated
+        cache_txt = (self.bdir / "CMakeCache.txt").read_text(encoding="utf-8")
+        cache_txt += (
+            "CP2K_USE_MLIR:BOOL=ON\n"
+            "CP2K_MLIR_TARGET:STRING=x86_avx512\n"
+            "CP2K_MLIR_MCPU:STRING=\n"
+            "CP2K_LINKER:STRING=mold\n"
+        )
+        (self.bdir / "CMakeCache.txt").write_text(cache_txt, encoding="utf-8")
+        (self.bdir / "local.args").write_text(
+            f"{self.repo} -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo "
+            "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1\\ -g -DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1\\ -g "
+            "-DCMAKE_Fortran_FLAGS_RELWITHDEBINFO=-O1\\ -g -DCP2K_USE_MPI=ON\n",
+            encoding="utf-8",
+        )
+        prof_dir, _, prof_spec = cp2k_dev.resolve_profile_build_dir(
+            self.repo, self.bdir, "profile", cfg
+        )
+        cmd = cp2k_dev.build_cmake_configure_cmd(self.repo, self.bdir, prof_dir, prof_spec)
+        self.assertIn("-DCP2K_USE_MLIR=ON", cmd)
+        self.assertIn("-DCP2K_MLIR_TARGET=x86_avx512", cmd)
+        self.assertIn("-DCP2K_LINKER=mold", cmd)
+        # Conflicting -O1 -g RELWITHDEBINFO overrides must be stripped so profile's -O3 takes effect
+        self.assertFalse(any(tok.startswith("-DCMAKE_C_FLAGS_RELWITHDEBINFO=") for tok in cmd))
+        self.assertFalse(any(tok.startswith("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=") for tok in cmd))
+        self.assertFalse(any(tok.startswith("-DCMAKE_Fortran_FLAGS_RELWITHDEBINFO=") for tok in cmd))
+        self.assertTrue(any(tok.startswith("-DCMAKE_C_FLAGS=") and "-O3" in tok for tok in cmd))
+
+    def test_doctor_configure_install_and_release_bundle(self):
+        # 1. Read-only doctor JSON output
+        r_doc = self._run_cli("doctor", "--json")
+        self.assertIn(r_doc.returncode, (0, 1), r_doc.stderr)
+        doc = json.loads(r_doc.stdout)
+        self.assertIn("compilers", doc)
+        self.assertIn("libraries", doc)
+        self.assertIn("recommended_resources", doc)
+
+        # 2. Orthogonal configure --dry-run --json respects explicit toggles
+        r_cfg = self._run_cli(
+            "configure",
+            "--build-dir",
+            str(Path(self._tmp.name) / "fresh-build"),
+            "--build-type",
+            "Generic",
+            "--no-mlir",
+            "--no-mpi",
+            "--dry-run",
+            "--json",
+        )
+        self.assertEqual(r_cfg.returncode, 0, r_cfg.stderr)
+        plan = json.loads(r_cfg.stdout)
+        self.assertEqual(plan["build_type"], "Generic")
+        self.assertFalse(plan["features"]["mlir"])
+        self.assertFalse(plan["features"]["mpi"])
+        self.assertIn("-DCMAKE_BUILD_TYPE=Generic", plan["command"])
+        self.assertIn("-DCP2K_USE_MLIR=OFF", plan["command"])
+        self.assertIn("-DCP2K_USE_MPI=OFF", plan["command"])
+        self.assertFalse(plan["already_configured"])
+
+        # 3. Install --dry-run --json
+        bundle_out = Path(self._tmp.name) / "cp2k-test-bundle.tar.gz"
+        r_inst = self._run_cli("install", "--dry-run", "--json", "--bundle", str(bundle_out))
+        self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+        inst_plan = json.loads(r_inst.stdout)
+        self.assertEqual(inst_plan["bundle"], str(bundle_out.resolve()))
+        self.assertIn("--install", inst_plan["install_command"])
+
+        # 4. Release bundle helper writes BUILD_MANIFEST.json + SHA256SUMS.txt + readable tarball
+        import cp2k_dev_lib
+        import tarfile
+
+        stage = Path(self._tmp.name) / "fake-install"
+        (stage / "bin").mkdir(parents=True)
+        (stage / "bin" / "cp2k.psmp").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        info = cp2k_dev_lib.create_release_bundle(
+            stage, bundle_out, metadata={"git_revision": "abc1234", "cmake_build_type": "Generic"}
+        )
+        self.assertTrue(bundle_out.is_file())
+        self.assertEqual(len(info["sha256"]), 64)
+        with tarfile.open(bundle_out, "r:gz") as tf:
+            names = tf.getnames()
+            self.assertTrue(any(n.endswith("/BUILD_MANIFEST.json") for n in names))
+            self.assertTrue(any(n.endswith("/SHA256SUMS.txt") for n in names))
+            self.assertTrue(any(n.endswith("/bin/cp2k.psmp") for n in names))
+
+        # 5. tools/cp2k_dev_lib and .github route to tools (never triggering full core Fortran build)
+        build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
+        cfg = cp2k_dev.load_dev_config(self.repo)
+        p_tools = cp2k_dev.build_plan(
+            self.repo, build, "quick", ["tools/cp2k_dev_lib/env_doctor.py", ".github/workflows/ci.yml"], config=cfg
+        )
+        self.assertEqual(p_tools.domains, ["tools"])
+        self.assertTrue(p_tools.run_tools_tests)
+        self.assertEqual(p_tools.build_targets_to_run, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

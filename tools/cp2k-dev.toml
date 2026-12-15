@@ -105,12 +105,16 @@ ignore_paths = [
 # Ordered [glob, domain] routing rules. Unmatched non-doc paths conservatively
 # fall back to "core".
 path_rules = [
-  # Development CLI & benchmark profiles
+  # Development CLI, CI workflows, & benchmark profiles
   ["tools/cp2k-dev", "tools"],
   ["tools/cp2k-dev.toml", "tools"],
+  ["tools/cp2k_dev_lib/*", "tools"],
+  ["tools/cp2k_dev_lib/**", "tools"],
   ["tools/test_cp2k_dev.py", "tools"],
   ["tools/benchmarks/*", "tools"],
   ["tools/benchmarks/**", "tools"],
+  [".github/*", "tools"],
+  [".github/**", "tools"],
 
   # MLIR compiler, schedules, and bridges
   ["mlir/*", "mlir"],
