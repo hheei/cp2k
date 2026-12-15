@@ -1,9 +1,9 @@
 # CP2K Modernization & Optimization Knowledge Handbook
 
-Durable synthesis of engineering and scientific knowledge accumulated across **Round 1 (Regions 1–5)**, **Round 2 (Regions 6–8)**, the **MLIR Python Bindings & FP64 Math Modernization**, and **Round 3A (OT Memory Lifecycle & Numerical Architecture)**, consolidated on the unified development baseline **`2026.2.1-debug`** (`04c8cb4`, merging `2026.2.1-mlir-python` @ `2ac06b3` + `2026.2.1-debug` @ `57da755`).
+Durable synthesis of engineering and scientific knowledge accumulated across **Round 1 (Regions 1–5)**, **Round 2 (Regions 6–8)**, the **MLIR Python Bindings & FP64 Math Modernization**, and **Round 3A (OT Memory Lifecycle & Numerical Architecture)**, consolidated on the unified development branch **`dev`** (`04c8cb4`, merging `2026.2.1-mlir-python` @ `2ac06b3` + `2026.2.1-debug` @ `57da755`).
 
 > **Epistemic Status & Non-Duplication Rule**
-> - **Established knowledge** (Sections 1–4): verified in code, tests, and measurements on the unified `2026.2.1-debug` baseline.
+> - **Established knowledge** (Sections 1–4): verified in code, tests, and measurements on the unified `dev` baseline.
 > - **Historical experiments & raw evidence** (Section 6): preserved in original milestone reports and raw benchmark logs under `experimental/mlir-pilot/`; referenced here rather than duplicated.
 > - **Verified engineering debt vs. open research questions** (Section 5): explicitly separated so active Round 3B backlog items are never confused with unvalidated hypotheses.
 
@@ -21,7 +21,7 @@ Durable synthesis of engineering and scientific knowledge accumulated across **R
 
 ## 1. Established Subsystem Architecture & Reusable Library Boundaries
 
-### 1.1 Production Subsystem Layout (`2026.2.1-debug` Unified Baseline)
+### 1.1 Production Subsystem Layout (`dev` Unified Baseline)
 
 All production paths compile cleanly under `-DCP2K_USE_MLIR_PILOT=OFF` (default, zero Python/MLIR dependency, zero warnings) and expose lock-free single-binary runtime attribution switches (`CP2K_MLIR_{CORE,OT,PW,GRID,XC,VDW}=0|1`).
 
@@ -145,7 +145,7 @@ Measured on AMD Ryzen 9 9950X (16c/32t, Zen 5 AVX-512, pinned cores `0–15`), G
 
 - **Eliminated persistent/dead allocations in `src/ot/`**: Moved `RowSlabOp` MPI redistribution buffers into caller-owned `ImportScratch` (released immediately after one-shot imports for `S_op`, preconditioners, and Hotelling inputs); deleted redundant persistent `ring_buf`, `HC_scaled`, `dm_scaled_full`, `tmp_loc`, and `tmp_full`; serialized live ranges in `ot_minimizer.cpp` and `ot_preconditioner.cpp` with zero-copy move into `op_main.dense_vals`.
 - **Hotelling peak reduced from `9–10` overlapping slabs to `6.3` slabs** (`1.0`-slab persistent `S_op` on isolated `N=2048` RSS benchmark).
-- **Status**: Verified analytically and under ASan+UBSan+MPI legality suites (`10/10` pass on unified `2026.2.1-debug`); full production-scale Peak RSS re-measurement on `h2o128_qzv3p` is deferred to the Round 3B milestone to avoid redundant benchmark campaigns.
+- **Status**: Verified analytically and under ASan+UBSan+MPI legality suites (`10/10` pass on unified `dev`); full production-scale Peak RSS re-measurement on `h2o128_qzv3p` is deferred to the Round 3B milestone to avoid redundant benchmark campaigns.
 
 ### 4.3 Reproducibility Requirements
 

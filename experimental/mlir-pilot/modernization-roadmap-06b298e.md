@@ -1,6 +1,6 @@
 # CP2K Architectural & Numerical Modernization Opportunities (Baseline `06b298e`)
 
-> **Archive Status**: Historical pre-consolidation investigation. Completed items (`P0-1`, `P0-2`, `P2-1`, and PW→OT kernel decoupling) are now merged into the unified `2026.2.1-debug` baseline (`04c8cb4`). See [unified-baseline-report.md](unified-baseline-report.md) §3.2 for the active Round 3B backlog.
+> **Archive Status**: Historical pre-consolidation investigation. Completed items (`P0-1`, `P0-2`, `P2-1`, and PW→OT kernel decoupling) are now merged into the unified `dev` branch (`04c8cb4`). See [unified-baseline-report.md](unified-baseline-report.md) §3.2 for the active Round 3B backlog.
 
 **Baseline**: `2026.2.1-mlir-pilot` @ `06b298e` (post Round 2 optimization & C++ subsystem consolidation).  
 **Scope**: Actionable investigation of (1) library-readiness, (2) numerical architecture, and (3) remaining system-level bottlenecks while the MLIR Python infrastructure integration proceeds independently. All quantitative experiments were run in isolation against `06b298e` artifacts without modifying production code or compiler ABIs.
