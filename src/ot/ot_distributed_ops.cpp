@@ -16,8 +16,8 @@
 namespace cp2k::ot {
 
 using cp2k::hpc::AlignedBuf;
-using cp2k::hpc::OpenBlasSingleThreadGuard;
 using cp2k::hpc::omp_chunk_bounds;
+using cp2k::hpc::OpenBlasSingleThreadGuard;
 
 void RowPartition::init(int f_comm, int nbr, const int *rbs, int nao) {
   mpi.init(f_comm);
@@ -63,8 +63,10 @@ void RowPartition::init(int f_comm, int nbr, const int *rbs, int nao) {
 int RowPartition::owner_of_row(int row_idx) const {
   auto it = std::upper_bound(blk_off.begin(), blk_off.end(), row_idx);
   int ib = static_cast<int>(it - blk_off.begin()) - 1;
-  if (ib < 0) ib = 0;
-  if (ib >= n_blk_rows) ib = n_blk_rows - 1;
+  if (ib < 0)
+    ib = 0;
+  if (ib >= n_blk_rows)
+    ib = n_blk_rows - 1;
   return blk_owner[ib];
 }
 
@@ -131,13 +133,12 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
   const uint64_t h =
       keep_plan ? hash_pattern(is_sym, transpose_in, nblk_loc, row_blk, col_blk)
                 : 0;
-  const int same_loc = (keep_plan && valid && cached_hash == h &&
-                        cached_nblk == nblk_loc &&
-                        cached_is_sym == (is_sym != 0) &&
-                        cached_transpose == (transpose_in != 0) &&
-                        (!force_dense || is_dense))
-                           ? 1
-                           : 0;
+  const int same_loc =
+      (keep_plan && valid && cached_hash == h && cached_nblk == nblk_loc &&
+       cached_is_sym == (is_sym != 0) &&
+       cached_transpose == (transpose_in != 0) && (!force_dense || is_dense))
+          ? 1
+          : 0;
   const int same_all = keep_plan ? part.mpi.allreduce_land(same_loc) : 0;
 
   if (!same_all) {
@@ -243,9 +244,8 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
     const size_t dense_elems =
         static_cast<size_t>(part.my_nrows) * static_cast<size_t>(part.n_ao);
     constexpr size_t kMaxDenseElems = 32ULL * 1024ULL * 1024ULL; /* 256 MiB */
-    is_dense = (force_dense != 0) ||
-               (dense_elems <= kMaxDenseElems &&
-                nnz_loc * 100 >= dense_elems * 35);
+    is_dense = (force_dense != 0) || (dense_elems <= kMaxDenseElems &&
+                                      nnz_loc * 100 >= dense_elems * 35);
 
     if (is_dense) {
       bsr_vals.reset();
@@ -259,10 +259,9 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
           static_cast<size_t>(part.my_nblks));
       for (int i = 0; i < nrecv_blks; ++i) {
         const int g_ro = recv_items[i].ro_loc + part.my_row0;
-        auto it =
-            std::lower_bound(part.blk_off.begin() + part.my_blk0,
-                             part.blk_off.begin() + part.my_blk0 + part.my_nblks,
-                             g_ro);
+        auto it = std::lower_bound(
+            part.blk_off.begin() + part.my_blk0,
+            part.blk_off.begin() + part.my_blk0 + part.my_nblks, g_ro);
         const int ib_loc =
             static_cast<int>(it - (part.blk_off.begin() + part.my_blk0));
         if (ib_loc >= 0 && ib_loc < part.my_nblks) {
@@ -275,7 +274,8 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
       for (int ib_loc = 0; ib_loc < part.my_nblks; ++ib_loc) {
         row_run_ptr[ib_loc] = static_cast<int>(bsr_runs.size());
         auto &vec = row_bucket[ib_loc];
-        if (vec.empty()) continue;
+        if (vec.empty())
+          continue;
         std::sort(vec.begin(), vec.end(), [&](int a, int b) {
           return recv_items[a].co < recv_items[b].co;
         });
@@ -296,10 +296,12 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
           bsr_runs.push_back({ro_loc, rs, co_start, k_run, run_val_off});
           for (size_t t = idx; t < j; ++t) {
             RecvItem &ri = recv_items[vec[t]];
-            ri.dst_val_off = run_val_off + static_cast<size_t>(ri.co - co_start);
+            ri.dst_val_off =
+                run_val_off + static_cast<size_t>(ri.co - co_start);
             ri.dst_run_stride = k_run;
           }
-          total_bsr_vals += static_cast<size_t>(rs) * static_cast<size_t>(k_run);
+          total_bsr_vals +=
+              static_cast<size_t>(rs) * static_cast<size_t>(k_run);
           idx = j;
         }
       }
@@ -344,7 +346,8 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
   double *rbuf = rbuf_ref.data();
   part.mpi.alltoallv_double(sbuf, send_counts.data(), send_displs.data(), rbuf,
                             recv_counts.data(), recv_displs.data());
-  if (!scratch) local_sbuf.reset();
+  if (!scratch)
+    local_sbuf.reset();
 
   const int nrecv = static_cast<int>(recv_items.size());
   if (is_dense) {
@@ -375,13 +378,15 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
       }
     }
   }
-  if (!keep_plan) release_import_plan();
+  if (!keep_plan)
+    release_import_plan();
   return true;
 }
 
 void RowSlabOp::multiply(const RowPartition &part, int k, const double *x_full,
                          double *y_loc) const {
-  if (part.my_nrows == 0 || k == 0) return;
+  if (part.my_nrows == 0 || k == 0)
+    return;
   const double one = 1.0, zero = 0.0;
   const char trN = 'N';
   OpenBlasSingleThreadGuard blas_guard;
@@ -455,7 +460,8 @@ void ring_dense_matmul(const RowPartition &part, const double *a_loc,
   }
 
   int max_rows = 0;
-  for (int r = 0; r < P; ++r) max_rows = std::max(max_rows, part.rank_row_count[r]);
+  for (int r = 0; r < P; ++r)
+    max_rows = std::max(max_rows, part.rank_row_count[r]);
   ring_buf.ensure(static_cast<size_t>(std::max(max_rows, 1)) * N * 2);
   double *cur_b = ring_buf.data();
   double *nxt_b = cur_b + static_cast<size_t>(max_rows) * N;
@@ -524,7 +530,8 @@ ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc) {
   const int N = part.n_ao;
   const int my_m = part.my_nrows;
   const int my_r0 = part.my_row0;
-  if (N <= 0) return out;
+  if (N <= 0)
+    return out;
 
   std::vector<double> col_frob(static_cast<size_t>(N) + 1, 0.0);
   double max_row_sum = 0.0;
@@ -548,16 +555,21 @@ ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc) {
         rsum += ae;
         col_priv[j] += ae;
         f2_priv += e * e;
-        if (ae > emax_priv) emax_priv = ae;
+        if (ae > emax_priv)
+          emax_priv = ae;
       }
-      if (rsum > rmax_priv) rmax_priv = rsum;
+      if (rsum > rmax_priv)
+        rmax_priv = rsum;
     }
 #pragma omp critical
     {
-      for (int j = 0; j < N; ++j) col_frob[j] += col_priv[j];
+      for (int j = 0; j < N; ++j)
+        col_frob[j] += col_priv[j];
       frob2 += f2_priv;
-      if (rmax_priv > max_row_sum) max_row_sum = rmax_priv;
-      if (emax_priv > max_elem) max_elem = emax_priv;
+      if (rmax_priv > max_row_sum)
+        max_row_sum = rmax_priv;
+      if (emax_priv > max_elem)
+        max_elem = emax_priv;
     }
   }
 
@@ -568,7 +580,8 @@ ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc) {
 
   double one_norm = 0.0;
   for (int j = 0; j < N; ++j) {
-    if (col_frob[j] > one_norm) one_norm = col_frob[j];
+    if (col_frob[j] > one_norm)
+      one_norm = col_frob[j];
   }
   out.frob = std::sqrt(std::max(0.0, col_frob[N]));
   out.inf_norm = max_pair[0];
@@ -617,8 +630,8 @@ void symmetrize_1d_row_slab(const RowPartition &part, double *x_loc) {
       }
     }
   }
-  part.mpi.alltoallv_double(sbuf.data(), scnt.data(), sdisp.data(),
-                            rbuf.data(), rcnt.data(), rdisp.data());
+  part.mpi.alltoallv_double(sbuf.data(), scnt.data(), sdisp.data(), rbuf.data(),
+                            rcnt.data(), rdisp.data());
 #pragma omp parallel for schedule(static) if (my_m >= 32)
   for (int r = 0; r < my_m; ++r) {
     double *xrow = x_loc + static_cast<size_t>(r) * N;
@@ -639,9 +652,11 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
   const int N = part.n_ao;
   const int my_m = part.my_nrows;
   const int m_max = std::min(48, N);
-  if (N <= 0 || m_max <= 0) return spec;
+  if (N <= 0 || m_max <= 0)
+    return spec;
 
-  /* Exact matrix norms ||T||_inf and ||T||_F provide certified rho(T) upper bounds. */
+  /* Exact matrix norms ||T||_inf and ||T||_F provide certified rho(T) upper
+   * bounds. */
   double row_inf_loc = 0.0;
   double frob2_loc = 0.0;
 #pragma omp parallel for reduction(max : row_inf_loc) reduction(+ : frob2_loc) \
@@ -654,19 +669,22 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
       rs += std::abs(v);
       frob2_loc += v * v;
     }
-    if (rs > row_inf_loc) row_inf_loc = rs;
+    if (rs > row_inf_loc)
+      row_inf_loc = rs;
   }
   part.mpi.allreduce_max(&row_inf_loc, 1);
   part.mpi.allreduce_sum(&frob2_loc, 1);
   spec.inf_norm = row_inf_loc;
   spec.frob_norm = std::sqrt(std::max(0.0, frob2_loc));
   const double norm_ub = std::min(spec.inf_norm, spec.frob_norm);
-  if (!std::isfinite(norm_ub) || norm_ub <= 0.0) return spec;
+  if (!std::isfinite(norm_ub) || norm_ub <= 0.0)
+    return spec;
 
   const std::vector<int> &rcounts = part.rank_row_count;
   const std::vector<int> &rdispls = part.rank_row_disp;
 
-  AlignedBuf<double> V_loc(static_cast<size_t>(std::max(my_m, 1)) * (m_max + 1));
+  AlignedBuf<double> V_loc(static_cast<size_t>(std::max(my_m, 1)) *
+                           (m_max + 1));
   AlignedBuf<double> v_full(static_cast<size_t>(N));
   AlignedBuf<double> w_loc(static_cast<size_t>(std::max(my_m, 1)));
   std::vector<double> H(static_cast<size_t>(m_max) * m_max, 0.0);
@@ -680,16 +698,19 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
     nrm2 += val * val;
   }
   part.mpi.allreduce_sum(&nrm2, 1);
-  if (nrm2 <= 0.0) return spec;
+  if (nrm2 <= 0.0)
+    return spec;
   const double inv0 = 1.0 / std::sqrt(nrm2);
-  for (int i = 0; i < my_m; ++i) V_loc[i] *= inv0;
+  for (int i = 0; i < my_m; ++i)
+    V_loc[i] *= inv0;
 
   const char trT = 'T';
   const double one = 1.0, zero = 0.0;
   const int inc1 = 1;
   int m_eff = m_max;
 
-  /* Solve m_cur x m_cur Hessenberg H_m on rank 0 with right eigenvectors for exact Ritz residuals. */
+  /* Solve m_cur x m_cur Hessenberg H_m on rank 0 with right eigenvectors for
+   * exact Ritz residuals. */
   auto eval_hessenberg = [&](int m_cur, double h_next_val,
                              double ev_out[5]) -> int {
     int ok_flag = 0;
@@ -719,7 +740,8 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
             idx_max = i;
           }
           const double aim = std::abs(wi[i]);
-          if (aim > mx_im) mx_im = aim;
+          if (aim > mx_im)
+            mx_im = aim;
         }
         auto last_comp_norm = [&](int idx) -> double {
           double y = std::abs(vr[(m_cur - 1) + idx * m_cur]);
@@ -770,7 +792,8 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
       for (int i = 0; i <= j; ++i) {
         const double *vi = V_loc.data() + static_cast<size_t>(i) * my_m;
         double s = 0.0;
-        for (int r = 0; r < my_m; ++r) s += vi[r] * w_loc[r];
+        for (int r = 0; r < my_m; ++r)
+          s += vi[r] * w_loc[r];
         dh[i] = s;
       }
       part.mpi.allreduce_sum(dh.data(), j + 1);
@@ -778,26 +801,30 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
         hcol[i] += dh[i];
         const double *vi = V_loc.data() + static_cast<size_t>(i) * my_m;
         const double alpha = dh[i];
-        for (int r = 0; r < my_m; ++r) w_loc[r] -= alpha * vi[r];
+        for (int r = 0; r < my_m; ++r)
+          w_loc[r] -= alpha * vi[r];
       }
     }
-    for (int i = 0; i <= j; ++i) H[i + j * m_max] = hcol[i];
+    for (int i = 0; i <= j; ++i)
+      H[i + j * m_max] = hcol[i];
 
     double wnrm2 = 0.0;
-    for (int r = 0; r < my_m; ++r) wnrm2 += w_loc[r] * w_loc[r];
+    for (int r = 0; r < my_m; ++r)
+      wnrm2 += w_loc[r] * w_loc[r];
     part.mpi.allreduce_sum(&wnrm2, 1);
     const double h_next = std::sqrt(std::max(0.0, wnrm2));
-    if (j + 1 < m_max) H[(j + 1) + j * m_max] = h_next;
+    if (j + 1 < m_max)
+      H[(j + 1) + j * m_max] = h_next;
 
     const int m_cur = j + 1;
     const bool breakdown = (h_next < 1e-12);
-    const bool checkpoint =
-        breakdown || (m_cur == m_max) || (m_cur == 16) || (m_cur == 28) ||
-        (m_cur == 40);
+    const bool checkpoint = breakdown || (m_cur == m_max) || (m_cur == 16) ||
+                            (m_cur == 28) || (m_cur == 40);
     if (checkpoint) {
       ok_eval = eval_hessenberg(m_cur, h_next, ev_out);
       m_eff = m_cur;
-      if (breakdown) break;
+      if (breakdown)
+        break;
       if (ok_eval && ev_out[0] > 0.0 && ev_out[1] > 0.0 &&
           ev_out[3] <= 1e-3 * ev_out[0] &&
           ev_out[4] <= 1e-2 * std::max(ev_out[1], 1e-6)) {
@@ -807,12 +834,14 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
     if (j + 1 < m_max) {
       double *vnext = V_loc.data() + static_cast<size_t>(j + 1) * my_m;
       const double invh = 1.0 / h_next;
-      for (int r = 0; r < my_m; ++r) vnext[r] = w_loc[r] * invh;
+      for (int r = 0; r < my_m; ++r)
+        vnext[r] = w_loc[r] * invh;
     }
   }
 
   spec.steps = m_eff;
-  if (!ok_eval) return spec;
+  if (!ok_eval)
+    return spec;
   spec.max_ev = ev_out[0];
   spec.min_ev = ev_out[1];
   spec.max_imag = ev_out[2];
@@ -828,14 +857,16 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
   return spec;
 }
 
-bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc) {
+bool cholesky_invert_1d(const RowPartition &part, double *a_loc,
+                        double *x_loc) {
   const int P = part.mpi.nprocs;
   const int me = part.mpi.myrank;
   const int N = part.n_ao;
   const int my_r0 = part.my_row0;
   const int my_m = part.my_nrows;
   const int my_r1 = my_r0 + my_m;
-  if (N <= 0) return true;
+  if (N <= 0)
+    return true;
 
   /* Single-rank fast path: direct LAPACK dpotrf + dpotri (0.67x of 1 DGEMM). */
   if (P == 1) {
@@ -843,10 +874,13 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc) 
     const char uploL = 'L';
     int info = 0;
     dpotrf_(&uploL, &N, x_loc, &N, &info);
-    if (info != 0) return false;
+    if (info != 0)
+      return false;
     dpotri_(&uploL, &N, x_loc, &N, &info);
-    if (info != 0) return false;
-    /* Mirror lower triangle (col-major) into upper triangle -> exact symmetric row/col-major. */
+    if (info != 0)
+      return false;
+    /* Mirror lower triangle (col-major) into upper triangle -> exact symmetric
+     * row/col-major. */
     for (int j = 0; j < N; ++j) {
       for (int i = j + 1; i < N; ++i) {
         x_loc[j + static_cast<size_t>(i) * N] =
@@ -875,7 +909,8 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc) 
   const int npan = static_cast<int>(panels.size());
 
   AlignedBuf<double> Lbb_cm(static_cast<size_t>(kNbMax) * kNbMax);
-  AlignedBuf<double> panel_send(static_cast<size_t>(std::max(my_m, 1)) * kNbMax);
+  AlignedBuf<double> panel_send(static_cast<size_t>(std::max(my_m, 1)) *
+                                kNbMax);
   AlignedBuf<double> panel_full(static_cast<size_t>(N) * kNbMax);
   std::vector<int> ag_cnt(P), ag_disp(P);
 
@@ -888,9 +923,11 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc) 
 
     int info = 0;
     if (me == owner) {
-      std::memset(Lbb_cm.data(), 0, static_cast<size_t>(nb) * nb * sizeof(double));
+      std::memset(Lbb_cm.data(), 0,
+                  static_cast<size_t>(nb) * nb * sizeof(double));
       for (int i = 0; i < nb; ++i) {
-        const double *row = a_loc + static_cast<size_t>(c0 - my_r0 + i) * N + c0;
+        const double *row =
+            a_loc + static_cast<size_t>(c0 - my_r0 + i) * N + c0;
         for (int j = 0; j <= i; ++j)
           Lbb_cm[i + static_cast<size_t>(j) * nb] = row[j];
       }
@@ -901,13 +938,16 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc) 
           double *row = a_loc + static_cast<size_t>(c0 - my_r0 + i) * N + c0;
           for (int j = 0; j <= i; ++j)
             row[j] = Lbb_cm[i + static_cast<size_t>(j) * nb];
-          for (int j = i + 1; j < nb; ++j) row[j] = 0.0;
+          for (int j = i + 1; j < nb; ++j)
+            row[j] = 0.0;
         }
       }
     }
     part.mpi.bcast_int(&info, 1, owner);
-    if (info != 0) return false;
-    if (c1 >= N) continue;
+    if (info != 0)
+      return false;
+    if (c1 >= N)
+      continue;
 
     part.mpi.bcast_double(Lbb_cm.data(), nb * nb, owner);
 
@@ -993,9 +1033,11 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc) 
 
     int info = 0;
     if (me == owner) {
-      std::memset(Lbb_cm.data(), 0, static_cast<size_t>(nb) * nb * sizeof(double));
+      std::memset(Lbb_cm.data(), 0,
+                  static_cast<size_t>(nb) * nb * sizeof(double));
       for (int i = 0; i < nb; ++i) {
-        const double *row = a_loc + static_cast<size_t>(c0 - my_r0 + i) * N + c0;
+        const double *row =
+            a_loc + static_cast<size_t>(c0 - my_r0 + i) * N + c0;
         for (int j = 0; j <= i; ++j)
           Lbb_cm[i + static_cast<size_t>(j) * nb] = row[j];
       }
@@ -1006,13 +1048,16 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc) 
           double *row = a_loc + static_cast<size_t>(c0 - my_r0 + i) * N + c0;
           for (int j = 0; j <= i; ++j)
             row[j] = Lbb_cm[i + static_cast<size_t>(j) * nb];
-          for (int j = i + 1; j < nb; ++j) row[j] = 0.0;
+          for (int j = i + 1; j < nb; ++j)
+            row[j] = 0.0;
         }
       }
     }
     part.mpi.bcast_int(&info, 1, owner);
-    if (info != 0) return false;
-    if (c1 >= N) continue;
+    if (info != 0)
+      return false;
+    if (c1 >= N)
+      continue;
 
     part.mpi.bcast_double(Lbb_cm.data(), nb * nb, owner);
 
@@ -1071,13 +1116,14 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc) 
   int max_rows = 0;
   for (int r = 0; r < P; ++r)
     max_rows = std::max(max_rows, part.rank_row_count[r]);
-  AlignedBuf<double> part_slab(
-      static_cast<size_t>(std::max(max_rows, 1)) * static_cast<size_t>(N));
+  AlignedBuf<double> part_slab(static_cast<size_t>(std::max(max_rows, 1)) *
+                               static_cast<size_t>(N));
 
   for (int d = 0; d < P; ++d) {
     const int d0 = part.rank_row_disp[d];
     const int dm = part.rank_row_count[d];
-    if (dm == 0) continue;
+    if (dm == 0)
+      continue;
     const size_t cnt = static_cast<size_t>(dm) * N;
     if (my_r1 <= d0) {
       std::memset(part_slab.data(), 0, cnt * sizeof(double));
@@ -1148,7 +1194,8 @@ void import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
     const double *sp = blk_ptrs[b];
     const int rs = row_sz[b], cs = col_sz[b];
     for (int r = 0; r < rs; ++r)
-      for (int c = 0; c < cs; ++c) dp[r * cs + c] = sp[r + c * rs];
+      for (int c = 0; c < cs; ++c)
+        dp[r * cs + c] = sp[r + c * rs];
     cv[dst] += rs * cs;
   }
   part.mpi.alltoall_int(msc.data(), mrc.data(), 1);

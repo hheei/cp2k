@@ -15,7 +15,8 @@
 extern "C" {
 #endif
 
-/* Runtime controls (defaults: enabled=1, persist_ws=1, persist_thetas=1, batch=2) */
+/* Runtime controls (defaults: enabled=1, persist_ws=1, persist_thetas=1,
+ * batch=2) */
 int32_t cp2k_mlir_vdw_is_enabled(void);
 int32_t cp2k_mlir_vdw_get_persist_ws(void);
 int32_t cp2k_mlir_vdw_get_persist_thetas(void);
@@ -29,13 +30,16 @@ void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
                       double *dq0_drho, double *dq0_dgradrho);
 
 /* Fused reciprocal-space contraction vdW_energy_half (Fortran ISO_C_BINDING).
- * Return status: 0=ok, 1=unsupported dims, 2=|G| out of bounds, 3=alloc fail. */
-int32_t cp2k_mlir_vdw_energy_half(
-    int64_t nx, int64_t ny, int64_t nz, int64_t nz_h, int64_t nray_loc,
-    int64_t nray_alloc, int64_t ray_off_loc, int64_t nqs, int64_t nr_points,
-    double dk, const double *b2, double inv_N, int32_t energy_only,
-    const double *kernel, const double *d2phi_dk2, double *thetas_h_ri,
-    double *e_acc_out);
+ * Return status: 0=ok, 1=unsupported dims, 2=|G| out of bounds, 3=alloc fail.
+ */
+int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
+                                  int64_t nz_h, int64_t nray_loc,
+                                  int64_t nray_alloc, int64_t ray_off_loc,
+                                  int64_t nqs, int64_t nr_points, double dk,
+                                  const double *b2, double inv_N,
+                                  int32_t energy_only, const double *kernel,
+                                  const double *d2phi_dk2, double *thetas_h_ri,
+                                  double *e_acc_out);
 
 /* Ray-tiled forward gather used by 3-direction batched vdw_r2c_div_hpot_opt. */
 void cp2k_mlir_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,

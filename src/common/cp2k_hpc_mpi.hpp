@@ -158,8 +158,7 @@ struct MpiComm {
     }
 #endif
     if (count > 0 && sendbuf != recvbuf) {
-      std::memcpy(recvbuf, sendbuf,
-                  static_cast<size_t>(count) * sizeof(int));
+      std::memcpy(recvbuf, sendbuf, static_cast<size_t>(count) * sizeof(int));
     }
   }
 

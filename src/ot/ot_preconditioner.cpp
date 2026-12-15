@@ -65,9 +65,12 @@ struct DistInversionCost {
     const double pd = static_cast<double>(std::max(P, 1));
     const double n2 = nd * nd;
     const double n3 = n2 * nd;
-    /* Effective per-rank DGEMM throughput, bandwidth, and collective latency. */
-    const double flops_s = 80.0e9 * std::max(1.0, 0.85 * static_cast<double>(nthr));
-    const double bw_bytes_s = (P <= 1) ? 40.0e9 : std::max(6.0e9, 32.0e9 / std::sqrt(pd));
+    /* Effective per-rank DGEMM throughput, bandwidth, and collective latency.
+     */
+    const double flops_s =
+        80.0e9 * std::max(1.0, 0.85 * static_cast<double>(nthr));
+    const double bw_bytes_s =
+        (P <= 1) ? 40.0e9 : std::max(6.0e9, 32.0e9 / std::sqrt(pd));
     const double alpha_s = 1.5e-5;
     const double log2p = (P > 1) ? std::log2(pd) : 0.0;
 
@@ -82,7 +85,8 @@ struct DistInversionCost {
                (pd - 1.0) * alpha_s;
       t_sym = (8.0 * n2) / (pd * bw_bytes_s) + pd * alpha_s;
       const double npan = std::max(pd, std::ceil(nd / 128.0));
-      /* 1D row-slab Cholesky: ~3*N^3/P critical-path FLOPs + 1.5*N^2*log2(P) comm. */
+      /* 1D row-slab Cholesky: ~3*N^3/P critical-path FLOPs + 1.5*N^2*log2(P)
+       * comm. */
       t_chol = (3.0 * n3) / (pd * flops_s) +
                (1.5 * 8.0 * n2 * log2p) / bw_bytes_s +
                (2.0 * npan + pd) * log2p * alpha_s;
@@ -99,54 +103,65 @@ struct DistInversionCost {
   }
 };
 
-/* Predict exact iteration count of safe damped Pan-Reif Schulz-2 from s0 in (0,1). */
+/* Predict exact iteration count of safe damped Pan-Reif Schulz-2 from s0 in
+ * (0,1). */
 int predict_pan_reif_s2_iters(double s0, double tol, int max_iters) {
-  if (s0 <= 0.0 || !std::isfinite(s0)) return max_iters + 1;
+  if (s0 <= 0.0 || !std::isfinite(s0))
+    return max_iters + 1;
   double s = s0;
   for (int it = 1; it <= max_iters; ++it) {
     s = s * (2.0 - s);
-    if (1.0 - s < tol) return it;
+    if (1.0 - s < tol)
+      return it;
     const double accel = std::min(1.95 / (s + 1.0), 1.85);
     s = std::min(1.0, s * accel);
   }
   return max_iters + 1;
 }
 
-/* Predict iteration count of pure cubic Schulz-3 from contraction radius r0 in (0,1). */
+/* Predict iteration count of pure cubic Schulz-3 from contraction radius r0 in
+ * (0,1). */
 int predict_schulz3_iters(double r0, double tol, int max_iters) {
-  if (r0 <= 0.0) return 0;
-  if (r0 >= 1.0 || !std::isfinite(r0)) return max_iters + 1;
+  if (r0 <= 0.0)
+    return 0;
+  if (r0 >= 1.0 || !std::isfinite(r0))
+    return max_iters + 1;
   double r = r0;
   for (int it = 1; it <= max_iters; ++it) {
     r = r * r * r;
-    if (r < tol) return it;
+    if (r < tol)
+      return it;
   }
   return max_iters + 1;
 }
 
-/* Predict iteration count of pure quadratic Schulz-2 from contraction radius r0 in (0,1). */
+/* Predict iteration count of pure quadratic Schulz-2 from contraction radius r0
+ * in (0,1). */
 int predict_schulz2_iters(double r0, double tol, int max_iters) {
-  if (r0 <= 0.0) return 0;
-  if (r0 >= 1.0 || !std::isfinite(r0)) return max_iters + 1;
+  if (r0 <= 0.0)
+    return 0;
+  if (r0 >= 1.0 || !std::isfinite(r0))
+    return max_iters + 1;
   double r = r0;
   for (int it = 1; it <= max_iters; ++it) {
     r = r * r;
-    if (r < tol) return it;
+    if (r < tol)
+      return it;
   }
   return max_iters + 1;
 }
 
 } // namespace
 
-int precond_import(
-    cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
-    int n_blk_rows, const int *row_blk_size, int n_ao, int is_sym,
-    int nblk_loc, const int *row_blk, const int *col_blk,
-    const int *row_off, const int *col_off, const int *row_sz,
-    const int *col_sz, const double *const *blk_ptrs,
-    const double *full_evals, int n_occ, const double *occ_evals,
-    double energy_gap) {
-  if (!handle || n_ao <= 0 || n_blk_rows <= 0) return 0;
+int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
+                   int n_blk_rows, const int *row_blk_size, int n_ao,
+                   int is_sym, int nblk_loc, const int *row_blk,
+                   const int *col_blk, const int *row_off, const int *col_off,
+                   const int *row_sz, const int *col_sz,
+                   const double *const *blk_ptrs, const double *full_evals,
+                   int n_occ, const double *occ_evals, double energy_gap) {
+  if (!handle || n_ao <= 0 || n_blk_rows <= 0)
+    return 0;
   if (kind != CP2K_MLIR_OT_PRECOND_SINGLE && kind != CP2K_MLIR_OT_PRECOND_ALL) {
     cp2k_mlir_ot_precond_destroy(handle);
     return 0;
@@ -165,7 +180,8 @@ int precond_import(
     return 0;
   }
   if (kind == CP2K_MLIR_OT_PRECOND_ALL) {
-    if (!full_evals || !occ_evals || n_occ <= 0) return 0;
+    if (!full_evals || !occ_evals || n_occ <= 0)
+      return 0;
     if (!pc->op_trans.import_dbcsr(pc->part, is_sym, 1, 0, nblk_loc, row_blk,
                                    col_blk, row_off, col_off, row_sz, col_sz,
                                    blk_ptrs, nullptr, /*keep_plan=*/false)) {
@@ -182,23 +198,26 @@ int precond_import(
   return 1;
 }
 
-int hotelling_update(
-    cp2k_mlir_ot_precond_t **handle, int f_comm,
-    int n_blk_rows, const int *row_blk_size, int n_ao,
-    int use_guess, double norm_convergence,
-    int a_is_sym, int a_nblk_loc, const int *a_row_blk, const int *a_col_blk,
-    const int *a_row_off, const int *a_col_off, const int *a_row_sz,
-    const int *a_col_sz, const double *const *a_blk_ptrs,
-    int x_is_sym, int x_nblk_loc, const int *x_row_blk, const int *x_col_blk,
-    const int *x_row_off, const int *x_col_off, const int *x_row_sz,
-    const int *x_col_sz, double *const *x_blk_ptrs) {
-  if (!handle || n_ao <= 0 || n_ao > 12288) return 0;
+int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
+                     int n_blk_rows, const int *row_blk_size, int n_ao,
+                     int use_guess, double norm_convergence, int a_is_sym,
+                     int a_nblk_loc, const int *a_row_blk, const int *a_col_blk,
+                     const int *a_row_off, const int *a_col_off,
+                     const int *a_row_sz, const int *a_col_sz,
+                     const double *const *a_blk_ptrs, int x_is_sym,
+                     int x_nblk_loc, const int *x_row_blk, const int *x_col_blk,
+                     const int *x_row_off, const int *x_col_off,
+                     const int *x_row_sz, const int *x_col_sz,
+                     double *const *x_blk_ptrs) {
+  if (!handle || n_ao <= 0 || n_ao > 12288)
+    return 0;
 
   RowPartition part;
   part.init(f_comm, n_blk_rows, row_blk_size, n_ao);
   const size_t loc_elems =
       static_cast<size_t>(part.my_nrows) * static_cast<size_t>(n_ao);
-  if (loc_elems > 32ULL * 1024ULL * 1024ULL) return 0;
+  if (loc_elems > 32ULL * 1024ULL * 1024ULL)
+    return 0;
 
   RowSlabOp A_op;
   if (!A_op.import_dbcsr(part, a_is_sym, 0, 1, a_nblk_loc, a_row_blk, a_col_blk,
@@ -227,12 +246,14 @@ int hotelling_update(
   bool converged = false;
 
   if (!has_guess) {
-    /* Cold start: exact 1D distributed Cholesky avoids Arnoldi + multi-step ring GEMMs
-     * and stays within 3 slabs of peak memory with ~1e-15 accuracy. */
+    /* Cold start: exact 1D distributed Cholesky avoids Arnoldi + multi-step
+     * ring GEMMs and stays within 3 slabs of peak memory with ~1e-15 accuracy.
+     */
     X_loc.allocate(std::max<size_t>(loc_elems, 1), /*zero=*/false);
     converged = cholesky_invert_1d(part, A_op.dense_vals.data(), X_loc.data());
     used_cholesky = converged;
-    if (!converged) return 0;
+    if (!converged)
+      return 0;
   } else {
     if (use_cached_pc) {
       X_loc = std::move(pc->op_main.dense_vals);
@@ -267,7 +288,8 @@ int hotelling_update(
       converged = true;
     } else if (std::isfinite(res.cert_spectral_ub) &&
                res.cert_spectral_ub < 0.70) {
-      /* Inside local contraction basin (||I - X0*A||_2 <= r0 < 0.7): no Arnoldi needed! */
+      /* Inside local contraction basin (||I - X0*A||_2 <= r0 < 0.7): no Arnoldi
+       * needed! */
       const double r0 = res.cert_spectral_ub;
       const int k2 = predict_schulz2_iters(r0, tol, 20);
       const int k3 = predict_schulz3_iters(r0, tol, 15);
@@ -285,10 +307,10 @@ int hotelling_update(
     } else {
       /* Outside local basin: certify spectrum via distributed Arnoldi. */
       const ArnoldiSpectrum ar = arnoldi_extremal_1d(part, T_loc.data());
-      const bool spectrum_ok =
-          ar.valid && ar.min_ev > 0.0 && ar.max_ev_ub > 0.0 &&
-          ar.max_imag <= 0.05 * ar.max_ev &&
-          (ar.max_ev_ub / ar.min_ev) <= 1.0e4;
+      const bool spectrum_ok = ar.valid && ar.min_ev > 0.0 &&
+                               ar.max_ev_ub > 0.0 &&
+                               ar.max_imag <= 0.05 * ar.max_ev &&
+                               (ar.max_ev_ub / ar.min_ev) <= 1.0e4;
       if (!spectrum_ok) {
         alg = InvAlg::kCholesky;
       } else {
@@ -332,7 +354,8 @@ int hotelling_update(
                           ring_buf);
         mlir_axpy(loc_elems, 2.0, X_loc.data(), -1.0, tmp2_loc.data());
 
-        /* Algebraic submultiplicativity certification for single-step loose tol:
+        /* Algebraic submultiplicativity certification for single-step loose
+         * tol:
          * ||I - X_new A||_2 = ||(I - X A)^2||_2 <= cur_ub^2. */
         if (!use_pan_reif && tol >= 1e-4 && cur_ub < 0.70 &&
             cur_ub * cur_ub < 0.8 * tol) {
@@ -342,13 +365,14 @@ int hotelling_update(
 
         if (use_pan_reif) {
           tracked_min = tracked_min * (2.0 - tracked_min);
-          if (tracked_min > 0.0 && tracked_min < 0.85 &&
-              cur_ub >= 0.4 && res.frob <= prev_frob * 1.05) {
+          if (tracked_min > 0.0 && tracked_min < 0.85 && cur_ub >= 0.4 &&
+              res.frob <= prev_frob * 1.05) {
             const double accel = std::min(1.95 / (tracked_min + 1.0), 1.85);
             tracked_min = std::min(1.0, tracked_min * accel);
             double *xl = X_loc.data();
 #pragma omp parallel for schedule(static) if (loc_elems >= 16384)
-            for (size_t i = 0; i < loc_elems; ++i) xl[i] *= accel;
+            for (size_t i = 0; i < loc_elems; ++i)
+              xl[i] *= accel;
           } else {
             use_pan_reif = false;
           }
@@ -393,7 +417,8 @@ int hotelling_update(
             prow[j] += rrow[j] + (gi == j ? 1.0 : 0.0);
           }
         }
-        /* X_new = (I + R + R^2) * X -> write into T_loc, then swap into X_loc */
+        /* X_new = (I + R + R^2) * X -> write into T_loc, then swap into X_loc
+         */
         ring_dense_matmul(part, p3, X_loc.data(), T_loc.data(), ring_buf);
         std::swap(X_loc, T_loc);
 
@@ -413,16 +438,20 @@ int hotelling_update(
       }
     }
 
-    /* Release iterative workspaces before direct Cholesky fallback or symmetrization. */
+    /* Release iterative workspaces before direct Cholesky fallback or
+     * symmetrization. */
     T_loc.reset();
     tmp2_loc.reset();
     ring_buf.reset();
 
     if (!converged) {
-      /* Selected direct Cholesky or closed-loop fallback after iterative non-convergence. */
-      converged = cholesky_invert_1d(part, A_op.dense_vals.data(), X_loc.data());
+      /* Selected direct Cholesky or closed-loop fallback after iterative
+       * non-convergence. */
+      converged =
+          cholesky_invert_1d(part, A_op.dense_vals.data(), X_loc.data());
       used_cholesky = converged;
-      if (!converged) return 0;
+      if (!converged)
+        return 0;
     }
   }
 

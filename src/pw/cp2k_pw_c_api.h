@@ -24,7 +24,8 @@ extern "C" {
 
 /* ============================================================================
  * 1. Runtime Control & Cleanup
- * ============================================================================ */
+ * ============================================================================
+ */
 int32_t cp2k_mlir_pw_is_enabled(void);
 int32_t cp2k_mlir_pw_half_is_enabled(void);
 int32_t cp2k_mlir_pw_ray_xc_is_enabled(void);
@@ -35,36 +36,35 @@ void cp2k_mlir_pw_finalize(void);
 
 /* ============================================================================
  * 2. Persistent Distributed Plane-FFT Plan Handle (opaque int32 handle >= 0)
- * ============================================================================ */
+ * ============================================================================
+ */
 int32_t cp2k_mlir_pw_plan_ensure(
     int32_t grid_id, int32_t nx, int32_t ny, int32_t nz, int32_t nx_loc,
-    int32_t np, int32_t my_pos, int32_t max_nray,
-    const int32_t *yzp, const int32_t *nyzray,
-    const int32_t *x_start, const int32_t *x_cnt,
+    int32_t np, int32_t my_pos, int32_t max_nray, const int32_t *yzp,
+    const int32_t *nyzray, const int32_t *x_start, const int32_t *x_cnt,
     int32_t grid_span, int32_t spherical, int32_t ngpts, const int32_t *g_hat,
     int32_t plan_style, int32_t want_half, int32_t *out_is_half);
 
-void cp2k_mlir_pw_get_mpi_bufs(
-    int32_t handle, int32_t use_half,
-    void **rr_buf, int64_t *rr_len,
-    void **sb_buf, int64_t *sb_len,
-    int32_t *fw_scount, int32_t *fw_sdispl,
-    int32_t *fw_rcount, int32_t *fw_rdispl,
-    int32_t *bw_scount, int32_t *bw_sdispl,
-    int32_t *bw_rcount, int32_t *bw_rdispl);
+void cp2k_mlir_pw_get_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
+                               int64_t *rr_len, void **sb_buf, int64_t *sb_len,
+                               int32_t *fw_scount, int32_t *fw_sdispl,
+                               int32_t *fw_rcount, int32_t *fw_rdispl,
+                               int32_t *bw_scount, int32_t *bw_sdispl,
+                               int32_t *bw_rcount, int32_t *bw_rdispl);
 
 /* ============================================================================
  * 3. Distributed Real (r3d <-> c1d) 3D FFT Stages (True 2x1D R2C/C2R + Half-Z)
- * ============================================================================ */
+ * ============================================================================
+ */
 void cp2k_mlir_pw_r3d_yz_fw_pack(int32_t handle, const double *r3d);
-void cp2k_mlir_pw_r3d_x_fw_gather(int32_t handle, double scale,
-                                  double *pw_c1d);
+void cp2k_mlir_pw_r3d_x_fw_gather(int32_t handle, double scale, double *pw_c1d);
 void cp2k_mlir_pw_r3d_scatter_x_bw(int32_t handle, const double *pw_c1d);
 void cp2k_mlir_pw_r3d_yz_bw_unpack(int32_t handle, double *r3d);
 
 /* ============================================================================
  * 4. Distributed Complex (c3d <-> c1d) 3D FFT Stages (Cache-Local 2x1D C2C)
- * ============================================================================ */
+ * ============================================================================
+ */
 void cp2k_mlir_pw_c3d_yz_fw_pack(int32_t handle, const double *c3d);
 void cp2k_mlir_pw_c3d_x_fw(int32_t handle, double *gin);
 void cp2k_mlir_pw_c3d_x_bw(int32_t handle, const double *gin);
@@ -72,45 +72,50 @@ void cp2k_mlir_pw_c3d_yz_bw_unpack(int32_t handle, double *c3d);
 
 /* ============================================================================
  * 5. Fused Ray-Space Spin-Paired XC Gradient & Divergence
- * ============================================================================ */
-void cp2k_mlir_pw_pair_yz_fw_pack(int32_t handle,
-                                  const double *a, const double *b,
-                                  double sa, double sb);
-void cp2k_mlir_pw_pair_scaled_yz_fw_pack(int32_t handle,
-                                         const double *a, const double *b,
-                                         const double *scale_a,
-                                         const double *scale_b,
-                                         double sa, double sb);
-void cp2k_mlir_pw_xc_div_post_yz_fw_pack(
-    int32_t handle, int32_t is_first, int32_t has_tot, double drho_cutoff,
-    double *da, const double *na, double *db, const double *nb,
-    double *dt, const double *nt, const double *dra, const double *drb);
+ * ============================================================================
+ */
+void cp2k_mlir_pw_pair_yz_fw_pack(int32_t handle, const double *a,
+                                  const double *b, double sa, double sb);
+void cp2k_mlir_pw_pair_scaled_yz_fw_pack(int32_t handle, const double *a,
+                                         const double *b, const double *scale_a,
+                                         const double *scale_b, double sa,
+                                         double sb);
+void cp2k_mlir_pw_xc_div_post_yz_fw_pack(int32_t handle, int32_t is_first,
+                                         int32_t has_tot, double drho_cutoff,
+                                         double *da, const double *na,
+                                         double *db, const double *nb,
+                                         double *dt, const double *nt,
+                                         const double *dra, const double *drb);
 void cp2k_mlir_pw_ray_x_fw_store(int32_t handle, double scale);
-void cp2k_mlir_pw_ray_derive_x_bw(int32_t handle, int32_t dir0,
-                                  double b_dir, int32_t nyq);
+void cp2k_mlir_pw_ray_derive_x_bw(int32_t handle, int32_t dir0, double b_dir,
+                                  int32_t nyq);
 void cp2k_mlir_pw_ray_x_fw_derive_accum(int32_t handle, int32_t dir0,
-                                        double b_dir, int32_t nyq,
-                                        double scale, int32_t accum);
+                                        double b_dir, int32_t nyq, double scale,
+                                        int32_t accum);
 void cp2k_mlir_pw_ray_x_bw_from_store(int32_t handle);
 void cp2k_mlir_pw_pair_yz_bw_unpack(int32_t handle, double *a, double *b,
                                     int32_t add_mode);
 
 /* ============================================================================
  * 5b. Fused Ray-Space RKS XC Gradient & Divergence (Half-Z R2C/C2R)
- * ============================================================================ */
+ * ============================================================================
+ */
 void cp2k_mlir_pw_r3d_scatter_store(int32_t handle, const double *pw_c1d);
 void cp2k_mlir_pw_ray_x_fw_store_rks(int32_t handle, double scale);
 void cp2k_mlir_pw_ray_derive_x_bw_rks(int32_t handle, int32_t dir0,
                                       double b_dir, int32_t nyq);
-void cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(
-    int32_t handle, double *dz, const double *dx, const double *dy,
-    double *norm_drho, int32_t has_tot, double *tx, double *ty, double *tz);
-void cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(
-    int32_t handle, int32_t is_first, double drho_cutoff,
-    double *dt, const double *nt, const double *drho);
-void cp2k_mlir_pw_ray_x_fw_derive_accum_rks(
-    int32_t handle, int32_t dir0, double b_dir, int32_t nyq,
-    double scale, int32_t accum);
+void cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(int32_t handle, double *dz,
+                                             const double *dx, const double *dy,
+                                             double *norm_drho, int32_t has_tot,
+                                             double *tx, double *ty,
+                                             double *tz);
+void cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(int32_t handle, int32_t is_first,
+                                             double drho_cutoff, double *dt,
+                                             const double *nt,
+                                             const double *drho);
+void cp2k_mlir_pw_ray_x_fw_derive_accum_rks(int32_t handle, int32_t dir0,
+                                            double b_dir, int32_t nyq,
+                                            double scale, int32_t accum);
 void cp2k_mlir_pw_ray_x_bw_from_store_rks(int32_t handle);
 void cp2k_mlir_pw_r3d_yz_bw_unpack_add(int32_t handle, double *r3d);
 
@@ -123,43 +128,39 @@ void cp2k_mlir_pw_axpy_c1d_gidx(int64_t ng, double alpha, int32_t mode,
 
 /* ============================================================================
  * 6. MLIR-Backed G-Space Derivatives & General Scatter/Gather Helpers
- * ============================================================================ */
+ * ============================================================================
+ */
 void cp2k_mlir_pw_derive_gvec(int64_t ng, const double *g_vec,
-                              const double *z_in, double *z_out,
-                              double alpha, int32_t accum);
+                              const double *z_in, double *z_out, double alpha,
+                              int32_t accum);
 void cp2k_mlir_pw_derive_strided(int64_t ng, int32_t dir0, const double *g3,
                                  const double *z_in, double *z_out,
                                  double alpha, int32_t accum);
 
 /* ============================================================================
  * 7. 3D Box & Halo Kernels for RS <-> PW Transfers
- * ============================================================================ */
-void cp2k_mlir_pack_3d_box_dp(const double *src,
-                              int32_t nx_s, int32_t ny_s,
-                              int32_t x0, int32_t y0, int32_t z0,
-                              int32_t bx, int32_t by, int32_t bz,
-                              double *dst);
-void cp2k_mlir_unpack_3d_box_dp(const double *src,
-                                double *dst,
-                                int32_t nx_d, int32_t ny_d,
-                                int32_t x0, int32_t y0, int32_t z0,
-                                int32_t bx, int32_t by, int32_t bz);
-void cp2k_mlir_unpack_add_3d_box_dp(const double *src,
-                                    double *dst,
-                                    int32_t nx_d, int32_t ny_d,
-                                    int32_t x0, int32_t y0, int32_t z0,
-                                    int32_t bx, int32_t by, int32_t bz);
-void cp2k_mlir_copy_3d_box_dp(const double *src,
-                              int32_t nx_s, int32_t ny_s,
+ * ============================================================================
+ */
+void cp2k_mlir_pack_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s,
+                              int32_t x0, int32_t y0, int32_t z0, int32_t bx,
+                              int32_t by, int32_t bz, double *dst);
+void cp2k_mlir_unpack_3d_box_dp(const double *src, double *dst, int32_t nx_d,
+                                int32_t ny_d, int32_t x0, int32_t y0,
+                                int32_t z0, int32_t bx, int32_t by, int32_t bz);
+void cp2k_mlir_unpack_add_3d_box_dp(const double *src, double *dst,
+                                    int32_t nx_d, int32_t ny_d, int32_t x0,
+                                    int32_t y0, int32_t z0, int32_t bx,
+                                    int32_t by, int32_t bz);
+void cp2k_mlir_copy_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s,
                               int32_t sx0, int32_t sy0, int32_t sz0,
-                              double *dst,
-                              int32_t nx_d, int32_t ny_d,
-                              int32_t dx0, int32_t dy0, int32_t dz0,
-                              int32_t bx, int32_t by, int32_t bz);
+                              double *dst, int32_t nx_d, int32_t ny_d,
+                              int32_t dx0, int32_t dy0, int32_t dz0, int32_t bx,
+                              int32_t by, int32_t bz);
 
 /* ============================================================================
  * 8. MLIR-Backed Real/Complex Pack-Unpack Kernels (used by pw_copy_kernels.c)
- * ============================================================================ */
+ * ============================================================================
+ */
 void cp2k_mlir_pw_r2c(int64_t n, const double *src, double *dst_ri);
 void cp2k_mlir_pw_c2r(int64_t n, const double *src_ri, double *dst);
 void cp2k_mlir_pw_pack_pair(int64_t n, const double *a, const double *b,
@@ -167,8 +168,8 @@ void cp2k_mlir_pw_pack_pair(int64_t n, const double *a, const double *b,
 void cp2k_mlir_pw_pack_pair_scaled(int64_t n, const double *a, const double *b,
                                    const double *scale_a, const double *scale_b,
                                    double sa, double sb, double *dst_ri);
-void cp2k_mlir_pw_unpack_pair(int64_t n, const double *src_ri,
-                              double *a, double *b, int32_t add_mode);
+void cp2k_mlir_pw_unpack_pair(int64_t n, const double *src_ri, double *a,
+                              double *b, int32_t add_mode);
 void cp2k_mlir_pw_ig_mul_ortho_local(int64_t ng, const double *g_nyq,
                                      const double *z_in_ri, double *z_out_ri,
                                      int32_t accum);

@@ -8,8 +8,8 @@
 /*  Decoupled from OT physics: partitioning, DBCSR import/scatter, adaptive   */
 /*  dense/BSR SpMM, ring-pipelined dense GEMM, symmetrization, and Arnoldi.   */
 /*----------------------------------------------------------------------------*/
-#ifndef CP2K_OT_DISTRIBUTED_OPS_HPP
-#define CP2K_OT_DISTRIBUTED_OPS_HPP
+#ifndef OT_DISTRIBUTED_OPS_HPP
+#define OT_DISTRIBUTED_OPS_HPP
 
 #include "../common/cp2k_hpc_mpi.hpp"
 #include "../common/cp2k_hpc_runtime.hpp"
@@ -117,23 +117,25 @@ struct RowSlabOp {
 
 /* Exact norms of residual R = I - T for distributed 1D row-slab T. */
 struct ResidualNorms {
-  double frob = 0.0;             /* ||I - T||_F */
-  double inf_norm = 0.0;         /* ||I - T||_inf = max_i sum_j |R_ij| */
-  double one_norm = 0.0;         /* ||I - T||_1   = max_j sum_i |R_ij| */
-  double max_elem = 0.0;         /* max_{i,j} |R_ij| */
-  double cert_spectral_ub = 0.0; /* min(||R||_F, sqrt(||R||_1 ||R||_inf)) >= ||R||_2 */
+  double frob = 0.0;     /* ||I - T||_F */
+  double inf_norm = 0.0; /* ||I - T||_inf = max_i sum_j |R_ij| */
+  double one_norm = 0.0; /* ||I - T||_1   = max_j sum_i |R_ij| */
+  double max_elem = 0.0; /* max_{i,j} |R_ij| */
+  double cert_spectral_ub =
+      0.0; /* min(||R||_F, sqrt(||R||_1 ||R||_inf)) >= ||R||_2 */
 };
 
 /* Certified extremal spectrum summary from distributed 1D Arnoldi on T. */
 struct ArnoldiSpectrum {
-  double min_ev = 0.0;        /* min Re(theta_i) */
-  double max_ev = 0.0;        /* max Re(theta_i) */
-  double max_ev_ub = 0.0;     /* certified upper bound <= min(||T||_inf, ||T||_F) */
-  double max_imag = 0.0;      /* max |Im(theta_i)| */
-  double max_ritz_res = 0.0;  /* ||T u_max - theta_max u_max||_2 = h_{m+1,m}|e_m^T y| */
-  double min_ritz_res = 0.0;  /* ||T u_min - theta_min u_min||_2 */
-  double inf_norm = 0.0;      /* ||T||_inf */
-  double frob_norm = 0.0;     /* ||T||_F */
+  double min_ev = 0.0;    /* min Re(theta_i) */
+  double max_ev = 0.0;    /* max Re(theta_i) */
+  double max_ev_ub = 0.0; /* certified upper bound <= min(||T||_inf, ||T||_F) */
+  double max_imag = 0.0;  /* max |Im(theta_i)| */
+  double max_ritz_res =
+      0.0; /* ||T u_max - theta_max u_max||_2 = h_{m+1,m}|e_m^T y| */
+  double min_ritz_res = 0.0; /* ||T u_min - theta_min u_min||_2 */
+  double inf_norm = 0.0;     /* ||T||_inf */
+  double frob_norm = 0.0;    /* ||T||_F */
   int steps = 0;
   bool valid = false;
 };
@@ -149,7 +151,8 @@ ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc);
 /* Symmetrize 1D row-slab dense matrix: X_loc <- 0.5 * (X_loc + X_loc^T). */
 void symmetrize_1d_row_slab(const RowPartition &part, double *x_loc);
 
-/* Distributed Arnoldi extremal eigenvalue estimator with Ritz residual bounds. */
+/* Distributed Arnoldi extremal eigenvalue estimator with Ritz residual bounds.
+ */
 ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
                                     const double *t_loc);
 
@@ -172,4 +175,4 @@ void scatter_slab_to_dbcsr_blocks(const RowPartition &part, const double *xl,
 
 } // namespace cp2k::ot
 
-#endif /* CP2K_OT_DISTRIBUTED_OPS_HPP */
+#endif /* OT_DISTRIBUTED_OPS_HPP */

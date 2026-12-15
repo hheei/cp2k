@@ -6,8 +6,8 @@
 /*----------------------------------------------------------------------------*/
 /*  Distributed PW Plane-FFT Plan, Geometry Tables, & Explicit LRU Registry   */
 /*----------------------------------------------------------------------------*/
-#ifndef CP2K_PW_FFT_PLAN_HPP
-#define CP2K_PW_FFT_PLAN_HPP
+#ifndef PW_FFT_PLAN_HPP
+#define PW_FFT_PLAN_HPP
 
 #include "../common/cp2k_hpc_runtime.hpp"
 
@@ -54,7 +54,8 @@ public:
   }
 
   void reset() noexcept {
-    if (ptr_) fftw_free(ptr_);
+    if (ptr_)
+      fftw_free(ptr_);
     ptr_ = nullptr;
     len_ = 0;
   }
@@ -64,11 +65,13 @@ public:
     const size_t n = count > 0 ? count : 1;
     ptr_ = static_cast<T *>(fftw_malloc(n * sizeof(T)));
     len_ = ptr_ ? count : 0;
-    if (ptr_ && zero) std::memset(ptr_, 0, n * sizeof(T));
+    if (ptr_ && zero)
+      std::memset(ptr_, 0, n * sizeof(T));
   }
 
   void ensure(size_t count) noexcept {
-    if (!ptr_ || len_ < count) allocate(count, false);
+    if (!ptr_ || len_ < count)
+      allocate(count, false);
   }
 
   T *data() noexcept { return ptr_; }
@@ -102,7 +105,8 @@ public:
   }
 
   void reset(fftw_plan p = nullptr) noexcept {
-    if (plan_) fftw_destroy_plan(plan_);
+    if (plan_)
+      fftw_destroy_plan(plan_);
     plan_ = p;
   }
 
@@ -118,12 +122,14 @@ public:
   explicit FftwSingleThreadGuard(int saved_nth) noexcept
       : saved_nth_(saved_nth) {
 #if defined(CP2K_PW_HAVE_FFTW_THREADS) && defined(_OPENMP)
-    if (saved_nth_ > 1) fftw_plan_with_nthreads(1);
+    if (saved_nth_ > 1)
+      fftw_plan_with_nthreads(1);
 #endif
   }
   ~FftwSingleThreadGuard() {
 #if defined(CP2K_PW_HAVE_FFTW_THREADS) && defined(_OPENMP)
-    if (saved_nth_ > 1) fftw_plan_with_nthreads(saved_nth_);
+    if (saved_nth_ > 1)
+      fftw_plan_with_nthreads(saved_nth_);
 #endif
   }
   FftwSingleThreadGuard(const FftwSingleThreadGuard &) = delete;
@@ -199,26 +205,28 @@ struct PwPlan {
   std::vector<PwThrWs> thr;
 };
 
-/* Thread-safe LRU cache owning all active PwPlan instances (no naked globals). */
+/* Thread-safe LRU cache owning all active PwPlan instances (no naked globals).
+ */
 class PwPlanRegistry {
 public:
   static PwPlanRegistry &instance() noexcept;
 
-  int32_t ensure_plan(
-      int32_t grid_id, int32_t nx, int32_t ny, int32_t nz, int32_t nx_loc,
-      int32_t np, int32_t my_pos, int32_t max_nray, const int32_t *yzp,
-      const int32_t *nyzray, const int32_t *x_start, const int32_t *x_cnt,
-      int32_t grid_span, int32_t spherical, int32_t ngpts,
-      const int32_t *g_hat, int32_t plan_style, int32_t want_half,
-      int32_t *out_is_half);
+  int32_t ensure_plan(int32_t grid_id, int32_t nx, int32_t ny, int32_t nz,
+                      int32_t nx_loc, int32_t np, int32_t my_pos,
+                      int32_t max_nray, const int32_t *yzp,
+                      const int32_t *nyzray, const int32_t *x_start,
+                      const int32_t *x_cnt, int32_t grid_span,
+                      int32_t spherical, int32_t ngpts, const int32_t *g_hat,
+                      int32_t plan_style, int32_t want_half,
+                      int32_t *out_is_half);
 
   PwPlan &get(int32_t handle) noexcept { return plans_[handle]; }
 
-  void get_mpi_bufs(
-      int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
-      void **sb_buf, int64_t *sb_len, int32_t *fw_scount, int32_t *fw_sdispl,
-      int32_t *fw_rcount, int32_t *fw_rdispl, int32_t *bw_scount,
-      int32_t *bw_sdispl, int32_t *bw_rcount, int32_t *bw_rdispl) noexcept;
+  void get_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
+                    int64_t *rr_len, void **sb_buf, int64_t *sb_len,
+                    int32_t *fw_scount, int32_t *fw_sdispl, int32_t *fw_rcount,
+                    int32_t *fw_rdispl, int32_t *bw_scount, int32_t *bw_sdispl,
+                    int32_t *bw_rcount, int32_t *bw_rdispl) noexcept;
 
   void ensure_r2c_plans(PwPlan &p);
   void ensure_c2c_plans(PwPlan &p);
@@ -238,4 +246,4 @@ private:
 
 } // namespace cp2k::pw
 
-#endif /* CP2K_PW_FFT_PLAN_HPP */
+#endif /* PW_FFT_PLAN_HPP */

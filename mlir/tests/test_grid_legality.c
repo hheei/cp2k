@@ -67,11 +67,13 @@ static void ref_cab_cxyz(int do_col, int la_max, int la_min, int lb_max,
           int lxa_min = imax_i(la_min - lza - lya, 0);
           for (int lxb = lxb_min; lxb <= lb_max - lzb - lyb; lxb++)
             for (int lxa = lxa_min; lxa <= la_max - lza - lya; lxa++) {
-              int cab_idx = coset_ref(lxb, lyb, lzb) * n1 + coset_ref(lxa, lya, lza);
+              int cab_idx =
+                  coset_ref(lxb, lyb, lzb) * n1 + coset_ref(lxa, lya, lza);
               for (int lzp = 0; lzp <= lza + lzb; lzp++)
                 for (int lyp = 0; lyp <= lya + lyb; lyp++)
                   for (int lxp = 0; lxp <= lxa + lxb; lxp++) {
-                    double p = alpha[0][lxb][lxa][lxp] * alpha[1][lyb][lya][lyp] *
+                    double p = alpha[0][lxb][lxa][lxp] *
+                               alpha[1][lyb][lya][lyp] *
                                alpha[2][lzb][lza][lzp] * prefactor;
                     int cxyz_idx = lzp * lp1 * lp1 + lyp * lp1 + lxp;
                     if (do_col)
@@ -165,54 +167,71 @@ int main(void) {
   const double pref = 0.873;
 
   double max_cab_err = 0.0, max_adj_cab = 0.0;
-  /* 1. Exhaustive (la_max, lb_max) in [0..4]^2 + non-zero la_min/lb_min + adjointness */
+  /* 1. Exhaustive (la_max, lb_max) in [0..4]^2 + non-zero la_min/lb_min +
+   * adjointness */
   for (int la = 0; la <= 4; ++la) {
     for (int lb = 0; lb <= 4; ++lb) {
       int n1 = ncoset_ref(la), n2 = ncoset_ref(lb), lp = la + lb, lp1 = lp + 1;
       int cxyz_len = lp1 * lp1 * lp1;
-      for (int la_min = 0; la_min <= la; la_min = (la_min == 0 && la > 0) ? la : la + 1) {
-        for (int lb_min = 0; lb_min <= lb; lb_min = (lb_min == 0 && lb > 0) ? lb : lb + 1) {
+      for (int la_min = 0; la_min <= la;
+           la_min = (la_min == 0 && la > 0) ? la : la + 1) {
+        for (int lb_min = 0; lb_min <= lb;
+             lb_min = (lb_min == 0 && lb > 0) ? lb : lb + 1) {
           double cab_in[n2 * n1], cxyz_in[cxyz_len];
           double cxyz_ref[cxyz_len], cxyz_mlr[cxyz_len];
           double cab_ref[n2 * n1], cab_mlr[n2 * n1];
           for (int i = 0; i < n2 * n1; ++i) {
             cab_in[i] = 0.25 * sin(0.73 * i + 0.1 * la + 0.2 * lb);
-            cab_ref[i] = cab_mlr[i] = 0.05 * cos(0.31 * i); /* pre-existing non-zero! */
+            cab_ref[i] = cab_mlr[i] =
+                0.05 * cos(0.31 * i); /* pre-existing non-zero! */
           }
           for (int i = 0; i < cxyz_len; ++i) {
             cxyz_in[i] = 0.25 * cos(0.57 * i + 0.3);
-            cxyz_ref[i] = cxyz_mlr[i] = 0.03 * sin(0.41 * i); /* pre-existing non-zero! */
+            cxyz_ref[i] = cxyz_mlr[i] =
+                0.03 * sin(0.41 * i); /* pre-existing non-zero! */
           }
-          ref_cab_cxyz(1, la, la_min, lb, lb_min, pref, ra, rb, rp, cab_in, cxyz_ref);
-          bool ok_c = cp2k_mlir_grid_cab_to_cxyz(la, la_min, lb, lb_min, pref, ra, rb, rp, cab_in, cxyz_mlr);
+          ref_cab_cxyz(1, la, la_min, lb, lb_min, pref, ra, rb, rp, cab_in,
+                       cxyz_ref);
+          bool ok_c = cp2k_mlir_grid_cab_to_cxyz(la, la_min, lb, lb_min, pref,
+                                                 ra, rb, rp, cab_in, cxyz_mlr);
           assert(ok_c);
           for (int i = 0; i < cxyz_len; ++i) {
             double e = fabs(cxyz_ref[i] - cxyz_mlr[i]);
-            if (e > max_cab_err) max_cab_err = e;
+            if (e > max_cab_err)
+              max_cab_err = e;
           }
-          ref_cab_cxyz(0, la, la_min, lb, lb_min, pref, ra, rb, rp, cab_ref, cxyz_in);
-          bool ok_i = cp2k_mlir_grid_cxyz_to_cab(la, la_min, lb, lb_min, pref, ra, rb, rp, cab_mlr, cxyz_in);
+          ref_cab_cxyz(0, la, la_min, lb, lb_min, pref, ra, rb, rp, cab_ref,
+                       cxyz_in);
+          bool ok_i = cp2k_mlir_grid_cxyz_to_cab(la, la_min, lb, lb_min, pref,
+                                                 ra, rb, rp, cab_mlr, cxyz_in);
           assert(ok_i);
           for (int i = 0; i < n2 * n1; ++i) {
             double e = fabs(cab_ref[i] - cab_mlr[i]);
-            if (e > max_cab_err) max_cab_err = e;
+            if (e > max_cab_err)
+              max_cab_err = e;
           }
           /* Adjointness <A x, y> == <x, A^T y> */
           double ax[cxyz_len], aty[n2 * n1];
           memset(ax, 0, sizeof(ax));
           memset(aty, 0, sizeof(aty));
-          cp2k_mlir_grid_cab_to_cxyz(la, la_min, lb, lb_min, pref, ra, rb, rp, cab_in, ax);
-          cp2k_mlir_grid_cxyz_to_cab(la, la_min, lb, lb_min, pref, ra, rb, rp, aty, cxyz_in);
+          cp2k_mlir_grid_cab_to_cxyz(la, la_min, lb, lb_min, pref, ra, rb, rp,
+                                     cab_in, ax);
+          cp2k_mlir_grid_cxyz_to_cab(la, la_min, lb, lb_min, pref, ra, rb, rp,
+                                     aty, cxyz_in);
           double lhs = 0.0, rhs = 0.0;
-          for (int i = 0; i < cxyz_len; ++i) lhs += ax[i] * cxyz_in[i];
-          for (int i = 0; i < n2 * n1; ++i) rhs += cab_in[i] * aty[i];
+          for (int i = 0; i < cxyz_len; ++i)
+            lhs += ax[i] * cxyz_in[i];
+          for (int i = 0; i < n2 * n1; ++i)
+            rhs += cab_in[i] * aty[i];
           double ae = fabs(lhs - rhs);
-          if (ae > max_adj_cab) max_adj_cab = ae;
+          if (ae > max_adj_cab)
+            max_adj_cab = ae;
         }
       }
     }
   }
-  printf("[PASS] cab<->cxyz (25 pairs x lmin, pre-accum + adjoint): max_err=%.2e, max_adj_err=%.2e\n",
+  printf("[PASS] cab<->cxyz (25 pairs x lmin, pre-accum + adjoint): "
+         "max_err=%.2e, max_adj_err=%.2e\n",
          max_cab_err, max_adj_cab);
   assert(max_cab_err < 1e-13 && max_adj_cab < 1e-13);
 
@@ -222,7 +241,8 @@ int main(void) {
     int lp1 = lp + 1, stride = 25;
     int cxyz_len = lp1 * lp1 * lp1, cxy_len = lp1 * lp1 * 2;
     double polz[lp1 * stride];
-    for (int i = 0; i < lp1 * stride; ++i) polz[i] = 0.4 * sin(0.37 * i + 0.2);
+    for (int i = 0; i < lp1 * stride; ++i)
+      polz[i] = 0.4 * sin(0.37 * i + 0.2);
     double cxyz_in[cxyz_len], cxy_in[cxy_len];
     double cxy_ref[cxy_len], cxy_mlr[cxy_len];
     double cxyz_ref[cxyz_len], cxyz_mlr[cxyz_len];
@@ -233,22 +253,27 @@ int main(void) {
     for (int i = 0; i < cxy_len; ++i) {
       cxy_in[i] = 0.3 * sin(0.53 * i + 0.2);
       cxy_ref[i] = 0.0;
-      cxy_mlr[i] = 999.0; /* intentionally dirty to prove col overwrites all active slots! */
+      cxy_mlr[i] = 999.0; /* intentionally dirty to prove col overwrites all
+                             active slots! */
     }
     ref_z2xy(1, lp, 3, 19, stride, polz, cxyz_in, cxy_ref);
-    assert(cp2k_mlir_grid_cxyz_to_cxy_col(lp, 3, 19, stride, polz, cxyz_in, cxy_mlr));
+    assert(cp2k_mlir_grid_cxyz_to_cxy_col(lp, 3, 19, stride, polz, cxyz_in,
+                                          cxy_mlr));
     for (int ly = 0; ly <= lp; ++ly)
       for (int lx = 0; lx <= lp - ly; ++lx)
         for (int s = 0; s < 2; ++s) {
           int idx = ly * lp1 * 2 + lx * 2 + s;
           double e = fabs(cxy_ref[idx] - cxy_mlr[idx]);
-          if (e > max_z2xy_err) max_z2xy_err = e;
+          if (e > max_z2xy_err)
+            max_z2xy_err = e;
         }
     ref_z2xy(0, lp, 3, 19, stride, polz, cxyz_ref, cxy_in);
-    assert(cp2k_mlir_grid_cxy_to_cxyz_int(lp, 3, 19, stride, polz, cxy_in, cxyz_mlr));
+    assert(cp2k_mlir_grid_cxy_to_cxyz_int(lp, 3, 19, stride, polz, cxy_in,
+                                          cxyz_mlr));
     for (int i = 0; i < cxyz_len; ++i) {
       double e = fabs(cxyz_ref[i] - cxyz_mlr[i]);
-      if (e > max_z2xy_err) max_z2xy_err = e;
+      if (e > max_z2xy_err)
+        max_z2xy_err = e;
     }
     /* Adjointness */
     double ax[cxy_len], aty[cxyz_len];
@@ -263,15 +288,19 @@ int main(void) {
           int idx = ly * lp1 * 2 + lx * 2 + s;
           lhs += ax[idx] * cxy_in[idx];
         }
-    for (int i = 0; i < cxyz_len; ++i) rhs += cxyz_in[i] * aty[i];
+    for (int i = 0; i < cxyz_len; ++i)
+      rhs += cxyz_in[i] * aty[i];
     double ae = fabs(lhs - rhs);
-    if (ae > max_adj_z2xy) max_adj_z2xy = ae;
+    if (ae > max_adj_z2xy)
+      max_adj_z2xy = ae;
   }
-  printf("[PASS] cxyz<->cxy (lp=0..6, dirty-cxy overwrite + adjoint): max_err=%.2e, max_adj_err=%.2e\n",
+  printf("[PASS] cxyz<->cxy (lp=0..6, dirty-cxy overwrite + adjoint): "
+         "max_err=%.2e, max_adj_err=%.2e\n",
          max_z2xy_err, max_adj_z2xy);
   assert(max_z2xy_err < 1e-13 && max_adj_z2xy < 1e-13);
 
-  /* 3. Per-k1-plane fused masked cxy<->grid across wrapped & aliased grids + adjointness */
+  /* 3. Per-k1-plane fused masked cxy<->grid across wrapped & aliased grids +
+   * adjointness */
   double max_fg_err = 0.0, max_adj_fg = 0.0;
   const int grid_cases[3][3] = {
       {20, 2, 11},  /* heavy periodic x-wrap (cmax=11 on 20^3) */
@@ -279,16 +308,19 @@ int main(void) {
       {48, 20, 12}, /* non-wrapping varied spans */
   };
   for (int gc = 0; gc < 3; ++gc) {
-    int gn = grid_cases[gc][0], ctr = grid_cases[gc][1], cmax = grid_cases[gc][2];
+    int gn = grid_cases[gc][0], ctr = grid_cases[gc][1],
+        cmax = grid_cases[gc][2];
     int stride = 2 * cmax + 1, pl = gn * gn, gtot = gn * gn * gn;
     int mapx[stride], mapy[stride], secx[stride];
     for (int k = -cmax; k <= cmax; ++k) {
       int v = (ctr + k) % gn;
-      if (v < 0) v += gn;
+      if (v < 0)
+        v += gn;
       mapx[k + cmax] = mapy[k + cmax] = v;
     }
     for (int k = stride - 1; k >= 0; --k)
-      secx[k] = (k == stride - 1 || mapx[k] != mapx[k + 1] - 1) ? 0 : secx[k + 1] + 1;
+      secx[k] =
+          (k == stride - 1 || mapx[k] != mapx[k + 1] - 1) ? 0 : secx[k + 1] + 1;
     int jstart = -(cmax - 2), nj = 1 - jstart;
     int sb_lb[nj];
     for (int ji = 0; ji < nj; ++ji) {
@@ -297,7 +329,10 @@ int main(void) {
       int rad = (r2 > 0) ? (int)sqrt((double)r2) : 0;
       sb_lb[ji] = -rad;
     }
-    int kg1 = mapy[0], kg2 = (gc == 1) ? kg1 : mapy[stride - 1]; /* test explicit kg1==kg2 aliasing! */
+    int kg1 = mapy[0],
+        kg2 = (gc == 1)
+                  ? kg1
+                  : mapy[stride - 1]; /* test explicit kg1==kg2 aliasing! */
     for (int lp = 0; lp <= 6; ++lp) {
       int lp1 = lp + 1, cxy_len = lp1 * lp1 * 2;
       double *polx = malloc((size_t)(lp1 * stride) * sizeof(double));
@@ -326,19 +361,21 @@ int main(void) {
         for (int is = lb; is <= ub; ++is) {
           int istop = (is + secx[is + cmax] < ub) ? is + secx[is + cmax] : ub;
           int ig = mapx[is + cmax];
-          ref_cxy_grid(0, lp, poly, j1 + cmax, j2 + cmax, &polx[is + cmax], stride,
-                       &g_in[kg1 * pl + jg1 * gn + ig], &g_in[kg2 * pl + jg1 * gn + ig],
-                       &g_in[kg1 * pl + jg2 * gn + ig], &g_in[kg2 * pl + jg2 * gn + ig],
-                       istop - is + 1, cxy_ref);
+          ref_cxy_grid(
+              0, lp, poly, j1 + cmax, j2 + cmax, &polx[is + cmax], stride,
+              &g_in[kg1 * pl + jg1 * gn + ig], &g_in[kg2 * pl + jg1 * gn + ig],
+              &g_in[kg1 * pl + jg2 * gn + ig], &g_in[kg2 * pl + jg2 * gn + ig],
+              istop - is + 1, cxy_ref);
           is = istop;
         }
       }
-      assert(cp2k_mlir_grid_plane_int(lp, polx, poly, mapx, mapy, secx, sb_lb,
-                                      jstart, cmax, stride, gn, (int64_t)kg1 * pl,
-                                      (int64_t)kg2 * pl, g_in, cxy_mlr));
+      assert(cp2k_mlir_grid_plane_int(
+          lp, polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax, stride, gn,
+          (int64_t)kg1 * pl, (int64_t)kg2 * pl, g_in, cxy_mlr));
       for (int i = 0; i < cxy_len; ++i) {
         double e = fabs(cxy_ref[i] - cxy_mlr[i]);
-        if (e > max_fg_err) max_fg_err = e;
+        if (e > max_fg_err)
+          max_fg_err = e;
       }
       if (lp <= 5) {
         for (int ji = 0; ji < nj; ++ji) {
@@ -348,31 +385,36 @@ int main(void) {
           for (int is = lb; is <= ub; ++is) {
             int istop = (is + secx[is + cmax] < ub) ? is + secx[is + cmax] : ub;
             int ig = mapx[is + cmax];
-            ref_cxy_grid(1, lp, poly, j1 + cmax, j2 + cmax, &polx[is + cmax], stride,
-                         &g_ref[kg1 * pl + jg1 * gn + ig], &g_ref[kg2 * pl + jg1 * gn + ig],
-                         &g_ref[kg1 * pl + jg2 * gn + ig], &g_ref[kg2 * pl + jg2 * gn + ig],
-                         istop - is + 1, cxy_in);
+            ref_cxy_grid(1, lp, poly, j1 + cmax, j2 + cmax, &polx[is + cmax],
+                         stride, &g_ref[kg1 * pl + jg1 * gn + ig],
+                         &g_ref[kg2 * pl + jg1 * gn + ig],
+                         &g_ref[kg1 * pl + jg2 * gn + ig],
+                         &g_ref[kg2 * pl + jg2 * gn + ig], istop - is + 1,
+                         cxy_in);
             is = istop;
           }
         }
-        assert(cp2k_mlir_grid_plane_col(lp, cxy_in, polx, poly, mapx, mapy, secx,
-                                        sb_lb, jstart, cmax, stride, gn,
-                                        (int64_t)kg1 * pl, (int64_t)kg2 * pl, g_mlr));
+        assert(cp2k_mlir_grid_plane_col(
+            lp, cxy_in, polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax,
+            stride, gn, (int64_t)kg1 * pl, (int64_t)kg2 * pl, g_mlr));
         for (int i = 0; i < gtot; ++i) {
           double e = fabs(g_ref[i] - g_mlr[i]);
-          if (e > max_fg_err) max_fg_err = e;
+          if (e > max_fg_err)
+            max_fg_err = e;
         }
-        /* Adjointness <A cxy, g> == <cxy, A^T g> (even with periodic wrap & kg1==kg2!) */
+        /* Adjointness <A cxy, g> == <cxy, A^T g> (even with periodic wrap &
+         * kg1==kg2!) */
         memset(g_mlr, 0, (size_t)gtot * sizeof(double));
         memset(cxy_mlr, 0, sizeof(cxy_mlr));
-        cp2k_mlir_grid_plane_col(lp, cxy_in, polx, poly, mapx, mapy, secx, sb_lb,
+        cp2k_mlir_grid_plane_col(lp, cxy_in, polx, poly, mapx, mapy, secx,
+                                 sb_lb, jstart, cmax, stride, gn,
+                                 (int64_t)kg1 * pl, (int64_t)kg2 * pl, g_mlr);
+        cp2k_mlir_grid_plane_int(lp, polx, poly, mapx, mapy, secx, sb_lb,
                                  jstart, cmax, stride, gn, (int64_t)kg1 * pl,
-                                 (int64_t)kg2 * pl, g_mlr);
-        cp2k_mlir_grid_plane_int(lp, polx, poly, mapx, mapy, secx, sb_lb, jstart,
-                                 cmax, stride, gn, (int64_t)kg1 * pl,
                                  (int64_t)kg2 * pl, g_in, cxy_mlr);
         double lhs = 0.0, rhs = 0.0;
-        for (int i = 0; i < gtot; ++i) lhs += g_mlr[i] * g_in[i];
+        for (int i = 0; i < gtot; ++i)
+          lhs += g_mlr[i] * g_in[i];
         for (int ly = 0; ly <= lp; ++ly)
           for (int lx = 0; lx <= lp - ly; ++lx)
             for (int s = 0; s < 2; ++s) {
@@ -380,19 +422,28 @@ int main(void) {
               rhs += cxy_in[idx] * cxy_mlr[idx];
             }
         double ae = fabs(lhs - rhs);
-        if (ae > max_adj_fg) max_adj_fg = ae;
+        if (ae > max_adj_fg)
+          max_adj_fg = ae;
       }
-      free(polx); free(poly); free(g_in); free(g_ref); free(g_mlr);
+      free(polx);
+      free(poly);
+      free(g_in);
+      free(g_ref);
+      free(g_mlr);
     }
   }
-  printf("[PASS] per-k1-plane fused cxy<->grid (lp=0..6, wrapped/aliased ASan + adjoint): max_err=%.2e, max_adj_err=%.2e\n",
+  printf("[PASS] per-k1-plane fused cxy<->grid (lp=0..6, wrapped/aliased ASan "
+         "+ adjoint): max_err=%.2e, max_adj_err=%.2e\n",
          max_fg_err, max_adj_fg);
   assert(max_fg_err < 1e-13 && max_adj_fg < 1e-13);
 
   /* 4. Check fallback boundary behavior */
   assert(!cp2k_mlir_grid_cab_to_cxyz(5, 0, 2, 0, 1.0, ra, rb, rp, NULL, NULL));
-  assert(!cp2k_mlir_grid_plane_col(6, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, NULL));
-  assert(!cp2k_mlir_grid_plane_int(7, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, NULL, NULL));
-  printf("[PASS] All Grid MLIR legality, ASan exact-tail, and adjointness checks passed!\n");
+  assert(!cp2k_mlir_grid_plane_col(6, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                   0, 0, 0, 0, 0, 0, NULL));
+  assert(!cp2k_mlir_grid_plane_int(7, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0,
+                                   0, 0, 0, 0, NULL, NULL));
+  printf("[PASS] All Grid MLIR legality, ASan exact-tail, and adjointness "
+         "checks passed!\n");
   return 0;
 }

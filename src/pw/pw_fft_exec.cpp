@@ -31,7 +31,8 @@ inline double miller_g_eff(int32_t k0, int32_t n, double b_dir,
 
 inline void zero_sb_pad(fftw_complex *sb, int32_t nx, int32_t nr,
                         int32_t pr) noexcept {
-  if (pr <= nr) return;
+  if (pr <= nr)
+    return;
   for (int32_t ix = 0; ix < nx; ++ix) {
     for (int32_t r = nr; r < pr; ++r) {
       sb[static_cast<int64_t>(ix) * pr + r][0] = 0.0;
@@ -60,7 +61,8 @@ inline void transfer_plane_rr(const PwPlan &p, int32_t ix, fftw_complex *c_out,
 
   if constexpr (!IsPack) {
     if (!p.is_full_plane) {
-      const int64_t npts = static_cast<int64_t>(p.ny) * (use_half ? p.nz_h : p.nz);
+      const int64_t npts =
+          static_cast<int64_t>(p.ny) * (use_half ? p.nz_h : p.nz);
       std::memset(plane, 0, static_cast<size_t>(npts) * 2 * sizeof(double));
     }
   }
@@ -117,7 +119,8 @@ inline void transfer_plane_rr(const PwPlan &p, int32_t ix, fftw_complex *c_out,
       const int32_t *row1 = row0 + np;
       for (int32_t ip = 0; ip < np; ++ip) {
         const int32_t ir0 = row0[ip], len = row1[ip] - ir0;
-        if (len <= 0) continue;
+        if (len <= 0)
+          continue;
         double *rr_seg = reinterpret_cast<double *>(
             const_cast<fftw_complex *>(p.rr_buf.data()) +
             static_cast<int64_t>(disp[ip]) +
@@ -142,7 +145,8 @@ inline void transfer_plane_rr(const PwPlan &p, int32_t ix, fftw_complex *c_out,
 
   for (int32_t ip = 0; ip < np; ++ip) {
     const int32_t nr = nray[ip];
-    if (nr <= 0) continue;
+    if (nr <= 0)
+      continue;
     const int32_t pr = pitch[ip];
     double *rr_seg = reinterpret_cast<double *>(
         const_cast<fftw_complex *>(p.rr_buf.data()) +
@@ -159,166 +163,187 @@ template <class OnBatch, class OnSingle>
 inline void run_x_fw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
                              const fftw_complex *sb, OnBatch &&on_batch,
                              OnSingle &&on_single) {
-  if (nrays <= 0) return;
+  if (nrays <= 0)
+    return;
   const int32_t nx = p.nx;
   const double *sb_d = reinterpret_cast<const double *>(sb);
-  parallel_range(nrays, 32, p.nthreads, [&](int tid, int64_t r_lo, int64_t r_hi) {
-    fftw_complex *xa = p.thr[tid].x_a.data();
-    fftw_complex *xb = p.thr[tid].x_b.data();
-    int64_t r0 = r_lo;
-    for (; r0 + kPwXChunk <= r_hi; r0 += kPwXChunk) {
-      simd::gather_x_rays_cd<kPwXChunk>(sb_d, nx, pitch, r0,
-                                        reinterpret_cast<double *>(xa));
-      on_batch(r0, xa, xb);
-    }
-    for (; r0 < r_hi; ++r0) {
-      for (int32_t ix = 0; ix < nx; ++ix) {
-        xa[ix][0] = sb[static_cast<int64_t>(ix) * pitch + r0][0];
-        xa[ix][1] = sb[static_cast<int64_t>(ix) * pitch + r0][1];
-      }
-      on_single(r0, xa, xb);
-    }
-  });
+  parallel_range(nrays, 32, p.nthreads,
+                 [&](int tid, int64_t r_lo, int64_t r_hi) {
+                   fftw_complex *xa = p.thr[tid].x_a.data();
+                   fftw_complex *xb = p.thr[tid].x_b.data();
+                   int64_t r0 = r_lo;
+                   for (; r0 + kPwXChunk <= r_hi; r0 += kPwXChunk) {
+                     simd::gather_x_rays_cd<kPwXChunk>(
+                         sb_d, nx, pitch, r0, reinterpret_cast<double *>(xa));
+                     on_batch(r0, xa, xb);
+                   }
+                   for (; r0 < r_hi; ++r0) {
+                     for (int32_t ix = 0; ix < nx; ++ix) {
+                       xa[ix][0] = sb[static_cast<int64_t>(ix) * pitch + r0][0];
+                       xa[ix][1] = sb[static_cast<int64_t>(ix) * pitch + r0][1];
+                     }
+                     on_single(r0, xa, xb);
+                   }
+                 });
 }
 
 template <class ExecBatch, class ExecSingle>
 inline void run_x_bw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
                              fftw_complex *sb, ExecBatch &&exec_batch,
                              ExecSingle &&exec_single) {
-  if (nrays <= 0) return;
+  if (nrays <= 0)
+    return;
   const int32_t nx = p.nx;
   double *sb_d = reinterpret_cast<double *>(sb);
-  parallel_range(nrays, 32, p.nthreads, [&](int tid, int64_t r_lo, int64_t r_hi) {
-    fftw_complex *xa = p.thr[tid].x_a.data();
-    fftw_complex *xb = p.thr[tid].x_b.data();
-    int64_t r0 = r_lo;
-    for (; r0 + kPwXChunk <= r_hi; r0 += kPwXChunk) {
-      exec_batch(r0, xa, xb);
-      simd::scatter_x_rays_cd<kPwXChunk>(reinterpret_cast<const double *>(xb),
-                                         nx, pitch, r0, sb_d);
-    }
-    for (; r0 < r_hi; ++r0) {
-      exec_single(r0, xa, xb);
-      for (int32_t ix = 0; ix < nx; ++ix) {
-        sb[static_cast<int64_t>(ix) * pitch + r0][0] = xb[ix][0];
-        sb[static_cast<int64_t>(ix) * pitch + r0][1] = xb[ix][1];
-      }
-    }
-  });
+  parallel_range(
+      nrays, 32, p.nthreads, [&](int tid, int64_t r_lo, int64_t r_hi) {
+        fftw_complex *xa = p.thr[tid].x_a.data();
+        fftw_complex *xb = p.thr[tid].x_b.data();
+        int64_t r0 = r_lo;
+        for (; r0 + kPwXChunk <= r_hi; r0 += kPwXChunk) {
+          exec_batch(r0, xa, xb);
+          simd::scatter_x_rays_cd<kPwXChunk>(
+              reinterpret_cast<const double *>(xb), nx, pitch, r0, sb_d);
+        }
+        for (; r0 < r_hi; ++r0) {
+          exec_single(r0, xa, xb);
+          for (int32_t ix = 0; ix < nx; ++ix) {
+            sb[static_cast<int64_t>(ix) * pitch + r0][0] = xb[ix][0];
+            sb[static_cast<int64_t>(ix) * pitch + r0][1] = xb[ix][1];
+          }
+        }
+      });
   zero_sb_pad(sb, nx, nrays, pitch);
 }
 
 template <class Pack4, class Pack1>
 inline void run_pair_yz_fw(PwPlan &p, Pack4 &&pack4, Pack1 &&pack1) {
   const int32_t nx_loc = p.nx_loc, ny = p.ny, nz = p.nz;
-  if (nx_loc <= 0) return;
-  if (!p.c2c_plans_ready) PwPlanRegistry::instance().ensure_c2c_plans(p);
+  if (nx_loc <= 0)
+    return;
+  if (!p.c2c_plans_ready)
+    PwPlanRegistry::instance().ensure_c2c_plans(p);
   const int64_t plane_c = static_cast<int64_t>(nz) * p.ny_pad_c;
   const int32_t ny_pad = p.ny_pad_c;
 
-  parallel_range(nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-    auto &ws = p.thr[tid];
-    double *pl = ws.c_pl.as_double();
-    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
-      const int32_t bx = (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
+  parallel_range(
+      nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
+        auto &ws = p.thr[tid];
+        double *pl = ws.c_pl.as_double();
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
+          const int32_t bx =
+              (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
 #if defined(__AVX512F__)
-      if (bx == 4) {
-        double *dsts[4];
-        for (int k = 0; k < 4; ++k) dsts[k] = pl + 2LL * k * plane_c;
-        for (int32_t iz = 0; iz < nz; ++iz) {
-          const int64_t zoff = static_cast<int64_t>(iz) * ny * nx_loc + x0;
-          int32_t iy = 0;
-          for (; iy + 4 <= ny; iy += 4) {
-            __m512d r[4];
-            for (int m = 0; m < 4; ++m)
-              r[m] = pack4(zoff + static_cast<int64_t>(iy + m) * nx_loc);
-            simd::transpose_4x4_store_cd(
-                r[0], r[1], r[2], r[3], dsts,
-                2LL * (static_cast<int64_t>(iz) * ny_pad + iy));
-          }
-          for (; iy < ny; ++iy) {
-            const int64_t roff = zoff + static_cast<int64_t>(iy) * nx_loc;
+          if (bx == 4) {
+            double *dsts[4];
             for (int k = 0; k < 4; ++k)
-              pack1(roff + k, dsts[k] + 2LL * (static_cast<int64_t>(iz) * ny_pad + iy));
-          }
-        }
-      } else
+              dsts[k] = pl + 2LL * k * plane_c;
+            for (int32_t iz = 0; iz < nz; ++iz) {
+              const int64_t zoff = static_cast<int64_t>(iz) * ny * nx_loc + x0;
+              int32_t iy = 0;
+              for (; iy + 4 <= ny; iy += 4) {
+                __m512d r[4];
+                for (int m = 0; m < 4; ++m)
+                  r[m] = pack4(zoff + static_cast<int64_t>(iy + m) * nx_loc);
+                simd::transpose_4x4_store_cd(
+                    r[0], r[1], r[2], r[3], dsts,
+                    2LL * (static_cast<int64_t>(iz) * ny_pad + iy));
+              }
+              for (; iy < ny; ++iy) {
+                const int64_t roff = zoff + static_cast<int64_t>(iy) * nx_loc;
+                for (int k = 0; k < 4; ++k)
+                  pack1(roff + k,
+                        dsts[k] +
+                            2LL * (static_cast<int64_t>(iz) * ny_pad + iy));
+              }
+            }
+          } else
 #endif
-      {
-        (void)pack4;
-        for (int32_t iz = 0; iz < nz; ++iz) {
-          const int64_t zoff = static_cast<int64_t>(iz) * ny * nx_loc + x0;
-          for (int32_t iy = 0; iy < ny; ++iy) {
-            const int64_t roff = zoff + static_cast<int64_t>(iy) * nx_loc;
-            for (int32_t k = 0; k < bx; ++k)
-              pack1(roff + k, pl + 2LL * (static_cast<int64_t>(k) * plane_c +
-                                          static_cast<int64_t>(iz) * ny_pad + iy));
+          {
+            (void)pack4;
+            for (int32_t iz = 0; iz < nz; ++iz) {
+              const int64_t zoff = static_cast<int64_t>(iz) * ny * nx_loc + x0;
+              for (int32_t iy = 0; iy < ny; ++iy) {
+                const int64_t roff = zoff + static_cast<int64_t>(iy) * nx_loc;
+                for (int32_t k = 0; k < bx; ++k)
+                  pack1(roff + k,
+                        pl + 2LL * (static_cast<int64_t>(k) * plane_c +
+                                    static_cast<int64_t>(iz) * ny_pad + iy));
+              }
+            }
+          }
+          for (int32_t k = 0; k < bx; ++k) {
+            fftw_execute_dft(p.p_c2c_z_fw.get(), ws.c_pl.data() + k * plane_c,
+                             ws.c_tmp.data());
+            fftw_execute_dft(p.p_c2c_y_fw.get(), ws.c_tmp.data(),
+                             ws.c_out.data());
+            transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + k),
+                                    ws.c_out.data(), false);
           }
         }
-      }
-      for (int32_t k = 0; k < bx; ++k) {
-        fftw_execute_dft(p.p_c2c_z_fw.get(), ws.c_pl.data() + k * plane_c,
-                         ws.c_tmp.data());
-        fftw_execute_dft(p.p_c2c_y_fw.get(), ws.c_tmp.data(), ws.c_out.data());
-        transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + k), ws.c_out.data(),
-                                false);
-      }
-    }
-  });
+      });
 }
 
 template <class ExtractStrip>
 inline void run_r3d_yz_fw(PwPlan &p, ExtractStrip &&extract_strip) {
-  if (p.nx_loc <= 0) return;
-  if (!p.r2c_plans_ready) PwPlanRegistry::instance().ensure_r2c_plans(p);
+  if (p.nx_loc <= 0)
+    return;
+  if (!p.r2c_plans_ready)
+    PwPlanRegistry::instance().ensure_r2c_plans(p);
   const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
 
-  parallel_range(p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-    auto &ws = p.thr[tid];
-    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
-      const int32_t bx = (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
-      extract_strip(static_cast<int32_t>(x0), bx, ws.r_pl.data());
-      for (int32_t b = 0; b < bx; ++b) {
-        fftw_execute_dft_r2c(p.p_r2c_z.get(), ws.r_pl.data() + b * plane_sz,
-                             ws.c_tmp.data());
-        fftw_execute_dft(p.p_c2c_y_half_fw.get(), ws.c_tmp.data(), ws.c_out.data());
-        if (p.is_half) {
-          transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + b),
-                                  ws.c_out.data(), true);
-        } else {
-          const double *src = ws.c_out.as_double();
-          for (int32_t ip = 0; ip < p.np; ++ip) {
-            const int32_t nr = p.nray_full[ip];
-            if (nr <= 0) continue;
-            const int32_t pr = p.pitch_full[ip];
-            const int32_t *rmap = p.full_r2c_src.data() + p.full_lin_off[ip];
-            double *dst = reinterpret_cast<double *>(
-                p.rr_buf.data() + p.fw_sd_full[ip] + (x0 + b) * pr);
-            for (int32_t ir = 0; ir < nr; ++ir) {
-              const int32_t m = rmap[ir];
-              if (m >= 0) {
-                dst[2LL * ir + 0] = src[2LL * m + 0];
-                dst[2LL * ir + 1] = src[2LL * m + 1];
-              } else {
-                const int32_t mc = ~m;
-                dst[2LL * ir + 0] = src[2LL * mc + 0];
-                dst[2LL * ir + 1] = -src[2LL * mc + 1];
+  parallel_range(
+      p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
+        auto &ws = p.thr[tid];
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
+          const int32_t bx =
+              (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
+          extract_strip(static_cast<int32_t>(x0), bx, ws.r_pl.data());
+          for (int32_t b = 0; b < bx; ++b) {
+            fftw_execute_dft_r2c(p.p_r2c_z.get(), ws.r_pl.data() + b * plane_sz,
+                                 ws.c_tmp.data());
+            fftw_execute_dft(p.p_c2c_y_half_fw.get(), ws.c_tmp.data(),
+                             ws.c_out.data());
+            if (p.is_half) {
+              transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + b),
+                                      ws.c_out.data(), true);
+            } else {
+              const double *src = ws.c_out.as_double();
+              for (int32_t ip = 0; ip < p.np; ++ip) {
+                const int32_t nr = p.nray_full[ip];
+                if (nr <= 0)
+                  continue;
+                const int32_t pr = p.pitch_full[ip];
+                const int32_t *rmap =
+                    p.full_r2c_src.data() + p.full_lin_off[ip];
+                double *dst = reinterpret_cast<double *>(
+                    p.rr_buf.data() + p.fw_sd_full[ip] + (x0 + b) * pr);
+                for (int32_t ir = 0; ir < nr; ++ir) {
+                  const int32_t m = rmap[ir];
+                  if (m >= 0) {
+                    dst[2LL * ir + 0] = src[2LL * m + 0];
+                    dst[2LL * ir + 1] = src[2LL * m + 1];
+                  } else {
+                    const int32_t mc = ~m;
+                    dst[2LL * ir + 0] = src[2LL * mc + 0];
+                    dst[2LL * ir + 1] = -src[2LL * mc + 1];
+                  }
+                }
+                for (int32_t r = nr; r < pr; ++r)
+                  dst[2LL * r + 0] = dst[2LL * r + 1] = 0.0;
               }
             }
-            for (int32_t r = nr; r < pr; ++r)
-              dst[2LL * r + 0] = dst[2LL * r + 1] = 0.0;
           }
         }
-      }
-    }
-  });
+      });
 }
 
 inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
                                 double *dst) {
   const int32_t nx = p.nx, ngpts = p.ngpts;
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
-  if (nr <= 0) return;
+  if (nr <= 0)
+    return;
   const int64_t n_pts = static_cast<int64_t>(nx) * nr;
 
   if (p.is_half) {
@@ -332,7 +357,8 @@ inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
       const int32_t *sneg = p.hs_scat_neg.data();
       parallel_range(ngpts, 4096, p.nthreads, [&](int, int64_t g0, int64_t g1) {
         for (int64_t g = g0; g < g1; ++g) {
-          if (g + 24 < g1) __builtin_prefetch(dst + 2LL * sneg[g + 24], 1, 3);
+          if (g + 24 < g1)
+            __builtin_prefetch(dst + 2LL * sneg[g + 24], 1, 3);
           const int32_t d = sneg[g];
           dst[2LL * d + 0] = pw_c1d[2LL * g + 0];
           dst[2LL * d + 1] = -pw_c1d[2LL * g + 1];
@@ -342,8 +368,10 @@ inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
         const int32_t a = p.hs_nyq_pair_a[k], b = p.hs_nyq_pair_b[k];
         const double sr = 0.5 * (dst[2LL * a] + dst[2LL * b]);
         const double si = 0.5 * (dst[2LL * a + 1] - dst[2LL * b + 1]);
-        dst[2LL * a] = sr; dst[2LL * a + 1] = si;
-        dst[2LL * b] = sr; dst[2LL * b + 1] = -si;
+        dst[2LL * a] = sr;
+        dst[2LL * a + 1] = si;
+        dst[2LL * b] = sr;
+        dst[2LL * b + 1] = -si;
       }
       for (int32_t k = 0; k < p.hs_n_self_conj; ++k)
         dst[2LL * p.hs_self_conj_dst[k] + 1] = 0.0;
@@ -351,29 +379,33 @@ inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
       const int32_t *spos = p.fs_sym_pos.data();
       const int32_t *sneg = p.fs_sym_neg.data();
       if (p.fs_sym_all_present) {
-        parallel_range(n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
-          for (int64_t k = k0; k < k1; ++k) {
-            if (k + 16 < k1) {
-              __builtin_prefetch(pw_c1d + 2LL * spos[k + 16], 0, 3);
-              __builtin_prefetch(pw_c1d + 2LL * sneg[k + 16], 0, 3);
-            }
-            const int32_t gp = spos[k], gn = sneg[k];
-            dst[2LL * k + 0] = 0.5 * (pw_c1d[2LL * gp + 0] + pw_c1d[2LL * gn + 0]);
-            dst[2LL * k + 1] = 0.5 * (pw_c1d[2LL * gp + 1] - pw_c1d[2LL * gn + 1]);
-          }
-        });
+        parallel_range(
+            n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
+              for (int64_t k = k0; k < k1; ++k) {
+                if (k + 16 < k1) {
+                  __builtin_prefetch(pw_c1d + 2LL * spos[k + 16], 0, 3);
+                  __builtin_prefetch(pw_c1d + 2LL * sneg[k + 16], 0, 3);
+                }
+                const int32_t gp = spos[k], gn = sneg[k];
+                dst[2LL * k + 0] =
+                    0.5 * (pw_c1d[2LL * gp + 0] + pw_c1d[2LL * gn + 0]);
+                dst[2LL * k + 1] =
+                    0.5 * (pw_c1d[2LL * gp + 1] - pw_c1d[2LL * gn + 1]);
+              }
+            });
       } else {
-        parallel_range(n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
-          for (int64_t k = k0; k < k1; ++k) {
-            const int32_t gp = spos[k], gn = sneg[k];
-            const double pr_v = (gp >= 0) ? pw_c1d[2LL * gp + 0] : 0.0;
-            const double pi_v = (gp >= 0) ? pw_c1d[2LL * gp + 1] : 0.0;
-            const double nr_v = (gn >= 0) ? pw_c1d[2LL * gn + 0] : 0.0;
-            const double ni_v = (gn >= 0) ? pw_c1d[2LL * gn + 1] : 0.0;
-            dst[2LL * k + 0] = 0.5 * (pr_v + nr_v);
-            dst[2LL * k + 1] = 0.5 * (pi_v - ni_v);
-          }
-        });
+        parallel_range(
+            n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
+              for (int64_t k = k0; k < k1; ++k) {
+                const int32_t gp = spos[k], gn = sneg[k];
+                const double pr_v = (gp >= 0) ? pw_c1d[2LL * gp + 0] : 0.0;
+                const double pi_v = (gp >= 0) ? pw_c1d[2LL * gp + 1] : 0.0;
+                const double nr_v = (gn >= 0) ? pw_c1d[2LL * gn + 0] : 0.0;
+                const double ni_v = (gn >= 0) ? pw_c1d[2LL * gn + 1] : 0.0;
+                dst[2LL * k + 0] = 0.5 * (pr_v + nr_v);
+                dst[2LL * k + 1] = 0.5 * (pi_v - ni_v);
+              }
+            });
       }
     }
   } else {
@@ -396,8 +428,10 @@ inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
 inline void exec_x_bw_r3d(PwPlan &p, fftw_complex *src_rays) {
   const int32_t nx = p.nx;
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
-  if (nr <= 0) return;
-  const int32_t pr = p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
+  if (nr <= 0)
+    return;
+  const int32_t pr =
+      p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
   const bool use_chunk = p.is_half ? (p.use_chunk_x_half || !p.p_x_str_bw_half)
                                    : (p.use_chunk_x_full || !p.p_x_str_bw_full);
   if (use_chunk) {
@@ -418,56 +452,64 @@ inline void exec_x_bw_r3d(PwPlan &p, fftw_complex *src_rays) {
 
 template <class ScatterStrip>
 inline void run_r3d_yz_bw(PwPlan &p, ScatterStrip &&scatter_strip) {
-  if (p.nx_loc <= 0) return;
-  if (!p.r2c_plans_ready) PwPlanRegistry::instance().ensure_r2c_plans(p);
+  if (p.nx_loc <= 0)
+    return;
+  if (!p.r2c_plans_ready)
+    PwPlanRegistry::instance().ensure_r2c_plans(p);
   const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
   const int64_t half_plane_pts = static_cast<int64_t>(p.ny) * p.nz_h;
 
-  parallel_range(p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-    auto &ws = p.thr[tid];
-    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
-      const int32_t bx = (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
-      for (int32_t b = 0; b < bx; ++b) {
-        if (p.is_half) {
-          transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + b),
-                                   ws.c_out.data(), true);
-        } else {
-          double *dst = ws.c_out.as_double();
-          std::memset(dst, 0,
-                      static_cast<size_t>(half_plane_pts) * 2 * sizeof(double));
-          for (int32_t ip = 0; ip < p.np; ++ip) {
-            const int32_t nr = p.nray_full[ip];
-            if (nr <= 0) continue;
-            const int32_t pr = p.pitch_full[ip], off = p.full_lin_off[ip];
-            const int32_t *dmap = p.full_c2r_dst.data() + off;
-            const int32_t *cmap = p.full_c2r_conj.data() + off;
-            const int32_t *mmap = p.full_c2r_mir.data() + off;
-            const double *src = reinterpret_cast<const double *>(
-                p.rr_buf.data() + p.bw_rd_full[ip] + (x0 + b) * pr);
-            for (int32_t ir = 0; ir < nr; ++ir) {
-              const double vr = 0.5 * src[2LL * ir + 0];
-              const double vi = 0.5 * src[2LL * ir + 1];
-              const int32_t d = dmap[ir], c = cmap[ir];
-              dst[2LL * d + 0] += vr;
-              dst[2LL * d + 1] += (c == 1) ? -vi : vi;
-              if (c == 2) {
-                const int32_t m = mmap[ir];
-                dst[2LL * m + 0] += vr;
-                dst[2LL * m + 1] -= vi;
+  parallel_range(
+      p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
+        auto &ws = p.thr[tid];
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
+          const int32_t bx =
+              (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
+          for (int32_t b = 0; b < bx; ++b) {
+            if (p.is_half) {
+              transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + b),
+                                       ws.c_out.data(), true);
+            } else {
+              double *dst = ws.c_out.as_double();
+              std::memset(dst, 0,
+                          static_cast<size_t>(half_plane_pts) * 2 *
+                              sizeof(double));
+              for (int32_t ip = 0; ip < p.np; ++ip) {
+                const int32_t nr = p.nray_full[ip];
+                if (nr <= 0)
+                  continue;
+                const int32_t pr = p.pitch_full[ip], off = p.full_lin_off[ip];
+                const int32_t *dmap = p.full_c2r_dst.data() + off;
+                const int32_t *cmap = p.full_c2r_conj.data() + off;
+                const int32_t *mmap = p.full_c2r_mir.data() + off;
+                const double *src = reinterpret_cast<const double *>(
+                    p.rr_buf.data() + p.bw_rd_full[ip] + (x0 + b) * pr);
+                for (int32_t ir = 0; ir < nr; ++ir) {
+                  const double vr = 0.5 * src[2LL * ir + 0];
+                  const double vi = 0.5 * src[2LL * ir + 1];
+                  const int32_t d = dmap[ir], c = cmap[ir];
+                  dst[2LL * d + 0] += vr;
+                  dst[2LL * d + 1] += (c == 1) ? -vi : vi;
+                  if (c == 2) {
+                    const int32_t m = mmap[ir];
+                    dst[2LL * m + 0] += vr;
+                    dst[2LL * m + 1] -= vi;
+                  }
+                }
               }
             }
+            fftw_execute_dft(p.p_c2c_y_half_bw.get(), ws.c_out.data(),
+                             ws.c_tmp.data());
+            fftw_execute_dft_c2r(p.p_c2r_z.get(), ws.c_tmp.data(),
+                                 ws.r_pl.data() + b * plane_sz);
           }
+          scatter_strip(static_cast<int32_t>(x0), bx, ws.r_pl.data());
         }
-        fftw_execute_dft(p.p_c2c_y_half_bw.get(), ws.c_out.data(), ws.c_tmp.data());
-        fftw_execute_dft_c2r(p.p_c2r_z.get(), ws.c_tmp.data(),
-                             ws.r_pl.data() + b * plane_sz);
-      }
-      scatter_strip(static_cast<int32_t>(x0), bx, ws.r_pl.data());
-    }
-  });
+      });
 }
 
-/* Unified ray-space derivative kernel (replaces 4x duplicated gx/apply_ray code). */
+/* Unified ray-space derivative kernel (replaces 4x duplicated gx/apply_ray
+ * code). */
 struct RayDerivParams {
   int32_t nr;
   int32_t pr;
@@ -505,17 +547,20 @@ inline void apply_ray_ig(int32_t nx, int32_t ny, int32_t nz, int32_t dir0,
 
 /* ============================================================================
  * 1. Distributed Real (r3d <-> c1d) 3D FFT Stages
- * ============================================================================ */
+ * ============================================================================
+ */
 void r3d_yz_fw_pack(PwPlan &p, const double *r3d) {
   run_r3d_yz_fw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::extract_r3d_strip(r3d, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r, r_pl);
+    simd::extract_r3d_strip(r3d, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
+                            r_pl);
   });
 }
 
 void r3d_x_fw_gather(PwPlan &p, double scale, double *pw_c1d) {
   const int32_t nx = p.nx, ngpts = p.ngpts;
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
-  const int32_t pr = p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
+  const int32_t pr =
+      p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
   const bool use_chunk = p.is_half ? (p.use_chunk_x_half || !p.p_x_str_fw_half)
                                    : (p.use_chunk_x_full || !p.p_x_str_fw_full);
   if (nr > 0) {
@@ -523,10 +568,12 @@ void r3d_x_fw_gather(PwPlan &p, double scale, double *pw_c1d) {
       run_x_fw_chunked(
           p, nr, pr, p.sb_buf.data(),
           [&](int64_t r0, fftw_complex *xa, fftw_complex *) {
-            fftw_execute_dft(p.p_x_fw_b8.get(), xa, p.gin_half.data() + r0 * nx);
+            fftw_execute_dft(p.p_x_fw_b8.get(), xa,
+                             p.gin_half.data() + r0 * nx);
           },
           [&](int64_t r0, fftw_complex *xa, fftw_complex *) {
-            fftw_execute_dft(p.p_x_fw_b1.get(), xa, p.gin_half.data() + r0 * nx);
+            fftw_execute_dft(p.p_x_fw_b1.get(), xa,
+                             p.gin_half.data() + r0 * nx);
           });
     } else {
       fftw_execute_dft(
@@ -534,10 +581,12 @@ void r3d_x_fw_gather(PwPlan &p, double scale, double *pw_c1d) {
           p.sb_buf.data(), p.gin_half.data());
     }
   }
-  if (ngpts <= 0) return;
+  if (ngpts <= 0)
+    return;
   const double *src = p.gin_half.as_double();
   if (p.is_half) {
-    if (p.gmap_half_gather.empty()) return;
+    if (p.gmap_half_gather.empty())
+      return;
     const int32_t *gmap = p.gmap_half_gather.data();
     parallel_range(ngpts, 4096, p.nthreads, [&](int, int64_t g0, int64_t g1) {
       for (int64_t g = g0; g < g1; ++g) {
@@ -557,11 +606,13 @@ void r3d_x_fw_gather(PwPlan &p, double scale, double *pw_c1d) {
       }
     });
   } else {
-    if (p.gmap_full_pos.empty()) return;
+    if (p.gmap_full_pos.empty())
+      return;
     const int32_t *gmap = p.gmap_full_pos.data();
     parallel_range(ngpts, 4096, p.nthreads, [&](int, int64_t g0, int64_t g1) {
       for (int64_t g = g0; g < g1; ++g) {
-        if (g + 16 < g1) __builtin_prefetch(src + 2LL * gmap[g + 16], 0, 3);
+        if (g + 16 < g1)
+          __builtin_prefetch(src + 2LL * gmap[g + 16], 0, 3);
         const int32_t idx = gmap[g];
         pw_c1d[2LL * g + 0] = scale * src[2LL * idx + 0];
         pw_c1d[2LL * g + 1] = scale * src[2LL * idx + 1];
@@ -572,46 +623,55 @@ void r3d_x_fw_gather(PwPlan &p, double scale, double *pw_c1d) {
 
 void r3d_scatter_x_bw(PwPlan &p, const double *pw_c1d) {
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
-  if (nr <= 0) return;
+  if (nr <= 0)
+    return;
   scatter_c1d_to_rays(p, pw_c1d, p.gin_half.as_double());
   exec_x_bw_r3d(p, p.gin_half.data());
 }
 
 void r3d_yz_bw_unpack(PwPlan &p, double *r3d) {
   run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::scatter_r3d_strip(r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r, r3d);
+    simd::scatter_r3d_strip(r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
+                            r3d);
   });
 }
 
 /* ============================================================================
  * 2. Distributed Complex (c3d <-> c1d) 3D FFT Stages
- * ============================================================================ */
+ * ============================================================================
+ */
 void c3d_yz_fw_pack(PwPlan &p, const double *c3d) {
-  if (p.nx_loc <= 0) return;
-  if (!p.c2c_plans_ready) PwPlanRegistry::instance().ensure_c2c_plans(p);
+  if (p.nx_loc <= 0)
+    return;
+  if (!p.c2c_plans_ready)
+    PwPlanRegistry::instance().ensure_c2c_plans(p);
   const int64_t plane_c = static_cast<int64_t>(p.nz) * p.ny_pad_c;
 
-  parallel_range(p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-    auto &ws = p.thr[tid];
-    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
-      const int32_t bx = (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
-      simd::extract_c3d_strip(c3d, p.nx_loc, p.ny, p.nz,
-                              static_cast<int32_t>(x0), bx, p.ny_pad_c,
-                              ws.c_pl.as_double());
-      for (int32_t b = 0; b < bx; ++b) {
-        fftw_execute_dft(p.p_c2c_z_fw.get(), ws.c_pl.data() + b * plane_c,
-                         ws.c_tmp.data());
-        fftw_execute_dft(p.p_c2c_y_fw.get(), ws.c_tmp.data(), ws.c_out.data());
-        transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + b),
-                                ws.c_out.data(), false);
-      }
-    }
-  });
+  parallel_range(
+      p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
+        auto &ws = p.thr[tid];
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
+          const int32_t bx =
+              (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
+          simd::extract_c3d_strip(c3d, p.nx_loc, p.ny, p.nz,
+                                  static_cast<int32_t>(x0), bx, p.ny_pad_c,
+                                  ws.c_pl.as_double());
+          for (int32_t b = 0; b < bx; ++b) {
+            fftw_execute_dft(p.p_c2c_z_fw.get(), ws.c_pl.data() + b * plane_c,
+                             ws.c_tmp.data());
+            fftw_execute_dft(p.p_c2c_y_fw.get(), ws.c_tmp.data(),
+                             ws.c_out.data());
+            transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + b),
+                                    ws.c_out.data(), false);
+          }
+        }
+      });
 }
 
 void c3d_x_fw(PwPlan &p, double *gin) {
   const int32_t nr = p.nrays_self_full, pr = p.pitch_full[p.my_pos], nx = p.nx;
-  if (nr <= 0) return;
+  if (nr <= 0)
+    return;
   auto *g_c = reinterpret_cast<fftw_complex *>(gin);
   if (p.use_chunk_x_full || !p.p_x_str_fw_full) {
     run_x_fw_chunked(
@@ -629,8 +689,10 @@ void c3d_x_fw(PwPlan &p, double *gin) {
 
 void c3d_x_bw(PwPlan &p, const double *gin) {
   const int32_t nr = p.nrays_self_full, pr = p.pitch_full[p.my_pos], nx = p.nx;
-  if (nr <= 0) return;
-  auto *g_c = const_cast<fftw_complex *>(reinterpret_cast<const fftw_complex *>(gin));
+  if (nr <= 0)
+    return;
+  auto *g_c =
+      const_cast<fftw_complex *>(reinterpret_cast<const fftw_complex *>(gin));
   if (p.use_chunk_x_full || !p.p_x_str_bw_full) {
     run_x_bw_chunked(
         p, nr, pr, p.sb_buf.data(),
@@ -647,30 +709,37 @@ void c3d_x_bw(PwPlan &p, const double *gin) {
 }
 
 void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
-  if (p.nx_loc <= 0) return;
-  if (!p.c2c_plans_ready) PwPlanRegistry::instance().ensure_c2c_plans(p);
+  if (p.nx_loc <= 0)
+    return;
+  if (!p.c2c_plans_ready)
+    PwPlanRegistry::instance().ensure_c2c_plans(p);
   const int64_t plane_c = static_cast<int64_t>(p.nz) * p.ny_pad_c;
 
-  parallel_range(p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-    auto &ws = p.thr[tid];
-    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
-      const int32_t bx = (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
-      for (int32_t b = 0; b < bx; ++b) {
-        transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + b),
-                                 ws.c_out.data(), false);
-        fftw_execute_dft(p.p_c2c_y_bw.get(), ws.c_out.data(), ws.c_tmp.data());
-        fftw_execute_dft(p.p_c2c_z_bw.get(), ws.c_tmp.data(),
-                         ws.c_pl.data() + b * plane_c);
-      }
-      simd::scatter_c3d_strip(ws.c_pl.as_double(), p.nx_loc, p.ny, p.nz,
-                              static_cast<int32_t>(x0), bx, p.ny_pad_c, c3d);
-    }
-  });
+  parallel_range(
+      p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
+        auto &ws = p.thr[tid];
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
+          const int32_t bx =
+              (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
+          for (int32_t b = 0; b < bx; ++b) {
+            transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + b),
+                                     ws.c_out.data(), false);
+            fftw_execute_dft(p.p_c2c_y_bw.get(), ws.c_out.data(),
+                             ws.c_tmp.data());
+            fftw_execute_dft(p.p_c2c_z_bw.get(), ws.c_tmp.data(),
+                             ws.c_pl.data() + b * plane_c);
+          }
+          simd::scatter_c3d_strip(ws.c_pl.as_double(), p.nx_loc, p.ny, p.nz,
+                                  static_cast<int32_t>(x0), bx, p.ny_pad_c,
+                                  c3d);
+        }
+      });
 }
 
 /* ============================================================================
  * 3. Fused Spin-Paired UKS Ray-Space XC Stages
- * ============================================================================ */
+ * ============================================================================
+ */
 void pair_yz_fw_pack(PwPlan &p, const double *a, const double *b, double sa,
                      double sb) {
 #if defined(__AVX512F__)
@@ -695,10 +764,12 @@ void pair_scaled_yz_fw_pack(PwPlan &p, const double *a, const double *b,
 #if defined(__AVX512F__)
   const __m256d vsa = _mm256_set1_pd(sa), vsb = _mm256_set1_pd(sb);
   auto pack4 = [&](int64_t roff) noexcept {
-    const __m256d va = _mm256_mul_pd(
-        vsa, _mm256_mul_pd(_mm256_loadu_pd(scale_a + roff), _mm256_loadu_pd(a + roff)));
-    const __m256d vb = _mm256_mul_pd(
-        vsb, _mm256_mul_pd(_mm256_loadu_pd(scale_b + roff), _mm256_loadu_pd(b + roff)));
+    const __m256d va =
+        _mm256_mul_pd(vsa, _mm256_mul_pd(_mm256_loadu_pd(scale_a + roff),
+                                         _mm256_loadu_pd(a + roff)));
+    const __m256d vb =
+        _mm256_mul_pd(vsb, _mm256_mul_pd(_mm256_loadu_pd(scale_b + roff),
+                                         _mm256_loadu_pd(b + roff)));
     return simd::pack_pair4_vals_to_zmm(va, vb);
   };
 #else
@@ -776,94 +847,120 @@ void xc_div_post_yz_fw_pack(PwPlan &p, int32_t is_first, int32_t has_tot,
 
 void pair_yz_bw_unpack(PwPlan &p, double *a, double *b, int32_t add_mode) {
   const int32_t nx_loc = p.nx_loc, ny = p.ny, nz = p.nz;
-  if (nx_loc <= 0) return;
-  if (!p.c2c_plans_ready) PwPlanRegistry::instance().ensure_c2c_plans(p);
+  if (nx_loc <= 0)
+    return;
+  if (!p.c2c_plans_ready)
+    PwPlanRegistry::instance().ensure_c2c_plans(p);
   const int64_t plane_c = static_cast<int64_t>(nz) * p.ny_pad_c;
   const int32_t ny_pad = p.ny_pad_c;
 
-  parallel_range(nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-    auto &ws = p.thr[tid];
-    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
-      const int32_t bx = (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
-      for (int32_t k = 0; k < bx; ++k) {
-        transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + k),
-                                 ws.c_out.data(), false);
-        fftw_execute_dft(p.p_c2c_y_bw.get(), ws.c_out.data(), ws.c_tmp.data());
-        fftw_execute_dft(p.p_c2c_z_bw.get(), ws.c_tmp.data(),
-                         ws.c_pl.data() + k * plane_c);
-      }
-      const double *pl = ws.c_pl.as_double();
+  parallel_range(
+      nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
+        auto &ws = p.thr[tid];
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
+          const int32_t bx =
+              (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
+          for (int32_t k = 0; k < bx; ++k) {
+            transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + k),
+                                     ws.c_out.data(), false);
+            fftw_execute_dft(p.p_c2c_y_bw.get(), ws.c_out.data(),
+                             ws.c_tmp.data());
+            fftw_execute_dft(p.p_c2c_z_bw.get(), ws.c_tmp.data(),
+                             ws.c_pl.data() + k * plane_c);
+          }
+          const double *pl = ws.c_pl.as_double();
 #if defined(__AVX512F__)
-      if (bx == 4) {
-        const double *srcs[4];
-        for (int k = 0; k < 4; ++k) srcs[k] = pl + 2LL * k * plane_c;
-        for (int32_t iz = 0; iz < nz; ++iz) {
-          double *za = a + static_cast<int64_t>(iz) * ny * nx_loc + x0;
-          double *zb = b + static_cast<int64_t>(iz) * ny * nx_loc + x0;
-          int32_t iy = 0;
-          for (; iy + 4 <= ny; iy += 4) {
-            const int64_t off = 2LL * (static_cast<int64_t>(iz) * ny_pad + iy);
-            __m512d r0 = _mm512_loadu_pd(srcs[0] + off);
-            __m512d r1 = _mm512_loadu_pd(srcs[1] + off);
-            __m512d r2 = _mm512_loadu_pd(srcs[2] + off);
-            __m512d r3 = _mm512_loadu_pd(srcs[3] + off);
-            simd::transpose_4x4_c128_zmm(r0, r1, r2, r3);
-            const bool add = (add_mode != 0);
-            simd::store_zmm_to_pair4(r0, za + static_cast<int64_t>(iy + 0) * nx_loc,
-                                     zb + static_cast<int64_t>(iy + 0) * nx_loc, add);
-            simd::store_zmm_to_pair4(r1, za + static_cast<int64_t>(iy + 1) * nx_loc,
-                                     zb + static_cast<int64_t>(iy + 1) * nx_loc, add);
-            simd::store_zmm_to_pair4(r2, za + static_cast<int64_t>(iy + 2) * nx_loc,
-                                     zb + static_cast<int64_t>(iy + 2) * nx_loc, add);
-            simd::store_zmm_to_pair4(r3, za + static_cast<int64_t>(iy + 3) * nx_loc,
-                                     zb + static_cast<int64_t>(iy + 3) * nx_loc, add);
-          }
-          for (; iy < ny; ++iy) {
-            double *ra = za + static_cast<int64_t>(iy) * nx_loc;
-            double *rb = zb + static_cast<int64_t>(iy) * nx_loc;
-            for (int k = 0; k < 4; ++k) {
-              const double *s = srcs[k] + 2LL * (static_cast<int64_t>(iz) * ny_pad + iy);
-              if (add_mode) { ra[k] += s[0]; rb[k] += s[1]; }
-              else          { ra[k]  = s[0]; rb[k]  = s[1]; }
+          if (bx == 4) {
+            const double *srcs[4];
+            for (int k = 0; k < 4; ++k)
+              srcs[k] = pl + 2LL * k * plane_c;
+            for (int32_t iz = 0; iz < nz; ++iz) {
+              double *za = a + static_cast<int64_t>(iz) * ny * nx_loc + x0;
+              double *zb = b + static_cast<int64_t>(iz) * ny * nx_loc + x0;
+              int32_t iy = 0;
+              for (; iy + 4 <= ny; iy += 4) {
+                const int64_t off =
+                    2LL * (static_cast<int64_t>(iz) * ny_pad + iy);
+                __m512d r0 = _mm512_loadu_pd(srcs[0] + off);
+                __m512d r1 = _mm512_loadu_pd(srcs[1] + off);
+                __m512d r2 = _mm512_loadu_pd(srcs[2] + off);
+                __m512d r3 = _mm512_loadu_pd(srcs[3] + off);
+                simd::transpose_4x4_c128_zmm(r0, r1, r2, r3);
+                const bool add = (add_mode != 0);
+                simd::store_zmm_to_pair4(
+                    r0, za + static_cast<int64_t>(iy + 0) * nx_loc,
+                    zb + static_cast<int64_t>(iy + 0) * nx_loc, add);
+                simd::store_zmm_to_pair4(
+                    r1, za + static_cast<int64_t>(iy + 1) * nx_loc,
+                    zb + static_cast<int64_t>(iy + 1) * nx_loc, add);
+                simd::store_zmm_to_pair4(
+                    r2, za + static_cast<int64_t>(iy + 2) * nx_loc,
+                    zb + static_cast<int64_t>(iy + 2) * nx_loc, add);
+                simd::store_zmm_to_pair4(
+                    r3, za + static_cast<int64_t>(iy + 3) * nx_loc,
+                    zb + static_cast<int64_t>(iy + 3) * nx_loc, add);
+              }
+              for (; iy < ny; ++iy) {
+                double *ra = za + static_cast<int64_t>(iy) * nx_loc;
+                double *rb = zb + static_cast<int64_t>(iy) * nx_loc;
+                for (int k = 0; k < 4; ++k) {
+                  const double *s =
+                      srcs[k] + 2LL * (static_cast<int64_t>(iz) * ny_pad + iy);
+                  if (add_mode) {
+                    ra[k] += s[0];
+                    rb[k] += s[1];
+                  } else {
+                    ra[k] = s[0];
+                    rb[k] = s[1];
+                  }
+                }
+              }
             }
-          }
-        }
-      } else
+          } else
 #endif
-      {
-        for (int32_t iz = 0; iz < nz; ++iz) {
-          double *za = a + static_cast<int64_t>(iz) * ny * nx_loc + x0;
-          double *zb = b + static_cast<int64_t>(iz) * ny * nx_loc + x0;
-          for (int32_t iy = 0; iy < ny; ++iy) {
-            double *ra = za + static_cast<int64_t>(iy) * nx_loc;
-            double *rb = zb + static_cast<int64_t>(iy) * nx_loc;
-            for (int32_t k = 0; k < bx; ++k) {
-              const double *s = pl + 2LL * (static_cast<int64_t>(k) * plane_c +
-                                            static_cast<int64_t>(iz) * ny_pad + iy);
-              if (add_mode) { ra[k] += s[0]; rb[k] += s[1]; }
-              else          { ra[k]  = s[0]; rb[k]  = s[1]; }
+          {
+            for (int32_t iz = 0; iz < nz; ++iz) {
+              double *za = a + static_cast<int64_t>(iz) * ny * nx_loc + x0;
+              double *zb = b + static_cast<int64_t>(iz) * ny * nx_loc + x0;
+              for (int32_t iy = 0; iy < ny; ++iy) {
+                double *ra = za + static_cast<int64_t>(iy) * nx_loc;
+                double *rb = zb + static_cast<int64_t>(iy) * nx_loc;
+                for (int32_t k = 0; k < bx; ++k) {
+                  const double *s =
+                      pl + 2LL * (static_cast<int64_t>(k) * plane_c +
+                                  static_cast<int64_t>(iz) * ny_pad + iy);
+                  if (add_mode) {
+                    ra[k] += s[0];
+                    rb[k] += s[1];
+                  } else {
+                    ra[k] = s[0];
+                    rb[k] = s[1];
+                  }
+                }
+              }
             }
           }
         }
-      }
-    }
-  });
+      });
 }
 
 /* ============================================================================
  * 4. Unified Ray-Space X-FFT & Derivative Engines (UKS Full & RKS Half-Z)
- * ============================================================================ */
+ * ============================================================================
+ */
 void ray_x_fw_store(PwPlan &p, double scale, bool use_half_mode) {
   const auto rm = select_ray_mode(p, use_half_mode);
   const int32_t nx = p.nx;
-  if (rm.nr <= 0) return;
+  if (rm.nr <= 0)
+    return;
   p.z_rays.ensure(static_cast<size_t>(nx) * rm.nr);
   run_x_fw_chunked(
       p, rm.nr, rm.pr, p.sb_buf.data(),
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.p_x_fw_b8.get(), xa, xb);
-        call_mlir_scale_complex(kPwXChunk * nx, reinterpret_cast<const double *>(xb),
-                                scale, p.z_rays.as_double() + 2LL * r0 * nx);
+        call_mlir_scale_complex(kPwXChunk * nx,
+                                reinterpret_cast<const double *>(xb), scale,
+                                p.z_rays.as_double() + 2LL * r0 * nx);
       },
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.p_x_fw_b1.get(), xa, xb);
@@ -876,20 +973,23 @@ void ray_derive_x_bw(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
                      bool use_half_mode) {
   const auto rm = select_ray_mode(p, use_half_mode);
   const int32_t nx = p.nx;
-  if (rm.nr <= 0 || !p.z_rays) return;
+  if (rm.nr <= 0 || !p.z_rays)
+    return;
   std::vector<double> gx;
   if (dir0 == 0) {
     gx.resize(nx);
-    for (int32_t lx0 = 0; lx0 < nx; ++lx0) gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
+    for (int32_t lx0 = 0; lx0 < nx; ++lx0)
+      gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
   }
   const double *gx_ptr = gx.empty() ? nullptr : gx.data();
   run_x_bw_chunked(
       p, rm.nr, rm.pr, p.sb_buf.data(),
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         for (int b = 0; b < kPwXChunk; ++b) {
-          apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, 1.0, 0, gx_ptr, rm.ky0,
-                       rm.kz0, r0 + b, p.z_rays.as_double() + 2LL * (r0 + b) * nx,
-                       reinterpret_cast<double *>(xa + static_cast<int64_t>(b) * nx));
+          apply_ray_ig(
+              nx, p.ny, p.nz, dir0, b_dir, nyq, 1.0, 0, gx_ptr, rm.ky0, rm.kz0,
+              r0 + b, p.z_rays.as_double() + 2LL * (r0 + b) * nx,
+              reinterpret_cast<double *>(xa + static_cast<int64_t>(b) * nx));
         }
         fftw_execute_dft(p.p_x_bw_b8.get(), xa, xb);
       },
@@ -905,12 +1005,14 @@ void ray_x_fw_derive_accum(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
                            double scale, int32_t accum, bool use_half_mode) {
   const auto rm = select_ray_mode(p, use_half_mode);
   const int32_t nx = p.nx;
-  if (rm.nr <= 0) return;
+  if (rm.nr <= 0)
+    return;
   p.z_rays.ensure(static_cast<size_t>(nx) * rm.nr);
   std::vector<double> gx;
   if (dir0 == 0) {
     gx.resize(nx);
-    for (int32_t lx0 = 0; lx0 < nx; ++lx0) gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
+    for (int32_t lx0 = 0; lx0 < nx; ++lx0)
+      gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
   }
   const double *gx_ptr = gx.empty() ? nullptr : gx.data();
   run_x_fw_chunked(
@@ -920,7 +1022,8 @@ void ray_x_fw_derive_accum(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
         for (int b = 0; b < kPwXChunk; ++b) {
           apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, scale, accum, gx_ptr,
                        rm.ky0, rm.kz0, r0 + b,
-                       reinterpret_cast<const double *>(xb + static_cast<int64_t>(b) * nx),
+                       reinterpret_cast<const double *>(
+                           xb + static_cast<int64_t>(b) * nx),
                        p.z_rays.as_double() + 2LL * (r0 + b) * nx);
         }
       },
@@ -933,7 +1036,8 @@ void ray_x_fw_derive_accum(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
 }
 
 void ray_x_bw_from_store(PwPlan &p, bool use_half_mode) {
-  if (!p.z_rays) return;
+  if (!p.z_rays)
+    return;
   if (use_half_mode) {
     exec_x_bw_r3d(p, p.z_rays.data());
   } else {
@@ -943,10 +1047,12 @@ void ray_x_bw_from_store(PwPlan &p, bool use_half_mode) {
 
 /* ============================================================================
  * 5. Fused RKS Real-Space Helper Stages
- * ============================================================================ */
+ * ============================================================================
+ */
 void r3d_scatter_store(PwPlan &p, const double *pw_c1d) {
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
-  if (nr <= 0) return;
+  if (nr <= 0)
+    return;
   p.z_rays.ensure(static_cast<size_t>(p.nx) * nr);
   scatter_c1d_to_rays(p, pw_c1d, p.z_rays.as_double());
 }
@@ -956,9 +1062,9 @@ void r3d_yz_bw_unpack_grad_norm(PwPlan &p, double *dz, const double *dx,
                                 int32_t has_tot, double *tx, double *ty,
                                 double *tz) {
   run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::scatter_r3d_strip_grad_norm(
-        r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
-        dz, dx, dy, norm_drho, has_tot, tx, ty, tz);
+    simd::scatter_r3d_strip_grad_norm(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
+                                      p.ny_pad_r, dz, dx, dy, norm_drho,
+                                      has_tot, tx, ty, tz);
   });
 }
 
@@ -966,9 +1072,9 @@ void r3d_xc_div_post_yz_fw_pack(PwPlan &p, int32_t is_first, double drho_cutoff,
                                 double *dt, const double *nt,
                                 const double *drho) {
   run_r3d_yz_fw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::extract_r3d_strip_div_post(
-        is_first, drho_cutoff, dt, nt, drho,
-        p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r, r_pl);
+    simd::extract_r3d_strip_div_post(is_first, drho_cutoff, dt, nt, drho,
+                                     p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
+                                     r_pl);
   });
 }
 

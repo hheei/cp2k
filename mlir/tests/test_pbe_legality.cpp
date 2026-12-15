@@ -20,11 +20,12 @@ constexpr double kPi = 3.141592653589793238462643383279502884197;
 /* Verbatim translation of CP2K src/xc/xc_pbe.F pbe_lda_calc lines 489-659 */
 void ref_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
                  double beta, double mu, double scale_ex, double scale_ec,
-                 const double *rho, const double *norm_drho,
-                 double *e_0, double *e_rho, double *e_ndrho) {
+                 const double *rho, const double *norm_drho, double *e_0,
+                 double *e_rho, double *e_ndrho) {
   const double gamma_var = (1.0 - std::log(2.0)) / (kPi * kPi);
   const double p_1 = 1.0, A_1 = 0.031091, alpha_1_1 = 0.21370;
-  const double beta_1_1 = 7.5957, beta_2_1 = 3.5876, beta_3_1 = 1.6382, beta_4_1 = 0.49294;
+  const double beta_1_1 = 7.5957, beta_2_1 = 3.5876, beta_3_1 = 1.6382,
+               beta_4_1 = 0.49294;
   const double t1 = std::pow(3.0, 1.0 / 3.0);
   const double t2 = std::pow(4.0, 1.0 / 3.0);
   const double t3 = t2 * t2;
@@ -104,8 +105,8 @@ void ref_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double t127 = beta_1_1 * t126;
       const double t131 = beta_3_1 * t14;
       const double t135 = 1.0 / rs;
-      const double t138 = t127 * rsrho / 2.0 + beta_2_1 * rsrho + 1.5 * t131 * rsrho +
-                          t21 * t19 * rsrho * t135;
+      const double t138 = t127 * rsrho / 2.0 + beta_2_1 * rsrho +
+                          1.5 * t131 * rsrho + t21 * t19 * rsrho * t135;
       const double t139 = 1.0 / t26;
       const double t140 = t138 * t139;
       const double e_c_u_0rho = -2.0 * t119 * rsrho * t27 + t125 * t140;
@@ -140,7 +141,8 @@ void ref_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double t183 = t87 * t182;
       const double t186 = t167 + t170 + 2.0 * t179 * Arho + 4.0 * t183 * trho;
       const double t187 = t178 * t186;
-      const double t189 = 2.0 * t162 * t164 + t78 * t83 * t171 * t91 - t175 * t187;
+      const double t189 =
+          2.0 * t162 * t164 + t78 * t83 * t171 * t91 - t175 * t187;
       const double t190 = gamma_var * t189;
       const double t191 = 1.0 / t94;
       const double epsilon_cGGArho = e_c_u_0rho + t190 * t191;
@@ -167,13 +169,15 @@ void ref_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double t217 = t78 * t182;
       const double t218 = A * tnorm_drho;
       const double t226 = 2.0 * t168 * tnorm_drho + 4.0 * t183 * tnorm_drho;
-      const double t229 = 2.0 * t162 * t214 + 2.0 * t217 * t218 * t91 - t175 * t178 * t226;
+      const double t229 =
+          2.0 * t162 * t214 + 2.0 * t217 * t218 * t91 - t175 * t178 * t226;
       const double Hnorm_drho = gamma_var * t229 * t191;
       const double snorm_drho = t98 * t6 / 2.0;
       const double Fxnorm_drho = 2.0 * t204 * s * snorm_drho;
 
       if (grad_deriv >= 1 || grad_deriv == -1) {
-        e_ndrho[ii] += scale_ex * t108 * Fxnorm_drho + scale_ec * my_rho * Hnorm_drho;
+        e_ndrho[ii] +=
+            scale_ex * t108 * Fxnorm_drho + scale_ec * my_rho * Hnorm_drho;
       }
     }
   }
@@ -184,16 +188,18 @@ void ref_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
                  double beta, double mu, double scale_ex, double scale_ec,
                  const double *rhoa, const double *rhob,
                  const double *norm_drho, const double *norm_drhoa,
-                 const double *norm_drhob,
-                 double *e_0, double *e_ra, double *e_rb,
-                 double *e_ndr, double *e_ndra, double *e_ndrb) {
+                 const double *norm_drhob, double *e_0, double *e_ra,
+                 double *e_rb, double *e_ndr, double *e_ndra, double *e_ndrb) {
   const double gamma_var = (1.0 - std::log(2.0)) / (kPi * kPi);
   const double p_1 = 1.0, A_1 = 0.031091, alpha_1_1 = 0.21370;
-  const double beta_1_1 = 7.5957, beta_2_1 = 3.5876, beta_3_1 = 1.6382, beta_4_1 = 0.49294;
+  const double beta_1_1 = 7.5957, beta_2_1 = 3.5876, beta_3_1 = 1.6382,
+               beta_4_1 = 0.49294;
   const double p_2 = 1.0, A_2 = 0.015545, alpha_1_2 = 0.20548;
-  const double beta_1_2 = 14.1189, beta_2_2 = 6.1977, beta_3_2 = 3.3662, beta_4_2 = 0.62517;
+  const double beta_1_2 = 14.1189, beta_2_2 = 6.1977, beta_3_2 = 3.3662,
+               beta_4_2 = 0.62517;
   const double p_3 = 1.0, A_3 = 0.016887, alpha_1_3 = 0.11125;
-  const double beta_1_3 = 10.357, beta_2_3 = 3.6231, beta_3_3 = 0.88026, beta_4_3 = 0.49671;
+  const double beta_1_3 = 10.357, beta_2_3 = 3.6231, beta_3_3 = 0.88026,
+               beta_4_3 = 0.49671;
   const double t3 = std::pow(3.0, 1.0 / 3.0);
   const double t4 = std::pow(4.0, 1.0 / 3.0);
   const double t5 = t4 * t4;
@@ -207,8 +213,10 @@ void ref_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
     double my_rhob = rhob[ii] > 0.0 ? rhob[ii] : 0.0;
     double my_rho = my_rhoa + my_rhob;
     if (my_rho > eps_rho) {
-      if (my_rhoa < eps_clamp) my_rhoa = eps_clamp;
-      if (my_rhob < eps_clamp) my_rhob = eps_clamp;
+      if (my_rhoa < eps_clamp)
+        my_rhoa = eps_clamp;
+      if (my_rhob < eps_clamp)
+        my_rhob = eps_clamp;
       my_rho = my_rhoa + my_rhob;
       const double my_norm_drho = norm_drho[ii];
       const double my_norm_drhoa = norm_drhoa[ii];
@@ -326,7 +334,8 @@ void ref_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double t156 = my_rhob * ex_unif_b;
 
       if (grad_deriv >= 0) {
-        e_0[ii] += scale_ex * (t140 * Fx_a + t156 * Fx_b) + scale_ec * my_rho * epsilon_cGGA;
+        e_0[ii] += scale_ex * (t140 * Fx_a + t156 * Fx_b) +
+                   scale_ec * my_rho * epsilon_cGGA;
       }
 
       const double t162 = my_rho * my_rho;
@@ -344,33 +353,40 @@ void ref_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double t179 = beta_1_1 * t178;
       const double t183 = beta_3_1 * t15;
       const double t187 = 1.0 / rs;
-      const double t190 = t179 * rsrhoa / 2.0 + beta_2_1 * rsrhoa + 1.5 * t183 * rsrhoa + t22 * t20 * rsrhoa * t187;
+      const double t190 = t179 * rsrhoa / 2.0 + beta_2_1 * rsrhoa +
+                          1.5 * t183 * rsrhoa + t22 * t20 * rsrhoa * t187;
       const double t191 = 1.0 / t27;
-      const double e_c_u_0rhoa = -2.0 * t171 * rsrhoa * t28 + t177 * t190 * t191;
+      const double e_c_u_0rhoa =
+          -2.0 * t171 * rsrhoa * t28 + t177 * t190 * t191;
       const double t194 = A_2 * alpha_1_2;
       const double t198 = t41 * t41;
       const double t199 = 1.0 / t198;
       const double t200 = t32 * t199;
       const double t201 = beta_1_2 * t178;
       const double t205 = beta_3_2 * t15;
-      const double t211 = t201 * rsrhoa / 2.0 + beta_2_2 * rsrhoa + 1.5 * t205 * rsrhoa + t40 * t38 * rsrhoa * t187;
+      const double t211 = t201 * rsrhoa / 2.0 + beta_2_2 * rsrhoa +
+                          1.5 * t205 * rsrhoa + t40 * t38 * rsrhoa * t187;
       const double t212 = 1.0 / t45;
-      const double e_c_u_1rhoa = -2.0 * t194 * rsrhoa * t46 + t200 * t211 * t212;
+      const double e_c_u_1rhoa =
+          -2.0 * t194 * rsrhoa * t46 + t200 * t211 * t212;
       const double t215 = A_3 * alpha_1_3;
       const double t219 = t59 * t59;
       const double t220 = 1.0 / t219;
       const double t221 = t50 * t220;
       const double t222 = beta_1_3 * t178;
       const double t226 = beta_3_3 * t15;
-      const double t232 = t222 * rsrhoa / 2.0 + beta_2_3 * rsrhoa + 1.5 * t226 * rsrhoa + t58 * t56 * rsrhoa * t187;
+      const double t232 = t222 * rsrhoa / 2.0 + beta_2_3 * rsrhoa +
+                          1.5 * t226 * rsrhoa + t58 * t56 * rsrhoa * t187;
       const double t233 = 1.0 / t63;
       const double alpha_crhoa = 2.0 * t215 * rsrhoa * t64 - t221 * t232 * t233;
-      const double frhoa = (4.0 / 3.0 * t71 * chirhoa - 4.0 / 3.0 * t74 * chirhoa) * t69;
+      const double frhoa =
+          (4.0 / 3.0 * t71 * chirhoa - 4.0 / 3.0 * t74 * chirhoa) * t69;
       const double t244 = t79 * chi;
       const double t245 = t78 * t244;
       const double epsilon_c_unifrhoa =
-          e_c_u_0rhoa + alpha_crhoa * f * t82 + alpha_c * frhoa * t82 - 4.0 * t77 * t245 * chirhoa +
-          (e_c_u_1rhoa - e_c_u_0rhoa) * f * t80 + t84 * frhoa * t80 + 4.0 * t85 * t244 * chirhoa;
+          e_c_u_0rhoa + alpha_crhoa * f * t82 + alpha_c * frhoa * t82 -
+          4.0 * t77 * t245 * chirhoa + (e_c_u_1rhoa - e_c_u_0rhoa) * f * t80 +
+          t84 * frhoa * t80 + 4.0 * t85 * t244 * chirhoa;
       const double t257 = 1.0 / t71;
       const double t259 = 1.0 / t74;
       const double phirhoa = t257 * chirhoa / 3.0 - t259 * chirhoa / 3.0;
@@ -385,7 +401,8 @@ void ref_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double t274 = t273 * t2;
       const double t277 = t97 * t163;
       const double t278 = t96 * t277;
-      const double trhoa = -t269 * t98 * phirhoa / 2.0 - t96 * t274 * k_srhoa / 2.0 - t278 / 2.0;
+      const double trhoa =
+          -t269 * t98 * phirhoa / 2.0 - t96 * t274 * k_srhoa / 2.0 - t278 / 2.0;
       const double t280 = t108 * t108;
       const double t281 = 1.0 / t280;
       const double t282 = epsilon_c_unifrhoa * t100;
@@ -408,9 +425,11 @@ void ref_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double t317 = t111 * t;
       const double t318 = t115 * t317;
       const double t321 = t302 + t305 + 2.0 * t314 * Arhoa + 4.0 * t318 * trhoa;
-      const double t324 = 2.0 * t297 * t298 * trhoa + t101 * t111 * t306 * t119 - t310 * t313 * t321;
+      const double t324 = 2.0 * t297 * t298 * trhoa +
+                          t101 * t111 * t306 * t119 - t310 * t313 * t321;
       const double t325 = 1.0 / t122;
-      const double epsilon_cGGArhoa = epsilon_c_unifrhoa + 3.0 * t293 * t123 * phirhoa + t110 * t324 * t325;
+      const double epsilon_cGGArhoa =
+          epsilon_c_unifrhoa + 3.0 * t293 * t123 * phirhoa + t110 * t324 * t325;
       const double t329 = t126 * t126;
       const double kf_arhoa = t124 / t329 * t90 / 3.0;
       const double ex_unif_arhoa = -0.75 * t7 * kf_arhoa;
@@ -427,12 +446,15 @@ void ref_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double e_c_u_0rhob = e_c_u_0rhoa;
       const double e_c_u_1rhob = e_c_u_1rhoa;
       const double alpha_crhob = alpha_crhoa;
-      const double frhob = (4.0 / 3.0 * t71 * chirhob - 4.0 / 3.0 * t74 * chirhob) * t69;
+      const double frhob =
+          (4.0 / 3.0 * t71 * chirhob - 4.0 / 3.0 * t74 * chirhob) * t69;
       const double epsilon_c_unifrhob =
-          e_c_u_0rhob + alpha_crhob * f * t82 + alpha_c * frhob * t82 - 4.0 * t77 * t245 * chirhob +
-          (e_c_u_1rhob - e_c_u_0rhob) * f * t80 + t84 * frhob * t80 + 4.0 * t85 * t244 * chirhob;
+          e_c_u_0rhob + alpha_crhob * f * t82 + alpha_c * frhob * t82 -
+          4.0 * t77 * t245 * chirhob + (e_c_u_1rhob - e_c_u_0rhob) * f * t80 +
+          t84 * frhob * t80 + 4.0 * t85 * t244 * chirhob;
       const double phirhob = t257 * chirhob / 3.0 - t259 * chirhob / 3.0;
-      const double trhob = -t269 * t98 * phirhob / 2.0 - t96 * t274 * k_srhoa / 2.0 - t278 / 2.0;
+      const double trhob =
+          -t269 * t98 * phirhob / 2.0 - t96 * t274 * k_srhoa / 2.0 - t278 / 2.0;
       const double t427 = epsilon_c_unifrhob * t100;
       const double t432 = -t427 * t105 + 3.0 * t102 * t285 * phirhob;
       const double Arhob = -t101 * t281 * t432 * t107;
@@ -440,8 +462,10 @@ void ref_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double t444 = 2.0 * t303 * trhob;
       const double t445 = t442 + t444;
       const double t453 = t442 + t444 + 2.0 * t314 * Arhob + 4.0 * t318 * trhob;
-      const double t456 = 2.0 * t297 * t298 * trhob + t101 * t111 * t445 * t119 - t310 * t313 * t453;
-      const double epsilon_cGGArhob = epsilon_c_unifrhob + 3.0 * t293 * t123 * phirhob + t110 * t456 * t325;
+      const double t456 = 2.0 * t297 * t298 * trhob +
+                          t101 * t111 * t445 * t119 - t310 * t313 * t453;
+      const double epsilon_cGGArhob =
+          epsilon_c_unifrhob + 3.0 * t293 * t123 * phirhob + t110 * t456 * t325;
       const double t460 = t143 * t143;
       const double kf_brhob = t124 / t460 * t90 / 3.0;
       const double ex_unif_brhob = -0.75 * t7 * kf_brhob;
@@ -458,16 +482,19 @@ void ref_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho, double kappa,
       const double t493 = t101 * t317;
       const double t494 = A * tnorm_drho;
       const double t502 = 2.0 * t303 * tnorm_drho + 4.0 * t318 * tnorm_drho;
-      const double t505 = 2.0 * t297 * t298 * tnorm_drho + 2.0 * t493 * t494 * t119 - t310 * t313 * t502;
+      const double t505 = 2.0 * t297 * t298 * tnorm_drho +
+                          2.0 * t493 * t494 * t119 - t310 * t313 * t502;
       const double Hnorm_drho = t110 * t505 * t325;
       const double Fx_anorm_drhoa = 2.0 * t346 * s_a * (t129 * t131 / 2.0);
       const double Fx_bnorm_drhob = 2.0 * t477 * s_b * (t146 * t148 / 2.0);
 
       if (grad_deriv >= 1 || grad_deriv == -1) {
-        e_ra[ii] += scale_ex * (ex_unif_a * Fx_a + t350 * Fx_a + t140 * Fx_arhoa) +
-                    scale_ec * (epsilon_cGGA + my_rho * epsilon_cGGArhoa);
-        e_rb[ii] += scale_ex * (ex_unif_b * Fx_b + t481 * Fx_b + t156 * Fx_brhob) +
-                    scale_ec * (epsilon_cGGA + my_rho * epsilon_cGGArhob);
+        e_ra[ii] +=
+            scale_ex * (ex_unif_a * Fx_a + t350 * Fx_a + t140 * Fx_arhoa) +
+            scale_ec * (epsilon_cGGA + my_rho * epsilon_cGGArhoa);
+        e_rb[ii] +=
+            scale_ex * (ex_unif_b * Fx_b + t481 * Fx_b + t156 * Fx_brhob) +
+            scale_ec * (epsilon_cGGA + my_rho * epsilon_cGGArhob);
         e_ndr[ii] += scale_ec * my_rho * Hnorm_drho;
         e_ndra[ii] += scale_ex * t140 * Fx_anorm_drhoa;
         e_ndrb[ii] += scale_ex * t156 * Fx_bnorm_drhob;
@@ -490,8 +517,8 @@ int main() {
   };
   const PbeParam params[] = {
       {"PBE_orig", 0.804, 0.066725, 0.066725 * kPi * kPi / 3.0},
-      {"revPBE",   1.245, 0.066725, 0.066725 * kPi * kPi / 3.0},
-      {"PBEsol",   0.804, 0.046,    10.0 / 81.0},
+      {"revPBE", 1.245, 0.066725, 0.066725 * kPi * kPi / 3.0},
+      {"PBEsol", 0.804, 0.046, 10.0 / 81.0},
   };
   const double scales[][2] = {{1.0, 1.0}, {0.75, 1.0}, {1.0, 0.0}, {0.0, 1.0}};
   const int32_t derivs[] = {1, 0, -1};
@@ -524,24 +551,29 @@ int main() {
             } else {
               const double u = static_cast<double>((i * 37) % 1000) / 1000.0;
               rho[i] = std::pow(10.0, -9.8 + 11.8 * u);
-              const double v = static_cast<double>((i * 53 + 11) % 1000) / 1000.0;
-              ndrho[i] = (i % 11 == 0) ? 0.0 : std::pow(10.0, -6.0 + 9.0 * v) * std::min(1.0, rho[i] * 1e4);
+              const double v =
+                  static_cast<double>((i * 53 + 11) % 1000) / 1000.0;
+              ndrho[i] = (i % 11 == 0) ? 0.0
+                                       : std::pow(10.0, -6.0 + 9.0 * v) *
+                                             std::min(1.0, rho[i] * 1e4);
             }
             e0_m[i] = e0_r[i] = 0.125 * static_cast<double>(i % 7) - 0.3;
             er_m[i] = er_r[i] = -0.25 * static_cast<double>(i % 5) + 0.1;
             end_m[i] = end_r[i] = 0.05 * static_cast<double>(i % 9);
           }
 
-          cp2k_mlir_xc_pbe_lda(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1],
-                               rho.data(), ndrho.data(),
-                               e0_m.data(), er_m.data(), end_m.data());
+          cp2k_mlir_xc_pbe_lda(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0],
+                               sc[1], rho.data(), ndrho.data(), e0_m.data(),
+                               er_m.data(), end_m.data());
           ref_pbe_lda(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1],
-                      rho.data(), ndrho.data(),
-                      e0_r.data(), er_r.data(), end_r.data());
+                      rho.data(), ndrho.data(), e0_r.data(), er_r.data(),
+                      end_r.data());
 
           for (int64_t i = 0; i < n; ++i) {
-            if (!std::isfinite(e0_m[i]) || !std::isfinite(er_m[i]) || !std::isfinite(end_m[i])) {
-              std::fprintf(stderr, "FAIL LDA non-finite (%s gd=%d n=%lld i=%lld)\n",
+            if (!std::isfinite(e0_m[i]) || !std::isfinite(er_m[i]) ||
+                !std::isfinite(end_m[i])) {
+              std::fprintf(stderr,
+                           "FAIL LDA non-finite (%s gd=%d n=%lld i=%lld)\n",
                            p.name, gd, (long long)n, (long long)i);
               return 1;
             }
@@ -552,18 +584,24 @@ int main() {
 
           /* LSD test */
           std::vector<double> rhoa(n), rhob(n), ndt(n), nda(n), ndb(n);
-          std::vector<double> le0_m(n), lra_m(n), lrb_m(n), lndr_m(n), lnda_m(n), lndb_m(n);
-          std::vector<double> le0_r(n), lra_r(n), lrb_r(n), lndr_r(n), lnda_r(n), lndb_r(n);
+          std::vector<double> le0_m(n), lra_m(n), lrb_m(n), lndr_m(n),
+              lnda_m(n), lndb_m(n);
+          std::vector<double> le0_r(n), lra_r(n), lrb_r(n), lndr_r(n),
+              lnda_r(n), lndb_r(n);
 
           for (int64_t i = 0; i < n; ++i) {
             if (i % 19 == 0) {
-              rhoa[i] = 0.0; rhob[i] = 0.0;
+              rhoa[i] = 0.0;
+              rhob[i] = 0.0;
             } else if (i % 19 == 1) {
-              rhoa[i] = 1.0; rhob[i] = 0.0; /* tests EPSILON*1e4 clamp! */
+              rhoa[i] = 1.0;
+              rhob[i] = 0.0; /* tests EPSILON*1e4 clamp! */
             } else if (i % 19 == 2) {
-              rhoa[i] = -1e-4; rhob[i] = 0.25;
+              rhoa[i] = -1e-4;
+              rhob[i] = 0.25;
             } else if (i % 19 == 3) {
-              rhoa[i] = 1e-12; rhob[i] = 5e-3;
+              rhoa[i] = 1e-12;
+              rhob[i] = 5e-3;
             } else {
               const double u = static_cast<double>((i * 41) % 1000) / 1000.0;
               const double rtot = std::pow(10.0, -9.5 + 11.5 * u);
@@ -571,7 +609,8 @@ int main() {
               rhoa[i] = rtot * pol;
               rhob[i] = rtot * (1.0 - pol);
             }
-            const double s_lim = std::min(1.0, (std::max(0.0, rhoa[i]) + std::max(0.0, rhob[i])) * 1e4);
+            const double s_lim = std::min(
+                1.0, (std::max(0.0, rhoa[i]) + std::max(0.0, rhob[i])) * 1e4);
             nda[i] = (i % 13 == 0) ? 0.0 : 0.3 * s_lim * (1.0 + (i % 7));
             ndb[i] = (i % 11 == 0) ? 0.0 : 0.25 * s_lim * (1.0 + (i % 5));
             ndt[i] = 0.8 * (nda[i] + ndb[i]);
@@ -583,26 +622,29 @@ int main() {
             lndb_m[i] = lndb_r[i] = -0.09 * (i % 8);
           }
 
-          cp2k_mlir_xc_pbe_lsd(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1],
-                               rhoa.data(), rhob.data(), ndt.data(), nda.data(), ndb.data(),
-                               le0_m.data(), lra_m.data(), lrb_m.data(),
-                               lndr_m.data(), lnda_m.data(), lndb_m.data());
+          cp2k_mlir_xc_pbe_lsd(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0],
+                               sc[1], rhoa.data(), rhob.data(), ndt.data(),
+                               nda.data(), ndb.data(), le0_m.data(),
+                               lra_m.data(), lrb_m.data(), lndr_m.data(),
+                               lnda_m.data(), lndb_m.data());
           ref_pbe_lsd(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1],
-                      rhoa.data(), rhob.data(), ndt.data(), nda.data(), ndb.data(),
-                      le0_r.data(), lra_r.data(), lrb_r.data(),
+                      rhoa.data(), rhob.data(), ndt.data(), nda.data(),
+                      ndb.data(), le0_r.data(), lra_r.data(), lrb_r.data(),
                       lndr_r.data(), lnda_r.data(), lndb_r.data());
 
           for (int64_t i = 0; i < n; ++i) {
-            if (!std::isfinite(le0_m[i]) || !std::isfinite(lra_m[i]) || !std::isfinite(lrb_m[i]) ||
-                !std::isfinite(lndr_m[i]) || !std::isfinite(lnda_m[i]) || !std::isfinite(lndb_m[i])) {
-              std::fprintf(stderr, "FAIL LSD non-finite (%s gd=%d n=%lld i=%lld)\n",
+            if (!std::isfinite(le0_m[i]) || !std::isfinite(lra_m[i]) ||
+                !std::isfinite(lrb_m[i]) || !std::isfinite(lndr_m[i]) ||
+                !std::isfinite(lnda_m[i]) || !std::isfinite(lndb_m[i])) {
+              std::fprintf(stderr,
+                           "FAIL LSD non-finite (%s gd=%d n=%lld i=%lld)\n",
                            p.name, gd, (long long)n, (long long)i);
               return 1;
             }
-            const double e_pt = std::max({
-                rel_err(le0_m[i], le0_r[i]), rel_err(lra_m[i], lra_r[i]),
-                rel_err(lrb_m[i], lrb_r[i]), rel_err(lndr_m[i], lndr_r[i]),
-                rel_err(lnda_m[i], lnda_r[i]), rel_err(lndb_m[i], lndb_r[i])});
+            const double e_pt = std::max(
+                {rel_err(le0_m[i], le0_r[i]), rel_err(lra_m[i], lra_r[i]),
+                 rel_err(lrb_m[i], lrb_r[i]), rel_err(lndr_m[i], lndr_r[i]),
+                 rel_err(lnda_m[i], lnda_r[i]), rel_err(lndb_m[i], lndb_r[i])});
             if (rhoa[i] > 1.0e-8 && rhob[i] > 1.0e-8) {
               max_lsd_int = std::max(max_lsd_int, e_pt);
             } else {
@@ -614,10 +656,13 @@ int main() {
     }
   }
 
-  std::printf("[PASS] MLIR PBE legality (vs verbatim Maple xc_pbe.F): max_rel_lda=%.3e, max_rel_lsd_int=%.3e, max_rel_lsd_clamp=%.3e\n",
-              max_lda, max_lsd_int, max_lsd_clamp);
-  /* Verbatim Maple ref_pbe_lda itself loses ~4.7e-14 on rho~1e-10 via exp(x)-1 / log(1+u);
-   * independent 113-bit quad-precision accuracy (<= 5e-15) is verified in test_math_accuracy. */
+  std::printf(
+      "[PASS] MLIR PBE legality (vs verbatim Maple xc_pbe.F): "
+      "max_rel_lda=%.3e, max_rel_lsd_int=%.3e, max_rel_lsd_clamp=%.3e\n",
+      max_lda, max_lsd_int, max_lsd_clamp);
+  /* Verbatim Maple ref_pbe_lda itself loses ~4.7e-14 on rho~1e-10 via exp(x)-1
+   * / log(1+u); independent 113-bit quad-precision accuracy (<= 5e-15) is
+   * verified in test_math_accuracy. */
   if (max_lda > 1.0e-13 || max_lsd_int > 1.0e-14 || max_lsd_clamp > 1.0e-11) {
     std::fprintf(stderr, "FAIL: error exceeds tolerance!\n");
     return 1;

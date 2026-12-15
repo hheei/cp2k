@@ -6,8 +6,8 @@
 /*----------------------------------------------------------------------------*/
 /*  Distributed 3D Plane-FFT & Ray-Space XC Execution Engines                 */
 /*----------------------------------------------------------------------------*/
-#ifndef CP2K_PW_FFT_EXEC_HPP
-#define CP2K_PW_FFT_EXEC_HPP
+#ifndef PW_FFT_EXEC_HPP
+#define PW_FFT_EXEC_HPP
 
 #include "pw_fft_plan.hpp"
 
@@ -30,8 +30,8 @@ void c3d_x_bw(PwPlan &p, const double *gin);
 void c3d_yz_bw_unpack(PwPlan &p, double *c3d);
 
 /* Fused spin-paired UKS ray-space XC stages */
-void pair_yz_fw_pack(PwPlan &p, const double *a, const double *b,
-                     double sa, double sb);
+void pair_yz_fw_pack(PwPlan &p, const double *a, const double *b, double sa,
+                     double sb);
 void pair_scaled_yz_fw_pack(PwPlan &p, const double *a, const double *b,
                             const double *scale_a, const double *scale_b,
                             double sa, double sb);
@@ -42,7 +42,8 @@ void xc_div_post_yz_fw_pack(PwPlan &p, int32_t is_first, int32_t has_tot,
                             const double *drb);
 void pair_yz_bw_unpack(PwPlan &p, double *a, double *b, int32_t add_mode);
 
-/* Unified ray-space X-FFT & derivative operations (use_half_mode: false=UKS, true=RKS) */
+/* Unified ray-space X-FFT & derivative operations (use_half_mode: false=UKS,
+ * true=RKS) */
 void ray_x_fw_store(PwPlan &p, double scale, bool use_half_mode);
 void ray_derive_x_bw(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
                      bool use_half_mode);
@@ -65,4 +66,4 @@ void r3d_yz_bw_unpack_add(PwPlan &p, double *r3d);
 
 } // namespace cp2k::pw
 
-#endif /* CP2K_PW_FFT_EXEC_HPP */
+#endif /* PW_FFT_EXEC_HPP */

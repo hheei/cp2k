@@ -6,8 +6,8 @@
 /*----------------------------------------------------------------------------*/
 /*  Target-Agnostic PW Operations & AOT MLIR Kernel Wrappers (No FFTW3 Dep)   */
 /*----------------------------------------------------------------------------*/
-#ifndef CP2K_PW_OPS_HPP
-#define CP2K_PW_OPS_HPP
+#ifndef PW_OPS_HPP
+#define PW_OPS_HPP
 
 #include <cstdint>
 
@@ -20,11 +20,13 @@ static_assert(kPwTile == 64);
 
 /* Inline MLIR tile64 helpers shared between pw_ops.cpp and pw_fft_exec.cpp */
 inline void call_mlir_ig_vec(int64_t n, const double *g_vec, const double *z_in,
-                             double alpha, double *z_out, int32_t accum) noexcept {
+                             double alpha, double *z_out,
+                             int32_t accum) noexcept {
   int64_t i = 0;
   if (accum) {
     for (; i + kPwTile <= n; i += kPwTile)
-      pw_ray_ig_vec_accum_tile64(g_vec + i, z_in + 2LL * i, alpha, z_out + 2LL * i);
+      pw_ray_ig_vec_accum_tile64(g_vec + i, z_in + 2LL * i, alpha,
+                                 z_out + 2LL * i);
     for (; i < n; ++i) {
       const double g = g_vec[i] * alpha;
       z_out[2LL * i + 0] += -g * z_in[2LL * i + 1];
@@ -32,7 +34,8 @@ inline void call_mlir_ig_vec(int64_t n, const double *g_vec, const double *z_in,
     }
   } else {
     for (; i + kPwTile <= n; i += kPwTile)
-      pw_ray_ig_vec_over_tile64(g_vec + i, z_in + 2LL * i, alpha, z_out + 2LL * i);
+      pw_ray_ig_vec_over_tile64(g_vec + i, z_in + 2LL * i, alpha,
+                                z_out + 2LL * i);
     for (; i < n; ++i) {
       const double g = g_vec[i] * alpha;
       z_out[2LL * i + 0] = -g * z_in[2LL * i + 1];
@@ -114,4 +117,4 @@ void pw_axpy_c1d_gidx(int64_t ng, double alpha, int32_t mode,
 
 } // namespace cp2k::pw
 
-#endif /* CP2K_PW_OPS_HPP */
+#endif /* PW_OPS_HPP */

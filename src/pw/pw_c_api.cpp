@@ -6,8 +6,8 @@
 /*----------------------------------------------------------------------------*/
 /*  Thin C ABI Adapter for CP2K PW & Distributed FFT Subsystem                */
 /*----------------------------------------------------------------------------*/
-#include "cp2k_pw_c_api.h"
 #include "../common/cp2k_hpc_runtime.hpp"
+#include "cp2k_pw_c_api.h"
 #include "pw_fft_exec.hpp"
 #include "pw_fft_plan.hpp"
 #include "pw_ops.hpp"
@@ -59,21 +59,24 @@ int32_t cp2k_mlir_pw_plan_ensure(
       out_is_half);
 }
 
-void cp2k_mlir_pw_get_mpi_bufs(
-    int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
-    void **sb_buf, int64_t *sb_len, int32_t *fw_scount, int32_t *fw_sdispl,
-    int32_t *fw_rcount, int32_t *fw_rdispl, int32_t *bw_scount,
-    int32_t *bw_sdispl, int32_t *bw_rcount, int32_t *bw_rdispl) {
+void cp2k_mlir_pw_get_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
+                               int64_t *rr_len, void **sb_buf, int64_t *sb_len,
+                               int32_t *fw_scount, int32_t *fw_sdispl,
+                               int32_t *fw_rcount, int32_t *fw_rdispl,
+                               int32_t *bw_scount, int32_t *bw_sdispl,
+                               int32_t *bw_rcount, int32_t *bw_rdispl) {
   cp2k::pw::PwPlanRegistry::instance().get_mpi_bufs(
       handle, use_half, rr_buf, rr_len, sb_buf, sb_len, fw_scount, fw_sdispl,
       fw_rcount, fw_rdispl, bw_scount, bw_sdispl, bw_rcount, bw_rdispl);
 }
 
 void cp2k_mlir_pw_r3d_yz_fw_pack(int32_t handle, const double *r3d) {
-  cp2k::pw::r3d_yz_fw_pack(cp2k::pw::PwPlanRegistry::instance().get(handle), r3d);
+  cp2k::pw::r3d_yz_fw_pack(cp2k::pw::PwPlanRegistry::instance().get(handle),
+                           r3d);
 }
 
-void cp2k_mlir_pw_r3d_x_fw_gather(int32_t handle, double scale, double *pw_c1d) {
+void cp2k_mlir_pw_r3d_x_fw_gather(int32_t handle, double scale,
+                                  double *pw_c1d) {
   cp2k::pw::r3d_x_fw_gather(cp2k::pw::PwPlanRegistry::instance().get(handle),
                             scale, pw_c1d);
 }
@@ -84,11 +87,13 @@ void cp2k_mlir_pw_r3d_scatter_x_bw(int32_t handle, const double *pw_c1d) {
 }
 
 void cp2k_mlir_pw_r3d_yz_bw_unpack(int32_t handle, double *r3d) {
-  cp2k::pw::r3d_yz_bw_unpack(cp2k::pw::PwPlanRegistry::instance().get(handle), r3d);
+  cp2k::pw::r3d_yz_bw_unpack(cp2k::pw::PwPlanRegistry::instance().get(handle),
+                             r3d);
 }
 
 void cp2k_mlir_pw_c3d_yz_fw_pack(int32_t handle, const double *c3d) {
-  cp2k::pw::c3d_yz_fw_pack(cp2k::pw::PwPlanRegistry::instance().get(handle), c3d);
+  cp2k::pw::c3d_yz_fw_pack(cp2k::pw::PwPlanRegistry::instance().get(handle),
+                           c3d);
 }
 
 void cp2k_mlir_pw_c3d_x_fw(int32_t handle, double *gin) {
@@ -100,13 +105,14 @@ void cp2k_mlir_pw_c3d_x_bw(int32_t handle, const double *gin) {
 }
 
 void cp2k_mlir_pw_c3d_yz_bw_unpack(int32_t handle, double *c3d) {
-  cp2k::pw::c3d_yz_bw_unpack(cp2k::pw::PwPlanRegistry::instance().get(handle), c3d);
+  cp2k::pw::c3d_yz_bw_unpack(cp2k::pw::PwPlanRegistry::instance().get(handle),
+                             c3d);
 }
 
 void cp2k_mlir_pw_pair_yz_fw_pack(int32_t handle, const double *a,
                                   const double *b, double sa, double sb) {
-  cp2k::pw::pair_yz_fw_pack(cp2k::pw::PwPlanRegistry::instance().get(handle),
-                            a, b, sa, sb);
+  cp2k::pw::pair_yz_fw_pack(cp2k::pw::PwPlanRegistry::instance().get(handle), a,
+                            b, sa, sb);
 }
 
 void cp2k_mlir_pw_pair_scaled_yz_fw_pack(int32_t handle, const double *a,
@@ -118,10 +124,12 @@ void cp2k_mlir_pw_pair_scaled_yz_fw_pack(int32_t handle, const double *a,
       sa, sb);
 }
 
-void cp2k_mlir_pw_xc_div_post_yz_fw_pack(
-    int32_t handle, int32_t is_first, int32_t has_tot, double drho_cutoff,
-    double *da, const double *na, double *db, const double *nb, double *dt,
-    const double *nt, const double *dra, const double *drb) {
+void cp2k_mlir_pw_xc_div_post_yz_fw_pack(int32_t handle, int32_t is_first,
+                                         int32_t has_tot, double drho_cutoff,
+                                         double *da, const double *na,
+                                         double *db, const double *nb,
+                                         double *dt, const double *nt,
+                                         const double *dra, const double *drb) {
   cp2k::pw::xc_div_post_yz_fw_pack(
       cp2k::pw::PwPlanRegistry::instance().get(handle), is_first, has_tot,
       drho_cutoff, da, na, db, nb, dt, nt, dra, drb);
@@ -147,8 +155,8 @@ void cp2k_mlir_pw_ray_x_fw_derive_accum(int32_t handle, int32_t dir0,
 }
 
 void cp2k_mlir_pw_ray_x_bw_from_store(int32_t handle) {
-  cp2k::pw::ray_x_bw_from_store(cp2k::pw::PwPlanRegistry::instance().get(handle),
-                                false);
+  cp2k::pw::ray_x_bw_from_store(
+      cp2k::pw::PwPlanRegistry::instance().get(handle), false);
 }
 
 void cp2k_mlir_pw_pair_yz_bw_unpack(int32_t handle, double *a, double *b,
@@ -173,17 +181,20 @@ void cp2k_mlir_pw_ray_derive_x_bw_rks(int32_t handle, int32_t dir0,
                             dir0, b_dir, nyq, true);
 }
 
-void cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(
-    int32_t handle, double *dz, const double *dx, const double *dy,
-    double *norm_drho, int32_t has_tot, double *tx, double *ty, double *tz) {
+void cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(int32_t handle, double *dz,
+                                             const double *dx, const double *dy,
+                                             double *norm_drho, int32_t has_tot,
+                                             double *tx, double *ty,
+                                             double *tz) {
   cp2k::pw::r3d_yz_bw_unpack_grad_norm(
       cp2k::pw::PwPlanRegistry::instance().get(handle), dz, dx, dy, norm_drho,
       has_tot, tx, ty, tz);
 }
 
-void cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(
-    int32_t handle, int32_t is_first, double drho_cutoff, double *dt,
-    const double *nt, const double *drho) {
+void cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(int32_t handle, int32_t is_first,
+                                             double drho_cutoff, double *dt,
+                                             const double *nt,
+                                             const double *drho) {
   cp2k::pw::r3d_xc_div_post_yz_fw_pack(
       cp2k::pw::PwPlanRegistry::instance().get(handle), is_first, drho_cutoff,
       dt, nt, drho);
@@ -198,8 +209,8 @@ void cp2k_mlir_pw_ray_x_fw_derive_accum_rks(int32_t handle, int32_t dir0,
 }
 
 void cp2k_mlir_pw_ray_x_bw_from_store_rks(int32_t handle) {
-  cp2k::pw::ray_x_bw_from_store(cp2k::pw::PwPlanRegistry::instance().get(handle),
-                                true);
+  cp2k::pw::ray_x_bw_from_store(
+      cp2k::pw::PwPlanRegistry::instance().get(handle), true);
 }
 
 void cp2k_mlir_pw_r3d_yz_bw_unpack_add(int32_t handle, double *r3d) {
@@ -216,7 +227,8 @@ int32_t cp2k_mlir_pw_plan_ensure(int32_t, int32_t, int32_t, int32_t, int32_t,
                                  const int32_t *, int32_t, int32_t, int32_t,
                                  const int32_t *, int32_t, int32_t,
                                  int32_t *out_is_half) {
-  if (out_is_half) *out_is_half = 0;
+  if (out_is_half)
+    *out_is_half = 0;
   return -1;
 }
 void cp2k_mlir_pw_get_mpi_bufs(int32_t, int32_t, void **, int64_t *, void **,
@@ -231,20 +243,32 @@ void cp2k_mlir_pw_c3d_yz_fw_pack(int32_t, const double *) {}
 void cp2k_mlir_pw_c3d_x_fw(int32_t, double *) {}
 void cp2k_mlir_pw_c3d_x_bw(int32_t, const double *) {}
 void cp2k_mlir_pw_c3d_yz_bw_unpack(int32_t, double *) {}
-void cp2k_mlir_pw_pair_yz_fw_pack(int32_t, const double *, const double *, double, double) {}
-void cp2k_mlir_pw_pair_scaled_yz_fw_pack(int32_t, const double *, const double *, const double *, const double *, double, double) {}
-void cp2k_mlir_pw_xc_div_post_yz_fw_pack(int32_t, int32_t, int32_t, double, double *, const double *, double *, const double *, double *, const double *, const double *, const double *) {}
+void cp2k_mlir_pw_pair_yz_fw_pack(int32_t, const double *, const double *,
+                                  double, double) {}
+void cp2k_mlir_pw_pair_scaled_yz_fw_pack(int32_t, const double *,
+                                         const double *, const double *,
+                                         const double *, double, double) {}
+void cp2k_mlir_pw_xc_div_post_yz_fw_pack(int32_t, int32_t, int32_t, double,
+                                         double *, const double *, double *,
+                                         const double *, double *,
+                                         const double *, const double *,
+                                         const double *) {}
 void cp2k_mlir_pw_ray_x_fw_store(int32_t, double) {}
 void cp2k_mlir_pw_ray_derive_x_bw(int32_t, int32_t, double, int32_t) {}
-void cp2k_mlir_pw_ray_x_fw_derive_accum(int32_t, int32_t, double, int32_t, double, int32_t) {}
+void cp2k_mlir_pw_ray_x_fw_derive_accum(int32_t, int32_t, double, int32_t,
+                                        double, int32_t) {}
 void cp2k_mlir_pw_ray_x_bw_from_store(int32_t) {}
 void cp2k_mlir_pw_pair_yz_bw_unpack(int32_t, double *, double *, int32_t) {}
 void cp2k_mlir_pw_r3d_scatter_store(int32_t, const double *) {}
 void cp2k_mlir_pw_ray_x_fw_store_rks(int32_t, double) {}
 void cp2k_mlir_pw_ray_derive_x_bw_rks(int32_t, int32_t, double, int32_t) {}
-void cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(int32_t, double *, const double *, const double *, double *, int32_t, double *, double *, double *) {}
-void cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(int32_t, int32_t, double, double *, const double *, const double *) {}
-void cp2k_mlir_pw_ray_x_fw_derive_accum_rks(int32_t, int32_t, double, int32_t, double, int32_t) {}
+void cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(int32_t, double *, const double *,
+                                             const double *, double *, int32_t,
+                                             double *, double *, double *) {}
+void cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(int32_t, int32_t, double, double *,
+                                             const double *, const double *) {}
+void cp2k_mlir_pw_ray_x_fw_derive_accum_rks(int32_t, int32_t, double, int32_t,
+                                            double, int32_t) {}
 void cp2k_mlir_pw_ray_x_bw_from_store_rks(int32_t) {}
 void cp2k_mlir_pw_r3d_yz_bw_unpack_add(int32_t, double *) {}
 
@@ -285,8 +309,8 @@ void cp2k_mlir_unpack_add_3d_box_dp(const double *src, double *dst,
 void cp2k_mlir_copy_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s,
                               int32_t sx0, int32_t sy0, int32_t sz0,
                               double *dst, int32_t nx_d, int32_t ny_d,
-                              int32_t dx0, int32_t dy0, int32_t dz0,
-                              int32_t bx, int32_t by, int32_t bz) {
+                              int32_t dx0, int32_t dy0, int32_t dz0, int32_t bx,
+                              int32_t by, int32_t bz) {
   cp2k::pw::copy_3d_box_dp(src, nx_s, ny_s, sx0, sy0, sz0, dst, nx_d, ny_d, dx0,
                            dy0, dz0, bx, by, bz);
 }

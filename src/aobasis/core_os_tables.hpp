@@ -6,8 +6,8 @@
 /*----------------------------------------------------------------------------*/
 /*  Immutable Precomputed Obara-Saika VRR/HRR/Derivative Recurrence Tables    */
 /*----------------------------------------------------------------------------*/
-#ifndef CP2K_AOBASIS_CORE_OS_TABLES_HPP
-#define CP2K_AOBASIS_CORE_OS_TABLES_HPP
+#ifndef CORE_OS_TABLES_HPP
+#define CORE_OS_TABLES_HPP
 
 #include <algorithm>
 #include <array>
@@ -16,10 +16,10 @@
 
 namespace cp2k::aobasis {
 
-constexpr int kOsMaxM = 12;        /* up to h-orbitals + forces (5+5+2=12) */
-constexpr int kOsMaxL = 6;         /* max single-center L after +1 deriv   */
-constexpr int kOsMaxCosetM = 455;  /* ncoset(12)                           */
-constexpr int kOsMaxCosetL = 84;   /* ncoset(6)                            */
+constexpr int kOsMaxM = 12;       /* up to h-orbitals + forces (5+5+2=12) */
+constexpr int kOsMaxL = 6;        /* max single-center L after +1 deriv   */
+constexpr int kOsMaxCosetM = 455; /* ncoset(12)                           */
+constexpr int kOsMaxCosetL = 84;  /* ncoset(6)                            */
 
 constexpr int ncoset(int l) noexcept {
   return (l < 0) ? 0 : ((l + 1) * (l + 2) * (l + 3)) / 6;
@@ -110,11 +110,10 @@ struct OsTables {
               e2[best_ax] -= 1;
               ir2 = coset0(e2[0], e2[1], e2[2]);
             }
-            vrr_shell[l].push_back({static_cast<uint16_t>(idx),
-                                    static_cast<uint16_t>(ir1),
-                                    static_cast<uint16_t>(ir2),
-                                    static_cast<uint8_t>(best_ax),
-                                    static_cast<uint8_t>(nm1)});
+            vrr_shell[l].push_back(
+                {static_cast<uint16_t>(idx), static_cast<uint16_t>(ir1),
+                 static_cast<uint16_t>(ir2), static_cast<uint8_t>(best_ax),
+                 static_cast<uint8_t>(nm1)});
           }
           if (l > 0 && l <= kOsMaxL) {
             const int ax = (lx > 0) ? 0 : ((ly > 0) ? 1 : 2);
@@ -129,20 +128,26 @@ struct OsTables {
             deriv[idx].cop[0] = static_cast<uint16_t>(coset0(lx + 1, ly, lz));
             deriv[idx].cop[1] = static_cast<uint16_t>(coset0(lx, ly + 1, lz));
             deriv[idx].cop[2] = static_cast<uint16_t>(coset0(lx, ly, lz + 1));
-            deriv[idx].com[0] = (lx > 0) ? static_cast<uint16_t>(coset0(lx - 1, ly, lz)) : 0;
-            deriv[idx].com[1] = (ly > 0) ? static_cast<uint16_t>(coset0(lx, ly - 1, lz)) : 0;
-            deriv[idx].com[2] = (lz > 0) ? static_cast<uint16_t>(coset0(lx, ly, lz - 1)) : 0;
+            deriv[idx].com[0] =
+                (lx > 0) ? static_cast<uint16_t>(coset0(lx - 1, ly, lz)) : 0;
+            deriv[idx].com[1] =
+                (ly > 0) ? static_cast<uint16_t>(coset0(lx, ly - 1, lz)) : 0;
+            deriv[idx].com[2] =
+                (lz > 0) ? static_cast<uint16_t>(coset0(lx, ly, lz - 1)) : 0;
             deriv[idx].coef[0] = static_cast<double>(lx);
             deriv[idx].coef[1] = static_cast<double>(ly);
             deriv[idx].coef[2] = static_cast<double>(lz);
           }
         }
       }
-      std::sort(vrr_shell[l].begin(), vrr_shell[l].end(),
-                [](const RawVrrStep &a, const RawVrrStep &b) { return a.ir < b.ir; });
+      std::sort(
+          vrr_shell[l].begin(), vrr_shell[l].end(),
+          [](const RawVrrStep &a, const RawVrrStep &b) { return a.ir < b.ir; });
       if (l <= kOsMaxL) {
         std::sort(hrr_shell[l].begin(), hrr_shell[l].end(),
-                  [](const RawHrrStep &a, const RawHrrStep &b) { return a.ib < b.ib; });
+                  [](const RawHrrStep &a, const RawHrrStep &b) {
+                    return a.ib < b.ib;
+                  });
       }
     }
 
@@ -158,11 +163,8 @@ struct OsTables {
       for (int llr = 1; llr <= mm; ++llr) {
         const auto m_cnt = static_cast<uint8_t>(mm - llr + 1);
         for (const RawVrrStep &st : vrr_shell[llr]) {
-          vrr_flat[mm].push_back({vrr_off[mm][st.ir],
-                                  vrr_off[mm][st.ir1],
-                                  vrr_off[mm][st.ir2],
-                                  m_cnt,
-                                  st.axis,
+          vrr_flat[mm].push_back({vrr_off[mm][st.ir], vrr_off[mm][st.ir1],
+                                  vrr_off[mm][st.ir2], m_cnt, st.axis,
                                   static_cast<double>(st.n_m1)});
         }
       }
@@ -180,9 +182,7 @@ struct OsTables {
         const auto nca_cur = static_cast<uint16_t>(ncoset(mm - mb));
         for (const RawHrrStep &hs : hrr_shell[mb]) {
           hrr_flat[mm].push_back({hrr_col_off[mm][hs.ib],
-                                  hrr_col_off[mm][hs.ibm],
-                                  nca_cur,
-                                  hs.axis});
+                                  hrr_col_off[mm][hs.ibm], nca_cur, hs.axis});
         }
         hrr_lb_end[mm][mb] = static_cast<int32_t>(hrr_flat[mm].size());
       }
@@ -200,4 +200,4 @@ inline const OsTables &os_tables() {
 
 } // namespace cp2k::aobasis
 
-#endif /* CP2K_AOBASIS_CORE_OS_TABLES_HPP */
+#endif /* CORE_OS_TABLES_HPP */

@@ -6,8 +6,8 @@
 /*----------------------------------------------------------------------------*/
 /*  OT Subsystem — BLAS/LAPACK & External AOT MLIR Vector Kernel Adapters     */
 /*----------------------------------------------------------------------------*/
-#ifndef CP2K_OT_LINALG_KERNELS_HPP
-#define CP2K_OT_LINALG_KERNELS_HPP
+#ifndef OT_LINALG_KERNELS_HPP
+#define OT_LINALG_KERNELS_HPP
 
 #include "../common/cp2k_hpc_runtime.hpp"
 
@@ -66,14 +66,16 @@ namespace cp2k::ot {
 
 inline double reduce_acc64(const double acc[64]) noexcept {
   double s = 0.0;
-  for (int i = 0; i < 64; ++i) s += acc[i];
+  for (int i = 0; i < 64; ++i)
+    s += acc[i];
   return s;
 }
 
 inline double local_dot(size_t n, const double *a, const double *b) noexcept {
   double s = 0.0;
 #pragma omp parallel for reduction(+ : s) schedule(static) if (n >= 16384)
-  for (size_t i = 0; i < n; ++i) s += a[i] * b[i];
+  for (size_t i = 0; i < n; ++i)
+    s += a[i] * b[i];
   return s;
 }
 
@@ -154,8 +156,8 @@ inline void mlir_diag_combine_b(size_t n, const double *ox,
     cp2k::hpc::omp_chunk_bounds(ntiles, t0, t1);
     for (int64_t t = t0; t < t1; ++t) {
       const size_t off = static_cast<size_t>(t) * 64;
-      linalg_hadamard_sum2_tile64(ox + off, sinp_b + off, oc + off, cosp_b + off,
-                                  out + off);
+      linalg_hadamard_sum2_tile64(ox + off, sinp_b + off, oc + off,
+                                  cosp_b + off, out + off);
     }
   }
   for (size_t i = n64; i < n; ++i) {
@@ -204,19 +206,17 @@ inline double mlir_diis_comb_dot(size_t n, int m, const double *const *he,
                                      c[3], c[4], gx + o, x_out + o, acc);
           break;
         case 6:
-          ot_diis_comb_dot_m6_tile64(he[0] + o, hx[0] + o, he[1] + o, hx[1] + o,
-                                     he[2] + o, hx[2] + o, he[3] + o, hx[3] + o,
-                                     he[4] + o, hx[4] + o, he[5] + o, hx[5] + o,
-                                     c[0], c[1], c[2], c[3], c[4], c[5], gx + o,
-                                     x_out + o, acc);
+          ot_diis_comb_dot_m6_tile64(
+              he[0] + o, hx[0] + o, he[1] + o, hx[1] + o, he[2] + o, hx[2] + o,
+              he[3] + o, hx[3] + o, he[4] + o, hx[4] + o, he[5] + o, hx[5] + o,
+              c[0], c[1], c[2], c[3], c[4], c[5], gx + o, x_out + o, acc);
           break;
         case 7:
-          ot_diis_comb_dot_m7_tile64(he[0] + o, hx[0] + o, he[1] + o, hx[1] + o,
-                                     he[2] + o, hx[2] + o, he[3] + o, hx[3] + o,
-                                     he[4] + o, hx[4] + o, he[5] + o, hx[5] + o,
-                                     he[6] + o, hx[6] + o, c[0], c[1], c[2],
-                                     c[3], c[4], c[5], c[6], gx + o, x_out + o,
-                                     acc);
+          ot_diis_comb_dot_m7_tile64(
+              he[0] + o, hx[0] + o, he[1] + o, hx[1] + o, he[2] + o, hx[2] + o,
+              he[3] + o, hx[3] + o, he[4] + o, hx[4] + o, he[5] + o, hx[5] + o,
+              he[6] + o, hx[6] + o, c[0], c[1], c[2], c[3], c[4], c[5], c[6],
+              gx + o, x_out + o, acc);
           break;
         }
       }
@@ -224,7 +224,8 @@ inline double mlir_diis_comb_dot(size_t n, int m, const double *const *he,
     }
     for (size_t i = n64; i < n; ++i) {
       double xv = 0.0;
-      for (int r = 0; r < m; ++r) xv += c[r] * (he[r][i] + hx[r][i]);
+      for (int r = 0; r < m; ++r)
+        xv += c[r] * (he[r][i] + hx[r][i]);
       x_out[i] = xv;
       total += xv * gx[i];
     }
@@ -232,7 +233,8 @@ inline double mlir_diis_comb_dot(size_t n, int m, const double *const *he,
 #pragma omp parallel for reduction(+ : total) schedule(static) if (n >= 16384)
     for (size_t i = 0; i < n; ++i) {
       double xv = 0.0;
-      for (int r = 0; r < m; ++r) xv += c[r] * (he[r][i] + hx[r][i]);
+      for (int r = 0; r < m; ++r)
+        xv += c[r] * (he[r][i] + hx[r][i]);
       x_out[i] = xv;
       total += xv * gx[i];
     }
@@ -241,7 +243,8 @@ inline double mlir_diis_comb_dot(size_t n, int m, const double *const *he,
 }
 
 inline double qs_ot_sinc_scalar(double x) noexcept {
-  if (std::abs(x) > 0.5) return std::sin(x) / x;
+  if (std::abs(x) > 0.5)
+    return std::sin(x) / x;
   constexpr double q1 = 1.0;
   constexpr double q2 = -q1 / (2.0 * 3.0);
   constexpr double q3 = -q2 / (4.0 * 5.0);
@@ -259,14 +262,14 @@ inline double qs_ot_sinc_scalar(double x) noexcept {
                    y * (q4 +
                         y * (q5 +
                              y * (q6 +
-                                  y * (q7 +
-                                       y * (q8 + y * (q9 + y * q10))))))));
+                                  y * (q7 + y * (q8 + y * (q9 + y * q10))))))));
 }
 
 inline void eval_p2m_b_matrices_mlir(int k, int j0, int j1, const double *evals,
                                      double *cosp_b, double *sinp_b) {
   const int nj = j1 - j0;
-  if (k <= 0 || nj <= 0) return;
+  if (k <= 0 || nj <= 0)
+    return;
   const int kpad = (k + 63) & ~63;
   std::vector<double> s(static_cast<size_t>(kpad), 0.0);
   std::vector<double> sinc_s(static_cast<size_t>(kpad), 1.0);
@@ -333,7 +336,8 @@ inline void local_rmT_rm(int my_m, int k, const double *a_loc,
 
 inline void local_rm_cm(int my_m, int k, double alpha, const double *a_loc,
                         const double *b_cm, double beta, double *y_loc) {
-  if (my_m == 0 || k == 0) return;
+  if (my_m == 0 || k == 0)
+    return;
   const char trT = 'T', trN = 'N';
   cp2k::hpc::OpenBlasSingleThreadGuard blas_guard;
 #pragma omp parallel if (my_m >= 32)
@@ -351,7 +355,8 @@ inline void local_rm_cm(int my_m, int k, double alpha, const double *a_loc,
 
 inline void kk_gemm(char ta, char tb, int k, double alpha, const double *a,
                     const double *b, double beta, double *c) {
-  if (k == 0) return;
+  if (k == 0)
+    return;
   cp2k::hpc::OpenBlasSingleThreadGuard blas_guard;
   const int nth = cp2k::hpc::omp_max_threads();
   if (nth <= 1 || k < 128) {
@@ -374,7 +379,8 @@ inline void kk_gemm(char ta, char tb, int k, double alpha, const double *a,
 }
 
 inline int kk_potrs(int k, const double *u_chol, double *b) {
-  if (k == 0) return 0;
+  if (k == 0)
+    return 0;
   const char uploU = 'U';
   cp2k::hpc::OpenBlasSingleThreadGuard blas_guard;
   const int nth = cp2k::hpc::omp_max_threads();
@@ -389,8 +395,8 @@ inline int kk_potrs(int k, const double *u_chol, double *b) {
       const int nc = c1 - c0;
       int loc_info = 0;
       if (nc > 0) {
-        dpotrs_(&uploU, &k, &nc, u_chol, &k, b + static_cast<size_t>(c0) * k, &k,
-                &loc_info);
+        dpotrs_(&uploU, &k, &nc, u_chol, &k, b + static_cast<size_t>(c0) * k,
+                &k, &loc_info);
       }
       info |= loc_info;
     }
@@ -400,4 +406,4 @@ inline int kk_potrs(int k, const double *u_chol, double *b) {
 
 } // namespace cp2k::ot
 
-#endif /* CP2K_OT_LINALG_KERNELS_HPP */
+#endif /* OT_LINALG_KERNELS_HPP */

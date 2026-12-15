@@ -21,10 +21,14 @@ namespace {
 
 inline unsigned cp2k_fftw_flag(int32_t plan_style) noexcept {
   switch (plan_style) {
-    case 2: return FFTW_MEASURE;
-    case 3: return FFTW_PATIENT;
-    case 4: return FFTW_EXHAUSTIVE;
-    default: return FFTW_ESTIMATE;
+  case 2:
+    return FFTW_MEASURE;
+  case 3:
+    return FFTW_PATIENT;
+  case 4:
+    return FFTW_EXHAUSTIVE;
+  default:
+    return FFTW_ESTIMATE;
   }
 }
 
@@ -38,7 +42,8 @@ uint64_t compute_layout_hash(int32_t np, int32_t max_nray, const int32_t *yzp,
                              const int32_t *g_hat) noexcept {
   uint64_t h = 14695981039346656037ULL;
   auto mix = [&](int32_t v) {
-    h = (h ^ static_cast<uint64_t>(static_cast<uint32_t>(v))) * 1099511628211ULL;
+    h = (h ^ static_cast<uint64_t>(static_cast<uint32_t>(v))) *
+        1099511628211ULL;
   };
   for (int32_t ip = 0; ip < np; ++ip) {
     mix(nyzray[ip]);
@@ -70,12 +75,14 @@ void build_tile_offsets(int32_t np, int64_t plane_pts,
   constexpr int32_t kTileSz = 8192;
   ntiles = 0;
   tile_off.clear();
-  if (plane_pts <= kTileSz) return;
+  if (plane_pts <= kTileSz)
+    return;
   for (int32_t ip = 0; ip < np; ++ip) {
     const int32_t nr = nray[ip];
     const int32_t *l = lin.data() + lin_off[ip];
     for (int32_t ir = 1; ir < nr; ++ir)
-      if (l[ir] <= l[ir - 1]) return;
+      if (l[ir] <= l[ir - 1])
+        return;
   }
   ntiles = static_cast<int32_t>((plane_pts - 1) / kTileSz + 1);
   tile_off.resize(static_cast<size_t>(ntiles + 1) * static_cast<size_t>(np));
@@ -84,7 +91,8 @@ void build_tile_offsets(int32_t np, int64_t plane_pts,
     const int32_t *l = lin.data() + lin_off[ip];
     int32_t ir = 0;
     for (int32_t it = 0; it < ntiles; ++it) {
-      while (ir < nr && l[ir] < it * kTileSz) ++ir;
+      while (ir < nr && l[ir] < it * kTileSz)
+        ++ir;
       tile_off[static_cast<size_t>(it) * np + ip] = ir;
     }
     tile_off[static_cast<size_t>(ntiles) * np + ip] = nr;
@@ -94,7 +102,8 @@ void build_tile_offsets(int32_t np, int64_t plane_pts,
 void build_gspace_maps(PwPlan &p, int32_t ngpts, const int32_t *g_hat,
                        const std::vector<int32_t> &self_yz_to_full,
                        const std::vector<int32_t> &self_yz_to_half) {
-  if (ngpts <= 0 || g_hat == nullptr) return;
+  if (ngpts <= 0 || g_hat == nullptr)
+    return;
   const int32_t nx = p.nx, ny = p.ny, nz = p.nz, nz_h = p.nz_h;
 
   if (p.is_half) {
@@ -125,7 +134,8 @@ void build_gspace_maps(PwPlan &p, int32_t ngpts, const int32_t *g_hat,
       }
       if ((nz & 1) == 0) {
         for (int32_t g = 0; g < ngpts; ++g) {
-          if (g_hat[3LL * g + 2] != -(nz / 2)) continue;
+          if (g_hat[3LL * g + 2] != -(nz / 2))
+            continue;
           const int32_t l = g_hat[3LL * g + 0], m = g_hat[3LL * g + 1];
           const int32_t lx0 = (l >= 0) ? l : (l + nx);
           const int32_t iy0 = (m >= 0) ? m : (m + ny);
@@ -141,8 +151,10 @@ void build_gspace_maps(PwPlan &p, int32_t ngpts, const int32_t *g_hat,
       }
     } else {
       const int64_t n_half_pts = static_cast<int64_t>(nx) * p.nrays_self_half;
-      p.fs_sym_pos.assign(static_cast<size_t>(std::max<int64_t>(n_half_pts, 1)), -1);
-      p.fs_sym_neg.assign(static_cast<size_t>(std::max<int64_t>(n_half_pts, 1)), -1);
+      p.fs_sym_pos.assign(static_cast<size_t>(std::max<int64_t>(n_half_pts, 1)),
+                          -1);
+      p.fs_sym_neg.assign(static_cast<size_t>(std::max<int64_t>(n_half_pts, 1)),
+                          -1);
       for (int32_t g = 0; g < ngpts; ++g) {
         const int32_t l = g_hat[3LL * g + 0], m = g_hat[3LL * g + 1],
                       n = g_hat[3LL * g + 2];
@@ -174,7 +186,8 @@ void build_gspace_maps(PwPlan &p, int32_t ngpts, const int32_t *g_hat,
     }
   } else {
     p.gmap_full_pos.resize(ngpts);
-    if (p.grid_span == kPwGridHalfspace) p.gmap_full_neg.resize(ngpts);
+    if (p.grid_span == kPwGridHalfspace)
+      p.gmap_full_neg.resize(ngpts);
     for (int32_t g = 0; g < ngpts; ++g) {
       const int32_t l = g_hat[3LL * g + 0], m = g_hat[3LL * g + 1],
                     n = g_hat[3LL * g + 2];
@@ -196,26 +209,30 @@ void build_x_plans(PwPlan &p, int cur_nth, int32_t pf_self, int32_t ph_self) {
   const int32_t nx = p.nx;
   p.use_chunk_x_full =
       (static_cast<int64_t>(pf_self) * nx * 16LL > kPwXChunkThresholdBytes ||
-       cur_nth > 1) ? 1 : 0;
+       cur_nth > 1)
+          ? 1
+          : 0;
   p.use_chunk_x_half =
       (static_cast<int64_t>(ph_self) * nx * 16LL > kPwXChunkThresholdBytes ||
-       cur_nth > 1) ? 1 : 0;
+       cur_nth > 1)
+          ? 1
+          : 0;
 
   FftwSingleThreadGuard guard(cur_nth);
   const unsigned flag = cp2k_fftw_flag(p.plan_style);
   int n_x[1] = {nx};
-  p.p_x_fw_b8.reset(fftw_plan_many_dft(
-      1, n_x, kPwXChunk, p.thr[0].x_a.data(), nullptr, 1, nx,
-      p.thr[0].x_b.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
-  p.p_x_fw_b1.reset(fftw_plan_many_dft(
-      1, n_x, 1, p.thr[0].x_a.data(), nullptr, 1, nx, p.thr[0].x_b.data(),
-      nullptr, 1, nx, FFTW_FORWARD, flag));
-  p.p_x_bw_b8.reset(fftw_plan_many_dft(
-      1, n_x, kPwXChunk, p.thr[0].x_a.data(), nullptr, 1, nx,
-      p.thr[0].x_b.data(), nullptr, 1, nx, FFTW_BACKWARD, flag));
-  p.p_x_bw_b1.reset(fftw_plan_many_dft(
-      1, n_x, 1, p.thr[0].x_a.data(), nullptr, 1, nx, p.thr[0].x_b.data(),
-      nullptr, 1, nx, FFTW_BACKWARD, flag));
+  p.p_x_fw_b8.reset(fftw_plan_many_dft(1, n_x, kPwXChunk, p.thr[0].x_a.data(),
+                                       nullptr, 1, nx, p.thr[0].x_b.data(),
+                                       nullptr, 1, nx, FFTW_FORWARD, flag));
+  p.p_x_fw_b1.reset(fftw_plan_many_dft(1, n_x, 1, p.thr[0].x_a.data(), nullptr,
+                                       1, nx, p.thr[0].x_b.data(), nullptr, 1,
+                                       nx, FFTW_FORWARD, flag));
+  p.p_x_bw_b8.reset(fftw_plan_many_dft(1, n_x, kPwXChunk, p.thr[0].x_a.data(),
+                                       nullptr, 1, nx, p.thr[0].x_b.data(),
+                                       nullptr, 1, nx, FFTW_BACKWARD, flag));
+  p.p_x_bw_b1.reset(fftw_plan_many_dft(1, n_x, 1, p.thr[0].x_a.data(), nullptr,
+                                       1, nx, p.thr[0].x_b.data(), nullptr, 1,
+                                       nx, FFTW_BACKWARD, flag));
 
   if (p.is_half && !p.use_chunk_x_half && p.nrays_self_half > 0) {
     p.p_x_str_fw_half.reset(fftw_plan_many_dft(
@@ -244,26 +261,31 @@ PwPlanRegistry &PwPlanRegistry::instance() noexcept {
 
 void PwPlanRegistry::clear() {
   std::lock_guard<std::mutex> lk(mu_);
-  for (auto &p : plans_) p = PwPlan{};
+  for (auto &p : plans_)
+    p = PwPlan{};
   lru_clock_ = 0;
 }
 
 void PwPlanRegistry::ensure_r2c_plans(PwPlan &p) {
-  if (p.r2c_plans_ready) return;
+  if (p.r2c_plans_ready)
+    return;
   std::lock_guard<std::mutex> lk(mu_);
-  if (p.r2c_plans_ready) return;
+  if (p.r2c_plans_ready)
+    return;
 
   const size_t r_pl_sz = 8ULL * static_cast<size_t>(p.nz) * p.ny_pad_r;
   const size_t need_c = static_cast<size_t>(p.ny) * p.nz_h;
   const bool grow_c = (p.c_wrk_cap < need_c);
   for (auto &w : p.thr) {
-    if (!w.r_pl) w.r_pl.allocate(r_pl_sz);
+    if (!w.r_pl)
+      w.r_pl.allocate(r_pl_sz);
     if (grow_c) {
       w.c_tmp.allocate(need_c);
       w.c_out.allocate(need_c);
     }
   }
-  if (grow_c) p.c_wrk_cap = need_c;
+  if (grow_c)
+    p.c_wrk_cap = need_c;
 
   FftwSingleThreadGuard guard(p.nthreads);
   const unsigned flag = cp2k_fftw_flag(p.plan_style);
@@ -284,21 +306,25 @@ void PwPlanRegistry::ensure_r2c_plans(PwPlan &p) {
 }
 
 void PwPlanRegistry::ensure_c2c_plans(PwPlan &p) {
-  if (p.c2c_plans_ready) return;
+  if (p.c2c_plans_ready)
+    return;
   std::lock_guard<std::mutex> lk(mu_);
-  if (p.c2c_plans_ready) return;
+  if (p.c2c_plans_ready)
+    return;
 
   const size_t c_pl_sz = 4ULL * static_cast<size_t>(p.nz) * p.ny_pad_c;
   const size_t need_c = static_cast<size_t>(p.ny) * p.nz;
   const bool grow_c = (p.c_wrk_cap < need_c);
   for (auto &w : p.thr) {
-    if (!w.c_pl) w.c_pl.allocate(c_pl_sz);
+    if (!w.c_pl)
+      w.c_pl.allocate(c_pl_sz);
     if (grow_c) {
       w.c_tmp.allocate(need_c);
       w.c_out.allocate(need_c);
     }
   }
-  if (grow_c) p.c_wrk_cap = need_c;
+  if (grow_c)
+    p.c_wrk_cap = need_c;
 
   FftwSingleThreadGuard guard(p.nthreads);
   const unsigned flag = cp2k_fftw_flag(p.plan_style);
@@ -306,12 +332,12 @@ void PwPlanRegistry::ensure_c2c_plans(PwPlan &p) {
   p.p_c2c_z_fw.reset(fftw_plan_many_dft(
       1, n_z, p.ny, p.thr[0].c_pl.data(), nullptr, p.ny_pad_c, 1,
       p.thr[0].c_tmp.data(), nullptr, 1, p.nz, FFTW_FORWARD, flag));
-  p.p_c2c_y_fw.reset(fftw_plan_many_dft(
-      1, n_y, p.nz, p.thr[0].c_tmp.data(), nullptr, p.nz, 1,
-      p.thr[0].c_out.data(), nullptr, 1, p.ny, FFTW_FORWARD, flag));
-  p.p_c2c_y_bw.reset(fftw_plan_many_dft(
-      1, n_y, p.nz, p.thr[0].c_out.data(), nullptr, 1, p.ny,
-      p.thr[0].c_tmp.data(), nullptr, p.nz, 1, FFTW_BACKWARD, flag));
+  p.p_c2c_y_fw.reset(fftw_plan_many_dft(1, n_y, p.nz, p.thr[0].c_tmp.data(),
+                                        nullptr, p.nz, 1, p.thr[0].c_out.data(),
+                                        nullptr, 1, p.ny, FFTW_FORWARD, flag));
+  p.p_c2c_y_bw.reset(fftw_plan_many_dft(1, n_y, p.nz, p.thr[0].c_out.data(),
+                                        nullptr, 1, p.ny, p.thr[0].c_tmp.data(),
+                                        nullptr, p.nz, 1, FFTW_BACKWARD, flag));
   p.p_c2c_z_bw.reset(fftw_plan_many_dft(
       1, n_z, p.ny, p.thr[0].c_tmp.data(), nullptr, 1, p.nz,
       p.thr[0].c_pl.data(), nullptr, p.ny_pad_c, 1, FFTW_BACKWARD, flag));
@@ -324,7 +350,8 @@ int32_t PwPlanRegistry::ensure_plan(
     const int32_t *nyzray, const int32_t *x_start, const int32_t *x_cnt,
     int32_t grid_span, int32_t spherical, int32_t ngpts, const int32_t *g_hat,
     int32_t plan_style, int32_t want_half, int32_t *out_is_half) {
-  if (out_is_half) *out_is_half = 0;
+  if (out_is_half)
+    *out_is_half = 0;
   if (nx <= 0 || ny <= 0 || nz <= 0 || np <= 0 || my_pos < 0 || my_pos >= np)
     return -1;
   if (static_cast<int64_t>(ny) * nz > static_cast<int64_t>(INT32_MAX) / 2)
@@ -342,13 +369,14 @@ int32_t PwPlanRegistry::ensure_plan(
   for (int i = 0; i < kPwMaxPlans; ++i) {
     PwPlan &p = plans_[i];
     if (p.in_use && p.grid_id == grid_id && p.nx == nx && p.ny == ny &&
-        p.nz == nz && p.nx_loc == nx_loc && p.np == np &&
-        p.my_pos == my_pos && p.ngpts == ngpts && p.grid_span == grid_span &&
+        p.nz == nz && p.nx_loc == nx_loc && p.np == np && p.my_pos == my_pos &&
+        p.ngpts == ngpts && p.grid_span == grid_span &&
         p.spherical == spherical && p.plan_style == plan_style &&
         p.want_half == want_half && p.nrays_self_full == nrays_self_full &&
         p.plan_nth == cur_nth && p.layout_hash == lhash) {
       p.lru_tick = ++lru_clock_;
-      if (out_is_half) *out_is_half = p.is_half;
+      if (out_is_half)
+        *out_is_half = p.is_half;
       return i;
     }
   }
@@ -356,7 +384,10 @@ int32_t PwPlanRegistry::ensure_plan(
   int32_t slot = 0;
   uint64_t best_tick = UINT64_MAX;
   for (int i = 0; i < kPwMaxPlans; ++i) {
-    if (!plans_[i].in_use) { slot = i; break; }
+    if (!plans_[i].in_use) {
+      slot = i;
+      break;
+    }
     if (plans_[i].lru_tick < best_tick) {
       best_tick = plans_[i].lru_tick;
       slot = i;
@@ -368,10 +399,17 @@ int32_t PwPlanRegistry::ensure_plan(
   p.in_use = true;
   p.lru_tick = ++lru_clock_;
   p.grid_id = grid_id;
-  p.nx = nx; p.ny = ny; p.nz = nz; p.nx_loc = nx_loc;
-  p.np = np; p.my_pos = my_pos;
-  p.grid_span = grid_span; p.spherical = spherical;
-  p.ngpts = ngpts; p.plan_style = plan_style; p.want_half = want_half;
+  p.nx = nx;
+  p.ny = ny;
+  p.nz = nz;
+  p.nx_loc = nx_loc;
+  p.np = np;
+  p.my_pos = my_pos;
+  p.grid_span = grid_span;
+  p.spherical = spherical;
+  p.ngpts = ngpts;
+  p.plan_style = plan_style;
+  p.want_half = want_half;
   p.nrays_self_full = nrays_self_full;
   p.plan_nth = cur_nth;
   p.nthreads = cur_nth;
@@ -400,10 +438,13 @@ int32_t PwPlanRegistry::ensure_plan(
     tot_full_rays += nr;
     int32_t nh = 0;
     for (int32_t ir = 0; ir < nr; ++ir) {
-      const int32_t iy0 = yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 0] - 1;
-      const int32_t iz0 = yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 1] - 1;
+      const int32_t iy0 =
+          yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 0] - 1;
+      const int32_t iz0 =
+          yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 1] - 1;
       yz_owner[static_cast<int64_t>(iz0) * ny + iy0] = ip;
-      if (iz0 < nz_h) ++nh;
+      if (iz0 < nz_h)
+        ++nh;
     }
     p.nray_half[ip] = nh;
     p.pitch_half[ip] = pw_ray_pitch(nh);
@@ -414,11 +455,15 @@ int32_t PwPlanRegistry::ensure_plan(
   p.nrays_self_half = p.nray_half[my_pos];
 
   int32_t conj_ok = (want_half && (grid_span == kPwGridHalfspace ||
-                                   grid_span == kPwGridFullspace)) ? 1 : 0;
+                                   grid_span == kPwGridFullspace))
+                        ? 1
+                        : 0;
   for (int32_t ip = 0; ip < np && conj_ok; ++ip) {
     for (int32_t ir = 0; ir < nyzray[ip]; ++ir) {
-      const int32_t iy0 = yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 0] - 1;
-      const int32_t iz0 = yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 1] - 1;
+      const int32_t iy0 =
+          yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 0] - 1;
+      const int32_t iz0 =
+          yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 1] - 1;
       const int32_t iyc = (iy0 == 0) ? 0 : (ny - iy0);
       const int32_t izc = (iz0 == 0) ? 0 : (nz - iz0);
       if (yz_owner[static_cast<int64_t>(izc) * ny + iyc] != ip) {
@@ -430,7 +475,8 @@ int32_t PwPlanRegistry::ensure_plan(
   p.is_half = conj_ok;
 
   const size_t nf = static_cast<size_t>(std::max<int64_t>(tot_full_rays, 1));
-  const size_t nh_tot = static_cast<size_t>(std::max<int32_t>(p.half_lin_off[np], 1));
+  const size_t nh_tot =
+      static_cast<size_t>(std::max<int32_t>(p.half_lin_off[np], 1));
   p.full_lin.resize(nf);
   p.full_r2c_src.resize(nf);
   p.full_c2r_dst.resize(nf);
@@ -450,8 +496,10 @@ int32_t PwPlanRegistry::ensure_plan(
   for (int32_t ip = 0; ip < np; ++ip) {
     int32_t h_local = 0;
     for (int32_t ir = 0; ir < nyzray[ip]; ++ir) {
-      const int32_t iy0 = yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 0] - 1;
-      const int32_t iz0 = yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 1] - 1;
+      const int32_t iy0 =
+          yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 0] - 1;
+      const int32_t iz0 =
+          yzp[2LL * (static_cast<int64_t>(ip) * max_nray + ir) + 1] - 1;
       const int32_t lin = iz0 * ny + iy0;
       p.full_lin[pos_f] = lin;
       if (iz0 < nz_h) {
@@ -489,14 +537,22 @@ int32_t PwPlanRegistry::ensure_plan(
     }
   }
 
-  p.fw_sc_full.assign(np, 0); p.fw_sd_full.assign(np, 0);
-  p.fw_rc_full.assign(np, 0); p.fw_rd_full.assign(np, 0);
-  p.bw_sc_full.assign(np, 0); p.bw_sd_full.assign(np, 0);
-  p.bw_rc_full.assign(np, 0); p.bw_rd_full.assign(np, 0);
-  p.fw_sc_half.assign(np, 0); p.fw_sd_half.assign(np, 0);
-  p.fw_rc_half.assign(np, 0); p.fw_rd_half.assign(np, 0);
-  p.bw_sc_half.assign(np, 0); p.bw_sd_half.assign(np, 0);
-  p.bw_rc_half.assign(np, 0); p.bw_rd_half.assign(np, 0);
+  p.fw_sc_full.assign(np, 0);
+  p.fw_sd_full.assign(np, 0);
+  p.fw_rc_full.assign(np, 0);
+  p.fw_rd_full.assign(np, 0);
+  p.bw_sc_full.assign(np, 0);
+  p.bw_sd_full.assign(np, 0);
+  p.bw_rc_full.assign(np, 0);
+  p.bw_rd_full.assign(np, 0);
+  p.fw_sc_half.assign(np, 0);
+  p.fw_sd_half.assign(np, 0);
+  p.fw_rc_half.assign(np, 0);
+  p.fw_rd_half.assign(np, 0);
+  p.bw_sc_half.assign(np, 0);
+  p.bw_sd_half.assign(np, 0);
+  p.bw_rc_half.assign(np, 0);
+  p.bw_rd_half.assign(np, 0);
 
   int64_t sd_f = 0, sd_h = 0;
   const int32_t pf_self = p.pitch_full[my_pos];
@@ -536,9 +592,9 @@ int32_t PwPlanRegistry::ensure_plan(
                      p.half_ntiles);
 
   p.rr_buf.allocate(static_cast<size_t>(std::max<int64_t>(sd_f, 1)), true);
-  p.sb_buf.allocate(
-      static_cast<size_t>(std::max<int64_t>(static_cast<int64_t>(pf_self) * nx, 1)),
-      true);
+  p.sb_buf.allocate(static_cast<size_t>(std::max<int64_t>(
+                        static_cast<int64_t>(pf_self) * nx, 1)),
+                    true);
   const int64_t gh_len = std::max<int64_t>(
       1, static_cast<int64_t>(nx) *
              (p.is_half ? p.nrays_self_half : p.nrays_self_full));
@@ -553,15 +609,18 @@ int32_t PwPlanRegistry::ensure_plan(
 
   build_x_plans(p, cur_nth, pf_self, ph_self);
 
-  if (out_is_half) *out_is_half = p.is_half;
+  if (out_is_half)
+    *out_is_half = p.is_half;
   return slot;
 }
 
-void PwPlanRegistry::get_mpi_bufs(
-    int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
-    void **sb_buf, int64_t *sb_len, int32_t *fw_scount, int32_t *fw_sdispl,
-    int32_t *fw_rcount, int32_t *fw_rdispl, int32_t *bw_scount,
-    int32_t *bw_sdispl, int32_t *bw_rcount, int32_t *bw_rdispl) noexcept {
+void PwPlanRegistry::get_mpi_bufs(int32_t handle, int32_t use_half,
+                                  void **rr_buf, int64_t *rr_len, void **sb_buf,
+                                  int64_t *sb_len, int32_t *fw_scount,
+                                  int32_t *fw_sdispl, int32_t *fw_rcount,
+                                  int32_t *fw_rdispl, int32_t *bw_scount,
+                                  int32_t *bw_sdispl, int32_t *bw_rcount,
+                                  int32_t *bw_rdispl) noexcept {
   PwPlan &p = plans_[handle];
   *rr_buf = p.rr_buf.data();
   *rr_len = static_cast<int64_t>(p.rr_buf.size());

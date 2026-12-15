@@ -7,9 +7,9 @@
 /*  CP2K MLIR — Grid Collocate/Integrate Modern C++20 Bridge                  */
 /*  Zero heap allocations, constexpr LUTs, fixed stack scratch (zero VLAs).   */
 /*----------------------------------------------------------------------------*/
+#include "../../src/common/cp2k_hpc_runtime.hpp"
 #include "cp2k_mlir_grid.h"
 #include "cp2k_mlir_kernels_abi.h"
-#include "../../src/common/cp2k_hpc_runtime.hpp"
 
 #include <array>
 #include <atomic>
@@ -105,7 +105,8 @@ bool cp2k_mlir_grid_cab_to_cxyz(int la_max, int la_min, int lb_max, int lb_min,
   if (!(cp2k_mlir_grid_mode() & 1) || la_max < 0 || lb_max < 0 ||
       la_max > kMcMaxL || lb_max > kMcMaxL)
     return false;
-  if (la_min > la_max || lb_min > lb_max) return true;
+  if (la_min > la_max || lb_min > lb_max)
+    return true;
   if (la_max == 0 && lb_max == 0) {
     cxyz[0] += prefactor * cab[0];
     return true;
@@ -156,7 +157,8 @@ bool cp2k_mlir_grid_cab_to_cxyz(int la_max, int la_min, int lb_max, int lb_min,
     for (int i = 0; i < n1; ++i) {
       const double *row = &buf2[i * kMcStride];
       const int ioff = kCosetLz[i] * lp1_2 + kCosetLy[i] * lp1 + kCosetLx[i];
-      for (int j = 0; j < n2; ++j) cxyz_tmp[ioff + joff[j]] += row[j];
+      for (int j = 0; j < n2; ++j)
+        cxyz_tmp[ioff + joff[j]] += row[j];
     }
   } else {
     for (int j = 0; j < n2; ++j) {
@@ -181,7 +183,8 @@ bool cp2k_mlir_grid_cxyz_to_cab(int la_max, int la_min, int lb_max, int lb_min,
   if (!(cp2k_mlir_grid_mode() & 1) || la_max < 0 || lb_max < 0 ||
       la_max > kMcMaxL || lb_max > kMcMaxL)
     return false;
-  if (la_min > la_max || lb_min > lb_max) return true;
+  if (la_min > la_max || lb_min > lb_max)
+    return true;
   if (la_max == 0 && lb_max == 0) {
     cab[0] += prefactor * cxyz[0];
     return true;
@@ -202,14 +205,16 @@ bool cp2k_mlir_grid_cxyz_to_cab(int la_max, int la_min, int lb_max, int lb_min,
     for (int i = 0; i < n1; ++i) {
       double *row = &buf1[i * kMcStride];
       const int ioff = kCosetLz[i] * lp1_2 + kCosetLy[i] * lp1 + kCosetLx[i];
-      for (int j = 0; j < n2; ++j) row[j] = prefactor * cxyz[ioff + joff[j]];
+      for (int j = 0; j < n2; ++j)
+        row[j] = prefactor * cxyz[ioff + joff[j]];
     }
     kMcAdj[la_max](buf1, buf2, n2, rp[0] - ra[0], rp[1] - ra[1], rp[2] - ra[2]);
     for (int j = 0; j < n2; ++j)
       for (int i = 0; i < n1; ++i)
         buf1[j * kMcStride + i] = buf2[i * kMcStride + j];
   } else {
-    for (int j = 0; j < n2; ++j) buf1[j * kMcStride] = prefactor * cxyz[joff[j]];
+    for (int j = 0; j < n2; ++j)
+      buf1[j * kMcStride] = prefactor * cxyz[joff[j]];
   }
 
   const double *out_b = buf1;
@@ -221,7 +226,8 @@ bool cp2k_mlir_grid_cxyz_to_cab(int la_max, int la_min, int lb_max, int lb_min,
   for (int j = j0; j < n2; ++j) {
     const double *src = &out_b[j * kMcStride];
     double *dst = &cab[j * n1];
-    for (int i = i0; i < n1; ++i) dst[i] += src[i];
+    for (int i = i0; i < n1; ++i)
+      dst[i] += src[i];
   }
   return true;
 }
@@ -229,7 +235,8 @@ bool cp2k_mlir_grid_cxyz_to_cab(int la_max, int la_min, int lb_max, int lb_min,
 bool cp2k_mlir_grid_cxyz_to_cxy_col(int lp, int k1_off, int k2_off,
                                     int pol_stride, const double *polz,
                                     const double *cxyz, double *cxy) {
-  if (!(cp2k_mlir_grid_mode() & 2) || lp < 0 || lp > kZ2xyMaxLp) return false;
+  if (!(cp2k_mlir_grid_mode() & 2) || lp < 0 || lp > kZ2xyMaxLp)
+    return false;
   kZ2xyCol[lp](polz, k1_off, k2_off, pol_stride, cxyz, cxy);
   return true;
 }
@@ -237,7 +244,8 @@ bool cp2k_mlir_grid_cxyz_to_cxy_col(int lp, int k1_off, int k2_off,
 bool cp2k_mlir_grid_cxy_to_cxyz_int(int lp, int k1_off, int k2_off,
                                     int pol_stride, const double *polz,
                                     const double *cxy, double *cxyz) {
-  if (!(cp2k_mlir_grid_mode() & 2) || lp < 0 || lp > kZ2xyMaxLp) return false;
+  if (!(cp2k_mlir_grid_mode() & 2) || lp < 0 || lp > kZ2xyMaxLp)
+    return false;
   kZ2xyInt[lp](polz, k1_off, k2_off, pol_stride, cxy, cxyz);
   return true;
 }

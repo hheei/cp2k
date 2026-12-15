@@ -6,8 +6,8 @@
 /*----------------------------------------------------------------------------*/
 /*  OT Subsystem — Persistent Multi-Spin OT Session & Minimizer Algorithms    */
 /*----------------------------------------------------------------------------*/
-#ifndef CP2K_OT_MINIMIZER_HPP
-#define CP2K_OT_MINIMIZER_HPP
+#ifndef OT_MINIMIZER_HPP
+#define OT_MINIMIZER_HPP
 
 #include "cp2k_ot_c_api.h"
 #include "ot_distributed_ops.hpp"
@@ -110,4 +110,4 @@ struct cp2k_mlir_ot_session {
                        double *const *blk_ptrs);
 };
 
-#endif /* CP2K_OT_MINIMIZER_HPP */
+#endif /* OT_MINIMIZER_HPP */

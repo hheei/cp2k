@@ -6,8 +6,8 @@
 /*----------------------------------------------------------------------------*/
 /*  GPW XC GGA Real/G-Space & LibXC UKS Fast-Path Drivers                     */
 /*----------------------------------------------------------------------------*/
-#include "cp2k_xc_c_api.h"
 #include "../common/cp2k_hpc_runtime.hpp"
+#include "cp2k_xc_c_api.h"
 
 #include <cmath>
 #include <cstddef>
@@ -28,15 +28,14 @@ cp2k::hpc::CachedEnvFlag g_xc_enabled("CP2K_MLIR_XC", 1);
 
 extern "C" {
 
-int32_t cp2k_mlir_xc_is_enabled(void) {
-  return g_xc_enabled.get() ? 1 : 0;
-}
+int32_t cp2k_mlir_xc_is_enabled(void) { return g_xc_enabled.get() ? 1 : 0; }
 
-void cp2k_mlir_xc_grad_norm_lsd(
-    int64_t n, int32_t has_nt, int32_t has_drho_tot,
-    const double *ax, const double *ay, const double *az,
-    const double *bx, const double *by, const double *bz,
-    double *na, double *nb, double *nt, double *tx, double *ty, double *tz) {
+void cp2k_mlir_xc_grad_norm_lsd(int64_t n, int32_t has_nt, int32_t has_drho_tot,
+                                const double *ax, const double *ay,
+                                const double *az, const double *bx,
+                                const double *by, const double *bz, double *na,
+                                double *nb, double *nt, double *tx, double *ty,
+                                double *tz) {
   auto tail = [&](int64_t i) {
     const double vx = ax[i], vy = ay[i], vz = az[i];
     const double wx = bx[i], wy = by[i], wz = bz[i];
@@ -44,32 +43,49 @@ void cp2k_mlir_xc_grad_norm_lsd(
     nb[i] = std::sqrt(wx * wx + wy * wy + wz * wz);
     if (has_nt || has_drho_tot) {
       const double sx = vx + wx, sy = vy + wy, sz = vz + wz;
-      if (has_nt) nt[i] = std::sqrt(sx * sx + sy * sy + sz * sz);
-      if (has_drho_tot) { tx[i] = sx; ty[i] = sy; tz[i] = sz; }
+      if (has_nt)
+        nt[i] = std::sqrt(sx * sx + sy * sy + sz * sz);
+      if (has_drho_tot) {
+        tx[i] = sx;
+        ty[i] = sy;
+        tz[i] = sz;
+      }
     }
   };
   if (has_nt && has_drho_tot) {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_grad_norm_lsd_full_tile64(ax + o, ay + o, az + o, bx + o, by + o,
-                                   bz + o, na + o, nb + o, nt + o, tx + o,
-                                   ty + o, tz + o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_grad_norm_lsd_full_tile64(ax + o, ay + o, az + o, bx + o, by + o,
+                                       bz + o, na + o, nb + o, nt + o, tx + o,
+                                       ty + o, tz + o);
+        },
+        tail);
   } else if (has_drho_tot) {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_grad_norm_lsd_vdw_tile64(ax + o, ay + o, az + o, bx + o, by + o,
-                                  bz + o, na + o, nb + o, tx + o, ty + o,
-                                  tz + o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_grad_norm_lsd_vdw_tile64(ax + o, ay + o, az + o, bx + o, by + o,
+                                      bz + o, na + o, nb + o, tx + o, ty + o,
+                                      tz + o);
+        },
+        tail);
   } else if (has_nt) {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_grad_norm_lsd_pbe_tile64(ax + o, ay + o, az + o, bx + o, by + o,
-                                  bz + o, na + o, nb + o, nt + o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_grad_norm_lsd_pbe_tile64(ax + o, ay + o, az + o, bx + o, by + o,
+                                      bz + o, na + o, nb + o, nt + o);
+        },
+        tail);
   } else {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_grad_norm_lsd_spin_tile64(ax + o, ay + o, az + o, bx + o, by + o,
-                                   bz + o, na + o, nb + o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_grad_norm_lsd_spin_tile64(ax + o, ay + o, az + o, bx + o, by + o,
+                                       bz + o, na + o, nb + o);
+        },
+        tail);
   }
 }
 
@@ -80,24 +96,36 @@ void cp2k_mlir_xc_grad_norm_rks(int64_t n, int32_t has_drho_tot,
   auto tail = [&](int64_t i) {
     const double vx = dx[i], vy = dy[i], vz = dz[i];
     nt[i] = std::sqrt(vx * vx + vy * vy + vz * vz);
-    if (has_drho_tot) { tx[i] = vx; ty[i] = vy; tz[i] = vz; }
+    if (has_drho_tot) {
+      tx[i] = vx;
+      ty[i] = vy;
+      tz[i] = vz;
+    }
   };
   if (has_drho_tot) {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_grad_norm_rks_vdw_tile64(dx + o, dy + o, dz + o, nt + o, tx + o,
-                                  ty + o, tz + o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_grad_norm_rks_vdw_tile64(dx + o, dy + o, dz + o, nt + o, tx + o,
+                                      ty + o, tz + o);
+        },
+        tail);
   } else {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_grad_norm_rks_tile64(dx + o, dy + o, dz + o, nt + o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_grad_norm_rks_tile64(dx + o, dy + o, dz + o, nt + o);
+        },
+        tail);
   }
 }
 
-void cp2k_mlir_xc_post_div_pack_lsd(
-    int64_t n, int32_t is_first, int32_t has_tot, double drho_cutoff,
-    double *da, const double *na, double *db, const double *nb, double *dt,
-    const double *nt, const double *dra, const double *drb, double *tmp_c) {
+void cp2k_mlir_xc_post_div_pack_lsd(int64_t n, int32_t is_first,
+                                    int32_t has_tot, double drho_cutoff,
+                                    double *da, const double *na, double *db,
+                                    const double *nb, double *dt,
+                                    const double *nt, const double *dra,
+                                    const double *drb, double *tmp_c) {
   auto tail = [&](int64_t i) {
     double fa = da[i], fb = db[i];
     if (is_first) {
@@ -122,26 +150,38 @@ void cp2k_mlir_xc_post_div_pack_lsd(
     }
   };
   if (is_first && has_tot) {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_post_div_pack_full_chunk64(na + o, nb + o, nt + o, drho_cutoff,
-                                    dra + o, drb + o, da + o, db + o, dt + o,
-                                    tmp_c + 2 * o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_post_div_pack_full_chunk64(na + o, nb + o, nt + o, drho_cutoff,
+                                        dra + o, drb + o, da + o, db + o,
+                                        dt + o, tmp_c + 2 * o);
+        },
+        tail);
   } else if (is_first) {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_post_div_pack_spin_chunk64(na + o, nb + o, drho_cutoff, dra + o,
-                                    drb + o, da + o, db + o, tmp_c + 2 * o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_post_div_pack_spin_chunk64(na + o, nb + o, drho_cutoff, dra + o,
+                                        drb + o, da + o, db + o, tmp_c + 2 * o);
+        },
+        tail);
   } else if (has_tot) {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_post_mul_pack_full_tile64(da + o, db + o, dt + o, dra + o, drb + o,
-                                   tmp_c + 2 * o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_post_mul_pack_full_tile64(da + o, db + o, dt + o, dra + o, drb + o,
+                                       tmp_c + 2 * o);
+        },
+        tail);
   } else {
-    cp2k::hpc::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
-      xc_post_mul_pack_spin_tile64(da + o, db + o, dra + o, drb + o,
-                                   tmp_c + 2 * o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        n, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_post_mul_pack_spin_tile64(da + o, db + o, dra + o, drb + o,
+                                       tmp_c + 2 * o);
+        },
+        tail);
   }
 }
 
@@ -155,7 +195,8 @@ void cp2k_mlir_xc_post_div_scale_rks(int64_t n, double drho_cutoff,
                                      dy + o, dz + o);
       },
       [&](int64_t i) {
-        const double ft = -dt[i] / ((nt[i] > drho_cutoff) ? nt[i] : drho_cutoff);
+        const double ft =
+            -dt[i] / ((nt[i] > drho_cutoff) ? nt[i] : drho_cutoff);
         dx[i] *= ft;
         dy[i] *= ft;
         dz[i] *= ft;
@@ -180,21 +221,26 @@ void cp2k_mlir_xc_ig_mul_ortho(int64_t ng, int32_t dir0, double b_dir,
     }
   };
   if (accum) {
-    cp2k::hpc::parallel_tile<kXcTile>(ng, kXcOmpMinChunks, [&](int64_t o) {
-      xc_ig_mul_ortho_accum_tile64(g_hat + 3 * o, z_in + 2 * o, d64, b_dir, nyq,
-                                   z_out + 2 * o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        ng, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_ig_mul_ortho_accum_tile64(g_hat + 3 * o, z_in + 2 * o, d64, b_dir,
+                                       nyq, z_out + 2 * o);
+        },
+        tail);
   } else {
-    cp2k::hpc::parallel_tile<kXcTile>(ng, kXcOmpMinChunks, [&](int64_t o) {
-      xc_ig_mul_ortho_over_tile64(g_hat + 3 * o, z_in + 2 * o, d64, b_dir, nyq,
-                                  z_out + 2 * o);
-    }, tail);
+    cp2k::hpc::parallel_tile<kXcTile>(
+        ng, kXcOmpMinChunks,
+        [&](int64_t o) {
+          xc_ig_mul_ortho_over_tile64(g_hat + 3 * o, z_in + 2 * o, d64, b_dir,
+                                      nyq, z_out + 2 * o);
+        },
+        tail);
   }
 }
 
 void cp2k_mlir_xc_lda_c_pw_pol_fast(const void *func, size_t np,
-                                    const double *rho, double *zk,
-                                    double *vrho,
+                                    const double *rho, double *zk, double *vrho,
                                     cp2k_mlir_xc_lda_fallback_fn fallback_fn) {
   alignas(64) double ra[kXcTile], rb[kXcTile], vra[kXcTile], vrb[kXcTile];
   alignas(64) uint8_t ok_arr[kXcTile];
@@ -253,10 +299,9 @@ void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
       const double a = rp[2 * l], b = rp[2 * l + 1];
       const double sa = sp[3 * l], sab = sp[3 * l + 1], sb = sp[3 * l + 2];
       const unsigned ok = static_cast<unsigned>(
-          (a > 1e-15) & (a < 1e50) & (b > 1e-15) & (b < 1e50) &
-          (sa >= 1e-38) & (sa <= 1e60) & (sb >= 1e-38) & (sb <= 1e60) &
-          (sab >= -1e300) & (sab <= 1e300) &
-          ((a < b ? a : b) > 1e-2 * (a + b)));
+          (a > 1e-15) & (a < 1e50) & (b > 1e-15) & (b < 1e50) & (sa >= 1e-38) &
+          (sa <= 1e60) & (sb >= 1e-38) & (sb <= 1e60) & (sab >= -1e300) &
+          (sab <= 1e300) & ((a < b ? a : b) > 1e-2 * (a + b)));
       ra[l] = ok ? a : 1.0;
       rb[l] = ok ? b : 1.0;
       saa[l] = ok ? sa : 1.0;

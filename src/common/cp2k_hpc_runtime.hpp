@@ -28,7 +28,8 @@ namespace cp2k::hpc {
 /*----------------------------------------------------------------------------*/
 inline int parse_env_int(const char *name, int def_val) noexcept {
   const char *env = std::getenv(name);
-  if (env == nullptr || env[0] == '\0') return def_val;
+  if (env == nullptr || env[0] == '\0')
+    return def_val;
   if (std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0 ||
       std::strcmp(env, "off") == 0)
     return 0;
@@ -83,9 +84,8 @@ inline std::pair<int64_t, int64_t> chunk_bounds(int64_t n, int tid,
 template <class Int>
 inline void omp_chunk_bounds(Int n, Int &lo, Int &hi) noexcept {
 #ifdef _OPENMP
-  const auto [b, e] =
-      chunk_bounds(static_cast<int64_t>(n), omp_get_thread_num(),
-                   omp_get_num_threads());
+  const auto [b, e] = chunk_bounds(static_cast<int64_t>(n),
+                                   omp_get_thread_num(), omp_get_num_threads());
   lo = static_cast<Int>(b);
   hi = static_cast<Int>(e);
 #else
@@ -99,7 +99,8 @@ inline void omp_chunk_bounds(Int n, Int &lo, Int &hi) noexcept {
 template <class Fn>
 inline void parallel_range(int64_t count, int64_t min_par, int nthr_cap,
                            Fn &&fn) {
-  if (count <= 0) return;
+  if (count <= 0)
+    return;
 #ifdef _OPENMP
   if (nthr_cap > 0) {
 #pragma omp parallel num_threads(nthr_cap) if (nthr_cap > 1 && count >= min_par)
@@ -129,16 +130,19 @@ inline void parallel_range(int64_t count, int64_t min_par, int nthr_cap,
 template <int64_t Tile = 64, class TileFn, class TailFn>
 inline void parallel_tile(int64_t n, int64_t min_chunks_par, TileFn &&tile_fn,
                           TailFn &&tail_fn) {
-  if (n <= 0) return;
+  if (n <= 0)
+    return;
   const int64_t n_chunks = n / Tile;
   const int64_t n_vec = n_chunks * Tile;
   if (n_chunks > 0) {
     parallel_range(n_chunks, min_chunks_par, 0,
                    [&](int, int64_t c0, int64_t c1) {
-                     for (int64_t c = c0; c < c1; ++c) tile_fn(c * Tile);
+                     for (int64_t c = c0; c < c1; ++c)
+                       tile_fn(c * Tile);
                    });
   }
-  for (int64_t i = n_vec; i < n; ++i) tail_fn(i);
+  for (int64_t i = n_vec; i < n; ++i)
+    tail_fn(i);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -175,14 +179,17 @@ public:
     const size_t n = count > 0 ? count : 1;
     const size_t bytes = ((n * sizeof(T) + 63U) / 64U) * 64U;
     ptr_ = static_cast<T *>(std::aligned_alloc(64, bytes));
-    if (!ptr_) return false;
+    if (!ptr_)
+      return false;
     len_ = count;
-    if (zero) std::memset(ptr_, 0, bytes);
+    if (zero)
+      std::memset(ptr_, 0, bytes);
     return true;
   }
 
   bool ensure(size_t count) noexcept {
-    if (!ptr_ || len_ < count) return allocate(count, false);
+    if (!ptr_ || len_ < count)
+      return allocate(count, false);
     return true;
   }
 

@@ -33,12 +33,13 @@ static void fail(const char *msg) {
 }
 
 /* Independent out-of-place reference for vdW_energy_half on channel_outer */
-static double ref_vdw_energy_half_oop(
-    int64_t nx, int64_t ny, int64_t nz, int64_t nz_h, int64_t nray_loc,
-    int64_t nray_alloc, int64_t ray_off_loc, int64_t nr_points, double dk,
-    const double *b2, double inv_N, int32_t energy_only,
-    const double *kernel_20, const double *d2phi_20, const double *thetas_in,
-    double *thetas_out) {
+static double
+ref_vdw_energy_half_oop(int64_t nx, int64_t ny, int64_t nz, int64_t nz_h,
+                        int64_t nray_loc, int64_t nray_alloc,
+                        int64_t ray_off_loc, int64_t nr_points, double dk,
+                        const double *b2, double inv_N, int32_t energy_only,
+                        const double *kernel_20, const double *d2phi_20,
+                        const double *thetas_in, double *thetas_out) {
   const int even_nx = ((nx & 1) == 0);
   const int even_nz = ((nz & 1) == 0);
   const int64_t ny_half = (ny - 1) / 2;
@@ -58,10 +59,9 @@ static double ref_vdw_energy_half_oop(
     int64_t ky = iy0;
     if (ky > ny_half)
       ky -= ny;
-    const double g2_yz = (double)ky * (double)ky * b2[1] +
-                         (double)iz_h0 * (double)iz_h0 * b2[2];
-    const double w =
-        (iz_h0 == 0 || (even_nz && iz_h0 == nz_half)) ? 1.0 : 2.0;
+    const double g2_yz =
+        (double)ky * (double)ky * b2[1] + (double)iz_h0 * (double)iz_h0 * b2[2];
+    const double w = (iz_h0 == 0 || (even_nz && iz_h0 == nz_half)) ? 1.0 : 2.0;
 
     double e_ray = 0.0;
     for (int64_t ix = 0; ix < nx; ix++) {
@@ -72,8 +72,10 @@ static double ref_vdw_energy_half_oop(
         kx = nx / 2;
       const double g = sqrt((double)kx * (double)kx * b2[0] + g2_yz);
       int64_t k_i = (int64_t)(g * inv_dk);
-      if (k_i < 0) k_i = 0;
-      if (k_i > nr_points - 1) k_i = nr_points - 1;
+      if (k_i < 0)
+        k_i = 0;
+      if (k_i > nr_points - 1)
+        k_i = nr_points - 1;
       if (g < dk * (double)k_i && k_i > 0)
         k_i--;
       else if (g >= dk * (double)(k_i + 1) && k_i < nr_points - 1)
@@ -133,8 +135,10 @@ static double ref_vdw_energy_half_oop(
 static void test_vdw_energy_half_legality(void) {
   const int64_t nr_points = 128;
   const double dk = 0.1;
-  double *K20 = (double *)calloc((size_t)(nr_points + 1) * NQS * NQS, sizeof(double));
-  double *D20 = (double *)calloc((size_t)(nr_points + 1) * NQS * NQS, sizeof(double));
+  double *K20 =
+      (double *)calloc((size_t)(nr_points + 1) * NQS * NQS, sizeof(double));
+  double *D20 =
+      (double *)calloc((size_t)(nr_points + 1) * NQS * NQS, sizeof(double));
 
   for (int64_t k = 0; k <= nr_points; k++) {
     for (int q1 = 0; q1 < NQS; q1++) {
@@ -195,15 +199,20 @@ static void test_vdw_energy_half_legality(void) {
                                  ((size_t)r * (size_t)nx + (size_t)ix) * 2U;
               double dr = fabs(th_work[off] - th_ref[off]);
               double di = fabs(th_work[off + 1U] - th_ref[off + 1U]);
-              if (dr > max_dy) max_dy = dr;
-              if (di > max_dy) max_dy = di;
-              if (fabs(th_ref[off]) > max_ref) max_ref = fabs(th_ref[off]);
-              if (fabs(th_ref[off + 1U]) > max_ref) max_ref = fabs(th_ref[off + 1U]);
+              if (dr > max_dy)
+                max_dy = dr;
+              if (di > max_dy)
+                max_dy = di;
+              if (fabs(th_ref[off]) > max_ref)
+                max_ref = fabs(th_ref[off]);
+              if (fabs(th_ref[off + 1U]) > max_ref)
+                max_ref = fabs(th_ref[off + 1U]);
             }
           }
         }
         if (max_dy > 1e-13 * (max_ref + 1e-30)) {
-          fprintf(stderr, "nx=%ld max_dy=%.3e max_ref=%.3e\n", (long)nx, max_dy, max_ref);
+          fprintf(stderr, "nx=%ld max_dy=%.3e max_ref=%.3e\n", (long)nx, max_dy,
+                  max_ref);
           fail("vdW_energy_half output mismatch!");
         }
       }
@@ -214,7 +223,8 @@ static void test_vdw_energy_half_legality(void) {
   }
   free(K20);
   free(D20);
-  printf("PASS [1/3]: MLIR vdW_energy_half legality (eo=0/1, nx={2,3,17,32,33,64}, rel < 1e-13)\n");
+  printf("PASS [1/3]: MLIR vdW_energy_half legality (eo=0/1, "
+         "nx={2,3,17,32,33,64}, rel < 1e-13)\n");
 }
 
 /* Exact scalar reference for Dion eqs. 11-12 / Soler eq. 5 */
@@ -253,13 +263,13 @@ static void ref_vdw_q0_point(double rho, double gxi, double gyi, double gzi,
   if (q0_val < q_min)
     q0_val = q_min;
   *q0_out = q0_val;
-  *dr_out = dq0_dq *
-            (kF / 3.0 - 7.0 / 3.0 * grad_corr -
-             8.0 * VDW_PI / 9.0 * lda_a * lda_a1 * r_s * log_term +
-             lda1 / (lda2 * (1.0 + lda2)) *
-                 (2.0 * lda_a *
-                  (b1 / 6.0 * srs + b2 / 3.0 * r_s + b3 / 2.0 * r_s * srs +
-                   2.0 * b4 / 3.0 * r_s * r_s)));
+  *dr_out =
+      dq0_dq * (kF / 3.0 - 7.0 / 3.0 * grad_corr -
+                8.0 * VDW_PI / 9.0 * lda_a * lda_a1 * r_s * log_term +
+                lda1 / (lda2 * (1.0 + lda2)) *
+                    (2.0 * lda_a *
+                     (b1 / 6.0 * srs + b2 / 3.0 * r_s + b3 / 2.0 * r_s * srs +
+                      2.0 * b4 / 3.0 * r_s * r_s)));
   *dg_out = rho * dq0_dq * 2.0 * (-Z_ab) / (36.0 * kF * (rho * rho));
 }
 
@@ -291,23 +301,34 @@ static void test_vdw_q0_legality(void) {
         } else if (i % 19 == 0) {
           /* Vacuum lane inside mixed tile */
           rho[i] = 1e-16;
-          gx[i] = 1e3; gy[i] = -1e3; gz[i] = 1e3;
+          gx[i] = 1e3;
+          gy[i] = -1e3;
+          gz[i] = 1e3;
         } else if (i % 19 == 1) {
           /* Core high-density underflow (exponent >> 750) */
           rho[i] = 80.0 + 40.0 * fabs(rand_u());
-          gx[i] = 20.0 * rand_u(); gy[i] = 20.0 * rand_u(); gz[i] = 20.0 * rand_u();
+          gx[i] = 20.0 * rand_u();
+          gy[i] = 20.0 * rand_u();
+          gz[i] = 20.0 * rand_u();
         } else if (i % 19 == 2) {
           /* Saturation transition zone (exponent ~ [35, 40]) */
           rho[i] = 1.65 + 0.15 * rand_u();
-          gx[i] = 0.5 * rand_u(); gy[i] = 0.5 * rand_u(); gz[i] = 0.5 * rand_u();
+          gx[i] = 0.5 * rand_u();
+          gy[i] = 0.5 * rand_u();
+          gz[i] = 0.5 * rand_u();
         } else if (i % 19 == 3) {
-          /* Extreme gradient (|a| in [1e24, 1e26] -> triggers exact scalar fixup, stays finite) */
+          /* Extreme gradient (|a| in [1e24, 1e26] -> triggers exact scalar
+           * fixup, stays finite) */
           rho[i] = 1e-11;
-          gx[i] = 20.0; gy[i] = 20.0; gz[i] = 20.0;
+          gx[i] = 20.0;
+          gy[i] = 20.0;
+          gz[i] = 20.0;
         } else if (i % 19 == 4) {
           /* Near q_min clamp (very low rho, tiny gradient) */
           rho[i] = 2e-12;
-          gx[i] = 1e-14; gy[i] = 1e-14; gz[i] = 1e-14;
+          gx[i] = 1e-14;
+          gy[i] = 1e-14;
+          gz[i] = 1e-14;
         } else {
           /* Representative valence / mid-density distribution */
           double log_r = -10.0 + 11.5 * (0.5 * (rand_u() + 1.0));
@@ -319,22 +340,27 @@ static void test_vdw_q0_legality(void) {
         }
       }
 
-      cp2k_mlir_vdw_q0(n, q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz, q0, dr, dg);
+      cp2k_mlir_vdw_q0(n, q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz, q0, dr,
+                       dg);
 
       for (int32_t i = 0; i < n; i++) {
         double rq0, rdr, rdg;
         ref_vdw_q0_point(rho[i], gx[i], gy[i], gz[i], q_cut, q_min, Z_ab, epsr,
                          &rq0, &rdr, &rdg);
         if (!isfinite(q0[i]) || !isfinite(dr[i]) || !isfinite(dg[i])) {
-          fprintf(stderr, "non-finite q0 at n=%d i=%d rho=%.3e\n", n, i, rho[i]);
+          fprintf(stderr, "non-finite q0 at n=%d i=%d rho=%.3e\n", n, i,
+                  rho[i]);
           fail("cp2k_mlir_vdw_q0 produced NaN/Inf!");
         }
         double eq = fabs(q0[i] - rq0) / (fabs(rq0) + 1e-30);
         double er = fabs(dr[i] - rdr) / (fabs(rdr) + 1e-14);
         double eg = fabs(dg[i] - rdg) / (fabs(rdg) + 1e-14);
-        if (eq > max_rel_q0) max_rel_q0 = eq;
-        if (er > max_rel_dr) max_rel_dr = er;
-        if (eg > max_rel_dg) max_rel_dg = eg;
+        if (eq > max_rel_q0)
+          max_rel_q0 = eq;
+        if (er > max_rel_dr)
+          max_rel_dr = er;
+        if (eg > max_rel_dg)
+          max_rel_dg = eg;
         if (eq > 1e-13 || er > 1e-12 || eg > 1e-12) {
           fprintf(stderr, "n=%d i=%d Z=%.4f rho=%.3e eq=%.3e er=%.3e eg=%.3e\n",
                   n, i, Z_ab, rho[i], eq, er, eg);
@@ -342,11 +368,17 @@ static void test_vdw_q0_legality(void) {
         }
       }
 
-      free(rho); free(gx); free(gy); free(gz);
-      free(q0); free(dr); free(dg);
+      free(rho);
+      free(gx);
+      free(gy);
+      free(gz);
+      free(q0);
+      free(dr);
+      free(dg);
     }
   }
-  printf("PASS [2/3]: MLIR get_q0_on_grid_vdw (DRSLL+LMKLL, 9 sizes, max_rel=(%.2e, %.2e, %.2e))\n",
+  printf("PASS [2/3]: MLIR get_q0_on_grid_vdw (DRSLL+LMKLL, 9 sizes, "
+         "max_rel=(%.2e, %.2e, %.2e))\n",
          max_rel_q0, max_rel_dr, max_rel_dg);
 }
 
@@ -357,35 +389,48 @@ static void test_rtile_fw_gather_div3(void) {
 
   for (size_t ic = 0; ic < sizeof(nx_cases) / sizeof(nx_cases[0]); ic++) {
     const int32_t nx = nx_cases[ic];
-    const size_t s_elems = (size_t)nx * (size_t)nrt * (size_t)bcur * (size_t)r_tile * 2U;
+    const size_t s_elems =
+        (size_t)nx * (size_t)nrt * (size_t)bcur * (size_t)r_tile * 2U;
     double *sbuf = (double *)fftw_malloc(s_elems * sizeof(double));
-    fftw_complex *ta = (fftw_complex *)fftw_malloc((size_t)nx * (size_t)r_tile * (size_t)bcur * sizeof(fftw_complex));
-    fftw_complex *tb = (fftw_complex *)fftw_malloc((size_t)nx * (size_t)r_tile * (size_t)bcur * sizeof(fftw_complex));
+    fftw_complex *ta = (fftw_complex *)fftw_malloc(
+        (size_t)nx * (size_t)r_tile * (size_t)bcur * sizeof(fftw_complex));
+    fftw_complex *tb = (fftw_complex *)fftw_malloc(
+        (size_t)nx * (size_t)r_tile * (size_t)bcur * sizeof(fftw_complex));
     for (size_t k = 0; k < s_elems; k++)
       sbuf[k] = rand_u();
 
     int n_arr[1] = {nx};
-    fftw_plan p_fw = fftw_plan_many_dft(1, n_arr, bcur * r_tile, ta, NULL, 1, nx,
-                                        tb, NULL, 1, nx, FFTW_FORWARD, FFTW_ESTIMATE);
-    fftw_plan p_bw = fftw_plan_many_dft(1, n_arr, bcur * r_tile, tb, NULL, 1, nx,
-                                        ta, NULL, 1, nx, FFTW_BACKWARD, FFTW_ESTIMATE);
+    fftw_plan p_fw =
+        fftw_plan_many_dft(1, n_arr, bcur * r_tile, ta, NULL, 1, nx, tb, NULL,
+                           1, nx, FFTW_FORWARD, FFTW_ESTIMATE);
+    fftw_plan p_bw =
+        fftw_plan_many_dft(1, n_arr, bcur * r_tile, tb, NULL, 1, nx, ta, NULL,
+                           1, nx, FFTW_BACKWARD, FFTW_ESTIMATE);
 
     double max_err = 0.0;
     const double inv_nx = 1.0 / (double)nx;
     for (int32_t it = 0; it < nrt; it++) {
-      cp2k_mlir_vdw_rtile_fw_gather(nx, nrt, it, bcur, r_tile, sbuf, (double *)ta);
+      cp2k_mlir_vdw_rtile_fw_gather(nx, nrt, it, bcur, r_tile, sbuf,
+                                    (double *)ta);
       fftw_execute_dft(p_fw, ta, tb);
       fftw_execute_dft(p_bw, tb, ta);
       for (int32_t c = 0; c < bcur; c++) {
         for (int32_t r = 0; r < r_tile; r++) {
           for (int32_t ix = 0; ix < nx; ix++) {
             const size_t sidx =
-                (((size_t)ix * (size_t)bcur + (size_t)c) * (size_t)nrt + (size_t)it) * (size_t)r_tile + (size_t)r;
-            const size_t tidx = ((size_t)c * (size_t)r_tile + (size_t)r) * (size_t)nx + (size_t)ix;
+                (((size_t)ix * (size_t)bcur + (size_t)c) * (size_t)nrt +
+                 (size_t)it) *
+                    (size_t)r_tile +
+                (size_t)r;
+            const size_t tidx =
+                ((size_t)c * (size_t)r_tile + (size_t)r) * (size_t)nx +
+                (size_t)ix;
             double dr = fabs(ta[tidx][0] * inv_nx - sbuf[2 * sidx]);
             double di = fabs(ta[tidx][1] * inv_nx - sbuf[2 * sidx + 1]);
-            if (dr > max_err) max_err = dr;
-            if (di > max_err) max_err = di;
+            if (dr > max_err)
+              max_err = dr;
+            if (di > max_err)
+              max_err = di;
           }
         }
       }
@@ -400,7 +445,8 @@ static void test_rtile_fw_gather_div3(void) {
     fftw_free(ta);
     fftw_free(tb);
   }
-  printf("PASS [3/3]: Ray-tiled 3-dir fw_gather + FFTW3 unit-stride C2C (nx={32,33,35} < 1e-13)\n");
+  printf("PASS [3/3]: Ray-tiled 3-dir fw_gather + FFTW3 unit-stride C2C "
+         "(nx={32,33,35} < 1e-13)\n");
 }
 
 int main(void) {

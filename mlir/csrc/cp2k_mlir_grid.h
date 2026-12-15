@@ -23,33 +23,38 @@ extern "C" {
 #endif
 
 /* Returns bitmask if CP2K_MLIR_GRID is enabled (default 7 = all: bit0=cab,
- * bit1=z2xy, bit2=cxy_grid; 1 also enables all when set as boolean). 0 = off. */
+ * bit1=z2xy, bit2=cxy_grid; 1 also enables all when set as boolean). 0 = off.
+ */
 int cp2k_mlir_grid_mode(void);
 static inline int cp2k_mlir_grid_is_enabled(void) {
   return cp2k_mlir_grid_mode() != 0;
 }
 
-/* Factorized O(l^7) cab -> cxyz (Collocate). Returns true if handled (la,lb<=4).
- * Matches CP2K cab_to_cxyz semantics including la_min / lb_min and += into cxyz. */
+/* Factorized O(l^7) cab -> cxyz (Collocate). Returns true if handled
+ * (la,lb<=4). Matches CP2K cab_to_cxyz semantics including la_min / lb_min and
+ * += into cxyz. */
 bool cp2k_mlir_grid_cab_to_cxyz(int la_max, int la_min, int lb_max, int lb_min,
                                 double prefactor, const double ra[3],
                                 const double rb[3], const double rp[3],
                                 const double *cab, double *cxyz);
 
-/* Factorized O(l^7) cxyz -> cab (Integrate). Returns true if handled (la,lb<=4).
- * Matches CP2K cab_to_cxyz (integrate) semantics including la_min/lb_min and += into cab. */
+/* Factorized O(l^7) cxyz -> cab (Integrate). Returns true if handled
+ * (la,lb<=4). Matches CP2K cab_to_cxyz (integrate) semantics including
+ * la_min/lb_min and += into cab. */
 bool cp2k_mlir_grid_cxyz_to_cab(int la_max, int la_min, int lb_max, int lb_min,
                                 double prefactor, const double ra[3],
                                 const double rb[3], const double rp[3],
                                 double *cab, const double *cxyz);
 
 /* Triangular z->xy contraction (Collocate, lp<=6). Overwrites active triangular
- * cxy entries directly (caller may skip memset(cxy, 0)). Returns true if handled. */
+ * cxy entries directly (caller may skip memset(cxy, 0)). Returns true if
+ * handled. */
 bool cp2k_mlir_grid_cxyz_to_cxy_col(int lp, int k1_off, int k2_off,
                                     int pol_stride, const double *polz,
                                     const double *cxyz, double *cxy);
 
-/* Triangular xy->xyz adjoint contraction (Integrate, lp<=6). Accumulates into cxyz. */
+/* Triangular xy->xyz adjoint contraction (Integrate, lp<=6). Accumulates into
+ * cxyz. */
 bool cp2k_mlir_grid_cxy_to_cxyz_int(int lp, int k1_off, int k2_off,
                                     int pol_stride, const double *polz,
                                     const double *cxy, double *cxyz);

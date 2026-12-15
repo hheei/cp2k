@@ -41,9 +41,10 @@ static int32_t *alloc_i32(int64_t n) {
 
 /* ---- Baseline CP2K-equivalent unfused kernels ---- */
 __attribute__((noinline)) static void
-base_pre_optb86b(int64_t n, const double *ax, const double *ay, const double *az,
-                 const double *bx, const double *by, const double *bz,
-                 double *na, double *nb, double *tx, double *ty, double *tz) {
+base_pre_optb86b(int64_t n, const double *ax, const double *ay,
+                 const double *az, const double *bx, const double *by,
+                 const double *bz, double *na, double *nb, double *tx,
+                 double *ty, double *tz) {
   for (int64_t i = 0; i < n; ++i)
     na[i] = sqrt(ax[i] * ax[i] + ay[i] * ay[i] + az[i] * az[i]);
   for (int64_t i = 0; i < n; ++i)
@@ -128,9 +129,10 @@ base_post_pbe(int64_t n, double cut, double *da, const double *na, double *db,
     }
 }
 
-__attribute__((noinline)) static void
-base_post_rks(int64_t n, double cut, double *dt, const double *nt,
-              double *dr[3]) {
+__attribute__((noinline)) static void base_post_rks(int64_t n, double cut,
+                                                    double *dt,
+                                                    const double *nt,
+                                                    double *dr[3]) {
   for (int64_t i = 0; i < n; ++i)
     dt[i] /= (nt[i] > cut ? nt[i] : cut);
   for (int d = 0; d < 3; ++d)
@@ -167,7 +169,8 @@ int main(int argc, char **argv) {
   const char *mode = (argc > 1) ? argv[1] : "both";
   const int64_t n = (argc > 2) ? atoll(argv[2]) : 1843200;
   const int reps = (argc > 3) ? atoi(argv[3]) : 5;
-  const int run_base = (strcmp(mode, "baseline") == 0 || strcmp(mode, "both") == 0);
+  const int run_base =
+      (strcmp(mode, "baseline") == 0 || strcmp(mode, "both") == 0);
   const int run_mlir = (strcmp(mode, "mlir") == 0 || strcmp(mode, "both") == 0);
 
   double *ax = alloc_f64(n), *ay = alloc_f64(n), *az = alloc_f64(n);
@@ -191,10 +194,18 @@ int main(int argc, char **argv) {
     bx[i] = 0.15 + 1e-4 * (double)(i % 79);
     by[i] = 0.25 + 1e-4 * (double)(i % 73);
     bz[i] = 0.35 + 1e-4 * (double)(i % 71);
-    na[i] = 0.5; nb[i] = 0.6; nt[i] = 1.0;
-    da[i] = 0.01; db[i] = 0.02; dt[i] = 0.03;
-    wa[0][i] = ax[i]; wa[1][i] = ay[i]; wa[2][i] = az[i];
-    wb[0][i] = bx[i]; wb[1][i] = by[i]; wb[2][i] = bz[i];
+    na[i] = 0.5;
+    nb[i] = 0.6;
+    nt[i] = 1.0;
+    da[i] = 0.01;
+    db[i] = 0.02;
+    dt[i] = 0.03;
+    wa[0][i] = ax[i];
+    wa[1][i] = ay[i];
+    wa[2][i] = az[i];
+    wb[0][i] = bx[i];
+    wb[1][i] = by[i];
+    wb[2][i] = bz[i];
     zin[2 * i] = 0.001 * (double)(i % 61);
     zin[2 * i + 1] = -0.001 * (double)(i % 59);
     for (int d = 0; d < 3; ++d) {
@@ -205,9 +216,8 @@ int main(int argc, char **argv) {
   }
 
   double tb[6] = {0}, tm[6] = {0};
-  const char *names[6] = {
-      "pre_optb86b_vdw", "pre_pbe_vdw", "post_optb86b",
-      "post_pbe", "post_rks", "ig_mul_ortho_6x"};
+  const char *names[6] = {"pre_optb86b_vdw", "pre_pbe_vdw", "post_optb86b",
+                          "post_pbe",        "post_rks",    "ig_mul_ortho_6x"};
 
   if (run_base) {
     for (int r = 0; r < reps; ++r) {
