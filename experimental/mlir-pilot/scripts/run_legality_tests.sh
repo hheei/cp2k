@@ -131,6 +131,18 @@ done
   "$IR_DIR/core_kernels_mlir.o" \
   -lm -o "$BIN_DIR/test_region8_core"
 
+# Independent 113-bit quad-precision + finite-difference math accuracy suite (when libquadmath is available)
+RUN_MATH_QUAD=0
+if [[ "$("$CXX_BIN" -print-file-name=libquadmath.so)" != "libquadmath.so" ]]; then
+  "$CXX_BIN" -std=gnu++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
+    "$PILOT_DIR/tests/test_math_accuracy.cpp" "$BIN_DIR/vdw_bridge.o" \
+    "$IR_DIR/vdw_energy_mlir.o" "$IR_DIR/vdw_q0_kernels_mlir.o" \
+    "$IR_DIR/xc_libxc_kernels_mlir.o" "$IR_DIR/xc_pbe_kernels_mlir.o" \
+    "$IR_DIR/ot_kernels_mlir.o" "$IR_DIR/core_kernels_mlir.o" \
+    "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lquadmath -lm -o "$BIN_DIR/test_math_accuracy"
+  RUN_MATH_QUAD=1
+fi
+
 # Optional Region 6 MPI+BLAS OT subsystem test (when mpicxx + OpenBLAS/LAPACK are available)
 RUN_OT_MPI=0
 MPICXX_BIN="${MPICXX:-$(command -v mpicxx 2>/dev/null || true)}"
@@ -160,6 +172,9 @@ NON_MPI_SUITES=(
   test_region2 test_region3 test_region4 test_region5
   test_linalg_ot test_region7_pbe test_core_kernels test_region8_core
 )
+if [[ "$RUN_MATH_QUAD" -eq 1 ]]; then
+  NON_MPI_SUITES+=(test_math_accuracy)
+fi
 for nt in 1 2; do
   echo "--- OMP_NUM_THREADS=$nt (detect_leaks=1) ---"
   for t in "${NON_MPI_SUITES[@]}"; do
@@ -176,7 +191,7 @@ if [[ "$RUN_OT_MPI" -eq 1 ]]; then
   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 ASAN_OPTIONS=detect_leaks=0 \
     UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
     "$MPIRUN_BIN" --oversubscribe -np 2 "$BIN_DIR/test_region6_ot"
-  echo "ALL 9 ASan+UBSan LEGALITY SUITES PASSED (incl. Region 6 MPI 1x1T & 2x2T)."
+  echo "ALL $(( ${#NON_MPI_SUITES[@]} + 1 )) ASan+UBSan LEGALITY SUITES PASSED (incl. Region 6 MPI 1x1T & 2x2T)."
 else
-  echo "ALL 8 NON-MPI ASan+UBSan LEGALITY SUITES PASSED (1T & 2T; mpicxx/BLAS not found for Region 6 MPI)."
+  echo "ALL ${#NON_MPI_SUITES[@]} NON-MPI ASan+UBSan LEGALITY SUITES PASSED (1T & 2T; mpicxx/BLAS not found for Region 6 MPI)."
 fi

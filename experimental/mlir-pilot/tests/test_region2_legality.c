@@ -230,15 +230,15 @@ static void ref_vdw_q0_point(double rho, double gxi, double gyi, double gzi,
   }
   const double lda_a = 0.031091, lda_a1 = 0.2137;
   const double b1 = 7.5957, b2 = 3.5876, b3 = 1.6382, b4 = 0.49294;
-  const double kF = pow(3.0 * VDW_PI * VDW_PI * rho, 1.0 / 3.0);
-  const double r_s = pow(3.0 / (4.0 * VDW_PI * rho), 1.0 / 3.0);
+  const double kF = cbrt(3.0 * VDW_PI * VDW_PI * rho);
+  const double r_s = cbrt(3.0 / (4.0 * VDW_PI * rho));
   const double srs = sqrt(r_s);
   const double g2 = gxi * gxi + gyi * gyi + gzi * gzi;
   const double grad_corr = (-Z_ab) / (36.0 * kF * (rho * rho)) * g2;
   const double lda1 = 8.0 * VDW_PI / 3.0 * (lda_a * (1.0 + lda_a1 * r_s));
   const double lda2 =
       2.0 * lda_a * (b1 * srs + b2 * r_s + b3 * r_s * srs + b4 * r_s * r_s);
-  const double log_term = log(1.0 + 1.0 / lda2);
+  const double log_term = log1p(1.0 / lda2);
   const double q = kF + lda1 * log_term + grad_corr;
   const double alpha = q / q_cut;
   double deriv = 0.0, mult = 1.0, exponent = 0.0;
@@ -248,7 +248,7 @@ static void ref_vdw_q0_point(double rho, double gxi, double gyi, double gzi,
     exponent += mult / (double)m;
   }
   const double exp_neg = exp(-exponent);
-  double q0_val = q_cut * (1.0 - exp_neg);
+  double q0_val = -q_cut * expm1(-exponent);
   const double dq0_dq = deriv * exp_neg;
   if (q0_val < q_min)
     q0_val = q_min;

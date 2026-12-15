@@ -29,7 +29,7 @@ Override locations explicitly with `MLIR_PYTHON=/path/to/python3` or `MLIR_TOOLC
 # 2. Verify full 64/64 Schedule Library matrix (16 payloads x 4 targets incl. x86_avx512, x86_avx2, arm_sve, sm_80 PTX)
 ./experimental/mlir-pilot/schedule-library/verify_schedule_library.sh /tmp/cp2k-mlir-verify
 
-# 3. Run all 9 standalone ASan + UBSan legality & numerical parity suites (Regions 2-8 + Linalg/OT/Core, 1T & 2T + MPI)
+# 3. Run all 10 standalone ASan + UBSan legality & 113-bit quad-precision accuracy suites (Regions 2-8 + Linalg/OT/Core/Math, 1T & 2T + MPI)
 ./experimental/mlir-pilot/scripts/run_legality_tests.sh
 
 # 4. Build CP2K with opt-in MLIR pilot enabled (default is OFF)
@@ -45,13 +45,13 @@ For full CP2K builds, regression tests, and production-scale MPI/OpenMP benchmar
 |---|---|---|
 | Single Payload Registry & Kernel ABI Metadata | [schedule-library/registry.py](schedule-library/registry.py), [schedule-library/abi.py](schedule-library/abi.py) | Canonical `PayloadSpec` table deriving 12 AOT `.o` libraries, 64-case verify matrix, CMake `manifest`, and generated `cp2k_mlir_kernels_abi.h` (89 canonical decls) |
 | Coherent Toolchain Discovery & Pixi Lockfile | [schedule-library/toolchain.py](schedule-library/toolchain.py), [schedule-library/_find_mlir_python.sh](schedule-library/_find_mlir_python.sh), [toolchain/pixi.toml](toolchain/pixi.toml), [toolchain/pixi.lock](toolchain/pixi.lock) | Host-neutral prefix-coherent `{mlir-translate, opt, llc}` and Python bindings discovery (zero hardcoded user paths) |
-| Generic IR & FP64 Math Helpers | [schedule-library/mlir_ir.py](schedule-library/mlir_ir.py), [schedule-library/mlir_math_ops.py](schedule-library/mlir_math_ops.py) | Thin upstream `mlir.ir` builders (`ConstPool`, `emit_func`, `emit_generic`, `emit_matmul`) + documented `≤ 1–2 ULP` FP64 `cbrt`/`log`/`exp`/`pow` & Horner `sinc`/`cos` Taylor helpers |
+| Generic IR & FP64 Math Helpers | [schedule-library/mlir_ir.py](schedule-library/mlir_ir.py), [schedule-library/mlir_math_ops.py](schedule-library/mlir_math_ops.py) | Thin upstream `mlir.ir` builders (`ConstPool`, `emit_func`, `emit_generic`, `emit_matmul`) + documented `≤ 1–2.7 ULP` FP64 `cbrt`/`log`/`log1p`/`exp`/`expm1`/`pow` & Horner `sinc`/`cos` Taylor helpers |
 | Schedules, Target Specs, & Contracts | [schedule-library/schedules.py](schedule-library/schedules.py) | `TargetSpec` table, explicit `PatternContract` pre-transform validator, upstream Transform Dialect schedules, and PassManager pipelines |
 | Unified AOT Compiler & Verifier CLI | [schedule-library/compile_mlir.py](schedule-library/compile_mlir.py), [scripts/build_mlir_kernels.sh](scripts/build_mlir_kernels.sh), [schedule-library/verify_schedule_library.sh](schedule-library/verify_schedule_library.sh) | `build`, `verify`, `manifest`, and `abi-header` subcommands with `-v/--verbose` diagnostics |
 | Domain Payload Generators & Static Fixtures | [schedule-library/generators/](schedule-library/generators/), [schedule-library/payloads/](schedule-library/payloads/) | `vdW`, `XC/LibXC`, `PBE` (`d1`+`d0`), `PW/FFT`, reusable `Linalg`, specialized `OT`, `Core` PPL, and `TargetSpec`-aware `Grid` generators + 4 conceptual `.mlir` fixtures |
 | Production C++20 Subsystems | `src/common/`, `src/ot/`, `src/pw/`, `src/xc/`, `src/aobasis/` | Dependency-free HPC runtime (`cp2k_hpc_runtime.hpp`), opt-in MPI wrapper (`cp2k_hpc_mpi.hpp`), Region 6 SCF/OT, Region 5+7B/C PW/FFT/Ray-XC (owns FFTW3 RAII), Region 3+7A XC/PBE, and Region 8 portable Core PPL/PPNL |
 | CMake Integration & Remaining Bridges | [CMakeLists.txt](CMakeLists.txt), [csrc/](csrc/) | Opt-in `cp2k::mlir_pilot` target (`mlir_pilot_codegen` + 12 `.o` + `vdW` & `Grid` bridges + `PUBLIC` generated `cp2k_mlir_kernels_abi.h`; links only optional OpenMP + `-lm`) |
-| Standalone Legality & Accuracy Suites | [scripts/run_legality_tests.sh](scripts/run_legality_tests.sh), [tests/](tests/) | ASan + UBSan (`detect_leaks=1` non-MPI; MPI `1×1T`/`2×2T` for OT) numerical parity & adjointness tests for Regions 2–8 and Linalg/OT/Core kernels |
+| Standalone Legality & Accuracy Suites | [scripts/run_legality_tests.sh](scripts/run_legality_tests.sh), [tests/](tests/) | ASan + UBSan (`detect_leaks=1` non-MPI; MPI `1×1T`/`2×2T` for OT) numerical parity, adjointness, and 113-bit `__float128` + finite-difference accuracy (`test_math_accuracy.cpp`) tests for Regions 2–8 and Linalg/OT/Core kernels |
 
 ## Runtime Attribution Switches
 
@@ -70,6 +70,7 @@ Completed empirical milestone reports and raw benchmark artifacts under [benchma
 
 | Phase / Milestone | Report / Artifact |
 |---|---|
+| **Numerical Math Infrastructure (`expm1`/`log1p`, Cancellation-Free Algebra, Physical Limits)** | **[numerical-math-report.md](numerical-math-report.md)**, [tests/test_math_accuracy.cpp](tests/test_math_accuracy.cpp) |
 | **Unified Baseline Review, Integration Benchmarks, & Roadmap** | **[unified-baseline-report.md](unified-baseline-report.md)**, [benchmarks/unified_prodscale_results.json](benchmarks/unified_prodscale_results.json) |
 | MLIR Python Bindings Infrastructure Modernization & Consolidation | [mlir-python-report.md](mlir-python-report.md), [benchmarks/schedule_library_verify_raw.txt](benchmarks/schedule_library_verify_raw.txt) |
 | Round 2 System-Level Optimizations (Regions 6–8: SCF/OT, PBE/Ray-XC, Core PPL/PPNL) | [round2-system-opt-report.md](round2-system-opt-report.md), [benchmarks/round2_prodscale_results.json](benchmarks/round2_prodscale_results.json) |

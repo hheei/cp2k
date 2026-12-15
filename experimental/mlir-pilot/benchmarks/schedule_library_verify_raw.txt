@@ -19,22 +19,22 @@
 [PASS] xc_postprocess         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=  25 LOC | target_SIMD_insns=2
 [PASS] xc_postprocess         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=  32 LOC | target_SIMD_insns=4
 [PASS] xc_postprocess         | gpu_fused_compute  | nvidia_gpu | entries=1 | fp64_ops= 3 | ptx= 102 LOC
-[PASS] vdw_q0_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 410 LOC | target_SIMD_insns=112
-[PASS] vdw_q0_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 531 LOC | target_SIMD_insns=112
-[PASS] vdw_q0_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 789 LOC | target_SIMD_insns=103
-[PASS] vdw_q0_kernels         | gpu_fused_compute  | nvidia_gpu | entries=1 | fp64_ops=57 | ptx=1475 LOC
+[PASS] vdw_q0_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 431 LOC | target_SIMD_insns=118
+[PASS] vdw_q0_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 586 LOC | target_SIMD_insns=118
+[PASS] vdw_q0_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 810 LOC | target_SIMD_insns=108
+[PASS] vdw_q0_kernels         | gpu_fused_compute  | nvidia_gpu | entries=1 | fp64_ops=61 | ptx=1506 LOC
 [PASS] xc_gga_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=2976 LOC | target_SIMD_insns=443
 [PASS] xc_gga_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1357 LOC | target_SIMD_insns=155
 [PASS] xc_gga_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 808 LOC | target_SIMD_insns=134
 [PASS] xc_gga_kernels         | gpu_fused_compute  | nvidia_gpu | entries=13 | fp64_ops=64 | ptx=1959 LOC
-[PASS] xc_libxc_kernels       | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1085 LOC | target_SIMD_insns=352
-[PASS] xc_libxc_kernels       | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1296 LOC | target_SIMD_insns=352
-[PASS] xc_libxc_kernels       | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=1735 LOC | target_SIMD_insns=324
-[PASS] xc_libxc_kernels       | gpu_fused_compute  | nvidia_gpu | entries=2 | fp64_ops=223 | ptx=3827 LOC
-[PASS] xc_pbe_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=2393 LOC | target_SIMD_insns=841
-[PASS] xc_pbe_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=2811 LOC | target_SIMD_insns=841
-[PASS] xc_pbe_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=4180 LOC | target_SIMD_insns=766
-[PASS] xc_pbe_kernels         | gpu_fused_compute  | nvidia_gpu | entries=4 | fp64_ops=502 | ptx=8672 LOC
+[PASS] xc_libxc_kernels       | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1063 LOC | target_SIMD_insns=350
+[PASS] xc_libxc_kernels       | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1254 LOC | target_SIMD_insns=350
+[PASS] xc_libxc_kernels       | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=1685 LOC | target_SIMD_insns=322
+[PASS] xc_libxc_kernels       | gpu_fused_compute  | nvidia_gpu | entries=2 | fp64_ops=208 | ptx=3892 LOC
+[PASS] xc_pbe_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=2447 LOC | target_SIMD_insns=904
+[PASS] xc_pbe_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=2899 LOC | target_SIMD_insns=904
+[PASS] xc_pbe_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=4343 LOC | target_SIMD_insns=822
+[PASS] xc_pbe_kernels         | gpu_fused_compute  | nvidia_gpu | entries=4 | fp64_ops=559 | ptx=8649 LOC
 [PASS] pw_kernels             | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1822 LOC | target_SIMD_insns=152
 [PASS] pw_kernels             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1054 LOC | target_SIMD_insns=124
 [PASS] pw_kernels             | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 812 LOC | target_SIMD_insns=139
@@ -47,10 +47,10 @@
 [PASS] ot_kernels             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 854 LOC | target_SIMD_insns=285
 [PASS] ot_kernels             | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 837 LOC | target_SIMD_insns=209
 [PASS] ot_kernels             | gpu_fused_compute  | nvidia_gpu | entries=8 | fp64_ops=177 | ptx=1577 LOC
-[PASS] core_kernels           | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 222 LOC | target_SIMD_insns=77
-[PASS] core_kernels           | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 491 LOC | target_SIMD_insns=150
-[PASS] core_kernels           | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 345 LOC | target_SIMD_insns=67
-[PASS] core_kernels           | gpu_fused_compute  | nvidia_gpu | entries=1 | fp64_ops=49 | ptx= 880 LOC
+[PASS] core_kernels           | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 223 LOC | target_SIMD_insns=78
+[PASS] core_kernels           | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 497 LOC | target_SIMD_insns=152
+[PASS] core_kernels           | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 350 LOC | target_SIMD_insns=69
+[PASS] core_kernels           | gpu_fused_compute  | nvidia_gpu | entries=1 | fp64_ops=51 | ptx= 865 LOC
 [PASS] grid_move_center       | cpu_masked_span    | x86_avx512 | allocs=0 | malloc=0 | asm=1152 LOC | target_SIMD_insns=366
 [PASS] grid_move_center       | cpu_masked_span    | x86_avx2   | allocs=0 | malloc=0 | asm=1324 LOC | target_SIMD_insns=366
 [PASS] grid_move_center       | cpu_masked_span    | arm_sve    | allocs=0 | malloc=0 | asm=1471 LOC | target_SIMD_insns=484
