@@ -425,6 +425,118 @@ inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
   }
 }
 
+/* Fused gidx-gather + scatter_c1d_to_rays: reads fine[gidx[g]-1] for each
+ * coarse mode g in [0, p.ngpts), preserving exact zeroing & Hermitian proj. */
+inline void scatter_c1d_gidx_to_rays(const PwPlan &p, const double *pw_c1d_fine,
+                                     const int32_t *gidx, double *dst) {
+  const int32_t nx = p.nx, ngpts = p.ngpts;
+  const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
+  if (nr <= 0)
+    return;
+  const int64_t n_pts = static_cast<int64_t>(nx) * nr;
+
+  if (p.is_half) {
+    if (p.grid_span == kPwGridHalfspace) {
+      std::memset(dst, 0, static_cast<size_t>(n_pts) * 2 * sizeof(double));
+      for (size_t k = 0; k < p.hs_scat_pos_gpt.size(); ++k) {
+        const int32_t g = p.hs_scat_pos_gpt[k], d = p.hs_scat_pos_dst[k];
+        const int64_t fg = static_cast<int64_t>(gidx[g]) - 1;
+        dst[2LL * d + 0] = pw_c1d_fine[2LL * fg + 0];
+        dst[2LL * d + 1] = pw_c1d_fine[2LL * fg + 1];
+      }
+      const int32_t *sneg = p.hs_scat_neg.data();
+      parallel_range(ngpts, 4096, p.nthreads, [&](int, int64_t g0, int64_t g1) {
+        for (int64_t g = g0; g < g1; ++g) {
+          if (g + 24 < g1) {
+            __builtin_prefetch(dst + 2LL * sneg[g + 24], 1, 3);
+            __builtin_prefetch(
+                pw_c1d_fine + 2LL * (static_cast<int64_t>(gidx[g + 24]) - 1), 0,
+                3);
+          }
+          const int32_t d = sneg[g];
+          const int64_t fg = static_cast<int64_t>(gidx[g]) - 1;
+          dst[2LL * d + 0] = pw_c1d_fine[2LL * fg + 0];
+          dst[2LL * d + 1] = -pw_c1d_fine[2LL * fg + 1];
+        }
+      });
+      for (size_t k = 0; k < p.hs_nyq_pair_a.size(); ++k) {
+        const int32_t a = p.hs_nyq_pair_a[k], b = p.hs_nyq_pair_b[k];
+        const double sr = 0.5 * (dst[2LL * a] + dst[2LL * b]);
+        const double si = 0.5 * (dst[2LL * a + 1] - dst[2LL * b + 1]);
+        dst[2LL * a] = sr;
+        dst[2LL * a + 1] = si;
+        dst[2LL * b] = sr;
+        dst[2LL * b + 1] = -si;
+      }
+      for (int32_t k = 0; k < p.hs_n_self_conj; ++k)
+        dst[2LL * p.hs_self_conj_dst[k] + 1] = 0.0;
+    } else {
+      const int32_t *spos = p.fs_sym_pos.data();
+      const int32_t *sneg = p.fs_sym_neg.data();
+      if (p.fs_sym_all_present) {
+        parallel_range(
+            n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
+              for (int64_t k = k0; k < k1; ++k) {
+                if (k + 16 < k1) {
+                  __builtin_prefetch(
+                      pw_c1d_fine +
+                          2LL * (static_cast<int64_t>(gidx[spos[k + 16]]) - 1),
+                      0, 3);
+                  __builtin_prefetch(
+                      pw_c1d_fine +
+                          2LL * (static_cast<int64_t>(gidx[sneg[k + 16]]) - 1),
+                      0, 3);
+                }
+                const int64_t fp = static_cast<int64_t>(gidx[spos[k]]) - 1;
+                const int64_t fn = static_cast<int64_t>(gidx[sneg[k]]) - 1;
+                dst[2LL * k + 0] =
+                    0.5 * (pw_c1d_fine[2LL * fp + 0] + pw_c1d_fine[2LL * fn + 0]);
+                dst[2LL * k + 1] =
+                    0.5 * (pw_c1d_fine[2LL * fp + 1] - pw_c1d_fine[2LL * fn + 1]);
+              }
+            });
+      } else {
+        parallel_range(
+            n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
+              for (int64_t k = k0; k < k1; ++k) {
+                const int32_t gp = spos[k], gn = sneg[k];
+                const int64_t fp =
+                    (gp >= 0) ? (static_cast<int64_t>(gidx[gp]) - 1) : -1;
+                const int64_t fn =
+                    (gn >= 0) ? (static_cast<int64_t>(gidx[gn]) - 1) : -1;
+                const double pr_v =
+                    (fp >= 0) ? pw_c1d_fine[2LL * fp + 0] : 0.0;
+                const double pi_v =
+                    (fp >= 0) ? pw_c1d_fine[2LL * fp + 1] : 0.0;
+                const double nr_v =
+                    (fn >= 0) ? pw_c1d_fine[2LL * fn + 0] : 0.0;
+                const double ni_v =
+                    (fn >= 0) ? pw_c1d_fine[2LL * fn + 1] : 0.0;
+                dst[2LL * k + 0] = 0.5 * (pr_v + nr_v);
+                dst[2LL * k + 1] = 0.5 * (pi_v - ni_v);
+              }
+            });
+      }
+    }
+  } else {
+    if (p.grid_span != kPwGridFullspace || p.spherical ||
+        static_cast<int64_t>(ngpts) != n_pts)
+      std::memset(dst, 0, static_cast<size_t>(n_pts) * 2 * sizeof(double));
+    for (int64_t g = 0; g < static_cast<int64_t>(p.gmap_full_pos.size()); ++g) {
+      const int32_t d = p.gmap_full_pos[g];
+      const int64_t fg = static_cast<int64_t>(gidx[g]) - 1;
+      dst[2LL * d + 0] = pw_c1d_fine[2LL * fg + 0];
+      dst[2LL * d + 1] = pw_c1d_fine[2LL * fg + 1];
+    }
+    for (int64_t g = 0; g < static_cast<int64_t>(p.gmap_full_neg.size()); ++g) {
+      const int32_t d = p.gmap_full_neg[g];
+      const int64_t fg = static_cast<int64_t>(gidx[g]) - 1;
+      dst[2LL * d + 0] = pw_c1d_fine[2LL * fg + 0];
+      dst[2LL * d + 1] = -pw_c1d_fine[2LL * fg + 1];
+    }
+  }
+}
+
 inline void exec_x_bw_r3d(PwPlan &p, fftw_complex *src_rays) {
   const int32_t nx = p.nx;
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
@@ -633,6 +745,97 @@ void r3d_yz_bw_unpack(PwPlan &p, double *r3d) {
   run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
     simd::scatter_r3d_strip(r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
                             r3d);
+  });
+}
+
+void r3d_x_fw_gather_gidx_add(PwPlan &p, double scale, const int32_t *gidx,
+                              double *pw_c1d_fine) {
+  const int32_t nx = p.nx, ngpts = p.ngpts;
+  const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
+  const int32_t pr =
+      p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
+  const bool use_chunk = p.is_half ? (p.use_chunk_x_half || !p.p_x_str_fw_half)
+                                   : (p.use_chunk_x_full || !p.p_x_str_fw_full);
+  if (nr > 0) {
+    if (use_chunk) {
+      run_x_fw_chunked(
+          p, nr, pr, p.sb_buf.data(),
+          [&](int64_t r0, fftw_complex *xa, fftw_complex *) {
+            fftw_execute_dft(p.p_x_fw_b8.get(), xa,
+                             p.gin_half.data() + r0 * nx);
+          },
+          [&](int64_t r0, fftw_complex *xa, fftw_complex *) {
+            fftw_execute_dft(p.p_x_fw_b1.get(), xa,
+                             p.gin_half.data() + r0 * nx);
+          });
+    } else {
+      fftw_execute_dft(
+          (p.is_half ? p.p_x_str_fw_half : p.p_x_str_fw_full).get(),
+          p.sb_buf.data(), p.gin_half.data());
+    }
+  }
+  if (ngpts <= 0)
+    return;
+  const double *src = p.gin_half.as_double();
+  if (p.is_half) {
+    if (p.gmap_half_gather.empty())
+      return;
+    const int32_t *gmap = p.gmap_half_gather.data();
+    parallel_range(ngpts, 4096, p.nthreads, [&](int, int64_t g0, int64_t g1) {
+      for (int64_t g = g0; g < g1; ++g) {
+        if (g + 16 < g1) {
+          const int32_t pm = gmap[g + 16];
+          __builtin_prefetch(src + 2LL * (pm >= 0 ? pm : ~pm), 0, 3);
+          __builtin_prefetch(
+              pw_c1d_fine + 2LL * (static_cast<int64_t>(gidx[g + 16]) - 1), 1,
+              3);
+        }
+        const int32_t m = gmap[g];
+        const int64_t fg = static_cast<int64_t>(gidx[g]) - 1;
+        if (m >= 0) {
+          pw_c1d_fine[2LL * fg + 0] += scale * src[2LL * m + 0];
+          pw_c1d_fine[2LL * fg + 1] += scale * src[2LL * m + 1];
+        } else {
+          const int32_t mc = ~m;
+          pw_c1d_fine[2LL * fg + 0] += scale * src[2LL * mc + 0];
+          pw_c1d_fine[2LL * fg + 1] -= scale * src[2LL * mc + 1];
+        }
+      }
+    });
+  } else {
+    if (p.gmap_full_pos.empty())
+      return;
+    const int32_t *gmap = p.gmap_full_pos.data();
+    parallel_range(ngpts, 4096, p.nthreads, [&](int, int64_t g0, int64_t g1) {
+      for (int64_t g = g0; g < g1; ++g) {
+        if (g + 16 < g1) {
+          __builtin_prefetch(src + 2LL * gmap[g + 16], 0, 3);
+          __builtin_prefetch(
+              pw_c1d_fine + 2LL * (static_cast<int64_t>(gidx[g + 16]) - 1), 1,
+              3);
+        }
+        const int32_t idx = gmap[g];
+        const int64_t fg = static_cast<int64_t>(gidx[g]) - 1;
+        pw_c1d_fine[2LL * fg + 0] += scale * src[2LL * idx + 0];
+        pw_c1d_fine[2LL * fg + 1] += scale * src[2LL * idx + 1];
+      }
+    });
+  }
+}
+
+void r3d_scatter_gidx_x_bw(PwPlan &p, const double *pw_c1d_fine,
+                           const int32_t *gidx) {
+  const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
+  if (nr <= 0)
+    return;
+  scatter_c1d_gidx_to_rays(p, pw_c1d_fine, gidx, p.gin_half.as_double());
+  exec_x_bw_r3d(p, p.gin_half.data());
+}
+
+void r3d_yz_bw_unpack_scale(PwPlan &p, double scale, double *r3d) {
+  run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
+    simd::scatter_r3d_strip_scale(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
+                                  p.ny_pad_r, scale, r3d);
   });
 }
 

@@ -17,6 +17,7 @@ cp2k::hpc::CachedEnvFlag g_pw_enabled("CP2K_MLIR_PW", 1);
 cp2k::hpc::CachedEnvFlag g_pw_half_enabled("CP2K_MLIR_PW_HALF", 1);
 cp2k::hpc::CachedEnvFlag g_pw_ray_xc_enabled("CP2K_MLIR_PW_RAY_XC", 1);
 cp2k::hpc::CachedEnvFlag g_pw_rspw_enabled("CP2K_MLIR_PW_RSPW", 1);
+cp2k::hpc::CachedEnvFlag g_pw_rs_fuse_enabled("CP2K_MLIR_RS_FUSE", 1);
 } // namespace
 
 extern "C" {
@@ -39,6 +40,10 @@ int32_t cp2k_mlir_pw_ray_xc_is_enabled(void) {
 
 int32_t cp2k_mlir_pw_rspw_is_enabled(void) {
   return g_pw_rspw_enabled.get() ? 1 : 0;
+}
+
+int32_t cp2k_mlir_pw_rs_fuse_is_enabled(void) {
+  return (cp2k_mlir_pw_is_enabled() && g_pw_rs_fuse_enabled.get()) ? 1 : 0;
 }
 
 #if defined(__FFTW3)
@@ -97,6 +102,27 @@ void cp2k_mlir_pw_r3d_scatter_x_bw(int32_t handle, const double *pw_c1d) {
 void cp2k_mlir_pw_r3d_yz_bw_unpack(int32_t handle, double *r3d) {
   cp2k::pw::r3d_yz_bw_unpack(cp2k::pw::PwPlanRegistry::instance().get(handle),
                              r3d);
+}
+
+void cp2k_mlir_pw_r3d_x_fw_gather_gidx_add(int32_t handle, double scale,
+                                           const int32_t *gidx,
+                                           double *pw_c1d_fine) {
+  cp2k::pw::r3d_x_fw_gather_gidx_add(
+      cp2k::pw::PwPlanRegistry::instance().get(handle), scale, gidx,
+      pw_c1d_fine);
+}
+
+void cp2k_mlir_pw_r3d_scatter_gidx_x_bw(int32_t handle,
+                                        const double *pw_c1d_fine,
+                                        const int32_t *gidx) {
+  cp2k::pw::r3d_scatter_gidx_x_bw(
+      cp2k::pw::PwPlanRegistry::instance().get(handle), pw_c1d_fine, gidx);
+}
+
+void cp2k_mlir_pw_r3d_yz_bw_unpack_scale(int32_t handle, double scale,
+                                         double *r3d) {
+  cp2k::pw::r3d_yz_bw_unpack_scale(
+      cp2k::pw::PwPlanRegistry::instance().get(handle), scale, r3d);
 }
 
 void cp2k_mlir_pw_c3d_yz_fw_pack(int32_t handle, const double *c3d) {
@@ -266,6 +292,11 @@ void cp2k_mlir_pw_r3d_yz_fw_pack(int32_t, const double *) {}
 void cp2k_mlir_pw_r3d_x_fw_gather(int32_t, double, double *) {}
 void cp2k_mlir_pw_r3d_scatter_x_bw(int32_t, const double *) {}
 void cp2k_mlir_pw_r3d_yz_bw_unpack(int32_t, double *) {}
+void cp2k_mlir_pw_r3d_x_fw_gather_gidx_add(int32_t, double, const int32_t *,
+                                           double *) {}
+void cp2k_mlir_pw_r3d_scatter_gidx_x_bw(int32_t, const double *,
+                                        const int32_t *) {}
+void cp2k_mlir_pw_r3d_yz_bw_unpack_scale(int32_t, double, double *) {}
 void cp2k_mlir_pw_c3d_yz_fw_pack(int32_t, const double *) {}
 void cp2k_mlir_pw_c3d_x_fw(int32_t, double *) {}
 void cp2k_mlir_pw_c3d_x_bw(int32_t, const double *) {}

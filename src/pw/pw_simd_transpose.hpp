@@ -113,6 +113,29 @@ inline void transpose_8x8_scatter_pd(double *const src[8], int64_t off,
   _mm512_storeu_pd(dst + 7 * row_stride, r7);
 }
 
+inline void transpose_8x8_scatter_scale_pd(double *const src[8], int64_t off,
+                                           double scale, double *dst,
+                                           int64_t row_stride) noexcept {
+  const __m512d vs = _mm512_set1_pd(scale);
+  __m512d r0 = _mm512_loadu_pd(src[0] + off);
+  __m512d r1 = _mm512_loadu_pd(src[1] + off);
+  __m512d r2 = _mm512_loadu_pd(src[2] + off);
+  __m512d r3 = _mm512_loadu_pd(src[3] + off);
+  __m512d r4 = _mm512_loadu_pd(src[4] + off);
+  __m512d r5 = _mm512_loadu_pd(src[5] + off);
+  __m512d r6 = _mm512_loadu_pd(src[6] + off);
+  __m512d r7 = _mm512_loadu_pd(src[7] + off);
+  transpose_8x8_zmm(r0, r1, r2, r3, r4, r5, r6, r7);
+  _mm512_storeu_pd(dst + 0 * row_stride, _mm512_mul_pd(r0, vs));
+  _mm512_storeu_pd(dst + 1 * row_stride, _mm512_mul_pd(r1, vs));
+  _mm512_storeu_pd(dst + 2 * row_stride, _mm512_mul_pd(r2, vs));
+  _mm512_storeu_pd(dst + 3 * row_stride, _mm512_mul_pd(r3, vs));
+  _mm512_storeu_pd(dst + 4 * row_stride, _mm512_mul_pd(r4, vs));
+  _mm512_storeu_pd(dst + 5 * row_stride, _mm512_mul_pd(r5, vs));
+  _mm512_storeu_pd(dst + 6 * row_stride, _mm512_mul_pd(r6, vs));
+  _mm512_storeu_pd(dst + 7 * row_stride, _mm512_mul_pd(r7, vs));
+}
+
 inline void transpose_4x4_store_cd(__m512d r0, __m512d r1, __m512d r2,
                                    __m512d r3, double *const dst[4],
                                    int64_t off_d) noexcept {
@@ -313,6 +336,44 @@ inline void scatter_r3d_strip(double *r_pl_buf, int32_t nx_loc, int32_t ny,
       for (int32_t b = 0; b < bx; ++b)
         row[b] = r_pl_buf[static_cast<int64_t>(b) * plane_sz +
                           static_cast<int64_t>(iz) * ny_pad + iy];
+    }
+  }
+}
+
+inline void scatter_r3d_strip_scale(double *r_pl_buf, int32_t nx_loc,
+                                    int32_t ny, int32_t nz, int32_t x0,
+                                    int32_t bx, int32_t ny_pad, double scale,
+                                    double *r3d) noexcept {
+  const int64_t plane_sz = static_cast<int64_t>(nz) * ny_pad;
+#if defined(__AVX512F__)
+  if (bx == 8) {
+    double *srcs[8];
+    for (int b = 0; b < 8; ++b)
+      srcs[b] = r_pl_buf + static_cast<int64_t>(b) * plane_sz;
+    for (int32_t iz = 0; iz < nz; ++iz) {
+      double *zb = r3d + static_cast<int64_t>(iz) * ny * nx_loc + x0;
+      int32_t iy = 0;
+      for (; iy + 8 <= ny; iy += 8) {
+        transpose_8x8_scatter_scale_pd(
+            srcs, static_cast<int64_t>(iz) * ny_pad + iy, scale,
+            zb + static_cast<int64_t>(iy) * nx_loc, nx_loc);
+      }
+      for (; iy < ny; ++iy) {
+        double *row = zb + static_cast<int64_t>(iy) * nx_loc;
+        for (int b = 0; b < 8; ++b)
+          row[b] = scale * srcs[b][static_cast<int64_t>(iz) * ny_pad + iy];
+      }
+    }
+    return;
+  }
+#endif
+  for (int32_t iz = 0; iz < nz; ++iz) {
+    double *zb = r3d + static_cast<int64_t>(iz) * ny * nx_loc + x0;
+    for (int32_t iy = 0; iy < ny; ++iy) {
+      double *row = zb + static_cast<int64_t>(iy) * nx_loc;
+      for (int32_t b = 0; b < bx; ++b)
+        row[b] = scale * r_pl_buf[static_cast<int64_t>(b) * plane_sz +
+                                  static_cast<int64_t>(iz) * ny_pad + iy];
     }
   }
 }

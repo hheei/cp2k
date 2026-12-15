@@ -88,7 +88,8 @@ MODULE pw_methods
    PUBLIC :: pw_copy_to_array, pw_copy_from_array
 #if defined(__MLIR)
    PUBLIC :: pw_mlir_xc_grad_spin_paired, pw_mlir_xc_div_spin_paired, &
-             pw_mlir_xc_grad_rks, pw_mlir_xc_div_rks
+             pw_mlir_xc_grad_rks, pw_mlir_xc_div_rks, &
+             pw_mlir_fft_r3d_to_c1d_gidx_add, pw_mlir_fft_c1d_gidx_to_r3d_scale
 #endif
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'pw_methods'
@@ -142,6 +143,10 @@ MODULE pw_methods
          IMPORT :: C_INT
          INTEGER(KIND=C_INT)                                :: res
       END FUNCTION cp2k_mlir_pw_ray_xc_is_enabled
+      FUNCTION cp2k_mlir_pw_rs_fuse_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_rs_fuse_is_enabled")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_mlir_pw_rs_fuse_is_enabled
       FUNCTION cp2k_mlir_pw_plan_ensure(grid_id, nx, ny, nz, nx_loc, np, my_pos, max_nray, &
                                         yzp, nyzray, x_start, x_cnt, grid_span, spherical, &
                                         ngpts, g_hat, plan_style, want_half, out_is_half) &
@@ -186,6 +191,30 @@ MODULE pw_methods
          INTEGER(KIND=C_INT), VALUE                         :: handle
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: r3d
       END SUBROUTINE cp2k_mlir_pw_r3d_yz_bw_unpack
+      SUBROUTINE cp2k_mlir_pw_r3d_x_fw_gather_gidx_add(handle, scale, gidx, pw_c1d_fine) &
+         BIND(C, name="cp2k_mlir_pw_r3d_x_fw_gather_gidx_add")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         REAL(KIND=C_DOUBLE), VALUE                         :: scale
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: gidx
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(INOUT)                                   :: pw_c1d_fine
+      END SUBROUTINE cp2k_mlir_pw_r3d_x_fw_gather_gidx_add
+      SUBROUTINE cp2k_mlir_pw_r3d_scatter_gidx_x_bw(handle, pw_c1d_fine, gidx) &
+         BIND(C, name="cp2k_mlir_pw_r3d_scatter_gidx_x_bw")
+         IMPORT :: C_DOUBLE_COMPLEX, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: pw_c1d_fine
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: gidx
+      END SUBROUTINE cp2k_mlir_pw_r3d_scatter_gidx_x_bw
+      SUBROUTINE cp2k_mlir_pw_r3d_yz_bw_unpack_scale(handle, scale, r3d) &
+         BIND(C, name="cp2k_mlir_pw_r3d_yz_bw_unpack_scale")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         REAL(KIND=C_DOUBLE), VALUE                         :: scale
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: r3d
+      END SUBROUTINE cp2k_mlir_pw_r3d_yz_bw_unpack_scale
       SUBROUTINE cp2k_mlir_pw_c3d_yz_fw_pack(handle, c3d) BIND(C, name="cp2k_mlir_pw_c3d_yz_fw_pack")
          IMPORT :: C_DOUBLE_COMPLEX, C_INT
          INTEGER(KIND=C_INT), VALUE                         :: handle
@@ -3236,6 +3265,154 @@ CONTAINS
                      done = .TRUE.
                      CALL timestop(handle)
                   END FUNCTION pw_mlir_fft_r3d_c1d
+
+! **************************************************************************************************
+!> \brief Fused coarse r3d FWFFT + gidx scatter-add into fine c1d_fine (skips coarse c1d buffer).
+!> \param r3d_coarse real-space input on coarse multigrid
+!> \param c1d_fine G-space accumulator on fine multigrid
+!> \return .TRUE. if fused path executed, .FALSE. if caller must fall back
+! **************************************************************************************************
+                  FUNCTION pw_mlir_fft_r3d_to_c1d_gidx_add(r3d_coarse, c1d_fine) RESULT(done)
+                     TYPE(pw_r3d_rs_type), INTENT(IN)                   :: r3d_coarse
+                     TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: c1d_fine
+                     LOGICAL                                            :: done
+
+                     CHARACTER(len=*), PARAMETER :: routineN = 'fft3d_ps_mlir_r2c_gidx_add'
+
+                     COMPLEX(KIND=dp), DIMENSION(1)                     :: dummy_c
+                     INTEGER                                            :: handle, ng_coarse, ng_fine
+                     INTEGER(KIND=C_INT)                                :: dummy_i(1), is_half, plan_h
+                     INTEGER, DIMENSION(:), POINTER                     :: gidx
+                     REAL(KIND=dp)                                      :: norm
+                     REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
+                     TYPE(pw_grid_type), POINTER                        :: pg_c, pg_f
+                     TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
+
+                     done = .FALSE.
+                     IF (cp2k_mlir_pw_rs_fuse_is_enabled() == 0_C_INT) RETURN
+                     pg_c => r3d_coarse%pw_grid
+                     pg_f => c1d_fine%pw_grid
+                     IF (pg_c%spherical .OR. pg_f%spherical) RETURN
+                     IF (pg_c%ngpts_cut > pg_f%ngpts_cut) RETURN
+                     ng_coarse = pg_c%ngpts_cut_local
+                     ng_fine = SIZE(c1d_fine%array)
+                     IF (ng_coarse > ng_fine) RETURN
+                     IF (SIZE(r3d_coarse%array, 2) /= pg_c%npts(2) .OR. &
+                         SIZE(r3d_coarse%array, 3) /= pg_c%npts(3)) RETURN
+
+                     NULLIFY (gidx)
+                     IF (pg_f%id_nr == pg_c%reference) THEN
+                        IF (ASSOCIATED(pg_c%gidx)) THEN
+                           IF (SIZE(pg_c%gidx) >= ng_coarse) gidx => pg_c%gidx
+                        END IF
+                     ELSE IF (pg_c%id_nr == pg_f%reference) THEN
+                        IF (ASSOCIATED(pg_f%gidx)) THEN
+                           IF (SIZE(pg_f%gidx) >= ng_coarse) gidx => pg_f%gidx
+                        END IF
+                     END IF
+                     IF (.NOT. ASSOCIATED(gidx)) RETURN
+
+                     plan_h = pw_mlir_plan_get(pg_c, .TRUE., is_half)
+                     IF (plan_h < 0_C_INT) RETURN
+
+                     CALL timeset(routineN, handle)
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, pg_c%para%group%num_pe, mpi)
+
+                     dummy_r = 0.0_dp
+                     dummy_c = z_zero
+                     dummy_i = 1_C_INT
+                     norm = 1.0_dp/REAL(PRODUCT(INT(pg_c%npts, KIND=int_8)), KIND=dp)
+                     IF (SIZE(r3d_coarse%array) > 0) THEN
+                        CALL cp2k_mlir_pw_r3d_yz_fw_pack(plan_h, r3d_coarse%array)
+                     ELSE
+                        CALL cp2k_mlir_pw_r3d_yz_fw_pack(plan_h, dummy_r)
+                     END IF
+                     CALL pg_c%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
+                                                   mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                     IF (ng_coarse > 0 .AND. ng_fine > 0) THEN
+                        CALL cp2k_mlir_pw_r3d_x_fw_gather_gidx_add(plan_h, norm, gidx, c1d_fine%array)
+                     ELSE
+                        CALL cp2k_mlir_pw_r3d_x_fw_gather_gidx_add(plan_h, norm, dummy_i, dummy_c)
+                     END IF
+
+                     CALL pw_mlir_mpi_release(mpi)
+                     done = .TRUE.
+                     CALL timestop(handle)
+                  END FUNCTION pw_mlir_fft_r3d_to_c1d_gidx_add
+
+! **************************************************************************************************
+!> \brief Fused fine c1d gidx-gather + coarse BWFFT + real-space scale unpack into r3d_coarse.
+!> \param c1d_fine G-space input on fine multigrid
+!> \param scale volume-ratio multiplier applied at final real-space unpack
+!> \param r3d_coarse real-space output on coarse multigrid
+!> \return .TRUE. if fused path executed, .FALSE. if caller must fall back
+! **************************************************************************************************
+                  FUNCTION pw_mlir_fft_c1d_gidx_to_r3d_scale(c1d_fine, scale, r3d_coarse) RESULT(done)
+                     TYPE(pw_c1d_gs_type), INTENT(IN)                   :: c1d_fine
+                     REAL(KIND=dp), INTENT(IN)                          :: scale
+                     TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: r3d_coarse
+                     LOGICAL                                            :: done
+
+                     CHARACTER(len=*), PARAMETER :: routineN = 'fft3d_ps_mlir_c2r_gidx_scale'
+
+                     COMPLEX(KIND=dp), DIMENSION(1)                     :: dummy_c
+                     INTEGER                                            :: handle, ng_coarse, ng_fine
+                     INTEGER(KIND=C_INT)                                :: dummy_i(1), is_half, plan_h
+                     INTEGER, DIMENSION(:), POINTER                     :: gidx
+                     REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
+                     TYPE(pw_grid_type), POINTER                        :: pg_c, pg_f
+                     TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
+
+                     done = .FALSE.
+                     IF (cp2k_mlir_pw_rs_fuse_is_enabled() == 0_C_INT) RETURN
+                     pg_c => r3d_coarse%pw_grid
+                     pg_f => c1d_fine%pw_grid
+                     IF (pg_c%spherical .OR. pg_f%spherical) RETURN
+                     IF (pg_c%ngpts_cut > pg_f%ngpts_cut) RETURN
+                     ng_coarse = pg_c%ngpts_cut_local
+                     ng_fine = SIZE(c1d_fine%array)
+                     IF (ng_coarse > ng_fine) RETURN
+                     IF (SIZE(r3d_coarse%array, 2) /= pg_c%npts(2) .OR. &
+                         SIZE(r3d_coarse%array, 3) /= pg_c%npts(3)) RETURN
+
+                     NULLIFY (gidx)
+                     IF (pg_f%id_nr == pg_c%reference) THEN
+                        IF (ASSOCIATED(pg_c%gidx)) THEN
+                           IF (SIZE(pg_c%gidx) >= ng_coarse) gidx => pg_c%gidx
+                        END IF
+                     ELSE IF (pg_c%id_nr == pg_f%reference) THEN
+                        IF (ASSOCIATED(pg_f%gidx)) THEN
+                           IF (SIZE(pg_f%gidx) >= ng_coarse) gidx => pg_f%gidx
+                        END IF
+                     END IF
+                     IF (.NOT. ASSOCIATED(gidx)) RETURN
+
+                     plan_h = pw_mlir_plan_get(pg_c, .TRUE., is_half)
+                     IF (plan_h < 0_C_INT) RETURN
+
+                     CALL timeset(routineN, handle)
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, pg_c%para%group%num_pe, mpi)
+
+                     dummy_r = 0.0_dp
+                     dummy_c = z_zero
+                     dummy_i = 1_C_INT
+                     IF (ng_coarse > 0 .AND. ng_fine > 0) THEN
+                        CALL cp2k_mlir_pw_r3d_scatter_gidx_x_bw(plan_h, c1d_fine%array, gidx)
+                     ELSE
+                        CALL cp2k_mlir_pw_r3d_scatter_gidx_x_bw(plan_h, dummy_c, dummy_i)
+                     END IF
+                     CALL pg_c%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
+                                                   mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
+                     IF (SIZE(r3d_coarse%array) > 0) THEN
+                        CALL cp2k_mlir_pw_r3d_yz_bw_unpack_scale(plan_h, scale, r3d_coarse%array)
+                     ELSE
+                        CALL cp2k_mlir_pw_r3d_yz_bw_unpack_scale(plan_h, scale, dummy_r)
+                     END IF
+
+                     CALL pw_mlir_mpi_release(mpi)
+                     done = .TRUE.
+                     CALL timestop(handle)
+                  END FUNCTION pw_mlir_fft_c1d_gidx_to_r3d_scale
 
 ! **************************************************************************************************
 !> \brief Distributed complex 3D FFT (cache-local 2x1D C2C + adaptive X-FFT).

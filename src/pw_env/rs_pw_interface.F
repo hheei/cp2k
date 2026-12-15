@@ -24,6 +24,10 @@ MODULE rs_pw_interface
                                               pw_env_type
    USE pw_methods,                      ONLY: pw_axpy,&
                                               pw_copy,&
+#if defined(__MLIR)
+                                              pw_mlir_fft_c1d_gidx_to_r3d_scale,&
+                                              pw_mlir_fft_r3d_to_c1d_gidx_add,&
+#endif
                                               pw_transfer,&
                                               pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_p_type,&
@@ -73,6 +77,9 @@ CONTAINS
 
       INTEGER                                            :: handle, igrid_level, interp_kind
       LOGICAL                                            :: direct_l1
+#if defined(__MLIR)
+      LOGICAL                                            :: fused_ok
+#endif
       TYPE(gridlevel_info_type), POINTER                 :: gridlevel_info
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: mgrid_gspace
       TYPE(pw_pool_p_type), DIMENSION(:), POINTER        :: pw_pools
@@ -94,9 +101,11 @@ CONTAINS
                   ASSOCIATED(rho_gspace%pw_grid, pw_pools(1)%pool%pw_grid)
       IF (direct_l1) THEN
          ALLOCATE (mgrid_gspace(gridlevel_info%ngrid_levels))
+#if !defined(__MLIR)
          DO igrid_level = 2, gridlevel_info%ngrid_levels
             CALL pw_pools(igrid_level)%pool%create_pw(mgrid_gspace(igrid_level))
          END DO
+#endif
       ELSE
          CALL pw_pools_create_pws(pw_pools, mgrid_gspace)
       END IF
@@ -119,9 +128,20 @@ CONTAINS
             IF (direct_l1) THEN
                CALL pw_transfer(mgrid_rspace(1), rho_gspace)
                DO igrid_level = 2, gridlevel_info%ngrid_levels
+#if defined(__MLIR)
+                  fused_ok = pw_mlir_fft_r3d_to_c1d_gidx_add(mgrid_rspace(igrid_level), rho_gspace)
+                  IF (.NOT. fused_ok) THEN
+                     CALL pw_pools(igrid_level)%pool%create_pw(mgrid_gspace(igrid_level))
+                     CALL pw_transfer(mgrid_rspace(igrid_level), &
+                                      mgrid_gspace(igrid_level))
+                     CALL pw_axpy(mgrid_gspace(igrid_level), rho_gspace)
+                     CALL pw_pools(igrid_level)%pool%give_back_pw(mgrid_gspace(igrid_level))
+                  END IF
+#else
                   CALL pw_transfer(mgrid_rspace(igrid_level), &
                                    mgrid_gspace(igrid_level))
                   CALL pw_axpy(mgrid_gspace(igrid_level), rho_gspace)
+#endif
                END DO
             ELSE
                CALL pw_zero(rho_gspace)
@@ -149,9 +169,11 @@ CONTAINS
 
       ! *** give back the pw multi-grids
       IF (direct_l1) THEN
+#if !defined(__MLIR)
          DO igrid_level = 2, gridlevel_info%ngrid_levels
             CALL pw_pools(igrid_level)%pool%give_back_pw(mgrid_gspace(igrid_level))
          END DO
+#endif
          DEALLOCATE (mgrid_gspace)
       ELSE
          CALL pw_pools_give_back_pws(pw_pools, mgrid_gspace)
@@ -186,6 +208,9 @@ CONTAINS
       INTEGER                                            :: auxbas_grid, handle, igrid_level, &
                                                             interp_kind
       LOGICAL                                            :: v_direct
+#if defined(__MLIR)
+      LOGICAL                                            :: fused_ok
+#endif
       REAL(KIND=dp)                                      :: scale
       TYPE(gridlevel_info_type), POINTER                 :: gridlevel_info
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: mgrid_gspace
@@ -206,6 +231,38 @@ CONTAINS
       CALL section_vals_val_get(pw_env%interp_section, "KIND", i_val=interp_kind)
       SELECT CASE (interp_kind)
       CASE (pw_interp)
+#if defined(__MLIR)
+         ALLOCATE (mgrid_gspace(gridlevel_info%ngrid_levels))
+         CALL pw_pools(auxbas_grid)%pool%create_pw(mgrid_gspace(auxbas_grid))
+         CALL pw_transfer(v_rspace, mgrid_gspace(auxbas_grid))
+         DO igrid_level = 1, gridlevel_info%ngrid_levels
+            IF (igrid_level /= auxbas_grid) THEN
+               scale = mgrid_rspace(igrid_level)%pw_grid%dvol/ &
+                       mgrid_rspace(auxbas_grid)%pw_grid%dvol
+               fused_ok = pw_mlir_fft_c1d_gidx_to_r3d_scale(mgrid_gspace(auxbas_grid), &
+                                                            scale, mgrid_rspace(igrid_level))
+               IF (.NOT. fused_ok) THEN
+                  CALL pw_pools(igrid_level)%pool%create_pw(mgrid_gspace(igrid_level))
+                  CALL pw_copy(mgrid_gspace(auxbas_grid), mgrid_gspace(igrid_level))
+                  CALL pw_transfer(mgrid_gspace(igrid_level), mgrid_rspace(igrid_level))
+                  CALL pw_pools(igrid_level)%pool%give_back_pw(mgrid_gspace(igrid_level))
+                  mgrid_rspace(igrid_level)%array = &
+                     scale*mgrid_rspace(igrid_level)%array
+               END IF
+            ELSE
+               IF (mgrid_gspace(auxbas_grid)%pw_grid%spherical) THEN
+                  CALL pw_transfer(mgrid_gspace(auxbas_grid), mgrid_rspace(auxbas_grid))
+               ELSE IF (ASSOCIATED(v_rspace%pw_grid, rs_v(auxbas_grid)%desc%pw)) THEN
+                  ! fft forward + backward should be identical: v_rspace goes to the rs grid as is
+                  v_direct = .TRUE.
+               ELSE ! fft forward + backward should be identical
+                  CALL pw_copy(v_rspace, mgrid_rspace(auxbas_grid))
+               END IF
+            END IF
+         END DO
+         CALL pw_pools(auxbas_grid)%pool%give_back_pw(mgrid_gspace(auxbas_grid))
+         DEALLOCATE (mgrid_gspace)
+#else
          CALL pw_pools_create_pws(pw_pools, mgrid_gspace)
          CALL pw_transfer(v_rspace, mgrid_gspace(auxbas_grid))
          DO igrid_level = 1, gridlevel_info%ngrid_levels
@@ -231,6 +288,7 @@ CONTAINS
             END IF
          END DO
          CALL pw_pools_give_back_pws(pw_pools, mgrid_gspace)
+#endif
       CASE (spline3_pbc_interp)
          CALL pw_copy(v_rspace, mgrid_rspace(1))
          DO igrid_level = 1, gridlevel_info%ngrid_levels - 1

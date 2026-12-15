@@ -1404,6 +1404,136 @@ static void test_pair_scatter_store_empty_ngpts(void) {
   free_sim_grid(&g);
 }
 
+static void test_rs_pw_gidx_fuse(const char *label, int grid_id, int nx, int ny,
+                                 int nz, int grid_span, int want_half) {
+  sim_grid_t g;
+  build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, 0, 1, want_half);
+  const int64_t ntot = (int64_t)nx * ny * nz;
+  const double norm = 1.0 / (double)ntot;
+  const double bw_scale = 8.0;
+
+  double *r_in[NP], *r_ref[NP], *r_got[NP];
+  double *c_coarse[NP], *c_fine_ref[NP], *c_fine_got[NP];
+  int32_t *gidx[NP];
+  int ng_fine[NP];
+
+  for (int ip = 0; ip < NP; ip++) {
+    int64_t nloc = (int64_t)g.x_cnt[ip] * ny * nz;
+    r_in[ip] = (double *)malloc((size_t)(nloc > 0 ? nloc : 1) * sizeof(double));
+    r_ref[ip] =
+        (double *)malloc((size_t)(nloc > 0 ? nloc : 1) * sizeof(double));
+    r_got[ip] =
+        (double *)malloc((size_t)(nloc > 0 ? nloc : 1) * sizeof(double));
+    for (int64_t i = 0; i < nloc; i++) {
+      r_in[ip][i] = sin(0.17 * (double)(i + 1) + 0.3 * ip) +
+                    0.4 * cos(0.23 * (double)i - 0.5 * ip);
+      r_ref[ip][i] = NAN;
+      r_got[ip][i] = NAN;
+    }
+    int ngc = g.ngpts[ip];
+    ng_fine[ip] = ngc * 2 + 7;
+    c_coarse[ip] =
+        (double *)calloc((size_t)(ngc > 0 ? 2 * ngc : 2), sizeof(double));
+    c_fine_ref[ip] =
+        (double *)malloc((size_t)(2 * ng_fine[ip]) * sizeof(double));
+    c_fine_got[ip] =
+        (double *)malloc((size_t)(2 * ng_fine[ip]) * sizeof(double));
+    gidx[ip] = (int32_t *)malloc((size_t)(ngc > 0 ? ngc : 1) * sizeof(int32_t));
+    for (int k = 0; k < 2 * ng_fine[ip]; k++) {
+      double v = 0.25 * sin(0.11 * (double)k + 0.7 * ip);
+      c_fine_ref[ip][k] = v;
+      c_fine_got[ip][k] = v;
+    }
+    /* Injective 1-based strided mapping into fine grid (leaves odd/tail slots
+     * untouched) */
+    for (int k = 0; k < ngc; k++) {
+      gidx[ip][k] = 2 * k + 4; /* 1-based in [4, 2*ngc + 2] <= ng_fine */
+    }
+  }
+
+  /* 1. FW: unfused vs fused gidx_add */
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_r3d_yz_fw_pack(g.handles[ip], r_in[ip]);
+  sim_alltoallv(&g, g.is_half[0], 0);
+  for (int ip = 0; ip < NP; ip++) {
+    cp2k_mlir_pw_r3d_x_fw_gather(g.handles[ip], norm, c_coarse[ip]);
+    for (int k = 0; k < g.ngpts[ip]; k++) {
+      int fg = gidx[ip][k] - 1;
+      c_fine_ref[ip][2 * fg + 0] += c_coarse[ip][2 * k + 0];
+      c_fine_ref[ip][2 * fg + 1] += c_coarse[ip][2 * k + 1];
+    }
+  }
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_r3d_yz_fw_pack(g.handles[ip], r_in[ip]);
+  sim_alltoallv(&g, g.is_half[0], 0);
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_r3d_x_fw_gather_gidx_add(g.handles[ip], norm, gidx[ip],
+                                          c_fine_got[ip]);
+
+  double fw_err = 0.0;
+  for (int ip = 0; ip < NP; ip++) {
+    for (int k = 0; k < 2 * ng_fine[ip]; k++) {
+      if (!isfinite(c_fine_got[ip][k]) || !isfinite(c_fine_ref[ip][k])) {
+        fprintf(stderr, "FAIL [%s] FW non-finite\n", label);
+        exit(1);
+      }
+      fw_err = fmax(fw_err, fabs(c_fine_got[ip][k] - c_fine_ref[ip][k]));
+    }
+  }
+
+  /* 2. BW: unfused gather + bw + scale vs fused scatter_gidx + unpack_scale */
+  for (int ip = 0; ip < NP; ip++) {
+    for (int k = 0; k < g.ngpts[ip]; k++) {
+      int fg = gidx[ip][k] - 1;
+      c_coarse[ip][2 * k + 0] = c_fine_ref[ip][2 * fg + 0];
+      c_coarse[ip][2 * k + 1] = c_fine_ref[ip][2 * fg + 1];
+    }
+    cp2k_mlir_pw_r3d_scatter_x_bw(g.handles[ip], c_coarse[ip]);
+  }
+  sim_alltoallv(&g, g.is_half[0], 1);
+  for (int ip = 0; ip < NP; ip++) {
+    cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], r_ref[ip]);
+    int64_t nloc = (int64_t)g.x_cnt[ip] * ny * nz;
+    for (int64_t i = 0; i < nloc; i++)
+      r_ref[ip][i] *= bw_scale;
+  }
+
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_r3d_scatter_gidx_x_bw(g.handles[ip], c_fine_ref[ip], gidx[ip]);
+  sim_alltoallv(&g, g.is_half[0], 1);
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_r3d_yz_bw_unpack_scale(g.handles[ip], bw_scale, r_got[ip]);
+
+  double bw_err = 0.0;
+  for (int ip = 0; ip < NP; ip++) {
+    int64_t nloc = (int64_t)g.x_cnt[ip] * ny * nz;
+    for (int64_t i = 0; i < nloc; i++) {
+      if (!isfinite(r_got[ip][i]) || !isfinite(r_ref[ip][i])) {
+        fprintf(stderr, "FAIL [%s] BW non-finite\n", label);
+        exit(1);
+      }
+      bw_err = fmax(bw_err, fabs(r_got[ip][i] - r_ref[ip][i]));
+    }
+  }
+
+  printf("[%-38s] fw_err=%.3e | bw_err=%.3e\n", label, fw_err, bw_err);
+  if (fw_err > 1e-14 || bw_err > 1e-14) {
+    fprintf(stderr, "FAIL [%s]: fw_err=%.3e bw_err=%.3e\n", label, fw_err,
+            bw_err);
+    exit(1);
+  }
+  for (int ip = 0; ip < NP; ip++) {
+    free(r_in[ip]);
+    free(r_ref[ip]);
+    free(r_got[ip]);
+    free(c_coarse[ip]);
+    free(c_fine_ref[ip]);
+    free(c_fine_got[ip]);
+    free(gidx[ip]);
+  }
+  free_sim_grid(&g);
+}
+
 int main(void) {
   test_real_case("HALFSPACE even 16x16x18 (sph=0)", 1, 16, 16, 18, PW_HALFSPACE,
                  0, 1, 1);
@@ -1450,6 +1580,14 @@ int main(void) {
   test_pair_scatter_store("PAIR_SCATTER unpaired fallback", 24, 16, 16, 18, 0,
                           0);
   test_pair_scatter_store_empty_ngpts();
+  test_rs_pw_gidx_fuse("RS_PW_FUSE HALFSPACE even 16x16x18", 25, 16, 16, 18,
+                       PW_HALFSPACE, 1);
+  test_rs_pw_gidx_fuse("RS_PW_FUSE FULLSPACE even 16x16x18", 26, 16, 16, 18,
+                       PW_FULLSPACE, 1);
+  test_rs_pw_gidx_fuse("RS_PW_FUSE FULLSPACE odd  15x17x19", 27, 15, 17, 19,
+                       PW_FULLSPACE, 1);
+  test_rs_pw_gidx_fuse("RS_PW_FUSE FULLSPACE full 16x16x18", 28, 16, 16, 18,
+                       PW_FULLSPACE, 0);
   test_derive_and_boxes();
   test_pw_copy_pack_kernels();
   test_pw_axpy_and_gidx();

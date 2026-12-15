@@ -30,6 +30,7 @@ int32_t cp2k_mlir_pw_is_enabled(void);
 int32_t cp2k_mlir_pw_half_is_enabled(void);
 int32_t cp2k_mlir_pw_ray_xc_is_enabled(void);
 int32_t cp2k_mlir_pw_rspw_is_enabled(void);
+int32_t cp2k_mlir_pw_rs_fuse_is_enabled(void);
 
 /* Release all cached FFTW plans, ray maps, and persistent workspaces. */
 void cp2k_mlir_pw_finalize(void);
@@ -60,6 +61,14 @@ void cp2k_mlir_pw_r3d_yz_fw_pack(int32_t handle, const double *r3d);
 void cp2k_mlir_pw_r3d_x_fw_gather(int32_t handle, double scale, double *pw_c1d);
 void cp2k_mlir_pw_r3d_scatter_x_bw(int32_t handle, const double *pw_c1d);
 void cp2k_mlir_pw_r3d_yz_bw_unpack(int32_t handle, double *r3d);
+void cp2k_mlir_pw_r3d_x_fw_gather_gidx_add(int32_t handle, double scale,
+                                           const int32_t *gidx,
+                                           double *pw_c1d_fine);
+void cp2k_mlir_pw_r3d_scatter_gidx_x_bw(int32_t handle,
+                                        const double *pw_c1d_fine,
+                                        const int32_t *gidx);
+void cp2k_mlir_pw_r3d_yz_bw_unpack_scale(int32_t handle, double scale,
+                                         double *r3d);
 
 /* ============================================================================
  * 4. Distributed Complex (c3d <-> c1d) 3D FFT Stages (Cache-Local 2x1D C2C)

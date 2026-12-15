@@ -22,6 +22,11 @@ void r3d_yz_fw_pack(PwPlan &p, const double *r3d);
 void r3d_x_fw_gather(PwPlan &p, double scale, double *pw_c1d);
 void r3d_scatter_x_bw(PwPlan &p, const double *pw_c1d);
 void r3d_yz_bw_unpack(PwPlan &p, double *r3d);
+void r3d_x_fw_gather_gidx_add(PwPlan &p, double scale, const int32_t *gidx,
+                              double *pw_c1d_fine);
+void r3d_scatter_gidx_x_bw(PwPlan &p, const double *pw_c1d_fine,
+                           const int32_t *gidx);
+void r3d_yz_bw_unpack_scale(PwPlan &p, double scale, double *r3d);
 
 /* Distributed Complex (c3d <-> c1d) 3D FFT stages */
 void c3d_yz_fw_pack(PwPlan &p, const double *c3d);
