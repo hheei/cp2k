@@ -11,12 +11,14 @@
 ! **************************************************************************************************
 MODULE qs_dispersion_types
 
-   USE ISO_C_BINDING,                   ONLY: C_NULL_PTR,&
+   USE ISO_C_BINDING,                   ONLY: C_DOUBLE_COMPLEX,&
+                                              C_NULL_PTR,&
                                               C_PTR
    USE eeq_input,                       ONLY: eeq_solver_type
    USE fft_lib,                         ONLY: fft_destroy_plan
    USE fft_plan,                        ONLY: fft_plan_type
-   USE fftw3_lib,                       ONLY: fftw3_destroy_raw_plan
+   USE fftw3_lib,                       ONLY: fftw3_destroy_raw_plan,&
+                                              fftw_dealloc
    USE input_section_types,             ONLY: section_vals_type
    USE kinds,                           ONLY: default_path_length,&
                                               default_string_length,&
@@ -46,12 +48,23 @@ MODULE qs_dispersion_types
       TYPE(mp_comm_type)                     :: group = mp_comm_type()
       INTEGER                                :: nx_loc = 0, x_off_loc = 0
       INTEGER                                :: nray_loc = 0, pitch_loc = 0, nray_alloc = 0
+      INTEGER                                :: nray_rem = 0
       INTEGER, DIMENSION(:), ALLOCATABLE     :: x_cnt, x_off
       INTEGER, DIMENSION(:), ALLOCATABLE     :: nray_h, ray_off, pitch_h
       INTEGER, DIMENSION(:), ALLOCATABLE     :: scount, sdispl, rcount, rdispl
       INTEGER                                :: send_total = 0, recv_total = 0
       TYPE(C_PTR)                            :: plan_r2c_2d = C_NULL_PTR
       TYPE(C_PTR)                            :: plan_c2r_2d = C_NULL_PTR
+      TYPE(C_PTR)                            :: plan_x_fw_b16 = C_NULL_PTR
+      TYPE(C_PTR)                            :: plan_x_fw_rem = C_NULL_PTR
+      TYPE(C_PTR)                            :: plan_x_bw_b16 = C_NULL_PTR
+      TYPE(C_PTR)                            :: plan_x_bw_rem = C_NULL_PTR
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), &
+         DIMENSION(:, :, :), CONTIGUOUS, &
+         POINTER                             :: x_scratch_a => NULL()
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), &
+         DIMENSION(:, :, :), CONTIGUOUS, &
+         POINTER                             :: x_scratch_b => NULL()
       TYPE(fft_plan_type)                    :: plan_x_fw = fft_plan_type()
       TYPE(fft_plan_type)                    :: plan_x_bw = fft_plan_type()
    END TYPE vdw_r2c_plan_type
@@ -250,6 +263,12 @@ CONTAINS
 
       CALL fftw3_destroy_raw_plan(plan%plan_r2c_2d)
       CALL fftw3_destroy_raw_plan(plan%plan_c2r_2d)
+      CALL fftw3_destroy_raw_plan(plan%plan_x_fw_b16)
+      CALL fftw3_destroy_raw_plan(plan%plan_x_fw_rem)
+      CALL fftw3_destroy_raw_plan(plan%plan_x_bw_b16)
+      CALL fftw3_destroy_raw_plan(plan%plan_x_bw_rem)
+      IF (ASSOCIATED(plan%x_scratch_a)) CALL fftw_dealloc(plan%x_scratch_a)
+      IF (ASSOCIATED(plan%x_scratch_b)) CALL fftw_dealloc(plan%x_scratch_b)
       CALL fft_destroy_plan(plan%plan_x_fw)
       CALL fft_destroy_plan(plan%plan_x_bw)
       IF (ALLOCATED(plan%x_cnt)) DEALLOCATE (plan%x_cnt)
@@ -266,7 +285,7 @@ CONTAINS
       plan%num_pe = 0; plan%my_pos = 0; plan%nthreads = 0
       plan%plan_style = 0
       plan%nx_loc = 0; plan%x_off_loc = 0
-      plan%nray_loc = 0; plan%pitch_loc = 0; plan%nray_alloc = 0
+      plan%nray_loc = 0; plan%pitch_loc = 0; plan%nray_alloc = 0; plan%nray_rem = 0
       plan%send_total = 0; plan%recv_total = 0
    END SUBROUTINE vdw_r2c_plan_release
 

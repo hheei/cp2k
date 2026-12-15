@@ -19,6 +19,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
@@ -2457,5 +2458,495 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
   vdw_get_q0_vdw_scalar(i, n, q_cut, q_min, Z_ab, epsr, total_rho, gx, gy, gz,
                         q0, dq0_drho, dq0_dgradrho);
 }
+
+/*******************************************************************************
+ * \brief Bit-exact knot check for vdW kernel interpolation on uniform k grid.
+ *        Returns:
+ *          -1 if k or dk is non-finite/out of bounds (k >= nr_points * dk),
+ *           1 if k lies on an exact grid knot (knot index in *k_i_out),
+ *           0 otherwise (interval lower index k_i in *k_i_out).
+ ******************************************************************************/
+int cp2k_vdw_k_knot_check(const double k, const double dk, const int nr_points,
+                          int *k_i_out) {
+  if (!(isfinite(k) && k >= 0.0 && isfinite(dk) && dk > 0.0 && nr_points > 0 &&
+        k < (double)nr_points * dk)) {
+    return -1;
+  }
+  const double q_div = k / dk;
+  int k_i =
+      (q_div >= (double)(nr_points - 1)) ? (nr_points - 1) : (int)q_div;
+  if (k_i < 0)
+    k_i = 0;
+
+#if defined(__FMA__)
+  if (__builtin_expect(dk >= 1e-280, 1)) {
+    if (fma(-((double)k_i), dk, k) == 0.0) {
+      *k_i_out = k_i;
+      return 1;
+    }
+    if (fma(-((double)(k_i + 1)), dk, k) == 0.0) {
+      *k_i_out = k_i + 1;
+      return 1;
+    }
+    *k_i_out = k_i;
+    return 0;
+  }
+#endif
+  *k_i_out = k_i;
+  return (fmod(k, dk) == 0.0) ? 1 : 0;
+}
+
+static inline const double *
+vdw_select_kernel_nqs20(const double k, const double dk, const double c_const,
+                        const int nr_points, const double *kernel,
+                        const double *d2phi_dk2, double *kernel_of_k,
+                        int *status) {
+  int k_i = 0;
+  const int kind = cp2k_vdw_k_knot_check(k, dk, nr_points, &k_i);
+  if (__builtin_expect(kind < 0, 0)) {
+    *status = -1;
+    return NULL;
+  }
+  if (__builtin_expect(kind > 0, 0)) {
+    return kernel + (size_t)k_i * 400U;
+  }
+  const double A = (dk * ((double)k_i + 1.0) - k) / dk;
+  const double B = (k - dk * (double)k_i) / dk;
+  const double C = ((A * A) * A - A) * c_const;
+  const double D = ((B * B) * B - B) * c_const;
+  cp2k_vdw_interp_kernel(400, A, B, C, D, kernel + (size_t)k_i * 400U,
+                         kernel + (size_t)(k_i + 1) * 400U,
+                         d2phi_dk2 + (size_t)k_i * 400U,
+                         d2phi_dk2 + (size_t)(k_i + 1) * 400U, kernel_of_k);
+  return kernel_of_k;
+}
+
+static inline double vdw_dot20_complex(const double *u_re, const double *u_im,
+                                       const double *t_re, const double *t_im) {
+  double s = 0.0;
+  for (int iq = 0; iq < 20; iq++) {
+    s += u_re[iq] * t_re[iq] + u_im[iq] * t_im[iq];
+  }
+  return s;
+}
+
+#if defined(__AVX512F__)
+#define VDW_EH_R_BLK 8
+#else
+#define VDW_EH_R_BLK 4
+#endif
+#define VDW_EH_L_BLK 16
+
+typedef struct {
+  double t1_re[VDW_EH_R_BLK][VDW_EH_L_BLK][20];
+  double t1_im[VDW_EH_R_BLK][VDW_EH_L_BLK][20];
+  double t2_re[VDW_EH_R_BLK][VDW_EH_L_BLK][20];
+  double t2_im[VDW_EH_R_BLK][VDW_EH_L_BLK][20];
+  double kernel_of_k[400];
+} vdw_eh_tile_t;
+
+/*******************************************************************************
+ * \brief Tiled SoA vdW_energy_half kernel for nqs == 20 on rays [r_start, r_end).
+ *        Uses 8-ray x 16-l tiles on AVX-512 and 4-ray x 16-l tiles on AVX2/scalar
+ *        so active tile + kernel table fit inside Zen 2 512 KB L2.
+ *        Hermitian weight w multiplies ONLY the energy dot product, never u_h.
+ ******************************************************************************/
+int cp2k_vdw_energy_half_nqs20(const int nx, const int ny, const int nz,
+                               const int nz_h, const int nray_alloc,
+                               const int ray_off_loc, const int r_start,
+                               const int r_end, const double b2_x,
+                               const double b2_y, const double b2_z,
+                               const double inv_N, const double dk,
+                               const int nr_points, const int energy_only,
+                               const double *kernel, const double *d2phi_dk2,
+                               double *thetas_h, double *e_acc_out) {
+  *e_acc_out = 0.0;
+  if (r_start >= r_end || nx <= 0)
+    return 0;
+
+  vdw_eh_tile_t *ws = (vdw_eh_tile_t *)malloc(sizeof(vdw_eh_tile_t));
+  if (!ws)
+    return -2;
+
+  const int even_nx = ((nx & 1) == 0);
+  const int even_nz = ((nz & 1) == 0);
+  const int l_half = (nx - 1) / 2;
+  const int ny_half = (ny - 1) / 2;
+  const int nz_half = nz / 2;
+  const int nx_half = nx / 2;
+  const double c_const = (dk * dk) / 6.0;
+  const size_t ray_stride = (size_t)nx * 2U;
+  const size_t ch_stride = (size_t)nray_alloc * ray_stride;
+
+  double u1_re[20], u1_im[20], u2_re[20], u2_im[20];
+  double g2_yz[VDW_EH_R_BLK];
+  double w_ray[VDW_EH_R_BLK];
+  double e_acc = 0.0;
+  int status = 0;
+
+  for (int r0 = r_start; r0 < r_end; r0 += VDW_EH_R_BLK) {
+    const int nr =
+        (r_end - r0 < VDW_EH_R_BLK) ? (r_end - r0) : VDW_EH_R_BLK;
+
+    for (int r = 0; r < nr; r++) {
+      const int g_ray0 = ray_off_loc + r0 + r;
+      const int iz_h0 = g_ray0 % nz_h;
+      const int iy0 = g_ray0 / nz_h;
+      const int ky = (iy0 > ny_half) ? (iy0 - ny) : iy0;
+      g2_yz[r] = (double)ky * (double)ky * b2_y +
+                 (double)iz_h0 * (double)iz_h0 * b2_z;
+      w_ray[r] = (iz_h0 == 0 || (even_nz && iz_h0 == nz_half)) ? 1.0 : 2.0;
+    }
+
+    // l = 0 (ix = 0, kx = 0): single-vector matvec_b1
+    for (int iq = 0; iq < 20; iq++) {
+      const double *ch_base = thetas_h + (size_t)iq * ch_stride;
+      for (int r = 0; r < nr; r++) {
+        const double *p = ch_base + (size_t)(r0 + r) * ray_stride;
+        ws->t1_re[r][0][iq] = p[0];
+        ws->t1_im[r][0][iq] = p[1];
+      }
+    }
+    for (int r = 0; r < nr; r++) {
+      const double g = sqrt(g2_yz[r]);
+      const double *kptr = vdw_select_kernel_nqs20(
+          g, dk, c_const, nr_points, kernel, d2phi_dk2, ws->kernel_of_k,
+          &status);
+      if (__builtin_expect(status != 0, 0))
+        goto cleanup;
+      cp2k_vdw_matvec_b1(20, kptr, ws->t1_re[r][0], ws->t1_im[r][0], u1_re,
+                         u1_im);
+      e_acc += w_ray[r] *
+               vdw_dot20_complex(u1_re, u1_im, ws->t1_re[r][0],
+                                 ws->t1_im[r][0]);
+      if (!energy_only) {
+        for (int iq = 0; iq < 20; iq++) {
+          ws->t1_re[r][0][iq] = inv_N * u1_re[iq];
+          ws->t1_im[r][0][iq] = inv_N * u1_im[iq];
+        }
+      }
+    }
+    if (!energy_only) {
+      for (int iq = 0; iq < 20; iq++) {
+        double *ch_base = thetas_h + (size_t)iq * ch_stride;
+        for (int r = 0; r < nr; r++) {
+          double *p = ch_base + (size_t)(r0 + r) * ray_stride;
+          p[0] = ws->t1_re[r][0][iq];
+          p[1] = ws->t1_im[r][0][iq];
+        }
+      }
+    }
+
+    // l = 1 .. (nx - 1)/2 in L_BLK = 16 tiles: paired (+l, -l) via matvec_b2
+    for (int l0 = 1; l0 <= l_half; l0 += VDW_EH_L_BLK) {
+      const int nl = (l_half - l0 + 1 < VDW_EH_L_BLK) ? (l_half - l0 + 1)
+                                                      : VDW_EH_L_BLK;
+
+      // Contiguous channel-outer gather into SoA tile buffers
+      for (int iq = 0; iq < 20; iq++) {
+        const double *ch_base = thetas_h + (size_t)iq * ch_stride;
+        for (int r = 0; r < nr; r++) {
+          const double *ray_base = ch_base + (size_t)(r0 + r) * ray_stride;
+          for (int ll = 0; ll < nl; ll++) {
+            const size_t i1 = (size_t)(l0 + ll) * 2U;
+            const size_t i2 = (size_t)(nx - l0 - ll) * 2U;
+            ws->t1_re[r][ll][iq] = ray_base[i1];
+            ws->t1_im[r][ll][iq] = ray_base[i1 + 1U];
+            ws->t2_re[r][ll][iq] = ray_base[i2];
+            ws->t2_im[r][ll][iq] = ray_base[i2 + 1U];
+          }
+        }
+      }
+
+      for (int r = 0; r < nr; r++) {
+        const double wr = w_ray[r];
+        const double g2r = g2_yz[r];
+        for (int ll = 0; ll < nl; ll++) {
+          const int l = l0 + ll;
+          const double g = sqrt((double)l * (double)l * b2_x + g2r);
+          const double *kptr = vdw_select_kernel_nqs20(
+              g, dk, c_const, nr_points, kernel, d2phi_dk2, ws->kernel_of_k,
+              &status);
+          if (__builtin_expect(status != 0, 0))
+            goto cleanup;
+          cp2k_vdw_matvec_b2(20, kptr, ws->t1_re[r][ll], ws->t1_im[r][ll],
+                             ws->t2_re[r][ll], ws->t2_im[r][ll], u1_re, u1_im,
+                             u2_re, u2_im);
+          e_acc += wr * vdw_dot20_complex(u1_re, u1_im, ws->t1_re[r][ll],
+                                          ws->t1_im[r][ll]);
+          e_acc += wr * vdw_dot20_complex(u2_re, u2_im, ws->t2_re[r][ll],
+                                          ws->t2_im[r][ll]);
+          if (!energy_only) {
+            for (int iq = 0; iq < 20; iq++) {
+              ws->t1_re[r][ll][iq] = inv_N * u1_re[iq];
+              ws->t1_im[r][ll][iq] = inv_N * u1_im[iq];
+              ws->t2_re[r][ll][iq] = inv_N * u2_re[iq];
+              ws->t2_im[r][ll][iq] = inv_N * u2_im[iq];
+            }
+          }
+        }
+      }
+
+      if (!energy_only) {
+        for (int iq = 0; iq < 20; iq++) {
+          double *ch_base = thetas_h + (size_t)iq * ch_stride;
+          for (int r = 0; r < nr; r++) {
+            double *ray_base = ch_base + (size_t)(r0 + r) * ray_stride;
+            for (int ll = 0; ll < nl; ll++) {
+              const size_t i1 = (size_t)(l0 + ll) * 2U;
+              const size_t i2 = (size_t)(nx - l0 - ll) * 2U;
+              ray_base[i1] = ws->t1_re[r][ll][iq];
+              ray_base[i1 + 1U] = ws->t1_im[r][ll][iq];
+              ray_base[i2] = ws->t2_re[r][ll][iq];
+              ray_base[i2 + 1U] = ws->t2_im[r][ll][iq];
+            }
+          }
+        }
+      }
+    }
+
+    // Even nx Nyquist mode: l = nx / 2 (ix = nx / 2)
+    if (even_nx) {
+      const size_t inyq = (size_t)nx_half * 2U;
+      const double g2_x_nyq = (double)nx_half * (double)nx_half * b2_x;
+      for (int iq = 0; iq < 20; iq++) {
+        const double *ch_base = thetas_h + (size_t)iq * ch_stride;
+        for (int r = 0; r < nr; r++) {
+          const double *p = ch_base + (size_t)(r0 + r) * ray_stride + inyq;
+          ws->t1_re[r][0][iq] = p[0];
+          ws->t1_im[r][0][iq] = p[1];
+        }
+      }
+      for (int r = 0; r < nr; r++) {
+        const double g = sqrt(g2_x_nyq + g2_yz[r]);
+        const double *kptr = vdw_select_kernel_nqs20(
+            g, dk, c_const, nr_points, kernel, d2phi_dk2, ws->kernel_of_k,
+            &status);
+        if (__builtin_expect(status != 0, 0))
+          goto cleanup;
+        cp2k_vdw_matvec_b1(20, kptr, ws->t1_re[r][0], ws->t1_im[r][0], u1_re,
+                           u1_im);
+        e_acc += w_ray[r] *
+                 vdw_dot20_complex(u1_re, u1_im, ws->t1_re[r][0],
+                                   ws->t1_im[r][0]);
+        if (!energy_only) {
+          for (int iq = 0; iq < 20; iq++) {
+            ws->t1_re[r][0][iq] = inv_N * u1_re[iq];
+            ws->t1_im[r][0][iq] = inv_N * u1_im[iq];
+          }
+        }
+      }
+      if (!energy_only) {
+        for (int iq = 0; iq < 20; iq++) {
+          double *ch_base = thetas_h + (size_t)iq * ch_stride;
+          for (int r = 0; r < nr; r++) {
+            double *p = ch_base + (size_t)(r0 + r) * ray_stride + inyq;
+            p[0] = ws->t1_re[r][0][iq];
+            p[1] = ws->t1_im[r][0][iq];
+          }
+        }
+      }
+    }
+  }
+
+cleanup:
+  free(ws);
+  *e_acc_out = e_acc;
+  return status;
+}
+
+/*******************************************************************************
+ * \brief 16x16 L1-tiled transpose of a Fortran column-major complex(dp) matrix:
+ *        src(nrows, ncols) with leading dim src_ld ->
+ *        dst(ncols, nrows) with leading dim dst_ld.
+ *        Strictly respects bounds (zero OOB reads/writes for guard-page safety).
+ ******************************************************************************/
+static inline void vdw_transpose_c16(const int nrows, const int ncols,
+                                     const double *restrict src,
+                                     const int src_ld, double *restrict dst,
+                                     const int dst_ld) {
+  const size_t sld = (size_t)src_ld * 2U;
+  const size_t dld = (size_t)dst_ld * 2U;
+
+  for (int c0 = 0; c0 < ncols; c0 += 16) {
+    const int nc = (ncols - c0 < 16) ? (ncols - c0) : 16;
+    for (int r0 = 0; r0 < nrows; r0 += 16) {
+      const int nr = (nrows - r0 < 16) ? (nrows - r0) : 16;
+      int c = 0;
+#if defined(__AVX512F__)
+      for (; c <= nc - 4; c += 4) {
+        const size_t sc0 = (size_t)(c0 + c) * sld;
+        const size_t sc1 = sc0 + sld;
+        const size_t sc2 = sc1 + sld;
+        const size_t sc3 = sc2 + sld;
+        int r = 0;
+        for (; r <= nr - 4; r += 4) {
+          const size_t ro = (size_t)(r0 + r) * 2U;
+          const __m512d x0 = _mm512_loadu_pd(src + sc0 + ro);
+          const __m512d x1 = _mm512_loadu_pd(src + sc1 + ro);
+          const __m512d x2 = _mm512_loadu_pd(src + sc2 + ro);
+          const __m512d x3 = _mm512_loadu_pd(src + sc3 + ro);
+          const __m512d t0 =
+              _mm512_shuffle_f64x2(x0, x1, _MM_SHUFFLE(1, 0, 1, 0));
+          const __m512d t1 =
+              _mm512_shuffle_f64x2(x0, x1, _MM_SHUFFLE(3, 2, 3, 2));
+          const __m512d t2 =
+              _mm512_shuffle_f64x2(x2, x3, _MM_SHUFFLE(1, 0, 1, 0));
+          const __m512d t3 =
+              _mm512_shuffle_f64x2(x2, x3, _MM_SHUFFLE(3, 2, 3, 2));
+          const __m512d y0 =
+              _mm512_shuffle_f64x2(t0, t2, _MM_SHUFFLE(2, 0, 2, 0));
+          const __m512d y1 =
+              _mm512_shuffle_f64x2(t0, t2, _MM_SHUFFLE(3, 1, 3, 1));
+          const __m512d y2 =
+              _mm512_shuffle_f64x2(t1, t3, _MM_SHUFFLE(2, 0, 2, 0));
+          const __m512d y3 =
+              _mm512_shuffle_f64x2(t1, t3, _MM_SHUFFLE(3, 1, 3, 1));
+          const size_t co = (size_t)(c0 + c) * 2U;
+          const size_t dr0 = (size_t)(r0 + r) * dld + co;
+          _mm512_storeu_pd(dst + dr0, y0);
+          _mm512_storeu_pd(dst + dr0 + dld, y1);
+          _mm512_storeu_pd(dst + dr0 + 2U * dld, y2);
+          _mm512_storeu_pd(dst + dr0 + 3U * dld, y3);
+        }
+        for (; r < nr; r++) {
+          const size_t ro = (size_t)(r0 + r) * 2U;
+          const size_t dr = (size_t)(r0 + r) * dld + (size_t)(c0 + c) * 2U;
+          dst[dr] = src[sc0 + ro];
+          dst[dr + 1U] = src[sc0 + ro + 1U];
+          dst[dr + 2U] = src[sc1 + ro];
+          dst[dr + 3U] = src[sc1 + ro + 1U];
+          dst[dr + 4U] = src[sc2 + ro];
+          dst[dr + 5U] = src[sc2 + ro + 1U];
+          dst[dr + 6U] = src[sc3 + ro];
+          dst[dr + 7U] = src[sc3 + ro + 1U];
+        }
+      }
+#elif defined(__AVX2__) && defined(__FMA__)
+      for (; c <= nc - 2; c += 2) {
+        const size_t sc0 = (size_t)(c0 + c) * sld;
+        const size_t sc1 = sc0 + sld;
+        int r = 0;
+        for (; r <= nr - 2; r += 2) {
+          const size_t ro = (size_t)(r0 + r) * 2U;
+          const __m256d x0 = _mm256_loadu_pd(src + sc0 + ro);
+          const __m256d x1 = _mm256_loadu_pd(src + sc1 + ro);
+          const __m256d y0 = _mm256_permute2f128_pd(x0, x1, 0x20);
+          const __m256d y1 = _mm256_permute2f128_pd(x0, x1, 0x31);
+          const size_t dr0 = (size_t)(r0 + r) * dld + (size_t)(c0 + c) * 2U;
+          _mm256_storeu_pd(dst + dr0, y0);
+          _mm256_storeu_pd(dst + dr0 + dld, y1);
+        }
+        for (; r < nr; r++) {
+          const size_t ro = (size_t)(r0 + r) * 2U;
+          const size_t dr = (size_t)(r0 + r) * dld + (size_t)(c0 + c) * 2U;
+          dst[dr] = src[sc0 + ro];
+          dst[dr + 1U] = src[sc0 + ro + 1U];
+          dst[dr + 2U] = src[sc1 + ro];
+          dst[dr + 3U] = src[sc1 + ro + 1U];
+        }
+      }
+#endif
+      for (; c < nc; c++) {
+        const size_t sc = (size_t)(c0 + c) * sld;
+        const size_t co = (size_t)(c0 + c) * 2U;
+        for (int r = 0; r < nr; r++) {
+          const size_t ro = (size_t)(r0 + r) * 2U;
+          const size_t dr = (size_t)(r0 + r) * dld + co;
+          dst[dr] = src[sc + ro];
+          dst[dr + 1U] = src[sc + ro + 1U];
+        }
+      }
+    }
+  }
+}
+
+/*******************************************************************************
+ * \brief Pack a chunk of nb <= 16 rays starting at r0 from sbuf_h(pitch_loc, nx)
+ *        into contiguous scratch(nx, nb).
+ ******************************************************************************/
+void cp2k_vdw_x_pack_b16(const int nx, const int pitch_loc, const int r0,
+                         const int nb, const double *restrict sbuf_h,
+                         double *restrict scratch) {
+  if (nx <= 0 || nb <= 0)
+    return;
+  vdw_transpose_c16(nb, nx, sbuf_h + (size_t)r0 * 2U, pitch_loc, scratch, nx);
+}
+
+/*******************************************************************************
+ * \brief Unpack a chunk of nb <= 16 rays from contiguous scratch(nx, nb) into
+ *        sbuf_h(pitch_loc, nx) starting at ray offset r0.
+ ******************************************************************************/
+void cp2k_vdw_x_unpack_b16(const int nx, const int pitch_loc, const int r0,
+                           const int nb, const double *restrict scratch,
+                           double *restrict sbuf_h) {
+  if (nx <= 0 || nb <= 0)
+    return;
+  vdw_transpose_c16(nx, nb, scratch, nx, sbuf_h + (size_t)r0 * 2U, pitch_loc);
+}
+
+#if defined(__FFTW3)
+extern void fftw_execute_dft(const void *p, void *in, void *out);
+
+/*******************************************************************************
+ * \brief C pointer wrapper around fftw_execute_dft to support both in-place
+ *        (in == out) and out-of-place (in != out) execution without Fortran
+ *        INTENT(INOUT)/INTENT(OUT) dummy-argument aliasing UB.
+ ******************************************************************************/
+void cp2k_vdw_fftw_exec_c2c(void *plan, void *in, void *out) {
+  fftw_execute_dft(plan, in, out);
+}
+
+/*******************************************************************************
+ * \brief Forward X-FFT for one ray chunk [r0, r0+nb):
+ *        16x16 tiled transpose sbuf_h -> scratch_a, in-place C2C FFT on aligned
+ *        scratch_a, linear copy to g_2d(:, r0+1:r0+nb).
+ ******************************************************************************/
+void cp2k_vdw_x_fft_fw_chunk(const int nx, const int pitch_loc, const int r0,
+                             const int nb, void *plan,
+                             const double *restrict sbuf_h,
+                             double *restrict g_2d,
+                             double *restrict scratch_a) {
+  if (nx <= 0 || nb <= 0)
+    return;
+  double *g_chunk = g_2d + (size_t)r0 * (size_t)nx * 2U;
+  if (__builtin_expect((((uintptr_t)g_chunk ^ (uintptr_t)scratch_a) & 63U) == 0U,
+                       1)) {
+    cp2k_vdw_x_pack_b16(nx, pitch_loc, r0, nb, sbuf_h, g_chunk);
+    cp2k_vdw_fftw_exec_c2c(plan, g_chunk, g_chunk);
+  } else {
+    cp2k_vdw_x_pack_b16(nx, pitch_loc, r0, nb, sbuf_h, scratch_a);
+    cp2k_vdw_fftw_exec_c2c(plan, scratch_a, scratch_a);
+    memcpy(g_chunk, scratch_a, (size_t)nb * (size_t)nx * 2U * sizeof(double));
+  }
+}
+
+/*******************************************************************************
+ * \brief Backward X-FFT for one ray chunk [r0, r0+nb):
+ *        out-of-place C2C FFT keeping g_2d strictly read-only, followed by
+ *        16x16 tiled transpose scratch_a -> sbuf_h. Preserves exact mod-64B
+ *        plan alignment via scratch_b fallback if g_chunk is unaligned.
+ ******************************************************************************/
+void cp2k_vdw_x_fft_bw_chunk(const int nx, const int pitch_loc, const int r0,
+                             const int nb, void *plan,
+                             const double *restrict g_2d,
+                             double *restrict sbuf_h,
+                             double *restrict scratch_a,
+                             double *restrict scratch_b) {
+  if (nx <= 0 || nb <= 0)
+    return;
+  const double *g_chunk = g_2d + (size_t)r0 * (size_t)nx * 2U;
+  const void *in_ptr;
+  if (__builtin_expect((((uintptr_t)g_chunk ^ (uintptr_t)scratch_b) & 63U) == 0U,
+                       1)) {
+    in_ptr = g_chunk;
+  } else {
+    memcpy(scratch_b, g_chunk, (size_t)nb * (size_t)nx * 2U * sizeof(double));
+    in_ptr = scratch_b;
+  }
+  cp2k_vdw_fftw_exec_c2c(plan, (void *)in_ptr, scratch_a);
+  cp2k_vdw_x_unpack_b16(nx, pitch_loc, r0, nb, scratch_a, sbuf_h);
+}
+#endif
 
 // EOF

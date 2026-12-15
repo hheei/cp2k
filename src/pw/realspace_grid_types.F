@@ -560,7 +560,7 @@ CONTAINS
 !>        04-2009 created [Iain Bethune]
 !>          (c) The Numerical Algorithms Group (NAG) Ltd, 2009 on behalf of the HECToR project
 ! **************************************************************************************************
-   PURE SUBROUTINE rs_grid_reorder_ranks(desc, real2virtual)
+   SUBROUTINE rs_grid_reorder_ranks(desc, real2virtual)
 
       TYPE(realspace_grid_desc_type), INTENT(INOUT)      :: desc
       INTEGER, DIMENSION(:), INTENT(IN)                  :: real2virtual
@@ -1067,11 +1067,18 @@ CONTAINS
 !> \brief Drops the shared flat halo scratch buffer on a descriptor.
 !> \param desc ...
 ! **************************************************************************************************
-   PURE SUBROUTINE rs_halo_scratch_drop(desc)
+   SUBROUTINE rs_halo_scratch_drop(desc)
       TYPE(realspace_grid_desc_type), INTENT(INOUT)      :: desc
 
-      IF (ALLOCATED(desc%halo_scratch)) DEALLOCATE (desc%halo_scratch)
-      desc%halo_scratch_in_use = .FALSE.
+      LOGICAL                                            :: in_use
+
+!$OMP CRITICAL (rs_halo_scratch_lock)
+      in_use = desc%halo_scratch_in_use
+      IF (.NOT. in_use) THEN
+         IF (ALLOCATED(desc%halo_scratch)) DEALLOCATE (desc%halo_scratch)
+      END IF
+!$OMP END CRITICAL (rs_halo_scratch_lock)
+      CPASSERT(.NOT. in_use)
 
    END SUBROUTINE rs_halo_scratch_drop
 
@@ -1091,9 +1098,9 @@ CONTAINS
          n = 0_int_8
          RETURN
       END IF
-      n1 = INT(ub(1) - lb(1) + 1, KIND=int_8)
-      n2 = INT(ub(2) - lb(2) + 1, KIND=int_8)
-      n3 = INT(ub(3) - lb(3) + 1, KIND=int_8)
+      n1 = INT(ub(1), KIND=int_8) - INT(lb(1), KIND=int_8) + 1_int_8
+      n2 = INT(ub(2), KIND=int_8) - INT(lb(2), KIND=int_8) + 1_int_8
+      n3 = INT(ub(3), KIND=int_8) - INT(lb(3), KIND=int_8) + 1_int_8
       CPASSERT(n1 <= HUGE(0_int_8)/n2)
       n = n1*n2
       CPASSERT(n <= HUGE(0_int_8)/n3)
@@ -1154,19 +1161,21 @@ CONTAINS
          DIMENSION(lb(1):, lb(2):, lb(3):), INTENT(OUT)  :: dst
 
       INTEGER                                            :: my_id, num_threads, y, z, z_lo, z_hi
+      INTEGER(KIND=int_8)                                :: nz_8
 
       IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
 
+      nz_8 = INT(ub(3), KIND=int_8) - INT(lb(3), KIND=int_8) + 1_int_8
       num_threads = 1
       my_id = 0
 !$OMP PARALLEL DEFAULT(NONE) &
 !$OMP          PRIVATE(z_lo, z_hi, y, z, my_id, num_threads) &
-!$OMP          SHARED(src, dst, lb, ub)
-!$    num_threads = MIN(omp_get_num_threads(), ub(3) - lb(3) + 1)
+!$OMP          SHARED(src, dst, lb, ub, nz_8)
+!$    num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
 !$    my_id = omp_get_thread_num()
       IF (my_id < num_threads) THEN
-         z_lo = lb(3) + ((ub(3) - lb(3) + 1)*my_id)/num_threads
-         z_hi = lb(3) + ((ub(3) - lb(3) + 1)*(my_id + 1))/num_threads - 1
+         z_lo = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8))
+         z_hi = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8)
          DO z = z_lo, z_hi
             DO y = lb(2), ub(2)
                dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
@@ -1195,19 +1204,21 @@ CONTAINS
          DIMENSION(lb1:, lb2:, lb3:), INTENT(INOUT)      :: dst
 
       INTEGER                                            :: my_id, num_threads, y, z, z_lo, z_hi
+      INTEGER(KIND=int_8)                                :: nz_8
 
       IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
 
+      nz_8 = INT(ub(3), KIND=int_8) - INT(lb(3), KIND=int_8) + 1_int_8
       num_threads = 1
       my_id = 0
 !$OMP PARALLEL DEFAULT(NONE) &
 !$OMP          PRIVATE(z_lo, z_hi, y, z, my_id, num_threads) &
-!$OMP          SHARED(src, dst, lb, ub)
-!$    num_threads = MIN(omp_get_num_threads(), ub(3) - lb(3) + 1)
+!$OMP          SHARED(src, dst, lb, ub, nz_8)
+!$    num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
 !$    my_id = omp_get_thread_num()
       IF (my_id < num_threads) THEN
-         z_lo = lb(3) + ((ub(3) - lb(3) + 1)*my_id)/num_threads
-         z_hi = lb(3) + ((ub(3) - lb(3) + 1)*(my_id + 1))/num_threads - 1
+         z_lo = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8))
+         z_hi = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8)
          DO z = z_lo, z_hi
             DO y = lb(2), ub(2)
                dst(lb(1):ub(1), y, z) = dst(lb(1):ub(1), y, z) + src(lb(1):ub(1), y, z)
@@ -1236,19 +1247,21 @@ CONTAINS
          DIMENSION(lb1:, lb2:, lb3:), INTENT(INOUT)      :: dst
 
       INTEGER                                            :: my_id, num_threads, y, z, z_lo, z_hi
+      INTEGER(KIND=int_8)                                :: nz_8
 
       IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
 
+      nz_8 = INT(ub(3), KIND=int_8) - INT(lb(3), KIND=int_8) + 1_int_8
       num_threads = 1
       my_id = 0
 !$OMP PARALLEL DEFAULT(NONE) &
 !$OMP          PRIVATE(z_lo, z_hi, y, z, my_id, num_threads) &
-!$OMP          SHARED(src, dst, lb, ub)
-!$    num_threads = MIN(omp_get_num_threads(), ub(3) - lb(3) + 1)
+!$OMP          SHARED(src, dst, lb, ub, nz_8)
+!$    num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
 !$    my_id = omp_get_thread_num()
       IF (my_id < num_threads) THEN
-         z_lo = lb(3) + ((ub(3) - lb(3) + 1)*my_id)/num_threads
-         z_hi = lb(3) + ((ub(3) - lb(3) + 1)*(my_id + 1))/num_threads - 1
+         z_lo = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8))
+         z_hi = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8)
          DO z = z_lo, z_hi
             DO y = lb(2), ub(2)
                dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
@@ -1287,6 +1300,7 @@ CONTAINS
       CHARACTER(LEN=200)                                 :: error_string
       INTEGER :: completed, dest_down, dest_up, i, idir, my_pw_rank, my_rs_rank, n_shifts, &
          position, source_down, source_up
+      INTEGER(KIND=int_8), PARAMETER                     :: max_mpi_cnt = INT(HUGE(0), KIND=int_8)
       INTEGER(KIND=int_8)                                :: n_rd, n_ru, n_sd, n_su, o1, o2, o3, o4
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_sizes, send_sizes, ushifts
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: recv_tasks, send_tasks
@@ -1315,8 +1329,10 @@ CONTAINS
          CALL rs%desc%group%sum(rs_sum)
       END IF
 
+!$OMP CRITICAL (rs_halo_scratch_lock)
       use_halo_scratch = .NOT. rs%desc%halo_scratch_in_use
       IF (use_halo_scratch) rs%desc%halo_scratch_in_use = .TRUE.
+!$OMP END CRITICAL (rs_halo_scratch_lock)
 
       halo_swapped = .FALSE.
       ! We don't need to send the 'edges' of the halos that have already been sent
@@ -1416,12 +1432,13 @@ CONTAINS
 
                n_rd = halo_box_size(lb_recv_down, ub_recv_down)
                n_ru = halo_box_size(lb_recv_up, ub_recv_up)
+               n_sd = halo_box_size(lb_send_down, ub_send_down)
+               n_su = halo_box_size(lb_send_up, ub_send_up)
+               CPASSERT(n_rd <= max_mpi_cnt .AND. n_ru <= max_mpi_cnt)
+               CPASSERT(n_sd <= max_mpi_cnt .AND. n_su <= max_mpi_cnt)
                IF (z_direct) THEN
                   n_sd = 0_int_8
                   n_su = 0_int_8
-               ELSE
-                  n_sd = halo_box_size(lb_send_down, ub_send_down)
-                  n_su = halo_box_size(lb_send_up, ub_send_up)
                END IF
 
                IF (use_halo_scratch) THEN
@@ -1525,7 +1542,11 @@ CONTAINS
 
       END DO
 
-      IF (use_halo_scratch) rs%desc%halo_scratch_in_use = .FALSE.
+      IF (use_halo_scratch) THEN
+!$OMP CRITICAL (rs_halo_scratch_lock)
+         rs%desc%halo_scratch_in_use = .FALSE.
+!$OMP END CRITICAL (rs_halo_scratch_lock)
+      END IF
       IF (ALLOCATED(local_halo_scratch)) DEALLOCATE (local_halo_scratch)
 
       ! This is the real redistribution
@@ -1746,6 +1767,7 @@ CONTAINS
 
       INTEGER :: completed, dest_down, dest_up, i, idir, my_pw_rank, my_rs_rank, n_shifts, &
          position, source_down, source_up
+      INTEGER(KIND=int_8), PARAMETER                     :: max_mpi_cnt = INT(HUGE(0), KIND=int_8)
       INTEGER(KIND=int_8)                                :: n_rd, n_ru, n_sd, n_su, o1, o2, o3, o4
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: dshifts, recv_sizes, send_sizes, ushifts
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: recv_tasks, send_tasks
@@ -1876,8 +1898,10 @@ CONTAINS
       DEALLOCATE (recv_sizes)
 
       ! now pass wings around
+!$OMP CRITICAL (rs_halo_scratch_lock)
       use_halo_scratch = .NOT. rs%desc%halo_scratch_in_use
       IF (use_halo_scratch) rs%desc%halo_scratch_in_use = .TRUE.
+!$OMP END CRITICAL (rs_halo_scratch_lock)
       halo_swapped = .FALSE.
 
       DO idir = 1, 3
@@ -1970,6 +1994,13 @@ CONTAINS
                   END IF
                END DO
 
+               n_rd = halo_box_size(lb_recv_down, ub_recv_down)
+               n_ru = halo_box_size(lb_recv_up, ub_recv_up)
+               n_sd = halo_box_size(lb_send_down, ub_send_down)
+               n_su = halo_box_size(lb_send_up, ub_send_up)
+               CPASSERT(n_rd <= max_mpi_cnt .AND. n_ru <= max_mpi_cnt)
+               CPASSERT(n_sd <= max_mpi_cnt .AND. n_su <= max_mpi_cnt)
+
                IF (z_direct) THEN
                   recv_slab_down => rs%r(lb_recv_down(1):ub_recv_down(1), lb_recv_down(2):ub_recv_down(2), &
                                          lb_recv_down(3):ub_recv_down(3))
@@ -1987,11 +2018,6 @@ CONTAINS
                   NULLIFY (recv_slab_down, recv_slab_up, send_slab_down, send_slab_up)
                   CYCLE
                END IF
-
-               n_rd = halo_box_size(lb_recv_down, ub_recv_down)
-               n_ru = halo_box_size(lb_recv_up, ub_recv_up)
-               n_sd = halo_box_size(lb_send_down, ub_send_down)
-               n_su = halo_box_size(lb_send_up, ub_send_up)
 
                IF (use_halo_scratch) THEN
                   CALL rs_halo_scratch_ensure(rs%desc%halo_scratch, n_rd, n_ru, n_sd, n_su)
@@ -2076,7 +2102,11 @@ CONTAINS
 
       END DO
 
-      IF (use_halo_scratch) rs%desc%halo_scratch_in_use = .FALSE.
+      IF (use_halo_scratch) THEN
+!$OMP CRITICAL (rs_halo_scratch_lock)
+         rs%desc%halo_scratch_in_use = .FALSE.
+!$OMP END CRITICAL (rs_halo_scratch_lock)
+      END IF
       IF (ALLOCATED(local_halo_scratch)) DEALLOCATE (local_halo_scratch)
 
    END SUBROUTINE transfer_pw2rs_distributed

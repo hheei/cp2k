@@ -38,6 +38,7 @@ MODULE fftw3_lib
    PUBLIC :: fftw3_do_init, fftw3_do_cleanup, fftw3_get_lengths, fftw33d, fftw31dm
    PUBLIC :: fftw3_destroy_plan, fftw3_create_plan_1dm, fftw3_create_plan_3d
    PUBLIC :: fftw3_create_plan_r2c_2d, fftw3_create_plan_c2r_2d, fftw3_destroy_raw_plan
+   PUBLIC :: fftw3_create_plan_c2c_1d_many
    PUBLIC :: fftw3_execute_r2c_2d, fftw3_execute_c2r_2d
    PUBLIC :: fftw3_can_export_wisdom, fftw3_export_wisdom_to_string, fftw3_import_wisdom_from_string
    PUBLIC :: fftw_alloc, fftw_dealloc
@@ -63,6 +64,20 @@ MODULE fftw3_lib
          CHARACTER(KIND=C_CHAR), DIMENSION(*), INTENT(IN)   :: path
          INTEGER(KIND=C_INT)                                :: can_write
       END FUNCTION cp2k_path_can_write
+
+      FUNCTION fftw_plan_many_dft_cptr(rank, n, howmany, in_ptr, inembed, istride, idist, &
+                                       out_ptr, onembed, ostride, odist, sign, flags) &
+         RESULT(plan) BIND(C, NAME="fftw_plan_many_dft")
+         IMPORT :: C_INT, C_PTR
+         INTEGER(KIND=C_INT), VALUE                         :: rank
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: n
+         INTEGER(KIND=C_INT), VALUE                         :: howmany
+         TYPE(C_PTR), VALUE                                 :: in_ptr, inembed
+         INTEGER(KIND=C_INT), VALUE                         :: istride, idist
+         TYPE(C_PTR), VALUE                                 :: out_ptr, onembed
+         INTEGER(KIND=C_INT), VALUE                         :: ostride, odist, sign, flags
+         TYPE(C_PTR)                                        :: plan
+      END FUNCTION fftw_plan_many_dft_cptr
    END INTERFACE
 #endif
 
@@ -300,6 +315,73 @@ CONTAINS
       MARK_USED(r_pl)
 #endif
    END SUBROUTINE fftw3_execute_c2r_2d
+
+! **************************************************************************************************
+!> \brief Create a single-threaded batched 1D unit-stride C2C FFTW3 plan (howmany transforms of
+!>        length n with istride=ostride=1, idist=odist=n) without FFTW_UNALIGNED.
+!> \param plan_ptr created FFTW plan handle
+!> \param n length of each 1D complex transform
+!> \param howmany number of contiguous 1D transforms in the batch
+!> \param in_ptr C_LOC of aligned input template buffer (may equal out_ptr for in-place)
+!> \param out_ptr C_LOC of aligned output template buffer
+!> \param fsign CP2K FFT direction (+1 = FWFFT / FFTW_FORWARD, -1 = BWFFT / FFTW_BACKWARD)
+!> \param plan_style CP2K plan style (1..4)
+! **************************************************************************************************
+   SUBROUTINE fftw3_create_plan_c2c_1d_many(plan_ptr, n, howmany, in_ptr, out_ptr, fsign, plan_style)
+      TYPE(C_PTR), INTENT(OUT)                           :: plan_ptr
+      INTEGER, INTENT(IN)                                :: n, howmany
+      TYPE(C_PTR), INTENT(IN)                            :: in_ptr, out_ptr
+      INTEGER, INTENT(IN)                                :: fsign, plan_style
+
+#if defined(__FFTW3)
+      INTEGER(KIND=C_INT)                                :: fftw_flag, fftw_sign, n_arr(1)
+!$    INTEGER(KIND=C_INT)                                :: old_nthreads
+
+      SELECT CASE (plan_style)
+      CASE (1)
+         fftw_flag = FFTW_ESTIMATE
+      CASE (2)
+         fftw_flag = FFTW_MEASURE
+      CASE (3)
+         fftw_flag = FFTW_PATIENT
+      CASE (4)
+         fftw_flag = FFTW_EXHAUSTIVE
+      CASE DEFAULT
+         CPABORT("fftw3_create_plan_c2c_1d_many")
+      END SELECT
+      IF (.NOT. C_ASSOCIATED(in_ptr, out_ptr)) THEN
+         fftw_flag = IOR(fftw_flag, FFTW_PRESERVE_INPUT)
+      END IF
+      IF (fsign == +1) THEN
+         fftw_sign = FFTW_FORWARD
+      ELSE
+         fftw_sign = FFTW_BACKWARD
+      END IF
+      n_arr(1) = INT(n, KIND=C_INT)
+!$    old_nthreads = fftw3_planner_nth
+!$    IF (old_nthreads /= 1_C_INT) THEN
+!$       CALL fftw_plan_with_nthreads(1_C_INT)
+!$       fftw3_planner_nth = 1_C_INT
+!$    END IF
+      plan_ptr = fftw_plan_many_dft_cptr(1_C_INT, n_arr, INT(howmany, KIND=C_INT), &
+                                         in_ptr, C_NULL_PTR, 1_C_INT, INT(n, KIND=C_INT), &
+                                         out_ptr, C_NULL_PTR, 1_C_INT, INT(n, KIND=C_INT), &
+                                         fftw_sign, fftw_flag)
+!$    IF (old_nthreads /= 1_C_INT) THEN
+!$       CALL fftw_plan_with_nthreads(old_nthreads)
+!$       fftw3_planner_nth = old_nthreads
+!$    END IF
+      CPASSERT(C_ASSOCIATED(plan_ptr))
+#else
+      plan_ptr = C_NULL_PTR
+      MARK_USED(n)
+      MARK_USED(howmany)
+      MARK_USED(in_ptr)
+      MARK_USED(out_ptr)
+      MARK_USED(fsign)
+      MARK_USED(plan_style)
+#endif
+   END SUBROUTINE fftw3_create_plan_c2c_1d_many
 
 ! **************************************************************************************************
 !> \brief Destroy a raw FFTW3 C_PTR plan handle and reset it to C_NULL_PTR.
