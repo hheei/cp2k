@@ -1424,12 +1424,12 @@ void cp2k_vdw_x_fft_fw_chunk_pe(
 }
 
 void cp2k_vdw_x_fft_bw_chunk_pe(
-    const int nx, const int pitch_loc, const int r0, const int nb,
-    const int num_pe, const int *restrict x_cnt, const int *restrict x_off,
-    const int *restrict rcount, const int *restrict rdispl, const int kc,
-    const int k_ch, void *plan, const double _Complex *restrict g_2d,
-    double _Complex *restrict sbuf_h, double _Complex *restrict scratch_a,
-    double _Complex *restrict scratch_b) {
+    const int nx, const int nray_loc, const int pitch_loc, const int r0,
+    const int nb, const int num_pe, const int *restrict x_cnt,
+    const int *restrict x_off, const int *restrict rcount,
+    const int *restrict rdispl, const int kc, const int k_ch, void *plan,
+    const double _Complex *restrict g_2d, double _Complex *restrict sbuf_h,
+    double _Complex *restrict scratch_a, double _Complex *restrict scratch_b) {
   if (nx <= 0 || nb <= 0)
     return;
   const double _Complex *g_chunk = g_2d + (size_t)r0 * (size_t)nx;
@@ -1444,6 +1444,9 @@ void cp2k_vdw_x_fft_bw_chunk_pe(
   }
   fftw_execute_dft((fftw_plan)plan, (fftw_complex *)in_ptr,
                    (fftw_complex *)scratch_a);
+  const int pad_tail =
+      (r0 + nb == nray_loc && pitch_loc > nray_loc) ? (pitch_loc - nray_loc)
+                                                    : 0;
   for (int ip = 0; ip < num_pe; ip++) {
     const int xc = x_cnt[ip];
     if (xc <= 0)
@@ -1452,8 +1455,137 @@ void cp2k_vdw_x_fft_bw_chunk_pe(
         (size_t)kc * (size_t)rdispl[ip] + (size_t)k_ch * (size_t)rcount[ip];
     vdw_transpose_c16(xc, nb, scratch_a + (size_t)x_off[ip], nx,
                       sbuf_h + pe_off + (size_t)r0, pitch_loc);
+    if (pad_tail > 0) {
+      const size_t pad_bytes = (size_t)pad_tail * sizeof(double _Complex);
+      double _Complex *dst_pad = sbuf_h + pe_off + (size_t)nray_loc;
+      for (int ix = 0; ix < xc; ix++) {
+        memset(dst_pad + (size_t)ix * (size_t)pitch_loc, 0, pad_bytes);
+      }
+    }
   }
 }
 #endif
+
+void cp2k_vdw_mul_plane(const int n, const double *restrict a,
+                        const double *restrict b, double *restrict out) {
+  for (int i = 0; i < n; i++) {
+    out[i] = a[i] * b[i];
+  }
+}
+
+void cp2k_vdw_add_plane(const int n, const double *restrict src,
+                        double *restrict dst) {
+  for (int i = 0; i < n; i++) {
+    dst[i] += src[i];
+  }
+}
+
+void cp2k_vdw_pack_rtile_plane(const int num_pe, const int ix0, const int idir0,
+                               const int *restrict nray_h,
+                               const int *restrict pitch_rt_h,
+                               const int *restrict ray_off,
+                               const int *restrict sd3,
+                               const double _Complex *restrict c_flat,
+                               double _Complex *restrict rr_h) {
+  const int slot = ix0 * 3 + idir0;
+  for (int ip = 0; ip < num_pe; ip++) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const int nrt_ip = pitch_rt_h[ip];
+    const size_t base = (size_t)sd3[ip] + (size_t)slot * (size_t)nrt_ip;
+    memcpy(rr_h + base, c_flat + (size_t)ray_off[ip],
+           (size_t)nr * sizeof(double _Complex));
+    if (nrt_ip > nr) {
+      memset(rr_h + base + (size_t)nr, 0,
+             (size_t)(nrt_ip - nr) * sizeof(double _Complex));
+    }
+  }
+}
+
+void cp2k_vdw_unpack_plane(const int num_pe, const int ix0,
+                           const int *restrict nray_h,
+                           const int *restrict pitch_h,
+                           const int *restrict ray_off,
+                           const int *restrict sdispl,
+                           const double _Complex *restrict rr_h,
+                           double _Complex *restrict c_flat) {
+  for (int ip = 0; ip < num_pe; ip++) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const size_t base = (size_t)sdispl[ip] + (size_t)pitch_h[ip] * (size_t)ix0;
+    memcpy(c_flat + (size_t)ray_off[ip], rr_h + base,
+           (size_t)nr * sizeof(double _Complex));
+  }
+}
+
+void cp2k_vdw_div_hpot_accum_tile(
+    const int nx, const int ny, const int nz_h, const int r_tile,
+    const int rcur, const int ir0, const int ray_off_self, const int nyq_x,
+    const int nyq_y, const int nyq_z, const double *restrict b_vec,
+    const double inv_N, const double *restrict tb_ri,
+    double *restrict div_h_ri) {
+  if (nx <= 0 || rcur <= 0)
+    return;
+  const double b00 = b_vec[0] * inv_N, b10 = b_vec[1] * inv_N,
+               b20 = b_vec[2] * inv_N;
+  const double b01 = b_vec[3] * inv_N, b11 = b_vec[4] * inv_N,
+               b21 = b_vec[5] * inv_N;
+  const double b02 = b_vec[6] * inv_N, b12 = b_vec[7] * inv_N,
+               b22 = b_vec[8] * inv_N;
+  const int half_x = (nx - 1) / 2;
+  const int half_y = (ny - 1) / 2;
+  const int nx_pos = half_x + 1;
+  const int has_nyq_x = ((nx & 1) == 0 && (-nx / 2) == nyq_x) ? 1 : 0;
+  const int nx_neg = nx_pos + has_nyq_x;
+  const size_t dir_stride = (size_t)r_tile * (size_t)nx * 2U;
+
+  for (int r = 0; r < rcur; r++) {
+    const int iray0 = ir0 + r;
+    const int g_ray0 = ray_off_self + iray0;
+    const int iz_h0 = g_ray0 % nz_h;
+    const int iy0 = g_ray0 / nz_h;
+    const int ky = (iy0 > half_y) ? (iy0 - ny) : iy0;
+    const double ky_eff = (double)((ky == nyq_y) ? 0 : ky);
+    const double kz_eff = (double)((iz_h0 == nyq_z) ? 0 : iz_h0);
+    const double c0 = ky_eff * b01 + kz_eff * b02;
+    const double c1 = ky_eff * b11 + kz_eff * b12;
+    const double c2 = ky_eff * b21 + kz_eff * b22;
+
+    const double *restrict t0 = tb_ri + (size_t)r * (size_t)nx * 2U;
+    const double *restrict t1 = t0 + dir_stride;
+    const double *restrict t2 = t1 + dir_stride;
+    double *restrict dst = div_h_ri + (size_t)iray0 * (size_t)nx * 2U;
+
+    for (int ix = 0; ix < nx_pos; ix++) {
+      const double kx = (double)ix;
+      const double g0 = c0 + kx * b00;
+      const double g1 = c1 + kx * b10;
+      const double g2 = c2 + kx * b20;
+      dst[2 * ix + 0] =
+          t0[2 * ix + 1] * g0 + t1[2 * ix + 1] * g1 + t2[2 * ix + 1] * g2;
+      dst[2 * ix + 1] =
+          -(t0[2 * ix + 0] * g0 + t1[2 * ix + 0] * g1 + t2[2 * ix + 0] * g2);
+    }
+    if (has_nyq_x) {
+      const int ix = nx_pos;
+      dst[2 * ix + 0] =
+          t0[2 * ix + 1] * c0 + t1[2 * ix + 1] * c1 + t2[2 * ix + 1] * c2;
+      dst[2 * ix + 1] =
+          -(t0[2 * ix + 0] * c0 + t1[2 * ix + 0] * c1 + t2[2 * ix + 0] * c2);
+    }
+    for (int ix = nx_neg; ix < nx; ix++) {
+      const double kx = (double)(ix - nx);
+      const double g0 = c0 + kx * b00;
+      const double g1 = c1 + kx * b10;
+      const double g2 = c2 + kx * b20;
+      dst[2 * ix + 0] =
+          t0[2 * ix + 1] * g0 + t1[2 * ix + 1] * g1 + t2[2 * ix + 1] * g2;
+      dst[2 * ix + 1] =
+          -(t0[2 * ix + 0] * g0 + t1[2 * ix + 0] * g1 + t2[2 * ix + 0] * g2);
+    }
+  }
+}
 
 // EOF

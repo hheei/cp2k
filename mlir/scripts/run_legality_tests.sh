@@ -83,8 +83,11 @@ done
   "$SRC_DIR/aobasis/core_ppnl_contraction.cpp" -o "$BIN_DIR/core_ppnl_contraction.o"
 
 # Nonlocal vdW
+"$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__FFTW3 -c \
+  "$SRC_DIR/qs_dispersion_nonloc_kernels.c" -o "$BIN_DIR/qs_dispersion_nonloc_kernels.o"
 "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
   "$MLIR_DIR/tests/test_vdw_legality.c" "$BIN_DIR/vdw_bridge.o" \
+  "$BIN_DIR/qs_dispersion_nonloc_kernels.o" \
   "$IR_DIR/vdw_energy_mlir.o" "$IR_DIR/vdw_q0_kernels_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_vdw_legality"
 
