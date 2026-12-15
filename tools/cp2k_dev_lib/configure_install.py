@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Orthogonal CMake configure, Pixi MLIR bootstrap, and local install helpers."""
+"""Thin CMake configure orchestration, optional MLIR Pixi setup, and local install."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .env_doctor import collect_doctor_report
+from .env_doctor import collect_inherited_prefixes
 
 
 def _fmt_cmd(cmd: Sequence[str]) -> str:
@@ -19,8 +19,7 @@ def _fmt_cmd(cmd: Sequence[str]) -> str:
 
 
 def default_mlir_env_dir(repo: Path) -> Path:
-    """Resolve the shared external MLIR Pixi environment path outside git worktrees."""
-    # Multi-worktree layout: <workspace>/source/<variant>/worktree -> <workspace>/dependencies/mlir-20-python
+    """Resolve the default external MLIR Pixi environment path outside git worktrees."""
     if repo.name == "worktree" and repo.parent.parent.name == "source":
         return (repo.parent.parent.parent / "dependencies" / "mlir-20-python").resolve()
     return (repo.parent / "dependencies" / "mlir-20-python").resolve()
@@ -33,7 +32,7 @@ def setup_mlir_pixi_env(
     dry_run: bool = False,
     env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Path, List[str]]:
-    """Provision the locked MLIR 20 Python environment via upstream pixi outside git worktrees."""
+    """Provision the repository's locked mlir/toolchain/pixi.toml outside git worktrees."""
     env_map = env if env is not None else os.environ
     src_dir = repo / "mlir" / "toolchain"
     toml_src = src_dir / "pixi.toml"
@@ -54,8 +53,9 @@ def setup_mlir_pixi_env(
         "--manifest-path",
         str(target_dir / "pixi.toml"),
     ]
+    py_path = target_dir / ".pixi" / "envs" / "default" / "bin" / "python3"
     if dry_run:
-        return 0, target_dir / ".pixi" / "envs" / "default" / "bin" / "python3", cmd
+        return 0, py_path, cmd
 
     target_dir.mkdir(parents=True, exist_ok=True)
     for src, dst in ((toml_src, target_dir / "pixi.toml"), (lock_src, target_dir / "pixi.lock")):
@@ -64,7 +64,7 @@ def setup_mlir_pixi_env(
     print(f"[cp2k-dev] Provisioning MLIR 20 Python environment -> {target_dir}", flush=True)
     print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
     res = subprocess.run(cmd, env=dict(env_map))
-    return res.returncode, target_dir / ".pixi" / "envs" / "default" / "bin" / "python3", cmd
+    return res.returncode, py_path, cmd
 
 
 def build_configure_plan(
@@ -92,49 +92,11 @@ def build_configure_plan(
     extra_cmake_args: Sequence[str] = (),
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Build an orthogonal CMake configure command reusing discovered dependencies & profiles."""
+    """Assemble a thin, orthogonal CMake configure command deferring dependency resolution to CMake."""
     env_map = env if env is not None else os.environ
-    report = collect_doctor_report(repo, build_dir, env=env_map)
-    tools = report["tools"]
-    libs = report["libraries"]
-    mlir_info = report["mlir"]
-
-    generator = "Ninja" if tools["ninja"] else "Unix Makefiles"
-
-    # Coherent compiler selection (respect explicit flags, else fix GCC/GFortran major mismatch automatically)
-    coherent = report.get("coherent_triplet")
-    auto_fixed_mismatch = bool(not (cc or cxx or fc) and report["compiler_mismatch"] and coherent)
-    eff_cc = cc or (coherent["cc"] if auto_fixed_mismatch else report["compilers"]["cc"]["path"])
-    eff_cxx = cxx or (coherent["cxx"] if auto_fixed_mismatch else report["compilers"]["cxx"]["path"])
-    eff_fc = fc or (coherent["fc"] if auto_fixed_mismatch else report["compilers"]["fc"]["path"])
-
-    # Build type & profile flags (orthogonal)
+    has_ninja = bool(shutil.which("ninja", path=env_map.get("PATH")))
+    generator = "Ninja" if has_ninja else None
     eff_build_type = build_type or (profile_spec.cmake_build_type if profile_spec is not None else "Release")
-
-    # Feature auto-detection with explicit overrides
-    eff_mpi = enable_mpi if enable_mpi is not None else bool(tools["mpiexec"] and libs["scalapack"]["found"])
-    eff_fftw = enable_fftw if enable_fftw is not None else bool(libs["fftw3"]["found"])
-    eff_libxc = (
-        enable_libxc
-        if enable_libxc is not None
-        else bool(libs["libxc"]["found"] and libs["libxc"].get("compatible", False))
-    )
-    eff_tric = (
-        enable_tric
-        if enable_tric is not None
-        else (repo / "plugins" / "tric" / "CMakeLists.txt").is_file()
-    )
-    eff_mlir_py = mlir_python or mlir_info.get("python")
-    eff_mlir = enable_mlir if enable_mlir is not None else bool(mlir_info["ready"] or mlir_python)
-
-    prefix_paths: List[str] = []
-    for raw in extra_prefix_paths:
-        p = str(Path(raw).expanduser().resolve())
-        if p not in prefix_paths:
-            prefix_paths.append(p)
-    for entry in report["dependency_prefixes"]:
-        if entry["path"] not in prefix_paths:
-            prefix_paths.append(entry["path"])
 
     cmd: List[str] = [
         "cmake",
@@ -142,75 +104,68 @@ def build_configure_plan(
         str(repo.resolve()),
         "-B",
         str(build_dir.resolve()),
-        "-G",
-        generator,
-        f"-DCMAKE_BUILD_TYPE={eff_build_type}",
-        f"-DCMAKE_INSTALL_PREFIX={install_prefix.resolve()}",
-        "-DBUILD_SHARED_LIBS=ON",
-        "-DCP2K_USE_EVERYTHING=OFF",
-        f"-DCP2K_USE_MPI={'ON' if eff_mpi else 'OFF'}",
-        f"-DCP2K_USE_FFTW3={'ON' if eff_fftw else 'OFF'}",
-        f"-DCP2K_USE_LIBXC={'ON' if eff_libxc else 'OFF'}",
-        f"-DCP2K_USE_TRIC={'ON' if eff_tric else 'OFF'}",
-        f"-DCP2K_USE_MLIR={'ON' if eff_mlir else 'OFF'}",
-        f"-DCP2K_LINKER={linker}",
-        f"-DCP2K_COMPILER_CACHE={compiler_cache}",
     ]
+    if generator:
+        cmd.extend(["-G", generator])
 
-    if eff_cc:
-        cmd.append(f"-DCMAKE_C_COMPILER={eff_cc}")
-    if eff_cxx:
-        cmd.append(f"-DCMAKE_CXX_COMPILER={eff_cxx}")
-    if eff_fc:
-        cmd.append(f"-DCMAKE_Fortran_COMPILER={eff_fc}")
+    cmd.extend(
+        [
+            f"-DCMAKE_BUILD_TYPE={eff_build_type}",
+            f"-DCMAKE_INSTALL_PREFIX={install_prefix.resolve()}",
+            "-DBUILD_SHARED_LIBS=ON",
+            "-DCP2K_USE_EVERYTHING=OFF",
+            f"-DCP2K_LINKER={linker}",
+            f"-DCP2K_COMPILER_CACHE={compiler_cache}",
+        ]
+    )
+
+    # Pass compilers only when explicitly overridden; otherwise let CMake use CC/CXX/FC and PATH.
+    if cc:
+        cmd.append(f"-DCMAKE_C_COMPILER={cc}")
+    if cxx:
+        cmd.append(f"-DCMAKE_CXX_COMPILER={cxx}")
+    if fc:
+        cmd.append(f"-DCMAKE_Fortran_COMPILER={fc}")
+
+    # Preserve inherited CMAKE_PREFIX_PATH and prepend explicit --prefix-path / worktree ../deps.
+    prefix_paths: List[str] = []
+    for raw in extra_prefix_paths:
+        p = str(Path(raw).expanduser().resolve())
+        if p not in prefix_paths:
+            prefix_paths.append(p)
+    for entry in collect_inherited_prefixes(repo, env=env_map):
+        if entry["path"] not in prefix_paths:
+            prefix_paths.append(entry["path"])
     if prefix_paths:
         cmd.append(f"-DCMAKE_PREFIX_PATH={';'.join(prefix_paths)}")
 
-    # Reuse discovered compatible DBCSR & Libxc CMake configs directly
-    if libs["dbcsr"]["found"] and libs["dbcsr"].get("compatible") and libs["dbcsr"].get("cmake_dir"):
-        cmd.append("-DCP2K_USE_DBCSR_CONFIG=ON")
-        cmd.append(f"-DDBCSR_DIR={libs['dbcsr']['cmake_dir']}")
-    if eff_libxc and libs["libxc"].get("cmake_dir"):
-        cmd.append(f"-DLibxc_DIR={libs['libxc']['cmake_dir']}")
-    if eff_tric:
+    # Forward explicit orthogonal feature toggles directly to CMake.
+    feature_map = (
+        ("mpi", "CP2K_USE_MPI", enable_mpi),
+        ("fftw3", "CP2K_USE_FFTW3", enable_fftw),
+        ("libxc", "CP2K_USE_LIBXC", enable_libxc),
+        ("tric", "CP2K_USE_TRIC", enable_tric),
+        ("mlir", "CP2K_USE_MLIR", enable_mlir),
+    )
+    features_out: Dict[str, Any] = {}
+    for key, cmake_var, val in feature_map:
+        features_out[key] = val
+        if val is not None:
+            cmd.append(f"-D{cmake_var}={'ON' if val else 'OFF'}")
+    if enable_tric is True:
         cmd.append("-DTRIC_BUILD_TESTS=ON")
 
-    # BLAS/LAPACK/ScaLAPACK reuse when concrete libraries are discovered
-    blas = libs["blas_lapack"]
-    if blas.get("vendor") == "OpenBLAS" and blas.get("library"):
-        cmd.extend(
-            [
-                "-DCP2K_BLAS_VENDOR=CUSTOM",
-                f"-DCP2K_BLAS_LINK_LIBRARIES={blas['library']}",
-                f"-DCP2K_LAPACK_LINK_LIBRARIES={blas['library']}",
-            ]
-        )
-    if eff_mpi and libs["scalapack"].get("library"):
-        cmd.extend(
-            [
-                "-DCP2K_SCALAPACK_VENDOR=GENERIC",
-                f"-DCP2K_SCALAPACK_LINK_LIBRARIES={libs['scalapack']['library']}",
-            ]
-        )
-
-    if eff_mlir:
+    if enable_mlir is True:
         cmd.append(f"-DCP2K_MLIR_TARGET={mlir_target}")
         if mlir_mcpu:
             cmd.append(f"-DCP2K_MLIR_MCPU={mlir_mcpu}")
-        if eff_mlir_py:
-            cmd.append(f"-DCP2K_MLIR_PYTHON={eff_mlir_py}")
+        if mlir_python:
+            cmd.append(f"-DCP2K_MLIR_PYTHON={mlir_python}")
         if mlir_cache_dir is not None:
             cmd.append(f"-DCP2K_MLIR_CACHE_DIR={mlir_cache_dir.resolve()}")
+        features_out["mlir_target"] = mlir_target
+        features_out["mlir_mcpu"] = mlir_mcpu or "portable"
 
-    # Install RPATH for relocatable/clean installed binaries
-    rpath_parts = ["$ORIGIN/../lib"]
-    for p in prefix_paths:
-        lib_p = Path(p) / "lib"
-        if lib_p.is_dir():
-            rpath_parts.append(str(lib_p))
-    cmd.append(f"-DCMAKE_INSTALL_RPATH={';'.join(rpath_parts)}")
-
-    # Apply orthogonal profile flags when --profile is requested
     if profile_spec is not None:
         if profile_spec.c_flags:
             cmd.append(f"-DCMAKE_C_FLAGS={' '.join(profile_spec.c_flags)}")
@@ -226,38 +181,17 @@ def build_configure_plan(
 
     cmd.extend(extra_cmake_args)
 
-    filtered_warnings = [
-        w
-        for w in report["warnings"]
-        if not (auto_fixed_mismatch and w.startswith("GNU compiler major version mismatch:"))
-    ]
-    notes: List[str] = []
-    if auto_fixed_mismatch:
-        notes.append(
-            f"Resolved default GNU compiler mismatch automatically: using {eff_cc}, {eff_cxx}, {eff_fc}"
-        )
-
     return {
         "repo": str(repo.resolve()),
         "build_dir": str(build_dir.resolve()),
         "install_prefix": str(install_prefix.resolve()),
-        "generator": generator,
+        "generator": generator or "default",
         "build_type": eff_build_type,
         "profile": profile_spec.name if profile_spec is not None else None,
-        "features": {
-            "mpi": eff_mpi,
-            "fftw3": eff_fftw,
-            "libxc": eff_libxc,
-            "tric": eff_tric,
-            "mlir": eff_mlir,
-            "mlir_target": mlir_target if eff_mlir else None,
-            "mlir_mcpu": mlir_mcpu or ("portable" if eff_mlir else None),
-        },
-        "compilers": {"cc": eff_cc, "cxx": eff_cxx, "fc": eff_fc},
+        "features": features_out,
+        "compilers": {"cc": cc, "cxx": cxx, "fc": fc},
+        "prefix_paths": prefix_paths,
         "command": cmd,
-        "notes": notes,
-        "warnings": filtered_warnings,
-        "errors": report["errors"],
     }
 
 
@@ -283,13 +217,9 @@ def run_configure(
     print(f"Build dir:      {plan['build_dir']} ({'already configured' if already else 'new'})")
     print(f"Install prefix: {plan['install_prefix']}")
     feat = plan["features"]
-    enabled = [k for k in ("mpi", "fftw3", "libxc", "tric", "mlir") if feat.get(k)]
-    print(f"Features:       {', '.join(enabled) if enabled else 'minimal serial'}")
+    explicit_on = [k for k in ("mpi", "fftw3", "libxc", "tric", "mlir") if feat.get(k) is True]
+    print(f"Features (ON):  {', '.join(explicit_on) if explicit_on else 'CMake defaults'}")
     print(f"Command:        {_fmt_cmd(plan['command'])}")
-    for n in plan.get("notes", ()):
-        print(f"  [INFO] {n}")
-    for w in plan.get("warnings", ()):
-        print(f"  [WARN] {w}")
 
     if dry_run:
         return 0
@@ -305,10 +235,8 @@ def run_configure(
     run_env["PYTHONDONTWRITEBYTECODE"] = "1"
     if lock_ctx_factory is not None:
         with lock_ctx_factory(bdir):
-            res = subprocess.run(plan["command"], env=run_env)
-            return res.returncode
-    res = subprocess.run(plan["command"], env=run_env)
-    return res.returncode
+            return subprocess.run(plan["command"], env=run_env).returncode
+    return subprocess.run(plan["command"], env=run_env).returncode
 
 
 def run_install(
@@ -327,6 +255,7 @@ def run_install(
     env: Optional[Mapping[str, str]] = None,
 ) -> int:
     """Build (optional), install via `cmake --install`, and verify installed binary."""
+    del repo
     prefix = prefix.expanduser().resolve()
     build_targets = [] if all_targets else ["cp2k-bin"]
     build_cmd = ["cmake", "--build", str(build_dir), "--parallel", str(jobs)]
@@ -363,10 +292,7 @@ def run_install(
             if rc_b != 0:
                 return rc_b
         print(f"[cp2k-dev] $ {_fmt_cmd(install_cmd)}", flush=True)
-        rc_i = subprocess.run(install_cmd, env=run_env).returncode
-        if rc_i != 0:
-            return rc_i
-        return 0
+        return subprocess.run(install_cmd, env=run_env).returncode
 
     if lock_ctx_factory is not None:
         with lock_ctx_factory(build_dir):
@@ -381,7 +307,9 @@ def run_install(
     if verify and installed_bin.is_file():
         v_env = dict(run_env)
         ld_extra = str(prefix / "lib")
-        v_env["LD_LIBRARY_PATH"] = f"{ld_extra}:{v_env['LD_LIBRARY_PATH']}" if v_env.get("LD_LIBRARY_PATH") else ld_extra
+        v_env["LD_LIBRARY_PATH"] = (
+            f"{ld_extra}:{v_env['LD_LIBRARY_PATH']}" if v_env.get("LD_LIBRARY_PATH") else ld_extra
+        )
         res_v = subprocess.run([str(installed_bin), "--version"], env=v_env, capture_output=True, text=True)
         verified = res_v.returncode == 0
         if res_v.stdout.strip():

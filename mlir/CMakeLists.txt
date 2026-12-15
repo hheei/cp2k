@@ -14,17 +14,28 @@ set(CP2K_MLIR_MCPU
     ""
     CACHE STRING "Optional LLVM opt/llc -mcpu override (empty = portable target ISA: x86-64-v4/x86-64-v3/+sve; e.g. native, znver5, sapphirerapids)")
 
-# Host-neutral discovery for the Python interpreter providing official MLIR 20 Python bindings.
+# Host-neutral, environment-manager-agnostic discovery for Python with MLIR 20 bindings:
+#   1. Explicit $MLIR_PYTHON override
+#   2. Active `python3` on PATH (honors activated Pixi, Conda, Spack, venv, or HPC modules)
+#   3. Optional repo-provisioned `<workspace>/dependencies/mlir-20-python` convenience location
+#   4. Standard `python3` fallback
 set(_default_mlir_python "")
 if(DEFINED ENV{MLIR_PYTHON} AND EXISTS "$ENV{MLIR_PYTHON}")
   set(_default_mlir_python "$ENV{MLIR_PYTHON}")
-elseif(DEFINED ENV{CONDA_PREFIX} AND EXISTS "$ENV{CONDA_PREFIX}/bin/python3")
-  file(GLOB _conda_mlir_pkg "$ENV{CONDA_PREFIX}/lib/python*/site-packages/mlir")
-  if(_conda_mlir_pkg)
-    set(_default_mlir_python "$ENV{CONDA_PREFIX}/bin/python3")
+endif()
+if(NOT _default_mlir_python)
+  find_program(_path_python3 NAMES python3)
+  if(_path_python3)
+    execute_process(
+      COMMAND "${_path_python3}" -c "import mlir.ir"
+      RESULT_VARIABLE _path_py_mlir_rc
+      OUTPUT_QUIET
+      ERROR_QUIET
+    )
+    if(_path_py_mlir_rc EQUAL 0)
+      set(_default_mlir_python "${_path_python3}")
+    endif()
   endif()
-elseif(DEFINED ENV{PIXI_PROJECT_ROOT} AND EXISTS "$ENV{PIXI_PROJECT_ROOT}/.pixi/envs/default/bin/python3")
-  set(_default_mlir_python "$ENV{PIXI_PROJECT_ROOT}/.pixi/envs/default/bin/python3")
 endif()
 if(NOT _default_mlir_python)
   set(_search_dir "${CMAKE_CURRENT_SOURCE_DIR}")

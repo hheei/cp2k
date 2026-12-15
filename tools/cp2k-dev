@@ -46,7 +46,6 @@ from cp2k_dev_lib import (  # noqa: E402
     build_configure_plan,
     collect_doctor_report,
     collect_effective_config,
-    detect_new_fypp_files,
     enrich_provenance,
     evaluate_comparability,
     generate_shell_completion,
@@ -4065,20 +4064,6 @@ def run_cmake_build(
     if not targets:
         return EXIT_OK
     ensure_build_ready(repo, build, allow_mismatch=allow_mismatch)
-    if is_cmake_true(build.cache.get("CP2K_FYPP_SKIP_PLAIN")):
-        try:
-            dirty = collect_git_changes(repo, auto_base_mode="off").all_files
-            new_fypp = detect_new_fypp_files(repo, build.build_dir, dirty)
-            if new_fypp:
-                print(
-                    "[cp2k-dev] WARNING: Newly added fypp directives detected in direct-compiled "
-                    f"Fortran file(s): {', '.join(new_fypp)}. Re-run 'cmake {build.build_dir}' "
-                    "so CMake routes them through fypp.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-        except Exception:
-            pass
     lock_path = build.lock_path or resolve_lock_path(build.build_dir)
     cmd = [
         "cmake",
@@ -6484,14 +6469,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser(
         "doctor",
         parents=[common],
-        help="Read-only environment diagnostics (compilers, linker, cache, HPC deps, MLIR, RAM)",
+        help="Read-only environment diagnostics (compilers, build tools, active env, MLIR, RAM)",
     )
     p_doctor.add_argument("--json", action="store_true", help="Output JSON")
 
     p_cfg = sub.add_parser(
         "configure",
         parents=[common],
-        help="Configure a CP2K CMake build reusing discovered system/HPC/Spack/Pixi dependencies",
+        help="Thin CMake configure wrapper over inherited environment, profiles, and explicit options",
     )
     p_cfg.add_argument(
         "--profile",
@@ -6504,9 +6489,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Native CMake build type (Release, RelWithDebInfo, Debug, Generic)",
     )
     p_cfg.add_argument("--prefix", dest="install_prefix", help="CMAKE_INSTALL_PREFIX target directory")
-    p_cfg.add_argument("--cc", help="C compiler path or executable name")
-    p_cfg.add_argument("--cxx", help="C++ compiler path or executable name")
-    p_cfg.add_argument("--fc", help="Fortran compiler path or executable name")
+    p_cfg.add_argument("--cc", help="Explicit C compiler override (otherwise inherit CC / PATH)")
+    p_cfg.add_argument("--cxx", help="Explicit C++ compiler override (otherwise inherit CXX / PATH)")
+    p_cfg.add_argument("--fc", help="Explicit Fortran compiler override (otherwise inherit FC / PATH)")
     p_cfg.add_argument(
         "--linker",
         choices=("auto", "default", "mold", "lld", "gold", "bfd"),
@@ -6523,7 +6508,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mlir",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable/disable CP2K_USE_MLIR (default: auto-enable if MLIR Python bindings are ready)",
+        help="Explicitly set CP2K_USE_MLIR=ON|OFF (default: CMake OFF unless --setup-mlir is given)",
     )
     p_cfg.add_argument(
         "--mlir-target",
@@ -6536,32 +6521,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument(
         "--setup-mlir",
         action="store_true",
-        help="Provision locked mlir/toolchain/pixi.toml via pixi outside git worktrees before configuring",
+        help="Optional convenience: provision mlir/toolchain/pixi.toml via pixi outside git worktrees",
     )
     p_cfg.add_argument("--mlir-env-dir", help="Custom destination directory for --setup-mlir")
     p_cfg.add_argument(
         "--mpi",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable/disable CP2K_USE_MPI (default: auto-detect)",
+        help="Explicitly set CP2K_USE_MPI=ON|OFF",
     )
     p_cfg.add_argument(
         "--tric",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable/disable CP2K_USE_TRIC (default: auto-detect)",
+        help="Explicitly set CP2K_USE_TRIC=ON|OFF",
     )
     p_cfg.add_argument(
         "--libxc",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable/disable CP2K_USE_LIBXC (default: auto-enable when Libxc >= 7 is found)",
+        help="Explicitly set CP2K_USE_LIBXC=ON|OFF",
     )
     p_cfg.add_argument(
         "--fftw",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable/disable CP2K_USE_FFTW3 (default: auto-detect)",
+        help="Explicitly set CP2K_USE_FFTW3=ON|OFF",
     )
     p_cfg.add_argument(
         "--prefix-path",

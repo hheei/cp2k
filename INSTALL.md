@@ -10,14 +10,14 @@ For more details on downloading CP2K, see <https://www.cp2k.org/download>.
 
 ## 2. Install prerequisites & configure
 
-### Method 1 (Recommended for developers): Reuse installed libraries with `tools/cp2k-dev`
+### Method 1 (Recommended for developers): Reuse active environment libraries with `tools/cp2k-dev`
 
-If system libraries, HPC environment modules, Spack views, or worktree-local `../deps` are already available, inspect the environment and configure an out-of-source CMake/Ninja build directly:
+Activate your preferred environment (system packages, HPC `module load`, Spack, Conda, or Pixi) so compilers and `CMAKE_PREFIX_PATH` are inherited natively, then inspect and configure an out-of-source CMake/Ninja build:
 
 ```shell
 ./tools/cp2k-dev doctor
-./tools/cp2k-dev configure --dry-run
-./tools/cp2k-dev configure --build-type Release
+./tools/cp2k-dev configure --mpi --fftw --libxc --tric --dry-run
+./tools/cp2k-dev configure --build-type Release --mpi --fftw --libxc --tric
 ./tools/cp2k-dev build --target cp2k-bin
 ./tools/cp2k-dev install --prefix ../install
 ```

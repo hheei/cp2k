@@ -104,6 +104,7 @@ jobs:
             --build-dir "${{ runner.temp }}/build-cp2k" \
             --build-type "${{ inputs.build_type }}" \
             --prefix-path "$HOME/.cache/cp2k-deps" \
+            --mpi --fftw --libxc --tric \
             --cc gcc-13 --cxx g++-13 --fc gfortran-13 \
             $MLIR_FLAG \
             --cmake-arg=-DCP2K_LINK_JOBS=1 \

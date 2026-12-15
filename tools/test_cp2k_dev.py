@@ -1937,34 +1937,42 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertTrue(any(tok.startswith("-DCMAKE_C_FLAGS=") and "-O3" in tok for tok in cmd))
 
     def test_doctor_configure_install_and_release_bundle(self):
-        # 1. Read-only doctor JSON output
+        # 1. Read-only doctor JSON output (diagnostic only, no custom library path probing)
         r_doc = self._run_cli("doctor", "--json")
         self.assertIn(r_doc.returncode, (0, 1), r_doc.stderr)
         doc = json.loads(r_doc.stdout)
         self.assertIn("compilers", doc)
-        self.assertIn("libraries", doc)
+        self.assertIn("active_environment", doc)
+        self.assertIn("inherited_prefixes", doc)
         self.assertIn("recommended_resources", doc)
 
-        # 2. Orthogonal configure --dry-run --json respects explicit toggles
+        # 2. Thin configure --dry-run --json defers compilers and dependency discovery to CMake
         r_cfg = self._run_cli(
             "configure",
             "--build-dir",
             str(Path(self._tmp.name) / "fresh-build"),
             "--build-type",
             "Generic",
+            "--mpi",
+            "--fftw",
             "--no-mlir",
-            "--no-mpi",
             "--dry-run",
             "--json",
         )
         self.assertEqual(r_cfg.returncode, 0, r_cfg.stderr)
         plan = json.loads(r_cfg.stdout)
         self.assertEqual(plan["build_type"], "Generic")
+        self.assertTrue(plan["features"]["mpi"])
+        self.assertTrue(plan["features"]["fftw3"])
         self.assertFalse(plan["features"]["mlir"])
-        self.assertFalse(plan["features"]["mpi"])
         self.assertIn("-DCMAKE_BUILD_TYPE=Generic", plan["command"])
+        self.assertIn("-DCP2K_USE_MPI=ON", plan["command"])
+        self.assertIn("-DCP2K_USE_FFTW3=ON", plan["command"])
         self.assertIn("-DCP2K_USE_MLIR=OFF", plan["command"])
-        self.assertIn("-DCP2K_USE_MPI=OFF", plan["command"])
+        # Must NOT auto-switch compilers or inject host-specific library path overrides
+        self.assertFalse(any(tok.startswith("-DCMAKE_C_COMPILER=") for tok in plan["command"]))
+        self.assertFalse(any(tok.startswith("-DCP2K_BLAS_LINK_LIBRARIES=") for tok in plan["command"]))
+        self.assertFalse(any(tok.startswith("-DDBCSR_DIR=") for tok in plan["command"]))
         self.assertFalse(plan["already_configured"])
 
         # 3. Install --dry-run --json
@@ -1973,20 +1981,15 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         inst_plan = json.loads(r_inst.stdout)
         self.assertIn("--install", inst_plan["install_command"])
 
-        # 4. Dependency prefix discovery respects CP2K_DEPS_DIR and detect_new_fypp_files catches newly-added fypp
+        # 4. Inherited CMAKE_PREFIX_PATH is preserved without touching manager internal layouts
         import cp2k_dev_lib
 
-        fake_deps = Path(self._tmp.name) / "shared-deps"
-        fake_deps.mkdir(parents=True)
-        prefixes = cp2k_dev_lib.discover_dependency_prefixes(
-            self.repo, env={"CP2K_DEPS_DIR": str(fake_deps)}
+        fake_env_prefix = Path(self._tmp.name) / "activated-env-prefix"
+        fake_env_prefix.mkdir(parents=True)
+        prefixes = cp2k_dev_lib.collect_inherited_prefixes(
+            self.repo, env={"CMAKE_PREFIX_PATH": str(fake_env_prefix)}
         )
-        self.assertTrue(any(p["path"] == str(fake_deps.resolve()) for p in prefixes))
-
-        (self.bdir / "build.ninja").write_text("# direct Fortran build without fypp rule\n", encoding="utf-8")
-        (self.repo / "src" / "qs_environment.F").write_text("#:for k in [1]\n! fypp\n#:endfor\n", encoding="utf-8")
-        flagged = cp2k_dev_lib.detect_new_fypp_files(self.repo, self.bdir, ["src/qs_environment.F"])
-        self.assertEqual(flagged, ["src/qs_environment.F"])
+        self.assertTrue(any(p["path"] == str(fake_env_prefix.resolve()) for p in prefixes))
 
         # 5. tools/cp2k_dev_lib and .github route to tools (never triggering full core Fortran build)
         build = cp2k_dev.inspect_build(self.repo, str(self.bdir))

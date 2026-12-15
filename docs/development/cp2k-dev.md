@@ -43,8 +43,8 @@ multi-worktree workspaces with an optional external `shared/` directory
 
 | Command | Mutates build? | Purpose |
 | --- | --- | --- |
-| `tools/cp2k-dev doctor` | No | Read-only environment diagnostics: compiler version coherence, `mold`/`lld`, `ccache`/`sccache`, MPI, HPC/Spack/system deps, MLIR Python env, and RAM-aware parallelism (`--json`). |
-| `tools/cp2k-dev configure` | Yes | Orthogonal CMake configuration reusing discovered system/HPC/Spack/Pixi dependencies (`--profile`, `--build-type`, `--mlir`/`--no-mlir`, `--setup-mlir`, `--reconfigure`, `--dry-run`). |
+| `tools/cp2k-dev doctor` | No | Read-only environment diagnostics: inherited compilers (`CC`/`CXX`/`FC`/`PATH`), `cmake`/`ninja`/`mold`/`ccache`, active environment context, MLIR Python availability, and RAM-aware parallelism (`--json`). |
+| `tools/cp2k-dev configure` | Yes | Thin CMake configure wrapper over inherited environment, build profiles, and explicit feature/compiler overrides (`--profile`, `--build-type`, `--mpi`, `--fftw`, `--libxc`, `--tric`, `--mlir`, optional `--setup-mlir`, `--reconfigure`, `--dry-run`). |
 | `tools/cp2k-dev install` | Yes | Build (optional `--skip-build`), run `cmake --install`, and verify installed `cp2k.<ext> --version`. |
 | `tools/cp2k-dev status` | No | Show worktree, config, git changes, build tree, MPI launcher, locks, cache, and binaries (`--json`). |
 | `tools/cp2k-dev plan` | No | Show change routing, build targets, runnable/skipped tests, and exact commands (`--level`, `--base`, `--domain`, `--files`, `--json`). |
@@ -111,10 +111,10 @@ Routing rules and domain suites are declaratively configured in
 ## Common Examples
 
 ```shell
-# Environment diagnostics & orthogonal CMake setup
+# Environment diagnostics & thin CMake configure
 tools/cp2k-dev doctor
-tools/cp2k-dev configure --dry-run
-tools/cp2k-dev configure --build-type Release --mlir --setup-mlir
+tools/cp2k-dev configure --mpi --fftw --libxc --tric --dry-run
+tools/cp2k-dev configure --build-type Release --mpi --fftw --libxc --tric --mlir --setup-mlir
 
 # Read-only status and change-aware plan
 tools/cp2k-dev status
