@@ -13,7 +13,7 @@
 ! **************************************************************************************************
 MODULE qs_ot_minimizer
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE cp_array_utils,                  ONLY: cp_1d_r_p_type
 #endif
    USE cp_dbcsr_api,                    ONLY: dbcsr_add,&
@@ -33,7 +33,7 @@ MODULE qs_ot_minimizer
    USE preconditioner,                  ONLY: apply_preconditioner
    USE qs_ot,                           ONLY: qs_ot_get_derivative,&
                                               qs_ot_get_derivative_ref
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE qs_ot_mlir,                      ONLY: ot_mlir_cg_direction,&
                                               ot_mlir_compute_derivative,&
                                               ot_mlir_diis_step,&
@@ -70,7 +70,7 @@ CONTAINS
 !> \param qs_ot_env ...
 !> \param matrix_hc ...
 ! **************************************************************************************************
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    SUBROUTINE ot_mini(qs_ot_env, matrix_hc, scaling_factor)
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_hc
@@ -86,7 +86,7 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, nspin
       LOGICAL                                            :: do_ener, do_ks
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
 #endif
       REAL(KIND=dp)                                      :: tmp
@@ -102,7 +102,7 @@ CONTAINS
 
       ! compute the gradient for the variables x
       IF (.NOT. qs_ot_env(1)%energy_only) THEN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          mlir_handled = .FALSE.
          IF (PRESENT(scaling_factor) .AND. ot_mlir_session_is_active(qs_ot_env(1))) THEN
             CALL ot_mlir_compute_derivative(qs_ot_env, matrix_hc, scaling_factor, mlir_handled)
@@ -154,7 +154,7 @@ CONTAINS
                END IF
             END IF
          END DO
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          END IF
 #endif
       END IF
@@ -267,13 +267,13 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, nspin
       LOGICAL                                            :: do_ener, do_ks
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
 #endif
 
       CALL timeset(routineN, handle)
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       CALL ot_mlir_take_step(qs_ot_env, ds, mlir_handled)
       IF (mlir_handled) THEN
          CALL timestop(handle)
@@ -702,7 +702,7 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, itmp, k, n, nener, nspin
       LOGICAL                                            :: do_ener, do_ks
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
 #endif
       REAL(KIND=dp)                                      :: tmp
@@ -710,7 +710,7 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       CALL ot_mlir_sd_direction(qs_ot_env, mlir_handled)
       IF (mlir_handled) THEN
          CALL timestop(handle)
@@ -830,7 +830,7 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, itmp, k, n, nener, nspin
       LOGICAL                                            :: do_ener, do_ks
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
 #endif
       REAL(KIND=dp)                                      :: beta_pr, gnorm_cross, test_down, tmp
@@ -838,7 +838,7 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       CALL ot_mlir_cg_direction(qs_ot_env, mlir_handled)
       IF (mlir_handled) THEN
          CALL timestop(handle)
@@ -1024,7 +1024,7 @@ CONTAINS
       INTEGER                                            :: diis_bound, diis_m, handle, i, info, &
                                                             ispin, itmp, j, k, n, nener, nspin
       LOGICAL                                            :: do_ener, do_ks, do_ot_sd
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
 #endif
       REAL(KIND=dp)                                      :: overlap, tmp, tr_xnew_gx, tr_xold_gx
@@ -1032,7 +1032,7 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       CALL ot_mlir_diis_step(qs_ot_env, mlir_handled)
       IF (mlir_handled) THEN
          CALL timestop(handle)

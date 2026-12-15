@@ -143,7 +143,7 @@ MODULE qs_scf
    USE qs_ot,                           ONLY: qs_ot_new_preconditioner
    USE qs_ot_scf,                       ONLY: ot_scf_init,&
                                               ot_scf_read_input
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE qs_ot_mlir,                      ONLY: ot_mlir_session_is_active,&
                                               ot_mlir_session_set_active,&
                                               ot_mlir_session_sync_preconds,&
@@ -373,7 +373,7 @@ CONTAINS
       LOGICAL :: density_full_step, diis_step, do_kpoints, energy_only, exit_inner_loop, &
          exit_outer_loop, inner_loop_converged, internal_tblite_density_full_step, &
          internal_tblite_mixer, just_energy, outer_loop_converged, tblite_native_mixer
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_ot_ok
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: mo_derivs_mlir
 #endif
@@ -522,7 +522,7 @@ CONTAINS
             END IF
          END IF
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          IF (scf_env%method == ot_method_nr .AND. ASSOCIATED(scf_env%qs_ot_env) .AND. &
              (.NOT. do_kpoints) .AND. (.NOT. dft_control%restricted) .AND. &
              (.NOT. dft_control%roks) .AND. (.NOT. dft_control%low_spin_roks) .AND. &
@@ -554,7 +554,7 @@ CONTAINS
                                      calculate_forces=.FALSE.)
 
             ! print 'heavy weight' or relatively expensive quantities
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
             IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
                IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
                   IF (BTEST(cp_print_key_should_output(logger%iter_info, &
@@ -588,7 +588,7 @@ CONTAINS
             END IF
 
             ! Print requested MO information (can be computationally expensive with OT)
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
             IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
                IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
                   IF (BTEST(cp_print_key_should_output(logger%iter_info, &
@@ -658,7 +658,7 @@ CONTAINS
             ! In case we decide to exit we perform few more check to see if this one
             ! is really the last SCF step
             IF (exit_inner_loop) THEN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
                   IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
                      NULLIFY (mo_derivs_mlir)
@@ -709,7 +709,7 @@ CONTAINS
                   END IF
                ELSE IF (scf_env%method == ot_method_nr) THEN
                   ! With OT: provide the Kohn-Sham matrix for the calculation of the MO eigenvalues
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                   IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
                      IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
                         IF (BTEST(cp_print_key_should_output(logger%iter_info, &

@@ -44,7 +44,7 @@ MODULE preconditioner_solvers
    USE kinds,                           ONLY: dp
    USE message_passing,                 ONLY: mp_para_env_type
    USE preconditioner_types,            ONLY: preconditioner_type
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE qs_ot_mlir,                      ONLY: ot_mlir_hotelling_update,&
                                               ot_mlir_precond_invalidate
 #endif
@@ -163,7 +163,7 @@ CONTAINS
 
       CALL cp_fm_uplo_to_full(fm, fm_work)
       CALL cp_fm_release(fm_work)
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       CALL ot_mlir_precond_invalidate(preconditioner_env)
 #endif
 
@@ -210,7 +210,7 @@ CONTAINS
             CALL cp_fm_set_all(fm, alpha=0._dp, beta=1._dp)
          END IF
       END IF
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       CALL ot_mlir_precond_invalidate(preconditioner_env)
 #endif
 
@@ -231,7 +231,7 @@ CONTAINS
 
       INTEGER                                            :: handle
       LOGICAL                                            :: use_guess
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
 #endif
       REAL(KIND=dp)                                      :: filter_eps
@@ -256,7 +256,7 @@ CONTAINS
       ! Try to get a reasonbale guess for the filtering threshold
       filter_eps = 1.0_dp/preconditioner_env%condition_num*0.1_dp
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       mlir_handled = .FALSE.
       IF (use_guess) THEN
          CALL ot_mlir_hotelling_update(preconditioner_env, preconditioner_env%sparse_matrix, &
@@ -271,7 +271,7 @@ CONTAINS
       ! We don't need a high accuracy for the inverse so 0.4 is reasonable for convergence
       CALL invert_Hotelling(preconditioner_env%dbcsr_matrix, preconditioner_env%sparse_matrix, filter_eps*10.0_dp, &
                             use_inv_as_guess=use_guess, norm_convergence=0.4_dp, filter_eps=filter_eps)
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       END IF
 #endif
 

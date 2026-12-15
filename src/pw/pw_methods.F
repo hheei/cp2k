@@ -86,7 +86,7 @@ MODULE pw_methods
    PUBLIC :: pw_set, pw_truncated
    PUBLIC :: pw_scatter, pw_gather
    PUBLIC :: pw_copy_to_array, pw_copy_from_array
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    PUBLIC :: pw_mlir_xc_grad_spin_paired, pw_mlir_xc_div_spin_paired, &
              pw_mlir_xc_grad_rks, pw_mlir_xc_div_rks
 #endif
@@ -96,7 +96,7 @@ MODULE pw_methods
    INTEGER, PARAMETER, PUBLIC  ::  do_accurate_sum = 0, &
                                   do_standard_sum = 1
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    TYPE :: pw_mlir_mpi_ctx_t
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER :: rr_f => NULL(), sb_f => NULL()
       INTEGER(KIND=C_INT), ALLOCATABLE, DIMENSION(:)      :: bw_rc, bw_rd, bw_sc, bw_sd, &
@@ -129,7 +129,7 @@ MODULE pw_methods
          INTEGER(KIND=C_INT), VALUE                         :: negative, has_scale
          REAL(KIND=C_DOUBLE), VALUE                         :: scale
       END SUBROUTINE cp2k_pw_scatter_map_c1d
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       FUNCTION cp2k_mlir_pw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_is_enabled")
          IMPORT :: C_INT
          INTEGER(KIND=C_INT)                                :: res
@@ -1226,7 +1226,7 @@ CONTAINS
             my_allow_noncompatible_grids = .FALSE.
             IF (PRESENT(allow_noncompatible_grids)) my_allow_noncompatible_grids = allow_noncompatible_grids
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
             #:if kind == 'r3d' and kind2 == 'r3d'
             IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT) THEN
                IF (ASSOCIATED(pw1%pw_grid, pw2%pw_grid)) THEN
@@ -1307,7 +1307,7 @@ CONTAINS
 !$OMP END PARALLEL DO
                      END IF
                   ELSE IF ((pw1%pw_grid%id_nr == pw2%pw_grid%reference)) THEN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                      #:if kind == 'c1d' and kind2 == 'c1d'
                      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT) THEN
                         IF (ng > 0 .AND. my_alpha /= 0.0_dp) THEN
@@ -1355,7 +1355,7 @@ CONTAINS
                         END IF
                      END IF
                   ELSE IF ((pw2%pw_grid%id_nr == pw1%pw_grid%reference)) THEN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                      #:if kind == 'c1d' and kind2 == 'c1d'
                      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT) THEN
                         IF (ng > 0 .AND. my_alpha /= 0.0_dp) THEN
@@ -1912,7 +1912,7 @@ CONTAINS
                                           !..transform
                                           gscale = 1.0_dp
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                                              IF (.NOT. test .AND. &
                                                  pw_mlir_fft_c3d_c1d(FWFFT, pw1%pw_grid, c_in, grays, gscale)) THEN
                                                 CONTINUE
@@ -1923,7 +1923,7 @@ CONTAINS
                                                         pw1%pw_grid%para%bo, debug=test, &
                                                         yz_lin=pw1%pw_grid%para%yz_lin, &
                                                         yz_tile=pw1%pw_grid%para%yz_tile, scale_out=gscale)
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                                              END IF
 #endif
                                           ELSE
@@ -1943,7 +1943,7 @@ CONTAINS
                                              CALL pw_gpu_r3dc1d_3d_ps(pw1, pw2)
                                           ELSE
 #endif
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                                              IF (.NOT. test .AND. pw1%pw_grid%para%ray_distribution .AND. &
                                                  pw_mlir_fft_r3d_c1d(FWFFT, pw1%pw_grid, pw1%array, pw2%array)) THEN
                                                 CALL timestop(handle)
@@ -1988,7 +1988,7 @@ CONTAINS
                                           c_in => pw2%array
                                           !..transform
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                                              IF (.NOT. test .AND. &
                                                  pw_mlir_fft_c3d_c1d(BWFFT, pw1%pw_grid, c_in, grays)) THEN
                                                 CONTINUE
@@ -1999,7 +1999,7 @@ CONTAINS
                                                         pw1%pw_grid%para%bo, debug=test, &
                                                         yz_lin=pw1%pw_grid%para%yz_lin, &
                                                         yz_tile=pw1%pw_grid%para%yz_tile)
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                                              END IF
 #endif
                                           ELSE
@@ -2015,7 +2015,7 @@ CONTAINS
                                              CALL pw_gpu_c1dr3d_3d_ps(pw1, pw2)
                                           ELSE
 #endif
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                                              IF (.NOT. test .AND. pw1%pw_grid%para%ray_distribution .AND. &
                                                  pw_mlir_fft_r3d_c1d(BWFFT, pw1%pw_grid, pw2%array, pw1%array)) THEN
                                                 CALL timestop(handle)
@@ -2652,7 +2652,7 @@ CONTAINS
                      CPASSERT(idir >= 1 .AND. idir <= 3)
                      CPASSERT(ASSOCIATED(pw_in%pw_grid, pw_out%pw_grid))
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. SIZE(pw_out%array) > 0) THEN
                         CALL cp2k_mlir_pw_derive_strided(SIZE(pw_out%array, KIND=C_INT64_T), &
                                                          INT(idir - 1, KIND=C_INT), &
@@ -2700,7 +2700,7 @@ CONTAINS
                      CPASSERT(idir >= 1 .AND. idir <= 3)
                      CPASSERT(ASSOCIATED(pw_in%pw_grid, pw_out%pw_grid))
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. SIZE(pw_out%array) > 0) THEN
                         IF (alpha /= 0.0_dp) THEN
                            CALL cp2k_mlir_pw_derive_strided(SIZE(pw_out%array, KIND=C_INT64_T), &
@@ -3057,9 +3057,9 @@ CONTAINS
                      END IF
                   END SUBROUTINE pw_axpy_r1d
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 ! **************************************************************************************************
-!> \brief Ensure Region 5 C/FFTW3 distributed plane-FFT plan handle for a PW grid.
+!> \brief Ensure C/FFTW3 distributed plane-FFT plan handle for a PW grid.
 !>        All eligibility checks use global grid/FFT config so MPI ranks never diverge.
 ! **************************************************************************************************
                   FUNCTION pw_mlir_plan_get(pw_grid, want_half, is_half) RESULT(plan_h)
@@ -3166,7 +3166,7 @@ CONTAINS
                   END SUBROUTINE pw_mlir_mpi_release
 
 ! **************************************************************************************************
-!> \brief Region 5 distributed real 3D FFT (true 2x1D R2C/C2R + half-Z MPI/X-FFT + fused gather/scatter).
+!> \brief Distributed real 3D FFT (true 2x1D R2C/C2R + half-Z MPI/X-FFT + fused gather/scatter).
 ! **************************************************************************************************
                   FUNCTION pw_mlir_fft_r3d_c1d(fsign, pw_grid, r3d, pw_c1d) RESULT(done)
                      INTEGER, INTENT(IN)                                :: fsign
@@ -3231,7 +3231,7 @@ CONTAINS
                   END FUNCTION pw_mlir_fft_r3d_c1d
 
 ! **************************************************************************************************
-!> \brief Region 5 distributed complex 3D FFT (cache-local 2x1D C2C + adaptive X-FFT).
+!> \brief Distributed complex 3D FFT (cache-local 2x1D C2C + adaptive X-FFT).
 ! **************************************************************************************************
                   FUNCTION pw_mlir_fft_c3d_c1d(fsign, pw_grid, c3d, gin, scale_out) RESULT(done)
                      INTEGER, INTENT(IN)                                :: fsign
@@ -3297,7 +3297,7 @@ CONTAINS
                   END FUNCTION pw_mlir_fft_c3d_c1d
 
 ! **************************************************************************************************
-!> \brief Region 5 fused ray-space spin-paired XC gradient (zero tmp_c/tmp_g/z_g/gather/scatter!).
+!> \brief Fused ray-space spin-paired XC gradient (zero tmp_c/tmp_g/z_g/gather/scatter).
 ! **************************************************************************************************
                   FUNCTION pw_mlir_xc_grad_spin_paired(pw_grid, rho_ra, rho_rb, b_vec, nyq, &
                                                        drho_a, drho_b) RESULT(done)
@@ -3356,7 +3356,7 @@ CONTAINS
                   END FUNCTION pw_mlir_xc_grad_spin_paired
 
 ! **************************************************************************************************
-!> \brief Region 5 fused ray-space spin-paired XC divergence (plain, scaled, or post-LibXC LSD).
+!> \brief Fused ray-space spin-paired XC divergence (plain, scaled, or post-LibXC LSD).
 ! **************************************************************************************************
                   FUNCTION pw_mlir_xc_div_spin_paired(pw_grid, mode, b_vec, nyq, &
                                                       a1, a2, a3, b1, b2, b3, sa, sb, &
@@ -3450,7 +3450,7 @@ CONTAINS
                   END FUNCTION pw_mlir_xc_div_spin_paired
 
 ! **************************************************************************************************
-!> \brief Region 7 fused ray-space RKS XC gradient (Half-Z R2C/C2R, zero tmp_g, fused norm_drho!).
+!> \brief Fused ray-space RKS XC gradient (Half-Z R2C/C2R, zero tmp_g, fused norm_drho).
 ! **************************************************************************************************
                   FUNCTION pw_mlir_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, b_vec, nyq, &
                                                drho, norm_drho, has_tot, tx, ty, tz) RESULT(done)
@@ -3546,7 +3546,7 @@ CONTAINS
                   END FUNCTION pw_mlir_xc_grad_rks
 
 ! **************************************************************************************************
-!> \brief Region 7 fused ray-space RKS XC divergence (Half-Z R2C/C2R, zero tmp_g/vxc_g/pw_axpy!).
+!> \brief Fused ray-space RKS XC divergence (Half-Z R2C/C2R, zero tmp_g/vxc_g/pw_axpy).
 ! **************************************************************************************************
                   FUNCTION pw_mlir_xc_div_rks(pw_grid, mode, b_vec, nyq, &
                                               d1, d2, d3, vxc_r, &

@@ -6,9 +6,9 @@
 !--------------------------------------------------------------------------------------------------!
 
 ! **************************************************************************************************
-!> \brief CP2K MLIR Pilot — Region 6 (SCF / OT / Preconditioner) Fortran Bridge
-!>        Isolated behind #if defined(__MLIR_PILOT); compiles as zero-overhead fallback stubs
-!>        when -DCP2K_USE_MLIR_PILOT=OFF.
+!> \brief CP2K MLIR — SCF / OT / Preconditioner Fortran Bridge
+!>        Isolated behind #if defined(__MLIR); compiles as zero-overhead fallback stubs
+!>        when -DCP2K_USE_MLIR=OFF.
 ! **************************************************************************************************
 MODULE qs_ot_mlir
    USE cp_array_utils,                  ONLY: cp_1d_r_p_type
@@ -63,7 +63,7 @@ MODULE qs_ot_mlir
    PUBLIC :: ot_mlir_compute_dm
    PUBLIC :: ot_mlir_sync_to_dbcsr
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    INTEGER(C_INT), PARAMETER :: CP2K_MLIR_OT_PRECOND_NONE = 0_C_INT
    INTEGER(C_INT), PARAMETER :: CP2K_MLIR_OT_PRECOND_SINGLE = 1_C_INT
    INTEGER(C_INT), PARAMETER :: CP2K_MLIR_OT_PRECOND_ALL = 2_C_INT
@@ -332,7 +332,7 @@ MODULE qs_ot_mlir
 
 CONTAINS
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 ! **************************************************************************************************
 !> \brief Release heap storage owned by a dbcsr_blocks_t descriptor.
 ! **************************************************************************************************
@@ -445,7 +445,7 @@ CONTAINS
    SUBROUTINE ot_mlir_precond_invalidate(preconditioner_env)
       TYPE(preconditioner_type), INTENT(INOUT)           :: preconditioner_env
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (C_ASSOCIATED(preconditioner_env%mlir_ot_precond)) THEN
          CALL cp2k_mlir_ot_precond_destroy(preconditioner_env%mlir_ot_precond)
       END IF
@@ -462,7 +462,7 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: nmo_k
       LOGICAL, INTENT(OUT)                               :: ok
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle, nao, nbr, nocc
       INTEGER(C_INT)                                     :: f_comm, kind_c, res
       INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: rbs_c
@@ -554,7 +554,7 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: norm_convergence
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle, nao, nbr
       INTEGER(C_INT)                                     :: f_comm, res, ug_c
       INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: rbs_c
@@ -616,7 +616,7 @@ CONTAINS
       TYPE(dbcsr_type), POINTER                          :: matrix_s
       LOGICAL, INTENT(OUT)                               :: ok
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, k, nao, nbr, nspin
       INTEGER(C_INT)                                     :: f_comm, meth_id, occ_prec_c, res, &
                                                             safer_c, unit_m_c
@@ -732,7 +732,7 @@ CONTAINS
       TYPE(qs_ot_type), INTENT(INOUT)                    :: qs_ot_env
       LOGICAL, INTENT(IN)                                :: active
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (C_ASSOCIATED(qs_ot_env%mlir_ot_session)) THEN
          CALL cp2k_mlir_ot_session_set_active(qs_ot_env%mlir_ot_session, &
                                               MERGE(1_C_INT, 0_C_INT, active))
@@ -750,7 +750,7 @@ CONTAINS
       TYPE(qs_ot_type), INTENT(IN)                       :: qs_ot_env
       LOGICAL                                            :: res
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       res = .FALSE.
       IF (C_ASSOCIATED(qs_ot_env%mlir_ot_session)) THEN
          res = (cp2k_mlir_ot_session_is_active(qs_ot_env%mlir_ot_session) /= 0_C_INT)
@@ -769,7 +769,7 @@ CONTAINS
       TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
       LOGICAL, INTENT(OUT)                               :: ok
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: ispin, k, nspin
       LOGICAL                                            :: pc_ok
       TYPE(C_PTR)                                        :: sess
@@ -809,7 +809,7 @@ CONTAINS
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: ks_matrix
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, nspin
       INTEGER(C_INT)                                     :: res
       LOGICAL                                            :: ok
@@ -857,7 +857,7 @@ CONTAINS
       TYPE(cp_1d_r_p_type), DIMENSION(:), INTENT(IN)     :: scaling_factor
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, nspin
       INTEGER(C_INT)                                     :: res, udx_c
       LOGICAL                                            :: ok
@@ -918,7 +918,7 @@ CONTAINS
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: diter, is_sd, ld, negp, res, sing
       REAL(C_DOUBLE)                                     :: delta_c, gnorm_c, grad_c
@@ -957,7 +957,7 @@ CONTAINS
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: negp, res
       REAL(C_DOUBLE)                                     :: delta_c, gnorm_c, gnorm_old_c, grad_c
@@ -994,7 +994,7 @@ CONTAINS
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: negp, res, udx_c
       REAL(C_DOUBLE)                                     :: delta_c, gnorm_c, grad_c
@@ -1029,7 +1029,7 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: ds
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
       IF (.NOT. ot_mlir_session_is_active(qs_ot_env(1))) RETURN
@@ -1050,7 +1050,7 @@ CONTAINS
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, nspin
       INTEGER(C_INT)                                     :: res
 
@@ -1085,7 +1085,7 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(INOUT)                    :: density_matrix
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: res, unif_c
       LOGICAL                                            :: ok
@@ -1129,7 +1129,7 @@ CONTAINS
       TYPE(dbcsr_p_type), DIMENSION(:), OPTIONAL, &
          POINTER                                         :: mo_derivs
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, nspin
       INTEGER(C_INT)                                     :: res
       LOGICAL                                            :: ok

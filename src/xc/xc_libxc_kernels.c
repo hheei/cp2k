@@ -12,10 +12,10 @@
  *
  *        Gated strictly on compile-time AND runtime LibXC version 7.0.0, exact
  *        default thresholds, and exact default external parameters. When built
- *        with __MLIR_PILOT, the hot interior domain delegates to target-agnostic
+ *        with __MLIR, the hot interior domain delegates to target-agnostic
  *        AOT MLIR kernels (xc_libxc_kernels_mlir.o via mlir_math_ops) and falls
  *        back to real LibXC xc_lda_exc_vxc / xc_gga_exc_vxc on edge/vacuum
- *        lanes. When built without __MLIR_PILOT (or CP2K_MLIR_XC=0), calls
+ *        lanes. When built without __MLIR (or CP2K_MLIR_XC=0), calls
  *        LibXC directly.
  ******************************************************************************/
 
@@ -37,7 +37,7 @@
 #endif
 #endif
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 #include "cp2k_xc_c_api.h"
 #endif
 
@@ -157,7 +157,7 @@ void cp2k_libxc_destroy(void *func_ptr) {
   }
 }
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 static void xc_lda_fallback_cb(const void *func_ptr, size_t np,
                                const double *rho, double *zk, double *vrho) {
   xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
@@ -195,12 +195,12 @@ void cp2k_libxc_test_pow_m08(const size_t n, const double *x, double *out) {
 }
 
 /*******************************************************************************
- * \brief XC_LDA_C_PW (id=12) UKS exc+vxc kernel (LibXC 7.0.0 + MLIR pilot).
+ * \brief XC_LDA_C_PW (id=12) UKS exc+vxc kernel (LibXC 7.0.0 + MLIR).
  ******************************************************************************/
 void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
                                      const double *rho, double *zk,
                                      double *vrho) {
-#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR_PILOT)
+#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
   if (cp2k_mlir_xc_is_enabled()) {
     cp2k_mlir_xc_lda_c_pw_pol_fast(func_ptr, np, rho, zk, vrho,
                                    xc_lda_fallback_cb);
@@ -225,7 +225,7 @@ void cp2k_libxc_gga_x_optb86b_pol_exc_vxc(const void *func_ptr, const size_t np,
                                           const double *rho,
                                           const double *sigma, double *zk,
                                           double *vrho, double *vsigma) {
-#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR_PILOT)
+#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
   if (cp2k_mlir_xc_is_enabled()) {
     cp2k_mlir_xc_gga_x_optb86b_pol_fast(func_ptr, np, rho, sigma, zk, vrho,
                                         vsigma, xc_gga_fallback_cb);

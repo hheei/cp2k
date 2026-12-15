@@ -2,7 +2,7 @@
 
 Engineering practices for this research-oriented CP2K fork. Consult relevant sections selectively rather than treating this document as a procedural checklist.
 
-**Documentation split:** [AGENTS.md](AGENTS.md) holds durable principles and workspace guardrails · [DEVELOP.md](DEVELOP.md) *(this file)* covers actionable architecture, numerical, compiler, performance, and validation practices · [docs/development/engineering-knowledge-handbook.md](docs/development/engineering-knowledge-handbook.md) synthesizes cross-round subsystem maps, mathematical contracts, failed-approach lessons, representative benchmarks, and remaining debt · [docs/development/cp2k-dev.md](docs/development/cp2k-dev.md) documents the development CLI · [experimental/mlir-pilot/README.md](experimental/mlir-pilot/README.md) and `experimental/mlir-pilot/*-report.md` retain active MLIR CLI entry points and original milestone provenance.
+**Documentation split:** [AGENTS.md](AGENTS.md) holds durable principles and workspace guardrails · [DEVELOP.md](DEVELOP.md) *(this file)* covers actionable architecture, numerical, compiler, performance, and validation practices · [docs/development/engineering-knowledge-handbook.md](docs/development/engineering-knowledge-handbook.md) synthesizes subsystem maps, mathematical contracts, failed-approach lessons, representative benchmarks, and remaining debt · [docs/development/cp2k-dev.md](docs/development/cp2k-dev.md) documents the development CLI · [mlir/README.md](mlir/README.md) and `mlir/reports/*.md` retain active MLIR CLI entry points and benchmark/numerical reports.
 
 ## Architecture & Code Modernization
 
@@ -15,8 +15,8 @@ Modernize incrementally alongside optimization so maintainability improves witho
 - **Unified runtime & subsystem ownership**:
   - `src/common/cp2k_hpc_runtime.hpp` is 100% third-party-header-free C++20 (`CachedEnvFlag`, `parse_env_int`, `parallel_range`, `parallel_tile`, `AlignedBuf<T>`, weak-symbol `OpenBlasSingleThreadGuard`; never include `<fftw3.h>` or `<mpi.h>` here).
   - `src/common/cp2k_hpc_mpi.hpp` (`MpiComm`, with serial fallback when `!__parallel`) is opt-in for distributed subsystems (currently `src/ot/`).
-  - Production C++20 subsystems live in `src/ot/`, `src/pw/` (owns FFTW3 RAII under `CP2K_PW_HAVE_FFTW_THREADS`), `src/xc/`, and `src/aobasis/` (portable zero-intrinsic C++20 `Vec8` VRR/HRR + factorized PPNL), with active `vdW` and `Grid` bridges in `experimental/mlir-pilot/csrc/`.
-  - Keep `-DCP2K_USE_MLIR_PILOT=OFF` (the default) building cleanly with zero Python/MLIR dependencies and zero warnings; expose single-binary runtime attribution switches (`CP2K_MLIR_{CORE,OT,PW,GRID,XC,VDW}=0|1`) backed by lock-free `CachedEnvFlag`.
+  - Production C++20 subsystems live in `src/ot/`, `src/pw/` (owns FFTW3 RAII under `CP2K_PW_HAVE_FFTW_THREADS`), `src/xc/`, and `src/aobasis/` (portable zero-intrinsic C++20 `Vec8` VRR/HRR + factorized PPNL), with active `vdW` and `Grid` bridges in `mlir/csrc/`.
+  - Keep `-DCP2K_USE_MLIR=OFF` (the default) building cleanly with zero Python/MLIR dependencies and zero warnings; expose single-binary runtime attribution switches (`CP2K_MLIR_{CORE,OT,PW,GRID,XC,VDW}=0|1`) backed by lock-free `CachedEnvFlag`.
 
 | Layer | Primary Responsibility |
 | --- | --- |
@@ -41,10 +41,10 @@ Scientific correctness is evaluated against mathematics and physics, not bit-for
 ## Compiler & MLIR Infrastructure
 
 - Separate mathematical semantics from execution strategies (Payloads / Transforms / Pipelines / Targets) so optimizations remain reusable across kernels and hardware.
-- **MLIR Python bindings AOT stack** (`experimental/mlir-pilot/schedule-library/`):
+- **MLIR Python bindings AOT stack** (`mlir/schedule-library/`):
   - **Single payload registry & IR-derived ABI**: Register payloads once in `registry.py` (`PayloadSpec`) to drive AOT `.o` compilation, the 4-target verification matrix (`verify_schedule_library.sh`), CMake `manifest`, and generated `cp2k_mlir_kernels_abi.h`. Production C++ must `#include "cp2k_mlir_kernels_abi.h"` directly with `static_assert` tile/batch guards—do not duplicate manual `extern "C"` prototypes or maintain transitional ELF aliases.
   - **Structured IR, shared math, & schedule contracts**: Construct IR via official upstream `mlir.ir` Python bindings (`mlir_ir.py`, shared FP64 transcendentals in `mlir_math_ops.py`, and pre-transform `PatternContract` validation in `schedules.py`). Keep cross-subsystem vector primitives in `linalg_kernels` (`linalg_*`).
-  - **Reproducible build-time toolchain**: Pin Python + MLIR bindings in `experimental/mlir-pilot/toolchain/pixi.{toml,lock}` (provisioned once outside worktrees under `<cp2k-root>/dependencies/mlir-20-python`, resolved with prefix coherence via `toolchain.py`; zero runtime Python dependency in `cp2k.psmp`).
+  - **Reproducible build-time toolchain**: Pin Python + MLIR bindings in `mlir/toolchain/pixi.{toml,lock}` (provisioned once outside worktrees under `<cp2k-root>/dependencies/mlir-20-python`, resolved with prefix coherence via `toolchain.py`; zero runtime Python dependency in `cp2k.psmp`).
 - **MLIR vs. C++20 boundary**: Use MLIR for fused elementwise chains, SIMD transcendentals, dense contractions, and masked dynamic-span kernels; keep short irregular recurrences and L1-resident factorized contractions (e.g., Core PPL VRR/HRR and PPNL) in portable zero-intrinsic C++20 where external kernel calls or bufferization copies degrade performance.
 - Prefer upstream MLIR dialects and established libraries (MPI, FFTW, DBCSR, LIBXSMM); introduce custom dialects or hand-tuned intrinsics only when profiling proves a real hardware gap.
 - Prefer AOT compilation for production integration; target CPU-production while maintaining GPU-aware PTX verification (`sm_80`) without premature CUDA runtime coupling.
@@ -65,10 +65,10 @@ Use the lowest-cost tool sufficient to answer the current technical question; ke
 
 | Goal | Preferred Tools |
 | --- | --- |
-| MLIR IR & multi-target AOT | `experimental/mlir-pilot/schedule-library/verify_schedule_library.sh` (`64/64` 4-target matrix, 0 allocs/libm) |
-| Subsystem legality & ABI | `experimental/mlir-pilot/scripts/run_legality_tests.sh` (`10/10` ASan+UBSan+MPI suites incl. 113-bit quad-precision/FD `test_math_accuracy`, `-Werror`) |
+| MLIR IR & multi-target AOT | `mlir/schedule-library/verify_schedule_library.sh` (`64/64` 4-target matrix, 0 allocs/libm) |
+| Subsystem legality & ABI | `mlir/scripts/run_legality_tests.sh` (`10/10` ASan+UBSan+MPI suites incl. 113-bit quad-precision/FD `test_math_accuracy`, `-Werror`) |
 | Numerical correctness | Native unit tests, targeted CP2K regtests (`tools/cp2k-dev quick` / `check` / `test <domain>`) |
-| Opt-in build hygiene | Verify `-DCP2K_USE_MLIR_PILOT=OFF` builds cleanly without Python/MLIR dependencies |
+| Opt-in build hygiene | Verify `-DCP2K_USE_MLIR=OFF` builds cleanly without Python/MLIR dependencies |
 | Memory safety & UB | `--build-profile sanitize` (ASan + UBSan, ~2×), `--build-profile debug` (Fortran bounds/recursion checks) |
 | Memory footprint | `/usr/bin/time -v` (`tools/cp2k-dev profile --tool time`) |
 | Hotspots & hardware counters | CP2K internal timers (`tools/cp2k-dev profile`), `perf stat` / `perf record` (with `--build-profile profile`) |

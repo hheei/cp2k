@@ -16,7 +16,7 @@
 !> \author JGH (18-Mar-2001)
 ! **************************************************************************************************
 MODULE realspace_grid_types
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
                                               C_INT
 #endif
@@ -146,7 +146,7 @@ MODULE realspace_grid_types
       REAL(KIND=dp), DIMENSION(:), ALLOCATABLE :: halo_scratch
       LOGICAL :: halo_scratch_in_use = .FALSE.
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       ! Persistent flat send/recv workspace for rs <-> pw redistribution (Region 5).
       REAL(KIND=dp), DIMENSION(:), ALLOCATABLE :: rs2pw_buf_scratch
       LOGICAL :: rs2pw_buf_in_use = .FALSE.
@@ -154,7 +154,7 @@ MODULE realspace_grid_types
 
    END TYPE realspace_grid_desc_type
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    INTERFACE
       FUNCTION cp2k_mlir_pw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_is_enabled")
          IMPORT :: C_INT
@@ -1129,7 +1129,7 @@ CONTAINS
       IF (.NOT. in_use) THEN
          IF (ALLOCATED(desc%halo_scratch)) DEALLOCATE (desc%halo_scratch)
       END IF
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       in_use = in_use .OR. desc%rs2pw_buf_in_use
       IF (.NOT. desc%rs2pw_buf_in_use) THEN
          IF (ALLOCATED(desc%rs2pw_buf_scratch)) DEALLOCATE (desc%rs2pw_buf_scratch)
@@ -1277,7 +1277,7 @@ CONTAINS
       IF (my_id < num_threads) THEN
          z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
          z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
             CALL cp2k_mlir_unpack_add_3d_box_dp(src(:, :, INT(z_lo):INT(z_hi)), dst, &
                                                 INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
@@ -1293,7 +1293,7 @@ CONTAINS
                dst(lb(1):ub(1), y, z) = dst(lb(1):ub(1), y, z) + src(lb(1):ub(1), y, z)
             END DO
          END DO
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          END IF
 #endif
       END IF
@@ -1381,7 +1381,7 @@ CONTAINS
                                                             lb_send_up, ub_recv_down, ub_recv_up, &
                                                             ub_send_down, ub_send_up
       LOGICAL                                            :: self_direct, use_halo_scratch, z_direct
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: use_flat_rs2pw
       INTEGER(KIND=int_8)                                :: flat_off, tot_r_sz, tot_s_sz
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: flat_buf
@@ -1644,7 +1644,7 @@ CONTAINS
       ALLOCATE (send_bufs(0:rs%desc%group_size - 1))
       ALLOCATE (recv_bufs(0:rs%desc%group_size - 1))
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       use_flat_rs2pw = .FALSE.
       NULLIFY (flat_buf)
       IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
@@ -1699,7 +1699,7 @@ CONTAINS
             NULLIFY (recv_bufs(i)%array)
          END IF
       END DO
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       END IF
 #endif
 
@@ -1760,7 +1760,7 @@ CONTAINS
       DEALLOCATE (recv_reqs)
       DEALLOCATE (send_reqs)
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (use_flat_rs2pw) THEN
          DO i = 0, rs%desc%group_size - 1
             NULLIFY (send_bufs(i)%array)
@@ -1780,7 +1780,7 @@ CONTAINS
             DEALLOCATE (recv_bufs(i)%array)
          END IF
       END DO
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       END IF
 #endif
 
@@ -1831,7 +1831,7 @@ CONTAINS
       nx = x2 - x1 + 1
       ny = y2 - y1 + 1
       IF (nx <= 0 .OR. ny <= 0 .OR. z2 < z1) RETURN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
          CALL cp2k_mlir_pack_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
                                        INT(x1 - lb1, KIND=C_INT), INT(y1 - lb2, KIND=C_INT), &
@@ -1876,7 +1876,7 @@ CONTAINS
       nx = x2 - x1 + 1
       ny = y2 - y1 + 1
       IF (nx <= 0 .OR. ny <= 0 .OR. z2 < z1) RETURN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
          CALL cp2k_mlir_unpack_3d_box_dp(buf, dst, INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
                                          INT(x1 - lb1, KIND=C_INT), INT(y1 - lb2, KIND=C_INT), &
@@ -1932,7 +1932,7 @@ CONTAINS
                                                             lb_send_up, ub_recv_down, ub_recv_up, &
                                                             ub_send_down, ub_send_up
       LOGICAL                                            :: self_direct, use_halo_scratch, z_direct
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: use_flat_rs2pw
       INTEGER(KIND=int_8)                                :: flat_off, tot_r_sz, tot_s_sz
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: flat_buf
@@ -1972,7 +1972,7 @@ CONTAINS
       ALLOCATE (send_bufs(0:rs%desc%group_size - 1))
       ALLOCATE (recv_bufs(0:rs%desc%group_size - 1))
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       use_flat_rs2pw = .FALSE.
       NULLIFY (flat_buf)
       IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
@@ -2027,7 +2027,7 @@ CONTAINS
             NULLIFY (recv_bufs(i)%array)
          END IF
       END DO
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       END IF
 #endif
 
@@ -2088,7 +2088,7 @@ CONTAINS
       DEALLOCATE (recv_reqs)
       DEALLOCATE (send_reqs)
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (use_flat_rs2pw) THEN
          DO i = 0, rs%desc%group_size - 1
             NULLIFY (send_bufs(i)%array)
@@ -2108,7 +2108,7 @@ CONTAINS
             DEALLOCATE (recv_bufs(i)%array)
          END IF
       END DO
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       END IF
 #endif
 

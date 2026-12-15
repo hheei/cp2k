@@ -12,7 +12,7 @@
 !> \author fawzi
 ! **************************************************************************************************
 MODULE xc_rho_set_types
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE ISO_C_BINDING, ONLY: C_DOUBLE, &
                             C_INT, &
                             C_INT64_T
@@ -37,7 +37,7 @@ MODULE xc_rho_set_types
                                   xc_rho_cflags_type
    USE xc_util, ONLY: xc_pw_can_spin_pair, &
                       xc_pw_gradient, &
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                       xc_pw_gradient_rks_ray, &
 #endif
                       xc_pw_gradient_spin_paired, &
@@ -54,7 +54,7 @@ MODULE xc_rho_set_types
    PUBLIC :: xc_rho_set_create, xc_rho_set_release, &
              xc_rho_set_update, xc_rho_set_get, xc_rho_set_recover_pw
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    INTERFACE
       FUNCTION cp2k_mlir_xc_is_enabled() RESULT(res) &
          BIND(C, name="cp2k_mlir_xc_is_enabled")
@@ -637,7 +637,7 @@ CONTAINS
 !>        arrays of rho_r instead of copies (owns false). Only for a rho set that is
 !>        released while rho_r is unchanged and that nobody writes to. Defaults to false.
 ! **************************************************************************************************
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          SUBROUTINE xc_rho_set_update(rho_set, rho_r, rho_g, tau, needs, &
                                       xc_deriv_method_id, xc_rho_smooth_id, pw_pool, spinflip, borrow_rho_r, &
                                       drho_tot)
@@ -653,7 +653,7 @@ CONTAINS
             INTEGER, INTENT(IN)                                :: xc_deriv_method_id, xc_rho_smooth_id
             TYPE(pw_pool_type), POINTER                        :: pw_pool
             LOGICAL, OPTIONAL                                  :: spinflip, borrow_rho_r
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
             REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
                INTENT(INOUT), OPTIONAL                         :: drho_tot
 #endif
@@ -661,7 +661,7 @@ CONTAINS
             REAL(KIND=dp), PARAMETER                           :: f13 = (1.0_dp/3.0_dp)
 
             INTEGER                                            :: i, idir, ispin, j, k, nspins
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
             INTEGER(KIND=int_8)                                :: npts
             LOGICAL                                            :: mlir_grad_done, rks_norm_done, &
                                                                   rks_ray_grad_done, want_drho_tot
@@ -735,7 +735,7 @@ CONTAINS
                CALL pw_pool%create_pw(tmp_g)
             END IF
             pair_grad = .FALSE.
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
             rks_ray_grad_done = .FALSE.
             rks_norm_done = .FALSE.
 #endif
@@ -787,7 +787,7 @@ CONTAINS
                      DO idir = 1, 3
                         CALL pw_pool%create_pw(drho_r(idir, ispin))
                      END DO
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                      rks_ray_grad_done = .FALSE.
                      IF (nspins == 1 .AND. (.NOT. do_sf) .AND. (.NOT. needs_laplace) .AND. &
                          (xc_deriv_method_id == xc_deriv_pw) .AND. &
@@ -847,7 +847,7 @@ CONTAINS
                      IF (xc_deriv_method_id /= xc_deriv_pw) THEN
                         CALL pw_spline_scale_deriv(drho_r(:, ispin))
                      END IF
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                      END IF
 #endif
 
@@ -883,7 +883,7 @@ CONTAINS
                      rho_set%has%rho = .TRUE.
                   END IF
                   IF (needs%norm_drho) THEN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                      IF (.NOT. rks_norm_done) THEN
                      CALL pw_pool%create_cr3d(rho_set%norm_drho)
                      IF (cp2k_mlir_xc_is_enabled() /= 0_C_INT) THEN
@@ -1033,7 +1033,7 @@ CONTAINS
                   rho_set%owns%rho_spin_1_3 = .TRUE.
                   rho_set%has%rho_spin_1_3 = .TRUE.
                END IF
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                mlir_grad_done = .FALSE.
                IF (needs%norm_drho_spin .AND. (cp2k_mlir_xc_is_enabled() /= 0_C_INT)) THEN
                   CALL pw_pool%create_cr3d(rho_set%norm_drhoa)
@@ -1115,7 +1115,7 @@ CONTAINS
                   rho_set%owns%rho_spin = .NOT. borrow
                   rho_set%has%rho_spin = .TRUE.
                END IF
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                IF (needs%norm_drho_spin .AND. (.NOT. mlir_grad_done)) THEN
 #else
                IF (needs%norm_drho_spin) THEN

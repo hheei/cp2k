@@ -143,9 +143,8 @@ option(CP2K_USE_SPGLIB "Enable Spglib support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_TREXIO "Enable TREXIO support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_VORI "Enable Libvori support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_TRIC "Enable native TRIC geometry/cell optimizer support" OFF)
-option(CP2K_USE_MLIR_PILOT
-       "Enable experimental MLIR AOT optimization-island pilot (non-local vdW)"
-       OFF)
+option(CP2K_USE_MLIR
+       "Enable MLIR AOT compiler and accelerated C++20 subsystems" OFF)
 option(CP2K_USE_CRAY_PM_ENERGY "Enable Cray PM energy framework" OFF)
 option(BUILD_SHARED_LIBS "Build CP2K shared library" ON)
 option(
@@ -1017,12 +1016,11 @@ if(CP2K_USE_TRIC)
   endif()
   add_subdirectory(plugins/tric)
 endif()
-if(CP2K_USE_MLIR_PILOT)
-  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/experimental/mlir-pilot/CMakeLists.txt")
-    message(
-      FATAL_ERROR "CP2K_USE_MLIR_PILOT=ON requires experimental/mlir-pilot/CMakeLists.txt.")
+if(CP2K_USE_MLIR)
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mlir/CMakeLists.txt")
+    message(FATAL_ERROR "CP2K_USE_MLIR=ON requires mlir/CMakeLists.txt.")
   endif()
-  add_subdirectory(experimental/mlir-pilot)
+  add_subdirectory(mlir)
 endif()
 add_subdirectory(src)
 
@@ -1260,10 +1258,10 @@ if(CP2K_USE_TRIC)
   message("  - TRIC\n"
           "    - Target: cp2k::tric (in-tree plugins/tric)\n")
 endif()
-if(CP2K_USE_MLIR_PILOT)
-  message("  - MLIR Pilot (experimental)\n"
-          "    - Target: cp2k::mlir_pilot (experimental/mlir-pilot)\n"
-          "    - Schedule Target: ${CP2K_MLIR_PILOT_TARGET} (mcpu=${CP2K_MLIR_PILOT_MCPU})\n")
+if(CP2K_USE_MLIR)
+  message("  - MLIR\n"
+          "    - Target: cp2k::mlir (in-tree mlir/)\n"
+          "    - Schedule Target: ${CP2K_MLIR_TARGET} (mcpu=${CP2K_MLIR_MCPU})\n")
 endif()
 
 message(
@@ -1400,8 +1398,8 @@ endif()
 if(NOT CP2K_USE_TRIC)
   message("  - TRIC")
 endif()
-if(NOT CP2K_USE_MLIR_PILOT)
-  message("  - MLIR Pilot")
+if(NOT CP2K_USE_MLIR)
+  message("  - MLIR")
 endif()
 
 message(

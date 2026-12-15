@@ -19,7 +19,7 @@
 !> \author fawzi
 ! **************************************************************************************************
 MODULE xc_pbe
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE ISO_C_BINDING, ONLY: C_DOUBLE, &
                             C_INT, &
                             C_INT64_T
@@ -60,7 +60,7 @@ MODULE xc_pbe
 
    PUBLIC :: pbe_lda_info, pbe_lsd_info, pbe_lda_eval, pbe_lsd_eval
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    INTERFACE
       FUNCTION cp2k_mlir_xc_is_enabled() RESULT(res) &
          BIND(C, name="cp2k_mlir_xc_is_enabled")
@@ -329,7 +329,7 @@ CONTAINS
       INTEGER                                            :: handle, npoints, param
       INTEGER, DIMENSION(2, 3)                           :: bo
       REAL(kind=dp)                                      :: epsilon_rho, scale_ec, scale_ex
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       REAL(kind=dp)                                      :: beta_m, kappa_m, mu_m
 #endif
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER :: dummy, e_0, e_ndrho, &
@@ -402,7 +402,7 @@ CONTAINS
       CALL section_vals_val_get(pbe_params, "scale_x", r_val=scale_ex)
       CALL section_vals_val_get(pbe_params, "parametrization", i_val=param)
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (cp2k_mlir_xc_is_enabled() /= 0_C_INT .AND. &
           (grad_deriv == 0 .OR. grad_deriv == 1 .OR. grad_deriv == -1)) THEN
          IF (npoints > 0) THEN
@@ -1407,7 +1407,7 @@ CONTAINS
       INTEGER                                            :: handle, npoints, param
       INTEGER, DIMENSION(2, 3)                           :: bo
       REAL(kind=dp)                                      :: epsilon_rho, scale_ec, scale_ex
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       REAL(kind=dp)                                      :: beta_m, kappa_m, mu_m
 #endif
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER :: dummy, e_0, e_ndr, e_ndr_ndr, &
@@ -1505,7 +1505,7 @@ CONTAINS
       CALL section_vals_val_get(pbe_params, "scale_x", r_val=scale_ex)
       CALL section_vals_val_get(pbe_params, "parametrization", i_val=param)
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (cp2k_mlir_xc_is_enabled() /= 0_C_INT .AND. &
           (grad_deriv == 0 .OR. grad_deriv == 1 .OR. grad_deriv == -1)) THEN
          IF (npoints > 0) THEN

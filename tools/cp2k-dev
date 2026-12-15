@@ -168,7 +168,7 @@ DOMAINS: Dict[str, DomainSpec] = {
     ),
     "mlir": DomainSpec(
         name="mlir",
-        description="MLIR optimization pilots, schedules, and C/Fortran bridges",
+        description="MLIR AOT compiler, schedules, and C/Fortran bridges",
         quick_batches=("QS/regtest-dft-vdw-corr-1", "QS/regtest-gpw-2-1"),
         check_batches=(
             "QS/regtest-dft-vdw-corr-1",
@@ -378,11 +378,9 @@ PATH_DOMAIN_RULES: Tuple[Tuple[str, str], ...] = (
     ("tools/test_cp2k_dev.py", "tools"),
     ("tools/benchmarks/*", "tools"),
     ("tools/benchmarks/**", "tools"),
-    # MLIR optimization pilots & compiler schedules
-    ("experimental/mlir-pilot/*", "mlir"),
-    ("experimental/mlir-pilot/**", "mlir"),
-    ("experimental/mlir*/*", "mlir"),
-    ("experimental/mlir*/**", "mlir"),
+    # MLIR compiler, schedules, and bridges
+    ("mlir/*", "mlir"),
+    ("mlir/**", "mlir"),
     ("plugins/mlir*/*", "mlir"),
     ("plugins/mlir*/**", "mlir"),
     ("src/mlir/*", "mlir"),
@@ -508,10 +506,10 @@ DOC_ROOT_FILES: Set[str] = {
 
 BUILTIN_DOC_ONLY_GLOBS: Tuple[str, ...] = (
     "docs/**",
+    "mlir/**/*.md",
+    "mlir/**/*.rst",
     "plugins/**/*.md",
     "plugins/**/*.rst",
-    "experimental/**/*.md",
-    "experimental/**/*.rst",
     "tools/**/*.md",
     "benchmarks/**/*.md",
 )
@@ -1694,7 +1692,7 @@ def detect_visible_gpus_readonly(env: Optional[Dict[str, str]] = None) -> Dict[s
 
 
 # ======================================================================================
-# Phase 2: Test Result Cache (Conservative, Invalidatable, Atomic, Host-Neutral)
+# Test Result Cache (Conservative, Invalidatable, Atomic, Host-Neutral)
 # ======================================================================================
 def discover_cache_dir(
     repo: Path,
@@ -3910,9 +3908,9 @@ def ensure_build_profile_configured(
         return EXIT_OK
 
     base_cache = parse_cmake_cache(base_build_dir / "CMakeCache.txt")
-    if spec.name == "sanitize" and is_cmake_true(base_cache.get("CP2K_USE_MLIR_PILOT")):
+    if spec.name == "sanitize" and is_cmake_true(base_cache.get("CP2K_USE_MLIR")):
         print(
-            "[cp2k-dev] NOTE: CP2K_USE_MLIR_PILOT=ON detected. ASan/UBSan flags instrument "
+            "[cp2k-dev] NOTE: CP2K_USE_MLIR=ON detected. ASan/UBSan flags instrument "
             "C/C++/Fortran code; MLIR AOT-generated objects require separate LLVM sanitizer "
             "instrumentation in their lowering/codegen pipeline.",
             file=sys.stderr,

@@ -222,7 +222,7 @@ MODULE fft_tools
             INTENT(INOUT)                                   :: rr_seg
          INTEGER(KIND=C_INT), VALUE                         :: strictly_increasing
       END SUBROUTINE cp2k_yz_to_rays_tile_dp
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       SUBROUTINE cp2k_mlir_pw_finalize() BIND(C, name="cp2k_mlir_pw_finalize")
       END SUBROUTINE cp2k_mlir_pw_finalize
 #endif
@@ -3474,7 +3474,7 @@ CONTAINS
       END DO
 
       init_fft_pool = 0
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       CALL cp2k_mlir_pw_finalize()
 #endif
 

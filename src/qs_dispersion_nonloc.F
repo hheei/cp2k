@@ -25,7 +25,7 @@ MODULE qs_dispersion_nonloc
                                               C_INT8_T,&
                                               C_LOC,&
                                               C_PTR
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE ISO_C_BINDING,                   ONLY: C_ASSOCIATED,&
                                               C_F_POINTER,&
                                               C_INT32_T,&
@@ -54,7 +54,7 @@ MODULE qs_dispersion_nonloc
                                               fftw3_execute_r2c_2d,&
                                               fftw_alloc,&
                                               fftw_dealloc
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE fftw3_lib,                       ONLY: fftw3_create_plan_1dm_contig,&
                                               fftw3_execute_c2c_raw
 #endif
@@ -261,7 +261,7 @@ MODULE qs_dispersion_nonloc
             INTENT(INOUT)                                   :: sbuf_h, scratch_a, scratch_b
       END SUBROUTINE cp2k_vdw_x_fft_bw_chunk_pe
 #endif
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       FUNCTION cp2k_mlir_vdw_is_enabled() RESULT(enabled) &
          BIND(C, name="cp2k_mlir_vdw_is_enabled")
          IMPORT :: C_INT32_T
@@ -588,7 +588,7 @@ CONTAINS
       use_direct_rho_r = use_r2c .AND. have_drho .AND. (iok_flags(2) == 1)
 
       IF (use_r2c) THEN
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          IF (cp2k_mlir_vdw_get_persist_ws() /= 0_C_INT32_T) THEN
             CALL calculate_dispersion_nonloc_r2c_opt( &
                vxc_rho, rho_r, rho_g, edispersion, dispersion_env, energy_only, &
@@ -1443,7 +1443,7 @@ CONTAINS
       CPASSERT(cnt_8 <= max_int4)
       plan%recv_total = INT(cnt_8)
 
-      ! Ray-tiled Alltoall metadata (r_tile = 8 rays per tile) for Region 2A + 2B batched path
+      ! Ray-tiled Alltoall metadata (r_tile = 8 rays per tile) for batched nonlocal vdW path
       plan%r_tile = 8
       ALLOCATE (plan%nrt_h(0:num_pe - 1), plan%pitch_rt_h(0:num_pe - 1), &
                 plan%scount_rt(0:num_pe - 1), plan%sdispl_rt(0:num_pe - 1), &
@@ -2593,7 +2593,7 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: t1_im, t1_re, t2_im, t2_re, u1_im, &
                                                             u1_re, u2_im, u2_re
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: kernel_of_k
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       INTEGER(KIND=C_INT32_T)                            :: mlir_eo, mlir_rc
       REAL(KIND=C_DOUBLE)                                :: mlir_b2(3), mlir_e_acc
 #endif
@@ -2622,7 +2622,7 @@ CONTAINS
       inv_N2 = inv_N*inv_N
       e_acc = 0.0_dp
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (nray_loc > 0 .AND. nqs == 20 .AND. dispersion_env%nr_points >= 1 .AND. &
           SIZE(thetas_h, 1) == nx .AND. SIZE(thetas_h, 2) >= nray_loc .AND. &
           SIZE(thetas_h, 3) == nqs .AND. &
@@ -4125,7 +4125,7 @@ CONTAINS
 
    END SUBROUTINE interpolate_dkernel_dk
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 ! **************************************************************************************************
 !> \brief Ensure persistent reusable workspace and 3-dir ray-tiled C2C FFTW3 plan for Hybrid B=2/1.
 !> \param plan cached R2C plan container

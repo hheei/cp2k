@@ -43,7 +43,7 @@ MODULE qs_scf_loop_utils
    USE qs_mom_methods,                  ONLY: do_mom_diag
    USE qs_ot_scf,                       ONLY: ot_scf_destroy,&
                                               ot_scf_mini
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE qs_ot_mlir,                      ONLY: ot_mlir_compute_dm,&
                                               ot_mlir_session_is_active,&
                                               ot_mlir_sync_to_dbcsr
@@ -458,7 +458,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_scf_loop_do_ot'
 
       INTEGER                                            :: handle, ispin
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
 #endif
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: rho_ao
@@ -487,7 +487,7 @@ CONTAINS
       END DO
 
       DO ispin = 1, SIZE(mos)
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          mlir_handled = .FALSE.
          IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
             CALL ot_mlir_compute_dm(scf_env%qs_ot_env, ispin, mos(ispin), &
@@ -501,7 +501,7 @@ CONTAINS
          CALL calculate_density_matrix(mos(ispin), &
                                        rho_ao(ispin)%matrix, &
                                        use_dbcsr=.TRUE.)
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          END IF
 #endif
       END DO

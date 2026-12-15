@@ -45,7 +45,7 @@ MODULE core_ppnl
                                               sap_sort
    USE virial_methods,                  ONLY: virial_pair_force
    USE virial_types,                    ONLY: virial_type
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
                                               C_INT,&
                                               C_LOC,&
@@ -66,7 +66,7 @@ MODULE core_ppnl
 
    PUBLIC :: build_core_ppnl
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    INTERFACE
       FUNCTION cp2k_mlir_core_is_enabled() BIND(C, NAME="cp2k_mlir_core_is_enabled") RESULT(en)
          IMPORT :: C_INT
@@ -193,7 +193,7 @@ CONTAINS
 !$    INTEGER(KIND=int_8)                                :: iatom8
 !$    INTEGER                                            :: lock_num, hash
 !$    INTEGER, PARAMETER                                 :: nlock = 501
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: has_ppnl_hit, use_mlir_ppnl
       INTEGER                                            :: h_cols, h_rows, ld_hloc
       INTEGER(C_INT)                                     :: mlir_swap
@@ -537,13 +537,13 @@ CONTAINS
          force_thread = 0.0_dp
          at_thread = 0.0_dp
          pv_thread = 0.0_dp
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          use_mlir_ppnl = (.NOT. do_dR) .AND. (cp2k_mlir_core_is_enabled() /= 0_C_INT)
 #endif
 
 !$OMP PARALLEL &
 !$OMP DEFAULT (NONE) &
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 !$OMP SHARED  (use_mlir_ppnl, maxsgf) &
 !$OMP PRIVATE (h_loc, has_ppnl_hit, h_rows, h_cols, ld_hloc, mlir_swap) &
 #endif
@@ -571,7 +571,7 @@ CONTAINS
 !$       END DO
 !$OMP END DO
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          ld_hloc = 0
          IF (use_mlir_ppnl) THEN
             ld_hloc = MAX(maxsgf, 1)
@@ -639,7 +639,7 @@ CONTAINS
             IF (ASSOCIATED(h_block)) THEN
 !$             iatom8 = INT(iatom - 1, int_8)*INT(natom, int_8) + INT(jatom, int_8)
 !$             hash = INT(MOD(iatom8, INT(nlock, int_8)) + 1)
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                has_ppnl_hit = .FALSE.
                h_rows = SIZE(h_block, 1)
                h_cols = SIZE(h_block, 2)
@@ -675,7 +675,7 @@ CONTAINS
                            na = SIZE(acint, 1)
                            np = SIZE(acint, 2)
                            nb = SIZE(bcint, 1)
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                            IF (use_mlir_ppnl .AND. h_rows <= ld_hloc .AND. h_cols <= ld_hloc .AND. &
                                na > 0 .AND. nb > 0 .AND. np > 0) THEN
                               IF (.NOT. has_ppnl_hit) THEN
@@ -794,7 +794,7 @@ CONTAINS
                                  END IF
                               END IF
                            END IF
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                            END IF
 #endif
 
@@ -875,7 +875,7 @@ CONTAINS
                      END DO
                   END DO
                END DO
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                IF (has_ppnl_hit) THEN
 !$                CALL omp_set_lock(locks(hash))
                   h_block(1:h_rows, 1:h_cols) = h_block(1:h_rows, 1:h_cols) + h_loc(1:h_rows, 1:h_cols)
@@ -885,7 +885,7 @@ CONTAINS
             END IF
          END DO
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
          IF (ALLOCATED(h_loc)) DEALLOCATE (h_loc)
 #endif
 

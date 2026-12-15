@@ -1613,7 +1613,7 @@ set(CP2K_MLIR_SRCS_CPP
     pw/pw_c_api.cpp
     xc/xc_gga_ops.cpp
     xc/xc_pbe_driver.cpp)
-if(CP2K_USE_MLIR_PILOT)
+if(CP2K_USE_MLIR)
   list(APPEND CP2K_SRCS_CPP ${CP2K_MLIR_SRCS_CPP})
   set_source_files_properties(
     ${CP2K_MLIR_SRCS_CPP}
@@ -1892,9 +1892,9 @@ target_link_libraries(cp2k PUBLIC cp2k_link_libs)
 if(CP2K_USE_TRIC)
   target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::tric>)
 endif()
-if(CP2K_USE_MLIR_PILOT)
-  add_dependencies(cp2k mlir_pilot_codegen)
-  target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir_pilot>)
+if(CP2K_USE_MLIR)
+  add_dependencies(cp2k cp2k_mlir_codegen)
+  target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir>)
 endif()
 target_compile_definitions(
   cp2k
@@ -1906,7 +1906,7 @@ target_compile_definitions(
     __COMPILE_ARCH=\"${CMAKE_SYSTEM_PROCESSOR}\"
     $<$<BOOL:${CP2K_USE_PLUMED}>:__PLUMED2>
     $<$<BOOL:${CP2K_USE_TRIC}>:__TRIC>
-    $<$<BOOL:${CP2K_USE_MLIR_PILOT}>:__MLIR_PILOT>
+    $<$<BOOL:${CP2K_USE_MLIR}>:__MLIR>
     $<$<BOOL:${CP2K_USE_MAXWELL}>:__LIBMAXWELL>
     $<$<BOOL:${CP2K_USE_VORI}>:__LIBVORI>
     $<$<BOOL:${CP2K_USE_SPGLIB}>:__SPGLIB>

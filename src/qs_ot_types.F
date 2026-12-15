@@ -39,7 +39,7 @@ MODULE qs_ot_types
         ot_precond_solver_inv_chol, ot_precond_solver_update
    USE input_section_types,             ONLY: section_vals_type,&
                                               section_vals_val_get
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE ISO_C_BINDING,                   ONLY: C_ASSOCIATED,&
                                               C_NULL_PTR,&
                                               C_PTR
@@ -206,12 +206,12 @@ MODULE qs_ot_types
       REAL(KIND=dp), POINTER, DIMENSION(:) :: ener_gx_old => NULL()
       REAL(KIND=dp), POINTER, DIMENSION(:, :) :: ener_h_e => NULL()
       REAL(KIND=dp), POINTER, DIMENSION(:, :) :: ener_h_x => NULL()
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       TYPE(C_PTR) :: mlir_ot_session = C_NULL_PTR
 #endif
    END TYPE qs_ot_type
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    INTERFACE
       SUBROUTINE cp2k_mlir_ot_session_destroy(session) BIND(C, name="cp2k_mlir_ot_session_destroy")
          IMPORT :: C_PTR
@@ -741,7 +741,7 @@ CONTAINS
             DEALLOCATE (qs_ot_env%ener_gx_old)
          END IF
       END IF
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (C_ASSOCIATED(qs_ot_env%mlir_ot_session)) THEN
          CALL cp2k_mlir_ot_session_destroy(qs_ot_env%mlir_ot_session)
       END IF

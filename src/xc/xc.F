@@ -16,7 +16,7 @@
 ! **************************************************************************************************
 MODULE xc
    #:include 'xc.fypp'
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE ISO_C_BINDING, ONLY: C_DOUBLE, &
                             C_INT, &
                             C_INT64_T
@@ -75,7 +75,7 @@ MODULE xc
                                xc_rho_set_type, &
                                xc_rho_set_update, xc_rho_set_recover_pw
    USE xc_util, ONLY: xc_pw_can_spin_pair, xc_pw_divergence, xc_pw_divergence_spin_paired, &
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                       xc_pw_divergence_rks_fused, &
                       xc_pw_divergence_spin_paired_fused, &
 #endif
@@ -96,7 +96,7 @@ MODULE xc
                                            "Response and kernel properties with GauXC/Skala require higher XC derivatives, "// &
                                       "which are not implemented. Use a native CP2K XC functional or disable the coupled XC kernel."
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    INTERFACE
       FUNCTION cp2k_mlir_xc_is_enabled() RESULT(res) &
          BIND(C, name="cp2k_mlir_xc_is_enabled")
@@ -185,7 +185,7 @@ CONTAINS
 !>      if any of the functionals is gradient corrected the full gradient is
 !>      added to the rho set
 ! **************************************************************************************************
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    SUBROUTINE xc_rho_set_and_dset_create(rho_set, deriv_set, deriv_order, &
                                          rho_r, rho_g, tau, xc_section, pw_pool, &
                                          weights, calc_potential, gs_vxc, &
@@ -206,7 +206,7 @@ CONTAINS
       TYPE(pw_r3d_rs_type), POINTER                      :: weights
       LOGICAL, INTENT(in)                                :: calc_potential
       LOGICAL, INTENT(in), OPTIONAL                      :: gs_vxc
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
          INTENT(INOUT), OPTIONAL                         :: drho_tot
       LOGICAL, INTENT(in), OPTIONAL                      :: skip_div_norm
@@ -216,7 +216,7 @@ CONTAINS
 
       INTEGER                                            :: handle, nspins
       LOGICAL                                            :: lsd, my_gs_vxc
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: my_skip_div_norm
 #endif
       TYPE(xc_derivative_type), POINTER                  :: deriv_att
@@ -233,7 +233,7 @@ CONTAINS
       lsd = (nspins /= 1)
       my_gs_vxc = .FALSE.
       IF (PRESENT(gs_vxc)) my_gs_vxc = gs_vxc
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       my_skip_div_norm = .FALSE.
       IF (PRESENT(skip_div_norm)) my_skip_div_norm = skip_div_norm
 #endif
@@ -251,7 +251,7 @@ CONTAINS
                              tau_cutoff=section_get_rval(xc_section, "tau_cutoff"))
 
       ! Calculate density stuff, for example the gradient of rho, according to the functional needs
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       CALL xc_rho_set_update(rho_set, rho_r, rho_g, tau, &
                              xc_functionals_get_needs(xc_fun_sections, lsd, calc_potential, gs_vxc=my_gs_vxc), &
                              section_get_ival(xc_section, "XC_GRID%XC_DERIV"), &
@@ -280,7 +280,7 @@ CONTAINS
          END DO
       END IF
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (.NOT. my_skip_div_norm) CALL divide_by_norm_drho(deriv_set, rho_set, lsd)
 #else
       CALL divide_by_norm_drho(deriv_set, rho_set, lsd)
@@ -572,7 +572,7 @@ CONTAINS
                                                             has_tau, lsd, use_virial, has_gradient, &
                                                             has_derivs, has_rho, dealloc_pw_to_deriv_rho, &
                                                             negated, my_gs_vxc, pair_div, fused_scale
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_xc_on, rks_div_done, skip_div_norm, &
                                                             uks_fused_done, rks_fused_done
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
@@ -621,7 +621,7 @@ CONTAINS
       npoints = (bo(2, 1) - bo(1, 1) + 1)*(bo(2, 2) - bo(1, 2) + 1)*(bo(2, 3) - bo(1, 3) + 1)
 
       ! calculate the potential derivatives
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       mlir_xc_on = (cp2k_mlir_xc_is_enabled() /= 0_C_INT)
       skip_div_norm = mlir_xc_on .AND. (.NOT. use_virial) .AND. (.NOT. ASSOCIATED(weights))
       uks_fused_done = .FALSE.
@@ -721,7 +721,7 @@ CONTAINS
                     ASSOCIATED(vxc_rho(2)%pw_grid, pw_grid)
       END IF
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (skip_div_norm .AND. pair_div) THEN
          deriv_a => xc_dset_get_derivative(deriv_set, [deriv_norm_drhoa])
          deriv_b => xc_dset_get_derivative(deriv_set, [deriv_norm_drhob])
@@ -809,7 +809,7 @@ CONTAINS
       END IF
 #endif
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF ((.NOT. uks_fused_done) .AND. (.NOT. rks_fused_done)) THEN
          deriv_att => xc_dset_get_derivative(deriv_set, [deriv_norm_drho])
       ELSE
@@ -855,7 +855,7 @@ CONTAINS
 
       END IF
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (pair_div .AND. (.NOT. uks_fused_done)) THEN
 #else
       IF (pair_div) THEN
@@ -987,7 +987,7 @@ CONTAINS
 
          IF (.NOT. pair_div) THEN
             ! pw_to_deriv already holds the negative of the potential term
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
             negated = rks_fused_done
 #else
             negated = .FALSE.

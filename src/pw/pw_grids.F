@@ -84,7 +84,7 @@ MODULE pw_grids
       MODULE PROCEDURE pw_grid_create_extended
    END INTERFACE
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    INTERFACE
       FUNCTION cp2k_mlir_pw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_is_enabled")
          IMPORT :: C_INT
@@ -1110,7 +1110,7 @@ CONTAINS
                   n = -lo(2) - 2*lbz + 2
                   pw_grid%para%yzq(m, n) = ip
                   yz_mask(m, n) = 0
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
                ELSE IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. &
                         cp2k_mlir_pw_half_is_enabled() /= 0_C_INT) THEN
                   m = MERGE(1, -lo(1) - 2*lby + 2, MOD(ny, 2) == 0 .AND. lo(1) == 1)

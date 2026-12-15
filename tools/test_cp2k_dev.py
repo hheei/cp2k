@@ -1554,12 +1554,12 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
     def test_auto_base_on_clean_topic_branch_and_new_domain_routing(self):
         # Create topic branch with MLIR C file + MLIR README committed
         subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", "-b", "feat/mlir"], check=True)
-        mlir_dir = self.repo / "experimental" / "mlir-pilot" / "csrc"
+        mlir_dir = self.repo / "mlir" / "csrc"
         mlir_dir.mkdir(parents=True)
-        (mlir_dir / "cp2k_mlir_vdw_bridge.c").write_text("int mlir(void){return 1;}\n", encoding="utf-8")
-        (self.repo / "experimental" / "mlir-pilot" / "README.md").write_text("# MLIR\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(self.repo), "add", "experimental"], check=True)
-        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "add mlir pilot"], check=True)
+        (mlir_dir / "cp2k_mlir_vdw_bridge.cpp").write_text("int mlir(void){return 1;}\n", encoding="utf-8")
+        (self.repo / "mlir" / "README.md").write_text("# MLIR\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "mlir"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "add mlir bridge"], check=True)
 
         # Clean topic branch auto-detects 'main' and routes to 'mlir' (NOT 'core'!)
         r_plan = self._run_cli("plan", "--level", "check", "--json")
@@ -1574,10 +1574,10 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         r_noauto = self._run_cli("check", "--no-auto-base")
         self.assertEqual(r_noauto.returncode, cp2k_dev.EXIT_NO_CHANGES)
 
-        # Verify docs-only for experimental markdown and non-core routing for grid/fft/xc/fm
+        # Verify docs-only for mlir markdown and non-core routing for grid/fft/xc/fm
         build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
         p_doc = cp2k_dev.build_plan(
-            self.repo, build, "check", ["experimental/mlir-pilot/README.md", "tmp/debug.log"]
+            self.repo, build, "check", ["mlir/README.md", "tmp/debug.log"]
         )
         self.assertEqual(p_doc.mode, "docs-only")
 

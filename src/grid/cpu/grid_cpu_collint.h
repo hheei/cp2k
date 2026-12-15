@@ -20,7 +20,7 @@
 #include "../common/grid_common.h"
 #include "../common/grid_library.h"
 #include "../common/grid_sphere_cache.h"
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 #include "cp2k_mlir_grid.h"
 #endif
 
@@ -800,7 +800,7 @@ static inline void ortho_cxy_to_grid(
   // the formular distance=(2*index-1)/2.
 
   const int jstart = *((*sphere_bounds_iter)++);
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
   {
     const int64_t plane_stride = (int64_t)npts_local[1] * (int64_t)npts_local[0];
     const int64_t p0_off = (int64_t)kg1 * plane_stride;
@@ -1044,7 +1044,7 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
 
 #if (GRID_DO_COLLOCATE)
     // collocate
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
     if (!cp2k_mlir_grid_cxyz_to_cxy_col(lp, k1 + cmax, k2 + cmax, 2 * cmax + 1,
                                         &pol[2][0][0], cxyz, cxy)) {
       memset(cxy, 0, cxy_size * sizeof(double));
@@ -1063,7 +1063,7 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
     memset(cxy, 0, cxy_size * sizeof(double));
     ortho_cxy_to_grid(lp, kg1, kg2, cmax, pol, map, sections, npts_local,
                       sphere_bounds_iter, cxy, grid);
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
     if (!cp2k_mlir_grid_cxy_to_cxyz_int(lp, k1 + cmax, k2 + cmax, 2 * cmax + 1,
                                         &pol[2][0][0], cxy, cxyz))
 #endif
@@ -2152,7 +2152,7 @@ static inline void cab_to_cxyz(const int la_max, const int la_min,
                                GRID_CONST_WHEN_COLLOCATE double *cab,
                                GRID_CONST_WHEN_INTEGRATE double *cxyz) {
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 #if (GRID_DO_COLLOCATE)
   if (cp2k_mlir_grid_cab_to_cxyz(la_max, la_min, lb_max, lb_min, prefactor, ra,
                                  rb, rp, cab, cxyz)) {

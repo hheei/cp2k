@@ -10,7 +10,7 @@
  *        G-space gather/scatter, and ray-tile kernels for plane-wave FFTs.
  *
  *        Dense elementwise/pack/unpack/i*G kernels delegate to target-agnostic
- *        AOT MLIR kernels (pw_kernels_mlir.o) when __MLIR_PILOT is enabled,
+ *        AOT MLIR kernels (pw_kernels_mlir.o) when __MLIR is enabled,
  *        with portable C17 fallbacks (zero AVX-512/AVX2 intrinsics).
  *        Indirect 16-byte complex gather/scatter kernels retain evidence-
  *        justified 4x-unrolled 128-bit SSE2 loads/stores + software prefetch
@@ -39,7 +39,7 @@
 #include <xmmintrin.h>
 #endif
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 #include "cp2k_pw_c_api.h"
 #endif
 
@@ -48,7 +48,7 @@
  ******************************************************************************/
 void cp2k_real_to_complex_dp(const int64_t n, const double *restrict src,
                              double _Complex *restrict dst) {
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
   if (cp2k_mlir_pw_is_enabled()) {
     cp2k_mlir_pw_r2c(n, src, (double *)dst);
     return;
@@ -66,7 +66,7 @@ void cp2k_real_to_complex_dp(const int64_t n, const double *restrict src,
 void cp2k_complex_to_real_dp(const int64_t n,
                              const double _Complex *restrict src,
                              double *restrict dst) {
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
   if (cp2k_mlir_pw_is_enabled()) {
     cp2k_mlir_pw_c2r(n, (const double *)src, dst);
     return;
@@ -85,7 +85,7 @@ void cp2k_complex_to_real_dp(const int64_t n,
 void cp2k_pack_r2c_pair_dp(const int64_t n, const double *restrict a,
                            const double *restrict b, const double sa,
                            const double sb, double _Complex *restrict dst) {
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
   if (cp2k_mlir_pw_is_enabled()) {
     cp2k_mlir_pw_pack_pair(n, a, b, sa, sb, (double *)dst);
     return;
@@ -111,7 +111,7 @@ void cp2k_unpack_c2r_pair_dp(const int64_t n,
                              const double _Complex *restrict src,
                              double *restrict a, double *restrict b,
                              const int add_mode) {
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
   if (cp2k_mlir_pw_is_enabled()) {
     cp2k_mlir_pw_unpack_pair(n, (const double *)src, a, b, add_mode);
     return;
@@ -144,7 +144,7 @@ void cp2k_pack_r2c_pair_scaled_dp(const int64_t n, const double *restrict a,
                                   const double *restrict scale_b,
                                   const double sa, const double sb,
                                   double _Complex *restrict dst) {
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
   if (cp2k_mlir_pw_is_enabled()) {
     cp2k_mlir_pw_pack_pair_scaled(n, a, b, scale_a, scale_b, sa, sb,
                                   (double *)dst);
@@ -185,7 +185,7 @@ void cp2k_ig_mul_ortho_dp(const int64_t ng, const double *restrict g_nyq,
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
   if (cp2k_mlir_pw_is_enabled()) {
     cp2k_mlir_pw_ig_mul_ortho_local(ng, g_nyq, (const double *)z_in,
                                     (double *)z_out, accum);

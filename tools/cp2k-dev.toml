@@ -87,10 +87,10 @@ cmake_args = []
 # Non-code documentation globs (CMakeLists.txt is never treated as docs-only).
 doc_only_globs = [
   "docs/**",
+  "mlir/**/*.md",
+  "mlir/**/*.rst",
   "plugins/**/*.md",
   "plugins/**/*.rst",
-  "experimental/**/*.md",
-  "experimental/**/*.rst",
   "tools/**/*.md",
   "benchmarks/**/*.md",
 ]
@@ -112,11 +112,9 @@ path_rules = [
   ["tools/benchmarks/*", "tools"],
   ["tools/benchmarks/**", "tools"],
 
-  # MLIR optimization pilots & compiler schedules
-  ["experimental/mlir-pilot/*", "mlir"],
-  ["experimental/mlir-pilot/**", "mlir"],
-  ["experimental/mlir*/*", "mlir"],
-  ["experimental/mlir*/**", "mlir"],
+  # MLIR compiler, schedules, and bridges
+  ["mlir/*", "mlir"],
+  ["mlir/**", "mlir"],
   ["plugins/mlir*/*", "mlir"],
   ["plugins/mlir*/**", "mlir"],
   ["src/mlir/*", "mlir"],
@@ -261,7 +259,7 @@ verify_batches = [
 quick_smoketest = true
 
 [domains.mlir]
-description = "MLIR optimization pilots, schedules, and C/Fortran bridges"
+description = "MLIR AOT compiler, schedules, and C/Fortran bridges"
 quick_batches = ["QS/regtest-dft-vdw-corr-1", "QS/regtest-gpw-2-1"]
 check_batches = [
   "QS/regtest-dft-vdw-corr-1",

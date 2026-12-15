@@ -138,7 +138,7 @@ MODULE qs_ks_methods
    USE qs_sccs,                         ONLY: sccs
    USE qs_vxc,                          ONLY: qs_vxc_create
    USE qs_vxc_atom,                     ONLY: calculate_vxc_atom
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
    USE qs_ot_mlir,                      ONLY: ot_mlir_calc_hc,&
                                               ot_mlir_session_is_active
    USE qs_scf_types,                    ONLY: qs_scf_env_type
@@ -1276,7 +1276,7 @@ CONTAINS
 
       INTEGER                                            :: ispin
       LOGICAL                                            :: uniform_occupation
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
 #endif
@@ -1293,7 +1293,7 @@ CONTAINS
                       dft_control=dft_control, &
                       mos=mo_array)
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
       IF (.NOT. dft_control%restricted .AND. .NOT. dft_control%do_admm_mo) THEN
          NULLIFY (scf_env)
          CALL get_qs_env(qs_env, scf_env=scf_env)

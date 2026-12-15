@@ -82,10 +82,10 @@ Routing rules and domain suites are declaratively configured in
 [tools/cp2k-dev.toml](../../tools/cp2k-dev.toml):
 
 - **Docs-only changes** (`README.md`, `AGENTS.md`, `DEVELOP.md`, `docs/**`,
-  `experimental/**/*.md`, `tools/**/*.md`, etc., excluding `CMakeLists.txt`):
+  `mlir/**/*.md`, `tools/**/*.md`, etc., excluding `CMakeLists.txt`):
   skip compilation and physics tests cleanly.
 - **Test-input-only changes** (`tests/**`): reuse existing binaries when present.
-- **Subsystems**: `experimental/mlir-pilot/**` → `mlir`, `src/ot/**` → `scf`,
+- **Subsystems**: `mlir/**` → `mlir`, `src/ot/**` → `scf`,
   `src/pw/**` → `fft`, `src/xc/**` → `xc`, `src/grid/**` → `grid`,
   `src/fm/**` → `fm`, `src/qs_dispersion_*` → `vdw`, `plugins/tric/**` → `tric`,
   `tools/{cp2k-dev*,test_cp2k_dev.py,benchmarks/**}` → `tools`, and unmatched

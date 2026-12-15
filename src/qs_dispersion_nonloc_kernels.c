@@ -9,7 +9,7 @@
  * \brief Non-local vdW-DF C kernels:
  *        - Portable C17 fallbacks for matvec, kernel interpolation, cold K=1 /
  *          int32 spline paths, energy_half, and scalar q0.
- *        - MLIR dispatch for get_q0_on_grid_vdw (__MLIR_PILOT -> mlir_math_ops).
+ *        - MLIR dispatch for get_q0_on_grid_vdw (__MLIR -> mlir_math_ops).
  *        - Evidence-justified native AVX-512 microkernels retained ONLY where
  *          hardware ISA primitives beat MLIR codegen on Zen 5:
  *            1) vpermi2pd 3-ZMM LUT for K=2 int8 spline_theta & accum_pot
@@ -37,7 +37,7 @@
 #include <immintrin.h>
 #endif
 
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
 #include "cp2k_mlir_vdw.h"
 #endif
 
@@ -55,7 +55,7 @@
 
 /*******************************************************************************
  * \brief Portable C17 fallbacks for vdW_energy matvec & kernel interpolation
- *        (superseded on default __MLIR_PILOT builds by cp2k_mlir_vdw_energy_half).
+ *        (superseded on default __MLIR builds by cp2k_mlir_vdw_energy_half).
  ******************************************************************************/
 void cp2k_vdw_matvec_b2(const int nqs, const double *restrict kernel,
                         const double *restrict t1_re,
@@ -786,7 +786,7 @@ void cp2k_vdw_accum_pot_plane_b8_k2(
 /*******************************************************************************
  * \brief get_q0_on_grid_vdw (Dion eqs. 11-12, Soler eq. 5):
  *        Dispatches to target-agnostic MLIR kernel (cp2k_mlir_vdw_q0) when
- *        built with __MLIR_PILOT and enabled, else portable C17 fallback.
+ *        built with __MLIR and enabled, else portable C17 fallback.
  ******************************************************************************/
 #define VDW_PI 3.14159265358979323846264338
 #define VDW_C_KF 3.09366772628013598e+00
@@ -866,7 +866,7 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
   if (n <= 0) {
     return;
   }
-#if defined(__MLIR_PILOT)
+#if defined(__MLIR)
   if (cp2k_mlir_vdw_is_enabled()) {
     cp2k_mlir_vdw_q0(n, q_cut, q_min, Z_ab, epsr, total_rho, gx, gy, gz, q0,
                      dq0_drho, dq0_dgradrho);
@@ -962,7 +962,7 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
 
 /*******************************************************************************
  * \brief Exact knot check & fallback vdW_energy_half_nqs20 (used only when
- *        __MLIR_PILOT is disabled or CP2K_MLIR_VDW=0).
+ *        __MLIR is disabled or CP2K_MLIR_VDW=0).
  ******************************************************************************/
 int cp2k_vdw_k_knot_check(const double k, const double dk, const int nr_points,
                           int *k_i_out) {
