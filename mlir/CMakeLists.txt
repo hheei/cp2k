@@ -100,9 +100,6 @@ endif()
 set(CP2K_MLIR_TOOLCHAIN_BIN
     "$ENV{MLIR_TOOLCHAIN_BIN}"
     CACHE PATH "Optional coherent LLVM 20 bin/ prefix ({mlir-translate, opt, llc}); auto-discovered when empty")
-set(CP2K_MLIR_ROOT
-    "$ENV{MLIR_ROOT}"
-    CACHE PATH "Optional self-contained LLVM/MLIR 20 root prefix; auto-discovered when empty")
 set(CP2K_MLIR_CACHE_DIR
     "$ENV{CP2K_MLIR_CACHE_DIR}"
     CACHE PATH "Optional content-addressed MLIR AOT .o cache directory (empty disables caching)")
@@ -128,9 +125,6 @@ endif()
 set(_mlir_env_args "PYTHONDONTWRITEBYTECODE=1")
 if(CP2K_MLIR_TOOLCHAIN_BIN)
   list(APPEND _mlir_env_args "MLIR_TOOLCHAIN_BIN=${CP2K_MLIR_TOOLCHAIN_BIN}")
-endif()
-if(CP2K_MLIR_ROOT)
-  list(APPEND _mlir_env_args "MLIR_ROOT=${CP2K_MLIR_ROOT}")
 endif()
 if(CP2K_MLIR_CACHE_DIR)
   list(APPEND _mlir_env_args "CP2K_MLIR_CACHE_DIR=${CP2K_MLIR_CACHE_DIR}")

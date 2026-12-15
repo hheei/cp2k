@@ -1,12 +1,9 @@
 """Host-neutral, prefix-coherent LLVM/MLIR 20 toolchain discovery for CP2K MLIR.
 
-Avoids hardcoded user paths and mismatched tool prefixes by selecting the first
-complete coherent LLVM 20 bin directory containing `{mlir-translate, opt, llc}`:
-  1. Explicit `MLIR_TOOLCHAIN_BIN` directory override (if set)
+Selects the first complete coherent LLVM 20 toolchain `{mlir-translate, opt, llc}`:
+  1. Explicit `MLIR_TOOLCHAIN_BIN` directory override (authoritative; fails if invalid/incomplete)
   2. Active MLIR Python environment's own `bin/` (matches `mlir-python-bindings` 20.1.x)
-  3. System `/usr/lib/llvm-20/bin`
-  4. Optional explicit `$MLIR_ROOT/usr/lib/llvm-20/bin`
-  5. `PATH` fallback
+  3. Coherent tools on `PATH` (verifies LLVM major version across all three tools)
 
 Individual overrides (`MLIR_TRANSLATE`, `LLVM_OPT`, `LLVM_LLC`) remain supported for
 explicit cross-toolchain compatibility testing.
@@ -47,25 +44,38 @@ def _read_cpuinfo_tokens(field_name: str) -> set[str]:
 
 
 def detect_host_target() -> str:
-    """Detect the highest supported CP2K MLIR CPU target for the current host."""
+    """Detect the highest supported CP2K MLIR CPU target when host ISA flags are verifiable.
+
+    Never guesses SIMD capabilities when host ISA features cannot be inspected
+    (e.g., non-Linux hosts or AArch64 CPUs without SVE such as Apple Silicon).
+    """
     arch = platform.machine().lower()
     if arch in ("x86_64", "amd64"):
         flags = _read_cpuinfo_tokens("flags")
+        if not flags:
+            raise RuntimeError(
+                "Could not read host x86_64 SIMD flags from /proc/cpuinfo for CP2K_MLIR_TARGET=auto. "
+                "Specify -DCP2K_MLIR_TARGET=x86_avx2|x86_avx512 explicitly, or disable MLIR with -DCP2K_USE_MLIR=OFF."
+            )
         if {"avx512f", "avx512dq", "avx512bw", "avx512vl"} <= flags:
             return "x86_avx512"
         if {"avx2", "fma"} <= flags:
             return "x86_avx2"
-        if flags:
-            seen = ", ".join(sorted(f for f in flags if f.startswith(("avx", "fma", "sse")))) or "none"
-            raise RuntimeError(
-                f"Host x86_64 CPU lacks AVX2+FMA required by CP2K MLIR targets (detected SIMD flags: {seen}). "
-                "Set -DCP2K_MLIR_TARGET=x86_avx2|x86_avx512 explicitly for cross-builds, "
-                "or configure with -DCP2K_USE_MLIR=OFF."
-            )
-        return "x86_avx2"
+        seen = ", ".join(sorted(f for f in flags if f.startswith(("avx", "fma", "sse")))) or "none"
+        raise RuntimeError(
+            f"Host x86_64 CPU lacks AVX2+FMA required by CP2K MLIR targets (detected SIMD flags: {seen}). "
+            "Set -DCP2K_MLIR_TARGET=x86_avx2|x86_avx512 explicitly for cross-builds, "
+            "or configure with -DCP2K_USE_MLIR=OFF."
+        )
     if arch in ("aarch64", "arm64"):
         features = _read_cpuinfo_tokens("features")
-        if "sve" in features or not features:
+        if not features:
+            raise RuntimeError(
+                "Could not verify AArch64 SVE support from /proc/cpuinfo for CP2K_MLIR_TARGET=auto "
+                "(e.g., macOS / Apple Silicon or non-Linux host without SVE). "
+                "Specify -DCP2K_MLIR_TARGET=arm_sve explicitly for SVE cross-builds, or configure with -DCP2K_USE_MLIR=OFF."
+            )
+        if "sve" in features:
             return "arm_sve"
         raise RuntimeError(
             "Host aarch64 CPU lacks SVE required by arm_sve target. "
@@ -103,51 +113,80 @@ def resolve_target_and_mcpu(target: str, mcpu: Optional[str]) -> Tuple[str, Opti
     return eff_target, raw_mcpu
 
 
+def _tool_version_line(exe: str, env: Dict[str, str]) -> str:
+    try:
+        out = subprocess.run(
+            [exe, "--version"], env=env, capture_output=True, text=True, check=False
+        ).stdout
+        for line in out.splitlines():
+            if "LLVM version" in line:
+                return line.strip()
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _parse_major(summary: str) -> Optional[int]:
+    for tok in summary.split():
+        if tok and tok[0].isdigit() and "." in tok:
+            try:
+                return int(tok.split(".", 1)[0])
+            except ValueError:
+                return None
+    return None
+
+
 @dataclass(frozen=True)
 class Toolchain:
     prefix_label: str
     mlir_translate: str
     opt: str
     llc: str
-    extra_ld_path: str = ""
 
     def env(self) -> Dict[str, str]:
-        env = os.environ.copy()
-        if self.extra_ld_path:
-            cur = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = f"{self.extra_ld_path}:{cur}" if cur else self.extra_ld_path
-        return env
+        return os.environ.copy()
 
     def version_summary(self) -> str:
-        try:
-            out = subprocess.run(
-                [self.llc, "--version"], env=self.env(), capture_output=True, text=True, check=False
-            ).stdout
-            for line in out.splitlines():
-                if "LLVM version" in line:
-                    return line.strip()
-        except OSError:
-            pass
-        return "unknown"
+        return _tool_version_line(self.llc, self.env())
+
+    def identity_fingerprint(self) -> str:
+        """Return a coherent version + executable identity across all 3 LLVM tools and MLIR Python."""
+        env = self.env()
+        parts: List[str] = []
+        for label, exe in (
+            ("mlir-translate", self.mlir_translate),
+            ("opt", self.opt),
+            ("llc", self.llc),
+        ):
+            ver = _tool_version_line(exe, env)
+            try:
+                st = Path(exe).resolve().stat()
+                meta = f"{st.st_size}:{st.st_mtime_ns}"
+            except OSError:
+                meta = "unknown"
+            parts.append(f"{label}={ver}[{meta}]")
+        py_res = str(Path(sys.executable).resolve())
+        parts.append(f"python={py_res}")
+        return "|".join(parts)
 
     def major_version(self) -> Optional[int]:
-        summary = self.version_summary()
-        for tok in summary.split():
-            if tok[0].isdigit() and "." in tok:
-                try:
-                    return int(tok.split(".", 1)[0])
-                except ValueError:
-                    return None
-        return None
+        return _parse_major(self.version_summary())
 
     def verify_major_version(self) -> None:
-        found = self.major_version()
-        if found is not None and found != SUPPORTED_LLVM_MAJOR:
-            raise RuntimeError(
-                f"LLVM/MLIR version mismatch: discovered LLVM {found} ({self.version_summary()}) "
-                f"at '{self.llc}', but CP2K MLIR requires LLVM {SUPPORTED_LLVM_MAJOR}.x. "
-                "Set MLIR_TOOLCHAIN_BIN=/usr/lib/llvm-20/bin or provision mlir/toolchain/pixi.toml."
-            )
+        env = self.env()
+        for name, exe in (
+            ("mlir-translate", self.mlir_translate),
+            ("opt", self.opt),
+            ("llc", self.llc),
+        ):
+            summary = _tool_version_line(exe, env)
+            found = _parse_major(summary)
+            if found != SUPPORTED_LLVM_MAJOR:
+                raise RuntimeError(
+                    f"LLVM/MLIR version mismatch for '{name}' at '{exe}': "
+                    f"discovered '{summary}', but CP2K MLIR requires LLVM {SUPPORTED_LLVM_MAJOR}.x. "
+                    "Set MLIR_TOOLCHAIN_BIN to a coherent LLVM 20 bin directory or provision mlir/toolchain/pixi.toml."
+                )
 
 
 def _resolve_in_dir(bin_dir: Path, names: Tuple[str, ...]) -> Optional[str]:
@@ -158,54 +197,71 @@ def _resolve_in_dir(bin_dir: Path, names: Tuple[str, ...]) -> Optional[str]:
     return None
 
 
-def _candidate_prefixes() -> List[Tuple[str, Path, str]]:
-    prefixes: List[Tuple[str, Path, str]] = []
-    if tc_bin := os.environ.get("MLIR_TOOLCHAIN_BIN"):
-        prefixes.append(("env:MLIR_TOOLCHAIN_BIN", Path(tc_bin), ""))
-
-    # Coherent prefix bundled with the active MLIR Python environment
-    py_bin = Path(sys.executable).resolve().parent
-    prefixes.append(("mlir-python-env", py_bin, ""))
-
-    # System LLVM 20 installation
-    prefixes.append(("system-llvm-20", Path("/usr/lib/llvm-20/bin"), ""))
-
-    # Optional self-contained extracted LLVM/MLIR 20 root (explicit override only)
-    if mlir_root_env := os.environ.get("MLIR_ROOT"):
-        root = Path(mlir_root_env)
-        ld = f"{root / 'usr/lib/llvm-20/lib'}:{root / 'usr/lib/x86_64-linux-gnu'}"
-        prefixes.append((f"local-mlir-root:{root}", root / "usr/lib/llvm-20/bin", ld))
-
-    return prefixes
+def _validate_explicit_tool(env_name: str) -> Optional[str]:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return None
+    p = Path(raw).expanduser()
+    if not (p.is_file() and os.access(p, os.X_OK)):
+        raise FileNotFoundError(
+            f"Explicit {env_name}='{raw}' does not exist or is not executable."
+        )
+    return str(p.resolve())
 
 
 def discover_toolchain() -> Toolchain:
-    """Resolve a coherent `{mlir-translate, opt, llc}` LLVM 20 toolchain."""
-    ov_tr = os.environ.get("MLIR_TRANSLATE") or None
-    ov_opt = os.environ.get("LLVM_OPT") or None
-    ov_llc = os.environ.get("LLVM_LLC") or None
+    """Resolve a coherent `{mlir-translate, opt, llc}` LLVM 20 toolchain.
 
-    # 1. Pick the first prefix that provides all non-overridden tools coherently.
-    for label, bin_dir, extra_ld in _candidate_prefixes():
+    Precedence:
+      1. Explicit `MLIR_TOOLCHAIN_BIN` (authoritative; fails immediately if invalid/incomplete)
+      2. Active MLIR Python environment's `bin/`
+      3. Complete LLVM 20 toolchain on `PATH`
+    """
+    ov_tr = _validate_explicit_tool("MLIR_TRANSLATE")
+    ov_opt = _validate_explicit_tool("LLVM_OPT")
+    ov_llc = _validate_explicit_tool("LLVM_LLC")
+
+    # 1. Explicit MLIR_TOOLCHAIN_BIN override (never silently fall back if broken/incomplete)
+    explicit_bin = os.environ.get("MLIR_TOOLCHAIN_BIN", "").strip()
+    if explicit_bin:
+        bin_dir = Path(explicit_bin).expanduser()
         if not bin_dir.is_dir():
-            continue
+            raise FileNotFoundError(
+                f"Explicit MLIR_TOOLCHAIN_BIN='{explicit_bin}' is not an existing directory."
+            )
         tr = ov_tr or _resolve_in_dir(bin_dir, ("mlir-translate", f"mlir-translate-{SUPPORTED_LLVM_MAJOR}"))
         opt = ov_opt or _resolve_in_dir(bin_dir, ("opt", f"opt-{SUPPORTED_LLVM_MAJOR}"))
         llc = ov_llc or _resolve_in_dir(bin_dir, ("llc", f"llc-{SUPPORTED_LLVM_MAJOR}"))
+        missing = [n for n, v in (("mlir-translate", tr), ("opt", opt), ("llc", llc)) if not v]
+        if missing:
+            raise FileNotFoundError(
+                f"Explicit MLIR_TOOLCHAIN_BIN='{bin_dir}' is incomplete (missing: {', '.join(missing)})."
+            )
+        assert tr and opt and llc
+        label = "env:MLIR_TOOLCHAIN_BIN+env-override" if (ov_tr or ov_opt or ov_llc) else "env:MLIR_TOOLCHAIN_BIN"
+        tc = Toolchain(label, tr, opt, llc)
+        tc.verify_major_version()
+        return tc
+
+    # 2. Active MLIR Python environment's own bin/
+    py_bin = Path(sys.executable).resolve().parent
+    if py_bin.is_dir():
+        tr = ov_tr or _resolve_in_dir(py_bin, ("mlir-translate", f"mlir-translate-{SUPPORTED_LLVM_MAJOR}"))
+        opt = ov_opt or _resolve_in_dir(py_bin, ("opt", f"opt-{SUPPORTED_LLVM_MAJOR}"))
+        llc = ov_llc or _resolve_in_dir(py_bin, ("llc", f"llc-{SUPPORTED_LLVM_MAJOR}"))
         if tr and opt and llc:
-            eff_ld = extra_ld if (extra_ld and str(bin_dir) in tr) else ""
-            if ov_tr or ov_opt or ov_llc:
-                label = f"{label}+env-override"
-            tc = Toolchain(label, tr, opt, llc, eff_ld)
+            label = "mlir-python-env+env-override" if (ov_tr or ov_opt or ov_llc) else "mlir-python-env"
+            tc = Toolchain(label, tr, opt, llc)
             tc.verify_major_version()
             return tc
 
-    # 2. PATH fallback
+    # 3. Complete LLVM 20 toolchain on PATH
     tr = ov_tr or shutil.which(f"mlir-translate-{SUPPORTED_LLVM_MAJOR}") or shutil.which("mlir-translate")
     opt = ov_opt or shutil.which(f"opt-{SUPPORTED_LLVM_MAJOR}") or shutil.which("opt")
     llc = ov_llc or shutil.which(f"llc-{SUPPORTED_LLVM_MAJOR}") or shutil.which("llc")
     if tr and opt and llc:
-        tc = Toolchain("PATH", tr, opt, llc)
+        label = "PATH+env-override" if (ov_tr or ov_opt or ov_llc) else "PATH"
+        tc = Toolchain(label, tr, opt, llc)
         tc.verify_major_version()
         return tc
 
@@ -215,5 +271,5 @@ def discover_toolchain() -> Toolchain:
     raise FileNotFoundError(
         f"Incomplete LLVM {SUPPORTED_LLVM_MAJOR} toolchain (missing: {', '.join(missing)}). "
         "Provision mlir/toolchain/pixi.toml ('tools/cp2k-dev configure --mlir --setup-mlir') "
-        "or set MLIR_TOOLCHAIN_BIN=/usr/lib/llvm-20/bin."
+        "or set MLIR_TOOLCHAIN_BIN to a coherent LLVM 20 bin directory."
     )

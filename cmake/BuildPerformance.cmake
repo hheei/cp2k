@@ -55,8 +55,9 @@ elseif(NOT CP2K_COMPILER_CACHE STREQUAL "OFF"
     set(CP2K_RESOLVED_COMPILER_CACHE "${_cp2k_cache_exe} (C/CXX)")
   elseif(CP2K_COMPILER_CACHE STREQUAL "ON" OR CP2K_COMPILER_CACHE STREQUAL "TRUE")
     message(
-      WARNING
-        "CP2K_COMPILER_CACHE=ON requested, but neither ccache nor sccache was found on PATH."
+      FATAL_ERROR
+        "CP2K_COMPILER_CACHE=ON requested, but neither ccache nor sccache was found on PATH. "
+        "Install ccache/sccache or set -DCP2K_COMPILER_CACHE=auto|OFF."
     )
   endif()
 endif()
@@ -130,8 +131,9 @@ elseif(NOT CP2K_LINKER STREQUAL "default"
   if(NOT CP2K_LINKER STREQUAL "auto"
      AND CP2K_RESOLVED_LINKER STREQUAL "default")
     message(
-      WARNING
-        "CP2K_LINKER=${CP2K_LINKER} requested, but the linker was not found or is unsupported by both C++ and Fortran drivers; falling back to system default."
+      FATAL_ERROR
+        "CP2K_LINKER=${CP2K_LINKER} requested, but the linker was not found or is unsupported by both C++ and Fortran drivers. "
+        "Install '${CP2K_LINKER}' or set -DCP2K_LINKER=auto|default."
     )
   endif()
 endif()
@@ -172,10 +174,17 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
     set(CP2K_LINK_JOB_POOL "cp2k_link")
   endif()
 
-  if(CP2K_COMPILE_JOBS MATCHES "^[0-9]+$" AND CP2K_COMPILE_JOBS GREATER 0)
-    set_property(GLOBAL APPEND PROPERTY JOB_POOLS
-                                        "cp2k_compile=${CP2K_COMPILE_JOBS}")
-    set(CP2K_COMPILE_JOB_POOL "cp2k_compile")
+  if(CP2K_COMPILE_JOBS MATCHES "^[0-9]+$")
+    if(CP2K_COMPILE_JOBS GREATER 0)
+      set_property(GLOBAL APPEND PROPERTY JOB_POOLS
+                                          "cp2k_compile=${CP2K_COMPILE_JOBS}")
+      set(CP2K_COMPILE_JOB_POOL "cp2k_compile")
+    endif()
+  else()
+    message(
+      FATAL_ERROR
+        "Invalid CP2K_COMPILE_JOBS='${CP2K_COMPILE_JOBS}' (expected non-negative integer; 0 disables)."
+    )
   endif()
 endif()
 

@@ -39,7 +39,7 @@ from registry import (
 )
 from toolchain import PORTABLE_TARGET_MCPU, Toolchain, discover_toolchain, resolve_target_and_mcpu
 
-AOT_CACHE_SCHEMA = "cp2k-mlir-aot-v1"
+AOT_CACHE_SCHEMA = "cp2k-mlir-aot-v2"
 
 
 def _write_text_if_changed(path: Path, content: str) -> bool:
@@ -89,7 +89,7 @@ def _compute_aot_cache_key(
     h = hashlib.sha256()
     for part in (
         AOT_CACHE_SCHEMA,
-        tc.version_summary(),
+        tc.identity_fingerprint(),
         payload_name,
         target_name,
         eff_mcpu or "",
@@ -233,7 +233,16 @@ def compile_one(
             smod, seqs = build_schedule_module(pipeline, tgt)
             lower_pipe = cpu_llvm_lowering_pipeline(tgt)
 
-            if emit_obj and cache_dir is not None and out_obj is not None and not verify_asm:
+            # Never share cached AOT objects across hosts for `-mcpu=native`: the string
+            # 'native' does not uniquely identify target CPU ISA features across machines.
+            allow_cache = (
+                emit_obj
+                and cache_dir is not None
+                and out_obj is not None
+                and not verify_asm
+                and eff_mcpu != "native"
+            )
+            if allow_cache:
                 key = _compute_aot_cache_key(
                     tc=tc,
                     payload_name=payload_name,
@@ -438,6 +447,16 @@ def cmd_verify(args: argparse.Namespace) -> None:
     if args.verbose:
         _print_toolchain_banner(tc)
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    all_targets = ("x86_avx512", "x86_avx2", "arm_sve", "nvidia_gpu")
+    selected_targets = tuple(args.target) if getattr(args, "target", None) else all_targets
+    if getattr(args, "payload", None):
+        unknown = [n for n in args.payload if n not in PAYLOAD_BY_NAME]
+        if unknown:
+            raise ValueError(f"Unknown MLIR payload(s) for verify: {', '.join(unknown)}")
+        wanted = set(args.payload)
+        selected_payloads = tuple(p for p in VERIFY_PAYLOADS if p.name in wanted)
+    else:
+        selected_payloads = VERIFY_PAYLOADS
     tasks = [
         (
             p.name,
@@ -451,12 +470,12 @@ def cmd_verify(args: argparse.Namespace) -> None:
             None,
             args.verbose,
         )
-        for p in VERIFY_PAYLOADS
-        for t in ("x86_avx512", "x86_avx2", "arm_sve", "nvidia_gpu")
+        for p in selected_payloads
+        for t in selected_targets
     ]
     print(
         f"=== Reusable MLIR Python Schedule Library Verification Matrix "
-        f"({len(VERIFY_PAYLOADS)} Payloads x 4 Targets = {len(tasks)} Compilations, "
+        f"({len(selected_payloads)} Payloads x {len(selected_targets)} Targets = {len(tasks)} Compilations, "
         f"toolchain={tc.prefix_label}) ==="
     )
     for r in _run_tasks(tasks, args.jobs):
@@ -596,8 +615,21 @@ def main() -> None:
     pb.add_argument("--verbose", "-v", action="store_true", help="Print toolchain, commands, and LLVM diagnostics")
     pb.set_defaults(func=cmd_build)
 
-    pv = sub.add_parser("verify", help="Run full multi-target verification matrix")
+    pv = sub.add_parser("verify", help="Run MLIR Schedule Library verification matrix (full or filtered)")
     pv.add_argument("--out-dir", type=Path, default=default_verify_dir)
+    pv.add_argument(
+        "--target",
+        action="append",
+        default=[],
+        choices=["x86_avx512", "x86_avx2", "arm_sve", "nvidia_gpu"],
+        help="Verify only named target(s) (repeatable; default: all 4 targets)",
+    )
+    pv.add_argument(
+        "--payload",
+        action="append",
+        default=[],
+        help="Verify only named payload(s) (repeatable; default: all 16 payloads)",
+    )
     pv.add_argument("--jobs", "-j", type=int, default=dj)
     pv.add_argument("--verbose", "-v", action="store_true", help="Print toolchain, commands, and LLVM diagnostics")
     pv.set_defaults(func=cmd_verify)
