@@ -87,21 +87,22 @@ if grep -q "^CP2K_USE_MLIR:BOOL=ON" "$BUILD_DIR/CMakeCache.txt"; then
   }
 fi
 
-echo "=== [3/5] Verify MLIR symbol integration in installed libcp2k ==="
+echo "=== [3/5] Verify MLIR ABI hygiene in installed libcp2k ==="
 LIBCP2K_SO="$(find "$LIBDIR" -maxdepth 1 -name 'libcp2k.so*' -o -name 'libcp2k.a' | head -n 1)"
 test -n "$LIBCP2K_SO"
 if [[ "$MLIR_ON" -eq 1 ]]; then
+  if find "$PREFIX/include" -name 'cp2k_mlir*' | grep -q .; then
+    echo "ERROR: Internal MLIR headers must not be installed under $PREFIX/include" >&2
+    exit 1
+  fi
   if command -v nm >/dev/null 2>&1; then
     if [[ "$LIBCP2K_SO" == *.so* ]]; then
       NM_SYMS="$(nm -D --defined-only "$LIBCP2K_SO")"
-      grep -q "cp2k_mlir_format_startup_summary" <<<"$NM_SYMS" || {
-        echo "ERROR: Installed $LIBCP2K_SO missing cp2k_mlir_format_startup_summary" >&2
+      if grep -Eq ' (cp2k_mlir_|mlir_grid_|vdw_q0_tile64|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS"; then
+        echo "ERROR: Installed $LIBCP2K_SO leaks internal MLIR symbols into public dynamic ABI!" >&2
+        grep -E ' (cp2k_mlir_|mlir_grid_|vdw_q0_tile64|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS" | head -n 10 >&2
         exit 1
-      }
-      grep -q "vdw_q0_tile64" <<<"$NM_SYMS" || {
-        echo "ERROR: Installed $LIBCP2K_SO missing MLIR AOT symbol vdw_q0_tile64" >&2
-        exit 1
-      }
+      fi
     else
       test -f "$LIBDIR/libcp2k_mlir.a" || {
         echo "ERROR: Static install missing $LIBDIR/libcp2k_mlir.a" >&2

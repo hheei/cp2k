@@ -12,7 +12,47 @@
 #include <cstdarg>
 #include <cstdio>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 namespace {
+
+/* Return OS process peak RSS (ru_maxrss) in bytes, or 0 if unavailable. */
+double query_process_peak_rss_bytes() noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+  struct rusage ru {};
+  if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+#if defined(__APPLE__)
+    return static_cast<double>(ru.ru_maxrss);
+#else
+    return static_cast<double>(ru.ru_maxrss) * 1024.0;
+#endif
+  }
+#endif
+  return 0.0;
+}
+
+/* Return OS process current RSS in bytes via /proc/self/statm on Linux, or 0. */
+double query_process_cur_rss_bytes() noexcept {
+#if defined(__linux__)
+  if (std::FILE *fp = std::fopen("/proc/self/statm", "r")) {
+    unsigned long size_pages = 0;
+    unsigned long resident_pages = 0;
+    const int n = std::fscanf(fp, "%lu %lu", &size_pages, &resident_pages);
+    std::fclose(fp);
+    if (n == 2 && resident_pages > 0) {
+      const long page_sz = sysconf(_SC_PAGESIZE);
+      if (page_sz > 0) {
+        return static_cast<double>(resident_pages) *
+               static_cast<double>(page_sz);
+      }
+    }
+  }
+#endif
+  return 0.0;
+}
 
 class StrBuf {
 public:
@@ -95,7 +135,27 @@ int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
   return out.length();
 }
 
-int cp2k_mlir_format_finalize_summary(char *buf, int buf_len) {
+int cp2k_mlir_mem_stats_active(void) {
+  return cp2k::hpc::mem_stats_enabled() ? 1 : 0;
+}
+
+void cp2k_mlir_query_rank_mem_bytes(double out_bytes[4]) {
+  if (!out_bytes)
+    return;
+  auto &d = cp2k::hpc::runtime_diag();
+  out_bytes[0] =
+      static_cast<double>(d.mem_total_peak.load(std::memory_order_relaxed));
+  out_bytes[1] =
+      static_cast<double>(d.mem_total_cur.load(std::memory_order_relaxed));
+  out_bytes[2] = query_process_peak_rss_bytes();
+  out_bytes[3] = query_process_cur_rss_bytes();
+}
+
+int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
+                                      const double *min_bytes,
+                                      const double *max_bytes,
+                                      const double *sum_bytes, char *buf,
+                                      int buf_len) {
   auto &d = cp2k::hpc::runtime_diag();
   const bool want_diag = cp2k::hpc::diag_enabled();
   const bool want_mem = cp2k::hpc::mem_stats_enabled();
@@ -106,6 +166,21 @@ int cp2k_mlir_format_finalize_summary(char *buf, int buf_len) {
 
   if (want_diag) {
     out.appendf("MLIR| Runtime Dispatch & Fallback Diagnostics (rank 0)\n");
+
+    const uint64_t gmc_a = d.grid_mc_accel.load(std::memory_order_relaxed);
+    const uint64_t gmc_fb = d.grid_mc_fb_l.load(std::memory_order_relaxed);
+    const uint64_t gmc_tot = gmc_a + gmc_fb;
+    if (gmc_tot > 0) {
+      const double pct = 100.0 * static_cast<double>(gmc_a) / gmc_tot;
+      out.appendf("MLIR|   Grid move_cnt  : %5.1f%% accel (%llu/%llu)", pct,
+                  static_cast<unsigned long long>(gmc_a),
+                  static_cast<unsigned long long>(gmc_tot));
+      if (gmc_fb > 0) {
+        out.appendf("  [fallback: l>4=%llu]",
+                    static_cast<unsigned long long>(gmc_fb));
+      }
+      out.appendf("\n");
+    }
 
     const uint64_t gc_a = d.grid_col_accel.load(std::memory_order_relaxed);
     const uint64_t gc_lp = d.grid_col_fb_lp.load(std::memory_order_relaxed);
@@ -188,18 +263,57 @@ int cp2k_mlir_format_finalize_summary(char *buf, int buf_len) {
 
   if (want_mem) {
     constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
-    const int64_t tot_pk = d.mem_total_peak.load(std::memory_order_relaxed);
-    const int64_t tot_cur = d.mem_total_cur.load(std::memory_order_relaxed);
-    out.appendf("MLIR| Accelerated Workspace Summary (rank 0, tracked "
-                "peak=%.2f MiB, live=%.2f MiB)\n",
-                static_cast<double>(tot_pk) * kInvMiB,
-                static_cast<double>(tot_cur) * kInvMiB);
+    double local_fallback[4] = {0.0, 0.0, 0.0, 0.0};
+    if (!rank0_bytes) {
+      cp2k_mlir_query_rank_mem_bytes(local_fallback);
+      rank0_bytes = local_fallback;
+    }
+    const double r0_ws_pk = rank0_bytes[0] * kInvMiB;
+    const double r0_ws_cur = rank0_bytes[1] * kInvMiB;
+    const double r0_rss_pk = rank0_bytes[2] * kInvMiB;
+    const double r0_rss_cur = rank0_bytes[3] * kInvMiB;
+
+    out.appendf("MLIR| Memory Accounting (tracked C++/MLIR workspaces are a "
+                "subset of OS process RSS)\n");
+    out.appendf("MLIR|   Rank 0 tracked workspace : peak=%8.2f MiB  "
+                "(live=%7.2f MiB)\n",
+                r0_ws_pk, r0_ws_cur);
+    if (r0_rss_pk > 0.0 || r0_rss_cur > 0.0) {
+      if (r0_rss_cur > 0.0) {
+        out.appendf("MLIR|   Rank 0 process RSS (OS)  : peak=%8.2f MiB  "
+                    "(cur =%7.2f MiB)\n",
+                    r0_rss_pk, r0_rss_cur);
+      } else {
+        out.appendf("MLIR|   Rank 0 process RSS (OS)  : peak=%8.2f MiB\n",
+                    r0_rss_pk);
+      }
+    }
+    if (mpi_ranks > 1 && min_bytes && max_bytes && sum_bytes) {
+      const double inv_n = 1.0 / static_cast<double>(mpi_ranks);
+      out.appendf("MLIR|   All ranks (%d) ws peak   : min=%7.2f  avg=%7.2f  "
+                  "max=%7.2f  sum=%8.2f MiB\n",
+                  mpi_ranks, min_bytes[0] * kInvMiB,
+                  sum_bytes[0] * inv_n * kInvMiB, max_bytes[0] * kInvMiB,
+                  sum_bytes[0] * kInvMiB);
+      if (max_bytes[2] > 0.0) {
+        out.appendf("MLIR|   All ranks (%d) OS RSS pk : min=%7.2f  avg=%7.2f  "
+                    "max=%7.2f  sum=%8.2f MiB\n",
+                    mpi_ranks, min_bytes[2] * kInvMiB,
+                    sum_bytes[2] * inv_n * kInvMiB, max_bytes[2] * kInvMiB,
+                    sum_bytes[2] * kInvMiB);
+      }
+    }
+    bool printed_header = false;
     for (size_t i = 0; i < cp2k::hpc::RuntimeDiag::kNumTags; ++i) {
       const int64_t pk = d.mem_peak[i].load(std::memory_order_relaxed);
       if (pk <= 0)
         continue;
+      if (!printed_header) {
+        out.appendf("MLIR|   Rank 0 workspace breakdown:\n");
+        printed_header = true;
+      }
       const int64_t cur = d.mem_cur[i].load(std::memory_order_relaxed);
-      out.appendf("MLIR|   %-18s : peak=%8.2f MiB  (live=%7.2f MiB)\n",
+      out.appendf("MLIR|     %-18s : peak=%8.2f MiB  (live=%7.2f MiB)\n",
                   cp2k::hpc::mem_tag_name(static_cast<cp2k::hpc::MemTag>(i)),
                   static_cast<double>(pk) * kInvMiB,
                   static_cast<double>(cur) * kInvMiB);

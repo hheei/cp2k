@@ -48,7 +48,7 @@ public:
 
   int get() noexcept {
     int v = val_.load(std::memory_order_relaxed);
-    if (v < 0) {
+    if (v < 0) [[unlikely]] {
       v = parse_env_int(name_, def_) != 0 ? 1 : 0;
       val_.store(v, std::memory_order_relaxed);
     }
@@ -229,8 +229,12 @@ struct RuntimeDiag {
     }
   }
 
+  bool mem_tracking_active() noexcept {
+    return mem_flag.enabled() || diag_flag.enabled();
+  }
+
   void record_alloc(MemTag tag, size_t bytes) noexcept {
-    if (bytes == 0)
+    if (!mem_tracking_active() || bytes == 0) [[likely]]
       return;
     const size_t idx =
         static_cast<size_t>(tag) < kNumTags ? static_cast<size_t>(tag) : 0U;
@@ -243,7 +247,7 @@ struct RuntimeDiag {
   }
 
   void record_free(MemTag tag, size_t bytes) noexcept {
-    if (bytes == 0)
+    if (!mem_tracking_active() || bytes == 0) [[likely]]
       return;
     const size_t idx =
         static_cast<size_t>(tag) < kNumTags ? static_cast<size_t>(tag) : 0U;
@@ -277,18 +281,18 @@ struct RuntimeDiag {
   }
 };
 
-inline RuntimeDiag &runtime_diag() noexcept {
-  static RuntimeDiag inst;
-  return inst;
-}
+/* Constant-initialized inline storage: eliminates function-local static guard
+ * branches on every diag_enabled() / mem_stats_enabled() check. */
+inline RuntimeDiag g_runtime_diag{};
+
+inline RuntimeDiag &runtime_diag() noexcept { return g_runtime_diag; }
 
 inline bool diag_enabled() noexcept {
-  return runtime_diag().diag_flag.enabled();
+  return g_runtime_diag.diag_flag.enabled();
 }
 
 inline bool mem_stats_enabled() noexcept {
-  return runtime_diag().mem_flag.enabled() ||
-         runtime_diag().diag_flag.enabled();
+  return g_runtime_diag.mem_tracking_active();
 }
 
 inline void report_alloc_failure(MemTag tag, size_t bytes) noexcept {

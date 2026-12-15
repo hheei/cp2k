@@ -85,7 +85,7 @@ extern "C" {
 
 int cp2k_mlir_grid_mode(void) {
   int v = g_grid_mode.load(std::memory_order_relaxed);
-  if (v < 0) {
+  if (v < 0) [[unlikely]] {
     const int parsed = cp2k::hpc::parse_env_int("CP2K_MLIR_GRID", 7);
     if (parsed == 1)
       v = 7;
@@ -102,15 +102,17 @@ bool cp2k_mlir_grid_cab_to_cxyz(int la_max, int la_min, int lb_max, int lb_min,
                                 double prefactor, const double ra[3],
                                 const double rb[3], const double rp[3],
                                 const double *cab, double *cxyz) {
-  if (!(cp2k_mlir_grid_mode() & 1) || la_max < 0 || lb_max < 0 ||
-      la_max > kMcMaxL || lb_max > kMcMaxL) {
-    if (cp2k::hpc::diag_enabled() && (cp2k_mlir_grid_mode() & 1)) {
-      cp2k::hpc::runtime_diag().grid_mc_fb_l.fetch_add(
-          1, std::memory_order_relaxed);
+  const bool mc_enabled = (cp2k_mlir_grid_mode() & 1) != 0;
+  if (!mc_enabled || la_max < 0 || lb_max < 0 || la_max > kMcMaxL ||
+      lb_max > kMcMaxL) {
+    if (cp2k::hpc::diag_enabled()) [[unlikely]] {
+      if (mc_enabled)
+        cp2k::hpc::runtime_diag().grid_mc_fb_l.fetch_add(
+            1, std::memory_order_relaxed);
     }
     return false;
   }
-  if (cp2k::hpc::diag_enabled()) {
+  if (cp2k::hpc::diag_enabled()) [[unlikely]] {
     cp2k::hpc::runtime_diag().grid_mc_accel.fetch_add(
         1, std::memory_order_relaxed);
   }
@@ -268,7 +270,7 @@ bool cp2k_mlir_grid_plane_col(int lp, const double *cxy, const double *polx,
   static_assert(sizeof(int) == sizeof(int32_t), "CP2K int must be 32-bit");
   const bool enabled = (cp2k_mlir_grid_mode() & 4) != 0;
   if (!enabled || lp < 0 || lp > kColFusedMaxLp) {
-    if (cp2k::hpc::diag_enabled()) {
+    if (cp2k::hpc::diag_enabled()) [[unlikely]] {
       auto &d = cp2k::hpc::runtime_diag();
       if (!enabled)
         d.grid_col_fb_disabled.fetch_add(1, std::memory_order_relaxed);
@@ -277,7 +279,7 @@ bool cp2k_mlir_grid_plane_col(int lp, const double *cxy, const double *polx,
     }
     return false;
   }
-  if (cp2k::hpc::diag_enabled()) {
+  if (cp2k::hpc::diag_enabled()) [[unlikely]] {
     cp2k::hpc::runtime_diag().grid_col_accel.fetch_add(
         1, std::memory_order_relaxed);
   }
@@ -297,7 +299,7 @@ bool cp2k_mlir_grid_plane_int(int lp, const double *polx, const double *poly,
   static_assert(sizeof(int) == sizeof(int32_t), "CP2K int must be 32-bit");
   const bool enabled = (cp2k_mlir_grid_mode() & 4) != 0;
   if (!enabled || lp < 0 || lp > kIntFusedMaxLp) {
-    if (cp2k::hpc::diag_enabled()) {
+    if (cp2k::hpc::diag_enabled()) [[unlikely]] {
       auto &d = cp2k::hpc::runtime_diag();
       if (!enabled)
         d.grid_int_fb_disabled.fetch_add(1, std::memory_order_relaxed);
@@ -306,7 +308,7 @@ bool cp2k_mlir_grid_plane_int(int lp, const double *polx, const double *poly,
     }
     return false;
   }
-  if (cp2k::hpc::diag_enabled()) {
+  if (cp2k::hpc::diag_enabled()) [[unlikely]] {
     cp2k::hpc::runtime_diag().grid_int_accel.fetch_add(
         1, std::memory_order_relaxed);
   }

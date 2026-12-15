@@ -121,6 +121,7 @@ MODULE environment
    USE voronoi_interface,               ONLY: finalize_libvori
 #if defined(__MLIR)
    USE ISO_C_BINDING,                   ONLY: C_CHAR,&
+                                              C_DOUBLE,&
                                               C_INT,&
                                               C_NEW_LINE
 #endif
@@ -148,10 +149,24 @@ MODULE environment
          INTEGER(KIND=C_INT) :: n
       END FUNCTION cp2k_mlir_format_startup_summary
 
-      FUNCTION cp2k_mlir_format_finalize_summary(buf, buf_len) RESULT(n) &
+      FUNCTION cp2k_mlir_mem_stats_active() RESULT(active) &
+         BIND(C, NAME="cp2k_mlir_mem_stats_active")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT) :: active
+      END FUNCTION cp2k_mlir_mem_stats_active
+
+      SUBROUTINE cp2k_mlir_query_rank_mem_bytes(out_bytes) &
+         BIND(C, NAME="cp2k_mlir_query_rank_mem_bytes")
+         IMPORT :: C_DOUBLE
+         REAL(KIND=C_DOUBLE), DIMENSION(4), INTENT(OUT) :: out_bytes
+      END SUBROUTINE cp2k_mlir_query_rank_mem_bytes
+
+      FUNCTION cp2k_mlir_format_finalize_summary(mpi_ranks, rank0_bytes, min_bytes, max_bytes, &
+                                                 sum_bytes, buf, buf_len) RESULT(n) &
          BIND(C, NAME="cp2k_mlir_format_finalize_summary")
-         IMPORT :: C_CHAR, C_INT
-         INTEGER(KIND=C_INT), VALUE :: buf_len
+         IMPORT :: C_CHAR, C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE :: mpi_ranks, buf_len
+         REAL(KIND=C_DOUBLE), DIMENSION(4), INTENT(IN) :: rank0_bytes, min_bytes, max_bytes, sum_bytes
          CHARACTER(KIND=C_CHAR), DIMENSION(*), INTENT(OUT) :: buf
          INTEGER(KIND=C_INT) :: n
       END FUNCTION cp2k_mlir_format_finalize_summary
@@ -1305,6 +1320,10 @@ CONTAINS
                                                             sort_by_self_time
       REAL(KIND=dp)                                      :: r_timings
       TYPE(cp_logger_type), POINTER                      :: logger
+#if defined(__MLIR)
+      REAL(KIND=C_DOUBLE), DIMENSION(4)                  :: mlir_mem_max, mlir_mem_min, &
+                                                            mlir_mem_r0, mlir_mem_sum
+#endif
 
       ! Look if we inherited a failure, more care is needed if so
       ! i.e. the input is most likely not available
@@ -1385,6 +1404,10 @@ CONTAINS
       CALL rm_mp_perf_env()
       CALL rm_timer_env()
 
+#if defined(__MLIR)
+      CALL collect_mlir_finalize_mem(para_env, mlir_mem_r0, mlir_mem_min, mlir_mem_max, mlir_mem_sum)
+#endif
+
       IF (para_env%is_source()) THEN
          iw = cp_print_key_unit_nr(logger, root_section, "GLOBAL%PROGRAM_RUN_INFO", &
                                    extension=".log")
@@ -1407,7 +1430,8 @@ CONTAINS
          ! Print OpenMP issue counter and number of warnings for this workload
          IF (iw > 0) THEN
 #if defined(__MLIR)
-            CALL write_mlir_finalize_report(iw)
+            CALL write_mlir_finalize_report(iw, para_env%num_pe, mlir_mem_r0, mlir_mem_min, &
+                                            mlir_mem_max, mlir_mem_sum)
 #endif
             IF (0 <= m_omp_trace_issues()) THEN
                WRITE (iw, "(T2,A,I0)") "The number of traced issues for OpenMP : ", m_omp_trace_issues()
@@ -1462,13 +1486,42 @@ CONTAINS
       END IF
    END SUBROUTINE write_mlir_c_buffer
 
-   SUBROUTINE write_mlir_finalize_report(unit_nr)
-      INTEGER, INTENT(IN)                                :: unit_nr
+   SUBROUTINE collect_mlir_finalize_mem(para_env, mem_r0, mem_min, mem_max, mem_sum)
+      TYPE(mp_para_env_type), INTENT(IN)                 :: para_env
+      REAL(KIND=C_DOUBLE), DIMENSION(4), INTENT(OUT)     :: mem_r0, mem_min, mem_max, mem_sum
+
+      INTEGER                                            :: want_mem
+      REAL(KIND=C_DOUBLE), DIMENSION(4)                  :: local_bytes
+
+      want_mem = INT(cp2k_mlir_mem_stats_active())
+      CALL para_env%max(want_mem)
+      IF (want_mem == 0) THEN
+         mem_r0 = 0.0_C_DOUBLE
+         mem_min = 0.0_C_DOUBLE
+         mem_max = 0.0_C_DOUBLE
+         mem_sum = 0.0_C_DOUBLE
+         RETURN
+      END IF
+      CALL cp2k_mlir_query_rank_mem_bytes(local_bytes)
+      mem_r0 = local_bytes
+      mem_min = local_bytes
+      mem_max = local_bytes
+      mem_sum = local_bytes
+      CALL para_env%min(mem_min)
+      CALL para_env%max(mem_max)
+      CALL para_env%sum(mem_sum)
+   END SUBROUTINE collect_mlir_finalize_mem
+
+   SUBROUTINE write_mlir_finalize_report(unit_nr, num_pe, mem_r0, mem_min, mem_max, mem_sum)
+      INTEGER, INTENT(IN)                                :: unit_nr, num_pe
+      REAL(KIND=C_DOUBLE), DIMENSION(4), INTENT(IN)      :: mem_r0, mem_min, mem_max, mem_sum
 
       CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(4096)     :: mlir_buf
       INTEGER(KIND=C_INT)                                :: mlir_len
 
-      mlir_len = cp2k_mlir_format_finalize_summary(mlir_buf, INT(SIZE(mlir_buf), KIND=C_INT))
+      mlir_len = cp2k_mlir_format_finalize_summary( &
+                 INT(num_pe, KIND=C_INT), mem_r0, mem_min, mem_max, &
+                 mem_sum, mlir_buf, INT(SIZE(mlir_buf), KIND=C_INT))
       IF (mlir_len > 0_C_INT) THEN
          WRITE (UNIT=unit_nr, FMT="()")
          CALL write_mlir_c_buffer(unit_nr, mlir_buf, mlir_len)

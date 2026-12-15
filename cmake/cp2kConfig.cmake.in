@@ -210,6 +210,9 @@ if(NOT TARGET cp2k::cp2k)
   endif()
 
   set(CP2K_USE_TRIC @CP2K_USE_TRIC@)
+  # Public ABI is cp2k::cp2k (libcp2k.h and Fortran modules). Internal MLIR
+  # kernel symbols/targets (when CP2K_USE_MLIR=ON) are private implementation
+  # details and not part of CP2K's public ABI.
   set(CP2K_USE_MLIR @CP2K_USE_MLIR@)
 
   include("${CMAKE_CURRENT_LIST_DIR}/cp2kTargets.cmake")
