@@ -22,9 +22,6 @@ struct cp2k_mlir_ot_precond {
   std::vector<double> full_evals;
   std::vector<double> occ_evals;
   double energy_gap = 0.2;
-  cp2k::hpc::AlignedBuf<double> tmp_loc;
-  cp2k::hpc::AlignedBuf<double> tmp_full;
-  cp2k::hpc::AlignedBuf<double> ring_buf;
 
   void apply(int k, const double *x_loc, double *x_full_buf,
              const std::vector<int> &rcounts, const std::vector<int> &rdispls,

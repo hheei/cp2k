@@ -95,22 +95,50 @@ uint64_t RowSlabOp::hash_pattern(int is_sym, int transpose_in, int nblk,
   return h;
 }
 
+void RowSlabOp::release_import_plan() noexcept {
+  cached_hash = 0;
+  cached_nblk = -1;
+  cached_is_sym = false;
+  cached_transpose = false;
+  total_val_send = 0;
+  total_val_recv = 0;
+  std::vector<int>().swap(send_counts);
+  std::vector<int>().swap(send_displs);
+  std::vector<int>().swap(recv_counts);
+  std::vector<int>().swap(recv_displs);
+  std::vector<SendItem>().swap(send_items);
+  std::vector<RecvItem>().swap(recv_items);
+}
+
+void RowSlabOp::reset() noexcept {
+  valid = false;
+  is_dense = false;
+  release_import_plan();
+  dense_vals.reset();
+  bsr_vals.reset();
+  std::vector<int>().swap(row_run_ptr);
+  std::vector<BsrRun>().swap(bsr_runs);
+}
+
 bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
                              int transpose_in, int force_dense, int nblk_loc,
                              const int *row_blk, const int *col_blk,
                              const int *row_off, const int *col_off,
                              const int *row_sz, const int *col_sz,
-                             const double *const *blk_ptrs) {
+                             const double *const *blk_ptrs,
+                             ImportScratch *scratch, bool keep_plan) {
   const int P = part.mpi.nprocs;
   const uint64_t h =
-      hash_pattern(is_sym, transpose_in, nblk_loc, row_blk, col_blk);
-  const int same_loc = (valid && cached_hash == h && cached_nblk == nblk_loc &&
+      keep_plan ? hash_pattern(is_sym, transpose_in, nblk_loc, row_blk, col_blk)
+                : 0;
+  const int same_loc = (keep_plan && valid && cached_hash == h &&
+                        cached_nblk == nblk_loc &&
                         cached_is_sym == (is_sym != 0) &&
                         cached_transpose == (transpose_in != 0) &&
                         (!force_dense || is_dense))
                            ? 1
                            : 0;
-  const int same_all = part.mpi.allreduce_land(same_loc);
+  const int same_all = keep_plan ? part.mpi.allreduce_land(same_loc) : 0;
 
   if (!same_all) {
     std::vector<int> meta_send_cnt(P, 0);
@@ -133,12 +161,12 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
     send_displs.assign(P, 0);
     recv_counts.assign(P, 0);
     recv_displs.assign(P, 0);
-    int total_meta_send = 0, total_val_send = 0;
+    int total_meta_send = 0, tot_val_send_i = 0;
     for (int p = 0; p < P; ++p) {
       meta_send_disp[p] = total_meta_send;
       total_meta_send += meta_send_cnt[p];
-      send_displs[p] = total_val_send;
-      total_val_send += send_counts[p];
+      send_displs[p] = tot_val_send_i;
+      tot_val_send_i += send_counts[p];
     }
 
     std::vector<int> meta_send(
@@ -181,12 +209,12 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
     part.mpi.alltoall_int(meta_send_cnt.data(), meta_recv_cnt.data(), 1);
     part.mpi.alltoall_int(send_counts.data(), recv_counts.data(), 1);
 
-    int total_meta_recv = 0, total_val_recv = 0;
+    int total_meta_recv = 0, tot_val_recv_i = 0;
     for (int p = 0; p < P; ++p) {
       meta_recv_disp[p] = total_meta_recv;
       total_meta_recv += meta_recv_cnt[p];
-      recv_displs[p] = total_val_recv;
-      total_val_recv += recv_counts[p];
+      recv_displs[p] = tot_val_recv_i;
+      tot_val_recv_i += recv_counts[p];
     }
 
     std::vector<int> meta_recv(
@@ -209,8 +237,8 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
       nnz_loc += static_cast<size_t>(rs) * static_cast<size_t>(cs);
     }
 
-    send_buf.ensure(static_cast<size_t>(std::max(total_val_send, 1)));
-    recv_buf.ensure(static_cast<size_t>(std::max(total_val_recv, 1)));
+    total_val_send = static_cast<size_t>(std::max(tot_val_send_i, 0));
+    total_val_recv = static_cast<size_t>(std::max(tot_val_recv_i, 0));
 
     const size_t dense_elems =
         static_cast<size_t>(part.my_nrows) * static_cast<size_t>(part.n_ao);
@@ -220,11 +248,13 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
                 nnz_loc * 100 >= dense_elems * 35);
 
     if (is_dense) {
+      bsr_vals.reset();
+      std::vector<BsrRun>().swap(bsr_runs);
+      std::vector<int>().swap(row_run_ptr);
       dense_vals.ensure(std::max<size_t>(dense_elems, 1));
       std::memset(dense_vals.data(), 0, dense_elems * sizeof(double));
-      bsr_runs.clear();
-      row_run_ptr.clear();
     } else {
+      dense_vals.reset();
       std::vector<std::vector<int>> row_bucket(
           static_cast<size_t>(part.my_nblks));
       for (int i = 0; i < nrecv_blks; ++i) {
@@ -284,8 +314,14 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
     cached_transpose = (transpose_in != 0);
   }
 
+  AlignedBuf<double> local_sbuf, local_rbuf;
+  AlignedBuf<double> &sbuf_ref = scratch ? scratch->send_buf : local_sbuf;
+  AlignedBuf<double> &rbuf_ref = scratch ? scratch->recv_buf : local_rbuf;
+  sbuf_ref.ensure(std::max<size_t>(total_val_send, 1));
+  rbuf_ref.ensure(std::max<size_t>(total_val_recv, 1));
+
   const int nsend = static_cast<int>(send_items.size());
-  double *sbuf = send_buf.data();
+  double *sbuf = sbuf_ref.data();
 #pragma omp parallel for schedule(static) if (nsend > 256)
   for (int i = 0; i < nsend; ++i) {
     const SendItem &si = send_items[i];
@@ -305,9 +341,10 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
     }
   }
 
-  double *rbuf = recv_buf.data();
+  double *rbuf = rbuf_ref.data();
   part.mpi.alltoallv_double(sbuf, send_counts.data(), send_displs.data(), rbuf,
                             recv_counts.data(), recv_displs.data());
+  if (!scratch) local_sbuf.reset();
 
   const int nrecv = static_cast<int>(recv_items.size());
   if (is_dense) {
@@ -338,6 +375,7 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
       }
     }
   }
+  if (!keep_plan) release_import_plan();
   return true;
 }
 
@@ -396,6 +434,26 @@ void ring_dense_matmul(const RowPartition &part, const double *a_loc,
   const int N = part.n_ao;
   const int my_m = part.my_nrows;
 
+  const char trN = 'N';
+  const double one = 1.0, zero = 0.0;
+  if (P == 1) {
+    if (my_m > 0 && N > 0) {
+      OpenBlasSingleThreadGuard blas_guard;
+#pragma omp parallel if (my_m >= 32)
+      {
+        int r0 = 0, r1 = 0;
+        omp_chunk_bounds(my_m, r0, r1);
+        const int m = r1 - r0;
+        if (m > 0) {
+          dgemm_(&trN, &trN, &N, &m, &N, &one, b_loc, &N,
+                 a_loc + static_cast<size_t>(r0) * N, &N, &zero,
+                 c_loc + static_cast<size_t>(r0) * N, &N);
+        }
+      }
+    }
+    return;
+  }
+
   int max_rows = 0;
   for (int r = 0; r < P; ++r) max_rows = std::max(max_rows, part.rank_row_count[r]);
   ring_buf.ensure(static_cast<size_t>(std::max(max_rows, 1)) * N * 2);
@@ -406,8 +464,6 @@ void ring_dense_matmul(const RowPartition &part, const double *a_loc,
     std::memcpy(cur_b, b_loc, static_cast<size_t>(my_m) * N * sizeof(double));
   }
 
-  const char trN = 'N';
-  const double one = 1.0;
 #ifdef __parallel
   const int prev_rank = (me - 1 + P) % P;
   const int next_rank = (me + 1) % P;

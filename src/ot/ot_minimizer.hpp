@@ -38,8 +38,7 @@ struct SpinState {
   std::vector<int> ag_displs;
 
   /* Row-major [my_nrows x k] orbital arrays */
-  cp2k::hpc::AlignedBuf<double> C0, SC0, PSC0, C, X, SX, HC, HC_scaled, GX, DX,
-      GX_old;
+  cp2k::hpc::AlignedBuf<double> C0, SC0, PSC0, C, X, SX, HC, GX, DX, GX_old;
   std::vector<cp2k::hpc::AlignedBuf<double>> H_X, H_E;
 
   /* Column-major replicated [k x k] subspace arrays */
@@ -67,9 +66,9 @@ struct cp2k_mlir_ot_session {
   bool active = false;
 
   cp2k::ot::RowSlabOp S_op;
+  cp2k::ot::ImportScratch h_import_scratch;
   std::vector<cp2k::ot::SpinState> spins;
   cp2k::hpc::AlignedBuf<double> full_buf;
-  cp2k::hpc::AlignedBuf<double> dm_scaled_full;
   int full_buf_c_spin = -1;
 
   int set_overlap(int is_sym, int nblk_loc, const int *row_blk,

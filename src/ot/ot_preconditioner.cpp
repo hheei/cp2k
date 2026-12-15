@@ -23,29 +23,26 @@ void cp2k_mlir_ot_precond::apply(int k, const double *x_loc, double *x_full_buf,
     op_main.multiply(part, k, x_full_buf, y_loc);
   } else if (kind == CP2K_MLIR_OT_PRECOND_ALL) {
     const int my_m = part.my_nrows;
-    tmp_loc.ensure(static_cast<size_t>(std::max(my_m, 1)) * k);
-    tmp_full.ensure(static_cast<size_t>(std::max(part.n_ao, 1)) * k);
     part.mpi.allgatherv_double(x_loc, my_m * k, x_full_buf, rcounts.data(),
                                rdispls.data());
-    op_trans.multiply(part, k, x_full_buf, tmp_loc.data());
+    op_trans.multiply(part, k, x_full_buf, y_loc);
     const int r0 = part.my_row0;
     const double gap = energy_gap;
     const double *fe = full_evals.data();
     const double *oe = occ_evals.data();
     const int n_occ = static_cast<int>(occ_evals.size());
-    double *tl = tmp_loc.data();
 #pragma omp parallel for schedule(static) if (my_m >= 32)
     for (int i = 0; i < my_m; ++i) {
       const double ei = fe[r0 + i];
-      double *row = tl + static_cast<size_t>(i) * k;
+      double *row = y_loc + static_cast<size_t>(i) * k;
       for (int j = 0; j < k; ++j) {
         const double oj = (j < n_occ) ? oe[j] : oe[n_occ - 1];
         row[j] /= std::max(gap, ei - oj);
       }
     }
-    part.mpi.allgatherv_double(tl, my_m * k, tmp_full.data(), rcounts.data(),
+    part.mpi.allgatherv_double(y_loc, my_m * k, x_full_buf, rcounts.data(),
                                rdispls.data());
-    op_main.multiply(part, k, tmp_full.data(), y_loc);
+    op_main.multiply(part, k, x_full_buf, y_loc);
   }
 }
 
@@ -76,19 +73,23 @@ int precond_import(
   pc->kind = kind;
   if (!pc->op_main.import_dbcsr(pc->part, is_sym, 0, 0, nblk_loc, row_blk,
                                 col_blk, row_off, col_off, row_sz, col_sz,
-                                blk_ptrs)) {
+                                blk_ptrs, nullptr, /*keep_plan=*/false)) {
     return 0;
   }
   if (kind == CP2K_MLIR_OT_PRECOND_ALL) {
     if (!full_evals || !occ_evals || n_occ <= 0) return 0;
     if (!pc->op_trans.import_dbcsr(pc->part, is_sym, 1, 0, nblk_loc, row_blk,
                                    col_blk, row_off, col_off, row_sz, col_sz,
-                                   blk_ptrs)) {
+                                   blk_ptrs, nullptr, /*keep_plan=*/false)) {
       return 0;
     }
     pc->full_evals.assign(full_evals, full_evals + n_ao);
     pc->occ_evals.assign(occ_evals, occ_evals + n_occ);
     pc->energy_gap = energy_gap;
+  } else {
+    pc->op_trans.reset();
+    std::vector<double>().swap(pc->full_evals);
+    std::vector<double>().swap(pc->occ_evals);
   }
   return 1;
 }
@@ -113,12 +114,12 @@ int hotelling_update(
 
   RowSlabOp A_op;
   if (!A_op.import_dbcsr(part, a_is_sym, 0, 1, a_nblk_loc, a_row_blk, a_col_blk,
-                         a_row_off, a_col_off, a_row_sz, a_col_sz, a_blk_ptrs)) {
+                         a_row_off, a_col_off, a_row_sz, a_col_sz, a_blk_ptrs,
+                         nullptr, /*keep_plan=*/false)) {
     return 0;
   }
 
   auto *pc = *handle;
-  AlignedBuf<double> X_loc(std::max<size_t>(loc_elems, 1));
   const int cached_ok_loc =
       (use_guess && pc && pc->kind == CP2K_MLIR_OT_PRECOND_SINGLE &&
        pc->op_main.valid && pc->op_main.is_dense && pc->part.n_ao == n_ao &&
@@ -128,21 +129,22 @@ int hotelling_update(
   const int use_cached_pc = part.mpi.allreduce_land(cached_ok_loc);
   const int any_x_blk = part.mpi.allreduce_lor(x_nblk_loc > 0 ? 1 : 0);
 
+  AlignedBuf<double> X_loc;
   if (use_cached_pc) {
-    std::memcpy(X_loc.data(), pc->op_main.dense_vals.data(),
-                loc_elems * sizeof(double));
+    X_loc = std::move(pc->op_main.dense_vals);
+    pc->op_main.valid = false;
   } else if (use_guess && any_x_blk) {
     RowSlabOp X_imp;
     if (!X_imp.import_dbcsr(
             part, x_is_sym, 0, 1, x_nblk_loc, x_row_blk, x_col_blk, x_row_off,
             x_col_off, x_row_sz, x_col_sz,
-            reinterpret_cast<const double *const *>(x_blk_ptrs))) {
+            reinterpret_cast<const double *const *>(x_blk_ptrs), nullptr,
+            /*keep_plan=*/false)) {
       return 0;
     }
-    std::memcpy(X_loc.data(), X_imp.dense_vals.data(),
-                loc_elems * sizeof(double));
+    X_loc = std::move(X_imp.dense_vals);
   } else {
-    std::memset(X_loc.data(), 0, loc_elems * sizeof(double));
+    X_loc.allocate(std::max<size_t>(loc_elems, 1), /*zero=*/true);
     for (int i = 0; i < part.my_nrows; ++i) {
       X_loc[static_cast<size_t>(i) * n_ao + (part.my_row0 + i)] = 1.0;
     }
@@ -186,6 +188,12 @@ int hotelling_update(
   }
   if (!converged) return 0;
 
+  /* Release all iteration slabs before symmetrization and DBCSR scatter-back. */
+  A_op.reset();
+  T_loc.reset();
+  tmp2_loc.reset();
+  ring_buf.reset();
+
   symmetrize_1d_row_slab(part, xl);
 
   if (!pc || pc->part.n_ao != n_ao || pc->part.n_blk_rows != n_blk_rows) {
@@ -195,15 +203,18 @@ int hotelling_update(
     *handle = pc;
   }
   pc->kind = CP2K_MLIR_OT_PRECOND_SINGLE;
+  pc->op_trans.reset();
+  std::vector<double>().swap(pc->full_evals);
+  std::vector<double>().swap(pc->occ_evals);
+  pc->op_main.reset();
   pc->op_main.valid = true;
   pc->op_main.is_dense = true;
-  pc->op_main.cached_hash = 0;
-  pc->op_main.dense_vals.ensure(std::max<size_t>(loc_elems, 1));
-  std::memcpy(pc->op_main.dense_vals.data(), xl, loc_elems * sizeof(double));
+  pc->op_main.dense_vals = std::move(X_loc);
 
   if (any_x_blk) {
-    scatter_slab_to_dbcsr_blocks(part, xl, x_nblk_loc, x_row_blk, x_row_off,
-                                 x_col_off, x_row_sz, x_col_sz, x_blk_ptrs);
+    scatter_slab_to_dbcsr_blocks(part, pc->op_main.dense_vals.data(),
+                                 x_nblk_loc, x_row_blk, x_row_off, x_col_off,
+                                 x_row_sz, x_col_sz, x_blk_ptrs);
   }
   return 1;
 }

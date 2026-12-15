@@ -29,12 +29,11 @@ void SpinState::allocate(const RowPartition &part, int k_in, int diis_m_in,
   const size_t kk = std::max<size_t>(static_cast<size_t>(k) * k, 1);
   C0.ensure(nk);
   SC0.ensure(nk);
-  PSC0.ensure(nk);
+  PSC0.reset();
   C.ensure(nk);
   X.ensure(nk);
   SX.ensure(nk);
   HC.ensure(nk);
-  HC_scaled.ensure(nk);
   GX.ensure(nk);
   if (use_dx) {
     DX.ensure(nk);
@@ -47,22 +46,18 @@ void SpinState::allocate(const RowPartition &part, int k_in, int diis_m_in,
   if (diis_m > 0) {
     H_X.resize(static_cast<size_t>(diis_m));
     H_E.resize(static_cast<size_t>(diis_m));
-    for (int i = 0; i < diis_m; ++i) {
-      H_X[i].ensure(nk);
-      H_E[i].ensure(nk);
-    }
   }
   P.ensure(kk);
   R.ensure(kk);
   cosp.ensure(kk);
   sinp.ensure(kk);
-  cosp_b.ensure(kk);
-  sinp_b.ensure(kk);
-  OS.ensure(kk);
+  cosp_b.reset();
+  sinp_b.reset();
+  OS.reset();
   buf1.ensure(kk);
   buf2.ensure(kk);
   buf3.ensure(kk);
-  buf4.ensure(kk);
+  buf4.reset();
   evals.assign(static_cast<size_t>(k), 0.0);
 }
 
@@ -78,7 +73,8 @@ int cp2k_mlir_ot_session::set_overlap(
     const int *col_sz, const double *const *blk_ptrs) {
   if (has_unit_metric) return 1;
   return S_op.import_dbcsr(part, is_sym, 0, 0, nblk_loc, row_blk, col_blk,
-                           row_off, col_off, row_sz, col_sz, blk_ptrs)
+                           row_off, col_off, row_sz, col_sz, blk_ptrs, nullptr,
+                           /*keep_plan=*/false)
              ? 1
              : 0;
 }
@@ -144,7 +140,8 @@ int cp2k_mlir_ot_session::calc_hc(
   if (!active || ispin < 0 || ispin >= nspin) return 0;
   SpinState &st = spins[ispin];
   if (!st.H_op.import_dbcsr(part, is_sym, 0, 0, nblk_loc, row_blk, col_blk,
-                            row_off, col_off, row_sz, col_sz, blk_ptrs)) {
+                            row_off, col_off, row_sz, col_sz, blk_ptrs,
+                            &h_import_scratch, /*keep_plan=*/true)) {
     return 0;
   }
   if (full_buf_c_spin != ispin) {
@@ -336,6 +333,9 @@ int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
       std::memcpy(st.cosp.data(), both_cs.data(), kk * sizeof(double));
       std::memcpy(st.sinp.data(), both_cs.data() + kk, kk * sizeof(double));
     }
+    const size_t k_kc = std::max<size_t>(static_cast<size_t>(k) * kc, 1);
+    st.cosp_b.ensure(k_kc);
+    st.sinp_b.ensure(k_kc);
     eval_p2m_b_matrices_mlir(k, kc0, kc1, st.evals.data(), st.cosp_b.data(),
                              st.sinp_b.data());
   }
@@ -353,16 +353,33 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
   const size_t nk = static_cast<size_t>(my_m) * k;
   const size_t kk = static_cast<size_t>(k) * k;
 
-  const double *hc_in = st.HC.data();
-  double *hc = st.HC_scaled.data();
-#pragma omp parallel for schedule(static) if (my_m >= 32)
-  for (int i = 0; i < my_m; ++i) {
-    const double *src = hc_in + static_cast<size_t>(i) * k;
-    double *dst = hc + static_cast<size_t>(i) * k;
-    for (int j = 0; j < k; ++j) dst[j] = src[j] * scaling_factor[j];
+  bool uniform_sf = true;
+  const double sf0 = (k > 0) ? scaling_factor[0] : 1.0;
+  for (int j = 1; j < k; ++j) {
+    if (scaling_factor[j] != sf0) {
+      uniform_sf = false;
+      break;
+    }
   }
 
-  local_rm_cm(my_m, k, 1.0, hc, st.sinp.data(), 0.0, st.GX.data());
+  AlignedBuf<double> hc_scaled_tmp;
+  const double *hc = st.HC.data();
+  double hc_alpha = sf0;
+  if (!uniform_sf) {
+    hc_scaled_tmp.allocate(std::max<size_t>(nk, 1));
+    const double *hc_in = st.HC.data();
+    double *dst_all = hc_scaled_tmp.data();
+#pragma omp parallel for schedule(static) if (my_m >= 32)
+    for (int i = 0; i < my_m; ++i) {
+      const double *src = hc_in + static_cast<size_t>(i) * k;
+      double *dst = dst_all + static_cast<size_t>(i) * k;
+      for (int j = 0; j < k; ++j) dst[j] = src[j] * scaling_factor[j];
+    }
+    hc = dst_all;
+    hc_alpha = 1.0;
+  }
+
+  local_rm_cm(my_m, k, hc_alpha, hc, st.sinp.data(), 0.0, st.GX.data());
 
   if (st.do_taylor) {
     if (st.taylor_order > 0) {
@@ -370,10 +387,14 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
       local_rmT_rm(my_m, k, hc, st.X.data(), both.data());
       local_rmT_rm(my_m, k, hc, st.C0.data(), both.data() + kk);
       part.mpi.allreduce_sum(both.data(), static_cast<int>(2 * kk));
+      if (hc_alpha != 1.0) {
+        double *bd = both.data();
+        for (size_t idx = 0; idx < 2 * kk; ++idx) bd[idx] *= hc_alpha;
+      }
 
       double *R_acc = st.R.data();
-      double *left = st.cosp_b.data();
-      double *right = st.sinp_b.data();
+      double *left = st.buf2.data();
+      double *right = st.buf3.data();
       double *b1 = st.buf1.data();
       std::memset(R_acc, 0, kk * sizeof(double));
 
@@ -407,11 +428,16 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
     local_rmT_rm(my_m, k, hc, st.X.data(), both.data());
     local_rmT_rm(my_m, k, hc, st.C0.data(), both.data() + kk);
     part.mpi.allreduce_sum(both.data(), static_cast<int>(2 * kk));
+    if (hc_alpha != 1.0) {
+      double *bd = both.data();
+      for (size_t idx = 0; idx < 2 * kk; ++idx) bd[idx] *= hc_alpha;
+    }
 
     const int kc0 = st.diag_kc0;
     const int kc1 = st.diag_kc1;
     const int kc = kc1 - kc0;
     const bool dist_k = (kc0 != 0 || kc1 != k);
+    st.buf4.ensure(std::max<size_t>(static_cast<size_t>(k) * kc, 1));
 
     if (!dist_k) {
       kk_gemm('N', 'N', k, 1.0, both.data(), st.R.data(), 0.0, st.buf1.data());
@@ -466,17 +492,20 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
     local_rm_cm(my_m, k, 1.0, st.SX.data(), Bsym, 1.0, st.GX.data());
   }
 
-  const double *target = st.SC0.data();
-  if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
-    target = st.PSC0.data();
-  }
+  const bool has_prec =
+      (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE);
   if (!st.os_valid) {
-    if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
+    if (has_prec) {
+      st.PSC0.ensure(std::max<size_t>(nk, 1));
       full_buf_c_spin = -1;
       st.precond->apply(k, st.SC0.data(), full_buf.data(), st.ag_counts,
                         st.ag_displs, st.PSC0.data());
+    } else {
+      st.PSC0.reset();
     }
-    local_rmT_rm(my_m, k, st.SC0.data(), target, st.buf1.data());
+    const double *tgt_init = has_prec ? st.PSC0.data() : st.SC0.data();
+    st.OS.ensure(std::max<size_t>(kk, 1));
+    local_rmT_rm(my_m, k, st.SC0.data(), tgt_init, st.buf1.data());
     part.mpi.reduce_sum_root0(st.buf1.data(), st.OS.data(), static_cast<int>(kk));
     int info = 0;
     if (part.mpi.myrank == 0) {
@@ -496,6 +525,7 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
     part.mpi.bcast_double(st.OS.data(), static_cast<int>(kk));
     st.os_valid = true;
   }
+  const double *target = has_prec ? st.PSC0.data() : st.SC0.data();
 
   local_rmT_rm(my_m, k, target, st.GX.data(), st.buf1.data());
   part.mpi.allreduce_sum(st.buf1.data(), static_cast<int>(kk));
@@ -538,6 +568,8 @@ int cp2k_mlir_ot_session::diis_step(
     SpinState &st = spins[s];
     const size_t nk = static_cast<size_t>(my_m) * st.k;
     k_total += st.k;
+    st.H_X[j].ensure(std::max<size_t>(nk, 1));
+    st.H_E[j].ensure(std::max<size_t>(nk, 1));
     std::memcpy(st.H_X[j].data(), st.X.data(), nk * sizeof(double));
     if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
       full_buf_c_spin = -1;
@@ -736,7 +768,14 @@ int cp2k_mlir_ot_session::sd_direction(int use_dx, double *gnorm_out,
     k_total += st.k;
     if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
       full_buf_c_spin = -1;
-      double *dst = (use_dx && st.use_dx) ? st.DX.data() : st.HC_scaled.data();
+      AlignedBuf<double> tmp_pgx;
+      double *dst = nullptr;
+      if (use_dx && st.use_dx) {
+        dst = st.DX.data();
+      } else {
+        tmp_pgx.allocate(std::max<size_t>(nk, 1));
+        dst = tmp_pgx.data();
+      }
       st.precond->apply(st.k, st.GX.data(), full_buf.data(), st.ag_counts,
                         st.ag_displs, dst);
       if (use_dx && st.use_dx) {
@@ -813,7 +852,6 @@ int cp2k_mlir_ot_session::compute_dm(
     const int *col_sz, double *const *blk_ptrs) {
   if (!active || ispin < 0 || ispin >= nspin) return 0;
   SpinState &st = spins[ispin];
-  const int n_ao = part.n_ao;
   const int k = st.k;
 
   if (full_buf_c_spin != ispin) {
@@ -822,20 +860,7 @@ int cp2k_mlir_ot_session::compute_dm(
     full_buf_c_spin = ispin;
   }
   const double *c_left = full_buf.data();
-  const double *c_right = c_left;
-  double alpha = maxocc;
-  if (!uniform_occ) {
-    dm_scaled_full.ensure(static_cast<size_t>(n_ao) * k);
-    double *cs_buf = dm_scaled_full.data();
-#pragma omp parallel for schedule(static) if (n_ao >= 64)
-    for (int i = 0; i < n_ao; ++i) {
-      const double *src = c_left + static_cast<size_t>(i) * k;
-      double *dst = cs_buf + static_cast<size_t>(i) * k;
-      for (int j = 0; j < k; ++j) dst[j] = src[j] * occ_numbers[j];
-    }
-    c_right = cs_buf;
-    alpha = 1.0;
-  }
+  const double alpha = uniform_occ ? maxocc : 1.0;
 
   if (nblk_loc <= 0) return 1;
 
@@ -887,12 +912,24 @@ int cp2k_mlir_ot_session::compute_dm(
           strip_cs += col_sz[order[end]];
           ++end;
         }
-        if (end == idx + 1) {
+        if (end == idx + 1 && uniform_occ) {
           const int b = order[idx];
           const int cs = col_sz[b];
           dgemm_(&trT, &trN, &rs, &cs, &k, &alpha, cl_ptr, &k,
-                 c_right + static_cast<size_t>(col_off[b]) * k, &k, &zero,
+                 c_left + static_cast<size_t>(col_off[b]) * k, &k, &zero,
                  blk_ptrs[b], &rs);
+        } else if (end == idx + 1) {
+          const int b = order[idx];
+          const int cs = col_sz[b];
+          rstrip.ensure(static_cast<size_t>(cs) * k);
+          const double *src_b = c_left + static_cast<size_t>(col_off[b]) * k;
+          for (int r = 0; r < cs; ++r) {
+            const double *srow = src_b + static_cast<size_t>(r) * k;
+            double *drow = rstrip.data() + static_cast<size_t>(r) * k;
+            for (int j = 0; j < k; ++j) drow[j] = srow[j] * occ_numbers[j];
+          }
+          dgemm_(&trT, &trN, &rs, &cs, &k, &alpha, cl_ptr, &k, rstrip.data(),
+                 &k, &zero, blk_ptrs[b], &rs);
         } else {
           rstrip.ensure(static_cast<size_t>(strip_cs) * k);
           pstrip.ensure(static_cast<size_t>(rs) * strip_cs);
@@ -900,9 +937,18 @@ int cp2k_mlir_ot_session::compute_dm(
           for (int t = idx; t < end; ++t) {
             const int b = order[t];
             const int cs = col_sz[b];
-            std::memcpy(rstrip.data() + static_cast<size_t>(coff) * k,
-                        c_right + static_cast<size_t>(col_off[b]) * k,
-                        static_cast<size_t>(cs) * k * sizeof(double));
+            const double *src_b = c_left + static_cast<size_t>(col_off[b]) * k;
+            if (uniform_occ) {
+              std::memcpy(rstrip.data() + static_cast<size_t>(coff) * k, src_b,
+                          static_cast<size_t>(cs) * k * sizeof(double));
+            } else {
+              for (int r = 0; r < cs; ++r) {
+                const double *srow = src_b + static_cast<size_t>(r) * k;
+                double *drow =
+                    rstrip.data() + static_cast<size_t>(coff + r) * k;
+                for (int j = 0; j < k; ++j) drow[j] = srow[j] * occ_numbers[j];
+              }
+            }
             coff += cs;
           }
           dgemm_(&trT, &trN, &rs, &strip_cs, &k, &alpha, cl_ptr, &k,

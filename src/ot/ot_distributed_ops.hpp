@@ -43,6 +43,17 @@ struct RowPartition {
                                std::vector<int> &displs) const;
 };
 
+/* Reusable transient MPI buffer workspace for DBCSR -> RowSlabOp imports. */
+struct ImportScratch {
+  cp2k::hpc::AlignedBuf<double> send_buf;
+  cp2k::hpc::AlignedBuf<double> recv_buf;
+
+  void reset() noexcept {
+    send_buf.reset();
+    recv_buf.reset();
+  }
+};
+
 /* Persistent 1D row-slab operator (adaptive dense GEMM vs merged-run BSR). */
 struct RowSlabOp {
   struct SendItem {
@@ -73,13 +84,13 @@ struct RowSlabOp {
   bool cached_transpose = false;
   int cached_nblk = -1;
   uint64_t cached_hash = 0;
+  size_t total_val_send = 0;
+  size_t total_val_recv = 0;
 
   std::vector<int> send_counts, send_displs;
   std::vector<int> recv_counts, recv_displs;
   std::vector<SendItem> send_items;
   std::vector<RecvItem> recv_items;
-  cp2k::hpc::AlignedBuf<double> send_buf;
-  cp2k::hpc::AlignedBuf<double> recv_buf;
 
   cp2k::hpc::AlignedBuf<double> dense_vals;
   std::vector<int> row_run_ptr;
@@ -89,11 +100,15 @@ struct RowSlabOp {
   static uint64_t hash_pattern(int is_sym, int transpose_in, int nblk,
                                const int *rb, const int *cb);
 
+  void release_import_plan() noexcept;
+  void reset() noexcept;
+
   bool import_dbcsr(const RowPartition &part, int is_sym, int transpose_in,
                     int force_dense, int nblk_loc, const int *row_blk,
                     const int *col_blk, const int *row_off, const int *col_off,
                     const int *row_sz, const int *col_sz,
-                    const double *const *blk_ptrs);
+                    const double *const *blk_ptrs,
+                    ImportScratch *scratch = nullptr, bool keep_plan = true);
 
   /* Y_loc[my_nrows x k] = Op @ X_full[n_ao x k] (both row-major). */
   void multiply(const RowPartition &part, int k, const double *x_full,
