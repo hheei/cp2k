@@ -75,3 +75,23 @@ All active compiler modules live under [schedule-library/](schedule-library/) wi
 | `xc_grad_norm_lsd_full_tile64` | `0.850 ms` | **`0.988 ms`** *(identical `.s`)* | `2.949106652403901e+05` (**bit-exact**) |
 | `pw_pack_pair_scaled_tile64` | `0.203 ms` | **`0.197 ms`** | `3.389078777578167e+00` (**bit-exact**) |
 | `vdw_kernel_b2_full` (`50k` calls) | `2.654 ms` | **`2.660 ms`** *(byte-identical `.s`)* | `1.155599999999241e+06` (**bit-exact**) |
+
+---
+
+## 4. Round 2 Staged Integration — Phase 1: OT Compiler Infrastructure (`413595b`)
+
+Migrated `gen_ot_payloads.py` from Round 2 (`413595b`) to official MLIR Python bindings while extracting generic BLAS-1 / streaming linear algebra kernels out of OT ownership and adding IR-derived C ABI generation:
+
+- **Reusable Linear Algebra Extraction** ([schedule-library/generators/gen_linalg_payloads.py](schedule-library/generators/gen_linalg_payloads.py) → `linalg_kernels_mlir.o`):
+  - Owns domain-neutral streaming linear algebra kernels: `linalg_axpby_tile64` (AXPY/AXPBY), `linalg_scale_dot_tile64`, `linalg_cg_update_dot_tile64`, and `linalg_hadamard_sum2_tile64`, plus reusable `emit_fused_dot_consumer` / `emit_*_tile` MLIR Python builders.
+  - Preserves the exact `413595b` external C ABI (`ot_axpy_tile64`, `ot_scale_dot_tile64`, `ot_cg_dx_dot_tile64`, `ot_diag_combine_b_tile64`) via zero-overhead ELF function aliases emitted in [schedule-library/abi.py](schedule-library/abi.py) (identical address & size in `.symtab`, zero duplicate codegen). Non-OT callers (e.g., `pw_axpy`) link `linalg_kernels_mlir.o` without any dependency on `ot_kernels_mlir.o`.
+- **OT-Specific Payloads** ([schedule-library/generators/gen_ot_payloads.py](schedule-library/generators/gen_ot_payloads.py) → `ot_kernels_mlir.o`):
+  - Owns strictly OT-specific kernels: `ot_diis_comb_dot_m{1..7}_tile64` (reusing `emit_fused_dot_consumer`) and zero-libm `ot_p2m_b_row_tile64` (reusing `ScalarMathBuilder` + `horner`/`sinc_taylor_u2`/`cos_taylor_u2` in `mlir_math_ops.py`).
+  - Reuses existing `cpu_memory_bound` / `gpu_memory` schedules and `validate_payload_contract` with `+0` changes to `schedules.py`.
+- **Generated Internal C ABI Header** ([schedule-library/abi.py](schedule-library/abi.py), `compile_mlir.py abi-header` & `build`):
+  - Derives `cp2k_mlir_kernels_abi.h` (all 87 declarations: 71 Round 1 + 4 canonical `linalg_*` + 4 `ot_*` compatibility aliases + 8 `ot_*` specialized) directly from verified MLIR IR and `registry.py`; compiler-verified (`g++ -std=c++20 -fsyntax-only -Werror -include cp2k_mlir_kernels_abi.h`) against all 4 existing C++20 bridges and unmodified `413595b` `cp2k_mlir_ot.cpp`.
+- **Phase 1 Validation Summary**:
+  - **56 / 56 Schedule Library Matrix PASS** (`14` payloads × `4` targets incl. `x86_avx512`, `x86_avx2`, `arm_sve`, `nvidia_gpu sm_80`), `allocs=0`, `malloc=0`, `0` external `call`/`callq` libm calls in `linalg_kernels` & `ot_kernels`.
+  - **Coherent Dual-Toolchain & CMake**: Verified with both `mlir-python-env` (`LLVM 20.1.7`) and `MLIR_TOOLCHAIN_BIN=/usr/lib/llvm-20/bin` (`Ubuntu LLVM 20.1.2`); standalone `cmake` builds `libmlir_pilot.a` (all 10 `.o` + `cp2k_mlir_kernels_abi.h`, `0` warnings).
+  - **Bit-Exact Kernel Parity & Drop-In Engine Check**: All 12 kernels match `413595b` bit-for-bit (`memcmp == 0`) and analytical references (`ot_p2m_b_row_tile64`: `max_cb = 1.67e-16`, `max_sb = 5.27e-16`); unmodified `413595b` `cp2k_mlir_ot.cpp` + `test_region6_ot_legality.cpp` passes 100% under ASan + UBSan + MPI (`1×1T` & `2×2T`) linked against `linalg_kernels_mlir.o` + `ot_kernels_mlir.o`.
+  - **Legality Runner**: [tests/test_linalg_ot_kernels.cpp](tests/test_linalg_ot_kernels.cpp) integrated into `scripts/run_legality_tests.sh` (`5/5` ASan+UBSan suites PASS on `1T` & `2T`).

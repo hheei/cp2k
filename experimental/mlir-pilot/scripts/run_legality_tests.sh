@@ -83,13 +83,18 @@ echo "=== [2/3] Compiling C++20 bridges + Regions 2-5 ASan/UBSan legality tests 
   "$IR_DIR/pw_kernels_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_region5"
 
-echo "=== [3/3] Running all 4 legality suites under ASan+UBSan (1T & 2T, detect_leaks=1) ==="
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" -I"$IR_DIR" \
+  "$PILOT_DIR/tests/test_linalg_ot_kernels.cpp" \
+  "$IR_DIR/linalg_kernels_mlir.o" "$IR_DIR/ot_kernels_mlir.o" \
+  -lm -o "$BIN_DIR/test_linalg_ot"
+
+echo "=== [3/3] Running all 5 legality suites under ASan+UBSan (1T & 2T, detect_leaks=1) ==="
 for nt in 1 2; do
   echo "--- OMP_NUM_THREADS=$nt ---"
-  for t in test_region2 test_region3 test_region4 test_region5; do
+  for t in test_region2 test_region3 test_region4 test_region5 test_linalg_ot; do
     OMP_NUM_THREADS="$nt" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
       "$BIN_DIR/$t"
   done
 done
 
-echo "ALL 4 ASan+UBSan LEGALITY SUITES PASSED (1T & 2T)."
+echo "ALL 5 ASan+UBSan LEGALITY SUITES PASSED (1T & 2T)."

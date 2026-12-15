@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end 48-case verification matrix (12 payloads x 4 targets) via official MLIR Python bindings.
+# End-to-end multi-target verification matrix (all registered payloads x 4 targets) via official MLIR Python bindings.
 set -euo pipefail
 
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"

@@ -13,10 +13,11 @@ Shared across:
   - Region 2 vdW (`gen_vdw_payloads.py`): `vdw_q0_tile64` -> `cbrt_pos`, `log_pos`, `exp_f64`
   - Region 3 LibXC UKS (`gen_xc_payloads.py`): `xc_lda_c_pw_pol_tile64` -> `cbrt_pos`, `log_pos`;
     `xc_gga_x_optb86b_pol_tile64` -> `cbrt_pos`, `pow_m08_ge1`
+  - Region 6 OT (`gen_ot_payloads.py`): `ot_p2m_b_row_tile64` -> `sinc_taylor_u2`, `cos_taylor_u2`
 """
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Sequence, Tuple
 
 import mlir.ir as ir
 from mlir.dialects import arith, math as mlir_math
@@ -116,6 +117,24 @@ POW_M08_REM_LO = (
     1.80574340374735341e-18,
 )
 
+
+def _alternating_factorial_coeffs(n_terms: int, *, step_offset: int, start: float = 1.0) -> Tuple[float, ...]:
+    """Generate exact alternating factorial series coefficients iteratively."""
+    coeffs = [start]
+    for k in range(1, n_terms):
+        denom = float((2 * k + step_offset) * (2 * k + step_offset + 1))
+        coeffs.append(-coeffs[-1] / denom)
+    return tuple(coeffs)
+
+
+# Exact Maclaurin coefficients in u^2 for sinc(u) = sin(u)/u = sum_{k=0}^{9} (-1)^k / (2k+1)! * u^{2k}
+# Valid for |u| <= 0.5 (truncation error < 0.5^20 / 21! ~= 1.9e-26 << FP64 eps; matches CP2K qs_ot_sinc).
+SINC_TAYLOR_COEFFS: Tuple[float, ...] = _alternating_factorial_coeffs(10, step_offset=0)
+
+# Exact Maclaurin coefficients in u^2 for cos(u) = sum_{k=0}^{8} (-1)^k / (2k)! * u^{2k}
+# Valid for |u| <= 0.5 (truncation error < 0.5^18 / 18! ~= 6.0e-22 << FP64 eps).
+COS_TAYLOR_COEFFS: Tuple[float, ...] = _alternating_factorial_coeffs(9, step_offset=-1)
+
 _CMPF = {
     "oeq": arith.CmpFPredicate.OEQ,
     "ogt": arith.CmpFPredicate.OGT,
@@ -163,6 +182,23 @@ class ScalarMathBuilder:
     def select(self, cond: ir.Value, t: ir.Value, f: ir.Value) -> ir.Value: return arith.SelectOp(cond, t, f).result
     def f64_to_i64(self, v: ir.Value) -> ir.Value: return arith.BitcastOp(i64(), v).result
     def i64_to_f64(self, v: ir.Value) -> ir.Value: return arith.BitcastOp(f64(), v).result
+
+    def horner(self, x: ir.Value, coeffs: Sequence[float], *, fma: bool = False) -> ir.Value:
+        """Evaluate sum_{k=0}^{n} coeffs[k] * x^k via Horner's scheme."""
+        if not coeffs:
+            raise ValueError("horner() requires at least one coefficient.")
+        acc = self.fc(coeffs[-1])
+        for c in reversed(coeffs[:-1]):
+            acc = self.fma(x, acc, self.fc(c)) if fma else self.add(self.fc(c), self.mul(x, acc))
+        return acc
+
+    def sinc_taylor_u2(self, u2: ir.Value) -> ir.Value:
+        """Evaluate sinc(u) = sin(u)/u for |u| <= 0.5 given u2 = u*u (< 1 ULP)."""
+        return self.horner(u2, SINC_TAYLOR_COEFFS)
+
+    def cos_taylor_u2(self, u2: ir.Value) -> ir.Value:
+        """Evaluate cos(u) for |u| <= 0.5 given u2 = u*u (< 1 ULP)."""
+        return self.horner(u2, COS_TAYLOR_COEFFS)
 
     # -------------------------------------------------------------------------
     # 1. cbrt_pos(x): <= 1 ULP for positive finite normal FP64 x

@@ -1,4 +1,4 @@
-=== Reusable MLIR Python Schedule Library Verification Matrix (12 Payloads x 4 Targets = 48 Compilations, toolchain=mlir-python-env) ===
+=== Reusable MLIR Python Schedule Library Verification Matrix (14 Payloads x 4 Targets = 56 Compilations, toolchain=mlir-python-env) ===
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx512 | allocs=0 | malloc=0 | asm= 289 LOC | target_SIMD_insns=64
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx2   | allocs=0 | malloc=0 | asm= 144 LOC | target_SIMD_insns=30
 [PASS] vdw_energy             | cpu_compute_bound  | arm_sve    | allocs=0 | malloc=0 | asm= 210 LOC | target_SIMD_insns=40
@@ -35,6 +35,14 @@
 [PASS] pw_kernels             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1054 LOC | target_SIMD_insns=124
 [PASS] pw_kernels             | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 812 LOC | target_SIMD_insns=139
 [PASS] pw_kernels             | gpu_fused_compute  | nvidia_gpu | entries=12 | fp64_ops=22 | ptx=1271 LOC
+[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 218 LOC | target_SIMD_insns=56
+[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 378 LOC | target_SIMD_insns=112
+[PASS] linalg_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 477 LOC | target_SIMD_insns=201
+[PASS] linalg_kernels         | gpu_fused_compute  | nvidia_gpu | entries=4 | fp64_ops=11 | ptx= 379 LOC
+[PASS] ot_kernels             | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1165 LOC | target_SIMD_insns=516
+[PASS] ot_kernels             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 854 LOC | target_SIMD_insns=285
+[PASS] ot_kernels             | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 837 LOC | target_SIMD_insns=209
+[PASS] ot_kernels             | gpu_fused_compute  | nvidia_gpu | entries=8 | fp64_ops=177 | ptx=1577 LOC
 [PASS] grid_move_center       | cpu_masked_span    | x86_avx512 | allocs=0 | malloc=0 | asm=1152 LOC | target_SIMD_insns=366
 [PASS] grid_move_center       | cpu_masked_span    | x86_avx2   | allocs=0 | malloc=0 | asm=1324 LOC | target_SIMD_insns=366
 [PASS] grid_move_center       | cpu_masked_span    | arm_sve    | allocs=0 | malloc=0 | asm=1471 LOC | target_SIMD_insns=484

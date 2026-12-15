@@ -32,6 +32,8 @@ GRID_MAX_1D = 1073741824    # Static upper bound for flattened 3D CP2K real-spac
 VDW_NQS = 20                # Non-local vdW-DF spline q-point count
 VDW_MAX_KTAB_PACKED = 65536 # Static upper bound for packed vdW kernel tables
 GRID_MC_STRIDE = 64         # Leading batch stride for Ruffini-Horner grid_move_center matrices
+OT_DIIS_MAX_M = 7           # Maximum fused OT-DIIS subspace history depth (m = 1..7)
+ABI_HEADER_NAME = "cp2k_mlir_kernels_abi.h"
 
 
 # ---------------------------------------------------------------------------
@@ -46,6 +48,7 @@ class PayloadSpec:
     generator: Optional[str] = None
     builder_fn: Optional[str] = None
     target_aware: bool = False
+    abi_aliases: Tuple[Tuple[str, str], ...] = ()
 
     @property
     def is_production(self) -> bool:
@@ -111,6 +114,23 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         obj_name="pw_kernels_mlir.o",
         generator="gen_pw_payloads", builder_fn="build_pw_kernels",
     ),
+    # --- Reusable domain-neutral linear algebra & OT specialized kernels (Region 6) ---
+    PayloadSpec(
+        "linalg_kernels", "cpu_memory_bound", "gpu_memory",
+        obj_name="linalg_kernels_mlir.o",
+        generator="gen_linalg_payloads", builder_fn="build_linalg_kernels",
+        abi_aliases=(
+            ("ot_axpy_tile64", "linalg_axpby_tile64"),
+            ("ot_scale_dot_tile64", "linalg_scale_dot_tile64"),
+            ("ot_cg_dx_dot_tile64", "linalg_cg_update_dot_tile64"),
+            ("ot_diag_combine_b_tile64", "linalg_hadamard_sum2_tile64"),
+        ),
+    ),
+    PayloadSpec(
+        "ot_kernels", "cpu_memory_bound", "gpu_memory",
+        obj_name="ot_kernels_mlir.o",
+        generator="gen_ot_payloads", builder_fn="build_ot_kernels",
+    ),
     # --- Masked dynamic-span & per-k1-plane grid kernels (Region 4) ---
     PayloadSpec(
         "grid_move_center", "cpu_masked_span", "gpu_grid",
@@ -139,6 +159,7 @@ PAYLOAD_BY_NAME: Dict[str, PayloadSpec] = {p.name: p for p in PAYLOADS}
 _CORE_INFRA_DEPS: Tuple[Path, ...] = (
     PILOT_DIR / "scripts" / "build_mlir_kernels.sh",
     LIB_DIR / "_find_mlir_python.sh",
+    LIB_DIR / "abi.py",
     LIB_DIR / "mlir_ir.py",
     LIB_DIR / "mlir_math_ops.py",
     LIB_DIR / "schedules.py",
@@ -148,18 +169,19 @@ _CORE_INFRA_DEPS: Tuple[Path, ...] = (
 )
 
 
-def cmake_manifest(ir_dir: Path) -> Tuple[List[Path], List[Path]]:
-    """Derive CMake AOT object outputs and source dependencies from `PRODUCTION_PAYLOADS`."""
+def cmake_manifest(ir_dir: Path) -> Tuple[List[Path], List[Path], Path]:
+    """Derive CMake AOT object outputs, source dependencies, and ABI header from `PRODUCTION_PAYLOADS`."""
     objs = [ir_dir / p.obj_name for p in PRODUCTION_PAYLOADS if p.obj_name is not None]
     gen_deps = sorted({p.generator_path for p in PRODUCTION_PAYLOADS if p.generator_path is not None})
     deps = list(_CORE_INFRA_DEPS) + gen_deps
-    return objs, deps
+    return objs, deps, ir_dir / ABI_HEADER_NAME
 
 
 def verify_registry() -> None:
-    """Validate registry invariants (unique names/objects, existing fixtures/generators)."""
+    """Validate registry invariants (unique names/objects/aliases, existing fixtures/generators)."""
     seen_names: set[str] = set()
     seen_objs: set[str] = set()
+    seen_aliases: set[str] = set()
     for p in PAYLOADS:
         if p.name in seen_names:
             raise ValueError(f"Duplicate payload name in registry: {p.name}")
@@ -168,6 +190,12 @@ def verify_registry() -> None:
             if p.obj_name in seen_objs:
                 raise ValueError(f"Duplicate obj_name in registry: {p.obj_name}")
             seen_objs.add(p.obj_name)
+        for alias_name, canonical_name in p.abi_aliases:
+            if not alias_name or not canonical_name or alias_name == canonical_name:
+                raise ValueError(f"Invalid abi_alias ({alias_name!r} -> {canonical_name!r}) on '{p.name}'")
+            if alias_name in seen_aliases:
+                raise ValueError(f"Duplicate abi_alias symbol in registry: {alias_name}")
+            seen_aliases.add(alias_name)
         if p.is_programmatic:
             assert p.generator_path is not None and p.builder_fn is not None
             if not p.generator_path.is_file():

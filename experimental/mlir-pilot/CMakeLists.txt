@@ -68,12 +68,15 @@ endif()
 
 set(_mlir_objs "")
 set(_mlir_deps "")
+set(_mlir_abi_header "")
 string(REGEX REPLACE "\r?\n" ";" _mlir_manifest_lines "${_mlir_manifest_out}")
 foreach(_line IN LISTS _mlir_manifest_lines)
   if(_line MATCHES "^OBJ:(.+)$")
     list(APPEND _mlir_objs "${CMAKE_MATCH_1}")
   elseif(_line MATCHES "^DEP:(.+)$")
     list(APPEND _mlir_deps "${CMAKE_MATCH_1}")
+  elseif(_line MATCHES "^HEADER:(.+)$")
+    set(_mlir_abi_header "${CMAKE_MATCH_1}")
   endif()
 endforeach()
 if(NOT _mlir_objs)
@@ -93,12 +96,12 @@ if(CP2K_MLIR_ROOT)
 endif()
 
 add_custom_command(
-  OUTPUT ${_mlir_objs}
+  OUTPUT ${_mlir_objs} ${_mlir_abi_header}
   COMMAND ${CMAKE_COMMAND} -E env
           ${_mlir_env_args}
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
   DEPENDS ${_mlir_deps}
-  COMMENT "AOT compiling MLIR Regions 1-5 (vdW + XC + Grid + PW) via MLIR Python bindings (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
+  COMMENT "AOT compiling MLIR Regions 1-6 (vdW + XC + Grid + PW + Linalg + OT) via MLIR Python bindings (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
   VERBATIM
 )
 
@@ -128,6 +131,8 @@ set_target_properties(mlir_pilot PROPERTIES
 target_include_directories(mlir_pilot
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/csrc>
+  PRIVATE
+    "${_mlir_ir_dir}"
 )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|IntelLLVM")

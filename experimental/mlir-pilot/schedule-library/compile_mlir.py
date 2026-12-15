@@ -26,6 +26,7 @@ for _p in (str(LIB_DIR), str(GEN_DIR)):
         sys.path.insert(0, _p)
 
 from registry import (
+    ABI_HEADER_NAME,
     PAYLOAD_BY_NAME,
     PRODUCTION_PAYLOADS,
     VERIFY_PAYLOADS,
@@ -114,6 +115,7 @@ def compile_one(
     import mlir.ir as ir
     from mlir.dialects.transform import interpreter as tinterp
     from mlir.passmanager import PassManager
+    from abi import format_llvm_ir_aliases
     from mlir_ir import create_module_in_context
     from schedules import (
         CPU_BUFFER_ELIM_PIPELINE,
@@ -139,6 +141,7 @@ def compile_one(
             flush=True,
         )
 
+    alias_ll = ""
     with ir.Context(), ir.Location.unknown():
         if spec.is_programmatic:
             mod = create_module_in_context(lambda: spec.build(tgt))
@@ -178,6 +181,7 @@ def compile_one(
 
             PassManager.parse(cpu_llvm_lowering_pipeline(tgt)).run(mod.operation)
             assert mod.operation.verify()
+            alias_ll = format_llvm_ir_aliases(mod, spec.abi_aliases)
             llvm_mlir = out_dir / "04_llvm.mlir"
             llvm_mlir.write_text(str(mod))
         else:
@@ -195,6 +199,9 @@ def compile_one(
     asm_path = out_dir / ("06_native.s" if emit_obj else f"06_out.{tgt.asm_ext}")
     eff_mcpu = None if (mcpu == "native" and tgt.name == "arm_sve") else mcpu
     _run([tc.mlir_translate, "--mlir-to-llvmir", str(llvm_mlir), "-o", str(raw_ll)], env, verbose=verbose)
+    if alias_ll:
+        with raw_ll.open("a", encoding="utf-8") as fh:
+            fh.write(alias_ll)
     _run([tc.opt, *tgt.opt_flags(eff_mcpu), "-S", str(raw_ll), "-o", str(opt_ll)], env, verbose=verbose)
     _run([tc.llc, *tgt.llc_flags(eff_mcpu, obj=False), str(opt_ll), "-o", str(asm_path)], env, verbose=verbose)
 
@@ -222,16 +229,21 @@ def compile_one(
 
 
 def _worker(task: tuple) -> CompileResult:
-    return compile_one(
-        task[0],
-        task[1],
-        Path(task[2]),
-        mcpu=task[3],
-        emit_obj=task[4],
-        obj_dir=Path(task[5]) if task[5] else None,
-        dump_ir=task[6],
-        verbose=task[7],
-    )
+    try:
+        return compile_one(
+            task[0],
+            task[1],
+            Path(task[2]),
+            mcpu=task[3],
+            emit_obj=task[4],
+            obj_dir=Path(task[5]) if task[5] else None,
+            dump_ir=task[6],
+            verbose=task[7],
+        )
+    except (RuntimeError, ValueError, KeyError, FileNotFoundError, TypeError):
+        raise
+    except Exception as exc:  # Avoid unpicklable MLIRError across spawn workers
+        raise RuntimeError(f"{task[0]}/{task[1]}: {type(exc).__name__}: {exc}") from None
 
 
 def _run_tasks(tasks: List[tuple], jobs: int) -> List[CompileResult]:
@@ -275,11 +287,15 @@ def cmd_build(args: argparse.Namespace) -> None:
         for p in PRODUCTION_PAYLOADS
     ]
     results = _run_tasks(tasks, args.jobs)
+    from abi import generate_abi_header
+
+    abi_header_path = args.out_dir / ABI_HEADER_NAME
+    abi_header_path.write_text(generate_abi_header(args.target))
     objs = ", ".join(p.obj_name for p in PRODUCTION_PAYLOADS if p.obj_name)
     print(
         f"Built MLIR Python AOT objects in {args.out_dir} "
         f"(target={args.target}, mcpu={args.mcpu}, toolchain={tc.prefix_label}, "
-        f"{len(results)} modules, 0 allocs): {objs}"
+        f"{len(results)} modules + {ABI_HEADER_NAME}, 0 allocs): {objs}"
     )
 
 
@@ -324,11 +340,24 @@ def cmd_verify(args: argparse.Namespace) -> None:
 
 def cmd_manifest(args: argparse.Namespace) -> None:
     verify_registry()
-    objs, deps = cmake_manifest(args.ir_dir)
+    objs, deps, abi_header = cmake_manifest(args.ir_dir)
     for p in objs:
         print(f"OBJ:{p}")
     for p in deps:
         print(f"DEP:{p}")
+    print(f"HEADER:{abi_header}")
+
+
+def cmd_abi_header(args: argparse.Namespace) -> None:
+    verify_registry()
+    from abi import generate_abi_header
+
+    content = generate_abi_header(args.target)
+    if args.out is None:
+        print(content, end="")
+    else:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(content)
 
 
 def main() -> None:
@@ -351,9 +380,14 @@ def main() -> None:
     pv.add_argument("--verbose", "-v", action="store_true", help="Print toolchain, commands, and LLVM diagnostics")
     pv.set_defaults(func=cmd_verify)
 
-    pm = sub.add_parser("manifest", help="Emit CMake OBJS and DEPS derived from registry.py")
+    pm = sub.add_parser("manifest", help="Emit CMake OBJS, DEPS, and ABI HEADER derived from registry.py")
     pm.add_argument("--ir-dir", type=Path, required=True)
     pm.set_defaults(func=cmd_manifest)
+
+    pa = sub.add_parser("abi-header", help="Generate internal C ABI header for all production MLIR kernels")
+    pa.add_argument("--out", type=Path, default=None, help="Output header path (defaults to stdout)")
+    pa.add_argument("--target", default="x86_avx512", choices=["x86_avx512", "x86_avx2", "arm_sve"])
+    pa.set_defaults(func=cmd_abi_header)
 
     args = ap.parse_args()
     args.func(args)
