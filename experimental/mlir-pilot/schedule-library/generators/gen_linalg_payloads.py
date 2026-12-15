@@ -5,13 +5,14 @@ Owns generic BLAS-1 and fused streaming vector operations shared across CP2K reg
 (e.g., SCF/OT, PW/FFT `pw_axpy`, XC, and future Krylov/DIIS solvers) so domain modules
 do not own generic linear algebra primitives:
   1. `linalg_axpby_tile64`         : `y[i] = alpha * y[i] + beta * x[i]`
-  2. `linalg_scale_dot_tile64`     : `y_out[i] = alpha * y_in[i]`; `dot_acc[i] += g[i] * y_in[i]`
-  3. `linalg_cg_update_dot_tile64` : `d_out[i] = beta * d_in[i] - g[i]`; `dot_acc[i] += g[i] * d_out[i]`
-  4. `linalg_hadamard_sum2_tile64` : `out[i] = a[i] * b[i] + c[i] * d[i]`
+  2. `linalg_scale_tile64`         : `y[i] = alpha * x[i]` (overwrite, no load of `y`)
+  3. `linalg_scale_dot_tile64`     : `y_out[i] = alpha * y_in[i]`; `dot_acc[i] += g[i] * y_in[i]`
+  4. `linalg_cg_update_dot_tile64` : `d_out[i] = beta * d_in[i] - g[i]`; `dot_acc[i] += g[i] * d_out[i]`
+  5. `linalg_hadamard_sum2_tile64` : `out[i] = a[i] * b[i] + c[i] * d[i]`
 
-Also exports thin reusable MLIR IR builders (`emit_fused_dot_consumer`, `emit_*_tile`)
-for domain generators that compose specialized producers with fused vector writeback
-and dot accumulation.
+Also exports thin reusable MLIR IR builders (`emit_fused_dot_consumer`, `emit_scale_tile`,
+`emit_add_inplace_tile`, `emit_*_tile`) for domain generators that compose specialized
+producers with streaming linear-algebra operations.
 """
 from __future__ import annotations
 
@@ -78,6 +79,38 @@ def emit_axpby_tile(name: str = f"linalg_axpby_tile{TILE}", *, tile: int = TILE)
             role="mem_consumer",
         )
         func.ReturnOp(res)
+
+
+def emit_scale_tile(name: str = f"linalg_scale_tile{TILE}", *, tile: int = TILE) -> None:
+    """Emit overwrite vector scale `y[i] = alpha * x[i]` (zero load of `y`, NaN-safe)."""
+    t, na, wna = tensor_t(tile), noalias_attr(), writable_noalias_attr()
+    args = [(t, na), f64(), (t, wna)]
+
+    with emit_func(name, args, [t], pattern="mem_producer_consumer") as (_, (x, alpha, y)):
+        scaled = emit_generic_1d(
+            [x],
+            [tensor.EmptyOp([tile], f64()).result],
+            lambda vx, _o: arith.MulFOp(vx, alpha).result,
+            role="mem_producer",
+        )[0]
+        func.ReturnOp(emit_generic_1d([scaled], [y], lambda p, _o: p, role="mem_consumer"))
+
+
+def emit_add_inplace_tile(name: str = f"linalg_add_tile{TILE}", *, tile: int = TILE) -> None:
+    """Emit in-place vector accumulation `dst[i] += src[i]`."""
+    t, na, wna = tensor_t(tile), noalias_attr(), writable_noalias_attr()
+    args = [(t, na), (t, wna)]
+
+    with emit_func(name, args, [t], pattern="mem_producer_consumer") as (_, (src, dst)):
+        s = emit_generic_1d(
+            [src],
+            [tensor.EmptyOp([tile], f64()).result],
+            lambda v, _o: v,
+            role="mem_producer",
+        )[0]
+        func.ReturnOp(
+            emit_generic_1d([s], [dst], lambda v, cur: arith.AddFOp(cur, v).result, role="mem_consumer")
+        )
 
 
 def emit_scale_dot_tile(name: str = f"linalg_scale_dot_tile{TILE}", *, tile: int = TILE) -> None:
@@ -155,6 +188,7 @@ def emit_hadamard_sum2_tile(
 # ---------------------------------------------------------------------------
 def build_linalg_kernels() -> None:
     emit_axpby_tile()
+    emit_scale_tile()
     emit_scale_dot_tile()
     emit_cg_update_dot_tile()
     emit_hadamard_sum2_tile()

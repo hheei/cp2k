@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified AOT MLIR compilation entry point for CP2K MLIR Pilot (Regions 1-6).
+# Unified AOT MLIR compilation entry point for CP2K MLIR Pilot (Regions 1-7).
 # Delegates to the official MLIR Python bindings compiler (`schedule-library/compile_mlir.py`).
 set -euo pipefail
 

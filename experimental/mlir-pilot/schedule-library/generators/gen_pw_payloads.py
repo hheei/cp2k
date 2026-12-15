@@ -7,12 +7,15 @@ from pathlib import Path
 from typing import Callable, Dict
 
 _LIB_DIR = str(Path(__file__).resolve().parent.parent)
-if _LIB_DIR not in sys.path:
-    sys.path.insert(0, _LIB_DIR)
+_GEN_DIR = str(Path(__file__).resolve().parent)
+for _p in (_LIB_DIR, _GEN_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import mlir.ir as ir
 from mlir.dialects import arith, func, linalg, tensor
 
+from gen_linalg_payloads import emit_add_inplace_tile, emit_scale_tile
 from mlir_ir import (
     c_f64, c_index, emit_func, emit_generic, emit_generic_1d, emit_interleave_2ch,
     f64, map_id, map_proj, noalias_attr, run_generator_cli, tensor_t, writable_noalias_attr,
@@ -52,17 +55,11 @@ def _emit_ray_ig_tile(vec_g: bool, accum: bool) -> None:
 
 
 def _emit_scale_complex_tile() -> None:
-    t2, na, wna = tensor_t(TILE * 2), noalias_attr(), writable_noalias_attr()
-    with emit_func("pw_scale_complex_tile64", [(t2, na), f64(), (t2, wna)], [t2], pattern="mem_producer_consumer") as (_, (z_in, scale, z_out)):
-        scaled = emit_generic_1d([z_in], [tensor.EmptyOp([TILE * 2], f64()).result], lambda v, _o: arith.MulFOp(v, scale).result, role="mem_producer")[0]
-        func.ReturnOp(emit_generic_1d([scaled], [z_out], lambda p, _o: p, role="mem_consumer"))
+    emit_scale_tile(f"pw_scale_complex_tile{TILE}", tile=TILE * 2)
 
 
 def _emit_halo_add_tile() -> None:
-    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
-    with emit_func("pw_halo_add_tile64", [(t, na), (t, wna)], [t], pattern="mem_producer_consumer") as (_, (src, dst)):
-        s = emit_generic_1d([src], [tensor.EmptyOp([TILE], f64()).result], lambda v, _o: v, role="mem_producer")[0]
-        func.ReturnOp(emit_generic_1d([s], [dst], lambda v, cur: arith.AddFOp(cur, v).result, role="mem_consumer"))
+    emit_add_inplace_tile(f"pw_halo_add_tile{TILE}", tile=TILE)
 
 
 def _emit_r2c_tile() -> None:

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -114,6 +115,12 @@ int main() {
     ot_axpy_tile64(x, 0.0, 2.5, got);
     for (int i = 0; i < T; ++i) ref[i] = 2.5 * x[i];
     check_tol("ot_axpy_tile64(alpha=0)", got, ref, 1e-15);
+
+    /* Pure overwrite scale (zero load of y): poison dst with NaN */
+    for (int i = 0; i < T; ++i) got[i] = std::numeric_limits<double>::quiet_NaN();
+    linalg_scale_tile64(x, -1.75, got);
+    for (int i = 0; i < T; ++i) ref[i] = -1.75 * x[i];
+    check_tol("linalg_scale_tile64(NaN-safe)", got, ref, 1e-15);
   }
   {
     alignas(64) double yg[T], yr[T], dg[T], dr[T];
@@ -216,7 +223,7 @@ int main() {
     return 1;
   }
 
-  std::printf("PASS test_linalg_ot_kernels (4 linalg + 4 ELF aliases + 8 OT; p2m_b max_cb=%.3e max_sb=%.3e)\n",
+  std::printf("PASS test_linalg_ot_kernels (5 linalg + 4 ELF aliases + 8 OT; p2m_b max_cb=%.3e max_sb=%.3e)\n",
               max_cb, max_sb);
   return 0;
 }

@@ -609,6 +609,339 @@ static void test_pw_copy_pack_kernels(void) {
   }
 }
 
+static void test_rks_ray_xc(const char *label, int grid_id,
+                            int nx, int ny, int nz, int grid_span,
+                            int spherical, int pair_full, int want_half,
+                            int has_tot) {
+  sim_grid_t g;
+  build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, spherical, pair_full, want_half);
+  const int64_t ntot = (int64_t)nx * ny * nz;
+  const double scale = 1.0 / (double)ntot;
+  const double b[3] = {TWOPI / 11.0, TWOPI / 13.0, TWOPI / 15.0};
+  const int nyq[3] = {(nx % 2 == 0) ? (-nx / 2) : 999999,
+                      (ny % 2 == 0) ? (-ny / 2) : 999999,
+                      (nz % 2 == 0) ? (-nz / 2) : 999999};
+
+  double *r_full = (double *)malloc((size_t)ntot * sizeof(double));
+  fftw_complex *c_in = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  fftw_complex *c_hat = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  fftw_complex *c_tmp = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  fftw_complex *c_out = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  for (int iz = 0; iz < nz; iz++)
+    for (int iy = 0; iy < ny; iy++)
+      for (int ix = 0; ix < nx; ix++) {
+        int64_t idx = ((int64_t)iz * ny + iy) * nx + ix;
+        r_full[idx] = 0.5 + 0.3 * sin(0.23 * ix + 0.19 * iy - 0.17 * iz)
+                          + 0.2 * cos(0.31 * ix - 0.13 * iy + 0.29 * iz);
+        c_in[idx][0] = r_full[idx];
+        c_in[idx][1] = 0.0;
+      }
+  fftw_plan p3fw = fftw_plan_dft_3d(nz, ny, nx, c_in, c_hat, FFTW_FORWARD, FFTW_ESTIMATE);
+  fftw_plan p3bw = fftw_plan_dft_3d(nz, ny, nx, c_tmp, c_out, FFTW_BACKWARD, FFTW_ESTIMATE);
+  fftw_execute(p3fw);
+
+  /* Reference 3D gradient of r_full */
+  double *gref[3];
+  for (int dir0 = 0; dir0 < 3; dir0++) {
+    gref[dir0] = (double *)malloc((size_t)ntot * sizeof(double));
+    for (int iz0 = 0; iz0 < nz; iz0++) {
+      int n = (iz0 <= (nz - 1) / 2) ? iz0 : (iz0 - nz);
+      for (int iy0 = 0; iy0 < ny; iy0++) {
+        int m = (iy0 <= (ny - 1) / 2) ? iy0 : (iy0 - ny);
+        for (int lx0 = 0; lx0 < nx; lx0++) {
+          int l = (lx0 <= (nx - 1) / 2) ? lx0 : (lx0 - nx);
+          int k = (dir0 == 0) ? l : (dir0 == 1 ? m : n);
+          double gv = (k == nyq[dir0]) ? 0.0 : (b[dir0] * (double)k);
+          int64_t idx = ((int64_t)iz0 * ny + iy0) * nx + lx0;
+          c_tmp[idx][0] = -scale * gv * c_hat[idx][1];
+          c_tmp[idx][1] =  scale * gv * c_hat[idx][0];
+        }
+      }
+    }
+    fftw_execute(p3bw);
+    for (int64_t i = 0; i < ntot; i++) gref[dir0][i] = c_out[i][0];
+  }
+
+  double *r_loc[NP], *pw_loc[NP], *dx_loc[NP], *dy_loc[NP], *dz_loc[NP];
+  double *norm_loc[NP], *tx_loc[NP], *ty_loc[NP], *tz_loc[NP];
+  double *dt_loc[NP], *v_loc[NP];
+  for (int ip = 0; ip < NP; ip++) {
+    int nxl = g.x_cnt[ip];
+    int64_t np_loc = (int64_t)nxl * ny * nz;
+    size_t nsz = (size_t)(np_loc > 0 ? np_loc : 1);
+    r_loc[ip] = (double *)malloc(nsz * sizeof(double));
+    dx_loc[ip] = (double *)calloc(nsz, sizeof(double));
+    dy_loc[ip] = (double *)calloc(nsz, sizeof(double));
+    dz_loc[ip] = (double *)calloc(nsz, sizeof(double));
+    norm_loc[ip] = (double *)calloc(nsz, sizeof(double));
+    tx_loc[ip] = (double *)calloc(nsz, sizeof(double));
+    ty_loc[ip] = (double *)calloc(nsz, sizeof(double));
+    tz_loc[ip] = (double *)calloc(nsz, sizeof(double));
+    dt_loc[ip] = (double *)calloc(nsz, sizeof(double));
+    v_loc[ip] = (double *)calloc(nsz, sizeof(double));
+    pw_loc[ip] = (double *)calloc((size_t)(2 * (g.ngpts[ip] > 0 ? g.ngpts[ip] : 1)), sizeof(double));
+    for (int iz = 0; iz < nz; iz++)
+      for (int iy = 0; iy < ny; iy++)
+        for (int ix = 0; ix < nxl; ix++) {
+          int64_t fi = ((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix);
+          int64_t li = ((int64_t)iz * ny + iy) * nxl + ix;
+          r_loc[ip][li] = r_full[fi];
+        }
+  }
+
+  /* Path A: real-space r3d -> yz_fw_pack -> ray_x_fw_store_rks -> derive_x_bw_rks -> unpack_grad_norm */
+  for (int ip = 0; ip < NP; ip++) cp2k_mlir_pw_r3d_yz_fw_pack(g.handles[ip], r_loc[ip]);
+  sim_alltoallv(&g, g.is_half[0], 0);
+  for (int ip = 0; ip < NP; ip++) cp2k_mlir_pw_ray_x_fw_store_rks(g.handles[ip], scale);
+
+  for (int dir0 = 0; dir0 < 3; dir0++) {
+    for (int ip = 0; ip < NP; ip++)
+      cp2k_mlir_pw_ray_derive_x_bw_rks(g.handles[ip], dir0, b[dir0], nyq[dir0]);
+    sim_alltoallv(&g, g.is_half[0], 1);
+    for (int ip = 0; ip < NP; ip++) {
+      if (dir0 == 0) {
+        cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], dx_loc[ip]);
+      } else if (dir0 == 1) {
+        cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], dy_loc[ip]);
+      } else {
+        cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(
+            g.handles[ip], dz_loc[ip], dx_loc[ip], dy_loc[ip], norm_loc[ip],
+            has_tot, has_tot ? tx_loc[ip] : NULL, has_tot ? ty_loc[ip] : NULL,
+            has_tot ? tz_loc[ip] : NULL);
+      }
+    }
+  }
+
+  double grad_err = 0.0;
+  for (int ip = 0; ip < NP; ip++) {
+    int nxl = g.x_cnt[ip];
+    for (int iz = 0; iz < nz; iz++)
+      for (int iy = 0; iy < ny; iy++)
+        for (int ix = 0; ix < nxl; ix++) {
+          int64_t fi = ((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix);
+          int64_t li = ((int64_t)iz * ny + iy) * nxl + ix;
+          double rx = gref[0][fi], ry = gref[1][fi], rz = gref[2][fi];
+          double rn = sqrt(rx * rx + ry * ry + rz * rz);
+          grad_err = fmax(grad_err, fabs(dx_loc[ip][li] - rx));
+          grad_err = fmax(grad_err, fabs(dy_loc[ip][li] - ry));
+          grad_err = fmax(grad_err, fabs(dz_loc[ip][li] - rz));
+          grad_err = fmax(grad_err, fabs(norm_loc[ip][li] - rn));
+          if (has_tot) {
+            grad_err = fmax(grad_err, fabs(tx_loc[ip][li] - rx));
+            grad_err = fmax(grad_err, fabs(ty_loc[ip][li] - ry));
+            grad_err = fmax(grad_err, fabs(tz_loc[ip][li] - rz));
+          }
+        }
+  }
+
+  /* Path B: G-space rho_g -> r3d_scatter_store -> derive_x_bw_rks (when non-spherical) */
+  double scatter_err = 0.0;
+  if (!spherical) {
+    for (int ip = 0; ip < NP; ip++) {
+      for (int k = 0; k < g.ngpts[ip]; k++) {
+        int l = g.g_hat[ip][3 * k + 0], m = g.g_hat[ip][3 * k + 1], n = g.g_hat[ip][3 * k + 2];
+        int lx0 = (l >= 0) ? l : (l + nx);
+        int iy0 = (m >= 0) ? m : (m + ny);
+        int iz0 = (n >= 0) ? n : (n + nz);
+        int64_t ref_i = ((int64_t)iz0 * ny + iy0) * nx + lx0;
+        pw_loc[ip][2 * k + 0] = scale * c_hat[ref_i][0];
+        pw_loc[ip][2 * k + 1] = scale * c_hat[ref_i][1];
+      }
+      cp2k_mlir_pw_r3d_scatter_store(g.handles[ip], pw_loc[ip]);
+      cp2k_mlir_pw_ray_derive_x_bw_rks(g.handles[ip], 0, b[0], nyq[0]);
+    }
+    sim_alltoallv(&g, g.is_half[0], 1);
+    for (int ip = 0; ip < NP; ip++) {
+      cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], v_loc[ip]);
+      int nxl = g.x_cnt[ip];
+      for (int iz = 0; iz < nz; iz++)
+        for (int iy = 0; iy < ny; iy++)
+          for (int ix = 0; ix < nxl; ix++) {
+            int64_t fi = ((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix);
+            int64_t li = ((int64_t)iz * ny + iy) * nxl + ix;
+            scatter_err = fmax(scatter_err, fabs(v_loc[ip][li] - gref[0][fi]));
+          }
+    }
+  }
+
+  /* Path C: Fused RKS post-XC divergence (dt <- -dt/max(nt,cut), dt*drho -> R2C -> div -> += v_loc) */
+  const double drho_cut = 1.0e-2;
+  double *dt_full = (double *)malloc((size_t)ntot * sizeof(double));
+  double *nt_full = (double *)malloc((size_t)ntot * sizeof(double));
+  for (int64_t i = 0; i < ntot; i++) {
+    dt_full[i] = 0.25 * cos(0.17 * (double)(i % 97)) - 0.1;
+    nt_full[i] = (i % 13 == 0) ? 1.0e-5 : (0.05 + 0.3 * fabs(sin(0.11 * (double)i)));
+  }
+  memset(c_tmp, 0, (size_t)ntot * sizeof(fftw_complex));
+  for (int dir0 = 0; dir0 < 3; dir0++) {
+    for (int64_t i = 0; i < ntot; i++) {
+      double denom = (nt_full[i] > drho_cut) ? nt_full[i] : drho_cut;
+      double ft = -dt_full[i] / denom;
+      c_in[i][0] = ft * gref[dir0][i];
+      c_in[i][1] = 0.0;
+    }
+    fftw_execute(p3fw);
+    for (int iz0 = 0; iz0 < nz; iz0++) {
+      int n = (iz0 <= (nz - 1) / 2) ? iz0 : (iz0 - nz);
+      for (int iy0 = 0; iy0 < ny; iy0++) {
+        int m = (iy0 <= (ny - 1) / 2) ? iy0 : (iy0 - ny);
+        for (int lx0 = 0; lx0 < nx; lx0++) {
+          int l = (lx0 <= (nx - 1) / 2) ? lx0 : (lx0 - nx);
+          int k = (dir0 == 0) ? l : (dir0 == 1 ? m : n);
+          double gv = (k == nyq[dir0]) ? 0.0 : (b[dir0] * (double)k);
+          int64_t idx = ((int64_t)iz0 * ny + iy0) * nx + lx0;
+          c_tmp[idx][0] += -scale * gv * c_hat[idx][1];
+          c_tmp[idx][1] +=  scale * gv * c_hat[idx][0];
+        }
+      }
+    }
+  }
+  fftw_execute(p3bw);
+
+  for (int ip = 0; ip < NP; ip++) {
+    int nxl = g.x_cnt[ip];
+    for (int iz = 0; iz < nz; iz++)
+      for (int iy = 0; iy < ny; iy++)
+        for (int ix = 0; ix < nxl; ix++) {
+          int64_t fi = ((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix);
+          int64_t li = ((int64_t)iz * ny + iy) * nxl + ix;
+          dt_loc[ip][li] = dt_full[fi];
+          norm_loc[ip][li] = nt_full[fi];
+          v_loc[ip][li] = 1.25;
+        }
+  }
+  for (int dir0 = 0; dir0 < 3; dir0++) {
+    for (int ip = 0; ip < NP; ip++) {
+      const double *drho_d = (dir0 == 0) ? dx_loc[ip] : (dir0 == 1 ? dy_loc[ip] : dz_loc[ip]);
+      cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(
+          g.handles[ip], dir0 == 0 ? 1 : 0, drho_cut,
+          dt_loc[ip], norm_loc[ip], drho_d);
+    }
+    sim_alltoallv(&g, g.is_half[0], 0);
+    for (int ip = 0; ip < NP; ip++) {
+      cp2k_mlir_pw_ray_x_fw_derive_accum_rks(
+          g.handles[ip], dir0, b[dir0], nyq[dir0], scale, dir0 > 0 ? 1 : 0);
+    }
+  }
+  for (int ip = 0; ip < NP; ip++) cp2k_mlir_pw_ray_x_bw_from_store_rks(g.handles[ip]);
+  sim_alltoallv(&g, g.is_half[0], 1);
+  double div_err = 0.0;
+  for (int ip = 0; ip < NP; ip++) {
+    cp2k_mlir_pw_r3d_yz_bw_unpack_add(g.handles[ip], v_loc[ip]);
+    int nxl = g.x_cnt[ip];
+    for (int iz = 0; iz < nz; iz++)
+      for (int iy = 0; iy < ny; iy++)
+        for (int ix = 0; ix < nxl; ix++) {
+          int64_t fi = ((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix);
+          int64_t li = ((int64_t)iz * ny + iy) * nxl + ix;
+          div_err = fmax(div_err, fabs(v_loc[ip][li] - (1.25 + c_out[fi][0])));
+        }
+  }
+
+  printf("[RKS Ray-XC %-30s] is_half=%d grad=%.3e scat=%.3e div=%.3e\n",
+         label, g.is_half[0], grad_err, scatter_err, div_err);
+  if (grad_err > 1e-12 || scatter_err > 1e-12 || div_err > 1e-11) {
+    fprintf(stderr, "FAIL: RKS Ray-Space XC tolerance exceeded (%s)!\n", label);
+    exit(1);
+  }
+
+  fftw_destroy_plan(p3fw); fftw_destroy_plan(p3bw);
+  fftw_free(c_in); fftw_free(c_hat); fftw_free(c_tmp); fftw_free(c_out);
+  free(r_full); free(dt_full); free(nt_full);
+  for (int d = 0; d < 3; d++) free(gref[d]);
+  for (int ip = 0; ip < NP; ip++) {
+    free(r_loc[ip]); free(pw_loc[ip]); free(dx_loc[ip]); free(dy_loc[ip]);
+    free(dz_loc[ip]); free(norm_loc[ip]); free(tx_loc[ip]); free(ty_loc[ip]);
+    free(tz_loc[ip]); free(dt_loc[ip]); free(v_loc[ip]);
+  }
+  free_sim_grid(&g);
+}
+
+static void test_pw_axpy_and_gidx(void) {
+  const int64_t sizes[] = {0, 1, 7, 63, 64, 65, 4200};
+  const double betas[] = {0.0, 1.0, -0.75};
+  const double alphas[] = {0.0, 1.0, 2.5};
+  double axpy_err = 0.0;
+
+  for (size_t is = 0; is < sizeof(sizes) / sizeof(sizes[0]); is++) {
+    const int64_t n = sizes[is];
+    const size_t sz = (size_t)(n > 0 ? n : 1);
+    double *x = (double *)malloc(sz * sizeof(double));
+    double *y = (double *)malloc(sz * sizeof(double));
+    double *y0 = (double *)malloc(sz * sizeof(double));
+    for (int64_t i = 0; i < n; i++) {
+      x[i] = sin(0.19 * (double)i + 0.3);
+      y0[i] = cos(0.27 * (double)i - 0.4);
+    }
+    for (size_t ib = 0; ib < 3; ib++) {
+      for (size_t ia = 0; ia < 3; ia++) {
+        const double beta = betas[ib], alpha = alphas[ia];
+        for (int64_t i = 0; i < n; i++) {
+          /* Poison y with NaN when beta == 0 to prove linalg_scale_tile64 never reads y! */
+          y[i] = (beta == 0.0) ? NAN : y0[i];
+        }
+        cp2k_mlir_pw_axpy_f64(n, alpha, beta, x, y);
+        for (int64_t i = 0; i < n; i++) {
+          double ref = (beta == 0.0) ? (alpha * x[i]) : (beta * y0[i] + alpha * x[i]);
+          if (isnan(y[i]) || isinf(y[i])) {
+            fprintf(stderr, "FAIL: pw_axpy_f64 NaN/Inf (n=%lld a=%g b=%g i=%lld)\n",
+                    (long long)n, alpha, beta, (long long)i);
+            exit(1);
+          }
+          axpy_err = fmax(axpy_err, fabs(y[i] - ref));
+        }
+      }
+    }
+    free(x); free(y); free(y0);
+  }
+
+  /* Indirect c1d gidx gather (mode=0) and scatter (mode=1) */
+  const int64_t ng_list[] = {0, 1, 17, 197, 4500};
+  const double g_alphas[] = {0.0, 1.0, -1.75};
+  double gidx_err = 0.0;
+  for (size_t is = 0; is < sizeof(ng_list) / sizeof(ng_list[0]); is++) {
+    const int64_t ng = ng_list[is];
+    const int64_t nbig = ng * 2 + 17;
+    int32_t *gidx = (int32_t *)malloc((size_t)(ng > 0 ? ng : 1) * sizeof(int32_t));
+    double *src = (double *)malloc((size_t)(2 * nbig) * sizeof(double));
+    double *dst = (double *)malloc((size_t)(2 * nbig) * sizeof(double));
+    double *ref = (double *)malloc((size_t)(2 * nbig) * sizeof(double));
+    for (int64_t i = 0; i < nbig; i++) {
+      src[2 * i + 0] = sin(0.13 * (double)i + 0.1);
+      src[2 * i + 1] = cos(0.21 * (double)i - 0.2);
+    }
+    for (int64_t i = 0; i < ng; i++) {
+      /* Unique 1-based Fortran indices (stride 2 + offset, safe for OMP scatter) */
+      gidx[i] = (int32_t)(2 * i + 5);
+    }
+    for (int mode = 0; mode <= 1; mode++) {
+      for (size_t ia = 0; ia < 3; ia++) {
+        const double alpha = g_alphas[ia];
+        for (int64_t i = 0; i < 2 * nbig; i++) dst[i] = ref[i] = 0.3 * sin(0.07 * (double)i);
+        cp2k_mlir_pw_axpy_c1d_gidx(ng, alpha, mode, gidx, src, dst);
+        for (int64_t i = 0; i < ng; i++) {
+          int64_t j = (int64_t)(gidx[i] - 1);
+          if (mode == 0) {
+            ref[2 * i + 0] += alpha * src[2 * j + 0];
+            ref[2 * i + 1] += alpha * src[2 * j + 1];
+          } else {
+            ref[2 * j + 0] += alpha * src[2 * i + 0];
+            ref[2 * j + 1] += alpha * src[2 * i + 1];
+          }
+        }
+        gidx_err = fmax(gidx_err, max_abs_diff(dst, ref, 2 * nbig));
+      }
+    }
+    free(gidx); free(src); free(dst); free(ref);
+  }
+
+  printf("[PW Linalg AXPY & Gidx Gather/Scatter  ] axpy=%.3e | gidx=%.3e\n", axpy_err, gidx_err);
+  if (axpy_err > 1e-14 || gidx_err > 1e-14) {
+    fprintf(stderr, "FAIL: PW axpy/gidx tolerance exceeded!\n");
+    exit(1);
+  }
+}
+
 int main(void) {
   test_real_case("HALFSPACE even 16x16x18 (sph=0)",       1, 16, 16, 18, PW_HALFSPACE, 0, 1, 1);
   test_real_case("HALFSPACE even 16x16x18 (sph=1)",       2, 16, 16, 18, PW_HALFSPACE, 1, 1, 1);
@@ -626,8 +959,13 @@ int main(void) {
   test_complex_and_ray_xc(11, 15, 17, 19);
   test_complex_and_ray_xc(14, 36, 24, 26);
   test_complex_and_ray_xc(16, 16, 128, 130);
+  test_rks_ray_xc("HALFSPACE even 16x16x18 tot=1", 17, 16, 16, 18, PW_HALFSPACE, 0, 1, 1, 1);
+  test_rks_ray_xc("HALFSPACE odd  15x17x19 tot=0", 18, 15, 17, 19, PW_HALFSPACE, 0, 1, 1, 0);
+  test_rks_ray_xc("HALFSPACE 8x8  36x24x26 tot=1", 19, 36, 24, 26, PW_HALFSPACE, 0, 1, 1, 1);
+  test_rks_ray_xc("FULLSPACE full 16x16x18 tot=0", 20, 16, 16, 18, PW_FULLSPACE, 0, 1, 0, 0);
   test_derive_and_boxes();
   test_pw_copy_pack_kernels();
+  test_pw_axpy_and_gidx();
   cp2k_mlir_pw_finalize();
   printf("ALL REGION 5 PW LEGALITY TESTS PASSED (0 leaks expected under ASan/UBSan)!\n");
   return 0;

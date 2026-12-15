@@ -22,6 +22,13 @@
 #include <fftw3.h>
 #endif
 
+#if defined(__has_include)
+#if __has_include("cp2k_mlir_kernels_abi.h")
+#include "cp2k_mlir_kernels_abi.h"
+#define CP2K_MLIR_PW_HAVE_GENERATED_ABI 1
+#endif
+#endif
+
 namespace {
 
 constexpr int64_t kPwTile = 64;
@@ -31,6 +38,7 @@ constexpr int32_t kPwGridHalfspace = 211;
 constexpr int32_t kPwGridFullspace = 212;
 constexpr int64_t kPwXChunkThresholdBytes = 4LL * 1024LL * 1024LL;
 
+#if !defined(CP2K_MLIR_PW_HAVE_GENERATED_ABI)
 extern "C" {
 void pw_ray_ig_vec_over_tile64(const double *, const double *, double, double *);
 void pw_ray_ig_vec_accum_tile64(const double *, const double *, double, double *);
@@ -45,7 +53,10 @@ void pw_pack_pair_scaled_tile64(const double *, const double *, const double *,
                                 const double *, double, double, double *);
 void pw_unpack_pair_over_tile64(const double *, double *, double *);
 void pw_unpack_pair_accum_tile64(const double *, double *, double *);
+void linalg_axpby_tile64(const double *, double, double, double *);
+void linalg_scale_tile64(const double *, double, double *);
 }
+#endif
 
 inline void call_mlir_ig_vec(int64_t n, const double *g_vec, const double *z_in,
                              double alpha, double *z_out, int32_t accum) noexcept {
@@ -169,6 +180,7 @@ struct PwPlan {
   std::vector<int32_t> full_r2c_src, full_c2r_dst, full_c2r_conj, full_c2r_mir;
   std::vector<int32_t> half_lin, half_lin_off, half_tile_off;
   std::vector<int32_t> self_ky0, self_kz0;
+  std::vector<int32_t> self_ky0_half, self_kz0_half;
 
   /* Precomputed G-space <-> ray-space gather/scatter maps */
   std::vector<int32_t> gmap_half_gather, gmap_full_pos, gmap_full_neg;
@@ -583,6 +595,206 @@ inline void run_pair_yz_fw(PwPlan &p, Pack4 &&pack4, Pack1 &&pack1) {
   });
 }
 
+template <class ExtractStrip>
+inline void run_r3d_yz_fw(PwPlan &p, ExtractStrip &&extract_strip) {
+  if (p.nx_loc <= 0) return;
+  if (!p.r2c_plans_ready) ensure_r2c_plans(p);
+  const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
+
+  parallel_range(p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
+    auto &ws = p.thr[tid];
+    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
+      const int32_t bx = (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
+      extract_strip(static_cast<int32_t>(x0), bx, ws.r_pl.data());
+      for (int32_t b = 0; b < bx; ++b) {
+        fftw_execute_dft_r2c(p.p_r2c_z.get(), ws.r_pl.data() + b * plane_sz,
+                             ws.c_tmp.data());
+        fftw_execute_dft(p.p_c2c_y_half_fw.get(), ws.c_tmp.data(), ws.c_out.data());
+        if (p.is_half) {
+          transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + b),
+                                  ws.c_out.data(), true);
+        } else {
+          const double *src = ws.c_out.as_double();
+          for (int32_t ip = 0; ip < p.np; ++ip) {
+            const int32_t nr = p.nray_full[ip];
+            if (nr <= 0) continue;
+            const int32_t pr = p.pitch_full[ip];
+            const int32_t *rmap = p.full_r2c_src.data() + p.full_lin_off[ip];
+            double *dst = reinterpret_cast<double *>(
+                p.rr_buf.data() + p.fw_sd_full[ip] + (x0 + b) * pr);
+            for (int32_t ir = 0; ir < nr; ++ir) {
+              const int32_t m = rmap[ir];
+              if (m >= 0) {
+                dst[2LL * ir + 0] = src[2LL * m + 0];
+                dst[2LL * ir + 1] = src[2LL * m + 1];
+              } else {
+                const int32_t mc = ~m;
+                dst[2LL * ir + 0] = src[2LL * mc + 0];
+                dst[2LL * ir + 1] = -src[2LL * mc + 1];
+              }
+            }
+            for (int32_t r = nr; r < pr; ++r)
+              dst[2LL * r + 0] = dst[2LL * r + 1] = 0.0;
+          }
+        }
+      }
+    }
+  });
+}
+
+inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
+                                double *dst) {
+  const int32_t nx = p.nx, ngpts = p.ngpts;
+  const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
+  if (nr <= 0) return;
+  const int64_t n_pts = static_cast<int64_t>(nx) * nr;
+
+  if (p.is_half) {
+    if (p.grid_span == kPwGridHalfspace) {
+      std::memset(dst, 0, static_cast<size_t>(n_pts) * 2 * sizeof(double));
+      for (size_t k = 0; k < p.hs_scat_pos_gpt.size(); ++k) {
+        const int32_t g = p.hs_scat_pos_gpt[k], d = p.hs_scat_pos_dst[k];
+        dst[2LL * d + 0] = pw_c1d[2LL * g + 0];
+        dst[2LL * d + 1] = pw_c1d[2LL * g + 1];
+      }
+      const int32_t *sneg = p.hs_scat_neg.data();
+      parallel_range(ngpts, 4096, p.nthreads, [&](int, int64_t g0, int64_t g1) {
+        for (int64_t g = g0; g < g1; ++g) {
+          if (g + 24 < g1) __builtin_prefetch(dst + 2LL * sneg[g + 24], 1, 3);
+          const int32_t d = sneg[g];
+          dst[2LL * d + 0] = pw_c1d[2LL * g + 0];
+          dst[2LL * d + 1] = -pw_c1d[2LL * g + 1];
+        }
+      });
+      for (size_t k = 0; k < p.hs_nyq_pair_a.size(); ++k) {
+        const int32_t a = p.hs_nyq_pair_a[k], b = p.hs_nyq_pair_b[k];
+        const double sr = 0.5 * (dst[2LL * a] + dst[2LL * b]);
+        const double si = 0.5 * (dst[2LL * a + 1] - dst[2LL * b + 1]);
+        dst[2LL * a] = sr; dst[2LL * a + 1] = si;
+        dst[2LL * b] = sr; dst[2LL * b + 1] = -si;
+      }
+      for (int32_t k = 0; k < p.hs_n_self_conj; ++k)
+        dst[2LL * p.hs_self_conj_dst[k] + 1] = 0.0;
+    } else {
+      const int32_t *spos = p.fs_sym_pos.data();
+      const int32_t *sneg = p.fs_sym_neg.data();
+      if (p.fs_sym_all_present) {
+        parallel_range(n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
+          for (int64_t k = k0; k < k1; ++k) {
+            if (k + 16 < k1) {
+              __builtin_prefetch(pw_c1d + 2LL * spos[k + 16], 0, 3);
+              __builtin_prefetch(pw_c1d + 2LL * sneg[k + 16], 0, 3);
+            }
+            const int32_t gp = spos[k], gn = sneg[k];
+            dst[2LL * k + 0] = 0.5 * (pw_c1d[2LL * gp + 0] + pw_c1d[2LL * gn + 0]);
+            dst[2LL * k + 1] = 0.5 * (pw_c1d[2LL * gp + 1] - pw_c1d[2LL * gn + 1]);
+          }
+        });
+      } else {
+        parallel_range(n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
+          for (int64_t k = k0; k < k1; ++k) {
+            const int32_t gp = spos[k], gn = sneg[k];
+            const double pr_v = (gp >= 0) ? pw_c1d[2LL * gp + 0] : 0.0;
+            const double pi_v = (gp >= 0) ? pw_c1d[2LL * gp + 1] : 0.0;
+            const double nr_v = (gn >= 0) ? pw_c1d[2LL * gn + 0] : 0.0;
+            const double ni_v = (gn >= 0) ? pw_c1d[2LL * gn + 1] : 0.0;
+            dst[2LL * k + 0] = 0.5 * (pr_v + nr_v);
+            dst[2LL * k + 1] = 0.5 * (pi_v - ni_v);
+          }
+        });
+      }
+    }
+  } else {
+    if (p.grid_span != kPwGridFullspace || p.spherical ||
+        static_cast<int64_t>(ngpts) != n_pts)
+      std::memset(dst, 0, static_cast<size_t>(n_pts) * 2 * sizeof(double));
+    for (int64_t g = 0; g < static_cast<int64_t>(p.gmap_full_pos.size()); ++g) {
+      const int32_t d = p.gmap_full_pos[g];
+      dst[2LL * d + 0] = pw_c1d[2LL * g + 0];
+      dst[2LL * d + 1] = pw_c1d[2LL * g + 1];
+    }
+    for (int64_t g = 0; g < static_cast<int64_t>(p.gmap_full_neg.size()); ++g) {
+      const int32_t d = p.gmap_full_neg[g];
+      dst[2LL * d + 0] = pw_c1d[2LL * g + 0];
+      dst[2LL * d + 1] = -pw_c1d[2LL * g + 1];
+    }
+  }
+}
+
+inline void exec_x_bw_r3d(PwPlan &p, fftw_complex *src_rays) {
+  const int32_t nx = p.nx;
+  const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
+  if (nr <= 0) return;
+  const int32_t pr = p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
+  const bool use_chunk = p.is_half ? (p.use_chunk_x_half || !p.p_x_str_bw_half)
+                                   : (p.use_chunk_x_full || !p.p_x_str_bw_full);
+  if (use_chunk) {
+    run_x_bw_chunked(
+        p, nr, pr, p.sb_buf.data(),
+        [&](int64_t r0, fftw_complex *, fftw_complex *xb) {
+          fftw_execute_dft(p.p_x_bw_b8.get(), src_rays + r0 * nx, xb);
+        },
+        [&](int64_t r0, fftw_complex *, fftw_complex *xb) {
+          fftw_execute_dft(p.p_x_bw_b1.get(), src_rays + r0 * nx, xb);
+        });
+  } else {
+    fftw_execute_dft((p.is_half ? p.p_x_str_bw_half : p.p_x_str_bw_full).get(),
+                     src_rays, p.sb_buf.data());
+    zero_sb_pad(p.sb_buf.data(), nx, nr, pr);
+  }
+}
+
+template <class ScatterStrip>
+inline void run_r3d_yz_bw(PwPlan &p, ScatterStrip &&scatter_strip) {
+  if (p.nx_loc <= 0) return;
+  if (!p.r2c_plans_ready) ensure_r2c_plans(p);
+  const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
+  const int64_t half_plane_pts = static_cast<int64_t>(p.ny) * p.nz_h;
+
+  parallel_range(p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
+    auto &ws = p.thr[tid];
+    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
+      const int32_t bx = (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
+      for (int32_t b = 0; b < bx; ++b) {
+        if (p.is_half) {
+          transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + b),
+                                   ws.c_out.data(), true);
+        } else {
+          double *dst = ws.c_out.as_double();
+          std::memset(dst, 0,
+                      static_cast<size_t>(half_plane_pts) * 2 * sizeof(double));
+          for (int32_t ip = 0; ip < p.np; ++ip) {
+            const int32_t nr = p.nray_full[ip];
+            if (nr <= 0) continue;
+            const int32_t pr = p.pitch_full[ip], off = p.full_lin_off[ip];
+            const int32_t *dmap = p.full_c2r_dst.data() + off;
+            const int32_t *cmap = p.full_c2r_conj.data() + off;
+            const int32_t *mmap = p.full_c2r_mir.data() + off;
+            const double *src = reinterpret_cast<const double *>(
+                p.rr_buf.data() + p.bw_rd_full[ip] + (x0 + b) * pr);
+            for (int32_t ir = 0; ir < nr; ++ir) {
+              const double vr = 0.5 * src[2LL * ir + 0];
+              const double vi = 0.5 * src[2LL * ir + 1];
+              const int32_t d = dmap[ir], c = cmap[ir];
+              dst[2LL * d + 0] += vr;
+              dst[2LL * d + 1] += (c == 1) ? -vi : vi;
+              if (c == 2) {
+                const int32_t m = mmap[ir];
+                dst[2LL * m + 0] += vr;
+                dst[2LL * m + 1] -= vi;
+              }
+            }
+          }
+        }
+        fftw_execute_dft(p.p_c2c_y_half_bw.get(), ws.c_out.data(), ws.c_tmp.data());
+        fftw_execute_dft_c2r(p.p_c2r_z.get(), ws.c_tmp.data(),
+                             ws.r_pl.data() + b * plane_sz);
+      }
+      scatter_strip(static_cast<int32_t>(x0), bx, ws.r_pl.data());
+    }
+  });
+}
+
 #endif /* __FFTW3 */
 
 } // namespace
@@ -752,6 +964,8 @@ int32_t cp2k_mlir_pw_plan_ensure(
       p.half_lin.resize(nh_tot);
       p.self_ky0.resize(static_cast<size_t>(std::max(nrays_self_full, 1)));
       p.self_kz0.resize(static_cast<size_t>(std::max(nrays_self_full, 1)));
+      p.self_ky0_half.resize(static_cast<size_t>(std::max(p.nrays_self_half, 1)));
+      p.self_kz0_half.resize(static_cast<size_t>(std::max(p.nrays_self_half, 1)));
 
       std::vector<int32_t> self_yz_to_full(static_cast<size_t>(nyz), -1);
       std::vector<int32_t> self_yz_to_half(static_cast<size_t>(ny) * nz_h, -1);
@@ -777,7 +991,11 @@ int32_t cp2k_mlir_pw_plan_ensure(
               p.full_c2r_mir[pos_f] = lin;
             }
             p.half_lin[pos_h++] = lin;
-            if (ip == my_pos) self_yz_to_half[lin] = h_local;
+            if (ip == my_pos) {
+              self_yz_to_half[lin] = h_local;
+              p.self_ky0_half[h_local] = iy0;
+              p.self_kz0_half[h_local] = iz0;
+            }
             ++h_local;
           } else {
             const int32_t iyc = (iy0 == 0) ? 0 : (ny - iy0);
@@ -980,7 +1198,7 @@ int32_t cp2k_mlir_pw_plan_ensure(
             1, n_x, 1, p.thr[0].x_a.data(), nullptr, 1, nx, p.thr[0].x_b.data(),
             nullptr, 1, nx, FFTW_BACKWARD, flag));
 
-        if (!p.use_chunk_x_half && p.nrays_self_half > 0) {
+        if (p.is_half && !p.use_chunk_x_half && p.nrays_self_half > 0) {
           p.p_x_str_fw_half.reset(fftw_plan_many_dft(
               1, n_x, p.nrays_self_half, p.sb_buf.data(), nullptr, ph_self, 1,
               p.gin_half.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
@@ -988,7 +1206,7 @@ int32_t cp2k_mlir_pw_plan_ensure(
               1, n_x, p.nrays_self_half, p.gin_half.data(), nullptr, 1, nx,
               p.sb_buf.data(), nullptr, ph_self, 1, FFTW_BACKWARD, flag));
         }
-        if (!p.use_chunk_x_full && p.nrays_self_full > 0) {
+        if (!p.is_half && !p.use_chunk_x_full && p.nrays_self_full > 0) {
           p.p_x_str_fw_full.reset(fftw_plan_many_dft(
               1, n_x, p.nrays_self_full, p.sb_buf.data(), nullptr, pf_self, 1,
               p.gin_half.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
@@ -1031,50 +1249,9 @@ void cp2k_mlir_pw_get_mpi_bufs(
  * ============================================================================ */
 void cp2k_mlir_pw_r3d_yz_fw_pack(int32_t handle, const double *r3d) {
   PwPlan &p = g_plans[handle];
-  if (p.nx_loc <= 0) return;
-  if (!p.r2c_plans_ready) ensure_r2c_plans(p);
-  const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
-
-  parallel_range(p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-    auto &ws = p.thr[tid];
-    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
-      const int32_t bx = (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
-      cp2k::mlir::simd::extract_r3d_strip(r3d, p.nx_loc, p.ny, p.nz,
-                                          static_cast<int32_t>(x0), bx,
-                                          p.ny_pad_r, ws.r_pl.data());
-      for (int32_t b = 0; b < bx; ++b) {
-        fftw_execute_dft_r2c(p.p_r2c_z.get(), ws.r_pl.data() + b * plane_sz,
-                             ws.c_tmp.data());
-        fftw_execute_dft(p.p_c2c_y_half_fw.get(), ws.c_tmp.data(), ws.c_out.data());
-        if (p.is_half) {
-          transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + b),
-                                  ws.c_out.data(), true);
-        } else {
-          const double *src = ws.c_out.as_double();
-          for (int32_t ip = 0; ip < p.np; ++ip) {
-            const int32_t nr = p.nray_full[ip];
-            if (nr <= 0) continue;
-            const int32_t pr = p.pitch_full[ip];
-            const int32_t *rmap = p.full_r2c_src.data() + p.full_lin_off[ip];
-            double *dst = reinterpret_cast<double *>(
-                p.rr_buf.data() + p.fw_sd_full[ip] + (x0 + b) * pr);
-            for (int32_t ir = 0; ir < nr; ++ir) {
-              const int32_t m = rmap[ir];
-              if (m >= 0) {
-                dst[2LL * ir + 0] = src[2LL * m + 0];
-                dst[2LL * ir + 1] = src[2LL * m + 1];
-              } else {
-                const int32_t mc = ~m;
-                dst[2LL * ir + 0] = src[2LL * mc + 0];
-                dst[2LL * ir + 1] = -src[2LL * mc + 1];
-              }
-            }
-            for (int32_t r = nr; r < pr; ++r)
-              dst[2LL * r + 0] = dst[2LL * r + 1] = 0.0;
-          }
-        }
-      }
-    }
+  run_r3d_yz_fw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
+    cp2k::mlir::simd::extract_r3d_strip(r3d, p.nx_loc, p.ny, p.nz, x0, bx,
+                                        p.ny_pad_r, r_pl);
   });
 }
 
@@ -1139,152 +1316,17 @@ void cp2k_mlir_pw_r3d_x_fw_gather(int32_t handle, double scale, double *pw_c1d) 
 
 void cp2k_mlir_pw_r3d_scatter_x_bw(int32_t handle, const double *pw_c1d) {
   PwPlan &p = g_plans[handle];
-  const int32_t nx = p.nx, ngpts = p.ngpts;
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
   if (nr <= 0) return;
-  const int32_t pr = p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
-  const int64_t n_pts = static_cast<int64_t>(nx) * nr;
-  double *dst = p.gin_half.as_double();
-
-  if (p.is_half) {
-    if (p.grid_span == kPwGridHalfspace) {
-      std::memset(dst, 0, static_cast<size_t>(n_pts) * 2 * sizeof(double));
-      for (size_t k = 0; k < p.hs_scat_pos_gpt.size(); ++k) {
-        const int32_t g = p.hs_scat_pos_gpt[k], d = p.hs_scat_pos_dst[k];
-        dst[2LL * d + 0] = pw_c1d[2LL * g + 0];
-        dst[2LL * d + 1] = pw_c1d[2LL * g + 1];
-      }
-      const int32_t *sneg = p.hs_scat_neg.data();
-      parallel_range(ngpts, 4096, p.nthreads, [&](int, int64_t g0, int64_t g1) {
-        for (int64_t g = g0; g < g1; ++g) {
-          if (g + 24 < g1) __builtin_prefetch(dst + 2LL * sneg[g + 24], 1, 3);
-          const int32_t d = sneg[g];
-          dst[2LL * d + 0] = pw_c1d[2LL * g + 0];
-          dst[2LL * d + 1] = -pw_c1d[2LL * g + 1];
-        }
-      });
-      for (size_t k = 0; k < p.hs_nyq_pair_a.size(); ++k) {
-        const int32_t a = p.hs_nyq_pair_a[k], b = p.hs_nyq_pair_b[k];
-        const double sr = 0.5 * (dst[2LL * a] + dst[2LL * b]);
-        const double si = 0.5 * (dst[2LL * a + 1] - dst[2LL * b + 1]);
-        dst[2LL * a] = sr; dst[2LL * a + 1] = si;
-        dst[2LL * b] = sr; dst[2LL * b + 1] = -si;
-      }
-      for (int32_t k = 0; k < p.hs_n_self_conj; ++k)
-        dst[2LL * p.hs_self_conj_dst[k] + 1] = 0.0;
-    } else {
-      const int32_t *spos = p.fs_sym_pos.data();
-      const int32_t *sneg = p.fs_sym_neg.data();
-      if (p.fs_sym_all_present) {
-        parallel_range(n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
-          for (int64_t k = k0; k < k1; ++k) {
-            if (k + 16 < k1) {
-              __builtin_prefetch(pw_c1d + 2LL * spos[k + 16], 0, 3);
-              __builtin_prefetch(pw_c1d + 2LL * sneg[k + 16], 0, 3);
-            }
-            const int32_t gp = spos[k], gn = sneg[k];
-            dst[2LL * k + 0] = 0.5 * (pw_c1d[2LL * gp + 0] + pw_c1d[2LL * gn + 0]);
-            dst[2LL * k + 1] = 0.5 * (pw_c1d[2LL * gp + 1] - pw_c1d[2LL * gn + 1]);
-          }
-        });
-      } else {
-        parallel_range(n_pts, 4096, p.nthreads, [&](int, int64_t k0, int64_t k1) {
-          for (int64_t k = k0; k < k1; ++k) {
-            const int32_t gp = spos[k], gn = sneg[k];
-            const double pr_v = (gp >= 0) ? pw_c1d[2LL * gp + 0] : 0.0;
-            const double pi_v = (gp >= 0) ? pw_c1d[2LL * gp + 1] : 0.0;
-            const double nr_v = (gn >= 0) ? pw_c1d[2LL * gn + 0] : 0.0;
-            const double ni_v = (gn >= 0) ? pw_c1d[2LL * gn + 1] : 0.0;
-            dst[2LL * k + 0] = 0.5 * (pr_v + nr_v);
-            dst[2LL * k + 1] = 0.5 * (pi_v - ni_v);
-          }
-        });
-      }
-    }
-  } else {
-    if (p.grid_span != kPwGridFullspace || p.spherical ||
-        static_cast<int64_t>(ngpts) != n_pts)
-      std::memset(dst, 0, static_cast<size_t>(n_pts) * 2 * sizeof(double));
-    for (int64_t g = 0; g < static_cast<int64_t>(p.gmap_full_pos.size()); ++g) {
-      const int32_t d = p.gmap_full_pos[g];
-      dst[2LL * d + 0] = pw_c1d[2LL * g + 0];
-      dst[2LL * d + 1] = pw_c1d[2LL * g + 1];
-    }
-    for (int64_t g = 0; g < static_cast<int64_t>(p.gmap_full_neg.size()); ++g) {
-      const int32_t d = p.gmap_full_neg[g];
-      dst[2LL * d + 0] = pw_c1d[2LL * g + 0];
-      dst[2LL * d + 1] = -pw_c1d[2LL * g + 1];
-    }
-  }
-
-  const bool use_chunk = p.is_half ? (p.use_chunk_x_half || !p.p_x_str_bw_half)
-                                   : (p.use_chunk_x_full || !p.p_x_str_bw_full);
-  if (use_chunk) {
-    run_x_bw_chunked(
-        p, nr, pr, p.sb_buf.data(),
-        [&](int64_t r0, fftw_complex *, fftw_complex *xb) {
-          fftw_execute_dft(p.p_x_bw_b8.get(), p.gin_half.data() + r0 * nx, xb);
-        },
-        [&](int64_t r0, fftw_complex *, fftw_complex *xb) {
-          fftw_execute_dft(p.p_x_bw_b1.get(), p.gin_half.data() + r0 * nx, xb);
-        });
-  } else {
-    fftw_execute_dft((p.is_half ? p.p_x_str_bw_half : p.p_x_str_bw_full).get(),
-                     p.gin_half.data(), p.sb_buf.data());
-    zero_sb_pad(p.sb_buf.data(), nx, nr, pr);
-  }
+  scatter_c1d_to_rays(p, pw_c1d, p.gin_half.as_double());
+  exec_x_bw_r3d(p, p.gin_half.data());
 }
 
 void cp2k_mlir_pw_r3d_yz_bw_unpack(int32_t handle, double *r3d) {
   PwPlan &p = g_plans[handle];
-  if (p.nx_loc <= 0) return;
-  if (!p.r2c_plans_ready) ensure_r2c_plans(p);
-  const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
-  const int64_t half_plane_pts = static_cast<int64_t>(p.ny) * p.nz_h;
-
-  parallel_range(p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-    auto &ws = p.thr[tid];
-    for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
-      const int32_t bx = (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
-      for (int32_t b = 0; b < bx; ++b) {
-        if (p.is_half) {
-          transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + b),
-                                   ws.c_out.data(), true);
-        } else {
-          double *dst = ws.c_out.as_double();
-          std::memset(dst, 0,
-                      static_cast<size_t>(half_plane_pts) * 2 * sizeof(double));
-          for (int32_t ip = 0; ip < p.np; ++ip) {
-            const int32_t nr = p.nray_full[ip];
-            if (nr <= 0) continue;
-            const int32_t pr = p.pitch_full[ip], off = p.full_lin_off[ip];
-            const int32_t *dmap = p.full_c2r_dst.data() + off;
-            const int32_t *cmap = p.full_c2r_conj.data() + off;
-            const int32_t *mmap = p.full_c2r_mir.data() + off;
-            const double *src = reinterpret_cast<const double *>(
-                p.rr_buf.data() + p.bw_rd_full[ip] + (x0 + b) * pr);
-            for (int32_t ir = 0; ir < nr; ++ir) {
-              const double vr = 0.5 * src[2LL * ir + 0];
-              const double vi = 0.5 * src[2LL * ir + 1];
-              const int32_t d = dmap[ir], c = cmap[ir];
-              dst[2LL * d + 0] += vr;
-              dst[2LL * d + 1] += (c == 1) ? -vi : vi;
-              if (c == 2) {
-                const int32_t m = mmap[ir];
-                dst[2LL * m + 0] += vr;
-                dst[2LL * m + 1] -= vi;
-              }
-            }
-          }
-        }
-        fftw_execute_dft(p.p_c2c_y_half_bw.get(), ws.c_out.data(), ws.c_tmp.data());
-        fftw_execute_dft_c2r(p.p_c2r_z.get(), ws.c_tmp.data(),
-                             ws.r_pl.data() + b * plane_sz);
-      }
-      cp2k::mlir::simd::scatter_r3d_strip(ws.r_pl.data(), p.nx_loc, p.ny, p.nz,
-                                          static_cast<int32_t>(x0), bx,
-                                          p.ny_pad_r, r3d);
-    }
+  run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
+    cp2k::mlir::simd::scatter_r3d_strip(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
+                                        p.ny_pad_r, r3d);
   });
 }
 
@@ -1653,6 +1695,150 @@ void cp2k_mlir_pw_pair_yz_bw_unpack(int32_t handle, double *a, double *b,
   });
 }
 
+/* ============================================================================
+ * 4b. Region 7: Fused Ray-Space RKS XC Gradient & Divergence (Half-Z R2C/C2R)
+ * ============================================================================ */
+void cp2k_mlir_pw_r3d_scatter_store(int32_t handle, const double *pw_c1d) {
+  PwPlan &p = g_plans[handle];
+  const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
+  if (nr <= 0) return;
+  p.z_rays.ensure(static_cast<size_t>(p.nx) * nr);
+  scatter_c1d_to_rays(p, pw_c1d, p.z_rays.as_double());
+}
+
+void cp2k_mlir_pw_ray_x_fw_store_rks(int32_t handle, double scale) {
+  PwPlan &p = g_plans[handle];
+  const int32_t nx = p.nx;
+  const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
+  const int32_t pr = p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
+  if (nr <= 0) return;
+  p.z_rays.ensure(static_cast<size_t>(nx) * nr);
+  run_x_fw_chunked(
+      p, nr, pr, p.sb_buf.data(),
+      [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
+        fftw_execute_dft(p.p_x_fw_b8.get(), xa, xb);
+        call_mlir_scale_complex(kPwXChunk * nx, reinterpret_cast<const double *>(xb),
+                                scale, p.z_rays.as_double() + 2LL * r0 * nx);
+      },
+      [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
+        fftw_execute_dft(p.p_x_fw_b1.get(), xa, xb);
+        call_mlir_scale_complex(nx, reinterpret_cast<const double *>(xb), scale,
+                                p.z_rays.as_double() + 2LL * r0 * nx);
+      });
+}
+
+void cp2k_mlir_pw_ray_derive_x_bw_rks(int32_t handle, int32_t dir0,
+                                      double b_dir, int32_t nyq) {
+  PwPlan &p = g_plans[handle];
+  const int32_t nx = p.nx;
+  const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
+  const int32_t pr = p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
+  if (nr <= 0 || !p.z_rays) return;
+  const int32_t *ky0 = p.is_half ? p.self_ky0_half.data() : p.self_ky0.data();
+  const int32_t *kz0 = p.is_half ? p.self_kz0_half.data() : p.self_kz0.data();
+  std::vector<double> gx;
+  if (dir0 == 0) {
+    gx.resize(nx);
+    for (int32_t lx0 = 0; lx0 < nx; ++lx0) gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
+  }
+  auto apply_ray = [&](int64_t ray, double *dst) {
+    const double *src = p.z_rays.as_double() + 2LL * ray * nx;
+    if (dir0 == 0) {
+      call_mlir_ig_vec(nx, gx.data(), src, 1.0, dst, 0);
+    } else {
+      const double gv = (dir0 == 1) ? miller_g_eff(ky0[ray], p.ny, b_dir, nyq)
+                                    : miller_g_eff(kz0[ray], p.nz, b_dir, nyq);
+      call_mlir_ig_const(nx, src, gv, dst, 0);
+    }
+  };
+  run_x_bw_chunked(
+      p, nr, pr, p.sb_buf.data(),
+      [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
+        for (int b = 0; b < kPwXChunk; ++b)
+          apply_ray(r0 + b, reinterpret_cast<double *>(xa + static_cast<int64_t>(b) * nx));
+        fftw_execute_dft(p.p_x_bw_b8.get(), xa, xb);
+      },
+      [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
+        apply_ray(r0, reinterpret_cast<double *>(xa));
+        fftw_execute_dft(p.p_x_bw_b1.get(), xa, xb);
+      });
+}
+
+void cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(
+    int32_t handle, double *dz, const double *dx, const double *dy,
+    double *norm_drho, int32_t has_tot, double *tx, double *ty, double *tz) {
+  PwPlan &p = g_plans[handle];
+  run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
+    cp2k::mlir::simd::scatter_r3d_strip_grad_norm(
+        r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
+        dz, dx, dy, norm_drho, has_tot, tx, ty, tz);
+  });
+}
+
+void cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(
+    int32_t handle, int32_t is_first, double drho_cutoff,
+    double *dt, const double *nt, const double *drho) {
+  PwPlan &p = g_plans[handle];
+  run_r3d_yz_fw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
+    cp2k::mlir::simd::extract_r3d_strip_div_post(
+        is_first, drho_cutoff, dt, nt, drho,
+        p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r, r_pl);
+  });
+}
+
+void cp2k_mlir_pw_ray_x_fw_derive_accum_rks(
+    int32_t handle, int32_t dir0, double b_dir, int32_t nyq,
+    double scale, int32_t accum) {
+  PwPlan &p = g_plans[handle];
+  const int32_t nx = p.nx;
+  const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
+  const int32_t pr = p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
+  if (nr <= 0) return;
+  p.z_rays.ensure(static_cast<size_t>(nx) * nr);
+  const int32_t *ky0 = p.is_half ? p.self_ky0_half.data() : p.self_ky0.data();
+  const int32_t *kz0 = p.is_half ? p.self_kz0_half.data() : p.self_kz0.data();
+  std::vector<double> gx;
+  if (dir0 == 0) {
+    gx.resize(nx);
+    for (int32_t lx0 = 0; lx0 < nx; ++lx0) gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
+  }
+  auto apply_ray = [&](int64_t ray, const double *src) {
+    double *dst = p.z_rays.as_double() + 2LL * ray * nx;
+    if (dir0 == 0) {
+      call_mlir_ig_vec(nx, gx.data(), src, scale, dst, accum);
+    } else {
+      const double gv = scale * ((dir0 == 1) ? miller_g_eff(ky0[ray], p.ny, b_dir, nyq)
+                                             : miller_g_eff(kz0[ray], p.nz, b_dir, nyq));
+      call_mlir_ig_const(nx, src, gv, dst, accum);
+    }
+  };
+  run_x_fw_chunked(
+      p, nr, pr, p.sb_buf.data(),
+      [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
+        fftw_execute_dft(p.p_x_fw_b8.get(), xa, xb);
+        for (int b = 0; b < kPwXChunk; ++b)
+          apply_ray(r0 + b, reinterpret_cast<const double *>(xb + static_cast<int64_t>(b) * nx));
+      },
+      [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
+        fftw_execute_dft(p.p_x_fw_b1.get(), xa, xb);
+        apply_ray(r0, reinterpret_cast<const double *>(xb));
+      });
+}
+
+void cp2k_mlir_pw_ray_x_bw_from_store_rks(int32_t handle) {
+  PwPlan &p = g_plans[handle];
+  if (!p.z_rays) return;
+  exec_x_bw_r3d(p, p.z_rays.data());
+}
+
+void cp2k_mlir_pw_r3d_yz_bw_unpack_add(int32_t handle, double *r3d) {
+  PwPlan &p = g_plans[handle];
+  run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
+    cp2k::mlir::simd::scatter_r3d_strip_add(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
+                                            p.ny_pad_r, r3d);
+  });
+}
+
 #else /* !__FFTW3 stubs */
 
 void cp2k_mlir_pw_finalize(void) {}
@@ -1685,6 +1871,14 @@ void cp2k_mlir_pw_ray_derive_x_bw(int32_t, int32_t, double, int32_t) {}
 void cp2k_mlir_pw_ray_x_fw_derive_accum(int32_t, int32_t, double, int32_t, double, int32_t) {}
 void cp2k_mlir_pw_ray_x_bw_from_store(int32_t) {}
 void cp2k_mlir_pw_pair_yz_bw_unpack(int32_t, double *, double *, int32_t) {}
+void cp2k_mlir_pw_r3d_scatter_store(int32_t, const double *) {}
+void cp2k_mlir_pw_ray_x_fw_store_rks(int32_t, double) {}
+void cp2k_mlir_pw_ray_derive_x_bw_rks(int32_t, int32_t, double, int32_t) {}
+void cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(int32_t, double *, const double *, const double *, double *, int32_t, double *, double *, double *) {}
+void cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(int32_t, int32_t, double, double *, const double *, const double *) {}
+void cp2k_mlir_pw_ray_x_fw_derive_accum_rks(int32_t, int32_t, double, int32_t, double, int32_t) {}
+void cp2k_mlir_pw_ray_x_bw_from_store_rks(int32_t) {}
+void cp2k_mlir_pw_r3d_yz_bw_unpack_add(int32_t, double *) {}
 
 #endif /* __FFTW3 */
 
@@ -1905,6 +2099,87 @@ void cp2k_mlir_pw_ig_mul_ortho_local(int64_t ng, const double *g_nyq,
                                      const double *z_in_ri, double *z_out_ri,
                                      int32_t accum) {
   call_mlir_ig_vec(ng, g_nyq, z_in_ri, 1.0, z_out_ri, accum);
+}
+
+void cp2k_mlir_pw_axpy_f64(int64_t n, double alpha, double beta,
+                           const double *x, double *y) {
+  if (n <= 0) return;
+  constexpr int64_t kOmpMin = 4096;
+  if (beta == 1.0 && alpha == 0.0) return;
+  /* Reuses domain-neutral linalg_kernels (zero OT dependency):
+   *   beta == 0: linalg_scale_tile64(x, alpha, y)  -> y = alpha * x (no load of y)
+   *   beta != 0: linalg_axpby_tile64(x, beta, alpha, y) -> y = beta * y + alpha * x */
+  if (beta == 0.0) {
+    if (alpha == 0.0) {
+      std::memset(y, 0, static_cast<size_t>(n) * sizeof(double));
+    } else if (alpha == 1.0) {
+      std::memcpy(y, x, static_cast<size_t>(n) * sizeof(double));
+    } else {
+      cp2k::mlir::parallel_tile<kPwTile>(
+          n, kOmpMin / kPwTile,
+          [&](int64_t o) { linalg_scale_tile64(x + o, alpha, y + o); },
+          [&](int64_t i) { y[i] = alpha * x[i]; });
+    }
+  } else {
+    cp2k::mlir::parallel_tile<kPwTile>(
+        n, kOmpMin / kPwTile,
+        [&](int64_t o) { linalg_axpby_tile64(x + o, beta, alpha, y + o); },
+        [&](int64_t i) { y[i] = beta * y[i] + alpha * x[i]; });
+  }
+}
+
+void cp2k_mlir_pw_axpy_c1d_gidx(int64_t ng, double alpha, int32_t mode,
+                                const int32_t *gidx, const double *src,
+                                double *dst) {
+  if (ng <= 0 || alpha == 0.0) return;
+  constexpr int64_t kOmpMin = 4096;
+  if (mode == 0) {
+    /* Gather: dst[i] += alpha * src[gidx[i] - 1] */
+    if (alpha == 1.0) {
+      cp2k::mlir::parallel_range(ng, kOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
+        for (int64_t i = lo; i < hi; ++i) {
+          if (i + 16 < hi)
+            __builtin_prefetch(src + 2LL * (gidx[i + 16] - 1), 0, 3);
+          const int64_t j = static_cast<int64_t>(gidx[i] - 1);
+          dst[2LL * i + 0] += src[2LL * j + 0];
+          dst[2LL * i + 1] += src[2LL * j + 1];
+        }
+      });
+    } else {
+      cp2k::mlir::parallel_range(ng, kOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
+        for (int64_t i = lo; i < hi; ++i) {
+          if (i + 16 < hi)
+            __builtin_prefetch(src + 2LL * (gidx[i + 16] - 1), 0, 3);
+          const int64_t j = static_cast<int64_t>(gidx[i] - 1);
+          dst[2LL * i + 0] += alpha * src[2LL * j + 0];
+          dst[2LL * i + 1] += alpha * src[2LL * j + 1];
+        }
+      });
+    }
+  } else {
+    /* Scatter: dst[gidx[i] - 1] += alpha * src[i] */
+    if (alpha == 1.0) {
+      cp2k::mlir::parallel_range(ng, kOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
+        for (int64_t i = lo; i < hi; ++i) {
+          if (i + 16 < hi)
+            __builtin_prefetch(dst + 2LL * (gidx[i + 16] - 1), 1, 3);
+          const int64_t j = static_cast<int64_t>(gidx[i] - 1);
+          dst[2LL * j + 0] += src[2LL * i + 0];
+          dst[2LL * j + 1] += src[2LL * i + 1];
+        }
+      });
+    } else {
+      cp2k::mlir::parallel_range(ng, kOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
+        for (int64_t i = lo; i < hi; ++i) {
+          if (i + 16 < hi)
+            __builtin_prefetch(dst + 2LL * (gidx[i + 16] - 1), 1, 3);
+          const int64_t j = static_cast<int64_t>(gidx[i] - 1);
+          dst[2LL * j + 0] += alpha * src[2LL * i + 0];
+          dst[2LL * j + 1] += alpha * src[2LL * i + 1];
+        }
+      });
+    }
+  }
 }
 
 } // extern "C"

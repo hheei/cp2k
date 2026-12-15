@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host-neutral ASan + UBSan standalone legality & numerical parity runner for CP2K MLIR Pilot.
-# Builds all production MLIR AOT objects into a temporary directory, compiles all 4 C++20 bridges
-# and Regions 2-5 legality tests with -Wall -Wextra -Werror + ASan/UBSan, and runs on 1T & 2T.
+# Builds all production MLIR AOT objects + ABI header into a temporary directory, compiles all 4
+# C++20 bridges and Regions 2-7 legality tests with -Wall -Wextra -Werror + ASan/UBSan (1T & 2T).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -26,7 +26,7 @@ if [[ -z "$DEPS_DIR" ]]; then
   done
 fi
 
-INC_FLAGS=(-I"$PILOT_DIR/csrc")
+INC_FLAGS=(-I"$PILOT_DIR/csrc" -I"$IR_DIR")
 LIB_FLAGS=()
 RPATH_FLAGS=()
 if [[ -n "$DEPS_DIR" && -d "$DEPS_DIR/include" ]]; then
@@ -53,7 +53,7 @@ SAN_FLAGS=(-O2 -g -march=native -fopenmp -fsanitize=address,undefined -fno-omit-
 echo "=== [1/3] Building production MLIR AOT objects into $IR_DIR ==="
 bash "$PILOT_DIR/scripts/build_mlir_kernels.sh" "$IR_DIR"
 
-echo "=== [2/3] Compiling C++20 bridges + Regions 2-5 ASan/UBSan legality tests ==="
+echo "=== [2/3] Compiling C++20 bridges + Regions 2-7 ASan/UBSan legality tests ==="
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__FFTW3 -c \
   "$PILOT_DIR/csrc/cp2k_mlir_vdw_bridge.cpp" -o "$BIN_DIR/vdw_bridge.o"
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -c \
@@ -70,7 +70,7 @@ echo "=== [2/3] Compiling C++20 bridges + Regions 2-5 ASan/UBSan legality tests 
 
 "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" "${HAVE_LIBXC_FLAG[@]}" \
   "$PILOT_DIR/tests/test_region3_xc_legality.c" "$BIN_DIR/xc_bridge.o" \
-  "$IR_DIR/xc_gga_kernels_mlir.o" "$IR_DIR/xc_libxc_kernels_mlir.o" \
+  "$IR_DIR/xc_gga_kernels_mlir.o" "$IR_DIR/xc_libxc_kernels_mlir.o" "$IR_DIR/xc_pbe_kernels_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ "${LIBXC_LINK[@]}" -lm -o "$BIN_DIR/test_region3"
 
 "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
@@ -78,9 +78,10 @@ echo "=== [2/3] Compiling C++20 bridges + Regions 2-5 ASan/UBSan legality tests 
   "$IR_DIR/grid_move_center_mlir.o" "$IR_DIR/grid_collocate_mlir.o" "$IR_DIR/grid_integrate_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lm -o "$BIN_DIR/test_region4"
 
+# Link PW strictly against pw_kernels_mlir.o + linalg_kernels_mlir.o (NO ot_kernels_mlir.o!)
 "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
   "$PILOT_DIR/tests/test_region5_pw_legality.c" "$BIN_DIR/pw_bridge.o" \
-  "$IR_DIR/pw_kernels_mlir.o" \
+  "$IR_DIR/pw_kernels_mlir.o" "$IR_DIR/linalg_kernels_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_region5"
 
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" -I"$IR_DIR" \
@@ -88,13 +89,18 @@ echo "=== [2/3] Compiling C++20 bridges + Regions 2-5 ASan/UBSan legality tests 
   "$IR_DIR/linalg_kernels_mlir.o" "$IR_DIR/ot_kernels_mlir.o" \
   -lm -o "$BIN_DIR/test_linalg_ot"
 
-echo "=== [3/3] Running all 5 legality suites under ASan+UBSan (1T & 2T, detect_leaks=1) ==="
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
+  "$PILOT_DIR/tests/test_region7_pbe_legality.cpp" "$BIN_DIR/xc_bridge.o" \
+  "$IR_DIR/xc_gga_kernels_mlir.o" "$IR_DIR/xc_libxc_kernels_mlir.o" "$IR_DIR/xc_pbe_kernels_mlir.o" \
+  "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lm -o "$BIN_DIR/test_region7_pbe"
+
+echo "=== [3/3] Running all 6 legality suites under ASan+UBSan (1T & 2T, detect_leaks=1) ==="
 for nt in 1 2; do
   echo "--- OMP_NUM_THREADS=$nt ---"
-  for t in test_region2 test_region3 test_region4 test_region5 test_linalg_ot; do
+  for t in test_region2 test_region3 test_region4 test_region5 test_linalg_ot test_region7_pbe; do
     OMP_NUM_THREADS="$nt" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
       "$BIN_DIR/$t"
   done
 done
 
-echo "ALL 5 ASan+UBSan LEGALITY SUITES PASSED (1T & 2T)."
+echo "ALL 6 ASan+UBSan LEGALITY SUITES PASSED (1T & 2T)."

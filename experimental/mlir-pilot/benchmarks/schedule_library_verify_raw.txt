@@ -1,4 +1,4 @@
-=== Reusable MLIR Python Schedule Library Verification Matrix (14 Payloads x 4 Targets = 56 Compilations, toolchain=mlir-python-env) ===
+=== Reusable MLIR Python Schedule Library Verification Matrix (15 Payloads x 4 Targets = 60 Compilations, toolchain=mlir-python-env) ===
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx512 | allocs=0 | malloc=0 | asm= 289 LOC | target_SIMD_insns=64
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx2   | allocs=0 | malloc=0 | asm= 144 LOC | target_SIMD_insns=30
 [PASS] vdw_energy             | cpu_compute_bound  | arm_sve    | allocs=0 | malloc=0 | asm= 210 LOC | target_SIMD_insns=40
@@ -31,14 +31,18 @@
 [PASS] xc_libxc_kernels       | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1296 LOC | target_SIMD_insns=352
 [PASS] xc_libxc_kernels       | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=1735 LOC | target_SIMD_insns=324
 [PASS] xc_libxc_kernels       | gpu_fused_compute  | nvidia_gpu | entries=2 | fp64_ops=223 | ptx=3827 LOC
+[PASS] xc_pbe_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=2393 LOC | target_SIMD_insns=841
+[PASS] xc_pbe_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=2811 LOC | target_SIMD_insns=841
+[PASS] xc_pbe_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=4180 LOC | target_SIMD_insns=766
+[PASS] xc_pbe_kernels         | gpu_fused_compute  | nvidia_gpu | entries=4 | fp64_ops=502 | ptx=8672 LOC
 [PASS] pw_kernels             | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1822 LOC | target_SIMD_insns=152
 [PASS] pw_kernels             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1054 LOC | target_SIMD_insns=124
 [PASS] pw_kernels             | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 812 LOC | target_SIMD_insns=139
 [PASS] pw_kernels             | gpu_fused_compute  | nvidia_gpu | entries=12 | fp64_ops=22 | ptx=1271 LOC
-[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 218 LOC | target_SIMD_insns=56
-[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 378 LOC | target_SIMD_insns=112
-[PASS] linalg_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 477 LOC | target_SIMD_insns=201
-[PASS] linalg_kernels         | gpu_fused_compute  | nvidia_gpu | entries=4 | fp64_ops=11 | ptx= 379 LOC
+[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 245 LOC | target_SIMD_insns=64
+[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 421 LOC | target_SIMD_insns=128
+[PASS] linalg_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 555 LOC | target_SIMD_insns=233
+[PASS] linalg_kernels         | gpu_fused_compute  | nvidia_gpu | entries=5 | fp64_ops=12 | ptx= 455 LOC
 [PASS] ot_kernels             | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1165 LOC | target_SIMD_insns=516
 [PASS] ot_kernels             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 854 LOC | target_SIMD_insns=285
 [PASS] ot_kernels             | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 837 LOC | target_SIMD_insns=209

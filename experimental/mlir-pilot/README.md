@@ -21,13 +21,13 @@ Override locations explicitly with `MLIR_PYTHON=/path/to/python3` or `MLIR_TOOLC
 ### 2. Build, Verify, & Test Commands
 
 ```bash
-# 1. AOT compile all 10 production MLIR object libraries + internal C ABI header (pass --verbose or MLIR_VERBOSE=1 for LLVM diagnostics)
+# 1. AOT compile all 11 production MLIR object libraries + internal C ABI header (pass --verbose or MLIR_VERBOSE=1 for LLVM diagnostics)
 ./experimental/mlir-pilot/scripts/build_mlir_kernels.sh /tmp/cp2k-mlir-ir
 
-# 2. Verify full 56/56 Schedule Library matrix (14 payloads x 4 targets incl. x86_avx512, x86_avx2, arm_sve, sm_80 PTX)
+# 2. Verify full 60/60 Schedule Library matrix (15 payloads x 4 targets incl. x86_avx512, x86_avx2, arm_sve, sm_80 PTX)
 ./experimental/mlir-pilot/schedule-library/verify_schedule_library.sh /tmp/cp2k-mlir-verify
 
-# 3. Run all 5 standalone ASan + UBSan legality & numerical parity suites (Regions 2-5 + Linalg/OT kernels, 1T & 2T)
+# 3. Run all 6 standalone ASan + UBSan legality & numerical parity suites (Regions 2-7 + Linalg/OT kernels, 1T & 2T)
 ./experimental/mlir-pilot/scripts/run_legality_tests.sh
 
 # 4. Build CP2K with opt-in MLIR pilot enabled (default is OFF)
@@ -41,14 +41,14 @@ For full CP2K builds, regression tests, and production-scale MPI/OpenMP benchmar
 
 | Component | Path | Role |
 |---|---|---|
-| Single Payload Registry & Kernel ABI Metadata | [schedule-library/registry.py](schedule-library/registry.py), [schedule-library/abi.py](schedule-library/abi.py) | Canonical `PayloadSpec` table deriving production build, 56-case verify matrix, CMake `manifest`, zero-overhead ELF compatibility aliases, and generated `cp2k_mlir_kernels_abi.h` |
+| Single Payload Registry & Kernel ABI Metadata | [schedule-library/registry.py](schedule-library/registry.py), [schedule-library/abi.py](schedule-library/abi.py) | Canonical `PayloadSpec` table deriving production build, 60-case verify matrix, CMake `manifest`, zero-overhead ELF compatibility aliases, and generated `cp2k_mlir_kernels_abi.h` |
 | Coherent Toolchain Discovery & Pixi Lockfile | [schedule-library/toolchain.py](schedule-library/toolchain.py), [schedule-library/_find_mlir_python.sh](schedule-library/_find_mlir_python.sh), [toolchain/pixi.toml](toolchain/pixi.toml), [toolchain/pixi.lock](toolchain/pixi.lock) | Host-neutral prefix-coherent `{mlir-translate, opt, llc}` and Python bindings discovery (zero hardcoded user paths) |
 | Generic IR & FP64 Math Helpers | [schedule-library/mlir_ir.py](schedule-library/mlir_ir.py), [schedule-library/mlir_math_ops.py](schedule-library/mlir_math_ops.py) | Thin upstream `mlir.ir` builders (`ConstPool`, `emit_func`, `emit_generic`, `emit_matmul`) + documented `≤ 1–2 ULP` FP64 `cbrt`/`log`/`exp`/`pow` & Horner `sinc`/`cos` Taylor helpers |
 | Schedules, Target Specs, & Contracts | [schedule-library/schedules.py](schedule-library/schedules.py) | `TargetSpec` table, explicit `PatternContract` pre-transform validator, upstream Transform Dialect schedules, and PassManager pipelines |
 | Unified AOT Compiler & Verifier CLI | [schedule-library/compile_mlir.py](schedule-library/compile_mlir.py), [scripts/build_mlir_kernels.sh](scripts/build_mlir_kernels.sh), [schedule-library/verify_schedule_library.sh](schedule-library/verify_schedule_library.sh) | `build`, `verify`, `manifest`, and `abi-header` subcommands with `-v/--verbose` diagnostics |
-| Domain Payload Generators & Static Fixtures | [schedule-library/generators/](schedule-library/generators/), [schedule-library/payloads/](schedule-library/payloads/) | `vdW`, `XC/LibXC`, `PW/FFT`, reusable `Linalg`, specialized `OT`, and `TargetSpec`-aware `Grid` generators + 4 conceptual `.mlir` fixtures |
-| CMake Integration & C++20 Bridges | [CMakeLists.txt](CMakeLists.txt), [csrc/](csrc/) | Opt-in `cp2k::mlir_pilot` library (`vdW`, `XC`, `Grid`, `PW` bridges + shared RAII runtime & SIMD transpose) |
-| Standalone Legality & Accuracy Suites | [scripts/run_legality_tests.sh](scripts/run_legality_tests.sh), [tests/](tests/) | ASan + UBSan (`detect_leaks=1`) numerical parity & adjointness tests for Regions 2–5 and Linalg/OT kernels |
+| Domain Payload Generators & Static Fixtures | [schedule-library/generators/](schedule-library/generators/), [schedule-library/payloads/](schedule-library/payloads/) | `vdW`, `XC/LibXC`, `PBE`, `PW/FFT`, reusable `Linalg`, specialized `OT`, and `TargetSpec`-aware `Grid` generators + 4 conceptual `.mlir` fixtures |
+| CMake Integration & C++20 Bridges | [CMakeLists.txt](CMakeLists.txt), [csrc/](csrc/) | Opt-in `cp2k::mlir_pilot` library (`vdW`, `XC/PBE`, `Grid`, `PW` bridges + shared RAII runtime & SIMD transpose) |
+| Standalone Legality & Accuracy Suites | [scripts/run_legality_tests.sh](scripts/run_legality_tests.sh), [tests/](tests/) | ASan + UBSan (`detect_leaks=1`) numerical parity & adjointness tests for Regions 2–7 (incl. RKS ray-space XC & PBE) and Linalg/OT kernels |
 
 ## Runtime Attribution Switches
 

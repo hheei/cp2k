@@ -2,7 +2,7 @@
 
 All downstream consumers derive their lists from `PAYLOADS`:
   - `PRODUCTION_PAYLOADS`: AOT `.o` artifacts compiled for CP2K (`obj_name is not None`)
-  - `VERIFY_PAYLOADS`: full 12-payload x 4-target verification matrix
+  - `VERIFY_PAYLOADS`: full payload x 4-target verification matrix
   - `cmake_manifest(ir_dir)`: CMake `_mlir_objs` and `_mlir_deps` (no duplicated file lists)
 
 Also holds CP2K-specific kernel specialization constants (`TILE`, `MAX_1D`, etc.)
@@ -108,6 +108,11 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "xc_libxc_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="xc_libxc_kernels_mlir.o",
         generator="gen_xc_payloads", builder_fn="build_xc_libxc_kernels",
+    ),
+    PayloadSpec(
+        "xc_pbe_kernels", "cpu_memory_bound", "gpu_memory",
+        obj_name="xc_pbe_kernels_mlir.o",
+        generator="gen_pbe_payloads", builder_fn="build_xc_pbe_kernels",
     ),
     PayloadSpec(
         "pw_kernels", "cpu_memory_bound", "gpu_memory",

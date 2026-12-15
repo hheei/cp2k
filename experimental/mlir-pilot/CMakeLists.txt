@@ -101,7 +101,7 @@ add_custom_command(
           ${_mlir_env_args}
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
   DEPENDS ${_mlir_deps}
-  COMMENT "AOT compiling MLIR Regions 1-6 (vdW + XC + Grid + PW + Linalg + OT) via MLIR Python bindings (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
+  COMMENT "AOT compiling MLIR Regions 1-7 (vdW + XC/PBE + Grid + PW + Linalg + OT) via MLIR Python bindings (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
   VERBATIM
 )
 
