@@ -10,11 +10,11 @@ compensated FMA steps and Estrin/Horner groupings) is preserved explicitly so ge
 FP64 results stay within <= 1-2 ULP of IEEE-754 libm / LibXC 7.0.0.
 
 Shared across:
-  - Region 2 vdW (`gen_vdw_payloads.py`): `vdw_q0_tile64` -> `cbrt_pos`, `log_pos`, `exp_f64`
-  - Region 3 LibXC UKS (`gen_xc_payloads.py`): `xc_lda_c_pw_pol_tile64` -> `cbrt_pos`, `log_pos`;
+  - Region 2 vdW (`gen_vdw_payloads.py`): `vdw_q0_tile64` -> `cbrt_pos`, `log1p_f64`, `exp_expm1_f64`
+  - Region 3 LibXC UKS (`gen_xc_payloads.py`): `xc_lda_c_pw_pol_tile64` -> `cbrt_pos`, `log1p_f64`;
     `xc_gga_x_optb86b_pol_tile64` -> `cbrt_pos`, `pow_m08_ge1`
   - Region 6 OT (`gen_ot_payloads.py`): `ot_p2m_b_row_tile64` -> `sinc_taylor_u2`, `cos_taylor_u2`
-  - Region 7 PBE (`gen_pbe_payloads.py`): `xc_pbe_{lda,lsd}_d{0,1}_tile64` -> `cbrt_pos`, `log_pos`, `exp_f64`
+  - Region 7 PBE (`gen_pbe_payloads.py`): `xc_pbe_{lda,lsd}_d{0,1}_tile64` -> `cbrt_pos`, `log1p_f64`, `exp_expm1_f64`
   - Region 8 Core (`gen_core_payloads.py`): `core_ppl_aux_tile8` -> `exp_f64`
 """
 from __future__ import annotations
@@ -286,15 +286,66 @@ class ScalarMathBuilder:
         return self.fma(ed, self.fc(LN2_HI), lo)
 
     # -------------------------------------------------------------------------
-    # 3. exp_f64(x): <= 1 ULP for x in [-708, 708], exact 0.0 for x <= -746
-    #    Returns `(val, is_ok)` where `is_ok = (x <= -746) | (-708 <= x <= 708)`.
-    #    Method: Cody-Waite reduction x = k*ln(2) + r (|r| <= ln(2)/2) using
-    #    1.5*2^52 magic rounding (portable across CPU & PTX), degree-13 Taylor
-    #    polynomial in Estrin form, and IEEE-754 exponent bit-packing for 2^k.
+    # 2b. log1p_f64(u): <= 2.7 ULP for finite FP64 u > -1.0 (<= 1.8 ULP for |u| <= 0.4,
+    #     exact 0.0 at u = 0, exact u as |u| -> 0; only +4 ops over `log_pos(1+u)`).
+    #     Method: branchless range reduction of `x = 1 + u = 2^e * m` onto
+    #     `m in [sqrt(1/2), sqrt(2))`. When `e == 0` (`u in [sqrt(1/2)-1, sqrt(2)-1)`),
+    #     bypass `1 + u` cancellation completely using exact `s = u / (2 + u)`.
+    #     When `e != 0` (`|ln(1+u)| >= ln(sqrt(2)) ~= 0.3466`), rounding `x = 1 + u`
+    #     contributes at most `2^-53 / 0.3466 <= 1.44 ULP` (zero for `u < -0.5` by
+    #     Sterbenz's Lemma), so `s = (m - 1) / (m + 1)` with the same deg-15 odd
+    #     minimax polynomial and Cody-Waite `e * LN2_HI + (e * LN2_LO + ...)` keeps
+    #     total error <= 2.7 ULP across all of (-1, DBL_MAX] with zero extra register
+    #     pressure and zero extra divisions.
     # -------------------------------------------------------------------------
-    def exp_f64(self, x: ir.Value) -> Tuple[ir.Value, ir.Value]:
+    def log1p_f64(self, u: ir.Value) -> ir.Value:
+        one = self.fc(1.0)
+        x = self.add(one, u)
+        adj = self.addi(self.f64_to_i64(x), self.ic(LOG_SQRT2_OFFSET))
+        e_biased = self.shrui(adj, self.ic(F64_EXP_SHIFT))
+        ef = self.i64_to_f64(self.ori(e_biased, self.ic(F64_INT_TO_FP_MAGIC_BITS)))
+        ed = self.sub(ef, self.fc(F64_EXP_BIAS_PLUS_MAGIC))
+        m = self.i64_to_f64(
+            self.addi(self.andi(adj, self.ic(F64_MANTISSA_MASK)), self.ic(LOG_SQRT_HALF_BITS))
+        )
+
+        is_e0 = self.cmpi("eq", e_biased, self.ic(F64_EXP_BIAS))
+        num = self.select(is_e0, u, self.sub(m, one))
+        den = self.select(is_e0, self.add(self.fc(2.0), u), self.add(m, one))
+        s = self.div(num, den)
+
+        w = self.mul(s, s)
+        w2 = self.mul(w, w)
+        w4 = self.mul(w2, w2)
+
+        c0, c1, c2, c3, c4, c5, c6 = (self.fc(ci) for ci in LOG_POLY)
+        q01 = self.fma(c1, w, c0)
+        q23 = self.fma(c3, w, c2)
+        q45 = self.fma(c5, w, c4)
+        poly = self.fma(w4, self.fma(c6, w2, q45), self.fma(w2, q23, q01))
+
+        s2 = self.add(s, s)
+        lo = self.fma(ed, self.fc(LN2_LO), self.fma(self.mul(s2, w), poly, s2))
+        return self.fma(ed, self.fc(LN2_HI), lo)
+
+    # -------------------------------------------------------------------------
+    # 3. exp_expm1_f64(x): simultaneous exp(x) (<= 1.0 ULP) & expm1(x) (<= 1.4 ULP)
+    #    Returns `(exp_val, expm1_val, is_ok)` where
+    #    `is_ok = (x <= -746.0) | (-708.0 <= x <= 708.0)`.
+    #    - `exp_val`: <= 1.0 ULP on [-708, 708], exact 0.0 for x <= -746.
+    #    - `expm1_val`: <= 1.4 ULP on [-708, 708], exact -1.0 for x <= -708,
+    #      exact 0.0 at x = 0 and exact x for |x| -> 0.
+    #    Method: Cody-Waite reduction x = k*ln(2) + r (|r| <= ln(2)/2) using
+    #    1.5*2^52 magic rounding (portable across CPU & PTX), deg-13 Maclaurin
+    #    polynomial split as FastTwoSum `poly_m1 + poly_m1_lo = r + tail`
+    #    (|r| >= |tail| unconditionally on |r| <= 0.3466), IEEE-754 bit-packed
+    #    `pw2 = 2^k`, and compensated reconstruction
+    #    `expm1(x) = fma(pw2, poly_m1_lo, fma(pw2, poly_m1, pw2 - 1.0))`.
+    # -------------------------------------------------------------------------
+    def exp_expm1_f64(self, x: ir.Value) -> Tuple[ir.Value, ir.Value, ir.Value]:
         under = self.cmpf("ole", x, self.fc(-746.0))
-        norm = self.andi(self.cmpf("oge", x, self.fc(-708.0)), self.cmpf("ole", x, self.fc(708.0)))
+        ge_lo = self.cmpf("oge", x, self.fc(-708.0))
+        norm = self.andi(ge_lo, self.cmpf("ole", x, self.fc(708.0)))
         is_ok = self.ori(under, norm)
 
         xc = self.select(norm, x, self.fc(0.0))
@@ -303,11 +354,11 @@ class ScalarMathBuilder:
         k = self.sub(z, magic)
         r = self.fnma(k, self.fc(LN2_LO), self.fnma(k, self.fc(LN2_HI), xc))
 
-        # Degree-13 Maclaurin polynomial for exp(r) - 1 on |r| <= 0.3466 (error < 2^-56)
+        # Degree-13 Maclaurin polynomial for exp(r) - 1 = r + tail on |r| <= 0.3466 (err < 2^-56)
         r2 = self.mul(r, r)
         r4 = self.mul(r2, r2)
         r8 = self.mul(r4, r4)
-        p0 = self.fma(r2, self.fma(self.fc(1.0 / 6.0), r, self.fc(0.5)), r)
+        p0_hi = self.fma(self.fc(1.0 / 6.0), r, self.fc(0.5))
         p1 = self.fma(
             r2,
             self.fma(self.fc(1.0 / 5040.0), r, self.fc(1.0 / 720.0)),
@@ -319,12 +370,32 @@ class ScalarMathBuilder:
             self.fma(self.fc(1.0 / 362880.0), r, self.fc(1.0 / 40320.0)),
         )
         p3 = self.fma(self.fc(1.0 / 6227020800.0), r, self.fc(1.0 / 479001600.0))
-        poly = self.add(self.fc(1.0), self.fma(r8, self.fma(r4, p3, p2), self.fma(r4, p1, p0)))
+        tail = self.fma(r8, self.fma(r4, p3, p2), self.fma(r4, p1, self.mul(r2, p0_hi)))
+
+        # FastTwoSum(r, tail) preserves full precision across k = +-1 boundary cancellation
+        poly_m1 = self.add(r, tail)
+        poly_m1_lo = self.add(self.sub(r, poly_m1), tail)
 
         # Low bits of z encode signed k relative to EXP_ROUND_MAGIC_BITS
         kp = self.subi(self.f64_to_i64(z), self.ic(EXP_ROUND_MAGIC_BITS - F64_EXP_BIAS))
         pw2 = self.i64_to_f64(self.shli(kp, self.ic(F64_EXP_SHIFT)))
-        return self.select(under, self.fc(0.0), self.mul(poly, pw2)), is_ok
+
+        one = self.fc(1.0)
+        e_val = self.select(under, self.fc(0.0), self.mul(self.add(one, poly_m1), pw2))
+        em1_hi = self.fma(pw2, poly_m1, self.sub(pw2, one))
+        em1_comp = self.fma(pw2, poly_m1_lo, em1_hi)
+        em1_val = self.select(ge_lo, em1_comp, self.fc(-1.0))
+        return e_val, em1_val, is_ok
+
+    def exp_f64(self, x: ir.Value) -> Tuple[ir.Value, ir.Value]:
+        """Evaluate exp(x) <= 1.0 ULP on [-708, 708], 0.0 for x <= -746 (unused expm1 DCE'd)."""
+        e_val, _em1_val, is_ok = self.exp_expm1_f64(x)
+        return e_val, is_ok
+
+    def expm1_f64(self, x: ir.Value) -> Tuple[ir.Value, ir.Value]:
+        """Evaluate expm1(x) <= 1.4 ULP for x <= 708 (exact -1.0 for x <= -708)."""
+        _e_val, em1_val, _ = self.exp_expm1_f64(x)
+        return em1_val, self.cmpf("ole", x, self.fc(708.0))
 
     # -------------------------------------------------------------------------
     # 4. pow_m08_ge1(x): <= 2 ULP vs `1.0 / pow(x, 0.8)` for x in [1.0, 1e30]

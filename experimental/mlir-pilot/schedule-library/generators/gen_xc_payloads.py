@@ -176,84 +176,99 @@ def build_xc_gga_kernels() -> None:
 
 
 def _emit_xc_lda_c_pw_pol_tile() -> None:
+    """Cancellation-free polarized Perdew-Wang 92 LDA correlation (LibXC XC_LDA_C_PW).
+
+    Preserves LibXC 7.0.0's exact PW92 parameterization (including `fz20 = 1.709921`),
+    while replacing `log(1 + u)` with `log1p_f64(u)` and eliminating spin-interpolation
+    cancellations in `1 +- chi`, `1 - chi^4`, `f(chi)`, `df/dchi`, and `dchi/dr_{a,b}`.
+    """
     t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
     with emit_func("xc_lda_c_pw_pol_tile64", [(t, na)] * 2 + [(t, wna)] * 3, [t] * 3, pattern="mem_producer_consumer") as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
         pi = 3.141592653589793238462643383279502884197
-        c_t3, c_t6, c_t8 = 1.442249570307408382321638310780109588392, math.cbrt(1.0 / pi), 1.587401051968199474751705639272308260391 ** 2
-        c_t9, c_t20_t8 = c_t6 * c_t8, (c_t3 * c_t6) * c_t8
-        c_t73, c_t134 = 1.0 / (2.0 * 1.259921049894873164767210607278228350570 - 2.0), 1.0 / 1.709921
-        a0, a1, a2 = 0.031091, 0.015545, 0.016887
-        al0, al1, al2 = 0.21370, 0.20548, 0.11125
-        b10, b11, b12 = 7.5957, 14.1189, 10.357
-        b20, b21, b22 = 3.5876, 6.1977, 3.6231
-        b30, b31, b32 = 1.6382, 3.3662, 0.88026
-        b40, b41, b42 = 0.49294, 0.62517, 0.49671
+        c_rs = math.cbrt(3.0 / (4.0 * pi))
+        cbrt2 = math.cbrt(2.0)
+        f_denom_inv = 1.0 / (2.0 * cbrt2 - 2.0)
+        # Preserve LibXC 7.0.0's rounded f''(0) = 1.709921 constant from PW92 Table I
+        c_inv_fz20 = 1.0 / 1.709921
+        pw92_0 = (0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+        pw92_1 = (0.015545, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
+        pw92_a = (0.016887, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
 
         def _body(ra, rb, _oz, _ova, _ovb):
-            t10 = b.add(ra, rb)
-            t12 = b.div(b.fc(1.0), b.cbrt_pos(t10))
-            t13, t22 = b.mul(b.fc(c_t9), t12), b.mul(b.fc(c_t20_t8), t12)
-            t23 = b.sqrt(t22)
-            t35 = b.mul(b.fc(0.25), t22)
-            t38 = b.mul(t35, t35)
-            t13_q, t23_h, t31_e = b.mul(b.fc(0.25), t13), b.mul(b.fc(0.5), t23), b.mul(b.fc(0.125), b.mul(t22, t23))
+            one = b.fc(1.0)
+            r = b.add(ra, rb)
+            inv_r = b.div(one, r)
+            chi = b.mul(b.sub(ra, rb), inv_r)
 
-            def pw_ch(aa, al, b1, b2, b3, b4):
-                ti = b.fma(b.fc(al * c_t3), t13_q, b.fc(1.0))
-                t4_term = b.mul(b.fc(b4), t38)
-                td = b.fma(b.fc(b1), t23_h, b.fma(b.fc(b2 * c_t3), t13_q, b.fma(b.fc(b3), t31_e, t4_term)))
-                tu = b.add(b.fc(1.0), b.div(b.fc(0.5 / aa), td))
-                return ti, t4_term, td, tu, b.log_pos(tu)
+            r13 = b.cbrt_pos(r)
+            rs = b.div(b.fc(c_rs), r13)
+            rsh = b.sqrt(rs)
+            inv_rsh = b.div(one, rsh)
+            rs_32 = b.mul(rsh, rs)
+            rs_sq = b.mul(rs, rs)
 
-            t16, t39, t40, t44, t45 = pw_ch(a0, al0, b10, b20, b30, b40)
-            t46 = b.mul(b.fc(a0), b.mul(t16, t45))
-            t47 = b.add(t46, t46)
-            t80, t97, t98, t102, t103 = pw_ch(a1, al1, b11, b21, b31, b41)
-            t110, t127, t128, t132, t133 = pw_ch(a2, al2, b12, b22, b32, b42)
-            t135 = b.mul(t133, b.fc(c_t134))
+            def pw_ch(params, sign: float):
+                aa, a1, b1, b2, b3, b4 = params
+                gp = b.fma(b.fc(b4), rs_sq, b.fma(b.fc(b3), rs_32, b.fma(b.fc(b2), rs, b.mul(b.fc(b1), rsh))))
+                inv_gp = b.div(one, gp)
+                u_pw = b.mul(b.fc(0.5 / aa), inv_gp)
+                lg = b.log1p_f64(u_pw)
+                t_lin = b.fma(b.fc(a1), rs, one)
+                val = b.mul(b.mul(b.fc(sign * 2.0 * aa), t_lin), lg)
+                dgp = b.fma(b.fc(2.0 * b4), rs, b.fma(b.fc(1.5 * b3), rsh, b.fma(b.fc(0.5 * b1), inv_rsh, b.fc(b2))))
+                term_q = b.div(b.mul(b.mul(t_lin, b.mul(inv_gp, inv_gp)), dgp), b.add(one, u_pw))
+                term_l = b.mul(b.fc(2.0 * aa * a1), lg)
+                dval = b.sub(term_l, term_q) if sign > 0.0 else b.sub(term_q, term_l)
+                return val, dval
 
-            t48 = b.sub(ra, rb)
-            t49 = b.mul(t48, t48)
-            t51 = b.mul(t10, t10)
-            t53 = b.div(b.fc(1.0), b.mul(t51, t51))
-            t54 = b.mul(b.mul(t49, t49), t53)
-            t55 = b.div(b.fc(1.0), t10)
-            t56 = b.mul(t48, t55)
-            t57, t64 = b.add(b.fc(1.0), t56), b.sub(b.fc(1.0), t56)
-            t61, t66 = b.cbrt_pos(t57), b.cbrt_pos(t64)
-            t74 = b.mul(b.sub(b.fma(t61, t57, b.mul(t66, t64)), b.fc(2.0)), b.fc(c_t73))
+            ec0, dec0_drs = pw_ch(pw92_0, -1.0)
+            ec1, dec1_drs = pw_ch(pw92_1, -1.0)
+            alc, dalc_drs = pw_ch(pw92_a, 1.0)
 
-            t138 = b.fnma(b.fc(2.0 * a1), b.mul(t80, t103), b.fnma(b.fc(2.0 * a2), b.mul(t110, t135), t47))
-            t139 = b.mul(t74, t138)
-            t143 = b.mul(t110, t135)
-            tzk0 = b.add(b.sub(b.mul(t54, t139), t47), b.mul(b.fc(2.0 * a2), b.mul(t74, t143)))
+            # Exact 1 +- chi, positive-term f(chi) (1 div), and exact (1 - chi^4)
+            op_chi = b.mul(b.mul(b.fc(2.0), ra), inv_r)
+            om_chi = b.mul(b.mul(b.fc(2.0), rb), inv_r)
+            ca = b.cbrt_pos(op_chi)
+            cb = b.cbrt_pos(om_chi)
+            a2, b2, ab = b.mul(ca, ca), b.mul(cb, cb), b.mul(ca, cb)
+            d1 = b.add(b.add(a2, ab), b2)
+            d2 = b.mul(b.add(b.add(a2, ca), one), b.add(b.add(b2, cb), one))
+            inv_d1d2 = b.div(one, b.mul(d1, d2))
+            chi2 = b.mul(chi, chi)
+            chi3 = b.mul(chi2, chi)
+            chi4 = b.mul(chi2, chi2)
+            f_mid = b.fma(ab, b.add(b.add(ab, b.add(ca, cb)), one), b.add(a2, b2))
+            f_spin = b.mul(b.mul(b.fc(2.0 * f_denom_inv), chi2), b.mul(f_mid, inv_d1d2))
+            d_ab = b.mul(b.mul(b.fc(2.0), chi), b.mul(d2, inv_d1d2))
+            om_chi4 = b.mul(b.mul(op_chi, om_chi), b.add(one, chi2))
+            diff_ec = b.sub(ec1, ec0)
+            zk = b.fma(
+                b.mul(diff_ec, f_spin),
+                chi4,
+                b.fma(b.mul(b.mul(alc, f_spin), b.fc(c_inv_fz20)), om_chi4, ec0),
+            )
 
-            t160 = b.mul(b.fc(c_t9), b.mul(t12, t55))
-            t157, t160_12, t160_0625, t55_2_3 = b.div(b.fc(1.0), t23), b.mul(b.fc(1.0 / 12.0), t160), b.mul(b.fc(0.0625), t160), b.mul(b.fc(2.0 / 3.0), t55)
-
-            def pw_dterm(b1, b2, b3, t4_term):
-                return b.neg(b.fma(b.fc(b1 * c_t3), b.mul(t157, t160_12), b.fma(b.fc(b2 * c_t3), t160_12, b.fma(b.fc(b3 * c_t3), b.mul(t23, t160_0625), b.mul(t4_term, t55_2_3)))))
-
-            t153 = b.mul(b.fc(a0 * al0 * c_t3), b.mul(t160, b.mul(t45, b.fc(1.0 / 6.0))))
-            t176 = b.mul(b.div(t16, b.mul(t40, t40)), b.div(pw_dterm(b10, b20, b30, t39), t44))
-            t208_224 = b.mul(b.div(t80, b.mul(t98, t98)), b.div(pw_dterm(b11, b21, b31, t97), t102))
-            t234_251 = b.mul(t110, b.mul(b.mul(b.div(b.fc(1.0), b.mul(t128, t128)), pw_dterm(b12, b22, b32, t127)), b.div(b.fc(c_t134), t132)))
-
-            t253_1 = b.fma(b.fc(a1 * al1 * c_t3), b.mul(t160, b.mul(t103, b.fc(1.0 / 6.0))), b.sub(t208_224, b.add(t153, t176)))
-            t265_base = b.mul(b.fc(a2 * al2 * c_t3), b.mul(t160, b.mul(t135, b.fc(1.0 / 6.0))))
-            t255 = b.mul(t54, b.mul(t74, b.add(b.add(t253_1, t265_base), t234_251)))
-            t265, t270 = b.mul(t74, t265_base), b.mul(t74, t234_251)
-
-            t180 = b.mul(b.fc(4.0), b.mul(b.mul(b.mul(t49, t48), t53), t139))
-            t185 = b.mul(b.fc(4.0), b.mul(b.mul(t54, t55), t139))
-            t187 = b.mul(t48, b.mul(t55, t55))
-            df_dz = b.mul(b.mul(b.fc(4.0 / 3.0), b.sub(t61, t66)), b.fc(c_t73))
-            t197, t282 = b.mul(df_dz, b.sub(t55, t187)), b.mul(df_dz, b.sub(b.neg(t55), t187))
-            common = b.sub(b.add(b.sub(b.add(t153, t176), t185), t255), b.add(t265, t270))
-            tvrho0 = b.fma(t10, b.add(b.add(common, t180), b.add(b.mul(t54, b.mul(t197, t138)), b.mul(b.fc(2.0 * a2), b.mul(t197, t143)))), tzk0)
-            tvrho1 = b.fma(t10, b.add(b.sub(common, t180), b.add(b.mul(t54, b.mul(t282, t138)), b.mul(b.fc(2.0 * a2), b.mul(t282, t143)))), tzk0)
-            return [tzk0, tvrho0, tvrho1]
+            # v_rho_{a,b} = zk + r * (dzk/drs * (-rs/(3*r)) + dzk/dchi * dchi/dr_{a,b})
+            # with r * dchi/dra = 2*rb/r = om_chi and r * dchi/drb = -2*ra/r = -op_chi
+            df_dchi = b.mul(d_ab, b.fc((4.0 / 3.0) * f_denom_inv))
+            dec_drs = b.fma(
+                b.mul(b.sub(dec1_drs, dec0_drs), f_spin),
+                chi4,
+                b.fma(b.mul(b.mul(dalc_drs, f_spin), b.fc(c_inv_fz20)), om_chi4, dec0_drs),
+            )
+            dec_dchi = b.fma(
+                diff_ec,
+                b.fma(df_dchi, chi4, b.mul(b.fc(4.0), b.mul(f_spin, chi3))),
+                b.mul(
+                    b.mul(alc, b.fc(c_inv_fz20)),
+                    b.fnma(b.fc(4.0), b.mul(f_spin, chi3), b.mul(df_dchi, om_chi4)),
+                ),
+            )
+            v_common = b.fma(b.mul(b.fc(-1.0 / 3.0), rs), dec_drs, zk)
+            vrho0 = b.fma(dec_dchi, om_chi, v_common)
+            vrho1 = b.fnma(dec_dchi, op_chi, v_common)
+            return [zk, vrho0, vrho1]
 
         func.ReturnOp(emit_generic_1d(a[:2], a[2:], _body, role="mem_consumer"))
 

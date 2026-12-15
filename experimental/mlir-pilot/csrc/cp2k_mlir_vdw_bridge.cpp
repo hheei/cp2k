@@ -35,7 +35,7 @@ constexpr double kLdaB2 = 3.5876;
 constexpr double kLdaB3 = 1.6382;
 constexpr double kLdaB4 = 0.49294;
 
-/* Exact original Fortran sequence for rare boundary/extreme lanes
+/* Numerically stable exact scalar fallback for rare boundary/extreme lanes
  * (exponent in [35, 40], |q/q_cut| >= 1e24, or exp subnormal/overflow). */
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((noinline, cold, optimize("fp-contract=off")))
@@ -54,8 +54,8 @@ void vdw_q0_exact_point(double rho, double gxi, double gyi, double gzi,
     *dg_out = 0.0;
     return;
   }
-  const double kF = std::pow(3.0 * kVdwPi * kVdwPi * rho, 1.0 / 3.0);
-  const double r_s = std::pow(3.0 / (4.0 * kVdwPi * rho), 1.0 / 3.0);
+  const double kF = std::cbrt(3.0 * kVdwPi * kVdwPi * rho);
+  const double r_s = std::cbrt(3.0 / (4.0 * kVdwPi * rho));
   const double sqrt_r_s = std::sqrt(r_s);
   const double g2 = gxi * gxi + gyi * gyi + gzi * gzi;
   const double grad_corr = (-Z_ab) / (36.0 * kF * (rho * rho)) * g2;
@@ -64,7 +64,7 @@ void vdw_q0_exact_point(double rho, double gxi, double gyi, double gzi,
       2.0 * kLdaA *
       (kLdaB1 * sqrt_r_s + kLdaB2 * r_s + kLdaB3 * r_s * sqrt_r_s +
        kLdaB4 * r_s * r_s);
-  const double log_term = std::log(1.0 + 1.0 / lda2);
+  const double log_term = std::log1p(1.0 / lda2);
   const double q = kF + lda1 * log_term + grad_corr;
   const double alpha = q / q_cut;
   double deriv = 0.0, mult = 1.0, exponent = 0.0;
@@ -74,7 +74,7 @@ void vdw_q0_exact_point(double rho, double gxi, double gyi, double gzi,
     exponent += mult / static_cast<double>(m);
   }
   const double exp_neg = std::exp(-exponent);
-  double q0_val = q_cut * (1.0 - exp_neg);
+  double q0_val = -q_cut * std::expm1(-exponent);
   const double dq0_dq = deriv * exp_neg;
   if (q0_val < q_min) q0_val = q_min;
   *q0_out = q0_val;

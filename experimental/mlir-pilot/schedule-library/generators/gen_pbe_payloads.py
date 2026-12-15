@@ -2,8 +2,8 @@
 """Structured MLIR payload generator for CP2K built-in PBE XC (RKS + UKS, Region 7).
 
 Constructs verified, zero-libm, target-agnostic FP64 MLIR kernels directly via official
-MLIR Python bindings and `mlir_math_ops.ScalarMathBuilder` (`cbrt_pos`, `log_pos`, `exp_f64`)
-for CP2K's built-in PBE / revPBE / PBEsol functional (`src/xc/xc_pbe.F`).
+MLIR Python bindings and `mlir_math_ops.ScalarMathBuilder` (`cbrt_pos`, `log1p_f64`,
+`exp_expm1_f64`) for CP2K's built-in PBE / revPBE / PBEsol functional (`src/xc/xc_pbe.F`).
 
 Consolidates RKS (`lda`), UKS (`lsd`), and derivative modes (`d1` energy + 1st derivs,
 `d0` energy-only) around shared mathematical definitions:
@@ -82,12 +82,9 @@ class _PhiTerms:
 @dataclass(frozen=True)
 class _PbeCorrResult:
     ec_gga: ir.Value
+    d_ecgga_decu: Optional[ir.Value]
+    d_ecgga_dphi: Optional[ir.Value]
     dh_dt: Optional[ir.Value]
-    dh_da: Optional[ir.Value]
-    dh_dphi_expl: Optional[ir.Value]
-    e_val: ir.Value
-    inv_em1: ir.Value
-    a_var: ir.Value
 
 
 # ---------------------------------------------------------------------------
@@ -118,8 +115,8 @@ def _pw92_channel(
         b.fma(b.fc(b3_i), rs_t.rs_32, b.fma(b.fc(b2_i), rs_t.rs, b.mul(b.fc(b1_i), rs_t.rs_half))),
     )
     inv_gp = b.div(b.fc(1.0), gp)
-    arg = b.fma(b.fc(0.5 / a_i), inv_gp, b.fc(1.0))
-    lg = b.log_pos(arg)
+    u_pw = b.mul(b.fc(0.5 / a_i), inv_gp)
+    lg = b.log1p_f64(u_pw)
     t_lin = b.fma(b.fc(a1_i), rs_t.rs, b.fc(1.0))
     val = b.mul(b.mul(b.fc(sign * 2.0 * a_i), t_lin), lg)
     if not need_deriv:
@@ -132,6 +129,7 @@ def _pw92_channel(
         b.fma(b.fc(1.5 * b3_i), rs_t.rs_half, b.fma(b.fc(0.5 * b1_i), rs_t.inv_rsh, b.fc(b2_i))),
     )
     inv_gp2 = b.mul(inv_gp, inv_gp)
+    arg = b.add(b.fc(1.0), u_pw)
     term_q = b.div(b.mul(b.mul(t_lin, inv_gp2), dgp), arg)
     term_l = b.mul(b.fc(2.0 * a_i * a1_i), lg)
     dval_drs = b.sub(term_l, term_q) if sign > 0.0 else b.sub(term_q, term_l)
@@ -147,46 +145,69 @@ def _pbe_corr_enhancement(
     phi_terms: Optional[_PhiTerms],
     need_deriv: bool,
 ) -> _PbeCorrResult:
-    """Shared PBE GGA correlation enhancement H(ec_unif, t, phi, beta) for RKS (`phi=1`) and UKS."""
+    """Cancellation-free PBE GGA correlation ec_gga = ec_unif + H(ec_unif, t, phi, beta).
+
+    Uses the exact identity `e^x * (1 + y + y^2) = O + em1` where `em1 = expm1(x)` and
+    `O = 1 + e^x * (y + y^2)`, giving:
+      ec_gga = -gamma * phi^3 * log1p(em1 / O)   (zero cancellation for all y >= 0!)
+    For UKS `d1` (which also needs `log1p(u_h)` cleanly in `d_ecgga_dphi` at small `y`),
+    a single `log1p_f64` call splits branchlessly at `y > 1.0` between `em1 * inv_o` and
+    `u_h = em1 * (y + y^2) * inv_den_q` with zero extra divisions.
+    Derivatives use `1 + u_h = O / den_q` so `d(ec_gga)/d(ec_unif)` is strictly positive
+    and overflow-safe without forming `den_q * O`.
+    """
+    one = b.fc(1.0)
     beta_ov_g = b.mul(beta, b.fc(INV_GAMMA))
+    gamma_phi3 = b.fc(GAMMA_VAR) if phi_terms is None else b.mul(b.fc(GAMMA_VAR), phi_terms.phi3)
     x_exp = b.mul(b.neg(ec_unif), b.fc(INV_GAMMA))
     if phi_terms is not None:
         x_exp = b.mul(x_exp, phi_terms.inv_phi3)
-    e_val, _ = b.exp_f64(x_exp)
-    inv_em1 = b.div(b.fc(1.0), b.sub(e_val, b.fc(1.0)))
+    e_val, em1, _ = b.exp_expm1_f64(x_exp)
+    inv_em1 = b.div(one, em1)
     a_var = b.mul(beta_ov_g, inv_em1)
 
     t2 = b.mul(t_val, t_val)
     y = b.mul(a_var, t2)
-    num_q = b.add(b.fc(1.0), y)
-    den_q = b.fma(y, y, num_q)
-    inv_den_q = b.div(b.fc(1.0), den_q)
-    q_rat = b.mul(num_q, inv_den_q)
-    arg_log = b.fma(b.mul(beta_ov_g, t2), q_rat, b.fc(1.0))
-    lg_h = b.log_pos(arg_log)
-
-    if phi_terms is None:
-        ec_gga = b.fma(b.fc(GAMMA_VAR), lg_h, ec_unif)
-    else:
-        ec_gga = b.fma(b.mul(b.fc(GAMMA_VAR), phi_terms.phi3), lg_h, ec_unif)
+    y2 = b.mul(y, y)
+    y_p_y2 = b.add(y, y2)
+    one_p_ev_yy = b.fma(e_val, y_p_y2, one)
 
     if not need_deriv:
-        return _PbeCorrResult(ec_gga, None, None, None, e_val, inv_em1, a_var)
+        # Energy-only: only 2 divisions total (inv_em1 and em1 / O), zero branches!
+        ec_gga = b.mul(b.neg(gamma_phi3), b.log1p_f64(b.div(em1, one_p_ev_yy)))
+        return _PbeCorrResult(ec_gga, None, None, None)
 
-    inv_arg = b.div(b.fc(1.0), arg_log)
-    b_pref = b.mul(beta, inv_arg) if phi_terms is None else b.mul(b.mul(beta, phi_terms.phi3), inv_arg)
-    t_ov_d = b.mul(t_val, inv_den_q)
-    one_p_2y_ov_d = b.mul(b.fma(b.fc(2.0), y, b.fc(1.0)), inv_den_q)
-    dh_dt = b.mul(b.mul(b.fc(2.0), b_pref), b.mul(t_ov_d, one_p_2y_ov_d))
-    y_ov_d = b.mul(y, inv_den_q)
-    twop_y_ov_d = b.mul(b.add(b.fc(2.0), y), inv_den_q)
-    dh_da = b.mul(b.neg(b_pref), b.mul(b.mul(t2, y_ov_d), b.mul(t2, twop_y_ov_d)))
-    dh_dphi_expl = (
-        None
-        if phi_terms is None
-        else b.mul(b.mul(b.fc(3.0 * GAMMA_VAR), phi_terms.phi2), lg_h)
+    den_q = b.add(one, y_p_y2)
+    inv_den_q = b.div(one, den_q)
+    inv_o = b.div(one, one_p_ev_yy)
+    one_p_2y_ov_o = b.mul(b.fma(b.fc(2.0), y, one), inv_o)
+    d_ecgga_decu = b.fma(b.mul(e_val, b.mul(y, inv_den_q)), one_p_2y_ov_o, inv_o)
+    beta_phi3 = beta if phi_terms is None else b.mul(beta, phi_terms.phi3)
+    dh_dt = b.mul(b.mul(b.fc(2.0), beta_phi3), b.mul(b.mul(t_val, inv_den_q), one_p_2y_ov_o))
+
+    if phi_terms is None:
+        # RKS d1: unified branchless formula reuses inv_o (3 divisions total, same as baseline)
+        ec_gga = b.mul(b.neg(gamma_phi3), b.log1p_f64(b.mul(em1, inv_o)))
+        return _PbeCorrResult(ec_gga, d_ecgga_decu, None, dh_dt)
+
+    # UKS d1: single log1p_f64 split at y > 1.0 gives both ec_gga and small-y log1p(u_h)
+    use_tail = b.cmpf("ogt", y, one)
+    u_h = b.mul(em1, b.mul(y_p_y2, inv_den_q))
+    log_arg = b.select(use_tail, b.mul(em1, inv_o), u_h)
+    lg_res = b.log1p_f64(log_arg)
+    ec_gga = b.select(use_tail, b.mul(b.neg(gamma_phi3), lg_res), b.fma(gamma_phi3, lg_res, ec_unif))
+
+    three_inv_phi = b.mul(b.fc(3.0), phi_terms.inv_phi)
+    dphi_tail = b.mul(three_inv_phi, b.fnma(ec_unif, d_ecgga_decu, ec_gga))
+    y2_ov_d = b.mul(y2, inv_den_q)
+    twoy_p_y2_ov_o = b.mul(b.fma(b.fc(2.0), y, y2), inv_o)
+    dphi_small = b.fma(
+        b.mul(b.mul(three_inv_phi, ec_unif), e_val),
+        b.mul(y2_ov_d, twoy_p_y2_ov_o),
+        b.mul(b.mul(b.fc(3.0 * GAMMA_VAR), phi_terms.phi2), lg_res),
     )
-    return _PbeCorrResult(ec_gga, dh_dt, dh_da, dh_dphi_expl, e_val, inv_em1, a_var)
+    d_ecgga_dphi = b.select(use_tail, dphi_tail, dphi_small)
+    return _PbeCorrResult(ec_gga, d_ecgga_decu, d_ecgga_dphi, dh_dt)
 
 
 def _pbe_exchange_channel(
@@ -200,28 +221,25 @@ def _pbe_exchange_channel(
     *,
     kf_scale: float = 1.0,
     kf: Optional[ir.Value] = None,
-    inv_r: Optional[ir.Value] = None,
     need_deriv: bool = True,
 ) -> Tuple[ir.Value, Optional[ir.Value], Optional[ir.Value]]:
     """Shared PBE exchange energy density & derivatives for RKS (`kf_scale=1`) and UKS (`CBRT2`)."""
-    inv_rs = b.div(b.fc(1.0), r_s) if inv_r is None else inv_r
     kf_s = b.mul(b.fc(C_KF * kf_scale), r_s13) if kf is None else kf
-    inv_kf_s = b.div(b.fc(1.0), kf_s)
     ex_u = b.mul(b.fc(-0.75 * INV_PI), kf_s)
-    s_nd = b.mul(b.mul(b.fc(0.5), inv_kf_s), inv_rs)
+    s_nd = b.div(b.fc(0.5), b.mul(kf_s, r_s))
     s_val = b.mul(nd_s, s_nd)
     s2 = b.mul(s_val, s_val)
     den_x = b.fma(mu_ov_k, s2, b.fc(1.0))
     inv_dx = b.div(b.fc(1.0), den_x)
-    fx = b.sub(b.add(b.fc(1.0), kappa), b.mul(kappa, inv_dx))
+    fx = b.fma(b.mul(mu, s2), inv_dx, b.fc(1.0))
     r_ex = b.mul(r_s, ex_u)
     e0_x = b.mul(r_ex, fx)
     if not need_deriv:
         return e0_x, None, None
 
-    s_drs = b.mul(b.mul(b.fc(-4.0 / 3.0), s_val), inv_rs)
     dfx_ds = b.mul(b.mul(b.mul(b.fc(2.0), mu), s_val), b.mul(inv_dx, inv_dx))
-    er_x = b.fma(b.mul(r_ex, dfx_ds), s_drs, b.mul(b.mul(b.fc(4.0 / 3.0), ex_u), fx))
+    # d(r * ex_u * Fx)/dr = (4/3) * ex_u * (Fx - s * dFx/ds)  (r * (1/r) cancels analytically)
+    er_x = b.mul(b.mul(b.fc(4.0 / 3.0), ex_u), b.fnma(s_val, dfx_ds, fx))
     end_x = b.mul(b.mul(r_ex, dfx_ds), s_nd)
     return e0_x, er_x, end_x
 
@@ -267,7 +285,7 @@ def _emit_pbe_lda_tile(*, need_deriv: bool) -> None:
                 b, ec0, t_val, beta, phi_terms=None, need_deriv=need_deriv
             )
             e0_x, er_x, end_x = _pbe_exchange_channel(
-                b, r, r13, nd, kappa, mu, mu_ov_k, kf=kf, inv_r=inv_r, need_deriv=need_deriv
+                b, r, r13, nd, kappa, mu, mu_ov_k, kf=kf, need_deriv=need_deriv
             )
 
             d_e0 = b.fma(scale_ec, b.mul(r, corr.ec_gga), b.mul(scale_ex, e0_x))
@@ -275,16 +293,12 @@ def _emit_pbe_lda_tile(*, need_deriv: bool) -> None:
             if not need_deriv:
                 return [out_e0]
 
-            assert dec0_drs is not None and corr.dh_dt is not None and corr.dh_da is not None
+            assert dec0_drs is not None and corr.d_ecgga_decu is not None and corr.dh_dt is not None
             assert er_x is not None and end_x is not None
             rs_rho = b.mul(b.mul(b.fc(-1.0 / 3.0), rs_t.rs), inv_r)
             ec0_rho = b.mul(dec0_drs, rs_rho)
             t_rho = b.mul(b.mul(b.fc(-7.0 / 6.0), t_val), inv_r)
-            a_rho = b.mul(
-                b.mul(b.mul(corr.a_var, b.fc(INV_GAMMA)), b.mul(corr.e_val, corr.inv_em1)),
-                ec0_rho,
-            )
-            ec_gga_rho = b.fma(corr.dh_da, a_rho, b.fma(corr.dh_dt, t_rho, ec0_rho))
+            ec_gga_rho = b.fma(corr.d_ecgga_decu, ec0_rho, b.mul(corr.dh_dt, t_rho))
             h_ndrho = b.mul(corr.dh_dt, t_nd)
             ec_d_rho = b.fma(r, ec_gga_rho, corr.ec_gga)
             d_erho = b.fma(scale_ec, ec_d_rho, b.mul(scale_ex, er_x))
@@ -350,13 +364,30 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
             ec1, dec1_drs = _pw92_channel(b, rs_t, PW92_1, -1.0, need_deriv=need_deriv)
             alc, dalc_drs = _pw92_channel(b, rs_t, PW92_A, 1.0, need_deriv=need_deriv)
 
-            f_spin = b.mul(
-                b.sub(b.fma(t71, op_chi, b.mul(t74, om_chi)), b.fc(2.0)),
-                b.fc(f_denom_inv),
-            )
+            # Cancellation-free spin interpolation with batched reciprocal (Montgomery's trick):
+            #   a = (1+chi)^(1/3), b = (1-chi)^(1/3), D1 = a^2 + ab + b^2, D2 = (a^2+a+1)(b^2+b+1)
+            #   f(chi) = (2*chi^2 * (ab*(ab+a+b+1) + a^2 + b^2)) / (D1 * D2 * (2*2^(1/3)-2))
+            #   a - b  = (2*chi * D2) / (D1 * D2),  dphi/dchi = -(a - b) / (3*ab)  — 1 div total!
+            one = b.fc(1.0)
+            a2 = b.mul(t71, t71)
+            b2 = b.mul(t74, t74)
+            ab = b.mul(t71, t74)
+            d1 = b.add(b.add(a2, ab), b2)
+            d2 = b.mul(b.add(b.add(a2, t71), one), b.add(b.add(b2, t74), one))
+            d12 = b.mul(d1, d2)
+            if need_deriv:
+                three_ab = b.mul(b.fc(3.0), ab)
+                inv_all = b.div(one, b.mul(d12, three_ab))
+                inv_d1d2 = b.mul(three_ab, inv_all)
+                inv_3ab = b.mul(d12, inv_all)
+            else:
+                inv_d1d2 = b.div(one, d12)
+                inv_3ab = None
             chi2 = b.mul(chi, chi)
             chi4 = b.mul(chi2, chi2)
-            om_chi4 = b.sub(b.fc(1.0), chi4)
+            f_mid = b.fma(ab, b.add(b.add(ab, b.add(t71, t74)), one), b.add(a2, b2))
+            f_spin = b.mul(b.mul(b.fc(2.0 * f_denom_inv), chi2), b.mul(f_mid, inv_d1d2))
+            om_chi4 = b.mul(b.mul(op_chi, om_chi), b.add(one, chi2))
             diff_ec = b.sub(ec1, ec0)
             ec_unif = b.fma(
                 b.mul(diff_ec, f_spin),
@@ -364,11 +395,11 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
                 b.fma(b.mul(b.mul(alc, f_spin), b.fc(c_fpp0_inv)), om_chi4, ec0),
             )
 
-            phi = b.mul(b.fc(0.5), b.fma(t71, t71, b.mul(t74, t74)))
+            phi = b.mul(b.fc(0.5), b.add(a2, b2))
             phi2 = b.mul(phi, phi)
             phi3 = b.mul(phi2, phi)
-            inv_phi = b.div(b.fc(1.0), phi)
-            inv_phi3 = b.div(b.fc(1.0), phi3)
+            inv_phi = b.div(one, phi)
+            inv_phi3 = b.mul(b.mul(inv_phi, inv_phi), inv_phi)
             phi_t = _PhiTerms(phi=phi, phi2=phi2, phi3=phi3, inv_phi=inv_phi, inv_phi3=inv_phi3)
 
             kf = b.mul(b.fc(C_KF), r13)
@@ -393,14 +424,19 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
                 return [out_e0]
 
             assert dec0_drs is not None and dec1_drs is not None and dalc_drs is not None
-            assert corr.dh_dt is not None and corr.dh_da is not None and corr.dh_dphi_expl is not None
+            assert (
+                corr.d_ecgga_decu is not None
+                and corr.d_ecgga_dphi is not None
+                and corr.dh_dt is not None
+            )
             assert er_xa is not None and er_xb is not None and end_xa is not None and end_xb is not None
             inv_r2 = b.mul(inv_r, inv_r)
             dchi_dra = b.mul(b.mul(b.fc(2.0), rb), inv_r2)
             dchi_drb = b.mul(b.mul(b.fc(-2.0), ra), inv_r2)
             rs_rho = b.mul(b.mul(b.fc(-1.0 / 3.0), rs_t.rs), inv_r)
 
-            df_dchi = b.mul(b.sub(t71, t74), b.fc((4.0 / 3.0) * f_denom_inv))
+            d_ab = b.mul(b.mul(b.fc(2.0), chi), b.mul(d2, inv_d1d2))
+            df_dchi = b.mul(d_ab, b.fc((4.0 / 3.0) * f_denom_inv))
             chi3 = b.mul(chi2, chi)
             ddiff_drs = b.sub(dec1_drs, dec0_drs)
             dec_unif_drs = b.fma(
@@ -420,10 +456,8 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
             dec_unif_dra = b.fma(dec_unif_dchi, dchi_dra, dec_unif_dr)
             dec_unif_drb = b.fma(dec_unif_dchi, dchi_drb, dec_unif_dr)
 
-            dphi_dchi = b.mul(
-                b.fc(1.0 / 3.0),
-                b.sub(b.div(b.fc(1.0), t71), b.div(b.fc(1.0), t74)),
-            )
+            assert inv_3ab is not None
+            dphi_dchi = b.mul(b.neg(d_ab), inv_3ab)
             dphi_dra = b.mul(dphi_dchi, dchi_dra)
             dphi_drb = b.mul(dphi_dchi, dchi_drb)
 
@@ -432,21 +466,15 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
             t_dra = b.fma(dt_dphi, dphi_dra, t_dr)
             t_drb = b.fma(dt_dphi, dphi_drb, t_dr)
 
-            da_dx = b.mul(b.neg(corr.a_var), b.mul(corr.e_val, corr.inv_em1))
-            scale_x = b.mul(b.fc(-INV_GAMMA), inv_phi3)
-            three_ec_inv_phi = b.mul(b.mul(b.fc(3.0), ec_unif), inv_phi)
-            a_dra = b.mul(da_dx, b.mul(scale_x, b.fnma(three_ec_inv_phi, dphi_dra, dec_unif_dra)))
-            a_drb = b.mul(da_dx, b.mul(scale_x, b.fnma(three_ec_inv_phi, dphi_drb, dec_unif_drb)))
-
             ec_gga_dra = b.fma(
-                corr.dh_da,
-                a_dra,
-                b.fma(corr.dh_dt, t_dra, b.fma(corr.dh_dphi_expl, dphi_dra, dec_unif_dra)),
+                corr.d_ecgga_decu,
+                dec_unif_dra,
+                b.fma(corr.d_ecgga_dphi, dphi_dra, b.mul(corr.dh_dt, t_dra)),
             )
             ec_gga_drb = b.fma(
-                corr.dh_da,
-                a_drb,
-                b.fma(corr.dh_dt, t_drb, b.fma(corr.dh_dphi_expl, dphi_drb, dec_unif_drb)),
+                corr.d_ecgga_decu,
+                dec_unif_drb,
+                b.fma(corr.d_ecgga_dphi, dphi_drb, b.mul(corr.dh_dt, t_drb)),
             )
             h_ndrho = b.mul(corr.dh_dt, t_nd)
 

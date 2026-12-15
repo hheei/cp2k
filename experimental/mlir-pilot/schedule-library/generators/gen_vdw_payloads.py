@@ -123,7 +123,7 @@ def build_vdw_q0_kernels() -> None:
             lda1 = b.mul(b.fc(c_lda1), b.fma(b.fc(lda_a1), r_s, b.fc(1.0)))
             lda2 = b.mul(b.fc(c_2a), b.fma(b.fc(b4), rs2, b.fma(b.fc(b3), rs_32, b.fma(b.fc(b2), r_s, b.mul(b.fc(b1), sq_rs)))))
             inv_lda2 = b.div(b.fc(1.0), lda2)
-            log_term = b.log_pos(b.add(b.fc(1.0), inv_lda2))
+            log_term = b.log1p_f64(inv_lda2)
 
             av = b.mul(b.add(kf, b.fma(lda1, log_term, gcorr)), inv_qcut)
             a_ok = b.andi(b.cmpf("ogt", av, b.fc(-1.0e24)), b.cmpf("olt", av, b.fc(1.0e24)))
@@ -137,8 +137,8 @@ def build_vdw_q0_kernels() -> None:
             expon = b.mul(a_s, b.fma(a8, p2, b.fma(a4, p1, p0)))
             dq_poly = b.mul(b.mul(b.add(b.fc(1.0), a_s), b.add(b.fc(1.0), a2)), b.add(b.add(b.fc(1.0), a4), a8))
 
-            exp_neg, exp_ok = b.exp_f64(b.neg(expon))
-            vq0_raw = b.mul(q_cut, b.sub(b.fc(1.0), exp_neg))
+            exp_neg, expm1_neg, exp_ok = b.exp_expm1_f64(b.neg(expon))
+            vq0_raw = b.mul(b.neg(q_cut), expm1_neg)
             dq0_dq = b.mul(dq_poly, exp_neg)
             vq0_c = b.select(b.cmpf("olt", vq0_raw, q_min), q_min, vq0_raw)
 
