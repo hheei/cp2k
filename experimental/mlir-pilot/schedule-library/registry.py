@@ -33,6 +33,7 @@ VDW_NQS = 20                # Non-local vdW-DF spline q-point count
 VDW_MAX_KTAB_PACKED = 65536 # Static upper bound for packed vdW kernel tables
 GRID_MC_STRIDE = 64         # Leading batch stride for Ruffini-Horner grid_move_center matrices
 OT_DIIS_MAX_M = 7           # Maximum fused OT-DIIS subspace history depth (m = 1..7)
+CORE_PPL_BATCH = 8          # 8-wide primitive-Gaussian-pair SIMD batch width (Region 8 PPL)
 ABI_HEADER_NAME = "cp2k_mlir_kernels_abi.h"
 
 
@@ -135,6 +136,12 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "ot_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="ot_kernels_mlir.o",
         generator="gen_ot_payloads", builder_fn="build_ot_kernels",
+    ),
+    # --- Core pseudopotential auxiliary kernels (Region 8) ---
+    PayloadSpec(
+        "core_kernels", "cpu_memory_bound", "gpu_memory",
+        obj_name="core_kernels_mlir.o",
+        generator="gen_core_payloads", builder_fn="build_core_kernels",
     ),
     # --- Masked dynamic-span & per-k1-plane grid kernels (Region 4) ---
     PayloadSpec(

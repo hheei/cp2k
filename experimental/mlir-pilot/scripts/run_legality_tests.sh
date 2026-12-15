@@ -89,18 +89,23 @@ echo "=== [2/3] Compiling C++20 bridges + Regions 2-7 ASan/UBSan legality tests 
   "$IR_DIR/linalg_kernels_mlir.o" "$IR_DIR/ot_kernels_mlir.o" \
   -lm -o "$BIN_DIR/test_linalg_ot"
 
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" -I"$IR_DIR" \
+  "$PILOT_DIR/tests/test_core_kernels.cpp" \
+  "$IR_DIR/core_kernels_mlir.o" \
+  -lm -o "$BIN_DIR/test_core_kernels"
+
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
   "$PILOT_DIR/tests/test_region7_pbe_legality.cpp" "$BIN_DIR/xc_bridge.o" \
   "$IR_DIR/xc_gga_kernels_mlir.o" "$IR_DIR/xc_libxc_kernels_mlir.o" "$IR_DIR/xc_pbe_kernels_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lm -o "$BIN_DIR/test_region7_pbe"
 
-echo "=== [3/3] Running all 6 legality suites under ASan+UBSan (1T & 2T, detect_leaks=1) ==="
+echo "=== [3/3] Running all 7 legality suites under ASan+UBSan (1T & 2T, detect_leaks=1) ==="
 for nt in 1 2; do
   echo "--- OMP_NUM_THREADS=$nt ---"
-  for t in test_region2 test_region3 test_region4 test_region5 test_linalg_ot test_region7_pbe; do
+  for t in test_region2 test_region3 test_region4 test_region5 test_linalg_ot test_core_kernels test_region7_pbe; do
     OMP_NUM_THREADS="$nt" ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
       "$BIN_DIR/$t"
   done
 done
 
-echo "ALL 6 ASan+UBSan LEGALITY SUITES PASSED (1T & 2T)."
+echo "ALL 7 ASan+UBSan LEGALITY SUITES PASSED (1T & 2T)."

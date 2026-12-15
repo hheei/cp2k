@@ -15,6 +15,7 @@ Shared across:
     `xc_gga_x_optb86b_pol_tile64` -> `cbrt_pos`, `pow_m08_ge1`
   - Region 6 OT (`gen_ot_payloads.py`): `ot_p2m_b_row_tile64` -> `sinc_taylor_u2`, `cos_taylor_u2`
   - Region 7 PBE (`gen_pbe_payloads.py`): `xc_pbe_{lda,lsd}_d{0,1}_tile64` -> `cbrt_pos`, `log_pos`, `exp_f64`
+  - Region 8 Core (`gen_core_payloads.py`): `core_ppl_aux_tile8` -> `exp_f64`
 """
 from __future__ import annotations
 
