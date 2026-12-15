@@ -14,11 +14,11 @@ run_ranks = 2
 run_threads = 1
 
 [git]
-# When the working tree has no uncommitted changes and --base is omitted,
-# fall back to the first matching ancestor ref with commits ahead of it.
-# Set "off" (or pass --no-auto-base) for strict working-tree-only behavior,
-# or "always" to always combine uncommitted and branch changes.
-auto_base_mode = "clean-only"
+# Inspect working-tree changes by default so long-lived development branches (e.g. `dev`)
+# do not unexpectedly diff against `main` on `cp2k-dev quick` / `check`.
+# Pass `--base <ref>` for explicit branch comparisons, or `--auto-base` (or set "clean-only")
+# to fall back to the first matching ancestor ref when the working tree is clean.
+auto_base_mode = "off"
 auto_base_candidates = ["main", "master", "@{upstream}"]
 
 [cache]
@@ -113,6 +113,10 @@ path_rules = [
   ["tools/ci/*", "tools"],
   ["tools/ci/**", "tools"],
   ["tools/test_cp2k_dev.py", "tools"],
+  ["tools/check_quality.py", "tools"],
+  ["tools/check_install_smoke.sh", "tools"],
+  ["tools/build_utils/*", "tools"],
+  ["tools/build_utils/**", "tools"],
   ["tools/benchmarks/*", "tools"],
   ["tools/benchmarks/**", "tools"],
   [".github/*", "tools"],

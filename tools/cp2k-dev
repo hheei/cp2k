@@ -684,7 +684,7 @@ class DevConfig:
     run_threads: Optional[int] = None
     run_threads_source: str = "auto"
     # Git
-    auto_base_mode: str = "clean-only"
+    auto_base_mode: str = "off"
     default_base: Optional[str] = None
     auto_base_candidates: Tuple[str, ...] = DEFAULT_AUTO_BASE_CANDIDATES
     # Cache
@@ -1459,30 +1459,27 @@ def discover_build_dir(
     if env_dir:
         return Path(env_dir).expanduser().resolve(), "CP2K_DEV_BUILD_DIR"
 
+    # Match only a build directory confirmed to belong to this exact source tree.
+    # Never silently fall back to a build directory configured for a different source tree.
+    repo_res = repo.resolve()
     candidates = [
-        (repo.parent / "build" / "cp2k", "auto (../build/cp2k)"),
-        (repo.parent / "build", "auto (../build)"),
-        (repo / "build", "auto (./build)"),
+        (repo_res / "build", "auto (./build)"),
+        (repo_res.parent / "build" / "cp2k", "auto (../build/cp2k)"),
+        (repo_res.parent / "build", "auto (../build)"),
     ]
-
-    # Prefer configured candidate matching this exact source tree.
-    first_configured: Optional[Tuple[Path, str]] = None
     for cand, label in candidates:
         cache_path = cand / "CMakeCache.txt"
         if cache_path.is_file():
             cache = parse_cmake_cache(cache_path)
             home = cache.get("CMAKE_HOME_DIRECTORY")
-            if home and Path(home).resolve() == repo.resolve():
+            if home and Path(home).resolve() == repo_res:
                 return cand.resolve(), label
-            if first_configured is None:
-                first_configured = (cand.resolve(), label)
 
-    if first_configured is not None:
-        return first_configured
-
-    if (repo.parent / "build").is_dir():
-        return (repo.parent / "build" / "cp2k").resolve(), "default (../build/cp2k)"
-    return (repo / "build").resolve(), "default (./build)"
+    if repo_res.name == "worktree" and (repo_res.parent / "build").is_dir():
+        cand = (repo_res.parent / "build" / "cp2k").resolve()
+        if not (cand / "CMakeCache.txt").is_file():
+            return cand, "default (../build/cp2k)"
+    return (repo_res / "build").resolve(), "default (./build)"
 
 
 def _is_relative_to(path: Path, base: Path) -> bool:
@@ -2725,15 +2722,18 @@ def collect_git_changes(
     repo: Path,
     base: Optional[str] = None,
     *,
-    auto_base_mode: str = "clean-only",
+    auto_base_mode: Optional[str] = None,
     auto_base_candidates: Sequence[str] = DEFAULT_AUTO_BASE_CANDIDATES,
     ignore_paths: Sequence[str] = BUILTIN_IGNORE_PATHS,
     config: Optional[DevConfig] = None,
 ) -> GitChanges:
     if config is not None:
-        auto_base_mode = config.auto_base_mode if auto_base_mode == "clean-only" else auto_base_mode
+        if auto_base_mode is None:
+            auto_base_mode = config.auto_base_mode
         auto_base_candidates = config.auto_base_candidates
         ignore_paths = config.ignore_paths
+    if auto_base_mode is None:
+        auto_base_mode = "off"
         if base is None and config.default_base:
             base = config.default_base
 
@@ -5056,6 +5056,10 @@ def collect_benchmark_provenance(
     env_overrides: Optional[Dict[str, str]] = None,
     config: Optional[DevConfig] = None,
     script_path: Optional[Path] = None,
+    ranks: Optional[int] = None,
+    threads: Optional[int] = None,
+    build_profile: Optional[str] = None,
+    data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Capture full provenance metadata so cross-worktree benchmark comparisons remain valid."""
     sp = (script_path or Path(__file__)).resolve()
@@ -5140,7 +5144,11 @@ def collect_benchmark_provenance(
         build,
         input_path,
         repo,
+        ranks=ranks,
+        threads=threads,
+        build_profile=build_profile,
         merged_env=merged_env,
+        data_dir=data_dir,
     )
 
 
@@ -7239,19 +7247,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.install_prefix
                 else default_prefix.resolve()
             )
-            sibling_cache = target_bdir.parent.parent / "cache"
-            mlir_cache = (sibling_cache / "mlir-aot") if sibling_cache.is_dir() else None
             plan_cfg = build_configure_plan(
                 repo,
                 build_dir=target_bdir,
                 install_prefix=eff_prefix,
+                install_prefix_explicit=bool(args.install_prefix),
                 profile_spec=cfg_profile_spec,
                 build_type=args.cfg_build_type,
                 enable_mlir=args.mlir if args.mlir is not None else (True if args.setup_mlir else None),
                 mlir_target=args.mlir_target,
                 mlir_mcpu=args.mlir_mcpu,
                 mlir_python=mlir_py_override,
-                mlir_cache_dir=mlir_cache,
                 enable_mpi=args.mpi,
                 enable_tric=args.tric,
                 enable_libxc=args.libxc,
@@ -7615,8 +7621,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
                 return EXIT_LOCK_BUSY
 
-            run_prov = enrich_provenance(
-                collect_benchmark_provenance(
+            run_prov: Optional[Dict[str, Any]] = None
+            prov_file: Optional[Path] = None
+            if not args.dry_run:
+                run_prov = collect_benchmark_provenance(
                     repo,
                     build,
                     input_path,
@@ -7624,18 +7632,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     level="single",
                     env_overrides=res.env_overrides,
                     config=config,
-                ),
-                build,
-                input_path,
-                repo,
-                ranks=res.ranks,
-                threads=res.threads,
-                build_profile=active_build_profile.name if active_build_profile else None,
-                merged_env={**os.environ, **res.env_overrides},
-                data_dir=Path(args.data_dir) if args.data_dir else None,
-            )
-            prov_file: Optional[Path] = None
-            if not args.dry_run:
+                    ranks=res.ranks,
+                    threads=res.threads,
+                    build_profile=active_build_profile.name if active_build_profile else None,
+                    data_dir=Path(args.data_dir) if args.data_dir else None,
+                )
                 prov_file = write_run_provenance(
                     res.workdir,
                     run_prov,

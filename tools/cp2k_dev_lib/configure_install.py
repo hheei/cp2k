@@ -71,7 +71,8 @@ def build_configure_plan(
     repo: Path,
     *,
     build_dir: Path,
-    install_prefix: Path,
+    install_prefix: Optional[Path] = None,
+    install_prefix_explicit: bool = False,
     profile_spec: Optional[Any] = None,
     build_type: Optional[str] = None,
     enable_mlir: Optional[bool] = None,
@@ -92,32 +93,50 @@ def build_configure_plan(
     extra_cmake_args: Sequence[str] = (),
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Assemble a thin, orthogonal CMake configure command deferring dependency resolution to CMake."""
+    """Assemble a thin CMake configure command, separating fresh configure from reconfigure.
+
+    - Fresh build directory: sets sensible development defaults (Ninja if present,
+      CMAKE_BUILD_TYPE, CMAKE_INSTALL_PREFIX, BUILD_SHARED_LIBS=ON, CP2K_USE_EVERYTHING=OFF).
+    - Existing CMakeCache.txt (reconfigure): preserves cached generator, build type,
+      shared/static mode, and install prefix unless explicitly overridden by the user.
+    - Never passes redundant defaults already defined by CMake (e.g. CP2K_LINKER=auto).
+    """
     env_map = env if env is not None else os.environ
+    bdir_res = build_dir.resolve()
+    already_configured = (bdir_res / "CMakeCache.txt").is_file()
     has_ninja = bool(shutil.which("ninja", path=env_map.get("PATH")))
-    generator = "Ninja" if has_ninja else None
-    eff_build_type = build_type or (profile_spec.cmake_build_type if profile_spec is not None else "Release")
+    generator = "Ninja" if (has_ninja and not already_configured) else None
+    eff_build_type = build_type or (
+        profile_spec.cmake_build_type if profile_spec is not None else (None if already_configured else "Release")
+    )
 
     cmd: List[str] = [
         "cmake",
         "-S",
         str(repo.resolve()),
         "-B",
-        str(build_dir.resolve()),
+        str(bdir_res),
     ]
     if generator:
         cmd.extend(["-G", generator])
 
-    cmd.extend(
-        [
-            f"-DCMAKE_BUILD_TYPE={eff_build_type}",
-            f"-DCMAKE_INSTALL_PREFIX={install_prefix.resolve()}",
-            "-DBUILD_SHARED_LIBS=ON",
-            "-DCP2K_USE_EVERYTHING=OFF",
-            f"-DCP2K_LINKER={linker}",
-            f"-DCP2K_COMPILER_CACHE={compiler_cache}",
-        ]
-    )
+    if not already_configured:
+        cmd.extend(
+            [
+                "-DBUILD_SHARED_LIBS=ON",
+                "-DCP2K_USE_EVERYTHING=OFF",
+            ]
+        )
+    if eff_build_type:
+        cmd.append(f"-DCMAKE_BUILD_TYPE={eff_build_type}")
+    if install_prefix is not None and (not already_configured or install_prefix_explicit):
+        cmd.append(f"-DCMAKE_INSTALL_PREFIX={install_prefix.resolve()}")
+
+    # Forward linker/compiler-cache only when explicitly overridden (CMake already defaults to 'auto').
+    if linker and linker != "auto":
+        cmd.append(f"-DCP2K_LINKER={linker}")
+    if compiler_cache and compiler_cache != "auto":
+        cmd.append(f"-DCP2K_COMPILER_CACHE={compiler_cache}")
 
     # Pass compilers only when explicitly overridden; otherwise let CMake use CC/CXX/FC and PATH.
     if cc:
@@ -127,19 +146,21 @@ def build_configure_plan(
     if fc:
         cmd.append(f"-DCMAKE_Fortran_COMPILER={fc}")
 
-    # Preserve inherited CMAKE_PREFIX_PATH and prepend explicit --prefix-path / worktree ../deps.
+    # On fresh configure, preserve inherited CMAKE_PREFIX_PATH + explicit --prefix-path.
+    # On reconfigure, only update CMAKE_PREFIX_PATH when explicit --prefix-path is passed.
     prefix_paths: List[str] = []
     for raw in extra_prefix_paths:
         p = str(Path(raw).expanduser().resolve())
         if p not in prefix_paths:
             prefix_paths.append(p)
-    for entry in collect_inherited_prefixes(repo, env=env_map):
-        if entry["path"] not in prefix_paths:
-            prefix_paths.append(entry["path"])
+    if not already_configured or extra_prefix_paths:
+        for entry in collect_inherited_prefixes(repo, env=env_map):
+            if entry["path"] not in prefix_paths:
+                prefix_paths.append(entry["path"])
     if prefix_paths:
         cmd.append(f"-DCMAKE_PREFIX_PATH={';'.join(prefix_paths)}")
 
-    # Forward explicit orthogonal feature toggles directly to CMake.
+    # Forward explicit orthogonal feature toggles directly to CMake (never mix test flags here).
     feature_map = (
         ("mpi", "CP2K_USE_MPI", enable_mpi),
         ("fftw3", "CP2K_USE_FFTW3", enable_fftw),
@@ -152,11 +173,10 @@ def build_configure_plan(
         features_out[key] = val
         if val is not None:
             cmd.append(f"-D{cmake_var}={'ON' if val else 'OFF'}")
-    if enable_tric is True:
-        cmd.append("-DTRIC_BUILD_TESTS=ON")
 
     if enable_mlir is True:
-        cmd.append(f"-DCP2K_MLIR_TARGET={mlir_target}")
+        if mlir_target and mlir_target != "auto":
+            cmd.append(f"-DCP2K_MLIR_TARGET={mlir_target}")
         if mlir_mcpu:
             cmd.append(f"-DCP2K_MLIR_MCPU={mlir_mcpu}")
         if mlir_python:
@@ -183,10 +203,11 @@ def build_configure_plan(
 
     return {
         "repo": str(repo.resolve()),
-        "build_dir": str(build_dir.resolve()),
-        "install_prefix": str(install_prefix.resolve()),
-        "generator": generator or "default",
-        "build_type": eff_build_type,
+        "build_dir": str(bdir_res),
+        "install_prefix": str(install_prefix.resolve()) if install_prefix is not None else None,
+        "already_configured": already_configured,
+        "generator": generator or ("cached" if already_configured else "default"),
+        "build_type": eff_build_type or "cached",
         "profile": profile_spec.name if profile_spec is not None else None,
         "features": features_out,
         "compilers": {"cc": cc, "cxx": cxx, "fc": fc},
@@ -304,7 +325,13 @@ def run_install(
 
     verified = False
     version_line = None
-    if verify and installed_bin.is_file():
+    if verify:
+        if not installed_bin.is_file():
+            print(
+                f"[cp2k-dev] ERROR: install verification failed — expected binary not found: {installed_bin}",
+                flush=True,
+            )
+            return 1
         v_env = dict(run_env)
         ld_extra = str(prefix / "lib")
         v_env["LD_LIBRARY_PATH"] = (
