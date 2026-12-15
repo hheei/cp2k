@@ -63,9 +63,11 @@ MODULE ps_implicit_methods
 
    PUBLIC ps_implicit_create, &
       ps_implicit_update_cstr_charge, &
+      ps_implicit_can_solve_mixed_periodic_g, &
       implicit_poisson_solver_periodic, &
       implicit_poisson_solver_neumann, &
       implicit_poisson_solver_mixed_periodic, &
+      implicit_poisson_solver_mixed_periodic_g, &
       implicit_poisson_solver_mixed
 
    INTERFACE ps_implicit_compute_ehartree
@@ -123,6 +125,106 @@ CONTAINS
                      (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl) .AND. &
                      implicit_vacuum_enabled()
    END FUNCTION mixed_vacuum
+
+! **************************************************************************************************
+!> \brief Returns .TRUE. when MIXED_PERIODIC_BC vacuum can be solved directly from G-space density
+!>        without an inverse FFT to real-space rhor.
+!> \param poisson_env Poisson environment
+!> \param density_g G-space density
+! **************************************************************************************************
+   LOGICAL FUNCTION ps_implicit_can_solve_mixed_periodic_g(poisson_env, density_g)
+      TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+      TYPE(pw_c1d_gs_type), INTENT(IN)                   :: density_g
+
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      ps_implicit_can_solve_mixed_periodic_g = .FALSE.
+      IF (.NOT. mixed_periodic_vacuum(poisson_env%parameters)) RETURN
+      IF (.NOT. implicit_vacuum_enabled()) RETURN
+      IF (.NOT. ASSOCIATED(poisson_env%implicit_env)) RETURN
+      IF (.NOT. poisson_env%implicit_env%has_g_conj) RETURN
+      pw_grid => poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid
+      ps_implicit_can_solve_mixed_periodic_g = pw_grid%orthorhombic .AND. &
+                                               (.NOT. pw_grid%spherical) .AND. &
+                                               (pw_grid%grid_span == FULLSPACE) .AND. &
+                                               pw_grid_compare(pw_grid, density_g%pw_grid)
+   END FUNCTION ps_implicit_can_solve_mixed_periodic_g
+
+! **************************************************************************************************
+!> \brief Builds local conjugate partner index map (-k mod npts) for FULLSPACE G-space grids.
+!> \param pw_grid plane-wave grid
+!> \param g_conj_idx output local conjugate index per local G-vector
+!> \param has_g_conj .TRUE. iff every rank holds all conjugate partners locally
+! **************************************************************************************************
+   SUBROUTINE build_g_conj_map(pw_grid, g_conj_idx, has_g_conj)
+      TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(OUT)    :: g_conj_idx
+      LOGICAL, INTENT(OUT)                               :: has_g_conj
+
+      INTEGER                                            :: ig, iy, iyc, iz, izc, jc, local_ok, &
+                                                            lx, lxc, n_local_rays, ng, nx, ny, nz, &
+                                                            rid, ridc
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: ray_id
+      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: ray_gidx
+
+      has_g_conj = .FALSE.
+      IF (.NOT. (pw_grid%orthorhombic .AND. (.NOT. pw_grid%spherical) .AND. &
+                 (pw_grid%grid_span == FULLSPACE))) RETURN
+
+      nx = pw_grid%npts(1)
+      ny = pw_grid%npts(2)
+      nz = pw_grid%npts(3)
+      ng = SIZE(pw_grid%gsq)
+      ALLOCATE (g_conj_idx(ng))
+      ALLOCATE (ray_id(0:ny*nz - 1))
+      ray_id = 0
+
+      n_local_rays = 0
+      DO ig = 1, ng
+         iy = MODULO(pw_grid%g_hat(2, ig), ny)
+         iz = MODULO(pw_grid%g_hat(3, ig), nz)
+         IF (ray_id(iz*ny + iy) == 0) THEN
+            n_local_rays = n_local_rays + 1
+            ray_id(iz*ny + iy) = n_local_rays
+         END IF
+      END DO
+
+      ALLOCATE (ray_gidx(0:nx - 1, n_local_rays))
+      ray_gidx = 0
+      DO ig = 1, ng
+         lx = MODULO(pw_grid%g_hat(1, ig), nx)
+         iy = MODULO(pw_grid%g_hat(2, ig), ny)
+         iz = MODULO(pw_grid%g_hat(3, ig), nz)
+         rid = ray_id(iz*ny + iy)
+         ray_gidx(lx, rid) = ig
+      END DO
+
+      local_ok = 1
+      DO ig = 1, ng
+         lxc = MODULO(-pw_grid%g_hat(1, ig), nx)
+         iyc = MODULO(-pw_grid%g_hat(2, ig), ny)
+         izc = MODULO(-pw_grid%g_hat(3, ig), nz)
+         ridc = ray_id(izc*ny + iyc)
+         IF (ridc == 0) THEN
+            local_ok = 0
+            EXIT
+         END IF
+         jc = ray_gidx(lxc, ridc)
+         IF (jc == 0) THEN
+            local_ok = 0
+            EXIT
+         END IF
+         g_conj_idx(ig) = jc
+      END DO
+
+      CALL pw_grid%para%group%min(local_ok)
+      IF (local_ok == 1) THEN
+         has_g_conj = .TRUE.
+      ELSE
+         DEALLOCATE (g_conj_idx)
+      END IF
+      DEALLOCATE (ray_id, ray_gidx)
+   END SUBROUTINE build_g_conj_map
 
 ! **************************************************************************************************
 !> \brief  Creates implicit Poisson solver environment
@@ -585,7 +687,8 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       IF (mixed_periodic_vacuum(poisson_env%parameters)) THEN
-         CALL solve_mixed_periodic_vacuum(poisson_env, density, v_new, electric_enthalpy, &
+         CALL solve_mixed_periodic_vacuum(poisson_env, v_new, density=density, &
+                                          electric_enthalpy=electric_enthalpy, &
                                           density_g=density_g)
          CALL timestop(handle)
          RETURN
@@ -832,26 +935,48 @@ CONTAINS
 !>           [\lambda; \eta] = R^-1 [v_D - B v_free; 1^t 4 \pi \rho / ngpts]
 !>           v = v_free - (\Delta^-1 B^t) \lambda + \eta / ngpts
 !>         This is the fixed point of the iteration in implicit_poisson_solver_mixed_periodic.
+   SUBROUTINE implicit_poisson_solver_mixed_periodic_g(poisson_env, density_g, v_new, &
+                                                       electric_enthalpy)
+
+      TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+      TYPE(pw_c1d_gs_type), INTENT(IN)                   :: density_g
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: v_new
+      REAL(dp), INTENT(OUT), OPTIONAL                    :: electric_enthalpy
+
+      CALL solve_mixed_periodic_vacuum(poisson_env, v_new, electric_enthalpy=electric_enthalpy, &
+                                       density_g=density_g)
+
+   END SUBROUTINE implicit_poisson_solver_mixed_periodic_g
+
+! **************************************************************************************************
+!> \brief  Direct solver for vacuum MIXED_PERIODIC_BC (eps = 1, P = 0):
+!>           v_free = \Delta^-1 (4 \pi \rho)
+!>           [\lambda; \eta] = R^-1 [v_D - B v_free; 1^t 4 \pi \rho / ngpts]
+!>           v = v_free - (\Delta^-1 B^t) \lambda + \eta / ngpts
+!>         This is the fixed point of the iteration in implicit_poisson_solver_mixed_periodic.
 !>         cstr_charge = B^t \lambda is materialized lazily via ps_implicit_update_cstr_charge.
 ! **************************************************************************************************
-   SUBROUTINE solve_mixed_periodic_vacuum(poisson_env, density, v_new, electric_enthalpy, &
+   SUBROUTINE solve_mixed_periodic_vacuum(poisson_env, v_new, density, electric_enthalpy, &
                                           density_g)
 
       TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
-      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: density
       TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: v_new
+      TYPE(pw_r3d_rs_type), INTENT(IN), OPTIONAL         :: density
       REAL(dp), INTENT(OUT), OPTIONAL                    :: electric_enthalpy
       TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: density_g
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_mixed_periodic_vacuum'
 
-      INTEGER                                            :: data_size, handle, ig, j, n_contacts, &
-                                                            n_tiles_tot, ng, nt, nt_tot, outp_unit
+      INTEGER                                            :: data_size, handle, ig, j, jc, &
+                                                            n_contacts, n_tiles_tot, ng, nt, &
+                                                            nt_tot, outp_unit
       INTEGER(KIND=int_8)                                :: ngpts
-      LOGICAL                                            :: need_Bxv, use_density_g
-      REAL(dp)                                           :: cstr_error, ehartree, ehartree_rho, &
-                                                            ehartree_rho_cstr, eta, eta_shift, g_avg
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_new, lambda_newNeta, v_D, w
+      LOGICAL                                            :: need_Bxv, use_density_g, use_g_only
+      REAL(dp)                                           :: c_cstr, cstr_error, e_free, ehartree, &
+                                                            ehartree_rho, ehartree_rho_cstr, eta, &
+                                                            eta_shift, g_avg, pr_im, pr_re
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, Bxv_free, e_free_buf, lambda_new, &
+                                                            lambda_newNeta, v_D, w
       REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_new1D
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(greens_fn_type), POINTER                      :: green
@@ -868,6 +993,11 @@ CONTAINS
       ps_implicit_env => poisson_env%implicit_env
       CPASSERT(ALLOCATED(ps_implicit_env%QAinvxBt))
       CPASSERT(ALLOCATED(ps_implicit_env%B_run_ptr))
+      use_g_only = .NOT. PRESENT(density)
+      IF (use_g_only) THEN
+         CPASSERT(PRESENT(density_g))
+         CPASSERT(ps_implicit_env%has_g_conj)
+      END IF
 
       ngpts = pw_grid%ngpts
       n_contacts = SIZE(ps_implicit_env%contacts)
@@ -880,7 +1010,8 @@ CONTAINS
 
       CALL get_voltage(poisson_env%parameters%dbc_params%time, ps_implicit_env%v_D, ps_implicit_env%osc_frac, &
                        ps_implicit_env%frequency, ps_implicit_env%phase, v_D)
-      ALLOCATE (Bxv(n_tiles_tot), lambda_new(n_tiles_tot), lambda_newNeta(n_tiles_tot + 1), w(n_tiles_tot + 1))
+      ALLOCATE (Bxv(n_tiles_tot), Bxv_free(n_tiles_tot), lambda_new(n_tiles_tot), &
+                lambda_newNeta(n_tiles_tot + 1), w(n_tiles_tot + 1))
 
 ! v_new = \Delta^-1 (4 \pi \rho); influence_fn = 4 \pi / G^2 already carries the 4 \pi.
 ! On orthorhombic NS-FULLSPACE, influence_fn(k) = influence_fn(-k) is real and even, so
@@ -892,6 +1023,7 @@ CONTAINS
                          (pw_grid%grid_span == FULLSPACE) .AND. &
                          pw_grid_compare(pw_grid, density_g%pw_grid)
       END IF
+      CPASSERT((.NOT. use_g_only) .OR. use_density_g)
       ng = SIZE(pw_grid%gsq)
       CALL pw_pool%create_pw(v_gs)
       IF (use_density_g) THEN
@@ -912,7 +1044,12 @@ CONTAINS
       CALL pw_pool%give_back_pw(v_gs)
 
 ! 1^t * g / ngpts with g = 4 \pi \rho
-      g_avg = fourpi*accurate_sum(density%array)/ngpts
+      IF (use_g_only) THEN
+         g_avg = 0.0_dp
+         IF (pw_grid%have_g0) g_avg = fourpi*REAL(density_g%array(1), KIND=dp)
+      ELSE
+         g_avg = fourpi*accurate_sum(density%array)/ngpts
+      END IF
       CALL pw_grid%para%group%sum(g_avg)
 
 ! B * v_free over exact-nonzero contiguous runs of B^t
@@ -924,6 +1061,7 @@ CONTAINS
          Bxv = 0.0_dp
       END IF
       CALL pw_grid%para%group%sum(Bxv)
+      Bxv_free(:) = Bxv(:)
 
 ! solve R [\lambda; \eta] = [v_D - B * v_free; 1^t * g / ngpts]
       w(:) = [v_D - Bxv, g_avg]
@@ -974,9 +1112,35 @@ CONTAINS
 ! direct-solve diagnostic output with actual constraint residual (no fabricated pres/nabs errors)
       CALL ps_implicit_output_direct(cstr_error, outp_unit)
       IF (PRESENT(electric_enthalpy)) THEN
-         ehartree_rho = 0.5_dp*accurate_sum(density%array*v_new%array)*pw_grid%dvol
-         CALL pw_grid%para%group%sum(ehartree_rho)
-         ehartree_rho_cstr = (0.5_dp*pw_grid%dvol/fourpi)*DOT_PRODUCT(lambda_new, Bxv)
+         c_cstr = 0.5_dp*pw_grid%dvol/fourpi
+         IF (use_g_only) THEN
+            ALLOCATE (e_free_buf(ng))
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(e_free_buf, density_g, green, ps_implicit_env, ng) &
+!$OMP             PRIVATE(ig, jc, pr_re, pr_im)
+            DO ig = 1, ng
+               jc = ps_implicit_env%g_conj_idx(ig)
+               pr_re = 0.5_dp*(REAL(density_g%array(ig), KIND=dp) + REAL(density_g%array(jc), KIND=dp))
+               pr_im = 0.5_dp*(AIMAG(density_g%array(ig)) - AIMAG(density_g%array(jc)))
+               e_free_buf(ig) = green%influence_fn%array(ig)*(pr_re*pr_re + pr_im*pr_im)
+            END DO
+!$OMP END PARALLEL DO
+            e_free = 0.5_dp*pw_grid%vol*accurate_sum(e_free_buf)
+            DEALLOCATE (e_free_buf)
+            CALL pw_grid%para%group%sum(e_free)
+            IF (n_tiles_tot > 0) THEN
+               ehartree_rho = e_free + c_cstr*(eta*g_avg - DOT_PRODUCT(lambda_new, Bxv_free))
+            ELSE
+               ehartree_rho = e_free + c_cstr*(eta*g_avg)
+            END IF
+         ELSE
+            ehartree_rho = 0.5_dp*accurate_sum(density%array*v_new%array)*pw_grid%dvol
+            CALL pw_grid%para%group%sum(ehartree_rho)
+         END IF
+         IF (n_tiles_tot > 0) THEN
+            ehartree_rho_cstr = c_cstr*DOT_PRODUCT(lambda_new, Bxv)
+         ELSE
+            ehartree_rho_cstr = 0.0_dp
+         END IF
          electric_enthalpy = ehartree_rho + ehartree_rho_cstr
          ehartree = ehartree_rho - ehartree_rho_cstr
          CALL ps_implicit_report_ehartree(ps_implicit_env, outp_unit, ehartree)
@@ -2022,6 +2186,8 @@ CONTAINS
             CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
             CALL build_sparse_B_runs(ps_implicit_env%Bt, ps_implicit_env%B_run_ptr, &
                                      ps_implicit_env%B_run_start, ps_implicit_env%B_run_end)
+            CALL build_g_conj_map(pw_grid_orig, ps_implicit_env%g_conj_idx, &
+                                  ps_implicit_env%has_g_conj)
          ELSE
             DEALLOCATE (QAinvxBt)
          END IF

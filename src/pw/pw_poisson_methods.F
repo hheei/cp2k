@@ -21,8 +21,10 @@ MODULE pw_poisson_methods
                       MT2D
    USE ps_implicit_methods, ONLY: implicit_poisson_solver_mixed, &
                                   implicit_poisson_solver_mixed_periodic, &
+                                  implicit_poisson_solver_mixed_periodic_g, &
                                   implicit_poisson_solver_neumann, &
                                   implicit_poisson_solver_periodic, &
+                                  ps_implicit_can_solve_mixed_periodic_g, &
                                   ps_implicit_create
    USE ps_implicit_types, ONLY: MIXED_BC, &
                                 MIXED_PERIODIC_BC, &
@@ -624,6 +626,13 @@ CONTAINS
                   END IF
 
                   #:set vout = "vhartree" if kindv == "r3d_rs" else "vhartree_rs"
+                  #:if kindd == "c1d_gs" and kindv == "r3d_rs"
+                     IF ((.NOT. PRESENT(aux_density)) .AND. &
+                         ps_implicit_can_solve_mixed_periodic_g(poisson_env, density)) THEN
+                        CALL implicit_poisson_solver_mixed_periodic_g(poisson_env, density, vhartree, &
+                                                                      electric_enthalpy=ehartree)
+                     ELSE
+                  #:endif
                   CALL pw_pool%create_pw(rhor)
                   #:if kindv != "r3d_rs"
                      CALL pw_pool%create_pw(vhartree_rs)
@@ -663,6 +672,9 @@ CONTAINS
                   CALL pw_pool%give_back_pw(rhor)
                   #:if kindv != "r3d_rs"
                      CALL pw_pool%give_back_pw(vhartree_rs)
+                  #:endif
+                  #:if kindd == "c1d_gs" and kindv == "r3d_rs"
+                     END IF
                   #:endif
 
                CASE DEFAULT

@@ -68,6 +68,9 @@ MODULE ps_implicit_types
       INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_ptr
       INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_start
       INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_end
+      ! local G-space conjugate partner map (-k mod npts) for direct G-space vacuum solve
+      LOGICAL :: has_g_conj = .FALSE.
+      INTEGER, DIMENSION(:), ALLOCATABLE :: g_conj_idx
       REAL(dp), DIMENSION(:), ALLOCATABLE :: v_D
       REAL(dp), DIMENSION(:), ALLOCATABLE :: osc_frac
       REAL(dp), DIMENSION(:), ALLOCATABLE :: frequency
@@ -137,6 +140,8 @@ CONTAINS
          IF (ALLOCATED(ps_implicit_env%B_run_ptr)) DEALLOCATE (ps_implicit_env%B_run_ptr)
          IF (ALLOCATED(ps_implicit_env%B_run_start)) DEALLOCATE (ps_implicit_env%B_run_start)
          IF (ALLOCATED(ps_implicit_env%B_run_end)) DEALLOCATE (ps_implicit_env%B_run_end)
+         IF (ALLOCATED(ps_implicit_env%g_conj_idx)) DEALLOCATE (ps_implicit_env%g_conj_idx)
+         ps_implicit_env%has_g_conj = .FALSE.
          DEALLOCATE (ps_implicit_env%QS)
          DEALLOCATE (ps_implicit_env%Rinv)
          DEALLOCATE (ps_implicit_env%v_D)
