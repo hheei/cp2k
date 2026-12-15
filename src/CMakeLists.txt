@@ -1900,7 +1900,10 @@ set_source_files_properties(${_cp2k_build_info_src}
                             PROPERTIES OBJECT_DEPENDS "${CP2K_BUILD_INFO_FILE}")
 
 if(CP2K_DATA_DIR STREQUAL "default")
+  set(_cp2k_data_install_dest "${CMAKE_INSTALL_DATAROOTDIR}/${PROJECT_NAME}/data")
   set(CP2K_DATA_DIR "${CMAKE_INSTALL_FULL_DATAROOTDIR}/${PROJECT_NAME}/data")
+else()
+  set(_cp2k_data_install_dest "${CP2K_DATA_DIR}")
 endif()
 
 target_link_libraries(cp2k PUBLIC cp2k_link_libs)
@@ -1912,7 +1915,11 @@ if(CP2K_USE_MLIR)
   set_property(
     SOURCE ${CP2K_MLIR_SRCS_CPP}
     APPEND PROPERTY OBJECT_DEPENDS "${CP2K_MLIR_ABI_HEADER}")
-  target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir>)
+  if(BUILD_SHARED_LIBS)
+    target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir>)
+  else()
+    target_link_libraries(cp2k PRIVATE cp2k::mlir)
+  endif()
 endif()
 target_compile_definitions(
   cp2k
@@ -2190,7 +2197,7 @@ install(
   INCLUDES
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/${PROJECT_NAME}")
 
-install(DIRECTORY "${CMAKE_SOURCE_DIR}/data/" DESTINATION "${CP2K_DATA_DIR}")
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/data/" DESTINATION "${_cp2k_data_install_dest}")
 
 # ##############################################################################
 # cp2kConfig.cmake, etc...
@@ -2205,10 +2212,15 @@ if(CP2K_USE_HIP)
   list(APPEND cp2k_export_libs cp2k_hip_libs)
 endif()
 
+if(CP2K_USE_MLIR AND NOT BUILD_SHARED_LIBS)
+  list(APPEND cp2k_export_libs cp2k_mlir)
+endif()
+
 install(
   TARGETS ${cp2k_export_libs}
   EXPORT cp2k_targets
-  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 
 install(
   EXPORT cp2k_targets

@@ -24,6 +24,11 @@ if(CP2K_LINK_DEPENDS_NO_SHARED AND BUILD_SHARED_LIBS)
   set(CMAKE_LINK_DEPENDS_NO_SHARED ON)
 endif()
 
+# Export compile_commands.json by default for clangd, clang-tidy, and IDE navigation.
+if(NOT DEFINED CMAKE_EXPORT_COMPILE_COMMANDS OR CMAKE_EXPORT_COMPILE_COMMANDS STREQUAL "")
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+endif()
+
 # -------------------------------------------------------------------------------------------------
 # 2. Automatic C/C++ compiler cache discovery (ccache / sccache)
 #    Fortran is intentionally excluded because ccache does not reliably cache Fortran .mod files.

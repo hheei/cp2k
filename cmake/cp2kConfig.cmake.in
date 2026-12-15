@@ -209,6 +209,9 @@ if(NOT TARGET cp2k::cp2k)
     find_dependency(TrexIO REQUIRED)
   endif()
 
+  set(CP2K_USE_TRIC @CP2K_USE_TRIC@)
+  set(CP2K_USE_MLIR @CP2K_USE_MLIR@)
+
   include("${CMAKE_CURRENT_LIST_DIR}/cp2kTargets.cmake")
 
   # Clean-up module path
