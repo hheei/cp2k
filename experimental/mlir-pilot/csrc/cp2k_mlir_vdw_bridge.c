@@ -43,8 +43,8 @@ int32_t cp2k_mlir_vdw_get_persist_thetas(void) {
 int32_t cp2k_mlir_vdw_get_batch(void) {
   if (!cp2k_mlir_vdw_is_enabled())
     return 1;
-  int b = cp2k_mlir_parse_env_int("CP2K_VDW_BATCH", 8);
-  return (b == 8 || b == 4 || b == 1) ? b : 1;
+  int b = cp2k_mlir_parse_env_int("CP2K_VDW_BATCH", 2);
+  return (b == 8 || b == 4 || b == 2 || b == 1) ? b : 1;
 }
 
 int32_t cp2k_mlir_vdw_get_layout(int32_t batch) {

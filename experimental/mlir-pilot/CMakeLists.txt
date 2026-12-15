@@ -27,6 +27,7 @@ set(_mlir_objs
     "${_mlir_ir_dir}/grid_move_center_mlir.o"
     "${_mlir_ir_dir}/grid_collocate_mlir.o"
     "${_mlir_ir_dir}/grid_integrate_mlir.o"
+    "${_mlir_ir_dir}/pw_kernels_mlir.o"
 )
 set(_mlir_build_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_mlir_kernels.sh")
 set(_mlir_deps
@@ -35,6 +36,7 @@ set(_mlir_deps
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_vdw_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_xc_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_grid_payloads.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_pw_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/multi_consumer_fusion.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/producer_consumer_fusion.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/register_tiling.mlir"
@@ -57,7 +59,7 @@ add_custom_command(
           "MCPU=${CP2K_MLIR_PILOT_MCPU}"
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
   DEPENDS ${_mlir_deps}
-  COMMENT "AOT compiling MLIR Regions 1-4 (vdW + XC GGA + Grid) kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
+  COMMENT "AOT compiling MLIR Regions 1-5 (vdW + XC GGA + Grid + PW) kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
   VERBATIM
 )
 
@@ -72,6 +74,7 @@ add_library(mlir_pilot STATIC
   csrc/cp2k_mlir_vdw_bridge.c
   csrc/cp2k_mlir_xc_bridge.c
   csrc/cp2k_mlir_grid_bridge.c
+  csrc/cp2k_mlir_pw.c
   ${_mlir_objs}
 )
 add_library(cp2k::mlir_pilot ALIAS mlir_pilot)
@@ -94,6 +97,21 @@ endif()
 
 if(TARGET OpenMP::OpenMP_C)
   target_link_libraries(mlir_pilot PRIVATE OpenMP::OpenMP_C)
+endif()
+
+if(CP2K_USE_FFTW3_)
+  target_compile_definitions(mlir_pilot PRIVATE __FFTW3)
+  target_link_libraries(mlir_pilot PRIVATE cp2k::FFTW3::fftw3)
+  if(CP2K_ENABLE_FFTW3_OPENMP_SUPPORT AND TARGET cp2k::FFTW3::fftw3_omp)
+    target_compile_definitions(mlir_pilot PRIVATE CP2K_MLIR_PW_HAVE_FFTW_THREADS)
+    target_link_libraries(mlir_pilot PRIVATE cp2k::FFTW3::fftw3_omp)
+  elseif(CP2K_ENABLE_FFTW3_THREADS_SUPPORT AND TARGET cp2k::FFTW3::fftw3_threads)
+    target_compile_definitions(mlir_pilot PRIVATE CP2K_MLIR_PW_HAVE_FFTW_THREADS)
+    target_link_libraries(mlir_pilot PRIVATE cp2k::FFTW3::fftw3_threads)
+  endif()
+elseif(CP2K_USE_FFTW3_MKL_)
+  target_compile_definitions(mlir_pilot PRIVATE __FFTW3)
+  target_include_directories(mlir_pilot PRIVATE ${CP2K_FFTW3_INCLUDE_DIRS})
 endif()
 
 find_library(_mlir_pilot_math_lib m)

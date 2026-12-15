@@ -26,8 +26,10 @@ MODULE pw_methods
    #:include "pw_types.fypp"
    USE ISO_C_BINDING, ONLY: C_DOUBLE, &
                             C_DOUBLE_COMPLEX, &
+                            C_F_POINTER, &
                             C_INT, &
-                            C_INT64_T
+                            C_INT64_T, &
+                            C_PTR
    USE cp_log_handling, ONLY: cp_logger_get_default_io_unit, &
                               cp_to_string
    USE fft_tools, ONLY: BWFFT, &
@@ -36,7 +38,8 @@ MODULE pw_methods
                         fft_c3d_buffer_get, &
                         fft_c3d_buffer_put, &
                         fft_copy_c2r, &
-                        fft_copy_r2c
+                        fft_copy_r2c, &
+                        fft_get_config
    USE kahan_sum, ONLY: accurate_dot_product, &
                         accurate_sum
    USE kinds, ONLY: dp, &
@@ -83,6 +86,9 @@ MODULE pw_methods
    PUBLIC :: pw_set, pw_truncated
    PUBLIC :: pw_scatter, pw_gather
    PUBLIC :: pw_copy_to_array, pw_copy_from_array
+#if defined(__MLIR_PILOT)
+   PUBLIC :: pw_mlir_xc_grad_spin_paired, pw_mlir_xc_div_spin_paired
+#endif
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'pw_methods'
    LOGICAL, PARAMETER, PRIVATE :: debug_this_module = .FALSE.
@@ -114,6 +120,141 @@ MODULE pw_methods
          INTEGER(KIND=C_INT), VALUE                         :: negative, has_scale
          REAL(KIND=C_DOUBLE), VALUE                         :: scale
       END SUBROUTINE cp2k_pw_scatter_map_c1d
+#if defined(__MLIR_PILOT)
+      FUNCTION cp2k_mlir_pw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_is_enabled")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_mlir_pw_is_enabled
+      FUNCTION cp2k_mlir_pw_half_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_half_is_enabled")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_mlir_pw_half_is_enabled
+      FUNCTION cp2k_mlir_pw_ray_xc_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_ray_xc_is_enabled")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_mlir_pw_ray_xc_is_enabled
+      FUNCTION cp2k_mlir_pw_plan_ensure(grid_id, nx, ny, nz, nx_loc, np, my_pos, max_nray, &
+                                        yzp, nyzray, x_start, x_cnt, grid_span, spherical, &
+                                        ngpts, g_hat, plan_style, want_half, out_is_half) &
+         RESULT(handle) BIND(C, name="cp2k_mlir_pw_plan_ensure")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: grid_id, nx, ny, nz, nx_loc, np, my_pos, max_nray
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: yzp, nyzray, x_start, x_cnt
+         INTEGER(KIND=C_INT), VALUE                         :: grid_span, spherical, ngpts
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: g_hat
+         INTEGER(KIND=C_INT), VALUE                         :: plan_style, want_half
+         INTEGER(KIND=C_INT), INTENT(OUT)                   :: out_is_half
+         INTEGER(KIND=C_INT)                                :: handle
+      END FUNCTION cp2k_mlir_pw_plan_ensure
+      SUBROUTINE cp2k_mlir_pw_get_mpi_bufs(handle, use_half, rr_buf, rr_len, sb_buf, sb_len, &
+                                           fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd) &
+         BIND(C, name="cp2k_mlir_pw_get_mpi_bufs")
+         IMPORT :: C_INT, C_INT64_T, C_PTR
+         INTEGER(KIND=C_INT), VALUE                         :: handle, use_half
+         TYPE(C_PTR), INTENT(OUT)                           :: rr_buf, sb_buf
+         INTEGER(KIND=C_INT64_T), INTENT(OUT)               :: rr_len, sb_len
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(OUT)     :: fw_sc, fw_sd, fw_rc, fw_rd
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(OUT)     :: bw_sc, bw_sd, bw_rc, bw_rd
+      END SUBROUTINE cp2k_mlir_pw_get_mpi_bufs
+      SUBROUTINE cp2k_mlir_pw_r3d_yz_fw_pack(handle, r3d) BIND(C, name="cp2k_mlir_pw_r3d_yz_fw_pack")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: r3d
+      END SUBROUTINE cp2k_mlir_pw_r3d_yz_fw_pack
+      SUBROUTINE cp2k_mlir_pw_r3d_x_fw_gather(handle, scale, pw_c1d) BIND(C, name="cp2k_mlir_pw_r3d_x_fw_gather")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         REAL(KIND=C_DOUBLE), VALUE                         :: scale
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(INOUT) :: pw_c1d
+      END SUBROUTINE cp2k_mlir_pw_r3d_x_fw_gather
+      SUBROUTINE cp2k_mlir_pw_r3d_scatter_x_bw(handle, pw_c1d) BIND(C, name="cp2k_mlir_pw_r3d_scatter_x_bw")
+         IMPORT :: C_DOUBLE_COMPLEX, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(IN) :: pw_c1d
+      END SUBROUTINE cp2k_mlir_pw_r3d_scatter_x_bw
+      SUBROUTINE cp2k_mlir_pw_r3d_yz_bw_unpack(handle, r3d) BIND(C, name="cp2k_mlir_pw_r3d_yz_bw_unpack")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: r3d
+      END SUBROUTINE cp2k_mlir_pw_r3d_yz_bw_unpack
+      SUBROUTINE cp2k_mlir_pw_c3d_yz_fw_pack(handle, c3d) BIND(C, name="cp2k_mlir_pw_c3d_yz_fw_pack")
+         IMPORT :: C_DOUBLE_COMPLEX, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(IN) :: c3d
+      END SUBROUTINE cp2k_mlir_pw_c3d_yz_fw_pack
+      SUBROUTINE cp2k_mlir_pw_c3d_x_fw(handle, gin) BIND(C, name="cp2k_mlir_pw_c3d_x_fw")
+         IMPORT :: C_DOUBLE_COMPLEX, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(INOUT) :: gin
+      END SUBROUTINE cp2k_mlir_pw_c3d_x_fw
+      SUBROUTINE cp2k_mlir_pw_c3d_x_bw(handle, gin) BIND(C, name="cp2k_mlir_pw_c3d_x_bw")
+         IMPORT :: C_DOUBLE_COMPLEX, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(IN) :: gin
+      END SUBROUTINE cp2k_mlir_pw_c3d_x_bw
+      SUBROUTINE cp2k_mlir_pw_c3d_yz_bw_unpack(handle, c3d) BIND(C, name="cp2k_mlir_pw_c3d_yz_bw_unpack")
+         IMPORT :: C_DOUBLE_COMPLEX, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(INOUT) :: c3d
+      END SUBROUTINE cp2k_mlir_pw_c3d_yz_bw_unpack
+      SUBROUTINE cp2k_mlir_pw_pair_yz_fw_pack(handle, a, b, sa, sb) BIND(C, name="cp2k_mlir_pw_pair_yz_fw_pack")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b
+         REAL(KIND=C_DOUBLE), VALUE                         :: sa, sb
+      END SUBROUTINE cp2k_mlir_pw_pair_yz_fw_pack
+      SUBROUTINE cp2k_mlir_pw_pair_scaled_yz_fw_pack(handle, a, b, scale_a, scale_b, sa, sb) &
+         BIND(C, name="cp2k_mlir_pw_pair_scaled_yz_fw_pack")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b, scale_a, scale_b
+         REAL(KIND=C_DOUBLE), VALUE                         :: sa, sb
+      END SUBROUTINE cp2k_mlir_pw_pair_scaled_yz_fw_pack
+      SUBROUTINE cp2k_mlir_pw_xc_div_post_yz_fw_pack(handle, is_first, has_tot, drho_cutoff, &
+                                                     da, na, db, nb, dt, nt, dra, drb) &
+         BIND(C, name="cp2k_mlir_pw_xc_div_post_yz_fw_pack")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle, is_first, has_tot
+         REAL(KIND=C_DOUBLE), VALUE                         :: drho_cutoff
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: da, db, dt
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: na, nb, nt, dra, drb
+      END SUBROUTINE cp2k_mlir_pw_xc_div_post_yz_fw_pack
+      SUBROUTINE cp2k_mlir_pw_ray_x_fw_store(handle, scale) BIND(C, name="cp2k_mlir_pw_ray_x_fw_store")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         REAL(KIND=C_DOUBLE), VALUE                         :: scale
+      END SUBROUTINE cp2k_mlir_pw_ray_x_fw_store
+      SUBROUTINE cp2k_mlir_pw_ray_derive_x_bw(handle, dir0, b_dir, nyq) BIND(C, name="cp2k_mlir_pw_ray_derive_x_bw")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle, dir0, nyq
+         REAL(KIND=C_DOUBLE), VALUE                         :: b_dir
+      END SUBROUTINE cp2k_mlir_pw_ray_derive_x_bw
+      SUBROUTINE cp2k_mlir_pw_ray_x_fw_derive_accum(handle, dir0, b_dir, nyq, scale, accum) &
+         BIND(C, name="cp2k_mlir_pw_ray_x_fw_derive_accum")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle, dir0, nyq, accum
+         REAL(KIND=C_DOUBLE), VALUE                         :: b_dir, scale
+      END SUBROUTINE cp2k_mlir_pw_ray_x_fw_derive_accum
+      SUBROUTINE cp2k_mlir_pw_ray_x_bw_from_store(handle) BIND(C, name="cp2k_mlir_pw_ray_x_bw_from_store")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+      END SUBROUTINE cp2k_mlir_pw_ray_x_bw_from_store
+      SUBROUTINE cp2k_mlir_pw_pair_yz_bw_unpack(handle, a, b, add_mode) BIND(C, name="cp2k_mlir_pw_pair_yz_bw_unpack")
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle, add_mode
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: a, b
+      END SUBROUTINE cp2k_mlir_pw_pair_yz_bw_unpack
+      SUBROUTINE cp2k_mlir_pw_derive_strided(ng, dir0, g3, z_in, z_out, alpha, accum) &
+         BIND(C, name="cp2k_mlir_pw_derive_strided")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: ng
+         INTEGER(KIND=C_INT), VALUE                         :: dir0, accum
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: g3
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(IN) :: z_in
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(INOUT) :: z_out
+         REAL(KIND=C_DOUBLE), VALUE                         :: alpha
+      END SUBROUTINE cp2k_mlir_pw_derive_strided
+#endif
    END INTERFACE
 
    INTERFACE pw_zero
@@ -1623,11 +1764,20 @@ CONTAINS
                                           !..transform
                                           gscale = 1.0_dp
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
+#if defined(__MLIR_PILOT)
+                                             IF (.NOT. test .AND. &
+                                                 pw_mlir_fft_c3d_c1d(FWFFT, pw1%pw_grid, c_in, grays, gscale)) THEN
+                                                CONTINUE
+                                             ELSE
+#endif
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                         pw1%pw_grid%para%bo, debug=test, &
                                                         yz_lin=pw1%pw_grid%para%yz_lin, &
                                                         yz_tile=pw1%pw_grid%para%yz_tile, scale_out=gscale)
+#if defined(__MLIR_PILOT)
+                                             END IF
+#endif
                                           ELSE
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%bo, debug=test)
@@ -1644,6 +1794,14 @@ CONTAINS
                                           IF (use_pw_gpu) THEN
                                              CALL pw_gpu_r3dc1d_3d_ps(pw1, pw2)
                                           ELSE
+#endif
+#if defined(__MLIR_PILOT)
+                                             IF (.NOT. test .AND. pw1%pw_grid%para%ray_distribution .AND. &
+                                                 pw_mlir_fft_r3d_c1d(FWFFT, pw1%pw_grid, pw1%array, pw2%array)) THEN
+                                                CALL timestop(handle)
+                                                CALL timestop(handle2)
+                                                RETURN
+                                             END IF
 #endif
                                              IF (.NOT. ps_plane_fills_grays(pw1%pw_grid, grays)) grays = z_zero
                                              gscale = 1.0_dp
@@ -1682,11 +1840,20 @@ CONTAINS
                                           c_in => pw2%array
                                           !..transform
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
+#if defined(__MLIR_PILOT)
+                                             IF (.NOT. test .AND. &
+                                                 pw_mlir_fft_c3d_c1d(BWFFT, pw1%pw_grid, c_in, grays)) THEN
+                                                CONTINUE
+                                             ELSE
+#endif
                                              CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                         pw1%pw_grid%para%bo, debug=test, &
                                                         yz_lin=pw1%pw_grid%para%yz_lin, &
                                                         yz_tile=pw1%pw_grid%para%yz_tile)
+#if defined(__MLIR_PILOT)
+                                             END IF
+#endif
                                           ELSE
                                              CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%bo, debug=test)
@@ -1699,6 +1866,14 @@ CONTAINS
                                           IF (use_pw_gpu) THEN
                                              CALL pw_gpu_c1dr3d_3d_ps(pw1, pw2)
                                           ELSE
+#endif
+#if defined(__MLIR_PILOT)
+                                             IF (.NOT. test .AND. pw1%pw_grid%para%ray_distribution .AND. &
+                                                 pw_mlir_fft_r3d_c1d(BWFFT, pw1%pw_grid, pw2%array, pw1%array)) THEN
+                                                CALL timestop(handle)
+                                                CALL timestop(handle2)
+                                                RETURN
+                                             END IF
 #endif
 !..   prepare input
                                              IF (test .AND. out_unit > 0) &
@@ -2329,6 +2504,16 @@ CONTAINS
                      CPASSERT(idir >= 1 .AND. idir <= 3)
                      CPASSERT(ASSOCIATED(pw_in%pw_grid, pw_out%pw_grid))
 
+#if defined(__MLIR_PILOT)
+                     IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. SIZE(pw_out%array) > 0) THEN
+                        CALL cp2k_mlir_pw_derive_strided(SIZE(pw_out%array, KIND=C_INT64_T), &
+                                                         INT(idir - 1, KIND=C_INT), &
+                                                         pw_out%pw_grid%g, pw_in%array, &
+                                                         pw_out%array, 1.0_dp, 0_C_INT)
+                        CALL timestop(handle)
+                        RETURN
+                     END IF
+#endif
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_in, pw_out, idir) PRIVATE(idx, g, z)
                      DO idx = 1, SIZE(pw_out%array)
                         g = pw_out%pw_grid%g(idir, idx)
@@ -2367,6 +2552,18 @@ CONTAINS
                      CPASSERT(idir >= 1 .AND. idir <= 3)
                      CPASSERT(ASSOCIATED(pw_in%pw_grid, pw_out%pw_grid))
 
+#if defined(__MLIR_PILOT)
+                     IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. SIZE(pw_out%array) > 0) THEN
+                        IF (alpha /= 0.0_dp) THEN
+                           CALL cp2k_mlir_pw_derive_strided(SIZE(pw_out%array, KIND=C_INT64_T), &
+                                                            INT(idir - 1, KIND=C_INT), &
+                                                            pw_out%pw_grid%g, pw_in%array, &
+                                                            pw_out%array, alpha, 1_C_INT)
+                        END IF
+                        CALL timestop(handle)
+                        RETURN
+                     END IF
+#endif
                      ! same branches as pw_axpy
                      IF (alpha == 1.0_dp) THEN
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_in, pw_out, idir) PRIVATE(idx, g, z)
@@ -2711,5 +2908,398 @@ CONTAINS
 !$OMP END PARALLEL DO
                      END IF
                   END SUBROUTINE pw_axpy_r1d
+
+#if defined(__MLIR_PILOT)
+! **************************************************************************************************
+!> \brief Ensure Region 5 C/FFTW3 distributed plane-FFT plan handle for a PW grid.
+!>        All eligibility checks use global grid/FFT config so MPI ranks never diverge.
+! **************************************************************************************************
+                  FUNCTION pw_mlir_plan_get(pw_grid, want_half, is_half) RESULT(plan_h)
+                     TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+                     LOGICAL, INTENT(IN)                                :: want_half
+                     INTEGER(KIND=C_INT), INTENT(OUT)                   :: is_half
+                     INTEGER(KIND=C_INT)                                :: plan_h
+
+                     INTEGER                                            :: ftype, ip, max_nray, my_pos, &
+                                                                           ngpts, np, pstyle, rp
+                     INTEGER, ALLOCATABLE, DIMENSION(:)                 :: p2p, x_cnt, x_start
+                     INTEGER(KIND=C_INT), DIMENSION(3)                  :: dummy_ghat
+                     LOGICAL                                            :: a2a_sgl
+
+                     plan_h = -1_C_INT
+                     is_half = 0_C_INT
+                     IF (cp2k_mlir_pw_is_enabled() == 0_C_INT) RETURN
+                     CALL fft_get_config(ftype=ftype, a2a_sgl=a2a_sgl, pstyle=pstyle)
+                     IF (ftype /= 3 .OR. a2a_sgl) RETURN
+                     IF (pw_grid%para%mode /= PW_MODE_DISTRIBUTED) RETURN
+                     IF (.NOT. pw_grid%para%ray_distribution) RETURN
+                     IF (pw_grid%para%group%num_pe_cart(2) /= 1) RETURN
+                     IF (.NOT. ALLOCATED(pw_grid%para%yzp) .OR. .NOT. ALLOCATED(pw_grid%para%nyzray)) RETURN
+                     IF (INT(pw_grid%npts(2), KIND=int_8)*INT(pw_grid%npts(3), KIND=int_8) > &
+                         INT(HUGE(0), KIND=int_8)/2_int_8) RETURN
+                     IF (INT(pw_grid%npts(1), KIND=int_8)*INT(MAXVAL(pw_grid%para%nyzray), KIND=int_8) > &
+                         INT(HUGE(0), KIND=int_8)/2_int_8) RETURN
+
+                     np = pw_grid%para%group%num_pe
+                     my_pos = pw_grid%para%group%mepos
+                     max_nray = SIZE(pw_grid%para%yzp, 2)
+                     ngpts = SIZE(pw_grid%gsq)
+                     ALLOCATE (p2p(0:np - 1), x_start(0:np - 1), x_cnt(0:np - 1))
+                     CALL pw_grid%para%group%rank_compare(pw_grid%para%group, p2p)
+                     DO ip = 0, np - 1
+                        rp = p2p(ip)
+                        x_start(ip) = pw_grid%para%bo(1, 1, rp, 2) - 1
+                        x_cnt(ip) = pw_grid%para%bo(2, 1, rp, 2) - pw_grid%para%bo(1, 1, rp, 2) + 1
+                     END DO
+
+                     dummy_ghat = 0_C_INT
+                     IF (ngpts > 0 .AND. ALLOCATED(pw_grid%g_hat)) THEN
+                        plan_h = cp2k_mlir_pw_plan_ensure( &
+                                 INT(pw_grid%id_nr, KIND=C_INT), &
+                                 INT(pw_grid%npts(1), KIND=C_INT), INT(pw_grid%npts(2), KIND=C_INT), &
+                                 INT(pw_grid%npts(3), KIND=C_INT), INT(pw_grid%npts_local(1), KIND=C_INT), &
+                                 INT(np, KIND=C_INT), INT(my_pos, KIND=C_INT), INT(max_nray, KIND=C_INT), &
+                                 pw_grid%para%yzp, pw_grid%para%nyzray, x_start, x_cnt, &
+                                 INT(pw_grid%grid_span, KIND=C_INT), &
+                                 MERGE(1_C_INT, 0_C_INT, pw_grid%spherical), &
+                                 INT(ngpts, KIND=C_INT), pw_grid%g_hat, INT(pstyle, KIND=C_INT), &
+                                 MERGE(1_C_INT, 0_C_INT, want_half .AND. cp2k_mlir_pw_half_is_enabled() /= 0_C_INT), &
+                                 is_half)
+                     ELSE
+                        plan_h = cp2k_mlir_pw_plan_ensure( &
+                                 INT(pw_grid%id_nr, KIND=C_INT), &
+                                 INT(pw_grid%npts(1), KIND=C_INT), INT(pw_grid%npts(2), KIND=C_INT), &
+                                 INT(pw_grid%npts(3), KIND=C_INT), INT(pw_grid%npts_local(1), KIND=C_INT), &
+                                 INT(np, KIND=C_INT), INT(my_pos, KIND=C_INT), INT(max_nray, KIND=C_INT), &
+                                 pw_grid%para%yzp, pw_grid%para%nyzray, x_start, x_cnt, &
+                                 INT(pw_grid%grid_span, KIND=C_INT), &
+                                 MERGE(1_C_INT, 0_C_INT, pw_grid%spherical), &
+                                 0_C_INT, dummy_ghat, INT(pstyle, KIND=C_INT), &
+                                 MERGE(1_C_INT, 0_C_INT, want_half .AND. cp2k_mlir_pw_half_is_enabled() /= 0_C_INT), &
+                                 is_half)
+                     END IF
+                     DEALLOCATE (p2p, x_start, x_cnt)
+                  END FUNCTION pw_mlir_plan_get
+
+! **************************************************************************************************
+!> \brief Region 5 distributed real 3D FFT (true 2x1D R2C/C2R + half-Z MPI/X-FFT + fused gather/scatter).
+! **************************************************************************************************
+                  FUNCTION pw_mlir_fft_r3d_c1d(fsign, pw_grid, r3d, pw_c1d) RESULT(done)
+                     INTEGER, INTENT(IN)                                :: fsign
+                     TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+                     REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+                        INTENT(INOUT)                                   :: r3d
+                     COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+                        INTENT(INOUT)                                   :: pw_c1d
+                     LOGICAL                                            :: done
+
+                     CHARACTER(len=*), PARAMETER                        :: routineN = 'fft3d_ps_mlir_r2c'
+
+                     COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+                        POINTER                                         :: rr_f, sb_f
+                     COMPLEX(KIND=dp), DIMENSION(1)                     :: dummy_c
+                     INTEGER                                            :: handle, np
+                     INTEGER(KIND=C_INT)                                :: is_half, plan_h
+                     INTEGER(KIND=C_INT64_T)                            :: rr_len, sb_len
+                     INTEGER(KIND=C_INT), ALLOCATABLE, DIMENSION(:)     :: bw_rc, bw_rd, bw_sc, bw_sd, &
+                                                                           fw_rc, fw_rd, fw_sc, fw_sd
+                     REAL(KIND=dp)                                      :: norm
+                     REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
+                     TYPE(C_PTR)                                        :: rr_ptr, sb_ptr
+
+                     done = .FALSE.
+                     IF (SIZE(r3d, 2) /= pw_grid%npts(2) .OR. SIZE(r3d, 3) /= pw_grid%npts(3)) RETURN
+                     plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
+                     IF (plan_h < 0_C_INT) RETURN
+
+                     CALL timeset(routineN, handle)
+                     np = pw_grid%para%group%num_pe
+                     ALLOCATE (fw_sc(0:np - 1), fw_sd(0:np - 1), fw_rc(0:np - 1), fw_rd(0:np - 1), &
+                               bw_sc(0:np - 1), bw_sd(0:np - 1), bw_rc(0:np - 1), bw_rd(0:np - 1))
+                     CALL cp2k_mlir_pw_get_mpi_bufs(plan_h, is_half, rr_ptr, rr_len, sb_ptr, sb_len, &
+                                                    fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd)
+                     CALL C_F_POINTER(rr_ptr, rr_f, [rr_len])
+                     CALL C_F_POINTER(sb_ptr, sb_f, [sb_len])
+
+                     dummy_r = 0.0_dp
+                     dummy_c = z_zero
+                     IF (fsign == FWFFT) THEN
+                        norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
+                        IF (SIZE(r3d) > 0) THEN
+                           CALL cp2k_mlir_pw_r3d_yz_fw_pack(plan_h, r3d)
+                        ELSE
+                           CALL cp2k_mlir_pw_r3d_yz_fw_pack(plan_h, dummy_r)
+                        END IF
+                        CALL pw_grid%para%group%alltoall(rr_f, fw_sc, fw_sd, sb_f, fw_rc, fw_rd)
+                        IF (SIZE(pw_c1d) > 0) THEN
+                           CALL cp2k_mlir_pw_r3d_x_fw_gather(plan_h, norm, pw_c1d)
+                        ELSE
+                           CALL cp2k_mlir_pw_r3d_x_fw_gather(plan_h, norm, dummy_c)
+                        END IF
+                     ELSE
+                        IF (SIZE(pw_c1d) > 0) THEN
+                           CALL cp2k_mlir_pw_r3d_scatter_x_bw(plan_h, pw_c1d)
+                        ELSE
+                           CALL cp2k_mlir_pw_r3d_scatter_x_bw(plan_h, dummy_c)
+                        END IF
+                        CALL pw_grid%para%group%alltoall(sb_f, bw_sc, bw_sd, rr_f, bw_rc, bw_rd)
+                        IF (SIZE(r3d) > 0) THEN
+                           CALL cp2k_mlir_pw_r3d_yz_bw_unpack(plan_h, r3d)
+                        ELSE
+                           CALL cp2k_mlir_pw_r3d_yz_bw_unpack(plan_h, dummy_r)
+                        END IF
+                     END IF
+
+                     DEALLOCATE (fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd)
+                     done = .TRUE.
+                     CALL timestop(handle)
+                  END FUNCTION pw_mlir_fft_r3d_c1d
+
+! **************************************************************************************************
+!> \brief Region 5 distributed complex 3D FFT (cache-local 2x1D C2C + adaptive X-FFT).
+! **************************************************************************************************
+                  FUNCTION pw_mlir_fft_c3d_c1d(fsign, pw_grid, c3d, gin, scale_out) RESULT(done)
+                     INTEGER, INTENT(IN)                                :: fsign
+                     TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+                     COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+                        INTENT(INOUT)                                   :: c3d
+                     COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
+                        INTENT(INOUT)                                   :: gin
+                     REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: scale_out
+                     LOGICAL                                            :: done
+
+                     CHARACTER(len=*), PARAMETER                        :: routineN = 'fft3d_ps_mlir_c2c'
+
+                     COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+                        POINTER                                         :: rr_f, sb_f
+                     COMPLEX(KIND=dp), DIMENSION(1)                     :: dummy_c
+                     INTEGER                                            :: handle, np
+                     INTEGER(KIND=C_INT)                                :: is_half, plan_h
+                     INTEGER(KIND=C_INT64_T)                            :: rr_len, sb_len
+                     INTEGER(KIND=C_INT), ALLOCATABLE, DIMENSION(:)     :: bw_rc, bw_rd, bw_sc, bw_sd, &
+                                                                           fw_rc, fw_rd, fw_sc, fw_sd
+                     TYPE(C_PTR)                                        :: rr_ptr, sb_ptr
+
+                     done = .FALSE.
+                     IF (SIZE(c3d, 2) /= pw_grid%npts(2) .OR. SIZE(c3d, 3) /= pw_grid%npts(3)) RETURN
+                     IF (SIZE(gin, 1) /= pw_grid%npts(1)) RETURN
+                     plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
+                     IF (plan_h < 0_C_INT) RETURN
+
+                     CALL timeset(routineN, handle)
+                     np = pw_grid%para%group%num_pe
+                     ALLOCATE (fw_sc(0:np - 1), fw_sd(0:np - 1), fw_rc(0:np - 1), fw_rd(0:np - 1), &
+                               bw_sc(0:np - 1), bw_sd(0:np - 1), bw_rc(0:np - 1), bw_rd(0:np - 1))
+                     CALL cp2k_mlir_pw_get_mpi_bufs(plan_h, 0_C_INT, rr_ptr, rr_len, sb_ptr, sb_len, &
+                                                    fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd)
+                     CALL C_F_POINTER(rr_ptr, rr_f, [rr_len])
+                     CALL C_F_POINTER(sb_ptr, sb_f, [sb_len])
+
+                     dummy_c = z_zero
+                     IF (fsign == FWFFT) THEN
+                        IF (PRESENT(scale_out)) THEN
+                           scale_out = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
+                        END IF
+                        IF (SIZE(c3d) > 0) THEN
+                           CALL cp2k_mlir_pw_c3d_yz_fw_pack(plan_h, c3d)
+                        ELSE
+                           CALL cp2k_mlir_pw_c3d_yz_fw_pack(plan_h, dummy_c)
+                        END IF
+                        CALL pw_grid%para%group%alltoall(rr_f, fw_sc, fw_sd, sb_f, fw_rc, fw_rd)
+                        IF (SIZE(gin) > 0) THEN
+                           CALL cp2k_mlir_pw_c3d_x_fw(plan_h, gin)
+                        ELSE
+                           CALL cp2k_mlir_pw_c3d_x_fw(plan_h, dummy_c)
+                        END IF
+                     ELSE
+                        IF (SIZE(gin) > 0) THEN
+                           CALL cp2k_mlir_pw_c3d_x_bw(plan_h, gin)
+                        ELSE
+                           CALL cp2k_mlir_pw_c3d_x_bw(plan_h, dummy_c)
+                        END IF
+                        CALL pw_grid%para%group%alltoall(sb_f, bw_sc, bw_sd, rr_f, bw_rc, bw_rd)
+                        IF (SIZE(c3d) > 0) THEN
+                           CALL cp2k_mlir_pw_c3d_yz_bw_unpack(plan_h, c3d)
+                        ELSE
+                           CALL cp2k_mlir_pw_c3d_yz_bw_unpack(plan_h, dummy_c)
+                        END IF
+                     END IF
+
+                     DEALLOCATE (fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd)
+                     done = .TRUE.
+                     CALL timestop(handle)
+                  END FUNCTION pw_mlir_fft_c3d_c1d
+
+! **************************************************************************************************
+!> \brief Region 5 fused ray-space spin-paired XC gradient (zero tmp_c/tmp_g/z_g/gather/scatter!).
+! **************************************************************************************************
+                  FUNCTION pw_mlir_xc_grad_spin_paired(pw_grid, rho_ra, rho_rb, b_vec, nyq, &
+                                                       drho_a, drho_b) RESULT(done)
+                     TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+                     TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_ra, rho_rb
+                     REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: b_vec
+                     INTEGER, DIMENSION(3), INTENT(IN)                  :: nyq
+                     TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(INOUT)  :: drho_a, drho_b
+                     LOGICAL                                            :: done
+
+                     CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_mlir_xc_grad_ray'
+
+                     COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+                        POINTER                                         :: rr_f, sb_f
+                     INTEGER                                            :: handle, idir, np
+                     INTEGER(KIND=C_INT)                                :: is_half, plan_h
+                     INTEGER(KIND=C_INT64_T)                            :: rr_len, sb_len
+                     INTEGER(KIND=C_INT), ALLOCATABLE, DIMENSION(:)     :: bw_rc, bw_rd, bw_sc, bw_sd, &
+                                                                           fw_rc, fw_rd, fw_sc, fw_sd
+                     REAL(KIND=dp)                                      :: norm
+                     REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
+                     TYPE(C_PTR)                                        :: rr_ptr, sb_ptr
+
+                     done = .FALSE.
+                     IF (cp2k_mlir_pw_ray_xc_is_enabled() == 0_C_INT) RETURN
+                     IF (pw_grid%grid_span /= FULLSPACE .OR. pw_grid%spherical) RETURN
+                     IF (SIZE(rho_ra%array, 2) /= pw_grid%npts(2) .OR. SIZE(rho_ra%array, 3) /= pw_grid%npts(3)) RETURN
+                     plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
+                     IF (plan_h < 0_C_INT) RETURN
+
+                     CALL timeset(routineN, handle)
+                     np = pw_grid%para%group%num_pe
+                     ALLOCATE (fw_sc(0:np - 1), fw_sd(0:np - 1), fw_rc(0:np - 1), fw_rd(0:np - 1), &
+                               bw_sc(0:np - 1), bw_sd(0:np - 1), bw_rc(0:np - 1), bw_rd(0:np - 1))
+                     CALL cp2k_mlir_pw_get_mpi_bufs(plan_h, 0_C_INT, rr_ptr, rr_len, sb_ptr, sb_len, &
+                                                    fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd)
+                     CALL C_F_POINTER(rr_ptr, rr_f, [rr_len])
+                     CALL C_F_POINTER(sb_ptr, sb_f, [sb_len])
+
+                     dummy_r = 0.0_dp
+                     norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
+                     IF (SIZE(rho_ra%array) > 0) THEN
+                        CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, rho_ra%array, rho_rb%array, 1.0_dp, 1.0_dp)
+                     ELSE
+                        CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, dummy_r, dummy_r, 1.0_dp, 1.0_dp)
+                     END IF
+                     CALL pw_grid%para%group%alltoall(rr_f, fw_sc, fw_sd, sb_f, fw_rc, fw_rd)
+                     CALL cp2k_mlir_pw_ray_x_fw_store(plan_h, norm)
+
+                     DO idir = 1, 3
+                        CALL cp2k_mlir_pw_ray_derive_x_bw(plan_h, INT(idir - 1, KIND=C_INT), &
+                                                          b_vec(idir), INT(nyq(idir), KIND=C_INT))
+                        CALL pw_grid%para%group%alltoall(sb_f, bw_sc, bw_sd, rr_f, bw_rc, bw_rd)
+                        IF (SIZE(drho_a(idir)%array) > 0) THEN
+                           CALL cp2k_mlir_pw_pair_yz_bw_unpack(plan_h, drho_a(idir)%array, &
+                                                               drho_b(idir)%array, 0_C_INT)
+                        ELSE
+                           CALL cp2k_mlir_pw_pair_yz_bw_unpack(plan_h, dummy_r, dummy_r, 0_C_INT)
+                        END IF
+                     END DO
+
+                     DEALLOCATE (fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd)
+                     done = .TRUE.
+                     CALL timestop(handle)
+                  END FUNCTION pw_mlir_xc_grad_spin_paired
+
+! **************************************************************************************************
+!> \brief Region 5 fused ray-space spin-paired XC divergence (plain, scaled, or post-LibXC LSD).
+! **************************************************************************************************
+                  FUNCTION pw_mlir_xc_div_spin_paired(pw_grid, mode, b_vec, nyq, &
+                                                      a1, a2, a3, b1, b2, b3, sa, sb, &
+                                                      vxc_a, vxc_b, &
+                                                      scale_a, scale_b, &
+                                                      has_tot, drho_cutoff, &
+                                                      da, na, db, nb, dt, nt) RESULT(done)
+                     TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+                     INTEGER, INTENT(IN)                                :: mode
+                     REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: b_vec
+                     INTEGER, DIMENSION(3), INTENT(IN)                  :: nyq
+                     REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+                        INTENT(IN)                                      :: a1, a2, a3, b1, b2, b3
+                     REAL(KIND=dp), INTENT(IN)                          :: sa, sb
+                     TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: vxc_a, vxc_b
+                     REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+                        INTENT(IN), OPTIONAL                            :: scale_a, scale_b
+                     LOGICAL, INTENT(IN), OPTIONAL                      :: has_tot
+                     REAL(KIND=dp), INTENT(IN), OPTIONAL                :: drho_cutoff
+                     REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+                        INTENT(INOUT), OPTIONAL                         :: da, db, dt
+                     REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+                        INTENT(IN), OPTIONAL                            :: na, nb, nt
+                     LOGICAL                                            :: done
+
+                     CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_mlir_xc_div_ray'
+
+                     COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+                        POINTER                                         :: rr_f, sb_f
+                     INTEGER                                            :: handle, idir, np
+                     INTEGER(KIND=C_INT)                                :: is_half, plan_h, tot_flag
+                     INTEGER(KIND=C_INT64_T)                            :: rr_len, sb_len
+                     INTEGER(KIND=C_INT), ALLOCATABLE, DIMENSION(:)     :: bw_rc, bw_rd, bw_sc, bw_sd, &
+                                                                           fw_rc, fw_rd, fw_sc, fw_sd
+                     REAL(KIND=dp)                                      :: cut, norm
+                     REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
+                     TYPE(C_PTR)                                        :: rr_ptr, sb_ptr
+
+                     done = .FALSE.
+                     IF (cp2k_mlir_pw_ray_xc_is_enabled() == 0_C_INT) RETURN
+                     IF (pw_grid%grid_span /= FULLSPACE .OR. pw_grid%spherical) RETURN
+                     IF (SIZE(vxc_a%array, 2) /= pw_grid%npts(2) .OR. SIZE(vxc_a%array, 3) /= pw_grid%npts(3)) RETURN
+                     plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
+                     IF (plan_h < 0_C_INT) RETURN
+
+                     CALL timeset(routineN, handle)
+                     np = pw_grid%para%group%num_pe
+                     ALLOCATE (fw_sc(0:np - 1), fw_sd(0:np - 1), fw_rc(0:np - 1), fw_rd(0:np - 1), &
+                               bw_sc(0:np - 1), bw_sd(0:np - 1), bw_rc(0:np - 1), bw_rd(0:np - 1))
+                     CALL cp2k_mlir_pw_get_mpi_bufs(plan_h, 0_C_INT, rr_ptr, rr_len, sb_ptr, sb_len, &
+                                                    fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd)
+                     CALL C_F_POINTER(rr_ptr, rr_f, [rr_len])
+                     CALL C_F_POINTER(sb_ptr, sb_f, [sb_len])
+
+                     dummy_r = 0.0_dp
+                     norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
+                     tot_flag = 0_C_INT
+                     cut = 0.0_dp
+                     IF (PRESENT(has_tot)) tot_flag = MERGE(1_C_INT, 0_C_INT, has_tot)
+                     IF (PRESENT(drho_cutoff)) cut = drho_cutoff
+
+                     DO idir = 1, 3
+                        IF (SIZE(vxc_a%array) > 0) THEN
+                           IF (mode == 0) THEN
+                              IF (idir == 1) CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, a1, b1, sa, sb)
+                              IF (idir == 2) CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, a2, b2, sa, sb)
+                              IF (idir == 3) CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, a3, b3, sa, sb)
+                           ELSE IF (mode == 1) THEN
+                              IF (idir == 1) CALL cp2k_mlir_pw_pair_scaled_yz_fw_pack(plan_h, a1, b1, scale_a, scale_b, sa, sb)
+                              IF (idir == 2) CALL cp2k_mlir_pw_pair_scaled_yz_fw_pack(plan_h, a2, b2, scale_a, scale_b, sa, sb)
+                              IF (idir == 3) CALL cp2k_mlir_pw_pair_scaled_yz_fw_pack(plan_h, a3, b3, scale_a, scale_b, sa, sb)
+                           ELSE
+                              IF (idir == 1) CALL cp2k_mlir_pw_xc_div_post_yz_fw_pack( &
+                                 plan_h, 1_C_INT, tot_flag, cut, da, na, db, nb, dt, nt, a1, b1)
+                              IF (idir == 2) CALL cp2k_mlir_pw_xc_div_post_yz_fw_pack( &
+                                 plan_h, 0_C_INT, tot_flag, cut, da, na, db, nb, dt, nt, a2, b2)
+                              IF (idir == 3) CALL cp2k_mlir_pw_xc_div_post_yz_fw_pack( &
+                                 plan_h, 0_C_INT, tot_flag, cut, da, na, db, nb, dt, nt, a3, b3)
+                           END IF
+                        ELSE
+                           CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, dummy_r, dummy_r, 1.0_dp, 1.0_dp)
+                        END IF
+                        CALL pw_grid%para%group%alltoall(rr_f, fw_sc, fw_sd, sb_f, fw_rc, fw_rd)
+                        CALL cp2k_mlir_pw_ray_x_fw_derive_accum( &
+                           plan_h, INT(idir - 1, KIND=C_INT), b_vec(idir), INT(nyq(idir), KIND=C_INT), &
+                           norm, MERGE(1_C_INT, 0_C_INT, idir > 1))
+                     END DO
+
+                     CALL cp2k_mlir_pw_ray_x_bw_from_store(plan_h)
+                     CALL pw_grid%para%group%alltoall(sb_f, bw_sc, bw_sd, rr_f, bw_rc, bw_rd)
+                     IF (SIZE(vxc_a%array) > 0) THEN
+                        CALL cp2k_mlir_pw_pair_yz_bw_unpack(plan_h, vxc_a%array, vxc_b%array, 1_C_INT)
+                     ELSE
+                        CALL cp2k_mlir_pw_pair_yz_bw_unpack(plan_h, dummy_r, dummy_r, 1_C_INT)
+                     END IF
+
+                     DEALLOCATE (fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd)
+                     done = .TRUE.
+                     CALL timestop(handle)
+                  END FUNCTION pw_mlir_xc_div_spin_paired
+#endif
 
                   END MODULE pw_methods

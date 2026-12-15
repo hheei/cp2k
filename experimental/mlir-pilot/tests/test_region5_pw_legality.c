@@ -1,0 +1,557 @@
+/*----------------------------------------------------------------------------*/
+/*  CP2K MLIR Pilot — Region 5 Standalone ASan + UBSan Legality Test          */
+/*  Simulates np=4 distributed plane-decomposed MPI_Alltoallv in memory and   */
+/*  validates every Region 5 kernel bit-for-bit (<1e-12) against 3D FFTW3:    */
+/*    1. HALFSPACE r3d <-> c1d (even, odd, mixed, spherical, non-Hermitian)   */
+/*    2. Paired NS-FULLSPACE r3d <-> c1d (is_half=1, incl. anti-Hermitian!)   */
+/*    3. Unpaired NS-FULLSPACE fallback (is_half=0, incl. anti-Hermitian!)    */
+/*    4. Complex c3d <-> c1d (plane-local 2x1D C2C + B=8 X-FFT)               */
+/*    5. Fused Ray-Space Spin-Paired XC Gradient & Divergence (MLIR kernels)  */
+/*    6. MLIR G-space derive + RS<->PW 3D box/halo kernels + 0-leak finalize  */
+/*----------------------------------------------------------------------------*/
+#include "cp2k_mlir_pw.h"
+
+#include <fftw3.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NP 4
+#define PW_HALFSPACE 211
+#define PW_FULLSPACE 212
+#define TWOPI 6.283185307179586476925286766559
+
+static double max_abs_diff(const double *a, const double *b, int64_t n) {
+  double m = 0.0;
+  for (int64_t i = 0; i < n; i++) {
+    double d = fabs(a[i] - b[i]);
+    if (d > m) m = d;
+  }
+  return m;
+}
+
+typedef struct {
+  int32_t nx, ny, nz, grid_span, spherical;
+  int32_t x_start[NP], x_cnt[NP];
+  int32_t max_nray;
+  int32_t nyzray[NP];
+  int32_t *yzp; /* [NP * max_nray * 2] */
+  int32_t ngpts[NP];
+  int32_t *g_hat[NP]; /* [3 * ngpts[ip]] */
+  int32_t handles[NP];
+  int32_t is_half[NP];
+} sim_grid_t;
+
+static void build_sim_grid(sim_grid_t *g, int32_t grid_id,
+                           int32_t nx, int32_t ny, int32_t nz,
+                           int32_t grid_span, int32_t spherical,
+                           int32_t pair_full, int32_t want_half) {
+  memset(g, 0, sizeof(*g));
+  g->nx = nx; g->ny = ny; g->nz = nz;
+  g->grid_span = grid_span; g->spherical = spherical;
+
+  int32_t cur = 0;
+  for (int ip = 0; ip < NP; ip++) {
+    int32_t cnt = nx / NP + (ip < (nx % NP) ? 1 : 0);
+    g->x_start[ip] = cur;
+    g->x_cnt[ip] = cnt;
+    cur += cnt;
+  }
+
+  int32_t lbx = -(nx / 2), ubx = lbx + nx - 1;
+  int32_t lby = -(ny / 2), uby = lby + ny - 1;
+  int32_t lbz = -(nz / 2), ubz = lbz + nz - 1;
+  double r2_cut = 0.22 * (double)(nx * nx + ny * ny + nz * nz) / 3.0;
+
+  int32_t *owner = (int32_t *)malloc((size_t)(ny * nz) * sizeof(int32_t));
+  int32_t *mask = (int32_t *)calloc((size_t)(ny * nz), sizeof(int32_t));
+  for (int k = 0; k < ny * nz; k++) owner[k] = -1;
+
+  /* Mark active (iy0, iz0) rays matching CP2K pw_grid_count + pw_grid_remap */
+  for (int n = lbz; n <= (grid_span == PW_HALFSPACE ? 0 : ubz); n++) {
+    int iz0 = (n >= 0) ? n : (n + nz);
+    int izc = (iz0 == 0) ? 0 : (nz - iz0);
+    for (int m = lby; m <= uby; m++) {
+      int iy0 = (m >= 0) ? m : (m + ny);
+      int iyc = (iy0 == 0) ? 0 : (ny - iy0);
+      for (int l = lbx; l <= ubx; l++) {
+        if (grid_span == PW_HALFSPACE && n == 0 && (m > 0 || (m == 0 && l > 0))) continue;
+        if (spherical && (double)(l * l + m * m + n * n) > r2_cut) continue;
+        mask[iz0 * ny + iy0]++;
+        if (grid_span == PW_HALFSPACE) mask[izc * ny + iyc]++;
+      }
+    }
+  }
+
+  /* Distribute rays round-robin (paired if HALFSPACE or pair_full) */
+  int rr = 0;
+  for (int iz0 = 0; iz0 < nz; iz0++) {
+    for (int iy0 = 0; iy0 < ny; iy0++) {
+      if (mask[iz0 * ny + iy0] == 0 || owner[iz0 * ny + iy0] >= 0) continue;
+      int ip = (rr++) % NP;
+      owner[iz0 * ny + iy0] = ip;
+      if (grid_span == PW_HALFSPACE || pair_full) {
+        int iyc = (iy0 == 0) ? 0 : (ny - iy0);
+        int izc = (iz0 == 0) ? 0 : (nz - iz0);
+        if (mask[izc * ny + iyc] > 0) owner[izc * ny + iyc] = ip;
+      }
+    }
+  }
+
+  g->max_nray = 0;
+  for (int ip = 0; ip < NP; ip++) g->nyzray[ip] = 0;
+  for (int k = 0; k < ny * nz; k++) {
+    if (owner[k] >= 0) g->nyzray[owner[k]]++;
+  }
+  for (int ip = 0; ip < NP; ip++) {
+    if (g->nyzray[ip] > g->max_nray) g->max_nray = g->nyzray[ip];
+  }
+  g->yzp = (int32_t *)calloc((size_t)(NP * g->max_nray * 2), sizeof(int32_t));
+  int cnt[NP] = {0};
+  for (int iz0 = 0; iz0 < nz; iz0++) {
+    for (int iy0 = 0; iy0 < ny; iy0++) {
+      int ip = owner[iz0 * ny + iy0];
+      if (ip >= 0) {
+        int ir = cnt[ip]++;
+        g->yzp[2 * (ip * g->max_nray + ir) + 0] = iy0 + 1;
+        g->yzp[2 * (ip * g->max_nray + ir) + 1] = iz0 + 1;
+      }
+    }
+  }
+
+  /* Build g_hat per rank */
+  for (int ip = 0; ip < NP; ip++) {
+    int32_t cap = nx * ny * nz;
+    g->g_hat[ip] = (int32_t *)malloc((size_t)(3 * cap) * sizeof(int32_t));
+    int32_t ng = 0;
+    for (int n = lbz; n <= (grid_span == PW_HALFSPACE ? 0 : ubz); n++) {
+      int iz0 = (n >= 0) ? n : (n + nz);
+      for (int m = lby; m <= uby; m++) {
+        int iy0 = (m >= 0) ? m : (m + ny);
+        if (owner[iz0 * ny + iy0] != ip) continue;
+        for (int l = lbx; l <= ubx; l++) {
+          if (grid_span == PW_HALFSPACE && n == 0 && (m > 0 || (m == 0 && l > 0))) continue;
+          if (spherical && (double)(l * l + m * m + n * n) > r2_cut) continue;
+          g->g_hat[ip][3 * ng + 0] = l;
+          g->g_hat[ip][3 * ng + 1] = m;
+          g->g_hat[ip][3 * ng + 2] = n;
+          ng++;
+        }
+      }
+    }
+    g->ngpts[ip] = ng;
+  }
+
+  for (int ip = 0; ip < NP; ip++) {
+    g->handles[ip] = cp2k_mlir_pw_plan_ensure(
+        grid_id * 10 + ip, nx, ny, nz, g->x_cnt[ip], NP, ip, g->max_nray,
+        g->yzp, g->nyzray, g->x_start, g->x_cnt, grid_span, spherical,
+        g->ngpts[ip], g->g_hat[ip], 1, want_half, &g->is_half[ip]);
+    if (g->handles[ip] < 0) {
+      fprintf(stderr, "FAIL: plan_ensure returned -1\n");
+      exit(1);
+    }
+  }
+  free(owner);
+  free(mask);
+}
+
+static void free_sim_grid(sim_grid_t *g) {
+  free(g->yzp);
+  for (int ip = 0; ip < NP; ip++) free(g->g_hat[ip]);
+}
+
+/* Simulate exact MPI_Alltoallv across NP ranks (dir=0: FW rr->sb, dir=1: BW sb->rr) */
+static void sim_alltoallv(const sim_grid_t *g, int use_half, int dir) {
+  void *rr[NP], *sb[NP];
+  int64_t rr_len[NP], sb_len[NP];
+  int32_t fsc[NP][NP], fsd[NP][NP], frc[NP][NP], frd[NP][NP];
+  int32_t bsc[NP][NP], bsd[NP][NP], brc[NP][NP], brd[NP][NP];
+  for (int ip = 0; ip < NP; ip++) {
+    cp2k_mlir_pw_get_mpi_bufs(g->handles[ip], use_half, &rr[ip], &rr_len[ip],
+                              &sb[ip], &sb_len[ip], fsc[ip], fsd[ip], frc[ip],
+                              frd[ip], bsc[ip], bsd[ip], brc[ip], brd[ip]);
+  }
+  for (int src = 0; src < NP; src++) {
+    for (int dst = 0; dst < NP; dst++) {
+      if (dir == 0) {
+        if (fsc[src][dst] != frc[dst][src]) {
+          fprintf(stderr, "FAIL: FW count mismatch %d vs %d\n", fsc[src][dst], frc[dst][src]);
+          exit(1);
+        }
+        memcpy((fftw_complex *)sb[dst] + frd[dst][src],
+               (const fftw_complex *)rr[src] + fsd[src][dst],
+               (size_t)fsc[src][dst] * sizeof(fftw_complex));
+      } else {
+        if (bsc[src][dst] != brc[dst][src]) {
+          fprintf(stderr, "FAIL: BW count mismatch %d vs %d\n", bsc[src][dst], brc[dst][src]);
+          exit(1);
+        }
+        memcpy((fftw_complex *)rr[dst] + brd[dst][src],
+               (const fftw_complex *)sb[src] + bsd[src][dst],
+               (size_t)bsc[src][dst] * sizeof(fftw_complex));
+      }
+    }
+  }
+}
+
+static void test_real_case(const char *label, int grid_id,
+                           int nx, int ny, int nz, int grid_span,
+                           int spherical, int pair_full, int want_half) {
+  sim_grid_t g;
+  build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, spherical, pair_full, want_half);
+  const int64_t ntot = (int64_t)nx * ny * nz;
+  const double scale = 1.0 / (double)ntot;
+
+  /* 1. Build real 3D field & compute reference 3D FFTW3 (note row-major C [iz][iy][ix]) */
+  double *r_full = (double *)malloc((size_t)ntot * sizeof(double));
+  fftw_complex *c_in = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  fftw_complex *c_ref = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  for (int iz = 0; iz < nz; iz++)
+    for (int iy = 0; iy < ny; iy++)
+      for (int ix = 0; ix < nx; ix++) {
+        int64_t idx = ((int64_t)iz * ny + iy) * nx + ix;
+        double v = sin(0.31 * ix + 0.17 * iy - 0.23 * iz) + 0.4 * cos(0.7 * ix * iy + 0.11 * iz);
+        r_full[idx] = v;
+        c_in[idx][0] = v; c_in[idx][1] = 0.0;
+      }
+  fftw_plan p3fw = fftw_plan_dft_3d(nz, ny, nx, c_in, c_ref, FFTW_FORWARD, FFTW_ESTIMATE);
+  fftw_execute(p3fw);
+
+  /* Split r_full into rank slabs & run Region 5 FWFFT */
+  double *r_loc[NP], *pw_loc[NP];
+  for (int ip = 0; ip < NP; ip++) {
+    int nxl = g.x_cnt[ip];
+    r_loc[ip] = (double *)malloc((size_t)((int64_t)nxl * ny * nz) * sizeof(double));
+    for (int iz = 0; iz < nz; iz++)
+      for (int iy = 0; iy < ny; iy++)
+        for (int ix = 0; ix < nxl; ix++)
+          r_loc[ip][((int64_t)iz * ny + iy) * nxl + ix] =
+              r_full[((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix)];
+    pw_loc[ip] = (double *)calloc((size_t)(2 * (g.ngpts[ip] > 0 ? g.ngpts[ip] : 1)), sizeof(double));
+    cp2k_mlir_pw_r3d_yz_fw_pack(g.handles[ip], r_loc[ip]);
+  }
+  sim_alltoallv(&g, g.is_half[0], 0);
+  double fw_err = 0.0;
+  for (int ip = 0; ip < NP; ip++) {
+    cp2k_mlir_pw_r3d_x_fw_gather(g.handles[ip], scale, pw_loc[ip]);
+    for (int k = 0; k < g.ngpts[ip]; k++) {
+      int l = g.g_hat[ip][3 * k + 0], m = g.g_hat[ip][3 * k + 1], n = g.g_hat[ip][3 * k + 2];
+      int lx0 = (l >= 0) ? l : (l + nx);
+      int iy0 = (m >= 0) ? m : (m + ny);
+      int iz0 = (n >= 0) ? n : (n + nz);
+      int64_t ref_i = ((int64_t)iz0 * ny + iy0) * nx + lx0;
+      double er = fabs(pw_loc[ip][2 * k + 0] - scale * c_ref[ref_i][0]);
+      double ei = fabs(pw_loc[ip][2 * k + 1] - scale * c_ref[ref_i][1]);
+      if (er > fw_err) fw_err = er;
+      if (ei > fw_err) fw_err = ei;
+    }
+  }
+
+  /* 2. Test BWFFT on ARBITRARY NON-HERMITIAN input (incl. anti-Hermitian Nyquist modes!) */
+  memset(c_in, 0, (size_t)ntot * sizeof(fftw_complex));
+  for (int ip = 0; ip < NP; ip++) {
+    for (int k = 0; k < g.ngpts[ip]; k++) {
+      int l = g.g_hat[ip][3 * k + 0], m = g.g_hat[ip][3 * k + 1], n = g.g_hat[ip][3 * k + 2];
+      /* Deliberately non-Hermitian with non-zero Im on Nyquist & corners! */
+      double vr = cos(0.19 * l - 0.27 * m + 0.13 * n);
+      double vi = sin(0.29 * l + 0.11 * m - 0.37 * n) + 0.35;
+      pw_loc[ip][2 * k + 0] = vr;
+      pw_loc[ip][2 * k + 1] = vi;
+      int lx0 = (l >= 0) ? l : (l + nx);
+      int iy0 = (m >= 0) ? m : (m + ny);
+      int iz0 = (n >= 0) ? n : (n + nz);
+      c_in[((int64_t)iz0 * ny + iy0) * nx + lx0][0] = vr;
+      c_in[((int64_t)iz0 * ny + iy0) * nx + lx0][1] = vi;
+    }
+  }
+  if (grid_span == PW_HALFSPACE) {
+    /* Match CP2K pw_scatter_p pass 2 (neg overwrites with conj) */
+    for (int ip = 0; ip < NP; ip++) {
+      for (int k = 0; k < g.ngpts[ip]; k++) {
+        int l = g.g_hat[ip][3 * k + 0], m = g.g_hat[ip][3 * k + 1], n = g.g_hat[ip][3 * k + 2];
+        int lx0 = (l >= 0) ? l : (l + nx), lxc = (lx0 == 0) ? 0 : (nx - lx0);
+        int iy0 = (m >= 0) ? m : (m + ny), iyc = (iy0 == 0) ? 0 : (ny - iy0);
+        int iz0 = (n >= 0) ? n : (n + nz), izc = (iz0 == 0) ? 0 : (nz - iz0);
+        c_in[((int64_t)izc * ny + iyc) * nx + lxc][0] =  pw_loc[ip][2 * k + 0];
+        c_in[((int64_t)izc * ny + iyc) * nx + lxc][1] = -pw_loc[ip][2 * k + 1];
+      }
+    }
+  }
+  fftw_plan p3bw = fftw_plan_dft_3d(nz, ny, nx, c_in, c_ref, FFTW_BACKWARD, FFTW_ESTIMATE);
+  fftw_execute(p3bw);
+
+  for (int ip = 0; ip < NP; ip++) {
+    cp2k_mlir_pw_r3d_scatter_x_bw(g.handles[ip], pw_loc[ip]);
+  }
+  sim_alltoallv(&g, g.is_half[0], 1);
+  double bw_err = 0.0;
+  for (int ip = 0; ip < NP; ip++) {
+    int nxl = g.x_cnt[ip];
+    memset(r_loc[ip], 0, (size_t)((int64_t)nxl * ny * nz) * sizeof(double));
+    cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], r_loc[ip]);
+    for (int iz = 0; iz < nz; iz++)
+      for (int iy = 0; iy < ny; iy++)
+        for (int ix = 0; ix < nxl; ix++) {
+          int64_t ref_i = ((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix);
+          double got = r_loc[ip][((int64_t)iz * ny + iy) * nxl + ix];
+          double err = fabs(got - c_ref[ref_i][0]);
+          if (err > bw_err) bw_err = err;
+        }
+  }
+
+  double bw_rel = bw_err * scale;
+  printf("[%-38s] is_half=%d | fw_err=%.3e | bw_nonherm_rel=%.3e\n",
+         label, g.is_half[0], fw_err, bw_rel);
+  if (fw_err > 1e-13 || bw_rel > 1e-13) {
+    fprintf(stderr, "FAIL: tolerance exceeded for %s\n", label);
+    exit(1);
+  }
+
+  fftw_destroy_plan(p3fw); fftw_destroy_plan(p3bw);
+  fftw_free(c_in); fftw_free(c_ref); free(r_full);
+  for (int ip = 0; ip < NP; ip++) { free(r_loc[ip]); free(pw_loc[ip]); }
+  free_sim_grid(&g);
+}
+
+static void test_complex_and_ray_xc(int grid_id, int nx, int ny, int nz) {
+  sim_grid_t g;
+  build_sim_grid(&g, grid_id, nx, ny, nz, PW_FULLSPACE, 0, 1, 1);
+  const int64_t ntot = (int64_t)nx * ny * nz;
+  const double scale = 1.0 / (double)ntot;
+  const double b[3] = {TWOPI / 11.3, TWOPI / 12.7, TWOPI / 15.1};
+  const int32_t nyq[3] = {
+      (nx % 2 == 0) ? -(nx / 2) : INT32_MAX,
+      (ny % 2 == 0) ? -(ny / 2) : INT32_MAX,
+      (nz % 2 == 0) ? -(nz / 2) : INT32_MAX,
+  };
+
+  double *ra_full = (double *)malloc((size_t)ntot * sizeof(double));
+  double *rb_full = (double *)malloc((size_t)ntot * sizeof(double));
+  fftw_complex *c_in = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  fftw_complex *c_hat = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  fftw_complex *c_tmp = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  fftw_complex *c_out = (fftw_complex *)fftw_alloc_complex((size_t)ntot);
+  for (int64_t i = 0; i < ntot; i++) {
+    ra_full[i] = sin(0.13 * i) + 0.5 * cos(0.07 * i);
+    rb_full[i] = cos(0.17 * i) - 0.3 * sin(0.11 * i);
+    c_in[i][0] = ra_full[i]; c_in[i][1] = rb_full[i];
+  }
+  fftw_plan p3fw = fftw_plan_dft_3d(nz, ny, nx, c_in, c_hat, FFTW_FORWARD, FFTW_ESTIMATE);
+  fftw_plan p3bw = fftw_plan_dft_3d(nz, ny, nx, c_tmp, c_out, FFTW_BACKWARD, FFTW_ESTIMATE);
+  fftw_execute(p3fw);
+
+  /* Split ra/rb into rank slabs & run fused Ray-Space Spin-Paired Gradient */
+  double *ra_loc[NP], *rb_loc[NP], *da_loc[NP], *db_loc[NP];
+  for (int ip = 0; ip < NP; ip++) {
+    int nxl = g.x_cnt[ip];
+    int64_t np_loc = (int64_t)nxl * ny * nz;
+    ra_loc[ip] = (double *)malloc((size_t)np_loc * sizeof(double));
+    rb_loc[ip] = (double *)malloc((size_t)np_loc * sizeof(double));
+    da_loc[ip] = (double *)calloc((size_t)np_loc, sizeof(double));
+    db_loc[ip] = (double *)calloc((size_t)np_loc, sizeof(double));
+    for (int iz = 0; iz < nz; iz++)
+      for (int iy = 0; iy < ny; iy++)
+        for (int ix = 0; ix < nxl; ix++) {
+          int64_t fi = ((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix);
+          int64_t li = ((int64_t)iz * ny + iy) * nxl + ix;
+          ra_loc[ip][li] = ra_full[fi];
+          rb_loc[ip][li] = rb_full[fi];
+        }
+    cp2k_mlir_pw_pair_yz_fw_pack(g.handles[ip], ra_loc[ip], rb_loc[ip], 1.0, 1.0);
+  }
+  sim_alltoallv(&g, 0, 0);
+  for (int ip = 0; ip < NP; ip++) cp2k_mlir_pw_ray_x_fw_store(g.handles[ip], scale);
+
+  double grad_err = 0.0;
+  for (int dir0 = 0; dir0 < 3; dir0++) {
+    /* Reference 3D Nyquist-safe derivative along dir0 */
+    for (int iz0 = 0; iz0 < nz; iz0++) {
+      int n = (iz0 <= (nz - 1) / 2) ? iz0 : (iz0 - nz);
+      for (int iy0 = 0; iy0 < ny; iy0++) {
+        int m = (iy0 <= (ny - 1) / 2) ? iy0 : (iy0 - ny);
+        for (int lx0 = 0; lx0 < nx; lx0++) {
+          int l = (lx0 <= (nx - 1) / 2) ? lx0 : (lx0 - nx);
+          int k = (dir0 == 0) ? l : (dir0 == 1 ? m : n);
+          double gv = (k == nyq[dir0]) ? 0.0 : (b[dir0] * (double)k);
+          int64_t idx = ((int64_t)iz0 * ny + iy0) * nx + lx0;
+          c_tmp[idx][0] = -scale * gv * c_hat[idx][1];
+          c_tmp[idx][1] =  scale * gv * c_hat[idx][0];
+        }
+      }
+    }
+    fftw_execute(p3bw);
+
+    for (int ip = 0; ip < NP; ip++) {
+      cp2k_mlir_pw_ray_derive_x_bw(g.handles[ip], dir0, b[dir0], nyq[dir0]);
+    }
+    sim_alltoallv(&g, 0, 1);
+    for (int ip = 0; ip < NP; ip++) {
+      cp2k_mlir_pw_pair_yz_bw_unpack(g.handles[ip], da_loc[ip], db_loc[ip], 0);
+      int nxl = g.x_cnt[ip];
+      for (int iz = 0; iz < nz; iz++)
+        for (int iy = 0; iy < ny; iy++)
+          for (int ix = 0; ix < nxl; ix++) {
+            int64_t fi = ((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix);
+            int64_t li = ((int64_t)iz * ny + iy) * nxl + ix;
+            double ea = fabs(da_loc[ip][li] - c_out[fi][0]);
+            double eb = fabs(db_loc[ip][li] - c_out[fi][1]);
+            if (ea > grad_err) grad_err = ea;
+            if (eb > grad_err) grad_err = eb;
+          }
+    }
+  }
+
+  /* Test Fused Ray-Space Divergence (sum_{dir=0..2} d/dx_dir (-ra - i*rb)) */
+  memset(c_tmp, 0, (size_t)ntot * sizeof(fftw_complex));
+  for (int dir0 = 0; dir0 < 3; dir0++) {
+    for (int64_t i = 0; i < ntot; i++) {
+      c_in[i][0] = -ra_full[i] * (dir0 + 1);
+      c_in[i][1] = -rb_full[i] * (dir0 + 2);
+    }
+    fftw_execute(p3fw);
+    for (int iz0 = 0; iz0 < nz; iz0++) {
+      int n = (iz0 <= (nz - 1) / 2) ? iz0 : (iz0 - nz);
+      for (int iy0 = 0; iy0 < ny; iy0++) {
+        int m = (iy0 <= (ny - 1) / 2) ? iy0 : (iy0 - ny);
+        for (int lx0 = 0; lx0 < nx; lx0++) {
+          int l = (lx0 <= (nx - 1) / 2) ? lx0 : (lx0 - nx);
+          int k = (dir0 == 0) ? l : (dir0 == 1 ? m : n);
+          double gv = (k == nyq[dir0]) ? 0.0 : (b[dir0] * (double)k);
+          int64_t idx = ((int64_t)iz0 * ny + iy0) * nx + lx0;
+          c_tmp[idx][0] += -scale * gv * c_hat[idx][1];
+          c_tmp[idx][1] +=  scale * gv * c_hat[idx][0];
+        }
+      }
+    }
+    for (int ip = 0; ip < NP; ip++) {
+      cp2k_mlir_pw_pair_yz_fw_pack(g.handles[ip], ra_loc[ip], rb_loc[ip],
+                                   -(double)(dir0 + 1), -(double)(dir0 + 2));
+    }
+    sim_alltoallv(&g, 0, 0);
+    for (int ip = 0; ip < NP; ip++) {
+      cp2k_mlir_pw_ray_x_fw_derive_accum(g.handles[ip], dir0, b[dir0], nyq[dir0],
+                                         scale, dir0 > 0 ? 1 : 0);
+    }
+  }
+  fftw_execute(p3bw);
+  for (int ip = 0; ip < NP; ip++) cp2k_mlir_pw_ray_x_bw_from_store(g.handles[ip]);
+  sim_alltoallv(&g, 0, 1);
+  double div_err = 0.0;
+  for (int ip = 0; ip < NP; ip++) {
+    int nxl = g.x_cnt[ip];
+    int64_t np_loc = (int64_t)nxl * ny * nz;
+    for (int64_t i = 0; i < np_loc; i++) { da_loc[ip][i] = 1.25; db_loc[ip][i] = -0.75; }
+    cp2k_mlir_pw_pair_yz_bw_unpack(g.handles[ip], da_loc[ip], db_loc[ip], 1);
+    for (int iz = 0; iz < nz; iz++)
+      for (int iy = 0; iy < ny; iy++)
+        for (int ix = 0; ix < nxl; ix++) {
+          int64_t fi = ((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix);
+          int64_t li = ((int64_t)iz * ny + iy) * nxl + ix;
+          double ea = fabs(da_loc[ip][li] - (1.25 + c_out[fi][0]));
+          double eb = fabs(db_loc[ip][li] - (-0.75 + c_out[fi][1]));
+          if (ea > div_err) div_err = ea;
+          if (eb > div_err) div_err = eb;
+        }
+  }
+  printf("[Ray-Space XC Grad+Div %dx%dx%d] grad_err=%.3e | div_add_err=%.3e\n",
+         nx, ny, nz, grad_err, div_err);
+  if (grad_err > 1e-12 || div_err > 1e-11) {
+    fprintf(stderr, "FAIL: Ray-Space XC tolerance exceeded!\n");
+    exit(1);
+  }
+
+  fftw_destroy_plan(p3fw); fftw_destroy_plan(p3bw);
+  fftw_free(c_in); fftw_free(c_hat); fftw_free(c_tmp); fftw_free(c_out);
+  free(ra_full); free(rb_full);
+  for (int ip = 0; ip < NP; ip++) {
+    free(ra_loc[ip]); free(rb_loc[ip]); free(da_loc[ip]); free(db_loc[ip]);
+  }
+  free_sim_grid(&g);
+}
+
+static void test_derive_and_boxes(void) {
+  const int64_t ng = 197; /* non-multiple of 64 to exercise vector + scalar tail */
+  double *g1 = (double *)malloc((size_t)ng * sizeof(double));
+  double *g3 = (double *)malloc((size_t)(3 * ng) * sizeof(double));
+  double *zin = (double *)malloc((size_t)(2 * ng) * sizeof(double));
+  double *zout = (double *)malloc((size_t)(2 * ng) * sizeof(double));
+  double *zref = (double *)malloc((size_t)(2 * ng) * sizeof(double));
+  for (int64_t i = 0; i < ng; i++) {
+    g1[i] = 0.25 * sin((double)i);
+    g3[3 * i + 0] = g1[i];
+    g3[3 * i + 1] = -0.3 * cos((double)i);
+    g3[3 * i + 2] = 0.5 * sin(0.7 * i);
+    zin[2 * i + 0] = cos(0.3 * i);
+    zin[2 * i + 1] = sin(0.4 * i);
+    zout[2 * i + 0] = 0.7; zout[2 * i + 1] = -0.2;
+    zref[2 * i + 0] = 0.7; zref[2 * i + 1] = -0.2;
+  }
+  cp2k_mlir_pw_derive_gvec(ng, g1, zin, zout, 1.5, 1);
+  for (int64_t i = 0; i < ng; i++) {
+    double gv = g1[i] * 1.5;
+    zref[2 * i + 0] += -gv * zin[2 * i + 1];
+    zref[2 * i + 1] +=  gv * zin[2 * i + 0];
+  }
+  double e1 = max_abs_diff(zout, zref, 2 * ng);
+
+  cp2k_mlir_pw_derive_strided(ng, 1, g3, zin, zout, -2.0, 0);
+  for (int64_t i = 0; i < ng; i++) {
+    double gv = g3[3 * i + 1] * (-2.0);
+    zref[2 * i + 0] = -gv * zin[2 * i + 1];
+    zref[2 * i + 1] =  gv * zin[2 * i + 0];
+  }
+  double e2 = max_abs_diff(zout, zref, 2 * ng);
+
+  /* Test 3D box pack, unpack, unpack_add, copy */
+  const int nx = 17, ny = 13, nz = 11;
+  double *src = (double *)malloc((size_t)(nx * ny * nz) * sizeof(double));
+  double *dst = (double *)calloc((size_t)(nx * ny * nz), sizeof(double));
+  double *buf = (double *)malloc((size_t)(nx * ny * nz) * sizeof(double));
+  for (int i = 0; i < nx * ny * nz; i++) src[i] = 0.01 * (double)i + 1.0;
+  cp2k_mlir_pack_3d_box_dp(src, nx, ny, 3, 2, 1, 9, 7, 5, buf);
+  cp2k_mlir_unpack_3d_box_dp(buf, dst, nx, ny, 3, 2, 1, 9, 7, 5);
+  cp2k_mlir_unpack_add_3d_box_dp(buf, dst, nx, ny, 3, 2, 1, 9, 7, 5);
+  double e3 = 0.0;
+  for (int iz = 1; iz < 6; iz++)
+    for (int iy = 2; iy < 9; iy++)
+      for (int ix = 3; ix < 12; ix++) {
+        int idx = (iz * ny + iy) * nx + ix;
+        double d = fabs(dst[idx] - 2.0 * src[idx]);
+        if (d > e3) e3 = d;
+      }
+
+  printf("[MLIR Derive & 3D Box/Halo Kernels    ] gvec=%.3e | strided=%.3e | box=%.3e\n",
+         e1, e2, e3);
+  if (e1 > 1e-13 || e2 > 1e-13 || e3 > 1e-14) {
+    fprintf(stderr, "FAIL: derive/box tolerance exceeded!\n");
+    exit(1);
+  }
+  free(g1); free(g3); free(zin); free(zout); free(zref);
+  free(src); free(dst); free(buf);
+}
+
+int main(void) {
+  test_real_case("HALFSPACE even 16x16x18 (sph=0)",       1, 16, 16, 18, PW_HALFSPACE, 0, 1, 1);
+  test_real_case("HALFSPACE even 16x16x18 (sph=1)",       2, 16, 16, 18, PW_HALFSPACE, 1, 1, 1);
+  test_real_case("HALFSPACE odd  15x17x19 (sph=1)",       3, 15, 17, 19, PW_HALFSPACE, 1, 1, 1);
+  test_real_case("HALFSPACE mix  16x15x20 (sph=0)",       4, 16, 15, 20, PW_HALFSPACE, 0, 1, 1);
+  test_real_case("FULLSPACE paired even 16x16x18",        5, 16, 16, 18, PW_FULLSPACE, 0, 1, 1);
+  test_real_case("FULLSPACE paired odd  15x17x19",        6, 15, 17, 19, PW_FULLSPACE, 0, 1, 1);
+  test_real_case("FULLSPACE paired sph  16x16x18",        7, 16, 16, 18, PW_FULLSPACE, 1, 1, 1);
+  test_real_case("FULLSPACE unpaired fallback 16x16x18",  8, 16, 16, 18, PW_FULLSPACE, 0, 0, 1);
+  test_real_case("FULLSPACE want_half=0 16x16x18",        9, 16, 16, 18, PW_FULLSPACE, 0, 1, 0);
+  test_real_case("HALFSPACE 8x8-SIMD 36x24x26 (sph=1)",  12, 36, 24, 26, PW_HALFSPACE, 1, 1, 1);
+  test_real_case("FULLSPACE 8x8-SIMD 36x24x26 (pair=1)", 13, 36, 24, 26, PW_FULLSPACE, 0, 1, 1);
+  test_real_case("FULLSPACE tiled-pack 16x128x130",      15, 16, 128, 130, PW_FULLSPACE, 0, 1, 1);
+  test_complex_and_ray_xc(10, 16, 16, 18);
+  test_complex_and_ray_xc(11, 15, 17, 19);
+  test_complex_and_ray_xc(14, 36, 24, 26);
+  test_complex_and_ray_xc(16, 16, 128, 130);
+  test_derive_and_boxes();
+  cp2k_mlir_pw_finalize();
+  printf("ALL REGION 5 PW LEGALITY TESTS PASSED (0 leaks expected under ASan/UBSan)!\n");
+  return 0;
+}

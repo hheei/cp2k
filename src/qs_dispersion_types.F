@@ -13,6 +13,7 @@ MODULE qs_dispersion_types
 
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
                                               C_DOUBLE_COMPLEX,&
+                                              C_INT8_T,&
                                               C_NULL_PTR,&
                                               C_PTR
    USE eeq_input,                       ONLY: eeq_solver_type
@@ -111,6 +112,7 @@ MODULE qs_dispersion_types
       REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_q0_t
       REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_dq0_drho_t, ws_dq0_dgradrho_t, ws_hpot_t
       INTEGER(KIND=int_4), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin_t
+      INTEGER(KIND=C_INT8_T), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin8_t
       ! Cached padded kernel/d2phi_dk2 tables for NQS_PAD = 24 (built once per dispersion_env)
       INTEGER                                :: ws_kpad_nr = -1
       REAL(KIND=C_DOUBLE), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: ws_kernel_pad => NULL()
@@ -335,6 +337,7 @@ CONTAINS
       IF (ALLOCATED(plan%ws_dq0_dgradrho_t)) DEALLOCATE (plan%ws_dq0_dgradrho_t)
       IF (ALLOCATED(plan%ws_hpot_t)) DEALLOCATE (plan%ws_hpot_t)
       IF (ALLOCATED(plan%ws_spline_bin_t)) DEALLOCATE (plan%ws_spline_bin_t)
+      IF (ALLOCATED(plan%ws_spline_bin8_t)) DEALLOCATE (plan%ws_spline_bin8_t)
       plan%ws_valid = .FALSE.
       plan%ws_batch = 0; plan%ws_layout = 0
       plan%ws_nqs = 0; plan%ws_nqs_pad = 0

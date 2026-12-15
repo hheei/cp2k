@@ -1,4 +1,4 @@
-=== Reusable MLIR Schedule Library Verification Matrix (12 Payloads x 4 Targets = 48 Compilations) ===
+=== Reusable MLIR Schedule Library Verification Matrix (13 Payloads x 4 Targets = 52 Compilations) ===
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx512 | allocs=0 | malloc=0 | asm= 289 LOC | target_SIMD_insns=64
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx2   | allocs=0 | malloc=0 | asm= 144 LOC | target_SIMD_insns=30
 [PASS] vdw_energy             | cpu_compute_bound  | arm_sve    | allocs=0 | malloc=0 | asm= 210 LOC | target_SIMD_insns=40
@@ -35,6 +35,10 @@
 [PASS] xc_gga_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1357 LOC | target_SIMD_insns=155
 [PASS] xc_gga_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 808 LOC | target_SIMD_insns=134
 [PASS] xc_gga_kernels         | gpu_fused_compute  | nvidia_gpu | entries=13 | fp64_ops=64 | ptx=1959 LOC
+[PASS] pw_kernels             | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 932 LOC | target_SIMD_insns=88
+[PASS] pw_kernels             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 536 LOC | target_SIMD_insns=86
+[PASS] pw_kernels             | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 476 LOC | target_SIMD_insns=122
+[PASS] pw_kernels             | gpu_fused_compute  | nvidia_gpu | entries=6 | fp64_ops=14 | ptx= 637 LOC
 [PASS] grid_move_center       | cpu_masked_span    | x86_avx512 | allocs=0 | malloc=0 | asm=1152 LOC | target_SIMD_insns=366
 [PASS] grid_move_center       | cpu_masked_span    | x86_avx2   | allocs=0 | malloc=0 | asm=1324 LOC | target_SIMD_insns=366
 [PASS] grid_move_center       | cpu_masked_span    | arm_sve    | allocs=0 | malloc=0 | asm=1471 LOC | target_SIMD_insns=484
@@ -50,11 +54,12 @@
 
 === Exact LOC Accounting (Schedule Library) ===
 --- generators/ ---
-  847 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/generators/gen_grid_payloads.py
-  668 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/generators/gen_vdw_payloads.py
-  477 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/generators/gen_xc_payloads.py
-   41 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/generators/mlir_gen_common.py
- 2033 total
+   847 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/generators/gen_grid_payloads.py
+   216 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/generators/gen_pw_payloads.py
+   668 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/generators/gen_vdw_payloads.py
+   477 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/generators/gen_xc_payloads.py
+    41 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/generators/mlir_gen_common.py
+  2249 total
 --- payloads/ ---
   131 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_energy.mlir
    67 /home/chlo/.local/share/cp2k/source/2026.2.1-mlir-pilot/worktree/experimental/mlir-pilot/schedule-library/payloads/vdw_spline.mlir

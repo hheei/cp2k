@@ -28,6 +28,10 @@ MODULE xc_util
                          pw_derive, &
                          pw_derive_axpy, &
                          pw_laplace, &
+#if defined(__MLIR_PILOT)
+                         pw_mlir_xc_div_spin_paired, &
+                         pw_mlir_xc_grad_spin_paired, &
+#endif
                          pw_transfer, &
                          pw_zero
    USE pw_pool_types, ONLY: pw_pool_type
@@ -490,6 +494,19 @@ CONTAINS
       CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
       ng = SIZE(tmp_g%array)
 
+#if defined(__MLIR_PILOT)
+      IF (pw_grid%orthorhombic .AND. &
+          (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
+           ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)) THEN
+         IF (pw_mlir_xc_grad_spin_paired(pw_grid, rho_ra, rho_rb, &
+                                         [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
+                                         nyq, drho_a, drho_b)) THEN
+            CALL timestop(handle)
+            RETURN
+         END IF
+      END IF
+#endif
+
       CALL pw_pool%create_pw(tmp_c)
       CALL pw_pool%create_pw(z_g)
 
@@ -607,6 +624,33 @@ CONTAINS
       sa = MERGE(1.0_dp, -1.0_dp, negated_a)
       sb = MERGE(1.0_dp, -1.0_dp, negated_b)
       ng = SIZE(vxc_g%array)
+
+#if defined(__MLIR_PILOT)
+      IF (pw_grid%orthorhombic .AND. &
+          (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
+           ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)) THEN
+         IF (has_scale) THEN
+            IF (pw_mlir_xc_div_spin_paired(pw_grid, 1, &
+                                           [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
+                                           nyq, pw_a(1)%array, pw_a(2)%array, pw_a(3)%array, &
+                                           pw_b(1)%array, pw_b(2)%array, pw_b(3)%array, &
+                                           sa, sb, vxc_a, vxc_b, &
+                                           scale_a=scale_a, scale_b=scale_b)) THEN
+               CALL timestop(handle)
+               RETURN
+            END IF
+         ELSE
+            IF (pw_mlir_xc_div_spin_paired(pw_grid, 0, &
+                                           [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
+                                           nyq, pw_a(1)%array, pw_a(2)%array, pw_a(3)%array, &
+                                           pw_b(1)%array, pw_b(2)%array, pw_b(3)%array, &
+                                           sa, sb, vxc_a, vxc_b)) THEN
+               CALL timestop(handle)
+               RETURN
+            END IF
+         END IF
+      END IF
+#endif
 
       CALL pw_pool%create_pw(tmp_c)
 #if defined(__MLIR_PILOT)
@@ -753,6 +797,19 @@ CONTAINS
       use_mlir_ig = pw_grid%orthorhombic .AND. &
                     (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
                      ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)
+
+      IF (use_mlir_ig) THEN
+         IF (pw_mlir_xc_div_spin_paired(pw_grid, 2, &
+                                        [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
+                                        nyq, drhoa(1)%array, drhoa(2)%array, drhoa(3)%array, &
+                                        drhob(1)%array, drhob(2)%array, drhob(3)%array, &
+                                        1.0_dp, 1.0_dp, vxc_a, vxc_b, &
+                                        has_tot=has_tot, drho_cutoff=drho_cutoff, &
+                                        da=da, na=na, db=db, nb=nb, dt=dt, nt=nt)) THEN
+            CALL timestop(handle)
+            RETURN
+         END IF
+      END IF
 
       CALL pw_pool%create_pw(tmp_c)
       npts = SIZE(tmp_c%array, KIND=int_8)

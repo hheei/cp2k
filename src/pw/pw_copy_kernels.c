@@ -573,6 +573,20 @@ void cp2k_pw_scatter_map_c1d(const int64_t ngpts, const int *restrict gmap,
   if (!negative) {
     if (has_scale) {
       const __m128d vscale = _mm_set1_pd(scale);
+      for (; i <= ngpts - 28; i += 4) {
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 25], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 26], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 27], 1, 3);
+        const __m128d v0 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 0)));
+        const __m128d v1 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 1)));
+        const __m128d v2 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 2)));
+        const __m128d v3 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 3)));
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
+      }
       for (; i <= ngpts - 4; i += 4) {
         const __m128d v0 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 0)));
         const __m128d v1 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 1)));
@@ -584,6 +598,20 @@ void cp2k_pw_scatter_map_c1d(const int64_t ngpts, const int *restrict gmap,
         _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
       }
     } else {
+      for (; i <= ngpts - 28; i += 4) {
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 25], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 26], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 27], 1, 3);
+        const __m128d v0 = _mm_loadu_pd(pwd + 2 * (i + 0));
+        const __m128d v1 = _mm_loadu_pd(pwd + 2 * (i + 1));
+        const __m128d v2 = _mm_loadu_pd(pwd + 2 * (i + 2));
+        const __m128d v3 = _mm_loadu_pd(pwd + 2 * (i + 3));
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
+      }
       for (; i <= ngpts - 4; i += 4) {
         const __m128d v0 = _mm_loadu_pd(pwd + 2 * (i + 0));
         const __m128d v1 = _mm_loadu_pd(pwd + 2 * (i + 1));
@@ -599,6 +627,24 @@ void cp2k_pw_scatter_map_c1d(const int64_t ngpts, const int *restrict gmap,
     const __m128d conj_mask = _mm_setr_pd(0.0, -0.0);
     if (has_scale) {
       const __m128d vscale = _mm_set1_pd(scale);
+      for (; i <= ngpts - 28; i += 4) {
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 25], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 26], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 27], 1, 3);
+        const __m128d v0 = _mm_mul_pd(
+            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask));
+        const __m128d v1 = _mm_mul_pd(
+            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 1)), conj_mask));
+        const __m128d v2 = _mm_mul_pd(
+            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 2)), conj_mask));
+        const __m128d v3 = _mm_mul_pd(
+            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 3)), conj_mask));
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
+      }
       for (; i <= ngpts - 4; i += 4) {
         const __m128d v0 = _mm_mul_pd(
             vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask));
@@ -614,6 +660,20 @@ void cp2k_pw_scatter_map_c1d(const int64_t ngpts, const int *restrict gmap,
         _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
       }
     } else {
+      for (; i <= ngpts - 28; i += 4) {
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 25], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 26], 1, 3);
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 27], 1, 3);
+        const __m128d v0 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask);
+        const __m128d v1 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 1)), conj_mask);
+        const __m128d v2 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 2)), conj_mask);
+        const __m128d v3 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 3)), conj_mask);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
+      }
       for (; i <= ngpts - 4; i += 4) {
         const __m128d v0 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask);
         const __m128d v1 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 1)), conj_mask);

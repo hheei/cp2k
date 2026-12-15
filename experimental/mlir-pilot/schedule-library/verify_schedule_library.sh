@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end verification matrix for the Reusable MLIR Schedule Library.
-# Compiles 12 payloads (4 conceptual + 4 vdW + 1 XC + 3 Grid)
+# Compiles 13 payloads (4 conceptual + 4 vdW + 1 XC + 3 Grid + 1 PW)
 # x 4 pipelines x 4 hardware targets (x86_avx512, x86_avx2, arm_sve, nvidia_gpu)
 # using ZERO custom C++ compiler passes!
 set -euo pipefail
@@ -11,6 +11,7 @@ GEN_DIR="$OUT_ROOT/gen_payloads"
 mkdir -p "$OUT_ROOT" "$GEN_DIR"
 PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_vdw_payloads.py" --out-dir "$GEN_DIR" --payload all
 PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_xc_payloads.py"  --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_pw_payloads.py"  --out-dir "$GEN_DIR" --payload all
 PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_grid_payloads.py" --out-dir "$GEN_DIR" --payload all --vf 8
 PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_grid_payloads.py" --out-dir "$GEN_DIR/vf4" --payload grid_collocate --vf 4
 PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_grid_payloads.py" --out-dir "$GEN_DIR/vf4" --payload grid_integrate --vf 4
@@ -164,7 +165,7 @@ PY
     "$payload" "gpu_fused_compute" "nvidia_gpu" "$entries" "$fmas" "$ptx_lines"
 }
 
-echo "=== Reusable MLIR Schedule Library Verification Matrix (12 Payloads x 4 Targets = 48 Compilations) ==="
+echo "=== Reusable MLIR Schedule Library Verification Matrix (13 Payloads x 4 Targets = 52 Compilations) ==="
 for payload in vdw_energy weighted_contraction vdw_energy_packed vdw_energy_inplace; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_compute_bound" "$target"
@@ -172,7 +173,7 @@ for payload in vdw_energy weighted_contraction vdw_energy_packed vdw_energy_inpl
   run_gpu_case "$payload" "stage1_gpu_compute"
 done
 
-for payload in vdw_spline xc_postprocess vdw_spline_batch vdw_accum_batch xc_gga_kernels; do
+for payload in vdw_spline xc_postprocess vdw_spline_batch vdw_accum_batch xc_gga_kernels pw_kernels; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_memory_bound" "$target"
   done

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Unified AOT MLIR compilation script for CP2K MLIR Pilot (Regions 1, 2A, 2B, 3, 4).
-# Generates all parametric vdW + XC + Grid payloads via gen_*_payloads.py,
+# Unified AOT MLIR compilation script for CP2K MLIR Pilot (Regions 1, 2A, 2B, 3, 4, 5).
+# Generates all parametric vdW + XC + Grid + PW payloads via gen_*_payloads.py,
 # compiling them through the SINGLE reusable Schedule Library pipeline and
 # asserting 0 heap allocations (memref.alloc / malloc / memrefCopy).
 set -euo pipefail
@@ -11,6 +11,7 @@ LIB_DIR="$PILOT_DIR/schedule-library"
 GEN_VDW_PY="$LIB_DIR/generators/gen_vdw_payloads.py"
 GEN_XC_PY="$LIB_DIR/generators/gen_xc_payloads.py"
 GEN_GRID_PY="$LIB_DIR/generators/gen_grid_payloads.py"
+GEN_PW_PY="$LIB_DIR/generators/gen_pw_payloads.py"
 IR_DIR="${1:-$PILOT_DIR/ir}"
 MCPU="${MCPU:-native}"
 TARGET="${TARGET:-x86_avx512}"
@@ -45,6 +46,7 @@ GEN_DIR="$IR_DIR/gen_payloads"
 mkdir -p "$IR_DIR" "$GEN_DIR"
 PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_VDW_PY"  --out-dir "$GEN_DIR" --payload all
 PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_XC_PY"   --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_PW_PY"   --out-dir "$GEN_DIR" --payload all
 PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_GRID_PY" --out-dir "$GEN_DIR" --payload all --vf "$TARGET_VF"
 HOST_TRIPLE="${TARGET_TRIPLE:-}"
 if [[ -z "$HOST_TRIPLE" && "$TARGET" == x86_* ]]; then
@@ -110,5 +112,6 @@ build_sched_lib_obj "xc_gga_kernels"     "cpu_memory_bound"  "xc_gga_kernels_mli
 build_sched_lib_obj "grid_move_center"   "cpu_masked_span"   "grid_move_center_mlir.o"
 build_sched_lib_obj "grid_collocate"     "cpu_masked_span"   "grid_collocate_mlir.o"
 build_sched_lib_obj "grid_integrate"     "cpu_masked_span"   "grid_integrate_mlir.o"
+build_sched_lib_obj "pw_kernels"         "cpu_memory_bound"  "pw_kernels_mlir.o"
 
-echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_spline_batch_mlir.o, vdw_accum_batch_mlir.o, vdw_energy_inplace_mlir.o, xc_gga_kernels_mlir.o, grid_move_center_mlir.o, grid_collocate_mlir.o, grid_integrate_mlir.o"
+echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_spline_batch_mlir.o, vdw_accum_batch_mlir.o, vdw_energy_inplace_mlir.o, xc_gga_kernels_mlir.o, grid_move_center_mlir.o, grid_collocate_mlir.o, grid_integrate_mlir.o, pw_kernels_mlir.o"
