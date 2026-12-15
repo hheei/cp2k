@@ -225,7 +225,7 @@
                          rb, rcount, rdispl, ${mpi_type1}$, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoallv @ "//routineN)
       msglen = SUM(INT(scount, KIND=int_8)) + SUM(INT(rcount, KIND=int_8))
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*2_int_8*INT(${bytes1}$, KIND=int_8))
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(comm)
       MARK_USED(scount)
@@ -909,10 +909,10 @@
       ELSE
          CALL mpi_recv(msg, msglen, ${mpi_type1}$, source, tag, comm%handle, status, ierr)
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_recv @ "//routineN)
-         CALL add_perf(perf_id=14, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
          source = status MPI_STATUS_EXTRACT(MPI_SOURCE)
          tag = status MPI_STATUS_EXTRACT(MPI_TAG)
       END IF
+      CALL add_perf(perf_id=14, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)

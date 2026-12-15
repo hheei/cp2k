@@ -1231,22 +1231,54 @@ general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
   if (!(a > 0.0) || !(r2_max >= 0.0)) {
     return false;
   }
-  double sqrt_dq;
-  if (__builtin_expect(0.0 < d_quarter, 1)) {
-    sqrt_dq = sqrt(d_quarter);
-  } else if (d_quarter >= -1e-11 * a * (c + r2_max)) {
-    // Tangent or within FP rounding of tangency: let exact r^2 <= radius^2
-    // endpoint checks below decide whether the nearest integer grid point lies
-    // inside or on the sphere.
-    sqrt_dq = 0.0;
-  } else {
-    return false;
+  const double lo = (double)index_min_i;
+  const double hi = (double)index_max_i;
+  if (__builtin_expect(!(0.0 < d_quarter), 0)) {
+    if (!(d_quarter >= -1e-11 * a * (c + r2_max))) {
+      return false;
+    }
+    // Tangent or within FP rounding of tangency: directly test bracketing
+    // integer grid points against exact r^2 <= radius^2 (avoids O(sqrt(eps))
+    // root shift exceeding linear endpoint tolerances).
+    const double x0 = gp[0] - b_half / a;
+    if (!(x0 <= hi + 1.0 && x0 >= lo - 1.0)) {
+      return false;
+    }
+    const int64_t i_lo = (x0 < lo)
+                             ? (int64_t)index_min_i
+                             : ((x0 > hi) ? (int64_t)index_max_i
+                                          : (int64_t)floor(x0));
+    const int64_t i_hi = (x0 > hi)
+                             ? (int64_t)index_max_i
+                             : ((x0 < lo) ? (int64_t)index_min_i
+                                          : (int64_t)ceil(x0));
+    int64_t found_min = (int64_t)index_max_i + 1;
+    int64_t found_max = (int64_t)index_min_i - 1;
+    for (int64_t ii = i_lo; ii <= i_hi; ii++) {
+      const double t = (double)ii - gp[0];
+      const double r0 = t * dh[0][0] + w0;
+      const double r1 = t * dh[0][1] + w1;
+      const double r2 = t * dh[0][2] + w2;
+      if (r0 * r0 + r1 * r1 + r2 * r2 <= r2_max) {
+        if (ii < found_min) {
+          found_min = ii;
+        }
+        if (ii > found_max) {
+          found_max = ii;
+        }
+      }
+    }
+    if (found_min > found_max) {
+      return false;
+    }
+    *ismin = found_min;
+    *ismax = found_max;
+    return true;
   }
+  const double sqrt_dq = sqrt(d_quarter);
   const double inv_a = 1.0 / a;
   const double xmin = gp[0] + (-b_half - sqrt_dq) * inv_a;
   const double xmax = gp[0] + (-b_half + sqrt_dq) * inv_a;
-  const double lo = (double)index_min_i;
-  const double hi = (double)index_max_i;
   if (!(xmin <= hi + 1.0 && xmax >= lo - 1.0)) {
     return false;
   }
@@ -1261,7 +1293,10 @@ general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
   // Re-check near-integer endpoints against exact r^2 <= radius^2 (both
   // outward so exact spherical boundary points are never dropped, and inward
   // so 1-ULP outward rounding never includes points with r^2 > radius^2).
-  const double tol_min = fmin(0.25, 1e-11 * (fabs(xmin) + 1.0));
+  // Include 1/sqrt(d_quarter) sensitivity term for near-tangent tiny positive
+  // discriminants where dx/d(d_quarter) scales as 1 / (2 * a * sqrt_dq).
+  const double tol_dq = 1e-12 * (c + r2_max) / sqrt_dq;
+  const double tol_min = fmin(0.5, 1e-11 * (fabs(xmin) + 1.0) + tol_dq);
   if (__builtin_expect(imin_i > (int64_t)index_min_i &&
                            (xmin - (double)(imin_i - 1)) <= tol_min,
                        0)) {
@@ -1286,7 +1321,7 @@ general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
       imin_i++;
     }
   }
-  const double tol_max = fmin(0.25, 1e-11 * (fabs(xmax) + 1.0));
+  const double tol_max = fmin(0.5, 1e-11 * (fabs(xmax) + 1.0) + tol_dq);
   if (__builtin_expect(imax_i < (int64_t)index_max_i &&
                            ((double)(imax_i + 1) - xmax) <= tol_max,
                        0)) {
