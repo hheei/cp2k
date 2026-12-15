@@ -15,11 +15,12 @@ import mlir.ir as ir
 from mlir.dialects import arith, func, linalg, math as mlir_math, tensor
 
 from mlir_ir import (
-    CONTRACT, TILE, ConstPool, c_f64, c_index, emit_func, emit_generic_1d,
+    CONTRACT, ConstPool, c_f64, c_index, emit_func, emit_generic_1d,
     emit_interleave_2ch, f64, i8, i32, index, noalias_attr, run_generator_cli,
     tensor_t, writable_attr, writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
+from registry import TILE
 
 
 def _norm_sq3(x: ir.Value, y: ir.Value, z: ir.Value) -> ir.Value:

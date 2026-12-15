@@ -1,18 +1,24 @@
-"""Structured MLIR Transform Dialect schedules and target/pass specs via official MLIR Python bindings.
+"""Structured MLIR Transform Dialect schedules, target specs, and explicit pattern contracts.
 
-Consolidates all multi-target Transform schedules, target configs, and bufferization/lowering
-PassManager pipelines using ONLY upstream `mlir.dialects.transform` APIs (zero custom C++ passes).
+Uses ONLY upstream `mlir.dialects.transform` APIs (`structured`, `loop`, `vector`, `tensor`)
+and validates every payload function against its declared `PatternContract` before invoking
+the Transform Dialect interpreter.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Sequence, Tuple
+from typing import Callable, Dict, FrozenSet, Optional, Sequence, Tuple
 
 import mlir.ir as ir
 from mlir.dialects import transform
 from mlir.dialects.transform import loop as tloop, structured, tensor as ttensor, vector as tvec
 
+from mlir_ir import ATTR_NC, ATTR_PATTERN, ATTR_ROLE
 
+
+# ---------------------------------------------------------------------------
+# Declarative Hardware Target Specifications
+# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class TargetSpec:
     name: str
@@ -47,12 +53,163 @@ class TargetSpec:
 
 
 TARGETS: Dict[str, TargetSpec] = {
-    "x86_avx512": TargetSpec("x86_avx512", "cpu", 8, True, False, "x86_64-unknown-linux-gnu", "znver5", "", (), "s", r"vfmadd.*zmm|vmulpd.*zmm|vaddpd.*zmm"),
-    "x86_avx2":   TargetSpec("x86_avx2",   "cpu", 4, False, False, "x86_64-unknown-linux-gnu", "znver2", "", (), "s", r"vfmadd.*ymm|vmulpd.*ymm|vaddpd.*ymm"),
-    "arm_sve":    TargetSpec("arm_sve",    "cpu", 4, False, True, "aarch64-linux-gnu", "", "+sve", ("-aarch64-sve-vector-bits-min=256",), "s", r"(fmla|fmul|fadd|ld1d).*z[0-9]+\.d"),
-    "nvidia_gpu": TargetSpec("nvidia_gpu", "gpu", 0, False, False, "nvptx64-nvidia-cuda", "sm_80", "", (), "ptx", r"\.visible \.entry"),
+    "x86_avx512": TargetSpec(
+        name="x86_avx512", kind="cpu", vf=8, peel_contraction=True, enable_arm_sve=False,
+        triple="x86_64-unknown-linux-gnu", default_mcpu="znver5", mattr="",
+        extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*zmm|vmulpd.*zmm|vaddpd.*zmm",
+    ),
+    "x86_avx2": TargetSpec(
+        name="x86_avx2", kind="cpu", vf=4, peel_contraction=False, enable_arm_sve=False,
+        triple="x86_64-unknown-linux-gnu", default_mcpu="znver2", mattr="",
+        extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*ymm|vmulpd.*ymm|vaddpd.*ymm",
+    ),
+    "arm_sve": TargetSpec(
+        name="arm_sve", kind="cpu", vf=4, peel_contraction=False, enable_arm_sve=True,
+        triple="aarch64-linux-gnu", default_mcpu="", mattr="+sve",
+        extra_llc_flags=("-aarch64-sve-vector-bits-min=256",), asm_ext="s",
+        verify_regex=r"(fmla|fmul|fadd|ld1d).*z[0-9]+\.d",
+    ),
+    "nvidia_gpu": TargetSpec(
+        name="nvidia_gpu", kind="gpu", vf=0, peel_contraction=False, enable_arm_sve=False,
+        triple="nvptx64-nvidia-cuda", default_mcpu="sm_80", mattr="",
+        extra_llc_flags=(), asm_ext="ptx", verify_regex=r"\.visible \.entry",
+    ),
 }
 
+
+# ---------------------------------------------------------------------------
+# Explicit Lightweight Schedule Contracts (Verified Pre-Transform)
+# ---------------------------------------------------------------------------
+SUPPORTED_MASKED_2D_NC: Tuple[int, ...] = (4, 10, 20, 35)
+
+
+@dataclass(frozen=True)
+class PatternContract:
+    """Explicit contract coupling a payload's `pilot.pattern` to its schedule's expected roles."""
+    pipelines: FrozenSet[str]
+    required_roles: FrozenSet[str]
+    optional_roles: FrozenSet[str] = frozenset()
+    required_nc_on_role: Optional[str] = None
+    allowed_nc_values: FrozenSet[int] = frozenset()
+
+
+PATTERN_CONTRACTS: Dict[str, PatternContract] = {
+    "contraction_2cons": PatternContract(
+        pipelines=frozenset({"cpu_compute_bound", "gpu_compute"}),
+        required_roles=frozenset(
+            {"producer", "fill_acc", "contraction", "consumer_scale", "consumer_dotmul", "consumer_dotcol", "consumer_dotred"}
+        ),
+        optional_roles=frozenset({"fill_col", "fill_dotcol", "fill_red"}),
+    ),
+    "contraction_1cons": PatternContract(
+        pipelines=frozenset({"cpu_compute_bound", "gpu_compute"}),
+        required_roles=frozenset(
+            {"producer", "fill_acc", "contraction", "consumer_dotmul", "consumer_dotcol", "consumer_dotred"}
+        ),
+        optional_roles=frozenset({"fill_col", "fill_dotcol", "fill_red"}),
+    ),
+    "mem_producer_consumer": PatternContract(
+        pipelines=frozenset({"cpu_memory_bound", "gpu_memory"}),
+        required_roles=frozenset({"mem_consumer"}),
+        optional_roles=frozenset({"mem_producer"}),
+    ),
+    "mem_interleaved": PatternContract(
+        pipelines=frozenset({"cpu_memory_bound", "gpu_memory"}),
+        required_roles=frozenset({"mem_producer", "mem_consumer"}),
+    ),
+    "grid_masked_1d": PatternContract(
+        pipelines=frozenset({"cpu_masked_span", "gpu_grid"}),
+        required_roles=frozenset({"masked_1d_op"}),
+    ),
+    "grid_masked_2d": PatternContract(
+        pipelines=frozenset({"cpu_masked_span", "gpu_grid"}),
+        required_roles=frozenset({"masked_2d_op"}),
+        required_nc_on_role="masked_2d_op",
+        allowed_nc_values=frozenset(SUPPORTED_MASKED_2D_NC),
+    ),
+    "grid_plane_col": PatternContract(
+        pipelines=frozenset({"cpu_masked_span"}),
+        required_roles=frozenset({"tail_masked_op"}),
+    ),
+    "grid_masked_red": PatternContract(
+        pipelines=frozenset({"cpu_masked_span"}),
+        required_roles=frozenset(),
+    ),
+    "grid_gpu_int": PatternContract(
+        pipelines=frozenset({"gpu_grid"}),
+        required_roles=frozenset({"grid_int_contract", "grid_view_p", "grid_view_g"}),
+    ),
+    "grid_tri_static": PatternContract(
+        pipelines=frozenset({"cpu_masked_span"}),
+        required_roles=frozenset(),
+    ),
+}
+
+
+def validate_payload_contract(mod: ir.Module, pipeline: str) -> None:
+    """Verify every tagged `func.func` in `mod` satisfies its `PatternContract` for `pipeline`."""
+    tagged_funcs = 0
+    for op in mod.body.operations:
+        if op.operation.name != "func.func":
+            continue
+        if ATTR_PATTERN not in op.attributes:
+            continue
+        tagged_funcs += 1
+        fn_name = ir.StringAttr(op.attributes["sym_name"]).value
+        pat = ir.StringAttr(op.attributes[ATTR_PATTERN]).value
+        if pat not in PATTERN_CONTRACTS:
+            raise ValueError(
+                f"Function @{fn_name} declares unknown {ATTR_PATTERN}='{pat}'. "
+                f"Known patterns: {sorted(PATTERN_CONTRACTS)}"
+            )
+        contract = PATTERN_CONTRACTS[pat]
+        if pipeline not in contract.pipelines:
+            raise ValueError(
+                f"Function @{fn_name} ({ATTR_PATTERN}='{pat}') is incompatible with "
+                f"pipeline '{pipeline}' (supported: {sorted(contract.pipelines)})."
+            )
+
+        found_roles = set()
+        errors = []
+
+        def _visit(inner: ir.Operation) -> ir.WalkResult:
+            if ATTR_ROLE in inner.operation.attributes:
+                role = ir.StringAttr(inner.operation.attributes[ATTR_ROLE]).value
+                found_roles.add(role)
+                if role == contract.required_nc_on_role:
+                    if ATTR_NC not in inner.operation.attributes:
+                        errors.append(f"op with {ATTR_ROLE}='{role}' missing required {ATTR_NC}")
+                    else:
+                        nc = ir.IntegerAttr(inner.operation.attributes[ATTR_NC]).value
+                        if nc not in contract.allowed_nc_values:
+                            errors.append(
+                                f"op with {ATTR_ROLE}='{role}' has unsupported {ATTR_NC}={nc} "
+                                f"(supported: {sorted(contract.allowed_nc_values)})"
+                            )
+            return ir.WalkResult.ADVANCE
+
+        op.operation.walk(_visit)
+        missing = contract.required_roles - found_roles
+        allowed = contract.required_roles | contract.optional_roles
+        unexpected = found_roles - allowed
+        if missing:
+            errors.append(f"missing required {ATTR_ROLE}(s): {sorted(missing)}")
+        if unexpected:
+            errors.append(f"unexpected {ATTR_ROLE}(s): {sorted(unexpected)} (allowed: {sorted(allowed)})")
+        if errors:
+            raise ValueError(
+                f"Schedule contract violation in @{fn_name} ({ATTR_PATTERN}='{pat}', pipeline='{pipeline}'): "
+                + "; ".join(errors)
+            )
+    if tagged_funcs == 0:
+        raise ValueError(
+            f"Payload module has no func.func tagged with {ATTR_PATTERN} for pipeline '{pipeline}'."
+        )
+
+
+# ---------------------------------------------------------------------------
+# Upstream PassManager Pipelines (In-Process Bufferization & Lowering)
+# ---------------------------------------------------------------------------
 CPU_BUFFER_ELIM_PIPELINE = (
     "builtin.module(inline,canonicalize,cse,empty-tensor-to-alloc-tensor,"
     "one-shot-bufferize{bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map allow-return-allocs-from-loops=false},"
@@ -86,23 +243,36 @@ def cpu_llvm_lowering_pipeline(target: TargetSpec) -> str:
 # ---------------------------------------------------------------------------
 # Upstream Transform Dialect Combinators
 # ---------------------------------------------------------------------------
-def _any() -> ir.Type: return transform.AnyOpType.get()
-def _for_t() -> ir.Type: return transform.OperationType.get("scf.for")
+def _any() -> ir.Type:
+    return transform.AnyOpType.get()
+
+
+def _for_t() -> ir.Type:
+    return transform.OperationType.get("scf.for")
 
 
 def _match(
-    target: ir.Value, *, ops=None, role=None, pattern=None, extra_attrs=None, interface=None, rty=None
+    target: ir.Value,
+    *,
+    ops: Optional[Sequence[str]] = None,
+    role: Optional[str] = None,
+    pattern: Optional[str] = None,
+    extra_attrs: Optional[Dict[str, ir.Attribute]] = None,
+    interface: Optional[structured.MatchInterfaceEnum] = None,
+    rty: Optional[ir.Type] = None,
 ) -> ir.Value:
-    attrs = {}
+    attrs: Dict[str, ir.Attribute] = {}
     if role:
-        attrs["pilot.role"] = ir.StringAttr.get(role)
+        attrs[ATTR_ROLE] = ir.StringAttr.get(role)
     if pattern:
-        attrs["pilot.pattern"] = ir.StringAttr.get(pattern)
+        attrs[ATTR_PATTERN] = ir.StringAttr.get(pattern)
     if extra_attrs:
         attrs.update(extra_attrs)
     return structured.MatchOp(
-        _any() if rty is None else rty, target,
-        ops=list(ops) if ops else None, interface=interface,
+        _any() if rty is None else rty,
+        target,
+        ops=list(ops) if ops else None,
+        interface=interface,
         op_attrs=ir.DictAttr.get(attrs) if attrs else None,
     ).result
 
@@ -144,9 +314,9 @@ def _cleanup_tiling(target: ir.Value, *, cse: bool = True) -> None:
 
 
 def _hoist_and_clean(target: ir.Value) -> None:
-    h = structured.HoistRedundantVectorTransfersOp(_any(), target).result
+    hoisted = structured.HoistRedundantVectorTransfersOp(_any(), target).result
     _patterns(
-        h,
+        hoisted,
         transform.ApplyCanonicalizationPatternsOp,
         ttensor.ApplyFoldTensorSubsetOpsPatternsOp,
         tvec.ApplyTransferPermutationPatternsOp,
@@ -155,18 +325,19 @@ def _hoist_and_clean(target: ir.Value) -> None:
 
 
 def _tile_for(op: ir.Value, sizes: Sequence[int]) -> Tuple[ir.Value, ir.Value]:
-    r = structured.TileUsingForOp([_for_t()] * sum(s != 0 for s in sizes), op, sizes=list(sizes)).results
-    return r[0], r[1]
+    n_loops = sum(1 for s in sizes if s != 0)
+    res = structured.TileUsingForOp([_for_t()] * n_loops, op, sizes=list(sizes)).results
+    return res[0], res[1]
 
 
 def _fuse_into(prod: ir.Value, loop_h: ir.Value) -> Tuple[ir.Value, ir.Value]:
-    r = structured.FuseIntoContainingOp(_any(), _any(), prod, loop_h).results
-    return r[0], r[1]
+    res = structured.FuseIntoContainingOp(_any(), _any(), prod, loop_h).results
+    return res[0], res[1]
 
 
 def _tile_forall(op: ir.Value, sizes: Sequence[int]) -> Tuple[ir.Value, ir.Value]:
-    r = structured.TileUsingForallOp(_any(), _any(), op, tile_sizes=list(sizes)).results
-    return r[0], r[1]
+    res = structured.TileUsingForallOp(_any(), _any(), op, tile_sizes=list(sizes)).results
+    return res[0], res[1]
 
 
 # ---------------------------------------------------------------------------
@@ -174,8 +345,8 @@ def _tile_forall(op: ir.Value, sizes: Sequence[int]) -> Tuple[ir.Value, ir.Value
 # ---------------------------------------------------------------------------
 def _schedule_contraction(f: ir.Value, tile_q2: int, *, two_cons: bool, peel: bool) -> None:
     _, loop_dr = _tile_for(_match(f, role="consumer_dotred"), [tile_q2])
-    for r in ("consumer_dotcol", "fill_col", "consumer_dotmul"):
-        _fuse_into(_match(f, role=r), loop_dr)
+    for role in ("consumer_dotcol", "fill_col", "consumer_dotmul"):
+        _fuse_into(_match(f, role=role), loop_dr)
 
     if two_cons:
         _, loop_sc = _tile_for(_match(f, role="consumer_scale"), [0, tile_q2])
@@ -196,14 +367,18 @@ def _schedule_contraction(f: ir.Value, tile_q2: int, *, two_cons: bool, peel: bo
         return
 
     def _peel_branch(do_peel: bool) -> Callable[[ir.Value], None]:
-        def _b(cand: ir.Value) -> None:
+        def _branch(cand: ir.Value) -> None:
             loops = _match(cand, ops=["scf.for"], rty=_for_t())
             _, outer = transform.SplitHandleOp([_for_t(), _for_t()], loops, overflow_result=1).results
-            tgt_l = tloop.LoopPeelOp(_for_t(), _for_t(), outer, fail_if_already_divisible=True).results[0] if do_peel else outer
+            tgt_loop = (
+                tloop.LoopPeelOp(_for_t(), _for_t(), outer, fail_if_already_divisible=True).results[0]
+                if do_peel
+                else outer
+            )
             _cleanup_tiling(cand, cse=False)
-            tloop.LoopUnrollOp(tgt_l, factor=2)
+            tloop.LoopUnrollOp(tgt_loop, factor=2)
             _cleanup_tiling(cand, cse=True)
-        return _b
+        return _branch
 
     _alts(f, [_peel_branch(True), _peel_branch(False)])
 
@@ -212,7 +387,9 @@ def _stage1_cpu_compute(root: ir.Value, target: TargetSpec) -> None:
     for pat, two_cons in (("contraction_2cons", True), ("contraction_1cons", False)):
         _foreach(
             _match(root, ops=["func.func"], pattern=pat),
-            lambda f, tc=two_cons: _schedule_contraction(f, target.vf, two_cons=tc, peel=target.peel_contraction),
+            lambda f, tc=two_cons: _schedule_contraction(
+                f, target.vf, two_cons=tc, peel=target.peel_contraction
+            ),
         )
 
 
@@ -254,12 +431,13 @@ def _stage3_cpu_compute(root: ir.Value, target: TargetSpec) -> None:
         _match(root, ops=["func.func"], pattern="contraction_1cons"),
     ]).result
 
-    def _fuse_n(n: int) -> Callable[[ir.Value], None]:
-        def _b(cand: ir.Value) -> None:
-            parts = transform.SplitHandleOp([_for_t()] * n, _match(cand, ops=["scf.for"], rty=_for_t())).results
+    def _fuse_n(n_loops: int) -> Callable[[ir.Value], None]:
+        def _branch(cand: ir.Value) -> None:
+            loops = _match(cand, ops=["scf.for"], rty=_for_t())
+            parts = transform.SplitHandleOp([_for_t()] * n_loops, loops).results
             tloop.LoopFuseSiblingOp(_for_t(), parts[1], parts[0])
             _patterns(cand, transform.ApplyCanonicalizationPatternsOp, cse=True)
-        return _b
+        return _branch
 
     _foreach(funcs, lambda f: _alts(f, [_fuse_n(3), _fuse_n(2), lambda _: None]))
 
@@ -268,8 +446,8 @@ def _stage3_cpu_compute(root: ir.Value, target: TargetSpec) -> None:
 # 2. CPU Memory-Bound & 3. CPU Masked Dynamic-Span
 # ---------------------------------------------------------------------------
 def _stage1_cpu_memory(root: ir.Value, target: TargetSpec) -> None:
-    def _fuse_1d(f: ir.Value, ts: int) -> None:
-        _, lp = _tile_for(_match(f, role="mem_consumer"), [ts])
+    def _fuse_1d(f: ir.Value, tile_size: int) -> None:
+        _, lp = _tile_for(_match(f, role="mem_consumer"), [tile_size])
         _fuse_into(_match(f, role="mem_producer"), lp)
         _cleanup_tiling(f)
 
@@ -296,29 +474,37 @@ def _stage2_cpu_masked_span(root: ir.Value, target: TargetSpec) -> None:
     vf, i64_ty = target.vf, ir.IntegerType.get_signless(64)
 
     def _masked_clean(f: ir.Value, *, transpose: bool = False) -> None:
-        pats = [transform.ApplyCanonicalizationPatternsOp, tvec.ApplyLowerMaskedTransfersPatternsOp, tvec.ApplyLowerBroadcastPatternsOp]
+        pats = [
+            transform.ApplyCanonicalizationPatternsOp,
+            tvec.ApplyLowerMaskedTransfersPatternsOp,
+            tvec.ApplyLowerBroadcastPatternsOp,
+        ]
         if transpose:
-            pats.append(lambda: tvec.ApplyLowerTransposePatternsOp(lowering_strategy=tvec.VectorTransposeLowering.Shuffle16x16))
+            pats.append(
+                lambda: tvec.ApplyLowerTransposePatternsOp(
+                    lowering_strategy=tvec.VectorTransposeLowering.Shuffle16x16
+                )
+            )
         pats.extend([tvec.ApplyTransferPermutationPatternsOp, ttensor.ApplyFoldTensorSubsetOpsPatternsOp])
         _patterns(f, *pats, cse=True)
 
-    def _v1d(f: ir.Value) -> None:
+    def _vec_1d(f: ir.Value) -> None:
         tiled, _ = _tile_for(_match(f, role="masked_1d_op"), [vf])
         structured.VectorizeOp(tiled, vector_sizes=[vf])
         _masked_clean(f)
 
-    def _v2d(f: ir.Value) -> None:
-        for nc in (4, 10, 20, 35):
-            ops = _match(f, role="masked_2d_op", extra_attrs={"pilot.nc": ir.IntegerAttr.get(i64_ty, nc)})
+    def _vec_2d(f: ir.Value) -> None:
+        for nc in SUPPORTED_MASKED_2D_NC:
+            ops = _match(f, role="masked_2d_op", extra_attrs={ATTR_NC: ir.IntegerAttr.get(i64_ty, nc)})
             _foreach(ops, lambda o, n=nc: structured.VectorizeOp(_tile_for(o, [0, vf])[0], vector_sizes=[n, vf]))
         _masked_clean(f, transpose=True)
 
-    def _vcol(f: ir.Value) -> None:
+    def _vec_col(f: ir.Value) -> None:
         _foreach(_match(f, role="tail_masked_op"), lambda t: structured.VectorizeOp(t, vector_sizes=[vf]))
         structured.VectorizeOp(_match(f, interface=structured.MatchInterfaceEnum.LinalgOp))
         _masked_clean(f)
 
-    def _vred(f: ir.Value) -> None:
+    def _vec_red(f: ir.Value) -> None:
         _foreach(_match(f, ops=["tensor.pad"]), lambda p: structured.VectorizeOp(p, vector_sizes=[vf]))
         structured.VectorizeOp(_match(f, interface=structured.MatchInterfaceEnum.LinalgOp))
         _patterns(
@@ -335,7 +521,12 @@ def _stage2_cpu_masked_span(root: ir.Value, target: TargetSpec) -> None:
         )
         _hoist_and_clean(f)
 
-    for pat, fn in (("grid_masked_1d", _v1d), ("grid_masked_2d", _v2d), ("grid_plane_col", _vcol), ("grid_masked_red", _vred)):
+    for pat, fn in (
+        ("grid_masked_1d", _vec_1d),
+        ("grid_masked_2d", _vec_2d),
+        ("grid_plane_col", _vec_col),
+        ("grid_masked_red", _vec_red),
+    ):
         _foreach(_match(root, ops=["func.func"], pattern=pat), fn)
 
 
@@ -343,7 +534,7 @@ def _stage2_cpu_masked_span(root: ir.Value, target: TargetSpec) -> None:
 # 4. NVIDIA GPU scf.forall Fusion Schedules
 # ---------------------------------------------------------------------------
 def _stage1_gpu_compute(root: ir.Value) -> None:
-    def _s(f: ir.Value) -> None:
+    def _sched(f: ir.Value) -> None:
         _, fa = _tile_forall(_match(f, role="consumer_scale"), [0, 1])
         mm_t, _ = _fuse_into(_match(f, role="contraction"), fa)
         _fuse_into(_match(f, role="fill_acc"), fa)
@@ -352,7 +543,7 @@ def _stage1_gpu_compute(root: ir.Value) -> None:
         _fuse_into(prod_t, lq1)
         _cleanup_tiling(f, cse=False)
 
-    _foreach(_match(root, ops=["func.func"], pattern="contraction_2cons"), _s)
+    _foreach(_match(root, ops=["func.func"], pattern="contraction_2cons"), _sched)
 
 
 def _stage1_gpu_memory(root: ir.Value) -> None:
@@ -361,22 +552,23 @@ def _stage1_gpu_memory(root: ir.Value) -> None:
         _match(root, ops=["func.func"], pattern="mem_interleaved"),
     ]).result
 
-    def _s(f: ir.Value) -> None:
+    def _sched(f: ir.Value) -> None:
         _, fa = _tile_forall(_match(f, role="mem_consumer"), [1])
         _fuse_into(_match(f, role="mem_producer"), fa)
         _cleanup_tiling(f, cse=False)
 
-    _foreach(fm, _s)
+    _foreach(fm, _sched)
 
 
 def _stage1_gpu_grid(root: ir.Value) -> None:
     for pat, role, sz in (("grid_masked_2d", "masked_2d_op", [0, 1]), ("grid_masked_1d", "masked_1d_op", [1])):
-        _foreach(
-            _match(root, ops=["func.func"], pattern=pat),
-            lambda f, r=role, s=sz: (_tile_forall(_match(f, role=r), s), _cleanup_tiling(f, cse=False)),
-        )
+        def _simple(f: ir.Value, r: str = role, s: Sequence[int] = sz) -> None:
+            _tile_forall(_match(f, role=r), s)
+            _cleanup_tiling(f, cse=False)
 
-    def _s_int(f: ir.Value) -> None:
+        _foreach(_match(root, ops=["func.func"], pattern=pat), _simple)
+
+    def _sched_int(f: ir.Value) -> None:
         t, fa = _tile_forall(_match(f, role="grid_int_contract"), [1, 1, 0])
         vp1, _ = _fuse_into(_match(f, role="grid_view_p"), fa)
         vg1, _ = _fuse_into(_match(f, role="grid_view_g"), fa)
@@ -385,17 +577,21 @@ def _stage1_gpu_grid(root: ir.Value) -> None:
         _fuse_into(vg1, lk)
         _cleanup_tiling(f, cse=False)
 
-    _foreach(_match(root, ops=["func.func"], pattern="grid_gpu_int"), _s_int)
+    _foreach(_match(root, ops=["func.func"], pattern="grid_gpu_int"), _sched_int)
 
 
-def build_schedule_module(pipeline: str, target: TargetSpec) -> Tuple[ir.Module, Dict[str, transform.NamedSequenceOp]]:
+def build_schedule_module(
+    pipeline: str, target: TargetSpec
+) -> Tuple[ir.Module, Dict[str, transform.NamedSequenceOp]]:
     """Construct a verified `transform.with_named_sequence` Module for `(pipeline, target)`."""
     mod = ir.Module.create()
     mod.operation.attributes["transform.with_named_sequence"] = ir.UnitAttr.get()
     seqs: Dict[str, transform.NamedSequenceOp] = {}
 
     def _add(name: str, fn: Callable[[ir.Value], None]) -> None:
-        seq = transform.NamedSequenceOp(name, [_any()], [], arg_attrs=[{"transform.readonly": ir.UnitAttr.get()}])
+        seq = transform.NamedSequenceOp(
+            name, [_any()], [], arg_attrs=[{"transform.readonly": ir.UnitAttr.get()}]
+        )
         with ir.InsertionPoint(seq.body):
             fn(seq.bodyTarget)
             transform.YieldOp()

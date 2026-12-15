@@ -1,4 +1,4 @@
-=== Reusable MLIR Python Schedule Library Verification Matrix (12 Payloads x 4 Targets = 48 Compilations) ===
+=== Reusable MLIR Python Schedule Library Verification Matrix (12 Payloads x 4 Targets = 48 Compilations, toolchain=mlir-python-env) ===
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx512 | allocs=0 | malloc=0 | asm= 289 LOC | target_SIMD_insns=64
 [PASS] vdw_energy             | cpu_compute_bound  | x86_avx2   | allocs=0 | malloc=0 | asm= 144 LOC | target_SIMD_insns=30
 [PASS] vdw_energy             | cpu_compute_bound  | arm_sve    | allocs=0 | malloc=0 | asm= 210 LOC | target_SIMD_insns=40
@@ -19,16 +19,16 @@
 [PASS] xc_postprocess         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=  25 LOC | target_SIMD_insns=2
 [PASS] xc_postprocess         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=  32 LOC | target_SIMD_insns=4
 [PASS] xc_postprocess         | gpu_fused_compute  | nvidia_gpu | entries=1 | fp64_ops= 3 | ptx= 102 LOC
-[PASS] vdw_q0_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 411 LOC | target_SIMD_insns=112
-[PASS] vdw_q0_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 532 LOC | target_SIMD_insns=112
+[PASS] vdw_q0_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 410 LOC | target_SIMD_insns=112
+[PASS] vdw_q0_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 531 LOC | target_SIMD_insns=112
 [PASS] vdw_q0_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 789 LOC | target_SIMD_insns=103
 [PASS] vdw_q0_kernels         | gpu_fused_compute  | nvidia_gpu | entries=1 | fp64_ops=57 | ptx=1475 LOC
 [PASS] xc_gga_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=2976 LOC | target_SIMD_insns=443
 [PASS] xc_gga_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1357 LOC | target_SIMD_insns=155
 [PASS] xc_gga_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 808 LOC | target_SIMD_insns=134
 [PASS] xc_gga_kernels         | gpu_fused_compute  | nvidia_gpu | entries=13 | fp64_ops=64 | ptx=1959 LOC
-[PASS] xc_libxc_kernels       | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1090 LOC | target_SIMD_insns=352
-[PASS] xc_libxc_kernels       | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1301 LOC | target_SIMD_insns=352
+[PASS] xc_libxc_kernels       | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1085 LOC | target_SIMD_insns=352
+[PASS] xc_libxc_kernels       | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1296 LOC | target_SIMD_insns=352
 [PASS] xc_libxc_kernels       | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm=1735 LOC | target_SIMD_insns=324
 [PASS] xc_libxc_kernels       | gpu_fused_compute  | nvidia_gpu | entries=2 | fp64_ops=223 | ptx=3827 LOC
 [PASS] pw_kernels             | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1822 LOC | target_SIMD_insns=152
@@ -47,23 +47,3 @@
 [PASS] grid_integrate         | cpu_masked_span    | x86_avx2   | allocs=0 | malloc=0 | asm=4691 LOC | target_SIMD_insns=292
 [PASS] grid_integrate         | cpu_masked_span    | arm_sve    | allocs=0 | malloc=0 | asm=3685 LOC | target_SIMD_insns=448
 [PASS] grid_integrate         | gpu_fused_compute  | nvidia_gpu | entries=7 | fp64_ops= 7 | ptx=2119 LOC
-
-=== Exact LOC Accounting (MLIR Python Infrastructure) ===
---- core/ ---
-   319 compile_mlir.py
-   276 mlir_ir.py
-   173 mlir_math_ops.py
-   430 schedules.py
-  1198 total
---- generators/ ---
-   426 generators/gen_grid_payloads.py
-   134 generators/gen_pw_payloads.py
-   165 generators/gen_vdw_payloads.py
-   302 generators/gen_xc_payloads.py
-  1027 total
---- payloads/ ---
-   131 payloads/vdw_energy.mlir
-    67 payloads/vdw_spline.mlir
-    76 payloads/weighted_contraction.mlir
-    39 payloads/xc_postprocess.mlir
-   313 total

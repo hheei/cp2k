@@ -5,24 +5,21 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PILOT_DIR="$(dirname "$SCRIPT_DIR")"
-COMPILER_PY="$PILOT_DIR/schedule-library/compile_mlir.py"
+LIB_DIR="$PILOT_DIR/schedule-library"
 IR_DIR="${1:-$PILOT_DIR/ir}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
 TARGET="${TARGET:-x86_avx512}"
 MCPU="${MCPU:-native}"
 
-DEFAULT_MLIR_PY="/home/chlo/.local/share/cp2k/dependencies/mlir-20-python/.pixi/envs/default/bin/python3"
-if [[ -n "${MLIR_PYTHON:-}" && -x "${MLIR_PYTHON}" ]]; then
-  PY_BIN="$MLIR_PYTHON"
-elif [[ -x "$DEFAULT_MLIR_PY" ]]; then
-  PY_BIN="$DEFAULT_MLIR_PY"
-elif command -v python3 >/dev/null 2>&1 && python3 -c "import mlir.ir" >/dev/null 2>&1; then
-  PY_BIN="$(command -v python3)"
-else
-  echo "ERROR: Python with official MLIR bindings (`import mlir.ir`) not found. Set MLIR_PYTHON." >&2
-  exit 1
-fi
+# shellcheck source=../schedule-library/_find_mlir_python.sh
+source "$LIB_DIR/_find_mlir_python.sh"
+PY_BIN="$(resolve_mlir_python "$PILOT_DIR")"
 
 EXTRA_ARGS=()
 [[ -n "${MLIR_JOBS:-}" ]] && EXTRA_ARGS+=(--jobs "$MLIR_JOBS")
-exec env PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" "$COMPILER_PY" build \
-  --out-dir "$IR_DIR" --target "$TARGET" --mcpu "$MCPU" "${EXTRA_ARGS[@]}"
+[[ "${MLIR_VERBOSE:-0}" == "1" ]] && EXTRA_ARGS+=(--verbose)
+exec env PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" "$LIB_DIR/compile_mlir.py" build \
+  --out-dir "$IR_DIR" --target "$TARGET" --mcpu "$MCPU" "${EXTRA_ARGS[@]}" "$@"

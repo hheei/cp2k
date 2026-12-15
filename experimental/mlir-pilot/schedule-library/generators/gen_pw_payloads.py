@@ -14,9 +14,10 @@ import mlir.ir as ir
 from mlir.dialects import arith, func, linalg, tensor
 
 from mlir_ir import (
-    TILE, c_f64, c_index, emit_func, emit_generic, emit_generic_1d, emit_interleave_2ch,
+    c_f64, c_index, emit_func, emit_generic, emit_generic_1d, emit_interleave_2ch,
     f64, map_id, map_proj, noalias_attr, run_generator_cli, tensor_t, writable_noalias_attr,
 )
+from registry import TILE
 
 
 def _extract_c128(z_in: ir.Value, i: ir.Value, c1: ir.Value, c2: ir.Value):

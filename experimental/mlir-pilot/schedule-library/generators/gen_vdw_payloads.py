@@ -20,15 +20,13 @@ import mlir.ir as ir
 from mlir.dialects import arith, func, tensor
 
 from mlir_ir import (
-    CONTRACT, TILE, ConstPool, c_f64, c_index, emit_fill, emit_for, emit_func,
+    CONTRACT, ConstPool, c_f64, c_index, emit_fill, emit_for, emit_func,
     emit_generic, emit_generic_1d, emit_matmul, emit_reduce_add, extract_slice,
     f64, i8, i64, index, insert_slice, map_id, noalias_attr, run_generator_cli,
     tensor_t, writable_attr, writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
-
-NQS = 20
-MAX_KTAB_PACKED = 65536
+from registry import TILE, VDW_MAX_KTAB_PACKED as MAX_KTAB_PACKED, VDW_NQS as NQS
 
 
 def _emit_contraction_core(name: str, rows: int, full: bool) -> None:
