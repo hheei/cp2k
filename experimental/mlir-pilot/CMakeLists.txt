@@ -15,7 +15,10 @@ set(CP2K_MLIR_PILOT_MCPU
     CACHE STRING "Target CPU passed to LLVM opt/llc for AOT MLIR codegen")
 set(CP2K_MLIR_ROOT
     "/home/chlo/.local/share/cp2k/dependencies/mlir-20/root"
-    CACHE PATH "Optional local prefix containing usr/lib/llvm-20/bin/mlir-opt")
+    CACHE PATH "Optional local prefix containing usr/lib/llvm-20/bin/mlir-translate")
+set(CP2K_MLIR_PYTHON
+    "/home/chlo/.local/share/cp2k/dependencies/mlir-20-python/.pixi/envs/default/bin/python3"
+    CACHE FILEPATH "Python interpreter with official MLIR 20 Python bindings (import mlir.ir)")
 
 set(_mlir_ir_dir "${CMAKE_CURRENT_BINARY_DIR}/ir")
 set(_mlir_objs
@@ -31,35 +34,26 @@ set(_mlir_objs
 set(_mlir_build_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_mlir_kernels.sh")
 set(_mlir_deps
     "${_mlir_build_script}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/mlir_gen_common.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/mlir_math_ops.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/mlir_ir.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/mlir_math_ops.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/schedules.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/compile_mlir.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_vdw_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_xc_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_grid_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_pw_payloads.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/multi_consumer_fusion.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/producer_consumer_fusion.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/register_tiling.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/small_contraction.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/vector_reduction.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/masked_vectorization.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/buffer_elimination.sh"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/targets/${CP2K_MLIR_PILOT_TARGET}.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/targets/${CP2K_MLIR_PILOT_TARGET}.env"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/pipelines/cpu_compute_bound.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/pipelines/cpu_memory_bound.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/pipelines/cpu_masked_span.mlir"
 )
 
 add_custom_command(
   OUTPUT ${_mlir_objs}
   COMMAND ${CMAKE_COMMAND} -E env
+          "MLIR_PYTHON=${CP2K_MLIR_PYTHON}"
           "MLIR_ROOT=${CP2K_MLIR_ROOT}"
           "TARGET=${CP2K_MLIR_PILOT_TARGET}"
           "MCPU=${CP2K_MLIR_PILOT_MCPU}"
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
   DEPENDS ${_mlir_deps}
-  COMMENT "AOT compiling MLIR Regions 1-5 (vdW + XC + Grid + PW) kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
+  COMMENT "AOT compiling MLIR Regions 1-5 (vdW + XC + Grid + PW) via MLIR Python bindings (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
   VERBATIM
 )
 

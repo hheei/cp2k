@@ -1,400 +1,134 @@
 #!/usr/bin/env python3
-"""Parametric MLIR payload generator for CP2K Distributed FFT / PW Transfer Pipeline (Region 5+).
-
-Generates `pw_kernels.mlir` covering reusable PW ray-space, G-space, halo, and
-real/complex pack-unpack kernels:
-  1. `pw_ray_ig_vec_{over,accum}_tile64`:
-       z_out[i] (=|+=) (alpha * (-Im(z_in[i]) * g_vec[i]), alpha * (Re(z_in[i]) * g_vec[i]))
-     Reused by ray-space X-FFT chunks, pw_derive_axpy, AND cp2k_ig_mul_ortho_dp (alpha=1)!
-  2. `pw_ray_ig_const_{over,accum}_tile64`:
-       z_out[i] (=|+=) (-Im(z_in[i]) * g_val, Re(z_in[i]) * g_val)
-  3. `pw_scale_complex_tile64`:
-       z_out[i] = scale * z_in[i]
-  4. `pw_halo_add_tile64`:
-       dst[i] += src[i]
-  5. `pw_r2c_tile64` & `pw_c2r_tile64`:
-       dst[i] = (src[i], 0.0) and dst[i] = Re(src[i])
-  6. `pw_pack_pair_tile64`, `pw_pack_pair_scaled_tile64`, `pw_unpack_pair_{over,accum}_tile64`:
-       Replaces ~256 LOC of duplicated handwritten AVX-512/AVX2 intrinsics in `src/pw/pw_copy_kernels.c`.
-
-All kernels compile through the SINGLE reusable Schedule Library (`cpu_memory_bound` on
-x86_avx512/x86_avx2/arm_sve and `gpu_fused_compute` on nvidia_gpu sm_80) with ZERO
-memref.alloc, ZERO custom C++ passes, and ZERO target-specific code in this generator.
-"""
+"""Structured MLIR payload generator for CP2K Distributed FFT / PW Transfer Pipeline (Region 5+)."""
 from __future__ import annotations
 
-from typing import List
+import sys
+from pathlib import Path
+from typing import Callable, Dict
 
-from mlir_gen_common import TILE, maps, run_generator_cli
+_LIB_DIR = str(Path(__file__).resolve().parent.parent)
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
 
+import mlir.ir as ir
+from mlir.dialects import arith, func, linalg, tensor
 
-def _emit_ray_ig_vec_tile(accum: bool) -> str:
-    name = "pw_ray_ig_vec_accum_tile64" if accum else "pw_ray_ig_vec_over_tile64"
-    t = f"tensor<{TILE}xf64>"
-    tc = f"tensor<{TILE}x2xf64>"
-    upd = "      %upd = arith.addf %cur, %d : f64\n      linalg.yield %upd : f64" if accum else "      linalg.yield %d : f64"
-    return f"""  func.func @{name}(
-      %g_vec: {t} {{llvm.noalias}},
-      %z_in: tensor<{TILE * 2}xf64> {{llvm.noalias}},
-      %alpha: f64,
-      %z_out: {tc} {{bufferization.writable = true, llvm.noalias}}
-  ) -> {tc} attributes {{pilot.pattern = "mem_interleaved"}} {{
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c2 = arith.constant 2 : index
-    %e = tensor.empty() : {t}
-    %re, %im = linalg.generic {{
-      indexing_maps = [#map_1d, #map_1d, #map_1d],
-      iterator_types = ["parallel"]
-    }} ins(%g_vec : {t})
-      outs(%e, %e : {t}, {t})
-      attrs = {{pilot.role = "mem_producer"}} {{
-    ^bb0(%g0: f64, %o0: f64, %o1: f64):
-      %i = linalg.index 0 : index
-      %g = arith.mulf %g0, %alpha : f64
-      %ng = arith.negf %g : f64
-      %i2 = arith.muli %i, %c2 : index
-      %i2p1 = arith.addi %i2, %c1 : index
-      %zr = tensor.extract %z_in[%i2] : tensor<{TILE * 2}xf64>
-      %zi = tensor.extract %z_in[%i2p1] : tensor<{TILE * 2}xf64>
-      %dr = arith.mulf %ng, %zi : f64
-      %di = arith.mulf %g, %zr : f64
-      linalg.yield %dr, %di : f64, f64
-    }} -> ({t}, {t})
-
-    %res = linalg.generic {{
-      indexing_maps = [#map_bcast, #map_bcast, #map_2d],
-      iterator_types = ["parallel", "parallel"]
-    }} ins(%re, %im : {t}, {t})
-      outs(%z_out : {tc})
-      attrs = {{pilot.role = "mem_consumer"}} {{
-    ^bb0(%dr: f64, %di: f64, %cur: f64):
-      %j = linalg.index 1 : index
-      %is0 = arith.cmpi eq, %j, %c0 : index
-      %d = arith.select %is0, %dr, %di : f64
-{upd}
-    }} -> {tc}
-    return %res : {tc}
-  }}
-"""
+from mlir_ir import (
+    TILE, c_f64, c_index, emit_func, emit_generic, emit_generic_1d, emit_interleave_2ch,
+    f64, map_id, map_proj, noalias_attr, run_generator_cli, tensor_t, writable_noalias_attr,
+)
 
 
-def _emit_ray_ig_const_tile(accum: bool) -> str:
-    name = "pw_ray_ig_const_accum_tile64" if accum else "pw_ray_ig_const_over_tile64"
-    t = f"tensor<{TILE}xf64>"
-    tc = f"tensor<{TILE}x2xf64>"
-    upd = "      %upd = arith.addf %cur, %d : f64\n      linalg.yield %upd : f64" if accum else "      linalg.yield %d : f64"
-    return f"""  func.func @{name}(
-      %z_in: tensor<{TILE * 2}xf64> {{llvm.noalias}},
-      %g_val: f64,
-      %z_out: {tc} {{bufferization.writable = true, llvm.noalias}}
-  ) -> {tc} attributes {{pilot.pattern = "mem_interleaved"}} {{
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c2 = arith.constant 2 : index
-    %ng = arith.negf %g_val : f64
-    %e = tensor.empty() : {t}
-    %re, %im = linalg.generic {{
-      indexing_maps = [#map_1d, #map_1d],
-      iterator_types = ["parallel"]
-    }} outs(%e, %e : {t}, {t})
-      attrs = {{pilot.role = "mem_producer"}} {{
-    ^bb0(%o0: f64, %o1: f64):
-      %i = linalg.index 0 : index
-      %i2 = arith.muli %i, %c2 : index
-      %i2p1 = arith.addi %i2, %c1 : index
-      %zr = tensor.extract %z_in[%i2] : tensor<{TILE * 2}xf64>
-      %zi = tensor.extract %z_in[%i2p1] : tensor<{TILE * 2}xf64>
-      %dr = arith.mulf %ng, %zi : f64
-      %di = arith.mulf %g_val, %zr : f64
-      linalg.yield %dr, %di : f64, f64
-    }} -> ({t}, {t})
-
-    %res = linalg.generic {{
-      indexing_maps = [#map_bcast, #map_bcast, #map_2d],
-      iterator_types = ["parallel", "parallel"]
-    }} ins(%re, %im : {t}, {t})
-      outs(%z_out : {tc})
-      attrs = {{pilot.role = "mem_consumer"}} {{
-    ^bb0(%dr: f64, %di: f64, %cur: f64):
-      %j = linalg.index 1 : index
-      %is0 = arith.cmpi eq, %j, %c0 : index
-      %d = arith.select %is0, %dr, %di : f64
-{upd}
-    }} -> {tc}
-    return %res : {tc}
-  }}
-"""
+def _extract_c128(z_in: ir.Value, i: ir.Value, c1: ir.Value, c2: ir.Value):
+    i2 = arith.MulIOp(i, c2).result
+    return tensor.ExtractOp(z_in, [i2]).result, tensor.ExtractOp(z_in, [arith.AddIOp(i2, c1).result]).result
 
 
-def _emit_scale_complex_tile() -> str:
-    t = f"tensor<{TILE * 2}xf64>"
-    return f"""  func.func @pw_scale_complex_tile64(
-      %z_in: {t} {{llvm.noalias}},
-      %scale: f64,
-      %z_out: {t} {{bufferization.writable = true, llvm.noalias}}
-  ) -> {t} attributes {{pilot.pattern = "mem_producer_consumer"}} {{
-    %e = tensor.empty() : {t}
-    %scaled = linalg.generic {{
-      indexing_maps = [{maps(2)}],
-      iterator_types = ["parallel"]
-    }} ins(%z_in : {t})
-      outs(%e : {t})
-      attrs = {{pilot.role = "mem_producer"}} {{
-    ^bb0(%v: f64, %o: f64):
-      %p = arith.mulf %v, %scale : f64
-      linalg.yield %p : f64
-    }} -> {t}
+def _emit_ray_ig_tile(vec_g: bool, accum: bool) -> None:
+    t, t2, tc = tensor_t(TILE), tensor_t(TILE * 2), tensor_t(TILE, 2)
+    na, wna = noalias_attr(), writable_noalias_attr()
+    name = f"pw_ray_ig_{'vec' if vec_g else 'const'}_{'accum' if accum else 'over'}_tile64"
+    args = [(t, na), (t2, na), f64(), (tc, wna)] if vec_g else [(t2, na), f64(), (tc, wna)]
 
-    %res = linalg.generic {{
-      indexing_maps = [{maps(2)}],
-      iterator_types = ["parallel"]
-    }} ins(%scaled : {t})
-      outs(%z_out : {t})
-      attrs = {{pilot.role = "mem_consumer"}} {{
-    ^bb0(%p: f64, %o: f64):
-      linalg.yield %p : f64
-    }} -> {t}
-    return %res : {t}
-  }}
-"""
+    with emit_func(name, args, [tc], pattern="mem_interleaved") as (_, a):
+        c0, c1, c2 = c_index(0), c_index(1), c_index(2)
+        e = tensor.EmptyOp([TILE], f64()).result
+        if vec_g:
+            g_vec, z_in, alpha, z_out = a
+            def _prod(g0, _o0, _o1):
+                g = arith.MulFOp(g0, alpha).result
+                zr, zi = _extract_c128(z_in, linalg.IndexOp(0).result, c1, c2)
+                return [arith.MulFOp(arith.NegFOp(g).result, zi).result, arith.MulFOp(g, zr).result]
+            re, im = emit_generic_1d([g_vec], [e, e], _prod, role="mem_producer")
+        else:
+            z_in, g_val, z_out = a
+            ng = arith.NegFOp(g_val).result
+            def _prod(_o0, _o1):
+                zr, zi = _extract_c128(z_in, linalg.IndexOp(0).result, c1, c2)
+                return [arith.MulFOp(ng, zi).result, arith.MulFOp(g_val, zr).result]
+            re, im = emit_generic_1d([], [e, e], _prod, role="mem_producer")
+        func.ReturnOp([emit_interleave_2ch(re, im, z_out, c0, accum=accum)])
 
 
-def _emit_halo_add_tile() -> str:
-    t = f"tensor<{TILE}xf64>"
-    return f"""  func.func @pw_halo_add_tile64(
-      %src: {t} {{llvm.noalias}},
-      %dst: {t} {{bufferization.writable = true, llvm.noalias}}
-  ) -> {t} attributes {{pilot.pattern = "mem_producer_consumer"}} {{
-    %e = tensor.empty() : {t}
-    %s = linalg.generic {{
-      indexing_maps = [{maps(2)}],
-      iterator_types = ["parallel"]
-    }} ins(%src : {t})
-      outs(%e : {t})
-      attrs = {{pilot.role = "mem_producer"}} {{
-    ^bb0(%v: f64, %o: f64):
-      linalg.yield %v : f64
-    }} -> {t}
-
-    %res = linalg.generic {{
-      indexing_maps = [{maps(2)}],
-      iterator_types = ["parallel"]
-    }} ins(%s : {t})
-      outs(%dst : {t})
-      attrs = {{pilot.role = "mem_consumer"}} {{
-    ^bb0(%v: f64, %cur: f64):
-      %sum = arith.addf %cur, %v : f64
-      linalg.yield %sum : f64
-    }} -> {t}
-    return %res : {t}
-  }}
-"""
+def _emit_scale_complex_tile() -> None:
+    t2, na, wna = tensor_t(TILE * 2), noalias_attr(), writable_noalias_attr()
+    with emit_func("pw_scale_complex_tile64", [(t2, na), f64(), (t2, wna)], [t2], pattern="mem_producer_consumer") as (_, (z_in, scale, z_out)):
+        scaled = emit_generic_1d([z_in], [tensor.EmptyOp([TILE * 2], f64()).result], lambda v, _o: arith.MulFOp(v, scale).result, role="mem_producer")[0]
+        func.ReturnOp(emit_generic_1d([scaled], [z_out], lambda p, _o: p, role="mem_consumer"))
 
 
-def _emit_r2c_tile() -> str:
-    t = f"tensor<{TILE}xf64>"
-    tc = f"tensor<{TILE}x2xf64>"
-    return f"""  func.func @pw_r2c_tile64(
-      %src: {t} {{llvm.noalias}},
-      %dst: {tc} {{bufferization.writable = true, llvm.noalias}}
-  ) -> {tc} attributes {{pilot.pattern = "mem_producer_consumer"}} {{
-    %c0 = arith.constant 0 : index
-    %z = arith.constant 0.0 : f64
-    %e = tensor.empty() : {t}
-    %re = linalg.generic {{
-      indexing_maps = [{maps(2)}],
-      iterator_types = ["parallel"]
-    }} ins(%src : {t})
-      outs(%e : {t})
-      attrs = {{pilot.role = "mem_producer"}} {{
-    ^bb0(%v: f64, %o: f64):
-      linalg.yield %v : f64
-    }} -> {t}
-
-    %res = linalg.generic {{
-      indexing_maps = [#map_bcast, #map_2d],
-      iterator_types = ["parallel", "parallel"]
-    }} ins(%re : {t})
-      outs(%dst : {tc})
-      attrs = {{pilot.role = "mem_consumer"}} {{
-    ^bb0(%v: f64, %o: f64):
-      %j = linalg.index 1 : index
-      %is0 = arith.cmpi eq, %j, %c0 : index
-      %d = arith.select %is0, %v, %z : f64
-      linalg.yield %d : f64
-    }} -> {tc}
-    return %res : {tc}
-  }}
-"""
+def _emit_halo_add_tile() -> None:
+    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
+    with emit_func("pw_halo_add_tile64", [(t, na), (t, wna)], [t], pattern="mem_producer_consumer") as (_, (src, dst)):
+        s = emit_generic_1d([src], [tensor.EmptyOp([TILE], f64()).result], lambda v, _o: v, role="mem_producer")[0]
+        func.ReturnOp(emit_generic_1d([s], [dst], lambda v, cur: arith.AddFOp(cur, v).result, role="mem_consumer"))
 
 
-def _emit_c2r_tile() -> str:
-    t = f"tensor<{TILE}xf64>"
-    return f"""  func.func @pw_c2r_tile64(
-      %src: tensor<{TILE * 2}xf64> {{llvm.noalias}},
-      %dst: {t} {{bufferization.writable = true, llvm.noalias}}
-  ) -> {t} attributes {{pilot.pattern = "mem_interleaved"}} {{
-    %c2 = arith.constant 2 : index
-    %e = tensor.empty() : {t}
-    %re = linalg.generic {{
-      indexing_maps = [#map_1d],
-      iterator_types = ["parallel"]
-    }} outs(%e : {t})
-      attrs = {{pilot.role = "mem_producer"}} {{
-    ^bb0(%o: f64):
-      %i = linalg.index 0 : index
-      %i2 = arith.muli %i, %c2 : index
-      %zr = tensor.extract %src[%i2] : tensor<{TILE * 2}xf64>
-      linalg.yield %zr : f64
-    }} -> {t}
-
-    %res = linalg.generic {{
-      indexing_maps = [{maps(2)}],
-      iterator_types = ["parallel"]
-    }} ins(%re : {t})
-      outs(%dst : {t})
-      attrs = {{pilot.role = "mem_consumer"}} {{
-    ^bb0(%v: f64, %o: f64):
-      linalg.yield %v : f64
-    }} -> {t}
-    return %res : {t}
-  }}
-"""
+def _emit_r2c_tile() -> None:
+    t, tc, na, wna = tensor_t(TILE), tensor_t(TILE, 2), noalias_attr(), writable_noalias_attr()
+    with emit_func("pw_r2c_tile64", [(t, na), (tc, wna)], [tc], pattern="mem_producer_consumer") as (_, (src, dst)):
+        c0, zero = c_index(0), c_f64(0.0)
+        re = emit_generic_1d([src], [tensor.EmptyOp([TILE], f64()).result], lambda v, _o: v, role="mem_producer")[0]
+        res = emit_generic(
+            [re], [dst], [map_proj(2, [0]), map_id(2)], ["parallel", "parallel"],
+            lambda v, _o: arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, linalg.IndexOp(1).result, c0).result, v, zero).result,
+            role="mem_consumer",
+        )
+        func.ReturnOp(res)
 
 
-def _emit_pack_pair_tile(scaled: bool) -> str:
-    t = f"tensor<{TILE}xf64>"
-    tc = f"tensor<{TILE}x2xf64>"
-    if scaled:
-        name = "pw_pack_pair_scaled_tile64"
-        sig = f"%a: {t} {{llvm.noalias}}, %b: {t} {{llvm.noalias}}, %ska: {t} {{llvm.noalias}}, %skb: {t} {{llvm.noalias}}, %sa: f64, %sb: f64"
-        ins_v = "%a, %b, %ska, %skb"
-        ins_t = f"{t}, {t}, {t}, {t}"
-        n_m = 6
-        bb = "%va: f64, %vb: f64, %vska: f64, %vskb: f64, %o0: f64, %o1: f64"
-        body = """      %pa = arith.mulf %vska, %va : f64
-      %pb = arith.mulf %vskb, %vb : f64
-      %xa = arith.mulf %sa, %pa : f64
-      %xb = arith.mulf %sb, %pb : f64"""
-    else:
-        name = "pw_pack_pair_tile64"
-        sig = f"%a: {t} {{llvm.noalias}}, %b: {t} {{llvm.noalias}}, %sa: f64, %sb: f64"
-        ins_v = "%a, %b"
-        ins_t = f"{t}, {t}"
-        n_m = 4
-        bb = "%va: f64, %vb: f64, %o0: f64, %o1: f64"
-        body = """      %xa = arith.mulf %sa, %va : f64
-      %xb = arith.mulf %sb, %vb : f64"""
-    return f"""  func.func @{name}(
-      {sig},
-      %dst: {tc} {{bufferization.writable = true, llvm.noalias}}
-  ) -> {tc} attributes {{pilot.pattern = "mem_producer_consumer"}} {{
-    %c0 = arith.constant 0 : index
-    %e = tensor.empty() : {t}
-    %re, %im = linalg.generic {{
-      indexing_maps = [{maps(n_m)}],
-      iterator_types = ["parallel"]
-    }} ins({ins_v} : {ins_t})
-      outs(%e, %e : {t}, {t})
-      attrs = {{pilot.role = "mem_producer"}} {{
-    ^bb0({bb}):
-{body}
-      linalg.yield %xa, %xb : f64, f64
-    }} -> ({t}, {t})
-
-    %res = linalg.generic {{
-      indexing_maps = [#map_bcast, #map_bcast, #map_2d],
-      iterator_types = ["parallel", "parallel"]
-    }} ins(%re, %im : {t}, {t})
-      outs(%dst : {tc})
-      attrs = {{pilot.role = "mem_consumer"}} {{
-    ^bb0(%vr: f64, %vi: f64, %o: f64):
-      %j = linalg.index 1 : index
-      %is0 = arith.cmpi eq, %j, %c0 : index
-      %d = arith.select %is0, %vr, %vi : f64
-      linalg.yield %d : f64
-    }} -> {tc}
-    return %res : {tc}
-  }}
-"""
+def _emit_c2r_tile() -> None:
+    t, t2, na, wna = tensor_t(TILE), tensor_t(TILE * 2), noalias_attr(), writable_noalias_attr()
+    with emit_func("pw_c2r_tile64", [(t2, na), (t, wna)], [t], pattern="mem_interleaved") as (_, (src, dst)):
+        c2 = c_index(2)
+        re = emit_generic_1d([], [tensor.EmptyOp([TILE], f64()).result], lambda _o: tensor.ExtractOp(src, [arith.MulIOp(linalg.IndexOp(0).result, c2).result]).result, role="mem_producer")[0]
+        func.ReturnOp(emit_generic_1d([re], [dst], lambda v, _o: v, role="mem_consumer"))
 
 
-def _emit_unpack_pair_tile(accum: bool) -> str:
+def _emit_pack_pair_tile(scaled: bool) -> None:
+    t, tc, na, wna = tensor_t(TILE), tensor_t(TILE, 2), noalias_attr(), writable_noalias_attr()
+    name = "pw_pack_pair_scaled_tile64" if scaled else "pw_pack_pair_tile64"
+    args = [(t, na)] * (4 if scaled else 2) + [f64(), f64(), (tc, wna)]
+    with emit_func(name, args, [tc], pattern="mem_producer_consumer") as (_, a):
+        e, c0 = tensor.EmptyOp([TILE], f64()).result, c_index(0)
+        if scaled:
+            va, vb, ska, skb, sa, sb, dst = a
+            re, im = emit_generic_1d(
+                [va, vb, ska, skb], [e, e],
+                lambda x, y, kx, ky, _o0, _o1: [arith.MulFOp(sa, arith.MulFOp(kx, x).result).result, arith.MulFOp(sb, arith.MulFOp(ky, y).result).result],
+                role="mem_producer",
+            )
+        else:
+            va, vb, sa, sb, dst = a
+            re, im = emit_generic_1d([va, vb], [e, e], lambda x, y, _o0, _o1: [arith.MulFOp(sa, x).result, arith.MulFOp(sb, y).result], role="mem_producer")
+        func.ReturnOp([emit_interleave_2ch(re, im, dst, c0)])
+
+
+def _emit_unpack_pair_tile(accum: bool) -> None:
+    t, t2, na, wna = tensor_t(TILE), tensor_t(TILE * 2), noalias_attr(), writable_noalias_attr()
     name = "pw_unpack_pair_accum_tile64" if accum else "pw_unpack_pair_over_tile64"
-    t = f"tensor<{TILE}xf64>"
-    upd = (
-        "      %ra = arith.addf %oa, %vr : f64\n"
-        "      %rb = arith.addf %ob, %vi : f64\n"
-        "      linalg.yield %ra, %rb : f64, f64"
-        if accum
-        else "      linalg.yield %vr, %vi : f64, f64"
-    )
-    return f"""  func.func @{name}(
-      %src: tensor<{TILE * 2}xf64> {{llvm.noalias}},
-      %a_out: {t} {{bufferization.writable = true, llvm.noalias}},
-      %b_out: {t} {{bufferization.writable = true, llvm.noalias}}
-  ) -> ({t}, {t}) attributes {{pilot.pattern = "mem_interleaved"}} {{
-    %c1 = arith.constant 1 : index
-    %c2 = arith.constant 2 : index
-    %e = tensor.empty() : {t}
-    %re, %im = linalg.generic {{
-      indexing_maps = [#map_1d, #map_1d],
-      iterator_types = ["parallel"]
-    }} outs(%e, %e : {t}, {t})
-      attrs = {{pilot.role = "mem_producer"}} {{
-    ^bb0(%o0: f64, %o1: f64):
-      %i = linalg.index 0 : index
-      %i2 = arith.muli %i, %c2 : index
-      %i2p1 = arith.addi %i2, %c1 : index
-      %zr = tensor.extract %src[%i2] : tensor<{TILE * 2}xf64>
-      %zi = tensor.extract %src[%i2p1] : tensor<{TILE * 2}xf64>
-      linalg.yield %zr, %zi : f64, f64
-    }} -> ({t}, {t})
-
-    %ra, %rb = linalg.generic {{
-      indexing_maps = [{maps(4)}],
-      iterator_types = ["parallel"]
-    }} ins(%re, %im : {t}, {t})
-      outs(%a_out, %b_out : {t}, {t})
-      attrs = {{pilot.role = "mem_consumer"}} {{
-    ^bb0(%vr: f64, %vi: f64, %oa: f64, %ob: f64):
-{upd}
-    }} -> ({t}, {t})
-    return %ra, %rb : {t}, {t}
-  }}
-"""
+    with emit_func(name, [(t2, na), (t, wna), (t, wna)], [t, t], pattern="mem_interleaved") as (_, (src, a_out, b_out)):
+        c1, c2, e = c_index(1), c_index(2), tensor.EmptyOp([TILE], f64()).result
+        re, im = emit_generic_1d([], [e, e], lambda _o0, _o1: list(_extract_c128(src, linalg.IndexOp(0).result, c1, c2)), role="mem_producer")
+        body = (lambda vr, vi, oa, ob: [arith.AddFOp(oa, vr).result, arith.AddFOp(ob, vi).result]) if accum else (lambda vr, vi, _oa, _ob: [vr, vi])
+        func.ReturnOp(emit_generic_1d([re, im], [a_out, b_out], body, role="mem_consumer"))
 
 
-def gen_pw_kernels() -> str:
-    parts: List[str] = [
-        _emit_ray_ig_vec_tile(False),
-        _emit_ray_ig_vec_tile(True),
-        _emit_ray_ig_const_tile(False),
-        _emit_ray_ig_const_tile(True),
-        _emit_scale_complex_tile(),
-        _emit_halo_add_tile(),
-        _emit_r2c_tile(),
-        _emit_c2r_tile(),
-        _emit_pack_pair_tile(False),
-        _emit_pack_pair_tile(True),
-        _emit_unpack_pair_tile(False),
-        _emit_unpack_pair_tile(True),
-    ]
-    header = (
-        "// Generated by gen_pw_payloads.py — Distributed PW / Ray-Space / Pack-Unpack Kernels\n"
-        "#map_1d = affine_map<(d0) -> (d0)>\n"
-        "#map_2d = affine_map<(d0, d1) -> (d0, d1)>\n"
-        "#map_bcast = affine_map<(d0, d1) -> (d0)>\n"
-        "module {\n"
-    )
-    return header + "\n".join(parts) + "}\n"
+def build_pw_kernels() -> None:
+    for vec_g in (True, False):
+        for accum in (False, True):
+            _emit_ray_ig_tile(vec_g, accum)
+    _emit_scale_complex_tile()
+    _emit_halo_add_tile()
+    _emit_r2c_tile()
+    _emit_c2r_tile()
+    _emit_pack_pair_tile(False)
+    _emit_pack_pair_tile(True)
+    _emit_unpack_pair_tile(False)
+    _emit_unpack_pair_tile(True)
 
 
-GENERATORS = {
-    "pw_kernels": gen_pw_kernels,
-}
-
+BUILDERS: Dict[str, Callable[[], None]] = {"pw_kernels": build_pw_kernels}
 
 if __name__ == "__main__":
-    run_generator_cli("Generate parametric CP2K PW/FFT MLIR payloads", GENERATORS)
+    run_generator_cli("Generate structured CP2K PW/FFT MLIR payloads", BUILDERS)
