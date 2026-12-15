@@ -1,13 +1,21 @@
 # Shared host-neutral discovery for the Python interpreter providing official MLIR bindings.
 # Sourced by scripts/build_mlir_kernels.sh and schedule-library/verify_schedule_library.sh.
-# Resolution order:
-#   1. $MLIR_PYTHON (explicit override)
-#   2. Active `python3` in PATH with `import mlir.ir` (honors activated Pixi/Conda/Spack/HPC env)
-#   3. Optional repo-provisioned `<workspace>/dependencies/mlir-20-python` convenience location
+# Resolution order (aligned with mlir/CMakeLists.txt and tools/cp2k_dev_lib/env_doctor.py):
+#   1. $MLIR_PYTHON (explicit override; fails clearly if missing or lacks `import mlir.ir`)
+#   2. Active `python3` in PATH with `import mlir.ir` (honors activated Pixi/Conda/Spack/venv/modules)
+#   3. Optional repo-provisioned `<ancestor>/dependencies/mlir-20-python/.pixi/envs/default/bin/python3`
 
 resolve_mlir_python() {
   local start_dir="${1:-$(pwd -P)}"
-  if [[ -n "${MLIR_PYTHON:-}" && -x "${MLIR_PYTHON}" ]]; then
+  if [[ -n "${MLIR_PYTHON:-}" ]]; then
+    if [[ ! -x "${MLIR_PYTHON}" ]]; then
+      echo "ERROR: Explicit MLIR_PYTHON='${MLIR_PYTHON}' does not exist or is not executable." >&2
+      return 1
+    fi
+    if ! "${MLIR_PYTHON}" -c "import mlir.ir" >/dev/null 2>&1; then
+      echo "ERROR: Explicit MLIR_PYTHON='${MLIR_PYTHON}' cannot import 'mlir.ir' (MLIR 20 Python bindings required)." >&2
+      return 1
+    fi
     printf '%s\n' "$MLIR_PYTHON"
     return 0
   fi
@@ -20,7 +28,7 @@ resolve_mlir_python() {
   local dir="$start_dir"
   while true; do
     local cand="$dir/dependencies/mlir-20-python/.pixi/envs/default/bin/python3"
-    if [[ -x "$cand" ]]; then
+    if [[ -x "$cand" ]] && "$cand" -c "import mlir.ir" >/dev/null 2>&1; then
       printf '%s\n' "$cand"
       return 0
     fi

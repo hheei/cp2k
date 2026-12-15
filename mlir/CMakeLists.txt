@@ -14,51 +14,89 @@ set(CP2K_MLIR_MCPU
     ""
     CACHE STRING "Optional LLVM opt/llc -mcpu override (empty = portable target ISA: x86-64-v4/x86-64-v3/+sve; e.g. native, znver5, sapphirerapids)")
 
-# Host-neutral, environment-manager-agnostic discovery for Python with MLIR 20 bindings:
-#   1. Explicit $MLIR_PYTHON override
-#   2. Active `python3` on PATH (honors activated Pixi, Conda, Spack, venv, or HPC modules)
-#   3. Optional repo-provisioned `<workspace>/dependencies/mlir-20-python` convenience location
-#   4. Standard `python3` fallback
+# Host-neutral, environment-manager-agnostic discovery for Python with MLIR 20 bindings
+# (matches mlir/schedule-library/_find_mlir_python.sh and tools/cp2k_dev_lib/env_doctor.py):
+#   1. Explicit -DCP2K_MLIR_PYTHON=<path> or $MLIR_PYTHON override (fail clearly if invalid)
+#   2. Active `python3` on PATH with `import mlir.ir` (honors activated Pixi/Conda/Spack/venv/modules)
+#   3. Optional repo-provisioned `<ancestor>/dependencies/mlir-20-python/.pixi/envs/default/bin/python3`
 set(_default_mlir_python "")
-if(DEFINED ENV{MLIR_PYTHON} AND EXISTS "$ENV{MLIR_PYTHON}")
-  set(_default_mlir_python "$ENV{MLIR_PYTHON}")
-endif()
-if(NOT _default_mlir_python)
-  find_program(_path_python3 NAMES python3)
-  if(_path_python3)
-    execute_process(
-      COMMAND "${_path_python3}" -c "import mlir.ir"
-      RESULT_VARIABLE _path_py_mlir_rc
-      OUTPUT_QUIET
-      ERROR_QUIET
-    )
-    if(_path_py_mlir_rc EQUAL 0)
-      set(_default_mlir_python "${_path_python3}")
+if(NOT DEFINED CP2K_MLIR_PYTHON OR CP2K_MLIR_PYTHON STREQUAL "")
+  if(DEFINED ENV{MLIR_PYTHON} AND NOT "$ENV{MLIR_PYTHON}" STREQUAL "")
+    if(NOT EXISTS "$ENV{MLIR_PYTHON}")
+      message(FATAL_ERROR
+        "Explicit MLIR_PYTHON='$ENV{MLIR_PYTHON}' does not exist. "
+        "Provide a valid Python interpreter with 'mlir.ir' bindings or unset MLIR_PYTHON.")
+    endif()
+    set(_default_mlir_python "$ENV{MLIR_PYTHON}")
+  endif()
+  if(NOT _default_mlir_python)
+    find_program(_path_python3 NAMES python3)
+    if(_path_python3)
+      execute_process(
+        COMMAND "${_path_python3}" -c "import mlir.ir"
+        RESULT_VARIABLE _path_py_mlir_rc
+        OUTPUT_QUIET
+        ERROR_QUIET
+      )
+      if(_path_py_mlir_rc EQUAL 0)
+        set(_default_mlir_python "${_path_python3}")
+      endif()
     endif()
   endif()
-endif()
-if(NOT _default_mlir_python)
-  set(_search_dir "${CMAKE_CURRENT_SOURCE_DIR}")
-  while(TRUE)
-    set(_cand "${_search_dir}/dependencies/mlir-20-python/.pixi/envs/default/bin/python3")
-    if(EXISTS "${_cand}")
-      set(_default_mlir_python "${_cand}")
-      break()
-    endif()
-    get_filename_component(_parent "${_search_dir}" DIRECTORY)
-    if(_parent STREQUAL _search_dir)
-      break()
-    endif()
-    set(_search_dir "${_parent}")
-  endwhile()
-endif()
-if(NOT _default_mlir_python)
-  find_program(_default_mlir_python NAMES python3)
+  if(NOT _default_mlir_python)
+    set(_search_dir "${CMAKE_CURRENT_SOURCE_DIR}")
+    while(TRUE)
+      set(_cand "${_search_dir}/dependencies/mlir-20-python/.pixi/envs/default/bin/python3")
+      if(EXISTS "${_cand}")
+        execute_process(
+          COMMAND "${_cand}" -c "import mlir.ir"
+          RESULT_VARIABLE _cand_py_mlir_rc
+          OUTPUT_QUIET
+          ERROR_QUIET
+        )
+        if(_cand_py_mlir_rc EQUAL 0)
+          set(_default_mlir_python "${_cand}")
+          break()
+        endif()
+      endif()
+      get_filename_component(_parent "${_search_dir}" DIRECTORY)
+      if(_parent STREQUAL _search_dir)
+        break()
+      endif()
+      set(_search_dir "${_parent}")
+    endwhile()
+  endif()
 endif()
 
 set(CP2K_MLIR_PYTHON
     "${_default_mlir_python}"
     CACHE FILEPATH "Python interpreter with official MLIR 20 Python bindings (import mlir.ir)")
+
+if(NOT CP2K_MLIR_PYTHON)
+  message(FATAL_ERROR
+    "Python interpreter with official MLIR 20 bindings ('import mlir.ir') not found. "
+    "Activate an environment providing mlir.ir, provision mlir/toolchain/pixi.toml "
+    "('tools/cp2k-dev configure --mlir --setup-mlir'), or pass -DCP2K_MLIR_PYTHON=/path/to/python3.")
+endif()
+if(NOT EXISTS "${CP2K_MLIR_PYTHON}")
+  message(FATAL_ERROR
+    "CP2K_MLIR_PYTHON='${CP2K_MLIR_PYTHON}' does not exist. "
+    "Pass a valid interpreter via -DCP2K_MLIR_PYTHON=/path/to/python3.")
+endif()
+execute_process(
+  COMMAND "${CP2K_MLIR_PYTHON}" -c "import mlir.ir"
+  RESULT_VARIABLE _mlir_py_check_rc
+  ERROR_VARIABLE _mlir_py_check_err
+  OUTPUT_QUIET
+  ERROR_STRIP_TRAILING_WHITESPACE
+)
+if(NOT _mlir_py_check_rc EQUAL 0)
+  message(FATAL_ERROR
+    "CP2K_MLIR_PYTHON='${CP2K_MLIR_PYTHON}' cannot import 'mlir.ir' (exit ${_mlir_py_check_rc}): "
+    "${_mlir_py_check_err}\n"
+    "Activate an environment providing mlir-python-bindings == 20.1.7, run "
+    "'tools/cp2k-dev configure --mlir --setup-mlir', or set -DCP2K_MLIR_PYTHON=/path/to/python3.")
+endif()
 set(CP2K_MLIR_TOOLCHAIN_BIN
     "$ENV{MLIR_TOOLCHAIN_BIN}"
     CACHE PATH "Optional coherent LLVM 20 bin/ prefix ({mlir-translate, opt, llc}); auto-discovered when empty")

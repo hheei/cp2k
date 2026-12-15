@@ -7209,6 +7209,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         repo, base_build_dir, cfg_profile_name, config
                     )
             mlir_py_override = args.mlir_python
+            if args.setup_mlir and args.mlir is False:
+                raise RuntimeError("--setup-mlir cannot be combined with --no-mlir.")
+            if mlir_py_override and not args.dry_run:
+                py_p = Path(mlir_py_override).expanduser()
+                if not py_p.is_file() or not os.access(str(py_p), os.X_OK):
+                    raise RuntimeError(
+                        f"Explicit --mlir-python '{mlir_py_override}' does not exist or is not executable."
+                    )
             if args.setup_mlir:
                 env_dir = Path(args.mlir_env_dir) if args.mlir_env_dir else default_mlir_env_dir(repo)
                 rc_px, px_py, px_cmd = setup_mlir_pixi_env(

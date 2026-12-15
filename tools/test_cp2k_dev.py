@@ -2165,6 +2165,56 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cp2k_dev.save_benchmark_baseline(stale_a, "stale-test", self.shared_dir, allow_dirty=False)
 
+    def test_mlir_python_discovery_consistency_deps_and_setup_mlir(self):
+        from cp2k_dev_lib.env_doctor import collect_inherited_prefixes, probe_mlir_environment
+
+        # 1. Invalid explicit MLIR_PYTHON fails clearly in Python probe without fallback
+        bad_missing = probe_mlir_environment(
+            self.repo, env={"PATH": "/usr/bin:/bin", "MLIR_PYTHON": "/nonexistent/mlir-python3"}
+        )
+        self.assertFalse(bad_missing["ready"])
+        self.assertIn("does not exist", bad_missing["probe_error"] or "")
+
+        bad_no_mod = probe_mlir_environment(
+            self.repo, env={"PATH": "/usr/bin:/bin", "MLIR_PYTHON": sys.executable}
+        )
+        self.assertFalse(bad_no_mod["ready"])
+        self.assertIn("import mlir.ir", bad_no_mod["probe_error"] or "")
+
+        # 2. Shell _find_mlir_python.sh enforces identical fail-fast on invalid explicit MLIR_PYTHON
+        real_helper = Path(__file__).resolve().parent.parent / "mlir" / "schedule-library" / "_find_mlir_python.sh"
+        if real_helper.is_file():
+            for bad_py, expected_msg in (
+                ("/nonexistent/mlir-python3", "does not exist"),
+                (sys.executable, "cannot import 'mlir.ir'"),
+            ):
+                p = subprocess.run(
+                    ["bash", "-c", f'source "{real_helper}" && resolve_mlir_python "{real_helper.parent}"'],
+                    env={"PATH": "/usr/bin:/bin", "MLIR_PYTHON": bad_py},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(expected_msg, p.stderr)
+
+        # 3. ../deps is optional convenience for worktree layout only; plain git checkout ignores it
+        plain_root = self.repo.parent.parent / "plain_checkout"
+        plain_repo = plain_root / "cp2k"
+        plain_repo.mkdir(parents=True, exist_ok=True)
+        (plain_root / "deps").mkdir(parents=True, exist_ok=True)
+        self.assertEqual(collect_inherited_prefixes(plain_repo, env={"PATH": "/usr/bin"}), [])
+
+        wt_deps = self.repo.parent / "deps"
+        wt_deps.mkdir(parents=True, exist_ok=True)
+        wt_prefixes = collect_inherited_prefixes(self.repo, env={"PATH": "/usr/bin"})
+        self.assertEqual([p["source"] for p in wt_prefixes], ["worktree:../deps"])
+
+        # 4. --setup-mlir cannot combine with --no-mlir
+        r_conflict = self._run_cli("configure", "--setup-mlir", "--no-mlir", "--dry-run")
+        self.assertNotEqual(r_conflict.returncode, 0)
+        self.assertIn("--setup-mlir cannot be combined with --no-mlir", r_conflict.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

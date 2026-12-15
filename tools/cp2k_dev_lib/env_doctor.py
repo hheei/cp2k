@@ -152,8 +152,12 @@ def collect_inherited_prefixes(
     for raw in env_map.get("CMAKE_PREFIX_PATH", "").replace(";", os.pathsep).split(os.pathsep):
         if raw.strip():
             add(raw.strip(), "env:CMAKE_PREFIX_PATH")
+    # Optional convenience only for multi-worktree layout (`.../worktree` + sibling `../deps`);
+    # plain Git checkouts do not inspect or depend on `../deps`.
     if repo is not None:
-        add(repo.parent / "deps", "worktree:../deps")
+        repo_res = repo.resolve()
+        if repo_res.name == "worktree":
+            add(repo_res.parent / "deps", "worktree:../deps")
 
     return prefixes
 
@@ -163,12 +167,19 @@ def probe_mlir_environment(
     *,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Probe MLIR Python bindings from $MLIR_PYTHON, active PATH python3, or repo convenience env."""
+    """Probe MLIR Python bindings using the exact precedence shared with CMake and shell scripts:
+
+    1. Explicit `$MLIR_PYTHON` override (authoritative; reports a clear error if invalid, no fallback)
+    2. Active `python3` on `PATH` with `import mlir.ir` (activated Pixi/Conda/Spack/venv/modules)
+    3. Optional repo-provisioned `<ancestor>/dependencies/mlir-20-python/.pixi/envs/default/bin/python3`
+    """
     env_map = env if env is not None else os.environ
     pixi_exe = _which("pixi", env_map)
 
     candidates: List[Tuple[Path, str]] = []
     seen: set[Path] = set()
+    probe_error: Optional[str] = None
+    explicit_override = env_map.get("MLIR_PYTHON", "").strip()
 
     def add_cand(path_like: Path, source: str) -> None:
         try:
@@ -179,34 +190,48 @@ def probe_mlir_environment(
             seen.add(res)
             candidates.append((res, source))
 
-    # 1. Explicit override
-    if env_map.get("MLIR_PYTHON"):
-        add_cand(Path(env_map["MLIR_PYTHON"]), "env:MLIR_PYTHON")
+    # 1. Explicit override (authoritative — never silently fall back if invalid)
+    if explicit_override:
+        explicit_path = Path(explicit_override).expanduser()
+        if not explicit_path.is_file() or not os.access(str(explicit_path), os.X_OK):
+            probe_error = (
+                f"Explicit MLIR_PYTHON='{explicit_override}' does not exist or is not executable."
+            )
+        else:
+            add_cand(explicit_path, "env:MLIR_PYTHON")
+    else:
+        # 2. Activated environment on PATH (Pixi, Conda, Spack, venv, or HPC module)
+        active_py = _which("python3", env_map)
+        if active_py:
+            add_cand(Path(active_py), "PATH:python3")
 
-    # 2. Activated environment on PATH (Pixi, Conda, Spack, venv, or HPC module)
-    active_py = _which("python3", env_map)
-    if active_py:
-        add_cand(Path(active_py), "PATH:python3")
+        # 3. Optional repo-provisioned MLIR convenience environment outside git worktrees
+        if repo is not None:
+            cur = repo.resolve()
+            while True:
+                cand = (
+                    cur
+                    / "dependencies"
+                    / "mlir-20-python"
+                    / ".pixi"
+                    / "envs"
+                    / "default"
+                    / "bin"
+                    / "python3"
+                )
+                if cand.is_file():
+                    add_cand(cand, "repo-convenience:dependencies/mlir-20-python")
+                    break
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
 
-    # 3. Optional repo-provisioned MLIR convenience environment outside git worktrees
-    if repo is not None:
-        cur = repo.resolve()
-        while True:
-            cand = cur / "dependencies" / "mlir-20-python" / ".pixi" / "envs" / "default" / "bin" / "python3"
-            if cand.is_file():
-                add_cand(cand, "repo-convenience:dependencies/mlir-20-python")
-                break
-            if cur.parent == cur:
-                break
-            cur = cur.parent
-
-    python_path: Optional[str] = None
-    python_source: Optional[str] = None
+    python_path: Optional[str] = explicit_override if explicit_override else None
+    python_source: Optional[str] = "env:MLIR_PYTHON" if explicit_override else None
     bindings_ok = False
     llvm_summary: Optional[str] = None
     host_target: Optional[str] = None
     toolchain_prefix: Optional[str] = None
-    probe_error: Optional[str] = None
 
     sched_dir = (repo / "mlir" / "schedule-library") if repo is not None else None
     for cand, src in candidates:
@@ -234,8 +259,9 @@ def probe_mlir_environment(
             except (ValueError, IndexError):
                 pass
             break
-        if src == "env:MLIR_PYTHON" and err:
-            probe_error = err.splitlines()[-1]
+        if src == "env:MLIR_PYTHON":
+            detail = err.splitlines()[-1] if err else f"exit code {rc}"
+            probe_error = f"Explicit MLIR_PYTHON='{cand}' failed 'import mlir.ir': {detail}"
 
     return {
         "ready": bindings_ok,
