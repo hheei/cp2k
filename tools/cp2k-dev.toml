@@ -110,6 +110,8 @@ path_rules = [
   ["tools/cp2k-dev.toml", "tools"],
   ["tools/cp2k_dev_lib/*", "tools"],
   ["tools/cp2k_dev_lib/**", "tools"],
+  ["tools/ci/*", "tools"],
+  ["tools/ci/**", "tools"],
   ["tools/test_cp2k_dev.py", "tools"],
   ["tools/benchmarks/*", "tools"],
   ["tools/benchmarks/**", "tools"],

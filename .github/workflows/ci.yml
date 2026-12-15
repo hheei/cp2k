@@ -1,0 +1,203 @@
+name: CI (Change-Aware Quick)
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  plan:
+    name: Change-Aware Routing Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+      domains: ${{ steps.route.outputs.domains }}
+      run_tools: ${{ steps.route.outputs.run_tools }}
+      run_mlir: ${{ steps.route.outputs.run_mlir }}
+      run_cp2k: ${{ steps.route.outputs.run_cp2k }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute routing plan via tools/cp2k-dev
+        id: route
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BASE_REF="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE_REF="${{ github.event.before }}"
+            if [[ -z "$BASE_REF" || "$BASE_REF" == "0000000000000000000000000000000000000000" ]]; then
+              BASE_REF="HEAD~1"
+            fi
+          fi
+          PLAN_JSON="$(python3 tools/cp2k-dev --build-dir /tmp/ci-plan-placeholder plan \
+            --base "$BASE_REF" --level quick --no-build --json)"
+          echo "$PLAN_JSON"
+          python3 - "$PLAN_JSON" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          mode = data.get("mode", "empty")
+          domains = data.get("domains", [])
+          changed = data.get("changed_files", [])
+          run_tools = bool(data.get("run_tools_tests")) or any(
+              f.startswith(("tools/build_utils/", ".github/")) for f in changed
+          )
+          run_mlir = ("mlir" in domains) or any(
+              f.startswith(("mlir/", "src/ot/", "src/pw/", "src/xc/", "src/aobasis/core_")) for f in changed
+          )
+          run_cp2k = mode == "build-and-test"
+          print(f"mode={mode}")
+          print(f"domains={' '.join(domains)}")
+          print(f"run_tools={'true' if run_tools else 'false'}")
+          print(f"run_mlir={'true' if run_mlir else 'false'}")
+          print(f"run_cp2k={'true' if run_cp2k else 'false'}")
+          PY
+
+  tools-and-hygiene:
+    name: CLI & Build-Tool Self-Tests
+    needs: plan
+    if: needs.plan.outputs.run_tools == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run cp2k-dev and build_utils unit tests
+        run: |
+          python3 tools/test_cp2k_dev.py
+          python3 tools/build_utils/test_flang_mod.py
+          python3 tools/cp2k-dev doctor --json > /dev/null
+
+  mlir-verify:
+    name: MLIR 4-Target Matrix & Legality Suites
+    needs: plan
+    if: needs.plan.outputs.run_mlir == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install minimal C++/MPI runtime for standalone legality suites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-13 gcc-13 libopenmpi-dev openmpi-bin
+
+      - name: Provision locked MLIR 20 Python environment via Pixi
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          manifest-path: mlir/toolchain/pixi.toml
+          locked: true
+          cache: true
+
+      - name: Verify 4-target Schedule Library matrix and ASan+UBSan+MPI legality suites
+        env:
+          CC: gcc-13
+          CXX: g++-13
+          OMPI_ALLOW_RUN_AS_ROOT: "1"
+          OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
+        run: |
+          pixi run --manifest-path mlir/toolchain/pixi.toml \
+            python3 mlir/schedule-library/compile_mlir.py verify --jobs 4
+          MLIR_PYTHON="$(pixi run --manifest-path mlir/toolchain/pixi.toml which python3)" \
+            bash mlir/scripts/run_legality_tests.sh
+
+  cp2k-quick:
+    name: CP2K Build & Quick Domain Validation
+    needs: plan
+    if: needs.plan.outputs.run_cp2k == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CC: gcc-13
+      CXX: g++-13
+      FC: gfortran-13
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CP2K_MLIR_CACHE_DIR: ${{ runner.temp }}/mlir-aot-cache
+      OMPI_ALLOW_RUN_AS_ROOT: "1"
+      OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install minimal Ubuntu HPC build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-13 g++-13 gfortran-13 cmake ninja-build ccache mold \
+            libopenmpi-dev openmpi-bin libopenblas-dev libscalapack-openmpi-dev libfftw3-dev
+
+      - name: Provision locked MLIR 20 Python environment (only when MLIR touched)
+        if: needs.plan.outputs.run_mlir == 'true'
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          manifest-path: mlir/toolchain/pixi.toml
+          locked: true
+          cache: true
+
+      - name: Restore cached DBCSR 2.10 + Libxc 7.0 prefix
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cp2k-deps
+          key: cp2k-ci-deps-ubuntu2404-gcc13-dbcsr2.10.0-libxc7.0.0-${{ hashFiles('tools/ci/ensure_ci_deps.sh') }}
+
+      - name: Ensure minimal DBCSR + Libxc dependencies
+        run: |
+          chmod +x tools/ci/ensure_ci_deps.sh
+          JOBS=4 bash tools/ci/ensure_ci_deps.sh "$HOME/.cache/cp2k-deps"
+
+      - name: Restore ccache and MLIR AOT caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/ccache
+            ${{ runner.temp }}/mlir-aot-cache
+          key: cp2k-build-cache-${{ runner.os }}-gcc13-${{ needs.plan.outputs.run_mlir }}-${{ github.sha }}
+          restore-keys: |
+            cp2k-build-cache-${{ runner.os }}-gcc13-${{ needs.plan.outputs.run_mlir }}-
+            cp2k-build-cache-${{ runner.os }}-gcc13-
+
+      - name: Run cp2k-dev doctor & configure (bounded resources)
+        run: |
+          python3 tools/cp2k-dev doctor
+          MLIR_FLAG="--no-mlir"
+          if [[ "${{ needs.plan.outputs.run_mlir }}" == "true" ]]; then
+            MLIR_PY="$(pixi run --manifest-path mlir/toolchain/pixi.toml which python3)"
+            MLIR_FLAG="--mlir --mlir-target x86_avx2 --mlir-python ${MLIR_PY}"
+          fi
+          # shellcheck disable=SC2086
+          python3 tools/cp2k-dev configure \
+            --build-dir "${{ runner.temp }}/build-cp2k" \
+            --build-type RelWithDebInfo \
+            --prefix-path "$HOME/.cache/cp2k-deps" \
+            --cc gcc-13 --cxx g++-13 --fc gfortran-13 \
+            $MLIR_FLAG \
+            --cmake-arg=-DCP2K_LINK_JOBS=1 \
+            --cmake-arg=-DCP2K_COMPILE_JOBS=4 \
+            "--cmake-arg=-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g" \
+            "--cmake-arg=-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g" \
+            "--cmake-arg=-DCMAKE_Fortran_FLAGS_RELWITHDEBINFO=-O1 -g"
+
+      - name: Build and run targeted quick domain tests
+        run: |
+          DOMAINS="${{ needs.plan.outputs.domains }}"
+          if [[ -z "$DOMAINS" ]]; then
+            DOMAINS="core"
+          fi
+          # shellcheck disable=SC2086
+          python3 tools/cp2k-dev --build-dir "${{ runner.temp }}/build-cp2k" \
+            test $DOMAINS --level quick --smoketest -j 4 --ranks 2 --threads 1 --maxtasks 2 \
+            --mpiexec "mpiexec -n {N} --oversubscribe --bind-to none"
+          ccache -s || true

@@ -1,0 +1,116 @@
+name: Extended Validation (On-Demand)
+
+on:
+  workflow_dispatch:
+    inputs:
+      level:
+        description: "cp2k-dev validation tier"
+        type: choice
+        default: check
+        options: [quick, check, verify]
+      build_type:
+        description: "Native CMake build type"
+        type: choice
+        default: Release
+        options: [Release, RelWithDebInfo, Debug, Generic]
+      enable_mlir:
+        description: "Build and test with CP2K_USE_MLIR=ON"
+        type: boolean
+        default: true
+      domains:
+        description: "Space-separated domains to test (e.g. 'scf xc vdw grid fft tric')"
+        type: string
+        default: "scf xc vdw grid fft tric"
+
+concurrency:
+  group: extended-${{ github.ref }}-${{ inputs.build_type }}-${{ inputs.enable_mlir }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  CC: gcc-13
+  CXX: g++-13
+  FC: gfortran-13
+  CCACHE_DIR: ${{ runner.temp }}/ccache
+  CP2K_MLIR_CACHE_DIR: ${{ runner.temp }}/mlir-aot-cache
+  OMPI_ALLOW_RUN_AS_ROOT: "1"
+  OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
+
+jobs:
+  extended-validation:
+    name: Extended ${{ inputs.level }} (${{ inputs.build_type }}, MLIR=${{ inputs.enable_mlir }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install minimal Ubuntu HPC build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-13 g++-13 gfortran-13 cmake ninja-build ccache mold \
+            libopenmpi-dev openmpi-bin libopenblas-dev libscalapack-openmpi-dev libfftw3-dev
+
+      - name: Provision locked MLIR 20 Python environment
+        if: inputs.enable_mlir
+        uses: prefix-dev/setup-pixi@v0.8.1
+        with:
+          manifest-path: mlir/toolchain/pixi.toml
+          locked: true
+          cache: true
+
+      - name: Restore cached DBCSR + Libxc prefix
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cp2k-deps
+          key: cp2k-ci-deps-ubuntu2404-gcc13-dbcsr2.10.0-libxc7.0.0-${{ hashFiles('tools/ci/ensure_ci_deps.sh') }}
+
+      - name: Ensure minimal DBCSR + Libxc dependencies
+        run: |
+          chmod +x tools/ci/ensure_ci_deps.sh
+          JOBS=4 bash tools/ci/ensure_ci_deps.sh "$HOME/.cache/cp2k-deps"
+
+      - name: Restore ccache and MLIR AOT caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/ccache
+            ${{ runner.temp }}/mlir-aot-cache
+          key: cp2k-ext-cache-${{ runner.os }}-gcc13-${{ inputs.build_type }}-${{ inputs.enable_mlir }}-${{ github.sha }}
+          restore-keys: |
+            cp2k-ext-cache-${{ runner.os }}-gcc13-${{ inputs.build_type }}-${{ inputs.enable_mlir }}-
+            cp2k-ext-cache-${{ runner.os }}-gcc13-
+
+      - name: Verify MLIR matrix & legality suites (when MLIR enabled)
+        if: inputs.enable_mlir
+        run: |
+          pixi run --manifest-path mlir/toolchain/pixi.toml \
+            python3 mlir/schedule-library/compile_mlir.py verify --jobs 4
+          MLIR_PYTHON="$(pixi run --manifest-path mlir/toolchain/pixi.toml which python3)" \
+            bash mlir/scripts/run_legality_tests.sh
+
+      - name: Configure and run extended CP2K domain validation
+        run: |
+          MLIR_FLAG="--no-mlir"
+          if [[ "${{ inputs.enable_mlir }}" == "true" ]]; then
+            MLIR_PY="$(pixi run --manifest-path mlir/toolchain/pixi.toml which python3)"
+            MLIR_FLAG="--mlir --mlir-target x86_avx2 --mlir-python ${MLIR_PY}"
+          fi
+          # shellcheck disable=SC2086
+          python3 tools/cp2k-dev configure \
+            --build-dir "${{ runner.temp }}/build-cp2k" \
+            --build-type "${{ inputs.build_type }}" \
+            --prefix-path "$HOME/.cache/cp2k-deps" \
+            --cc gcc-13 --cxx g++-13 --fc gfortran-13 \
+            $MLIR_FLAG \
+            --cmake-arg=-DCP2K_LINK_JOBS=1 \
+            --cmake-arg=-DCP2K_COMPILE_JOBS=4
+
+          # shellcheck disable=SC2086
+          python3 tools/cp2k-dev --build-dir "${{ runner.temp }}/build-cp2k" \
+            test ${{ inputs.domains }} --level "${{ inputs.level }}" \
+            -j 4 --ranks 2 --threads 1 --maxtasks 2 \
+            --mpiexec "mpiexec -n {N} --oversubscribe --bind-to none"
