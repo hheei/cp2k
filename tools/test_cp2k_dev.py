@@ -1866,6 +1866,45 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             self.assertIn("--tool=memcheck", cmd)
             self.assertGreater(cmd.index("--tool=memcheck"), cmd.index("-n"))
 
+    def test_active_repo_config_and_selftest_precede_script_dir(self):
+        other_dir = Path(self._tmp.name) / "other-branch" / "tools"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        other_cli = other_dir / "cp2k-dev"
+        other_cli.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (other_dir / "cp2k-dev.toml").write_text(
+            "[resources]\nmax_auto_build_jobs = 3\n", encoding="utf-8"
+        )
+        other_test = other_dir / "test_cp2k_dev.py"
+        other_test.write_text("# other test\n", encoding="utf-8")
+
+        repo_cfg = self.repo / "tools" / "cp2k-dev.toml"
+        repo_cfg.write_text("[resources]\nmax_auto_build_jobs = 11\n", encoding="utf-8")
+        repo_test = self.repo / "tools" / "test_cp2k_dev.py"
+        repo_test.write_text("# active repo test\n", encoding="utf-8")
+
+        cfg = cp2k_dev.load_dev_config(
+            self.repo, no_local_config=True, script_path=other_cli, env={}
+        )
+        self.assertEqual(cfg.project_config_path, repo_cfg.resolve())
+        self.assertEqual(cfg.max_auto_build_jobs, 11)
+        self.assertEqual(
+            cp2k_dev.discover_self_test_script(self.repo, script_path=other_cli),
+            repo_test.resolve(),
+        )
+
+        # Fallback to script dir when active repo is a legacy checkout lacking tools/cp2k-dev.toml
+        repo_cfg.unlink()
+        repo_test.unlink()
+        cfg_fb = cp2k_dev.load_dev_config(
+            self.repo, no_local_config=True, script_path=other_cli, env={}
+        )
+        self.assertEqual(cfg_fb.project_config_path, (other_dir / "cp2k-dev.toml").resolve())
+        self.assertEqual(cfg_fb.max_auto_build_jobs, 3)
+        self.assertEqual(
+            cp2k_dev.discover_self_test_script(self.repo, script_path=other_cli),
+            other_test.resolve(),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -378,3 +378,7 @@ tags
 # CLion directories
 /.idea/
 /cmake-build-*
+
+# Local development scratch and externalized code-index artifacts
+/tmp/
+graphify-out/

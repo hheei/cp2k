@@ -1096,7 +1096,7 @@ def load_dev_config(
     script_path: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> DevConfig:
-    """Load shared defaults (<script_dir>/cp2k-dev.toml or tools/cp2k-dev.toml) + worktree-local overrides."""
+    """Load project defaults (<repo>/tools/cp2k-dev.toml, falling back to <script_dir>/cp2k-dev.toml) + worktree-local overrides."""
     env_map = env if env is not None else os.environ
     cfg = DevConfig()
 
@@ -1105,14 +1105,14 @@ def load_dev_config(
     if proj_explicit:
         proj_path = Path(proj_explicit).expanduser().resolve()
     else:
-        script_cfg = sp.parent / "cp2k-dev.toml"
         repo_cfg = (repo / "tools" / "cp2k-dev.toml") if repo is not None else None
-        if script_cfg.is_file():
-            proj_path = script_cfg
-        elif repo_cfg is not None and repo_cfg.is_file():
+        script_cfg = sp.parent / "cp2k-dev.toml"
+        if repo_cfg is not None and repo_cfg.is_file():
             proj_path = repo_cfg
-        else:
+        elif script_cfg.is_file():
             proj_path = script_cfg
+        else:
+            proj_path = repo_cfg if repo_cfg is not None else script_cfg
 
     cfg.project_config_path = proj_path
     if proj_path.is_file():
@@ -1516,15 +1516,12 @@ def resolve_regtest_workbasedir(
 def discover_self_test_script(
     repo: Optional[Path] = None, script_path: Optional[Path] = None
 ) -> Path:
-    sp = (script_path or Path(__file__)).resolve()
-    sibling = sp.parent / "test_cp2k_dev.py"
-    if sibling.is_file():
-        return sibling
     if repo is not None:
-        in_repo = repo / "tools" / "test_cp2k_dev.py"
+        in_repo = (repo / "tools" / "test_cp2k_dev.py").resolve()
         if in_repo.is_file():
             return in_repo
-    return sibling
+    sp = (script_path or Path(__file__)).resolve()
+    return sp.parent / "test_cp2k_dev.py"
 
 
 def resolve_lock_path(build_dir: Path) -> Path:

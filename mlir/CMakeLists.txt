@@ -8,11 +8,11 @@ cmake_minimum_required(VERSION 3.22)
 project(cp2k_mlir LANGUAGES C CXX)
 
 set(CP2K_MLIR_TARGET
-    "x86_avx512"
-    CACHE STRING "Schedule Library target (x86_avx512, x86_avx2, arm_sve)")
+    "auto"
+    CACHE STRING "Schedule Library target (auto, x86_avx512, x86_avx2, arm_sve)")
 set(CP2K_MLIR_MCPU
-    "native"
-    CACHE STRING "Target CPU passed to LLVM opt/llc for AOT MLIR codegen")
+    ""
+    CACHE STRING "Optional LLVM opt/llc -mcpu override (empty = portable target ISA: x86-64-v4/x86-64-v3/+sve; e.g. native, znver5, sapphirerapids)")
 
 # Host-neutral discovery for the Python interpreter providing official MLIR 20 Python bindings.
 set(_default_mlir_python "")
@@ -95,13 +95,19 @@ if(CP2K_MLIR_ROOT)
   list(APPEND _mlir_env_args "MLIR_ROOT=${CP2K_MLIR_ROOT}")
 endif()
 
+if(CP2K_MLIR_MCPU)
+  set(_mlir_mcpu_label "${CP2K_MLIR_MCPU}")
+else()
+  set(_mlir_mcpu_label "portable")
+endif()
+
 add_custom_command(
   OUTPUT ${_mlir_objs} ${_mlir_abi_header}
   COMMAND ${CMAKE_COMMAND} -E env
           ${_mlir_env_args}
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
   DEPENDS ${_mlir_deps}
-  COMMENT "AOT compiling CP2K MLIR kernels (vdW, XC/PBE, Grid, PW, Linalg, OT, Core PP) via MLIR Python bindings (${CP2K_MLIR_TARGET}, ${CP2K_MLIR_MCPU})"
+  COMMENT "AOT compiling CP2K MLIR kernels (vdW, XC/PBE, Grid, PW, Linalg, OT, Core PP) via MLIR Python bindings (target=${CP2K_MLIR_TARGET}, mcpu=${_mlir_mcpu_label})"
   VERBATIM
 )
 

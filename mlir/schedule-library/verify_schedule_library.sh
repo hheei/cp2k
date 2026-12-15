@@ -3,7 +3,8 @@
 set -euo pipefail
 
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-OUT_ROOT="${1:-/tmp/mlir-sched-lib-verify}"
+REPO_ROOT="$(cd "$LIB_DIR/../.." && pwd -P)"
+OUT_ROOT="${1:-$REPO_ROOT/tmp/mlir-verify}"
 if [[ $# -gt 0 ]]; then
   shift
 fi

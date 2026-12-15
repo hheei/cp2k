@@ -33,7 +33,7 @@ from registry import (
     cmake_manifest,
     verify_registry,
 )
-from toolchain import Toolchain, discover_toolchain
+from toolchain import PORTABLE_TARGET_MCPU, Toolchain, discover_toolchain, resolve_target_and_mcpu
 
 
 def count_ops(mod, op_name: str) -> int:
@@ -194,7 +194,7 @@ def compile_one(
     raw_ll = out_dir / "05_raw.ll"
     opt_ll = out_dir / "05_opt.ll"
     asm_path = out_dir / ("06_native.s" if emit_obj else f"06_out.{tgt.asm_ext}")
-    eff_mcpu = None if (mcpu == "native" and tgt.name == "arm_sve") else mcpu
+    eff_mcpu = mcpu if mcpu else None
     _run([tc.mlir_translate, "--mlir-to-llvmir", str(llvm_mlir), "-o", str(raw_ll)], env, verbose=verbose)
     _run([tc.opt, *tgt.opt_flags(eff_mcpu), "-S", str(raw_ll), "-o", str(opt_ll)], env, verbose=verbose)
     _run([tc.llc, *tgt.llc_flags(eff_mcpu, obj=False), str(opt_ll), "-o", str(asm_path)], env, verbose=verbose)
@@ -264,15 +264,16 @@ def _print_toolchain_banner(tc: Toolchain) -> None:
 def cmd_build(args: argparse.Namespace) -> None:
     verify_registry()
     tc = discover_toolchain()
+    eff_target, eff_mcpu = resolve_target_and_mcpu(args.target, args.mcpu)
     if args.verbose:
         _print_toolchain_banner(tc)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     tasks = [
         (
             p.name,
-            args.target,
+            eff_target,
             str(args.out_dir / p.name),
-            args.mcpu,
+            eff_mcpu,
             True,
             str(args.out_dir),
             not args.no_dump_ir,
@@ -284,11 +285,13 @@ def cmd_build(args: argparse.Namespace) -> None:
     from abi import generate_abi_header
 
     abi_header_path = args.out_dir / ABI_HEADER_NAME
-    abi_header_path.write_text(generate_abi_header(args.target))
+    abi_header_path.write_text(generate_abi_header(eff_target))
     objs = ", ".join(p.obj_name for p in PRODUCTION_PAYLOADS if p.obj_name)
+    mcpu_label = eff_mcpu or PORTABLE_TARGET_MCPU.get(eff_target) or "portable"
+    target_label = f"{eff_target} (auto)" if args.target == "auto" else eff_target
     print(
         f"Built MLIR Python AOT objects in {args.out_dir} "
-        f"(target={args.target}, mcpu={args.mcpu}, toolchain={tc.prefix_label}, "
+        f"(target={target_label}, mcpu={mcpu_label}, toolchain={tc.prefix_label}, "
         f"{len(results)} modules + {ABI_HEADER_NAME}, 0 allocs): {objs}"
     )
 
@@ -346,7 +349,8 @@ def cmd_abi_header(args: argparse.Namespace) -> None:
     verify_registry()
     from abi import generate_abi_header
 
-    content = generate_abi_header(args.target)
+    eff_target, _ = resolve_target_and_mcpu(args.target, None)
+    content = generate_abi_header(eff_target)
     if args.out is None:
         print(content, end="")
     else:
@@ -358,18 +362,23 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="CP2K MLIR Python AOT compiler and verifier")
     sub = ap.add_subparsers(dest="cmd", required=True)
     dj = min(8, os.cpu_count() or 1)
+    default_verify_dir = LIB_DIR.parent.parent / "tmp" / "mlir-verify"
 
     pb = sub.add_parser("build", help="AOT compile all production CP2K MLIR object files")
     pb.add_argument("--out-dir", type=Path, required=True)
-    pb.add_argument("--target", default="x86_avx512", choices=["x86_avx512", "x86_avx2", "arm_sve"])
-    pb.add_argument("--mcpu", default="native")
+    pb.add_argument("--target", default="auto", choices=["auto", "x86_avx512", "x86_avx2", "arm_sve"])
+    pb.add_argument(
+        "--mcpu",
+        default="",
+        help="Optional LLVM -mcpu override (empty = portable target ISA: x86-64-v4/x86-64-v3/+sve; e.g. native, znver5, sapphirerapids)",
+    )
     pb.add_argument("--jobs", "-j", type=int, default=dj)
     pb.add_argument("--no-dump-ir", action="store_true")
     pb.add_argument("--verbose", "-v", action="store_true", help="Print toolchain, commands, and LLVM diagnostics")
     pb.set_defaults(func=cmd_build)
 
     pv = sub.add_parser("verify", help="Run full multi-target verification matrix")
-    pv.add_argument("--out-dir", type=Path, default=Path("/tmp/mlir-sched-lib-verify"))
+    pv.add_argument("--out-dir", type=Path, default=default_verify_dir)
     pv.add_argument("--jobs", "-j", type=int, default=dj)
     pv.add_argument("--verbose", "-v", action="store_true", help="Print toolchain, commands, and LLVM diagnostics")
     pv.set_defaults(func=cmd_verify)
@@ -380,7 +389,7 @@ def main() -> None:
 
     pa = sub.add_parser("abi-header", help="Generate internal C ABI header for all production MLIR kernels")
     pa.add_argument("--out", type=Path, default=None, help="Output header path (defaults to stdout)")
-    pa.add_argument("--target", default="x86_avx512", choices=["x86_avx512", "x86_avx2", "arm_sve"])
+    pa.add_argument("--target", default="auto", choices=["auto", "x86_avx512", "x86_avx2", "arm_sve"])
     pa.set_defaults(func=cmd_abi_header)
 
     args = ap.parse_args()

@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,81 @@ from typing import Dict, List, Optional, Tuple
 
 
 SUPPORTED_LLVM_MAJOR = 20
+
+PORTABLE_TARGET_MCPU: Dict[str, str] = {
+    "x86_avx512": "x86-64-v4",
+    "x86_avx2": "x86-64-v3",
+    "arm_sve": "",
+    "nvidia_gpu": "sm_80",
+}
+
+
+def _read_cpuinfo_tokens(field_name: str) -> set[str]:
+    cpuinfo = Path("/proc/cpuinfo")
+    if not cpuinfo.is_file():
+        return set()
+    try:
+        for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith(field_name.lower()) and ":" in line:
+                return set(line.split(":", 1)[1].strip().lower().split())
+    except OSError:
+        return set()
+    return set()
+
+
+def detect_host_target() -> str:
+    """Detect the highest supported CP2K MLIR CPU target for the current host."""
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        flags = _read_cpuinfo_tokens("flags")
+        if {"avx512f", "avx512dq", "avx512bw", "avx512vl"} <= flags:
+            return "x86_avx512"
+        if {"avx2", "fma"} <= flags:
+            return "x86_avx2"
+        if flags:
+            raise RuntimeError(
+                "Host x86_64 CPU lacks AVX2+FMA required by CP2K MLIR targets; "
+                "set CP2K_MLIR_TARGET explicitly or build with -DCP2K_USE_MLIR=OFF."
+            )
+        return "x86_avx2"
+    if arch in ("aarch64", "arm64"):
+        features = _read_cpuinfo_tokens("features")
+        if "sve" in features or not features:
+            return "arm_sve"
+        raise RuntimeError(
+            "Host aarch64 CPU lacks SVE required by arm_sve; "
+            "set CP2K_MLIR_TARGET explicitly or build with -DCP2K_USE_MLIR=OFF."
+        )
+    raise RuntimeError(
+        f"Unsupported host architecture '{arch}' for TARGET=auto; "
+        "set CP2K_MLIR_TARGET explicitly (x86_avx512, x86_avx2, arm_sve)."
+    )
+
+
+def resolve_target_and_mcpu(target: str, mcpu: Optional[str]) -> Tuple[str, Optional[str]]:
+    """Resolve `auto`/explicit target and portable/explicit `-mcpu` cleanly."""
+    eff_target = detect_host_target() if target == "auto" else target
+    if eff_target not in PORTABLE_TARGET_MCPU:
+        raise ValueError(f"Unknown MLIR target '{eff_target}'")
+
+    raw_mcpu = (mcpu or "").strip()
+    if raw_mcpu in ("", "auto", "portable", "default"):
+        return eff_target, None
+
+    if raw_mcpu == "native":
+        arch = platform.machine().lower()
+        is_x86 = arch in ("x86_64", "amd64")
+        is_arm64 = arch in ("aarch64", "arm64")
+        if (eff_target.startswith("x86_") and not is_x86) or (
+            eff_target == "arm_sve" and not is_arm64
+        ):
+            raise ValueError(
+                f"Cannot use --mcpu=native when cross-compiling for {eff_target} on {arch}; "
+                "leave CP2K_MLIR_MCPU empty for portable ISA or specify an explicit target CPU."
+            )
+        return eff_target, "native"
+
+    return eff_target, raw_mcpu
 
 
 @dataclass(frozen=True)

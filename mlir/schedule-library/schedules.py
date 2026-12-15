@@ -55,12 +55,12 @@ class TargetSpec:
 TARGETS: Dict[str, TargetSpec] = {
     "x86_avx512": TargetSpec(
         name="x86_avx512", kind="cpu", vf=8, peel_contraction=True, enable_arm_sve=False,
-        triple="x86_64-unknown-linux-gnu", default_mcpu="znver5", mattr="",
+        triple="x86_64-unknown-linux-gnu", default_mcpu="x86-64-v4", mattr="",
         extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*zmm|vmulpd.*zmm|vaddpd.*zmm",
     ),
     "x86_avx2": TargetSpec(
         name="x86_avx2", kind="cpu", vf=4, peel_contraction=False, enable_arm_sve=False,
-        triple="x86_64-unknown-linux-gnu", default_mcpu="znver2", mattr="",
+        triple="x86_64-unknown-linux-gnu", default_mcpu="x86-64-v3", mattr="",
         extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*ymm|vmulpd.*ymm|vaddpd.*ymm",
     ),
     "arm_sve": TargetSpec(

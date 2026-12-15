@@ -9,7 +9,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MLIR_DIR="$(dirname "$SCRIPT_DIR")"
 REPO_ROOT="$(cd "$MLIR_DIR/.." && pwd -P)"
 SRC_DIR="$REPO_ROOT/src"
-OUT_DIR="${1:-$(mktemp -d "${TMPDIR:-/tmp}/cp2k-mlir-legality.XXXXXX")}"
+if [[ $# -gt 0 ]]; then
+  OUT_DIR="$1"
+else
+  mkdir -p "$REPO_ROOT/tmp"
+  OUT_DIR="$(mktemp -d "$REPO_ROOT/tmp/mlir-legality.XXXXXX")"
+fi
 IR_DIR="$OUT_DIR/ir"
 BIN_DIR="$OUT_DIR/bin"
 mkdir -p "$IR_DIR" "$BIN_DIR"

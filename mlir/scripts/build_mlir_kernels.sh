@@ -5,14 +5,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MLIR_DIR="$(dirname "$SCRIPT_DIR")"
+REPO_ROOT="$(cd "$MLIR_DIR/.." && pwd -P)"
 LIB_DIR="$MLIR_DIR/schedule-library"
-IR_DIR="${1:-$MLIR_DIR/ir}"
+IR_DIR="${1:-$REPO_ROOT/tmp/mlir-ir}"
 if [[ $# -gt 0 ]]; then
   shift
 fi
 
-TARGET="${TARGET:-x86_avx512}"
-MCPU="${MCPU:-native}"
+TARGET="${TARGET:-auto}"
+MCPU="${MCPU:-}"
 
 # shellcheck source=../schedule-library/_find_mlir_python.sh
 source "$LIB_DIR/_find_mlir_python.sh"
