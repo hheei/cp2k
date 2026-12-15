@@ -577,12 +577,127 @@ static void test_libxc_mlir_fast(void) {
 }
 #endif
 
+static void test_xc_vdw_fuse_kernels(void) {
+  const int64_t sizes[] = {0, 1, 17, 63, 64, 65, 199, 4123};
+  const int ns = (int)(sizeof(sizes) / sizeof(sizes[0]));
+  const double cut = 1e-10;
+  double max_err = 0.0;
+  for (int s = 0; s < ns; ++s) {
+    const int64_t n = sizes[s];
+    const size_t alloc = (size_t)(n > 0 ? n : 1);
+    double *da = (double *)malloc(alloc * sizeof(double));
+    double *na = (double *)malloc(alloc * sizeof(double));
+    double *db = (double *)malloc(alloc * sizeof(double));
+    double *nb = (double *)malloc(alloc * sizeof(double));
+    double *dt = (double *)malloc(alloc * sizeof(double));
+    double *nt = (double *)malloc(alloc * sizeof(double));
+    double *fout = (double *)malloc(alloc * sizeof(double));
+    double *ax = (double *)malloc(alloc * sizeof(double));
+    double *ay = (double *)malloc(alloc * sizeof(double));
+    double *az = (double *)malloc(alloc * sizeof(double));
+    double *bx = (double *)malloc(alloc * sizeof(double));
+    double *by = (double *)malloc(alloc * sizeof(double));
+    double *bz = (double *)malloc(alloc * sizeof(double));
+    double *ax0 = (double *)malloc(alloc * sizeof(double));
+    double *ay0 = (double *)malloc(alloc * sizeof(double));
+    double *az0 = (double *)malloc(alloc * sizeof(double));
+    double *bx0 = (double *)malloc(alloc * sizeof(double));
+    double *by0 = (double *)malloc(alloc * sizeof(double));
+    double *bz0 = (double *)malloc(alloc * sizeof(double));
+    double *hpot = (double *)malloc(alloc * sizeof(double));
+    double *drho = (double *)malloc(alloc * sizeof(double));
+    double *fma_out = (double *)malloc(alloc * sizeof(double));
+    for (int64_t i = 0; i < n; ++i) {
+      da[i] = sin(0.17 * i + 0.2);
+      db[i] = cos(0.23 * i - 0.3);
+      dt[i] = sin(0.31 * i + 0.5);
+      /* Exercise vacuum (n < cut), boundary (n == cut), and interior (n > cut) */
+      na[i] = (i % 7 == 0) ? 0.5 * cut : ((i % 7 == 1) ? cut : (0.1 + 0.01 * (i % 50)));
+      nb[i] = (i % 5 == 0) ? 0.0 : ((i % 5 == 1) ? cut : (0.2 + 0.02 * (i % 40)));
+      nt[i] = (i % 6 == 0) ? 1e-16 : ((i % 6 == 1) ? cut : (0.3 + 0.03 * (i % 30)));
+      ax[i] = ax0[i] = sin(0.11 * i);
+      ay[i] = ay0[i] = cos(0.13 * i);
+      az[i] = az0[i] = sin(0.19 * i);
+      bx[i] = bx0[i] = cos(0.21 * i);
+      by[i] = by0[i] = sin(0.29 * i);
+      bz[i] = bz0[i] = cos(0.37 * i);
+      hpot[i] = 0.5 * cos(0.07 * i + 0.1);
+      drho[i] = 0.8 * sin(0.05 * i - 0.2);
+      fout[i] = NAN;
+      fma_out[i] = NAN;
+    }
+    cp2k_mlir_xc_vdw_rks_fxc(n, cut, dt, nt, fout);
+    cp2k_mlir_xc_vdw_uks_flux(n, cut, da, na, db, nb, ax, ay, az, bx, by, bz);
+    cp2k_mlir_xc_vdw_fma_plane(n, hpot, drho, ax, fma_out);
+    for (int64_t i = 0; i < n; ++i) {
+      const double ft_ref = dt[i] / ((nt[i] > cut) ? nt[i] : cut);
+      const double fa_ref = da[i] / ((na[i] > cut) ? na[i] : cut);
+      const double fb_ref = db[i] / ((nb[i] > cut) ? nb[i] : cut);
+      const double ax_ref = ax0[i] * fa_ref;
+      const double ay_ref = ay0[i] * fa_ref;
+      const double az_ref = az0[i] * fa_ref;
+      const double bx_ref = bx0[i] * fb_ref;
+      const double by_ref = by0[i] * fb_ref;
+      const double bz_ref = bz0[i] * fb_ref;
+      const double fma_ref = hpot[i] * drho[i] + ax_ref;
+      if (!isfinite(fout[i]) || !isfinite(ft_ref) || !isfinite(ax[i]) ||
+          !isfinite(ay[i]) || !isfinite(az[i]) || !isfinite(bx[i]) ||
+          !isfinite(by[i]) || !isfinite(bz[i]) || !isfinite(fma_out[i]) ||
+          !isfinite(fma_ref)) {
+        fprintf(stderr, "FAIL [xc_vdw_fuse]: non-finite at n=%lld i=%lld\n",
+                (long long)n, (long long)i);
+        exit(1);
+      }
+      double rel_ft = fabs(fout[i] - ft_ref) / fmax(fabs(ft_ref), 1.0);
+      double rel_ax = fabs(ax[i] - ax_ref) / fmax(fabs(ax_ref), 1.0);
+      double rel_ay = fabs(ay[i] - ay_ref) / fmax(fabs(ay_ref), 1.0);
+      double rel_az = fabs(az[i] - az_ref) / fmax(fabs(az_ref), 1.0);
+      double rel_bx = fabs(bx[i] - bx_ref) / fmax(fabs(bx_ref), 1.0);
+      double rel_by = fabs(by[i] - by_ref) / fmax(fabs(by_ref), 1.0);
+      double rel_bz = fabs(bz[i] - bz_ref) / fmax(fabs(bz_ref), 1.0);
+      double rel_fm = fabs(fma_out[i] - fma_ref) / fmax(fabs(fma_ref), 1.0);
+      max_err = fmax(max_err, fmax(fmax(rel_ft, rel_fm),
+                                   fmax(fmax(rel_ax, fmax(rel_ay, rel_az)),
+                                        fmax(rel_bx, fmax(rel_by, rel_bz)))));
+    }
+    free(da);
+    free(na);
+    free(db);
+    free(nb);
+    free(dt);
+    free(nt);
+    free(fout);
+    free(ax);
+    free(ay);
+    free(az);
+    free(bx);
+    free(by);
+    free(bz);
+    free(ax0);
+    free(ay0);
+    free(az0);
+    free(bx0);
+    free(by0);
+    free(bz0);
+    free(hpot);
+    free(drho);
+    free(fma_out);
+  }
+  if (max_err > 1e-14) {
+    fprintf(stderr, "FAIL [xc_vdw_fuse]: max_rel=%.3e > 1e-14\n", max_err);
+    exit(1);
+  }
+  printf("PASS XC-vdW fused flux MLIR kernels (%d sizes, max_rel=%.3e)\n", ns,
+         max_err);
+}
+
 int main(void) {
   const int64_t sizes[] = {0, 1, 17, 63, 64, 65, 199, 1024, 4123};
   const int ns = (int)(sizeof(sizes) / sizeof(sizes[0]));
   for (int s = 0; s < ns; ++s) {
     test_size(sizes[s]);
   }
+  test_xc_vdw_fuse_kernels();
 #ifdef HAVE_LIBXC
   test_libxc_mlir_fast();
 #endif

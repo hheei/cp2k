@@ -23,12 +23,65 @@ static_assert(kXcTile == 64);
 constexpr int64_t kXcOmpMinChunks = 32; /* 2048 points */
 
 cp2k::hpc::CachedEnvFlag g_xc_enabled("CP2K_MLIR_XC", 1);
+cp2k::hpc::CachedEnvFlag g_xc_vdw_fuse_enabled("CP2K_MLIR_XC_VDW_FUSE", 1);
 
 } // namespace
 
 extern "C" {
 
 int32_t cp2k_mlir_xc_is_enabled(void) { return g_xc_enabled.get() ? 1 : 0; }
+
+int32_t cp2k_mlir_xc_vdw_fuse_is_enabled(void) {
+  return (g_xc_enabled.get() && g_xc_vdw_fuse_enabled.get()) ? 1 : 0;
+}
+
+void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *dt,
+                              const double *nt, double *out) {
+  cp2k::hpc::parallel_tile<kXcTile>(
+      n, kXcOmpMinChunks,
+      [&](int64_t o) {
+        xc_vdw_rks_fxc_tile64(dt + o, nt + o, drho_cutoff, out + o);
+      },
+      [&](int64_t i) {
+        out[i] = dt[i] / ((nt[i] > drho_cutoff) ? nt[i] : drho_cutoff);
+      });
+}
+
+void cp2k_mlir_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
+                               const double *na, const double *db,
+                               const double *nb, double *ax, double *ay,
+                               double *az, double *bx, double *by, double *bz) {
+  cp2k::hpc::parallel_tile<kXcTile>(
+      n, kXcOmpMinChunks,
+      [&](int64_t o) {
+        xc_vdw_uks_flux_tile64(da + o, na + o, db + o, nb + o, drho_cutoff,
+                               ax + o, ay + o, az + o, bx + o, by + o, bz + o);
+      },
+      [&](int64_t i) {
+        const double fa =
+            da[i] / ((na[i] > drho_cutoff) ? na[i] : drho_cutoff);
+        const double fb =
+            db[i] / ((nb[i] > drho_cutoff) ? nb[i] : drho_cutoff);
+        ax[i] *= fa;
+        ay[i] *= fa;
+        az[i] *= fa;
+        bx[i] *= fb;
+        by[i] *= fb;
+        bz[i] *= fb;
+      });
+}
+
+void cp2k_mlir_xc_vdw_fma_plane(int64_t n, const double *hpot,
+                                const double *drho, const double *flux,
+                                double *out) {
+  const int64_t n64 = (n / kXcTile) * kXcTile;
+  for (int64_t o = 0; o < n64; o += kXcTile) {
+    xc_vdw_fma_plane_tile64(hpot + o, drho + o, flux + o, out + o);
+  }
+  for (int64_t i = n64; i < n; ++i) {
+    out[i] = hpot[i] * drho[i] + flux[i];
+  }
+}
 
 void cp2k_mlir_xc_grad_norm_lsd(int64_t n, int32_t has_nt, int32_t has_drho_tot,
                                 const double *ax, const double *ay,

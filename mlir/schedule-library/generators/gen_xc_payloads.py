@@ -158,6 +158,69 @@ def _emit_ig_mul_ortho_tile(accum: bool) -> None:
         func.ReturnOp([emit_interleave_2ch(re, im, z_out, c0, accum=accum)])
 
 
+def _emit_xc_vdw_rks_fxc_tile() -> None:
+    """RKS/total XC-vdW fused flux factor: out = dt / max(nt, cut) (positive sign for -iG)."""
+    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
+    with emit_func("xc_vdw_rks_fxc_tile64", [(t, na), (t, na), f64(), (t, wna)], [t], pattern="mem_producer_consumer") as (_, a):
+        dt, nt, cut, out = a
+        den = emit_generic_1d(
+            [nt], [tensor.EmptyOp([TILE], f64()).result],
+            lambda vn, _o: arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, vn, cut).result, vn, cut).result,
+            role="mem_producer",
+        )[0]
+        func.ReturnOp(emit_generic_1d(
+            [dt, den], [out],
+            lambda vd, vm, _o: arith.DivFOp(vd, vm).result,
+            role="mem_consumer",
+        ))
+
+
+def _emit_xc_vdw_uks_flux_tile() -> None:
+    """UKS XC-vdW fused spin flux: dra *= da/max(na,cut), drb *= db/max(nb,cut) (positive sign for -iG)."""
+    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
+    args = [(t, na)] * 4 + [f64()] + [(t, wna)] * 6
+    with emit_func("xc_vdw_uks_flux_tile64", args, [t] * 6, pattern="mem_producer_consumer") as (_, a):
+        da, na_v, db, nb_v, cut = a[:5]
+        e = tensor.EmptyOp([TILE], f64()).result
+        fa, fb = emit_generic_1d(
+            [da, na_v, db, nb_v], [e, e],
+            lambda vda, vna, vdb, vnb, _o0, _o1: [
+                arith.DivFOp(vda, arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, vna, cut).result, vna, cut).result).result,
+                arith.DivFOp(vdb, arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, vnb, cut).result, vnb, cut).result).result,
+            ],
+            role="mem_producer",
+        )
+        func.ReturnOp(emit_generic_1d(
+            [fa, fb], a[5:],
+            lambda vfa, vfb, ax, ay, az, bx, by, bz: [
+                arith.MulFOp(ax, vfa, fastmath=CONTRACT).result,
+                arith.MulFOp(ay, vfa, fastmath=CONTRACT).result,
+                arith.MulFOp(az, vfa, fastmath=CONTRACT).result,
+                arith.MulFOp(bx, vfb, fastmath=CONTRACT).result,
+                arith.MulFOp(by, vfb, fastmath=CONTRACT).result,
+                arith.MulFOp(bz, vfb, fastmath=CONTRACT).result,
+            ],
+            role="mem_consumer",
+        ))
+
+
+def _emit_xc_vdw_fma_plane_tile() -> None:
+    """Fused plane flux combine: out = hpot * drho + flux."""
+    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
+    with emit_func("xc_vdw_fma_plane_tile64", [(t, na), (t, na), (t, na), (t, wna)], [t], pattern="mem_producer_consumer") as (_, a):
+        hpot, drho, flux, out = a
+        prod = emit_generic_1d(
+            [hpot, drho], [tensor.EmptyOp([TILE], f64()).result],
+            lambda vh, vd, _o: arith.MulFOp(vh, vd, fastmath=CONTRACT).result,
+            role="mem_producer",
+        )[0]
+        func.ReturnOp(emit_generic_1d(
+            [prod, flux], [out],
+            lambda vp, vf, _o: arith.AddFOp(vp, vf, fastmath=CONTRACT).result,
+            role="mem_consumer",
+        ))
+
+
 def build_xc_gga_kernels() -> None:
     for name, wt, wd in (("xc_grad_norm_lsd_full_tile64", True, True), ("xc_grad_norm_lsd_vdw_tile64", False, True),
                          ("xc_grad_norm_lsd_pbe_tile64", True, False), ("xc_grad_norm_lsd_spin_tile64", False, False)):
@@ -173,6 +236,9 @@ def build_xc_gga_kernels() -> None:
     _emit_post_div_scale_rks_tile()
     _emit_ig_mul_ortho_tile(False)
     _emit_ig_mul_ortho_tile(True)
+    _emit_xc_vdw_rks_fxc_tile()
+    _emit_xc_vdw_uks_flux_tile()
+    _emit_xc_vdw_fma_plane_tile()
 
 
 def _emit_xc_lda_c_pw_pol_tile() -> None:

@@ -1588,4 +1588,58 @@ void cp2k_vdw_div_hpot_accum_tile(
   }
 }
 
+void cp2k_vdw_unpack_plane_2ch(const int num_pe, const int ix0, const int k_ch,
+                               const int *restrict nray_h,
+                               const int *restrict pitch_h,
+                               const int *restrict ray_off,
+                               const int *restrict scount,
+                               const int *restrict sdispl,
+                               const double _Complex *restrict rr_h,
+                               double _Complex *restrict c_flat) {
+  for (int ip = 0; ip < num_pe; ip++) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const size_t base = (size_t)2 * (size_t)sdispl[ip] +
+                        (size_t)k_ch * (size_t)scount[ip] +
+                        (size_t)pitch_h[ip] * (size_t)ix0;
+    memcpy(c_flat + (size_t)ray_off[ip], rr_h + base,
+           (size_t)nr * sizeof(double _Complex));
+  }
+}
+
+void cp2k_vdw_transpose_xyz_add_to_zyx(const int nx_loc, const int ny,
+                                       const int nz,
+                                       const double *restrict src_xyz,
+                                       double *restrict dst_zyx) {
+  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
+    return;
+  const size_t nxy = (size_t)nx_loc * (size_t)ny;
+  const size_t nyz = (size_t)ny * (size_t)nz;
+#pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
+  for (int iy = 0; iy < ny; iy++) {
+    for (int iz0 = 0; iz0 < nz; iz0 += 16) {
+      const int iz_hi = (iz0 + 16 < nz) ? (iz0 + 16) : nz;
+      for (int ix0 = 0; ix0 < nx_loc; ix0 += 16) {
+        const int ix_hi = (ix0 + 16 < nx_loc) ? (ix0 + 16) : nx_loc;
+        for (int iz = iz0; iz < iz_hi; iz++) {
+          const double *restrict s =
+              src_xyz + (size_t)iz * nxy + (size_t)iy * (size_t)nx_loc;
+          for (int ix = ix0; ix < ix_hi; ix++) {
+            dst_zyx[(size_t)ix * nyz + (size_t)iy * (size_t)nz + (size_t)iz] +=
+                s[ix];
+          }
+        }
+      }
+    }
+  }
+}
+
+void cp2k_vdw_add_out_plane(const int n, const double *restrict a,
+                            const double *restrict b, double *restrict out) {
+  for (int i = 0; i < n; i++) {
+    out[i] = a[i] + b[i];
+  }
+}
+
 // EOF

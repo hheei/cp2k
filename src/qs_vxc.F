@@ -15,6 +15,10 @@
 ! **************************************************************************************************
 MODULE qs_vxc
 
+#if defined(__MLIR) && defined(__FFTW3)
+   USE ISO_C_BINDING,                   ONLY: C_INT
+   USE cp_array_utils,                  ONLY: cp_3d_r_cp_type
+#endif
    USE cell_types,                      ONLY: cell_type
    USE cp_control_types,                ONLY: dft_control_type
    USE input_constants,                 ONLY: sic_ad,&
@@ -41,7 +45,12 @@ MODULE qs_vxc
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
                                               pw_r3d_rs_type
+#if defined(__MLIR) && defined(__FFTW3)
+   USE qs_dispersion_nonloc,            ONLY: calculate_dispersion_nonloc,&
+                                              qs_dispersion_nonloc_can_fuse_xc
+#else
    USE qs_dispersion_nonloc,            ONLY: calculate_dispersion_nonloc
+#endif
    USE qs_dispersion_types,             ONLY: qs_dispersion_type
    USE qs_ks_types,                     ONLY: get_ks_env,&
                                               qs_ks_env_type
@@ -65,6 +74,16 @@ MODULE qs_vxc
    PUBLIC :: qs_vxc_create, qs_xc_density
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_vxc'
+
+#if defined(__MLIR) && defined(__FFTW3)
+   INTERFACE
+      FUNCTION cp2k_mlir_xc_vdw_fuse_is_enabled() RESULT(res) &
+         BIND(C, name="cp2k_mlir_xc_vdw_fuse_is_enabled")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_mlir_xc_vdw_fuse_is_enabled
+   END INTERFACE
+#endif
 
 CONTAINS
 
@@ -144,6 +163,14 @@ CONTAINS
                                                             tmp_pw, weights, weights_use, &
                                                             weights_xc
       TYPE(virial_type), POINTER                         :: virial
+#if defined(__MLIR) && defined(__FFTW3)
+      INTEGER                                            :: idir
+      LOGICAL                                            :: fuse_xc_vdw, xc_vdw_fused
+      REAL(KIND=dp)                                      :: density_smooth_cut_range
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         POINTER                                         :: xc_f_tot
+      TYPE(cp_3d_r_cp_type), DIMENSION(3)                :: xc_flux_a, xc_flux_b
+#endif
 
       CALL timeset(routineN, handle)
 
@@ -355,6 +382,36 @@ CONTAINS
                IF (.NOT. ASSOCIATED(rho_g(ispin)%pw_grid, xc_pw_pool%pw_grid)) reuse_drho = .FALSE.
             END DO
          END IF
+#if defined(__MLIR) && defined(__FFTW3)
+         fuse_xc_vdw = .FALSE.
+         xc_vdw_fused = .FALSE.
+         NULLIFY (xc_f_tot)
+         DO idir = 1, 3
+            NULLIFY (xc_flux_a(idir)%array, xc_flux_b(idir)%array)
+         END DO
+         IF (reuse_drho .AND. (.NOT. compute_virial) .AND. (.NOT. ASSOCIATED(weights_use)) .AND. &
+             (dft_control%sic_method_id == sic_none) .AND. (my_scaling == 1.0_dp) .AND. &
+             (.NOT. do_adiabatic_rescaling) .AND. (mspin == 1 .OR. mspin == 2) .AND. &
+             (.NOT. xc_pw_pool%pw_grid%spherical) .AND. &
+             (cp2k_mlir_xc_vdw_fuse_is_enabled() /= 0_C_INT)) THEN
+            rho_r_ok = rho_r_is_valid .AND. (.NOT. ASSOCIATED(rho_nlcc_use)) .AND. ASSOCIATED(rho_r)
+            IF (rho_r_ok) THEN
+               DO ispin = 1, SIZE(rho_r)
+                  IF (.NOT. ASSOCIATED(rho_r(ispin)%pw_grid, vdw_pw_pool%pw_grid)) rho_r_ok = .FALSE.
+               END DO
+            END IF
+            IF (rho_r_ok) THEN
+               CALL section_vals_val_get(xc_section, "DENSITY_SMOOTH_CUTOFF_RANGE", &
+                                         r_val=density_smooth_cut_range)
+               IF (density_smooth_cut_range <= 0.0_dp) THEN
+                  CALL get_ks_env(ks_env=ks_env, para_env=para_env)
+                  fuse_xc_vdw = qs_dispersion_nonloc_can_fuse_xc(dispersion_env, &
+                                                                 vdw_pw_pool%pw_grid, para_env, &
+                                                                 mspin)
+               END IF
+            END IF
+         END IF
+#endif
 
          !
          ! here the rho_r, rho_g, tau is what it should be
@@ -373,12 +430,32 @@ CONTAINS
                               weights=weights_use, pw_pool=xc_pw_pool)
 
          ELSE IF (reuse_drho) THEN
+#if defined(__MLIR) && defined(__FFTW3)
+            IF (fuse_xc_vdw) THEN
+               CALL xc_vxc_pw_create(vxc_rho=my_vxc_rho, vxc_tau=my_vxc_tau, rho_r=rho_r, &
+                                     rho_g=rho_g, tau=tau, exc=exc, &
+                                     xc_section=xc_section, &
+                                     weights=weights_use, pw_pool=xc_pw_pool, &
+                                     compute_virial=compute_virial, &
+                                     virial_xc=virial%pv_xc, drho_tot=drho_vdw, &
+                                     xc_vdw_fuse_req=fuse_xc_vdw, xc_vdw_fused=xc_vdw_fused, &
+                                     xc_f_tot=xc_f_tot, xc_flux_a=xc_flux_a, xc_flux_b=xc_flux_b)
+            ELSE
+               CALL xc_vxc_pw_create(vxc_rho=my_vxc_rho, vxc_tau=my_vxc_tau, rho_r=rho_r, &
+                                     rho_g=rho_g, tau=tau, exc=exc, &
+                                     xc_section=xc_section, &
+                                     weights=weights_use, pw_pool=xc_pw_pool, &
+                                     compute_virial=compute_virial, &
+                                     virial_xc=virial%pv_xc, drho_tot=drho_vdw)
+            END IF
+#else
             CALL xc_vxc_pw_create(vxc_rho=my_vxc_rho, vxc_tau=my_vxc_tau, rho_r=rho_r, &
                                   rho_g=rho_g, tau=tau, exc=exc, &
                                   xc_section=xc_section, &
                                   weights=weights_use, pw_pool=xc_pw_pool, &
                                   compute_virial=compute_virial, &
                                   virial_xc=virial%pv_xc, drho_tot=drho_vdw)
+#endif
          ELSE
             CALL xc_vxc_pw_create(vxc_rho=my_vxc_rho, vxc_tau=my_vxc_tau, rho_r=rho_r, &
                                   rho_g=rho_g, tau=tau, exc=exc, &
@@ -417,14 +494,37 @@ CONTAINS
                      IF (.NOT. ASSOCIATED(rho_r(ispin)%pw_grid, vdw_pw_pool%pw_grid)) rho_r_ok = .FALSE.
                   END DO
                END IF
+#if defined(__MLIR) && defined(__FFTW3)
+               IF (xc_vdw_fused) THEN
+                  CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
+                                                   my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, &
+                                                   virial=virial, drho_tot=drho_vdw, &
+                                                   rho_r_valid=rho_r_ok, xc_vdw_fused=xc_vdw_fused, &
+                                                   xc_f_tot=xc_f_tot, xc_flux_a=xc_flux_a, &
+                                                   xc_flux_b=xc_flux_b)
+               ELSE
+                  CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
+                                                   my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, &
+                                                   virial=virial, drho_tot=drho_vdw, &
+                                                   rho_r_valid=rho_r_ok)
+               END IF
+#else
                CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                 my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, virial=virial, &
                                                 drho_tot=drho_vdw, rho_r_valid=rho_r_ok)
+#endif
             ELSE
                CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                 my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, virial=virial)
             END IF
          END IF
+#if defined(__MLIR) && defined(__FFTW3)
+         IF (ASSOCIATED(xc_f_tot)) CALL xc_pw_pool%give_back_cr3d(xc_f_tot)
+         DO idir = 1, 3
+            IF (ASSOCIATED(xc_flux_a(idir)%array)) CALL xc_pw_pool%give_back_cr3d(xc_flux_a(idir)%array)
+            IF (ASSOCIATED(xc_flux_b(idir)%array)) CALL xc_pw_pool%give_back_cr3d(xc_flux_b(idir)%array)
+         END DO
+#endif
          IF (ALLOCATED(drho_vdw)) DEALLOCATE (drho_vdw)
 
          !! Apply rescaling to the potential if requested

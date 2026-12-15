@@ -19,6 +19,21 @@ extern "C" {
 /* Runtime enable/fallback control (CP2K_MLIR_XC=0|1, default 1). */
 int32_t cp2k_mlir_xc_is_enabled(void);
 
+/* Cross-module XC-vdW divergence fusion toggle (CP2K_MLIR_XC_VDW_FUSE=0|1,
+ * default 1; also requires CP2K_MLIR_XC != 0). */
+int32_t cp2k_mlir_xc_vdw_fuse_is_enabled(void);
+
+/* Fused XC-vdW flux preparation & plane combine (positive sign for -iG). */
+void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *dt,
+                              const double *nt, double *out);
+void cp2k_mlir_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
+                               const double *na, const double *db,
+                               const double *nb, double *ax, double *ay,
+                               double *az, double *bx, double *by, double *bz);
+void cp2k_mlir_xc_vdw_fma_plane(int64_t n, const double *hpot,
+                                const double *drho, const double *flux,
+                                double *out);
+
 /* Pre-LibXC UKS: fused norm_drhoa, norm_drhob, optional norm_drho, optional
  * drho_tot. */
 void cp2k_mlir_xc_grad_norm_lsd(int64_t n, int32_t has_nt, int32_t has_drho_tot,

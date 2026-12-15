@@ -111,6 +111,22 @@ MODULE xc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: dt, nt
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: dx, dy, dz
       END SUBROUTINE cp2k_mlir_xc_post_div_scale_rks
+      SUBROUTINE cp2k_mlir_xc_vdw_rks_fxc(n, drho_cutoff, dt, nt, out) &
+         BIND(C, name="cp2k_mlir_xc_vdw_rks_fxc")
+         IMPORT :: C_DOUBLE, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         REAL(KIND=C_DOUBLE), VALUE                         :: drho_cutoff
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: dt, nt
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: out
+      END SUBROUTINE cp2k_mlir_xc_vdw_rks_fxc
+      SUBROUTINE cp2k_mlir_xc_vdw_uks_flux(n, drho_cutoff, da, na, db, nb, ax, ay, az, bx, by, bz) &
+         BIND(C, name="cp2k_mlir_xc_vdw_uks_flux")
+         IMPORT :: C_DOUBLE, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         REAL(KIND=C_DOUBLE), VALUE                         :: drho_cutoff
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: da, na, db, nb
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: ax, ay, az, bx, by, bz
+      END SUBROUTINE cp2k_mlir_xc_vdw_uks_flux
    END INTERFACE
 #endif
 
@@ -546,7 +562,8 @@ CONTAINS
 !>      energy should be kept consistent with xc_exc_calc
 ! **************************************************************************************************
    SUBROUTINE xc_vxc_pw_create(vxc_rho, vxc_tau, exc, rho_r, rho_g, tau, xc_section, weights, &
-                               pw_pool, compute_virial, virial_xc, exc_r, drho_tot, gs_vxc)
+                               pw_pool, compute_virial, virial_xc, exc_r, drho_tot, gs_vxc, &
+                               xc_vdw_fuse_req, xc_vdw_fused, xc_f_tot, xc_flux_a, xc_flux_b)
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_rho, vxc_tau
       REAL(KIND=dp), INTENT(out)                         :: exc
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r, tau
@@ -559,7 +576,12 @@ CONTAINS
       TYPE(pw_r3d_rs_type), INTENT(INOUT), OPTIONAL      :: exc_r
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
          INTENT(INOUT), OPTIONAL                         :: drho_tot
-      LOGICAL, INTENT(IN), OPTIONAL                      :: gs_vxc
+      LOGICAL, INTENT(IN), OPTIONAL                      :: gs_vxc, xc_vdw_fuse_req
+      LOGICAL, INTENT(OUT), OPTIONAL                     :: xc_vdw_fused
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         OPTIONAL, POINTER                               :: xc_f_tot
+      TYPE(cp_3d_r_cp_type), DIMENSION(3), &
+         INTENT(INOUT), OPTIONAL                         :: xc_flux_a, xc_flux_b
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'xc_vxc_pw_create'
       INTEGER, DIMENSION(2), PARAMETER :: norm_drho_spin_name = [deriv_norm_drhoa, deriv_norm_drhob]
@@ -573,8 +595,9 @@ CONTAINS
                                                             has_derivs, has_rho, dealloc_pw_to_deriv_rho, &
                                                             negated, my_gs_vxc, pair_div, fused_scale
 #if defined(__MLIR)
-      LOGICAL                                            :: mlir_xc_on, rks_div_done, skip_div_norm, &
-                                                            uks_fused_done, rks_fused_done
+      LOGICAL                                            :: do_xc_vdw_fuse, mlir_xc_on, &
+                                                            rks_div_done, rks_fused_done, &
+                                                            skip_div_norm, uks_fused_done
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          POINTER                                         :: norm_drhoa_ptr, norm_drhob_ptr
       TYPE(xc_derivative_type), POINTER                  :: deriv_a, deriv_b, deriv_t
@@ -722,6 +745,16 @@ CONTAINS
       END IF
 
 #if defined(__MLIR)
+      IF (PRESENT(xc_vdw_fused)) xc_vdw_fused = .FALSE.
+      do_xc_vdw_fuse = .FALSE.
+      IF (PRESENT(xc_vdw_fuse_req) .AND. PRESENT(xc_vdw_fused) .AND. PRESENT(xc_f_tot)) THEN
+         do_xc_vdw_fuse = xc_vdw_fuse_req .AND. skip_div_norm .AND. my_gs_vxc .AND. &
+                          has_gradient .AND. (.NOT. has_laplace) .AND. &
+                          (density_smooth_cut_range <= 0.0_dp) .AND. &
+                          (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                          (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                          (.NOT. pw_grid%spherical)
+      END IF
       IF (skip_div_norm .AND. pair_div) THEN
          deriv_a => xc_dset_get_derivative(deriv_set, [deriv_norm_drhoa])
          deriv_b => xc_dset_get_derivative(deriv_set, [deriv_norm_drhob])
@@ -733,52 +766,87 @@ CONTAINS
              ASSOCIATED(norm_drhoa_ptr) .AND. ASSOCIATED(norm_drhob_ptr) .AND. &
              ASSOCIATED(drhoa_set(1)%array) .AND. ASSOCIATED(drhob_set(1)%array) .AND. &
              ((.NOT. ASSOCIATED(deriv_t)) .OR. ASSOCIATED(norm_drho))) THEN
-            IF (ASSOCIATED(deriv_t)) THEN
-               CALL xc_pw_divergence_spin_paired_fused( &
-                  .TRUE., drho_cutoff, &
-                  deriv_a%deriv_data, norm_drhoa_ptr, &
-                  deriv_b%deriv_data, norm_drhob_ptr, &
-                  deriv_t%deriv_data, norm_drho, &
-                  drhoa_set, drhob_set, tmp_g, vxc_g, pw_pool, vxc_rho(1), vxc_rho(2))
-               CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
-               IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
-                  CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+            IF (do_xc_vdw_fuse .AND. PRESENT(xc_flux_a) .AND. PRESENT(xc_flux_b) .AND. &
+                rho_set%owns%drho_spin) THEN
+               IF (npoints > 0) THEN
+                  CALL cp2k_mlir_xc_vdw_uks_flux( &
+                     INT(npoints, KIND=C_INT64_T), drho_cutoff, &
+                     deriv_a%deriv_data, norm_drhoa_ptr, deriv_b%deriv_data, norm_drhob_ptr, &
+                     drhoa_set(1)%array, drhoa_set(2)%array, drhoa_set(3)%array, &
+                     drhob_set(1)%array, drhob_set(2)%array, drhob_set(3)%array)
                END IF
-            ELSE
-               CALL xc_pw_divergence_spin_paired_fused( &
-                  .FALSE., drho_cutoff, &
-                  deriv_a%deriv_data, norm_drhoa_ptr, &
-                  deriv_b%deriv_data, norm_drhob_ptr, &
-                  deriv_a%deriv_data, norm_drhoa_ptr, &
-                  drhoa_set, drhob_set, tmp_g, vxc_g, pw_pool, vxc_rho(1), vxc_rho(2))
-            END IF
-            CALL pw_pool%give_back_cr3d(deriv_a%deriv_data)
-            CALL pw_pool%give_back_cr3d(deriv_b%deriv_data)
-            IF (rho_set%owns%norm_drho_spin) THEN
-               IF (ASSOCIATED(rho_set%norm_drhoa)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhoa)
-               IF (ASSOCIATED(rho_set%norm_drhob)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhob)
-            END IF
-            IF (rho_set%owns%drho_spin) THEN
+               IF (ASSOCIATED(deriv_t)) THEN
+                  IF (npoints > 0) THEN
+                     CALL cp2k_mlir_xc_vdw_rks_fxc( &
+                        INT(npoints, KIND=C_INT64_T), drho_cutoff, &
+                        deriv_t%deriv_data, norm_drho, deriv_t%deriv_data)
+                  END IF
+                  xc_f_tot => deriv_t%deriv_data
+                  NULLIFY (deriv_t%deriv_data)
+                  IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
+                     CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+                  END IF
+               END IF
                DO idir = 1, 3
-                  IF (ASSOCIATED(rho_set%drhoa(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drhoa(idir)%array)
-                  IF (ASSOCIATED(rho_set%drhob(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drhob(idir)%array)
+                  xc_flux_a(idir)%array => rho_set%drhoa(idir)%array
+                  xc_flux_b(idir)%array => rho_set%drhob(idir)%array
+                  NULLIFY (rho_set%drhoa(idir)%array, rho_set%drhob(idir)%array)
                END DO
+               CALL pw_pool%give_back_cr3d(deriv_a%deriv_data)
+               CALL pw_pool%give_back_cr3d(deriv_b%deriv_data)
+               IF (rho_set%owns%norm_drho_spin) THEN
+                  IF (ASSOCIATED(rho_set%norm_drhoa)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhoa)
+                  IF (ASSOCIATED(rho_set%norm_drhob)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhob)
+               END IF
+               xc_vdw_fused = .TRUE.
+               uks_fused_done = .TRUE.
+            ELSE
+               IF (ASSOCIATED(deriv_t)) THEN
+                  CALL xc_pw_divergence_spin_paired_fused( &
+                     .TRUE., drho_cutoff, &
+                     deriv_a%deriv_data, norm_drhoa_ptr, &
+                     deriv_b%deriv_data, norm_drhob_ptr, &
+                     deriv_t%deriv_data, norm_drho, &
+                     drhoa_set, drhob_set, tmp_g, vxc_g, pw_pool, vxc_rho(1), vxc_rho(2))
+                  CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
+                  IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
+                     CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+                  END IF
+               ELSE
+                  CALL xc_pw_divergence_spin_paired_fused( &
+                     .FALSE., drho_cutoff, &
+                     deriv_a%deriv_data, norm_drhoa_ptr, &
+                     deriv_b%deriv_data, norm_drhob_ptr, &
+                     deriv_a%deriv_data, norm_drhoa_ptr, &
+                     drhoa_set, drhob_set, tmp_g, vxc_g, pw_pool, vxc_rho(1), vxc_rho(2))
+               END IF
+               CALL pw_pool%give_back_cr3d(deriv_a%deriv_data)
+               CALL pw_pool%give_back_cr3d(deriv_b%deriv_data)
+               IF (rho_set%owns%norm_drho_spin) THEN
+                  IF (ASSOCIATED(rho_set%norm_drhoa)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhoa)
+                  IF (ASSOCIATED(rho_set%norm_drhob)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhob)
+               END IF
+               IF (rho_set%owns%drho_spin) THEN
+                  DO idir = 1, 3
+                     IF (ASSOCIATED(rho_set%drhoa(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drhoa(idir)%array)
+                     IF (ASSOCIATED(rho_set%drhob(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drhob(idir)%array)
+                  END DO
+               END IF
+               uks_fused_done = .TRUE.
             END IF
-            uks_fused_done = .TRUE.
          END IF
       ELSE IF (skip_div_norm .AND. (.NOT. lsd) .AND. has_gradient) THEN
          deriv_t => xc_dset_get_derivative(deriv_set, [deriv_norm_drho])
          CALL xc_rho_set_get(rho_set, norm_drho=norm_drho, drho=drho_set, can_return_null=.TRUE.)
          IF (ASSOCIATED(deriv_t) .AND. ASSOCIATED(norm_drho) .AND. ASSOCIATED(drho_set(1)%array)) THEN
-            IF (my_gs_vxc .AND. (.NOT. has_laplace) .AND. &
-                (xc_deriv_method_id == xc_deriv_pw) .AND. &
-                (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
-                ASSOCIATED(vxc_g%pw_grid) .AND. ASSOCIATED(vxc_rho(1)%pw_grid, pw_grid)) THEN
-               rks_div_done = xc_pw_divergence_rks_fused( &
-                  drho_cutoff, deriv_t%deriv_data, norm_drho, drho_set, vxc_rho(1))
-            END IF
-            IF (rks_div_done) THEN
-               CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
+            IF (do_xc_vdw_fuse) THEN
+               IF (npoints > 0) THEN
+                  CALL cp2k_mlir_xc_vdw_rks_fxc( &
+                     INT(npoints, KIND=C_INT64_T), drho_cutoff, &
+                     deriv_t%deriv_data, norm_drho, deriv_t%deriv_data)
+               END IF
+               xc_f_tot => deriv_t%deriv_data
+               NULLIFY (deriv_t%deriv_data)
                IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
                   CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
                END IF
@@ -787,26 +855,53 @@ CONTAINS
                      IF (ASSOCIATED(rho_set%drho(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drho(idir)%array)
                   END DO
                END IF
+               xc_vdw_fused = .TRUE.
                rks_fused_done = .TRUE.
             ELSE
-               CALL xc_rho_set_recover_pw(rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_rho, drho=pw_to_deriv_rho)
-               IF (npoints > 0) THEN
-                  CALL cp2k_mlir_xc_post_div_scale_rks( &
-                     INT(npoints, KIND=C_INT64_T), drho_cutoff, &
-                     deriv_t%deriv_data, norm_drho, &
-                     pw_to_deriv_rho(1)%array, pw_to_deriv_rho(2)%array, pw_to_deriv_rho(3)%array)
+               IF (my_gs_vxc .AND. (.NOT. has_laplace) .AND. &
+                   (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                   (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                   ASSOCIATED(vxc_g%pw_grid) .AND. ASSOCIATED(vxc_rho(1)%pw_grid, pw_grid)) THEN
+                  rks_div_done = xc_pw_divergence_rks_fused( &
+                     drho_cutoff, deriv_t%deriv_data, norm_drho, drho_set, vxc_rho(1))
                END IF
-               CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
-               IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
-                  CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+               IF (rks_div_done) THEN
+                  CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
+                  IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
+                     CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+                  END IF
+                  IF (rho_set%owns%drho) THEN
+                     DO idir = 1, 3
+                        IF (ASSOCIATED(rho_set%drho(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drho(idir)%array)
+                     END DO
+                  END IF
+                  rks_fused_done = .TRUE.
+               ELSE
+                  CALL xc_rho_set_recover_pw(rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_rho, drho=pw_to_deriv_rho)
+                  IF (npoints > 0) THEN
+                     CALL cp2k_mlir_xc_post_div_scale_rks( &
+                        INT(npoints, KIND=C_INT64_T), drho_cutoff, &
+                        deriv_t%deriv_data, norm_drho, &
+                        pw_to_deriv_rho(1)%array, pw_to_deriv_rho(2)%array, pw_to_deriv_rho(3)%array)
+                  END IF
+                  CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
+                  IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
+                     CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+                  END IF
+                  rks_fused_done = .TRUE.
                END IF
-               rks_fused_done = .TRUE.
             END IF
          END IF
       END IF
       IF (skip_div_norm .AND. (.NOT. uks_fused_done) .AND. (.NOT. rks_fused_done)) THEN
          CALL divide_by_norm_drho(deriv_set, rho_set, lsd)
       END IF
+#else
+      IF (PRESENT(xc_vdw_fused)) xc_vdw_fused = .FALSE.
+      MARK_USED(xc_vdw_fuse_req)
+      MARK_USED(xc_f_tot)
+      MARK_USED(xc_flux_a)
+      MARK_USED(xc_flux_b)
 #endif
 
 #if defined(__MLIR)
