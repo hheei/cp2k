@@ -29,12 +29,11 @@ void SpinState::allocate(const RowPartition &part, int k_in, int diis_m_in,
   const size_t kk = std::max<size_t>(static_cast<size_t>(k) * k, 1);
   C0.ensure(nk);
   SC0.ensure(nk);
-  PSC0.ensure(nk);
+  PSC0.reset();
   C.ensure(nk);
   X.ensure(nk);
   SX.ensure(nk);
   HC.ensure(nk);
-  HC_scaled.ensure(nk);
   GX.ensure(nk);
   if (use_dx) {
     DX.ensure(nk);
@@ -47,22 +46,18 @@ void SpinState::allocate(const RowPartition &part, int k_in, int diis_m_in,
   if (diis_m > 0) {
     H_X.resize(static_cast<size_t>(diis_m));
     H_E.resize(static_cast<size_t>(diis_m));
-    for (int i = 0; i < diis_m; ++i) {
-      H_X[i].ensure(nk);
-      H_E[i].ensure(nk);
-    }
   }
   P.ensure(kk);
   R.ensure(kk);
   cosp.ensure(kk);
   sinp.ensure(kk);
-  cosp_b.ensure(kk);
-  sinp_b.ensure(kk);
-  OS.ensure(kk);
+  cosp_b.reset();
+  sinp_b.reset();
+  OS.reset();
   buf1.ensure(kk);
   buf2.ensure(kk);
   buf3.ensure(kk);
-  buf4.ensure(kk);
+  buf4.reset();
   evals.assign(static_cast<size_t>(k), 0.0);
 }
 
@@ -72,13 +67,459 @@ using cp2k::hpc::AlignedBuf;
 using cp2k::hpc::OpenBlasSingleThreadGuard;
 using namespace cp2k::ot;
 
+namespace {
+
+/* Joint value + gradient Taylor order bound for cos(sqrt(P)) and sinc(sqrt(P)):
+ * For alternating series of cos(sqrt(x)) (x >= 0):
+ *   |cos(sqrt(x)) - T_N(x)|      <= x^{N+1} / (2N+2)!
+ *   sqrt(x) * |d/dx (cos - T_N)| <= (N+1) * x^{N+1/2} / (2N+2)!
+ * Monotonic decrease of omitted terms requires x < (2N+3)*(2N+4).
+ * Returns max_taylor + 1 if degree max_taylor cannot certify eps_taylor. */
+int taylor_order_for_bound(double x, double eps_taylor, int max_taylor) {
+  if (x <= 0.0) return 0;
+  if (!std::isfinite(x)) return max_taylor + 1;
+  const double sx = std::sqrt(x);
+  double fact = 2.0; /* (2*0 + 2)! = 2 */
+  double x_pow = 1.0; /* x^N */
+  for (int n = 0; n <= max_taylor; ++n) {
+    const double mono_limit =
+        static_cast<double>(2 * n + 3) * static_cast<double>(2 * n + 4);
+    const double err_val = (x_pow * x) / fact;
+    const double err_grad = (static_cast<double>(n + 1) * x_pow * sx) / fact;
+    if (x < mono_limit && std::max(err_val, err_grad) <= eps_taylor) {
+      return n;
+    }
+    x_pow *= x;
+    fact *= static_cast<double>(2 * n + 3) * static_cast<double>(2 * n + 4);
+  }
+  return max_taylor + 1;
+}
+
+/* Certified upper bound on lambda_max(P) for symmetric PSD P (col-major k x k).
+ * Runs on rank 0 only when cheap O(k^2) PSD norm bounds cannot already certify
+ * the Taylor branch. Combines max-norm column + irrational trig mix so no
+ * localized or antisymmetric dominant eigenvector can be missed. */
+double certified_psd_max_ev(int k, const double *P, double eps_taylor,
+                            int max_taylor) {
+  double gersh = 0.0;
+  double frob2 = 0.0;
+  double tr = 0.0;
+  double d_max = 0.0;
+  int max_col = 0;
+  double max_col_n2 = -1.0;
+
+  for (int j = 0; j < k; ++j) {
+    const double *pcol = P + static_cast<size_t>(j) * k;
+    double col_l1 = 0.0;
+    double col_n2 = 0.0;
+    for (int i = 0; i < k; ++i) {
+      const double v = pcol[i];
+      col_l1 += std::abs(v);
+      col_n2 += v * v;
+    }
+    gersh = std::max(gersh, col_l1);
+    frob2 += col_n2;
+    const double d = pcol[j];
+    tr += d;
+    d_max = std::max(d_max, d);
+    if (col_n2 > max_col_n2) {
+      max_col_n2 = col_n2;
+      max_col = j;
+    }
+  }
+  const double frob = std::sqrt(std::max(0.0, frob2));
+  const double ub_cheap =
+      std::min({gersh, frob, (tr > 0.0 ? tr : frob)});
+  if (ub_cheap <= 0.0 || !std::isfinite(ub_cheap)) return ub_cheap;
+
+  /* Fast exit: cheap exact upper bound already certifies the Taylor branch. */
+  if (taylor_order_for_bound(ub_cheap, eps_taylor, max_taylor) <= max_taylor) {
+    return ub_cheap;
+  }
+
+  const double lb_cheap =
+      std::max({d_max, frob / std::sqrt(static_cast<double>(k)),
+                std::max(0.0, tr) / static_cast<double>(k)});
+
+  /* Certified symmetric Lanczos with full 2-pass reorthogonalization. */
+  const int m_max = std::min(20, k);
+  std::vector<double> V(static_cast<size_t>(k) * (m_max + 1), 0.0);
+  std::vector<double> w(static_cast<size_t>(k), 0.0);
+  std::vector<double> alpha(static_cast<size_t>(m_max), 0.0);
+  std::vector<double> beta(static_cast<size_t>(m_max), 0.0);
+
+  const double *seed_col = P + static_cast<size_t>(max_col) * k;
+  const double col_scale =
+      (max_col_n2 > 0.0) ? (1.0 / std::sqrt(max_col_n2)) : 0.0;
+  double v0_n2 = 0.0;
+  for (int i = 0; i < k; ++i) {
+    const double trig =
+        std::sin(0.731 * (i + 1)) + 0.37 * std::cos(1.193 * (i + 1));
+    const double val = seed_col[i] * col_scale + 0.25 * trig;
+    V[i] = val;
+    v0_n2 += val * val;
+  }
+  if (v0_n2 <= 0.0) return ub_cheap;
+  const double inv_v0 = 1.0 / std::sqrt(v0_n2);
+  for (int i = 0; i < k; ++i) V[i] *= inv_v0;
+
+  const char trN = 'N';
+  const double one = 1.0, zero = 0.0;
+  const int inc1 = 1;
+  int m_eff = 0;
+  double beta_last = 0.0;
+  {
+    OpenBlasSingleThreadGuard blas_guard;
+    for (int j = 0; j < m_max; ++j) {
+      m_eff = j + 1;
+      const double *vj = V.data() + static_cast<size_t>(j) * k;
+      dgemv_(&trN, &k, &k, &one, P, &k, vj, &inc1, &zero, w.data(), &inc1);
+
+      double aj = 0.0;
+      for (int i = 0; i < k; ++i) aj += vj[i] * w[i];
+      alpha[j] = aj;
+
+      /* Full 2-pass reorthogonalization against V[:, 0..j] for exact symmetry. */
+      for (int pass = 0; pass < 2; ++pass) {
+        for (int s = 0; s <= j; ++s) {
+          const double *vs = V.data() + static_cast<size_t>(s) * k;
+          double d = 0.0;
+          for (int i = 0; i < k; ++i) d += vs[i] * w[i];
+          for (int i = 0; i < k; ++i) w[i] -= d * vs[i];
+        }
+      }
+      double wn2 = 0.0;
+      for (int i = 0; i < k; ++i) wn2 += w[i] * w[i];
+      const double bj = std::sqrt(std::max(0.0, wn2));
+      beta_last = bj;
+      if (bj <= 1e-13 * std::max(1.0, ub_cheap)) break;
+      if (j + 1 < m_max) {
+        beta[j] = bj;
+        double *vnext = V.data() + static_cast<size_t>(j + 1) * k;
+        const double invb = 1.0 / bj;
+        for (int i = 0; i < k; ++i) vnext[i] = w[i] * invb;
+      }
+    }
+  }
+
+  std::vector<double> T(static_cast<size_t>(m_eff) * m_eff, 0.0);
+  for (int j = 0; j < m_eff; ++j) {
+    T[j + static_cast<size_t>(j) * m_eff] = alpha[j];
+    if (j + 1 < m_eff) {
+      T[(j + 1) + static_cast<size_t>(j) * m_eff] = beta[j];
+      T[j + static_cast<size_t>(j + 1) * m_eff] = beta[j];
+    }
+  }
+  std::vector<double> ev(static_cast<size_t>(m_eff), 0.0);
+  const char jobV = 'V', uploU = 'U';
+  int lwork = 1 + 6 * m_eff + 2 * m_eff * m_eff;
+  int liwork = 3 + 5 * m_eff;
+  int info = 0;
+  std::vector<double> work(static_cast<size_t>(lwork));
+  std::vector<int> iwork(static_cast<size_t>(liwork));
+  dsyevd_(&jobV, &uploU, &m_eff, T.data(), &m_eff, ev.data(), work.data(),
+          &lwork, iwork.data(), &liwork, &info);
+  if (info != 0) return ub_cheap;
+
+  const double theta_max = ev[m_eff - 1];
+  const double ritz_res =
+      beta_last * std::abs(T[(m_eff - 1) + static_cast<size_t>(m_eff - 1) * m_eff]);
+  if (!std::isfinite(theta_max) || theta_max <= 0.0 ||
+      ritz_res > 0.02 * theta_max) {
+    /* Unconverged Lanczos: fall back to 100% certified norm upper bound. */
+    return ub_cheap;
+  }
+  return std::min(ub_cheap, std::max(lb_cheap, theta_max + ritz_res));
+}
+
+/* Equilibrated Householder nullspace-projected weighted Pulay DIIS solver:
+ * Minimizes c^T B c s.t. 1^T c = 1 in the exact P-weighted metric.
+ * Returns:
+ *   1 = well-conditioned weighted Pulay succeeded (c populated)
+ *   2 = normal equations ill-conditioned / ||c||_1 excessive -> try QR-DIIS
+ *   0 = indefinite or invalid B -> fall back to SD */
+int solve_weighted_nullspace_pulay(int m, const double *ls_diis, int ld_diis,
+                                   std::vector<double> &c,
+                                   double rcond_qr = 1e-11,
+                                   double max_c_l1 = 1.0e4) {
+  c.assign(static_cast<size_t>(m), 0.0);
+  if (m <= 0) return 0;
+  if (m == 1) {
+    c[0] = 1.0;
+    return 1;
+  }
+
+  std::vector<double> D(static_cast<size_t>(m), 0.0);
+  double dnorm2 = 0.0;
+  for (int i = 0; i < m; ++i) {
+    const double bii = ls_diis[i + static_cast<size_t>(i) * ld_diis];
+    if (!std::isfinite(bii) || bii <= 1.0e-300) return 0;
+    D[i] = 1.0 / std::sqrt(bii);
+    dnorm2 += D[i] * D[i];
+  }
+  const double dnorm = std::sqrt(dnorm2);
+  const double gamma = 1.0 / dnorm;
+
+  /* Dimensionless symmetric correlation matrix Bt = D B D, unit constraint bhat = D / ||D||. */
+  std::vector<double> Bt(static_cast<size_t>(m) * m, 0.0);
+  std::vector<double> bhat(static_cast<size_t>(m), 0.0);
+  for (int j = 0; j < m; ++j) {
+    bhat[j] = D[j] * gamma;
+    for (int i = 0; i < m; ++i) {
+      const double sym = 0.5 * (ls_diis[i + static_cast<size_t>(j) * ld_diis] +
+                                ls_diis[j + static_cast<size_t>(i) * ld_diis]);
+      Bt[i + static_cast<size_t>(j) * m] = sym * D[i] * D[j];
+    }
+  }
+
+  /* Householder reflector H = [s_sign * bhat, Z] where Z spans bhat^perp. */
+  const double s_sign = (bhat[0] >= 0.0) ? -1.0 : 1.0;
+  std::vector<double> u = bhat;
+  u[0] -= s_sign;
+  double un2 = 0.0;
+  for (double v : u) un2 += v * v;
+  std::vector<double> H(static_cast<size_t>(m) * m, 0.0);
+  for (int i = 0; i < m; ++i) H[i + static_cast<size_t>(i) * m] = 1.0;
+  if (un2 > 1.0e-30) {
+    const double tau = 2.0 / un2;
+    for (int j = 0; j < m; ++j)
+      for (int i = 0; i < m; ++i)
+        H[i + static_cast<size_t>(j) * m] -= tau * u[i] * u[j];
+  }
+
+  std::vector<double> BtH(static_cast<size_t>(m) * m, 0.0);
+  std::vector<double> Aproj(static_cast<size_t>(m) * m, 0.0);
+  for (int j = 0; j < m; ++j)
+    for (int k = 0; k < m; ++k)
+      for (int i = 0; i < m; ++i)
+        BtH[i + static_cast<size_t>(j) * m] +=
+            Bt[i + static_cast<size_t>(k) * m] *
+            H[k + static_cast<size_t>(j) * m];
+  for (int j = 0; j < m; ++j)
+    for (int i = 0; i < m; ++i)
+      for (int k = 0; k < m; ++k)
+        Aproj[i + static_cast<size_t>(j) * m] +=
+            H[k + static_cast<size_t>(i) * m] *
+            BtH[k + static_cast<size_t>(j) * m];
+
+  const int p = m - 1;
+  std::vector<double> M(static_cast<size_t>(p) * p, 0.0);
+  std::vector<double> rhs(static_cast<size_t>(p), 0.0);
+  for (int j = 0; j < p; ++j) {
+    rhs[j] = -gamma * s_sign * Aproj[(j + 1) + 0 * m];
+    for (int i = 0; i < p; ++i) {
+      M[i + static_cast<size_t>(j) * p] =
+          0.5 * (Aproj[(i + 1) + static_cast<size_t>(j + 1) * m] +
+                 Aproj[(j + 1) + static_cast<size_t>(i + 1) * m]);
+    }
+  }
+
+  std::vector<double> ev(static_cast<size_t>(p), 0.0);
+  const char jobV = 'V', uploU = 'U';
+  int lwork = 1 + 6 * p + 2 * p * p;
+  int liwork = 3 + 5 * p;
+  int info = 0;
+  std::vector<double> work(static_cast<size_t>(lwork));
+  std::vector<int> iwork(static_cast<size_t>(liwork));
+  dsyevd_(&jobV, &uploU, &p, M.data(), &p, ev.data(), work.data(), &lwork,
+          iwork.data(), &liwork, &info);
+  if (info != 0) return 0;
+
+  const double smax = ev[p - 1];
+  const double smin = ev[0];
+  if (!std::isfinite(smax) || smax <= 0.0) return 0;
+  if (smin < -1.0e-6 * smax) return 0; /* strongly indefinite preconditioner */
+  if (smin <= rcond_qr * smax) return 2; /* switch to zero-squaring QR-DIIS */
+
+  std::vector<double> z(static_cast<size_t>(p), 0.0);
+  for (int k = 0; k < p; ++k) {
+    double vtr = 0.0;
+    for (int i = 0; i < p; ++i)
+      vtr += M[i + static_cast<size_t>(k) * p] * rhs[i];
+    const double coeff = vtr / ev[k];
+    for (int i = 0; i < p; ++i)
+      z[i] += coeff * M[i + static_cast<size_t>(k) * p];
+  }
+
+  double sum_c = 0.0, l1_c = 0.0;
+  for (int i = 0; i < m; ++i) {
+    double yi = gamma * bhat[i];
+    for (int j = 0; j < p; ++j)
+      yi += H[i + static_cast<size_t>(j + 1) * m] * z[j];
+    c[i] = D[i] * yi;
+    sum_c += c[i];
+    l1_c += std::abs(c[i]);
+  }
+  if (!std::isfinite(sum_c) || std::abs(sum_c) < 1.0e-12 || l1_c > max_c_l1) {
+    return 2;
+  }
+  for (int i = 0; i < m; ++i) c[i] /= sum_c;
+  return 1;
+}
+
+/* Distributed difference-form QR-DIIS directly on preconditioned error vectors H_E
+ * (avoids normal-equation condition squaring kappa(E)^2 when B = G^T P G stalls).
+ * Anchors at newest slot j_newest: c = e_{j_newest} + sum_{t} w_t (e_{i_t} - e_{j_newest}). */
+bool solve_distributed_qr_diis(const RowPartition &part,
+                               const std::vector<SpinState> &spins,
+                               int diis_bound, int j_newest,
+                               std::vector<double> &c_out,
+                               double rcond = 1e-12, double max_c_l1 = 1.0e4) {
+  c_out.assign(static_cast<size_t>(diis_bound), 0.0);
+  if (diis_bound <= 1) {
+    if (diis_bound == 1) c_out[0] = 1.0;
+    return diis_bound == 1;
+  }
+  const int p = diis_bound - 1;
+  std::vector<int> idx_list;
+  idx_list.reserve(static_cast<size_t>(p));
+  for (int i = 0; i < diis_bound; ++i) {
+    if (i != j_newest) idx_list.push_back(i);
+  }
+
+  const int my_m = part.my_nrows;
+  size_t tot_loc = 0;
+  for (const auto &st : spins) tot_loc += static_cast<size_t>(my_m) * st.k;
+
+  /* Pack flattened local difference vectors Q_t = H_E[i_t] - H_E[j_newest] and -H_E[j_newest]. */
+  std::vector<AlignedBuf<double>> Q(static_cast<size_t>(p));
+  AlignedBuf<double> e_ref(std::max<size_t>(tot_loc, 1));
+  std::vector<double> col_n2(static_cast<size_t>(p), 0.0);
+  {
+    size_t off = 0;
+    for (const auto &st : spins) {
+      const size_t nk = static_cast<size_t>(my_m) * st.k;
+      if (nk > 0) {
+        std::memcpy(e_ref.data() + off, st.H_E[j_newest].data(),
+                    nk * sizeof(double));
+      }
+      off += nk;
+    }
+  }
+  for (int t = 0; t < p; ++t) {
+    Q[t].allocate(std::max<size_t>(tot_loc, 1));
+    double *qt = Q[t].data();
+    const double *er = e_ref.data();
+    size_t off = 0;
+    double n2 = 0.0;
+    for (const auto &st : spins) {
+      const size_t nk = static_cast<size_t>(my_m) * st.k;
+      const double *et = st.H_E[idx_list[t]].data();
+      for (size_t i = 0; i < nk; ++i) {
+        const double v = et[i] - er[off + i];
+        qt[off + i] = v;
+        n2 += v * v;
+      }
+      off += nk;
+    }
+    col_n2[t] = n2;
+  }
+  part.mpi.allreduce_sum(col_n2.data(), p);
+
+  std::vector<double> col_scale(static_cast<size_t>(p), 0.0);
+  for (int t = 0; t < p; ++t) {
+    if (col_n2[t] > 1.0e-300) {
+      col_scale[t] = 1.0 / std::sqrt(col_n2[t]);
+      double *qt = Q[t].data();
+      const double sc = col_scale[t];
+      for (size_t i = 0; i < tot_loc; ++i) qt[i] *= sc;
+    }
+  }
+
+  /* 2-pass distributed Modified Gram-Schmidt -> orthonormal Q[0..p-1], upper-tri R (p x p). */
+  std::vector<double> R(static_cast<size_t>(p) * p, 0.0);
+  for (int j = 0; j < p; ++j) {
+    double *qj = Q[j].data();
+    if (j > 0) {
+      for (int pass = 0; pass < 2; ++pass) {
+        std::vector<double> d(static_cast<size_t>(j), 0.0);
+        for (int i = 0; i < j; ++i) d[i] = local_dot(tot_loc, Q[i].data(), qj);
+        part.mpi.allreduce_sum(d.data(), j);
+        for (int i = 0; i < j; ++i) {
+          R[i + static_cast<size_t>(j) * p] += d[i];
+          const double *qi = Q[i].data();
+          const double di = d[i];
+          for (size_t r = 0; r < tot_loc; ++r) qj[r] -= di * qi[r];
+        }
+      }
+    }
+    double n2 = local_dot(tot_loc, qj, qj);
+    part.mpi.allreduce_sum(&n2, 1);
+    const double nrm = std::sqrt(std::max(0.0, n2));
+    R[j + static_cast<size_t>(j) * p] = nrm;
+    if (nrm > 1.0e-30) {
+      const double invn = 1.0 / nrm;
+      for (size_t r = 0; r < tot_loc; ++r) qj[r] *= invn;
+    } else {
+      std::memset(qj, 0, tot_loc * sizeof(double));
+    }
+  }
+
+  /* Project rhs = -e_ref onto orthonormal basis Q. */
+  std::vector<double> g(static_cast<size_t>(p), 0.0);
+  for (int t = 0; t < p; ++t) {
+    g[t] = -local_dot(tot_loc, Q[t].data(), e_ref.data());
+  }
+  part.mpi.allreduce_sum(g.data(), p);
+
+  /* Solve tiny p x p SVD least-squares R * w = g on rank 0, broadcast c_out. */
+  int ok = 0;
+  if (part.mpi.myrank == 0) {
+    std::vector<double> s(static_cast<size_t>(p), 0.0);
+    std::vector<double> u(static_cast<size_t>(p) * p, 0.0);
+    std::vector<double> vt(static_cast<size_t>(p) * p, 0.0);
+    int lwork = std::max(4 * p * p + 7 * p, 64);
+    int info = 0;
+    std::vector<double> work(static_cast<size_t>(lwork));
+    std::vector<int> iwork(static_cast<size_t>(8 * p));
+    const char jobA = 'A';
+    dgesdd_(&jobA, &p, &p, R.data(), &p, s.data(), u.data(), &p, vt.data(), &p,
+            work.data(), &lwork, iwork.data(), &info);
+    if (info == 0 && s[0] > 0.0) {
+      const double thresh = rcond * s[0];
+      std::vector<double> y(static_cast<size_t>(p), 0.0);
+      for (int k = 0; k < p; ++k) {
+        if (s[k] > thresh) {
+          double utg = 0.0;
+          for (int i = 0; i < p; ++i)
+            utg += u[i + static_cast<size_t>(k) * p] * g[i];
+          y[k] = utg / s[k];
+        }
+      }
+      double sum_w = 0.0;
+      for (int t = 0; t < p; ++t) {
+        double wt = 0.0;
+        for (int k = 0; k < p; ++k)
+          wt += vt[k + static_cast<size_t>(t) * p] * y[k];
+        const double ct = wt * col_scale[t];
+        c_out[idx_list[t]] = ct;
+        sum_w += ct;
+      }
+      c_out[j_newest] = 1.0 - sum_w;
+      double l1 = 0.0;
+      bool finite_ok = true;
+      for (double cv : c_out) {
+        if (!std::isfinite(cv)) finite_ok = false;
+        l1 += std::abs(cv);
+      }
+      ok = (finite_ok && l1 <= max_c_l1) ? 1 : 0;
+    }
+  }
+  part.mpi.bcast_int(&ok, 1);
+  if (ok) part.mpi.bcast_double(c_out.data(), diis_bound);
+  return ok != 0;
+}
+
+} // namespace
+
 int cp2k_mlir_ot_session::set_overlap(
     int is_sym, int nblk_loc, const int *row_blk, const int *col_blk,
     const int *row_off, const int *col_off, const int *row_sz,
     const int *col_sz, const double *const *blk_ptrs) {
   if (has_unit_metric) return 1;
   return S_op.import_dbcsr(part, is_sym, 0, 0, nblk_loc, row_blk, col_blk,
-                           row_off, col_off, row_sz, col_sz, blk_ptrs)
+                           row_off, col_off, row_sz, col_sz, blk_ptrs, nullptr,
+                           /*keep_plan=*/false)
              ? 1
              : 0;
 }
@@ -144,7 +585,8 @@ int cp2k_mlir_ot_session::calc_hc(
   if (!active || ispin < 0 || ispin >= nspin) return 0;
   SpinState &st = spins[ispin];
   if (!st.H_op.import_dbcsr(part, is_sym, 0, 0, nblk_loc, row_blk, col_blk,
-                            row_off, col_off, row_sz, col_sz, blk_ptrs)) {
+                            row_off, col_off, row_sz, col_sz, blk_ptrs,
+                            &h_import_scratch, /*keep_plan=*/true)) {
     return 0;
   }
   if (full_buf_c_spin != ispin) {
@@ -179,54 +621,26 @@ int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
 
   local_rmT_rm(part.my_nrows, k, st.X.data(), st.SX.data(), st.buf1.data());
   part.mpi.reduce_sum_root0(st.buf1.data(), st.P.data(), static_cast<int>(kk));
-  part.mpi.bcast_double(st.P.data(), static_cast<int>(kk));
-
-  double gersh = 0.0;
-  for (int j = 0; j < k; ++j) {
-    double col_sum = 0.0;
-    const double *pcol = st.P.data() + static_cast<size_t>(j) * k;
-    for (int i = 0; i < k; ++i) col_sum += std::abs(pcol[i]);
-    gersh = std::max(gersh, col_sum);
-  }
-  double max_ev = gersh;
-  if (gersh > 0.0) {
-    std::vector<double> v(k, 1.0 / std::sqrt(static_cast<double>(k)));
-    std::vector<double> w(k, 0.0);
-    const char trN = 'N';
-    const double one = 1.0, zero = 0.0;
-    const int inc1 = 1;
-    double rq = 0.0;
-    for (int it = 0; it < 25; ++it) {
-      dgemv_(&trN, &k, &k, &one, st.P.data(), &k, v.data(), &inc1, &zero,
-             w.data(), &inc1);
-      double wn = 0.0, vw = 0.0;
-      for (int i = 0; i < k; ++i) {
-        wn += w[i] * w[i];
-        vw += v[i] * w[i];
+  double max_ev = 0.0;
+  if (part.mpi.myrank == 0) {
+    /* Enforce exact symmetry of P = X^T S X before spectral estimation and Taylor/dsyevd. */
+    double *pm = st.P.data();
+    for (int j = 0; j < k; ++j) {
+      for (int i = j + 1; i < k; ++i) {
+        const double avg =
+            0.5 * (pm[i + static_cast<size_t>(j) * k] +
+                   pm[j + static_cast<size_t>(i) * k]);
+        pm[i + static_cast<size_t>(j) * k] = avg;
+        pm[j + static_cast<size_t>(i) * k] = avg;
       }
-      if (wn <= 0.0) {
-        rq = 0.0;
-        break;
-      }
-      const double nrm = std::sqrt(wn);
-      const double rq_new = std::abs(vw);
-      for (int i = 0; i < k; ++i) v[i] = w[i] / nrm;
-      if (it > 2 && std::abs(rq_new - rq) <= 1e-3 * std::max(1.0, rq_new)) {
-        rq = rq_new;
-        break;
-      }
-      rq = rq_new;
     }
-    max_ev = std::min(gersh, rq * 1.02);
+    max_ev = certified_psd_max_ev(k, pm, eps_taylor, max_taylor);
   }
+  part.mpi.bcast_double(st.P.data(), static_cast<int>(kk));
+  part.mpi.bcast_double(&max_ev, 1);
   st.largest_eval_ub = max_ev;
 
-  int N = 0;
-  double num_err = max_ev * 0.5;
-  while (num_err > eps_taylor && N <= max_taylor) {
-    ++N;
-    num_err = num_err * max_ev / static_cast<double>((2 * N + 1) * (2 * N + 2));
-  }
+  const int N = taylor_order_for_bound(max_ev, eps_taylor, max_taylor);
   st.taylor_order = N;
   st.do_taylor = (N <= max_taylor);
 
@@ -336,6 +750,9 @@ int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
       std::memcpy(st.cosp.data(), both_cs.data(), kk * sizeof(double));
       std::memcpy(st.sinp.data(), both_cs.data() + kk, kk * sizeof(double));
     }
+    const size_t k_kc = std::max<size_t>(static_cast<size_t>(k) * kc, 1);
+    st.cosp_b.ensure(k_kc);
+    st.sinp_b.ensure(k_kc);
     eval_p2m_b_matrices_mlir(k, kc0, kc1, st.evals.data(), st.cosp_b.data(),
                              st.sinp_b.data());
   }
@@ -353,16 +770,33 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
   const size_t nk = static_cast<size_t>(my_m) * k;
   const size_t kk = static_cast<size_t>(k) * k;
 
-  const double *hc_in = st.HC.data();
-  double *hc = st.HC_scaled.data();
-#pragma omp parallel for schedule(static) if (my_m >= 32)
-  for (int i = 0; i < my_m; ++i) {
-    const double *src = hc_in + static_cast<size_t>(i) * k;
-    double *dst = hc + static_cast<size_t>(i) * k;
-    for (int j = 0; j < k; ++j) dst[j] = src[j] * scaling_factor[j];
+  bool uniform_sf = true;
+  const double sf0 = (k > 0) ? scaling_factor[0] : 1.0;
+  for (int j = 1; j < k; ++j) {
+    if (scaling_factor[j] != sf0) {
+      uniform_sf = false;
+      break;
+    }
   }
 
-  local_rm_cm(my_m, k, 1.0, hc, st.sinp.data(), 0.0, st.GX.data());
+  AlignedBuf<double> hc_scaled_tmp;
+  const double *hc = st.HC.data();
+  double hc_alpha = sf0;
+  if (!uniform_sf) {
+    hc_scaled_tmp.allocate(std::max<size_t>(nk, 1));
+    const double *hc_in = st.HC.data();
+    double *dst_all = hc_scaled_tmp.data();
+#pragma omp parallel for schedule(static) if (my_m >= 32)
+    for (int i = 0; i < my_m; ++i) {
+      const double *src = hc_in + static_cast<size_t>(i) * k;
+      double *dst = dst_all + static_cast<size_t>(i) * k;
+      for (int j = 0; j < k; ++j) dst[j] = src[j] * scaling_factor[j];
+    }
+    hc = dst_all;
+    hc_alpha = 1.0;
+  }
+
+  local_rm_cm(my_m, k, hc_alpha, hc, st.sinp.data(), 0.0, st.GX.data());
 
   if (st.do_taylor) {
     if (st.taylor_order > 0) {
@@ -370,10 +804,14 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
       local_rmT_rm(my_m, k, hc, st.X.data(), both.data());
       local_rmT_rm(my_m, k, hc, st.C0.data(), both.data() + kk);
       part.mpi.allreduce_sum(both.data(), static_cast<int>(2 * kk));
+      if (hc_alpha != 1.0) {
+        double *bd = both.data();
+        for (size_t idx = 0; idx < 2 * kk; ++idx) bd[idx] *= hc_alpha;
+      }
 
       double *R_acc = st.R.data();
-      double *left = st.cosp_b.data();
-      double *right = st.sinp_b.data();
+      double *left = st.buf2.data();
+      double *right = st.buf3.data();
       double *b1 = st.buf1.data();
       std::memset(R_acc, 0, kk * sizeof(double));
 
@@ -407,11 +845,16 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
     local_rmT_rm(my_m, k, hc, st.X.data(), both.data());
     local_rmT_rm(my_m, k, hc, st.C0.data(), both.data() + kk);
     part.mpi.allreduce_sum(both.data(), static_cast<int>(2 * kk));
+    if (hc_alpha != 1.0) {
+      double *bd = both.data();
+      for (size_t idx = 0; idx < 2 * kk; ++idx) bd[idx] *= hc_alpha;
+    }
 
     const int kc0 = st.diag_kc0;
     const int kc1 = st.diag_kc1;
     const int kc = kc1 - kc0;
     const bool dist_k = (kc0 != 0 || kc1 != k);
+    st.buf4.ensure(std::max<size_t>(static_cast<size_t>(k) * kc, 1));
 
     if (!dist_k) {
       kk_gemm('N', 'N', k, 1.0, both.data(), st.R.data(), 0.0, st.buf1.data());
@@ -466,41 +909,38 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
     local_rm_cm(my_m, k, 1.0, st.SX.data(), Bsym, 1.0, st.GX.data());
   }
 
-  const double *target = st.SC0.data();
-  if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
-    target = st.PSC0.data();
-  }
+  const bool has_prec =
+      (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE);
   if (!st.os_valid) {
-    if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
+    if (has_prec) {
+      st.PSC0.ensure(std::max<size_t>(nk, 1));
       full_buf_c_spin = -1;
       st.precond->apply(k, st.SC0.data(), full_buf.data(), st.ag_counts,
                         st.ag_displs, st.PSC0.data());
+    } else {
+      st.PSC0.reset();
     }
-    local_rmT_rm(my_m, k, st.SC0.data(), target, st.buf1.data());
+    const double *tgt_init = has_prec ? st.PSC0.data() : st.SC0.data();
+    st.OS.ensure(std::max<size_t>(kk, 1));
+    local_rmT_rm(my_m, k, st.SC0.data(), tgt_init, st.buf1.data());
     part.mpi.reduce_sum_root0(st.buf1.data(), st.OS.data(), static_cast<int>(kk));
     int info = 0;
     if (part.mpi.myrank == 0) {
+      /* Store upper Cholesky factor U (avoiding explicit dpotri_ inversion). */
       const char uploU = 'U';
       dpotrf_(&uploU, &k, st.OS.data(), &k, &info);
-      if (info == 0) dpotri_(&uploU, &k, st.OS.data(), &k, &info);
-      if (info == 0) {
-        double *os = st.OS.data();
-        for (int j = 0; j < k; ++j)
-          for (int i = j + 1; i < k; ++i)
-            os[i + static_cast<size_t>(j) * k] =
-                os[j + static_cast<size_t>(i) * k];
-      }
     }
     part.mpi.bcast_int(&info, 1);
     if (info != 0) return 0;
     part.mpi.bcast_double(st.OS.data(), static_cast<int>(kk));
     st.os_valid = true;
   }
+  const double *target = has_prec ? st.PSC0.data() : st.SC0.data();
 
   local_rmT_rm(my_m, k, target, st.GX.data(), st.buf1.data());
   part.mpi.allreduce_sum(st.buf1.data(), static_cast<int>(kk));
-  kk_gemm('N', 'N', k, 1.0, st.OS.data(), st.buf1.data(), 0.0, st.buf2.data());
-  local_rm_cm(my_m, k, -1.0, st.SC0.data(), st.buf2.data(), 1.0, st.GX.data());
+  if (kk_potrs(k, st.OS.data(), st.buf1.data()) != 0) return 0;
+  local_rm_cm(my_m, k, -1.0, st.SC0.data(), st.buf1.data(), 1.0, st.GX.data());
 
   if (grad_contrib) {
     double g = 0.0;
@@ -538,6 +978,8 @@ int cp2k_mlir_ot_session::diis_step(
     SpinState &st = spins[s];
     const size_t nk = static_cast<size_t>(my_m) * st.k;
     k_total += st.k;
+    st.H_X[j].ensure(std::max<size_t>(nk, 1));
+    st.H_E[j].ensure(std::max<size_t>(nk, 1));
     std::memcpy(st.H_X[j].data(), st.X.data(), nk * sizeof(double));
     if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
       full_buf_c_spin = -1;
@@ -589,25 +1031,27 @@ int cp2k_mlir_ot_session::diis_step(
   }
   ls_diis[diis_bound + diis_bound * ld_diis] = 0.0;
 
-  const int nsys = diis_bound + 1;
-  std::vector<double> c_diis(static_cast<size_t>(nsys), 0.0);
-  int info = 0;
+  /* Solve weighted DIIS via equilibrated Householder nullspace projection on B,
+   * automatically falling back to zero-squaring distributed QR-DIIS on H_E when
+   * normal-equation conditioning approaches the FP64 resolution floor. */
+  std::vector<double> c_diis(static_cast<size_t>(diis_bound), 0.0);
+  int status = 0;
   if (part.mpi.myrank == 0) {
-    std::vector<double> lss(static_cast<size_t>(nsys) * nsys);
-    for (int col = 0; col < nsys; ++col)
-      for (int row = 0; row < nsys; ++row)
-        lss[row + col * nsys] = ls_diis[row + col * ld_diis];
-    c_diis[diis_bound] = 1.0;
-    std::vector<int> ipiv(static_cast<size_t>(nsys));
-    int nrhs = 1;
-    dgesv_(&nsys, &nrhs, lss.data(), &nsys, ipiv.data(), c_diis.data(), &nsys,
-           &info);
+    status = solve_weighted_nullspace_pulay(diis_bound, ls_diis, ld_diis, c_diis);
   }
-  part.mpi.bcast_int(&info, 1);
-  part.mpi.bcast_double(c_diis.data(), nsys);
+  part.mpi.bcast_int(&status, 1);
+  if (status == 1) {
+    part.mpi.bcast_double(c_diis.data(), diis_bound);
+  } else if (status == 2) {
+    if (solve_distributed_qr_diis(part, spins, diis_bound, j, c_diis)) {
+      status = 1;
+    } else {
+      status = 0;
+    }
+  }
 
   bool do_sd = false;
-  if (info != 0) {
+  if (status != 1) {
     do_sd = true;
     *singular_out = 1;
   } else {
@@ -736,7 +1180,14 @@ int cp2k_mlir_ot_session::sd_direction(int use_dx, double *gnorm_out,
     k_total += st.k;
     if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
       full_buf_c_spin = -1;
-      double *dst = (use_dx && st.use_dx) ? st.DX.data() : st.HC_scaled.data();
+      AlignedBuf<double> tmp_pgx;
+      double *dst = nullptr;
+      if (use_dx && st.use_dx) {
+        dst = st.DX.data();
+      } else {
+        tmp_pgx.allocate(std::max<size_t>(nk, 1));
+        dst = tmp_pgx.data();
+      }
       st.precond->apply(st.k, st.GX.data(), full_buf.data(), st.ag_counts,
                         st.ag_displs, dst);
       if (use_dx && st.use_dx) {
@@ -813,7 +1264,6 @@ int cp2k_mlir_ot_session::compute_dm(
     const int *col_sz, double *const *blk_ptrs) {
   if (!active || ispin < 0 || ispin >= nspin) return 0;
   SpinState &st = spins[ispin];
-  const int n_ao = part.n_ao;
   const int k = st.k;
 
   if (full_buf_c_spin != ispin) {
@@ -822,20 +1272,7 @@ int cp2k_mlir_ot_session::compute_dm(
     full_buf_c_spin = ispin;
   }
   const double *c_left = full_buf.data();
-  const double *c_right = c_left;
-  double alpha = maxocc;
-  if (!uniform_occ) {
-    dm_scaled_full.ensure(static_cast<size_t>(n_ao) * k);
-    double *cs_buf = dm_scaled_full.data();
-#pragma omp parallel for schedule(static) if (n_ao >= 64)
-    for (int i = 0; i < n_ao; ++i) {
-      const double *src = c_left + static_cast<size_t>(i) * k;
-      double *dst = cs_buf + static_cast<size_t>(i) * k;
-      for (int j = 0; j < k; ++j) dst[j] = src[j] * occ_numbers[j];
-    }
-    c_right = cs_buf;
-    alpha = 1.0;
-  }
+  const double alpha = uniform_occ ? maxocc : 1.0;
 
   if (nblk_loc <= 0) return 1;
 
@@ -887,12 +1324,24 @@ int cp2k_mlir_ot_session::compute_dm(
           strip_cs += col_sz[order[end]];
           ++end;
         }
-        if (end == idx + 1) {
+        if (end == idx + 1 && uniform_occ) {
           const int b = order[idx];
           const int cs = col_sz[b];
           dgemm_(&trT, &trN, &rs, &cs, &k, &alpha, cl_ptr, &k,
-                 c_right + static_cast<size_t>(col_off[b]) * k, &k, &zero,
+                 c_left + static_cast<size_t>(col_off[b]) * k, &k, &zero,
                  blk_ptrs[b], &rs);
+        } else if (end == idx + 1) {
+          const int b = order[idx];
+          const int cs = col_sz[b];
+          rstrip.ensure(static_cast<size_t>(cs) * k);
+          const double *src_b = c_left + static_cast<size_t>(col_off[b]) * k;
+          for (int r = 0; r < cs; ++r) {
+            const double *srow = src_b + static_cast<size_t>(r) * k;
+            double *drow = rstrip.data() + static_cast<size_t>(r) * k;
+            for (int j = 0; j < k; ++j) drow[j] = srow[j] * occ_numbers[j];
+          }
+          dgemm_(&trT, &trN, &rs, &cs, &k, &alpha, cl_ptr, &k, rstrip.data(),
+                 &k, &zero, blk_ptrs[b], &rs);
         } else {
           rstrip.ensure(static_cast<size_t>(strip_cs) * k);
           pstrip.ensure(static_cast<size_t>(rs) * strip_cs);
@@ -900,9 +1349,18 @@ int cp2k_mlir_ot_session::compute_dm(
           for (int t = idx; t < end; ++t) {
             const int b = order[t];
             const int cs = col_sz[b];
-            std::memcpy(rstrip.data() + static_cast<size_t>(coff) * k,
-                        c_right + static_cast<size_t>(col_off[b]) * k,
-                        static_cast<size_t>(cs) * k * sizeof(double));
+            const double *src_b = c_left + static_cast<size_t>(col_off[b]) * k;
+            if (uniform_occ) {
+              std::memcpy(rstrip.data() + static_cast<size_t>(coff) * k, src_b,
+                          static_cast<size_t>(cs) * k * sizeof(double));
+            } else {
+              for (int r = 0; r < cs; ++r) {
+                const double *srow = src_b + static_cast<size_t>(r) * k;
+                double *drow =
+                    rstrip.data() + static_cast<size_t>(coff + r) * k;
+                for (int j = 0; j < k; ++j) drow[j] = srow[j] * occ_numbers[j];
+              }
+            }
             coff += cs;
           }
           dgemm_(&trT, &trN, &rs, &strip_cs, &k, &alpha, cl_ptr, &k,

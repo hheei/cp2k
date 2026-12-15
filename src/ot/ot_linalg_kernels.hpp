@@ -32,6 +32,15 @@ void dgemm_(const char *transa, const char *transb, const int *m, const int *n,
 void dgemv_(const char *trans, const int *m, const int *n, const double *alpha,
             const double *a, const int *lda, const double *x, const int *incx,
             const double *beta, double *y, const int *incy);
+void dsyrk_(const char *uplo, const char *trans, const int *n, const int *k,
+            const double *alpha, const double *a, const int *lda,
+            const double *beta, double *c, const int *ldc);
+void dtrsm_(const char *side, const char *uplo, const char *transa,
+            const char *diag, const int *m, const int *n, const double *alpha,
+            const double *a, const int *lda, double *b, const int *ldb);
+void dtrmm_(const char *side, const char *uplo, const char *transa,
+            const char *diag, const int *m, const int *n, const double *alpha,
+            const double *a, const int *lda, double *b, const int *ldb);
 void dsyevd_(const char *jobz, const char *uplo, const int *n, double *a,
              const int *lda, double *w, double *work, const int *lwork,
              int *iwork, const int *liwork, int *info);
@@ -39,8 +48,14 @@ void dpotrf_(const char *uplo, const int *n, double *a, const int *lda,
              int *info);
 void dpotri_(const char *uplo, const int *n, double *a, const int *lda,
              int *info);
-void dgesv_(const int *n, const int *nrhs, double *a, const int *lda,
-            int *ipiv, double *b, const int *ldb, int *info);
+void dpotrs_(const char *uplo, const int *n, const int *nrhs, const double *a,
+             const int *lda, double *b, const int *ldb, int *info);
+void dtrtri_(const char *uplo, const char *diag, const int *n, double *a,
+             const int *lda, int *info);
+void dgesdd_(const char *jobz, const int *m, const int *n, double *a,
+             const int *lda, double *s, double *u, const int *ldu, double *vt,
+             const int *ldvt, double *work, const int *lwork, int *iwork,
+             int *info);
 void dgeev_(const char *jobvl, const char *jobvr, const int *n, double *a,
             const int *lda, double *wr, double *wi, double *vl, const int *ldvl,
             double *vr, const int *ldvr, double *work, const int *lwork,
@@ -356,6 +371,31 @@ inline void kk_gemm(char ta, char tb, int k, double alpha, const double *a,
       }
     }
   }
+}
+
+inline int kk_potrs(int k, const double *u_chol, double *b) {
+  if (k == 0) return 0;
+  const char uploU = 'U';
+  cp2k::hpc::OpenBlasSingleThreadGuard blas_guard;
+  const int nth = cp2k::hpc::omp_max_threads();
+  int info = 0;
+  if (nth <= 1 || k < 128) {
+    dpotrs_(&uploU, &k, &k, u_chol, &k, b, &k, &info);
+  } else {
+#pragma omp parallel reduction(| : info)
+    {
+      int c0 = 0, c1 = 0;
+      cp2k::hpc::omp_chunk_bounds(k, c0, c1);
+      const int nc = c1 - c0;
+      int loc_info = 0;
+      if (nc > 0) {
+        dpotrs_(&uploU, &k, &nc, u_chol, &k, b + static_cast<size_t>(c0) * k, &k,
+                &loc_info);
+      }
+      info |= loc_info;
+    }
+  }
+  return info;
 }
 
 } // namespace cp2k::ot
