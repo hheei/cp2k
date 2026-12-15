@@ -71,8 +71,16 @@ void cp2k_mlir_pw_get_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
 }
 
 void cp2k_mlir_pw_r3d_yz_fw_pack(int32_t handle, const double *r3d) {
-  cp2k::pw::r3d_yz_fw_pack(cp2k::pw::PwPlanRegistry::instance().get(handle),
-                           r3d);
+  auto &plan = cp2k::pw::PwPlanRegistry::instance().get(handle);
+  if (cp2k::hpc::diag_enabled()) {
+    if (plan.is_half)
+      cp2k::hpc::runtime_diag().pw_half_calls.fetch_add(
+          1, std::memory_order_relaxed);
+    else
+      cp2k::hpc::runtime_diag().pw_full_calls.fetch_add(
+          1, std::memory_order_relaxed);
+  }
+  cp2k::pw::r3d_yz_fw_pack(plan, r3d);
 }
 
 void cp2k_mlir_pw_r3d_x_fw_gather(int32_t handle, double scale,
@@ -92,6 +100,10 @@ void cp2k_mlir_pw_r3d_yz_bw_unpack(int32_t handle, double *r3d) {
 }
 
 void cp2k_mlir_pw_c3d_yz_fw_pack(int32_t handle, const double *c3d) {
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().pw_full_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
   cp2k::pw::c3d_yz_fw_pack(cp2k::pw::PwPlanRegistry::instance().get(handle),
                            c3d);
 }
@@ -171,6 +183,10 @@ void cp2k_mlir_pw_r3d_scatter_store(int32_t handle, const double *pw_c1d) {
 }
 
 void cp2k_mlir_pw_ray_x_fw_store_rks(int32_t handle, double scale) {
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().pw_ray_xc_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
   cp2k::pw::ray_x_fw_store(cp2k::pw::PwPlanRegistry::instance().get(handle),
                            scale, true);
 }

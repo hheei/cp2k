@@ -412,17 +412,17 @@ def cmd_build(args: argparse.Namespace) -> None:
         for p in selected
     ]
     results = _run_tasks(tasks, args.jobs)
+    mcpu_label = eff_mcpu or PORTABLE_TARGET_MCPU.get(eff_target) or "portable"
     abi_suffix = ""
     if not args.skip_abi_header:
         from abi import generate_abi_header
 
         abi_header_path = args.out_dir / ABI_HEADER_NAME
-        changed = _write_text_if_changed(abi_header_path, generate_abi_header(eff_target))
+        changed = _write_text_if_changed(abi_header_path, generate_abi_header(eff_target, mcpu_label))
         abi_suffix = f" + {ABI_HEADER_NAME} ({'updated' if changed else 'unchanged'})"
     objs = ", ".join(p.obj_name for p in selected if p.obj_name)
     hits = sum(1 for r in results if r.cache_hit)
     cache_note = f", cache_hits={hits}/{len(results)}" if cache_dir is not None else ""
-    mcpu_label = eff_mcpu or PORTABLE_TARGET_MCPU.get(eff_target) or "portable"
     target_label = f"{eff_target} (auto)" if args.target == "auto" else eff_target
     print(
         f"Built MLIR Python AOT objects in {args.out_dir} "
@@ -496,8 +496,9 @@ def cmd_abi_header(args: argparse.Namespace) -> None:
     verify_registry()
     from abi import generate_abi_header
 
-    eff_target, _ = resolve_target_and_mcpu(args.target, None)
-    content = generate_abi_header(eff_target)
+    eff_target, eff_mcpu = resolve_target_and_mcpu(args.target, args.mcpu)
+    mcpu_label = eff_mcpu or PORTABLE_TARGET_MCPU.get(eff_target) or "portable"
+    content = generate_abi_header(eff_target, mcpu_label)
     if args.out is None:
         print(content, end="")
     else:
@@ -506,7 +507,7 @@ def cmd_abi_header(args: argparse.Namespace) -> None:
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
             args.stamp.parent.mkdir(parents=True, exist_ok=True)
             args.stamp.write_text(
-                f"target={eff_target}\nsha256={digest}\nchanged={int(changed)}\n",
+                f"target={eff_target}\nmcpu={mcpu_label}\nsha256={digest}\nchanged={int(changed)}\n",
                 encoding="utf-8",
             )
 
@@ -549,6 +550,7 @@ def main() -> None:
     pa.add_argument("--out", type=Path, default=None, help="Output header path (defaults to stdout)")
     pa.add_argument("--stamp", type=Path, default=None, help="Optional stamp file always updated so Ninja restat prunes unchanged header rebuilds")
     pa.add_argument("--target", default="auto", choices=["auto", "x86_avx512", "x86_avx2", "arm_sve"])
+    pa.add_argument("--mcpu", default="", help="Optional LLVM -mcpu label embedded in header metadata")
     pa.set_defaults(func=cmd_abi_header)
 
     args = ap.parse_args()

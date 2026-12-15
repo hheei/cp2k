@@ -241,7 +241,7 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
   const DistInversionCost cost_model(n_ao, part.mpi.nprocs,
                                      cp2k::hpc::omp_max_threads());
 
-  AlignedBuf<double> X_loc;
+  AlignedBuf<double> X_loc(cp2k::hpc::MemTag::OtTemp);
   bool used_cholesky = false;
   bool converged = false;
 
@@ -252,6 +252,10 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
     X_loc.allocate(std::max<size_t>(loc_elems, 1), /*zero=*/false);
     converged = cholesky_invert_1d(part, A_op.dense_vals.data(), X_loc.data());
     used_cholesky = converged;
+    if (converged && cp2k::hpc::diag_enabled()) {
+      cp2k::hpc::runtime_diag().ot_cholesky_calls.fetch_add(
+          1, std::memory_order_relaxed);
+    }
     if (!converged)
       return 0;
   } else {
@@ -270,9 +274,11 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
       X_loc = std::move(X_imp.dense_vals);
     }
 
-    AlignedBuf<double> T_loc(std::max<size_t>(loc_elems, 1));
-    AlignedBuf<double> tmp2_loc(std::max<size_t>(loc_elems, 1));
-    AlignedBuf<double> ring_buf;
+    AlignedBuf<double> T_loc(std::max<size_t>(loc_elems, 1), false,
+                             cp2k::hpc::MemTag::OtTemp);
+    AlignedBuf<double> tmp2_loc(std::max<size_t>(loc_elems, 1), false,
+                                cp2k::hpc::MemTag::OtTemp);
+    AlignedBuf<double> ring_buf(cp2k::hpc::MemTag::OtTemp);
 
     ring_dense_matmul(part, X_loc.data(), A_op.dense_vals.data(), T_loc.data(),
                       ring_buf);
@@ -450,8 +456,15 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
       converged =
           cholesky_invert_1d(part, A_op.dense_vals.data(), X_loc.data());
       used_cholesky = converged;
+      if (converged && cp2k::hpc::diag_enabled()) {
+        cp2k::hpc::runtime_diag().ot_cholesky_calls.fetch_add(
+            1, std::memory_order_relaxed);
+      }
       if (!converged)
         return 0;
+    } else if (cp2k::hpc::diag_enabled()) {
+      cp2k::hpc::runtime_diag().ot_schulz_calls.fetch_add(
+          1, std::memory_order_relaxed);
     }
   }
 
@@ -473,6 +486,7 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
   pc->op_main.reset();
   pc->op_main.valid = true;
   pc->op_main.is_dense = true;
+  X_loc.set_tag(cp2k::hpc::MemTag::OtPersistent);
   pc->op_main.dense_vals = std::move(X_loc);
 
   if (any_x_blk) {

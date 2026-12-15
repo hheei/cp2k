@@ -316,7 +316,8 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
     cached_transpose = (transpose_in != 0);
   }
 
-  AlignedBuf<double> local_sbuf, local_rbuf;
+  AlignedBuf<double> local_sbuf(cp2k::hpc::MemTag::OtTemp),
+      local_rbuf(cp2k::hpc::MemTag::OtTemp);
   AlignedBuf<double> &sbuf_ref = scratch ? scratch->send_buf : local_sbuf;
   AlignedBuf<double> &rbuf_ref = scratch ? scratch->recv_buf : local_rbuf;
   sbuf_ref.ensure(std::max<size_t>(total_val_send, 1));
@@ -617,8 +618,10 @@ void symmetrize_1d_row_slab(const RowPartition &part, double *x_loc) {
     rdisp[q] = tot;
     tot += cnt;
   }
-  AlignedBuf<double> sbuf(static_cast<size_t>(std::max(tot, 1)));
-  AlignedBuf<double> rbuf(static_cast<size_t>(std::max(tot, 1)));
+  AlignedBuf<double> sbuf(static_cast<size_t>(std::max(tot, 1)), false,
+                          cp2k::hpc::MemTag::OtTemp);
+  AlignedBuf<double> rbuf(static_cast<size_t>(std::max(tot, 1)), false,
+                          cp2k::hpc::MemTag::OtTemp);
   for (int q = 0; q < P; ++q) {
     const int q0 = part.rank_row_disp[q];
     const int qn = part.rank_row_count[q];
@@ -683,10 +686,12 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
   const std::vector<int> &rcounts = part.rank_row_count;
   const std::vector<int> &rdispls = part.rank_row_disp;
 
-  AlignedBuf<double> V_loc(static_cast<size_t>(std::max(my_m, 1)) *
-                           (m_max + 1));
-  AlignedBuf<double> v_full(static_cast<size_t>(N));
-  AlignedBuf<double> w_loc(static_cast<size_t>(std::max(my_m, 1)));
+  AlignedBuf<double> V_loc(static_cast<size_t>(std::max(my_m, 1)) * (m_max + 1),
+                           false, cp2k::hpc::MemTag::OtTemp);
+  AlignedBuf<double> v_full(static_cast<size_t>(N), false,
+                            cp2k::hpc::MemTag::OtTemp);
+  AlignedBuf<double> w_loc(static_cast<size_t>(std::max(my_m, 1)), false,
+                           cp2k::hpc::MemTag::OtTemp);
   std::vector<double> H(static_cast<size_t>(m_max) * m_max, 0.0);
 
   double nrm2 = 0.0;
@@ -908,10 +913,12 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc,
   }
   const int npan = static_cast<int>(panels.size());
 
-  AlignedBuf<double> Lbb_cm(static_cast<size_t>(kNbMax) * kNbMax);
-  AlignedBuf<double> panel_send(static_cast<size_t>(std::max(my_m, 1)) *
-                                kNbMax);
-  AlignedBuf<double> panel_full(static_cast<size_t>(N) * kNbMax);
+  AlignedBuf<double> Lbb_cm(static_cast<size_t>(kNbMax) * kNbMax, false,
+                            cp2k::hpc::MemTag::OtTemp);
+  AlignedBuf<double> panel_send(static_cast<size_t>(std::max(my_m, 1)) * kNbMax,
+                                false, cp2k::hpc::MemTag::OtTemp);
+  AlignedBuf<double> panel_full(static_cast<size_t>(N) * kNbMax, false,
+                                cp2k::hpc::MemTag::OtTemp);
   std::vector<int> ag_cnt(P), ag_disp(P);
 
   /* Phase 1: In-place lower Cholesky A -> L in a_loc. */
@@ -1117,7 +1124,8 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc,
   for (int r = 0; r < P; ++r)
     max_rows = std::max(max_rows, part.rank_row_count[r]);
   AlignedBuf<double> part_slab(static_cast<size_t>(std::max(max_rows, 1)) *
-                               static_cast<size_t>(N));
+                                   static_cast<size_t>(N),
+                               false, cp2k::hpc::MemTag::OtTemp);
 
   for (int d = 0; d < P; ++d) {
     const int d0 = part.rank_row_disp[d];
@@ -1180,7 +1188,8 @@ void import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
     tot_vs += vsc[p];
   }
   std::vector<int> msend(static_cast<size_t>(std::max(tot_ms, 1)));
-  AlignedBuf<double> vsend(static_cast<size_t>(std::max(tot_vs, 1)));
+  AlignedBuf<double> vsend(static_cast<size_t>(std::max(tot_vs, 1)), false,
+                           cp2k::hpc::MemTag::OtTemp);
   std::vector<int> cm = msd, cv = vsd;
   for (int b = 0; b < nblk_loc; ++b) {
     const int dst = part.owner_of_row(row_off[b]);
@@ -1209,7 +1218,8 @@ void import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
     tot_vr += vrc[p];
   }
   std::vector<int> mrecv(static_cast<size_t>(std::max(tot_mr, 1)));
-  AlignedBuf<double> vrecv(static_cast<size_t>(std::max(tot_vr, 1)));
+  AlignedBuf<double> vrecv(static_cast<size_t>(std::max(tot_vr, 1)), false,
+                           cp2k::hpc::MemTag::OtTemp);
   part.mpi.alltoallv_int(msend.data(), msc.data(), msd.data(), mrecv.data(),
                          mrc.data(), mrd.data());
   part.mpi.alltoallv_double(vsend.data(), vsc.data(), vsd.data(), vrecv.data(),
@@ -1285,8 +1295,10 @@ void scatter_slab_to_dbcsr_blocks(const RowPartition &part, const double *xl,
     recv_val_disp[p] = tot_recv_vals;
     tot_recv_vals += recv_val_cnt[p];
   }
-  AlignedBuf<double> svals(std::max<size_t>(tot_send_vals, 1));
-  AlignedBuf<double> rvals(std::max<size_t>(tot_recv_vals, 1));
+  AlignedBuf<double> svals(std::max<size_t>(tot_send_vals, 1), false,
+                           cp2k::hpc::MemTag::OtTemp);
+  AlignedBuf<double> rvals(std::max<size_t>(tot_recv_vals, 1), false,
+                           cp2k::hpc::MemTag::OtTemp);
   int pos = 0;
   for (int m = 0; m < tot_srv; m += 4) {
     const int ro_loc = srv_meta[m + 0] - part.my_row0;

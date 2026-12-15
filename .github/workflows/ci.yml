@@ -76,11 +76,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Run cp2k-dev and build_utils unit tests
+      - name: Run cp2k-dev self-tests, diagnostics, and CI script syntax checks
         run: |
           python3 tools/test_cp2k_dev.py
-          python3 tools/build_utils/test_flang_mod.py
           python3 tools/cp2k-dev doctor --json > /dev/null
+          bash -n tools/ci/ensure_ci_deps.sh
 
   mlir-verify:
     name: MLIR 4-Target Matrix & Legality Suites

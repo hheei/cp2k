@@ -119,6 +119,11 @@ MODULE environment
                                               timings_report_callgraph,&
                                               timings_report_print
    USE voronoi_interface,               ONLY: finalize_libvori
+#if defined(__MLIR)
+   USE ISO_C_BINDING,                   ONLY: C_CHAR,&
+                                              C_INT,&
+                                              C_NEW_LINE
+#endif
 
 !$ USE OMP_LIB, ONLY: omp_get_max_threads, omp_get_thread_num, omp_get_num_threads
 #include "./base/base_uses.f90"
@@ -132,6 +137,26 @@ MODULE environment
    ! Public subroutines
 
    PUBLIC :: cp2k_finalize, cp2k_init, cp2k_read, cp2k_setup, cp2k_get_walltime
+
+#if defined(__MLIR)
+   INTERFACE
+      FUNCTION cp2k_mlir_format_startup_summary(mpi_ranks, omp_threads, buf, buf_len) RESULT(n) &
+         BIND(C, NAME="cp2k_mlir_format_startup_summary")
+         IMPORT :: C_CHAR, C_INT
+         INTEGER(KIND=C_INT), VALUE :: mpi_ranks, omp_threads, buf_len
+         CHARACTER(KIND=C_CHAR), DIMENSION(*), INTENT(OUT) :: buf
+         INTEGER(KIND=C_INT) :: n
+      END FUNCTION cp2k_mlir_format_startup_summary
+
+      FUNCTION cp2k_mlir_format_finalize_summary(buf, buf_len) RESULT(n) &
+         BIND(C, NAME="cp2k_mlir_format_finalize_summary")
+         IMPORT :: C_CHAR, C_INT
+         INTEGER(KIND=C_INT), VALUE :: buf_len
+         CHARACTER(KIND=C_CHAR), DIMENSION(*), INTENT(OUT) :: buf
+         INTEGER(KIND=C_INT) :: n
+      END FUNCTION cp2k_mlir_format_finalize_summary
+   END INTERFACE
+#endif
 
 CONTAINS
 
@@ -159,6 +184,10 @@ CONTAINS
       CHARACTER(LEN=10*default_string_length)            :: cp_flags
       INTEGER                                            :: i, ilen, my_output_unit
       TYPE(cp_logger_type), POINTER                      :: logger
+#if defined(__MLIR)
+      CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(2048)     :: mlir_buf
+      INTEGER(KIND=C_INT)                                :: mlir_len, omp_thr
+#endif
 
       ! create a timer_env
 
@@ -220,6 +249,14 @@ CONTAINS
          WRITE (UNIT=my_output_unit, FMT="(T2,A,T31,A50)") &
             "CP2K| Input file name", &
             ADJUSTR(TRIM(input_file_name))
+#if defined(__MLIR)
+         omp_thr = 1_C_INT
+!$       omp_thr = INT(omp_get_max_threads(), KIND=C_INT)
+         mlir_len = cp2k_mlir_format_startup_summary( &
+                    INT(para_env%num_pe, KIND=C_INT), omp_thr, mlir_buf, &
+                    INT(SIZE(mlir_buf), KIND=C_INT))
+         CALL write_mlir_c_buffer(my_output_unit, mlir_buf, mlir_len)
+#endif
          FLUSH (my_output_unit) ! ignore &GLOBAL / FLUSH_SHOULD_FLUSH
       END IF
 
@@ -1369,6 +1406,9 @@ CONTAINS
 
          ! Print OpenMP issue counter and number of warnings for this workload
          IF (iw > 0) THEN
+#if defined(__MLIR)
+            CALL write_mlir_finalize_report(iw)
+#endif
             IF (0 <= m_omp_trace_issues()) THEN
                WRITE (iw, "(T2,A,I0)") "The number of traced issues for OpenMP : ", m_omp_trace_issues()
             END IF
@@ -1392,5 +1432,49 @@ CONTAINS
       CALL cp_rm_default_logger()
 
    END SUBROUTINE cp2k_finalize
+
+#if defined(__MLIR)
+   SUBROUTINE write_mlir_c_buffer(unit_nr, cbuf, nchars)
+      INTEGER, INTENT(IN)                                :: unit_nr
+      CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(:), &
+         INTENT(IN)                                      :: cbuf
+      INTEGER(KIND=C_INT), INTENT(IN)                    :: nchars
+
+      CHARACTER(LEN=256)                                 :: line
+      INTEGER                                            :: i, line_len, n
+
+      n = MIN(INT(nchars), SIZE(cbuf))
+      IF (n <= 0) RETURN
+      line = ""
+      line_len = 0
+      DO i = 1, n
+         IF (cbuf(i) == C_NEW_LINE) THEN
+            WRITE (UNIT=unit_nr, FMT="(T2,A)") line(1:line_len)
+            line = ""
+            line_len = 0
+         ELSE IF (line_len < LEN(line)) THEN
+            line_len = line_len + 1
+            line(line_len:line_len) = cbuf(i)
+         END IF
+      END DO
+      IF (line_len > 0) THEN
+         WRITE (UNIT=unit_nr, FMT="(T2,A)") line(1:line_len)
+      END IF
+   END SUBROUTINE write_mlir_c_buffer
+
+   SUBROUTINE write_mlir_finalize_report(unit_nr)
+      INTEGER, INTENT(IN)                                :: unit_nr
+
+      CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(4096)     :: mlir_buf
+      INTEGER(KIND=C_INT)                                :: mlir_len
+
+      mlir_len = cp2k_mlir_format_finalize_summary(mlir_buf, INT(SIZE(mlir_buf), KIND=C_INT))
+      IF (mlir_len > 0_C_INT) THEN
+         WRITE (UNIT=unit_nr, FMT="()")
+         CALL write_mlir_c_buffer(unit_nr, mlir_buf, mlir_len)
+         WRITE (UNIT=unit_nr, FMT="()")
+      END IF
+   END SUBROUTINE write_mlir_finalize_report
+#endif
 
 END MODULE environment

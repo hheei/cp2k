@@ -144,6 +144,10 @@ int32_t cp2k_mlir_core_ppl_integral(
     force_a[0] = force_a[1] = force_a[2] = 0.0;
   if (do_force_b)
     force_b[0] = force_b[1] = force_b[2] = 0.0;
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().core_ppl_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
 
   /* Screen primitive pairs upfront */
   ActivePair stack_pairs[256];

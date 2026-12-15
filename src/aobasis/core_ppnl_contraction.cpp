@@ -8,6 +8,7 @@
 /*  - Computes PB = P*B and PA = P^T*A once (3x fewer FLOPs vs 6x MATMUL)     */
 /*  - Zero heap allocation on small blocks; explicit TLS fallback otherwise   */
 /*----------------------------------------------------------------------------*/
+#include "../common/cp2k_hpc_runtime.hpp"
 #include "cp2k_core_pp_c_api.h"
 
 #include <cstddef>
@@ -36,6 +37,10 @@ void cp2k_mlir_core_ppnl_h_accum(int32_t na, int32_t nb, int32_t np,
                                  int32_t ld_ach, const double *bcint0,
                                  int32_t ld_bc, const double *bchint0,
                                  int32_t ld_bch, double *h_loc, int32_t ld_h) {
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().core_ppnl_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
   if (swap_ab == 0) {
     /* h_loc(na, nb) += achint0(na, np) * bcint0(nb, np)^T */
     for (int32_t p = 0; p < np; ++p) {
@@ -84,6 +89,10 @@ void cp2k_mlir_core_ppnl_forces(int32_t na, int32_t nb, int32_t np,
   double *pa = buf + static_cast<int64_t>(na) * np; /* nb x np */
   std::memset(buf, 0, need * sizeof(double));
 
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().core_ppnl_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
   if (swap_ab == 0) {
     /* p_block is (na, nb) column-major:
      * PB(i, p) = sum_j P(i, j) * bchint0(j, p)

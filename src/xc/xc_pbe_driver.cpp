@@ -39,6 +39,10 @@ void cp2k_mlir_xc_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho,
   const bool do_d1 = (grad_deriv >= 1 || grad_deriv == -1);
   if (n <= 0 || (!do_e0 && !do_d1))
     return;
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().xc_pbe_calls.fetch_add(1,
+                                                     std::memory_order_relaxed);
+  }
 
   const int64_t n_chunks = n / kXcTile;
   const int64_t n_vec = n_chunks * kXcTile;
@@ -120,6 +124,10 @@ void cp2k_mlir_xc_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho,
   const bool do_d1 = (grad_deriv >= 1 || grad_deriv == -1);
   if (n <= 0 || (!do_e0 && !do_d1))
     return;
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().xc_pbe_calls.fetch_add(1,
+                                                     std::memory_order_relaxed);
+  }
 
   const int64_t n_chunks = n / kXcTile;
   const int64_t n_vec = n_chunks * kXcTile;

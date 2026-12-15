@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -146,29 +147,202 @@ inline void parallel_tile(int64_t n, int64_t min_chunks_par, TileFn &&tile_fn,
 }
 
 /*----------------------------------------------------------------------------*/
+/* Opt-In Runtime Diagnostics & Low-Cost Workspace Memory Accounting          */
+/* Zero hot-path overhead when CP2K_MLIR_DIAG=0 and CP2K_MLIR_MEM_STATS=0.    */
+/*----------------------------------------------------------------------------*/
+enum class MemTag : uint8_t {
+  Uncategorized = 0,
+  OtPersistent = 1,
+  OtTemp = 2,
+  PwFft = 3,
+  VdwWorkspace = 4,
+  GridWorkspace = 5,
+  XcWorkspace = 6,
+  CoreWorkspace = 7,
+  Count = 8
+};
+
+inline const char *mem_tag_name(MemTag tag) noexcept {
+  switch (tag) {
+  case MemTag::OtPersistent:
+    return "OT persistent";
+  case MemTag::OtTemp:
+    return "OT temporary";
+  case MemTag::PwFft:
+    return "PW FFT buffers";
+  case MemTag::VdwWorkspace:
+    return "vdW workspace";
+  case MemTag::GridWorkspace:
+    return "Grid workspace";
+  case MemTag::XcWorkspace:
+    return "XC workspace";
+  case MemTag::CoreWorkspace:
+    return "Core PP workspace";
+  default:
+    return "Other workspace";
+  }
+}
+
+struct RuntimeDiag {
+  static constexpr size_t kNumTags = static_cast<size_t>(MemTag::Count);
+
+  CachedEnvFlag diag_flag{"CP2K_MLIR_DIAG", 0};
+  CachedEnvFlag mem_flag{"CP2K_MLIR_MEM_STATS", 0};
+
+  /* Workspace allocation counters (updated only on heap allocate/free). */
+  std::atomic<int64_t> mem_cur[kNumTags]{};
+  std::atomic<int64_t> mem_peak[kNumTags]{};
+  std::atomic<int64_t> mem_total_cur{0};
+  std::atomic<int64_t> mem_total_peak{0};
+
+  /* Opt-in dispatch & fallback counters (updated only when CP2K_MLIR_DIAG=1).
+   */
+  std::atomic<uint64_t> grid_col_accel{0};
+  std::atomic<uint64_t> grid_col_fb_lp{0};
+  std::atomic<uint64_t> grid_col_fb_disabled{0};
+  std::atomic<uint64_t> grid_int_accel{0};
+  std::atomic<uint64_t> grid_int_fb_lp{0};
+  std::atomic<uint64_t> grid_int_fb_disabled{0};
+  std::atomic<uint64_t> grid_mc_accel{0};
+  std::atomic<uint64_t> grid_mc_fb_l{0};
+
+  std::atomic<uint64_t> pw_half_calls{0};
+  std::atomic<uint64_t> pw_full_calls{0};
+  std::atomic<uint64_t> pw_ray_xc_calls{0};
+
+  std::atomic<uint64_t> ot_schulz_calls{0};
+  std::atomic<uint64_t> ot_cholesky_calls{0};
+  std::atomic<uint64_t> ot_diis_pulay_calls{0};
+  std::atomic<uint64_t> ot_diis_qr_fallbacks{0};
+
+  std::atomic<uint64_t> xc_pbe_calls{0};
+  std::atomic<uint64_t> xc_libxc_calls{0};
+  std::atomic<uint64_t> vdw_energy_calls{0};
+  std::atomic<uint64_t> vdw_q0_calls{0};
+  std::atomic<uint64_t> core_ppl_calls{0};
+  std::atomic<uint64_t> core_ppnl_calls{0};
+
+  static void update_max(std::atomic<int64_t> &peak, int64_t val) noexcept {
+    int64_t cur = peak.load(std::memory_order_relaxed);
+    while (val > cur &&
+           !peak.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {
+    }
+  }
+
+  void record_alloc(MemTag tag, size_t bytes) noexcept {
+    if (bytes == 0)
+      return;
+    const size_t idx =
+        static_cast<size_t>(tag) < kNumTags ? static_cast<size_t>(tag) : 0U;
+    const int64_t b = static_cast<int64_t>(bytes);
+    const int64_t c = mem_cur[idx].fetch_add(b, std::memory_order_relaxed) + b;
+    update_max(mem_peak[idx], c);
+    const int64_t tc =
+        mem_total_cur.fetch_add(b, std::memory_order_relaxed) + b;
+    update_max(mem_total_peak, tc);
+  }
+
+  void record_free(MemTag tag, size_t bytes) noexcept {
+    if (bytes == 0)
+      return;
+    const size_t idx =
+        static_cast<size_t>(tag) < kNumTags ? static_cast<size_t>(tag) : 0U;
+    const int64_t b = static_cast<int64_t>(bytes);
+    mem_cur[idx].fetch_sub(b, std::memory_order_relaxed);
+    mem_total_cur.fetch_sub(b, std::memory_order_relaxed);
+  }
+
+  void reset_counters() noexcept {
+    grid_col_accel.store(0, std::memory_order_relaxed);
+    grid_col_fb_lp.store(0, std::memory_order_relaxed);
+    grid_col_fb_disabled.store(0, std::memory_order_relaxed);
+    grid_int_accel.store(0, std::memory_order_relaxed);
+    grid_int_fb_lp.store(0, std::memory_order_relaxed);
+    grid_int_fb_disabled.store(0, std::memory_order_relaxed);
+    grid_mc_accel.store(0, std::memory_order_relaxed);
+    grid_mc_fb_l.store(0, std::memory_order_relaxed);
+    pw_half_calls.store(0, std::memory_order_relaxed);
+    pw_full_calls.store(0, std::memory_order_relaxed);
+    pw_ray_xc_calls.store(0, std::memory_order_relaxed);
+    ot_schulz_calls.store(0, std::memory_order_relaxed);
+    ot_cholesky_calls.store(0, std::memory_order_relaxed);
+    ot_diis_pulay_calls.store(0, std::memory_order_relaxed);
+    ot_diis_qr_fallbacks.store(0, std::memory_order_relaxed);
+    xc_pbe_calls.store(0, std::memory_order_relaxed);
+    xc_libxc_calls.store(0, std::memory_order_relaxed);
+    vdw_energy_calls.store(0, std::memory_order_relaxed);
+    vdw_q0_calls.store(0, std::memory_order_relaxed);
+    core_ppl_calls.store(0, std::memory_order_relaxed);
+    core_ppnl_calls.store(0, std::memory_order_relaxed);
+  }
+};
+
+inline RuntimeDiag &runtime_diag() noexcept {
+  static RuntimeDiag inst;
+  return inst;
+}
+
+inline bool diag_enabled() noexcept {
+  return runtime_diag().diag_flag.enabled();
+}
+
+inline bool mem_stats_enabled() noexcept {
+  return runtime_diag().mem_flag.enabled() ||
+         runtime_diag().diag_flag.enabled();
+}
+
+inline void report_alloc_failure(MemTag tag, size_t bytes) noexcept {
+  std::fprintf(stderr,
+               "[CP2K-HPC] Allocation failed: subsystem=%s requested=%zu B "
+               "(%.2f MiB)\n",
+               mem_tag_name(tag), bytes,
+               static_cast<double>(bytes) / (1024.0 * 1024.0));
+}
+
+/*----------------------------------------------------------------------------*/
 /* 64-Byte Aligned RAII Heap Buffer                                           */
 /*----------------------------------------------------------------------------*/
 template <class T> class AlignedBuf {
 public:
   AlignedBuf() = default;
-  explicit AlignedBuf(size_t count, bool zero = false) noexcept {
+  explicit AlignedBuf(MemTag tag) noexcept : tag_(tag) {}
+  explicit AlignedBuf(size_t count, bool zero = false,
+                      MemTag tag = MemTag::Uncategorized) noexcept
+      : tag_(tag) {
     allocate(count, zero);
   }
   ~AlignedBuf() { reset(); }
   AlignedBuf(const AlignedBuf &) = delete;
   AlignedBuf &operator=(const AlignedBuf &) = delete;
   AlignedBuf(AlignedBuf &&o) noexcept
-      : ptr_(std::exchange(o.ptr_, nullptr)), len_(std::exchange(o.len_, 0)) {}
+      : ptr_(std::exchange(o.ptr_, nullptr)), len_(std::exchange(o.len_, 0)),
+        alloc_bytes_(std::exchange(o.alloc_bytes_, 0)), tag_(o.tag_) {}
   AlignedBuf &operator=(AlignedBuf &&o) noexcept {
     if (this != &o) {
       reset();
       ptr_ = std::exchange(o.ptr_, nullptr);
       len_ = std::exchange(o.len_, 0);
+      alloc_bytes_ = std::exchange(o.alloc_bytes_, 0);
+      tag_ = o.tag_;
     }
     return *this;
   }
 
+  void set_tag(MemTag tag) noexcept {
+    if (tag_ == tag)
+      return;
+    if (alloc_bytes_ > 0) {
+      runtime_diag().record_free(tag_, alloc_bytes_);
+      runtime_diag().record_alloc(tag, alloc_bytes_);
+    }
+    tag_ = tag;
+  }
+
   void reset() noexcept {
+    if (alloc_bytes_ > 0) {
+      runtime_diag().record_free(tag_, alloc_bytes_);
+      alloc_bytes_ = 0;
+    }
     std::free(ptr_);
     ptr_ = nullptr;
     len_ = 0;
@@ -179,9 +353,13 @@ public:
     const size_t n = count > 0 ? count : 1;
     const size_t bytes = ((n * sizeof(T) + 63U) / 64U) * 64U;
     ptr_ = static_cast<T *>(std::aligned_alloc(64, bytes));
-    if (!ptr_)
+    if (!ptr_) {
+      report_alloc_failure(tag_, bytes);
       return false;
+    }
     len_ = count;
+    alloc_bytes_ = bytes;
+    runtime_diag().record_alloc(tag_, bytes);
     if (zero)
       std::memset(ptr_, 0, bytes);
     return true;
@@ -198,11 +376,14 @@ public:
   T *data() noexcept { return ptr_; }
   const T *data() const noexcept { return ptr_; }
   size_t size() const noexcept { return len_; }
+  size_t allocated_bytes() const noexcept { return alloc_bytes_; }
   explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
 private:
   T *ptr_ = nullptr;
   size_t len_ = 0;
+  size_t alloc_bytes_ = 0;
+  MemTag tag_ = MemTag::Uncategorized;
 };
 
 /*----------------------------------------------------------------------------*/

@@ -1,13 +1,8 @@
 # Incremental Development CLI (`tools/cp2k-dev`)
 
-`tools/cp2k-dev` is a host-neutral, Python-stdlib CLI for incremental CP2K
-builds, change-aware regression testing, reusable on-demand build profiles,
-declarative benchmarking, and lightweight profiling against an existing
-CMake/Ninja build tree.
+`tools/cp2k-dev` is a host-neutral, Python-stdlib CLI (with modular diagnostics/setup helpers in `tools/cp2k_dev_lib/`) for environment diagnostics, orthogonal CMake configuration, incremental builds, installation/bundling, change-aware regression testing, reusable on-demand build profiles, declarative benchmarking, and lightweight profiling.
 
-Configure the primary build and its dependencies separately. `cp2k-dev` never
-clears existing CMake caches, runs `cmake --install`, or rebuilds external
-dependencies such as DBCSR or Libxc.
+`cp2k-dev` never silently clears existing CMake caches or rebuilds external dependencies such as DBCSR or Libxc. See [docs/development/build-and-dx.md](build-and-dx.md) for the measured build-performance baseline, orthogonal CMake build-performance controls, and CI/release workflows.
 
 ## Prerequisites
 
@@ -48,6 +43,9 @@ multi-worktree workspaces with an optional external `shared/` directory
 
 | Command | Mutates build? | Purpose |
 | --- | --- | --- |
+| `tools/cp2k-dev doctor` | No | Read-only environment diagnostics: compiler version coherence, `mold`/`lld`, `ccache`/`sccache`, MPI, HPC/Spack/system deps, MLIR Python env, and RAM-aware parallelism (`--json`). |
+| `tools/cp2k-dev configure` | Yes | Orthogonal CMake configuration reusing discovered system/HPC/Spack/Pixi dependencies (`--profile`, `--build-type`, `--mlir`/`--no-mlir`, `--setup-mlir`, `--reconfigure`, `--dry-run`). |
+| `tools/cp2k-dev install` | Yes | Build (optional `--skip-build`), run `cmake --install`, verify installed `cp2k.<ext> --version`, and optionally package a relocatable release tarball (`--bundle <archive>` with `BUILD_MANIFEST.json` + `SHA256SUMS.txt`). |
 | `tools/cp2k-dev status` | No | Show worktree, config, git changes, build tree, MPI launcher, locks, cache, and binaries (`--json`). |
 | `tools/cp2k-dev plan` | No | Show change routing, build targets, runnable/skipped tests, and exact commands (`--level`, `--base`, `--domain`, `--files`, `--json`). |
 | `tools/cp2k-dev build` | Yes | Incrementally build needed or explicit `--target` / `--domain` targets (`--list-profiles`). |
@@ -64,8 +62,10 @@ multi-worktree workspaces with an optional external `shared/` directory
 
 Use `--build-profile <name>` on `build`, `quick`, `check`, `verify`, `test`,
 `run`, `bench`, or `profile`. Profiles are configured lazily into persistent
-sibling build directories (`<build-dir>-<profile>`) inheriting dependencies from
-the primary build tree without disturbing the default build:
+sibling build directories (`<build-dir>-<profile>`) inheriting dependencies,
+MLIR settings, linker/cache options, and feature flags from the primary build
+tree (`CMakeCache.txt` + `local.args`, stripping conflicting build-type-specific
+overrides when switching profiles) without disturbing the default build:
 
 | Profile | Purpose |
 | --- | --- |
@@ -111,9 +111,18 @@ Routing rules and domain suites are declaratively configured in
 ## Common Examples
 
 ```shell
+# Environment diagnostics & orthogonal CMake setup
+tools/cp2k-dev doctor
+tools/cp2k-dev configure --dry-run
+tools/cp2k-dev configure --build-type Release --mlir --setup-mlir
+
 # Read-only status and change-aware plan
 tools/cp2k-dev status
 tools/cp2k-dev plan --base main --level check
+
+# Install and optionally package a relocatable release tarball
+tools/cp2k-dev install --prefix ../install
+tools/cp2k-dev install --prefix ../install --bundle tmp/cp2k-release.tar.zst
 
 # Focused domain verification and on-demand sanitizer profile
 tools/cp2k-dev test vdw xc grid scf tric --level quick

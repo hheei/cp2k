@@ -38,12 +38,25 @@ struct SpinState {
   std::vector<int> ag_displs;
 
   /* Row-major [my_nrows x k] orbital arrays */
-  cp2k::hpc::AlignedBuf<double> C0, SC0, PSC0, C, X, SX, HC, GX, DX, GX_old;
+  cp2k::hpc::AlignedBuf<double> C0{cp2k::hpc::MemTag::OtPersistent},
+      SC0{cp2k::hpc::MemTag::OtPersistent},
+      PSC0{cp2k::hpc::MemTag::OtPersistent}, C{cp2k::hpc::MemTag::OtPersistent},
+      X{cp2k::hpc::MemTag::OtPersistent}, SX{cp2k::hpc::MemTag::OtPersistent},
+      HC{cp2k::hpc::MemTag::OtPersistent}, GX{cp2k::hpc::MemTag::OtPersistent},
+      DX{cp2k::hpc::MemTag::OtPersistent},
+      GX_old{cp2k::hpc::MemTag::OtPersistent};
   std::vector<cp2k::hpc::AlignedBuf<double>> H_X, H_E;
 
   /* Column-major replicated [k x k] subspace arrays */
-  cp2k::hpc::AlignedBuf<double> P, R, cosp, sinp, cosp_b, sinp_b, OS;
-  cp2k::hpc::AlignedBuf<double> buf1, buf2, buf3, buf4;
+  cp2k::hpc::AlignedBuf<double> P{cp2k::hpc::MemTag::OtPersistent},
+      R{cp2k::hpc::MemTag::OtPersistent}, cosp{cp2k::hpc::MemTag::OtPersistent},
+      sinp{cp2k::hpc::MemTag::OtPersistent},
+      cosp_b{cp2k::hpc::MemTag::OtPersistent},
+      sinp_b{cp2k::hpc::MemTag::OtPersistent},
+      OS{cp2k::hpc::MemTag::OtPersistent};
+  cp2k::hpc::AlignedBuf<double> buf1{cp2k::hpc::MemTag::OtTemp},
+      buf2{cp2k::hpc::MemTag::OtTemp}, buf3{cp2k::hpc::MemTag::OtTemp},
+      buf4{cp2k::hpc::MemTag::OtTemp};
   std::vector<double> evals;
 
   void allocate(const RowPartition &part, int k_in, int diis_m_in, bool udx,
@@ -68,7 +81,7 @@ struct cp2k_mlir_ot_session {
   cp2k::ot::RowSlabOp S_op;
   cp2k::ot::ImportScratch h_import_scratch;
   std::vector<cp2k::ot::SpinState> spins;
-  cp2k::hpc::AlignedBuf<double> full_buf;
+  cp2k::hpc::AlignedBuf<double> full_buf{cp2k::hpc::MemTag::OtTemp};
   int full_buf_c_spin = -1;
 
   int set_overlap(int is_sym, int nblk_loc, const int *row_blk,

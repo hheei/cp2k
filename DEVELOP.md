@@ -2,7 +2,7 @@
 
 Engineering practices for this research-oriented CP2K fork. Consult relevant sections selectively rather than treating this document as a procedural checklist.
 
-**Documentation map:** [AGENTS.md](AGENTS.md) holds durable principles and workspace guardrails · [DEVELOP.md](DEVELOP.md) *(this file)* covers architecture, numerical contracts, compiler infrastructure, performance engineering, and validation · [docs/development/engineering-knowledge-handbook.md](docs/development/engineering-knowledge-handbook.md) documents subsystem boundaries, numerical formulations, empirical hardware trade-offs, benchmarks, and open problems · [docs/development/cp2k-dev.md](docs/development/cp2k-dev.md) documents the development CLI · [mlir/README.md](mlir/README.md) and `mlir/reports/` cover MLIR entry points and technical reports.
+**Documentation map:** [AGENTS.md](AGENTS.md) holds durable principles and workspace guardrails · [DEVELOP.md](DEVELOP.md) *(this file)* covers architecture, numerical contracts, compiler infrastructure, performance engineering, and validation · [docs/development/engineering-knowledge-handbook.md](docs/development/engineering-knowledge-handbook.md) documents subsystem boundaries, numerical formulations, empirical hardware trade-offs, benchmarks, and open problems · [docs/development/build-and-dx.md](docs/development/build-and-dx.md) covers build performance, incremental compilation, dependency reuse, and CI/releases · [docs/development/cp2k-dev.md](docs/development/cp2k-dev.md) documents the development CLI · [mlir/README.md](mlir/README.md) and `mlir/reports/` cover MLIR entry points and technical reports.
 
 ## Architecture & Code Modernization
 

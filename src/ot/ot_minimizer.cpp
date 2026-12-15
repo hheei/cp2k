@@ -45,6 +45,10 @@ void SpinState::allocate(const RowPartition &part, int k_in, int diis_m_in,
   if (diis_m > 0) {
     H_X.resize(static_cast<size_t>(diis_m));
     H_E.resize(static_cast<size_t>(diis_m));
+    for (int i = 0; i < diis_m; ++i) {
+      H_X[static_cast<size_t>(i)].set_tag(cp2k::hpc::MemTag::OtPersistent);
+      H_E[static_cast<size_t>(i)].set_tag(cp2k::hpc::MemTag::OtPersistent);
+    }
   }
   P.ensure(kk);
   R.ensure(kk);
@@ -410,7 +414,10 @@ bool solve_distributed_qr_diis(const RowPartition &part,
   /* Pack flattened local difference vectors Q_t = H_E[i_t] - H_E[j_newest] and
    * -H_E[j_newest]. */
   std::vector<AlignedBuf<double>> Q(static_cast<size_t>(p));
-  AlignedBuf<double> e_ref(std::max<size_t>(tot_loc, 1));
+  for (auto &q : Q)
+    q.set_tag(cp2k::hpc::MemTag::OtTemp);
+  AlignedBuf<double> e_ref(std::max<size_t>(tot_loc, 1), false,
+                           cp2k::hpc::MemTag::OtTemp);
   std::vector<double> col_n2(static_cast<size_t>(p), 0.0);
   {
     size_t off = 0;
@@ -772,7 +779,7 @@ int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
       }
       kk_gemm('N', 'T', k, 1.0, Rm, b1, 0.0, st.sinp.data());
     } else {
-      AlignedBuf<double> both_cs(2 * kk);
+      AlignedBuf<double> both_cs(2 * kk, false, cp2k::hpc::MemTag::OtTemp);
       const char trN = 'N', trT = 'T';
       const double one = 1.0, zero = 0.0;
       if (kc > 0) {
@@ -833,7 +840,7 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
     }
   }
 
-  AlignedBuf<double> hc_scaled_tmp;
+  AlignedBuf<double> hc_scaled_tmp(cp2k::hpc::MemTag::OtTemp);
   const double *hc = st.HC.data();
   double hc_alpha = sf0;
   if (!uniform_sf) {
@@ -855,7 +862,8 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
 
   if (st.do_taylor) {
     if (st.taylor_order > 0) {
-      AlignedBuf<double> both(std::max<size_t>(2 * kk, 1));
+      AlignedBuf<double> both(std::max<size_t>(2 * kk, 1), false,
+                              cp2k::hpc::MemTag::OtTemp);
       local_rmT_rm(my_m, k, hc, st.X.data(), both.data());
       local_rmT_rm(my_m, k, hc, st.C0.data(), both.data() + kk);
       part.mpi.allreduce_sum(both.data(), static_cast<int>(2 * kk));
@@ -897,7 +905,8 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
       local_rm_cm(my_m, k, 1.0, st.SX.data(), R_acc, 1.0, st.GX.data());
     }
   } else {
-    AlignedBuf<double> both(std::max<size_t>(2 * kk, 1));
+    AlignedBuf<double> both(std::max<size_t>(2 * kk, 1), false,
+                            cp2k::hpc::MemTag::OtTemp);
     local_rmT_rm(my_m, k, hc, st.X.data(), both.data());
     local_rmT_rm(my_m, k, hc, st.C0.data(), both.data() + kk);
     part.mpi.allreduce_sum(both.data(), static_cast<int>(2 * kk));
@@ -1111,7 +1120,15 @@ int cp2k_mlir_ot_session::diis_step(int *diis_iter_inout, double ds_min_in,
   part.mpi.bcast_int(&status, 1);
   if (status == 1) {
     part.mpi.bcast_double(c_diis.data(), diis_bound);
+    if (cp2k::hpc::diag_enabled()) {
+      cp2k::hpc::runtime_diag().ot_diis_pulay_calls.fetch_add(
+          1, std::memory_order_relaxed);
+    }
   } else if (status == 2) {
+    if (cp2k::hpc::diag_enabled()) {
+      cp2k::hpc::runtime_diag().ot_diis_qr_fallbacks.fetch_add(
+          1, std::memory_order_relaxed);
+    }
     if (solve_distributed_qr_diis(part, spins, diis_bound, j, c_diis)) {
       status = 1;
     } else {

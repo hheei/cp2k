@@ -242,6 +242,10 @@ void cp2k_mlir_xc_ig_mul_ortho(int64_t ng, int32_t dir0, double b_dir,
 void cp2k_mlir_xc_lda_c_pw_pol_fast(const void *func, size_t np,
                                     const double *rho, double *zk, double *vrho,
                                     cp2k_mlir_xc_lda_fallback_fn fallback_fn) {
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
   alignas(64) double ra[kXcTile], rb[kXcTile], vra[kXcTile], vrb[kXcTile];
   alignas(64) uint8_t ok_arr[kXcTile];
   size_t i = 0;
@@ -286,6 +290,10 @@ void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
     const void *func, size_t np, const double *rho, const double *sigma,
     double *zk, double *vrho, double *vsigma,
     cp2k_mlir_xc_gga_fallback_fn fallback_fn) {
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
   alignas(64) double ra[kXcTile], rb[kXcTile], saa[kXcTile], sbb[kXcTile];
   alignas(64) double vra[kXcTile], vrb[kXcTile], vsa[kXcTile], vsb[kXcTile];
   alignas(64) uint8_t ok_arr[kXcTile];

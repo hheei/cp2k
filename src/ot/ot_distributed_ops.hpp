@@ -45,8 +45,8 @@ struct RowPartition {
 
 /* Reusable transient MPI buffer workspace for DBCSR -> RowSlabOp imports. */
 struct ImportScratch {
-  cp2k::hpc::AlignedBuf<double> send_buf;
-  cp2k::hpc::AlignedBuf<double> recv_buf;
+  cp2k::hpc::AlignedBuf<double> send_buf{cp2k::hpc::MemTag::OtTemp};
+  cp2k::hpc::AlignedBuf<double> recv_buf{cp2k::hpc::MemTag::OtTemp};
 
   void reset() noexcept {
     send_buf.reset();
@@ -92,10 +92,10 @@ struct RowSlabOp {
   std::vector<SendItem> send_items;
   std::vector<RecvItem> recv_items;
 
-  cp2k::hpc::AlignedBuf<double> dense_vals;
+  cp2k::hpc::AlignedBuf<double> dense_vals{cp2k::hpc::MemTag::OtPersistent};
   std::vector<int> row_run_ptr;
   std::vector<BsrRun> bsr_runs;
-  cp2k::hpc::AlignedBuf<double> bsr_vals;
+  cp2k::hpc::AlignedBuf<double> bsr_vals{cp2k::hpc::MemTag::OtPersistent};
 
   static uint64_t hash_pattern(int is_sym, int transpose_in, int nblk,
                                const int *rb, const int *cb);

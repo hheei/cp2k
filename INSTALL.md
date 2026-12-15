@@ -8,35 +8,33 @@ For users, the preferred method is to [download a release](https://github.com/cp
 
 For more details on downloading CP2K, see <https://www.cp2k.org/download>.
 
-## 2. Install prerequisites
+## 2. Install prerequisites & configure
 
-### Method 1: make_cp2k.sh
+### Method 1 (Recommended for developers): Reuse installed libraries with `tools/cp2k-dev`
 
-The easiest way to build CP2K with its dependencies is via the `make_cp2k.sh` script, which builds
-CP2K using Spack and CMake locally within the CP2K_ROOT folder.
-
-The script can either be sourced with:
+If system libraries, HPC environment modules, Spack views, or worktree-local `../deps` are already available, inspect the environment and configure an out-of-source CMake/Ninja build directly:
 
 ```shell
-source ./make_cp2k.sh
+./tools/cp2k-dev doctor
+./tools/cp2k-dev configure --dry-run
+./tools/cp2k-dev configure --build-type Release
+./tools/cp2k-dev build --target cp2k-bin
+./tools/cp2k-dev install --prefix ../install
 ```
 
-or run in a subshell with:
+To enable optional MLIR AOT acceleration, add `--mlir --setup-mlir` (provisions the locked [mlir/toolchain/pixi.toml](./mlir/toolchain/pixi.toml) environment once outside git worktrees). See [docs/development/build-and-dx.md](./docs/development/build-and-dx.md) for fast linker (`mold`/`lld`), `ccache`, Fortran/MLIR incremental caching, HPC modules, and release bundling details.
+
+### Method 2: `make_cp2k.sh` (Full Spack dependency stack + binary cache)
+
+To build CP2K together with its full external dependency stack via Spack and CMake locally within `CP2K_ROOT` (reusing system externals and a persistent Spack binary cache):
 
 ```shell
-./make_cp2k.sh
+./make_cp2k.sh --use_externals --use_cache folder
 ```
 
-You can run the following command to get information about how to use this script:
+The script can also be sourced (`source ./make_cp2k.sh`) or inspected with `./make_cp2k.sh --help`. Setting `--use_cache folder` (default) or `--use_cache minio` (requires `podman`) persists compiled Spack dependencies across rebuilds.
 
-```shell
-./make_cp2k.sh --help
-```
-
-Note: it is recommended to install podman to take advantage of a spack cache. This will accelerate
-the build of the CP2K dependencies with Spack significantly.
-
-### Method 2: Toolchain
+### Method 3: Toolchain
 
 Alternatively, the [toolchain script](./tools/toolchain/install_cp2k_toolchain.sh) can also be run
 directly.

@@ -1601,6 +1601,7 @@ list(APPEND CP2K_SRCS_F openpmd_api.F input/cp_output_handling_openpmd.F
 list(APPEND CP2K_SRCS_CPP openpmd_c_api.cpp)
 
 set(CP2K_MLIR_SRCS_CPP
+    common/cp2k_hpc_diag.cpp
     aobasis/core_ppl_integrals.cpp
     aobasis/core_ppnl_contraction.cpp
     ot/ot_distributed_ops.cpp

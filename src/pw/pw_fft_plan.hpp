@@ -43,17 +43,24 @@ public:
   FftwBuffer(const FftwBuffer &) = delete;
   FftwBuffer &operator=(const FftwBuffer &) = delete;
   FftwBuffer(FftwBuffer &&o) noexcept
-      : ptr_(std::exchange(o.ptr_, nullptr)), len_(std::exchange(o.len_, 0)) {}
+      : ptr_(std::exchange(o.ptr_, nullptr)), len_(std::exchange(o.len_, 0)),
+        alloc_bytes_(std::exchange(o.alloc_bytes_, 0)) {}
   FftwBuffer &operator=(FftwBuffer &&o) noexcept {
     if (this != &o) {
       reset();
       ptr_ = std::exchange(o.ptr_, nullptr);
       len_ = std::exchange(o.len_, 0);
+      alloc_bytes_ = std::exchange(o.alloc_bytes_, 0);
     }
     return *this;
   }
 
   void reset() noexcept {
+    if (alloc_bytes_ > 0) {
+      cp2k::hpc::runtime_diag().record_free(cp2k::hpc::MemTag::PwFft,
+                                            alloc_bytes_);
+      alloc_bytes_ = 0;
+    }
     if (ptr_)
       fftw_free(ptr_);
     ptr_ = nullptr;
@@ -63,10 +70,18 @@ public:
   void allocate(size_t count, bool zero = false) noexcept {
     reset();
     const size_t n = count > 0 ? count : 1;
-    ptr_ = static_cast<T *>(fftw_malloc(n * sizeof(T)));
-    len_ = ptr_ ? count : 0;
-    if (ptr_ && zero)
-      std::memset(ptr_, 0, n * sizeof(T));
+    const size_t bytes = n * sizeof(T);
+    ptr_ = static_cast<T *>(fftw_malloc(bytes));
+    if (!ptr_) {
+      cp2k::hpc::report_alloc_failure(cp2k::hpc::MemTag::PwFft, bytes);
+      len_ = 0;
+      return;
+    }
+    len_ = count;
+    alloc_bytes_ = bytes;
+    cp2k::hpc::runtime_diag().record_alloc(cp2k::hpc::MemTag::PwFft, bytes);
+    if (zero)
+      std::memset(ptr_, 0, bytes);
   }
 
   void ensure(size_t count) noexcept {
@@ -86,6 +101,7 @@ public:
 private:
   T *ptr_ = nullptr;
   size_t len_ = 0;
+  size_t alloc_bytes_ = 0;
 };
 
 class FftwPlan {

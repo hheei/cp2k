@@ -103,8 +103,17 @@ bool cp2k_mlir_grid_cab_to_cxyz(int la_max, int la_min, int lb_max, int lb_min,
                                 const double rb[3], const double rp[3],
                                 const double *cab, double *cxyz) {
   if (!(cp2k_mlir_grid_mode() & 1) || la_max < 0 || lb_max < 0 ||
-      la_max > kMcMaxL || lb_max > kMcMaxL)
+      la_max > kMcMaxL || lb_max > kMcMaxL) {
+    if (cp2k::hpc::diag_enabled() && (cp2k_mlir_grid_mode() & 1)) {
+      cp2k::hpc::runtime_diag().grid_mc_fb_l.fetch_add(
+          1, std::memory_order_relaxed);
+    }
     return false;
+  }
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().grid_mc_accel.fetch_add(
+        1, std::memory_order_relaxed);
+  }
   if (la_min > la_max || lb_min > lb_max)
     return true;
   if (la_max == 0 && lb_max == 0) {
@@ -257,8 +266,21 @@ bool cp2k_mlir_grid_plane_col(int lp, const double *cxy, const double *polx,
                               int pol_stride, int nx, int64_t p0_off,
                               int64_t p1_off, double *grid) {
   static_assert(sizeof(int) == sizeof(int32_t), "CP2K int must be 32-bit");
-  if (!(cp2k_mlir_grid_mode() & 4) || lp < 0 || lp > kColFusedMaxLp)
+  const bool enabled = (cp2k_mlir_grid_mode() & 4) != 0;
+  if (!enabled || lp < 0 || lp > kColFusedMaxLp) {
+    if (cp2k::hpc::diag_enabled()) {
+      auto &d = cp2k::hpc::runtime_diag();
+      if (!enabled)
+        d.grid_col_fb_disabled.fetch_add(1, std::memory_order_relaxed);
+      else
+        d.grid_col_fb_lp.fetch_add(1, std::memory_order_relaxed);
+    }
     return false;
+  }
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().grid_col_accel.fetch_add(
+        1, std::memory_order_relaxed);
+  }
   kColPlane[lp](cxy, polx, poly, reinterpret_cast<const int32_t *>(mapx),
                 reinterpret_cast<const int32_t *>(mapy),
                 reinterpret_cast<const int32_t *>(secx),
@@ -273,8 +295,21 @@ bool cp2k_mlir_grid_plane_int(int lp, const double *polx, const double *poly,
                               int pol_stride, int nx, int64_t p0_off,
                               int64_t p1_off, const double *grid, double *cxy) {
   static_assert(sizeof(int) == sizeof(int32_t), "CP2K int must be 32-bit");
-  if (!(cp2k_mlir_grid_mode() & 4) || lp < 0 || lp > kIntFusedMaxLp)
+  const bool enabled = (cp2k_mlir_grid_mode() & 4) != 0;
+  if (!enabled || lp < 0 || lp > kIntFusedMaxLp) {
+    if (cp2k::hpc::diag_enabled()) {
+      auto &d = cp2k::hpc::runtime_diag();
+      if (!enabled)
+        d.grid_int_fb_disabled.fetch_add(1, std::memory_order_relaxed);
+      else
+        d.grid_int_fb_lp.fetch_add(1, std::memory_order_relaxed);
+    }
     return false;
+  }
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().grid_int_accel.fetch_add(
+        1, std::memory_order_relaxed);
+  }
   kIntPlane[lp](polx, poly, reinterpret_cast<const int32_t *>(mapx),
                 reinterpret_cast<const int32_t *>(mapy),
                 reinterpret_cast<const int32_t *>(secx),

@@ -240,6 +240,10 @@ void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
                       double *dq0_drho, double *dq0_dgradrho) {
   if (n <= 0)
     return;
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().vdw_q0_calls.fetch_add(1,
+                                                     std::memory_order_relaxed);
+  }
   alignas(64) int8_t edge[kQ0Tile];
   int32_t i = 0;
   for (; i + kQ0Tile <= n; i += kQ0Tile) {
@@ -353,6 +357,10 @@ int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
     *e_acc_out = 0.0;
     return 0;
   }
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().vdw_energy_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
 
   const bool even_nx = ((nx & 1) == 0);
   const bool even_nz = ((nz & 1) == 0);
@@ -382,7 +390,8 @@ int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
   {
     const size_t pair_elems =
         (l_half > 0) ? (static_cast<size_t>(l_half) * 4U * kPilotNqs) : 80U;
-    cp2k::hpc::AlignedBuf<double> pair_in, pair_out;
+    cp2k::hpc::AlignedBuf<double> pair_in(cp2k::hpc::MemTag::VdwWorkspace),
+        pair_out(cp2k::hpc::MemTag::VdwWorkspace);
     const bool ok_in = pair_in.allocate(pair_elems);
     const bool ok_out = energy_only ? true : pair_out.allocate(pair_elems);
 

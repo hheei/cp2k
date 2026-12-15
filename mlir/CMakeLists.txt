@@ -150,10 +150,11 @@ add_custom_command(
           ${_mlir_env_args}
           "${CP2K_MLIR_PYTHON}" "${_mlir_compiler_py}" abi-header
           --target "${CP2K_MLIR_TARGET}"
+          --mcpu "${CP2K_MLIR_MCPU}"
           --out "${_mlir_abi_header}"
           --stamp "${_mlir_abi_stamp}"
   DEPENDS ${_mlir_abi_deps}
-  COMMENT "Checking/updating CP2K MLIR C ABI header (target=${CP2K_MLIR_TARGET})"
+  COMMENT "Checking/updating CP2K MLIR C ABI header (target=${CP2K_MLIR_TARGET}, mcpu=${_mlir_mcpu_label})"
   VERBATIM
 )
 
