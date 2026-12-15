@@ -184,6 +184,7 @@ def compile_one(
     verify_asm: bool = True,
     cache_dir: Optional[Path] = None,
     verbose: bool = False,
+    toolchain: Optional[Toolchain] = None,
 ) -> CompileResult:
     import mlir.ir as ir
     from mlir.dialects.transform import interpreter as tinterp
@@ -200,7 +201,7 @@ def compile_one(
 
     spec = PAYLOAD_BY_NAME[payload_name]
     tgt = TARGETS[target_name]
-    tc: Toolchain = discover_toolchain()
+    tc: Toolchain = toolchain if toolchain is not None else discover_toolchain()
     env = tc.env()
     out_dir.mkdir(parents=True, exist_ok=True)
     active_pipeline = spec.cpu_pipeline if tgt.kind == "cpu" else spec.gpu_pipeline
@@ -360,6 +361,7 @@ def _worker(task: tuple) -> CompileResult:
             verify_asm=task[7],
             cache_dir=Path(task[8]) if task[8] else None,
             verbose=task[9],
+            toolchain=task[10],
         )
     except (RuntimeError, ValueError, KeyError, FileNotFoundError, TypeError):
         raise
@@ -418,6 +420,7 @@ def cmd_build(args: argparse.Namespace) -> None:
             not args.no_asm_verify,
             str(cache_dir) if cache_dir is not None else None,
             args.verbose,
+            tc,
         )
         for p in selected
     ]
@@ -469,6 +472,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
             True,
             None,
             args.verbose,
+            tc,
         )
         for p in selected_payloads
         for t in selected_targets

@@ -142,51 +142,81 @@ class Toolchain:
     mlir_translate: str
     opt: str
     llc: str
+    mlir_translate_version: str = ""
+    opt_version: str = ""
+    llc_version: str = ""
+    identity_fp: str = ""
 
     def env(self) -> Dict[str, str]:
         return os.environ.copy()
 
     def version_summary(self) -> str:
-        return _tool_version_line(self.llc, self.env())
+        return self.llc_version or _tool_version_line(self.llc, self.env())
 
     def identity_fingerprint(self) -> str:
-        """Return a coherent version + executable identity across all 3 LLVM tools and MLIR Python."""
+        """Return precomputed coherent version + executable identity across all 3 LLVM tools and MLIR Python."""
+        if self.identity_fp:
+            return self.identity_fp
         env = self.env()
-        parts: List[str] = []
-        for label, exe in (
-            ("mlir-translate", self.mlir_translate),
-            ("opt", self.opt),
-            ("llc", self.llc),
-        ):
-            ver = _tool_version_line(exe, env)
-            try:
-                st = Path(exe).resolve().stat()
-                meta = f"{st.st_size}:{st.st_mtime_ns}"
-            except OSError:
-                meta = "unknown"
-            parts.append(f"{label}={ver}[{meta}]")
-        py_res = str(Path(sys.executable).resolve())
-        parts.append(f"python={py_res}")
-        return "|".join(parts)
+        return _build_identity_fingerprint(
+            self.mlir_translate,
+            self.mlir_translate_version or _tool_version_line(self.mlir_translate, env),
+            self.opt,
+            self.opt_version or _tool_version_line(self.opt, env),
+            self.llc,
+            self.llc_version or _tool_version_line(self.llc, env),
+        )
 
     def major_version(self) -> Optional[int]:
         return _parse_major(self.version_summary())
 
-    def verify_major_version(self) -> None:
-        env = self.env()
-        for name, exe in (
-            ("mlir-translate", self.mlir_translate),
-            ("opt", self.opt),
-            ("llc", self.llc),
-        ):
-            summary = _tool_version_line(exe, env)
-            found = _parse_major(summary)
-            if found != SUPPORTED_LLVM_MAJOR:
-                raise RuntimeError(
-                    f"LLVM/MLIR version mismatch for '{name}' at '{exe}': "
-                    f"discovered '{summary}', but CP2K MLIR requires LLVM {SUPPORTED_LLVM_MAJOR}.x. "
-                    "Set MLIR_TOOLCHAIN_BIN to a coherent LLVM 20 bin directory or provision mlir/toolchain/pixi.toml."
-                )
+
+def _build_identity_fingerprint(
+    tr: str, tr_ver: str, opt: str, opt_ver: str, llc: str, llc_ver: str
+) -> str:
+    parts: List[str] = []
+    for label, exe, ver in (
+        ("mlir-translate", tr, tr_ver),
+        ("opt", opt, opt_ver),
+        ("llc", llc, llc_ver),
+    ):
+        try:
+            st = Path(exe).resolve().stat()
+            meta = f"{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            meta = "unknown"
+        parts.append(f"{label}={ver}[{meta}]")
+    parts.append(f"python={Path(sys.executable).resolve()}")
+    return "|".join(parts)
+
+
+def _verified_toolchain(label: str, tr: str, opt: str, llc: str) -> Toolchain:
+    """Verify LLVM major version across all 3 tools ONCE and cache their version metadata on Toolchain."""
+    env = os.environ.copy()
+    vers: Dict[str, str] = {}
+    for name, exe in (("mlir-translate", tr), ("opt", opt), ("llc", llc)):
+        summary = _tool_version_line(exe, env)
+        found = _parse_major(summary)
+        if found != SUPPORTED_LLVM_MAJOR:
+            raise RuntimeError(
+                f"LLVM/MLIR version mismatch for '{name}' at '{exe}': "
+                f"discovered '{summary}', but CP2K MLIR requires LLVM {SUPPORTED_LLVM_MAJOR}.x. "
+                "Set MLIR_TOOLCHAIN_BIN to a coherent LLVM 20 bin directory or provision mlir/toolchain/pixi.toml."
+            )
+        vers[name] = summary
+    fp = _build_identity_fingerprint(
+        tr, vers["mlir-translate"], opt, vers["opt"], llc, vers["llc"]
+    )
+    return Toolchain(
+        prefix_label=label,
+        mlir_translate=tr,
+        opt=opt,
+        llc=llc,
+        mlir_translate_version=vers["mlir-translate"],
+        opt_version=vers["opt"],
+        llc_version=vers["llc"],
+        identity_fp=fp,
+    )
 
 
 def _resolve_in_dir(bin_dir: Path, names: Tuple[str, ...]) -> Optional[str]:
@@ -239,9 +269,7 @@ def discover_toolchain() -> Toolchain:
             )
         assert tr and opt and llc
         label = "env:MLIR_TOOLCHAIN_BIN+env-override" if (ov_tr or ov_opt or ov_llc) else "env:MLIR_TOOLCHAIN_BIN"
-        tc = Toolchain(label, tr, opt, llc)
-        tc.verify_major_version()
-        return tc
+        return _verified_toolchain(label, tr, opt, llc)
 
     # 2. Active MLIR Python environment's own bin/
     py_bin = Path(sys.executable).resolve().parent
@@ -251,9 +279,7 @@ def discover_toolchain() -> Toolchain:
         llc = ov_llc or _resolve_in_dir(py_bin, ("llc", f"llc-{SUPPORTED_LLVM_MAJOR}"))
         if tr and opt and llc:
             label = "mlir-python-env+env-override" if (ov_tr or ov_opt or ov_llc) else "mlir-python-env"
-            tc = Toolchain(label, tr, opt, llc)
-            tc.verify_major_version()
-            return tc
+            return _verified_toolchain(label, tr, opt, llc)
 
     # 3. Complete LLVM 20 toolchain on PATH
     tr = ov_tr or shutil.which(f"mlir-translate-{SUPPORTED_LLVM_MAJOR}") or shutil.which("mlir-translate")
@@ -261,9 +287,7 @@ def discover_toolchain() -> Toolchain:
     llc = ov_llc or shutil.which(f"llc-{SUPPORTED_LLVM_MAJOR}") or shutil.which("llc")
     if tr and opt and llc:
         label = "PATH+env-override" if (ov_tr or ov_opt or ov_llc) else "PATH"
-        tc = Toolchain(label, tr, opt, llc)
-        tc.verify_major_version()
-        return tc
+        return _verified_toolchain(label, tr, opt, llc)
 
     missing = [
         name for name, val in (("mlir-translate", tr), ("opt", opt), ("llc", llc)) if not val
