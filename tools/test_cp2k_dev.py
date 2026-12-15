@@ -1562,14 +1562,24 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "add", "mlir"], check=True)
         subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "add mlir bridge"], check=True)
 
-        # Clean topic branch auto-detects 'main' and routes to 'mlir' (NOT 'core'!)
-        r_plan = self._run_cli("plan", "--level", "check", "--json")
+        # Default auto_base_mode="off" returns EXIT_NO_CHANGES on a clean topic branch
+        r_clean_default = self._run_cli("check")
+        self.assertEqual(r_clean_default.returncode, cp2k_dev.EXIT_NO_CHANGES)
+
+        # Explicit --base main routes committed branch changes to 'mlir' (NOT 'core'!)
+        r_plan = self._run_cli("plan", "--base", "main", "--level", "check", "--json")
         self.assertEqual(r_plan.returncode, 0, r_plan.stderr)
         pl = json.loads(r_plan.stdout)
         self.assertEqual(pl["domains"], ["mlir"])
         self.assertIn("QS/regtest-dft-vdw-corr-1", pl["regtest_batches_runnable"])
         self.assertNotIn("QS/regtest-tric", pl["regtest_batches_runnable"])
-        self.assertTrue(any("auto-detected git base 'main'" in r for r in pl["reasons"]))
+
+        # Explicit opt-in auto_base_mode="clean-only" still resolves 'main' when configured
+        ch_auto = cp2k_dev.collect_git_changes(
+            self.repo, base=None, auto_base_mode="clean-only", config=cp2k_dev.load_dev_config(self.repo)
+        )
+        self.assertEqual(ch_auto.base, "main")
+        self.assertTrue(ch_auto.base_source.startswith("auto"))
 
         # --no-auto-base returns EXIT_NO_CHANGES on clean topic branch
         r_noauto = self._run_cli("check", "--no-auto-base")
@@ -1709,14 +1719,15 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertTrue((self.shared_dir / "baselines" / "cpu-vdw-quick.json").is_file())
         self.assertTrue(Path(base_data["result_json"]).is_file())
 
-        # 4. `bench vdw --baseline cpu-vdw-quick` compares MLIR=1 run against saved baseline
+        # 4. `bench vdw --baseline cpu-vdw-quick --vary backend` compares MLIR=1 run against saved baseline
         r_cmp_run = self._run_cli(
-            "bench", "vdw", "--env", "CP2K_MLIR_VDW=1", "--baseline", "cpu-vdw-quick", "--json"
+            "bench", "vdw", "--env", "CP2K_MLIR_VDW=1", "--baseline", "cpu-vdw-quick", "--vary", "backend", "--json"
         )
         self.assertEqual(r_cmp_run.returncode, 0, r_cmp_run.stderr)
         cmp_run = json.loads(r_cmp_run.stdout)
         bc = cmp_run["baseline_comparison"]
         self.assertTrue(bc["comparable"])
+        self.assertEqual(bc["comparability"]["runtime_backend"]["status"], "INTENTIONAL_DIFF")
         self.assertEqual(bc["points"][0]["abs_delta_energy"], 0.0)
         self.assertAlmostEqual(bc["points"][0]["metrics"]["vdW_energy_half"]["speedup"], 2.0)
 
@@ -2072,8 +2083,8 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         # 5. Intentional comparison dimensions (--vary) waive declared dims while keeping control vars strict
         base_b_same_proto = json.loads(json.dumps(base_a))
         base_b_same_proto["provenance"]["compiler_flags"]["c"] = "-O2"
-        base_b_same_proto["provenance"]["active_mlir_backends"] = {"compiled": True, "ot": False}
-        base_a["provenance"]["active_mlir_backends"] = {"compiled": True, "ot": True}
+        base_b_same_proto["provenance"]["runtime_backend_env"] = {"CP2K_MLIR_OT": "0"}
+        base_a["provenance"]["runtime_backend_env"] = {"CP2K_MLIR_OT": "1"}
         base_b_same_proto["results"][0]["walltime"]["median"] = 12.5
 
         cmp_strict = cp2k_dev.compare_benchmark_payloads(base_a, base_b_same_proto)
@@ -2214,6 +2225,89 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         r_conflict = self._run_cli("configure", "--setup-mlir", "--no-mlir", "--dry-run")
         self.assertNotEqual(r_conflict.returncode, 0)
         self.assertIn("--setup-mlir cannot be combined with --no-mlir", r_conflict.stderr)
+
+    def test_subtractive_correctness_guards(self):
+        from cp2k_dev_lib.configure_install import build_configure_plan, run_install
+
+        # 1. Fresh configure omits redundant CMake 'auto' defaults and never forces TRIC_BUILD_TESTS
+        fresh_dir = Path(self._tmp.name) / "fresh-subtractive"
+        fresh_plan = build_configure_plan(
+            self.repo, build_dir=fresh_dir, install_prefix=Path(self._tmp.name) / "inst", enable_tric=True
+        )
+        self.assertFalse(fresh_plan["already_configured"])
+        self.assertNotIn("-DCP2K_LINKER=auto", fresh_plan["command"])
+        self.assertNotIn("-DCP2K_COMPILER_CACHE=auto", fresh_plan["command"])
+        self.assertNotIn("-DTRIC_BUILD_TESTS=ON", fresh_plan["command"])
+
+        # 2. Reconfigure on existing cache preserves generator, BUILD_SHARED_LIBS, and build type unless overridden
+        reconf_plan = build_configure_plan(
+            self.repo, build_dir=self.bdir, install_prefix=Path(self._tmp.name) / "inst", enable_mpi=True
+        )
+        self.assertTrue(reconf_plan["already_configured"])
+        self.assertNotIn("-G", reconf_plan["command"])
+        self.assertNotIn("-DBUILD_SHARED_LIBS=ON", reconf_plan["command"])
+        self.assertFalse(any(tok.startswith("-DCMAKE_BUILD_TYPE=") for tok in reconf_plan["command"]))
+        self.assertFalse(any(tok.startswith("-DCMAKE_INSTALL_PREFIX=") for tok in reconf_plan["command"]))
+        self.assertIn("-DCP2K_USE_MPI=ON", reconf_plan["command"])
+
+        # 3. run_install(verify=True) fails when expected installed binary is missing
+        missing_prefix = Path(self._tmp.name) / "empty-prefix"
+        missing_prefix.mkdir(parents=True, exist_ok=True)
+        fake_cmake_dir = Path(self._tmp.name) / "fake-cmake-bin"
+        fake_cmake_dir.mkdir(parents=True, exist_ok=True)
+        _make_executable(fake_cmake_dir / "cmake", "#!/bin/sh\nexit 0\n")
+        rc_inst = run_install(
+            self.repo,
+            self.bdir,
+            cp2k_ext="psmp",
+            prefix=missing_prefix,
+            jobs=1,
+            skip_build=True,
+            verify=True,
+            env={"PATH": f"{fake_cmake_dir}:/usr/bin:/bin"},
+        )
+        self.assertNotEqual(rc_inst, 0)
+
+        # 4. discover_build_dir never falls back to a build tree belonging to a different source repo
+        other_root = Path(self._tmp.name) / "mismatched_source_test"
+        repo_a = _create_fake_repo(other_root / "a", init_git=False)
+        repo_b = _create_fake_repo(other_root / "b", init_git=False)
+        _create_fake_build(other_root / "a" / "build", repo_b)  # configured for repo_b, placed in a/build!
+        # Wait: place mismatched build at repo_a's sibling ../build/cp2k
+        _create_fake_build(repo_a.parent / "build" / "cp2k", repo_b)
+        disc_dir, disc_mode = cp2k_dev.discover_build_dir(repo_a, None, env={})
+        self.assertNotEqual(disc_dir, (repo_a.parent / "build" / "cp2k").resolve())
+        self.assertIn("default", disc_mode)
+
+        # 5. Comparability reports UNKNOWN (never MATCH) on unresolved external inputs or missing point energy
+        pa = {
+            "profile": "vdw",
+            "level": "quick",
+            "provenance": {
+                "input_sha256": "abc",
+                "external_inputs": {"BASIS": "111"},
+                "unresolved_external_inputs": ["missing.wfn"],
+            },
+            "results": [
+                {"ranks": 1, "threads": 1, "walltime": {"median": 1.0}, "total_energy": -10.0},
+                {"ranks": 2, "threads": 1, "walltime": {"median": 0.6}, "total_energy": None},
+            ],
+        }
+        pb = json.loads(json.dumps(pa))
+        cmp_u = cp2k_dev.compare_benchmark_payloads(pa, pb)
+        self.assertEqual(cmp_u["comparability"]["input_and_geometry"]["status"], "UNKNOWN")
+        self.assertEqual(cmp_u["comparability"]["numerical_accuracy"]["status"], "UNKNOWN")
+
+        # 6. check_quality.py fails cleanly on invalid --base ref instead of silently passing
+        real_qa = Path(__file__).resolve().parent / "check_quality.py"
+        if real_qa.is_file():
+            p_qa = subprocess.run(
+                [sys.executable, str(real_qa), "--repo", str(self.repo), "--base", "nonexistent-ref-xyz"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_qa.returncode, 0)
 
 
 if __name__ == "__main__":

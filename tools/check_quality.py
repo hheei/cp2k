@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Lightweight, changed-files-only static quality checker for CP2K development.
+"""Lightweight, deterministic changed-files static quality checker for CP2K development.
 
-Reuses existing compilers, CP2K convention scripts, and optional linters without
-reformatting upstream code:
+Default checks are deterministic regardless of optional linters installed:
   - Markdown relative link & heading anchor verification
   - CP2K file property conventions (tools/precommit/check_file_properties.py)
-  - Python syntax check (+ ruff when installed)
-  - Shell syntax check (+ shellcheck when installed)
-  - compile_commands.json presence/validity (+ clang-tidy on modified C/C++ when installed)
+  - Python syntax check (`py_compile`)
+  - Shell syntax check (`bash -n`)
+
+Optional linters are opt-in:
+  - `--lint`: additionally run `ruff` / `shellcheck` when installed
+  - `--clang-tidy`: inspect `compile_commands.json` and run `clang-tidy` on modified C/C++
 """
 
 from __future__ import annotations
@@ -23,21 +25,24 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
-ACTIVE_DOCS = (
-    "README.md",
-    "INSTALL.md",
-    "AGENTS.md",
-    "DEVELOP.md",
-    "docs/development/engineering-knowledge-handbook.md",
-    "docs/development/cp2k-dev.md",
-    "docs/development/developer-build-guide.md",
-    "docs/development/feature-coverage.md",
-    "mlir/README.md",
-    "mlir/toolchain/README.md",
-    "mlir/reports/baseline-benchmarks.md",
-    "tools/benchmarks/README.md",
-    "tools/benchmarks/diagnostic-models.md",
-)
+
+def _discover_repo_docs(repo: Path) -> List[Path]:
+    """Discover active documentation files by directory scope instead of a hardcoded list."""
+    docs: List[Path] = []
+    for top in ("README.md", "INSTALL.md", "AGENTS.md", "DEVELOP.md"):
+        p = repo / top
+        if p.is_file():
+            docs.append(p)
+    for pattern in (
+        "docs/development/*.md",
+        "mlir/*.md",
+        "mlir/toolchain/*.md",
+        "tools/benchmarks/*.md",
+    ):
+        for p in sorted(repo.glob(pattern)):
+            if p.is_file() and p not in docs:
+                docs.append(p)
+    return docs
 
 
 def _git_changed_files(repo: Path, base: Optional[str]) -> List[Path]:
@@ -53,11 +58,13 @@ def _git_changed_files(repo: Path, base: Optional[str]) -> List[Path]:
         )
     for cmd in cmds:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                s = line.strip()
-                if s:
-                    files.add(s)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+            raise RuntimeError(f"Git command failed ({' '.join(cmd)}): {err}")
+        for line in proc.stdout.splitlines():
+            s = line.strip()
+            if s:
+                files.add(s)
     return sorted(repo / f for f in files if (repo / f).is_file())
 
 
@@ -90,6 +97,12 @@ def check_markdown_links(repo: Path, md_files: Sequence[Path]) -> Dict[str, Any]
             if href.startswith(("http://", "https://", "mailto:", "file://")):
                 continue
             path_part, anchor = (href.split("#", 1) if "#" in href else (href, ""))
+            if anchor.startswith("CP2K_INPUT."):
+                continue
+            # Skip Sphinx MyST doc cross-references (extensionless targets like `error-handling`)
+            if path_part and not path_part.endswith("/") and "." not in Path(path_part).name:
+                if not (doc.parent / path_part).exists():
+                    continue
             target = doc if not path_part else (doc.parent / path_part).resolve()
             if not target.exists():
                 broken.append(f"{doc.relative_to(repo)}: broken link '{href}'")
@@ -105,7 +118,7 @@ def check_markdown_links(repo: Path, md_files: Sequence[Path]) -> Dict[str, Any]
     }
 
 
-def check_python_files(repo: Path, py_files: Sequence[Path]) -> Dict[str, Any]:
+def check_python_files(repo: Path, py_files: Sequence[Path], *, run_lint: bool = False) -> Dict[str, Any]:
     if not py_files:
         return {"check": "python", "status": "skip", "reason": "no modified Python files"}
     errors: List[str] = []
@@ -114,19 +127,22 @@ def check_python_files(repo: Path, py_files: Sequence[Path]) -> Dict[str, Any]:
             py_compile.compile(str(pf), doraise=True)
         except py_compile.PyCompileError as exc:
             errors.append(str(exc))
-    ruff = shutil.which("ruff")
-    note = "py_compile only (ruff not installed)"
-    if ruff and not errors:
-        note = "py_compile + ruff"
-        proc = subprocess.run(
-            [ruff, "check", *(str(p) for p in py_files)],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            errors.extend(line for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip())
+    note = "py_compile"
+    if run_lint and not errors:
+        ruff = shutil.which("ruff")
+        if ruff:
+            note = "py_compile + ruff"
+            proc = subprocess.run(
+                [ruff, "check", *(str(p) for p in py_files)],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                errors.extend(line for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip())
+        else:
+            note = "py_compile (ruff not installed)"
     return {
         "check": "python",
         "status": "fail" if errors else "pass",
@@ -136,7 +152,7 @@ def check_python_files(repo: Path, py_files: Sequence[Path]) -> Dict[str, Any]:
     }
 
 
-def check_shell_files(repo: Path, sh_files: Sequence[Path]) -> Dict[str, Any]:
+def check_shell_files(repo: Path, sh_files: Sequence[Path], *, run_lint: bool = False) -> Dict[str, Any]:
     if not sh_files:
         return {"check": "shell", "status": "skip", "reason": "no modified shell scripts"}
     errors: List[str] = []
@@ -144,19 +160,22 @@ def check_shell_files(repo: Path, sh_files: Sequence[Path]) -> Dict[str, Any]:
         proc = subprocess.run(["bash", "-n", str(sf)], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             errors.append(f"{sf.relative_to(repo)}: {proc.stderr.strip()}")
-    sc = shutil.which("shellcheck")
-    note = "bash -n only (shellcheck not installed)"
-    if sc and not errors:
-        note = "bash -n + shellcheck"
-        proc = subprocess.run(
-            [sc, "-x", "-S", "warning", *(str(p) for p in sh_files)],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            errors.extend(line for line in proc.stdout.splitlines() if line.strip())
+    note = "bash -n"
+    if run_lint and not errors:
+        sc = shutil.which("shellcheck")
+        if sc:
+            note = "bash -n + shellcheck"
+            proc = subprocess.run(
+                [sc, "-x", "-S", "warning", *(str(p) for p in sh_files)],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                errors.extend(line for line in proc.stdout.splitlines() if line.strip())
+        else:
+            note = "bash -n (shellcheck not installed)"
     return {
         "check": "shell",
         "status": "fail" if errors else "pass",
@@ -258,7 +277,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--base", help="Include files changed since <base>...HEAD")
     ap.add_argument("--build-dir", type=Path, help="Optional build directory containing compile_commands.json")
     ap.add_argument("--all-docs", action="store_true", help="Check all active documentation links & anchors")
-    ap.add_argument("--clang-tidy", action="store_true", help="Run clang-tidy on modified C/C++ files when available")
+    ap.add_argument("--lint", action="store_true", help="Opt-in: run ruff/shellcheck when installed")
+    ap.add_argument("--clang-tidy", action="store_true", help="Opt-in: check compile_commands.json and run clang-tidy on modified C/C++")
     ap.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     ap.add_argument("files", nargs="*", help="Explicit file paths (defaults to git-changed files)")
     args = ap.parse_args(argv)
@@ -268,13 +288,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         paths = [((repo / f) if not Path(f).is_absolute() else Path(f)).resolve() for f in args.files]
         paths = [p for p in paths if p.is_file()]
     else:
-        paths = _git_changed_files(repo, args.base)
+        try:
+            paths = _git_changed_files(repo, args.base)
+        except RuntimeError as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"[FAIL] git_changed_files: {exc}", file=sys.stderr)
+            return 2
 
     md_files = [p for p in paths if p.suffix == ".md"]
     if args.all_docs:
-        for rel in ACTIVE_DOCS:
-            p = repo / rel
-            if p.is_file() and p not in md_files:
+        for p in _discover_repo_docs(repo):
+            if p not in md_files:
                 md_files.append(p)
     py_files = [p for p in paths if p.suffix == ".py" or p.name == "cp2k-dev"]
     sh_files = [p for p in paths if p.suffix == ".sh"]
@@ -288,11 +314,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     checks = [
         check_markdown_links(repo, md_files),
-        check_python_files(repo, py_files),
-        check_shell_files(repo, sh_files),
+        check_python_files(repo, py_files, run_lint=args.lint),
+        check_shell_files(repo, sh_files, run_lint=args.lint),
         check_cp2k_properties(repo, src_files),
-        check_compile_commands_and_tidy(repo, args.build_dir, cpp_files, run_tidy=args.clang_tidy),
     ]
+    if args.clang_tidy:
+        checks.append(
+            check_compile_commands_and_tidy(repo, args.build_dir, cpp_files, run_tidy=True)
+        )
     failed = any(c["status"] == "fail" for c in checks)
 
     if args.json:

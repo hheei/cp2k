@@ -197,50 +197,12 @@ def _compiler_version_line(compiler: Optional[str]) -> Optional[str]:
     return None
 
 
-def _parse_env_int_val(env_map: Dict[str, str], name: str, default: int) -> int:
-    raw = env_map.get(name, "").strip()
-    if not raw:
-        return default
-    low = raw.lower()
-    if low in ("false", "off"):
-        return 0
-    if low in ("true", "on"):
-        return 1
-    try:
-        return int(raw)
-    except ValueError:
-        return default
-
-
-def resolve_active_mlir_backends(
-    cp2k_flags: Sequence[str],
-    merged_env: Dict[str, str],
-) -> Dict[str, Any]:
-    """Resolve effective runtime state of CP2K MLIR accelerated subsystems."""
-    compiled = "mlir" in set(cp2k_flags)
-    if not compiled:
-        return {"compiled": False}
-
-    grid_mode = _parse_env_int_val(merged_env, "CP2K_MLIR_GRID", 7)
-    xc_on = _parse_env_int_val(merged_env, "CP2K_MLIR_XC", 1) != 0
-    pw_on = _parse_env_int_val(merged_env, "CP2K_MLIR_PW", 1) != 0
-    pw_half = pw_on and (_parse_env_int_val(merged_env, "CP2K_MLIR_PW_HALF", 1) != 0)
-    pw_ray_xc = pw_on and (_parse_env_int_val(merged_env, "CP2K_MLIR_PW_RAY_XC", 1) != 0)
-    vdw_on = _parse_env_int_val(merged_env, "CP2K_MLIR_VDW", 1) != 0
-    vdw_batch = _parse_env_int_val(merged_env, "CP2K_VDW_BATCH", 2)
-    ot_on = _parse_env_int_val(merged_env, "CP2K_MLIR_OT", 1) != 0
-    core_on = _parse_env_int_val(merged_env, "CP2K_MLIR_CORE", 1) != 0
+def collect_runtime_backend_env(merged_env: Dict[str, str]) -> Dict[str, str]:
+    """Capture explicit user-configured CP2K backend toggles without duplicating CP2K's internal defaults."""
     return {
-        "compiled": True,
-        "grid_mode": grid_mode,
-        "xc": xc_on,
-        "pw": pw_on,
-        "pw_half": pw_half,
-        "pw_ray_xc": pw_ray_xc,
-        "vdw": vdw_on,
-        "vdw_batch": vdw_batch if vdw_on else 0,
-        "ot": ot_on,
-        "core": core_on,
+        k: merged_env[k]
+        for k in sorted(merged_env)
+        if (k.startswith("CP2K_MLIR_") or k.startswith("CP2K_VDW_")) and merged_env[k] != ""
     }
 
 
@@ -265,10 +227,11 @@ def extract_external_input_dependencies(
     data_dir: Optional[Path] = None,
     max_depth: int = 16,
 ) -> Tuple[Dict[str, str], List[str]]:
-    """Recursively hash external files referenced by a CP2K .inp (follows @INCLUDE, @SET, restarts, basis/potentials).
+    """Best-effort external input inventory for a CP2K .inp (follows simple @INCLUDE/@SET and common file directives).
 
+    This is intentionally a lightweight best-effort inventory rather than a full CP2K input parser.
     Returns `(hashes, unresolved)` where `hashes` maps normalized reference keys to SHA-256 hex digests
-    and `unresolved` lists referenced files that were not present on disk at collection time.
+    and `unresolved` lists referenced files that could not be resolved on disk at collection time.
     """
     hashes: Dict[str, str] = {}
     unresolved: List[str] = []
@@ -407,9 +370,7 @@ def enrich_provenance(
     enriched["build_profile"] = build_profile or (getattr(build, "source_mode", "") or getattr(build, "build_type", ""))
     enriched["cpu_isa"] = detect_cpu_isa_features()
     enriched["libraries"] = libraries
-    enriched["active_mlir_backends"] = resolve_active_mlir_backends(
-        base_prov.get("cp2k_flags") or [], env_map
-    )
+    enriched["runtime_backend_env"] = collect_runtime_backend_env(env_map)
     ext_hashes, ext_unresolved = extract_external_input_dependencies(
         input_path, repo, data_dir=data_dir
     )
@@ -500,7 +461,7 @@ def evaluate_comparability(
         else:
             dims[name] = {"status": "UNKNOWN", "detail": unknown_detail}
 
-    # 1. Input and geometry
+    # 1. Input and geometry (best-effort inventory; unresolved refs prevent claiming MATCH)
     in_diffs: List[str] = []
     in_warns: List[str] = []
     if (payload_a.get("profile"), payload_a.get("level")) != (
@@ -527,16 +488,30 @@ def evaluate_comparability(
         in_warns.append(
             f"Unresolved external input references differ: A={unres_a} vs B={unres_b}"
         )
-    _record_dim(
-        "input_and_geometry",
-        in_diffs,
-        in_warns,
-        has_data=bool(pa.get("input_sha256") and pb.get("input_sha256")),
-        match_detail="same input & external data hashes",
-        unknown_detail="missing input_sha256",
-    )
+    has_unresolved = bool(unres_a or unres_b)
+    if in_diffs:
+        _record_dim(
+            "input_and_geometry",
+            in_diffs,
+            in_warns,
+            has_data=True,
+            match_detail="",
+            unknown_detail="",
+        )
+    elif has_unresolved:
+        dims["input_and_geometry"] = {
+            "status": "UNKNOWN",
+            "detail": f"unresolved external inputs: {', '.join(sorted(set(unres_a) | set(unres_b)))}",
+        }
+    elif pa.get("input_sha256") and pb.get("input_sha256"):
+        dims["input_and_geometry"] = {
+            "status": "MATCH",
+            "detail": "input text & resolved external files match (best-effort inventory)",
+        }
+    else:
+        dims["input_and_geometry"] = {"status": "UNKNOWN", "detail": "missing input_sha256"}
 
-    # 2. Numerical accuracy (never silently waived by --vary)
+    # 2. Numerical accuracy (energy agreement only; never silently waived or claimed when points lack energy)
     max_de: Optional[float] = None
     missing_e = False
     for pt in points:
@@ -552,15 +527,15 @@ def evaluate_comparability(
             "status": "DIFFERENT",
             "detail": f"max |dE|={max_de:.3e} Ha > tol {energy_tol:.1e} Ha",
         }
-    elif max_de is not None:
+    elif missing_e or max_de is None:
         dims["numerical_accuracy"] = {
-            "status": "MATCH",
-            "detail": f"max |dE|={max_de:.3e} Ha <= {energy_tol:.1e} Ha",
+            "status": "UNKNOWN",
+            "detail": "total energy unavailable on one or more overlapping points",
         }
     else:
         dims["numerical_accuracy"] = {
-            "status": "UNKNOWN",
-            "detail": "total energy unavailable" if missing_e else "n/a",
+            "status": "MATCH",
+            "detail": f"energy agreement (max |dE|={max_de:.3e} Ha <= {energy_tol:.1e} Ha; forces/residuals not checked)",
         }
 
     # 3. Execution topology
@@ -617,19 +592,34 @@ def evaluate_comparability(
         unknown_detail="missing build metadata",
     )
 
-    # 5. Runtime backend / MLIR toggles
+    # 5. Runtime backend (compiled cp2k_flags + explicit CP2K_MLIR_*/CP2K_VDW_* env toggles)
     be_diffs: List[str] = []
     be_warns: List[str] = []
-    ba, bb = pa.get("active_mlir_backends"), pb.get("active_mlir_backends")
-    has_be = isinstance(ba, dict) and isinstance(bb, dict)
-    if has_be and ba != bb:
-        changed = [
-            f"{k} ({ba.get(k)} vs {bb.get(k)})"
-            for k in sorted(set(ba.keys()) | set(bb.keys()))
-            if ba.get(k) != bb.get(k)
-        ]
-        be_diffs.extend(changed)
-        be_warns.append("Active MLIR/runtime backend configuration differs: " + ", ".join(changed))
+    has_be = False
+    ea_be, eb_be = pa.get("runtime_backend_env"), pb.get("runtime_backend_env")
+    if isinstance(ea_be, dict) and isinstance(eb_be, dict):
+        has_be = True
+        if ea_be != eb_be:
+            changed = [
+                f"{k} ({ea_be.get(k, '<unset>')} vs {eb_be.get(k, '<unset>')})"
+                for k in sorted(set(ea_be.keys()) | set(eb_be.keys()))
+                if ea_be.get(k) != eb_be.get(k)
+            ]
+            be_diffs.extend(changed)
+            be_warns.append("Runtime backend environment toggles differ: " + ", ".join(changed))
+    else:
+        # Backward compatibility for saved baselines with legacy `active_mlir_backends`
+        ba, bb = pa.get("active_mlir_backends"), pb.get("active_mlir_backends")
+        if isinstance(ba, dict) and isinstance(bb, dict):
+            has_be = True
+            if ba != bb:
+                changed = [
+                    f"{k} ({ba.get(k)} vs {bb.get(k)})"
+                    for k in sorted(set(ba.keys()) | set(bb.keys()))
+                    if ba.get(k) != bb.get(k)
+                ]
+                be_diffs.extend(changed)
+                be_warns.append("Runtime backend configuration differs: " + ", ".join(changed))
     fa_flags, fb_flags = pa.get("cp2k_flags"), pb.get("cp2k_flags")
     if isinstance(fa_flags, list) and isinstance(fb_flags, list):
         has_be = True
@@ -643,7 +633,7 @@ def evaluate_comparability(
         be_diffs,
         be_warns,
         has_data=has_be,
-        match_detail="same compiled features & active MLIR backends",
+        match_detail="same compiled features & configured backend env toggles",
         unknown_detail="missing backend metadata",
     )
 

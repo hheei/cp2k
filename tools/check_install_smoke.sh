@@ -67,15 +67,13 @@ DATA_DIR="$PREFIX/share/cp2k/data"
 test -f "$DATA_DIR/GTH_POTENTIALS"
 test -f "$DATA_DIR/BASIS_SET"
 
-echo "=== [2/5] Verify installed executable & data directory outside build tree ==="
-# Add optional sibling deps/lib to LD_LIBRARY_PATH if CP2K links external non-system libs (e.g. libxc)
-EXTRA_LD=""
-for d in "$REPO_ROOT/../deps/lib" "$REPO_ROOT/../deps/lib64"; do
-  [[ -d "$d" ]] && EXTRA_LD="${EXTRA_LD:+${EXTRA_LD}:}$d"
-done
-export LD_LIBRARY_PATH="$LIBDIR${EXTRA_LD:+:$EXTRA_LD}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+echo "=== [2/5] Verify installed executable outside build tree ==="
+# Do not inject workspace-specific ../deps/lib paths here: rely on the caller's configured
+# external runtime environment, adding only the staged installation's own $LIBDIR.
+export LD_LIBRARY_PATH="$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-VER_OUT="$(cd "$STAGE_DIR" && CP2K_DATA_DIR="$DATA_DIR" "$CP2K_BIN" --version)"
+# Verify `--version` works with native installed layout (no synthetic CP2K_DATA_DIR override).
+VER_OUT="$(cd "$STAGE_DIR" && "$CP2K_BIN" --version)"
 echo "$VER_OUT" | grep -q "CP2K version"
 
 MLIR_ON=0
@@ -155,16 +153,16 @@ target_link_libraries(client_cmake PRIVATE cp2k::cp2k)
 EOF
 
 CMAKE_PREFIX_EXTRA="$PREFIX"
-for d in "$REPO_ROOT/../deps" "$REPO_ROOT/../build/dbcsr"; do
-  [[ -d "$d" ]] && CMAKE_PREFIX_EXTRA="${CMAKE_PREFIX_EXTRA};$d"
-done
-# Forward DBCSR_DIR / Libxc_DIR / CMAKE_PREFIX_PATH from original build cache so transitive find_dependency works
+# Forward inherited CMAKE_PREFIX_PATH and the original build's CMAKE_PREFIX_PATH
+# so transitive find_dependency() calls (DBCSR, Libxc, etc.) resolve cleanly without
+# hardcoding workspace-specific ../deps or ../build/dbcsr paths.
+[[ -n "${CMAKE_PREFIX_PATH:-}" ]] && CMAKE_PREFIX_EXTRA="${CMAKE_PREFIX_EXTRA};${CMAKE_PREFIX_PATH//:/;}"
 ORIG_PREFIX="$(grep '^CMAKE_PREFIX_PATH:' "$BUILD_DIR/CMakeCache.txt" | cut -d= -f2- || true)"
 [[ -n "$ORIG_PREFIX" ]] && CMAKE_PREFIX_EXTRA="${CMAKE_PREFIX_EXTRA};${ORIG_PREFIX}"
 
 cmake -S "$CLIENT_SRC" -B "$CLIENT_BLD" -G Ninja \
   "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_EXTRA}" \
-  "-DCMAKE_BUILD_RPATH=${LIBDIR}${EXTRA_LD:+;${EXTRA_LD//:/;}}" >/dev/null
+  "-DCMAKE_BUILD_RPATH=${LIBDIR}" >/dev/null
 cmake --build "$CLIENT_BLD" --target client_cmake >/dev/null
 "$CLIENT_BLD/client_cmake"
 

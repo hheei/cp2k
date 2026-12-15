@@ -148,7 +148,7 @@ inline void parallel_tile(int64_t n, int64_t min_chunks_par, TileFn &&tile_fn,
 
 /*----------------------------------------------------------------------------*/
 /* Opt-In Runtime Diagnostics & Low-Cost Workspace Memory Accounting          */
-/* Zero hot-path overhead when CP2K_MLIR_DIAG=0 and CP2K_MLIR_MEM_STATS=0.    */
+/* Low-overhead opt-in checks (zero locks / zero atomic RMWs when disabled).  */
 /*----------------------------------------------------------------------------*/
 enum class MemTag : uint8_t {
   Uncategorized = 0,
