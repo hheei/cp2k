@@ -332,7 +332,9 @@ void cp2k_libxc_gga_x_optb86b_unpol_exc_vxc(const void *func_ptr,
 
 /*******************************************************************************
  * \brief Check whether single-pass fused optB86b+PW92 is available on LibXC
- *        7.0.0 with exact default thresholds & parameters.
+ *        7.0.0 with exact library default thresholds & ext_params.
+ *        Caller (xc_is_pure_optb86b_pw92) must reject any explicit input scale
+ *        or external parameter overrides before invoking the fused drivers.
  ******************************************************************************/
 int cp2k_libxc_fused_optb86b_pw92_available(const int is_pol) {
 #if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)

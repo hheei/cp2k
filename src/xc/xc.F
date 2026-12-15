@@ -4752,7 +4752,7 @@ CONTAINS
 
       INTEGER                                            :: ifun, ik, nrep
       LOGICAL                                            :: fun_active, has_optb86b, has_pw92, &
-                                                            scale_explicit
+                                                            kw_explicit, scale_explicit
       REAL(KIND=dp)                                      :: func_scale
       TYPE(section_vals_type), POINTER                   :: xc_fun, xc_fun_sections
 
@@ -4773,6 +4773,7 @@ CONTAINS
          IF (.NOT. fun_active) CYCLE
          CALL section_vals_get(xc_fun, n_repetition=nrep)
          IF (nrep /= 1) RETURN
+         IF (ASSOCIATED(section_vals_get_subs_vals2(xc_fun, i_section=1))) RETURN
 
          SELECT CASE (TRIM(xc_fun%section%name))
          CASE ("LDA_C_PW")
@@ -4788,8 +4789,14 @@ CONTAINS
          CALL section_vals_val_get(xc_fun, "scale", r_val=func_scale, explicit=scale_explicit)
          IF (scale_explicit .OR. (func_scale /= 1.0_dp)) RETURN
 
-         DO ik = 1, UBOUND(xc_fun%values, 1)
-            IF (ASSOCIATED(xc_fun%values(ik, 1)%list)) RETURN
+         ! Reject if ANY keyword (including _DEFAULT_KEYWORD_ and LibXC external
+         ! parameters such as _beta, _mu, _kappa) was explicitly specified.
+         DO ik = 0, xc_fun%section%n_keywords
+            IF (.NOT. ASSOCIATED(xc_fun%section%keywords(ik)%keyword)) CYCLE
+            CALL section_vals_val_get(xc_fun, &
+                                      TRIM(xc_fun%section%keywords(ik)%keyword%names(1)), &
+                                      explicit=kw_explicit)
+            IF (kw_explicit) RETURN
          END DO
       END DO
 
