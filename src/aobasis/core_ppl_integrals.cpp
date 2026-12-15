@@ -14,13 +14,10 @@
 #include "core_os_tables.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
-
-#if defined(__AVX512F__)
-#include <immintrin.h>
-#endif
 
 #if defined(__has_include)
 #if __has_include("cp2k_mlir_kernels_abi.h")
@@ -42,9 +39,9 @@ void core_ppl_aux_tile8(const double *rho, const double *t,
 namespace {
 
 using cp2k::aobasis::DerivInfo;
-using cp2k::aobasis::HrrStep;
+using cp2k::aobasis::FlatHrrStep;
+using cp2k::aobasis::FlatVrrStep;
 using cp2k::aobasis::OsTables;
-using cp2k::aobasis::VrrStep;
 using cp2k::aobasis::kOsMaxL;
 using cp2k::aobasis::kOsMaxM;
 using cp2k::aobasis::ncoset;
@@ -58,64 +55,54 @@ constexpr double kPi = 3.141592653589793238462643383279502884197;
 
 cp2k::hpc::CachedEnvFlag g_core_enabled("CP2K_MLIR_CORE", 1);
 
+/* 64-byte-aligned 8-wide primitive-pair value tile. Passing Vec8 by value into
+ * inner loops proves non-aliasing to GCC/Clang, generating portable full-width
+ * SIMD (AVX-512 / AVX2 / SVE / NEON) with zero target-specific intrinsics. */
 struct alignas(64) Vec8 {
   double d[kBatch];
 };
 
 inline void vec8_zero(Vec8 &dst) noexcept {
-#if defined(__AVX512F__)
-  _mm512_store_pd(dst.d, _mm512_setzero_pd());
-#else
   for (int k = 0; k < kBatch; ++k) dst.d[k] = 0.0;
-#endif
 }
 
-inline void vec8_vrr_step0(const Vec8 &p, const Vec8 &c,
-                           const Vec8 &s1_m, const Vec8 &s1_m1,
-                           Vec8 &out) noexcept {
-#if defined(__AVX512F__)
-  const __m512d vp = _mm512_load_pd(p.d);
-  const __m512d vc = _mm512_load_pd(c.d);
-  const __m512d a = _mm512_mul_pd(vp, _mm512_load_pd(s1_m.d));
-  const __m512d r = _mm512_fnmadd_pd(vc, _mm512_load_pd(s1_m1.d), a);
-  _mm512_store_pd(out.d, r);
-#else
-  for (int k = 0; k < kBatch; ++k)
-    out.d[k] = p.d[k] * s1_m.d[k] - c.d[k] * s1_m1.d[k];
-#endif
+inline void vrr_step0_span(Vec8 p, Vec8 c, const Vec8 *s1, Vec8 *dst,
+                           int m_cnt) noexcept {
+  for (int m = 0; m < m_cnt; ++m) {
+    const Vec8 a = s1[m];
+    const Vec8 b = s1[m + 1];
+    Vec8 r;
+    for (int k = 0; k < kBatch; ++k) r.d[k] = p.d[k] * a.d[k] - c.d[k] * b.d[k];
+    dst[m] = r;
+  }
 }
 
-inline void vec8_vrr_step1(const Vec8 &p, const Vec8 &c, const Vec8 &aai,
-                           const Vec8 &s1_m, const Vec8 &s1_m1,
-                           const Vec8 &s2_m, const Vec8 &s2_m1,
-                           Vec8 &out) noexcept {
-#if defined(__AVX512F__)
-  const __m512d vp = _mm512_load_pd(p.d);
-  const __m512d vc = _mm512_load_pd(c.d);
-  const __m512d va = _mm512_load_pd(aai.d);
-  const __m512d diff2 = _mm512_sub_pd(_mm512_load_pd(s2_m.d), _mm512_load_pd(s2_m1.d));
-  const __m512d t0 = _mm512_fmadd_pd(vp, _mm512_load_pd(s1_m.d),
-                                     _mm512_mul_pd(va, diff2));
-  const __m512d r = _mm512_fnmadd_pd(vc, _mm512_load_pd(s1_m1.d), t0);
-  _mm512_store_pd(out.d, r);
-#else
-  for (int k = 0; k < kBatch; ++k)
-    out.d[k] = p.d[k] * s1_m.d[k] - c.d[k] * s1_m1.d[k] +
-               aai.d[k] * (s2_m.d[k] - s2_m1.d[k]);
-#endif
+inline void vrr_step1_span(Vec8 p, Vec8 c, Vec8 aai, const Vec8 *s1,
+                           const Vec8 *s2, Vec8 *dst, int m_cnt) noexcept {
+  for (int m = 0; m < m_cnt; ++m) {
+    const Vec8 a1 = s1[m];
+    const Vec8 b1 = s1[m + 1];
+    const Vec8 a2 = s2[m];
+    const Vec8 b2 = s2[m + 1];
+    Vec8 r;
+    for (int k = 0; k < kBatch; ++k) {
+      r.d[k] = p.d[k] * a1.d[k] - c.d[k] * b1.d[k] +
+               aai.d[k] * (a2.d[k] - b2.d[k]);
+    }
+    dst[m] = r;
+  }
 }
 
-inline void vec8_hrr_step(double abx, const Vec8 &s_iap, const Vec8 &s_ia,
-                          Vec8 &out) noexcept {
-#if defined(__AVX512F__)
-  const __m512d vab = _mm512_set1_pd(abx);
-  const __m512d r = _mm512_fmadd_pd(vab, _mm512_load_pd(s_ia.d),
-                                    _mm512_load_pd(s_iap.d));
-  _mm512_store_pd(out.d, r);
-#else
-  for (int k = 0; k < kBatch; ++k)
-    out.d[k] = s_iap.d[k] + abx * s_ia.d[k];
-#endif
+inline void hrr_col_span(double abx, const std::array<uint16_t, 3> *iiap,
+                         int ax, const Vec8 *src_col, Vec8 *dst_col,
+                         int nca) noexcept {
+  for (int ia = 0; ia < nca; ++ia) {
+    const Vec8 a = src_col[iiap[ia][ax]];
+    const Vec8 b = src_col[ia];
+    Vec8 r;
+    for (int k = 0; k < kBatch; ++k) r.d[k] = a.d[k] + abx * b.d[k];
+    dst_col[ia] = r;
+  }
 }
 
 struct ActivePair {
@@ -267,96 +254,63 @@ int32_t cp2k_mlir_core_ppl_integral(
       const double c3 = (nct > 2) ? c_col[2] : 0.0;
       const double c4 = (nct > 3) ? c_col[3] : 0.0;
 
-      alignas(64) double cc[kBatch], fv[kBatch];
-      alignas(64) double p0[kBatch], p1[kBatch], p2[kBatch], p3[kBatch];
+      Vec8 cc_v, fv_v, p0_v, p1_v, p2_v, p3_v;
       alignas(64) int8_t ok[kBatch];
       core_ppl_aux_tile8(rho_a, t_a, sab_a, zetc, c1, c2, c3, c4,
-                         cc, fv, p0, p1, p2, p3, ok);
+                         cc_v.d, fv_v.d, p0_v.d, p1_v.d, p2_v.d, p3_v.d, ok);
       for (int l = 0; l < nb; ++l) {
         if (__builtin_expect(!ok[l], 0)) {
           const double q = rho_a[l] + zetc;
           const double pi_q = kPi / q;
-          cc[l] = pi_q * std::sqrt(pi_q) * std::exp(-(sab_a[l] + t_a[l] * fv[l]));
+          cc_v.d[l] = pi_q * std::sqrt(pi_q) * std::exp(-(sab_a[l] + t_a[l] * fv_v.d[l]));
         }
       }
 
       /* expder[0..mmax] and binomial combination directly into vrr[0..mmax] */
       Vec8 expd[kOsMaxM + 1];
-      for (int l = 0; l < kBatch; ++l) expd[0].d[l] = cc[l];
+      expd[0] = cc_v;
       for (int m = 1; m <= mmax; ++m) {
-#if defined(__AVX512F__)
-        _mm512_store_pd(expd[m].d,
-                        _mm512_mul_pd(_mm512_load_pd(fv), _mm512_load_pd(expd[m - 1].d)));
-#else
-        for (int l = 0; l < kBatch; ++l) expd[m].d[l] = fv[l] * expd[m - 1].d[l];
-#endif
+        const Vec8 prev = expd[m - 1];
+        Vec8 cur;
+        for (int l = 0; l < kBatch; ++l) cur.d[l] = fv_v.d[l] * prev.d[l];
+        expd[m] = cur;
       }
       const int pmax = nct - 1;
-#if defined(__AVX512F__)
-      const __m512d vp0 = _mm512_load_pd(p0);
-      const __m512d vp1 = _mm512_load_pd(p1);
-      const __m512d vp2 = _mm512_load_pd(p2);
-      const __m512d vp3 = _mm512_load_pd(p3);
       for (int m = 0; m <= mmax; ++m) {
-        __m512d acc = _mm512_fmadd_pd(_mm512_load_pd(expd[m].d), vp0,
-                                      _mm512_load_pd(vrr[m].d));
+        Vec8 acc = vrr[m];
+        const Vec8 e0 = expd[m];
+        for (int l = 0; l < kBatch; ++l) acc.d[l] += e0.d[l] * p0_v.d[l];
         if (pmax >= 1 && m >= 1) {
-          acc = _mm512_fmadd_pd(
-              _mm512_mul_pd(_mm512_set1_pd(static_cast<double>(m)),
-                            _mm512_load_pd(expd[m - 1].d)),
-              vp1, acc);
+          const double c_ij = static_cast<double>(m);
+          const Vec8 e1 = expd[m - 1];
+          for (int l = 0; l < kBatch; ++l) acc.d[l] += (c_ij * e1.d[l]) * p1_v.d[l];
         }
         if (pmax >= 2 && m >= 2) {
           const double c_ij = static_cast<double>(m * (m - 1) / 2);
-          acc = _mm512_fmadd_pd(
-              _mm512_mul_pd(_mm512_set1_pd(c_ij), _mm512_load_pd(expd[m - 2].d)),
-              vp2, acc);
+          const Vec8 e2 = expd[m - 2];
+          for (int l = 0; l < kBatch; ++l) acc.d[l] += (c_ij * e2.d[l]) * p2_v.d[l];
         }
         if (pmax >= 3 && m >= 3) {
           const double c_ij = static_cast<double>(m * (m - 1) * (m - 2) / 6);
-          acc = _mm512_fmadd_pd(
-              _mm512_mul_pd(_mm512_set1_pd(c_ij), _mm512_load_pd(expd[m - 3].d)),
-              vp3, acc);
+          const Vec8 e3 = expd[m - 3];
+          for (int l = 0; l < kBatch; ++l) acc.d[l] += (c_ij * e3.d[l]) * p3_v.d[l];
         }
-        _mm512_store_pd(vrr[m].d, acc);
+        vrr[m] = acc;
       }
-#else
-      for (int m = 0; m <= mmax; ++m) {
-        for (int l = 0; l < kBatch; ++l) {
-          double acc = vrr[m].d[l] + expd[m].d[l] * p0[l];
-          if (pmax >= 1 && m >= 1)
-            acc += static_cast<double>(m) * expd[m - 1].d[l] * p1[l];
-          if (pmax >= 2 && m >= 2)
-            acc += static_cast<double>(m * (m - 1) / 2) * expd[m - 2].d[l] * p2[l];
-          if (pmax >= 3 && m >= 3)
-            acc += static_cast<double>(m * (m - 1) * (m - 2) / 6) * expd[m - 3].d[l] * p3[l];
-          vrr[m].d[l] = acc;
-        }
-      }
-#endif
     }
 
     /* Stage 2: 8-wide Vertical Recurrence [s|c|s](m) -> [a|c|s](m) (or [s|c|b](m)) */
     if (la_max > 0 || lb_max > 0) {
-      const auto &voff = tab.vrr_off[mmax];
-      for (int llr = 1; llr <= mmax; ++llr) {
-        const int m_lim = mmax - llr;
-        for (const VrrStep &st : tab.vrr_steps[llr]) {
-          const Vec8 &pv = p_dir[st.axis];
-          const Vec8 &cv = pci_v[st.axis];
-          Vec8 *dst = vrr + voff[st.ir];
-          const Vec8 *s1 = vrr + voff[st.ir1];
-          if (st.n_m1 == 0) {
-            for (int m = 0; m <= m_lim; ++m)
-              vec8_vrr_step0(pv, cv, s1[m], s1[m + 1], dst[m]);
-          } else {
-            Vec8 aai;
-            const double fn = static_cast<double>(st.n_m1);
-            for (int l = 0; l < kBatch; ++l) aai.d[l] = fn * orho_v.d[l];
-            const Vec8 *s2 = vrr + voff[st.ir2];
-            for (int m = 0; m <= m_lim; ++m)
-              vec8_vrr_step1(pv, cv, aai, s1[m], s1[m + 1], s2[m], s2[m + 1], dst[m]);
-          }
+      for (const FlatVrrStep &st : tab.vrr_flat[mmax]) {
+        const Vec8 pv = p_dir[st.axis];
+        const Vec8 cv = pci_v[st.axis];
+        if (st.n_m1 == 0.0) {
+          vrr_step0_span(pv, cv, vrr + st.s1_off, vrr + st.dst_off, st.m_cnt);
+        } else {
+          Vec8 aai;
+          for (int l = 0; l < kBatch; ++l) aai.d[l] = st.n_m1 * orho_v.d[l];
+          vrr_step1_span(pv, cv, aai, vrr + st.s1_off, vrr + st.s2_off,
+                         vrr + st.dst_off, st.m_cnt);
         }
       }
     }
@@ -368,18 +322,12 @@ int32_t cp2k_mlir_core_ppl_integral(
       for (int ia = 0; ia < nca_m; ++ia) hrr[ia] = vrr[voff[ia]];
 
       const auto &hoff = tab.hrr_col_off[mmax];
-      for (int mb = 1; mb <= lb_max; ++mb) {
-        const int nca_cur = ncoset(mmax - mb);
-        for (const HrrStep &hs : tab.hrr_steps[mb]) {
-          const double abx = -rab[hs.axis];
-          const Vec8 *src_col = hrr + hoff[hs.ibm];
-          Vec8 *dst_col = hrr + hoff[hs.ib];
-          const int ax = hs.axis;
-          for (int ia = 0; ia < nca_cur; ++ia) {
-            const int iap = tab.iiap[ia][ax];
-            vec8_hrr_step(abx, src_col[iap], src_col[ia], dst_col[ia]);
-          }
-        }
+      const auto &hflat = tab.hrr_flat[mmax];
+      const int h_end = tab.hrr_lb_end[mmax][lb_max];
+      for (int si = 0; si < h_end; ++si) {
+        const FlatHrrStep &hs = hflat[si];
+        hrr_col_span(-rab[hs.axis], tab.iiap.data(), hs.axis,
+                     hrr + hs.src_off, hrr + hs.dst_off, hs.nca);
       }
 
       /* Scatter into vab & contract forces directly (zero fs scratch) */
