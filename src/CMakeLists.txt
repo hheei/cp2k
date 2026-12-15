@@ -1893,7 +1893,10 @@ if(CP2K_USE_TRIC)
   target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::tric>)
 endif()
 if(CP2K_USE_MLIR)
-  add_dependencies(cp2k cp2k_mlir_codegen)
+  add_dependencies(cp2k cp2k_mlir_abi)
+  set_property(
+    SOURCE ${CP2K_MLIR_SRCS_CPP}
+    APPEND PROPERTY OBJECT_DEPENDS "${CP2K_MLIR_ABI_HEADER}")
   target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir>)
 endif()
 target_compile_definitions(

@@ -1259,9 +1259,14 @@ if(CP2K_USE_TRIC)
           "    - Target: cp2k::tric (in-tree plugins/tric)\n")
 endif()
 if(CP2K_USE_MLIR)
+  if(CP2K_MLIR_MCPU)
+    set(_cp2k_mlir_mcpu_summary "${CP2K_MLIR_MCPU}")
+  else()
+    set(_cp2k_mlir_mcpu_summary "portable")
+  endif()
   message("  - MLIR\n"
           "    - Target: cp2k::mlir (in-tree mlir/)\n"
-          "    - Schedule Target: ${CP2K_MLIR_TARGET} (mcpu=${CP2K_MLIR_MCPU})\n")
+          "    - Schedule Target: ${CP2K_MLIR_TARGET} (mcpu=${_cp2k_mlir_mcpu_summary})\n")
 endif()
 
 message(

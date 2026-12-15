@@ -49,6 +49,7 @@ class PayloadSpec:
     generator: Optional[str] = None
     builder_fn: Optional[str] = None
     target_aware: bool = False
+    uses_math_ops: bool = False
 
     @property
     def is_production(self) -> bool:
@@ -90,6 +91,7 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "vdw_energy_packed", "cpu_compute_bound", "gpu_compute",
         obj_name="vdw_energy_mlir.o",
         generator="gen_vdw_payloads", builder_fn="build_vdw_energy_packed",
+        uses_math_ops=True,
     ),
     # --- Memory-bound fused streaming & interleaved complex tiles (vdW, XC/PBE, PW) ---
     PayloadSpec("vdw_spline",           "cpu_memory_bound",  "gpu_memory"),
@@ -98,21 +100,25 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "vdw_q0_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="vdw_q0_kernels_mlir.o",
         generator="gen_vdw_payloads", builder_fn="build_vdw_q0_kernels",
+        uses_math_ops=True,
     ),
     PayloadSpec(
         "xc_gga_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="xc_gga_kernels_mlir.o",
         generator="gen_xc_payloads", builder_fn="build_xc_gga_kernels",
+        uses_math_ops=True,
     ),
     PayloadSpec(
         "xc_libxc_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="xc_libxc_kernels_mlir.o",
         generator="gen_xc_payloads", builder_fn="build_xc_libxc_kernels",
+        uses_math_ops=True,
     ),
     PayloadSpec(
         "xc_pbe_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="xc_pbe_kernels_mlir.o",
         generator="gen_pbe_payloads", builder_fn="build_xc_pbe_kernels",
+        uses_math_ops=True,
     ),
     PayloadSpec(
         "pw_kernels", "cpu_memory_bound", "gpu_memory",
@@ -129,12 +135,14 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "ot_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="ot_kernels_mlir.o",
         generator="gen_ot_payloads", builder_fn="build_ot_kernels",
+        uses_math_ops=True,
     ),
     # --- Core pseudopotential auxiliary kernels ---
     PayloadSpec(
         "core_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="core_kernels_mlir.o",
         generator="gen_core_payloads", builder_fn="build_core_kernels",
+        uses_math_ops=True,
     ),
     # --- Masked dynamic-span & per-k1-plane realspace grid kernels ---
     PayloadSpec(
@@ -161,17 +169,43 @@ VERIFY_PAYLOADS: Tuple[PayloadSpec, ...] = PAYLOADS
 PAYLOAD_BY_NAME: Dict[str, PayloadSpec] = {p.name: p for p in PAYLOADS}
 
 
-_CORE_INFRA_DEPS: Tuple[Path, ...] = (
-    PILOT_DIR / "scripts" / "build_mlir_kernels.sh",
-    LIB_DIR / "_find_mlir_python.sh",
-    LIB_DIR / "abi.py",
+ABI_STAMP_NAME = "cp2k_mlir_kernels_abi.h.stamp"
+
+_PAYLOAD_INFRA_DEPS: Tuple[Path, ...] = (
     LIB_DIR / "mlir_ir.py",
-    LIB_DIR / "mlir_math_ops.py",
     LIB_DIR / "schedules.py",
     LIB_DIR / "toolchain.py",
     LIB_DIR / "registry.py",
     LIB_DIR / "compile_mlir.py",
 )
+
+_MATH_OPS_DEP: Path = LIB_DIR / "mlir_math_ops.py"
+
+_CORE_INFRA_DEPS: Tuple[Path, ...] = (
+    PILOT_DIR / "scripts" / "build_mlir_kernels.sh",
+    LIB_DIR / "_find_mlir_python.sh",
+    LIB_DIR / "abi.py",
+    _MATH_OPS_DEP,
+    *_PAYLOAD_INFRA_DEPS,
+)
+
+
+def payload_deps(spec: PayloadSpec) -> List[Path]:
+    """Return minimal source dependencies required to build a single payload."""
+    deps: List[Path] = list(_PAYLOAD_INFRA_DEPS)
+    if spec.uses_math_ops:
+        deps.append(_MATH_OPS_DEP)
+    if spec.generator_path is not None:
+        deps.append(spec.generator_path)
+    elif spec.fixture_path is not None:
+        deps.append(spec.fixture_path)
+    return deps
+
+
+def abi_header_deps() -> List[Path]:
+    """Return source dependencies required to generate the unified C ABI header."""
+    gen_deps = sorted({p.generator_path for p in PRODUCTION_PAYLOADS if p.generator_path is not None})
+    return [LIB_DIR / "abi.py", _MATH_OPS_DEP, *_PAYLOAD_INFRA_DEPS, *gen_deps]
 
 
 def cmake_manifest(ir_dir: Path) -> Tuple[List[Path], List[Path], Path]:
@@ -180,6 +214,17 @@ def cmake_manifest(ir_dir: Path) -> Tuple[List[Path], List[Path], Path]:
     gen_deps = sorted({p.generator_path for p in PRODUCTION_PAYLOADS if p.generator_path is not None})
     deps = list(_CORE_INFRA_DEPS) + gen_deps
     return objs, deps, ir_dir / ABI_HEADER_NAME
+
+
+def cmake_per_payload_manifest(
+    ir_dir: Path,
+) -> Tuple[List[Tuple[str, Path, List[Path]]], Path, Path, List[Path]]:
+    """Return per-payload (name, obj_path, deps) entries plus ABI header, stamp, and deps."""
+    entries: List[Tuple[str, Path, List[Path]]] = []
+    for p in PRODUCTION_PAYLOADS:
+        if p.obj_name is not None:
+            entries.append((p.name, ir_dir / p.obj_name, payload_deps(p)))
+    return entries, ir_dir / ABI_HEADER_NAME, ir_dir / ABI_STAMP_NAME, abi_header_deps()
 
 
 def verify_registry() -> None:

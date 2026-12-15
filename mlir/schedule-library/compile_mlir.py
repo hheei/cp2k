@@ -10,10 +10,12 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+import hashlib
 import multiprocessing
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Dict, List, Optional
@@ -31,9 +33,76 @@ from registry import (
     PRODUCTION_PAYLOADS,
     VERIFY_PAYLOADS,
     cmake_manifest,
+    cmake_per_payload_manifest,
     verify_registry,
 )
 from toolchain import PORTABLE_TARGET_MCPU, Toolchain, discover_toolchain, resolve_target_and_mcpu
+
+AOT_CACHE_SCHEMA = "cp2k-mlir-aot-v1"
+
+
+def _write_text_if_changed(path: Path, content: str) -> bool:
+    """Write UTF-8 text atomically only if content differs; preserves mtime when unchanged."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return False
+        except OSError:
+            pass
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+    return True
+
+
+def _resolve_cache_dir(explicit: Optional[Path]) -> Optional[Path]:
+    raw = str(explicit) if explicit is not None else os.environ.get("CP2K_MLIR_CACHE_DIR", "")
+    raw = raw.strip()
+    if not raw or raw.lower() in ("0", "off", "false", "none"):
+        return None
+    return Path(raw).expanduser()
+
+
+def _copy_atomic(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _compute_aot_cache_key(
+    *,
+    tc: Toolchain,
+    payload_name: str,
+    target_name: str,
+    eff_mcpu: Optional[str],
+    pipeline: str,
+    input_mlir: str,
+    schedule_mlir: str,
+    lower_pipeline: str,
+    buf_pipeline: str,
+    opt_flags: List[str],
+    llc_flags: List[str],
+) -> str:
+    h = hashlib.sha256()
+    for part in (
+        AOT_CACHE_SCHEMA,
+        tc.version_summary(),
+        payload_name,
+        target_name,
+        eff_mcpu or "",
+        pipeline,
+        buf_pipeline,
+        lower_pipeline,
+        " ".join(opt_flags),
+        " ".join(llc_flags),
+        input_mlir,
+        schedule_mlir,
+    ):
+        h.update(part.encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 def count_ops(mod, op_name: str) -> int:
@@ -99,6 +168,7 @@ class CompileResult:
     vec_hits: int
     gpu_entries: int = 0
     gpu_fp64_ops: int = 0
+    cache_hit: bool = False
 
 
 def compile_one(
@@ -110,6 +180,8 @@ def compile_one(
     emit_obj: bool = False,
     obj_dir: Optional[Path] = None,
     dump_ir: bool = True,
+    verify_asm: bool = True,
+    cache_dir: Optional[Path] = None,
     verbose: bool = False,
 ) -> CompileResult:
     import mlir.ir as ir
@@ -131,6 +203,12 @@ def compile_one(
     env = tc.env()
     out_dir.mkdir(parents=True, exist_ok=True)
     active_pipeline = spec.cpu_pipeline if tgt.kind == "cpu" else spec.gpu_pipeline
+    eff_mcpu = mcpu if mcpu else None
+    cache_obj: Optional[Path] = None
+    out_obj: Optional[Path] = None
+    if emit_obj:
+        assert spec.obj_name is not None
+        out_obj = (obj_dir or out_dir.parent) / spec.obj_name
 
     if verbose:
         print(
@@ -148,12 +226,38 @@ def compile_one(
             mod = ir.Module.parse(spec.fixture_path.read_text())
         assert mod.operation.verify()
         validate_payload_contract(mod, active_pipeline)
-        if dump_ir:
-            (out_dir / "00_input.mlir").write_text(str(mod))
 
         if tgt.kind == "cpu":
             pipeline = spec.cpu_pipeline
             smod, seqs = build_schedule_module(pipeline, tgt)
+            lower_pipe = cpu_llvm_lowering_pipeline(tgt)
+
+            if emit_obj and cache_dir is not None and out_obj is not None and not verify_asm:
+                key = _compute_aot_cache_key(
+                    tc=tc,
+                    payload_name=payload_name,
+                    target_name=target_name,
+                    eff_mcpu=eff_mcpu,
+                    pipeline=pipeline,
+                    input_mlir=str(mod),
+                    schedule_mlir=str(smod),
+                    lower_pipeline=lower_pipe,
+                    buf_pipeline=CPU_BUFFER_ELIM_PIPELINE,
+                    opt_flags=list(tgt.opt_flags(eff_mcpu)),
+                    llc_flags=list(tgt.llc_flags(eff_mcpu, obj=True)),
+                )
+                cache_obj = cache_dir / key[:2] / f"{payload_name}_{key}.o"
+                if cache_obj.is_file() and cache_obj.stat().st_size > 0:
+                    _copy_atomic(cache_obj, out_obj)
+                    if verbose:
+                        print(f"  [cache hit] {payload_name} -> {cache_obj}", file=sys.stderr, flush=True)
+                    return CompileResult(
+                        payload_name, pipeline, target_name, 0, 0, 0, 0, cache_hit=True
+                    )
+
+            if dump_ir:
+                (out_dir / "00_input.mlir").write_text(str(mod))
+
             tinterp.apply_named_sequence(mod, seqs["stage1_fuse_and_tile"], smod)
             PassManager.parse("builtin.module(canonicalize,cse)").run(mod.operation)
             if dump_ir:
@@ -177,11 +281,13 @@ def compile_one(
                     f"Unexpected memref.alloc ({allocs}) in {payload_name}/{target_name}"
                 )
 
-            PassManager.parse(cpu_llvm_lowering_pipeline(tgt)).run(mod.operation)
+            PassManager.parse(lower_pipe).run(mod.operation)
             assert mod.operation.verify()
             llvm_mlir = out_dir / "04_llvm.mlir"
             llvm_mlir.write_text(str(mod))
         else:
+            if dump_ir:
+                (out_dir / "00_input.mlir").write_text(str(mod))
             pipeline, allocs = "gpu_fused_compute", 0
             smod, seqs = build_schedule_module(spec.gpu_pipeline, tgt)
             tinterp.apply_named_sequence(mod, seqs["stage1_gpu"], smod)
@@ -194,19 +300,28 @@ def compile_one(
     raw_ll = out_dir / "05_raw.ll"
     opt_ll = out_dir / "05_opt.ll"
     asm_path = out_dir / ("06_native.s" if emit_obj else f"06_out.{tgt.asm_ext}")
-    eff_mcpu = mcpu if mcpu else None
     _run([tc.mlir_translate, "--mlir-to-llvmir", str(llvm_mlir), "-o", str(raw_ll)], env, verbose=verbose)
     _run([tc.opt, *tgt.opt_flags(eff_mcpu), "-S", str(raw_ll), "-o", str(opt_ll)], env, verbose=verbose)
-    _run([tc.llc, *tgt.llc_flags(eff_mcpu, obj=False), str(opt_ll), "-o", str(asm_path)], env, verbose=verbose)
 
     mallocs = len(re.findall(r"\bmalloc\b|\bmemrefCopy\b", opt_ll.read_text()))
     if tgt.kind == "cpu" and mallocs != 0:
         raise RuntimeError(f"Unexpected malloc/memrefCopy ({mallocs}) in {opt_ll}")
-    if emit_obj:
-        assert spec.obj_name is not None
-        out_obj = (obj_dir or out_dir.parent) / spec.obj_name
-        _run([tc.llc, *tgt.llc_flags(eff_mcpu, obj=True), str(opt_ll), "-o", str(out_obj)], env, verbose=verbose)
 
+    if emit_obj:
+        assert out_obj is not None
+        out_obj.parent.mkdir(parents=True, exist_ok=True)
+        tmp_obj = out_obj.with_name(f".{out_obj.name}.tmp.{os.getpid()}")
+        _run([tc.llc, *tgt.llc_flags(eff_mcpu, obj=True), str(opt_ll), "-o", str(tmp_obj)], env, verbose=verbose)
+        os.replace(tmp_obj, out_obj)
+        if cache_obj is not None:
+            try:
+                _copy_atomic(out_obj, cache_obj)
+            except OSError:
+                pass
+        if not verify_asm:
+            return CompileResult(payload_name, pipeline, target_name, allocs, mallocs, 0, 0)
+
+    _run([tc.llc, *tgt.llc_flags(eff_mcpu, obj=False), str(opt_ll), "-o", str(asm_path)], env, verbose=verbose)
     asm_txt = asm_path.read_text()
     asm_lines = asm_txt.count("\n")
     if tgt.kind == "cpu":
@@ -232,7 +347,9 @@ def _worker(task: tuple) -> CompileResult:
             emit_obj=task[4],
             obj_dir=Path(task[5]) if task[5] else None,
             dump_ir=task[6],
-            verbose=task[7],
+            verify_asm=task[7],
+            cache_dir=Path(task[8]) if task[8] else None,
+            verbose=task[9],
         )
     except (RuntimeError, ValueError, KeyError, FileNotFoundError, TypeError):
         raise
@@ -241,7 +358,7 @@ def _worker(task: tuple) -> CompileResult:
 
 
 def _run_tasks(tasks: List[tuple], jobs: int) -> List[CompileResult]:
-    if jobs == 1:
+    if jobs == 1 or len(tasks) <= 1:
         return [_worker(t) for t in tasks]
     with ProcessPoolExecutor(
         max_workers=min(jobs, len(tasks)),
@@ -265,9 +382,20 @@ def cmd_build(args: argparse.Namespace) -> None:
     verify_registry()
     tc = discover_toolchain()
     eff_target, eff_mcpu = resolve_target_and_mcpu(args.target, args.mcpu)
+    cache_dir = _resolve_cache_dir(args.cache_dir)
     if args.verbose:
         _print_toolchain_banner(tc)
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.payload:
+        selected = []
+        for pname in args.payload:
+            if pname not in PAYLOAD_BY_NAME or not PAYLOAD_BY_NAME[pname].is_production:
+                valid = ", ".join(p.name for p in PRODUCTION_PAYLOADS)
+                raise ValueError(f"Unknown production MLIR payload '{pname}' (valid: {valid})")
+            selected.append(PAYLOAD_BY_NAME[pname])
+    else:
+        selected = list(PRODUCTION_PAYLOADS)
+
     tasks = [
         (
             p.name,
@@ -277,22 +405,29 @@ def cmd_build(args: argparse.Namespace) -> None:
             True,
             str(args.out_dir),
             not args.no_dump_ir,
+            not args.no_asm_verify,
+            str(cache_dir) if cache_dir is not None else None,
             args.verbose,
         )
-        for p in PRODUCTION_PAYLOADS
+        for p in selected
     ]
     results = _run_tasks(tasks, args.jobs)
-    from abi import generate_abi_header
+    abi_suffix = ""
+    if not args.skip_abi_header:
+        from abi import generate_abi_header
 
-    abi_header_path = args.out_dir / ABI_HEADER_NAME
-    abi_header_path.write_text(generate_abi_header(eff_target))
-    objs = ", ".join(p.obj_name for p in PRODUCTION_PAYLOADS if p.obj_name)
+        abi_header_path = args.out_dir / ABI_HEADER_NAME
+        changed = _write_text_if_changed(abi_header_path, generate_abi_header(eff_target))
+        abi_suffix = f" + {ABI_HEADER_NAME} ({'updated' if changed else 'unchanged'})"
+    objs = ", ".join(p.obj_name for p in selected if p.obj_name)
+    hits = sum(1 for r in results if r.cache_hit)
+    cache_note = f", cache_hits={hits}/{len(results)}" if cache_dir is not None else ""
     mcpu_label = eff_mcpu or PORTABLE_TARGET_MCPU.get(eff_target) or "portable"
     target_label = f"{eff_target} (auto)" if args.target == "auto" else eff_target
     print(
         f"Built MLIR Python AOT objects in {args.out_dir} "
         f"(target={target_label}, mcpu={mcpu_label}, toolchain={tc.prefix_label}, "
-        f"{len(results)} modules + {ABI_HEADER_NAME}, 0 allocs): {objs}"
+        f"{len(results)} modules{abi_suffix}, 0 allocs{cache_note}): {objs}"
     )
 
 
@@ -311,6 +446,8 @@ def cmd_verify(args: argparse.Namespace) -> None:
             False,
             None,
             True,
+            True,
+            None,
             args.verbose,
         )
         for p in VERIFY_PAYLOADS
@@ -337,6 +474,16 @@ def cmd_verify(args: argparse.Namespace) -> None:
 
 def cmd_manifest(args: argparse.Namespace) -> None:
     verify_registry()
+    if args.per_payload:
+        entries, abi_header, abi_stamp, abi_deps = cmake_per_payload_manifest(args.ir_dir)
+        for name, obj, deps in entries:
+            print(f"PAYLOAD:{name}|{obj}")
+            for d in deps:
+                print(f"PDEP:{name}|{d}")
+        print(f"ABI_HEADER:{abi_header}|{abi_stamp}")
+        for d in abi_deps:
+            print(f"ADEP:{d}")
+        return
     objs, deps, abi_header = cmake_manifest(args.ir_dir)
     for p in objs:
         print(f"OBJ:{p}")
@@ -354,8 +501,14 @@ def cmd_abi_header(args: argparse.Namespace) -> None:
     if args.out is None:
         print(content, end="")
     else:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(content)
+        changed = _write_text_if_changed(args.out, content)
+        if args.stamp is not None:
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            args.stamp.parent.mkdir(parents=True, exist_ok=True)
+            args.stamp.write_text(
+                f"target={eff_target}\nsha256={digest}\nchanged={int(changed)}\n",
+                encoding="utf-8",
+            )
 
 
 def main() -> None:
@@ -364,7 +517,7 @@ def main() -> None:
     dj = min(8, os.cpu_count() or 1)
     default_verify_dir = LIB_DIR.parent.parent / "tmp" / "mlir-verify"
 
-    pb = sub.add_parser("build", help="AOT compile all production CP2K MLIR object files")
+    pb = sub.add_parser("build", help="AOT compile production CP2K MLIR object files")
     pb.add_argument("--out-dir", type=Path, required=True)
     pb.add_argument("--target", default="auto", choices=["auto", "x86_avx512", "x86_avx2", "arm_sve"])
     pb.add_argument(
@@ -372,8 +525,12 @@ def main() -> None:
         default="",
         help="Optional LLVM -mcpu override (empty = portable target ISA: x86-64-v4/x86-64-v3/+sve; e.g. native, znver5, sapphirerapids)",
     )
+    pb.add_argument("--payload", action="append", default=[], help="Compile only named production payload(s) (repeatable)")
     pb.add_argument("--jobs", "-j", type=int, default=dj)
     pb.add_argument("--no-dump-ir", action="store_true")
+    pb.add_argument("--no-asm-verify", action="store_true", help="Skip secondary text-assembly llc pass when emitting .o")
+    pb.add_argument("--skip-abi-header", action="store_true", help="Do not generate cp2k_mlir_kernels_abi.h")
+    pb.add_argument("--cache-dir", type=Path, default=None, help="Optional content-addressed AOT .o cache directory")
     pb.add_argument("--verbose", "-v", action="store_true", help="Print toolchain, commands, and LLVM diagnostics")
     pb.set_defaults(func=cmd_build)
 
@@ -385,10 +542,12 @@ def main() -> None:
 
     pm = sub.add_parser("manifest", help="Emit CMake OBJS, DEPS, and ABI HEADER derived from registry.py")
     pm.add_argument("--ir-dir", type=Path, required=True)
+    pm.add_argument("--per-payload", action="store_true", help="Emit per-payload dependency manifest for incremental CMake builds")
     pm.set_defaults(func=cmd_manifest)
 
     pa = sub.add_parser("abi-header", help="Generate internal C ABI header for all production MLIR kernels")
     pa.add_argument("--out", type=Path, default=None, help="Output header path (defaults to stdout)")
+    pa.add_argument("--stamp", type=Path, default=None, help="Optional stamp file always updated so Ninja restat prunes unchanged header rebuilds")
     pa.add_argument("--target", default="auto", choices=["auto", "x86_avx512", "x86_avx2", "arm_sve"])
     pa.set_defaults(func=cmd_abi_header)
 

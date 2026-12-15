@@ -18,7 +18,15 @@ set(CP2K_MLIR_MCPU
 set(_default_mlir_python "")
 if(DEFINED ENV{MLIR_PYTHON} AND EXISTS "$ENV{MLIR_PYTHON}")
   set(_default_mlir_python "$ENV{MLIR_PYTHON}")
-else()
+elseif(DEFINED ENV{CONDA_PREFIX} AND EXISTS "$ENV{CONDA_PREFIX}/bin/python3")
+  file(GLOB _conda_mlir_pkg "$ENV{CONDA_PREFIX}/lib/python*/site-packages/mlir")
+  if(_conda_mlir_pkg)
+    set(_default_mlir_python "$ENV{CONDA_PREFIX}/bin/python3")
+  endif()
+elseif(DEFINED ENV{PIXI_PROJECT_ROOT} AND EXISTS "$ENV{PIXI_PROJECT_ROOT}/.pixi/envs/default/bin/python3")
+  set(_default_mlir_python "$ENV{PIXI_PROJECT_ROOT}/.pixi/envs/default/bin/python3")
+endif()
+if(NOT _default_mlir_python)
   set(_search_dir "${CMAKE_CURRENT_SOURCE_DIR}")
   while(TRUE)
     set(_cand "${_search_dir}/dependencies/mlir-20-python/.pixi/envs/default/bin/python3")
@@ -46,53 +54,37 @@ set(CP2K_MLIR_TOOLCHAIN_BIN
 set(CP2K_MLIR_ROOT
     "$ENV{MLIR_ROOT}"
     CACHE PATH "Optional self-contained LLVM/MLIR 20 root prefix; auto-discovered when empty")
+set(CP2K_MLIR_CACHE_DIR
+    "$ENV{CP2K_MLIR_CACHE_DIR}"
+    CACHE PATH "Optional content-addressed MLIR AOT .o cache directory (empty disables caching)")
 
-# Derive AOT object outputs and generator dependencies from the single payload registry (`registry.py`).
+# Derive per-payload AOT object outputs, dependencies, and content-stable ABI header from `registry.py`.
 set(_mlir_compiler_py "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/compile_mlir.py")
 set(_mlir_registry_py "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/registry.py")
-set(_mlir_build_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_mlir_kernels.sh")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_mlir_registry_py}")
 
 set(_mlir_ir_dir "${CMAKE_CURRENT_BINARY_DIR}/ir")
 execute_process(
-  COMMAND "${CP2K_MLIR_PYTHON}" "${_mlir_compiler_py}" manifest --ir-dir "${_mlir_ir_dir}"
+  COMMAND "${CP2K_MLIR_PYTHON}" "${_mlir_compiler_py}" manifest --per-payload --ir-dir "${_mlir_ir_dir}"
   OUTPUT_VARIABLE _mlir_manifest_out
   RESULT_VARIABLE _mlir_manifest_rc
   OUTPUT_STRIP_TRAILING_WHITESPACE
 )
 if(NOT _mlir_manifest_rc EQUAL 0)
   message(FATAL_ERROR
-    "Failed to query MLIR payload manifest via '${CP2K_MLIR_PYTHON} ${_mlir_compiler_py} manifest'. "
+    "Failed to query MLIR payload manifest via '${CP2K_MLIR_PYTHON} ${_mlir_compiler_py} manifest --per-payload'. "
     "Provision mlir/toolchain/pixi.toml or set -DCP2K_MLIR_PYTHON=...")
 endif()
 
-set(_mlir_objs "")
-set(_mlir_deps "")
-set(_mlir_abi_header "")
-string(REGEX REPLACE "\r?\n" ";" _mlir_manifest_lines "${_mlir_manifest_out}")
-foreach(_line IN LISTS _mlir_manifest_lines)
-  if(_line MATCHES "^OBJ:(.+)$")
-    list(APPEND _mlir_objs "${CMAKE_MATCH_1}")
-  elseif(_line MATCHES "^DEP:(.+)$")
-    list(APPEND _mlir_deps "${CMAKE_MATCH_1}")
-  elseif(_line MATCHES "^HEADER:(.+)$")
-    set(_mlir_abi_header "${CMAKE_MATCH_1}")
-  endif()
-endforeach()
-if(NOT _mlir_objs)
-  message(FATAL_ERROR "MLIR payload manifest returned no AOT object files.")
-endif()
-
-set(_mlir_env_args
-  "MLIR_PYTHON=${CP2K_MLIR_PYTHON}"
-  "TARGET=${CP2K_MLIR_TARGET}"
-  "MCPU=${CP2K_MLIR_MCPU}"
-)
+set(_mlir_env_args "PYTHONDONTWRITEBYTECODE=1")
 if(CP2K_MLIR_TOOLCHAIN_BIN)
   list(APPEND _mlir_env_args "MLIR_TOOLCHAIN_BIN=${CP2K_MLIR_TOOLCHAIN_BIN}")
 endif()
 if(CP2K_MLIR_ROOT)
   list(APPEND _mlir_env_args "MLIR_ROOT=${CP2K_MLIR_ROOT}")
+endif()
+if(CP2K_MLIR_CACHE_DIR)
+  list(APPEND _mlir_env_args "CP2K_MLIR_CACHE_DIR=${CP2K_MLIR_CACHE_DIR}")
 endif()
 
 if(CP2K_MLIR_MCPU)
@@ -101,17 +93,73 @@ else()
   set(_mlir_mcpu_label "portable")
 endif()
 
+set(_mlir_payload_names "")
+set(_mlir_objs "")
+set(_mlir_abi_header "")
+set(_mlir_abi_stamp "")
+set(_mlir_abi_deps "")
+string(REGEX REPLACE "\r?\n" ";" _mlir_manifest_rows "${_mlir_manifest_out}")
+foreach(_row IN LISTS _mlir_manifest_rows)
+  if(_row MATCHES "^PAYLOAD:([^|]+)\\|(.+)$")
+    set(_p_name "${CMAKE_MATCH_1}")
+    set(_p_obj "${CMAKE_MATCH_2}")
+    list(APPEND _mlir_payload_names "${_p_name}")
+    set(_mlir_obj_${_p_name} "${_p_obj}")
+    set(_mlir_deps_${_p_name} "")
+    list(APPEND _mlir_objs "${_p_obj}")
+  elseif(_row MATCHES "^PDEP:([^|]+)\\|(.+)$")
+    list(APPEND _mlir_deps_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+  elseif(_row MATCHES "^ABI_HEADER:([^|]+)\\|(.+)$")
+    set(_mlir_abi_header "${CMAKE_MATCH_1}")
+    set(_mlir_abi_stamp "${CMAKE_MATCH_2}")
+  elseif(_row MATCHES "^ADEP:(.+)$")
+    list(APPEND _mlir_abi_deps "${CMAKE_MATCH_1}")
+  endif()
+endforeach()
+if(NOT _mlir_objs OR NOT _mlir_abi_header)
+  message(FATAL_ERROR "MLIR per-payload manifest returned incomplete outputs.")
+endif()
+
+foreach(_p_name IN LISTS _mlir_payload_names)
+  set(_p_obj "${_mlir_obj_${_p_name}}")
+  set(_p_deps "${_mlir_deps_${_p_name}}")
+  add_custom_command(
+    OUTPUT "${_p_obj}"
+    COMMAND ${CMAKE_COMMAND} -E env
+            ${_mlir_env_args}
+            "${CP2K_MLIR_PYTHON}" "${_mlir_compiler_py}" build
+            --out-dir "${_mlir_ir_dir}"
+            --target "${CP2K_MLIR_TARGET}"
+            --mcpu "${CP2K_MLIR_MCPU}"
+            --payload "${_p_name}"
+            --jobs 1
+            --no-dump-ir
+            --no-asm-verify
+            --skip-abi-header
+    DEPENDS ${_p_deps}
+    COMMENT "AOT compiling MLIR payload ${_p_name} (target=${CP2K_MLIR_TARGET}, mcpu=${_mlir_mcpu_label})"
+    VERBATIM
+  )
+endforeach()
+
+# Content-stable ABI header generation: always updates the stamp so Ninja restat=1 keeps
+# no-op builds clean while leaving the header mtime untouched when declarations are unchanged.
 add_custom_command(
-  OUTPUT ${_mlir_objs} ${_mlir_abi_header}
+  OUTPUT "${_mlir_abi_header}" "${_mlir_abi_stamp}"
   COMMAND ${CMAKE_COMMAND} -E env
           ${_mlir_env_args}
-          bash "${_mlir_build_script}" "${_mlir_ir_dir}"
-  DEPENDS ${_mlir_deps}
-  COMMENT "AOT compiling CP2K MLIR kernels (vdW, XC/PBE, Grid, PW, Linalg, OT, Core PP) via MLIR Python bindings (target=${CP2K_MLIR_TARGET}, mcpu=${_mlir_mcpu_label})"
+          "${CP2K_MLIR_PYTHON}" "${_mlir_compiler_py}" abi-header
+          --target "${CP2K_MLIR_TARGET}"
+          --out "${_mlir_abi_header}"
+          --stamp "${_mlir_abi_stamp}"
+  DEPENDS ${_mlir_abi_deps}
+  COMMENT "Checking/updating CP2K MLIR C ABI header (target=${CP2K_MLIR_TARGET})"
   VERBATIM
 )
 
-add_custom_target(cp2k_mlir_codegen DEPENDS ${_mlir_objs} ${_mlir_abi_header})
+add_custom_target(cp2k_mlir_abi DEPENDS "${_mlir_abi_header}" "${_mlir_abi_stamp}")
+add_custom_target(cp2k_mlir_codegen DEPENDS ${_mlir_objs} "${_mlir_abi_header}" "${_mlir_abi_stamp}")
+set(CP2K_MLIR_ABI_HEADER "${_mlir_abi_header}" PARENT_SCOPE)
 
 set_source_files_properties(
   ${_mlir_objs}
@@ -120,12 +168,19 @@ set_source_files_properties(
     EXTERNAL_OBJECT TRUE
 )
 
+set_source_files_properties(
+  csrc/cp2k_mlir_vdw_bridge.cpp
+  csrc/cp2k_mlir_grid_bridge.cpp
+  PROPERTIES
+    OBJECT_DEPENDS "${_mlir_abi_header}"
+)
+
 add_library(cp2k_mlir STATIC
   csrc/cp2k_mlir_vdw_bridge.cpp
   csrc/cp2k_mlir_grid_bridge.cpp
   ${_mlir_objs}
 )
-add_dependencies(cp2k_mlir cp2k_mlir_codegen)
+add_dependencies(cp2k_mlir cp2k_mlir_abi)
 add_library(cp2k::mlir ALIAS cp2k_mlir)
 
 set_target_properties(cp2k_mlir PROPERTIES
