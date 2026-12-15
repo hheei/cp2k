@@ -22,7 +22,7 @@ If system libraries, HPC environment modules, Spack views, or worktree-local `..
 ./tools/cp2k-dev install --prefix ../install
 ```
 
-To enable optional MLIR AOT acceleration, add `--mlir --setup-mlir` (provisions the locked [mlir/toolchain/pixi.toml](./mlir/toolchain/pixi.toml) environment once outside git worktrees). See [docs/development/developer-build-guide.md](./docs/development/developer-build-guide.md) for fast linker (`mold`/`lld`), `ccache`, Fortran/MLIR incremental caching, HPC modules, and release bundling details.
+To enable optional MLIR AOT acceleration, add `--mlir --setup-mlir` (provisions the locked [mlir/toolchain/pixi.toml](./mlir/toolchain/pixi.toml) environment once outside git worktrees; add `--mlir-mcpu native` for hardware-specific local workstation tuning). See [docs/development/developer-build-guide.md](./docs/development/developer-build-guide.md) for fast linker (`mold`/`lld`), `ccache`, Fortran/MLIR incremental caching, and HPC module reuse.
 
 ### Method 2: `make_cp2k.sh` (Full Spack dependency stack + binary cache)
 

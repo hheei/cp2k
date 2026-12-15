@@ -1,19 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Orthogonal CMake configure, Pixi MLIR bootstrap, install, and optional release bundling."""
+"""Orthogonal CMake configure, Pixi MLIR bootstrap, and local install helpers."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
-import platform
 import shlex
 import shutil
 import subprocess
-import tarfile
-import tempfile
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .env_doctor import collect_doctor_report
@@ -316,79 +311,6 @@ def run_configure(
     return res.returncode
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(1 << 16)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def create_release_bundle(
-    install_root: Path,
-    archive_path: Path,
-    *,
-    metadata: Mapping[str, Any],
-) -> Dict[str, Any]:
-    """Package an installed CP2K prefix into a reproducible archive with manifest and SHA-256."""
-    archive_path = archive_path.expanduser().resolve()
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-    bundle_name = archive_path.name
-    for suffix in (".tar.zst", ".tar.gz", ".tgz", ".tar.xz"):
-        if bundle_name.endswith(suffix):
-            bundle_name = bundle_name[: -len(suffix)]
-            break
-
-    manifest_path = install_root / "BUILD_MANIFEST.json"
-    manifest = {
-        "schema": "cp2k-release-bundle-v1",
-        "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "arch": platform.machine(),
-        "system": platform.system().lower(),
-        **metadata,
-    }
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-    # Compute SHA256SUMS for all regular files inside install_root
-    sums: List[str] = []
-    for p in sorted(install_root.rglob("*")):
-        if p.is_file() and p.name != "SHA256SUMS.txt":
-            rel = p.relative_to(install_root).as_posix()
-            sums.append(f"{_sha256_file(p)}  {rel}")
-    (install_root / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
-
-    if archive_path.name.endswith(".tar.zst"):
-        zstd_exe = shutil.which("zstd")
-        tar_exe = shutil.which("tar")
-        if not zstd_exe or not tar_exe:
-            raise RuntimeError("Creating .tar.zst bundle requires 'tar' and 'zstd' on PATH (or use .tar.gz).")
-        with tempfile.TemporaryDirectory(prefix="cp2k-bundle-") as td:
-            stage = Path(td) / bundle_name
-            os.symlink(install_root.resolve(), stage)
-            res = subprocess.run(
-                [tar_exe, "-C", td, "-h", "--zstd", "-cf", str(archive_path), bundle_name],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"tar --zstd failed: {res.stderr.strip()}")
-    else:
-        mode = "w:xz" if archive_path.name.endswith(".tar.xz") else "w:gz"
-        with tarfile.open(archive_path, mode) as tf:
-            tf.add(install_root, arcname=bundle_name)
-
-    return {
-        "archive": str(archive_path),
-        "size_bytes": archive_path.stat().st_size,
-        "sha256": _sha256_file(archive_path),
-        "files_hashed": len(sums),
-        "manifest": manifest,
-    }
-
-
 def run_install(
     repo: Path,
     build_dir: Path,
@@ -399,14 +321,12 @@ def run_install(
     skip_build: bool = False,
     all_targets: bool = False,
     verify: bool = True,
-    bundle_path: Optional[Path] = None,
     dry_run: bool = False,
     as_json: bool = False,
-    build_metadata: Optional[Mapping[str, Any]] = None,
     lock_ctx_factory: Optional[Callable[[Path], Any]] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> int:
-    """Build (optional), install via `cmake --install`, verify binary, and optionally bundle."""
+    """Build (optional), install via `cmake --install`, and verify installed binary."""
     prefix = prefix.expanduser().resolve()
     build_targets = [] if all_targets else ["cp2k-bin"]
     build_cmd = ["cmake", "--build", str(build_dir), "--parallel", str(jobs)]
@@ -422,18 +342,15 @@ def run_install(
         "skip_build": skip_build,
         "build_command": None if skip_build else build_cmd,
         "install_command": install_cmd,
-        "bundle": str(bundle_path.expanduser().resolve()) if bundle_path else None,
     }
     if dry_run:
         if as_json:
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
-            print(f"=== cp2k-dev install (dry-run) ===")
+            print("=== cp2k-dev install (dry-run) ===")
             if not skip_build:
                 print(f"Build:   {_fmt_cmd(build_cmd)}")
             print(f"Install: {_fmt_cmd(install_cmd)}")
-            if bundle_path:
-                print(f"Bundle:  {bundle_path.expanduser().resolve()}")
         return 0
 
     run_env = dict(env if env is not None else os.environ)
@@ -473,23 +390,11 @@ def run_install(
             print(f"[cp2k-dev] ERROR: installed binary verification failed: {installed_bin}", flush=True)
             return res_v.returncode or 1
 
-    bundle_info = None
-    if bundle_path is not None:
-        meta = dict(build_metadata or {})
-        if version_line:
-            meta["cp2k_version_banner"] = version_line
-        bundle_info = create_release_bundle(prefix, bundle_path, metadata=meta)
-
-    payload.update({"verified": verified, "version_line": version_line, "bundle_info": bundle_info})
+    payload.update({"verified": verified, "version_line": version_line})
     if as_json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         print(f"[cp2k-dev] Installed CP2K to {prefix} (binary={installed_bin}, verified={verified})")
-        if bundle_info:
-            print(
-                f"[cp2k-dev] Bundle created: {bundle_info['archive']} "
-                f"({bundle_info['size_bytes'] / (1024 * 1024):.1f} MiB, sha256={bundle_info['sha256'][:16]}...)"
-            )
         print(
             f"  export PATH=\"{prefix / 'bin'}:$PATH\"\n"
             f"  export CP2K_DATA_DIR=\"{prefix / 'share' / 'cp2k' / 'data'}\""

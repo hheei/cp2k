@@ -1,6 +1,8 @@
 # Build System, Incremental Compilation, & Developer Experience
 
-Technical reference for CP2K's build-performance architecture, orthogonal configuration model, dependency reuse across environments, and GitHub Actions CI/release workflows.
+Technical reference for CP2K's build-performance architecture, orthogonal configuration model, dependency reuse across environments, and lightweight GitHub Actions CI.
+
+> **Scope boundaries**: This fork retains **single-target AOT compilation** and **hardware-specific local builds** alongside dependency binary caches (Spack buildcaches, Pixi lockfiles, CI dependency caches) and compiler/AOT caches (`ccache`/`sccache`, `CP2K_MLIR_CACHE_DIR`). Prebuilt CP2K binary distribution, kernel multiversioning, runtime ISA dispatch, and JIT compilation are intentionally deferred.
 
 ## 1. Measured Build-Performance Baseline & Improvements
 
@@ -35,7 +37,7 @@ Configuration dimensions remain orthogonal—reusing native CMake options and ex
 | **Compiler Cache** | `CP2K_COMPILER_CACHE=auto\|ON\|OFF` | `auto` enables `ccache`/`sccache` for C/C++ when `CMAKE_{C,CXX}_COMPILER_LAUNCHER` and `CCACHE_DISABLE` are unset. |
 | **Fortran / Dependency Graph** | `CP2K_FYPP_SKIP_PLAIN=ON\|OFF`, `CP2K_OPTIMIZE_DEPENDENCIES=ON\|OFF`, `CP2K_LINK_DEPENDS_NO_SHARED=ON\|OFF` | All `ON` by default; `CP2K_FYPP_SKIP_PLAIN` routes only files containing `#:`, `$:`, `@:`, `${`, `@{`, or leading `#!` through `fypp`. |
 | **Resource-Aware Ninja Pools** | `CP2K_LINK_JOBS=auto\|<N>\|0`, `CP2K_COMPILE_JOBS=0\|<N>` | `CP2K_LINK_JOBS=auto` caps concurrent links to `1` (<16 GiB RAM) or `2` (>=16 GiB) via `CMAKE_JOB_POOLS`. |
-| **MLIR AOT & Caching** | `CP2K_USE_MLIR=OFF\|ON`, `CP2K_MLIR_TARGET=auto\|x86_avx512\|x86_avx2\|arm_sve`, `CP2K_MLIR_MCPU=""`, `CP2K_MLIR_CACHE_DIR` | Opt-in (`OFF` default); when `ON`, compiles only dirty payloads in parallel under Ninja and preserves `cp2k_mlir_kernels_abi.h` mtime when declarations are unchanged. |
+| **MLIR AOT & Caching** | `CP2K_USE_MLIR=OFF\|ON`, `CP2K_MLIR_TARGET=auto\|x86_avx512\|x86_avx2\|arm_sve`, `CP2K_MLIR_MCPU=""` (or `native` for workstation tuning), `CP2K_MLIR_CACHE_DIR` | Single-target AOT (`OFF` default); when `ON`, compiles only dirty payloads in parallel under Ninja and preserves `cp2k_mlir_kernels_abi.h` mtime when declarations are unchanged. |
 
 ---
 
@@ -43,7 +45,7 @@ Configuration dimensions remain orthogonal—reusing native CMake options and ex
 
 `tools/cp2k-dev doctor` (read-only) and `tools/cp2k-dev configure` reuse installed dependencies automatically in priority order:
 
-1. **Workstations & multi-worktree spaces**: Discovers worktree-sibling `../deps`, system `pkg-config` / multiarch libraries (`OpenBLAS`, `FFTW3`, `ScaLAPACK`, `OpenMPI`), and external `<workspace>/dependencies/mlir-20-python`. Automatically resolves split GNU toolchains (e.g. `gcc-14` + `gfortran-13` → coherent `gcc-13`/`g++-13`/`gfortran-13`).
+1. **Workstations & multi-worktree spaces**: Discovers `CP2K_DEPS_DIR`, worktree-sibling `../deps`, optional `<workspace>/deps`, system `pkg-config` / multiarch libraries (`OpenBLAS`, `FFTW3`, `ScaLAPACK`, `OpenMPI`), and external `<workspace>/dependencies/mlir-20-python`. Automatically resolves split GNU toolchains (e.g. `gcc-14` + `gfortran-13` → coherent `gcc-13`/`g++-13`/`gfortran-13`). For hardware-specific local workstation builds, pass `--build-type Release --mlir-mcpu native`.
 2. **Spack & Binary Caches**: Use `./make_cp2k.sh --use_externals --use_cache folder` (or `minio`) to reuse system packages and persist compiled Spack buildcaches across rebuilds (`SPACK_CACHE`). Active `SPACK_ENV` views (`$SPACK_ENV/.spack-env/view`) are discovered automatically by `cp2k-dev doctor` and `cp2k-dev configure`.
 3. **HPC Environment Modules**: Loaded `module` paths (`CMAKE_PREFIX_PATH`, `PKG_CONFIG_PATH`, `MKLROOT`, `FFTW_ROOT`, `DBCSR_ROOT`, `LIBXC_ROOT`, `EBROOT*`) are detected automatically without modifying user environments. For heterogeneous clusters, specify `-DCP2K_MLIR_TARGET=x86_avx2` (portable `x86-64-v3`) or target the compute-node ISA explicitly (see [mlir/toolchain/README.md](../../mlir/toolchain/README.md)).
 4. **Pixi MLIR Environment**: Provision once outside git worktrees via `tools/cp2k-dev configure --setup-mlir` (wraps `pixi install --locked` on [mlir/toolchain/pixi.toml](../../mlir/toolchain/pixi.toml)); active `$CONDA_PREFIX` / `$PIXI_PROJECT_ROOT` environments are also auto-discovered by `mlir/CMakeLists.txt`.
@@ -51,10 +53,9 @@ Configuration dimensions remain orthogonal—reusing native CMake options and ex
 
 ---
 
-## 4. Change-Aware CI & Optional Release Binaries
+## 4. Change-Aware GitHub Actions CI
 
 | Workflow | Trigger | Behavior & Resource Guardrails |
 | --- | --- | --- |
 | [ci.yml](../../.github/workflows/ci.yml) | `push` / `pull_request` (`dev`, `main`) | `cancel-in-progress: true` per PR/branch. Stage 1 runs `tools/cp2k-dev plan --level quick --json` (~15s). Docs-only PRs skip all builds; CLI/CI edits run only `tools-and-hygiene`; MLIR edits run `mlir-verify` (`64/64` + ASan/UBSan legality suites); source edits run `cp2k-quick` with cached DBCSR/Libxc, `ccache`, `mold`, `-j 4`, `CP2K_LINK_JOBS=1`, `CP2K_COMPILE_JOBS=4`. |
 | [extended-validation.yml](../../.github/workflows/extended-validation.yml) | `workflow_dispatch` *(opt-in)* | On-demand `check`/`verify` tiers across `Release`/`RelWithDebInfo`/`Debug`/`Generic` and `CP2K_USE_MLIR=ON|OFF`. |
-| [release-binaries.yml](../../.github/workflows/release-binaries.yml) | `v*.*.*` tags or `workflow_dispatch` *(opt-in)* | Builds portable Linux x86-64 `Generic` + `x86_avx2` (`x86-64-v3`) (and optional `x86_avx512` / `x86-64-v4`) bundles via `tools/cp2k-dev install --bundle`, including `BUILD_MANIFEST.json`, `SHA256SUMS.txt`, and `.sha256` digests. |

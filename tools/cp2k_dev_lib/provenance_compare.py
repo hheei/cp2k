@@ -1,0 +1,543 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Scientific provenance, automatic benchmark comparability, effective config, and shell completions."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_KEY_ISA_FLAGS = (
+    "avx2",
+    "fma",
+    "avx512f",
+    "avx512dq",
+    "avx512bw",
+    "avx512vl",
+    "avx512cd",
+    "sve",
+    "sve2",
+)
+
+_EXT_INPUT_DIRECTIVE_RE = re.compile(
+    r"^\s*(?:@INCLUDE|BASIS_SET_FILE_NAME|POTENTIAL_FILE_NAME|COORD_FILE_NAME|"
+    r"KERNEL_FILE_NAME|WFN_RESTART_FILE_NAME)\s+([^\s#!]+)",
+    re.IGNORECASE,
+)
+
+
+def _sha256_file_safe(path: Path) -> Optional[str]:
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def detect_cpu_isa_features() -> List[str]:
+    """Read key SIMD/ISA flags from /proc/cpuinfo (empty list on non-Linux hosts)."""
+    cpuinfo = Path("/proc/cpuinfo")
+    if not cpuinfo.is_file():
+        return []
+    tokens: set[str] = set()
+    try:
+        for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            low = line.lower()
+            if (low.startswith("flags") or low.startswith("features")) and ":" in line:
+                tokens = set(line.split(":", 1)[1].strip().lower().split())
+                break
+    except OSError:
+        return []
+    return [f for f in _KEY_ISA_FLAGS if f in tokens]
+
+
+def _compiler_version_line(compiler: Optional[str]) -> Optional[str]:
+    if not compiler:
+        return None
+    try:
+        proc = subprocess.run(
+            [compiler, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                s = line.strip()
+                if s:
+                    return s
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _parse_env_int_val(env_map: Dict[str, str], name: str, default: int) -> int:
+    raw = env_map.get(name, "").strip()
+    if not raw:
+        return default
+    low = raw.lower()
+    if low in ("false", "off"):
+        return 0
+    if low in ("true", "on"):
+        return 1
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def resolve_active_mlir_backends(
+    cp2k_flags: Sequence[str],
+    merged_env: Dict[str, str],
+) -> Dict[str, Any]:
+    """Resolve effective runtime state of CP2K MLIR accelerated subsystems."""
+    compiled = "mlir" in set(cp2k_flags)
+    if not compiled:
+        return {"compiled": False}
+
+    grid_mode = _parse_env_int_val(merged_env, "CP2K_MLIR_GRID", 7)
+    xc_on = _parse_env_int_val(merged_env, "CP2K_MLIR_XC", 1) != 0
+    pw_on = _parse_env_int_val(merged_env, "CP2K_MLIR_PW", 1) != 0
+    pw_half = pw_on and (_parse_env_int_val(merged_env, "CP2K_MLIR_PW_HALF", 1) != 0)
+    pw_ray_xc = pw_on and (_parse_env_int_val(merged_env, "CP2K_MLIR_PW_RAY_XC", 1) != 0)
+    vdw_on = _parse_env_int_val(merged_env, "CP2K_MLIR_VDW", 1) != 0
+    vdw_batch = _parse_env_int_val(merged_env, "CP2K_VDW_BATCH", 2)
+    ot_on = _parse_env_int_val(merged_env, "CP2K_MLIR_OT", 1) != 0
+    core_on = _parse_env_int_val(merged_env, "CP2K_MLIR_CORE", 1) != 0
+    return {
+        "compiled": True,
+        "grid_mode": grid_mode,
+        "xc": xc_on,
+        "pw": pw_on,
+        "pw_half": pw_half,
+        "pw_ray_xc": pw_ray_xc,
+        "vdw": vdw_on,
+        "vdw_batch": vdw_batch if vdw_on else 0,
+        "ot": ot_on,
+        "core": core_on,
+    }
+
+
+def extract_external_input_hashes(
+    input_path: Path,
+    repo: Path,
+    *,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Hash referenced external files (basis, potential, coords, vdW kernel, @INCLUDE) in a CP2K .inp."""
+    hashes: Dict[str, str] = {}
+    try:
+        text = input_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return hashes
+
+    search_dirs: List[Path] = [input_path.parent]
+    if data_dir is not None and data_dir.is_dir():
+        search_dirs.append(data_dir)
+    repo_data = repo / "data"
+    if repo_data.is_dir() and repo_data not in search_dirs:
+        search_dirs.append(repo_data)
+
+    for line in text.splitlines():
+        m = _EXT_INPUT_DIRECTIVE_RE.match(line)
+        if not m:
+            continue
+        raw_ref = m.group(1).strip().strip("\"'")
+        if not raw_ref or raw_ref.startswith("__"):
+            continue
+        ref_path = Path(raw_ref)
+        resolved: Optional[Path] = None
+        if ref_path.is_absolute() and ref_path.is_file():
+            resolved = ref_path.resolve()
+        else:
+            for base in search_dirs:
+                cand = (base / ref_path).resolve()
+                if cand.is_file():
+                    resolved = cand
+                    break
+        if resolved is not None:
+            digest = _sha256_file_safe(resolved)
+            if digest:
+                hashes[raw_ref] = digest
+    return hashes
+
+
+def enrich_provenance(
+    base_prov: Dict[str, Any],
+    build: Any,
+    input_path: Path,
+    repo: Path,
+    *,
+    ranks: Optional[int] = None,
+    threads: Optional[int] = None,
+    build_profile: Optional[str] = None,
+    merged_env: Optional[Dict[str, str]] = None,
+    data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Augment cp2k-dev provenance dict with compiler flags, ISA, library versions, MLIR backends, and input hashes."""
+    cache: Dict[str, str] = getattr(build, "cache", None) or {}
+    btype_upper = (getattr(build, "build_type", "") or "").upper()
+    env_map = merged_env if merged_env is not None else dict(os.environ)
+
+    def _flag_pair(lang: str) -> str:
+        base_f = cache.get(f"CMAKE_{lang}_FLAGS", "").strip()
+        cfg_f = cache.get(f"CMAKE_{lang}_FLAGS_{btype_upper}", "").strip() if btype_upper else ""
+        return " ".join(tok for tok in (base_f, cfg_f) if tok)
+
+    cc = cache.get("CMAKE_C_COMPILER")
+    cxx = cache.get("CMAKE_CXX_COMPILER")
+    fc = cache.get("CMAKE_Fortran_COMPILER")
+
+    libraries: Dict[str, Any] = {
+        "mpi": cache.get("MPI_C_VERSION") or ("enabled" if getattr(build, "use_mpi", False) else "disabled"),
+        "blas_vendor": cache.get("CP2K_BLAS_VENDOR"),
+        "blas": cache.get("CP2K_BLAS_LINK_LIBRARIES"),
+        "fftw": cache.get("CP2K_FFTW3_LINK_LIBRARIES") or cache.get("FFTW_LIBRARIES"),
+        "dbcsr_dir": cache.get("DBCSR_DIR") or cache.get("dbcsr_DIR"),
+        "libxc": cache.get("CP2K_LIBXC_LINK_LIBRARIES") or cache.get("Libxc_DIR"),
+        "mlir_enabled": cache.get("CP2K_USE_MLIR", "OFF") in ("ON", "TRUE", "1"),
+        "mlir_target": cache.get("CP2K_MLIR_TARGET"),
+        "mlir_mcpu": cache.get("CP2K_MLIR_MCPU") or "portable",
+    }
+
+    enriched = dict(base_prov)
+    enriched["compiler_cxx"] = cxx
+    enriched["compiler_versions"] = {
+        "c": _compiler_version_line(cc),
+        "cxx": _compiler_version_line(cxx),
+        "fortran": _compiler_version_line(fc),
+    }
+    enriched["compiler_flags"] = {
+        "c": _flag_pair("C"),
+        "cxx": _flag_pair("CXX"),
+        "fortran": _flag_pair("Fortran"),
+    }
+    enriched["build_profile"] = build_profile or (getattr(build, "source_mode", "") or getattr(build, "build_type", ""))
+    enriched["cpu_isa"] = detect_cpu_isa_features()
+    enriched["libraries"] = libraries
+    enriched["active_mlir_backends"] = resolve_active_mlir_backends(
+        base_prov.get("cp2k_flags") or [], env_map
+    )
+    enriched["external_inputs"] = extract_external_input_hashes(
+        input_path, repo, data_dir=data_dir
+    )
+    if ranks is not None or threads is not None:
+        enriched["execution"] = {
+            "ranks": ranks,
+            "threads": threads,
+            "affinity_cpus": base_prov.get("affinity_cpus"),
+        }
+    return enriched
+
+
+def write_run_provenance(
+    workdir: Path,
+    provenance: Dict[str, Any],
+    run_summary: Dict[str, Any],
+) -> Path:
+    """Atomically write machine-readable provenance.json alongside a cp2k-dev run."""
+    workdir.mkdir(parents=True, exist_ok=True)
+    target = (workdir / "provenance.json").resolve()
+    payload = {
+        "schema": "cp2k-dev-run-provenance-v1",
+        "provenance": provenance,
+        "run": run_summary,
+    }
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-prov-", suffix=".json", dir=str(workdir))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.write(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def evaluate_comparability(
+    payload_a: Dict[str, Any],
+    payload_b: Dict[str, Any],
+    points: Sequence[Dict[str, Any]],
+    *,
+    energy_tol: float = 1e-8,
+) -> Tuple[Dict[str, Dict[str, str]], List[str]]:
+    """Evaluate 6 scientific comparability dimensions between two benchmark payloads."""
+    pa = payload_a.get("provenance", {}) or {}
+    pb = payload_b.get("provenance", {}) or {}
+    extra_warnings: List[str] = []
+    dims: Dict[str, Dict[str, str]] = {}
+
+    # 1. Input and geometry
+    in_diffs: List[str] = []
+    if (payload_a.get("profile"), payload_a.get("level")) != (
+        payload_b.get("profile"),
+        payload_b.get("level"),
+    ):
+        in_diffs.append("profile/level")
+    if pa.get("input_sha256") and pb.get("input_sha256") and pa["input_sha256"] != pb["input_sha256"]:
+        in_diffs.append("input_sha256")
+    ext_a = pa.get("external_inputs")
+    ext_b = pb.get("external_inputs")
+    if isinstance(ext_a, dict) and isinstance(ext_b, dict) and ext_a != ext_b:
+        in_diffs.append("external_inputs")
+        extra_warnings.append("External input/data file hashes differ between A and B.")
+    if in_diffs:
+        dims["input_and_geometry"] = {"status": "DIFFERENT", "detail": ", ".join(in_diffs)}
+    elif pa.get("input_sha256") and pb.get("input_sha256"):
+        dims["input_and_geometry"] = {"status": "MATCH", "detail": "same input & external data hashes"}
+    else:
+        dims["input_and_geometry"] = {"status": "UNKNOWN", "detail": "missing input_sha256"}
+
+    # 2. Numerical accuracy
+    max_de: Optional[float] = None
+    missing_e = False
+    for pt in points:
+        de = pt.get("abs_delta_energy")
+        if de is None:
+            missing_e = True
+        else:
+            max_de = de if max_de is None else max(max_de, de)
+    if not points:
+        dims["numerical_accuracy"] = {"status": "UNKNOWN", "detail": "no overlapping points"}
+    elif max_de is not None and max_de > energy_tol:
+        dims["numerical_accuracy"] = {
+            "status": "DIFFERENT",
+            "detail": f"max |dE|={max_de:.3e} Ha > tol {energy_tol:.1e} Ha",
+        }
+    elif max_de is not None:
+        dims["numerical_accuracy"] = {
+            "status": "MATCH",
+            "detail": f"max |dE|={max_de:.3e} Ha <= {energy_tol:.1e} Ha",
+        }
+    else:
+        dims["numerical_accuracy"] = {
+            "status": "UNKNOWN",
+            "detail": "total energy unavailable" if missing_e else "n/a",
+        }
+
+    # 3. Execution topology
+    topo_diffs: List[str] = []
+    if not points:
+        topo_diffs.append("no matching (ranks, threads)")
+    if pa.get("mpiexec") and pb.get("mpiexec") and pa["mpiexec"] != pb["mpiexec"]:
+        topo_diffs.append("mpiexec")
+    if pa.get("affinity_cpus") and pb.get("affinity_cpus") and pa["affinity_cpus"] != pb["affinity_cpus"]:
+        topo_diffs.append(f"affinity_cpus ({pa['affinity_cpus']} vs {pb['affinity_cpus']})")
+        extra_warnings.append(
+            f"CPU affinity count differs: {pa['affinity_cpus']} vs {pb['affinity_cpus']}"
+        )
+    if topo_diffs:
+        dims["execution_topology"] = {"status": "DIFFERENT", "detail": ", ".join(topo_diffs)}
+    else:
+        dims["execution_topology"] = {"status": "MATCH", "detail": "same MPI/OpenMP topology & launcher"}
+
+    # 4. Build configuration
+    bld_diffs: List[str] = []
+    if pa.get("build_type") and pb.get("build_type") and pa["build_type"] != pb["build_type"]:
+        bld_diffs.append(f"build_type ({pa['build_type']} vs {pb['build_type']})")
+    for k in ("compiler_c", "compiler_cxx", "compiler_fortran"):
+        if pa.get(k) and pb.get(k) and pa[k] != pb[k]:
+            bld_diffs.append(k)
+            extra_warnings.append(f"Build {k} differs: {pa[k]} vs {pb[k]}")
+    fa, fb = pa.get("compiler_flags"), pb.get("compiler_flags")
+    if isinstance(fa, dict) and isinstance(fb, dict) and fa != fb:
+        bld_diffs.append("compiler_flags")
+        extra_warnings.append("Compiler optimization/build flags differ between A and B.")
+    la, lb = pa.get("libraries"), pb.get("libraries")
+    if isinstance(la, dict) and isinstance(lb, dict):
+        if (la.get("mlir_target"), la.get("mlir_mcpu")) != (lb.get("mlir_target"), lb.get("mlir_mcpu")):
+            bld_diffs.append("mlir_target/mcpu")
+            extra_warnings.append(
+                f"MLIR target/mcpu differs: ({la.get('mlir_target')}, {la.get('mlir_mcpu')}) "
+                f"vs ({lb.get('mlir_target')}, {lb.get('mlir_mcpu')})"
+            )
+    if bld_diffs:
+        dims["build_configuration"] = {"status": "DIFFERENT", "detail": ", ".join(bld_diffs)}
+    elif pa.get("build_type") and pb.get("build_type"):
+        dims["build_configuration"] = {"status": "MATCH", "detail": "same build type, compilers & flags"}
+    else:
+        dims["build_configuration"] = {"status": "UNKNOWN", "detail": "missing build metadata"}
+
+    # 5. Hardware
+    hw_diffs: List[str] = []
+    if pa.get("host") and pb.get("host") and pa["host"] != pb["host"]:
+        hw_diffs.append("host")
+    if pa.get("arch") and pb.get("arch") and pa["arch"] != pb["arch"]:
+        hw_diffs.append("arch")
+    if pa.get("cpu_model") and pb.get("cpu_model") and pa["cpu_model"] != pb["cpu_model"]:
+        hw_diffs.append("cpu_model")
+    if pa.get("cpu_isa") and pb.get("cpu_isa") and pa["cpu_isa"] != pb["cpu_isa"]:
+        hw_diffs.append("cpu_isa")
+        extra_warnings.append("Host CPU ISA flags differ between A and B.")
+    if hw_diffs:
+        dims["hardware"] = {"status": "DIFFERENT", "detail": ", ".join(hw_diffs)}
+    elif pa.get("host") or pa.get("cpu_model"):
+        dims["hardware"] = {"status": "MATCH", "detail": "same host, CPU model & ISA"}
+    else:
+        dims["hardware"] = {"status": "UNKNOWN", "detail": "missing hardware metadata"}
+
+    # 6. Measurement protocol
+    ma = payload_a.get("measurement")
+    mb = payload_b.get("measurement")
+    if isinstance(ma, dict) and isinstance(mb, dict):
+        m_diffs = [k for k in ("repeats", "warmup", "wisdom") if ma.get(k) != mb.get(k)]
+        if m_diffs:
+            dims["measurement_protocol"] = {"status": "DIFFERENT", "detail": ", ".join(m_diffs)}
+            extra_warnings.append(
+                f"Measurement protocol differs ({', '.join(m_diffs)}): A={ma} vs B={mb}"
+            )
+        else:
+            dims["measurement_protocol"] = {
+                "status": "MATCH",
+                "detail": f"repeats={ma.get('repeats')}, warmup={ma.get('warmup')}, wisdom={ma.get('wisdom')}",
+            }
+    else:
+        dims["measurement_protocol"] = {"status": "UNKNOWN", "detail": "legacy benchmark JSON (no measurement block)"}
+
+    return dims, extra_warnings
+
+
+def render_comparability_block(comparability: Dict[str, Dict[str, str]]) -> List[str]:
+    labels = (
+        ("input_and_geometry", "Input and geometry"),
+        ("numerical_accuracy", "Numerical tolerance"),
+        ("execution_topology", "MPI / OpenMP topology"),
+        ("build_configuration", "Build / compiler flags"),
+        ("hardware", "Hardware / ISA"),
+        ("measurement_protocol", "Measurement protocol"),
+    )
+    lines = ["Comparability:"]
+    for key, label in labels:
+        info = comparability.get(key)
+        if not info:
+            continue
+        status = info.get("status", "UNKNOWN")
+        detail = info.get("detail", "")
+        suffix = f" ({detail})" if detail and status != "MATCH" else ""
+        lines.append(f"  {label:<24s} {status}{suffix}")
+    return lines
+
+
+def generate_shell_completion(shell: str, commands: Sequence[str]) -> str:
+    """Generate lightweight shell completion script for bash, zsh, or fish."""
+    cmds = " ".join(commands)
+    common_flags = (
+        "--repo --worktree --build-dir --build-profile --config --local-config "
+        "--no-local-config --ranks --threads --jobs --level --json --dry-run "
+        "--no-cache --refresh-cache --wait-resource --help"
+    )
+    if shell == "bash":
+        return (
+            "# cp2k-dev bash completion (eval \"$(tools/cp2k-dev completion bash)\")\n"
+            "_cp2k_dev_completions() {\n"
+            "  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
+            "  if [[ ${COMP_CWORD} -eq 1 ]]; then\n"
+            f"    COMPREPLY=( $(compgen -W \"{cmds} {common_flags}\" -- \"$cur\") )\n"
+            "  else\n"
+            f"    COMPREPLY=( $(compgen -W \"{common_flags}\" -- \"$cur\") )\n"
+            "  fi\n"
+            "}\n"
+            "complete -o default -F _cp2k_dev_completions cp2k-dev\n"
+        )
+    if shell == "zsh":
+        return (
+            "#compdef cp2k-dev\n"
+            "# cp2k-dev zsh completion (eval \"$(tools/cp2k-dev completion zsh)\")\n"
+            "_cp2k_dev() {\n"
+            f"  local -a subcmds=({cmds})\n"
+            f"  local -a flags=({common_flags})\n"
+            "  if (( CURRENT == 2 )); then\n"
+            "    _describe 'command' subcmds\n"
+            "  else\n"
+            "    _arguments '*:options:('\"$flags\"')' '*:file:_files'\n"
+            "  fi\n"
+            "}\n"
+            "compdef _cp2k_dev cp2k-dev\n"
+        )
+    if shell == "fish":
+        lines = [
+            "# cp2k-dev fish completion (tools/cp2k-dev completion fish | source)",
+            "complete -c cp2k-dev -f",
+        ]
+        for c in commands:
+            lines.append(f"complete -c cp2k-dev -n '__fish_use_subcommand' -a '{c}'")
+        for flag in ("json", "dry-run", "no-cache", "refresh-cache", "wait-resource", "help"):
+            lines.append(f"complete -c cp2k-dev -l '{flag}'")
+        return "\n".join(lines) + "\n"
+    raise ValueError(f"Unsupported shell '{shell}' (expected bash, zsh, or fish)")
+
+
+def collect_effective_config(
+    repo: Path,
+    build: Any,
+    config: Any,
+    budget: Dict[str, Any],
+    *,
+    shared_dir: Optional[Path],
+    shared_dir_source: str,
+    cache_dir: Path,
+    cache_dir_source: str,
+) -> Dict[str, Any]:
+    """Assemble effective cp2k-dev configuration values alongside their exact provenance source."""
+    return {
+        "repo": str(repo.resolve()),
+        "project_config": {
+            "path": str(config.project_config_path) if config.project_config_path else None,
+            "loaded": bool(config.project_config_loaded),
+        },
+        "local_config": {
+            "path": str(config.local_config_path) if config.local_config_path else None,
+            "loaded": bool(config.local_config_loaded),
+        },
+        "shared_dir": {"value": str(shared_dir) if shared_dir else None, "source": shared_dir_source},
+        "build_dir": {"value": str(build.build_dir), "source": build.source_mode},
+        "build_type": build.build_type,
+        "mpiexec": {"value": build.mpiexec, "source": getattr(build, "mpiexec_source", "auto")},
+        "cache_dir": {"value": str(cache_dir), "source": cache_dir_source},
+        "resources": {
+            "jobs": {"value": budget["jobs"], "source": budget["jobs_source"]},
+            "ranks": {"value": budget["mpiranks"], "source": budget["ranks_source"]},
+            "threads": {"value": budget["ompthreads"], "source": budget["threads_source"]},
+            "maxtasks": {"value": budget["maxtasks"], "source": budget["maxtasks_source"]},
+        },
+        "build_profiles": sorted(config.build_profiles.keys()),
+        "domains": sorted(config.domains.keys()),
+    }
+
+
+def render_effective_config(eff: Dict[str, Any]) -> str:
+    res = eff["resources"]
+    lines = [
+        "=== cp2k-dev effective configuration ===",
+        f"Repo:           {eff['repo']}",
+        f"Project config: {eff['project_config']['path']} (loaded={eff['project_config']['loaded']})",
+        f"Local config:   {eff['local_config']['path']} (loaded={eff['local_config']['loaded']})",
+        f"Shared dir:     {eff['shared_dir']['value']} [{eff['shared_dir']['source']}]",
+        f"Build dir:      {eff['build_dir']['value']} [{eff['build_dir']['source']}] ({eff['build_type']})",
+        f"MPI launcher:   {eff['mpiexec']['value']} [{eff['mpiexec']['source']}]",
+        f"Test cache:     {eff['cache_dir']['value']} [{eff['cache_dir']['source']}]",
+        f"Build jobs:     {res['jobs']['value']} [{res['jobs']['source']}]",
+        f"MPI ranks:      {res['ranks']['value']} [{res['ranks']['source']}]",
+        f"OMP threads:    {res['threads']['value']} [{res['threads']['source']}]",
+        f"Regtest tasks:  {res['maxtasks']['value']} [{res['maxtasks']['source']}]",
+        f"Build profiles: {', '.join(eff['build_profiles'])}",
+        f"Domains:        {', '.join(eff['domains'])}",
+    ]
+    return "\n".join(lines)

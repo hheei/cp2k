@@ -214,7 +214,8 @@ def _create_fake_build(
 
 class TestHostNeutrality(unittest.TestCase):
     def test_no_hardcoded_host_strings_in_cli(self):
-        source = CLI_PATH.read_text(encoding="utf-8")
+        sources = [CLI_PATH] + sorted((TOOLS_DIR / "cp2k_dev_lib").glob("*.py"))
+        source = "\n".join(p.read_text(encoding="utf-8") for p in sources)
         forbidden_patterns = [
             r"/home/",
             r"2026\.2\.1-(debug|cpu|amd-cuda|tric)",
@@ -1967,30 +1968,25 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertFalse(plan["already_configured"])
 
         # 3. Install --dry-run --json
-        bundle_out = Path(self._tmp.name) / "cp2k-test-bundle.tar.gz"
-        r_inst = self._run_cli("install", "--dry-run", "--json", "--bundle", str(bundle_out))
+        r_inst = self._run_cli("install", "--dry-run", "--json")
         self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
         inst_plan = json.loads(r_inst.stdout)
-        self.assertEqual(inst_plan["bundle"], str(bundle_out.resolve()))
         self.assertIn("--install", inst_plan["install_command"])
 
-        # 4. Release bundle helper writes BUILD_MANIFEST.json + SHA256SUMS.txt + readable tarball
+        # 4. Dependency prefix discovery respects CP2K_DEPS_DIR and detect_new_fypp_files catches newly-added fypp
         import cp2k_dev_lib
-        import tarfile
 
-        stage = Path(self._tmp.name) / "fake-install"
-        (stage / "bin").mkdir(parents=True)
-        (stage / "bin" / "cp2k.psmp").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
-        info = cp2k_dev_lib.create_release_bundle(
-            stage, bundle_out, metadata={"git_revision": "abc1234", "cmake_build_type": "Generic"}
+        fake_deps = Path(self._tmp.name) / "shared-deps"
+        fake_deps.mkdir(parents=True)
+        prefixes = cp2k_dev_lib.discover_dependency_prefixes(
+            self.repo, env={"CP2K_DEPS_DIR": str(fake_deps)}
         )
-        self.assertTrue(bundle_out.is_file())
-        self.assertEqual(len(info["sha256"]), 64)
-        with tarfile.open(bundle_out, "r:gz") as tf:
-            names = tf.getnames()
-            self.assertTrue(any(n.endswith("/BUILD_MANIFEST.json") for n in names))
-            self.assertTrue(any(n.endswith("/SHA256SUMS.txt") for n in names))
-            self.assertTrue(any(n.endswith("/bin/cp2k.psmp") for n in names))
+        self.assertTrue(any(p["path"] == str(fake_deps.resolve()) for p in prefixes))
+
+        (self.bdir / "build.ninja").write_text("# direct Fortran build without fypp rule\n", encoding="utf-8")
+        (self.repo / "src" / "qs_environment.F").write_text("#:for k in [1]\n! fypp\n#:endfor\n", encoding="utf-8")
+        flagged = cp2k_dev_lib.detect_new_fypp_files(self.repo, self.bdir, ["src/qs_environment.F"])
+        self.assertEqual(flagged, ["src/qs_environment.F"])
 
         # 5. tools/cp2k_dev_lib and .github route to tools (never triggering full core Fortran build)
         build = cp2k_dev.inspect_build(self.repo, str(self.bdir))

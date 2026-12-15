@@ -45,6 +45,7 @@ if _TOOLS_DIR not in sys.path:
 from cp2k_dev_lib import (  # noqa: E402
     build_configure_plan,
     collect_doctor_report,
+    detect_new_fypp_files,
     render_doctor_report,
     run_configure,
     run_install,
@@ -4057,6 +4058,20 @@ def run_cmake_build(
     if not targets:
         return EXIT_OK
     ensure_build_ready(repo, build, allow_mismatch=allow_mismatch)
+    if is_cmake_true(build.cache.get("CP2K_FYPP_SKIP_PLAIN")):
+        try:
+            dirty = collect_git_changes(repo, auto_base_mode="off").all_files
+            new_fypp = detect_new_fypp_files(repo, build.build_dir, dirty)
+            if new_fypp:
+                print(
+                    "[cp2k-dev] WARNING: Newly added fypp directives detected in direct-compiled "
+                    f"Fortran file(s): {', '.join(new_fypp)}. Re-run 'cmake {build.build_dir}' "
+                    "so CMake routes them through fypp.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception:
+            pass
     lock_path = build.lock_path or resolve_lock_path(build.build_dir)
     cmd = [
         "cmake",
@@ -6514,7 +6529,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst = sub.add_parser(
         "install",
         parents=[common],
-        help="Build (optional), install CP2K to prefix, verify binary, and optionally create a release bundle",
+        help="Build (optional), install CP2K to prefix, and verify the installed binary",
     )
     p_inst.add_argument("--prefix", dest="install_prefix", help="Install prefix (default: CMAKE_INSTALL_PREFIX or ../install)")
     p_inst.add_argument("--skip-build", action="store_true", help="Skip cmake --build before cmake --install")
@@ -6529,11 +6544,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Verify installed cp2k.<ext> --version after installation (default: on)",
     )
-    p_inst.add_argument(
-        "--bundle",
-        help="Optional output archive (.tar.gz or .tar.zst) packaging the installed prefix with BUILD_MANIFEST.json + SHA256SUMS.txt",
-    )
-    p_inst.add_argument("--dry-run", action="store_true", help="Preview build/install/bundle commands")
+    p_inst.add_argument("--dry-run", action="store_true", help="Preview build and install commands")
     p_inst.add_argument("--json", action="store_true", help="Output install result as JSON")
 
     p_plan = sub.add_parser(
@@ -7142,26 +7153,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.install_prefix
                 else default_prefix.resolve()
             )
-            git_rev = None
-            res_rev = subprocess.run(
-                ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if res_rev.returncode == 0 and res_rev.stdout.strip():
-                git_rev = res_rev.stdout.strip()
-            meta = {
-                "git_revision": git_rev,
-                "cp2k_ext": build.cp2k_ext,
-                "cmake_build_type": build.build_type,
-                "use_mpi": build.use_mpi,
-                "use_mlir": is_cmake_true(build.cache.get("CP2K_USE_MLIR")),
-                "mlir_target": build.cache.get("CP2K_MLIR_TARGET") or None,
-                "mlir_mcpu": build.cache.get("CP2K_MLIR_MCPU") or "portable",
-                "cc": build.cache.get("CMAKE_C_COMPILER") or None,
-                "fc": build.cache.get("CMAKE_Fortran_COMPILER") or None,
-            }
             try:
                 return run_install(
                     repo,
@@ -7172,10 +7163,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     skip_build=args.skip_build,
                     all_targets=args.all_targets,
                     verify=args.verify,
-                    bundle_path=Path(args.bundle) if args.bundle else None,
                     dry_run=args.dry_run,
                     as_json=args.json,
-                    build_metadata=meta,
                     lock_ctx_factory=lambda b: acquire_build_lock(
                         build.lock_path or resolve_lock_path(b), wait=wait_build
                     ),

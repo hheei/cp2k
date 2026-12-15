@@ -184,11 +184,12 @@ def discover_dependency_prefixes(
         if raw.strip():
             add(raw.strip(), "env:CMAKE_PREFIX_PATH")
 
-    # 2. Active Spack view / HPC environment variables
+    # 2. Active Spack view / shared deps / HPC environment variables
     spack_env = env_map.get("SPACK_ENV")
     if spack_env:
         add(Path(spack_env) / ".spack-env" / "view", "spack:SPACK_ENV")
     for var in (
+        "CP2K_DEPS_DIR",
         "CP2K_SPACK_VIEW",
         "DBCSR_ROOT",
         "LIBXC_ROOT",
@@ -207,10 +208,11 @@ def discover_dependency_prefixes(
         if k.startswith("EBROOT") and v:
             add(v, f"module:{k}")
 
-    # 3. Worktree-local ../deps (multi-worktree layout) and build_dir sibling deps
+    # 3. Worktree-local ../deps, workspace-shared deps, and make_cp2k.sh spack view
     if repo is not None:
         add(repo.parent / "deps", "worktree:../deps")
-        # Also inspect repo/spack view if created by make_cp2k.sh
+        if repo.name == "worktree" and repo.parent.parent.name == "source":
+            add(repo.parent.parent.parent / "deps", "workspace:deps")
         spack_view = repo / "spack" / "spack-env" / "view"
         add(spack_view, "repo:spack-view")
     if build_dir is not None:
@@ -715,3 +717,37 @@ def render_doctor_report(report: Mapping[str, Any], *, as_json: bool = False) ->
         for r in report["recommendations"]:
             lines.append(f"  -> {r}")
     return "\n".join(lines)
+
+
+_FYPP_MARKER_RE = re.compile(r"(^|\n)[ \t]*(?:#:|\$:|@:|#!)|\$\{|@\{")
+
+
+def detect_new_fypp_files(
+    repo: Path, build_dir: Path, changed_files: Sequence[str]
+) -> List[str]:
+    """Detect modified src/*.F files that now contain fypp directives without a fypp Ninja rule."""
+    ninja_file = build_dir / "build.ninja"
+    if not ninja_file.is_file():
+        return []
+    candidates = [f for f in changed_files if f.startswith("src/") and f.endswith(".F")]
+    if not candidates:
+        return []
+    try:
+        ninja_txt = ninja_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    needs_reconf: List[str] = []
+    for rel in candidates:
+        fpath = repo / rel
+        if not fpath.is_file():
+            continue
+        try:
+            src_txt = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not _FYPP_MARKER_RE.search(src_txt):
+            continue
+        # When routed through fypp, build.ninja has a CUSTOM_COMMAND producing `src/<rel>`
+        if f"build {rel} |" not in ninja_txt and f"build {rel}:" not in ninja_txt:
+            needs_reconf.append(rel)
+    return needs_reconf

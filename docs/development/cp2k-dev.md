@@ -1,8 +1,8 @@
 # Incremental Development CLI (`tools/cp2k-dev`)
 
-`tools/cp2k-dev` is a host-neutral, Python-stdlib CLI (with modular diagnostics/setup helpers in `tools/cp2k_dev_lib/`) for environment diagnostics, orthogonal CMake configuration, incremental builds, installation/bundling, change-aware regression testing, reusable on-demand build profiles, declarative benchmarking, and lightweight profiling.
+`tools/cp2k-dev` is a host-neutral, Python-stdlib CLI (with modular diagnostics/setup helpers in `tools/cp2k_dev_lib/`) for environment diagnostics, orthogonal CMake configuration, incremental builds, local installation, change-aware regression testing, reusable on-demand build profiles, declarative benchmarking, and lightweight profiling.
 
-`cp2k-dev` never silently clears existing CMake caches or rebuilds external dependencies such as DBCSR or Libxc. See [docs/development/developer-build-guide.md](developer-build-guide.md) for the measured build-performance baseline, orthogonal CMake build-performance controls, and CI/release workflows.
+`cp2k-dev` never silently clears existing CMake caches or rebuilds external dependencies such as DBCSR or Libxc. See [docs/development/developer-build-guide.md](developer-build-guide.md) for the measured build-performance baseline, orthogonal CMake build-performance controls, and change-aware CI workflows.
 
 ## Prerequisites
 
@@ -45,7 +45,7 @@ multi-worktree workspaces with an optional external `shared/` directory
 | --- | --- | --- |
 | `tools/cp2k-dev doctor` | No | Read-only environment diagnostics: compiler version coherence, `mold`/`lld`, `ccache`/`sccache`, MPI, HPC/Spack/system deps, MLIR Python env, and RAM-aware parallelism (`--json`). |
 | `tools/cp2k-dev configure` | Yes | Orthogonal CMake configuration reusing discovered system/HPC/Spack/Pixi dependencies (`--profile`, `--build-type`, `--mlir`/`--no-mlir`, `--setup-mlir`, `--reconfigure`, `--dry-run`). |
-| `tools/cp2k-dev install` | Yes | Build (optional `--skip-build`), run `cmake --install`, verify installed `cp2k.<ext> --version`, and optionally package a relocatable release tarball (`--bundle <archive>` with `BUILD_MANIFEST.json` + `SHA256SUMS.txt`). |
+| `tools/cp2k-dev install` | Yes | Build (optional `--skip-build`), run `cmake --install`, and verify installed `cp2k.<ext> --version`. |
 | `tools/cp2k-dev status` | No | Show worktree, config, git changes, build tree, MPI launcher, locks, cache, and binaries (`--json`). |
 | `tools/cp2k-dev plan` | No | Show change routing, build targets, runnable/skipped tests, and exact commands (`--level`, `--base`, `--domain`, `--files`, `--json`). |
 | `tools/cp2k-dev build` | Yes | Incrementally build needed or explicit `--target` / `--domain` targets (`--list-profiles`). |
@@ -120,9 +120,8 @@ tools/cp2k-dev configure --build-type Release --mlir --setup-mlir
 tools/cp2k-dev status
 tools/cp2k-dev plan --base main --level check
 
-# Install and optionally package a relocatable release tarball
+# Local installation & binary verification
 tools/cp2k-dev install --prefix ../install
-tools/cp2k-dev install --prefix ../install --bundle tmp/cp2k-release.tar.zst
 
 # Focused domain verification and on-demand sanitizer profile
 tools/cp2k-dev test vdw xc grid scf tric --level quick
