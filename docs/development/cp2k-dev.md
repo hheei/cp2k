@@ -2,7 +2,7 @@
 
 `tools/cp2k-dev` is a host-neutral, Python-stdlib CLI (with modular diagnostics/setup helpers in `tools/cp2k_dev_lib/`) for environment diagnostics, orthogonal CMake configuration, incremental builds, installation/bundling, change-aware regression testing, reusable on-demand build profiles, declarative benchmarking, and lightweight profiling.
 
-`cp2k-dev` never silently clears existing CMake caches or rebuilds external dependencies such as DBCSR or Libxc. See [docs/development/build-and-dx.md](build-and-dx.md) for the measured build-performance baseline, orthogonal CMake build-performance controls, and CI/release workflows.
+`cp2k-dev` never silently clears existing CMake caches or rebuilds external dependencies such as DBCSR or Libxc. See [docs/development/developer-build-guide.md](developer-build-guide.md) for the measured build-performance baseline, orthogonal CMake build-performance controls, and CI/release workflows.
 
 ## Prerequisites
 
