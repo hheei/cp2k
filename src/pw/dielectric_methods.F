@@ -23,7 +23,7 @@ MODULE dielectric_methods
    USE pw_grid_types, ONLY: pw_grid_type
    USE pw_methods, ONLY: pw_axpy, &
                          pw_set, pw_copy, &
-                         pw_derive, &
+                         pw_copy_derive, &
                          pw_transfer, &
                          pw_zero
    USE pw_pool_types, ONLY: pw_pool_create, &
@@ -859,7 +859,6 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'derive_fft_r3d'
 
       INTEGER                                            :: handle, i
-      INTEGER, DIMENSION(3)                              :: nd
       TYPE(pw_c1d_gs_type), DIMENSION(2)                    :: work_gs
 
       CALL timeset(routineN, handle)
@@ -870,10 +869,7 @@ CONTAINS
 
       CALL pw_transfer(f, work_gs(1))
       DO i = 1, 3
-         nd(:) = 0
-         nd(i) = 1
-         CALL pw_copy(work_gs(1), work_gs(2))
-         CALL pw_derive(work_gs(2), nd(:))
+         CALL pw_copy_derive(work_gs(1), work_gs(2), i)
          CALL pw_transfer(work_gs(2), df(i))
       END DO
 

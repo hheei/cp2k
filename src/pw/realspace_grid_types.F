@@ -44,7 +44,11 @@ MODULE realspace_grid_types
    USE pw_types,                        ONLY: pw_r3d_rs_type
    USE util,                            ONLY: get_limit
 
+#if defined(__MLIR)
+!$ USE OMP_LIB, ONLY: omp_get_thread_num, omp_get_num_threads, omp_in_parallel
+#else
 !$ USE OMP_LIB, ONLY: omp_get_thread_num, omp_get_num_threads
+#endif
 
 #include "../base/base_uses.f90"
 
@@ -1234,11 +1238,25 @@ CONTAINS
       IF (my_id < num_threads) THEN
          z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
          z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
+#if defined(__MLIR)
+         IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+            CALL cp2k_mlir_pack_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
+                                          INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
+                                          INT(INT(z_lo) - lb3, KIND=C_INT), &
+                                          INT(ub(1) - lb(1) + 1, KIND=C_INT), &
+                                          INT(ub(2) - lb(2) + 1, KIND=C_INT), &
+                                          INT(z_hi - z_lo + 1_int_8, KIND=C_INT), &
+                                          dst(:, :, INT(z_lo):INT(z_hi)))
+         ELSE
+#endif
          DO z = z_lo, z_hi
             DO y = INT(lb(2), KIND=int_8), INT(ub(2), KIND=int_8)
                dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
             END DO
          END DO
+#if defined(__MLIR)
+         END IF
+#endif
       END IF
 !$OMP END PARALLEL
    END SUBROUTINE halo_pack_3d
@@ -1334,11 +1352,25 @@ CONTAINS
       IF (my_id < num_threads) THEN
          z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
          z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
+#if defined(__MLIR)
+         IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+            CALL cp2k_mlir_unpack_3d_box_dp(src(:, :, INT(z_lo):INT(z_hi)), dst, &
+                                            INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
+                                            INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
+                                            INT(INT(z_lo) - lb3, KIND=C_INT), &
+                                            INT(ub(1) - lb(1) + 1, KIND=C_INT), &
+                                            INT(ub(2) - lb(2) + 1, KIND=C_INT), &
+                                            INT(z_hi - z_lo + 1_int_8, KIND=C_INT))
+         ELSE
+#endif
          DO z = z_lo, z_hi
             DO y = INT(lb(2), KIND=int_8), INT(ub(2), KIND=int_8)
                dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
             END DO
          END DO
+#if defined(__MLIR)
+         END IF
+#endif
       END IF
 !$OMP END PARALLEL
    END SUBROUTINE halo_unpack_copy_3d
@@ -1734,12 +1766,11 @@ CONTAINS
       END DO
 
       IF (self_direct) THEN
-         pw%array(send_tasks(my_rs_rank, 1):send_tasks(my_rs_rank, 2), &
-                  send_tasks(my_rs_rank, 3):send_tasks(my_rs_rank, 4), &
-                  send_tasks(my_rs_rank, 5):send_tasks(my_rs_rank, 6)) = &
-            rs%r(send_tasks(my_rs_rank, 1):send_tasks(my_rs_rank, 2), &
-                 send_tasks(my_rs_rank, 3):send_tasks(my_rs_rank, 4), &
-                 send_tasks(my_rs_rank, 5):send_tasks(my_rs_rank, 6))
+         CALL copy_3d_box(rs%r, LBOUND(rs%r, 1), LBOUND(rs%r, 2), LBOUND(rs%r, 3), &
+                          pw%array, LBOUND(pw%array, 1), LBOUND(pw%array, 2), LBOUND(pw%array, 3), &
+                          send_tasks(my_rs_rank, 1), send_tasks(my_rs_rank, 2), &
+                          send_tasks(my_rs_rank, 3), send_tasks(my_rs_rank, 4), &
+                          send_tasks(my_rs_rank, 5), send_tasks(my_rs_rank, 6))
       END IF
 
       ! do unpacking
@@ -1894,6 +1925,83 @@ CONTAINS
          END DO
       END DO
    END SUBROUTINE unpack_3d_box
+
+! **************************************************************************************************
+!> \brief Contiguous non-aliasing box copy between two 3D realspace/PW arrays with independent bounds.
+!> \param src 3D source array with explicit lower bounds
+!> \param slb1 source lower bound of dim 1
+!> \param slb2 source lower bound of dim 2
+!> \param slb3 source lower bound of dim 3
+!> \param dst 3D destination array with explicit lower bounds
+!> \param dlb1 destination lower bound of dim 1
+!> \param dlb2 destination lower bound of dim 2
+!> \param dlb3 destination lower bound of dim 3
+!> \param x1 box start x
+!> \param x2 box end x
+!> \param y1 box start y
+!> \param y2 box end y
+!> \param z1 box start z
+!> \param z2 box end z
+! **************************************************************************************************
+   SUBROUTINE copy_3d_box(src, slb1, slb2, slb3, dst, dlb1, dlb2, dlb3, x1, x2, y1, y2, z1, z2)
+      INTEGER, INTENT(IN)                                :: slb1, slb2, slb3, dlb1, dlb2, dlb3, &
+                                                            x1, x2, y1, y2, z1, z2
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(slb1:, slb2:, slb3:), &
+         INTENT(IN)                                      :: src
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(dlb1:, dlb2:, dlb3:), &
+         INTENT(INOUT)                                   :: dst
+
+      INTEGER                                            :: nx, ny, nz
+#if defined(__MLIR)
+      INTEGER                                            :: my_id, num_threads
+      INTEGER(KIND=int_8)                                :: nz_8, z_hi, z_lo
+      LOGICAL                                            :: in_omp
+#endif
+
+      nx = x2 - x1 + 1
+      ny = y2 - y1 + 1
+      nz = z2 - z1 + 1
+      IF (nx <= 0 .OR. ny <= 0 .OR. nz <= 0) RETURN
+#if defined(__MLIR)
+      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+         in_omp = .FALSE.
+!$       in_omp = omp_in_parallel()
+         IF (in_omp) THEN
+            CALL cp2k_mlir_copy_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
+                                          INT(x1 - slb1, KIND=C_INT), INT(y1 - slb2, KIND=C_INT), &
+                                          INT(z1 - slb3, KIND=C_INT), &
+                                          dst, INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
+                                          INT(x1 - dlb1, KIND=C_INT), INT(y1 - dlb2, KIND=C_INT), &
+                                          INT(z1 - dlb3, KIND=C_INT), &
+                                          INT(nx, KIND=C_INT), INT(ny, KIND=C_INT), INT(nz, KIND=C_INT))
+         ELSE
+            nz_8 = INT(nz, KIND=int_8)
+            num_threads = 1
+            my_id = 0
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP          PRIVATE(z_lo, z_hi, my_id, num_threads) &
+!$OMP          SHARED(src, dst, slb1, slb2, slb3, dlb1, dlb2, dlb3, x1, y1, z1, nx, ny, nz_8)
+!$          num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
+!$          my_id = omp_get_thread_num()
+            IF (my_id < num_threads) THEN
+               z_lo = INT(z1, KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
+               z_hi = INT(z1, KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
+               CALL cp2k_mlir_copy_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
+                                             INT(x1 - slb1, KIND=C_INT), INT(y1 - slb2, KIND=C_INT), &
+                                             INT(INT(z_lo) - slb3, KIND=C_INT), &
+                                             dst, INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
+                                             INT(x1 - dlb1, KIND=C_INT), INT(y1 - dlb2, KIND=C_INT), &
+                                             INT(INT(z_lo) - dlb3, KIND=C_INT), &
+                                             INT(nx, KIND=C_INT), INT(ny, KIND=C_INT), &
+                                             INT(z_hi - z_lo + 1_int_8, KIND=C_INT))
+            END IF
+!$OMP END PARALLEL
+         END IF
+         RETURN
+      END IF
+#endif
+      dst(x1:x2, y1:y2, z1:z2) = src(x1:x2, y1:y2, z1:z2)
+   END SUBROUTINE copy_3d_box
 
 ! **************************************************************************************************
 !> \brief does the pw2rs transfer in the case where the rs grid is
@@ -2062,12 +2170,11 @@ CONTAINS
       END DO
 
       IF (self_direct) THEN
-         rs%r(send_tasks(my_rs_rank, 1):send_tasks(my_rs_rank, 2), &
-              send_tasks(my_rs_rank, 3):send_tasks(my_rs_rank, 4), &
-              send_tasks(my_rs_rank, 5):send_tasks(my_rs_rank, 6)) = &
-            pw%array(send_tasks(my_rs_rank, 1):send_tasks(my_rs_rank, 2), &
-                     send_tasks(my_rs_rank, 3):send_tasks(my_rs_rank, 4), &
-                     send_tasks(my_rs_rank, 5):send_tasks(my_rs_rank, 6))
+         CALL copy_3d_box(pw%array, LBOUND(pw%array, 1), LBOUND(pw%array, 2), LBOUND(pw%array, 3), &
+                          rs%r, LBOUND(rs%r, 1), LBOUND(rs%r, 2), LBOUND(rs%r, 3), &
+                          send_tasks(my_rs_rank, 1), send_tasks(my_rs_rank, 2), &
+                          send_tasks(my_rs_rank, 3), send_tasks(my_rs_rank, 4), &
+                          send_tasks(my_rs_rank, 5), send_tasks(my_rs_rank, 6))
       END IF
 
       ! do unpacking
