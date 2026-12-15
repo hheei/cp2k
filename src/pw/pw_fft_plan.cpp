@@ -201,7 +201,7 @@ void build_x_plans(PwPlan &p, int cur_nth, int32_t pf_self, int32_t ph_self) {
       (static_cast<int64_t>(ph_self) * nx * 16LL > kPwXChunkThresholdBytes ||
        cur_nth > 1) ? 1 : 0;
 
-  cp2k::hpc::FftwSingleThreadGuard guard(cur_nth);
+  FftwSingleThreadGuard guard(cur_nth);
   const unsigned flag = cp2k_fftw_flag(p.plan_style);
   int n_x[1] = {nx};
   p.p_x_fw_b8.reset(fftw_plan_many_dft(
@@ -265,7 +265,7 @@ void PwPlanRegistry::ensure_r2c_plans(PwPlan &p) {
   }
   if (grow_c) p.c_wrk_cap = need_c;
 
-  cp2k::hpc::FftwSingleThreadGuard guard(p.nthreads);
+  FftwSingleThreadGuard guard(p.nthreads);
   const unsigned flag = cp2k_fftw_flag(p.plan_style);
   int n_z[1] = {p.nz}, n_y[1] = {p.ny};
   p.p_r2c_z.reset(fftw_plan_many_dft_r2c(
@@ -300,7 +300,7 @@ void PwPlanRegistry::ensure_c2c_plans(PwPlan &p) {
   }
   if (grow_c) p.c_wrk_cap = need_c;
 
-  cp2k::hpc::FftwSingleThreadGuard guard(p.nthreads);
+  FftwSingleThreadGuard guard(p.nthreads);
   const unsigned flag = cp2k_fftw_flag(p.plan_style);
   int n_z[1] = {p.nz}, n_y[1] = {p.ny};
   p.p_c2c_z_fw.reset(fftw_plan_many_dft(

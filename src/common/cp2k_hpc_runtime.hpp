@@ -21,10 +21,6 @@
 #include <omp.h>
 #endif
 
-#if defined(__FFTW3)
-#include <fftw3.h>
-#endif
-
 namespace cp2k::hpc {
 
 /*----------------------------------------------------------------------------*/
@@ -244,108 +240,6 @@ public:
 private:
   int prev_ = -1;
 };
-
-#if defined(__FFTW3)
-/*----------------------------------------------------------------------------*/
-/* FFTW3 RAII Buffer, Plan, & Thread-Count Guard                              */
-/*----------------------------------------------------------------------------*/
-template <class T> class FftwBuffer {
-public:
-  FftwBuffer() = default;
-  ~FftwBuffer() { reset(); }
-  FftwBuffer(const FftwBuffer &) = delete;
-  FftwBuffer &operator=(const FftwBuffer &) = delete;
-  FftwBuffer(FftwBuffer &&o) noexcept
-      : ptr_(std::exchange(o.ptr_, nullptr)), len_(std::exchange(o.len_, 0)) {}
-  FftwBuffer &operator=(FftwBuffer &&o) noexcept {
-    if (this != &o) {
-      reset();
-      ptr_ = std::exchange(o.ptr_, nullptr);
-      len_ = std::exchange(o.len_, 0);
-    }
-    return *this;
-  }
-
-  void reset() noexcept {
-    if (ptr_) fftw_free(ptr_);
-    ptr_ = nullptr;
-    len_ = 0;
-  }
-
-  void allocate(size_t count, bool zero = false) noexcept {
-    reset();
-    const size_t n = count > 0 ? count : 1;
-    ptr_ = static_cast<T *>(fftw_malloc(n * sizeof(T)));
-    len_ = ptr_ ? count : 0;
-    if (ptr_ && zero) std::memset(ptr_, 0, n * sizeof(T));
-  }
-
-  void ensure(size_t count) noexcept {
-    if (!ptr_ || len_ < count) allocate(count, false);
-  }
-
-  T *data() noexcept { return ptr_; }
-  const T *data() const noexcept { return ptr_; }
-  double *as_double() noexcept { return reinterpret_cast<double *>(ptr_); }
-  const double *as_double() const noexcept {
-    return reinterpret_cast<const double *>(ptr_);
-  }
-  size_t size() const noexcept { return len_; }
-  explicit operator bool() const noexcept { return ptr_ != nullptr; }
-
-private:
-  T *ptr_ = nullptr;
-  size_t len_ = 0;
-};
-
-class FftwPlan {
-public:
-  FftwPlan() = default;
-  explicit FftwPlan(fftw_plan p) noexcept : plan_(p) {}
-  ~FftwPlan() { reset(); }
-  FftwPlan(const FftwPlan &) = delete;
-  FftwPlan &operator=(const FftwPlan &) = delete;
-  FftwPlan(FftwPlan &&o) noexcept : plan_(std::exchange(o.plan_, nullptr)) {}
-  FftwPlan &operator=(FftwPlan &&o) noexcept {
-    if (this != &o) {
-      reset();
-      plan_ = std::exchange(o.plan_, nullptr);
-    }
-    return *this;
-  }
-
-  void reset(fftw_plan p = nullptr) noexcept {
-    if (plan_) fftw_destroy_plan(plan_);
-    plan_ = p;
-  }
-
-  fftw_plan get() const noexcept { return plan_; }
-  explicit operator bool() const noexcept { return plan_ != nullptr; }
-
-private:
-  fftw_plan plan_ = nullptr;
-};
-
-class FftwSingleThreadGuard {
-public:
-  explicit FftwSingleThreadGuard(int saved_nth) noexcept
-      : saved_nth_(saved_nth) {
-#if (defined(CP2K_PW_HAVE_FFTW_THREADS) || defined(CP2K_MLIR_PW_HAVE_FFTW_THREADS)) && defined(_OPENMP)
-    if (saved_nth_ > 1) fftw_plan_with_nthreads(1);
-#endif
-  }
-  ~FftwSingleThreadGuard() {
-#if (defined(CP2K_PW_HAVE_FFTW_THREADS) || defined(CP2K_MLIR_PW_HAVE_FFTW_THREADS)) && defined(_OPENMP)
-    if (saved_nth_ > 1) fftw_plan_with_nthreads(saved_nth_);
-#endif
-  }
-  FftwSingleThreadGuard(const FftwSingleThreadGuard &) = delete;
-  FftwSingleThreadGuard &operator=(const FftwSingleThreadGuard &) = delete;
-
-private:
-  int saved_nth_ = 1;
-};
-#endif /* __FFTW3 */
 
 } // namespace cp2k::hpc
 

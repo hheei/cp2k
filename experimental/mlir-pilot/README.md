@@ -2,7 +2,7 @@
 
 Isolated compiler-driven optimization stack inside CP2K (`-DCP2K_USE_MLIR_PILOT=OFF` by default), uniting:
 - **Official MLIR Python Bindings Compiler Infrastructure** (`experimental/mlir-pilot/schedule-library/`): structured `tensor`/`linalg` payloads + reusable FP64 transcendental math + Transform Dialect schedules with explicit pre-transform contracts + IR-derived `cp2k_mlir_kernels_abi.h` compiled AOT into 12 native object libraries (`64/64` 4-target verified).
-- **Consolidated Production C++20 Subsystems** (`src/{common,ot,pw,xc,aobasis}/`) + thin `ISO_C_BINDING` / C ABI boundaries, with remaining `vdW` and `Grid` bridges and compatibility header shims under `experimental/mlir-pilot/csrc/`.
+- **Consolidated Production C++20 Subsystems** (`src/{common,ot,pw,xc,aobasis}/`) + thin `ISO_C_BINDING` / C ABI boundaries, with active `vdW` and `Grid` bridges under `experimental/mlir-pilot/csrc/`.
 
 ## Active Entry Points
 
@@ -43,14 +43,14 @@ For full CP2K builds, regression tests, and production-scale MPI/OpenMP benchmar
 
 | Component | Path | Role |
 |---|---|---|
-| Single Payload Registry & Kernel ABI Metadata | [schedule-library/registry.py](schedule-library/registry.py), [schedule-library/abi.py](schedule-library/abi.py) | Canonical `PayloadSpec` table deriving 12 AOT `.o` libraries, 64-case verify matrix, CMake `manifest`, zero-overhead ELF compatibility aliases, and generated `cp2k_mlir_kernels_abi.h` (93 decls) |
+| Single Payload Registry & Kernel ABI Metadata | [schedule-library/registry.py](schedule-library/registry.py), [schedule-library/abi.py](schedule-library/abi.py) | Canonical `PayloadSpec` table deriving 12 AOT `.o` libraries, 64-case verify matrix, CMake `manifest`, and generated `cp2k_mlir_kernels_abi.h` (89 canonical decls) |
 | Coherent Toolchain Discovery & Pixi Lockfile | [schedule-library/toolchain.py](schedule-library/toolchain.py), [schedule-library/_find_mlir_python.sh](schedule-library/_find_mlir_python.sh), [toolchain/pixi.toml](toolchain/pixi.toml), [toolchain/pixi.lock](toolchain/pixi.lock) | Host-neutral prefix-coherent `{mlir-translate, opt, llc}` and Python bindings discovery (zero hardcoded user paths) |
 | Generic IR & FP64 Math Helpers | [schedule-library/mlir_ir.py](schedule-library/mlir_ir.py), [schedule-library/mlir_math_ops.py](schedule-library/mlir_math_ops.py) | Thin upstream `mlir.ir` builders (`ConstPool`, `emit_func`, `emit_generic`, `emit_matmul`) + documented `≤ 1–2 ULP` FP64 `cbrt`/`log`/`exp`/`pow` & Horner `sinc`/`cos` Taylor helpers |
 | Schedules, Target Specs, & Contracts | [schedule-library/schedules.py](schedule-library/schedules.py) | `TargetSpec` table, explicit `PatternContract` pre-transform validator, upstream Transform Dialect schedules, and PassManager pipelines |
 | Unified AOT Compiler & Verifier CLI | [schedule-library/compile_mlir.py](schedule-library/compile_mlir.py), [scripts/build_mlir_kernels.sh](scripts/build_mlir_kernels.sh), [schedule-library/verify_schedule_library.sh](schedule-library/verify_schedule_library.sh) | `build`, `verify`, `manifest`, and `abi-header` subcommands with `-v/--verbose` diagnostics |
 | Domain Payload Generators & Static Fixtures | [schedule-library/generators/](schedule-library/generators/), [schedule-library/payloads/](schedule-library/payloads/) | `vdW`, `XC/LibXC`, `PBE` (`d1`+`d0`), `PW/FFT`, reusable `Linalg`, specialized `OT`, `Core` PPL, and `TargetSpec`-aware `Grid` generators + 4 conceptual `.mlir` fixtures |
-| Production C++20 Subsystems | `src/common/`, `src/ot/`, `src/pw/`, `src/xc/`, `src/aobasis/` | Shared HPC runtime/MPI (`cp2k_hpc_{runtime,mpi}.hpp`), Region 6 SCF/OT, Region 5+7B/C PW/FFT/Ray-XC, Region 3+7A XC/PBE, and Region 8 Core PPL/PPNL |
-| CMake Integration & Remaining Bridges | [CMakeLists.txt](CMakeLists.txt), [csrc/](csrc/) | Opt-in `cp2k::mlir_pilot` target (`mlir_pilot_codegen` + 12 `.o` + `vdW` & `Grid` bridges + forwarding shims + `PUBLIC` generated `cp2k_mlir_kernels_abi.h`) |
+| Production C++20 Subsystems | `src/common/`, `src/ot/`, `src/pw/`, `src/xc/`, `src/aobasis/` | Dependency-free HPC runtime (`cp2k_hpc_runtime.hpp`), opt-in MPI wrapper (`cp2k_hpc_mpi.hpp`), Region 6 SCF/OT, Region 5+7B/C PW/FFT/Ray-XC (owns FFTW3 RAII), Region 3+7A XC/PBE, and Region 8 portable Core PPL/PPNL |
+| CMake Integration & Remaining Bridges | [CMakeLists.txt](CMakeLists.txt), [csrc/](csrc/) | Opt-in `cp2k::mlir_pilot` target (`mlir_pilot_codegen` + 12 `.o` + `vdW` & `Grid` bridges + `PUBLIC` generated `cp2k_mlir_kernels_abi.h`; links only optional OpenMP + `-lm`) |
 | Standalone Legality & Accuracy Suites | [scripts/run_legality_tests.sh](scripts/run_legality_tests.sh), [tests/](tests/) | ASan + UBSan (`detect_leaks=1` non-MPI; MPI `1×1T`/`2×2T` for OT) numerical parity & adjointness tests for Regions 2–8 and Linalg/OT/Core kernels |
 
 ## Runtime Attribution Switches

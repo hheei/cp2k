@@ -148,3 +148,21 @@ Migrated `gen_core_payloads.py` from Round 2 (`413595b`) onto official MLIR Pyth
   - **Dual-Toolchain & Standalone CMake**: Verified on `mlir-python-env` (`LLVM 20.1.7`) and `MLIR_TOOLCHAIN_BIN=/usr/lib/llvm-20/bin` (`Ubuntu LLVM 20.1.2`); standalone `cmake` builds `libmlir_pilot.a` (all 12 `.o` + 4 C++20 bridges + `cp2k_mlir_kernels_abi.h`, `0` warnings).
   - **Bit-Exact Parity & Drop-In Check vs `413595b`**: `core_ppl_aux_tile8` is bit-exact (`memcmp == 0`) with `413595b`; `cp2k_mlir_kernels_abi.h` passes `-fsyntax-only -Werror` against unmodified `413595b` `cp2k_mlir_core.cpp`; unmodified `413595b` `cp2k_mlir_core.cpp` + `test_region8_core_legality.cpp` passes 100% under ASan + UBSan (`1T` & `2T`: `mmax<=6 vab=7.33e-14, f=3.15e-14, ppnl=9.44e-15`).
   - **7 / 7 ASan + UBSan Legality Suites PASS (`1T` & `2T`, `detect_leaks=1`)**: Including new [tests/test_core_kernels.cpp](tests/test_core_kernels.cpp) (`max_cc=2.97e-16`, `max_poly=1.56e-15`, verifying normal, subnormal `ok==0`, and exact-zero underflow `x <= -746`).
+
+---
+
+## 7. Merge & Post-Merge Consolidation (`06b298e` + `77ee55b`)
+
+Following the merge of the System-level optimization branch (`2026.2.1-mlir-pilot` at `06b298e`) into `2026.2.1-mlir-python` (`5aa87de`), three focused consolidation commits completed the unified architecture:
+
+1. **Core PPL Portable `Vec8` & Flattened VRR/HRR Descriptors** (`fa46ece`):
+   - Applied the Phase 3 evidence-backed Core improvements to `src/aobasis/core_os_tables.hpp` and `src/aobasis/core_ppl_integrals.cpp`: replaced nested shell vectors with precomputed flattened per-`mmax` descriptors (`FlatVrrStep`, `FlatHrrStep`) and removed `<immintrin.h>` + all `#ifdef __AVX512F__` intrinsic blocks (~75 LOC) in favor of portable by-value `Vec8` span helpers.
+   - Kept VRR/HRR and factorized PPNL in portable C++20 while preserving MLIR-generated `core_ppl_aux_tile8`. Release `-O3 -march=native` disassembly confirmed full 512-bit ZMM FMA auto-vectorization (`140` ZMM insns, `0` intrinsics); end-to-end `core_ppl` microbenchmark measured `0.99×` on O–O energy/forces and **`1.08×` faster** on QZV3P f–f forces (`14.80 vs 15.96 us`).
+2. **Canonical Generated ABI & Retirement of Transitional Aliases/Shims** (`03b53b8`):
+   - Retired the 4 transitional `ot_*` ELF aliases from [schedule-library/registry.py](schedule-library/registry.py), [schedule-library/abi.py](schedule-library/abi.py), and [schedule-library/compile_mlir.py](schedule-library/compile_mlir.py) (`linalg_kernels_mlir.o` exports only the 5 canonical `linalg_*` symbols; `cp2k_mlir_kernels_abi.h` emits 89 pure canonical declarations).
+   - Updated every MLIR consumer (`src/{xc,pw,ot,aobasis}/` + `cp2k_mlir_{vdw,grid}_bridge.cpp`) to `#include "cp2k_mlir_kernels_abi.h"` directly with `static_assert` tile/batch guards, deleting all duplicated manual `extern "C"` declarations and the 6 obsolete compatibility forwarding shims in `experimental/mlir-pilot/csrc/`.
+   - Unified `cp2k_mlir_vdw_bridge.cpp` onto `cp2k::hpc::CachedEnvFlag` / `std::atomic<int>` and `cp2k::hpc::AlignedBuf`.
+3. **Shared HPC Runtime Ownership, Module Dependencies, & Library-Readiness**:
+   - Moved FFTW3 RAII wrappers (`FftwBuffer`, `FftwPlan`, `FftwSingleThreadGuard`) out of `src/common/cp2k_hpc_runtime.hpp` into `src/pw/pw_fft_plan.hpp` (`namespace cp2k::pw`, using `CP2K_PW_HAVE_FFTW_THREADS` only). `src/common/cp2k_hpc_runtime.hpp` is now 100% dependency-free C++20 (optional OpenMP + weak-symbol `OpenBlasSingleThreadGuard`), eliminating transitive `<fftw3.h>` leakage into `xc`, `ot`, `aobasis`, `vdW`, and `Grid`.
+   - Kept `src/common/cp2k_hpc_mpi.hpp` opt-in (only included by `src/ot/ot_distributed_ops.hpp`, with clean serial fallback when `!__parallel`), and removed dead `MPI::MPI_CXX` and `FFTW3` links/definitions from [CMakeLists.txt](CMakeLists.txt) (`mlir_pilot` now links only optional OpenMP and `-lm`).
+   - Library-readiness audit verified explicit lifecycle ownership across all subsystems: opaque create/destroy session handles in OT (`cp2k_mlir_ot_session_t`/`precond_t`), mutex-guarded LRU registry with `cp2k_mlir_pw_finalize()` in PW, immutable `static const OsTables` + overflow-only `thread_local` scratch in Core PP, stateless XC/PBE drivers, and lock-free cached env controls across all 6 subsystems.

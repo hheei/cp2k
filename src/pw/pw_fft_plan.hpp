@@ -14,7 +14,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #if defined(__FFTW3)
@@ -31,14 +33,114 @@ constexpr int64_t kPwXChunkThresholdBytes = 4LL * 1024LL * 1024LL;
 
 #if defined(__FFTW3)
 
+/*----------------------------------------------------------------------------*/
+/* FFTW3 RAII Buffer, Plan, & Thread-Count Guard (owned by PW/FFT subsystem)  */
+/*----------------------------------------------------------------------------*/
+template <class T> class FftwBuffer {
+public:
+  FftwBuffer() = default;
+  ~FftwBuffer() { reset(); }
+  FftwBuffer(const FftwBuffer &) = delete;
+  FftwBuffer &operator=(const FftwBuffer &) = delete;
+  FftwBuffer(FftwBuffer &&o) noexcept
+      : ptr_(std::exchange(o.ptr_, nullptr)), len_(std::exchange(o.len_, 0)) {}
+  FftwBuffer &operator=(FftwBuffer &&o) noexcept {
+    if (this != &o) {
+      reset();
+      ptr_ = std::exchange(o.ptr_, nullptr);
+      len_ = std::exchange(o.len_, 0);
+    }
+    return *this;
+  }
+
+  void reset() noexcept {
+    if (ptr_) fftw_free(ptr_);
+    ptr_ = nullptr;
+    len_ = 0;
+  }
+
+  void allocate(size_t count, bool zero = false) noexcept {
+    reset();
+    const size_t n = count > 0 ? count : 1;
+    ptr_ = static_cast<T *>(fftw_malloc(n * sizeof(T)));
+    len_ = ptr_ ? count : 0;
+    if (ptr_ && zero) std::memset(ptr_, 0, n * sizeof(T));
+  }
+
+  void ensure(size_t count) noexcept {
+    if (!ptr_ || len_ < count) allocate(count, false);
+  }
+
+  T *data() noexcept { return ptr_; }
+  const T *data() const noexcept { return ptr_; }
+  double *as_double() noexcept { return reinterpret_cast<double *>(ptr_); }
+  const double *as_double() const noexcept {
+    return reinterpret_cast<const double *>(ptr_);
+  }
+  size_t size() const noexcept { return len_; }
+  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+  T *ptr_ = nullptr;
+  size_t len_ = 0;
+};
+
+class FftwPlan {
+public:
+  FftwPlan() = default;
+  explicit FftwPlan(fftw_plan p) noexcept : plan_(p) {}
+  ~FftwPlan() { reset(); }
+  FftwPlan(const FftwPlan &) = delete;
+  FftwPlan &operator=(const FftwPlan &) = delete;
+  FftwPlan(FftwPlan &&o) noexcept : plan_(std::exchange(o.plan_, nullptr)) {}
+  FftwPlan &operator=(FftwPlan &&o) noexcept {
+    if (this != &o) {
+      reset();
+      plan_ = std::exchange(o.plan_, nullptr);
+    }
+    return *this;
+  }
+
+  void reset(fftw_plan p = nullptr) noexcept {
+    if (plan_) fftw_destroy_plan(plan_);
+    plan_ = p;
+  }
+
+  fftw_plan get() const noexcept { return plan_; }
+  explicit operator bool() const noexcept { return plan_ != nullptr; }
+
+private:
+  fftw_plan plan_ = nullptr;
+};
+
+class FftwSingleThreadGuard {
+public:
+  explicit FftwSingleThreadGuard(int saved_nth) noexcept
+      : saved_nth_(saved_nth) {
+#if defined(CP2K_PW_HAVE_FFTW_THREADS) && defined(_OPENMP)
+    if (saved_nth_ > 1) fftw_plan_with_nthreads(1);
+#endif
+  }
+  ~FftwSingleThreadGuard() {
+#if defined(CP2K_PW_HAVE_FFTW_THREADS) && defined(_OPENMP)
+    if (saved_nth_ > 1) fftw_plan_with_nthreads(saved_nth_);
+#endif
+  }
+  FftwSingleThreadGuard(const FftwSingleThreadGuard &) = delete;
+  FftwSingleThreadGuard &operator=(const FftwSingleThreadGuard &) = delete;
+
+private:
+  int saved_nth_ = 1;
+};
+
 /* Per-OpenMP-thread scratch buffers owned by a PwPlan */
 struct PwThrWs {
-  cp2k::hpc::FftwBuffer<double> r_pl;        /* [8 * nz * ny_pad_r] */
-  cp2k::hpc::FftwBuffer<fftw_complex> c_tmp; /* [ny * nz] */
-  cp2k::hpc::FftwBuffer<fftw_complex> c_out; /* [ny * nz] */
-  cp2k::hpc::FftwBuffer<fftw_complex> c_pl;  /* [4 * nz * ny_pad_c] */
-  cp2k::hpc::FftwBuffer<fftw_complex> x_a;   /* [kPwXChunk * nx] */
-  cp2k::hpc::FftwBuffer<fftw_complex> x_b;   /* [kPwXChunk * nx] */
+  FftwBuffer<double> r_pl;        /* [8 * nz * ny_pad_r] */
+  FftwBuffer<fftw_complex> c_tmp; /* [ny * nz] */
+  FftwBuffer<fftw_complex> c_out; /* [ny * nz] */
+  FftwBuffer<fftw_complex> c_pl;  /* [4 * nz * ny_pad_c] */
+  FftwBuffer<fftw_complex> x_a;   /* [kPwXChunk * nx] */
+  FftwBuffer<fftw_complex> x_b;   /* [kPwXChunk * nx] */
 };
 
 /* Explicit-ownership plan for a distributed plane-decomposed 3D PW grid */
@@ -69,7 +171,7 @@ struct PwPlan {
   std::vector<int32_t> bw_sc_half, bw_sd_half, bw_rc_half, bw_rd_half;
 
   /* Persistent MPI & internal ray buffers */
-  cp2k::hpc::FftwBuffer<fftw_complex> rr_buf, sb_buf, gin_half, z_rays;
+  FftwBuffer<fftw_complex> rr_buf, sb_buf, gin_half, z_rays;
 
   /* Ray-plane linear index tables */
   std::vector<int32_t> full_lin, full_lin_off, full_tile_off;
@@ -88,11 +190,11 @@ struct PwPlan {
   bool fs_sym_all_present = false;
 
   /* Single-threaded FFTW3 plans executed across OpenMP threads */
-  cp2k::hpc::FftwPlan p_r2c_z, p_c2c_y_half_fw, p_c2c_y_half_bw, p_c2r_z;
-  cp2k::hpc::FftwPlan p_c2c_z_fw, p_c2c_y_fw, p_c2c_y_bw, p_c2c_z_bw;
-  cp2k::hpc::FftwPlan p_x_fw_b8, p_x_fw_b1, p_x_bw_b8, p_x_bw_b1;
-  cp2k::hpc::FftwPlan p_x_str_fw_half, p_x_str_bw_half;
-  cp2k::hpc::FftwPlan p_x_str_fw_full, p_x_str_bw_full;
+  FftwPlan p_r2c_z, p_c2c_y_half_fw, p_c2c_y_half_bw, p_c2r_z;
+  FftwPlan p_c2c_z_fw, p_c2c_y_fw, p_c2c_y_bw, p_c2c_z_bw;
+  FftwPlan p_x_fw_b8, p_x_fw_b1, p_x_bw_b8, p_x_bw_b1;
+  FftwPlan p_x_str_fw_half, p_x_str_bw_half;
+  FftwPlan p_x_str_fw_full, p_x_str_bw_full;
 
   std::vector<PwThrWs> thr;
 };
