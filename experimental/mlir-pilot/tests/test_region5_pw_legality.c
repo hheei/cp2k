@@ -533,6 +533,82 @@ static void test_derive_and_boxes(void) {
   free(src); free(dst); free(buf);
 }
 
+static void test_pw_copy_pack_kernels(void) {
+  const int64_t sizes[] = {0, 1, 7, 63, 64, 65, 197};
+  double max_err = 0.0;
+  for (size_t is = 0; is < sizeof(sizes) / sizeof(sizes[0]); is++) {
+    const int64_t n = sizes[is];
+    const size_t sz = (size_t)(n > 0 ? n : 1);
+    double *a = (double *)calloc(sz, sizeof(double));
+    double *b = (double *)calloc(sz, sizeof(double));
+    double *sa_arr = (double *)calloc(sz, sizeof(double));
+    double *sb_arr = (double *)calloc(sz, sizeof(double));
+    double *oa = (double *)calloc(sz, sizeof(double));
+    double *ob = (double *)calloc(sz, sizeof(double));
+    double *z = (double *)calloc(2 * sz, sizeof(double));
+    double *z2 = (double *)calloc(2 * sz, sizeof(double));
+    double *zr = (double *)calloc(2 * sz, sizeof(double));
+    for (int64_t i = 0; i < n; i++) {
+      a[i] = sin(0.23 * (double)i + 0.1);
+      b[i] = cos(0.37 * (double)i - 0.2);
+      sa_arr[i] = 0.5 + 0.4 * sin(0.11 * (double)i);
+      sb_arr[i] = -0.3 + 0.6 * cos(0.19 * (double)i);
+    }
+
+    /* 1. r2c & c2r */
+    cp2k_mlir_pw_r2c(n, a, z);
+    cp2k_mlir_pw_c2r(n, z, oa);
+    for (int64_t i = 0; i < n; i++) {
+      double e = fmax(fabs(z[2 * i] - a[i]), fmax(fabs(z[2 * i + 1]), fabs(oa[i] - a[i])));
+      if (e > max_err) max_err = e;
+    }
+
+    /* 2. pack_pair & unpack_pair (overwrite + accum) */
+    cp2k_mlir_pw_pack_pair(n, a, b, 1.0, 1.0, z);
+    cp2k_mlir_pw_unpack_pair(n, z, oa, ob, 0);
+    cp2k_mlir_pw_unpack_pair(n, z, oa, ob, 1);
+    for (int64_t i = 0; i < n; i++) {
+      double e = fmax(fabs(oa[i] - 2.0 * a[i]), fabs(ob[i] - 2.0 * b[i]));
+      if (e > max_err) max_err = e;
+    }
+    cp2k_mlir_pw_pack_pair(n, a, b, -1.5, 2.25, z);
+    for (int64_t i = 0; i < n; i++) {
+      double e = fmax(fabs(z[2 * i] - (-1.5 * a[i])), fabs(z[2 * i + 1] - (2.25 * b[i])));
+      if (e > max_err) max_err = e;
+    }
+
+    /* 3. pack_pair_scaled (sa=sb=-1, +1, general) */
+    const double scs[3][2] = {{-1.0, -1.0}, {1.0, 1.0}, {-0.75, 1.25}};
+    for (int k = 0; k < 3; k++) {
+      cp2k_mlir_pw_pack_pair_scaled(n, a, b, sa_arr, sb_arr, scs[k][0], scs[k][1], z);
+      for (int64_t i = 0; i < n; i++) {
+        double rr = scs[k][0] * (sa_arr[i] * a[i]);
+        double ri = scs[k][1] * (sb_arr[i] * b[i]);
+        double e = fmax(fabs(z[2 * i] - rr), fabs(z[2 * i + 1] - ri));
+        if (e > max_err) max_err = e;
+      }
+    }
+
+    /* 4. ig_mul_ortho_local (overwrite + accum) */
+    cp2k_mlir_pw_ig_mul_ortho_local(n, sa_arr, z, z2, 0);
+    cp2k_mlir_pw_ig_mul_ortho_local(n, sa_arr, z, z2, 1);
+    for (int64_t i = 0; i < n; i++) {
+      double rr = -(z[2 * i + 1] * sa_arr[i]);
+      double ri = z[2 * i] * sa_arr[i];
+      double e = fmax(fabs(z2[2 * i] - 2.0 * rr), fabs(z2[2 * i + 1] - 2.0 * ri));
+      if (e > max_err) max_err = e;
+    }
+
+    free(a); free(b); free(sa_arr); free(sb_arr);
+    free(oa); free(ob); free(z); free(z2); free(zr);
+  }
+  printf("[MLIR PW Real/Complex Pack & iG Kernels] 7 sizes, max_err=%.3e\n", max_err);
+  if (max_err > 1e-14) {
+    fprintf(stderr, "FAIL: PW copy/pack/iG tolerance exceeded (%.3e)!\n", max_err);
+    exit(1);
+  }
+}
+
 int main(void) {
   test_real_case("HALFSPACE even 16x16x18 (sph=0)",       1, 16, 16, 18, PW_HALFSPACE, 0, 1, 1);
   test_real_case("HALFSPACE even 16x16x18 (sph=1)",       2, 16, 16, 18, PW_HALFSPACE, 1, 1, 1);
@@ -551,6 +627,7 @@ int main(void) {
   test_complex_and_ray_xc(14, 36, 24, 26);
   test_complex_and_ray_xc(16, 16, 128, 130);
   test_derive_and_boxes();
+  test_pw_copy_pack_kernels();
   cp2k_mlir_pw_finalize();
   printf("ALL REGION 5 PW LEGALITY TESTS PASSED (0 leaks expected under ASan/UBSan)!\n");
   return 0;

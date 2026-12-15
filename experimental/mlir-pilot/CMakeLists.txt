@@ -5,7 +5,7 @@
 
 cmake_minimum_required(VERSION 3.22)
 
-project(cp2k_mlir_pilot LANGUAGES C)
+project(cp2k_mlir_pilot LANGUAGES C CXX)
 
 set(CP2K_MLIR_PILOT_TARGET
     "x86_avx512"
@@ -20,10 +20,9 @@ set(CP2K_MLIR_ROOT
 set(_mlir_ir_dir "${CMAKE_CURRENT_BINARY_DIR}/ir")
 set(_mlir_objs
     "${_mlir_ir_dir}/vdw_energy_mlir.o"
-    "${_mlir_ir_dir}/vdw_spline_batch_mlir.o"
-    "${_mlir_ir_dir}/vdw_accum_batch_mlir.o"
-    "${_mlir_ir_dir}/vdw_energy_inplace_mlir.o"
+    "${_mlir_ir_dir}/vdw_q0_kernels_mlir.o"
     "${_mlir_ir_dir}/xc_gga_kernels_mlir.o"
+    "${_mlir_ir_dir}/xc_libxc_kernels_mlir.o"
     "${_mlir_ir_dir}/grid_move_center_mlir.o"
     "${_mlir_ir_dir}/grid_collocate_mlir.o"
     "${_mlir_ir_dir}/grid_integrate_mlir.o"
@@ -33,6 +32,7 @@ set(_mlir_build_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_mlir_kernels.s
 set(_mlir_deps
     "${_mlir_build_script}"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/mlir_gen_common.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/mlir_math_ops.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_vdw_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_xc_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_grid_payloads.py"
@@ -59,7 +59,7 @@ add_custom_command(
           "MCPU=${CP2K_MLIR_PILOT_MCPU}"
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
   DEPENDS ${_mlir_deps}
-  COMMENT "AOT compiling MLIR Regions 1-5 (vdW + XC GGA + Grid + PW) kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
+  COMMENT "AOT compiling MLIR Regions 1-5 (vdW + XC + Grid + PW) kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
   VERBATIM
 )
 
@@ -71,18 +71,18 @@ set_source_files_properties(
 )
 
 add_library(mlir_pilot STATIC
-  csrc/cp2k_mlir_vdw_bridge.c
-  csrc/cp2k_mlir_xc_bridge.c
-  csrc/cp2k_mlir_grid_bridge.c
-  csrc/cp2k_mlir_pw.c
+  csrc/cp2k_mlir_vdw_bridge.cpp
+  csrc/cp2k_mlir_xc_bridge.cpp
+  csrc/cp2k_mlir_grid_bridge.cpp
+  csrc/cp2k_mlir_pw.cpp
   ${_mlir_objs}
 )
 add_library(cp2k::mlir_pilot ALIAS mlir_pilot)
 
 set_target_properties(mlir_pilot PROPERTIES
-  C_STANDARD 17
-  C_STANDARD_REQUIRED ON
-  C_EXTENSIONS OFF
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
   POSITION_INDEPENDENT_CODE ON
 )
 
@@ -91,11 +91,13 @@ target_include_directories(mlir_pilot
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/csrc>
 )
 
-if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|IntelLLVM")
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|IntelLLVM")
   target_compile_options(mlir_pilot PRIVATE -Wall -Wextra)
 endif()
 
-if(TARGET OpenMP::OpenMP_C)
+if(TARGET OpenMP::OpenMP_CXX)
+  target_link_libraries(mlir_pilot PRIVATE OpenMP::OpenMP_CXX)
+elseif(TARGET OpenMP::OpenMP_C)
   target_link_libraries(mlir_pilot PRIVATE OpenMP::OpenMP_C)
 endif()
 

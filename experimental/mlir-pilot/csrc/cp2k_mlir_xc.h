@@ -4,6 +4,7 @@
 #ifndef CP2K_MLIR_XC_H
 #define CP2K_MLIR_XC_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -53,6 +54,28 @@ void cp2k_mlir_xc_post_div_scale_rks(
 void cp2k_mlir_xc_ig_mul_ortho(
     int64_t ng, int32_t dir0, double b_dir, int32_t nyq,
     const int32_t *g_hat, const double *z_in, double *z_out, int32_t accum);
+
+/* LibXC 7.0.0 UKS fast-path drivers backed by target-agnostic MLIR kernels
+ * (xc_libxc_kernels_mlir.o via mlir_math_ops). Edge/vacuum tiles and tail
+ * lanes delegate directly to caller-provided LibXC fallback callbacks, keeping
+ * mlir_pilot free of any LibXC build dependency. */
+typedef void (*cp2k_mlir_xc_lda_fallback_fn)(const void *func, size_t np,
+                                             const double *rho, double *zk,
+                                             double *vrho);
+typedef void (*cp2k_mlir_xc_gga_fallback_fn)(const void *func, size_t np,
+                                             const double *rho,
+                                             const double *sigma, double *zk,
+                                             double *vrho, double *vsigma);
+
+void cp2k_mlir_xc_lda_c_pw_pol_fast(const void *func, size_t np,
+                                    const double *rho, double *zk,
+                                    double *vrho,
+                                    cp2k_mlir_xc_lda_fallback_fn fallback_fn);
+
+void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
+    const void *func, size_t np, const double *rho, const double *sigma,
+    double *zk, double *vrho, double *vsigma,
+    cp2k_mlir_xc_gga_fallback_fn fallback_fn);
 
 #ifdef __cplusplus
 }

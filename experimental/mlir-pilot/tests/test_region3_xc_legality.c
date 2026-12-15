@@ -10,6 +10,10 @@
 /*----------------------------------------------------------------------------*/
 #include "cp2k_mlir_xc.h"
 
+#ifdef HAVE_LIBXC
+#include <xc.h>
+#endif
+
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -227,12 +231,122 @@ static void test_size(int64_t n) {
   free(g_hat); free(zin);
 }
 
+#ifdef HAVE_LIBXC
+static void cb_lda_exc_vxc(const void *f, size_t np, const double *rho,
+                           double *zk, double *vrho) {
+  xc_lda_exc_vxc((const xc_func_type *)f, np, rho, zk, vrho);
+}
+
+static void cb_gga_exc_vxc(const void *f, size_t np, const double *rho,
+                           const double *sigma, double *zk, double *vrho,
+                           double *vsigma) {
+  xc_gga_exc_vxc((const xc_func_type *)f, np, rho, sigma, zk, vrho, vsigma);
+}
+
+static void test_libxc_mlir_fast(void) {
+  xc_func_type f_lda, f_gga;
+  if (xc_func_init(&f_lda, 12, XC_POLARIZED) != 0 ||
+      xc_func_init(&f_gga, 171, XC_POLARIZED) != 0) {
+    fprintf(stderr, "FAIL: xc_func_init failed\n");
+    exit(1);
+  }
+  const size_t sizes[] = {0, 1, 17, 63, 64, 65, 199, 512};
+  double max_rel_lda = 0.0, max_rel_gga = 0.0;
+  for (size_t is = 0; is < sizeof(sizes) / sizeof(sizes[0]); ++is) {
+    const size_t np = sizes[is];
+    const size_t sz = np > 0 ? np : 1;
+    double *rho = calloc(2 * sz, sizeof(double));
+    double *sig = calloc(3 * sz, sizeof(double));
+    double *zk_g = calloc(sz, sizeof(double)), *zk_r = calloc(sz, sizeof(double));
+    double *vr_g = calloc(2 * sz, sizeof(double)), *vr_r = calloc(2 * sz, sizeof(double));
+    double *vs_g = calloc(3 * sz, sizeof(double)), *vs_r = calloc(3 * sz, sizeof(double));
+
+    for (size_t i = 0; i < np; ++i) {
+      if (np >= 256 && i >= 64 && i < 128) {
+        /* Pure vacuum 64-pt tile */
+        rho[2 * i] = 1e-20;
+        rho[2 * i + 1] = 1e-20;
+        sig[3 * i] = sig[3 * i + 1] = sig[3 * i + 2] = 0.0;
+      } else if (i % 17 == 0) {
+        /* Extreme spin polarization (falls back to LibXC) */
+        rho[2 * i] = 0.25;
+        rho[2 * i + 1] = 1e-5;
+        sig[3 * i] = 0.04; sig[3 * i + 1] = 0.0; sig[3 * i + 2] = 1e-12;
+      } else if (i % 17 == 1) {
+        /* Huge sigma (u >= 1e16 -> falls back to LibXC) */
+        rho[2 * i] = 1e-7;
+        rho[2 * i + 1] = 1e-7;
+        sig[3 * i] = 1e8; sig[3 * i + 1] = 0.0; sig[3 * i + 2] = 1e8;
+      } else {
+        uint64_t h = (uint64_t)(i + 1) * 6364136223846793005ULL + 1442695040888963407ULL;
+        double u1 = (double)((h >> 11) & 0xFFFFULL) / 65536.0;
+        double u2 = (double)((h >> 27) & 0xFFFFULL) / 65536.0;
+        double u3 = (double)((h >> 43) & 0xFFFFULL) / 65536.0;
+        double r_tot = pow(10.0, -9.0 + 11.0 * u1);
+        double frac = 0.15 + 0.7 * u2;
+        rho[2 * i] = r_tot * frac;
+        rho[2 * i + 1] = r_tot * (1.0 - frac);
+        double s_base = pow(r_tot, 8.0 / 3.0) * (0.01 + 5.0 * u3);
+        sig[3 * i] = s_base;
+        sig[3 * i + 1] = 0.3 * s_base;
+        sig[3 * i + 2] = 0.8 * s_base;
+      }
+    }
+
+    xc_lda_exc_vxc(&f_lda, np, rho, zk_r, vr_r);
+    cp2k_mlir_xc_lda_c_pw_pol_fast(&f_lda, np, rho, zk_g, vr_g, cb_lda_exc_vxc);
+    for (size_t i = 0; i < np; ++i) {
+      double a0 = fabs(zk_g[i] - zk_r[i]);
+      double a1 = fabs(vr_g[2 * i] - vr_r[2 * i]);
+      double a2 = fabs(vr_g[2 * i + 1] - vr_r[2 * i + 1]);
+      double e0 = a0 / (fabs(zk_r[i]) + 1e-2);
+      double e1 = a1 / (fabs(vr_r[2 * i]) + 1e-2);
+      double e2 = a2 / (fabs(vr_r[2 * i + 1]) + 1e-2);
+      double em = fmax(e0, fmax(e1, e2));
+      if (em > max_rel_lda) max_rel_lda = em;
+      if (a0 > 1e-14 + 1e-13 * fabs(zk_r[i]) ||
+          a1 > 1e-14 + 1e-13 * fabs(vr_r[2 * i]) ||
+          a2 > 1e-14 + 1e-13 * fabs(vr_r[2 * i + 1])) {
+        fprintf(stderr, "FAIL [lda_c_pw_pol]: np=%zu i=%zu abs=(%.3e,%.3e,%.3e)\n", np, i, a0, a1, a2);
+        exit(1);
+      }
+    }
+
+    xc_gga_exc_vxc(&f_gga, np, rho, sig, zk_r, vr_r, vs_r);
+    cp2k_mlir_xc_gga_x_optb86b_pol_fast(&f_gga, np, rho, sig, zk_g, vr_g, vs_g, cb_gga_exc_vxc);
+    for (size_t i = 0; i < np; ++i) {
+      double e0 = fabs(zk_g[i] - zk_r[i]) / (fabs(zk_r[i]) + 1e-30);
+      double e1 = fabs(vr_g[2 * i] - vr_r[2 * i]) / (fabs(vr_r[2 * i]) + 1e-30);
+      double e2 = fabs(vr_g[2 * i + 1] - vr_r[2 * i + 1]) / (fabs(vr_r[2 * i + 1]) + 1e-30);
+      double e3 = fabs(vs_g[3 * i] - vs_r[3 * i]) / (fabs(vs_r[3 * i]) + 1e-30);
+      double e4 = fabs(vs_g[3 * i + 1] - vs_r[3 * i + 1]);
+      double e5 = fabs(vs_g[3 * i + 2] - vs_r[3 * i + 2]) / (fabs(vs_r[3 * i + 2]) + 1e-30);
+      double em = fmax(fmax(e0, fmax(e1, e2)), fmax(e3, fmax(e4, e5)));
+      if (em > max_rel_gga) max_rel_gga = em;
+      if (em > 1e-13) {
+        fprintf(stderr, "FAIL [gga_x_optb86b_pol]: np=%zu i=%zu rel=%.3e\n", np, i, em);
+        exit(1);
+      }
+    }
+    free(rho); free(sig);
+    free(zk_g); free(zk_r); free(vr_g); free(vr_r); free(vs_g); free(vs_r);
+  }
+  xc_func_end(&f_lda);
+  xc_func_end(&f_gga);
+  printf("PASS LibXC MLIR fast-paths (lda_c_pw max_rel=%.2e, gga_x_optb86b max_rel=%.2e)\n",
+         max_rel_lda, max_rel_gga);
+}
+#endif
+
 int main(void) {
   const int64_t sizes[] = {0, 1, 17, 63, 64, 65, 199, 1024, 4123};
   const int ns = (int)(sizeof(sizes) / sizeof(sizes[0]));
   for (int s = 0; s < ns; ++s) {
     test_size(sizes[s]);
   }
+#ifdef HAVE_LIBXC
+  test_libxc_mlir_fast();
+#endif
   printf("PASS test_region3_xc_legality (%d sizes, max_err=%.3e)\n", ns,
          g_max_err);
   return 0;

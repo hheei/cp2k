@@ -46,7 +46,6 @@ MODULE qs_dispersion_types
    TYPE r2c_plane_buf_type
       REAL(KIND=C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER    :: r_pl => NULL()
       REAL(KIND=C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER    :: r_pl2 => NULL()
-      REAL(KIND=C_DOUBLE), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: r_pl_blk => NULL()
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:, :), CONTIGUOUS, &
          POINTER                                                   :: c_pl => NULL()
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, &
@@ -85,27 +84,21 @@ MODULE qs_dispersion_types
          POINTER                             :: x_scratch_b => NULL()
       TYPE(fft_plan_type)                    :: plan_x_fw = fft_plan_type()
       TYPE(fft_plan_type)                    :: plan_x_bw = fft_plan_type()
-      ! Ray-tiled batched C2C plans (bcur = 3, 4, 8; r_tile = 8) for Region 2A + 2B
+      ! Ray-tiled batched C2C plan (bcur = 3, r_tile = 8) for 3-dir div_hpot
       INTEGER                                :: r_tile = 8
       INTEGER                                :: nrt_loc = 0, pitch_rt_loc = 0
       INTEGER, DIMENSION(:), ALLOCATABLE     :: nrt_h, pitch_rt_h
       INTEGER, DIMENSION(:), ALLOCATABLE     :: scount_rt, sdispl_rt, rcount_rt, rdispl_rt
       INTEGER                                :: send_total_rt = 0, recv_total_rt = 0
       TYPE(C_PTR)                            :: plan_x_fw_b3 = C_NULL_PTR
-      TYPE(C_PTR)                            :: plan_x_fw_b4 = C_NULL_PTR
-      TYPE(C_PTR)                            :: plan_x_bw_b4 = C_NULL_PTR
-      TYPE(C_PTR)                            :: plan_x_fw_b8 = C_NULL_PTR
-      TYPE(C_PTR)                            :: plan_x_bw_b8 = C_NULL_PTR
       ! Persistent reusable workspace (allocated lazily, freed in vdw_r2c_plan_release)
       LOGICAL                                :: ws_valid = .FALSE.
-      INTEGER                                :: ws_batch = 0, ws_layout = 0
-      INTEGER                                :: ws_nqs = 0, ws_nqs_pad = 0
+      INTEGER                                :: ws_batch = 0, ws_nqs = 0
       INTEGER                                :: ws_rr_cap = 0, ws_sbuf_cap = 0
       TYPE(r2c_plane_buf_type), DIMENSION(:), ALLOCATABLE :: ws_pbuf
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, POINTER :: ws_rr_h => NULL()
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, POINTER :: ws_sbuf_h => NULL()
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: ws_thetas_h => NULL()
-      REAL(KIND=C_DOUBLE), DIMENSION(:, :, :, :), CONTIGUOUS, POINTER :: ws_thetas_ri => NULL()
       ! Disjoint-lifetime shared real-space slabs: ws_slab_a serves rho_t (Stage 1-4) & potential_t (Stage 6-8)
       REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_slab_a
       REAL(KIND=dp), DIMENSION(:, :, :, :), ALLOCATABLE :: ws_drho_t
@@ -113,10 +106,6 @@ MODULE qs_dispersion_types
       REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_dq0_drho_t, ws_dq0_dgradrho_t, ws_hpot_t
       INTEGER(KIND=int_4), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin_t
       INTEGER(KIND=C_INT8_T), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin8_t
-      ! Cached padded kernel/d2phi_dk2 tables for NQS_PAD = 24 (built once per dispersion_env)
-      INTEGER                                :: ws_kpad_nr = -1
-      REAL(KIND=C_DOUBLE), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: ws_kernel_pad => NULL()
-      REAL(KIND=C_DOUBLE), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: ws_d2phi_pad => NULL()
    END TYPE vdw_r2c_plan_type
 
    TYPE qs_dispersion_type
@@ -315,8 +304,7 @@ CONTAINS
 
       IF (ALLOCATED(plan%ws_pbuf)) THEN
          DO tid = LBOUND(plan%ws_pbuf, 1), UBOUND(plan%ws_pbuf, 1)
-            IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl_blk)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl_blk)
-            NULLIFY (plan%ws_pbuf(tid)%r_pl)
+            IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl)
             IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl2)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl2)
             IF (ASSOCIATED(plan%ws_pbuf(tid)%c_pl)) CALL fftw_dealloc(plan%ws_pbuf(tid)%c_pl)
             IF (ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_a)) CALL fftw_dealloc(plan%ws_pbuf(tid)%x_tmp_a)
@@ -327,9 +315,6 @@ CONTAINS
       IF (ASSOCIATED(plan%ws_rr_h)) CALL fftw_dealloc(plan%ws_rr_h)
       IF (ASSOCIATED(plan%ws_sbuf_h)) CALL fftw_dealloc(plan%ws_sbuf_h)
       IF (ASSOCIATED(plan%ws_thetas_h)) CALL fftw_dealloc(plan%ws_thetas_h)
-      IF (ASSOCIATED(plan%ws_thetas_ri)) CALL fftw_dealloc(plan%ws_thetas_ri)
-      IF (ASSOCIATED(plan%ws_kernel_pad)) CALL fftw_dealloc(plan%ws_kernel_pad)
-      IF (ASSOCIATED(plan%ws_d2phi_pad)) CALL fftw_dealloc(plan%ws_d2phi_pad)
       IF (ALLOCATED(plan%ws_slab_a)) DEALLOCATE (plan%ws_slab_a)
       IF (ALLOCATED(plan%ws_drho_t)) DEALLOCATE (plan%ws_drho_t)
       IF (ALLOCATED(plan%ws_q0_t)) DEALLOCATE (plan%ws_q0_t)
@@ -339,10 +324,8 @@ CONTAINS
       IF (ALLOCATED(plan%ws_spline_bin_t)) DEALLOCATE (plan%ws_spline_bin_t)
       IF (ALLOCATED(plan%ws_spline_bin8_t)) DEALLOCATE (plan%ws_spline_bin8_t)
       plan%ws_valid = .FALSE.
-      plan%ws_batch = 0; plan%ws_layout = 0
-      plan%ws_nqs = 0; plan%ws_nqs_pad = 0
+      plan%ws_batch = 0; plan%ws_nqs = 0
       plan%ws_rr_cap = 0; plan%ws_sbuf_cap = 0
-      plan%ws_kpad_nr = -1
    END SUBROUTINE vdw_r2c_ws_release
 
 ! **************************************************************************************************
@@ -356,10 +339,6 @@ CONTAINS
       CALL fftw3_destroy_raw_plan(plan%plan_r2c_2d)
       CALL fftw3_destroy_raw_plan(plan%plan_c2r_2d)
       CALL fftw3_destroy_raw_plan(plan%plan_x_fw_b3)
-      CALL fftw3_destroy_raw_plan(plan%plan_x_fw_b4)
-      CALL fftw3_destroy_raw_plan(plan%plan_x_bw_b4)
-      CALL fftw3_destroy_raw_plan(plan%plan_x_fw_b8)
-      CALL fftw3_destroy_raw_plan(plan%plan_x_bw_b8)
       CALL fftw3_destroy_raw_plan(plan%plan_x_fw_b16)
       CALL fftw3_destroy_raw_plan(plan%plan_x_fw_rem)
       CALL fftw3_destroy_raw_plan(plan%plan_x_bw_b16)

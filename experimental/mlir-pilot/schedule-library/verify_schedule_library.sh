@@ -165,15 +165,15 @@ PY
     "$payload" "gpu_fused_compute" "nvidia_gpu" "$entries" "$fmas" "$ptx_lines"
 }
 
-echo "=== Reusable MLIR Schedule Library Verification Matrix (13 Payloads x 4 Targets = 52 Compilations) ==="
-for payload in vdw_energy weighted_contraction vdw_energy_packed vdw_energy_inplace; do
+echo "=== Reusable MLIR Schedule Library Verification Matrix (12 Payloads x 4 Targets = 48 Compilations) ==="
+for payload in vdw_energy weighted_contraction vdw_energy_packed; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_compute_bound" "$target"
   done
   run_gpu_case "$payload" "stage1_gpu_compute"
 done
 
-for payload in vdw_spline xc_postprocess vdw_spline_batch vdw_accum_batch xc_gga_kernels pw_kernels; do
+for payload in vdw_spline xc_postprocess vdw_q0_kernels xc_gga_kernels xc_libxc_kernels pw_kernels; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_memory_bound" "$target"
   done

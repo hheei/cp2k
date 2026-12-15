@@ -19,9 +19,11 @@ memref.alloc and ZERO target-specific code in this generator.
 """
 from __future__ import annotations
 
+import math
 from typing import List
 
 from mlir_gen_common import TILE, maps, run_generator_cli, types
+from mlir_math_ops import ScalarMathBuilder
 
 
 # =============================================================================
@@ -468,8 +470,245 @@ def gen_xc_gga_kernels() -> str:
     return header + "\n".join(parts) + "}\n"
 
 
+# =============================================================================
+# 4. LibXC 7.0.0 UKS Fast-Path Kernels (LDA_C_PW id=12, GGA_X_OPTB86B_VDW id=171)
+#    Built on reusable mlir_math_ops (cbrt_pos, log_pos, pow_m08_ge1); replaces
+#    ~1,150 LOC of duplicated handwritten AVX-512/AVX2 intrinsics.
+# =============================================================================
+def _emit_xc_lda_c_pw_pol_tile() -> str:
+    b = ScalarMathBuilder()
+    pi = 3.141592653589793238462643383279502884197
+    c_t3 = 1.442249570307408382321638310780109588392
+    c_t6 = math.cbrt(1.0 / pi) if hasattr(math, "cbrt") else (1.0 / pi) ** (1.0 / 3.0)
+    c_t8 = 1.587401051968199474751705639272308260391 ** 2
+    c_t9 = c_t6 * c_t8
+    c_t20_t8 = (c_t3 * c_t6) * c_t8
+    c_t73 = 1.0 / (2.0 * 1.259921049894873164767210607278228350570 - 2.0)
+    c_t134 = 1.0 / 1.709921
+    a0, a1, a2 = 0.031091, 0.015545, 0.016887
+    al0, al1, al2 = 0.21370, 0.20548, 0.11125
+    b10, b11, b12 = 7.5957, 14.1189, 10.357
+    b20, b21, b22 = 3.5876, 6.1977, 3.6231
+    b30, b31, b32 = 1.6382, 3.3662, 0.88026
+    b40, b41, b42 = 0.49294, 0.62517, 0.49671
+
+    ra, rb = "%ra", "%rb"
+    t10 = b.add(ra, rb)
+    t11 = b.cbrt_pos(t10)
+    t12 = b.div(b.fc(1.0), t11)
+    t13 = b.mul(b.fc(c_t9), t12)
+    t22 = b.mul(b.fc(c_t20_t8), t12)
+    t23 = b.sqrt(t22)
+    t31 = b.mul(t22, t23)
+    t35 = b.mul(b.fc(0.25), t22)
+    t38 = b.mul(t35, t35)
+    t13_q = b.mul(b.fc(0.25), t13)
+    t23_h = b.mul(b.fc(0.5), t23)
+    t31_e = b.mul(b.fc(0.125), t31)
+
+    def pw_ch(aa: float, al: float, b1: float, b2: float, b3: float, b4: float):
+        ti = b.fma(b.fc(al * c_t3), t13_q, b.fc(1.0))
+        t4_term = b.mul(b.fc(b4), t38)
+        td = b.fma(b.fc(b1), t23_h, b.fma(b.fc(b2 * c_t3), t13_q, b.fma(b.fc(b3), t31_e, t4_term)))
+        tu = b.add(b.fc(1.0), b.div(b.fc(0.5 / aa), td))
+        tl = b.log_pos(tu)
+        return ti, t4_term, td, tu, tl
+
+    t16, t39, t40, t44, t45 = pw_ch(a0, al0, b10, b20, b30, b40)
+    t46 = b.mul(b.fc(a0), b.mul(t16, t45))
+    t47 = b.add(t46, t46)
+    t80, t97, t98, t102, t103 = pw_ch(a1, al1, b11, b21, b31, b41)
+    t110, t127, t128, t132, t133 = pw_ch(a2, al2, b12, b22, b32, b42)
+    t135 = b.mul(t133, b.fc(c_t134))
+
+    t48 = b.sub(ra, rb)
+    t49 = b.mul(t48, t48)
+    t50 = b.mul(t49, t49)
+    t51 = b.mul(t10, t10)
+    t52 = b.mul(t51, t51)
+    t53 = b.div(b.fc(1.0), t52)
+    t54 = b.mul(t50, t53)
+    t55 = b.div(b.fc(1.0), t10)
+    t56 = b.mul(t48, t55)
+    t57 = b.add(b.fc(1.0), t56)
+    t64 = b.sub(b.fc(1.0), t56)
+    t61 = b.cbrt_pos(t57)
+    t66 = b.cbrt_pos(t64)
+    t69 = b.sub(b.fma(t61, t57, b.mul(t66, t64)), b.fc(2.0))
+    t74 = b.mul(t69, b.fc(c_t73))
+
+    t138 = b.fnma(b.fc(2.0 * a1), b.mul(t80, t103), b.fnma(b.fc(2.0 * a2), b.mul(t110, t135), t47))
+    t139 = b.mul(t74, t138)
+    t140 = b.mul(t54, t139)
+    t143 = b.mul(t110, t135)
+    t145 = b.mul(b.fc(2.0 * a2), b.mul(t74, t143))
+    tzk0 = b.add(b.sub(t140, t47), t145)
+
+    t149 = b.mul(t12, t55)
+    t160 = b.mul(b.fc(c_t9), t149)
+    t157 = b.div(b.fc(1.0), t23)
+    t160_12 = b.mul(b.fc(1.0 / 12.0), t160)
+    t160_0625 = b.mul(b.fc(0.0625), t160)
+    t55_2_3 = b.mul(b.fc(2.0 / 3.0), t55)
+
+    def pw_dterm(b1: float, b2: float, b3: float, t4_term: str) -> str:
+        return b.neg(
+            b.fma(
+                b.fc(b1 * c_t3),
+                b.mul(t157, t160_12),
+                b.fma(
+                    b.fc(b2 * c_t3),
+                    t160_12,
+                    b.fma(b.fc(b3 * c_t3), b.mul(t23, t160_0625), b.mul(t4_term, t55_2_3)),
+                ),
+            )
+        )
+
+    t153 = b.mul(b.fc(a0 * al0 * c_t3), b.mul(t160, b.mul(t45, b.fc(1.0 / 6.0))))
+    t173 = pw_dterm(b10, b20, b30, t39)
+    t176 = b.mul(b.div(t16, b.mul(t40, t40)), b.div(t173, t44))
+    t222 = pw_dterm(b11, b21, b31, t97)
+    t208_224 = b.mul(b.div(t80, b.mul(t98, t98)), b.div(t222, t102))
+    t248 = pw_dterm(b12, b22, b32, t127)
+    t233 = b.div(b.fc(1.0), b.mul(t128, t128))
+    t268 = b.div(b.fc(c_t134), t132)
+    t234_251 = b.mul(t110, b.mul(b.mul(t233, t248), t268))
+
+    t253_1 = b.fma(
+        b.fc(a1 * al1 * c_t3),
+        b.mul(t160, b.mul(t103, b.fc(1.0 / 6.0))),
+        b.sub(t208_224, b.add(t153, t176)),
+    )
+    t265_base = b.mul(b.fc(a2 * al2 * c_t3), b.mul(t160, b.mul(t135, b.fc(1.0 / 6.0))))
+    t253 = b.add(b.add(t253_1, t265_base), t234_251)
+    t255 = b.mul(t54, b.mul(t74, t253))
+    t265 = b.mul(t74, t265_base)
+    t270 = b.mul(t74, t234_251)
+
+    t180 = b.mul(b.fc(4.0), b.mul(b.mul(b.mul(t49, t48), t53), t139))
+    t185 = b.mul(b.fc(4.0), b.mul(b.mul(t54, t55), t139))
+    t187 = b.mul(t48, b.mul(t55, t55))
+    t188 = b.sub(t55, t187)
+    t273 = b.sub(b.neg(t55), t187)
+    df_dz = b.mul(b.mul(b.fc(4.0 / 3.0), b.sub(t61, t66)), b.fc(c_t73))
+    t197 = b.mul(df_dz, t188)
+    t282 = b.mul(df_dz, t273)
+    t199 = b.mul(t54, b.mul(t197, t138))
+    t258 = b.mul(b.fc(2.0 * a2), b.mul(t197, t143))
+    t284 = b.mul(t54, b.mul(t282, t138))
+    t287 = b.mul(b.fc(2.0 * a2), b.mul(t282, t143))
+
+    common = b.sub(b.add(b.sub(b.add(t153, t176), t185), t255), b.add(t265, t270))
+    tvrho0 = b.fma(t10, b.add(b.add(common, t180), b.add(t199, t258)), tzk0)
+    tvrho1 = b.fma(t10, b.add(b.sub(common, t180), b.add(t284, t287)), tzk0)
+
+    t = f"tensor<{TILE}xf64>"
+    hdr = "\n".join(b.header)
+    body = "\n".join(b.lines)
+    return f"""  func.func @xc_lda_c_pw_pol_tile64(
+      %ra_in: {t} {{llvm.noalias}}, %rb_in: {t} {{llvm.noalias}},
+      %zk_out: {t} {{bufferization.writable = true, llvm.noalias}},
+      %vra_out: {t} {{bufferization.writable = true, llvm.noalias}},
+      %vrb_out: {t} {{bufferization.writable = true, llvm.noalias}}
+  ) -> ({t}, {t}, {t}) attributes {{pilot.pattern = "mem_producer_consumer"}} {{
+{hdr}
+    %r0, %r1, %r2 = linalg.generic {{
+      indexing_maps = [{maps(5)}],
+      iterator_types = ["parallel"]
+    }} ins(%ra_in, %rb_in : {t}, {t})
+      outs(%zk_out, %vra_out, %vrb_out : {t}, {t}, {t})
+      attrs = {{pilot.role = "mem_consumer"}} {{
+    ^bb0(%ra: f64, %rb: f64, %oz: f64, %ova: f64, %ovb: f64):
+{body}
+      linalg.yield {tzk0}, {tvrho0}, {tvrho1} : f64, f64, f64
+    }} -> ({t}, {t}, {t})
+    return %r0, %r1, %r2 : {t}, {t}, {t}
+  }}
+"""
+
+
+def _emit_xc_gga_x_optb86b_pol_tile() -> str:
+    b = ScalarMathBuilder()
+    m_cbrtpi = 1.464591887561523263020142527263790391739
+    m_cbrt2 = 1.259921049894873164767210607278228350570
+    m_cbrt3 = 1.442249570307408382321638310780109588392
+    mu_ge = 0.1234567901234567901234567901234567901235
+    x2s = 0.1282782438530421943003109254455883701296
+    beta = mu_ge * x2s * x2s
+    cx = -0.375 * (m_cbrt3 / m_cbrtpi) * 2.0 * m_cbrt2
+    cx_beta = cx * beta
+
+    def spin_ch(r: str, s: str):
+        c = b.cbrt_pos(r)
+        r43 = b.mul(r, c)
+        inv_r43 = b.div(b.fc(1.0), r43)
+        inv_r83 = b.mul(inv_r43, inv_r43)
+        u_raw = b.mul(b.mul(b.fc(beta), s), inv_r83)
+        u_ok = b.cmpf("olt", u_raw, b.fc(1e16))
+        u = b.select(u_ok, u_raw, b.fc(0.0))
+        x = b.add(b.fc(1.0), u)
+        w = b.pow_m08_ge1(x)
+        uw = b.mul(u, w)
+        e = b.mul(b.mul(b.fc(cx), r43), b.add(b.fc(1.0), uw))
+        inv_x = b.div(b.fc(1.0), x)
+        fp = b.mul(b.mul(w, b.fma(b.fc(0.2), u, b.fc(1.0))), inv_x)
+        vr = b.mul(
+            b.mul(b.fc(cx), c),
+            b.mul(b.fc(4.0 / 3.0), b.fma(uw, b.mul(b.fms(b.fc(0.6), u, b.fc(1.0)), inv_x), b.fc(1.0))),
+        )
+        vs = b.mul(b.mul(b.fc(cx_beta), inv_r43), fp)
+        return e, vr, vs, u_ok
+
+    ea, vra, vsa, oka = spin_ch("%ra", "%saa")
+    eb, vrb, vsb, okb = spin_ch("%rb", "%sbb")
+    zk = b.div(b.add(ea, eb), b.add("%ra", "%rb"))
+    edge = b.select(b.andi(oka, okb), b.ic(0, "i8"), b.ic(1, "i8"), "i8")
+
+    t = f"tensor<{TILE}xf64>"
+    ti8 = f"tensor<{TILE}xi8>"
+    hdr = "\n".join(b.header)
+    body = "\n".join(b.lines)
+    return f"""  func.func @xc_gga_x_optb86b_pol_tile64(
+      %ra_in: {t} {{llvm.noalias}}, %rb_in: {t} {{llvm.noalias}},
+      %saa_in: {t} {{llvm.noalias}}, %sbb_in: {t} {{llvm.noalias}},
+      %zk_out: {t} {{bufferization.writable = true, llvm.noalias}},
+      %vra_out: {t} {{bufferization.writable = true, llvm.noalias}},
+      %vrb_out: {t} {{bufferization.writable = true, llvm.noalias}},
+      %vsa_out: {t} {{bufferization.writable = true, llvm.noalias}},
+      %vsb_out: {t} {{bufferization.writable = true, llvm.noalias}},
+      %edge_out: {ti8} {{bufferization.writable = true, llvm.noalias}}
+  ) -> ({t}, {t}, {t}, {t}, {t}, {ti8}) attributes {{pilot.pattern = "mem_producer_consumer"}} {{
+{hdr}
+    %r0, %r1, %r2, %r3, %r4, %r5 = linalg.generic {{
+      indexing_maps = [{maps(10)}],
+      iterator_types = ["parallel"]
+    }} ins(%ra_in, %rb_in, %saa_in, %sbb_in : {types(4, t)})
+      outs(%zk_out, %vra_out, %vrb_out, %vsa_out, %vsb_out, %edge_out : {types(5, t)}, {ti8})
+      attrs = {{pilot.role = "mem_consumer"}} {{
+    ^bb0(%ra: f64, %rb: f64, %saa: f64, %sbb: f64, %oz: f64, %ova: f64, %ovb: f64, %osa: f64, %osb: f64, %oe: i8):
+{body}
+      linalg.yield {zk}, {vra}, {vrb}, {vsa}, {vsb}, {edge} : f64, f64, f64, f64, f64, i8
+    }} -> ({t}, {t}, {t}, {t}, {t}, {ti8})
+    return %r0, %r1, %r2, %r3, %r4, %r5 : {t}, {t}, {t}, {t}, {t}, {ti8}
+  }}
+"""
+
+
+def gen_xc_libxc_kernels() -> str:
+    return (
+        "// Generated by gen_xc_payloads.py — Target-Agnostic MLIR LibXC 7.0.0 UKS Kernels\n"
+        "#map_1d = affine_map<(d0) -> (d0)>\n"
+        "module {\n"
+        + _emit_xc_lda_c_pw_pol_tile()
+        + "\n"
+        + _emit_xc_gga_x_optb86b_pol_tile()
+        + "}\n"
+    )
+
+
 GENERATORS = {
     "xc_gga_kernels": gen_xc_gga_kernels,
+    "xc_libxc_kernels": gen_xc_libxc_kernels,
 }
 
 

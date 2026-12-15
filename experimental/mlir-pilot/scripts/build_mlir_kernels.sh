@@ -104,14 +104,13 @@ build_sched_lib_obj() {
   fi
 }
 
-build_sched_lib_obj "vdw_energy_packed"  "cpu_compute_bound" "vdw_energy_mlir.o"
-build_sched_lib_obj "vdw_spline_batch"   "cpu_memory_bound"  "vdw_spline_batch_mlir.o"
-build_sched_lib_obj "vdw_accum_batch"    "cpu_memory_bound"  "vdw_accum_batch_mlir.o"
-build_sched_lib_obj "vdw_energy_inplace" "cpu_compute_bound" "vdw_energy_inplace_mlir.o"
-build_sched_lib_obj "xc_gga_kernels"     "cpu_memory_bound"  "xc_gga_kernels_mlir.o"
-build_sched_lib_obj "grid_move_center"   "cpu_masked_span"   "grid_move_center_mlir.o"
-build_sched_lib_obj "grid_collocate"     "cpu_masked_span"   "grid_collocate_mlir.o"
-build_sched_lib_obj "grid_integrate"     "cpu_masked_span"   "grid_integrate_mlir.o"
-build_sched_lib_obj "pw_kernels"         "cpu_memory_bound"  "pw_kernels_mlir.o"
+build_sched_lib_obj "vdw_energy_packed" "cpu_compute_bound" "vdw_energy_mlir.o"
+build_sched_lib_obj "vdw_q0_kernels"    "cpu_memory_bound"  "vdw_q0_kernels_mlir.o"
+build_sched_lib_obj "xc_gga_kernels"    "cpu_memory_bound"  "xc_gga_kernels_mlir.o"
+build_sched_lib_obj "xc_libxc_kernels"  "cpu_memory_bound"  "xc_libxc_kernels_mlir.o"
+build_sched_lib_obj "grid_move_center"  "cpu_masked_span"   "grid_move_center_mlir.o"
+build_sched_lib_obj "grid_collocate"    "cpu_masked_span"   "grid_collocate_mlir.o"
+build_sched_lib_obj "grid_integrate"    "cpu_masked_span"   "grid_integrate_mlir.o"
+build_sched_lib_obj "pw_kernels"        "cpu_memory_bound"  "pw_kernels_mlir.o"
 
-echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_spline_batch_mlir.o, vdw_accum_batch_mlir.o, vdw_energy_inplace_mlir.o, xc_gga_kernels_mlir.o, grid_move_center_mlir.o, grid_collocate_mlir.o, grid_integrate_mlir.o, pw_kernels_mlir.o"
+echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_q0_kernels_mlir.o, xc_gga_kernels_mlir.o, xc_libxc_kernels_mlir.o, grid_move_center_mlir.o, grid_collocate_mlir.o, grid_integrate_mlir.o, pw_kernels_mlir.o"
