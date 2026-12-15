@@ -624,6 +624,7 @@ CONTAINS
       DEALLOCATE (yz_mask)
 
       CALL cell2grid(cell_hmat, cell_h_inv, cell_deth, pw_grid)
+      CALL pw_grid_update_g_nyq(pw_grid)
       !
       ! Output: All the information of this grid type
       !
@@ -673,6 +674,44 @@ CONTAINS
          pw_grid%orthorhombic = .FALSE.
       END IF
    END SUBROUTINE cell2grid
+
+! **************************************************************************************************
+!> \brief Build or refresh the contiguous DP Nyquist-zeroed G-vector cache (ng, 3) for
+!>        orthorhombic FULLSPACE non-spherical grids; deallocates otherwise.
+!> \param pw_grid plane-wave grid
+! **************************************************************************************************
+   SUBROUTINE pw_grid_update_g_nyq(pw_grid)
+      TYPE(pw_grid_type), INTENT(INOUT)                  :: pw_grid
+
+      INTEGER                                            :: idir, idx, ng, nyq_d
+
+      IF (ALLOCATED(pw_grid%g_nyq)) THEN
+         DEALLOCATE (pw_grid%g_nyq)
+      END IF
+      IF (.NOT. pw_grid%orthorhombic) RETURN
+      IF (pw_grid%grid_span /= FULLSPACE .OR. pw_grid%spherical) RETURN
+      IF (.NOT. ASSOCIATED(pw_grid%g)) RETURN
+      ng = SIZE(pw_grid%g, 2)
+      IF (ng <= 0) RETURN
+      CPASSERT(ALLOCATED(pw_grid%g_hat))
+      CPASSERT(SIZE(pw_grid%g_hat, 2) == ng)
+
+      ALLOCATE (pw_grid%g_nyq(ng, 3))
+      DO idir = 1, 3
+         IF (MOD(pw_grid%npts(idir), 2) == 0) THEN
+            nyq_d = -pw_grid%npts(idir)/2
+         ELSE
+            nyq_d = HUGE(1)
+         END IF
+         DO idx = 1, ng
+            IF (pw_grid%g_hat(idir, idx) == nyq_d) THEN
+               pw_grid%g_nyq(idx, idir) = 0.0_dp
+            ELSE
+               pw_grid%g_nyq(idx, idir) = pw_grid%g(idir, idx)
+            END IF
+         END DO
+      END DO
+   END SUBROUTINE pw_grid_update_g_nyq
 
 ! **************************************************************************************************
 !> \brief Output of information on pw_grid
@@ -2218,6 +2257,8 @@ CONTAINS
 
       END DO
 
+      CALL pw_grid_update_g_nyq(pw_grid)
+
    END SUBROUTINE pw_grid_change
 
 ! **************************************************************************************************
@@ -2269,6 +2310,9 @@ CONTAINS
             END IF
             IF (ALLOCATED(pw_grid%g_hat)) THEN
                DEALLOCATE (pw_grid%g_hat)
+            END IF
+            IF (ALLOCATED(pw_grid%g_nyq)) THEN
+               DEALLOCATE (pw_grid%g_nyq)
             END IF
             IF (ASSOCIATED(pw_grid%g_hatmap)) THEN
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW)

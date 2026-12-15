@@ -43,7 +43,9 @@ MODULE cp_dbcsr_operations
                                               dp
    USE mathlib,                         ONLY: gcd,&
                                               lcm
-   USE message_passing,                 ONLY: mp_para_env_type
+   USE message_passing,                 ONLY: mp_comm_ident,&
+                                              mp_comm_type,&
+                                              mp_para_env_type
 
 !$ USE OMP_LIB, ONLY: omp_get_max_threads, omp_get_thread_num, omp_get_num_threads
 #include "base/base_uses.f90"
@@ -65,6 +67,10 @@ MODULE cp_dbcsr_operations
              cp_dbcsr_m_by_n_from_template, cp_dbcsr_m_by_n_from_row_template, &
              dbcsr_create_dist_r_unrot
 
+   ! repeated sparse matrix - full matrix products with one right-hand side
+   PUBLIC :: cp_dbcsr_same_layout, cp_dbcsr_sm_fm_rhs_type, cp_dbcsr_sm_fm_rhs_create, &
+             cp_dbcsr_sm_fm_multiply_rhs, cp_dbcsr_sm_fm_rhs_release
+
    ! distribution_2d_type compatibility
    PUBLIC :: cp_dbcsr_dist2d_to_dist
 
@@ -73,6 +79,20 @@ MODULE cp_dbcsr_operations
    ! matrix set
    PUBLIC :: dbcsr_allocate_matrix_set
    PUBLIC :: dbcsr_deallocate_matrix_set
+
+! **************************************************************************************************
+!> \brief Right-hand side of cp_dbcsr_sm_fm_multiply, converted to DBCSR once, so that it can be
+!>        multiplied with several sparse matrices that share the layout of the template.
+! **************************************************************************************************
+   TYPE cp_dbcsr_sm_fm_rhs_type
+      PRIVATE
+      LOGICAL                                            :: active = .FALSE.
+      INTEGER                                            :: k_in = 0, k_out = 0
+      TYPE(dbcsr_type)                                   :: template, in
+      TYPE(dbcsr_distribution_type)                      :: dist_right_in, product_dist
+      INTEGER, DIMENSION(:), POINTER                     :: col_blk_size_right_in => NULL(), &
+                                                            col_blk_size_right_out => NULL()
+   END TYPE cp_dbcsr_sm_fm_rhs_type
 
    INTERFACE dbcsr_allocate_matrix_set
       MODULE PROCEDURE allocate_dbcsr_matrix_set_1d
@@ -632,6 +652,202 @@ CONTAINS
       CALL timestop(timing_handle)
 
    END SUBROUTINE cp_dbcsr_sm_fm_multiply
+
+! **************************************************************************************************
+!> \brief Checks on the calling process whether two DBCSR matrices have the same block sizes,
+!>        the same row/column distribution, process grid and communicator, i.e. whether every
+!>        block of both matrices is owned by the same process.
+!> \param matrix_a ...
+!> \param matrix_b ...
+!> \return ...
+!> \note Local check on replicated data, every process gets the same answer for valid input.
+! **************************************************************************************************
+   FUNCTION cp_dbcsr_same_layout(matrix_a, matrix_b) RESULT(same)
+      TYPE(dbcsr_type), INTENT(IN)                       :: matrix_a, matrix_b
+      LOGICAL                                            :: same
+
+      INTEGER                                            :: nblkcols_a, nblkcols_b, nblkrows_a, &
+                                                            nblkrows_b, npcols_a, npcols_b, &
+                                                            nprows_a, nprows_b
+      INTEGER, DIMENSION(:), POINTER                     :: col_blk_size_a, col_blk_size_b, &
+                                                            col_dist_a, col_dist_b, &
+                                                            row_blk_size_a, row_blk_size_b, &
+                                                            row_dist_a, row_dist_b
+      INTEGER, DIMENSION(:, :), POINTER                  :: pgrid_a, pgrid_b
+      LOGICAL                                            :: has_threads_a, has_threads_b
+      TYPE(dbcsr_distribution_type)                      :: dist_a, dist_b
+      TYPE(mp_comm_type)                                 :: group_a, group_b
+
+      CALL dbcsr_get_info(matrix_a, nblkrows_total=nblkrows_a, nblkcols_total=nblkcols_a, &
+                          row_blk_size=row_blk_size_a, col_blk_size=col_blk_size_a, &
+                          distribution=dist_a, group=group_a)
+      CALL dbcsr_get_info(matrix_b, nblkrows_total=nblkrows_b, nblkcols_total=nblkcols_b, &
+                          row_blk_size=row_blk_size_b, col_blk_size=col_blk_size_b, &
+                          distribution=dist_b, group=group_b)
+
+      same = (nblkrows_a == nblkrows_b) .AND. (nblkcols_a == nblkcols_b)
+      IF (same) same = (SIZE(row_blk_size_a) == SIZE(row_blk_size_b)) .AND. &
+                       (SIZE(col_blk_size_a) == SIZE(col_blk_size_b))
+      IF (same) same = ALL(row_blk_size_a == row_blk_size_b) .AND. &
+                       ALL(col_blk_size_a == col_blk_size_b)
+      IF (same) THEN
+         CALL dbcsr_distribution_get(dist_a, row_dist=row_dist_a, col_dist=col_dist_a, &
+                                     nprows=nprows_a, npcols=npcols_a, pgrid=pgrid_a, &
+                                     has_threads=has_threads_a)
+         CALL dbcsr_distribution_get(dist_b, row_dist=row_dist_b, col_dist=col_dist_b, &
+                                     nprows=nprows_b, npcols=npcols_b, pgrid=pgrid_b, &
+                                     has_threads=has_threads_b)
+         same = (nprows_a == nprows_b) .AND. (npcols_a == npcols_b) .AND. &
+                (has_threads_a .EQV. has_threads_b) .AND. &
+                (SIZE(row_dist_a) == SIZE(row_dist_b)) .AND. &
+                (SIZE(col_dist_a) == SIZE(col_dist_b)) .AND. &
+                ALL(SHAPE(pgrid_a) == SHAPE(pgrid_b))
+         IF (same) same = ALL(row_dist_a == row_dist_b) .AND. ALL(col_dist_a == col_dist_b) .AND. &
+                          ALL(pgrid_a == pgrid_b)
+      END IF
+      IF (same) same = (group_a%compare(group_b) == mp_comm_ident)
+
+   END FUNCTION cp_dbcsr_same_layout
+
+! **************************************************************************************************
+!> \brief Converts the right-hand side FM_IN of cp_dbcsr_sm_fm_multiply to DBCSR once, using the
+!>        distribution that cp_dbcsr_sm_fm_multiply would derive from TEMPLATE.
+!> \param rhs       the prepared right-hand side
+!> \param template  sparse matrix whose layout the later left-hand sides are expected to share
+!> \param fm_in     full matrix right-hand side
+!> \param k_out     number of columns of the full matrix results
+! **************************************************************************************************
+   SUBROUTINE cp_dbcsr_sm_fm_rhs_create(rhs, template, fm_in, k_out)
+      TYPE(cp_dbcsr_sm_fm_rhs_type), INTENT(OUT)         :: rhs
+      TYPE(dbcsr_type), INTENT(IN)                       :: template
+      TYPE(cp_fm_type), INTENT(IN)                       :: fm_in
+      INTEGER, INTENT(IN)                                :: k_out
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'cp_dbcsr_sm_fm_rhs_create'
+
+      INTEGER                                            :: handle, k_in
+      INTEGER, DIMENSION(:), POINTER                     :: col_blk_size, col_dist, row_blk_size, &
+                                                            row_dist
+      TYPE(dbcsr_distribution_type)                      :: dist
+
+      CALL timeset(routineN, handle)
+
+      CALL cp_fm_get_info(fm_in, ncol_global=k_in)
+      rhs%k_in = k_in
+      rhs%k_out = k_out
+      rhs%active = (k_in > 0 .AND. k_out > 0)
+
+      IF (rhs%active) THEN
+         ! Same steps as in cp_dbcsr_sm_fm_multiply.
+         CALL dbcsr_get_info(template, row_blk_size=row_blk_size, col_blk_size=col_blk_size, &
+                             distribution=dist)
+         CALL dbcsr_create_dist_r_unrot(rhs%dist_right_in, dist, k_in, rhs%col_blk_size_right_in)
+
+         CALL dbcsr_create(rhs%in, "D", rhs%dist_right_in, dbcsr_type_no_symmetry, &
+                           col_blk_size, rhs%col_blk_size_right_in)
+
+         CALL dbcsr_distribution_get(dist, row_dist=row_dist)
+         CALL dbcsr_distribution_get(rhs%dist_right_in, col_dist=col_dist)
+         CALL dbcsr_distribution_new(rhs%product_dist, template=dist, &
+                                     row_dist=row_dist, col_dist=col_dist)
+         ALLOCATE (rhs%col_blk_size_right_out(SIZE(rhs%col_blk_size_right_in)))
+         rhs%col_blk_size_right_out = rhs%col_blk_size_right_in
+         CALL match_col_sizes(rhs%col_blk_size_right_out, rhs%col_blk_size_right_in, k_out)
+
+         CALL copy_fm_to_dbcsr(fm_in, rhs%in)
+
+         ! Empty matrix that only records the layout of the template.
+         CALL dbcsr_create(rhs%template, template=template)
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE cp_dbcsr_sm_fm_rhs_create
+
+! **************************************************************************************************
+!> \brief Same as cp_dbcsr_sm_fm_multiply(matrix, fm_in, fm_out, ncol), but reuses the right-hand
+!>        side prepared by cp_dbcsr_sm_fm_rhs_create from the same FM_IN. Falls back to
+!>        cp_dbcsr_sm_fm_multiply if MATRIX does not share the layout of the template on every
+!>        process, or if the dimensions differ from the prepared ones.
+!> \param matrix    DBCSR matrix
+!> \param rhs       right-hand side prepared from fm_in
+!> \param fm_in     full matrix right-hand side, unchanged since cp_dbcsr_sm_fm_rhs_create
+!> \param fm_out    full matrix result
+!> \param ncol      nbr of columns
+! **************************************************************************************************
+   SUBROUTINE cp_dbcsr_sm_fm_multiply_rhs(matrix, rhs, fm_in, fm_out, ncol)
+      TYPE(dbcsr_type), INTENT(IN)                       :: matrix
+      TYPE(cp_dbcsr_sm_fm_rhs_type), INTENT(IN)          :: rhs
+      TYPE(cp_fm_type), INTENT(IN)                       :: fm_in
+      TYPE(cp_fm_type), INTENT(INOUT)                    :: fm_out
+      INTEGER, INTENT(IN)                                :: ncol
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'cp_dbcsr_sm_fm_multiply_rhs'
+
+      INTEGER                                            :: handle, handle_mult, k_in, k_out, &
+                                                            same_layout
+      INTEGER, DIMENSION(:), POINTER                     :: col_blk_size_right_out, row_blk_size
+      LOGICAL                                            :: use_rhs
+      TYPE(dbcsr_type)                                   :: out
+      TYPE(mp_comm_type)                                 :: group
+
+      CALL timeset(routineN, handle)
+
+      CALL cp_fm_get_info(fm_in, ncol_global=k_in)
+      CALL cp_fm_get_info(fm_out, ncol_global=k_out)
+
+      ! Global conditions first, so that all processes enter the reduction below. Since beta = 0,
+      ! cp_dbcsr_sm_fm_multiply only reads fm_out if ncol /= k_out, which is not supported here.
+      use_rhs = rhs%active .AND. ncol > 0 .AND. k_in == rhs%k_in .AND. k_out == rhs%k_out .AND. &
+                ncol == k_out
+      IF (use_rhs) THEN
+         same_layout = 0
+         IF (cp_dbcsr_same_layout(matrix, rhs%template)) same_layout = 1
+         CALL dbcsr_get_info(rhs%template, group=group)
+         CALL group%min(same_layout)
+         use_rhs = (same_layout == 1)
+      END IF
+
+      IF (use_rhs) THEN
+         CALL dbcsr_get_info(matrix, row_blk_size=row_blk_size)
+         col_blk_size_right_out => rhs%col_blk_size_right_out
+         CALL dbcsr_create(out, "D", rhs%product_dist, dbcsr_type_no_symmetry, &
+                           row_blk_size, col_blk_size_right_out)
+
+         CALL timeset(routineN//'_core', handle_mult)
+         CALL dbcsr_multiply("N", "N", 1.0_dp, matrix, rhs%in, 0.0_dp, out, &
+                             last_column=ncol)
+         CALL timestop(handle_mult)
+
+         CALL copy_dbcsr_to_fm(out, fm_out)
+         CALL dbcsr_release(out)
+      ELSE
+         CALL cp_dbcsr_sm_fm_multiply(matrix, fm_in, fm_out, ncol)
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE cp_dbcsr_sm_fm_multiply_rhs
+
+! **************************************************************************************************
+!> \brief Releases a right-hand side prepared by cp_dbcsr_sm_fm_rhs_create.
+!> \param rhs ...
+! **************************************************************************************************
+   SUBROUTINE cp_dbcsr_sm_fm_rhs_release(rhs)
+      TYPE(cp_dbcsr_sm_fm_rhs_type), INTENT(INOUT)       :: rhs
+
+      IF (rhs%active) THEN
+         CALL dbcsr_release(rhs%in)
+         CALL dbcsr_release(rhs%template)
+         DEALLOCATE (rhs%col_blk_size_right_in, rhs%col_blk_size_right_out)
+         CALL dbcsr_distribution_release(rhs%dist_right_in)
+         CALL dbcsr_distribution_release(rhs%product_dist)
+      END IF
+      rhs%active = .FALSE.
+      rhs%k_in = 0
+      rhs%k_out = 0
+
+   END SUBROUTINE cp_dbcsr_sm_fm_rhs_release
 
 ! **************************************************************************************************
 !> \brief ...

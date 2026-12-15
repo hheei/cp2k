@@ -1422,6 +1422,7 @@ list(
   qs_dispersion_nonloc_kernels.c
   fm/cp_blas_threads.c
   pw/pw_copy_kernels.c
+  xc/xc_libxc_kernels.c
   base/machine_cpuid.c
   base/openmp_trace.c
   base/openmp_trace.c
@@ -1700,6 +1701,16 @@ if(CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM")
                                 PROPERTIES COMPILE_FLAGS "${COMPILE_FLAGS} -O2")
   endif()
 endif()
+
+# Disable implicit FP contraction on qs_dispersion_nonloc_kernels.c so scalar
+# knot interpolation and exact q0 fallback never fuse expressions into FMA
+# (explicit fma() and SIMD FMA intrinsics remain unaffected).
+set_source_files_properties(
+  qs_dispersion_nonloc_kernels.c
+  PROPERTIES
+    COMPILE_OPTIONS
+    "$<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang,IntelLLVM>>:-ffp-contract=off>"
+)
 
 # set the __SHORT_FILE__ per file for CP2K sources
 foreach(cp2k_src ${CP2K_SRCS} ${CP2K_PROGS_F_FYPP})

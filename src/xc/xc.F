@@ -570,7 +570,7 @@ CONTAINS
       LOGICAL                                            :: dealloc_pw_to_deriv, has_laplace, &
                                                             has_tau, lsd, use_virial, has_gradient, &
                                                             has_derivs, has_rho, dealloc_pw_to_deriv_rho, &
-                                                            negated, my_gs_vxc, pair_div
+                                                            negated, my_gs_vxc, pair_div, fused_scale
 #if defined(__MLIR_PILOT)
       LOGICAL                                            :: mlir_xc_on, skip_div_norm, &
                                                             uks_fused_done, rks_fused_done
@@ -582,8 +582,9 @@ CONTAINS
       REAL(KIND=dp)                                      :: density_smooth_cut_range, drho_cutoff, &
                                                             rho_cutoff
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         POINTER                                         :: deriv_data, norm_drho, norm_drho_spin, &
-                                                            rho, rhoa, rhob
+         POINTER                                         :: deriv_data, deriv_data_a, deriv_data_b, &
+                                                            norm_drho, norm_drho_spin, rho, rhoa, &
+                                                            rhob
       TYPE(cp_3d_r_cp_type), DIMENSION(3)                :: drho_set, drhoa_set, drhob_set
       TYPE(cp_sll_xc_deriv_type), POINTER                :: pos
       TYPE(pw_grid_type), POINTER                        :: pw_grid
@@ -592,7 +593,7 @@ CONTAINS
       TYPE(pw_c1d_gs_type)                               :: tmp_g, vxc_g
       TYPE(pw_r3d_rs_type)                               :: v_drho_r, virial_pw
       TYPE(xc_derivative_set_type)                       :: deriv_set
-      TYPE(xc_derivative_type), POINTER                  :: deriv_att
+      TYPE(xc_derivative_type), POINTER                  :: deriv_att, deriv_att_a, deriv_att_b
       TYPE(xc_rho_set_type)                              :: rho_set
 
       CALL timeset(routineN, handle)
@@ -857,55 +858,25 @@ CONTAINS
                   CALL pw_pool%give_back_cr3d(rho_set%norm_drhob)
                END IF
             END IF
-
-            deriv_att => xc_dset_get_derivative(deriv_set, [norm_drho_spin_name(ispin)])
-            IF (ASSOCIATED(deriv_att)) THEN
-               CALL xc_derivative_get(deriv_att, deriv_data=deriv_data)
-
-               IF (use_virial) THEN
-                  CALL pw_pool%create_pw(virial_pw)
-                  CALL pw_zero(virial_pw)
-                  DO idir = 1, 3
-                     CALL xc_mul_r1d(SIZE(deriv_data), pw_to_deriv_s(idir, ispin)%array, deriv_data, &
-                                     virial_pw%array)
-                     DO jdir = 1, idir
-                        virial_xc(idir, jdir) = virial_xc(idir, jdir) - pw_grid%dvol* &
-                                                accurate_dot_product(virial_pw%array(:, :, :), &
-                                                                     pw_to_deriv_s(jdir, ispin)%array(:, :, :))
-                        virial_xc(jdir, idir) = virial_xc(idir, jdir)
-                     END DO
-                  END DO
-                  CALL pw_pool%give_back_pw(virial_pw)
-               END IF ! use_virial
-
-               negated_s(ispin) = .NOT. ASSOCIATED(pw_to_deriv_rho(1)%array)
-               DO idir = 1, 3
-                  CALL xc_mul_deriv(SIZE(deriv_data), deriv_data, pw_to_deriv_s(idir, ispin)%array, negated_s(ispin))
-               END DO
-               CALL pw_pool%give_back_cr3d(deriv_att%deriv_data)
-            END IF ! deriv_att
-
-            IF (ASSOCIATED(pw_to_deriv_rho(1)%array)) THEN
-               IF (.NOT. ASSOCIATED(pw_to_deriv_s(1, ispin)%array)) THEN
-                  pw_to_deriv_s(:, ispin) = pw_to_deriv_rho
-                  dealloc_pw_to_deriv_s(ispin) = (ispin == 2) .AND. dealloc_pw_to_deriv_rho
-               ELSE
-                  DO idir = 1, 3
-                     CALL pw_axpy(pw_to_deriv_rho(idir), pw_to_deriv_s(idir, ispin))
-                     IF (ispin == 2) THEN
-                        IF (dealloc_pw_to_deriv_rho) THEN
-                           CALL pw_pool%give_back_pw(pw_to_deriv_rho(idir))
-                        END IF
-                     END IF
-                  END DO
-               END IF
-            END IF
          END DO
 
-         IF (ASSOCIATED(pw_to_deriv_s(1, 1)%array) .AND. ASSOCIATED(pw_to_deriv_s(1, 2)%array)) THEN
+         deriv_att_a => xc_dset_get_derivative(deriv_set, [deriv_norm_drhoa])
+         deriv_att_b => xc_dset_get_derivative(deriv_set, [deriv_norm_drhob])
+         fused_scale = (.NOT. use_virial) .AND. (.NOT. ASSOCIATED(pw_to_deriv_rho(1)%array)) .AND. &
+                       ASSOCIATED(deriv_att_a) .AND. ASSOCIATED(deriv_att_b) .AND. &
+                       ASSOCIATED(pw_to_deriv_s(1, 1)%array) .AND. &
+                       ASSOCIATED(pw_to_deriv_s(1, 2)%array)
+
+         IF (fused_scale) THEN
+            CALL xc_derivative_get(deriv_att_a, deriv_data=deriv_data_a)
+            CALL xc_derivative_get(deriv_att_b, deriv_data=deriv_data_b)
+            CPASSERT(ASSOCIATED(deriv_data_a) .AND. ASSOCIATED(deriv_data_b))
             CALL xc_pw_divergence_spin_paired(pw_to_deriv_s(:, 1), pw_to_deriv_s(:, 2), &
-                                              negated_s(1), negated_s(2), tmp_g, vxc_g, &
-                                              pw_pool, vxc_rho(1), vxc_rho(2))
+                                              .FALSE., .FALSE., tmp_g, vxc_g, &
+                                              pw_pool, vxc_rho(1), vxc_rho(2), &
+                                              scale_a=deriv_data_a, scale_b=deriv_data_b)
+            CALL pw_pool%give_back_cr3d(deriv_att_a%deriv_data)
+            CALL pw_pool%give_back_cr3d(deriv_att_b%deriv_data)
             DO ispin = 1, 2
                IF (dealloc_pw_to_deriv_s(ispin)) THEN
                   DO idir = 1, 3
@@ -915,20 +886,78 @@ CONTAINS
             END DO
          ELSE
             DO ispin = 1, 2
-               IF (ASSOCIATED(pw_to_deriv_s(1, ispin)%array)) THEN
-                  IF (.NOT. negated_s(ispin)) THEN
+               deriv_att => xc_dset_get_derivative(deriv_set, [norm_drho_spin_name(ispin)])
+               IF (ASSOCIATED(deriv_att)) THEN
+                  CALL xc_derivative_get(deriv_att, deriv_data=deriv_data)
+
+                  IF (use_virial) THEN
+                     CALL pw_pool%create_pw(virial_pw)
+                     CALL pw_zero(virial_pw)
                      DO idir = 1, 3
-                        CALL pw_scale(pw_to_deriv_s(idir, ispin), -1.0_dp)
+                        CALL xc_mul_r1d(SIZE(deriv_data), pw_to_deriv_s(idir, ispin)%array, deriv_data, &
+                                        virial_pw%array)
+                        DO jdir = 1, idir
+                           virial_xc(idir, jdir) = virial_xc(idir, jdir) - pw_grid%dvol* &
+                                                   accurate_dot_product(virial_pw%array(:, :, :), &
+                                                                        pw_to_deriv_s(jdir, ispin)%array(:, :, :))
+                           virial_xc(jdir, idir) = virial_xc(idir, jdir)
+                        END DO
+                     END DO
+                     CALL pw_pool%give_back_pw(virial_pw)
+                  END IF ! use_virial
+
+                  negated_s(ispin) = .NOT. ASSOCIATED(pw_to_deriv_rho(1)%array)
+                  DO idir = 1, 3
+                     CALL xc_mul_deriv(SIZE(deriv_data), deriv_data, pw_to_deriv_s(idir, ispin)%array, negated_s(ispin))
+                  END DO
+                  CALL pw_pool%give_back_cr3d(deriv_att%deriv_data)
+               END IF ! deriv_att
+
+               IF (ASSOCIATED(pw_to_deriv_rho(1)%array)) THEN
+                  IF (.NOT. ASSOCIATED(pw_to_deriv_s(1, ispin)%array)) THEN
+                     pw_to_deriv_s(:, ispin) = pw_to_deriv_rho
+                     dealloc_pw_to_deriv_s(ispin) = (ispin == 2) .AND. dealloc_pw_to_deriv_rho
+                  ELSE
+                     DO idir = 1, 3
+                        CALL pw_axpy(pw_to_deriv_rho(idir), pw_to_deriv_s(idir, ispin))
+                        IF (ispin == 2) THEN
+                           IF (dealloc_pw_to_deriv_rho) THEN
+                              CALL pw_pool%give_back_pw(pw_to_deriv_rho(idir))
+                           END IF
+                        END IF
                      END DO
                   END IF
-                  CALL xc_pw_divergence(xc_deriv_method_id, pw_to_deriv_s(:, ispin), tmp_g, vxc_g, vxc_rho(ispin))
+               END IF
+            END DO
+
+            IF (ASSOCIATED(pw_to_deriv_s(1, 1)%array) .AND. ASSOCIATED(pw_to_deriv_s(1, 2)%array)) THEN
+               CALL xc_pw_divergence_spin_paired(pw_to_deriv_s(:, 1), pw_to_deriv_s(:, 2), &
+                                                 negated_s(1), negated_s(2), tmp_g, vxc_g, &
+                                                 pw_pool, vxc_rho(1), vxc_rho(2))
+               DO ispin = 1, 2
                   IF (dealloc_pw_to_deriv_s(ispin)) THEN
                      DO idir = 1, 3
                         CALL pw_pool%give_back_pw(pw_to_deriv_s(idir, ispin))
                      END DO
                   END IF
-               END IF
-            END DO
+               END DO
+            ELSE
+               DO ispin = 1, 2
+                  IF (ASSOCIATED(pw_to_deriv_s(1, ispin)%array)) THEN
+                     IF (.NOT. negated_s(ispin)) THEN
+                        DO idir = 1, 3
+                           CALL pw_scale(pw_to_deriv_s(idir, ispin), -1.0_dp)
+                        END DO
+                     END IF
+                     CALL xc_pw_divergence(xc_deriv_method_id, pw_to_deriv_s(:, ispin), tmp_g, vxc_g, vxc_rho(ispin))
+                     IF (dealloc_pw_to_deriv_s(ispin)) THEN
+                        DO idir = 1, 3
+                           CALL pw_pool%give_back_pw(pw_to_deriv_s(idir, ispin))
+                        END DO
+                     END IF
+                  END IF
+               END DO
+            END IF
          END IF
       END IF
 
@@ -3942,6 +3971,84 @@ CONTAINS
    END SUBROUTINE xc_mul_r1d
 
 ! **************************************************************************************************
+!> \brief In-place contiguous 1D OMP division deriv(i) = deriv(i) / MAX(norm_d(i), cutoff).
+!> \param n number of elements
+!> \param deriv derivative array updated in place
+!> \param norm_d gradient norm array
+!> \param cutoff lower bound on norm_d
+! **************************************************************************************************
+   SUBROUTINE xc_div_norm_r1d(n, deriv, norm_d, cutoff)
+      INTEGER, INTENT(IN)                                :: n
+      REAL(KIND=dp), DIMENSION(n), INTENT(INOUT)         :: deriv
+      REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: norm_d
+      REAL(KIND=dp), INTENT(IN)                          :: cutoff
+
+      INTEGER                                            :: i
+
+      IF (n <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, deriv, norm_d, cutoff) PRIVATE(i)
+      DO i = 1, n
+         deriv(i) = deriv(i)/MAX(norm_d(i), cutoff)
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE xc_div_norm_r1d
+
+! **************************************************************************************************
+!> \brief In-place contiguous 1D OMP division by MAX(|g|, cutoff).
+!> \param n number of elements
+!> \param deriv derivative array updated in place
+!> \param gx x-component of gradient
+!> \param gy y-component of gradient
+!> \param gz z-component of gradient
+!> \param cutoff lower bound on gradient norm
+! **************************************************************************************************
+   SUBROUTINE xc_div_norm_vec_r1d(n, deriv, gx, gy, gz, cutoff)
+      INTEGER, INTENT(IN)                                :: n
+      REAL(KIND=dp), DIMENSION(n), INTENT(INOUT)         :: deriv
+      REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: gx, gy, gz
+      REAL(KIND=dp), INTENT(IN)                          :: cutoff
+
+      INTEGER                                            :: i
+
+      IF (n <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, deriv, gx, gy, gz, cutoff) PRIVATE(i)
+      DO i = 1, n
+         deriv(i) = deriv(i)/MAX(SQRT(gx(i)**2 + gy(i)**2 + gz(i)**2), cutoff)
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE xc_div_norm_vec_r1d
+
+! **************************************************************************************************
+!> \brief In-place contiguous 1D OMP division by MAX(|ga + gb|, cutoff).
+!> \param n number of elements
+!> \param deriv derivative array updated in place
+!> \param gax x-component of spin-alpha gradient
+!> \param gay y-component of spin-alpha gradient
+!> \param gaz z-component of spin-alpha gradient
+!> \param gbx x-component of spin-beta gradient
+!> \param gby y-component of spin-beta gradient
+!> \param gbz z-component of spin-beta gradient
+!> \param cutoff lower bound on gradient norm
+! **************************************************************************************************
+   SUBROUTINE xc_div_norm_sumvec_r1d(n, deriv, gax, gay, gaz, gbx, gby, gbz, cutoff)
+      INTEGER, INTENT(IN)                                :: n
+      REAL(KIND=dp), DIMENSION(n), INTENT(INOUT)         :: deriv
+      REAL(KIND=dp), DIMENSION(n), INTENT(IN)            :: gax, gay, gaz, gbx, gby, gbz
+      REAL(KIND=dp), INTENT(IN)                          :: cutoff
+
+      INTEGER                                            :: i
+
+      IF (n <= 0) RETURN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, deriv, gax, gay, gaz, gbx, gby, gbz, cutoff) PRIVATE(i)
+      DO i = 1, n
+         deriv(i) = deriv(i)/MAX(SQRT((gax(i) + gbx(i))**2 + &
+                                      (gay(i) + gby(i))**2 + &
+                                      (gaz(i) + gbz(i))**2), cutoff)
+      END DO
+!$OMP END PARALLEL DO
+   END SUBROUTINE xc_div_norm_sumvec_r1d
+
+! **************************************************************************************************
 !> \brief divides derivatives from deriv_set by norm_drho
 !> \param deriv_set ...
 !> \param rho_set ...
@@ -3954,7 +4061,7 @@ CONTAINS
       LOGICAL, INTENT(IN)                                :: lsd
 
       INTEGER, DIMENSION(:), POINTER                     :: split_desc
-      INTEGER                                            :: idesc
+      INTEGER                                            :: idesc, n
       INTEGER, DIMENSION(2, 3)                           :: bo
       REAL(KIND=dp)                                      :: drho_cutoff
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
@@ -3973,60 +4080,55 @@ CONTAINS
       pos => deriv_set%derivs
       DO WHILE (cp_sll_xc_deriv_next(pos, el_att=deriv_att))
          CALL xc_derivative_get(deriv_att, split_desc=split_desc)
+         n = SIZE(deriv_att%deriv_data)
          DO idesc = 1, SIZE(split_desc)
             SELECT CASE (split_desc(idesc))
             CASE (deriv_norm_drho)
                IF (ASSOCIATED(norm_drho)) THEN
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_att,norm_drho,drho_cutoff)
-                  deriv_att%deriv_data(:, :, :) = deriv_att%deriv_data(:, :, :)/ &
-                                                  MAX(norm_drho(:, :, :), drho_cutoff)
-!$OMP END PARALLEL WORKSHARE
+                  CPASSERT(SIZE(norm_drho) == n)
+                  CALL xc_div_norm_r1d(n, deriv_att%deriv_data, norm_drho, drho_cutoff)
                ELSE IF (ASSOCIATED(drho(1)%array)) THEN
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_att,drho,drho_cutoff)
-                  deriv_att%deriv_data(:, :, :) = deriv_att%deriv_data(:, :, :)/ &
-                                                  MAX(SQRT(drho(1)%array(:, :, :)**2 + &
-                                                           drho(2)%array(:, :, :)**2 + &
-                                                           drho(3)%array(:, :, :)**2), drho_cutoff)
-!$OMP END PARALLEL WORKSHARE
+                  CPASSERT(SIZE(drho(1)%array) == n)
+                  CPASSERT(SIZE(drho(2)%array) == n)
+                  CPASSERT(SIZE(drho(3)%array) == n)
+                  CALL xc_div_norm_vec_r1d(n, deriv_att%deriv_data, drho(1)%array, &
+                                           drho(2)%array, drho(3)%array, drho_cutoff)
                ELSE IF (ASSOCIATED(drhoa(1)%array) .AND. ASSOCIATED(drhob(1)%array)) THEN
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_att,drhoa,drhob,drho_cutoff)
-                  deriv_att%deriv_data(:, :, :) = deriv_att%deriv_data(:, :, :)/ &
-                                                  MAX(SQRT((drhoa(1)%array(:, :, :) + drhob(1)%array(:, :, :))**2 + &
-                                                           (drhoa(2)%array(:, :, :) + drhob(2)%array(:, :, :))**2 + &
-                                                           (drhoa(3)%array(:, :, :) + drhob(3)%array(:, :, :))**2), drho_cutoff)
-!$OMP END PARALLEL WORKSHARE
+                  CPASSERT(SIZE(drhoa(1)%array) == n)
+                  CPASSERT(SIZE(drhoa(2)%array) == n)
+                  CPASSERT(SIZE(drhoa(3)%array) == n)
+                  CPASSERT(SIZE(drhob(1)%array) == n)
+                  CPASSERT(SIZE(drhob(2)%array) == n)
+                  CPASSERT(SIZE(drhob(3)%array) == n)
+                  CALL xc_div_norm_sumvec_r1d(n, deriv_att%deriv_data, &
+                                              drhoa(1)%array, drhoa(2)%array, drhoa(3)%array, &
+                                              drhob(1)%array, drhob(2)%array, drhob(3)%array, drho_cutoff)
                ELSE
                   CPABORT("Normalization of derivative requires any of norm_drho, drho or drhoa+drhob!")
                END IF
             CASE (deriv_norm_drhoa)
                IF (ASSOCIATED(norm_drhoa)) THEN
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_att,norm_drhoa,drho_cutoff)
-                  deriv_att%deriv_data(:, :, :) = deriv_att%deriv_data(:, :, :)/ &
-                                                  MAX(norm_drhoa(:, :, :), drho_cutoff)
-!$OMP END PARALLEL WORKSHARE
+                  CPASSERT(SIZE(norm_drhoa) == n)
+                  CALL xc_div_norm_r1d(n, deriv_att%deriv_data, norm_drhoa, drho_cutoff)
                ELSE IF (ASSOCIATED(drhoa(1)%array)) THEN
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_att,drhoa,drho_cutoff)
-                  deriv_att%deriv_data(:, :, :) = deriv_att%deriv_data(:, :, :)/ &
-                                                  MAX(SQRT(drhoa(1)%array(:, :, :)**2 + &
-                                                           drhoa(2)%array(:, :, :)**2 + &
-                                                           drhoa(3)%array(:, :, :)**2), drho_cutoff)
-!$OMP END PARALLEL WORKSHARE
+                  CPASSERT(SIZE(drhoa(1)%array) == n)
+                  CPASSERT(SIZE(drhoa(2)%array) == n)
+                  CPASSERT(SIZE(drhoa(3)%array) == n)
+                  CALL xc_div_norm_vec_r1d(n, deriv_att%deriv_data, drhoa(1)%array, &
+                                           drhoa(2)%array, drhoa(3)%array, drho_cutoff)
                ELSE
                   CPABORT("Normalization of derivative requires any of norm_drhoa or drhoa!")
                END IF
             CASE (deriv_norm_drhob)
                IF (ASSOCIATED(norm_drhob)) THEN
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_att,norm_drhob,drho_cutoff)
-                  deriv_att%deriv_data(:, :, :) = deriv_att%deriv_data(:, :, :)/ &
-                                                  MAX(norm_drhob(:, :, :), drho_cutoff)
-!$OMP END PARALLEL WORKSHARE
+                  CPASSERT(SIZE(norm_drhob) == n)
+                  CALL xc_div_norm_r1d(n, deriv_att%deriv_data, norm_drhob, drho_cutoff)
                ELSE IF (ASSOCIATED(drhob(1)%array)) THEN
-!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_att,drhob,drho_cutoff)
-                  deriv_att%deriv_data(:, :, :) = deriv_att%deriv_data(:, :, :)/ &
-                                                  MAX(SQRT(drhob(1)%array(:, :, :)**2 + &
-                                                           drhob(2)%array(:, :, :)**2 + &
-                                                           drhob(3)%array(:, :, :)**2), drho_cutoff)
-!$OMP END PARALLEL WORKSHARE
+                  CPASSERT(SIZE(drhob(1)%array) == n)
+                  CPASSERT(SIZE(drhob(2)%array) == n)
+                  CPASSERT(SIZE(drhob(3)%array) == n)
+                  CALL xc_div_norm_vec_r1d(n, deriv_att%deriv_data, drhob(1)%array, &
+                                           drhob(2)%array, drhob(3)%array, drho_cutoff)
                ELSE
                   CPABORT("Normalization of derivative requires any of norm_drhob or drhob!")
                END IF

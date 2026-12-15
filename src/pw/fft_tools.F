@@ -28,8 +28,8 @@
 ! **************************************************************************************************
 MODULE fft_tools
    USE ISO_C_BINDING,                   ONLY: &
-        C_CHAR, C_DOUBLE, C_DOUBLE_COMPLEX, C_F_POINTER, C_INT64_T, C_LOC, C_NULL_CHAR, C_PTR, &
-        C_SIZE_T
+        C_CHAR, C_DOUBLE, C_DOUBLE_COMPLEX, C_F_POINTER, C_INT, C_INT64_T, C_LOC, C_NULL_CHAR, &
+        C_PTR, C_SIZE_T
    USE cp_log_handling,                 ONLY: cp_logger_get_default_io_unit
    USE fft_lib,                         ONLY: &
         fft_1dm, fft_3d, fft_alloc, fft_create_plan_1dm, fft_create_plan_3d, fft_dealloc, &
@@ -200,6 +200,28 @@ MODULE fft_tools
             INTENT(IN)                                      :: src
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: dst
       END SUBROUTINE cp2k_complex_to_real_dp
+      SUBROUTINE cp2k_rays_to_yz_tile_dp(len, yz_lin, rr_seg, tb_plane, strictly_increasing) &
+         BIND(C, name="cp2k_rays_to_yz_tile_dp")
+         IMPORT :: C_DOUBLE_COMPLEX, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: len
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: yz_lin
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: rr_seg
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(INOUT)                                   :: tb_plane
+         INTEGER(KIND=C_INT), VALUE                         :: strictly_increasing
+      END SUBROUTINE cp2k_rays_to_yz_tile_dp
+      SUBROUTINE cp2k_yz_to_rays_tile_dp(len, yz_lin, tb_plane, rr_seg, strictly_increasing) &
+         BIND(C, name="cp2k_yz_to_rays_tile_dp")
+         IMPORT :: C_DOUBLE_COMPLEX, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: len
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: yz_lin
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: tb_plane
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(INOUT)                                   :: rr_seg
+         INTEGER(KIND=C_INT), VALUE                         :: strictly_increasing
+      END SUBROUTINE cp2k_yz_to_rays_tile_dp
    END INTERFACE
 
 ! **************************************************************************************************
@@ -1859,18 +1881,24 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(nyz, nx), &
          INTENT(INOUT)                                   :: tb
 
-      INTEGER                                            :: ip, ir, it, ix, ixx
+      INTEGER                                            :: ip, ir0, ir1, it, ix, seg_len
+      INTEGER(KIND=int_8)                                :: ixx
+
+      IF (nx <= 0 .OR. np <= 0 .OR. ntb <= 1) RETURN
 
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
-!$OMP             PRIVATE(ip, ir, it, ix, ixx) &
+!$OMP             PRIVATE(ip, ir0, ir1, seg_len, it, ix, ixx) &
 !$OMP             SHARED(nx, np, ntb, ld, yz_lin, yz_tile, rr, tb)
       DO ix = 1, nx
          DO it = 1, ntb - 1
             DO ip = 0, np - 1
-               ixx = ld(ip)*(ix - 1)
-               DO ir = yz_tile(it, ip), yz_tile(it + 1, ip) - 1
-                  tb(yz_lin(ir, ip), ix) = rr(ir + ixx, ip)
-               END DO
+               ir0 = yz_tile(it, ip)
+               ir1 = yz_tile(it + 1, ip) - 1
+               seg_len = ir1 - ir0 + 1
+               IF (seg_len <= 0) CYCLE
+               ixx = INT(ld(ip), KIND=int_8)*INT(ix - 1, KIND=int_8)
+               CALL cp2k_rays_to_yz_tile_dp(INT(seg_len, KIND=C_INT64_T), &
+                                            yz_lin(ir0, ip), rr(ir0 + ixx, ip), tb(1, ix), 1_C_INT)
             END DO
          END DO
       END DO
@@ -1902,18 +1930,24 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(ldr, 0:np-1), &
          INTENT(INOUT)                                   :: rr
 
-      INTEGER                                            :: ip, ir, it, ix, ixx
+      INTEGER                                            :: ip, ir0, ir1, it, ix, seg_len
+      INTEGER(KIND=int_8)                                :: ixx
+
+      IF (nx <= 0 .OR. np <= 0 .OR. ntb <= 1) RETURN
 
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
-!$OMP             PRIVATE(ip, ir, it, ix, ixx) &
+!$OMP             PRIVATE(ip, ir0, ir1, seg_len, it, ix, ixx) &
 !$OMP             SHARED(nx, np, ntb, ld, yz_lin, yz_tile, rr, tb)
       DO ix = 1, nx
          DO it = 1, ntb - 1
             DO ip = 0, np - 1
-               ixx = ld(ip)*(ix - 1)
-               DO ir = yz_tile(it, ip), yz_tile(it + 1, ip) - 1
-                  rr(ir + ixx, ip) = tb(yz_lin(ir, ip), ix)
-               END DO
+               ir0 = yz_tile(it, ip)
+               ir1 = yz_tile(it + 1, ip) - 1
+               seg_len = ir1 - ir0 + 1
+               IF (seg_len <= 0) CYCLE
+               ixx = INT(ld(ip), KIND=int_8)*INT(ix - 1, KIND=int_8)
+               CALL cp2k_yz_to_rays_tile_dp(INT(seg_len, KIND=C_INT64_T), &
+                                            yz_lin(ir0, ip), tb(1, ix), rr(ir0 + ixx, ip), 1_C_INT)
             END DO
          END DO
       END DO

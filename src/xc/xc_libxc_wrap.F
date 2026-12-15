@@ -452,34 +452,45 @@ CONTAINS
 !> \param xc_info ...
 !> \param libxc_params ...
 !> \param no_exc ...
+!> \param is_default_params optional flag set to true iff no ext param was explicitly set and all
+!>        values match LibXC defaults exactly
 !>
 !> \author A. Gloess (agloess)
 ! **************************************************************************************************
-   SUBROUTINE xc_libxc_wrap_functional_set_params(xc_func, xc_info, libxc_params, no_exc)
+   SUBROUTINE xc_libxc_wrap_functional_set_params(xc_func, xc_info, libxc_params, no_exc, &
+                                                  is_default_params)
       TYPE(xc_f03_func_t), INTENT(INOUT)                 :: xc_func
       TYPE(xc_f03_func_info_t), INTENT(IN)               :: xc_info
       TYPE(section_vals_type), POINTER, INTENT(IN)       :: libxc_params
       LOGICAL, INTENT(INOUT)                             :: no_exc
+      LOGICAL, INTENT(OUT), OPTIONAL                     :: is_default_params
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'xc_libxc_wrap_functional_set_params'
 
       INTEGER                                            :: handle, i, n_params
+      LOGICAL                                            :: default_ok, is_explicit
       REAL(KIND=dp), DIMENSION(:), ALLOCATABLE           :: params
       CHARACTER(LEN=128)                                 :: param_name
 
       CALL timeset(routineN, handle)
 
+      default_ok = .TRUE.
       n_params = xc_f03_func_info_get_n_ext_params(xc_info)
       IF (n_params > 0) THEN
          ALLOCATE (params(n_params))
          DO i = 1, n_params
             param_name = xc_f03_func_info_get_ext_params_name(xc_info, i - 1)
 
-            CALL section_vals_val_get(libxc_params, TRIM(param_name), r_val=params(i))
+            CALL section_vals_val_get(libxc_params, TRIM(param_name), r_val=params(i), &
+                                      explicit=is_explicit)
+            IF (is_explicit) default_ok = .FALSE.
+            IF (params(i) /= xc_f03_func_info_get_ext_params_default_value(xc_info, i - 1)) &
+               default_ok = .FALSE.
          END DO
 
          CALL xc_f03_func_set_ext_params(xc_func, params)
       END IF
+      IF (PRESENT(is_default_params)) is_default_params = default_ok
 
       IF (IAND(xc_f03_func_info_get_flags(xc_info), XC_FLAGS_HAVE_EXC) == XC_FLAGS_HAVE_EXC) THEN
          no_exc = .FALSE.

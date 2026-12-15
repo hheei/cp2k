@@ -24,6 +24,10 @@
 ! **************************************************************************************************
 MODULE pw_methods
    #:include "pw_types.fypp"
+   USE ISO_C_BINDING, ONLY: C_DOUBLE, &
+                            C_DOUBLE_COMPLEX, &
+                            C_INT, &
+                            C_INT64_T
    USE cp_log_handling, ONLY: cp_logger_get_default_io_unit, &
                               cp_to_string
    USE fft_tools, ONLY: BWFFT, &
@@ -62,6 +66,8 @@ MODULE pw_methods
    #:endfor
 #include "../base/base_uses.f90"
 
+!$ USE OMP_LIB, ONLY: omp_get_num_threads, omp_get_thread_num
+
    IMPLICIT NONE
 
    PRIVATE
@@ -82,6 +88,33 @@ MODULE pw_methods
    LOGICAL, PARAMETER, PRIVATE :: debug_this_module = .FALSE.
    INTEGER, PARAMETER, PUBLIC  ::  do_accurate_sum = 0, &
                                   do_standard_sum = 1
+
+   INTERFACE
+      SUBROUTINE cp2k_pw_gather_map_c1d(ngpts, gmap, c, pw, has_scale, scale) &
+         BIND(C, name="cp2k_pw_gather_map_c1d")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: ngpts
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: gmap
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: c
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(INOUT)                                   :: pw
+         INTEGER(KIND=C_INT), VALUE                         :: has_scale
+         REAL(KIND=C_DOUBLE), VALUE                         :: scale
+      END SUBROUTINE cp2k_pw_gather_map_c1d
+      SUBROUTINE cp2k_pw_scatter_map_c1d(ngpts, gmap, pw, c, negative, has_scale, scale) &
+         BIND(C, name="cp2k_pw_scatter_map_c1d")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: ngpts
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: gmap
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: pw
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(INOUT)                                   :: c
+         INTEGER(KIND=C_INT), VALUE                         :: negative, has_scale
+         REAL(KIND=C_DOUBLE), VALUE                         :: scale
+      END SUBROUTINE cp2k_pw_scatter_map_c1d
+   END INTERFACE
 
    INTERFACE pw_zero
       #:for space in pw_spaces
@@ -607,25 +640,50 @@ CONTAINS
             ${type.split(",")[0]}$, DIMENSION(ngpts), INTENT(INOUT) :: pw
             REAL(KIND=dp), INTENT(IN), OPTIONAL                :: scale
 
-            INTEGER                                            :: gpt
+            #:if kind=="c1d"
+               INTEGER(KIND=C_INT)                             :: has_scale
+               INTEGER(KIND=int_8)                             :: chunk, i0, i1, ng8, nth, tid
+               REAL(KIND=dp)                                   :: sc
 
-            IF (PRESENT(scale)) THEN
+               IF (ngpts <= 0) RETURN
+               IF (PRESENT(scale)) THEN
+                  has_scale = 1_C_INT
+                  sc = scale
+               ELSE
+                  has_scale = 0_C_INT
+                  sc = 1.0_dp
+               END IF
+               ng8 = INT(ngpts, KIND=int_8)
+!$OMP PARALLEL DEFAULT(NONE) SHARED(ng8, gmap, c, pw, has_scale, sc) PRIVATE(tid, nth, chunk, i0, i1)
+               tid = 0_int_8
+               nth = 1_int_8
+!$             tid = INT(omp_get_thread_num(), KIND=int_8)
+!$             nth = INT(omp_get_num_threads(), KIND=int_8)
+               chunk = (ng8 + nth - 1_int_8)/nth
+               i0 = tid*chunk + 1_int_8
+               i1 = MIN(ng8, i0 + chunk - 1_int_8)
+               IF (i1 >= i0) THEN
+                  CALL cp2k_pw_gather_map_c1d(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
+                                              gmap(i0), c, pw(i0), has_scale, sc)
+               END IF
+!$OMP END PARALLEL
+            #:else
+               INTEGER                                         :: gpt
+
+               IF (PRESENT(scale)) THEN
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw, scale)
-               DO gpt = 1, ngpts
-                  #:if kind=="c1d"
-                     pw(gpt) = CMPLX(scale*REAL(c(gmap(gpt)), KIND=dp), scale*AIMAG(c(gmap(gpt))), KIND=dp)
-                  #:else
+                  DO gpt = 1, ngpts
                      pw(gpt) = scale*${type2type("c(gmap(gpt))", "c3d", kind)}$
-                  #:endif
-               END DO
+                  END DO
 !$OMP END PARALLEL DO
-            ELSE
+               ELSE
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw)
-               DO gpt = 1, ngpts
-                  pw(gpt) = ${type2type("c(gmap(gpt))", "c3d", kind)}$
-               END DO
+                  DO gpt = 1, ngpts
+                     pw(gpt) = ${type2type("c(gmap(gpt))", "c3d", kind)}$
+                  END DO
 !$OMP END PARALLEL DO
-            END IF
+               END IF
+            #:endif
 
          END SUBROUTINE pw_gather_map_${kind}$
 
@@ -647,37 +705,67 @@ CONTAINS
             LOGICAL, INTENT(IN)                                :: negative
             REAL(KIND=dp), INTENT(IN), OPTIONAL                :: scale
 
-            INTEGER                                            :: gpt
+            #:if kind=="c1d"
+               INTEGER(KIND=C_INT)                             :: has_scale, ineg
+               INTEGER(KIND=int_8)                             :: chunk, i0, i1, ng8, nth, tid
+               REAL(KIND=dp)                                   :: sc
 
-            IF (.NOT. negative) THEN
+               IF (ngpts <= 0) RETURN
+               ineg = MERGE(1_C_INT, 0_C_INT, negative)
                IF (PRESENT(scale)) THEN
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw, scale)
-                  DO gpt = 1, ngpts
-                     c(gmap(gpt)) = ${type2type("scale*pw(gpt)", kind, "c3d")}$
-                  END DO
-!$OMP END PARALLEL DO
+                  has_scale = 1_C_INT
+                  sc = scale
                ELSE
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw)
-                  DO gpt = 1, ngpts
-                     c(gmap(gpt)) = ${type2type("pw(gpt)", kind, "c3d")}$
-                  END DO
-!$OMP END PARALLEL DO
+                  has_scale = 0_C_INT
+                  sc = 1.0_dp
                END IF
-            ELSE
-               IF (PRESENT(scale)) THEN
+               ng8 = INT(ngpts, KIND=int_8)
+!$OMP PARALLEL DEFAULT(NONE) SHARED(ng8, gmap, pw, c, ineg, has_scale, sc) PRIVATE(tid, nth, chunk, i0, i1)
+               tid = 0_int_8
+               nth = 1_int_8
+!$             tid = INT(omp_get_thread_num(), KIND=int_8)
+!$             nth = INT(omp_get_num_threads(), KIND=int_8)
+               chunk = (ng8 + nth - 1_int_8)/nth
+               i0 = tid*chunk + 1_int_8
+               i1 = MIN(ng8, i0 + chunk - 1_int_8)
+               IF (i1 >= i0) THEN
+                  CALL cp2k_pw_scatter_map_c1d(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
+                                               gmap(i0), pw(i0), c, ineg, has_scale, sc)
+               END IF
+!$OMP END PARALLEL
+            #:else
+               INTEGER                                         :: gpt
+
+               IF (.NOT. negative) THEN
+                  IF (PRESENT(scale)) THEN
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw, scale)
-                  DO gpt = 1, ngpts
-                     c(gmap(gpt)) = scale*#{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw(gpt)", kind, "c3d")}$)
-                  END DO
+                     DO gpt = 1, ngpts
+                        c(gmap(gpt)) = ${type2type("scale*pw(gpt)", kind, "c3d")}$
+                     END DO
 !$OMP END PARALLEL DO
-               ELSE
+                  ELSE
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw)
-                  DO gpt = 1, ngpts
-                     c(gmap(gpt)) = #{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw(gpt)", kind, "c3d")}$)
-                  END DO
+                     DO gpt = 1, ngpts
+                        c(gmap(gpt)) = ${type2type("pw(gpt)", kind, "c3d")}$
+                     END DO
 !$OMP END PARALLEL DO
+                  END IF
+               ELSE
+                  IF (PRESENT(scale)) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw, scale)
+                     DO gpt = 1, ngpts
+                        c(gmap(gpt)) = scale*#{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw(gpt)", kind, "c3d")}$)
+                     END DO
+!$OMP END PARALLEL DO
+                  ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(ngpts, gmap, c, pw)
+                     DO gpt = 1, ngpts
+                        c(gmap(gpt)) = #{if kind[0]=="c"}#CONJG#{endif}#(${type2type("pw(gpt)", kind, "c3d")}$)
+                     END DO
+!$OMP END PARALLEL DO
+                  END IF
                END IF
-            END IF
+            #:endif
 
          END SUBROUTINE pw_scatter_map_${kind}$
       #:endif
