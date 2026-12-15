@@ -1228,10 +1228,20 @@ general_line_bounds(const int64_t j, const int64_t k, const double dh[3][3],
   const double r2_max = radius * radius;
   const double d_quarter = b_half * b_half - a * (c - r2_max);
 
-  if (!(0.0 < d_quarter) || !(a > 0.0)) {
+  if (!(a > 0.0) || !(r2_max >= 0.0)) {
     return false;
   }
-  const double sqrt_dq = sqrt(d_quarter);
+  double sqrt_dq;
+  if (__builtin_expect(0.0 < d_quarter, 1)) {
+    sqrt_dq = sqrt(d_quarter);
+  } else if (d_quarter >= -1e-11 * a * (c + r2_max)) {
+    // Tangent or within FP rounding of tangency: let exact r^2 <= radius^2
+    // endpoint checks below decide whether the nearest integer grid point lies
+    // inside or on the sphere.
+    sqrt_dq = 0.0;
+  } else {
+    return false;
+  }
   const double inv_a = 1.0 / a;
   const double xmin = gp[0] + (-b_half - sqrt_dq) * inv_a;
   const double xmax = gp[0] + (-b_half + sqrt_dq) * inv_a;

@@ -652,6 +652,7 @@ void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
   const __m512d v_2_3 = _mm512_set1_pd(2.0 / 3.0);
   const __m512d v_4_3 = _mm512_set1_pd(4.0 / 3.0);
   const __m512d v_thr = _mm512_set1_pd(1e-15);
+  const __m512d v_rsum_min = _mm512_set1_pd(1e-6);
   const __m512d v_rmax = _mm512_set1_pd(1e50);
   const __m512d v_smin = _mm512_set1_pd(1e-2);
 
@@ -661,7 +662,9 @@ void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
     const __m512d ra_raw = _mm512_permutex2var_pd(r_in0, idx_lo, r_in1);
     const __m512d rb_raw = _mm512_permutex2var_pd(r_in0, idx_hi, r_in1);
 
-    // Pre-SIMD eligibility mask (Quiet Ordered -> zero FE_INVALID on NaN/Inf)
+    // Pre-SIMD eligibility mask (Quiet Ordered -> zero FE_INVALID on NaN/Inf).
+    // Also require rsum > 1e-6 so log(1 + 0.5/(a*t40)) avoids low-density
+    // cancellation amplification across compilers/libm implementations.
     const __mmask8 m_fin =
         _mm512_cmp_pd_mask(ra_raw, v_thr, _CMP_GT_OQ) &
         _mm512_cmp_pd_mask(ra_raw, v_rmax, _CMP_LT_OQ) &
@@ -672,6 +675,7 @@ void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
     const __m512d rsum_0 = _mm512_add_pd(ra_0, rb_0);
     const __mmask8 m_fast =
         m_fin &
+        _mm512_cmp_pd_mask(rsum_0, v_rsum_min, _CMP_GT_OQ) &
         _mm512_cmp_pd_mask(_mm512_min_pd(ra_0, rb_0),
                            _mm512_mul_pd(v_smin, rsum_0), _CMP_GT_OQ);
     if (__builtin_expect(m_fast == 0, 0)) {
@@ -890,6 +894,7 @@ void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
   const __m256d v_2_3 = _mm256_set1_pd(2.0 / 3.0);
   const __m256d v_4_3 = _mm256_set1_pd(4.0 / 3.0);
   const __m256d v_thr = _mm256_set1_pd(1e-15);
+  const __m256d v_rsum_min = _mm256_set1_pd(1e-6);
   const __m256d v_rmax = _mm256_set1_pd(1e50);
   const __m256d v_smin = _mm256_set1_pd(1e-2);
 
@@ -910,8 +915,9 @@ void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
     const __m256d rb_0 = _mm256_blendv_pd(v_one, rb_raw, m_fin);
     const __m256d rsum_0 = _mm256_add_pd(ra_0, rb_0);
     const __m256d m_fast = _mm256_and_pd(
-        m_fin, _mm256_cmp_pd(_mm256_min_pd(ra_0, rb_0),
-                             _mm256_mul_pd(v_smin, rsum_0), _CMP_GT_OQ));
+        _mm256_and_pd(m_fin, _mm256_cmp_pd(rsum_0, v_rsum_min, _CMP_GT_OQ)),
+        _mm256_cmp_pd(_mm256_min_pd(ra_0, rb_0),
+                      _mm256_mul_pd(v_smin, rsum_0), _CMP_GT_OQ));
     const int fast_bits = _mm256_movemask_pd(m_fast);
     if (__builtin_expect(fast_bits == 0, 0)) {
       xc_lda_exc_vxc(func, 4, rho + 2 * i, zk + i, vrho + 2 * i);

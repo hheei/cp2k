@@ -1317,7 +1317,7 @@ CONTAINS
       INTEGER(KIND=int_8)                                :: cnt_8, disp_8, max_int4, &
                                                             nray_alloc_8, nray_tot_8
 #if defined(__FFTW3)
-      INTEGER(KIND=int_8)                                :: max_peer_cnt_8, tot_buf_8
+      INTEGER(KIND=int_8)                                :: max_peer_cnt_8, max_tot_8
 #endif
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: x_cnt, x_off
       LOGICAL                                            :: need_rebuild
@@ -1435,15 +1435,15 @@ CONTAINS
       CPASSERT(cnt_8 <= max_int4)
       plan%recv_total = INT(cnt_8)
 
-      ! Collective K_eff in {1, 2} consensus guarding INT4 msglen*16 and per-peer counts
+      ! Collective K_eff in {1, 2} consensus guarding INT4 MPI counts and displacements
 #if defined(__FFTW3)
       max_peer_cnt_8 = 0_int_8
       DO ip = 0, num_pe - 1
          max_peer_cnt_8 = MAX(max_peer_cnt_8, INT(plan%scount(ip), KIND=int_8), &
                               INT(plan%rcount(ip), KIND=int_8))
       END DO
-      tot_buf_8 = INT(plan%send_total, KIND=int_8) + INT(plan%recv_total, KIND=int_8)
-      IF (16_int_8*2_int_8*tot_buf_8 <= max_int4 .AND. &
+      max_tot_8 = MAX(INT(plan%send_total, KIND=int_8), INT(plan%recv_total, KIND=int_8))
+      IF (2_int_8*max_tot_8 <= max_int4 .AND. &
           2_int_8*max_peer_cnt_8 <= max_int4) THEN
          k_cand = 2
       ELSE
