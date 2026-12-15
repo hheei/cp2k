@@ -31,6 +31,10 @@ MODULE xc
    USE input_section_types, ONLY: section_get_ival, &
                                   section_get_lval, &
                                   section_get_rval, &
+#if defined(__MLIR) && defined(__LIBXC)
+                                  section_vals_get, &
+                                  section_vals_get_subs_vals2, &
+#endif
                                   section_vals_get_subs_vals, &
                                   section_vals_type, &
                                   section_vals_val_get
@@ -78,6 +82,10 @@ MODULE xc
 #if defined(__MLIR)
                       xc_pw_divergence_rks_fused, &
                       xc_pw_divergence_spin_paired_fused, &
+#if defined(__LIBXC)
+                      xc_pw_gradient_rks_ray, &
+                      xc_pw_gradient_spin_paired, &
+#endif
 #endif
                       xc_pw_laplace, xc_pw_smooth, xc_requires_tmp_g
 #include "../base/base_uses.f90"
@@ -127,6 +135,42 @@ MODULE xc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: da, na, db, nb
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: ax, ay, az, bx, by, bz
       END SUBROUTINE cp2k_mlir_xc_vdw_uks_flux
+#if defined(__LIBXC)
+      FUNCTION cp2k_libxc_fused_optb86b_pw92_available(is_pol) RESULT(res) &
+         BIND(C, name="cp2k_libxc_fused_optb86b_pw92_available")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: is_pol
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_libxc_fused_optb86b_pw92_available
+      SUBROUTINE cp2k_libxc_fused_optb86b_pw92_unpol(np, rho_cutoff, drho_cutoff, &
+                                                     rho, drx, dry, drz, vxc, f_tot, &
+                                                     write_drho_tot, dtotx, dtoty, dtotz, exc_sum) &
+         BIND(C, name="cp2k_libxc_fused_optb86b_pw92_unpol")
+         IMPORT :: C_DOUBLE, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: np
+         REAL(KIND=C_DOUBLE), VALUE                         :: rho_cutoff, drho_cutoff
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: rho, drx, dry, drz
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: vxc, f_tot
+         INTEGER(KIND=C_INT), VALUE                         :: write_drho_tot
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: dtotx, dtoty, dtotz
+         REAL(KIND=C_DOUBLE), INTENT(OUT)                   :: exc_sum
+      END SUBROUTINE cp2k_libxc_fused_optb86b_pw92_unpol
+      SUBROUTINE cp2k_libxc_fused_optb86b_pw92_pol(np, rho_cutoff, drho_cutoff, &
+                                                   rhoa, rhob, drax, dray, draz, &
+                                                   drbx, drby, drbz, vxca, vxcb, &
+                                                   write_drho_tot, dtotx, dtoty, dtotz, exc_sum) &
+         BIND(C, name="cp2k_libxc_fused_optb86b_pw92_pol")
+         IMPORT :: C_DOUBLE, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: np
+         REAL(KIND=C_DOUBLE), VALUE                         :: rho_cutoff, drho_cutoff
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: rhoa, rhob
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: drax, dray, draz, drbx, drby, drbz
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: vxca, vxcb
+         INTEGER(KIND=C_INT), VALUE                         :: write_drho_tot
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: dtotx, dtoty, dtotz
+         REAL(KIND=C_DOUBLE), INTENT(OUT)                   :: exc_sum
+      END SUBROUTINE cp2k_libxc_fused_optb86b_pw92_pol
+#endif
    END INTERFACE
 #endif
 
@@ -601,6 +645,15 @@ CONTAINS
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          POINTER                                         :: norm_drhoa_ptr, norm_drhob_ptr
       TYPE(xc_derivative_type), POINTER                  :: deriv_a, deriv_b, deriv_t
+#if defined(__LIBXC)
+      INTEGER, DIMENSION(3)                              :: n_deriv
+      LOGICAL                                            :: can_fused_optb86b_pw92, &
+                                                            rks_ray_grad_done, want_drho_tot
+      REAL(KIND=dp)                                      :: dummy_r(1), exc_local
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         POINTER                                         :: f_tot_ptr
+      TYPE(pw_c1d_gs_type)                               :: my_rho_g
+#endif
 #endif
       LOGICAL, DIMENSION(2)                              :: dealloc_pw_to_deriv_s, negated_s
       REAL(KIND=dp)                                      :: density_smooth_cut_range, drho_cutoff, &
@@ -646,6 +699,223 @@ CONTAINS
       ! calculate the potential derivatives
 #if defined(__MLIR)
       mlir_xc_on = (cp2k_mlir_xc_is_enabled() /= 0_C_INT)
+#if defined(__LIBXC)
+      CALL section_vals_val_get(xc_section, "XC_GRID%XC_DERIV", i_val=xc_deriv_method_id)
+      CALL section_vals_val_get(xc_section, "XC_GRID%XC_SMOOTH_RHO", i_val=xc_rho_smooth_id)
+      CALL section_vals_val_get(xc_section, "DENSITY_SMOOTH_CUTOFF_RANGE", &
+                                r_val=density_smooth_cut_range)
+      can_fused_optb86b_pw92 = mlir_xc_on .AND. my_gs_vxc .AND. &
+                               (.NOT. use_virial) .AND. (.NOT. ASSOCIATED(weights)) .AND. &
+                               (.NOT. PRESENT(exc_r)) .AND. &
+                               (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                               (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                               (density_smooth_cut_range <= 0.0_dp) .AND. &
+                               (.NOT. pw_grid%spherical) .AND. &
+                               ASSOCIATED(pw_grid, pw_pool%pw_grid)
+      IF (can_fused_optb86b_pw92 .AND. lsd) THEN
+         can_fused_optb86b_pw92 = xc_pw_can_spin_pair(pw_grid) .AND. &
+                                  ASSOCIATED(rho_r(2)%pw_grid, pw_grid)
+      END IF
+      IF (can_fused_optb86b_pw92) THEN
+         can_fused_optb86b_pw92 = xc_is_pure_optb86b_pw92(xc_section) .AND. &
+                                  (cp2k_libxc_fused_optb86b_pw92_available( &
+                                   MERGE(1_C_INT, 0_C_INT, lsd)) /= 0_C_INT)
+      END IF
+      IF (can_fused_optb86b_pw92) THEN
+         rho_cutoff = section_get_rval(xc_section, "density_cutoff")
+         drho_cutoff = section_get_rval(xc_section, "gradient_cutoff")
+         IF (PRESENT(xc_vdw_fused)) xc_vdw_fused = .FALSE.
+         do_xc_vdw_fuse = .FALSE.
+         IF (PRESENT(xc_vdw_fuse_req) .AND. PRESENT(xc_vdw_fused) .AND. PRESENT(xc_f_tot)) THEN
+            do_xc_vdw_fuse = xc_vdw_fuse_req
+            IF (lsd) THEN
+               do_xc_vdw_fuse = do_xc_vdw_fuse .AND. PRESENT(xc_flux_a) .AND. PRESENT(xc_flux_b)
+            END IF
+         END IF
+
+         ALLOCATE (vxc_rho(nspins))
+         DO ispin = 1, nspins
+            CALL pw_pool%create_pw(vxc_rho(ispin))
+         END DO
+
+         IF (.NOT. lsd) THEN
+            ! Single-pass strip-fused RKS optB86b + PW92 (skips rho_set, deriv_set, norm_drho)
+            DO idir = 1, 3
+               CALL pw_pool%create_pw(pw_to_deriv_rho(idir))
+            END DO
+            NULLIFY (my_rho_g%pw_grid)
+            IF (ASSOCIATED(rho_g)) THEN
+               IF (ASSOCIATED(rho_g(1)%pw_grid, pw_grid)) my_rho_g = rho_g(1)
+            END IF
+            rks_ray_grad_done = xc_pw_gradient_rks_ray(rho_r(1), my_rho_g, pw_to_deriv_rho)
+            IF (.NOT. rks_ray_grad_done) THEN
+               CALL pw_pool%create_pw(tmp_g)
+               IF (.NOT. ASSOCIATED(my_rho_g%pw_grid, pw_grid)) THEN
+                  CALL pw_pool%create_pw(vxc_g)
+                  CALL pw_transfer(rho_r(1), vxc_g)
+                  DO idir = 1, 3
+                     n_deriv = 0
+                     n_deriv(idir) = 1
+                     CALL pw_copy(vxc_g, tmp_g)
+                     CALL pw_derive(tmp_g, n_deriv)
+                     CALL pw_transfer(tmp_g, pw_to_deriv_rho(idir))
+                  END DO
+                  CALL pw_pool%give_back_pw(vxc_g)
+               ELSE
+                  DO idir = 1, 3
+                     n_deriv = 0
+                     n_deriv(idir) = 1
+                     CALL pw_copy(my_rho_g, tmp_g)
+                     CALL pw_derive(tmp_g, n_deriv)
+                     CALL pw_transfer(tmp_g, pw_to_deriv_rho(idir))
+                  END DO
+               END IF
+               CALL pw_pool%give_back_pw(tmp_g)
+            END IF
+
+            want_drho_tot = .FALSE.
+            IF (PRESENT(drho_tot)) THEN
+               IF (.NOT. ALLOCATED(drho_tot)) THEN
+                  ALLOCATE (drho_tot(npoints, 3))
+                  want_drho_tot = .TRUE.
+               END IF
+            END IF
+
+            NULLIFY (f_tot_ptr)
+            CALL pw_pool%create_cr3d(f_tot_ptr)
+            exc_local = 0.0_dp
+            dummy_r(1) = 0.0_dp
+            IF (npoints > 0) THEN
+               IF (want_drho_tot) THEN
+                  CALL cp2k_libxc_fused_optb86b_pw92_unpol( &
+                     INT(npoints, KIND=C_INT64_T), rho_cutoff, drho_cutoff, &
+                     rho_r(1)%array, pw_to_deriv_rho(1)%array, &
+                     pw_to_deriv_rho(2)%array, pw_to_deriv_rho(3)%array, &
+                     vxc_rho(1)%array, f_tot_ptr, &
+                     1_C_INT, drho_tot(:, 1), drho_tot(:, 2), drho_tot(:, 3), exc_local)
+               ELSE
+                  CALL cp2k_libxc_fused_optb86b_pw92_unpol( &
+                     INT(npoints, KIND=C_INT64_T), rho_cutoff, drho_cutoff, &
+                     rho_r(1)%array, pw_to_deriv_rho(1)%array, &
+                     pw_to_deriv_rho(2)%array, pw_to_deriv_rho(3)%array, &
+                     vxc_rho(1)%array, f_tot_ptr, &
+                     0_C_INT, dummy_r, dummy_r, dummy_r, exc_local)
+               END IF
+            END IF
+            exc = exc_local*pw_grid%dvol
+            CALL pw_grid%para%group%sum(exc)
+
+            IF (do_xc_vdw_fuse) THEN
+               xc_f_tot => f_tot_ptr
+               NULLIFY (f_tot_ptr)
+               xc_vdw_fused = .TRUE.
+               DO idir = 1, 3
+                  CALL pw_pool%give_back_pw(pw_to_deriv_rho(idir))
+               END DO
+            ELSE
+               IF (npoints > 0) THEN
+                  DO idir = 1, 3
+                     pw_to_deriv_rho(idir)%array(:, :, :) = &
+                        -f_tot_ptr(:, :, :)*pw_to_deriv_rho(idir)%array(:, :, :)
+                  END DO
+               END IF
+               CALL pw_pool%give_back_cr3d(f_tot_ptr)
+               CALL pw_pool%create_pw(vxc_g)
+               CALL pw_pool%create_pw(tmp_g)
+               CALL xc_pw_divergence(xc_deriv_pw, pw_to_deriv_rho, tmp_g, vxc_g, vxc_rho(1))
+               CALL pw_pool%give_back_pw(vxc_g)
+               CALL pw_pool%give_back_pw(tmp_g)
+               DO idir = 1, 3
+                  CALL pw_pool%give_back_pw(pw_to_deriv_rho(idir))
+               END DO
+            END IF
+         ELSE
+            ! Single-pass strip-fused UKS optB86b + PW92 (skips rho_set, deriv_set, norm_drhoa/b)
+            DO ispin = 1, 2
+               DO idir = 1, 3
+                  CALL pw_pool%create_pw(pw_to_deriv_s(idir, ispin))
+               END DO
+            END DO
+            CALL pw_pool%create_pw(tmp_g)
+            IF (ASSOCIATED(rho_g)) THEN
+               IF (SIZE(rho_g) == 2 .AND. &
+                   ASSOCIATED(rho_g(1)%pw_grid, pw_grid) .AND. &
+                   ASSOCIATED(rho_g(2)%pw_grid, pw_grid)) THEN
+                  CALL xc_pw_gradient_spin_paired(rho_r(1), rho_r(2), tmp_g, pw_pool, &
+                                                  pw_to_deriv_s(:, 1), pw_to_deriv_s(:, 2), &
+                                                  rho_ga=rho_g(1), rho_gb=rho_g(2))
+               ELSE
+                  CALL xc_pw_gradient_spin_paired(rho_r(1), rho_r(2), tmp_g, pw_pool, &
+                                                  pw_to_deriv_s(:, 1), pw_to_deriv_s(:, 2))
+               END IF
+            ELSE
+               CALL xc_pw_gradient_spin_paired(rho_r(1), rho_r(2), tmp_g, pw_pool, &
+                                               pw_to_deriv_s(:, 1), pw_to_deriv_s(:, 2))
+            END IF
+
+            want_drho_tot = .FALSE.
+            IF (PRESENT(drho_tot)) THEN
+               IF (.NOT. ALLOCATED(drho_tot)) THEN
+                  ALLOCATE (drho_tot(npoints, 3))
+                  want_drho_tot = .TRUE.
+               END IF
+            END IF
+
+            exc_local = 0.0_dp
+            dummy_r(1) = 0.0_dp
+            IF (npoints > 0) THEN
+               IF (want_drho_tot) THEN
+                  CALL cp2k_libxc_fused_optb86b_pw92_pol( &
+                     INT(npoints, KIND=C_INT64_T), rho_cutoff, drho_cutoff, &
+                     rho_r(1)%array, rho_r(2)%array, &
+                     pw_to_deriv_s(1, 1)%array, pw_to_deriv_s(2, 1)%array, pw_to_deriv_s(3, 1)%array, &
+                     pw_to_deriv_s(1, 2)%array, pw_to_deriv_s(2, 2)%array, pw_to_deriv_s(3, 2)%array, &
+                     vxc_rho(1)%array, vxc_rho(2)%array, &
+                     1_C_INT, drho_tot(:, 1), drho_tot(:, 2), drho_tot(:, 3), exc_local)
+               ELSE
+                  CALL cp2k_libxc_fused_optb86b_pw92_pol( &
+                     INT(npoints, KIND=C_INT64_T), rho_cutoff, drho_cutoff, &
+                     rho_r(1)%array, rho_r(2)%array, &
+                     pw_to_deriv_s(1, 1)%array, pw_to_deriv_s(2, 1)%array, pw_to_deriv_s(3, 1)%array, &
+                     pw_to_deriv_s(1, 2)%array, pw_to_deriv_s(2, 2)%array, pw_to_deriv_s(3, 2)%array, &
+                     vxc_rho(1)%array, vxc_rho(2)%array, &
+                     0_C_INT, dummy_r, dummy_r, dummy_r, exc_local)
+               END IF
+            END IF
+            exc = exc_local*pw_grid%dvol
+            CALL pw_grid%para%group%sum(exc)
+
+            IF (do_xc_vdw_fuse) THEN
+               NULLIFY (xc_f_tot)
+               DO idir = 1, 3
+                  xc_flux_a(idir)%array => pw_to_deriv_s(idir, 1)%array
+                  NULLIFY (pw_to_deriv_s(idir, 1)%array)
+                  CALL pw_to_deriv_s(idir, 1)%release()
+                  xc_flux_b(idir)%array => pw_to_deriv_s(idir, 2)%array
+                  NULLIFY (pw_to_deriv_s(idir, 2)%array)
+                  CALL pw_to_deriv_s(idir, 2)%release()
+               END DO
+               CALL pw_pool%give_back_pw(tmp_g)
+               xc_vdw_fused = .TRUE.
+            ELSE
+               CALL pw_pool%create_pw(vxc_g)
+               CALL xc_pw_divergence_spin_paired(pw_to_deriv_s(:, 1), pw_to_deriv_s(:, 2), &
+                                                 .FALSE., .FALSE., tmp_g, vxc_g, &
+                                                 pw_pool, vxc_rho(1), vxc_rho(2))
+               CALL pw_pool%give_back_pw(vxc_g)
+               CALL pw_pool%give_back_pw(tmp_g)
+               DO ispin = 1, 2
+                  DO idir = 1, 3
+                     CALL pw_pool%give_back_pw(pw_to_deriv_s(idir, ispin))
+                  END DO
+               END DO
+            END IF
+         END IF
+
+         CALL timestop(handle)
+         RETURN
+      END IF
+#endif
       skip_div_norm = mlir_xc_on .AND. (.NOT. use_virial) .AND. (.NOT. ASSOCIATED(weights))
       uks_fused_done = .FALSE.
       rks_fused_done = .FALSE.
@@ -4469,5 +4739,62 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE check_for_derivatives
+
+#if defined(__MLIR) && defined(__LIBXC)
+! **************************************************************************************************
+!> \brief Check whether XC_FUNCTIONAL consists strictly of default LDA_C_PW + GGA_X_OPTB86B_VDW.
+!> \param xc_section XC input section
+!> \return .TRUE. iff the functional set is exactly {LDA_C_PW, GGA_X_OPTB86B_VDW} with default params
+! **************************************************************************************************
+   FUNCTION xc_is_pure_optb86b_pw92(xc_section) RESULT(res)
+      TYPE(section_vals_type), POINTER                   :: xc_section
+      LOGICAL                                            :: res
+
+      INTEGER                                            :: ifun, ik, nrep
+      LOGICAL                                            :: fun_active, has_optb86b, has_pw92, &
+                                                            scale_explicit
+      REAL(KIND=dp)                                      :: func_scale
+      TYPE(section_vals_type), POINTER                   :: xc_fun, xc_fun_sections
+
+      res = .FALSE.
+      xc_fun_sections => section_vals_get_subs_vals(xc_section, "XC_FUNCTIONAL")
+      IF (.NOT. ASSOCIATED(xc_fun_sections)) RETURN
+      CALL section_vals_get(xc_fun_sections, n_repetition=nrep)
+      IF (nrep /= 1) RETURN
+
+      has_pw92 = .FALSE.
+      has_optb86b = .FALSE.
+      ifun = 0
+      DO
+         ifun = ifun + 1
+         xc_fun => section_vals_get_subs_vals2(xc_fun_sections, i_section=ifun)
+         IF (.NOT. ASSOCIATED(xc_fun)) EXIT
+         CALL section_vals_val_get(xc_fun, "_SECTION_PARAMETERS_", l_val=fun_active)
+         IF (.NOT. fun_active) CYCLE
+         CALL section_vals_get(xc_fun, n_repetition=nrep)
+         IF (nrep /= 1) RETURN
+
+         SELECT CASE (TRIM(xc_fun%section%name))
+         CASE ("LDA_C_PW")
+            IF (has_pw92) RETURN
+            has_pw92 = .TRUE.
+         CASE ("GGA_X_OPTB86B_VDW")
+            IF (has_optb86b) RETURN
+            has_optb86b = .TRUE.
+         CASE DEFAULT
+            RETURN
+         END SELECT
+
+         CALL section_vals_val_get(xc_fun, "scale", r_val=func_scale, explicit=scale_explicit)
+         IF (scale_explicit .OR. (func_scale /= 1.0_dp)) RETURN
+
+         DO ik = 1, UBOUND(xc_fun%values, 1)
+            IF (ASSOCIATED(xc_fun%values(ik, 1)%list)) RETURN
+         END DO
+      END DO
+
+      res = has_pw92 .AND. has_optb86b
+   END FUNCTION xc_is_pure_optb86b_pw92
+#endif
 
 END MODULE xc

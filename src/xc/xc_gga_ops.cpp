@@ -9,6 +9,7 @@
 #include "../common/cp2k_hpc_runtime.hpp"
 #include "cp2k_xc_c_api.h"
 
+#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -24,6 +25,7 @@ constexpr int64_t kXcOmpMinChunks = 32; /* 2048 points */
 
 cp2k::hpc::CachedEnvFlag g_xc_enabled("CP2K_MLIR_XC", 1);
 cp2k::hpc::CachedEnvFlag g_xc_vdw_fuse_enabled("CP2K_MLIR_XC_VDW_FUSE", 1);
+cp2k::hpc::CachedEnvFlag g_xc_fused_enabled("CP2K_MLIR_XC_FUSED", 1);
 
 } // namespace
 
@@ -33,6 +35,10 @@ int32_t cp2k_mlir_xc_is_enabled(void) { return g_xc_enabled.get() ? 1 : 0; }
 
 int32_t cp2k_mlir_xc_vdw_fuse_is_enabled(void) {
   return (g_xc_enabled.get() && g_xc_vdw_fuse_enabled.get()) ? 1 : 0;
+}
+
+int32_t cp2k_mlir_xc_fused_is_enabled(void) {
+  return (g_xc_enabled.get() && g_xc_fused_enabled.get()) ? 1 : 0;
 }
 
 void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *dt,
@@ -497,6 +503,404 @@ void cp2k_mlir_xc_gga_x_optb86b_unpol_fast(
   if (i < np) {
     fallback_fn(func, np - i, rho + i, sigma + i, zk + i, vrho + i, vsigma + i);
   }
+}
+
+void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
+    const void *f_lda, const void *f_gga, int64_t n, double rho_cutoff,
+    double drho_cutoff, const double *rho, const double *drx, const double *dry,
+    const double *drz, double *vxc, double *f_tot, int32_t want_drho_tot,
+    double *tot_x, double *tot_y, double *tot_z, double *exc_out,
+    cp2k_mlir_xc_lda_fallback_fn lda_fb, cp2k_mlir_xc_gga_fallback_fn gga_fb) {
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
+  double exc_sum = 0.0;
+  const int64_t n_tiles = n / kXcTile;
+  const int64_t n64 = n_tiles * kXcTile;
+
+  auto eval_edge = [&](int64_t j) -> double {
+    const double r = rho[j];
+    const double gx = drx[j], gy = dry[j], gz = drz[j];
+    if (want_drho_tot) {
+      tot_x[j] = gx;
+      tot_y[j] = gy;
+      tot_z[j] = gz;
+    }
+    if (r <= rho_cutoff) {
+      vxc[j] = 0.0;
+      f_tot[j] = 0.0;
+      return 0.0;
+    }
+    const double sig = gx * gx + gy * gy + gz * gz;
+    double ec = 0.0, vc = 0.0, ex = 0.0, vx = 0.0, vsx = 0.0;
+    lda_fb(f_lda, 1, &r, &ec, &vc);
+    gga_fb(f_gga, 1, &r, &sig, &ex, &vx, &vsx);
+    vxc[j] = vc + vx;
+    const double nd = std::sqrt(sig);
+    f_tot[j] = (nd > drho_cutoff) ? (2.0 * vsx)
+                                  : ((2.0 * vsx * nd) / drho_cutoff);
+    return (ec + ex) * r;
+  };
+
+#pragma omp parallel for schedule(static) reduction(+ : exc_sum)               \
+    if (n_tiles >= kXcOmpMinChunks)
+  for (int64_t t = 0; t < n_tiles; ++t) {
+    const int64_t i = t * kXcTile;
+    alignas(64) double r_s[kXcTile], gx_s[kXcTile], gy_s[kXcTile], gz_s[kXcTile];
+    alignas(64) double e0[kXcTile];
+    alignas(64) uint8_t act_arr[kXcTile], ok_arr[kXcTile];
+    alignas(64) int8_t edge[kXcTile];
+
+    if (want_drho_tot) {
+      std::memcpy(tot_x + i, drx + i, kXcTile * sizeof(double));
+      std::memcpy(tot_y + i, dry + i, kXcTile * sizeof(double));
+      std::memcpy(tot_z + i, drz + i, kXcTile * sizeof(double));
+    }
+
+    unsigned any_act = 0, any_ok = 0, all_ok = 1;
+    for (int l = 0; l < kXcTile; ++l) {
+      const double r = rho[i + l];
+      const double gx = drx[i + l], gy = dry[i + l], gz = drz[i + l];
+      const unsigned act = static_cast<unsigned>(r > rho_cutoff);
+      const double sig = gx * gx + gy * gy + gz * gz;
+      const unsigned ok = static_cast<unsigned>(
+          act & (r > 2e-15) & (r < 1e50) & (sig > 1e-40) & (sig <= 1e60));
+      r_s[l] = ok ? r : 1.0;
+      gx_s[l] = ok ? gx : 1.0;
+      gy_s[l] = ok ? gy : 0.0;
+      gz_s[l] = ok ? gz : 0.0;
+      act_arr[l] = static_cast<uint8_t>(act);
+      ok_arr[l] = static_cast<uint8_t>(ok);
+      any_act |= act;
+      any_ok |= ok;
+      all_ok &= ok;
+    }
+
+    if (!any_act) {
+      std::memset(vxc + i, 0, kXcTile * sizeof(double));
+      std::memset(f_tot + i, 0, kXcTile * sizeof(double));
+      continue;
+    }
+
+    if (any_ok) {
+      xc_fused_optb86b_pw92_unpol_tile64(
+          all_ok ? (rho + i) : r_s, all_ok ? (drx + i) : gx_s,
+          all_ok ? (dry + i) : gy_s, all_ok ? (drz + i) : gz_s, drho_cutoff, e0,
+          vxc + i, f_tot + i, edge);
+      uint64_t any_e = 0;
+      for (int k = 0; k < kXcTile; k += 8) {
+        uint64_t word;
+        std::memcpy(&word, edge + k, sizeof(word));
+        any_e |= word;
+      }
+      if (__builtin_expect(!all_ok || any_e != 0, 0)) {
+        for (int l = 0; l < kXcTile; ++l) {
+          if (!ok_arr[l] || edge[l]) {
+            if (!act_arr[l]) {
+              e0[l] = 0.0;
+              vxc[i + l] = 0.0;
+              f_tot[i + l] = 0.0;
+            } else {
+              const double r = rho[i + l];
+              const double gx = drx[i + l], gy = dry[i + l], gz = drz[i + l];
+              const double sig = gx * gx + gy * gy + gz * gz;
+              double ec = 0.0, vc = 0.0, ex = 0.0, vx = 0.0, vsx = 0.0;
+              lda_fb(f_lda, 1, &r, &ec, &vc);
+              gga_fb(f_gga, 1, &r, &sig, &ex, &vx, &vsx);
+              e0[l] = (ec + ex) * r;
+              vxc[i + l] = vc + vx;
+              const double nd = std::sqrt(sig);
+              f_tot[i + l] = (nd > drho_cutoff)
+                                 ? (2.0 * vsx)
+                                 : ((2.0 * vsx * nd) / drho_cutoff);
+            }
+          }
+        }
+      }
+      double t_sum = 0.0;
+      for (int l = 0; l < kXcTile; ++l)
+        t_sum += e0[l];
+      exc_sum += t_sum;
+    } else {
+      double t_sum = 0.0;
+      for (int l = 0; l < kXcTile; ++l) {
+        if (!act_arr[l]) {
+          vxc[i + l] = 0.0;
+          f_tot[i + l] = 0.0;
+        } else {
+          const double r = rho[i + l];
+          const double gx = drx[i + l], gy = dry[i + l], gz = drz[i + l];
+          const double sig = gx * gx + gy * gy + gz * gz;
+          double ec = 0.0, vc = 0.0, ex = 0.0, vx = 0.0, vsx = 0.0;
+          lda_fb(f_lda, 1, &r, &ec, &vc);
+          gga_fb(f_gga, 1, &r, &sig, &ex, &vx, &vsx);
+          t_sum += (ec + ex) * r;
+          vxc[i + l] = vc + vx;
+          const double nd = std::sqrt(sig);
+          f_tot[i + l] = (nd > drho_cutoff) ? (2.0 * vsx)
+                                            : ((2.0 * vsx * nd) / drho_cutoff);
+        }
+      }
+      exc_sum += t_sum;
+    }
+  }
+
+  for (int64_t j = n64; j < n; ++j) {
+    exc_sum += eval_edge(j);
+  }
+  *exc_out = exc_sum;
+}
+
+void cp2k_mlir_xc_fused_optb86b_pw92_pol(
+    const void *f_lda, const void *f_gga, int64_t n, double rho_cutoff,
+    double drho_cutoff, const double *rhoa, const double *rhob, double *dra_x,
+    double *dra_y, double *dra_z, double *drb_x, double *drb_y, double *drb_z,
+    double *vxa, double *vxb, int32_t want_drho_tot, double *tot_x,
+    double *tot_y, double *tot_z, double *exc_out,
+    cp2k_mlir_xc_lda_fallback_fn lda_fb, cp2k_mlir_xc_gga_fallback_fn gga_fb) {
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
+  constexpr double kEpsFloor = DBL_EPSILON * 1.0e4;
+  double exc_sum = 0.0;
+  const int64_t n_tiles = n / kXcTile;
+  const int64_t n64 = n_tiles * kXcTile;
+
+  auto eval_edge = [&](int64_t j) -> double {
+    const double ax = dra_x[j], ay = dra_y[j], az = dra_z[j];
+    const double bx = drb_x[j], by = drb_y[j], bz = drb_z[j];
+    if (want_drho_tot) {
+      tot_x[j] = ax + bx;
+      tot_y[j] = ay + by;
+      tot_z[j] = az + bz;
+    }
+    const double my_ra = (rhoa[j] > 0.0) ? rhoa[j] : 0.0;
+    const double my_rb = (rhob[j] > 0.0) ? rhob[j] : 0.0;
+    if ((my_ra + my_rb) <= rho_cutoff) {
+      vxa[j] = 0.0;
+      vxb[j] = 0.0;
+      dra_x[j] = 0.0;
+      dra_y[j] = 0.0;
+      dra_z[j] = 0.0;
+      drb_x[j] = 0.0;
+      drb_y[j] = 0.0;
+      drb_z[j] = 0.0;
+      return 0.0;
+    }
+    const double rp2[2] = {(my_ra > kEpsFloor) ? my_ra : kEpsFloor,
+                           (my_rb > kEpsFloor) ? my_rb : kEpsFloor};
+    const double na_raw = std::sqrt(ax * ax + ay * ay + az * az);
+    const double nb_raw = std::sqrt(bx * bx + by * by + bz * bz);
+    const double nda = (na_raw > kEpsFloor) ? na_raw : kEpsFloor;
+    const double ndb = (nb_raw > kEpsFloor) ? nb_raw : kEpsFloor;
+    const double sp3[3] = {nda * nda, 0.0, ndb * ndb};
+    double ec = 0.0, vc2[2] = {0.0, 0.0};
+    double ex = 0.0, vx2[2] = {0.0, 0.0}, vs3[3] = {0.0, 0.0, 0.0};
+    lda_fb(f_lda, 1, rp2, &ec, vc2);
+    gga_fb(f_gga, 1, rp2, sp3, &ex, vx2, vs3);
+    vxa[j] = vc2[0] + vx2[0];
+    vxb[j] = vc2[1] + vx2[1];
+    const double fa = (nda > drho_cutoff) ? (2.0 * vs3[0])
+                                          : ((2.0 * vs3[0] * nda) / drho_cutoff);
+    const double fb = (ndb > drho_cutoff) ? (2.0 * vs3[2])
+                                          : ((2.0 * vs3[2] * ndb) / drho_cutoff);
+    dra_x[j] = ax * fa;
+    dra_y[j] = ay * fa;
+    dra_z[j] = az * fa;
+    drb_x[j] = bx * fb;
+    drb_y[j] = by * fb;
+    drb_z[j] = bz * fb;
+    return (ec + ex) * (rp2[0] + rp2[1]);
+  };
+
+#pragma omp parallel for schedule(static) reduction(+ : exc_sum)               \
+    if (n_tiles >= kXcOmpMinChunks)
+  for (int64_t t = 0; t < n_tiles; ++t) {
+    const int64_t i = t * kXcTile;
+    alignas(64) double ra_s[kXcTile], rb_s[kXcTile], saa_s[kXcTile],
+        sbb_s[kXcTile], nda_s[kXcTile], ndb_s[kXcTile];
+    alignas(64) double e0[kXcTile], fa[kXcTile], fb[kXcTile];
+    alignas(64) uint8_t act_arr[kXcTile], ok_arr[kXcTile];
+    alignas(64) int8_t edge[kXcTile];
+
+    if (want_drho_tot) {
+      for (int l = 0; l < kXcTile; ++l) {
+        tot_x[i + l] = dra_x[i + l] + drb_x[i + l];
+        tot_y[i + l] = dra_y[i + l] + drb_y[i + l];
+        tot_z[i + l] = dra_z[i + l] + drb_z[i + l];
+      }
+    }
+
+    unsigned any_act = 0, any_ok = 0, all_ok = 1;
+    for (int l = 0; l < kXcTile; ++l) {
+      const double my_ra = (rhoa[i + l] > 0.0) ? rhoa[i + l] : 0.0;
+      const double my_rb = (rhob[i + l] > 0.0) ? rhob[i + l] : 0.0;
+      const unsigned act = static_cast<unsigned>((my_ra + my_rb) > rho_cutoff);
+      act_arr[l] = static_cast<uint8_t>(act);
+      any_act |= act;
+      if (!act) {
+        ra_s[l] = 1.0;
+        rb_s[l] = 1.0;
+        saa_s[l] = 1.0;
+        sbb_s[l] = 1.0;
+        nda_s[l] = 1.0;
+        ndb_s[l] = 1.0;
+        ok_arr[l] = 0;
+        all_ok = 0;
+        continue;
+      }
+      const double ra = (my_ra > kEpsFloor) ? my_ra : kEpsFloor;
+      const double rb = (my_rb > kEpsFloor) ? my_rb : kEpsFloor;
+      const double ax = dra_x[i + l], ay = dra_y[i + l], az = dra_z[i + l];
+      const double bx = drb_x[i + l], by = drb_y[i + l], bz = drb_z[i + l];
+      const double na_raw = std::sqrt(ax * ax + ay * ay + az * az);
+      const double nb_raw = std::sqrt(bx * bx + by * by + bz * bz);
+      const double nda = (na_raw > kEpsFloor) ? na_raw : kEpsFloor;
+      const double ndb = (nb_raw > kEpsFloor) ? nb_raw : kEpsFloor;
+      const double saa = nda * nda, sbb = ndb * ndb;
+      const unsigned ok = static_cast<unsigned>(
+          (ra > 1e-15) & (ra < 1e50) & (rb > 1e-15) & (rb < 1e50) &
+          (saa >= 1e-38) & (saa <= 1e60) & (sbb >= 1e-38) & (sbb <= 1e60) &
+          ((ra < rb ? ra : rb) > 1e-2 * (ra + rb)));
+      ra_s[l] = ok ? ra : 1.0;
+      rb_s[l] = ok ? rb : 1.0;
+      saa_s[l] = ok ? saa : 1.0;
+      sbb_s[l] = ok ? sbb : 1.0;
+      nda_s[l] = ok ? nda : 1.0;
+      ndb_s[l] = ok ? ndb : 1.0;
+      ok_arr[l] = static_cast<uint8_t>(ok);
+      any_ok |= ok;
+      all_ok &= ok;
+    }
+
+    if (!any_act) {
+      std::memset(vxa + i, 0, kXcTile * sizeof(double));
+      std::memset(vxb + i, 0, kXcTile * sizeof(double));
+      std::memset(dra_x + i, 0, kXcTile * sizeof(double));
+      std::memset(dra_y + i, 0, kXcTile * sizeof(double));
+      std::memset(dra_z + i, 0, kXcTile * sizeof(double));
+      std::memset(drb_x + i, 0, kXcTile * sizeof(double));
+      std::memset(drb_y + i, 0, kXcTile * sizeof(double));
+      std::memset(drb_z + i, 0, kXcTile * sizeof(double));
+      continue;
+    }
+
+    if (any_ok) {
+      xc_fused_optb86b_pw92_pol_tile64(ra_s, rb_s, saa_s, sbb_s, nda_s, ndb_s,
+                                       drho_cutoff, e0, vxa + i, vxb + i, fa,
+                                       fb, edge);
+      uint64_t any_e = 0;
+      for (int k = 0; k < kXcTile; k += 8) {
+        uint64_t word;
+        std::memcpy(&word, edge + k, sizeof(word));
+        any_e |= word;
+      }
+      if (__builtin_expect(!all_ok || any_e != 0, 0)) {
+        for (int l = 0; l < kXcTile; ++l) {
+          if (!ok_arr[l] || edge[l]) {
+            if (!act_arr[l]) {
+              e0[l] = 0.0;
+              vxa[i + l] = 0.0;
+              vxb[i + l] = 0.0;
+              fa[l] = 0.0;
+              fb[l] = 0.0;
+            } else {
+              const double my_ra = (rhoa[i + l] > 0.0) ? rhoa[i + l] : 0.0;
+              const double my_rb = (rhob[i + l] > 0.0) ? rhob[i + l] : 0.0;
+              const double rp2[2] = {(my_ra > kEpsFloor) ? my_ra : kEpsFloor,
+                                     (my_rb > kEpsFloor) ? my_rb : kEpsFloor};
+              const double ax = dra_x[i + l], ay = dra_y[i + l],
+                           az = dra_z[i + l];
+              const double bx = drb_x[i + l], by = drb_y[i + l],
+                           bz = drb_z[i + l];
+              const double na_raw = std::sqrt(ax * ax + ay * ay + az * az);
+              const double nb_raw = std::sqrt(bx * bx + by * by + bz * bz);
+              const double nda = (na_raw > kEpsFloor) ? na_raw : kEpsFloor;
+              const double ndb = (nb_raw > kEpsFloor) ? nb_raw : kEpsFloor;
+              const double sp3[3] = {nda * nda, 0.0, ndb * ndb};
+              double ec = 0.0, vc2[2] = {0.0, 0.0};
+              double ex = 0.0, vx2[2] = {0.0, 0.0}, vs3[3] = {0.0, 0.0, 0.0};
+              lda_fb(f_lda, 1, rp2, &ec, vc2);
+              gga_fb(f_gga, 1, rp2, sp3, &ex, vx2, vs3);
+              e0[l] = (ec + ex) * (rp2[0] + rp2[1]);
+              vxa[i + l] = vc2[0] + vx2[0];
+              vxb[i + l] = vc2[1] + vx2[1];
+              fa[l] = (nda > drho_cutoff)
+                          ? (2.0 * vs3[0])
+                          : ((2.0 * vs3[0] * nda) / drho_cutoff);
+              fb[l] = (ndb > drho_cutoff)
+                          ? (2.0 * vs3[2])
+                          : ((2.0 * vs3[2] * ndb) / drho_cutoff);
+            }
+          }
+        }
+      }
+      double t_sum = 0.0;
+      for (int l = 0; l < kXcTile; ++l) {
+        t_sum += e0[l];
+        dra_x[i + l] *= fa[l];
+        dra_y[i + l] *= fa[l];
+        dra_z[i + l] *= fa[l];
+        drb_x[i + l] *= fb[l];
+        drb_y[i + l] *= fb[l];
+        drb_z[i + l] *= fb[l];
+      }
+      exc_sum += t_sum;
+    } else {
+      double t_sum = 0.0;
+      for (int l = 0; l < kXcTile; ++l) {
+        if (!act_arr[l]) {
+          vxa[i + l] = 0.0;
+          vxb[i + l] = 0.0;
+          dra_x[i + l] = 0.0;
+          dra_y[i + l] = 0.0;
+          dra_z[i + l] = 0.0;
+          drb_x[i + l] = 0.0;
+          drb_y[i + l] = 0.0;
+          drb_z[i + l] = 0.0;
+        } else {
+          const double my_ra = (rhoa[i + l] > 0.0) ? rhoa[i + l] : 0.0;
+          const double my_rb = (rhob[i + l] > 0.0) ? rhob[i + l] : 0.0;
+          const double rp2[2] = {(my_ra > kEpsFloor) ? my_ra : kEpsFloor,
+                                 (my_rb > kEpsFloor) ? my_rb : kEpsFloor};
+          const double ax = dra_x[i + l], ay = dra_y[i + l], az = dra_z[i + l];
+          const double bx = drb_x[i + l], by = drb_y[i + l], bz = drb_z[i + l];
+          const double na_raw = std::sqrt(ax * ax + ay * ay + az * az);
+          const double nb_raw = std::sqrt(bx * bx + by * by + bz * bz);
+          const double nda = (na_raw > kEpsFloor) ? na_raw : kEpsFloor;
+          const double ndb = (nb_raw > kEpsFloor) ? nb_raw : kEpsFloor;
+          const double sp3[3] = {nda * nda, 0.0, ndb * ndb};
+          double ec = 0.0, vc2[2] = {0.0, 0.0};
+          double ex = 0.0, vx2[2] = {0.0, 0.0}, vs3[3] = {0.0, 0.0, 0.0};
+          lda_fb(f_lda, 1, rp2, &ec, vc2);
+          gga_fb(f_gga, 1, rp2, sp3, &ex, vx2, vs3);
+          t_sum += (ec + ex) * (rp2[0] + rp2[1]);
+          vxa[i + l] = vc2[0] + vx2[0];
+          vxb[i + l] = vc2[1] + vx2[1];
+          const double fal = (nda > drho_cutoff)
+                                 ? (2.0 * vs3[0])
+                                 : ((2.0 * vs3[0] * nda) / drho_cutoff);
+          const double fbl = (ndb > drho_cutoff)
+                                 ? (2.0 * vs3[2])
+                                 : ((2.0 * vs3[2] * ndb) / drho_cutoff);
+          dra_x[i + l] = ax * fal;
+          dra_y[i + l] = ay * fal;
+          dra_z[i + l] = az * fal;
+          drb_x[i + l] = bx * fbl;
+          drb_y[i + l] = by * fbl;
+          drb_z[i + l] = bz * fbl;
+        }
+      }
+      exc_sum += t_sum;
+    }
+  }
+
+  for (int64_t j = n64; j < n; ++j) {
+    exc_sum += eval_edge(j);
+  }
+  *exc_out = exc_sum;
 }
 
 } // extern "C"

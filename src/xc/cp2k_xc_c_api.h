@@ -23,6 +23,10 @@ int32_t cp2k_mlir_xc_is_enabled(void);
  * default 1; also requires CP2K_MLIR_XC != 0). */
 int32_t cp2k_mlir_xc_vdw_fuse_is_enabled(void);
 
+/* Single-pass strip-fused optB86b+PW92 toggle (CP2K_MLIR_XC_FUSED=0|1,
+ * default 1; also requires CP2K_MLIR_XC != 0). */
+int32_t cp2k_mlir_xc_fused_is_enabled(void);
+
 /* Fused XC-vdW flux preparation & plane combine (positive sign for -iG). */
 void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *dt,
                               const double *nt, double *out);
@@ -95,6 +99,23 @@ void cp2k_mlir_xc_gga_x_optb86b_unpol_fast(
     const void *func, size_t np, const double *rho, const double *sigma,
     double *zk, double *vrho, double *vsigma,
     cp2k_mlir_xc_gga_fallback_fn fallback_fn);
+
+/* Single-pass strip-fused optB86b+PW92 MLIR drivers (with LibXC 7.0.0 edge
+ * fallback callbacks; writes vxc, f_tot/flux_{a,b}, optional drho_tot, exc). */
+void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
+    const void *f_lda, const void *f_gga, int64_t n, double rho_cutoff,
+    double drho_cutoff, const double *rho, const double *drx, const double *dry,
+    const double *drz, double *vxc, double *f_tot, int32_t want_drho_tot,
+    double *tot_x, double *tot_y, double *tot_z, double *exc_out,
+    cp2k_mlir_xc_lda_fallback_fn lda_fb, cp2k_mlir_xc_gga_fallback_fn gga_fb);
+
+void cp2k_mlir_xc_fused_optb86b_pw92_pol(
+    const void *f_lda, const void *f_gga, int64_t n, double rho_cutoff,
+    double drho_cutoff, const double *rhoa, const double *rhob, double *dra_x,
+    double *dra_y, double *dra_z, double *drb_x, double *drb_y, double *drb_z,
+    double *vxa, double *vxb, int32_t want_drho_tot, double *tot_x,
+    double *tot_y, double *tot_z, double *exc_out,
+    cp2k_mlir_xc_lda_fallback_fn lda_fb, cp2k_mlir_xc_gga_fallback_fn gga_fb);
 
 /* Built-in PBE (orig/rev/sol) RKS & UKS zero-libm MLIR drivers */
 void cp2k_mlir_xc_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho,

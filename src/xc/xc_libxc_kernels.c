@@ -330,4 +330,102 @@ void cp2k_libxc_gga_x_optb86b_unpol_exc_vxc(const void *func_ptr,
 #endif
 }
 
+/*******************************************************************************
+ * \brief Check whether single-pass fused optB86b+PW92 is available on LibXC
+ *        7.0.0 with exact default thresholds & parameters.
+ ******************************************************************************/
+int cp2k_libxc_fused_optb86b_pw92_available(const int is_pol) {
+#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
+  if (!cp2k_mlir_xc_fused_is_enabled())
+    return 0;
+  const int nspin = is_pol ? XC_POLARIZED : XC_UNPOLARIZED;
+  void *f_lda = cp2k_libxc_create_checked_common(12, nspin);
+  void *f_gga = cp2k_libxc_create_checked_common(171, nspin);
+  const int ok = (f_lda != NULL && f_gga != NULL) ? 1 : 0;
+  cp2k_libxc_destroy(f_lda);
+  cp2k_libxc_destroy(f_gga);
+  return ok;
+#else
+  (void)is_pol;
+  return 0;
+#endif
+}
+
+/*******************************************************************************
+ * \brief Single-pass strip-fused RKS optB86b+PW92 driver (LibXC 7.0.0 + MLIR).
+ ******************************************************************************/
+void cp2k_libxc_fused_optb86b_pw92_unpol(
+    const int64_t n, const double rho_cutoff, const double drho_cutoff,
+    const double *rho, const double *drx, const double *dry, const double *drz,
+    double *vxc, double *f_tot, const int32_t want_drho_tot, double *tot_x,
+    double *tot_y, double *tot_z, double *exc_out) {
+#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
+  void *f_lda = cp2k_libxc_create_checked_common(12, XC_UNPOLARIZED);
+  void *f_gga = cp2k_libxc_create_checked_common(171, XC_UNPOLARIZED);
+  cp2k_mlir_xc_fused_optb86b_pw92_unpol(
+      f_lda, f_gga, n, rho_cutoff, drho_cutoff, rho, drx, dry, drz, vxc, f_tot,
+      want_drho_tot, tot_x, tot_y, tot_z, exc_out, xc_lda_fallback_cb,
+      xc_gga_fallback_cb);
+  cp2k_libxc_destroy(f_lda);
+  cp2k_libxc_destroy(f_gga);
+#else
+  (void)n;
+  (void)rho_cutoff;
+  (void)drho_cutoff;
+  (void)rho;
+  (void)drx;
+  (void)dry;
+  (void)drz;
+  (void)vxc;
+  (void)f_tot;
+  (void)want_drho_tot;
+  (void)tot_x;
+  (void)tot_y;
+  (void)tot_z;
+  if (exc_out)
+    *exc_out = 0.0;
+#endif
+}
+
+/*******************************************************************************
+ * \brief Single-pass strip-fused UKS optB86b+PW92 driver (LibXC 7.0.0 + MLIR).
+ ******************************************************************************/
+void cp2k_libxc_fused_optb86b_pw92_pol(
+    const int64_t n, const double rho_cutoff, const double drho_cutoff,
+    const double *rhoa, const double *rhob, double *dra_x, double *dra_y,
+    double *dra_z, double *drb_x, double *drb_y, double *drb_z, double *vxa,
+    double *vxb, const int32_t want_drho_tot, double *tot_x, double *tot_y,
+    double *tot_z, double *exc_out) {
+#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
+  void *f_lda = cp2k_libxc_create_checked_common(12, XC_POLARIZED);
+  void *f_gga = cp2k_libxc_create_checked_common(171, XC_POLARIZED);
+  cp2k_mlir_xc_fused_optb86b_pw92_pol(
+      f_lda, f_gga, n, rho_cutoff, drho_cutoff, rhoa, rhob, dra_x, dra_y, dra_z,
+      drb_x, drb_y, drb_z, vxa, vxb, want_drho_tot, tot_x, tot_y, tot_z,
+      exc_out, xc_lda_fallback_cb, xc_gga_fallback_cb);
+  cp2k_libxc_destroy(f_lda);
+  cp2k_libxc_destroy(f_gga);
+#else
+  (void)n;
+  (void)rho_cutoff;
+  (void)drho_cutoff;
+  (void)rhoa;
+  (void)rhob;
+  (void)dra_x;
+  (void)dra_y;
+  (void)dra_z;
+  (void)drb_x;
+  (void)drb_y;
+  (void)drb_z;
+  (void)vxa;
+  (void)vxb;
+  (void)want_drho_tot;
+  (void)tot_x;
+  (void)tot_y;
+  (void)tot_z;
+  if (exc_out)
+    *exc_out = 0.0;
+#endif
+}
+
 // EOF

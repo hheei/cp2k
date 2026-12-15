@@ -440,11 +440,200 @@ def _emit_xc_gga_x_optb86b_unpol_tile() -> None:
         func.ReturnOp(emit_generic_1d(a[:2], a[2:], _body, role="mem_consumer"))
 
 
+def _emit_xc_fused_optb86b_pw92_unpol_tile() -> None:
+    """Single-pass fused RKS (unpolarized) optB86b-vdW + PW92 kernel."""
+    t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
+    na, wna = noalias_attr(), writable_noalias_attr()
+    args = [(t, na)] * 4 + [f64()] + [(t, wna)] * 3 + [(ti8, wna)]
+
+    with emit_func("xc_fused_optb86b_pw92_unpol_tile64", args, [t] * 3 + [ti8], pattern="mem_producer_consumer") as (entry, a):
+        b = ScalarMathBuilder(ConstPool(entry))
+        pi = 3.141592653589793238462643383279502884197
+        c_rs = math.cbrt(3.0 / (4.0 * pi))
+        aa, a1, b1, b2, b3, b4 = (0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+        beta = 0.1234567901234567901234567901234567901235 * (0.1282782438530421943003109254455883701296 ** 2)
+        cx = -0.375 * (1.442249570307408382321638310780109588392 / 1.464591887561523263020142527263790391739) * 2.0 * 1.259921049894873164767210607278228350570
+        cx_beta_half = 0.5 * cx * beta
+        drho_cut = a[4]
+
+        def _body(rho, drx, dry, drz, *_outs):
+            one = b.fc(1.0)
+            sig = b.fma(drx, drx, b.fma(dry, dry, b.mul(drz, drz)))
+            # PW92 unpolarized
+            r13 = b.cbrt_pos(rho)
+            rs = b.div(b.fc(c_rs), r13)
+            rsh = b.sqrt(rs)
+            inv_rsh = b.div(one, rsh)
+            rs_32 = b.mul(rsh, rs)
+            rs_sq = b.mul(rs, rs)
+            gp = b.fma(b.fc(b4), rs_sq, b.fma(b.fc(b3), rs_32, b.fma(b.fc(b2), rs, b.mul(b.fc(b1), rsh))))
+            inv_gp = b.div(one, gp)
+            u_pw = b.mul(b.fc(0.5 / aa), inv_gp)
+            lg = b.log1p_f64(u_pw)
+            t_lin = b.fma(b.fc(a1), rs, one)
+            ec0 = b.mul(b.mul(b.fc(-2.0 * aa), t_lin), lg)
+            dgp = b.fma(b.fc(2.0 * b4), rs, b.fma(b.fc(1.5 * b3), rsh, b.fma(b.fc(0.5 * b1), inv_rsh, b.fc(b2))))
+            term_q = b.div(b.mul(b.mul(t_lin, b.mul(inv_gp, inv_gp)), dgp), b.add(one, u_pw))
+            term_l = b.mul(b.fc(2.0 * aa * a1), lg)
+            dec0_drs = b.sub(term_q, term_l)
+            vc = b.fma(b.mul(b.fc(-1.0 / 3.0), rs), dec0_drs, ec0)
+
+            # optB86b unpolarized
+            r = b.mul(b.fc(0.5), rho)
+            s = b.mul(b.fc(0.25), sig)
+            c = b.cbrt_pos(r)
+            r43 = b.mul(r, c)
+            inv_r43 = b.div(one, r43)
+            u_raw = b.mul(b.mul(b.fc(beta), s), b.mul(inv_r43, inv_r43))
+            u_ok = b.cmpf("olt", u_raw, b.fc(1e16))
+            u = b.select(u_ok, u_raw, b.fc(0.0))
+            x = b.add(one, u)
+            w = b.pow_m08_ge1(x)
+            uw, inv_x = b.mul(u, w), b.div(one, x)
+            ex = b.mul(b.mul(b.fc(cx), c), b.add(one, uw))
+            fp = b.mul(b.mul(w, b.fma(b.fc(0.2), u, one)), inv_x)
+            vx = b.mul(b.mul(b.fc(cx), c), b.mul(b.fc(4.0 / 3.0), b.fma(uw, b.mul(b.fms(b.fc(0.6), u, one), inv_x), one)))
+            vsigma = b.mul(b.mul(b.fc(cx_beta_half), inv_r43), fp)
+
+            e0 = b.mul(b.add(ec0, ex), rho)
+            vxc = b.add(vc, vx)
+            nd = b.sqrt(sig)
+            two_vs = b.mul(b.fc(2.0), vsigma)
+            f_tot = b.select(b.cmpf("ogt", nd, drho_cut), two_vs, b.div(b.mul(two_vs, nd), drho_cut))
+            return [e0, vxc, f_tot, b.select(u_ok, b.ic(0, "i8"), b.ic(1, "i8"))]
+
+        func.ReturnOp(emit_generic_1d(a[:4], a[5:], _body, role="mem_consumer"))
+
+
+def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
+    """Single-pass fused UKS (polarized) optB86b-vdW + PW92 kernel."""
+    t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
+    na, wna = noalias_attr(), writable_noalias_attr()
+    args = [(t, na)] * 6 + [f64()] + [(t, wna)] * 5 + [(ti8, wna)]
+
+    with emit_func("xc_fused_optb86b_pw92_pol_tile64", args, [t] * 5 + [ti8], pattern="mem_producer_consumer") as (entry, a):
+        b = ScalarMathBuilder(ConstPool(entry))
+        pi = 3.141592653589793238462643383279502884197
+        c_rs = math.cbrt(3.0 / (4.0 * pi))
+        cbrt2 = math.cbrt(2.0)
+        f_denom_inv = 1.0 / (2.0 * cbrt2 - 2.0)
+        c_inv_fz20 = 1.0 / 1.709921
+        pw92_0 = (0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+        pw92_1 = (0.015545, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
+        pw92_a = (0.016887, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
+        beta = 0.1234567901234567901234567901234567901235 * (0.1282782438530421943003109254455883701296 ** 2)
+        cx = -0.375 * (1.442249570307408382321638310780109588392 / 1.464591887561523263020142527263790391739) * 2.0 * 1.259921049894873164767210607278228350570
+        cx_beta = cx * beta
+        drho_cut = a[6]
+
+        def _body(ra, rb, saa, sbb, nda, ndb, *_outs):
+            one = b.fc(1.0)
+            r = b.add(ra, rb)
+            inv_r = b.div(one, r)
+            chi = b.mul(b.sub(ra, rb), inv_r)
+
+            r13 = b.cbrt_pos(r)
+            rs = b.div(b.fc(c_rs), r13)
+            rsh = b.sqrt(rs)
+            inv_rsh = b.div(one, rsh)
+            rs_32 = b.mul(rsh, rs)
+            rs_sq = b.mul(rs, rs)
+
+            def pw_ch(params, sign: float):
+                aa_p, a1_p, b1_p, b2_p, b3_p, b4_p = params
+                gp = b.fma(b.fc(b4_p), rs_sq, b.fma(b.fc(b3_p), rs_32, b.fma(b.fc(b2_p), rs, b.mul(b.fc(b1_p), rsh))))
+                inv_gp = b.div(one, gp)
+                u_pw = b.mul(b.fc(0.5 / aa_p), inv_gp)
+                lg = b.log1p_f64(u_pw)
+                t_lin = b.fma(b.fc(a1_p), rs, one)
+                val = b.mul(b.mul(b.fc(sign * 2.0 * aa_p), t_lin), lg)
+                dgp = b.fma(b.fc(2.0 * b4_p), rs, b.fma(b.fc(1.5 * b3_p), rsh, b.fma(b.fc(0.5 * b1_p), inv_rsh, b.fc(b2_p))))
+                term_q = b.div(b.mul(b.mul(t_lin, b.mul(inv_gp, inv_gp)), dgp), b.add(one, u_pw))
+                term_l = b.mul(b.fc(2.0 * aa_p * a1_p), lg)
+                dval = b.sub(term_l, term_q) if sign > 0.0 else b.sub(term_q, term_l)
+                return val, dval
+
+            ec0, dec0_drs = pw_ch(pw92_0, -1.0)
+            ec1, dec1_drs = pw_ch(pw92_1, -1.0)
+            alc, dalc_drs = pw_ch(pw92_a, 1.0)
+
+            op_chi = b.mul(b.mul(b.fc(2.0), ra), inv_r)
+            om_chi = b.mul(b.mul(b.fc(2.0), rb), inv_r)
+            ca = b.cbrt_pos(op_chi)
+            cb = b.cbrt_pos(om_chi)
+            a2, b2_c, ab = b.mul(ca, ca), b.mul(cb, cb), b.mul(ca, cb)
+            d1 = b.add(b.add(a2, ab), b2_c)
+            d2 = b.mul(b.add(b.add(a2, ca), one), b.add(b.add(b2_c, cb), one))
+            inv_d1d2 = b.div(one, b.mul(d1, d2))
+            chi2 = b.mul(chi, chi)
+            chi3 = b.mul(chi2, chi)
+            chi4 = b.mul(chi2, chi2)
+            f_mid = b.fma(ab, b.add(b.add(ab, b.add(ca, cb)), one), b.add(a2, b2_c))
+            f_spin = b.mul(b.mul(b.fc(2.0 * f_denom_inv), chi2), b.mul(f_mid, inv_d1d2))
+            d_ab = b.mul(b.mul(b.fc(2.0), chi), b.mul(d2, inv_d1d2))
+            om_chi4 = b.mul(b.mul(op_chi, om_chi), b.add(one, chi2))
+            diff_ec = b.sub(ec1, ec0)
+            ec = b.fma(
+                b.mul(diff_ec, f_spin),
+                chi4,
+                b.fma(b.mul(b.mul(alc, f_spin), b.fc(c_inv_fz20)), om_chi4, ec0),
+            )
+            df_dchi = b.mul(d_ab, b.fc((4.0 / 3.0) * f_denom_inv))
+            dec_drs = b.fma(
+                b.mul(b.sub(dec1_drs, dec0_drs), f_spin),
+                chi4,
+                b.fma(b.mul(b.mul(dalc_drs, f_spin), b.fc(c_inv_fz20)), om_chi4, dec0_drs),
+            )
+            dec_dchi = b.fma(
+                diff_ec,
+                b.fma(df_dchi, chi4, b.mul(b.fc(4.0), b.mul(f_spin, chi3))),
+                b.mul(
+                    b.mul(alc, b.fc(c_inv_fz20)),
+                    b.fnma(b.fc(4.0), b.mul(f_spin, chi3), b.mul(df_dchi, om_chi4)),
+                ),
+            )
+            v_common = b.fma(b.mul(b.fc(-1.0 / 3.0), rs), dec_drs, ec)
+            vca = b.fma(dec_dchi, om_chi, v_common)
+            vcb = b.fnma(dec_dchi, op_chi, v_common)
+
+            def spin_ch(rs_v, sig_v):
+                c = b.cbrt_pos(rs_v)
+                r43 = b.mul(rs_v, c)
+                inv_r43 = b.div(one, r43)
+                u_raw = b.mul(b.mul(b.fc(beta), sig_v), b.mul(inv_r43, inv_r43))
+                u_ok = b.cmpf("olt", u_raw, b.fc(1e16))
+                u = b.select(u_ok, u_raw, b.fc(0.0))
+                x = b.add(one, u)
+                w = b.pow_m08_ge1(x)
+                uw, inv_x = b.mul(u, w), b.div(one, x)
+                ex_s = b.mul(b.mul(b.fc(cx), r43), b.add(one, uw))
+                fp = b.mul(b.mul(w, b.fma(b.fc(0.2), u, one)), inv_x)
+                vr_s = b.mul(b.mul(b.fc(cx), c), b.mul(b.fc(4.0 / 3.0), b.fma(uw, b.mul(b.fms(b.fc(0.6), u, one), inv_x), one)))
+                vs_s = b.mul(b.mul(b.fc(cx_beta), inv_r43), fp)
+                return ex_s, vr_s, vs_s, u_ok
+
+            exa, vxa_x, vsa, oka = spin_ch(ra, saa)
+            exb, vxb_x, vsb, okb = spin_ch(rb, sbb)
+            e0 = b.add(b.mul(ec, r), b.add(exa, exb))
+            vxa = b.add(vca, vxa_x)
+            vxb = b.add(vcb, vxb_x)
+            two_vsa = b.mul(b.fc(2.0), vsa)
+            two_vsb = b.mul(b.fc(2.0), vsb)
+            fa = b.select(b.cmpf("ogt", nda, drho_cut), two_vsa, b.div(b.mul(two_vsa, nda), drho_cut))
+            fb = b.select(b.cmpf("ogt", ndb, drho_cut), two_vsb, b.div(b.mul(two_vsb, ndb), drho_cut))
+            edge = b.select(arith.AndIOp(oka, okb).result, b.ic(0, "i8"), b.ic(1, "i8"))
+            return [e0, vxa, vxb, fa, fb, edge]
+
+        func.ReturnOp(emit_generic_1d(a[:6], a[7:], _body, role="mem_consumer"))
+
+
 def build_xc_libxc_kernels() -> None:
     _emit_xc_lda_c_pw_pol_tile()
     _emit_xc_gga_x_optb86b_pol_tile()
     _emit_xc_lda_c_pw_unpol_tile()
     _emit_xc_gga_x_optb86b_unpol_tile()
+    _emit_xc_fused_optb86b_pw92_unpol_tile()
+    _emit_xc_fused_optb86b_pw92_pol_tile()
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"xc_gga_kernels": build_xc_gga_kernels, "xc_libxc_kernels": build_xc_libxc_kernels}

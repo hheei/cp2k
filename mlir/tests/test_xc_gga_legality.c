@@ -575,6 +575,350 @@ static void test_libxc_mlir_fast(void) {
          "unpol: lda_c_pw=%.2e, gga_x_optb86b=%.2e)\n",
          max_rel_lda, max_rel_gga, max_rel_lda_u, max_rel_gga_u);
 }
+
+extern int cp2k_libxc_fused_optb86b_pw92_available(int is_pol);
+extern void cp2k_libxc_fused_optb86b_pw92_unpol(
+    int64_t np, double rho_cutoff, double drho_cutoff, const double *rho,
+    const double *drx, const double *dry, const double *drz, double *vxc,
+    double *f_tot, int32_t want_drho_tot, double *tot_x, double *tot_y,
+    double *tot_z, double *exc_sum);
+extern void cp2k_libxc_fused_optb86b_pw92_pol(
+    int64_t np, double rho_cutoff, double drho_cutoff, const double *rhoa,
+    const double *rhob, double *drax, double *dray, double *draz, double *drbx,
+    double *drby, double *drbz, double *vxca, double *vxcb,
+    int32_t want_drho_tot, double *dtotx, double *dtoty, double *dtotz,
+    double *exc_sum);
+
+static void test_fused_optb86b_pw92(void) {
+  if (!cp2k_libxc_fused_optb86b_pw92_available(0) ||
+      !cp2k_libxc_fused_optb86b_pw92_available(1)) {
+    fprintf(stderr, "FAIL [fused_optb86b_pw92]: expected available on LibXC 7\n");
+    exit(1);
+  }
+  xc_func_type f_lda_u, f_gga_u, f_lda_p, f_gga_p;
+  if (xc_func_init(&f_lda_u, 12, XC_UNPOLARIZED) != 0 ||
+      xc_func_init(&f_gga_u, 171, XC_UNPOLARIZED) != 0 ||
+      xc_func_init(&f_lda_p, 12, XC_POLARIZED) != 0 ||
+      xc_func_init(&f_gga_p, 171, XC_POLARIZED) != 0) {
+    fprintf(stderr, "FAIL: xc_func_init for fused_optb86b_pw92\n");
+    exit(1);
+  }
+
+  const size_t sizes[] = {0, 1, 17, 64, 65, 257};
+  const int ns = (int)(sizeof(sizes) / sizeof(sizes[0]));
+  const double rho_cut = 1e-10;
+  const double drho_cut = 1e-10;
+  const double eps_floor = 2.220446049250313e-16 * 1e4;
+  double max_rel_u = 0.0, max_rel_p = 0.0;
+
+  for (int s = 0; s < ns; ++s) {
+    const size_t np = sizes[s];
+    const size_t alloc = np > 0 ? np : 1;
+
+    /* --- RKS (unpolarized) --- */
+    double *rho = (double *)malloc(alloc * sizeof(double));
+    double *drx = (double *)malloc(alloc * sizeof(double));
+    double *dry = (double *)malloc(alloc * sizeof(double));
+    double *drz = (double *)malloc(alloc * sizeof(double));
+    double *vxc = (double *)malloc(alloc * sizeof(double));
+    double *ftot = (double *)malloc(alloc * sizeof(double));
+    for (size_t i = 0; i < np; ++i) {
+      if (np >= 64 && i < 64) {
+        /* All-interior 64-pt tile */
+        double u = (double)i / 64.0;
+        double r = pow(10.0, -7.0 + 9.0 * u);
+        double g = pow(r, 4.0 / 3.0) * (0.2 + 1.5 * u);
+        rho[i] = r;
+        drx[i] = 0.6 * g;
+        dry[i] = -0.5 * g;
+        drz[i] = 0.6244997998398398 * g;
+      } else if (np >= 192 && i >= 64 && i < 128) {
+        /* Pure-vacuum 64-pt tile */
+        rho[i] = 0.5 * rho_cut;
+        drx[i] = 1e-12;
+        dry[i] = -1e-12;
+        drz[i] = 0.0;
+      } else if (i % 7 == 0) {
+        /* Vacuum edge */
+        rho[i] = 0.99 * rho_cut;
+        drx[i] = 1e-5;
+        dry[i] = 0.0;
+        drz[i] = 0.0;
+      } else if (i % 7 == 1) {
+        /* Huge sigma -> u >= 1e16 scalar LibXC fallback */
+        rho[i] = 1e-7;
+        drx[i] = 1e4;
+        dry[i] = 0.0;
+        drz[i] = 0.0;
+      } else if (i % 7 == 2) {
+        /* nd < drho_cut clamping */
+        rho[i] = 1e-3;
+        drx[i] = 1e-13;
+        dry[i] = 0.0;
+        drz[i] = 0.0;
+      } else {
+        double u = (double)(i % 37) / 37.0;
+        double r = pow(10.0, -9.0 + 11.0 * u);
+        double g = pow(r, 4.0 / 3.0) * (0.1 + 2.0 * u);
+        rho[i] = r;
+        drx[i] = g * sin(0.3 * i);
+        dry[i] = g * cos(0.5 * i);
+        drz[i] = g * 0.25;
+      }
+      vxc[i] = NAN;
+      ftot[i] = NAN;
+    }
+
+    double exc_got = NAN;
+    cp2k_libxc_fused_optb86b_pw92_unpol((int64_t)np, rho_cut, drho_cut, rho,
+                                        drx, dry, drz, vxc, ftot, 0, NULL, NULL,
+                                        NULL, &exc_got);
+    if (!isfinite(exc_got)) {
+      fprintf(stderr, "FAIL [fused_unpol]: non-finite exc_got at np=%zu\n", np);
+      exit(1);
+    }
+    double exc_ref = 0.0;
+    for (size_t i = 0; i < np; ++i) {
+      double v_ref = 0.0, f_ref = 0.0;
+      if (rho[i] > rho_cut) {
+        double rr = rho[i];
+        double sig = drx[i] * drx[i] + dry[i] * dry[i] + drz[i] * drz[i];
+        double nd = sqrt(sig);
+        double ec, vc, ex, vx, vsx;
+        xc_lda_exc_vxc(&f_lda_u, 1, &rr, &ec, &vc);
+        xc_gga_exc_vxc(&f_gga_u, 1, &rr, &sig, &ex, &vx, &vsx);
+        exc_ref += (ec + ex) * rr;
+        v_ref = vc + vx;
+        f_ref = (nd > drho_cut) ? (2.0 * vsx) : (2.0 * vsx * nd / drho_cut);
+      }
+      if (!isfinite(vxc[i]) || !isfinite(v_ref) || !isfinite(ftot[i]) ||
+          !isfinite(f_ref)) {
+        fprintf(stderr, "FAIL [fused_unpol]: non-finite at np=%zu i=%zu\n", np,
+                i);
+        exit(1);
+      }
+      double ev = fabs(vxc[i] - v_ref) / (fabs(v_ref) + 1e-2);
+      double ef = fabs(ftot[i] - f_ref) / (fabs(f_ref) + 1e-12);
+      double em = fmax(ev, ef);
+      if (em > max_rel_u)
+        max_rel_u = em;
+      if (em > 1e-13) {
+        fprintf(stderr,
+                "FAIL [fused_unpol]: np=%zu i=%zu r=%.3e ev=%.3e ef=%.3e\n", np,
+                i, rho[i], ev, ef);
+        exit(1);
+      }
+    }
+    double ee = fabs(exc_got - exc_ref) / (fabs(exc_ref) + 1e-12);
+    if (ee > max_rel_u)
+      max_rel_u = ee;
+    if (ee > 1e-13) {
+      fprintf(stderr, "FAIL [fused_unpol]: np=%zu exc rel=%.3e\n", np, ee);
+      exit(1);
+    }
+    free(rho);
+    free(drx);
+    free(dry);
+    free(drz);
+    free(vxc);
+    free(ftot);
+
+    /* --- UKS (polarized) --- */
+    double *ra = (double *)malloc(alloc * sizeof(double));
+    double *rb = (double *)malloc(alloc * sizeof(double));
+    double *dax = (double *)malloc(alloc * sizeof(double));
+    double *day = (double *)malloc(alloc * sizeof(double));
+    double *daz = (double *)malloc(alloc * sizeof(double));
+    double *dbx = (double *)malloc(alloc * sizeof(double));
+    double *dby = (double *)malloc(alloc * sizeof(double));
+    double *dbz = (double *)malloc(alloc * sizeof(double));
+    double *dax0 = (double *)malloc(alloc * sizeof(double));
+    double *day0 = (double *)malloc(alloc * sizeof(double));
+    double *daz0 = (double *)malloc(alloc * sizeof(double));
+    double *dbx0 = (double *)malloc(alloc * sizeof(double));
+    double *dby0 = (double *)malloc(alloc * sizeof(double));
+    double *dbz0 = (double *)malloc(alloc * sizeof(double));
+    double *dtx = (double *)malloc(alloc * sizeof(double));
+    double *dty = (double *)malloc(alloc * sizeof(double));
+    double *dtz = (double *)malloc(alloc * sizeof(double));
+    double *va = (double *)malloc(alloc * sizeof(double));
+    double *vb = (double *)malloc(alloc * sizeof(double));
+
+    for (size_t i = 0; i < np; ++i) {
+      if (np >= 64 && i < 64) {
+        double u = (double)i / 64.0;
+        double r_tot = pow(10.0, -7.0 + 9.0 * u);
+        double z = -0.8 + 1.6 * u;
+        ra[i] = 0.5 * r_tot * (1.0 + z);
+        rb[i] = 0.5 * r_tot * (1.0 - z);
+        double ga = pow(ra[i], 4.0 / 3.0) * (0.2 + u);
+        double gb = pow(rb[i], 4.0 / 3.0) * (0.3 + 0.5 * u);
+        dax[i] = dax0[i] = 0.6 * ga;
+        day[i] = day0[i] = -0.5 * ga;
+        daz[i] = daz0[i] = 0.4 * ga;
+        dbx[i] = dbx0[i] = -0.3 * gb;
+        dby[i] = dby0[i] = 0.7 * gb;
+        dbz[i] = dbz0[i] = -0.2 * gb;
+      } else if (np >= 192 && i >= 64 && i < 128) {
+        ra[i] = 0.2 * rho_cut;
+        rb[i] = -0.1 * rho_cut;
+        dax[i] = dax0[i] = 1e-6;
+        day[i] = day0[i] = -2e-6;
+        daz[i] = daz0[i] = 3e-6;
+        dbx[i] = dbx0[i] = 4e-6;
+        dby[i] = dby0[i] = -5e-6;
+        dbz[i] = dbz0[i] = 6e-6;
+      } else if (i % 7 == 0) {
+        /* Huge sigma -> u >= 1e16 scalar LibXC fallback */
+        ra[i] = 1e-7;
+        rb[i] = 2e-7;
+        dax[i] = dax0[i] = 1e4;
+        day[i] = day0[i] = 0.0;
+        daz[i] = daz0[i] = 0.0;
+        dbx[i] = dbx0[i] = 0.0;
+        dby[i] = dby0[i] = 1e-6;
+        dbz[i] = dbz0[i] = 0.0;
+      } else if (i % 7 == 1) {
+        /* Fully polarized (rb == 0 -> eps_floor) */
+        ra[i] = 1e-2;
+        rb[i] = 0.0;
+        dax[i] = dax0[i] = 1e-2;
+        day[i] = day0[i] = 0.0;
+        daz[i] = daz0[i] = 0.0;
+        dbx[i] = dbx0[i] = 0.0;
+        dby[i] = dby0[i] = 0.0;
+        dbz[i] = dbz0[i] = 0.0;
+      } else {
+        double u = (double)(i % 31) / 31.0;
+        double r_tot = pow(10.0, -9.0 + 11.0 * u);
+        ra[i] = 0.6 * r_tot;
+        rb[i] = 0.4 * r_tot;
+        double ga = pow(ra[i], 4.0 / 3.0) * (0.1 + 1.2 * u);
+        double gb = pow(rb[i], 4.0 / 3.0) * (0.1 + 0.8 * u);
+        dax[i] = dax0[i] = ga * cos(0.2 * i);
+        day[i] = day0[i] = ga * sin(0.3 * i);
+        daz[i] = daz0[i] = 0.2 * ga;
+        dbx[i] = dbx0[i] = -gb * sin(0.2 * i);
+        dby[i] = dby0[i] = gb * cos(0.3 * i);
+        dbz[i] = dbz0[i] = -0.1 * gb;
+      }
+      va[i] = vb[i] = dtx[i] = dty[i] = dtz[i] = NAN;
+    }
+
+    double exc_p = NAN;
+    cp2k_libxc_fused_optb86b_pw92_pol(
+        (int64_t)np, rho_cut, drho_cut, ra, rb, dax, day, daz, dbx, dby, dbz,
+        va, vb, 1, dtx, dty, dtz, &exc_p);
+    if (!isfinite(exc_p)) {
+      fprintf(stderr, "FAIL [fused_pol]: non-finite exc_p at np=%zu\n", np);
+      exit(1);
+    }
+    double exc_pref = 0.0;
+    for (size_t i = 0; i < np; ++i) {
+      double dt_x = dax0[i] + dbx0[i];
+      double dt_y = day0[i] + dby0[i];
+      double dt_z = daz0[i] + dbz0[i];
+      if (!isfinite(dtx[i]) || !isfinite(dty[i]) || !isfinite(dtz[i]) ||
+          fabs(dtx[i] - dt_x) > 1e-15 * (fabs(dt_x) + 1.0) ||
+          fabs(dty[i] - dt_y) > 1e-15 * (fabs(dt_y) + 1.0) ||
+          fabs(dtz[i] - dt_z) > 1e-15 * (fabs(dt_z) + 1.0)) {
+        fprintf(stderr, "FAIL [fused_pol]: drho_tot mismatch np=%zu i=%zu\n",
+                np, i);
+        exit(1);
+      }
+      double my_ra = ra[i] > 0.0 ? ra[i] : 0.0;
+      double my_rb = rb[i] > 0.0 ? rb[i] : 0.0;
+      double va_ref = 0.0, vb_ref = 0.0;
+      double fax_ref = 0.0, fay_ref = 0.0, faz_ref = 0.0;
+      double fbx_ref = 0.0, fby_ref = 0.0, fbz_ref = 0.0;
+      if (my_ra + my_rb > rho_cut) {
+        double r2[2] = {fmax(my_ra, eps_floor), fmax(my_rb, eps_floor)};
+        double nda = fmax(
+            sqrt(dax0[i] * dax0[i] + day0[i] * day0[i] + daz0[i] * daz0[i]),
+            eps_floor);
+        double ndb = fmax(
+            sqrt(dbx0[i] * dbx0[i] + dby0[i] * dby0[i] + dbz0[i] * dbz0[i]),
+            eps_floor);
+        double sig3[3] = {nda * nda, 0.0, ndb * ndb};
+        double ec, vc[2], ex, vx[2], vs[3];
+        xc_lda_exc_vxc(&f_lda_p, 1, r2, &ec, vc);
+        xc_gga_exc_vxc(&f_gga_p, 1, r2, sig3, &ex, vx, vs);
+        exc_pref += (ec + ex) * (r2[0] + r2[1]);
+        va_ref = vc[0] + vx[0];
+        vb_ref = vc[1] + vx[1];
+        double fa =
+            (nda > drho_cut) ? (2.0 * vs[0]) : (2.0 * vs[0] * nda / drho_cut);
+        double fb =
+            (ndb > drho_cut) ? (2.0 * vs[2]) : (2.0 * vs[2] * ndb / drho_cut);
+        fax_ref = fa * dax0[i];
+        fay_ref = fa * day0[i];
+        faz_ref = fa * daz0[i];
+        fbx_ref = fb * dbx0[i];
+        fby_ref = fb * dby0[i];
+        fbz_ref = fb * dbz0[i];
+      }
+      if (!isfinite(va[i]) || !isfinite(vb[i]) || !isfinite(dax[i]) ||
+          !isfinite(day[i]) || !isfinite(daz[i]) || !isfinite(dbx[i]) ||
+          !isfinite(dby[i]) || !isfinite(dbz[i])) {
+        fprintf(stderr, "FAIL [fused_pol]: non-finite output np=%zu i=%zu\n",
+                np, i);
+        exit(1);
+      }
+      double em =
+          fmax(fmax(fabs(va[i] - va_ref) / (fabs(va_ref) + 1e-2),
+                    fabs(vb[i] - vb_ref) / (fabs(vb_ref) + 1e-2)),
+               fmax(fmax(fabs(dax[i] - fax_ref) / (fabs(fax_ref) + 1e-12),
+                         fabs(day[i] - fay_ref) / (fabs(fay_ref) + 1e-12)),
+                    fmax(fabs(daz[i] - faz_ref) / (fabs(faz_ref) + 1e-12),
+                         fmax(fabs(dbx[i] - fbx_ref) / (fabs(fbx_ref) + 1e-12),
+                              fmax(fabs(dby[i] - fby_ref) /
+                                       (fabs(fby_ref) + 1e-12),
+                                   fabs(dbz[i] - fbz_ref) /
+                                       (fabs(fbz_ref) + 1e-12))))));
+      if (em > max_rel_p)
+        max_rel_p = em;
+      if (em > 1e-13) {
+        fprintf(stderr,
+                "FAIL [fused_pol]: np=%zu i=%zu ra=%.3e rb=%.3e em=%.3e\n", np,
+                i, ra[i], rb[i], em);
+        exit(1);
+      }
+    }
+    double eep = fabs(exc_p - exc_pref) / (fabs(exc_pref) + 1e-12);
+    if (eep > max_rel_p)
+      max_rel_p = eep;
+    if (eep > 1e-13) {
+      fprintf(stderr, "FAIL [fused_pol]: np=%zu exc rel=%.3e\n", np, eep);
+      exit(1);
+    }
+
+    free(ra);
+    free(rb);
+    free(dax);
+    free(day);
+    free(daz);
+    free(dbx);
+    free(dby);
+    free(dbz);
+    free(dax0);
+    free(day0);
+    free(daz0);
+    free(dbx0);
+    free(dby0);
+    free(dbz0);
+    free(dtx);
+    free(dty);
+    free(dtz);
+    free(va);
+    free(vb);
+  }
+  xc_func_end(&f_lda_u);
+  xc_func_end(&f_gga_u);
+  xc_func_end(&f_lda_p);
+  xc_func_end(&f_gga_p);
+  printf("PASS Fused optB86b+PW92 MLIR single-pass (unpol=%.2e, pol=%.2e)\n",
+         max_rel_u, max_rel_p);
+}
 #endif
 
 static void test_xc_vdw_fuse_kernels(void) {
@@ -700,6 +1044,7 @@ int main(void) {
   test_xc_vdw_fuse_kernels();
 #ifdef HAVE_LIBXC
   test_libxc_mlir_fast();
+  test_fused_optb86b_pw92();
 #endif
   printf("PASS test_xc_gga_legality (%d sizes, max_err=%.3e)\n", ns, g_max_err);
   return 0;
