@@ -1,6 +1,6 @@
 # CP2K Architectural & Numerical Modernization Assessment
 
-> **Archive Status**: Historical pre-consolidation investigation. Completed items (OT memory lifecycle & numerical stability, FP64 `expm1`/`log1p` math, and PW→OT kernel decoupling) are now merged into the unified `dev` branch (`04c8cb4`). See [baseline-benchmarks.md](baseline-benchmarks.md) §3.2 for remaining optimization priorities.
+> **Note**: Technical investigation of library readiness, iterative inversion / DIIS / Taylor conditioning, 3-center $Q$-centered Core PPL integrals, and single-node profiling bottlenecks. For current status and remaining optimization priorities, see [engineering-knowledge-handbook.md](../../docs/development/engineering-knowledge-handbook.md) §5 and [baseline-benchmarks.md](baseline-benchmarks.md).
 
 **Baseline**: `2026.2.1-mlir-pilot` @ `06b298e` (post Round 2 optimization & C++ subsystem consolidation).  
 **Scope**: Actionable investigation of (1) library-readiness, (2) numerical architecture, and (3) remaining system-level bottlenecks while the MLIR Python infrastructure integration proceeds independently. All quantitative experiments were run in isolation against `06b298e` artifacts without modifying production code or compiler ABIs.

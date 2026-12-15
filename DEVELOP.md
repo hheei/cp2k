@@ -2,7 +2,7 @@
 
 Engineering practices for this research-oriented CP2K fork. Consult relevant sections selectively rather than treating this document as a procedural checklist.
 
-**Documentation split:** [AGENTS.md](AGENTS.md) holds durable principles and workspace guardrails · [DEVELOP.md](DEVELOP.md) *(this file)* covers actionable architecture, numerical, compiler, performance, and validation practices · [docs/development/engineering-knowledge-handbook.md](docs/development/engineering-knowledge-handbook.md) synthesizes subsystem maps, mathematical contracts, failed-approach lessons, representative benchmarks, and remaining debt · [docs/development/cp2k-dev.md](docs/development/cp2k-dev.md) documents the development CLI · [mlir/README.md](mlir/README.md) and `mlir/reports/*.md` retain active MLIR CLI entry points and benchmark/numerical reports.
+**Documentation map:** [AGENTS.md](AGENTS.md) holds durable principles and workspace guardrails · [DEVELOP.md](DEVELOP.md) *(this file)* covers architecture, numerical contracts, compiler infrastructure, performance engineering, and validation · [docs/development/engineering-knowledge-handbook.md](docs/development/engineering-knowledge-handbook.md) documents subsystem boundaries, numerical formulations, empirical hardware trade-offs, benchmarks, and open problems · [docs/development/cp2k-dev.md](docs/development/cp2k-dev.md) documents the development CLI · [mlir/README.md](mlir/README.md) and `mlir/reports/` cover MLIR entry points and technical reports.
 
 ## Architecture & Code Modernization
 
@@ -61,12 +61,12 @@ Scientific correctness is evaluated against mathematics and physics, not bit-for
 
 ## Validation & Diagnostics
 
-Use the lowest-cost tool sufficient to answer the current technical question; keep validation proportional to risk and reserve expensive suites, heavy instrumentation, and production benchmarks for milestones.
+Use the lowest-cost tool sufficient to answer the current technical question; keep validation proportional to risk and reserve heavy instrumentation and full production benchmarks for major changes.
 
 | Goal | Preferred Tools |
 | --- | --- |
-| MLIR IR & multi-target AOT | `mlir/schedule-library/verify_schedule_library.sh` (`64/64` 4-target matrix, 0 allocs/libm) |
-| Subsystem legality & ABI | `mlir/scripts/run_legality_tests.sh` (`10/10` ASan+UBSan+MPI suites incl. 113-bit quad-precision/FD `test_math_accuracy`, `-Werror`) |
+| MLIR IR & multi-target AOT | `mlir/schedule-library/verify_schedule_library.sh` (4-target matrix, zero allocs/libm) |
+| Subsystem legality & ABI | `mlir/scripts/run_legality_tests.sh` (ASan+UBSan+MPI suites incl. 113-bit quad-precision/FD `test_math_accuracy`, `-Werror`) |
 | Numerical correctness | Native unit tests, targeted CP2K regtests (`tools/cp2k-dev quick` / `check` / `test <domain>`) |
 | Opt-in build hygiene | Verify `-DCP2K_USE_MLIR=OFF` builds cleanly without Python/MLIR dependencies |
 | Memory safety & UB | `--build-profile sanitize` (ASan + UBSan, ~2×), `--build-profile debug` (Fortran bounds/recursion checks) |

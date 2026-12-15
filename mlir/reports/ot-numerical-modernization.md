@@ -1,6 +1,6 @@
-# OT Memory Lifecycle & Numerical Modernization — Verification Notes
+# OT Memory Lifecycle & Numerical Modernization — Technical Verification Notes
 
-> **Archive Status**: Historical pre-merge provenance. Commits `525ea33` and `bf77b86` have been merged into the unified `dev` branch (`04c8cb4`). See [baseline-benchmarks.md](baseline-benchmarks.md) for current active state and next optimization priorities.
+> **Note**: Historical technical study documenting the `H2O-inverse_up.inp` tight-SCF convergence analysis (`EPS_SCF = 1e-9`) and `src/ot/` interface ownership review. For current architecture and benchmarks, see [engineering-knowledge-handbook.md](../../docs/development/engineering-knowledge-handbook.md) and [baseline-benchmarks.md](baseline-benchmarks.md).
 
 **Branch**: `round3a-ot-modernization` (based cleanly on `06b298e`)  
 **Commits Preserved**:
