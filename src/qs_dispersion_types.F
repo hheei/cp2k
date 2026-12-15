@@ -53,6 +53,8 @@ MODULE qs_dispersion_types
       INTEGER, DIMENSION(:), ALLOCATABLE     :: nray_h, ray_off, pitch_h
       INTEGER, DIMENSION(:), ALLOCATABLE     :: scount, sdispl, rcount, rdispl
       INTEGER                                :: send_total = 0, recv_total = 0
+      INTEGER                                :: k_eff = 1
+      INTEGER, DIMENSION(:), ALLOCATABLE     :: scount_k2, sdispl_k2, rcount_k2, rdispl_k2
       TYPE(C_PTR)                            :: plan_r2c_2d = C_NULL_PTR
       TYPE(C_PTR)                            :: plan_c2r_2d = C_NULL_PTR
       TYPE(C_PTR)                            :: plan_x_fw_b16 = C_NULL_PTR
@@ -280,13 +282,17 @@ CONTAINS
       IF (ALLOCATED(plan%sdispl)) DEALLOCATE (plan%sdispl)
       IF (ALLOCATED(plan%rcount)) DEALLOCATE (plan%rcount)
       IF (ALLOCATED(plan%rdispl)) DEALLOCATE (plan%rdispl)
+      IF (ALLOCATED(plan%scount_k2)) DEALLOCATE (plan%scount_k2)
+      IF (ALLOCATED(plan%sdispl_k2)) DEALLOCATE (plan%sdispl_k2)
+      IF (ALLOCATED(plan%rcount_k2)) DEALLOCATE (plan%rcount_k2)
+      IF (ALLOCATED(plan%rdispl_k2)) DEALLOCATE (plan%rdispl_k2)
       plan%valid = .FALSE.
       plan%nx = 0; plan%ny = 0; plan%nz = 0; plan%nz_h = 0
       plan%num_pe = 0; plan%my_pos = 0; plan%nthreads = 0
       plan%plan_style = 0
       plan%nx_loc = 0; plan%x_off_loc = 0
       plan%nray_loc = 0; plan%pitch_loc = 0; plan%nray_alloc = 0; plan%nray_rem = 0
-      plan%send_total = 0; plan%recv_total = 0
+      plan%send_total = 0; plan%recv_total = 0; plan%k_eff = 1
    END SUBROUTINE vdw_r2c_plan_release
 
 END MODULE qs_dispersion_types

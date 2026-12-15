@@ -1160,8 +1160,8 @@ CONTAINS
       REAL(KIND=dp), CONTIGUOUS, &
          DIMENSION(lb(1):, lb(2):, lb(3):), INTENT(OUT)  :: dst
 
-      INTEGER                                            :: my_id, num_threads, y, z, z_lo, z_hi
-      INTEGER(KIND=int_8)                                :: nz_8
+      INTEGER                                            :: my_id, num_threads
+      INTEGER(KIND=int_8)                                :: nz_8, y, z, z_hi, z_lo
 
       IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
 
@@ -1174,10 +1174,10 @@ CONTAINS
 !$    num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
 !$    my_id = omp_get_thread_num()
       IF (my_id < num_threads) THEN
-         z_lo = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8))
-         z_hi = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8)
+         z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
+         z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
          DO z = z_lo, z_hi
-            DO y = lb(2), ub(2)
+            DO y = INT(lb(2), KIND=int_8), INT(ub(2), KIND=int_8)
                dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
             END DO
          END DO
@@ -1203,8 +1203,8 @@ CONTAINS
       REAL(KIND=dp), CONTIGUOUS, &
          DIMENSION(lb1:, lb2:, lb3:), INTENT(INOUT)      :: dst
 
-      INTEGER                                            :: my_id, num_threads, y, z, z_lo, z_hi
-      INTEGER(KIND=int_8)                                :: nz_8
+      INTEGER                                            :: my_id, num_threads
+      INTEGER(KIND=int_8)                                :: nz_8, y, z, z_hi, z_lo
 
       IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
 
@@ -1217,10 +1217,10 @@ CONTAINS
 !$    num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
 !$    my_id = omp_get_thread_num()
       IF (my_id < num_threads) THEN
-         z_lo = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8))
-         z_hi = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8)
+         z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
+         z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
          DO z = z_lo, z_hi
-            DO y = lb(2), ub(2)
+            DO y = INT(lb(2), KIND=int_8), INT(ub(2), KIND=int_8)
                dst(lb(1):ub(1), y, z) = dst(lb(1):ub(1), y, z) + src(lb(1):ub(1), y, z)
             END DO
          END DO
@@ -1246,8 +1246,8 @@ CONTAINS
       REAL(KIND=dp), CONTIGUOUS, &
          DIMENSION(lb1:, lb2:, lb3:), INTENT(INOUT)      :: dst
 
-      INTEGER                                            :: my_id, num_threads, y, z, z_lo, z_hi
-      INTEGER(KIND=int_8)                                :: nz_8
+      INTEGER                                            :: my_id, num_threads
+      INTEGER(KIND=int_8)                                :: nz_8, y, z, z_hi, z_lo
 
       IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
 
@@ -1260,10 +1260,10 @@ CONTAINS
 !$    num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
 !$    my_id = omp_get_thread_num()
       IF (my_id < num_threads) THEN
-         z_lo = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8))
-         z_hi = INT(INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8)
+         z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
+         z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
          DO z = z_lo, z_hi
-            DO y = lb(2), ub(2)
+            DO y = INT(lb(2), KIND=int_8), INT(ub(2), KIND=int_8)
                dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
             END DO
          END DO
