@@ -1359,6 +1359,10 @@ CONTAINS
          need_rebuild = ANY(plan%x_cnt /= x_cnt) .OR. ANY(plan%x_off /= x_off)
       END IF
 
+      k_cand = MERGE(1, 0, need_rebuild)
+      CALL grid%para%group%max(k_cand)
+      need_rebuild = (k_cand /= 0)
+
       IF (.NOT. need_rebuild) THEN
          DEALLOCATE (x_cnt, x_off)
          CALL timestop(handle)
