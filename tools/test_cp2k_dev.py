@@ -2069,6 +2069,102 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertIn("Build / compiler flags   DIFFERENT", txt)
         self.assertIn("Input and geometry       MATCH", txt)
 
+        # 5. Intentional comparison dimensions (--vary) waive declared dims while keeping control vars strict
+        base_b_same_proto = json.loads(json.dumps(base_a))
+        base_b_same_proto["provenance"]["compiler_flags"]["c"] = "-O2"
+        base_b_same_proto["provenance"]["active_mlir_backends"] = {"compiled": True, "ot": False}
+        base_a["provenance"]["active_mlir_backends"] = {"compiled": True, "ot": True}
+        base_b_same_proto["results"][0]["walltime"]["median"] = 12.5
+
+        cmp_strict = cp2k_dev.compare_benchmark_payloads(base_a, base_b_same_proto)
+        self.assertFalse(cmp_strict["comparable"])
+        self.assertEqual(cmp_strict["comparability"]["build_configuration"]["status"], "DIFFERENT")
+        self.assertEqual(cmp_strict["comparability"]["runtime_backend"]["status"], "DIFFERENT")
+
+        cmp_vary_build_only = cp2k_dev.compare_benchmark_payloads(
+            base_a, base_b_same_proto, vary=["flags"]
+        )
+        self.assertFalse(cmp_vary_build_only["comparable"])
+        self.assertEqual(cmp_vary_build_only["comparability"]["build_configuration"]["status"], "INTENTIONAL_DIFF")
+        self.assertEqual(cmp_vary_build_only["comparability"]["runtime_backend"]["status"], "DIFFERENT")
+
+        cmp_vary_both = cp2k_dev.compare_benchmark_payloads(
+            base_a, base_b_same_proto, vary=["build", "backend"]
+        )
+        self.assertTrue(cmp_vary_both["comparable"])
+        self.assertEqual(cmp_vary_both["comparability"]["build_configuration"]["status"], "INTENTIONAL_DIFF")
+        self.assertEqual(cmp_vary_both["comparability"]["runtime_backend"]["status"], "INTENTIONAL_DIFF")
+        self.assertIn("Control variables:       MATCH", cp2k_dev.render_benchmark_comparison(cmp_vary_both))
+
+        # Numerical accuracy mismatch is never silently waived by --vary
+        base_bad_e = json.loads(json.dumps(base_b_same_proto))
+        base_bad_e["results"][0]["total_energy"] = -99.5
+        cmp_bad_e = cp2k_dev.compare_benchmark_payloads(
+            base_a, base_bad_e, vary=["build", "backend"]
+        )
+        self.assertFalse(cmp_bad_e["comparable"])
+        self.assertEqual(cmp_bad_e["comparability"]["numerical_accuracy"]["status"], "DIFFERENT")
+
+    def test_recursive_external_input_hashing_and_binary_revision_provenance(self):
+        from cp2k_dev_lib.provenance_compare import (
+            binary_revisions_match,
+            extract_external_input_dependencies,
+        )
+
+        # 1. Recursive @INCLUDE + @SET + restart/parameter/topology directives + unresolved refs
+        inc_dir = self.repo / "tests" / "QS" / "regtest-custom" / "inc"
+        inc_dir.mkdir(parents=True, exist_ok=True)
+        nested_inc = inc_dir / "nested.inc"
+        nested_inc.write_text(
+            "RESTART_FILE_NAME prev.restart\n"
+            "PARAMETER_FILE_NAME dftd3.dat\n"
+            "WFN_RESTART_FILE_NAME missing-RESTART.wfn\n",
+            encoding="utf-8",
+        )
+        (inc_dir / "prev.restart").write_text("RESTART_DATA_V1\n", encoding="utf-8")
+        (self.repo / "data" / "dftd3.dat").write_text("DFTD3_PARAMS\n", encoding="utf-8")
+        top_inc = inc_dir / "sub.inc"
+        top_inc.write_text("@INCLUDE nested.inc\n@INCLUDE sub.inc\n", encoding="utf-8")  # self-cycle guarded
+        top_inp = self.repo / "tests" / "QS" / "regtest-custom" / "recursive_test.inp"
+        top_inp.write_text(
+            "@SET INCDIR inc\n"
+            "@INCLUDE ${INCDIR}/sub.inc\n",
+            encoding="utf-8",
+        )
+        hashes, unresolved = extract_external_input_dependencies(top_inp, self.repo)
+        self.assertIn("inc/sub.inc", hashes)
+        self.assertIn("nested.inc", hashes)
+        self.assertIn("prev.restart", hashes)
+        self.assertIn("dftd3.dat", hashes)
+        self.assertEqual(unresolved, ["missing-RESTART.wfn"])
+
+        # 2. Binary revision vs worktree HEAD mismatch detection
+        self.assertTrue(binary_revisions_match("git:abc1234", "abc1234def"))
+        self.assertFalse(binary_revisions_match("ada5df0", "29dd721"))
+        self.assertIsNone(binary_revisions_match(None, "29dd721"))
+
+        stale_a = {
+            "profile": "vdw",
+            "level": "quick",
+            "provenance": {
+                "git_head": "29dd721",
+                "worktree_git_head": "29dd721",
+                "binary_git_revision": "ada5df0",
+                "binary_matches_worktree_head": False,
+                "input_sha256": "abc",
+            },
+            "results": [{"ranks": 1, "threads": 1, "walltime": {"median": 1.0}, "total_energy": -1.0}],
+        }
+        stale_b = json.loads(json.dumps(stale_a))
+        stale_b["provenance"]["binary_git_revision"] = "29dd721"
+        stale_b["provenance"]["binary_matches_worktree_head"] = True
+        cmp_stale = cp2k_dev.compare_benchmark_payloads(stale_a, stale_b, label_a="A", label_b="B")
+        self.assertFalse(cmp_stale["comparable"])
+        self.assertTrue(any("executed binary revision (ada5df0)" in w for w in cmp_stale["warnings"]))
+        self.assertIn("binary=ada5df0, worktree=29dd721", cp2k_dev.render_benchmark_comparison(cmp_stale))
+        with self.assertRaises(RuntimeError):
+            cp2k_dev.save_benchmark_baseline(stale_a, "stale-test", self.shared_dir, allow_dirty=False)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

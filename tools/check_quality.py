@@ -25,10 +25,12 @@ from typing import Any, Dict, List, Optional, Sequence
 
 ACTIVE_DOCS = (
     "README.md",
+    "INSTALL.md",
     "AGENTS.md",
     "DEVELOP.md",
     "docs/development/engineering-knowledge-handbook.md",
     "docs/development/cp2k-dev.md",
+    "docs/development/developer-build-guide.md",
     "docs/development/feature-coverage.md",
     "mlir/README.md",
     "mlir/toolchain/README.md",
@@ -85,7 +87,7 @@ def check_markdown_links(repo: Path, md_files: Sequence[Path]) -> Dict[str, Any]
         text = re.sub(r"```.*?```", "", doc.read_text(encoding="utf-8", errors="ignore"), flags=re.S)
         for m in link_re.finditer(text):
             href = m.group(1).strip()
-            if href.startswith(("http://", "https://", "mailto:")):
+            if href.startswith(("http://", "https://", "mailto:", "file://")):
                 continue
             path_part, anchor = (href.split("#", 1) if "#" in href else (href, ""))
             target = doc if not path_part else (doc.parent / path_part).resolve()
@@ -166,8 +168,14 @@ def check_shell_files(repo: Path, sh_files: Sequence[Path]) -> Dict[str, Any]:
 
 def check_cp2k_properties(repo: Path, src_files: Sequence[Path]) -> Dict[str, Any]:
     script = repo / "tools" / "precommit" / "check_file_properties.py"
-    if not src_files or not script.is_file():
+    if not src_files:
         return {"check": "cp2k_file_properties", "status": "skip", "reason": "no modified src/ files"}
+    if not script.is_file():
+        return {
+            "check": "cp2k_file_properties",
+            "status": "skip",
+            "reason": "tools/precommit/check_file_properties.py not found",
+        }
     proc = subprocess.run(
         [sys.executable, str(script), *(str(p.relative_to(repo)) for p in src_files)],
         cwd=str(repo),
@@ -299,7 +307,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     extra += f", {c['tool']}"
                 extra += ")"
             elif "entries" in c:
-                extra += f" ({c['entries']} entries in {c['path']})"
+                extra += f" ({c['entries']} entries in {c['path']}"
+                if "clang_tidy_files" in c:
+                    extra += f", clang-tidy: {c['clang_tidy_files']} files"
+                elif "clang_tidy_note" in c:
+                    extra += f", clang-tidy skipped: {c['clang_tidy_note']}"
+                extra += ")"
             elif "reason" in c:
                 extra += f" ({c['reason']})"
             print(f"[{st:4s}] {c['check']}{extra}")

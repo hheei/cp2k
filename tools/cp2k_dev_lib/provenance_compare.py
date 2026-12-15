@@ -24,11 +24,128 @@ _KEY_ISA_FLAGS = (
     "sve2",
 )
 
-_EXT_INPUT_DIRECTIVE_RE = re.compile(
-    r"^\s*(?:@INCLUDE|BASIS_SET_FILE_NAME|POTENTIAL_FILE_NAME|COORD_FILE_NAME|"
-    r"KERNEL_FILE_NAME|WFN_RESTART_FILE_NAME)\s+([^\s#!]+)",
+_SET_DIRECTIVE_RE = re.compile(
+    r"^\s*@SET\s+([A-Za-z_][A-Za-z0-9_]*)\s+([^\s#!]+|\"[^\"]*\"|'[^']*')",
     re.IGNORECASE,
 )
+
+_EXT_INPUT_DIRECTIVE_RE = re.compile(
+    r"^\s*(@INCLUDE|@INC|BASIS_SET_FILE_NAME|BASIS_SET_FILE|"
+    r"POTENTIAL_FILE_NAME|POTENTIAL_FILE|MM_POTENTIAL_FILE_NAME|"
+    r"COORD_FILE_NAME|COORD_FILE|CONN_FILE_NAME|TOPOLOGY_FILE_NAME|SUBSYS_FILE_NAME|"
+    r"KERNEL_FILE_NAME|PARAMETER_FILE_NAME|DFTD3_PARAMETER_FILE_NAME|"
+    r"RI_AUX_BASIS_SET_FILE_NAME|RESTART_FILE_NAME|WFN_RESTART_FILE_NAME|"
+    r"EXTERNAL_FILE_NAME|TRAJ_FILE_NAME)\s+(\"[^\"]+\"|'[^']+'|[^\s#!]+)",
+    re.IGNORECASE,
+)
+
+COMPARABILITY_DIM_ALIASES: Dict[str, str] = {
+    "input": "input_and_geometry",
+    "geometry": "input_and_geometry",
+    "input_and_geometry": "input_and_geometry",
+    "topology": "execution_topology",
+    "mpi": "execution_topology",
+    "omp": "execution_topology",
+    "execution_topology": "execution_topology",
+    "build": "build_configuration",
+    "flags": "build_configuration",
+    "compiler": "build_configuration",
+    "compiler_flags": "build_configuration",
+    "build_configuration": "build_configuration",
+    "backend": "runtime_backend",
+    "mlir": "runtime_backend",
+    "runtime": "runtime_backend",
+    "runtime_backend": "runtime_backend",
+    "hardware": "hardware",
+    "host": "hardware",
+    "isa": "hardware",
+    "protocol": "measurement_protocol",
+    "measurement": "measurement_protocol",
+    "measurement_protocol": "measurement_protocol",
+}
+
+
+def normalize_vary_dimensions(vary: Optional[Sequence[str]]) -> set[str]:
+    """Normalize user-specified --vary comparison dimension names/aliases."""
+    out: set[str] = set()
+    if not vary:
+        return out
+    for raw in vary:
+        for tok in str(raw).split(","):
+            key = tok.strip().lower().replace("-", "_")
+            if not key:
+                continue
+            canon = COMPARABILITY_DIM_ALIASES.get(key)
+            if canon is None:
+                valid = ", ".join(sorted(set(COMPARABILITY_DIM_ALIASES.values())))
+                raise ValueError(
+                    f"Unknown comparison dimension '{tok}' for --vary (supported: {valid}; "
+                    "aliases: build, flags, compiler, backend, mlir, topology, hardware, protocol, input)."
+                )
+            out.add(canon)
+    return out
+
+
+def query_cp2k_binary_info(exe: Path) -> Dict[str, Any]:
+    """Inspect compiled version, embedded git revision, compiler, and cp2kflags from `cp2k.<ext> --version`."""
+    info: Dict[str, Any] = {
+        "cp2k_version": None,
+        "git_revision": None,
+        "compiler": None,
+        "cp2k_flags": None,
+    }
+    if not (exe.is_file() and os.access(str(exe), os.X_OK)):
+        return info
+    try:
+        proc = subprocess.run(
+            [str(exe), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return info
+    if proc.returncode != 0:
+        return info
+    out = proc.stdout
+    m_ver = re.search(r"CP2K\s+version\s+([^\r\n]+)", out)
+    if m_ver:
+        info["cp2k_version"] = m_ver.group(1).strip()
+    m_rev = re.search(r"Source\s+code\s+revision\s+([^\r\n]+)", out)
+    if m_rev:
+        rev = m_rev.group(1).strip()
+        if rev.startswith("git:"):
+            rev = rev[4:].strip()
+        info["git_revision"] = rev or None
+    m_comp = re.search(r"^\s*compiler:\s*([^\r\n]+)", out, re.MULTILINE)
+    if m_comp:
+        info["compiler"] = m_comp.group(1).strip()
+    m_flags = re.search(r"cp2kflags:(.*)", out)
+    if m_flags:
+        info["cp2k_flags"] = m_flags.group(1).split()
+    return info
+
+
+def binary_revisions_match(
+    binary_rev: Optional[str], worktree_head: Optional[str]
+) -> Optional[bool]:
+    """Compare compiled binary revision against worktree HEAD (handles short/full git hash prefixes)."""
+    if not binary_rev or not worktree_head:
+        return None
+    b = binary_rev.strip().lower()
+    w = worktree_head.strip().lower()
+    if b in ("unknown", "n/a") or w in ("unknown", "n/a"):
+        return None
+    if b.startswith("git:"):
+        b = b[4:].strip()
+    # Ignore trailing -dirty suffix only when comparing base hash? No: dirty mismatch matters,
+    # so require exact equality or clean hex prefix match on >= 7 chars.
+    if b == w:
+        return True
+    if re.fullmatch(r"[0-9a-f]{7,40}", b) and re.fullmatch(r"[0-9a-f]{7,40}", w):
+        return b.startswith(w) or w.startswith(b)
+    return False
 
 
 def _sha256_file_safe(path: Path) -> Optional[str]:
@@ -127,47 +244,113 @@ def resolve_active_mlir_backends(
     }
 
 
+def _expand_cp2k_vars(token: str, vars_map: Dict[str, str]) -> str:
+    def _repl_braced(m: re.Match[str]) -> str:
+        name = m.group(1)
+        return vars_map.get(name, m.group(0))
+
+    expanded = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", _repl_braced, token)
+
+    def _repl_bare(m: re.Match[str]) -> str:
+        name = m.group(1)
+        return vars_map.get(name, m.group(0))
+
+    return re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)", _repl_bare, expanded)
+
+
+def extract_external_input_dependencies(
+    input_path: Path,
+    repo: Path,
+    *,
+    data_dir: Optional[Path] = None,
+    max_depth: int = 16,
+) -> Tuple[Dict[str, str], List[str]]:
+    """Recursively hash external files referenced by a CP2K .inp (follows @INCLUDE, @SET, restarts, basis/potentials).
+
+    Returns `(hashes, unresolved)` where `hashes` maps normalized reference keys to SHA-256 hex digests
+    and `unresolved` lists referenced files that were not present on disk at collection time.
+    """
+    hashes: Dict[str, str] = {}
+    unresolved: List[str] = []
+    seen_unresolved: set[str] = set()
+    visited_files: set[Path] = set()
+    vars_map: Dict[str, str] = {}
+
+    base_search_dirs: List[Path] = [input_path.parent.resolve()]
+    if data_dir is not None and data_dir.is_dir():
+        d_res = data_dir.resolve()
+        if d_res not in base_search_dirs:
+            base_search_dirs.append(d_res)
+    repo_data = (repo / "data").resolve()
+    if repo_data.is_dir() and repo_data not in base_search_dirs:
+        base_search_dirs.append(repo_data)
+
+    def _resolve_ref(raw_ref: str, cur_dir: Path) -> Optional[Path]:
+        ref_path = Path(raw_ref)
+        if ref_path.is_absolute():
+            return ref_path.resolve() if ref_path.is_file() else None
+        dirs = [cur_dir] + [d for d in base_search_dirs if d != cur_dir]
+        for base in dirs:
+            cand = (base / ref_path).resolve()
+            if cand.is_file():
+                return cand
+        return None
+
+    def _scan_file(path: Path, depth: int) -> None:
+        resolved_self = path.resolve()
+        if resolved_self in visited_files or depth > max_depth:
+            return
+        visited_files.add(resolved_self)
+        try:
+            text = resolved_self.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return
+        cur_dir = resolved_self.parent
+        for line in text.splitlines():
+            m_set = _SET_DIRECTIVE_RE.match(line)
+            if m_set:
+                vname = m_set.group(1)
+                vval = m_set.group(2).strip().strip("\"'")
+                vars_map[vname] = _expand_cp2k_vars(vval, vars_map)
+                continue
+            m = _EXT_INPUT_DIRECTIVE_RE.match(line)
+            if not m:
+                continue
+            directive = m.group(1).upper()
+            raw_tok = m.group(2).strip().strip("\"'")
+            raw_ref = _expand_cp2k_vars(raw_tok, vars_map)
+            if not raw_ref or raw_ref.startswith("__"):
+                continue
+            resolved = _resolve_ref(raw_ref, cur_dir)
+            if resolved is not None:
+                digest = _sha256_file_safe(resolved)
+                if digest:
+                    key = raw_ref
+                    if key in hashes and hashes[key] != digest:
+                        try:
+                            key = str(resolved.relative_to(input_path.parent.resolve()))
+                        except ValueError:
+                            key = str(resolved)
+                    hashes[key] = digest
+                if directive in ("@INCLUDE", "@INC"):
+                    _scan_file(resolved, depth + 1)
+            else:
+                if raw_ref not in seen_unresolved:
+                    seen_unresolved.add(raw_ref)
+                    unresolved.append(raw_ref)
+
+    _scan_file(input_path, 0)
+    return hashes, sorted(unresolved)
+
+
 def extract_external_input_hashes(
     input_path: Path,
     repo: Path,
     *,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, str]:
-    """Hash referenced external files (basis, potential, coords, vdW kernel, @INCLUDE) in a CP2K .inp."""
-    hashes: Dict[str, str] = {}
-    try:
-        text = input_path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return hashes
-
-    search_dirs: List[Path] = [input_path.parent]
-    if data_dir is not None and data_dir.is_dir():
-        search_dirs.append(data_dir)
-    repo_data = repo / "data"
-    if repo_data.is_dir() and repo_data not in search_dirs:
-        search_dirs.append(repo_data)
-
-    for line in text.splitlines():
-        m = _EXT_INPUT_DIRECTIVE_RE.match(line)
-        if not m:
-            continue
-        raw_ref = m.group(1).strip().strip("\"'")
-        if not raw_ref or raw_ref.startswith("__"):
-            continue
-        ref_path = Path(raw_ref)
-        resolved: Optional[Path] = None
-        if ref_path.is_absolute() and ref_path.is_file():
-            resolved = ref_path.resolve()
-        else:
-            for base in search_dirs:
-                cand = (base / ref_path).resolve()
-                if cand.is_file():
-                    resolved = cand
-                    break
-        if resolved is not None:
-            digest = _sha256_file_safe(resolved)
-            if digest:
-                hashes[raw_ref] = digest
+    """Hash referenced external files (recursive @INCLUDE, restarts, basis/potential/coords/vdW kernel)."""
+    hashes, _ = extract_external_input_dependencies(input_path, repo, data_dir=data_dir)
     return hashes
 
 
@@ -227,9 +410,12 @@ def enrich_provenance(
     enriched["active_mlir_backends"] = resolve_active_mlir_backends(
         base_prov.get("cp2k_flags") or [], env_map
     )
-    enriched["external_inputs"] = extract_external_input_hashes(
+    ext_hashes, ext_unresolved = extract_external_input_dependencies(
         input_path, repo, data_dir=data_dir
     )
+    enriched["external_inputs"] = ext_hashes
+    if ext_unresolved:
+        enriched["unresolved_external_inputs"] = ext_unresolved
     if ranks is not None or threads is not None:
         enriched["execution"] = {
             "ranks": ranks,
@@ -277,35 +463,80 @@ def evaluate_comparability(
     points: Sequence[Dict[str, Any]],
     *,
     energy_tol: float = 1e-8,
+    vary: Optional[Sequence[str]] = None,
 ) -> Tuple[Dict[str, Dict[str, str]], List[str]]:
-    """Evaluate 6 scientific comparability dimensions between two benchmark payloads."""
+    """Evaluate 7 scientific comparability dimensions between two benchmark payloads.
+
+    Dimensions declared in `vary` (e.g. `build_configuration`, `runtime_backend`) are
+    marked `INTENTIONAL_DIFF` when they differ and do not emit comparability warnings,
+    while any unintended difference in control variables is flagged as `DIFFERENT`.
+    """
     pa = payload_a.get("provenance", {}) or {}
     pb = payload_b.get("provenance", {}) or {}
+    varied_dims = normalize_vary_dimensions(vary)
     extra_warnings: List[str] = []
     dims: Dict[str, Dict[str, str]] = {}
 
+    def _record_dim(
+        name: str,
+        diffs: List[str],
+        dim_warnings: List[str],
+        *,
+        has_data: bool,
+        match_detail: str,
+        unknown_detail: str,
+    ) -> None:
+        if diffs:
+            detail = ", ".join(diffs)
+            if name in varied_dims:
+                dims[name] = {"status": "INTENTIONAL_DIFF", "detail": detail}
+            else:
+                dims[name] = {"status": "DIFFERENT", "detail": detail}
+                for w in dim_warnings:
+                    if w not in extra_warnings:
+                        extra_warnings.append(w)
+        elif has_data:
+            dims[name] = {"status": "MATCH", "detail": match_detail}
+        else:
+            dims[name] = {"status": "UNKNOWN", "detail": unknown_detail}
+
     # 1. Input and geometry
     in_diffs: List[str] = []
+    in_warns: List[str] = []
     if (payload_a.get("profile"), payload_a.get("level")) != (
         payload_b.get("profile"),
         payload_b.get("level"),
     ):
         in_diffs.append("profile/level")
+        in_warns.append(
+            f"Profile/level differs: {payload_a.get('profile')}.{payload_a.get('level')} "
+            f"vs {payload_b.get('profile')}.{payload_b.get('level')}"
+        )
     if pa.get("input_sha256") and pb.get("input_sha256") and pa["input_sha256"] != pb["input_sha256"]:
         in_diffs.append("input_sha256")
+        in_warns.append("Input file SHA-256 differs between A and B (not identical workload).")
     ext_a = pa.get("external_inputs")
     ext_b = pb.get("external_inputs")
     if isinstance(ext_a, dict) and isinstance(ext_b, dict) and ext_a != ext_b:
         in_diffs.append("external_inputs")
-        extra_warnings.append("External input/data file hashes differ between A and B.")
-    if in_diffs:
-        dims["input_and_geometry"] = {"status": "DIFFERENT", "detail": ", ".join(in_diffs)}
-    elif pa.get("input_sha256") and pb.get("input_sha256"):
-        dims["input_and_geometry"] = {"status": "MATCH", "detail": "same input & external data hashes"}
-    else:
-        dims["input_and_geometry"] = {"status": "UNKNOWN", "detail": "missing input_sha256"}
+        in_warns.append("External input/data file hashes differ between A and B.")
+    unres_a = pa.get("unresolved_external_inputs") or []
+    unres_b = pb.get("unresolved_external_inputs") or []
+    if unres_a != unres_b:
+        in_diffs.append("unresolved_external_inputs")
+        in_warns.append(
+            f"Unresolved external input references differ: A={unres_a} vs B={unres_b}"
+        )
+    _record_dim(
+        "input_and_geometry",
+        in_diffs,
+        in_warns,
+        has_data=bool(pa.get("input_sha256") and pb.get("input_sha256")),
+        match_detail="same input & external data hashes",
+        unknown_detail="missing input_sha256",
+    )
 
-    # 2. Numerical accuracy
+    # 2. Numerical accuracy (never silently waived by --vary)
     max_de: Optional[float] = None
     missing_e = False
     for pt in points:
@@ -334,82 +565,135 @@ def evaluate_comparability(
 
     # 3. Execution topology
     topo_diffs: List[str] = []
+    topo_warns: List[str] = []
     if not points:
         topo_diffs.append("no matching (ranks, threads)")
+        topo_warns.append("No matching (ranks, threads) configurations found between A and B.")
     if pa.get("mpiexec") and pb.get("mpiexec") and pa["mpiexec"] != pb["mpiexec"]:
         topo_diffs.append("mpiexec")
+        topo_warns.append(f"MPI launcher differs: {pa['mpiexec']} vs {pb['mpiexec']}")
     if pa.get("affinity_cpus") and pb.get("affinity_cpus") and pa["affinity_cpus"] != pb["affinity_cpus"]:
         topo_diffs.append(f"affinity_cpus ({pa['affinity_cpus']} vs {pb['affinity_cpus']})")
-        extra_warnings.append(
+        topo_warns.append(
             f"CPU affinity count differs: {pa['affinity_cpus']} vs {pb['affinity_cpus']}"
         )
-    if topo_diffs:
-        dims["execution_topology"] = {"status": "DIFFERENT", "detail": ", ".join(topo_diffs)}
-    else:
-        dims["execution_topology"] = {"status": "MATCH", "detail": "same MPI/OpenMP topology & launcher"}
+    _record_dim(
+        "execution_topology",
+        topo_diffs,
+        topo_warns,
+        has_data=True,
+        match_detail="same MPI/OpenMP topology & launcher",
+        unknown_detail="missing topology metadata",
+    )
 
     # 4. Build configuration
     bld_diffs: List[str] = []
+    bld_warns: List[str] = []
     if pa.get("build_type") and pb.get("build_type") and pa["build_type"] != pb["build_type"]:
         bld_diffs.append(f"build_type ({pa['build_type']} vs {pb['build_type']})")
+        bld_warns.append(f"CMake build_type differs: {pa['build_type']} vs {pb['build_type']}")
     for k in ("compiler_c", "compiler_cxx", "compiler_fortran"):
         if pa.get(k) and pb.get(k) and pa[k] != pb[k]:
             bld_diffs.append(k)
-            extra_warnings.append(f"Build {k} differs: {pa[k]} vs {pb[k]}")
+            bld_warns.append(f"Build {k} differs: {pa[k]} vs {pb[k]}")
     fa, fb = pa.get("compiler_flags"), pb.get("compiler_flags")
     if isinstance(fa, dict) and isinstance(fb, dict) and fa != fb:
         bld_diffs.append("compiler_flags")
-        extra_warnings.append("Compiler optimization/build flags differ between A and B.")
+        bld_warns.append("Compiler optimization/build flags differ between A and B.")
     la, lb = pa.get("libraries"), pb.get("libraries")
     if isinstance(la, dict) and isinstance(lb, dict):
         if (la.get("mlir_target"), la.get("mlir_mcpu")) != (lb.get("mlir_target"), lb.get("mlir_mcpu")):
             bld_diffs.append("mlir_target/mcpu")
-            extra_warnings.append(
+            bld_warns.append(
                 f"MLIR target/mcpu differs: ({la.get('mlir_target')}, {la.get('mlir_mcpu')}) "
                 f"vs ({lb.get('mlir_target')}, {lb.get('mlir_mcpu')})"
             )
-    if bld_diffs:
-        dims["build_configuration"] = {"status": "DIFFERENT", "detail": ", ".join(bld_diffs)}
-    elif pa.get("build_type") and pb.get("build_type"):
-        dims["build_configuration"] = {"status": "MATCH", "detail": "same build type, compilers & flags"}
-    else:
-        dims["build_configuration"] = {"status": "UNKNOWN", "detail": "missing build metadata"}
+    _record_dim(
+        "build_configuration",
+        bld_diffs,
+        bld_warns,
+        has_data=bool(pa.get("build_type") and pb.get("build_type")),
+        match_detail="same build type, compilers & flags",
+        unknown_detail="missing build metadata",
+    )
 
-    # 5. Hardware
+    # 5. Runtime backend / MLIR toggles
+    be_diffs: List[str] = []
+    be_warns: List[str] = []
+    ba, bb = pa.get("active_mlir_backends"), pb.get("active_mlir_backends")
+    has_be = isinstance(ba, dict) and isinstance(bb, dict)
+    if has_be and ba != bb:
+        changed = [
+            f"{k} ({ba.get(k)} vs {bb.get(k)})"
+            for k in sorted(set(ba.keys()) | set(bb.keys()))
+            if ba.get(k) != bb.get(k)
+        ]
+        be_diffs.extend(changed)
+        be_warns.append("Active MLIR/runtime backend configuration differs: " + ", ".join(changed))
+    fa_flags, fb_flags = pa.get("cp2k_flags"), pb.get("cp2k_flags")
+    if isinstance(fa_flags, list) and isinstance(fb_flags, list):
+        has_be = True
+        if sorted(fa_flags) != sorted(fb_flags):
+            only_a = sorted(set(fa_flags) - set(fb_flags))
+            only_b = sorted(set(fb_flags) - set(fa_flags))
+            be_diffs.append(f"cp2k_flags (-{only_a}/+{only_b})")
+            be_warns.append(f"Compiled cp2k_flags differ: only in A={only_a}, only in B={only_b}")
+    _record_dim(
+        "runtime_backend",
+        be_diffs,
+        be_warns,
+        has_data=has_be,
+        match_detail="same compiled features & active MLIR backends",
+        unknown_detail="missing backend metadata",
+    )
+
+    # 6. Hardware
     hw_diffs: List[str] = []
+    hw_warns: List[str] = []
     if pa.get("host") and pb.get("host") and pa["host"] != pb["host"]:
         hw_diffs.append("host")
+        hw_warns.append(f"Host differs: {pa['host']} vs {pb['host']}")
     if pa.get("arch") and pb.get("arch") and pa["arch"] != pb["arch"]:
         hw_diffs.append("arch")
+        hw_warns.append(f"Architecture differs: {pa['arch']} vs {pb['arch']}")
     if pa.get("cpu_model") and pb.get("cpu_model") and pa["cpu_model"] != pb["cpu_model"]:
         hw_diffs.append("cpu_model")
+        hw_warns.append(f"CPU model differs: {pa['cpu_model']} vs {pb['cpu_model']}")
     if pa.get("cpu_isa") and pb.get("cpu_isa") and pa["cpu_isa"] != pb["cpu_isa"]:
         hw_diffs.append("cpu_isa")
-        extra_warnings.append("Host CPU ISA flags differ between A and B.")
-    if hw_diffs:
-        dims["hardware"] = {"status": "DIFFERENT", "detail": ", ".join(hw_diffs)}
-    elif pa.get("host") or pa.get("cpu_model"):
-        dims["hardware"] = {"status": "MATCH", "detail": "same host, CPU model & ISA"}
-    else:
-        dims["hardware"] = {"status": "UNKNOWN", "detail": "missing hardware metadata"}
+        hw_warns.append("Host CPU ISA flags differ between A and B.")
+    _record_dim(
+        "hardware",
+        hw_diffs,
+        hw_warns,
+        has_data=bool(pa.get("host") or pa.get("cpu_model")),
+        match_detail="same host, CPU model & ISA",
+        unknown_detail="missing hardware metadata",
+    )
 
-    # 6. Measurement protocol
+    # 7. Measurement protocol
     ma = payload_a.get("measurement")
     mb = payload_b.get("measurement")
+    m_diffs: List[str] = []
+    m_warns: List[str] = []
     if isinstance(ma, dict) and isinstance(mb, dict):
         m_diffs = [k for k in ("repeats", "warmup", "wisdom") if ma.get(k) != mb.get(k)]
         if m_diffs:
-            dims["measurement_protocol"] = {"status": "DIFFERENT", "detail": ", ".join(m_diffs)}
-            extra_warnings.append(
+            m_warns.append(
                 f"Measurement protocol differs ({', '.join(m_diffs)}): A={ma} vs B={mb}"
             )
-        else:
-            dims["measurement_protocol"] = {
-                "status": "MATCH",
-                "detail": f"repeats={ma.get('repeats')}, warmup={ma.get('warmup')}, wisdom={ma.get('wisdom')}",
-            }
-    else:
-        dims["measurement_protocol"] = {"status": "UNKNOWN", "detail": "legacy benchmark JSON (no measurement block)"}
+    _record_dim(
+        "measurement_protocol",
+        m_diffs,
+        m_warns,
+        has_data=isinstance(ma, dict) and isinstance(mb, dict),
+        match_detail=(
+            f"repeats={ma.get('repeats')}, warmup={ma.get('warmup')}, wisdom={ma.get('wisdom')}"
+            if isinstance(ma, dict)
+            else ""
+        ),
+        unknown_detail="legacy benchmark JSON (no measurement block)",
+    )
 
     return dims, extra_warnings
 
@@ -420,18 +704,31 @@ def render_comparability_block(comparability: Dict[str, Dict[str, str]]) -> List
         ("numerical_accuracy", "Numerical tolerance"),
         ("execution_topology", "MPI / OpenMP topology"),
         ("build_configuration", "Build / compiler flags"),
+        ("runtime_backend", "Runtime backend / MLIR"),
         ("hardware", "Hardware / ISA"),
         ("measurement_protocol", "Measurement protocol"),
     )
     lines = ["Comparability:"]
+    varied: List[str] = []
+    unexpected: List[str] = []
     for key, label in labels:
         info = comparability.get(key)
         if not info:
             continue
         status = info.get("status", "UNKNOWN")
         detail = info.get("detail", "")
+        if status == "INTENTIONAL_DIFF":
+            varied.append(key)
+        elif status == "DIFFERENT":
+            unexpected.append(key)
         suffix = f" ({detail})" if detail and status != "MATCH" else ""
         lines.append(f"  {label:<24s} {status}{suffix}")
+    if varied and not unexpected:
+        lines.append(f"  Control variables:       MATCH (intentional diff: {', '.join(varied)})")
+    elif varied and unexpected:
+        lines.append(
+            f"  Control variables:       MISMATCH ({', '.join(unexpected)}; intentional diff: {', '.join(varied)})"
+        )
     return lines
 
 

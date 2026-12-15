@@ -50,6 +50,10 @@ class PayloadSpec:
     builder_fn: Optional[str] = None
     target_aware: bool = False
     uses_math_ops: bool = False
+    integrated_path: Optional[str] = None
+    integrated_targets: Tuple[str, ...] = ()
+    scientific_validation: str = "codegen_fixture_only"
+    validated_targets: Tuple[str, ...] = ()
 
     @property
     def is_production(self) -> bool:
@@ -92,6 +96,10 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         obj_name="vdw_energy_mlir.o",
         generator="gen_vdw_payloads", builder_fn="build_vdw_energy_packed",
         uses_math_ops=True,
+        integrated_path="mlir/csrc/cp2k_mlir_vdw_bridge.cpp (CP2K_MLIR_VDW)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     # --- Memory-bound fused streaming & interleaved complex tiles (vdW, XC/PBE, PW) ---
     PayloadSpec("vdw_spline",           "cpu_memory_bound",  "gpu_memory"),
@@ -101,41 +109,69 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         obj_name="vdw_q0_kernels_mlir.o",
         generator="gen_vdw_payloads", builder_fn="build_vdw_q0_kernels",
         uses_math_ops=True,
+        integrated_path="mlir/csrc/cp2k_mlir_vdw_bridge.cpp (CP2K_MLIR_VDW)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     PayloadSpec(
         "xc_gga_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="xc_gga_kernels_mlir.o",
         generator="gen_xc_payloads", builder_fn="build_xc_gga_kernels",
         uses_math_ops=True,
+        integrated_path="src/xc/xc_gga_ops.cpp (CP2K_MLIR_XC)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     PayloadSpec(
         "xc_libxc_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="xc_libxc_kernels_mlir.o",
         generator="gen_xc_payloads", builder_fn="build_xc_libxc_kernels",
         uses_math_ops=True,
+        integrated_path="src/xc/xc_gga_ops.cpp (CP2K_MLIR_XC)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     PayloadSpec(
         "xc_pbe_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="xc_pbe_kernels_mlir.o",
         generator="gen_pbe_payloads", builder_fn="build_xc_pbe_kernels",
         uses_math_ops=True,
+        integrated_path="src/xc/xc_pbe_driver.cpp (CP2K_MLIR_XC)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     PayloadSpec(
         "pw_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="pw_kernels_mlir.o",
         generator="gen_pw_payloads", builder_fn="build_pw_kernels",
+        integrated_path="src/pw/pw_ops.cpp (CP2K_MLIR_PW)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     # --- Reusable domain-neutral linear algebra & OT specialized kernels ---
     PayloadSpec(
         "linalg_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="linalg_kernels_mlir.o",
         generator="gen_linalg_payloads", builder_fn="build_linalg_kernels",
+        integrated_path="src/pw/pw_ops.cpp + src/ot/ (CP2K_MLIR_PW/OT)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     PayloadSpec(
         "ot_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="ot_kernels_mlir.o",
         generator="gen_ot_payloads", builder_fn="build_ot_kernels",
         uses_math_ops=True,
+        integrated_path="src/ot/ot_minimizer.cpp + ot_preconditioner.cpp (CP2K_MLIR_OT)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     # --- Core pseudopotential auxiliary kernels ---
     PayloadSpec(
@@ -143,24 +179,40 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         obj_name="core_kernels_mlir.o",
         generator="gen_core_payloads", builder_fn="build_core_kernels",
         uses_math_ops=True,
+        integrated_path="src/aobasis/core_ppl_integrals.cpp (CP2K_MLIR_CORE)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     # --- Masked dynamic-span & per-k1-plane realspace grid kernels ---
     PayloadSpec(
         "grid_move_center", "cpu_masked_span", "gpu_grid",
         obj_name="grid_move_center_mlir.o",
         generator="gen_grid_payloads", builder_fn="build_grid_move_center",
+        integrated_path="mlir/csrc/cp2k_mlir_grid_bridge.cpp (CP2K_MLIR_GRID)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     PayloadSpec(
         "grid_collocate", "cpu_masked_span", "gpu_grid",
         obj_name="grid_collocate_mlir.o",
         generator="gen_grid_payloads", builder_fn="build_grid_collocate",
         target_aware=True,
+        integrated_path="mlir/csrc/cp2k_mlir_grid_bridge.cpp (CP2K_MLIR_GRID)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
     PayloadSpec(
         "grid_integrate", "cpu_masked_span", "gpu_grid",
         obj_name="grid_integrate_mlir.o",
         generator="gen_grid_payloads", builder_fn="build_grid_integrate",
         target_aware=True,
+        integrated_path="mlir/csrc/cp2k_mlir_grid_bridge.cpp (CP2K_MLIR_GRID)",
+        integrated_targets=("cpu",),
+        scientific_validation="standalone_and_cp2k_regtests",
+        validated_targets=("x86_64_cpu",),
     ),
 )
 

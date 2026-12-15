@@ -516,7 +516,7 @@ def cmd_abi_header(args: argparse.Namespace) -> None:
 def cmd_coverage(args: argparse.Namespace) -> None:
     verify_registry()
     tests_dir = LIB_DIR.parent / "tests"
-    targets = ("x86_avx512", "x86_avx2", "arm_sve", "nvidia_gpu")
+    codegen_targets = ("x86_avx512", "x86_avx2", "arm_sve", "nvidia_gpu")
     rows = []
     for p in VERIFY_PAYLOADS:
         rows.append(
@@ -527,28 +527,50 @@ def cmd_coverage(args: argparse.Namespace) -> None:
                 "cpu_pipeline": p.cpu_pipeline,
                 "gpu_pipeline": p.gpu_pipeline,
                 "generator": p.generator or "static_fixture",
-                "targets_verified": list(targets),
+                "codegen_targets": list(codegen_targets),
+                "integrated_targets": list(p.integrated_targets),
+                "integrated_path": p.integrated_path,
+                "scientific_validation": p.scientific_validation,
+                "validated_targets": list(p.validated_targets),
             }
         )
     test_files = sorted(f.name for f in tests_dir.glob("test_*") if f.is_file()) if tests_dir.is_dir() else []
     payload = {
+        "summary": {
+            "codegen_payloads": len(VERIFY_PAYLOADS),
+            "codegen_targets": list(codegen_targets),
+            "integrated_cpu_modules": sum(1 for p in VERIFY_PAYLOADS if "cpu" in p.integrated_targets),
+            "integrated_gpu_modules": sum(1 for p in VERIFY_PAYLOADS if "gpu" in p.integrated_targets),
+            "scientifically_validated_modules": sum(
+                1 for p in VERIFY_PAYLOADS if p.scientific_validation == "standalone_and_cp2k_regtests"
+            ),
+        },
         "production_modules": len(PRODUCTION_PAYLOADS),
         "verify_payloads": len(VERIFY_PAYLOADS),
-        "targets": list(targets),
         "standalone_tests": test_files,
         "payloads": rows,
     }
     if args.format == "json":
         print(json.dumps(payload, indent=2))
         return
-    print("| Payload | Production `.o` | CPU Pipeline | GPU Pipeline | Verified Targets |")
+    print(
+        "| Payload | Generated Kernel (`.o` / Pipelines) | Codegen Targets | "
+        "Integrated Computational Path | Scientific Validation |"
+    )
     print("| --- | --- | --- | --- | --- |")
     for r in rows:
-        obj = f"`{r['obj_name']}`" if r["obj_name"] else "verify-only fixture"
-        print(
-            f"| `{r['name']}` | {obj} | `{r['cpu_pipeline']}` | `{r['gpu_pipeline']}` | "
-            f"{', '.join(r['targets_verified'])} |"
-        )
+        obj = f"`{r['obj_name']}`" if r["obj_name"] else "fixture only"
+        pipes = f"{obj} (`{r['cpu_pipeline']}` / `{r['gpu_pipeline']}`)"
+        cg = ", ".join(r["codegen_targets"])
+        if r["integrated_path"]:
+            integ = f"CPU: `{r['integrated_path']}` (GPU: not integrated)"
+        else:
+            integ = "Not integrated (schedule fixture)"
+        if r["validated_targets"]:
+            sci = f"{r['scientific_validation']} ({', '.join(r['validated_targets'])}; cross-target codegen only)"
+        else:
+            sci = f"{r['scientific_validation']} (IR/ASM/PTX checks only)"
+        print(f"| `{r['name']}` | {pipes} | {cg} | {integ} | {sci} |")
 
 
 def main() -> None:

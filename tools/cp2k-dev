@@ -43,12 +43,15 @@ if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
 from cp2k_dev_lib import (  # noqa: E402
+    binary_revisions_match,
     build_configure_plan,
     collect_doctor_report,
     collect_effective_config,
     enrich_provenance,
     evaluate_comparability,
     generate_shell_completion,
+    normalize_vary_dimensions,
+    query_cp2k_binary_info,
     render_comparability_block,
     render_doctor_report,
     render_effective_config,
@@ -2582,19 +2585,9 @@ def query_cp2k_flags(
     bin_dir: Path, cp2k_ext: str, cache: Dict[str, str]
 ) -> Tuple[List[str], str]:
     exe = bin_dir / f"cp2k.{cp2k_ext}"
-    if exe.is_file() and os.access(str(exe), os.X_OK):
-        try:
-            proc = subprocess.run(
-                [str(exe), "--version"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            m = re.search(r"cp2kflags:(.*)", proc.stdout)
-            if proc.returncode == 0 and m:
-                return m.group(1).split(), f"{exe.name} --version"
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+    info = query_cp2k_binary_info(exe)
+    if info.get("cp2k_flags") is not None:
+        return list(info["cp2k_flags"]), f"{exe.name} --version"
 
     # Fallback: infer from CMakeCache.txt (read-only approximation before first build)
     inferred: List[str] = ["omp"]
@@ -5081,6 +5074,20 @@ def collect_benchmark_provenance(
 
     cp2k_exe = target_binary_path(build, "cp2k-bin")
     bin_fp = _fingerprint_binary(cp2k_exe)
+    bin_info = query_cp2k_binary_info(cp2k_exe)
+    binary_git_rev = bin_info.get("git_revision")
+    binary_matches_head = binary_revisions_match(binary_git_rev, git_head)
+
+    shlib_fp: Dict[str, Any] = {}
+    for shlib_cand in (
+        build.build_dir / "src" / "libcp2k.so",
+        build.build_dir / "src" / "libcp2k.dylib",
+        build.build_dir / "lib" / "libcp2k.so",
+        build.build_dir / "lib" / "libcp2k.dylib",
+    ):
+        if shlib_cand.is_file():
+            shlib_fp = _fingerprint_binary(shlib_cand.resolve())
+            break
 
     relevant_runtime_env: Dict[str, str] = {}
     merged_env = {**os.environ, **(env_overrides or {})}
@@ -5100,7 +5107,11 @@ def collect_benchmark_provenance(
         "repo": str(repo.resolve()),
         "git_branch": git_branch,
         "git_head": git_head,
+        "worktree_git_head": git_head,
         "git_dirty": git_dirty,
+        "binary_git_revision": binary_git_rev,
+        "binary_cp2k_version": bin_info.get("cp2k_version"),
+        "binary_matches_worktree_head": binary_matches_head,
         "build_dir": str(build.build_dir.resolve()),
         "build_type": build.build_type,
         "cp2k_ext": build.cp2k_ext,
@@ -5112,6 +5123,8 @@ def collect_benchmark_provenance(
         "cp2k_flags": sorted(build.cp2k_flags or []),
         "binary_fingerprint": bin_fp.get("sha256") or bin_fp.get("sampled_sha256"),
         "binary_size": bin_fp.get("size"),
+        "shared_lib_fingerprint": shlib_fp.get("sha256") or shlib_fp.get("sampled_sha256"),
+        "shared_lib_size": shlib_fp.get("size"),
         "profile": profile,
         "level": level,
         "input_path": str(input_path.resolve()),
@@ -5163,6 +5176,12 @@ def save_benchmark_baseline(
         raise RuntimeError(
             "Refusing to save baseline from a dirty worktree (uncommitted changes present). "
             "Commit changes first or pass --allow-dirty explicitly."
+        )
+    if prov.get("binary_matches_worktree_head") is False and not allow_dirty:
+        raise RuntimeError(
+            f"Refusing to save baseline: executed binary revision ({prov.get('binary_git_revision')}) "
+            f"differs from worktree HEAD ({prov.get('worktree_git_head') or prov.get('git_head')}). "
+            "Rebuild cp2k-bin first (e.g. --build) or pass --allow-dirty explicitly."
         )
     bdir = _baselines_dir(shared_dir)
     bdir.mkdir(parents=True, exist_ok=True)
@@ -5258,39 +5277,27 @@ def compare_benchmark_payloads(
     label_a: str = "A",
     label_b: str = "B",
     energy_tol: float = 1e-8,
+    vary: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     prov_a = payload_a.get("provenance", {})
     prov_b = payload_b.get("provenance", {})
+    varied_dims = sorted(normalize_vary_dimensions(vary))
     warnings: List[str] = []
 
-    if (payload_a.get("profile"), payload_a.get("level")) != (
-        payload_b.get("profile"),
-        payload_b.get("level"),
-    ):
-        warnings.append(
-            f"Profile/level differs: {payload_a.get('profile')}.{payload_a.get('level')} "
-            f"vs {payload_b.get('profile')}.{payload_b.get('level')}"
-        )
-    if (
-        prov_a.get("input_sha256")
-        and prov_b.get("input_sha256")
-        and prov_a["input_sha256"] != prov_b["input_sha256"]
-    ):
-        warnings.append("Input file SHA-256 differs between A and B (not identical workload).")
-    if prov_a.get("build_type") and prov_b.get("build_type") and prov_a["build_type"] != prov_b["build_type"]:
-        warnings.append(
-            f"CMake build_type differs: {prov_a['build_type']} vs {prov_b['build_type']}"
-        )
-    if prov_a.get("host") and prov_b.get("host") and prov_a["host"] != prov_b["host"]:
-        warnings.append(f"Host differs: {prov_a['host']} vs {prov_b['host']}")
-    if prov_a.get("cpu_model") and prov_b.get("cpu_model") and prov_a["cpu_model"] != prov_b["cpu_model"]:
-        warnings.append(f"CPU model differs: {prov_a['cpu_model']} vs {prov_b['cpu_model']}")
-    if prov_a.get("mpiexec") and prov_b.get("mpiexec") and prov_a["mpiexec"] != prov_b["mpiexec"]:
-        warnings.append(f"MPI launcher differs: {prov_a['mpiexec']} vs {prov_b['mpiexec']}")
     if prov_a.get("git_dirty"):
         warnings.append(f"{label_a} was measured on a dirty git worktree.")
     if prov_b.get("git_dirty"):
         warnings.append(f"{label_b} was measured on a dirty git worktree.")
+    if prov_a.get("binary_matches_worktree_head") is False:
+        warnings.append(
+            f"{label_a} executed binary revision ({prov_a.get('binary_git_revision')}) differs "
+            f"from worktree HEAD ({prov_a.get('worktree_git_head') or prov_a.get('git_head')})."
+        )
+    if prov_b.get("binary_matches_worktree_head") is False:
+        warnings.append(
+            f"{label_b} executed binary revision ({prov_b.get('binary_git_revision')}) differs "
+            f"from worktree HEAD ({prov_b.get('worktree_git_head') or prov_b.get('git_head')})."
+        )
 
     map_a = {
         (int(item["ranks"]), int(item["threads"])): item
@@ -5304,8 +5311,6 @@ def compare_benchmark_payloads(
     }
 
     common_keys = sorted(set(map_a.keys()) & set(map_b.keys()))
-    if not common_keys:
-        warnings.append("No matching (ranks, threads) configurations found between A and B.")
 
     points: List[Dict[str, Any]] = []
     for r, t in common_keys:
@@ -5361,6 +5366,7 @@ def compare_benchmark_payloads(
         payload_b,
         points,
         energy_tol=energy_tol,
+        vary=varied_dims,
     )
     for w in extra_warnings:
         if w not in warnings:
@@ -5370,6 +5376,7 @@ def compare_benchmark_payloads(
         "label_A": label_a,
         "label_B": label_b,
         "comparable": len(warnings) == 0 and len(points) > 0,
+        "varied_dimensions": varied_dims,
         "comparability": comparability,
         "warnings": warnings,
         "provenance_A": prov_a,
@@ -5378,14 +5385,24 @@ def compare_benchmark_payloads(
     }
 
 
+def _format_prov_rev(prov: Dict[str, Any]) -> str:
+    head = prov.get("worktree_git_head") or prov.get("git_head", "?")
+    bin_rev = prov.get("binary_git_revision")
+    if bin_rev and prov.get("binary_matches_worktree_head") is False:
+        return f"binary={bin_rev}, worktree={head}"
+    if bin_rev:
+        return str(bin_rev)
+    return str(head)
+
+
 def render_benchmark_comparison(cmp_data: Dict[str, Any]) -> str:
     pa = cmp_data.get("provenance_A", {})
     pb = cmp_data.get("provenance_B", {})
     lines = [
         f"=== Benchmark Comparison: {cmp_data['label_A']} (A) vs {cmp_data['label_B']} (B) ===",
-        f"A: {pa.get('worktree', '?')} ({pa.get('git_branch', '?')} @ {pa.get('git_head', '?')}, "
+        f"A: {pa.get('worktree', '?')} ({pa.get('git_branch', '?')} @ {_format_prov_rev(pa)}, "
         f"{pa.get('build_type', '?')}, dirty={pa.get('git_dirty', False)})",
-        f"B: {pb.get('worktree', '?')} ({pb.get('git_branch', '?')} @ {pb.get('git_head', '?')}, "
+        f"B: {pb.get('worktree', '?')} ({pb.get('git_branch', '?')} @ {_format_prov_rev(pb)}, "
         f"{pb.get('build_type', '?')}, dirty={pb.get('git_dirty', False)})",
     ]
     if cmp_data.get("comparability"):
@@ -5436,6 +5453,7 @@ def cmd_compare(
         data_b,
         label_a=args.ref_a,
         label_b=args.ref_b,
+        vary=getattr(args, "vary", None),
     )
     cmp_data["path_A"] = str(path_a)
     cmp_data["path_B"] = str(path_b)
@@ -5925,7 +5943,8 @@ def cmd_bench(
             baseline_data,
             summary_payload,
             label_a=args.baseline,
-            label_b=f"{provenance['worktree']} ({provenance['git_head']})",
+            label_b=f"{provenance['worktree']} ({provenance.get('binary_git_revision') or provenance['git_head']})",
+            vary=getattr(args, "vary", None),
         )
         summary_payload["baseline_comparison"] = baseline_cmp
 
@@ -6816,6 +6835,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compare benchmark result against a saved baseline name in shared/baselines/ or result.json path",
     )
     p_bench.add_argument(
+        "--vary",
+        action="append",
+        default=[],
+        metavar="DIM",
+        help="Declare an intentional comparison dimension for --baseline (e.g. build, flags, backend, topology, hardware, protocol)",
+    )
+    p_bench.add_argument(
         "--save-baseline",
         dest="save_baseline",
         metavar="NAME",
@@ -6859,6 +6885,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cmp.add_argument("ref_a", help="Baseline name in shared/baselines/ or path to result.json (A)")
     p_cmp.add_argument("ref_b", help="Baseline name in shared/baselines/ or path to result.json (B)")
+    p_cmp.add_argument(
+        "--vary",
+        action="append",
+        default=[],
+        metavar="DIM",
+        help="Declare an intentional comparison dimension (e.g. build, flags, backend, topology, hardware, protocol); other control variables remain strictly checked",
+    )
     p_cmp.add_argument("--json", action="store_true", help="Output comparison as JSON")
 
     p_prof = sub.add_parser(
