@@ -19,10 +19,20 @@ def _fmt_cmd(cmd: Sequence[str]) -> str:
 
 
 def default_mlir_env_dir(repo: Path) -> Path:
-    """Resolve the default external MLIR Pixi environment path outside git worktrees."""
-    if repo.name == "worktree" and repo.parent.parent.name == "source":
-        return (repo.parent.parent.parent / "dependencies" / "mlir-20-python").resolve()
-    return (repo.parent / "dependencies" / "mlir-20-python").resolve()
+    """Resolve the default external MLIR Pixi environment path outside the git checkout.
+
+    Reuses an existing ancestor `dependencies/` directory if present; otherwise defaults
+    to `<repo>/../dependencies/mlir-20-python` (overridable via `--mlir-env-dir`).
+    """
+    cur = repo.resolve().parent
+    while True:
+        cand_parent = cur / "dependencies"
+        if cand_parent.is_dir():
+            return (cand_parent / "mlir-20-python").resolve()
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return (repo.resolve().parent / "dependencies" / "mlir-20-python").resolve()
 
 
 def setup_mlir_pixi_env(
@@ -76,7 +86,7 @@ def build_configure_plan(
     profile_spec: Optional[Any] = None,
     build_type: Optional[str] = None,
     enable_mlir: Optional[bool] = None,
-    mlir_target: str = "auto",
+    mlir_target: Optional[str] = None,
     mlir_mcpu: str = "",
     mlir_python: Optional[str] = None,
     mlir_cache_dir: Optional[Path] = None,
@@ -87,8 +97,8 @@ def build_configure_plan(
     cc: Optional[str] = None,
     cxx: Optional[str] = None,
     fc: Optional[str] = None,
-    linker: str = "auto",
-    compiler_cache: str = "auto",
+    linker: Optional[str] = None,
+    compiler_cache: Optional[str] = None,
     extra_prefix_paths: Sequence[str] = (),
     extra_cmake_args: Sequence[str] = (),
     env: Optional[Mapping[str, str]] = None,
@@ -132,10 +142,11 @@ def build_configure_plan(
     if install_prefix is not None and (not already_configured or install_prefix_explicit):
         cmd.append(f"-DCMAKE_INSTALL_PREFIX={install_prefix.resolve()}")
 
-    # Forward linker/compiler-cache only when explicitly overridden (CMake already defaults to 'auto').
-    if linker and linker != "auto":
+    # Forward linker/compiler-cache whenever explicitly specified (including `--linker auto`
+    # on reconfigure to restore CMake's auto-selection); omit when None to preserve CMake/cache defaults.
+    if linker is not None:
         cmd.append(f"-DCP2K_LINKER={linker}")
-    if compiler_cache and compiler_cache != "auto":
+    if compiler_cache is not None:
         cmd.append(f"-DCP2K_COMPILER_CACHE={compiler_cache}")
 
     # Pass compilers only when explicitly overridden; otherwise let CMake use CC/CXX/FC and PATH.
@@ -175,7 +186,7 @@ def build_configure_plan(
             cmd.append(f"-D{cmake_var}={'ON' if val else 'OFF'}")
 
     if enable_mlir is True:
-        if mlir_target and mlir_target != "auto":
+        if mlir_target is not None:
             cmd.append(f"-DCP2K_MLIR_TARGET={mlir_target}")
         if mlir_mcpu:
             cmd.append(f"-DCP2K_MLIR_MCPU={mlir_mcpu}")
@@ -183,7 +194,7 @@ def build_configure_plan(
             cmd.append(f"-DCP2K_MLIR_PYTHON={mlir_python}")
         if mlir_cache_dir is not None:
             cmd.append(f"-DCP2K_MLIR_CACHE_DIR={mlir_cache_dir.resolve()}")
-        features_out["mlir_target"] = mlir_target
+        features_out["mlir_target"] = mlir_target or "auto"
         features_out["mlir_mcpu"] = mlir_mcpu or "portable"
 
     if profile_spec is not None:

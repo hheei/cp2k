@@ -2309,6 +2309,58 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             )
             self.assertNotEqual(p_qa.returncode, 0)
 
+        # 7. Explicit `--linker auto` on reconfigure passes -DCP2K_LINKER=auto (distinguished from omitted None)
+        reconf_reset = build_configure_plan(
+            self.repo, build_dir=self.bdir, linker="auto", compiler_cache="auto"
+        )
+        self.assertIn("-DCP2K_LINKER=auto", reconf_reset["command"])
+        self.assertIn("-DCP2K_COMPILER_CACHE=auto", reconf_reset["command"])
+
+        # 8. execution_topology reports UNKNOWN (not MATCH) when launcher/affinity metadata are missing
+        cmp_missing_topo = cp2k_dev.compare_benchmark_payloads(pa, pb)
+        self.assertEqual(cmp_missing_topo["comparability"]["execution_topology"]["status"], "UNKNOWN")
+
+        # 9. Single-source TOML: deleting a rule from project TOML removes it (no ghost Python table)
+        custom_toml = Path(self._tmp.name) / "minimal-cp2k-dev.toml"
+        custom_toml.write_text(
+            '[routing]\npath_rules = [["only_this/**", "custom"]]\n'
+            '[domains.custom]\ndescription = "custom"\n',
+            encoding="utf-8",
+        )
+        cfg_min = cp2k_dev.load_dev_config(
+            self.repo, explicit_config=str(custom_toml), no_local_config=True
+        )
+        self.assertEqual(cfg_min.path_domain_rules, (("only_this/**", "custom"),))
+        self.assertEqual(list(cfg_min.domains.keys()), ["custom"])
+
+        # 10. Pre-run provenance captures initial restart hash BEFORE CP2K mutates restart file
+        pre_restart = self.repo / "tests" / "QS" / "regtest-custom" / "live.restart"
+        pre_restart.write_text("INITIAL_STATE\n", encoding="utf-8")
+        pre_inp = self.repo / "tests" / "QS" / "regtest-custom" / "mutates_restart.inp"
+        pre_inp.write_text("RESTART_FILE_NAME live.restart\n", encoding="utf-8")
+        orig_exe = (self.bdir / "bin" / "cp2k.psmp").read_text(encoding="utf-8")
+        try:
+            _make_executable(
+                self.bdir / "bin" / "cp2k.psmp",
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print(' CP2K version 2026.2.1')\n"
+                "    print(' cp2kflags: omp')\n"
+                "    sys.exit(0)\n"
+                f"pathlib.Path({str(pre_restart)!r}).write_text('MUTATED_AFTER_RUN\\n', encoding='utf-8')\n"
+                "print(' ENERGY| Total FORCE_EVAL ( QS ) energy [hartree]: -1.0')\n",
+            )
+            import hashlib
+            expected_initial = hashlib.sha256(b"INITIAL_STATE\n").hexdigest()
+            r_pre = self._run_cli("run", str(pre_inp), "--ranks", "1", "--threads", "1", "--json")
+            self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+            pre_data = json.loads(r_pre.stdout)
+            self.assertEqual(pre_data["provenance"]["external_inputs"]["live.restart"], expected_initial)
+            self.assertEqual(pre_restart.read_text(encoding="utf-8"), "MUTATED_AFTER_RUN\n")
+        finally:
+            _make_executable(self.bdir / "bin" / "cp2k.psmp", orig_exe)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

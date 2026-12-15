@@ -552,14 +552,32 @@ def evaluate_comparability(
         topo_warns.append(
             f"CPU affinity count differs: {pa['affinity_cpus']} vs {pb['affinity_cpus']}"
         )
-    _record_dim(
-        "execution_topology",
-        topo_diffs,
-        topo_warns,
-        has_data=True,
-        match_detail="same MPI/OpenMP topology & launcher",
-        unknown_detail="missing topology metadata",
-    )
+    has_launcher = bool(pa.get("mpiexec") and pb.get("mpiexec"))
+    has_affinity = bool(pa.get("affinity_cpus") and pb.get("affinity_cpus"))
+    if topo_diffs:
+        _record_dim(
+            "execution_topology",
+            topo_diffs,
+            topo_warns,
+            has_data=True,
+            match_detail="",
+            unknown_detail="",
+        )
+    elif points and has_launcher and has_affinity:
+        dims["execution_topology"] = {
+            "status": "MATCH",
+            "detail": "same MPI/OpenMP topology, launcher & affinity",
+        }
+    elif points and has_launcher:
+        dims["execution_topology"] = {
+            "status": "MATCH",
+            "detail": "same (ranks, threads) & launcher (affinity_cpus unrecorded)",
+        }
+    else:
+        dims["execution_topology"] = {
+            "status": "UNKNOWN",
+            "detail": "missing launcher/affinity metadata",
+        }
 
     # 4. Build configuration
     bld_diffs: List[str] = []

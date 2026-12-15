@@ -142,7 +142,8 @@ CACHE_IGNORED_ENV_PREFIXES: Tuple[str, ...] = ("CP2K_DEV_",)
 
 
 # ======================================================================================
-# Maintainable Domain & Path Routing Table
+# Maintainable Domain & Path Routing Data Models
+# (Authoritative definitions live in tools/cp2k-dev.toml; no duplicated Python tables.)
 # ======================================================================================
 @dataclass(frozen=True)
 class DomainSpec:
@@ -157,360 +158,6 @@ class DomainSpec:
     quick_smoketest: bool = True
     runs_tools_tests: bool = False
 
-
-DOMAINS: Dict[str, DomainSpec] = {
-    "tric": DomainSpec(
-        name="tric",
-        description="Native TRIC C17 optimizer, Fortran interface, and Quickstep rollback",
-        quick_ctests=("tric_unit", "tric_golden"),
-        check_ctests=("tric_unit", "tric_golden"),
-        verify_ctests=("tric_unit", "tric_golden"),
-        quick_batches=("QS/regtest-tric",),
-        check_batches=("QS/regtest-tric",),
-        verify_batches=(
-            "UNIT/tric_unittest",
-            "QS/regtest-tric",
-            "Fist/regtest-opt",
-            "QS/regtest-cdft-hirshfeld",
-        ),
-        quick_smoketest=True,
-    ),
-    "vdw": DomainSpec(
-        name="vdw",
-        description="Dispersion / van der Waals corrections (D2/D3/D4/nonlocal)",
-        quick_batches=("QS/regtest-dft-vdw-corr-1",),
-        check_batches=(
-            "QS/regtest-dft-vdw-corr-1",
-            "QS/regtest-dft-vdw-corr-3",
-        ),
-        verify_batches=(
-            "QS/regtest-dft-vdw-corr-1",
-            "QS/regtest-dft-vdw-corr-2",
-            "QS/regtest-dft-vdw-corr-3",
-            "QS/regtest-dft-vdw-corr-4",
-            "DFTB/regtest-vdw",
-        ),
-        quick_smoketest=True,
-    ),
-    "mlir": DomainSpec(
-        name="mlir",
-        description="MLIR AOT compiler, schedules, and C/Fortran bridges",
-        quick_batches=("QS/regtest-dft-vdw-corr-1", "QS/regtest-gpw-2-1"),
-        check_batches=(
-            "QS/regtest-dft-vdw-corr-1",
-            "QS/regtest-dft-vdw-corr-3",
-            "QS/regtest-xc",
-            "QS/regtest-gpw-2-1",
-        ),
-        verify_batches=(
-            "QS/regtest-dft-vdw-corr-1",
-            "QS/regtest-dft-vdw-corr-3",
-            "QS/regtest-xc",
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-ot",
-        ),
-        quick_smoketest=True,
-    ),
-    "grid": DomainSpec(
-        name="grid",
-        description="Realspace grid collocate/integrate kernels and task lists",
-        quick_batches=("UNIT/grid_unittest",),
-        check_batches=(
-            "UNIT/grid_unittest",
-            "UNIT/realspace_grid_cube_unittest",
-            "QS/regtest-gpw-2-1",
-        ),
-        verify_batches=(
-            "UNIT/grid_unittest",
-            "UNIT/realspace_grid_cube_unittest",
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-gpw-2-2",
-            "QS/regtest-gpw-3",
-        ),
-        quick_smoketest=False,
-    ),
-    "fft": DomainSpec(
-        name="fft",
-        description="Plane-wave FFT backends, transforms, and PW grids",
-        quick_batches=("UNIT/realspace_grid_cube_unittest", "QS/regtest-gpw-2-1"),
-        check_batches=(
-            "UNIT/realspace_grid_cube_unittest",
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-ps-implicit-1-1",
-        ),
-        verify_batches=(
-            "UNIT/realspace_grid_cube_unittest",
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-gpw-2-2",
-            "QS/regtest-ps-implicit-1-1",
-            "QS/regtest-dft-vdw-corr-1",
-        ),
-        quick_smoketest=True,
-    ),
-    "xc": DomainSpec(
-        name="xc",
-        description="Exchange-correlation functionals and Libxc wrappers",
-        quick_batches=("QS/regtest-xc",),
-        check_batches=("QS/regtest-xc", "QS/regtest-gpw-2-1"),
-        verify_batches=(
-            "QS/regtest-xc",
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-dft-vdw-corr-1",
-            "QS/regtest-dft-vdw-corr-3",
-        ),
-        quick_smoketest=True,
-    ),
-    "fm": DomainSpec(
-        name="fm",
-        description="Full-matrix linear algebra, Cholesky, diagonalization, and Arnoldi",
-        quick_batches=(
-            "UNIT/orbital_transformation_matrices_unittest",
-            "QS/regtest-gpw-2-1",
-        ),
-        check_batches=(
-            "UNIT/orbital_transformation_matrices_unittest",
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-ot",
-        ),
-        verify_batches=(
-            "UNIT/orbital_transformation_matrices_unittest",
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-ot",
-            "QS/regtest-gpw-2-2",
-        ),
-        quick_smoketest=True,
-    ),
-    "implicit": DomainSpec(
-        name="implicit",
-        description="IMPLICIT Poisson solver, Dirichlet boundaries, and dielectric models",
-        quick_batches=("QS/regtest-ps-implicit-1-1",),
-        check_batches=(
-            "QS/regtest-ps-implicit-1-1",
-            "QS/regtest-ps-implicit-2-1",
-        ),
-        verify_batches=(
-            "QS/regtest-ps-implicit-1-1",
-            "QS/regtest-ps-implicit-1-2",
-            "QS/regtest-ps-implicit-1-3",
-            "QS/regtest-ps-implicit-2-1",
-            "QS/regtest-ps-implicit-2-2",
-            "QS/regtest-ps-implicit-2-3",
-            "UNIT/realspace_grid_cube_unittest",
-        ),
-        quick_smoketest=True,
-    ),
-    "cdft": DomainSpec(
-        name="cdft",
-        description="Constrained DFT and Hirshfeld weight functions",
-        quick_batches=("QS/regtest-cdft-hirshfeld",),
-        check_batches=(
-            "QS/regtest-cdft-1",
-            "QS/regtest-cdft-hirshfeld",
-            "QS/regtest-hirshfeld",
-        ),
-        verify_batches=(
-            "QS/regtest-cdft-1",
-            "QS/regtest-cdft-2",
-            "QS/regtest-cdft-3",
-            "QS/regtest-cdft-hirshfeld",
-            "QS/regtest-cdft-hirshfeld-2",
-            "QS/regtest-cdft-hirshfeld-3",
-            "QS/regtest-hirshfeld",
-            "UNIT/tric_unittest",
-        ),
-        quick_smoketest=True,
-    ),
-    "scf": DomainSpec(
-        name="scf",
-        description="Quickstep SCF, OT, outer SCF, mixing, and LS-SCF",
-        quick_batches=("QS/regtest-gpw-2-1",),
-        check_batches=(
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-ot",
-            "QS/regtest-gcscf",
-        ),
-        verify_batches=(
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-gpw-2-2",
-            "QS/regtest-ot",
-            "QS/regtest-ot-1",
-            "QS/regtest-gcscf",
-            "QS/regtest-dm-ls-scf-1",
-            "QS/regtest-cdft-1",
-            "UNIT/tric_unittest",
-        ),
-        quick_smoketest=True,
-    ),
-    "motion": DomainSpec(
-        name="motion",
-        description="Geometry and cell optimization drivers",
-        quick_batches=("Fist/regtest-opt", "QS/regtest-tric"),
-        check_batches=("Fist/regtest-opt", "QS/regtest-tric"),
-        verify_ctests=("tric_unit", "tric_golden"),
-        verify_batches=(
-            "UNIT/tric_unittest",
-            "QS/regtest-tric",
-            "Fist/regtest-opt",
-            "QS/regtest-gpw-2-1",
-        ),
-        quick_smoketest=True,
-    ),
-    "core": DomainSpec(
-        name="core",
-        description="Conservative fallback for core source, build system, or unmapped changes",
-        quick_ctests=("tric_unit", "tric_golden"),
-        check_ctests=("tric_unit", "tric_golden"),
-        verify_ctests=("tric_unit", "tric_golden"),
-        quick_batches=(
-            "UNIT/memory_utilities_unittest",
-            "UNIT/parallel_rng_types_unittest",
-            "QS/regtest-tric",
-            "QS/regtest-gpw-2-1",
-        ),
-        check_batches=(
-            "UNIT/memory_utilities_unittest",
-            "UNIT/parallel_rng_types_unittest",
-            "UNIT/realspace_grid_cube_unittest",
-            "QS/regtest-tric",
-            "QS/regtest-gpw-2-1",
-        ),
-        verify_batches=(
-            "UNIT/tric_unittest",
-            "UNIT/memory_utilities_unittest",
-            "UNIT/parallel_rng_types_unittest",
-            "UNIT/realspace_grid_cube_unittest",
-            "QS/regtest-tric",
-            "QS/regtest-gpw-2-1",
-            "QS/regtest-ps-implicit-1-1",
-            "QS/regtest-dft-vdw-corr-1",
-            "QS/regtest-cdft-hirshfeld",
-        ),
-        quick_smoketest=True,
-    ),
-    "tools": DomainSpec(
-        name="tools",
-        description="cp2k-dev CLI automated self-tests",
-        quick_smoketest=False,
-        runs_tools_tests=True,
-    ),
-}
-
-# Ordered glob rules mapping repository-relative POSIX paths to domain names.
-# A path may match multiple rules; unmatched non-doc paths fall back to "core".
-PATH_DOMAIN_RULES: Tuple[Tuple[str, str], ...] = (
-    # Tools self-tests & benchmark profiles
-    ("tools/cp2k-dev", "tools"),
-    ("tools/cp2k-dev.toml", "tools"),
-    ("tools/test_cp2k_dev.py", "tools"),
-    ("tools/benchmarks/*", "tools"),
-    ("tools/benchmarks/**", "tools"),
-    # MLIR compiler, schedules, and bridges
-    ("mlir/*", "mlir"),
-    ("mlir/**", "mlir"),
-    ("plugins/mlir*/*", "mlir"),
-    ("plugins/mlir*/**", "mlir"),
-    ("src/mlir/*", "mlir"),
-    ("src/mlir/**", "mlir"),
-    # TRIC
-    ("plugins/tric/*", "tric"),
-    ("plugins/tric/**", "tric"),
-    ("src/motion/tric_*", "tric"),
-    ("src/qs_tric_state.*", "tric"),
-    ("tests/QS/regtest-tric/*", "tric"),
-    ("tests/QS/regtest-tric/**", "tric"),
-    # vdW / Dispersion
-    ("src/qs_dispersion_*", "vdw"),
-    ("src/qs_dftb_dispersion.*", "vdw"),
-    ("src/uff_vdw_radii_table.*", "vdw"),
-    ("tests/QS/regtest-dft-vdw-corr-*", "vdw"),
-    ("tests/QS/regtest-dft-vdw-corr-*/**", "vdw"),
-    ("tests/QS/regtest-dft-d*", "vdw"),
-    ("tests/QS/regtest-dft-d*/**", "vdw"),
-    ("tests/DFTB/regtest-vdw/*", "vdw"),
-    ("tests/DFTB/regtest-vdw/**", "vdw"),
-    # Realspace grid collocate/integrate
-    ("src/grid/*", "grid"),
-    ("src/grid/**", "grid"),
-    ("src/pw/realspace_grid_*", "grid"),
-    ("src/pw/rs_pw_interface.*", "grid"),
-    ("src/qs_collocate_density.*", "grid"),
-    ("src/qs_integrate_potential*", "grid"),
-    # Plane-wave FFT & PW grids
-    ("src/pw/fft/*", "fft"),
-    ("src/pw/fft/**", "fft"),
-    ("src/pw/fft_tools.*", "fft"),
-    ("src/pw/pw_copy*", "fft"),
-    ("src/pw/pw_grid*", "fft"),
-    ("src/pw/pw_methods.*", "fft"),
-    ("src/pw/pw_types.*", "fft"),
-    ("src/pw/pw_fft_*", "fft"),
-    ("src/pw/pw_ops.*", "fft"),
-    ("src/pw/pw_c_api.*", "fft"),
-    ("src/pw/cp2k_pw_c_api.h", "fft"),
-    ("src/pw/pw_simd_transpose.*", "fft"),
-    # Exchange-correlation
-    ("src/xc/*", "xc"),
-    ("src/xc/**", "xc"),
-    ("src/qs_vxc.*", "xc"),
-    ("tests/QS/regtest-xc/*", "xc"),
-    ("tests/QS/regtest-xc/**", "xc"),
-    # Full-matrix linear algebra & Arnoldi
-    ("src/fm/*", "fm"),
-    ("src/fm/**", "fm"),
-    ("src/arnoldi/*", "fm"),
-    ("src/arnoldi/**", "fm"),
-    # IMPLICIT Poisson / Dirichlet / Dielectric
-    ("src/pw/ps_implicit_*", "implicit"),
-    ("src/pw/dirichlet_bc_*", "implicit"),
-    ("src/pw/dielectric_*", "implicit"),
-    ("src/pw/dct.*", "implicit"),
-    ("src/pw/pw_poisson_*", "implicit"),
-    ("src/pw_poisson_read_input.*", "implicit"),
-    ("src/input_cp2k_poisson.*", "implicit"),
-    ("tests/QS/regtest-ps-implicit-*", "implicit"),
-    ("tests/QS/regtest-ps-implicit-*/**", "implicit"),
-    # CDFT & Hirshfeld
-    ("src/qs_cdft_*", "cdft"),
-    ("src/mixed_cdft_*", "cdft"),
-    ("src/hirshfeld_*", "cdft"),
-    ("tests/QS/regtest-cdft-*", "cdft"),
-    ("tests/QS/regtest-cdft-*/**", "cdft"),
-    ("tests/QS/regtest-hirshfeld/*", "cdft"),
-    ("tests/QS/regtest-hirshfeld/**", "cdft"),
-    ("tests/QMMM/QS/regtest-cdft/*", "cdft"),
-    ("tests/QMMM/QS/regtest-cdft/**", "cdft"),
-    # SCF / OT / Mixing / Wavefunction history
-    ("src/ot/*", "scf"),
-    ("src/ot/**", "scf"),
-    ("src/preconditioner*", "scf"),
-    ("src/qs_scf*", "scf"),
-    ("src/qs_ot*", "scf"),
-    ("src/qs_outer_scf.*", "scf"),
-    ("src/outer_scf_control_types.*", "scf"),
-    ("src/scf_control_types.*", "scf"),
-    ("src/input_cp2k_scf.*", "scf"),
-    ("src/qs_diis*", "scf"),
-    ("src/qs_charge_mixing.*", "scf"),
-    ("src/qs_density_mixing_types.*", "scf"),
-    ("src/dm_ls_scf*", "scf"),
-    ("src/qs_wf_history_*", "scf"),
-    ("tests/QS/regtest-ot*", "scf"),
-    ("tests/QS/regtest-ot*/**", "scf"),
-    ("tests/QS/regtest-gcscf/*", "scf"),
-    ("tests/QS/regtest-gcscf/**", "scf"),
-    ("tests/QS/regtest-dm-ls-scf-*", "scf"),
-    ("tests/QS/regtest-dm-ls-scf-*/**", "scf"),
-    # Motion / Geo & Cell optimization
-    ("src/motion/geo_opt.*", "motion"),
-    ("src/motion/cell_opt*", "motion"),
-    ("src/motion/gopt_*", "motion"),
-    ("src/motion/bfgs_*", "motion"),
-    ("src/motion/cg_*", "motion"),
-    ("src/motion/cp_lbfgs*", "motion"),
-    ("src/start/input_cp2k_motion.*", "motion"),
-    ("tests/Fist/regtest-opt/*", "motion"),
-    ("tests/Fist/regtest-opt/**", "motion"),
-)
 
 CTEST_TO_CMAKE_TARGET: Dict[str, str] = {
     "tric_unit": "test_tric_unit",
@@ -529,22 +176,6 @@ DOC_ROOT_FILES: Set[str] = {
     ".gitattributes",
     ".git-blame-ignore-revs",
 }
-
-BUILTIN_DOC_ONLY_GLOBS: Tuple[str, ...] = (
-    "docs/**",
-    "mlir/**/*.md",
-    "mlir/**/*.rst",
-    "plugins/**/*.md",
-    "plugins/**/*.rst",
-    "tools/**/*.md",
-    "benchmarks/**/*.md",
-)
-
-BUILTIN_IGNORE_PATHS: Tuple[str, ...] = (
-    "tmp/**",
-    "graphify-out/**",
-    "**/graphify-out/**",
-)
 
 DEFAULT_AUTO_BASE_CANDIDATES: Tuple[str, ...] = ("main", "master", "@{upstream}")
 
@@ -601,65 +232,6 @@ class BuildProfileSpec:
     runtime_env: Dict[str, str] = field(default_factory=dict)
 
 
-BUILTIN_BUILD_PROFILES: Dict[str, BuildProfileSpec] = {
-    "release": BuildProfileSpec(
-        name="release",
-        description="Optimized release build (default development and performance testing)",
-        cmake_build_type="Release",
-    ),
-    "debug": BuildProfileSpec(
-        name="debug",
-        description="Debug symbols, assertions, and Fortran runtime checks (bounds, recursion)",
-        cmake_build_type="Debug",
-        c_flags=("-g", "-O1", "-fno-omit-frame-pointer"),
-        cxx_flags=("-g", "-O1", "-fno-omit-frame-pointer"),
-        fortran_flags=("-g", "-O1", "-fcheck=bounds,recursion", "-fbacktrace"),
-    ),
-    "sanitize": BuildProfileSpec(
-        name="sanitize",
-        description=(
-            "AddressSanitizer + UndefinedBehaviorSanitizer (~2x overhead; "
-            "MLIR AOT objects require separate LLVM sanitizer instrumentation)"
-        ),
-        cmake_build_type="RelWithDebInfo",
-        c_flags=(
-            "-O1",
-            "-g",
-            "-fno-omit-frame-pointer",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=undefined",
-        ),
-        cxx_flags=(
-            "-O1",
-            "-g",
-            "-fno-omit-frame-pointer",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=undefined",
-        ),
-        fortran_flags=(
-            "-O1",
-            "-g",
-            "-fno-omit-frame-pointer",
-            "-fsanitize=address,undefined",
-            "-fcheck=bounds",
-        ),
-        linker_flags=("-fsanitize=address,undefined",),
-        runtime_env={
-            "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:abort_on_error=1",
-            "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
-        },
-    ),
-    "profile": BuildProfileSpec(
-        name="profile",
-        description="Release optimization (-O3) with debug symbols and frame pointers for perf/line-level profiling",
-        cmake_build_type="RelWithDebInfo",
-        c_flags=("-O3", "-g", "-fno-omit-frame-pointer"),
-        cxx_flags=("-O3", "-g", "-fno-omit-frame-pointer"),
-        fortran_flags=("-O3", "-g", "-fno-omit-frame-pointer"),
-    ),
-}
-
-
 @dataclass
 class DevConfig:
     project_config_path: Optional[Path] = None
@@ -696,15 +268,12 @@ class DevConfig:
     benchmark_max_ranks: Optional[int] = None
     benchmark_profile_dirs: Tuple[str, ...] = ("tools/benchmarks",)
     benchmark_inline_profiles: Dict[str, Any] = field(default_factory=dict)
-    # Routing
-    domains: Dict[str, DomainSpec] = field(default_factory=lambda: dict(DOMAINS))
-    path_domain_rules: Tuple[Tuple[str, str], ...] = PATH_DOMAIN_RULES
-    doc_only_globs: Tuple[str, ...] = BUILTIN_DOC_ONLY_GLOBS
-    ignore_paths: Tuple[str, ...] = BUILTIN_IGNORE_PATHS
-    # Reusable on-demand build profiles
-    build_profiles: Dict[str, BuildProfileSpec] = field(
-        default_factory=lambda: dict(BUILTIN_BUILD_PROFILES)
-    )
+    # Routing & reusable build profiles (loaded authoritatively from tools/cp2k-dev.toml)
+    domains: Dict[str, DomainSpec] = field(default_factory=dict)
+    path_domain_rules: Tuple[Tuple[str, str], ...] = ()
+    doc_only_globs: Tuple[str, ...] = ()
+    ignore_paths: Tuple[str, ...] = ()
+    build_profiles: Dict[str, BuildProfileSpec] = field(default_factory=dict)
 
 
 @dataclass
@@ -1032,12 +601,20 @@ def _apply_config_table(cfg: DevConfig, data: Dict[str, Any], source: Path, laye
             globs = _parse_str_tuple_field(
                 routing_cfg["doc_only_globs"], "routing.doc_only_globs", source
             )
-            cfg.doc_only_globs = tuple(_dedup_ordered([*cfg.doc_only_globs, *globs]))
+            cfg.doc_only_globs = (
+                tuple(globs)
+                if layer == "project"
+                else tuple(_dedup_ordered([*cfg.doc_only_globs, *globs]))
+            )
         if "ignore_paths" in routing_cfg:
             ig = _parse_str_tuple_field(
                 routing_cfg["ignore_paths"], "routing.ignore_paths", source
             )
-            cfg.ignore_paths = tuple(_dedup_ordered([*cfg.ignore_paths, *ig]))
+            cfg.ignore_paths = (
+                tuple(ig)
+                if layer == "project"
+                else tuple(_dedup_ordered([*cfg.ignore_paths, *ig]))
+            )
         if "path_rules" in routing_cfg:
             raw_rules = routing_cfg["path_rules"]
             if not isinstance(raw_rules, list):
@@ -1053,7 +630,7 @@ def _apply_config_table(cfg: DevConfig, data: Dict[str, Any], source: Path, laye
                         f"Invalid routing.path_rules entry in {source}: {entry!r} (expected [glob, domain])"
                     )
                 parsed_rules.append((entry[0], entry[1]))
-            if routing_cfg.get("replace_path_rules"):
+            if layer == "project" or routing_cfg.get("replace_path_rules"):
                 cfg.path_domain_rules = tuple(parsed_rules)
             else:
                 merged: List[Tuple[str, str]] = []
@@ -1152,6 +729,11 @@ def load_dev_config(
         cfg.project_config_loaded = True
     elif proj_explicit:
         raise RuntimeError(f"Specified --config file not found: {proj_path}")
+    else:
+        raise RuntimeError(
+            f"Repository configuration not found: {proj_path}. "
+            "Ensure tools/cp2k-dev.toml is present in your checkout or pass --config <path>."
+        )
 
     if not no_local_config and (repo is not None or explicit_local_config or env_map.get("CP2K_DEV_LOCAL_CONFIG")):
         loc_explicit = explicit_local_config or env_map.get("CP2K_DEV_LOCAL_CONFIG")
@@ -1188,7 +770,7 @@ def resolve_resource_budget(
     mode: str = "test",
     env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    cfg = config or DevConfig()
+    cfg = config if config is not None else load_dev_config(repo, no_local_config=True)
     cpus = available_cpus()
 
     if cli_jobs is not None:
@@ -1291,7 +873,7 @@ def discover_shared_dir(
     script_path: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> Tuple[Optional[Path], str]:
-    """Locate shared/ directory (benchmarks, baselines, datasets) without host-specific paths."""
+    """Locate optional shared/ directory (explicit --shared-dir / CP2K_DEV_SHARED_DIR, or workspace sibling)."""
     env_map = env if env is not None else os.environ
     if explicit_shared_dir:
         p = Path(explicit_shared_dir).expanduser().resolve()
@@ -1306,40 +888,24 @@ def discover_shared_dir(
             raise RuntimeError(f"CP2K_DEV_SHARED_DIR does not exist: {p}")
         return p, "CP2K_DEV_SHARED_DIR"
 
-    # When invoked from an active worktree, check ancestor shared/ first so synthetic
-    # isolated workspaces in tests don't leak into an outer installation's shared/.
-    if repo is not None:
-        r = repo.resolve()
-        for cand, label in (
-            (r.parent.parent.parent / "shared", "auto (../../../shared)"),
-            (r.parent.parent / "shared", "auto (../../shared)"),
-            (r.parent / "shared", "auto (../shared)"),
-        ):
-            if cand.is_dir() and any(
-                (cand / sub).is_dir() for sub in ("benchmarks", "baselines", "datasets", "cp2k-dev")
-            ):
-                return cand.resolve(), label
+    def _is_shared_dir(cand: Path) -> bool:
+        return cand.is_dir() and any(
+            (cand / sub).is_dir() for sub in ("benchmarks", "baselines", "datasets", "cp2k-dev")
+        )
 
-    sp = (script_path or Path(__file__)).resolve()
-    script_parent = sp.parent.parent
-    if script_parent.is_dir():
-        if _is_cp2k_checkout(script_parent):
-            for cand, label in (
-                (script_parent.parent.parent.parent / "shared", "auto (script ../../../shared)"),
-                (script_parent.parent.parent / "shared", "auto (script ../../shared)"),
-                (script_parent.parent / "shared", "auto (script ../shared)"),
-            ):
-                if cand.is_dir() and any(
-                    (cand / sub).is_dir()
-                    for sub in ("benchmarks", "baselines", "datasets", "cp2k-dev")
-                ):
-                    return cand.resolve(), label
-        elif (
-            script_parent.name == "shared"
-            or (script_parent / "benchmarks").is_dir()
-            or (script_parent / "baselines").is_dir()
-        ):
-            return script_parent.resolve(), "auto (script shared/)"
+    # Optional multi-worktree convenience (`<root>/source/<variant>/worktree` -> `<root>/shared`)
+    anchor: Optional[Path] = repo.resolve() if repo is not None else None
+    if anchor is None:
+        sp_parent = (script_path or Path(__file__)).resolve().parent.parent
+        if _is_cp2k_checkout(sp_parent):
+            anchor = sp_parent
+        elif _is_shared_dir(sp_parent):
+            return sp_parent.resolve(), "auto (script shared/)"
+
+    if anchor is not None and anchor.name == "worktree":
+        cand = anchor.parent.parent.parent / "shared"
+        if _is_shared_dir(cand):
+            return cand.resolve(), "auto (workspace shared/)"
 
     return None, "none"
 
@@ -2724,7 +2290,7 @@ def collect_git_changes(
     *,
     auto_base_mode: Optional[str] = None,
     auto_base_candidates: Sequence[str] = DEFAULT_AUTO_BASE_CANDIDATES,
-    ignore_paths: Sequence[str] = BUILTIN_IGNORE_PATHS,
+    ignore_paths: Sequence[str] = ("tmp/**",),
     config: Optional[DevConfig] = None,
 ) -> GitChanges:
     if config is not None:
@@ -2911,7 +2477,7 @@ def evaluate_requirements(
 # Routing & Planning
 # ======================================================================================
 def is_doc_only_path(
-    path: str, doc_only_globs: Sequence[str] = BUILTIN_DOC_ONLY_GLOBS
+    path: str, doc_only_globs: Sequence[str] = ()
 ) -> bool:
     p = normalize_relpath(path)
     name = Path(p).name
@@ -3043,7 +2609,7 @@ def build_plan(
     num_gpus: Optional[int] = None,
     config: Optional[DevConfig] = None,
 ) -> Plan:
-    cfg = config or DevConfig()
+    cfg = config if config is not None else load_dev_config(repo, no_local_config=True)
     domains_map = cfg.domains
     path_rules = cfg.path_domain_rules
     doc_globs = cfg.doc_only_globs
@@ -3510,7 +3076,7 @@ def render_status(
     config: Optional[DevConfig] = None,
     budget: Optional[Dict[str, Any]] = None,
 ) -> str:
-    cfg = config or DevConfig()
+    cfg = config if config is not None else load_dev_config(repo, no_local_config=True)
     bin_dir = build.bin_dir or (build.build_dir / "bin")
     key_bins = {
         f"cp2k.{build.cp2k_ext}": (bin_dir / f"cp2k.{build.cp2k_ext}").is_file(),
@@ -4954,7 +4520,7 @@ def discover_benchmark_profiles(
     *,
     shared_dir: Optional[Path] = None,
 ) -> Dict[str, BenchmarkProfile]:
-    cfg = config or DevConfig()
+    cfg = config if config is not None else load_dev_config(repo, no_local_config=True)
     profiles: Dict[str, BenchmarkProfile] = {}
 
     search_dirs: List[Path] = []
@@ -5735,6 +5301,20 @@ def cmd_bench(
     if baseline_path:
         print(f"Baseline:{baseline_path}", file=log_stream, flush=True)
 
+    # Capture pre-run provenance BEFORE CP2K executes (so binary identity, input hash,
+    # and initial restart files reflect what the calculation actually started with).
+    provenance: Dict[str, Any] = {}
+    if not args.dry_run:
+        provenance = collect_benchmark_provenance(
+            repo,
+            build,
+            input_path,
+            profile=prof.name,
+            level=level,
+            env_overrides=base_env,
+            config=config,
+        )
+
     grid_results: List[Dict[str, Any]] = []
     for r in ranks_list:
         for t in threads_list:
@@ -5918,15 +5498,6 @@ def cmd_bench(
                 }
                 grid_results.append(entry)
 
-    provenance = collect_benchmark_provenance(
-        repo,
-        build,
-        input_path,
-        profile=prof.name,
-        level=level,
-        env_overrides=base_env,
-        config=config,
-    )
     summary_payload: Dict[str, Any] = {
         "schema": BENCH_SCHEMA_VERSION,
         "profile": prof.name,
@@ -6522,14 +6093,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument(
         "--linker",
         choices=("auto", "default", "mold", "lld", "gold", "bfd"),
-        default="auto",
-        help="Linker strategy passed to CP2K_LINKER (default: auto)",
+        default=None,
+        help="Explicitly set CP2K_LINKER (omit to preserve CMake/cached default)",
     )
     p_cfg.add_argument(
         "--compiler-cache",
         choices=("auto", "ON", "OFF"),
-        default="auto",
-        help="C/C++ compiler cache launcher strategy (default: auto)",
+        default=None,
+        help="Explicitly set CP2K_COMPILER_CACHE (omit to preserve CMake/cached default)",
     )
     p_cfg.add_argument(
         "--mlir",
@@ -6539,9 +6110,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cfg.add_argument(
         "--mlir-target",
-        default="auto",
+        default=None,
         choices=("auto", "x86_avx512", "x86_avx2", "arm_sve"),
-        help="Schedule Library target (default: auto)",
+        help="Explicitly set CP2K_MLIR_TARGET (omit to preserve CMake/cached default)",
     )
     p_cfg.add_argument("--mlir-mcpu", default="", help="Optional LLVM -mcpu override (empty = portable ISA)")
     p_cfg.add_argument("--mlir-python", help="Explicit Python interpreter providing mlir.ir bindings")
@@ -7592,6 +7163,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             input_path = resolve_input_path(repo, args.input, extra_roots=extra_roots)
             extra_cp2k = [*list(args.cp2k_args or []), *passthrough_args]
             extra_env = parse_env_assignments(args.env)
+            # Capture pre-run provenance BEFORE CP2K executes (so binary identity, input hash,
+            # and initial restart files reflect what the run actually started with).
+            run_prov: Optional[Dict[str, Any]] = None
+            if not args.dry_run:
+                run_prov = collect_benchmark_provenance(
+                    repo,
+                    build,
+                    input_path,
+                    profile="run",
+                    level="single",
+                    env_overrides=extra_env,
+                    config=config,
+                    ranks=mpiranks,
+                    threads=ompthreads,
+                    build_profile=active_build_profile.name if active_build_profile else None,
+                    data_dir=Path(args.data_dir) if args.data_dir else None,
+                )
             try:
                 res = run_cp2k_input(
                     repo,
@@ -7621,22 +7209,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
                 return EXIT_LOCK_BUSY
 
-            run_prov: Optional[Dict[str, Any]] = None
             prov_file: Optional[Path] = None
-            if not args.dry_run:
-                run_prov = collect_benchmark_provenance(
-                    repo,
-                    build,
-                    input_path,
-                    profile="run",
-                    level="single",
-                    env_overrides=res.env_overrides,
-                    config=config,
-                    ranks=res.ranks,
-                    threads=res.threads,
-                    build_profile=active_build_profile.name if active_build_profile else None,
-                    data_dir=Path(args.data_dir) if args.data_dir else None,
-                )
+            if not args.dry_run and run_prov is not None:
+                if args.build:
+                    # Refresh binary identity only when --build rebuilt cp2k-bin just prior to run.
+                    cp2k_exe = target_binary_path(build, "cp2k-bin")
+                    bin_fp = _fingerprint_binary(cp2k_exe)
+                    bin_info = query_cp2k_binary_info(cp2k_exe)
+                    run_prov["binary_fingerprint"] = bin_fp.get("sha256") or bin_fp.get("sampled_sha256")
+                    run_prov["binary_git_revision"] = bin_info.get("git_revision")
+                    run_prov["binary_matches_worktree_head"] = binary_revisions_match(
+                        bin_info.get("git_revision"), run_prov.get("worktree_git_head")
+                    )
                 prov_file = write_run_provenance(
                     res.workdir,
                     run_prov,
