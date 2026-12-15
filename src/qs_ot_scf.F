@@ -39,6 +39,11 @@ MODULE qs_ot_scf
                                               qs_ot_get_orbitals_ref,&
                                               qs_ot_get_p
    USE qs_ot_minimizer,                 ONLY: ot_mini
+#if defined(__MLIR_PILOT)
+   USE qs_ot_mlir,                      ONLY: ot_mlir_session_init,&
+                                              ot_mlir_session_is_active,&
+                                              ot_mlir_update_orbitals
+#endif
    USE qs_ot_types,                     ONLY: ot_readwrite_input,&
                                               qs_ot_allocate,&
                                               qs_ot_destroy,&
@@ -135,6 +140,9 @@ CONTAINS
       CHARACTER(len=*), PARAMETER                        :: routineN = 'ot_scf_mini'
 
       INTEGER                                            :: handle, ispin, k, n, nspin
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: mlir_active, mlir_handled
+#endif
       REAL(KIND=dp)                                      :: ener_nondiag, trace
       TYPE(cp_1d_r_p_type), ALLOCATABLE, DIMENSION(:)    :: expectation_values, occupation_numbers, &
                                                             scaling_factor
@@ -256,6 +264,33 @@ CONTAINS
       ! this is kind of a hack so far (costly memory wise), we locally recreate the scaled matrix_hc, and
       ! use it in the following, eventually, as occupations numbers get more integrated, it should become possible
       ! to remove this.
+#if defined(__MLIR_PILOT)
+      mlir_active = ot_mlir_session_is_active(qs_ot_env(1)) .AND. &
+                    (.NOT. qs_ot_env(1)%settings%do_rotation) .AND. &
+                    (.NOT. qs_ot_env(1)%settings%do_ener) .AND. &
+                    (.NOT. qs_ot_env(1)%settings%add_nondiag_energy) .AND. &
+                    (.NOT. qs_ot_env(1)%restricted)
+      IF (mlir_active) THEN
+         DO ispin = 1, SIZE(matrix_dedc)
+            IF (qs_ot_env(1)%settings%occupation_preconditioner) THEN
+               scaling_factor(ispin)%array = 2.0_dp
+            END IF
+         END DO
+         qs_ot_env(1)%etotal = energy + ener_nondiag
+         CALL ot_mini(qs_ot_env, matrix_dedc, scaling_factor=scaling_factor)
+         delta = qs_ot_env(1)%delta
+         energy_only = qs_ot_env(1)%energy_only
+         CALL ot_mlir_update_orbitals(qs_ot_env, mlir_handled)
+         CPASSERT(mlir_handled)
+         DO ispin = 1, SIZE(scaling_factor)
+            DEALLOCATE (scaling_factor(ispin)%array)
+         END DO
+         DEALLOCATE (scaling_factor)
+         DEALLOCATE (occupation_numbers)
+         CALL timestop(handle)
+         RETURN
+      END IF
+#endif
       ALLOCATE (matrix_dedc_scaled(SIZE(matrix_dedc)))
       DO ispin = 1, SIZE(matrix_dedc)
          ALLOCATE (matrix_dedc_scaled(ispin)%matrix)
@@ -357,6 +392,9 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, k, n, nspin
       LOGICAL                                            :: is_equal
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: mlir_ok
+#endif
       TYPE(cp_fm_type), POINTER                          :: mo_coeff_fm
       TYPE(dbcsr_type), POINTER                          :: mo_coeff
 
@@ -433,6 +471,9 @@ CONTAINS
          END SELECT
 
       END DO
+#if defined(__MLIR_PILOT)
+      CALL ot_mlir_session_init(qs_ot_env, mo_array, matrix_s, mlir_ok)
+#endif
       CALL timestop(handle)
    END SUBROUTINE ot_scf_init
 

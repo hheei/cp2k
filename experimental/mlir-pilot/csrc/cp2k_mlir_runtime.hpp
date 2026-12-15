@@ -93,6 +93,9 @@ inline void parallel_tile(int64_t n, int64_t min_chunks_par, TileFn &&tile_fn,
 template <class T> class AlignedBuf {
 public:
   AlignedBuf() = default;
+  explicit AlignedBuf(size_t count, bool zero = false) noexcept {
+    allocate(count, zero);
+  }
   ~AlignedBuf() { reset(); }
   AlignedBuf(const AlignedBuf &) = delete;
   AlignedBuf &operator=(const AlignedBuf &) = delete;
@@ -124,6 +127,13 @@ public:
     return true;
   }
 
+  bool ensure(size_t count) noexcept {
+    if (!ptr_ || len_ < count) return allocate(count, false);
+    return true;
+  }
+
+  T &operator[](size_t idx) noexcept { return ptr_[idx]; }
+  const T &operator[](size_t idx) const noexcept { return ptr_[idx]; }
   T *data() noexcept { return ptr_; }
   const T *data() const noexcept { return ptr_; }
   size_t size() const noexcept { return len_; }

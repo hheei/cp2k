@@ -77,6 +77,24 @@ void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
     double *zk, double *vrho, double *vsigma,
     cp2k_mlir_xc_gga_fallback_fn fallback_fn);
 
+/* Region 7: Built-in PBE (orig/rev/sol) RKS & UKS zero-libm MLIR drivers
+ * for grad_deriv in {0, 1, -1} (accumulating into e_0, e_rho*, e_ndrho*). */
+void cp2k_mlir_xc_pbe_lda(
+    int64_t n, int32_t grad_deriv,
+    double eps_rho, double kappa, double beta, double mu,
+    double scale_ex, double scale_ec,
+    const double *rho, const double *norm_drho,
+    double *e_0, double *e_rho, double *e_ndrho);
+
+void cp2k_mlir_xc_pbe_lsd(
+    int64_t n, int32_t grad_deriv,
+    double eps_rho, double kappa, double beta, double mu,
+    double scale_ex, double scale_ec,
+    const double *rhoa, const double *rhob,
+    const double *norm_drho, const double *norm_drhoa, const double *norm_drhob,
+    double *e_0, double *e_ra, double *e_rb,
+    double *e_ndr, double *e_ndra, double *e_ndrb);
+
 #ifdef __cplusplus
 }
 #endif

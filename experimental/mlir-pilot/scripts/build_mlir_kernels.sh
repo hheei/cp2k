@@ -10,8 +10,11 @@ PILOT_DIR="$(dirname "$SCRIPT_DIR")"
 LIB_DIR="$PILOT_DIR/schedule-library"
 GEN_VDW_PY="$LIB_DIR/generators/gen_vdw_payloads.py"
 GEN_XC_PY="$LIB_DIR/generators/gen_xc_payloads.py"
+GEN_PBE_PY="$LIB_DIR/generators/gen_pbe_payloads.py"
 GEN_GRID_PY="$LIB_DIR/generators/gen_grid_payloads.py"
 GEN_PW_PY="$LIB_DIR/generators/gen_pw_payloads.py"
+GEN_OT_PY="$LIB_DIR/generators/gen_ot_payloads.py"
+GEN_CORE_PY="$LIB_DIR/generators/gen_core_payloads.py"
 IR_DIR="${1:-$PILOT_DIR/ir}"
 MCPU="${MCPU:-native}"
 TARGET="${TARGET:-x86_avx512}"
@@ -46,7 +49,10 @@ GEN_DIR="$IR_DIR/gen_payloads"
 mkdir -p "$IR_DIR" "$GEN_DIR"
 PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_VDW_PY"  --out-dir "$GEN_DIR" --payload all
 PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_XC_PY"   --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_PBE_PY"  --out-dir "$GEN_DIR" --payload all
 PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_PW_PY"   --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_OT_PY"   --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_CORE_PY" --out-dir "$GEN_DIR" --payload all
 PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_GRID_PY" --out-dir "$GEN_DIR" --payload all --vf "$TARGET_VF"
 HOST_TRIPLE="${TARGET_TRIPLE:-}"
 if [[ -z "$HOST_TRIPLE" && "$TARGET" == x86_* ]]; then
@@ -108,9 +114,12 @@ build_sched_lib_obj "vdw_energy_packed" "cpu_compute_bound" "vdw_energy_mlir.o"
 build_sched_lib_obj "vdw_q0_kernels"    "cpu_memory_bound"  "vdw_q0_kernels_mlir.o"
 build_sched_lib_obj "xc_gga_kernels"    "cpu_memory_bound"  "xc_gga_kernels_mlir.o"
 build_sched_lib_obj "xc_libxc_kernels"  "cpu_memory_bound"  "xc_libxc_kernels_mlir.o"
+build_sched_lib_obj "xc_pbe_kernels"    "cpu_memory_bound"  "xc_pbe_kernels_mlir.o"
 build_sched_lib_obj "grid_move_center"  "cpu_masked_span"   "grid_move_center_mlir.o"
 build_sched_lib_obj "grid_collocate"    "cpu_masked_span"   "grid_collocate_mlir.o"
 build_sched_lib_obj "grid_integrate"    "cpu_masked_span"   "grid_integrate_mlir.o"
 build_sched_lib_obj "pw_kernels"        "cpu_memory_bound"  "pw_kernels_mlir.o"
+build_sched_lib_obj "ot_kernels"        "cpu_memory_bound"  "ot_kernels_mlir.o"
+build_sched_lib_obj "core_kernels"      "cpu_memory_bound"  "core_kernels_mlir.o"
 
-echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_q0_kernels_mlir.o, xc_gga_kernels_mlir.o, xc_libxc_kernels_mlir.o, grid_move_center_mlir.o, grid_collocate_mlir.o, grid_integrate_mlir.o, pw_kernels_mlir.o"
+echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_q0_kernels_mlir.o, xc_gga_kernels_mlir.o, xc_libxc_kernels_mlir.o, xc_pbe_kernels_mlir.o, grid_move_center_mlir.o, grid_collocate_mlir.o, grid_integrate_mlir.o, pw_kernels_mlir.o, ot_kernels_mlir.o, core_kernels_mlir.o"

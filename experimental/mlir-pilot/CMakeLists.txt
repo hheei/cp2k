@@ -23,10 +23,13 @@ set(_mlir_objs
     "${_mlir_ir_dir}/vdw_q0_kernels_mlir.o"
     "${_mlir_ir_dir}/xc_gga_kernels_mlir.o"
     "${_mlir_ir_dir}/xc_libxc_kernels_mlir.o"
+    "${_mlir_ir_dir}/xc_pbe_kernels_mlir.o"
     "${_mlir_ir_dir}/grid_move_center_mlir.o"
     "${_mlir_ir_dir}/grid_collocate_mlir.o"
     "${_mlir_ir_dir}/grid_integrate_mlir.o"
     "${_mlir_ir_dir}/pw_kernels_mlir.o"
+    "${_mlir_ir_dir}/ot_kernels_mlir.o"
+    "${_mlir_ir_dir}/core_kernels_mlir.o"
 )
 set(_mlir_build_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_mlir_kernels.sh")
 set(_mlir_deps
@@ -35,8 +38,11 @@ set(_mlir_deps
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/mlir_math_ops.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_vdw_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_xc_payloads.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_pbe_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_grid_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_pw_payloads.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_ot_payloads.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_core_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/multi_consumer_fusion.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/producer_consumer_fusion.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/register_tiling.mlir"
@@ -59,7 +65,7 @@ add_custom_command(
           "MCPU=${CP2K_MLIR_PILOT_MCPU}"
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
   DEPENDS ${_mlir_deps}
-  COMMENT "AOT compiling MLIR Regions 1-5 (vdW + XC + Grid + PW) kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
+  COMMENT "AOT compiling MLIR Regions 1-8 (vdW + XC + PBE + Grid + PW + OT + Core) kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
   VERBATIM
 )
 
@@ -75,6 +81,8 @@ add_library(mlir_pilot STATIC
   csrc/cp2k_mlir_xc_bridge.cpp
   csrc/cp2k_mlir_grid_bridge.cpp
   csrc/cp2k_mlir_pw.cpp
+  csrc/cp2k_mlir_ot.cpp
+  csrc/cp2k_mlir_core.cpp
   ${_mlir_objs}
 )
 add_library(cp2k::mlir_pilot ALIAS mlir_pilot)
@@ -99,6 +107,11 @@ if(TARGET OpenMP::OpenMP_CXX)
   target_link_libraries(mlir_pilot PRIVATE OpenMP::OpenMP_CXX)
 elseif(TARGET OpenMP::OpenMP_C)
   target_link_libraries(mlir_pilot PRIVATE OpenMP::OpenMP_C)
+endif()
+
+if(CP2K_USE_MPI AND TARGET MPI::MPI_CXX)
+  target_compile_definitions(mlir_pilot PRIVATE __parallel)
+  target_link_libraries(mlir_pilot PRIVATE MPI::MPI_CXX)
 endif()
 
 if(CP2K_USE_FFTW3_)

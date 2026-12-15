@@ -1,0 +1,2272 @@
+{
+  "h2o64_pbe_md5": {
+    "16x1T": {
+      "median_s": {
+        "OFF": 23.5745,
+        "R1": 19.713,
+        "R2": 15.3735
+      },
+      "reps_s": {
+        "OFF": [
+          23.316,
+          23.833
+        ],
+        "R1": [
+          19.672,
+          19.754
+        ],
+        "R2": [
+          15.661,
+          15.086
+        ]
+      },
+      "speedup_r2_vs_off": 1.5334504179269524,
+      "speedup_r2_vs_r1": 1.2822714411162066,
+      "speedup_r1_vs_off": 1.1958859635773347,
+      "peak_mib": {
+        "OFF": 295.0,
+        "R1": 295.0,
+        "R2": 344.0
+      },
+      "max_dE_Ha": 1.6720255189284217e-06,
+      "max_dF_Ha_bohr": -1.0,
+      "timings": {
+        "OFF": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.004,
+            "tot_max": 23.833
+          },
+          "scf_env_do_scf": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 20.305
+          },
+          "ot_scf_mini": {
+            "calls": 56,
+            "self_max": 0.001,
+            "tot_max": 3.167
+          },
+          "make_preconditioner": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 1.943
+          },
+          "qs_ot_get_p": {
+            "calls": 62,
+            "self_max": 0.0,
+            "tot_max": 0.409
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 62,
+            "self_max": 0.006,
+            "tot_max": 11.705
+          },
+          "xc_vxc_pw_create": {
+            "calls": 62,
+            "self_max": 0.07,
+            "tot_max": 5.185
+          },
+          "pbe_lda_eval": {
+            "calls": 62,
+            "self_max": 0.862,
+            "tot_max": 0.862
+          },
+          "xc_pw_derive": {
+            "calls": 186,
+            "self_max": 0.001,
+            "tot_max": 1.915
+          },
+          "xc_pw_divergence": {
+            "calls": 62,
+            "self_max": 0.001,
+            "tot_max": 2.328
+          },
+          "grid_collocate_task_list": {
+            "calls": 62,
+            "self_max": 2.98,
+            "tot_max": 2.98
+          },
+          "grid_integrate_task_list": {
+            "calls": 62,
+            "self_max": 3.196,
+            "tot_max": 3.196
+          },
+          "build_core_ppl": {
+            "calls": 6,
+            "self_max": 0.21,
+            "tot_max": 0.21
+          },
+          "build_core_ppl_forces": {
+            "calls": 6,
+            "self_max": 0.376,
+            "tot_max": 0.376
+          },
+          "build_core_ppnl": {
+            "calls": 6,
+            "self_max": 0.03,
+            "tot_max": 0.03
+          },
+          "build_core_ppnl_forces": {
+            "calls": 6,
+            "self_max": 0.084,
+            "tot_max": 0.084
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 1231,
+            "self_max": 0.023,
+            "tot_max": 5.972
+          }
+        },
+        "R1": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.004,
+            "tot_max": 19.672
+          },
+          "scf_env_do_scf": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 16.794
+          },
+          "ot_scf_mini": {
+            "calls": 56,
+            "self_max": 0.001,
+            "tot_max": 3.131
+          },
+          "make_preconditioner": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 1.906
+          },
+          "qs_ot_get_p": {
+            "calls": 62,
+            "self_max": 0.0,
+            "tot_max": 0.41
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 62,
+            "self_max": 0.006,
+            "tot_max": 8.943
+          },
+          "xc_vxc_pw_create": {
+            "calls": 62,
+            "self_max": 0.078,
+            "tot_max": 3.59
+          },
+          "pbe_lda_eval": {
+            "calls": 62,
+            "self_max": 0.864,
+            "tot_max": 0.864
+          },
+          "xc_pw_derive": {
+            "calls": 186,
+            "self_max": 0.001,
+            "tot_max": 1.068
+          },
+          "xc_pw_divergence": {
+            "calls": 62,
+            "self_max": 0.002,
+            "tot_max": 1.601
+          },
+          "grid_collocate_task_list": {
+            "calls": 62,
+            "self_max": 2.383,
+            "tot_max": 2.383
+          },
+          "grid_integrate_task_list": {
+            "calls": 62,
+            "self_max": 2.568,
+            "tot_max": 2.568
+          },
+          "build_core_ppl": {
+            "calls": 6,
+            "self_max": 0.207,
+            "tot_max": 0.207
+          },
+          "build_core_ppl_forces": {
+            "calls": 6,
+            "self_max": 0.372,
+            "tot_max": 0.372
+          },
+          "build_core_ppnl": {
+            "calls": 6,
+            "self_max": 0.03,
+            "tot_max": 0.03
+          },
+          "build_core_ppnl_forces": {
+            "calls": 6,
+            "self_max": 0.076,
+            "tot_max": 0.076
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 1231,
+            "self_max": 0.024,
+            "tot_max": 5.88
+          }
+        },
+        "R2": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.006,
+            "tot_max": 15.661
+          },
+          "scf_env_do_scf": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 13.034
+          },
+          "ot_scf_mini": {
+            "calls": 56,
+            "self_max": 0.0,
+            "tot_max": 1.364
+          },
+          "make_preconditioner": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 1.804
+          },
+          "qs_ot_get_p": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.01
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 62,
+            "self_max": 0.006,
+            "tot_max": 6.537
+          },
+          "xc_vxc_pw_create": {
+            "calls": 62,
+            "self_max": 0.025,
+            "tot_max": 1.254
+          },
+          "pbe_lda_eval": {
+            "calls": 62,
+            "self_max": 0.162,
+            "tot_max": 0.162
+          },
+          "pw_mlir_xc_grad_rks": {
+            "calls": 62,
+            "self_max": 0.443,
+            "tot_max": 0.522
+          },
+          "pw_mlir_xc_div_rks": {
+            "calls": 62,
+            "self_max": 0.414,
+            "tot_max": 0.552
+          },
+          "grid_collocate_task_list": {
+            "calls": 62,
+            "self_max": 2.399,
+            "tot_max": 2.399
+          },
+          "grid_integrate_task_list": {
+            "calls": 62,
+            "self_max": 2.629,
+            "tot_max": 2.629
+          },
+          "build_core_ppl": {
+            "calls": 6,
+            "self_max": 0.163,
+            "tot_max": 0.163
+          },
+          "build_core_ppl_forces": {
+            "calls": 6,
+            "self_max": 0.237,
+            "tot_max": 0.237
+          },
+          "build_core_ppnl": {
+            "calls": 6,
+            "self_max": 0.029,
+            "tot_max": 0.029
+          },
+          "build_core_ppnl_forces": {
+            "calls": 6,
+            "self_max": 0.054,
+            "tot_max": 0.054
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 83,
+            "self_max": 0.003,
+            "tot_max": 0.897
+          }
+        }
+      }
+    },
+    "8x2T": {
+      "median_s": {
+        "OFF": 23.131,
+        "R1": 19.930500000000002,
+        "R2": 14.4255
+      },
+      "reps_s": {
+        "OFF": [
+          23.199,
+          23.063
+        ],
+        "R1": [
+          19.693,
+          20.168
+        ],
+        "R2": [
+          14.33,
+          14.521
+        ]
+      },
+      "speedup_r2_vs_off": 1.6034799487019515,
+      "speedup_r2_vs_r1": 1.381615888530727,
+      "speedup_r1_vs_off": 1.1605830260154033,
+      "peak_mib": {
+        "OFF": 405.0,
+        "R1": 409.0,
+        "R2": 480.0
+      },
+      "max_dE_Ha": 1.6720246094337199e-06,
+      "max_dF_Ha_bohr": -1.0,
+      "timings": {
+        "OFF": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.005,
+            "tot_max": 23.199
+          },
+          "scf_env_do_scf": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 19.824
+          },
+          "ot_scf_mini": {
+            "calls": 56,
+            "self_max": 0.001,
+            "tot_max": 3.163
+          },
+          "make_preconditioner": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 1.948
+          },
+          "qs_ot_get_p": {
+            "calls": 62,
+            "self_max": 0.0,
+            "tot_max": 0.425
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 62,
+            "self_max": 0.006,
+            "tot_max": 11.204
+          },
+          "xc_vxc_pw_create": {
+            "calls": 62,
+            "self_max": 0.099,
+            "tot_max": 5.179
+          },
+          "pbe_lda_eval": {
+            "calls": 62,
+            "self_max": 0.862,
+            "tot_max": 0.862
+          },
+          "xc_pw_derive": {
+            "calls": 186,
+            "self_max": 0.001,
+            "tot_max": 1.918
+          },
+          "xc_pw_divergence": {
+            "calls": 62,
+            "self_max": 0.001,
+            "tot_max": 2.25
+          },
+          "grid_collocate_task_list": {
+            "calls": 62,
+            "self_max": 3.005,
+            "tot_max": 3.005
+          },
+          "grid_integrate_task_list": {
+            "calls": 62,
+            "self_max": 3.081,
+            "tot_max": 3.081
+          },
+          "build_core_ppl": {
+            "calls": 6,
+            "self_max": 0.199,
+            "tot_max": 0.199
+          },
+          "build_core_ppl_forces": {
+            "calls": 6,
+            "self_max": 0.387,
+            "tot_max": 0.387
+          },
+          "build_core_ppnl": {
+            "calls": 6,
+            "self_max": 0.027,
+            "tot_max": 0.027
+          },
+          "build_core_ppnl_forces": {
+            "calls": 6,
+            "self_max": 0.088,
+            "tot_max": 0.088
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 1231,
+            "self_max": 0.024,
+            "tot_max": 5.891
+          }
+        },
+        "R1": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.005,
+            "tot_max": 20.168
+          },
+          "scf_env_do_scf": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 17.102
+          },
+          "ot_scf_mini": {
+            "calls": 56,
+            "self_max": 0.001,
+            "tot_max": 3.21
+          },
+          "make_preconditioner": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 2.016
+          },
+          "qs_ot_get_p": {
+            "calls": 62,
+            "self_max": 0.0,
+            "tot_max": 0.429
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 62,
+            "self_max": 0.006,
+            "tot_max": 8.858
+          },
+          "xc_vxc_pw_create": {
+            "calls": 62,
+            "self_max": 0.076,
+            "tot_max": 3.658
+          },
+          "pbe_lda_eval": {
+            "calls": 62,
+            "self_max": 0.921,
+            "tot_max": 0.921
+          },
+          "xc_pw_derive": {
+            "calls": 186,
+            "self_max": 0.001,
+            "tot_max": 1.07
+          },
+          "xc_pw_divergence": {
+            "calls": 62,
+            "self_max": 0.002,
+            "tot_max": 1.567
+          },
+          "grid_collocate_task_list": {
+            "calls": 62,
+            "self_max": 2.55,
+            "tot_max": 2.55
+          },
+          "grid_integrate_task_list": {
+            "calls": 62,
+            "self_max": 2.577,
+            "tot_max": 2.577
+          },
+          "build_core_ppl": {
+            "calls": 6,
+            "self_max": 0.2,
+            "tot_max": 0.2
+          },
+          "build_core_ppl_forces": {
+            "calls": 6,
+            "self_max": 0.395,
+            "tot_max": 0.395
+          },
+          "build_core_ppnl": {
+            "calls": 6,
+            "self_max": 0.027,
+            "tot_max": 0.027
+          },
+          "build_core_ppnl_forces": {
+            "calls": 6,
+            "self_max": 0.09,
+            "tot_max": 0.09
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 1231,
+            "self_max": 0.024,
+            "tot_max": 6.016
+          }
+        },
+        "R2": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.006,
+            "tot_max": 14.33
+          },
+          "scf_env_do_scf": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 11.753
+          },
+          "ot_scf_mini": {
+            "calls": 56,
+            "self_max": 0.0,
+            "tot_max": 1.065
+          },
+          "make_preconditioner": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 1.423
+          },
+          "qs_ot_get_p": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.008
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 62,
+            "self_max": 0.006,
+            "tot_max": 6.048
+          },
+          "xc_vxc_pw_create": {
+            "calls": 62,
+            "self_max": 0.032,
+            "tot_max": 1.275
+          },
+          "pbe_lda_eval": {
+            "calls": 62,
+            "self_max": 0.167,
+            "tot_max": 0.167
+          },
+          "pw_mlir_xc_grad_rks": {
+            "calls": 62,
+            "self_max": 0.457,
+            "tot_max": 0.53
+          },
+          "pw_mlir_xc_div_rks": {
+            "calls": 62,
+            "self_max": 0.432,
+            "tot_max": 0.57
+          },
+          "grid_collocate_task_list": {
+            "calls": 62,
+            "self_max": 2.508,
+            "tot_max": 2.508
+          },
+          "grid_integrate_task_list": {
+            "calls": 62,
+            "self_max": 2.571,
+            "tot_max": 2.571
+          },
+          "build_core_ppl": {
+            "calls": 6,
+            "self_max": 0.165,
+            "tot_max": 0.165
+          },
+          "build_core_ppl_forces": {
+            "calls": 6,
+            "self_max": 0.256,
+            "tot_max": 0.256
+          },
+          "build_core_ppnl": {
+            "calls": 6,
+            "self_max": 0.026,
+            "tot_max": 0.026
+          },
+          "build_core_ppnl_forces": {
+            "calls": 6,
+            "self_max": 0.048,
+            "tot_max": 0.048
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 83,
+            "self_max": 0.003,
+            "tot_max": 0.89
+          }
+        }
+      }
+    }
+  },
+  "h2o128_qzv3p": {
+    "16x1T": {
+      "median_s": {
+        "OFF": 17.498,
+        "R1": 16.008499999999998,
+        "R2": 13.937999999999999
+      },
+      "reps_s": {
+        "OFF": [
+          17.748,
+          17.248
+        ],
+        "R1": [
+          16.035,
+          15.982
+        ],
+        "R2": [
+          13.914,
+          13.962
+        ]
+      },
+      "speedup_r2_vs_off": 1.2554168460324295,
+      "speedup_r2_vs_r1": 1.1485507246376812,
+      "speedup_r1_vs_off": 1.0930443202048914,
+      "peak_mib": {
+        "OFF": 655.0,
+        "R1": 675.0,
+        "R2": 898.0
+      },
+      "max_dE_Ha": 5.9117155615240335e-12,
+      "max_dF_Ha_bohr": 6.614986336472839e-13,
+      "timings": {
+        "OFF": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.011,
+            "tot_max": 17.748
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 14.095
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 3.367
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 1.246
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.31
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 5.681
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.006,
+            "tot_max": 0.103
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 3.53,
+            "tot_max": 3.53
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 3.052,
+            "tot_max": 3.052
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.14,
+            "tot_max": 0.14
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.234,
+            "tot_max": 0.234
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.026,
+            "tot_max": 0.026
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.067,
+            "tot_max": 0.067
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 133,
+            "self_max": 0.005,
+            "tot_max": 5.515
+          }
+        },
+        "R1": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.009,
+            "tot_max": 15.982
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 12.665
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 3.283
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 1.244
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.278
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 4.885
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.007,
+            "tot_max": 0.091
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 3.215,
+            "tot_max": 3.215
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 2.701,
+            "tot_max": 2.701
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.112,
+            "tot_max": 0.112
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.235,
+            "tot_max": 0.235
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.027,
+            "tot_max": 0.027
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.065,
+            "tot_max": 0.065
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 133,
+            "self_max": 0.005,
+            "tot_max": 5.376
+          }
+        },
+        "R2": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.008,
+            "tot_max": 13.914
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 10.745
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 1.311
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 1.243
+          },
+          "qs_ot_get_p": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.011
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 4.686
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.006,
+            "tot_max": 0.091
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 3.247,
+            "tot_max": 3.247
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 2.716,
+            "tot_max": 2.716
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.078,
+            "tot_max": 0.078
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.164,
+            "tot_max": 0.164
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.023,
+            "tot_max": 0.023
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.033,
+            "tot_max": 0.033
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 9,
+            "self_max": 0.001,
+            "tot_max": 1.111
+          }
+        }
+      }
+    },
+    "8x2T": {
+      "median_s": {
+        "OFF": 18.311500000000002,
+        "R1": 17.183500000000002,
+        "R2": 14.175
+      },
+      "reps_s": {
+        "OFF": [
+          18.119,
+          18.504
+        ],
+        "R1": [
+          17.245,
+          17.122
+        ],
+        "R2": [
+          14.072,
+          14.278
+        ]
+      },
+      "speedup_r2_vs_off": 1.2918165784832452,
+      "speedup_r2_vs_r1": 1.2122398589065257,
+      "speedup_r1_vs_off": 1.065644368143859,
+      "peak_mib": {
+        "OFF": 956.0,
+        "R1": 964.0,
+        "R2": 1448.0
+      },
+      "max_dE_Ha": 1.8189894035458565e-12,
+      "max_dF_Ha_bohr": 7.460976281237208e-13,
+      "timings": {
+        "OFF": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.016,
+            "tot_max": 18.504
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 14.665
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 3.491
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 1.461
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.265
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 5.523
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.01,
+            "tot_max": 0.112
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 4.077,
+            "tot_max": 4.077
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 2.901,
+            "tot_max": 2.901
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.138,
+            "tot_max": 0.138
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.268,
+            "tot_max": 0.268
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.022,
+            "tot_max": 0.022
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.083,
+            "tot_max": 0.083
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 133,
+            "self_max": 0.005,
+            "tot_max": 5.753
+          }
+        },
+        "R1": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.015,
+            "tot_max": 17.245
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 13.676
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 3.548
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 1.413
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.27
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 4.811
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.011,
+            "tot_max": 0.097
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 3.847,
+            "tot_max": 3.847
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 2.504,
+            "tot_max": 2.504
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.126,
+            "tot_max": 0.126
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.269,
+            "tot_max": 0.269
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.024,
+            "tot_max": 0.024
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.081,
+            "tot_max": 0.081
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 133,
+            "self_max": 0.005,
+            "tot_max": 5.808
+          }
+        },
+        "R2": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.011,
+            "tot_max": 14.278
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 10.88
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 1.137
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 1.405
+          },
+          "qs_ot_get_p": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.006
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 4.285
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.01,
+            "tot_max": 0.094
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 3.942,
+            "tot_max": 3.942
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 2.422,
+            "tot_max": 2.422
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.093,
+            "tot_max": 0.093
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.164,
+            "tot_max": 0.164
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.02,
+            "tot_max": 0.02
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.033,
+            "tot_max": 0.033
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 9,
+            "self_max": 0.001,
+            "tot_max": 1.173
+          }
+        }
+      }
+    }
+  },
+  "h2o64_molopt_pbe": {
+    "16x1T": {
+      "median_s": {
+        "OFF": 34.7645,
+        "R1": 31.325,
+        "R2": 27.2725
+      },
+      "reps_s": {
+        "OFF": [
+          34.565,
+          34.964
+        ],
+        "R1": [
+          31.535,
+          31.115
+        ],
+        "R2": [
+          27.1,
+          27.445
+        ]
+      },
+      "speedup_r2_vs_off": 1.2747089559079658,
+      "speedup_r2_vs_r1": 1.1485929049408745,
+      "speedup_r1_vs_off": 1.109800478850758,
+      "peak_mib": {
+        "OFF": 398.0,
+        "R1": 402.0,
+        "R2": 413.0
+      },
+      "max_dE_Ha": 9.094947017729282e-13,
+      "max_dF_Ha_bohr": 3.05987873927549e-14,
+      "timings": {
+        "OFF": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.013,
+            "tot_max": 34.565
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 20.87
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.347
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.175
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.066
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 13.134
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.023,
+            "tot_max": 1.132
+          },
+          "pbe_lda_eval": {
+            "calls": 7,
+            "self_max": 0.174,
+            "tot_max": 0.174
+          },
+          "xc_pw_derive": {
+            "calls": 21,
+            "self_max": 0.0,
+            "tot_max": 0.4
+          },
+          "xc_pw_divergence": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.535
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 10.747,
+            "tot_max": 10.747
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 11.379,
+            "tot_max": 11.379
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 2.024,
+            "tot_max": 2.024
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 3.941,
+            "tot_max": 3.941
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.684,
+            "tot_max": 0.684
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 1.236,
+            "tot_max": 1.236
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 138,
+            "self_max": 0.003,
+            "tot_max": 0.52
+          }
+        },
+        "R1": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.013,
+            "tot_max": 31.535
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 18.493
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.355
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.175
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.067
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 11.422
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.016,
+            "tot_max": 0.736
+          },
+          "pbe_lda_eval": {
+            "calls": 7,
+            "self_max": 0.181,
+            "tot_max": 0.181
+          },
+          "xc_pw_derive": {
+            "calls": 21,
+            "self_max": 0.0,
+            "tot_max": 0.222
+          },
+          "xc_pw_divergence": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.315
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 9.617,
+            "tot_max": 9.617
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 10.158,
+            "tot_max": 10.158
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 1.957,
+            "tot_max": 1.957
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 4.013,
+            "tot_max": 4.013
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.678,
+            "tot_max": 0.678
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 1.185,
+            "tot_max": 1.185
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 138,
+            "self_max": 0.003,
+            "tot_max": 0.532
+          }
+        },
+        "R2": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.013,
+            "tot_max": 27.1
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 17.684
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.148
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.174
+          },
+          "qs_ot_get_p": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.002
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 10.767
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.004,
+            "tot_max": 0.326
+          },
+          "pbe_lda_eval": {
+            "calls": 7,
+            "self_max": 0.038,
+            "tot_max": 0.038
+          },
+          "pw_mlir_xc_grad_rks": {
+            "calls": 7,
+            "self_max": 0.124,
+            "tot_max": 0.141
+          },
+          "pw_mlir_xc_div_rks": {
+            "calls": 7,
+            "self_max": 0.118,
+            "tot_max": 0.153
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 9.518,
+            "tot_max": 9.518
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 9.895,
+            "tot_max": 9.895
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 1.121,
+            "tot_max": 1.121
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 1.803,
+            "tot_max": 1.803
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.638,
+            "tot_max": 0.638
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.755,
+            "tot_max": 0.755
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 14,
+            "self_max": 0.001,
+            "tot_max": 0.129
+          }
+        }
+      }
+    },
+    "8x2T": {
+      "median_s": {
+        "OFF": 35.4815,
+        "R1": 31.941000000000003,
+        "R2": 27.7195
+      },
+      "reps_s": {
+        "OFF": [
+          35.304,
+          35.659
+        ],
+        "R1": [
+          31.989,
+          31.893
+        ],
+        "R2": [
+          27.684,
+          27.755
+        ]
+      },
+      "speedup_r2_vs_off": 1.280019480870867,
+      "speedup_r2_vs_r1": 1.1522935117877307,
+      "speedup_r1_vs_off": 1.1108449954603798,
+      "peak_mib": {
+        "OFF": 579.0,
+        "R1": 584.0,
+        "R2": 650.0
+      },
+      "max_dE_Ha": 4.547473508864641e-13,
+      "max_dF_Ha_bohr": 1.1320111514834252e-13,
+      "timings": {
+        "OFF": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.024,
+            "tot_max": 35.304
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 20.901
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.346
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.202
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.064
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 12.964
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.024,
+            "tot_max": 1.119
+          },
+          "pbe_lda_eval": {
+            "calls": 7,
+            "self_max": 0.168,
+            "tot_max": 0.168
+          },
+          "xc_pw_derive": {
+            "calls": 21,
+            "self_max": 0.0,
+            "tot_max": 0.402
+          },
+          "xc_pw_divergence": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.517
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 10.964,
+            "tot_max": 10.964
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 11.297,
+            "tot_max": 11.297
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 1.824,
+            "tot_max": 1.824
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 4.218,
+            "tot_max": 4.218
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.675,
+            "tot_max": 0.675
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 1.23,
+            "tot_max": 1.23
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 138,
+            "self_max": 0.003,
+            "tot_max": 0.521
+          }
+        },
+        "R1": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.021,
+            "tot_max": 31.989
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 18.013
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.341
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.201
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.063
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 10.917
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.021,
+            "tot_max": 0.726
+          },
+          "pbe_lda_eval": {
+            "calls": 7,
+            "self_max": 0.171,
+            "tot_max": 0.171
+          },
+          "xc_pw_derive": {
+            "calls": 21,
+            "self_max": 0.0,
+            "tot_max": 0.218
+          },
+          "xc_pw_divergence": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.32
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 9.566,
+            "tot_max": 9.566
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 9.746,
+            "tot_max": 9.746
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 1.897,
+            "tot_max": 1.897
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 4.24,
+            "tot_max": 4.24
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.808,
+            "tot_max": 0.808
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 1.264,
+            "tot_max": 1.264
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 138,
+            "self_max": 0.003,
+            "tot_max": 0.523
+          }
+        },
+        "R2": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.02,
+            "tot_max": 27.684
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 17.49
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.119
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.202
+          },
+          "qs_ot_get_p": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.001
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 10.508
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.006,
+            "tot_max": 0.324
+          },
+          "pbe_lda_eval": {
+            "calls": 7,
+            "self_max": 0.037,
+            "tot_max": 0.037
+          },
+          "pw_mlir_xc_grad_rks": {
+            "calls": 7,
+            "self_max": 0.116,
+            "tot_max": 0.135
+          },
+          "pw_mlir_xc_div_rks": {
+            "calls": 7,
+            "self_max": 0.118,
+            "tot_max": 0.155
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 9.589,
+            "tot_max": 9.589
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 9.761,
+            "tot_max": 9.761
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 1.102,
+            "tot_max": 1.102
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 1.973,
+            "tot_max": 1.973
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.633,
+            "tot_max": 0.633
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.73,
+            "tot_max": 0.73
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 14,
+            "self_max": 0.0,
+            "tot_max": 0.13
+          }
+        }
+      }
+    }
+  },
+  "vdw_prod": {
+    "16x1T": {
+      "median_s": {
+        "OFF": 5.207000000000001,
+        "R1": 4.125,
+        "R2": 3.841
+      },
+      "reps_s": {
+        "OFF": [
+          5.038,
+          5.376
+        ],
+        "R1": [
+          4.124,
+          4.126
+        ],
+        "R2": [
+          3.802,
+          3.88
+        ]
+      },
+      "speedup_r2_vs_off": 1.3556365529809946,
+      "speedup_r2_vs_r1": 1.0739390783650091,
+      "speedup_r1_vs_off": 1.2623030303030305,
+      "peak_mib": {
+        "OFF": 304.0,
+        "R1": 353.0,
+        "R2": 358.0
+      },
+      "max_dE_Ha": 1.1368683772161603e-13,
+      "max_dF_Ha_bohr": 1.8797463585684682e-14,
+      "timings": {
+        "OFF": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.007,
+            "tot_max": 5.376
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 4.136
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.063
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.02
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.024
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 3.904
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.055,
+            "tot_max": 1.177
+          },
+          "xc_pw_derive": {
+            "calls": 21,
+            "self_max": 0.0,
+            "tot_max": 0.415
+          },
+          "xc_pw_divergence": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.56
+          },
+          "calculate_dispersion_nonloc": {
+            "calls": 7,
+            "self_max": 0.191,
+            "tot_max": 1.629
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 0.487,
+            "tot_max": 0.487
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 0.573,
+            "tot_max": 0.573
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.034,
+            "tot_max": 0.034
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.119,
+            "tot_max": 0.119
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.01,
+            "tot_max": 0.01
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.021,
+            "tot_max": 0.021
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 138,
+            "self_max": 0.002,
+            "tot_max": 0.061
+          }
+        },
+        "R1": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.012,
+            "tot_max": 4.124
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 3.142
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.058
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.021
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.023
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 2.955
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.016,
+            "tot_max": 0.72
+          },
+          "xc_pw_derive": {
+            "calls": 21,
+            "self_max": 0.0,
+            "tot_max": 0.223
+          },
+          "xc_pw_divergence": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.3
+          },
+          "calculate_dispersion_nonloc": {
+            "calls": 7,
+            "self_max": 0.113,
+            "tot_max": 1.41
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 0.411,
+            "tot_max": 0.411
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 0.443,
+            "tot_max": 0.443
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.034,
+            "tot_max": 0.034
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.079,
+            "tot_max": 0.079
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.009,
+            "tot_max": 0.009
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.014,
+            "tot_max": 0.014
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 138,
+            "self_max": 0.002,
+            "tot_max": 0.055
+          }
+        },
+        "R2": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.011,
+            "tot_max": 3.88
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 2.929
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.02
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.022
+          },
+          "qs_ot_get_p": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.0
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 2.759
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.004,
+            "tot_max": 0.487
+          },
+          "pw_mlir_xc_grad_rks": {
+            "calls": 7,
+            "self_max": 0.164,
+            "tot_max": 0.18
+          },
+          "pw_mlir_xc_div_rks": {
+            "calls": 7,
+            "self_max": 0.105,
+            "tot_max": 0.166
+          },
+          "calculate_dispersion_nonloc": {
+            "calls": 7,
+            "self_max": 0.116,
+            "tot_max": 1.411
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 0.412,
+            "tot_max": 0.412
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 0.474,
+            "tot_max": 0.474
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.024,
+            "tot_max": 0.024
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.053,
+            "tot_max": 0.053
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.008,
+            "tot_max": 0.008
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.014,
+            "tot_max": 0.014
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 14,
+            "self_max": 0.0,
+            "tot_max": 0.01
+          }
+        }
+      }
+    },
+    "8x2T": {
+      "median_s": {
+        "OFF": 4.8975,
+        "R1": 4.006,
+        "R2": 3.654
+      },
+      "reps_s": {
+        "OFF": [
+          4.903,
+          4.892
+        ],
+        "R1": [
+          4.01,
+          4.002
+        ],
+        "R2": [
+          3.65,
+          3.658
+        ]
+      },
+      "speedup_r2_vs_off": 1.340311986863711,
+      "speedup_r2_vs_r1": 1.0963327859879586,
+      "speedup_r1_vs_off": 1.2225411882176733,
+      "peak_mib": {
+        "OFF": 416.0,
+        "R1": 509.0,
+        "R2": 519.0
+      },
+      "max_dE_Ha": 2.2737367544323206e-13,
+      "max_dF_Ha_bohr": 2.7430314963883262e-14,
+      "timings": {
+        "OFF": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.007,
+            "tot_max": 4.903
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 3.803
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.056
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.022
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.021
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 3.542
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.056,
+            "tot_max": 1.136
+          },
+          "xc_pw_derive": {
+            "calls": 21,
+            "self_max": 0.0,
+            "tot_max": 0.4
+          },
+          "xc_pw_divergence": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.532
+          },
+          "calculate_dispersion_nonloc": {
+            "calls": 7,
+            "self_max": 0.198,
+            "tot_max": 1.531
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 0.499,
+            "tot_max": 0.499
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 0.47,
+            "tot_max": 0.47
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.033,
+            "tot_max": 0.033
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.088,
+            "tot_max": 0.088
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.008,
+            "tot_max": 0.008
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.012,
+            "tot_max": 0.012
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 138,
+            "self_max": 0.002,
+            "tot_max": 0.055
+          }
+        },
+        "R1": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.012,
+            "tot_max": 4.01
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 3.039
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.058
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.022
+          },
+          "qs_ot_get_p": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.021
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 2.829
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.022,
+            "tot_max": 0.715
+          },
+          "xc_pw_derive": {
+            "calls": 21,
+            "self_max": 0.0,
+            "tot_max": 0.219
+          },
+          "xc_pw_divergence": {
+            "calls": 7,
+            "self_max": 0.0,
+            "tot_max": 0.303
+          },
+          "calculate_dispersion_nonloc": {
+            "calls": 7,
+            "self_max": 0.108,
+            "tot_max": 1.395
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 0.435,
+            "tot_max": 0.435
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 0.402,
+            "tot_max": 0.402
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.033,
+            "tot_max": 0.033
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.087,
+            "tot_max": 0.087
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.007,
+            "tot_max": 0.007
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.013,
+            "tot_max": 0.013
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 138,
+            "self_max": 0.002,
+            "tot_max": 0.057
+          }
+        },
+        "R2": {
+          "CP2K": {
+            "calls": 1,
+            "self_max": 0.013,
+            "tot_max": 3.65
+          },
+          "scf_env_do_scf": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 2.774
+          },
+          "ot_scf_mini": {
+            "calls": 6,
+            "self_max": 0.0,
+            "tot_max": 0.015
+          },
+          "make_preconditioner": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.023
+          },
+          "qs_ot_get_p": {
+            "calls": 1,
+            "self_max": 0.0,
+            "tot_max": 0.0
+          },
+          "qs_ks_build_kohn_sham_matrix": {
+            "calls": 7,
+            "self_max": 0.001,
+            "tot_max": 2.561
+          },
+          "xc_vxc_pw_create": {
+            "calls": 7,
+            "self_max": 0.005,
+            "tot_max": 0.473
+          },
+          "pw_mlir_xc_grad_rks": {
+            "calls": 7,
+            "self_max": 0.154,
+            "tot_max": 0.174
+          },
+          "pw_mlir_xc_div_rks": {
+            "calls": 7,
+            "self_max": 0.107,
+            "tot_max": 0.155
+          },
+          "calculate_dispersion_nonloc": {
+            "calls": 7,
+            "self_max": 0.11,
+            "tot_max": 1.373
+          },
+          "grid_collocate_task_list": {
+            "calls": 7,
+            "self_max": 0.442,
+            "tot_max": 0.442
+          },
+          "grid_integrate_task_list": {
+            "calls": 7,
+            "self_max": 0.4,
+            "tot_max": 0.4
+          },
+          "build_core_ppl": {
+            "calls": 1,
+            "self_max": 0.025,
+            "tot_max": 0.025
+          },
+          "build_core_ppl_forces": {
+            "calls": 1,
+            "self_max": 0.042,
+            "tot_max": 0.042
+          },
+          "build_core_ppnl": {
+            "calls": 1,
+            "self_max": 0.007,
+            "tot_max": 0.007
+          },
+          "build_core_ppnl_forces": {
+            "calls": 1,
+            "self_max": 0.01,
+            "tot_max": 0.01
+          },
+          "dbcsr_multiply_generic": {
+            "calls": 14,
+            "self_max": 0.0,
+            "tot_max": 0.01
+          }
+        }
+      }
+    }
+  }
+}

@@ -149,6 +149,48 @@ void cp2k_mlir_pw_pair_yz_bw_unpack(int32_t handle, double *a, double *b,
                                     int32_t add_mode);
 
 /* ============================================================================
+ * 5b. Region 7: Fused Ray-Space RKS XC Gradient & Divergence (Half-Z R2C/C2R)
+ * ============================================================================ */
+/* Scatter G-space c1d (rho_g) directly into internal z_rays (half or full) */
+void cp2k_mlir_pw_r3d_scatter_store(int32_t handle, const double *pw_c1d);
+
+/* FW Stage 3 (RKS gradient without rho_g): sb_buf -> X-FFT + scale -> z_rays */
+void cp2k_mlir_pw_ray_x_fw_store_rks(int32_t handle, double scale);
+
+/* BW Stage 1 (RKS gradient): z_rays -> fused MLIR i*g_dir + X-IFFT -> sb_buf */
+void cp2k_mlir_pw_ray_derive_x_bw_rks(int32_t handle, int32_t dir0,
+                                      double b_dir, int32_t nyq);
+
+/* BW Stage 3 (RKS 3rd gradient): C2R YZ-BW + store dz + norm_drho [+ drho_tot] */
+void cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(
+    int32_t handle, double *dz, const double *dx, const double *dy,
+    double *norm_drho, int32_t has_tot, double *tx, double *ty, double *tz);
+
+/* FW Stage 1 (RKS fused post-XC div): dt <- -dt/max(nt,cut) on is_first,
+ * then dt*drho -> plane-local 2x1D R2C -> rr_buf */
+void cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(
+    int32_t handle, int32_t is_first, double drho_cutoff,
+    double *dt, const double *nt, const double *drho);
+
+/* FW Stage 3 (RKS divergence): sb_buf -> X-FFT -> MLIR scale*i*g_dir -> z_rays */
+void cp2k_mlir_pw_ray_x_fw_derive_accum_rks(
+    int32_t handle, int32_t dir0, double b_dir, int32_t nyq,
+    double scale, int32_t accum);
+
+/* BW Stage 1 (RKS divergence): z_rays -> X-IFFT -> sb_buf */
+void cp2k_mlir_pw_ray_x_bw_from_store_rks(int32_t handle);
+
+/* BW Stage 3 (RKS divergence): rr_buf -> 2x1D C2R -> r3d += div */
+void cp2k_mlir_pw_r3d_yz_bw_unpack_add(int32_t handle, double *r3d);
+
+/* Fast single-pass AXPY (y = beta*y + alpha*x) & prefetched gidx c1d AXPY */
+void cp2k_mlir_pw_axpy_f64(int64_t n, double alpha, double beta,
+                           const double *x, double *y);
+void cp2k_mlir_pw_axpy_c1d_gidx(int64_t ng, double alpha, int32_t mode,
+                                const int32_t *gidx, const double *src,
+                                double *dst);
+
+/* ============================================================================
  * 6. MLIR-Backed G-Space Derivatives & General Scatter/Gather Helpers
  * ============================================================================ */
 /* pw_out = alpha * i * g_vec * pw_in (accum=0) or pw_out += alpha * i * g_vec * pw_in (accum=1) */

@@ -58,6 +58,246 @@ void xc_gga_x_optb86b_pol_tile64(const double *ra, const double *rb,
                                  const double *saa, const double *sbb,
                                  double *zk, double *vra, double *vrb,
                                  double *vsa, double *vsb, int8_t *edge);
+
+void xc_pbe_lda_d1_tile64(const double *rho, const double *ndrho,
+                          double eps_rho, double kappa, double beta, double mu,
+                          double scale_ex, double scale_ec,
+                          double *e0, double *erho, double *endrho);
+void xc_pbe_lsd_d1_tile64(const double *rhoa, const double *rhob,
+                          const double *ndrho, const double *ndrhoa,
+                          const double *ndrhob,
+                          double eps_rho, double kappa, double beta, double mu,
+                          double scale_ex, double scale_ec,
+                          double *e0, double *era, double *erb,
+                          double *endr, double *endra, double *endrb);
+}
+
+constexpr double kPbePi = 3.141592653589793238462643383279502884197;
+constexpr double kPbeInvPi = 1.0 / kPbePi;
+constexpr double kPbeGamma = 0.03109069086965489503494086371273; /* (1 - ln 2)/pi^2 */
+constexpr double kPbeInvGamma = 1.0 / kPbeGamma;
+constexpr double kPbeCRs = 0.62035049089940001666800681204778;   /* (3/(4*pi))^(1/3) */
+constexpr double kPbeCKf = 3.09366772628013593096537806725814;   /* (3*pi^2)^(1/3) */
+constexpr double kPbeCbrt2 = 1.25992104989487316476721060727823; /* 2^(1/3) */
+constexpr double kPbeEpsClamp = 2.2204460492503131e-16 * 1.0e4;
+
+inline void pw92_eval(double rs, double rs_h, double inv_rsh, double rs_32,
+                      double rs_sq, double A, double a1, double b1, double b2,
+                      double b3, double b4, double sign, double &val,
+                      double &dval_drs) noexcept {
+  const double gp = b1 * rs_h + b2 * rs + b3 * rs_32 + b4 * rs_sq;
+  const double inv_gp = 1.0 / gp;
+  const double arg = 1.0 + (0.5 / A) * inv_gp;
+  const double lg = std::log(arg);
+  const double t_lin = 1.0 + a1 * rs;
+  val = sign * 2.0 * A * t_lin * lg;
+  const double dgp = 0.5 * b1 * inv_rsh + b2 + 1.5 * b3 * rs_h + 2.0 * b4 * rs;
+  const double term_q = t_lin * (inv_gp * inv_gp) * dgp / arg;
+  const double term_l = 2.0 * A * a1 * lg;
+  dval_drs = (sign > 0.0) ? (term_l - term_q) : (term_q - term_l);
+}
+
+inline void pbe_lda_point(double r, double nd, double eps_rho, double kappa,
+                          double beta, double mu, double scale_ex,
+                          double scale_ec, bool do_e0, bool do_d1,
+                          double *e0_p, double *er_p, double *end_p) noexcept {
+  if (!(r > eps_rho)) return;
+  const double r13 = std::cbrt(r);
+  const double inv_r = 1.0 / r;
+  const double rs = kPbeCRs / r13;
+  const double rs_rho = -(1.0 / 3.0) * rs * inv_r;
+  const double rs_h = std::sqrt(rs);
+  const double inv_rsh = 1.0 / rs_h;
+  const double rs_32 = rs_h * rs;
+  const double rs_sq = rs * rs;
+
+  double ec0 = 0.0, dec0_drs = 0.0;
+  pw92_eval(rs, rs_h, inv_rsh, rs_32, rs_sq,
+            0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294, -1.0,
+            ec0, dec0_drs);
+  const double ec0_rho = dec0_drs * rs_rho;
+
+  const double kf = kPbeCKf * r13;
+  const double inv_kf = 1.0 / kf;
+  const double ks = 2.0 * std::sqrt(kf * kPbeInvPi);
+  const double t_nd = 0.5 / (ks * r);
+  const double t = nd * t_nd;
+  const double t_rho = -(7.0 / 6.0) * t * inv_r;
+
+  const double beta_ov_g = beta * kPbeInvGamma;
+  const double e_val = std::exp(-ec0 * kPbeInvGamma);
+  const double em1 = e_val - 1.0;
+  const double inv_em1 = 1.0 / em1;
+  const double A = beta_ov_g * inv_em1;
+  const double A_rho = (A * kPbeInvGamma) * (e_val * inv_em1) * ec0_rho;
+
+  const double t2 = t * t;
+  const double y = A * t2;
+  const double num_q = 1.0 + y;
+  const double den_q = num_q + y * y;
+  const double inv_den_q = 1.0 / den_q;
+  const double t94 = 1.0 + beta_ov_g * t2 * (num_q * inv_den_q);
+  const double ec_gga = ec0 + kPbeGamma * std::log(t94);
+
+  const double ex_unif = -0.75 * kPbeInvPi * kf;
+  const double s_nd = 0.5 * inv_kf * inv_r;
+  const double s = nd * s_nd;
+  const double t105 = 1.0 + (mu / kappa) * (s * s);
+  const double inv_t105 = 1.0 / t105;
+  const double Fx = 1.0 + kappa - kappa * inv_t105;
+  const double r_ex = r * ex_unif;
+
+  if (do_e0) {
+    *e0_p += scale_ex * (r_ex * Fx) + scale_ec * (r * ec_gga);
+  }
+  if (do_d1) {
+    const double beta_inv_t94 = beta / t94;
+    const double dh_dt = (2.0 * beta_inv_t94) * (t * inv_den_q) * ((1.0 + 2.0 * y) * inv_den_q);
+    const double dh_da = -beta_inv_t94 * (t2 * (y * inv_den_q)) * (t2 * ((2.0 + y) * inv_den_q));
+    const double ec_gga_rho = ec0_rho + dh_dt * t_rho + dh_da * A_rho;
+    const double h_ndrho = dh_dt * t_nd;
+    const double s_rho = -(4.0 / 3.0) * s * inv_r;
+    const double dFx_ds = 2.0 * mu * s * (inv_t105 * inv_t105);
+    *er_p += scale_ex * ((4.0 / 3.0) * ex_unif * Fx + r_ex * dFx_ds * s_rho) +
+             scale_ec * (ec_gga + r * ec_gga_rho);
+    *end_p += scale_ex * (r_ex * dFx_ds * s_nd) + scale_ec * (r * h_ndrho);
+  }
+}
+
+inline void pbe_lsd_point(double rhoa_in, double rhob_in, double ndt,
+                          double nda, double ndb, double eps_rho, double kappa,
+                          double beta, double mu, double scale_ex,
+                          double scale_ec, bool do_e0, bool do_d1,
+                          double *e0_p, double *era_p, double *erb_p,
+                          double *endr_p, double *endra_p, double *endrb_p) noexcept {
+  double ra = (rhoa_in > 0.0) ? rhoa_in : 0.0;
+  double rb = (rhob_in > 0.0) ? rhob_in : 0.0;
+  if (!(ra + rb > eps_rho)) return;
+  if (ra < kPbeEpsClamp) ra = kPbeEpsClamp;
+  if (rb < kPbeEpsClamp) rb = kPbeEpsClamp;
+
+  const double r = ra + rb;
+  const double inv_r = 1.0 / r;
+  const double inv_r2 = inv_r * inv_r;
+  const double chi = (ra - rb) * inv_r;
+  const double dchi_dra = 2.0 * rb * inv_r2;
+  const double dchi_drb = -2.0 * ra * inv_r2;
+
+  const double r13 = std::cbrt(r);
+  const double ra13 = std::cbrt(ra);
+  const double rb13 = std::cbrt(rb);
+  const double inv_r13 = 1.0 / r13;
+  const double op_chi = 2.0 * ra * inv_r;
+  const double om_chi = 2.0 * rb * inv_r;
+  const double t71 = kPbeCbrt2 * ra13 * inv_r13;
+  const double t74 = kPbeCbrt2 * rb13 * inv_r13;
+
+  const double rs = kPbeCRs * inv_r13;
+  const double rs_rho = -(1.0 / 3.0) * rs * inv_r;
+  const double rs_h = std::sqrt(rs);
+  const double inv_rsh = 1.0 / rs_h;
+  const double rs_32 = rs_h * rs;
+  const double rs_sq = rs * rs;
+
+  double ec0 = 0.0, dec0 = 0.0, ec1 = 0.0, dec1 = 0.0, alc = 0.0, dalc = 0.0;
+  pw92_eval(rs, rs_h, inv_rsh, rs_32, rs_sq,
+            0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294, -1.0, ec0, dec0);
+  pw92_eval(rs, rs_h, inv_rsh, rs_32, rs_sq,
+            0.015545, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517, -1.0, ec1, dec1);
+  pw92_eval(rs, rs_h, inv_rsh, rs_32, rs_sq,
+            0.016887, 0.11125, 10.357, 3.6231, 0.88026, 0.49671, 1.0, alc, dalc);
+
+  const double f_den_inv = 1.0 / (2.0 * kPbeCbrt2 - 2.0);
+  const double c_fpp0_inv = (9.0 / 8.0) / f_den_inv;
+  const double f_spin = (t71 * op_chi + t74 * om_chi - 2.0) * f_den_inv;
+  const double df_dchi = (4.0 / 3.0) * (t71 - t74) * f_den_inv;
+  const double chi2 = chi * chi, chi3 = chi2 * chi, chi4 = chi2 * chi2;
+  const double om_chi4 = 1.0 - chi4;
+  const double diff_ec = ec1 - ec0;
+  const double ec_unif = ec0 + alc * f_spin * c_fpp0_inv * om_chi4 + diff_ec * f_spin * chi4;
+
+  const double phi = 0.5 * (t71 * t71 + t74 * t74);
+  const double phi2 = phi * phi, phi3 = phi2 * phi;
+  const double inv_phi = 1.0 / phi, inv_phi3 = 1.0 / phi3;
+  const double kf = kPbeCKf * r13;
+  const double ks = 2.0 * std::sqrt(kf * kPbeInvPi);
+  const double t_nd = 0.5 * inv_phi / (ks * r);
+  const double t = ndt * t_nd;
+
+  const double beta_ov_g = beta * kPbeInvGamma;
+  const double e_val = std::exp(-(ec_unif * kPbeInvGamma) * inv_phi3);
+  const double em1 = e_val - 1.0;
+  const double inv_em1 = 1.0 / em1;
+  const double A = beta_ov_g * inv_em1;
+  const double t2 = t * t, y = A * t2;
+  const double num_q = 1.0 + y, den_q = num_q + y * y;
+  const double inv_den_q = 1.0 / den_q;
+  const double t122 = 1.0 + beta_ov_g * t2 * (num_q * inv_den_q);
+  const double t123 = std::log(t122);
+  const double ec_gga = ec_unif + (kPbeGamma * phi3) * t123;
+
+  const double mu_ov_k = mu / kappa;
+  auto x_eval = [&](double rs_v, double rs13_v, double nd_v,
+                    double &e0x, double &erx, double &endx) {
+    const double inv_rs = 1.0 / rs_v;
+    const double kf_s = (kPbeCKf * kPbeCbrt2) * rs13_v;
+    const double ex_u = -0.75 * kPbeInvPi * kf_s;
+    const double s_nd = 0.5 / (kf_s * rs_v);
+    const double s = nd_v * s_nd;
+    const double den_x = 1.0 + mu_ov_k * (s * s);
+    const double inv_dx = 1.0 / den_x;
+    const double Fx = 1.0 + kappa - kappa * inv_dx;
+    const double r_ex = rs_v * ex_u;
+    e0x = r_ex * Fx;
+    if (do_d1) {
+      const double dFx_ds = 2.0 * mu * s * (inv_dx * inv_dx);
+      const double s_drs = -(4.0 / 3.0) * s * inv_rs;
+      erx = (4.0 / 3.0) * ex_u * Fx + r_ex * dFx_ds * s_drs;
+      endx = r_ex * dFx_ds * s_nd;
+    }
+  };
+  double e0_xa = 0.0, er_xa = 0.0, end_xa = 0.0;
+  double e0_xb = 0.0, er_xb = 0.0, end_xb = 0.0;
+  x_eval(ra, ra13, nda, e0_xa, er_xa, end_xa);
+  x_eval(rb, rb13, ndb, e0_xb, er_xb, end_xb);
+
+  if (do_e0) {
+    *e0_p += scale_ex * (e0_xa + e0_xb) + scale_ec * (r * ec_gga);
+  }
+  if (do_d1) {
+    const double dec_u_drs = dec0 + dalc * f_spin * c_fpp0_inv * om_chi4 + (dec1 - dec0) * f_spin * chi4;
+    const double dec_u_dchi = alc * c_fpp0_inv * (df_dchi * om_chi4 - 4.0 * f_spin * chi3) +
+                              diff_ec * (df_dchi * chi4 + 4.0 * f_spin * chi3);
+    const double dec_u_dr = dec_u_drs * rs_rho;
+    const double dec_u_dra = dec_u_dr + dec_u_dchi * dchi_dra;
+    const double dec_u_drb = dec_u_dr + dec_u_dchi * dchi_drb;
+
+    const double dphi_dchi = (1.0 / 3.0) * (1.0 / t71 - 1.0 / t74);
+    const double dphi_dra = dphi_dchi * dchi_dra;
+    const double dphi_drb = dphi_dchi * dchi_drb;
+    const double t_dr = -(7.0 / 6.0) * t * inv_r;
+    const double dt_dphi = -t * inv_phi;
+    const double t_dra = t_dr + dt_dphi * dphi_dra;
+    const double t_drb = t_dr + dt_dphi * dphi_drb;
+
+    const double da_dx = -A * e_val * inv_em1;
+    const double sx = -kPbeInvGamma * inv_phi3;
+    const double a_dra = da_dx * sx * (dec_u_dra - 3.0 * ec_unif * inv_phi * dphi_dra);
+    const double a_drb = da_dx * sx * (dec_u_drb - 3.0 * ec_unif * inv_phi * dphi_drb);
+
+    const double b_phi3_inv_t122 = beta * phi3 / t122;
+    const double dh_dt = (2.0 * b_phi3_inv_t122) * (t * inv_den_q) * ((1.0 + 2.0 * y) * inv_den_q);
+    const double dh_da = -b_phi3_inv_t122 * (t2 * (y * inv_den_q)) * (t2 * ((2.0 + y) * inv_den_q));
+    const double dh_dphi = 3.0 * kPbeGamma * phi2 * t123;
+    const double ec_gga_dra = dec_u_dra + dh_dphi * dphi_dra + dh_dt * t_dra + dh_da * a_dra;
+    const double ec_gga_drb = dec_u_drb + dh_dphi * dphi_drb + dh_dt * t_drb + dh_da * a_drb;
+
+    *era_p += scale_ex * er_xa + scale_ec * (ec_gga + r * ec_gga_dra);
+    *erb_p += scale_ex * er_xb + scale_ec * (ec_gga + r * ec_gga_drb);
+    *endr_p += scale_ec * (r * dh_dt * t_nd);
+    *endra_p += scale_ex * end_xa;
+    *endrb_p += scale_ex * end_xb;
+  }
 }
 
 } // namespace
@@ -334,6 +574,93 @@ void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
   if (i < np) {
     fallback_fn(func, np - i, rho + 2 * i, sigma + 3 * i, zk + i, vrho + 2 * i,
                 vsigma + 3 * i);
+  }
+}
+
+void cp2k_mlir_xc_pbe_lda(
+    int64_t n, int32_t grad_deriv,
+    double eps_rho, double kappa, double beta, double mu,
+    double scale_ex, double scale_ec,
+    const double *rho, const double *norm_drho,
+    double *e_0, double *e_rho, double *e_ndrho) {
+  const bool do_e0 = (grad_deriv >= 0);
+  const bool do_d1 = (grad_deriv >= 1 || grad_deriv == -1);
+  if (n <= 0 || (!do_e0 && !do_d1)) return;
+
+  auto tail = [&](int64_t i) {
+    pbe_lda_point(rho[i], norm_drho[i], eps_rho, kappa, beta, mu,
+                  scale_ex, scale_ec, do_e0, do_d1,
+                  do_e0 ? (e_0 + i) : nullptr,
+                  do_d1 ? (e_rho + i) : nullptr,
+                  do_d1 ? (e_ndrho + i) : nullptr);
+  };
+
+  if (do_e0 && do_d1) {
+    cp2k::mlir::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
+      xc_pbe_lda_d1_tile64(rho + o, norm_drho + o, eps_rho, kappa, beta, mu,
+                           scale_ex, scale_ec, e_0 + o, e_rho + o, e_ndrho + o);
+    }, tail);
+  } else if (do_e0) {
+    cp2k::mlir::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
+      alignas(64) double sr[kXcTile] = {}, snd[kXcTile] = {};
+      xc_pbe_lda_d1_tile64(rho + o, norm_drho + o, eps_rho, kappa, beta, mu,
+                           scale_ex, scale_ec, e_0 + o, sr, snd);
+    }, tail);
+  } else {
+    cp2k::mlir::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
+      alignas(64) double s0[kXcTile] = {};
+      xc_pbe_lda_d1_tile64(rho + o, norm_drho + o, eps_rho, kappa, beta, mu,
+                           scale_ex, scale_ec, s0, e_rho + o, e_ndrho + o);
+    }, tail);
+  }
+}
+
+void cp2k_mlir_xc_pbe_lsd(
+    int64_t n, int32_t grad_deriv,
+    double eps_rho, double kappa, double beta, double mu,
+    double scale_ex, double scale_ec,
+    const double *rhoa, const double *rhob,
+    const double *norm_drho, const double *norm_drhoa, const double *norm_drhob,
+    double *e_0, double *e_ra, double *e_rb,
+    double *e_ndr, double *e_ndra, double *e_ndrb) {
+  const bool do_e0 = (grad_deriv >= 0);
+  const bool do_d1 = (grad_deriv >= 1 || grad_deriv == -1);
+  if (n <= 0 || (!do_e0 && !do_d1)) return;
+
+  auto tail = [&](int64_t i) {
+    pbe_lsd_point(rhoa[i], rhob[i], norm_drho[i], norm_drhoa[i], norm_drhob[i],
+                  eps_rho, kappa, beta, mu, scale_ex, scale_ec, do_e0, do_d1,
+                  do_e0 ? (e_0 + i) : nullptr,
+                  do_d1 ? (e_ra + i) : nullptr,
+                  do_d1 ? (e_rb + i) : nullptr,
+                  do_d1 ? (e_ndr + i) : nullptr,
+                  do_d1 ? (e_ndra + i) : nullptr,
+                  do_d1 ? (e_ndrb + i) : nullptr);
+  };
+
+  if (do_e0 && do_d1) {
+    cp2k::mlir::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
+      xc_pbe_lsd_d1_tile64(rhoa + o, rhob + o, norm_drho + o, norm_drhoa + o,
+                           norm_drhob + o, eps_rho, kappa, beta, mu,
+                           scale_ex, scale_ec, e_0 + o, e_ra + o, e_rb + o,
+                           e_ndr + o, e_ndra + o, e_ndrb + o);
+    }, tail);
+  } else if (do_e0) {
+    cp2k::mlir::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
+      alignas(64) double s1[kXcTile] = {}, s2[kXcTile] = {}, s3[kXcTile] = {},
+                         s4[kXcTile] = {}, s5[kXcTile] = {};
+      xc_pbe_lsd_d1_tile64(rhoa + o, rhob + o, norm_drho + o, norm_drhoa + o,
+                           norm_drhob + o, eps_rho, kappa, beta, mu,
+                           scale_ex, scale_ec, e_0 + o, s1, s2, s3, s4, s5);
+    }, tail);
+  } else {
+    cp2k::mlir::parallel_tile<kXcTile>(n, kXcOmpMinChunks, [&](int64_t o) {
+      alignas(64) double s0[kXcTile] = {};
+      xc_pbe_lsd_d1_tile64(rhoa + o, rhob + o, norm_drho + o, norm_drhoa + o,
+                           norm_drhob + o, eps_rho, kappa, beta, mu,
+                           scale_ex, scale_ec, s0, e_ra + o, e_rb + o,
+                           e_ndr + o, e_ndra + o, e_ndrb + o);
+    }, tail);
   }
 }
 
