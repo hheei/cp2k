@@ -68,6 +68,13 @@ MODULE qs_ot_mlir
    INTEGER(C_INT), PARAMETER :: CP2K_MLIR_OT_PRECOND_SINGLE = 1_C_INT
    INTEGER(C_INT), PARAMETER :: CP2K_MLIR_OT_PRECOND_ALL = 2_C_INT
 
+   TYPE :: dbcsr_blocks_t
+      INTEGER(C_INT)                                     :: is_sym = 0_C_INT
+      INTEGER(C_INT)                                     :: nblk = 0_C_INT
+      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: cb, co, cs, rb, ro, rs
+      TYPE(C_PTR), ALLOCATABLE, DIMENSION(:)             :: ptrs
+   END TYPE dbcsr_blocks_t
+
    INTERFACE
       FUNCTION cp2k_mlir_ot_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_ot_is_enabled")
          IMPORT :: C_INT
@@ -327,20 +334,28 @@ CONTAINS
 
 #if defined(__MLIR_PILOT)
 ! **************************************************************************************************
+!> \brief Release heap storage owned by a dbcsr_blocks_t descriptor.
+! **************************************************************************************************
+   SUBROUTINE release_dbcsr_blocks(blks)
+      TYPE(dbcsr_blocks_t), INTENT(INOUT)                :: blks
+
+      IF (ALLOCATED(blks%rb)) DEALLOCATE (blks%rb, blks%cb, blks%ro, blks%co, &
+                                          blks%rs, blks%cs, blks%ptrs)
+      blks%is_sym = 0_C_INT
+      blks%nblk = 0_C_INT
+   END SUBROUTINE release_dbcsr_blocks
+
+! **************************************************************************************************
 !> \brief Extract 0-based DBCSR local block metadata and C data pointers (all-rank consensus).
 ! **************************************************************************************************
-   SUBROUTINE extract_dbcsr_blocks(matrix, is_sym, nblk, rb, cb, ro, co, rs, cs, ptrs, ok)
+   SUBROUTINE extract_dbcsr_blocks(matrix, blks, ok)
       TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix
-      INTEGER(C_INT), INTENT(OUT)                        :: is_sym, nblk
-      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:), &
-         INTENT(OUT)                                     :: rb, cb, ro, co, rs, cs
-      TYPE(C_PTR), ALLOCATABLE, DIMENSION(:), &
-         INTENT(OUT)                                     :: ptrs
+      TYPE(dbcsr_blocks_t), INTENT(OUT)                  :: blks
       LOGICAL, INTENT(OUT)                               :: ok
 
       CHARACTER                                          :: mtype
-      INTEGER                                            :: col, coff, csz, idx, ok_int, roff, &
-                                                            row, rsz
+      INTEGER                                            :: col, coff, csz, idx, n_alloc, ok_int, &
+                                                            roff, row, rsz
       LOGICAL                                            :: tr
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: blk
       TYPE(dbcsr_iterator_type)                          :: iter
@@ -349,23 +364,22 @@ CONTAINS
       ok_int = 1
       CALL dbcsr_get_info(matrix, matrix_type=mtype, group=mp_comm)
       IF (mtype == dbcsr_type_symmetric) THEN
-         is_sym = 1_C_INT
+         blks%is_sym = 1_C_INT
       ELSE IF (mtype == dbcsr_type_no_symmetry) THEN
-         is_sym = 0_C_INT
+         blks%is_sym = 0_C_INT
       ELSE
-         is_sym = 0_C_INT
+         blks%is_sym = 0_C_INT
          ok_int = 0
       END IF
 
-      nblk = INT(dbcsr_get_num_blocks(matrix), C_INT)
-      ALLOCATE (rb(MAX(nblk, 1_C_INT)), cb(MAX(nblk, 1_C_INT)), &
-                ro(MAX(nblk, 1_C_INT)), co(MAX(nblk, 1_C_INT)), &
-                rs(MAX(nblk, 1_C_INT)), cs(MAX(nblk, 1_C_INT)), &
-                ptrs(MAX(nblk, 1_C_INT)))
-      rb = 0_C_INT; cb = 0_C_INT; ro = 0_C_INT; co = 0_C_INT
-      rs = 0_C_INT; cs = 0_C_INT; ptrs = C_NULL_PTR
+      blks%nblk = INT(dbcsr_get_num_blocks(matrix), C_INT)
+      n_alloc = MAX(INT(blks%nblk), 1)
+      ALLOCATE (blks%rb(n_alloc), blks%cb(n_alloc), blks%ro(n_alloc), blks%co(n_alloc), &
+                blks%rs(n_alloc), blks%cs(n_alloc), blks%ptrs(n_alloc))
+      blks%rb = 0_C_INT; blks%cb = 0_C_INT; blks%ro = 0_C_INT; blks%co = 0_C_INT
+      blks%rs = 0_C_INT; blks%cs = 0_C_INT; blks%ptrs = C_NULL_PTR
 
-      IF (ok_int == 1 .AND. nblk > 0) THEN
+      IF (ok_int == 1 .AND. blks%nblk > 0_C_INT) THEN
          idx = 0
          CALL dbcsr_iterator_start(iter, matrix)
          DO WHILE (dbcsr_iterator_blocks_left(iter))
@@ -382,25 +396,47 @@ CONTAINS
                EXIT
             END IF
             idx = idx + 1
-            IF (idx > nblk) THEN
+            IF (idx > blks%nblk) THEN
                ok_int = 0
                EXIT
             END IF
-            rb(idx) = INT(row - 1, C_INT)
-            cb(idx) = INT(col - 1, C_INT)
-            ro(idx) = INT(roff - 1, C_INT)
-            co(idx) = INT(coff - 1, C_INT)
-            rs(idx) = INT(rsz, C_INT)
-            cs(idx) = INT(csz, C_INT)
-            ptrs(idx) = C_LOC(blk(1, 1))
+            blks%rb(idx) = INT(row - 1, C_INT)
+            blks%cb(idx) = INT(col - 1, C_INT)
+            blks%ro(idx) = INT(roff - 1, C_INT)
+            blks%co(idx) = INT(coff - 1, C_INT)
+            blks%rs(idx) = INT(rsz, C_INT)
+            blks%cs(idx) = INT(csz, C_INT)
+            blks%ptrs(idx) = C_LOC(blk(1, 1))
          END DO
          CALL dbcsr_iterator_stop(iter)
-         IF (ok_int == 1 .AND. idx /= nblk) ok_int = 0
+         IF (ok_int == 1 .AND. idx /= blks%nblk) ok_int = 0
       END IF
 
       CALL mp_comm%min(ok_int)
       ok = (ok_int == 1)
    END SUBROUTINE extract_dbcsr_blocks
+
+! **************************************************************************************************
+!> \brief Emit standard CP2K OT warning messages returned from C++ direction/DIIS steps.
+! **************************************************************************************************
+   SUBROUTINE log_ot_warnings(negp, sing)
+      INTEGER(C_INT), INTENT(IN)                         :: negp
+      INTEGER(C_INT), INTENT(IN), OPTIONAL               :: sing
+
+      TYPE(cp_logger_type), POINTER                      :: logger
+
+      IF (negp /= 0_C_INT) THEN
+         logger => cp_get_default_logger()
+         WRITE (cp_logger_get_default_unit_nr(logger), *) &
+            "WARNING Preconditioner not positive definite !"
+      END IF
+      IF (PRESENT(sing)) THEN
+         IF (sing /= 0_C_INT) THEN
+            logger => cp_get_default_logger()
+            WRITE (cp_logger_get_default_unit_nr(logger), *) "Singular DIIS matrix"
+         END IF
+      END IF
+   END SUBROUTINE log_ot_warnings
 #endif
 
 ! **************************************************************************************************
@@ -428,12 +464,12 @@ CONTAINS
 
 #if defined(__MLIR_PILOT)
       INTEGER                                            :: handle, nao, nbr, nocc
-      INTEGER(C_INT)                                     :: f_comm, is_sym, kind_c, nblk, res
-      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: cb, co, cs, rb, rbs_c, ro, rs
+      INTEGER(C_INT)                                     :: f_comm, kind_c, res
+      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: rbs_c
       INTEGER, DIMENSION(:), POINTER                     :: rbs
       REAL(C_DOUBLE), ALLOCATABLE, DIMENSION(:), TARGET  :: fe_c, oe_c
       TYPE(C_PTR)                                        :: fe_ptr, oe_ptr
-      TYPE(C_PTR), ALLOCATABLE, DIMENSION(:)             :: ptrs
+      TYPE(dbcsr_blocks_t)                               :: blks
       TYPE(mp_comm_type)                                 :: mp_comm
 
       ok = .FALSE.
@@ -470,8 +506,7 @@ CONTAINS
       ALLOCATE (rbs_c(nbr))
       rbs_c(:) = INT(rbs(1:nbr), C_INT)
 
-      CALL extract_dbcsr_blocks(preconditioner_env%dbcsr_matrix, is_sym, nblk, &
-                                rb, cb, ro, co, rs, cs, ptrs, ok)
+      CALL extract_dbcsr_blocks(preconditioner_env%dbcsr_matrix, blks, ok)
       IF (ok) THEN
          fe_ptr = C_NULL_PTR
          oe_ptr = C_NULL_PTR
@@ -492,12 +527,13 @@ CONTAINS
          IF (ok) THEN
             res = cp2k_mlir_ot_precond_import( &
                   preconditioner_env%mlir_ot_precond, f_comm, kind_c, &
-                  INT(nbr, C_INT), rbs_c, INT(nao, C_INT), is_sym, nblk, &
-                  rb, cb, ro, co, rs, cs, ptrs, fe_ptr, INT(nocc, C_INT), &
-                  oe_ptr, REAL(preconditioner_env%energy_gap, C_DOUBLE))
+                  INT(nbr, C_INT), rbs_c, INT(nao, C_INT), blks%is_sym, blks%nblk, &
+                  blks%rb, blks%cb, blks%ro, blks%co, blks%rs, blks%cs, blks%ptrs, &
+                  fe_ptr, INT(nocc, C_INT), oe_ptr, REAL(preconditioner_env%energy_gap, C_DOUBLE))
             ok = (res /= 0_C_INT)
          END IF
       END IF
+      CALL release_dbcsr_blocks(blks)
       CALL timestop(handle)
 #else
       MARK_USED(preconditioner_env)
@@ -520,15 +556,12 @@ CONTAINS
 
 #if defined(__MLIR_PILOT)
       INTEGER                                            :: handle, nao, nbr
-      INTEGER(C_INT)                                     :: a_nblk, a_sym, f_comm, res, ug_c, &
-                                                            x_nblk, x_sym
-      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: a_cb, a_co, a_cs, a_rb, a_ro, a_rs, &
-                                                            rbs_c, x_cb, x_co, x_cs, x_rb, x_ro, &
-                                                            x_rs
+      INTEGER(C_INT)                                     :: f_comm, res, ug_c
+      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: rbs_c
       INTEGER, DIMENSION(:), POINTER                     :: rbs
       LOGICAL                                            :: ok_a, ok_x
       REAL(KIND=dp)                                      :: occ_a
-      TYPE(C_PTR), ALLOCATABLE, DIMENSION(:)             :: a_ptrs, x_ptrs
+      TYPE(dbcsr_blocks_t)                               :: a_blks, x_blks
       TYPE(mp_comm_type)                                 :: mp_comm
 
       handled = .FALSE.
@@ -548,19 +581,21 @@ CONTAINS
       ALLOCATE (rbs_c(nbr))
       rbs_c(:) = INT(rbs(1:nbr), C_INT)
 
-      CALL extract_dbcsr_blocks(matrix_a, a_sym, a_nblk, a_rb, a_cb, a_ro, a_co, &
-                                a_rs, a_cs, a_ptrs, ok_a)
-      CALL extract_dbcsr_blocks(matrix_x, x_sym, x_nblk, x_rb, x_cb, x_ro, x_co, &
-                                x_rs, x_cs, x_ptrs, ok_x)
+      CALL extract_dbcsr_blocks(matrix_a, a_blks, ok_a)
+      CALL extract_dbcsr_blocks(matrix_x, x_blks, ok_x)
       IF (ok_a .AND. ok_x) THEN
          ug_c = 1_C_INT
          res = cp2k_mlir_ot_hotelling_update( &
                preconditioner_env%mlir_ot_precond, f_comm, INT(nbr, C_INT), rbs_c, &
                INT(nao, C_INT), ug_c, REAL(norm_convergence, C_DOUBLE), &
-               a_sym, a_nblk, a_rb, a_cb, a_ro, a_co, a_rs, a_cs, a_ptrs, &
-               x_sym, x_nblk, x_rb, x_cb, x_ro, x_co, x_rs, x_cs, x_ptrs)
+               a_blks%is_sym, a_blks%nblk, a_blks%rb, a_blks%cb, a_blks%ro, a_blks%co, &
+               a_blks%rs, a_blks%cs, a_blks%ptrs, &
+               x_blks%is_sym, x_blks%nblk, x_blks%rb, x_blks%cb, x_blks%ro, x_blks%co, &
+               x_blks%rs, x_blks%cs, x_blks%ptrs)
          handled = (res /= 0_C_INT)
       END IF
+      CALL release_dbcsr_blocks(a_blks)
+      CALL release_dbcsr_blocks(x_blks)
       CALL timestop(handle)
 #else
       MARK_USED(preconditioner_env)
@@ -583,12 +618,12 @@ CONTAINS
 
 #if defined(__MLIR_PILOT)
       INTEGER                                            :: handle, ispin, k, nao, nbr, nspin
-      INTEGER(C_INT)                                     :: f_comm, is_sym, meth_id, nblk, &
-                                                            occ_prec_c, res, safer_c, unit_m_c
-      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: cb, co, cs, k_arr, rb, rbs_c, ro, rs
+      INTEGER(C_INT)                                     :: f_comm, meth_id, occ_prec_c, res, &
+                                                            safer_c, unit_m_c
+      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: k_arr, rbs_c
       INTEGER, DIMENSION(:), POINTER                     :: rbs
       TYPE(C_PTR)                                        :: sess
-      TYPE(C_PTR), ALLOCATABLE, DIMENSION(:)             :: ptrs
+      TYPE(dbcsr_blocks_t)                               :: blks
       TYPE(dbcsr_type), POINTER                          :: mo_coeff
       TYPE(mp_comm_type)                                 :: mp_comm
 
@@ -651,22 +686,26 @@ CONTAINS
 
       ok = .TRUE.
       IF (ASSOCIATED(matrix_s)) THEN
-         CALL extract_dbcsr_blocks(matrix_s, is_sym, nblk, rb, cb, ro, co, rs, cs, ptrs, ok)
+         CALL extract_dbcsr_blocks(matrix_s, blks, ok)
          IF (ok) THEN
-            res = cp2k_mlir_ot_session_set_s(sess, is_sym, nblk, rb, cb, ro, co, rs, cs, ptrs)
+            res = cp2k_mlir_ot_session_set_s(sess, blks%is_sym, blks%nblk, blks%rb, blks%cb, &
+                                             blks%ro, blks%co, blks%rs, blks%cs, blks%ptrs)
             ok = (res /= 0_C_INT)
          END IF
-         IF (ALLOCATED(rb)) DEALLOCATE (rb, cb, ro, co, rs, cs, ptrs)
+         CALL release_dbcsr_blocks(blks)
       END IF
 
       IF (ok) THEN
          DO ispin = 1, nspin
             CALL get_mo_set(mo_set=mo_array(ispin), mo_coeff_b=mo_coeff)
-            CALL extract_dbcsr_blocks(mo_coeff, is_sym, nblk, rb, cb, ro, co, rs, cs, ptrs, ok)
-            IF (.NOT. ok) EXIT
-            res = cp2k_mlir_ot_session_init_spin(sess, INT(ispin - 1, C_INT), nblk, &
-                                                 ro, co, rs, cs, ptrs)
-            DEALLOCATE (rb, cb, ro, co, rs, cs, ptrs)
+            CALL extract_dbcsr_blocks(mo_coeff, blks, ok)
+            IF (.NOT. ok) THEN
+               CALL release_dbcsr_blocks(blks)
+               EXIT
+            END IF
+            res = cp2k_mlir_ot_session_init_spin(sess, INT(ispin - 1, C_INT), blks%nblk, &
+                                                 blks%ro, blks%co, blks%rs, blks%cs, blks%ptrs)
+            CALL release_dbcsr_blocks(blks)
             ok = (res /= 0_C_INT)
             IF (.NOT. ok) EXIT
          END DO
@@ -772,11 +811,10 @@ CONTAINS
 
 #if defined(__MLIR_PILOT)
       INTEGER                                            :: handle, ispin, nspin
-      INTEGER(C_INT)                                     :: is_sym, nblk, res
-      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: cb, co, cs, rb, ro, rs
+      INTEGER(C_INT)                                     :: res
       LOGICAL                                            :: ok
       TYPE(C_PTR)                                        :: sess
-      TYPE(C_PTR), ALLOCATABLE, DIMENSION(:)             :: ptrs
+      TYPE(dbcsr_blocks_t)                               :: blks
 
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
@@ -788,15 +826,15 @@ CONTAINS
       sess = qs_ot_env(1)%mlir_ot_session
       handled = .TRUE.
       DO ispin = 1, nspin
-         CALL extract_dbcsr_blocks(ks_matrix(ispin)%matrix, is_sym, nblk, &
-                                   rb, cb, ro, co, rs, cs, ptrs, ok)
+         CALL extract_dbcsr_blocks(ks_matrix(ispin)%matrix, blks, ok)
          IF (.NOT. ok) THEN
+            CALL release_dbcsr_blocks(blks)
             handled = .FALSE.
             EXIT
          END IF
-         res = cp2k_mlir_ot_calc_hc(sess, INT(ispin - 1, C_INT), is_sym, nblk, &
-                                    rb, cb, ro, co, rs, cs, ptrs)
-         DEALLOCATE (rb, cb, ro, co, rs, cs, ptrs)
+         res = cp2k_mlir_ot_calc_hc(sess, INT(ispin - 1, C_INT), blks%is_sym, blks%nblk, &
+                                    blks%rb, blks%cb, blks%ro, blks%co, blks%rs, blks%cs, blks%ptrs)
+         CALL release_dbcsr_blocks(blks)
          IF (res == 0_C_INT) THEN
             handled = .FALSE.
             EXIT
@@ -821,12 +859,11 @@ CONTAINS
 
 #if defined(__MLIR_PILOT)
       INTEGER                                            :: handle, ispin, nspin
-      INTEGER(C_INT)                                     :: is_sym, nblk, res, udx_c
-      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: cb, co, cs, rb, ro, rs
+      INTEGER(C_INT)                                     :: res, udx_c
       LOGICAL                                            :: ok
       REAL(C_DOUBLE)                                     :: g_contrib
       TYPE(C_PTR)                                        :: sess
-      TYPE(C_PTR), ALLOCATABLE, DIMENSION(:)             :: ptrs
+      TYPE(dbcsr_blocks_t)                               :: blks
 
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
@@ -842,15 +879,15 @@ CONTAINS
       DO ispin = 1, nspin
          ! Step 1 after init_scf_loop: import pre-existing mo_derivs if calc_hc did not run yet
          IF (cp2k_mlir_ot_is_hc_ready(sess, INT(ispin - 1, C_INT)) == 0_C_INT) THEN
-            CALL extract_dbcsr_blocks(matrix_dedc(ispin)%matrix, is_sym, nblk, &
-                                      rb, cb, ro, co, rs, cs, ptrs, ok)
+            CALL extract_dbcsr_blocks(matrix_dedc(ispin)%matrix, blks, ok)
             IF (.NOT. ok) THEN
+               CALL release_dbcsr_blocks(blks)
                handled = .FALSE.
                EXIT
             END IF
-            res = cp2k_mlir_ot_import_hc(sess, INT(ispin - 1, C_INT), nblk, &
-                                         ro, co, rs, cs, ptrs)
-            DEALLOCATE (rb, cb, ro, co, rs, cs, ptrs)
+            res = cp2k_mlir_ot_import_hc(sess, INT(ispin - 1, C_INT), blks%nblk, &
+                                         blks%ro, blks%co, blks%rs, blks%cs, blks%ptrs)
+            CALL release_dbcsr_blocks(blks)
             IF (res == 0_C_INT) THEN
                handled = .FALSE.
                EXIT
@@ -885,7 +922,6 @@ CONTAINS
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: diter, is_sd, ld, negp, res, sing
       REAL(C_DOUBLE)                                     :: delta_c, gnorm_c, grad_c
-      TYPE(cp_logger_type), POINTER                      :: logger
 
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
@@ -899,18 +935,11 @@ CONTAINS
                                    qs_ot_env(1)%ls_diis, ld, gnorm_c, delta_c, grad_c, &
                                    is_sd, sing, negp)
       IF (res /= 0_C_INT) THEN
-         logger => cp_get_default_logger()
          qs_ot_env(1)%diis_iter = INT(diter)
          qs_ot_env(1)%gnorm = REAL(gnorm_c, dp)
          qs_ot_env(1)%delta = REAL(delta_c, dp)
          qs_ot_env(1)%gradient = REAL(grad_c, dp)
-         IF (negp /= 0_C_INT) THEN
-            WRITE (cp_logger_get_default_unit_nr(logger), *) &
-               "WARNING Preconditioner not positive definite !"
-         END IF
-         IF (sing /= 0_C_INT) THEN
-            WRITE (cp_logger_get_default_unit_nr(logger), *) "Singular DIIS matrix"
-         END IF
+         CALL log_ot_warnings(negp, sing)
          IF (is_sd /= 0_C_INT) qs_ot_env(1)%OT_METHOD_FULL = "OT SD"
          handled = .TRUE.
       END IF
@@ -932,7 +961,6 @@ CONTAINS
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: negp, res
       REAL(C_DOUBLE)                                     :: delta_c, gnorm_c, gnorm_old_c, grad_c
-      TYPE(cp_logger_type), POINTER                      :: logger
 
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
@@ -949,11 +977,7 @@ CONTAINS
          qs_ot_env(1)%gnorm_old = REAL(gnorm_old_c, dp)
          qs_ot_env(1)%delta = REAL(delta_c, dp)
          qs_ot_env(1)%gradient = REAL(grad_c, dp)
-         IF (negp /= 0_C_INT) THEN
-            logger => cp_get_default_logger()
-            WRITE (cp_logger_get_default_unit_nr(logger), *) &
-               "WARNING Preconditioner not positive definite !"
-         END IF
+         CALL log_ot_warnings(negp)
          handled = .TRUE.
       END IF
       CALL timestop(handle)
@@ -974,7 +998,6 @@ CONTAINS
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: negp, res, udx_c
       REAL(C_DOUBLE)                                     :: delta_c, gnorm_c, grad_c
-      TYPE(cp_logger_type), POINTER                      :: logger
 
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
@@ -988,11 +1011,7 @@ CONTAINS
          qs_ot_env(1)%gnorm = REAL(gnorm_c, dp)
          qs_ot_env(1)%delta = REAL(delta_c, dp)
          qs_ot_env(1)%gradient = REAL(grad_c, dp)
-         IF (negp /= 0_C_INT) THEN
-            logger => cp_get_default_logger()
-            WRITE (cp_logger_get_default_unit_nr(logger), *) &
-               "WARNING Preconditioner not positive definite !"
-         END IF
+         CALL log_ot_warnings(negp)
          handled = .TRUE.
       END IF
       CALL timestop(handle)
@@ -1068,10 +1087,9 @@ CONTAINS
 
 #if defined(__MLIR_PILOT)
       INTEGER                                            :: handle
-      INTEGER(C_INT)                                     :: is_sym, nblk, res, unif_c
-      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: cb, co, cs, rb, ro, rs
+      INTEGER(C_INT)                                     :: res, unif_c
       LOGICAL                                            :: ok
-      TYPE(C_PTR), ALLOCATABLE, DIMENSION(:)             :: ptrs
+      TYPE(dbcsr_blocks_t)                               :: blks
 
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
@@ -1081,15 +1099,17 @@ CONTAINS
       IF (.NOT. ASSOCIATED(mo_set%occupation_numbers)) RETURN
 
       CALL timeset("ot_mlir_compute_dm", handle)
-      CALL extract_dbcsr_blocks(density_matrix, is_sym, nblk, rb, cb, ro, co, rs, cs, ptrs, ok)
+      CALL extract_dbcsr_blocks(density_matrix, blks, ok)
       IF (ok) THEN
          unif_c = MERGE(1_C_INT, 0_C_INT, &
                         mo_set%uniform_occupation .AND. (mo_set%homo == mo_set%nmo))
          res = cp2k_mlir_ot_compute_dm(qs_ot_env(1)%mlir_ot_session, INT(ispin - 1, C_INT), &
                                        unif_c, REAL(mo_set%maxocc, C_DOUBLE), &
-                                       mo_set%occupation_numbers, nblk, ro, co, rs, cs, ptrs)
+                                       mo_set%occupation_numbers, blks%nblk, blks%ro, blks%co, &
+                                       blks%rs, blks%cs, blks%ptrs)
          handled = (res /= 0_C_INT)
       END IF
+      CALL release_dbcsr_blocks(blks)
       CALL timestop(handle)
 #else
       MARK_USED(qs_ot_env)
@@ -1111,11 +1131,10 @@ CONTAINS
 
 #if defined(__MLIR_PILOT)
       INTEGER                                            :: handle, ispin, nspin
-      INTEGER(C_INT)                                     :: is_sym, nblk, res
-      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: cb, co, cs, rb, ro, rs
+      INTEGER(C_INT)                                     :: res
       LOGICAL                                            :: ok
       TYPE(C_PTR)                                        :: sess
-      TYPE(C_PTR), ALLOCATABLE, DIMENSION(:)             :: ptrs
+      TYPE(dbcsr_blocks_t)                               :: blks
       TYPE(dbcsr_type), POINTER                          :: mo_coeff_b
 
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
@@ -1129,26 +1148,26 @@ CONTAINS
          CALL get_mo_set(mo_set=mos(ispin), mo_coeff_b=mo_coeff_b)
          IF (ASSOCIATED(mo_coeff_b)) THEN
             CALL dbcsr_reserve_all_blocks(mo_coeff_b)
-            CALL extract_dbcsr_blocks(mo_coeff_b, is_sym, nblk, rb, cb, ro, co, rs, cs, ptrs, ok)
+            CALL extract_dbcsr_blocks(mo_coeff_b, blks, ok)
             IF (ok) THEN
-               res = cp2k_mlir_ot_sync_c_to_dbcsr(sess, INT(ispin - 1, C_INT), nblk, &
-                                                  ro, co, rs, cs, ptrs)
+               res = cp2k_mlir_ot_sync_c_to_dbcsr(sess, INT(ispin - 1, C_INT), blks%nblk, &
+                                                  blks%ro, blks%co, blks%rs, blks%cs, blks%ptrs)
                CPASSERT(res /= 0_C_INT)
             END IF
-            DEALLOCATE (rb, cb, ro, co, rs, cs, ptrs)
+            CALL release_dbcsr_blocks(blks)
          END IF
          IF (PRESENT(mo_derivs)) THEN
             IF (ASSOCIATED(mo_derivs)) THEN
                IF (ispin <= SIZE(mo_derivs)) THEN
                   IF (ASSOCIATED(mo_derivs(ispin)%matrix)) THEN
                      CALL dbcsr_reserve_all_blocks(mo_derivs(ispin)%matrix)
-                     CALL extract_dbcsr_blocks(mo_derivs(ispin)%matrix, is_sym, nblk, &
-                                               rb, cb, ro, co, rs, cs, ptrs, ok)
+                     CALL extract_dbcsr_blocks(mo_derivs(ispin)%matrix, blks, ok)
                      IF (ok) THEN
-                        res = cp2k_mlir_ot_sync_hc_to_dbcsr(sess, INT(ispin - 1, C_INT), nblk, &
-                                                            ro, co, rs, cs, ptrs)
+                        res = cp2k_mlir_ot_sync_hc_to_dbcsr(sess, INT(ispin - 1, C_INT), &
+                                                            blks%nblk, blks%ro, blks%co, blks%rs, &
+                                                            blks%cs, blks%ptrs)
                      END IF
-                     DEALLOCATE (rb, cb, ro, co, rs, cs, ptrs)
+                     CALL release_dbcsr_blocks(blks)
                   END IF
                END IF
             END IF

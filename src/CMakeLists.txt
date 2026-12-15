@@ -1600,6 +1600,21 @@ list(APPEND CP2K_SRCS_F openpmd_api.F input/cp_output_handling_openpmd.F
      cp_realspace_grid_openpmd.F pw/realspace_grid_openpmd.F)
 list(APPEND CP2K_SRCS_CPP openpmd_c_api.cpp)
 
+set(CP2K_MLIR_SRCS_CPP
+    ot/ot_distributed_ops.cpp
+    ot/ot_preconditioner.cpp
+    ot/ot_minimizer.cpp
+    ot/ot_c_api.cpp)
+if(CP2K_USE_MLIR_PILOT)
+  list(APPEND CP2K_SRCS_CPP ${CP2K_MLIR_SRCS_CPP})
+  set_source_files_properties(
+    ${CP2K_MLIR_SRCS_CPP}
+    PROPERTIES
+      COMPILE_OPTIONS
+      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,IntelLLVM>>:-Wall;-Wextra>"
+  )
+endif()
+
 # ##############################################################################
 # check that the files registered in CMakeLists.txt are all present and return
 # an error otherwise. cmake only runs this test nothing else below
@@ -1617,7 +1632,7 @@ if(CP2K_ENABLE_CONSISTENCY_CHECKS)
     "${CP2K_GRID_SRCS_GPU};${CP2K_GRID_SRCS_HIP};${CP2K_DBM_SRCS_GPU};${CP2K_PW_SRCS_GPU}"
     "*.cu"
     "")
-  cp2k_compare_src_with_list("${CP2K_SRCS_CPP}" "*.cpp" "")
+  cp2k_compare_src_with_list("${CP2K_SRCS_CPP};${CP2K_MLIR_SRCS_CPP}" "*.cpp" "")
   return()
 endif()
 

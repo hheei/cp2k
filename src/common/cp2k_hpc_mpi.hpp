@@ -152,12 +152,12 @@ struct MpiComm {
       return;
     }
 #else
-    (void)sdisp;
-    (void)rdisp;
+    (void)scnt;
 #endif
     const int n = rcnt[0];
-    if (n > 0 && sendbuf != recvbuf) {
-      std::memcpy(recvbuf, sendbuf, static_cast<size_t>(n) * sizeof(int));
+    if (n > 0 && (sendbuf + sdisp[0]) != (recvbuf + rdisp[0])) {
+      std::memcpy(recvbuf + rdisp[0], sendbuf + sdisp[0],
+                  static_cast<size_t>(n) * sizeof(int));
     }
   }
 
@@ -171,12 +171,12 @@ struct MpiComm {
       return;
     }
 #else
-    (void)sdisp;
-    (void)rdisp;
+    (void)scnt;
 #endif
     const int n = rcnt[0];
-    if (n > 0 && sendbuf != recvbuf) {
-      std::memcpy(recvbuf, sendbuf, static_cast<size_t>(n) * sizeof(double));
+    if (n > 0 && (sendbuf + sdisp[0]) != (recvbuf + rdisp[0])) {
+      std::memcpy(recvbuf + rdisp[0], sendbuf + sdisp[0],
+                  static_cast<size_t>(n) * sizeof(double));
     }
   }
 
