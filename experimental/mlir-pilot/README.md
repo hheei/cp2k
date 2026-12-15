@@ -37,7 +37,7 @@ cmake -S . -B <build_dir> -DCP2K_USE_MLIR_PILOT=ON
 cmake --build <build_dir> --target cp2k-bin -j 16
 ```
 
-For full CP2K builds, regression tests, and production-scale MPI/OpenMP benchmarks, use the shared `cp2k-dev` CLI.
+For full CP2K builds, regression tests, and production-scale MPI/OpenMP benchmarks, use [tools/cp2k-dev](../../docs/development/cp2k-dev.md).
 
 ### 3. Active Components
 

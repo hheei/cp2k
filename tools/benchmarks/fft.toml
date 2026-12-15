@@ -1,0 +1,27 @@
+# Plane-wave FFT / PW transfer benchmark profiles
+
+[fft]
+description = "Plane-wave FFT and grid transfer benchmark (H2O GPW MD)"
+metrics = [
+  "CP2K",
+  "fft3d_ps",
+  "fft3d_s",
+  "pw_transfer",
+  "pw_poisson_solve",
+  "rs_pw_transfer",
+]
+requires_flags = ["fftw3"]
+
+[fft.quick]
+input = "benchmarks/QS/H2O-32.inp"
+ranks = 2
+threads = 1
+repeats = 1
+warmup = 0
+
+[fft.production]
+input = "benchmarks/QS/H2O-64.inp"
+ranks = 8
+threads = [1, 2]
+repeats = 3
+warmup = 0

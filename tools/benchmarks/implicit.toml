@@ -1,0 +1,25 @@
+# IMPLICIT Poisson solver benchmark profiles
+
+[implicit]
+description = "IMPLICIT Poisson solver (mixed-periodic / Dirichlet) benchmark"
+metrics = [
+  "CP2K",
+  "ps_implicit_poisson_solver",
+  "pw_poisson_solve",
+  "scf_env_do_scf",
+]
+requires_flags = ["fftw3"]
+
+[implicit.quick]
+input = "tests/QS/regtest-ps-implicit-1-1/Ar_mixed_periodic_aa_planar.inp"
+ranks = 2
+threads = 1
+repeats = 1
+warmup = 0
+
+[implicit.production]
+input = "tests/QS/regtest-ps-implicit-1-2/Ar_mixed_periodic_cuboidal.inp"
+ranks = 4
+threads = [1, 2]
+repeats = 3
+warmup = 0

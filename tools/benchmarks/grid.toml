@@ -1,0 +1,25 @@
+# Realspace grid collocate / integrate benchmark profiles
+
+[grid]
+description = "Realspace grid collocate/integrate benchmark (H2O PBE MD)"
+metrics = [
+  "CP2K",
+  "grid_collocate_task_list",
+  "grid_integrate_task_list",
+  "calculate_rho_elec",
+  "integrate_v_rspace",
+]
+
+[grid.quick]
+input = "benchmarks/CI/H2O-32_md.inp"
+ranks = 2
+threads = 1
+repeats = 1
+warmup = 0
+
+[grid.production]
+input = "benchmarks/CI/H2O-64_md.inp"
+ranks = 8
+threads = [1, 2]
+repeats = 3
+warmup = 0

@@ -14,21 +14,14 @@ IR_DIR="$OUT_DIR/ir"
 BIN_DIR="$OUT_DIR/bin"
 mkdir -p "$IR_DIR" "$BIN_DIR"
 
-# Auto-discover optional shared CP2K dependency prefix containing FFTW3 and LibXC headers/libs.
+# Auto-discover optional dependency prefix relative to the active repository (FFTW3 / LibXC).
 DEPS_DIR="${CP2K_DEPS_DIR:-}"
 if [[ -z "$DEPS_DIR" ]]; then
-  dir="$PILOT_DIR"
-  while true; do
-    if [[ -d "$dir/source/2026.2.1-cpu/deps/include" ]]; then
-      DEPS_DIR="$dir/source/2026.2.1-cpu/deps"
-      break
-    elif [[ -d "$dir/source/2026.2.1-debug/deps/include" ]]; then
-      DEPS_DIR="$dir/source/2026.2.1-debug/deps"
+  for cand in "$REPO_ROOT/../deps" "$REPO_ROOT/deps"; do
+    if [[ -d "$cand/include" ]]; then
+      DEPS_DIR="$(cd "$cand" && pwd -P)"
       break
     fi
-    parent="$(dirname "$dir")"
-    [[ "$parent" == "$dir" ]] && break
-    dir="$parent"
   done
 fi
 

@@ -311,7 +311,10 @@ class TestRoutingAndPlans(unittest.TestCase):
 
     def test_docs_only_skips_build_and_tests(self):
         plan = cp2k_dev.build_plan(
-            self.repo, self.build, "check", ["docs/guide.md", "README.md", "plugins/tric/README.md"]
+            self.repo,
+            self.build,
+            "check",
+            ["docs/guide.md", "README.md", "AGENTS.md", "DEVELOP.md", "plugins/tric/README.md"],
         )
         self.assertEqual(plan.mode, "docs-only")
         self.assertEqual(plan.build_targets_to_run, [])
@@ -1353,6 +1356,515 @@ class TestResourceCoordination(unittest.TestCase):
         self.assertEqual(res["maxtasks"], 6)
         self.assertEqual(res["mpiranks"], 2)
         self.assertEqual(res["ompthreads"], 2)
+
+
+class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="cp2k_dev_decoupled_")
+        self.root = Path(self._tmp.name)
+        self.shared_dir = self.root / "shared"
+        (self.shared_dir / "benchmarks" / "inputs").mkdir(parents=True)
+        (self.shared_dir / "baselines").mkdir(parents=True)
+        (self.shared_dir / "datasets").mkdir(parents=True)
+
+        self.variant_dir = self.root / "source" / "var-cpu"
+        self.repo = _create_fake_repo(self.variant_dir, init_git=True)
+        # Ensure branch is named 'main' for auto-base tests
+        subprocess.run(["git", "-C", str(self.repo), "branch", "-M", "main"], check=True)
+        # Exclude /tmp/ and create worktree-local tmp/
+        (self.repo / ".git" / "info" / "exclude").write_text("/tmp/\n", encoding="utf-8")
+        (self.repo / "tmp").mkdir()
+
+        self.mpiexec = self.root / "bin" / "mpiexec"
+        # Fake mpiexec that strips -n <N> and --bind-to none and executes the remaining command
+        _make_executable(
+            self.mpiexec,
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print('Open MPI 4.1.8')\n"
+            "    sys.exit(0)\n"
+            "args = sys.argv[1:]\n"
+            "i = 0\n"
+            "ranks = '1'\n"
+            "while i < len(args):\n"
+            "    if args[i] in ('-n', '-np') and i + 1 < len(args):\n"
+            "        ranks = args[i + 1]\n"
+            "        i += 2\n"
+            "    elif args[i] == '--bind-to' and i + 1 < len(args):\n"
+            "        i += 2\n"
+            "    else:\n"
+            "        break\n"
+            "env = os.environ.copy()\n"
+            "env['FAKE_MPI_RANKS'] = ranks\n"
+            "os.execvpe(args[i], args[i:], env)\n",
+        )
+        self.bdir = _create_fake_build(
+            self.variant_dir / "build" / "cp2k",
+            self.repo,
+            use_mpi=True,
+            use_tric=True,
+            tric_tests=True,
+            mpiexec_path=self.mpiexec,
+            create_binaries=True,
+            create_parent_lock=True,
+        )
+        self.cache_dir = self.variant_dir / "cache" / "cp2k-dev" / "test-cache"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _run_cli(
+        self, *args: str, cwd: Path | None = None, env_extra: dict | None = None
+    ) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env.pop("CP2K_DEV_REPO", None)
+        env.pop("CP2K_DEV_SHARED_DIR", None)
+        env.pop("CP2K_DEV_BUILD_DIR", None)
+        env.pop("CP2K_DEV_CONFIG", None)
+        env.pop("CP2K_DEV_LOCAL_CONFIG", None)
+        env.pop("CMAKE_BUILD_PARALLEL_LEVEL", None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(CLI_PATH), *args],
+            cwd=str(cwd or self.repo),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_cache_key_distinguishes_mlir_and_cp2k_runtime_env_vars(self):
+        count_file = self.root / "regtest_runs.log"
+        _make_executable(
+            self.repo / "tests" / "do_regtest.py",
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "with open(os.environ['FAKE_RUN_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(os.environ.get('CP2K_MLIR_VDW', '<unset>') + '\\n')\n"
+            "sys.exit(0)\n",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "tests/do_regtest.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "commit", "-q", "-m", "instrument regtest"],
+            check=True,
+        )
+
+        build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
+        plan = cp2k_dev.build_plan(
+            self.repo, build, "check", [], explicit_targets=["QS/regtest-custom"], no_build=True
+        )
+        k_unset = cp2k_dev.compute_test_cache_key(self.repo, build, plan, env={}).key
+        k_zero = cp2k_dev.compute_test_cache_key(
+            self.repo, build, plan, env={"CP2K_MLIR_VDW": "0"}
+        ).key
+        k_one = cp2k_dev.compute_test_cache_key(
+            self.repo, build, plan, env={"CP2K_MLIR_VDW": "1"}
+        ).key
+        k_fm = cp2k_dev.compute_test_cache_key(
+            self.repo, build, plan, env={"CP2K_FM_BLAS_THREADS": "1"}
+        ).key
+        k_dev_ignored = cp2k_dev.compute_test_cache_key(
+            self.repo, build, plan, env={"CP2K_DEV_CACHE_DIR": "/tmp/other"}
+        ).key
+
+        self.assertNotEqual(k_unset, k_zero)
+        self.assertNotEqual(k_unset, k_one)
+        self.assertNotEqual(k_zero, k_one)
+        self.assertNotEqual(k_unset, k_fm)
+        self.assertEqual(k_unset, k_dev_ignored)
+
+        # End-to-end CLI verification: CP2K_MLIR_VDW=0 cache must NEVER hit for CP2K_MLIR_VDW=1
+        base_args = [
+            "test", "QS/regtest-custom", "--no-build",
+            "--cache-dir", str(self.cache_dir),
+        ]
+        r0 = self._run_cli(
+            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_MLIR_VDW": "0"}
+        )
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        self.assertIn("Cache stored:", r0.stdout)
+
+        r0_hit = self._run_cli(
+            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_MLIR_VDW": "0"}
+        )
+        self.assertEqual(r0_hit.returncode, 0, r0_hit.stderr)
+        self.assertIn("CACHED", r0_hit.stdout)
+
+        r1 = self._run_cli(
+            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_MLIR_VDW": "1"}
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertNotIn("CACHED", r1.stdout)
+        self.assertIn("Cache stored:", r1.stdout)
+        self.assertEqual(count_file.read_text(encoding="utf-8").splitlines(), ["0", "1"])
+
+    def test_cwd_worktree_resolution_variant_shorthand_and_local_config(self):
+        # Write worktree-local resource budget
+        (self.variant_dir / "cp2k-dev.local.toml").write_text(
+            "[resources]\n"
+            "build_jobs = 6\n"
+            "test_ranks = 2\n"
+            "test_threads = 2\n"
+            "test_maxtasks = 4\n"
+            "\n"
+            "[benchmark]\n"
+            'default_level = "quick"\n'
+            "threads = [1, 2]\n",
+            encoding="utf-8",
+        )
+
+        # 1. CWD deep inside worktree resolves worktree, shared/, worktree tmp/, and local config
+        r_sub = self._run_cli("status", "--json", cwd=self.repo / "src" / "motion")
+        self.assertEqual(r_sub.returncode, 0, r_sub.stderr)
+        st = json.loads(r_sub.stdout)
+        self.assertEqual(Path(st["repo"]), self.repo.resolve())
+        self.assertEqual(st["worktree"], "var-cpu")
+        self.assertEqual(Path(st["shared"]["path"]), self.shared_dir.resolve())
+        self.assertEqual(Path(st["resources"]["worktree_tmp"]), (self.repo / "tmp").resolve())
+        self.assertEqual(st["resources"]["jobs"], 6)
+        self.assertEqual(st["resources"]["jobs_source"], "local")
+        self.assertEqual(st["resources"]["ompthreads"], 2)
+        self.assertEqual(st["resources"]["maxtasks"], 4)
+
+        # 2. CWD in variant parent directory (source/var-cpu/) resolves ./worktree
+        r_parent = self._run_cli("status", "--json", cwd=self.variant_dir)
+        self.assertEqual(r_parent.returncode, 0, r_parent.stderr)
+        self.assertEqual(Path(json.loads(r_parent.stdout)["repo"]), self.repo.resolve())
+
+        # 3. Variant shorthand (-w var-cpu) works from workspace root
+        r_short = self._run_cli(
+            "-w", "var-cpu", "--shared-dir", str(self.shared_dir), "status", "--json", cwd=self.root
+        )
+        self.assertEqual(r_short.returncode, 0, r_short.stderr)
+        self.assertEqual(Path(json.loads(r_short.stdout)["repo"]), self.repo.resolve())
+
+        # 4. CLI flags override local config; --no-local-config ignores it
+        r_cli = self._run_cli("status", "--json", "-j", "3", "--threads", "1", "--maxtasks", "2")
+        st_cli = json.loads(r_cli.stdout)["resources"]
+        self.assertEqual(st_cli["jobs"], 3)
+        self.assertEqual(st_cli["ompthreads"], 1)
+        self.assertEqual(st_cli["maxtasks"], 2)
+
+        r_noloc = self._run_cli("status", "--json", "--no-local-config")
+        st_noloc = json.loads(r_noloc.stdout)
+        self.assertFalse(st_noloc["config"]["local"]["loaded"])
+        self.assertLessEqual(st_noloc["resources"]["jobs"], cp2k_dev.DEFAULT_MAX_AUTO_BUILD_JOBS)
+
+    def test_auto_base_on_clean_topic_branch_and_new_domain_routing(self):
+        # Create topic branch with MLIR C file + MLIR README committed
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", "-b", "feat/mlir"], check=True)
+        mlir_dir = self.repo / "experimental" / "mlir-pilot" / "csrc"
+        mlir_dir.mkdir(parents=True)
+        (mlir_dir / "cp2k_mlir_vdw_bridge.c").write_text("int mlir(void){return 1;}\n", encoding="utf-8")
+        (self.repo / "experimental" / "mlir-pilot" / "README.md").write_text("# MLIR\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "experimental"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "add mlir pilot"], check=True)
+
+        # Clean topic branch auto-detects 'main' and routes to 'mlir' (NOT 'core'!)
+        r_plan = self._run_cli("plan", "--level", "check", "--json")
+        self.assertEqual(r_plan.returncode, 0, r_plan.stderr)
+        pl = json.loads(r_plan.stdout)
+        self.assertEqual(pl["domains"], ["mlir"])
+        self.assertIn("QS/regtest-dft-vdw-corr-1", pl["regtest_batches_runnable"])
+        self.assertNotIn("QS/regtest-tric", pl["regtest_batches_runnable"])
+        self.assertTrue(any("auto-detected git base 'main'" in r for r in pl["reasons"]))
+
+        # --no-auto-base returns EXIT_NO_CHANGES on clean topic branch
+        r_noauto = self._run_cli("check", "--no-auto-base")
+        self.assertEqual(r_noauto.returncode, cp2k_dev.EXIT_NO_CHANGES)
+
+        # Verify docs-only for experimental markdown and non-core routing for grid/fft/xc/fm
+        build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
+        p_doc = cp2k_dev.build_plan(
+            self.repo, build, "check", ["experimental/mlir-pilot/README.md", "tmp/debug.log"]
+        )
+        self.assertEqual(p_doc.mode, "docs-only")
+
+        p_grid = cp2k_dev.build_plan(self.repo, build, "quick", ["src/grid/cpu/grid_cpu_collocate.c"])
+        self.assertEqual(p_grid.domains, ["grid"])
+        p_fft = cp2k_dev.build_plan(self.repo, build, "quick", ["src/pw/fft/fftw3_lib.F"])
+        self.assertEqual(p_fft.domains, ["fft"])
+        p_pw_cpp = cp2k_dev.build_plan(self.repo, build, "quick", ["src/pw/pw_fft_exec.cpp"])
+        self.assertEqual(p_pw_cpp.domains, ["fft"])
+        p_ot_cpp = cp2k_dev.build_plan(self.repo, build, "quick", ["src/ot/ot_minimizer.cpp"])
+        self.assertEqual(p_ot_cpp.domains, ["scf"])
+        p_xc = cp2k_dev.build_plan(self.repo, build, "quick", ["src/xc/xc_libxc.F"])
+        self.assertEqual(p_xc.domains, ["xc"])
+        p_fm = cp2k_dev.build_plan(self.repo, build, "quick", ["src/fm/cp_blas_threads.c"])
+        self.assertEqual(p_fm.domains, ["fm"])
+
+    def test_run_bench_baseline_compare_and_profile(self):
+        # Replace fake cp2k.psmp with an instrumented mock emitting real CP2K ENERGY| + T I M I N G output
+        _make_executable(
+            self.bdir / "bin" / "cp2k.psmp",
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "if '--version' in sys.argv:\n"
+            "    print(' CP2K version 0.0')\n"
+            "    print(' cp2kflags: omp fftw3 libxc parallel scalapack tric')\n"
+            "    sys.exit(0)\n"
+            "inp = None\n"
+            "out = None\n"
+            "for i, tok in enumerate(sys.argv[1:]):\n"
+            "    if tok == '-i' and i + 2 <= len(sys.argv) - 1:\n"
+            "        inp = sys.argv[i + 2]\n"
+            "    elif tok == '-o' and i + 2 <= len(sys.argv) - 1:\n"
+            "        out = sys.argv[i + 2]\n"
+            "txt = pathlib.Path(inp).read_text(encoding='utf-8') if inp else ''\n"
+            "if 'REQUIRE_SIBLING' in txt and not pathlib.Path('helper.inc').exists():\n"
+            "    sys.stderr.write('missing staged sibling helper.inc\\n')\n"
+            "    sys.exit(9)\n"
+            "mlir = os.environ.get('CP2K_MLIR_VDW', '0')\n"
+            "vdw_t = 0.500 if mlir == '1' else 1.000\n"
+            "tot_t = 2.000 if mlir == '1' else 3.000\n"
+            "energy = -17.123456789012345 if mlir != 'bad' else -17.000000000000000\n"
+            "report = (\n"
+            "    f'DATA_DIR={os.environ.get(\"CP2K_DATA_DIR\")}\\n'\n"
+            "    f'SHARED_DIR={os.environ.get(\"CP2K_SHARED_DIR\")}\\n'\n"
+            "    f'OMP={os.environ.get(\"OMP_NUM_THREADS\")}\\n'\n"
+            "    f'RANKS={os.environ.get(\"FAKE_MPI_RANKS\")}\\n'\n"
+            "    f'MLIR={mlir}\\n'\n"
+            "    f'INPUT_BODY={txt.strip()}\\n'\n"
+            "    f' ENERGY| Total FORCE_EVAL ( QS ) energy [hartree]  {energy:.15f}\\n'\n"
+            "    f' Dispersion energy:  -0.012345678901234\\n'\n"
+            "    ' -------------------------------------------------------------------------------\\n'\n"
+            "    ' -                                 T I M I N G                                 -\\n'\n"
+            "    ' -------------------------------------------------------------------------------\\n'\n"
+            "    ' SUBROUTINE                       CALLS  ASD         SELF TIME        TOTAL TIME\\n'\n"
+            "    '                                MAXIMUM       AVERAGE  MAXIMUM  AVERAGE  MAXIMUM\\n'\n"
+            "    f' CP2K                                 1  1.0    0.050    0.060    {tot_t:.3f}    {tot_t:.3f}\\n'\n"
+            "    f' vdW_energy_half                      4  4.0    {vdw_t:.3f}    {vdw_t:.3f}    {vdw_t:.3f}    {vdw_t:.3f}\\n'\n"
+            "    ' -------------------------------------------------------------------------------\\n'\n"
+            ")\n"
+            "if out:\n"
+            "    pathlib.Path(out).write_text(report, encoding='utf-8')\n"
+            "else:\n"
+            "    sys.stdout.write(report)\n"
+            "sys.exit(0)\n",
+        )
+
+        # Create shared benchmark input + sibling helper + benchmark profile TOML
+        bench_inputs = self.shared_dir / "benchmarks" / "inputs"
+        (bench_inputs / "helper.inc").write_text("! helper\n", encoding="utf-8")
+        (bench_inputs / "sample.inp").write_text(
+            "REQUIRE_SIBLING\nWISDOM=__WISDOM_PATH__\nDATA=__DATASETS_DIR__\n",
+            encoding="utf-8",
+        )
+        (self.shared_dir / "benchmarks" / "vdw.toml").write_text(
+            "[vdw]\n"
+            'description = "Mock vdW benchmark"\n'
+            'metrics = ["CP2K", "vdW_energy_half"]\n'
+            'requires_flags = ["libxc", "fftw3"]\n'
+            "\n"
+            "[vdw.quick]\n"
+            'input = "inputs/sample.inp"\n'
+            "ranks = 2\n"
+            "threads = 1\n"
+            "repeats = 1\n"
+            "wisdom = true\n"
+            "\n"
+            "[vdw.production]\n"
+            'input = "inputs/sample.inp"\n'
+            "ranks = 4\n"
+            "threads = [1, 2]\n"
+            "repeats = 2\n"
+            "warmup = 1\n"
+            "wisdom = true\n",
+            encoding="utf-8",
+        )
+
+        # 1. `run` executes in worktree tmp/runs/, stages sibling helper.inc, injects env, parses energy
+        out_log = self.repo / "tmp" / "custom.out"
+        r_run = self._run_cli(
+            "run", "inputs/sample.inp", "--ranks", "2", "--threads", "2",
+            "--env", "CP2K_MLIR_VDW=1", "-o", str(out_log), "--json",
+        )
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        run_data = json.loads(r_run.stdout)
+        self.assertAlmostEqual(run_data["total_energy"], -17.123456789012345)
+        self.assertTrue(cp2k_dev._is_relative_to(Path(run_data["workdir"]), self.repo / "tmp"))
+        log_txt = out_log.read_text(encoding="utf-8")
+        self.assertIn(f"DATA_DIR={(self.repo / 'data').resolve()}", log_txt)
+        self.assertIn("OMP=2", log_txt)
+        self.assertIn("RANKS=2", log_txt)
+        self.assertIn("MLIR=1", log_txt)
+        self.assertIn(f"DATA={(self.shared_dir / 'datasets').resolve()}", log_txt)
+
+        # 2. `bench --list` works outside any worktree (from workspace root)
+        r_list = self._run_cli(
+            "bench", "--list", "--shared-dir", str(self.shared_dir), "--json", cwd=self.root
+        )
+        self.assertEqual(r_list.returncode, 0, r_list.stderr)
+        self.assertIn("vdw", json.loads(r_list.stdout)["profiles"])
+
+        # 3. `bench vdw --save-baseline` saves clean baseline with full provenance to shared/baselines/
+        r_base = self._run_cli("bench", "vdw", "--save-baseline", "cpu-vdw-quick", "--json")
+        self.assertEqual(r_base.returncode, 0, r_base.stderr)
+        base_data = json.loads(r_base.stdout)
+        self.assertEqual(base_data["level"], "quick")
+        self.assertEqual(base_data["provenance"]["worktree"], "var-cpu")
+        self.assertFalse(base_data["provenance"]["git_dirty"])
+        self.assertTrue((self.shared_dir / "baselines" / "cpu-vdw-quick.json").is_file())
+        self.assertTrue(Path(base_data["result_json"]).is_file())
+
+        # 4. `bench vdw --baseline cpu-vdw-quick` compares MLIR=1 run against saved baseline
+        r_cmp_run = self._run_cli(
+            "bench", "vdw", "--env", "CP2K_MLIR_VDW=1", "--baseline", "cpu-vdw-quick", "--json"
+        )
+        self.assertEqual(r_cmp_run.returncode, 0, r_cmp_run.stderr)
+        cmp_run = json.loads(r_cmp_run.stdout)
+        bc = cmp_run["baseline_comparison"]
+        self.assertTrue(bc["comparable"])
+        self.assertEqual(bc["points"][0]["abs_delta_energy"], 0.0)
+        self.assertAlmostEqual(bc["points"][0]["metrics"]["vdW_energy_half"]["speedup"], 2.0)
+
+        # 5. Standalone `compare` works outside any worktree and catches energy mismatch
+        r_bad = self._run_cli("bench", "vdw", "--env", "CP2K_MLIR_VDW=bad", "--json")
+        bad_json = json.loads(r_bad.stdout)["result_json"]
+        r_off = self._run_cli(
+            "compare", "cpu-vdw-quick", bad_json,
+            "--shared-dir", str(self.shared_dir), "--json",
+            cwd=self.root,
+        )
+        self.assertEqual(r_off.returncode, 0, r_off.stderr)
+        off_cmp = json.loads(r_off.stdout)
+        self.assertFalse(off_cmp["comparable"])
+        self.assertTrue(any("|dE_total|" in w for w in off_cmp["warnings"]))
+
+        # 6. Interleaved `--compare CP2K_MLIR_VDW=0,1` and `--level production` sweep
+        r_ab = self._run_cli(
+            "bench", "vdw", "--compare", "CP2K_MLIR_VDW=0,1", "--repeats", "2", "--json"
+        )
+        self.assertEqual(r_ab.returncode, 0, r_ab.stderr)
+        ab_data = json.loads(r_ab.stdout)
+        self.assertAlmostEqual(
+            ab_data["results"][0]["metrics"]["vdW_energy_half"]["speedup_median"], 2.0
+        )
+        self.assertEqual(ab_data["results"][0]["abs_delta_energy"], 0.0)
+
+        r_prod = self._run_cli("bench", "vdw", "--level", "production", "--json")
+        self.assertEqual(r_prod.returncode, 0, r_prod.stderr)
+        prod_data = json.loads(r_prod.stdout)
+        self.assertEqual([(p["ranks"], p["threads"]) for p in prod_data["results"]], [(4, 1), (4, 2)])
+
+        # 7. Dirty worktree blocks --save-baseline without --allow-dirty
+        (self.repo / "src" / "qs_environment.F").write_text("! dirty\n", encoding="utf-8")
+        r_dirty = self._run_cli("bench", "vdw", "--save-baseline", "dirty-test")
+        self.assertEqual(r_dirty.returncode, cp2k_dev.EXIT_FAIL)
+        self.assertIn("dirty worktree", r_dirty.stderr)
+
+        # 8. `profile --tool timings` ranks hotspots and `callgrind --dry-run` wraps binary inside mpiexec
+        r_prof = self._run_cli("profile", "inputs/sample.inp", "--top", "5", "--json")
+        self.assertEqual(r_prof.returncode, 0, r_prof.stderr)
+        prof_data = json.loads(r_prof.stdout)
+        self.assertEqual(prof_data["top"][0]["subroutine"], "vdW_energy_half")
+        self.assertTrue(cp2k_dev._is_relative_to(Path(prof_data["workdir"]), self.repo / "tmp"))
+
+        import shutil
+        if shutil.which("valgrind"):
+            r_cg = self._run_cli(
+                "profile", "inputs/sample.inp", "--tool", "callgrind", "--ranks", "2", "--dry-run", "--json"
+            )
+            self.assertEqual(r_cg.returncode, 0, r_cg.stderr)
+            cmd = json.loads(r_cg.stdout)["command"]
+            self.assertEqual(cmd[0], str(self.mpiexec))
+            self.assertIn("--tool=callgrind", cmd)
+            self.assertGreater(cmd.index("--tool=callgrind"), cmd.index("-n"))
+
+    def test_shared_benchmark_profiles_in_workspace_parse_cleanly(self):
+        cli_dir = CLI_PATH.resolve().parent
+        in_tools = cli_dir / "benchmarks"
+        in_shared = cli_dir.parent / "benchmarks"
+        if in_tools.is_dir() and any(in_tools.glob("*.toml")):
+            bench_dir = in_tools
+            profiles = cp2k_dev.discover_benchmark_profiles(cli_dir.parent)
+        elif in_shared.is_dir() and any(in_shared.glob("*.toml")):
+            bench_dir = in_shared
+            profiles = cp2k_dev.discover_benchmark_profiles(None, shared_dir=cli_dir.parent)
+        else:
+            self.skipTest("no sibling tools/benchmarks or shared/benchmarks TOML profiles")
+        self.assertIn("vdw", profiles)
+        self.assertIn("scf", profiles)
+        self.assertIn("quick", profiles["vdw"].levels)
+        self.assertIn("production", profiles["vdw"].levels)
+        for lvl_spec in profiles["vdw"].levels.values():
+            inp = (bench_dir / lvl_spec.input_path).resolve()
+            self.assertTrue(inp.is_file(), f"Missing vdW benchmark input: {inp}")
+
+    def test_in_repo_script_discovers_workspace_shared_not_repo_benchmarks(self):
+        (self.repo / "benchmarks").mkdir(exist_ok=True)
+        in_repo_cli = self.repo / "tools" / "cp2k-dev"
+        in_repo_cli.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        found, _ = cp2k_dev.discover_shared_dir(None, script_path=in_repo_cli, env={})
+        self.assertEqual(found, self.shared_dir.resolve())
+
+    def test_build_profiles_list_resolution_and_cmake_configure_inheritance(self):
+        # 1. `build --list-profiles --json` lists release, debug, sanitize, profile read-only
+        r_list = self._run_cli("build", "--list-profiles", "--json")
+        self.assertEqual(r_list.returncode, 0, r_list.stderr)
+        inv = json.loads(r_list.stdout)["build_profiles"]
+        for name in ("release", "debug", "sanitize", "profile"):
+            self.assertIn(name, inv)
+        self.assertFalse((self.bdir.parent / "cp2k-sanitize").exists())
+
+        # 2. Primary build dir is RelWithDebInfo, so 'sanitize' resolves to sibling cp2k-sanitize
+        cfg = cp2k_dev.load_dev_config(self.repo)
+        pdir, _, spec = cp2k_dev.resolve_profile_build_dir(
+            self.repo, self.bdir, "sanitize", cfg
+        )
+        self.assertEqual(pdir, (self.bdir.parent / "cp2k-sanitize").resolve())
+        self.assertIn("-fsanitize=address,undefined", spec.c_flags)
+        self.assertIn("ASAN_OPTIONS", spec.runtime_env)
+
+        # 3. CMake configure command inherits from CMakeCache.txt and appends sanitizer flags
+        cmd_cache = cp2k_dev.build_cmake_configure_cmd(self.repo, self.bdir, pdir, spec)
+        self.assertEqual(cmd_cache[:3], ["cmake", "-S", str(self.repo.resolve())])
+        self.assertIn(f"-DCMAKE_BUILD_TYPE={spec.cmake_build_type}", cmd_cache)
+        self.assertTrue(any("-fsanitize=address,undefined" in tok for tok in cmd_cache))
+        self.assertTrue(any("-DCP2K_USE_MPI=ON" == tok for tok in cmd_cache))
+
+        # 4. CMake configure command also inherits cleanly from local.args when present
+        (self.bdir / "local.args").write_text(
+            f"{self.repo} -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-march=native "
+            "-DCMAKE_PREFIX_PATH=/opt/fake-deps -DCP2K_USE_MPI=ON\n",
+            encoding="utf-8",
+        )
+        prof_dir, _, prof_spec = cp2k_dev.resolve_profile_build_dir(
+            self.repo, self.bdir, "profile", cfg
+        )
+        cmd_local = cp2k_dev.build_cmake_configure_cmd(self.repo, self.bdir, prof_dir, prof_spec)
+        self.assertIn("-DCMAKE_PREFIX_PATH=/opt/fake-deps", cmd_local)
+        self.assertIn("-DCMAKE_BUILD_TYPE=RelWithDebInfo", cmd_local)
+        self.assertTrue(
+            any(
+                tok.startswith("-DCMAKE_C_FLAGS=") and "-march=native" in tok and "-fno-omit-frame-pointer" in tok
+                for tok in cmd_local
+            )
+        )
+
+        # 5. ASAN_OPTIONS partitions test cache keys
+        build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
+        plan = cp2k_dev.build_plan(
+            self.repo, build, "check", [], explicit_targets=["QS/regtest-custom"], no_build=True
+        )
+        k_plain = cp2k_dev.compute_test_cache_key(self.repo, build, plan, env={}).key
+        k_asan = cp2k_dev.compute_test_cache_key(
+            self.repo, build, plan, env={"ASAN_OPTIONS": "detect_leaks=0"}
+        ).key
+        self.assertNotEqual(k_plain, k_asan)
+
+        # 6. `profile --tool memcheck --dry-run` wraps cp2k inside mpiexec (when valgrind installed)
+        import shutil
+        if shutil.which("valgrind"):
+            inp = self.repo / "tests" / "QS" / "regtest-custom" / "a.inp"
+            r_mc = self._run_cli(
+                "profile", str(inp), "--tool", "memcheck", "--ranks", "2", "--dry-run", "--json"
+            )
+            self.assertEqual(r_mc.returncode, 0, r_mc.stderr)
+            cmd = json.loads(r_mc.stdout)["command"]
+            self.assertIn("--tool=memcheck", cmd)
+            self.assertGreater(cmd.index("--tool=memcheck"), cmd.index("-n"))
 
 
 if __name__ == "__main__":

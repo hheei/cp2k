@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Host-neutral development CLI for incremental CP2K builds and targeted tests.
+"""Host-neutral development CLI for incremental CP2K builds, targeted tests, runs, and benchmarks.
 
-Scope (Phase 1 + Phase 2):
+Scope:
 - Read-only workspace inspection (`status`) and test/build routing (`plan`)
 - Incremental CMake/Ninja target builds (`build`) coordinating with `local.lock`
-- Change-aware test tiers (`quick`, `check`, `verify`) and explicit domain runs (`test`)
-- Native verification via CTest and `tests/do_regtest.py --restrictdir`
-- Conservative, invalidatable test-result cache (atomic POSIX writes, success-only)
+- Change-aware test tiers (`quick`, `check`, `verify`) with automatic topic-branch `--base` fallback
+- Explicit domain/batch execution (`test`) and configurable routing via `tools/cp2k-dev.toml`
+- Worktree-local resource budgets via `../cp2k-dev.local.toml` (overridable via CLI/env)
+- Unified CP2K input runner (`run`), declarative benchmark profiles (`bench`), and profiling (`profile`)
+- Conservative, invalidatable test-result cache (atomic POSIX writes, success-only, tracks `CP2K_*` toggles)
 - Safe opt-in `--keepalive` / `--no-keepalive` gating (default conservative off)
 - Host-neutral POSIX `flock` build/test/scratch resource coordination (no daemon)
 """
@@ -20,6 +22,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import fcntl
 import fnmatch
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -27,6 +30,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -41,10 +45,16 @@ EXIT_NO_CHANGES = 2
 EXIT_ALL_SKIPPED = 3
 EXIT_LOCK_BUSY = 4
 
-# Phase 2 test-result cache & keepalive constants
-CACHE_SCHEMA_VERSION = "cp2k-dev-test-cache-v1"
+# Test-result cache & keepalive constants
+CACHE_SCHEMA_VERSION = "cp2k-dev-test-cache-v2"
+CACHE_DIR_VERSION = "v2"
 CACHE_MAX_ENTRIES = 256
 BINARY_FULL_HASH_MAX_BYTES = 32 * 1024 * 1024
+
+# Conservative auto-parallelism caps when not explicitly configured via CLI, env,
+# or ../cp2k-dev.local.toml (avoids CPU oversubscription across concurrent agents).
+DEFAULT_MAX_AUTO_BUILD_JOBS = 8
+DEFAULT_MAX_AUTO_TEST_MAXTASKS = 4
 
 # Mirrors KEEPALIVE_SKIP_DIRS in tests/do_regtest.py so keepalive is only enabled
 # for explicitly compatible multi-input regtest directories.
@@ -71,7 +81,15 @@ CACHE_RELEVANT_ENV_KEYS: Tuple[str, ...] = (
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
     "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
     "CP2K_DATA_DIR",
+    "CP2K_MLIR_VDW",
+    "CP2K_FM_BLAS_THREADS",
+    "CP2K_OMP_TRACE",
+    "ASAN_OPTIONS",
+    "UBSAN_OPTIONS",
+    "LSAN_OPTIONS",
+    "TSAN_OPTIONS",
     "LD_LIBRARY_PATH",
     "LD_PRELOAD",
     "FI_PROVIDER",
@@ -79,6 +97,9 @@ CACHE_RELEVANT_ENV_KEYS: Tuple[str, ...] = (
     "UCX_NET_DEVICES",
 )
 CACHE_RELEVANT_ENV_PREFIXES: Tuple[str, ...] = (
+    "CP2K_",
+    "DBM_MULTIPLY_",
+    "LIBXSMM_",
     "OMP_",
     "KMP_",
     "GOMP_",
@@ -89,6 +110,9 @@ CACHE_RELEVANT_ENV_PREFIXES: Tuple[str, ...] = (
     "MV2_",
     "SLURM_CPU_BIND",
 )
+# Tool-control variables are excluded from test-cache runtime env hashing
+# (build_dir and mpiexec are hashed directly in build/execution identity).
+CACHE_IGNORED_ENV_PREFIXES: Tuple[str, ...] = ("CP2K_DEV_",)
 
 
 # ======================================================================================
@@ -139,6 +163,94 @@ DOMAINS: Dict[str, DomainSpec] = {
             "QS/regtest-dft-vdw-corr-3",
             "QS/regtest-dft-vdw-corr-4",
             "DFTB/regtest-vdw",
+        ),
+        quick_smoketest=True,
+    ),
+    "mlir": DomainSpec(
+        name="mlir",
+        description="MLIR optimization pilots, schedules, and C/Fortran bridges",
+        quick_batches=("QS/regtest-dft-vdw-corr-1", "QS/regtest-gpw-2-1"),
+        check_batches=(
+            "QS/regtest-dft-vdw-corr-1",
+            "QS/regtest-dft-vdw-corr-3",
+            "QS/regtest-xc",
+            "QS/regtest-gpw-2-1",
+        ),
+        verify_batches=(
+            "QS/regtest-dft-vdw-corr-1",
+            "QS/regtest-dft-vdw-corr-3",
+            "QS/regtest-xc",
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-ot",
+        ),
+        quick_smoketest=True,
+    ),
+    "grid": DomainSpec(
+        name="grid",
+        description="Realspace grid collocate/integrate kernels and task lists",
+        quick_batches=("UNIT/grid_unittest",),
+        check_batches=(
+            "UNIT/grid_unittest",
+            "UNIT/realspace_grid_cube_unittest",
+            "QS/regtest-gpw-2-1",
+        ),
+        verify_batches=(
+            "UNIT/grid_unittest",
+            "UNIT/realspace_grid_cube_unittest",
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-gpw-2-2",
+            "QS/regtest-gpw-3",
+        ),
+        quick_smoketest=False,
+    ),
+    "fft": DomainSpec(
+        name="fft",
+        description="Plane-wave FFT backends, transforms, and PW grids",
+        quick_batches=("UNIT/realspace_grid_cube_unittest", "QS/regtest-gpw-2-1"),
+        check_batches=(
+            "UNIT/realspace_grid_cube_unittest",
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-ps-implicit-1-1",
+        ),
+        verify_batches=(
+            "UNIT/realspace_grid_cube_unittest",
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-gpw-2-2",
+            "QS/regtest-ps-implicit-1-1",
+            "QS/regtest-dft-vdw-corr-1",
+        ),
+        quick_smoketest=True,
+    ),
+    "xc": DomainSpec(
+        name="xc",
+        description="Exchange-correlation functionals and Libxc wrappers",
+        quick_batches=("QS/regtest-xc",),
+        check_batches=("QS/regtest-xc", "QS/regtest-gpw-2-1"),
+        verify_batches=(
+            "QS/regtest-xc",
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-dft-vdw-corr-1",
+            "QS/regtest-dft-vdw-corr-3",
+        ),
+        quick_smoketest=True,
+    ),
+    "fm": DomainSpec(
+        name="fm",
+        description="Full-matrix linear algebra, Cholesky, diagonalization, and Arnoldi",
+        quick_batches=(
+            "UNIT/orbital_transformation_matrices_unittest",
+            "QS/regtest-gpw-2-1",
+        ),
+        check_batches=(
+            "UNIT/orbital_transformation_matrices_unittest",
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-ot",
+        ),
+        verify_batches=(
+            "UNIT/orbital_transformation_matrices_unittest",
+            "QS/regtest-gpw-2-1",
+            "QS/regtest-ot",
+            "QS/regtest-gpw-2-2",
         ),
         quick_smoketest=True,
     ),
@@ -260,9 +372,21 @@ DOMAINS: Dict[str, DomainSpec] = {
 # Ordered glob rules mapping repository-relative POSIX paths to domain names.
 # A path may match multiple rules; unmatched non-doc paths fall back to "core".
 PATH_DOMAIN_RULES: Tuple[Tuple[str, str], ...] = (
-    # Tools self-tests
+    # Tools self-tests & benchmark profiles
     ("tools/cp2k-dev", "tools"),
+    ("tools/cp2k-dev.toml", "tools"),
     ("tools/test_cp2k_dev.py", "tools"),
+    ("tools/benchmarks/*", "tools"),
+    ("tools/benchmarks/**", "tools"),
+    # MLIR optimization pilots & compiler schedules
+    ("experimental/mlir-pilot/*", "mlir"),
+    ("experimental/mlir-pilot/**", "mlir"),
+    ("experimental/mlir*/*", "mlir"),
+    ("experimental/mlir*/**", "mlir"),
+    ("plugins/mlir*/*", "mlir"),
+    ("plugins/mlir*/**", "mlir"),
+    ("src/mlir/*", "mlir"),
+    ("src/mlir/**", "mlir"),
     # TRIC
     ("plugins/tric/*", "tric"),
     ("plugins/tric/**", "tric"),
@@ -280,6 +404,37 @@ PATH_DOMAIN_RULES: Tuple[Tuple[str, str], ...] = (
     ("tests/QS/regtest-dft-d*/**", "vdw"),
     ("tests/DFTB/regtest-vdw/*", "vdw"),
     ("tests/DFTB/regtest-vdw/**", "vdw"),
+    # Realspace grid collocate/integrate
+    ("src/grid/*", "grid"),
+    ("src/grid/**", "grid"),
+    ("src/pw/realspace_grid_*", "grid"),
+    ("src/pw/rs_pw_interface.*", "grid"),
+    ("src/qs_collocate_density.*", "grid"),
+    ("src/qs_integrate_potential*", "grid"),
+    # Plane-wave FFT & PW grids
+    ("src/pw/fft/*", "fft"),
+    ("src/pw/fft/**", "fft"),
+    ("src/pw/fft_tools.*", "fft"),
+    ("src/pw/pw_copy*", "fft"),
+    ("src/pw/pw_grid*", "fft"),
+    ("src/pw/pw_methods.*", "fft"),
+    ("src/pw/pw_types.*", "fft"),
+    ("src/pw/pw_fft_*", "fft"),
+    ("src/pw/pw_ops.*", "fft"),
+    ("src/pw/pw_c_api.*", "fft"),
+    ("src/pw/cp2k_pw_c_api.h", "fft"),
+    ("src/pw/pw_simd_transpose.*", "fft"),
+    # Exchange-correlation
+    ("src/xc/*", "xc"),
+    ("src/xc/**", "xc"),
+    ("src/qs_vxc.*", "xc"),
+    ("tests/QS/regtest-xc/*", "xc"),
+    ("tests/QS/regtest-xc/**", "xc"),
+    # Full-matrix linear algebra & Arnoldi
+    ("src/fm/*", "fm"),
+    ("src/fm/**", "fm"),
+    ("src/arnoldi/*", "fm"),
+    ("src/arnoldi/**", "fm"),
     # IMPLICIT Poisson / Dirichlet / Dielectric
     ("src/pw/ps_implicit_*", "implicit"),
     ("src/pw/dirichlet_bc_*", "implicit"),
@@ -300,7 +455,10 @@ PATH_DOMAIN_RULES: Tuple[Tuple[str, str], ...] = (
     ("tests/QS/regtest-hirshfeld/**", "cdft"),
     ("tests/QMMM/QS/regtest-cdft/*", "cdft"),
     ("tests/QMMM/QS/regtest-cdft/**", "cdft"),
-    # SCF / OT / Mixing
+    # SCF / OT / Mixing / Wavefunction history
+    ("src/ot/*", "scf"),
+    ("src/ot/**", "scf"),
+    ("src/preconditioner*", "scf"),
     ("src/qs_scf*", "scf"),
     ("src/qs_ot*", "scf"),
     ("src/qs_outer_scf.*", "scf"),
@@ -311,6 +469,7 @@ PATH_DOMAIN_RULES: Tuple[Tuple[str, str], ...] = (
     ("src/qs_charge_mixing.*", "scf"),
     ("src/qs_density_mixing_types.*", "scf"),
     ("src/dm_ls_scf*", "scf"),
+    ("src/qs_wf_history_*", "scf"),
     ("tests/QS/regtest-ot*", "scf"),
     ("tests/QS/regtest-ot*/**", "scf"),
     ("tests/QS/regtest-gcscf/*", "scf"),
@@ -336,6 +495,8 @@ CTEST_TO_CMAKE_TARGET: Dict[str, str] = {
 
 DOC_ROOT_FILES: Set[str] = {
     "README.md",
+    "AGENTS.md",
+    "DEVELOP.md",
     "INSTALL.md",
     "CONTRIBUTING.md",
     "LICENSE",
@@ -344,6 +505,24 @@ DOC_ROOT_FILES: Set[str] = {
     ".gitattributes",
     ".git-blame-ignore-revs",
 }
+
+BUILTIN_DOC_ONLY_GLOBS: Tuple[str, ...] = (
+    "docs/**",
+    "plugins/**/*.md",
+    "plugins/**/*.rst",
+    "experimental/**/*.md",
+    "experimental/**/*.rst",
+    "tools/**/*.md",
+    "benchmarks/**/*.md",
+)
+
+BUILTIN_IGNORE_PATHS: Tuple[str, ...] = (
+    "tmp/**",
+    "graphify-out/**",
+    "**/graphify-out/**",
+)
+
+DEFAULT_AUTO_BASE_CANDIDATES: Tuple[str, ...] = ("main", "master", "@{upstream}")
 
 CMAKE_FLAG_TO_CP2K_FLAG: Tuple[Tuple[str, str], ...] = (
     ("CP2K_USE_MPI", "parallel"),
@@ -373,14 +552,177 @@ class GitChanges:
     branch: str
     head: str
     base: Optional[str]
+    base_source: str = "none"
     staged: List[str] = field(default_factory=list)
     unstaged: List[str] = field(default_factory=list)
     untracked: List[str] = field(default_factory=list)
     base_diff: List[str] = field(default_factory=list)
+    ignored: List[str] = field(default_factory=list)
 
     @property
     def all_files(self) -> List[str]:
         return sorted(set(self.staged + self.unstaged + self.untracked + self.base_diff))
+
+
+@dataclass(frozen=True)
+class BuildProfileSpec:
+    name: str
+    description: str
+    cmake_build_type: str = "Release"
+    c_flags: Tuple[str, ...] = ()
+    cxx_flags: Tuple[str, ...] = ()
+    fortran_flags: Tuple[str, ...] = ()
+    linker_flags: Tuple[str, ...] = ()
+    cmake_args: Tuple[str, ...] = ()
+    runtime_env: Dict[str, str] = field(default_factory=dict)
+
+
+BUILTIN_BUILD_PROFILES: Dict[str, BuildProfileSpec] = {
+    "release": BuildProfileSpec(
+        name="release",
+        description="Optimized release build (default development and performance testing)",
+        cmake_build_type="Release",
+    ),
+    "debug": BuildProfileSpec(
+        name="debug",
+        description="Debug symbols, assertions, and Fortran runtime checks (bounds, recursion)",
+        cmake_build_type="Debug",
+        c_flags=("-g", "-O1", "-fno-omit-frame-pointer"),
+        cxx_flags=("-g", "-O1", "-fno-omit-frame-pointer"),
+        fortran_flags=("-g", "-O1", "-fcheck=bounds,recursion", "-fbacktrace"),
+    ),
+    "sanitize": BuildProfileSpec(
+        name="sanitize",
+        description=(
+            "AddressSanitizer + UndefinedBehaviorSanitizer (~2x overhead; "
+            "MLIR AOT objects require separate LLVM sanitizer instrumentation)"
+        ),
+        cmake_build_type="RelWithDebInfo",
+        c_flags=(
+            "-O1",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
+        ),
+        cxx_flags=(
+            "-O1",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
+        ),
+        fortran_flags=(
+            "-O1",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined",
+            "-fcheck=bounds",
+        ),
+        linker_flags=("-fsanitize=address,undefined",),
+        runtime_env={
+            "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:abort_on_error=1",
+            "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+        },
+    ),
+    "profile": BuildProfileSpec(
+        name="profile",
+        description="Release optimization (-O3) with debug symbols and frame pointers for perf/line-level profiling",
+        cmake_build_type="RelWithDebInfo",
+        c_flags=("-O3", "-g", "-fno-omit-frame-pointer"),
+        cxx_flags=("-O3", "-g", "-fno-omit-frame-pointer"),
+        fortran_flags=("-O3", "-g", "-fno-omit-frame-pointer"),
+    ),
+}
+
+
+@dataclass
+class DevConfig:
+    project_config_path: Optional[Path] = None
+    project_config_loaded: bool = False
+    local_config_path: Optional[Path] = None
+    local_config_loaded: bool = False
+    # Resources
+    build_jobs: Optional[int] = None
+    build_jobs_source: str = "auto"
+    max_auto_build_jobs: int = DEFAULT_MAX_AUTO_BUILD_JOBS
+    test_ranks: Optional[int] = None
+    test_ranks_source: str = "auto"
+    test_threads: Optional[int] = None
+    test_threads_source: str = "auto"
+    test_maxtasks: Optional[int] = None
+    test_maxtasks_source: str = "auto"
+    max_auto_test_maxtasks: int = DEFAULT_MAX_AUTO_TEST_MAXTASKS
+    test_num_gpus: Optional[int] = None
+    test_num_gpus_source: str = "auto"
+    run_ranks: Optional[int] = None
+    run_ranks_source: str = "auto"
+    run_threads: Optional[int] = None
+    run_threads_source: str = "auto"
+    # Git
+    auto_base_mode: str = "clean-only"
+    default_base: Optional[str] = None
+    auto_base_candidates: Tuple[str, ...] = DEFAULT_AUTO_BASE_CANDIDATES
+    # Cache
+    extra_cache_env_keys: Tuple[str, ...] = ()
+    extra_cache_env_prefixes: Tuple[str, ...] = ()
+    # Benchmark
+    benchmark_default_level: str = "quick"
+    benchmark_threads: Tuple[int, ...] = (1,)
+    benchmark_max_ranks: Optional[int] = None
+    benchmark_profile_dirs: Tuple[str, ...] = ("tools/benchmarks",)
+    benchmark_inline_profiles: Dict[str, Any] = field(default_factory=dict)
+    # Routing
+    domains: Dict[str, DomainSpec] = field(default_factory=lambda: dict(DOMAINS))
+    path_domain_rules: Tuple[Tuple[str, str], ...] = PATH_DOMAIN_RULES
+    doc_only_globs: Tuple[str, ...] = BUILTIN_DOC_ONLY_GLOBS
+    ignore_paths: Tuple[str, ...] = BUILTIN_IGNORE_PATHS
+    # Reusable on-demand build profiles
+    build_profiles: Dict[str, BuildProfileSpec] = field(
+        default_factory=lambda: dict(BUILTIN_BUILD_PROFILES)
+    )
+
+
+@dataclass
+class BenchmarkLevelSpec:
+    profile: str
+    level: str
+    input_path: str
+    ranks: Tuple[int, ...]
+    threads: Optional[Tuple[int, ...]]
+    repeats: int = 1
+    warmup: int = 0
+    wisdom: bool = False
+    env: Dict[str, str] = field(default_factory=dict)
+    metrics: Tuple[str, ...] = ()
+    requires_flags: Tuple[str, ...] = ()
+    timeout: Optional[int] = None
+    source: str = ""
+    profile_dir: Optional[Path] = None
+
+
+@dataclass
+class BenchmarkProfile:
+    name: str
+    description: str
+    source: str
+    levels: Dict[str, BenchmarkLevelSpec] = field(default_factory=dict)
+
+
+@dataclass
+class Cp2kRunResult:
+    returncode: int
+    walltime_sec: float
+    command: List[str]
+    env_overrides: Dict[str, str]
+    workdir: Path
+    input_path: Path
+    output_path: Optional[Path]
+    ranks: int
+    threads: int
+    parsed: Dict[str, Any] = field(default_factory=dict)
+    stdout_tail: str = ""
+    stderr_tail: str = ""
 
 
 @dataclass
@@ -469,6 +811,421 @@ class CacheLookup:
     component_digests: Dict[str, str] = field(default_factory=dict)
 
 
+def _parse_pos_int_field(val: Any, label: str, source: Path) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise RuntimeError(f"Invalid positive integer for '{label}' in {source}: {val!r}")
+    return val
+
+
+def _parse_int_list_field(val: Any, label: str, source: Path) -> Tuple[int, ...]:
+    if isinstance(val, int) and not isinstance(val, bool):
+        if val < 1:
+            raise RuntimeError(f"Invalid positive integer for '{label}' in {source}: {val!r}")
+        return (val,)
+    if isinstance(val, list) and val:
+        out: List[int] = []
+        for item in val:
+            out.append(_parse_pos_int_field(item, label, source))
+        return tuple(out)
+    raise RuntimeError(
+        f"Invalid integer or integer list for '{label}' in {source}: {val!r}"
+    )
+
+
+def _parse_str_tuple_field(val: Any, label: str, source: Path) -> Tuple[str, ...]:
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise RuntimeError(f"Expected list of strings for '{label}' in {source}: {val!r}")
+    return tuple(val)
+
+
+def _apply_config_table(cfg: DevConfig, data: Dict[str, Any], source: Path, layer: str) -> None:
+    res = data.get("resources")
+    if isinstance(res, dict):
+        if "build_jobs" in res:
+            cfg.build_jobs = _parse_pos_int_field(res["build_jobs"], "resources.build_jobs", source)
+            cfg.build_jobs_source = layer
+        if "max_auto_build_jobs" in res:
+            cfg.max_auto_build_jobs = _parse_pos_int_field(
+                res["max_auto_build_jobs"], "resources.max_auto_build_jobs", source
+            )
+        if "test_ranks" in res:
+            cfg.test_ranks = _parse_pos_int_field(res["test_ranks"], "resources.test_ranks", source)
+            cfg.test_ranks_source = layer
+        if "test_threads" in res:
+            cfg.test_threads = _parse_pos_int_field(
+                res["test_threads"], "resources.test_threads", source
+            )
+            cfg.test_threads_source = layer
+        if "test_maxtasks" in res:
+            cfg.test_maxtasks = _parse_pos_int_field(
+                res["test_maxtasks"], "resources.test_maxtasks", source
+            )
+            cfg.test_maxtasks_source = layer
+        if "max_auto_test_maxtasks" in res:
+            cfg.max_auto_test_maxtasks = _parse_pos_int_field(
+                res["max_auto_test_maxtasks"], "resources.max_auto_test_maxtasks", source
+            )
+        if "test_num_gpus" in res:
+            val = res["test_num_gpus"]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise RuntimeError(
+                    f"Invalid non-negative integer for 'resources.test_num_gpus' in {source}: {val!r}"
+                )
+            cfg.test_num_gpus = val
+            cfg.test_num_gpus_source = layer
+        if "run_ranks" in res:
+            cfg.run_ranks = _parse_pos_int_field(res["run_ranks"], "resources.run_ranks", source)
+            cfg.run_ranks_source = layer
+        if "run_threads" in res:
+            cfg.run_threads = _parse_pos_int_field(
+                res["run_threads"], "resources.run_threads", source
+            )
+            cfg.run_threads_source = layer
+
+    git_cfg = data.get("git")
+    if isinstance(git_cfg, dict):
+        if "auto_base_mode" in git_cfg:
+            mode = str(git_cfg["auto_base_mode"]).strip().lower()
+            if mode not in ("clean-only", "always", "off"):
+                raise RuntimeError(
+                    f"Invalid git.auto_base_mode in {source}: {mode!r} (expected clean-only|always|off)"
+                )
+            cfg.auto_base_mode = mode
+        if "default_base" in git_cfg:
+            raw = str(git_cfg["default_base"]).strip()
+            if raw.lower() == "auto":
+                cfg.default_base = None
+                if cfg.auto_base_mode == "off":
+                    cfg.auto_base_mode = "clean-only"
+            elif raw.lower() in ("", "off", "none"):
+                cfg.default_base = None
+                if raw.lower() == "off":
+                    cfg.auto_base_mode = "off"
+            else:
+                cfg.default_base = raw
+        if "auto_base_candidates" in git_cfg:
+            cfg.auto_base_candidates = _parse_str_tuple_field(
+                git_cfg["auto_base_candidates"], "git.auto_base_candidates", source
+            )
+
+    cache_cfg = data.get("cache")
+    if isinstance(cache_cfg, dict):
+        if "extra_env_keys" in cache_cfg:
+            keys = _parse_str_tuple_field(
+                cache_cfg["extra_env_keys"], "cache.extra_env_keys", source
+            )
+            cfg.extra_cache_env_keys = tuple(_dedup_ordered([*cfg.extra_cache_env_keys, *keys]))
+        if "extra_env_prefixes" in cache_cfg:
+            prefs = _parse_str_tuple_field(
+                cache_cfg["extra_env_prefixes"], "cache.extra_env_prefixes", source
+            )
+            cfg.extra_cache_env_prefixes = tuple(
+                _dedup_ordered([*cfg.extra_cache_env_prefixes, *prefs])
+            )
+
+    bench_cfg = data.get("benchmark")
+    if isinstance(bench_cfg, dict):
+        if "default_level" in bench_cfg:
+            lvl = str(bench_cfg["default_level"]).strip()
+            if lvl:
+                cfg.benchmark_default_level = lvl
+        if "threads" in bench_cfg:
+            cfg.benchmark_threads = _parse_int_list_field(
+                bench_cfg["threads"], "benchmark.threads", source
+            )
+        if "max_ranks" in bench_cfg:
+            cfg.benchmark_max_ranks = _parse_pos_int_field(
+                bench_cfg["max_ranks"], "benchmark.max_ranks", source
+            )
+        if "profile_dirs" in bench_cfg:
+            dirs = _parse_str_tuple_field(
+                bench_cfg["profile_dirs"], "benchmark.profile_dirs", source
+            )
+            cfg.benchmark_profile_dirs = tuple(
+                _dedup_ordered([*dirs, *cfg.benchmark_profile_dirs])
+            )
+        if isinstance(bench_cfg.get("profiles"), dict):
+            cfg.benchmark_inline_profiles.update(bench_cfg["profiles"])
+
+    doms_cfg = data.get("domains")
+    if isinstance(doms_cfg, dict):
+        for dom_name, spec_tbl in doms_cfg.items():
+            if not isinstance(spec_tbl, dict):
+                raise RuntimeError(f"Invalid [domains.{dom_name}] table in {source}")
+            existing = cfg.domains.get(dom_name)
+            cfg.domains[dom_name] = DomainSpec(
+                name=dom_name,
+                description=str(
+                    spec_tbl.get("description", existing.description if existing else dom_name)
+                ),
+                quick_ctests=_parse_str_tuple_field(
+                    spec_tbl["quick_ctests"], f"domains.{dom_name}.quick_ctests", source
+                )
+                if "quick_ctests" in spec_tbl
+                else (existing.quick_ctests if existing else ()),
+                check_ctests=_parse_str_tuple_field(
+                    spec_tbl["check_ctests"], f"domains.{dom_name}.check_ctests", source
+                )
+                if "check_ctests" in spec_tbl
+                else (existing.check_ctests if existing else ()),
+                verify_ctests=_parse_str_tuple_field(
+                    spec_tbl["verify_ctests"], f"domains.{dom_name}.verify_ctests", source
+                )
+                if "verify_ctests" in spec_tbl
+                else (existing.verify_ctests if existing else ()),
+                quick_batches=_parse_str_tuple_field(
+                    spec_tbl["quick_batches"], f"domains.{dom_name}.quick_batches", source
+                )
+                if "quick_batches" in spec_tbl
+                else (existing.quick_batches if existing else ()),
+                check_batches=_parse_str_tuple_field(
+                    spec_tbl["check_batches"], f"domains.{dom_name}.check_batches", source
+                )
+                if "check_batches" in spec_tbl
+                else (existing.check_batches if existing else ()),
+                verify_batches=_parse_str_tuple_field(
+                    spec_tbl["verify_batches"], f"domains.{dom_name}.verify_batches", source
+                )
+                if "verify_batches" in spec_tbl
+                else (existing.verify_batches if existing else ()),
+                quick_smoketest=bool(
+                    spec_tbl.get(
+                        "quick_smoketest",
+                        existing.quick_smoketest if existing else True,
+                    )
+                ),
+                runs_tools_tests=bool(
+                    spec_tbl.get(
+                        "runs_tools_tests",
+                        existing.runs_tools_tests if existing else False,
+                    )
+                ),
+            )
+
+    routing_cfg = data.get("routing")
+    if isinstance(routing_cfg, dict):
+        if "doc_only_globs" in routing_cfg:
+            globs = _parse_str_tuple_field(
+                routing_cfg["doc_only_globs"], "routing.doc_only_globs", source
+            )
+            cfg.doc_only_globs = tuple(_dedup_ordered([*cfg.doc_only_globs, *globs]))
+        if "ignore_paths" in routing_cfg:
+            ig = _parse_str_tuple_field(
+                routing_cfg["ignore_paths"], "routing.ignore_paths", source
+            )
+            cfg.ignore_paths = tuple(_dedup_ordered([*cfg.ignore_paths, *ig]))
+        if "path_rules" in routing_cfg:
+            raw_rules = routing_cfg["path_rules"]
+            if not isinstance(raw_rules, list):
+                raise RuntimeError(f"Expected list of [glob, domain] for routing.path_rules in {source}")
+            parsed_rules: List[Tuple[str, str]] = []
+            for entry in raw_rules:
+                if (
+                    not isinstance(entry, list)
+                    or len(entry) != 2
+                    or not all(isinstance(x, str) for x in entry)
+                ):
+                    raise RuntimeError(
+                        f"Invalid routing.path_rules entry in {source}: {entry!r} (expected [glob, domain])"
+                    )
+                parsed_rules.append((entry[0], entry[1]))
+            if routing_cfg.get("replace_path_rules"):
+                cfg.path_domain_rules = tuple(parsed_rules)
+            else:
+                merged: List[Tuple[str, str]] = []
+                seen_rules: Set[Tuple[str, str]] = set()
+                for pair in [*parsed_rules, *cfg.path_domain_rules]:
+                    if pair not in seen_rules:
+                        seen_rules.add(pair)
+                        merged.append(pair)
+                cfg.path_domain_rules = tuple(merged)
+
+    bp_cfg = data.get("build_profiles")
+    if isinstance(bp_cfg, dict):
+        for prof_name, tbl in bp_cfg.items():
+            if not isinstance(tbl, dict):
+                raise RuntimeError(f"Invalid [build_profiles.{prof_name}] table in {source}")
+            existing_bp = cfg.build_profiles.get(prof_name)
+            rt_env = dict(existing_bp.runtime_env) if existing_bp else {}
+            if isinstance(tbl.get("runtime_env"), dict):
+                rt_env.update({str(k): str(v) for k, v in tbl["runtime_env"].items()})
+            cfg.build_profiles[prof_name] = BuildProfileSpec(
+                name=prof_name,
+                description=str(
+                    tbl.get("description", existing_bp.description if existing_bp else prof_name)
+                ),
+                cmake_build_type=str(
+                    tbl.get(
+                        "cmake_build_type",
+                        existing_bp.cmake_build_type if existing_bp else "Release",
+                    )
+                ),
+                c_flags=_parse_str_tuple_field(
+                    tbl["c_flags"], f"build_profiles.{prof_name}.c_flags", source
+                )
+                if "c_flags" in tbl
+                else (existing_bp.c_flags if existing_bp else ()),
+                cxx_flags=_parse_str_tuple_field(
+                    tbl["cxx_flags"], f"build_profiles.{prof_name}.cxx_flags", source
+                )
+                if "cxx_flags" in tbl
+                else (existing_bp.cxx_flags if existing_bp else ()),
+                fortran_flags=_parse_str_tuple_field(
+                    tbl["fortran_flags"], f"build_profiles.{prof_name}.fortran_flags", source
+                )
+                if "fortran_flags" in tbl
+                else (existing_bp.fortran_flags if existing_bp else ()),
+                linker_flags=_parse_str_tuple_field(
+                    tbl["linker_flags"], f"build_profiles.{prof_name}.linker_flags", source
+                )
+                if "linker_flags" in tbl
+                else (existing_bp.linker_flags if existing_bp else ()),
+                cmake_args=_parse_str_tuple_field(
+                    tbl["cmake_args"], f"build_profiles.{prof_name}.cmake_args", source
+                )
+                if "cmake_args" in tbl
+                else (existing_bp.cmake_args if existing_bp else ()),
+                runtime_env=rt_env,
+            )
+
+
+def load_dev_config(
+    repo: Optional[Path] = None,
+    *,
+    explicit_config: Optional[str] = None,
+    explicit_local_config: Optional[str] = None,
+    no_local_config: bool = False,
+    script_path: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> DevConfig:
+    """Load shared defaults (<script_dir>/cp2k-dev.toml or tools/cp2k-dev.toml) + worktree-local overrides."""
+    env_map = env if env is not None else os.environ
+    cfg = DevConfig()
+
+    sp = (script_path or Path(__file__)).resolve()
+    proj_explicit = explicit_config or env_map.get("CP2K_DEV_CONFIG")
+    if proj_explicit:
+        proj_path = Path(proj_explicit).expanduser().resolve()
+    else:
+        script_cfg = sp.parent / "cp2k-dev.toml"
+        repo_cfg = (repo / "tools" / "cp2k-dev.toml") if repo is not None else None
+        if script_cfg.is_file():
+            proj_path = script_cfg
+        elif repo_cfg is not None and repo_cfg.is_file():
+            proj_path = repo_cfg
+        else:
+            proj_path = script_cfg
+
+    cfg.project_config_path = proj_path
+    if proj_path.is_file():
+        try:
+            proj_data = tomllib.loads(proj_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise RuntimeError(f"Failed to load default config {proj_path}: {exc}") from exc
+        if not isinstance(proj_data, dict):
+            raise RuntimeError(f"Invalid TOML root in {proj_path}")
+        _apply_config_table(cfg, proj_data, proj_path, layer="project")
+        cfg.project_config_loaded = True
+    elif proj_explicit:
+        raise RuntimeError(f"Specified --config file not found: {proj_path}")
+
+    if not no_local_config and (repo is not None or explicit_local_config or env_map.get("CP2K_DEV_LOCAL_CONFIG")):
+        loc_explicit = explicit_local_config or env_map.get("CP2K_DEV_LOCAL_CONFIG")
+        loc_path = (
+            Path(loc_explicit).expanduser().resolve()
+            if loc_explicit
+            else (repo.parent / "cp2k-dev.local.toml")  # type: ignore[union-attr]
+        )
+        cfg.local_config_path = loc_path
+        if loc_path.is_file():
+            try:
+                loc_data = tomllib.loads(loc_path.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                raise RuntimeError(f"Failed to load local config {loc_path}: {exc}") from exc
+            if not isinstance(loc_data, dict):
+                raise RuntimeError(f"Invalid TOML root in {loc_path}")
+            _apply_config_table(cfg, loc_data, loc_path, layer="local")
+            cfg.local_config_loaded = True
+        elif loc_explicit:
+            raise RuntimeError(f"Specified --local-config file not found: {loc_path}")
+
+    return cfg
+
+
+def resolve_resource_budget(
+    build: BuildInfo,
+    config: Optional[DevConfig] = None,
+    *,
+    cli_jobs: Optional[int] = None,
+    cli_ranks: Optional[int] = None,
+    cli_threads: Optional[int] = None,
+    cli_maxtasks: Optional[int] = None,
+    cli_num_gpus: Optional[int] = None,
+    mode: str = "test",
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    cfg = config or DevConfig()
+    cpus = available_cpus()
+
+    if cli_jobs is not None:
+        jobs, jobs_src = max(1, cli_jobs), "cli"
+    else:
+        jobs, jobs_src = default_jobs_with_source(env=env, config=cfg)
+
+    if cli_ranks is not None:
+        mpiranks, ranks_src = max(1, cli_ranks), "cli"
+        if not build.use_mpi and mode == "test":
+            mpiranks = 1
+    else:
+        if not build.use_mpi:
+            mpiranks, ranks_src = 1, "serial"
+        elif mode == "run" and cfg.run_ranks is not None:
+            mpiranks, ranks_src = min(cfg.run_ranks, max(1, cpus)) if cfg.run_ranks_source == "project" else cfg.run_ranks, cfg.run_ranks_source
+        elif cfg.test_ranks is not None:
+            mpiranks, ranks_src = min(cfg.test_ranks, max(1, cpus)) if cfg.test_ranks_source == "project" else cfg.test_ranks, cfg.test_ranks_source
+        else:
+            mpiranks, ranks_src = default_mpiranks(build.use_mpi), "auto"
+
+    if cli_threads is not None:
+        ompthreads, threads_src = max(1, cli_threads), "cli"
+    elif mode == "run" and cfg.run_threads is not None:
+        ompthreads, threads_src = cfg.run_threads, cfg.run_threads_source
+    elif cfg.test_threads is not None:
+        ompthreads, threads_src = cfg.test_threads, cfg.test_threads_source
+    else:
+        ompthreads, threads_src = 1, "auto"
+
+    if cli_maxtasks is not None:
+        maxtasks, maxtasks_src = max(1, cli_maxtasks), "cli"
+    elif cfg.test_maxtasks is not None:
+        maxtasks = max(mpiranks * ompthreads, cfg.test_maxtasks)
+        maxtasks_src = cfg.test_maxtasks_source
+    else:
+        maxtasks = max(mpiranks * ompthreads, min(cpus, cfg.max_auto_test_maxtasks))
+        maxtasks_src = f"auto (cap={cfg.max_auto_test_maxtasks})"
+
+    if cli_num_gpus is not None:
+        num_gpus, num_gpus_src = cli_num_gpus, "cli"
+    elif cfg.test_num_gpus is not None:
+        num_gpus, num_gpus_src = cfg.test_num_gpus, cfg.test_num_gpus_source
+    else:
+        num_gpus, num_gpus_src = None, "auto"
+
+    return {
+        "cpus": cpus,
+        "jobs": jobs,
+        "jobs_source": jobs_src,
+        "mpiranks": mpiranks,
+        "ranks_source": ranks_src,
+        "ompthreads": ompthreads,
+        "threads_source": threads_src,
+        "maxtasks": maxtasks,
+        "maxtasks_source": maxtasks_src,
+        "num_gpus": num_gpus,
+        "num_gpus_source": num_gpus_src,
+    }
+
+
 # ======================================================================================
 # Helpers: Path, CMakeCache, Lock, Git, Capabilities
 # ======================================================================================
@@ -499,30 +1256,172 @@ def parse_cmake_cache(cache_path: Path) -> Dict[str, str]:
     return data
 
 
-def discover_repo_root(explicit_repo: Optional[str], script_path: Optional[Path] = None) -> Path:
-    if explicit_repo:
-        root = Path(explicit_repo).expanduser().resolve()
-        if not (root / "CMakeLists.txt").is_file():
-            raise RuntimeError(f"--repo does not look like a CP2K source tree: {root}")
-        return root
+def _is_cp2k_checkout(path: Path) -> bool:
+    return (path / "CMakeLists.txt").is_file() and (path / "tests" / "do_regtest.py").is_file()
+
+
+def discover_shared_dir(
+    repo: Optional[Path] = None,
+    explicit_shared_dir: Optional[str] = None,
+    *,
+    script_path: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[Path], str]:
+    """Locate shared/ directory (benchmarks, baselines, datasets) without host-specific paths."""
+    env_map = env if env is not None else os.environ
+    if explicit_shared_dir:
+        p = Path(explicit_shared_dir).expanduser().resolve()
+        if not p.is_dir():
+            raise RuntimeError(f"--shared-dir does not exist: {p}")
+        return p, "--shared-dir"
+
+    env_shared = env_map.get("CP2K_DEV_SHARED_DIR")
+    if env_shared:
+        p = Path(env_shared).expanduser().resolve()
+        if not p.is_dir():
+            raise RuntimeError(f"CP2K_DEV_SHARED_DIR does not exist: {p}")
+        return p, "CP2K_DEV_SHARED_DIR"
+
+    # When invoked from an active worktree, check ancestor shared/ first so synthetic
+    # isolated workspaces in tests don't leak into an outer installation's shared/.
+    if repo is not None:
+        r = repo.resolve()
+        for cand, label in (
+            (r.parent.parent.parent / "shared", "auto (../../../shared)"),
+            (r.parent.parent / "shared", "auto (../../shared)"),
+            (r.parent / "shared", "auto (../shared)"),
+        ):
+            if cand.is_dir() and any(
+                (cand / sub).is_dir() for sub in ("benchmarks", "baselines", "datasets", "cp2k-dev")
+            ):
+                return cand.resolve(), label
 
     sp = (script_path or Path(__file__)).resolve()
-    candidate = sp.parent.parent
-    if (candidate / "CMakeLists.txt").is_file() and (candidate / "tests" / "do_regtest.py").is_file():
-        return candidate
+    script_parent = sp.parent.parent
+    if script_parent.is_dir():
+        if _is_cp2k_checkout(script_parent):
+            for cand, label in (
+                (script_parent.parent.parent.parent / "shared", "auto (script ../../../shared)"),
+                (script_parent.parent.parent / "shared", "auto (script ../../shared)"),
+                (script_parent.parent / "shared", "auto (script ../shared)"),
+            ):
+                if cand.is_dir() and any(
+                    (cand / sub).is_dir()
+                    for sub in ("benchmarks", "baselines", "datasets", "cp2k-dev")
+                ):
+                    return cand.resolve(), label
+        elif (
+            script_parent.name == "shared"
+            or (script_parent / "benchmarks").is_dir()
+            or (script_parent / "baselines").is_dir()
+        ):
+            return script_parent.resolve(), "auto (script shared/)"
 
+    return None, "none"
+
+
+def _list_workspace_worktrees(
+    shared_dir: Optional[Path], cwd: Path
+) -> List[Tuple[str, Path]]:
+    roots: List[Path] = []
+    if shared_dir is not None:
+        roots.append(shared_dir.parent)
+    roots.append(cwd)
+    seen: Set[Path] = set()
+    found: List[Tuple[str, Path]] = []
+    for root in roots:
+        src_dir = root / "source"
+        if not src_dir.is_dir():
+            continue
+        try:
+            for item in sorted(src_dir.iterdir()):
+                wt = item / "worktree"
+                if wt.is_dir() and _is_cp2k_checkout(wt):
+                    res = wt.resolve()
+                    if res not in seen:
+                        seen.add(res)
+                        found.append((item.name, res))
+        except OSError:
+            continue
+    return found
+
+
+def _resolve_repo_candidate(
+    raw: str, *, shared_dir: Optional[Path], cwd: Path
+) -> Optional[Path]:
+    cand = Path(raw).expanduser()
+    if cand.is_dir():
+        res = cand.resolve()
+        if (res / "CMakeLists.txt").is_file():
+            return res
+        if (res / "worktree" / "CMakeLists.txt").is_file():
+            return (res / "worktree").resolve()
+    # Variant name shorthand (e.g. "-w my-variant" -> <workspace>/source/<name>/worktree)
+    search_bases: List[Path] = [cwd]
+    if shared_dir is not None and shared_dir.parent not in search_bases:
+        search_bases.append(shared_dir.parent)
+    for base in search_bases:
+        for rel in (Path("source") / raw / "worktree", Path(raw) / "worktree"):
+            wt = (base / rel)
+            if wt.is_dir() and (wt / "CMakeLists.txt").is_file():
+                return wt.resolve()
+    return None
+
+
+def discover_repo_root(
+    explicit_repo: Optional[str],
+    script_path: Optional[Path] = None,
+    *,
+    cwd: Optional[Path] = None,
+    shared_dir: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Path:
+    """Resolve the active CP2K worktree from explicit override, env, CWD, or legacy in-tree location."""
+    env_map = env if env is not None else os.environ
+    eff_cwd = (cwd or Path.cwd()).resolve()
+
+    override = explicit_repo or env_map.get("CP2K_DEV_REPO")
+    if override:
+        resolved = _resolve_repo_candidate(override, shared_dir=shared_dir, cwd=eff_cwd)
+        if resolved is not None:
+            return resolved
+        src_flag = "--repo/--worktree" if explicit_repo else "CP2K_DEV_REPO"
+        raise RuntimeError(f"{src_flag} does not resolve to a CP2K source tree: {override}")
+
+    # 1. Walk up from current working directory
+    for cand in (eff_cwd, *eff_cwd.parents):
+        if _is_cp2k_checkout(cand):
+            return cand.resolve()
+
+    # 2. Direct child ./worktree (e.g. running inside source/<variant>/)
+    if _is_cp2k_checkout(eff_cwd / "worktree"):
+        return (eff_cwd / "worktree").resolve()
+
+    # 3. Git toplevel from CWD
     proc = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
+        ["git", "-C", str(eff_cwd), "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,
     )
     if proc.returncode == 0:
         git_root = Path(proc.stdout.strip()).resolve()
-        if (git_root / "CMakeLists.txt").is_file():
+        if _is_cp2k_checkout(git_root):
             return git_root
 
+    # 4. Legacy fallback: script itself lives inside a CP2K checkout (tools/cp2k-dev)
+    sp = (script_path or Path(__file__)).resolve()
+    candidate = sp.parent.parent
+    if _is_cp2k_checkout(candidate):
+        return candidate
+
+    available = _list_workspace_worktrees(shared_dir, eff_cwd)
+    hint = ""
+    if available:
+        names = ", ".join(name for name, _ in available)
+        hint = f" Available worktrees: {names} (pass -w <name> or --repo <path>)."
     raise RuntimeError(
-        "Could not locate CP2K source root. Run inside a CP2K checkout or pass --repo."
+        "Could not locate active CP2K worktree from current directory. "
+        f"Run inside a CP2K worktree or pass -w/--worktree or --repo.{hint}"
     )
 
 
@@ -580,6 +1479,54 @@ def _workspace_slug(path: Path) -> str:
 
 def default_workbasedir(build_dir: Path) -> Path:
     return Path(tempfile.gettempdir()) / "cp2k-dev-regtesting" / _workspace_slug(build_dir)
+
+
+def _is_git_ignored(repo: Path, rel_path: str) -> bool:
+    if not (repo / ".git").exists():
+        return True
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "check-ignore", "-q", rel_path],
+        capture_output=True,
+    )
+    return proc.returncode == 0
+
+
+def discover_worktree_tmp(
+    repo: Optional[Path], build_dir: Path
+) -> Tuple[Path, str]:
+    """Use worktree-local ./tmp/ when present and git-ignored; otherwise per-build tmpdir."""
+    if repo is not None:
+        wt_tmp = repo / "tmp"
+        if wt_tmp.is_dir() and _is_git_ignored(repo, "tmp"):
+            return wt_tmp.resolve(), "worktree (./tmp)"
+    return default_workbasedir(build_dir), "tmpdir"
+
+
+def resolve_regtest_workbasedir(
+    repo: Optional[Path],
+    build_dir: Path,
+    explicit_workbasedir: Optional[str] = None,
+) -> Tuple[Path, str]:
+    if explicit_workbasedir:
+        return Path(explicit_workbasedir).expanduser().resolve(), "--workbasedir"
+    base_tmp, src = discover_worktree_tmp(repo, build_dir)
+    if src.startswith("worktree"):
+        return (base_tmp / "regtesting").resolve(), "worktree (./tmp/regtesting)"
+    return base_tmp, src
+
+
+def discover_self_test_script(
+    repo: Optional[Path] = None, script_path: Optional[Path] = None
+) -> Path:
+    sp = (script_path or Path(__file__)).resolve()
+    sibling = sp.parent / "test_cp2k_dev.py"
+    if sibling.is_file():
+        return sibling
+    if repo is not None:
+        in_repo = repo / "tools" / "test_cp2k_dev.py"
+        if in_repo.is_file():
+            return in_repo
+    return sibling
 
 
 def resolve_lock_path(build_dir: Path) -> Path:
@@ -795,11 +1742,11 @@ def inspect_cache_dir_readonly(cache_dir: Path, source: str) -> Dict[str, Any]:
             "state": "none",
             "entries": 0,
         }
-    v1_dir = cache_dir / "v1"
+    v_dir = cache_dir / CACHE_DIR_VERSION
     count = 0
-    if v1_dir.is_dir():
+    if v_dir.is_dir():
         try:
-            for sub in v1_dir.iterdir():
+            for sub in v_dir.iterdir():
                 if sub.is_dir():
                     for f in sub.iterdir():
                         if f.is_file() and f.suffix == ".json" and not f.name.startswith(".tmp-"):
@@ -1085,10 +2032,18 @@ def _collect_test_inputs_identity(repo: Path, plan: Plan) -> Dict[str, Any]:
 
     tools_meta: Dict[str, Optional[str]] = {}
     if plan.run_tools_tests:
-        tools_meta["tools/cp2k-dev"] = _sha256_file(repo / "tools" / "cp2k-dev")
-        tools_meta["tools/test_cp2k_dev.py"] = _sha256_file(
-            repo / "tools" / "test_cp2k_dev.py"
-        )
+        cli_file = Path(__file__).resolve()
+        test_file = discover_self_test_script(repo, cli_file)
+        tools_meta["cp2k-dev"] = _sha256_file(cli_file)
+        tools_meta["test_cp2k_dev.py"] = _sha256_file(test_file)
+        for cfg_cand in (cli_file.parent / "cp2k-dev.toml", repo / "tools" / "cp2k-dev.toml"):
+            if cfg_cand.is_file():
+                tools_meta[str(cfg_cand)] = _sha256_file(cfg_cand)
+        for bench_dir in (cli_file.parent.parent / "benchmarks", repo / "tools" / "benchmarks"):
+            if bench_dir.is_dir():
+                for fp in sorted(bench_dir.rglob("*.toml")):
+                    if fp.is_file():
+                        tools_meta[str(fp)] = _sha256_file(fp)
 
     # do_regtest receives an explicit --cp2kdatadir. Track even ignored files
     # there, not just the first entries of an unrelated environment directory.
@@ -1122,14 +2077,26 @@ def _collect_test_inputs_identity(repo: Path, plan: Plan) -> Dict[str, Any]:
 
 
 def _collect_execution_identity(
-    build: BuildInfo, plan: Plan, env: Optional[Dict[str, str]] = None
+    build: BuildInfo,
+    plan: Plan,
+    env: Optional[Dict[str, str]] = None,
+    config: Optional[DevConfig] = None,
 ) -> Dict[str, Any]:
     env_map = env if env is not None else os.environ
+    relevant_keys: Set[str] = set(CACHE_RELEVANT_ENV_KEYS)
+    relevant_prefixes: Tuple[str, ...] = CACHE_RELEVANT_ENV_PREFIXES
+    if config is not None:
+        relevant_keys.update(config.extra_cache_env_keys)
+        if config.extra_cache_env_prefixes:
+            relevant_prefixes = tuple(
+                _dedup_ordered([*relevant_prefixes, *config.extra_cache_env_prefixes])
+            )
+
     relevant_env: Dict[str, str] = {}
     for k in sorted(env_map):
-        if k in CACHE_RELEVANT_ENV_KEYS or any(
-            k.startswith(p) for p in CACHE_RELEVANT_ENV_PREFIXES
-        ):
+        if any(k.startswith(ign) for ign in CACHE_IGNORED_ENV_PREFIXES):
+            continue
+        if k in relevant_keys or any(k.startswith(p) for p in relevant_prefixes):
             relevant_env[k] = env_map[k]
 
     launcher_meta: Optional[Dict[str, Any]] = None
@@ -1173,6 +2140,7 @@ def compute_test_cache_key(
     build: BuildInfo,
     plan: Plan,
     env: Optional[Dict[str, str]] = None,
+    config: Optional[DevConfig] = None,
 ) -> CacheKeyResult:
     if plan.mode in ("empty", "docs-only"):
         return CacheKeyResult(False, None, f"no cacheable tests in mode '{plan.mode}'")
@@ -1195,7 +2163,7 @@ def compute_test_cache_key(
 
     build_payload = _collect_build_identity(build, plan)
     inputs_payload = _collect_test_inputs_identity(repo, plan)
-    exec_payload = _collect_execution_identity(build, plan, env=env)
+    exec_payload = _collect_execution_identity(build, plan, env=env, config=config)
 
     components = {
         "source": source_payload,
@@ -1226,7 +2194,7 @@ def compute_test_cache_key(
 
 
 def cache_entry_path(cache_dir: Path, key: str) -> Path:
-    return cache_dir / "v1" / key[:2] / f"{key}.json"
+    return cache_dir / CACHE_DIR_VERSION / key[:2] / f"{key}.json"
 
 
 def lookup_test_cache_readonly(
@@ -1239,6 +2207,7 @@ def lookup_test_cache_readonly(
     cache_enabled: bool = True,
     refresh_cache: bool = False,
     env: Optional[Dict[str, str]] = None,
+    config: Optional[DevConfig] = None,
 ) -> CacheLookup:
     if not cache_enabled:
         return CacheLookup(
@@ -1252,7 +2221,7 @@ def lookup_test_cache_readonly(
             reason="disabled via --no-cache",
         )
 
-    kr = compute_test_cache_key(repo, build, plan, env=env)
+    kr = compute_test_cache_key(repo, build, plan, env=env, config=config)
     if not kr.eligible or not kr.key:
         return CacheLookup(
             enabled=True,
@@ -1323,12 +2292,12 @@ def lookup_test_cache_readonly(
 
 
 def _prune_cache_entries_best_effort(cache_dir: Path, max_entries: int = CACHE_MAX_ENTRIES) -> None:
-    v1_dir = cache_dir / "v1"
-    if not v1_dir.is_dir():
+    v_dir = cache_dir / CACHE_DIR_VERSION
+    if not v_dir.is_dir():
         return
     entries: List[Tuple[int, Path]] = []
     try:
-        for sub in v1_dir.iterdir():
+        for sub in v_dir.iterdir():
             if not sub.is_dir():
                 continue
             for f in sub.iterdir():
@@ -1698,7 +2667,65 @@ def _git_lines_z(repo: Path, args: Sequence[str]) -> List[str]:
     return [normalize_relpath(p) for p in raw.split("\0") if p]
 
 
-def collect_git_changes(repo: Path, base: Optional[str] = None) -> GitChanges:
+def _git_rev_parse_commit(repo: Path, rev: str) -> Optional[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    return out or None
+
+
+def _detect_auto_base(
+    repo: Path,
+    branch: str,
+    head_full: str,
+    candidates: Sequence[str],
+) -> Tuple[Optional[str], List[str]]:
+    """Find the first ancestor ref with committed changes ahead of it."""
+    for cand in candidates:
+        if cand == "@{upstream}" and branch in ("main", "master"):
+            continue
+        cand_sha = _git_rev_parse_commit(repo, cand)
+        if not cand_sha or cand_sha == head_full:
+            continue
+        mb_proc = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", cand_sha, head_full],
+            capture_output=True,
+            text=True,
+        )
+        if mb_proc.returncode != 0:
+            continue
+        mb_sha = mb_proc.stdout.strip()
+        if not mb_sha or mb_sha == head_full:
+            continue
+        diff_files = _git_lines_z(
+            repo, ["diff", "--name-only", "--no-renames", "-z", f"{cand}...HEAD"]
+        )
+        if diff_files:
+            return cand, diff_files
+    return None, []
+
+
+def collect_git_changes(
+    repo: Path,
+    base: Optional[str] = None,
+    *,
+    auto_base_mode: str = "clean-only",
+    auto_base_candidates: Sequence[str] = DEFAULT_AUTO_BASE_CANDIDATES,
+    ignore_paths: Sequence[str] = BUILTIN_IGNORE_PATHS,
+    config: Optional[DevConfig] = None,
+) -> GitChanges:
+    if config is not None:
+        auto_base_mode = config.auto_base_mode if auto_base_mode == "clean-only" else auto_base_mode
+        auto_base_candidates = config.auto_base_candidates
+        ignore_paths = config.ignore_paths
+        if base is None and config.default_base:
+            base = config.default_base
+
     branch_proc = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
         capture_output=True,
@@ -1709,34 +2736,83 @@ def collect_git_changes(repo: Path, base: Optional[str] = None) -> GitChanges:
         capture_output=True,
         text=True,
     )
-    if branch_proc.returncode != 0 or head_proc.returncode != 0:
+    head_full_proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if branch_proc.returncode != 0 or head_proc.returncode != 0 or head_full_proc.returncode != 0:
         raise RuntimeError(f"Not a valid git worktree: {repo}")
 
-    staged = _git_lines_z(repo, ["diff", "--cached", "--name-only", "--no-renames", "-z"])
-    unstaged = _git_lines_z(repo, ["diff", "--name-only", "--no-renames", "-z"])
-    untracked = _git_lines_z(repo, ["ls-files", "--others", "--exclude-standard", "-z"])
+    branch = branch_proc.stdout.strip()
+    head_short = head_proc.stdout.strip()
+    head_full = head_full_proc.stdout.strip()
+
+    raw_staged = _git_lines_z(repo, ["diff", "--cached", "--name-only", "--no-renames", "-z"])
+    raw_unstaged = _git_lines_z(repo, ["diff", "--name-only", "--no-renames", "-z"])
+    raw_untracked = _git_lines_z(repo, ["ls-files", "--others", "--exclude-standard", "-z"])
+
+    def _split_ignored(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
+        kept: List[str] = []
+        ign: List[str] = []
+        for p in paths:
+            if ignore_paths and any(_glob_match(p, pat) for pat in ignore_paths):
+                ign.append(p)
+            else:
+                kept.append(p)
+        return kept, ign
+
+    staged, ign_s = _split_ignored(raw_staged)
+    unstaged, ign_u = _split_ignored(raw_unstaged)
+    untracked, ign_t = _split_ignored(raw_untracked)
+    ignored = sorted(set(ign_s + ign_u + ign_t))
+
     base_diff: List[str] = []
-    if base:
+    effective_base = base
+    base_source = "none"
+
+    if effective_base:
         # Validate base rev explicitly so typos never silently return empty diffs.
         verify = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--verify", f"{base}^{{commit}}"],
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"{effective_base}^{{commit}}"],
             capture_output=True,
             text=True,
         )
         if verify.returncode != 0:
-            raise RuntimeError(f"Invalid --base revision '{base}': {verify.stderr.strip()}")
-        base_diff = _git_lines_z(
-            repo, ["diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD"]
+            raise RuntimeError(
+                f"Invalid --base revision '{effective_base}': {verify.stderr.strip()}"
+            )
+        raw_base = _git_lines_z(
+            repo, ["diff", "--name-only", "--no-renames", "-z", f"{effective_base}...HEAD"]
         )
+        base_diff, ign_b = _split_ignored(raw_base)
+        if ign_b:
+            ignored = sorted(set(ignored + ign_b))
+        base_source = "--base" if (config is None or config.default_base != effective_base) else "config"
+    elif auto_base_mode != "off":
+        has_uncommitted = bool(staged or unstaged or untracked)
+        if auto_base_mode == "always" or not has_uncommitted:
+            auto_ref, raw_auto = _detect_auto_base(
+                repo, branch, head_full, auto_base_candidates
+            )
+            if auto_ref:
+                base_diff, ign_b = _split_ignored(raw_auto)
+                if ign_b:
+                    ignored = sorted(set(ignored + ign_b))
+                if base_diff:
+                    effective_base = auto_ref
+                    base_source = f"auto ({auto_ref})"
 
     return GitChanges(
-        branch=branch_proc.stdout.strip(),
-        head=head_proc.stdout.strip(),
-        base=base,
+        branch=branch,
+        head=head_short,
+        base=effective_base,
+        base_source=base_source,
         staged=staged,
         unstaged=unstaged,
         untracked=untracked,
         base_diff=base_diff,
+        ignored=ignored,
     )
 
 
@@ -1823,7 +2899,9 @@ def evaluate_requirements(
 # ======================================================================================
 # Routing & Planning
 # ======================================================================================
-def is_doc_only_path(path: str) -> bool:
+def is_doc_only_path(
+    path: str, doc_only_globs: Sequence[str] = BUILTIN_DOC_ONLY_GLOBS
+) -> bool:
     p = normalize_relpath(path)
     name = Path(p).name
     if name == "CMakeLists.txt":
@@ -1832,8 +2910,9 @@ def is_doc_only_path(path: str) -> bool:
         return True
     if p.startswith("docs/"):
         return True
-    if p.startswith("plugins/") and name.lower().endswith((".md", ".rst")):
-        return True
+    for pat in doc_only_globs:
+        if _glob_match(p, pat):
+            return True
     return False
 
 
@@ -1857,10 +2936,40 @@ def match_registered_test_dir(path: str, registry: Dict[str, List[str]]) -> Opti
     return best
 
 
+@lru_cache(maxsize=512)
+def _compile_glob_regex(pattern: str) -> re.Pattern[str]:
+    out: List[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if i == 0 and pattern.startswith("**/"):
+            out.append("(?:.+/)?")
+            i += 3
+        elif pattern[i : i + 4] == "/**/":
+            out.append("(?:/|/.+/)")
+            i += 4
+        elif pattern[i:] == "/**":
+            out.append("(?:/.*)?")
+            i += 3
+        elif pattern[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
 def _glob_match(path: str, pattern: str) -> bool:
-    if pattern.endswith("/**"):
-        prefix = pattern[:-3]
-        return path == prefix or path.startswith(prefix + "/")
+    if "**" in pattern:
+        return _compile_glob_regex(pattern).match(path) is not None
     return fnmatch.fnmatch(path, pattern)
 
 
@@ -1921,9 +3030,21 @@ def build_plan(
     keepalive: bool = False,
     no_build: bool = False,
     num_gpus: Optional[int] = None,
+    config: Optional[DevConfig] = None,
 ) -> Plan:
+    cfg = config or DevConfig()
+    domains_map = cfg.domains
+    path_rules = cfg.path_domain_rules
+    doc_globs = cfg.doc_only_globs
+    ignore_paths = cfg.ignore_paths
+
     registry = load_test_registry(repo)
-    files = [normalize_relpath(f) for f in changed_files]
+    raw_files = [normalize_relpath(f) for f in changed_files]
+    files = [
+        f
+        for f in raw_files
+        if not (ignore_paths and any(_glob_match(f, pat) for pat in ignore_paths))
+    ]
     reasons: List[str] = []
     domains: List[str] = []
     direct_batches: List[str] = []
@@ -1934,14 +3055,14 @@ def build_plan(
     if explicit_targets:
         mode = "explicit"
         for tok in explicit_targets:
-            if tok in DOMAINS:
+            if tok in domains_map:
                 domains.append(tok)
                 reasons.append(f"explicit domain '{tok}'")
             elif tok in registry:
                 direct_batches.append(tok)
                 reasons.append(f"explicit CP2K test batch '{tok}'")
             else:
-                valid = ", ".join(sorted(DOMAINS.keys()))
+                valid = ", ".join(sorted(domains_map.keys()))
                 raise RuntimeError(
                     f"Unknown test target '{tok}'. Valid domains: {valid} "
                     "(or an exact entry from tests/TEST_DIRS or UNIT/<name>)."
@@ -1966,7 +3087,7 @@ def build_plan(
                 commands=[],
             )
 
-        if all(is_doc_only_path(f) for f in files):
+        if all(is_doc_only_path(f, doc_globs) for f in files):
             return Plan(
                 level=level,
                 mode="docs-only",
@@ -1984,13 +3105,13 @@ def build_plan(
                 commands=[],
             )
 
-        non_doc_files = [f for f in files if not is_doc_only_path(f)]
+        non_doc_files = [f for f in files if not is_doc_only_path(f, doc_globs)]
         all_tests_only = all(is_test_input_path(f) for f in non_doc_files)
         unmatched_files: List[str] = []
 
         for f in non_doc_files:
             matched_domains = [
-                dom for pat, dom in PATH_DOMAIN_RULES if _glob_match(f, pat)
+                dom for pat, dom in path_rules if dom in domains_map and _glob_match(f, pat)
             ]
             if f == "src/motion/tric_unittest.F" or (
                 f == "src/qs_tric_state.F" and level != "quick"
@@ -2038,7 +3159,7 @@ def build_plan(
     smoketest = force_smoketest or (level == "quick" and bool(direct_batches) and not domains)
 
     for dom_name in domains:
-        spec = DOMAINS[dom_name]
+        spec = domains_map[dom_name]
         if spec.runs_tools_tests:
             run_tools_tests = True
         if level == "quick":
@@ -2172,7 +3293,7 @@ def build_plan(
             ]
         )
     if run_tools_tests:
-        commands.append([sys.executable, str(repo / "tools" / "test_cp2k_dev.py")])
+        commands.append([sys.executable, str(discover_self_test_script(repo))])
     if ctests_runnable and build.ctest_dir is not None:
         regex = "^(" + "|".join(re.escape(c) for c in ctests_runnable) + ")$"
         commands.append(
@@ -2285,6 +3406,8 @@ def _collect_resource_status_readonly(
     ompthreads: Optional[int] = None,
     maxtasks: Optional[int] = None,
     num_gpus: Optional[int] = None,
+    config: Optional[DevConfig] = None,
+    budget: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     wdir = workbasedir or default_workbasedir(build.build_dir)
     build_lock_info = probe_lock_info_readonly(
@@ -2292,21 +3415,27 @@ def _collect_resource_status_readonly(
     )
     ctest_lock_info = probe_lock_info_readonly(resolve_ctest_lock_path(build.build_dir))
     scratch_lock_info = probe_lock_info_readonly(resolve_scratch_lock_path(wdir))
-    cpus = available_cpus()
-    eff_jobs = jobs if jobs is not None else default_jobs()
-    eff_ranks = mpiranks if mpiranks is not None else default_mpiranks(build.use_mpi)
-    eff_threads = ompthreads if ompthreads is not None else 1
-    eff_maxtasks = (
-        maxtasks if maxtasks is not None else max(eff_ranks * eff_threads, cpus)
+    eff_budget = budget or resolve_resource_budget(
+        build,
+        config=config,
+        cli_jobs=jobs,
+        cli_ranks=mpiranks,
+        cli_threads=ompthreads,
+        cli_maxtasks=maxtasks,
+        cli_num_gpus=num_gpus,
     )
     return {
-        "affinity_cpus": cpus,
+        "affinity_cpus": eff_budget["cpus"],
         "cmake_build_parallel_level": os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL"),
-        "jobs": eff_jobs,
-        "mpiranks": eff_ranks,
-        "ompthreads": eff_threads,
-        "maxtasks": eff_maxtasks,
-        "num_gpus": num_gpus,
+        "jobs": eff_budget["jobs"],
+        "jobs_source": eff_budget["jobs_source"],
+        "mpiranks": eff_budget["mpiranks"],
+        "ranks_source": eff_budget["ranks_source"],
+        "ompthreads": eff_budget["ompthreads"],
+        "threads_source": eff_budget["threads_source"],
+        "maxtasks": eff_budget["maxtasks"],
+        "maxtasks_source": eff_budget["maxtasks_source"],
+        "num_gpus": eff_budget["num_gpus"],
         "visible_gpus": detect_visible_gpus_readonly(),
         "workbasedir": str(wdir),
         "locks": {
@@ -2314,6 +3443,38 @@ def _collect_resource_status_readonly(
             "ctest": ctest_lock_info,
             "scratch": scratch_lock_info,
         },
+    }
+
+
+def _inspect_shared_dir_readonly(
+    shared_dir: Optional[Path], shared_source: str
+) -> Dict[str, Any]:
+    if shared_dir is None or not shared_dir.is_dir():
+        return {
+            "path": str(shared_dir) if shared_dir else None,
+            "source": shared_source,
+            "available": False,
+            "benchmarks": 0,
+            "baselines": 0,
+            "datasets": 0,
+        }
+
+    def _count_files(sub: str, pattern: str) -> int:
+        d = shared_dir / sub
+        if not d.is_dir():
+            return 0
+        try:
+            return sum(1 for p in d.glob(pattern) if p.is_file() and p.name != "README.md")
+        except OSError:
+            return 0
+
+    return {
+        "path": str(shared_dir),
+        "source": shared_source,
+        "available": True,
+        "benchmarks": _count_files("benchmarks", "*.toml"),
+        "baselines": _count_files("baselines", "*.json"),
+        "datasets": _count_files("datasets", "*"),
     }
 
 
@@ -2326,12 +3487,19 @@ def render_status(
     cache_dir: Optional[Path] = None,
     cache_dir_source: str = "auto",
     workbasedir: Optional[Path] = None,
+    worktree_tmp: Optional[Path] = None,
+    worktree_tmp_source: str = "auto",
+    shared_dir: Optional[Path] = None,
+    shared_dir_source: str = "none",
     jobs: Optional[int] = None,
     mpiranks: Optional[int] = None,
     ompthreads: Optional[int] = None,
     maxtasks: Optional[int] = None,
     num_gpus: Optional[int] = None,
+    config: Optional[DevConfig] = None,
+    budget: Optional[Dict[str, Any]] = None,
 ) -> str:
+    cfg = config or DevConfig()
     bin_dir = build.bin_dir or (build.build_dir / "bin")
     key_bins = {
         f"cp2k.{build.cp2k_ext}": (bin_dir / f"cp2k.{build.cp2k_ext}").is_file(),
@@ -2344,6 +3512,9 @@ def render_status(
     if cache_dir is None:
         cache_dir, cache_dir_source = discover_cache_dir(repo, build.build_dir)
     cache_info = inspect_cache_dir_readonly(cache_dir, cache_dir_source)
+    if worktree_tmp is None:
+        worktree_tmp, worktree_tmp_source = discover_worktree_tmp(repo, build.build_dir)
+    shared_info = _inspect_shared_dir_readonly(shared_dir, shared_dir_source)
     resource_info = _collect_resource_status_readonly(
         build,
         workbasedir=workbasedir,
@@ -2352,19 +3523,41 @@ def render_status(
         ompthreads=ompthreads,
         maxtasks=maxtasks,
         num_gpus=num_gpus,
+        config=cfg,
+        budget=budget,
     )
+    resource_info["worktree_tmp"] = str(worktree_tmp)
+    resource_info["worktree_tmp_source"] = worktree_tmp_source
+    config_info = {
+        "project": {
+            "path": str(cfg.project_config_path) if cfg.project_config_path else None,
+            "loaded": cfg.project_config_loaded,
+        },
+        "local": {
+            "path": str(cfg.local_config_path) if cfg.local_config_path else None,
+            "loaded": cfg.local_config_loaded,
+        },
+        "auto_base_mode": cfg.auto_base_mode,
+        "benchmark_default_level": cfg.benchmark_default_level,
+        "benchmark_threads": list(cfg.benchmark_threads),
+    }
 
     if as_json:
         payload = {
             "repo": str(repo),
+            "worktree": repo.parent.name if repo.name == "worktree" else repo.name,
+            "shared": shared_info,
+            "config": config_info,
             "git": {
                 "branch": changes.branch,
                 "head": changes.head,
                 "base": changes.base,
+                "base_source": changes.base_source,
                 "staged": changes.staged,
                 "unstaged": changes.unstaged,
                 "untracked": changes.untracked,
                 "base_diff": changes.base_diff,
+                "ignored": changes.ignored,
                 "all_changed": changes.all_files,
             },
             "build": {
@@ -2402,15 +3595,37 @@ def render_status(
     gpu_str = (
         ", ".join(f"{k}={v}" for k, v in gpu_env.items()) if gpu_env else "unset"
     )
+    base_txt = ""
+    if changes.base:
+        src_note = f", {changes.base_source}" if changes.base_source != "none" else ""
+        base_txt = f" (base: {changes.base}{src_note})"
+    cfg_parts: List[str] = []
+    if cfg.project_config_path:
+        cfg_parts.append(
+            f"defaults={'loaded' if cfg.project_config_loaded else 'none'} ({cfg.project_config_path})"
+        )
+    if cfg.local_config_path:
+        cfg_parts.append(
+            f"local={'loaded' if cfg.local_config_loaded else 'none'} ({cfg.local_config_path})"
+        )
+    shared_txt = (
+        f"{shared_info['path']} [benchmarks={shared_info['benchmarks']}, "
+        f"baselines={shared_info['baselines']}, datasets={shared_info['datasets']}; {shared_info['source']}]"
+        if shared_info["available"]
+        else "none"
+    )
     lines = [
         "=== cp2k-dev status (read-only) ===",
-        f"Repo:        {repo}",
-        f"Git:         {changes.branch} @ {changes.head}"
-        + (f" (base: {changes.base})" if changes.base else ""),
+        f"Worktree:    {repo} ({repo.parent.name if repo.name == 'worktree' else repo.name})",
+        f"Worktree tmp:{worktree_tmp} [{worktree_tmp_source}]",
+        f"Shared:      {shared_txt}",
+        f"Config:      {'; '.join(cfg_parts) if cfg_parts else 'built-in defaults'}",
+        f"Git:         {changes.branch} @ {changes.head}{base_txt}",
         f"Changes:     total={len(changes.all_files)} "
         f"(staged={len(changes.staged)}, unstaged={len(changes.unstaged)}, "
         f"untracked={len(changes.untracked)}"
         + (f", base_diff={len(changes.base_diff)}" if changes.base else "")
+        + (f", ignored={len(changes.ignored)}" if changes.ignored else "")
         + ")",
         f"Build dir:   {build.build_dir} [{build.source_mode}]",
         f"Configured:  {'yes' if build.configured else 'NO'}"
@@ -2438,9 +3653,11 @@ def render_status(
             f"Test locks:  ctest={ctest_lock['state']}{_format_holder_hint(ctest_lock['holder'])}, "
             f"scratch={scratch_lock['state']}{_format_holder_hint(scratch_lock['holder'])} "
             f"({resource_info['workbasedir']})",
-            f"Resources:   cpus={resource_info['affinity_cpus']}, jobs={resource_info['jobs']}, "
-            f"ranks={resource_info['mpiranks']}x{resource_info['ompthreads']}, "
-            f"maxtasks={resource_info['maxtasks']}, visible_gpus={gpu_str}",
+            f"Resources:   cpus={resource_info['affinity_cpus']}, "
+            f"jobs={resource_info['jobs']} [{resource_info['jobs_source']}], "
+            f"ranks={resource_info['mpiranks']}x{resource_info['ompthreads']} [{resource_info['ranks_source']}], "
+            f"maxtasks={resource_info['maxtasks']} [{resource_info['maxtasks_source']}], "
+            f"visible_gpus={gpu_str}",
             f"Test cache:  {cache_info['path']} [{cache_info['state']}, entries={cache_info['entries']}; {cache_info['source']}]",
             "Binaries:    "
             + ", ".join(f"{k}={'ok' if v else 'missing'}" for k, v in key_bins.items()),
@@ -2521,9 +3738,218 @@ def render_plan(
     return "\n".join(lines)
 
 
-def _child_env() -> Dict[str, str]:
+BUILD_PROFILE_MARKER = ".cp2k-dev-profile"
+
+
+def _read_build_profile_marker(build_dir: Path) -> Optional[str]:
+    marker = build_dir / BUILD_PROFILE_MARKER
+    if not marker.is_file():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("profile"), str):
+            return data["profile"]
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def resolve_profile_build_dir(
+    repo: Path,
+    base_build_dir: Path,
+    profile_name: str,
+    config: DevConfig,
+) -> Tuple[Path, str, BuildProfileSpec]:
+    """Resolve persistent build dir for an on-demand build profile without disturbing the primary tree."""
+    if profile_name not in config.build_profiles:
+        avail = ", ".join(sorted(config.build_profiles.keys()))
+        raise RuntimeError(
+            f"Unknown --build-profile '{profile_name}'. Available build profiles: {avail}."
+        )
+    spec = config.build_profiles[profile_name]
+    base_cache = parse_cmake_cache(base_build_dir / "CMakeCache.txt")
+    base_marker = _read_build_profile_marker(base_build_dir)
+    base_bt = base_cache.get("CMAKE_BUILD_TYPE", "")
+
+    # Reuse primary build dir when it already directly matches 'release' or 'debug'
+    if base_marker == profile_name:
+        return base_build_dir.resolve(), f"--build-profile {profile_name} (primary)", spec
+    if base_marker is None and (
+        (profile_name == "release" and base_bt == "Release")
+        or (profile_name == "debug" and base_bt == "Debug")
+    ):
+        return base_build_dir.resolve(), f"--build-profile {profile_name} (reused primary)", spec
+
+    prof_dir = (base_build_dir.parent / f"{base_build_dir.name}-{profile_name}").resolve()
+    return prof_dir, f"--build-profile {profile_name}", spec
+
+
+def discover_configured_build_profiles(
+    base_build_dir: Path, config: DevConfig
+) -> Dict[str, Dict[str, Any]]:
+    """Read-only inventory of available build profiles and their persistent build dirs."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for name, spec in sorted(config.build_profiles.items()):
+        pdir, _, _ = resolve_profile_build_dir(Path("."), base_build_dir, name, config)
+        configured = (pdir / "CMakeCache.txt").is_file() and (
+            (pdir / "build.ninja").is_file() or (pdir / "Makefile").is_file()
+        )
+        out[name] = {
+            "description": spec.description,
+            "cmake_build_type": spec.cmake_build_type,
+            "build_dir": str(pdir),
+            "configured": configured,
+        }
+    return out
+
+
+def _append_cmake_flag_arg(args: List[str], var_name: str, extra_flags: Sequence[str]) -> None:
+    if not extra_flags:
+        return
+    extra_str = " ".join(extra_flags)
+    prefix = f"-D{var_name}="
+    for idx, tok in enumerate(args):
+        if tok.startswith(prefix):
+            existing = tok[len(prefix) :].strip()
+            combined = f"{existing} {extra_str}".strip() if existing else extra_str
+            args[idx] = f"{prefix}{combined}"
+            return
+    args.append(f"{prefix}{extra_str}")
+
+
+def _set_cmake_var_arg(args: List[str], var_name: str, value: str) -> None:
+    prefix = f"-D{var_name}="
+    for idx, tok in enumerate(args):
+        if tok.startswith(prefix):
+            args[idx] = f"{prefix}{value}"
+            return
+    args.append(f"{prefix}{value}")
+
+
+def build_cmake_configure_cmd(
+    repo: Path,
+    base_build_dir: Path,
+    target_build_dir: Path,
+    spec: BuildProfileSpec,
+) -> List[str]:
+    """Construct a host-neutral CMake configure command inheriting dependencies from base_build_dir."""
+    base_args: List[str] = []
+    local_args_file = base_build_dir / "local.args"
+    if local_args_file.is_file():
+        raw = local_args_file.read_text(encoding="utf-8", errors="replace").strip()
+        tokens = shlex.split(raw)
+        # Drop leading positional source path if present
+        if tokens and not tokens[0].startswith("-"):
+            tokens = tokens[1:]
+        base_args = list(tokens)
+    else:
+        cache = parse_cmake_cache(base_build_dir / "CMakeCache.txt")
+        if not cache:
+            raise RuntimeError(
+                f"Cannot configure build profile '{spec.name}': base build directory "
+                f"{base_build_dir} has neither local.args nor CMakeCache.txt. "
+                "Configure the primary build tree first."
+            )
+        gen = cache.get("CMAKE_GENERATOR")
+        if gen:
+            base_args.extend(["-G", gen])
+        inherit_keys = (
+            "CMAKE_PREFIX_PATH",
+            "CMAKE_C_COMPILER",
+            "CMAKE_CXX_COMPILER",
+            "CMAKE_Fortran_COMPILER",
+            "CMAKE_C_COMPILER_LAUNCHER",
+            "CMAKE_CXX_COMPILER_LAUNCHER",
+            "CMAKE_C_FLAGS",
+            "CMAKE_CXX_FLAGS",
+            "CMAKE_Fortran_FLAGS",
+            "BUILD_SHARED_LIBS",
+            "DBCSR_DIR",
+            "Libxc_DIR",
+            "CP2K_BLAS_VENDOR",
+            "CP2K_BLAS_LINK_LIBRARIES",
+            "CP2K_LAPACK_LINK_LIBRARIES",
+            "CP2K_SCALAPACK_VENDOR",
+            "CP2K_SCALAPACK_LINK_LIBRARIES",
+            "TRIC_BUILD_TESTS",
+        )
+        for key in inherit_keys:
+            val = cache.get(key)
+            if val:
+                base_args.append(f"-D{key}={val}")
+        for key, val in sorted(cache.items()):
+            if key.startswith("CP2K_USE_") and val:
+                base_args.append(f"-D{key}={val}")
+
+    _set_cmake_var_arg(base_args, "CMAKE_BUILD_TYPE", spec.cmake_build_type)
+    _append_cmake_flag_arg(base_args, "CMAKE_C_FLAGS", spec.c_flags)
+    _append_cmake_flag_arg(base_args, "CMAKE_CXX_FLAGS", spec.cxx_flags)
+    _append_cmake_flag_arg(base_args, "CMAKE_Fortran_FLAGS", spec.fortran_flags)
+    if spec.linker_flags:
+        _append_cmake_flag_arg(base_args, "CMAKE_EXE_LINKER_FLAGS", spec.linker_flags)
+        _append_cmake_flag_arg(base_args, "CMAKE_SHARED_LINKER_FLAGS", spec.linker_flags)
+    base_args.extend(spec.cmake_args)
+
+    return ["cmake", "-S", str(repo.resolve()), "-B", str(target_build_dir.resolve()), *base_args]
+
+
+def ensure_build_profile_configured(
+    repo: Path,
+    base_build_dir: Path,
+    target_build_dir: Path,
+    spec: BuildProfileSpec,
+    *,
+    wait_lock: bool = False,
+    reconfigure: bool = False,
+) -> int:
+    """Configure a persistent build-profile directory on demand (reusing primary dependencies)."""
+    already = (target_build_dir / "CMakeCache.txt").is_file() and (
+        (target_build_dir / "build.ninja").is_file() or (target_build_dir / "Makefile").is_file()
+    )
+    if already and not reconfigure:
+        return EXIT_OK
+
+    base_cache = parse_cmake_cache(base_build_dir / "CMakeCache.txt")
+    if spec.name == "sanitize" and is_cmake_true(base_cache.get("CP2K_USE_MLIR_PILOT")):
+        print(
+            "[cp2k-dev] NOTE: CP2K_USE_MLIR_PILOT=ON detected. ASan/UBSan flags instrument "
+            "C/C++/Fortran code; MLIR AOT-generated objects require separate LLVM sanitizer "
+            "instrumentation in their lowering/codegen pipeline.",
+            file=sys.stderr,
+        )
+
+    cmd = build_cmake_configure_cmd(repo, base_build_dir, target_build_dir, spec)
+    lock_path = resolve_lock_path(target_build_dir)
+    print(
+        f"[cp2k-dev] Configuring on-demand build profile '{spec.name}' -> {target_build_dir}",
+        flush=True,
+    )
+    env = _child_env()
+    with acquire_build_lock(lock_path, wait=wait_lock):
+        print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
+        try:
+            res = subprocess.run(cmd, env=env)
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Required executable not found: {cmd[0]}") from exc
+        if res.returncode != 0:
+            return res.returncode
+        marker_payload = {
+            "profile": spec.name,
+            "base_build_dir": str(base_build_dir.resolve()),
+            "configured_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        (target_build_dir / BUILD_PROFILE_MARKER).write_text(
+            json.dumps(marker_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    return EXIT_OK
+
+
+def _child_env(extra_defaults: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for k, v in (extra_defaults or {}).items():
+        env.setdefault(k, v)
     return env
 
 
@@ -2594,6 +4020,7 @@ def execute_plan(
     cache_dir_source: str = "auto",
     cache_enabled: bool = True,
     refresh_cache: bool = False,
+    config: Optional[DevConfig] = None,
 ) -> int:
     if cache_dir is None:
         cache_dir, cache_dir_source = discover_cache_dir(repo, build.build_dir)
@@ -2714,6 +4141,7 @@ def execute_plan(
                 cache_dir_source,
                 cache_enabled=cache_enabled,
                 refresh_cache=refresh_cache,
+                config=config,
             )
             if lookup.state == "hit" and lookup.key:
                 entry = lookup.entry or {}
@@ -2796,7 +4224,7 @@ def execute_plan(
                 try:
                     # A concurrent edit during a long run invalidates the
                     # result for both the old and new inputs.
-                    if compute_test_cache_key(repo, build, plan).key != lookup.key:
+                    if compute_test_cache_key(repo, build, plan, config=config).key != lookup.key:
                         print("[cp2k-dev] Cache skipped: inputs changed during test execution.")
                         return overall_rc
                     store_test_cache_atomic(cache_dir, lookup, plan, build, duration_sec)
@@ -2824,17 +4252,34 @@ def available_cpus() -> int:
     return os.cpu_count() or 1
 
 
-def default_jobs(env: Optional[Dict[str, str]] = None) -> int:
+def default_jobs_with_source(
+    env: Optional[Dict[str, str]] = None,
+    config: Optional[DevConfig] = None,
+) -> Tuple[int, str]:
     env_map = env if env is not None else os.environ
     raw = env_map.get("CMAKE_BUILD_PARALLEL_LEVEL")
     if raw:
         try:
             val = int(raw)
             if val > 0:
-                return val
+                return val, "env (CMAKE_BUILD_PARALLEL_LEVEL)"
         except ValueError:
             pass
-    return available_cpus()
+    if config is not None and config.build_jobs is not None:
+        return config.build_jobs, config.build_jobs_source
+    cap = config.max_auto_build_jobs if config is not None else DEFAULT_MAX_AUTO_BUILD_JOBS
+    cpus = available_cpus()
+    if cpus > cap:
+        return cap, f"auto (cap={cap})"
+    return cpus, "auto"
+
+
+def default_jobs(
+    env: Optional[Dict[str, str]] = None,
+    config: Optional[DevConfig] = None,
+) -> int:
+    val, _ = default_jobs_with_source(env=env, config=config)
+    return val
 
 
 def default_mpiranks(use_mpi: bool) -> int:
@@ -2843,22 +4288,1919 @@ def default_mpiranks(use_mpi: bool) -> int:
     return min(2, available_cpus())
 
 
-def _add_common_args(target: argparse.ArgumentParser, suppress_defaults: bool = False) -> None:
+# ======================================================================================
+# Shared CP2K Execution Engine (`run`, `bench`, `profile`)
+# ======================================================================================
+_RUN_STAGE_SKIP_SUFFIXES: Tuple[str, ...] = (
+    ".out",
+    ".log",
+    ".ener",
+    ".dcd",
+    ".cube",
+    ".wisdom",
+    ".wfn",
+    ".restart",
+)
+
+
+def expand_mpiexec(mpiexec_template: str, ranks: int) -> List[str]:
+    tmpl = mpiexec_template.strip()
+    if "{N}" not in tmpl:
+        tokens = shlex.split(tmpl)
+        if not tokens:
+            return []
+        return [tokens[0], "-n", str(ranks), *tokens[1:]]
+    return shlex.split(tmpl.replace("{N}", str(ranks)))
+
+
+def parse_env_assignments(items: Optional[Sequence[str]]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for item in items or ():
+        if "=" not in item:
+            raise RuntimeError(f"Invalid --env entry '{item}' (expected KEY=VALUE).")
+        key, val = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise RuntimeError(f"Invalid --env entry '{item}' (empty variable name).")
+        out[key] = val
+    return out
+
+
+def parse_int_csv(raw: Any, label: str) -> List[int]:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if raw < 1:
+            raise RuntimeError(f"Invalid {label}: {raw} (must be >= 1).")
+        return [raw]
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if not parts:
+            raise RuntimeError(f"Invalid {label}: empty value.")
+        out: List[int] = []
+        for p in parts:
+            try:
+                val = int(p)
+            except ValueError as exc:
+                raise RuntimeError(f"Invalid integer in {label}: '{p}'.") from exc
+            if val < 1:
+                raise RuntimeError(f"Invalid {label}: {val} (must be >= 1).")
+            out.append(val)
+        return out
+    raise RuntimeError(f"Unsupported value for {label}: {raw!r}")
+
+
+def parse_cp2k_output(text: str) -> Dict[str, Any]:
+    """Parse key physical quantities and the CP2K T I M I N G table from output text."""
+    e_matches = re.findall(
+        r"ENERGY\|\s+Total FORCE_EVAL\s*\([^)]*\)\s*energy\s*\[[^\]]+\]\s*([-+0-9.Ee]+)",
+        text,
+    )
+    total_energy = float(e_matches[-1]) if e_matches else None
+
+    disp_matches = re.findall(r"Dispersion energy:\s+([-+0-9.Ee]+)", text)
+    dispersion_energy = float(disp_matches[-1]) if disp_matches else None
+
+    scf_converged: Optional[bool] = None
+    if "SCF run converged" in text:
+        scf_converged = True
+    elif "SCF run NOT converged" in text:
+        scf_converged = False
+
+    timings: Dict[str, Dict[str, Any]] = {}
+    timings_order: List[str] = []
+    tm = re.search(
+        r"T I M I N G.*?SUBROUTINE.*?\n.*?MAXIMUM.*?\n(.*?)\n\s*-{10,}",
+        text,
+        re.S,
+    )
+    if tm:
+        for raw_line in tm.group(1).splitlines():
+            parts = raw_line.split()
+            if len(parts) < 7:
+                continue
+            name = parts[0]
+            try:
+                calls = int(parts[1])
+                asd = float(parts[2])
+                self_avg = float(parts[3])
+                self_max = float(parts[4])
+                tot_avg = float(parts[5])
+                tot_max = float(parts[6])
+            except ValueError:
+                continue
+            timings[name] = {
+                "calls": calls,
+                "asd": asd,
+                "self_avg": self_avg,
+                "self_max": self_max,
+                "tot_avg": tot_avg,
+                "tot_max": tot_max,
+            }
+            timings_order.append(name)
+
+    cp2k_row = timings.get("CP2K", {})
+    return {
+        "total_energy": total_energy,
+        "dispersion_energy": dispersion_energy,
+        "scf_converged": scf_converged,
+        "cp2k_walltime_avg": cp2k_row.get("tot_avg"),
+        "cp2k_walltime_max": cp2k_row.get("tot_max"),
+        "timings": timings,
+        "timings_order": timings_order,
+    }
+
+
+def resolve_input_path(
+    repo: Path,
+    raw_input: str,
+    *,
+    extra_roots: Sequence[Path] = (),
+) -> Path:
+    cand = Path(raw_input).expanduser()
+    if cand.is_file():
+        return cand.resolve()
+    if not cand.is_absolute():
+        for root in (*extra_roots, repo):
+            rel = (root / cand).resolve()
+            if rel.is_file():
+                return rel
+    searched = [str(Path.cwd()), *(str(r) for r in extra_roots), str(repo)]
+    raise RuntimeError(
+        f"CP2K input file not found: '{raw_input}' (searched: {', '.join(searched)})."
+    )
+
+
+def stage_run_workdir(
+    input_path: Path,
+    workdir: Path,
+    *,
+    in_place: bool = False,
+    wisdom_path: Optional[Path] = None,
+    datasets_dir: Optional[Path] = None,
+) -> Tuple[Path, Path]:
+    """Prepare execution cwd and staged input file without polluting the git checkout."""
+    def _apply_placeholders(text: str, eff_wisdom: Optional[Path]) -> Tuple[str, bool]:
+        changed = False
+        if "__WISDOM_PATH__" in text and eff_wisdom is not None:
+            text = text.replace("__WISDOM_PATH__", str(eff_wisdom))
+            changed = True
+        if "__DATASETS_DIR__" in text and datasets_dir is not None:
+            text = text.replace("__DATASETS_DIR__", str(datasets_dir))
+            changed = True
+        return text, changed
+
+    if in_place:
+        raw_text = input_path.read_text(encoding="utf-8", errors="replace")
+        new_text, changed = _apply_placeholders(raw_text, wisdom_path)
+        if changed:
+            staged = input_path.parent / f".cp2k-dev-{input_path.name}"
+            staged.write_text(new_text, encoding="utf-8")
+            return input_path.parent, staged
+        return input_path.parent, input_path
+
+    workdir.mkdir(parents=True, exist_ok=True)
+    src_dir = input_path.parent.resolve()
+    dst_dir = workdir.resolve()
+
+    if src_dir != dst_dir:
+        try:
+            for item in sorted(src_dir.iterdir()):
+                if not item.is_file():
+                    continue
+                name = item.name
+                if name.startswith(".") or name == "TEST_FILES.toml":
+                    continue
+                low = name.lower()
+                if any(low.endswith(suf) for suf in _RUN_STAGE_SKIP_SUFFIXES):
+                    continue
+                if "-restart" in low or "-pos-" in low or ".wfn." in low:
+                    continue
+                if item.resolve() == input_path.resolve():
+                    continue
+                target = dst_dir / name
+                if not target.exists() and not target.is_symlink():
+                    try:
+                        os.symlink(item.resolve(), target)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    raw_text = input_path.read_text(encoding="utf-8", errors="replace")
+    eff_wisdom = wisdom_path or (dst_dir / "fftw.wisdom")
+    new_text, changed = _apply_placeholders(raw_text, eff_wisdom)
+    if changed:
+        staged_inp = dst_dir / input_path.name
+        staged_inp.write_text(new_text, encoding="utf-8")
+        return dst_dir, staged_inp
+
+    return dst_dir, input_path
+
+
+def _fmt_env_prefix(env_overrides: Dict[str, str]) -> str:
+    if not env_overrides:
+        return ""
+    return " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(env_overrides.items())) + " "
+
+
+def run_cp2k_input(
+    repo: Path,
+    build: BuildInfo,
+    input_path: Path,
+    *,
+    ranks: int = 1,
+    threads: int = 1,
+    workdir: Optional[Path] = None,
+    workbasedir: Optional[Path] = None,
+    shared_dir: Optional[Path] = None,
+    in_place: bool = False,
+    output_path: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+    extra_env: Optional[Dict[str, str]] = None,
+    extra_cp2k_args: Sequence[str] = (),
+    exe_wrapper: Sequence[str] = (),
+    outer_wrapper: Sequence[str] = (),
+    wisdom_path: Optional[Path] = None,
+    build_first: bool = False,
+    jobs: int = 1,
+    wait_lock: bool = False,
+    wait_resource: bool = False,
+    allow_mismatch: bool = False,
+    timeout: Optional[int] = None,
+    stream_output: bool = True,
+    dry_run: bool = False,
+    log_stream: Any = None,
+) -> Cp2kRunResult:
+    ensure_build_ready(repo, build, allow_mismatch=allow_mismatch)
+
+    if not build.use_mpi and ranks > 1:
+        raise RuntimeError(
+            f"Requested {ranks} MPI ranks, but {build.build_dir} is a serial build (CP2K_USE_MPI=OFF)."
+        )
+    if build.use_mpi and not build.mpiexec:
+        raise RuntimeError(
+            "MPI build requires an MPI launcher, but none was found. Pass --mpiexec <launcher>."
+        )
+
+    if build_first and not dry_run:
+        rc = run_cmake_build(
+            repo,
+            build,
+            ["cp2k-bin"],
+            jobs=jobs,
+            wait_lock=(wait_lock or wait_resource),
+            allow_mismatch=allow_mismatch,
+        )
+        if rc != 0:
+            raise RuntimeError(f"Incremental build of cp2k-bin failed with exit code {rc}.")
+
+    cp2k_exe = target_binary_path(build, "cp2k-bin")
+    if not dry_run and not cp2k_exe.is_file():
+        raise RuntimeError(
+            f"CP2K binary not found: {cp2k_exe}. Run 'cp2k-dev build' or pass --build."
+        )
+
+    if in_place:
+        eff_workdir = input_path.parent.resolve()
+    elif workdir is not None:
+        eff_workdir = workdir.expanduser().resolve()
+    else:
+        wbase = workbasedir or discover_worktree_tmp(repo, build.build_dir)[0]
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        eff_workdir = (wbase / "runs" / f"{input_path.stem}-{ts}-{os.getpid()}").resolve()
+
+    eff_output = output_path.expanduser().resolve() if output_path is not None else None
+    if eff_output is not None and not dry_run:
+        eff_output.parent.mkdir(parents=True, exist_ok=True)
+
+    datasets_dir = (shared_dir / "datasets").resolve() if shared_dir is not None else None
+    if dry_run:
+        staged_cwd = eff_workdir
+        staged_inp = input_path
+    else:
+        staged_cwd, staged_inp = stage_run_workdir(
+            input_path,
+            eff_workdir,
+            in_place=in_place,
+            wisdom_path=wisdom_path,
+            datasets_dir=datasets_dir,
+        )
+
+    env = _child_env()
+    env_overrides: Dict[str, str] = {}
+
+    eff_data_dir = (
+        str(data_dir.expanduser().resolve())
+        if data_dir is not None
+        else env.get("CP2K_DATA_DIR") or str((repo / "data").resolve())
+    )
+    env["CP2K_DATA_DIR"] = eff_data_dir
+    env_overrides["CP2K_DATA_DIR"] = eff_data_dir
+
+    if shared_dir is not None:
+        env.setdefault("CP2K_SHARED_DIR", str(shared_dir.resolve()))
+        if datasets_dir is not None:
+            env.setdefault("CP2K_DATASETS_DIR", str(datasets_dir))
+
+    env["OMP_NUM_THREADS"] = str(max(1, threads))
+    env_overrides["OMP_NUM_THREADS"] = str(max(1, threads))
+
+    for blas_key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"):
+        if blas_key not in env:
+            env[blas_key] = "1"
+            env_overrides[blas_key] = "1"
+
+    for k, v in (extra_env or {}).items():
+        env[k] = v
+        env_overrides[k] = v
+
+    cp2k_cmd: List[str] = [*exe_wrapper, str(cp2k_exe), "-i", str(staged_inp)]
+    if eff_output is not None:
+        cp2k_cmd.extend(["-o", str(eff_output)])
+    if extra_cp2k_args:
+        cp2k_cmd.extend(extra_cp2k_args)
+
+    if build.use_mpi and build.mpiexec:
+        launcher_cmd = expand_mpiexec(build.mpiexec, max(1, ranks))
+        full_cmd = [*outer_wrapper, *launcher_cmd, *cp2k_cmd]
+    else:
+        full_cmd = [*outer_wrapper, *cp2k_cmd]
+
+    if build.mpiexec_warning:
+        print(f"[cp2k-dev] WARNING: {build.mpiexec_warning}", file=sys.stderr)
+
+    out_log = log_stream if log_stream is not None else sys.stdout
+    print(
+        f"[cp2k-dev] cwd={staged_cwd}\n"
+        f"[cp2k-dev] $ {_fmt_env_prefix(env_overrides)}{_fmt_cmd(full_cmd)}",
+        file=out_log,
+        flush=True,
+    )
+
+    if dry_run:
+        return Cp2kRunResult(
+            returncode=EXIT_OK,
+            walltime_sec=0.0,
+            command=full_cmd,
+            env_overrides=env_overrides,
+            workdir=staged_cwd,
+            input_path=staged_inp,
+            output_path=eff_output,
+            ranks=ranks if build.use_mpi else 1,
+            threads=threads,
+            parsed={},
+        )
+
+    build_lock_path = build.lock_path or resolve_lock_path(build.build_dir)
+    captured_out_lines: List[str] = []
+    captured_err_text = ""
+
+    with acquire_file_lock(
+        build_lock_path,
+        exclusive=False,
+        wait=wait_resource,
+        role="build-shared",
+        write_metadata=False,
+    ):
+        t0 = time.monotonic()
+        try:
+            if eff_output is not None:
+                proc = subprocess.run(
+                    full_cmd,
+                    cwd=str(staged_cwd),
+                    env=env,
+                    capture_output=not stream_output,
+                    text=True,
+                    timeout=timeout,
+                )
+                rc = proc.returncode
+                if not stream_output:
+                    captured_err_text = (proc.stderr or "")
+                    if proc.stdout:
+                        captured_out_lines.append(proc.stdout)
+            elif stream_output:
+                proc_p = subprocess.Popen(
+                    full_cmd,
+                    cwd=str(staged_cwd),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=None,
+                    text=True,
+                )
+                assert proc_p.stdout is not None
+                for line in proc_p.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    captured_out_lines.append(line)
+                rc = proc_p.wait(timeout=timeout)
+            else:
+                proc = subprocess.run(
+                    full_cmd,
+                    cwd=str(staged_cwd),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                rc = proc.returncode
+                if proc.stdout:
+                    captured_out_lines.append(proc.stdout)
+                captured_err_text = proc.stderr or ""
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Required executable not found: {full_cmd[0]}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Command timed out after {timeout}s: {_fmt_cmd(full_cmd)}"
+            ) from exc
+        wall = time.monotonic() - t0
+
+    output_text = ""
+    if eff_output is not None and eff_output.is_file():
+        try:
+            output_text = eff_output.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            output_text = ""
+    elif captured_out_lines:
+        output_text = "".join(captured_out_lines)
+
+    parsed = parse_cp2k_output(output_text) if output_text else {}
+    return Cp2kRunResult(
+        returncode=rc,
+        walltime_sec=wall,
+        command=full_cmd,
+        env_overrides=env_overrides,
+        workdir=staged_cwd,
+        input_path=staged_inp,
+        output_path=eff_output,
+        ranks=ranks if build.use_mpi else 1,
+        threads=threads,
+        parsed=parsed,
+        stdout_tail="\n".join(output_text.splitlines()[-20:]) if output_text else "",
+        stderr_tail="\n".join(captured_err_text.splitlines()[-20:]) if captured_err_text else "",
+    )
+
+
+# ======================================================================================
+# Declarative Benchmark Profiles (`tools/benchmarks/*.toml` + local overrides)
+# ======================================================================================
+DEFAULT_BENCH_METRICS: Tuple[str, ...] = (
+    "CP2K",
+    "qs_energies",
+    "qs_forces",
+    "scf_env_do_scf",
+)
+
+
+def _parse_benchmark_table(
+    data: Dict[str, Any],
+    source_path: Path,
+    profiles: Dict[str, BenchmarkProfile],
+) -> None:
+    for prof_name, prof_val in data.items():
+        if not isinstance(prof_val, dict):
+            continue
+        desc = str(prof_val.get("description", f"Benchmark profile '{prof_name}'"))
+        base_metrics = (
+            _parse_str_tuple_field(prof_val["metrics"], f"{prof_name}.metrics", source_path)
+            if "metrics" in prof_val
+            else DEFAULT_BENCH_METRICS
+        )
+        base_flags = (
+            _parse_str_tuple_field(
+                prof_val["requires_flags"], f"{prof_name}.requires_flags", source_path
+            )
+            if "requires_flags" in prof_val
+            else ()
+        )
+        base_env: Dict[str, str] = {}
+        if isinstance(prof_val.get("env"), dict):
+            base_env = {str(k): str(v) for k, v in prof_val["env"].items()}
+
+        prof = profiles.get(prof_name)
+        if prof is None:
+            prof = BenchmarkProfile(name=prof_name, description=desc, source=str(source_path))
+            profiles[prof_name] = prof
+        else:
+            if "description" in prof_val:
+                prof.description = desc
+            prof.source = str(source_path)
+
+        for lvl_name, lvl_val in prof_val.items():
+            if not isinstance(lvl_val, dict) or lvl_name in ("env",):
+                continue
+            if "input" not in lvl_val:
+                raise RuntimeError(
+                    f"Benchmark profile [{prof_name}.{lvl_name}] in {source_path} is missing 'input'."
+                )
+            ranks_tuple = (
+                _parse_int_list_field(lvl_val["ranks"], f"{prof_name}.{lvl_name}.ranks", source_path)
+                if "ranks" in lvl_val
+                else (2,)
+            )
+            threads_tuple = (
+                _parse_int_list_field(
+                    lvl_val["threads"], f"{prof_name}.{lvl_name}.threads", source_path
+                )
+                if "threads" in lvl_val
+                else None
+            )
+            repeats = (
+                _parse_pos_int_field(
+                    lvl_val["repeats"], f"{prof_name}.{lvl_name}.repeats", source_path
+                )
+                if "repeats" in lvl_val
+                else 1
+            )
+            warmup_raw = lvl_val.get("warmup", 0)
+            if isinstance(warmup_raw, bool) or not isinstance(warmup_raw, int) or warmup_raw < 0:
+                raise RuntimeError(
+                    f"Invalid non-negative integer for '{prof_name}.{lvl_name}.warmup' in {source_path}"
+                )
+            lvl_env = dict(base_env)
+            if isinstance(lvl_val.get("env"), dict):
+                lvl_env.update({str(k): str(v) for k, v in lvl_val["env"].items()})
+            lvl_metrics = (
+                _parse_str_tuple_field(
+                    lvl_val["metrics"], f"{prof_name}.{lvl_name}.metrics", source_path
+                )
+                if "metrics" in lvl_val
+                else base_metrics
+            )
+            lvl_flags = (
+                _parse_str_tuple_field(
+                    lvl_val["requires_flags"],
+                    f"{prof_name}.{lvl_name}.requires_flags",
+                    source_path,
+                )
+                if "requires_flags" in lvl_val
+                else base_flags
+            )
+            timeout_val = (
+                _parse_pos_int_field(
+                    lvl_val["timeout"], f"{prof_name}.{lvl_name}.timeout", source_path
+                )
+                if "timeout" in lvl_val
+                else None
+            )
+            prof.levels[lvl_name] = BenchmarkLevelSpec(
+                profile=prof_name,
+                level=lvl_name,
+                input_path=str(lvl_val["input"]),
+                ranks=ranks_tuple,
+                threads=threads_tuple,
+                repeats=repeats,
+                warmup=warmup_raw,
+                wisdom=bool(lvl_val.get("wisdom", False)),
+                env=lvl_env,
+                metrics=lvl_metrics,
+                requires_flags=lvl_flags,
+                timeout=timeout_val,
+                source=str(source_path),
+                profile_dir=source_path.parent.resolve(),
+            )
+
+
+def discover_benchmark_profiles(
+    repo: Optional[Path],
+    config: Optional[DevConfig] = None,
+    *,
+    shared_dir: Optional[Path] = None,
+) -> Dict[str, BenchmarkProfile]:
+    cfg = config or DevConfig()
+    profiles: Dict[str, BenchmarkProfile] = {}
+
+    search_dirs: List[Path] = []
+    # 1. Shared benchmark directory (<shared>/benchmarks) has highest default precedence
+    if shared_dir is not None:
+        sb = (shared_dir / "benchmarks").resolve()
+        if sb.is_dir():
+            search_dirs.append(sb)
+    # 2. Configured / repo-local benchmark profile directories
+    for raw_dir in cfg.benchmark_profile_dirs:
+        p = Path(raw_dir).expanduser()
+        if p.is_absolute():
+            resolved = p.resolve()
+        elif repo is not None:
+            resolved = (repo / p).resolve()
+        else:
+            continue
+        if resolved not in search_dirs:
+            search_dirs.append(resolved)
+    # 3. Optional worktree-local benchmark profiles outside git (../benchmarks/*.toml)
+    if repo is not None:
+        sibling_bench = (repo.parent / "benchmarks").resolve()
+        if sibling_bench.is_dir() and sibling_bench not in search_dirs:
+            search_dirs.append(sibling_bench)
+
+    for bdir in search_dirs:
+        if not bdir.is_dir():
+            continue
+        for toml_path in sorted(bdir.glob("*.toml")):
+            if not toml_path.is_file():
+                continue
+            try:
+                parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                raise RuntimeError(f"Failed to parse benchmark profile {toml_path}: {exc}") from exc
+            if isinstance(parsed, dict):
+                _parse_benchmark_table(parsed, toml_path, profiles)
+
+    if not profiles:
+        script_bench = (Path(__file__).resolve().parent / "benchmarks").resolve()
+        if script_bench.is_dir() and script_bench not in search_dirs:
+            for toml_path in sorted(script_bench.glob("*.toml")):
+                if not toml_path.is_file():
+                    continue
+                try:
+                    parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                except (OSError, tomllib.TOMLDecodeError) as exc:
+                    raise RuntimeError(
+                        f"Failed to parse benchmark profile {toml_path}: {exc}"
+                    ) from exc
+                if isinstance(parsed, dict):
+                    _parse_benchmark_table(parsed, toml_path, profiles)
+
+    if cfg.benchmark_inline_profiles:
+        inline_src = cfg.local_config_path or cfg.project_config_path or Path(__file__).resolve()
+        _parse_benchmark_table(cfg.benchmark_inline_profiles, inline_src, profiles)
+
+    return profiles
+
+
+# ======================================================================================
+# Benchmark Provenance, Shared Baselines, and Cross-Variant Comparison (`compare`)
+# ======================================================================================
+BENCH_SCHEMA_VERSION = "cp2k-dev-bench-v1"
+
+
+def _read_cpu_model_name() -> Optional[str]:
+    cpuinfo = Path("/proc/cpuinfo")
+    if not cpuinfo.is_file():
+        return None
+    try:
+        for line in cpuinfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name"):
+                _, val = line.split(":", 1)
+                return val.strip()
+    except OSError:
+        return None
+    return None
+
+
+def _git_short_rev_readonly(path: Path) -> Optional[str]:
+    if not path.is_dir():
+        return None
+    proc = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def collect_benchmark_provenance(
+    repo: Path,
+    build: BuildInfo,
+    input_path: Path,
+    *,
+    profile: str,
+    level: str,
+    env_overrides: Optional[Dict[str, str]] = None,
+    config: Optional[DevConfig] = None,
+    script_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Capture full provenance metadata so cross-worktree benchmark comparisons remain valid."""
+    sp = (script_path or Path(__file__)).resolve()
+    cp2k_dev_ver = _git_short_rev_readonly(sp.parent) or "unversioned"
+
+    git_branch = "unknown"
+    git_head = "unknown"
+    git_dirty = False
+    try:
+        changes = collect_git_changes(repo, base=None, auto_base_mode="off", config=config)
+        git_branch = changes.branch
+        git_head = changes.head
+        git_dirty = bool(changes.staged or changes.unstaged or changes.untracked)
+    except RuntimeError:
+        pass
+
+    cp2k_exe = target_binary_path(build, "cp2k-bin")
+    bin_fp = _fingerprint_binary(cp2k_exe)
+
+    relevant_runtime_env: Dict[str, str] = {}
+    merged_env = {**os.environ, **(env_overrides or {})}
+    for k in sorted(merged_env):
+        if any(k.startswith(ign) for ign in CACHE_IGNORED_ENV_PREFIXES):
+            continue
+        if k in CACHE_RELEVANT_ENV_KEYS or any(
+            k.startswith(p) for p in CACHE_RELEVANT_ENV_PREFIXES
+        ):
+            relevant_runtime_env[k] = merged_env[k]
+
+    return {
+        "schema": BENCH_SCHEMA_VERSION,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "cp2k_dev_version": cp2k_dev_ver,
+        "worktree": repo.parent.name if repo.name == "worktree" else repo.name,
+        "repo": str(repo.resolve()),
+        "git_branch": git_branch,
+        "git_head": git_head,
+        "git_dirty": git_dirty,
+        "build_dir": str(build.build_dir.resolve()),
+        "build_type": build.build_type,
+        "cp2k_ext": build.cp2k_ext,
+        "compiler_fortran": build.cache.get("CMAKE_Fortran_COMPILER"),
+        "compiler_c": build.cache.get("CMAKE_C_COMPILER"),
+        "accel": build.accel,
+        "use_mpi": build.use_mpi,
+        "mpiexec": build.mpiexec,
+        "cp2k_flags": sorted(build.cp2k_flags or []),
+        "binary_fingerprint": bin_fp.get("sha256") or bin_fp.get("sampled_sha256"),
+        "binary_size": bin_fp.get("size"),
+        "profile": profile,
+        "level": level,
+        "input_path": str(input_path.resolve()),
+        "input_sha256": _sha256_file(input_path),
+        "host": os.uname().nodename if hasattr(os, "uname") else "unknown",
+        "arch": os.uname().machine if hasattr(os, "uname") else sys.platform,
+        "cpu_model": _read_cpu_model_name(),
+        "affinity_cpus": available_cpus(),
+        "env_runtime": relevant_runtime_env,
+    }
+
+
+def _baselines_dir(shared_dir: Optional[Path]) -> Path:
+    if shared_dir is None:
+        raise RuntimeError(
+            "No shared/ directory detected for baselines. Pass --shared-dir <path> or set CP2K_DEV_SHARED_DIR."
+        )
+    return (shared_dir / "baselines").resolve()
+
+
+def _sanitize_baseline_name(name: str) -> str:
+    clean = name.strip()
+    if clean.endswith(".json"):
+        clean = clean[:-5]
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", clean):
+        raise RuntimeError(
+            f"Invalid baseline name '{name}' (allowed characters: letters, digits, '.', '_', '-')."
+        )
+    return clean
+
+
+def save_benchmark_baseline(
+    payload: Dict[str, Any],
+    name: str,
+    shared_dir: Optional[Path],
+    *,
+    allow_dirty: bool = False,
+    force: bool = False,
+) -> Path:
+    prov = payload.get("provenance", {})
+    if prov.get("git_dirty") and not allow_dirty:
+        raise RuntimeError(
+            "Refusing to save baseline from a dirty worktree (uncommitted changes present). "
+            "Commit changes first or pass --allow-dirty explicitly."
+        )
+    bdir = _baselines_dir(shared_dir)
+    bdir.mkdir(parents=True, exist_ok=True)
+    clean = _sanitize_baseline_name(name)
+    target = bdir / f"{clean}.json"
+    if target.exists() and not force:
+        raise RuntimeError(
+            f"Baseline '{clean}' already exists: {target}. Pass --force to overwrite."
+        )
+
+    out_payload = {**payload, "baseline_name": clean}
+    raw = (json.dumps(out_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".tmp-{clean}-", suffix=".json", dir=str(bdir))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.write(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def list_shared_baselines(shared_dir: Optional[Path]) -> List[Dict[str, Any]]:
+    if shared_dir is None:
+        return []
+    bdir = shared_dir / "baselines"
+    if not bdir.is_dir():
+        return []
+    items: List[Dict[str, Any]] = []
+    for jp in sorted(bdir.glob("*.json")):
+        try:
+            data = json.loads(jp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        prov = data.get("provenance", {})
+        results = data.get("results", [])
+        first_wall = None
+        if results and isinstance(results[0], dict) and isinstance(results[0].get("walltime"), dict):
+            first_wall = results[0]["walltime"].get("median")
+        items.append(
+            {
+                "name": jp.stem,
+                "path": str(jp.resolve()),
+                "profile": data.get("profile") or prov.get("profile"),
+                "level": data.get("level") or prov.get("level"),
+                "worktree": prov.get("worktree"),
+                "git_branch": prov.get("git_branch"),
+                "git_head": prov.get("git_head"),
+                "git_dirty": prov.get("git_dirty"),
+                "build_type": prov.get("build_type"),
+                "timestamp_utc": prov.get("timestamp_utc"),
+                "walltime_median_sec": first_wall,
+                "points": len(results),
+            }
+        )
+    return items
+
+
+def resolve_benchmark_result_path(
+    ref: str, shared_dir: Optional[Path]
+) -> Path:
+    p = Path(ref).expanduser()
+    if p.is_file():
+        return p.resolve()
+    if p.is_dir() and (p / "result.json").is_file():
+        return (p / "result.json").resolve()
+    if shared_dir is not None:
+        bdir = shared_dir / "baselines"
+        clean = ref[:-5] if ref.endswith(".json") else ref
+        cand = bdir / f"{clean}.json"
+        if cand.is_file():
+            return cand.resolve()
+    raise RuntimeError(
+        f"Benchmark result or baseline not found: '{ref}' "
+        "(pass a path to result.json or a baseline name from 'cp2k-dev bench --baselines')."
+    )
+
+
+def compare_benchmark_payloads(
+    payload_a: Dict[str, Any],
+    payload_b: Dict[str, Any],
+    *,
+    label_a: str = "A",
+    label_b: str = "B",
+    energy_tol: float = 1e-8,
+) -> Dict[str, Any]:
+    prov_a = payload_a.get("provenance", {})
+    prov_b = payload_b.get("provenance", {})
+    warnings: List[str] = []
+
+    if (payload_a.get("profile"), payload_a.get("level")) != (
+        payload_b.get("profile"),
+        payload_b.get("level"),
+    ):
+        warnings.append(
+            f"Profile/level differs: {payload_a.get('profile')}.{payload_a.get('level')} "
+            f"vs {payload_b.get('profile')}.{payload_b.get('level')}"
+        )
+    if (
+        prov_a.get("input_sha256")
+        and prov_b.get("input_sha256")
+        and prov_a["input_sha256"] != prov_b["input_sha256"]
+    ):
+        warnings.append("Input file SHA-256 differs between A and B (not identical workload).")
+    if prov_a.get("build_type") and prov_b.get("build_type") and prov_a["build_type"] != prov_b["build_type"]:
+        warnings.append(
+            f"CMake build_type differs: {prov_a['build_type']} vs {prov_b['build_type']}"
+        )
+    if prov_a.get("host") and prov_b.get("host") and prov_a["host"] != prov_b["host"]:
+        warnings.append(f"Host differs: {prov_a['host']} vs {prov_b['host']}")
+    if prov_a.get("cpu_model") and prov_b.get("cpu_model") and prov_a["cpu_model"] != prov_b["cpu_model"]:
+        warnings.append(f"CPU model differs: {prov_a['cpu_model']} vs {prov_b['cpu_model']}")
+    if prov_a.get("mpiexec") and prov_b.get("mpiexec") and prov_a["mpiexec"] != prov_b["mpiexec"]:
+        warnings.append(f"MPI launcher differs: {prov_a['mpiexec']} vs {prov_b['mpiexec']}")
+    if prov_a.get("git_dirty"):
+        warnings.append(f"{label_a} was measured on a dirty git worktree.")
+    if prov_b.get("git_dirty"):
+        warnings.append(f"{label_b} was measured on a dirty git worktree.")
+
+    map_a = {
+        (int(item["ranks"]), int(item["threads"])): item
+        for item in payload_a.get("results", [])
+        if isinstance(item, dict) and "walltime" in item
+    }
+    map_b = {
+        (int(item["ranks"]), int(item["threads"])): item
+        for item in payload_b.get("results", [])
+        if isinstance(item, dict) and "walltime" in item
+    }
+
+    common_keys = sorted(set(map_a.keys()) & set(map_b.keys()))
+    if not common_keys:
+        warnings.append("No matching (ranks, threads) configurations found between A and B.")
+
+    points: List[Dict[str, Any]] = []
+    for r, t in common_keys:
+        ia, ib = map_a[(r, t)], map_b[(r, t)]
+        wa = float(ia["walltime"]["median"])
+        wb = float(ib["walltime"]["median"])
+        sp_w = (wa / wb) if wb > 0 else None
+        pct_w = ((wb - wa) / wa * 100.0) if wa > 0 else None
+
+        ea, eb = ia.get("total_energy"), ib.get("total_energy")
+        de = abs(eb - ea) if (ea is not None and eb is not None) else None
+        if de is not None and de > energy_tol:
+            warnings.append(
+                f"r{r}x{t}: |dE_total| = {de:.3e} Ha exceeds tolerance {energy_tol:.1e} Ha!"
+            )
+        eda, edb = ia.get("dispersion_energy"), ib.get("dispersion_energy")
+        ded = abs(edb - eda) if (eda is not None and edb is not None) else None
+
+        metrics_cmp: Dict[str, Any] = {}
+        ma = ia.get("metrics", {})
+        mb = ib.get("metrics", {})
+        for m in sorted(set(ma.keys()) & set(mb.keys())):
+            ta = ma[m].get("tot_max", {}).get("median")
+            tb = mb[m].get("tot_max", {}).get("median")
+            if ta is not None and tb is not None:
+                sp_m = (ta / tb) if tb > 0 else None
+                metrics_cmp[m] = {
+                    "A_median": ta,
+                    "B_median": tb,
+                    "speedup": round(sp_m, 4) if sp_m is not None else None,
+                    "delta_sec": round(tb - ta, 6),
+                }
+
+        points.append(
+            {
+                "ranks": r,
+                "threads": t,
+                "walltime_A_median": wa,
+                "walltime_B_median": wb,
+                "walltime_speedup": round(sp_w, 4) if sp_w is not None else None,
+                "walltime_delta_sec": round(wb - wa, 6),
+                "walltime_pct_change": round(pct_w, 2) if pct_w is not None else None,
+                "energy_A": ea,
+                "energy_B": eb,
+                "abs_delta_energy": de,
+                "abs_delta_disp_energy": ded,
+                "metrics": metrics_cmp,
+            }
+        )
+
+    return {
+        "label_A": label_a,
+        "label_B": label_b,
+        "comparable": len(warnings) == 0 and len(points) > 0,
+        "warnings": warnings,
+        "provenance_A": prov_a,
+        "provenance_B": prov_b,
+        "points": points,
+    }
+
+
+def render_benchmark_comparison(cmp_data: Dict[str, Any]) -> str:
+    pa = cmp_data.get("provenance_A", {})
+    pb = cmp_data.get("provenance_B", {})
+    lines = [
+        f"=== Benchmark Comparison: {cmp_data['label_A']} (A) vs {cmp_data['label_B']} (B) ===",
+        f"A: {pa.get('worktree', '?')} ({pa.get('git_branch', '?')} @ {pa.get('git_head', '?')}, "
+        f"{pa.get('build_type', '?')}, dirty={pa.get('git_dirty', False)})",
+        f"B: {pb.get('worktree', '?')} ({pb.get('git_branch', '?')} @ {pb.get('git_head', '?')}, "
+        f"{pb.get('build_type', '?')}, dirty={pb.get('git_dirty', False)})",
+    ]
+    if cmp_data["warnings"]:
+        lines.append("Comparability / accuracy warnings:")
+        for w in cmp_data["warnings"]:
+            lines.append(f"  ! {w}")
+    else:
+        lines.append("Comparability: OK (same profile, input hash, build type, host, launcher)")
+
+    for pt in cmp_data["points"]:
+        r, t = pt["ranks"], pt["threads"]
+        sp = pt["walltime_speedup"]
+        pct = pt["walltime_pct_change"]
+        sp_txt = f"{sp:.3f}x" if sp is not None else "n/a"
+        pct_txt = f"{pct:+.1f}%" if pct is not None else "n/a"
+        lines.append(
+            f"\nr{r}x{t}: wall A={pt['walltime_A_median']:.3f}s  B={pt['walltime_B_median']:.3f}s  "
+            f"speedup={sp_txt} ({pct_txt}, delta={pt['walltime_delta_sec']:+.3f}s)"
+        )
+        if pt.get("abs_delta_energy") is not None:
+            lines.append(f"  |dE_total| = {pt['abs_delta_energy']:.3e} Ha")
+        if pt.get("abs_delta_disp_energy") is not None:
+            lines.append(f"  |dE_disp|  = {pt['abs_delta_disp_energy']:.3e} Ha")
+        for m, md in pt["metrics"].items():
+            sp_m = f"{md['speedup']:.3f}x" if md["speedup"] is not None else "n/a"
+            lines.append(
+                f"  {m:28s} A={md['A_median']:7.3f}s  B={md['B_median']:7.3f}s  "
+                f"({sp_m}, {md['delta_sec']:+.3f}s)"
+            )
+    return "\n".join(lines)
+
+
+def cmd_compare(
+    args: argparse.Namespace,
+    shared_dir: Optional[Path],
+) -> int:
+    path_a = resolve_benchmark_result_path(args.ref_a, shared_dir)
+    path_b = resolve_benchmark_result_path(args.ref_b, shared_dir)
+    try:
+        data_a = json.loads(path_a.read_text(encoding="utf-8"))
+        data_b = json.loads(path_b.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Failed to read benchmark JSON for comparison: {exc}") from exc
+    cmp_data = compare_benchmark_payloads(
+        data_a,
+        data_b,
+        label_a=args.ref_a,
+        label_b=args.ref_b,
+    )
+    cmp_data["path_A"] = str(path_a)
+    cmp_data["path_B"] = str(path_b)
+    if args.json:
+        print(json.dumps(cmp_data, indent=2))
+    else:
+        print(render_benchmark_comparison(cmp_data))
+    return EXIT_OK
+
+
+def _parse_compare_spec(raw: Optional[str]) -> Optional[Tuple[str, str, str]]:
+    if not raw:
+        return None
+    if "=" not in raw:
+        raise RuntimeError(f"Invalid --compare '{raw}' (expected ENV_VAR=VAL_A,VAL_B).")
+    key, vals_raw = raw.split("=", 1)
+    key = key.strip()
+    vals = [v.strip() for v in vals_raw.split(",")]
+    if not key or len(vals) != 2 or not vals[0] or not vals[1]:
+        raise RuntimeError(
+            f"Invalid --compare '{raw}' (expected ENV_VAR=VAL_A,VAL_B with two values)."
+        )
+    return key, vals[0], vals[1]
+
+
+def _agg_stats(vals: Sequence[float]) -> Dict[str, float]:
+    med = statistics.median(vals)
+    mean = statistics.mean(vals)
+    sd = statistics.stdev(vals) if len(vals) > 1 else 0.0
+    return {
+        "median": round(med, 6),
+        "mean": round(mean, 6),
+        "stdev": round(sd, 6),
+        "min": round(min(vals), 6),
+        "max": round(max(vals), 6),
+        "n": len(vals),
+    }
+
+
+def _extract_metric_series(
+    runs: Sequence[Cp2kRunResult], metric: str, col: str = "tot_max"
+) -> List[float]:
+    out: List[float] = []
+    for r in runs:
+        row = r.parsed.get("timings", {}).get(metric)
+        if row and col in row:
+            out.append(float(row[col]))
+    return out
+
+
+def cmd_bench(
+    repo: Optional[Path],
+    build: Optional[BuildInfo],
+    config: DevConfig,
+    args: argparse.Namespace,
+    jobs: int,
+    workbasedir: Optional[Path],
+    *,
+    shared_dir: Optional[Path] = None,
+) -> int:
+    if args.list_baselines:
+        baselines = list_shared_baselines(shared_dir)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "shared_dir": str(shared_dir) if shared_dir else None,
+                        "baselines": baselines,
+                    },
+                    indent=2,
+                )
+            )
+            return EXIT_OK
+        if not baselines:
+            bdir_txt = str(shared_dir / "baselines") if shared_dir else "none"
+            print(f"[cp2k-dev] No saved baselines found in {bdir_txt}.")
+            return EXIT_OK
+        print(f"=== cp2k-dev validated baselines ({shared_dir / 'baselines'}) ===")  # type: ignore[operator]
+        for b in baselines:
+            wall_txt = (
+                f"{b['walltime_median_sec']:.3f}s"
+                if b["walltime_median_sec"] is not None
+                else "n/a"
+            )
+            dirty_txt = " [dirty]" if b.get("git_dirty") else ""
+            print(
+                f"  - {b['name']:24s} {b['profile']}.{b['level']}  "
+                f"wt={b['worktree']} ({b['git_head']}{dirty_txt}, {b['build_type']})  "
+                f"wall={wall_txt}  at={b['timestamp_utc']}"
+            )
+        return EXIT_OK
+
+    profiles = discover_benchmark_profiles(repo, config, shared_dir=shared_dir)
+
+    if args.list_profiles or not args.profile:
+        if args.json:
+            payload = {
+                "shared_dir": str(shared_dir) if shared_dir else None,
+                "default_level": config.benchmark_default_level,
+                "default_threads": list(config.benchmark_threads),
+                "max_ranks": config.benchmark_max_ranks,
+                "profiles": {
+                    name: {
+                        "description": p.description,
+                        "source": p.source,
+                        "levels": {
+                            lvl: {
+                                "input": spec.input_path,
+                                "ranks": list(spec.ranks),
+                                "threads": list(spec.threads)
+                                if spec.threads is not None
+                                else list(config.benchmark_threads),
+                                "repeats": spec.repeats,
+                                "warmup": spec.warmup,
+                                "wisdom": spec.wisdom,
+                                "requires_flags": list(spec.requires_flags),
+                            }
+                            for lvl, spec in p.levels.items()
+                        },
+                    }
+                    for name, p in sorted(profiles.items())
+                },
+            }
+            print(json.dumps(payload, indent=2))
+            return EXIT_OK
+
+        if not profiles:
+            print(
+                "[cp2k-dev] No benchmark profiles found (expected shared/benchmarks/*.toml or tools/benchmarks/*.toml)."
+            )
+            return EXIT_OK
+        print(
+            f"=== cp2k-dev benchmark profiles (default_level={config.benchmark_default_level}) ==="
+        )
+        for name, p in sorted(profiles.items()):
+            print(f"\n[{name}] {p.description}")
+            for lvl, spec in sorted(p.levels.items()):
+                th_list = spec.threads if spec.threads is not None else config.benchmark_threads
+                r_txt = ",".join(str(x) for x in spec.ranks)
+                t_txt = ",".join(str(x) for x in th_list)
+                extra = []
+                if spec.warmup:
+                    extra.append(f"warmup={spec.warmup}")
+                if spec.wisdom:
+                    extra.append("wisdom=on")
+                if spec.requires_flags:
+                    extra.append(f"flags={','.join(spec.requires_flags)}")
+                extra_txt = f" ({', '.join(extra)})" if extra else ""
+                print(
+                    f"  - {lvl:12s} ranks={r_txt} threads={t_txt} repeats={spec.repeats} "
+                    f"input={spec.input_path}{extra_txt}"
+                )
+        return EXIT_OK
+
+    if repo is None or build is None or workbasedir is None:
+        raise RuntimeError(
+            "Running a benchmark requires an active CP2K worktree (run inside a worktree or pass -w/--repo)."
+        )
+
+    if args.profile not in profiles:
+        avail = ", ".join(sorted(profiles.keys())) or "none"
+        raise RuntimeError(
+            f"Unknown benchmark profile '{args.profile}'. Available profiles: {avail}. "
+            "Run 'cp2k-dev bench --list' to inspect profiles."
+        )
+    prof = profiles[args.profile]
+    level = args.level or config.benchmark_default_level
+    if level not in prof.levels:
+        avail_lvls = ", ".join(sorted(prof.levels.keys())) or "none"
+        raise RuntimeError(
+            f"Benchmark profile '{args.profile}' has no level '{level}'. "
+            f"Available levels: {avail_lvls}."
+        )
+    spec = prof.levels[level]
+
+    # Check required build capability flags
+    if spec.requires_flags:
+        ok, unmet = evaluate_requirements(spec.requires_flags, build.cp2k_flags or [], 1)
+        if not ok:
+            raise RuntimeError(
+                f"Benchmark '{prof.name}.{level}' cannot run on this build: {'; '.join(unmet)}."
+            )
+
+    extra_roots: List[Path] = []
+    if spec.profile_dir is not None:
+        extra_roots.append(spec.profile_dir)
+    if shared_dir is not None:
+        extra_roots.extend(
+            [shared_dir / "benchmarks", shared_dir, shared_dir / "datasets"]
+        )
+    input_path = resolve_input_path(repo, spec.input_path, extra_roots=extra_roots)
+    ranks_list = (
+        parse_int_csv(args.mpiranks, "--ranks")
+        if args.mpiranks is not None
+        else list(spec.ranks)
+    )
+    log_stream = sys.stderr if args.json else sys.stdout
+    if not build.use_mpi:
+        ranks_list = [1]
+    elif args.mpiranks is None and config.benchmark_max_ranks is not None:
+        capped: List[int] = []
+        for r in ranks_list:
+            if r > config.benchmark_max_ranks:
+                print(
+                    f"[cp2k-dev] Capping benchmark ranks {r} -> {config.benchmark_max_ranks} "
+                    "(benchmark.max_ranks from config; pass --ranks to override).",
+                    file=log_stream,
+                    flush=True,
+                )
+                capped.append(config.benchmark_max_ranks)
+            else:
+                capped.append(r)
+        ranks_list = list(dict.fromkeys(capped))
+
+    if args.ompthreads is not None:
+        threads_list = parse_int_csv(args.ompthreads, "--threads")
+    elif spec.threads is not None:
+        threads_list = list(spec.threads)
+    else:
+        threads_list = list(config.benchmark_threads)
+
+    repeats = args.repeats if args.repeats is not None else spec.repeats
+    warmup = args.warmup if args.warmup is not None else spec.warmup
+    timeout = args.timeout if args.timeout is not None else spec.timeout
+    compare = _parse_compare_spec(args.compare)
+    cli_env = parse_env_assignments(args.env)
+    base_env = {**spec.env, **cli_env}
+
+    baseline_path: Optional[Path] = None
+    baseline_data: Optional[Dict[str, Any]] = None
+    if args.baseline:
+        baseline_path = resolve_benchmark_result_path(args.baseline, shared_dir)
+        try:
+            baseline_data = json.loads(baseline_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Failed to read baseline {baseline_path}: {exc}") from exc
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    bench_workdir = (
+        Path(args.workdir).expanduser().resolve()
+        if args.workdir
+        else (workbasedir / "bench" / f"{prof.name}-{level}-{ts}-{os.getpid()}").resolve()
+    )
+
+    if args.build and not args.dry_run:
+        rc_b = run_cmake_build(
+            repo,
+            build,
+            ["cp2k-bin"],
+            jobs=jobs,
+            wait_lock=(args.wait_lock or args.wait_resource),
+            allow_mismatch=args.allow_source_mismatch,
+        )
+        if rc_b != 0:
+            return rc_b
+
+    print(
+        f"=== cp2k-dev bench: {prof.name}.{level} "
+        f"(ranks={ranks_list}, threads={threads_list}, repeats={repeats}, warmup={warmup}) ===",
+        file=log_stream,
+        flush=True,
+    )
+    print(f"Input:   {input_path}", file=log_stream, flush=True)
+    print(f"Workdir: {bench_workdir}", file=log_stream, flush=True)
+    if compare:
+        print(
+            f"Compare: {compare[0]}={compare[1]} (A) vs {compare[0]}={compare[2]} (B) [interleaved]",
+            file=log_stream,
+            flush=True,
+        )
+    if baseline_path:
+        print(f"Baseline:{baseline_path}", file=log_stream, flush=True)
+
+    grid_results: List[Dict[str, Any]] = []
+    for r in ranks_list:
+        for t in threads_list:
+            combo_dir = bench_workdir / f"r{r}x{t}"
+            wisdom_file = (
+                combo_dir / f"fftw_r{r}x{t}.wisdom"
+                if (spec.wisdom or "__WISDOM_PATH__" in input_path.read_text(encoding="utf-8", errors="replace"))
+                else None
+            )
+
+            # Warmup run(s)
+            for w in range(1, warmup + 1):
+                w_env = dict(base_env)
+                if compare:
+                    w_env[compare[0]] = compare[1]
+                print(f"[cp2k-dev] Warmup {w}/{warmup} (r{r}x{t})...", file=log_stream, flush=True)
+                w_res = run_cp2k_input(
+                    repo,
+                    build,
+                    input_path,
+                    ranks=r,
+                    threads=t,
+                    workdir=combo_dir,
+                    shared_dir=shared_dir,
+                    output_path=combo_dir / f"warmup_{w}.out",
+                    extra_env=w_env,
+                    wisdom_path=wisdom_file,
+                    wait_resource=args.wait_resource,
+                    allow_mismatch=args.allow_source_mismatch,
+                    timeout=timeout,
+                    stream_output=False,
+                    dry_run=args.dry_run,
+                    log_stream=log_stream,
+                )
+                if w_res.returncode != 0:
+                    print(
+                        f"[cp2k-dev] Warmup failed (exit {w_res.returncode}); log: {w_res.output_path}",
+                        file=sys.stderr,
+                    )
+                    return w_res.returncode
+
+            if compare:
+                var_name, val_a, val_b = compare
+                runs_a: List[Cp2kRunResult] = []
+                runs_b: List[Cp2kRunResult] = []
+                for rep in range(1, repeats + 1):
+                    order = [("A", val_a), ("B", val_b)] if rep % 2 == 1 else [("B", val_b), ("A", val_a)]
+                    for tag, val in order:
+                        run_env = {**base_env, var_name: val}
+                        print(
+                            f"[cp2k-dev] Pair {rep}/{repeats} [{tag}: {var_name}={val}] (r{r}x{t})...",
+                            file=log_stream,
+                            flush=True,
+                        )
+                        res = run_cp2k_input(
+                            repo,
+                            build,
+                            input_path,
+                            ranks=r,
+                            threads=t,
+                            workdir=combo_dir,
+                            shared_dir=shared_dir,
+                            output_path=combo_dir / f"pair{rep}_{tag}.out",
+                            extra_env=run_env,
+                            wisdom_path=wisdom_file,
+                            wait_resource=args.wait_resource,
+                            allow_mismatch=args.allow_source_mismatch,
+                            timeout=timeout,
+                            stream_output=False,
+                            dry_run=args.dry_run,
+                            log_stream=log_stream,
+                        )
+                        if res.returncode != 0:
+                            print(
+                                f"[cp2k-dev] Benchmark run failed (exit {res.returncode}); log: {res.output_path}",
+                                file=sys.stderr,
+                            )
+                            return res.returncode
+                        (runs_a if tag == "A" else runs_b).append(res)
+
+                if args.dry_run:
+                    grid_results.append(
+                        {"ranks": r, "threads": t, "compare": f"{var_name}={val_a},{val_b}", "dry_run": True}
+                    )
+                    continue
+
+                wall_a = _agg_stats([x.walltime_sec for x in runs_a])
+                wall_b = _agg_stats([x.walltime_sec for x in runs_b])
+                e_a = runs_a[0].parsed.get("total_energy")
+                e_b = runs_b[0].parsed.get("total_energy")
+                d_e = abs(e_b - e_a) if (e_a is not None and e_b is not None) else None
+                ed_a = runs_a[0].parsed.get("dispersion_energy")
+                ed_b = runs_b[0].parsed.get("dispersion_energy")
+                d_ed = abs(ed_b - ed_a) if (ed_a is not None and ed_b is not None) else None
+
+                metric_cmp: Dict[str, Any] = {}
+                for m in spec.metrics:
+                    sa = _extract_metric_series(runs_a, m, "tot_max")
+                    sb = _extract_metric_series(runs_b, m, "tot_max")
+                    if sa and sb:
+                        agg_a = _agg_stats(sa)
+                        agg_b = _agg_stats(sb)
+                        sp = (agg_a["median"] / agg_b["median"]) if agg_b["median"] > 0 else None
+                        metric_cmp[m] = {
+                            "A_tot_max": agg_a,
+                            "B_tot_max": agg_b,
+                            "speedup_median": round(sp, 4) if sp is not None else None,
+                        }
+
+                entry = {
+                    "ranks": r,
+                    "threads": t,
+                    "repeats": repeats,
+                    "compare": {"var": var_name, "A": val_a, "B": val_b},
+                    "walltime_A": wall_a,
+                    "walltime_B": wall_b,
+                    "walltime_speedup_median": round(wall_a["median"] / wall_b["median"], 4)
+                    if wall_b["median"] > 0
+                    else None,
+                    "energy_A": e_a,
+                    "energy_B": e_b,
+                    "abs_delta_energy": d_e,
+                    "abs_delta_disp_energy": d_ed,
+                    "metrics": metric_cmp,
+                    "workdir": str(combo_dir),
+                }
+                grid_results.append(entry)
+            else:
+                runs: List[Cp2kRunResult] = []
+                for rep in range(1, repeats + 1):
+                    print(f"[cp2k-dev] Run {rep}/{repeats} (r{r}x{t})...", file=log_stream, flush=True)
+                    res = run_cp2k_input(
+                        repo,
+                        build,
+                        input_path,
+                        ranks=r,
+                        threads=t,
+                        workdir=combo_dir,
+                        shared_dir=shared_dir,
+                        output_path=combo_dir / f"run_{rep}.out",
+                        extra_env=base_env,
+                        wisdom_path=wisdom_file,
+                        wait_resource=args.wait_resource,
+                        allow_mismatch=args.allow_source_mismatch,
+                        timeout=timeout,
+                        stream_output=False,
+                        dry_run=args.dry_run,
+                        log_stream=log_stream,
+                    )
+                    if res.returncode != 0:
+                        print(
+                            f"[cp2k-dev] Benchmark run failed (exit {res.returncode}); log: {res.output_path}",
+                            file=sys.stderr,
+                        )
+                        return res.returncode
+                    runs.append(res)
+
+                if args.dry_run:
+                    grid_results.append({"ranks": r, "threads": t, "dry_run": True})
+                    continue
+
+                wall_stats = _agg_stats([x.walltime_sec for x in runs])
+                metric_stats: Dict[str, Any] = {}
+                for m in spec.metrics:
+                    vals_max = _extract_metric_series(runs, m, "tot_max")
+                    vals_avg = _extract_metric_series(runs, m, "tot_avg")
+                    if vals_max:
+                        metric_stats[m] = {
+                            "tot_max": _agg_stats(vals_max),
+                            "tot_avg": _agg_stats(vals_avg) if vals_avg else None,
+                        }
+                entry = {
+                    "ranks": r,
+                    "threads": t,
+                    "repeats": repeats,
+                    "walltime": wall_stats,
+                    "total_energy": runs[0].parsed.get("total_energy"),
+                    "dispersion_energy": runs[0].parsed.get("dispersion_energy"),
+                    "metrics": metric_stats,
+                    "workdir": str(combo_dir),
+                }
+                grid_results.append(entry)
+
+    provenance = collect_benchmark_provenance(
+        repo,
+        build,
+        input_path,
+        profile=prof.name,
+        level=level,
+        env_overrides=base_env,
+        config=config,
+    )
+    summary_payload: Dict[str, Any] = {
+        "schema": BENCH_SCHEMA_VERSION,
+        "profile": prof.name,
+        "level": level,
+        "input": str(input_path),
+        "build_dir": str(build.build_dir),
+        "cp2k_ext": build.cp2k_ext,
+        "workdir": str(bench_workdir),
+        "dry_run": args.dry_run,
+        "provenance": provenance,
+        "results": grid_results,
+    }
+
+    baseline_cmp: Optional[Dict[str, Any]] = None
+    if baseline_data is not None and not args.dry_run and not compare:
+        baseline_cmp = compare_benchmark_payloads(
+            baseline_data,
+            summary_payload,
+            label_a=args.baseline,
+            label_b=f"{provenance['worktree']} ({provenance['git_head']})",
+        )
+        summary_payload["baseline_comparison"] = baseline_cmp
+
+    if not args.dry_run:
+        bench_workdir.mkdir(parents=True, exist_ok=True)
+        auto_result_path = bench_workdir / "result.json"
+        auto_result_path.write_text(
+            json.dumps(summary_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        summary_payload["result_json"] = str(auto_result_path)
+
+    if args.save_baseline and not args.dry_run:
+        saved_path = save_benchmark_baseline(
+            summary_payload,
+            args.save_baseline,
+            shared_dir,
+            allow_dirty=args.allow_dirty,
+            force=args.force,
+        )
+        summary_payload["saved_baseline"] = str(saved_path)
+        print(f"[cp2k-dev] Saved validated baseline: {saved_path}", file=log_stream, flush=True)
+
+    if args.output_json and not args.dry_run:
+        out_jp = Path(args.output_json).expanduser().resolve()
+        out_jp.parent.mkdir(parents=True, exist_ok=True)
+        out_jp.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
+        print(f"[cp2k-dev] Benchmark JSON written: {out_jp}", file=log_stream, flush=True)
+
+    if args.json:
+        print(json.dumps(summary_payload, indent=2))
+        return EXIT_OK
+
+    if args.dry_run:
+        return EXIT_OK
+
+    print("\n=== Benchmark Summary ===")
+    for item in grid_results:
+        r, t = item["ranks"], item["threads"]
+        if "compare" in item:
+            cmp_info = item["compare"]
+            wa, wb = item["walltime_A"], item["walltime_B"]
+            sp_w = item["walltime_speedup_median"]
+            print(
+                f"r{r}x{t} ({cmp_info['var']}: A={cmp_info['A']} vs B={cmp_info['B']}): "
+                f"wall median A={wa['median']:.3f}s B={wb['median']:.3f}s"
+                + (f" speedup={sp_w:.3f}x" if sp_w is not None else "")
+            )
+            if item.get("abs_delta_energy") is not None:
+                print(f"  |dE_total| = {item['abs_delta_energy']:.3e} Ha")
+            if item.get("abs_delta_disp_energy") is not None:
+                print(f"  |dE_disp|  = {item['abs_delta_disp_energy']:.3e} Ha")
+            for m, md in item["metrics"].items():
+                sp_m = md.get("speedup_median")
+                print(
+                    f"  {m:28s} A={md['A_tot_max']['median']:7.3f}s  "
+                    f"B={md['B_tot_max']['median']:7.3f}s"
+                    + (f"  ({sp_m:.3f}x)" if sp_m is not None else "")
+                )
+        else:
+            w = item["walltime"]
+            e_txt = (
+                f"  E={item['total_energy']:.10f} Ha"
+                if item.get("total_energy") is not None
+                else ""
+            )
+            print(
+                f"r{r}x{t}: wall median={w['median']:.3f}s "
+                f"(mean={w['mean']:.3f} ± {w['stdev']:.3f}s, n={w['n']}){e_txt}"
+            )
+            for m, md in item["metrics"].items():
+                tm = md["tot_max"]
+                print(
+                    f"  {m:28s} tot_max median={tm['median']:7.3f}s "
+                    f"(min={tm['min']:.3f}s, max={tm['max']:.3f}s)"
+                )
+    print(f"Result JSON: {bench_workdir / 'result.json'}")
+    if baseline_cmp is not None:
+        print()
+        print(render_benchmark_comparison(baseline_cmp))
+    return EXIT_OK
+
+
+# ======================================================================================
+# Unified Profiling Entry Point (`profile`)
+# ======================================================================================
+def _read_perf_paranoid() -> Optional[int]:
+    p = Path("/proc/sys/kernel/perf_event_paranoid")
+    if not p.is_file():
+        return None
+    try:
+        return int(p.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def cmd_profile(
+    repo: Path,
+    build: BuildInfo,
+    args: argparse.Namespace,
+    ranks: int,
+    threads: int,
+    jobs: int,
+    workbasedir: Path,
+    *,
+    shared_dir: Optional[Path] = None,
+) -> int:
+    extra_roots: List[Path] = []
+    if shared_dir is not None:
+        extra_roots.extend([shared_dir / "benchmarks", shared_dir, shared_dir / "datasets"])
+    input_path = resolve_input_path(repo, args.input, extra_roots=extra_roots)
+    tool = args.tool
+    extra_env = parse_env_assignments(args.env)
+    extra_tool_args = list(args.tool_arg or [])
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    prof_workdir = (
+        Path(args.workdir).expanduser().resolve()
+        if args.workdir
+        else (workbasedir / "profile" / f"{input_path.stem}-{tool}-{ts}-{os.getpid()}").resolve()
+    )
+    out_file = prof_workdir / "cp2k_profile.out"
+
+    exe_wrapper: List[str] = []
+    outer_wrapper: List[str] = []
+    artifact_paths: Dict[str, str] = {"cp2k_output": str(out_file)}
+
+    if tool == "timings":
+        pass
+    elif tool == "time":
+        time_bin = shutil.which("time")
+        gnu_time = Path("/usr/bin/time")
+        if gnu_time.is_file() and os.access(str(gnu_time), os.X_OK):
+            outer_wrapper = [str(gnu_time), "-v", *extra_tool_args]
+        elif time_bin:
+            outer_wrapper = [time_bin, "-v", *extra_tool_args]
+        else:
+            raise RuntimeError("External 'time' binary not found; use --tool timings instead.")
+    elif tool in ("perf-stat", "perf-record"):
+        perf_bin = shutil.which("perf")
+        if not perf_bin:
+            raise RuntimeError(
+                "'perf' executable not found in PATH. Prefer '--tool timings', '--tool time', "
+                "or assembly / llvm-mca inspection on minimal kernels."
+            )
+        paranoid = _read_perf_paranoid()
+        if paranoid is not None and paranoid > 1 and os.geteuid() != 0 and not args.dry_run:
+            print(
+                f"[cp2k-dev] WARNING: kernel.perf_event_paranoid={paranoid} may block unprivileged perf. "
+                "Prefer '--tool timings', '--tool time', assembly inspection, or llvm-mca on minimal kernels "
+                "(avoid running full CP2K under Valgrind/Cachegrind).",
+                file=sys.stderr,
+            )
+        if tool == "perf-stat":
+            outer_wrapper = [perf_bin, "stat", "-d", *extra_tool_args, "--"]
+        else:
+            perf_data = prof_workdir / "perf.data"
+            artifact_paths["perf_data"] = str(perf_data)
+            outer_wrapper = [
+                perf_bin,
+                "record",
+                "-g",
+                "-o",
+                str(perf_data),
+                *extra_tool_args,
+                "--",
+            ]
+    elif tool in ("memcheck", "callgrind", "cachegrind"):
+        vg_bin = shutil.which("valgrind")
+        if not vg_bin:
+            raise RuntimeError(
+                "'valgrind' executable not found in PATH. Prefer '--build-profile sanitize' "
+                "(ASan+UBSan) for memory checks or '--tool timings' for profiling."
+            )
+        if not args.dry_run:
+            cost = "10-30x" if tool == "memcheck" else "20-100x"
+            alt = (
+                "'--build-profile sanitize' (ASan+UBSan, ~2x)"
+                if tool == "memcheck"
+                else "'--tool timings', 'perf', or assembly/llvm-mca"
+            )
+            print(
+                f"[cp2k-dev] NOTE: Valgrind '{tool}' is a diagnostic-only tool ({cost} overhead). "
+                f"Use only on minimal reproducing workloads; prefer {alt} for routine work.",
+                file=sys.stderr,
+            )
+        if tool == "memcheck":
+            vg_log = str(prof_workdir / "memcheck.log.%p")
+            artifact_paths["memcheck_log_pattern"] = vg_log
+            exe_wrapper = [
+                vg_bin,
+                "--tool=memcheck",
+                "--track-origins=yes",
+                f"--log-file={vg_log}",
+                *extra_tool_args,
+            ]
+        else:
+            out_pat = str(prof_workdir / f"{tool}.out.%p")
+            artifact_paths[f"{tool}_pattern"] = out_pat
+            exe_wrapper = [
+                vg_bin,
+                f"--tool={tool}",
+                f"--{tool}-out-file={out_pat}",
+                *extra_tool_args,
+            ]
+    else:
+        raise RuntimeError(f"Unsupported profiling tool: {tool}")
+
+    res = run_cp2k_input(
+        repo,
+        build,
+        input_path,
+        ranks=ranks,
+        threads=threads,
+        workdir=prof_workdir,
+        shared_dir=shared_dir,
+        output_path=out_file,
+        data_dir=Path(args.data_dir) if args.data_dir else None,
+        extra_env=extra_env,
+        exe_wrapper=exe_wrapper,
+        outer_wrapper=outer_wrapper,
+        build_first=args.build,
+        jobs=jobs,
+        wait_lock=args.wait_lock,
+        wait_resource=args.wait_resource,
+        allow_mismatch=args.allow_source_mismatch,
+        timeout=args.timeout,
+        stream_output=(not args.json and tool in ("perf-stat", "perf-record", "time")),
+        dry_run=args.dry_run,
+        log_stream=(sys.stderr if args.json else sys.stdout),
+    )
+
+    if args.dry_run:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "tool": tool,
+                        "dry_run": True,
+                        "command": res.command,
+                        "env": res.env_overrides,
+                        "workdir": str(res.workdir),
+                        "artifacts": artifact_paths,
+                    },
+                    indent=2,
+                )
+            )
+        return EXIT_OK
+
+    if res.returncode != 0:
+        print(
+            f"[cp2k-dev] Profile run failed (exit {res.returncode}); output: {out_file}",
+            file=sys.stderr,
+        )
+        return res.returncode
+
+    timings = res.parsed.get("timings", {})
+    sort_key = args.sort
+    ranked = sorted(
+        timings.items(),
+        key=lambda kv: kv[1].get(sort_key, 0.0),
+        reverse=True,
+    )[: max(1, args.top)]
+    total_ref = timings.get("CP2K", {}).get("tot_max") or res.walltime_sec or 1.0
+
+    if args.json:
+        payload = {
+            "tool": tool,
+            "input": str(input_path),
+            "ranks": res.ranks,
+            "threads": res.threads,
+            "walltime_sec": round(res.walltime_sec, 6),
+            "total_energy": res.parsed.get("total_energy"),
+            "sort": sort_key,
+            "top": [
+                {
+                    "subroutine": name,
+                    "pct_total": round(100.0 * row.get(sort_key, 0.0) / total_ref, 2)
+                    if total_ref > 0
+                    else 0.0,
+                    **row,
+                }
+                for name, row in ranked
+            ],
+            "workdir": str(res.workdir),
+            "artifacts": artifact_paths,
+        }
+        print(json.dumps(payload, indent=2))
+        return EXIT_OK
+
+    print(
+        f"\n=== cp2k-dev profile ({tool}, r{res.ranks}x{res.threads}, wall={res.walltime_sec:.3f}s) ==="
+    )
+    if res.parsed.get("total_energy") is not None:
+        print(f"Total Energy: {res.parsed['total_energy']:.12f} Ha")
+    print(f"Artifacts:    {', '.join(f'{k}={v}' for k, v in artifact_paths.items())}")
+    if ranked:
+        print(f"\nTop {len(ranked)} CP2K subroutines (sorted by {sort_key}):")
+        print(
+            f"  {'SUBROUTINE':30s} {'CALLS':>7s} {'SELF_AVG':>9s} {'SELF_MAX':>9s} "
+            f"{'TOT_AVG':>9s} {'TOT_MAX':>9s} {'%TOT':>6s}"
+        )
+        for name, row in ranked:
+            pct = (100.0 * row.get(sort_key, 0.0) / total_ref) if total_ref > 0 else 0.0
+            print(
+                f"  {name:30s} {row['calls']:7d} {row['self_avg']:9.3f} {row['self_max']:9.3f} "
+                f"{row['tot_avg']:9.3f} {row['tot_max']:9.3f} {pct:5.1f}%"
+            )
+    else:
+        print("No CP2K T I M I N G table found in output.")
+
+    if tool == "perf-record" and Path(artifact_paths["perf_data"]).is_file():
+        perf_bin = shutil.which("perf")
+        if perf_bin:
+            print("\n=== perf report (top symbols) ===")
+            subprocess.run(
+                [
+                    perf_bin,
+                    "report",
+                    "--stdio",
+                    "--no-children",
+                    "-n",
+                    "--percent-limit",
+                    "1.0",
+                    "-i",
+                    artifact_paths["perf_data"],
+                ]
+            )
+    return EXIT_OK
+
+
+def _add_common_args(
+    target: argparse.ArgumentParser,
+    suppress_defaults: bool = False,
+    *,
+    allow_csv_ranks_threads: bool = False,
+) -> None:
     def kw(default_val=None):
         if suppress_defaults:
             return {"default": argparse.SUPPRESS}
         return {} if default_val is None else {"default": default_val}
 
-    target.add_argument("--repo", help="Path to CP2K source checkout (default: auto-detect)", **kw())
+    target.add_argument(
+        "--repo",
+        "--worktree",
+        "-w",
+        dest="repo",
+        help="Active CP2K worktree path or variant name (default: auto-detect from CWD or CP2K_DEV_REPO)",
+        **kw(),
+    )
+    target.add_argument(
+        "--shared-dir",
+        dest="shared_dir",
+        help="Path to shared/ directory (benchmarks, baselines, datasets; default: CP2K_DEV_SHARED_DIR or auto)",
+        **kw(),
+    )
     target.add_argument(
         "--build-dir",
         help="Path to configured CMake build dir (default: CP2K_DEV_BUILD_DIR or auto-detect)",
         **kw(),
     )
     target.add_argument(
+        "--build-profile",
+        dest="build_profile",
+        help="Reusable on-demand build profile (release, debug, sanitize, profile; configures <build-dir>-<profile> lazily)",
+        **kw(),
+    )
+    target.add_argument(
+        "--config",
+        dest="config_path",
+        help="Override default config TOML (default: shared cp2k-dev.toml or tools/cp2k-dev.toml)",
+        **kw(),
+    )
+    target.add_argument(
+        "--local-config",
+        dest="local_config_path",
+        help="Override worktree-local config TOML (default: ../cp2k-dev.local.toml)",
+        **kw(),
+    )
+    target.add_argument(
+        "--no-local-config",
+        dest="no_local_config",
+        action="store_true",
+        help="Ignore ../cp2k-dev.local.toml worktree resource overrides",
+        **kw(False),
+    )
+    target.add_argument(
         "--base",
         help="Optional git base revision to include committed changes (<base>...HEAD)",
         **kw(),
+    )
+    target.add_argument(
+        "--no-auto-base",
+        dest="no_auto_base",
+        action="store_true",
+        help="Disable automatic git base fallback on clean topic branches",
+        **kw(False),
     )
     target.add_argument(
         "--cp2k-version",
@@ -2871,44 +6213,60 @@ def _add_common_args(target: argparse.ArgumentParser, suppress_defaults: bool = 
         help="Override MPI launcher executable or template (default: auto from CMakeCache)",
         **kw(),
     )
-    target.add_argument(
-        "--ranks",
-        "--mpiranks",
-        dest="mpiranks",
-        type=int,
-        help="Number of MPI ranks for CP2K regtests (default: 2 for MPI, 1 for serial)",
-        **kw(),
-    )
-    target.add_argument(
-        "--threads",
-        "--ompthreads",
-        dest="ompthreads",
-        type=int,
-        help="OpenMP threads per rank for CP2K regtests (default: 1)",
-        **kw(1),
-    )
+    if allow_csv_ranks_threads:
+        target.add_argument(
+            "--ranks",
+            "--mpiranks",
+            dest="mpiranks",
+            help="Override MPI ranks (single int or comma-separated list, e.g. 4 or 2,4)",
+            **kw(),
+        )
+        target.add_argument(
+            "--threads",
+            "--ompthreads",
+            dest="ompthreads",
+            help="Override OpenMP threads (single int or comma-separated list, e.g. 1 or 1,2)",
+            **kw(),
+        )
+    else:
+        target.add_argument(
+            "--ranks",
+            "--mpiranks",
+            dest="mpiranks",
+            type=int,
+            help="Number of MPI ranks (default: config or 2 for MPI, 1 for serial)",
+            **kw(),
+        )
+        target.add_argument(
+            "--threads",
+            "--ompthreads",
+            dest="ompthreads",
+            type=int,
+            help="OpenMP threads per rank (default: config or 1)",
+            **kw(),
+        )
     target.add_argument(
         "--maxtasks",
         type=int,
-        help="Max concurrent tasks passed to tests/do_regtest.py (default: CPU count)",
+        help="Max concurrent tasks passed to tests/do_regtest.py (default: config or capped CPU count)",
         **kw(),
     )
     target.add_argument(
         "--jobs",
         "-j",
         type=int,
-        help="Build parallelism (default: CMAKE_BUILD_PARALLEL_LEVEL or CPU count)",
+        help="Build parallelism (default: CMAKE_BUILD_PARALLEL_LEVEL, config, or capped CPU count)",
         **kw(),
     )
     target.add_argument(
         "--timeout",
         type=int,
-        help="Per-test timeout in seconds (400, or 1200 for runs including TRIC rollback)",
+        help="Per-test or per-run timeout in seconds (400/1200 for regtests; unlimited for run)",
         **kw(),
     )
     target.add_argument(
         "--workbasedir",
-        help="Work base dir for tests/do_regtest.py (default: per-build dir under <tmpdir>/cp2k-dev-regtesting)",
+        help="Work base dir for regtests/runs/benchmarks (default: per-build dir under <tmpdir>/cp2k-dev-regtesting)",
         **kw(),
     )
     target.add_argument(
@@ -2954,7 +6312,7 @@ def _add_common_args(target: argparse.ArgumentParser, suppress_defaults: bool = 
     target.add_argument(
         "--allow-source-mismatch",
         action="store_true",
-        help="Allow building when CMakeCache CMAKE_HOME_DIRECTORY differs from --repo",
+        help="Allow building/running when CMakeCache CMAKE_HOME_DIRECTORY differs from --repo",
         **kw(False),
     )
 
@@ -2965,13 +6323,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="cp2k-dev",
-        description="Host-neutral incremental build and targeted test CLI for CP2K.",
+        description="Host-neutral incremental build, targeted test, run, benchmark, and profiling CLI for CP2K.",
     )
     _add_common_args(parser, suppress_defaults=False)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser(
-        "status", parents=[common], help="Read-only git and build tree status"
+        "status", parents=[common], help="Read-only git, config, resource, and build tree status"
     )
     p_status.add_argument("--json", action="store_true", help="Output JSON")
 
@@ -3029,6 +6387,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="check",
         help="Routing tier when deriving targets from git diff (default: check)",
     )
+    p_build.add_argument(
+        "--list-profiles",
+        dest="list_build_profiles",
+        action="store_true",
+        help="List reusable build profiles (release, debug, sanitize, profile) and their configuration state",
+    )
+    p_build.add_argument(
+        "--reconfigure",
+        action="store_true",
+        help="Force CMake reconfigure when using --build-profile",
+    )
+    p_build.add_argument("--json", action="store_true", help="Output JSON (with --list-profiles)")
 
     for cmd_name, desc in (
         ("quick", "L0 lightweight change-aware build and test"),
@@ -3048,12 +6418,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_test = sub.add_parser(
         "test",
         parents=[common],
-        help="Run explicit domain(s) (tric, vdw, implicit, cdft, scf, motion, core, tools) or CP2K batch(es)",
+        help="Run explicit domain(s) (tric, vdw, mlir, grid, fft, xc, fm, implicit, cdft, scf, motion, core, tools) or CP2K batch(es)",
     )
     p_test.add_argument(
         "targets",
         nargs="+",
-        help="Domain name(s) or exact CP2K test batch(es) (e.g. tric, vdw, QS/regtest-tric)",
+        help="Domain name(s) or exact CP2K test batch(es) (e.g. tric, vdw, mlir, QS/regtest-tric)",
     )
     p_test.add_argument(
         "--level",
@@ -3070,44 +6440,419 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable/disable native do_regtest.py --keepalive for compatible multi-input suites (default: off)",
     )
 
+    p_run = sub.add_parser(
+        "run",
+        parents=[common],
+        help="Run a custom CP2K input file with automatic binary, MPI launcher, and CP2K_DATA_DIR handling",
+    )
+    p_run.add_argument("input", help="Path to CP2K .inp file (relative to CWD or repo root)")
+    p_run.add_argument(
+        "-o",
+        "--output",
+        dest="output",
+        help="Write CP2K output to file (passed as cp2k -o <file>)",
+    )
+    p_run.add_argument(
+        "--workdir",
+        "--cwd",
+        dest="workdir",
+        help="Working directory for CP2K execution (default: isolated scratch dir under workbasedir/runs)",
+    )
+    p_run.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Run directly inside the input file's directory instead of an isolated scratch workdir",
+    )
+    p_run.add_argument(
+        "--data-dir",
+        dest="data_dir",
+        help="Override CP2K_DATA_DIR (default: env CP2K_DATA_DIR or <repo>/data)",
+    )
+    p_run.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Set runtime environment variable (repeatable, e.g. --env CP2K_MLIR_VDW=1)",
+    )
+    p_run.add_argument(
+        "--build",
+        action="store_true",
+        help="Incrementally build cp2k-bin before running",
+    )
+    p_run.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved environment, workdir, and underlying command without executing",
+    )
+    p_run.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress streaming CP2K stdout (prints summary line only)",
+    )
+    p_run.add_argument(
+        "--summary",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Print parsed post-run summary (walltime, energy, workdir; default: on)",
+    )
+    p_run.add_argument("--json", action="store_true", help="Output run result as JSON")
+    p_run.add_argument(
+        "--cp2k-arg",
+        dest="cp2k_args",
+        action="append",
+        default=[],
+        help="Extra argument forwarded to cp2k (repeatable; or pass arguments after '--')",
+    )
+
+    common_bench = argparse.ArgumentParser(add_help=False)
+    _add_common_args(common_bench, suppress_defaults=True, allow_csv_ranks_threads=True)
+
+    p_bench = sub.add_parser(
+        "bench",
+        parents=[common_bench],
+        help="Run declarative TOML benchmark profiles from shared/benchmarks/ or tools/benchmarks/",
+    )
+    p_bench.add_argument(
+        "profile",
+        nargs="?",
+        help="Benchmark profile name (omit or pass --list to list available profiles)",
+    )
+    p_bench.add_argument(
+        "--list",
+        dest="list_profiles",
+        action="store_true",
+        help="List all discovered benchmark profiles and levels",
+    )
+    p_bench.add_argument(
+        "--baselines",
+        dest="list_baselines",
+        action="store_true",
+        help="List validated baselines saved in shared/baselines/",
+    )
+    p_bench.add_argument(
+        "--level",
+        help="Benchmark level (default: config benchmark.default_level, usually 'quick')",
+    )
+    p_bench.add_argument(
+        "--repeats",
+        type=int,
+        help="Override measured repeat count",
+    )
+    p_bench.add_argument(
+        "--warmup",
+        type=int,
+        help="Override warmup run count (excluded from timing stats)",
+    )
+    p_bench.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Additional runtime environment variable (repeatable)",
+    )
+    p_bench.add_argument(
+        "--compare",
+        metavar="VAR=VAL_A,VAL_B",
+        help="Run interleaved A/B pairs toggling VAR between VAL_A and VAL_B with energy diff & speedup",
+    )
+    p_bench.add_argument(
+        "--baseline",
+        metavar="NAME_OR_PATH",
+        help="Compare benchmark result against a saved baseline name in shared/baselines/ or result.json path",
+    )
+    p_bench.add_argument(
+        "--save-baseline",
+        dest="save_baseline",
+        metavar="NAME",
+        help="Save validated benchmark result + provenance to shared/baselines/<NAME>.json",
+    )
+    p_bench.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Allow --save-baseline when the worktree has uncommitted changes",
+    )
+    p_bench.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing baseline when using --save-baseline",
+    )
+    p_bench.add_argument(
+        "--workdir",
+        help="Output/scratch directory for benchmark logs and FFTW wisdom (default: worktree tmp/bench/)",
+    )
+    p_bench.add_argument(
+        "--build",
+        action="store_true",
+        help="Incrementally build cp2k-bin before benchmarking",
+    )
+    p_bench.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned benchmark commands without executing",
+    )
+    p_bench.add_argument("--json", action="store_true", help="Output benchmark summary as JSON")
+    p_bench.add_argument(
+        "--output-json",
+        dest="output_json",
+        help="Write benchmark summary JSON to an additional file path",
+    )
+
+    p_cmp = sub.add_parser(
+        "compare",
+        parents=[common],
+        help="Compare two saved benchmark results or shared/baselines/ entries (provenance, |dE|, speedup)",
+    )
+    p_cmp.add_argument("ref_a", help="Baseline name in shared/baselines/ or path to result.json (A)")
+    p_cmp.add_argument("ref_b", help="Baseline name in shared/baselines/ or path to result.json (B)")
+    p_cmp.add_argument("--json", action="store_true", help="Output comparison as JSON")
+
+    p_prof = sub.add_parser(
+        "profile",
+        parents=[common],
+        help="Unified profiling entry point (CP2K timings, time, perf, valgrind)",
+    )
+    p_prof.add_argument("input", help="Path to CP2K .inp file (relative to CWD or repo root)")
+    p_prof.add_argument(
+        "--tool",
+        choices=("timings", "time", "perf-stat", "perf-record", "memcheck", "callgrind", "cachegrind"),
+        default="timings",
+        help="Profiling/diagnostic backend (default: timings; memcheck/callgrind/cachegrind are diagnostic-only on minimal workloads)",
+    )
+    p_prof.add_argument(
+        "--top",
+        type=int,
+        default=20,
+        help="Number of top CP2K subroutines to display (default: 20)",
+    )
+    p_prof.add_argument(
+        "--sort",
+        choices=("self_max", "self_avg", "tot_max", "tot_avg"),
+        default="self_max",
+        help="Column used to rank CP2K timing hotspots (default: self_max)",
+    )
+    p_prof.add_argument(
+        "--workdir",
+        help="Directory for profiling outputs (cp2k_profile.out, perf.data, callgrind/cachegrind)",
+    )
+    p_prof.add_argument(
+        "--data-dir",
+        dest="data_dir",
+        help="Override CP2K_DATA_DIR (default: env CP2K_DATA_DIR or <repo>/data)",
+    )
+    p_prof.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="Additional runtime environment variable (repeatable)",
+    )
+    p_prof.add_argument(
+        "--tool-arg",
+        action="append",
+        default=[],
+        help="Extra argument forwarded to the selected profiler tool (repeatable)",
+    )
+    p_prof.add_argument(
+        "--build",
+        action="store_true",
+        help="Incrementally build cp2k-bin before profiling",
+    )
+    p_prof.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview profiling command without executing",
+    )
+    p_prof.add_argument("--json", action="store_true", help="Output profile summary as JSON")
+
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    passthrough_args: List[str] = []
+    if "--" in raw_argv:
+        split_idx = raw_argv.index("--")
+        passthrough_args = raw_argv[split_idx + 1 :]
+        raw_argv = raw_argv[:split_idx]
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     try:
-        repo = discover_repo_root(args.repo)
+        # Commands that can operate across worktrees without requiring CWD inside one.
+        pre_shared_dir, pre_shared_src = discover_shared_dir(
+            None, explicit_shared_dir=args.shared_dir
+        )
+
+        if args.command == "compare":
+            return cmd_compare(args, shared_dir=pre_shared_dir)
+
+        if args.command == "bench" and (args.list_baselines or args.list_profiles or not args.profile):
+            opt_repo: Optional[Path] = None
+            try:
+                opt_repo = discover_repo_root(args.repo, shared_dir=pre_shared_dir)
+            except RuntimeError:
+                opt_repo = None
+            shared_dir, _ = discover_shared_dir(
+                opt_repo, explicit_shared_dir=args.shared_dir
+            )
+            config = load_dev_config(
+                opt_repo,
+                explicit_config=args.config_path,
+                explicit_local_config=args.local_config_path,
+                no_local_config=args.no_local_config,
+            )
+            return cmd_bench(
+                opt_repo,
+                None,
+                config,
+                args,
+                jobs=1,
+                workbasedir=None,
+                shared_dir=shared_dir,
+            )
+
+        repo = discover_repo_root(args.repo, shared_dir=pre_shared_dir)
+        shared_dir, shared_dir_source = discover_shared_dir(
+            repo, explicit_shared_dir=args.shared_dir
+        )
+        config = load_dev_config(
+            repo,
+            explicit_config=args.config_path,
+            explicit_local_config=args.local_config_path,
+            no_local_config=args.no_local_config,
+        )
+        base_build_dir, _ = discover_build_dir(repo, args.build_dir)
+        active_build_profile: Optional[BuildProfileSpec] = None
+        effective_build_dir_arg = args.build_dir
+
+        if args.build_profile:
+            prof_dir, _, active_build_profile = resolve_profile_build_dir(
+                repo, base_build_dir, args.build_profile, config
+            )
+            effective_build_dir_arg = str(prof_dir)
+            # Apply profile runtime_env defaults (e.g. ASAN_OPTIONS/UBSAN_OPTIONS)
+            # without overriding explicit user environment variables.
+            for ek, ev in active_build_profile.runtime_env.items():
+                os.environ.setdefault(ek, ev)
+
         build = inspect_build(
             repo,
-            explicit_build_dir=args.build_dir,
+            explicit_build_dir=effective_build_dir_arg,
             explicit_ext=args.cp2k_version,
             explicit_mpiexec=args.mpiexec,
         )
-        jobs = args.jobs if args.jobs is not None else default_jobs()
-        mpiranks = (
-            args.mpiranks if args.mpiranks is not None else default_mpiranks(build.use_mpi)
+        if active_build_profile is not None:
+            build.source_mode = f"--build-profile {active_build_profile.name}"
+
+        if args.command == "build" and args.list_build_profiles:
+            prof_inv = discover_configured_build_profiles(base_build_dir, config)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "base_build_dir": str(base_build_dir),
+                            "build_profiles": prof_inv,
+                        },
+                        indent=2,
+                    )
+                )
+                return EXIT_OK
+            print(f"=== cp2k-dev build profiles (base: {base_build_dir}) ===")
+            for pname, pinfo in prof_inv.items():
+                state = "configured" if pinfo["configured"] else "on-demand"
+                print(
+                    f"  - {pname:10s} [{state:10s}] {pinfo['cmake_build_type']:14s} "
+                    f"{pinfo['build_dir']}\n"
+                    f"               {pinfo['description']}"
+                )
+            return EXIT_OK
+
+        # Lazily configure on-demand build profile before building (never for read-only status/plan/dry-run)
+        should_auto_configure = (
+            active_build_profile is not None
+            and args.command in ("build", "quick", "check", "verify", "test", "run", "bench", "profile")
+            and not getattr(args, "no_build", False)
+            and not getattr(args, "dry_run", False)
+            and (
+                args.command in ("build", "quick", "check", "verify", "test")
+                or getattr(args, "build", False)
+            )
         )
-        ompthreads = max(1, args.ompthreads)
-        maxtasks = (
-            args.maxtasks
-            if args.maxtasks is not None
-            else max(mpiranks * ompthreads, available_cpus())
+        if should_auto_configure and active_build_profile is not None:
+            reconf = bool(getattr(args, "reconfigure", False))
+            if not build.configured or reconf:
+                rc_cfg = ensure_build_profile_configured(
+                    repo,
+                    base_build_dir,
+                    build.build_dir,
+                    active_build_profile,
+                    wait_lock=bool(args.wait_lock or args.wait_resource),
+                    reconfigure=reconf,
+                )
+                if rc_cfg != 0:
+                    print(
+                        f"[cp2k-dev] CMake configure for profile '{active_build_profile.name}' failed (exit {rc_cfg}).",
+                        file=sys.stderr,
+                    )
+                    return rc_cfg
+                build = inspect_build(
+                    repo,
+                    explicit_build_dir=str(build.build_dir),
+                    explicit_ext=args.cp2k_version,
+                    explicit_mpiexec=args.mpiexec,
+                )
+                build.source_mode = f"--build-profile {active_build_profile.name}"
+        budget_mode = "run" if args.command in ("run", "profile") else "test"
+        cli_ranks = (
+            args.mpiranks
+            if (args.command != "bench" and args.mpiranks is not None)
+            else None
         )
-        workbasedir = (
+        cli_threads = (
+            args.ompthreads
+            if (args.command != "bench" and args.ompthreads is not None)
+            else None
+        )
+        budget = resolve_resource_budget(
+            build,
+            config=config,
+            cli_jobs=args.jobs,
+            cli_ranks=cli_ranks,
+            cli_threads=cli_threads,
+            cli_maxtasks=args.maxtasks,
+            cli_num_gpus=args.num_gpus,
+            mode=budget_mode,
+        )
+        jobs = budget["jobs"]
+        mpiranks = budget["mpiranks"]
+        ompthreads = budget["ompthreads"]
+        maxtasks = budget["maxtasks"]
+        num_gpus = budget["num_gpus"]
+
+        worktree_tmp, worktree_tmp_source = discover_worktree_tmp(repo, build.build_dir)
+        regtest_workbasedir, _ = resolve_regtest_workbasedir(
+            repo, build.build_dir, explicit_workbasedir=args.workbasedir
+        )
+        output_workbasedir = (
             Path(args.workbasedir).expanduser().resolve()
             if args.workbasedir
-            else default_workbasedir(build.build_dir)
+            else worktree_tmp
         )
         cache_dir, cache_dir_source = discover_cache_dir(
             repo, build.build_dir, explicit_cache_dir=args.cache_dir
         )
         cache_enabled = not args.no_cache
         wait_build = bool(args.wait_lock or args.wait_resource)
+        eff_auto_base_mode = "off" if args.no_auto_base else config.auto_base_mode
 
         if args.command == "status":
-            changes = collect_git_changes(repo, base=args.base)
+            changes = collect_git_changes(
+                repo,
+                base=args.base,
+                auto_base_mode=eff_auto_base_mode,
+                config=config,
+            )
             print(
                 render_status(
                     repo,
@@ -3116,22 +6861,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     as_json=args.json,
                     cache_dir=cache_dir,
                     cache_dir_source=cache_dir_source,
-                    workbasedir=workbasedir,
+                    workbasedir=regtest_workbasedir,
+                    worktree_tmp=worktree_tmp,
+                    worktree_tmp_source=worktree_tmp_source,
+                    shared_dir=shared_dir,
+                    shared_dir_source=shared_dir_source,
                     jobs=jobs,
                     mpiranks=mpiranks,
                     ompthreads=ompthreads,
                     maxtasks=maxtasks,
-                    num_gpus=args.num_gpus,
+                    num_gpus=num_gpus,
+                    config=config,
+                    budget=budget,
                 )
             )
             return EXIT_OK
 
         if args.command == "plan":
-            files = (
-                list(args.files)
-                if args.files is not None
-                else ([] if args.domains else collect_git_changes(repo, base=args.base).all_files)
-            )
+            changes_obj: Optional[GitChanges] = None
+            if args.files is not None:
+                files = list(args.files)
+            elif args.domains:
+                files = []
+            else:
+                changes_obj = collect_git_changes(
+                    repo,
+                    base=args.base,
+                    auto_base_mode=eff_auto_base_mode,
+                    config=config,
+                )
+                files = changes_obj.all_files
             plan = build_plan(
                 repo=repo,
                 build=build,
@@ -3142,13 +6901,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ompthreads=ompthreads,
                 maxtasks=maxtasks,
                 timeout=args.timeout,
-                workbasedir=workbasedir,
+                workbasedir=regtest_workbasedir,
                 jobs=jobs,
                 force_smoketest=args.smoketest,
                 keepalive=args.keepalive,
                 no_build=args.no_build,
-                num_gpus=args.num_gpus,
+                num_gpus=num_gpus,
+                config=config,
             )
+            if changes_obj and changes_obj.base and changes_obj.base_source.startswith("auto"):
+                plan.reasons.insert(
+                    0,
+                    f"auto-detected git base '{changes_obj.base}' (working tree clean; pass --no-auto-base to disable)",
+                )
             cache_lookup = lookup_test_cache_readonly(
                 repo,
                 build,
@@ -3157,15 +6922,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cache_dir_source,
                 cache_enabled=cache_enabled,
                 refresh_cache=args.refresh_cache,
+                config=config,
             )
             resource_status = _collect_resource_status_readonly(
                 build,
-                workbasedir=workbasedir,
+                workbasedir=regtest_workbasedir,
                 jobs=jobs,
                 mpiranks=plan.mpiranks,
                 ompthreads=plan.ompthreads,
                 maxtasks=plan.maxtasks,
                 num_gpus=plan.num_gpus,
+                config=config,
+                budget={
+                    **budget,
+                    "mpiranks": plan.mpiranks,
+                    "ompthreads": plan.ompthreads,
+                    "maxtasks": plan.maxtasks,
+                    "num_gpus": plan.num_gpus,
+                },
             )
             print(
                 render_plan(
@@ -3194,7 +6968,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
                     return EXIT_LOCK_BUSY
 
-            changes = collect_git_changes(repo, base=args.base) if not args.domains else None
+            changes = (
+                collect_git_changes(
+                    repo,
+                    base=args.base,
+                    auto_base_mode=eff_auto_base_mode,
+                    config=config,
+                )
+                if not args.domains
+                else None
+            )
             files = changes.all_files if changes else []
             if not args.domains and not files:
                 default_targets = ["cp2k-bin"]
@@ -3230,9 +7013,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ompthreads=ompthreads,
                 maxtasks=maxtasks,
                 timeout=args.timeout,
-                workbasedir=workbasedir,
+                workbasedir=regtest_workbasedir,
                 jobs=jobs,
-                num_gpus=args.num_gpus,
+                num_gpus=num_gpus,
+                config=config,
             )
             print(f"[cp2k-dev] Build plan: {plan.build_note}", flush=True)
             if not plan.build_targets_to_run:
@@ -3251,7 +7035,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return EXIT_LOCK_BUSY
 
         if args.command in ("quick", "check", "verify"):
-            changes = collect_git_changes(repo, base=args.base)
+            changes = collect_git_changes(
+                repo,
+                base=args.base,
+                auto_base_mode=eff_auto_base_mode,
+                config=config,
+            )
             plan = build_plan(
                 repo=repo,
                 build=build,
@@ -3261,13 +7050,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ompthreads=ompthreads,
                 maxtasks=maxtasks,
                 timeout=args.timeout,
-                workbasedir=workbasedir,
+                workbasedir=regtest_workbasedir,
                 jobs=jobs,
                 force_smoketest=args.smoketest,
                 keepalive=args.keepalive,
                 no_build=args.no_build,
-                num_gpus=args.num_gpus,
+                num_gpus=num_gpus,
+                config=config,
             )
+            if changes.base and changes.base_source.startswith("auto"):
+                plan.reasons.insert(
+                    0,
+                    f"auto-detected git base '{changes.base}' (working tree clean; pass --no-auto-base to disable)",
+                )
             return execute_plan(
                 repo,
                 build,
@@ -3280,6 +7075,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cache_dir_source=cache_dir_source,
                 cache_enabled=cache_enabled,
                 refresh_cache=args.refresh_cache,
+                config=config,
             )
 
         if args.command == "test":
@@ -3293,12 +7089,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ompthreads=ompthreads,
                 maxtasks=maxtasks,
                 timeout=args.timeout,
-                workbasedir=workbasedir,
+                workbasedir=regtest_workbasedir,
                 jobs=jobs,
                 force_smoketest=args.smoketest,
                 keepalive=args.keepalive,
                 no_build=args.no_build,
-                num_gpus=args.num_gpus,
+                num_gpus=num_gpus,
+                config=config,
             )
             return execute_plan(
                 repo,
@@ -3312,8 +7109,113 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cache_dir_source=cache_dir_source,
                 cache_enabled=cache_enabled,
                 refresh_cache=args.refresh_cache,
+                config=config,
             )
 
+        if args.command == "run":
+            extra_roots: List[Path] = []
+            if shared_dir is not None:
+                extra_roots.extend(
+                    [shared_dir / "benchmarks", shared_dir, shared_dir / "datasets"]
+                )
+            input_path = resolve_input_path(repo, args.input, extra_roots=extra_roots)
+            extra_cp2k = [*list(args.cp2k_args or []), *passthrough_args]
+            extra_env = parse_env_assignments(args.env)
+            try:
+                res = run_cp2k_input(
+                    repo,
+                    build,
+                    input_path,
+                    ranks=mpiranks,
+                    threads=ompthreads,
+                    workdir=Path(args.workdir) if args.workdir else None,
+                    workbasedir=output_workbasedir,
+                    shared_dir=shared_dir,
+                    in_place=args.in_place,
+                    output_path=Path(args.output) if args.output else None,
+                    data_dir=Path(args.data_dir) if args.data_dir else None,
+                    extra_env=extra_env,
+                    extra_cp2k_args=extra_cp2k,
+                    build_first=args.build,
+                    jobs=jobs,
+                    wait_lock=args.wait_lock,
+                    wait_resource=args.wait_resource,
+                    allow_mismatch=args.allow_source_mismatch,
+                    timeout=args.timeout,
+                    stream_output=(not args.quiet and not args.json),
+                    dry_run=args.dry_run,
+                    log_stream=(sys.stderr if args.json else sys.stdout),
+                )
+            except LockBusyError as exc:
+                print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+                return EXIT_LOCK_BUSY
+
+            if args.json:
+                payload = {
+                    "returncode": res.returncode,
+                    "walltime_sec": round(res.walltime_sec, 6),
+                    "ranks": res.ranks,
+                    "threads": res.threads,
+                    "command": res.command,
+                    "env": res.env_overrides,
+                    "workdir": str(res.workdir),
+                    "input": str(res.input_path),
+                    "output": str(res.output_path) if res.output_path else None,
+                    "dry_run": args.dry_run,
+                    "total_energy": res.parsed.get("total_energy"),
+                    "dispersion_energy": res.parsed.get("dispersion_energy"),
+                    "cp2k_walltime_max": res.parsed.get("cp2k_walltime_max"),
+                }
+                print(json.dumps(payload, indent=2))
+            elif args.summary and not args.dry_run:
+                e_txt = (
+                    f", E={res.parsed['total_energy']:.10f} Ha"
+                    if res.parsed.get("total_energy") is not None
+                    else ""
+                )
+                out_txt = f", output={res.output_path}" if res.output_path else ""
+                print(
+                    f"[cp2k-dev] Finished in {res.walltime_sec:.3f}s "
+                    f"(exit={res.returncode}, r{res.ranks}x{res.threads}{e_txt}, "
+                    f"workdir={res.workdir}{out_txt})",
+                    flush=True,
+                )
+            return res.returncode
+
+        if args.command == "bench":
+            try:
+                return cmd_bench(
+                    repo,
+                    build,
+                    config,
+                    args,
+                    jobs=jobs,
+                    workbasedir=output_workbasedir,
+                    shared_dir=shared_dir,
+                )
+            except LockBusyError as exc:
+                print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+                return EXIT_LOCK_BUSY
+
+        if args.command == "profile":
+            try:
+                return cmd_profile(
+                    repo,
+                    build,
+                    args,
+                    ranks=mpiranks,
+                    threads=ompthreads,
+                    jobs=jobs,
+                    workbasedir=output_workbasedir,
+                    shared_dir=shared_dir,
+                )
+            except LockBusyError as exc:
+                print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+                return EXIT_LOCK_BUSY
+
+    except LockBusyError as exc:
+        print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
+        return EXIT_LOCK_BUSY
     except RuntimeError as exc:
         print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
         return EXIT_FAIL

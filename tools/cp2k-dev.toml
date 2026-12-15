@@ -1,0 +1,441 @@
+# Default configuration for tools/cp2k-dev (host-neutral, versioned with CP2K).
+# Override per-worktree resource limits in <worktree>/../cp2k-dev.local.toml
+# or directly via CLI flags (-j, --ranks, --threads, --maxtasks, --level).
+
+[resources]
+# Conservative auto caps prevent CPU oversubscription when multiple agents or
+# worktrees build/test concurrently. Set build_jobs / test_maxtasks explicitly
+# in ../cp2k-dev.local.toml or pass CLI flags to override.
+max_auto_build_jobs = 8
+max_auto_test_maxtasks = 4
+test_ranks = 2
+test_threads = 1
+run_ranks = 2
+run_threads = 1
+
+[git]
+# When the working tree has no uncommitted changes and --base is omitted,
+# fall back to the first matching ancestor ref with commits ahead of it.
+# Set "off" (or pass --no-auto-base) for strict working-tree-only behavior,
+# or "always" to always combine uncommitted and branch changes.
+auto_base_mode = "clean-only"
+auto_base_candidates = ["main", "master", "@{upstream}"]
+
+[cache]
+# Additional runtime environment variables/prefixes that alter CP2K numerical
+# or backend behavior and must partition test cache keys.
+# CP2K_DEV_* tool control variables are excluded automatically.
+extra_env_keys = [
+  "CP2K_MLIR_VDW",
+  "CP2K_FM_BLAS_THREADS",
+  "CP2K_OMP_TRACE",
+  "VECLIB_MAXIMUM_THREADS",
+]
+extra_env_prefixes = [
+  "CP2K_",
+  "DBM_MULTIPLY_",
+  "LIBXSMM_",
+]
+
+[benchmark]
+default_level = "quick"
+threads = [1, 2]
+# Shared benchmarks (<shared>/benchmarks) are discovered automatically;
+# repo-local dirs below are checked as optional extensions.
+profile_dirs = ["tools/benchmarks"]
+
+# Reusable on-demand build profiles (configured lazily into <build-dir>-<profile>
+# by inheriting dependencies from the worktree's primary build tree).
+[build_profiles.release]
+description = "Optimized release build (default development and performance testing)"
+cmake_build_type = "Release"
+c_flags = []
+cxx_flags = []
+fortran_flags = []
+linker_flags = []
+cmake_args = []
+
+[build_profiles.debug]
+description = "Debug symbols, assertions, and Fortran runtime checks (bounds, recursion)"
+cmake_build_type = "Debug"
+c_flags = ["-g", "-O1", "-fno-omit-frame-pointer"]
+cxx_flags = ["-g", "-O1", "-fno-omit-frame-pointer"]
+fortran_flags = ["-g", "-O1", "-fcheck=bounds,recursion", "-fbacktrace"]
+linker_flags = []
+cmake_args = []
+
+[build_profiles.sanitize]
+description = "AddressSanitizer + UndefinedBehaviorSanitizer (~2x overhead; MLIR AOT objects require separate LLVM sanitizer instrumentation)"
+cmake_build_type = "RelWithDebInfo"
+c_flags = ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
+cxx_flags = ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
+fortran_flags = ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fcheck=bounds"]
+linker_flags = ["-fsanitize=address,undefined"]
+cmake_args = []
+runtime_env = { ASAN_OPTIONS = "detect_leaks=0:halt_on_error=1:abort_on_error=1", UBSAN_OPTIONS = "print_stacktrace=1:halt_on_error=1" }
+
+[build_profiles.profile]
+description = "Release optimization (-O3) with debug symbols and frame pointers for perf/line-level profiling"
+cmake_build_type = "RelWithDebInfo"
+c_flags = ["-O3", "-g", "-fno-omit-frame-pointer"]
+cxx_flags = ["-O3", "-g", "-fno-omit-frame-pointer"]
+fortran_flags = ["-O3", "-g", "-fno-omit-frame-pointer"]
+linker_flags = []
+cmake_args = []
+
+[routing]
+# Non-code documentation globs (CMakeLists.txt is never treated as docs-only).
+doc_only_globs = [
+  "docs/**",
+  "plugins/**/*.md",
+  "plugins/**/*.rst",
+  "experimental/**/*.md",
+  "experimental/**/*.rst",
+  "tools/**/*.md",
+  "benchmarks/**/*.md",
+]
+
+# Worktree-local scratch & tooling artifacts ignored by change-aware domain routing.
+ignore_paths = [
+  "tmp/**",
+  "graphify-out/**",
+  "**/graphify-out/**",
+]
+
+# Ordered [glob, domain] routing rules. Unmatched non-doc paths conservatively
+# fall back to "core".
+path_rules = [
+  # Development CLI & benchmark profiles
+  ["tools/cp2k-dev", "tools"],
+  ["tools/cp2k-dev.toml", "tools"],
+  ["tools/test_cp2k_dev.py", "tools"],
+  ["tools/benchmarks/*", "tools"],
+  ["tools/benchmarks/**", "tools"],
+
+  # MLIR optimization pilots & compiler schedules
+  ["experimental/mlir-pilot/*", "mlir"],
+  ["experimental/mlir-pilot/**", "mlir"],
+  ["experimental/mlir*/*", "mlir"],
+  ["experimental/mlir*/**", "mlir"],
+  ["plugins/mlir*/*", "mlir"],
+  ["plugins/mlir*/**", "mlir"],
+  ["src/mlir/*", "mlir"],
+  ["src/mlir/**", "mlir"],
+
+  # TRIC
+  ["plugins/tric/*", "tric"],
+  ["plugins/tric/**", "tric"],
+  ["src/motion/tric_*", "tric"],
+  ["src/qs_tric_state.*", "tric"],
+  ["tests/QS/regtest-tric/*", "tric"],
+  ["tests/QS/regtest-tric/**", "tric"],
+
+  # vdW / Dispersion
+  ["src/qs_dispersion_*", "vdw"],
+  ["src/qs_dftb_dispersion.*", "vdw"],
+  ["src/uff_vdw_radii_table.*", "vdw"],
+  ["tests/QS/regtest-dft-vdw-corr-*", "vdw"],
+  ["tests/QS/regtest-dft-vdw-corr-*/**", "vdw"],
+  ["tests/QS/regtest-dft-d*", "vdw"],
+  ["tests/QS/regtest-dft-d*/**", "vdw"],
+  ["tests/DFTB/regtest-vdw/*", "vdw"],
+  ["tests/DFTB/regtest-vdw/**", "vdw"],
+
+  # Realspace grid collocate/integrate
+  ["src/grid/*", "grid"],
+  ["src/grid/**", "grid"],
+  ["src/pw/realspace_grid_*", "grid"],
+  ["src/pw/rs_pw_interface.*", "grid"],
+  ["src/qs_collocate_density.*", "grid"],
+  ["src/qs_integrate_potential*", "grid"],
+
+  # Plane-wave FFT & PW grids
+  ["src/pw/fft/*", "fft"],
+  ["src/pw/fft/**", "fft"],
+  ["src/pw/fft_tools.*", "fft"],
+  ["src/pw/pw_copy*", "fft"],
+  ["src/pw/pw_grid*", "fft"],
+  ["src/pw/pw_methods.*", "fft"],
+  ["src/pw/pw_types.*", "fft"],
+  ["src/pw/pw_fft_*", "fft"],
+  ["src/pw/pw_ops.*", "fft"],
+  ["src/pw/pw_c_api.*", "fft"],
+  ["src/pw/cp2k_pw_c_api.h", "fft"],
+  ["src/pw/pw_simd_transpose.*", "fft"],
+
+  # Exchange-correlation
+  ["src/xc/*", "xc"],
+  ["src/xc/**", "xc"],
+  ["src/qs_vxc.*", "xc"],
+  ["tests/QS/regtest-xc/*", "xc"],
+  ["tests/QS/regtest-xc/**", "xc"],
+
+  # Full-matrix linear algebra & Arnoldi
+  ["src/fm/*", "fm"],
+  ["src/fm/**", "fm"],
+  ["src/arnoldi/*", "fm"],
+  ["src/arnoldi/**", "fm"],
+
+  # IMPLICIT Poisson / Dirichlet / Dielectric
+  ["src/pw/ps_implicit_*", "implicit"],
+  ["src/pw/dirichlet_bc_*", "implicit"],
+  ["src/pw/dielectric_*", "implicit"],
+  ["src/pw/dct.*", "implicit"],
+  ["src/pw/pw_poisson_*", "implicit"],
+  ["src/pw_poisson_read_input.*", "implicit"],
+  ["src/input_cp2k_poisson.*", "implicit"],
+  ["tests/QS/regtest-ps-implicit-*", "implicit"],
+  ["tests/QS/regtest-ps-implicit-*/**", "implicit"],
+
+  # CDFT & Hirshfeld
+  ["src/qs_cdft_*", "cdft"],
+  ["src/mixed_cdft_*", "cdft"],
+  ["src/hirshfeld_*", "cdft"],
+  ["tests/QS/regtest-cdft-*", "cdft"],
+  ["tests/QS/regtest-cdft-*/**", "cdft"],
+  ["tests/QS/regtest-hirshfeld/*", "cdft"],
+  ["tests/QS/regtest-hirshfeld/**", "cdft"],
+  ["tests/QMMM/QS/regtest-cdft/*", "cdft"],
+  ["tests/QMMM/QS/regtest-cdft/**", "cdft"],
+
+  # SCF / OT / Mixing / Wavefunction history
+  ["src/ot/*", "scf"],
+  ["src/ot/**", "scf"],
+  ["src/preconditioner*", "scf"],
+  ["src/qs_scf*", "scf"],
+  ["src/qs_ot*", "scf"],
+  ["src/qs_outer_scf.*", "scf"],
+  ["src/outer_scf_control_types.*", "scf"],
+  ["src/scf_control_types.*", "scf"],
+  ["src/input_cp2k_scf.*", "scf"],
+  ["src/qs_diis*", "scf"],
+  ["src/qs_charge_mixing.*", "scf"],
+  ["src/qs_density_mixing_types.*", "scf"],
+  ["src/dm_ls_scf*", "scf"],
+  ["src/qs_wf_history_*", "scf"],
+  ["tests/QS/regtest-ot*", "scf"],
+  ["tests/QS/regtest-ot*/**", "scf"],
+  ["tests/QS/regtest-gcscf/*", "scf"],
+  ["tests/QS/regtest-gcscf/**", "scf"],
+  ["tests/QS/regtest-dm-ls-scf-*", "scf"],
+  ["tests/QS/regtest-dm-ls-scf-*/**", "scf"],
+
+  # Motion / Geo & Cell optimization
+  ["src/motion/geo_opt.*", "motion"],
+  ["src/motion/cell_opt*", "motion"],
+  ["src/motion/gopt_*", "motion"],
+  ["src/motion/bfgs_*", "motion"],
+  ["src/motion/cg_*", "motion"],
+  ["src/motion/cp_lbfgs*", "motion"],
+  ["src/start/input_cp2k_motion.*", "motion"],
+  ["tests/Fist/regtest-opt/*", "motion"],
+  ["tests/Fist/regtest-opt/**", "motion"],
+]
+
+[domains.tric]
+description = "Native TRIC C17 optimizer, Fortran interface, and Quickstep rollback"
+quick_ctests = ["tric_unit", "tric_golden"]
+check_ctests = ["tric_unit", "tric_golden"]
+verify_ctests = ["tric_unit", "tric_golden"]
+quick_batches = ["QS/regtest-tric"]
+check_batches = ["QS/regtest-tric"]
+verify_batches = [
+  "UNIT/tric_unittest",
+  "QS/regtest-tric",
+  "Fist/regtest-opt",
+  "QS/regtest-cdft-hirshfeld",
+]
+quick_smoketest = true
+
+[domains.vdw]
+description = "Dispersion / van der Waals corrections (D2/D3/D4/nonlocal)"
+quick_batches = ["QS/regtest-dft-vdw-corr-1"]
+check_batches = ["QS/regtest-dft-vdw-corr-1", "QS/regtest-dft-vdw-corr-3"]
+verify_batches = [
+  "QS/regtest-dft-vdw-corr-1",
+  "QS/regtest-dft-vdw-corr-2",
+  "QS/regtest-dft-vdw-corr-3",
+  "QS/regtest-dft-vdw-corr-4",
+  "DFTB/regtest-vdw",
+]
+quick_smoketest = true
+
+[domains.mlir]
+description = "MLIR optimization pilots, schedules, and C/Fortran bridges"
+quick_batches = ["QS/regtest-dft-vdw-corr-1", "QS/regtest-gpw-2-1"]
+check_batches = [
+  "QS/regtest-dft-vdw-corr-1",
+  "QS/regtest-dft-vdw-corr-3",
+  "QS/regtest-xc",
+  "QS/regtest-gpw-2-1",
+]
+verify_batches = [
+  "QS/regtest-dft-vdw-corr-1",
+  "QS/regtest-dft-vdw-corr-3",
+  "QS/regtest-xc",
+  "QS/regtest-gpw-2-1",
+  "QS/regtest-ot",
+]
+quick_smoketest = true
+
+[domains.grid]
+description = "Realspace grid collocate/integrate kernels and task lists"
+quick_batches = ["UNIT/grid_unittest"]
+check_batches = [
+  "UNIT/grid_unittest",
+  "UNIT/realspace_grid_cube_unittest",
+  "QS/regtest-gpw-2-1",
+]
+verify_batches = [
+  "UNIT/grid_unittest",
+  "UNIT/realspace_grid_cube_unittest",
+  "QS/regtest-gpw-2-1",
+  "QS/regtest-gpw-2-2",
+  "QS/regtest-gpw-3",
+]
+quick_smoketest = false
+
+[domains.fft]
+description = "Plane-wave FFT backends, transforms, and PW grids"
+quick_batches = ["UNIT/realspace_grid_cube_unittest", "QS/regtest-gpw-2-1"]
+check_batches = [
+  "UNIT/realspace_grid_cube_unittest",
+  "QS/regtest-gpw-2-1",
+  "QS/regtest-ps-implicit-1-1",
+]
+verify_batches = [
+  "UNIT/realspace_grid_cube_unittest",
+  "QS/regtest-gpw-2-1",
+  "QS/regtest-gpw-2-2",
+  "QS/regtest-ps-implicit-1-1",
+  "QS/regtest-dft-vdw-corr-1",
+]
+quick_smoketest = true
+
+[domains.xc]
+description = "Exchange-correlation functionals and Libxc wrappers"
+quick_batches = ["QS/regtest-xc"]
+check_batches = ["QS/regtest-xc", "QS/regtest-gpw-2-1"]
+verify_batches = [
+  "QS/regtest-xc",
+  "QS/regtest-gpw-2-1",
+  "QS/regtest-dft-vdw-corr-1",
+  "QS/regtest-dft-vdw-corr-3",
+]
+quick_smoketest = true
+
+[domains.fm]
+description = "Full-matrix linear algebra, Cholesky, diagonalization, and Arnoldi"
+quick_batches = ["UNIT/orbital_transformation_matrices_unittest", "QS/regtest-gpw-2-1"]
+check_batches = [
+  "UNIT/orbital_transformation_matrices_unittest",
+  "QS/regtest-gpw-2-1",
+  "QS/regtest-ot",
+]
+verify_batches = [
+  "UNIT/orbital_transformation_matrices_unittest",
+  "QS/regtest-gpw-2-1",
+  "QS/regtest-ot",
+  "QS/regtest-gpw-2-2",
+]
+quick_smoketest = true
+
+[domains.implicit]
+description = "IMPLICIT Poisson solver, Dirichlet boundaries, and dielectric models"
+quick_batches = ["QS/regtest-ps-implicit-1-1"]
+check_batches = ["QS/regtest-ps-implicit-1-1", "QS/regtest-ps-implicit-2-1"]
+verify_batches = [
+  "QS/regtest-ps-implicit-1-1",
+  "QS/regtest-ps-implicit-1-2",
+  "QS/regtest-ps-implicit-1-3",
+  "QS/regtest-ps-implicit-2-1",
+  "QS/regtest-ps-implicit-2-2",
+  "QS/regtest-ps-implicit-2-3",
+  "UNIT/realspace_grid_cube_unittest",
+]
+quick_smoketest = true
+
+[domains.cdft]
+description = "Constrained DFT and Hirshfeld weight functions"
+quick_batches = ["QS/regtest-cdft-hirshfeld"]
+check_batches = [
+  "QS/regtest-cdft-1",
+  "QS/regtest-cdft-hirshfeld",
+  "QS/regtest-hirshfeld",
+]
+verify_batches = [
+  "QS/regtest-cdft-1",
+  "QS/regtest-cdft-2",
+  "QS/regtest-cdft-3",
+  "QS/regtest-cdft-hirshfeld",
+  "QS/regtest-cdft-hirshfeld-2",
+  "QS/regtest-cdft-hirshfeld-3",
+  "QS/regtest-hirshfeld",
+  "UNIT/tric_unittest",
+]
+quick_smoketest = true
+
+[domains.scf]
+description = "Quickstep SCF, OT, outer SCF, mixing, WF history, and LS-SCF"
+quick_batches = ["QS/regtest-gpw-2-1"]
+check_batches = ["QS/regtest-gpw-2-1", "QS/regtest-ot", "QS/regtest-gcscf"]
+verify_batches = [
+  "QS/regtest-gpw-2-1",
+  "QS/regtest-gpw-2-2",
+  "QS/regtest-ot",
+  "QS/regtest-ot-1",
+  "QS/regtest-gcscf",
+  "QS/regtest-dm-ls-scf-1",
+  "QS/regtest-cdft-1",
+  "UNIT/tric_unittest",
+]
+quick_smoketest = true
+
+[domains.motion]
+description = "Geometry and cell optimization drivers"
+quick_batches = ["Fist/regtest-opt", "QS/regtest-tric"]
+check_batches = ["Fist/regtest-opt", "QS/regtest-tric"]
+verify_ctests = ["tric_unit", "tric_golden"]
+verify_batches = [
+  "UNIT/tric_unittest",
+  "QS/regtest-tric",
+  "Fist/regtest-opt",
+  "QS/regtest-gpw-2-1",
+]
+quick_smoketest = true
+
+[domains.core]
+description = "Conservative fallback for core source, build system, or unmapped changes"
+quick_ctests = ["tric_unit", "tric_golden"]
+check_ctests = ["tric_unit", "tric_golden"]
+verify_ctests = ["tric_unit", "tric_golden"]
+quick_batches = [
+  "UNIT/memory_utilities_unittest",
+  "UNIT/parallel_rng_types_unittest",
+  "QS/regtest-tric",
+  "QS/regtest-gpw-2-1",
+]
+check_batches = [
+  "UNIT/memory_utilities_unittest",
+  "UNIT/parallel_rng_types_unittest",
+  "UNIT/realspace_grid_cube_unittest",
+  "QS/regtest-tric",
+  "QS/regtest-gpw-2-1",
+]
+verify_batches = [
+  "UNIT/tric_unittest",
+  "UNIT/memory_utilities_unittest",
+  "UNIT/parallel_rng_types_unittest",
+  "UNIT/realspace_grid_cube_unittest",
+  "QS/regtest-tric",
+  "QS/regtest-gpw-2-1",
+  "QS/regtest-ps-implicit-1-1",
+  "QS/regtest-dft-vdw-corr-1",
+  "QS/regtest-cdft-hirshfeld",
+]
+quick_smoketest = true
+
+[domains.tools]
+description = "cp2k-dev CLI automated self-tests"
+quick_smoketest = false
+runs_tools_tests = true

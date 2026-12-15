@@ -103,7 +103,8 @@ and [test registry](tests/TEST_DIRS) are available for broader validation.
 ## Documentation
 
 - [Installation and dependencies](INSTALL.md) · [CP2K input reference](https://manual.cp2k.org/)
-- [Incremental development and testing](docs/development/cp2k-dev.md)
+- [Development guide](DEVELOP.md) · [Engineering knowledge handbook](docs/development/engineering-knowledge-handbook.md)
+- [Incremental development and testing](docs/development/cp2k-dev.md) · [MLIR pilot & compiler infrastructure](experimental/mlir-pilot/README.md)
 
 ## License and citation
 

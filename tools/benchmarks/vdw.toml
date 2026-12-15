@@ -1,0 +1,32 @@
+# Nonlocal vdW dispersion (optB86b-vdW DRSLL) benchmark profiles
+# Version-controlled under tools/benchmarks/ (overrideable via shared/benchmarks/ or ../benchmarks/).
+
+[vdw]
+description = "Nonlocal vdW dispersion (optB86b-vdW DRSLL) energy + force benchmark"
+metrics = [
+  "CP2K",
+  "qs_forces",
+  "qs_energies",
+  "scf_env_do_scf",
+  "calculate_dispersion_nonloc",
+  "vdW_energy_half",
+  "vdw_r2c_fw_1ch",
+  "vdw_r2c_bw_1ch",
+]
+requires_flags = ["libxc", "fftw3"]
+
+[vdw.quick]
+input = "inputs/vdw-quick.inp"
+ranks = 2
+threads = 1
+repeats = 1
+warmup = 0
+wisdom = true
+
+[vdw.production]
+input = "inputs/vdw-production.inp"
+ranks = 8
+threads = [1, 2]
+repeats = 3
+warmup = 1
+wisdom = true

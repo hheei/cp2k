@@ -1,0 +1,26 @@
+# Quickstep SCF / OT benchmark profiles
+
+[scf]
+description = "Quickstep PBE OT SCF and MD benchmark (H2O liquid)"
+metrics = [
+  "CP2K",
+  "qs_energies",
+  "qs_forces",
+  "scf_env_do_scf",
+  "ot_scf_mini",
+  "qs_ks_build_kohn_sham_matrix",
+]
+
+[scf.quick]
+input = "benchmarks/CI/H2O-32_md.inp"
+ranks = 2
+threads = 1
+repeats = 1
+warmup = 0
+
+[scf.production]
+input = "benchmarks/QS_single_node/H2O-gga.inp"
+ranks = 8
+threads = [1, 2]
+repeats = 3
+warmup = 0

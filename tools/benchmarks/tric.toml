@@ -1,0 +1,25 @@
+# TRIC geometry optimization benchmark profiles
+
+[tric]
+description = "Native TRIC geometry optimization benchmark"
+metrics = [
+  "CP2K",
+  "geoopt_tric",
+  "qs_forces",
+  "scf_env_do_scf",
+]
+requires_flags = ["tric"]
+
+[tric.quick]
+input = "tests/QS/regtest-tric/cluster_list.inp"
+ranks = 2
+threads = 1
+repeats = 1
+warmup = 0
+
+[tric.production]
+input = "tests/QS/regtest-tric/cluster_default.inp"
+ranks = 4
+threads = [1, 2]
+repeats = 3
+warmup = 0
