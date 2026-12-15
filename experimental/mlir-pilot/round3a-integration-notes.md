@@ -1,5 +1,7 @@
 # Round 3A Integration Notes — OT Memory Efficiency & Numerical Modernization
 
+> **Archive Status**: Historical pre-merge provenance. Commits `525ea33` and `bf77b86` have been merged into the unified `2026.2.1-debug` baseline (`04c8cb4`). See [unified-baseline-report.md](unified-baseline-report.md) for current active state and Round 3B scope.
+
 **Branch**: `round3a-ot-modernization` (based cleanly on `06b298e`)  
 **Commits Preserved**:
 - `525ea33` — `perf(ot): tighten memory lifecycle and remove dead redistribution buffers` (Stage 1)

@@ -5,7 +5,7 @@ complete coherent LLVM 20 bin directory containing `{mlir-translate, opt, llc}`:
   1. Explicit `MLIR_TOOLCHAIN_BIN` directory override (if set)
   2. Active MLIR Python environment's own `bin/` (matches `mlir-python-bindings` 20.1.x)
   3. System `/usr/lib/llvm-20/bin`
-  4. Optional `$MLIR_ROOT/usr/lib/llvm-20/bin` or `<workspace>/dependencies/mlir-20/root/...`
+  4. Optional explicit `$MLIR_ROOT/usr/lib/llvm-20/bin`
   5. `PATH` fallback
 
 Individual overrides (`MLIR_TRANSLATE`, `LLVM_OPT`, `LLVM_LLC`) remain supported for
@@ -53,15 +53,6 @@ class Toolchain:
         return "unknown"
 
 
-def find_workspace_root(start: Optional[Path] = None) -> Optional[Path]:
-    """Walk up from `start` (default: this file) to locate `<cp2k-root>` containing `dependencies/`."""
-    cur = (Path(__file__).resolve() if start is None else start.resolve())
-    for parent in (cur, *cur.parents):
-        if (parent / "dependencies").is_dir():
-            return parent
-    return None
-
-
 def _resolve_in_dir(bin_dir: Path, names: Tuple[str, ...]) -> Optional[str]:
     for name in names:
         cand = bin_dir / name
@@ -82,15 +73,9 @@ def _candidate_prefixes() -> List[Tuple[str, Path, str]]:
     # System LLVM 20 installation
     prefixes.append(("system-llvm-20", Path("/usr/lib/llvm-20/bin"), ""))
 
-    # Optional self-contained extracted LLVM/MLIR 20 root
-    mlir_root_env = os.environ.get("MLIR_ROOT")
-    mlir_roots: List[Path] = [Path(mlir_root_env)] if mlir_root_env else []
-    ws_root = find_workspace_root()
-    if ws_root is not None:
-        ws_mlir = ws_root / "dependencies" / "mlir-20" / "root"
-        if ws_mlir not in mlir_roots:
-            mlir_roots.append(ws_mlir)
-    for root in mlir_roots:
+    # Optional self-contained extracted LLVM/MLIR 20 root (explicit override only)
+    if mlir_root_env := os.environ.get("MLIR_ROOT"):
+        root = Path(mlir_root_env)
         ld = f"{root / 'usr/lib/llvm-20/lib'}:{root / 'usr/lib/x86_64-linux-gnu'}"
         prefixes.append((f"local-mlir-root:{root}", root / "usr/lib/llvm-20/bin", ld))
 
