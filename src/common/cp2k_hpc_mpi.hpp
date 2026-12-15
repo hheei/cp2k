@@ -54,39 +54,59 @@ struct MpiComm {
 #endif
   }
 
-  void reduce_sum_root0(const double *sendbuf, double *recvbuf,
-                        int count) const {
+  void allreduce_max(double *buf, int count) const {
 #ifdef __parallel
     if (nprocs > 1 && count > 0) {
-      MPI_Reduce(sendbuf, recvbuf, count, MPI_DOUBLE, MPI_SUM, 0, comm);
+      MPI_Allreduce(MPI_IN_PLACE, buf, count, MPI_DOUBLE, MPI_MAX, comm);
+    }
+#else
+    (void)buf;
+    (void)count;
+#endif
+  }
+
+  void reduce_sum(const double *sendbuf, double *recvbuf, int count,
+                  int root) const {
+#ifdef __parallel
+    if (nprocs > 1 && count > 0) {
+      MPI_Reduce(sendbuf, recvbuf, count, MPI_DOUBLE, MPI_SUM, root, comm);
       return;
     }
+#else
+    (void)root;
 #endif
-    if (count > 0 && sendbuf != recvbuf) {
+    if (count > 0 && recvbuf && sendbuf != recvbuf) {
       std::memcpy(recvbuf, sendbuf,
                   static_cast<size_t>(count) * sizeof(double));
     }
   }
 
-  void bcast_double(double *buf, int count) const {
+  void reduce_sum_root0(const double *sendbuf, double *recvbuf,
+                        int count) const {
+    reduce_sum(sendbuf, recvbuf, count, 0);
+  }
+
+  void bcast_double(double *buf, int count, int root = 0) const {
 #ifdef __parallel
     if (nprocs > 1 && count > 0) {
-      MPI_Bcast(buf, count, MPI_DOUBLE, 0, comm);
+      MPI_Bcast(buf, count, MPI_DOUBLE, root, comm);
     }
 #else
     (void)buf;
     (void)count;
+    (void)root;
 #endif
   }
 
-  void bcast_int(int *buf, int count) const {
+  void bcast_int(int *buf, int count, int root = 0) const {
 #ifdef __parallel
     if (nprocs > 1 && count > 0) {
-      MPI_Bcast(buf, count, MPI_INT, 0, comm);
+      MPI_Bcast(buf, count, MPI_INT, root, comm);
     }
 #else
     (void)buf;
     (void)count;
+    (void)root;
 #endif
   }
 
