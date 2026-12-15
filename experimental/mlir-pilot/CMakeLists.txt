@@ -78,9 +78,7 @@ set_source_files_properties(
 
 add_library(mlir_pilot STATIC
   csrc/cp2k_mlir_vdw_bridge.cpp
-  csrc/cp2k_mlir_xc_bridge.cpp
   csrc/cp2k_mlir_grid_bridge.cpp
-  csrc/cp2k_mlir_core.cpp
   ${_mlir_objs}
 )
 add_library(cp2k::mlir_pilot ALIAS mlir_pilot)

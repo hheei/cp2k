@@ -1601,6 +1601,8 @@ list(APPEND CP2K_SRCS_F openpmd_api.F input/cp_output_handling_openpmd.F
 list(APPEND CP2K_SRCS_CPP openpmd_c_api.cpp)
 
 set(CP2K_MLIR_SRCS_CPP
+    aobasis/core_ppl_integrals.cpp
+    aobasis/core_ppnl_contraction.cpp
     ot/ot_distributed_ops.cpp
     ot/ot_preconditioner.cpp
     ot/ot_minimizer.cpp
@@ -1608,7 +1610,9 @@ set(CP2K_MLIR_SRCS_CPP
     pw/pw_fft_plan.cpp
     pw/pw_fft_exec.cpp
     pw/pw_ops.cpp
-    pw/pw_c_api.cpp)
+    pw/pw_c_api.cpp
+    xc/xc_gga_ops.cpp
+    xc/xc_pbe_driver.cpp)
 if(CP2K_USE_MLIR_PILOT)
   list(APPEND CP2K_SRCS_CPP ${CP2K_MLIR_SRCS_CPP})
   set_source_files_properties(

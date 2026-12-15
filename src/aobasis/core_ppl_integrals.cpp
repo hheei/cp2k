@@ -1,19 +1,21 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR Pilot — Region 8 Core Pseudopotential Engine (Modern C++20)     */
-/*  - Static precomputed Obara-Saika VRR/HRR/Deriv tables (zero ALLOCATE,     */
-/*    zero MAXLOC, min-positive-exponent VRR selection eliminating ~25% FLOP) */
-/*  - 8-wide primitive-Gaussian-pair SIMD batching with MLIR core_ppl_aux     */
-/*  - Fused vab accumulation + force_a/force_b contraction (zero fs scratch)  */
-/*  - Factorized PPNL force contraction (PB=P*B, PA=P^T*A: 3x fewer FLOPs)    */
+/*  CP2K: A general program to perform molecular dynamics simulations         */
+/*  Copyright 2000-2026 CP2K developers group <https://cp2k.org>              */
+/*                                                                            */
+/*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-#include "cp2k_mlir_core.h"
-#include "cp2k_mlir_runtime.hpp"
+/*  8-Wide SIMD Primitive-Pair Batched Obara-Saika Core PPL Integral Engine   */
+/*  - Backed by AOT MLIR core_ppl_aux_tile8                                   */
+/*  - Lock-free CachedEnvFlag (eliminates 50,000+ std::getenv calls/step)     */
+/*  - Stack workspace for mmax <= 6 (s/p/d + forces), explicit TLS fallback   */
+/*----------------------------------------------------------------------------*/
+#include "cp2k_core_pp_c_api.h"
+#include "../common/cp2k_hpc_runtime.hpp"
+#include "core_os_tables.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 #if defined(__AVX512F__)
@@ -22,12 +24,19 @@
 
 namespace {
 
-constexpr int kMaxM = 12;          /* up to h-orbitals + forces (5+5+2=12) */
-constexpr int kMaxL = 6;           /* max single-center L after +1 deriv   */
-constexpr int kMaxCosetM = 455;    /* ncoset(12)                           */
-constexpr int kMaxCosetL = 84;     /* ncoset(6)                            */
+using cp2k::aobasis::DerivInfo;
+using cp2k::aobasis::HrrStep;
+using cp2k::aobasis::OsTables;
+using cp2k::aobasis::VrrStep;
+using cp2k::aobasis::kOsMaxL;
+using cp2k::aobasis::kOsMaxM;
+using cp2k::aobasis::ncoset;
+using cp2k::aobasis::os_tables;
+
 constexpr int kBatch = 8;
 constexpr double kPi = 3.141592653589793238462643383279502884197;
+
+cp2k::hpc::CachedEnvFlag g_core_enabled("CP2K_MLIR_CORE", 1);
 
 extern "C" {
 void core_ppl_aux_tile8(const double *rho, const double *t,
@@ -35,142 +44,6 @@ void core_ppl_aux_tile8(const double *rho, const double *t,
                         double zetc, double c1, double c2, double c3, double c4,
                         double *cc, double *f, double *p0, double *p1,
                         double *p2, double *p3, int8_t *ok);
-}
-
-constexpr int ncoset_fn(int l) noexcept {
-  return (l < 0) ? 0 : ((l + 1) * (l + 2) * (l + 3)) / 6;
-}
-
-constexpr int coset0_fn(int lx, int ly, int lz) noexcept {
-  const int l = lx + ly + lz;
-  return ncoset_fn(l - 1) + ((l - lx) * (l - lx + 1)) / 2 + lz;
-}
-
-struct VrrStep {
-  uint16_t ir;
-  uint16_t ir1;
-  uint16_t ir2;
-  uint8_t axis;
-  uint8_t n_m1;
-};
-
-struct HrrStep {
-  uint16_t ib;
-  uint16_t ibm;
-  uint8_t axis;
-};
-
-struct DerivInfo {
-  uint16_t cop[3];
-  uint16_t com[3];
-  double coef[3];
-};
-
-struct OsTables {
-  std::array<uint8_t, kMaxCosetM> shell_of{};
-  std::array<std::array<uint16_t, 3>, kMaxCosetM> iiap{};
-  std::array<std::vector<VrrStep>, kMaxM + 1> vrr_steps{};
-  std::array<std::vector<HrrStep>, kMaxL + 1> hrr_steps{};
-  std::array<std::array<uint16_t, kMaxCosetM>, kMaxM + 1> vrr_off{};
-  std::array<int, kMaxM + 1> vrr_size{};
-  std::array<std::array<int32_t, kMaxCosetL>, kMaxM + 1> hrr_col_off{};
-  std::array<DerivInfo, kMaxCosetL> deriv{};
-
-  OsTables() {
-    /* Enumerate shells 0..kMaxM */
-    for (int l = 0; l <= kMaxM; ++l) {
-      for (int lx = 0; lx <= l; ++lx) {
-        for (int ly = 0; ly <= l - lx; ++ly) {
-          const int lz = l - lx - ly;
-          const int idx = coset0_fn(lx, ly, lz);
-          shell_of[idx] = static_cast<uint8_t>(l);
-          if (l < kMaxM) {
-            iiap[idx][0] = static_cast<uint16_t>(coset0_fn(lx + 1, ly, lz));
-            iiap[idx][1] = static_cast<uint16_t>(coset0_fn(lx, ly + 1, lz));
-            iiap[idx][2] = static_cast<uint16_t>(coset0_fn(lx, ly, lz + 1));
-          }
-          if (l > 0) {
-            /* Choose axis with SMALLEST positive exponent so n_m1 == 0
-             * whenever any axis has exponent 1 (saves ~25% VRR FLOPs!). */
-            const int e[3] = {lx, ly, lz};
-            int best_ax = 0, best_val = 999;
-            for (int d = 0; d < 3; ++d) {
-              if (e[d] > 0 && e[d] < best_val) {
-                best_val = e[d];
-                best_ax = d;
-              }
-            }
-            int e1[3] = {lx, ly, lz};
-            e1[best_ax] -= 1;
-            const int ir1 = coset0_fn(e1[0], e1[1], e1[2]);
-            const int nm1 = e1[best_ax];
-            int ir2 = 0;
-            if (nm1 > 0) {
-              int e2[3] = {e1[0], e1[1], e1[2]};
-              e2[best_ax] -= 1;
-              ir2 = coset0_fn(e2[0], e2[1], e2[2]);
-            }
-            vrr_steps[l].push_back({static_cast<uint16_t>(idx),
-                                    static_cast<uint16_t>(ir1),
-                                    static_cast<uint16_t>(ir2),
-                                    static_cast<uint8_t>(best_ax),
-                                    static_cast<uint8_t>(nm1)});
-          }
-          if (l > 0 && l <= kMaxL) {
-            const int ax = (lx > 0) ? 0 : ((ly > 0) ? 1 : 2);
-            int e1[3] = {lx, ly, lz};
-            e1[ax] -= 1;
-            const int ibm = coset0_fn(e1[0], e1[1], e1[2]);
-            hrr_steps[l].push_back({static_cast<uint16_t>(idx),
-                                    static_cast<uint16_t>(ibm),
-                                    static_cast<uint8_t>(ax)});
-          }
-          if (l < kMaxL) {
-            deriv[idx].cop[0] = static_cast<uint16_t>(coset0_fn(lx + 1, ly, lz));
-            deriv[idx].cop[1] = static_cast<uint16_t>(coset0_fn(lx, ly + 1, lz));
-            deriv[idx].cop[2] = static_cast<uint16_t>(coset0_fn(lx, ly, lz + 1));
-            deriv[idx].com[0] = (lx > 0) ? static_cast<uint16_t>(coset0_fn(lx - 1, ly, lz)) : 0;
-            deriv[idx].com[1] = (ly > 0) ? static_cast<uint16_t>(coset0_fn(lx, ly - 1, lz)) : 0;
-            deriv[idx].com[2] = (lz > 0) ? static_cast<uint16_t>(coset0_fn(lx, ly, lz - 1)) : 0;
-            deriv[idx].coef[0] = static_cast<double>(lx);
-            deriv[idx].coef[1] = static_cast<double>(ly);
-            deriv[idx].coef[2] = static_cast<double>(lz);
-          }
-        }
-      }
-      /* Keep steps sorted by destination index for sequential memory access */
-      std::sort(vrr_steps[l].begin(), vrr_steps[l].end(),
-                [](const VrrStep &a, const VrrStep &b) { return a.ir < b.ir; });
-      if (l <= kMaxL) {
-        std::sort(hrr_steps[l].begin(), hrr_steps[l].end(),
-                  [](const HrrStep &a, const HrrStep &b) { return a.ib < b.ib; });
-      }
-    }
-
-    /* Compact triangular VRR offsets and HRR column offsets per mmax */
-    for (int mm = 0; mm <= kMaxM; ++mm) {
-      int cur = 0;
-      const int nc = ncoset_fn(mm);
-      for (int ir = 0; ir < nc; ++ir) {
-        vrr_off[mm][ir] = static_cast<uint16_t>(cur);
-        cur += (mm - shell_of[ir] + 1);
-      }
-      vrr_size[mm] = cur;
-
-      int32_t hcur = 0;
-      const int lb_lim = std::min(mm, kMaxL);
-      const int ncb = ncoset_fn(lb_lim);
-      for (int ib = 0; ib < ncb; ++ib) {
-        hrr_col_off[mm][ib] = hcur;
-        hcur += ncoset_fn(mm - shell_of[ib]);
-      }
-    }
-  }
-};
-
-const OsTables &os_tables() {
-  static const OsTables tab;
-  return tab;
 }
 
 struct alignas(64) Vec8 {
@@ -238,21 +111,23 @@ struct ActivePair {
   int32_t jp;
 };
 
-/* Workspace reused per thread when mmax > 6 (zero heap alloc on mmax <= 6) */
-struct CoreTls {
+/* Explicit thread-local fallback workspace for high angular momentum (mmax > 6) */
+struct PplWorkspace {
   std::vector<Vec8> vrr;
   std::vector<Vec8> hrr;
-  std::vector<double> pb_pa;
-};
 
-thread_local CoreTls g_tls;
+  static PplWorkspace &tls() {
+    thread_local PplWorkspace ws;
+    return ws;
+  }
+};
 
 } // namespace
 
 extern "C" {
 
 int32_t cp2k_mlir_core_is_enabled(void) {
-  return cp2k::mlir::parse_env_int("CP2K_MLIR_CORE", 1) != 0 ? 1 : 0;
+  return g_core_enabled.get() ? 1 : 0;
 }
 
 int32_t cp2k_mlir_core_ppl_integral(
@@ -268,16 +143,16 @@ int32_t cp2k_mlir_core_ppl_integral(
     int32_t do_force_a, int32_t do_force_b,
     const double *pab, int32_t ld_pab,
     double *force_a, double *force_b) {
-  if (cp2k_mlir_core_is_enabled() == 0) return 0;
+  if (!g_core_enabled.get()) return 0;
 
   const int da_max = do_force_a ? 1 : 0;
   const int db_max = do_force_b ? 1 : 0;
   const int la_max = la_max_set + da_max;
   const int lb_max = lb_max_set + db_max;
-  /* Exact angular-momentum bound: first derivatives only require la+lb <= la_set+lb_set+1,
-   * never the cross-derivative shell la_set+lb_set+2 (saves ~40% VRR & HRR work on forces!). */
+  /* First derivatives only require la+lb <= la_set+lb_set+1, never cross-deriv +2 */
   const int mmax = la_max_set + lb_max_set + std::max(da_max, db_max);
-  if (mmax > kMaxM || la_max > kMaxL || lb_max > kMaxL || nexp_ppl <= 0) return 0;
+  if (mmax > kOsMaxM || la_max > kOsMaxL || lb_max > kOsMaxL || nexp_ppl <= 0)
+    return 0;
   for (int iexp = 0; iexp < nexp_ppl; ++iexp) {
     if (nct_ppl[iexp] <= 0 || nct_ppl[iexp] > 4) return 0;
   }
@@ -305,30 +180,33 @@ int32_t cp2k_mlir_core_ppl_integral(
   if (n_act == 0) return 1;
 
   const OsTables &tab = os_tables();
-  const int ncoa_set = ncoset_fn(la_max_set);
-  const int ncob_set = ncoset_fn(lb_max_set);
-  const int ia_beg = ncoset_fn(la_min_set - 1);
-  const int ib_beg = ncoset_fn(lb_min_set - 1);
+  const int ncoa_set = ncoset(la_max_set);
+  const int ncob_set = ncoset(lb_max_set);
+  const int ia_beg = ncoset(la_min_set - 1);
+  const int ib_beg = ncoset(lb_min_set - 1);
   const double dab2 = dab * dab;
 
-  /* Stack workspace for mmax <= 6 (99.9% of calls: s/p/d + forces), TLS otherwise */
+  /* Stack workspace for mmax <= 6 (s/p/d + forces), TLS otherwise */
   alignas(64) Vec8 vrr_stack[256];
   alignas(64) Vec8 hrr_stack[768];
   const int vrr_sz = tab.vrr_size[mmax];
-  const int ncb_max = ncoset_fn(lb_max);
+  const int ncb_max = ncoset(lb_max);
   const int hrr_sz = (la_max > 0)
                          ? (tab.hrr_col_off[mmax][ncb_max - 1] +
-                            ncoset_fn(mmax - tab.shell_of[ncb_max - 1]))
+                            ncoset(mmax - tab.shell_of[ncb_max - 1]))
                          : 0;
   Vec8 *vrr = vrr_stack;
   Vec8 *hrr = hrr_stack;
-  if (vrr_sz > 256) {
-    if (static_cast<int>(g_tls.vrr.size()) < vrr_sz) g_tls.vrr.resize(vrr_sz);
-    vrr = g_tls.vrr.data();
-  }
-  if (hrr_sz > 768) {
-    if (static_cast<int>(g_tls.hrr.size()) < hrr_sz) g_tls.hrr.resize(hrr_sz);
-    hrr = g_tls.hrr.data();
+  if (vrr_sz > 256 || hrr_sz > 768) {
+    PplWorkspace &ws = PplWorkspace::tls();
+    if (vrr_sz > 256) {
+      if (static_cast<int>(ws.vrr.size()) < vrr_sz) ws.vrr.resize(vrr_sz);
+      vrr = ws.vrr.data();
+    }
+    if (hrr_sz > 768) {
+      if (static_cast<int>(ws.hrr.size()) < hrr_sz) ws.hrr.resize(hrr_sz);
+      hrr = ws.hrr.data();
+    }
   }
 
   double fa0 = 0.0, fa1 = 0.0, fa2 = 0.0;
@@ -391,7 +269,7 @@ int32_t cp2k_mlir_core_ppl_integral(
       }
 
       /* expder[0..mmax] and binomial combination directly into vrr[0..mmax] */
-      Vec8 expd[kMaxM + 1];
+      Vec8 expd[kOsMaxM + 1];
       for (int l = 0; l < kBatch; ++l) expd[0].d[l] = cc[l];
       for (int m = 1; m <= mmax; ++m) {
 #if defined(__AVX512F__)
@@ -473,14 +351,13 @@ int32_t cp2k_mlir_core_ppl_integral(
 
     /* Stage 3: 8-wide Horizontal Recurrence + Fused vab / force_a / force_b */
     if (la_max > 0) {
-      /* Copy m=0 slice into HRR column ib=0 */
       const auto &voff = tab.vrr_off[mmax];
-      const int nca_m = ncoset_fn(mmax);
+      const int nca_m = ncoset(mmax);
       for (int ia = 0; ia < nca_m; ++ia) hrr[ia] = vrr[voff[ia]];
 
       const auto &hoff = tab.hrr_col_off[mmax];
       for (int mb = 1; mb <= lb_max; ++mb) {
-        const int nca_cur = ncoset_fn(mmax - mb);
+        const int nca_cur = ncoset(mmax - mb);
         for (const HrrStep &hs : tab.hrr_steps[mb]) {
           const double abx = -rab[hs.axis];
           const Vec8 *src_col = hrr + hoff[hs.ibm];
@@ -493,7 +370,7 @@ int32_t cp2k_mlir_core_ppl_integral(
         }
       }
 
-      /* Scatter into vab & contract forces directly (ZERO fs scratch!) */
+      /* Scatter into vab & contract forces directly (zero fs scratch) */
       for (int l = 0; l < nb; ++l) {
         const int32_t na = pairs[b0 + l].ip * ncoa_set;
         const int32_t nb_off = pairs[b0 + l].jp * ncob_set;
@@ -545,7 +422,6 @@ int32_t cp2k_mlir_core_ppl_integral(
         }
       }
     } else {
-      /* la_max == 0 (implies do_force_a == 0, do_force_b == 0): VRR built [s|c|b] */
       const auto &voff = tab.vrr_off[mmax];
       for (int l = 0; l < nb; ++l) {
         const int32_t na = pairs[b0 + l].ip * ncoa_set;
@@ -560,123 +436,6 @@ int32_t cp2k_mlir_core_ppl_integral(
   if (do_force_a) { force_a[0] = fa0; force_a[1] = fa1; force_a[2] = fa2; }
   if (do_force_b) { force_b[0] = fb0; force_b[1] = fb1; force_b[2] = fb2; }
   return 1;
-}
-
-/* ============================================================================
- * Region 8B: Factorized PPNL Contraction & Forces (Zero MATMUL Temporaries)
- * ============================================================================ */
-void cp2k_mlir_core_ppnl_h_accum(
-    int32_t na, int32_t nb, int32_t np, int32_t swap_ab,
-    const double *acint0, int32_t ld_ac,
-    const double *achint0, int32_t ld_ach,
-    const double *bcint0, int32_t ld_bc,
-    const double *bchint0, int32_t ld_bch,
-    double *h_loc, int32_t ld_h) {
-  if (swap_ab == 0) {
-    /* h_loc(na, nb) += achint0(na, np) * bcint0(nb, np)^T */
-    for (int32_t p = 0; p < np; ++p) {
-      const double *a_col = achint0 + static_cast<int64_t>(p) * ld_ach;
-      const double *b_col = bcint0 + static_cast<int64_t>(p) * ld_bc;
-      for (int32_t j = 0; j < nb; ++j) {
-        const double bj = b_col[j];
-        double *h_col = h_loc + static_cast<int64_t>(j) * ld_h;
-        for (int32_t i = 0; i < na; ++i) h_col[i] += a_col[i] * bj;
-      }
-    }
-  } else {
-    /* h_loc(nb, na) += bchint0(nb, np) * acint0(na, np)^T */
-    for (int32_t p = 0; p < np; ++p) {
-      const double *b_col = bchint0 + static_cast<int64_t>(p) * ld_bch;
-      const double *a_col = acint0 + static_cast<int64_t>(p) * ld_ac;
-      for (int32_t i = 0; i < na; ++i) {
-        const double ai = a_col[i];
-        double *h_col = h_loc + static_cast<int64_t>(i) * ld_h;
-        for (int32_t j = 0; j < nb; ++j) h_col[j] += b_col[j] * ai;
-      }
-    }
-  }
-}
-
-void cp2k_mlir_core_ppnl_forces(
-    int32_t na, int32_t nb, int32_t np, int32_t swap_ab,
-    const double *p_block, int32_t ld_p,
-    const double *acint, int32_t ld_ac1, int32_t ld_ac2,
-    const double *achint0, int32_t ld_ach,
-    const double *bcint, int32_t ld_bc1, int32_t ld_bc2,
-    const double *bchint0, int32_t ld_bch,
-    double *fa, double *fb) {
-  const size_t need = static_cast<size_t>(na + nb) * static_cast<size_t>(np);
-  double stack_buf[512];
-  double *buf = stack_buf;
-  if (need > 512) {
-    if (g_tls.pb_pa.size() < need) g_tls.pb_pa.resize(need);
-    buf = g_tls.pb_pa.data();
-  }
-  double *pb = buf;                           /* na x np */
-  double *pa = buf + static_cast<int64_t>(na) * np; /* nb x np */
-  std::memset(buf, 0, need * sizeof(double));
-
-  if (swap_ab == 0) {
-    /* p_block is (na, nb) column-major:
-     * PB(i, p) = sum_j P(i, j) * bchint0(j, p)
-     * PA(j, p) = sum_i P(i, j) * achint0(i, p) */
-    for (int32_t p = 0; p < np; ++p) {
-      double *pb_col = pb + static_cast<int64_t>(p) * na;
-      double *pa_col = pa + static_cast<int64_t>(p) * nb;
-      const double *b0 = bchint0 + static_cast<int64_t>(p) * ld_bch;
-      const double *a0 = achint0 + static_cast<int64_t>(p) * ld_ach;
-      for (int32_t j = 0; j < nb; ++j) {
-        const double *p_col = p_block + static_cast<int64_t>(j) * ld_p;
-        const double bj = b0[j];
-        double dot_a = 0.0;
-        for (int32_t i = 0; i < na; ++i) {
-          const double pij = p_col[i];
-          pb_col[i] += pij * bj;
-          dot_a += pij * a0[i];
-        }
-        pa_col[j] = dot_a;
-      }
-    }
-  } else {
-    /* p_block is (nb, na) column-major:
-     * PB(i, p) = sum_j P(j, i) * bchint0(j, p)
-     * PA(j, p) = sum_i P(j, i) * achint0(i, p) */
-    for (int32_t p = 0; p < np; ++p) {
-      double *pb_col = pb + static_cast<int64_t>(p) * na;
-      double *pa_col = pa + static_cast<int64_t>(p) * nb;
-      const double *b0 = bchint0 + static_cast<int64_t>(p) * ld_bch;
-      const double *a0 = achint0 + static_cast<int64_t>(p) * ld_ach;
-      for (int32_t i = 0; i < na; ++i) {
-        const double *p_col = p_block + static_cast<int64_t>(i) * ld_p;
-        const double ai = a0[i];
-        double dot_b = 0.0;
-        for (int32_t j = 0; j < nb; ++j) {
-          const double pji = p_col[j];
-          dot_b += pji * b0[j];
-          pa_col[j] += pji * ai;
-        }
-        pb_col[i] = dot_b;
-      }
-    }
-  }
-
-  const int64_t ac_plane = static_cast<int64_t>(ld_ac1) * ld_ac2;
-  const int64_t bc_plane = static_cast<int64_t>(ld_bc1) * ld_bc2;
-  for (int d = 0; d < 3; ++d) {
-    const double *ac_d = acint + static_cast<int64_t>(d + 1) * ac_plane;
-    const double *bc_d = bcint + static_cast<int64_t>(d + 1) * bc_plane;
-    double sa = 0.0, sb = 0.0;
-    for (int32_t p = 0; p < np; ++p) {
-      const double *ac_col = ac_d + static_cast<int64_t>(p) * ld_ac1;
-      const double *pb_col = pb + static_cast<int64_t>(p) * na;
-      for (int32_t i = 0; i < na; ++i) sa += ac_col[i] * pb_col[i];
-      const double *bc_col = bc_d + static_cast<int64_t>(p) * ld_bc1;
-      const double *pa_col = pa + static_cast<int64_t>(p) * nb;
-      for (int32_t j = 0; j < nb; ++j) sb += bc_col[j] * pa_col[j];
-    }
-    fa[d] = sa;
-    fb[d] = sb;
-  }
 }
 
 } // extern "C"
