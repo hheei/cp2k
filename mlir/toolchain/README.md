@@ -26,3 +26,24 @@ pixi install --locked --manifest-path <cp2k-root>/dependencies/mlir-20-python/pi
 
 To point at an environment in another location, set `MLIR_PYTHON=/path/to/python3`
 (or `-DCP2K_MLIR_PYTHON=/path/to/python3` in CMake).
+
+## Target & CPU Selection (`CP2K_MLIR_TARGET` / `CP2K_MLIR_MCPU`)
+
+`CP2K_MLIR_TARGET` defaults to `auto` and `CP2K_MLIR_MCPU` defaults to empty (`portable` target ISA: `x86-64-v4` for `x86_avx512`, `x86-64-v3` for `x86_avx2`, `+sve` for `arm_sve`), avoiding silent host-specific codegen leaks between HPC login and compute nodes:
+
+| Scenario | Recommended CMake Options |
+| --- | --- |
+| Personal workstation (portable default) | `-DCP2K_USE_MLIR=ON` (`TARGET=auto`, `MCPU=""` → `x86-64-v4` / `x86-64-v3` / `+sve`) |
+| Personal workstation (host-tuned) | `-DCP2K_USE_MLIR=ON -DCP2K_MLIR_MCPU=native` |
+| Homogeneous HPC cluster | `-DCP2K_USE_MLIR=ON -DCP2K_MLIR_TARGET=x86_avx512 -DCP2K_MLIR_MCPU=znver4` (or `sapphirerapids`) |
+| Heterogeneous HPC cluster | `-DCP2K_USE_MLIR=ON -DCP2K_MLIR_TARGET=x86_avx2` (`x86-64-v3` common ISA) |
+| Cross-compilation | `-DCP2K_USE_MLIR=ON -DCP2K_MLIR_TARGET=arm_sve` (optional `-DCP2K_MLIR_MCPU=neoverse-v2`) |
+
+## Platform & Backend Support Levels
+
+| Capability | Status |
+| --- | --- |
+| Linux x86-64 MLIR build environment (`pixi.toml` / `pixi.lock`, `linux-64`) | Provisioned & locked |
+| Cross-target AOT codegen verification (`x86_avx512`, `x86_avx2`, `arm_sve`, `sm_80` PTX) | Verified on Linux x86-64 |
+| Linux ARM64 & macOS native MLIR build environments | No pinned `pixi.lock` yet (supply external `MLIR_PYTHON` / `MLIR_TOOLCHAIN_BIN`) |
+| GPU production runtime execution | Not implemented (PTX codegen verified only) |

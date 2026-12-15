@@ -21,22 +21,24 @@ Explicit overrides: `MLIR_PYTHON=/path/to/python3`, `MLIR_TOOLCHAIN_BIN=/usr/lib
 
 ## Build, Verification, & Test Commands
 
-```bash
-# AOT compile all MLIR object libraries + cp2k_mlir_kernels_abi.h
-./mlir/scripts/build_mlir_kernels.sh /tmp/cp2k-mlir-ir
+Standalone scripts default to worktree-local `tmp/` scratch paths (gitignored via `/tmp/` in `.gitignore`) to avoid multi-worktree collisions:
 
-# Verify full multi-target matrix (x86_avx512, x86_avx2, arm_sve, sm_80 PTX)
-./mlir/schedule-library/verify_schedule_library.sh /tmp/cp2k-mlir-verify
+```bash
+# AOT compile all MLIR object libraries + cp2k_mlir_kernels_abi.h (TARGET=auto, portable ISA default)
+./mlir/scripts/build_mlir_kernels.sh tmp/mlir-ir
+
+# Verify full multi-target matrix (x86_avx512/x86-64-v4, x86_avx2/x86-64-v3, arm_sve/+sve, sm_80 PTX)
+./mlir/schedule-library/verify_schedule_library.sh tmp/mlir-verify
 
 # Run standalone ASan + UBSan (+ MPI for OT) legality and 113-bit quad-precision math suites
 ./mlir/scripts/run_legality_tests.sh
 
-# Build CP2K with MLIR enabled
+# Build CP2K with MLIR enabled (portable host-detected target; add -DCP2K_MLIR_MCPU=native for workstation tuning)
 cmake -S . -B <build_dir> -DCP2K_USE_MLIR=ON
 cmake --build <build_dir> --target cp2k-bin -j 16
 ```
 
-For full CP2K builds, regression tests, and benchmarks, use [tools/cp2k-dev](../docs/development/cp2k-dev.md).
+For HPC clusters and cross-compilation target selection, see [toolchain/README.md](toolchain/README.md). For full CP2K builds, regression tests, and benchmarks, use [tools/cp2k-dev](../docs/development/cp2k-dev.md).
 
 ## Directory Layout
 
@@ -64,7 +66,9 @@ Single binary, no rebuild required (`1` = enabled by default when built with `-D
 - `CP2K_MLIR_VDW=0|1`: Nonlocal vdW pipeline (`q0`, `vdW_energy_half`, persistent workspace, hybrid `K=2` LUT, batched 3-dir `div_hpot`)
 - `CP2K_VDW_PERSIST_WS=0|1`, `CP2K_VDW_PERSIST_THETAS=0|1`, `CP2K_VDW_BATCH=1|2` (**default `2`**)
 
-## Technical Reports & Raw Data
+## Technical Reports & Experimental Evidence
+
+`mlir/benchmarks/` stores recorded experimental measurements and verification logs (distinct from upstream workloads in `benchmarks/` and executable `cp2k-dev` profiles in `tools/benchmarks/`).
 
 | Topic | Report / Data |
 | --- | --- |

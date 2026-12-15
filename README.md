@@ -1,21 +1,18 @@
-# CP2K — My Own Fork
+# CP2K — Research Fork
 
-This is my fork of [CP2K v2026.2](https://github.com/cp2k/cp2k/tree/v2026.2).
-It includes a [TRIC optimizer](plugins/tric/README.md) rewritten and extended for
-CP2K, plus [cp2k-dev](docs/development/cp2k-dev.md) for incremental builds and
-change-aware testing.
+Research-oriented fork of [CP2K v2026.2](https://github.com/cp2k/cp2k/tree/v2026.2) combining an opt-in [MLIR AOT compiler stack](mlir/README.md), modernized C++20 computational subsystems, an extended [TRIC geometry optimizer](plugins/tric/README.md), and the [cp2k-dev](docs/development/cp2k-dev.md) incremental build, test, and benchmark CLI.
 
 [Build from source](#getting-started) · [Develop and test](#development-workflow) ·
-[Documentation](#documentation)
+[Branches and testing](#branches-and-testing) · [Documentation](#documentation)
 
 ## What's different
 
 | Area | What changes in this fork |
 | --- | --- |
-| Incremental compilation | Isolate build timestamps and Git revisions from the Fortran module imported by other source files. |
-| Test selection | Map Git changes to CMake targets, CTest cases and CP2K regression directories. |
-| Test reuse | Reuse a passing result when the source, build, inputs and execution settings match. |
-| Concurrent development | Coordinate builds, CTest and regression work directories with file locks. |
+| MLIR AOT compiler (`mlir/`) | Official MLIR Python bindings stack with a single payload registry, IR-derived C ABI, portable multi-target schedules (`x86_avx512`, `x86_avx2`, `arm_sve`, `sm_80` PTX), and cancellation-free FP64 transcendentals (opt-in via `-DCP2K_USE_MLIR=ON`, zero runtime Python/MLIR dependency). |
+| Modernized C++20 subsystems (`src/`) | Shared header-only HPC runtime (`src/common/`), 1D row-slab distributed OT/preconditioner solver (`src/ot/`), distributed half-spectrum PW/FFT and ray-space XC (`src/pw/`, `src/xc/`), and portable zero-intrinsic Core pseudopotentials (`src/aobasis/`). |
+| TRIC optimizer (`plugins/tric/`) | Rewritten and extended Translation-Rotation-Internal-Coordinates geometry optimizer plugin. |
+| Incremental workflow (`tools/cp2k-dev`) | Isolated build-timestamp/Git-revision modules, change-aware target and regtest selection, content-hashed pass caching, on-demand build profiles, declarative benchmarks (`tools/benchmarks/`), and lock-coordinated concurrent worktrees. |
 
 ## Getting started
 
@@ -40,6 +37,16 @@ cmake -S . -B build -G Ninja \
 cmake --build build --target cp2k-bin
 build/bin/cp2k.psmp --version
 ```
+
+To enable the opt-in MLIR AOT compiler and accelerated C++20 subsystems (disabled by default; requires build-time MLIR 20 Python bindings provisioned from [mlir/toolchain/pixi.toml](mlir/toolchain/pixi.toml)):
+
+```shell
+cmake -S . -B build -G Ninja \
+  -DCP2K_USE_MPI=ON -DCP2K_USE_DBCSR_CONFIG=ON -DCP2K_USE_MLIR=ON
+cmake --build build --target cp2k-bin
+```
+
+`CP2K_MLIR_TARGET` defaults to `auto` (detecting host ISA and emitting portable `x86-64-v4`, `x86-64-v3`, or `+sve` code). For tuned workstation or cluster builds, pass `-DCP2K_MLIR_MCPU=native` or an explicit target/CPU pair such as `-DCP2K_MLIR_TARGET=x86_avx512 -DCP2K_MLIR_MCPU=znver4` (see [mlir/toolchain/README.md](mlir/toolchain/README.md)).
 
 ## Development workflow
 
@@ -91,10 +98,14 @@ multi-input regression suites, `--keepalive` can reuse a running CP2K process.
 See the [CLI guide](docs/development/cp2k-dev.md) for the domain map, cache keys,
 parallelism and lock behavior.
 
-## Testing and upstream updates
+## Branches and testing
 
-This fork runs tests manually. Changes from [upstream](https://github.com/cp2k/cp2k)
-are tested before publication on `main`, the only published branch.
+Two branches are published in this fork:
+
+- **`main`**: Tracks upstream [CP2K](https://github.com/cp2k/cp2k) (`v2026.2`) with the TRIC plugin and foundational build/test tooling.
+- **`dev`**: Unified development branch integrating the MLIR AOT compiler stack, modernized C++20 subsystems, repository-versioned `tools/cp2k-dev`, and technical documentation.
+
+Verification is run locally rather than via GitHub Actions CI. Benchmark and experimental artifacts are separated by role: upstream workloads in `benchmarks/`, executable `cp2k-dev` benchmark profiles in [tools/benchmarks/](tools/benchmarks/README.md), and recorded experimental measurements in [mlir/benchmarks/](mlir/README.md#technical-reports--experimental-evidence).
 
 For reproducible results, record the Git revision, build options, MPI ranks and
 OpenMP threads alongside the input files. The [regression harness](tests/do_regtest.py)
