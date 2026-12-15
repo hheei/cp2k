@@ -307,9 +307,78 @@ def _emit_xc_gga_x_optb86b_pol_tile() -> None:
         func.ReturnOp(emit_generic_1d(a[:4], a[4:], _body, role="mem_consumer"))
 
 
+def _emit_xc_lda_c_pw_unpol_tile() -> None:
+    """Cancellation-free unpolarized Perdew-Wang 92 LDA correlation (LibXC XC_LDA_C_PW)."""
+    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
+    with emit_func("xc_lda_c_pw_unpol_tile64", [(t, na)] + [(t, wna)] * 2, [t] * 2, pattern="mem_producer_consumer") as (entry, a):
+        b = ScalarMathBuilder(ConstPool(entry))
+        pi = 3.141592653589793238462643383279502884197
+        c_rs = math.cbrt(3.0 / (4.0 * pi))
+        aa, a1, b1, b2, b3, b4 = (0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+
+        def _body(r, _oz, _ov):
+            one = b.fc(1.0)
+            r13 = b.cbrt_pos(r)
+            rs = b.div(b.fc(c_rs), r13)
+            rsh = b.sqrt(rs)
+            inv_rsh = b.div(one, rsh)
+            rs_32 = b.mul(rsh, rs)
+            rs_sq = b.mul(rs, rs)
+            gp = b.fma(b.fc(b4), rs_sq, b.fma(b.fc(b3), rs_32, b.fma(b.fc(b2), rs, b.mul(b.fc(b1), rsh))))
+            inv_gp = b.div(one, gp)
+            u_pw = b.mul(b.fc(0.5 / aa), inv_gp)
+            lg = b.log1p_f64(u_pw)
+            t_lin = b.fma(b.fc(a1), rs, one)
+            ec0 = b.mul(b.mul(b.fc(-2.0 * aa), t_lin), lg)
+            dgp = b.fma(b.fc(2.0 * b4), rs, b.fma(b.fc(1.5 * b3), rsh, b.fma(b.fc(0.5 * b1), inv_rsh, b.fc(b2))))
+            term_q = b.div(b.mul(b.mul(t_lin, b.mul(inv_gp, inv_gp)), dgp), b.add(one, u_pw))
+            term_l = b.mul(b.fc(2.0 * aa * a1), lg)
+            dec0_drs = b.sub(term_q, term_l)
+            vrho = b.fma(b.mul(b.fc(-1.0 / 3.0), rs), dec0_drs, ec0)
+            return [ec0, vrho]
+
+        func.ReturnOp(emit_generic_1d(a[:1], a[1:], _body, role="mem_consumer"))
+
+
+def _emit_xc_gga_x_optb86b_unpol_tile() -> None:
+    """Unpolarized optB86b-vdW exchange (LibXC XC_GGA_X_OPTB86B_VDW, nspin=XC_UNPOLARIZED)."""
+    t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
+    na, wna = noalias_attr(), writable_noalias_attr()
+    args = [(t, na)] * 2 + [(t, wna)] * 3 + [(ti8, wna)]
+
+    with emit_func("xc_gga_x_optb86b_unpol_tile64", args, [t] * 3 + [ti8], pattern="mem_producer_consumer") as (entry, a):
+        b = ScalarMathBuilder(ConstPool(entry))
+        beta = 0.1234567901234567901234567901234567901235 * (0.1282782438530421943003109254455883701296 ** 2)
+        cx = -0.375 * (1.442249570307408382321638310780109588392 / 1.464591887561523263020142527263790391739) * 2.0 * 1.259921049894873164767210607278228350570
+        cx_beta_half = 0.5 * cx * beta
+
+        def _body(rho, sig, *_outs):
+            # Exact spin-scaling: r_s = rho/2, s_ss = sigma/4 (exact binary64 exponent shifts).
+            r = b.mul(b.fc(0.5), rho)
+            s = b.mul(b.fc(0.25), sig)
+            c = b.cbrt_pos(r)
+            r43 = b.mul(r, c)
+            inv_r43 = b.div(b.fc(1.0), r43)
+            u_raw = b.mul(b.mul(b.fc(beta), s), b.mul(inv_r43, inv_r43))
+            u_ok = b.cmpf("olt", u_raw, b.fc(1e16))
+            u = b.select(u_ok, u_raw, b.fc(0.0))
+            x = b.add(b.fc(1.0), u)
+            w = b.pow_m08_ge1(x)
+            uw, inv_x = b.mul(u, w), b.div(b.fc(1.0), x)
+            zk = b.mul(b.mul(b.fc(cx), c), b.add(b.fc(1.0), uw))
+            fp = b.mul(b.mul(w, b.fma(b.fc(0.2), u, b.fc(1.0))), inv_x)
+            vrho = b.mul(b.mul(b.fc(cx), c), b.mul(b.fc(4.0 / 3.0), b.fma(uw, b.mul(b.fms(b.fc(0.6), u, b.fc(1.0)), inv_x), b.fc(1.0))))
+            vsigma = b.mul(b.mul(b.fc(cx_beta_half), inv_r43), fp)
+            return [zk, vrho, vsigma, b.select(u_ok, b.ic(0, "i8"), b.ic(1, "i8"))]
+
+        func.ReturnOp(emit_generic_1d(a[:2], a[2:], _body, role="mem_consumer"))
+
+
 def build_xc_libxc_kernels() -> None:
     _emit_xc_lda_c_pw_pol_tile()
     _emit_xc_gga_x_optb86b_pol_tile()
+    _emit_xc_lda_c_pw_unpol_tile()
+    _emit_xc_gga_x_optb86b_unpol_tile()
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"xc_gga_kernels": build_xc_gga_kernels, "xc_libxc_kernels": build_xc_libxc_kernels}

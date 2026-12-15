@@ -381,9 +381,113 @@ static void test_libxc_mlir_fast(void) {
   }
   xc_func_end(&f_lda);
   xc_func_end(&f_gga);
-  printf("PASS LibXC MLIR fast-paths (lda_c_pw max_rel=%.2e, gga_x_optb86b "
-         "max_rel=%.2e)\n",
-         max_rel_lda, max_rel_gga);
+
+  /* Unpolarized (RKS) fast paths vs LibXC 7.0.0 */
+  xc_func_type f_lda_u, f_gga_u;
+  if (xc_func_init(&f_lda_u, 12, XC_UNPOLARIZED) != 0 ||
+      xc_func_init(&f_gga_u, 171, XC_UNPOLARIZED) != 0) {
+    fprintf(stderr, "FAIL: unpol xc_func_init failed\n");
+    exit(1);
+  }
+  double max_rel_lda_u = 0.0, max_rel_gga_u = 0.0;
+  for (size_t is = 0; is < sizeof(sizes) / sizeof(sizes[0]); ++is) {
+    const size_t np = sizes[is];
+    const size_t sz = np > 0 ? np : 1;
+    double *rho = calloc(sz, sizeof(double));
+    double *sig = calloc(sz, sizeof(double));
+    double *zk_g = calloc(sz, sizeof(double)),
+           *zk_r = calloc(sz, sizeof(double));
+    double *vr_g = calloc(sz, sizeof(double)),
+           *vr_r = calloc(sz, sizeof(double));
+    double *vs_g = calloc(sz, sizeof(double)),
+           *vs_r = calloc(sz, sizeof(double));
+
+    for (size_t i = 0; i < np; ++i) {
+      if (np >= 256 && i >= 64 && i < 128) {
+        /* Pure vacuum 64-pt tile */
+        rho[i] = 1e-20;
+        sig[i] = 0.0;
+      } else if (i % 19 == 0) {
+        /* Near dens_thr / below sigma_thr edge */
+        rho[i] = 1.0001e-15;
+        sig[i] = 1e-22;
+      } else if (i % 19 == 1) {
+        /* Below dens_thr edge */
+        rho[i] = 0.999e-15;
+        sig[i] = 1e-18;
+      } else if (i % 19 == 2) {
+        /* Huge sigma (u >= 1e16 -> scalar LibXC fallback) */
+        rho[i] = 1e-7;
+        sig[i] = 1e8;
+      } else if (i % 19 == 3) {
+        /* Just above sigma_thr */
+        rho[i] = 1e-4;
+        sig[i] = 1.5e-20;
+      } else {
+        uint64_t h =
+            (uint64_t)(i + 1) * 6364136223846793005ULL + 1442695040888963407ULL;
+        double u1 = (double)((h >> 11) & 0xFFFFULL) / 65536.0;
+        double u3 = (double)((h >> 43) & 0xFFFFULL) / 65536.0;
+        double r_tot = pow(10.0, -12.0 + 14.0 * u1);
+        rho[i] = r_tot;
+        sig[i] = pow(r_tot, 8.0 / 3.0) * (0.01 + 5.0 * u3);
+      }
+    }
+
+    xc_lda_exc_vxc(&f_lda_u, np, rho, zk_r, vr_r);
+    cp2k_mlir_xc_lda_c_pw_unpol_fast(&f_lda_u, np, rho, zk_g, vr_g,
+                                     cb_lda_exc_vxc);
+    for (size_t i = 0; i < np; ++i) {
+      double a0 = fabs(zk_g[i] - zk_r[i]);
+      double a1 = fabs(vr_g[i] - vr_r[i]);
+      double e0 = a0 / (fabs(zk_r[i]) + 1e-2);
+      double e1 = a1 / (fabs(vr_r[i]) + 1e-2);
+      double em = fmax(e0, e1);
+      if (em > max_rel_lda_u)
+        max_rel_lda_u = em;
+      double tol_lda = (rho[i] < 1e-9) ? 1e-13 : 1e-14;
+      if (a0 > tol_lda + 1e-13 * fabs(zk_r[i]) ||
+          a1 > tol_lda + 1e-13 * fabs(vr_r[i])) {
+        fprintf(stderr,
+                "FAIL [lda_c_pw_unpol]: np=%zu i=%zu r=%.3e abs=(%.3e,%.3e)\n",
+                np, i, rho[i], a0, a1);
+        exit(1);
+      }
+    }
+
+    xc_gga_exc_vxc(&f_gga_u, np, rho, sig, zk_r, vr_r, vs_r);
+    cp2k_mlir_xc_gga_x_optb86b_unpol_fast(&f_gga_u, np, rho, sig, zk_g, vr_g,
+                                          vs_g, cb_gga_exc_vxc);
+    for (size_t i = 0; i < np; ++i) {
+      double e0 = fabs(zk_g[i] - zk_r[i]) / (fabs(zk_r[i]) + 1e-30);
+      double e1 = fabs(vr_g[i] - vr_r[i]) / (fabs(vr_r[i]) + 1e-30);
+      double e2 = fabs(vs_g[i] - vs_r[i]) / (fabs(vs_r[i]) + 1e-30);
+      double em = fmax(e0, fmax(e1, e2));
+      if (em > max_rel_gga_u)
+        max_rel_gga_u = em;
+      if (em > 1e-13) {
+        fprintf(stderr,
+                "FAIL [gga_x_optb86b_unpol]: np=%zu i=%zu r=%.3e s=%.3e "
+                "rel=%.3e\n",
+                np, i, rho[i], sig[i], em);
+        exit(1);
+      }
+    }
+    free(rho);
+    free(sig);
+    free(zk_g);
+    free(zk_r);
+    free(vr_g);
+    free(vr_r);
+    free(vs_g);
+    free(vs_r);
+  }
+  xc_func_end(&f_lda_u);
+  xc_func_end(&f_gga_u);
+
+  printf("PASS LibXC MLIR fast-paths (pol: lda_c_pw=%.2e, gga_x_optb86b=%.2e; "
+         "unpol: lda_c_pw=%.2e, gga_x_optb86b=%.2e)\n",
+         max_rel_lda, max_rel_gga, max_rel_lda_u, max_rel_gga_u);
 }
 #endif
 

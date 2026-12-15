@@ -68,7 +68,9 @@ static const double xc7_b86_vals[3] = {XC7_B86_BETA, XC7_B86_BETA, 4.0 / 5.0};
  * \brief Verify runtime LibXC 7.0.0 version, functional id, spin polarization,
  *        default thresholds, and exact default external parameters.
  ******************************************************************************/
-int cp2k_libxc_is_checked_pol(const void *func_ptr, const int expected_id) {
+static int cp2k_libxc_is_checked_common(const void *func_ptr,
+                                        const int expected_id,
+                                        const int expected_nspin) {
   if (func_ptr == NULL)
     return 0;
   int maj = 0, min = 0, mic = 0;
@@ -79,7 +81,7 @@ int cp2k_libxc_is_checked_pol(const void *func_ptr, const int expected_id) {
   const xc_func_type *func = (const xc_func_type *)func_ptr;
   if (func->info == NULL || func->ext_params == NULL)
     return 0;
-  if (func->nspin != XC_POLARIZED)
+  if (func->nspin != expected_nspin)
     return 0;
   if (func->info->number != expected_id)
     return 0;
@@ -126,7 +128,8 @@ int cp2k_libxc_is_checked_pol(const void *func_ptr, const int expected_id) {
   return 0;
 }
 
-void *cp2k_libxc_create_checked_pol(const int func_id) {
+static void *cp2k_libxc_create_checked_common(const int func_id,
+                                              const int expected_nspin) {
   if (func_id != 12 && func_id != 171)
     return NULL;
   int maj = 0, min = 0, mic = 0;
@@ -137,16 +140,32 @@ void *cp2k_libxc_create_checked_pol(const int func_id) {
   xc_func_type *func = xc_func_alloc();
   if (func == NULL)
     return NULL;
-  if (xc_func_init(func, func_id, XC_POLARIZED) != 0) {
+  if (xc_func_init(func, func_id, expected_nspin) != 0) {
     xc_func_free(func);
     return NULL;
   }
-  if (!cp2k_libxc_is_checked_pol(func, func_id)) {
+  if (!cp2k_libxc_is_checked_common(func, func_id, expected_nspin)) {
     xc_func_end(func);
     xc_func_free(func);
     return NULL;
   }
   return (void *)func;
+}
+
+int cp2k_libxc_is_checked_pol(const void *func_ptr, const int expected_id) {
+  return cp2k_libxc_is_checked_common(func_ptr, expected_id, XC_POLARIZED);
+}
+
+void *cp2k_libxc_create_checked_pol(const int func_id) {
+  return cp2k_libxc_create_checked_common(func_id, XC_POLARIZED);
+}
+
+int cp2k_libxc_is_checked_unpol(const void *func_ptr, const int expected_id) {
+  return cp2k_libxc_is_checked_common(func_ptr, expected_id, XC_UNPOLARIZED);
+}
+
+void *cp2k_libxc_create_checked_unpol(const int func_id) {
+  return cp2k_libxc_create_checked_common(func_id, XC_UNPOLARIZED);
 }
 
 void cp2k_libxc_destroy(void *func_ptr) {
@@ -180,6 +199,17 @@ int cp2k_libxc_is_checked_pol(const void *func_ptr, const int expected_id) {
 }
 
 void *cp2k_libxc_create_checked_pol(const int func_id) {
+  (void)func_id;
+  return NULL;
+}
+
+int cp2k_libxc_is_checked_unpol(const void *func_ptr, const int expected_id) {
+  (void)func_ptr;
+  (void)expected_id;
+  return 0;
+}
+
+void *cp2k_libxc_create_checked_unpol(const int func_id) {
   (void)func_id;
   return NULL;
 }
@@ -229,6 +259,59 @@ void cp2k_libxc_gga_x_optb86b_pol_exc_vxc(const void *func_ptr, const size_t np,
   if (cp2k_mlir_xc_is_enabled()) {
     cp2k_mlir_xc_gga_x_optb86b_pol_fast(func_ptr, np, rho, sigma, zk, vrho,
                                         vsigma, xc_gga_fallback_cb);
+    return;
+  }
+  xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,
+                 vsigma);
+#elif defined(__LIBXC)
+  xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,
+                 vsigma);
+#else
+  (void)func_ptr;
+  (void)np;
+  (void)rho;
+  (void)sigma;
+  (void)zk;
+  (void)vrho;
+  (void)vsigma;
+#endif
+}
+
+/*******************************************************************************
+ * \brief XC_LDA_C_PW (id=12) RKS unpolarized exc+vxc kernel (LibXC 7.0.0 + MLIR).
+ ******************************************************************************/
+void cp2k_libxc_lda_c_pw_unpol_exc_vxc(const void *func_ptr, const size_t np,
+                                       const double *rho, double *zk,
+                                       double *vrho) {
+#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
+  if (cp2k_mlir_xc_is_enabled()) {
+    cp2k_mlir_xc_lda_c_pw_unpol_fast(func_ptr, np, rho, zk, vrho,
+                                     xc_lda_fallback_cb);
+    return;
+  }
+  xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
+#elif defined(__LIBXC)
+  xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
+#else
+  (void)func_ptr;
+  (void)np;
+  (void)rho;
+  (void)zk;
+  (void)vrho;
+#endif
+}
+
+/*******************************************************************************
+ * \brief XC_GGA_X_OPTB86B_VDW (id=171) RKS unpolarized exc+vxc kernel.
+ ******************************************************************************/
+void cp2k_libxc_gga_x_optb86b_unpol_exc_vxc(const void *func_ptr,
+                                            const size_t np, const double *rho,
+                                            const double *sigma, double *zk,
+                                            double *vrho, double *vsigma) {
+#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
+  if (cp2k_mlir_xc_is_enabled()) {
+    cp2k_mlir_xc_gga_x_optb86b_unpol_fast(func_ptr, np, rho, sigma, zk, vrho,
+                                          vsigma, xc_gga_fallback_cb);
     return;
   }
   xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,

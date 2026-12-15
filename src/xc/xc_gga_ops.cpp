@@ -354,4 +354,95 @@ void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
   }
 }
 
+void cp2k_mlir_xc_lda_c_pw_unpol_fast(
+    const void *func, size_t np, const double *rho, double *zk, double *vrho,
+    cp2k_mlir_xc_lda_fallback_fn fallback_fn) {
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
+  alignas(64) double r_buf[kXcTile];
+  alignas(64) uint8_t ok_arr[kXcTile];
+  size_t i = 0;
+  for (; i + kXcTile <= np; i += kXcTile) {
+    const double *rp = rho + i;
+    unsigned any_ok = 0, all_ok = 1;
+    for (int l = 0; l < kXcTile; ++l) {
+      const double r = rp[l];
+      const unsigned ok = static_cast<unsigned>((r > 1e-15) & (r < 1e50));
+      r_buf[l] = ok ? r : 1.0;
+      ok_arr[l] = static_cast<uint8_t>(ok);
+      any_ok |= ok;
+      all_ok &= ok;
+    }
+    if (__builtin_expect(!any_ok, 0)) {
+      fallback_fn(func, kXcTile, rp, zk + i, vrho + i);
+      continue;
+    }
+    xc_lda_c_pw_unpol_tile64(all_ok ? rp : r_buf, zk + i, vrho + i);
+    if (__builtin_expect(!all_ok, 0)) {
+      for (int l = 0; l < kXcTile; ++l) {
+        if (!ok_arr[l]) {
+          fallback_fn(func, 1, rp + l, zk + i + l, vrho + i + l);
+        }
+      }
+    }
+  }
+  if (i < np) {
+    fallback_fn(func, np - i, rho + i, zk + i, vrho + i);
+  }
+}
+
+void cp2k_mlir_xc_gga_x_optb86b_unpol_fast(
+    const void *func, size_t np, const double *rho, const double *sigma,
+    double *zk, double *vrho, double *vsigma,
+    cp2k_mlir_xc_gga_fallback_fn fallback_fn) {
+  if (cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
+  alignas(64) double r_buf[kXcTile], s_buf[kXcTile];
+  alignas(64) uint8_t ok_arr[kXcTile];
+  alignas(64) int8_t edge[kXcTile];
+  size_t i = 0;
+  for (; i + kXcTile <= np; i += kXcTile) {
+    const double *rp = rho + i;
+    const double *sp = sigma + i;
+    unsigned any_ok = 0, all_ok = 1;
+    for (int l = 0; l < kXcTile; ++l) {
+      const double r = rp[l], s = sp[l];
+      const unsigned ok = static_cast<unsigned>(
+          (r > 1e-15) & (r < 1e50) & (s > 1e-20) & (s <= 1e60));
+      r_buf[l] = ok ? r : 1.0;
+      s_buf[l] = ok ? s : 1.0;
+      ok_arr[l] = static_cast<uint8_t>(ok);
+      any_ok |= ok;
+      all_ok &= ok;
+    }
+    if (__builtin_expect(!any_ok, 0)) {
+      fallback_fn(func, kXcTile, rp, sp, zk + i, vrho + i, vsigma + i);
+      continue;
+    }
+    xc_gga_x_optb86b_unpol_tile64(all_ok ? rp : r_buf, all_ok ? sp : s_buf,
+                                  zk + i, vrho + i, vsigma + i, edge);
+    uint64_t any_e = 0;
+    for (int k = 0; k < kXcTile; k += 8) {
+      uint64_t word;
+      std::memcpy(&word, edge + k, sizeof(word));
+      any_e |= word;
+    }
+    if (__builtin_expect(!all_ok || any_e != 0, 0)) {
+      for (int l = 0; l < kXcTile; ++l) {
+        if (!ok_arr[l] || edge[l]) {
+          fallback_fn(func, 1, rp + l, sp + l, zk + i + l, vrho + i + l,
+                      vsigma + i + l);
+        }
+      }
+    }
+  }
+  if (i < np) {
+    fallback_fn(func, np - i, rho + i, sigma + i, zk + i, vrho + i, vsigma + i);
+  }
+}
+
 } // extern "C"

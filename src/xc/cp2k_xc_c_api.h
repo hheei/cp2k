@@ -72,6 +72,15 @@ void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
     double *zk, double *vrho, double *vsigma,
     cp2k_mlir_xc_gga_fallback_fn fallback_fn);
 
+void cp2k_mlir_xc_lda_c_pw_unpol_fast(
+    const void *func, size_t np, const double *rho, double *zk, double *vrho,
+    cp2k_mlir_xc_lda_fallback_fn fallback_fn);
+
+void cp2k_mlir_xc_gga_x_optb86b_unpol_fast(
+    const void *func, size_t np, const double *rho, const double *sigma,
+    double *zk, double *vrho, double *vsigma,
+    cp2k_mlir_xc_gga_fallback_fn fallback_fn);
+
 /* Built-in PBE (orig/rev/sol) RKS & UKS zero-libm MLIR drivers */
 void cp2k_mlir_xc_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho,
                           double kappa, double beta, double mu, double scale_ex,
