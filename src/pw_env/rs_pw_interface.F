@@ -72,6 +72,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'density_rs2pw'
 
       INTEGER                                            :: handle, igrid_level, interp_kind
+      LOGICAL                                            :: direct_l1
       TYPE(gridlevel_info_type), POINTER                 :: gridlevel_info
       TYPE(pw_c1d_gs_type), ALLOCATABLE, DIMENSION(:)    :: mgrid_gspace
       TYPE(pw_pool_p_type), DIMENSION(:), POINTER        :: pw_pools
@@ -89,7 +90,16 @@ CONTAINS
 
       CALL pw_pools_create_pws(pw_pools, mgrid_rspace)
 
-      CALL pw_pools_create_pws(pw_pools, mgrid_gspace)
+      direct_l1 = (gridlevel_info%ngrid_levels > 1) .AND. (interp_kind == pw_interp) .AND. &
+                  ASSOCIATED(rho_gspace%pw_grid, pw_pools(1)%pool%pw_grid)
+      IF (direct_l1) THEN
+         ALLOCATE (mgrid_gspace(gridlevel_info%ngrid_levels))
+         DO igrid_level = 2, gridlevel_info%ngrid_levels
+            CALL pw_pools(igrid_level)%pool%create_pw(mgrid_gspace(igrid_level))
+         END DO
+      ELSE
+         CALL pw_pools_create_pws(pw_pools, mgrid_gspace)
+      END IF
 
       IF (gridlevel_info%ngrid_levels == 1) THEN
          CALL transfer_rs2pw(rs_rho(1), rho)
@@ -106,12 +116,21 @@ CONTAINS
          ! we want both rho and rho_gspace, the latter for Hartree and co-workers.
          SELECT CASE (interp_kind)
          CASE (pw_interp)
-            CALL pw_zero(rho_gspace)
-            DO igrid_level = 1, gridlevel_info%ngrid_levels
-               CALL pw_transfer(mgrid_rspace(igrid_level), &
-                                mgrid_gspace(igrid_level))
-               CALL pw_axpy(mgrid_gspace(igrid_level), rho_gspace)
-            END DO
+            IF (direct_l1) THEN
+               CALL pw_transfer(mgrid_rspace(1), rho_gspace)
+               DO igrid_level = 2, gridlevel_info%ngrid_levels
+                  CALL pw_transfer(mgrid_rspace(igrid_level), &
+                                   mgrid_gspace(igrid_level))
+                  CALL pw_axpy(mgrid_gspace(igrid_level), rho_gspace)
+               END DO
+            ELSE
+               CALL pw_zero(rho_gspace)
+               DO igrid_level = 1, gridlevel_info%ngrid_levels
+                  CALL pw_transfer(mgrid_rspace(igrid_level), &
+                                   mgrid_gspace(igrid_level))
+                  CALL pw_axpy(mgrid_gspace(igrid_level), rho_gspace)
+               END DO
+            END IF
             CALL pw_transfer(rho_gspace, rho)
          CASE (spline3_pbc_interp)
             DO igrid_level = gridlevel_info%ngrid_levels, 2, -1
@@ -129,7 +148,14 @@ CONTAINS
       END IF
 
       ! *** give back the pw multi-grids
-      CALL pw_pools_give_back_pws(pw_pools, mgrid_gspace)
+      IF (direct_l1) THEN
+         DO igrid_level = 2, gridlevel_info%ngrid_levels
+            CALL pw_pools(igrid_level)%pool%give_back_pw(mgrid_gspace(igrid_level))
+         END DO
+         DEALLOCATE (mgrid_gspace)
+      ELSE
+         CALL pw_pools_give_back_pws(pw_pools, mgrid_gspace)
+      END IF
       CALL pw_pools_give_back_pws(pw_pools, mgrid_rspace)
       CALL timestop(handle)
 

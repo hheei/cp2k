@@ -845,12 +845,12 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_mixed_periodic_vacuum'
 
-      INTEGER                                            :: data_size, handle, j, n_contacts, &
+      INTEGER                                            :: data_size, handle, ig, j, n_contacts, &
                                                             n_tiles_tot, ng, nt, nt_tot, outp_unit
       INTEGER(KIND=int_8)                                :: ngpts
       LOGICAL                                            :: need_Bxv, use_density_g
       REAL(dp)                                           :: cstr_error, ehartree, ehartree_rho, &
-                                                            ehartree_rho_cstr, eta, g_avg
+                                                            ehartree_rho_cstr, eta, eta_shift, g_avg
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_new, lambda_newNeta, v_D, w
       REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_new1D
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -895,10 +895,18 @@ CONTAINS
       ng = SIZE(pw_grid%gsq)
       CALL pw_pool%create_pw(v_gs)
       IF (use_density_g) THEN
-         v_gs%array(1:ng) = density_g%array(1:ng)*green%influence_fn%array(1:ng)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_gs, density_g, green, ng) PRIVATE(ig)
+         DO ig = 1, ng
+            v_gs%array(ig) = density_g%array(ig)*green%influence_fn%array(ig)
+         END DO
+!$OMP END PARALLEL DO
       ELSE
          CALL pw_transfer(density, v_gs)
-         v_gs%array(1:ng) = v_gs%array(1:ng)*green%influence_fn%array(1:ng)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_gs, green, ng) PRIVATE(ig)
+         DO ig = 1, ng
+            v_gs%array(ig) = v_gs%array(ig)*green%influence_fn%array(ig)
+         END DO
+!$OMP END PARALLEL DO
       END IF
       CALL pw_transfer(v_gs, v_new)
       CALL pw_pool%give_back_pw(v_gs)
@@ -925,11 +933,16 @@ CONTAINS
       eta = lambda_newNeta(n_tiles_tot + 1)
 
 ! v_new = v_free - (\Delta^-1 B^t) * \lambda + 1 * \eta / ngpts
+      eta_shift = eta/ngpts
       IF (data_size /= 0) THEN
          CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
                     lambda_new, 1, 1.0_dp, v_new1D, 1)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_new1D, data_size, eta_shift) PRIVATE(ig)
+         DO ig = 1, data_size
+            v_new1D(ig) = v_new1D(ig) + eta_shift
+         END DO
+!$OMP END PARALLEL DO
       END IF
-      v_new%array = v_new%array + eta/ngpts
 
 ! defer cstr_charge = B^t * \lambda until requested (e.g. cube print)
       IF (.NOT. ALLOCATED(ps_implicit_env%latest_lambda)) THEN
@@ -996,8 +1009,7 @@ CONTAINS
       END IF
 
       IF (PRESENT(electric_enthalpy)) electric_enthalpy = ps_implicit_env%electric_enthalpy
-! no dielectric, so no polarization contribution to the Hamiltonian
-      CALL pw_zero(ps_implicit_env%v_eps)
+! no dielectric: v_eps is zeroed once at creation and never written in vacuum
 
       CALL timestop(handle)
 
@@ -1453,14 +1465,14 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_mixed_vacuum'
 
-      INTEGER                                            :: data_size, handle, j, n_contacts, &
+      INTEGER                                            :: data_size, handle, ig, j, n_contacts, &
                                                             n_tiles_tot, neumann_directions, ng, &
                                                             nt, nt_tot, outp_unit
       INTEGER(KIND=int_8)                                :: ngpts
       LOGICAL                                            :: need_Bxv
       REAL(dp)                                           :: cstr_error, ehartree, ehartree_rho, &
-                                                            ehartree_rho_cstr, eta, g_avg, &
-                                                            vol_scfac
+                                                            ehartree_rho_cstr, eta, eta_shift, &
+                                                            g_avg, vol_scfac
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_new, lambda_newNeta, v_D, w
       REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_new1D
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -1519,7 +1531,11 @@ CONTAINS
       ng = SIZE(dct_pw_grid%gsq)
       CALL pw_pool_xpndd%create_pw(v_gs)
       CALL pw_transfer(density_xpndd, v_gs)
-      v_gs%array(1:ng) = v_gs%array(1:ng)*green%dct_influence_fn%array(1:ng)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_gs, green, ng) PRIVATE(ig)
+      DO ig = 1, ng
+         v_gs%array(ig) = v_gs%array(ig)*green%dct_influence_fn%array(ig)
+      END DO
+!$OMP END PARALLEL DO
       CALL pw_transfer(v_gs, v_new_xpndd)
       CALL pw_pool_xpndd%give_back_pw(v_gs)
 
@@ -1546,11 +1562,18 @@ CONTAINS
       eta = lambda_newNeta(n_tiles_tot + 1)
 
 ! v_new_xpndd = v_free - (\Delta_DCT^-1 B^t) * \lambda + 1 * \eta / ngpts
-      IF (data_size /= 0 .AND. n_tiles_tot > 0) THEN
-         CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
-                    lambda_new, 1, 1.0_dp, v_new1D, 1)
+      eta_shift = eta/ngpts
+      IF (data_size /= 0) THEN
+         IF (n_tiles_tot > 0) THEN
+            CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
+                       lambda_new, 1, 1.0_dp, v_new1D, 1)
+         END IF
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_new1D, data_size, eta_shift) PRIVATE(ig)
+         DO ig = 1, data_size
+            v_new1D(ig) = v_new1D(ig) + eta_shift
+         END DO
+!$OMP END PARALLEL DO
       END IF
-      v_new_xpndd%array = v_new_xpndd%array + eta/ngpts
 
 ! shrink potential back to the original grid
       CALL pw_shrink(neumann_directions, dct_env%dests_shrink, dct_env%srcs_shrink, &
@@ -1624,8 +1647,7 @@ CONTAINS
       END IF
 
       IF (PRESENT(electric_enthalpy)) electric_enthalpy = ps_implicit_env%electric_enthalpy
-! no dielectric, so no polarization contribution to the Hamiltonian
-      CALL pw_zero(ps_implicit_env%v_eps)
+! no dielectric: v_eps is zeroed once at creation and never written in vacuum
 
       CALL pw_pool_xpndd%give_back_pw(density_xpndd)
       CALL pw_pool_xpndd%give_back_pw(v_new_xpndd)
