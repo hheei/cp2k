@@ -411,8 +411,9 @@ void cp2k_mlir_xc_gga_x_optb86b_unpol_fast(
     unsigned any_ok = 0, all_ok = 1;
     for (int l = 0; l < kXcTile; ++l) {
       const double r = rp[l], s = sp[l];
+      /* LibXC 7.0.0 work_gga_inc.c compares sigma against sigma_threshold^2 = 1e-40 */
       const unsigned ok = static_cast<unsigned>(
-          (r > 1e-15) & (r < 1e50) & (s > 1e-20) & (s <= 1e60));
+          (r > 2e-15) & (r < 1e50) & (s > 1e-40) & (s <= 1e60));
       r_buf[l] = ok ? r : 1.0;
       s_buf[l] = ok ? s : 1.0;
       ok_arr[l] = static_cast<uint8_t>(ok);

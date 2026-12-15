@@ -302,12 +302,13 @@ int main(void) {
   /* 3. Per-k1-plane fused masked cxy<->grid across wrapped & aliased grids +
    * adjointness */
   double max_fg_err = 0.0, max_adj_fg = 0.0;
-  const int grid_cases[3][3] = {
+  const int grid_cases[4][3] = {
       {20, 2, 11},  /* heavy periodic x-wrap (cmax=11 on 20^3) */
       {25, 3, 11},  /* odd grid periodic wrap + kg1==kg2 aliasing! */
       {48, 20, 12}, /* non-wrapping varied spans */
+      {64, 30, 20}, /* >=32 contiguous spans exercising 2*vf + rem>=vf + tail */
   };
-  for (int gc = 0; gc < 3; ++gc) {
+  for (int gc = 0; gc < 4; ++gc) {
     int gn = grid_cases[gc][0], ctr = grid_cases[gc][1],
         cmax = grid_cases[gc][2];
     int stride = 2 * cmax + 1, pl = gn * gn, gtot = gn * gn * gn;
@@ -373,6 +374,7 @@ int main(void) {
           lp, polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax, stride, gn,
           (int64_t)kg1 * pl, (int64_t)kg2 * pl, g_in, cxy_mlr));
       for (int i = 0; i < cxy_len; ++i) {
+        assert(isfinite(cxy_ref[i]) && isfinite(cxy_mlr[i]));
         double e = fabs(cxy_ref[i] - cxy_mlr[i]);
         if (e > max_fg_err)
           max_fg_err = e;
@@ -398,6 +400,7 @@ int main(void) {
             lp, cxy_in, polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax,
             stride, gn, (int64_t)kg1 * pl, (int64_t)kg2 * pl, g_mlr));
         for (int i = 0; i < gtot; ++i) {
+          assert(isfinite(g_ref[i]) && isfinite(g_mlr[i]));
           double e = fabs(g_ref[i] - g_mlr[i]);
           if (e > max_fg_err)
             max_fg_err = e;
@@ -421,6 +424,7 @@ int main(void) {
               int idx = ly * lp1 * 2 + lx * 2 + s;
               rhs += cxy_in[idx] * cxy_mlr[idx];
             }
+        assert(isfinite(lhs) && isfinite(rhs));
         double ae = fabs(lhs - rhs);
         if (ae > max_adj_fg)
           max_adj_fg = ae;

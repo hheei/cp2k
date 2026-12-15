@@ -258,6 +258,10 @@ static void test_size(int64_t n) {
 }
 
 #ifdef HAVE_LIBXC
+int cp2k_libxc_is_checked_unpol(const void *func_ptr, const int expected_id);
+void *cp2k_libxc_create_checked_unpol(const int func_id);
+void cp2k_libxc_destroy(void *func_ptr);
+
 static void cb_lda_exc_vxc(const void *f, size_t np, const double *rho,
                            double *zk, double *vrho) {
   xc_lda_exc_vxc((const xc_func_type *)f, np, rho, zk, vrho);
@@ -267,6 +271,59 @@ static void cb_gga_exc_vxc(const void *f, size_t np, const double *rho,
                            const double *sigma, double *zk, double *vrho,
                            double *vsigma) {
   xc_gga_exc_vxc((const xc_func_type *)f, np, rho, sigma, zk, vrho, vsigma);
+}
+
+static void test_libxc_checked_unpol_gating(void) {
+  if (cp2k_libxc_create_checked_unpol(1) != NULL ||
+      cp2k_libxc_create_checked_unpol(101) != NULL) {
+    fprintf(stderr, "FAIL: unexpected ID accepted by checked_unpol\n");
+    exit(1);
+  }
+  void *f12 = cp2k_libxc_create_checked_unpol(12);
+  void *f171 = cp2k_libxc_create_checked_unpol(171);
+  if (!f12 || !f171 || !cp2k_libxc_is_checked_unpol(f12, 12) ||
+      !cp2k_libxc_is_checked_unpol(f171, 171) ||
+      cp2k_libxc_is_checked_unpol(f12, 171)) {
+    fprintf(stderr, "FAIL: valid checked_unpol handle rejected\n");
+    exit(1);
+  }
+  cp2k_libxc_destroy(f12);
+  cp2k_libxc_destroy(f171);
+
+  xc_func_type fp;
+  if (xc_func_init(&fp, 12, XC_POLARIZED) != 0 ||
+      cp2k_libxc_is_checked_unpol(&fp, 12) != 0) {
+    fprintf(stderr, "FAIL: polarized handle accepted by checked_unpol\n");
+    exit(1);
+  }
+  xc_func_end(&fp);
+
+  xc_func_type fu;
+  if (xc_func_init(&fu, 171, XC_UNPOLARIZED) != 0 ||
+      cp2k_libxc_is_checked_unpol(&fu, 171) != 1) {
+    fprintf(stderr, "FAIL: unpol 171 init failed\n");
+    exit(1);
+  }
+  double orig_dens = fu.dens_threshold, orig_sig = fu.sigma_threshold;
+  fu.dens_threshold = 1e-12;
+  if (cp2k_libxc_is_checked_unpol(&fu, 171) != 0) {
+    fprintf(stderr, "FAIL: modified dens_threshold accepted\n");
+    exit(1);
+  }
+  fu.dens_threshold = orig_dens;
+  fu.sigma_threshold = 1e-18;
+  if (cp2k_libxc_is_checked_unpol(&fu, 171) != 0) {
+    fprintf(stderr, "FAIL: modified sigma_threshold accepted\n");
+    exit(1);
+  }
+  fu.sigma_threshold = orig_sig;
+  double bad_p[3] = {0.1, 0.1, 0.8};
+  xc_func_set_ext_params(&fu, bad_p);
+  if (cp2k_libxc_is_checked_unpol(&fu, 171) != 0) {
+    fprintf(stderr, "FAIL: non-default ext_params accepted\n");
+    exit(1);
+  }
+  xc_func_end(&fu);
 }
 
 static void test_libxc_mlir_fast(void) {
@@ -383,6 +440,7 @@ static void test_libxc_mlir_fast(void) {
   xc_func_end(&f_gga);
 
   /* Unpolarized (RKS) fast paths vs LibXC 7.0.0 */
+  test_libxc_checked_unpol_gating();
   xc_func_type f_lda_u, f_gga_u;
   if (xc_func_init(&f_lda_u, 12, XC_UNPOLARIZED) != 0 ||
       xc_func_init(&f_gga_u, 171, XC_UNPOLARIZED) != 0) {
@@ -403,14 +461,25 @@ static void test_libxc_mlir_fast(void) {
            *vs_r = calloc(sz, sizeof(double));
 
     for (size_t i = 0; i < np; ++i) {
-      if (np >= 256 && i >= 64 && i < 128) {
+      if (np >= 256 && i < 64) {
+        /* All-valid 64-lane interior tile (zero rejected lanes, incl. (1e-6, 1e-25)) */
+        if (i == 0) {
+          rho[i] = 1e-6;
+          sig[i] = 1e-25;
+        } else {
+          double u1 = (double)i / 64.0;
+          double r_tot = pow(10.0, -9.0 + 11.0 * u1);
+          rho[i] = r_tot;
+          sig[i] = pow(r_tot, 8.0 / 3.0) * (0.05 + 2.0 * u1);
+        }
+      } else if (np >= 256 && i >= 64 && i < 128) {
         /* Pure vacuum 64-pt tile */
         rho[i] = 1e-20;
         sig[i] = 0.0;
       } else if (i % 19 == 0) {
-        /* Near dens_thr / below sigma_thr edge */
+        /* Near dens_thr / low sigma edge */
         rho[i] = 1.0001e-15;
-        sig[i] = 1e-22;
+        sig[i] = 1e-30;
       } else if (i % 19 == 1) {
         /* Below dens_thr edge */
         rho[i] = 0.999e-15;
@@ -420,15 +489,19 @@ static void test_libxc_mlir_fast(void) {
         rho[i] = 1e-7;
         sig[i] = 1e8;
       } else if (i % 19 == 3) {
-        /* Just above sigma_thr */
-        rho[i] = 1e-4;
-        sig[i] = 1.5e-20;
+        /* Squared sigma_thr interior check: (1e-6, 1e-25) */
+        rho[i] = 1e-6;
+        sig[i] = 1e-25;
+      } else if (i % 19 == 4) {
+        /* Zero sigma */
+        rho[i] = 1e-3;
+        sig[i] = 0.0;
       } else {
         uint64_t h =
             (uint64_t)(i + 1) * 6364136223846793005ULL + 1442695040888963407ULL;
         double u1 = (double)((h >> 11) & 0xFFFFULL) / 65536.0;
         double u3 = (double)((h >> 43) & 0xFFFFULL) / 65536.0;
-        double r_tot = pow(10.0, -12.0 + 14.0 * u1);
+        double r_tot = pow(10.0, -16.0 + 18.0 * u1);
         rho[i] = r_tot;
         sig[i] = pow(r_tot, 8.0 / 3.0) * (0.01 + 5.0 * u3);
       }
@@ -438,6 +511,12 @@ static void test_libxc_mlir_fast(void) {
     cp2k_mlir_xc_lda_c_pw_unpol_fast(&f_lda_u, np, rho, zk_g, vr_g,
                                      cb_lda_exc_vxc);
     for (size_t i = 0; i < np; ++i) {
+      if (!isfinite(zk_g[i]) || !isfinite(zk_r[i]) || !isfinite(vr_g[i]) ||
+          !isfinite(vr_r[i])) {
+        fprintf(stderr, "FAIL [lda_c_pw_unpol]: non-finite at np=%zu i=%zu\n",
+                np, i);
+        exit(1);
+      }
       double a0 = fabs(zk_g[i] - zk_r[i]);
       double a1 = fabs(vr_g[i] - vr_r[i]);
       double e0 = a0 / (fabs(zk_r[i]) + 1e-2);
@@ -459,6 +538,13 @@ static void test_libxc_mlir_fast(void) {
     cp2k_mlir_xc_gga_x_optb86b_unpol_fast(&f_gga_u, np, rho, sig, zk_g, vr_g,
                                           vs_g, cb_gga_exc_vxc);
     for (size_t i = 0; i < np; ++i) {
+      if (!isfinite(zk_g[i]) || !isfinite(zk_r[i]) || !isfinite(vr_g[i]) ||
+          !isfinite(vr_r[i]) || !isfinite(vs_g[i]) || !isfinite(vs_r[i])) {
+        fprintf(stderr,
+                "FAIL [gga_x_optb86b_unpol]: non-finite at np=%zu i=%zu\n", np,
+                i);
+        exit(1);
+      }
       double e0 = fabs(zk_g[i] - zk_r[i]) / (fabs(zk_r[i]) + 1e-30);
       double e1 = fabs(vr_g[i] - vr_r[i]) / (fabs(vr_r[i]) + 1e-30);
       double e2 = fabs(vs_g[i] - vs_r[i]) / (fabs(vs_r[i]) + 1e-30);

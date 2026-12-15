@@ -89,8 +89,14 @@ done
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_vdw_legality"
 
 # XC GGA + LibXC
+XC_LIBXC_OBJ=()
+if [[ ${#HAVE_LIBXC_FLAG[@]} -gt 0 ]]; then
+  "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__LIBXC -D__MLIR -c \
+    "$SRC_DIR/xc/xc_libxc_kernels.c" -o "$BIN_DIR/xc_libxc_kernels.o"
+  XC_LIBXC_OBJ=("$BIN_DIR/xc_libxc_kernels.o")
+fi
 "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" "${HAVE_LIBXC_FLAG[@]}" \
-  "$MLIR_DIR/tests/test_xc_gga_legality.c" "$BIN_DIR/xc_gga_ops.o" \
+  "$MLIR_DIR/tests/test_xc_gga_legality.c" "$BIN_DIR/xc_gga_ops.o" "${XC_LIBXC_OBJ[@]}" \
   "$IR_DIR/xc_gga_kernels_mlir.o" "$IR_DIR/xc_libxc_kernels_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ "${LIBXC_LINK[@]}" -lm -o "$BIN_DIR/test_xc_gga_legality"
 

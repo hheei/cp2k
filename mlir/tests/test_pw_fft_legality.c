@@ -13,6 +13,7 @@
 
 #include <fftw3.h>
 #include <math.h>
+#include <omp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -590,6 +591,55 @@ static void test_derive_and_boxes(void) {
         if (d > e3)
           e3 = d;
       }
+
+  /* Test copy_3d_box_dp: unequal strides/origins, sentinel border, empty boxes,
+   * nz < threads, and 1T/2T/4T Z-split */
+  const int nxd = 19, nyd = 15, nzd = 12;
+  double *cdst = (double *)malloc((size_t)(nxd * nyd * nzd) * sizeof(double));
+  const int bzs[3] = {5, 2, 1};
+  const int nts[3] = {1, 2, 4};
+  for (int ib = 0; ib < 3; ++ib) {
+    int bz = bzs[ib];
+    for (int it = 0; it < 3; ++it) {
+      for (int i = 0; i < nxd * nyd * nzd; ++i)
+        cdst[i] = 77.0;
+      /* Empty-box no-ops must leave sentinels untouched */
+      cp2k_mlir_copy_3d_box_dp(src, nx, ny, 3, 2, 1, cdst, nxd, nyd, 1, 4, 2, 0,
+                               7, bz);
+      cp2k_mlir_copy_3d_box_dp(src, nx, ny, 3, 2, 1, cdst, nxd, nyd, 1, 4, 2, 9,
+                               0, bz);
+      cp2k_mlir_copy_3d_box_dp(src, nx, ny, 3, 2, 1, cdst, nxd, nyd, 1, 4, 2, 9,
+                               7, 0);
+      int req_t = nts[it];
+#pragma omp parallel num_threads(req_t)
+      {
+        int nt = omp_get_num_threads();
+        if (bz < nt)
+          nt = bz;
+        int tid = omp_get_thread_num();
+        if (tid < nt) {
+          int zlo = (bz * tid) / nt;
+          int zhi = (bz * (tid + 1)) / nt;
+          cp2k_mlir_copy_3d_box_dp(src, nx, ny, 3, 2, 1 + zlo, cdst, nxd, nyd,
+                                   1, 4, 2 + zlo, 9, 7, zhi - zlo);
+        }
+      }
+      for (int z = 0; z < nzd; ++z)
+        for (int y = 0; y < nyd; ++y)
+          for (int x = 0; x < nxd; ++x) {
+            int di = (z * nyd + y) * nxd + x;
+            int in_b = (x >= 1 && x < 10 && y >= 4 && y < 11 && z >= 2 &&
+                        z < 2 + bz);
+            double exp_v =
+                in_b ? src[((1 + z - 2) * ny + (2 + y - 4)) * nx + (3 + x - 1)]
+                     : 77.0;
+            double d = fabs(cdst[di] - exp_v);
+            if (d > e3)
+              e3 = d;
+          }
+    }
+  }
+  free(cdst);
 
   printf("[MLIR Derive & 3D Box/Halo Kernels    ] gvec=%.3e | strided=%.3e | "
          "box=%.3e\n",
