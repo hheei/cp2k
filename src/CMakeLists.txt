@@ -1604,7 +1604,11 @@ set(CP2K_MLIR_SRCS_CPP
     ot/ot_distributed_ops.cpp
     ot/ot_preconditioner.cpp
     ot/ot_minimizer.cpp
-    ot/ot_c_api.cpp)
+    ot/ot_c_api.cpp
+    pw/pw_fft_plan.cpp
+    pw/pw_fft_exec.cpp
+    pw/pw_ops.cpp
+    pw/pw_c_api.cpp)
 if(CP2K_USE_MLIR_PILOT)
   list(APPEND CP2K_SRCS_CPP ${CP2K_MLIR_SRCS_CPP})
   set_source_files_properties(
@@ -1928,6 +1932,7 @@ target_compile_definitions(
     $<$<BOOL:${CP2K_USE_TREXIO}>:__TREXIO>
     $<$<BOOL:${CP2K_USE_GREENX}>:__GREENX>
     $<$<OR:$<BOOL:${CP2K_USE_FFTW3_}>,$<BOOL:${CP2K_USE_FFTW3_MKL_}>>:__FFTW3>
+    $<$<AND:$<BOOL:${CP2K_USE_FFTW3_}>,$<OR:$<BOOL:${CP2K_ENABLE_FFTW3_OPENMP_SUPPORT}>,$<BOOL:${CP2K_ENABLE_FFTW3_THREADS_SUPPORT}>>>:CP2K_PW_HAVE_FFTW_THREADS>
     $<$<BOOL:${CP2K_USE_LIBINT2}>:__LIBINT>
     $<$<BOOL:${CP2K_USE_LIBGINT}>:__LIBGINT>
     $<$<BOOL:${CP2K_USE_LIBFCI}>:__LIBFCI>

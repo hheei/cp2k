@@ -40,7 +40,7 @@
 #endif
 
 #if defined(__MLIR_PILOT)
-#include "cp2k_mlir_pw.h"
+#include "cp2k_pw_c_api.h"
 #endif
 
 /*******************************************************************************
