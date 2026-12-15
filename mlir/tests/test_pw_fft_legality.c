@@ -1328,6 +1328,82 @@ cleanup:
   free_sim_grid(&g_half);
 }
 
+static void test_pair_scatter_store_empty_ngpts(void) {
+  /* Verify ngpts == 0 rank with nrays_self_full > 0 still agrees (returns 1)
+   * and zeroes z_rays cleanly without touching rho_g1/rho_g2 or OOB. */
+  const int nx = 12, ny = 10, nz = 8;
+  sim_grid_t g;
+  build_sim_grid(&g, 25, nx, ny, nz, PW_FULLSPACE, 0, 1, 0);
+  /* Rebuild rank 0 plan with ngpts = 0 while keeping its full rays intact */
+  g.ngpts[0] = 0;
+  g.handles[0] = cp2k_mlir_pw_plan_ensure(
+      2500, nx, ny, nz, g.x_cnt[0], NP, 0, g.max_nray, g.yzp, g.nyzray,
+      g.x_start, g.x_cnt, PW_FULLSPACE, 0, 0, NULL, 1, 0, &g.is_half[0]);
+  if (g.handles[0] < 0) {
+    fprintf(stderr, "FAIL [empty_ngpts]: plan_ensure returned -1\n");
+    exit(1);
+  }
+  /* First pollute z_rays on rank 0 via pair_yz_fw_pack + ray_x_fw_store */
+  double *ra[NP], *rb[NP], *da[NP], *db[NP];
+  for (int ip = 0; ip < NP; ip++) {
+    int64_t np_loc = (int64_t)g.x_cnt[ip] * ny * nz;
+    ra[ip] = (double *)malloc((size_t)(np_loc > 0 ? np_loc : 1) * sizeof(double));
+    rb[ip] = (double *)malloc((size_t)(np_loc > 0 ? np_loc : 1) * sizeof(double));
+    da[ip] = (double *)calloc((size_t)(np_loc > 0 ? np_loc : 1), sizeof(double));
+    db[ip] = (double *)calloc((size_t)(np_loc > 0 ? np_loc : 1), sizeof(double));
+    for (int64_t i = 0; i < np_loc; i++) {
+      ra[ip][i] = 3.5 + 0.01 * (double)i;
+      rb[ip][i] = -2.25 + 0.02 * (double)i;
+    }
+    cp2k_mlir_pw_pair_yz_fw_pack(g.handles[ip], ra[ip], rb[ip], 1.0, 1.0);
+  }
+  sim_alltoallv(&g, 0, 0);
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_ray_x_fw_store(g.handles[ip], 1.0 / (double)(nx * ny * nz));
+
+  /* Now call pair_scatter_store on all ranks: rank 0 has ngpts=0, NULL ptrs;
+   * other ranks pass zero spectra. All ranks must return 1 and produce 0.0. */
+  for (int ip = 0; ip < NP; ip++) {
+    int32_t ng = g.ngpts[ip];
+    double *zbuf = (ng > 0) ? (double *)calloc((size_t)(2 * ng), sizeof(double))
+                            : NULL;
+    int32_t ok = cp2k_mlir_pw_pair_scatter_store(g.handles[ip], zbuf, zbuf);
+    free(zbuf);
+    if (ok != 1) {
+      fprintf(stderr, "FAIL [empty_ngpts]: rank %d returned %d (expected 1)\n",
+              ip, ok);
+      exit(1);
+    }
+    cp2k_mlir_pw_ray_x_bw_from_store(g.handles[ip]);
+  }
+  sim_alltoallv(&g, 0, 1);
+  double max_v = 0.0;
+  for (int ip = 0; ip < NP; ip++) {
+    cp2k_mlir_pw_pair_yz_bw_unpack(g.handles[ip], da[ip], db[ip], 0);
+    int64_t np_loc = (int64_t)g.x_cnt[ip] * ny * nz;
+    for (int64_t i = 0; i < np_loc; i++) {
+      if (!isfinite(da[ip][i]) || !isfinite(db[ip][i])) {
+        fprintf(stderr, "FAIL [empty_ngpts]: non-finite output\n");
+        exit(1);
+      }
+      max_v = fmax(max_v, fmax(fabs(da[ip][i]), fabs(db[ip][i])));
+    }
+  }
+  if (max_v > 0.0) {
+    fprintf(stderr, "FAIL [empty_ngpts]: stale z_rays not zeroed (%.3e)\n",
+            max_v);
+    exit(1);
+  }
+  printf("[PAIR_SCATTER ngpts==0 empty rank      ] ok=1 | max_v=%.3e\n", max_v);
+  for (int ip = 0; ip < NP; ip++) {
+    free(ra[ip]);
+    free(rb[ip]);
+    free(da[ip]);
+    free(db[ip]);
+  }
+  free_sim_grid(&g);
+}
+
 int main(void) {
   test_real_case("HALFSPACE even 16x16x18 (sph=0)", 1, 16, 16, 18, PW_HALFSPACE,
                  0, 1, 1);
@@ -1373,6 +1449,7 @@ int main(void) {
                           1, 1);
   test_pair_scatter_store("PAIR_SCATTER unpaired fallback", 24, 16, 16, 18, 0,
                           0);
+  test_pair_scatter_store_empty_ngpts();
   test_derive_and_boxes();
   test_pw_copy_pack_kernels();
   test_pw_axpy_and_gidx();

@@ -107,7 +107,8 @@ CONTAINS
 
       CALL fft_get_config(a2a_sgl=a2a_sgl)
       mixed_periodic_vacuum = (params%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .AND. &
-                              (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl)
+                              (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl) .AND. &
+                              implicit_vacuum_enabled()
    END FUNCTION mixed_periodic_vacuum
 
 ! **************************************************************************************************

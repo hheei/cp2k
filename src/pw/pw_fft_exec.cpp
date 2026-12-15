@@ -1058,6 +1058,10 @@ int32_t pair_scatter_store(PwPlan &p, const double *rho_g1,
     return 1;
   p.z_rays.ensure(static_cast<size_t>(n_pts));
   double *dst = p.z_rays.as_double();
+  if (p.ngpts <= 0 || p.full_sym_pos.empty()) {
+    std::memset(dst, 0, static_cast<size_t>(n_pts) * 2U * sizeof(double));
+    return 1;
+  }
   const int32_t *pos = p.full_sym_pos.data();
   const int32_t *neg = p.full_sym_neg.data();
   if (p.full_sym_all_present) {

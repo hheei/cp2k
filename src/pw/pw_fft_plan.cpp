@@ -103,8 +103,11 @@ void build_gspace_maps(PwPlan &p, int32_t ngpts, const int32_t *g_hat,
                        const std::vector<int32_t> &self_yz_to_full,
                        const std::vector<int32_t> &self_yz_to_half) {
   if (ngpts <= 0 || g_hat == nullptr) {
-    if (!p.is_half && p.nrays_self_full > 0)
-      p.full_conj_ok = false;
+    if (!p.is_half && p.full_conj_ok) {
+      p.full_sym_pos.clear();
+      p.full_sym_neg.clear();
+      p.full_sym_all_present = false;
+    }
     return;
   }
   const int32_t nx = p.nx, ny = p.ny, nz = p.nz, nz_h = p.nz_h;
