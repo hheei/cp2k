@@ -215,11 +215,13 @@ def _emit_plane_j_loop(
         [ir.Value, ir.Value, Sequence[ir.Value], ir.Value, Optional[ir.Value], Any], ir.Value
     ],
     on_j_finish: Callable[[ir.Value, ir.Value, ir.Value, ir.Value, Any], ir.Value],
+    unroll_2x: bool = False,
 ) -> ir.Value:
     """Shared per-k1-plane j-loop + periodic x-wrap while-loop + unmasked main / masked tail."""
     c0 = ctx.consts.index(0)
     c1 = ctx.consts.index(1)
     cvf = ctx.consts.index(ctx.vf)
+    c2vf = ctx.consts.index(2 * ctx.vf) if unroll_2x else None
     nj = arith.SubIOp(c1, ctx.jstart).result
 
     def _j_body(ji: ir.Value, outer_cur: ir.Value) -> List[ir.Value]:
@@ -248,6 +250,47 @@ def _emit_plane_j_loop(
             span = arith.AddIOp(arith.SubIOp(istop, ist).result, c1).result
             ig = arith.IndexCastOp(index(), tensor.ExtractOp(ctx.mapx, [isc]).result).result
             go = [arith.AddIOp(b, ig).result for b in gb]
+            if unroll_2x:
+                assert c2vf is not None
+                rem2 = arith.RemSIOp(span, c2vf).result
+                n_vec2 = arith.SubIOp(span, rem2).result
+
+                def _body_2x(idx: ir.Value, cur: ir.Value) -> List[ir.Value]:
+                    s1 = on_chunk(cur, arith.AddIOp(isc, idx).result, go, idx, None, j_state)
+                    idx2 = arith.AddIOp(idx, cvf).result
+                    s2 = on_chunk(s1, arith.AddIOp(isc, idx2).result, go, idx2, None, j_state)
+                    return [s2]
+
+                (after_main,) = emit_for(c0, n_vec2, c2vf, [seg_cur], _body_2x)
+                after_mid, tail_off, rem_tail = emit_if(
+                    arith.CmpIOp(arith.CmpIPredicate.sge, rem2, cvf).result,
+                    [seg_cur.type, index(), index()],
+                    lambda: [
+                        on_chunk(
+                            after_main, arith.AddIOp(isc, n_vec2).result, go, n_vec2, None, j_state
+                        ),
+                        arith.AddIOp(n_vec2, cvf).result,
+                        arith.SubIOp(rem2, cvf).result,
+                    ],
+                    lambda: [after_main, n_vec2, rem2],
+                )
+                (after_tail,) = emit_if(
+                    arith.CmpIOp(arith.CmpIPredicate.sgt, rem_tail, c0).result,
+                    [seg_cur.type],
+                    lambda: [
+                        on_chunk(
+                            after_mid,
+                            arith.AddIOp(isc, tail_off).result,
+                            go,
+                            tail_off,
+                            rem_tail,
+                            j_state,
+                        )
+                    ],
+                    lambda: [after_mid],
+                )
+                return [arith.AddIOp(istop, c1).result, after_tail]
+
             rem = arith.RemSIOp(span, cvf).result
             n_vec = arith.SubIOp(span, rem).result
 
@@ -555,8 +598,11 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
     tg1d = tensor_t(GRID_MAX_1D)
     ti32 = tensor_t(MAX_1D, elem=i32())
     tv, tdyn = tensor_t(vf), tensor_t(DYN)
+    t_acc_row = tensor_t(4, vf)
+    use_int16 = 2 <= lp <= 5
     args = [t1d, t1d, ti32, ti32, ti32, ti32, index(), index(), index(), index(), index(), index(), tg1d, t_cxy]
     m_p, m_g, m_acc, m_c = map_proj(3, [0, 2]), map_proj(3, [1, 2]), map_id(3), map_proj(3, [0, 1])
+    m_p1d, m_g2d, m_acc2d = map_proj(2, [1]), map_id(2), map_id(2)
 
     with emit_func(f"mlir_grid_plane_int_lp{lp}", args, [t_cxy], pattern="grid_masked_red") as (entry, a):
         polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax, pol_stride, nx, p0_off, p1_off, grid, cxy = a
@@ -585,15 +631,32 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
                     tv,
                 )
 
+            g_slices = [
+                _slice_or_pad(grid, arith.AddIOp(go[k], x_off).result) for k in range(4)
+            ]
+            g_view = _emit_virtual_view(g_slices, None, consts)
+            if use_int16:
+                cur = acc_in
+                for l in range(lp1):
+                    p_l = _slice_or_pad(
+                        polx, px_base if l == 0 else arith.AddIOp(poffs[l], px_base).result
+                    )
+                    acc_l = extract_slice(cur, [l, 0, 0], [1, 4, vf], t_acc_row)
+                    upd_l = emit_generic(
+                        [p_l, g_view],
+                        [acc_l],
+                        [m_p1d, m_g2d, m_acc2d],
+                        ["parallel", "parallel"],
+                        lambda pv, gv, acc: _fma_add(acc, pv, gv),
+                    )[0]
+                    cur = insert_slice(upd_l, cur, [l, 0, 0], [1, 4, vf])
+                return cur
+
             p_slices = [
                 _slice_or_pad(polx, px_base if l == 0 else arith.AddIOp(poffs[l], px_base).result)
                 for l in range(lp1)
             ]
-            g_slices = [
-                _slice_or_pad(grid, arith.AddIOp(go[k], x_off).result) for k in range(4)
-            ]
             p_view = _emit_virtual_view(p_slices, None, consts)
-            g_view = _emit_virtual_view(g_slices, None, consts)
             return emit_generic(
                 [p_view, g_view],
                 [acc_in],
@@ -630,6 +693,7 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
             on_j_init=_j_init,
             on_chunk=_chunk,
             on_j_finish=_j_finish,
+            unroll_2x=use_int16,
         )
         func.ReturnOp([cxy_out])
 
