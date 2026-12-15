@@ -6,6 +6,7 @@
 /*  - Region 1 (packed) + Region 2B (zero-pack in-place) vdW_energy_half      */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_mlir_vdw.h"
+#include "cp2k_mlir_common.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -23,51 +24,38 @@
 /* ============================================================================
  * 1. Runtime Attribution Controls
  * ============================================================================ */
-static int parse_env_int(const char *name, int def_val) {
-  const char *env = getenv(name);
-  if (env == NULL || env[0] == '\0')
-    return def_val;
-  if (strcmp(env, "false") == 0 || strcmp(env, "FALSE") == 0 ||
-      strcmp(env, "off") == 0)
-    return 0;
-  if (strcmp(env, "true") == 0 || strcmp(env, "TRUE") == 0 ||
-      strcmp(env, "on") == 0)
-    return 1;
-  return atoi(env);
-}
-
 int32_t cp2k_mlir_vdw_is_enabled(void) {
-  return parse_env_int("CP2K_MLIR_VDW", 1) != 0 ? 1 : 0;
+  return cp2k_mlir_parse_env_int("CP2K_MLIR_VDW", 1) != 0 ? 1 : 0;
 }
 
 int32_t cp2k_mlir_vdw_get_persist_ws(void) {
   if (!cp2k_mlir_vdw_is_enabled())
     return 0;
-  return parse_env_int("CP2K_VDW_PERSIST_WS", 1) != 0 ? 1 : 0;
+  return cp2k_mlir_parse_env_int("CP2K_VDW_PERSIST_WS", 1) != 0 ? 1 : 0;
 }
 
 int32_t cp2k_mlir_vdw_get_persist_thetas(void) {
   if (!cp2k_mlir_vdw_get_persist_ws())
     return 0;
-  return parse_env_int("CP2K_VDW_PERSIST_THETAS", 1) != 0 ? 1 : 0;
+  return cp2k_mlir_parse_env_int("CP2K_VDW_PERSIST_THETAS", 1) != 0 ? 1 : 0;
 }
 
 int32_t cp2k_mlir_vdw_get_batch(void) {
   if (!cp2k_mlir_vdw_is_enabled())
     return 1;
-  int b = parse_env_int("CP2K_VDW_BATCH", 8);
+  int b = cp2k_mlir_parse_env_int("CP2K_VDW_BATCH", 8);
   return (b == 8 || b == 4 || b == 1) ? b : 1;
 }
 
 int32_t cp2k_mlir_vdw_get_layout(int32_t batch) {
   if (!cp2k_mlir_vdw_is_enabled() || batch < 4)
     return 0;
-  return parse_env_int("CP2K_VDW_LAYOUT", 1) != 0 ? 1 : 0;
+  return cp2k_mlir_parse_env_int("CP2K_VDW_LAYOUT", 1) != 0 ? 1 : 0;
 }
 
 int32_t cp2k_mlir_vdw_get_nqs_pad(int32_t batch) {
   int def_pad = (batch == 8) ? 24 : 20;
-  int p = parse_env_int("CP2K_VDW_NQS_PAD", def_pad);
+  int p = cp2k_mlir_parse_env_int("CP2K_VDW_NQS_PAD", def_pad);
   return (p == 20 || p == 24) ? p : def_pad;
 }
 

@@ -16,6 +16,11 @@
 ! **************************************************************************************************
 MODULE xc
    #:include 'xc.fypp'
+#if defined(__MLIR_PILOT)
+   USE ISO_C_BINDING, ONLY: C_DOUBLE, &
+                            C_INT, &
+                            C_INT64_T
+#endif
    USE cp_array_utils, ONLY: cp_3d_r_cp_type
    USE cp_linked_list_xc_deriv, ONLY: cp_sll_xc_deriv_next, &
                                       cp_sll_xc_deriv_type
@@ -70,6 +75,9 @@ MODULE xc
                                xc_rho_set_type, &
                                xc_rho_set_update, xc_rho_set_recover_pw
    USE xc_util, ONLY: xc_pw_can_spin_pair, xc_pw_divergence, xc_pw_divergence_spin_paired, &
+#if defined(__MLIR_PILOT)
+                      xc_pw_divergence_spin_paired_fused, &
+#endif
                       xc_pw_laplace, xc_pw_smooth, xc_requires_tmp_g
 #include "../base/base_uses.f90"
 
@@ -86,6 +94,24 @@ MODULE xc
    CHARACTER(len=*), PARAMETER, PRIVATE :: gauxc_high_deriv_message = &
                                            "Response and kernel properties with GauXC/Skala require higher XC derivatives, "// &
                                       "which are not implemented. Use a native CP2K XC functional or disable the coupled XC kernel."
+
+#if defined(__MLIR_PILOT)
+   INTERFACE
+      FUNCTION cp2k_mlir_xc_is_enabled() RESULT(res) &
+         BIND(C, name="cp2k_mlir_xc_is_enabled")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_mlir_xc_is_enabled
+      SUBROUTINE cp2k_mlir_xc_post_div_scale_rks(n, drho_cutoff, dt, nt, dx, dy, dz) &
+         BIND(C, name="cp2k_mlir_xc_post_div_scale_rks")
+         IMPORT :: C_DOUBLE, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         REAL(KIND=C_DOUBLE), VALUE                         :: drho_cutoff
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: dt, nt
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: dx, dy, dz
+      END SUBROUTINE cp2k_mlir_xc_post_div_scale_rks
+   END INTERFACE
+#endif
 
 CONTAINS
 
@@ -158,9 +184,16 @@ CONTAINS
 !>      if any of the functionals is gradient corrected the full gradient is
 !>      added to the rho set
 ! **************************************************************************************************
+#if defined(__MLIR_PILOT)
+   SUBROUTINE xc_rho_set_and_dset_create(rho_set, deriv_set, deriv_order, &
+                                         rho_r, rho_g, tau, xc_section, pw_pool, &
+                                         weights, calc_potential, gs_vxc, &
+                                         drho_tot, skip_div_norm)
+#else
    SUBROUTINE xc_rho_set_and_dset_create(rho_set, deriv_set, deriv_order, &
                                          rho_r, rho_g, tau, xc_section, pw_pool, &
                                          weights, calc_potential, gs_vxc)
+#endif
 
       TYPE(xc_rho_set_type)                              :: rho_set
       TYPE(xc_derivative_set_type)                       :: deriv_set
@@ -172,11 +205,19 @@ CONTAINS
       TYPE(pw_r3d_rs_type), POINTER                      :: weights
       LOGICAL, INTENT(in)                                :: calc_potential
       LOGICAL, INTENT(in), OPTIONAL                      :: gs_vxc
+#if defined(__MLIR_PILOT)
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
+         INTENT(INOUT), OPTIONAL                         :: drho_tot
+      LOGICAL, INTENT(in), OPTIONAL                      :: skip_div_norm
+#endif
 
       CHARACTER(len=*), PARAMETER :: routineN = 'xc_rho_set_and_dset_create'
 
       INTEGER                                            :: handle, nspins
       LOGICAL                                            :: lsd, my_gs_vxc
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: my_skip_div_norm
+#endif
       TYPE(xc_derivative_type), POINTER                  :: deriv_att
       TYPE(cp_sll_xc_deriv_type), POINTER                :: pos
       TYPE(section_vals_type), POINTER                   :: xc_fun_sections
@@ -191,6 +232,10 @@ CONTAINS
       lsd = (nspins /= 1)
       my_gs_vxc = .FALSE.
       IF (PRESENT(gs_vxc)) my_gs_vxc = gs_vxc
+#if defined(__MLIR_PILOT)
+      my_skip_div_norm = .FALSE.
+      IF (PRESENT(skip_div_norm)) my_skip_div_norm = skip_div_norm
+#endif
 
       xc_fun_sections => section_vals_get_subs_vals(xc_section, "XC_FUNCTIONAL")
 
@@ -205,11 +250,19 @@ CONTAINS
                              tau_cutoff=section_get_rval(xc_section, "tau_cutoff"))
 
       ! Calculate density stuff, for example the gradient of rho, according to the functional needs
+#if defined(__MLIR_PILOT)
+      CALL xc_rho_set_update(rho_set, rho_r, rho_g, tau, &
+                             xc_functionals_get_needs(xc_fun_sections, lsd, calc_potential, gs_vxc=my_gs_vxc), &
+                             section_get_ival(xc_section, "XC_GRID%XC_DERIV"), &
+                             section_get_ival(xc_section, "XC_GRID%XC_SMOOTH_RHO"), &
+                             pw_pool, borrow_rho_r=my_gs_vxc, drho_tot=drho_tot)
+#else
       CALL xc_rho_set_update(rho_set, rho_r, rho_g, tau, &
                              xc_functionals_get_needs(xc_fun_sections, lsd, calc_potential, gs_vxc=my_gs_vxc), &
                              section_get_ival(xc_section, "XC_GRID%XC_DERIV"), &
                              section_get_ival(xc_section, "XC_GRID%XC_SMOOTH_RHO"), &
                              pw_pool, borrow_rho_r=my_gs_vxc)
+#endif
 
       ! Calculate values of the functional on the grid
       CALL xc_functionals_eval(xc_fun_sections, &
@@ -226,7 +279,11 @@ CONTAINS
          END DO
       END IF
 
+#if defined(__MLIR_PILOT)
+      IF (.NOT. my_skip_div_norm) CALL divide_by_norm_drho(deriv_set, rho_set, lsd)
+#else
       CALL divide_by_norm_drho(deriv_set, rho_set, lsd)
+#endif
 
       CALL timestop(handle)
 
@@ -514,6 +571,13 @@ CONTAINS
                                                             has_tau, lsd, use_virial, has_gradient, &
                                                             has_derivs, has_rho, dealloc_pw_to_deriv_rho, &
                                                             negated, my_gs_vxc, pair_div
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: mlir_xc_on, skip_div_norm, &
+                                                            uks_fused_done, rks_fused_done
+      REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         POINTER                                         :: norm_drhoa_ptr, norm_drhob_ptr
+      TYPE(xc_derivative_type), POINTER                  :: deriv_a, deriv_b, deriv_t
+#endif
       LOGICAL, DIMENSION(2)                              :: dealloc_pw_to_deriv_s, negated_s
       REAL(KIND=dp)                                      :: density_smooth_cut_range, drho_cutoff, &
                                                             rho_cutoff
@@ -555,11 +619,24 @@ CONTAINS
       npoints = (bo(2, 1) - bo(1, 1) + 1)*(bo(2, 2) - bo(1, 2) + 1)*(bo(2, 3) - bo(1, 3) + 1)
 
       ! calculate the potential derivatives
+#if defined(__MLIR_PILOT)
+      mlir_xc_on = (cp2k_mlir_xc_is_enabled() /= 0_C_INT)
+      skip_div_norm = mlir_xc_on .AND. (.NOT. use_virial) .AND. (.NOT. ASSOCIATED(weights))
+      uks_fused_done = .FALSE.
+      rks_fused_done = .FALSE.
+      CALL xc_rho_set_and_dset_create(rho_set=rho_set, deriv_set=deriv_set, &
+                                      deriv_order=1, rho_r=rho_r, rho_g=rho_g, tau=tau, &
+                                      xc_section=xc_section, &
+                                      pw_pool=pw_pool, weights=weights, &
+                                      calc_potential=.TRUE., gs_vxc=my_gs_vxc, &
+                                      drho_tot=drho_tot, skip_div_norm=skip_div_norm)
+#else
       CALL xc_rho_set_and_dset_create(rho_set=rho_set, deriv_set=deriv_set, &
                                       deriv_order=1, rho_r=rho_r, rho_g=rho_g, tau=tau, &
                                       xc_section=xc_section, &
                                       pw_pool=pw_pool, weights=weights, &
                                       calc_potential=.TRUE., gs_vxc=my_gs_vxc)
+#endif
 
       CALL section_vals_val_get(xc_section, "XC_GRID%XC_DERIV", &
                                 i_val=xc_deriv_method_id)
@@ -574,30 +651,32 @@ CONTAINS
       ! gradient of the total density for the caller, before the gradients
       ! below are overwritten by the potential terms
       IF (PRESENT(drho_tot)) THEN
-         IF (xc_deriv_method_id == xc_deriv_pw .AND. xc_rho_smooth_id == xc_rho_no_smooth) THEN
-            CALL xc_rho_set_get(rho_set, drho=drho_set, drhoa=drhoa_set, drhob=drhob_set, &
-                                can_return_null=.TRUE.)
-            IF (lsd) THEN
-               IF (ASSOCIATED(drhoa_set(1)%array) .AND. ASSOCIATED(drhob_set(1)%array)) THEN
-                  ALLOCATE (drho_tot(npoints, 3))
-                  DO idir = 1, 3
-                     CPASSERT(SIZE(drhoa_set(idir)%array) == npoints)
-                     CPASSERT(SIZE(drhob_set(idir)%array) == npoints)
-                     IF (npoints > 0) THEN
-                        CALL xc_add_r1d(npoints, drhoa_set(idir)%array, drhob_set(idir)%array, &
-                                        drho_tot(:, idir))
-                     END IF
-                  END DO
-               END IF
-            ELSE
-               IF (ASSOCIATED(drho_set(1)%array)) THEN
-                  ALLOCATE (drho_tot(npoints, 3))
-                  DO idir = 1, 3
-                     CPASSERT(SIZE(drho_set(idir)%array) == npoints)
-                     IF (npoints > 0) THEN
-                        CALL xc_copy_r1d(npoints, drho_set(idir)%array, drho_tot(:, idir))
-                     END IF
-                  END DO
+         IF (.NOT. ALLOCATED(drho_tot)) THEN
+            IF (xc_deriv_method_id == xc_deriv_pw .AND. xc_rho_smooth_id == xc_rho_no_smooth) THEN
+               CALL xc_rho_set_get(rho_set, drho=drho_set, drhoa=drhoa_set, drhob=drhob_set, &
+                                   can_return_null=.TRUE.)
+               IF (lsd) THEN
+                  IF (ASSOCIATED(drhoa_set(1)%array) .AND. ASSOCIATED(drhob_set(1)%array)) THEN
+                     ALLOCATE (drho_tot(npoints, 3))
+                     DO idir = 1, 3
+                        CPASSERT(SIZE(drhoa_set(idir)%array) == npoints)
+                        CPASSERT(SIZE(drhob_set(idir)%array) == npoints)
+                        IF (npoints > 0) THEN
+                           CALL xc_add_r1d(npoints, drhoa_set(idir)%array, drhob_set(idir)%array, &
+                                           drho_tot(:, idir))
+                        END IF
+                     END DO
+                  END IF
+               ELSE
+                  IF (ASSOCIATED(drho_set(1)%array)) THEN
+                     ALLOCATE (drho_tot(npoints, 3))
+                     DO idir = 1, 3
+                        CPASSERT(SIZE(drho_set(idir)%array) == npoints)
+                        IF (npoints > 0) THEN
+                           CALL xc_copy_r1d(npoints, drho_set(idir)%array, drho_tot(:, idir))
+                        END IF
+                     END DO
+                  END IF
                END IF
             END IF
          END IF
@@ -620,7 +699,102 @@ CONTAINS
          CALL xc_dset_recover_pw(deriv_set, [deriv_rho], vxc_rho(1), pw_grid, pw_pool)
       END IF
 
+      IF ((has_gradient .AND. xc_requires_tmp_g(xc_deriv_method_id)) .OR. pw_grid%spherical) THEN
+         CALL pw_pool%create_pw(vxc_g)
+         IF (.NOT. pw_grid%spherical) THEN
+            CALL pw_pool%create_pw(tmp_g)
+         END IF
+      END IF
+
+      pair_div = .FALSE.
+      IF (lsd) THEN
+         pair_div = my_gs_vxc .AND. has_gradient .AND. (.NOT. has_laplace) .AND. &
+                    (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                    (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                    xc_pw_can_spin_pair(pw_grid) .AND. &
+                    ASSOCIATED(vxc_g%pw_grid) .AND. &
+                    ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid) .AND. &
+                    ASSOCIATED(vxc_rho(1)%pw_grid, pw_grid) .AND. &
+                    ASSOCIATED(vxc_rho(2)%pw_grid, pw_grid)
+      END IF
+
+#if defined(__MLIR_PILOT)
+      IF (skip_div_norm .AND. pair_div) THEN
+         deriv_a => xc_dset_get_derivative(deriv_set, [deriv_norm_drhoa])
+         deriv_b => xc_dset_get_derivative(deriv_set, [deriv_norm_drhob])
+         deriv_t => xc_dset_get_derivative(deriv_set, [deriv_norm_drho])
+         CALL xc_rho_set_get(rho_set, norm_drhoa=norm_drhoa_ptr, norm_drhob=norm_drhob_ptr, &
+                             norm_drho=norm_drho, drhoa=drhoa_set, drhob=drhob_set, &
+                             can_return_null=.TRUE.)
+         IF (ASSOCIATED(deriv_a) .AND. ASSOCIATED(deriv_b) .AND. &
+             ASSOCIATED(norm_drhoa_ptr) .AND. ASSOCIATED(norm_drhob_ptr) .AND. &
+             ASSOCIATED(drhoa_set(1)%array) .AND. ASSOCIATED(drhob_set(1)%array) .AND. &
+             ((.NOT. ASSOCIATED(deriv_t)) .OR. ASSOCIATED(norm_drho))) THEN
+            IF (ASSOCIATED(deriv_t)) THEN
+               CALL xc_pw_divergence_spin_paired_fused( &
+                  .TRUE., drho_cutoff, &
+                  deriv_a%deriv_data, norm_drhoa_ptr, &
+                  deriv_b%deriv_data, norm_drhob_ptr, &
+                  deriv_t%deriv_data, norm_drho, &
+                  drhoa_set, drhob_set, tmp_g, vxc_g, pw_pool, vxc_rho(1), vxc_rho(2))
+               CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
+               IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
+                  CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+               END IF
+            ELSE
+               CALL xc_pw_divergence_spin_paired_fused( &
+                  .FALSE., drho_cutoff, &
+                  deriv_a%deriv_data, norm_drhoa_ptr, &
+                  deriv_b%deriv_data, norm_drhob_ptr, &
+                  deriv_a%deriv_data, norm_drhoa_ptr, &
+                  drhoa_set, drhob_set, tmp_g, vxc_g, pw_pool, vxc_rho(1), vxc_rho(2))
+            END IF
+            CALL pw_pool%give_back_cr3d(deriv_a%deriv_data)
+            CALL pw_pool%give_back_cr3d(deriv_b%deriv_data)
+            IF (rho_set%owns%norm_drho_spin) THEN
+               IF (ASSOCIATED(rho_set%norm_drhoa)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhoa)
+               IF (ASSOCIATED(rho_set%norm_drhob)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhob)
+            END IF
+            IF (rho_set%owns%drho_spin) THEN
+               DO idir = 1, 3
+                  IF (ASSOCIATED(rho_set%drhoa(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drhoa(idir)%array)
+                  IF (ASSOCIATED(rho_set%drhob(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drhob(idir)%array)
+               END DO
+            END IF
+            uks_fused_done = .TRUE.
+         END IF
+      ELSE IF (skip_div_norm .AND. (.NOT. lsd) .AND. has_gradient) THEN
+         deriv_t => xc_dset_get_derivative(deriv_set, [deriv_norm_drho])
+         CALL xc_rho_set_get(rho_set, norm_drho=norm_drho, drho=drho_set, can_return_null=.TRUE.)
+         IF (ASSOCIATED(deriv_t) .AND. ASSOCIATED(norm_drho) .AND. ASSOCIATED(drho_set(1)%array)) THEN
+            CALL xc_rho_set_recover_pw(rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_rho, drho=pw_to_deriv_rho)
+            IF (npoints > 0) THEN
+               CALL cp2k_mlir_xc_post_div_scale_rks( &
+                  INT(npoints, KIND=C_INT64_T), drho_cutoff, &
+                  deriv_t%deriv_data, norm_drho, &
+                  pw_to_deriv_rho(1)%array, pw_to_deriv_rho(2)%array, pw_to_deriv_rho(3)%array)
+            END IF
+            CALL pw_pool%give_back_cr3d(deriv_t%deriv_data)
+            IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
+               CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+            END IF
+            rks_fused_done = .TRUE.
+         END IF
+      END IF
+      IF (skip_div_norm .AND. (.NOT. uks_fused_done) .AND. (.NOT. rks_fused_done)) THEN
+         CALL divide_by_norm_drho(deriv_set, rho_set, lsd)
+      END IF
+#endif
+
+#if defined(__MLIR_PILOT)
+      IF ((.NOT. uks_fused_done) .AND. (.NOT. rks_fused_done)) THEN
+         deriv_att => xc_dset_get_derivative(deriv_set, [deriv_norm_drho])
+      ELSE
+         NULLIFY (deriv_att)
+      END IF
+#else
       deriv_att => xc_dset_get_derivative(deriv_set, [deriv_norm_drho])
+#endif
       IF (ASSOCIATED(deriv_att)) THEN
          CALL xc_derivative_get(deriv_att, deriv_data=deriv_data)
 
@@ -658,26 +832,11 @@ CONTAINS
 
       END IF
 
-      IF ((has_gradient .AND. xc_requires_tmp_g(xc_deriv_method_id)) .OR. pw_grid%spherical) THEN
-         CALL pw_pool%create_pw(vxc_g)
-         IF (.NOT. pw_grid%spherical) THEN
-            CALL pw_pool%create_pw(tmp_g)
-         END IF
-      END IF
-
-      pair_div = .FALSE.
-      IF (lsd) THEN
-         pair_div = my_gs_vxc .AND. has_gradient .AND. (.NOT. has_laplace) .AND. &
-                    (xc_deriv_method_id == xc_deriv_pw) .AND. &
-                    (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
-                    xc_pw_can_spin_pair(pw_grid) .AND. &
-                    ASSOCIATED(vxc_g%pw_grid) .AND. &
-                    ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid) .AND. &
-                    ASSOCIATED(vxc_rho(1)%pw_grid, pw_grid) .AND. &
-                    ASSOCIATED(vxc_rho(2)%pw_grid, pw_grid)
-      END IF
-
+#if defined(__MLIR_PILOT)
+      IF (pair_div .AND. (.NOT. uks_fused_done)) THEN
+#else
       IF (pair_div) THEN
+#endif
          DO ispin = 1, 2
             negated_s(ispin) = .FALSE.
             dealloc_pw_to_deriv_s(ispin) = .FALSE.
@@ -777,7 +936,11 @@ CONTAINS
 
          IF (.NOT. pair_div) THEN
             ! pw_to_deriv already holds the negative of the potential term
+#if defined(__MLIR_PILOT)
+            negated = rks_fused_done
+#else
             negated = .FALSE.
+#endif
             IF (lsd) THEN
                IF (ispin == 1) THEN
                   CALL xc_rho_set_get(rho_set, norm_drhoa=norm_drho_spin, &

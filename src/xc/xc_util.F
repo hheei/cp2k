@@ -16,6 +16,7 @@ MODULE xc_util
                             C_DOUBLE_COMPLEX, &
                             C_INT, &
                             C_INT64_T
+   USE cp_array_utils, ONLY: cp_3d_r_cp_type
    USE fft_tools, ONLY: fft_get_config
    USE kinds, ONLY: dp, int_8
    USE mathconstants, ONLY: twopi
@@ -52,6 +53,9 @@ MODULE xc_util
    PUBLIC :: xc_pw_smooth, xc_pw_laplace, xc_pw_divergence, xc_pw_derive, xc_requires_tmp_g, &
              xc_pw_gradient, xc_pw_can_spin_pair, xc_pw_gradient_spin_paired, &
              xc_pw_divergence_spin_paired
+#if defined(__MLIR_PILOT)
+   PUBLIC :: xc_pw_divergence_spin_paired_fused
+#endif
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'xc_util'
 
    INTERFACE
@@ -73,6 +77,37 @@ MODULE xc_util
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: a, b
          INTEGER(KIND=C_INT), VALUE                         :: add_mode
       END SUBROUTINE cp2k_unpack_c2r_pair_dp
+#if defined(__MLIR_PILOT)
+      FUNCTION cp2k_mlir_xc_is_enabled() RESULT(res) &
+         BIND(C, name="cp2k_mlir_xc_is_enabled")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_mlir_xc_is_enabled
+      SUBROUTINE cp2k_mlir_xc_post_div_pack_lsd(n, is_first, has_tot, drho_cutoff, &
+                                                da, na, db, nb, dt, nt, dra, drb, tmp_c) &
+         BIND(C, name="cp2k_mlir_xc_post_div_pack_lsd")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         INTEGER(KIND=C_INT), VALUE                         :: is_first, has_tot
+         REAL(KIND=C_DOUBLE), VALUE                         :: drho_cutoff
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: da, db, dt
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: na, nb, nt, dra, drb
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(OUT)                                     :: tmp_c
+      END SUBROUTINE cp2k_mlir_xc_post_div_pack_lsd
+      SUBROUTINE cp2k_mlir_xc_ig_mul_ortho(ng, dir0, b_dir, nyq, g_hat, z_in, z_out, accum) &
+         BIND(C, name="cp2k_mlir_xc_ig_mul_ortho")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: ng
+         INTEGER(KIND=C_INT), VALUE                         :: dir0, nyq, accum
+         REAL(KIND=C_DOUBLE), VALUE                         :: b_dir
+         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: g_hat
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: z_in
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(INOUT)                                   :: z_out
+      END SUBROUTINE cp2k_mlir_xc_ig_mul_ortho
+#endif
    END INTERFACE
 
    INTERFACE xc_pw_derive
@@ -343,6 +378,9 @@ CONTAINS
       INTEGER                                            :: handle, idir, ng
       INTEGER(KIND=int_8)                                :: npts
       INTEGER, DIMENSION(3)                              :: nyq
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: use_mlir_ig
+#endif
       REAL(KIND=dp)                                      :: b1, b2, b3
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
       TYPE(pw_c1d_gs_type)                               :: z_g
@@ -373,10 +411,27 @@ CONTAINS
 
       CALL pw_transfer(tmp_c, z_g)
 
+#if defined(__MLIR_PILOT)
+      use_mlir_ig = pw_grid%orthorhombic .AND. (cp2k_mlir_xc_is_enabled() /= 0_C_INT) .AND. &
+                    (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
+                     ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)
+#endif
+
       DO idir = 1, 3
          IF (pw_grid%orthorhombic) THEN
+#if defined(__MLIR_PILOT)
+            IF (use_mlir_ig .AND. ng > 0) THEN
+               CALL cp2k_mlir_xc_ig_mul_ortho(INT(ng, KIND=C_INT64_T), INT(idir - 1, KIND=C_INT), &
+                                              twopi*h_inv(idir, idir), INT(nyq(idir), KIND=C_INT), &
+                                              pw_grid%g_hat, z_g%array, tmp_g%array, 0_C_INT)
+            ELSE
+               CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
+                                    z_g%array, tmp_g%array, .FALSE.)
+            END IF
+#else
             CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
                                  z_g%array, tmp_g%array, .FALSE.)
+#endif
          ELSE
             b1 = twopi*h_inv(1, idir); b2 = twopi*h_inv(2, idir); b3 = twopi*h_inv(3, idir)
             CALL xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, pw_grid%g_hat, pw_grid%g, &
@@ -426,6 +481,9 @@ CONTAINS
       INTEGER                                            :: handle, idir, ng
       INTEGER(KIND=int_8)                                :: npts
       INTEGER, DIMENSION(3)                              :: nyq
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: mlir_on, use_mlir_ig
+#endif
       REAL(KIND=dp)                                      :: b1, b2, b3, sa, sb
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
       TYPE(pw_c3d_rs_type)                               :: tmp_c
@@ -445,7 +503,15 @@ CONTAINS
       ng = SIZE(vxc_g%array)
 
       CALL pw_pool%create_pw(tmp_c)
+#if defined(__MLIR_PILOT)
+      mlir_on = (cp2k_mlir_xc_is_enabled() /= 0_C_INT)
+      use_mlir_ig = mlir_on .AND. pw_grid%orthorhombic .AND. &
+                    (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
+                     ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)
+      IF (.NOT. mlir_on) CALL pw_zero(vxc_g)
+#else
       CALL pw_zero(vxc_g)
+#endif
       npts = SIZE(tmp_c%array, KIND=int_8)
 
       DO idir = 1, 3
@@ -460,12 +526,29 @@ CONTAINS
          CALL pw_transfer(tmp_c, tmp_g)
 
          IF (pw_grid%orthorhombic) THEN
+#if defined(__MLIR_PILOT)
+            IF (use_mlir_ig .AND. ng > 0) THEN
+               CALL cp2k_mlir_xc_ig_mul_ortho(INT(ng, KIND=C_INT64_T), INT(idir - 1, KIND=C_INT), &
+                                              twopi*h_inv(idir, idir), INT(nyq(idir), KIND=C_INT), &
+                                              pw_grid%g_hat, tmp_g%array, vxc_g%array, &
+                                              MERGE(1_C_INT, 0_C_INT, idir > 1))
+            ELSE
+               CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
+                                    tmp_g%array, vxc_g%array, (.NOT. mlir_on) .OR. (idir > 1))
+            END IF
+#else
             CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
                                  tmp_g%array, vxc_g%array, .TRUE.)
+#endif
          ELSE
             b1 = twopi*h_inv(1, idir); b2 = twopi*h_inv(2, idir); b3 = twopi*h_inv(3, idir)
+#if defined(__MLIR_PILOT)
+            CALL xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, pw_grid%g_hat, pw_grid%g, &
+                                   tmp_g%array, vxc_g%array, (.NOT. mlir_on) .OR. (idir > 1))
+#else
             CALL xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, pw_grid%g_hat, pw_grid%g, &
                                    tmp_g%array, vxc_g%array, .TRUE.)
+#endif
          END IF
       END DO
 
@@ -484,6 +567,114 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE xc_pw_divergence_spin_paired
+
+#if defined(__MLIR_PILOT)
+! **************************************************************************************************
+!> \brief Fused MLIR post-LibXC normalization + multiply + complex pack + spin-paired PW divergence.
+!>        Eliminates divide_by_norm_drho, pw_to_deriv_rho (3 grids), xc_mul_deriv, pw_axpy,
+!>        standalone xc_pack_r2c_pair, dead pw_zero(vxc_g), and g_vec loads.
+!> \param has_tot true when deriv_norm_drho is also present (e.g. PBE/BLYP)
+!> \param drho_cutoff gradient norm floor
+!> \param da alpha gradient derivative (overwritten in place with -da/max(na,cut) on idir=1)
+!> \param na norm_drhoa
+!> \param db beta gradient derivative (overwritten in place with -db/max(nb,cut) on idir=1)
+!> \param nb norm_drhob
+!> \param dt total gradient derivative (dummy when .NOT. has_tot)
+!> \param nt norm_drho (dummy when .NOT. has_tot)
+!> \param drhoa alpha density gradients (read-only)
+!> \param drhob beta density gradients (read-only)
+!> \param tmp_g scratch G-space grid
+!> \param vxc_g scratch G-space accumulator grid
+!> \param pw_pool plane-wave pool
+!> \param vxc_a alpha XC potential (updated in place)
+!> \param vxc_b beta XC potential (updated in place)
+! **************************************************************************************************
+   SUBROUTINE xc_pw_divergence_spin_paired_fused(has_tot, drho_cutoff, da, na, db, nb, dt, nt, &
+                                                 drhoa, drhob, tmp_g, vxc_g, pw_pool, vxc_a, vxc_b)
+      LOGICAL, INTENT(IN)                                :: has_tot
+      REAL(KIND=dp), INTENT(IN)                          :: drho_cutoff
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(INOUT)                                   :: da, db, dt
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(IN)                                      :: na, nb, nt
+      TYPE(cp_3d_r_cp_type), DIMENSION(3), INTENT(IN)    :: drhoa, drhob
+      TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: tmp_g, vxc_g
+      TYPE(pw_pool_type), INTENT(IN)                     :: pw_pool
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: vxc_a, vxc_b
+
+      CHARACTER(len=*), PARAMETER :: routineN = 'xc_pw_divergence_spin_paired'
+
+      INTEGER                                            :: handle, idir, ng
+      INTEGER(KIND=int_8)                                :: npts
+      INTEGER, DIMENSION(3)                              :: nyq
+      LOGICAL                                            :: use_mlir_ig
+      REAL(KIND=dp)                                      :: b1, b2, b3
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
+      TYPE(pw_c3d_rs_type)                               :: tmp_c
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      CALL timeset(routineN, handle)
+
+      pw_grid => vxc_g%pw_grid
+      CPASSERT(ASSOCIATED(tmp_g%pw_grid, pw_grid))
+      CPASSERT(ASSOCIATED(vxc_a%pw_grid, pw_grid))
+      CPASSERT(ASSOCIATED(vxc_b%pw_grid, pw_grid))
+      CPASSERT(xc_pw_can_spin_pair(pw_grid))
+
+      CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
+      ng = SIZE(vxc_g%array)
+      use_mlir_ig = pw_grid%orthorhombic .AND. &
+                    (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
+                     ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)
+
+      CALL pw_pool%create_pw(tmp_c)
+      npts = SIZE(tmp_c%array, KIND=int_8)
+
+      DO idir = 1, 3
+         IF (npts > 0_int_8) THEN
+            CPASSERT(SIZE(drhoa(idir)%array, KIND=int_8) == npts)
+            CPASSERT(SIZE(drhob(idir)%array, KIND=int_8) == npts)
+            CALL cp2k_mlir_xc_post_div_pack_lsd( &
+               INT(npts, KIND=C_INT64_T), MERGE(1_C_INT, 0_C_INT, idir == 1), &
+               MERGE(1_C_INT, 0_C_INT, has_tot), drho_cutoff, &
+               da, na, db, nb, dt, nt, drhoa(idir)%array, drhob(idir)%array, tmp_c%array)
+         END IF
+
+         CALL pw_transfer(tmp_c, tmp_g)
+
+         IF (pw_grid%orthorhombic) THEN
+            IF (use_mlir_ig .AND. ng > 0) THEN
+               CALL cp2k_mlir_xc_ig_mul_ortho(INT(ng, KIND=C_INT64_T), INT(idir - 1, KIND=C_INT), &
+                                              twopi*h_inv(idir, idir), INT(nyq(idir), KIND=C_INT), &
+                                              pw_grid%g_hat, tmp_g%array, vxc_g%array, &
+                                              MERGE(1_C_INT, 0_C_INT, idir > 1))
+            ELSE
+               CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
+                                    tmp_g%array, vxc_g%array, idir > 1)
+            END IF
+         ELSE
+            b1 = twopi*h_inv(1, idir); b2 = twopi*h_inv(2, idir); b3 = twopi*h_inv(3, idir)
+            CALL xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, pw_grid%g_hat, pw_grid%g, &
+                                   tmp_g%array, vxc_g%array, idir > 1)
+         END IF
+      END DO
+
+      CALL pw_transfer(vxc_g, tmp_c)
+
+      CPASSERT(SIZE(vxc_a%array, KIND=int_8) == npts)
+      CPASSERT(SIZE(vxc_b%array, KIND=int_8) == npts)
+      IF (npts > 0_int_8) THEN
+         CPASSERT(ALL(LBOUND(vxc_a%array) == LBOUND(tmp_c%array)))
+         CPASSERT(ALL(LBOUND(vxc_b%array) == LBOUND(tmp_c%array)))
+         CALL xc_unpack_c2r_pair(npts, tmp_c%array, vxc_a%array, vxc_b%array, .TRUE.)
+      END IF
+
+      CALL pw_pool%give_back_pw(tmp_c)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE xc_pw_divergence_spin_paired_fused
+#endif
 
 ! **************************************************************************************************
 !> \brief ...
@@ -629,6 +820,9 @@ CONTAINS
       CHARACTER(len=*), PARAMETER                        :: routineN = 'xc_pw_divergence'
 
       INTEGER                                            :: handle, idir
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: fast_pw_div
+#endif
 
       CALL timeset(routineN, handle)
 
@@ -637,14 +831,29 @@ CONTAINS
          CALL pw_spline_scale_deriv(pw_to_deriv, transpose=.TRUE.)
       END IF
 
+#if defined(__MLIR_PILOT)
+      fast_pw_div = (cp2k_mlir_xc_is_enabled() /= 0_C_INT) .AND. &
+                    (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                    ASSOCIATED(vxc_g%pw_grid) .AND. ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid)
+      IF (ASSOCIATED(vxc_g%pw_grid) .AND. (.NOT. fast_pw_div)) CALL pw_zero(vxc_g)
+#else
       IF (ASSOCIATED(vxc_g%pw_grid)) CALL pw_zero(vxc_g)
+#endif
 
       DO idir = 1, 3
          IF (xc_deriv_method_id == xc_deriv_pw .AND. ASSOCIATED(vxc_g%pw_grid)) THEN
             IF (ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid)) THEN
                ! derivative added to vxc_g directly, tmp_g keeps the transformed input
                CALL pw_transfer(pw_to_deriv(idir), tmp_g)
+#if defined(__MLIR_PILOT)
+               IF (fast_pw_div .AND. idir == 1) THEN
+                  CALL pw_copy_derive(tmp_g, vxc_g, idir)
+               ELSE
+                  CALL pw_derive_axpy(tmp_g, vxc_g, idir, 1.0_dp)
+               END IF
+#else
                CALL pw_derive_axpy(tmp_g, vxc_g, idir, 1.0_dp)
+#endif
                CYCLE
             END IF
          END IF

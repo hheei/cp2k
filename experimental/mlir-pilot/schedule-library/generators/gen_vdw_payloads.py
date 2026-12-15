@@ -13,24 +13,14 @@ widths (VF, tile_q2) remain exclusively in schedule-library/targets/*.mlir.
 """
 from __future__ import annotations
 
-import argparse
-from pathlib import Path
 from typing import List
 
+from mlir_gen_common import MAX_1D as MAX_PLANE, TILE, maps as _maps, run_generator_cli, types as _types
+
 NQS = 20
-TILE = 64
-MAX_PLANE = 16777216
 MAX_NX = 4096
 MAX_KTAB_INPLACE = 1025
 MAX_KTAB_PACKED = 65536
-
-
-def _maps(n: int, name: str = "#map_1d") -> str:
-    return ", ".join([name] * n)
-
-
-def _types(n: int, ty: str) -> str:
-    return ", ".join([ty] * n)
 
 
 # =============================================================================
@@ -674,16 +664,5 @@ GENERATORS = {
 }
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Generate parametric CP2K vdW MLIR payloads")
-    ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for generated .mlir files")
-    ap.add_argument("--payload", default="all", choices=["all", *GENERATORS.keys()])
-    args = ap.parse_args()
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    names = list(GENERATORS.keys()) if args.payload == "all" else [args.payload]
-    for name in names:
-        (args.out_dir / f"{name}.mlir").write_text(GENERATORS[name]())
-
-
 if __name__ == "__main__":
-    main()
+    run_generator_cli("Generate parametric CP2K vdW MLIR payloads", GENERATORS)

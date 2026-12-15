@@ -15,6 +15,7 @@ MLIR_BUFFER_ELIM_PASSES=(
   --buffer-deallocation-pipeline
   --convert-bufferization-to-memref
   --mem2reg
+  --convert-linalg-to-loops
   --canonicalize
   --cse
   --loop-invariant-code-motion

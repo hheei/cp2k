@@ -9,7 +9,8 @@ LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 OUT_ROOT="${1:-/tmp/mlir-sched-lib-verify}"
 GEN_DIR="$OUT_ROOT/gen_payloads"
 mkdir -p "$OUT_ROOT" "$GEN_DIR"
-python3 "$LIB_DIR/generators/gen_vdw_payloads.py" --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_vdw_payloads.py" --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_xc_payloads.py"  --out-dir "$GEN_DIR" --payload all
 
 resolve_payload_path() {
   local payload="$1"
@@ -124,7 +125,17 @@ import re, sys
 txt = open(sys.argv[1]).read()
 mods = re.findall(r"gpu\.module @\w+.*?\{(.*?)\n  \}\n", txt, re.S)
 assert mods, "gpu.module not found in " + sys.argv[1]
-open(sys.argv[2], "w").write("module {\n" + "\n".join(mods) + "\n}\n")
+seen_decls = set()
+out_lines = ["module {"]
+for m in mods:
+    for line in m.splitlines():
+        if re.match(r"\s*llvm\.func @__nv_\w+\(", line):
+            if line.strip() in seen_decls:
+                continue
+            seen_decls.add(line.strip())
+        out_lines.append(line)
+out_lines.append("}")
+open(sys.argv[2], "w").write("\n".join(out_lines) + "\n")
 PY
 
   "$MLIR_TR" --mlir-to-llvmir "$dir/04_kernel_only.mlir" -o "$dir/05_raw.ll"
@@ -143,7 +154,7 @@ PY
     "$payload" "gpu_fused_compute" "nvidia_gpu" "$entries" "$fmas" "$ptx_lines"
 }
 
-echo "=== Reusable MLIR Schedule Library Verification Matrix (8 Payloads x 4 Targets = 32 Compilations) ==="
+echo "=== Reusable MLIR Schedule Library Verification Matrix (9 Payloads x 4 Targets = 36 Compilations) ==="
 for payload in vdw_energy weighted_contraction vdw_energy_packed vdw_energy_inplace; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_compute_bound" "$target"
@@ -151,7 +162,7 @@ for payload in vdw_energy weighted_contraction vdw_energy_packed vdw_energy_inpl
   run_gpu_case "$payload" "stage1_gpu_compute"
 done
 
-for payload in vdw_spline xc_postprocess vdw_spline_batch vdw_accum_batch; do
+for payload in vdw_spline xc_postprocess vdw_spline_batch vdw_accum_batch xc_gga_kernels; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_memory_bound" "$target"
   done
@@ -162,5 +173,5 @@ echo ""
 echo "=== Exact LOC Accounting (Schedule Library) ==="
 for sub in generators payloads transforms targets pipelines; do
   echo "--- $sub/ ---"
-  wc -l "$LIB_DIR/$sub"/*
+  find "$LIB_DIR/$sub" -maxdepth 1 -type f | sort | xargs wc -l
 done

@@ -51,16 +51,19 @@ module attributes {transform.with_named_sequence} {
   transform.named_sequence @vectorize_elementwise(
       %root: !transform.any_op {transform.readonly}
   ) {
-    %all_funcs = transform.structured.match ops{["func.func"]} in %root : (!transform.any_op) -> !transform.any_op
-    %ops = transform.structured.match interface{LinalgOp} in %root : (!transform.any_op) -> !transform.any_op
-    transform.structured.vectorize %ops : !transform.any_op
-    transform.apply_patterns to %all_funcs {
-      transform.apply_patterns.canonicalization
-      transform.apply_patterns.vector.lower_broadcast
-      transform.apply_patterns.vector.transfer_permutation_patterns
-      transform.apply_patterns.tensor.fold_tensor_subset_ops
-    } : !transform.any_op
-    transform.apply_cse to %all_funcs : !transform.any_op
+    %funcs = transform.structured.match ops{["func.func"]} attributes{pilot.pattern = "mem_producer_consumer"} in %root : (!transform.any_op) -> !transform.any_op
+    transform.foreach %funcs : !transform.any_op {
+    ^bb0(%f: !transform.any_op):
+      %ops = transform.structured.match interface{LinalgOp} in %f : (!transform.any_op) -> !transform.any_op
+      transform.structured.vectorize %ops : !transform.any_op
+      transform.apply_patterns to %f {
+        transform.apply_patterns.canonicalization
+        transform.apply_patterns.vector.lower_broadcast
+        transform.apply_patterns.vector.transfer_permutation_patterns
+        transform.apply_patterns.tensor.fold_tensor_subset_ops
+      } : !transform.any_op
+      transform.apply_cse to %f : !transform.any_op
+    }
     transform.yield
   }
 }

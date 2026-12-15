@@ -28,7 +28,9 @@ module attributes {transform.with_named_sequence} {
   }
 
   transform.named_sequence @target_gpu_memory(%root: !transform.any_op {transform.readonly}) {
-    %fm = transform.structured.match ops{["func.func"]} attributes{pilot.pattern = "mem_producer_consumer"} in %root : (!transform.any_op) -> !transform.any_op
+    %fm1 = transform.structured.match ops{["func.func"]} attributes{pilot.pattern = "mem_producer_consumer"} in %root : (!transform.any_op) -> !transform.any_op
+    %fm2 = transform.structured.match ops{["func.func"]} attributes{pilot.pattern = "mem_interleaved"} in %root : (!transform.any_op) -> !transform.any_op
+    %fm = transform.merge_handles %fm1, %fm2 : !transform.any_op
     transform.foreach %fm : !transform.any_op {
     ^bb0(%f: !transform.any_op):
       %prod = transform.structured.match attributes{pilot.role = "mem_producer"} in %f : (!transform.any_op) -> !transform.any_op

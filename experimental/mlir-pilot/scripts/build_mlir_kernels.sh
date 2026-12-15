@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Unified AOT MLIR compilation script for CP2K MLIR Pilot (Regions 1, 2A, 2B).
-# Generates all 4 parametric vdW payloads via gen_vdw_payloads.py and compiles
-# them through the SINGLE reusable Schedule Library pipeline, asserting 0 heap
-# allocations (memref.alloc / malloc / memrefCopy) on every object.
+# Unified AOT MLIR compilation script for CP2K MLIR Pilot (Regions 1, 2A, 2B, 3).
+# Generates all parametric vdW + XC payloads via gen_vdw_payloads.py and
+# gen_xc_payloads.py, compiling them through the SINGLE reusable Schedule Library
+# pipeline and asserting 0 heap allocations (memref.alloc / malloc / memrefCopy).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PILOT_DIR="$(dirname "$SCRIPT_DIR")"
 LIB_DIR="$PILOT_DIR/schedule-library"
-GEN_PY="$LIB_DIR/generators/gen_vdw_payloads.py"
+GEN_VDW_PY="$LIB_DIR/generators/gen_vdw_payloads.py"
+GEN_XC_PY="$LIB_DIR/generators/gen_xc_payloads.py"
 IR_DIR="${1:-$PILOT_DIR/ir}"
 MCPU="${MCPU:-native}"
 TARGET="${TARGET:-x86_avx512}"
@@ -37,10 +38,17 @@ LLC_BIN="${LLVM_LLC:-/usr/lib/llvm-20/bin/llc}"
 
 GEN_DIR="$IR_DIR/gen_payloads"
 mkdir -p "$IR_DIR" "$GEN_DIR"
-python3 "$GEN_PY" --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_VDW_PY" --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_XC_PY"  --out-dir "$GEN_DIR" --payload all
 
 source "$LIB_DIR/transforms/buffer_elimination.sh"
 source "$LIB_DIR/targets/${TARGET}.env"
+HOST_TRIPLE="${TARGET_TRIPLE:-}"
+if [[ -z "$HOST_TRIPLE" && "$TARGET" == x86_* ]]; then
+  HOST_TRIPLE="x86_64-unknown-linux-gnu"
+fi
+TRIPLE_ARGS=()
+[[ -n "$HOST_TRIPLE" ]] && TRIPLE_ARGS=(-mtriple="$HOST_TRIPLE")
 BASE_LIBS_CSV="$LIB_DIR/transforms/multi_consumer_fusion.mlir,$LIB_DIR/transforms/producer_consumer_fusion.mlir,$LIB_DIR/transforms/register_tiling.mlir,$LIB_DIR/transforms/small_contraction.mlir,$LIB_DIR/transforms/vector_reduction.mlir"
 
 build_sched_lib_obj() {
@@ -77,9 +85,9 @@ build_sched_lib_obj() {
     -o "$sub/04_llvm.mlir"
 
   "$MLIR_TRANSLATE" --mlir-to-llvmir "$sub/04_llvm.mlir" -o "$sub/05_raw.ll"
-  "$OPT_BIN" -O3 -mcpu="$MCPU" -S "$sub/05_raw.ll" -o "$sub/05_opt.ll"
-  "$LLC_BIN" -O3 -mcpu="$MCPU" -fp-contract=fast -relocation-model=pic "$sub/05_opt.ll" -o "$sub/06_native.s"
-  "$LLC_BIN" -O3 -mcpu="$MCPU" -fp-contract=fast -relocation-model=pic -filetype=obj "$sub/05_opt.ll" -o "$IR_DIR/${obj_name}"
+  "$OPT_BIN" "${TRIPLE_ARGS[@]}" -O3 -mcpu="$MCPU" -S "$sub/05_raw.ll" -o "$sub/05_opt.ll"
+  "$LLC_BIN" "${TRIPLE_ARGS[@]}" -O3 -mcpu="$MCPU" -fp-contract=fast -relocation-model=pic "$sub/05_opt.ll" -o "$sub/06_native.s"
+  "$LLC_BIN" "${TRIPLE_ARGS[@]}" -O3 -mcpu="$MCPU" -fp-contract=fast -relocation-model=pic -filetype=obj "$sub/05_opt.ll" -o "$IR_DIR/${obj_name}"
 
   if grep -q "memref\.alloc(" "$sub/03_buf.mlir"; then
     echo "ERROR: Unexpected memref.alloc found in $sub/03_buf.mlir!" >&2
@@ -95,5 +103,6 @@ build_sched_lib_obj "vdw_energy_packed"  "cpu_compute_bound" "vdw_energy_mlir.o"
 build_sched_lib_obj "vdw_spline_batch"   "cpu_memory_bound"  "vdw_spline_batch_mlir.o"
 build_sched_lib_obj "vdw_accum_batch"    "cpu_memory_bound"  "vdw_accum_batch_mlir.o"
 build_sched_lib_obj "vdw_energy_inplace" "cpu_compute_bound" "vdw_energy_inplace_mlir.o"
+build_sched_lib_obj "xc_gga_kernels"     "cpu_memory_bound"  "xc_gga_kernels_mlir.o"
 
-echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_spline_batch_mlir.o, vdw_accum_batch_mlir.o, vdw_energy_inplace_mlir.o"
+echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_spline_batch_mlir.o, vdw_accum_batch_mlir.o, vdw_energy_inplace_mlir.o, xc_gga_kernels_mlir.o"
