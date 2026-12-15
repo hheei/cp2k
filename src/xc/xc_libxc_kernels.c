@@ -313,7 +313,7 @@ static inline __m512d xc_log_pos_avx512(const __m512d u) {
 #endif
 
 // High-precision x^(-4/5) for x >= 1.0 (x = 2^(5*q+r) * m, m in [1, 2)):
-// deg-6 Chebyshev + 1 Dekker-compensated Halley step on m^(-1/5) -> <= 1 ULP.
+// deg-6 Chebyshev + 1 Dekker-compensated Halley step on m^(-1/5) -> <= 2 ULP vs 1/pow(x, 0.8).
 static inline __m512d xc_pow_m08_ge1_avx512(const __m512d x) {
   const __m512i bits = _mm512_castpd_si512(x);
   const __m512i e =
@@ -652,7 +652,7 @@ void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
   const __m512d v_2_3 = _mm512_set1_pd(2.0 / 3.0);
   const __m512d v_4_3 = _mm512_set1_pd(4.0 / 3.0);
   const __m512d v_thr = _mm512_set1_pd(1e-15);
-  const __m512d v_rmax = _mm512_set1_pd(1e100);
+  const __m512d v_rmax = _mm512_set1_pd(1e50);
   const __m512d v_smin = _mm512_set1_pd(1e-2);
 
   for (; i + 8 <= np; i += 8) {
@@ -890,7 +890,7 @@ void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
   const __m256d v_2_3 = _mm256_set1_pd(2.0 / 3.0);
   const __m256d v_4_3 = _mm256_set1_pd(4.0 / 3.0);
   const __m256d v_thr = _mm256_set1_pd(1e-15);
-  const __m256d v_rmax = _mm256_set1_pd(1e100);
+  const __m256d v_rmax = _mm256_set1_pd(1e50);
   const __m256d v_smin = _mm256_set1_pd(1e-2);
 
   for (; i + 4 <= np; i += 4) {
@@ -1177,7 +1177,7 @@ void cp2k_libxc_gga_x_optb86b_pol_exc_vxc(const void *func_ptr, const size_t np,
   const __m512d v_cx = _mm512_set1_pd(XC7_B86_CX);
   const __m512d v_cx_beta = _mm512_set1_pd(XC7_B86_CX * XC7_B86_BETA);
   const __m512d v_thr = _mm512_set1_pd(1e-15);
-  const __m512d v_rmax = _mm512_set1_pd(1e100);
+  const __m512d v_rmax = _mm512_set1_pd(1e50);
   const __m512d v_smin = _mm512_set1_pd(1e-2);
   const __m512d v_sig_lo = _mm512_set1_pd(1e-38);
   const __m512d v_sig_hi = _mm512_set1_pd(1e60);
@@ -1330,7 +1330,7 @@ void cp2k_libxc_gga_x_optb86b_pol_exc_vxc(const void *func_ptr, const size_t np,
   const __m256d v_cx = _mm256_set1_pd(XC7_B86_CX);
   const __m256d v_cx_beta = _mm256_set1_pd(XC7_B86_CX * XC7_B86_BETA);
   const __m256d v_thr = _mm256_set1_pd(1e-15);
-  const __m256d v_rmax = _mm256_set1_pd(1e100);
+  const __m256d v_rmax = _mm256_set1_pd(1e50);
   const __m256d v_smin = _mm256_set1_pd(1e-2);
   const __m256d v_sig_lo = _mm256_set1_pd(1e-38);
   const __m256d v_sig_hi = _mm256_set1_pd(1e60);
