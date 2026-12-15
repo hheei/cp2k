@@ -319,28 +319,40 @@ ortho_cx_to_grid_avx512_masked(const int lp, const int cmax, const int i,
   const int icmax = i + cmax;
 
   const __m512d p0 = _mm512_maskz_loadu_pd(mask, &pol[0][0][icmax]);
-  __m512d r0 = _mm512_mul_pd(p0, _mm512_set1_pd(cx[0]));
-  __m512d r1 = _mm512_mul_pd(p0, _mm512_set1_pd(cx[1]));
-  __m512d r2 = _mm512_mul_pd(p0, _mm512_set1_pd(cx[2]));
-  __m512d r3 = _mm512_mul_pd(p0, _mm512_set1_pd(cx[3]));
+  __m512d r0 = _mm512_maskz_mul_pd(mask, p0,
+                                   _mm512_maskz_mov_pd(mask, _mm512_set1_pd(cx[0])));
+  __m512d r1 = _mm512_maskz_mul_pd(mask, p0,
+                                   _mm512_maskz_mov_pd(mask, _mm512_set1_pd(cx[1])));
+  __m512d r2 = _mm512_maskz_mul_pd(mask, p0,
+                                   _mm512_maskz_mov_pd(mask, _mm512_set1_pd(cx[2])));
+  __m512d r3 = _mm512_maskz_mul_pd(mask, p0,
+                                   _mm512_maskz_mov_pd(mask, _mm512_set1_pd(cx[3])));
 
   for (int lxp = 1; lxp <= lp; lxp++) {
     const double *cx_base = &cx[lxp * 4];
     const __m512d p = _mm512_maskz_loadu_pd(mask, &pol[0][lxp][icmax]);
-    r0 = _mm512_fmadd_pd(p, _mm512_set1_pd(cx_base[0]), r0);
-    r1 = _mm512_fmadd_pd(p, _mm512_set1_pd(cx_base[1]), r1);
-    r2 = _mm512_fmadd_pd(p, _mm512_set1_pd(cx_base[2]), r2);
-    r3 = _mm512_fmadd_pd(p, _mm512_set1_pd(cx_base[3]), r3);
+    r0 = _mm512_maskz_fmadd_pd(mask, p,
+                               _mm512_maskz_mov_pd(mask, _mm512_set1_pd(cx_base[0])), r0);
+    r1 = _mm512_maskz_fmadd_pd(mask, p,
+                               _mm512_maskz_mov_pd(mask, _mm512_set1_pd(cx_base[1])), r1);
+    r2 = _mm512_maskz_fmadd_pd(mask, p,
+                               _mm512_maskz_mov_pd(mask, _mm512_set1_pd(cx_base[2])), r2);
+    r3 = _mm512_maskz_fmadd_pd(mask, p,
+                               _mm512_maskz_mov_pd(mask, _mm512_set1_pd(cx_base[3])), r3);
   }
 
   _mm512_mask_storeu_pd(
-      grid_0, mask, _mm512_add_pd(_mm512_maskz_loadu_pd(mask, grid_0), r0));
+      grid_0, mask,
+      _mm512_maskz_add_pd(mask, _mm512_maskz_loadu_pd(mask, grid_0), r0));
   _mm512_mask_storeu_pd(
-      grid_1, mask, _mm512_add_pd(_mm512_maskz_loadu_pd(mask, grid_1), r1));
+      grid_1, mask,
+      _mm512_maskz_add_pd(mask, _mm512_maskz_loadu_pd(mask, grid_1), r1));
   _mm512_mask_storeu_pd(
-      grid_2, mask, _mm512_add_pd(_mm512_maskz_loadu_pd(mask, grid_2), r2));
+      grid_2, mask,
+      _mm512_maskz_add_pd(mask, _mm512_maskz_loadu_pd(mask, grid_2), r2));
   _mm512_mask_storeu_pd(
-      grid_3, mask, _mm512_add_pd(_mm512_maskz_loadu_pd(mask, grid_3), r3));
+      grid_3, mask,
+      _mm512_maskz_add_pd(mask, _mm512_maskz_loadu_pd(mask, grid_3), r3));
 }
 
 #else
@@ -389,7 +401,7 @@ static inline void __attribute__((always_inline)) ortho_cx_to_grid_avx512_strip(
       const __m512d p_vec =
           _mm512_maskz_loadu_pd(mask, &pol[0][lxp0 + l][i + cmax]);
       for (int k = 0; k < 4; k++) {
-        acc[l][k] = _mm512_fmadd_pd(p_vec, g_vec[k], acc[l][k]);
+        acc[l][k] = _mm512_mask3_fmadd_pd(p_vec, g_vec[k], acc[l][k], mask);
       }
     }
   }

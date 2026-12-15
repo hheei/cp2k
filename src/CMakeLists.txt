@@ -1422,6 +1422,7 @@ list(
   qs_dispersion_nonloc_kernels.c
   fm/cp_blas_threads.c
   pw/pw_copy_kernels.c
+  xc/xc_libxc_kernels.c
   base/machine_cpuid.c
   base/openmp_trace.c
   base/openmp_trace.c
