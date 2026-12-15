@@ -40,7 +40,7 @@ echo "Saved llvm-mca report to $MCA_OUT"
 #    (Valgrind 3.22 on Ubuntu 24.04 supports AVX2+FMA, not AVX-512 EVEX).
 VG_DIR="$BUILD_TMP/vg_avx2"
 mkdir -p "$VG_DIR"
-MCPU=znver2 SCHEDULE="$PILOT_DIR/mlir/vdw_energy_schedule_tile4.mlir" \
+MCPU=znver2 TARGET=x86_avx2 \
   "$SCRIPT_DIR/build_mlir_kernels.sh" "$VG_DIR/ir" >/dev/null
 GFLIB="$(dirname "$(/usr/bin/gfortran -print-file-name=libgfortran.so)")"
 /usr/bin/gfortran -O3 -march=znver2 -fopenmp -c "$PILOT_DIR/tests/ref_cp2k_vdw_fortran.F90" -o "$VG_DIR/ref_f.o"
@@ -49,7 +49,9 @@ GFLIB="$(dirname "$(/usr/bin/gfortran -print-file-name=libgfortran.so)")"
 /usr/bin/g++ -O3 -march=znver2 -fopenmp -c "$PILOT_DIR/tests/cpp_controls.cpp" -o "$VG_DIR/cpp_ctrl.o"
 /usr/bin/g++ -O3 -march=znver2 -fopenmp -I"$PILOT_DIR/csrc" -c "$PILOT_DIR/tests/test_and_bench.cpp" -o "$VG_DIR/driver.o"
 /usr/bin/g++ -O3 -march=znver2 -fopenmp -o "$VG_DIR/bench_avx2" \
-  "$VG_DIR/driver.o" "$VG_DIR/bridge.o" "$VG_DIR/ir/vdw_energy_mlir.o" \
+  "$VG_DIR/driver.o" "$VG_DIR/bridge.o" \
+  "$VG_DIR/ir/vdw_energy_mlir.o" "$VG_DIR/ir/vdw_spline_batch_mlir.o" \
+  "$VG_DIR/ir/vdw_accum_batch_mlir.o" "$VG_DIR/ir/vdw_energy_inplace_mlir.o" \
   "$VG_DIR/ref_f.o" "$VG_DIR/kern.o" "$VG_DIR/cpp_ctrl.o" \
   -L"$GFLIB" -lgfortran -lm
 

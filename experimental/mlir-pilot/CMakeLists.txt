@@ -7,9 +7,6 @@ cmake_minimum_required(VERSION 3.22)
 
 project(cp2k_mlir_pilot LANGUAGES C)
 
-set(CP2K_MLIR_PILOT_SCHEDULE
-    "${CMAKE_CURRENT_SOURCE_DIR}/mlir/vdw_energy_schedule.mlir"
-    CACHE FILEPATH "Transform Dialect schedule for MLIR vdW_energy_half v1 kernels")
 set(CP2K_MLIR_PILOT_TARGET
     "x86_avx512"
     CACHE STRING "Schedule Library target (x86_avx512, x86_avx2, arm_sve)")
@@ -30,11 +27,7 @@ set(_mlir_objs
 set(_mlir_build_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_mlir_kernels.sh")
 set(_mlir_deps
     "${_mlir_build_script}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/mlir/vdw_energy_payload.mlir"
-    "${CP2K_MLIR_PILOT_SCHEDULE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/payloads/vdw_spline_batch.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/payloads/vdw_accum_batch.mlir"
-    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/payloads/vdw_energy_inplace.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_vdw_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/multi_consumer_fusion.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/producer_consumer_fusion.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/register_tiling.mlir"
@@ -51,7 +44,6 @@ add_custom_command(
   OUTPUT ${_mlir_objs}
   COMMAND ${CMAKE_COMMAND} -E env
           "MLIR_ROOT=${CP2K_MLIR_ROOT}"
-          "SCHEDULE=${CP2K_MLIR_PILOT_SCHEDULE}"
           "TARGET=${CP2K_MLIR_PILOT_TARGET}"
           "MCPU=${CP2K_MLIR_PILOT_MCPU}"
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
@@ -69,7 +61,6 @@ set_source_files_properties(
 
 add_library(mlir_pilot STATIC
   csrc/cp2k_mlir_vdw_bridge.c
-  csrc/cp2k_mlir_vdw_r2_bridge.c
   ${_mlir_objs}
 )
 add_library(cp2k::mlir_pilot ALIAS mlir_pilot)

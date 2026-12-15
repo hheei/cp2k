@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
-# End-to-end verification matrix for the Reusable MLIR Schedule Library PoC.
-# Compiles 4 distinct payloads x 3 pipelines x 4 hardware targets (x86_avx512,
-# x86_avx2, arm_sve, nvidia_gpu) using ZERO custom C++ compiler passes!
+# End-to-end verification matrix for the Reusable MLIR Schedule Library.
+# Compiles 8 payloads (4 conceptual + 4 generated production CP2K vdW payloads)
+# x 3 pipelines x 4 hardware targets (x86_avx512, x86_avx2, arm_sve, nvidia_gpu)
+# using ZERO custom C++ compiler passes!
 set -euo pipefail
 
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 OUT_ROOT="${1:-/tmp/mlir-sched-lib-verify}"
-mkdir -p "$OUT_ROOT"
+GEN_DIR="$OUT_ROOT/gen_payloads"
+mkdir -p "$OUT_ROOT" "$GEN_DIR"
+python3 "$LIB_DIR/generators/gen_vdw_payloads.py" --out-dir "$GEN_DIR" --payload all
+
+resolve_payload_path() {
+  local payload="$1"
+  if [[ -f "$GEN_DIR/${payload}.mlir" ]]; then
+    printf '%s\n' "$GEN_DIR/${payload}.mlir"
+  else
+    printf '%s\n' "$LIB_DIR/payloads/${payload}.mlir"
+  fi
+}
 
 MLIR_LOCAL_ROOT="${MLIR_ROOT:-/home/chlo/.local/share/cp2k/dependencies/mlir-20/root}"
 MLIR_OPT="$MLIR_LOCAL_ROOT/usr/lib/llvm-20/bin/mlir-opt"
@@ -34,8 +46,10 @@ run_cpu_case() {
   source "$LIB_DIR/targets/${target}.env"
 
   local libs="${BASE_LIBS_CSV},$LIB_DIR/targets/${target}.mlir,$LIB_DIR/pipelines/${pipeline}.mlir"
+  local payload_mlir
+  payload_mlir="$(resolve_payload_path "$payload")"
 
-  "$MLIR_OPT" "$LIB_DIR/payloads/${payload}.mlir" \
+  "$MLIR_OPT" "$payload_mlir" \
     --transform-preload-library="transform-library-paths=$libs" \
     --transform-interpreter="entry-point=stage1_fuse_and_tile" \
     --canonicalize --cse \
@@ -85,8 +99,10 @@ run_gpu_case() {
   source "$LIB_DIR/targets/nvidia_gpu.env"
 
   local libs="$LIB_DIR/targets/nvidia_gpu.mlir,$LIB_DIR/pipelines/gpu_fused_compute.mlir"
+  local payload_mlir
+  payload_mlir="$(resolve_payload_path "$payload")"
 
-  "$MLIR_OPT" "$LIB_DIR/payloads/${payload}.mlir" \
+  "$MLIR_OPT" "$payload_mlir" \
     --transform-preload-library="transform-library-paths=$libs" \
     --transform-interpreter="entry-point=$entry" \
     --canonicalize --cse \
@@ -127,8 +143,8 @@ PY
     "$payload" "gpu_fused_compute" "nvidia_gpu" "$entries" "$fmas" "$ptx_lines"
 }
 
-echo "=== Reusable MLIR Schedule Library Verification Matrix (7 Payloads x 4 Targets = 28 Compilations) ==="
-for payload in vdw_energy weighted_contraction vdw_energy_inplace; do
+echo "=== Reusable MLIR Schedule Library Verification Matrix (8 Payloads x 4 Targets = 32 Compilations) ==="
+for payload in vdw_energy weighted_contraction vdw_energy_packed vdw_energy_inplace; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_compute_bound" "$target"
   done
@@ -144,7 +160,7 @@ done
 
 echo ""
 echo "=== Exact LOC Accounting (Schedule Library) ==="
-for sub in payloads transforms targets pipelines; do
+for sub in generators payloads transforms targets pipelines; do
   echo "--- $sub/ ---"
   wc -l "$LIB_DIR/$sub"/*
 done

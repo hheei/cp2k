@@ -18,10 +18,9 @@ GXX="${GXX:-/usr/bin/g++}"
 CLANGXX="${CLANGXX:-/usr/bin/clang++-20}"
 GFLIB="$(dirname "$("$GFORTRAN" -print-file-name=libgfortran.so)")"
 
-echo "=== 1. Compiling MLIR AOT Kernels (Schedule 1: AVX-512 tile8+16w; Schedule 2: AVX2 tile4) ==="
-"$SCRIPT_DIR/build_mlir_kernels.sh" "$PILOT_DIR/ir"
-SCHEDULE="$PILOT_DIR/mlir/vdw_energy_schedule_tile4.mlir" \
-  "$SCRIPT_DIR/build_mlir_kernels.sh" "$BUILD_TMP/ir_tile4"
+echo "=== 1. Compiling MLIR AOT Kernels via Unified Schedule Library (x86_avx512 vs x86_avx2) ==="
+TARGET=x86_avx512 "$SCRIPT_DIR/build_mlir_kernels.sh" "$BUILD_TMP/ir_avx512"
+TARGET=x86_avx2 "$SCRIPT_DIR/build_mlir_kernels.sh" "$BUILD_TMP/ir_avx2"
 
 echo "=== 2. Compiling Reference CP2K Fortran, C++ Controls, and MLIR Bridge ==="
 "$GFORTRAN" -O3 -march=native -fopenmp -c \
@@ -39,7 +38,10 @@ echo "=== 2. Compiling Reference CP2K Fortran, C++ Controls, and MLIR Bridge ===
 "$GXX" -O3 -march=native -fopenmp -o "$BUILD_TMP/bench_tile8" \
   "$BUILD_TMP/test_and_bench_gcc.o" \
   "$BUILD_TMP/cp2k_mlir_vdw_bridge.o" \
-  "$PILOT_DIR/ir/vdw_energy_mlir.o" \
+  "$BUILD_TMP/ir_avx512/vdw_energy_mlir.o" \
+  "$BUILD_TMP/ir_avx512/vdw_spline_batch_mlir.o" \
+  "$BUILD_TMP/ir_avx512/vdw_accum_batch_mlir.o" \
+  "$BUILD_TMP/ir_avx512/vdw_energy_inplace_mlir.o" \
   "$BUILD_TMP/ref_cp2k_vdw_fortran.o" \
   "$BUILD_TMP/qs_dispersion_nonloc_kernels.o" \
   "$BUILD_TMP/cpp_controls_gcc.o" \
@@ -49,7 +51,10 @@ echo "=== 2. Compiling Reference CP2K Fortran, C++ Controls, and MLIR Bridge ===
 "$GXX" -O3 -march=native -fopenmp -o "$BUILD_TMP/bench_tile4" \
   "$BUILD_TMP/test_and_bench_gcc.o" \
   "$BUILD_TMP/cp2k_mlir_vdw_bridge.o" \
-  "$BUILD_TMP/ir_tile4/vdw_energy_mlir.o" \
+  "$BUILD_TMP/ir_avx2/vdw_energy_mlir.o" \
+  "$BUILD_TMP/ir_avx2/vdw_spline_batch_mlir.o" \
+  "$BUILD_TMP/ir_avx2/vdw_accum_batch_mlir.o" \
+  "$BUILD_TMP/ir_avx2/vdw_energy_inplace_mlir.o" \
   "$BUILD_TMP/ref_cp2k_vdw_fortran.o" \
   "$BUILD_TMP/qs_dispersion_nonloc_kernels.o" \
   "$BUILD_TMP/cpp_controls_gcc.o" \
@@ -64,7 +69,10 @@ if [[ -x "$CLANGXX" ]]; then
   "$GXX" -O3 -march=native -fopenmp -o "$BUILD_TMP/bench_clang_1t" \
     "$BUILD_TMP/test_and_bench_clang.o" \
     "$BUILD_TMP/cp2k_mlir_vdw_bridge.o" \
-    "$PILOT_DIR/ir/vdw_energy_mlir.o" \
+    "$BUILD_TMP/ir_avx512/vdw_energy_mlir.o" \
+    "$BUILD_TMP/ir_avx512/vdw_spline_batch_mlir.o" \
+    "$BUILD_TMP/ir_avx512/vdw_accum_batch_mlir.o" \
+    "$BUILD_TMP/ir_avx512/vdw_energy_inplace_mlir.o" \
     "$BUILD_TMP/ref_cp2k_vdw_fortran.o" \
     "$BUILD_TMP/qs_dispersion_nonloc_kernels.o" \
     "$BUILD_TMP/cpp_controls_clang.o" \

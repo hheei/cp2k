@@ -144,7 +144,7 @@ option(CP2K_USE_TREXIO "Enable TREXIO support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_VORI "Enable Libvori support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_TRIC "Enable native TRIC geometry/cell optimizer support" OFF)
 option(CP2K_USE_MLIR_PILOT
-       "Enable experimental MLIR AOT optimization-island pilot (vdW_energy_half)"
+       "Enable experimental MLIR AOT optimization-island pilot (non-local vdW)"
        OFF)
 option(CP2K_USE_CRAY_PM_ENERGY "Enable Cray PM energy framework" OFF)
 option(BUILD_SHARED_LIBS "Build CP2K shared library" ON)
@@ -1263,7 +1263,7 @@ endif()
 if(CP2K_USE_MLIR_PILOT)
   message("  - MLIR Pilot (experimental)\n"
           "    - Target: cp2k::mlir_pilot (experimental/mlir-pilot)\n"
-          "    - Schedule: ${CP2K_MLIR_PILOT_SCHEDULE}\n")
+          "    - Schedule Target: ${CP2K_MLIR_PILOT_TARGET} (mcpu=${CP2K_MLIR_PILOT_MCPU})\n")
 endif()
 
 message(

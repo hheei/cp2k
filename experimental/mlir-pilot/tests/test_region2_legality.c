@@ -535,14 +535,14 @@ static void test_fftw_bridge_and_alignment(void) {
             const int32_t rcur = (nray_loc - ir0 < r_tile) ? (nray_loc - ir0) : r_tile;
             cp2k_mlir_vdw_rtile_fw_gather(nx, nrt, it, bcur, r_tile, s_in, (double *)ta);
             fftw_execute_dft(pf, ta, tb);
-            cp2k_mlir_vdw_rtile_fw_scatter_split(nx, nray_loc, pad, ch0, bcur, ir0, rcur, r_tile, (double *)tb, thetas_ri);
+            cp2k_mlir_vdw_rtile_fw_scatter(nx, nray_loc, 1, pad, ch0, bcur, ir0, rcur, r_tile, (double *)tb, thetas_ri);
           }
           cp2k_mlir_vdw_sfence();
 
           for (int32_t it = 0; it < nrt; it++) {
             const int32_t ir0 = it * r_tile;
             const int32_t rcur = (nray_loc - ir0 < r_tile) ? (nray_loc - ir0) : r_tile;
-            cp2k_mlir_vdw_rtile_bw_gather_split(nx, nray_loc, pad, ch0, bcur, ir0, rcur, r_tile, thetas_ri, (double *)tb);
+            cp2k_mlir_vdw_rtile_bw_gather(nx, nray_loc, 1, pad, ch0, bcur, ir0, rcur, r_tile, thetas_ri, (double *)tb);
             fftw_execute_dft(pb, tb, ta);
             cp2k_mlir_vdw_rtile_bw_scatter(nx, nrt, it, bcur, r_tile, (double *)ta, s_out);
           }
