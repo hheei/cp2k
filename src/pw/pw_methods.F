@@ -253,6 +253,13 @@ MODULE pw_methods
          INTEGER(KIND=C_INT), VALUE                         :: handle, add_mode
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: a, b
       END SUBROUTINE cp2k_mlir_pw_pair_yz_bw_unpack
+      FUNCTION cp2k_mlir_pw_pair_scatter_store(handle, rho_g1, rho_g2) RESULT(ok) &
+         BIND(C, name="cp2k_mlir_pw_pair_scatter_store")
+         IMPORT :: C_DOUBLE_COMPLEX, C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(IN) :: rho_g1, rho_g2
+         INTEGER(KIND=C_INT)                                :: ok
+      END FUNCTION cp2k_mlir_pw_pair_scatter_store
       SUBROUTINE cp2k_mlir_pw_derive_strided(ng, dir0, g3, z_in, z_out, alpha, accum) &
          BIND(C, name="cp2k_mlir_pw_derive_strided")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
@@ -3300,18 +3307,21 @@ CONTAINS
 !> \brief Fused ray-space spin-paired XC gradient (zero tmp_c/tmp_g/z_g/gather/scatter).
 ! **************************************************************************************************
                   FUNCTION pw_mlir_xc_grad_spin_paired(pw_grid, rho_ra, rho_rb, b_vec, nyq, &
-                                                       drho_a, drho_b) RESULT(done)
+                                                       drho_a, drho_b, rho_ga, rho_gb) RESULT(done)
                      TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
                      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_ra, rho_rb
                      REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: b_vec
                      INTEGER, DIMENSION(3), INTENT(IN)                  :: nyq
                      TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(INOUT)  :: drho_a, drho_b
+                     TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: rho_ga, rho_gb
                      LOGICAL                                            :: done
 
                      CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_mlir_xc_grad_ray'
 
+                     COMPLEX(KIND=dp), DIMENSION(1)                     :: dummy_c
                      INTEGER                                            :: handle, idir
-                     INTEGER(KIND=C_INT)                                :: is_half, plan_h
+                     INTEGER(KIND=C_INT)                                :: is_half, plan_h, scattered
+                     LOGICAL                                            :: use_rho_g
                      REAL(KIND=dp)                                      :: norm
                      REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
@@ -3327,15 +3337,31 @@ CONTAINS
                      CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid%para%group%num_pe, mpi)
 
                      dummy_r = 0.0_dp
-                     norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
-                     IF (SIZE(rho_ra%array) > 0) THEN
-                        CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, rho_ra%array, rho_rb%array, 1.0_dp, 1.0_dp)
-                     ELSE
-                        CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, dummy_r, dummy_r, 1.0_dp, 1.0_dp)
+                     dummy_c = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
+                     scattered = 0_C_INT
+                     use_rho_g = PRESENT(rho_ga) .AND. PRESENT(rho_gb)
+                     IF (use_rho_g) THEN
+                        use_rho_g = ASSOCIATED(rho_ga%pw_grid, rho_ra%pw_grid) .AND. &
+                                    ASSOCIATED(rho_gb%pw_grid, rho_rb%pw_grid)
                      END IF
-                     CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
-                                                      mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
-                     CALL cp2k_mlir_pw_ray_x_fw_store(plan_h, norm)
+                     IF (use_rho_g) THEN
+                        IF (SIZE(rho_ga%array) > 0 .AND. SIZE(rho_gb%array) > 0) THEN
+                           scattered = cp2k_mlir_pw_pair_scatter_store(plan_h, rho_ga%array, rho_gb%array)
+                        ELSE
+                           scattered = cp2k_mlir_pw_pair_scatter_store(plan_h, dummy_c, dummy_c)
+                        END IF
+                     END IF
+                     IF (scattered == 0_C_INT) THEN
+                        norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
+                        IF (SIZE(rho_ra%array) > 0) THEN
+                           CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, rho_ra%array, rho_rb%array, 1.0_dp, 1.0_dp)
+                        ELSE
+                           CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, dummy_r, dummy_r, 1.0_dp, 1.0_dp)
+                        END IF
+                        CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
+                                                         mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                        CALL cp2k_mlir_pw_ray_x_fw_store(plan_h, norm)
+                     END IF
 
                      DO idir = 1, 3
                         CALL cp2k_mlir_pw_ray_derive_x_bw(plan_h, INT(idir - 1, KIND=C_INT), &

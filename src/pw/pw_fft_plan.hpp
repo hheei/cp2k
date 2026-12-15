@@ -210,6 +210,8 @@ struct PwPlan {
   std::vector<int32_t> hs_nyq_pair_a, hs_nyq_pair_b;
   std::vector<int32_t> fs_sym_pos, fs_sym_neg;
   bool fs_sym_all_present = false;
+  std::vector<int32_t> full_sym_pos, full_sym_neg;
+  bool full_conj_ok = false, full_sym_all_present = false;
 
   /* Single-threaded FFTW3 plans executed across OpenMP threads */
   FftwPlan p_r2c_z, p_c2c_y_half_fw, p_c2c_y_half_bw, p_c2r_z;

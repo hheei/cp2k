@@ -102,8 +102,11 @@ void build_tile_offsets(int32_t np, int64_t plane_pts,
 void build_gspace_maps(PwPlan &p, int32_t ngpts, const int32_t *g_hat,
                        const std::vector<int32_t> &self_yz_to_full,
                        const std::vector<int32_t> &self_yz_to_half) {
-  if (ngpts <= 0 || g_hat == nullptr)
+  if (ngpts <= 0 || g_hat == nullptr) {
+    if (!p.is_half && p.nrays_self_full > 0)
+      p.full_conj_ok = false;
     return;
+  }
   const int32_t nx = p.nx, ny = p.ny, nz = p.nz, nz_h = p.nz_h;
 
   if (p.is_half) {
@@ -188,18 +191,41 @@ void build_gspace_maps(PwPlan &p, int32_t ngpts, const int32_t *g_hat,
     p.gmap_full_pos.resize(ngpts);
     if (p.grid_span == kPwGridHalfspace)
       p.gmap_full_neg.resize(ngpts);
+    const int64_t n_full_pts = static_cast<int64_t>(nx) * p.nrays_self_full;
+    if (p.full_conj_ok) {
+      p.full_sym_pos.assign(
+          static_cast<size_t>(std::max<int64_t>(n_full_pts, 1)), -1);
+      p.full_sym_neg.assign(
+          static_cast<size_t>(std::max<int64_t>(n_full_pts, 1)), -1);
+    }
     for (int32_t g = 0; g < ngpts; ++g) {
       const int32_t l = g_hat[3LL * g + 0], m = g_hat[3LL * g + 1],
                     n = g_hat[3LL * g + 2];
       const int32_t lx0 = (l >= 0) ? l : (l + nx);
       const int32_t iy0 = (m >= 0) ? m : (m + ny);
       const int32_t iz0 = (n >= 0) ? n : (n + nz);
-      p.gmap_full_pos[g] = self_yz_to_full[iz0 * ny + iy0] * nx + lx0;
-      if (!p.gmap_full_neg.empty()) {
+      const int32_t dst_pos = self_yz_to_full[iz0 * ny + iy0] * nx + lx0;
+      p.gmap_full_pos[g] = dst_pos;
+      if (!p.gmap_full_neg.empty() || p.full_conj_ok) {
         const int32_t lxc = (lx0 == 0) ? 0 : (nx - lx0);
         const int32_t iyc = (iy0 == 0) ? 0 : (ny - iy0);
         const int32_t izc = (iz0 == 0) ? 0 : (nz - iz0);
-        p.gmap_full_neg[g] = self_yz_to_full[izc * ny + iyc] * nx + lxc;
+        const int32_t dst_neg = self_yz_to_full[izc * ny + iyc] * nx + lxc;
+        if (!p.gmap_full_neg.empty())
+          p.gmap_full_neg[g] = dst_neg;
+        if (p.full_conj_ok) {
+          p.full_sym_pos[dst_pos] = g;
+          p.full_sym_neg[dst_neg] = g;
+        }
+      }
+    }
+    if (p.full_conj_ok) {
+      p.full_sym_all_present = true;
+      for (int64_t k = 0; k < n_full_pts; ++k) {
+        if (p.full_sym_pos[k] < 0 || p.full_sym_neg[k] < 0) {
+          p.full_sym_all_present = false;
+          break;
+        }
       }
     }
   }
@@ -454,10 +480,8 @@ int32_t PwPlanRegistry::ensure_plan(
   p.is_full_plane = (tot_full_rays == nyz) ? 1 : 0;
   p.nrays_self_half = p.nray_half[my_pos];
 
-  int32_t conj_ok = (want_half && (grid_span == kPwGridHalfspace ||
-                                   grid_span == kPwGridFullspace))
-                        ? 1
-                        : 0;
+  int32_t conj_ok =
+      (grid_span == kPwGridHalfspace || grid_span == kPwGridFullspace) ? 1 : 0;
   for (int32_t ip = 0; ip < np && conj_ok; ++ip) {
     for (int32_t ir = 0; ir < nyzray[ip]; ++ir) {
       const int32_t iy0 =
@@ -472,7 +496,9 @@ int32_t PwPlanRegistry::ensure_plan(
       }
     }
   }
-  p.is_half = conj_ok;
+  p.is_half = (want_half && conj_ok) ? 1 : 0;
+  p.full_conj_ok =
+      (!p.is_half && conj_ok && grid_span == kPwGridFullspace && !spherical);
 
   const size_t nf = static_cast<size_t>(std::max<int64_t>(tot_full_rays, 1));
   const size_t nh_tot =

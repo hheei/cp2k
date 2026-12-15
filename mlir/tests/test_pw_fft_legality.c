@@ -1125,6 +1125,209 @@ static void test_pw_axpy_and_gidx(void) {
   }
 }
 
+static void test_pair_scatter_store(const char *label, int grid_id, int nx,
+                                    int ny, int nz, int pair_rays,
+                                    int drop_partial) {
+  sim_grid_t g_full, g_half;
+  build_sim_grid(&g_full, grid_id, nx, ny, nz, PW_FULLSPACE, 0, pair_rays, 0);
+  build_sim_grid(&g_half, grid_id + 100, nx, ny, nz, PW_FULLSPACE, 0, pair_rays,
+                 1);
+
+  /* Optionally prune asymmetric modes (including unpaired Nyquist and absent
+   * conjugate partners) and rebuild both plans on the pruned g_hat. */
+  if (drop_partial) {
+    for (int ip = 0; ip < NP; ip++) {
+      int32_t ng_in = g_full.ngpts[ip];
+      int32_t ng_out = 0;
+      for (int32_t k = 0; k < ng_in; k++) {
+        int32_t l = g_full.g_hat[ip][3 * k + 0];
+        int32_t m = g_full.g_hat[ip][3 * k + 1];
+        int32_t n = g_full.g_hat[ip][3 * k + 2];
+        /* Drop an asymmetric subset including some Nyquist & positive modes */
+        if ((l > 0 && ((l + 2 * m + 3 * n) & 3) == 0) ||
+            (l == -(nx / 2) && m > 0 && (n & 1) == 0)) {
+          continue;
+        }
+        g_full.g_hat[ip][3 * ng_out + 0] = l;
+        g_full.g_hat[ip][3 * ng_out + 1] = m;
+        g_full.g_hat[ip][3 * ng_out + 2] = n;
+        g_half.g_hat[ip][3 * ng_out + 0] = l;
+        g_half.g_hat[ip][3 * ng_out + 1] = m;
+        g_half.g_hat[ip][3 * ng_out + 2] = n;
+        ng_out++;
+      }
+      g_full.ngpts[ip] = ng_out;
+      g_half.ngpts[ip] = ng_out;
+      g_full.handles[ip] = cp2k_mlir_pw_plan_ensure(
+          (grid_id + 200) * 10 + ip, nx, ny, nz, g_full.x_cnt[ip], NP, ip,
+          g_full.max_nray, g_full.yzp, g_full.nyzray, g_full.x_start,
+          g_full.x_cnt, PW_FULLSPACE, 0, ng_out, g_full.g_hat[ip], 1, 0,
+          &g_full.is_half[ip]);
+      g_half.handles[ip] = cp2k_mlir_pw_plan_ensure(
+          (grid_id + 300) * 10 + ip, nx, ny, nz, g_half.x_cnt[ip], NP, ip,
+          g_half.max_nray, g_half.yzp, g_half.nyzray, g_half.x_start,
+          g_half.x_cnt, PW_FULLSPACE, 0, ng_out, g_half.g_hat[ip], 1, 1,
+          &g_half.is_half[ip]);
+    }
+  }
+
+  /* Populate arbitrary NON-Hermitian rho_g1, rho_g2 (including non-zero Im on
+   * DC and Nyquist self-conjugate modes) */
+  double *g1[NP], *g2[NP], *r1_ref[NP], *r2_ref[NP];
+  double *da_ref[NP], *db_ref[NP], *da_tst[NP], *db_tst[NP];
+  for (int ip = 0; ip < NP; ip++) {
+    int32_t ng = g_full.ngpts[ip];
+    int64_t np_loc = (int64_t)g_full.x_cnt[ip] * ny * nz;
+    g1[ip] = (double *)malloc((size_t)(2 * (ng > 0 ? ng : 1)) * sizeof(double));
+    g2[ip] = (double *)malloc((size_t)(2 * (ng > 0 ? ng : 1)) * sizeof(double));
+    r1_ref[ip] = (double *)calloc((size_t)(np_loc > 0 ? np_loc : 1), sizeof(double));
+    r2_ref[ip] = (double *)calloc((size_t)(np_loc > 0 ? np_loc : 1), sizeof(double));
+    da_ref[ip] = (double *)calloc((size_t)(np_loc > 0 ? np_loc : 1), sizeof(double));
+    db_ref[ip] = (double *)calloc((size_t)(np_loc > 0 ? np_loc : 1), sizeof(double));
+    da_tst[ip] = (double *)calloc((size_t)(np_loc > 0 ? np_loc : 1), sizeof(double));
+    db_tst[ip] = (double *)calloc((size_t)(np_loc > 0 ? np_loc : 1), sizeof(double));
+    for (int32_t k = 0; k < ng; k++) {
+      int32_t l = g_full.g_hat[ip][3 * k + 0];
+      int32_t m = g_full.g_hat[ip][3 * k + 1];
+      int32_t n = g_full.g_hat[ip][3 * k + 2];
+      g1[ip][2 * k + 0] = sin(0.31 * l - 0.17 * m + 0.23 * n + 0.5);
+      g1[ip][2 * k + 1] = cos(0.19 * l + 0.41 * m - 0.13 * n + 0.7);
+      g2[ip][2 * k + 0] = cos(0.27 * l + 0.11 * m + 0.37 * n - 0.4);
+      g2[ip][2 * k + 1] = sin(0.43 * l - 0.29 * m + 0.17 * n + 0.9);
+    }
+  }
+
+  /* Verify unpaired ray distribution cleanly returns 0 (fallback) */
+  if (!pair_rays) {
+    for (int ip = 0; ip < NP; ip++) {
+      int32_t ok = cp2k_mlir_pw_pair_scatter_store(g_full.handles[ip], g1[ip],
+                                                   g2[ip]);
+      if (ok != 0) {
+        fprintf(stderr, "FAIL [%s]: expected fallback (0), got %d\n", label,
+                ok);
+        exit(1);
+      }
+    }
+    printf("[%-38s] fallback=0 OK\n", label);
+    goto cleanup;
+  }
+
+  /* Reference: r1 = IFFT_c2r(g1), r2 = IFFT_c2r(g2) via r3d_scatter_x_bw +
+   * r3d_yz_bw_unpack, then pair_yz_fw_pack + alltoall + ray_x_fw_store */
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_r3d_scatter_x_bw(g_half.handles[ip], g1[ip]);
+  sim_alltoallv(&g_half, 1, 1);
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_r3d_yz_bw_unpack(g_half.handles[ip], r1_ref[ip]);
+
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_r3d_scatter_x_bw(g_half.handles[ip], g2[ip]);
+  sim_alltoallv(&g_half, 1, 1);
+  for (int ip = 0; ip < NP; ip++)
+    cp2k_mlir_pw_r3d_yz_bw_unpack(g_half.handles[ip], r2_ref[ip]);
+
+  /* Direct test: pair_scatter_store -> ray_x_bw_from_store -> pair_yz_bw_unpack
+   * must match (r1_ref, r2_ref) AND ray_derive_x_bw must match c2r+pair_fw */
+  double scale = 1.0 / ((double)nx * (double)ny * (double)nz);
+  double b[3] = {0.73, 0.61, 0.53};
+  int nyq[3] = {(nx % 2 == 0) ? (-nx / 2) : (nx + 1),
+                (ny % 2 == 0) ? (-ny / 2) : (ny + 1),
+                (nz % 2 == 0) ? (-nz / 2) : (nz + 1)};
+
+  double roundtrip_err = 0.0, rt_ref_max = 0.0;
+  double grad_err = 0.0, grad_ref_max = 0.0;
+  for (int ip = 0; ip < NP; ip++) {
+    int32_t ok =
+        cp2k_mlir_pw_pair_scatter_store(g_full.handles[ip], g1[ip], g2[ip]);
+    if (ok != 1) {
+      fprintf(stderr, "FAIL [%s]: pair_scatter_store returned %d\n", label, ok);
+      exit(1);
+    }
+    cp2k_mlir_pw_ray_x_bw_from_store(g_full.handles[ip]);
+  }
+  sim_alltoallv(&g_full, 0, 1);
+  for (int ip = 0; ip < NP; ip++) {
+    cp2k_mlir_pw_pair_yz_bw_unpack(g_full.handles[ip], da_tst[ip], db_tst[ip],
+                                   0);
+    int64_t np_loc = (int64_t)g_full.x_cnt[ip] * ny * nz;
+    for (int64_t i = 0; i < np_loc; i++) {
+      if (!isfinite(r1_ref[ip][i]) || !isfinite(r2_ref[ip][i]) ||
+          !isfinite(da_tst[ip][i]) || !isfinite(db_tst[ip][i])) {
+        fprintf(stderr, "FAIL [%s]: non-finite roundtrip value\n", label);
+        exit(1);
+      }
+      rt_ref_max = fmax(rt_ref_max, fabs(r1_ref[ip][i]));
+      rt_ref_max = fmax(rt_ref_max, fabs(r2_ref[ip][i]));
+      roundtrip_err = fmax(roundtrip_err, fabs(da_tst[ip][i] - r1_ref[ip][i]));
+      roundtrip_err = fmax(roundtrip_err, fabs(db_tst[ip][i] - r2_ref[ip][i]));
+    }
+  }
+
+  for (int dir0 = 0; dir0 < 3; dir0++) {
+    /* Reference gradient via real-space pair_yz_fw_pack + ray_x_fw_store */
+    for (int ip = 0; ip < NP; ip++)
+      cp2k_mlir_pw_pair_yz_fw_pack(g_full.handles[ip], r1_ref[ip], r2_ref[ip],
+                                   1.0, 1.0);
+    sim_alltoallv(&g_full, 0, 0);
+    for (int ip = 0; ip < NP; ip++) {
+      cp2k_mlir_pw_ray_x_fw_store(g_full.handles[ip], scale);
+      cp2k_mlir_pw_ray_derive_x_bw(g_full.handles[ip], dir0, b[dir0],
+                                   nyq[dir0]);
+    }
+    sim_alltoallv(&g_full, 0, 1);
+    for (int ip = 0; ip < NP; ip++)
+      cp2k_mlir_pw_pair_yz_bw_unpack(g_full.handles[ip], da_ref[ip], db_ref[ip],
+                                     0);
+
+    /* Direct gradient via pair_scatter_store */
+    for (int ip = 0; ip < NP; ip++) {
+      cp2k_mlir_pw_pair_scatter_store(g_full.handles[ip], g1[ip], g2[ip]);
+      cp2k_mlir_pw_ray_derive_x_bw(g_full.handles[ip], dir0, b[dir0],
+                                   nyq[dir0]);
+    }
+    sim_alltoallv(&g_full, 0, 1);
+    for (int ip = 0; ip < NP; ip++) {
+      cp2k_mlir_pw_pair_yz_bw_unpack(g_full.handles[ip], da_tst[ip], db_tst[ip],
+                                     0);
+      int64_t np_loc = (int64_t)g_full.x_cnt[ip] * ny * nz;
+      for (int64_t i = 0; i < np_loc; i++) {
+        if (!isfinite(da_ref[ip][i]) || !isfinite(db_ref[ip][i]) ||
+            !isfinite(da_tst[ip][i]) || !isfinite(db_tst[ip][i])) {
+          fprintf(stderr, "FAIL [%s]: non-finite grad value\n", label);
+          exit(1);
+        }
+        grad_ref_max = fmax(grad_ref_max, fabs(da_ref[ip][i]));
+        grad_ref_max = fmax(grad_ref_max, fabs(db_ref[ip][i]));
+        grad_err = fmax(grad_err, fabs(da_tst[ip][i] - da_ref[ip][i]));
+        grad_err = fmax(grad_err, fabs(db_tst[ip][i] - db_ref[ip][i]));
+      }
+    }
+  }
+
+  double rt_rel = roundtrip_err / fmax(rt_ref_max, 1.0);
+  double grad_rel = grad_err / fmax(grad_ref_max, 1.0);
+  printf("[%-38s] rt_rel=%.3e | grad_rel=%.3e\n", label, rt_rel, grad_rel);
+  if (rt_rel > 1e-14 || grad_rel > 1e-14) {
+    fprintf(stderr, "FAIL [%s]: pair_scatter_store tolerance exceeded!\n",
+            label);
+    exit(1);
+  }
+
+cleanup:
+  for (int ip = 0; ip < NP; ip++) {
+    free(g1[ip]);
+    free(g2[ip]);
+    free(r1_ref[ip]);
+    free(r2_ref[ip]);
+    free(da_ref[ip]);
+    free(db_ref[ip]);
+    free(da_tst[ip]);
+    free(db_tst[ip]);
+  }
+  free_sim_grid(&g_full);
+  free_sim_grid(&g_half);
+}
+
 int main(void) {
   test_real_case("HALFSPACE even 16x16x18 (sph=0)", 1, 16, 16, 18, PW_HALFSPACE,
                  0, 1, 1);
@@ -1162,6 +1365,14 @@ int main(void) {
                   0, 1, 1, 1);
   test_rks_ray_xc("FULLSPACE full 16x16x18 tot=0", 20, 16, 16, 18, PW_FULLSPACE,
                   0, 1, 0, 0);
+  test_pair_scatter_store("PAIR_SCATTER even 16x16x18 full", 21, 16, 16, 18, 1,
+                          0);
+  test_pair_scatter_store("PAIR_SCATTER odd  15x17x19 full", 22, 15, 17, 19, 1,
+                          0);
+  test_pair_scatter_store("PAIR_SCATTER even 16x16x18 partial", 23, 16, 16, 18,
+                          1, 1);
+  test_pair_scatter_store("PAIR_SCATTER unpaired fallback", 24, 16, 16, 18, 0,
+                          0);
   test_derive_and_boxes();
   test_pw_copy_pack_kernels();
   test_pw_axpy_and_gidx();

@@ -41,6 +41,8 @@ void xc_div_post_yz_fw_pack(PwPlan &p, int32_t is_first, int32_t has_tot,
                             const double *nt, const double *dra,
                             const double *drb);
 void pair_yz_bw_unpack(PwPlan &p, double *a, double *b, int32_t add_mode);
+int32_t pair_scatter_store(PwPlan &p, const double *rho_g1,
+                           const double *rho_g2);
 
 /* Unified ray-space X-FFT & derivative operations (use_half_mode: false=UKS,
  * true=RKS) */

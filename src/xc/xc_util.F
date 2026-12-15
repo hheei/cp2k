@@ -467,11 +467,12 @@ CONTAINS
 !> \param drho_a alpha gradient in real space
 !> \param drho_b beta gradient in real space
 ! **************************************************************************************************
-   SUBROUTINE xc_pw_gradient_spin_paired(rho_ra, rho_rb, tmp_g, pw_pool, drho_a, drho_b)
+   SUBROUTINE xc_pw_gradient_spin_paired(rho_ra, rho_rb, tmp_g, pw_pool, drho_a, drho_b, rho_ga, rho_gb)
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_ra, rho_rb
       TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: tmp_g
       TYPE(pw_pool_type), INTENT(IN)                     :: pw_pool
       TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(INOUT)  :: drho_a, drho_b
+      TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: rho_ga, rho_gb
 
       CHARACTER(len=*), PARAMETER :: routineN = 'xc_pw_gradient_spin_paired'
 
@@ -503,11 +504,14 @@ CONTAINS
            ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)) THEN
          IF (pw_mlir_xc_grad_spin_paired(pw_grid, rho_ra, rho_rb, &
                                          [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
-                                         nyq, drho_a, drho_b)) THEN
+                                         nyq, drho_a, drho_b, rho_ga=rho_ga, rho_gb=rho_gb)) THEN
             CALL timestop(handle)
             RETURN
          END IF
       END IF
+#else
+      MARK_USED(rho_ga)
+      MARK_USED(rho_gb)
 #endif
 
       CALL pw_pool%create_pw(tmp_c)

@@ -1046,9 +1046,58 @@ void ray_x_bw_from_store(PwPlan &p, bool use_half_mode) {
 }
 
 /* ============================================================================
- * 5. Fused RKS Real-Space Helper Stages
+ * 5. Fused RKS / UKS Direct G-Space Scatter-Store Helpers
  * ============================================================================
  */
+int32_t pair_scatter_store(PwPlan &p, const double *rho_g1,
+                           const double *rho_g2) {
+  if (p.is_half || !p.full_conj_ok)
+    return 0;
+  const int64_t n_pts = static_cast<int64_t>(p.nx) * p.nrays_self_full;
+  if (n_pts <= 0)
+    return 1;
+  p.z_rays.ensure(static_cast<size_t>(n_pts));
+  double *dst = p.z_rays.as_double();
+  const int32_t *pos = p.full_sym_pos.data();
+  const int32_t *neg = p.full_sym_neg.data();
+  if (p.full_sym_all_present) {
+    cp2k::hpc::parallel_range(
+        n_pts, 4096, p.nthreads, [&](int, int64_t s, int64_t e) {
+      for (int64_t k = s; k < e; ++k) {
+        const int32_t gp = pos[k], gn = neg[k];
+        const double a1r = rho_g1[2LL * gp], a1i = rho_g1[2LL * gp + 1];
+        const double b1r = rho_g1[2LL * gn], b1i = rho_g1[2LL * gn + 1];
+        const double a2r = rho_g2[2LL * gp], a2i = rho_g2[2LL * gp + 1];
+        const double b2r = rho_g2[2LL * gn], b2i = rho_g2[2LL * gn + 1];
+        const double p1r = 0.5 * (a1r + b1r), p1i = 0.5 * (a1i - b1i);
+        const double p2r = 0.5 * (a2r + b2r), p2i = 0.5 * (a2i - b2i);
+        dst[2LL * k] = p1r - p2i;
+        dst[2LL * k + 1] = p1i + p2r;
+      }
+    });
+  } else {
+    cp2k::hpc::parallel_range(
+        n_pts, 4096, p.nthreads, [&](int, int64_t s, int64_t e) {
+      for (int64_t k = s; k < e; ++k) {
+        const int32_t gp = pos[k], gn = neg[k];
+        const double a1r = (gp >= 0) ? rho_g1[2LL * gp] : 0.0;
+        const double a1i = (gp >= 0) ? rho_g1[2LL * gp + 1] : 0.0;
+        const double b1r = (gn >= 0) ? rho_g1[2LL * gn] : 0.0;
+        const double b1i = (gn >= 0) ? rho_g1[2LL * gn + 1] : 0.0;
+        const double a2r = (gp >= 0) ? rho_g2[2LL * gp] : 0.0;
+        const double a2i = (gp >= 0) ? rho_g2[2LL * gp + 1] : 0.0;
+        const double b2r = (gn >= 0) ? rho_g2[2LL * gn] : 0.0;
+        const double b2i = (gn >= 0) ? rho_g2[2LL * gn + 1] : 0.0;
+        const double p1r = 0.5 * (a1r + b1r), p1i = 0.5 * (a1i - b1i);
+        const double p2r = 0.5 * (a2r + b2r), p2i = 0.5 * (a2i - b2i);
+        dst[2LL * k] = p1r - p2i;
+        dst[2LL * k + 1] = p1i + p2r;
+      }
+    });
+  }
+  return 1;
+}
+
 void r3d_scatter_store(PwPlan &p, const double *pw_c1d) {
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
   if (nr <= 0)

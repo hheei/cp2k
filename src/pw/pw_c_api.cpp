@@ -177,6 +177,17 @@ void cp2k_mlir_pw_pair_yz_bw_unpack(int32_t handle, double *a, double *b,
                               a, b, add_mode);
 }
 
+int32_t cp2k_mlir_pw_pair_scatter_store(int32_t handle, const double *rho_g1,
+                                        const double *rho_g2) {
+  const int32_t ok = cp2k::pw::pair_scatter_store(
+      cp2k::pw::PwPlanRegistry::instance().get(handle), rho_g1, rho_g2);
+  if (ok && cp2k::hpc::diag_enabled()) {
+    cp2k::hpc::runtime_diag().pw_ray_xc_calls.fetch_add(
+        1, std::memory_order_relaxed);
+  }
+  return ok;
+}
+
 void cp2k_mlir_pw_r3d_scatter_store(int32_t handle, const double *pw_c1d) {
   cp2k::pw::r3d_scatter_store(cp2k::pw::PwPlanRegistry::instance().get(handle),
                               pw_c1d);
@@ -275,6 +286,10 @@ void cp2k_mlir_pw_ray_x_fw_derive_accum(int32_t, int32_t, double, int32_t,
                                         double, int32_t) {}
 void cp2k_mlir_pw_ray_x_bw_from_store(int32_t) {}
 void cp2k_mlir_pw_pair_yz_bw_unpack(int32_t, double *, double *, int32_t) {}
+int32_t cp2k_mlir_pw_pair_scatter_store(int32_t, const double *,
+                                        const double *) {
+  return 0;
+}
 void cp2k_mlir_pw_r3d_scatter_store(int32_t, const double *) {}
 void cp2k_mlir_pw_ray_x_fw_store_rks(int32_t, double) {}
 void cp2k_mlir_pw_ray_derive_x_bw_rks(int32_t, int32_t, double, int32_t) {}

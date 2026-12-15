@@ -95,6 +95,8 @@ void cp2k_mlir_pw_ray_x_fw_derive_accum(int32_t handle, int32_t dir0,
 void cp2k_mlir_pw_ray_x_bw_from_store(int32_t handle);
 void cp2k_mlir_pw_pair_yz_bw_unpack(int32_t handle, double *a, double *b,
                                     int32_t add_mode);
+int32_t cp2k_mlir_pw_pair_scatter_store(int32_t handle, const double *rho_g1,
+                                        const double *rho_g2);
 
 /* ============================================================================
  * 5b. Fused Ray-Space RKS XC Gradient & Divergence (Half-Z R2C/C2R)
