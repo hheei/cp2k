@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Unified AOT MLIR compilation script for CP2K MLIR Pilot (Regions 1, 2A, 2B, 3).
-# Generates all parametric vdW + XC payloads via gen_vdw_payloads.py and
-# gen_xc_payloads.py, compiling them through the SINGLE reusable Schedule Library
-# pipeline and asserting 0 heap allocations (memref.alloc / malloc / memrefCopy).
+# Unified AOT MLIR compilation script for CP2K MLIR Pilot (Regions 1, 2A, 2B, 3, 4).
+# Generates all parametric vdW + XC + Grid payloads via gen_*_payloads.py,
+# compiling them through the SINGLE reusable Schedule Library pipeline and
+# asserting 0 heap allocations (memref.alloc / malloc / memrefCopy).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -10,6 +10,7 @@ PILOT_DIR="$(dirname "$SCRIPT_DIR")"
 LIB_DIR="$PILOT_DIR/schedule-library"
 GEN_VDW_PY="$LIB_DIR/generators/gen_vdw_payloads.py"
 GEN_XC_PY="$LIB_DIR/generators/gen_xc_payloads.py"
+GEN_GRID_PY="$LIB_DIR/generators/gen_grid_payloads.py"
 IR_DIR="${1:-$PILOT_DIR/ir}"
 MCPU="${MCPU:-native}"
 TARGET="${TARGET:-x86_avx512}"
@@ -36,20 +37,22 @@ LLC_BIN="${LLVM_LLC:-/usr/lib/llvm-20/bin/llc}"
 [[ -x "$OPT_BIN" ]] || OPT_BIN="$(command -v opt)"
 [[ -x "$LLC_BIN" ]] || LLC_BIN="$(command -v llc)"
 
-GEN_DIR="$IR_DIR/gen_payloads"
-mkdir -p "$IR_DIR" "$GEN_DIR"
-PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_VDW_PY" --out-dir "$GEN_DIR" --payload all
-PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_XC_PY"  --out-dir "$GEN_DIR" --payload all
-
 source "$LIB_DIR/transforms/buffer_elimination.sh"
 source "$LIB_DIR/targets/${TARGET}.env"
+TARGET_VF="${TARGET_VF:-8}"
+
+GEN_DIR="$IR_DIR/gen_payloads"
+mkdir -p "$IR_DIR" "$GEN_DIR"
+PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_VDW_PY"  --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_XC_PY"   --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$GEN_GRID_PY" --out-dir "$GEN_DIR" --payload all --vf "$TARGET_VF"
 HOST_TRIPLE="${TARGET_TRIPLE:-}"
 if [[ -z "$HOST_TRIPLE" && "$TARGET" == x86_* ]]; then
   HOST_TRIPLE="x86_64-unknown-linux-gnu"
 fi
 TRIPLE_ARGS=()
 [[ -n "$HOST_TRIPLE" ]] && TRIPLE_ARGS=(-mtriple="$HOST_TRIPLE")
-BASE_LIBS_CSV="$LIB_DIR/transforms/multi_consumer_fusion.mlir,$LIB_DIR/transforms/producer_consumer_fusion.mlir,$LIB_DIR/transforms/register_tiling.mlir,$LIB_DIR/transforms/small_contraction.mlir,$LIB_DIR/transforms/vector_reduction.mlir"
+BASE_LIBS_CSV="$LIB_DIR/transforms/multi_consumer_fusion.mlir,$LIB_DIR/transforms/producer_consumer_fusion.mlir,$LIB_DIR/transforms/register_tiling.mlir,$LIB_DIR/transforms/small_contraction.mlir,$LIB_DIR/transforms/vector_reduction.mlir,$LIB_DIR/transforms/masked_vectorization.mlir"
 
 build_sched_lib_obj() {
   local payload="$1" pipeline="$2" obj_name="$3"
@@ -104,5 +107,8 @@ build_sched_lib_obj "vdw_spline_batch"   "cpu_memory_bound"  "vdw_spline_batch_m
 build_sched_lib_obj "vdw_accum_batch"    "cpu_memory_bound"  "vdw_accum_batch_mlir.o"
 build_sched_lib_obj "vdw_energy_inplace" "cpu_compute_bound" "vdw_energy_inplace_mlir.o"
 build_sched_lib_obj "xc_gga_kernels"     "cpu_memory_bound"  "xc_gga_kernels_mlir.o"
+build_sched_lib_obj "grid_move_center"   "cpu_masked_span"   "grid_move_center_mlir.o"
+build_sched_lib_obj "grid_collocate"     "cpu_masked_span"   "grid_collocate_mlir.o"
+build_sched_lib_obj "grid_integrate"     "cpu_masked_span"   "grid_integrate_mlir.o"
 
-echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_spline_batch_mlir.o, vdw_accum_batch_mlir.o, vdw_energy_inplace_mlir.o, xc_gga_kernels_mlir.o"
+echo "Built unified Schedule-Library MLIR AOT objects in $IR_DIR (target=$TARGET, mcpu=$MCPU): vdw_energy_mlir.o, vdw_spline_batch_mlir.o, vdw_accum_batch_mlir.o, vdw_energy_inplace_mlir.o, xc_gga_kernels_mlir.o, grid_move_center_mlir.o, grid_collocate_mlir.o, grid_integrate_mlir.o"

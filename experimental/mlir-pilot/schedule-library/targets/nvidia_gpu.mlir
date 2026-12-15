@@ -45,4 +45,48 @@ module attributes {transform.with_named_sequence} {
     }
     transform.yield
   }
+
+  transform.named_sequence @target_gpu_grid(%root: !transform.any_op {transform.readonly}) {
+    %f_mc = transform.structured.match ops{["func.func"]} attributes{pilot.pattern = "grid_masked_2d"} in %root : (!transform.any_op) -> !transform.any_op
+    transform.foreach %f_mc : !transform.any_op {
+    ^bb0(%f: !transform.any_op):
+      %op = transform.structured.match attributes{pilot.role = "masked_2d_op"} in %f : (!transform.any_op) -> !transform.any_op
+      %t, %fa = transform.structured.tile_using_forall %op tile_sizes [0, 1] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+      transform.apply_patterns to %f {
+        transform.apply_patterns.canonicalization
+        transform.apply_patterns.linalg.tiling_canonicalization
+        transform.apply_patterns.tensor.fold_tensor_subset_ops
+      } : !transform.any_op
+    }
+    %f_col = transform.structured.match ops{["func.func"]} attributes{pilot.pattern = "grid_masked_1d"} in %root : (!transform.any_op) -> !transform.any_op
+    transform.foreach %f_col : !transform.any_op {
+    ^bb0(%f: !transform.any_op):
+      %op = transform.structured.match attributes{pilot.role = "masked_1d_op"} in %f : (!transform.any_op) -> !transform.any_op
+      %t, %fa = transform.structured.tile_using_forall %op tile_sizes [1] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+      transform.apply_patterns to %f {
+        transform.apply_patterns.canonicalization
+        transform.apply_patterns.linalg.tiling_canonicalization
+        transform.apply_patterns.tensor.fold_tensor_subset_ops
+      } : !transform.any_op
+    }
+    %f_int = transform.structured.match ops{["func.func"]} attributes{pilot.pattern = "grid_gpu_int"} in %root : (!transform.any_op) -> !transform.any_op
+    transform.foreach %f_int : !transform.any_op {
+    ^bb0(%f: !transform.any_op):
+      %red = transform.structured.match attributes{pilot.role = "grid_int_contract"} in %f : (!transform.any_op) -> !transform.any_op
+      %t, %fa = transform.structured.tile_using_forall %red tile_sizes [1, 1, 0] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)
+      %vp = transform.structured.match attributes{pilot.role = "grid_view_p"} in %f : (!transform.any_op) -> !transform.any_op
+      %vg = transform.structured.match attributes{pilot.role = "grid_view_g"} in %f : (!transform.any_op) -> !transform.any_op
+      %vp1, %fa1 = transform.structured.fuse_into_containing_op %vp into %fa : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+      %vg1, %fa2 = transform.structured.fuse_into_containing_op %vg into %fa : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)
+      %t_k, %lk = transform.structured.tile_using_for %t tile_sizes [0, 0, 1] : (!transform.any_op) -> (!transform.any_op, !transform.op<"scf.for">)
+      %vp2, %lk1 = transform.structured.fuse_into_containing_op %vp1 into %lk : (!transform.any_op, !transform.op<"scf.for">) -> (!transform.any_op, !transform.any_op)
+      %vg2, %lk2 = transform.structured.fuse_into_containing_op %vg1 into %lk : (!transform.any_op, !transform.op<"scf.for">) -> (!transform.any_op, !transform.any_op)
+      transform.apply_patterns to %f {
+        transform.apply_patterns.canonicalization
+        transform.apply_patterns.linalg.tiling_canonicalization
+        transform.apply_patterns.tensor.fold_tensor_subset_ops
+      } : !transform.any_op
+    }
+    transform.yield
+  }
 }

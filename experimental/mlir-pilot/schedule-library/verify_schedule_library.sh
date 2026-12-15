@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end verification matrix for the Reusable MLIR Schedule Library.
-# Compiles 8 payloads (4 conceptual + 4 generated production CP2K vdW payloads)
-# x 3 pipelines x 4 hardware targets (x86_avx512, x86_avx2, arm_sve, nvidia_gpu)
+# Compiles 12 payloads (4 conceptual + 4 vdW + 1 XC + 3 Grid)
+# x 4 pipelines x 4 hardware targets (x86_avx512, x86_avx2, arm_sve, nvidia_gpu)
 # using ZERO custom C++ compiler passes!
 set -euo pipefail
 
@@ -11,10 +11,19 @@ GEN_DIR="$OUT_ROOT/gen_payloads"
 mkdir -p "$OUT_ROOT" "$GEN_DIR"
 PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_vdw_payloads.py" --out-dir "$GEN_DIR" --payload all
 PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_xc_payloads.py"  --out-dir "$GEN_DIR" --payload all
+PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_grid_payloads.py" --out-dir "$GEN_DIR" --payload all --vf 8
+PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_grid_payloads.py" --out-dir "$GEN_DIR/vf4" --payload grid_collocate --vf 4
+PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_grid_payloads.py" --out-dir "$GEN_DIR/vf4" --payload grid_integrate --vf 4
+PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_grid_payloads.py" --out-dir "$GEN_DIR/gpu" --payload grid_collocate --vf 0
+PYTHONDONTWRITEBYTECODE=1 python3 "$LIB_DIR/generators/gen_grid_payloads.py" --out-dir "$GEN_DIR/gpu" --payload grid_integrate --vf 0
 
 resolve_payload_path() {
-  local payload="$1"
-  if [[ -f "$GEN_DIR/${payload}.mlir" ]]; then
+  local payload="$1" target="${2:-}"
+  if [[ ( "$payload" == "grid_collocate" || "$payload" == "grid_integrate" ) && "$target" == "nvidia_gpu" ]]; then
+    printf '%s\n' "$GEN_DIR/gpu/${payload}.mlir"
+  elif [[ ( "$payload" == "grid_collocate" || "$payload" == "grid_integrate" ) && ( "$target" == "x86_avx2" || "$target" == "arm_sve" ) ]]; then
+    printf '%s\n' "$GEN_DIR/vf4/${payload}.mlir"
+  elif [[ -f "$GEN_DIR/${payload}.mlir" ]]; then
     printf '%s\n' "$GEN_DIR/${payload}.mlir"
   else
     printf '%s\n' "$LIB_DIR/payloads/${payload}.mlir"
@@ -36,6 +45,7 @@ TRANSFORM_LIBS=(
   "$LIB_DIR/transforms/register_tiling.mlir"
   "$LIB_DIR/transforms/small_contraction.mlir"
   "$LIB_DIR/transforms/vector_reduction.mlir"
+  "$LIB_DIR/transforms/masked_vectorization.mlir"
 )
 BASE_LIBS_CSV="$(IFS=,; echo "${TRANSFORM_LIBS[*]}")"
 
@@ -48,7 +58,7 @@ run_cpu_case() {
 
   local libs="${BASE_LIBS_CSV},$LIB_DIR/targets/${target}.mlir,$LIB_DIR/pipelines/${pipeline}.mlir"
   local payload_mlir
-  payload_mlir="$(resolve_payload_path "$payload")"
+  payload_mlir="$(resolve_payload_path "$payload" "$target")"
 
   "$MLIR_OPT" "$payload_mlir" \
     --transform-preload-library="transform-library-paths=$libs" \
@@ -101,7 +111,7 @@ run_gpu_case() {
 
   local libs="$LIB_DIR/targets/nvidia_gpu.mlir,$LIB_DIR/pipelines/gpu_fused_compute.mlir"
   local payload_mlir
-  payload_mlir="$(resolve_payload_path "$payload")"
+  payload_mlir="$(resolve_payload_path "$payload" "nvidia_gpu")"
 
   "$MLIR_OPT" "$payload_mlir" \
     --transform-preload-library="transform-library-paths=$libs" \
@@ -154,7 +164,7 @@ PY
     "$payload" "gpu_fused_compute" "nvidia_gpu" "$entries" "$fmas" "$ptx_lines"
 }
 
-echo "=== Reusable MLIR Schedule Library Verification Matrix (9 Payloads x 4 Targets = 36 Compilations) ==="
+echo "=== Reusable MLIR Schedule Library Verification Matrix (12 Payloads x 4 Targets = 48 Compilations) ==="
 for payload in vdw_energy weighted_contraction vdw_energy_packed vdw_energy_inplace; do
   for target in x86_avx512 x86_avx2 arm_sve; do
     run_cpu_case "$payload" "cpu_compute_bound" "$target"
@@ -167,6 +177,13 @@ for payload in vdw_spline xc_postprocess vdw_spline_batch vdw_accum_batch xc_gga
     run_cpu_case "$payload" "cpu_memory_bound" "$target"
   done
   run_gpu_case "$payload" "stage1_gpu_memory"
+done
+
+for payload in grid_move_center grid_collocate grid_integrate; do
+  for target in x86_avx512 x86_avx2 arm_sve; do
+    run_cpu_case "$payload" "cpu_masked_span" "$target"
+  done
+  run_gpu_case "$payload" "stage1_gpu_grid"
 done
 
 echo ""

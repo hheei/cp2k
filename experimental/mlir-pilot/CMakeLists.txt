@@ -24,6 +24,9 @@ set(_mlir_objs
     "${_mlir_ir_dir}/vdw_accum_batch_mlir.o"
     "${_mlir_ir_dir}/vdw_energy_inplace_mlir.o"
     "${_mlir_ir_dir}/xc_gga_kernels_mlir.o"
+    "${_mlir_ir_dir}/grid_move_center_mlir.o"
+    "${_mlir_ir_dir}/grid_collocate_mlir.o"
+    "${_mlir_ir_dir}/grid_integrate_mlir.o"
 )
 set(_mlir_build_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_mlir_kernels.sh")
 set(_mlir_deps
@@ -31,16 +34,19 @@ set(_mlir_deps
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/mlir_gen_common.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_vdw_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_xc_payloads.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/generators/gen_grid_payloads.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/multi_consumer_fusion.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/producer_consumer_fusion.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/register_tiling.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/small_contraction.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/vector_reduction.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/masked_vectorization.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/transforms/buffer_elimination.sh"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/targets/${CP2K_MLIR_PILOT_TARGET}.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/targets/${CP2K_MLIR_PILOT_TARGET}.env"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/pipelines/cpu_compute_bound.mlir"
     "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/pipelines/cpu_memory_bound.mlir"
+    "${CMAKE_CURRENT_SOURCE_DIR}/schedule-library/pipelines/cpu_masked_span.mlir"
 )
 
 add_custom_command(
@@ -51,7 +57,7 @@ add_custom_command(
           "MCPU=${CP2K_MLIR_PILOT_MCPU}"
           bash "${_mlir_build_script}" "${_mlir_ir_dir}"
   DEPENDS ${_mlir_deps}
-  COMMENT "AOT compiling MLIR Regions 1-3 (vdW + XC GGA) kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
+  COMMENT "AOT compiling MLIR Regions 1-4 (vdW + XC GGA + Grid) kernels (${CP2K_MLIR_PILOT_TARGET}, ${CP2K_MLIR_PILOT_MCPU})"
   VERBATIM
 )
 
@@ -65,6 +71,7 @@ set_source_files_properties(
 add_library(mlir_pilot STATIC
   csrc/cp2k_mlir_vdw_bridge.c
   csrc/cp2k_mlir_xc_bridge.c
+  csrc/cp2k_mlir_grid_bridge.c
   ${_mlir_objs}
 )
 add_library(cp2k::mlir_pilot ALIAS mlir_pilot)
