@@ -14,9 +14,13 @@ on:
         default: Release
         options: [Release, RelWithDebInfo, Debug, Generic]
       enable_mlir:
-        description: "Build and test with CP2K_USE_MLIR=ON"
+        description: "Build and test with CP2K_USE_MLIR=ON (includes 4-target matrix & ASan/UBSan/MPI legality suites)"
         type: boolean
         default: true
+      run_install_smoke:
+        description: "Run tools/check_install_smoke.sh after build"
+        type: boolean
+        default: false
       domains:
         description: "Space-separated domains to test (e.g. 'scf xc vdw grid fft tric')"
         type: string
@@ -34,8 +38,6 @@ env:
   CC: gcc-13
   CXX: g++-13
   FC: gfortran-13
-  CCACHE_DIR: ${{ runner.temp }}/ccache
-  CP2K_MLIR_CACHE_DIR: ${{ runner.temp }}/mlir-aot-cache
   OMPI_ALLOW_RUN_AS_ROOT: "1"
   OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
 
@@ -51,7 +53,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-13 g++-13 gfortran-13 cmake ninja-build ccache mold \
+            gcc-13 g++-13 gfortran-13 cmake ninja-build mold pkg-config \
             libopenmpi-dev openmpi-bin libopenblas-dev libscalapack-openmpi-dev libfftw3-dev
 
       - name: Provision locked MLIR 20 Python environment
@@ -73,18 +75,7 @@ jobs:
           chmod +x tools/ci/ensure_ci_deps.sh
           JOBS=4 bash tools/ci/ensure_ci_deps.sh "$HOME/.cache/cp2k-deps"
 
-      - name: Restore ccache and MLIR AOT caches
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ runner.temp }}/ccache
-            ${{ runner.temp }}/mlir-aot-cache
-          key: cp2k-ext-cache-${{ runner.os }}-gcc13-${{ inputs.build_type }}-${{ inputs.enable_mlir }}-${{ github.sha }}
-          restore-keys: |
-            cp2k-ext-cache-${{ runner.os }}-gcc13-${{ inputs.build_type }}-${{ inputs.enable_mlir }}-
-            cp2k-ext-cache-${{ runner.os }}-gcc13-
-
-      - name: Verify MLIR matrix & legality suites (when MLIR enabled)
+      - name: Verify full 4-target MLIR matrix & ASan/UBSan/MPI legality suites
         if: inputs.enable_mlir
         run: |
           pixi run --manifest-path mlir/toolchain/pixi.toml \
@@ -108,10 +99,17 @@ jobs:
             --cc gcc-13 --cxx g++-13 --fc gfortran-13 \
             $MLIR_FLAG \
             --cmake-arg=-DCP2K_LINK_JOBS=1 \
-            --cmake-arg=-DCP2K_COMPILE_JOBS=4
+            --cmake-arg=-DCP2K_COMPILE_JOBS=4 \
+            --cmake-arg=-DTRIC_BUILD_TESTS=ON
 
           # shellcheck disable=SC2086
           python3 tools/cp2k-dev --build-dir "${{ runner.temp }}/build-cp2k" \
             test ${{ inputs.domains }} --level "${{ inputs.level }}" \
             -j 4 --ranks 2 --threads 1 --maxtasks 2 \
             --mpiexec "mpiexec -n {N} --oversubscribe --bind-to none"
+
+      - name: Run installation & public ABI smoke test (opt-in)
+        if: inputs.run_install_smoke
+        env:
+          LD_LIBRARY_PATH: /home/runner/.cache/cp2k-deps/lib:/home/runner/.cache/cp2k-deps/lib64
+        run: bash tools/check_install_smoke.sh "${{ runner.temp }}/build-cp2k"

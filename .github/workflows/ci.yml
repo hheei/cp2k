@@ -22,10 +22,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      base_ref: ${{ steps.route.outputs.base_ref }}
       mode: ${{ steps.route.outputs.mode }}
-      domains: ${{ steps.route.outputs.domains }}
+      test_targets: ${{ steps.route.outputs.test_targets }}
       run_tools: ${{ steps.route.outputs.run_tools }}
-      run_mlir: ${{ steps.route.outputs.run_mlir }}
+      run_mlir_verify: ${{ steps.route.outputs.run_mlir_verify }}
+      mlir_verify_payloads: ${{ steps.route.outputs.mlir_verify_payloads }}
+      enable_mlir_build: ${{ steps.route.outputs.enable_mlir_build }}
       run_cp2k: ${{ steps.route.outputs.run_cp2k }}
     steps:
       - uses: actions/checkout@v4
@@ -48,25 +51,80 @@ jobs:
           PLAN_JSON="$(python3 tools/cp2k-dev --build-dir /tmp/ci-plan-placeholder plan \
             --base "$BASE_REF" --level quick --no-build --json)"
           echo "$PLAN_JSON"
-          python3 - "$PLAN_JSON" >> "$GITHUB_OUTPUT" <<'PY'
-          import json, sys
-          data = json.loads(sys.argv[1])
+          python3 - "$BASE_REF" "$PLAN_JSON" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, pathlib, sys
+          sys.path.insert(0, "mlir/schedule-library")
+          import registry
+
+          base_ref = sys.argv[1]
+          data = json.loads(sys.argv[2])
           mode = data.get("mode", "empty")
           domains = data.get("domains", [])
           changed = data.get("changed_files", [])
-          run_tools = bool(data.get("run_tools_tests")) or any(
-              f.startswith(("tools/build_utils/", ".github/")) for f in changed
+          batches = data.get("regtest_batches_runnable", [])
+
+          run_tools = bool(data.get("run_tools_tests"))
+          # Include tests-only changes (e.g. modified regtest inputs) as well as build-and-test.
+          run_cp2k = mode in ("build-and-test", "tests-only")
+          if mode == "tests-only" and batches:
+              test_targets = batches
+          else:
+              test_targets = [d for d in domains if d != "tools"]
+
+          # Trigger lightweight MLIR schedule verification only on non-doc mlir/ changes.
+          mlir_code = [
+              f for f in changed
+              if f.startswith("mlir/")
+              and not f.endswith((".md", ".rst"))
+              and not f.startswith("mlir/reports/")
+          ]
+          run_mlir_verify = bool(mlir_code)
+
+          # Narrow daily MLIR verify to affected payloads when only specific generators/fixtures changed.
+          gen_to_payloads = {}
+          for p in registry.VERIFY_PAYLOADS:
+              if p.generator_path is not None:
+                  rel = str(p.generator_path.relative_to(pathlib.Path.cwd()))
+                  gen_to_payloads.setdefault(rel, []).append(p.name)
+              elif p.fixture_path is not None:
+                  rel = str(p.fixture_path.relative_to(pathlib.Path.cwd()))
+                  gen_to_payloads.setdefault(rel, []).append(p.name)
+
+          mlir_payloads = []
+          if run_mlir_verify and all(f in gen_to_payloads for f in mlir_code):
+              seen = set()
+              for f in mlir_code:
+                  for pname in gen_to_payloads[f]:
+                      if pname not in seen:
+                          seen.add(pname)
+                          mlir_payloads.append(pname)
+
+          enable_mlir_build = bool(mlir_code) or any(
+              f.startswith(("src/ot/", "src/pw/", "src/xc/", "src/aobasis/core_", "src/common/cp2k_hpc_"))
+              for f in changed
           )
-          run_mlir = ("mlir" in domains) or any(
-              f.startswith(("mlir/", "src/ot/", "src/pw/", "src/xc/", "src/aobasis/core_")) for f in changed
-          )
-          run_cp2k = mode == "build-and-test"
+
+          print(f"base_ref={base_ref}")
           print(f"mode={mode}")
-          print(f"domains={' '.join(domains)}")
+          print(f"test_targets={' '.join(test_targets)}")
           print(f"run_tools={'true' if run_tools else 'false'}")
-          print(f"run_mlir={'true' if run_mlir else 'false'}")
+          print(f"run_mlir_verify={'true' if run_mlir_verify else 'false'}")
+          print(f"mlir_verify_payloads={' '.join(mlir_payloads)}")
+          print(f"enable_mlir_build={'true' if enable_mlir_build else 'false'}")
           print(f"run_cp2k={'true' if run_cp2k else 'false'}")
           PY
+
+  quality:
+    name: Static Quality Checks
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run deterministic changed-files quality checks
+        run: python3 tools/check_quality.py --base "${{ needs.plan.outputs.base_ref }}"
 
   tools-and-hygiene:
     name: CLI & Build-Tool Self-Tests
@@ -76,25 +134,19 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Run cp2k-dev self-tests, diagnostics, and CI script syntax checks
+      - name: Run cp2k-dev self-tests and diagnostics smoke check
         run: |
           python3 tools/test_cp2k_dev.py
           python3 tools/cp2k-dev doctor --json > /dev/null
-          bash -n tools/ci/ensure_ci_deps.sh
 
   mlir-verify:
-    name: MLIR 4-Target Matrix & Legality Suites
+    name: MLIR Quick Schedule Verification (x86_avx2)
     needs: plan
-    if: needs.plan.outputs.run_mlir == 'true'
+    if: needs.plan.outputs.run_mlir_verify == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install minimal C++/MPI runtime for standalone legality suites
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++-13 gcc-13 libopenmpi-dev openmpi-bin
 
       - name: Provision locked MLIR 20 Python environment via Pixi
         uses: prefix-dev/setup-pixi@v0.8.1
@@ -103,30 +155,26 @@ jobs:
           locked: true
           cache: true
 
-      - name: Verify 4-target Schedule Library matrix and ASan+UBSan+MPI legality suites
-        env:
-          CC: gcc-13
-          CXX: g++-13
-          OMPI_ALLOW_RUN_AS_ROOT: "1"
-          OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
+      - name: Verify affected MLIR schedule payloads on x86_avx2
         run: |
+          PAYLOAD_ARGS=()
+          for p in ${{ needs.plan.outputs.mlir_verify_payloads }}; do
+            PAYLOAD_ARGS+=(--payload "$p")
+          done
           pixi run --manifest-path mlir/toolchain/pixi.toml \
-            python3 mlir/schedule-library/compile_mlir.py verify --jobs 4
-          MLIR_PYTHON="$(pixi run --manifest-path mlir/toolchain/pixi.toml which python3)" \
-            bash mlir/scripts/run_legality_tests.sh
+            python3 mlir/schedule-library/compile_mlir.py verify \
+              --target x86_avx2 "${PAYLOAD_ARGS[@]}" --jobs 4
 
   cp2k-quick:
     name: CP2K Build & Quick Domain Validation
     needs: plan
     if: needs.plan.outputs.run_cp2k == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 40
     env:
       CC: gcc-13
       CXX: g++-13
       FC: gfortran-13
-      CCACHE_DIR: ${{ runner.temp }}/ccache
-      CP2K_MLIR_CACHE_DIR: ${{ runner.temp }}/mlir-aot-cache
       OMPI_ALLOW_RUN_AS_ROOT: "1"
       OMPI_ALLOW_RUN_AS_ROOT_CONFIRM: "1"
     steps:
@@ -136,11 +184,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-13 g++-13 gfortran-13 cmake ninja-build ccache mold \
+            gcc-13 g++-13 gfortran-13 cmake ninja-build mold \
             libopenmpi-dev openmpi-bin libopenblas-dev libscalapack-openmpi-dev libfftw3-dev
 
-      - name: Provision locked MLIR 20 Python environment (only when MLIR touched)
-        if: needs.plan.outputs.run_mlir == 'true'
+      - name: Provision locked MLIR 20 Python environment (only when MLIR/accelerated subsystems touched)
+        if: needs.plan.outputs.enable_mlir_build == 'true'
         uses: prefix-dev/setup-pixi@v0.8.1
         with:
           manifest-path: mlir/toolchain/pixi.toml
@@ -158,22 +206,10 @@ jobs:
           chmod +x tools/ci/ensure_ci_deps.sh
           JOBS=4 bash tools/ci/ensure_ci_deps.sh "$HOME/.cache/cp2k-deps"
 
-      - name: Restore ccache and MLIR AOT caches
-        uses: actions/cache@v4
-        with:
-          path: |
-            ${{ runner.temp }}/ccache
-            ${{ runner.temp }}/mlir-aot-cache
-          key: cp2k-build-cache-${{ runner.os }}-gcc13-${{ needs.plan.outputs.run_mlir }}-${{ github.sha }}
-          restore-keys: |
-            cp2k-build-cache-${{ runner.os }}-gcc13-${{ needs.plan.outputs.run_mlir }}-
-            cp2k-build-cache-${{ runner.os }}-gcc13-
-
-      - name: Run cp2k-dev doctor & configure (bounded resources)
+      - name: Configure CP2K (bounded resources)
         run: |
-          python3 tools/cp2k-dev doctor
           MLIR_FLAG="--no-mlir"
-          if [[ "${{ needs.plan.outputs.run_mlir }}" == "true" ]]; then
+          if [[ "${{ needs.plan.outputs.enable_mlir_build }}" == "true" ]]; then
             MLIR_PY="$(pixi run --manifest-path mlir/toolchain/pixi.toml which python3)"
             MLIR_FLAG="--mlir --mlir-target x86_avx2 --mlir-python ${MLIR_PY}"
           fi
@@ -191,14 +227,13 @@ jobs:
             "--cmake-arg=-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g" \
             "--cmake-arg=-DCMAKE_Fortran_FLAGS_RELWITHDEBINFO=-O1 -g"
 
-      - name: Build and run targeted quick domain tests
+      - name: Build and run planned quick tests
         run: |
-          DOMAINS="${{ needs.plan.outputs.domains }}"
-          if [[ -z "$DOMAINS" ]]; then
-            DOMAINS="core"
+          TARGETS="${{ needs.plan.outputs.test_targets }}"
+          if [[ -z "$TARGETS" ]]; then
+            TARGETS="core"
           fi
           # shellcheck disable=SC2086
           python3 tools/cp2k-dev --build-dir "${{ runner.temp }}/build-cp2k" \
-            test $DOMAINS --level quick --smoketest -j 4 --ranks 2 --threads 1 --maxtasks 2 \
+            test $TARGETS --level quick --smoketest -j 4 --ranks 2 --threads 1 --maxtasks 2 \
             --mpiexec "mpiexec -n {N} --oversubscribe --bind-to none"
-          ccache -s || true

@@ -19,9 +19,11 @@ Research-oriented fork of [CP2K v2026.2](https://github.com/cp2k/cp2k/tree/v2026
 ### Downloading CP2K source code
 
 ```shell
-git clone https://github.com/hheei/cp2k.git
+git clone -b dev https://github.com/hheei/cp2k.git
 cd cp2k
 ```
+
+*(The MLIR AOT stack and modernized C++20 subsystems live on the `dev` branch; `main` tracks upstream CP2K v2026.2 + TRIC.)*
 
 ### Build CP2K
 
@@ -52,8 +54,9 @@ cmake --build build --target cp2k-bin
 
 Run [tools/cp2k-dev](tools/cp2k-dev) with Python 3.11+ on POSIX and a configured
 CMake build. It discovers the build directory and MPI launcher, builds selected targets
-and tests the build tree directly. It does not install binaries or clear the
-CMake cache. Set `CP2K_DEV_BUILD_DIR` to select a different build directory.
+and tests the build tree directly, without clearing an existing CMake cache. Use
+`tools/cp2k-dev configure` to initialize a build tree and `tools/cp2k-dev install --prefix <dir>`
+when installing binaries. Set `CP2K_DEV_BUILD_DIR` to select a different build directory.
 
 On a clean checkout, preview and run a Quickstep smoke test:
 
@@ -105,7 +108,7 @@ Two branches are published in this fork:
 - **`main`**: Tracks upstream [CP2K](https://github.com/cp2k/cp2k) (`v2026.2`) with the TRIC plugin and foundational build/test tooling.
 - **`dev`**: Unified development branch integrating the MLIR AOT compiler stack, modernized C++20 subsystems, repository-versioned `tools/cp2k-dev`, and technical documentation.
 
-Verification is run locally rather than via GitHub Actions CI. Benchmark and experimental artifacts are separated by role: upstream workloads in `benchmarks/`, executable `cp2k-dev` benchmark profiles in [tools/benchmarks/](tools/benchmarks/README.md), and recorded experimental measurements in [mlir/benchmarks/](mlir/README.md#technical-reports--experimental-evidence).
+Lightweight change-aware CI is defined in [.github/workflows/ci.yml](.github/workflows/ci.yml), with heavier multi-target MLIR, sanitizer, and extended regression runs opt-in via [.github/workflows/extended-validation.yml](.github/workflows/extended-validation.yml). Benchmark and experimental artifacts are separated by role: upstream workloads in `benchmarks/`, executable `cp2k-dev` benchmark profiles in [tools/benchmarks/](tools/benchmarks/README.md), and recorded experimental measurements in [mlir/benchmarks/](mlir/README.md#technical-reports--experimental-evidence).
 
 For reproducible results, record the Git revision, build options, MPI ranks and
 OpenMP threads alongside the input files. The [regression harness](tests/do_regtest.py)
