@@ -40,6 +40,7 @@ MODULE fftw3_lib
    PUBLIC :: fftw3_create_plan_r2c_2d, fftw3_create_plan_c2r_2d, fftw3_destroy_raw_plan
    PUBLIC :: fftw3_create_plan_c2c_1d_many
    PUBLIC :: fftw3_execute_r2c_2d, fftw3_execute_c2r_2d
+   PUBLIC :: fftw3_create_plan_1dm_contig, fftw3_execute_c2c_raw
    PUBLIC :: fftw3_can_export_wisdom, fftw3_export_wisdom_to_string, fftw3_import_wisdom_from_string
    PUBLIC :: fftw_alloc, fftw_dealloc
 
@@ -85,14 +86,20 @@ MODULE fftw3_lib
       MODULE PROCEDURE :: fftw_alloc_complex_1d
       MODULE PROCEDURE :: fftw_alloc_complex_2d
       MODULE PROCEDURE :: fftw_alloc_complex_3d
+      MODULE PROCEDURE :: fftw_alloc_real_1d
       MODULE PROCEDURE :: fftw_alloc_real_2d
+      MODULE PROCEDURE :: fftw_alloc_real_3d
+      MODULE PROCEDURE :: fftw_alloc_real_4d
    END INTERFACE fftw_alloc
 
    INTERFACE fftw_dealloc
       MODULE PROCEDURE :: fftw_dealloc_complex_1d
       MODULE PROCEDURE :: fftw_dealloc_complex_2d
       MODULE PROCEDURE :: fftw_dealloc_complex_3d
+      MODULE PROCEDURE :: fftw_dealloc_real_1d
       MODULE PROCEDURE :: fftw_dealloc_real_2d
+      MODULE PROCEDURE :: fftw_dealloc_real_3d
+      MODULE PROCEDURE :: fftw_dealloc_real_4d
    END INTERFACE fftw_dealloc
 
 CONTAINS
@@ -130,38 +137,32 @@ CONTAINS
       END SUBROUTINE fftw_dealloc_complex_${dim}$d
    #:endfor
 
-! **************************************************************************************************
-!> \brief Allocate a SIMD-aligned 2D real(C_DOUBLE) array via fftw_alloc_real.
-!> \param array allocated pointer
-!> \param n dimensions [n1, n2]
-! **************************************************************************************************
-   SUBROUTINE fftw_alloc_real_2d(array, n)
-      REAL(C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER, INTENT(OUT) :: array
-      INTEGER, DIMENSION(2), INTENT(IN)                                 :: n
+   #:for dim in range(1, 5)
+      #:set dim_extended = ", ".join(["n("+str(i)+")" for i in range(1, dim+1)])
+      SUBROUTINE fftw_alloc_real_${dim}$d(array, n)
+         REAL(C_DOUBLE), DIMENSION(:${", :"*(dim-1)}$), CONTIGUOUS, POINTER, INTENT(OUT) :: array
+         INTEGER, DIMENSION(${dim}$), INTENT(IN) :: n
 
 #if defined(__FFTW3)
-      TYPE(C_PTR) :: data_ptr
-      data_ptr = fftw_alloc_real(PRODUCT(INT(n, KIND=C_SIZE_T)))
-      CALL C_F_POINTER(data_ptr, array, n)
+         TYPE(C_PTR) :: data_ptr
+         data_ptr = fftw_alloc_real(PRODUCT(INT(n, KIND=C_SIZE_T)))
+         CALL C_F_POINTER(data_ptr, array, n)
 #else
-      ALLOCATE (array(n(1), n(2)))
+         ALLOCATE (array(${dim_extended}$))
 #endif
-   END SUBROUTINE fftw_alloc_real_2d
+      END SUBROUTINE fftw_alloc_real_${dim}$d
 
-! **************************************************************************************************
-!> \brief Free a 2D real(C_DOUBLE) array allocated by fftw_alloc_real_2d.
-!> \param array pointer to free and nullify
-! **************************************************************************************************
-   SUBROUTINE fftw_dealloc_real_2d(array)
-      REAL(C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER, INTENT(INOUT) :: array
+      SUBROUTINE fftw_dealloc_real_${dim}$d(array)
+         REAL(C_DOUBLE), DIMENSION(:${", :"*(dim-1)}$), CONTIGUOUS, POINTER, INTENT(INOUT) :: array
 
 #if defined(__FFTW3)
-      CALL fftw_free(C_LOC(array))
-      NULLIFY (array)
+         CALL fftw_free(C_LOC(array))
+         NULLIFY (array)
 #else
-      DEALLOCATE (array)
+         DEALLOCATE (array)
 #endif
-   END SUBROUTINE fftw_dealloc_real_2d
+      END SUBROUTINE fftw_dealloc_real_${dim}$d
+   #:endfor
 
 ! **************************************************************************************************
 !> \brief Create a single-threaded 2D R2C FFTW3 plan for Fortran arrays r_pl(n1, n2) -> c_pl(n1/2+1, n2).
@@ -399,6 +400,86 @@ CONTAINS
       plan_ptr = C_NULL_PTR
 #endif
    END SUBROUTINE fftw3_destroy_raw_plan
+
+! **************************************************************************************************
+!> \brief Create a single-threaded contiguous unit-stride 1D batched C2C FFTW3 plan
+!>        (howmany transforms of length n, istride=ostride=1, idist=odist=n).
+!>        Uses standard fftw_plan_many_dft for full native FFTW3 and MKL FFTW3 compatibility.
+!> \param plan_ptr created FFTW plan handle
+!> \param n length of each 1D DFT
+!> \param howmany number of contiguous 1D DFTs in the batch
+!> \param zin aligned complex input scratch (n * howmany)
+!> \param zout aligned complex output scratch (n * howmany)
+!> \param fsign +1 for forward (FFTW_FORWARD), -1 for backward (FFTW_BACKWARD)
+!> \param plan_style CP2K plan style (1..4)
+! **************************************************************************************************
+   SUBROUTINE fftw3_create_plan_1dm_contig(plan_ptr, n, howmany, zin, zout, fsign, plan_style)
+      TYPE(C_PTR), INTENT(OUT)                           :: plan_ptr
+      INTEGER, INTENT(IN)                                :: n, howmany, fsign, plan_style
+      COMPLEX(C_DOUBLE_COMPLEX), DIMENSION(*), &
+         INTENT(INOUT)                                   :: zin, zout
+
+#if defined(__FFTW3)
+      INTEGER(KIND=C_INT)                                :: fftw_dir, fftw_flag, n_arr(1)
+!$    INTEGER(KIND=C_INT)                                :: old_nthreads
+
+      SELECT CASE (plan_style)
+      CASE (1)
+         fftw_flag = FFTW_ESTIMATE
+      CASE (2)
+         fftw_flag = FFTW_MEASURE
+      CASE (3)
+         fftw_flag = FFTW_PATIENT
+      CASE (4)
+         fftw_flag = FFTW_EXHAUSTIVE
+      CASE DEFAULT
+         CPABORT("fftw3_create_plan_1dm_contig")
+      END SELECT
+      fftw_dir = MERGE(FFTW_FORWARD, FFTW_BACKWARD, fsign > 0)
+      n_arr(1) = INT(n, KIND=C_INT)
+
+!$    old_nthreads = fftw3_planner_nth
+!$    IF (old_nthreads /= 1_C_INT) THEN
+!$       CALL fftw_plan_with_nthreads(1_C_INT)
+!$       fftw3_planner_nth = 1_C_INT
+!$    END IF
+      plan_ptr = fftw_plan_many_dft(1_C_INT, n_arr, INT(howmany, KIND=C_INT), &
+                                    zin, n_arr, 1_C_INT, INT(n, KIND=C_INT), &
+                                    zout, n_arr, 1_C_INT, INT(n, KIND=C_INT), &
+                                    fftw_dir, fftw_flag)
+!$    IF (old_nthreads /= 1_C_INT) THEN
+!$       CALL fftw_plan_with_nthreads(old_nthreads)
+!$       fftw3_planner_nth = old_nthreads
+!$    END IF
+      CPASSERT(C_ASSOCIATED(plan_ptr))
+#else
+      plan_ptr = C_NULL_PTR
+      MARK_USED(n)
+      MARK_USED(howmany)
+      MARK_USED(fsign)
+      MARK_USED(plan_style)
+      IF (.FALSE.) THEN; DO; IF (ABS(zin(1)) > ABS(zout(1))) EXIT; END DO; END IF
+#endif
+   END SUBROUTINE fftw3_create_plan_1dm_contig
+
+! **************************************************************************************************
+!> \brief Execute a raw C2C FFTW3 plan on aligned contiguous buffers.
+!> \param plan_ptr FFTW plan handle
+!> \param zin complex input buffer
+!> \param zout complex output buffer
+! **************************************************************************************************
+   SUBROUTINE fftw3_execute_c2c_raw(plan_ptr, zin, zout)
+      TYPE(C_PTR), INTENT(IN)                            :: plan_ptr
+      COMPLEX(C_DOUBLE_COMPLEX), DIMENSION(*), &
+         INTENT(INOUT)                                   :: zin, zout
+
+#if defined(__FFTW3)
+      CALL fftw_execute_dft(plan_ptr, zin, zout)
+#else
+      MARK_USED(plan_ptr)
+      IF (.FALSE.) THEN; DO; IF (ABS(zin(1)) > ABS(zout(1))) EXIT; END DO; END IF
+#endif
+   END SUBROUTINE fftw3_execute_c2c_raw
 
 #if defined(__FFTW3)
 ! **************************************************************************************************

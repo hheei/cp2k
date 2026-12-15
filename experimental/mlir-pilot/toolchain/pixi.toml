@@ -1,0 +1,9 @@
+[workspace]
+name = "cp2k-mlir-20-python"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = "3.12.*"
+mlir-python-bindings = "20.1.7.*"
+mlir = "20.1.7.*"

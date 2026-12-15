@@ -1,0 +1,28 @@
+=== Region 3 XC Production-Scale Milestone Validation (256x256x450, Zen 5 AVX-512) ===
+
+--- optB86b-vdW 16x1T ---
+optb86b_16x1_BASE    | CP2K_max=36.245s (r1=36.146, r2=36.344) | xc_vxc_max=9.770s (r1=9.745, r2=9.794) | local_XC_avg=2.532s local_XC_max=2.912s (r1=2.888, r2=2.936) | RSS=1519 MB | |dE|=0.00e+00 | max|dF|=2.04e-14
+   r1: xc_self=0.506 rho_set=0.407 grad=1.013 div=0.962 pw_axpy=0.802 pw_zero=0.254 vdw=12.416
+   r2: xc_self=0.513 rho_set=0.416 grad=1.025 div=0.982 pw_axpy=0.807 pw_zero=0.256 vdw=12.389
+optb86b_16x1_R2      | CP2K_max=34.255s (r1=34.228, r2=34.281) | xc_vxc_max=9.832s (r1=9.803, r2=9.862) | local_XC_avg=2.540s local_XC_max=2.946s (r1=2.955, r2=2.937) | RSS=1866 MB | |dE|=1.02e-12 | max|dF|=2.11e-14
+   r1: xc_self=0.514 rho_set=0.428 grad=1.047 div=0.966 pw_axpy=0.811 pw_zero=0.258 vdw=10.277
+   r2: xc_self=0.515 rho_set=0.421 grad=1.035 div=0.966 pw_axpy=0.807 pw_zero=0.256 vdw=10.332
+optb86b_16x1_R2R3    | CP2K_max=32.959s (r1=33.098, r2=32.820) | xc_vxc_max=8.896s (r1=8.935, r2=8.857) | local_XC_avg=1.849s local_XC_max=2.111s (r1=2.110, r2=2.111) | RSS=1866 MB | |dE|=9.66e-13 | max|dF|=2.44e-14
+   r1: xc_self=0.016 rho_set=0.309 grad=0.866 div=0.919 pw_axpy=0.811 pw_zero=0.206 vdw=10.122
+   r2: xc_self=0.020 rho_set=0.312 grad=0.855 div=0.924 pw_axpy=0.803 pw_zero=0.206 vdw=10.005
+
+--- optB86b-vdW 8x2T ---
+optb86b_8x2_R2       | CP2K_max=33.064s (r1=33.128, r2=32.999) | xc_vxc_max=10.052s (r1=10.001, r2=10.103) | local_XC_avg=2.556s local_XC_max=2.963s (r1=2.904, r2=3.023) | RSS=3530 MB | |dE|=2.27e-13 | max|dF|=1.49e-14
+   r1: xc_self=0.479 rho_set=0.518 grad=0.969 div=0.938 pw_axpy=0.784 pw_zero=0.261 vdw=9.999
+   r2: xc_self=0.505 rho_set=0.551 grad=1.007 div=0.960 pw_axpy=0.811 pw_zero=0.255 vdw=9.906
+optb86b_8x2_R2R3     | CP2K_max=31.977s (r1=31.841, r2=32.112) | xc_vxc_max=9.156s (r1=9.126, r2=9.186) | local_XC_avg=1.862s local_XC_max=2.071s (r1=2.066, r2=2.076) | RSS=3500 MB | |dE|=0.00e+00 | max|dF|=2.11e-14
+   r1: xc_self=0.035 rho_set=0.293 grad=0.826 div=0.912 pw_axpy=0.790 pw_zero=0.213 vdw=9.952
+   r2: xc_self=0.038 rho_set=0.291 grad=0.831 div=0.916 pw_axpy=0.801 pw_zero=0.211 vdw=10.033
+
+--- PBE UKS 16x1T ---
+pbe_16x1_XC0         | CP2K_max=24.516s (r1=24.542, r2=24.490) | xc_vxc_max=10.372s (r1=10.343, r2=10.402) | local_XC_avg=3.028s local_XC_max=3.485s (r1=3.501, r2=3.469) | RSS=1189 MB | |dE|=0.00e+00 | max|dF|=2.91e-14
+   r1: xc_self=0.734 rho_set=0.751 grad=1.027 div=0.989 pw_axpy=1.136 pw_zero=0.260 vdw=0.000
+   r2: xc_self=0.715 rho_set=0.744 grad=1.024 div=0.986 pw_axpy=1.118 pw_zero=0.260 vdw=0.000
+pbe_16x1_XC1         | CP2K_max=22.873s (r1=22.626, r2=23.119) | xc_vxc_max=8.832s (r1=8.730, r2=8.934) | local_XC_avg=1.919s local_XC_max=2.192s (r1=2.164, r2=2.221) | RSS=1147 MB | |dE|=5.68e-14 | max|dF|=2.64e-14
+   r1: xc_self=0.019 rho_set=0.234 grad=0.867 div=1.044 pw_axpy=0.808 pw_zero=0.206 vdw=0.000
+   r2: xc_self=0.018 rho_set=0.248 grad=0.889 div=1.066 pw_axpy=0.812 pw_zero=0.209 vdw=0.000

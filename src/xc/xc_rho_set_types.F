@@ -12,8 +12,13 @@
 !> \author fawzi
 ! **************************************************************************************************
 MODULE xc_rho_set_types
+#if defined(__MLIR_PILOT)
+   USE ISO_C_BINDING, ONLY: C_DOUBLE, &
+                            C_INT, &
+                            C_INT64_T
+#endif
    USE cp_array_utils, ONLY: cp_3d_r_cp_type
-   USE kinds, ONLY: dp
+   USE kinds, ONLY: dp, int_8
    USE pw_grid_types, ONLY: pw_grid_type
    USE pw_methods, ONLY: pw_copy, &
                          pw_transfer
@@ -32,6 +37,9 @@ MODULE xc_rho_set_types
                                   xc_rho_cflags_type
    USE xc_util, ONLY: xc_pw_can_spin_pair, &
                       xc_pw_gradient, &
+#if defined(__MLIR_PILOT)
+                      xc_pw_gradient_rks_ray, &
+#endif
                       xc_pw_gradient_spin_paired, &
                       xc_pw_laplace, &
                       xc_pw_smooth
@@ -45,6 +53,34 @@ MODULE xc_rho_set_types
    PUBLIC :: xc_rho_set_type
    PUBLIC :: xc_rho_set_create, xc_rho_set_release, &
              xc_rho_set_update, xc_rho_set_get, xc_rho_set_recover_pw
+
+#if defined(__MLIR_PILOT)
+   INTERFACE
+      FUNCTION cp2k_mlir_xc_is_enabled() RESULT(res) &
+         BIND(C, name="cp2k_mlir_xc_is_enabled")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_mlir_xc_is_enabled
+      SUBROUTINE cp2k_mlir_xc_grad_norm_lsd(n, has_nt, has_drho_tot, &
+                                            ax, ay, az, bx, by, bz, &
+                                            na, nb, nt, tx, ty, tz) &
+         BIND(C, name="cp2k_mlir_xc_grad_norm_lsd")
+         IMPORT :: C_DOUBLE, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         INTEGER(KIND=C_INT), VALUE                         :: has_nt, has_drho_tot
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: ax, ay, az, bx, by, bz
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: na, nb, nt, tx, ty, tz
+      END SUBROUTINE cp2k_mlir_xc_grad_norm_lsd
+      SUBROUTINE cp2k_mlir_xc_grad_norm_rks(n, has_drho_tot, dx, dy, dz, nt, tx, ty, tz) &
+         BIND(C, name="cp2k_mlir_xc_grad_norm_rks")
+         IMPORT :: C_DOUBLE, C_INT, C_INT64_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: n
+         INTEGER(KIND=C_INT), VALUE                         :: has_drho_tot
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: dx, dy, dz
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: nt, tx, ty, tz
+      END SUBROUTINE cp2k_mlir_xc_grad_norm_rks
+   END INTERFACE
+#endif
 
 ! **************************************************************************************************
 !> \brief represent a density, with all the representation and data needed
@@ -601,8 +637,14 @@ CONTAINS
 !>        arrays of rho_r instead of copies (owns false). Only for a rho set that is
 !>        released while rho_r is unchanged and that nobody writes to. Defaults to false.
 ! **************************************************************************************************
+#if defined(__MLIR_PILOT)
+         SUBROUTINE xc_rho_set_update(rho_set, rho_r, rho_g, tau, needs, &
+                                      xc_deriv_method_id, xc_rho_smooth_id, pw_pool, spinflip, borrow_rho_r, &
+                                      drho_tot)
+#else
          SUBROUTINE xc_rho_set_update(rho_set, rho_r, rho_g, tau, needs, &
                                       xc_deriv_method_id, xc_rho_smooth_id, pw_pool, spinflip, borrow_rho_r)
+#endif
             TYPE(xc_rho_set_type), INTENT(INOUT)               :: rho_set
             TYPE(pw_r3d_rs_type), DIMENSION(:), INTENT(IN)            :: rho_r
             TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER               :: rho_g
@@ -611,10 +653,19 @@ CONTAINS
             INTEGER, INTENT(IN)                                :: xc_deriv_method_id, xc_rho_smooth_id
             TYPE(pw_pool_type), POINTER                        :: pw_pool
             LOGICAL, OPTIONAL                                  :: spinflip, borrow_rho_r
+#if defined(__MLIR_PILOT)
+            REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
+               INTENT(INOUT), OPTIONAL                         :: drho_tot
+#endif
 
             REAL(KIND=dp), PARAMETER                           :: f13 = (1.0_dp/3.0_dp)
 
             INTEGER                                            :: i, idir, ispin, j, k, nspins
+#if defined(__MLIR_PILOT)
+            INTEGER(KIND=int_8)                                :: npts
+            LOGICAL                                            :: mlir_grad_done, rks_norm_done, &
+                                                                  rks_ray_grad_done, want_drho_tot
+#endif
             LOGICAL                                            :: borrow, gradient_f, my_rho_g_local, &
                                                                   needs_laplace, needs_rho_g, do_sf, &
                                                                   pair_grad
@@ -684,6 +735,10 @@ CONTAINS
                CALL pw_pool%create_pw(tmp_g)
             END IF
             pair_grad = .FALSE.
+#if defined(__MLIR_PILOT)
+            rks_ray_grad_done = .FALSE.
+            rks_norm_done = .FALSE.
+#endif
             IF (nspins == 2) THEN
                pair_grad = (.NOT. do_sf) .AND. borrow .AND. &
                            gradient_f .AND. (.NOT. needs_laplace) .AND. &
@@ -732,6 +787,37 @@ CONTAINS
                      DO idir = 1, 3
                         CALL pw_pool%create_pw(drho_r(idir, ispin))
                      END DO
+#if defined(__MLIR_PILOT)
+                     rks_ray_grad_done = .FALSE.
+                     IF (nspins == 1 .AND. (.NOT. do_sf) .AND. (.NOT. needs_laplace) .AND. &
+                         (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                         (xc_rho_smooth_id == xc_rho_no_smooth)) THEN
+                        IF (needs%norm_drho) THEN
+                           CALL pw_pool%create_cr3d(rho_set%norm_drho)
+                           npts = SIZE(rho_set%norm_drho, KIND=int_8)
+                           want_drho_tot = PRESENT(drho_tot) .AND. needs%drho
+                           IF (want_drho_tot) THEN
+                              ALLOCATE (drho_tot(npts, 3))
+                              rks_ray_grad_done = xc_pw_gradient_rks_ray( &
+                                 my_rho_r(1), my_rho_g, drho_r(:, 1), &
+                                 norm_drho=rho_set%norm_drho, drho_tot=drho_tot)
+                           ELSE
+                              rks_ray_grad_done = xc_pw_gradient_rks_ray( &
+                                 my_rho_r(1), my_rho_g, drho_r(:, 1), &
+                                 norm_drho=rho_set%norm_drho)
+                           END IF
+                           IF (rks_ray_grad_done) THEN
+                              rks_norm_done = .TRUE.
+                           ELSE
+                              CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
+                              IF (want_drho_tot .AND. ALLOCATED(drho_tot)) DEALLOCATE (drho_tot)
+                           END IF
+                        ELSE
+                           rks_ray_grad_done = xc_pw_gradient_rks_ray(my_rho_r(1), my_rho_g, drho_r(:, 1))
+                        END IF
+                     END IF
+                     IF (.NOT. rks_ray_grad_done) THEN
+#endif
                      IF (needs_rho_g) THEN
                         IF (.NOT. ASSOCIATED(my_rho_g%pw_grid)) THEN
                            my_rho_g_local = .TRUE.
@@ -761,6 +847,9 @@ CONTAINS
                      IF (xc_deriv_method_id /= xc_deriv_pw) THEN
                         CALL pw_spline_scale_deriv(drho_r(:, ispin))
                      END IF
+#if defined(__MLIR_PILOT)
+                     END IF
+#endif
 
                   END IF
 
@@ -794,6 +883,43 @@ CONTAINS
                      rho_set%has%rho = .TRUE.
                   END IF
                   IF (needs%norm_drho) THEN
+#if defined(__MLIR_PILOT)
+                     IF (.NOT. rks_norm_done) THEN
+                     CALL pw_pool%create_cr3d(rho_set%norm_drho)
+                     IF (cp2k_mlir_xc_is_enabled() /= 0_C_INT) THEN
+                        npts = SIZE(rho_set%norm_drho, KIND=int_8)
+                        want_drho_tot = PRESENT(drho_tot) .AND. needs%drho .AND. &
+                                        (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                                        (xc_rho_smooth_id == xc_rho_no_smooth)
+                        IF (want_drho_tot) THEN
+                           ALLOCATE (drho_tot(npts, 3))
+                           IF (npts > 0_int_8) THEN
+                              CALL cp2k_mlir_xc_grad_norm_rks( &
+                                 INT(npts, KIND=C_INT64_T), 1_C_INT, &
+                                 drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
+                                 rho_set%norm_drho, drho_tot(:, 1), drho_tot(:, 2), drho_tot(:, 3))
+                           END IF
+                        ELSE IF (npts > 0_int_8) THEN
+                           CALL cp2k_mlir_xc_grad_norm_rks( &
+                              INT(npts, KIND=C_INT64_T), 0_C_INT, &
+                              drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
+                              rho_set%norm_drho, rho_set%norm_drho, rho_set%norm_drho, rho_set%norm_drho)
+                        END IF
+                     ELSE
+!$OMP              PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)
+                        DO k = rho_set%local_bounds(1, 3), rho_set%local_bounds(2, 3)
+                           DO j = rho_set%local_bounds(1, 2), rho_set%local_bounds(2, 2)
+                              DO i = rho_set%local_bounds(1, 1), rho_set%local_bounds(2, 1)
+                                 rho_set%norm_drho(i, j, k) = SQRT( &
+                                                              drho_r(1, 1)%array(i, j, k)**2 + &
+                                                              drho_r(2, 1)%array(i, j, k)**2 + &
+                                                              drho_r(3, 1)%array(i, j, k)**2)
+                              END DO
+                           END DO
+                        END DO
+                     END IF
+                     END IF
+#else
                      CALL pw_pool%create_cr3d(rho_set%norm_drho)
 !$OMP              PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)
                      DO k = rho_set%local_bounds(1, 3), rho_set%local_bounds(2, 3)
@@ -806,6 +932,7 @@ CONTAINS
                            END DO
                         END DO
                      END DO
+#endif
                      rho_set%owns%norm_drho = .TRUE.
                      rho_set%has%norm_drho = .TRUE.
                   END IF
@@ -906,7 +1033,60 @@ CONTAINS
                   rho_set%owns%rho_spin_1_3 = .TRUE.
                   rho_set%has%rho_spin_1_3 = .TRUE.
                END IF
+#if defined(__MLIR_PILOT)
+               mlir_grad_done = .FALSE.
+               IF (needs%norm_drho_spin .AND. (cp2k_mlir_xc_is_enabled() /= 0_C_INT)) THEN
+                  CALL pw_pool%create_cr3d(rho_set%norm_drhoa)
+                  CALL pw_pool%create_cr3d(rho_set%norm_drhob)
+                  IF (needs%norm_drho) CALL pw_pool%create_cr3d(rho_set%norm_drho)
+                  npts = SIZE(rho_set%norm_drhoa, KIND=int_8)
+                  want_drho_tot = PRESENT(drho_tot) .AND. needs%drho_spin .AND. &
+                                  (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                                  (xc_rho_smooth_id == xc_rho_no_smooth)
+                  IF (want_drho_tot) ALLOCATE (drho_tot(npts, 3))
+                  IF (npts > 0_int_8) THEN
+                     IF (needs%norm_drho .AND. want_drho_tot) THEN
+                        CALL cp2k_mlir_xc_grad_norm_lsd( &
+                           INT(npts, KIND=C_INT64_T), 1_C_INT, 1_C_INT, &
+                           drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
+                           drho_r(1, 2)%array, drho_r(2, 2)%array, drho_r(3, 2)%array, &
+                           rho_set%norm_drhoa, rho_set%norm_drhob, rho_set%norm_drho, &
+                           drho_tot(:, 1), drho_tot(:, 2), drho_tot(:, 3))
+                     ELSE IF (want_drho_tot) THEN
+                        CALL cp2k_mlir_xc_grad_norm_lsd( &
+                           INT(npts, KIND=C_INT64_T), 0_C_INT, 1_C_INT, &
+                           drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
+                           drho_r(1, 2)%array, drho_r(2, 2)%array, drho_r(3, 2)%array, &
+                           rho_set%norm_drhoa, rho_set%norm_drhob, rho_set%norm_drhoa, &
+                           drho_tot(:, 1), drho_tot(:, 2), drho_tot(:, 3))
+                     ELSE IF (needs%norm_drho) THEN
+                        CALL cp2k_mlir_xc_grad_norm_lsd( &
+                           INT(npts, KIND=C_INT64_T), 1_C_INT, 0_C_INT, &
+                           drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
+                           drho_r(1, 2)%array, drho_r(2, 2)%array, drho_r(3, 2)%array, &
+                           rho_set%norm_drhoa, rho_set%norm_drhob, rho_set%norm_drho, &
+                           rho_set%norm_drhoa, rho_set%norm_drhoa, rho_set%norm_drhoa)
+                     ELSE
+                        CALL cp2k_mlir_xc_grad_norm_lsd( &
+                           INT(npts, KIND=C_INT64_T), 0_C_INT, 0_C_INT, &
+                           drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
+                           drho_r(1, 2)%array, drho_r(2, 2)%array, drho_r(3, 2)%array, &
+                           rho_set%norm_drhoa, rho_set%norm_drhob, rho_set%norm_drhoa, &
+                           rho_set%norm_drhoa, rho_set%norm_drhoa, rho_set%norm_drhoa)
+                     END IF
+                  END IF
+                  rho_set%owns%norm_drho_spin = .TRUE.
+                  rho_set%has%norm_drho_spin = .TRUE.
+                  IF (needs%norm_drho) THEN
+                     rho_set%owns%norm_drho = .TRUE.
+                     rho_set%has%norm_drho = .TRUE.
+                  END IF
+                  mlir_grad_done = .TRUE.
+               END IF
+               IF (needs%norm_drho .AND. (.NOT. mlir_grad_done)) THEN
+#else
                IF (needs%norm_drho) THEN
+#endif
 
                   CALL pw_pool%create_cr3d(rho_set%norm_drho)
 !$OMP           PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)
@@ -935,7 +1115,11 @@ CONTAINS
                   rho_set%owns%rho_spin = .NOT. borrow
                   rho_set%has%rho_spin = .TRUE.
                END IF
+#if defined(__MLIR_PILOT)
+               IF (needs%norm_drho_spin .AND. (.NOT. mlir_grad_done)) THEN
+#else
                IF (needs%norm_drho_spin) THEN
+#endif
 
                   CALL pw_pool%create_cr3d(rho_set%norm_drhoa)
 !$OMP           PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)

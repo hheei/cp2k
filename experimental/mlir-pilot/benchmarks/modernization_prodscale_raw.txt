@@ -1,0 +1,43 @@
+=== Post-Region 5 Systematic Modernization — Production-Scale Milestone Campaign (Zen 5, Pinned Cores) ===
+Host: AMD Ryzen 9 9950X (16c/32t), GCC/GFortran 15.2.0 (C++20), OpenMPI 5.0.8, FFTW 3.3.10, LibXC 7.0.0, MLIR/LLVM 20.1.2
+Reference pre-modernization commit: c088de5 (benchmarks/region5_pw_prodscale_raw.txt)
+
+--- CuPc 256x256x450 optB86b-vdW (16x1T, 2 interleaved reps, MEASURE warm wisdom) ---
+  r1 MOD_DEFAULT  | CP2K avg=25.402 max=25.412s | PW= 9.639s (a2a=5.321) | vdw=9.025s (q0=0.000, fw=3.389, E=0.825, bw=3.410, div=0.653) | xc=6.445s (libxc=0.452) | RSS= 1833 MiB | |dE|=0.00e+00 max|dF|=0.00e+00
+  r1 MOD_FALLBACK | CP2K avg=33.605 max=33.620s | PW=16.725s (a2a=7.424) | vdw=10.405s (q0=0.000, fw=3.524, E=1.139, bw=3.543, div=1.008) | xc=9.129s (libxc=1.242) | RSS= 1652 MiB | |dE|=8.53e-13 max|dF|=1.69e-14
+  r2 MOD_DEFAULT  | CP2K avg=25.388 max=25.398s | PW= 9.609s (a2a=5.619) | vdw=9.054s (q0=0.000, fw=3.381, E=0.827, bw=3.417, div=0.667) | xc=6.443s (libxc=0.458) | RSS= 1837 MiB | |dE|=5.68e-14 max|dF|=1.29e-14
+  r2 MOD_FALLBACK | CP2K avg=33.427 max=33.441s | PW=16.633s (a2a=7.144) | vdw=10.205s (q0=0.000, fw=3.442, E=1.105, bw=3.465, div=0.968) | xc=9.088s (libxc=1.238) | RSS= 1651 MiB | |dE|=8.53e-13 max|dF|=1.33e-14
+  SUMMARY | MOD_DEFAULT avg=25.395 max=25.405s vs c088de5(25.924s): 1.020x (-2.0%) | vs MOD_FALLBACK(33.531s): 1.320x
+          | PW=9.624s (c088=9.755s) | vdw=9.040s (c088=9.279s, fb=10.305s, q0=0.000s) | libxc=0.455s (fb=1.240s) | RSS=1835 MiB (c088=1838 MiB) | max|dE|=8.53e-13 max|dF|=1.69e-14
+
+--- CuPc 256x256x450 optB86b-vdW (8x2T, 2 interleaved reps, MEASURE warm wisdom) ---
+  r1 MOD_DEFAULT  | CP2K avg=24.335 max=24.341s | PW= 9.477s (a2a=6.218) | vdw=9.111s (q0=0.000, fw=3.412, E=0.851, bw=3.456, div=0.673) | xc=6.350s (libxc=0.468) | RSS= 3414 MiB | |dE|=0.00e+00 max|dF|=0.00e+00
+  r1 MOD_FALLBACK | CP2K avg=32.315 max=32.323s | PW=16.444s (a2a=8.033) | vdw=10.030s (q0=0.000, fw=3.421, E=1.103, bw=3.362, div=0.949) | xc=9.402s (libxc=1.503) | RSS= 3054 MiB | |dE|=7.39e-13 max|dF|=3.09e-14
+  r2 MOD_DEFAULT  | CP2K avg=24.302 max=24.309s | PW= 9.516s (a2a=5.875) | vdw=9.160s (q0=0.000, fw=3.421, E=0.818, bw=3.468, div=0.657) | xc=6.298s (libxc=0.474) | RSS= 3413 MiB | |dE|=1.14e-13 max|dF|=1.53e-14
+  r2 MOD_FALLBACK | CP2K avg=32.237 max=32.246s | PW=16.325s (a2a=7.552) | vdw=9.930s (q0=0.000, fw=3.391, E=1.102, bw=3.328, div=0.944) | xc=9.369s (libxc=1.552) | RSS= 3054 MiB | |dE|=7.39e-13 max|dF|=1.47e-14
+  SUMMARY | MOD_DEFAULT avg=24.319 max=24.325s vs c088de5(24.327s): 1.000x (-0.0%) | vs MOD_FALLBACK(32.285s): 1.327x
+          | PW=9.497s (c088=9.442s) | vdw=9.136s (c088=9.053s, fb=9.980s, q0=0.000s) | libxc=0.471s (fb=1.527s) | RSS=3413 MiB (c088=3414 MiB) | max|dE|=7.39e-13 max|dF|=3.09e-14
+
+--- H2O-128 QZV3P-GTH (s/p/d/f) (16x1T, 2 interleaved reps, HALFSPACE, CUTOFF 400, MAX_SCF 6) ---
+  r1 MOD_DEFAULT  | CP2K avg=16.229 max=16.234s | PW= 0.568s (a2a=0.133) | xc=0.092s | grid_int=3.310s | RSS=  689 MiB | |dE|=0.00e+00 max|dF|=0.00e+00
+  r1 MOD_FALLBACK | CP2K avg=17.870 max=17.877s | PW= 1.280s (a2a=0.242) | xc=0.105s | grid_int=3.782s | RSS=  684 MiB | |dE|=4.55e-13 max|dF|=3.20e-14
+  r2 MOD_DEFAULT  | CP2K avg=16.074 max=16.079s | PW= 0.565s (a2a=0.131) | xc=0.090s | grid_int=3.272s | RSS=  689 MiB | |dE|=0.00e+00 max|dF|=3.26e-14
+  r2 MOD_FALLBACK | CP2K avg=17.993 max=17.998s | PW= 1.281s (a2a=0.229) | xc=0.099s | grid_int=3.983s | RSS=  680 MiB | |dE|=0.00e+00 max|dF|=3.34e-14
+  SUMMARY | MOD_DEFAULT avg=16.151 max=16.157s vs c088de5(16.410s): 1.016x (-1.5%) | vs MOD_FALLBACK(17.938s): 1.110x
+          | PW=0.567s (c088=0.573s) | RSS=689 MiB (c088=690 MiB) | max|dE|=4.55e-13 max|dF|=3.34e-14
+
+--- H2O-128 QZV3P-GTH (s/p/d/f) (8x2T, 2 interleaved reps, HALFSPACE, CUTOFF 400, MAX_SCF 6) ---
+  r1 MOD_DEFAULT  | CP2K avg=17.547 max=17.554s | PW= 0.572s (a2a=0.141) | xc=0.099s | grid_int=2.996s | RSS= 1172 MiB | |dE|=0.00e+00 max|dF|=0.00e+00
+  r1 MOD_FALLBACK | CP2K avg=18.518 max=18.519s | PW= 1.275s (a2a=0.228) | xc=0.117s | grid_int=3.508s | RSS= 1162 MiB | |dE|=5.91e-12 max|dF|=4.44e-13
+  r2 MOD_DEFAULT  | CP2K avg=17.295 max=17.296s | PW= 0.561s (a2a=0.132) | xc=0.094s | grid_int=2.946s | RSS= 1171 MiB | |dE|=0.00e+00 max|dF|=4.46e-13
+  r2 MOD_FALLBACK | CP2K avg=18.919 max=18.924s | PW= 1.292s (a2a=0.251) | xc=0.110s | grid_int=3.662s | RSS= 1161 MiB | |dE|=6.37e-12 max|dF|=4.63e-13
+  SUMMARY | MOD_DEFAULT avg=17.421 max=17.425s vs c088de5(17.318s): 0.994x (+0.6%) | vs MOD_FALLBACK(18.721s): 1.074x
+          | PW=0.567s (c088=0.552s) | RSS=1171 MiB (c088=1171 MiB) | max|dE|=6.37e-12 max|dF|=4.63e-13
+
+--- H2O-128 TZV2P-MOLOPT-GTH PBE (16x1T, 2 interleaved reps, HALFSPACE, CUTOFF 400, MAX_SCF 6) ---
+  r1 MOD_DEFAULT  | CP2K avg=72.420 max=72.453s | PW= 1.394s (a2a=0.341) | xc=1.622s | grid_int=23.616s | RSS=  672 MiB | |dE|=0.00e+00 max|dF|=0.00e+00
+  r1 MOD_FALLBACK | CP2K avg=80.111 max=80.146s | PW= 3.366s (a2a=0.788) | xc=2.839s | grid_int=27.311s | RSS=  667 MiB | |dE|=9.09e-13 max|dF|=2.44e-14
+  r2 MOD_DEFAULT  | CP2K avg=73.919 max=73.948s | PW= 1.457s (a2a=0.398) | xc=1.667s | grid_int=24.426s | RSS=  673 MiB | |dE|=0.00e+00 max|dF|=2.65e-14
+  r2 MOD_FALLBACK | CP2K avg=81.404 max=81.437s | PW= 3.365s (a2a=0.755) | xc=2.872s | grid_int=27.748s | RSS=  668 MiB | |dE|=4.55e-13 max|dF|=2.81e-14
+  SUMMARY | MOD_DEFAULT avg=73.169 max=73.201s vs c088de5(73.502s): 1.004x (-0.4%) | vs MOD_FALLBACK(80.791s): 1.104x
+          | PW=1.425s (c088=1.397s) | RSS=672 MiB (c088=673 MiB) | max|dE|=9.09e-13 max|dF|=2.81e-14

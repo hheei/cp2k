@@ -1,0 +1,65 @@
+=== Region 5 Distributed FFT/PW & Hybrid vdW Production-Scale Milestone Campaign (Zen 5 AVX-512, Pinned Cores) ===
+Host: AMD Ryzen 9 9950X (16c/32t), GCC/GFortran 15.2.0, OpenMPI 5.0.8, FFTW 3.3.10, MLIR/LLVM 20.1.2
+Base commit: 76d37de (integrated 2026.2.1-debug + Regions 1-4)
+
+--- CuPc 256x256x450 optB86b-vdW (NS-FULLSPACE + IMPLICIT MIXED_PERIODIC + UKS, 16x1T, 2 interleaved reps, MEASURE warm wisdom) ---
+  r1 BASE_76d37de | CP2K avg=32.337 max=32.347s | PW_pipe=16.303s (fftB=12.211, r2c=0.000, xcG=0.000, xcD=0.000, g+s=2.231, a2a=6.530) | rs2pw+pw2rs=2.408s | vdw=9.937s (fw=3.490, E=0.927, bw=3.450, div=0.945) | RSS=  1651 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  r1 R5_PW_ONLY   | CP2K avg=25.739 max=25.748s | PW_pipe= 9.518s (fftB=0.000, r2c=3.832, xcG=2.658, xcD=2.985, g+s=0.000, a2a=5.542) | rs2pw+pw2rs=2.393s | vdw=9.570s (fw=3.367, E=0.884, bw=3.351, div=0.945) | RSS=  1741 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  r1 R5+R2B_B8    | CP2K avg=26.172 max=26.181s | PW_pipe= 9.629s (fftB=0.000, r2c=3.830, xcG=2.634, xcD=3.122, g+s=0.000, a2a=5.497) | rs2pw+pw2rs=2.353s | vdw=9.861s (fw=3.847, E=0.938, bw=3.869, div=0.679) | RSS=  2047 MiB | |dE|=8.53e-13 max|dF|=0.00e+00 (nF=0)
+  r1 R5+VDW_HYB2  | CP2K avg=25.929 max=25.939s | PW_pipe= 9.770s (fftB=0.000, r2c=3.891, xcG=2.720, xcD=3.108, g+s=0.000, a2a=5.858) | rs2pw+pw2rs=2.394s | vdw=9.317s (fw=3.557, E=0.844, bw=3.502, div=0.668) | RSS=  1838 MiB | |dE|=9.09e-13 max|dF|=0.00e+00 (nF=0)
+  r2 BASE_76d37de | CP2K avg=32.085 max=32.096s | PW_pipe=16.245s (fftB=12.153, r2c=0.000, xcG=0.000, xcD=0.000, g+s=2.226, a2a=7.040) | rs2pw+pw2rs=2.381s | vdw=9.816s (fw=3.464, E=0.934, bw=3.415, div=0.944) | RSS=  1650 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  r2 R5_PW_ONLY   | CP2K avg=26.321 max=26.330s | PW_pipe= 9.691s (fftB=0.000, r2c=3.917, xcG=2.662, xcD=3.069, g+s=0.000, a2a=5.803) | rs2pw+pw2rs=2.377s | vdw=9.915s (fw=3.495, E=0.900, bw=3.445, div=0.984) | RSS=  1741 MiB | |dE|=5.68e-14 max|dF|=0.00e+00 (nF=0)
+  r2 R5+R2B_B8    | CP2K avg=26.291 max=26.300s | PW_pipe= 9.692s (fftB=0.000, r2c=3.821, xcG=2.672, xcD=3.155, g+s=0.000, a2a=5.384) | rs2pw+pw2rs=2.356s | vdw=9.883s (fw=3.832, E=0.954, bw=3.891, div=0.697) | RSS=  2047 MiB | |dE|=9.09e-13 max|dF|=0.00e+00 (nF=0)
+  r2 R5+VDW_HYB2  | CP2K avg=25.899 max=25.909s | PW_pipe= 9.739s (fftB=0.000, r2c=3.893, xcG=2.718, xcD=3.082, g+s=0.000, a2a=6.016) | rs2pw+pw2rs=2.411s | vdw=9.241s (fw=3.459, E=0.845, bw=3.518, div=0.683) | RSS=  1838 MiB | |dE|=9.09e-13 max|dF|=0.00e+00 (nF=0)
+  SUMMARY (mean across reps):
+    BASE_76d37de | CP2K avg=32.211 max=32.221s (1.000x,  +0.0%) | PW_pipe=16.274s (1.000x) | a2a=6.785s (1.00x) | vdw=9.877s (1.000x) | RSS=  1651 MiB | max|dE|=0.00e+00 max|dF|=0.00e+00
+    R5_PW_ONLY   | CP2K avg=26.030 max=26.039s (1.237x, -19.2%) | PW_pipe= 9.604s (1.694x) | a2a=5.672s (1.20x) | vdw=9.742s (1.014x) | RSS=  1741 MiB | max|dE|=5.68e-14 max|dF|=0.00e+00
+    R5+R2B_B8    | CP2K avg=26.232 max=26.241s (1.228x, -18.6%) | PW_pipe= 9.660s (1.685x) | a2a=5.441s (1.25x) | vdw=9.872s (1.000x) | RSS=  2047 MiB | max|dE|=9.09e-13 max|dF|=0.00e+00
+    R5+VDW_HYB2  | CP2K avg=25.914 max=25.924s (1.243x, -19.5%) | PW_pipe= 9.755s (1.668x) | a2a=5.937s (1.14x) | vdw=9.279s (1.064x) | RSS=  1838 MiB | max|dE|=9.09e-13 max|dF|=0.00e+00
+
+--- CuPc 256x256x450 optB86b-vdW (NS-FULLSPACE + IMPLICIT MIXED_PERIODIC + UKS, 8x2T, 2 interleaved reps, MEASURE warm wisdom) ---
+  r1 BASE_76d37de | CP2K avg=31.106 max=31.116s | PW_pipe=16.088s (fftB=11.963, r2c=0.000, xcG=0.000, xcD=0.000, g+s=2.254, a2a=7.211) | rs2pw+pw2rs=1.377s | vdw=9.812s (fw=3.488, E=0.857, bw=3.409, div=0.963) | RSS=  3054 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  r1 R5_PW_ONLY   | CP2K avg=24.897 max=24.906s | PW_pipe= 9.390s (fftB=0.000, r2c=3.828, xcG=2.634, xcD=2.879, g+s=0.000, a2a=5.977) | rs2pw+pw2rs=1.413s | vdw=9.754s (fw=3.424, E=0.864, bw=3.411, div=0.969) | RSS=  3220 MiB | |dE|=1.71e-13 max|dF|=0.00e+00 (nF=0)
+  r1 R5+R2B_B8    | CP2K avg=25.022 max=25.030s | PW_pipe= 9.405s (fftB=0.000, r2c=3.811, xcG=2.629, xcD=2.920, g+s=0.000, a2a=5.690) | rs2pw+pw2rs=1.377s | vdw=9.859s (fw=3.825, E=0.951, bw=3.925, div=0.705) | RSS=  3824 MiB | |dE|=8.53e-13 max|dF|=0.00e+00 (nF=0)
+  r1 R5+VDW_HYB2  | CP2K avg=24.237 max=24.245s | PW_pipe= 9.376s (fftB=0.000, r2c=3.857, xcG=2.603, xcD=2.871, g+s=0.000, a2a=5.883) | rs2pw+pw2rs=1.384s | vdw=8.999s (fw=3.385, E=0.833, bw=3.401, div=0.665) | RSS=  3414 MiB | |dE|=8.53e-13 max|dF|=0.00e+00 (nF=0)
+  r2 BASE_76d37de | CP2K avg=31.143 max=31.157s | PW_pipe=16.133s (fftB=12.010, r2c=0.000, xcG=0.000, xcD=0.000, g+s=2.266, a2a=7.454) | rs2pw+pw2rs=1.391s | vdw=9.842s (fw=3.509, E=0.883, bw=3.401, div=0.957) | RSS=  3053 MiB | |dE|=1.14e-13 max|dF|=0.00e+00 (nF=0)
+  r2 R5_PW_ONLY   | CP2K avg=24.998 max=25.000s | PW_pipe= 9.508s (fftB=0.000, r2c=3.848, xcG=2.677, xcD=2.934, g+s=0.000, a2a=6.229) | rs2pw+pw2rs=1.387s | vdw=9.810s (fw=3.435, E=0.887, bw=3.409, div=0.947) | RSS=  3221 MiB | |dE|=1.14e-13 max|dF|=0.00e+00 (nF=0)
+  r2 R5+R2B_B8    | CP2K avg=24.824 max=24.834s | PW_pipe= 9.303s (fftB=0.000, r2c=3.777, xcG=2.606, xcD=2.870, g+s=0.000, a2a=5.542) | rs2pw+pw2rs=1.379s | vdw=9.834s (fw=3.817, E=0.952, bw=3.880, div=0.734) | RSS=  3824 MiB | |dE|=7.96e-13 max|dF|=0.00e+00 (nF=0)
+  r2 R5+VDW_HYB2  | CP2K avg=24.401 max=24.409s | PW_pipe= 9.508s (fftB=0.000, r2c=3.896, xcG=2.646, xcD=2.917, g+s=0.000, a2a=6.321) | rs2pw+pw2rs=1.413s | vdw=9.106s (fw=3.402, E=0.815, bw=3.445, div=0.682) | RSS=  3415 MiB | |dE|=9.09e-13 max|dF|=0.00e+00 (nF=0)
+  SUMMARY (mean across reps):
+    BASE_76d37de | CP2K avg=31.125 max=31.136s (1.000x,  +0.0%) | PW_pipe=16.110s (1.000x) | a2a=7.332s (1.00x) | vdw=9.827s (1.000x) | RSS=  3054 MiB | max|dE|=1.14e-13 max|dF|=0.00e+00
+    R5_PW_ONLY   | CP2K avg=24.947 max=24.953s (1.248x, -19.9%) | PW_pipe= 9.449s (1.705x) | a2a=6.103s (1.20x) | vdw=9.782s (1.005x) | RSS=  3220 MiB | max|dE|=1.71e-13 max|dF|=0.00e+00
+    R5+R2B_B8    | CP2K avg=24.923 max=24.932s (1.249x, -19.9%) | PW_pipe= 9.354s (1.722x) | a2a=5.616s (1.31x) | vdw=9.846s (0.998x) | RSS=  3824 MiB | max|dE|=8.53e-13 max|dF|=0.00e+00
+    R5+VDW_HYB2  | CP2K avg=24.319 max=24.327s (1.280x, -21.9%) | PW_pipe= 9.442s (1.706x) | a2a=6.102s (1.20x) | vdw=9.053s (1.086x) | RSS=  3414 MiB | max|dE|=9.09e-13 max|dF|=0.00e+00
+
+--- H2O-128 QZV3P-GTH (s/p/d/f) (16x1T, 2 interleaved reps, HALFSPACE, CUTOFF 400, MAX_SCF 6) ---
+  r1 BASE_76d37de | CP2K avg=17.061 max=17.067s | PW_pipe= 1.266s (fftB=1.080, r2c=0.000, g+s=0.186, a2a=0.224) | rs2pw+pw2rs=0.000s | RSS=  681 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  r1 R5_PW        | CP2K avg=16.240 max=16.246s | PW_pipe= 0.566s (fftB=0.000, r2c=0.566, g+s=0.000, a2a=0.140) | rs2pw+pw2rs=0.000s | RSS=  690 MiB | |dE|=1.36e-12 max|dF|=0.00e+00 (nF=0)
+  r2 BASE_76d37de | CP2K avg=16.913 max=16.918s | PW_pipe= 1.270s (fftB=1.085, r2c=0.000, g+s=0.185, a2a=0.222) | rs2pw+pw2rs=0.000s | RSS=  680 MiB | |dE|=1.36e-12 max|dF|=0.00e+00 (nF=0)
+  r2 R5_PW        | CP2K avg=16.568 max=16.574s | PW_pipe= 0.580s (fftB=0.000, r2c=0.580, g+s=0.000, a2a=0.156) | rs2pw+pw2rs=0.000s | RSS=  690 MiB | |dE|=4.55e-13 max|dF|=0.00e+00 (nF=0)
+  SUMMARY | CP2K_max: 16.992 -> 16.410s (1.035x, -3.4%) | CP2K_avg: 16.987 -> 16.404s (1.036x)
+          | PW_pipe:  1.268 -> 0.573s (2.213x) | rs<->pw: 0.000 -> 0.000s (0.000x) | RSS: 681 -> 690 MiB | max|dE|=1.36e-12 max|dF|=0.00e+00
+
+--- H2O-128 QZV3P-GTH (s/p/d/f) (8x2T, 2 interleaved reps, HALFSPACE, CUTOFF 400, MAX_SCF 6) ---
+  r1 BASE_76d37de | CP2K avg=18.044 max=18.054s | PW_pipe= 1.280s (fftB=1.090, r2c=0.000, g+s=0.190, a2a=0.227) | rs2pw+pw2rs=0.000s | RSS= 1161 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  r1 R5_PW        | CP2K avg=17.360 max=17.364s | PW_pipe= 0.546s (fftB=0.000, r2c=0.546, g+s=0.000, a2a=0.131) | rs2pw+pw2rs=0.000s | RSS= 1171 MiB | |dE|=6.82e-12 max|dF|=0.00e+00 (nF=0)
+  r2 BASE_76d37de | CP2K avg=18.459 max=18.464s | PW_pipe= 1.287s (fftB=1.099, r2c=0.000, g+s=0.188, a2a=0.238) | rs2pw+pw2rs=0.000s | RSS= 1161 MiB | |dE|=1.18e-11 max|dF|=0.00e+00 (nF=0)
+  r2 R5_PW        | CP2K avg=17.266 max=17.272s | PW_pipe= 0.557s (fftB=0.000, r2c=0.557, g+s=0.000, a2a=0.139) | rs2pw+pw2rs=0.000s | RSS= 1171 MiB | |dE|=4.55e-12 max|dF|=0.00e+00 (nF=0)
+  SUMMARY | CP2K_max: 18.259 -> 17.318s (1.054x, -5.2%) | CP2K_avg: 18.252 -> 17.313s (1.054x)
+          | PW_pipe:  1.284 -> 0.552s (2.327x) | rs<->pw: 0.000 -> 0.000s (0.000x) | RSS: 1161 -> 1171 MiB | max|dE|=6.82e-12 max|dF|=0.00e+00
+
+--- H2O-128 TZV2P-MOLOPT-GTH PBE (16x1T, 2 interleaved reps, HALFSPACE, CUTOFF 400, MAX_SCF 6) ---
+  r1 BASE_76d37de | CP2K avg=75.741 max=75.766s | PW_pipe= 3.364s (fftB=2.906, r2c=0.000, g+s=0.458, a2a=0.790) | rs2pw+pw2rs=0.000s | RSS=  667 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  r1 R5_PW        | CP2K avg=73.149 max=73.169s | PW_pipe= 1.415s (fftB=0.000, r2c=1.415, g+s=0.000, a2a=0.390) | rs2pw+pw2rs=0.000s | RSS=  673 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  r2 BASE_76d37de | CP2K avg=75.541 max=75.568s | PW_pipe= 3.324s (fftB=2.865, r2c=0.000, g+s=0.459, a2a=0.755) | rs2pw+pw2rs=0.000s | RSS=  667 MiB | |dE|=4.55e-13 max|dF|=0.00e+00 (nF=0)
+  r2 R5_PW        | CP2K avg=73.809 max=73.836s | PW_pipe= 1.379s (fftB=0.000, r2c=1.379, g+s=0.000, a2a=0.341) | rs2pw+pw2rs=0.000s | RSS=  673 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  SUMMARY | CP2K_max: 75.667 -> 73.502s (1.029x, -2.9%) | CP2K_avg: 75.641 -> 73.479s (1.029x)
+          | PW_pipe:  3.344 -> 1.397s (2.394x) | rs<->pw: 0.000 -> 0.000s (0.000x) | RSS: 667 -> 673 MiB | max|dE|=0.00e+00 max|dF|=0.00e+00
+
+--- H2O-128 TZV2P-MOLOPT-GTH PBE (8x2T, 2 interleaved reps, HALFSPACE, CUTOFF 400, MAX_SCF 6) ---
+  r1 BASE_76d37de | CP2K avg=77.176 max=77.202s | PW_pipe= 3.297s (fftB=2.837, r2c=0.000, g+s=0.460, a2a=0.759) | rs2pw+pw2rs=0.000s | RSS= 1175 MiB | |dE|=0.00e+00 max|dF|=0.00e+00 (nF=0)
+  r1 R5_PW        | CP2K avg=75.140 max=75.152s | PW_pipe= 1.342s (fftB=0.000, r2c=1.342, g+s=0.000, a2a=0.344) | rs2pw+pw2rs=0.000s | RSS= 1155 MiB | |dE|=4.55e-12 max|dF|=0.00e+00 (nF=0)
+  r2 BASE_76d37de | CP2K avg=76.629 max=76.629s | PW_pipe= 3.309s (fftB=2.847, r2c=0.000, g+s=0.462, a2a=0.679) | rs2pw+pw2rs=0.000s | RSS= 1175 MiB | |dE|=9.09e-13 max|dF|=0.00e+00 (nF=0)
+  r2 R5_PW        | CP2K avg=74.994 max=75.020s | PW_pipe= 1.390s (fftB=0.000, r2c=1.390, g+s=0.000, a2a=0.351) | rs2pw+pw2rs=0.000s | RSS= 1183 MiB | |dE|=4.55e-13 max|dF|=0.00e+00 (nF=0)
+  SUMMARY | CP2K_max: 76.916 -> 75.086s (1.024x, -2.4%) | CP2K_avg: 76.903 -> 75.067s (1.024x)
+          | PW_pipe:  3.303 -> 1.366s (2.418x) | rs<->pw: 0.000 -> 0.000s (0.000x) | RSS: 1175 -> 1169 MiB | max|dE|=4.55e-12 max|dF|=0.00e+00

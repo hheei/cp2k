@@ -1,0 +1,60 @@
+=== Region 4 Grid Production-Scale Milestone Benchmark Campaign (Zen 5 AVX-512, Pinned Cores) ===
+Host: AMD Ryzen 9 9950X (16c/32t), GCC 15.2.0, OpenMPI 5.0.8, MLIR/LLVM 20.1.2
+Inputs: QS/H2O-128 (384 atoms, CUTOFF 400 Ry, MAX_SCF 6, ENERGY_FORCE) + CuPc slab (256x256x450, optB86b-vdW)
+
+--- H2O-128 QZV3P-GTH (s/p/d/f) (16x1T, 2 interleaved reps) ---
+  r1 BASE | CP2K avg=15.448 max=15.449s | Col avg= 1.969 max= 2.011s | Int avg= 2.376 max= 2.464s | Grid avg= 4.345 max= 4.475s | RSS=645 MiB | nF=1152
+  r1 OPT  | CP2K avg=16.033 max=16.037s | Col avg= 1.733 max= 1.858s | Int avg= 1.923 max= 2.209s | Grid avg= 3.656 max= 4.067s | RSS=644 MiB | nF=1152
+  r1 DIFF | |dE|=9.09e-13 Ha | max|dF|=2.85e-14 Ha/Bohr
+  r2 BASE | CP2K avg=19.325 max=19.330s | Col avg= 2.485 max= 3.002s | Int avg= 2.997 max= 3.578s | Grid avg= 5.482 max= 6.580s | RSS=646 MiB | nF=1152
+  r2 OPT  | CP2K avg=17.630 max=17.635s | Col avg= 1.991 max= 2.222s | Int avg= 2.227 max= 2.532s | Grid avg= 4.218 max= 4.754s | RSS=646 MiB | nF=1152
+  r2 DIFF | |dE|=1.36e-12 Ha | max|dF|=4.46e-14 Ha/Bohr
+  SUMMARY | CP2K_max: 17.389 -> 16.836s (1.033x, -3.2%) | CP2K_avg: 17.386 -> 16.831s (1.033x)
+          | Col_max:  2.506 -> 2.040s (1.229x) | Int_max: 3.021 -> 2.370s (1.274x) | Grid_max: 5.527 -> 4.410s (1.253x)
+          | Col_avg:  2.227 -> 1.862s (1.196x) | Int_avg: 2.686 -> 2.075s (1.295x) | Grid_avg: 4.913 -> 3.937s (1.248x)
+          | RSS: 645 -> 644 MiB | max|dE|=1.36e-12 Ha | max|dF|=4.46e-14 Ha/Bohr
+
+--- H2O-128 QZV3P-GTH (s/p/d/f) (8x2T, 2 interleaved reps) ---
+  r1 BASE | CP2K avg=21.939 max=21.944s | Col avg= 3.660 max= 3.794s | Int avg= 3.292 max= 3.434s | Grid avg= 6.952 max= 7.228s | RSS=912 MiB | nF=1152
+  r1 OPT  | CP2K avg=18.465 max=18.468s | Col avg= 2.940 max= 3.052s | Int avg= 2.154 max= 2.253s | Grid avg= 5.094 max= 5.305s | RSS=911 MiB | nF=1152
+  r1 DIFF | |dE|=1.05e-11 Ha | max|dF|=4.74e-13 Ha/Bohr
+  r2 BASE | CP2K avg=20.737 max=20.742s | Col avg= 3.400 max= 3.527s | Int avg= 3.097 max= 3.338s | Grid avg= 6.497 max= 6.865s | RSS=910 MiB | nF=1152
+  r2 OPT  | CP2K avg=19.266 max=19.267s | Col avg= 3.063 max= 3.256s | Int avg= 2.346 max= 2.523s | Grid avg= 5.409 max= 5.779s | RSS=913 MiB | nF=1152
+  r2 DIFF | |dE|=1.64e-11 Ha | max|dF|=4.64e-13 Ha/Bohr
+  SUMMARY | CP2K_max: 21.343 -> 18.867s (1.131x, -11.6%) | CP2K_avg: 21.338 -> 18.865s (1.131x)
+          | Col_max:  3.660 -> 3.154s (1.161x) | Int_max: 3.386 -> 2.388s (1.418x) | Grid_max: 7.046 -> 5.542s (1.271x)
+          | Col_avg:  3.530 -> 3.002s (1.176x) | Int_avg: 3.194 -> 2.250s (1.420x) | Grid_avg: 6.724 -> 5.252s (1.280x)
+          | RSS: 912 -> 911 MiB | max|dE|=1.64e-11 Ha | max|dF|=4.74e-13 Ha/Bohr
+
+--- H2O-128 TZV2P-MOLOPT-GTH PBE (16x1T, 2 interleaved reps) ---
+  r1 BASE | CP2K avg=96.873 max=96.905s | Col avg=23.860 max=25.726s | Int avg=27.819 max=29.556s | Grid avg=51.679 max=55.282s | RSS=641 MiB | nF=1152
+  r1 OPT  | CP2K avg=77.390 max=77.407s | Col avg=18.134 max=21.063s | Int avg=19.379 max=21.492s | Grid avg=37.513 max=42.555s | RSS=642 MiB | nF=1152
+  r1 DIFF | |dE|=4.55e-13 Ha | max|dF|=2.10e-14 Ha/Bohr
+  r2 BASE | CP2K avg=88.021 max=88.054s | Col avg=23.252 max=25.835s | Int avg=26.751 max=28.723s | Grid avg=50.003 max=54.558s | RSS=642 MiB | nF=1152
+  r2 OPT  | CP2K avg=83.368 max=83.398s | Col avg=18.969 max=21.584s | Int avg=20.281 max=21.816s | Grid avg=39.250 max=43.400s | RSS=642 MiB | nF=1152
+  r2 DIFF | |dE|=4.55e-13 Ha | max|dF|=4.17e-14 Ha/Bohr
+  SUMMARY | CP2K_max: 92.480 -> 80.403s (1.150x, -13.1%) | CP2K_avg: 92.447 -> 80.379s (1.150x)
+          | Col_max:  25.780 -> 21.323s (1.209x) | Int_max: 29.139 -> 21.654s (1.346x) | Grid_max: 54.920 -> 42.977s (1.278x)
+          | Col_avg:  23.556 -> 18.552s (1.270x) | Int_avg: 27.285 -> 19.830s (1.376x) | Grid_avg: 50.841 -> 38.382s (1.325x)
+          | RSS: 641 -> 642 MiB | max|dE|=4.55e-13 Ha | max|dF|=4.17e-14 Ha/Bohr
+
+--- H2O-128 TZV2P-MOLOPT-GTH PBE (8x2T, 2 interleaved reps) ---
+  r1 BASE | CP2K avg=102.770 max=102.801s | Col avg=26.819 max=27.844s | Int avg=29.179 max=30.990s | Grid avg=55.998 max=58.834s | RSS=1132 MiB | nF=1152
+  r1 OPT  | CP2K avg=82.587 max=82.592s | Col avg=21.429 max=23.704s | Int avg=20.676 max=24.226s | Grid avg=42.105 max=47.930s | RSS=1105 MiB | nF=1152
+  r1 DIFF | |dE|=4.09e-12 Ha | max|dF|=3.08e-13 Ha/Bohr
+  r2 BASE | CP2K avg=101.969 max=102.001s | Col avg=27.884 max=30.296s | Int avg=30.110 max=32.749s | Grid avg=57.994 max=63.045s | RSS=1105 MiB | nF=1152
+  r2 OPT  | CP2K avg=90.774 max=90.801s | Col avg=22.548 max=25.610s | Int avg=21.472 max=23.998s | Grid avg=44.020 max=49.608s | RSS=1105 MiB | nF=1152
+  r2 DIFF | |dE|=8.19e-12 Ha | max|dF|=2.47e-13 Ha/Bohr
+  SUMMARY | CP2K_max: 102.401 -> 86.697s (1.181x, -15.3%) | CP2K_avg: 102.369 -> 86.680s (1.181x)
+          | Col_max:  29.070 -> 24.657s (1.179x) | Int_max: 31.870 -> 24.112s (1.322x) | Grid_max: 60.940 -> 48.769s (1.250x)
+          | Col_avg:  27.352 -> 21.988s (1.244x) | Int_avg: 29.645 -> 21.074s (1.407x) | Grid_avg: 56.996 -> 43.062s (1.324x)
+          | RSS: 1132 -> 1105 MiB | max|dE|=8.19e-12 Ha | max|dF|=3.08e-13 Ha/Bohr
+
+--- CuPc 256x256x450 optB86b-vdW (R2+R3 vs R2+R3+R4) (16x1T, 1 interleaved reps) ---
+  r1 BASE | CP2K avg=38.098 max=38.099s | Col avg= 0.230 max= 0.293s | Int avg= 0.088 max= 0.141s | Grid avg= 0.318 max= 0.434s | RSS=1828 MiB | nF=132
+  r1 OPT  | CP2K avg=35.989 max=36.002s | Col avg= 0.209 max= 0.243s | Int avg= 0.062 max= 0.080s | Grid avg= 0.271 max= 0.323s | RSS=1828 MiB | nF=132
+  r1 DIFF | |dE|=5.68e-14 Ha | max|dF|=1.58e-14 Ha/Bohr
+  SUMMARY | CP2K_max: 38.099 -> 36.002s (1.058x, -5.5%) | CP2K_avg: 38.098 -> 35.989s (1.059x)
+          | Col_max:  0.293 -> 0.243s (1.206x) | Int_max: 0.141 -> 0.080s (1.762x) | Grid_max: 0.434 -> 0.323s (1.344x)
+          | Col_avg:  0.230 -> 0.209s (1.100x) | Int_avg: 0.088 -> 0.062s (1.419x) | Grid_avg: 0.318 -> 0.271s (1.173x)
+          | RSS: 1828 -> 1828 MiB | max|dE|=5.68e-14 Ha | max|dF|=1.58e-14 Ha/Bohr

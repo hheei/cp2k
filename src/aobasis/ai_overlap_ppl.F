@@ -36,6 +36,10 @@ MODULE ai_overlap_ppl
    USE mathlib,                         ONLY: binomial
    USE orbital_pointers,                ONLY: indco,&
                                               ncoset
+#if defined(__MLIR_PILOT)
+   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+                                              C_INT
+#endif
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -47,6 +51,34 @@ MODULE ai_overlap_ppl
 ! *** Public subroutines ***
 
    PUBLIC :: ecploc_integral, ppl_integral, ppl_integral_ri
+
+#if defined(__MLIR_PILOT)
+   INTERFACE
+      FUNCTION cp2k_mlir_core_ppl_integral( &
+         la_max_set, la_min_set, npgfa, rpgfa, zeta, &
+         lb_max_set, lb_min_set, npgfb, rpgfb, zetb, &
+         nexp_ppl, alpha_ppl, nct_ppl, cexp_ppl, ld_cexp, rpgfc, &
+         rab, dab, rac, dac, rbc, dbc, &
+         vab, ld_vab, do_force_a, do_force_b, pab, ld_pab, force_a, force_b) &
+         BIND(C, NAME="cp2k_mlir_core_ppl_integral") RESULT(handled)
+         IMPORT :: C_DOUBLE, C_INT
+         INTEGER(C_INT), VALUE :: la_max_set, la_min_set, npgfa
+         REAL(C_DOUBLE), INTENT(IN) :: rpgfa(*), zeta(*)
+         INTEGER(C_INT), VALUE :: lb_max_set, lb_min_set, npgfb
+         REAL(C_DOUBLE), INTENT(IN) :: rpgfb(*), zetb(*)
+         INTEGER(C_INT), VALUE :: nexp_ppl, ld_cexp
+         REAL(C_DOUBLE), INTENT(IN) :: alpha_ppl(*), cexp_ppl(*)
+         INTEGER(C_INT), INTENT(IN) :: nct_ppl(*)
+         REAL(C_DOUBLE), VALUE :: rpgfc, dab, dac, dbc
+         REAL(C_DOUBLE), INTENT(IN) :: rab(3), rac(3), rbc(3)
+         REAL(C_DOUBLE), INTENT(INOUT) :: vab(*)
+         INTEGER(C_INT), VALUE :: ld_vab, do_force_a, do_force_b, ld_pab
+         REAL(C_DOUBLE), INTENT(IN) :: pab(*)
+         REAL(C_DOUBLE), INTENT(OUT) :: force_a(3), force_b(3)
+         INTEGER(C_INT) :: handled
+      END FUNCTION cp2k_mlir_core_ppl_integral
+   END INTERFACE
+#endif
 
 CONTAINS
 
@@ -132,6 +164,37 @@ CONTAINS
       REAL(KIND=dp)                                      :: rho, sab, t, zetc
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: auxint
       REAL(KIND=dp), DIMENSION(3)                        :: pci
+#if defined(__MLIR_PILOT)
+      INTEGER(C_INT)                                     :: mlir_handled
+      REAL(C_DOUBLE)                                     :: dummy_p(1), dummy_f(3)
+#endif
+
+#if defined(__MLIR_PILOT)
+      IF (.NOT. PRESENT(hab2)) THEN
+         IF (PRESENT(pab)) THEN
+            CPASSERT(PRESENT(force_a))
+            CPASSERT(PRESENT(force_b))
+            CPASSERT(PRESENT(fs))
+            mlir_handled = cp2k_mlir_core_ppl_integral( &
+               INT(la_max_set, C_INT), INT(la_min_set, C_INT), INT(npgfa, C_INT), rpgfa, zeta, &
+               INT(lb_max_set, C_INT), INT(lb_min_set, C_INT), INT(npgfb, C_INT), rpgfb, zetb, &
+               INT(nexp_ppl, C_INT), alpha_ppl, nct_ppl, cexp_ppl, INT(SIZE(cexp_ppl, 1), C_INT), &
+               rpgfc, rab, dab, rac, dac, rbc, dbc, &
+               vab, INT(SIZE(vab, 1), C_INT), 1_C_INT, 1_C_INT, &
+               pab, INT(SIZE(pab, 1), C_INT), force_a, force_b)
+         ELSE
+            dummy_p(1) = 0.0_C_DOUBLE
+            mlir_handled = cp2k_mlir_core_ppl_integral( &
+               INT(la_max_set, C_INT), INT(la_min_set, C_INT), INT(npgfa, C_INT), rpgfa, zeta, &
+               INT(lb_max_set, C_INT), INT(lb_min_set, C_INT), INT(npgfb, C_INT), rpgfb, zetb, &
+               INT(nexp_ppl, C_INT), alpha_ppl, nct_ppl, cexp_ppl, INT(SIZE(cexp_ppl, 1), C_INT), &
+               rpgfc, rab, dab, rac, dac, rbc, dbc, &
+               vab, INT(SIZE(vab, 1), C_INT), 0_C_INT, 0_C_INT, &
+               dummy_p, 1_C_INT, dummy_f, dummy_f)
+         END IF
+         IF (mlir_handled /= 0_C_INT) RETURN
+      END IF
+#endif
 
       IF (PRESENT(pab)) THEN
          CPASSERT(PRESENT(force_a))

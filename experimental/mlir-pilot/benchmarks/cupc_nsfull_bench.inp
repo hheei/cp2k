@@ -1,0 +1,157 @@
+&GLOBAL
+  PROJECT bench_r2x4
+  FFTW_PLAN_TYPE MEASURE
+  FFTW_WISDOM_FILE_NAME __WISDOM_PATH__
+  RUN_TYPE ENERGY_FORCE
+  PRINT_LEVEL MEDIUM
+  &TIMINGS
+    THRESHOLD 0.0
+  &END TIMINGS
+  CALLGRAPH NONE
+&END GLOBAL
+&FORCE_EVAL
+  METHOD Quickstep
+  &PRINT
+    &FORCES ON
+      NDIGITS 16
+    &END FORCES
+  &END PRINT
+  &DFT
+    UKS .TRUE.
+    MULTIPLICITY 2
+    BASIS_SET_FILE_NAME BASIS_MOLOPT
+    POTENTIAL_FILE_NAME GTH_POTENTIALS
+    &MGRID
+      CUTOFF 600
+      REL_CUTOFF 60
+      NGRIDS 5
+      &RS_GRID
+        DISTRIBUTION_TYPE DISTRIBUTED
+      &END RS_GRID
+    &END MGRID
+    &POISSON
+      POISSON_SOLVER IMPLICIT
+      &IMPLICIT
+        BOUNDARY_CONDITIONS MIXED_PERIODIC
+        MAX_ITER 300
+        OR_PARAMETER 1.0E-00
+        TOL 1.0E-10
+        &DIRICHLET_BC
+          &AA_PLANAR
+            INTERCEPT 1.5
+            N_PRTN 1 1
+            PARALLEL_PLANE XY
+            SMOOTHING_WIDTH 0.1
+            THICKNESS 0.7
+            V_D 0.0
+            X_XTNT 0.5 11.5
+            Y_XTNT 0.5 11.5
+          &END AA_PLANAR
+          &AA_PLANAR
+            INTERCEPT 23.5
+            N_PRTN 1 1
+            PARALLEL_PLANE XY
+            SMOOTHING_WIDTH 0.1
+            THICKNESS 0.7
+            V_D 0.05
+            X_XTNT 0.5 11.5
+            Y_XTNT 0.5 11.5
+          &END AA_PLANAR
+        &END DIRICHLET_BC
+      &END IMPLICIT
+    &END POISSON
+    &QS
+      EPS_DEFAULT 1.0E-12
+      PW_GRID NS-FULLSPACE
+    &END QS
+    &SCF
+      EPS_SCF 1.0E-7
+      IGNORE_CONVERGENCE_FAILURE
+      MAX_SCF 6
+      SCF_GUESS ATOMIC
+      &OT
+        MINIMIZER DIIS
+        PRECONDITIONER FULL_SINGLE_INVERSE
+      &END OT
+      &PRINT
+        &RESTART OFF
+        &END RESTART
+      &END PRINT
+    &END SCF
+    &XC
+      &XC_FUNCTIONAL
+        &GGA_X_OPTB86B_VDW
+        &END GGA_X_OPTB86B_VDW
+        &LDA_C_PW
+        &END LDA_C_PW
+      &END XC_FUNCTIONAL
+      &VDW_POTENTIAL
+        DISPERSION_FUNCTIONAL NON_LOCAL
+        &NON_LOCAL
+          CUTOFF 600
+          KERNEL_FILE_NAME vdW_kernel_table.dat
+          TYPE DRSLL
+        &END NON_LOCAL
+      &END VDW_POTENTIAL
+    &END XC
+  &END DFT
+  &SUBSYS
+    &CELL
+      ABC 12.0 12.0 25.0
+    &END CELL
+    &COORD
+      Cu  6.000  6.000  13.500
+      N   7.950  6.000  13.500
+      N   4.050  6.000  13.500
+      N   6.000  7.950  13.500
+      N   6.000  4.050  13.500
+      C   8.800  7.100  13.500
+      C   8.800  4.900  13.500
+      C   3.200  7.100  13.500
+      C   3.200  4.900  13.500
+      C   7.100  8.800  13.500
+      C   4.900  8.800  13.500
+      C   7.100  3.200  13.500
+      C   4.900  3.200  13.500
+      H   9.850  7.200  13.500
+      H   9.850  4.800  13.500
+      H   2.150  7.200  13.500
+      H   2.150  4.800  13.500
+      O   4.000  4.000   9.500
+      H   4.800  4.000   9.000
+      H   3.400  4.750   9.500
+      O   8.000  4.000   9.500
+      H   8.800  4.000   9.000
+      H   7.400  4.750   9.500
+      O   4.000  8.000   9.500
+      H   4.800  8.000   9.000
+      H   3.400  8.750   9.500
+      O   8.000  8.000   9.500
+      H   8.800  8.000   9.000
+      H   7.400  8.750   9.500
+      O   6.000  6.000   6.500
+      H   6.800  6.000   6.000
+      H   5.400  6.750   6.500
+    &END COORD
+    &KIND Cu
+      BASIS_SET DZVP-MOLOPT-SR-GTH
+      POTENTIAL GTH-PBE-q11
+    &END KIND
+    &KIND C
+      BASIS_SET DZVP-MOLOPT-SR-GTH
+      POTENTIAL GTH-PBE-q4
+    &END KIND
+    &KIND N
+      BASIS_SET DZVP-MOLOPT-SR-GTH
+      POTENTIAL GTH-PBE-q5
+    &END KIND
+    &KIND O
+      BASIS_SET DZVP-MOLOPT-SR-GTH
+      POTENTIAL GTH-PBE-q6
+    &END KIND
+    &KIND H
+      BASIS_SET DZVP-MOLOPT-SR-GTH
+      POTENTIAL GTH-PBE-q1
+    &END KIND
+  &END SUBSYS
+&END FORCE_EVAL

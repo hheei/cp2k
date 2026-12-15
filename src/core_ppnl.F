@@ -45,6 +45,12 @@ MODULE core_ppnl
                                               sap_sort
    USE virial_methods,                  ONLY: virial_pair_force
    USE virial_types,                    ONLY: virial_type
+#if defined(__MLIR_PILOT)
+   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+                                              C_INT,&
+                                              C_LOC,&
+                                              C_PTR
+#endif
 
 !$ USE OMP_LIB, ONLY: omp_lock_kind, &
 !$                    omp_init_lock, omp_set_lock, &
@@ -59,6 +65,38 @@ MODULE core_ppnl
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'core_ppnl'
 
    PUBLIC :: build_core_ppnl
+
+#if defined(__MLIR_PILOT)
+   INTERFACE
+      FUNCTION cp2k_mlir_core_is_enabled() BIND(C, NAME="cp2k_mlir_core_is_enabled") RESULT(en)
+         IMPORT :: C_INT
+         INTEGER(C_INT) :: en
+      END FUNCTION cp2k_mlir_core_is_enabled
+
+      SUBROUTINE cp2k_mlir_core_ppnl_h_accum(na, nb, np, swap_ab, &
+                                             acint0, ld_ac, achint0, ld_ach, &
+                                             bcint0, ld_bc, bchint0, ld_bch, &
+                                             h_loc, ld_h) BIND(C, NAME="cp2k_mlir_core_ppnl_h_accum")
+         IMPORT :: C_DOUBLE, C_INT, C_PTR
+         INTEGER(C_INT), VALUE :: na, nb, np, swap_ab
+         INTEGER(C_INT), VALUE :: ld_ac, ld_ach, ld_bc, ld_bch, ld_h
+         TYPE(C_PTR), VALUE :: acint0, achint0, bcint0, bchint0
+         REAL(C_DOUBLE), INTENT(INOUT) :: h_loc(*)
+      END SUBROUTINE cp2k_mlir_core_ppnl_h_accum
+
+      SUBROUTINE cp2k_mlir_core_ppnl_forces(na, nb, np, swap_ab, &
+                                            p_block, ld_p, &
+                                            acint, ld_ac1, ld_ac2, achint0, ld_ach, &
+                                            bcint, ld_bc1, ld_bc2, bchint0, ld_bch, &
+                                            fa, fb) BIND(C, NAME="cp2k_mlir_core_ppnl_forces")
+         IMPORT :: C_DOUBLE, C_INT, C_PTR
+         INTEGER(C_INT), VALUE :: na, nb, np, swap_ab, ld_p
+         INTEGER(C_INT), VALUE :: ld_ac1, ld_ac2, ld_ach, ld_bc1, ld_bc2, ld_bch
+         TYPE(C_PTR), VALUE :: p_block, acint, achint0, bcint, bchint0
+         REAL(C_DOUBLE), INTENT(OUT) :: fa(3), fb(3)
+      END SUBROUTINE cp2k_mlir_core_ppnl_forces
+   END INTERFACE
+#endif
 
 CONTAINS
 
@@ -155,6 +193,12 @@ CONTAINS
 !$    INTEGER(KIND=int_8)                                :: iatom8
 !$    INTEGER                                            :: lock_num, hash
 !$    INTEGER, PARAMETER                                 :: nlock = 501
+#if defined(__MLIR_PILOT)
+      LOGICAL                                            :: has_ppnl_hit, use_mlir_ppnl
+      INTEGER                                            :: h_cols, h_rows, ld_hloc
+      INTEGER(C_INT)                                     :: mlir_swap
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: h_loc
+#endif
 
       MARK_USED(int_8)
 
@@ -493,9 +537,16 @@ CONTAINS
          force_thread = 0.0_dp
          at_thread = 0.0_dp
          pv_thread = 0.0_dp
+#if defined(__MLIR_PILOT)
+         use_mlir_ppnl = (.NOT. do_dR) .AND. (cp2k_mlir_core_is_enabled() /= 0_C_INT)
+#endif
 
 !$OMP PARALLEL &
 !$OMP DEFAULT (NONE) &
+#if defined(__MLIR_PILOT)
+!$OMP SHARED  (use_mlir_ppnl, maxsgf) &
+!$OMP PRIVATE (h_loc, has_ppnl_hit, h_rows, h_cols, ld_hloc, mlir_swap) &
+#endif
 !$OMP SHARED  (do_kp, basis_set, matrix_h, matrix_l, cell_to_index,&
 !$OMP          sab_orb, matrix_p, sap_int, nkind, eps_ppnl, force, &
 !$OMP          doat, do_dR, deltaR, maxder, nder, &
@@ -519,6 +570,14 @@ CONTAINS
 !$          call omp_init_lock(locks(lock_num))
 !$       END DO
 !$OMP END DO
+
+#if defined(__MLIR_PILOT)
+         ld_hloc = 0
+         IF (use_mlir_ppnl) THEN
+            ld_hloc = MAX(maxsgf, 1)
+            ALLOCATE (h_loc(ld_hloc, ld_hloc))
+         END IF
+#endif
 
 !$OMP DO SCHEDULE(GUIDED)
          DO slot = 1, sab_orb(1)%nl_size
@@ -580,6 +639,16 @@ CONTAINS
             IF (ASSOCIATED(h_block)) THEN
 !$             iatom8 = INT(iatom - 1, int_8)*INT(natom, int_8) + INT(jatom, int_8)
 !$             hash = INT(MOD(iatom8, INT(nlock, int_8)) + 1)
+#if defined(__MLIR_PILOT)
+               has_ppnl_hit = .FALSE.
+               h_rows = SIZE(h_block, 1)
+               h_cols = SIZE(h_block, 2)
+               IF (iatom <= jatom) THEN
+                  mlir_swap = 0_C_INT
+               ELSE
+                  mlir_swap = 1_C_INT
+               END IF
+#endif
 
                DO kkind = 1, nkind
                   iac = ikind + nkind*(kkind - 1)
@@ -606,6 +675,66 @@ CONTAINS
                            na = SIZE(acint, 1)
                            np = SIZE(acint, 2)
                            nb = SIZE(bcint, 1)
+#if defined(__MLIR_PILOT)
+                           IF (use_mlir_ppnl .AND. h_rows <= ld_hloc .AND. h_cols <= ld_hloc .AND. &
+                               na > 0 .AND. nb > 0 .AND. np > 0) THEN
+                              IF (.NOT. has_ppnl_hit) THEN
+                                 h_loc(1:h_rows, 1:h_cols) = 0.0_dp
+                                 has_ppnl_hit = .TRUE.
+                              END IF
+                              CALL cp2k_mlir_core_ppnl_h_accum( &
+                                 INT(na, C_INT), INT(nb, C_INT), INT(np, C_INT), mlir_swap, &
+                                 C_LOC(acint(1, 1, 1)), INT(SIZE(acint, 1), C_INT), &
+                                 C_LOC(achint(1, 1, 1)), INT(SIZE(achint, 1), C_INT), &
+                                 C_LOC(bcint(1, 1, 1)), INT(SIZE(bcint, 1), C_INT), &
+                                 C_LOC(bchint(1, 1, 1)), INT(SIZE(bchint, 1), C_INT), &
+                                 h_loc, INT(ld_hloc, C_INT))
+                              IF (do_soc) THEN
+!$                               CALL omp_set_lock(locks(hash))
+                                 IF (iatom <= jatom) THEN
+                                    l_block_x(1:na, 1:nb) = l_block_x(1:na, 1:nb) + &
+                                                            MATMUL(alkint(1:na, 1:np, 1), TRANSPOSE(bcint(1:nb, 1:np, 1)))
+                                    l_block_y(1:na, 1:nb) = l_block_y(1:na, 1:nb) + &
+                                                            MATMUL(alkint(1:na, 1:np, 2), TRANSPOSE(bcint(1:nb, 1:np, 1)))
+                                    l_block_z(1:na, 1:nb) = l_block_z(1:na, 1:nb) + &
+                                                            MATMUL(alkint(1:na, 1:np, 3), TRANSPOSE(bcint(1:nb, 1:np, 1)))
+                                 ELSE
+                                    l_block_x(1:nb, 1:na) = l_block_x(1:nb, 1:na) + &
+                                                            MATMUL(blkint(1:nb, 1:np, 1), TRANSPOSE(acint(1:na, 1:np, 1)))
+                                    l_block_y(1:nb, 1:na) = l_block_y(1:nb, 1:na) + &
+                                                            MATMUL(blkint(1:nb, 1:np, 2), TRANSPOSE(acint(1:na, 1:np, 1)))
+                                    l_block_z(1:nb, 1:na) = l_block_z(1:nb, 1:na) + &
+                                                            MATMUL(blkint(1:nb, 1:np, 3), TRANSPOSE(acint(1:na, 1:np, 1)))
+                                 END IF
+!$                               CALL omp_unset_lock(locks(hash))
+                              END IF
+                              IF (calculate_forces) THEN
+                                 IF (ASSOCIATED(p_block)) THEN
+                                    katom = alist_ac%clist(kac)%catom
+                                    CALL cp2k_mlir_core_ppnl_forces( &
+                                       INT(na, C_INT), INT(nb, C_INT), INT(np, C_INT), mlir_swap, &
+                                       C_LOC(p_block(1, 1)), INT(SIZE(p_block, 1), C_INT), &
+                                       C_LOC(acint(1, 1, 1)), INT(SIZE(acint, 1), C_INT), INT(SIZE(acint, 2), C_INT), &
+                                       C_LOC(achint(1, 1, 1)), INT(SIZE(achint, 1), C_INT), &
+                                       C_LOC(bcint(1, 1, 1)), INT(SIZE(bcint, 1), C_INT), INT(SIZE(bcint, 2), C_INT), &
+                                       C_LOC(bchint(1, 1, 1)), INT(SIZE(bchint, 1), C_INT), &
+                                       fa, fb)
+                                    DO i = 1, 3
+                                       force_thread(i, iatom) = force_thread(i, iatom) + f0*fa(i)
+                                       force_thread(i, katom) = force_thread(i, katom) - f0*fa(i)
+                                       force_thread(i, jatom) = force_thread(i, jatom) + f0*fb(i)
+                                       force_thread(i, katom) = force_thread(i, katom) - f0*fb(i)
+                                    END DO
+                                    IF (use_virial) THEN
+                                       rac = alist_ac%clist(kac)%rac
+                                       rbc = alist_bc%clist(kbc)%rac
+                                       CALL virial_pair_force(pv_thread, f0, fa, rac)
+                                       CALL virial_pair_force(pv_thread, f0, fb, rbc)
+                                    END IF
+                                 END IF
+                              END IF
+                           ELSE
+#endif
 !$                         CALL omp_set_lock(locks(hash))
                            IF (.NOT. do_dR) THEN
                               IF (iatom <= jatom) THEN
@@ -665,6 +794,9 @@ CONTAINS
                                  END IF
                               END IF
                            END IF
+#if defined(__MLIR_PILOT)
+                           END IF
+#endif
 
                            IF (do_dR) THEN
                               i = 1; j = 2;
@@ -743,8 +875,19 @@ CONTAINS
                      END DO
                   END DO
                END DO
+#if defined(__MLIR_PILOT)
+               IF (has_ppnl_hit) THEN
+!$                CALL omp_set_lock(locks(hash))
+                  h_block(1:h_rows, 1:h_cols) = h_block(1:h_rows, 1:h_cols) + h_loc(1:h_rows, 1:h_cols)
+!$                CALL omp_unset_lock(locks(hash))
+               END IF
+#endif
             END IF
          END DO
+
+#if defined(__MLIR_PILOT)
+         IF (ALLOCATED(h_loc)) DEALLOCATE (h_loc)
+#endif
 
 !$OMP DO
 !$       DO lock_num = 1, nlock
