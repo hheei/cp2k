@@ -49,7 +49,7 @@ multi-worktree workspaces with an optional external `shared/` directory
 | `tools/cp2k-dev status` | No | Show worktree, config, git changes, build tree, MPI launcher, locks, cache, and binaries (`--json`). |
 | `tools/cp2k-dev plan` | No | Show change routing, build targets, runnable/skipped tests, and exact commands (`--level`, `--base`, `--domain`, `--files`, `--json`). |
 | `tools/cp2k-dev build` | Yes | Incrementally build needed or explicit `--target` / `--domain` targets (`--list-profiles`). |
-| `tools/cp2k-dev quick` | Yes | **L0 lightweight** change-aware build and test (auto `--base` fallback on clean topic branches). |
+| `tools/cp2k-dev quick` | Yes | **L0 lightweight** change-aware build and test (working-tree changes by default; pass `--base <ref>` for branch diffs). |
 | `tools/cp2k-dev check` | Yes | **L1 focused** change-aware build and full domain suites. |
 | `tools/cp2k-dev verify` | Yes | **L2 expanded** change-aware build, extended suites, and related domains. |
 | `tools/cp2k-dev test <target...>` | Yes | Run named domain(s) (`vdw`, `mlir`, `grid`, `fft`, `xc`, `fm`, `tric`, `scf`, `implicit`, `cdft`, `motion`, `core`, `tools`) or exact `tests/TEST_DIRS` / `UNIT/<name>` batches. |
@@ -90,7 +90,7 @@ Routing rules and domain suites are declaratively configured in
   `src/fm/**` → `fm`, `src/qs_dispersion_*` → `vdw`, `plugins/tric/**` → `tric`,
   `tools/{cp2k-dev*,test_cp2k_dev.py,benchmarks/**}` → `tools`, and unmatched
   source/build changes conservatively fall back to `core`.
-- **No silent false-pass**: clean trees without a matching `--base` exit `2`;
+- **No silent false-pass**: clean trees without an explicit `--base <ref>` (or opt-in `git.auto_base_mode = "clean-only"`) exit `2`;
   all-skipped selections print every skip reason and exit `3`; CMake, CTest, and
   regtest failures propagate non-zero exit codes.
 

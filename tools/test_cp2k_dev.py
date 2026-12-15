@@ -2012,6 +2012,13 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertTrue(p_tools.run_tools_tests)
         self.assertEqual(p_tools.build_targets_to_run, [])
 
+        # tools/build_utils/ affects Fortran preprocessing/compilation and must route to core (not tools)
+        p_btools = cp2k_dev.build_plan(
+            self.repo, build, "quick", ["tools/build_utils/fypp"], config=cfg
+        )
+        self.assertEqual(p_btools.domains, ["core"])
+        self.assertFalse(p_btools.run_tools_tests)
+
     def test_provenance_comparability_config_and_completions(self):
         # 1. `config --json` returns effective configuration values & provenance sources
         r_cfg = self._run_cli("config", "--json")

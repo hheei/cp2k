@@ -316,6 +316,7 @@ class Cp2kRunResult:
     parsed: Dict[str, Any] = field(default_factory=dict)
     stdout_tail: str = ""
     stderr_tail: str = ""
+    provenance: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -4184,6 +4185,9 @@ def run_cp2k_input(
     stream_output: bool = True,
     dry_run: bool = False,
     log_stream: Any = None,
+    capture_provenance: bool = False,
+    config: Optional[DevConfig] = None,
+    build_profile: Optional[str] = None,
 ) -> Cp2kRunResult:
     ensure_build_ready(repo, build, allow_mismatch=allow_mismatch)
 
@@ -4308,6 +4312,7 @@ def run_cp2k_input(
     build_lock_path = build.lock_path or resolve_lock_path(build.build_dir)
     captured_out_lines: List[str] = []
     captured_err_text = ""
+    captured_provenance: Optional[Dict[str, Any]] = None
 
     with acquire_file_lock(
         build_lock_path,
@@ -4316,6 +4321,23 @@ def run_cp2k_input(
         role="build-shared",
         write_metadata=False,
     ):
+        # Capture provenance ONCE at the exact execution boundary: after optional --build,
+        # after staging inputs & preparing runtime env, under the shared build lock, and
+        # BEFORE CP2K starts executing (or mutating restart files).
+        if capture_provenance:
+            captured_provenance = collect_benchmark_provenance(
+                repo,
+                build,
+                input_path,
+                profile="run",
+                level="single",
+                env_overrides=env_overrides,
+                config=config,
+                ranks=ranks if build.use_mpi else 1,
+                threads=threads,
+                build_profile=build_profile,
+                data_dir=Path(eff_data_dir),
+            )
         t0 = time.monotonic()
         try:
             if eff_output is not None:
@@ -4391,6 +4413,7 @@ def run_cp2k_input(
         parsed=parsed,
         stdout_tail="\n".join(output_text.splitlines()[-20:]) if output_text else "",
         stderr_tail="\n".join(captured_err_text.splitlines()[-20:]) if captured_err_text else "",
+        provenance=captured_provenance,
     )
 
 
@@ -7163,23 +7186,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             input_path = resolve_input_path(repo, args.input, extra_roots=extra_roots)
             extra_cp2k = [*list(args.cp2k_args or []), *passthrough_args]
             extra_env = parse_env_assignments(args.env)
-            # Capture pre-run provenance BEFORE CP2K executes (so binary identity, input hash,
-            # and initial restart files reflect what the run actually started with).
-            run_prov: Optional[Dict[str, Any]] = None
-            if not args.dry_run:
-                run_prov = collect_benchmark_provenance(
-                    repo,
-                    build,
-                    input_path,
-                    profile="run",
-                    level="single",
-                    env_overrides=extra_env,
-                    config=config,
-                    ranks=mpiranks,
-                    threads=ompthreads,
-                    build_profile=active_build_profile.name if active_build_profile else None,
-                    data_dir=Path(args.data_dir) if args.data_dir else None,
-                )
             try:
                 res = run_cp2k_input(
                     repo,
@@ -7204,23 +7210,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     stream_output=(not args.quiet and not args.json),
                     dry_run=args.dry_run,
                     log_stream=(sys.stderr if args.json else sys.stdout),
+                    capture_provenance=(not args.dry_run),
+                    config=config,
+                    build_profile=active_build_profile.name if active_build_profile else None,
                 )
             except LockBusyError as exc:
                 print(f"[cp2k-dev] ERROR: {exc}", file=sys.stderr)
                 return EXIT_LOCK_BUSY
 
+            run_prov = res.provenance
             prov_file: Optional[Path] = None
             if not args.dry_run and run_prov is not None:
-                if args.build:
-                    # Refresh binary identity only when --build rebuilt cp2k-bin just prior to run.
-                    cp2k_exe = target_binary_path(build, "cp2k-bin")
-                    bin_fp = _fingerprint_binary(cp2k_exe)
-                    bin_info = query_cp2k_binary_info(cp2k_exe)
-                    run_prov["binary_fingerprint"] = bin_fp.get("sha256") or bin_fp.get("sampled_sha256")
-                    run_prov["binary_git_revision"] = bin_info.get("git_revision")
-                    run_prov["binary_matches_worktree_head"] = binary_revisions_match(
-                        bin_info.get("git_revision"), run_prov.get("worktree_git_head")
-                    )
                 prov_file = write_run_provenance(
                     res.workdir,
                     run_prov,

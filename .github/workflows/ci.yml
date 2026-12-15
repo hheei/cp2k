@@ -183,6 +183,7 @@ jobs:
             $MLIR_FLAG \
             --cmake-arg=-DCP2K_LINK_JOBS=1 \
             --cmake-arg=-DCP2K_COMPILE_JOBS=4 \
+            --cmake-arg=-DTRIC_BUILD_TESTS=ON \
             "--cmake-arg=-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g" \
             "--cmake-arg=-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g" \
             "--cmake-arg=-DCMAKE_Fortran_FLAGS_RELWITHDEBINFO=-O1 -g"
