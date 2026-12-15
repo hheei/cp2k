@@ -64,18 +64,18 @@ Single binary, zero rebuilds:
 - `CP2K_MLIR_VDW=0|1` (default `1`): Consolidated non-local vdW pipeline (MLIR `q0`, MLIR `vdW_energy_half`, persistent workspace, Hybrid `K=2` + 3-dir batched `div_hpot`; `0` = portable fallback)
 - `CP2K_VDW_PERSIST_WS=0|1`, `CP2K_VDW_PERSIST_THETAS=0|1`, `CP2K_VDW_BATCH=1|2` (**default `2`**)
 
-## Research Reports & Archive
+## Research Reports & Experimental Evidence
 
-Completed research phase reports are preserved for provenance; historical benchmark scripts have been archived under [archive/](archive/) (see [archive/README.md](archive/README.md) — **do not use archived scripts as active entry points**).
+Completed empirical milestone reports and raw benchmark artifacts under [benchmarks/](benchmarks/) are preserved for provenance; obsolete historical benchmark scripts (`archive/`), Phase 1 standalone vdW test harnesses, and superseded Phase 0/2 prototype docs have been retired.
 
 | Phase / Milestone | Report / Artifact |
 |---|---|
+| **Unified Baseline Review, Integration Benchmarks, & Roadmap** | **[unified-baseline-report.md](unified-baseline-report.md)**, [benchmarks/unified_prodscale_results.json](benchmarks/unified_prodscale_results.json) |
+| MLIR Python Bindings Infrastructure Modernization & Consolidation | [mlir-python-report.md](mlir-python-report.md), [benchmarks/schedule_library_verify_raw.txt](benchmarks/schedule_library_verify_raw.txt) |
 | Round 2 System-Level Optimizations (Regions 6–8: SCF/OT, PBE/Ray-XC, Core PPL/PPNL) | [round2-system-opt-report.md](round2-system-opt-report.md), [benchmarks/round2_prodscale_results.json](benchmarks/round2_prodscale_results.json) |
-| MLIR Python Bindings Infrastructure Modernization & Round 2 Phases 1–3 | [mlir-python-report.md](mlir-python-report.md), [benchmarks/schedule_library_verify_raw.txt](benchmarks/schedule_library_verify_raw.txt) |
 | Post-Region 5 Systematic Modernization (`-6,226 LOC`, `-85.6%` Handwritten SIMD) | [modernization-report.md](modernization-report.md), [benchmarks/modernization_prodscale_raw.txt](benchmarks/modernization_prodscale_raw.txt) |
 | Region 5 — Distributed FFT/PW Pipeline & Hybrid vdW (`K=2`) | [region5-pw-fft-report.md](region5-pw-fft-report.md), [benchmarks/region5_pw_prodscale_raw.txt](benchmarks/region5_pw_prodscale_raw.txt) |
 | Region 4 — Grid Collocate/Integrate (`src/grid/cpu/`) | [region4-grid-report.md](region4-grid-report.md) |
 | Region 3 — GPW XC GGA Real-Space & G-Space Pipeline | [region3-xc-report.md](region3-xc-report.md) |
 | Region 2A + 2B — Consolidated vdW Pipeline & Consolidation Audit | [region2-report.md](region2-report.md), [consolidation-and-next-hotspot.md](consolidation-and-next-hotspot.md) |
-| Phase 0–5 & Schedule Library Feasibility Study | [compiler-baseline.md](compiler-baseline.md), [hotspot-report.md](hotspot-report.md), [design.md](design.md), [benchmark-report.md](benchmark-report.md), [schedule-library-study.md](schedule-library-study.md), [vdw-lifecycle-analysis.md](vdw-lifecycle-analysis.md) |
-| Archived Historical Benchmark Scripts | [archive/README.md](archive/README.md), [archive/scripts/](archive/scripts/) |
+| Phase 1 & 5 Empirical Studies (Hotspots, Benchmarks, Schedule Library, vdW Lifecycle) | [hotspot-report.md](hotspot-report.md), [benchmark-report.md](benchmark-report.md), [schedule-library-study.md](schedule-library-study.md), [vdw-lifecycle-analysis.md](vdw-lifecycle-analysis.md) |

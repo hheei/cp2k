@@ -39,9 +39,9 @@
 [PASS] pw_kernels             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm=1054 LOC | target_SIMD_insns=124
 [PASS] pw_kernels             | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 812 LOC | target_SIMD_insns=139
 [PASS] pw_kernels             | gpu_fused_compute  | nvidia_gpu | entries=12 | fp64_ops=22 | ptx=1271 LOC
-[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 245 LOC | target_SIMD_insns=64
-[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 421 LOC | target_SIMD_insns=128
-[PASS] linalg_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 555 LOC | target_SIMD_insns=233
+[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm= 233 LOC | target_SIMD_insns=64
+[PASS] linalg_kernels         | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 409 LOC | target_SIMD_insns=128
+[PASS] linalg_kernels         | cpu_memory_bound   | arm_sve    | allocs=0 | malloc=0 | asm= 543 LOC | target_SIMD_insns=233
 [PASS] linalg_kernels         | gpu_fused_compute  | nvidia_gpu | entries=5 | fp64_ops=12 | ptx= 455 LOC
 [PASS] ot_kernels             | cpu_memory_bound   | x86_avx512 | allocs=0 | malloc=0 | asm=1165 LOC | target_SIMD_insns=516
 [PASS] ot_kernels             | cpu_memory_bound   | x86_avx2   | allocs=0 | malloc=0 | asm= 854 LOC | target_SIMD_insns=285
