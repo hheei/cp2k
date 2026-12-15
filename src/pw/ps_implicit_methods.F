@@ -78,6 +78,22 @@ MODULE ps_implicit_methods
 CONTAINS
 
 ! **************************************************************************************************
+!> \brief Runtime toggle for the direct mixed vacuum solver (CP2K_IMPLICIT_VACUUM=0 disables).
+! **************************************************************************************************
+   LOGICAL FUNCTION implicit_vacuum_enabled()
+      CHARACTER(LEN=16)                                  :: env_val
+      INTEGER                                            :: env_len, env_stat
+
+      env_val = ""
+      CALL GET_ENVIRONMENT_VARIABLE("CP2K_IMPLICIT_VACUUM", env_val, LENGTH=env_len, STATUS=env_stat)
+      IF (env_stat == 0 .AND. env_len > 0) THEN
+         implicit_vacuum_enabled = (TRIM(ADJUSTL(env_val)) /= "0")
+      ELSE
+         implicit_vacuum_enabled = .TRUE.
+      END IF
+   END FUNCTION implicit_vacuum_enabled
+
+! **************************************************************************************************
 !> \brief Only an absent DIELECTRIC section (and non-ALLTOALL_SGL FFT) selects the
 !>        direct mixed-periodic vacuum solver.
 !> \param params Poisson solver parameters
@@ -91,6 +107,22 @@ CONTAINS
       mixed_periodic_vacuum = (params%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .AND. &
                               (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl)
    END FUNCTION mixed_periodic_vacuum
+
+! **************************************************************************************************
+!> \brief Only an absent DIELECTRIC section (and non-ALLTOALL_SGL FFT) selects the
+!>        direct mixed (Neumann + Dirichlet) vacuum solver.
+!> \param params Poisson solver parameters
+! **************************************************************************************************
+   LOGICAL FUNCTION mixed_vacuum(params)
+      TYPE(pw_poisson_parameter_type), INTENT(IN)        :: params
+
+      LOGICAL                                            :: a2a_sgl
+
+      CALL fft_get_config(a2a_sgl=a2a_sgl)
+      mixed_vacuum = (params%ps_implicit_params%boundary_condition == MIXED_BC) .AND. &
+                     (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl) .AND. &
+                     implicit_vacuum_enabled()
+   END FUNCTION mixed_vacuum
 
 ! **************************************************************************************************
 !> \brief  Creates implicit Poisson solver environment
@@ -137,7 +169,7 @@ CONTAINS
          CASE (NEUMANN_BC, MIXED_BC)
             CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
             CALL dielectric_create(ps_implicit_env%dielectric, pw_pool_xpndd, poisson_params%dielectric_params, &
-                                   need_derivatives=.TRUE.)
+                                   need_derivatives=.NOT. mixed_vacuum(poisson_params))
             CALL pw_pool_release(pw_pool_xpndd)
          END SELECT
 
@@ -1138,6 +1170,12 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
+      IF (mixed_vacuum(poisson_env%parameters)) THEN
+         CALL solve_mixed_vacuum(poisson_env, density, v_new, electric_enthalpy)
+         CALL timestop(handle)
+         RETURN
+      END IF
+
       pw_pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
       pw_grid => pw_pool%pw_grid
       dielectric => poisson_env%implicit_env%dielectric
@@ -1395,6 +1433,209 @@ CONTAINS
    END SUBROUTINE implicit_poisson_solver_mixed
 
 ! **************************************************************************************************
+!> \brief  Direct solver for vacuum MIXED_BC (eps = 1, P = 0) on the DCT-extended grid:
+!>           v_free = \Delta_DCT^-1 (4 \pi \rho_xpndd)
+!>           [\lambda; \eta] = R^-1 [v_D - B v_free; 1^t 4 \pi \rho_xpndd / ngpts]
+!>           v_xpndd = v_free - (\Delta_DCT^-1 B^t) \lambda + \eta / ngpts
+!>         This is the fixed point of implicit_poisson_solver_mixed for vacuum (\eps = 1).
+!>         cstr_charge = B^t \lambda is materialized lazily via ps_implicit_update_cstr_charge.
+!> \param poisson_env poisson environment
+!> \param density electron density
+!> \param v_new electrostatic potential
+!> \param electric_enthalpy electric enthalpy
+! **************************************************************************************************
+   SUBROUTINE solve_mixed_vacuum(poisson_env, density, v_new, electric_enthalpy)
+
+      TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: density
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: v_new
+      REAL(dp), INTENT(OUT), OPTIONAL                    :: electric_enthalpy
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_mixed_vacuum'
+
+      INTEGER                                            :: data_size, handle, j, n_contacts, &
+                                                            n_tiles_tot, neumann_directions, ng, &
+                                                            nt, nt_tot, outp_unit
+      INTEGER(KIND=int_8)                                :: ngpts
+      LOGICAL                                            :: need_Bxv
+      REAL(dp)                                           :: cstr_error, ehartree, ehartree_rho, &
+                                                            ehartree_rho_cstr, eta, g_avg, &
+                                                            vol_scfac
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_new, lambda_newNeta, v_D, w
+      REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_new1D
+      TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(dct_type), POINTER                            :: dct_env
+      TYPE(greens_fn_type), POINTER                      :: green
+      TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
+      TYPE(pw_c1d_gs_type)                               :: v_gs
+      TYPE(pw_grid_type), POINTER                        :: dct_pw_grid
+      TYPE(pw_pool_type), POINTER                        :: pw_pool_xpndd
+      TYPE(pw_r3d_rs_type)                               :: density_xpndd, v_new_xpndd
+
+      CALL timeset(routineN, handle)
+
+      green => poisson_env%green_fft
+      ps_implicit_env => poisson_env%implicit_env
+      dct_env => ps_implicit_env%dct_env
+      dct_pw_grid => poisson_env%dct_pw_grid
+      CPASSERT(ALLOCATED(ps_implicit_env%QAinvxBt))
+      CPASSERT(ALLOCATED(ps_implicit_env%B_run_ptr))
+
+      ngpts = dct_pw_grid%ngpts
+      neumann_directions = poisson_env%parameters%ps_implicit_params%neumann_directions
+      SELECT CASE (neumann_directions)
+      CASE (neumannXYZ)
+         vol_scfac = 8.0_dp
+      CASE (neumannXY, neumannXZ, neumannYZ)
+         vol_scfac = 4.0_dp
+      CASE (neumannX, neumannY, neumannZ)
+         vol_scfac = 2.0_dp
+      CASE DEFAULT
+         CPABORT("Unsupported neumann_directions in solve_mixed_vacuum.")
+      END SELECT
+
+      n_contacts = SIZE(ps_implicit_env%contacts)
+      n_tiles_tot = 0
+      DO j = 1, n_contacts
+         n_tiles_tot = n_tiles_tot + ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
+      END DO
+      data_size = SIZE(ps_implicit_env%Bt, 1)
+
+      CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
+      CALL pw_pool_xpndd%create_pw(density_xpndd)
+      CALL pw_pool_xpndd%create_pw(v_new_xpndd)
+      CPASSERT(data_size == SIZE(v_new_xpndd%array))
+
+      CALL get_voltage(poisson_env%parameters%dbc_params%time, ps_implicit_env%v_D, ps_implicit_env%osc_frac, &
+                       ps_implicit_env%frequency, ps_implicit_env%phase, v_D)
+      ALLOCATE (Bxv(n_tiles_tot), lambda_new(n_tiles_tot), lambda_newNeta(n_tiles_tot + 1), w(n_tiles_tot + 1))
+
+! expand density onto DCT grid and solve v_free = \Delta_DCT^-1 (4 \pi \rho_xpndd);
+! dct_influence_fn already carries the 4 \pi factor.
+      CALL pw_expand(neumann_directions, &
+                     dct_env%recv_msgs_bnds, dct_env%dests_expand, dct_env%srcs_expand, &
+                     dct_env%flipg_stat, dct_env%bounds_shftd, density, density_xpndd)
+
+      ng = SIZE(dct_pw_grid%gsq)
+      CALL pw_pool_xpndd%create_pw(v_gs)
+      CALL pw_transfer(density_xpndd, v_gs)
+      v_gs%array(1:ng) = v_gs%array(1:ng)*green%dct_influence_fn%array(1:ng)
+      CALL pw_transfer(v_gs, v_new_xpndd)
+      CALL pw_pool_xpndd%give_back_pw(v_gs)
+
+! 1^t * g / ngpts with g = 4 \pi \rho_xpndd
+      g_avg = fourpi*accurate_sum(density_xpndd%array)/ngpts
+      CALL dct_pw_grid%para%group%sum(g_avg)
+
+! B * v_free over exact-nonzero contiguous runs of B^t
+      IF (data_size /= 0) THEN
+         v_new1D(1:data_size) => v_new_xpndd%array
+         IF (n_tiles_tot > 0) THEN
+            CALL apply_B_sparse(ps_implicit_env, v_new1D, Bxv)
+         END IF
+      ELSE
+         Bxv = 0.0_dp
+      END IF
+      IF (n_tiles_tot > 0) CALL dct_pw_grid%para%group%sum(Bxv)
+
+! solve R [\lambda; \eta] = [v_D - B * v_free; 1^t * g / ngpts]
+      w(:) = [v_D - Bxv, g_avg]
+      CALL DGEMV('N', n_tiles_tot + 1, n_tiles_tot + 1, 1.0_dp, ps_implicit_env%Rinv, n_tiles_tot + 1, &
+                 w, 1, 0.0_dp, lambda_newNeta, 1)
+      lambda_new(:) = lambda_newNeta(1:n_tiles_tot)
+      eta = lambda_newNeta(n_tiles_tot + 1)
+
+! v_new_xpndd = v_free - (\Delta_DCT^-1 B^t) * \lambda + 1 * \eta / ngpts
+      IF (data_size /= 0 .AND. n_tiles_tot > 0) THEN
+         CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
+                    lambda_new, 1, 1.0_dp, v_new1D, 1)
+      END IF
+      v_new_xpndd%array = v_new_xpndd%array + eta/ngpts
+
+! shrink potential back to the original grid
+      CALL pw_shrink(neumann_directions, dct_env%dests_shrink, dct_env%srcs_shrink, &
+                     dct_env%bounds_local_shftd, v_new_xpndd, v_new)
+
+! defer cstr_charge = B^t * \lambda until requested (e.g. cube print)
+      IF (.NOT. ALLOCATED(ps_implicit_env%latest_lambda)) THEN
+         ALLOCATE (ps_implicit_env%latest_lambda(n_tiles_tot))
+      ELSE IF (SIZE(ps_implicit_env%latest_lambda) /= n_tiles_tot) THEN
+         DEALLOCATE (ps_implicit_env%latest_lambda)
+         ALLOCATE (ps_implicit_env%latest_lambda(n_tiles_tot))
+      END IF
+      ps_implicit_env%latest_lambda(:) = lambda_new(:)
+      ps_implicit_env%cstr_charge_valid = .FALSE.
+
+! B * v_new_xpndd is used for vacuum constraint energy, constraint residual, and verbose output
+      logger => cp_get_default_logger()
+      need_Bxv = PRESENT(electric_enthalpy) .OR. &
+                 poisson_env%parameters%dbc_params%verbose_output .OR. &
+                 (logger%iter_info%print_level > 1)
+      cstr_error = 0.0_dp
+      IF (need_Bxv .AND. n_tiles_tot > 0) THEN
+         IF (data_size /= 0) THEN
+            CALL apply_B_sparse(ps_implicit_env, v_new1D, Bxv)
+         ELSE
+            Bxv = 0.0_dp
+         END IF
+         CALL dct_pw_grid%para%group%sum(Bxv)
+         cstr_error = MAXVAL(ABS(Bxv - v_D))
+      END IF
+
+! direct-solve diagnostic output with actual constraint residual
+      CALL ps_implicit_output_direct(cstr_error, outp_unit)
+      IF (PRESENT(electric_enthalpy)) THEN
+         ehartree_rho = 0.5_dp*accurate_sum(density_xpndd%array*v_new_xpndd%array)*dct_pw_grid%dvol
+         CALL dct_pw_grid%para%group%sum(ehartree_rho)
+         IF (n_tiles_tot > 0) THEN
+            ehartree_rho_cstr = (0.5_dp*dct_pw_grid%dvol/fourpi)*DOT_PRODUCT(lambda_new, Bxv)
+         ELSE
+            ehartree_rho_cstr = 0.0_dp
+         END IF
+         electric_enthalpy = (ehartree_rho + ehartree_rho_cstr)/vol_scfac
+         ehartree = (ehartree_rho - ehartree_rho_cstr)/vol_scfac
+         CALL ps_implicit_report_ehartree(ps_implicit_env, outp_unit, ehartree)
+         ps_implicit_env%ehartree = ehartree
+         ps_implicit_env%electric_enthalpy = electric_enthalpy
+      ELSE
+         IF (outp_unit > 0) WRITE (outp_unit, '(A1,/)')
+      END IF
+
+! verbose output
+      IF (poisson_env%parameters%dbc_params%verbose_output) THEN
+         IF (outp_unit > 0) THEN
+            WRITE (outp_unit, '(T3,A,A)') "======== verbose ", REPEAT('=', 61)
+            WRITE (outp_unit, '(T20,A)') "Drgn       tile      vhartree      lambda "
+            WRITE (outp_unit, '(T19,A)') REPEAT('-', 46)
+            nt_tot = 1
+            DO ng = 1, n_contacts
+               DO nt = 1, ps_implicit_env%contacts(ng)%dirichlet_bc%n_tiles
+                  WRITE (outp_unit, '(T17,I6,5X,I6,3X,E13.4,E13.4)') ng, nt, Bxv(nt_tot), lambda_new(nt_tot)
+                  nt_tot = nt_tot + 1
+               END DO
+            END DO
+            WRITE (outp_unit, '(T3,A)') REPEAT('=', 78)
+         END IF
+      END IF
+
+      ps_implicit_env%times_called = ps_implicit_env%times_called + 1
+      IF (outp_unit > 0) THEN
+         WRITE (outp_unit, '(T3,A)') "POISSON| Direct mixed vacuum Poisson solver completed."
+      END IF
+
+      IF (PRESENT(electric_enthalpy)) electric_enthalpy = ps_implicit_env%electric_enthalpy
+! no dielectric, so no polarization contribution to the Hamiltonian
+      CALL pw_zero(ps_implicit_env%v_eps)
+
+      CALL pw_pool_xpndd%give_back_pw(density_xpndd)
+      CALL pw_pool_xpndd%give_back_pw(v_new_xpndd)
+      CALL pw_pool_release(pw_pool_xpndd)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE solve_mixed_vacuum
+
+! **************************************************************************************************
 !> \brief  allocates and zeroises initial guess for implicit (iterative) Poisson solver
 !> \param ps_implicit_env the implicit env containing the initial guess
 !> \param pw_pool pool of pw grid
@@ -1615,7 +1856,15 @@ CONTAINS
          IF (info /= 0) &
             CPABORT("Inversion of R failed!")
 
-         DEALLOCATE (QAinvxBt, Bxunit_vec, R, work_arr, ipiv)
+         ! the direct vacuum solver needs (\Delta_DCT^-1)*B^t and exact-nonzero B^t runs at every call
+         IF (mixed_vacuum(poisson_params)) THEN
+            CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
+            CALL build_sparse_B_runs(ps_implicit_env%Bt, ps_implicit_env%B_run_ptr, &
+                                     ps_implicit_env%B_run_start, ps_implicit_env%B_run_end)
+         ELSE
+            DEALLOCATE (QAinvxBt)
+         END IF
+         DEALLOCATE (Bxunit_vec, R, work_arr, ipiv)
          CALL pw_pool_release(pw_pool_xpndd)
 
          done_preparing = .TRUE.
