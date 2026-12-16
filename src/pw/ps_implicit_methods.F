@@ -30,6 +30,7 @@ MODULE ps_implicit_methods
    USE fft_tools,                       ONLY: fft_get_config
    USE kahan_sum,                       ONLY: accurate_sum
    USE kinds,                           ONLY: dp,&
+                                              int_4,&
                                               int_8
    USE mathconstants,                   ONLY: fourpi,&
                                               pi
@@ -725,11 +726,11 @@ CONTAINS
       END DO
 
       IF (pw_grid%para%blocked) THEN
-         data_size = PRODUCT(npts_local)
+         data_size = ps_implicit_checked_int32(PRODUCT(INT(npts_local, KIND=int_8)))
       ELSE IF (pw_grid%para%ray_distribution) THEN
-         data_size = ngpts_local
+         data_size = ps_implicit_checked_int32(INT(ngpts_local, KIND=int_8))
       ELSE ! parallel run with np = 1
-         data_size = PRODUCT(npts_local)
+         data_size = ps_implicit_checked_int32(PRODUCT(INT(npts_local, KIND=int_8)))
       END IF
 
 ! check if this is the first scf iteration
@@ -1260,6 +1261,21 @@ CONTAINS
    END SUBROUTINE ps_implicit_update_cstr_charge
 
 ! **************************************************************************************************
+!> \brief Checked narrowing of an INT64 local grid size to default 32-bit INTEGER.
+!> \param val_i8 64-bit element count
+!> \return 32-bit element count (aborts if negative or > INT32_MAX)
+! **************************************************************************************************
+   FUNCTION ps_implicit_checked_int32(val_i8) RESULT(val_i4)
+      INTEGER(KIND=int_8), INTENT(IN)                    :: val_i8
+      INTEGER                                            :: val_i4
+
+      IF (val_i8 < 0_int_8 .OR. val_i8 > INT(HUGE(0_int_4), KIND=int_8)) THEN
+         CPABORT("ps_implicit: local grid size exceeds 32-bit INTEGER range")
+      END IF
+      val_i4 = INT(val_i8)
+   END FUNCTION ps_implicit_checked_int32
+
+! **************************************************************************************************
 !> \brief  Appends exact-nonzero contiguous runs and FP64 weights of one tile into sparse B storage.
 !> \param tile_1d 1D local tile weights in Fortran storage order
 !> \param it 1-based tile index
@@ -1288,7 +1304,7 @@ CONTAINS
       LOGICAL                                            :: in_run
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: tmp_r
 
-      data_size = SIZE(tile_1d)
+      data_size = ps_implicit_checked_int32(SIZE(tile_1d, KIND=int_8))
       run_ptr(it) = n_runs + 1_int_8
       tile_runs = 0_int_8
       tile_nnz = 0_int_8
@@ -1531,11 +1547,11 @@ CONTAINS
       END DO
 
       IF (dct_pw_grid%para%blocked) THEN
-         data_size = PRODUCT(npts_local)
+         data_size = ps_implicit_checked_int32(PRODUCT(INT(npts_local, KIND=int_8)))
       ELSE IF (dct_pw_grid%para%ray_distribution) THEN
-         data_size = ngpts_local
+         data_size = ps_implicit_checked_int32(INT(ngpts_local, KIND=int_8))
       ELSE ! parallel run with np = 1
-         data_size = PRODUCT(npts_local)
+         data_size = ps_implicit_checked_int32(PRODUCT(INT(npts_local, KIND=int_8)))
       END IF
 
       CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
@@ -2075,11 +2091,11 @@ CONTAINS
          lb3 = bounds_local(1, 3); ub3 = bounds_local(2, 3)
 
          IF (dct_pw_grid%para%blocked) THEN
-            data_size = PRODUCT(npts_local)
+            data_size = ps_implicit_checked_int32(PRODUCT(INT(npts_local, KIND=int_8)))
          ELSE IF (dct_pw_grid%para%ray_distribution) THEN
-            data_size = ngpts_local
+            data_size = ps_implicit_checked_int32(INT(ngpts_local, KIND=int_8))
          ELSE ! parallel run with np = 1
-            data_size = PRODUCT(npts_local)
+            data_size = ps_implicit_checked_int32(PRODUCT(INT(npts_local, KIND=int_8)))
          END IF
 
          ps_implicit_env%data_size = data_size
@@ -2271,11 +2287,11 @@ CONTAINS
          lb3 = bounds_local(1, 3); ub3 = bounds_local(2, 3)
 
          IF (pw_grid_orig%para%blocked) THEN
-            data_size = PRODUCT(npts_local)
+            data_size = ps_implicit_checked_int32(PRODUCT(INT(npts_local, KIND=int_8)))
          ELSE IF (pw_grid_orig%para%ray_distribution) THEN
-            data_size = ngpts_local
+            data_size = ps_implicit_checked_int32(INT(ngpts_local, KIND=int_8))
          ELSE ! parallel run with np = 1
-            data_size = PRODUCT(npts_local)
+            data_size = ps_implicit_checked_int32(PRODUCT(INT(npts_local, KIND=int_8)))
          END IF
 
          ps_implicit_env%data_size = data_size

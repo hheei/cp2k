@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Optional
 
 _LIB_DIR = str(Path(__file__).resolve().parent.parent)
 if _LIB_DIR not in sys.path:
@@ -27,6 +27,7 @@ from mlir_ir import (
 )
 from mlir_math_ops import ScalarMathBuilder
 from registry import TILE, VDW_MAX_KTAB_PACKED as MAX_KTAB_PACKED, VDW_NQS as NQS
+from schedules import TargetSpec
 
 
 def _emit_contraction_core(name: str, rows: int, full: bool) -> None:
@@ -94,12 +95,18 @@ def build_vdw_energy_packed() -> None:
     _emit_packed_batch(False)
 
 
-def build_vdw_q0_kernels() -> None:
+def build_vdw_q0_kernels(target: Optional[TargetSpec] = None) -> None:
+    is_gpu = target is not None and target.kind == "gpu"
     t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [(t, na)] * 4 + [f64()] * 4 + [(t, wna)] * 3 + [(ti8, wna)]
 
-    with emit_func("vdw_q0_tile64", args, [t, t, t, ti8], pattern="mem_staged") as (entry, a):
+    with emit_func(
+        "vdw_q0_tile64",
+        args,
+        [t, t, t, ti8],
+        pattern="mem_producer_consumer" if is_gpu else "mem_staged",
+    ) as (entry, a):
         rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, q0_out, dr_out, dg_out, edge_out = a
         b = ScalarMathBuilder(ConstPool(entry))
         inv_qcut, neg_zab = b.div(b.fc(1.0), q_cut), b.neg(z_ab)
@@ -132,8 +139,6 @@ def build_vdw_q0_kernels() -> None:
             dg_pref = b.mul(b.mul(b.fc(2.0), rho_s), gpref)
             return [av, dq_dr, dg_pref]
 
-        s1 = emit_generic_1d([rho, gx, gy, gz], [q0_out, dr_out, dg_out], _stage1_q, role="mem_stage")
-
         def _stage2_sat(vrho, av, dq_dr, dg_pref, _oe):
             m_vac = b.cmpf("olt", vrho, epsr)
             a_ok = b.andi(b.cmpf("ogt", av, b.fc(-1.0e24)), b.cmpf("olt", av, b.fc(1.0e24)))
@@ -161,7 +166,15 @@ def build_vdw_q0_kernels() -> None:
             eb = b.select(m_vac, b0, b.ori(b.ori(b.select(a_ok, b0, b1i), b.select(m_sat, b1i, b0)), b.select(exp_ok, b0, b1i)))
             return [q0_f, dr_f, dg_f, eb]
 
-        func.ReturnOp(emit_generic_1d([rho], [s1[0], s1[1], s1[2], edge_out], _stage2_sat, role="mem_consumer"))
+        if is_gpu:
+            def _fused_gpu(vrho, vgx_r, vgy_r, vgz_r, _oq, _odr, _odg, _oe):
+                av, dq_dr, dg_pref = _stage1_q(vrho, vgx_r, vgy_r, vgz_r, _oq, _odr, _odg)
+                return _stage2_sat(vrho, av, dq_dr, dg_pref, _oe)
+
+            func.ReturnOp(emit_generic_1d([rho, gx, gy, gz], [q0_out, dr_out, dg_out, edge_out], _fused_gpu, role="mem_consumer"))
+        else:
+            s1 = emit_generic_1d([rho, gx, gy, gz], [q0_out, dr_out, dg_out], _stage1_q, role="mem_stage")
+            func.ReturnOp(emit_generic_1d([rho], [s1[0], s1[1], s1[2], edge_out], _stage2_sat, role="mem_consumer"))
 
     # Separate L1-resident tile64 bin8 kernel (avoids adding ZMM spills to vdw_q0_tile64).
     t_qm = tensor_t(NQS)

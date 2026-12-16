@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Optional
 
 _LIB_DIR = str(Path(__file__).resolve().parent.parent)
 if _LIB_DIR not in sys.path:
@@ -21,6 +21,7 @@ from mlir_ir import (
 )
 from mlir_math_ops import ScalarMathBuilder
 from registry import TILE
+from schedules import TargetSpec
 
 
 def _norm_sq3(x: ir.Value, y: ir.Value, z: ir.Value) -> ir.Value:
@@ -241,7 +242,7 @@ def build_xc_gga_kernels() -> None:
     _emit_xc_vdw_fma_plane_tile()
 
 
-def _emit_xc_lda_c_pw_pol_tile() -> None:
+def _emit_xc_lda_c_pw_pol_tile(is_gpu: bool = False) -> None:
     """Cancellation-free polarized Perdew-Wang 92 LDA correlation (LibXC XC_LDA_C_PW).
 
     Preserves LibXC 7.0.0's exact PW92 parameterization (including `fz20 = 1.709921`),
@@ -249,7 +250,12 @@ def _emit_xc_lda_c_pw_pol_tile() -> None:
     cancellations in `1 +- chi`, `1 - chi^4`, `f(chi)`, `df/dchi`, and `dchi/dr_{a,b}`.
     """
     t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
-    with emit_func("xc_lda_c_pw_pol_tile64", [(t, na)] * 2 + [(t, wna)] * 3, [t] * 3, pattern="mem_staged") as (entry, a):
+    with emit_func(
+        "xc_lda_c_pw_pol_tile64",
+        [(t, na)] * 2 + [(t, wna)] * 3,
+        [t] * 3,
+        pattern="mem_producer_consumer" if is_gpu else "mem_staged",
+    ) as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
         pi = 3.141592653589793238462643383279502884197
         c_rs = math.cbrt(3.0 / (4.0 * pi))
@@ -289,9 +295,6 @@ def _emit_xc_lda_c_pw_pol_tile() -> None:
             ec1, dec1_drs = pw_ch(pw92_1, -1.0)
             alc, dalc_drs = pw_ch(pw92_a, 1.0)
             return [r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs]
-
-        s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(7)]
-        s1_res = emit_generic_1d(a[:2], s1_init, _stage1_pw, role="mem_stage")
 
         def _stage2_interp(ra, rb, r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs, *_outs):
             one = b.fc(1.0)
@@ -340,7 +343,16 @@ def _emit_xc_lda_c_pw_pol_tile() -> None:
             vrho1 = b.fnma(dec_dchi, op_chi, v_common)
             return [zk, vrho0, vrho1]
 
-        func.ReturnOp(emit_generic_1d(list(a[:2]) + list(s1_res), a[2:], _stage2_interp, role="mem_consumer"))
+        if is_gpu:
+            def _fused_gpu(ra, rb, *_outs):
+                s1_vals = _stage1_pw(ra, rb)
+                return _stage2_interp(ra, rb, *s1_vals)
+
+            func.ReturnOp(emit_generic_1d(a[:2], a[2:], _fused_gpu, role="mem_consumer"))
+        else:
+            s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(7)]
+            s1_res = emit_generic_1d(a[:2], s1_init, _stage1_pw, role="mem_stage")
+            func.ReturnOp(emit_generic_1d(list(a[:2]) + list(s1_res), a[2:], _stage2_interp, role="mem_consumer"))
 
 
 def _emit_xc_gga_x_optb86b_pol_tile() -> None:
@@ -509,13 +521,18 @@ def _emit_xc_fused_optb86b_pw92_unpol_tile() -> None:
         func.ReturnOp(emit_generic_1d(a[:4], a[5:], _body, role="mem_consumer"))
 
 
-def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
+def _emit_xc_fused_optb86b_pw92_pol_tile(is_gpu: bool = False) -> None:
     """Single-pass fused UKS (polarized) optB86b-vdW + PW92 kernel."""
     t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [(t, na)] * 6 + [f64()] + [(t, wna)] * 5 + [(ti8, wna)]
 
-    with emit_func("xc_fused_optb86b_pw92_pol_tile64", args, [t] * 5 + [ti8], pattern="mem_staged") as (entry, a):
+    with emit_func(
+        "xc_fused_optb86b_pw92_pol_tile64",
+        args,
+        [t] * 5 + [ti8],
+        pattern="mem_producer_consumer" if is_gpu else "mem_staged",
+    ) as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
         pi = 3.141592653589793238462643383279502884197
         c_rs = math.cbrt(3.0 / (4.0 * pi))
@@ -558,9 +575,6 @@ def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
             ec1, dec1_drs = pw_ch(pw92_1, -1.0)
             alc, dalc_drs = pw_ch(pw92_a, 1.0)
             return [r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs]
-
-        s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(7)]
-        s1_res = emit_generic_1d([a[0], a[1]], s1_init, _stage1_pw_ch, role="mem_stage")
 
         def _stage2_pw_spin(ra, rb, r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs, *_outs):
             one = b.fc(1.0)
@@ -611,15 +625,6 @@ def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
             vcb = b.fnma(dec_dchi, op_chi, v_common)
             return [b.mul(ec, r), vca, vcb, ra13, rb13]
 
-        ra13_init = tensor.EmptyOp([TILE], f64()).result
-        rb13_init = tensor.EmptyOp([TILE], f64()).result
-        s2_res = emit_generic_1d(
-            [a[0], a[1]] + list(s1_res),
-            [a[7], a[8], a[9], ra13_init, rb13_init],
-            _stage2_pw_spin,
-            role="mem_stage",
-        )
-
         def _stage3_optb86b(ra, rb, saa, sbb, nda, ndb, ra13, rb13, oe0, ovxa, ovxb, _ofa, _ofb, _oe):
             one = b.fc(1.0)
 
@@ -650,23 +655,42 @@ def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
             edge = b.select(arith.AndIOp(oka, okb).result, b.ic(0, "i8"), b.ic(1, "i8"))
             return [e0, vxa, vxb, fa, fb, edge]
 
-        func.ReturnOp(
-            emit_generic_1d(
-                list(a[:6]) + [s2_res[3], s2_res[4]],
-                [s2_res[0], s2_res[1], s2_res[2], a[10], a[11], a[12]],
-                _stage3_optb86b,
-                role="mem_consumer",
+        if is_gpu:
+            def _fused_gpu(ra, rb, saa, sbb, nda, ndb, _oe0, _ovxa, _ovxb, _ofa, _ofb, _oe):
+                s1_vals = _stage1_pw_ch(ra, rb)
+                ec_r, vca, vcb, ra13, rb13 = _stage2_pw_spin(ra, rb, *s1_vals)
+                return _stage3_optb86b(ra, rb, saa, sbb, nda, ndb, ra13, rb13, ec_r, vca, vcb, _ofa, _ofb, _oe)
+
+            func.ReturnOp(emit_generic_1d(list(a[:6]), list(a[7:]), _fused_gpu, role="mem_consumer"))
+        else:
+            s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(7)]
+            s1_res = emit_generic_1d([a[0], a[1]], s1_init, _stage1_pw_ch, role="mem_stage")
+            ra13_init = tensor.EmptyOp([TILE], f64()).result
+            rb13_init = tensor.EmptyOp([TILE], f64()).result
+            s2_res = emit_generic_1d(
+                [a[0], a[1]] + list(s1_res),
+                [a[7], a[8], a[9], ra13_init, rb13_init],
+                _stage2_pw_spin,
+                role="mem_stage",
             )
-        )
+            func.ReturnOp(
+                emit_generic_1d(
+                    list(a[:6]) + [s2_res[3], s2_res[4]],
+                    [s2_res[0], s2_res[1], s2_res[2], a[10], a[11], a[12]],
+                    _stage3_optb86b,
+                    role="mem_consumer",
+                )
+            )
 
 
-def build_xc_libxc_kernels() -> None:
-    _emit_xc_lda_c_pw_pol_tile()
+def build_xc_libxc_kernels(target: Optional[TargetSpec] = None) -> None:
+    is_gpu = target is not None and target.kind == "gpu"
+    _emit_xc_lda_c_pw_pol_tile(is_gpu)
     _emit_xc_gga_x_optb86b_pol_tile()
     _emit_xc_lda_c_pw_unpol_tile()
     _emit_xc_gga_x_optb86b_unpol_tile()
     _emit_xc_fused_optb86b_pw92_unpol_tile()
-    _emit_xc_fused_optb86b_pw92_pol_tile()
+    _emit_xc_fused_optb86b_pw92_pol_tile(is_gpu)
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"xc_gga_kernels": build_xc_gga_kernels, "xc_libxc_kernels": build_xc_libxc_kernels}

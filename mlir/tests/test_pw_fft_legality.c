@@ -1610,7 +1610,7 @@ static void test_scratch_pool_and_pinning(void) {
   cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   int64_t full_rr_est = (int64_t)g_big.x_cnt[0] * g_big.ny * g_big.nz;
   if (ppin != 1 || nplans_pin != 2 || prr <= 0 || prr >= full_rr_est ||
-      paux != 0) {
+      paux <= 0 || paux >= (int64_t)g_big.nx * g_big.nyzray[0]) {
     fprintf(stderr,
             "FAIL: Half-Z right-sizing failed (prr=%lld full_est=%lld "
             "paux=%lld ppin=%d nplans_pin=%d)\n",
@@ -1634,6 +1634,16 @@ static void test_scratch_pool_and_pinning(void) {
             "FAIL: nested same-handle Half-Z->Full-Z acquire was not rejected "
             "(rc=%d)\n",
             nest_rc);
+    exit(1);
+  }
+  /* Legacy get_mpi_bufs must also reject conflicting live leases cleanly */
+  void *rr_leg = (void *)0x1, *sb_leg = (void *)0x1;
+  int64_t rrl_leg = -1, sbl_leg = -1;
+  cp2k_mlir_pw_get_mpi_bufs(g_big.handles[0], 0, &rr_leg, &rrl_leg, &sb_leg,
+                            &sbl_leg, fsc, fsd, frc, frd, bsc, bsd, brc, brd);
+  if (rr_leg != NULL || sb_leg != NULL || rrl_leg != 0 || sbl_leg != 0) {
+    fprintf(stderr,
+            "FAIL: legacy get_mpi_bufs did not reject live leased handle\n");
     exit(1);
   }
   /* Live Half-Z buffers must remain intact & writable under ASan */
@@ -1723,23 +1733,22 @@ static void test_scratch_pool_and_pinning(void) {
   }
   cp2k_mlir_pw_plan_release(h_chk);
 
-  /* 6. pw_plan_clear (finalize) safety while pinned: deferred free on release */
-  cp2k_mlir_pw_finalize();
-  /* Borrowed rr1/sb1 must still be valid & writable until release (ASan check) */
-  memset(rr1, 0, (size_t)rrl1 * sizeof(fftw_complex));
-  memset(sb1, 0, (size_t)sbl1 * sizeof(fftw_complex));
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
-  if (ppin != 1 || nplans_pin != 1 || prr <= 0) {
-    fprintf(stderr, "FAIL: finalize freed live pinned pool prematurely\n");
-    exit(1);
-  }
+  /* 6. Clean finalize after releasing all leases & plan pins: immediate free
+   *    before fftw_cleanup() (no deferred live FFTW plan handles). */
   cp2k_mlir_pw_release_mpi_bufs(pinned_h);
   cp2k_mlir_pw_plan_release(pinned_h);
   g_big.handles[0] = -1;
   cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  if (ppin != 0 || nplans_pin != 0 || prr <= 0) {
+    fprintf(stderr, "FAIL: unexpected pin state before finalize (%d/%d)\n", ppin,
+            nplans_pin);
+    exit(1);
+  }
+  cp2k_mlir_pw_finalize();
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (ppin != 0 || nplans_pin != 0 || prr != 0 || psb != 0 || paux != 0) {
     fprintf(stderr,
-            "FAIL: deferred finalize did not free pool on release "
+            "FAIL: finalize did not immediately free pool & plans "
             "(rr=%lld sb=%lld aux=%lld pin=%d/%d)\n",
             (long long)prr, (long long)psb, (long long)paux, ppin, nplans_pin);
     exit(1);
@@ -1748,7 +1757,7 @@ static void test_scratch_pool_and_pinning(void) {
   free_sim_grid(&g_big);
   free_sim_grid(&g_small);
   printf("PASS [scratch_pool]: Half-Z right-size -> Full-Z grow, multi-grid "
-         "sharing, aux reuse, nested fallback, LRU pin, deferred clear\n");
+         "sharing, aux reuse, nested/legacy conflict, LRU pin, clean finalize\n");
 }
 
 static void test_uks_grad_half_vs_full_and_empty(void) {
@@ -1880,12 +1889,47 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
     fprintf(stderr, "FAIL: empty-rank Half-Z plan_ensure failed\n");
     exit(1);
   }
+  void *rr_e = NULL, *sb_e = NULL;
+  int64_t rrl_e = 0, sbl_e = 0;
+  int32_t fsc_e[NP], fsd_e[NP], frc_e[NP], frd_e[NP];
+  int32_t bsc_e[NP], bsd_e[NP], brc_e[NP], brd_e[NP];
+  if (cp2k_mlir_pw_acquire_mpi_bufs(h_empty, 1, &rr_e, &rrl_e, &sb_e, &sbl_e,
+                                    fsc_e, fsd_e, frc_e, frd_e, bsc_e, bsd_e,
+                                    brc_e, brd_e) != 1 ||
+      !sb_e || sbl_e <= 0) {
+    fprintf(stderr, "FAIL: empty-rank acquire_mpi_bufs failed\n");
+    exit(1);
+  }
+  /* Poison sb_e with non-zero values before empty-rank scatter + backward X */
+  double *sb_d = (double *)sb_e;
+  for (int64_t k = 0; k < 2 * sbl_e; ++k)
+    sb_d[k] = 123.45;
   double dummy_c[2] = {0.0, 0.0};
   cp2k_mlir_pw_r3d_scatter_store(h_empty, dummy_c);
   cp2k_mlir_pw_ray_derive_x_bw_rks(h_empty, 0, 0.5, 8);
+  int64_t checked_elems = 0;
+  for (int ip = 0; ip < NP; ++ip) {
+    for (int32_t k = 0; k < bsc_e[ip]; ++k) {
+      int64_t idx = (int64_t)bsd_e[ip] + k;
+      if (sb_d[2 * idx] != 0.0 || sb_d[2 * idx + 1] != 0.0) {
+        fprintf(stderr,
+                "FAIL: empty-rank backward ray [%lld] not zeroed (%g, %g)\n",
+                (long long)idx, sb_d[2 * idx], sb_d[2 * idx + 1]);
+        exit(1);
+      }
+      checked_elems++;
+    }
+  }
+  if (checked_elems <= 0) {
+    fprintf(stderr, "FAIL: empty-rank test checked 0 backward-ray elements\n");
+    exit(1);
+  }
+  cp2k_mlir_pw_release_mpi_bufs(h_empty);
   cp2k_mlir_pw_plan_release(h_empty);
   free_sim_grid(&g_e);
-  printf("[UKS Half-Z ngpts==0 && nrays_half>0  ] ASan-clean PASS\n");
+  printf("[UKS Half-Z ngpts==0 && nrays_half>0  ] ASan-clean + zero-fill PASS "
+         "(%lld elems)\n",
+         (long long)checked_elems);
 }
 
 int main(void) {

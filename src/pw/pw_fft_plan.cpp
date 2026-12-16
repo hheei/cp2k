@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace cp2k::pw {
@@ -234,7 +236,7 @@ void build_gspace_maps(PwPlan &p, int32_t ngpts, const int32_t *g_hat,
   }
 }
 
-void build_x_plans(PwPlan &p, int cur_nth, int32_t pf_self, int32_t ph_self) {
+bool build_x_plans(PwPlan &p, int cur_nth, int32_t pf_self, int32_t ph_self) {
   const int32_t nx = p.nx;
   p.use_chunk_x_full =
       (static_cast<int64_t>(pf_self) * nx * 16LL > kPwXChunkThresholdBytes ||
@@ -262,48 +264,74 @@ void build_x_plans(PwPlan &p, int cur_nth, int32_t pf_self, int32_t ph_self) {
   p.p_x_bw_b1.reset(fftw_plan_many_dft(1, n_x, 1, p.thr[0].x_a.data(), nullptr,
                                        1, nx, p.thr[0].x_b.data(), nullptr, 1,
                                        nx, FFTW_BACKWARD, flag));
+  if (!p.p_x_fw_b8 || !p.p_x_fw_b1 || !p.p_x_bw_b8 || !p.p_x_bw_b1) {
+    p.p_x_fw_b8.reset();
+    p.p_x_fw_b1.reset();
+    p.p_x_bw_b8.reset();
+    p.p_x_bw_b1.reset();
+    return false;
+  }
 
   if (p.is_half && !p.use_chunk_x_half && p.nrays_self_half > 0) {
     FftwBuffer<fftw_complex> plan_sb, plan_aux;
-    plan_sb.allocate(p.sb_len_half);
-    plan_aux.allocate(p.aux_len_half);
-    p.p_x_str_fw_half.reset(fftw_plan_many_dft(
-        1, n_x, p.nrays_self_half, plan_sb.data(), nullptr, ph_self, 1,
-        plan_aux.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
-    p.p_x_str_bw_half.reset(fftw_plan_many_dft(
-        1, n_x, p.nrays_self_half, plan_aux.data(), nullptr, 1, nx,
-        plan_sb.data(), nullptr, ph_self, 1, FFTW_BACKWARD, flag));
+    if (plan_sb.allocate(p.sb_len_half) && plan_aux.allocate(p.aux_len_half)) {
+      p.p_x_str_fw_half.reset(fftw_plan_many_dft(
+          1, n_x, p.nrays_self_half, plan_sb.data(), nullptr, ph_self, 1,
+          plan_aux.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
+      p.p_x_str_bw_half.reset(fftw_plan_many_dft(
+          1, n_x, p.nrays_self_half, plan_aux.data(), nullptr, 1, nx,
+          plan_sb.data(), nullptr, ph_self, 1, FFTW_BACKWARD, flag));
+    }
+    if (!p.p_x_str_fw_half || !p.p_x_str_bw_half) {
+      p.p_x_str_fw_half.reset();
+      p.p_x_str_bw_half.reset();
+      p.use_chunk_x_half = 1;
+    }
   }
   if (!p.is_half && !p.use_chunk_x_full && p.nrays_self_full > 0) {
     FftwBuffer<fftw_complex> plan_sb, plan_aux;
-    plan_sb.allocate(p.sb_len_full);
-    plan_aux.allocate(p.aux_len_full);
-    p.p_x_str_fw_full.reset(fftw_plan_many_dft(
-        1, n_x, p.nrays_self_full, plan_sb.data(), nullptr, pf_self, 1,
-        plan_aux.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
-    p.p_x_str_bw_full.reset(fftw_plan_many_dft(
-        1, n_x, p.nrays_self_full, plan_aux.data(), nullptr, 1, nx,
-        plan_sb.data(), nullptr, pf_self, 1, FFTW_BACKWARD, flag));
+    if (plan_sb.allocate(p.sb_len_full) && plan_aux.allocate(p.aux_len_full)) {
+      p.p_x_str_fw_full.reset(fftw_plan_many_dft(
+          1, n_x, p.nrays_self_full, plan_sb.data(), nullptr, pf_self, 1,
+          plan_aux.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
+      p.p_x_str_bw_full.reset(fftw_plan_many_dft(
+          1, n_x, p.nrays_self_full, plan_aux.data(), nullptr, 1, nx,
+          plan_sb.data(), nullptr, pf_self, 1, FFTW_BACKWARD, flag));
+    }
+    if (!p.p_x_str_fw_full || !p.p_x_str_bw_full) {
+      p.p_x_str_fw_full.reset();
+      p.p_x_str_bw_full.reset();
+      p.use_chunk_x_full = 1;
+    }
   }
+  return true;
 }
 
 } // namespace
 
 fftw_complex *PwPlan::rr_data(bool full_z) noexcept {
-  if (pin_count > 0 && rr_ptr)
+  if (buf_leased && rr_ptr)
     return rr_ptr;
   const size_t need = (full_z || !is_half) ? rr_len_full : rr_len_half;
-  priv_rr_buf.ensure(need, true);
+  if (!priv_rr_buf.ensure(need, true)) {
+    rr_ptr = nullptr;
+    rr_cap = 0;
+    return nullptr;
+  }
   rr_ptr = priv_rr_buf.data();
   rr_cap = priv_rr_buf.size();
   return rr_ptr;
 }
 
 fftw_complex *PwPlan::sb_data(bool full_z) noexcept {
-  if (pin_count > 0 && sb_ptr)
+  if (buf_leased && sb_ptr)
     return sb_ptr;
   const size_t need = (full_z || !is_half) ? sb_len_full : sb_len_half;
-  priv_sb_buf.ensure(need, true);
+  if (!priv_sb_buf.ensure(need, true)) {
+    sb_ptr = nullptr;
+    sb_cap = 0;
+    return nullptr;
+  }
   sb_ptr = priv_sb_buf.data();
   sb_cap = priv_sb_buf.size();
   return sb_ptr;
@@ -324,42 +352,74 @@ PwPlanRegistry &PwPlanRegistry::instance() noexcept {
 
 void PwPlanRegistry::clear() {
   std::lock_guard<std::mutex> lk(mu_);
-  for (auto &p : plans_) {
-    if (p.pin_count > 0) {
-      p.retired = true;
-      p.in_use = false;
-    } else {
+  bool leaked = pool_.pinned;
+  for (int i = 0; i < kPwMaxPlans; ++i) {
+    PwPlan &p = plans_[i];
+    if (p.pin_count > 0 || p.buf_leased) {
+      std::fprintf(stderr,
+                   "[CP2K-MLIR-PW] FATAL: cp2k_mlir_pw_finalize() called with "
+                   "active pin/lease on slot %d (pin_count=%d buf_leased=%d "
+                   "pool_pinned=%d)\n",
+                   i, p.pin_count, p.buf_leased ? 1 : 0, pool_.pinned ? 1 : 0);
+      leaked = true;
+    }
+    /* Destroy all live FFTW plan handles immediately before fftw_cleanup() */
+    p.p_r2c_z.reset();
+    p.p_c2c_y_half_fw.reset();
+    p.p_c2c_y_half_bw.reset();
+    p.p_c2r_z.reset();
+    p.p_c2c_z_fw.reset();
+    p.p_c2c_y_fw.reset();
+    p.p_c2c_y_bw.reset();
+    p.p_c2c_z_bw.reset();
+    p.p_x_fw_b8.reset();
+    p.p_x_fw_b1.reset();
+    p.p_x_bw_b8.reset();
+    p.p_x_bw_b1.reset();
+    p.p_x_str_fw_half.reset();
+    p.p_x_str_bw_half.reset();
+    p.p_x_str_fw_full.reset();
+    p.p_x_str_bw_full.reset();
+    p.r2c_plans_ready = false;
+    p.c2c_plans_ready = false;
+    if (p.pin_count == 0 && !p.buf_leased) {
       p = PwPlan{};
     }
   }
-  if (pool_.pinned) {
-    pool_.deferred_clear = true;
-  } else {
-    pool_.rr_buf.reset();
-    pool_.sb_buf.reset();
-    pool_.aux_buf.reset();
-    pool_.owner_handle = -1;
-    pool_.deferred_clear = false;
+  if (leaked) {
+    std::fflush(stderr);
+    std::abort();
   }
+  pool_.rr_buf.reset();
+  pool_.sb_buf.reset();
+  pool_.aux_buf.reset();
+  pool_.owner_handle = -1;
+  pool_.pinned = false;
   lru_clock_ = 0;
 }
 
-void PwPlanRegistry::ensure_r2c_plans(PwPlan &p) {
+bool PwPlanRegistry::ensure_r2c_plans(PwPlan &p) noexcept {
   if (p.r2c_plans_ready)
-    return;
+    return true;
   std::lock_guard<std::mutex> lk(mu_);
   if (p.r2c_plans_ready)
-    return;
+    return true;
 
   const size_t r_pl_sz = 8ULL * static_cast<size_t>(p.nz) * p.ny_pad_r;
   const size_t need_c = static_cast<size_t>(p.ny) * p.nz_h;
   const bool grow_c = (p.c_wrk_cap < need_c);
   for (auto &w : p.thr) {
-    if (!w.r_pl)
-      w.r_pl.allocate(r_pl_sz);
+    if (!w.r_pl && !w.r_pl.allocate(r_pl_sz))
+      return false;
     if (grow_c) {
-      w.c_tmp.allocate(need_c);
-      w.c_out.allocate(need_c);
+      if (!w.c_tmp.allocate(need_c) || !w.c_out.allocate(need_c)) {
+        p.c_wrk_cap = 0;
+        for (auto &w2 : p.thr) {
+          w2.c_tmp.reset();
+          w2.c_out.reset();
+        }
+        return false;
+      }
     }
   }
   if (grow_c)
@@ -380,25 +440,39 @@ void PwPlanRegistry::ensure_r2c_plans(PwPlan &p) {
   p.p_c2r_z.reset(fftw_plan_many_dft_c2r(
       1, n_z, p.ny, p.thr[0].c_tmp.data(), nullptr, 1, p.nz_h,
       p.thr[0].r_pl.data(), nullptr, p.ny_pad_r, 1, flag));
+  if (!p.p_r2c_z || !p.p_c2c_y_half_fw || !p.p_c2c_y_half_bw || !p.p_c2r_z) {
+    p.p_r2c_z.reset();
+    p.p_c2c_y_half_fw.reset();
+    p.p_c2c_y_half_bw.reset();
+    p.p_c2r_z.reset();
+    return false;
+  }
   p.r2c_plans_ready = true;
+  return true;
 }
 
-void PwPlanRegistry::ensure_c2c_plans(PwPlan &p) {
+bool PwPlanRegistry::ensure_c2c_plans(PwPlan &p) noexcept {
   if (p.c2c_plans_ready)
-    return;
+    return true;
   std::lock_guard<std::mutex> lk(mu_);
   if (p.c2c_plans_ready)
-    return;
+    return true;
 
   const size_t c_pl_sz = 4ULL * static_cast<size_t>(p.nz) * p.ny_pad_c;
   const size_t need_c = static_cast<size_t>(p.ny) * p.nz;
   const bool grow_c = (p.c_wrk_cap < need_c);
   for (auto &w : p.thr) {
-    if (!w.c_pl)
-      w.c_pl.allocate(c_pl_sz);
+    if (!w.c_pl && !w.c_pl.allocate(c_pl_sz))
+      return false;
     if (grow_c) {
-      w.c_tmp.allocate(need_c);
-      w.c_out.allocate(need_c);
+      if (!w.c_tmp.allocate(need_c) || !w.c_out.allocate(need_c)) {
+        p.c_wrk_cap = 0;
+        for (auto &w2 : p.thr) {
+          w2.c_tmp.reset();
+          w2.c_out.reset();
+        }
+        return false;
+      }
     }
   }
   if (grow_c)
@@ -419,7 +493,15 @@ void PwPlanRegistry::ensure_c2c_plans(PwPlan &p) {
   p.p_c2c_z_bw.reset(fftw_plan_many_dft(
       1, n_z, p.ny, p.thr[0].c_tmp.data(), nullptr, 1, p.nz,
       p.thr[0].c_pl.data(), nullptr, p.ny_pad_c, 1, FFTW_BACKWARD, flag));
+  if (!p.p_c2c_z_fw || !p.p_c2c_y_fw || !p.p_c2c_y_bw || !p.p_c2c_z_bw) {
+    p.p_c2c_z_fw.reset();
+    p.p_c2c_y_fw.reset();
+    p.p_c2c_y_bw.reset();
+    p.p_c2c_z_bw.reset();
+    return false;
+  }
   p.c2c_plans_ready = true;
+  return true;
 }
 
 int32_t PwPlanRegistry::ensure_plan(
@@ -687,11 +769,16 @@ int32_t PwPlanRegistry::ensure_plan(
   p.thr.resize(static_cast<size_t>(cur_nth));
   const size_t x_wrk_sz = static_cast<size_t>(kPwXChunk) * nx;
   for (auto &w : p.thr) {
-    w.x_a.allocate(x_wrk_sz);
-    w.x_b.allocate(x_wrk_sz);
+    if (!w.x_a.allocate(x_wrk_sz) || !w.x_b.allocate(x_wrk_sz)) {
+      plans_[slot] = PwPlan{};
+      return -1;
+    }
   }
 
-  build_x_plans(p, cur_nth, pf_self, ph_self);
+  if (!build_x_plans(p, cur_nth, pf_self, ph_self)) {
+    plans_[slot] = PwPlan{};
+    return -1;
+  }
 
   if (out_is_half)
     *out_is_half = p.is_half;
@@ -724,9 +811,6 @@ void PwPlanRegistry::release_plan(int32_t handle) noexcept {
   if (p.pin_count <= 0)
     return;
   --p.pin_count;
-  if (p.pin_count == 0 && p.retired) {
-    p = PwPlan{};
-  }
 }
 
 int32_t PwPlanRegistry::acquire_mpi_bufs(
@@ -753,10 +837,12 @@ int32_t PwPlanRegistry::acquire_mpi_bufs(
   const bool half = (use_half && p.is_half);
   const size_t need_rr = half ? p.rr_len_half : p.rr_len_full;
   const size_t need_sb = half ? p.sb_len_half : p.sb_len_full;
+  const size_t need_aux = half ? p.aux_len_half : p.aux_len_full;
 
   if (!pool_.pinned) {
     if (!pool_.rr_buf.ensure(need_rr, true) ||
-        !pool_.sb_buf.ensure(need_sb, true)) {
+        !pool_.sb_buf.ensure(need_sb, true) ||
+        !pool_.aux_buf.ensure(need_aux)) {
       return 0;
     }
     pool_.pinned = true;
@@ -770,9 +856,11 @@ int32_t PwPlanRegistry::acquire_mpi_bufs(
     p.aux_cap = pool_.aux_buf.size();
   } else {
     if (!p.priv_rr_buf.ensure(need_rr, true) ||
-        !p.priv_sb_buf.ensure(need_sb, true)) {
+        !p.priv_sb_buf.ensure(need_sb, true) ||
+        !p.priv_aux_buf.ensure(need_aux)) {
       p.priv_rr_buf.reset();
       p.priv_sb_buf.reset();
+      p.priv_aux_buf.reset();
       return 0;
     }
     p.using_pool = false;
@@ -818,12 +906,6 @@ void PwPlanRegistry::release_mpi_bufs(int32_t handle) noexcept {
   if (was_pool && pool_.owner_handle == handle) {
     pool_.pinned = false;
     pool_.owner_handle = -1;
-    if (pool_.deferred_clear) {
-      pool_.rr_buf.reset();
-      pool_.sb_buf.reset();
-      pool_.aux_buf.reset();
-      pool_.deferred_clear = false;
-    }
   } else if (!was_pool) {
     p.priv_rr_buf.reset();
     p.priv_sb_buf.reset();
@@ -831,9 +913,6 @@ void PwPlanRegistry::release_mpi_bufs(int32_t handle) noexcept {
   }
   if (p.pin_count > 0)
     --p.pin_count;
-  if (p.pin_count == 0 && p.retired) {
-    p = PwPlan{};
-  }
 }
 
 void PwPlanRegistry::get_mpi_bufs(int32_t handle, int32_t use_half,
@@ -843,14 +922,43 @@ void PwPlanRegistry::get_mpi_bufs(int32_t handle, int32_t use_half,
                                   int32_t *fw_rdispl, int32_t *bw_scount,
                                   int32_t *bw_sdispl, int32_t *bw_rcount,
                                   int32_t *bw_rdispl) noexcept {
+  if (rr_buf)
+    *rr_buf = nullptr;
+  if (rr_len)
+    *rr_len = 0;
+  if (sb_buf)
+    *sb_buf = nullptr;
+  if (sb_len)
+    *sb_len = 0;
+  if (handle < 0 || handle >= kPwMaxPlans)
+    return;
+  std::lock_guard<std::mutex> lk(mu_);
   PwPlan &p = plans_[handle];
+  if (!p.in_use || p.buf_leased)
+    return;
   const bool half = (use_half && p.is_half);
-  fftw_complex *rr = p.rr_data(!half);
-  fftw_complex *sb = p.sb_data(!half);
-  *rr_buf = rr;
-  *rr_len = static_cast<int64_t>(p.rr_cap);
-  *sb_buf = sb;
-  *sb_len = static_cast<int64_t>(p.sb_cap);
+  const size_t need_rr = half ? p.rr_len_half : p.rr_len_full;
+  const size_t need_sb = half ? p.sb_len_half : p.sb_len_full;
+  const size_t need_aux = half ? p.aux_len_half : p.aux_len_full;
+  if (!p.priv_rr_buf.ensure(need_rr, true) ||
+      !p.priv_sb_buf.ensure(need_sb, true) ||
+      !p.priv_aux_buf.ensure(need_aux)) {
+    return;
+  }
+  p.rr_ptr = p.priv_rr_buf.data();
+  p.rr_cap = p.priv_rr_buf.size();
+  p.sb_ptr = p.priv_sb_buf.data();
+  p.sb_cap = p.priv_sb_buf.size();
+  p.aux_ptr = p.priv_aux_buf.data();
+  p.aux_cap = p.priv_aux_buf.size();
+  if (rr_buf)
+    *rr_buf = p.rr_ptr;
+  if (rr_len)
+    *rr_len = static_cast<int64_t>(p.rr_cap);
+  if (sb_buf)
+    *sb_buf = p.sb_ptr;
+  if (sb_len)
+    *sb_len = static_cast<int64_t>(p.sb_cap);
   copy_mpi_tables(p, half, fw_scount, fw_sdispl, fw_rcount, fw_rdispl,
                   bw_scount, bw_sdispl, bw_rcount, bw_rdispl);
 }

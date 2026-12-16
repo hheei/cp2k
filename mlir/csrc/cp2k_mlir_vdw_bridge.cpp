@@ -278,8 +278,9 @@ void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
                                                      std::memory_order_relaxed);
   }
   alignas(64) int8_t edge[kQ0Tile];
-  int32_t i = 0;
-  for (; i + kQ0Tile <= n; i += kQ0Tile) {
+  int64_t i = 0;
+  const int64_t n64 = static_cast<int64_t>(n);
+  for (; i <= n64 - kQ0Tile; i += kQ0Tile) {
     bool any_active = false;
     for (int k = 0; k < kQ0Tile; ++k) {
       if (!(rho[i + k] < epsr)) {
@@ -341,8 +342,9 @@ void cp2k_mlir_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
   alignas(64) double dg_scratch[kQ0Tile];
   alignas(64) int8_t bw_scratch[kQ0Tile];
 
-  int32_t i = 0;
-  for (; i + kQ0Tile <= n; i += kQ0Tile) {
+  int64_t i = 0;
+  const int64_t n64 = static_cast<int64_t>(n);
+  for (; i <= n64 - kQ0Tile; i += kQ0Tile) {
     bool any_active = false;
     for (int k = 0; k < kQ0Tile; ++k) {
       if (!(rho[i + k] < epsr)) {

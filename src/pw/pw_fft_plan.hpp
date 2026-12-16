@@ -203,7 +203,6 @@ struct PwPlan {
   int32_t pin_count = 0;
   bool buf_leased = false;
   bool using_pool = false;
-  bool retired = false;
   fftw_complex *rr_ptr = nullptr;
   size_t rr_cap = 0;
   fftw_complex *sb_ptr = nullptr;
@@ -291,8 +290,8 @@ public:
                          int64_t *pool_aux_cap, int32_t *pool_pinned,
                          int32_t *pinned_plans) noexcept;
 
-  void ensure_r2c_plans(PwPlan &p);
-  void ensure_c2c_plans(PwPlan &p);
+  bool ensure_r2c_plans(PwPlan &p) noexcept;
+  bool ensure_c2c_plans(PwPlan &p) noexcept;
   void clear();
 
 private:
@@ -302,7 +301,6 @@ private:
     FftwBuffer<fftw_complex> aux_buf; /* exclusive gin_half / z_rays */
     int32_t owner_handle = -1;
     bool pinned = false;
-    bool deferred_clear = false;
   };
 
   PwPlanRegistry() = default;
