@@ -23,12 +23,12 @@ Active runtime controls for diagnostics, memory residency, and localized stage/f
 
 - **Diagnostics**: `CP2K_HPC_DIAG=1` (dispatch/fallback report), `CP2K_HPC_MEM_STATS=1` (workspace & OS RSS report).
 - **Memory / Algorithm**: `CP2K_VDW_PERSIST_WS=0|1` (default `1`, persistent workspace + auto-`2ch` capability; `0` = non-persistent `1ch` fallback), `CP2K_VDW_PERSIST_THETAS=0|1` (default `1`), `CP2K_HPC_OT_DM=0|1` (default `1`).
-- **Stage / Fallback Debug Controls**: `CP2K_HPC_GRID=0..7` (stage bitmask), `CP2K_HPC_CDFT_BECKE=0|1`.
+- **Stage / Fallback Debug Controls**: `CP2K_HPC_GRID=0..7` (stage bitmask).
 
 ```shell
 # Baseline fallback check on selective debuggable stages
 tools/cp2k-dev run <input.inp> --ranks 2 \
-  --env CP2K_HPC_GRID=0 --env CP2K_HPC_OT_DM=0 --env CP2K_HPC_CDFT_BECKE=0
+  --env CP2K_HPC_GRID=0 --env CP2K_HPC_OT_DM=0
 
 # Accelerated with runtime dispatch, fallback, and workspace memory report
 tools/cp2k-dev run <input.inp> --ranks 2 --env CP2K_HPC_DIAG=1 --env CP2K_HPC_MEM_STATS=1

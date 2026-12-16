@@ -2429,7 +2429,6 @@ class TestProvenanceAndAdvisories(unittest.TestCase):
             got,
             {
                 "CP2K_FM_BLAS_THREADS": "1",
-                "CP2K_HPC_CDFT_BECKE": "1",
                 "CP2K_OMP_TRACE": "0",
                 "CP2K_VDW_PERSIST_WS": "1",
             },

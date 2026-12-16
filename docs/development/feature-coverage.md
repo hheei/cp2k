@@ -25,7 +25,7 @@ tools/hpc_tests/run_legality_tests.sh
 | **Distributed PW / FFT & Implicit Z-DCT** | Integrated & Validated (`x86_64` CPU) | `src/pw/` Half-Z R2C/C2R & Full-Z C2C FFTW3 (`pw_fft_exec.cpp`), `pw_ray_strips.hpp`, `pw_transpose.hpp`, `pw_ops.cpp`, portable C11 `pw_copy_kernels.c`, concurrent pin-safe `pw_dct_z.{hpp,cpp}` (`NEUMANN_DIRECTIONS Z`), and OpenMP `surface_dipole.F` | Yes (auto Full-Z when non-halfspace / complex) | — | Standalone parity (`test_pw_fft_legality`, `test_pw_dct_z`) + `fft`/`xc`/`vdw`/`implicit` regtests |
 | **OT Minimizer & Preconditioners** | Integrated & Validated (`x86_64` CPU) | `src/ot/` 1D row-slab DIIS/CG/SD, Taylor/eigen, read-only import of ScaLAPACK/DBCSR preconditioner inverses, C++20 `ot_linalg_kernels.hpp` | Yes (eligibility decided collectively at SCF init; unsupported preconditioners/modes use DBCSR) | `CP2K_HPC_OT_DM=0\|1` | MPI ASan/UBSan (`test_ot_legality`, `test_ot_kernels`) + `scf` regtests + `h2o64_pbe_md5` / `h2o128_qzv3p` |
 | **Core Pseudopotentials (PPL/PPNL)** | Integrated & Validated (`x86_64` CPU) | Portable zero-intrinsic C++20 `Vec8` Obara–Saika PPL (`core_ppl_integrals.cpp`) + factorized PPNL (`core_ppnl_contraction.cpp`) | Yes (falls back when $l > l_{\max}$ or $n_{ct} > 4$) | — | Standalone parity (`test_core_pp_legality`, `test_math_accuracy`) + `h2o64_molopt_pbe` |
-| **CDFT Constraints (Becke & Hirshfeld)** | Integrated & Validated (`x86_64` CPU) | Spatial-pruned zero-OOM C++20 Becke weight & streaming force (`src/qs_cdft_becke_kernels.{h,cpp}`) + OpenMP/streaming Hirshfeld (`src/qs_cdft_methods.F`) | Yes (legacy Fortran for non-orthorhombic / `IN_MEMORY`) | `CP2K_HPC_CDFT_BECKE=0\|1` | Standalone ASan/UBSan + FPE + FD parity (`test_becke_kernels`) + `qs_cdft_methods.F` check |
+| **CDFT Constraints (Becke & Hirshfeld)** | CPU | Shared QS/Mixed C++20 Becke kernels (`src/qs_cdft_becke.F`), streaming Hirshfeld (`src/qs_cdft_methods.F`) | Streaming charges if sparse cache is unavailable | Automatic | `test_becke_kernels` and CDFT regtests |
 
 ## 2. Active Runtime Controls
 
@@ -35,7 +35,7 @@ Only active controls parsed by `src/` remain (legacy A/B binary subsystem toggle
 | --- | --- | --- |
 | **Diagnostics** | `CP2K_HPC_DIAG`, `CP2K_HPC_MEM_STATS` | `0` (`1` enables `HPC|` dispatch/RSS summary) |
 | **Memory / Algorithm** | `CP2K_VDW_PERSIST_WS`, `CP2K_VDW_PERSIST_THETAS`, `CP2K_HPC_OT_DM` | `PERSIST_WS=0\|1` (default `1`, auto-`2ch` capable; `0` = `1ch` fallback), `PERSIST_THETAS=0\|1` (default `1`), `OT_DM=0\|1` (default `1`) |
-| **Stage / Fallback Debug Controls** | `CP2K_HPC_GRID`, `CP2K_HPC_CDFT_BECKE` | `GRID=0..7` bitmask (default `7`), `CDFT_BECKE=0\|1` (default `1`) |
+| **Stage / Fallback Debug Controls** | `CP2K_HPC_GRID` | `GRID=0..7` bitmask (default `7`) |
 
 ## 3. Architecture & Target Portability Status
 
