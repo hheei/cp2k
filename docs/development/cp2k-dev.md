@@ -132,7 +132,7 @@ tools/cp2k-dev run my_case.inp --ranks 4 --threads 1 --env OMP_PROC_BIND=close
 
 # Declarative benchmarks & interleaved A/B runtime comparison
 tools/cp2k-dev bench --list
-tools/cp2k-dev bench vdw --compare CP2K_VDW_BATCH=1,2 --repeats 3
+tools/cp2k-dev bench vdw --compare CP2K_VDW_PERSIST_WS=0,1 --repeats 3
 
 # Profiling (CP2K internal timers by default; /usr/bin/time -v with --tool time)
 tools/cp2k-dev profile tools/benchmarks/inputs/vdw-quick.inp --ranks 2 --top 20

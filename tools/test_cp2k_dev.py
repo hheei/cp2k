@@ -1442,7 +1442,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import os, sys\n"
             "with open(os.environ['FAKE_RUN_LOG'], 'a', encoding='utf-8') as fh:\n"
-            "    fh.write(os.environ.get('CP2K_VDW_BATCH', '<unset>') + '\\n')\n"
+            "    fh.write(os.environ.get('CP2K_VDW_PERSIST_WS', '<unset>') + '\\n')\n"
             "sys.exit(0)\n",
         )
         subprocess.run(["git", "-C", str(self.repo), "add", "tests/do_regtest.py"], check=True)
@@ -1457,10 +1457,10 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         )
         k_unset = cp2k_dev.compute_test_cache_key(self.repo, build, plan, env={}).key
         k_zero = cp2k_dev.compute_test_cache_key(
-            self.repo, build, plan, env={"CP2K_VDW_BATCH": "0"}
+            self.repo, build, plan, env={"CP2K_VDW_PERSIST_WS": "0"}
         ).key
         k_one = cp2k_dev.compute_test_cache_key(
-            self.repo, build, plan, env={"CP2K_VDW_BATCH": "1"}
+            self.repo, build, plan, env={"CP2K_VDW_PERSIST_WS": "1"}
         ).key
         k_fm = cp2k_dev.compute_test_cache_key(
             self.repo, build, plan, env={"CP2K_FM_BLAS_THREADS": "1"}
@@ -1475,25 +1475,25 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertNotEqual(k_unset, k_fm)
         self.assertEqual(k_unset, k_dev_ignored)
 
-        # End-to-end CLI verification: CP2K_VDW_BATCH=0 cache must NEVER hit for CP2K_VDW_BATCH=1
+        # End-to-end CLI verification: CP2K_VDW_PERSIST_WS=0 cache must NEVER hit for CP2K_VDW_PERSIST_WS=1
         base_args = [
             "test", "QS/regtest-custom", "--no-build",
             "--cache-dir", str(self.cache_dir),
         ]
         r0 = self._run_cli(
-            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_VDW_BATCH": "0"}
+            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_VDW_PERSIST_WS": "0"}
         )
         self.assertEqual(r0.returncode, 0, r0.stderr)
         self.assertIn("Cache stored:", r0.stdout)
 
         r0_hit = self._run_cli(
-            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_VDW_BATCH": "0"}
+            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_VDW_PERSIST_WS": "0"}
         )
         self.assertEqual(r0_hit.returncode, 0, r0_hit.stderr)
         self.assertIn("CACHED", r0_hit.stdout)
 
         r1 = self._run_cli(
-            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_VDW_BATCH": "1"}
+            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_VDW_PERSIST_WS": "1"}
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertNotIn("CACHED", r1.stdout)
@@ -1628,9 +1628,9 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             "if 'REQUIRE_SIBLING' in txt and not pathlib.Path('helper.inc').exists():\n"
             "    sys.stderr.write('missing staged sibling helper.inc\\n')\n"
             "    sys.exit(9)\n"
-            "mode = os.environ.get('CP2K_VDW_BATCH', '2')\n"
-            "vdw_t = 0.500 if mode == '1' else 1.000\n"
-            "tot_t = 2.000 if mode == '1' else 3.000\n"
+            "mode = os.environ.get('CP2K_VDW_PERSIST_WS', '1')\n"
+            "vdw_t = 0.500 if mode == '0' else 1.000\n"
+            "tot_t = 2.000 if mode == '0' else 3.000\n"
             "energy = -17.123456789012345 if mode != 'bad' else -17.000000000000000\n"
             "report = (\n"
             "    f'DATA_DIR={os.environ.get(\"CP2K_DATA_DIR\")}\\n'\n"
@@ -1691,7 +1691,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         out_log = self.repo / "tmp" / "custom.out"
         r_run = self._run_cli(
             "run", "inputs/sample.inp", "--ranks", "2", "--threads", "2",
-            "--env", "CP2K_VDW_BATCH=1", "-o", str(out_log), "--json",
+            "--env", "CP2K_VDW_PERSIST_WS=0", "-o", str(out_log), "--json",
         )
         self.assertEqual(r_run.returncode, 0, r_run.stderr)
         run_data = json.loads(r_run.stdout)
@@ -1701,7 +1701,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertIn(f"DATA_DIR={(self.repo / 'data').resolve()}", log_txt)
         self.assertIn("OMP=2", log_txt)
         self.assertIn("RANKS=2", log_txt)
-        self.assertIn("MODE=1", log_txt)
+        self.assertIn("MODE=0", log_txt)
         self.assertIn(f"DATA={(self.shared_dir / 'datasets').resolve()}", log_txt)
 
         # 2. `bench --list` works outside any worktree (from workspace root)
@@ -1721,9 +1721,9 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertTrue((self.shared_dir / "baselines" / "cpu-vdw-quick.json").is_file())
         self.assertTrue(Path(base_data["result_json"]).is_file())
 
-        # 4. `bench vdw --baseline cpu-vdw-quick --vary backend` compares MODE=1 run against saved baseline
+        # 4. `bench vdw --baseline cpu-vdw-quick --vary backend` compares MODE=0 run against saved baseline
         r_cmp_run = self._run_cli(
-            "bench", "vdw", "--env", "CP2K_VDW_BATCH=1", "--baseline", "cpu-vdw-quick", "--vary", "backend", "--json"
+            "bench", "vdw", "--env", "CP2K_VDW_PERSIST_WS=0", "--baseline", "cpu-vdw-quick", "--vary", "backend", "--json"
         )
         self.assertEqual(r_cmp_run.returncode, 0, r_cmp_run.stderr)
         cmp_run = json.loads(r_cmp_run.stdout)
@@ -1734,7 +1734,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertAlmostEqual(bc["points"][0]["metrics"]["vdW_energy_half"]["speedup"], 2.0)
 
         # 5. Standalone `compare` works outside any worktree and catches energy mismatch
-        r_bad = self._run_cli("bench", "vdw", "--env", "CP2K_VDW_BATCH=bad", "--json")
+        r_bad = self._run_cli("bench", "vdw", "--env", "CP2K_VDW_PERSIST_WS=bad", "--json")
         bad_json = json.loads(r_bad.stdout)["result_json"]
         r_off = self._run_cli(
             "compare", "cpu-vdw-quick", bad_json,
@@ -1746,9 +1746,9 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertFalse(off_cmp["comparable"])
         self.assertTrue(any("|dE_total|" in w for w in off_cmp["warnings"]))
 
-        # 6. Interleaved `--compare CP2K_VDW_BATCH=2,1` and `--level production` sweep
+        # 6. Interleaved `--compare CP2K_VDW_PERSIST_WS=1,0` and `--level production` sweep
         r_ab = self._run_cli(
-            "bench", "vdw", "--compare", "CP2K_VDW_BATCH=2,1", "--repeats", "2", "--json"
+            "bench", "vdw", "--compare", "CP2K_VDW_PERSIST_WS=1,0", "--repeats", "2", "--json"
         )
         self.assertEqual(r_ab.returncode, 0, r_ab.stderr)
         ab_data = json.loads(r_ab.stdout)
@@ -2388,7 +2388,7 @@ class TestProvenanceAndAdvisories(unittest.TestCase):
                 "compiler_cxx": "/usr/bin/g++",
                 "compiler_flags": {"c": "-O3", "cxx": "-O3", "fortran": "-O3"},
                 "cp2k_flags": ["fftw3", "libxc"],
-                "runtime_backend_env": {"CP2K_VDW_BATCH": "2"},
+                "runtime_backend_env": {"CP2K_VDW_PERSIST_WS": "1"},
                 "host": "n1",
                 "cpu_model": "EPYC",
                 "mpiexec": "mpirun",
@@ -2396,7 +2396,7 @@ class TestProvenanceAndAdvisories(unittest.TestCase):
         }
         pb = json.loads(json.dumps(pa))
         pb["provenance"]["compiler_flags"]["cxx"] = "-O2"
-        pb["provenance"]["runtime_backend_env"]["CP2K_VDW_BATCH"] = "1"
+        pb["provenance"]["runtime_backend_env"]["CP2K_VDW_PERSIST_WS"] = "0"
         pts = [{"abs_delta_energy": 0.0}]
         dims, warns = evaluate_comparability(pa, pb, pts)
         self.assertEqual(dims["build_configuration"]["status"], "DIFFERENT")
@@ -2430,9 +2430,7 @@ class TestProvenanceAndAdvisories(unittest.TestCase):
             {
                 "CP2K_FM_BLAS_THREADS": "1",
                 "CP2K_HPC_CDFT_BECKE": "1",
-                "CP2K_IMPLICIT_VACUUM": "0",
                 "CP2K_OMP_TRACE": "0",
-                "CP2K_VDW_BATCH": "2",
                 "CP2K_VDW_PERSIST_WS": "1",
             },
         )

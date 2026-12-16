@@ -143,7 +143,10 @@ int cp2k_hpc_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
     std::snprintf(grid_desc, sizeof(grid_desc), "fallback (CP2K)");
 
   char vdw_desc[32];
-  std::snprintf(vdw_desc, sizeof(vdw_desc), "C++20 (batch=%d)", vdw_batch);
+  if (vdw_batch > 1)
+    std::snprintf(vdw_desc, sizeof(vdw_desc), "C++20 (auto<=%dch)", vdw_batch);
+  else
+    std::snprintf(vdw_desc, sizeof(vdw_desc), "C++20 (1ch fallback)");
 
 #ifdef __LIBXC
   const char *xc_desc = "C++20 (PBE + LibXC)";

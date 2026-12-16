@@ -19,11 +19,11 @@ Each invocation with `tools/cp2k-dev run` automatically records `provenance.json
 
 ## Diagnostics & Stage/Fallback Debug Controls
 
-Active runtime controls for diagnostics, memory/batching tuning, and localized stage/fallback debugging:
+Active runtime controls for diagnostics, memory residency, and localized stage/fallback debugging:
 
 - **Diagnostics**: `CP2K_HPC_DIAG=1` (dispatch/fallback report), `CP2K_HPC_MEM_STATS=1` (workspace & OS RSS report).
-- **Memory / Batching / Algorithm**: `CP2K_VDW_BATCH=1|2` (default `2`), `CP2K_VDW_PERSIST_WS=0|1`, `CP2K_VDW_PERSIST_THETAS=0|1`, `CP2K_HPC_OT_DM=0|1`.
-- **Stage / Fallback Debug Controls**: `CP2K_HPC_GRID=0..7` (stage bitmask), `CP2K_IMPLICIT_VACUUM=0|1`, `CP2K_HPC_CDFT_BECKE=0|1`.
+- **Memory / Algorithm**: `CP2K_VDW_PERSIST_WS=0|1` (default `1`, persistent workspace + auto-`2ch` capability; `0` = non-persistent `1ch` fallback), `CP2K_VDW_PERSIST_THETAS=0|1` (default `1`), `CP2K_HPC_OT_DM=0|1` (default `1`).
+- **Stage / Fallback Debug Controls**: `CP2K_HPC_GRID=0..7` (stage bitmask), `CP2K_HPC_CDFT_BECKE=0|1`.
 
 ```shell
 # Baseline fallback check on selective debuggable stages
