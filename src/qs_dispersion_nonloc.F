@@ -367,13 +367,14 @@ MODULE qs_dispersion_nonloc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: out
       END SUBROUTINE cp2k_vdw_add_out_plane
-      SUBROUTINE cp2k_mlir_xc_vdw_fma_plane(n, hpot, drho, flux, out) &
-         BIND(C, name="cp2k_mlir_xc_vdw_fma_plane")
+      SUBROUTINE pw_transpose_fma_zyx_strip(nx_loc, ny, nz, x0, bx, pl_stride, &
+                                            flux_xyz, hpot_t, drho_t, r_strip) &
+         BIND(C, name="pw_transpose_fma_zyx_strip")
          IMPORT :: C_DOUBLE, C_INT64_T
-         INTEGER(KIND=C_INT64_T), VALUE                     :: n
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: hpot, drho, flux
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: out
-      END SUBROUTINE cp2k_mlir_xc_vdw_fma_plane
+         INTEGER(KIND=C_INT64_T), VALUE                     :: nx_loc, ny, nz, x0, bx, pl_stride
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: flux_xyz, hpot_t, drho_t
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: r_strip
+      END SUBROUTINE pw_transpose_fma_zyx_strip
       FUNCTION cp2k_mlir_vdw_energy_half(nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, &
                                          nqs, nr_points, dk, b2, inv_N, energy_only, &
                                          kernel_ptr, d2phi_ptr, thetas_h, e_acc_out) RESULT(status) &
@@ -4517,17 +4518,17 @@ CONTAINS
          DIMENSION(:, :), POINTER                        :: c_pl, div_h_a, div_h_b, div_h_cur
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :, :), POINTER                     :: alias_3d
-      INTEGER                                            :: handle, idir, ir0, ispin, it, ix, j, &
-                                                            nplane, nray_loc, nrt_loc, num_pe, &
-                                                            nx, nx_loc, ny, nyq_x, nyq_y, nyq_z, &
-                                                            nz, nz_h, r_tile, ray_off_self, rcur, &
-                                                            tid
+      INTEGER                                            :: bx, handle, idir, ir0, ispin, it, ix, &
+                                                            j, k, nplane, nray_loc, nrt_loc, &
+                                                            num_pe, nx, nx_loc, ny, nyq_x, nyq_y, &
+                                                            nyq_z, nz, nz_h, pl_stride, r_tile, &
+                                                            ray_off_self, rcur, tid, x0
       INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_h_c, pitch_rt_h_c, &
                                                             ray_off_c, scount_c, sd3_c, sdispl_c
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: rc2, rc3, rd2, rd3, sc2, sc3, sd2, sd3
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
-         POINTER                                         :: r_pl, r_pl2
+         POINTER                                         :: r_k, r_pl, r_pl2, r_strip
       REAL(KIND=dp)                                      :: b_vec(3, 3), inv_N
 
       CALL timeset(routineN, handle)
@@ -4562,57 +4563,57 @@ CONTAINS
       sdispl_c(:) = INT(plan%sdispl(:), KIND=C_INT)
       sd3_c(:) = INT(sd3(:), KIND=C_INT)
 
+      pl_stride = ((nplane + 7)/8)*8
+
       DO ispin = 1, 2
          IF (ispin == 1) THEN
             div_h_cur => div_h_a
-            IF (nx_loc > 0) THEN
-               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, xc_flux_a(1)%array, plan%ws_q0_t)
-               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, xc_flux_a(2)%array, plan%ws_dq0_drho_t)
-               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, xc_flux_a(3)%array, plan%ws_dq0_dgradrho_t)
-            END IF
          ELSE
             div_h_cur => div_h_b
-            IF (nx_loc > 0) THEN
-               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, xc_flux_b(1)%array, plan%ws_q0_t)
-               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, xc_flux_b(2)%array, plan%ws_dq0_drho_t)
-               CALL transpose_xyz_to_zyx(nx_loc, ny, nz, xc_flux_b(3)%array, plan%ws_dq0_dgradrho_t)
-            END IF
          END IF
 
          IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, hpot_t, drho_t, nx_loc, ny, nz_h, num_pe, nplane, &
+!$OMP          SHARED(plan, hpot_t, drho_t, xc_flux_a, xc_flux_b, ispin, &
+!$OMP                 nx_loc, ny, nz, nz_h, num_pe, pl_stride, &
 !$OMP                 nray_h_c, pitch_rt_h_c, ray_off_c, sd3_c) &
-!$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, idir)
+!$OMP          PRIVATE(tid, c_pl, c_flat, r_strip, r_k, x0, bx, k, ix, idir)
             tid = 0
 !$          tid = omp_get_thread_num()
-            r_pl => plan%ws_pbuf(tid)%r_pl
             c_pl => plan%ws_pbuf(tid)%c_pl
             c_flat(1:nz_h*ny) => c_pl
+            NULLIFY (r_strip)
+            CALL fftw_alloc(r_strip, [pl_stride, 8])
 !$OMP DO SCHEDULE(STATIC)
-            DO ix = 1, nx_loc
+            DO x0 = 0, nx_loc - 1, 8
+               bx = MIN(8, nx_loc - x0)
                DO idir = 1, 3
-                  IF (idir == 1) THEN
-                     CALL cp2k_mlir_xc_vdw_fma_plane(INT(nplane, KIND=C_INT64_T), &
-                                                     hpot_t(:, :, ix), drho_t(:, :, ix, 1), &
-                                                     plan%ws_q0_t(:, :, ix), r_pl)
-                  ELSE IF (idir == 2) THEN
-                     CALL cp2k_mlir_xc_vdw_fma_plane(INT(nplane, KIND=C_INT64_T), &
-                                                     hpot_t(:, :, ix), drho_t(:, :, ix, 2), &
-                                                     plan%ws_dq0_drho_t(:, :, ix), r_pl)
+                  IF (ispin == 1) THEN
+                     CALL pw_transpose_fma_zyx_strip( &
+                        INT(nx_loc, KIND=C_INT64_T), INT(ny, KIND=C_INT64_T), &
+                        INT(nz, KIND=C_INT64_T), INT(x0, KIND=C_INT64_T), &
+                        INT(bx, KIND=C_INT64_T), INT(pl_stride, KIND=C_INT64_T), &
+                        xc_flux_a(idir)%array, hpot_t, drho_t(:, :, :, idir), r_strip)
                   ELSE
-                     CALL cp2k_mlir_xc_vdw_fma_plane(INT(nplane, KIND=C_INT64_T), &
-                                                     hpot_t(:, :, ix), drho_t(:, :, ix, 3), &
-                                                     plan%ws_dq0_dgradrho_t(:, :, ix), r_pl)
+                     CALL pw_transpose_fma_zyx_strip( &
+                        INT(nx_loc, KIND=C_INT64_T), INT(ny, KIND=C_INT64_T), &
+                        INT(nz, KIND=C_INT64_T), INT(x0, KIND=C_INT64_T), &
+                        INT(bx, KIND=C_INT64_T), INT(pl_stride, KIND=C_INT64_T), &
+                        xc_flux_b(idir)%array, hpot_t, drho_t(:, :, :, idir), r_strip)
                   END IF
-                  CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl, c_pl)
-                  CALL cp2k_vdw_pack_rtile_plane(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
-                                                 INT(idir - 1, KIND=C_INT), nray_h_c, &
-                                                 pitch_rt_h_c, ray_off_c, sd3_c, c_flat, &
-                                                 plan%ws_rr_h)
+                  DO k = 1, bx
+                     ix = x0 + k
+                     CALL C_F_POINTER(C_LOC(r_strip(1, k)), r_k, [nz, ny])
+                     CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_k, c_pl)
+                     CALL cp2k_vdw_pack_rtile_plane(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
+                                                    INT(idir - 1, KIND=C_INT), nray_h_c, &
+                                                    pitch_rt_h_c, ray_off_c, sd3_c, c_flat, &
+                                                    plan%ws_rr_h)
+                  END DO
                END DO
             END DO
 !$OMP END DO
+            CALL fftw_dealloc(r_strip)
 !$OMP END PARALLEL
          END IF
 
