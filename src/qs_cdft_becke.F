@@ -22,7 +22,7 @@ MODULE qs_cdft_becke
    IMPLICIT NONE
    PRIVATE
    CHARACTER(len=*), PARAMETER :: moduleN = 'qs_cdft_becke'
-   PUBLIC :: becke_setup_radii, becke_build_weights, becke_integrate_charges, becke_integrate_force
+   PUBLIC :: becke_setup_radii, becke_cavity_bounds, becke_build_weights, becke_integrate_charges, becke_integrate_force
 
    TYPE becke_inputs
       INTEGER(C_INT32_T)                                 :: lo(3), hi(3), periodic(3), adjust, skip, confine, cav_lo, cav_hi
@@ -139,6 +139,38 @@ MODULE qs_cdft_becke
    END INTERFACE
 
 CONTAINS
+
+! **************************************************************************************************
+!> \brief Find the first and last active local Z planes, including any gaps between them.
+!> \param cavity Gaussian confinement on the auxiliary grid
+!> \param threshold minimum active value, as in the Becke tile driver
+!> \param bounds inclusive grid indices, empty when no points are active
+!> \param work optional number of active points for Mixed load balancing
+! **************************************************************************************************
+   SUBROUTINE becke_cavity_bounds(cavity, threshold, bounds, work)
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: cavity
+      REAL(dp), INTENT(IN)                               :: threshold
+      INTEGER, INTENT(OUT)                               :: bounds(2)
+      INTEGER, OPTIONAL, INTENT(OUT)                     :: work
+
+      INTEGER                                            :: k, active
+
+      ASSOCIATE (grid => cavity%array)
+         bounds = [UBOUND(grid, 3) + 1, LBOUND(grid, 3) - 1]
+         IF (PRESENT(work)) work = 0
+         DO k = LBOUND(grid, 3), UBOUND(grid, 3)
+            IF (PRESENT(work)) THEN
+               active = COUNT(grid(:, :, k) >= threshold)
+               work = work + active
+               IF (active == 0) CYCLE
+            ELSE
+               IF (.NOT. ANY(grid(:, :, k) >= threshold)) CYCLE
+            END IF
+            bounds(1) = MIN(bounds(1), k)
+            bounds(2) = k
+         END DO
+      END ASSOCIATE
+   END SUBROUTINE becke_cavity_bounds
 
 ! **************************************************************************************************
 !> \brief Build the antisymmetric size adjustment once per constraint definition.

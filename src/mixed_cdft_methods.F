@@ -70,7 +70,6 @@ MODULE mixed_cdft_methods
                                               dp
    USE machine,                         ONLY: m_walltime
    USE mathlib,                         ONLY: diamat_all
-   USE memory_utilities,                ONLY: reallocate
    USE message_passing,                 ONLY: mp_request_type,&
                                               mp_waitall
    USE mixed_cdft_types,                ONLY: mixed_cdft_result_type_set,&
@@ -79,7 +78,7 @@ MODULE mixed_cdft_methods
                                               mixed_cdft_type_create,&
                                               mixed_cdft_work_type_release
    USE mixed_cdft_utils,                ONLY: &
-        hfun_zero, map_permutation_to_states, mixed_cdft_assemble_block_diag, &
+        map_permutation_to_states, mixed_cdft_assemble_block_diag, &
         mixed_cdft_diagonalize_blocks, mixed_cdft_get_blocks, mixed_cdft_init_structures, &
         mixed_cdft_parse_settings, mixed_cdft_print_couplings, mixed_cdft_read_block_diag, &
         mixed_cdft_redistribute_arrays, mixed_cdft_release_work, mixed_cdft_transfer_settings
@@ -95,6 +94,7 @@ MODULE mixed_cdft_methods
                                               pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE qs_cdft_becke,                   ONLY: becke_build_weights,&
+                                              becke_cavity_bounds,&
                                               becke_setup_radii
    USE qs_cdft_methods,                 ONLY: cdft_release_step_grids
    USE qs_cdft_types,                   ONLY: cdft_control_type
@@ -265,8 +265,7 @@ CONTAINS
                ALLOCATE (mixed_cdft%dlb_control)
                NULLIFY (mixed_cdft%dlb_control%weight, mixed_cdft%dlb_control%gradients, &
                         mixed_cdft%dlb_control%cavity, mixed_cdft%dlb_control%target_list, &
-                        mixed_cdft%dlb_control%bo, mixed_cdft%dlb_control%expected_work, &
-                        mixed_cdft%dlb_control%prediction_error, mixed_cdft%dlb_control%sendbuff, &
+                        mixed_cdft%dlb_control%sendbuff, &
                         mixed_cdft%dlb_control%recvbuff, mixed_cdft%dlb_control%recv_work_repl, &
                         mixed_cdft%dlb_control%recv_info)
                CALL section_vals_val_get(mixed_section, "MIXED_CDFT%LOAD_SCALE", &
@@ -728,8 +727,10 @@ CONTAINS
          ELSE
             DEALLOCATE (cdft_control%group(1)%gradients)
          END IF
+         ! The union of the senders' Z intervals can include planes missing from
+         ! individual XY blocks. Their derivatives vanish outside the cavity.
          ALLOCATE (cdft_control_target%group(1)%gradients(3*natom, bo(1, 1):bo(2, 1), &
-                                                          bo(1, 2):bo(2, 2), lb_min:ub_max))
+                                                          bo(1, 2):bo(2, 2), lb_min:ub_max), SOURCE=0.0_dp)
          DO j = 1, SIZE(mixed_cdft%source_list)
             cdft_control_target%group(1)%gradients(:, recvbuffer(j)%imap(1):recvbuffer(j)%imap(2), &
                                                    recvbuffer(j)%imap(3):recvbuffer(j)%imap(4), &
@@ -2348,22 +2349,8 @@ CONTAINS
          DEALLOCATE (pab)
          CALL auxbas_pw_pool%create_pw(cdft_control%becke_control%cavity)
          CALL transfer_rs2pw(rs_cavity, cdft_control%becke_control%cavity)
-         CALL hfun_zero(cdft_control%becke_control%cavity%array, &
-                        cdft_control%becke_control%eps_cavity, &
-                        just_zero=.FALSE., bounds=bounds, work=my_work)
-         IF (bounds(2) < bo(2, 3)) THEN
-            bounds(2) = bounds(2) - 1
-         ELSE
-            bounds(2) = bo(2, 3)
-         END IF
-         IF (bounds(1) > bo(1, 3)) THEN
-            ! In the special case bounds(1) == bounds(2) == bo(2, 3), after this check
-            ! bounds(1) > bounds(2) and the subsequent gradient allocation (:, :, :, bounds(1):bounds(2))
-            ! will correctly allocate a 0-sized array
-            bounds(1) = bounds(1) + 1
-         ELSE
-            bounds(1) = bo(1, 3)
-         END IF
+         CALL becke_cavity_bounds(cdft_control%becke_control%cavity, cdft_control%becke_control%eps_cavity, &
+                                  bounds, my_work)
          IF (bounds(1) > bounds(2)) THEN
             my_work_size = 0
          ELSE
@@ -2376,8 +2363,9 @@ CONTAINS
          END IF
          cdft_control%becke_control%confine_bounds = bounds
          IF (cdft_control%becke_control%print_cavity) THEN
-            CALL hfun_zero(cdft_control%becke_control%cavity%array, &
-                           cdft_control%becke_control%eps_cavity, just_zero=.TRUE.)
+            ASSOCIATE (becke => cdft_control%becke_control)
+               WHERE (becke%cavity%array < becke%eps_cavity) becke%cavity%array = 0.0_dp
+            END ASSOCIATE
             NULLIFY (stride)
             ALLOCATE (stride(3))
             stride = [2, 2, 2]
@@ -2497,20 +2485,17 @@ CONTAINS
       INTEGER, PARAMETER                                 :: should_deallocate = 7000, &
                                                             uninitialized = -7000
 
-      INTEGER :: actually_sent, exhausted_work, handle, i, ind, iounit, ispecial, j, max_targets, &
-         more_work, my_pos, my_special_work, my_target, no_overloaded, no_underloaded, nsend, &
-         nsend_limit, nsend_max, offset, offset_proc, offset_special, send_total, tags(2)
-      INTEGER, DIMENSION(:), POINTER :: buffsize, cumulative_work, expected_work, load_imbalance, &
-         nrecv, nsend_proc, sendbuffer, should_warn, tmp, work_index, work_size
-      INTEGER, DIMENSION(:, :), POINTER                  :: targets, tmp_bo
-      LOGICAL                                            :: consistent
+      INTEGER :: axis, donor, handle, i, ind, iounit, ispecial, j, me, more_work, my_special_work, &
+         np, nsend, ntarget, offset, receiver, remaining, take, nb, tag
+      INTEGER, DIMENSION(:), POINTER :: nrecv, nsend_proc, sendbuffer, tmp
+      INTEGER, DIMENSION(:, :), POINTER                  :: tmp_bo
+      INTEGER, ALLOCATABLE :: blocks(:, :)
+      INTEGER, ALLOCATABLE :: expected_work(:), work_size(:), work_index(:), nslices(:), owner(:), slices(:)
       LOGICAL, DIMENSION(:), POINTER                     :: mask_recv, mask_send, touched
       REAL(kind=dp)                                      :: average_work, load_scale, &
                                                             very_overloaded, work_factor
-      REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: cavity
       TYPE(cdft_control_type), POINTER                   :: cdft_control
       TYPE(cp_logger_type), POINTER                      :: logger
-      TYPE(mp_request_type), DIMENSION(4)                :: req
       TYPE(mp_request_type), DIMENSION(:), POINTER       :: req_recv, req_total
       TYPE(section_vals_type), POINTER                   :: force_env_section, print_section
 
@@ -2519,29 +2504,21 @@ CONTAINS
          INTEGER, POINTER, DIMENSION(:)        :: iv
       END TYPE buffers
       TYPE(buffers), POINTER, DIMENSION(:)     :: recvbuffer, sbuff
-      CHARACTER(len=2)                         :: dummy
 
       logger => cp_get_default_logger()
       CALL timeset(routineN, handle)
       mixed_cdft%dlb_control%recv_work = .FALSE.
       mixed_cdft%dlb_control%send_work = .FALSE.
-      NULLIFY (expected_work, work_index, load_imbalance, work_size, &
-               cumulative_work, sendbuffer, buffsize, req_recv, req_total, &
-               tmp, nrecv, nsend_proc, targets, tmp_bo, touched, &
-               mask_recv, mask_send, cavity, recvbuffer, sbuff, force_env_section, &
+      NULLIFY (sendbuffer, req_recv, req_total, tmp, nrecv, nsend_proc, tmp_bo, touched, &
+               mask_recv, mask_send, recvbuffer, sbuff, force_env_section, &
                print_section, cdft_control)
       CALL force_env_get(force_env=force_env, force_env_section=force_env_section)
       print_section => section_vals_get_subs_vals(force_env_section, "MIXED%MIXED_CDFT%PRINT%PROGRAM_RUN_INFO")
       iounit = cp_print_key_unit_nr(logger, print_section, '', extension='.mixedLog')
       cdft_control => mixed_cdft%cdft_control
-      ! These numerical values control data redistribution and are system sensitive
-      ! Currently they are not refined during run time which may cause crashes
-      ! However, using too many processors or a confinement cavity that is too large relative to the
-      ! total system volume are more likely culprits.
       load_scale = mixed_cdft%dlb_control%load_scale
       very_overloaded = mixed_cdft%dlb_control%very_overloaded
       more_work = mixed_cdft%dlb_control%more_work
-      max_targets = 40
       work_factor = 0.8_dp
       ! Reset targets/sources
       IF (mixed_cdft%is_special) THEN
@@ -2556,427 +2533,160 @@ CONTAINS
          mixed_cdft%dest_list_bo = mixed_cdft%dest_bo_save
          mixed_cdft%source_list_bo = mixed_cdft%source_bo_save
       END IF
-      ALLOCATE (mixed_cdft%dlb_control%expected_work(force_env%para_env%num_pe), &
-                expected_work(force_env%para_env%num_pe), &
-                work_size(force_env%para_env%num_pe))
-      IF (debug_this_module) THEN
-         ALLOCATE (should_warn(force_env%para_env%num_pe))
-         should_warn = 0
-      END IF
+      np = force_env%para_env%num_pe
+      me = force_env%para_env%mepos + 1
+      axis = MERGE(1, 2, mixed_cdft%is_pencil .OR. mixed_cdft%is_special)
+      ALLOCATE (expected_work(np), work_size(np), &
+                work_index(np), nslices(np), owner(np), slices(np))
       expected_work = 0
-      expected_work(force_env%para_env%mepos + 1) = my_work
+      expected_work(me) = my_work
       work_size = 0
-      work_size(force_env%para_env%mepos + 1) = my_work_size
-      IF (ASSOCIATED(mixed_cdft%dlb_control%prediction_error)) THEN
-         IF (mixed_cdft%is_pencil .OR. mixed_cdft%is_special) THEN
-            work_size(force_env%para_env%mepos + 1) = work_size(force_env%para_env%mepos + 1) - &
-                                                      NINT(REAL(mixed_cdft%dlb_control% &
-                                                                prediction_error(force_env%para_env%mepos + 1), dp)/ &
-                                                           REAL(bo(2, 1) - bo(1, 1) + 1, dp))
-         ELSE
-            work_size(force_env%para_env%mepos + 1) = work_size(force_env%para_env%mepos + 1) - &
-                                                      NINT(REAL(mixed_cdft%dlb_control% &
-                                                                prediction_error(force_env%para_env%mepos + 1), dp)/ &
-                                                           REAL(bo(2, 2) - bo(1, 2) + 1, dp))
-         END IF
-      END IF
+      work_size(me) = my_work_size
+      nslices = 0
+      nslices(me) = bo(2, axis) - bo(1, axis) + 1
       CALL force_env%para_env%sum(expected_work)
       CALL force_env%para_env%sum(work_size)
-      ! We store the unsorted expected work to refine the estimate on subsequent calls to this routine
-      mixed_cdft%dlb_control%expected_work = expected_work
-      ! Take into account the prediction error of the last step
-      IF (ASSOCIATED(mixed_cdft%dlb_control%prediction_error)) &
-         expected_work = expected_work - mixed_cdft%dlb_control%prediction_error
-      !
-      average_work = REAL(SUM(expected_work), dp)/REAL(force_env%para_env%num_pe, dp)
-      ALLOCATE (work_index(force_env%para_env%num_pe), &
-                load_imbalance(force_env%para_env%num_pe), &
-                targets(2, force_env%para_env%num_pe))
-      load_imbalance = expected_work - NINT(average_work)
-      no_overloaded = 0
-      no_underloaded = 0
-      targets = 0
-      ! Convert the load imbalance to a multiple of the actual work size
-      DO i = 1, force_env%para_env%num_pe
-         IF (load_imbalance(i) > 0) THEN
-            no_overloaded = no_overloaded + 1
-            ! Allow heavily overloaded processors to dump more data since most likely they have a lot of 'real' work
-            IF (expected_work(i) > NINT(very_overloaded*average_work)) THEN
-               load_imbalance(i) = (CEILING(REAL(load_imbalance(i), dp)/REAL(work_size(i), dp)) + more_work)*work_size(i)
-            ELSE
-               load_imbalance(i) = CEILING(REAL(load_imbalance(i), dp)/REAL(work_size(i), dp))*work_size(i)
-            END IF
-         ELSE
-            ! Allow the underloaded processors to take load_scale amount of additional work
-            ! otherwise we may be unable to exhaust all overloaded processors
-            load_imbalance(i) = NINT(load_imbalance(i)*load_scale)
-            no_underloaded = no_underloaded + 1
-         END IF
+      CALL force_env%para_env%sum(nslices)
+      ! All ranks derive the same disjoint assignments. Once a helper has an owner,
+      ! move on to the next helper. Unassigned slices stay with their original rank.
+      average_work = SUM(REAL(expected_work, dp))/REAL(np, dp)
+      CALL sort(expected_work, np, indices=work_index)
+      owner = 0
+      slices = 0
+      receiver = 1
+      DO i = np, 1, -1
+         IF (expected_work(i) <= average_work) EXIT
+         donor = work_index(i)
+         IF (work_size(donor) <= 0) CYCLE
+         remaining = CEILING((expected_work(i) - average_work)/work_size(donor))
+         IF (expected_work(i) > very_overloaded*average_work) remaining = remaining + more_work
+         remaining = MIN(remaining, FLOOR(work_factor*nslices(donor)))
+         DO WHILE (remaining > 0 .AND. receiver < i)
+            IF (expected_work(receiver) >= average_work) EXIT
+            take = MAX(1, FLOOR((average_work - expected_work(receiver))*load_scale/work_size(donor)))
+            take = MIN(take, remaining)
+            owner(receiver) = donor
+            slices(receiver) = take
+            remaining = remaining - take
+            receiver = receiver + 1
+         END DO
       END DO
-      CALL sort(expected_work, force_env%para_env%num_pe, indices=work_index)
-      ! Redistribute work in order from the most overloaded processors to the most underloaded processors
-      ! Each underloaded processor is limited to one overloaded processor
-      IF (load_imbalance(force_env%para_env%mepos + 1) > 0) THEN
-         offset = 0
-         mixed_cdft%dlb_control%send_work = .TRUE.
-         ! Build up the total amount of work that needs redistribution
-         ALLOCATE (cumulative_work(force_env%para_env%num_pe))
-         cumulative_work = 0
-         DO i = force_env%para_env%num_pe, force_env%para_env%num_pe - no_overloaded + 1, -1
-            IF (work_index(i) == force_env%para_env%mepos + 1) THEN
-               EXIT
-            ELSE
-               offset = offset + load_imbalance(work_index(i))
-               IF (i == force_env%para_env%num_pe) THEN
-                  cumulative_work(i) = load_imbalance(work_index(i))
-               ELSE
-                  cumulative_work(i) = cumulative_work(i + 1) + load_imbalance(work_index(i))
-               END IF
-            END IF
-         END DO
-         my_pos = i
-         j = force_env%para_env%num_pe
-         nsend_max = load_imbalance(work_index(j))/work_size(work_index(j))
-         exhausted_work = 0
-         ! Determine send offset by going through all processors that are more overloaded than my_pos
-         DO i = 1, no_underloaded
-            IF (my_pos == force_env%para_env%num_pe) EXIT
-            nsend = -load_imbalance(work_index(i))/work_size(work_index(j))
-            IF (nsend < 1) nsend = 1
-            nsend_max = nsend_max - nsend
-            IF (nsend_max < 0) nsend = nsend + nsend_max
-            exhausted_work = exhausted_work + nsend*work_size(work_index(j))
-            offset = offset - nsend*work_size(work_index(j))
-            IF (offset < 0) EXIT
-            IF (exhausted_work == cumulative_work(j)) THEN
-               j = j - 1
-               nsend_max = load_imbalance(work_index(j))/work_size(work_index(j))
-            END IF
-         END DO
-         ! Underloaded processors were fully exhausted: rewind index
-         ! Load balancing will fail if this happens on multiple processors
-         IF (i > no_underloaded) THEN
-            i = no_underloaded
-         END IF
-         my_target = i
-         DEALLOCATE (cumulative_work)
-         ! Determine how much and who to send slices of my grid points
-         nsend_max = load_imbalance(force_env%para_env%mepos + 1)/work_size(force_env%para_env%mepos + 1)
-         ! This the actual number of available array slices
-         IF (mixed_cdft%is_pencil .OR. mixed_cdft%is_special) THEN
-            nsend_limit = bo(2, 1) - bo(1, 1) + 1
-         ELSE
-            nsend_limit = bo(2, 2) - bo(1, 2) + 1
-         END IF
-         IF (.NOT. mixed_cdft%is_special) THEN
-            ALLOCATE (mixed_cdft%dlb_control%target_list(3, max_targets))
-         ELSE
-            ALLOCATE (mixed_cdft%dlb_control%target_list(3 + 2*SIZE(mixed_cdft%dest_list), max_targets))
+      ntarget = COUNT(owner == me)
+      mixed_cdft%dlb_control%send_work = ntarget > 0
+      IF (ntarget > 0) THEN
+         IF (mixed_cdft%is_special) THEN
+            ALLOCATE (mixed_cdft%dlb_control%target_list(2 + 2*SIZE(mixed_cdft%dest_list), ntarget))
             ALLOCATE (touched(SIZE(mixed_cdft%dest_list)))
             touched = .FALSE.
+         ELSE
+            ALLOCATE (mixed_cdft%dlb_control%target_list(2, ntarget))
          END IF
          mixed_cdft%dlb_control%target_list = uninitialized
-         i = 1
          ispecial = 1
-         offset_special = 0
-         targets(1, my_pos) = my_target
-         send_total = 0
-         ! Main loop. Note, we actually allow my_pos to offload more slices than nsend_max
-         DO
-            nsend = -load_imbalance(work_index(my_target))/work_size(force_env%para_env%mepos + 1)
-            IF (nsend < 1) nsend = 1 ! send at least one block
-            ! Prevent over redistribution: leave at least (1-work_factor)*nsend_limit slices to my_pos
-            IF (nsend > NINT(work_factor*nsend_limit - send_total)) THEN
-               nsend = NINT(work_factor*nsend_limit - send_total)
-               IF (debug_this_module) &
-                  should_warn(force_env%para_env%mepos + 1) = 1
-            END IF
-            mixed_cdft%dlb_control%target_list(1, i) = work_index(my_target) - 1 ! This is the actual processor rank
-            IF (mixed_cdft%is_special) THEN
-               mixed_cdft%dlb_control%target_list(2, i) = 0
-               actually_sent = nsend
-               DO j = ispecial, SIZE(mixed_cdft%dest_list)
-                  mixed_cdft%dlb_control%target_list(2, i) = mixed_cdft%dlb_control%target_list(2, i) + 1
-                  touched(j) = .TRUE.
-                  IF (nsend < mixed_cdft%dest_list_bo(2, j) - mixed_cdft%dest_list_bo(1, j) + 1) THEN
-                     mixed_cdft%dlb_control%target_list(3 + 2*j - 1, i) = mixed_cdft%dest_list_bo(1, j)
-                     mixed_cdft%dlb_control%target_list(3 + 2*j, i) = mixed_cdft%dest_list_bo(1, j) + nsend - 1
-                     mixed_cdft%dest_list_bo(1, j) = mixed_cdft%dest_list_bo(1, j) + nsend
-                     nsend = 0
-                     EXIT
-                  ELSE
-                     mixed_cdft%dlb_control%target_list(3 + 2*j - 1, i) = mixed_cdft%dest_list_bo(1, j)
-                     mixed_cdft%dlb_control%target_list(3 + 2*j, i) = mixed_cdft%dest_list_bo(2, j)
-                     nsend = nsend - (mixed_cdft%dest_list_bo(2, j) - mixed_cdft%dest_list_bo(1, j) + 1)
-                     mixed_cdft%dest_list_bo(1:2, j) = should_deallocate
-                  END IF
-                  IF (nsend <= 0) EXIT
-               END DO
-               IF (mixed_cdft%dest_list_bo(1, ispecial) == should_deallocate) ispecial = j + 1
-               actually_sent = actually_sent - nsend
-               nsend_max = nsend_max - actually_sent
-               send_total = send_total + actually_sent
-            ELSE
-               mixed_cdft%dlb_control%target_list(2, i) = nsend
-               nsend_max = nsend_max - nsend
-               send_total = send_total + nsend
-            END IF
-            IF (nsend_max < 0) nsend_max = 0
-            IF (nsend_max == 0) EXIT
-            IF (my_target /= no_underloaded) THEN
-               my_target = my_target + 1
-            ELSE
-               ! If multiple processors execute this block load balancing will fail
-               mixed_cdft%dlb_control%target_list(2, i) = mixed_cdft%dlb_control%target_list(2, i) + nsend_max
-               nsend_max = 0
-               EXIT
-            END IF
+         i = 0
+         DO receiver = 1, np
+            IF (owner(receiver) /= me) CYCLE
             i = i + 1
-            IF (i > max_targets) &
-               CALL cp_abort(__LOCATION__, &
-                             "Load balancing error: increase max_targets")
-         END DO
-         IF (.NOT. mixed_cdft%is_special) THEN
-            CALL reallocate(mixed_cdft%dlb_control%target_list, 1, 3, 1, i)
-         ELSE
-            CALL reallocate(mixed_cdft%dlb_control%target_list, 1, 3 + 2*SIZE(mixed_cdft%dest_list), 1, i)
-         END IF
-         targets(2, my_pos) = my_target
-         ! Equalize the load on the target processors
-         IF (.NOT. mixed_cdft%is_special) THEN
-            IF (send_total > NINT(work_factor*nsend_limit)) send_total = NINT(work_factor*nsend_limit) - 1
-            nsend = NINT(REAL(send_total, dp)/REAL(SIZE(mixed_cdft%dlb_control%target_list, 2), dp))
-            mixed_cdft%dlb_control%target_list(2, :) = nsend
-         END IF
-      ELSE
-         DO i = 1, no_underloaded
-            IF (work_index(i) == force_env%para_env%mepos + 1) EXIT
-         END DO
-         my_pos = i
-      END IF
-      CALL force_env%para_env%sum(targets)
-      IF (debug_this_module) THEN
-         CALL force_env%para_env%sum(should_warn)
-         IF (ANY(should_warn == 1)) &
-            CALL cp_warn(__LOCATION__, &
-                         "MIXED_CDFT DLB: Attempted to redistribute more array"// &
-                         " slices than actually available. Leaving a fraction of the total"// &
-                         " slices on the overloaded processor. Perhaps you have set LOAD_SCALE too high?")
-         DEALLOCATE (should_warn)
-      END IF
-      ! check that there is one-to-one mapping between over- and underloaded processors
-      IF (force_env%para_env%is_source()) THEN
-         consistent = .TRUE.
-         DO i = force_env%para_env%num_pe - 1, force_env%para_env%num_pe - no_overloaded + 1, -1
-            IF (targets(1, i) > no_underloaded) consistent = .FALSE.
-            IF (targets(1, i) > targets(2, i + 1)) THEN
-               CYCLE
-            ELSE
-               consistent = .FALSE.
-            END IF
-         END DO
-         IF (.NOT. consistent) THEN
-            IF (debug_this_module .AND. iounit > 0) THEN
-               DO i = force_env%para_env%num_pe - 1, force_env%para_env%num_pe - no_overloaded + 1, -1
-                  WRITE (iounit, '(A,I8,I8,I8,I8,I8)') &
-                     'load balancing info', load_imbalance(i), work_index(i), &
-                     work_size(i), targets(1, i), targets(2, i)
-               END DO
-            END IF
-            CALL cp_abort(__LOCATION__, &
-                          "Load balancing error: too much data to redistribute."// &
-                          " Increase LOAD_SCALE or change the number of processors."// &
-                          " If the confinement cavity occupies a large volume relative"// &
-                          " to the total system volume, it might be worth disabling DLB.")
-         END IF
-      END IF
-      ! Tell the target processors which grid points they should compute
-      IF (my_pos <= no_underloaded) THEN
-         DO i = force_env%para_env%num_pe, force_env%para_env%num_pe - no_overloaded + 1, -1
-            IF (targets(1, i) <= my_pos .AND. targets(2, i) >= my_pos) THEN
-               mixed_cdft%dlb_control%recv_work = .TRUE.
-               mixed_cdft%dlb_control%my_source = work_index(i) - 1
-               EXIT
-            END IF
-         END DO
-         IF (mixed_cdft%dlb_control%recv_work) THEN
+            nsend = slices(receiver)
+            mixed_cdft%dlb_control%target_list(1, i) = work_index(receiver) - 1
             IF (.NOT. mixed_cdft%is_special) THEN
-               ALLOCATE (mixed_cdft%dlb_control%bo(12))
-               CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%bo, source=mixed_cdft%dlb_control%my_source, &
-                                             request=req(1))
-               CALL req(1)%wait()
-               mixed_cdft%dlb_control%my_dest_repl = [mixed_cdft%dlb_control%bo(11), mixed_cdft%dlb_control%bo(12)]
-               mixed_cdft%dlb_control%dest_tags_repl = [mixed_cdft%dlb_control%bo(9), mixed_cdft%dlb_control%bo(10)]
-               ALLOCATE (mixed_cdft%dlb_control%cavity(mixed_cdft%dlb_control%bo(1):mixed_cdft%dlb_control%bo(2), &
-                                                       mixed_cdft%dlb_control%bo(3):mixed_cdft%dlb_control%bo(4), &
-                                                       mixed_cdft%dlb_control%bo(7):mixed_cdft%dlb_control%bo(8)))
-               ALLOCATE (mixed_cdft%dlb_control%weight(mixed_cdft%dlb_control%bo(1):mixed_cdft%dlb_control%bo(2), &
-                                                       mixed_cdft%dlb_control%bo(3):mixed_cdft%dlb_control%bo(4), &
-                                                       mixed_cdft%dlb_control%bo(7):mixed_cdft%dlb_control%bo(8)))
-               ALLOCATE (mixed_cdft%dlb_control%gradients(3*natom, &
-                                                          mixed_cdft%dlb_control%bo(1):mixed_cdft%dlb_control%bo(2), &
-                                                          mixed_cdft%dlb_control%bo(3):mixed_cdft%dlb_control%bo(4), &
-                                                          mixed_cdft%dlb_control%bo(7):mixed_cdft%dlb_control%bo(8)))
-               mixed_cdft%dlb_control%gradients = 0.0_dp
-               mixed_cdft%dlb_control%weight = 0.0_dp
-               CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%cavity, source=mixed_cdft%dlb_control%my_source, &
-                                             request=req(1))
-               CALL req(1)%wait()
-               DEALLOCATE (mixed_cdft%dlb_control%bo)
-            ELSE
-               ALLOCATE (buffsize(1))
-               CALL force_env%para_env%irecv(msgout=buffsize, source=mixed_cdft%dlb_control%my_source, &
-                                             request=req(1))
-               CALL req(1)%wait()
-               ALLOCATE (mixed_cdft%dlb_control%bo(12*buffsize(1)))
-               CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%bo, source=mixed_cdft%dlb_control%my_source, &
-                                             request=req(1))
-               ALLOCATE (mixed_cdft%dlb_control%sendbuff(buffsize(1)))
-               ALLOCATE (req_recv(buffsize(1)))
-               DEALLOCATE (buffsize)
-               CALL req(1)%wait()
-               DO j = 1, SIZE(mixed_cdft%dlb_control%sendbuff)
-                  ALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%cavity(mixed_cdft%dlb_control%bo(12*(j - 1) + 1): &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 2), &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 3): &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 4), &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 7): &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 8)))
-                  CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%sendbuff(j)%cavity, &
-                                                source=mixed_cdft%dlb_control%my_source, &
-                                                request=req_recv(j))
-                  ALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%weight(mixed_cdft%dlb_control%bo(12*(j - 1) + 1): &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 2), &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 3): &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 4), &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 7): &
-                                                                      mixed_cdft%dlb_control%bo(12*(j - 1) + 8)))
-                  ALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%gradients(3*natom, &
-                                                                         mixed_cdft%dlb_control%bo(12*(j - 1) + 1): &
-                                                                         mixed_cdft%dlb_control%bo(12*(j - 1) + 2), &
-                                                                         mixed_cdft%dlb_control%bo(12*(j - 1) + 3): &
-                                                                         mixed_cdft%dlb_control%bo(12*(j - 1) + 4), &
-                                                                         mixed_cdft%dlb_control%bo(12*(j - 1) + 7): &
-                                                                         mixed_cdft%dlb_control%bo(12*(j - 1) + 8)))
-                  mixed_cdft%dlb_control%sendbuff(j)%weight = 0.0_dp
-                  mixed_cdft%dlb_control%sendbuff(j)%gradients = 0.0_dp
-                  mixed_cdft%dlb_control%sendbuff(j)%tag = [mixed_cdft%dlb_control%bo(12*(j - 1) + 9), &
-                                                            mixed_cdft%dlb_control%bo(12*(j - 1) + 10)]
-                  mixed_cdft%dlb_control%sendbuff(j)%rank = [mixed_cdft%dlb_control%bo(12*(j - 1) + 11), &
-                                                             mixed_cdft%dlb_control%bo(12*(j - 1) + 12)]
-               END DO
-               CALL mp_waitall(req_recv)
-               DEALLOCATE (req_recv)
+               mixed_cdft%dlb_control%target_list(2, i) = nsend
+               CYCLE
             END IF
-         END IF
+            ! A helper may span more than one final replica block.
+            mixed_cdft%dlb_control%target_list(2, i) = 0
+            DO WHILE (nsend > 0)
+               j = ispecial
+               CPASSERT(j <= SIZE(mixed_cdft%dest_list))
+               touched(j) = .TRUE.
+               mixed_cdft%dlb_control%target_list(2, i) = mixed_cdft%dlb_control%target_list(2, i) + 1
+               ASSOCIATE (span => mixed_cdft%dest_list_bo(:, j))
+                  take = MIN(nsend, span(2) - span(1) + 1)
+                  mixed_cdft%dlb_control%target_list(2*j + 1:2*j + 2, i) = [span(1), span(1) + take - 1]
+                  span(1) = span(1) + take
+                  IF (span(1) > span(2)) THEN
+                     span = should_deallocate
+                     ispecial = ispecial + 1
+                  END IF
+               END ASSOCIATE
+               nsend = nsend - take
+            END DO
+         END DO
       ELSE
-         IF (.NOT. mixed_cdft%is_special) THEN
-            offset = 0
-            ALLOCATE (sendbuffer(12))
-            send_total = 0
-            DO i = 1, SIZE(mixed_cdft%dlb_control%target_list, 2)
-               tags = [(i - 1)*3 + 1 + force_env%para_env%mepos*6*max_targets, &
-                       (i - 1)*3 + 1 + 3*max_targets + force_env%para_env%mepos*6*max_targets] ! Unique communicator tags
-               mixed_cdft%dlb_control%target_list(3, i) = tags(1)
-               IF (mixed_cdft%is_pencil) THEN
-                  sendbuffer = [bo_conf(1, 1) + offset, &
-                                bo_conf(1, 1) + offset + (mixed_cdft%dlb_control%target_list(2, i) - 1), &
-                                bo_conf(1, 2), bo_conf(2, 2), bo(1, 3), bo(2, 3), bo_conf(1, 3), bo_conf(2, 3), &
-                                tags(1), tags(2), mixed_cdft%dest_list(1), mixed_cdft%dest_list(2)]
-               ELSE
-                  sendbuffer = [bo_conf(1, 1), bo_conf(2, 1), &
-                                bo_conf(1, 2) + offset, &
-                                bo_conf(1, 2) + offset + (mixed_cdft%dlb_control%target_list(2, i) - 1), &
-                                bo(1, 3), bo(2, 3), bo_conf(1, 3), bo_conf(2, 3), tags(1), tags(2), &
-                                mixed_cdft%dest_list(1), mixed_cdft%dest_list(2)]
-               END IF
-               send_total = send_total + mixed_cdft%dlb_control%target_list(2, i) - 1
-               CALL force_env%para_env%isend(msgin=sendbuffer, dest=mixed_cdft%dlb_control%target_list(1, i), &
-                                             request=req(1))
-               CALL req(1)%wait()
-               IF (mixed_cdft%is_pencil) THEN
-                  ALLOCATE (cavity(bo_conf(1, 1) + offset: &
-                                   bo_conf(1, 1) + offset + (mixed_cdft%dlb_control%target_list(2, i) - 1), &
-                                   bo_conf(1, 2):bo_conf(2, 2), bo_conf(1, 3):bo_conf(2, 3)))
-                  cavity = cdft_control%becke_control%cavity%array(bo_conf(1, 1) + offset: &
-                                                                   bo_conf(1, 1) + offset + &
-                                                                   (mixed_cdft%dlb_control%target_list(2, i) - 1), &
-                                                                   bo_conf(1, 2):bo_conf(2, 2), &
-                                                                   bo_conf(1, 3):bo_conf(2, 3))
-               ELSE
-                  ALLOCATE (cavity(bo_conf(1, 1):bo_conf(2, 1), &
-                                   bo_conf(1, 2) + offset: &
-                                   bo_conf(1, 2) + offset + (mixed_cdft%dlb_control%target_list(2, i) - 1), &
-                                   bo_conf(1, 3):bo_conf(2, 3)))
-                  cavity = cdft_control%becke_control%cavity%array(bo_conf(1, 1):bo_conf(2, 1), &
-                                                                   bo_conf(1, 2) + offset: &
-                                                                   bo_conf(1, 2) + offset + &
-                                                                   (mixed_cdft%dlb_control%target_list(2, i) - 1), &
-                                                                   bo_conf(1, 3):bo_conf(2, 3))
-               END IF
-               CALL force_env%para_env%isend(msgin=cavity, &
-                                             dest=mixed_cdft%dlb_control%target_list(1, i), &
-                                             request=req(1))
-               CALL req(1)%wait()
-               offset = offset + mixed_cdft%dlb_control%target_list(2, i)
-               DEALLOCATE (cavity)
-            END DO
-            IF (mixed_cdft%is_pencil) THEN
-               mixed_cdft%dlb_control%distributed(1) = bo_conf(1, 1)
-               mixed_cdft%dlb_control%distributed(2) = bo_conf(1, 1) + offset - 1
-            ELSE
-               mixed_cdft%dlb_control%distributed(1) = bo_conf(1, 2)
-               mixed_cdft%dlb_control%distributed(2) = bo_conf(1, 2) + offset - 1
-            END IF
-            DEALLOCATE (sendbuffer)
-         ELSE
-            ALLOCATE (buffsize(1))
-            DO i = 1, SIZE(mixed_cdft%dlb_control%target_list, 2)
-               buffsize = mixed_cdft%dlb_control%target_list(2, i)
-               ! Unique communicator tags (dont actually need these, should be removed)
-               tags = [(i - 1)*3 + 1 + force_env%para_env%mepos*6*max_targets, &
-                       (i - 1)*3 + 1 + 3*max_targets + force_env%para_env%mepos*6*max_targets]
-               DO j = 4, SIZE(mixed_cdft%dlb_control%target_list, 1)
-                  IF (mixed_cdft%dlb_control%target_list(j, i) > uninitialized) EXIT
-               END DO
-               offset_special = j
-               offset_proc = j - 4 - (j - 4)/2
-               CALL force_env%para_env%isend(msgin=buffsize, &
-                                             dest=mixed_cdft%dlb_control%target_list(1, i), &
-                                             request=req(1))
-               CALL req(1)%wait()
-               ALLOCATE (sendbuffer(12*buffsize(1)))
-               DO j = 1, buffsize(1)
-                  sendbuffer(12*(j - 1) + 1:12*(j - 1) + 12) = [mixed_cdft%dlb_control%target_list(offset_special + 2*(j - 1), i), &
-                                                                mixed_cdft%dlb_control%target_list(offset_special + 2*j - 1, i), &
-                                                                bo_conf(1, 2), bo_conf(2, 2), bo(1, 3), bo(2, 3), &
-                                                                bo_conf(1, 3), bo_conf(2, 3), tags(1), tags(2), &
-                                                                mixed_cdft%dest_list(j + offset_proc), &
-                                                                mixed_cdft%dest_list(j + offset_proc) + force_env%para_env%num_pe/2]
-               END DO
-               CALL force_env%para_env%isend(msgin=sendbuffer, &
-                                             dest=mixed_cdft%dlb_control%target_list(1, i), &
-                                             request=req(1))
-               CALL req(1)%wait()
-               DEALLOCATE (sendbuffer)
-               DO j = 1, buffsize(1)
-                  ALLOCATE (cavity(mixed_cdft%dlb_control%target_list(offset_special + 2*(j - 1), i): &
-                                   mixed_cdft%dlb_control%target_list(offset_special + 2*j - 1, i), &
-                                   bo_conf(1, 2):bo_conf(2, 2), bo_conf(1, 3):bo_conf(2, 3)))
-                  cavity = cdft_control%becke_control%cavity%array(LBOUND(cavity, 1):UBOUND(cavity, 1), &
-                                                                   bo_conf(1, 2):bo_conf(2, 2), &
-                                                                   bo_conf(1, 3):bo_conf(2, 3))
-                  CALL force_env%para_env%isend(msgin=cavity, &
-                                                dest=mixed_cdft%dlb_control%target_list(1, i), &
-                                                request=req(1))
-                  CALL req(1)%wait()
-                  DEALLOCATE (cavity)
-               END DO
-            END DO
-            DEALLOCATE (buffsize)
-         END IF
+         receiver = FINDLOC(work_index, me, DIM=1)
+         mixed_cdft%dlb_control%recv_work = owner(receiver) /= 0
+         IF (mixed_cdft%dlb_control%recv_work) mixed_cdft%dlb_control%my_source = owner(receiver) - 1
       END IF
-      DEALLOCATE (expected_work, work_size, load_imbalance, work_index, targets)
+
+      ! A block descriptor contains the three pairs of inclusive grid bounds and
+      ! the two replica ranks. Each helper receives from exactly one owner.
+      IF (mixed_cdft%dlb_control%recv_work) THEN
+         ASSOCIATE (dlb => mixed_cdft%dlb_control)
+            tag = 0
+            nb = 1
+            IF (mixed_cdft%is_special) THEN
+               CALL force_env%para_env%recv(nb, dlb%my_source, tag)
+               ALLOCATE (dlb%sendbuff(nb))
+            END IF
+            ALLOCATE (blocks(8, nb), req_recv(nb))
+            CALL force_env%para_env%recv(blocks, dlb%my_source, tag)
+            DO j = 1, nb
+               ASSOCIATE (b => blocks(:, j))
+                  IF (mixed_cdft%is_special) THEN
+                     ASSOCIATE (buf => dlb%sendbuff(j))
+                        buf%rank = b(7:8)
+                        ALLOCATE (buf%cavity(b(1):b(2), b(3):b(4), b(5):b(6)))
+                        ALLOCATE (buf%weight(b(1):b(2), b(3):b(4), b(5):b(6)))
+                        ALLOCATE (buf%gradients(3*natom, b(1):b(2), b(3):b(4), b(5):b(6)))
+                        CALL force_env%para_env%irecv(msgout=buf%cavity, source=dlb%my_source, request=req_recv(j), tag=0)
+                     END ASSOCIATE
+                  ELSE
+                     dlb%my_dest_repl = b(7:8)
+                     ALLOCATE (dlb%cavity(b(1):b(2), b(3):b(4), b(5):b(6)))
+                     ALLOCATE (dlb%weight(b(1):b(2), b(3):b(4), b(5):b(6)))
+                     ALLOCATE (dlb%gradients(3*natom, b(1):b(2), b(3):b(4), b(5):b(6)))
+                     CALL force_env%para_env%irecv(msgout=dlb%cavity, source=dlb%my_source, request=req_recv(j), tag=0)
+                  END IF
+               END ASSOCIATE
+            END DO
+            CALL mp_waitall(req_recv)
+            DEALLOCATE (blocks, req_recv)
+         END ASSOCIATE
+      ELSE IF (mixed_cdft%dlb_control%send_work) THEN
+         offset = 0
+         DO i = 1, ntarget
+            ASSOCIATE (target => mixed_cdft%dlb_control%target_list(:, i))
+               IF (mixed_cdft%is_special) THEN
+                  nb = target(2)
+                  CALL force_env%para_env%send(nb, target(1), 0)
+                  ALLOCATE (blocks(8, nb))
+                  ind = 0
+                  DO j = 1, SIZE(mixed_cdft%dest_list)
+                     IF (target(2*j + 1) == uninitialized) CYCLE
+                     ind = ind + 1
+                     blocks(:, ind) = [target(2*j + 1:2*j + 2), bo_conf(:, 2), bo_conf(:, 3), &
+                                       mixed_cdft%dest_list(j), mixed_cdft%dest_list(j) + np/2]
+                  END DO
+                  CPASSERT(ind == nb)
+               ELSE
+                  nb = 1
+                  ALLOCATE (blocks(8, nb))
+                  blocks(:, 1) = [bo_conf(:, 1), bo_conf(:, 2), bo_conf(:, 3), mixed_cdft%dest_list(1:2)]
+                  blocks(2*axis - 1, 1) = bo_conf(1, axis) + offset
+                  offset = offset + target(2)
+                  blocks(2*axis, 1) = bo_conf(1, axis) + offset - 1
+               END IF
+               CALL force_env%para_env%send(blocks, target(1), 0)
+               DO j = 1, nb
+                  ASSOCIATE (b => blocks(:, j))
+                     CALL force_env%para_env%send(cdft_control%becke_control%cavity%array( &
+                                                   b(1):b(2), b(3):b(4), b(5):b(6)), target(1), 0)
+                  END ASSOCIATE
+               END DO
+               DEALLOCATE (blocks)
+            END ASSOCIATE
+         END DO
+      END IF
       ! Once calculated, data defined on the distributed grid points is sent directly to the processors that own the
       ! grid points after the constraint is copied onto the two processor groups, instead of sending the data back to
       ! the original owner
@@ -3022,7 +2732,7 @@ CONTAINS
                      IF (touched(j)) THEN
                         nsend = 0
                         DO ispecial = 1, SIZE(mixed_cdft%dlb_control%target_list, 2)
-                           IF (mixed_cdft%dlb_control%target_list(4 + 2*(j - 1), ispecial) /= uninitialized) &
+                           IF (mixed_cdft%dlb_control%target_list(3 + 2*(j - 1), ispecial) /= uninitialized) &
                               nsend = nsend + 1
                         END DO
                         sbuff(j)%iv(3) = nsend
@@ -3058,12 +2768,6 @@ CONTAINS
          IF (ASSOCIATED(sbuff(j)%iv)) DEALLOCATE (sbuff(j)%iv)
       END DO
       DEALLOCATE (recvbuffer)
-      ! For some reason if debug_this_module is true and is_special is false, the deallocate statement
-      ! on line 3433 gets executed no matter what (gfortran 5.3.0 bug?). Printing out the variable seems to fix it...
-      IF (debug_this_module) THEN
-         WRITE (dummy, *) mixed_cdft%is_special
-      END IF
-
       IF (.NOT. mixed_cdft%is_special) THEN
          IF (mixed_cdft%dlb_control%send_work) THEN
             ALLOCATE (req_total(COUNT(mixed_cdft%dlb_control%recv_work_repl) + 2))
@@ -3113,8 +2817,6 @@ CONTAINS
          IF (mixed_cdft%dlb_control%send_work) THEN
             ind = COUNT(mixed_cdft%dlb_control%recv_work_repl) + 1
             DO i = 1, 2
-               IF (i == 2) &
-                  mixed_cdft%dlb_control%target_list(3, :) = mixed_cdft%dlb_control%target_list(3, :) + 3*max_targets
                CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%target_list, &
                                              dest=mixed_cdft%dest_list(i), &
                                              request=req_total(ind))
@@ -3126,7 +2828,7 @@ CONTAINS
             DO i = 1, 2
                IF (mixed_cdft%dlb_control%recv_work_repl(i)) THEN
                   ALLOCATE (mixed_cdft%dlb_control%recv_info(i)% &
-                            target_list(3, mixed_cdft%dlb_control%recv_info(i)%matrix_info(1)))
+                            target_list(2, mixed_cdft%dlb_control%recv_info(i)%matrix_info(1)))
                   CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recv_info(i)%target_list, &
                                                 source=mixed_cdft%source_list(i), &
                                                 request=req_total(ind))
@@ -3153,10 +2855,10 @@ CONTAINS
                   sbuff(j)%iv(1:4) = [bo_conf(1, 2), bo_conf(2, 2), bo_conf(1, 3), bo_conf(2, 3)]
                   offset = 5
                   DO i = 1, SIZE(mixed_cdft%dlb_control%target_list, 2)
-                     IF (mixed_cdft%dlb_control%target_list(4 + 2*(j - 1), i) /= uninitialized) THEN
+                     IF (mixed_cdft%dlb_control%target_list(3 + 2*(j - 1), i) /= uninitialized) THEN
                         sbuff(j)%iv(offset:offset + 2) = [mixed_cdft%dlb_control%target_list(1, i), &
-                                                          mixed_cdft%dlb_control%target_list(4 + 2*(j - 1), i), &
-                                                          mixed_cdft%dlb_control%target_list(4 + 2*j - 1, i)]
+                                                          mixed_cdft%dlb_control%target_list(3 + 2*(j - 1), i), &
+                                                          mixed_cdft%dlb_control%target_list(3 + 2*j - 1, i)]
                         offset = offset + 3
                      END IF
                   END DO
@@ -3226,7 +2928,7 @@ CONTAINS
          DEALLOCATE (mask_recv, mask_send)
          DEALLOCATE (nsend_proc, nrecv)
          IF (mixed_cdft%dlb_control%send_work) THEN
-            DO j = 1, SIZE(mixed_cdft%dest_list)
+            DO j = 1, SIZE(sbuff)
                IF (touched(j)) DEALLOCATE (sbuff(j)%iv)
             END DO
             IF (ASSOCIATED(touched)) DEALLOCATE (touched)
@@ -3252,14 +2954,12 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'mixed_becke_constraint_low'
 
-      INTEGER :: handle, i, iforce_eval, index, iounit, ispecial, iwork, j, my_special_work, &
-         my_work, natom, nbuffs, nforce_eval, nwork, offset, offset_repl
-      INTEGER, DIMENSION(:), POINTER                     :: work, work_dlb
+      INTEGER :: handle, i, iforce_eval, index, ispecial, iwork, j, my_special_work, &
+         my_work, natom, nbuffs, nforce_eval, offset, offset_repl, source, lo(3), hi(3), dest(2)
       REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: cavity, weight
       REAL(KIND=dp), DIMENSION(:, :, :, :), POINTER      :: gradients
       TYPE(cdft_control_type), POINTER                   :: cdft_control
       TYPE(cell_type), POINTER                           :: cell
-      TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(cp_subsys_type), POINTER                      :: subsys_mix
       TYPE(force_env_type), POINTER                      :: force_env_qs
       TYPE(mp_request_type), DIMENSION(:), POINTER       :: req_recv
@@ -3267,18 +2967,12 @@ CONTAINS
       TYPE(particle_list_type), POINTER                  :: particles
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
-      TYPE(section_vals_type), POINTER                   :: force_env_section, print_section
 
-      logger => cp_get_default_logger()
-      NULLIFY (work, req_recv, req_send, work_dlb, cavity, &
+      NULLIFY (req_recv, req_send, cavity, &
                weight, gradients, cell, subsys_mix, force_env_qs, &
-               particle_set, particles, auxbas_pw_pool, force_env_section, &
-               print_section, cdft_control)
+               particle_set, particles, auxbas_pw_pool, cdft_control)
       CALL timeset(routineN, handle)
       nforce_eval = SIZE(force_env%sub_force_env)
-      CALL force_env_get(force_env=force_env, force_env_section=force_env_section)
-      print_section => section_vals_get_subs_vals(force_env_section, "MIXED%MIXED_CDFT%PRINT%PROGRAM_RUN_INFO")
-      iounit = cp_print_key_unit_nr(logger, print_section, '', extension='.mixedLog')
       IF (.NOT. force_env%mixed_env%do_mixed_qmmm_cdft) THEN
          CALL force_env_get(force_env=force_env, &
                             subsys=subsys_mix, &
@@ -3301,11 +2995,6 @@ CONTAINS
       natom = SIZE(particles%els)
       cdft_control => mixed_cdft%cdft_control
       CALL pw_env_get(pw_env=mixed_cdft%pw_env, auxbas_pw_pool=auxbas_pw_pool)
-      IF (mixed_cdft%dlb) THEN
-         ALLOCATE (work(force_env%para_env%num_pe), work_dlb(force_env%para_env%num_pe))
-         work = 0
-         work_dlb = 0
-      END IF
       my_work = 1
       my_special_work = 1
       ! Load balancing: allocate storage for receiving buffers and post recv requests
@@ -3331,91 +3020,43 @@ CONTAINS
             offset_repl = 1
             DO j = 1, SIZE(mixed_cdft%dlb_control%recv_work_repl)
                IF (mixed_cdft%dlb_control%recv_work_repl(j)) THEN
-                  IF (.NOT. mixed_cdft%is_special) THEN
+                  ASSOCIATE (info => mixed_cdft%dlb_control%recv_info(j), &
+                             received => mixed_cdft%dlb_control%recvbuff(j))
+                     IF (mixed_cdft%is_special) THEN
+                        nbuffs = (SIZE(info%matrix_info) - 4)/3
+                     ELSE
+                        nbuffs = SIZE(info%target_list, 2)
+                     END IF
+                     ALLOCATE (received%buffs(nbuffs))
                      offset = 0
-                     index = j + (j/2)
-                     ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(SIZE(mixed_cdft%dlb_control%recv_info(j)%target_list, 2)))
-                     DO i = 1, SIZE(mixed_cdft%dlb_control%recv_info(j)%target_list, 2)
-                        IF (mixed_cdft%is_pencil) THEN
-                           ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
-                                     weight(mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset: &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset + &
-                                            (mixed_cdft%dlb_control%recv_info(j)%target_list(2, i) - 1), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(5): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(6), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(2): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(3)))
-                           ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
-                                     gradients(3*natom, &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset: &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset + &
-                                               (mixed_cdft%dlb_control%recv_info(j)%target_list(2, i) - 1), &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(5): &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(6), &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(2): &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(3)))
-                        ELSE
-                           ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
-                                     weight(mixed_cdft%dlb_control%recv_info(j)%matrix_info(5): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(6), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset: &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset + &
-                                            (mixed_cdft%dlb_control%recv_info(j)%target_list(2, i) - 1), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(2): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(3)))
-                           ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
-                                     gradients(3*natom, &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(5): &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(6), &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset: &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset + &
-                                               (mixed_cdft%dlb_control%recv_info(j)%target_list(2, i) - 1), &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(2): &
-                                               mixed_cdft%dlb_control%recv_info(j)%matrix_info(3)))
-                        END IF
-
-                        CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%weight, &
-                                                      source=mixed_cdft%dlb_control%recv_info(j)%target_list(1, i), &
-                                                      request=req_recv(offset_repl), &
-                                                      tag=mixed_cdft%dlb_control%recv_info(j)%target_list(3, i) + 1)
-                        CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%gradients, &
-                                                      source=mixed_cdft%dlb_control%recv_info(j)%target_list(1, i), &
-                                                      request=req_recv(offset_repl + 1), &
-                                                      tag=mixed_cdft%dlb_control%recv_info(j)%target_list(3, i) + 2)
-                        offset_repl = offset_repl + 2
-                        offset = offset + mixed_cdft%dlb_control%recv_info(j)%target_list(2, i)
-                     END DO
-                     DEALLOCATE (mixed_cdft%dlb_control%recv_info(j)%matrix_info)
-                  ELSE
-                     ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)% &
-                               buffs((SIZE(mixed_cdft%dlb_control%recv_info(j)%matrix_info) - 4)/3))
-                     index = 6
-                     DO i = 1, SIZE(mixed_cdft%dlb_control%recvbuff(j)%buffs)
-                        ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
-                                  weight(mixed_cdft%dlb_control%recv_info(j)%matrix_info(index): &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(index + 1), &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(1): &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(2), &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(3): &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(4)))
-                        ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
-                                  gradients(3*natom, mixed_cdft%dlb_control%recv_info(j)%matrix_info(index): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(index + 1), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(1): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(2), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(3): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(4)))
-                        CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%weight, &
-                                                      source=mixed_cdft%dlb_control%recv_info(j)%matrix_info(index - 1), &
+                     DO i = 1, nbuffs
+                        ASSOCIATE (m => info%matrix_info)
+                           IF (mixed_cdft%is_special) THEN
+                              index = 5 + 3*(i - 1)
+                              source = m(index)
+                              lo = [m(index + 1), m(1), m(3)]
+                              hi = [m(index + 2), m(2), m(4)]
+                           ELSE
+                              source = info%target_list(1, i)
+                              lo = [m(4) + offset, m(5), m(2)]
+                              offset = offset + info%target_list(2, i)
+                              hi = [m(4) + offset - 1, m(6), m(3)]
+                              IF (.NOT. mixed_cdft%is_pencil) THEN
+                                 lo(1:2) = lo(2:1:-1)
+                                 hi(1:2) = hi(2:1:-1)
+                              END IF
+                           END IF
+                        END ASSOCIATE
+                        ALLOCATE (received%buffs(i)%weight(lo(1):hi(1), lo(2):hi(2), lo(3):hi(3)))
+                        ALLOCATE (received%buffs(i)%gradients(3*natom, lo(1):hi(1), lo(2):hi(2), lo(3):hi(3)))
+                        CALL force_env%para_env%irecv(msgout=received%buffs(i)%weight, source=source, &
                                                       request=req_recv(offset_repl), tag=2)
-                        CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%gradients, &
-                                                      source=mixed_cdft%dlb_control%recv_info(j)%matrix_info(index - 1), &
+                        CALL force_env%para_env%irecv(msgout=received%buffs(i)%gradients, source=source, &
                                                       request=req_recv(offset_repl + 1), tag=3)
-                        index = index + 3
                         offset_repl = offset_repl + 2
                      END DO
-                     DEALLOCATE (mixed_cdft%dlb_control%recv_info(j)%matrix_info)
-                  END IF
+                     DEALLOCATE (info%matrix_info)
+                  END ASSOCIATE
                END IF
             END DO
          END IF
@@ -3439,7 +3080,6 @@ CONTAINS
             END IF
          END IF
          DO ispecial = 1, my_special_work
-            nwork = 0
             IF (mixed_cdft%is_special) THEN
                IF (iwork == 1) THEN
                   weight => mixed_cdft%sendbuff(ispecial)%weight
@@ -3457,35 +3097,16 @@ CONTAINS
             ELSE
                CALL becke_build_weights(cdft_control, particle_set, auxbas_pw_pool%pw_grid, cell, weight, cavity=cavity)
             END IF
-            IF (mixed_cdft%dlb) nwork = COUNT(cavity >= cdft_control%becke_control%eps_cavity)
-            ! Load balancing: post send requests
             IF (iwork == 2) THEN
-               IF (.NOT. mixed_cdft%is_special) THEN
-                  DO i = 1, SIZE(req_send, 1)
-                     CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%weight, &
-                                                   dest=mixed_cdft%dlb_control%my_dest_repl(i), &
-                                                   request=req_send(i, 1), &
-                                                   tag=mixed_cdft%dlb_control%dest_tags_repl(i) + 1)
-                     CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%gradients, &
-                                                   dest=mixed_cdft%dlb_control%my_dest_repl(i), &
-                                                   request=req_send(i, 2), &
-                                                   tag=mixed_cdft%dlb_control%dest_tags_repl(i) + 2)
-                  END DO
+               IF (mixed_cdft%is_special) THEN
+                  dest = mixed_cdft%dlb_control%sendbuff(ispecial)%rank
                ELSE
-                  DO i = 1, SIZE(req_send, 1)
-                     CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%sendbuff(ispecial)%weight, &
-                                                   dest=mixed_cdft%dlb_control%sendbuff(ispecial)%rank(i), &
-                                                   request=req_send(i, 2*ispecial - 1), tag=2)
-                     CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%sendbuff(ispecial)%gradients, &
-                                                   dest=mixed_cdft%dlb_control%sendbuff(ispecial)%rank(i), &
-                                                   request=req_send(i, 2*ispecial), tag=3)
-                  END DO
+                  dest = mixed_cdft%dlb_control%my_dest_repl
                END IF
-               work(mixed_cdft%dlb_control%my_source + 1) = work(mixed_cdft%dlb_control%my_source + 1) + nwork
-               work_dlb(force_env%para_env%mepos + 1) = work_dlb(force_env%para_env%mepos + 1) + nwork
-            ELSE
-               IF (mixed_cdft%dlb) work(force_env%para_env%mepos + 1) = work(force_env%para_env%mepos + 1) + nwork
-               IF (mixed_cdft%dlb) work_dlb(force_env%para_env%mepos + 1) = work_dlb(force_env%para_env%mepos + 1) + nwork
+               DO i = 1, SIZE(dest)
+                  CALL force_env%para_env%isend(msgin=weight, dest=dest(i), request=req_send(i, 2*ispecial - 1), tag=2)
+                  CALL force_env%para_env%isend(msgin=gradients, dest=dest(i), request=req_send(i, 2*ispecial), tag=3)
+               END DO
             END IF
          END DO ! ispecial
       END DO ! iwork
@@ -3517,21 +3138,7 @@ CONTAINS
                DEALLOCATE (mixed_cdft%dlb_control%sendbuff)
             END IF
          END IF
-         CALL force_env%para_env%sum(work)
-         CALL force_env%para_env%sum(work_dlb)
-         IF (.NOT. ASSOCIATED(mixed_cdft%dlb_control%prediction_error)) &
-            ALLOCATE (mixed_cdft%dlb_control%prediction_error(force_env%para_env%num_pe))
-         mixed_cdft%dlb_control%prediction_error = mixed_cdft%dlb_control%expected_work - work
-         IF (debug_this_module .AND. iounit > 0) THEN
-            DO i = 1, SIZE(work, 1)
-               WRITE (iounit, '(A,I10,I10,I10)') &
-                  'Work', work(i), work_dlb(i), mixed_cdft%dlb_control%expected_work(i)
-            END DO
-         END IF
-         DEALLOCATE (work, work_dlb, mixed_cdft%dlb_control%expected_work)
       END IF
-      CALL cp_print_key_finished_output(iounit, logger, force_env_section, &
-                                        "MIXED%MIXED_CDFT%PRINT%PROGRAM_RUN_INFO")
       CALL timestop(handle)
 
    END SUBROUTINE mixed_becke_constraint_low

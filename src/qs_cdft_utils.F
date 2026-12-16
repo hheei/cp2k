@@ -55,7 +55,7 @@ MODULE qs_cdft_utils
    USE pw_env_types,                    ONLY: pw_env_get,&
                                               pw_env_type
    USE pw_pool_types,                   ONLY: pw_pool_type
-   USE qs_cdft_becke,                   ONLY: becke_setup_radii
+   USE qs_cdft_becke,                   ONLY: becke_cavity_bounds, becke_setup_radii
    USE qs_cdft_types,                   ONLY: becke_constraint_type,&
                                               cdft_control_type,&
                                               cdft_group_type,&
@@ -99,9 +99,8 @@ CONTAINS
       CHARACTER(len=*), PARAMETER :: routineN = 'becke_constraint_init'
 
       CHARACTER(len=2)                                   :: element_symbol
-      INTEGER :: atom_a, bounds(2), handle, i, iatom, iex, igroup, ikind, ip, ithread, iw, j, &
+      INTEGER :: atom_a, handle, i, iatom, iex, igroup, ikind, ip, ithread, iw, j, &
          katom, natom, nkind, npme, nthread, numexp, unit_nr
-      INTEGER, DIMENSION(2, 3)                           :: bo
       INTEGER, DIMENSION(:), POINTER                     :: atom_list, cores, stride
       LOGICAL                                            :: mpi_io
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_constraint
@@ -318,27 +317,11 @@ CONTAINS
          ! If gradients are needed storage needs to be allocated only for grid points within
          ! these bounds
          IF (becke_control%in_memory .AND. cdft_control%save_pot) THEN
-            CALL hfun_zero(becke_control%cavity%array, eps_cavity, just_bounds=.TRUE., bounds=bounds)
-            ! Save bounds (first nonzero grid point indices)
-            bo = group(1)%weight%pw_grid%bounds_local
-            IF (bounds(2) < bo(2, 3)) THEN
-               bounds(2) = bounds(2) - 1
-            ELSE
-               bounds(2) = bo(2, 3)
-            END IF
-            IF (bounds(1) > bo(1, 3)) THEN
-               ! In the special case bounds(1) == bounds(2) == bo(2, 3), after this check
-               ! bounds(1) > bounds(2) and the subsequent gradient allocation (:, :, :, bounds(1):bounds(2))
-               ! will correctly allocate a 0-sized array
-               bounds(1) = bounds(1) + 1
-            ELSE
-               bounds(1) = bo(1, 3)
-            END IF
-            becke_control%confine_bounds = bounds
+            CALL becke_cavity_bounds(becke_control%cavity, eps_cavity, becke_control%confine_bounds)
          END IF
          ! Optional printing of cavity (meant for testing, so options currently hardcoded...)
          IF (becke_control%print_cavity) THEN
-            CALL hfun_zero(becke_control%cavity%array, eps_cavity, just_bounds=.FALSE.)
+            WHERE (becke_control%cavity%array < eps_cavity) becke_control%cavity%array = 0.0_dp
             ALLOCATE (stride(3))
             stride = [2, 2, 2]
             mpi_io = .TRUE.
@@ -758,77 +741,6 @@ CONTAINS
                               use_bohr=hirshfeld_control%use_bohr)
 
    END SUBROUTINE read_hirshfeld_constraint_section
-
-! **************************************************************************************************
-!> \brief Determine confinement bounds along confinement dir (hardcoded to be z)
-!>        and optionally zero entries below a given threshold
-!> \param fun input 3D potential (real space)
-!> \param th threshold for screening values
-!> \param just_bounds if the bounds should be computed without zeroing values
-!> \param bounds the confinement bounds: fun is nonzero only between these values along 3rd dimension
-! **************************************************************************************************
-   SUBROUTINE hfun_zero(fun, th, just_bounds, bounds)
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(INOUT)   :: fun
-      REAL(KIND=dp), INTENT(IN)                          :: th
-      LOGICAL                                            :: just_bounds
-      INTEGER, OPTIONAL                                  :: bounds(2)
-
-      INTEGER                                            :: i1, i2, i3, lb, n1, n2, n3, nzeroed, &
-                                                            nzeroed_inner, ub
-      LOGICAL                                            :: lb_final, ub_final
-
-      n1 = SIZE(fun, 1)
-      n2 = SIZE(fun, 2)
-      n3 = SIZE(fun, 3)
-      IF (just_bounds) THEN
-         CPASSERT(PRESENT(bounds))
-         lb = 1
-         lb_final = .FALSE.
-         ub_final = .FALSE.
-      END IF
-
-      DO i3 = 1, n3
-         IF (just_bounds) nzeroed = 0
-         DO i2 = 1, n2
-            IF (just_bounds) nzeroed_inner = 0
-            DO i1 = 1, n1
-               IF (fun(i1, i2, i3) < th) THEN
-                  IF (just_bounds) THEN
-                     nzeroed_inner = nzeroed_inner + 1
-                  ELSE
-                     fun(i1, i2, i3) = 0.0_dp
-                  END IF
-               ELSE
-                  IF (just_bounds) EXIT
-               END IF
-            END DO
-            IF (just_bounds) THEN
-               IF (nzeroed_inner < n1) EXIT
-               nzeroed = nzeroed + nzeroed_inner
-            END IF
-         END DO
-         IF (just_bounds) THEN
-            IF (nzeroed == (n2*n1)) THEN
-               IF (.NOT. lb_final) THEN
-                  lb = i3
-               ELSE IF (.NOT. ub_final) THEN
-                  ub = i3
-                  ub_final = .TRUE.
-               END IF
-            ELSE
-               IF (.NOT. lb_final) lb_final = .TRUE.
-               IF (ub_final) ub_final = .FALSE. ! Safeguard against "holes"
-            END IF
-         END IF
-      END DO
-      IF (just_bounds) THEN
-         IF (.NOT. ub_final) ub = n3
-         bounds(1) = lb
-         bounds(2) = ub
-         bounds = bounds - (n3/2) - 1
-      END IF
-
-   END SUBROUTINE hfun_zero
 
 ! **************************************************************************************************
 !> \brief Initializes Gaussian Hirshfeld constraints
