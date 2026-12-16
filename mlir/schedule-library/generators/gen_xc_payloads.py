@@ -9,11 +9,15 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 _LIB_DIR = str(Path(__file__).resolve().parent.parent)
-if _LIB_DIR not in sys.path:
-    sys.path.insert(0, _LIB_DIR)
+_GEN_DIR = str(Path(__file__).resolve().parent)
+for _p in (_LIB_DIR, _GEN_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import mlir.ir as ir
 from mlir.dialects import arith, func, linalg, math as mlir_math, tensor
+
+from gen_pw_payloads import extract_c128, mul_ig_c128
 
 from mlir_ir import (
     CONTRACT, ConstPool, c_f64, c_index, emit_func, emit_generic_1d,
@@ -152,9 +156,8 @@ def _emit_ig_mul_ortho_tile(accum: bool) -> None:
             i = linalg.IndexOp(0).result
             k = tensor.ExtractOp(g_hat, [arith.AddIOp(arith.MulIOp(i, c3).result, dir_off).result]).result
             g = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, k, nyq).result, zero, arith.MulFOp(b_dir, arith.SIToFPOp(f64(), k).result).result).result
-            i2 = arith.MulIOp(i, c2).result
-            zr, zi = tensor.ExtractOp(z_in, [i2]).result, tensor.ExtractOp(z_in, [arith.AddIOp(i2, c1).result]).result
-            return [arith.MulFOp(arith.NegFOp(g).result, zi).result, arith.MulFOp(g, zr).result]
+            zr, zi = extract_c128(z_in, i, c1, c2)
+            return list(mul_ig_c128(g, zr, zi, sign=1))
 
         re, im = emit_generic_1d([], [e, e], _prod, role="mem_producer")
         func.ReturnOp([emit_interleave_2ch(re, im, z_out, c0, accum=accum)])

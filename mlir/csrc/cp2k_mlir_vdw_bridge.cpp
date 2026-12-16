@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -627,6 +628,76 @@ int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
     return err_flag;
   *e_acc_out = e_acc;
   return 0;
+}
+
+void cp2k_mlir_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
+                                       int32_t r_tile, int32_t rcur,
+                                       int32_t ir0, int32_t ray_off_self,
+                                       int32_t nyq_x, int32_t nyq_y,
+                                       int32_t nyq_z, const double *b_vec,
+                                       double inv_N, const double *tb_ri,
+                                       double *div_h_ri) {
+  if (nx <= 0 || rcur <= 0)
+    return;
+  const double b00 = b_vec[0] * inv_N, b10 = b_vec[1] * inv_N,
+               b20 = b_vec[2] * inv_N;
+  const double b01 = b_vec[3] * inv_N, b11 = b_vec[4] * inv_N,
+               b21 = b_vec[5] * inv_N;
+  const double b02 = b_vec[6] * inv_N, b12 = b_vec[7] * inv_N,
+               b22 = b_vec[8] * inv_N;
+  const int32_t half_x = (nx - 1) / 2;
+  const int32_t half_y = (ny - 1) / 2;
+  const size_t dir_stride =
+      static_cast<size_t>(r_tile) * static_cast<size_t>(nx) * 2U;
+
+  alignas(64) double kx_stack[512];
+  std::vector<double> kx_heap;
+  double *kx_eff = kx_stack;
+  if (nx > 512) {
+    kx_heap.resize(static_cast<size_t>(nx));
+    kx_eff = kx_heap.data();
+  }
+  for (int32_t ix = 0; ix < nx; ++ix) {
+    const int32_t kx = (ix > half_x) ? (ix - nx) : ix;
+    kx_eff[ix] = static_cast<double>((kx == nyq_x) ? 0 : kx);
+  }
+
+  for (int32_t r = 0; r < rcur; ++r) {
+    const int32_t iray0 = ir0 + r;
+    const int32_t g_ray0 = ray_off_self + iray0;
+    const int32_t iz_h0 = g_ray0 % nz_h;
+    const int32_t iy0 = g_ray0 / nz_h;
+    const int32_t ky = (iy0 > half_y) ? (iy0 - ny) : iy0;
+    const double ky_eff = static_cast<double>((ky == nyq_y) ? 0 : ky);
+    const double kz_eff = static_cast<double>((iz_h0 == nyq_z) ? 0 : iz_h0);
+    const double c0 = ky_eff * b01 + kz_eff * b02;
+    const double c1 = ky_eff * b11 + kz_eff * b12;
+    const double c2 = ky_eff * b21 + kz_eff * b22;
+
+    const double *t0 =
+        tb_ri + static_cast<size_t>(r) * static_cast<size_t>(nx) * 2U;
+    const double *t1 = t0 + dir_stride;
+    const double *t2 = t1 + dir_stride;
+    double *dst =
+        div_h_ri + static_cast<size_t>(iray0) * static_cast<size_t>(nx) * 2U;
+
+    int32_t ix = 0;
+    for (; ix <= nx - kQ0Tile; ix += kQ0Tile) {
+      vdw_div_hpot_ray_tile64(kx_eff + ix, t0 + 2LL * ix, t1 + 2LL * ix,
+                              t2 + 2LL * ix, c0, c1, c2, b00, b10, b20,
+                              dst + 2LL * ix);
+    }
+    for (; ix < nx; ++ix) {
+      const double kx = kx_eff[ix];
+      const double g0 = c0 + kx * b00;
+      const double g1 = c1 + kx * b10;
+      const double g2 = c2 + kx * b20;
+      dst[2LL * ix + 0] =
+          t0[2LL * ix + 1] * g0 + t1[2LL * ix + 1] * g1 + t2[2LL * ix + 1] * g2;
+      dst[2LL * ix + 1] = -(t0[2LL * ix + 0] * g0 + t1[2LL * ix + 0] * g1 +
+                            t2[2LL * ix + 0] * g2);
+    }
+  }
 }
 
 } // extern "C"

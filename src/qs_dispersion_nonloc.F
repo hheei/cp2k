@@ -290,18 +290,6 @@ MODULE qs_dispersion_nonloc
             INTENT(INOUT)                                   :: sbuf_h, scratch_a, scratch_b
       END SUBROUTINE cp2k_vdw_x_fft_bw_chunk_pe_2ch
 #endif
-      SUBROUTINE cp2k_vdw_mul_plane(n, a, b, out) BIND(C, name="cp2k_vdw_mul_plane")
-         IMPORT :: C_DOUBLE, C_INT
-         INTEGER(KIND=C_INT), VALUE                         :: n
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: out
-      END SUBROUTINE cp2k_vdw_mul_plane
-      SUBROUTINE cp2k_vdw_add_plane(n, src, dst) BIND(C, name="cp2k_vdw_add_plane")
-         IMPORT :: C_DOUBLE, C_INT
-         INTEGER(KIND=C_INT), VALUE                         :: n
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: src
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: dst
-      END SUBROUTINE cp2k_vdw_add_plane
       SUBROUTINE cp2k_vdw_pack_rtile_plane(num_pe, ix0, idir0, nray_h, pitch_rt_h, ray_off, sd3, &
                                            c_flat, rr_h) &
          BIND(C, name="cp2k_vdw_pack_rtile_plane")
@@ -324,19 +312,6 @@ MODULE qs_dispersion_nonloc
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: c_flat
       END SUBROUTINE cp2k_vdw_unpack_plane
-      SUBROUTINE cp2k_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0, ray_off_self, &
-                                              nyq_x, nyq_y, nyq_z, b_vec, inv_N, tb_ri, div_h_ri) &
-         BIND(C, name="cp2k_vdw_div_hpot_accum_tile")
-         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT
-         INTEGER(KIND=C_INT), VALUE                         :: nx, ny, nz_h, r_tile, rcur, ir0, &
-                                                               ray_off_self, nyq_x, nyq_y, nyq_z
-         REAL(KIND=C_DOUBLE), DIMENSION(9), INTENT(IN)      :: b_vec
-         REAL(KIND=C_DOUBLE), VALUE                         :: inv_N
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(IN)                                      :: tb_ri
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(INOUT)                                   :: div_h_ri
-      END SUBROUTINE cp2k_vdw_div_hpot_accum_tile
       SUBROUTINE cp2k_vdw_pack_plane_2ch(num_pe, ix0, k_ch, nray_h, pitch_h, ray_off, scount, &
                                          sdispl, c_flat, rr_h) &
          BIND(C, name="cp2k_vdw_pack_plane_2ch")
@@ -462,6 +437,19 @@ MODULE qs_dispersion_nonloc
          INTEGER(KIND=C_INT32_T), VALUE                     :: nx, nrt, it, bcur, r_tile
          TYPE(C_PTR), VALUE                                 :: sbuf_ri, tmp_a_ri
       END SUBROUTINE cp2k_mlir_vdw_rtile_fw_gather
+      SUBROUTINE cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0, ray_off_self, &
+                                                   nyq_x, nyq_y, nyq_z, b_vec, inv_N, tb_ri, div_h_ri) &
+         BIND(C, name="cp2k_mlir_vdw_div_hpot_accum_tile")
+         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT32_T
+         INTEGER(KIND=C_INT32_T), VALUE                     :: nx, ny, nz_h, r_tile, rcur, ir0, &
+                                                               ray_off_self, nyq_x, nyq_y, nyq_z
+         REAL(KIND=C_DOUBLE), DIMENSION(9), INTENT(IN)      :: b_vec
+         REAL(KIND=C_DOUBLE), VALUE                         :: inv_N
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(IN)                                      :: tb_ri
+         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
+            INTENT(INOUT)                                   :: div_h_ri
+      END SUBROUTINE cp2k_mlir_vdw_div_hpot_accum_tile
 #endif
    END INTERFACE
 
@@ -3113,15 +3101,14 @@ CONTAINS
          DIMENSION(:), POINTER                           :: c_flat
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), POINTER                        :: c_pl
-      INTEGER                                            :: ix, nplane, nray_loc, num_pe, nx, &
-                                                            nx_loc, ny, nz, nz_h, tid
+      INTEGER                                            :: ix, nray_loc, num_pe, nx, nx_loc, ny, &
+                                                            nz, nz_h, tid
       INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_h_c, ray_off_c, sdispl_c
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl
 
       nx = plan%nx; nx_loc = plan%nx_loc; ny = plan%ny; nz = plan%nz; nz_h = plan%nz_h
       num_pe = plan%num_pe; nray_loc = plan%nray_loc
-      nplane = ny*nz
       nray_h_c(:) = INT(plan%nray_h(:), KIND=C_INT)
       pitch_h_c(:) = INT(plan%pitch_h(:), KIND=C_INT)
       ray_off_c(:) = INT(plan%ray_off(:), KIND=C_INT)
@@ -3135,7 +3122,7 @@ CONTAINS
 
       IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, rr_h, pbuf, potential_t, nx_loc, ny, nz_h, num_pe, nplane, &
+!$OMP          SHARED(plan, rr_h, pbuf, potential_t, nx_loc, ny, nz_h, num_pe, &
 !$OMP                 nray_h_c, pitch_h_c, ray_off_c, sdispl_c) &
 !$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix)
          tid = 0
@@ -3148,7 +3135,7 @@ CONTAINS
             CALL cp2k_vdw_unpack_plane(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
                                        nray_h_c, pitch_h_c, ray_off_c, sdispl_c, rr_h, c_flat)
             CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl)
-            CALL cp2k_vdw_add_plane(INT(nplane, KIND=C_INT), r_pl, potential_t(:, :, ix))
+            potential_t(:, :, ix) = potential_t(:, :, ix) + r_pl(:, :)
          END DO
 !$OMP END DO
 !$OMP END PARALLEL
@@ -4430,7 +4417,7 @@ CONTAINS
          DIMENSION(:, :), POINTER                        :: c_pl, div_h, tmp_h
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :, :), POINTER                     :: alias_3d
-      INTEGER                                            :: handle, idir, ir0, it, ix, j, nplane, &
+      INTEGER                                            :: handle, idir, ir0, it, ix, j, &
                                                             nray_loc, nrt_loc, num_pe, nx, nx_loc, &
                                                             ny, nyq_x, nyq_y, nyq_z, nz, nz_h, &
                                                             r_tile, ray_off_self, rcur, tid
@@ -4458,7 +4445,6 @@ CONTAINS
       nx = plan%nx; nx_loc = plan%nx_loc; ny = plan%ny; nz = plan%nz; nz_h = plan%nz_h
       num_pe = plan%num_pe; nray_loc = plan%nray_loc
       nrt_loc = plan%nrt_loc; r_tile = plan%r_tile
-      nplane = ny*nz
       ray_off_self = plan%ray_off(plan%my_pos)
 
       ngpts = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
@@ -4481,7 +4467,7 @@ CONTAINS
 
       IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, hpot_t, drho_t, nx_loc, ny, nz_h, num_pe, nplane, &
+!$OMP          SHARED(plan, hpot_t, drho_t, nx_loc, ny, nz_h, num_pe, &
 !$OMP                 nray_h_c, pitch_rt_h_c, ray_off_c, sd3_c) &
 !$OMP          PRIVATE(tid, r_pl, c_pl, c_flat, ix, idir)
          tid = 0
@@ -4492,8 +4478,7 @@ CONTAINS
 !$OMP DO SCHEDULE(STATIC)
          DO ix = 1, nx_loc
             DO idir = 1, 3
-               CALL cp2k_vdw_mul_plane(INT(nplane, KIND=C_INT), hpot_t(:, :, ix), &
-                                       drho_t(:, :, ix, idir), r_pl)
+               r_pl(:, :) = hpot_t(:, :, ix)*drho_t(:, :, ix, idir)
                CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl, c_pl)
                CALL cp2k_vdw_pack_rtile_plane(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
                                               INT(idir - 1, KIND=C_INT), nray_h_c, pitch_rt_h_c, &
@@ -4524,12 +4509,12 @@ CONTAINS
                                                INT(it, KIND=C_INT32_T), 3_C_INT32_T, &
                                                INT(r_tile, KIND=C_INT32_T), C_LOC(plan%ws_sbuf_h(1)), C_LOC(ta(1)))
             CALL fftw3_execute_c2c_raw(plan%plan_x_fw_b3, ta, tb)
-            CALL cp2k_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT), INT(ny, KIND=C_INT), &
-                                              INT(nz_h, KIND=C_INT), INT(r_tile, KIND=C_INT), &
-                                              INT(rcur, KIND=C_INT), INT(ir0, KIND=C_INT), &
-                                              INT(ray_off_self, KIND=C_INT), INT(nyq_x, KIND=C_INT), &
-                                              INT(nyq_y, KIND=C_INT), INT(nyq_z, KIND=C_INT), &
-                                              b_vec, inv_N, tb, div_h)
+            CALL cp2k_mlir_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT32_T), INT(ny, KIND=C_INT32_T), &
+                                                   INT(nz_h, KIND=C_INT32_T), INT(r_tile, KIND=C_INT32_T), &
+                                                   INT(rcur, KIND=C_INT32_T), INT(ir0, KIND=C_INT32_T), &
+                                                   INT(ray_off_self, KIND=C_INT32_T), INT(nyq_x, KIND=C_INT32_T), &
+                                                   INT(nyq_y, KIND=C_INT32_T), INT(nyq_z, KIND=C_INT32_T), &
+                                                   b_vec, inv_N, tb, div_h)
          END DO
 !$OMP END DO
 !$OMP END PARALLEL
@@ -4687,13 +4672,13 @@ CONTAINS
                                                   INT(r_tile, KIND=C_INT32_T), &
                                                   C_LOC(plan%ws_sbuf_h(1)), C_LOC(ta(1)))
                CALL fftw3_execute_c2c_raw(plan%plan_x_fw_b3, ta, tb)
-               CALL cp2k_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT), INT(ny, KIND=C_INT), &
-                                                 INT(nz_h, KIND=C_INT), INT(r_tile, KIND=C_INT), &
-                                                 INT(rcur, KIND=C_INT), INT(ir0, KIND=C_INT), &
-                                                 INT(ray_off_self, KIND=C_INT), &
-                                                 INT(nyq_x, KIND=C_INT), INT(nyq_y, KIND=C_INT), &
-                                                 INT(nyq_z, KIND=C_INT), b_vec, inv_N, tb, &
-                                                 div_h_cur)
+               CALL cp2k_mlir_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT32_T), INT(ny, KIND=C_INT32_T), &
+                                                      INT(nz_h, KIND=C_INT32_T), INT(r_tile, KIND=C_INT32_T), &
+                                                      INT(rcur, KIND=C_INT32_T), INT(ir0, KIND=C_INT32_T), &
+                                                      INT(ray_off_self, KIND=C_INT32_T), &
+                                                      INT(nyq_x, KIND=C_INT32_T), INT(nyq_y, KIND=C_INT32_T), &
+                                                      INT(nyq_z, KIND=C_INT32_T), b_vec, inv_N, tb, &
+                                                      div_h_cur)
             END DO
 !$OMP END DO
 !$OMP END PARALLEL

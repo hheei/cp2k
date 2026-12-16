@@ -13,17 +13,21 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 _LIB_DIR = str(Path(__file__).resolve().parent.parent)
-if _LIB_DIR not in sys.path:
-    sys.path.insert(0, _LIB_DIR)
+_GEN_DIR = str(Path(__file__).resolve().parent)
+for _p in (_LIB_DIR, _GEN_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, tensor
+from mlir.dialects import arith, func, linalg, tensor
 
+from gen_pw_payloads import extract_c128, mul_ig_c128
 from mlir_ir import (
     CONTRACT, ConstPool, c_f64, c_index, emit_fill, emit_for, emit_func,
-    emit_generic, emit_generic_1d, emit_matmul, emit_reduce_add, extract_slice,
-    f64, i8, i64, index, insert_slice, map_id, noalias_attr, run_generator_cli,
-    tensor_t, writable_attr, writable_noalias_attr,
+    emit_generic, emit_generic_1d, emit_interleave_2ch, emit_matmul,
+    emit_reduce_add, extract_slice, f64, i8, i64, index, insert_slice, map_id,
+    noalias_attr, run_generator_cli, tensor_t, writable_attr,
+    writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
 from registry import TILE, VDW_MAX_KTAB_PACKED as MAX_KTAB_PACKED, VDW_NQS as NQS
@@ -200,6 +204,32 @@ def build_vdw_q0_kernels(target: Optional[TargetSpec] = None) -> None:
             return [b.select(fw_sent, i_neg1, lo_fw), b.select(bw_sent, i_neg1, lo_bw)]
 
         func.ReturnOp(emit_generic_1d([q0_in, dr_in, dg_in], [fw_out, bw_out], _bin_body, role="mem_consumer"))
+
+    # Reciprocal-space -iG . F divergence tile (shares mul_ig_c128 with PW & XC).
+    t2, tc = tensor_t(TILE * 2), tensor_t(TILE, 2)
+    div_args = [(t, na), (t2, na), (t2, na), (t2, na)] + [f64()] * 6 + [(tc, wna)]
+    with emit_func("vdw_div_hpot_ray_tile64", div_args, [tc], pattern="mem_interleaved") as (_, a):
+        kx_in, t0_in, t1_in, t2_in, c0_v, c1_v, c2_v, b00, b10, b20, dst = a
+        c0_i, c1_i, c2_i = c_index(0), c_index(1), c_index(2)
+        e = tensor.EmptyOp([TILE], f64()).result
+
+        def _div_prod(kx, _o0, _o1):
+            idx = linalg.IndexOp(0).result
+            g0 = arith.AddFOp(c0_v, arith.MulFOp(kx, b00, fastmath=CONTRACT).result, fastmath=CONTRACT).result
+            g1 = arith.AddFOp(c1_v, arith.MulFOp(kx, b10, fastmath=CONTRACT).result, fastmath=CONTRACT).result
+            g2 = arith.AddFOp(c2_v, arith.MulFOp(kx, b20, fastmath=CONTRACT).result, fastmath=CONTRACT).result
+            r0, i0 = extract_c128(t0_in, idx, c1_i, c2_i)
+            r1, i1 = extract_c128(t1_in, idx, c1_i, c2_i)
+            r2, i2 = extract_c128(t2_in, idx, c1_i, c2_i)
+            re0, im0 = mul_ig_c128(g0, r0, i0, sign=-1)
+            re1, im1 = mul_ig_c128(g1, r1, i1, sign=-1)
+            re2, im2 = mul_ig_c128(g2, r2, i2, sign=-1)
+            re = arith.AddFOp(arith.AddFOp(re0, re1).result, re2).result
+            im = arith.AddFOp(arith.AddFOp(im0, im1).result, im2).result
+            return [re, im]
+
+        re_v, im_v = emit_generic_1d([kx_in], [e, e], _div_prod, role="mem_producer")
+        func.ReturnOp([emit_interleave_2ch(re_v, im_v, dst, c0_i, accum=False)])
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"vdw_energy_packed": build_vdw_energy_packed, "vdw_q0_kernels": build_vdw_q0_kernels}

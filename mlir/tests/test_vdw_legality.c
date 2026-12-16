@@ -451,9 +451,7 @@ static void test_rtile_fw_gather_div3(void) {
          "(nx={32,33,35} < 1e-13)\n");
 }
 
-/* C17 nonlocal vdW plane/tile/BW-pad helpers from qs_dispersion_nonloc_kernels.c */
-void cp2k_vdw_mul_plane(int n, const double *a, const double *b, double *out);
-void cp2k_vdw_add_plane(int n, const double *src, double *dst);
+/* C17 nonlocal vdW plane/BW-pad helpers from qs_dispersion_nonloc_kernels.c */
 void cp2k_vdw_pack_rtile_plane(int num_pe, int ix0, int idir0,
                                const int *nray_h, const int *pitch_rt_h,
                                const int *ray_off, const int *sd3,
@@ -463,11 +461,6 @@ void cp2k_vdw_unpack_plane(int num_pe, int ix0, const int *nray_h,
                            const int *pitch_h, const int *ray_off,
                            const int *sdispl, const double _Complex *rr_h,
                            double _Complex *c_flat);
-void cp2k_vdw_div_hpot_accum_tile(int nx, int ny, int nz_h, int r_tile,
-                                  int rcur, int ir0, int ray_off_self,
-                                  int nyq_x, int nyq_y, int nyq_z,
-                                  const double *b_vec, double inv_N,
-                                  const double *tb_ri, double *div_h_ri);
 void cp2k_vdw_x_fft_bw_chunk_pe(int nx, int nray_loc, int pitch_loc, int r0,
                                 int nb, int num_pe, const int *x_cnt,
                                 const int *x_off, const int *rcount,
@@ -478,35 +471,7 @@ void cp2k_vdw_x_fft_bw_chunk_pe(int nx, int nray_loc, int pitch_loc, int r0,
                                 double _Complex *scratch_b);
 
 static void test_div_hpot_and_bw_pad(void) {
-  /* 1. mul_plane + add_plane */
-  const int nplane = 73;
-  double a[73], b[73], out[73], dst[73];
-  for (int i = 0; i < nplane; i++) {
-    a[i] = sin(0.17 * i + 0.3);
-    b[i] = cos(0.23 * i - 0.1);
-    dst[i] = 0.5 * sin(0.09 * i);
-  }
-  cp2k_vdw_mul_plane(nplane, a, b, out);
-  double mul_err = 0.0, add_err = 0.0;
-  for (int i = 0; i < nplane; i++) {
-    double ref = a[i] * b[i];
-    if (!isfinite(out[i]) || !isfinite(ref))
-      fail("mul_plane non-finite");
-    mul_err = fmax(mul_err, fabs(out[i] - ref));
-  }
-  double dst_ref[73];
-  memcpy(dst_ref, dst, sizeof(dst));
-  cp2k_vdw_add_plane(nplane, out, dst);
-  for (int i = 0; i < nplane; i++) {
-    double ref = dst_ref[i] + out[i];
-    if (!isfinite(dst[i]) || !isfinite(ref))
-      fail("add_plane non-finite");
-    add_err = fmax(add_err, fabs(dst[i] - ref));
-  }
-  if (mul_err > 1e-15 || add_err > 1e-15)
-    fail("mul_plane/add_plane mismatch");
-
-  /* 2. pack_rtile_plane (with padding zeroing) + unpack_plane */
+  /* 1. pack_rtile_plane (with padding zeroing) + unpack_plane */
   const int num_pe = 3;
   const int nray_h[3] = {5, 0, 7};
   const int pitch_rt_h[3] = {8, 0, 8};
@@ -563,12 +528,12 @@ static void test_div_hpot_and_bw_pad(void) {
     }
   }
 
-  /* 3. div_hpot_accum_tile (even & odd grids, oblique b_vec, partial tile) */
-  const int dims[2][3] = {{12, 10, 8}, {11, 9, 7}};
+  /* 2. MLIR div_hpot_accum_tile (even/odd, oblique b_vec, tail-only & multi-tile64) */
+  const int dims[4][3] = {{12, 10, 8}, {11, 9, 7}, {73, 10, 8}, {130, 12, 10}};
   const double b_vec[9] = {0.71, 0.05, -0.03, -0.04, 0.63, 0.02,
                            0.01, -0.06, 0.59};
   double accum_err = 0.0;
-  for (int ic = 0; ic < 2; ic++) {
+  for (int ic = 0; ic < 4; ic++) {
     const int nx = dims[ic][0], ny = dims[ic][1], nz = dims[ic][2];
     const int nz_h = nz / 2 + 1;
     const int r_tile = 8, rcur = 5, ir0 = 3, ray_off_self = 7;
@@ -584,8 +549,9 @@ static void test_div_hpot_and_bw_pad(void) {
       tb[i] = sin(0.13 * (double)i + 0.4);
     for (size_t i = 0; i < dh_len; i++)
       dh[i] = NAN;
-    cp2k_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0, ray_off_self,
-                                 nyq_x, nyq_y, nyq_z, b_vec, inv_N, tb, dh);
+    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0,
+                                      ray_off_self, nyq_x, nyq_y, nyq_z, b_vec,
+                                      inv_N, tb, dh);
     for (int r = 0; r < rcur; r++) {
       int iray0 = ir0 + r;
       int g_ray0 = ray_off_self + iray0;

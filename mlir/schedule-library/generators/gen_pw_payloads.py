@@ -23,9 +23,21 @@ from mlir_ir import (
 from registry import TILE
 
 
-def _extract_c128(z_in: ir.Value, i: ir.Value, c1: ir.Value, c2: ir.Value):
+def extract_c128(z_in: ir.Value, i: ir.Value, c1: ir.Value, c2: ir.Value):
+    """Extract (re, im) from interleaved 1D f64 tensor at complex element index `i`."""
     i2 = arith.MulIOp(i, c2).result
     return tensor.ExtractOp(z_in, [i2]).result, tensor.ExtractOp(z_in, [arith.AddIOp(i2, c1).result]).result
+
+
+def mul_ig_c128(g: ir.Value, zr: ir.Value, zi: ir.Value, *, sign: int = 1):
+    """Reciprocal-space Fourier derivative `(sign * i * g) * (zr + i*zi)`.
+
+    sign=+1: (-g * zi, +g * zr)   (PW/XC gradient & divergence)
+    sign=-1: (+g * zi, -g * zr)   (vdW -iG dot F divergence)
+    """
+    if sign >= 0:
+        return arith.MulFOp(arith.NegFOp(g).result, zi).result, arith.MulFOp(g, zr).result
+    return arith.MulFOp(g, zi).result, arith.MulFOp(arith.NegFOp(g).result, zr).result
 
 
 def _emit_ray_ig_tile(vec_g: bool, accum: bool) -> None:
@@ -41,15 +53,14 @@ def _emit_ray_ig_tile(vec_g: bool, accum: bool) -> None:
             g_vec, z_in, alpha, z_out = a
             def _prod(g0, _o0, _o1):
                 g = arith.MulFOp(g0, alpha).result
-                zr, zi = _extract_c128(z_in, linalg.IndexOp(0).result, c1, c2)
-                return [arith.MulFOp(arith.NegFOp(g).result, zi).result, arith.MulFOp(g, zr).result]
+                zr, zi = extract_c128(z_in, linalg.IndexOp(0).result, c1, c2)
+                return list(mul_ig_c128(g, zr, zi, sign=1))
             re, im = emit_generic_1d([g_vec], [e, e], _prod, role="mem_producer")
         else:
             z_in, g_val, z_out = a
-            ng = arith.NegFOp(g_val).result
             def _prod(_o0, _o1):
-                zr, zi = _extract_c128(z_in, linalg.IndexOp(0).result, c1, c2)
-                return [arith.MulFOp(ng, zi).result, arith.MulFOp(g_val, zr).result]
+                zr, zi = extract_c128(z_in, linalg.IndexOp(0).result, c1, c2)
+                return list(mul_ig_c128(g_val, zr, zi, sign=1))
             re, im = emit_generic_1d([], [e, e], _prod, role="mem_producer")
         func.ReturnOp([emit_interleave_2ch(re, im, z_out, c0, accum=accum)])
 
@@ -107,7 +118,7 @@ def _emit_unpack_pair_tile(accum: bool) -> None:
     name = "pw_unpack_pair_accum_tile64" if accum else "pw_unpack_pair_over_tile64"
     with emit_func(name, [(t2, na), (t, wna), (t, wna)], [t, t], pattern="mem_interleaved") as (_, (src, a_out, b_out)):
         c1, c2, e = c_index(1), c_index(2), tensor.EmptyOp([TILE], f64()).result
-        re, im = emit_generic_1d([], [e, e], lambda _o0, _o1: list(_extract_c128(src, linalg.IndexOp(0).result, c1, c2)), role="mem_producer")
+        re, im = emit_generic_1d([], [e, e], lambda _o0, _o1: list(extract_c128(src, linalg.IndexOp(0).result, c1, c2)), role="mem_producer")
         body = (lambda vr, vi, oa, ob: [arith.AddFOp(oa, vr).result, arith.AddFOp(ob, vi).result]) if accum else (lambda vr, vi, _oa, _ob: [vr, vi])
         func.ReturnOp(emit_generic_1d([re, im], [a_out, b_out], body, role="mem_consumer"))
 

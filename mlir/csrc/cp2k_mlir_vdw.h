@@ -58,6 +58,15 @@ void cp2k_mlir_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,
                                    int32_t bcur, int32_t r_tile,
                                    const double *sbuf_ri, double *tmp_a_ri);
 
+/* MLIR-backed reciprocal-space -iG . F divergence accumulation per ray tile. */
+void cp2k_mlir_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
+                                       int32_t r_tile, int32_t rcur,
+                                       int32_t ir0, int32_t ray_off_self,
+                                       int32_t nyq_x, int32_t nyq_y,
+                                       int32_t nyq_z, const double *b_vec,
+                                       double inv_N, const double *tb_ri,
+                                       double *div_h_ri);
+
 #ifdef __cplusplus
 }
 #endif

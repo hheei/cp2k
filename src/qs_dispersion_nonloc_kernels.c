@@ -1499,20 +1499,6 @@ void cp2k_vdw_x_fft_bw_chunk_pe_2ch(
 }
 #endif
 
-void cp2k_vdw_mul_plane(const int n, const double *restrict a,
-                        const double *restrict b, double *restrict out) {
-  for (int i = 0; i < n; i++) {
-    out[i] = a[i] * b[i];
-  }
-}
-
-void cp2k_vdw_add_plane(const int n, const double *restrict src,
-                        double *restrict dst) {
-  for (int i = 0; i < n; i++) {
-    dst[i] += src[i];
-  }
-}
-
 void cp2k_vdw_pack_rtile_plane(const int num_pe, const int ix0, const int idir0,
                                const int *restrict nray_h,
                                const int *restrict pitch_rt_h,
@@ -1550,74 +1536,6 @@ void cp2k_vdw_unpack_plane(const int num_pe, const int ix0,
     const size_t base = (size_t)sdispl[ip] + (size_t)pitch_h[ip] * (size_t)ix0;
     memcpy(c_flat + (size_t)ray_off[ip], rr_h + base,
            (size_t)nr * sizeof(double _Complex));
-  }
-}
-
-void cp2k_vdw_div_hpot_accum_tile(
-    const int nx, const int ny, const int nz_h, const int r_tile,
-    const int rcur, const int ir0, const int ray_off_self, const int nyq_x,
-    const int nyq_y, const int nyq_z, const double *restrict b_vec,
-    const double inv_N, const double *restrict tb_ri,
-    double *restrict div_h_ri) {
-  if (nx <= 0 || rcur <= 0)
-    return;
-  const double b00 = b_vec[0] * inv_N, b10 = b_vec[1] * inv_N,
-               b20 = b_vec[2] * inv_N;
-  const double b01 = b_vec[3] * inv_N, b11 = b_vec[4] * inv_N,
-               b21 = b_vec[5] * inv_N;
-  const double b02 = b_vec[6] * inv_N, b12 = b_vec[7] * inv_N,
-               b22 = b_vec[8] * inv_N;
-  const int half_x = (nx - 1) / 2;
-  const int half_y = (ny - 1) / 2;
-  const int nx_pos = half_x + 1;
-  const int has_nyq_x = ((nx & 1) == 0 && (-nx / 2) == nyq_x) ? 1 : 0;
-  const int nx_neg = nx_pos + has_nyq_x;
-  const size_t dir_stride = (size_t)r_tile * (size_t)nx * 2U;
-
-  for (int r = 0; r < rcur; r++) {
-    const int iray0 = ir0 + r;
-    const int g_ray0 = ray_off_self + iray0;
-    const int iz_h0 = g_ray0 % nz_h;
-    const int iy0 = g_ray0 / nz_h;
-    const int ky = (iy0 > half_y) ? (iy0 - ny) : iy0;
-    const double ky_eff = (double)((ky == nyq_y) ? 0 : ky);
-    const double kz_eff = (double)((iz_h0 == nyq_z) ? 0 : iz_h0);
-    const double c0 = ky_eff * b01 + kz_eff * b02;
-    const double c1 = ky_eff * b11 + kz_eff * b12;
-    const double c2 = ky_eff * b21 + kz_eff * b22;
-
-    const double *restrict t0 = tb_ri + (size_t)r * (size_t)nx * 2U;
-    const double *restrict t1 = t0 + dir_stride;
-    const double *restrict t2 = t1 + dir_stride;
-    double *restrict dst = div_h_ri + (size_t)iray0 * (size_t)nx * 2U;
-
-    for (int ix = 0; ix < nx_pos; ix++) {
-      const double kx = (double)ix;
-      const double g0 = c0 + kx * b00;
-      const double g1 = c1 + kx * b10;
-      const double g2 = c2 + kx * b20;
-      dst[2 * ix + 0] =
-          t0[2 * ix + 1] * g0 + t1[2 * ix + 1] * g1 + t2[2 * ix + 1] * g2;
-      dst[2 * ix + 1] =
-          -(t0[2 * ix + 0] * g0 + t1[2 * ix + 0] * g1 + t2[2 * ix + 0] * g2);
-    }
-    if (has_nyq_x) {
-      const int ix = nx_pos;
-      dst[2 * ix + 0] =
-          t0[2 * ix + 1] * c0 + t1[2 * ix + 1] * c1 + t2[2 * ix + 1] * c2;
-      dst[2 * ix + 1] =
-          -(t0[2 * ix + 0] * c0 + t1[2 * ix + 0] * c1 + t2[2 * ix + 0] * c2);
-    }
-    for (int ix = nx_neg; ix < nx; ix++) {
-      const double kx = (double)(ix - nx);
-      const double g0 = c0 + kx * b00;
-      const double g1 = c1 + kx * b10;
-      const double g2 = c2 + kx * b20;
-      dst[2 * ix + 0] =
-          t0[2 * ix + 1] * g0 + t1[2 * ix + 1] * g1 + t2[2 * ix + 1] * g2;
-      dst[2 * ix + 1] =
-          -(t0[2 * ix + 0] * g0 + t1[2 * ix + 0] * g1 + t2[2 * ix + 0] * g2);
-    }
   }
 }
 
@@ -1666,138 +1584,13 @@ void cp2k_vdw_unpack_plane_2ch(const int num_pe, const int ix0, const int k_ch,
   }
 }
 
-#if defined(__AVX512F__)
-static inline void vdw_transpose_8x8_pd(__m512d r0, __m512d r1, __m512d r2,
-                                        __m512d r3, __m512d r4, __m512d r5,
-                                        __m512d r6, __m512d r7, __m512d *c0,
-                                        __m512d *c1, __m512d *c2, __m512d *c3,
-                                        __m512d *c4, __m512d *c5, __m512d *c6,
-                                        __m512d *c7) {
-  const __m512d t0 = _mm512_unpacklo_pd(r0, r1);
-  const __m512d t1 = _mm512_unpackhi_pd(r0, r1);
-  const __m512d t2 = _mm512_unpacklo_pd(r2, r3);
-  const __m512d t3 = _mm512_unpackhi_pd(r2, r3);
-  const __m512d t4 = _mm512_unpacklo_pd(r4, r5);
-  const __m512d t5 = _mm512_unpackhi_pd(r4, r5);
-  const __m512d t6 = _mm512_unpacklo_pd(r6, r7);
-  const __m512d t7 = _mm512_unpackhi_pd(r6, r7);
+#include "common/cp2k_simd_transpose.h"
 
-  const __m512d u0 = _mm512_shuffle_f64x2(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
-  const __m512d u1 = _mm512_shuffle_f64x2(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
-  const __m512d u2 = _mm512_shuffle_f64x2(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
-  const __m512d u3 = _mm512_shuffle_f64x2(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
-  const __m512d u4 = _mm512_shuffle_f64x2(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
-  const __m512d u5 = _mm512_shuffle_f64x2(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
-  const __m512d u6 = _mm512_shuffle_f64x2(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
-  const __m512d u7 = _mm512_shuffle_f64x2(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
-
-  *c0 = _mm512_shuffle_f64x2(u0, u4, _MM_SHUFFLE(2, 0, 2, 0));
-  *c1 = _mm512_shuffle_f64x2(u1, u5, _MM_SHUFFLE(2, 0, 2, 0));
-  *c2 = _mm512_shuffle_f64x2(u0, u4, _MM_SHUFFLE(3, 1, 3, 1));
-  *c3 = _mm512_shuffle_f64x2(u1, u5, _MM_SHUFFLE(3, 1, 3, 1));
-  *c4 = _mm512_shuffle_f64x2(u2, u6, _MM_SHUFFLE(2, 0, 2, 0));
-  *c5 = _mm512_shuffle_f64x2(u3, u7, _MM_SHUFFLE(2, 0, 2, 0));
-  *c6 = _mm512_shuffle_f64x2(u2, u6, _MM_SHUFFLE(3, 1, 3, 1));
-  *c7 = _mm512_shuffle_f64x2(u3, u7, _MM_SHUFFLE(3, 1, 3, 1));
-}
-#endif
-
-static inline void vdw_transpose_2d_f64(const int nrows, const int ncols,
-                                        const double *restrict src,
-                                        const size_t sld, double *restrict dst,
-                                        const size_t dld, const int add_dst) {
-  for (int c0 = 0; c0 < ncols; c0 += 16) {
-    const int nc = (ncols - c0 < 16) ? (ncols - c0) : 16;
-    for (int r0 = 0; r0 < nrows; r0 += 16) {
-      const int nr = (nrows - r0 < 16) ? (nrows - r0) : 16;
-      int c = 0;
-#if defined(__AVX512F__)
-      for (; c <= nc - 8; c += 8) {
-        const size_t sc0 = (size_t)(c0 + c) * sld;
-        int r = 0;
-        for (; r <= nr - 8; r += 8) {
-          const double *sp = src + sc0 + (size_t)(r0 + r);
-          const __m512d v0 = _mm512_loadu_pd(sp);
-          const __m512d v1 = _mm512_loadu_pd(sp + sld);
-          const __m512d v2 = _mm512_loadu_pd(sp + 2U * sld);
-          const __m512d v3 = _mm512_loadu_pd(sp + 3U * sld);
-          const __m512d v4 = _mm512_loadu_pd(sp + 4U * sld);
-          const __m512d v5 = _mm512_loadu_pd(sp + 5U * sld);
-          const __m512d v6 = _mm512_loadu_pd(sp + 6U * sld);
-          const __m512d v7 = _mm512_loadu_pd(sp + 7U * sld);
-          __m512d y0, y1, y2, y3, y4, y5, y6, y7;
-          vdw_transpose_8x8_pd(v0, v1, v2, v3, v4, v5, v6, v7, &y0, &y1, &y2,
-                               &y3, &y4, &y5, &y6, &y7);
-          double *dp = dst + (size_t)(r0 + r) * dld + (size_t)(c0 + c);
-          if (add_dst) {
-            _mm512_storeu_pd(dp, _mm512_add_pd(_mm512_loadu_pd(dp), y0));
-            _mm512_storeu_pd(dp + dld,
-                             _mm512_add_pd(_mm512_loadu_pd(dp + dld), y1));
-            _mm512_storeu_pd(
-                dp + 2U * dld,
-                _mm512_add_pd(_mm512_loadu_pd(dp + 2U * dld), y2));
-            _mm512_storeu_pd(
-                dp + 3U * dld,
-                _mm512_add_pd(_mm512_loadu_pd(dp + 3U * dld), y3));
-            _mm512_storeu_pd(
-                dp + 4U * dld,
-                _mm512_add_pd(_mm512_loadu_pd(dp + 4U * dld), y4));
-            _mm512_storeu_pd(
-                dp + 5U * dld,
-                _mm512_add_pd(_mm512_loadu_pd(dp + 5U * dld), y5));
-            _mm512_storeu_pd(
-                dp + 6U * dld,
-                _mm512_add_pd(_mm512_loadu_pd(dp + 6U * dld), y6));
-            _mm512_storeu_pd(
-                dp + 7U * dld,
-                _mm512_add_pd(_mm512_loadu_pd(dp + 7U * dld), y7));
-          } else {
-            _mm512_storeu_pd(dp, y0);
-            _mm512_storeu_pd(dp + dld, y1);
-            _mm512_storeu_pd(dp + 2U * dld, y2);
-            _mm512_storeu_pd(dp + 3U * dld, y3);
-            _mm512_storeu_pd(dp + 4U * dld, y4);
-            _mm512_storeu_pd(dp + 5U * dld, y5);
-            _mm512_storeu_pd(dp + 6U * dld, y6);
-            _mm512_storeu_pd(dp + 7U * dld, y7);
-          }
-        }
-        for (; r < nr; r++) {
-          const size_t ro = (size_t)(r0 + r);
-          double *dp = dst + ro * dld + (size_t)(c0 + c);
-          if (add_dst) {
-            for (int k = 0; k < 8; k++)
-              dp[k] += src[sc0 + (size_t)k * sld + ro];
-          } else {
-            for (int k = 0; k < 8; k++)
-              dp[k] = src[sc0 + (size_t)k * sld + ro];
-          }
-        }
-      }
-#endif
-      for (; c < nc; c++) {
-        const size_t sc = (size_t)(c0 + c) * sld;
-        const size_t co = (size_t)(c0 + c);
-        if (add_dst) {
-          for (int r = 0; r < nr; r++) {
-            const size_t ro = (size_t)(r0 + r);
-            dst[ro * dld + co] += src[sc + ro];
-          }
-        } else {
-          for (int r = 0; r < nr; r++) {
-            const size_t ro = (size_t)(r0 + r);
-            dst[ro * dld + co] = src[sc + ro];
-          }
-        }
-      }
-    }
-  }
-}
-
-static inline void vdw_transpose_2d_sum2_f64(
-    const int nrows, const int ncols, const double *restrict src1,
-    const double *restrict src2, const size_t sld, double *restrict dst,
-    const size_t dld) {
+static inline void vdw_transpose_2d_impl(const int nrows, const int ncols,
+                                         const double *restrict src1,
+                                         const double *restrict src2,
+                                         const size_t sld, double *restrict dst,
+                                         const size_t dld, const int add_dst) {
   for (int c0 = 0; c0 < ncols; c0 += 16) {
     const int nc = (ncols - c0 < 16) ? (ncols - c0) : 16;
     for (int r0 = 0; r0 < nrows; r0 += 16) {
@@ -1810,42 +1603,80 @@ static inline void vdw_transpose_2d_sum2_f64(
         for (; r <= nr - 8; r += 8) {
           const size_t off = sc0 + (size_t)(r0 + r);
           const double *s1 = src1 + off;
-          const double *s2 = src2 + off;
-          const __m512d v0 =
-              _mm512_add_pd(_mm512_loadu_pd(s1), _mm512_loadu_pd(s2));
-          const __m512d v1 = _mm512_add_pd(_mm512_loadu_pd(s1 + sld),
-                                           _mm512_loadu_pd(s2 + sld));
-          const __m512d v2 = _mm512_add_pd(_mm512_loadu_pd(s1 + 2U * sld),
-                                           _mm512_loadu_pd(s2 + 2U * sld));
-          const __m512d v3 = _mm512_add_pd(_mm512_loadu_pd(s1 + 3U * sld),
-                                           _mm512_loadu_pd(s2 + 3U * sld));
-          const __m512d v4 = _mm512_add_pd(_mm512_loadu_pd(s1 + 4U * sld),
-                                           _mm512_loadu_pd(s2 + 4U * sld));
-          const __m512d v5 = _mm512_add_pd(_mm512_loadu_pd(s1 + 5U * sld),
-                                           _mm512_loadu_pd(s2 + 5U * sld));
-          const __m512d v6 = _mm512_add_pd(_mm512_loadu_pd(s1 + 6U * sld),
-                                           _mm512_loadu_pd(s2 + 6U * sld));
-          const __m512d v7 = _mm512_add_pd(_mm512_loadu_pd(s1 + 7U * sld),
-                                           _mm512_loadu_pd(s2 + 7U * sld));
-          __m512d y0, y1, y2, y3, y4, y5, y6, y7;
-          vdw_transpose_8x8_pd(v0, v1, v2, v3, v4, v5, v6, v7, &y0, &y1, &y2,
-                               &y3, &y4, &y5, &y6, &y7);
+          __m512d v0, v1, v2, v3, v4, v5, v6, v7;
+          if (src2 != NULL) {
+            const double *s2 = src2 + off;
+            v0 = _mm512_add_pd(_mm512_loadu_pd(s1), _mm512_loadu_pd(s2));
+            v1 = _mm512_add_pd(_mm512_loadu_pd(s1 + sld),
+                               _mm512_loadu_pd(s2 + sld));
+            v2 = _mm512_add_pd(_mm512_loadu_pd(s1 + 2U * sld),
+                               _mm512_loadu_pd(s2 + 2U * sld));
+            v3 = _mm512_add_pd(_mm512_loadu_pd(s1 + 3U * sld),
+                               _mm512_loadu_pd(s2 + 3U * sld));
+            v4 = _mm512_add_pd(_mm512_loadu_pd(s1 + 4U * sld),
+                               _mm512_loadu_pd(s2 + 4U * sld));
+            v5 = _mm512_add_pd(_mm512_loadu_pd(s1 + 5U * sld),
+                               _mm512_loadu_pd(s2 + 5U * sld));
+            v6 = _mm512_add_pd(_mm512_loadu_pd(s1 + 6U * sld),
+                               _mm512_loadu_pd(s2 + 6U * sld));
+            v7 = _mm512_add_pd(_mm512_loadu_pd(s1 + 7U * sld),
+                               _mm512_loadu_pd(s2 + 7U * sld));
+          } else {
+            v0 = _mm512_loadu_pd(s1);
+            v1 = _mm512_loadu_pd(s1 + sld);
+            v2 = _mm512_loadu_pd(s1 + 2U * sld);
+            v3 = _mm512_loadu_pd(s1 + 3U * sld);
+            v4 = _mm512_loadu_pd(s1 + 4U * sld);
+            v5 = _mm512_loadu_pd(s1 + 5U * sld);
+            v6 = _mm512_loadu_pd(s1 + 6U * sld);
+            v7 = _mm512_loadu_pd(s1 + 7U * sld);
+          }
+          cp2k_transpose_8x8_zmm(&v0, &v1, &v2, &v3, &v4, &v5, &v6, &v7);
           double *dp = dst + (size_t)(r0 + r) * dld + (size_t)(c0 + c);
-          _mm512_storeu_pd(dp, y0);
-          _mm512_storeu_pd(dp + dld, y1);
-          _mm512_storeu_pd(dp + 2U * dld, y2);
-          _mm512_storeu_pd(dp + 3U * dld, y3);
-          _mm512_storeu_pd(dp + 4U * dld, y4);
-          _mm512_storeu_pd(dp + 5U * dld, y5);
-          _mm512_storeu_pd(dp + 6U * dld, y6);
-          _mm512_storeu_pd(dp + 7U * dld, y7);
+          if (add_dst) {
+            _mm512_storeu_pd(dp, _mm512_add_pd(_mm512_loadu_pd(dp), v0));
+            _mm512_storeu_pd(dp + dld,
+                             _mm512_add_pd(_mm512_loadu_pd(dp + dld), v1));
+            _mm512_storeu_pd(
+                dp + 2U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 2U * dld), v2));
+            _mm512_storeu_pd(
+                dp + 3U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 3U * dld), v3));
+            _mm512_storeu_pd(
+                dp + 4U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 4U * dld), v4));
+            _mm512_storeu_pd(
+                dp + 5U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 5U * dld), v5));
+            _mm512_storeu_pd(
+                dp + 6U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 6U * dld), v6));
+            _mm512_storeu_pd(
+                dp + 7U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 7U * dld), v7));
+          } else {
+            _mm512_storeu_pd(dp, v0);
+            _mm512_storeu_pd(dp + dld, v1);
+            _mm512_storeu_pd(dp + 2U * dld, v2);
+            _mm512_storeu_pd(dp + 3U * dld, v3);
+            _mm512_storeu_pd(dp + 4U * dld, v4);
+            _mm512_storeu_pd(dp + 5U * dld, v5);
+            _mm512_storeu_pd(dp + 6U * dld, v6);
+            _mm512_storeu_pd(dp + 7U * dld, v7);
+          }
         }
         for (; r < nr; r++) {
           const size_t ro = (size_t)(r0 + r);
           double *dp = dst + ro * dld + (size_t)(c0 + c);
           for (int k = 0; k < 8; k++) {
             const size_t idx = sc0 + (size_t)k * sld + ro;
-            dp[k] = src1[idx] + src2[idx];
+            const double val =
+                (src2 != NULL) ? (src1[idx] + src2[idx]) : src1[idx];
+            if (add_dst)
+              dp[k] += val;
+            else
+              dp[k] = val;
           }
         }
       }
@@ -1855,27 +1686,49 @@ static inline void vdw_transpose_2d_sum2_f64(
         const size_t co = (size_t)(c0 + c);
         for (int r = 0; r < nr; r++) {
           const size_t ro = (size_t)(r0 + r);
-          dst[ro * dld + co] = src1[sc + ro] + src2[sc + ro];
+          const double val =
+              (src2 != NULL) ? (src1[sc + ro] + src2[sc + ro]) : src1[sc + ro];
+          if (add_dst)
+            dst[ro * dld + co] += val;
+          else
+            dst[ro * dld + co] = val;
         }
       }
     }
   }
 }
 
-void cp2k_vdw_transpose_xyz_to_zyx(const int nx_loc, const int ny, const int nz,
-                                   const double *restrict src_xyz,
-                                   double *restrict dst_zyx) {
+static inline void vdw_transpose_3d_driver(const int nx_loc, const int ny,
+                                           const int nz,
+                                           const double *restrict src1,
+                                           const double *restrict src2,
+                                           double *restrict dst,
+                                           const int to_zyx,
+                                           const int add_dst) {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0)
     return;
   const size_t nxy = (size_t)nx_loc * (size_t)ny;
   const size_t nyz = (size_t)ny * (size_t)nz;
+  const int nrows = to_zyx ? nx_loc : nz;
+  const int ncols = to_zyx ? nz : nx_loc;
+  const size_t sld = to_zyx ? nxy : nyz;
+  const size_t dld = to_zyx ? nyz : nxy;
+  const size_t s_ystride = (size_t)(to_zyx ? nx_loc : nz);
+  const size_t d_ystride = (size_t)(to_zyx ? nz : nx_loc);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
 #endif
   for (int iy = 0; iy < ny; iy++) {
-    vdw_transpose_2d_f64(nx_loc, nz, src_xyz + (size_t)iy * (size_t)nx_loc, nxy,
-                         dst_zyx + (size_t)iy * (size_t)nz, nyz, 0);
+    const double *s2_y = (src2 != NULL) ? (src2 + (size_t)iy * s_ystride) : NULL;
+    vdw_transpose_2d_impl(nrows, ncols, src1 + (size_t)iy * s_ystride, s2_y,
+                          sld, dst + (size_t)iy * d_ystride, dld, add_dst);
   }
+}
+
+void cp2k_vdw_transpose_xyz_to_zyx(const int nx_loc, const int ny, const int nz,
+                                   const double *restrict src_xyz,
+                                   double *restrict dst_zyx) {
+  vdw_transpose_3d_driver(nx_loc, ny, nz, src_xyz, NULL, dst_zyx, 1, 0);
 }
 
 void cp2k_vdw_transpose_xyz_sum2_to_zyx(const int nx_loc, const int ny,
@@ -1883,69 +1736,27 @@ void cp2k_vdw_transpose_xyz_sum2_to_zyx(const int nx_loc, const int ny,
                                         const double *restrict src1_xyz,
                                         const double *restrict src2_xyz,
                                         double *restrict dst_zyx) {
-  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
-    return;
-  const size_t nxy = (size_t)nx_loc * (size_t)ny;
-  const size_t nyz = (size_t)ny * (size_t)nz;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
-#endif
-  for (int iy = 0; iy < ny; iy++) {
-    vdw_transpose_2d_sum2_f64(nx_loc, nz,
-                              src1_xyz + (size_t)iy * (size_t)nx_loc,
-                              src2_xyz + (size_t)iy * (size_t)nx_loc, nxy,
-                              dst_zyx + (size_t)iy * (size_t)nz, nyz);
-  }
+  vdw_transpose_3d_driver(nx_loc, ny, nz, src1_xyz, src2_xyz, dst_zyx, 1, 0);
 }
 
 void cp2k_vdw_transpose_xyz_add_to_zyx(const int nx_loc, const int ny,
                                        const int nz,
                                        const double *restrict src_xyz,
                                        double *restrict dst_zyx) {
-  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
-    return;
-  const size_t nxy = (size_t)nx_loc * (size_t)ny;
-  const size_t nyz = (size_t)ny * (size_t)nz;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
-#endif
-  for (int iy = 0; iy < ny; iy++) {
-    vdw_transpose_2d_f64(nx_loc, nz, src_xyz + (size_t)iy * (size_t)nx_loc, nxy,
-                         dst_zyx + (size_t)iy * (size_t)nz, nyz, 1);
-  }
+  vdw_transpose_3d_driver(nx_loc, ny, nz, src_xyz, NULL, dst_zyx, 1, 1);
 }
 
 void cp2k_vdw_transpose_zyx_to_xyz(const int nx_loc, const int ny, const int nz,
                                    const double *restrict src_zyx,
                                    double *restrict dst_xyz) {
-  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
-    return;
-  const size_t nxy = (size_t)nx_loc * (size_t)ny;
-  const size_t nyz = (size_t)ny * (size_t)nz;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
-#endif
-  for (int iy = 0; iy < ny; iy++) {
-    vdw_transpose_2d_f64(nz, nx_loc, src_zyx + (size_t)iy * (size_t)nz, nyz,
-                         dst_xyz + (size_t)iy * (size_t)nx_loc, nxy, 0);
-  }
+  vdw_transpose_3d_driver(nx_loc, ny, nz, src_zyx, NULL, dst_xyz, 0, 0);
 }
 
 void cp2k_vdw_transpose_zyx_add_to_xyz(const int nx_loc, const int ny,
                                        const int nz,
                                        const double *restrict src_zyx,
                                        double *restrict dst_xyz) {
-  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
-    return;
-  const size_t nxy = (size_t)nx_loc * (size_t)ny;
-  const size_t nyz = (size_t)ny * (size_t)nz;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
-#endif
-  for (int iy = 0; iy < ny; iy++) {
-    vdw_transpose_2d_f64(nz, nx_loc, src_zyx + (size_t)iy * (size_t)nz, nyz,
-                         dst_xyz + (size_t)iy * (size_t)nx_loc, nxy, 1);
-  }
+  vdw_transpose_3d_driver(nx_loc, ny, nz, src_zyx, NULL, dst_xyz, 0, 1);
 }
 
 void cp2k_vdw_add_out_plane(const int n, const double *restrict a,
