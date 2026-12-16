@@ -20,7 +20,8 @@ MODULE ps_implicit_types
                                               dielectric_type
    USE dirichlet_bc_types,              ONLY: dbc_release,&
                                               dirichlet_bc_p_type
-   USE kinds,                           ONLY: dp
+   USE kinds,                           ONLY: dp,&
+                                              int_8
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_r3d_rs_type
 #include "../base/base_uses.f90"
@@ -67,7 +68,7 @@ MODULE ps_implicit_types
       ! local 1D grid size for the direct vacuum solver (when dense B/Bt are omitted)
       INTEGER :: data_size = 0
       ! contiguous exact-nonzero runs + exact FP64 values per tile of B^t, for the direct vacuum solver
-      INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_ptr
+      INTEGER(KIND=int_8), DIMENSION(:), ALLOCATABLE :: B_run_ptr
       INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_start
       INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_end
       REAL(dp), DIMENSION(:), ALLOCATABLE :: B_run_vals

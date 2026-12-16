@@ -47,7 +47,9 @@ int32_t cp2k_mlir_pw_plan_ensure(
     int32_t grid_span, int32_t spherical, int32_t ngpts, const int32_t *g_hat,
     int32_t plan_style, int32_t want_half, int32_t *out_is_half);
 
-void cp2k_mlir_pw_acquire_mpi_bufs(
+void cp2k_mlir_pw_plan_release(int32_t handle);
+
+int32_t cp2k_mlir_pw_acquire_mpi_bufs(
     int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
     void **sb_buf, int64_t *sb_len, int32_t *fw_scount, int32_t *fw_sdispl,
     int32_t *fw_rcount, int32_t *fw_rdispl, int32_t *bw_scount,

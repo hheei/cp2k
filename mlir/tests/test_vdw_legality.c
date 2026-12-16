@@ -880,13 +880,16 @@ static void test_vdw_q0_bin_legality(void) {
         if (q0_eo[i] != q0[i] || fw_eo[i] != fw[i])
           fail("cp2k_mlir_vdw_q0_bin compute_bw=0 diverged from compute_bw=1");
         double rel_q0 = fabs(q0[i] - rq0) / (fabs(rq0) + 1e-30);
-        if (rel_q0 > 1e-13) {
-          fprintf(stderr, "q0_bin nqs=%d n=%d i=%d rel_q0=%.3e\n", nqs, n, i,
-                  rel_q0);
-          fail("cp2k_mlir_vdw_q0_bin q0 mismatch");
+        double rel_dr = fabs(dr[i] - rdr) / (fabs(rdr) + 1e-30);
+        double rel_dg = fabs(dg[i] - rdg) / (fabs(rdg) + 1e-30);
+        if (rel_q0 > 1e-13 || rel_dr > 1e-11 || rel_dg > 1e-11) {
+          fprintf(stderr,
+                  "q0_bin nqs=%d n=%d i=%d rel=(%.3e, %.3e, %.3e)\n", nqs, n, i,
+                  rel_q0, rel_dr, rel_dg);
+          fail("cp2k_mlir_vdw_q0_bin value/derivative mismatch");
         }
         int8_t e_fw = ref_bin8_fw(nqs, qm, q0[i]);
-        int8_t e_bw = ref_bin8_bw(nqs, qm, q0[i], dr[i], dg[i]);
+        int8_t e_bw = ref_bin8_bw(nqs, qm, q0[i], rdr, rdg);
         if (fw[i] != e_fw || bw[i] != e_bw) {
           fprintf(stderr,
                   "q0_bin nqs=%d n=%d i=%d: got (%d,%d) ref (%d,%d)\n", nqs, n,
@@ -909,7 +912,29 @@ static void test_vdw_q0_bin_legality(void) {
     }
   }
 
-  /* 3. nqs > 128 no-op guard */
+  /* 3. NaN + 63 vacuum lanes must NOT trigger all-vacuum shortcut */
+  {
+    double qm20[20], nan_rho[64], nan_g[64], nan_q0[64], nan_dr[64], nan_dg[64];
+    int8_t nan_fw[64], nan_bw[64];
+    for (int k = 0; k < 20; k++)
+      qm20[k] = (double)k * (q_cut / 19.0);
+    for (int k = 0; k < 64; k++) {
+      nan_rho[k] = 0.0;
+      nan_g[k] = 0.0;
+    }
+    nan_rho[0] = NAN;
+    cp2k_mlir_vdw_q0(64, q_cut, q_min, Z_ab, epsr, nan_rho, nan_g, nan_g, nan_g,
+                     nan_q0, nan_dr, nan_dg);
+    if (!isnan(nan_q0[0]))
+      fail("cp2k_mlir_vdw_q0 masked NaN+63 vacuum tile");
+    cp2k_mlir_vdw_q0_bin(64, 20, 1, q_cut, q_min, Z_ab, epsr, qm20,
+                         nan_rho, nan_g, nan_g, nan_g, nan_q0, nan_dr, nan_dg,
+                         nan_fw, nan_bw);
+    if (!isnan(nan_q0[0]))
+      fail("cp2k_mlir_vdw_q0_bin masked NaN+63 vacuum tile");
+  }
+
+  /* 4. nqs > 128 no-op guard */
   double qm129[129], s_rho[4] = {0.1, 0.1, 0.1, 0.1}, s_z[4] = {0};
   double s_q0[4] = {-99.0, -99.0, -99.0, -99.0};
   int8_t s_fw[4] = {77, 77, 77, 77};
@@ -1181,6 +1206,9 @@ static void test_w3_2a2_transpose_and_2ch(void) {
         for (int ix = 0; ix < x_cnt[ip]; ix++) {
           for (int r = r0; r < r0 + nb; r++) {
             size_t idx = pe_off + (size_t)ix * (size_t)pitch_loc + (size_t)r;
+            if (!isfinite(creal(sbuf_out[idx])) ||
+                !isfinite(cimag(sbuf_out[idx])))
+              fail("x_fft_bw_chunk_pe_2ch produced non-finite output");
             double _Complex rec = sbuf_out[idx] / (double)nx_tot;
             max_err = fmax(max_err, cabs(rec - sbuf[idx]));
           }

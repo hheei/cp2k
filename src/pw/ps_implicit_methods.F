@@ -1276,30 +1276,30 @@ CONTAINS
 
       REAL(dp), DIMENSION(:), INTENT(IN)                 :: tile_1d
       INTEGER, INTENT(IN)                                :: it
-      INTEGER, DIMENSION(:), INTENT(INOUT)               :: run_ptr
+      INTEGER(KIND=int_8), DIMENSION(:), INTENT(INOUT)   :: run_ptr
       INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(INOUT)  :: run_start, run_end
       REAL(dp), ALLOCATABLE, DIMENSION(:), INTENT(INOUT) :: run_vals
-      INTEGER, INTENT(INOUT)                             :: n_runs, nnz
+      INTEGER(KIND=int_8), INTENT(INOUT)                 :: n_runs, nnz
       REAL(dp), INTENT(OUT)                              :: tile_sum
 
-      INTEGER                                            :: data_size, new_cap, p, tile_nnz, &
-                                                            tile_runs
+      INTEGER                                            :: data_size, p
+      INTEGER(KIND=int_8)                                :: cur_cap, new_cap, tile_nnz, tile_runs
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: tmp_i
       LOGICAL                                            :: in_run
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: tmp_r
 
       data_size = SIZE(tile_1d)
-      run_ptr(it) = n_runs + 1
-      tile_runs = 0
-      tile_nnz = 0
+      run_ptr(it) = n_runs + 1_int_8
+      tile_runs = 0_int_8
+      tile_nnz = 0_int_8
       tile_sum = 0.0_dp
       in_run = .FALSE.
       DO p = 1, data_size
          IF (tile_1d(p) /= 0.0_dp) THEN
-            tile_nnz = tile_nnz + 1
+            tile_nnz = tile_nnz + 1_int_8
             tile_sum = tile_sum + tile_1d(p)
             IF (.NOT. in_run) THEN
-               tile_runs = tile_runs + 1
+               tile_runs = tile_runs + 1_int_8
                in_run = .TRUE.
             END IF
          ELSE
@@ -1307,19 +1307,21 @@ CONTAINS
          END IF
       END DO
 
-      IF (n_runs + tile_runs > SIZE(run_start)) THEN
-         new_cap = MAX(2*SIZE(run_start), n_runs + tile_runs, 64)
+      cur_cap = SIZE(run_start, KIND=int_8)
+      IF (n_runs + tile_runs > cur_cap) THEN
+         new_cap = MAX(2_int_8*cur_cap, n_runs + tile_runs, 64_int_8)
          ALLOCATE (tmp_i(new_cap))
-         IF (n_runs > 0) tmp_i(1:n_runs) = run_start(1:n_runs)
+         IF (n_runs > 0_int_8) tmp_i(1:n_runs) = run_start(1:n_runs)
          CALL MOVE_ALLOC(tmp_i, run_start)
          ALLOCATE (tmp_i(new_cap))
-         IF (n_runs > 0) tmp_i(1:n_runs) = run_end(1:n_runs)
+         IF (n_runs > 0_int_8) tmp_i(1:n_runs) = run_end(1:n_runs)
          CALL MOVE_ALLOC(tmp_i, run_end)
       END IF
-      IF (nnz + tile_nnz > SIZE(run_vals)) THEN
-         new_cap = MAX(2*SIZE(run_vals), nnz + tile_nnz, 256)
+      cur_cap = SIZE(run_vals, KIND=int_8)
+      IF (nnz + tile_nnz > cur_cap) THEN
+         new_cap = MAX(2_int_8*cur_cap, nnz + tile_nnz, 256_int_8)
          ALLOCATE (tmp_r(new_cap))
-         IF (nnz > 0) tmp_r(1:nnz) = run_vals(1:nnz)
+         IF (nnz > 0_int_8) tmp_r(1:nnz) = run_vals(1:nnz)
          CALL MOVE_ALLOC(tmp_r, run_vals)
       END IF
 
@@ -1327,18 +1329,18 @@ CONTAINS
       DO p = 1, data_size
          IF (tile_1d(p) /= 0.0_dp) THEN
             IF (.NOT. in_run) THEN
-               n_runs = n_runs + 1
+               n_runs = n_runs + 1_int_8
                run_start(n_runs) = p
                in_run = .TRUE.
             END IF
             run_end(n_runs) = p
-            nnz = nnz + 1
+            nnz = nnz + 1_int_8
             run_vals(nnz) = tile_1d(p)
          ELSE
             in_run = .FALSE.
          END IF
       END DO
-      run_ptr(it + 1) = n_runs + 1
+      run_ptr(it + 1) = n_runs + 1_int_8
 
    END SUBROUTINE append_sparse_B_tile
 
@@ -1354,21 +1356,21 @@ CONTAINS
 
       INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(INOUT)  :: run_start, run_end
       REAL(dp), ALLOCATABLE, DIMENSION(:), INTENT(INOUT) :: run_vals
-      INTEGER, INTENT(IN)                                :: n_runs, nnz
+      INTEGER(KIND=int_8), INTENT(IN)                    :: n_runs, nnz
 
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: tmp_i
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: tmp_r
 
       ALLOCATE (tmp_i(n_runs))
-      IF (n_runs > 0) tmp_i(1:n_runs) = run_start(1:n_runs)
+      IF (n_runs > 0_int_8) tmp_i(1:n_runs) = run_start(1:n_runs)
       CALL MOVE_ALLOC(tmp_i, run_start)
 
       ALLOCATE (tmp_i(n_runs))
-      IF (n_runs > 0) tmp_i(1:n_runs) = run_end(1:n_runs)
+      IF (n_runs > 0_int_8) tmp_i(1:n_runs) = run_end(1:n_runs)
       CALL MOVE_ALLOC(tmp_i, run_end)
 
       ALLOCATE (tmp_r(nnz))
-      IF (nnz > 0) tmp_r(1:nnz) = run_vals(1:nnz)
+      IF (nnz > 0_int_8) tmp_r(1:nnz) = run_vals(1:nnz)
       CALL MOVE_ALLOC(tmp_r, run_vals)
 
    END SUBROUTINE finalize_sparse_B_runs
@@ -1385,19 +1387,19 @@ CONTAINS
       REAL(dp), DIMENSION(:), INTENT(IN)                 :: v
       REAL(dp), DIMENSION(:), INTENT(OUT)                :: Bxv
 
-      INTEGER                                            :: it, n_tiles_tot, p, r, r_end, r_start, &
-                                                            val_idx
+      INTEGER                                            :: it, n_tiles_tot, p, r_end, r_start
+      INTEGER(KIND=int_8)                                :: r, val_idx
       REAL(dp)                                           :: acc
 
       n_tiles_tot = SIZE(Bxv)
-      val_idx = 0
+      val_idx = 0_int_8
       DO it = 1, n_tiles_tot
          acc = 0.0_dp
-         DO r = ps_implicit_env%B_run_ptr(it), ps_implicit_env%B_run_ptr(it + 1) - 1
+         DO r = ps_implicit_env%B_run_ptr(it), ps_implicit_env%B_run_ptr(it + 1) - 1_int_8
             r_start = ps_implicit_env%B_run_start(r)
             r_end = ps_implicit_env%B_run_end(r)
             DO p = r_start, r_end
-               val_idx = val_idx + 1
+               val_idx = val_idx + 1_int_8
                acc = acc + ps_implicit_env%B_run_vals(val_idx)*v(p)
             END DO
          END DO
@@ -1419,20 +1421,20 @@ CONTAINS
       REAL(dp), DIMENSION(:), INTENT(IN)                 :: lambda
       REAL(dp), DIMENSION(:), INTENT(OUT)                :: Btxlambda
 
-      INTEGER                                            :: it, n_tiles_tot, p, r, r_end, r_start, &
-                                                            val_idx
+      INTEGER                                            :: it, n_tiles_tot, p, r_end, r_start
+      INTEGER(KIND=int_8)                                :: r, val_idx
       REAL(dp)                                           :: lam
 
       Btxlambda(:) = 0.0_dp
       n_tiles_tot = SIZE(lambda)
-      val_idx = 0
+      val_idx = 0_int_8
       DO it = 1, n_tiles_tot
          lam = lambda(it)
-         DO r = ps_implicit_env%B_run_ptr(it), ps_implicit_env%B_run_ptr(it + 1) - 1
+         DO r = ps_implicit_env%B_run_ptr(it), ps_implicit_env%B_run_ptr(it + 1) - 1_int_8
             r_start = ps_implicit_env%B_run_start(r)
             r_end = ps_implicit_env%B_run_end(r)
             DO p = r_start, r_end
-               val_idx = val_idx + 1
+               val_idx = val_idx + 1_int_8
                Btxlambda(p) = Btxlambda(p) + ps_implicit_env%B_run_vals(val_idx)*lam
             END DO
          END DO
@@ -2018,8 +2020,8 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_prepare_blocks'
 
       INTEGER :: data_size, handle, i, indx1, indx2, info, j, jt, k, l, lb1, lb2, lb3, n_contacts, &
-         n_runs, n_tiles, n_tiles_tot, neumann_directions, ngpts_local, nnz, ub1, ub2, ub3, unit_nr
-      INTEGER(KIND=int_8)                                :: ngpts
+         n_tiles, n_tiles_tot, neumann_directions, ngpts_local, ub1, ub2, ub3, unit_nr
+      INTEGER(KIND=int_8)                                :: n_runs, ngpts, nnz
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: ipiv
       INTEGER, DIMENSION(2, 3)                           :: bounds, bounds_local
       INTEGER, DIMENSION(3)                              :: npts, npts_local

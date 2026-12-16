@@ -177,6 +177,12 @@ static void build_sim_grid(sim_grid_t *g, int32_t grid_id, int32_t nx,
 }
 
 static void free_sim_grid(sim_grid_t *g) {
+  for (int ip = 0; ip < NP; ip++) {
+    if (g->handles[ip] >= 0) {
+      cp2k_mlir_pw_plan_release(g->handles[ip]);
+      g->handles[ip] = -1;
+    }
+  }
   free(g->yzp);
   for (int ip = 0; ip < NP; ip++)
     free(g->g_hat[ip]);
@@ -1158,11 +1164,13 @@ static void test_pair_scatter_store(const char *label, int grid_id, int nx,
       }
       g_full.ngpts[ip] = ng_out;
       g_half.ngpts[ip] = ng_out;
+      cp2k_mlir_pw_plan_release(g_full.handles[ip]);
       g_full.handles[ip] = cp2k_mlir_pw_plan_ensure(
           (grid_id + 200) * 10 + ip, nx, ny, nz, g_full.x_cnt[ip], NP, ip,
           g_full.max_nray, g_full.yzp, g_full.nyzray, g_full.x_start,
           g_full.x_cnt, PW_FULLSPACE, 0, ng_out, g_full.g_hat[ip], 1, 0,
           &g_full.is_half[ip]);
+      cp2k_mlir_pw_plan_release(g_half.handles[ip]);
       g_half.handles[ip] = cp2k_mlir_pw_plan_ensure(
           (grid_id + 300) * 10 + ip, nx, ny, nz, g_half.x_cnt[ip], NP, ip,
           g_half.max_nray, g_half.yzp, g_half.nyzray, g_half.x_start,
@@ -1336,6 +1344,7 @@ static void test_pair_scatter_store_empty_ngpts(void) {
   build_sim_grid(&g, 25, nx, ny, nz, PW_FULLSPACE, 0, 1, 0);
   /* Rebuild rank 0 plan with ngpts = 0 while keeping its full rays intact */
   g.ngpts[0] = 0;
+  cp2k_mlir_pw_plan_release(g.handles[0]);
   g.handles[0] = cp2k_mlir_pw_plan_ensure(
       2500, nx, ny, nz, g.x_cnt[0], NP, 0, g.max_nray, g.yzp, g.nyzray,
       g.x_start, g.x_cnt, PW_FULLSPACE, 0, 0, NULL, 1, 0, &g.is_half[0]);
@@ -1564,21 +1573,72 @@ static void test_scratch_pool_and_pinning(void) {
   int32_t fsc[NP], fsd[NP], frc[NP], frd[NP], bsc[NP], bsd[NP], brc[NP],
       brd[NP];
 
-  /* Acquire Half-Z on g_big rank 0 */
-  cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 1, &rr1, &rrl1, &sb1, &sbl1,
-                                fsc, fsd, frc, frd, bsc, bsd, brc, brd);
+  /* Release non-zero rank handles so only rank-0 handles of g_big/g_small
+   * remain pinned in this single-rank pool test. */
+  for (int ip = 1; ip < NP; ip++) {
+    cp2k_mlir_pw_plan_release(g_big.handles[ip]);
+    g_big.handles[ip] = -1;
+    cp2k_mlir_pw_plan_release(g_small.handles[ip]);
+    g_small.handles[ip] = -1;
+  }
+
+  /* 0. Lookup-pin protection BEFORE acquire: LRU flood must NOT evict
+   * g_big.handles[0] even before acquire_mpi_bufs is called. */
+  int32_t pinned_h = g_big.handles[0];
+  for (int id = 600; id < 635; id++) {
+    int32_t is_h = 0;
+    int32_t h = cp2k_mlir_pw_plan_ensure(
+        id, g_small.nx, g_small.ny, g_small.nz, g_small.x_cnt[0], NP, 0,
+        g_small.max_nray, g_small.yzp, g_small.nyzray, g_small.x_start,
+        g_small.x_cnt, PW_FULLSPACE, 0, g_small.ngpts[0], g_small.g_hat[0], 1,
+        1, &is_h);
+    if (h == pinned_h || h == g_small.handles[0]) {
+      fprintf(stderr, "FAIL: LRU evicted lookup-pinned plan slot %d!\n", h);
+      exit(1);
+    }
+    if (h >= 0)
+      cp2k_mlir_pw_plan_release(h);
+  }
+
+  /* 1. Acquire Half-Z on g_big rank 0 */
+  if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 1, &rr1, &rrl1, &sb1,
+                                    &sbl1, fsc, fsd, frc, frd, bsc, bsd, brc,
+                                    brd) != 1) {
+    fprintf(stderr, "FAIL: Half-Z acquire_mpi_bufs failed\n");
+    exit(1);
+  }
   cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   int64_t full_rr_est = (int64_t)g_big.x_cnt[0] * g_big.ny * g_big.nz;
-  if (ppin != 1 || nplans_pin != 1 || prr <= 0 || prr >= full_rr_est ||
+  if (ppin != 1 || nplans_pin != 2 || prr <= 0 || prr >= full_rr_est ||
       paux != 0) {
     fprintf(stderr,
             "FAIL: Half-Z right-sizing failed (prr=%lld full_est=%lld "
-            "paux=%lld ppin=%d)\n",
-            (long long)prr, (long long)full_rr_est, (long long)paux, ppin);
+            "paux=%lld ppin=%d nplans_pin=%d)\n",
+            (long long)prr, (long long)full_rr_est, (long long)paux, ppin,
+            nplans_pin);
     exit(1);
   }
   int64_t half_rr_cap = prr;
   int64_t half_sb_cap = psb;
+
+  /* 1b. Nested same-handle acquisition (Half-Z -> Full-Z) MUST be rejected
+   * cleanly without sharing or underrunning live Half-Z buffers. */
+  void *rr_nest = (void *)0x1, *sb_nest = (void *)0x1;
+  int64_t rrl_nest = -1, sbl_nest = -1;
+  int32_t nest_rc = cp2k_mlir_pw_acquire_mpi_bufs(
+      g_big.handles[0], 0, &rr_nest, &rrl_nest, &sb_nest, &sbl_nest, fsc, fsd,
+      frc, frd, bsc, bsd, brc, brd);
+  if (nest_rc != 0 || rr_nest != NULL || sb_nest != NULL || rrl_nest != 0 ||
+      sbl_nest != 0) {
+    fprintf(stderr,
+            "FAIL: nested same-handle Half-Z->Full-Z acquire was not rejected "
+            "(rc=%d)\n",
+            nest_rc);
+    exit(1);
+  }
+  /* Live Half-Z buffers must remain intact & writable under ASan */
+  memset(rr1, 0, (size_t)rrl1 * sizeof(fftw_complex));
+  memset(sb1, 0, (size_t)sbl1 * sizeof(fftw_complex));
 
   /* Trigger aux_buf (gin_half / z_rays shared) while pinned */
   double *dummy_c1d = (double *)calloc(
@@ -1593,9 +1653,14 @@ static void test_scratch_pool_and_pinning(void) {
   }
   free(dummy_c1d);
 
-  /* 2. Nested/re-entrant borrow fallback on g_small while g_big holds pool */
-  cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2, &sbl2,
-                                fsc, fsd, frc, frd, bsc, bsd, brc, brd);
+  /* 2. Concurrent different-handle borrow fallback on g_small while g_big
+   * holds pool */
+  if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2,
+                                    &sbl2, fsc, fsd, frc, frd, bsc, bsd, brc,
+                                    brd) != 1) {
+    fprintf(stderr, "FAIL: different-handle nested borrow failed\n");
+    exit(1);
+  }
   if (rr2 == NULL || sb2 == NULL || rr2 == rr1 || sb2 == sb1) {
     fprintf(stderr, "FAIL: nested borrow did not fall back to private buf\n");
     exit(1);
@@ -1609,23 +1674,33 @@ static void test_scratch_pool_and_pinning(void) {
   cp2k_mlir_pw_release_mpi_bufs(g_small.handles[0]);
   cp2k_mlir_pw_release_mpi_bufs(g_big.handles[0]);
   cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
-  if (ppin != 0 || nplans_pin != 0) {
-    fprintf(stderr, "FAIL: pool/plans not unpinned after release\n");
+  if (ppin != 0 || nplans_pin != 2) {
+    fprintf(stderr, "FAIL: pool not unpinned after buffer release\n");
     exit(1);
   }
 
   /* 3. Multi-grid scratch sharing: g_small now borrows exact same pool bufs */
-  cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2, &sbl2,
-                                fsc, fsd, frc, frd, bsc, bsd, brc, brd);
+  if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2,
+                                    &sbl2, fsc, fsd, frc, frd, bsc, bsd, brc,
+                                    brd) != 1) {
+    fprintf(stderr, "FAIL: g_small acquire failed\n");
+    exit(1);
+  }
   if (rr2 != rr1 || sb2 != sb1) {
     fprintf(stderr, "FAIL: g_small did not reuse shared pool buffers\n");
     exit(1);
   }
   cp2k_mlir_pw_release_mpi_bufs(g_small.handles[0]);
+  cp2k_mlir_pw_plan_release(g_small.handles[0]);
+  g_small.handles[0] = -1;
 
   /* 4. On-demand Full-Z growth when use_half=0 requested on g_big */
-  cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 0, &rr1, &rrl1, &sb1, &sbl1,
-                                fsc, fsd, frc, frd, bsc, bsd, brc, brd);
+  if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 0, &rr1, &rrl1, &sb1,
+                                    &sbl1, fsc, fsd, frc, frd, bsc, bsd, brc,
+                                    brd) != 1) {
+    fprintf(stderr, "FAIL: Full-Z acquire failed\n");
+    exit(1);
+  }
   cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (prr <= half_rr_cap || psb <= half_sb_cap) {
     fprintf(stderr,
@@ -1635,21 +1710,7 @@ static void test_scratch_pool_and_pinning(void) {
     exit(1);
   }
 
-  /* 5. LRU eviction must NEVER evict pinned g_big.handles[0] */
-  int32_t pinned_h = g_big.handles[0];
-  for (int id = 600; id < 635; id++) {
-    int32_t is_h = 0;
-    int32_t h = cp2k_mlir_pw_plan_ensure(
-        id, g_small.nx, g_small.ny, g_small.nz, g_small.x_cnt[0], NP, 0,
-        g_small.max_nray, g_small.yzp, g_small.nyzray, g_small.x_start,
-        g_small.x_cnt, PW_FULLSPACE, 0, g_small.ngpts[0], g_small.g_hat[0], 1,
-        1, &is_h);
-    if (h == pinned_h) {
-      fprintf(stderr, "FAIL: LRU evicted pinned plan slot %d!\n", pinned_h);
-      exit(1);
-    }
-  }
-  /* Re-lookup g_big.handles[0]: must still hit exact same slot */
+  /* 5. Re-lookup g_big.handles[0]: must still hit exact same slot */
   int32_t is_h_chk = 0;
   int32_t h_chk = cp2k_mlir_pw_plan_ensure(
       5010, g_big.nx, g_big.ny, g_big.nz, g_big.x_cnt[0], NP, 0, g_big.max_nray,
@@ -1660,6 +1721,7 @@ static void test_scratch_pool_and_pinning(void) {
             h_chk, pinned_h);
     exit(1);
   }
+  cp2k_mlir_pw_plan_release(h_chk);
 
   /* 6. pw_plan_clear (finalize) safety while pinned: deferred free on release */
   cp2k_mlir_pw_finalize();
@@ -1672,6 +1734,8 @@ static void test_scratch_pool_and_pinning(void) {
     exit(1);
   }
   cp2k_mlir_pw_release_mpi_bufs(pinned_h);
+  cp2k_mlir_pw_plan_release(pinned_h);
+  g_big.handles[0] = -1;
   cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (ppin != 0 || nplans_pin != 0 || prr != 0 || psb != 0 || paux != 0) {
     fprintf(stderr,
@@ -1764,6 +1828,12 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
       for (int ip = 0; ip < NP; ip++) {
         size_t rsz = (size_t)g_full.x_cnt[ip] * (size_t)ny * (size_t)nz;
         for (size_t k = 0; k < rsz; k++) {
+          if (!isfinite(da_h[d][ip][k]) || !isfinite(db_h[d][ip][k]) ||
+              !isfinite(da_f[d][ip][k]) || !isfinite(db_f[d][ip][k])) {
+            fprintf(stderr, "FAIL: non-finite UKS grad at d=%d ip=%d k=%zu\n",
+                    d, ip, k);
+            exit(1);
+          }
           double ea = fabs(da_h[d][ip][k] - da_f[d][ip][k]);
           double eb = fabs(db_h[d][ip][k] - db_f[d][ip][k]);
           if (ea > max_err) max_err = ea;
@@ -1813,6 +1883,7 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
   double dummy_c[2] = {0.0, 0.0};
   cp2k_mlir_pw_r3d_scatter_store(h_empty, dummy_c);
   cp2k_mlir_pw_ray_derive_x_bw_rks(h_empty, 0, 0.5, 8);
+  cp2k_mlir_pw_plan_release(h_empty);
   free_sim_grid(&g_e);
   printf("[UKS Half-Z ngpts==0 && nrays_half>0  ] ASan-clean PASS\n");
 }

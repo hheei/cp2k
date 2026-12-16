@@ -42,6 +42,7 @@ from mlir_ir import (
 )
 from mlir_math_ops import ScalarMathBuilder
 from registry import TILE
+from schedules import TARGETS, TargetSpec
 
 # ---------------------------------------------------------------------------
 # PBE / PW92 Physical Constants (matching src/xc/xc_pbe.F)
@@ -346,7 +347,7 @@ def _emit_pbe_lda_tile(*, need_deriv: bool) -> None:
         func.ReturnOp(emit_generic_1d([rho_in, ndrho_in, s1[3]], list(s1[:3]), _stage2_ex, role="mem_consumer"))
 
 
-def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
+def _emit_pbe_lsd_tile(*, need_deriv: bool, is_gpu: bool = False) -> None:
     t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
     n_out = 6 if need_deriv else 1
     tag = "d1" if need_deriv else "d0"
@@ -355,7 +356,10 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
     c_fpp0_inv = (9.0 / 8.0) / f_denom_inv
 
     with emit_func(
-        f"xc_pbe_lsd_{tag}_tile{TILE}", args, [t] * n_out, pattern="mem_staged"
+        f"xc_pbe_lsd_{tag}_tile{TILE}",
+        args,
+        [t] * n_out,
+        pattern="mem_producer_consumer" if is_gpu else "mem_staged",
     ) as (entry, a):
         rhoa_in, rhob_in, ndrho_in, ndrhoa_in, ndrhob_in = a[:5]
         eps_rho, kappa, beta, mu, scale_ex, scale_ec = a[5:11]
@@ -387,10 +391,6 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
                 return [r13, ec0, ec1, alc]
             assert dec0_drs is not None and dec1_drs is not None and dalc_drs is not None
             return [r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs]
-
-        n_s1 = 7 if need_deriv else 4
-        s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(n_s1)]
-        s1_res = emit_generic_1d([rhoa_in, rhob_in], s1_init, _stage1_pw, role="mem_stage")
 
         # Stage 2: PW92 spin-interp + PBE correlation H -> accumulate into outs & save ra13, rb13
         def _stage2_corr(*vals: ir.Value) -> List[ir.Value]:
@@ -527,16 +527,6 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
                 rb13,
             ]
 
-        ra13_init = tensor.EmptyOp([TILE], f64()).result
-        rb13_init = tensor.EmptyOp([TILE], f64()).result
-        s2_outs = ([outs[0], outs[1], outs[2], outs[3]] if need_deriv else [outs[0]]) + [ra13_init, rb13_init]
-        s2_res = emit_generic_1d(
-            [rhoa_in, rhob_in, ndrho_in] + list(s1_res),
-            s2_outs,
-            _stage2_corr,
-            role="mem_stage",
-        )
-
         # Stage 3: PBE exchange spin-a & spin-b (reuses ra13, rb13; 0 cbrt_pos)
         def _stage3_ex(*vals: ir.Value) -> List[ir.Value]:
             rhoa, rhob, ndrhoa, ndrhob, ra13, rb13 = vals[:6]
@@ -562,6 +552,47 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
                 b.add(oe[4], b.select(active, b.mul(scale_ex, end_xb), b.fc(0.0))),
             ]
 
+        if is_gpu:
+            def _gpu_body(*vals: ir.Value) -> List[ir.Value]:
+                rhoa, rhob, ndrho, ndrhoa, ndrhob = vals[:5]
+                oe = vals[5:]
+                s1_v = _stage1_pw(rhoa, rhob)
+                if need_deriv:
+                    s2_v = _stage2_corr(
+                        rhoa, rhob, ndrho, *s1_v, oe[0], oe[1], oe[2], oe[3], b.fc(0.0), b.fc(0.0)
+                    )
+                    s3_v = _stage3_ex(
+                        rhoa, rhob, ndrhoa, ndrhob, s2_v[4], s2_v[5],
+                        s2_v[0], s2_v[1], s2_v[2], oe[4], oe[5],
+                    )
+                    return [s3_v[0], s3_v[1], s3_v[2], s2_v[3], s3_v[3], s3_v[4]]
+                s2_v = _stage2_corr(rhoa, rhob, ndrho, *s1_v, oe[0], b.fc(0.0), b.fc(0.0))
+                return _stage3_ex(rhoa, rhob, ndrhoa, ndrhob, s2_v[1], s2_v[2], s2_v[0])
+
+            func.ReturnOp(
+                emit_generic_1d(
+                    [rhoa_in, rhob_in, ndrho_in, ndrhoa_in, ndrhob_in],
+                    outs,
+                    _gpu_body,
+                    role="mem_consumer",
+                )
+            )
+            return
+
+        n_s1 = 7 if need_deriv else 4
+        s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(n_s1)]
+        s1_res = emit_generic_1d([rhoa_in, rhob_in], s1_init, _stage1_pw, role="mem_stage")
+
+        ra13_init = tensor.EmptyOp([TILE], f64()).result
+        rb13_init = tensor.EmptyOp([TILE], f64()).result
+        s2_outs = ([outs[0], outs[1], outs[2], outs[3]] if need_deriv else [outs[0]]) + [ra13_init, rb13_init]
+        s2_res = emit_generic_1d(
+            [rhoa_in, rhob_in, ndrho_in] + list(s1_res),
+            s2_outs,
+            _stage2_corr,
+            role="mem_stage",
+        )
+
         if need_deriv:
             s3_res = emit_generic_1d(
                 [rhoa_in, rhob_in, ndrhoa_in, ndrhob_in, s2_res[4], s2_res[5]],
@@ -580,11 +611,12 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool) -> None:
             func.ReturnOp(s3_res)
 
 
-def build_xc_pbe_kernels() -> None:
+def build_xc_pbe_kernels(target: TargetSpec = TARGETS["x86_avx512"]) -> None:
+    is_gpu = target.kind == "gpu"
     _emit_pbe_lda_tile(need_deriv=True)
     _emit_pbe_lda_tile(need_deriv=False)
-    _emit_pbe_lsd_tile(need_deriv=True)
-    _emit_pbe_lsd_tile(need_deriv=False)
+    _emit_pbe_lsd_tile(need_deriv=True, is_gpu=is_gpu)
+    _emit_pbe_lsd_tile(need_deriv=False, is_gpu=is_gpu)
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"xc_pbe_kernels": build_xc_pbe_kernels}

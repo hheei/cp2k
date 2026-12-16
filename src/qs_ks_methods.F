@@ -871,21 +871,30 @@ CONTAINS
       IF (.NOT. just_energy) THEN
          IF (calculate_forces) THEN
             ! Getting nuclear force contribution from the core charge density
-            IF ((poisson_env%parameters%solver == pw_poisson_implicit) .AND. &
-                poisson_env%parameters%has_dielectric .AND. &
-                ASSOCIATED(poisson_env%implicit_env%v_eps) .AND. &
-                (poisson_env%parameters%dielectric_params%dielec_core_correction)) THEN
-               BLOCK
-                  TYPE(pw_r3d_rs_type) :: v_minus_veps
-                  CALL auxbas_pw_pool%create_pw(v_minus_veps)
-                  CALL pw_copy(v_hartree_rspace, v_minus_veps)
-                  CALL pw_axpy(poisson_env%implicit_env%v_eps, v_minus_veps, -v_hartree_rspace%pw_grid%dvol)
-                  CALL integrate_v_core_rspace(v_minus_veps, qs_env)
-                  CALL auxbas_pw_pool%give_back_pw(v_minus_veps)
-               END BLOCK
-            ELSE
-               CALL integrate_v_core_rspace(v_hartree_rspace, qs_env)
-            END IF
+            BLOCK
+               LOGICAL :: use_dielec_core_corr
+               use_dielec_core_corr = .FALSE.
+               IF (poisson_env%parameters%solver == pw_poisson_implicit) THEN
+                  IF (poisson_env%parameters%has_dielectric .AND. &
+                      poisson_env%parameters%dielectric_params%dielec_core_correction) THEN
+                     IF (ASSOCIATED(poisson_env%implicit_env)) THEN
+                        use_dielec_core_corr = ASSOCIATED(poisson_env%implicit_env%v_eps)
+                     END IF
+                  END IF
+               END IF
+               IF (use_dielec_core_corr) THEN
+                  BLOCK
+                     TYPE(pw_r3d_rs_type) :: v_minus_veps
+                     CALL auxbas_pw_pool%create_pw(v_minus_veps)
+                     CALL pw_copy(v_hartree_rspace, v_minus_veps)
+                     CALL pw_axpy(poisson_env%implicit_env%v_eps, v_minus_veps, -v_hartree_rspace%pw_grid%dvol)
+                     CALL integrate_v_core_rspace(v_minus_veps, qs_env)
+                     CALL auxbas_pw_pool%give_back_pw(v_minus_veps)
+                  END BLOCK
+               ELSE
+                  CALL integrate_v_core_rspace(v_hartree_rspace, qs_env)
+               END IF
+            END BLOCK
          END IF
 
          IF (.NOT. do_hfx) THEN

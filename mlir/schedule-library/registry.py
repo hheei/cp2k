@@ -138,6 +138,7 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "xc_pbe_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="xc_pbe_kernels_mlir.o",
         generator="gen_pbe_payloads", builder_fn="build_xc_pbe_kernels",
+        target_aware=True,
         uses_math_ops=True,
         integrated_path="src/xc/xc_pbe_driver.cpp (CP2K_MLIR_XC)",
         integrated_targets=("cpu",),

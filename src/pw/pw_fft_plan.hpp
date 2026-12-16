@@ -67,7 +67,7 @@ public:
     len_ = 0;
   }
 
-  void allocate(size_t count, bool zero = false) noexcept {
+  bool allocate(size_t count, bool zero = false) noexcept {
     reset();
     const size_t n = count > 0 ? count : 1;
     const size_t bytes = n * sizeof(T);
@@ -75,18 +75,20 @@ public:
     if (!ptr_) {
       cp2k::hpc::report_alloc_failure(cp2k::hpc::MemTag::PwFft, bytes);
       len_ = 0;
-      return;
+      return false;
     }
     len_ = count;
     alloc_bytes_ = bytes;
     cp2k::hpc::runtime_diag().record_alloc(cp2k::hpc::MemTag::PwFft, bytes);
     if (zero)
       std::memset(ptr_, 0, bytes);
+    return true;
   }
 
-  void ensure(size_t count, bool zero = false) noexcept {
+  bool ensure(size_t count, bool zero = false) noexcept {
     if (!ptr_ || len_ < count)
-      allocate(count, zero);
+      return allocate(count, zero);
+    return true;
   }
 
   T *data() noexcept { return ptr_; }
@@ -199,6 +201,7 @@ struct PwPlan {
 
   /* Active scratch binding (borrowed from PwScratchPool or private fallback) */
   int32_t pin_count = 0;
+  bool buf_leased = false;
   bool using_pool = false;
   bool retired = false;
   fftw_complex *rr_ptr = nullptr;
@@ -218,7 +221,7 @@ struct PwPlan {
     return reinterpret_cast<double *>(aux_ptr);
   }
   bool has_aux() const noexcept { return aux_ptr != nullptr; }
-  void ensure_aux(size_t need) noexcept;
+  bool ensure_aux(size_t need) noexcept;
 
   /* Ray-plane linear index tables */
   std::vector<int32_t> full_lin, full_lin_off, full_tile_off;
@@ -265,12 +268,14 @@ public:
 
   PwPlan &get(int32_t handle) noexcept { return plans_[handle]; }
 
-  void acquire_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
-                        int64_t *rr_len, void **sb_buf, int64_t *sb_len,
-                        int32_t *fw_scount, int32_t *fw_sdispl,
-                        int32_t *fw_rcount, int32_t *fw_rdispl,
-                        int32_t *bw_scount, int32_t *bw_sdispl,
-                        int32_t *bw_rcount, int32_t *bw_rdispl) noexcept;
+  void release_plan(int32_t handle) noexcept;
+
+  int32_t acquire_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
+                           int64_t *rr_len, void **sb_buf, int64_t *sb_len,
+                           int32_t *fw_scount, int32_t *fw_sdispl,
+                           int32_t *fw_rcount, int32_t *fw_rdispl,
+                           int32_t *bw_scount, int32_t *bw_sdispl,
+                           int32_t *bw_rcount, int32_t *bw_rdispl) noexcept;
 
   void release_mpi_bufs(int32_t handle) noexcept;
 
@@ -280,7 +285,7 @@ public:
                     int32_t *fw_rdispl, int32_t *bw_scount, int32_t *bw_sdispl,
                     int32_t *bw_rcount, int32_t *bw_rdispl) noexcept;
 
-  void ensure_aux(PwPlan &p, size_t need) noexcept;
+  bool ensure_aux(PwPlan &p, size_t need) noexcept;
 
   void get_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
                          int64_t *pool_aux_cap, int32_t *pool_pinned,

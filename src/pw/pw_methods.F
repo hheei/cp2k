@@ -24,12 +24,20 @@
 ! **************************************************************************************************
 MODULE pw_methods
    #:include "pw_types.fypp"
-   USE ISO_C_BINDING, ONLY: C_DOUBLE, &
+#if defined(__MLIR)
+   USE ISO_C_BINDING, ONLY: C_ASSOCIATED, &
+                            C_DOUBLE, &
                             C_DOUBLE_COMPLEX, &
                             C_F_POINTER, &
                             C_INT, &
                             C_INT64_T, &
                             C_PTR
+#else
+   USE ISO_C_BINDING, ONLY: C_DOUBLE, &
+                            C_DOUBLE_COMPLEX, &
+                            C_INT, &
+                            C_INT64_T
+#endif
    USE cp_log_handling, ONLY: cp_logger_get_default_io_unit, &
                               cp_to_string
    USE fft_tools, ONLY: BWFFT, &
@@ -100,6 +108,7 @@ MODULE pw_methods
 #if defined(__MLIR)
    TYPE :: pw_mlir_mpi_ctx_t
       INTEGER(KIND=C_INT)                                :: plan_h = -1_C_INT
+      LOGICAL                                            :: buf_bound = .FALSE.
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER :: rr_f => NULL(), sb_f => NULL()
       INTEGER(KIND=C_INT), ALLOCATABLE, DIMENSION(:)      :: bw_rc, bw_rd, bw_sc, bw_sd, &
                                                              fw_rc, fw_rd, fw_sc, fw_sd
@@ -166,9 +175,14 @@ MODULE pw_methods
          INTEGER(KIND=C_INT), INTENT(OUT)                   :: out_is_half
          INTEGER(KIND=C_INT)                                :: handle
       END FUNCTION cp2k_mlir_pw_plan_ensure
-      SUBROUTINE cp2k_mlir_pw_acquire_mpi_bufs(handle, use_half, rr_buf, rr_len, sb_buf, sb_len, &
-                                               fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, &
-                                               bw_rd) &
+      SUBROUTINE cp2k_mlir_pw_plan_release(handle) &
+         BIND(C, name="cp2k_mlir_pw_plan_release")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+      END SUBROUTINE cp2k_mlir_pw_plan_release
+      FUNCTION cp2k_mlir_pw_acquire_mpi_bufs(handle, use_half, rr_buf, rr_len, sb_buf, sb_len, &
+                                             fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, &
+                                             bw_rd) RESULT(ok) &
          BIND(C, name="cp2k_mlir_pw_acquire_mpi_bufs")
          IMPORT :: C_INT, C_INT64_T, C_PTR
          INTEGER(KIND=C_INT), VALUE                         :: handle, use_half
@@ -176,7 +190,8 @@ MODULE pw_methods
          INTEGER(KIND=C_INT64_T), INTENT(OUT)               :: rr_len, sb_len
          INTEGER(KIND=C_INT), DIMENSION(*), INTENT(OUT)     :: fw_sc, fw_sd, fw_rc, fw_rd
          INTEGER(KIND=C_INT), DIMENSION(*), INTENT(OUT)     :: bw_sc, bw_sd, bw_rc, bw_rd
-      END SUBROUTINE cp2k_mlir_pw_acquire_mpi_bufs
+         INTEGER(KIND=C_INT)                                :: ok
+      END FUNCTION cp2k_mlir_pw_acquire_mpi_bufs
       SUBROUTINE cp2k_mlir_pw_release_mpi_bufs(handle) &
          BIND(C, name="cp2k_mlir_pw_release_mpi_bufs")
          IMPORT :: C_INT
@@ -3180,36 +3195,63 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Bind persistent C++ MPI buffers and Alltoallv count/displacement tables for a PW plan.
 ! **************************************************************************************************
-                  SUBROUTINE pw_mlir_mpi_bind(plan_h, use_half, np, ctx)
+                  SUBROUTINE pw_mlir_mpi_bind(plan_h, use_half, pw_grid, ctx, ok, allow_bind)
                      INTEGER(KIND=C_INT), INTENT(IN)                    :: plan_h, use_half
-                     INTEGER, INTENT(IN)                                :: np
+                     TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
                      TYPE(pw_mlir_mpi_ctx_t), INTENT(OUT)               :: ctx
+                     LOGICAL, INTENT(OUT)                               :: ok
+                     LOGICAL, INTENT(IN), OPTIONAL                      :: allow_bind
 
+                     INTEGER                                            :: np, ok_i
+                     INTEGER(KIND=C_INT)                                :: rc
                      INTEGER(KIND=C_INT64_T)                            :: rr_len, sb_len
+                     LOGICAL                                            :: do_bind, local_ok
                      TYPE(C_PTR)                                        :: rr_ptr, sb_ptr
 
-                     ALLOCATE (ctx%fw_sc(0:np - 1), ctx%fw_sd(0:np - 1), &
-                               ctx%fw_rc(0:np - 1), ctx%fw_rd(0:np - 1), &
-                               ctx%bw_sc(0:np - 1), ctx%bw_sd(0:np - 1), &
-                               ctx%bw_rc(0:np - 1), ctx%bw_rd(0:np - 1))
+                     np = pw_grid%para%group%num_pe
                      ctx%plan_h = plan_h
-                     CALL cp2k_mlir_pw_acquire_mpi_bufs(plan_h, use_half, rr_ptr, rr_len, &
-                                                        sb_ptr, sb_len, &
-                                                        ctx%fw_sc, ctx%fw_sd, ctx%fw_rc, ctx%fw_rd, &
-                                                        ctx%bw_sc, ctx%bw_sd, ctx%bw_rc, ctx%bw_rd)
-                     CALL C_F_POINTER(rr_ptr, ctx%rr_f, [rr_len])
-                     CALL C_F_POINTER(sb_ptr, ctx%sb_f, [sb_len])
+                     ctx%buf_bound = .FALSE.
+                     do_bind = (plan_h >= 0_C_INT)
+                     IF (PRESENT(allow_bind)) do_bind = do_bind .AND. allow_bind
+                     local_ok = .FALSE.
+                     IF (do_bind) THEN
+                        ALLOCATE (ctx%fw_sc(0:np - 1), ctx%fw_sd(0:np - 1), &
+                                  ctx%fw_rc(0:np - 1), ctx%fw_rd(0:np - 1), &
+                                  ctx%bw_sc(0:np - 1), ctx%bw_sd(0:np - 1), &
+                                  ctx%bw_rc(0:np - 1), ctx%bw_rd(0:np - 1))
+                        rc = cp2k_mlir_pw_acquire_mpi_bufs(plan_h, use_half, rr_ptr, rr_len, &
+                                                           sb_ptr, sb_len, &
+                                                           ctx%fw_sc, ctx%fw_sd, ctx%fw_rc, ctx%fw_rd, &
+                                                           ctx%bw_sc, ctx%bw_sd, ctx%bw_rc, ctx%bw_rd)
+                        local_ok = (rc /= 0_C_INT .AND. C_ASSOCIATED(rr_ptr) .AND. &
+                                    C_ASSOCIATED(sb_ptr) .AND. rr_len > 0_C_INT64_T .AND. &
+                                    sb_len > 0_C_INT64_T)
+                        IF (local_ok) ctx%buf_bound = .TRUE.
+                     END IF
+                     ok_i = MERGE(1, 0, local_ok)
+                     CALL pw_grid%para%group%min(ok_i)
+                     ok = (ok_i == 1)
+                     IF (ok) THEN
+                        CALL C_F_POINTER(rr_ptr, ctx%rr_f, [rr_len])
+                        CALL C_F_POINTER(sb_ptr, ctx%sb_f, [sb_len])
+                     ELSE
+                        CALL pw_mlir_mpi_release(ctx)
+                     END IF
                   END SUBROUTINE pw_mlir_mpi_bind
 
 ! **************************************************************************************************
-!> \brief Release Alltoallv metadata tables owned by a pw_mlir_mpi_ctx_t.
+!> \brief Release Alltoallv metadata tables and plan pin owned by a pw_mlir_mpi_ctx_t.
 ! **************************************************************************************************
                   SUBROUTINE pw_mlir_mpi_release(ctx)
                      TYPE(pw_mlir_mpi_ctx_t), INTENT(INOUT)             :: ctx
 
                      NULLIFY (ctx%rr_f, ctx%sb_f)
-                     IF (ctx%plan_h >= 0_C_INT) THEN
+                     IF (ctx%buf_bound .AND. ctx%plan_h >= 0_C_INT) THEN
                         CALL cp2k_mlir_pw_release_mpi_bufs(ctx%plan_h)
+                        ctx%buf_bound = .FALSE.
+                     END IF
+                     IF (ctx%plan_h >= 0_C_INT) THEN
+                        CALL cp2k_mlir_pw_plan_release(ctx%plan_h)
                         ctx%plan_h = -1_C_INT
                      END IF
                      IF (ALLOCATED(ctx%fw_sc)) THEN
@@ -3237,15 +3279,16 @@ CONTAINS
                      INTEGER(KIND=C_INT)                                :: is_half, plan_h
                      REAL(KIND=dp)                                      :: norm
                      REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
+                     LOGICAL                                            :: bind_ok
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
 
                      done = .FALSE.
                      IF (SIZE(r3d, 2) /= pw_grid%npts(2) .OR. SIZE(r3d, 3) /= pw_grid%npts(3)) RETURN
                      plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
-                     IF (plan_h < 0_C_INT) RETURN
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, pw_grid, mpi, bind_ok)
+                     IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pw_grid%para%group%num_pe, mpi)
 
                      dummy_r = 0.0_dp
                      dummy_c = z_zero
@@ -3300,6 +3343,7 @@ CONTAINS
                      INTEGER                                            :: handle, ng_coarse, ng_fine
                      INTEGER(KIND=C_INT)                                :: dummy_i(1), is_half, plan_h
                      INTEGER, DIMENSION(:), POINTER                     :: gidx
+                     LOGICAL                                            :: bind_ok
                      REAL(KIND=dp)                                      :: norm
                      REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
                      TYPE(pw_grid_type), POINTER                        :: pg_c, pg_f
@@ -3330,10 +3374,10 @@ CONTAINS
                      IF (.NOT. ASSOCIATED(gidx)) RETURN
 
                      plan_h = pw_mlir_plan_get(pg_c, .TRUE., is_half)
-                     IF (plan_h < 0_C_INT) RETURN
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, pg_c, mpi, bind_ok)
+                     IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pg_c%para%group%num_pe, mpi)
 
                      dummy_r = 0.0_dp
                      dummy_c = z_zero
@@ -3376,6 +3420,7 @@ CONTAINS
                      INTEGER                                            :: handle, ng_coarse, ng_fine
                      INTEGER(KIND=C_INT)                                :: dummy_i(1), is_half, plan_h
                      INTEGER, DIMENSION(:), POINTER                     :: gidx
+                     LOGICAL                                            :: bind_ok
                      REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
                      TYPE(pw_grid_type), POINTER                        :: pg_c, pg_f
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
@@ -3405,10 +3450,10 @@ CONTAINS
                      IF (.NOT. ASSOCIATED(gidx)) RETURN
 
                      plan_h = pw_mlir_plan_get(pg_c, .TRUE., is_half)
-                     IF (plan_h < 0_C_INT) RETURN
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, pg_c, mpi, bind_ok)
+                     IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pg_c%para%group%num_pe, mpi)
 
                      dummy_r = 0.0_dp
                      dummy_c = z_zero
@@ -3449,16 +3494,17 @@ CONTAINS
                      COMPLEX(KIND=dp), DIMENSION(1)                     :: dummy_c
                      INTEGER                                            :: handle
                      INTEGER(KIND=C_INT)                                :: is_half, plan_h
+                     LOGICAL                                            :: bind_ok
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
 
                      done = .FALSE.
                      IF (SIZE(c3d, 2) /= pw_grid%npts(2) .OR. SIZE(c3d, 3) /= pw_grid%npts(3)) RETURN
                      IF (SIZE(gin, 1) /= pw_grid%npts(1)) RETURN
                      plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
-                     IF (plan_h < 0_C_INT) RETURN
+                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid, mpi, bind_ok)
+                     IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
-                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid%para%group%num_pe, mpi)
 
                      dummy_c = z_zero
                      IF (fsign == FWFFT) THEN
@@ -3513,15 +3559,15 @@ CONTAINS
                      CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_mlir_xc_grad_ray'
 
                      COMPLEX(KIND=dp), DIMENSION(1)                     :: dummy_c
-                     INTEGER                                            :: half_ok, handle, idir
+                     INTEGER                                            :: flags(3), handle, idir, &
+                                                                           scattered_i
                      INTEGER(KIND=C_INT)                                :: is_half, plan_h, scattered
-                     LOGICAL                                            :: use_rho_g
+                     LOGICAL                                            :: bind_ok, use_rho_g
                      REAL(KIND=dp)                                      :: norm
                      REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
 
                      done = .FALSE.
-                     IF (cp2k_mlir_pw_ray_xc_is_enabled() == 0_C_INT) RETURN
                      IF (pw_grid%grid_span /= FULLSPACE .OR. pw_grid%spherical) RETURN
                      IF (SIZE(rho_ra%array, 2) /= pw_grid%npts(2) .OR. SIZE(rho_ra%array, 3) /= pw_grid%npts(3)) RETURN
 
@@ -3533,15 +3579,23 @@ CONTAINS
                                     ASSOCIATED(rho_gb%pw_grid, rho_rb%pw_grid)
                      END IF
 
+                     ! Collectively agree on ray-XC enablement, use_rho_g, and Half-Z eligibility
+                     ! before any rank branches into collective Alltoallv calls.
+                     flags(1) = MERGE(1, 0, cp2k_mlir_pw_ray_xc_is_enabled() /= 0_C_INT)
+                     flags(2) = MERGE(1, 0, use_rho_g)
+                     flags(3) = MERGE(1, 0, cp2k_mlir_pw_uks_grad_half_is_enabled() /= 0_C_INT)
+                     CALL pw_grid%para%group%min(flags)
+                     IF (flags(1) == 0) RETURN
+                     use_rho_g = (flags(2) == 1)
+
                      ! Prefer Half-Z R2C per spin when enabled and agreed across all MPI ranks
                      ! (keeps PwScratchPool Half-Z-sized and replaces 2D C2C with faster 2D C2R)
-                     IF (cp2k_mlir_pw_uks_grad_half_is_enabled() /= 0_C_INT) THEN
+                     IF (flags(3) == 1) THEN
                         plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
-                        half_ok = MERGE(1, 0, plan_h >= 0_C_INT .AND. is_half /= 0_C_INT)
-                        CALL pw_grid%para%group%min(half_ok)
-                        IF (half_ok == 1) THEN
+                        CALL pw_mlir_mpi_bind(plan_h, 1_C_INT, pw_grid, mpi, bind_ok, &
+                                              allow_bind=(is_half /= 0_C_INT))
+                        IF (bind_ok) THEN
                            CALL timeset(routineN, handle)
-                           CALL pw_mlir_mpi_bind(plan_h, 1_C_INT, pw_grid%para%group%num_pe, mpi)
                            norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
 
                            ! Spin alpha
@@ -3610,10 +3664,10 @@ CONTAINS
                      END IF
 
                      plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
-                     IF (plan_h < 0_C_INT) RETURN
+                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid, mpi, bind_ok)
+                     IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
-                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid%para%group%num_pe, mpi)
 
                      scattered = 0_C_INT
                      IF (use_rho_g) THEN
@@ -3623,7 +3677,9 @@ CONTAINS
                            scattered = cp2k_mlir_pw_pair_scatter_store(plan_h, dummy_c, dummy_c)
                         END IF
                      END IF
-                     IF (scattered == 0_C_INT) THEN
+                     scattered_i = INT(scattered)
+                     CALL pw_grid%para%group%min(scattered_i)
+                     IF (scattered_i == 0) THEN
                         norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
                         IF (SIZE(rho_ra%array) > 0) THEN
                            CALL cp2k_mlir_pw_pair_yz_fw_pack(plan_h, rho_ra%array, rho_rb%array, 1.0_dp, 1.0_dp)
@@ -3684,6 +3740,7 @@ CONTAINS
 
                      INTEGER                                            :: handle, idir
                      INTEGER(KIND=C_INT)                                :: is_half, plan_h, tot_flag
+                     LOGICAL                                            :: bind_ok
                      REAL(KIND=dp)                                      :: cut, norm
                      REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
@@ -3693,10 +3750,10 @@ CONTAINS
                      IF (pw_grid%grid_span /= FULLSPACE .OR. pw_grid%spherical) RETURN
                      IF (SIZE(vxc_a%array, 2) /= pw_grid%npts(2) .OR. SIZE(vxc_a%array, 3) /= pw_grid%npts(3)) RETURN
                      plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
-                     IF (plan_h < 0_C_INT) RETURN
+                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid, mpi, bind_ok)
+                     IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
-                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid%para%group%num_pe, mpi)
 
                      dummy_r = 0.0_dp
                      norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
@@ -3771,6 +3828,7 @@ CONTAINS
                      COMPLEX(KIND=dp), DIMENSION(1)                     :: dummy_c
                      INTEGER                                            :: handle, idir
                      INTEGER(KIND=C_INT)                                :: is_half, plan_h, tot_flag
+                     LOGICAL                                            :: bind_ok
                      REAL(KIND=dp)                                      :: norm
                      REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
@@ -3780,10 +3838,10 @@ CONTAINS
                      IF (pw_grid%spherical) RETURN
                      IF (SIZE(drho(1)%array, 2) /= pw_grid%npts(2) .OR. SIZE(drho(1)%array, 3) /= pw_grid%npts(3)) RETURN
                      plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
-                     IF (plan_h < 0_C_INT) RETURN
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, pw_grid, mpi, bind_ok)
+                     IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pw_grid%para%group%num_pe, mpi)
 
                      dummy_r = 0.0_dp
                      dummy_c = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
@@ -3867,6 +3925,7 @@ CONTAINS
 
                      INTEGER                                            :: handle, idir
                      INTEGER(KIND=C_INT)                                :: is_half, plan_h
+                     LOGICAL                                            :: bind_ok
                      REAL(KIND=dp)                                      :: cut, norm
                      REAL(KIND=dp), DIMENSION(1)                        :: dummy_r
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
@@ -3876,10 +3935,10 @@ CONTAINS
                      IF (pw_grid%spherical) RETURN
                      IF (SIZE(vxc_r%array, 2) /= pw_grid%npts(2) .OR. SIZE(vxc_r%array, 3) /= pw_grid%npts(3)) RETURN
                      plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
-                     IF (plan_h < 0_C_INT) RETURN
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, pw_grid, mpi, bind_ok)
+                     IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pw_grid%para%group%num_pe, mpi)
 
                      dummy_r = 0.0_dp
                      norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)

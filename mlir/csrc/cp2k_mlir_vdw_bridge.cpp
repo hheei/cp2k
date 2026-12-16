@@ -282,7 +282,7 @@ void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
   for (; i + kQ0Tile <= n; i += kQ0Tile) {
     bool any_active = false;
     for (int k = 0; k < kQ0Tile; ++k) {
-      if (rho[i + k] >= epsr) {
+      if (!(rho[i + k] < epsr)) {
         any_active = true;
         break;
       }
@@ -345,7 +345,7 @@ void cp2k_mlir_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
   for (; i + kQ0Tile <= n; i += kQ0Tile) {
     bool any_active = false;
     for (int k = 0; k < kQ0Tile; ++k) {
-      if (rho[i + k] >= epsr) {
+      if (!(rho[i + k] < epsr)) {
         any_active = true;
         break;
       }
