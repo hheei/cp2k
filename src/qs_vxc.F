@@ -17,7 +17,6 @@ MODULE qs_vxc
 
 #if defined(__MLIR) && defined(__FFTW3)
    USE ISO_C_BINDING,                   ONLY: C_INT
-   USE cp_array_utils,                  ONLY: cp_3d_r_cp_type
 #endif
    USE cell_types,                      ONLY: cell_type
    USE cp_control_types,                ONLY: dft_control_type
@@ -60,6 +59,11 @@ MODULE qs_vxc
                                               xc_section_uses_native_skala_grid
    USE virial_types,                    ONLY: virial_type
    USE xc,                              ONLY: calc_xc_density,&
+#if defined(__MLIR) && defined(__FFTW3)
+                                              xc_div_handoff_init,&
+                                              xc_div_handoff_release,&
+                                              xc_div_handoff_type,&
+#endif
                                               xc_exc_calc,&
                                               xc_vxc_pw_create
    USE xc_input_constants,              ONLY: xc_deriv_pw,&
@@ -164,12 +168,9 @@ CONTAINS
                                                             weights_xc
       TYPE(virial_type), POINTER                         :: virial
 #if defined(__MLIR) && defined(__FFTW3)
-      INTEGER                                            :: idir
-      LOGICAL                                            :: fuse_xc_vdw, xc_vdw_fused
+      LOGICAL                                            :: fuse_xc_vdw
       REAL(KIND=dp)                                      :: density_smooth_cut_range
-      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         POINTER                                         :: xc_f_tot
-      TYPE(cp_3d_r_cp_type), DIMENSION(3)                :: xc_flux_a, xc_flux_b
+      TYPE(xc_div_handoff_type)                          :: xc_div_handoff
 #endif
 
       CALL timeset(routineN, handle)
@@ -384,11 +385,6 @@ CONTAINS
          END IF
 #if defined(__MLIR) && defined(__FFTW3)
          fuse_xc_vdw = .FALSE.
-         xc_vdw_fused = .FALSE.
-         NULLIFY (xc_f_tot)
-         DO idir = 1, 3
-            NULLIFY (xc_flux_a(idir)%array, xc_flux_b(idir)%array)
-         END DO
          IF (reuse_drho .AND. (.NOT. compute_virial) .AND. (.NOT. ASSOCIATED(weights_use)) .AND. &
              (dft_control%sic_method_id == sic_none) .AND. (my_scaling == 1.0_dp) .AND. &
              (.NOT. do_adiabatic_rescaling) .AND. (mspin == 1 .OR. mspin == 2) .AND. &
@@ -411,6 +407,7 @@ CONTAINS
                END IF
             END IF
          END IF
+         CALL xc_div_handoff_init(xc_div_handoff, requested=fuse_xc_vdw)
 #endif
 
          !
@@ -431,15 +428,14 @@ CONTAINS
 
          ELSE IF (reuse_drho) THEN
 #if defined(__MLIR) && defined(__FFTW3)
-            IF (fuse_xc_vdw) THEN
+            IF (xc_div_handoff%requested) THEN
                CALL xc_vxc_pw_create(vxc_rho=my_vxc_rho, vxc_tau=my_vxc_tau, rho_r=rho_r, &
                                      rho_g=rho_g, tau=tau, exc=exc, &
                                      xc_section=xc_section, &
                                      weights=weights_use, pw_pool=xc_pw_pool, &
                                      compute_virial=compute_virial, &
                                      virial_xc=virial%pv_xc, drho_tot=drho_vdw, &
-                                     xc_vdw_fuse_req=fuse_xc_vdw, xc_vdw_fused=xc_vdw_fused, &
-                                     xc_f_tot=xc_f_tot, xc_flux_a=xc_flux_a, xc_flux_b=xc_flux_b)
+                                     xc_div_handoff=xc_div_handoff)
             ELSE
                CALL xc_vxc_pw_create(vxc_rho=my_vxc_rho, vxc_tau=my_vxc_tau, rho_r=rho_r, &
                                      rho_g=rho_g, tau=tau, exc=exc, &
@@ -495,13 +491,12 @@ CONTAINS
                   END DO
                END IF
 #if defined(__MLIR) && defined(__FFTW3)
-               IF (xc_vdw_fused) THEN
+               IF (xc_div_handoff%active) THEN
                   CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                    my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, &
                                                    virial=virial, drho_tot=drho_vdw, &
-                                                   rho_r_valid=rho_r_ok, xc_vdw_fused=xc_vdw_fused, &
-                                                   xc_f_tot=xc_f_tot, xc_flux_a=xc_flux_a, &
-                                                   xc_flux_b=xc_flux_b)
+                                                   rho_r_valid=rho_r_ok, &
+                                                   xc_div_handoff=xc_div_handoff)
                ELSE
                   CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                    my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, &
@@ -519,11 +514,7 @@ CONTAINS
             END IF
          END IF
 #if defined(__MLIR) && defined(__FFTW3)
-         IF (ASSOCIATED(xc_f_tot)) CALL xc_pw_pool%give_back_cr3d(xc_f_tot)
-         DO idir = 1, 3
-            IF (ASSOCIATED(xc_flux_a(idir)%array)) CALL xc_pw_pool%give_back_cr3d(xc_flux_a(idir)%array)
-            IF (ASSOCIATED(xc_flux_b(idir)%array)) CALL xc_pw_pool%give_back_cr3d(xc_flux_b(idir)%array)
-         END DO
+         CALL xc_div_handoff_release(xc_div_handoff, xc_pw_pool)
 #endif
          IF (ALLOCATED(drho_vdw)) DEALLOCATE (drho_vdw)
 

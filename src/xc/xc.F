@@ -96,7 +96,15 @@ MODULE xc
              xc_exc_calc, xc_calc_2nd_deriv_analytical, xc_calc_2nd_deriv_numerical, xc_calc_3rd_deriv_analytical, &
              xc_calc_2nd_deriv, xc_prep_2nd_deriv, xc_prep_3rd_deriv, divide_by_norm_drho, smooth_cutoff, &
              xc_uses_kinetic_energy_density, xc_uses_norm_drho
-   PUBLIC :: calc_xc_density
+   PUBLIC :: calc_xc_density, xc_div_handoff_type, xc_div_handoff_init, xc_div_handoff_release
+
+   TYPE xc_div_handoff_type
+      LOGICAL :: requested = .FALSE.
+      LOGICAL :: active = .FALSE.
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER :: f_tot => NULL()
+      TYPE(cp_3d_r_cp_type), DIMENSION(3) :: flux_a
+      TYPE(cp_3d_r_cp_type), DIMENSION(3) :: flux_b
+   END TYPE xc_div_handoff_type
 
    LOGICAL, PRIVATE, PARAMETER :: debug_this_module = .TRUE.
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'xc'
@@ -607,7 +615,7 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE xc_vxc_pw_create(vxc_rho, vxc_tau, exc, rho_r, rho_g, tau, xc_section, weights, &
                                pw_pool, compute_virial, virial_xc, exc_r, drho_tot, gs_vxc, &
-                               xc_vdw_fuse_req, xc_vdw_fused, xc_f_tot, xc_flux_a, xc_flux_b)
+                               xc_div_handoff)
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_rho, vxc_tau
       REAL(KIND=dp), INTENT(out)                         :: exc
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r, tau
@@ -620,12 +628,8 @@ CONTAINS
       TYPE(pw_r3d_rs_type), INTENT(INOUT), OPTIONAL      :: exc_r
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
          INTENT(INOUT), OPTIONAL                         :: drho_tot
-      LOGICAL, INTENT(IN), OPTIONAL                      :: gs_vxc, xc_vdw_fuse_req
-      LOGICAL, INTENT(OUT), OPTIONAL                     :: xc_vdw_fused
-      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         OPTIONAL, POINTER                               :: xc_f_tot
-      TYPE(cp_3d_r_cp_type), DIMENSION(3), &
-         INTENT(INOUT), OPTIONAL                         :: xc_flux_a, xc_flux_b
+      LOGICAL, INTENT(IN), OPTIONAL                      :: gs_vxc
+      TYPE(xc_div_handoff_type), INTENT(INOUT), OPTIONAL :: xc_div_handoff
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'xc_vxc_pw_create'
       INTEGER, DIMENSION(2), PARAMETER :: norm_drho_spin_name = [deriv_norm_drhoa, deriv_norm_drhob]
@@ -724,13 +728,10 @@ CONTAINS
       IF (can_fused_optb86b_pw92) THEN
          rho_cutoff = section_get_rval(xc_section, "density_cutoff")
          drho_cutoff = section_get_rval(xc_section, "gradient_cutoff")
-         IF (PRESENT(xc_vdw_fused)) xc_vdw_fused = .FALSE.
          do_xc_vdw_fuse = .FALSE.
-         IF (PRESENT(xc_vdw_fuse_req) .AND. PRESENT(xc_vdw_fused) .AND. PRESENT(xc_f_tot)) THEN
-            do_xc_vdw_fuse = xc_vdw_fuse_req
-            IF (lsd) THEN
-               do_xc_vdw_fuse = do_xc_vdw_fuse .AND. PRESENT(xc_flux_a) .AND. PRESENT(xc_flux_b)
-            END IF
+         IF (PRESENT(xc_div_handoff)) THEN
+            xc_div_handoff%active = .FALSE.
+            do_xc_vdw_fuse = xc_div_handoff%requested
          END IF
 
          ALLOCATE (vxc_rho(nspins))
@@ -806,9 +807,9 @@ CONTAINS
             CALL pw_grid%para%group%sum(exc)
 
             IF (do_xc_vdw_fuse) THEN
-               xc_f_tot => f_tot_ptr
+               xc_div_handoff%f_tot => f_tot_ptr
                NULLIFY (f_tot_ptr)
-               xc_vdw_fused = .TRUE.
+               xc_div_handoff%active = .TRUE.
                DO idir = 1, 3
                   CALL pw_pool%give_back_pw(pw_to_deriv_rho(idir))
                END DO
@@ -886,17 +887,17 @@ CONTAINS
             CALL pw_grid%para%group%sum(exc)
 
             IF (do_xc_vdw_fuse) THEN
-               NULLIFY (xc_f_tot)
+               NULLIFY (xc_div_handoff%f_tot)
                DO idir = 1, 3
-                  xc_flux_a(idir)%array => pw_to_deriv_s(idir, 1)%array
+                  xc_div_handoff%flux_a(idir)%array => pw_to_deriv_s(idir, 1)%array
                   NULLIFY (pw_to_deriv_s(idir, 1)%array)
                   CALL pw_to_deriv_s(idir, 1)%release()
-                  xc_flux_b(idir)%array => pw_to_deriv_s(idir, 2)%array
+                  xc_div_handoff%flux_b(idir)%array => pw_to_deriv_s(idir, 2)%array
                   NULLIFY (pw_to_deriv_s(idir, 2)%array)
                   CALL pw_to_deriv_s(idir, 2)%release()
                END DO
                CALL pw_pool%give_back_pw(tmp_g)
-               xc_vdw_fused = .TRUE.
+               xc_div_handoff%active = .TRUE.
             ELSE
                CALL pw_pool%create_pw(vxc_g)
                CALL xc_pw_divergence_spin_paired(pw_to_deriv_s(:, 1), pw_to_deriv_s(:, 2), &
@@ -1015,10 +1016,10 @@ CONTAINS
       END IF
 
 #if defined(__MLIR)
-      IF (PRESENT(xc_vdw_fused)) xc_vdw_fused = .FALSE.
       do_xc_vdw_fuse = .FALSE.
-      IF (PRESENT(xc_vdw_fuse_req) .AND. PRESENT(xc_vdw_fused) .AND. PRESENT(xc_f_tot)) THEN
-         do_xc_vdw_fuse = xc_vdw_fuse_req .AND. skip_div_norm .AND. my_gs_vxc .AND. &
+      IF (PRESENT(xc_div_handoff)) THEN
+         xc_div_handoff%active = .FALSE.
+         do_xc_vdw_fuse = xc_div_handoff%requested .AND. skip_div_norm .AND. my_gs_vxc .AND. &
                           has_gradient .AND. (.NOT. has_laplace) .AND. &
                           (density_smooth_cut_range <= 0.0_dp) .AND. &
                           (xc_deriv_method_id == xc_deriv_pw) .AND. &
@@ -1036,8 +1037,7 @@ CONTAINS
              ASSOCIATED(norm_drhoa_ptr) .AND. ASSOCIATED(norm_drhob_ptr) .AND. &
              ASSOCIATED(drhoa_set(1)%array) .AND. ASSOCIATED(drhob_set(1)%array) .AND. &
              ((.NOT. ASSOCIATED(deriv_t)) .OR. ASSOCIATED(norm_drho))) THEN
-            IF (do_xc_vdw_fuse .AND. PRESENT(xc_flux_a) .AND. PRESENT(xc_flux_b) .AND. &
-                rho_set%owns%drho_spin) THEN
+            IF (do_xc_vdw_fuse .AND. rho_set%owns%drho_spin) THEN
                IF (npoints > 0) THEN
                   CALL cp2k_mlir_xc_vdw_uks_flux( &
                      INT(npoints, KIND=C_INT64_T), drho_cutoff, &
@@ -1051,15 +1051,15 @@ CONTAINS
                         INT(npoints, KIND=C_INT64_T), drho_cutoff, &
                         deriv_t%deriv_data, norm_drho, deriv_t%deriv_data)
                   END IF
-                  xc_f_tot => deriv_t%deriv_data
+                  xc_div_handoff%f_tot => deriv_t%deriv_data
                   NULLIFY (deriv_t%deriv_data)
                   IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
                      CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
                   END IF
                END IF
                DO idir = 1, 3
-                  xc_flux_a(idir)%array => rho_set%drhoa(idir)%array
-                  xc_flux_b(idir)%array => rho_set%drhob(idir)%array
+                  xc_div_handoff%flux_a(idir)%array => rho_set%drhoa(idir)%array
+                  xc_div_handoff%flux_b(idir)%array => rho_set%drhob(idir)%array
                   NULLIFY (rho_set%drhoa(idir)%array, rho_set%drhob(idir)%array)
                END DO
                CALL pw_pool%give_back_cr3d(deriv_a%deriv_data)
@@ -1068,7 +1068,7 @@ CONTAINS
                   IF (ASSOCIATED(rho_set%norm_drhoa)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhoa)
                   IF (ASSOCIATED(rho_set%norm_drhob)) CALL pw_pool%give_back_cr3d(rho_set%norm_drhob)
                END IF
-               xc_vdw_fused = .TRUE.
+               xc_div_handoff%active = .TRUE.
                uks_fused_done = .TRUE.
             ELSE
                IF (ASSOCIATED(deriv_t)) THEN
@@ -1115,7 +1115,7 @@ CONTAINS
                      INT(npoints, KIND=C_INT64_T), drho_cutoff, &
                      deriv_t%deriv_data, norm_drho, deriv_t%deriv_data)
                END IF
-               xc_f_tot => deriv_t%deriv_data
+               xc_div_handoff%f_tot => deriv_t%deriv_data
                NULLIFY (deriv_t%deriv_data)
                IF (rho_set%owns%norm_drho .AND. ASSOCIATED(rho_set%norm_drho)) THEN
                   CALL pw_pool%give_back_cr3d(rho_set%norm_drho)
@@ -1125,7 +1125,7 @@ CONTAINS
                      IF (ASSOCIATED(rho_set%drho(idir)%array)) CALL pw_pool%give_back_cr3d(rho_set%drho(idir)%array)
                   END DO
                END IF
-               xc_vdw_fused = .TRUE.
+               xc_div_handoff%active = .TRUE.
                rks_fused_done = .TRUE.
             ELSE
                IF (my_gs_vxc .AND. (.NOT. has_laplace) .AND. &
@@ -1167,11 +1167,7 @@ CONTAINS
          CALL divide_by_norm_drho(deriv_set, rho_set, lsd)
       END IF
 #else
-      IF (PRESENT(xc_vdw_fused)) xc_vdw_fused = .FALSE.
-      MARK_USED(xc_vdw_fuse_req)
-      MARK_USED(xc_f_tot)
-      MARK_USED(xc_flux_a)
-      MARK_USED(xc_flux_b)
+      IF (PRESENT(xc_div_handoff)) xc_div_handoff%active = .FALSE.
 #endif
 
 #if defined(__MLIR)
@@ -4800,5 +4796,45 @@ CONTAINS
       res = has_pw92 .AND. has_optb86b
    END FUNCTION xc_is_pure_optb86b_pw92
 #endif
+
+! **************************************************************************************************
+!> \brief Initialize an XC-to-vdW divergence handoff descriptor.
+!> \param handoff ...
+!> \param requested ...
+! **************************************************************************************************
+   SUBROUTINE xc_div_handoff_init(handoff, requested)
+      TYPE(xc_div_handoff_type), INTENT(OUT)             :: handoff
+      LOGICAL, INTENT(IN), OPTIONAL                      :: requested
+
+      INTEGER                                            :: idir
+
+      handoff%requested = .FALSE.
+      IF (PRESENT(requested)) handoff%requested = requested
+      handoff%active = .FALSE.
+      NULLIFY (handoff%f_tot)
+      DO idir = 1, 3
+         NULLIFY (handoff%flux_a(idir)%array, handoff%flux_b(idir)%array)
+      END DO
+   END SUBROUTINE xc_div_handoff_init
+
+! **************************************************************************************************
+!> \brief Return any owned real-space handoff buffers to pw_pool and reset state.
+!> \param handoff ...
+!> \param pw_pool ...
+! **************************************************************************************************
+   SUBROUTINE xc_div_handoff_release(handoff, pw_pool)
+      TYPE(xc_div_handoff_type), INTENT(INOUT)           :: handoff
+      TYPE(pw_pool_type), INTENT(INOUT)                  :: pw_pool
+
+      INTEGER                                            :: idir
+
+      IF (ASSOCIATED(handoff%f_tot)) CALL pw_pool%give_back_cr3d(handoff%f_tot)
+      DO idir = 1, 3
+         IF (ASSOCIATED(handoff%flux_a(idir)%array)) CALL pw_pool%give_back_cr3d(handoff%flux_a(idir)%array)
+         IF (ASSOCIATED(handoff%flux_b(idir)%array)) CALL pw_pool%give_back_cr3d(handoff%flux_b(idir)%array)
+      END DO
+      handoff%requested = .FALSE.
+      handoff%active = .FALSE.
+   END SUBROUTINE xc_div_handoff_release
 
 END MODULE xc

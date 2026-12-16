@@ -91,6 +91,7 @@ MODULE qs_dispersion_nonloc
                                               vdw_r2c_plan_type,&
                                               vdw_r2c_ws_release
    USE virial_types,                    ONLY: virial_type
+   USE xc,                              ONLY: xc_div_handoff_type
 
 !$ USE OMP_LIB, ONLY: omp_get_max_threads, omp_get_num_threads, omp_get_thread_num
 
@@ -648,7 +649,7 @@ CONTAINS
 
    SUBROUTINE calculate_dispersion_nonloc(vxc_rho, rho_r, rho_g, edispersion, &
                                           dispersion_env, energy_only, pw_pool, xc_pw_pool, para_env, virial, &
-                                          drho_tot, rho_r_valid, xc_vdw_fused, xc_f_tot, xc_flux_a, xc_flux_b)
+                                          drho_tot, rho_r_valid, xc_div_handoff)
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_rho, rho_r
       TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER        :: rho_g
       REAL(KIND=dp), INTENT(OUT)                         :: edispersion
@@ -659,11 +660,8 @@ CONTAINS
       TYPE(virial_type), OPTIONAL, POINTER               :: virial
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
          INTENT(INOUT), OPTIONAL                         :: drho_tot
-      LOGICAL, INTENT(IN), OPTIONAL                      :: rho_r_valid, xc_vdw_fused
-      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         OPTIONAL, POINTER                               :: xc_f_tot
-      TYPE(cp_3d_r_cp_type), DIMENSION(3), INTENT(IN), &
-         OPTIONAL                                        :: xc_flux_a, xc_flux_b
+      LOGICAL, INTENT(IN), OPTIONAL                      :: rho_r_valid
+      TYPE(xc_div_handoff_type), INTENT(IN), OPTIONAL    :: xc_div_handoff
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'calculate_dispersion_nonloc'
       INTEGER, DIMENSION(3, 3), PARAMETER :: nd = RESHAPE([1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
@@ -720,10 +718,7 @@ CONTAINS
          use_virial = .FALSE.
       END IF
 #if !defined(__MLIR)
-      MARK_USED(xc_vdw_fused)
-      MARK_USED(xc_f_tot)
-      MARK_USED(xc_flux_a)
-      MARK_USED(xc_flux_b)
+      MARK_USED(xc_div_handoff)
 #endif
       IF (use_virial) THEN
          CPASSERT(.NOT. energy_only)
@@ -813,8 +808,7 @@ CONTAINS
             CALL calculate_dispersion_nonloc_r2c_opt( &
                vxc_rho, rho_r, rho_g, edispersion, dispersion_env, energy_only, &
                pw_pool, para_env, grid, plan_style_cur, use_direct_rho_r, have_drho, &
-               lo, hi, drho_tot=drho_tot, xc_vdw_fused=xc_vdw_fused, xc_f_tot=xc_f_tot, &
-               xc_flux_a=xc_flux_a, xc_flux_b=xc_flux_b)
+               lo, hi, drho_tot=drho_tot, xc_div_handoff=xc_div_handoff)
             CALL timestop(handle)
             RETURN
          END IF
@@ -4738,8 +4732,7 @@ CONTAINS
    SUBROUTINE calculate_dispersion_nonloc_r2c_opt(vxc_rho, rho_r, rho_g, edispersion, &
                                                   dispersion_env, energy_only, pw_pool, para_env, &
                                                   grid, plan_style_cur, use_direct_rho_r, have_drho, &
-                                                  lo, hi, drho_tot, xc_vdw_fused, xc_f_tot, &
-                                                  xc_flux_a, xc_flux_b)
+                                                  lo, hi, drho_tot, xc_div_handoff)
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_rho, rho_r
       TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER        :: rho_g
       REAL(KIND=dp), INTENT(OUT)                         :: edispersion
@@ -4752,11 +4745,7 @@ CONTAINS
       INTEGER, DIMENSION(1:3), INTENT(IN)                :: lo, hi
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
          INTENT(INOUT), OPTIONAL                         :: drho_tot
-      LOGICAL, INTENT(IN), OPTIONAL                      :: xc_vdw_fused
-      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         OPTIONAL, POINTER                               :: xc_f_tot
-      TYPE(cp_3d_r_cp_type), DIMENSION(3), INTENT(IN), &
-         OPTIONAL                                        :: xc_flux_a, xc_flux_b
+      TYPE(xc_div_handoff_type), INTENT(IN), OPTIONAL    :: xc_div_handoff
 
       INTEGER, PARAMETER                                 :: q0_chunk_size = 4096
 
@@ -4770,7 +4759,8 @@ CONTAINS
       INTEGER(KIND=C_INT8_T), DIMENSION(1)               :: dummy_i8
       INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
          DIMENSION(:, :, :)                              :: empty_bin8
-      LOGICAL                                            :: persist_thetas, use_q0_bin
+      LOGICAL                                            :: persist_thetas, use_q0_bin, &
+                                                            use_uks_xc_handoff
       REAL(KIND=C_DOUBLE), DIMENSION(1)                  :: dummy_dp
       REAL(KIND=dp)                                      :: Ec_nl, Z_ab
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: dq0_dgradrho_t1d, dq0_drho_t1d, q0_t1d, &
@@ -5031,34 +5021,28 @@ CONTAINS
          END IF
 
          ! Stage 7-8: -div(hpot * grad rho) (optionally fused with deferred XC GGA flux)
-         IF (PRESENT(xc_vdw_fused)) THEN
-            IF (xc_vdw_fused .AND. PRESENT(xc_f_tot)) THEN
-               IF (ASSOCIATED(xc_f_tot) .AND. nx_loc > 0) THEN
+         use_uks_xc_handoff = .FALSE.
+         IF (PRESENT(xc_div_handoff)) THEN
+            IF (xc_div_handoff%active) THEN
+               IF (ASSOCIATED(xc_div_handoff%f_tot) .AND. nx_loc > 0) THEN
                   CALL cp2k_vdw_transpose_xyz_add_to_zyx(INT(nx_loc, KIND=C_INT), &
                                                          INT(ny, KIND=C_INT), &
                                                          INT(nz, KIND=C_INT), &
-                                                         xc_f_tot, &
+                                                         xc_div_handoff%f_tot, &
                                                          dispersion_env%r2c_plan%ws_hpot_t)
                END IF
+               use_uks_xc_handoff = (SIZE(vxc_rho) == 2) .AND. &
+                                    ASSOCIATED(xc_div_handoff%flux_a(1)%array) .AND. &
+                                    ASSOCIATED(xc_div_handoff%flux_b(1)%array)
             END IF
          END IF
-         IF (PRESENT(xc_vdw_fused) .AND. PRESENT(xc_flux_a) .AND. PRESENT(xc_flux_b)) THEN
-            IF (xc_vdw_fused .AND. SIZE(vxc_rho) == 2 .AND. ASSOCIATED(xc_flux_a(1)%array) .AND. &
-                ASSOCIATED(xc_flux_b(1)%array)) THEN
-               CPASSERT(batch_cfg == 2)
-               CALL vdw_r2c_div_hpot_opt_uks(dispersion_env%r2c_plan, grid, &
-                                             dispersion_env%r2c_plan%ws_hpot_t, &
-                                             dispersion_env%r2c_plan%ws_drho_t, &
-                                             dispersion_env%r2c_plan%ws_slab_a, &
-                                             xc_flux_a, xc_flux_b, vxc_rho)
-            ELSE
-               CALL vdw_r2c_div_hpot_opt(dispersion_env%r2c_plan, grid, &
-                                         dispersion_env%r2c_plan%ws_hpot_t, &
-                                         dispersion_env%r2c_plan%ws_drho_t, &
-                                         dispersion_env%r2c_plan%ws_slab_a, batch_cfg)
-               CALL vdw_r2c_scatter_vxc(vxc_rho, dispersion_env%r2c_plan%ws_slab_a, &
-                                        nx_loc, ny, nz, lo, hi)
-            END IF
+         IF (use_uks_xc_handoff) THEN
+            CPASSERT(batch_cfg == 2)
+            CALL vdw_r2c_div_hpot_opt_uks(dispersion_env%r2c_plan, grid, &
+                                          dispersion_env%r2c_plan%ws_hpot_t, &
+                                          dispersion_env%r2c_plan%ws_drho_t, &
+                                          dispersion_env%r2c_plan%ws_slab_a, &
+                                          xc_div_handoff%flux_a, xc_div_handoff%flux_b, vxc_rho)
          ELSE
             CALL vdw_r2c_div_hpot_opt(dispersion_env%r2c_plan, grid, &
                                       dispersion_env%r2c_plan%ws_hpot_t, &

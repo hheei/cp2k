@@ -9,6 +9,7 @@
 #include "pw_fft_exec.hpp"
 #include "pw_ops.hpp"
 #include "pw_simd_transpose.hpp"
+#include "pw_xc_ray_ops.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -1391,9 +1392,9 @@ void r3d_yz_bw_unpack_grad_norm(PwPlan &p, double *dz, const double *dx,
                                 int32_t has_tot, double *tx, double *ty,
                                 double *tz) {
   run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::scatter_r3d_strip_grad_norm(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
-                                      p.ny_pad_r, dz, dx, dy, norm_drho,
-                                      has_tot, tx, ty, tz);
+    xc_ray::scatter_r3d_strip_grad_norm(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
+                                        p.ny_pad_r, dz, dx, dy, norm_drho,
+                                        has_tot, tx, ty, tz);
   });
 }
 
@@ -1401,9 +1402,9 @@ void r3d_xc_div_post_yz_fw_pack(PwPlan &p, int32_t is_first, double drho_cutoff,
                                 double *dt, const double *nt,
                                 const double *drho) {
   run_r3d_yz_fw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::extract_r3d_strip_div_post(is_first, drho_cutoff, dt, nt, drho,
-                                     p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
-                                     r_pl);
+    xc_ray::extract_r3d_strip_div_post(is_first, drho_cutoff, dt, nt, drho,
+                                       p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
+                                       r_pl);
   });
 }
 
