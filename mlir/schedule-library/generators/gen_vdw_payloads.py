@@ -99,7 +99,7 @@ def build_vdw_q0_kernels() -> None:
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [(t, na)] * 4 + [f64()] * 4 + [(t, wna)] * 3 + [(ti8, wna)]
 
-    with emit_func("vdw_q0_tile64", args, [t, t, t, ti8], pattern="mem_producer_consumer") as (entry, a):
+    with emit_func("vdw_q0_tile64", args, [t, t, t, ti8], pattern="mem_staged") as (entry, a):
         rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, q0_out, dr_out, dg_out, edge_out = a
         b = ScalarMathBuilder(ConstPool(entry))
         inv_qcut, neg_zab = b.div(b.fc(1.0), q_cut), b.neg(z_ab)
@@ -108,7 +108,7 @@ def build_vdw_q0_kernels() -> None:
         c_kf, c_rs = 3.09366772628013598e+00, 6.20350490899399976e-01
         c_lda1, c_dlda1, c_2a = 8.0 * pi / 3.0 * lda_a, 8.0 * pi / 9.0 * lda_a * lda_a1, 2.0 * lda_a
 
-        def _body(vrho, vgx_r, vgy_r, vgz_r, _oq, _odr, _odg, _oe):
+        def _stage1_q(vrho, vgx_r, vgy_r, vgz_r, _oq, _odr, _odg):
             m_vac = b.cmpf("olt", vrho, epsr)
             rho_s = b.select(m_vac, b.fc(1.0), vrho)
             vgx, vgy, vgz = (b.select(m_vac, b.fc(0.0), g) for g in (vgx_r, vgy_r, vgz_r))
@@ -126,6 +126,16 @@ def build_vdw_q0_kernels() -> None:
             log_term = b.log1p_f64(inv_lda2)
 
             av = b.mul(b.add(kf, b.fma(lda1, log_term, gcorr)), inv_qcut)
+            dlda2 = b.mul(b.fc(c_2a), b.fma(b.fc(2.0 * b4 / 3.0), rs2, b.fma(b.fc(b3 / 2.0), rs_32, b.fma(b.fc(b2 / 3.0), r_s, b.mul(b.fc(b1 / 6.0), sq_rs)))))
+            t4 = b.div(b.mul(b.mul(lda1, dlda2), inv_lda2), b.add(b.fc(1.0), lda2))
+            dq_dr = b.add(b.fnma(b.mul(b.fc(c_dlda1), r_s), log_term, b.fnma(b.fc(7.0 / 3.0), gcorr, b.mul(kf, b.fc(1.0 / 3.0)))), t4)
+            dg_pref = b.mul(b.mul(b.fc(2.0), rho_s), gpref)
+            return [av, dq_dr, dg_pref]
+
+        s1 = emit_generic_1d([rho, gx, gy, gz], [q0_out, dr_out, dg_out], _stage1_q, role="mem_stage")
+
+        def _stage2_sat(vrho, av, dq_dr, dg_pref, _oe):
+            m_vac = b.cmpf("olt", vrho, epsr)
             a_ok = b.andi(b.cmpf("ogt", av, b.fc(-1.0e24)), b.cmpf("olt", av, b.fc(1.0e24)))
             a_s = b.select(a_ok, av, b.fc(0.0))
             a2 = b.mul(a_s, a_s)
@@ -142,19 +152,16 @@ def build_vdw_q0_kernels() -> None:
             dq0_dq = b.mul(dq_poly, exp_neg)
             vq0_c = b.select(b.cmpf("olt", vq0_raw, q_min), q_min, vq0_raw)
 
-            dlda2 = b.mul(b.fc(c_2a), b.fma(b.fc(2.0 * b4 / 3.0), rs2, b.fma(b.fc(b3 / 2.0), rs_32, b.fma(b.fc(b2 / 3.0), r_s, b.mul(b.fc(b1 / 6.0), sq_rs)))))
-            t4 = b.div(b.mul(b.mul(lda1, dlda2), inv_lda2), b.add(b.fc(1.0), lda2))
-            dq_dr = b.add(b.fnma(b.mul(b.fc(c_dlda1), r_s), log_term, b.fnma(b.fc(7.0 / 3.0), gcorr, b.mul(kf, b.fc(1.0 / 3.0)))), t4)
             q0_f = b.select(m_vac, q_cut, vq0_c)
             dr_f = b.select(m_vac, b.fc(0.0), b.mul(dq0_dq, dq_dr))
-            dg_f = b.select(m_vac, b.fc(0.0), b.mul(b.mul(b.mul(b.fc(2.0), rho_s), gpref), dq0_dq))
+            dg_f = b.select(m_vac, b.fc(0.0), b.mul(dg_pref, dq0_dq))
 
             m_sat = b.andi(b.cmpf("oge", expon, b.fc(35.0)), b.cmpf("ole", expon, b.fc(40.0)))
             b0, b1i = b.ic(0, "i8"), b.ic(1, "i8")
             eb = b.select(m_vac, b0, b.ori(b.ori(b.select(a_ok, b0, b1i), b.select(m_sat, b1i, b0)), b.select(exp_ok, b0, b1i)))
             return [q0_f, dr_f, dg_f, eb]
 
-        func.ReturnOp(emit_generic_1d([rho, gx, gy, gz], [q0_out, dr_out, dg_out, edge_out], _body, role="mem_consumer"))
+        func.ReturnOp(emit_generic_1d([rho], [s1[0], s1[1], s1[2], edge_out], _stage2_sat, role="mem_consumer"))
 
     # Separate L1-resident tile64 bin8 kernel (avoids adding ZMM spills to vdw_q0_tile64).
     t_qm = tensor_t(NQS)

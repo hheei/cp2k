@@ -117,6 +117,10 @@ PATTERN_CONTRACTS: Dict[str, PatternContract] = {
         pipelines=frozenset({"cpu_memory_bound", "gpu_memory"}),
         required_roles=frozenset({"mem_producer", "mem_consumer"}),
     ),
+    "mem_staged": PatternContract(
+        pipelines=frozenset({"cpu_memory_bound", "gpu_memory"}),
+        required_roles=frozenset({"mem_stage", "mem_consumer"}),
+    ),
     "grid_masked_1d": PatternContract(
         pipelines=frozenset({"cpu_masked_span", "gpu_grid"}),
         required_roles=frozenset({"masked_1d_op"}),
@@ -451,8 +455,14 @@ def _stage1_cpu_memory(root: ir.Value, target: TargetSpec) -> None:
         _fuse_into(_match(f, role="mem_producer"), lp)
         _cleanup_tiling(f)
 
+    def _tile_staged(f: ir.Value, tile_size: int) -> None:
+        _foreach(_match(f, role="mem_stage"), lambda op: _tile_for(op, [tile_size]))
+        _tile_for(_match(f, role="mem_consumer"), [tile_size])
+        _cleanup_tiling(f)
+
     _foreach(_match(root, ops=["func.func"], pattern="mem_producer_consumer"), lambda f: _fuse_1d(f, target.vf))
     _foreach(_match(root, ops=["func.func"], pattern="mem_interleaved"), lambda f: _fuse_1d(f, 1))
+    _foreach(_match(root, ops=["func.func"], pattern="mem_staged"), lambda f: _tile_staged(f, target.vf))
 
 
 def _stage2_cpu_memory(root: ir.Value) -> None:
@@ -468,6 +478,7 @@ def _stage2_cpu_memory(root: ir.Value) -> None:
         )
 
     _foreach(_match(root, ops=["func.func"], pattern="mem_producer_consumer"), _vec)
+    _foreach(_match(root, ops=["func.func"], pattern="mem_staged"), _vec)
 
 
 def _stage2_cpu_masked_span(root: ir.Value, target: TargetSpec) -> None:
@@ -558,6 +569,13 @@ def _stage1_gpu_memory(root: ir.Value) -> None:
         _cleanup_tiling(f, cse=False)
 
     _foreach(fm, _sched)
+
+    def _sched_staged(f: ir.Value) -> None:
+        _, fa = _tile_forall(_match(f, role="mem_consumer"), [1])
+        _fuse_into(_match(f, role="mem_stage"), fa)
+        _cleanup_tiling(f, cse=False)
+
+    _foreach(_match(root, ops=["func.func"], pattern="mem_staged"), _sched_staged)
 
 
 def _stage1_gpu_grid(root: ir.Value) -> None:

@@ -249,7 +249,7 @@ def _emit_xc_lda_c_pw_pol_tile() -> None:
     cancellations in `1 +- chi`, `1 - chi^4`, `f(chi)`, `df/dchi`, and `dchi/dr_{a,b}`.
     """
     t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
-    with emit_func("xc_lda_c_pw_pol_tile64", [(t, na)] * 2 + [(t, wna)] * 3, [t] * 3, pattern="mem_producer_consumer") as (entry, a):
+    with emit_func("xc_lda_c_pw_pol_tile64", [(t, na)] * 2 + [(t, wna)] * 3, [t] * 3, pattern="mem_staged") as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
         pi = 3.141592653589793238462643383279502884197
         c_rs = math.cbrt(3.0 / (4.0 * pi))
@@ -261,12 +261,9 @@ def _emit_xc_lda_c_pw_pol_tile() -> None:
         pw92_1 = (0.015545, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
         pw92_a = (0.016887, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
 
-        def _body(ra, rb, _oz, _ova, _ovb):
+        def _stage1_pw(ra, rb, *_outs):
             one = b.fc(1.0)
             r = b.add(ra, rb)
-            inv_r = b.div(one, r)
-            chi = b.mul(b.sub(ra, rb), inv_r)
-
             r13 = b.cbrt_pos(r)
             rs = b.div(b.fc(c_rs), r13)
             rsh = b.sqrt(rs)
@@ -291,12 +288,22 @@ def _emit_xc_lda_c_pw_pol_tile() -> None:
             ec0, dec0_drs = pw_ch(pw92_0, -1.0)
             ec1, dec1_drs = pw_ch(pw92_1, -1.0)
             alc, dalc_drs = pw_ch(pw92_a, 1.0)
+            return [r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs]
 
-            # Exact 1 +- chi, positive-term f(chi) (1 div), and exact (1 - chi^4)
+        s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(7)]
+        s1_res = emit_generic_1d(a[:2], s1_init, _stage1_pw, role="mem_stage")
+
+        def _stage2_interp(ra, rb, r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs, *_outs):
+            one = b.fc(1.0)
+            r = b.add(ra, rb)
+            inv_r = b.div(one, r)
+            inv_r13 = b.div(one, r13)
+            rs = b.mul(b.fc(c_rs), inv_r13)
+            chi = b.mul(b.sub(ra, rb), inv_r)
             op_chi = b.mul(b.mul(b.fc(2.0), ra), inv_r)
             om_chi = b.mul(b.mul(b.fc(2.0), rb), inv_r)
-            ca = b.cbrt_pos(op_chi)
-            cb = b.cbrt_pos(om_chi)
+            ca = b.mul(b.fc(cbrt2), b.mul(b.cbrt_pos(ra), inv_r13))
+            cb = b.mul(b.fc(cbrt2), b.mul(b.cbrt_pos(rb), inv_r13))
             a2, b2, ab = b.mul(ca, ca), b.mul(cb, cb), b.mul(ca, cb)
             d1 = b.add(b.add(a2, ab), b2)
             d2 = b.mul(b.add(b.add(a2, ca), one), b.add(b.add(b2, cb), one))
@@ -314,9 +321,6 @@ def _emit_xc_lda_c_pw_pol_tile() -> None:
                 chi4,
                 b.fma(b.mul(b.mul(alc, f_spin), b.fc(c_inv_fz20)), om_chi4, ec0),
             )
-
-            # v_rho_{a,b} = zk + r * (dzk/drs * (-rs/(3*r)) + dzk/dchi * dchi/dr_{a,b})
-            # with r * dchi/dra = 2*rb/r = om_chi and r * dchi/drb = -2*ra/r = -op_chi
             df_dchi = b.mul(d_ab, b.fc((4.0 / 3.0) * f_denom_inv))
             dec_drs = b.fma(
                 b.mul(b.sub(dec1_drs, dec0_drs), f_spin),
@@ -336,7 +340,7 @@ def _emit_xc_lda_c_pw_pol_tile() -> None:
             vrho1 = b.fnma(dec_dchi, op_chi, v_common)
             return [zk, vrho0, vrho1]
 
-        func.ReturnOp(emit_generic_1d(a[:2], a[2:], _body, role="mem_consumer"))
+        func.ReturnOp(emit_generic_1d(list(a[:2]) + list(s1_res), a[2:], _stage2_interp, role="mem_consumer"))
 
 
 def _emit_xc_gga_x_optb86b_pol_tile() -> None:
@@ -511,7 +515,7 @@ def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [(t, na)] * 6 + [f64()] + [(t, wna)] * 5 + [(ti8, wna)]
 
-    with emit_func("xc_fused_optb86b_pw92_pol_tile64", args, [t] * 5 + [ti8], pattern="mem_producer_consumer") as (entry, a):
+    with emit_func("xc_fused_optb86b_pw92_pol_tile64", args, [t] * 5 + [ti8], pattern="mem_staged") as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
         pi = 3.141592653589793238462643383279502884197
         c_rs = math.cbrt(3.0 / (4.0 * pi))
@@ -526,12 +530,9 @@ def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
         cx_beta = cx * beta
         drho_cut = a[6]
 
-        def _body(ra, rb, saa, sbb, nda, ndb, *_outs):
+        def _stage1_pw_ch(ra, rb, *_outs):
             one = b.fc(1.0)
             r = b.add(ra, rb)
-            inv_r = b.div(one, r)
-            chi = b.mul(b.sub(ra, rb), inv_r)
-
             r13 = b.cbrt_pos(r)
             rs = b.div(b.fc(c_rs), r13)
             rsh = b.sqrt(rs)
@@ -556,11 +557,24 @@ def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
             ec0, dec0_drs = pw_ch(pw92_0, -1.0)
             ec1, dec1_drs = pw_ch(pw92_1, -1.0)
             alc, dalc_drs = pw_ch(pw92_a, 1.0)
+            return [r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs]
 
+        s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(7)]
+        s1_res = emit_generic_1d([a[0], a[1]], s1_init, _stage1_pw_ch, role="mem_stage")
+
+        def _stage2_pw_spin(ra, rb, r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs, *_outs):
+            one = b.fc(1.0)
+            r = b.add(ra, rb)
+            inv_r = b.div(one, r)
+            inv_r13 = b.div(one, r13)
+            rs = b.mul(b.fc(c_rs), inv_r13)
+            chi = b.mul(b.sub(ra, rb), inv_r)
             op_chi = b.mul(b.mul(b.fc(2.0), ra), inv_r)
             om_chi = b.mul(b.mul(b.fc(2.0), rb), inv_r)
-            ca = b.cbrt_pos(op_chi)
-            cb = b.cbrt_pos(om_chi)
+            ra13 = b.cbrt_pos(ra)
+            rb13 = b.cbrt_pos(rb)
+            ca = b.mul(b.fc(cbrt2), b.mul(ra13, inv_r13))
+            cb = b.mul(b.fc(cbrt2), b.mul(rb13, inv_r13))
             a2, b2_c, ab = b.mul(ca, ca), b.mul(cb, cb), b.mul(ca, cb)
             d1 = b.add(b.add(a2, ab), b2_c)
             d2 = b.mul(b.add(b.add(a2, ca), one), b.add(b.add(b2_c, cb), one))
@@ -595,9 +609,21 @@ def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
             v_common = b.fma(b.mul(b.fc(-1.0 / 3.0), rs), dec_drs, ec)
             vca = b.fma(dec_dchi, om_chi, v_common)
             vcb = b.fnma(dec_dchi, op_chi, v_common)
+            return [b.mul(ec, r), vca, vcb, ra13, rb13]
 
-            def spin_ch(rs_v, sig_v):
-                c = b.cbrt_pos(rs_v)
+        ra13_init = tensor.EmptyOp([TILE], f64()).result
+        rb13_init = tensor.EmptyOp([TILE], f64()).result
+        s2_res = emit_generic_1d(
+            [a[0], a[1]] + list(s1_res),
+            [a[7], a[8], a[9], ra13_init, rb13_init],
+            _stage2_pw_spin,
+            role="mem_stage",
+        )
+
+        def _stage3_optb86b(ra, rb, saa, sbb, nda, ndb, ra13, rb13, oe0, ovxa, ovxb, _ofa, _ofb, _oe):
+            one = b.fc(1.0)
+
+            def spin_ch(rs_v, c, sig_v):
                 r43 = b.mul(rs_v, c)
                 inv_r43 = b.div(one, r43)
                 u_raw = b.mul(b.mul(b.fc(beta), sig_v), b.mul(inv_r43, inv_r43))
@@ -612,11 +638,11 @@ def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
                 vs_s = b.mul(b.mul(b.fc(cx_beta), inv_r43), fp)
                 return ex_s, vr_s, vs_s, u_ok
 
-            exa, vxa_x, vsa, oka = spin_ch(ra, saa)
-            exb, vxb_x, vsb, okb = spin_ch(rb, sbb)
-            e0 = b.add(b.mul(ec, r), b.add(exa, exb))
-            vxa = b.add(vca, vxa_x)
-            vxb = b.add(vcb, vxb_x)
+            exa, vxa_x, vsa, oka = spin_ch(ra, ra13, saa)
+            exb, vxb_x, vsb, okb = spin_ch(rb, rb13, sbb)
+            e0 = b.add(oe0, b.add(exa, exb))
+            vxa = b.add(ovxa, vxa_x)
+            vxb = b.add(ovxb, vxb_x)
             two_vsa = b.mul(b.fc(2.0), vsa)
             two_vsb = b.mul(b.fc(2.0), vsb)
             fa = b.select(b.cmpf("ogt", nda, drho_cut), two_vsa, b.div(b.mul(two_vsa, nda), drho_cut))
@@ -624,7 +650,14 @@ def _emit_xc_fused_optb86b_pw92_pol_tile() -> None:
             edge = b.select(arith.AndIOp(oka, okb).result, b.ic(0, "i8"), b.ic(1, "i8"))
             return [e0, vxa, vxb, fa, fb, edge]
 
-        func.ReturnOp(emit_generic_1d(a[:6], a[7:], _body, role="mem_consumer"))
+        func.ReturnOp(
+            emit_generic_1d(
+                list(a[:6]) + [s2_res[3], s2_res[4]],
+                [s2_res[0], s2_res[1], s2_res[2], a[10], a[11], a[12]],
+                _stage3_optb86b,
+                role="mem_consumer",
+            )
+        )
 
 
 def build_xc_libxc_kernels() -> None:
