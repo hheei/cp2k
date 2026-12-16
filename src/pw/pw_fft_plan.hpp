@@ -84,9 +84,9 @@ public:
       std::memset(ptr_, 0, bytes);
   }
 
-  void ensure(size_t count) noexcept {
+  void ensure(size_t count, bool zero = false) noexcept {
     if (!ptr_ || len_ < count)
-      allocate(count, false);
+      allocate(count, zero);
   }
 
   T *data() noexcept { return ptr_; }
@@ -192,8 +192,33 @@ struct PwPlan {
   std::vector<int32_t> fw_sc_half, fw_sd_half, fw_rc_half, fw_rd_half;
   std::vector<int32_t> bw_sc_half, bw_sd_half, bw_rc_half, bw_rd_half;
 
-  /* Persistent MPI & internal ray buffers */
-  FftwBuffer<fftw_complex> rr_buf, sb_buf, gin_half, z_rays;
+  /* Required scratch capacities (in fftw_complex elements) */
+  size_t rr_len_half = 1, rr_len_full = 1;
+  size_t sb_len_half = 1, sb_len_full = 1;
+  size_t aux_len_half = 1, aux_len_full = 1;
+
+  /* Active scratch binding (borrowed from PwScratchPool or private fallback) */
+  int32_t pin_count = 0;
+  bool using_pool = false;
+  bool retired = false;
+  fftw_complex *rr_ptr = nullptr;
+  size_t rr_cap = 0;
+  fftw_complex *sb_ptr = nullptr;
+  size_t sb_cap = 0;
+  fftw_complex *aux_ptr = nullptr;
+  size_t aux_cap = 0;
+
+  /* Private fallback buffers (nested borrow or unpinned legacy C calls only) */
+  FftwBuffer<fftw_complex> priv_rr_buf, priv_sb_buf, priv_aux_buf;
+
+  fftw_complex *rr_data(bool full_z = false) noexcept;
+  fftw_complex *sb_data(bool full_z = false) noexcept;
+  fftw_complex *aux_data() noexcept { return aux_ptr; }
+  double *aux_as_double() noexcept {
+    return reinterpret_cast<double *>(aux_ptr);
+  }
+  bool has_aux() const noexcept { return aux_ptr != nullptr; }
+  void ensure_aux(size_t need) noexcept;
 
   /* Ray-plane linear index tables */
   std::vector<int32_t> full_lin, full_lin_off, full_tile_off;
@@ -240,23 +265,48 @@ public:
 
   PwPlan &get(int32_t handle) noexcept { return plans_[handle]; }
 
+  void acquire_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
+                        int64_t *rr_len, void **sb_buf, int64_t *sb_len,
+                        int32_t *fw_scount, int32_t *fw_sdispl,
+                        int32_t *fw_rcount, int32_t *fw_rdispl,
+                        int32_t *bw_scount, int32_t *bw_sdispl,
+                        int32_t *bw_rcount, int32_t *bw_rdispl) noexcept;
+
+  void release_mpi_bufs(int32_t handle) noexcept;
+
   void get_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
                     int64_t *rr_len, void **sb_buf, int64_t *sb_len,
                     int32_t *fw_scount, int32_t *fw_sdispl, int32_t *fw_rcount,
                     int32_t *fw_rdispl, int32_t *bw_scount, int32_t *bw_sdispl,
                     int32_t *bw_rcount, int32_t *bw_rdispl) noexcept;
 
+  void ensure_aux(PwPlan &p, size_t need) noexcept;
+
+  void get_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
+                         int64_t *pool_aux_cap, int32_t *pool_pinned,
+                         int32_t *pinned_plans) noexcept;
+
   void ensure_r2c_plans(PwPlan &p);
   void ensure_c2c_plans(PwPlan &p);
   void clear();
 
 private:
+  struct PwScratchPool {
+    FftwBuffer<fftw_complex> rr_buf;
+    FftwBuffer<fftw_complex> sb_buf;
+    FftwBuffer<fftw_complex> aux_buf; /* exclusive gin_half / z_rays */
+    int32_t owner_handle = -1;
+    bool pinned = false;
+    bool deferred_clear = false;
+  };
+
   PwPlanRegistry() = default;
   PwPlanRegistry(const PwPlanRegistry &) = delete;
   PwPlanRegistry &operator=(const PwPlanRegistry &) = delete;
 
   std::mutex mu_;
   std::array<PwPlan, kPwMaxPlans> plans_{};
+  PwScratchPool pool_{};
   uint64_t lru_clock_ = 0;
 };
 

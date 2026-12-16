@@ -264,24 +264,58 @@ void build_x_plans(PwPlan &p, int cur_nth, int32_t pf_self, int32_t ph_self) {
                                        nx, FFTW_BACKWARD, flag));
 
   if (p.is_half && !p.use_chunk_x_half && p.nrays_self_half > 0) {
+    FftwBuffer<fftw_complex> plan_sb, plan_aux;
+    plan_sb.allocate(p.sb_len_half);
+    plan_aux.allocate(p.aux_len_half);
     p.p_x_str_fw_half.reset(fftw_plan_many_dft(
-        1, n_x, p.nrays_self_half, p.sb_buf.data(), nullptr, ph_self, 1,
-        p.gin_half.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
+        1, n_x, p.nrays_self_half, plan_sb.data(), nullptr, ph_self, 1,
+        plan_aux.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
     p.p_x_str_bw_half.reset(fftw_plan_many_dft(
-        1, n_x, p.nrays_self_half, p.gin_half.data(), nullptr, 1, nx,
-        p.sb_buf.data(), nullptr, ph_self, 1, FFTW_BACKWARD, flag));
+        1, n_x, p.nrays_self_half, plan_aux.data(), nullptr, 1, nx,
+        plan_sb.data(), nullptr, ph_self, 1, FFTW_BACKWARD, flag));
   }
   if (!p.is_half && !p.use_chunk_x_full && p.nrays_self_full > 0) {
+    FftwBuffer<fftw_complex> plan_sb, plan_aux;
+    plan_sb.allocate(p.sb_len_full);
+    plan_aux.allocate(p.aux_len_full);
     p.p_x_str_fw_full.reset(fftw_plan_many_dft(
-        1, n_x, p.nrays_self_full, p.sb_buf.data(), nullptr, pf_self, 1,
-        p.gin_half.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
+        1, n_x, p.nrays_self_full, plan_sb.data(), nullptr, pf_self, 1,
+        plan_aux.data(), nullptr, 1, nx, FFTW_FORWARD, flag));
     p.p_x_str_bw_full.reset(fftw_plan_many_dft(
-        1, n_x, p.nrays_self_full, p.gin_half.data(), nullptr, 1, nx,
-        p.sb_buf.data(), nullptr, pf_self, 1, FFTW_BACKWARD, flag));
+        1, n_x, p.nrays_self_full, plan_aux.data(), nullptr, 1, nx,
+        plan_sb.data(), nullptr, pf_self, 1, FFTW_BACKWARD, flag));
   }
 }
 
 } // namespace
+
+fftw_complex *PwPlan::rr_data(bool full_z) noexcept {
+  if (pin_count > 0 && rr_ptr)
+    return rr_ptr;
+  const size_t need = (full_z || !is_half) ? rr_len_full : rr_len_half;
+  priv_rr_buf.ensure(need, true);
+  rr_ptr = priv_rr_buf.data();
+  rr_cap = priv_rr_buf.size();
+  return rr_ptr;
+}
+
+fftw_complex *PwPlan::sb_data(bool full_z) noexcept {
+  if (pin_count > 0 && sb_ptr)
+    return sb_ptr;
+  const size_t need = (full_z || !is_half) ? sb_len_full : sb_len_half;
+  priv_sb_buf.ensure(need, true);
+  sb_ptr = priv_sb_buf.data();
+  sb_cap = priv_sb_buf.size();
+  return sb_ptr;
+}
+
+void PwPlan::ensure_aux(size_t need) noexcept {
+  if (need == 0)
+    need = 1;
+  if (aux_ptr && aux_cap >= need)
+    return;
+  PwPlanRegistry::instance().ensure_aux(*this, need);
+}
 
 PwPlanRegistry &PwPlanRegistry::instance() noexcept {
   static PwPlanRegistry reg;
@@ -290,8 +324,23 @@ PwPlanRegistry &PwPlanRegistry::instance() noexcept {
 
 void PwPlanRegistry::clear() {
   std::lock_guard<std::mutex> lk(mu_);
-  for (auto &p : plans_)
-    p = PwPlan{};
+  for (auto &p : plans_) {
+    if (p.pin_count > 0) {
+      p.retired = true;
+      p.in_use = false;
+    } else {
+      p = PwPlan{};
+    }
+  }
+  if (pool_.pinned) {
+    pool_.deferred_clear = true;
+  } else {
+    pool_.rr_buf.reset();
+    pool_.sb_buf.reset();
+    pool_.aux_buf.reset();
+    pool_.owner_handle = -1;
+    pool_.deferred_clear = false;
+  }
   lru_clock_ = 0;
 }
 
@@ -410,18 +459,20 @@ int32_t PwPlanRegistry::ensure_plan(
     }
   }
 
-  int32_t slot = 0;
+  int32_t slot = -1;
   uint64_t best_tick = UINT64_MAX;
   for (int i = 0; i < kPwMaxPlans; ++i) {
-    if (!plans_[i].in_use) {
+    if (!plans_[i].in_use && plans_[i].pin_count == 0) {
       slot = i;
       break;
     }
-    if (plans_[i].lru_tick < best_tick) {
+    if (plans_[i].pin_count == 0 && plans_[i].lru_tick < best_tick) {
       best_tick = plans_[i].lru_tick;
       slot = i;
     }
   }
+  if (slot < 0)
+    return -1;
 
   plans_[slot] = PwPlan{};
   PwPlan &p = plans_[slot];
@@ -620,14 +671,16 @@ int32_t PwPlanRegistry::ensure_plan(
                      p.half_lin, p.half_lin_off, p.half_tile_off,
                      p.half_ntiles);
 
-  p.rr_buf.allocate(static_cast<size_t>(std::max<int64_t>(sd_f, 1)), true);
-  p.sb_buf.allocate(static_cast<size_t>(std::max<int64_t>(
-                        static_cast<int64_t>(pf_self) * nx, 1)),
-                    true);
-  const int64_t gh_len = std::max<int64_t>(
-      1, static_cast<int64_t>(nx) *
-             (p.is_half ? p.nrays_self_half : p.nrays_self_full));
-  p.gin_half.allocate(static_cast<size_t>(gh_len));
+  p.rr_len_half = static_cast<size_t>(std::max<int64_t>(sd_h, 1));
+  p.rr_len_full = static_cast<size_t>(std::max<int64_t>(sd_f, 1));
+  p.sb_len_half = static_cast<size_t>(
+      std::max<int64_t>(static_cast<int64_t>(ph_self) * nx, 1));
+  p.sb_len_full = static_cast<size_t>(
+      std::max<int64_t>(static_cast<int64_t>(pf_self) * nx, 1));
+  p.aux_len_half = static_cast<size_t>(
+      std::max<int64_t>(static_cast<int64_t>(nx) * p.nrays_self_half, 1));
+  p.aux_len_full = static_cast<size_t>(
+      std::max<int64_t>(static_cast<int64_t>(nx) * p.nrays_self_full, 1));
 
   p.thr.resize(static_cast<size_t>(cur_nth));
   const size_t x_wrk_sz = static_cast<size_t>(kPwXChunk) * nx;
@@ -643,20 +696,13 @@ int32_t PwPlanRegistry::ensure_plan(
   return slot;
 }
 
-void PwPlanRegistry::get_mpi_bufs(int32_t handle, int32_t use_half,
-                                  void **rr_buf, int64_t *rr_len, void **sb_buf,
-                                  int64_t *sb_len, int32_t *fw_scount,
-                                  int32_t *fw_sdispl, int32_t *fw_rcount,
-                                  int32_t *fw_rdispl, int32_t *bw_scount,
-                                  int32_t *bw_sdispl, int32_t *bw_rcount,
-                                  int32_t *bw_rdispl) noexcept {
-  PwPlan &p = plans_[handle];
-  *rr_buf = p.rr_buf.data();
-  *rr_len = static_cast<int64_t>(p.rr_buf.size());
-  *sb_buf = p.sb_buf.data();
-  *sb_len = static_cast<int64_t>(p.sb_buf.size());
+namespace {
+inline void copy_mpi_tables(const PwPlan &p, bool half, int32_t *fw_scount,
+                            int32_t *fw_sdispl, int32_t *fw_rcount,
+                            int32_t *fw_rdispl, int32_t *bw_scount,
+                            int32_t *bw_sdispl, int32_t *bw_rcount,
+                            int32_t *bw_rdispl) noexcept {
   const size_t sz = static_cast<size_t>(p.np) * sizeof(int32_t);
-  const bool half = (use_half && p.is_half);
   std::memcpy(fw_scount, (half ? p.fw_sc_half : p.fw_sc_full).data(), sz);
   std::memcpy(fw_sdispl, (half ? p.fw_sd_half : p.fw_sd_full).data(), sz);
   std::memcpy(fw_rcount, (half ? p.fw_rc_half : p.fw_rc_full).data(), sz);
@@ -665,6 +711,145 @@ void PwPlanRegistry::get_mpi_bufs(int32_t handle, int32_t use_half,
   std::memcpy(bw_sdispl, (half ? p.bw_sd_half : p.bw_sd_full).data(), sz);
   std::memcpy(bw_rcount, (half ? p.bw_rc_half : p.bw_rc_full).data(), sz);
   std::memcpy(bw_rdispl, (half ? p.bw_rd_half : p.bw_rd_full).data(), sz);
+}
+} // namespace
+
+void PwPlanRegistry::acquire_mpi_bufs(
+    int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
+    void **sb_buf, int64_t *sb_len, int32_t *fw_scount, int32_t *fw_sdispl,
+    int32_t *fw_rcount, int32_t *fw_rdispl, int32_t *bw_scount,
+    int32_t *bw_sdispl, int32_t *bw_rcount, int32_t *bw_rdispl) noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  PwPlan &p = plans_[handle];
+  const bool half = (use_half && p.is_half);
+  const size_t need_rr = half ? p.rr_len_half : p.rr_len_full;
+  const size_t need_sb = half ? p.sb_len_half : p.sb_len_full;
+
+  if (p.pin_count == 0) {
+    if (!pool_.pinned) {
+      pool_.rr_buf.ensure(need_rr, true);
+      pool_.sb_buf.ensure(need_sb, true);
+      pool_.pinned = true;
+      pool_.owner_handle = handle;
+      p.using_pool = true;
+      p.rr_ptr = pool_.rr_buf.data();
+      p.rr_cap = pool_.rr_buf.size();
+      p.sb_ptr = pool_.sb_buf.data();
+      p.sb_cap = pool_.sb_buf.size();
+      p.aux_ptr = pool_.aux_buf.data();
+      p.aux_cap = pool_.aux_buf.size();
+    } else {
+      p.using_pool = false;
+      p.priv_rr_buf.ensure(need_rr, true);
+      p.priv_sb_buf.ensure(need_sb, true);
+      p.rr_ptr = p.priv_rr_buf.data();
+      p.rr_cap = p.priv_rr_buf.size();
+      p.sb_ptr = p.priv_sb_buf.data();
+      p.sb_cap = p.priv_sb_buf.size();
+      p.aux_ptr = p.priv_aux_buf.data();
+      p.aux_cap = p.priv_aux_buf.size();
+    }
+  }
+  ++p.pin_count;
+
+  *rr_buf = p.rr_ptr;
+  *rr_len = static_cast<int64_t>(p.rr_cap);
+  *sb_buf = p.sb_ptr;
+  *sb_len = static_cast<int64_t>(p.sb_cap);
+  copy_mpi_tables(p, half, fw_scount, fw_sdispl, fw_rcount, fw_rdispl,
+                  bw_scount, bw_sdispl, bw_rcount, bw_rdispl);
+}
+
+void PwPlanRegistry::release_mpi_bufs(int32_t handle) noexcept {
+  if (handle < 0 || handle >= kPwMaxPlans)
+    return;
+  std::lock_guard<std::mutex> lk(mu_);
+  PwPlan &p = plans_[handle];
+  if (p.pin_count <= 0)
+    return;
+  --p.pin_count;
+  if (p.pin_count == 0) {
+    const bool was_pool = p.using_pool;
+    p.using_pool = false;
+    p.rr_ptr = nullptr;
+    p.rr_cap = 0;
+    p.sb_ptr = nullptr;
+    p.sb_cap = 0;
+    p.aux_ptr = nullptr;
+    p.aux_cap = 0;
+    if (was_pool && pool_.owner_handle == handle) {
+      pool_.pinned = false;
+      pool_.owner_handle = -1;
+      if (pool_.deferred_clear) {
+        pool_.rr_buf.reset();
+        pool_.sb_buf.reset();
+        pool_.aux_buf.reset();
+        pool_.deferred_clear = false;
+      }
+    } else if (!was_pool) {
+      p.priv_rr_buf.reset();
+      p.priv_sb_buf.reset();
+      p.priv_aux_buf.reset();
+    }
+    if (p.retired) {
+      p = PwPlan{};
+    }
+  }
+}
+
+void PwPlanRegistry::get_mpi_bufs(int32_t handle, int32_t use_half,
+                                  void **rr_buf, int64_t *rr_len, void **sb_buf,
+                                  int64_t *sb_len, int32_t *fw_scount,
+                                  int32_t *fw_sdispl, int32_t *fw_rcount,
+                                  int32_t *fw_rdispl, int32_t *bw_scount,
+                                  int32_t *bw_sdispl, int32_t *bw_rcount,
+                                  int32_t *bw_rdispl) noexcept {
+  PwPlan &p = plans_[handle];
+  const bool half = (use_half && p.is_half);
+  fftw_complex *rr = p.rr_data(!half);
+  fftw_complex *sb = p.sb_data(!half);
+  *rr_buf = rr;
+  *rr_len = static_cast<int64_t>(p.rr_cap);
+  *sb_buf = sb;
+  *sb_len = static_cast<int64_t>(p.sb_cap);
+  copy_mpi_tables(p, half, fw_scount, fw_sdispl, fw_rcount, fw_rdispl,
+                  bw_scount, bw_sdispl, bw_rcount, bw_rdispl);
+}
+
+void PwPlanRegistry::ensure_aux(PwPlan &p, size_t need) noexcept {
+  if (p.pin_count > 0 && p.using_pool) {
+    std::lock_guard<std::mutex> lk(mu_);
+    pool_.aux_buf.ensure(need);
+    p.aux_ptr = pool_.aux_buf.data();
+    p.aux_cap = pool_.aux_buf.size();
+  } else {
+    p.priv_aux_buf.ensure(need);
+    p.aux_ptr = p.priv_aux_buf.data();
+    p.aux_cap = p.priv_aux_buf.size();
+  }
+}
+
+void PwPlanRegistry::get_scratch_stats(int64_t *pool_rr_cap,
+                                       int64_t *pool_sb_cap,
+                                       int64_t *pool_aux_cap,
+                                       int32_t *pool_pinned,
+                                       int32_t *pinned_plans) noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (pool_rr_cap)
+    *pool_rr_cap = static_cast<int64_t>(pool_.rr_buf.size());
+  if (pool_sb_cap)
+    *pool_sb_cap = static_cast<int64_t>(pool_.sb_buf.size());
+  if (pool_aux_cap)
+    *pool_aux_cap = static_cast<int64_t>(pool_.aux_buf.size());
+  if (pool_pinned)
+    *pool_pinned = pool_.pinned ? 1 : 0;
+  if (pinned_plans) {
+    int32_t n = 0;
+    for (const auto &p : plans_)
+      if (p.pin_count > 0)
+        ++n;
+    *pinned_plans = n;
+  }
 }
 
 #endif /* __FFTW3 */

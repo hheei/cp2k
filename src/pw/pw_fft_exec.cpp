@@ -43,7 +43,8 @@ inline void zero_sb_pad(fftw_complex *sb, int32_t nx, int32_t nr,
 
 /* Unified templated plane <-> rr_buf pack/unpack */
 template <bool IsPack>
-inline void transfer_plane_rr(const PwPlan &p, int32_t ix, fftw_complex *c_out,
+inline void transfer_plane_rr(const PwPlan &p, fftw_complex *rr_base,
+                              int32_t ix, fftw_complex *c_out,
                               bool use_half) noexcept {
   const int32_t np = p.np;
   const int32_t *nray = use_half ? p.nray_half.data() : p.nray_full.data();
@@ -122,8 +123,7 @@ inline void transfer_plane_rr(const PwPlan &p, int32_t ix, fftw_complex *c_out,
         if (len <= 0)
           continue;
         double *rr_seg = reinterpret_cast<double *>(
-            const_cast<fftw_complex *>(p.rr_buf.data()) +
-            static_cast<int64_t>(disp[ip]) +
+            rr_base + static_cast<int64_t>(disp[ip]) +
             static_cast<int64_t>(ix) * pitch[ip] + ir0);
         copy_seg(lin + off[ip] + ir0, rr_seg, len, true);
       }
@@ -133,8 +133,8 @@ inline void transfer_plane_rr(const PwPlan &p, int32_t ix, fftw_complex *c_out,
         const int32_t nr = nray[ip], pr = pitch[ip];
         if (pr > nr && nr > 0) {
           double *dst = reinterpret_cast<double *>(
-              const_cast<fftw_complex *>(p.rr_buf.data()) +
-              static_cast<int64_t>(disp[ip]) + static_cast<int64_t>(ix) * pr);
+              rr_base + static_cast<int64_t>(disp[ip]) +
+              static_cast<int64_t>(ix) * pr);
           for (int32_t r = nr; r < pr; ++r)
             dst[2LL * r + 0] = dst[2LL * r + 1] = 0.0;
         }
@@ -149,8 +149,8 @@ inline void transfer_plane_rr(const PwPlan &p, int32_t ix, fftw_complex *c_out,
       continue;
     const int32_t pr = pitch[ip];
     double *rr_seg = reinterpret_cast<double *>(
-        const_cast<fftw_complex *>(p.rr_buf.data()) +
-        static_cast<int64_t>(disp[ip]) + static_cast<int64_t>(ix) * pr);
+        rr_base + static_cast<int64_t>(disp[ip]) +
+        static_cast<int64_t>(ix) * pr);
     copy_seg(lin + off[ip], rr_seg, nr, false);
     if constexpr (IsPack) {
       for (int32_t r = nr; r < pr; ++r)
@@ -225,6 +225,7 @@ inline void run_pair_yz_fw(PwPlan &p, Pack4 &&pack4, Pack1 &&pack1) {
     PwPlanRegistry::instance().ensure_c2c_plans(p);
   const int64_t plane_c = static_cast<int64_t>(nz) * p.ny_pad_c;
   const int32_t ny_pad = p.ny_pad_c;
+  fftw_complex *rr_base = p.rr_data(true);
 
   parallel_range(
       nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
@@ -277,7 +278,7 @@ inline void run_pair_yz_fw(PwPlan &p, Pack4 &&pack4, Pack1 &&pack1) {
                              ws.c_tmp.data());
             fftw_execute_dft(p.p_c2c_y_fw.get(), ws.c_tmp.data(),
                              ws.c_out.data());
-            transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + k),
+            transfer_plane_rr<true>(p, rr_base, static_cast<int32_t>(x0 + k),
                                     ws.c_out.data(), false);
           }
         }
@@ -291,6 +292,7 @@ inline void run_r3d_yz_fw(PwPlan &p, ExtractStrip &&extract_strip) {
   if (!p.r2c_plans_ready)
     PwPlanRegistry::instance().ensure_r2c_plans(p);
   const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
+  fftw_complex *rr_base = p.rr_data(!p.is_half);
 
   parallel_range(
       p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
@@ -305,7 +307,7 @@ inline void run_r3d_yz_fw(PwPlan &p, ExtractStrip &&extract_strip) {
             fftw_execute_dft(p.p_c2c_y_half_fw.get(), ws.c_tmp.data(),
                              ws.c_out.data());
             if (p.is_half) {
-              transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + b),
+              transfer_plane_rr<true>(p, rr_base, static_cast<int32_t>(x0 + b),
                                       ws.c_out.data(), true);
             } else {
               const double *src = ws.c_out.as_double();
@@ -317,7 +319,7 @@ inline void run_r3d_yz_fw(PwPlan &p, ExtractStrip &&extract_strip) {
                 const int32_t *rmap =
                     p.full_r2c_src.data() + p.full_lin_off[ip];
                 double *dst = reinterpret_cast<double *>(
-                    p.rr_buf.data() + p.fw_sd_full[ip] + (x0 + b) * pr);
+                    rr_base + p.fw_sd_full[ip] + (x0 + b) * pr);
                 for (int32_t ir = 0; ir < nr; ++ir) {
                   const int32_t m = rmap[ir];
                   if (m >= 0) {
@@ -546,9 +548,10 @@ inline void exec_x_bw_r3d(PwPlan &p, fftw_complex *src_rays) {
       p.is_half ? p.pitch_half[p.my_pos] : p.pitch_full[p.my_pos];
   const bool use_chunk = p.is_half ? (p.use_chunk_x_half || !p.p_x_str_bw_half)
                                    : (p.use_chunk_x_full || !p.p_x_str_bw_full);
+  fftw_complex *sb_base = p.sb_data(!p.is_half);
   if (use_chunk) {
     run_x_bw_chunked(
-        p, nr, pr, p.sb_buf.data(),
+        p, nr, pr, sb_base,
         [&](int64_t r0, fftw_complex *, fftw_complex *xb) {
           fftw_execute_dft(p.p_x_bw_b8.get(), src_rays + r0 * nx, xb);
         },
@@ -557,8 +560,8 @@ inline void exec_x_bw_r3d(PwPlan &p, fftw_complex *src_rays) {
         });
   } else {
     fftw_execute_dft((p.is_half ? p.p_x_str_bw_half : p.p_x_str_bw_full).get(),
-                     src_rays, p.sb_buf.data());
-    zero_sb_pad(p.sb_buf.data(), nx, nr, pr);
+                     src_rays, sb_base);
+    zero_sb_pad(sb_base, nx, nr, pr);
   }
 }
 
@@ -570,6 +573,7 @@ inline void run_r3d_yz_bw(PwPlan &p, ScatterStrip &&scatter_strip) {
     PwPlanRegistry::instance().ensure_r2c_plans(p);
   const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
   const int64_t half_plane_pts = static_cast<int64_t>(p.ny) * p.nz_h;
+  fftw_complex *rr_base = p.rr_data(!p.is_half);
 
   parallel_range(
       p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
@@ -579,7 +583,7 @@ inline void run_r3d_yz_bw(PwPlan &p, ScatterStrip &&scatter_strip) {
               (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
           for (int32_t b = 0; b < bx; ++b) {
             if (p.is_half) {
-              transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + b),
+              transfer_plane_rr<false>(p, rr_base, static_cast<int32_t>(x0 + b),
                                        ws.c_out.data(), true);
             } else {
               double *dst = ws.c_out.as_double();
@@ -595,7 +599,7 @@ inline void run_r3d_yz_bw(PwPlan &p, ScatterStrip &&scatter_strip) {
                 const int32_t *cmap = p.full_c2r_conj.data() + off;
                 const int32_t *mmap = p.full_c2r_mir.data() + off;
                 const double *src = reinterpret_cast<const double *>(
-                    p.rr_buf.data() + p.bw_rd_full[ip] + (x0 + b) * pr);
+                    rr_base + p.bw_rd_full[ip] + (x0 + b) * pr);
                 for (int32_t ir = 0; ir < nr; ++ir) {
                   const double vr = 0.5 * src[2LL * ir + 0];
                   const double vi = 0.5 * src[2LL * ir + 1];
@@ -676,26 +680,27 @@ void r3d_x_fw_gather(PwPlan &p, double scale, double *pw_c1d) {
   const bool use_chunk = p.is_half ? (p.use_chunk_x_half || !p.p_x_str_fw_half)
                                    : (p.use_chunk_x_full || !p.p_x_str_fw_full);
   if (nr > 0) {
+    p.ensure_aux(static_cast<size_t>(nx) * nr);
+    fftw_complex *sb_base = p.sb_data(!p.is_half);
+    fftw_complex *aux_base = p.aux_data();
     if (use_chunk) {
       run_x_fw_chunked(
-          p, nr, pr, p.sb_buf.data(),
+          p, nr, pr, sb_base,
           [&](int64_t r0, fftw_complex *xa, fftw_complex *) {
-            fftw_execute_dft(p.p_x_fw_b8.get(), xa,
-                             p.gin_half.data() + r0 * nx);
+            fftw_execute_dft(p.p_x_fw_b8.get(), xa, aux_base + r0 * nx);
           },
           [&](int64_t r0, fftw_complex *xa, fftw_complex *) {
-            fftw_execute_dft(p.p_x_fw_b1.get(), xa,
-                             p.gin_half.data() + r0 * nx);
+            fftw_execute_dft(p.p_x_fw_b1.get(), xa, aux_base + r0 * nx);
           });
     } else {
       fftw_execute_dft(
-          (p.is_half ? p.p_x_str_fw_half : p.p_x_str_fw_full).get(),
-          p.sb_buf.data(), p.gin_half.data());
+          (p.is_half ? p.p_x_str_fw_half : p.p_x_str_fw_full).get(), sb_base,
+          aux_base);
     }
   }
   if (ngpts <= 0)
     return;
-  const double *src = p.gin_half.as_double();
+  const double *src = p.aux_as_double();
   if (p.is_half) {
     if (p.gmap_half_gather.empty())
       return;
@@ -737,8 +742,9 @@ void r3d_scatter_x_bw(PwPlan &p, const double *pw_c1d) {
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
   if (nr <= 0)
     return;
-  scatter_c1d_to_rays(p, pw_c1d, p.gin_half.as_double());
-  exec_x_bw_r3d(p, p.gin_half.data());
+  p.ensure_aux(static_cast<size_t>(p.nx) * nr);
+  scatter_c1d_to_rays(p, pw_c1d, p.aux_as_double());
+  exec_x_bw_r3d(p, p.aux_data());
 }
 
 void r3d_yz_bw_unpack(PwPlan &p, double *r3d) {
@@ -757,26 +763,27 @@ void r3d_x_fw_gather_gidx_add(PwPlan &p, double scale, const int32_t *gidx,
   const bool use_chunk = p.is_half ? (p.use_chunk_x_half || !p.p_x_str_fw_half)
                                    : (p.use_chunk_x_full || !p.p_x_str_fw_full);
   if (nr > 0) {
+    p.ensure_aux(static_cast<size_t>(nx) * nr);
+    fftw_complex *sb_base = p.sb_data(!p.is_half);
+    fftw_complex *aux_base = p.aux_data();
     if (use_chunk) {
       run_x_fw_chunked(
-          p, nr, pr, p.sb_buf.data(),
+          p, nr, pr, sb_base,
           [&](int64_t r0, fftw_complex *xa, fftw_complex *) {
-            fftw_execute_dft(p.p_x_fw_b8.get(), xa,
-                             p.gin_half.data() + r0 * nx);
+            fftw_execute_dft(p.p_x_fw_b8.get(), xa, aux_base + r0 * nx);
           },
           [&](int64_t r0, fftw_complex *xa, fftw_complex *) {
-            fftw_execute_dft(p.p_x_fw_b1.get(), xa,
-                             p.gin_half.data() + r0 * nx);
+            fftw_execute_dft(p.p_x_fw_b1.get(), xa, aux_base + r0 * nx);
           });
     } else {
       fftw_execute_dft(
-          (p.is_half ? p.p_x_str_fw_half : p.p_x_str_fw_full).get(),
-          p.sb_buf.data(), p.gin_half.data());
+          (p.is_half ? p.p_x_str_fw_half : p.p_x_str_fw_full).get(), sb_base,
+          aux_base);
     }
   }
   if (ngpts <= 0)
     return;
-  const double *src = p.gin_half.as_double();
+  const double *src = p.aux_as_double();
   if (p.is_half) {
     if (p.gmap_half_gather.empty())
       return;
@@ -828,8 +835,9 @@ void r3d_scatter_gidx_x_bw(PwPlan &p, const double *pw_c1d_fine,
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
   if (nr <= 0)
     return;
-  scatter_c1d_gidx_to_rays(p, pw_c1d_fine, gidx, p.gin_half.as_double());
-  exec_x_bw_r3d(p, p.gin_half.data());
+  p.ensure_aux(static_cast<size_t>(p.nx) * nr);
+  scatter_c1d_gidx_to_rays(p, pw_c1d_fine, gidx, p.aux_as_double());
+  exec_x_bw_r3d(p, p.aux_data());
 }
 
 void r3d_yz_bw_unpack_scale(PwPlan &p, double scale, double *r3d) {
@@ -849,6 +857,7 @@ void c3d_yz_fw_pack(PwPlan &p, const double *c3d) {
   if (!p.c2c_plans_ready)
     PwPlanRegistry::instance().ensure_c2c_plans(p);
   const int64_t plane_c = static_cast<int64_t>(p.nz) * p.ny_pad_c;
+  fftw_complex *rr_base = p.rr_data(true);
 
   parallel_range(
       p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
@@ -864,7 +873,7 @@ void c3d_yz_fw_pack(PwPlan &p, const double *c3d) {
                              ws.c_tmp.data());
             fftw_execute_dft(p.p_c2c_y_fw.get(), ws.c_tmp.data(),
                              ws.c_out.data());
-            transfer_plane_rr<true>(p, static_cast<int32_t>(x0 + b),
+            transfer_plane_rr<true>(p, rr_base, static_cast<int32_t>(x0 + b),
                                     ws.c_out.data(), false);
           }
         }
@@ -876,9 +885,10 @@ void c3d_x_fw(PwPlan &p, double *gin) {
   if (nr <= 0)
     return;
   auto *g_c = reinterpret_cast<fftw_complex *>(gin);
+  fftw_complex *sb_base = p.sb_data(true);
   if (p.use_chunk_x_full || !p.p_x_str_fw_full) {
     run_x_fw_chunked(
-        p, nr, pr, p.sb_buf.data(),
+        p, nr, pr, sb_base,
         [&](int64_t r0, fftw_complex *xa, fftw_complex *) {
           fftw_execute_dft(p.p_x_fw_b8.get(), xa, g_c + r0 * nx);
         },
@@ -886,7 +896,7 @@ void c3d_x_fw(PwPlan &p, double *gin) {
           fftw_execute_dft(p.p_x_fw_b1.get(), xa, g_c + r0 * nx);
         });
   } else {
-    fftw_execute_dft(p.p_x_str_fw_full.get(), p.sb_buf.data(), g_c);
+    fftw_execute_dft(p.p_x_str_fw_full.get(), sb_base, g_c);
   }
 }
 
@@ -896,9 +906,10 @@ void c3d_x_bw(PwPlan &p, const double *gin) {
     return;
   auto *g_c =
       const_cast<fftw_complex *>(reinterpret_cast<const fftw_complex *>(gin));
+  fftw_complex *sb_base = p.sb_data(true);
   if (p.use_chunk_x_full || !p.p_x_str_bw_full) {
     run_x_bw_chunked(
-        p, nr, pr, p.sb_buf.data(),
+        p, nr, pr, sb_base,
         [&](int64_t r0, fftw_complex *, fftw_complex *xb) {
           fftw_execute_dft(p.p_x_bw_b8.get(), g_c + r0 * nx, xb);
         },
@@ -906,8 +917,8 @@ void c3d_x_bw(PwPlan &p, const double *gin) {
           fftw_execute_dft(p.p_x_bw_b1.get(), g_c + r0 * nx, xb);
         });
   } else {
-    fftw_execute_dft(p.p_x_str_bw_full.get(), g_c, p.sb_buf.data());
-    zero_sb_pad(p.sb_buf.data(), nx, nr, pr);
+    fftw_execute_dft(p.p_x_str_bw_full.get(), g_c, sb_base);
+    zero_sb_pad(sb_base, nx, nr, pr);
   }
 }
 
@@ -917,6 +928,7 @@ void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
   if (!p.c2c_plans_ready)
     PwPlanRegistry::instance().ensure_c2c_plans(p);
   const int64_t plane_c = static_cast<int64_t>(p.nz) * p.ny_pad_c;
+  fftw_complex *rr_base = p.rr_data(true);
 
   parallel_range(
       p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
@@ -925,7 +937,7 @@ void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
           const int32_t bx =
               (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
           for (int32_t b = 0; b < bx; ++b) {
-            transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + b),
+            transfer_plane_rr<false>(p, rr_base, static_cast<int32_t>(x0 + b),
                                      ws.c_out.data(), false);
             fftw_execute_dft(p.p_c2c_y_bw.get(), ws.c_out.data(),
                              ws.c_tmp.data());
@@ -1056,6 +1068,7 @@ void pair_yz_bw_unpack(PwPlan &p, double *a, double *b, int32_t add_mode) {
     PwPlanRegistry::instance().ensure_c2c_plans(p);
   const int64_t plane_c = static_cast<int64_t>(nz) * p.ny_pad_c;
   const int32_t ny_pad = p.ny_pad_c;
+  fftw_complex *rr_base = p.rr_data(true);
 
   parallel_range(
       nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
@@ -1064,7 +1077,7 @@ void pair_yz_bw_unpack(PwPlan &p, double *a, double *b, int32_t add_mode) {
           const int32_t bx =
               (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
           for (int32_t k = 0; k < bx; ++k) {
-            transfer_plane_rr<false>(p, static_cast<int32_t>(x0 + k),
+            transfer_plane_rr<false>(p, rr_base, static_cast<int32_t>(x0 + k),
                                      ws.c_out.data(), false);
             fftw_execute_dft(p.p_c2c_y_bw.get(), ws.c_out.data(),
                              ws.c_tmp.data());
@@ -1156,19 +1169,21 @@ void ray_x_fw_store(PwPlan &p, double scale, bool use_half_mode) {
   const int32_t nx = p.nx;
   if (rm.nr <= 0)
     return;
-  p.z_rays.ensure(static_cast<size_t>(nx) * rm.nr);
+  p.ensure_aux(static_cast<size_t>(nx) * rm.nr);
+  fftw_complex *sb_base = p.sb_data(!(use_half_mode && p.is_half));
+  double *aux_d = p.aux_as_double();
   run_x_fw_chunked(
-      p, rm.nr, rm.pr, p.sb_buf.data(),
+      p, rm.nr, rm.pr, sb_base,
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.p_x_fw_b8.get(), xa, xb);
         call_mlir_scale_complex(kPwXChunk * nx,
                                 reinterpret_cast<const double *>(xb), scale,
-                                p.z_rays.as_double() + 2LL * r0 * nx);
+                                aux_d + 2LL * r0 * nx);
       },
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.p_x_fw_b1.get(), xa, xb);
         call_mlir_scale_complex(nx, reinterpret_cast<const double *>(xb), scale,
-                                p.z_rays.as_double() + 2LL * r0 * nx);
+                                aux_d + 2LL * r0 * nx);
       });
 }
 
@@ -1176,7 +1191,7 @@ void ray_derive_x_bw(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
                      bool use_half_mode) {
   const auto rm = select_ray_mode(p, use_half_mode);
   const int32_t nx = p.nx;
-  if (rm.nr <= 0 || !p.z_rays)
+  if (rm.nr <= 0 || !p.has_aux())
     return;
   std::vector<double> gx;
   if (dir0 == 0) {
@@ -1185,20 +1200,22 @@ void ray_derive_x_bw(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
       gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
   }
   const double *gx_ptr = gx.empty() ? nullptr : gx.data();
+  fftw_complex *sb_base = p.sb_data(!(use_half_mode && p.is_half));
+  const double *aux_d = p.aux_as_double();
   run_x_bw_chunked(
-      p, rm.nr, rm.pr, p.sb_buf.data(),
+      p, rm.nr, rm.pr, sb_base,
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         for (int b = 0; b < kPwXChunk; ++b) {
           apply_ray_ig(
               nx, p.ny, p.nz, dir0, b_dir, nyq, 1.0, 0, gx_ptr, rm.ky0, rm.kz0,
-              r0 + b, p.z_rays.as_double() + 2LL * (r0 + b) * nx,
+              r0 + b, aux_d + 2LL * (r0 + b) * nx,
               reinterpret_cast<double *>(xa + static_cast<int64_t>(b) * nx));
         }
         fftw_execute_dft(p.p_x_bw_b8.get(), xa, xb);
       },
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, 1.0, 0, gx_ptr, rm.ky0,
-                     rm.kz0, r0, p.z_rays.as_double() + 2LL * r0 * nx,
+                     rm.kz0, r0, aux_d + 2LL * r0 * nx,
                      reinterpret_cast<double *>(xa));
         fftw_execute_dft(p.p_x_bw_b1.get(), xa, xb);
       });
@@ -1210,7 +1227,7 @@ void ray_x_fw_derive_accum(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
   const int32_t nx = p.nx;
   if (rm.nr <= 0)
     return;
-  p.z_rays.ensure(static_cast<size_t>(nx) * rm.nr);
+  p.ensure_aux(static_cast<size_t>(nx) * rm.nr);
   std::vector<double> gx;
   if (dir0 == 0) {
     gx.resize(nx);
@@ -1218,8 +1235,10 @@ void ray_x_fw_derive_accum(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
       gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
   }
   const double *gx_ptr = gx.empty() ? nullptr : gx.data();
+  fftw_complex *sb_base = p.sb_data(!(use_half_mode && p.is_half));
+  double *aux_d = p.aux_as_double();
   run_x_fw_chunked(
-      p, rm.nr, rm.pr, p.sb_buf.data(),
+      p, rm.nr, rm.pr, sb_base,
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.p_x_fw_b8.get(), xa, xb);
         for (int b = 0; b < kPwXChunk; ++b) {
@@ -1227,24 +1246,24 @@ void ray_x_fw_derive_accum(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
                        rm.ky0, rm.kz0, r0 + b,
                        reinterpret_cast<const double *>(
                            xb + static_cast<int64_t>(b) * nx),
-                       p.z_rays.as_double() + 2LL * (r0 + b) * nx);
+                       aux_d + 2LL * (r0 + b) * nx);
         }
       },
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.p_x_fw_b1.get(), xa, xb);
         apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, scale, accum, gx_ptr,
                      rm.ky0, rm.kz0, r0, reinterpret_cast<const double *>(xb),
-                     p.z_rays.as_double() + 2LL * r0 * nx);
+                     aux_d + 2LL * r0 * nx);
       });
 }
 
 void ray_x_bw_from_store(PwPlan &p, bool use_half_mode) {
-  if (!p.z_rays)
+  if (!p.has_aux())
     return;
   if (use_half_mode) {
-    exec_x_bw_r3d(p, p.z_rays.data());
+    exec_x_bw_r3d(p, p.aux_data());
   } else {
-    c3d_x_bw(p, p.z_rays.as_double());
+    c3d_x_bw(p, p.aux_as_double());
   }
 }
 
@@ -1259,8 +1278,8 @@ int32_t pair_scatter_store(PwPlan &p, const double *rho_g1,
   const int64_t n_pts = static_cast<int64_t>(p.nx) * p.nrays_self_full;
   if (n_pts <= 0)
     return 1;
-  p.z_rays.ensure(static_cast<size_t>(n_pts));
-  double *dst = p.z_rays.as_double();
+  p.ensure_aux(static_cast<size_t>(n_pts));
+  double *dst = p.aux_as_double();
   if (p.ngpts <= 0 || p.full_sym_pos.empty()) {
     std::memset(dst, 0, static_cast<size_t>(n_pts) * 2U * sizeof(double));
     return 1;
@@ -1309,8 +1328,8 @@ void r3d_scatter_store(PwPlan &p, const double *pw_c1d) {
   const int32_t nr = p.is_half ? p.nrays_self_half : p.nrays_self_full;
   if (nr <= 0)
     return;
-  p.z_rays.ensure(static_cast<size_t>(p.nx) * nr);
-  scatter_c1d_to_rays(p, pw_c1d, p.z_rays.as_double());
+  p.ensure_aux(static_cast<size_t>(p.nx) * nr);
+  scatter_c1d_to_rays(p, pw_c1d, p.aux_as_double());
 }
 
 void r3d_yz_bw_unpack_grad_norm(PwPlan &p, double *dz, const double *dx,

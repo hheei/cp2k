@@ -1534,6 +1534,159 @@ static void test_rs_pw_gidx_fuse(const char *label, int grid_id, int nx, int ny,
   free_sim_grid(&g);
 }
 
+static void test_scratch_pool_and_pinning(void) {
+  cp2k_mlir_pw_finalize();
+  int64_t prr = -1, psb = -1, paux = -1;
+  int32_t ppin = -1, nplans_pin = -1;
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  if (prr != 0 || psb != 0 || paux != 0 || ppin != 0 || nplans_pin != 0) {
+    fprintf(stderr, "FAIL: scratch pool not empty after finalize\n");
+    exit(1);
+  }
+
+  /* 1. Half-Z right-sizing -> Full-Z on-demand growth */
+  sim_grid_t g_big, g_small;
+  build_sim_grid(&g_big, 501, 20, 20, 24, PW_FULLSPACE, 0, 1, 1);
+  build_sim_grid(&g_small, 502, 12, 12, 14, PW_FULLSPACE, 0, 1, 1);
+  if (!g_big.is_half[0] || !g_small.is_half[0]) {
+    fprintf(stderr, "FAIL: expected Half-Z plans for scratch pool test\n");
+    exit(1);
+  }
+  /* Before acquire, ensure_plan allocates 0 pool bytes */
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  if (prr != 0 || psb != 0 || paux != 0) {
+    fprintf(stderr, "FAIL: ensure_plan eagerly allocated scratch pool\n");
+    exit(1);
+  }
+
+  void *rr1 = NULL, *sb1 = NULL, *rr2 = NULL, *sb2 = NULL;
+  int64_t rrl1 = 0, sbl1 = 0, rrl2 = 0, sbl2 = 0;
+  int32_t fsc[NP], fsd[NP], frc[NP], frd[NP], bsc[NP], bsd[NP], brc[NP],
+      brd[NP];
+
+  /* Acquire Half-Z on g_big rank 0 */
+  cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 1, &rr1, &rrl1, &sb1, &sbl1,
+                                fsc, fsd, frc, frd, bsc, bsd, brc, brd);
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  int64_t full_rr_est = (int64_t)g_big.x_cnt[0] * g_big.ny * g_big.nz;
+  if (ppin != 1 || nplans_pin != 1 || prr <= 0 || prr >= full_rr_est ||
+      paux != 0) {
+    fprintf(stderr,
+            "FAIL: Half-Z right-sizing failed (prr=%lld full_est=%lld "
+            "paux=%lld ppin=%d)\n",
+            (long long)prr, (long long)full_rr_est, (long long)paux, ppin);
+    exit(1);
+  }
+  int64_t half_rr_cap = prr;
+  int64_t half_sb_cap = psb;
+
+  /* Trigger aux_buf (gin_half / z_rays shared) while pinned */
+  double *dummy_c1d = (double *)calloc(
+      (size_t)(g_big.ngpts[0] > 0 ? g_big.ngpts[0] : 1) * 2, sizeof(double));
+  cp2k_mlir_pw_r3d_scatter_store(g_big.handles[0], dummy_c1d);
+  cp2k_mlir_pw_r3d_x_fw_gather(g_big.handles[0], 1.0, dummy_c1d);
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  if (paux <= 0 || paux >= (int64_t)g_big.nx * g_big.nyzray[0]) {
+    fprintf(stderr, "FAIL: aux_buf not right-sized to Half-Z (paux=%lld)\n",
+            (long long)paux);
+    exit(1);
+  }
+  free(dummy_c1d);
+
+  /* 2. Nested/re-entrant borrow fallback on g_small while g_big holds pool */
+  cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2, &sbl2,
+                                fsc, fsd, frc, frd, bsc, bsd, brc, brd);
+  if (rr2 == NULL || sb2 == NULL || rr2 == rr1 || sb2 == sb1) {
+    fprintf(stderr, "FAIL: nested borrow did not fall back to private buf\n");
+    exit(1);
+  }
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  if (ppin != 1 || nplans_pin != 2) {
+    fprintf(stderr, "FAIL: nested pin count wrong (%d, %d)\n", ppin,
+            nplans_pin);
+    exit(1);
+  }
+  cp2k_mlir_pw_release_mpi_bufs(g_small.handles[0]);
+  cp2k_mlir_pw_release_mpi_bufs(g_big.handles[0]);
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  if (ppin != 0 || nplans_pin != 0) {
+    fprintf(stderr, "FAIL: pool/plans not unpinned after release\n");
+    exit(1);
+  }
+
+  /* 3. Multi-grid scratch sharing: g_small now borrows exact same pool bufs */
+  cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2, &sbl2,
+                                fsc, fsd, frc, frd, bsc, bsd, brc, brd);
+  if (rr2 != rr1 || sb2 != sb1) {
+    fprintf(stderr, "FAIL: g_small did not reuse shared pool buffers\n");
+    exit(1);
+  }
+  cp2k_mlir_pw_release_mpi_bufs(g_small.handles[0]);
+
+  /* 4. On-demand Full-Z growth when use_half=0 requested on g_big */
+  cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 0, &rr1, &rrl1, &sb1, &sbl1,
+                                fsc, fsd, frc, frd, bsc, bsd, brc, brd);
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  if (prr <= half_rr_cap || psb <= half_sb_cap) {
+    fprintf(stderr,
+            "FAIL: Full-Z growth failed (prr=%lld<=%lld psb=%lld<=%lld)\n",
+            (long long)prr, (long long)half_rr_cap, (long long)psb,
+            (long long)half_sb_cap);
+    exit(1);
+  }
+
+  /* 5. LRU eviction must NEVER evict pinned g_big.handles[0] */
+  int32_t pinned_h = g_big.handles[0];
+  for (int id = 600; id < 635; id++) {
+    int32_t is_h = 0;
+    int32_t h = cp2k_mlir_pw_plan_ensure(
+        id, g_small.nx, g_small.ny, g_small.nz, g_small.x_cnt[0], NP, 0,
+        g_small.max_nray, g_small.yzp, g_small.nyzray, g_small.x_start,
+        g_small.x_cnt, PW_FULLSPACE, 0, g_small.ngpts[0], g_small.g_hat[0], 1,
+        1, &is_h);
+    if (h == pinned_h) {
+      fprintf(stderr, "FAIL: LRU evicted pinned plan slot %d!\n", pinned_h);
+      exit(1);
+    }
+  }
+  /* Re-lookup g_big.handles[0]: must still hit exact same slot */
+  int32_t is_h_chk = 0;
+  int32_t h_chk = cp2k_mlir_pw_plan_ensure(
+      5010, g_big.nx, g_big.ny, g_big.nz, g_big.x_cnt[0], NP, 0, g_big.max_nray,
+      g_big.yzp, g_big.nyzray, g_big.x_start, g_big.x_cnt, PW_FULLSPACE, 0,
+      g_big.ngpts[0], g_big.g_hat[0], 1, 1, &is_h_chk);
+  if (h_chk != pinned_h) {
+    fprintf(stderr, "FAIL: pinned plan lost after LRU pressure (%d != %d)\n",
+            h_chk, pinned_h);
+    exit(1);
+  }
+
+  /* 6. pw_plan_clear (finalize) safety while pinned: deferred free on release */
+  cp2k_mlir_pw_finalize();
+  /* Borrowed rr1/sb1 must still be valid & writable until release (ASan check) */
+  memset(rr1, 0, (size_t)rrl1 * sizeof(fftw_complex));
+  memset(sb1, 0, (size_t)sbl1 * sizeof(fftw_complex));
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  if (ppin != 1 || nplans_pin != 1 || prr <= 0) {
+    fprintf(stderr, "FAIL: finalize freed live pinned pool prematurely\n");
+    exit(1);
+  }
+  cp2k_mlir_pw_release_mpi_bufs(pinned_h);
+  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  if (ppin != 0 || nplans_pin != 0 || prr != 0 || psb != 0 || paux != 0) {
+    fprintf(stderr,
+            "FAIL: deferred finalize did not free pool on release "
+            "(rr=%lld sb=%lld aux=%lld pin=%d/%d)\n",
+            (long long)prr, (long long)psb, (long long)paux, ppin, nplans_pin);
+    exit(1);
+  }
+
+  free_sim_grid(&g_big);
+  free_sim_grid(&g_small);
+  printf("PASS [scratch_pool]: Half-Z right-size -> Full-Z grow, multi-grid "
+         "sharing, aux reuse, nested fallback, LRU pin, deferred clear\n");
+}
+
 int main(void) {
   test_real_case("HALFSPACE even 16x16x18 (sph=0)", 1, 16, 16, 18, PW_HALFSPACE,
                  0, 1, 1);
@@ -1591,6 +1744,7 @@ int main(void) {
   test_derive_and_boxes();
   test_pw_copy_pack_kernels();
   test_pw_axpy_and_gidx();
+  test_scratch_pool_and_pinning();
   cp2k_mlir_pw_finalize();
   printf("ALL PW/FFT LEGALITY TESTS PASSED (0 leaks expected under "
          "ASan/UBSan)!\n");

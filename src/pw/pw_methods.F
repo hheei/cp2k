@@ -99,6 +99,7 @@ MODULE pw_methods
 
 #if defined(__MLIR)
    TYPE :: pw_mlir_mpi_ctx_t
+      INTEGER(KIND=C_INT)                                :: plan_h = -1_C_INT
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER :: rr_f => NULL(), sb_f => NULL()
       INTEGER(KIND=C_INT), ALLOCATABLE, DIMENSION(:)      :: bw_rc, bw_rd, bw_sc, bw_sd, &
                                                              fw_rc, fw_rd, fw_sc, fw_sd
@@ -160,16 +161,22 @@ MODULE pw_methods
          INTEGER(KIND=C_INT), INTENT(OUT)                   :: out_is_half
          INTEGER(KIND=C_INT)                                :: handle
       END FUNCTION cp2k_mlir_pw_plan_ensure
-      SUBROUTINE cp2k_mlir_pw_get_mpi_bufs(handle, use_half, rr_buf, rr_len, sb_buf, sb_len, &
-                                           fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, bw_rd) &
-         BIND(C, name="cp2k_mlir_pw_get_mpi_bufs")
+      SUBROUTINE cp2k_mlir_pw_acquire_mpi_bufs(handle, use_half, rr_buf, rr_len, sb_buf, sb_len, &
+                                               fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, &
+                                               bw_rd) &
+         BIND(C, name="cp2k_mlir_pw_acquire_mpi_bufs")
          IMPORT :: C_INT, C_INT64_T, C_PTR
          INTEGER(KIND=C_INT), VALUE                         :: handle, use_half
          TYPE(C_PTR), INTENT(OUT)                           :: rr_buf, sb_buf
          INTEGER(KIND=C_INT64_T), INTENT(OUT)               :: rr_len, sb_len
          INTEGER(KIND=C_INT), DIMENSION(*), INTENT(OUT)     :: fw_sc, fw_sd, fw_rc, fw_rd
          INTEGER(KIND=C_INT), DIMENSION(*), INTENT(OUT)     :: bw_sc, bw_sd, bw_rc, bw_rd
-      END SUBROUTINE cp2k_mlir_pw_get_mpi_bufs
+      END SUBROUTINE cp2k_mlir_pw_acquire_mpi_bufs
+      SUBROUTINE cp2k_mlir_pw_release_mpi_bufs(handle) &
+         BIND(C, name="cp2k_mlir_pw_release_mpi_bufs")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT), VALUE                         :: handle
+      END SUBROUTINE cp2k_mlir_pw_release_mpi_bufs
       SUBROUTINE cp2k_mlir_pw_r3d_yz_fw_pack(handle, r3d) BIND(C, name="cp2k_mlir_pw_r3d_yz_fw_pack")
          IMPORT :: C_DOUBLE, C_INT
          INTEGER(KIND=C_INT), VALUE                         :: handle
@@ -3180,10 +3187,11 @@ CONTAINS
                                ctx%fw_rc(0:np - 1), ctx%fw_rd(0:np - 1), &
                                ctx%bw_sc(0:np - 1), ctx%bw_sd(0:np - 1), &
                                ctx%bw_rc(0:np - 1), ctx%bw_rd(0:np - 1))
-                     CALL cp2k_mlir_pw_get_mpi_bufs(plan_h, use_half, rr_ptr, rr_len, &
-                                                    sb_ptr, sb_len, &
-                                                    ctx%fw_sc, ctx%fw_sd, ctx%fw_rc, ctx%fw_rd, &
-                                                    ctx%bw_sc, ctx%bw_sd, ctx%bw_rc, ctx%bw_rd)
+                     ctx%plan_h = plan_h
+                     CALL cp2k_mlir_pw_acquire_mpi_bufs(plan_h, use_half, rr_ptr, rr_len, &
+                                                        sb_ptr, sb_len, &
+                                                        ctx%fw_sc, ctx%fw_sd, ctx%fw_rc, ctx%fw_rd, &
+                                                        ctx%bw_sc, ctx%bw_sd, ctx%bw_rc, ctx%bw_rd)
                      CALL C_F_POINTER(rr_ptr, ctx%rr_f, [rr_len])
                      CALL C_F_POINTER(sb_ptr, ctx%sb_f, [sb_len])
                   END SUBROUTINE pw_mlir_mpi_bind
@@ -3195,6 +3203,10 @@ CONTAINS
                      TYPE(pw_mlir_mpi_ctx_t), INTENT(INOUT)             :: ctx
 
                      NULLIFY (ctx%rr_f, ctx%sb_f)
+                     IF (ctx%plan_h >= 0_C_INT) THEN
+                        CALL cp2k_mlir_pw_release_mpi_bufs(ctx%plan_h)
+                        ctx%plan_h = -1_C_INT
+                     END IF
                      IF (ALLOCATED(ctx%fw_sc)) THEN
                         DEALLOCATE (ctx%fw_sc, ctx%fw_sd, ctx%fw_rc, ctx%fw_rd, &
                                     ctx%bw_sc, ctx%bw_sd, ctx%bw_rc, ctx%bw_rd)

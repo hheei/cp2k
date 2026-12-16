@@ -64,6 +64,27 @@ int32_t cp2k_mlir_pw_plan_ensure(
       out_is_half);
 }
 
+void cp2k_mlir_pw_acquire_mpi_bufs(
+    int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
+    void **sb_buf, int64_t *sb_len, int32_t *fw_scount, int32_t *fw_sdispl,
+    int32_t *fw_rcount, int32_t *fw_rdispl, int32_t *bw_scount,
+    int32_t *bw_sdispl, int32_t *bw_rcount, int32_t *bw_rdispl) {
+  cp2k::pw::PwPlanRegistry::instance().acquire_mpi_bufs(
+      handle, use_half, rr_buf, rr_len, sb_buf, sb_len, fw_scount, fw_sdispl,
+      fw_rcount, fw_rdispl, bw_scount, bw_sdispl, bw_rcount, bw_rdispl);
+}
+
+void cp2k_mlir_pw_release_mpi_bufs(int32_t handle) {
+  cp2k::pw::PwPlanRegistry::instance().release_mpi_bufs(handle);
+}
+
+void cp2k_mlir_pw_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
+                                int64_t *pool_aux_cap, int32_t *pool_pinned,
+                                int32_t *pinned_plans) {
+  cp2k::pw::PwPlanRegistry::instance().get_scratch_stats(
+      pool_rr_cap, pool_sb_cap, pool_aux_cap, pool_pinned, pinned_plans);
+}
+
 void cp2k_mlir_pw_get_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
                                int64_t *rr_len, void **sb_buf, int64_t *sb_len,
                                int32_t *fw_scount, int32_t *fw_sdispl,
@@ -283,6 +304,25 @@ int32_t cp2k_mlir_pw_plan_ensure(int32_t, int32_t, int32_t, int32_t, int32_t,
   if (out_is_half)
     *out_is_half = 0;
   return -1;
+}
+void cp2k_mlir_pw_acquire_mpi_bufs(int32_t, int32_t, void **, int64_t *,
+                                   void **, int64_t *, int32_t *, int32_t *,
+                                   int32_t *, int32_t *, int32_t *, int32_t *,
+                                   int32_t *, int32_t *) {}
+void cp2k_mlir_pw_release_mpi_bufs(int32_t) {}
+void cp2k_mlir_pw_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
+                                int64_t *pool_aux_cap, int32_t *pool_pinned,
+                                int32_t *pinned_plans) {
+  if (pool_rr_cap)
+    *pool_rr_cap = 0;
+  if (pool_sb_cap)
+    *pool_sb_cap = 0;
+  if (pool_aux_cap)
+    *pool_aux_cap = 0;
+  if (pool_pinned)
+    *pool_pinned = 0;
+  if (pinned_plans)
+    *pinned_plans = 0;
 }
 void cp2k_mlir_pw_get_mpi_bufs(int32_t, int32_t, void **, int64_t *, void **,
                                int64_t *, int32_t *, int32_t *, int32_t *,
