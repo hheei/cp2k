@@ -13,7 +13,6 @@
 #include "qs_dispersion_nonloc_kernels.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,7 +24,6 @@ using cp2k::vdw::kVdwPilotBatch;
 
 cp2k::hpc::CachedEnvFlag g_vdw_persist_ws("CP2K_VDW_PERSIST_WS", 1);
 cp2k::hpc::CachedEnvFlag g_vdw_persist_thetas("CP2K_VDW_PERSIST_THETAS", 1);
-std::atomic<int> g_vdw_batch{-1};
 
 inline bool is_exact_grid_multiple(double g, double dk, int64_t k_i) noexcept {
   if (g == 0.0)
@@ -165,20 +163,8 @@ int32_t cp2k_hpc_vdw_get_persist_thetas(void) {
   return g_vdw_persist_thetas.get();
 }
 
-int32_t cp2k_hpc_vdw_get_batch(void) {
-  if (!cp2k_hpc_vdw_get_persist_ws())
-    return 1;
-  int b = g_vdw_batch.load(std::memory_order_relaxed);
-  if (b < 0) {
-    const int req = cp2k::hpc::parse_env_int("CP2K_VDW_BATCH", 2);
-    b = (req <= 1) ? 1 : ((req <= 2) ? 2 : 4);
-    g_vdw_batch.store(b, std::memory_order_relaxed);
-  }
-  return b;
-}
-
 int cp2k_vdw_effective_batch(void) {
-  return static_cast<int>(cp2k_hpc_vdw_get_batch());
+  return cp2k_hpc_vdw_get_persist_ws() ? 2 : 1;
 }
 
 void cp2k_hpc_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
@@ -277,31 +263,6 @@ void cp2k_vdw_accum_pot_plane_k2(int n_plane, int nqs, int ch0,
                                       u_pl0, u_pl1, potential, hpot);
 }
 
-void cp2k_vdw_spline_theta_plane_k4(int n_plane, int nqs, int ch0,
-                                    const double *q_mesh, const double *d2y_ch0,
-                                    const double *d2y_ch1,
-                                    const double *d2y_ch2,
-                                    const double *d2y_ch3, const double *q0,
-                                    const double *rho, const int8_t *bin8,
-                                    double *r_pl0, double *r_pl1,
-                                    double *r_pl2, double *r_pl3) {
-  cp2k::vdw::vdw_spline_theta_plane_k4(n_plane, nqs, ch0, q_mesh, d2y_ch0,
-                                       d2y_ch1, d2y_ch2, d2y_ch3, q0, rho, bin8,
-                                       r_pl0, r_pl1, r_pl2, r_pl3);
-}
-
-void cp2k_vdw_accum_pot_plane_k4(
-    int n_plane, int nqs, int ch0, const double *q_mesh, const double *d2y_ch0,
-    const double *d2y_ch1, const double *d2y_ch2, const double *d2y_ch3,
-    const double *q0, const double *dq0_drho, const double *dq0_dgradrho,
-    const int8_t *bin8, const double *u_pl0, const double *u_pl1,
-    const double *u_pl2, const double *u_pl3, double *potential, double *hpot) {
-  cp2k::vdw::vdw_accum_pot_plane_k4(n_plane, nqs, ch0, q_mesh, d2y_ch0,
-                                    d2y_ch1, d2y_ch2, d2y_ch3, q0, dq0_drho,
-                                    dq0_dgradrho, bin8, u_pl0, u_pl1, u_pl2,
-                                    u_pl3, potential, hpot);
-}
-
 #if defined(__FFTW3)
 void cp2k_vdw_x_fft_fw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,
                              const double *sbuf_h, double *g_2d,
@@ -315,51 +276,6 @@ void cp2k_vdw_x_fft_bw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,
                              double *scratch_a, double *scratch_b) {
   cp2k::vdw::vdw_x_fft_bw_chunk(nx, pitch_loc, r0, nb, plan, g_2d, sbuf_h,
                                 scratch_a, scratch_b);
-}
-
-void cp2k_vdw_x_fft_fw_chunk_pe(int nx, int pitch_loc, int r0, int nb,
-                                int num_pe, const int *x_cnt, const int *x_off,
-                                const int *rcount, const int *rdispl, int kc,
-                                int k_ch, void *plan, const double *sbuf_h,
-                                double *g_2d, double *scratch_a) {
-  cp2k::vdw::vdw_x_fft_fw_chunk_pe(nx, pitch_loc, r0, nb, num_pe, x_cnt, x_off,
-                                   rcount, rdispl, kc, k_ch, plan, sbuf_h, g_2d,
-                                   scratch_a);
-}
-
-void cp2k_vdw_x_fft_bw_chunk_pe(int nx, int nray_loc, int pitch_loc, int r0,
-                                int nb, int num_pe, const int *x_cnt,
-                                const int *x_off, const int *rcount,
-                                const int *rdispl, int kc, int k_ch, void *plan,
-                                const double *g_2d, double *sbuf_h,
-                                double *scratch_a, double *scratch_b) {
-  cp2k::vdw::vdw_x_fft_bw_chunk_pe(nx, nray_loc, pitch_loc, r0, nb, num_pe,
-                                   x_cnt, x_off, rcount, rdispl, kc, k_ch, plan,
-                                   g_2d, sbuf_h, scratch_a, scratch_b);
-}
-
-void cp2k_vdw_x_fft_fw_chunk_pe_2ch(int nx, int pitch_loc, int r0, int nb,
-                                    int num_pe, const int *x_cnt,
-                                    const int *x_off, const int *rcount,
-                                    const int *rdispl, void *plan,
-                                    const double *sbuf_h, double *g_2d_0,
-                                    double *g_2d_1, double *scratch_a) {
-  cp2k::vdw::vdw_x_fft_fw_chunk_pe_2ch(nx, pitch_loc, r0, nb, num_pe, x_cnt,
-                                       x_off, rcount, rdispl, plan, sbuf_h,
-                                       g_2d_0, g_2d_1, scratch_a);
-}
-
-void cp2k_vdw_x_fft_bw_chunk_pe_2ch(int nx, int nray_loc, int pitch_loc, int r0,
-                                    int nb, int num_pe, const int *x_cnt,
-                                    const int *x_off, const int *rcount,
-                                    const int *rdispl, void *plan,
-                                    const double *g_2d_0, const double *g_2d_1,
-                                    double *sbuf_h, double *scratch_a,
-                                    double *scratch_b) {
-  cp2k::vdw::vdw_x_fft_bw_chunk_pe_2ch(nx, nray_loc, pitch_loc, r0, nb, num_pe,
-                                       x_cnt, x_off, rcount, rdispl, plan,
-                                       g_2d_0, g_2d_1, sbuf_h, scratch_a,
-                                       scratch_b);
 }
 
 void cp2k_vdw_x_fft_fw_chunk_contig(int nx, int pitch_loc, int r0, int nb,
@@ -394,22 +310,6 @@ void cp2k_vdw_unpack_plane(int num_pe, int ix0, const int *nray_h,
                            double *c_flat) {
   cp2k::vdw::vdw_unpack_plane(num_pe, ix0, nray_h, pitch_h, ray_off, sdispl,
                               rr_h, c_flat);
-}
-
-void cp2k_vdw_pack_plane_2ch(int num_pe, int ix0, int k_ch, const int *nray_h,
-                             const int *pitch_h, const int *ray_off,
-                             const int *scount, const int *sdispl,
-                             const double *c_flat, double *rr_h) {
-  cp2k::vdw::vdw_pack_plane_2ch(num_pe, ix0, k_ch, nray_h, pitch_h, ray_off,
-                                scount, sdispl, c_flat, rr_h);
-}
-
-void cp2k_vdw_unpack_plane_2ch(int num_pe, int ix0, int k_ch, const int *nray_h,
-                               const int *pitch_h, const int *ray_off,
-                               const int *scount, const int *sdispl,
-                               const double *rr_h, double *c_flat) {
-  cp2k::vdw::vdw_unpack_plane_2ch(num_pe, ix0, k_ch, nray_h, pitch_h, ray_off,
-                                  scount, sdispl, rr_h, c_flat);
 }
 
 void cp2k_vdw_pack_plane_contig(int num_pe, int ix0, int kc, int k_ch,

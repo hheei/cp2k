@@ -179,30 +179,6 @@ MODULE qs_dispersion_nonloc
          INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(IN)   :: bin8
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: potential, hpot
       END SUBROUTINE cp2k_vdw_accum_pot_plane_k2
-      SUBROUTINE cp2k_vdw_spline_theta_plane_k4(n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1, &
-                                                d2y_ch2, d2y_ch3, q0, rho, bin8, r_pl0, r_pl1, &
-                                                r_pl2, r_pl3) &
-         BIND(C, name="cp2k_vdw_spline_theta_plane_k4")
-         IMPORT :: C_DOUBLE, C_INT, C_INT8_T
-         INTEGER(KIND=C_INT), VALUE                         :: n_plane, nqs, ch0
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, d2y_ch0, d2y_ch1, d2y_ch2, &
-                                                               d2y_ch3, q0, rho
-         INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(IN)   :: bin8
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: r_pl0, r_pl1, r_pl2, r_pl3
-      END SUBROUTINE cp2k_vdw_spline_theta_plane_k4
-      SUBROUTINE cp2k_vdw_accum_pot_plane_k4(n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1, &
-                                             d2y_ch2, d2y_ch3, q0, dq0_drho, dq0_dgradrho, bin8, &
-                                             u_pl0, u_pl1, u_pl2, u_pl3, potential, hpot) &
-         BIND(C, name="cp2k_vdw_accum_pot_plane_k4")
-         IMPORT :: C_DOUBLE, C_INT, C_INT8_T
-         INTEGER(KIND=C_INT), VALUE                         :: n_plane, nqs, ch0
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, d2y_ch0, d2y_ch1, d2y_ch2, &
-                                                               d2y_ch3, q0, dq0_drho, &
-                                                               dq0_dgradrho, u_pl0, u_pl1, u_pl2, &
-                                                               u_pl3
-         INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(IN)   :: bin8
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: potential, hpot
-      END SUBROUTINE cp2k_vdw_accum_pot_plane_k4
       SUBROUTINE cp2k_vdw_interp_kernel(n, a, b, c, d, k_lo, k_hi, d2_lo, d2_hi, kernel_of_k) &
          BIND(C, name="cp2k_vdw_interp_kernel")
          IMPORT :: C_DOUBLE, C_INT
@@ -242,60 +218,6 @@ MODULE qs_dispersion_nonloc
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: sbuf_h, scratch_a, scratch_b
       END SUBROUTINE cp2k_vdw_x_fft_bw_chunk
-      SUBROUTINE cp2k_vdw_x_fft_fw_chunk_pe(nx, pitch_loc, r0, nb, num_pe, x_cnt, x_off, rcount, &
-                                            rdispl, kc, k_ch, plan, sbuf_h, g_2d, scratch_a) &
-         BIND(C, name="cp2k_vdw_x_fft_fw_chunk_pe")
-         IMPORT :: C_DOUBLE_COMPLEX, C_INT, C_PTR
-         INTEGER(KIND=C_INT), VALUE                         :: nx, pitch_loc, r0, nb, num_pe, kc, &
-                                                               k_ch
-         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: x_cnt, x_off, rcount, rdispl
-         TYPE(C_PTR), VALUE                                 :: plan
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(IN)                                      :: sbuf_h
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(INOUT)                                   :: g_2d, scratch_a
-      END SUBROUTINE cp2k_vdw_x_fft_fw_chunk_pe
-      SUBROUTINE cp2k_vdw_x_fft_bw_chunk_pe(nx, nray_loc, pitch_loc, r0, nb, num_pe, x_cnt, x_off, &
-                                            rcount, rdispl, kc, k_ch, plan, g_2d, sbuf_h, &
-                                            scratch_a, scratch_b) &
-         BIND(C, name="cp2k_vdw_x_fft_bw_chunk_pe")
-         IMPORT :: C_DOUBLE_COMPLEX, C_INT, C_PTR
-         INTEGER(KIND=C_INT), VALUE                         :: nx, nray_loc, pitch_loc, r0, nb, &
-                                                               num_pe, kc, k_ch
-         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: x_cnt, x_off, rcount, rdispl
-         TYPE(C_PTR), VALUE                                 :: plan
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(IN)                                      :: g_2d
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(INOUT)                                   :: sbuf_h, scratch_a, scratch_b
-      END SUBROUTINE cp2k_vdw_x_fft_bw_chunk_pe
-      SUBROUTINE cp2k_vdw_x_fft_fw_chunk_pe_2ch(nx, pitch_loc, r0, nb, num_pe, x_cnt, x_off, &
-                                                rcount, rdispl, plan, sbuf_h, g_2d_0, g_2d_1, &
-                                                scratch_a) &
-         BIND(C, name="cp2k_vdw_x_fft_fw_chunk_pe_2ch")
-         IMPORT :: C_DOUBLE_COMPLEX, C_INT, C_PTR
-         INTEGER(KIND=C_INT), VALUE                         :: nx, pitch_loc, r0, nb, num_pe
-         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: x_cnt, x_off, rcount, rdispl
-         TYPE(C_PTR), VALUE                                 :: plan
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(IN)                                      :: sbuf_h
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(INOUT)                                   :: g_2d_0, g_2d_1, scratch_a
-      END SUBROUTINE cp2k_vdw_x_fft_fw_chunk_pe_2ch
-      SUBROUTINE cp2k_vdw_x_fft_bw_chunk_pe_2ch(nx, nray_loc, pitch_loc, r0, nb, num_pe, x_cnt, &
-                                                x_off, rcount, rdispl, plan, g_2d_0, g_2d_1, &
-                                                sbuf_h, scratch_a, scratch_b) &
-         BIND(C, name="cp2k_vdw_x_fft_bw_chunk_pe_2ch")
-         IMPORT :: C_DOUBLE_COMPLEX, C_INT, C_PTR
-         INTEGER(KIND=C_INT), VALUE                         :: nx, nray_loc, pitch_loc, r0, nb, &
-                                                               num_pe
-         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: x_cnt, x_off, rcount, rdispl
-         TYPE(C_PTR), VALUE                                 :: plan
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(IN)                                      :: g_2d_0, g_2d_1
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(INOUT)                                   :: sbuf_h, scratch_a, scratch_b
-      END SUBROUTINE cp2k_vdw_x_fft_bw_chunk_pe_2ch
       SUBROUTINE cp2k_vdw_x_fft_fw_chunk_contig(nx, pitch_loc, r0, nb, kc, k_ch, plan, sbuf_h, &
                                                 g_2d, scratch_a) &
          BIND(C, name="cp2k_vdw_x_fft_fw_chunk_contig")
@@ -342,30 +264,6 @@ MODULE qs_dispersion_nonloc
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: c_flat
       END SUBROUTINE cp2k_vdw_unpack_plane
-      SUBROUTINE cp2k_vdw_pack_plane_2ch(num_pe, ix0, k_ch, nray_h, pitch_h, ray_off, scount, &
-                                         sdispl, c_flat, rr_h) &
-         BIND(C, name="cp2k_vdw_pack_plane_2ch")
-         IMPORT :: C_DOUBLE_COMPLEX, C_INT
-         INTEGER(KIND=C_INT), VALUE                         :: num_pe, ix0, k_ch
-         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: nray_h, pitch_h, ray_off, scount, &
-                                                               sdispl
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(IN)                                      :: c_flat
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(INOUT)                                   :: rr_h
-      END SUBROUTINE cp2k_vdw_pack_plane_2ch
-      SUBROUTINE cp2k_vdw_unpack_plane_2ch(num_pe, ix0, k_ch, nray_h, pitch_h, ray_off, scount, &
-                                           sdispl, rr_h, c_flat) &
-         BIND(C, name="cp2k_vdw_unpack_plane_2ch")
-         IMPORT :: C_DOUBLE_COMPLEX, C_INT
-         INTEGER(KIND=C_INT), VALUE                         :: num_pe, ix0, k_ch
-         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(IN)      :: nray_h, pitch_h, ray_off, scount, &
-                                                               sdispl
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(IN)                                      :: rr_h
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(INOUT)                                   :: c_flat
-      END SUBROUTINE cp2k_vdw_unpack_plane_2ch
       SUBROUTINE cp2k_vdw_pack_plane_contig(num_pe, ix0, kc, k_ch, nray_h, pitch_h, ray_off, &
                                             sdispl, c_flat, rr_h) &
          BIND(C, name="cp2k_vdw_pack_plane_contig")
@@ -493,11 +391,6 @@ MODULE qs_dispersion_nonloc
          IMPORT :: C_INT32_T
          INTEGER(KIND=C_INT32_T)                            :: v
       END FUNCTION cp2k_hpc_vdw_get_persist_thetas
-      FUNCTION cp2k_hpc_vdw_get_batch() RESULT(v) &
-         BIND(C, name="cp2k_hpc_vdw_get_batch")
-         IMPORT :: C_INT32_T
-         INTEGER(KIND=C_INT32_T)                            :: v
-      END FUNCTION cp2k_hpc_vdw_get_batch
       SUBROUTINE cp2k_hpc_vdw_q0_bin(n, nqs, compute_bw, q_cut, q_min, Z_ab, epsr_c, q_mesh, &
                                       rho, gx, gy, gz, q0, dq0_drho, dq0_dgradrho, bin8_fw, &
                                       bin8_bw) &
@@ -659,6 +552,23 @@ CONTAINS
 !>        and co-sourced with rho_g on the same grid (enables skipping rho_tot_g -> tmp_r BWFFT)
 ! **************************************************************************************************
 ! **************************************************************************************************
+!> \brief Returns .TRUE. when an initialized R2C plan supports 2-channel batched transforms and
+!>        3-dir ray-tiled div_hpot without overflowing 32-bit MPI counts/displacements.
+! **************************************************************************************************
+   PURE FUNCTION vdw_r2c_can_batch_2ch(plan, nqs) RESULT(ok)
+      TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
+      INTEGER, INTENT(IN)                                :: nqs
+      LOGICAL                                            :: ok
+
+      INTEGER(KIND=int_8)                                :: max_int4
+
+      max_int4 = INT(HUGE(0), KIND=int_8)
+      ok = (nqs >= 2) .AND. (plan%k_eff == 2) .AND. &
+           (3_int_8*INT(plan%send_total_rt, KIND=int_8) <= max_int4) .AND. &
+           (3_int_8*INT(plan%recv_total_rt, KIND=int_8) <= max_int4)
+   END FUNCTION vdw_r2c_can_batch_2ch
+
+! **************************************************************************************************
 !> \brief Returns .TRUE. when calculate_dispersion_nonloc_r2c_opt can consume deferred XC GGA flux.
 ! **************************************************************************************************
    FUNCTION qs_dispersion_nonloc_can_fuse_xc(dispersion_env, grid, para_env, nspin) RESULT(ok)
@@ -669,8 +579,8 @@ CONTAINS
       LOGICAL                                            :: ok
 
 #if defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
-      INTEGER                                            :: batch_cfg, fft_type_cur, flag_ok, &
-                                                            nl_type, nx_loc, ny, nz, plan_style_cur
+      INTEGER                                            :: fft_type_cur, flag_ok, nl_type, &
+                                                            nx_loc, ny, nz, plan_style_cur
       INTEGER(KIND=int_8)                                :: max_int4, np_r2c_8
       LOGICAL                                            :: alltoall_sgl_cur
 
@@ -701,14 +611,10 @@ CONTAINS
       ok = (flag_ok == 1)
       IF (.NOT. ok) RETURN
 
-      ! Ensure R2C plan exists so UKS B=2 and INT32 MPI overflow limits are checked identically
+      ! Ensure R2C plan exists so UKS auto 2-ch and INT32 MPI overflow limits are checked identically
       CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur, dispersion_env%nqs)
       IF (nspin == 2) THEN
-         batch_cfg = INT(cp2k_hpc_vdw_get_batch())
-         ok = (batch_cfg >= 2) .AND. (dispersion_env%nqs >= 2) .AND. &
-              (dispersion_env%r2c_plan%k_eff == 2) .AND. &
-              (3_int_8*INT(dispersion_env%r2c_plan%send_total_rt, KIND=int_8) <= max_int4) .AND. &
-              (3_int_8*INT(dispersion_env%r2c_plan%recv_total_rt, KIND=int_8) <= max_int4)
+         ok = vdw_r2c_can_batch_2ch(dispersion_env%r2c_plan, dispersion_env%nqs)
          flag_ok = MERGE(1, 0, ok)
          CALL grid%para%group%min(flag_ok)
          ok = (flag_ok == 1)
@@ -958,18 +864,9 @@ CONTAINS
             END DO
          END IF
 
-         DO i = 1, dispersion_env%nqs, k_eff
-            IF (MIN(k_eff, dispersion_env%nqs - i + 1) == 2) THEN
-               CALL vdw_r2c_fw_2ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                   dispersion_env%d2y_dx2, q0_t, rho_t, spline_bin_t, &
-                                   spline_bin8_t, i, pbuf, rr_h, sbuf_h, &
-                                   thetas_h(:, :, i), thetas_h(:, :, i + 1))
-            ELSE
-               CALL vdw_r2c_fw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                   dispersion_env%d2y_dx2, q0_t, rho_t, spline_bin_t, &
-                                   spline_bin8_t, i, pbuf, rr_h, sbuf_h, thetas_h(:, :, i))
-            END IF
-         END DO
+         CALL vdw_r2c_fw_sweep(dispersion_env%r2c_plan, dispersion_env, (k_eff == 2), &
+                             q0_t, rho_t, spline_bin_t, spline_bin8_t, pbuf, rr_h, sbuf_h, &
+                             thetas_h)
          ! Early free: rho_t is no longer needed after the forward theta sweep
          DEALLOCATE (rho_t)
 
@@ -1006,20 +903,9 @@ CONTAINS
                END DO
 !$OMP END PARALLEL DO
             END IF
-            DO i = 1, dispersion_env%nqs, k_eff
-               IF (MIN(k_eff, dispersion_env%nqs - i + 1) == 2) THEN
-                  CALL vdw_r2c_bw_2ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                      dispersion_env%d2y_dx2, q0_t, dq0_drho_t, dq0_dgradrho_t, &
-                                      spline_bin_t, spline_bin8_t, i, thetas_h(:, :, i), &
-                                      thetas_h(:, :, i + 1), sbuf_h, rr_h, pbuf, potential_t, &
-                                      hpot_t)
-               ELSE
-                  CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                      dispersion_env%d2y_dx2, q0_t, dq0_drho_t, dq0_dgradrho_t, &
-                                      spline_bin_t, spline_bin8_t, i, thetas_h(:, :, i), sbuf_h, &
-                                      rr_h, pbuf, potential_t, hpot_t)
-               END IF
-            END DO
+            CALL vdw_r2c_bw_sweep(dispersion_env%r2c_plan, dispersion_env, (k_eff == 2), &
+                                q0_t, dq0_drho_t, dq0_dgradrho_t, spline_bin_t, spline_bin8_t, &
+                                thetas_h, sbuf_h, rr_h, pbuf, potential_t, hpot_t)
             CALL fftw_dealloc(thetas_h)
             ! Early free: spline/q0 arrays are no longer needed before div(hpot * grad rho)
             DEALLOCATE (q0_t, dq0_drho_t, dq0_dgradrho_t, spline_bin_t)
@@ -1039,8 +925,6 @@ CONTAINS
             DO tid = 0, dispersion_env%r2c_plan%nthreads - 1
                IF (ASSOCIATED(pbuf(tid)%r_pl)) CALL fftw_dealloc(pbuf(tid)%r_pl)
                IF (ASSOCIATED(pbuf(tid)%r_pl2)) CALL fftw_dealloc(pbuf(tid)%r_pl2)
-               IF (ASSOCIATED(pbuf(tid)%r_pl3)) CALL fftw_dealloc(pbuf(tid)%r_pl3)
-               IF (ASSOCIATED(pbuf(tid)%r_pl4)) CALL fftw_dealloc(pbuf(tid)%r_pl4)
                CALL fftw_dealloc(pbuf(tid)%c_pl)
             END DO
          END IF
@@ -2526,139 +2410,6 @@ CONTAINS
    END SUBROUTINE vdw_r2c_x_bw_2ch
 
 ! **************************************************************************************************
-!> \brief Chunked B=16 forward 1D X-FFT for K=4 contiguous [ix][k_ch][ray] layout.
-! **************************************************************************************************
-   SUBROUTINE vdw_r2c_x_fw_4ch(plan, sbuf_h, g_2d_0, g_2d_1, g_2d_2, g_2d_3)
-      TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:), INTENT(IN)                        :: sbuf_h
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:, :), INTENT(INOUT)                  :: g_2d_0, g_2d_1, g_2d_2, g_2d_3
-
-#if defined(__FFTW3)
-      INTEGER                                            :: ichunk, nb, nchunks, r0, tid
-      TYPE(C_PTR)                                        :: p_x
-
-      IF (plan%nray_loc <= 0) RETURN
-      nchunks = (plan%nray_loc + 15)/16
-!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, sbuf_h, g_2d_0, g_2d_1, g_2d_2, g_2d_3, nchunks) &
-!$OMP          PRIVATE(tid, ichunk, r0, nb, p_x)
-      tid = 0
-!$    tid = omp_get_thread_num()
-!$OMP DO SCHEDULE(STATIC)
-      DO ichunk = 0, nchunks - 1
-         r0 = ichunk*16
-         nb = MIN(16, plan%nray_loc - r0)
-         IF (nb == 16) THEN
-            p_x = plan%plan_x_fw_b16
-         ELSE
-            p_x = plan%plan_x_fw_rem
-         END IF
-         CALL cp2k_vdw_x_fft_fw_chunk_contig(INT(plan%nx, KIND=C_INT), &
-                                             INT(plan%pitch_loc, KIND=C_INT), &
-                                             INT(r0, KIND=C_INT), INT(nb, KIND=C_INT), &
-                                             4_C_INT, 0_C_INT, p_x, sbuf_h, g_2d_0, &
-                                             plan%x_scratch_a(:, :, tid + 1))
-         CALL cp2k_vdw_x_fft_fw_chunk_contig(INT(plan%nx, KIND=C_INT), &
-                                             INT(plan%pitch_loc, KIND=C_INT), &
-                                             INT(r0, KIND=C_INT), INT(nb, KIND=C_INT), &
-                                             4_C_INT, 1_C_INT, p_x, sbuf_h, g_2d_1, &
-                                             plan%x_scratch_a(:, :, tid + 1))
-         CALL cp2k_vdw_x_fft_fw_chunk_contig(INT(plan%nx, KIND=C_INT), &
-                                             INT(plan%pitch_loc, KIND=C_INT), &
-                                             INT(r0, KIND=C_INT), INT(nb, KIND=C_INT), &
-                                             4_C_INT, 2_C_INT, p_x, sbuf_h, g_2d_2, &
-                                             plan%x_scratch_a(:, :, tid + 1))
-         CALL cp2k_vdw_x_fft_fw_chunk_contig(INT(plan%nx, KIND=C_INT), &
-                                             INT(plan%pitch_loc, KIND=C_INT), &
-                                             INT(r0, KIND=C_INT), INT(nb, KIND=C_INT), &
-                                             4_C_INT, 3_C_INT, p_x, sbuf_h, g_2d_3, &
-                                             plan%x_scratch_a(:, :, tid + 1))
-      END DO
-!$OMP END DO
-!$OMP END PARALLEL
-#else
-      MARK_USED(plan)
-      MARK_USED(sbuf_h)
-      MARK_USED(g_2d_0)
-      MARK_USED(g_2d_1)
-      MARK_USED(g_2d_2)
-      MARK_USED(g_2d_3)
-      CPABORT("vdw_r2c_x_fw_4ch requires FFTW3")
-#endif
-   END SUBROUTINE vdw_r2c_x_fw_4ch
-
-! **************************************************************************************************
-!> \brief Chunked B=16 backward 1D X-FFT for K=4 contiguous [ix][k_ch][ray] into sbuf_h.
-! **************************************************************************************************
-   SUBROUTINE vdw_r2c_x_bw_4ch(plan, g_2d_0, g_2d_1, g_2d_2, g_2d_3, sbuf_h)
-      TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:, :), INTENT(IN)                     :: g_2d_0, g_2d_1, g_2d_2, g_2d_3
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:), INTENT(INOUT)                     :: sbuf_h
-
-#if defined(__FFTW3)
-      INTEGER                                            :: ichunk, nb, nchunks, nray_loc, nx, &
-                                                            pitch_loc, r0, tid
-      TYPE(C_PTR)                                        :: p_x
-
-      nray_loc = plan%nray_loc
-      IF (nray_loc <= 0) RETURN
-      nx = plan%nx
-      pitch_loc = plan%pitch_loc
-      nchunks = (nray_loc + 15)/16
-!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, g_2d_0, g_2d_1, g_2d_2, g_2d_3, sbuf_h, nray_loc, nx, pitch_loc, &
-!$OMP                 nchunks) &
-!$OMP          PRIVATE(tid, ichunk, r0, nb, p_x)
-      tid = 0
-!$    tid = omp_get_thread_num()
-!$OMP DO SCHEDULE(STATIC)
-      DO ichunk = 0, nchunks - 1
-         r0 = ichunk*16
-         nb = MIN(16, nray_loc - r0)
-         IF (nb == 16) THEN
-            p_x = plan%plan_x_bw_b16
-         ELSE
-            p_x = plan%plan_x_bw_rem
-         END IF
-         CALL cp2k_vdw_x_fft_bw_chunk_contig(INT(nx, KIND=C_INT), INT(nray_loc, KIND=C_INT), &
-                                             INT(pitch_loc, KIND=C_INT), INT(r0, KIND=C_INT), &
-                                             INT(nb, KIND=C_INT), 4_C_INT, 0_C_INT, p_x, g_2d_0, &
-                                             sbuf_h, plan%x_scratch_a(:, :, tid + 1), &
-                                             plan%x_scratch_b(:, :, tid + 1))
-         CALL cp2k_vdw_x_fft_bw_chunk_contig(INT(nx, KIND=C_INT), INT(nray_loc, KIND=C_INT), &
-                                             INT(pitch_loc, KIND=C_INT), INT(r0, KIND=C_INT), &
-                                             INT(nb, KIND=C_INT), 4_C_INT, 1_C_INT, p_x, g_2d_1, &
-                                             sbuf_h, plan%x_scratch_a(:, :, tid + 1), &
-                                             plan%x_scratch_b(:, :, tid + 1))
-         CALL cp2k_vdw_x_fft_bw_chunk_contig(INT(nx, KIND=C_INT), INT(nray_loc, KIND=C_INT), &
-                                             INT(pitch_loc, KIND=C_INT), INT(r0, KIND=C_INT), &
-                                             INT(nb, KIND=C_INT), 4_C_INT, 2_C_INT, p_x, g_2d_2, &
-                                             sbuf_h, plan%x_scratch_a(:, :, tid + 1), &
-                                             plan%x_scratch_b(:, :, tid + 1))
-         CALL cp2k_vdw_x_fft_bw_chunk_contig(INT(nx, KIND=C_INT), INT(nray_loc, KIND=C_INT), &
-                                             INT(pitch_loc, KIND=C_INT), INT(r0, KIND=C_INT), &
-                                             INT(nb, KIND=C_INT), 4_C_INT, 3_C_INT, p_x, g_2d_3, &
-                                             sbuf_h, plan%x_scratch_a(:, :, tid + 1), &
-                                             plan%x_scratch_b(:, :, tid + 1))
-      END DO
-!$OMP END DO
-!$OMP END PARALLEL
-#else
-      MARK_USED(plan)
-      MARK_USED(g_2d_0)
-      MARK_USED(g_2d_1)
-      MARK_USED(g_2d_2)
-      MARK_USED(g_2d_3)
-      MARK_USED(sbuf_h)
-      CPABORT("vdw_r2c_x_bw_4ch requires FFTW3")
-#endif
-   END SUBROUTINE vdw_r2c_x_bw_4ch
-
-! **************************************************************************************************
 !> \brief Fused K=2 spline theta evaluation + forward 3D half-Z R2C FFT for channels (ch, ch + 1).
 !> \param plan cached R2C plan (plan%k_eff == 2)
 !> \param q_mesh spline knots
@@ -2702,7 +2453,7 @@ CONTAINS
       INTEGER                                            :: handle, ix, lo, n_plane, nqs, num_pe, &
                                                             nx_loc, ny, nz, nz_h, tid
       INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_h_c, ray_off_c, &
-                                                            scount_c, sdispl_c
+                                                            sdispl_c
       LOGICAL                                            :: use_bin8
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl, r_pl2
@@ -2732,9 +2483,7 @@ CONTAINS
          nray_h_c(:) = INT(plan%nray_h(:), KIND=C_INT)
          pitch_h_c(:) = INT(plan%pitch_h(:), KIND=C_INT)
          ray_off_c(:) = INT(plan%ray_off(:), KIND=C_INT)
-         scount_c(:) = INT(plan%scount(:), KIND=C_INT)
          sdispl_c(:) = INT(plan%sdispl(:), KIND=C_INT)
-         MARK_USED(scount_c)
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
 !$OMP          SHARED(plan, q_mesh_loc, d2y_ch0, d2y_ch1, q0_t, rho_t, spline_bin_t, &
 !$OMP                 spline_bin8_t, use_bin8, channel, pbuf, rr_h, nx_loc, ny, nz_h, n_plane, &
@@ -2840,7 +2589,7 @@ CONTAINS
                                                             nray_loc, num_pe, nx_loc, ny, nz, &
                                                             nz_h, tid
       INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_h_c, ray_off_c, &
-                                                            scount_c, sdispl_c
+                                                            sdispl_c
       LOGICAL                                            :: use_bin8
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl, r_pl2
@@ -2878,9 +2627,7 @@ CONTAINS
          nray_h_c(:) = INT(plan%nray_h(:), KIND=C_INT)
          pitch_h_c(:) = INT(plan%pitch_h(:), KIND=C_INT)
          ray_off_c(:) = INT(plan%ray_off(:), KIND=C_INT)
-         scount_c(:) = INT(plan%scount(:), KIND=C_INT)
          sdispl_c(:) = INT(plan%sdispl(:), KIND=C_INT)
-         MARK_USED(scount_c)
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
 !$OMP          SHARED(plan, q_mesh_loc, d2y_ch0, d2y_ch1, q0_t, dq0_drho_t, dq0_dgradrho_t, &
 !$OMP                 spline_bin_t, spline_bin8_t, use_bin8, channel, rr_h, pbuf, potential_t, &
@@ -2932,183 +2679,60 @@ CONTAINS
    END SUBROUTINE vdw_r2c_bw_2ch
 
 ! **************************************************************************************************
-!> \brief Fused K=4 spline theta evaluation + forward 3D half-Z R2C FFT for channels (ch..ch+3).
+!> \brief Unified forward theta channel sweep: paired 2ch batches with 1ch tail/memory fallback.
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_fw_4ch(plan, q_mesh, d2y_dx2, q0_t, rho_t, spline_bin_t, spline_bin8_t, &
-                             channel, pbuf, rr_h, sbuf_h, g_2d_0, g_2d_1, g_2d_2, g_2d_3)
+   SUBROUTINE vdw_r2c_fw_sweep(plan, dispersion_env, use_2ch, q0_t, rho_t, spline_bin_t, &
+                               spline_bin8_t, pbuf, rr_h, sbuf_h, thetas_h)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
-      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: q_mesh
-      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
+      TYPE(qs_dispersion_type), INTENT(IN)               :: dispersion_env
+      LOGICAL, INTENT(IN)                                :: use_2ch
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: q0_t, rho_t
       INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: spline_bin_t
       INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
          DIMENSION(:, :, :), INTENT(IN)                  :: spline_bin8_t
-      INTEGER, INTENT(IN)                                :: channel
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
          INTENT(INOUT)                                   :: pbuf
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:), INTENT(INOUT)                     :: rr_h, sbuf_h
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:, :), INTENT(INOUT)                  :: g_2d_0, g_2d_1, g_2d_2, g_2d_3
+         DIMENSION(:, :, :), INTENT(INOUT)               :: thetas_h
 
-      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_fw_4ch'
+      INTEGER                                            :: i, nqs, step_ch
 
-#if defined(__FFTW3)
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:), POINTER                           :: c_flat
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:, :), POINTER                        :: c_pl
-      INTEGER                                            :: handle, ix, lo, n_plane, nqs, num_pe, &
-                                                            nx_loc, ny, nz, nz_h, tid
-      INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_h_c, ray_off_c, sdispl_c
-      INTEGER, DIMENSION(0:plan%num_pe - 1)              :: rc_k4, rd_k4, sc_k4, sd_k4
-      LOGICAL                                            :: use_bin8
-      REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
-         POINTER                                         :: r_pl, r_pl2, r_pl3, r_pl4
-      REAL(KIND=C_DOUBLE), DIMENSION(SIZE(q_mesh))       :: d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, &
-                                                            q_mesh_loc
-
-      CALL timeset(routineN, handle)
-
-      use_bin8 = ALLOCATED(spline_bin8_t)
-      CPASSERT(use_bin8 .OR. ALLOCATED(spline_bin_t))
-      nx_loc = plan%nx_loc
-      ny = plan%ny
-      nz = plan%nz
-      nz_h = plan%nz_h
-      num_pe = plan%num_pe
-      nqs = SIZE(q_mesh)
-      CPASSERT(nqs >= 4 .AND. channel >= 1 .AND. channel + 3 <= nqs)
-      CPASSERT(INT(nz, int_8)*INT(ny, int_8) <= INT(HUGE(0_C_INT), int_8))
-      n_plane = nz*ny
-      DO lo = 1, nqs
-         q_mesh_loc(lo) = q_mesh(lo)
-         d2y_ch0(lo) = d2y_dx2(channel, lo)
-         d2y_ch1(lo) = d2y_dx2(channel + 1, lo)
-         d2y_ch2(lo) = d2y_dx2(channel + 2, lo)
-         d2y_ch3(lo) = d2y_dx2(channel + 3, lo)
+      nqs = dispersion_env%nqs
+      step_ch = MERGE(2, 1, use_2ch)
+      DO i = 1, nqs, step_ch
+         IF (use_2ch .AND. i + 1 <= nqs) THEN
+            CALL vdw_r2c_fw_2ch(plan, dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0_t, &
+                                rho_t, spline_bin_t, spline_bin8_t, i, pbuf, rr_h, sbuf_h, &
+                                thetas_h(:, :, i), thetas_h(:, :, i + 1))
+         ELSE
+            CALL vdw_r2c_fw_1ch(plan, dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0_t, &
+                                rho_t, spline_bin_t, spline_bin8_t, i, pbuf, rr_h, sbuf_h, &
+                                thetas_h(:, :, i))
+         END IF
       END DO
-
-      IF (nx_loc > 0) THEN
-         CPASSERT(ASSOCIATED(pbuf(0)%r_pl3) .AND. ASSOCIATED(pbuf(0)%r_pl4))
-         nray_h_c(:) = INT(plan%nray_h(:), KIND=C_INT)
-         pitch_h_c(:) = INT(plan%pitch_h(:), KIND=C_INT)
-         ray_off_c(:) = INT(plan%ray_off(:), KIND=C_INT)
-         sdispl_c(:) = INT(plan%sdispl(:), KIND=C_INT)
-!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, q_mesh_loc, d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, q0_t, rho_t, &
-!$OMP                 spline_bin_t, spline_bin8_t, use_bin8, channel, pbuf, rr_h, &
-!$OMP                 nx_loc, ny, nz, nz_h, n_plane, num_pe, nqs, nray_h_c, pitch_h_c, &
-!$OMP                 ray_off_c, sdispl_c) &
-!$OMP          PRIVATE(tid, r_pl, r_pl2, r_pl3, r_pl4, c_pl, c_flat, ix)
-         tid = 0
-!$       tid = omp_get_thread_num()
-         r_pl => pbuf(tid)%r_pl
-         r_pl2 => pbuf(tid)%r_pl2
-         r_pl3 => pbuf(tid)%r_pl3
-         r_pl4 => pbuf(tid)%r_pl4
-         c_pl => pbuf(tid)%c_pl
-         c_flat(1:nz_h*ny) => c_pl
-!$OMP DO SCHEDULE(STATIC)
-         DO ix = 1, nx_loc
-            IF (use_bin8) THEN
-               CALL cp2k_vdw_spline_theta_plane_k4(INT(n_plane, KIND=C_INT), &
-                                                   INT(nqs, KIND=C_INT), &
-                                                   INT(channel - 1, KIND=C_INT), q_mesh_loc, &
-                                                   d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, &
-                                                   q0_t(:, :, ix), rho_t(:, :, ix), &
-                                                   spline_bin8_t(:, :, ix), r_pl, r_pl2, r_pl3, &
-                                                   r_pl4)
-            ELSE
-               CALL cp2k_vdw_spline_theta_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                                INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch0, &
-                                                q0_t(:, :, ix), rho_t(:, :, ix), &
-                                                spline_bin_t(:, :, ix), r_pl)
-               CALL cp2k_vdw_spline_theta_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                                INT(channel, KIND=C_INT), q_mesh_loc, d2y_ch1, &
-                                                q0_t(:, :, ix), rho_t(:, :, ix), &
-                                                spline_bin_t(:, :, ix), r_pl2)
-               CALL cp2k_vdw_spline_theta_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                                INT(channel + 1, KIND=C_INT), q_mesh_loc, d2y_ch2, &
-                                                q0_t(:, :, ix), rho_t(:, :, ix), &
-                                                spline_bin_t(:, :, ix), r_pl3)
-               CALL cp2k_vdw_spline_theta_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                                INT(channel + 2, KIND=C_INT), q_mesh_loc, d2y_ch3, &
-                                                q0_t(:, :, ix), rho_t(:, :, ix), &
-                                                spline_bin_t(:, :, ix), r_pl4)
-            END IF
-            CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl, c_pl)
-            CALL cp2k_vdw_pack_plane_contig(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
-                                            4_C_INT, 0_C_INT, nray_h_c, pitch_h_c, ray_off_c, &
-                                            sdispl_c, c_flat, rr_h)
-            CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl2, c_pl)
-            CALL cp2k_vdw_pack_plane_contig(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
-                                            4_C_INT, 1_C_INT, nray_h_c, pitch_h_c, ray_off_c, &
-                                            sdispl_c, c_flat, rr_h)
-            CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl3, c_pl)
-            CALL cp2k_vdw_pack_plane_contig(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
-                                            4_C_INT, 2_C_INT, nray_h_c, pitch_h_c, ray_off_c, &
-                                            sdispl_c, c_flat, rr_h)
-            CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl4, c_pl)
-            CALL cp2k_vdw_pack_plane_contig(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
-                                            4_C_INT, 3_C_INT, nray_h_c, pitch_h_c, ray_off_c, &
-                                            sdispl_c, c_flat, rr_h)
-         END DO
-!$OMP END DO
-!$OMP END PARALLEL
-      END IF
-
-      sc_k4(:) = 4*plan%scount(:)
-      sd_k4(:) = 4*plan%sdispl(:)
-      rc_k4(:) = 4*plan%rcount(:)
-      rd_k4(:) = 4*plan%rdispl(:)
-      CALL plan%group%alltoall(rr_h, sc_k4, sd_k4, sbuf_h, rc_k4, rd_k4)
-
-      IF (plan%nray_loc > 0) THEN
-         CALL vdw_r2c_x_fw_4ch(plan, sbuf_h, g_2d_0, g_2d_1, g_2d_2, g_2d_3)
-      END IF
-
-      CALL timestop(handle)
-#else
-      MARK_USED(plan)
-      MARK_USED(q_mesh)
-      MARK_USED(d2y_dx2)
-      MARK_USED(q0_t)
-      MARK_USED(rho_t)
-      MARK_USED(spline_bin_t)
-      MARK_USED(spline_bin8_t)
-      MARK_USED(channel)
-      MARK_USED(pbuf)
-      MARK_USED(rr_h)
-      MARK_USED(sbuf_h)
-      MARK_USED(g_2d_0)
-      MARK_USED(g_2d_1)
-      MARK_USED(g_2d_2)
-      MARK_USED(g_2d_3)
-      CPABORT("vdw_r2c_fw_4ch requires FFTW3")
-#endif
-   END SUBROUTINE vdw_r2c_fw_4ch
+   END SUBROUTINE vdw_r2c_fw_sweep
 
 ! **************************************************************************************************
-!> \brief Backward 3D half-Z C2R FFT + fused K=4 potential/hpot accumulation for (ch..ch+3).
+!> \brief Unified backward potential/hpot sweep: paired 2ch batches with 1ch tail/memory fallback.
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_bw_4ch(plan, q_mesh, d2y_dx2, q0_t, dq0_drho_t, dq0_dgradrho_t, &
-                             spline_bin_t, spline_bin8_t, channel, g_2d_0, g_2d_1, g_2d_2, &
-                             g_2d_3, sbuf_h, rr_h, pbuf, potential_t, hpot_t)
+   SUBROUTINE vdw_r2c_bw_sweep(plan, dispersion_env, use_2ch, q0_t, dq0_drho_t, dq0_dgradrho_t, &
+                               spline_bin_t, spline_bin8_t, thetas_h, sbuf_h, rr_h, pbuf, &
+                               potential_t, hpot_t)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
-      REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: q_mesh
-      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
+      TYPE(qs_dispersion_type), INTENT(IN)               :: dispersion_env
+      LOGICAL, INTENT(IN)                                :: use_2ch
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: q0_t, dq0_drho_t, dq0_dgradrho_t
       INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: spline_bin_t
       INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
          DIMENSION(:, :, :), INTENT(IN)                  :: spline_bin8_t
-      INTEGER, INTENT(IN)                                :: channel
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:, :), INTENT(IN)                     :: g_2d_0, g_2d_1, g_2d_2, g_2d_3
+         DIMENSION(:, :, :), INTENT(INOUT)               :: thetas_h
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:), INTENT(INOUT)                     :: sbuf_h, rr_h
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
@@ -3116,152 +2740,23 @@ CONTAINS
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(INOUT)                                   :: potential_t, hpot_t
 
-      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_bw_4ch'
+      INTEGER                                            :: i, nqs, step_ch
 
-#if defined(__FFTW3)
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:), POINTER                           :: c_flat
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:, :), POINTER                        :: c_pl
-      INTEGER                                            :: handle, ix, lo, n_plane, nqs, &
-                                                            nray_loc, num_pe, nx_loc, ny, nz, &
-                                                            nz_h, tid
-      INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_h_c, ray_off_c, sdispl_c
-      INTEGER, DIMENSION(0:plan%num_pe - 1)              :: rc_k4, rd_k4, sc_k4, sd_k4
-      LOGICAL                                            :: use_bin8
-      REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
-         POINTER                                         :: r_pl, r_pl2, r_pl3, r_pl4
-      REAL(KIND=C_DOUBLE), DIMENSION(SIZE(q_mesh))       :: d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, &
-                                                            q_mesh_loc
-
-      CALL timeset(routineN, handle)
-
-      use_bin8 = ALLOCATED(spline_bin8_t)
-      CPASSERT(use_bin8 .OR. ALLOCATED(spline_bin_t))
-      nx_loc = plan%nx_loc
-      ny = plan%ny
-      nz = plan%nz
-      nz_h = plan%nz_h
-      num_pe = plan%num_pe
-      nray_loc = plan%nray_loc
-      nqs = SIZE(q_mesh)
-      CPASSERT(nqs >= 4 .AND. channel >= 1 .AND. channel + 3 <= nqs)
-      CPASSERT(INT(nz, int_8)*INT(ny, int_8) <= INT(HUGE(0_C_INT), int_8))
-      n_plane = nz*ny
-      DO lo = 1, nqs
-         q_mesh_loc(lo) = q_mesh(lo)
-         d2y_ch0(lo) = d2y_dx2(channel, lo)
-         d2y_ch1(lo) = d2y_dx2(channel + 1, lo)
-         d2y_ch2(lo) = d2y_dx2(channel + 2, lo)
-         d2y_ch3(lo) = d2y_dx2(channel + 3, lo)
+      nqs = dispersion_env%nqs
+      step_ch = MERGE(2, 1, use_2ch)
+      DO i = 1, nqs, step_ch
+         IF (use_2ch .AND. i + 1 <= nqs) THEN
+            CALL vdw_r2c_bw_2ch(plan, dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0_t, &
+                                dq0_drho_t, dq0_dgradrho_t, spline_bin_t, spline_bin8_t, i, &
+                                thetas_h(:, :, i), thetas_h(:, :, i + 1), sbuf_h, rr_h, pbuf, &
+                                potential_t, hpot_t)
+         ELSE
+            CALL vdw_r2c_bw_1ch(plan, dispersion_env%q_mesh, dispersion_env%d2y_dx2, q0_t, &
+                                dq0_drho_t, dq0_dgradrho_t, spline_bin_t, spline_bin8_t, i, &
+                                thetas_h(:, :, i), sbuf_h, rr_h, pbuf, potential_t, hpot_t)
+         END IF
       END DO
-
-      IF (nray_loc > 0) THEN
-         CALL vdw_r2c_x_bw_4ch(plan, g_2d_0, g_2d_1, g_2d_2, g_2d_3, sbuf_h)
-      END IF
-
-      rc_k4(:) = 4*plan%rcount(:)
-      rd_k4(:) = 4*plan%rdispl(:)
-      sc_k4(:) = 4*plan%scount(:)
-      sd_k4(:) = 4*plan%sdispl(:)
-      CALL plan%group%alltoall(sbuf_h, rc_k4, rd_k4, rr_h, sc_k4, sd_k4)
-
-      IF (nx_loc > 0) THEN
-         CPASSERT(ASSOCIATED(pbuf(0)%r_pl3) .AND. ASSOCIATED(pbuf(0)%r_pl4))
-         nray_h_c(:) = INT(plan%nray_h(:), KIND=C_INT)
-         pitch_h_c(:) = INT(plan%pitch_h(:), KIND=C_INT)
-         ray_off_c(:) = INT(plan%ray_off(:), KIND=C_INT)
-         sdispl_c(:) = INT(plan%sdispl(:), KIND=C_INT)
-!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, q_mesh_loc, d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, q0_t, dq0_drho_t, &
-!$OMP                 dq0_dgradrho_t, spline_bin_t, spline_bin8_t, use_bin8, channel, rr_h, &
-!$OMP                 pbuf, potential_t, hpot_t, nx_loc, ny, nz, nz_h, n_plane, num_pe, &
-!$OMP                 nqs, nray_h_c, pitch_h_c, ray_off_c, sdispl_c) &
-!$OMP          PRIVATE(tid, r_pl, r_pl2, r_pl3, r_pl4, c_pl, c_flat, ix)
-         tid = 0
-!$       tid = omp_get_thread_num()
-         r_pl => pbuf(tid)%r_pl
-         r_pl2 => pbuf(tid)%r_pl2
-         r_pl3 => pbuf(tid)%r_pl3
-         r_pl4 => pbuf(tid)%r_pl4
-         c_pl => pbuf(tid)%c_pl
-         c_flat(1:nz_h*ny) => c_pl
-!$OMP DO SCHEDULE(STATIC)
-         DO ix = 1, nx_loc
-            CALL cp2k_vdw_unpack_plane_contig(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
-                                              4_C_INT, 0_C_INT, nray_h_c, pitch_h_c, ray_off_c, &
-                                              sdispl_c, rr_h, c_flat)
-            CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl)
-            CALL cp2k_vdw_unpack_plane_contig(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
-                                              4_C_INT, 1_C_INT, nray_h_c, pitch_h_c, ray_off_c, &
-                                              sdispl_c, rr_h, c_flat)
-            CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl2)
-            CALL cp2k_vdw_unpack_plane_contig(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
-                                              4_C_INT, 2_C_INT, nray_h_c, pitch_h_c, ray_off_c, &
-                                              sdispl_c, rr_h, c_flat)
-            CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl3)
-            CALL cp2k_vdw_unpack_plane_contig(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
-                                              4_C_INT, 3_C_INT, nray_h_c, pitch_h_c, ray_off_c, &
-                                              sdispl_c, rr_h, c_flat)
-            CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl4)
-            IF (use_bin8) THEN
-               CALL cp2k_vdw_accum_pot_plane_k4(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                                INT(channel - 1, KIND=C_INT), q_mesh_loc, &
-                                                d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, &
-                                                q0_t(:, :, ix), dq0_drho_t(:, :, ix), &
-                                                dq0_dgradrho_t(:, :, ix), &
-                                                spline_bin8_t(:, :, ix), r_pl, r_pl2, r_pl3, &
-                                                r_pl4, potential_t(:, :, ix), hpot_t(:, :, ix))
-            ELSE
-               CALL cp2k_vdw_accum_pot_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                             INT(channel - 1, KIND=C_INT), q_mesh_loc, d2y_ch0, &
-                                             q0_t(:, :, ix), dq0_drho_t(:, :, ix), &
-                                             dq0_dgradrho_t(:, :, ix), spline_bin_t(:, :, ix), &
-                                             r_pl, potential_t(:, :, ix), hpot_t(:, :, ix))
-               CALL cp2k_vdw_accum_pot_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                             INT(channel, KIND=C_INT), q_mesh_loc, d2y_ch1, &
-                                             q0_t(:, :, ix), dq0_drho_t(:, :, ix), &
-                                             dq0_dgradrho_t(:, :, ix), spline_bin_t(:, :, ix), &
-                                             r_pl2, potential_t(:, :, ix), hpot_t(:, :, ix))
-               CALL cp2k_vdw_accum_pot_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                             INT(channel + 1, KIND=C_INT), q_mesh_loc, d2y_ch2, &
-                                             q0_t(:, :, ix), dq0_drho_t(:, :, ix), &
-                                             dq0_dgradrho_t(:, :, ix), spline_bin_t(:, :, ix), &
-                                             r_pl3, potential_t(:, :, ix), hpot_t(:, :, ix))
-               CALL cp2k_vdw_accum_pot_plane(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
-                                             INT(channel + 2, KIND=C_INT), q_mesh_loc, d2y_ch3, &
-                                             q0_t(:, :, ix), dq0_drho_t(:, :, ix), &
-                                             dq0_dgradrho_t(:, :, ix), spline_bin_t(:, :, ix), &
-                                             r_pl4, potential_t(:, :, ix), hpot_t(:, :, ix))
-            END IF
-         END DO
-!$OMP END DO
-!$OMP END PARALLEL
-      END IF
-
-      CALL timestop(handle)
-#else
-      MARK_USED(plan)
-      MARK_USED(q_mesh)
-      MARK_USED(d2y_dx2)
-      MARK_USED(q0_t)
-      MARK_USED(dq0_drho_t)
-      MARK_USED(dq0_dgradrho_t)
-      MARK_USED(spline_bin_t)
-      MARK_USED(spline_bin8_t)
-      MARK_USED(channel)
-      MARK_USED(g_2d_0)
-      MARK_USED(g_2d_1)
-      MARK_USED(g_2d_2)
-      MARK_USED(g_2d_3)
-      MARK_USED(sbuf_h)
-      MARK_USED(rr_h)
-      MARK_USED(pbuf)
-      MARK_USED(potential_t)
-      MARK_USED(hpot_t)
-      CPABORT("vdw_r2c_bw_4ch requires FFTW3")
-#endif
-   END SUBROUTINE vdw_r2c_bw_4ch
+   END SUBROUTINE vdw_r2c_bw_sweep
 
 ! **************************************************************************************************
 !> \brief Half-spectrum non-local vdW energy and u_i(k) convolution on orthorhombic NS-FULLSPACE.
@@ -4806,12 +4301,12 @@ CONTAINS
 !> \param energy_only whether potential-only slabs can be skipped
 !> \param need_thetas whether to ensure ws_thetas_h is currently allocated
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_ws_ensure(plan, dispersion_env, batch_cfg, energy_only, need_thetas, &
+   SUBROUTINE vdw_r2c_ws_ensure(plan, dispersion_env, use_2ch, energy_only, need_thetas, &
                                 use_q0_bin)
       TYPE(vdw_r2c_plan_type), INTENT(INOUT)             :: plan
       TYPE(qs_dispersion_type), INTENT(IN)               :: dispersion_env
-      INTEGER, INTENT(IN)                                :: batch_cfg
-      LOGICAL, INTENT(IN)                                :: energy_only, need_thetas, use_q0_bin
+      LOGICAL, INTENT(IN)                                :: use_2ch, energy_only, need_thetas, &
+                                                            use_q0_bin
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_ws_ensure'
 
@@ -4819,7 +4314,7 @@ CONTAINS
          DIMENSION(:), POINTER                           :: ta, tb
       INTEGER                                            :: bmax, handle, nqs, nx, nx_loc, ny, nz, &
                                                             nz_h, req_rr, req_sbuf, tid
-      LOGICAL                                            :: need_pbuf_rebuild
+      LOGICAL                                            :: need_pbuf_rebuild, want_bin8
 
       CALL timeset(routineN, handle)
 
@@ -4829,7 +4324,8 @@ CONTAINS
       nz = plan%nz
       nz_h = plan%nz_h
       nqs = dispersion_env%nqs
-      bmax = MAX(1, batch_cfg)
+      bmax = MERGE(2, 1, use_2ch)
+      want_bin8 = use_q0_bin .OR. (use_2ch .AND. nqs <= 128)
 
       ! 1. Persistent real-space slabs (ws_slab_a shared disjointly between rho_t and potential_t)
       IF (.NOT. ALLOCATED(plan%ws_slab_a)) THEN
@@ -4840,11 +4336,15 @@ CONTAINS
       IF ((.NOT. use_q0_bin) .AND. (.NOT. ALLOCATED(plan%ws_spline_bin_t))) THEN
          ALLOCATE (plan%ws_spline_bin_t(nz, ny, nx_loc))
       END IF
-      IF (batch_cfg >= 2 .AND. nqs <= 128 .AND. (.NOT. ALLOCATED(plan%ws_spline_bin8_t))) THEN
+      IF (want_bin8 .AND. (.NOT. ALLOCATED(plan%ws_spline_bin8_t))) THEN
          ALLOCATE (plan%ws_spline_bin8_t(nz, ny, nx_loc))
+      ELSE IF ((.NOT. want_bin8) .AND. ALLOCATED(plan%ws_spline_bin8_t)) THEN
+         DEALLOCATE (plan%ws_spline_bin8_t)
       END IF
       IF (use_q0_bin .AND. (.NOT. energy_only) .AND. (.NOT. ALLOCATED(plan%ws_spline_bin8_bw_t))) THEN
          ALLOCATE (plan%ws_spline_bin8_bw_t(nz, ny, nx_loc))
+      ELSE IF ((.NOT. use_q0_bin) .AND. ALLOCATED(plan%ws_spline_bin8_bw_t)) THEN
+         DEALLOCATE (plan%ws_spline_bin8_bw_t)
       END IF
       IF (.NOT. energy_only .AND. .NOT. ALLOCATED(plan%ws_dq0_drho_t)) THEN
          ALLOCATE (plan%ws_dq0_drho_t(nz, ny, nx_loc))
@@ -4854,13 +4354,10 @@ CONTAINS
 
       ! 2. Persistent thread-local 2D plane + L2-hot 3-dir ray-tile scratch buffers
       need_pbuf_rebuild = (.NOT. ALLOCATED(plan%ws_pbuf)) .OR. (plan%ws_batch < bmax)
-      IF ((.NOT. need_pbuf_rebuild) .AND. batch_cfg >= 2 .AND. nx_loc > 0) THEN
+      IF ((.NOT. need_pbuf_rebuild) .AND. use_2ch .AND. nx_loc > 0) THEN
          IF (.NOT. ASSOCIATED(plan%ws_pbuf(0)%r_pl2)) need_pbuf_rebuild = .TRUE.
-         IF (batch_cfg >= 4 .AND. (.NOT. ASSOCIATED(plan%ws_pbuf(0)%r_pl3) .OR. &
-                                   .NOT. ASSOCIATED(plan%ws_pbuf(0)%r_pl4))) &
-            need_pbuf_rebuild = .TRUE.
       END IF
-      IF ((.NOT. need_pbuf_rebuild) .AND. batch_cfg >= 2 .AND. plan%nray_loc > 0) THEN
+      IF ((.NOT. need_pbuf_rebuild) .AND. use_2ch .AND. plan%nray_loc > 0) THEN
          IF (.NOT. ASSOCIATED(plan%ws_pbuf(0)%x_tmp_a)) need_pbuf_rebuild = .TRUE.
       END IF
       IF (need_pbuf_rebuild) THEN
@@ -4868,8 +4365,6 @@ CONTAINS
             DO tid = LBOUND(plan%ws_pbuf, 1), UBOUND(plan%ws_pbuf, 1)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl2)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl2)
-               IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl3)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl3)
-               IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl4)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl4)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%c_pl)) CALL fftw_dealloc(plan%ws_pbuf(tid)%c_pl)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_a)) CALL fftw_dealloc(plan%ws_pbuf(tid)%x_tmp_a)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_b)) CALL fftw_dealloc(plan%ws_pbuf(tid)%x_tmp_b)
@@ -4882,24 +4377,16 @@ CONTAINS
                CALL fftw_alloc(plan%ws_pbuf(tid)%r_pl, [nz, ny])
                IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%r_pl)) &
                   CPABORT("fftw_alloc failed for vdW persistent r_pl buffer")
-               IF (batch_cfg >= 2) THEN
+               IF (use_2ch) THEN
                   CALL fftw_alloc(plan%ws_pbuf(tid)%r_pl2, [nz, ny])
                   IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%r_pl2)) &
                      CPABORT("fftw_alloc failed for vdW persistent r_pl2 buffer")
-               END IF
-               IF (batch_cfg >= 4) THEN
-                  CALL fftw_alloc(plan%ws_pbuf(tid)%r_pl3, [nz, ny])
-                  IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%r_pl3)) &
-                     CPABORT("fftw_alloc failed for vdW persistent r_pl3 buffer")
-                  CALL fftw_alloc(plan%ws_pbuf(tid)%r_pl4, [nz, ny])
-                  IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%r_pl4)) &
-                     CPABORT("fftw_alloc failed for vdW persistent r_pl4 buffer")
                END IF
                CALL fftw_alloc(plan%ws_pbuf(tid)%c_pl, [nz_h, ny])
                IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%c_pl)) &
                   CPABORT("fftw_alloc failed for vdW persistent c_pl buffer")
             END IF
-            IF (plan%nray_loc > 0 .AND. bmax >= 2) THEN
+            IF (plan%nray_loc > 0 .AND. use_2ch) THEN
                CALL fftw_alloc(plan%ws_pbuf(tid)%x_tmp_a, [nx*plan%r_tile*3])
                IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_a)) &
                   CPABORT("fftw_alloc failed for vdW persistent x_tmp_a buffer")
@@ -4911,10 +4398,10 @@ CONTAINS
          plan%ws_batch = bmax
       END IF
 
-      ! 3. Persistent MPI Alltoall buffers (sized for Hybrid K=2/4 and 3-dir div_hpot)
-      IF (batch_cfg >= 2) THEN
-         req_rr = MAX(1, MAX(MAX(bmax, MAX(plan%k_eff, 1))*plan%send_total, 3*plan%send_total_rt))
-         req_sbuf = MAX(1, MAX(MAX(bmax, MAX(plan%k_eff, 1))*plan%recv_total, 3*plan%recv_total_rt))
+      ! 3. Persistent MPI Alltoall buffers (sized for Hybrid K=2 and 3-dir div_hpot)
+      IF (use_2ch) THEN
+         req_rr = MAX(1, MAX(MAX(plan%k_eff, 1)*plan%send_total, 3*plan%send_total_rt))
+         req_sbuf = MAX(1, MAX(MAX(plan%k_eff, 1)*plan%recv_total, 3*plan%recv_total_rt))
       ELSE
          req_rr = MAX(1, plan%send_total)
          req_sbuf = MAX(1, plan%recv_total)
@@ -4934,7 +4421,7 @@ CONTAINS
       END IF
 
       ! 4. Lazily create unit-stride L2-hot C2C FFTW3 plan for 3-dir div_hpot
-      IF (batch_cfg >= 2 .AND. plan%nray_loc > 0) THEN
+      IF (use_2ch .AND. plan%nray_loc > 0) THEN
          IF (.NOT. C_ASSOCIATED(plan%plan_x_fw_b3)) THEN
             ta => plan%ws_pbuf(0)%x_tmp_a
             tb => plan%ws_pbuf(0)%x_tmp_b
@@ -4962,58 +4449,28 @@ CONTAINS
    END SUBROUTINE vdw_r2c_ws_ensure
 
 ! **************************************************************************************************
-!> \brief Disjoint-lifetime zero-alloc vdw_r2c_div_hpot reusing dead ws_thetas_h for div_h/tmp_h,
-!>        delegating B=1 to vdw_r2c_div_hpot and batching all 3 directions into 1 Alltoallv when B=2.
+!> \brief Ray-tiled 3-dir X-FFT + (-i * g) divergence accumulation into div_h.
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_div_hpot_opt(plan, grid, hpot_t, drho_t, potential_t, batch_cfg)
-      TYPE(vdw_r2c_plan_type), INTENT(INOUT)             :: plan
+   SUBROUTINE vdw_r2c_div_hpot_ray_accum(plan, grid, div_h)
+      TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       TYPE(pw_grid_type), INTENT(IN)                     :: grid
-      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         INTENT(IN)                                      :: hpot_t
-      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :, :), &
-         INTENT(IN)                                      :: drho_t
-      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         INTENT(INOUT)                                   :: potential_t
-      INTEGER, INTENT(IN)                                :: batch_cfg
-
-      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_div_hpot'
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :), INTENT(INOUT)                  :: div_h
 
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:), POINTER                           :: c_flat, ta, tb
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:, :), POINTER                        :: c_pl, div_h, tmp_h
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:, :, :), POINTER                     :: alias_3d
-      INTEGER                                            :: handle, idir, ir0, it, ix, j, &
-                                                            nray_loc, nrt_loc, num_pe, nx, nx_loc, &
-                                                            ny, nyq_x, nyq_y, nyq_z, nz, nz_h, &
-                                                            r_tile, ray_off_self, rcur, tid
-      INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_rt_h_c, ray_off_c, &
-                                                            sd3_c
+         DIMENSION(:), POINTER                           :: ta, tb
+      INTEGER                                            :: ir0, it, j, nray_loc, nrt_loc, nx, ny, &
+                                                            nyq_x, nyq_y, nyq_z, nz, nz_h, r_tile, &
+                                                            ray_off_self, rcur, tid
       INTEGER(KIND=int_8)                                :: ngpts
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: rc3, rd3, sc3, sd3
-      REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
-         POINTER                                         :: r_pl
       REAL(KIND=dp)                                      :: b_vec(3, 3), inv_N
 
-      ! Disjoint-lifetime aliasing: ws_thetas_h is dead after backward sweep -> 0 alloc!
-      CALL C_F_POINTER(C_LOC(plan%ws_thetas_h(1, 1, 1)), alias_3d, [plan%nx, plan%nray_alloc, 2])
-      div_h => alias_3d(:, :, 1)
-      tmp_h => alias_3d(:, :, 2)
+      nrt_loc = plan%nrt_loc
+      IF (nrt_loc <= 0) RETURN
 
-      IF (batch_cfg < 2) THEN
-         CALL vdw_r2c_div_hpot(plan, grid, hpot_t, drho_t, potential_t, plan%ws_pbuf, &
-                               plan%ws_rr_h, plan%ws_sbuf_h, div_h_ext=div_h, tmp_h_ext=tmp_h)
-         RETURN
-      END IF
-
-      CALL timeset(routineN, handle)
-
-      nx = plan%nx; nx_loc = plan%nx_loc; ny = plan%ny; nz = plan%nz; nz_h = plan%nz_h
-      num_pe = plan%num_pe; nray_loc = plan%nray_loc
-      nrt_loc = plan%nrt_loc; r_tile = plan%r_tile
+      nx = plan%nx; ny = plan%ny; nz = plan%nz; nz_h = plan%nz_h
+      nray_loc = plan%nray_loc; r_tile = plan%r_tile
       ray_off_self = plan%ray_off(plan%my_pos)
-
       ngpts = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
       inv_N = 1.0_dp/REAL(ngpts, KIND=dp)
       DO j = 1, 3
@@ -5022,6 +4479,80 @@ CONTAINS
       nyq_x = MERGE(-nx/2, HUGE(1), MOD(nx, 2) == 0)
       nyq_y = MERGE(-ny/2, HUGE(1), MOD(ny, 2) == 0)
       nyq_z = MERGE(nz/2, HUGE(1), MOD(nz, 2) == 0)
+
+!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
+!$OMP          SHARED(plan, nx, ny, nz_h, nray_loc, nrt_loc, r_tile, ray_off_self, &
+!$OMP                 nyq_x, nyq_y, nyq_z, b_vec, inv_N, div_h) &
+!$OMP          PRIVATE(tid, ta, tb, it, ir0, rcur)
+      tid = 0
+!$    tid = omp_get_thread_num()
+      ta => plan%ws_pbuf(tid)%x_tmp_a
+      tb => plan%ws_pbuf(tid)%x_tmp_b
+!$OMP DO SCHEDULE(STATIC)
+      DO it = 0, nrt_loc - 1
+         ir0 = it*r_tile
+         rcur = MIN(r_tile, nray_loc - ir0)
+         CALL cp2k_hpc_vdw_rtile_fw_gather(INT(nx, KIND=C_INT32_T), INT(nrt_loc, KIND=C_INT32_T), &
+                                            INT(it, KIND=C_INT32_T), 3_C_INT32_T, &
+                                            INT(r_tile, KIND=C_INT32_T), C_LOC(plan%ws_sbuf_h(1)), C_LOC(ta(1)))
+         CALL fftw3_execute_c2c_raw(plan%plan_x_fw_b3, ta, tb)
+         CALL cp2k_hpc_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT32_T), INT(ny, KIND=C_INT32_T), &
+                                                INT(nz_h, KIND=C_INT32_T), INT(r_tile, KIND=C_INT32_T), &
+                                                INT(rcur, KIND=C_INT32_T), INT(ir0, KIND=C_INT32_T), &
+                                                INT(ray_off_self, KIND=C_INT32_T), INT(nyq_x, KIND=C_INT32_T), &
+                                                INT(nyq_y, KIND=C_INT32_T), INT(nyq_z, KIND=C_INT32_T), &
+                                                b_vec, inv_N, tb, div_h)
+      END DO
+!$OMP END DO
+!$OMP END PARALLEL
+   END SUBROUTINE vdw_r2c_div_hpot_ray_accum
+
+! **************************************************************************************************
+!> \brief Disjoint-lifetime zero-alloc vdw_r2c_div_hpot reusing dead ws_thetas_h for div_h/tmp_h,
+!>        delegating non-2ch fallback to vdw_r2c_div_hpot and batching all 3 directions otherwise.
+! **************************************************************************************************
+   SUBROUTINE vdw_r2c_div_hpot_opt(plan, grid, hpot_t, drho_t, potential_t, use_2ch)
+      TYPE(vdw_r2c_plan_type), INTENT(INOUT)             :: plan
+      TYPE(pw_grid_type), INTENT(IN)                     :: grid
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(IN)                                      :: hpot_t
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :, :), &
+         INTENT(IN)                                      :: drho_t
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(INOUT)                                   :: potential_t
+      LOGICAL, INTENT(IN)                                :: use_2ch
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_div_hpot'
+
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:), POINTER                           :: c_flat
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :), POINTER                        :: c_pl, div_h, tmp_h
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+         DIMENSION(:, :, :), POINTER                     :: alias_3d
+      INTEGER                                            :: handle, idir, ix, num_pe, nx_loc, ny, &
+                                                            nz, nz_h, tid
+      INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_rt_h_c, ray_off_c, &
+                                                            sd3_c
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: rc3, rd3, sc3, sd3
+      REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
+         POINTER                                         :: r_pl
+
+      ! Disjoint-lifetime aliasing: ws_thetas_h is dead after backward sweep -> 0 alloc!
+      CALL C_F_POINTER(C_LOC(plan%ws_thetas_h(1, 1, 1)), alias_3d, [plan%nx, plan%nray_alloc, 2])
+      div_h => alias_3d(:, :, 1)
+      tmp_h => alias_3d(:, :, 2)
+
+      IF (.NOT. use_2ch) THEN
+         CALL vdw_r2c_div_hpot(plan, grid, hpot_t, drho_t, potential_t, plan%ws_pbuf, &
+                               plan%ws_rr_h, plan%ws_sbuf_h, div_h_ext=div_h, tmp_h_ext=tmp_h)
+         RETURN
+      END IF
+
+      CALL timeset(routineN, handle)
+
+      nx_loc = plan%nx_loc; ny = plan%ny; nz = plan%nz; nz_h = plan%nz_h
+      num_pe = plan%num_pe
 
       ! Batched 3-direction forward: 1 MPI_Alltoallv instead of 3, fused -i*g accumulation!
       ALLOCATE (sc3(0:num_pe - 1), sd3(0:num_pe - 1), rc3(0:num_pe - 1), rd3(0:num_pe - 1))
@@ -5060,34 +4591,7 @@ CONTAINS
       CALL plan%group%alltoall(plan%ws_rr_h, sc3, sd3, plan%ws_sbuf_h, rc3, rd3)
       DEALLOCATE (sc3, sd3, rc3, rd3)
 
-      IF (nrt_loc > 0) THEN
-!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, nx, ny, nz_h, nray_loc, nrt_loc, r_tile, ray_off_self, &
-!$OMP                 nyq_x, nyq_y, nyq_z, b_vec, inv_N, div_h) &
-!$OMP          PRIVATE(tid, ta, tb, it, ir0, rcur)
-         tid = 0
-!$       tid = omp_get_thread_num()
-         ta => plan%ws_pbuf(tid)%x_tmp_a
-         tb => plan%ws_pbuf(tid)%x_tmp_b
-!$OMP DO SCHEDULE(STATIC)
-         DO it = 0, nrt_loc - 1
-            ir0 = it*r_tile
-            rcur = MIN(r_tile, nray_loc - ir0)
-            CALL cp2k_hpc_vdw_rtile_fw_gather(INT(nx, KIND=C_INT32_T), INT(nrt_loc, KIND=C_INT32_T), &
-                                               INT(it, KIND=C_INT32_T), 3_C_INT32_T, &
-                                               INT(r_tile, KIND=C_INT32_T), C_LOC(plan%ws_sbuf_h(1)), C_LOC(ta(1)))
-            CALL fftw3_execute_c2c_raw(plan%plan_x_fw_b3, ta, tb)
-            CALL cp2k_hpc_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT32_T), INT(ny, KIND=C_INT32_T), &
-                                                   INT(nz_h, KIND=C_INT32_T), INT(r_tile, KIND=C_INT32_T), &
-                                                   INT(rcur, KIND=C_INT32_T), INT(ir0, KIND=C_INT32_T), &
-                                                   INT(ray_off_self, KIND=C_INT32_T), INT(nyq_x, KIND=C_INT32_T), &
-                                                   INT(nyq_y, KIND=C_INT32_T), INT(nyq_z, KIND=C_INT32_T), &
-                                                   b_vec, inv_N, tb, div_h)
-         END DO
-!$OMP END DO
-!$OMP END PARALLEL
-      END IF
-
+      CALL vdw_r2c_div_hpot_ray_accum(plan, grid, div_h)
       CALL vdw_r2c_div_hpot_bw(plan, div_h, potential_t, plan%ws_pbuf, plan%ws_rr_h, plan%ws_sbuf_h)
 
       CALL timestop(handle)
@@ -5115,23 +4619,19 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_div_hpot'
 
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:), POINTER                           :: c_flat, ta, tb
+         DIMENSION(:), POINTER                           :: c_flat
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), POINTER                        :: c_pl, div_h_a, div_h_b, div_h_cur
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :, :), POINTER                     :: alias_3d
-      INTEGER                                            :: handle, idir, ir0, ispin, it, ix, j, &
-                                                            nplane, nray_loc, nrt_loc, num_pe, &
-                                                            nx, nx_loc, ny, nyq_x, nyq_y, nyq_z, &
-                                                            nz, nz_h, r_tile, ray_off_self, rcur, &
-                                                            tid
+      INTEGER                                            :: handle, idir, ispin, ix, nplane, &
+                                                            nray_loc, num_pe, nx_loc, ny, nz, &
+                                                            nz_h, tid
       INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_h_c, pitch_rt_h_c, &
-                                                            ray_off_c, scount_c, sd3_c, sdispl_c
-      INTEGER(KIND=int_8)                                :: ngpts
+                                                            ray_off_c, sd3_c, sdispl_c
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: rc2, rc3, rd2, rd3, sc2, sc3, sd2, sd3
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl, r_pl2
-      REAL(KIND=dp)                                      :: b_vec(3, 3), inv_N
 
       CALL timeset(routineN, handle)
 
@@ -5139,20 +4639,9 @@ CONTAINS
       div_h_a => alias_3d(:, :, 1)
       div_h_b => alias_3d(:, :, 2)
 
-      nx = plan%nx; nx_loc = plan%nx_loc; ny = plan%ny; nz = plan%nz; nz_h = plan%nz_h
+      nx_loc = plan%nx_loc; ny = plan%ny; nz = plan%nz; nz_h = plan%nz_h
       num_pe = plan%num_pe; nray_loc = plan%nray_loc
-      nrt_loc = plan%nrt_loc; r_tile = plan%r_tile
       nplane = ny*nz
-      ray_off_self = plan%ray_off(plan%my_pos)
-
-      ngpts = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
-      inv_N = 1.0_dp/REAL(ngpts, KIND=dp)
-      DO j = 1, 3
-         b_vec(:, j) = twopi*grid%dh_inv(j, :)/REAL(grid%npts(j), KIND=dp)
-      END DO
-      nyq_x = MERGE(-nx/2, HUGE(1), MOD(nx, 2) == 0)
-      nyq_y = MERGE(-ny/2, HUGE(1), MOD(ny, 2) == 0)
-      nyq_z = MERGE(nz/2, HUGE(1), MOD(nz, 2) == 0)
 
       ALLOCATE (sc3(0:num_pe - 1), sd3(0:num_pe - 1), rc3(0:num_pe - 1), rd3(0:num_pe - 1))
       sc3(:) = 3*plan%scount_rt(:); sd3(:) = 3*plan%sdispl_rt(:)
@@ -5161,7 +4650,6 @@ CONTAINS
       pitch_h_c(:) = INT(plan%pitch_h(:), KIND=C_INT)
       pitch_rt_h_c(:) = INT(plan%pitch_rt_h(:), KIND=C_INT)
       ray_off_c(:) = INT(plan%ray_off(:), KIND=C_INT)
-      scount_c(:) = INT(plan%scount(:), KIND=C_INT)
       sdispl_c(:) = INT(plan%sdispl(:), KIND=C_INT)
       sd3_c(:) = INT(sd3(:), KIND=C_INT)
 
@@ -5224,37 +4712,7 @@ CONTAINS
          END IF
 
          CALL plan%group%alltoall(plan%ws_rr_h, sc3, sd3, plan%ws_sbuf_h, rc3, rd3)
-
-         IF (nrt_loc > 0) THEN
-!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(plan, nx, ny, nz_h, nray_loc, nrt_loc, r_tile, ray_off_self, &
-!$OMP                 nyq_x, nyq_y, nyq_z, b_vec, inv_N, div_h_cur) &
-!$OMP          PRIVATE(tid, ta, tb, it, ir0, rcur)
-            tid = 0
-!$          tid = omp_get_thread_num()
-            ta => plan%ws_pbuf(tid)%x_tmp_a
-            tb => plan%ws_pbuf(tid)%x_tmp_b
-!$OMP DO SCHEDULE(STATIC)
-            DO it = 0, nrt_loc - 1
-               ir0 = it*r_tile
-               rcur = MIN(r_tile, nray_loc - ir0)
-               CALL cp2k_hpc_vdw_rtile_fw_gather(INT(nx, KIND=C_INT32_T), &
-                                                  INT(nrt_loc, KIND=C_INT32_T), &
-                                                  INT(it, KIND=C_INT32_T), 3_C_INT32_T, &
-                                                  INT(r_tile, KIND=C_INT32_T), &
-                                                  C_LOC(plan%ws_sbuf_h(1)), C_LOC(ta(1)))
-               CALL fftw3_execute_c2c_raw(plan%plan_x_fw_b3, ta, tb)
-               CALL cp2k_hpc_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT32_T), INT(ny, KIND=C_INT32_T), &
-                                                      INT(nz_h, KIND=C_INT32_T), INT(r_tile, KIND=C_INT32_T), &
-                                                      INT(rcur, KIND=C_INT32_T), INT(ir0, KIND=C_INT32_T), &
-                                                      INT(ray_off_self, KIND=C_INT32_T), &
-                                                      INT(nyq_x, KIND=C_INT32_T), INT(nyq_y, KIND=C_INT32_T), &
-                                                      INT(nyq_z, KIND=C_INT32_T), b_vec, inv_N, tb, &
-                                                      div_h_cur)
-            END DO
-!$OMP END DO
-!$OMP END PARALLEL
-         END IF
+         CALL vdw_r2c_div_hpot_ray_accum(plan, grid, div_h_cur)
       END DO
       DEALLOCATE (sc3, sd3, rc3, rd3)
 
@@ -5271,7 +4729,7 @@ CONTAINS
       IF (nx_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
 !$OMP          SHARED(plan, potential_t, nx_loc, ny, nz_h, num_pe, nplane, &
-!$OMP                 nray_h_c, pitch_h_c, ray_off_c, scount_c, sdispl_c) &
+!$OMP                 nray_h_c, pitch_h_c, ray_off_c, sdispl_c) &
 !$OMP          PRIVATE(tid, r_pl, r_pl2, c_pl, c_flat, ix)
          tid = 0
 !$       tid = omp_get_thread_num()
@@ -5296,7 +4754,6 @@ CONTAINS
          END DO
 !$OMP END DO
 !$OMP END PARALLEL
-         MARK_USED(scount_c)
          CALL cp2k_vdw_transpose_zyx2_add_to_xyz(INT(nx_loc, KIND=C_INT), INT(ny, KIND=C_INT), &
                                                  INT(nz, KIND=C_INT), plan%ws_q0_t, &
                                                  plan%ws_dq0_drho_t, vxc_rho(1)%array, &
@@ -5307,8 +4764,8 @@ CONTAINS
    END SUBROUTINE vdw_r2c_div_hpot_opt_uks
 
 ! **************************************************************************************************
-!> \brief Consolidated R2C fast path: persistent workspace + Hybrid K=2 (vpermi2pd spline/accum +
-!>        2-ch Alltoallv) + C++20 vdW_energy_half + C++20 q0 + 3-dir batched div_hpot.
+!> \brief Consolidated R2C fast path: persistent workspace + auto K=2 (with 1ch tails/fallback,
+!>        vpermi2pd spline/accum + 2ch Alltoallv) + C++20 vdW_energy_half + q0 + 3-dir div_hpot.
 ! **************************************************************************************************
    SUBROUTINE calculate_dispersion_nonloc_r2c_opt(vxc_rho, rho_r, rho_g, edispersion, &
                                                   dispersion_env, energy_only, pw_pool, para_env, &
@@ -5330,18 +4787,15 @@ CONTAINS
 
       INTEGER, PARAMETER                                 :: q0_chunk_size = 4096
 
-      INTEGER                                            :: batch_cfg, chunk_len, i, i_end, &
-                                                            i_grid, ix, np, nqs, nx_loc, ny, nz, &
-                                                            rem_ch
+      INTEGER                                            :: chunk_len, i_end, i_grid, ix, np, nqs, &
+                                                            nx_loc, ny, nz
       INTEGER(KIND=int_8)                                :: max_int4
       INTEGER, DIMENSION(3)                              :: cfg_flags
       INTEGER(int_4), CONTIGUOUS, DIMENSION(:), POINTER  :: spline_bin_t1d
       INTEGER(KIND=C_INT8_T), CONTIGUOUS, DIMENSION(:), &
          POINTER                                         :: spline_bin8_bw_t1d, spline_bin8_t1d
       INTEGER(KIND=C_INT8_T), DIMENSION(1)               :: dummy_i8
-      INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
-         DIMENSION(:, :, :)                              :: empty_bin8
-      LOGICAL                                            :: persist_thetas, use_q0_bin, &
+      LOGICAL                                            :: persist_thetas, use_2ch, use_q0_bin, &
                                                             use_uks_xc_handoff
       REAL(KIND=C_DOUBLE), DIMENSION(1)                  :: dummy_dp
       REAL(KIND=dp)                                      :: Ec_nl, Z_ab
@@ -5357,38 +4811,22 @@ CONTAINS
       ! Ensure FFTW plans & ray-tiled counts exist first so overflow guards can check exact counts
       CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur, dispersion_env%nqs)
 
-      batch_cfg = INT(cp2k_hpc_vdw_get_batch())
       persist_thetas = (cp2k_hpc_vdw_get_persist_thetas() /= 0_C_INT32_T)
-
-      ! Guard Hybrid K=4 / K=2 + 3-dir div_hpot on supported dimensions and 32-bit MPI count limits
       max_int4 = INT(HUGE(0), KIND=int_8)
-      IF (batch_cfg >= 4) THEN
-         IF (nqs < 4 .OR. dispersion_env%r2c_plan%k_eff /= 2 .OR. &
-             4_int_8*INT(dispersion_env%r2c_plan%send_total, KIND=int_8) > max_int4 .OR. &
-             4_int_8*INT(dispersion_env%r2c_plan%recv_total, KIND=int_8) > max_int4 .OR. &
-             3_int_8*INT(dispersion_env%r2c_plan%send_total_rt, KIND=int_8) > max_int4 .OR. &
-             3_int_8*INT(dispersion_env%r2c_plan%recv_total_rt, KIND=int_8) > max_int4) THEN
-            batch_cfg = 2
-         END IF
-      END IF
-      IF (batch_cfg == 2) THEN
-         IF (nqs < 2 .OR. dispersion_env%r2c_plan%k_eff /= 2 .OR. &
-             3_int_8*INT(dispersion_env%r2c_plan%send_total_rt, KIND=int_8) > max_int4 .OR. &
-             3_int_8*INT(dispersion_env%r2c_plan%recv_total_rt, KIND=int_8) > max_int4) THEN
-            batch_cfg = 1
-         END IF
-      END IF
-      use_q0_bin = (batch_cfg >= 2 .AND. nqs >= 2 .AND. nqs <= 128 .AND. &
-                    (dispersion_env%nl_type == vdw_nl_DRSLL .OR. &
-                     dispersion_env%nl_type == vdw_nl_LMKLL))
+      use_2ch = vdw_r2c_can_batch_2ch(dispersion_env%r2c_plan, nqs) .AND. &
+                (3_int_8*INT(dispersion_env%r2c_plan%send_total_rt, KIND=int_8) <= max_int4) .AND. &
+                (3_int_8*INT(dispersion_env%r2c_plan%recv_total_rt, KIND=int_8) <= max_int4)
+      use_q0_bin = use_2ch .AND. nqs <= 128 .AND. &
+                   (dispersion_env%nl_type == vdw_nl_DRSLL .OR. &
+                    dispersion_env%nl_type == vdw_nl_LMKLL)
       ! Agree across all MPI ranks
-      cfg_flags = [batch_cfg, MERGE(1, 0, persist_thetas), MERGE(1, 0, use_q0_bin)]
+      cfg_flags = [MERGE(1, 0, use_2ch), MERGE(1, 0, persist_thetas), MERGE(1, 0, use_q0_bin)]
       CALL grid%para%group%min(cfg_flags)
-      batch_cfg = cfg_flags(1)
+      use_2ch = (cfg_flags(1) == 1)
       persist_thetas = (cfg_flags(2) == 1)
-      use_q0_bin = (cfg_flags(3) == 1) .AND. (batch_cfg >= 2)
+      use_q0_bin = (cfg_flags(3) == 1) .AND. use_2ch
 
-      CALL vdw_r2c_ws_ensure(dispersion_env%r2c_plan, dispersion_env, batch_cfg, &
+      CALL vdw_r2c_ws_ensure(dispersion_env%r2c_plan, dispersion_env, use_2ch, &
                              energy_only, need_thetas=.TRUE., use_q0_bin=use_q0_bin)
 
       ! Stage 1: Transpose density & gradient directly into persistent slabs (ws_slab_a = rho_t)
@@ -5470,7 +4908,7 @@ CONTAINS
             END IF
             spline_bin_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin_t
             CALL spline_intervals(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d)
-            IF (batch_cfg >= 2 .AND. ALLOCATED(dispersion_env%r2c_plan%ws_spline_bin8_t)) THEN
+            IF (ALLOCATED(dispersion_env%r2c_plan%ws_spline_bin8_t)) THEN
                spline_bin8_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin8_t
                CALL spline_bins8_forward(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d, &
                                          spline_bin8_t1d)
@@ -5480,53 +4918,13 @@ CONTAINS
          END IF
       END IF
 
-      ! Stage 4: Forward sweep (B=4/B=2 Hybrid + PersistWS, or B=1 fallback)
-      IF (batch_cfg >= 2) THEN
-         i = 1
-         DO WHILE (i <= nqs)
-            rem_ch = nqs - i + 1
-            IF (batch_cfg >= 4 .AND. rem_ch >= 4) THEN
-               CALL vdw_r2c_fw_4ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                   dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                   dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                   dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
-                                   dispersion_env%r2c_plan%ws_pbuf, dispersion_env%r2c_plan%ws_rr_h, &
-                                   dispersion_env%r2c_plan%ws_sbuf_h, &
-                                   dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                   dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 1), &
-                                   dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 2), &
-                                   dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 3))
-               i = i + 4
-            ELSE IF (rem_ch >= 2) THEN
-               CALL vdw_r2c_fw_2ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                   dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                   dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                   dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
-                                   dispersion_env%r2c_plan%ws_pbuf, dispersion_env%r2c_plan%ws_rr_h, &
-                                   dispersion_env%r2c_plan%ws_sbuf_h, &
-                                   dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                   dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 1))
-               i = i + 2
-            ELSE
-               CALL vdw_r2c_fw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                   dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                   dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                   dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
-                                   dispersion_env%r2c_plan%ws_pbuf, dispersion_env%r2c_plan%ws_rr_h, &
-                                   dispersion_env%r2c_plan%ws_sbuf_h, &
-                                   dispersion_env%r2c_plan%ws_thetas_h(:, :, i))
-               i = i + 1
-            END IF
-         END DO
-      ELSE
-         DO i = 1, nqs
-            CALL vdw_r2c_fw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                empty_bin8, i, dispersion_env%r2c_plan%ws_pbuf, dispersion_env%r2c_plan%ws_rr_h, &
-                                dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_thetas_h(:, :, i))
-         END DO
-      END IF
+      ! Stage 4: Forward sweep (auto 2ch + 1ch tail, or 1ch INT4-safe fallback)
+      CALL vdw_r2c_fw_sweep(dispersion_env%r2c_plan, dispersion_env, use_2ch, &
+                          dispersion_env%r2c_plan%ws_q0_t, dispersion_env%r2c_plan%ws_slab_a, &
+                          dispersion_env%r2c_plan%ws_spline_bin_t, &
+                          dispersion_env%r2c_plan%ws_spline_bin8_t, &
+                          dispersion_env%r2c_plan%ws_pbuf, dispersion_env%r2c_plan%ws_rr_h, &
+                          dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_thetas_h)
       ! Disjoint lifetime boundary: rho_t in ws_slab_a is now dead; ws_slab_a becomes potential_t below!
 
       ! Stage 5: Reciprocal-space contraction (C++20 vdW_energy_half on channel_outer ws_thetas_h)
@@ -5541,7 +4939,7 @@ CONTAINS
             q0_t1d(1:np) => dispersion_env%r2c_plan%ws_q0_t
             spline_bin_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin_t
             CALL spline_intervals_backward(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d)
-            IF (batch_cfg >= 2 .AND. ALLOCATED(dispersion_env%r2c_plan%ws_spline_bin8_t)) THEN
+            IF (ALLOCATED(dispersion_env%r2c_plan%ws_spline_bin8_t)) THEN
                dq0_drho_t1d(1:np) => dispersion_env%r2c_plan%ws_dq0_drho_t
                dq0_dgradrho_t1d(1:np) => dispersion_env%r2c_plan%ws_dq0_dgradrho_t
                spline_bin8_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin8_t
@@ -5560,107 +4958,32 @@ CONTAINS
             END DO
 !$OMP END PARALLEL DO
          END IF
-         IF (batch_cfg >= 2) THEN
-            i = 1
-            DO WHILE (i <= nqs)
-               rem_ch = nqs - i + 1
-               IF (batch_cfg >= 4 .AND. rem_ch >= 4) THEN
-                  IF (use_q0_bin) THEN
-                     CALL vdw_r2c_bw_4ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin8_bw_t, i, &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 1), &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 2), &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 3), &
-                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
-                                         dispersion_env%r2c_plan%ws_pbuf, &
-                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
-                  ELSE
-                     CALL vdw_r2c_bw_4ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 1), &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 2), &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 3), &
-                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
-                                         dispersion_env%r2c_plan%ws_pbuf, &
-                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
-                  END IF
-                  i = i + 4
-               ELSE IF (rem_ch >= 2) THEN
-                  IF (use_q0_bin) THEN
-                     CALL vdw_r2c_bw_2ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin8_bw_t, i, &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 1), &
-                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
-                                         dispersion_env%r2c_plan%ws_pbuf, &
-                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
-                  ELSE
-                     CALL vdw_r2c_bw_2ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 1), &
-                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
-                                         dispersion_env%r2c_plan%ws_pbuf, &
-                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
-                  END IF
-                  i = i + 2
-               ELSE
-                  IF (use_q0_bin) THEN
-                     CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin8_bw_t, i, &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
-                                         dispersion_env%r2c_plan%ws_pbuf, &
-                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
-                  ELSE
-                     CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
-                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                         dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
-                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
-                                         dispersion_env%r2c_plan%ws_pbuf, &
-                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
-                  END IF
-                  i = i + 1
-               END IF
-            END DO
+         IF (use_q0_bin) THEN
+            CALL vdw_r2c_bw_sweep(dispersion_env%r2c_plan, dispersion_env, use_2ch, &
+                                dispersion_env%r2c_plan%ws_q0_t, &
+                                dispersion_env%r2c_plan%ws_dq0_drho_t, &
+                                dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
+                                dispersion_env%r2c_plan%ws_spline_bin_t, &
+                                dispersion_env%r2c_plan%ws_spline_bin8_bw_t, &
+                                dispersion_env%r2c_plan%ws_thetas_h, &
+                                dispersion_env%r2c_plan%ws_sbuf_h, &
+                                dispersion_env%r2c_plan%ws_rr_h, &
+                                dispersion_env%r2c_plan%ws_pbuf, &
+                                dispersion_env%r2c_plan%ws_slab_a, &
+                                dispersion_env%r2c_plan%ws_hpot_t)
          ELSE
-            DO i = 1, nqs
-               CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                   dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                   dispersion_env%r2c_plan%ws_dq0_drho_t, &
-                                   dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
-                                   dispersion_env%r2c_plan%ws_spline_bin_t, empty_bin8, i, &
-                                   dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                   dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
-                                   dispersion_env%r2c_plan%ws_pbuf, &
-                                   dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
-            END DO
+            CALL vdw_r2c_bw_sweep(dispersion_env%r2c_plan, dispersion_env, use_2ch, &
+                                dispersion_env%r2c_plan%ws_q0_t, &
+                                dispersion_env%r2c_plan%ws_dq0_drho_t, &
+                                dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
+                                dispersion_env%r2c_plan%ws_spline_bin_t, &
+                                dispersion_env%r2c_plan%ws_spline_bin8_t, &
+                                dispersion_env%r2c_plan%ws_thetas_h, &
+                                dispersion_env%r2c_plan%ws_sbuf_h, &
+                                dispersion_env%r2c_plan%ws_rr_h, &
+                                dispersion_env%r2c_plan%ws_pbuf, &
+                                dispersion_env%r2c_plan%ws_slab_a, &
+                                dispersion_env%r2c_plan%ws_hpot_t)
          END IF
 
          ! Stage 7-8: -div(hpot * grad rho) (optionally fused with deferred XC GGA flux)
@@ -5680,7 +5003,7 @@ CONTAINS
             END IF
          END IF
          IF (use_uks_xc_handoff) THEN
-            CPASSERT(batch_cfg >= 2)
+            CPASSERT(use_2ch)
             CALL vdw_r2c_div_hpot_opt_uks(dispersion_env%r2c_plan, grid, &
                                           dispersion_env%r2c_plan%ws_hpot_t, &
                                           dispersion_env%r2c_plan%ws_drho_t, &
@@ -5690,7 +5013,7 @@ CONTAINS
             CALL vdw_r2c_div_hpot_opt(dispersion_env%r2c_plan, grid, &
                                       dispersion_env%r2c_plan%ws_hpot_t, &
                                       dispersion_env%r2c_plan%ws_drho_t, &
-                                      dispersion_env%r2c_plan%ws_slab_a, batch_cfg)
+                                      dispersion_env%r2c_plan%ws_slab_a, use_2ch)
             CALL vdw_r2c_scatter_vxc(vxc_rho, dispersion_env%r2c_plan%ws_slab_a, &
                                      nx_loc, ny, nz, lo, hi)
          END IF
