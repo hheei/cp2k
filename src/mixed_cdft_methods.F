@@ -72,7 +72,6 @@ MODULE mixed_cdft_methods
    USE mathlib,                         ONLY: diamat_all
    USE memory_utilities,                ONLY: reallocate
    USE message_passing,                 ONLY: mp_request_type,&
-                                              mp_testall,&
                                               mp_waitall
    USE mixed_cdft_types,                ONLY: mixed_cdft_result_type_set,&
                                               mixed_cdft_settings_type,&
@@ -95,6 +94,8 @@ MODULE mixed_cdft_methods
    USE pw_methods,                      ONLY: pw_copy,&
                                               pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
+   USE qs_cdft_becke,                   ONLY: becke_build_weights,&
+                                              becke_setup_radii
    USE qs_cdft_methods,                 ONLY: cdft_release_step_grids
    USE qs_cdft_types,                   ONLY: cdft_control_type
    USE qs_energy_types,                 ONLY: qs_energy_type
@@ -683,64 +684,14 @@ CONTAINS
             END DO
          END IF
       END IF
-      ! Gaussian confinement cavity
+      ! The kernel zeros both outputs outside the cavity. Only the producing rank needs its mask.
       IF (cdft_control%becke_control%cavity_confine) THEN
-         DO j = 1, SIZE(mixed_cdft%source_list)
-            CALL force_env%para_env%irecv(msgout=recvbuffer(j)%r3, source=mixed_cdft%source_list(j), &
-                                          request=req_total(j))
-         END DO
-         DO i = 1, my_special_work
-            DO j = 1, SIZE(mixed_cdft%dest_list)
-               ind = j + (i - 1)*SIZE(mixed_cdft%dest_list) + SIZE(mixed_cdft%source_list)
-               IF (mixed_cdft%is_special) THEN
-                  CALL force_env%para_env%isend(msgin=mixed_cdft%sendbuff(j)%cavity, &
-                                                dest=mixed_cdft%dest_list(j) + (i - 1)*force_env%para_env%num_pe/2, &
-                                                request=req_total(ind))
-               ELSE
-                  CALL force_env%para_env%isend(msgin=mixed_cdft%cavity, dest=mixed_cdft%dest_list(j), &
-                                                request=req_total(ind))
-               END IF
-            END DO
-         END DO
-         CALL mp_waitall(req_total)
          IF (mixed_cdft%is_special) THEN
             DO j = 1, SIZE(mixed_cdft%dest_list)
                DEALLOCATE (mixed_cdft%sendbuff(j)%cavity)
             END DO
          ELSE
             DEALLOCATE (mixed_cdft%cavity)
-         END IF
-         ! We only need the nonzero part of the confinement cavity
-         ALLOCATE (cdft_control_target%becke_control%cavity_mat(bo(1, 1):bo(2, 1), &
-                                                                bo(1, 2):bo(2, 2), &
-                                                                lb_min:ub_max))
-         cdft_control_target%becke_control%cavity_mat = 0.0_dp
-
-         DO j = 1, SIZE(mixed_cdft%source_list)
-            cdft_control_target%becke_control%cavity_mat(recvbuffer(j)%imap(1):recvbuffer(j)%imap(2), &
-                                                         recvbuffer(j)%imap(3):recvbuffer(j)%imap(4), &
-                                                         recvbuffer(j)%imap(5):recvbuffer(j)%imap(6)) = recvbuffer(j)%r3
-         END DO
-         IF (mixed_cdft%dlb) THEN
-            IF (ANY(mixed_cdft%dlb_control%recv_work_repl)) THEN
-               DO j = 1, SIZE(mixed_cdft%dlb_control%recv_work_repl)
-                  IF (mixed_cdft%dlb_control%recv_work_repl(j)) THEN
-                     DO i = 1, SIZE(mixed_cdft%dlb_control%recvbuff(j)%buffs)
-                        index = [LBOUND(mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity, 1), &
-                                 UBOUND(mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity, 1), &
-                                 LBOUND(mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity, 2), &
-                                 UBOUND(mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity, 2), &
-                                 LBOUND(mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity, 3), &
-                                 UBOUND(mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity, 3)]
-                        cdft_control_target%becke_control%cavity_mat(INDEX(1):INDEX(2), &
-                                                                     INDEX(3):INDEX(4), &
-                                                                     INDEX(5):INDEX(6)) = &
-                           mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity
-                        DEALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity)
-                     END DO
-                  END IF
-               END DO
-            END IF
          END IF
       END IF
       DO j = 1, SIZE(mixed_cdft%source_list)
@@ -830,13 +781,7 @@ CONTAINS
       CALL timestop(handle2)
       ! Set some flags so the weight is not rebuilt during SCF
       cdft_control_target%external_control = .TRUE.
-      cdft_control_target%need_pot = .FALSE.
       cdft_control_target%transfer_pot = .FALSE.
-      ! Store the bound indices for force calculation
-      IF (calculate_forces) THEN
-         cdft_control_target%becke_control%confine_bounds(2) = ub_max
-         cdft_control_target%becke_control%confine_bounds(1) = lb_min
-      END IF
       ! Set flags for ET coupling calculation
       IF (mixed_env%do_mixed_et) THEN
          IF (MODULO(mixed_cdft%sim_step, mixed_env%et_freq) == 0) THEN
@@ -923,7 +868,6 @@ CONTAINS
          CALL get_qs_env(qs_env_source, dft_control=dft_control_source)
          cdft_control_source => dft_control_source%qs_control%cdft_control
          cdft_control_source%external_control = .FALSE.
-         cdft_control_source%need_pot = .TRUE.
          ! Only stored Becke state is transferable. Streaming forces need local
          ! geometry and Hirshfeld needs the target's own promolecule density.
          cdft_control_source%transfer_pot = mixed_cdft%identical_constraints .AND. &
@@ -942,7 +886,6 @@ CONTAINS
          CALL pw_env_get(pw_env_target, auxbas_pw_pool=auxbas_pw_pool_target)
          cdft_control_target => dft_control_target%qs_control%cdft_control
          cdft_control_target%external_control = .FALSE.
-         cdft_control_target%need_pot = .NOT. cdft_control_source%transfer_pot
          cdft_control_target%transfer_pot = cdft_control_source%transfer_pot .AND. iforce_eval < nforce_eval
          IF (cdft_control_source%transfer_pot) THEN
             DO igroup = 1, SIZE(cdft_control_target%group)
@@ -957,10 +900,6 @@ CONTAINS
                   END IF
                END ASSOCIATE
             END DO
-            IF (cdft_control_source%becke_control%cavity_confine) THEN
-               CALL auxbas_pw_pool_target%create_pw(cdft_control_target%becke_control%cavity)
-               CALL pw_copy(cdft_control_source%becke_control%cavity, cdft_control_target%becke_control%cavity)
-            END IF
             CALL cdft_release_step_grids(cdft_control_source, auxbas_pw_pool_source)
          END IF
       END IF
@@ -1033,7 +972,6 @@ CONTAINS
          CALL get_qs_env(qs_env, dft_control=dft_control)
          cdft_control => dft_control%qs_control%cdft_control
          cdft_control%external_control = .FALSE.
-         cdft_control%need_pot = .TRUE.
          cdft_control%transfer_pot = .FALSE.
          ! Set flags for ET coupling calculation
          IF (mixed_env%do_mixed_et) THEN
@@ -2166,30 +2104,15 @@ CONTAINS
       CHARACTER(len=*), PARAMETER :: routineN = 'mixed_becke_constraint'
 
       INTEGER                                            :: handle
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: catom
-      LOGICAL                                            :: in_memory, store_vectors
-      LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_constraint
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: coefficients
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :)        :: position_vecs, R12
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: pair_dist_vecs
-      TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(mixed_cdft_type), POINTER                     :: mixed_cdft
       TYPE(mixed_environment_type), POINTER              :: mixed_env
 
       NULLIFY (mixed_env, mixed_cdft)
-      store_vectors = .TRUE.
-      logger => cp_get_default_logger()
       CALL timeset(routineN, handle)
       mixed_env => force_env%mixed_env
       CALL get_mixed_env(mixed_env, cdft_control=mixed_cdft)
-      CALL mixed_becke_constraint_init(force_env, mixed_cdft, calculate_forces, &
-                                       is_constraint, in_memory, store_vectors, &
-                                       R12, position_vecs, pair_dist_vecs, &
-                                       coefficients, catom)
-      CALL mixed_becke_constraint_low(force_env, mixed_cdft, in_memory, &
-                                      is_constraint, store_vectors, R12, &
-                                      position_vecs, pair_dist_vecs, &
-                                      coefficients, catom)
+      CALL mixed_becke_constraint_init(force_env, mixed_cdft, calculate_forces)
+      CALL mixed_becke_constraint_low(force_env, mixed_cdft, calculate_forces)
       CALL timestop(handle)
 
    END SUBROUTINE mixed_becke_constraint
@@ -2198,49 +2121,24 @@ CONTAINS
 !> \param force_env the force_env that holds the CDFT states
 !> \param mixed_cdft container for structures needed to build the mixed CDFT constraint
 !> \param calculate_forces determines if forces should be calculted
-!> \param is_constraint a list used to determine which atoms in the system define the constraint
-!> \param in_memory decides whether to build the weight function gradients in parallel before solving
-!>                  the CDFT states or later during the SCF procedure of the individual states
-!> \param store_vectors should temporary arrays be stored in memory to accelerate the calculation
-!> \param R12 temporary array holding the pairwise atomic distances
-!> \param position_vecs temporary array holding the pbc corrected atomic position vectors
-!> \param pair_dist_vecs temporary array holding the pairwise displament vectors
-!> \param coefficients array that determines how atoms should be summed to form the constraint
-!> \param catom temporary array to map the global index of constraint atoms to their position
-!>              in a list that holds only constraint atoms
-!> \par History
-!>       03.2016  created [Nico Holmberg]
 ! **************************************************************************************************
-   SUBROUTINE mixed_becke_constraint_init(force_env, mixed_cdft, calculate_forces, &
-                                          is_constraint, in_memory, store_vectors, &
-                                          R12, position_vecs, pair_dist_vecs, coefficients, &
-                                          catom)
+   SUBROUTINE mixed_becke_constraint_init(force_env, mixed_cdft, calculate_forces)
       TYPE(force_env_type), POINTER                      :: force_env
       TYPE(mixed_cdft_type), POINTER                     :: mixed_cdft
       LOGICAL, INTENT(IN)                                :: calculate_forces
-      LOGICAL, ALLOCATABLE, DIMENSION(:), INTENT(OUT)    :: is_constraint
-      LOGICAL, INTENT(OUT)                               :: in_memory
-      LOGICAL, INTENT(IN)                                :: store_vectors
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :), &
-         INTENT(out)                                     :: R12, position_vecs
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :, :), &
-         INTENT(out)                                     :: pair_dist_vecs
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:), &
-         INTENT(OUT)                                     :: coefficients
-      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(out)    :: catom
 
       CHARACTER(len=*), PARAMETER :: routineN = 'mixed_becke_constraint_init'
 
       CHARACTER(len=2)                                   :: element_symbol
       INTEGER :: atom_a, bounds(2), handle, i, iatom, iex, iforce_eval, ikind, iounit, ithread, j, &
-         jatom, katom, my_work, my_work_size, natom, nforce_eval, nkind, np(3), npme, nthread, &
+         katom, my_work, my_work_size, natom, nforce_eval, nkind, npme, nthread, &
          numexp, offset_dlb, unit_nr
       INTEGER, DIMENSION(2, 3)                           :: bo, bo_conf
       INTEGER, DIMENSION(:), POINTER                     :: atom_list, cores, stride
-      LOGICAL                                            :: build, mpi_io
-      REAL(kind=dp)                                      :: alpha, chi, coef, ircov, jrcov, ra(3), &
-                                                            radius, uij
-      REAL(kind=dp), DIMENSION(3)                        :: cell_v, dist_vec, dr, r, r1, shift
+      LOGICAL                                            :: mpi_io
+      LOGICAL, ALLOCATABLE                               :: is_constraint(:)
+      REAL(dp), ALLOCATABLE                              :: coefficients(:)
+      REAL(dp)                                           :: alpha, coef, ircov, ra(3), radius
       REAL(KIND=dp), DIMENSION(:), POINTER               :: radii_list
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: pab
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -2308,94 +2206,20 @@ CONTAINS
             DEALLOCATE (cdft_control%becke_control%cutoffs_tmp)
          END SELECT
       END IF
-      build = .FALSE.
-      IF (cdft_control%becke_control%adjust .AND. &
-          .NOT. ASSOCIATED(cdft_control%becke_control%aij)) THEN
-         ALLOCATE (cdft_control%becke_control%aij(natom, natom))
-         build = .TRUE.
-      END IF
-      ALLOCATE (catom(cdft_control%natoms))
-      IF (cdft_control%save_pot .OR. &
-          cdft_control%becke_control%cavity_confine .OR. &
-          cdft_control%becke_control%should_skip .OR. &
-          mixed_cdft%first_iteration) THEN
-         ALLOCATE (is_constraint(natom))
-         is_constraint = .FALSE.
-      END IF
-      in_memory = calculate_forces .AND. cdft_control%becke_control%in_memory
-      IF (in_memory .NEQV. calculate_forces) &
-         CALL cp_abort(__LOCATION__, &
-                       "The flag BECKE_CONSTRAINT\IN_MEMORY must be activated "// &
-                       "for the calculation of mixed CDFT forces")
-      IF (in_memory .OR. mixed_cdft%first_iteration) ALLOCATE (coefficients(natom))
-      DO i = 1, cdft_control%natoms
-         catom(i) = cdft_control%atoms(i)
-         IF (cdft_control%save_pot .OR. &
-             cdft_control%becke_control%cavity_confine .OR. &
-             cdft_control%becke_control%should_skip .OR. &
-             mixed_cdft%first_iteration) &
-            is_constraint(catom(i)) = .TRUE.
-         IF (in_memory .OR. mixed_cdft%first_iteration) &
-            coefficients(catom(i)) = cdft_control%group(1)%coeff(i)
-      END DO
+      CALL becke_setup_radii(cdft_control%becke_control, particle_set)
       CALL pw_env_get(pw_env=mixed_cdft%pw_env, auxbas_pw_pool=auxbas_pw_pool)
       bo = auxbas_pw_pool%pw_grid%bounds_local
-      np = auxbas_pw_pool%pw_grid%npts
-      dr = auxbas_pw_pool%pw_grid%dr
-      shift = -REAL(MODULO(np, 2), dp)*dr/2.0_dp
-      IF (store_vectors) THEN
-         IF (in_memory) ALLOCATE (pair_dist_vecs(3, natom, natom))
-         ALLOCATE (position_vecs(3, natom))
-      END IF
-      DO i = 1, 3
-         cell_v(i) = cell%hmat(i, i)
-      END DO
-      ALLOCATE (R12(natom, natom))
-      DO iatom = 1, natom - 1
-         DO jatom = iatom + 1, natom
-            r = particle_set(iatom)%r
-            r1 = particle_set(jatom)%r
-            DO i = 1, 3
-               r(i) = MODULO(r(i), cell%hmat(i, i)) - cell%hmat(i, i)/2._dp
-               r1(i) = MODULO(r1(i), cell%hmat(i, i)) - cell%hmat(i, i)/2._dp
-            END DO
-            dist_vec = (r - r1) - ANINT((r - r1)/cell_v)*cell_v
-            IF (store_vectors) THEN
-               position_vecs(:, iatom) = r(:)
-               IF (iatom == 1 .AND. jatom == natom) position_vecs(:, jatom) = r1(:)
-               IF (in_memory) THEN
-                  pair_dist_vecs(:, iatom, jatom) = dist_vec(:)
-                  pair_dist_vecs(:, jatom, iatom) = -dist_vec(:)
-               END IF
-            END IF
-            R12(iatom, jatom) = SQRT(DOT_PRODUCT(dist_vec, dist_vec))
-            R12(jatom, iatom) = R12(iatom, jatom)
-            IF (build) THEN
-               CALL get_atomic_kind(atomic_kind=particle_set(iatom)%atomic_kind, &
-                                    kind_number=ikind)
-               ircov = cdft_control%becke_control%radii(ikind)
-               CALL get_atomic_kind(atomic_kind=particle_set(jatom)%atomic_kind, &
-                                    kind_number=ikind)
-               jrcov = cdft_control%becke_control%radii(ikind)
-               IF (ircov /= jrcov) THEN
-                  chi = ircov/jrcov
-                  uij = (chi - 1.0_dp)/(chi + 1.0_dp)
-                  cdft_control%becke_control%aij(iatom, jatom) = uij/(uij**2 - 1.0_dp)
-                  IF (cdft_control%becke_control%aij(iatom, jatom) &
-                      > 0.5_dp) THEN
-                     cdft_control%becke_control%aij(iatom, jatom) = 0.5_dp
-                  ELSE IF (cdft_control%becke_control%aij(iatom, jatom) &
-                           < -0.5_dp) THEN
-                     cdft_control%becke_control%aij(iatom, jatom) = -0.5_dp
-                  END IF
-               ELSE
-                  cdft_control%becke_control%aij(iatom, jatom) = 0.0_dp
-               END IF
-               cdft_control%becke_control%aij(jatom, iatom) = &
-                  -cdft_control%becke_control%aij(iatom, jatom)
-            END IF
+      ALLOCATE (is_constraint(natom))
+      is_constraint = .FALSE.
+      is_constraint(cdft_control%atoms) = .TRUE.
+      IF (mixed_cdft%first_iteration) THEN
+         ALLOCATE (coefficients(natom))
+         coefficients = 0.0_dp
+         DO i = 1, SIZE(cdft_control%group(1)%atoms)
+            iatom = cdft_control%group(1)%atoms(i)
+            coefficients(iatom) = coefficients(iatom) + cdft_control%group(1)%coeff(i)
          END DO
-      END DO
+      END IF
       ! Dump some additional information about the calculation
       IF (mixed_cdft%first_iteration) THEN
          print_section => section_vals_get_subs_vals(force_env_section, "MIXED%MIXED_CDFT%PRINT%PROGRAM_RUN_INFO")
@@ -2502,11 +2326,7 @@ CONTAINS
                   iatom = cores(j)
                   atom_a = atom_list(iatom)
                   pab(1, 1) = coef
-                  IF (store_vectors) THEN
-                     ra(:) = position_vecs(:, atom_a) + cell_v(:)/2._dp
-                  ELSE
-                     ra(:) = pbc(particle_set(atom_a)%r, cell)
-                  END IF
+                  ra(:) = pbc(particle_set(atom_a)%r, cell)
                   IF (is_constraint(atom_a)) THEN
                      radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
                                                        ra=ra, rb=ra, rp=ra, &
@@ -2627,7 +2447,7 @@ CONTAINS
          ALLOCATE (mixed_cdft%weight(bo(1, 1):bo(2, 1), bo(1, 2) + offset_dlb:bo(2, 2), bo_conf(1, 3):bo_conf(2, 3)))
          mixed_cdft%weight = 0.0_dp
       END IF
-      IF (in_memory) THEN
+      IF (calculate_forces) THEN
          IF (mixed_cdft%is_special) THEN
             DO i = 1, SIZE(mixed_cdft%dest_list)
                ALLOCATE (mixed_cdft%sendbuff(i)%gradients(3*natom, mixed_cdft%dest_list_bo(1, i): &
@@ -3423,57 +3243,18 @@ CONTAINS
 !> \brief Low level routine to build mixed Becke constraint and gradients
 !> \param force_env the force_env that holds the CDFT states
 !> \param mixed_cdft container for structures needed to build the mixed CDFT constraint
-!> \param in_memory decides whether to build the weight function gradients in parallel before solving
-!>                  the CDFT states or later during the SCF procedure of the individual states
-!> \param is_constraint a list used to determine which atoms in the system define the constraint
-!> \param store_vectors should temporary arrays be stored in memory to accelerate the calculation
-!> \param R12 temporary array holding the pairwise atomic distances
-!> \param position_vecs temporary array holding the pbc corrected atomic position vectors
-!> \param pair_dist_vecs temporary array holding the pairwise displament vectors
-!> \param coefficients array that determines how atoms should be summed to form the constraint
-!> \param catom temporary array to map the global index of constraint atoms to their position
-!>              in a list that holds only constraint atoms
-!> \par History
-!>       03.2016  created [Nico Holmberg]
+!> \param calculate_forces send derivatives along with the weight blocks
 ! **************************************************************************************************
-   SUBROUTINE mixed_becke_constraint_low(force_env, mixed_cdft, in_memory, &
-                                         is_constraint, store_vectors, R12, position_vecs, &
-                                         pair_dist_vecs, coefficients, catom)
+   SUBROUTINE mixed_becke_constraint_low(force_env, mixed_cdft, calculate_forces)
       TYPE(force_env_type), POINTER                      :: force_env
       TYPE(mixed_cdft_type), POINTER                     :: mixed_cdft
-      LOGICAL, INTENT(IN)                                :: in_memory
-      LOGICAL, ALLOCATABLE, DIMENSION(:), INTENT(INOUT)  :: is_constraint
-      LOGICAL, INTENT(IN)                                :: store_vectors
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :), &
-         INTENT(INOUT)                                   :: R12, position_vecs
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :, :), &
-         INTENT(INOUT)                                   :: pair_dist_vecs
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:), &
-         INTENT(INOUT)                                   :: coefficients
-      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(INOUT)  :: catom
+      LOGICAL, INTENT(IN)                                :: calculate_forces
 
       CHARACTER(len=*), PARAMETER :: routineN = 'mixed_becke_constraint_low'
 
-      INTEGER :: handle, i, iatom, icomm, iforce_eval, index, iounit, ip, ispecial, iwork, j, &
-         jatom, jcomm, k, my_special_work, my_work, natom, nbuffs, nforce_eval, np(3), &
-         nsent_total, nskipped, nwork, offset, offset_repl
+      INTEGER :: handle, i, iforce_eval, index, iounit, ispecial, iwork, j, my_special_work, &
+         my_work, natom, nbuffs, nforce_eval, nwork, offset, offset_repl
       INTEGER, DIMENSION(:), POINTER                     :: work, work_dlb
-      INTEGER, DIMENSION(:, :), POINTER                  :: nsent
-      LOGICAL                                            :: completed_recv, should_communicate
-      LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: skip_me
-      LOGICAL, ALLOCATABLE, DIMENSION(:, :)              :: completed
-      REAL(kind=dp)                                      :: dist1, dist2, dmyexp, my1, my1_homo, &
-                                                            myexp, sum_cell_f_all, &
-                                                            sum_cell_f_constr, th, tmp_const
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: cell_functions, distances, ds_dR_i, &
-                                                            ds_dR_j
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :)        :: d_sum_const_dR, d_sum_Pm_dR, &
-                                                            distance_vecs, dP_i_dRi
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: dP_i_dRj
-      REAL(kind=dp), DIMENSION(3)                        :: cell_v, dist_vec, dmy_dR_i, dmy_dR_j, &
-                                                            dr, dr1_r2, dr_i_dR, dr_ij_dR, &
-                                                            dr_j_dR, grid_p, r, r1, shift
-      REAL(kind=dp), DIMENSION(:), POINTER               :: cutoffs
       REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: cavity, weight
       REAL(KIND=dp), DIMENSION(:, :, :, :), POINTER      :: gradients
       TYPE(cdft_control_type), POINTER                   :: cdft_control
@@ -3481,7 +3262,7 @@ CONTAINS
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(cp_subsys_type), POINTER                      :: subsys_mix
       TYPE(force_env_type), POINTER                      :: force_env_qs
-      TYPE(mp_request_type), DIMENSION(:), POINTER       :: req_recv, req_total
+      TYPE(mp_request_type), DIMENSION(:), POINTER       :: req_recv
       TYPE(mp_request_type), DIMENSION(:, :), POINTER    :: req_send
       TYPE(particle_list_type), POINTER                  :: particles
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
@@ -3489,7 +3270,7 @@ CONTAINS
       TYPE(section_vals_type), POINTER                   :: force_env_section, print_section
 
       logger => cp_get_default_logger()
-      NULLIFY (work, req_recv, req_send, work_dlb, nsent, cutoffs, cavity, &
+      NULLIFY (work, req_recv, req_send, work_dlb, cavity, &
                weight, gradients, cell, subsys_mix, force_env_qs, &
                particle_set, particles, auxbas_pw_pool, force_env_section, &
                print_section, cdft_control)
@@ -3520,23 +3301,6 @@ CONTAINS
       natom = SIZE(particles%els)
       cdft_control => mixed_cdft%cdft_control
       CALL pw_env_get(pw_env=mixed_cdft%pw_env, auxbas_pw_pool=auxbas_pw_pool)
-      np = auxbas_pw_pool%pw_grid%npts
-      dr = auxbas_pw_pool%pw_grid%dr
-      shift = -REAL(MODULO(np, 2), dp)*dr/2.0_dp
-      ALLOCATE (cell_functions(natom), skip_me(natom))
-      IF (store_vectors) THEN
-         ALLOCATE (distances(natom))
-         ALLOCATE (distance_vecs(3, natom))
-      END IF
-      IF (in_memory) THEN
-         ALLOCATE (ds_dR_j(3))
-         ALLOCATE (ds_dR_i(3))
-         ALLOCATE (d_sum_Pm_dR(3, natom))
-         ALLOCATE (d_sum_const_dR(3, natom))
-         ALLOCATE (dP_i_dRj(3, natom, natom))
-         ALLOCATE (dP_i_dRi(3, natom))
-         th = 1.0e-8_dp
-      END IF
       IF (mixed_cdft%dlb) THEN
          ALLOCATE (work(force_env%para_env%num_pe), work_dlb(force_env%para_env%num_pe))
          work = 0
@@ -3548,34 +3312,23 @@ CONTAINS
       IF (mixed_cdft%dlb) THEN
          IF (mixed_cdft%dlb_control%recv_work) THEN
             my_work = 2
-            IF (.NOT. mixed_cdft%is_special) THEN
-               ALLOCATE (req_send(2, 3))
-            ELSE
-               ALLOCATE (req_send(2, 3*SIZE(mixed_cdft%dlb_control%sendbuff)))
-            END IF
+            nbuffs = 1
+            IF (mixed_cdft%is_special) nbuffs = SIZE(mixed_cdft%dlb_control%sendbuff)
+            ALLOCATE (req_send(2, 2*nbuffs))
          END IF
          IF (ANY(mixed_cdft%dlb_control%recv_work_repl)) THEN
-            IF (.NOT. mixed_cdft%is_special) THEN
-               offset_repl = 0
-               IF (mixed_cdft%dlb_control%recv_work_repl(1) .AND. mixed_cdft%dlb_control%recv_work_repl(2)) THEN
-                  ALLOCATE (req_recv(3*(SIZE(mixed_cdft%dlb_control%recv_info(1)%target_list, 2) + &
-                                        SIZE(mixed_cdft%dlb_control%recv_info(2)%target_list, 2))))
-                  offset_repl = 3*SIZE(mixed_cdft%dlb_control%recv_info(1)%target_list, 2)
-               ELSE IF (mixed_cdft%dlb_control%recv_work_repl(1)) THEN
-                  ALLOCATE (req_recv(3*(SIZE(mixed_cdft%dlb_control%recv_info(1)%target_list, 2))))
+            ! Each remote block returns its weight and gradient, in posting order.
+            nbuffs = 0
+            DO j = 1, SIZE(mixed_cdft%dlb_control%recv_work_repl)
+               IF (.NOT. mixed_cdft%dlb_control%recv_work_repl(j)) CYCLE
+               IF (mixed_cdft%is_special) THEN
+                  nbuffs = nbuffs + (SIZE(mixed_cdft%dlb_control%recv_info(j)%matrix_info) - 4)/3
                ELSE
-                  ALLOCATE (req_recv(3*(SIZE(mixed_cdft%dlb_control%recv_info(2)%target_list, 2))))
+                  nbuffs = nbuffs + SIZE(mixed_cdft%dlb_control%recv_info(j)%target_list, 2)
                END IF
-            ELSE
-               nbuffs = 0
-               offset_repl = 1
-               DO j = 1, SIZE(mixed_cdft%dlb_control%recv_work_repl)
-                  IF (mixed_cdft%dlb_control%recv_work_repl(j)) THEN
-                     nbuffs = nbuffs + (SIZE(mixed_cdft%dlb_control%recv_info(j)%matrix_info) - 4)/3
-                  END IF
-               END DO
-               ALLOCATE (req_recv(3*nbuffs))
-            END IF
+            END DO
+            ALLOCATE (req_recv(2*nbuffs))
+            offset_repl = 1
             DO j = 1, SIZE(mixed_cdft%dlb_control%recv_work_repl)
                IF (mixed_cdft%dlb_control%recv_work_repl(j)) THEN
                   IF (.NOT. mixed_cdft%is_special) THEN
@@ -3586,14 +3339,6 @@ CONTAINS
                         IF (mixed_cdft%is_pencil) THEN
                            ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
                                      weight(mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset: &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset + &
-                                            (mixed_cdft%dlb_control%recv_info(j)%target_list(2, i) - 1), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(5): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(6), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(2): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(3)))
-                           ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
-                                     cavity(mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset: &
                                             mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset + &
                                             (mixed_cdft%dlb_control%recv_info(j)%target_list(2, i) - 1), &
                                             mixed_cdft%dlb_control%recv_info(j)%matrix_info(5): &
@@ -3619,14 +3364,6 @@ CONTAINS
                                             mixed_cdft%dlb_control%recv_info(j)%matrix_info(2): &
                                             mixed_cdft%dlb_control%recv_info(j)%matrix_info(3)))
                            ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
-                                     cavity(mixed_cdft%dlb_control%recv_info(j)%matrix_info(5): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(6), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset: &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(4) + offset + &
-                                            (mixed_cdft%dlb_control%recv_info(j)%target_list(2, i) - 1), &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(2): &
-                                            mixed_cdft%dlb_control%recv_info(j)%matrix_info(3)))
-                           ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
                                      gradients(3*natom, &
                                                mixed_cdft%dlb_control%recv_info(j)%matrix_info(5): &
                                                mixed_cdft%dlb_control%recv_info(j)%matrix_info(6), &
@@ -3637,18 +3374,15 @@ CONTAINS
                                                mixed_cdft%dlb_control%recv_info(j)%matrix_info(3)))
                         END IF
 
-                        CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity, &
-                                                      source=mixed_cdft%dlb_control%recv_info(j)%target_list(1, i), &
-                                                      request=req_recv(3*(i - 1) + (j - 1)*offset_repl + 1), &
-                                                      tag=mixed_cdft%dlb_control%recv_info(j)%target_list(3, i))
                         CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%weight, &
                                                       source=mixed_cdft%dlb_control%recv_info(j)%target_list(1, i), &
-                                                      request=req_recv(3*(i - 1) + (j - 1)*offset_repl + 2), &
+                                                      request=req_recv(offset_repl), &
                                                       tag=mixed_cdft%dlb_control%recv_info(j)%target_list(3, i) + 1)
                         CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%gradients, &
                                                       source=mixed_cdft%dlb_control%recv_info(j)%target_list(1, i), &
-                                                      request=req_recv(3*(i - 1) + (j - 1)*offset_repl + 3), &
+                                                      request=req_recv(offset_repl + 1), &
                                                       tag=mixed_cdft%dlb_control%recv_info(j)%target_list(3, i) + 2)
+                        offset_repl = offset_repl + 2
                         offset = offset + mixed_cdft%dlb_control%recv_info(j)%target_list(2, i)
                      END DO
                      DEALLOCATE (mixed_cdft%dlb_control%recv_info(j)%matrix_info)
@@ -3665,30 +3399,20 @@ CONTAINS
                                          mixed_cdft%dlb_control%recv_info(j)%matrix_info(3): &
                                          mixed_cdft%dlb_control%recv_info(j)%matrix_info(4)))
                         ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
-                                  cavity(mixed_cdft%dlb_control%recv_info(j)%matrix_info(index): &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(index + 1), &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(1): &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(2), &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(3): &
-                                         mixed_cdft%dlb_control%recv_info(j)%matrix_info(4)))
-                        ALLOCATE (mixed_cdft%dlb_control%recvbuff(j)%buffs(i)% &
                                   gradients(3*natom, mixed_cdft%dlb_control%recv_info(j)%matrix_info(index): &
                                             mixed_cdft%dlb_control%recv_info(j)%matrix_info(index + 1), &
                                             mixed_cdft%dlb_control%recv_info(j)%matrix_info(1): &
                                             mixed_cdft%dlb_control%recv_info(j)%matrix_info(2), &
                                             mixed_cdft%dlb_control%recv_info(j)%matrix_info(3): &
                                             mixed_cdft%dlb_control%recv_info(j)%matrix_info(4)))
-                        CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%cavity, &
-                                                      source=mixed_cdft%dlb_control%recv_info(j)%matrix_info(index - 1), &
-                                                      request=req_recv(offset_repl), tag=1)
                         CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%weight, &
                                                       source=mixed_cdft%dlb_control%recv_info(j)%matrix_info(index - 1), &
-                                                      request=req_recv(offset_repl + 1), tag=2)
+                                                      request=req_recv(offset_repl), tag=2)
                         CALL force_env%para_env%irecv(msgout=mixed_cdft%dlb_control%recvbuff(j)%buffs(i)%gradients, &
                                                       source=mixed_cdft%dlb_control%recv_info(j)%matrix_info(index - 1), &
-                                                      request=req_recv(offset_repl + 2), tag=3)
+                                                      request=req_recv(offset_repl + 1), tag=3)
                         index = index + 3
-                        offset_repl = offset_repl + 3
+                        offset_repl = offset_repl + 2
                      END DO
                      DEALLOCATE (mixed_cdft%dlb_control%recv_info(j)%matrix_info)
                   END IF
@@ -3696,24 +3420,15 @@ CONTAINS
             END DO
          END IF
       END IF
-      cutoffs => cdft_control%becke_control%cutoffs
-      should_communicate = .FALSE.
-      DO i = 1, 3
-         cell_v(i) = cell%hmat(i, i)
-      END DO
       DO iwork = my_work, 1, -1
          IF (iwork == 2) THEN
             IF (.NOT. mixed_cdft%is_special) THEN
                cavity => mixed_cdft%dlb_control%cavity
                weight => mixed_cdft%dlb_control%weight
                gradients => mixed_cdft%dlb_control%gradients
-               ALLOCATE (completed(2, 3), nsent(2, 3))
             ELSE
                my_special_work = SIZE(mixed_cdft%dlb_control%sendbuff)
-               ALLOCATE (completed(2, 3*my_special_work), nsent(2, 3*my_special_work))
             END IF
-            completed = .FALSE.
-            nsent = 0
          ELSE
             IF (.NOT. mixed_cdft%is_special) THEN
                weight => mixed_cdft%weight
@@ -3736,304 +3451,35 @@ CONTAINS
                   gradients => mixed_cdft%dlb_control%sendbuff(ispecial)%gradients
                END IF
             END IF
-            DO k = LBOUND(weight, 1), UBOUND(weight, 1)
-               IF (mixed_cdft%dlb .AND. mixed_cdft%is_pencil .AND. .NOT. mixed_cdft%is_special) THEN
-                  IF (mixed_cdft%dlb_control%send_work) THEN
-                     IF (k >= mixed_cdft%dlb_control%distributed(1) .AND. &
-                         k <= mixed_cdft%dlb_control%distributed(2)) THEN
-                        CYCLE
-                     END IF
-                  END IF
-               END IF
-               DO j = LBOUND(weight, 2), UBOUND(weight, 2)
-                  IF (mixed_cdft%dlb .AND. .NOT. mixed_cdft%is_pencil .AND. .NOT. mixed_cdft%is_special) THEN
-                     IF (mixed_cdft%dlb_control%send_work) THEN
-                        IF (j >= mixed_cdft%dlb_control%distributed(1) .AND. &
-                            j <= mixed_cdft%dlb_control%distributed(2)) THEN
-                           CYCLE
-                        END IF
-                     END IF
-                  END IF
-                  ! Check if any of the buffers have become available for deallocation
-                  IF (should_communicate) THEN
-                     DO icomm = 1, SIZE(nsent, 2)
-                        DO jcomm = 1, SIZE(nsent, 1)
-                           IF (nsent(jcomm, icomm) == 1) CYCLE
-                           completed(jcomm, icomm) = req_send(jcomm, icomm)%test()
-                           IF (completed(jcomm, icomm)) THEN
-                              nsent(jcomm, icomm) = nsent(jcomm, icomm) + 1
-                              nsent_total = nsent_total + 1
-                              IF (nsent_total == SIZE(nsent, 1)*SIZE(nsent, 2)) should_communicate = .FALSE.
-                           END IF
-                           IF (ALL(completed(:, icomm))) THEN
-                              IF (MODULO(icomm, 3) == 1) THEN
-                                 IF (.NOT. mixed_cdft%is_special) THEN
-                                    DEALLOCATE (mixed_cdft%dlb_control%cavity)
-                                 ELSE
-                                    DEALLOCATE (mixed_cdft%dlb_control%sendbuff((icomm - 1)/3 + 1)%cavity)
-                                 END IF
-                              ELSE IF (MODULO(icomm, 3) == 2) THEN
-                                 IF (.NOT. mixed_cdft%is_special) THEN
-                                    DEALLOCATE (mixed_cdft%dlb_control%weight)
-                                 ELSE
-                                    DEALLOCATE (mixed_cdft%dlb_control%sendbuff((icomm - 1)/3 + 1)%weight)
-                                 END IF
-                              ELSE
-                                 IF (.NOT. mixed_cdft%is_special) THEN
-                                    DEALLOCATE (mixed_cdft%dlb_control%gradients)
-                                 ELSE
-                                    DEALLOCATE (mixed_cdft%dlb_control%sendbuff((icomm - 1)/3 + 1)%gradients)
-                                 END IF
-                              END IF
-                           END IF
-                        END DO
-                     END DO
-                  END IF
-                  ! Poll to prevent starvation
-                  IF (ASSOCIATED(req_recv)) &
-                     completed_recv = mp_testall(req_recv)
-                  !
-                  DO i = LBOUND(weight, 3), UBOUND(weight, 3)
-                     IF (cdft_control%becke_control%cavity_confine) THEN
-                        IF (cavity(k, j, i) < cdft_control%becke_control%eps_cavity) CYCLE
-                     END IF
-                     grid_p(1) = k*dr(1) + shift(1)
-                     grid_p(2) = j*dr(2) + shift(2)
-                     grid_p(3) = i*dr(3) + shift(3)
-                     nskipped = 0
-                     cell_functions = 1.0_dp
-                     skip_me = .FALSE.
-                     IF (store_vectors) distances = 0.0_dp
-                     IF (in_memory) THEN
-                        d_sum_Pm_dR = 0.0_dp
-                        d_sum_const_dR = 0.0_dp
-                        dP_i_dRi = 0.0_dp
-                     END IF
-                     DO iatom = 1, natom
-                        IF (skip_me(iatom)) THEN
-                           cell_functions(iatom) = 0.0_dp
-                           IF (cdft_control%becke_control%should_skip) THEN
-                              IF (is_constraint(iatom)) nskipped = nskipped + 1
-                              IF (nskipped == cdft_control%natoms) THEN
-                                 IF (in_memory) THEN
-                                    IF (cdft_control%becke_control%cavity_confine) THEN
-                                       cavity(k, j, i) = 0.0_dp
-                                    END IF
-                                 END IF
-                                 EXIT
-                              END IF
-                           END IF
-                           CYCLE
-                        END IF
-                        IF (store_vectors) THEN
-                           IF (distances(iatom) == 0.0_dp) THEN
-                              r = position_vecs(:, iatom)
-                              dist_vec = (r - grid_p) - ANINT((r - grid_p)/cell_v)*cell_v
-                              dist1 = SQRT(DOT_PRODUCT(dist_vec, dist_vec))
-                              distance_vecs(:, iatom) = dist_vec
-                              distances(iatom) = dist1
-                           ELSE
-                              dist_vec = distance_vecs(:, iatom)
-                              dist1 = distances(iatom)
-                           END IF
-                        ELSE
-                           r = particle_set(iatom)%r
-                           DO ip = 1, 3
-                              r(ip) = MODULO(r(ip), cell%hmat(ip, ip)) - cell%hmat(ip, ip)/2._dp
-                           END DO
-                           dist_vec = (r - grid_p) - ANINT((r - grid_p)/cell_v)*cell_v
-                           dist1 = SQRT(DOT_PRODUCT(dist_vec, dist_vec))
-                        END IF
-                        IF (dist1 <= cutoffs(iatom)) THEN
-                           IF (in_memory) THEN
-                              IF (dist1 <= th) dist1 = th
-                              dr_i_dR(:) = dist_vec(:)/dist1
-                           END IF
-                           DO jatom = 1, natom
-                              IF (jatom /= iatom) THEN
-                                 IF (jatom < iatom) THEN
-                                    IF (.NOT. skip_me(jatom)) CYCLE
-                                 END IF
-                                 IF (store_vectors) THEN
-                                    IF (distances(jatom) == 0.0_dp) THEN
-                                       r1 = position_vecs(:, jatom)
-                                       dist_vec = (r1 - grid_p) - ANINT((r1 - grid_p)/cell_v)*cell_v
-                                       dist2 = SQRT(DOT_PRODUCT(dist_vec, dist_vec))
-                                       distance_vecs(:, jatom) = dist_vec
-                                       distances(jatom) = dist2
-                                    ELSE
-                                       dist_vec = distance_vecs(:, jatom)
-                                       dist2 = distances(jatom)
-                                    END IF
-                                 ELSE
-                                    r1 = particle_set(jatom)%r
-                                    DO ip = 1, 3
-                                       r1(ip) = MODULO(r1(ip), cell%hmat(ip, ip)) - cell%hmat(ip, ip)/2._dp
-                                    END DO
-                                    dist_vec = (r1 - grid_p) - ANINT((r1 - grid_p)/cell_v)*cell_v
-                                    dist2 = SQRT(DOT_PRODUCT(dist_vec, dist_vec))
-                                 END IF
-                                 IF (in_memory) THEN
-                                    IF (store_vectors) THEN
-                                       dr1_r2 = pair_dist_vecs(:, iatom, jatom)
-                                    ELSE
-                                       dr1_r2 = (r - r1) - ANINT((r - r1)/cell_v)*cell_v
-                                    END IF
-                                    IF (dist2 <= th) dist2 = th
-                                    tmp_const = (R12(iatom, jatom)**3)
-                                    dr_ij_dR(:) = dr1_r2(:)/tmp_const
-                                    !derivativ w.r.t. Rj
-                                    dr_j_dR = dist_vec(:)/dist2
-                                    dmy_dR_j(:) = -(dr_j_dR(:)/R12(iatom, jatom) - (dist1 - dist2)*dr_ij_dR(:))
-                                    !derivativ w.r.t. Ri
-                                    dmy_dR_i(:) = dr_i_dR(:)/R12(iatom, jatom) - (dist1 - dist2)*dr_ij_dR(:)
-                                 END IF
-                                 my1 = (dist1 - dist2)/R12(iatom, jatom)
-                                 IF (cdft_control%becke_control%adjust) THEN
-                                    my1_homo = my1
-                                    my1 = my1 + &
-                                          cdft_control%becke_control%aij(iatom, jatom)*(1.0_dp - my1**2)
-                                 END IF
-                                 myexp = 1.5_dp*my1 - 0.5_dp*my1**3
-                                 IF (in_memory) THEN
-                                    dmyexp = 1.5_dp - 1.5_dp*my1**2
-                                    tmp_const = (1.5_dp**2)*dmyexp*(1 - myexp**2)* &
-                                                (1.0_dp - ((1.5_dp*myexp - 0.5_dp*(myexp**3))**2))
-
-                                    ds_dR_i(:) = -0.5_dp*tmp_const*dmy_dR_i(:)
-                                    ds_dR_j(:) = -0.5_dp*tmp_const*dmy_dR_j(:)
-                                    IF (cdft_control%becke_control%adjust) THEN
-                                       tmp_const = 1.0_dp - 2.0_dp*my1_homo*cdft_control%becke_control%aij(iatom, jatom)
-                                       ds_dR_i(:) = ds_dR_i(:)*tmp_const
-                                       ds_dR_j(:) = ds_dR_j(:)*tmp_const
-                                    END IF
-                                 END IF
-                                 myexp = 1.5_dp*myexp - 0.5_dp*myexp**3
-                                 myexp = 1.5_dp*myexp - 0.5_dp*myexp**3
-                                 tmp_const = 0.5_dp*(1.0_dp - myexp)
-                                 cell_functions(iatom) = cell_functions(iatom)*tmp_const
-                                 IF (in_memory) THEN
-                                    IF (ABS(tmp_const) <= th) tmp_const = tmp_const + th
-                                    dP_i_dRi(:, iatom) = dP_i_dRi(:, iatom) + ds_dR_i(:)/tmp_const
-                                    dP_i_dRj(:, iatom, jatom) = ds_dR_j(:)/tmp_const
-                                 END IF
-
-                                 IF (dist2 <= cutoffs(jatom)) THEN
-                                    tmp_const = 0.5_dp*(1.0_dp + myexp)
-                                    cell_functions(jatom) = cell_functions(jatom)*tmp_const
-                                    IF (in_memory) THEN
-                                       IF (ABS(tmp_const) <= th) tmp_const = tmp_const + th
-                                       dP_i_dRj(:, jatom, iatom) = -ds_dR_i(:)/tmp_const
-                                       dP_i_dRi(:, jatom) = dP_i_dRi(:, jatom) - ds_dR_j(:)/tmp_const
-                                    END IF
-                                 ELSE
-                                    skip_me(jatom) = .TRUE.
-                                 END IF
-                              END IF
-                           END DO
-                           IF (in_memory) THEN
-                              dP_i_dRi(:, iatom) = cell_functions(iatom)*dP_i_dRi(:, iatom)
-                              d_sum_Pm_dR(:, iatom) = d_sum_Pm_dR(:, iatom) + dP_i_dRi(:, iatom)
-                              IF (is_constraint(iatom)) &
-                                 d_sum_const_dR(:, iatom) = d_sum_const_dR(:, iatom) + dP_i_dRi(:, iatom)* &
-                                                            coefficients(iatom)
-                              DO jatom = 1, natom
-                                 IF (jatom /= iatom) THEN
-                                    IF (jatom < iatom) THEN
-                                       IF (.NOT. skip_me(jatom)) THEN
-                                          dP_i_dRj(:, iatom, jatom) = cell_functions(iatom)*dP_i_dRj(:, iatom, jatom)
-                                          d_sum_Pm_dR(:, jatom) = d_sum_Pm_dR(:, jatom) + dP_i_dRj(:, iatom, jatom)
-                                          IF (is_constraint(iatom)) &
-                                             d_sum_const_dR(:, jatom) = d_sum_const_dR(:, jatom) + &
-                                                                        dP_i_dRj(:, iatom, jatom)* &
-                                                                        coefficients(iatom)
-                                          CYCLE
-                                       END IF
-                                    END IF
-                                    dP_i_dRj(:, iatom, jatom) = cell_functions(iatom)*dP_i_dRj(:, iatom, jatom)
-                                    d_sum_Pm_dR(:, jatom) = d_sum_Pm_dR(:, jatom) + dP_i_dRj(:, iatom, jatom)
-                                    IF (is_constraint(iatom)) &
-                                       d_sum_const_dR(:, jatom) = d_sum_const_dR(:, jatom) + dP_i_dRj(:, iatom, jatom)* &
-                                                                  coefficients(iatom)
-                                 END IF
-                              END DO
-                           END IF
-                        ELSE
-                           cell_functions(iatom) = 0.0_dp
-                           skip_me(iatom) = .TRUE.
-                           IF (cdft_control%becke_control%should_skip) THEN
-                              IF (is_constraint(iatom)) nskipped = nskipped + 1
-                              IF (nskipped == cdft_control%natoms) THEN
-                                 IF (in_memory) THEN
-                                    IF (cdft_control%becke_control%cavity_confine) THEN
-                                       cavity(k, j, i) = 0.0_dp
-                                    END IF
-                                 END IF
-                                 EXIT
-                              END IF
-                           END IF
-                        END IF
-                     END DO
-                     IF (nskipped == cdft_control%natoms) CYCLE
-                     sum_cell_f_constr = 0.0_dp
-                     DO ip = 1, cdft_control%natoms
-                        sum_cell_f_constr = sum_cell_f_constr + cell_functions(catom(ip))* &
-                                            cdft_control%group(1)%coeff(ip)
-                     END DO
-                     sum_cell_f_all = 0.0_dp
-                     nwork = nwork + 1
-                     DO ip = 1, natom
-                        sum_cell_f_all = sum_cell_f_all + cell_functions(ip)
-                     END DO
-                     IF (in_memory) THEN
-                        DO iatom = 1, natom
-                           IF (ABS(sum_cell_f_all) > 0.0_dp) THEN
-                              gradients(3*(iatom - 1) + 1:3*(iatom - 1) + 3, k, j, i) = &
-                                 d_sum_const_dR(:, iatom)/sum_cell_f_all - sum_cell_f_constr* &
-                                 d_sum_Pm_dR(:, iatom)/(sum_cell_f_all**2)
-                           END IF
-                        END DO
-                     END IF
-                     IF (ABS(sum_cell_f_all) > 0.000001) &
-                        weight(k, j, i) = sum_cell_f_constr/sum_cell_f_all
-                  END DO ! i
-               END DO ! j
-            END DO ! k
+            ! Each compact buffer already excludes the leading planes sent to other ranks.
+            IF (calculate_forces) THEN
+               CALL becke_build_weights(cdft_control, particle_set, auxbas_pw_pool%pw_grid, cell, weight, gradients, cavity)
+            ELSE
+               CALL becke_build_weights(cdft_control, particle_set, auxbas_pw_pool%pw_grid, cell, weight, cavity=cavity)
+            END IF
+            IF (mixed_cdft%dlb) nwork = COUNT(cavity >= cdft_control%becke_control%eps_cavity)
             ! Load balancing: post send requests
             IF (iwork == 2) THEN
                IF (.NOT. mixed_cdft%is_special) THEN
                   DO i = 1, SIZE(req_send, 1)
-                     CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%cavity, &
-                                                   dest=mixed_cdft%dlb_control%my_dest_repl(i), &
-                                                   request=req_send(i, 1), &
-                                                   tag=mixed_cdft%dlb_control%dest_tags_repl(i))
                      CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%weight, &
                                                    dest=mixed_cdft%dlb_control%my_dest_repl(i), &
-                                                   request=req_send(i, 2), &
+                                                   request=req_send(i, 1), &
                                                    tag=mixed_cdft%dlb_control%dest_tags_repl(i) + 1)
                      CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%gradients, &
                                                    dest=mixed_cdft%dlb_control%my_dest_repl(i), &
-                                                   request=req_send(i, 3), &
+                                                   request=req_send(i, 2), &
                                                    tag=mixed_cdft%dlb_control%dest_tags_repl(i) + 2)
                   END DO
-                  should_communicate = .TRUE.
-                  nsent_total = 0
                ELSE
                   DO i = 1, SIZE(req_send, 1)
-                     CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%sendbuff(ispecial)%cavity, &
-                                                   dest=mixed_cdft%dlb_control%sendbuff(ispecial)%rank(i), &
-                                                   request=req_send(i, 3*(ispecial - 1) + 1), tag=1)
                      CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%sendbuff(ispecial)%weight, &
                                                    dest=mixed_cdft%dlb_control%sendbuff(ispecial)%rank(i), &
-                                                   request=req_send(i, 3*(ispecial - 1) + 2), tag=2)
+                                                   request=req_send(i, 2*ispecial - 1), tag=2)
                      CALL force_env%para_env%isend(msgin=mixed_cdft%dlb_control%sendbuff(ispecial)%gradients, &
                                                    dest=mixed_cdft%dlb_control%sendbuff(ispecial)%rank(i), &
-                                                   request=req_send(i, 3*(ispecial - 1) + 3), tag=3)
+                                                   request=req_send(i, 2*ispecial), tag=3)
                   END DO
-                  IF (ispecial == my_special_work) THEN
-                     should_communicate = .TRUE.
-                     nsent_total = 0
-                  END IF
                END IF
                work(mixed_cdft%dlb_control%my_source + 1) = work(mixed_cdft%dlb_control%my_source + 1) + nwork
                work_dlb(force_env%para_env%mepos + 1) = work_dlb(force_env%para_env%mepos + 1) + nwork
@@ -4045,65 +3491,32 @@ CONTAINS
       END DO ! iwork
       ! Load balancing: wait for communication and deallocate sending buffers
       IF (mixed_cdft%dlb) THEN
-         IF (mixed_cdft%dlb_control%recv_work .AND. &
-             ANY(mixed_cdft%dlb_control%recv_work_repl)) THEN
-            ALLOCATE (req_total(SIZE(req_recv) + SIZE(req_send, 1)*SIZE(req_send, 2)))
-            index = SIZE(req_recv)
-            req_total(1:index) = req_recv
-            DO i = 1, SIZE(req_send, 2)
-               DO j = 1, SIZE(req_send, 1)
-                  index = index + 1
-                  req_total(index) = req_send(j, i)
-               END DO
-            END DO
-            CALL mp_waitall(req_total)
-            DEALLOCATE (req_total)
-            IF (ASSOCIATED(mixed_cdft%dlb_control%cavity)) &
-               DEALLOCATE (mixed_cdft%dlb_control%cavity)
-            IF (ASSOCIATED(mixed_cdft%dlb_control%weight)) &
-               DEALLOCATE (mixed_cdft%dlb_control%weight)
-            IF (ASSOCIATED(mixed_cdft%dlb_control%gradients)) &
-               DEALLOCATE (mixed_cdft%dlb_control%gradients)
-            IF (mixed_cdft%is_special) THEN
-               DO j = 1, SIZE(mixed_cdft%dlb_control%sendbuff)
-                  IF (ASSOCIATED(mixed_cdft%dlb_control%sendbuff(j)%cavity)) &
-                     DEALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%cavity)
-                  IF (ASSOCIATED(mixed_cdft%dlb_control%sendbuff(j)%weight)) &
-                     DEALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%weight)
-                  IF (ASSOCIATED(mixed_cdft%dlb_control%sendbuff(j)%gradients)) &
-                     DEALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%gradients)
-               END DO
-               DEALLOCATE (mixed_cdft%dlb_control%sendbuff)
-            END IF
-            DEALLOCATE (req_send, req_recv)
-         ELSE IF (mixed_cdft%dlb_control%recv_work) THEN
-            IF (should_communicate) THEN
-               CALL mp_waitall(req_send)
-            END IF
-            IF (ASSOCIATED(mixed_cdft%dlb_control%cavity)) &
-               DEALLOCATE (mixed_cdft%dlb_control%cavity)
-            IF (ASSOCIATED(mixed_cdft%dlb_control%weight)) &
-               DEALLOCATE (mixed_cdft%dlb_control%weight)
-            IF (ASSOCIATED(mixed_cdft%dlb_control%gradients)) &
-               DEALLOCATE (mixed_cdft%dlb_control%gradients)
-            IF (mixed_cdft%is_special) THEN
-               DO j = 1, SIZE(mixed_cdft%dlb_control%sendbuff)
-                  IF (ASSOCIATED(mixed_cdft%dlb_control%sendbuff(j)%cavity)) &
-                     DEALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%cavity)
-                  IF (ASSOCIATED(mixed_cdft%dlb_control%sendbuff(j)%weight)) &
-                     DEALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%weight)
-                  IF (ASSOCIATED(mixed_cdft%dlb_control%sendbuff(j)%gradients)) &
-                     DEALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%gradients)
-               END DO
-               DEALLOCATE (mixed_cdft%dlb_control%sendbuff)
-            END IF
-            DEALLOCATE (req_send)
-         ELSE IF (ANY(mixed_cdft%dlb_control%recv_work_repl)) THEN
+         ! All receives were posted before computation. Keep send buffers alive until completion.
+         IF (ASSOCIATED(req_recv)) THEN
             CALL mp_waitall(req_recv)
             DEALLOCATE (req_recv)
          END IF
-      END IF
-      IF (mixed_cdft%dlb) THEN
+         IF (ASSOCIATED(req_send)) THEN
+            CALL mp_waitall(req_send)
+            DEALLOCATE (req_send)
+            IF (ASSOCIATED(mixed_cdft%dlb_control%cavity)) &
+               DEALLOCATE (mixed_cdft%dlb_control%cavity)
+            IF (ASSOCIATED(mixed_cdft%dlb_control%weight)) &
+               DEALLOCATE (mixed_cdft%dlb_control%weight)
+            IF (ASSOCIATED(mixed_cdft%dlb_control%gradients)) &
+               DEALLOCATE (mixed_cdft%dlb_control%gradients)
+            IF (mixed_cdft%is_special) THEN
+               DO j = 1, SIZE(mixed_cdft%dlb_control%sendbuff)
+                  IF (ASSOCIATED(mixed_cdft%dlb_control%sendbuff(j)%cavity)) &
+                     DEALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%cavity)
+                  IF (ASSOCIATED(mixed_cdft%dlb_control%sendbuff(j)%weight)) &
+                     DEALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%weight)
+                  IF (ASSOCIATED(mixed_cdft%dlb_control%sendbuff(j)%gradients)) &
+                     DEALLOCATE (mixed_cdft%dlb_control%sendbuff(j)%gradients)
+               END DO
+               DEALLOCATE (mixed_cdft%dlb_control%sendbuff)
+            END IF
+         END IF
          CALL force_env%para_env%sum(work)
          CALL force_env%para_env%sum(work_dlb)
          IF (.NOT. ASSOCIATED(mixed_cdft%dlb_control%prediction_error)) &
@@ -4117,41 +3530,6 @@ CONTAINS
          END IF
          DEALLOCATE (work, work_dlb, mixed_cdft%dlb_control%expected_work)
       END IF
-      NULLIFY (gradients, weight, cavity)
-      IF (ALLOCATED(coefficients)) &
-         DEALLOCATE (coefficients)
-      IF (in_memory) THEN
-         DEALLOCATE (ds_dR_j)
-         DEALLOCATE (ds_dR_i)
-         DEALLOCATE (d_sum_Pm_dR)
-         DEALLOCATE (d_sum_const_dR)
-         DEALLOCATE (dP_i_dRj)
-         DEALLOCATE (dP_i_dRi)
-         NULLIFY (gradients)
-         IF (store_vectors) THEN
-            DEALLOCATE (pair_dist_vecs)
-         END IF
-      END IF
-      NULLIFY (cutoffs)
-      IF (ALLOCATED(is_constraint)) &
-         DEALLOCATE (is_constraint)
-      DEALLOCATE (catom)
-      DEALLOCATE (R12)
-      DEALLOCATE (cell_functions)
-      DEALLOCATE (skip_me)
-      IF (ALLOCATED(completed)) &
-         DEALLOCATE (completed)
-      IF (ASSOCIATED(nsent)) &
-         DEALLOCATE (nsent)
-      IF (store_vectors) THEN
-         DEALLOCATE (distances)
-         DEALLOCATE (distance_vecs)
-         DEALLOCATE (position_vecs)
-      END IF
-      IF (ASSOCIATED(req_send)) &
-         DEALLOCATE (req_send)
-      IF (ASSOCIATED(req_recv)) &
-         DEALLOCATE (req_recv)
       CALL cp_print_key_finished_output(iounit, logger, force_env_section, &
                                         "MIXED%MIXED_CDFT%PRINT%PROGRAM_RUN_INFO")
       CALL timestop(handle)

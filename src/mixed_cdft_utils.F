@@ -267,9 +267,14 @@ CONTAINS
                              "Use default values for MIXED\MAPPING.")
             settings%atoms(1:cdft_control%natoms, iforce_eval) = cdft_control%atoms
             IF (mixed_cdft%run_type == mixed_cdft_parallel) THEN
-               IF (SIZE(cdft_control%group(1)%coeff) /= cdft_control%natoms) &
-                  CPABORT("Parallel CDFT build requires one coefficient per constraint atom.")
-               settings%coeffs(1:cdft_control%natoms, iforce_eval) = cdft_control%group(1)%coeff
+               ! The packed atom list is unique; group entries can occur more than once.
+               ASSOCIATE (group => cdft_control%group(1))
+                  DO i = 1, SIZE(group%atoms)
+                     iatom = FINDLOC(cdft_control%atoms, group%atoms(i), DIM=1)
+                     CPASSERT(iatom > 0)
+                     settings%coeffs(iatom, iforce_eval) = settings%coeffs(iatom, iforce_eval) + group%coeff(i)
+                  END DO
+               END ASSOCIATE
             END IF
             ! Integer type settings
             IF (cdft_control%type == outer_scf_becke_constraint) THEN
@@ -560,7 +565,6 @@ CONTAINS
          ALLOCATE (cdft_control%group(1)%coeff(settings%ncdft))
          NULLIFY (cdft_control%group(1)%weight)
          NULLIFY (cdft_control%group(1)%gradients)
-         NULLIFY (cdft_control%group(1)%integrated)
          cdft_control%group(1)%atoms = cdft_control%atoms
          cdft_control%group(1)%coeff = settings%coeffs(1:settings%ncdft, 1)
          cdft_control%natoms = settings%ncdft

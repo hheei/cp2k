@@ -282,16 +282,6 @@ CONTAINS
          CALL kpoint_init_cell_index(kpoints, sab_nl, para_env, dft_control%nimages)
          CALL set_kpoint_info(kpoints, sab_nl_nosym=sab_nl_nosym)
       END IF
-      IF (dft_control%qs_control%cdft) THEN
-         IF (.NOT. (dft_control%qs_control%cdft_control%external_control)) &
-            dft_control%qs_control%cdft_control%need_pot = .TRUE.
-         IF (ASSOCIATED(dft_control%qs_control%cdft_control%group)) THEN
-            ! In case CDFT weight function was built beforehand (in mixed force_eval)
-            IF (ASSOCIATED(dft_control%qs_control%cdft_control%group(1)%weight)) &
-               dft_control%qs_control%cdft_control%need_pot = .FALSE.
-         END IF
-      END IF
-
       ! Calculate the overlap and the core Hamiltonian integral matrix
       IF (dft_control%qs_control%semi_empirical) THEN
          CALL build_se_core_matrix(qs_env=qs_env, para_env=para_env, &

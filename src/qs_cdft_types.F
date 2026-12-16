@@ -46,7 +46,6 @@ MODULE qs_cdft_types
 !> \param adjust          logical which determines if the Becke potential is adjusted with atomic radii
 !> \param cavity          the Gaussian confinement cavity: the constraint is nonzero outside this cavity
 !> \param cavity_confine  logical which determines if cavity confinement is active
-!> \param cavity_mat      a compacted version of cavity
 !> \param cavity_shape    the confinement cavity shape id
 !> \param cavity_env      the structure used to build the Gaussian cavity
 !> \param confine_bounds  grid point indices outside which the constraint vanishes along Z-axis
@@ -65,19 +64,6 @@ MODULE qs_cdft_types
 !>                        atoms are found to reside beyond the cutoff distance from it
 !> \param use_bohr        decides whether to use angstrom or bohr units for the confinement cavity radius
 ! **************************************************************************************************
-   ! Utility vector container for building becke constraint
-   TYPE becke_vector_buffer
-      LOGICAL                              :: store_vectors = .FALSE.
-      REAL(kind=dp), ALLOCATABLE, &
-         DIMENSION(:)                      :: distances
-      REAL(kind=dp), ALLOCATABLE, &
-         DIMENSION(:, :)                   :: distance_vecs, &
-                                              position_vecs, &
-                                              R12
-      REAL(kind=dp), ALLOCATABLE, &
-         DIMENSION(:, :, :)                :: pair_dist_vecs
-   END TYPE becke_vector_buffer
-
    TYPE becke_constraint_type
       INTEGER                              :: cavity_shape = -1, cutoff_type = -1, &
                                               confine_bounds(2) = -1
@@ -91,9 +77,6 @@ MODULE qs_cdft_types
                                               radii_tmp => NULL(), radii => NULL()
       REAL(KIND=dp), POINTER, &
          DIMENSION(:, :)                   :: aij => NULL()
-      REAL(KIND=dp), POINTER, &
-         DIMENSION(:, :, :)                :: cavity_mat => NULL()
-      TYPE(becke_vector_buffer)            :: vector_buffer = becke_vector_buffer()
       TYPE(C_PTR)                          :: charge_cache = C_NULL_PTR
       TYPE(hirshfeld_type), POINTER        :: cavity_env => NULL()
       TYPE(pw_r3d_rs_type)                      :: cavity = pw_r3d_rs_type()
@@ -131,7 +114,6 @@ MODULE qs_cdft_types
 !> \param fragment_b_spin_fname filename of cube file holding the spin difference density
 !>                              of isolated fragment b
 !> \param ref_count             the ref count
-!> \param need_pot              logical which determines if the Becke potential needs to be built
 !> \param save_pot              logical which determines if the Becke potential should be saved until forces
 !>                              have been evaluated
 !> \param atomic_charges        flag that determines if atomic CDFT charges should be computed
@@ -150,7 +132,6 @@ MODULE qs_cdft_types
 !> \param ienergy               a counter tracking the total number of CDFT energy evaluations
 !> \param natoms                the total number of atoms included in constraint/dummy atom groups
 !> \param atoms                 list of constraint atoms
-!> \param need_pot              logical which determines if the constraint potential needs to be built
 !> \param save_pot              logical which determines if the constraint potential should be saved until forces
 !>                              have been evaluated
 !> \param do_et                 logical which determines if a ET coupling calculation was requested
@@ -182,8 +163,6 @@ MODULE qs_cdft_types
 !> \param constraint_control    the outer_scf_control_type for the CDFT constraints
 !> \param ot_control            the outer_scf_control_type for OT where data is stashed when outside the OT
 !>                              outer loop
-!> \param charge                atomic CDFT real space potentials needed to calculate CDFT charges
-!> \param fragments             container for isolated fragment densities read from cube files
 !> \param constraint            holds information about the CDFT SCF loop
 ! **************************************************************************************************
    ! To build multiple constraints
@@ -194,22 +173,13 @@ MODULE qs_cdft_types
       INTEGER                              :: constraint_type = -1
       ! Is the constraint fragment based
       LOGICAL                              :: is_fragment_constraint = .FALSE.
-      ! Temporary array holding a component of the weight function gradient that only includes
-      ! terms defined on constraint atoms
-      REAL(kind=dp), ALLOCATABLE, &
-         DIMENSION(:, :)                   :: d_sum_const_dR
       ! Coefficients that determine how to sum up the atoms to form the constraint
       REAL(KIND=dp), POINTER, DIMENSION(:) :: coeff => NULL()
-      ! Result of integration dw/dR * rho_r dr where dw/dR is the weight function gradient
-      REAL(KIND=dp), POINTER, &
-         DIMENSION(:, :)                   :: integrated => NULL()
       ! Atomic gradients of the weight function at every grid point
       REAL(KIND=dp), POINTER, &
          DIMENSION(:, :, :, :)             :: gradients => NULL()
       ! Dimensionless weight. Grid integration and KS assembly supply dvol.
       TYPE(pw_r3d_rs_type), POINTER                      :: weight => NULL()
-      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER             :: hw_rho_atomic => NULL()
-      TYPE(pw_r3d_rs_type)             :: hw_rho_total_constraint = pw_r3d_rs_type()
    END TYPE cdft_group_type
 
    TYPE cdft_control_type
@@ -222,7 +192,7 @@ MODULE qs_cdft_types
                                               purge_freq = -1, nbad_conv = -1, purge_offset = -1, &
                                               istep = -1, ienergy = -1, natoms = -1
       INTEGER, POINTER, DIMENSION(:)       :: atoms => NULL()
-      LOGICAL                              :: need_pot = .FALSE., save_pot = .FALSE., do_et = .FALSE., &
+      LOGICAL                              :: save_pot = .FALSE., do_et = .FALSE., &
                                               reuse_precond = .FALSE., purge_history = .FALSE., &
                                               should_purge = .FALSE., calculate_metric = .FALSE., &
                                               atomic_charges = .FALSE., fragment_density = .FALSE., &
@@ -246,10 +216,6 @@ MODULE qs_cdft_types
       TYPE(hirshfeld_constraint_type), &
          POINTER                           :: hirshfeld_control => NULL()
       TYPE(outer_scf_control_type)         :: constraint_control = outer_scf_control_type(), ot_control = outer_scf_control_type()
-      TYPE(pw_r3d_rs_type), POINTER, &
-         DIMENSION(:)                      :: charge => NULL()
-      TYPE(pw_r3d_rs_type), POINTER, &
-         DIMENSION(:, :)                   :: fragments => NULL()
       TYPE(qs_outer_scf_type)              :: constraint = qs_outer_scf_type()
    END TYPE cdft_control_type
 
@@ -318,9 +284,7 @@ CONTAINS
       becke_control%rglobal = 6.0_dp
       becke_control%eps_cavity = 1.0e-6_dp
       becke_control%cavity_shape = radius_single
-      becke_control%vector_buffer%store_vectors = .TRUE.
       NULLIFY (becke_control%aij)
-      NULLIFY (becke_control%cavity_mat)
       NULLIFY (becke_control%cavity_env)
       NULLIFY (becke_control%cutoffs)
       NULLIFY (becke_control%cutoffs_tmp)
@@ -338,18 +302,6 @@ CONTAINS
    SUBROUTINE becke_control_release(becke_control)
       TYPE(becke_constraint_type), INTENT(INOUT)         :: becke_control
 
-      IF (becke_control%vector_buffer%store_vectors) THEN
-         IF (ALLOCATED(becke_control%vector_buffer%distances)) &
-            DEALLOCATE (becke_control%vector_buffer%distances)
-         IF (ALLOCATED(becke_control%vector_buffer%distance_vecs)) &
-            DEALLOCATE (becke_control%vector_buffer%distance_vecs)
-         IF (ALLOCATED(becke_control%vector_buffer%position_vecs)) &
-            DEALLOCATE (becke_control%vector_buffer%position_vecs)
-         IF (ALLOCATED(becke_control%vector_buffer%R12)) &
-            DEALLOCATE (becke_control%vector_buffer%R12)
-         IF (ALLOCATED(becke_control%vector_buffer%pair_dist_vecs)) &
-            DEALLOCATE (becke_control%vector_buffer%pair_dist_vecs)
-      END IF
       IF (ASSOCIATED(becke_control%cutoffs)) &
          DEALLOCATE (becke_control%cutoffs)
       IF (ASSOCIATED(becke_control%cutoffs_tmp)) &
@@ -360,8 +312,6 @@ CONTAINS
          DEALLOCATE (becke_control%radii)
       IF (ASSOCIATED(becke_control%aij)) &
          DEALLOCATE (becke_control%aij)
-      IF (ASSOCIATED(becke_control%cavity_mat)) &
-         DEALLOCATE (becke_control%cavity_mat)
       IF (becke_control%cavity_confine) &
          CALL release_hirshfeld_type(becke_control%cavity_env)
       CALL cp2k_hpc_becke_charge_cache_destroy(becke_control%charge_cache)
@@ -384,12 +334,9 @@ CONTAINS
       NULLIFY (cdft_control%atoms)
       NULLIFY (cdft_control%is_constraint)
       NULLIFY (cdft_control%charges_fragment)
-      NULLIFY (cdft_control%fragments)
       NULLIFY (cdft_control%group)
-      NULLIFY (cdft_control%charge)
       cdft_control%natoms = 0
       cdft_control%type = outer_scf_none
-      cdft_control%need_pot = .TRUE.
       cdft_control%save_pot = .FALSE.
       cdft_control%transfer_pot = .FALSE.
       cdft_control%atomic_charges = .FALSE.
@@ -469,12 +416,8 @@ CONTAINS
          DEALLOCATE (cdft_control%value)
       IF (ASSOCIATED(cdft_control%charges_fragment)) &
          DEALLOCATE (cdft_control%charges_fragment)
-      IF (ASSOCIATED(cdft_control%fragments)) &
-         DEALLOCATE (cdft_control%fragments)
       IF (ASSOCIATED(cdft_control%is_constraint)) &
          DEALLOCATE (cdft_control%is_constraint)
-      IF (ASSOCIATED(cdft_control%charge)) &
-         DEALLOCATE (cdft_control%charge)
       ! Constraint atom groups
       IF (ASSOCIATED(cdft_control%group)) THEN
          DO i = 1, SIZE(cdft_control%group)
@@ -482,14 +425,10 @@ CONTAINS
                DEALLOCATE (cdft_control%group(i)%atoms)
             IF (ASSOCIATED(cdft_control%group(i)%coeff)) &
                DEALLOCATE (cdft_control%group(i)%coeff)
-            IF (ALLOCATED(cdft_control%group(i)%d_sum_const_dR)) &
-               DEALLOCATE (cdft_control%group(i)%d_sum_const_dR)
             IF (cdft_control%type == outer_scf_becke_constraint) THEN
                IF (ASSOCIATED(cdft_control%group(i)%gradients)) &
                   DEALLOCATE (cdft_control%group(i)%gradients)
             END IF
-            IF (ASSOCIATED(cdft_control%group(i)%integrated)) &
-               DEALLOCATE (cdft_control%group(i)%integrated)
          END DO
          DEALLOCATE (cdft_control%group)
       END IF

@@ -37,7 +37,7 @@ MODULE qs_cdft_utils
                                               hirshfeld_type,&
                                               set_hirshfeld_info
    USE input_constants,                 ONLY: &
-        becke_cutoff_element, becke_cutoff_global, cdft_charge_constraint, &
+        becke_cutoff_element, becke_cutoff_global, &
         outer_scf_becke_constraint, outer_scf_cdft_constraint, outer_scf_hirshfeld_constraint, &
         outer_scf_none, radius_user, shape_function_gaussian
    USE input_section_types,             ONLY: section_get_ivals,&
@@ -54,8 +54,8 @@ MODULE qs_cdft_utils
    USE particle_types,                  ONLY: particle_type
    USE pw_env_types,                    ONLY: pw_env_get,&
                                               pw_env_type
-   USE pw_methods,                      ONLY: pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
+   USE qs_cdft_becke,                   ONLY: becke_setup_radii
    USE qs_cdft_types,                   ONLY: becke_constraint_type,&
                                               cdft_control_type,&
                                               cdft_group_type,&
@@ -100,14 +100,12 @@ CONTAINS
 
       CHARACTER(len=2)                                   :: element_symbol
       INTEGER :: atom_a, bounds(2), handle, i, iatom, iex, igroup, ikind, ip, ithread, iw, j, &
-         jatom, katom, natom, nkind, npme, nthread, numexp, unit_nr
+         katom, natom, nkind, npme, nthread, numexp, unit_nr
       INTEGER, DIMENSION(2, 3)                           :: bo
       INTEGER, DIMENSION(:), POINTER                     :: atom_list, cores, stride
-      LOGICAL                                            :: build, in_memory, mpi_io
+      LOGICAL                                            :: mpi_io
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_constraint
-      REAL(KIND=dp)                                      :: alpha, chi, coef, eps_cavity, ircov, &
-                                                            jrcov, radius, uij
-      REAL(KIND=dp), DIMENSION(3)                        :: cell_v, dist_vec, r, r1, ra
+      REAL(KIND=dp)                                      :: alpha, coef, eps_cavity, ircov, radius, ra(3)
       REAL(KIND=dp), DIMENSION(:), POINTER               :: radii_list
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: pab
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -145,10 +143,6 @@ CONTAINS
       cdft_control => dft_control%qs_control%cdft_control
       becke_control => cdft_control%becke_control
       group => cdft_control%group
-      in_memory = .FALSE.
-      IF (cdft_control%save_pot) THEN
-         in_memory = becke_control%in_memory
-      END IF
       IF (becke_control%cavity_confine) THEN
          ALLOCATE (is_constraint(natom))
          is_constraint = .FALSE.
@@ -194,76 +188,7 @@ CONTAINS
             DEALLOCATE (becke_control%cutoffs_tmp)
          END SELECT
       END IF
-      ! Zero weight functions
-      DO igroup = 1, SIZE(group)
-         CALL pw_zero(group(igroup)%weight)
-      END DO
-      IF (cdft_control%atomic_charges .AND. ASSOCIATED(cdft_control%charge)) THEN
-         DO iatom = 1, cdft_control%natoms
-            IF (ASSOCIATED(cdft_control%charge(iatom)%array)) &
-               CALL pw_zero(cdft_control%charge(iatom))
-         END DO
-      END IF
-      ! Allocate storage for cell adjustment coefficients and needed distance vectors
-      build = .FALSE.
-      IF (becke_control%adjust .AND. .NOT. ASSOCIATED(becke_control%aij)) THEN
-         ALLOCATE (becke_control%aij(natom, natom))
-         build = .TRUE.
-      END IF
-      IF (becke_control%vector_buffer%store_vectors) THEN
-         ALLOCATE (becke_control%vector_buffer%distances(natom))
-         ALLOCATE (becke_control%vector_buffer%distance_vecs(3, natom))
-         IF (in_memory) ALLOCATE (becke_control%vector_buffer%pair_dist_vecs(3, natom, natom))
-         ALLOCATE (becke_control%vector_buffer%position_vecs(3, natom))
-      END IF
-      ALLOCATE (becke_control%vector_buffer%R12(natom, natom))
-      ! Calculate pairwise distances between each atom pair
-      DO i = 1, 3
-         cell_v(i) = cell%hmat(i, i)
-      END DO
-      DO iatom = 1, natom - 1
-         DO jatom = iatom + 1, natom
-            r = particle_set(iatom)%r
-            r1 = particle_set(jatom)%r
-            DO i = 1, 3
-               r(i) = MODULO(r(i), cell%hmat(i, i)) - cell%hmat(i, i)/2._dp
-               r1(i) = MODULO(r1(i), cell%hmat(i, i)) - cell%hmat(i, i)/2._dp
-            END DO
-            dist_vec = (r - r1) - ANINT((r - r1)/cell_v)*cell_v
-            ! Store pbc corrected position and pairwise distance vectors for later reuse
-            IF (becke_control%vector_buffer%store_vectors) THEN
-               becke_control%vector_buffer%position_vecs(:, iatom) = r(:)
-               IF (iatom == 1 .AND. jatom == natom) becke_control%vector_buffer%position_vecs(:, jatom) = r1(:)
-               IF (in_memory) THEN
-                  becke_control%vector_buffer%pair_dist_vecs(:, iatom, jatom) = dist_vec(:)
-                  becke_control%vector_buffer%pair_dist_vecs(:, jatom, iatom) = -dist_vec(:)
-               END IF
-            END IF
-            becke_control%vector_buffer%R12(iatom, jatom) = SQRT(DOT_PRODUCT(dist_vec, dist_vec))
-            becke_control%vector_buffer%R12(jatom, iatom) = becke_control%vector_buffer%R12(iatom, jatom)
-            ! Set up heteronuclear cell partitioning using user defined radii
-            IF (build) THEN
-               CALL get_atomic_kind(atomic_kind=particle_set(iatom)%atomic_kind, kind_number=ikind)
-               ircov = becke_control%radii(ikind)
-               CALL get_atomic_kind(atomic_kind=particle_set(jatom)%atomic_kind, kind_number=ikind)
-               jrcov = becke_control%radii(ikind)
-               IF (ircov /= jrcov) THEN
-                  chi = ircov/jrcov
-                  uij = (chi - 1.0_dp)/(chi + 1.0_dp)
-                  becke_control%aij(iatom, jatom) = uij/(uij**2 - 1.0_dp)
-                  IF (becke_control%aij(iatom, jatom) > 0.5_dp) THEN
-                     becke_control%aij(iatom, jatom) = 0.5_dp
-                  ELSE IF (becke_control%aij(iatom, jatom) < -0.5_dp) THEN
-                     becke_control%aij(iatom, jatom) = -0.5_dp
-                  END IF
-               ELSE
-                  becke_control%aij(iatom, jatom) = 0.0_dp
-               END IF
-               ! Note change of sign
-               becke_control%aij(jatom, iatom) = -becke_control%aij(iatom, jatom)
-            END IF
-         END DO
-      END DO
+      CALL becke_setup_radii(becke_control, particle_set)
       ! Dump some additional information about the calculation
       IF (cdft_control%first_iteration) THEN
          IF (iw > 0) THEN
@@ -366,11 +291,7 @@ CONTAINS
                   iatom = cores(j)
                   atom_a = atom_list(iatom)
                   pab(1, 1) = coef
-                  IF (becke_control%vector_buffer%store_vectors) THEN
-                     ra(:) = becke_control%vector_buffer%position_vecs(:, atom_a) + cell_v(:)/2._dp
-                  ELSE
-                     ra(:) = pbc(particle_set(atom_a)%r, cell)
-                  END IF
+                  ra(:) = pbc(particle_set(atom_a)%r, cell)
                   IF (is_constraint(atom_a)) THEN
                      radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
                                                        ra=ra, rb=ra, rp=ra, zetp=alpha, &
@@ -396,7 +317,7 @@ CONTAINS
          ! which the cavity is zero at every point (x, y)
          ! If gradients are needed storage needs to be allocated only for grid points within
          ! these bounds
-         IF (in_memory .OR. cdft_control%save_pot) THEN
+         IF (becke_control%in_memory .AND. cdft_control%save_pot) THEN
             CALL hfun_zero(becke_control%cavity%array, eps_cavity, just_bounds=.TRUE., bounds=bounds)
             ! Save bounds (first nonzero grid point indices)
             bo = group(1)%weight%pw_grid%bounds_local
@@ -558,7 +479,6 @@ CONTAINS
          ALLOCATE (cdft_control%group(k)%atoms(natoms))
          ALLOCATE (cdft_control%group(k)%coeff(natoms))
          NULLIFY (cdft_control%group(k)%weight)
-         NULLIFY (cdft_control%group(k)%integrated)
          tot_natoms = tot_natoms + natoms
          ! Now parse
          jj = 0
@@ -1074,10 +994,6 @@ CONTAINS
       ! Print constraint information
       CALL qs_scf_cdft_constraint_info(iw, cdft_control)
 
-      ! Print weight function(s) to cube file(s) whenever weight is (re)built
-      IF (cdft_control%print_weight .AND. cdft_control%need_pot) &
-         CALL cdft_print_weight_function(qs_env)
-
       ! Print atomic CDFT charges
       IF (iw > 0 .AND. cdft_control%atomic_charges .AND. ALLOCATED(electronic_charge)) THEN
          IF (.NOT. cdft_control%fragment_density) THEN
@@ -1125,7 +1041,7 @@ CONTAINS
                WRITE (iw, '(/,T3,A,T81,F8.3,T102,F8.3/)') "Total Charge and Spin Moment: ", tc(1), tc(2)
             END IF
          ELSE
-            IF (ALL(cdft_control%group(:)%constraint_type == cdft_charge_constraint)) THEN
+            IF (SIZE(cdft_control%charges_fragment, 2) == 1) THEN
                WRITE (iw, '(/,T3,A)') &
                   '-------------------------------- CDFT atomic charges --------------------------------'
                IF (dft_control%nspins == 1) THEN
@@ -1253,11 +1169,13 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Prints Hirshfeld weight function and promolecule density
 !> \param total_density promolecule density on the auxiliary grid
+!> \param rho_group group numerators
+!> \param rho_atom isolated atomic densities
 !> \param qs_env ...
 ! **************************************************************************************************
-   SUBROUTINE cdft_print_hirshfeld_density(qs_env, total_density)
+   SUBROUTINE cdft_print_hirshfeld_density(qs_env, total_density, rho_group, rho_atom)
       USE pw_types, ONLY: pw_r3d_rs_type
-      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: total_density
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: total_density, rho_group(:), rho_atom(:)
       TYPE(qs_environment_type), POINTER                 :: qs_env
 
       CHARACTER(LEN=default_path_length)                 :: middle_name
@@ -1302,7 +1220,7 @@ CONTAINS
          unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io, &
                                         file_position="REWIND", middle_name=middle_name, extension=".cube")
 
-         CALL cp_pw_to_cube(cdft_control%group(igroup)%hw_rho_total_constraint, unit_nr, &
+         CALL cp_pw_to_cube(rho_group(igroup), unit_nr, &
                             "CDFT Weight Function", mpi_io=mpi_io, particles=particles, &
                             stride=section_get_ivals(cdft_constraint_section, "PROGRAM_RUN_INFO%WEIGHT_FUNCTION%STRIDE"))
 
@@ -1310,20 +1228,14 @@ CONTAINS
 
       END DO
 
-      DO igroup = 1, SIZE(cdft_control%group)
-         DO iatom = 1, (cdft_control%natoms)
-
-            middle_name = "hw_rho_atomic_"//TRIM(ADJUSTL(cp_to_string(iatom)))
-            unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io, &
-                                           file_position="REWIND", middle_name=middle_name, extension=".cube")
-
-            CALL cp_pw_to_cube(cdft_control%group(igroup)%hw_rho_atomic(iatom), unit_nr, &
-                               "CDFT Weight Function", mpi_io=mpi_io, particles=particles, &
-                               stride=section_get_ivals(cdft_constraint_section, "PROGRAM_RUN_INFO%WEIGHT_FUNCTION%STRIDE"))
-
-            CALL cp_print_key_finished_output(unit_nr, logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io)
-
-         END DO
+      DO iatom = 1, SIZE(rho_atom)
+         middle_name = "hw_rho_atomic_"//TRIM(ADJUSTL(cp_to_string(iatom)))
+         unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io, &
+                                        file_position="REWIND", middle_name=middle_name, extension=".cube")
+         CALL cp_pw_to_cube(rho_atom(iatom), unit_nr, &
+                            "CDFT Weight Function", mpi_io=mpi_io, particles=particles, &
+                            stride=section_get_ivals(cdft_constraint_section, "PROGRAM_RUN_INFO%WEIGHT_FUNCTION%STRIDE"))
+         CALL cp_print_key_finished_output(unit_nr, logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io)
       END DO
 
    END SUBROUTINE cdft_print_hirshfeld_density
