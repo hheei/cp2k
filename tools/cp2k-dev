@@ -974,16 +974,13 @@ def discover_repo_root(
         src_flag = "--repo/--worktree" if explicit_repo else "CP2K_DEV_REPO"
         raise RuntimeError(f"{src_flag} does not resolve to a CP2K source tree: {override}")
 
-    # 1. Walk up from current working directory
-    for cand in (eff_cwd, *eff_cwd.parents):
+    # A variant may be nested in another checkout's scratch directory.
+    # Resolve the local checkout or variant before looking up its ancestors.
+    for cand in (eff_cwd, eff_cwd / "worktree", *eff_cwd.parents):
         if _is_cp2k_checkout(cand):
             return cand.resolve()
 
-    # 2. Direct child ./worktree (e.g. running inside source/<variant>/)
-    if _is_cp2k_checkout(eff_cwd / "worktree"):
-        return (eff_cwd / "worktree").resolve()
-
-    # 3. Git toplevel from CWD
+    # Git toplevel from CWD
     proc = subprocess.run(
         ["git", "-C", str(eff_cwd), "rev-parse", "--show-toplevel"],
         capture_output=True,
@@ -994,7 +991,7 @@ def discover_repo_root(
         if _is_cp2k_checkout(git_root):
             return git_root
 
-    # 4. Legacy fallback: script itself lives inside a CP2K checkout (tools/cp2k-dev)
+    # Legacy fallback: script itself lives inside a CP2K checkout (tools/cp2k-dev)
     sp = (script_path or Path(__file__)).resolve()
     candidate = sp.parent.parent
     if _is_cp2k_checkout(candidate):
