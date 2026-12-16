@@ -9,10 +9,10 @@ project(cp2k_mlir LANGUAGES C CXX)
 
 set(CP2K_MLIR_TARGET
     "auto"
-    CACHE STRING "Schedule Library target (auto, x86_avx512, x86_avx2, arm_sve)")
+    CACHE STRING "Schedule Library target (auto, x86_avx512, x86_avx2, x86_generic, arm_sve, aarch64_neon)")
 set(CP2K_MLIR_MCPU
     ""
-    CACHE STRING "Optional LLVM opt/llc -mcpu override (empty = portable target ISA: x86-64-v4/x86-64-v3/+sve; e.g. native, znver5, sapphirerapids)")
+    CACHE STRING "Optional LLVM opt/llc -mcpu override (empty = portable target ISA: x86-64-v4/x86-64-v3/x86-64/+sve/+neon; e.g. native, znver5, sapphirerapids)")
 
 # Host-neutral, environment-manager-agnostic discovery for Python with MLIR 20 bindings
 # (matches mlir/schedule-library/_find_mlir_python.sh and tools/cp2k_dev_lib/env_doctor.py):

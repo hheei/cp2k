@@ -595,7 +595,7 @@ def build_grid_move_center(target: TargetSpec = TARGETS["x86_avx512"]) -> None:
     for l in range(1, 5):
         for adj in (False, True):
             if l == 4 and target.kind != "gpu":
-                _emit_move_center_l4_cpu(adj, target.vf)
+                _emit_move_center_l4_cpu(adj, target.tile_w)
             else:
                 _emit_move_center_func(l, adj)
 
@@ -764,7 +764,7 @@ def build_grid_collocate(target: TargetSpec = TARGETS["x86_avx512"]) -> None:
         for lp in range(7):
             _emit_z2xy_func(lp, adjoint=False)
         for lp in range(6):
-            _emit_plane_col_func(lp, target.vf)
+            _emit_plane_col_func(lp, target.tile_w)
 
 
 # =============================================================================
@@ -910,7 +910,7 @@ def build_grid_integrate(target: TargetSpec = TARGETS["x86_avx512"]) -> None:
             _emit_int_gpu_func(lp)
     else:
         for lp in range(7):
-            _emit_plane_int_func(lp, target.vf)
+            _emit_plane_int_func(lp, target.tile_w)
         for lp in range(7):
             _emit_z2xy_func(lp, adjoint=True)
 

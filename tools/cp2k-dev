@@ -6134,7 +6134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument(
         "--mlir-target",
         default=None,
-        choices=("auto", "x86_avx512", "x86_avx2", "arm_sve"),
+        choices=("auto", "x86_avx512", "x86_avx2", "x86_generic", "arm_sve", "aarch64_neon"),
         help="Explicitly set CP2K_MLIR_TARGET (omit to preserve CMake/cached default)",
     )
     p_cfg.add_argument("--mlir-mcpu", default="", help="Optional LLVM -mcpu override (empty = portable ISA)")

@@ -25,7 +25,9 @@ SUPPORTED_LLVM_MAJOR = 20
 PORTABLE_TARGET_MCPU: Dict[str, str] = {
     "x86_avx512": "x86-64-v4",
     "x86_avx2": "x86-64-v3",
+    "x86_generic": "x86-64",
     "arm_sve": "",
+    "aarch64_neon": "",
     "nvidia_gpu": "sm_80",
 }
 
@@ -44,46 +46,29 @@ def _read_cpuinfo_tokens(field_name: str) -> set[str]:
 
 
 def detect_host_target() -> str:
-    """Detect the highest supported CP2K MLIR CPU target when host ISA flags are verifiable.
+    """Detect the highest supported CP2K MLIR CPU target, falling back to portable ISA baselines.
 
-    Never guesses SIMD capabilities when host ISA features cannot be inspected
-    (e.g., non-Linux hosts or AArch64 CPUs without SVE such as Apple Silicon).
+    - x86_64: x86_avx512 -> x86_avx2 -> x86_generic (baseline x86-64 SSE2)
+    - aarch64/arm64: arm_sve (Linux with SVE) -> aarch64_neon (macOS/Apple Silicon & Linux NEON)
     """
     arch = platform.machine().lower()
     if arch in ("x86_64", "amd64"):
         flags = _read_cpuinfo_tokens("flags")
-        if not flags:
-            raise RuntimeError(
-                "Could not read host x86_64 SIMD flags from /proc/cpuinfo for CP2K_MLIR_TARGET=auto. "
-                "Specify -DCP2K_MLIR_TARGET=x86_avx2|x86_avx512 explicitly, or disable MLIR with -DCP2K_USE_MLIR=OFF."
-            )
         if {"avx512f", "avx512dq", "avx512bw", "avx512vl"} <= flags:
             return "x86_avx512"
         if {"avx2", "fma"} <= flags:
             return "x86_avx2"
-        seen = ", ".join(sorted(f for f in flags if f.startswith(("avx", "fma", "sse")))) or "none"
-        raise RuntimeError(
-            f"Host x86_64 CPU lacks AVX2+FMA required by CP2K MLIR targets (detected SIMD flags: {seen}). "
-            "Set -DCP2K_MLIR_TARGET=x86_avx2|x86_avx512 explicitly for cross-builds, "
-            "or configure with -DCP2K_USE_MLIR=OFF."
-        )
+        return "x86_generic"
     if arch in ("aarch64", "arm64"):
+        if sys.platform == "darwin":
+            return "aarch64_neon"
         features = _read_cpuinfo_tokens("features")
-        if not features:
-            raise RuntimeError(
-                "Could not verify AArch64 SVE support from /proc/cpuinfo for CP2K_MLIR_TARGET=auto "
-                "(e.g., macOS / Apple Silicon or non-Linux host without SVE). "
-                "Specify -DCP2K_MLIR_TARGET=arm_sve explicitly for SVE cross-builds, or configure with -DCP2K_USE_MLIR=OFF."
-            )
         if "sve" in features:
             return "arm_sve"
-        raise RuntimeError(
-            "Host aarch64 CPU lacks SVE required by arm_sve target. "
-            "Set -DCP2K_MLIR_TARGET explicitly for cross-builds or configure with -DCP2K_USE_MLIR=OFF."
-        )
+        return "aarch64_neon"
     raise RuntimeError(
         f"Unsupported host architecture '{arch}' for TARGET=auto; "
-        "set CP2K_MLIR_TARGET explicitly (x86_avx512, x86_avx2, arm_sve)."
+        "set CP2K_MLIR_TARGET explicitly (x86_avx512, x86_avx2, x86_generic, arm_sve, aarch64_neon)."
     )
 
 
@@ -102,7 +87,7 @@ def resolve_target_and_mcpu(target: str, mcpu: Optional[str]) -> Tuple[str, Opti
         is_x86 = arch in ("x86_64", "amd64")
         is_arm64 = arch in ("aarch64", "arm64")
         if (eff_target.startswith("x86_") and not is_x86) or (
-            eff_target == "arm_sve" and not is_arm64
+            eff_target in ("arm_sve", "aarch64_neon") and not is_arm64
         ):
             raise ValueError(
                 f"Cannot use --mcpu=native when cross-compiling for {eff_target} on {arch}; "

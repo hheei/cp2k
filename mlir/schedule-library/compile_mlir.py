@@ -450,7 +450,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
     if args.verbose:
         _print_toolchain_banner(tc)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    all_targets = ("x86_avx512", "x86_avx2", "arm_sve", "nvidia_gpu")
+    all_targets = ("x86_avx512", "x86_avx2", "x86_generic", "arm_sve", "aarch64_neon", "nvidia_gpu")
     selected_targets = tuple(args.target) if getattr(args, "target", None) else all_targets
     if getattr(args, "payload", None):
         unknown = [n for n in args.payload if n not in PAYLOAD_BY_NAME]
@@ -539,7 +539,7 @@ def cmd_abi_header(args: argparse.Namespace) -> None:
 def cmd_coverage(args: argparse.Namespace) -> None:
     verify_registry()
     tests_dir = LIB_DIR.parent / "tests"
-    codegen_targets = ("x86_avx512", "x86_avx2", "arm_sve", "nvidia_gpu")
+    codegen_targets = ("x86_avx512", "x86_avx2", "x86_generic", "arm_sve", "aarch64_neon", "nvidia_gpu")
     rows = []
     for p in VERIFY_PAYLOADS:
         rows.append(
@@ -604,11 +604,15 @@ def main() -> None:
 
     pb = sub.add_parser("build", help="AOT compile production CP2K MLIR object files")
     pb.add_argument("--out-dir", type=Path, required=True)
-    pb.add_argument("--target", default="auto", choices=["auto", "x86_avx512", "x86_avx2", "arm_sve"])
+    pb.add_argument(
+        "--target",
+        default="auto",
+        choices=["auto", "x86_avx512", "x86_avx2", "x86_generic", "arm_sve", "aarch64_neon"],
+    )
     pb.add_argument(
         "--mcpu",
         default="",
-        help="Optional LLVM -mcpu override (empty = portable target ISA: x86-64-v4/x86-64-v3/+sve; e.g. native, znver5, sapphirerapids)",
+        help="Optional LLVM -mcpu override (empty = portable target ISA: x86-64-v4/x86-64-v3/x86-64/+sve/+neon; e.g. native, znver5, sapphirerapids)",
     )
     pb.add_argument("--payload", action="append", default=[], help="Compile only named production payload(s) (repeatable)")
     pb.add_argument("--jobs", "-j", type=int, default=dj)
@@ -625,8 +629,8 @@ def main() -> None:
         "--target",
         action="append",
         default=[],
-        choices=["x86_avx512", "x86_avx2", "arm_sve", "nvidia_gpu"],
-        help="Verify only named target(s) (repeatable; default: all 4 targets)",
+        choices=["x86_avx512", "x86_avx2", "x86_generic", "arm_sve", "aarch64_neon", "nvidia_gpu"],
+        help="Verify only named target(s) (repeatable; default: all 6 targets)",
     )
     pv.add_argument(
         "--payload",
@@ -646,7 +650,11 @@ def main() -> None:
     pa = sub.add_parser("abi-header", help="Generate internal C ABI header for all production MLIR kernels")
     pa.add_argument("--out", type=Path, default=None, help="Output header path (defaults to stdout)")
     pa.add_argument("--stamp", type=Path, default=None, help="Optional stamp file always updated so Ninja restat prunes unchanged header rebuilds")
-    pa.add_argument("--target", default="auto", choices=["auto", "x86_avx512", "x86_avx2", "arm_sve"])
+    pa.add_argument(
+        "--target",
+        default="auto",
+        choices=["auto", "x86_avx512", "x86_avx2", "x86_generic", "arm_sve", "aarch64_neon"],
+    )
     pa.add_argument("--mcpu", default="", help="Optional LLVM -mcpu label embedded in header metadata")
     pa.set_defaults(func=cmd_abi_header)
 

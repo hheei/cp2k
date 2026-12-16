@@ -7,6 +7,7 @@ the Transform Dialect interpreter.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import sys
 from typing import Callable, Dict, FrozenSet, Optional, Sequence, Tuple
 
 import mlir.ir as ir
@@ -19,11 +20,21 @@ from mlir_ir import ATTR_NC, ATTR_PATTERN, ATTR_ROLE
 # ---------------------------------------------------------------------------
 # Declarative Hardware Target Specifications
 # ---------------------------------------------------------------------------
+def _host_x86_triple() -> str:
+    return "x86_64-apple-darwin" if sys.platform == "darwin" else "x86_64-unknown-linux-gnu"
+
+
+def _host_aarch64_neon_triple() -> str:
+    return "aarch64-apple-darwin" if sys.platform == "darwin" else "aarch64-linux-gnu"
+
+
 @dataclass(frozen=True)
 class TargetSpec:
     name: str
     kind: str  # "cpu" | "gpu"
-    vf: int
+    hw_vf: int  # hardware SIMD width in f64 lanes (0 for GPU)
+    tile_w: int  # logical tile / transpose width in f64 elements (0 for GPU)
+    unroll: int  # loop unroll factor
     peel_contraction: bool
     enable_arm_sve: bool
     triple: str
@@ -32,6 +43,11 @@ class TargetSpec:
     extra_llc_flags: Tuple[str, ...]
     asm_ext: str
     verify_regex: str
+
+    @property
+    def vf(self) -> int:
+        """Hardware f64 vector width (alias for `hw_vf`)."""
+        return self.hw_vf
 
     def opt_flags(self, mcpu: Optional[str] = None) -> Tuple[str, ...]:
         cpu = self.default_mcpu if mcpu is None else mcpu
@@ -54,23 +70,34 @@ class TargetSpec:
 
 TARGETS: Dict[str, TargetSpec] = {
     "x86_avx512": TargetSpec(
-        name="x86_avx512", kind="cpu", vf=8, peel_contraction=True, enable_arm_sve=False,
+        name="x86_avx512", kind="cpu", hw_vf=8, tile_w=8, unroll=2, peel_contraction=True, enable_arm_sve=False,
         triple="x86_64-unknown-linux-gnu", default_mcpu="x86-64-v4", mattr="",
         extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*zmm|vmulpd.*zmm|vaddpd.*zmm",
     ),
     "x86_avx2": TargetSpec(
-        name="x86_avx2", kind="cpu", vf=4, peel_contraction=False, enable_arm_sve=False,
+        name="x86_avx2", kind="cpu", hw_vf=4, tile_w=4, unroll=2, peel_contraction=False, enable_arm_sve=False,
         triple="x86_64-unknown-linux-gnu", default_mcpu="x86-64-v3", mattr="",
         extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*ymm|vmulpd.*ymm|vaddpd.*ymm",
     ),
+    "x86_generic": TargetSpec(
+        name="x86_generic", kind="cpu", hw_vf=2, tile_w=4, unroll=2, peel_contraction=False, enable_arm_sve=False,
+        triple=_host_x86_triple(), default_mcpu="x86-64", mattr="",
+        extra_llc_flags=(), asm_ext="s", verify_regex=r"(mulpd|addpd|subpd|divpd|movapd|movupd).*xmm",
+    ),
     "arm_sve": TargetSpec(
-        name="arm_sve", kind="cpu", vf=4, peel_contraction=False, enable_arm_sve=True,
+        name="arm_sve", kind="cpu", hw_vf=4, tile_w=4, unroll=1, peel_contraction=False, enable_arm_sve=True,
         triple="aarch64-linux-gnu", default_mcpu="", mattr="+sve",
         extra_llc_flags=("-aarch64-sve-vector-bits-min=256",), asm_ext="s",
         verify_regex=r"(fmla|fmul|fadd|ld1d).*z[0-9]+\.d",
     ),
+    "aarch64_neon": TargetSpec(
+        name="aarch64_neon", kind="cpu", hw_vf=2, tile_w=4, unroll=2, peel_contraction=False, enable_arm_sve=False,
+        triple=_host_aarch64_neon_triple(), default_mcpu="", mattr="+neon",
+        extra_llc_flags=(), asm_ext="s",
+        verify_regex=r"(fmla|fmul|fadd|fsub|fdiv).*v[0-9]+\.2d",
+    ),
     "nvidia_gpu": TargetSpec(
-        name="nvidia_gpu", kind="gpu", vf=0, peel_contraction=False, enable_arm_sve=False,
+        name="nvidia_gpu", kind="gpu", hw_vf=0, tile_w=0, unroll=1, peel_contraction=False, enable_arm_sve=False,
         triple="nvptx64-nvidia-cuda", default_mcpu="sm_80", mattr="",
         extra_llc_flags=(), asm_ext="ptx", verify_regex=r"\.visible \.entry",
     ),
@@ -347,7 +374,7 @@ def _tile_forall(op: ir.Value, sizes: Sequence[int]) -> Tuple[ir.Value, ir.Value
 # ---------------------------------------------------------------------------
 # 1. CPU Compute-Bound Small Contraction
 # ---------------------------------------------------------------------------
-def _schedule_contraction(f: ir.Value, tile_q2: int, *, two_cons: bool, peel: bool) -> None:
+def _schedule_contraction(f: ir.Value, tile_q2: int, *, two_cons: bool, peel: bool, unroll: int = 2) -> None:
     _, loop_dr = _tile_for(_match(f, role="consumer_dotred"), [tile_q2])
     for role in ("consumer_dotcol", "fill_col", "consumer_dotmul"):
         _fuse_into(_match(f, role=role), loop_dr)
@@ -380,7 +407,7 @@ def _schedule_contraction(f: ir.Value, tile_q2: int, *, two_cons: bool, peel: bo
                 else outer
             )
             _cleanup_tiling(cand, cse=False)
-            tloop.LoopUnrollOp(tgt_loop, factor=2)
+            tloop.LoopUnrollOp(tgt_loop, factor=unroll)
             _cleanup_tiling(cand, cse=True)
         return _branch
 
@@ -392,7 +419,7 @@ def _stage1_cpu_compute(root: ir.Value, target: TargetSpec) -> None:
         _foreach(
             _match(root, ops=["func.func"], pattern=pat),
             lambda f, tc=two_cons: _schedule_contraction(
-                f, target.vf, two_cons=tc, peel=target.peel_contraction
+                f, target.tile_w, two_cons=tc, peel=target.peel_contraction, unroll=target.unroll
             ),
         )
 
@@ -460,9 +487,9 @@ def _stage1_cpu_memory(root: ir.Value, target: TargetSpec) -> None:
         _tile_for(_match(f, role="mem_consumer"), [tile_size])
         _cleanup_tiling(f)
 
-    _foreach(_match(root, ops=["func.func"], pattern="mem_producer_consumer"), lambda f: _fuse_1d(f, target.vf))
+    _foreach(_match(root, ops=["func.func"], pattern="mem_producer_consumer"), lambda f: _fuse_1d(f, target.tile_w))
     _foreach(_match(root, ops=["func.func"], pattern="mem_interleaved"), lambda f: _fuse_1d(f, 1))
-    _foreach(_match(root, ops=["func.func"], pattern="mem_staged"), lambda f: _tile_staged(f, target.vf))
+    _foreach(_match(root, ops=["func.func"], pattern="mem_staged"), lambda f: _tile_staged(f, target.tile_w))
 
 
 def _stage2_cpu_memory(root: ir.Value) -> None:
@@ -482,7 +509,7 @@ def _stage2_cpu_memory(root: ir.Value) -> None:
 
 
 def _stage2_cpu_masked_span(root: ir.Value, target: TargetSpec) -> None:
-    vf, i64_ty = target.vf, ir.IntegerType.get_signless(64)
+    vf, i64_ty = target.tile_w, ir.IntegerType.get_signless(64)
 
     def _masked_clean(f: ir.Value, *, transpose: bool = False) -> None:
         pats = [
