@@ -19,18 +19,21 @@ for _p in (_LIB_DIR, _GEN_DIR):
         sys.path.insert(0, _p)
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, linalg, tensor
+from mlir.dialects import arith, func, linalg, memref, tensor, vector
 
 from gen_pw_payloads import extract_c128, mul_ig_c128
 from mlir_ir import (
-    CONTRACT, ConstPool, c_f64, c_index, emit_fill, emit_for, emit_func,
-    emit_generic, emit_generic_1d, emit_interleave_2ch, emit_matmul,
-    emit_reduce_add, extract_slice, f64, i8, i64, index, insert_slice, map_id,
-    noalias_attr, run_generator_cli, tensor_t, writable_attr,
+    CONTRACT, ConstPool, c_f64, c_index, c_int, emit_fill, emit_for, emit_func,
+    emit_generic, emit_generic_1d, emit_if, emit_interleave_2ch, emit_matmul,
+    emit_reduce_add, emit_small_table_lookup24, extract_slice, f64, i1, i8,
+    i64, index, insert_slice, load_small_table24, map_id, memref_t,
+    noalias_attr, run_generator_cli, tensor_t, vec_t, writable_attr,
     writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
-from registry import TILE, VDW_MAX_KTAB_PACKED as MAX_KTAB_PACKED, VDW_NQS as NQS
+from registry import (
+    GRID_MAX_1D, TILE, VDW_MAX_KTAB_PACKED as MAX_KTAB_PACKED, VDW_NQS as NQS,
+)
 from schedules import TargetSpec
 
 
@@ -230,6 +233,446 @@ def build_vdw_q0_kernels(target: Optional[TargetSpec] = None) -> None:
 
         re_v, im_v = emit_generic_1d([kx_in], [e, e], _div_prod, role="mem_producer")
         func.ReturnOp([emit_interleave_2ch(re_v, im_v, dst, c0_i, accum=False)])
+
+    if target is None or target.kind == "cpu":
+        _emit_vdw_spline_and_accum_k2(target)
+
+
+def _emit_vdw_spline_and_accum_k2(target: Optional[TargetSpec]) -> None:
+    """Target-aware MLIR vdW spline theta & accum_pot k=2 plane kernels (nqs <= 24).
+
+    Uses `emit_small_table_lookup24` (`vpermi2var`+`permvar` on `x86_avx512`,
+    portable indexed loads on other CPU targets), preserving exact all-vacuum
+    (`m_sent == all_true`) fast-skip, `q0 == q_end` sentinel handling, and
+    bit-accurate FP64 cubic spline + derivative arithmetic.
+    """
+    tw = int(target.tile_w) if target is not None else 8
+    m24 = memref_t(24)
+    m_f64 = memref_t(GRID_MAX_1D)
+    m_i8 = memref_t(GRID_MAX_1D, elem=i8())
+    na, wna = noalias_attr(), writable_noalias_attr()
+    vf = vec_t(tw, f64())
+    vi64 = vec_t(tw, i64())
+    vi8 = vec_t(tw, i8())
+    vi1 = vec_t(tw, i1())
+
+    def _splat_f(v: ir.Value) -> ir.Value:
+        return vector.SplatOp(vf, v).result
+
+    def _splat_i64(v: ir.Value) -> ir.Value:
+        return vector.SplatOp(vi64, v).result
+
+    def _vload_f(buf: ir.Value, idx: ir.Value) -> ir.Value:
+        return vector.LoadOp(vf, buf, [idx]).result
+
+    def _vstore_f(val: ir.Value, buf: ir.Value, idx: ir.Value) -> None:
+        vector.StoreOp(val, buf, [idx])
+
+    def _all_true(mask: ir.Value) -> ir.Value:
+        return vector.ReductionOp(i1(), vector.CombiningKind.AND, mask).result
+
+    def _any_true(mask: ir.Value) -> ir.Value:
+        return vector.ReductionOp(i1(), vector.CombiningKind.OR, mask).result
+
+    def _load_bin8_vec(bin8: ir.Value, i: ir.Value, v0_i: ir.Value, v1_i: ir.Value, v_max_lo0: ir.Value):
+        b8 = vector.LoadOp(vi8, bin8, [i]).result
+        b64 = arith.ExtSIOp(vi64, b8).result
+        m_sent = arith.CmpIOp(arith.CmpIPredicate.slt, b64, v0_i).result
+        lo0 = arith.SubIOp(b64, v1_i).result
+        lo0 = arith.MinSIOp(arith.MaxSIOp(lo0, v0_i).result, v_max_lo0).result
+        lo0 = arith.SelectOp(m_sent, v_max_lo0, lo0).result
+        return lo0, m_sent
+
+    # ------------------------------------------------------------------
+    # 1. vdw_spline_theta_plane_b8_k2
+    # ------------------------------------------------------------------
+    sp_args = [
+        index(), i64(), i64(),
+        (m24, na), (m24, na), (m24, na), (m24, na), (m24, na),
+        (m_f64, na), (m_f64, na), (m_i8, na), (m_f64, wna), (m_f64, wna),
+    ]
+    with emit_func("vdw_spline_theta_plane_b8_k2", sp_args, [], pattern="direct_vector") as (_, a):
+        n_plane, nqs, ch0, q_mesh24, inv24, dq26_24, d2_0_24, d2_1_24, q0, rho, bin8, r_pl0, r_pl1 = a
+        c0_idx, c1_idx, ctw_idx = c_index(0), c_index(1), c_index(tw)
+        c0_i, c1_i, c2_i, c16_i = c_int(0, i64()), c_int(1, i64()), c_int(2, i64()), c_int(16, i64())
+        c0_f, c1_f = c_f64(0.0), c_f64(1.0)
+        nqs_m1 = arith.SubIOp(nqs, c1_i).result
+        max_lo0 = arith.SubIOp(nqs, c2_i).result
+        ch1 = arith.AddIOp(ch0, c1_i).result
+        x_end = memref.LoadOp(q_mesh24, [arith.IndexCastOp(index(), nqs_m1).result]).result
+        is_last_ch1 = arith.CmpIOp(arith.CmpIPredicate.eq, ch1, nqs_m1).result
+        val_end1 = arith.SelectOp(is_last_ch1, c1_f, c0_f).result
+
+        t_q = load_small_table24(target, q_mesh24)
+        t_inv = load_small_table24(target, inv24)
+        t_dq26 = load_small_table24(target, dq26_24)
+
+        v0_i, v1_i, v16_i = _splat_i64(c0_i), _splat_i64(c1_i), _splat_i64(c16_i)
+        v_max_lo0 = _splat_i64(max_lo0)
+        v_ch0, v_ch1 = _splat_i64(ch0), _splat_i64(ch1)
+        v_zero, v_one, v_x_end, v_val_end1 = _splat_f(c0_f), _splat_f(c1_f), _splat_f(x_end), _splat_f(val_end1)
+
+        n_vec = arith.MulIOp(arith.DivSIOp(n_plane, ctw_idx).result, ctw_idx).result
+
+        def _vec_body(i: ir.Value) -> None:
+            lo0, m_sent = _load_bin8_vec(bin8, i, v0_i, v1_i, v_max_lo0)
+            vrho = _vload_f(rho, i)
+
+            def _store_end() -> None:
+                _vstore_f(arith.MulFOp(v_zero, vrho).result, r_pl0, i)
+                _vstore_f(arith.MulFOp(v_val_end1, vrho).result, r_pl1, i)
+
+            def _not_all_sent() -> None:
+                vq0 = _vload_f(q0, i)
+                m_qend = arith.CmpFOp(arith.CmpFPredicate.OEQ, vq0, v_x_end).result
+                m_at_max = arith.CmpIOp(arith.CmpIPredicate.eq, lo0, v_max_lo0).result
+                m_end = arith.OrIOp(m_sent, arith.AndIOp(m_qend, m_at_max).result).result
+
+                def _eval() -> None:
+                    hi0 = arith.AddIOp(lo0, v1_i).result
+                    m_lo16 = arith.CmpIOp(arith.CmpIPredicate.sge, lo0, v16_i).result
+                    m_hi16 = arith.CmpIOp(arith.CmpIPredicate.sge, hi0, v16_i).result
+                    q_lo = emit_small_table_lookup24(target, t_q, lo0, m_lo16)
+                    q_hi = emit_small_table_lookup24(target, t_q, hi0, m_hi16)
+                    inv = emit_small_table_lookup24(target, t_inv, lo0, m_lo16)
+                    c26 = emit_small_table_lookup24(target, t_dq26, lo0, m_lo16)
+                    va = arith.SelectOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, vq0, q_lo).result,
+                        v_one,
+                        arith.MulFOp(arith.SubFOp(q_hi, vq0).result, inv).result,
+                    ).result
+                    vb = arith.SelectOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, vq0, q_hi).result,
+                        v_one,
+                        arith.MulFOp(arith.SubFOp(vq0, q_lo).result, inv).result,
+                    ).result
+                    vc = arith.MulFOp(arith.SubFOp(arith.MulFOp(arith.MulFOp(va, va).result, va).result, va).result, c26).result
+                    vd = arith.MulFOp(arith.SubFOp(arith.MulFOp(arith.MulFOp(vb, vb).result, vb).result, vb).result, c26).result
+
+                    for d2_buf, v_ch, v_vend, r_out in (
+                        (d2_0_24, v_ch0, v_zero, r_pl0),
+                        (d2_1_24, v_ch1, v_val_end1, r_pl1),
+                    ):
+                        t_d2 = load_small_table24(target, d2_buf)
+                        d2_lo = emit_small_table_lookup24(target, t_d2, lo0, m_lo16)
+                        d2_hi = emit_small_table_lookup24(target, t_d2, hi0, m_hi16)
+                        y_lo = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, lo0, v_ch).result, v_one, v_zero).result
+                        y_hi = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, hi0, v_ch).result, v_one, v_zero).result
+                        t1 = arith.AddFOp(arith.MulFOp(va, y_lo).result, arith.MulFOp(vb, y_hi).result).result
+                        t2 = arith.AddFOp(arith.MulFOp(vc, d2_lo).result, arith.MulFOp(vd, d2_hi).result).result
+                        val = arith.SelectOp(m_end, v_vend, arith.AddFOp(t1, t2).result).result
+                        _vstore_f(arith.MulFOp(val, vrho).result, r_out, i)
+
+                emit_if(_all_true(m_end), [], _store_end, _eval)
+
+            emit_if(_all_true(m_sent), [], _store_end, _not_all_sent)
+
+        emit_for(c0_idx, n_vec, ctw_idx, [], _vec_body)
+
+        def _tail_body(i: ir.Value) -> None:
+            b64 = arith.ExtSIOp(i64(), memref.LoadOp(bin8, [i]).result).result
+            s_rho = memref.LoadOp(rho, [i]).result
+            s_sent = arith.CmpIOp(arith.CmpIPredicate.slt, b64, c0_i).result
+
+            def _s_end() -> None:
+                memref.StoreOp(arith.MulFOp(c0_f, s_rho).result, r_pl0, [i])
+                memref.StoreOp(arith.MulFOp(val_end1, s_rho).result, r_pl1, [i])
+
+            def _s_active() -> None:
+                s_lo0 = arith.MinSIOp(arith.MaxSIOp(arith.SubIOp(b64, c1_i).result, c0_i).result, max_lo0).result
+                s_q0 = memref.LoadOp(q0, [i]).result
+                s_end = arith.AndIOp(
+                    arith.CmpFOp(arith.CmpFPredicate.OEQ, s_q0, x_end).result,
+                    arith.CmpIOp(arith.CmpIPredicate.eq, s_lo0, max_lo0).result,
+                ).result
+
+                def _s_eval() -> None:
+                    s_hi0 = arith.AddIOp(s_lo0, c1_i).result
+                    lo_idx = arith.IndexCastOp(index(), s_lo0).result
+                    hi_idx = arith.IndexCastOp(index(), s_hi0).result
+                    q_lo = memref.LoadOp(q_mesh24, [lo_idx]).result
+                    q_hi = memref.LoadOp(q_mesh24, [hi_idx]).result
+                    inv = memref.LoadOp(inv24, [lo_idx]).result
+                    c26 = memref.LoadOp(dq26_24, [lo_idx]).result
+                    sa = arith.SelectOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, s_q0, q_lo).result,
+                        c1_f,
+                        arith.MulFOp(arith.SubFOp(q_hi, s_q0).result, inv).result,
+                    ).result
+                    sb = arith.SelectOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, s_q0, q_hi).result,
+                        c1_f,
+                        arith.MulFOp(arith.SubFOp(s_q0, q_lo).result, inv).result,
+                    ).result
+                    sc = arith.MulFOp(arith.SubFOp(arith.MulFOp(arith.MulFOp(sa, sa).result, sa).result, sa).result, c26).result
+                    sd = arith.MulFOp(arith.SubFOp(arith.MulFOp(arith.MulFOp(sb, sb).result, sb).result, sb).result, c26).result
+                    for d2_buf, s_ch, r_out in ((d2_0_24, ch0, r_pl0), (d2_1_24, ch1, r_pl1)):
+                        d2_lo = memref.LoadOp(d2_buf, [lo_idx]).result
+                        d2_hi = memref.LoadOp(d2_buf, [hi_idx]).result
+                        y_lo = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, s_lo0, s_ch).result, c1_f, c0_f).result
+                        y_hi = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, s_hi0, s_ch).result, c1_f, c0_f).result
+                        t1 = arith.AddFOp(arith.MulFOp(sa, y_lo).result, arith.MulFOp(sb, y_hi).result).result
+                        t2 = arith.AddFOp(arith.MulFOp(sc, d2_lo).result, arith.MulFOp(sd, d2_hi).result).result
+                        memref.StoreOp(arith.MulFOp(arith.AddFOp(t1, t2).result, s_rho).result, r_out, [i])
+
+                emit_if(s_end, [], _s_end, _s_eval)
+
+            emit_if(s_sent, [], _s_end, _s_active)
+
+        emit_for(n_vec, n_plane, c1_idx, [], _tail_body)
+        func.ReturnOp([])
+
+    # ------------------------------------------------------------------
+    # 2. vdw_accum_pot_plane_b8_k2
+    # ------------------------------------------------------------------
+    ac_args = [
+        index(), i64(), i64(),
+        (m24, na), (m24, na), (m24, na), (m24, na), (m24, na), (m24, na),
+        (m_f64, na), (m_f64, na), (m_f64, na), (m_i8, na),
+        (m_f64, na), (m_f64, na), (m_f64, wna), (m_f64, wna),
+    ]
+    with emit_func("vdw_accum_pot_plane_b8_k2", ac_args, [], pattern="direct_vector") as (_, a):
+        (
+            n_plane, nqs, ch0,
+            q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
+            q0, dq0_drho, dq0_dgradrho, bin8,
+            u_pl0, u_pl1, potential, hpot,
+        ) = a
+        c0_idx, c1_idx, ctw_idx = c_index(0), c_index(1), c_index(tw)
+        c0_i, c1_i, c2_i, c16_i = c_int(0, i64()), c_int(1, i64()), c_int(2, i64()), c_int(16, i64())
+        c0_f, c1_f, c3_f = c_f64(0.0), c_f64(1.0), c_f64(3.0)
+        nqs_m1 = arith.SubIOp(nqs, c1_i).result
+        max_lo0 = arith.SubIOp(nqs, c2_i).result
+        ch1 = arith.AddIOp(ch0, c1_i).result
+        x_end = memref.LoadOp(q_mesh24, [arith.IndexCastOp(index(), nqs_m1).result]).result
+        is_last_ch1 = arith.CmpIOp(arith.CmpIPredicate.eq, ch1, nqs_m1).result
+
+        t_q = load_small_table24(target, q_mesh24)
+        t_inv = load_small_table24(target, inv24)
+        t_dq6 = load_small_table24(target, dq6_24)
+        t_dq26 = load_small_table24(target, dq26_24)
+
+        v0_i, v1_i, v16_i = _splat_i64(c0_i), _splat_i64(c1_i), _splat_i64(c16_i)
+        v_max_lo0 = _splat_i64(max_lo0)
+        v_ch0, v_ch1 = _splat_i64(ch0), _splat_i64(ch1)
+        v_zero, v_one, v_three, v_x_end = _splat_f(c0_f), _splat_f(c1_f), _splat_f(c3_f), _splat_f(x_end)
+        v_true = vector.SplatOp(vi1, c_int(1, i1())).result
+
+        n_vec = arith.MulIOp(arith.DivSIOp(n_plane, ctw_idx).result, ctw_idx).result
+
+        def _vec_body(i: ir.Value) -> None:
+            lo0, m_sent = _load_bin8_vec(bin8, i, v0_i, v1_i, v_max_lo0)
+
+            def _skip_store() -> None:
+                def _add_last() -> None:
+                    _vstore_f(arith.AddFOp(_vload_f(potential, i), _vload_f(u_pl1, i)).result, potential, i)
+                emit_if(is_last_ch1, [], _add_last)
+
+            def _not_all_sent() -> None:
+                vq0 = _vload_f(q0, i)
+                vdr = _vload_f(dq0_drho, i)
+                vdg = _vload_f(dq0_dgradrho, i)
+                m_qend = arith.CmpFOp(arith.CmpFPredicate.OEQ, vq0, v_x_end).result
+                m_skip_extra = arith.AndIOp(
+                    arith.AndIOp(m_qend, arith.CmpIOp(arith.CmpIPredicate.eq, lo0, v_max_lo0).result).result,
+                    arith.AndIOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, vdr, v_zero).result,
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, vdg, v_zero).result,
+                    ).result,
+                ).result
+                m_skip = arith.OrIOp(m_sent, m_skip_extra).result
+
+                def _eval() -> None:
+                    hi0 = arith.AddIOp(lo0, v1_i).result
+                    m_lo16 = arith.CmpIOp(arith.CmpIPredicate.sge, lo0, v16_i).result
+                    m_hi16 = arith.CmpIOp(arith.CmpIPredicate.sge, hi0, v16_i).result
+                    q_lo = emit_small_table_lookup24(target, t_q, lo0, m_lo16)
+                    q_hi = emit_small_table_lookup24(target, t_q, hi0, m_hi16)
+                    inv = emit_small_table_lookup24(target, t_inv, lo0, m_lo16)
+                    dq6v = emit_small_table_lookup24(target, t_dq6, lo0, m_lo16)
+                    c26 = emit_small_table_lookup24(target, t_dq26, lo0, m_lo16)
+                    va = arith.SelectOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, vq0, q_lo).result,
+                        v_one,
+                        arith.MulFOp(arith.SubFOp(q_hi, vq0).result, inv).result,
+                    ).result
+                    vb = arith.SelectOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, vq0, q_hi).result,
+                        v_one,
+                        arith.MulFOp(arith.SubFOp(vq0, q_lo).result, inv).result,
+                    ).result
+                    a2 = arith.MulFOp(va, va).result
+                    b2 = arith.MulFOp(vb, vb).result
+                    vc = arith.MulFOp(arith.SubFOp(arith.MulFOp(a2, va).result, va).result, c26).result
+                    vd = arith.MulFOp(arith.SubFOp(arith.MulFOp(b2, vb).result, vb).result, c26).result
+                    ve = arith.MulFOp(arith.SubFOp(arith.MulFOp(v_three, a2).result, v_one).result, dq6v).result
+                    vf_c = arith.MulFOp(arith.SubFOp(arith.MulFOp(v_three, b2).result, v_one).result, dq6v).result
+
+                    m_active = arith.XOrIOp(m_skip, v_true).result
+                    m_hpot = arith.AndIOp(
+                        arith.CmpFOp(arith.CmpFPredicate.UNE, vq0, v_x_end).result,
+                        arith.XOrIOp(m_sent, v_true).result,
+                    ).result
+                    any_hpot = _any_true(m_hpot)
+                    vpot = _vload_f(potential, i)
+                    vhpot = emit_if(any_hpot, [vf], lambda: [_vload_f(hpot, i)], lambda: [v_zero])[0]
+
+                    # Channel 0
+                    t_d2_0 = load_small_table24(target, d2_0_24)
+                    d2_lo0 = emit_small_table_lookup24(target, t_d2_0, lo0, m_lo16)
+                    d2_hi0 = emit_small_table_lookup24(target, t_d2_0, hi0, m_hi16)
+                    vu0 = _vload_f(u_pl0, i)
+                    y_lo0 = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, lo0, v_ch0).result, v_one, v_zero).result
+                    y_hi0 = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, hi0, v_ch0).result, v_one, v_zero).result
+                    dp0 = arith.AddFOp(
+                        arith.SubFOp(arith.MulFOp(arith.SubFOp(y_hi0, y_lo0).result, inv).result, arith.MulFOp(ve, d2_lo0).result).result,
+                        arith.MulFOp(vf_c, d2_hi0).result,
+                    ).result
+                    p0 = arith.AddFOp(
+                        arith.AddFOp(
+                            arith.AddFOp(arith.MulFOp(va, y_lo0).result, arith.MulFOp(vb, y_hi0).result).result,
+                            arith.MulFOp(vc, d2_lo0).result,
+                        ).result,
+                        arith.MulFOp(vd, d2_hi0).result,
+                    ).result
+                    pot_add0 = arith.MulFOp(vu0, arith.AddFOp(p0, arith.MulFOp(dp0, vdr).result).result).result
+                    vpot = arith.SelectOp(m_active, arith.AddFOp(vpot, pot_add0).result, vpot).result
+                    vhpot = emit_if(
+                        any_hpot,
+                        [vf],
+                        lambda: [arith.SelectOp(m_hpot, arith.AddFOp(vhpot, arith.MulFOp(arith.MulFOp(vu0, dp0).result, vdg).result).result, vhpot).result],
+                        lambda: [vhpot],
+                    )[0]
+
+                    # Channel 1
+                    t_d2_1 = load_small_table24(target, d2_1_24)
+                    d2_lo1 = emit_small_table_lookup24(target, t_d2_1, lo0, m_lo16)
+                    d2_hi1 = emit_small_table_lookup24(target, t_d2_1, hi0, m_hi16)
+                    vu1 = _vload_f(u_pl1, i)
+                    y_lo1 = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, lo0, v_ch1).result, v_one, v_zero).result
+                    y_hi1 = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, hi0, v_ch1).result, v_one, v_zero).result
+                    dp1 = arith.AddFOp(
+                        arith.SubFOp(arith.MulFOp(arith.SubFOp(y_hi1, y_lo1).result, inv).result, arith.MulFOp(ve, d2_lo1).result).result,
+                        arith.MulFOp(vf_c, d2_hi1).result,
+                    ).result
+                    p1 = arith.AddFOp(
+                        arith.AddFOp(
+                            arith.AddFOp(arith.MulFOp(va, y_lo1).result, arith.MulFOp(vb, y_hi1).result).result,
+                            arith.MulFOp(vc, d2_lo1).result,
+                        ).result,
+                        arith.MulFOp(vd, d2_hi1).result,
+                    ).result
+                    pot_add1 = arith.MulFOp(vu1, arith.AddFOp(p1, arith.MulFOp(dp1, vdr).result).result).result
+
+                    def _store_pot_last() -> None:
+                        upd = arith.SelectOp(m_skip, vu1, pot_add1).result
+                        _vstore_f(arith.AddFOp(vpot, upd).result, potential, i)
+
+                    def _store_pot_other() -> None:
+                        _vstore_f(arith.SelectOp(m_active, arith.AddFOp(vpot, pot_add1).result, vpot).result, potential, i)
+
+                    emit_if(is_last_ch1, [], _store_pot_last, _store_pot_other)
+
+                    def _store_hpot() -> None:
+                        pref1 = arith.MulFOp(arith.MulFOp(vu1, dp1).result, vdg).result
+                        _vstore_f(arith.SelectOp(m_hpot, arith.AddFOp(vhpot, pref1).result, vhpot).result, hpot, i)
+
+                    emit_if(any_hpot, [], _store_hpot)
+
+                emit_if(_all_true(m_skip), [], _skip_store, _eval)
+
+            emit_if(_all_true(m_sent), [], _skip_store, _not_all_sent)
+
+        emit_for(c0_idx, n_vec, ctw_idx, [], _vec_body)
+
+        def _tail_body(i: ir.Value) -> None:
+            b64 = arith.ExtSIOp(i64(), memref.LoadOp(bin8, [i]).result).result
+            s_sent = arith.CmpIOp(arith.CmpIPredicate.slt, b64, c0_i).result
+
+            def _s_skip() -> None:
+                def _add_last() -> None:
+                    p_old = memref.LoadOp(potential, [i]).result
+                    u1 = memref.LoadOp(u_pl1, [i]).result
+                    memref.StoreOp(arith.AddFOp(p_old, u1).result, potential, [i])
+                emit_if(is_last_ch1, [], _add_last)
+
+            def _s_active() -> None:
+                s_lo0 = arith.MinSIOp(arith.MaxSIOp(arith.SubIOp(b64, c1_i).result, c0_i).result, max_lo0).result
+                s_q0 = memref.LoadOp(q0, [i]).result
+                s_dr = memref.LoadOp(dq0_drho, [i]).result
+                s_dg = memref.LoadOp(dq0_dgradrho, [i]).result
+                s_qend = arith.CmpFOp(arith.CmpFPredicate.OEQ, s_q0, x_end).result
+                s_skip = arith.AndIOp(
+                    arith.AndIOp(s_qend, arith.CmpIOp(arith.CmpIPredicate.eq, s_lo0, max_lo0).result).result,
+                    arith.AndIOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, s_dr, c0_f).result,
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, s_dg, c0_f).result,
+                    ).result,
+                ).result
+
+                def _s_eval() -> None:
+                    s_hi0 = arith.AddIOp(s_lo0, c1_i).result
+                    lo_idx = arith.IndexCastOp(index(), s_lo0).result
+                    hi_idx = arith.IndexCastOp(index(), s_hi0).result
+                    q_lo = memref.LoadOp(q_mesh24, [lo_idx]).result
+                    q_hi = memref.LoadOp(q_mesh24, [hi_idx]).result
+                    inv = memref.LoadOp(inv24, [lo_idx]).result
+                    dq6v = memref.LoadOp(dq6_24, [lo_idx]).result
+                    c26 = memref.LoadOp(dq26_24, [lo_idx]).result
+                    sa = arith.SelectOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, s_q0, q_lo).result,
+                        c1_f,
+                        arith.MulFOp(arith.SubFOp(q_hi, s_q0).result, inv).result,
+                    ).result
+                    sb = arith.SelectOp(
+                        arith.CmpFOp(arith.CmpFPredicate.OEQ, s_q0, q_hi).result,
+                        c1_f,
+                        arith.MulFOp(arith.SubFOp(s_q0, q_lo).result, inv).result,
+                    ).result
+                    a2, b2 = arith.MulFOp(sa, sa).result, arith.MulFOp(sb, sb).result
+                    sc = arith.MulFOp(arith.SubFOp(arith.MulFOp(a2, sa).result, sa).result, c26).result
+                    sd = arith.MulFOp(arith.SubFOp(arith.MulFOp(b2, sb).result, sb).result, c26).result
+                    se = arith.MulFOp(arith.SubFOp(arith.MulFOp(c3_f, a2).result, c1_f).result, dq6v).result
+                    sf = arith.MulFOp(arith.SubFOp(arith.MulFOp(c3_f, b2).result, c1_f).result, dq6v).result
+
+                    u0 = memref.LoadOp(u_pl0, [i]).result
+                    u1 = memref.LoadOp(u_pl1, [i]).result
+                    pot = memref.LoadOp(potential, [i]).result
+                    dps = []
+                    for d2_buf, s_ch, u_val in ((d2_0_24, ch0, u0), (d2_1_24, ch1, u1)):
+                        d2_lo = memref.LoadOp(d2_buf, [lo_idx]).result
+                        d2_hi = memref.LoadOp(d2_buf, [hi_idx]).result
+                        y_lo = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, s_lo0, s_ch).result, c1_f, c0_f).result
+                        y_hi = arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, s_hi0, s_ch).result, c1_f, c0_f).result
+                        dp = arith.AddFOp(
+                            arith.SubFOp(arith.MulFOp(arith.SubFOp(y_hi, y_lo).result, inv).result, arith.MulFOp(se, d2_lo).result).result,
+                            arith.MulFOp(sf, d2_hi).result,
+                        ).result
+                        p = arith.AddFOp(
+                            arith.AddFOp(
+                                arith.AddFOp(arith.MulFOp(sa, y_lo).result, arith.MulFOp(sb, y_hi).result).result,
+                                arith.MulFOp(sc, d2_lo).result,
+                            ).result,
+                            arith.MulFOp(sd, d2_hi).result,
+                        ).result
+                        pot = arith.AddFOp(pot, arith.MulFOp(u_val, arith.AddFOp(p, arith.MulFOp(dp, s_dr).result).result).result).result
+                        dps.append(dp)
+                    memref.StoreOp(pot, potential, [i])
+
+                    def _do_hpot() -> None:
+                        hp = memref.LoadOp(hpot, [i]).result
+                        hp = arith.AddFOp(hp, arith.MulFOp(arith.MulFOp(u0, dps[0]).result, s_dg).result).result
+                        hp = arith.AddFOp(hp, arith.MulFOp(arith.MulFOp(u1, dps[1]).result, s_dg).result).result
+                        memref.StoreOp(hp, hpot, [i])
+
+                    emit_if(arith.CmpFOp(arith.CmpFPredicate.UNE, s_q0, x_end).result, [], _do_hpot)
+
+                emit_if(s_skip, [], _s_skip, _s_eval)
+
+            emit_if(s_sent, [], _s_skip, _s_active)
+
+        emit_for(n_vec, n_plane, c1_idx, [], _tail_body)
+        func.ReturnOp([])
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"vdw_energy_packed": build_vdw_energy_packed, "vdw_q0_kernels": build_vdw_q0_kernels}

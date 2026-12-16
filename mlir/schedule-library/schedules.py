@@ -247,7 +247,7 @@ def validate_payload_contract(mod: ir.Module, pipeline: str) -> None:
 # ---------------------------------------------------------------------------
 CPU_BUFFER_ELIM_PIPELINE = (
     "builtin.module(inline,canonicalize,cse,empty-tensor-to-alloc-tensor,"
-    "one-shot-bufferize{bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map allow-return-allocs-from-loops=false},"
+    "one-shot-bufferize{bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map allow-return-allocs-from-loops=false allow-unknown-ops=true},"
     "canonicalize,cse,drop-equivalent-buffer-results,"
     "func.func(promote-buffers-to-stack{max-rank-of-allocated-memref=3 max-alloc-size-in-bytes=4096}),"
     "buffer-deallocation-pipeline,convert-bufferization-to-memref,mem2reg,"

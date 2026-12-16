@@ -10,10 +10,10 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, linalg, memref, scf, tensor, vector
+from mlir.dialects import arith, func, linalg, llvm, memref, scf, tensor, vector
 
 DYN = ir.ShapedType.get_dynamic_size()
 CONTRACT = arith.FastMathFlags.contract
@@ -31,6 +31,10 @@ ArgSpec = Union[ir.Type, Tuple[ir.Type, Dict[str, ir.Attribute]]]
 # ---------------------------------------------------------------------------
 def f64() -> ir.Type:
     return ir.F64Type.get()
+
+
+def i1() -> ir.Type:
+    return ir.IntegerType.get_signless(1)
 
 
 def i8() -> ir.Type:
@@ -115,6 +119,82 @@ def emit_transpose_fp64_tile(rows: Sequence[ir.Value], tile_w: int) -> List[ir.V
             vshuffle(t1, t3, m23),
         ]
     raise ValueError(f"Unsupported FP64 transpose tile_w={tile_w} (expected 4 or 8)")
+
+
+def load_small_table24(target: Any, tab_memref: ir.Value) -> Any:
+    """Load a 24-element FP64 lookup table into target-appropriate storage.
+
+    On `x86_avx512`, preloads three `vector<8xf64>` ZMM registers for
+    in-register `vpermi2var` + `permvar` lookup. On all other targets, keeps
+    the memref handle for portable indexed loads.
+    """
+    if getattr(target, "name", "") == "x86_avx512":
+        v8 = vec_t(8, f64())
+        return (
+            vector.LoadOp(v8, tab_memref, [c_index(0)]).result,
+            vector.LoadOp(v8, tab_memref, [c_index(8)]).result,
+            vector.LoadOp(v8, tab_memref, [c_index(16)]).result,
+        )
+    return tab_memref
+
+
+def _ensure_llvm_pure_intrinsic(name: str, arg_tys: Sequence[ir.Type], res_ty: ir.Type) -> None:
+    """Declare a pure `llvm.func` intrinsic at module scope if not yet declared."""
+    mod_op = ir.InsertionPoint.current.block.owner
+    while mod_op.name != "builtin.module":
+        mod_op = mod_op.parent
+    body = mod_op.regions[0].blocks[0]
+    for op in body.operations:
+        if op.name == "llvm.func" and str(op.attributes["sym_name"]) == f'"{name}"':
+            return
+    with ir.InsertionPoint.at_block_begin(body):
+        fn_ty = ir.Type.parse(f"!llvm.func<{res_ty} ({', '.join(str(t) for t in arg_tys)})>")
+        op = llvm.LLVMFuncOp(name, ir.TypeAttr.get(fn_ty))
+        op.attributes["memory_effects"] = ir.Attribute.parse(
+            "#llvm.memory_effects<other = none, argMem = none, inaccessibleMem = none>"
+        )
+
+
+def emit_small_table_lookup24(
+    target: Any,
+    tab_handle: Any,
+    idx_vec: ir.Value,
+    m_ge16: Optional[ir.Value] = None,
+) -> ir.Value:
+    """Target-aware 24-entry FP64 small-table lookup indexed by `vector<Wxi64>`.
+
+    - `x86_avx512`: `llvm.x86.avx512.vpermi2var.pd.512` +
+      `llvm.x86.avx512.permvar.df.512` + `arith.select` -> 3-insn lowering
+      (`vpcmpgtq` + `vpermt2pd` + `vpermpd zmm{k}`).
+    - Other CPU targets: portable elementwise `memref.load` into `vector<Wxf64>`.
+    """
+    if getattr(target, "name", "") == "x86_avx512":
+        t0, t1, t2 = tab_handle
+        v8f, v8i = vec_t(8, f64()), vec_t(8, i64())
+        _ensure_llvm_pure_intrinsic("llvm.x86.avx512.vpermi2var.pd.512", [v8f, v8i, v8f], v8f)
+        _ensure_llvm_pure_intrinsic("llvm.x86.avx512.permvar.df.512", [v8f, v8i], v8f)
+        empty_bundles = ir.DenseI32ArrayAttr.get([])
+        lo = llvm.CallOp(
+            v8f, [t0, idx_vec, t1], [], empty_bundles,
+            callee=ir.FlatSymbolRefAttr.get("llvm.x86.avx512.vpermi2var.pd.512"),
+        ).result
+        hi = llvm.CallOp(
+            v8f, [t2, idx_vec], [], empty_bundles,
+            callee=ir.FlatSymbolRefAttr.get("llvm.x86.avx512.permvar.df.512"),
+        ).result
+        if m_ge16 is None:
+            v16 = vector.SplatOp(v8i, c_int(16, i64())).result
+            m_ge16 = arith.CmpIOp(arith.CmpIPredicate.sge, idx_vec, v16).result
+        return arith.SelectOp(m_ge16, hi, lo).result
+
+    tw = int(getattr(target, "tile_w", 4))
+    out = vector.SplatOp(vec_t(tw, f64()), c_f64(0.0)).result
+    for lane in range(tw):
+        k_i64 = vector.ExtractOp(idx_vec, [], [lane]).result
+        k_idx = arith.IndexCastOp(index(), k_i64).result
+        val = memref.LoadOp(tab_handle, [k_idx]).result
+        out = vector.InsertOp(val, out, [], [lane]).result
+    return out
 
 
 def emit_transpose_c128_4x4(rows: Sequence[ir.Value]) -> List[ir.Value]:

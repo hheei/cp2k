@@ -33,10 +33,6 @@
 #include <fftw3.h>
 #endif
 
-#if defined(__AVX512F__)
-#include <immintrin.h>
-#endif
-
 #include "cp2k_mlir_kernels_abi.h"
 #include "cp2k_mlir_vdw.h"
 
@@ -465,55 +461,13 @@ static inline void vdw_accum_pot_b8_k2_scalar(
   }
 }
 
-#if defined(__AVX512F__) && defined(__AVX512VL__)
-typedef struct {
-  __m512d t0, t1, t2;
-} vdw_tab24;
-
-static inline vdw_tab24 vdw_tab24_load(const double *src, const int stride,
-                                       const int n) {
-  double buf[24] = {0.0};
+static inline void vdw_pack_tab24(double dst[24], const double *src,
+                                  const int stride, const int n) {
+  memset(dst, 0, 24U * sizeof(double));
   for (int k = 0; k < n; k++) {
-    buf[k] = src[stride * k];
+    dst[k] = src[stride * k];
   }
-  vdw_tab24 t;
-  t.t0 = _mm512_loadu_pd(buf);
-  t.t1 = _mm512_loadu_pd(buf + 8);
-  t.t2 = _mm512_loadu_pd(buf + 16);
-  return t;
 }
-
-static inline __m512d vdw_tab24_get(const vdw_tab24 *t, const __m512i idx,
-                                    const __mmask8 m_hi) {
-  const __m512d lo = _mm512_permutex2var_pd(t->t0, idx, t->t1);
-  const __m512d hi = _mm512_permutexvar_pd(idx, t->t2);
-  return _mm512_mask_blend_pd(m_hi, lo, hi);
-}
-
-static inline __m512i vdw_bin8_load8(const int8_t *bin8, const int max_lo0,
-                                     __mmask8 *m_sent) {
-  int64_t raw;
-  memcpy(&raw, bin8, 8);
-  const __m512i bin = _mm512_cvtepi8_epi64(_mm_cvtsi64_si128(raw));
-  const __m512i v_max = _mm512_set1_epi64(max_lo0);
-  *m_sent = _mm512_cmplt_epi64_mask(bin, _mm512_setzero_si512());
-  __m512i lo0 = _mm512_sub_epi64(bin, _mm512_set1_epi64(1));
-  lo0 = _mm512_min_epi64(_mm512_max_epi64(lo0, _mm512_setzero_si512()), v_max);
-  return _mm512_mask_mov_epi64(lo0, *m_sent, v_max);
-}
-
-static inline void vdw_d2_lookup24(const double buf[24], const __m512i lo0,
-                                   const __m512i hi0, const __mmask8 m_lo16,
-                                   const __mmask8 m_hi16, __m512d *d2_lo,
-                                   __m512d *d2_hi) {
-  vdw_tab24 d2t;
-  d2t.t0 = _mm512_loadu_pd(buf);
-  d2t.t1 = _mm512_loadu_pd(buf + 8);
-  d2t.t2 = _mm512_loadu_pd(buf + 16);
-  *d2_lo = vdw_tab24_get(&d2t, lo0, m_lo16);
-  *d2_hi = vdw_tab24_get(&d2t, hi0, m_hi16);
-}
-#endif
 
 void cp2k_vdw_spline_theta_plane_b8_k2(
     const int n_plane, const int nqs, const int ch0,
@@ -526,98 +480,19 @@ void cp2k_vdw_spline_theta_plane_b8_k2(
   }
   double tab[VDW_TAB_W * (nqs - 1)];
   vdw_interval_table(nqs, q_mesh, tab);
-  int i = 0;
-#if defined(__AVX512F__) && defined(__AVX512VL__)
   if (nqs <= 24) {
-    const int ch1 = ch0 + 1;
-    const int max_lo0 = nqs - 2;
-    const vdw_tab24 t_q = vdw_tab24_load(q_mesh, 1, nqs);
-    const vdw_tab24 t_inv = vdw_tab24_load(tab + 0, VDW_TAB_W, nqs - 1);
-    const vdw_tab24 t_dq2_6 = vdw_tab24_load(tab + 2, VDW_TAB_W, nqs - 1);
-    double d2_buf0[24] = {0.0}, d2_buf1[24] = {0.0};
-    for (int k = 0; k < nqs; k++) {
-      d2_buf0[k] = d2y_ch0[k];
-      d2_buf1[k] = d2y_ch1[k];
-    }
-    const __m512i v_max_lo0 = _mm512_set1_epi64(max_lo0);
-    const __m512i v_ch0 = _mm512_set1_epi64(ch0);
-    const __m512i v_ch1 = _mm512_set1_epi64(ch1);
-    const __m512i v_one_i = _mm512_set1_epi64(1);
-    const __m512i v_16 = _mm512_set1_epi64(16);
-    const __m512d v_x_end = _mm512_set1_pd(q_mesh[nqs - 1]);
-    const __m512d v_zero = _mm512_setzero_pd();
-    const __m512d v_val_end1 = _mm512_set1_pd((ch1 == nqs - 1) ? 1.0 : 0.0);
-    const __m512d v_one = _mm512_set1_pd(1.0);
-    for (; i <= n_plane - 8; i += 8) {
-      __mmask8 m_sent;
-      const __m512i lo0 = vdw_bin8_load8(bin8 + i, max_lo0, &m_sent);
-      const __m512d vrho = _mm512_loadu_pd(rho + i);
-      if (m_sent == (__mmask8)0xFF) {
-        _mm512_storeu_pd(r_pl0 + i, _mm512_mul_pd(v_zero, vrho));
-        _mm512_storeu_pd(r_pl1 + i, _mm512_mul_pd(v_val_end1, vrho));
-        continue;
-      }
-      const __m512d vq0 = _mm512_loadu_pd(q0 + i);
-      const __mmask8 m_end =
-          m_sent | (_mm512_cmp_pd_mask(vq0, v_x_end, _CMP_EQ_OQ) &
-                    _mm512_cmpeq_epi64_mask(lo0, v_max_lo0));
-      if (m_end == (__mmask8)0xFF) {
-        _mm512_storeu_pd(r_pl0 + i, _mm512_mul_pd(v_zero, vrho));
-        _mm512_storeu_pd(r_pl1 + i, _mm512_mul_pd(v_val_end1, vrho));
-        continue;
-      }
-      const __m512i hi0 = _mm512_add_epi64(lo0, v_one_i);
-      const __mmask8 m_lo16 = _mm512_cmpge_epi64_mask(lo0, v_16);
-      const __mmask8 m_hi16 = _mm512_cmpge_epi64_mask(hi0, v_16);
-      const __m512d q_lo = vdw_tab24_get(&t_q, lo0, m_lo16);
-      const __m512d q_hi = vdw_tab24_get(&t_q, hi0, m_hi16);
-      const __m512d inv = vdw_tab24_get(&t_inv, lo0, m_lo16);
-      const __m512d c26 = vdw_tab24_get(&t_dq2_6, lo0, m_lo16);
-      const __m512d a = _mm512_mask_mov_pd(
-          _mm512_mul_pd(_mm512_sub_pd(q_hi, vq0), inv),
-          _mm512_cmp_pd_mask(vq0, q_lo, _CMP_EQ_OQ), v_one);
-      const __m512d b = _mm512_mask_mov_pd(
-          _mm512_mul_pd(_mm512_sub_pd(vq0, q_lo), inv),
-          _mm512_cmp_pd_mask(vq0, q_hi, _CMP_EQ_OQ), v_one);
-      const __m512d c = _mm512_mul_pd(
-          _mm512_sub_pd(_mm512_mul_pd(_mm512_mul_pd(a, a), a), a), c26);
-      const __m512d d = _mm512_mul_pd(
-          _mm512_sub_pd(_mm512_mul_pd(_mm512_mul_pd(b, b), b), b), c26);
-
-      __m512d d2_lo, d2_hi;
-      vdw_d2_lookup24(d2_buf0, lo0, hi0, m_lo16, m_hi16, &d2_lo, &d2_hi);
-      {
-        const __m512d y_lo =
-            _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(lo0, v_ch0), v_one);
-        const __m512d y_hi =
-            _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(hi0, v_ch0), v_one);
-        const __m512d t1 =
-            _mm512_add_pd(_mm512_mul_pd(a, y_lo), _mm512_mul_pd(b, y_hi));
-        const __m512d t2 =
-            _mm512_add_pd(_mm512_mul_pd(c, d2_lo), _mm512_mul_pd(d, d2_hi));
-        const __m512d val =
-            _mm512_mask_blend_pd(m_end, _mm512_add_pd(t1, t2), v_zero);
-        _mm512_storeu_pd(r_pl0 + i, _mm512_mul_pd(val, vrho));
-      }
-
-      vdw_d2_lookup24(d2_buf1, lo0, hi0, m_lo16, m_hi16, &d2_lo, &d2_hi);
-      {
-        const __m512d y_lo =
-            _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(lo0, v_ch1), v_one);
-        const __m512d y_hi =
-            _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(hi0, v_ch1), v_one);
-        const __m512d t1 =
-            _mm512_add_pd(_mm512_mul_pd(a, y_lo), _mm512_mul_pd(b, y_hi));
-        const __m512d t2 =
-            _mm512_add_pd(_mm512_mul_pd(c, d2_lo), _mm512_mul_pd(d, d2_hi));
-        const __m512d val =
-            _mm512_mask_blend_pd(m_end, _mm512_add_pd(t1, t2), v_val_end1);
-        _mm512_storeu_pd(r_pl1 + i, _mm512_mul_pd(val, vrho));
-      }
-    }
+    double q_mesh24[24], inv24[24], dq26_24[24], d2_0_24[24], d2_1_24[24];
+    vdw_pack_tab24(q_mesh24, q_mesh, 1, nqs);
+    vdw_pack_tab24(inv24, tab + 0, VDW_TAB_W, nqs - 1);
+    vdw_pack_tab24(dq26_24, tab + 2, VDW_TAB_W, nqs - 1);
+    vdw_pack_tab24(d2_0_24, d2y_ch0, 1, nqs);
+    vdw_pack_tab24(d2_1_24, d2y_ch1, 1, nqs);
+    vdw_spline_theta_plane_b8_k2((int64_t)n_plane, (int64_t)nqs, (int64_t)ch0,
+                                 q_mesh24, inv24, dq26_24, d2_0_24, d2_1_24, q0,
+                                 rho, bin8, r_pl0, r_pl1);
+    return;
   }
-#endif
-  vdw_spline_theta_b8_k2_scalar(i, n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
+  vdw_spline_theta_b8_k2_scalar(0, n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
                                 tab, q0, rho, bin8, r_pl0, r_pl1);
 }
 
@@ -634,150 +509,22 @@ void cp2k_vdw_accum_pot_plane_b8_k2(
   }
   double tab[VDW_TAB_W * (nqs - 1)];
   vdw_interval_table(nqs, q_mesh, tab);
-  int i = 0;
-#if defined(__AVX512F__) && defined(__AVX512VL__)
   if (nqs <= 24) {
-    const int ch1 = ch0 + 1;
-    const int max_lo0 = nqs - 2;
-    const int is_last_ch1 = (ch1 == nqs - 1);
-    const vdw_tab24 t_q = vdw_tab24_load(q_mesh, 1, nqs);
-    const vdw_tab24 t_inv = vdw_tab24_load(tab + 0, VDW_TAB_W, nqs - 1);
-    const vdw_tab24 t_dq_6 = vdw_tab24_load(tab + 1, VDW_TAB_W, nqs - 1);
-    const vdw_tab24 t_dq2_6 = vdw_tab24_load(tab + 2, VDW_TAB_W, nqs - 1);
-    double d2_buf0[24] = {0.0}, d2_buf1[24] = {0.0};
-    for (int k = 0; k < nqs; k++) {
-      d2_buf0[k] = d2y_ch0[k];
-      d2_buf1[k] = d2y_ch1[k];
-    }
-    const __m512i v_max_lo0 = _mm512_set1_epi64(max_lo0);
-    const __m512i v_ch0 = _mm512_set1_epi64(ch0);
-    const __m512i v_ch1 = _mm512_set1_epi64(ch1);
-    const __m512i v_one_i = _mm512_set1_epi64(1);
-    const __m512i v_16 = _mm512_set1_epi64(16);
-    const __m512d v_zero = _mm512_setzero_pd();
-    const __m512d v_one = _mm512_set1_pd(1.0);
-    const __m512d v_three = _mm512_set1_pd(3.0);
-    const __m512d v_x_end = _mm512_set1_pd(q_mesh[nqs - 1]);
-    for (; i <= n_plane - 8; i += 8) {
-      __mmask8 m_sent;
-      const __m512i lo0 = vdw_bin8_load8(bin8 + i, max_lo0, &m_sent);
-      if (m_sent == (__mmask8)0xFF) {
-        if (is_last_ch1) {
-          _mm512_storeu_pd(potential + i,
-                           _mm512_add_pd(_mm512_loadu_pd(potential + i),
-                                         _mm512_loadu_pd(u_pl1 + i)));
-        }
-        continue;
-      }
-      const __m512d vq0 = _mm512_loadu_pd(q0 + i);
-      const __m512d vdr = _mm512_loadu_pd(dq0_drho + i);
-      const __m512d vdg = _mm512_loadu_pd(dq0_dgradrho + i);
-      const __mmask8 m_qend = _mm512_cmp_pd_mask(vq0, v_x_end, _CMP_EQ_OQ);
-      const __mmask8 m_skip =
-          m_sent | (m_qend & _mm512_cmpeq_epi64_mask(lo0, v_max_lo0) &
-                    _mm512_cmp_pd_mask(vdr, v_zero, _CMP_EQ_OQ) &
-                    _mm512_cmp_pd_mask(vdg, v_zero, _CMP_EQ_OQ));
-      if (m_skip == (__mmask8)0xFF) {
-        if (is_last_ch1) {
-          _mm512_storeu_pd(potential + i,
-                           _mm512_add_pd(_mm512_loadu_pd(potential + i),
-                                         _mm512_loadu_pd(u_pl1 + i)));
-        }
-        continue;
-      }
-      const __m512i hi0 = _mm512_add_epi64(lo0, v_one_i);
-      const __mmask8 m_lo16 = _mm512_cmpge_epi64_mask(lo0, v_16);
-      const __mmask8 m_hi16 = _mm512_cmpge_epi64_mask(hi0, v_16);
-      const __m512d q_lo = vdw_tab24_get(&t_q, lo0, m_lo16);
-      const __m512d q_hi = vdw_tab24_get(&t_q, hi0, m_hi16);
-      const __m512d inv = vdw_tab24_get(&t_inv, lo0, m_lo16);
-      const __m512d dq_6v = vdw_tab24_get(&t_dq_6, lo0, m_lo16);
-      const __m512d c26 = vdw_tab24_get(&t_dq2_6, lo0, m_lo16);
-      const __m512d a = _mm512_mask_mov_pd(
-          _mm512_mul_pd(_mm512_sub_pd(q_hi, vq0), inv),
-          _mm512_cmp_pd_mask(vq0, q_lo, _CMP_EQ_OQ), v_one);
-      const __m512d b = _mm512_mask_mov_pd(
-          _mm512_mul_pd(_mm512_sub_pd(vq0, q_lo), inv),
-          _mm512_cmp_pd_mask(vq0, q_hi, _CMP_EQ_OQ), v_one);
-      const __m512d a2 = _mm512_mul_pd(a, a);
-      const __m512d b2 = _mm512_mul_pd(b, b);
-      const __m512d c =
-          _mm512_mul_pd(_mm512_sub_pd(_mm512_mul_pd(a2, a), a), c26);
-      const __m512d d =
-          _mm512_mul_pd(_mm512_sub_pd(_mm512_mul_pd(b2, b), b), c26);
-      const __m512d e = _mm512_mul_pd(
-          _mm512_sub_pd(_mm512_mul_pd(v_three, a2), v_one), dq_6v);
-      const __m512d f = _mm512_mul_pd(
-          _mm512_sub_pd(_mm512_mul_pd(v_three, b2), v_one), dq_6v);
-      const __mmask8 m_active = (__mmask8)(~m_skip);
-      const __mmask8 m_hpot =
-          _mm512_cmp_pd_mask(vq0, v_x_end, _CMP_NEQ_UQ) & (__mmask8)(~m_sent);
-      __m512d vpot = _mm512_loadu_pd(potential + i);
-      __m512d vhpot = (m_hpot != 0) ? _mm512_loadu_pd(hpot + i) : v_zero;
-
-      __m512d d2_lo, d2_hi;
-      vdw_d2_lookup24(d2_buf0, lo0, hi0, m_lo16, m_hi16, &d2_lo, &d2_hi);
-      {
-        const __m512d vu0 = _mm512_loadu_pd(u_pl0 + i);
-        const __m512d y_lo =
-            _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(lo0, v_ch0), v_one);
-        const __m512d y_hi =
-            _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(hi0, v_ch0), v_one);
-        const __m512d dP_dq0 = _mm512_add_pd(
-            _mm512_sub_pd(_mm512_mul_pd(_mm512_sub_pd(y_hi, y_lo), inv),
-                          _mm512_mul_pd(e, d2_lo)),
-            _mm512_mul_pd(f, d2_hi));
-        const __m512d P =
-            _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(a, y_lo),
-                                                      _mm512_mul_pd(b, y_hi)),
-                                        _mm512_mul_pd(c, d2_lo)),
-                          _mm512_mul_pd(d, d2_hi));
-        const __m512d pot_add =
-            _mm512_mul_pd(vu0, _mm512_add_pd(P, _mm512_mul_pd(dP_dq0, vdr)));
-        vpot = _mm512_mask_add_pd(vpot, m_active, vpot, pot_add);
-        if (m_hpot != 0) {
-          const __m512d pref0 =
-              _mm512_mul_pd(_mm512_mul_pd(vu0, dP_dq0), vdg);
-          vhpot = _mm512_mask_add_pd(vhpot, m_hpot, vhpot, pref0);
-        }
-      }
-
-      vdw_d2_lookup24(d2_buf1, lo0, hi0, m_lo16, m_hi16, &d2_lo, &d2_hi);
-      {
-        const __m512d vu1 = _mm512_loadu_pd(u_pl1 + i);
-        const __m512d y_lo =
-            _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(lo0, v_ch1), v_one);
-        const __m512d y_hi =
-            _mm512_maskz_mov_pd(_mm512_cmpeq_epi64_mask(hi0, v_ch1), v_one);
-        const __m512d dP_dq0 = _mm512_add_pd(
-            _mm512_sub_pd(_mm512_mul_pd(_mm512_sub_pd(y_hi, y_lo), inv),
-                          _mm512_mul_pd(e, d2_lo)),
-            _mm512_mul_pd(f, d2_hi));
-        const __m512d P =
-            _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(a, y_lo),
-                                                      _mm512_mul_pd(b, y_hi)),
-                                        _mm512_mul_pd(c, d2_lo)),
-                          _mm512_mul_pd(d, d2_hi));
-        const __m512d pot_add =
-            _mm512_mul_pd(vu1, _mm512_add_pd(P, _mm512_mul_pd(dP_dq0, vdr)));
-        if (is_last_ch1) {
-          const __m512d upd = _mm512_mask_blend_pd(m_skip, pot_add, vu1);
-          _mm512_storeu_pd(potential + i, _mm512_add_pd(vpot, upd));
-        } else {
-          _mm512_storeu_pd(potential + i,
-                           _mm512_mask_add_pd(vpot, m_active, vpot, pot_add));
-        }
-        if (m_hpot != 0) {
-          const __m512d pref1 =
-              _mm512_mul_pd(_mm512_mul_pd(vu1, dP_dq0), vdg);
-          _mm512_storeu_pd(hpot + i,
-                           _mm512_mask_add_pd(vhpot, m_hpot, vhpot, pref1));
-        }
-      }
-    }
+    double q_mesh24[24], inv24[24], dq6_24[24], dq26_24[24];
+    double d2_0_24[24], d2_1_24[24];
+    vdw_pack_tab24(q_mesh24, q_mesh, 1, nqs);
+    vdw_pack_tab24(inv24, tab + 0, VDW_TAB_W, nqs - 1);
+    vdw_pack_tab24(dq6_24, tab + 1, VDW_TAB_W, nqs - 1);
+    vdw_pack_tab24(dq26_24, tab + 2, VDW_TAB_W, nqs - 1);
+    vdw_pack_tab24(d2_0_24, d2y_ch0, 1, nqs);
+    vdw_pack_tab24(d2_1_24, d2y_ch1, 1, nqs);
+    vdw_accum_pot_plane_b8_k2((int64_t)n_plane, (int64_t)nqs, (int64_t)ch0,
+                              q_mesh24, inv24, dq6_24, dq26_24, d2_0_24,
+                              d2_1_24, q0, dq0_drho, dq0_dgradrho, bin8, u_pl0,
+                              u_pl1, potential, hpot);
+    return;
   }
-#endif
-  vdw_accum_pot_b8_k2_scalar(i, n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
+  vdw_accum_pot_b8_k2_scalar(0, n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
                              tab, q0, dq0_drho, dq0_dgradrho, bin8, u_pl0,
                              u_pl1, potential, hpot);
 }
