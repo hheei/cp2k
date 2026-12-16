@@ -26,6 +26,9 @@ MODULE qs_cdft_methods
    USE cp_realspace_grid_cube,          ONLY: cp_cube_to_pw
    USE grid_api,                        ONLY: GRID_FUNC_AB,&
                                               collocate_pgf_product
+   USE hirshfeld_methods,               ONLY: hirshfeld_intersects_rsgrid,&
+                                              hirshfeld_normalize,&
+                                              hirshfeld_rsgrid_bounds
    USE hirshfeld_types,                 ONLY: hirshfeld_type
    USE input_constants,                 ONLY: cdft_alpha_constraint,&
                                               cdft_beta_constraint,&
@@ -64,7 +67,6 @@ MODULE qs_cdft_methods
    USE qs_cdft_utils,                   ONLY: becke_constraint_init,&
                                               cdft_constraint_print,&
                                               cdft_print_hirshfeld_density,&
-                                              hfun_scale,&
                                               hirshfeld_constraint_init
    USE qs_energy_types,                 ONLY: qs_energy_type
    USE qs_environment_types,            ONLY: get_qs_env,&
@@ -96,7 +98,7 @@ MODULE qs_cdft_methods
 
 ! *** Public subroutines ***
 
-   PUBLIC :: becke_constraint, cp2k_hpc_becke_enabled, hirshfeld_constraint
+   PUBLIC :: cdft_apply_constraint, cdft_release_step_grids, cdft_add_potential
 
    INTERFACE
       FUNCTION cp2k_hpc_becke_weight_and_cache( &
@@ -203,6 +205,142 @@ MODULE qs_cdft_methods
    END INTERFACE
 
 CONTAINS
+
+! **************************************************************************************************
+!> \brief Prepare a step once, then integrate its dimensionless weights at each SCF iteration.
+!> \param qs_env Quickstep environment
+!> \param pool auxiliary basis grid pool
+!> \param control constraint definition and step workspace
+!> \param calculate_forces integrate derivatives against the current density
+! **************************************************************************************************
+   SUBROUTINE cdft_apply_constraint(qs_env, pool, control, calculate_forces)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(pw_pool_type), POINTER                        :: pool
+      TYPE(cdft_control_type), POINTER                   :: control
+      LOGICAL, INTENT(IN)                                :: calculate_forces
+
+      INTEGER                                            :: i, natom
+      LOGICAL                                            :: do_kpoints
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(dft_control_type), POINTER                    :: dft_control
+
+      IF (control%need_pot) THEN
+         CALL get_qs_env(qs_env, do_kpoints=do_kpoints, natom=natom, dft_control=dft_control, cell=cell)
+         IF (do_kpoints) CPABORT("CDFT constraints with k-points not supported.")
+         IF (natom < control%natoms) &
+            CALL cp_abort(__LOCATION__, "The number of constraint atoms exceeds the total number of atoms.")
+         DO i = 1, SIZE(control%group)
+            IF (control%group(i)%constraint_type /= cdft_charge_constraint .AND. dft_control%nspins == 1) &
+               CPABORT("Spin constraints require a spin polarized calculation.")
+            ALLOCATE (control%group(i)%weight)
+            CALL pool%create_pw(control%group(i)%weight)
+         END DO
+         IF (control%atomic_charges .AND. control%type == outer_scf_becke_constraint) THEN
+            IF (control%transfer_pot .OR. control%becke_control%in_memory .OR. &
+                .NOT. cell%orthorhombic .OR. .NOT. cp2k_hpc_becke_enabled()) THEN
+               ALLOCATE (control%charge(control%natoms))
+               DO i = 1, control%natoms
+                  CALL pool%create_pw(control%charge(i))
+               END DO
+            END IF
+         END IF
+      END IF
+      SELECT CASE (control%type)
+      CASE (outer_scf_becke_constraint)
+         CALL becke_constraint(qs_env, control%need_pot, calculate_forces)
+      CASE (outer_scf_hirshfeld_constraint)
+         CALL hirshfeld_constraint(qs_env, control%need_pot, calculate_forces)
+      CASE DEFAULT
+         CPABORT("Unknown constraint type.")
+      END SELECT
+      control%need_pot = .FALSE.
+   END SUBROUTINE cdft_apply_constraint
+
+! **************************************************************************************************
+!> \brief Return the grids for one geometry, retaining the immutable constraint definition.
+!> \param control CDFT control
+!> \param pool auxiliary basis grid pool
+! **************************************************************************************************
+   SUBROUTINE cdft_release_step_grids(control, pool)
+      TYPE(cdft_control_type), INTENT(INOUT)             :: control
+      TYPE(pw_pool_type), POINTER                        :: pool
+
+      INTEGER                                            :: i
+
+      DO i = 1, SIZE(control%group)
+         IF (ASSOCIATED(control%group(i)%gradients)) DEALLOCATE (control%group(i)%gradients)
+         IF (.NOT. ASSOCIATED(control%group(i)%weight)) CYCLE
+         CALL pool%give_back_pw(control%group(i)%weight)
+         DEALLOCATE (control%group(i)%weight)
+      END DO
+      IF (ASSOCIATED(control%charge)) THEN
+         DO i = 1, SIZE(control%charge)
+            CALL pool%give_back_pw(control%charge(i))
+         END DO
+         DEALLOCATE (control%charge)
+      END IF
+      SELECT CASE (control%type)
+      CASE (outer_scf_becke_constraint)
+         ASSOCIATE (becke => control%becke_control)
+            CALL cp2k_hpc_becke_charge_cache_destroy(becke%charge_cache)
+            IF (ASSOCIATED(becke%cavity_mat)) DEALLOCATE (becke%cavity_mat)
+            IF (ASSOCIATED(becke%cavity%array)) CALL pool%give_back_pw(becke%cavity)
+         END ASSOCIATE
+      CASE (outer_scf_hirshfeld_constraint)
+         ASSOCIATE (env => control%hirshfeld_control%hirshfeld_env)
+            IF (ASSOCIATED(env%fnorm)) CALL pool%give_back_pw(env%fnorm)
+         END ASSOCIATE
+      END SELECT
+      IF (ASSOCIATED(control%charges_fragment)) DEALLOCATE (control%charges_fragment)
+      control%save_pot = .FALSE.
+      control%transfer_pot = .FALSE.
+      control%need_pot = .TRUE.
+      control%external_control = .FALSE.
+   END SUBROUTINE cdft_release_step_grids
+
+! **************************************************************************************************
+!> \brief Spin factors for both the constraint and its functional derivative.
+!> \param constraint_type charge, magnetization, alpha or beta
+!> \return coefficients of the alpha and beta densities
+! **************************************************************************************************
+   FUNCTION cdft_spin_weights(constraint_type) RESULT(weights)
+      INTEGER, INTENT(IN)                                :: constraint_type
+      REAL(KIND=dp), DIMENSION(2)                        :: weights
+
+      SELECT CASE (constraint_type)
+      CASE (cdft_charge_constraint)
+         weights = [1.0_dp, 1.0_dp]
+      CASE (cdft_magnetization_constraint)
+         weights = [1.0_dp, -1.0_dp]
+      CASE (cdft_alpha_constraint)
+         weights = [1.0_dp, 0.0_dp]
+      CASE (cdft_beta_constraint)
+         weights = [0.0_dp, 1.0_dp]
+      CASE DEFAULT
+         CPABORT("Unknown constraint type.")
+      END SELECT
+   END FUNCTION cdft_spin_weights
+
+! **************************************************************************************************
+!> \brief Add the CDFT potential in the volume-weighted KS representation.
+!> \param control constraint definition
+!> \param ispin spin channel
+!> \param potential real-space KS potential
+! **************************************************************************************************
+   SUBROUTINE cdft_add_potential(control, ispin, potential)
+      TYPE(cdft_control_type), INTENT(IN)                :: control
+      INTEGER, INTENT(IN)                                :: ispin
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: potential
+
+      INTEGER                                            :: i
+      REAL(KIND=dp), DIMENSION(2)                        :: spin
+
+      DO i = 1, SIZE(control%group)
+         spin = cdft_spin_weights(control%group(i)%constraint_type)
+         IF (spin(ispin) == 0.0_dp) CYCLE
+         CALL pw_axpy(control%group(i)%weight, potential, spin(ispin)*control%strength(i)*potential%pw_grid%dvol)
+      END DO
+   END SUBROUTINE cdft_add_potential
 
 ! **************************************************************************************************
 !> \brief Driver routine for calculating a Becke constraint
@@ -580,22 +718,7 @@ CONTAINS
                                         cav_ptr, cav_lo, cav_hi)
             ALLOCATE (spin_weights(2*ng), integrated_flat(3*natom*ng))
             DO igroup = 1, ng
-               SELECT CASE (group(igroup)%constraint_type)
-               CASE (cdft_charge_constraint)
-                  spin_weights(2*igroup - 1) = REAL(dvol, C_DOUBLE)
-                  spin_weights(2*igroup) = REAL(MERGE(dvol, 0.0_dp, dft_control%nspins >= 2), C_DOUBLE)
-               CASE (cdft_magnetization_constraint)
-                  spin_weights(2*igroup - 1) = REAL(dvol, C_DOUBLE)
-                  spin_weights(2*igroup) = REAL(-dvol, C_DOUBLE)
-               CASE (cdft_alpha_constraint)
-                  spin_weights(2*igroup - 1) = REAL(dvol, C_DOUBLE)
-                  spin_weights(2*igroup) = 0.0_C_DOUBLE
-               CASE (cdft_beta_constraint)
-                  spin_weights(2*igroup - 1) = 0.0_C_DOUBLE
-                  spin_weights(2*igroup) = REAL(dvol, C_DOUBLE)
-               CASE DEFAULT
-                  CPABORT("Unknown constraint type.")
-               END SELECT
+               spin_weights(2*igroup - 1:2*igroup) = dvol*cdft_spin_weights(group(igroup)%constraint_type)
             END DO
             ra_ptr = C_LOC(rho_r(1)%array(LBOUND(rho_r(1)%array, 1), &
                                           LBOUND(rho_r(1)%array, 2), &
@@ -1233,16 +1356,13 @@ CONTAINS
    END SUBROUTINE hirshfeld_constraint
 
 ! **************************************************************************************************
-!> \brief Calculates Hirshfeld constraints
-!> \param qs_env ...
-!> \param just_gradients ...
+!> \brief Build dimensionless Hirshfeld weights from one shared promolecule density.
+!> \param qs_env Quickstep environment
 ! **************************************************************************************************
-   SUBROUTINE hirshfeld_constraint_low(qs_env, just_gradients)
+   SUBROUTINE hirshfeld_constraint_low(qs_env)
       USE hirshfeld_types,                 ONLY: get_hirshfeld_info,&
                                                  set_hirshfeld_info
-      USE kinds,                           ONLY: int_8
       TYPE(qs_environment_type), POINTER                 :: qs_env
-      LOGICAL, OPTIONAL                                  :: just_gradients
 
       CHARACTER(len=*), PARAMETER :: routineN = 'hirshfeld_constraint_low'
 
@@ -1253,7 +1373,7 @@ CONTAINS
       INTEGER, DIMENSION(3)                              :: b_hi, b_lo, npts_global, perd, &
                                                             shift_local
       INTEGER, DIMENSION(:), POINTER                     :: atom_list, cores
-      LOGICAL                                            :: has_interior, keep_fnorm, my_just_gradients
+      LOGICAL                                            :: has_interior, keep_fnorm
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_constraint
       REAL(kind=dp)                                      :: alpha, coef, eps_rho_rspace, radius
       REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: coefficients
@@ -1293,15 +1413,7 @@ CONTAINS
       hirshfeld_control => cdft_control%hirshfeld_control
       hirshfeld_env => hirshfeld_control%hirshfeld_env
 
-      ! Check if only gradient should be calculated, if gradients should be precomputed
-      my_just_gradients = .FALSE.
-      IF (PRESENT(just_gradients)) my_just_gradients = just_gradients
-      IF (my_just_gradients) THEN
-         cdft_control%in_memory = .TRUE.
-         hirshfeld_control%print_density = .FALSE.
-      END IF
-      keep_fnorm = (.NOT. my_just_gradients) .AND. &
-                   (cdft_control%atomic_charges .OR. cdft_control%save_pot .OR. cdft_control%in_memory)
+      keep_fnorm = cdft_control%atomic_charges .OR. cdft_control%save_pot
 
       ALLOCATE (coefficients(natom))
       ALLOCATE (is_constraint(natom))
@@ -1314,7 +1426,7 @@ CONTAINS
                       auxbas_pw_pool=auxbas_pw_pool)
       CALL rs_grid_create(rs_rho_all, auxbas_rs_desc)
       CALL rs_grid_zero(rs_rho_all)
-      CALL cdft_rsgrid_bounds(rs_rho_all, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
+      CALL hirshfeld_rsgrid_bounds(rs_rho_all, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
       dh_inv(:, :) = rs_rho_all%desc%dh_inv(:, :)
 
       ! For each CDFT group
@@ -1355,23 +1467,13 @@ CONTAINS
          CALL pw_set(cdft_control%group(igroup)%hw_rho_total_constraint, 1.0_dp)
 
          IF (igroup == 1) THEN
-            IF (keep_fnorm) THEN
-               CALL get_hirshfeld_info(hirshfeld_env, fnorm=fnorm)
-               IF (.NOT. ASSOCIATED(fnorm)) THEN
-                  ALLOCATE (fnorm)
-                  CALL set_hirshfeld_info(hirshfeld_env, fnorm=fnorm)
-               END IF
-               IF (.NOT. ASSOCIATED(fnorm%array)) THEN
-                  CALL auxbas_pw_pool%create_pw(fnorm)
-               ELSE
-                  CALL pw_zero(fnorm)
-               END IF
-               pw_rho_all_ptr => fnorm
-            ELSE
-               CALL auxbas_pw_pool%create_pw(cdft_control%hw_rho_total)
-               CALL pw_set(cdft_control%hw_rho_total, 1.0_dp)
-               pw_rho_all_ptr => cdft_control%hw_rho_total
+            CALL get_hirshfeld_info(hirshfeld_env, fnorm=fnorm)
+            IF (.NOT. ASSOCIATED(fnorm)) THEN
+               ALLOCATE (fnorm)
+               CALL set_hirshfeld_info(hirshfeld_env, fnorm=fnorm)
             END IF
+            IF (.NOT. ASSOCIATED(fnorm%array)) CALL auxbas_pw_pool%create_pw(fnorm)
+            pw_rho_all_ptr => fnorm
 
             IF (hirshfeld_control%print_density) THEN
                DO iatom = 1, cdft_control%natoms
@@ -1434,7 +1536,7 @@ CONTAINS
                      END IF
 
                      IF (radius <= 0.0_dp) CYCLE
-                     IF (.NOT. cdft_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
+                     IF (.NOT. hirshfeld_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
                                                       shift_local, b_lo, b_hi, perd)) CYCLE
 
                      IF (igroup == 1) THEN
@@ -1481,24 +1583,17 @@ CONTAINS
          CALL rs_grid_release(rs_rho_constr)
 
          ! Calculate weight function
-         CALL hfun_scale(cdft_control%group(igroup)%weight%array, &
+         CALL hirshfeld_normalize(cdft_control%group(igroup)%weight%array, &
                          cdft_control%group(igroup)%hw_rho_total_constraint%array, &
-                         pw_rho_all_ptr%array, divide=.TRUE., &
+                         pw_rho_all_ptr%array, &
                          small=hirshfeld_control%eps_cutoff)
 
          ! Print atomic densities if requested
          IF (hirshfeld_control%print_density .AND. igroup == 1) THEN
-            IF (keep_fnorm) THEN
-               CALL auxbas_pw_pool%create_pw(cdft_control%hw_rho_total)
-               CALL pw_copy(pw_rho_all_ptr, cdft_control%hw_rho_total)
-            END IF
             DO i = 1, cdft_control%natoms
                CALL transfer_rs2pw(rs_single(i), cdft_control%group(igroup)%hw_rho_atomic(i))
             END DO
-            CALL cdft_print_hirshfeld_density(qs_env)
-            IF (keep_fnorm) THEN
-               CALL auxbas_pw_pool%give_back_pw(cdft_control%hw_rho_total)
-            END IF
+            CALL cdft_print_hirshfeld_density(qs_env, pw_rho_all_ptr)
          END IF
 
       END DO
@@ -1508,7 +1603,7 @@ CONTAINS
          CALL auxbas_pw_pool%give_back_pw(cdft_control%group(igroup)%hw_rho_total_constraint)
 
          IF (.NOT. keep_fnorm .AND. igroup == 1) THEN
-            CALL auxbas_pw_pool%give_back_pw(cdft_control%hw_rho_total)
+            CALL auxbas_pw_pool%give_back_pw(fnorm)
          END IF
 
          IF (hirshfeld_control%print_density .AND. igroup == 1) THEN
@@ -1530,97 +1625,6 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE hirshfeld_constraint_low
-
-! **************************************************************************************************
-!> \brief Extract local realspace grid bounds and replication flags for CDFT Hirshfeld helpers.
-!> \param rs_grid ...
-!> \param npts_global ...
-!> \param shift_local ...
-!> \param b_lo ...
-!> \param b_hi ...
-!> \param perd ...
-!> \param has_interior ...
-! **************************************************************************************************
-   SUBROUTINE cdft_rsgrid_bounds(rs_grid, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
-      TYPE(realspace_grid_type), INTENT(IN)              :: rs_grid
-      INTEGER, DIMENSION(3), INTENT(OUT)                 :: npts_global, shift_local, b_lo, b_hi, &
-                                                            perd
-      LOGICAL, INTENT(OUT)                               :: has_interior
-
-      INTEGER                                            :: bw, idir, npts_local
-
-      has_interior = .TRUE.
-      DO idir = 1, 3
-         npts_global(idir) = rs_grid%desc%ub(idir) - rs_grid%desc%lb(idir) + 1
-         npts_local = rs_grid%ub_local(idir) - rs_grid%lb_local(idir) + 1
-         shift_local(idir) = rs_grid%lb_local(idir) - rs_grid%desc%lb(idir)
-         perd(idir) = rs_grid%desc%perd(idir)
-         IF (perd(idir) == 1) THEN
-            bw = 0
-         ELSE
-            bw = rs_grid%desc%border
-         END IF
-         b_lo(idir) = bw
-         b_hi(idir) = npts_local - 1 - bw
-         IF (b_lo(idir) > b_hi(idir)) has_interior = .FALSE.
-      END DO
-
-   END SUBROUTINE cdft_rsgrid_bounds
-
-! **************************************************************************************************
-!> \brief Conservative periodic bounding-box intersection check on a realspace grid subdomain.
-!> \param ra ...
-!> \param radius ...
-!> \param dh_inv ...
-!> \param npts_global ...
-!> \param shift_local ...
-!> \param b_lo ...
-!> \param b_hi ...
-!> \param perd ...
-!> \return ...
-! **************************************************************************************************
-   PURE FUNCTION cdft_intersects_rsgrid(ra, radius, dh_inv, npts_global, shift_local, &
-                                          b_lo, b_hi, perd) RESULT(intersects)
-      USE kinds, ONLY: int_8
-      REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: ra
-      REAL(KIND=dp), INTENT(IN)                          :: radius
-      REAL(KIND=dp), DIMENSION(3, 3), INTENT(IN)         :: dh_inv
-      INTEGER, DIMENSION(3), INTENT(IN)                  :: npts_global, shift_local, b_lo, b_hi, &
-                                                            perd
-      LOGICAL                                            :: intersects
-
-      INTEGER                                            :: idir, idx_max, idx_min, m0, m1, n
-      INTEGER(KIND=int_8)                                :: span
-      REAL(KIND=dp)                                      :: gp_c, hw, r_pos
-
-      intersects = .TRUE.
-      r_pos = MAX(0.0_dp, radius)
-      DO idir = 1, 3
-         IF (perd(idir) == 1) CYCLE
-         n = npts_global(idir)
-         hw = r_pos*(ABS(dh_inv(idir, 1)) + ABS(dh_inv(idir, 2)) + ABS(dh_inv(idir, 3)))
-         IF (2.0_dp*hw + 3.0_dp >= REAL(n, KIND=dp)) CYCLE
-         gp_c = dh_inv(idir, 1)*ra(1) + dh_inv(idir, 2)*ra(2) + dh_inv(idir, 3)*ra(3)
-         idx_min = FLOOR(gp_c - hw) - 1
-         idx_max = CEILING(gp_c + hw) + 1
-         span = INT(idx_max, KIND=int_8) - INT(idx_min, KIND=int_8) + 1_int_8
-         IF (span >= INT(n, KIND=int_8)) CYCLE
-         m0 = MODULO(idx_min - shift_local(idir), n)
-         m1 = MODULO(idx_max - shift_local(idir), n)
-         IF (m0 <= m1) THEN
-            IF (m1 < b_lo(idir) .OR. m0 > b_hi(idir)) THEN
-               intersects = .FALSE.
-               RETURN
-            END IF
-         ELSE
-            IF (b_hi(idir) < m0 .AND. b_lo(idir) > m1) THEN
-               intersects = .FALSE.
-               RETURN
-            END IF
-         END IF
-      END DO
-
-   END FUNCTION cdft_intersects_rsgrid
 
 ! **************************************************************************************************
 !> \brief Build total Hirshfeld promolecule density D(r) onto a PW grid (fallback when fnorm absent).
@@ -1665,7 +1669,7 @@ CONTAINS
       CALL pw_env_get(pw_env, auxbas_rs_desc=auxbas_rs_desc)
       CALL rs_grid_create(rs_rho_all, auxbas_rs_desc)
       CALL rs_grid_zero(rs_rho_all)
-      CALL cdft_rsgrid_bounds(rs_rho_all, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
+      CALL hirshfeld_rsgrid_bounds(rs_rho_all, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
       dh_inv(:, :) = rs_rho_all%desc%dh_inv(:, :)
 
       IF (has_interior) THEN
@@ -1708,7 +1712,7 @@ CONTAINS
                      radius = 100.0_dp
                   END IF
                   IF (radius <= 0.0_dp) CYCLE
-                  IF (.NOT. cdft_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
+                  IF (.NOT. hirshfeld_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
                                                    shift_local, b_lo, b_hi, perd)) CYCLE
                   CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
                                              [0.0_dp, 0.0_dp, 0.0_dp], 1.0_dp, pab, 0, 0, &
@@ -1809,15 +1813,15 @@ CONTAINS
       END IF
 
       CALL auxbas_pw_pool%create_pw(rho_div_d)
-      CALL hfun_scale(rho_div_d%array, rho_pw%array, pw_rho_all_ptr%array, &
-                      divide=.TRUE., small=hirshfeld_control%eps_cutoff)
+      CALL hirshfeld_normalize(rho_div_d%array, rho_pw%array, pw_rho_all_ptr%array, &
+                      small=hirshfeld_control%eps_cutoff)
       IF (.NOT. use_cached_fnorm) CALL auxbas_pw_pool%give_back_pw(pw_rho_all_tmp)
 
       CALL rs_grid_create(rs_v, auxbas_rs_desc)
       CALL transfer_pw2rs(rs_v, rho_div_d)
       CALL auxbas_pw_pool%give_back_pw(rho_div_d)
 
-      CALL cdft_rsgrid_bounds(rs_v, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
+      CALL hirshfeld_rsgrid_bounds(rs_v, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
       dh_inv(:, :) = rs_v%desc%dh_inv(:, :)
       dvol = rho_pw%pw_grid%dvol
 
@@ -1881,7 +1885,7 @@ CONTAINS
                      radius = 100.0_dp
                   END IF
                   IF (radius <= 0.0_dp) CYCLE
-                  IF (.NOT. cdft_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
+                  IF (.NOT. hirshfeld_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
                                                    shift_local, b_lo, b_hi, perd)) CYCLE
                   hab(1, 1) = 0.0_dp
                   CALL integrate_pgf_product(0, alpha, 0, &
@@ -1924,12 +1928,13 @@ CONTAINS
       USE realspace_grid_types,            ONLY: transfer_pw2rs
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(qs_force_type), DIMENSION(:), POINTER         :: force
+      REAL(KIND=dp), DIMENSION(2)                        :: spin
       REAL(KIND=dp), DIMENSION(:), INTENT(IN)            :: strength
       INTEGER, DIMENSION(:), INTENT(IN)                  :: atom_of_kind, kind_of
 
       CHARACTER(len=*), PARAMETER :: routineN = 'cdft_hirshfeld_constraint_force'
 
-      INTEGER :: atom_a, ctype, handle, i, iatom, iex, igroup, ikind, it, j, k, lb1, lb2, lb3, &
+      INTEGER :: atom_a, handle, i, iatom, iex, igroup, ikind, it, j, k, lb1, lb2, lb3, &
          m, natom, nspins, ntask_all, ntask_c, numexp, ub1, ub2, ub3
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: task_atom, task_kind
       INTEGER, DIMENSION(3)                              :: b_hi, b_lo, npts_global, perd, &
@@ -1939,7 +1944,7 @@ CONTAINS
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_catom
       REAL(KIND=dp)                                      :: alpha, atomic_cutoff, coef, d_val, &
                                                             dvol, eps_cut, radius, rho_eff, &
-                                                            u_val, weight_inv_dvol
+                                                            u_val
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: atom_coeff, task_coeff
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: atom_ra, f_acc, task_ra
       REAL(KIND=dp), DIMENSION(3)                        :: force_a, force_b, force_loc, ra
@@ -1999,12 +2004,11 @@ CONTAINS
       CALL auxbas_pw_pool%create_pw(pw_u)
       CALL auxbas_pw_pool%create_pw(pw_v)
       CALL rs_grid_create(rs_work, auxbas_rs_desc)
-      CALL cdft_rsgrid_bounds(rs_work, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
+      CALL hirshfeld_rsgrid_bounds(rs_work, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
       dh_inv(:, :) = rs_work%desc%dh_inv(:, :)
       replicated = rs_work%desc%parallel .AND. .NOT. rs_work%desc%distributed
 
       dvol = group(1)%weight%pw_grid%dvol
-      weight_inv_dvol = MERGE(1.0_dp, 1.0_dp/dvol, cdft_control%need_pot)
 
       lb1 = LBOUND(pw_u%array, 1)
       ub1 = UBOUND(pw_u%array, 1)
@@ -2029,11 +2033,12 @@ CONTAINS
       END DO
 
       DO igroup = 1, SIZE(group)
-         ctype = group(igroup)%constraint_type
+         spin = cdft_spin_weights(group(igroup)%constraint_type)
+         IF (nspins == 1) spin(2) = 0.0_dp
          w_arr => group(igroup)%weight%array
 
 !$OMP PARALLEL DO DEFAULT(NONE) &
-!$OMP             SHARED(lb1, ub1, lb2, ub2, lb3, ub3, nspins, ctype, eps_cut, weight_inv_dvol, &
+!$OMP             SHARED(lb1, ub1, lb2, ub2, lb3, ub3, spin, eps_cut, &
 !$OMP                    rho1, rho2, w_arr, d_arr, u_arr, v_arr) &
 !$OMP             PRIVATE(i, j, k, rho_eff, d_val, u_val) COLLAPSE(2) SCHEDULE(STATIC)
          DO k = lb3, ub3
@@ -2041,33 +2046,10 @@ CONTAINS
                DO i = lb1, ub1
                   d_val = d_arr(i, j, k)
                   IF (d_val > eps_cut) THEN
-                     SELECT CASE (ctype)
-                     CASE (cdft_charge_constraint)
-                        IF (nspins == 1) THEN
-                           rho_eff = rho1(i, j, k)
-                        ELSE
-                           rho_eff = rho1(i, j, k) + rho2(i, j, k)
-                        END IF
-                     CASE (cdft_magnetization_constraint)
-                        IF (nspins == 1) THEN
-                           rho_eff = rho1(i, j, k)
-                        ELSE
-                           rho_eff = rho1(i, j, k) - rho2(i, j, k)
-                        END IF
-                     CASE (cdft_alpha_constraint)
-                        rho_eff = rho1(i, j, k)
-                     CASE (cdft_beta_constraint)
-                        IF (nspins == 1) THEN
-                           rho_eff = 0.0_dp
-                        ELSE
-                           rho_eff = rho2(i, j, k)
-                        END IF
-                     CASE DEFAULT
-                        rho_eff = 0.0_dp
-                     END SELECT
+                     rho_eff = spin(1)*rho1(i, j, k) + spin(2)*rho2(i, j, k)
                      u_val = rho_eff/d_val
                      u_arr(i, j, k) = u_val
-                     v_arr(i, j, k) = u_val*(w_arr(i, j, k)*weight_inv_dvol)
+                     v_arr(i, j, k) = u_val*w_arr(i, j, k)
                   ELSE
                      u_arr(i, j, k) = 0.0_dp
                      v_arr(i, j, k) = 0.0_dp
@@ -2076,13 +2058,6 @@ CONTAINS
             END DO
          END DO
 !$OMP END PARALLEL DO
-
-         IF (.NOT. (ctype == cdft_charge_constraint .OR. &
-                    ctype == cdft_magnetization_constraint .OR. &
-                    ctype == cdft_alpha_constraint .OR. &
-                    ctype == cdft_beta_constraint)) THEN
-            CPABORT("Unknown constraint type.")
-         END IF
 
          ! Term 1: + kappa_{g,A} * int (rho_eff / D) * d(rho_A)/dR_A d^3r (constraint atoms only)
          CALL transfer_pw2rs(rs_work, pw_u)
@@ -2150,7 +2125,7 @@ CONTAINS
                         radius = 100.0_dp
                      END IF
                      IF (radius <= 0.0_dp) CYCLE
-                     IF (.NOT. cdft_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
+                     IF (.NOT. hirshfeld_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
                                                       shift_local, b_lo, b_hi, perd)) CYCLE
                      hab(1, 1) = 0.0_dp
                      force_a(:) = 0.0_dp
@@ -2234,7 +2209,7 @@ CONTAINS
                         radius = 100.0_dp
                      END IF
                      IF (radius <= 0.0_dp) CYCLE
-                     IF (.NOT. cdft_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
+                     IF (.NOT. hirshfeld_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
                                                       shift_local, b_lo, b_hi, perd)) CYCLE
                      hab(1, 1) = 0.0_dp
                      force_a(:) = 0.0_dp
@@ -2296,6 +2271,7 @@ CONTAINS
                                                             ikind, ivar, iw, jatom, natom, nvar
       LOGICAL                                            :: do_print_charges, has_charge_grids, &
                                                             is_becke, paw_atom
+      REAL(KIND=dp), DIMENSION(2)                        :: spin
       REAL(kind=dp)                                      :: dvol, eps_cavity, sign
       REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: dE, strength, target_val
       REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :)        :: electronic_charge, gapw_offset
@@ -2361,44 +2337,23 @@ CONTAINS
       ! Calculate value of constraint i.e. int ( rho(r) w(r) dr)
       DO i = 1, dft_control%nspins
          DO igroup = 1, SIZE(group)
-            SELECT CASE (group(igroup)%constraint_type)
-            CASE (cdft_charge_constraint)
-               sign = 1.0_dp
-            CASE (cdft_magnetization_constraint)
-               IF (i == 1) THEN
-                  sign = 1.0_dp
-               ELSE
-                  sign = -1.0_dp
-               END IF
-            CASE (cdft_alpha_constraint)
-               sign = 1.0_dp
-               IF (i == 2) CYCLE
-            CASE (cdft_beta_constraint)
-               sign = 1.0_dp
-               IF (i == 1) CYCLE
-            CASE DEFAULT
-               CPABORT("Unknown constraint type.")
-            END SELECT
+            spin = cdft_spin_weights(group(igroup)%constraint_type)
+            sign = spin(i)
+            IF (sign == 0.0_dp) CYCLE
             IF (is_becke .AND. (cdft_control%external_control .AND. becke_control%cavity_confine)) THEN
                ! With external control, we can use cavity_mat as a mask to kahan sum
                eps_cavity = becke_control%eps_cavity
                IF (igroup /= 1) &
                   CALL cp_abort(__LOCATION__, &
                                 "Multiple constraints not yet supported by parallel mixed calculations.")
-               IF (cdft_control%need_pot) THEN
-                  dE(igroup) = dE(igroup) + sign*accurate_dot_product(group(igroup)%weight%array, rho_r(i)%array, &
-                                                                      becke_control%cavity_mat, eps_cavity)*dvol
-               ELSE
-                  dE(igroup) = dE(igroup) + sign*accurate_dot_product(group(igroup)%weight%array, rho_r(i)%array, &
-                                                                      becke_control%cavity_mat, eps_cavity)
-               END IF
+               dE(igroup) = dE(igroup) + sign*accurate_dot_product(group(igroup)%weight%array, rho_r(i)%array, &
+                                                                   becke_control%cavity_mat, eps_cavity)*dvol
             ELSE
-               dE(igroup) = dE(igroup) + sign*pw_integral_ab(group(igroup)%weight, rho_r(i), &
-                                                             just_sum=(.NOT. cdft_control%need_pot), local_only=.TRUE.)
+               dE(igroup) = dE(igroup) + sign*pw_integral_ab(group(igroup)%weight, rho_r(i), local_only=.TRUE.)
             END IF
          END DO
          IF (do_print_charges) THEN
-            IF (has_charge_grids .AND. (is_becke .OR. cdft_control%transfer_pot)) THEN
+            IF (has_charge_grids) THEN
                DO iatom = 1, cdft_control%natoms
                   electronic_charge(iatom, i) = pw_integral_ab(charge(iatom), rho_r(i), local_only=.TRUE.)
                END DO
@@ -2437,24 +2392,9 @@ CONTAINS
          DO i = 1, dft_control%nspins
             DO igroup = 1, SIZE(group)
                DO iatom = 1, SIZE(group(igroup)%atoms)
-                  SELECT CASE (group(igroup)%constraint_type)
-                  CASE (cdft_charge_constraint)
-                     sign = 1.0_dp
-                  CASE (cdft_magnetization_constraint)
-                     IF (i == 1) THEN
-                        sign = 1.0_dp
-                     ELSE
-                        sign = -1.0_dp
-                     END IF
-                  CASE (cdft_alpha_constraint)
-                     sign = 1.0_dp
-                     IF (i == 2) CYCLE
-                  CASE (cdft_beta_constraint)
-                     sign = 1.0_dp
-                     IF (i == 1) CYCLE
-                  CASE DEFAULT
-                     CPABORT("Unknown constraint type.")
-                  END SELECT
+                  spin = cdft_spin_weights(group(igroup)%constraint_type)
+                  sign = spin(i)
+                  IF (sign == 0.0_dp) CYCLE
                   jatom = group(igroup)%atoms(iatom)
                   CALL get_atomic_kind(particle_set(jatom)%atomic_kind, kind_number=ikind)
                   CALL get_qs_kind(qs_kind_set(ikind), paw_atom=paw_atom)
@@ -2513,6 +2453,7 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of
       INTEGER, DIMENSION(2, 3)                           :: bo
       INTEGER, DIMENSION(3)                              :: lb, ub
+      REAL(KIND=dp), DIMENSION(2)                        :: spin
       REAL(kind=dp)                                      :: dvol, eps_cavity, sign
       REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: strength
       REAL(KIND=dp), DIMENSION(:), POINTER               :: cutoffs
@@ -2608,24 +2549,9 @@ CONTAINS
                      DO iatom = 1, natom
                         DO ispin = 1, dft_control%nspins
 
-                           SELECT CASE (cdft_control%group(igroup)%constraint_type)
-                           CASE (cdft_charge_constraint)
-                              sign = 1.0_dp
-                           CASE (cdft_magnetization_constraint)
-                              IF (ispin == 1) THEN
-                                 sign = 1.0_dp
-                              ELSE
-                                 sign = -1.0_dp
-                              END IF
-                           CASE (cdft_alpha_constraint)
-                              sign = 1.0_dp
-                              IF (ispin == 2) CYCLE
-                           CASE (cdft_beta_constraint)
-                              sign = 1.0_dp
-                              IF (ispin == 1) CYCLE
-                           CASE DEFAULT
-                              CPABORT("Unknown constraint type.")
-                           END SELECT
+                           spin = cdft_spin_weights(group(igroup)%constraint_type)
+                           sign = spin(ispin)
+                           IF (sign == 0.0_dp) CYCLE
 
                            IF (cdft_control%type == outer_scf_becke_constraint) THEN
 
@@ -2656,24 +2582,9 @@ CONTAINS
                   DO igroup = 1, SIZE(group)
                      DO iatom = 1, natom
                         DO ispin = 1, dft_control%nspins
-                           SELECT CASE (group(igroup)%constraint_type)
-                           CASE (cdft_charge_constraint)
-                              sign = 1.0_dp
-                           CASE (cdft_magnetization_constraint)
-                              IF (ispin == 1) THEN
-                                 sign = 1.0_dp
-                              ELSE
-                                 sign = -1.0_dp
-                              END IF
-                           CASE (cdft_alpha_constraint)
-                              sign = 1.0_dp
-                              IF (ispin == 2) CYCLE
-                           CASE (cdft_beta_constraint)
-                              sign = 1.0_dp
-                              IF (ispin == 1) CYCLE
-                           CASE DEFAULT
-                              CPABORT("Unknown constraint type.")
-                           END SELECT
+                           spin = cdft_spin_weights(group(igroup)%constraint_type)
+                           sign = spin(ispin)
+                           IF (sign == 0.0_dp) CYCLE
 
                            ! Integrate gradient of weight function
                            IF (cdft_control%type == outer_scf_becke_constraint) THEN
@@ -2692,14 +2603,6 @@ CONTAINS
                END DO
             END DO
          END DO
-      END IF
-
-      IF (.NOT. cdft_control%transfer_pot) THEN
-         IF (cdft_control%type == outer_scf_becke_constraint) THEN
-            DO igroup = 1, SIZE(group)
-               DEALLOCATE (cdft_control%group(igroup)%gradients)
-            END DO
-         END IF
       END IF
 
       DO igroup = 1, SIZE(group)
@@ -2848,19 +2751,12 @@ CONTAINS
             i = 2
          END IF
          IF (is_becke .AND. (cdft_control%external_control .AND. becke_control%cavity_confine)) THEN
-            IF (cdft_control%need_pot) THEN
-               cdft_control%target(igroup) = cdft_control%target(igroup) + &
-                                             accurate_dot_product(group(igroup)%weight%array, rho_frag(i)%array, &
-                                                                  becke_control%cavity_mat, becke_control%eps_cavity)*dvol
-            ELSE
-               cdft_control%target(igroup) = cdft_control%target(igroup) + &
-                                             accurate_dot_product(group(igroup)%weight%array, rho_frag(i)%array, &
-                                                                  becke_control%cavity_mat, becke_control%eps_cavity)
-            END IF
+            cdft_control%target(igroup) = cdft_control%target(igroup) + &
+                                          accurate_dot_product(group(igroup)%weight%array, rho_frag(i)%array, &
+                                                               becke_control%cavity_mat, becke_control%eps_cavity)*dvol
          ELSE
             cdft_control%target(igroup) = cdft_control%target(igroup) + &
-                                          pw_integral_ab(group(igroup)%weight, rho_frag(i), &
-                                                         just_sum=(.NOT. cdft_control%need_pot), local_only=.TRUE.)
+                                          pw_integral_ab(group(igroup)%weight, rho_frag(i), local_only=.TRUE.)
          END IF
       END DO
       CALL para_env%sum(cdft_control%target)
@@ -2881,7 +2777,7 @@ CONTAINS
             END IF
          ELSE
             DO i = 1, nfrag_spins
-               IF (has_charge_grids .AND. (is_becke .OR. cdft_control%transfer_pot)) THEN
+               IF (has_charge_grids) THEN
                   DO iatom = 1, cdft_control%natoms
                      cdft_control%charges_fragment(iatom, i) = &
                         pw_integral_ab(cdft_control%charge(iatom), rho_frag(i), local_only=.TRUE.)

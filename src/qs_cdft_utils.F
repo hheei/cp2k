@@ -81,7 +81,7 @@ MODULE qs_cdft_utils
 
 ! *** Public subroutines ***
    PUBLIC :: becke_constraint_init, read_becke_section, read_cdft_control_section
-   PUBLIC :: hfun_scale, hirshfeld_constraint_init, cdft_constraint_print, &
+   PUBLIC :: hirshfeld_constraint_init, cdft_constraint_print, &
              cdft_print_hirshfeld_density, cdft_print_weight_function
 
 CONTAINS
@@ -658,7 +658,6 @@ CONTAINS
       END IF
       ALLOCATE (cdft_control%atoms(cdft_control%natoms))
       ALLOCATE (cdft_control%is_constraint(cdft_control%natoms))
-      IF (cdft_control%atomic_charges) ALLOCATE (cdft_control%charge(cdft_control%natoms))
       cdft_control%atoms(1:SIZE(atomlist)) = atomlist
       IF (ASSOCIATED(dummylist)) THEN
          cdft_control%atoms(1 + SIZE(atomlist):) = dummylist
@@ -775,11 +774,6 @@ CONTAINS
                hirshfeld_constraint_section => section_vals_get_subs_vals(cdft_control_section, "HIRSHFELD_CONSTRAINT")
                CALL section_vals_get(hirshfeld_constraint_section, explicit=exists)
                IF (.NOT. exists) CPABORT("HIRSHFELD_CONSTRAINT section is missing.")
-               DO k = 1, nvar
-                  NULLIFY (cdft_control%group(k)%gradients_x)
-                  NULLIFY (cdft_control%group(k)%gradients_y)
-                  NULLIFY (cdft_control%group(k)%gradients_z)
-               END DO
                CALL read_hirshfeld_constraint_section(cdft_control, hirshfeld_constraint_section)
             CASE DEFAULT
                CPABORT("Unknown constraint type.")
@@ -844,62 +838,6 @@ CONTAINS
                               use_bohr=hirshfeld_control%use_bohr)
 
    END SUBROUTINE read_hirshfeld_constraint_section
-
-! **************************************************************************************************
-!> \brief Calculate fout = fun1/fun2 or fout = fun1*fun2
-!> \param fout the output 3D potential
-!> \param fun1 the first input 3D potential
-!> \param fun2 the second input 3D potential
-!> \param divide logical that decides whether to divide or multiply the input potentials
-!> \param small customisable parameter to determine lower bound of division
-! **************************************************************************************************
-   SUBROUTINE hfun_scale(fout, fun1, fun2, divide, small)
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: fout
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: fun1, fun2
-      LOGICAL, INTENT(IN)                                :: divide
-      REAL(KIND=dp), INTENT(IN)                          :: small
-
-      INTEGER                                            :: i1, i2, i3, n1, n2, n3
-
-      n1 = SIZE(fout, 1)
-      n2 = SIZE(fout, 2)
-      n3 = SIZE(fout, 3)
-      CPASSERT(n1 == SIZE(fun1, 1))
-      CPASSERT(n2 == SIZE(fun1, 2))
-      CPASSERT(n3 == SIZE(fun1, 3))
-      CPASSERT(n1 == SIZE(fun2, 1))
-      CPASSERT(n2 == SIZE(fun2, 2))
-      CPASSERT(n3 == SIZE(fun2, 3))
-
-      IF (divide) THEN
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(fout, fun1, fun2, n1, n2, n3, small) &
-!$OMP             PRIVATE(i1, i2, i3) COLLAPSE(2) SCHEDULE(STATIC)
-         DO i3 = 1, n3
-            DO i2 = 1, n2
-               DO i1 = 1, n1
-                  IF (fun2(i1, i2, i3) > small) THEN
-                     fout(i1, i2, i3) = fun1(i1, i2, i3)/fun2(i1, i2, i3)
-                  ELSE
-                     fout(i1, i2, i3) = 0.0_dp
-                  END IF
-               END DO
-            END DO
-         END DO
-!$OMP END PARALLEL DO
-      ELSE
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(fout, fun1, fun2, n1, n2, n3) &
-!$OMP             PRIVATE(i1, i2, i3) COLLAPSE(2) SCHEDULE(STATIC)
-         DO i3 = 1, n3
-            DO i2 = 1, n2
-               DO i1 = 1, n1
-                  fout(i1, i2, i3) = fun1(i1, i2, i3)*fun2(i1, i2, i3)
-               END DO
-            END DO
-         END DO
-!$OMP END PARALLEL DO
-      END IF
-
-   END SUBROUTINE hfun_scale
 
 ! **************************************************************************************************
 !> \brief Determine confinement bounds along confinement dir (hardcoded to be z)
@@ -1314,9 +1252,12 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Prints Hirshfeld weight function and promolecule density
+!> \param total_density promolecule density on the auxiliary grid
 !> \param qs_env ...
 ! **************************************************************************************************
-   SUBROUTINE cdft_print_hirshfeld_density(qs_env)
+   SUBROUTINE cdft_print_hirshfeld_density(qs_env, total_density)
+      USE pw_types, ONLY: pw_r3d_rs_type
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: total_density
       TYPE(qs_environment_type), POINTER                 :: qs_env
 
       CHARACTER(LEN=default_path_length)                 :: middle_name
@@ -1348,7 +1289,7 @@ CONTAINS
          unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io, &
                                         file_position="REWIND", middle_name=middle_name, extension=".cube")
 
-         CALL cp_pw_to_cube(cdft_control%hw_rho_total, unit_nr, "CDFT Weight Function", mpi_io=mpi_io, &
+         CALL cp_pw_to_cube(total_density, unit_nr, "CDFT Weight Function", mpi_io=mpi_io, &
                   particles=particles, stride=section_get_ivals(cdft_constraint_section, "PROGRAM_RUN_INFO%WEIGHT_FUNCTION%STRIDE"))
 
          CALL cp_print_key_finished_output(unit_nr, logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io)

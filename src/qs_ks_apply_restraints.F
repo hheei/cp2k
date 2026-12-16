@@ -9,24 +9,17 @@
 !> \brief Set of routines to apply restraints to the KS hamiltonian
 ! **************************************************************************************************
 MODULE qs_ks_apply_restraints
-   USE cell_types,                      ONLY: cell_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_p_type
    USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
                                               copy_fm_to_dbcsr
    USE cp_fm_types,                     ONLY: cp_fm_create,&
                                               cp_fm_type
-   USE input_constants,                 ONLY: cdft_charge_constraint,&
-                                              outer_scf_becke_constraint,&
-                                              outer_scf_hirshfeld_constraint
    USE kinds,                           ONLY: dp
    USE message_passing,                 ONLY: mp_para_env_type
    USE mulliken,                        ONLY: mulliken_restraint
-   USE pw_methods,                      ONLY: pw_scale
    USE pw_pool_types,                   ONLY: pw_pool_type
-   USE qs_cdft_methods,                 ONLY: becke_constraint,&
-                                              cp2k_hpc_becke_enabled,&
-                                              hirshfeld_constraint
+   USE qs_cdft_methods,                 ONLY: cdft_apply_constraint
    USE qs_cdft_types,                   ONLY: cdft_control_type
    USE qs_energy_types,                 ONLY: qs_energy_type
    USE qs_environment_types,            ONLY: get_qs_env,&
@@ -63,73 +56,12 @@ CONTAINS
       LOGICAL, INTENT(in)                                :: calculate_forces
       TYPE(cdft_control_type), POINTER                   :: cdft_control
 
-      INTEGER                                            :: iatom, igroup, natom
-      LOGICAL                                            :: do_kpoints, need_charge_grids
-      TYPE(cell_type), POINTER                           :: cell
       TYPE(dft_control_type), POINTER                    :: dft_control
 
-      NULLIFY (dft_control, cell)
       CALL get_qs_env(qs_env, dft_control=dft_control)
       IF (dft_control%qs_control%cdft) THEN
          cdft_control => dft_control%qs_control%cdft_control
-         ! Test no k-points
-         CALL get_qs_env(qs_env, do_kpoints=do_kpoints)
-         IF (do_kpoints) CPABORT("CDFT constraints with k-points not supported.")
-
-         SELECT CASE (cdft_control%type)
-         CASE (outer_scf_becke_constraint, outer_scf_hirshfeld_constraint)
-            IF (cdft_control%need_pot) THEN
-               ! First SCF iteraration => allocate storage
-               DO igroup = 1, SIZE(cdft_control%group)
-                  ALLOCATE (cdft_control%group(igroup)%weight)
-                  CALL auxbas_pw_pool%create_pw(cdft_control%group(igroup)%weight)
-                  ! Sanity check
-                  IF (cdft_control%group(igroup)%constraint_type /= cdft_charge_constraint &
-                      .AND. dft_control%nspins == 1) &
-                     CALL cp_abort(__LOCATION__, &
-                                   "Spin constraints require a spin polarized calculation.")
-               END DO
-               IF (cdft_control%atomic_charges) THEN
-                  IF (.NOT. ASSOCIATED(cdft_control%charge)) &
-                     ALLOCATE (cdft_control%charge(cdft_control%natoms))
-                  need_charge_grids = .FALSE.
-                  IF (cdft_control%transfer_pot) THEN
-                     need_charge_grids = .TRUE.
-                  ELSE IF (cdft_control%type == outer_scf_becke_constraint) THEN
-                     CALL get_qs_env(qs_env, cell=cell)
-                     need_charge_grids = .NOT. cell%orthorhombic .OR. &
-                                         .NOT. cp2k_hpc_becke_enabled()
-                     IF (ASSOCIATED(cdft_control%becke_control)) THEN
-                        IF (cdft_control%becke_control%in_memory) need_charge_grids = .TRUE.
-                     END IF
-                  END IF
-                  IF (need_charge_grids) THEN
-                     DO iatom = 1, cdft_control%natoms
-                        CALL auxbas_pw_pool%create_pw(cdft_control%charge(iatom))
-                     END DO
-                  END IF
-               END IF
-               ! Another sanity check
-               CALL get_qs_env(qs_env, natom=natom)
-               IF (natom < cdft_control%natoms) &
-                  CALL cp_abort(__LOCATION__, &
-                                "The number of constraint atoms exceeds the total number of atoms.")
-            END IF
-            ! Build/Integrate CDFT constraints with selected population analysis method
-            IF (cdft_control%type == outer_scf_becke_constraint) THEN
-               CALL becke_constraint(qs_env, calc_pot=cdft_control%need_pot, calculate_forces=calculate_forces)
-            ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-               CALL hirshfeld_constraint(qs_env, calc_pot=cdft_control%need_pot, calculate_forces=calculate_forces)
-            END IF
-            IF (cdft_control%need_pot) THEN
-               DO igroup = 1, SIZE(cdft_control%group)
-                  CALL pw_scale(cdft_control%group(igroup)%weight, cdft_control%group(igroup)%weight%pw_grid%dvol)
-               END DO
-               cdft_control%need_pot = .FALSE.
-            END IF
-         CASE DEFAULT
-            CPABORT("Unknown constraint type.")
-         END SELECT
+         CALL cdft_apply_constraint(qs_env, auxbas_pw_pool, cdft_control, calculate_forces)
       END IF
 
    END SUBROUTINE qs_ks_cdft_constraint

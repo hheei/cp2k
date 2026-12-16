@@ -51,7 +51,6 @@ MODULE qs_ks_methods
    USE cp_output_handling,              ONLY: cp_p_file,&
                                               cp_print_key_should_output
    USE dft_plus_u,                      ONLY: plus_u
-   USE fft_tools,                       ONLY: fft_get_config
    USE gce_methods,                     ONLY: planar_averaged_v_hartree_3d,&
                                               planar_counter_charge
    USE hartree_local_methods,           ONLY: Vh_1c_gg_integrals
@@ -61,8 +60,6 @@ MODULE qs_ks_methods
                                               hfx_ks_matrix,&
                                               hfx_ks_matrix_kp
    USE input_constants,                 ONLY: do_ppl_grid,&
-                                              outer_scf_becke_constraint,&
-                                              outer_scf_hirshfeld_constraint,&
                                               smeagol_runtype_emtransport
    USE input_section_types,             ONLY: section_vals_get,&
                                               section_vals_get_subs_vals,&
@@ -80,8 +77,6 @@ MODULE qs_ks_methods
    USE mathlib,                         ONLY: abnormal_value
    USE message_passing,                 ONLY: mp_para_env_type
    USE particle_types,                  ONLY: particle_type
-   USE ps_implicit_types,               ONLY: MIXED_BC,&
-                                              MIXED_PERIODIC_BC
    USE pw_env_types,                    ONLY: pw_env_get,&
                                               pw_env_type
    USE pw_methods,                      ONLY: pw_axpy,&
@@ -91,7 +86,8 @@ MODULE qs_ks_methods
                                               pw_scale,&
                                               pw_transfer,&
                                               pw_zero
-   USE pw_poisson_methods,              ONLY: pw_poisson_solve
+   USE pw_poisson_methods,              ONLY: pw_poisson_prefer_rspace,&
+                                              pw_poisson_solve
    USE pw_poisson_types,                ONLY: pw_poisson_implicit,&
                                               pw_poisson_type
    USE pw_pool_types,                   ONLY: pw_pool_type
@@ -100,6 +96,7 @@ MODULE qs_ks_methods
    USE qmmm_image_charge,               ONLY: add_image_pot_to_hartree_pot,&
                                               calculate_image_pot,&
                                               integrate_potential_devga_rspace
+   USE qs_cdft_methods,                 ONLY: cdft_release_step_grids
    USE qs_cdft_types,                   ONLY: cdft_control_type
    USE qs_charges_types,                ONLY: qs_charges_type
    USE qs_core_energies,                ONLY: calculate_ptrace
@@ -210,7 +207,7 @@ CONTAINS
                                                             iatom, ikind, img, ispin, natom, &
                                                             nimages, nspins, output_unit
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of
-      LOGICAL :: a2a_sgl, ace_active, do_adiabatic_rescaling, do_ddapc, do_hfx, do_kpoints, &
+      LOGICAL :: ace_active, do_adiabatic_rescaling, do_ddapc, do_hfx, do_kpoints, &
          do_ppl, dokp, gapw, gapw_xc, just_energy_xc, lrigpw, my_print, native_grid_diagnostics, &
          native_grid_use_cuda, native_skala_restore_exc, rigpw, use_gauxc_matrix, &
          use_rspace_vhartree, use_virial
@@ -388,12 +385,7 @@ CONTAINS
       END IF
 
       ! Calculate the Hartree potential
-      CALL fft_get_config(a2a_sgl=a2a_sgl)
-      use_rspace_vhartree = (.NOT. a2a_sgl) .AND. &
-                            (poisson_env%parameters%solver == pw_poisson_implicit) .AND. &
-                            ((poisson_env%parameters%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .OR. &
-                             (poisson_env%parameters%ps_implicit_params%boundary_condition == MIXED_BC)) .AND. &
-                            (.NOT. poisson_env%parameters%has_dielectric) .AND. &
+      use_rspace_vhartree = pw_poisson_prefer_rspace(poisson_env) .AND. &
                             (.NOT. dft_control%do_sccs) .AND. &
                             (.NOT. (use_virial .AND. calculate_forces)) .AND. &
                             (.NOT. dft_control%do_paep) .AND. &
@@ -1030,32 +1022,7 @@ CONTAINS
 
       IF (calculate_forces .AND. dft_control%qs_control%cdft) THEN
          IF (.NOT. cdft_control%transfer_pot) THEN
-            DO iatom = 1, SIZE(cdft_control%group)
-               CALL auxbas_pw_pool%give_back_pw(cdft_control%group(iatom)%weight)
-               DEALLOCATE (cdft_control%group(iatom)%weight)
-            END DO
-            IF (cdft_control%atomic_charges) THEN
-               DO iatom = 1, cdft_control%natoms
-                  CALL auxbas_pw_pool%give_back_pw(cdft_control%charge(iatom))
-               END DO
-               DEALLOCATE (cdft_control%charge)
-            END IF
-            IF (cdft_control%type == outer_scf_becke_constraint .AND. &
-                cdft_control%becke_control%cavity_confine) THEN
-               IF (.NOT. ASSOCIATED(cdft_control%becke_control%cavity_mat)) THEN
-                  CALL auxbas_pw_pool%give_back_pw(cdft_control%becke_control%cavity)
-               ELSE
-                  DEALLOCATE (cdft_control%becke_control%cavity_mat)
-               END IF
-            ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-               IF (ASSOCIATED(cdft_control%hirshfeld_control%hirshfeld_env%fnorm)) THEN
-                  CALL auxbas_pw_pool%give_back_pw(cdft_control%hirshfeld_control%hirshfeld_env%fnorm)
-               END IF
-            END IF
-            IF (ASSOCIATED(cdft_control%charges_fragment)) DEALLOCATE (cdft_control%charges_fragment)
-            cdft_control%save_pot = .FALSE.
-            cdft_control%need_pot = .TRUE.
-            cdft_control%external_control = .FALSE.
+            CALL cdft_release_step_grids(cdft_control, auxbas_pw_pool)
          END IF
       END IF
 

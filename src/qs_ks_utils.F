@@ -57,8 +57,7 @@ MODULE qs_ks_utils
    USE hfx_derivatives,                 ONLY: derivatives_four_center
    USE hfx_types,                       ONLY: hfx_type
    USE input_constants,                 ONLY: &
-        cdft_alpha_constraint, cdft_beta_constraint, cdft_charge_constraint, &
-        cdft_magnetization_constraint, do_admm_aux_exch_func_none, do_ppl_grid, sic_ad, sic_eo, &
+        do_admm_aux_exch_func_none, do_ppl_grid, sic_ad, sic_eo, &
         sic_list_all, sic_list_unpaired, sic_mauri_spz, sic_mauri_us, sic_none
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
                                               section_vals_type,&
@@ -97,6 +96,7 @@ MODULE qs_ks_utils
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
                                               pw_r3d_rs_type
+   USE qs_cdft_methods,                 ONLY: cdft_add_potential
    USE qs_cdft_types,                   ONLY: cdft_control_type
    USE qs_charges_types,                ONLY: qs_charges_type
    USE qs_collocate_density,            ONLY: calculate_rho_elec
@@ -1352,12 +1352,12 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'sum_up_and_integrate'
 
       CHARACTER(LEN=default_string_length)               :: basis_type
-      INTEGER                                            :: handle, igroup, ikind, img, ispin, &
+      INTEGER                                            :: handle, ikind, img, ispin, &
                                                             nkind, nspins
       INTEGER, DIMENSION(:, :, :), POINTER               :: cell_to_index
       LOGICAL                                            :: do_ppl, gapw, gapw_xc, lrigpw, rigpw, &
                                                             use_work_v_rspace
-      REAL(KIND=dp)                                      :: csign, dvol, fadm
+      REAL(KIND=dp)                                      :: dvol, fadm
       TYPE(admm_type), POINTER                           :: admm_env
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: ksmat, rho_ao, rho_ao_nokp, smat
@@ -1446,28 +1446,7 @@ CONTAINS
             END IF
             ! CDFT constraint contribution
             IF (dft_control%qs_control%cdft) THEN
-               DO igroup = 1, SIZE(cdft_control%group)
-                  SELECT CASE (cdft_control%group(igroup)%constraint_type)
-                  CASE (cdft_charge_constraint)
-                     csign = 1.0_dp
-                  CASE (cdft_magnetization_constraint)
-                     IF (ispin == 1) THEN
-                        csign = 1.0_dp
-                     ELSE
-                        csign = -1.0_dp
-                     END IF
-                  CASE (cdft_alpha_constraint)
-                     csign = 1.0_dp
-                     IF (ispin == 2) CYCLE
-                  CASE (cdft_beta_constraint)
-                     csign = 1.0_dp
-                     IF (ispin == 1) CYCLE
-                  CASE DEFAULT
-                     CPABORT("Unknown constraint type.")
-                  END SELECT
-                  CALL pw_axpy(cdft_control%group(igroup)%weight, v_rspace_new(ispin), &
-                               csign*cdft_control%strength(igroup))
-               END DO
+               CALL cdft_add_potential(cdft_control, ispin, v_rspace_new(ispin))
             END IF
             ! functional derivative of the Hartree energy wrt the density in the presence of dielectric
             ! (vhartree + v_eps); v_eps is nonzero only if the dielectric constant is defind as a function
@@ -1577,28 +1556,7 @@ CONTAINS
             END IF
             ! CDFT constraint contribution
             IF (dft_control%qs_control%cdft) THEN
-               DO igroup = 1, SIZE(cdft_control%group)
-                  SELECT CASE (cdft_control%group(igroup)%constraint_type)
-                  CASE (cdft_charge_constraint)
-                     csign = 1.0_dp
-                  CASE (cdft_magnetization_constraint)
-                     IF (ispin == 1) THEN
-                        csign = 1.0_dp
-                     ELSE
-                        csign = -1.0_dp
-                     END IF
-                  CASE (cdft_alpha_constraint)
-                     csign = 1.0_dp
-                     IF (ispin == 2) CYCLE
-                  CASE (cdft_beta_constraint)
-                     csign = 1.0_dp
-                     IF (ispin == 1) CYCLE
-                  CASE DEFAULT
-                     CPABORT("Unknown constraint type.")
-                  END SELECT
-                  CALL pw_axpy(cdft_control%group(igroup)%weight, v_rspace_used, &
-                               csign*cdft_control%strength(igroup))
-               END DO
+               CALL cdft_add_potential(cdft_control, ispin, v_rspace_used)
             END IF
             ! extra contribution attributed to the dependency of the dielectric constant to the charge density
             IF (poisson_env%parameters%solver == pw_poisson_implicit .AND. &

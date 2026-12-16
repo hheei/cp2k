@@ -52,6 +52,7 @@ MODULE qs_scf
                                               dbcsr_get_info,&
                                               dbcsr_init_p,&
                                               dbcsr_p_type,&
+                                              dbcsr_scale,&
                                               dbcsr_set,&
                                               dbcsr_type
    USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
@@ -82,7 +83,7 @@ MODULE qs_scf
         broyden_type_2, broyden_type_2_explicit, broyden_type_2_explicit_ls, broyden_type_2_ls, &
         cdft2ot, history_guess, ot2cdft, ot_precond_full_all, ot_precond_full_single, &
         ot_precond_full_single_inverse, ot_precond_none, ot_precond_s_inverse, &
-        outer_scf_becke_constraint, outer_scf_hirshfeld_constraint, outer_scf_optimizer_broyden, &
+        outer_scf_optimizer_broyden, &
         outer_scf_optimizer_newton_ls, tblite_scc_mixer_tblite
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
                                               section_vals_type
@@ -104,6 +105,7 @@ MODULE qs_scf
                                               pw_env_type
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE qs_block_davidson_types,         ONLY: block_davidson_deallocate
+   USE qs_cdft_methods,                 ONLY: cdft_release_step_grids
    USE qs_cdft_scf_utils,               ONLY: build_diagonal_jacobian,&
                                               create_tmp_logger,&
                                               initialize_inverse_jacobian,&
@@ -1223,7 +1225,7 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'cdft_scf'
 
-      INTEGER                                            :: handle, iatom, ispin, ivar, nmo, nvar, &
+      INTEGER                                            :: handle, ispin, ivar, nmo, nvar, &
                                                             output_unit, tsteps
       LOGICAL                                            :: cdft_loop_converged, converged, &
                                                             exit_cdft_loop, first_iteration, &
@@ -1364,6 +1366,7 @@ CONTAINS
                                     hmat=cdft_control%wmat(ivar), qs_env=qs_env, &
                                     calculate_forces=.FALSE., &
                                     gapw=dft_control%qs_control%gapw)
+            CALL dbcsr_scale(cdft_control%wmat(ivar)%matrix, cdft_control%group(ivar)%weight%pw_grid%dvol)
          END DO
          ! Overlap matrix
          CALL dbcsr_init_p(cdft_control%matrix_s%matrix)
@@ -1415,31 +1418,7 @@ CONTAINS
       IF (.NOT. (cdft_control%save_pot .OR. cdft_control%transfer_pot)) THEN
          CALL get_qs_env(qs_env, pw_env=pw_env)
          CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
-         DO iatom = 1, SIZE(cdft_control%group)
-            CALL auxbas_pw_pool%give_back_pw(cdft_control%group(iatom)%weight)
-            DEALLOCATE (cdft_control%group(iatom)%weight)
-         END DO
-         IF (cdft_control%atomic_charges .AND. ASSOCIATED(cdft_control%charge)) THEN
-            DO iatom = 1, cdft_control%natoms
-               CALL auxbas_pw_pool%give_back_pw(cdft_control%charge(iatom))
-            END DO
-            DEALLOCATE (cdft_control%charge)
-         END IF
-         IF (cdft_control%type == outer_scf_becke_constraint .AND. &
-             cdft_control%becke_control%cavity_confine) THEN
-            IF (.NOT. ASSOCIATED(cdft_control%becke_control%cavity_mat)) THEN
-               CALL auxbas_pw_pool%give_back_pw(cdft_control%becke_control%cavity)
-            ELSE
-               DEALLOCATE (cdft_control%becke_control%cavity_mat)
-            END IF
-         ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-            IF (ASSOCIATED(cdft_control%hirshfeld_control%hirshfeld_env%fnorm)) THEN
-               CALL auxbas_pw_pool%give_back_pw(cdft_control%hirshfeld_control%hirshfeld_env%fnorm)
-            END IF
-         END IF
-         IF (ASSOCIATED(cdft_control%charges_fragment)) DEALLOCATE (cdft_control%charges_fragment)
-         cdft_control%need_pot = .TRUE.
-         cdft_control%external_control = .FALSE.
+         CALL cdft_release_step_grids(cdft_control, auxbas_pw_pool)
       END IF
 
       CALL timestop(handle)

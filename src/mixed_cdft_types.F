@@ -244,8 +244,7 @@ MODULE mixed_cdft_types
       LOGICAL                                            :: is_spherical = .FALSE., &
                                                             is_odd = .FALSE.
       LOGICAL, DIMENSION(:, :), POINTER                  :: sb => NULL()
-      INTEGER                                            :: ncdft = -1, &
-                                                            max_nkinds = -1
+      INTEGER                                            :: ncdft = -1
       INTEGER, DIMENSION(2, 3)                           :: bo = -1
       INTEGER, DIMENSION(:), POINTER                     :: grid_span => NULL(), &
                                                             spherical => NULL(), &

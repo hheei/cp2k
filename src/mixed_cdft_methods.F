@@ -93,9 +93,9 @@ MODULE mixed_cdft_methods
    USE pw_env_types,                    ONLY: pw_env_get,&
                                               pw_env_type
    USE pw_methods,                      ONLY: pw_copy,&
-                                              pw_scale,&
                                               pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
+   USE qs_cdft_methods,                 ONLY: cdft_release_step_grids
    USE qs_cdft_types,                   ONLY: cdft_control_type
    USE qs_energy_types,                 ONLY: qs_energy_type
    USE qs_environment_types,            ONLY: get_qs_env,&
@@ -837,8 +837,6 @@ CONTAINS
          cdft_control_target%becke_control%confine_bounds(2) = ub_max
          cdft_control_target%becke_control%confine_bounds(1) = lb_min
       END IF
-      CALL pw_scale(cdft_control_target%group(1)%weight, &
-                    cdft_control_target%group(1)%weight%pw_grid%dvol)
       ! Set flags for ET coupling calculation
       IF (mixed_env%do_mixed_et) THEN
          IF (MODULO(mixed_cdft%sim_step, mixed_env%et_freq) == 0) THEN
@@ -876,9 +874,8 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'mixed_cdft_transfer_weight'
 
-      INTEGER                                            :: bounds_of(8), handle, iatom, igroup, &
+      INTEGER                                            :: handle, igroup, &
                                                             jforce_eval, nforce_eval
-      LOGICAL, SAVE                                      :: first_call = .TRUE.
       TYPE(cdft_control_type), POINTER                   :: cdft_control_source, cdft_control_target
       TYPE(dft_control_type), POINTER                    :: dft_control_source, dft_control_target
       TYPE(force_env_type), POINTER                      :: force_env_qs_source, force_env_qs_target
@@ -927,11 +924,12 @@ CONTAINS
          cdft_control_source => dft_control_source%qs_control%cdft_control
          cdft_control_source%external_control = .FALSE.
          cdft_control_source%need_pot = .TRUE.
-         IF (mixed_cdft%identical_constraints) THEN
-            cdft_control_source%transfer_pot = .TRUE.
-         ELSE
-            cdft_control_source%transfer_pot = .FALSE.
-         END IF
+         ! Only stored Becke state is transferable. Streaming forces need local
+         ! geometry and Hirshfeld needs the target's own promolecule density.
+         cdft_control_source%transfer_pot = mixed_cdft%identical_constraints .AND. &
+                                            cdft_control_source%type == outer_scf_becke_constraint .AND. &
+                                            .NOT. cdft_control_source%atomic_charges .AND. &
+                                            (.NOT. calculate_forces .OR. cdft_control_source%becke_control%in_memory)
          mixed_cdft%sim_step = mixed_cdft%sim_step + 1
       ELSE
          ! Transfer the constraint from the ith force_eval to the i+1th
@@ -943,73 +941,27 @@ CONTAINS
                          pw_env=pw_env_target)
          CALL pw_env_get(pw_env_target, auxbas_pw_pool=auxbas_pw_pool_target)
          cdft_control_target => dft_control_target%qs_control%cdft_control
-         ! The constraint can be transferred only when the constraint defitions are identical in all CDFT states
-         IF (mixed_cdft%identical_constraints) THEN
-            ! Weight function
+         cdft_control_target%external_control = .FALSE.
+         cdft_control_target%need_pot = .NOT. cdft_control_source%transfer_pot
+         cdft_control_target%transfer_pot = cdft_control_source%transfer_pot .AND. iforce_eval < nforce_eval
+         IF (cdft_control_source%transfer_pot) THEN
             DO igroup = 1, SIZE(cdft_control_target%group)
-               ALLOCATE (cdft_control_target%group(igroup)%weight)
-               CALL auxbas_pw_pool_target%create_pw(cdft_control_target%group(igroup)%weight)
-               ! We have ensured that the grids are consistent => no danger in using explicit copy
-               CALL pw_copy(cdft_control_source%group(igroup)%weight, cdft_control_target%group(igroup)%weight)
-               CALL auxbas_pw_pool_source%give_back_pw(cdft_control_source%group(igroup)%weight)
-               DEALLOCATE (cdft_control_source%group(igroup)%weight)
+               ASSOCIATE (source => cdft_control_source%group(igroup), dest => cdft_control_target%group(igroup))
+                  ALLOCATE (dest%weight)
+                  CALL auxbas_pw_pool_target%create_pw(dest%weight)
+                  CALL pw_copy(source%weight, dest%weight)
+                  IF (calculate_forces) THEN
+                     CPASSERT(ASSOCIATED(source%gradients))
+                     dest%gradients => source%gradients
+                     NULLIFY (source%gradients)
+                  END IF
+               END ASSOCIATE
             END DO
-            ! Cavity
-            IF (cdft_control_source%type == outer_scf_becke_constraint) THEN
-               IF (cdft_control_source%becke_control%cavity_confine) THEN
-                  CALL auxbas_pw_pool_target%create_pw(cdft_control_target%becke_control%cavity)
-                  CALL pw_copy(cdft_control_source%becke_control%cavity, cdft_control_target%becke_control%cavity)
-                  CALL auxbas_pw_pool_source%give_back_pw(cdft_control_source%becke_control%cavity)
-               END IF
+            IF (cdft_control_source%becke_control%cavity_confine) THEN
+               CALL auxbas_pw_pool_target%create_pw(cdft_control_target%becke_control%cavity)
+               CALL pw_copy(cdft_control_source%becke_control%cavity, cdft_control_target%becke_control%cavity)
             END IF
-            ! Gradients
-            IF (calculate_forces) THEN
-               DO igroup = 1, SIZE(cdft_control_source%group)
-                  bounds_of = [LBOUND(cdft_control_source%group(igroup)%gradients, 1), &
-                               UBOUND(cdft_control_source%group(igroup)%gradients, 1), &
-                               LBOUND(cdft_control_source%group(igroup)%gradients, 2), &
-                               UBOUND(cdft_control_source%group(igroup)%gradients, 2), &
-                               LBOUND(cdft_control_source%group(igroup)%gradients, 3), &
-                               UBOUND(cdft_control_source%group(igroup)%gradients, 3), &
-                               LBOUND(cdft_control_source%group(igroup)%gradients, 4), &
-                               UBOUND(cdft_control_source%group(igroup)%gradients, 4)]
-                  ALLOCATE (cdft_control_target%group(igroup)% &
-                            gradients(bounds_of(1):bounds_of(2), bounds_of(3):bounds_of(4), &
-                                      bounds_of(5):bounds_of(6), bounds_of(7):bounds_of(8)))
-                  cdft_control_target%group(igroup)%gradients = cdft_control_source%group(igroup)%gradients
-                  DEALLOCATE (cdft_control_source%group(igroup)%gradients)
-               END DO
-            END IF
-            ! Atomic weight functions needed for CDFT charges
-            IF (cdft_control_source%atomic_charges) THEN
-               IF (.NOT. ASSOCIATED(cdft_control_target%charge)) &
-                  ALLOCATE (cdft_control_target%charge(cdft_control_target%natoms))
-               DO iatom = 1, cdft_control_target%natoms
-                  CALL auxbas_pw_pool_target%create_pw(cdft_control_target%charge(iatom))
-                  CALL pw_copy(cdft_control_source%charge(iatom), cdft_control_target%charge(iatom))
-                  CALL auxbas_pw_pool_source%give_back_pw(cdft_control_source%charge(iatom))
-               END DO
-            END IF
-            ! Set some flags so the weight is not rebuilt during SCF
-            cdft_control_target%external_control = .FALSE.
-            cdft_control_target%need_pot = .FALSE.
-            ! For states i+1 < nforce_eval, prevent deallocation of constraint
-            IF (iforce_eval == nforce_eval) THEN
-               cdft_control_target%transfer_pot = .FALSE.
-            ELSE
-               cdft_control_target%transfer_pot = .TRUE.
-            END IF
-            cdft_control_target%first_iteration = .FALSE.
-         ELSE
-            ! Force rebuild of constraint and dont save it
-            cdft_control_target%external_control = .FALSE.
-            cdft_control_target%need_pot = .TRUE.
-            cdft_control_target%transfer_pot = .FALSE.
-            IF (first_call) THEN
-               cdft_control_target%first_iteration = .TRUE.
-            ELSE
-               cdft_control_target%first_iteration = .FALSE.
-            END IF
+            CALL cdft_release_step_grids(cdft_control_source, auxbas_pw_pool_source)
          END IF
       END IF
       ! Set flags for ET coupling calculation
@@ -1032,7 +984,6 @@ CONTAINS
             END IF
          END IF
       END IF
-      IF (iforce_eval == nforce_eval .AND. first_call) first_call = .FALSE.
       CALL timestop(handle)
 
    END SUBROUTINE mixed_cdft_transfer_weight
@@ -1050,7 +1001,6 @@ CONTAINS
       CHARACTER(len=*), PARAMETER :: routineN = 'mixed_cdft_set_flags'
 
       INTEGER                                            :: handle, iforce_eval, nforce_eval
-      LOGICAL, SAVE                                      :: first_call = .TRUE.
       TYPE(cdft_control_type), POINTER                   :: cdft_control
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(force_env_type), POINTER                      :: force_env_qs
@@ -1085,11 +1035,6 @@ CONTAINS
          cdft_control%external_control = .FALSE.
          cdft_control%need_pot = .TRUE.
          cdft_control%transfer_pot = .FALSE.
-         IF (first_call) THEN
-            cdft_control%first_iteration = .TRUE.
-         ELSE
-            cdft_control%first_iteration = .FALSE.
-         END IF
          ! Set flags for ET coupling calculation
          IF (mixed_env%do_mixed_et) THEN
             IF (MODULO(mixed_cdft%sim_step, mixed_env%et_freq) == 0) THEN
@@ -1102,7 +1047,6 @@ CONTAINS
          END IF
       END DO
       mixed_cdft%sim_step = mixed_cdft%sim_step + 1
-      IF (first_call) first_call = .FALSE.
       CALL timestop(handle)
 
    END SUBROUTINE mixed_cdft_set_flags

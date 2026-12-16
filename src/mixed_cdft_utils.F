@@ -58,12 +58,9 @@ MODULE mixed_cdft_utils
    USE gaussian_gridlevels,             ONLY: init_gaussian_gridlevel
    USE global_types,                    ONLY: global_environment_type
    USE hirshfeld_types,                 ONLY: create_hirshfeld_type,&
-                                              release_hirshfeld_type,&
                                               set_hirshfeld_info
    USE input_constants,                 ONLY: becke_cutoff_element,&
                                               mixed_cdft_parallel,&
-                                              mixed_cdft_parallel_nobuild,&
-                                              mixed_cdft_serial,&
                                               outer_scf_becke_constraint,&
                                               outer_scf_hirshfeld_constraint,&
                                               shape_function_gaussian
@@ -124,6 +121,33 @@ MODULE mixed_cdft_utils
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'mixed_cdft_utils'
 
+   ! Packed MPI settings. Each property has one slot in its typed buffer.
+   INTEGER, PARAMETER :: idx_cutoff_type = 1
+   INTEGER, PARAMETER :: idx_cavity_shape = 2
+   INTEGER, PARAMETER :: idx_multiplicity = 3
+   INTEGER, PARAMETER :: idx_groups = 4
+   INTEGER, PARAMETER :: idx_method = 5
+   INTEGER, PARAMETER :: idx_shape_function = 6
+   INTEGER, PARAMETER :: idx_gaussian_shape = 7
+   INTEGER, PARAMETER :: n_int_fields = idx_gaussian_shape
+
+   INTEGER, PARAMETER :: idx_rcavity = 1
+   INTEGER, PARAMETER :: idx_radius = 2
+   INTEGER, PARAMETER :: idx_eps_cavity = 3
+   INTEGER, PARAMETER :: idx_eps_rho = 4
+   INTEGER, PARAMETER :: idx_max_radius = 5
+   INTEGER, PARAMETER :: n_real_fields = idx_max_radius
+
+   INTEGER, PARAMETER :: idx_confine = 1
+   INTEGER, PARAMETER :: idx_skip = 2
+   INTEGER, PARAMETER :: idx_print_cavity = 3
+   INTEGER, PARAMETER :: idx_in_memory = 4
+   INTEGER, PARAMETER :: idx_adjust = 5
+   INTEGER, PARAMETER :: idx_charges = 6
+   INTEGER, PARAMETER :: idx_unit_metric = 7
+   INTEGER, PARAMETER :: idx_use_bohr = 8
+   INTEGER, PARAMETER :: n_logical_fields = idx_use_bohr
+
 CONTAINS
 
 ! **************************************************************************************************
@@ -162,8 +186,21 @@ CONTAINS
       NULLIFY (dft_control, qs_env, pw_env, auxbas_pw_pool, force_env_qs, &
                cdft_control)
       ! Allocate storage for temporaries used for checking settings consistency
-      settings%max_nkinds = 30
       nforce_eval = SIZE(force_env%sub_force_env)
+      ! Include all kinds present in any local QS state before collective allocation.
+      nkinds = 0
+      DO iforce_eval = 1, nforce_eval
+         force_env_qs => force_env%sub_force_env(iforce_eval)%force_env
+         IF (.NOT. ASSOCIATED(force_env_qs)) CYCLE
+         IF (mixed_env%do_mixed_qmmm_cdft) THEN
+            qs_env => force_env_qs%qmmm_env%qs_env
+         ELSE
+            CALL force_env_get(force_env_qs, qs_env=qs_env)
+         END IF
+         CALL get_qs_env(qs_env, atomic_kind_set=atomic_kind_set)
+         nkinds = MAX(nkinds, SIZE(atomic_kind_set))
+      END DO
+      CALL force_env%para_env%max(nkinds)
       ALLOCATE (settings%grid_span(nforce_eval))
       ALLOCATE (settings%npts(3, nforce_eval))
       ALLOCATE (settings%cutoff(nforce_eval))
@@ -176,14 +213,11 @@ CONTAINS
          ALLOCATE (settings%coeffs(natom, nforce_eval))
          settings%coeffs = 0.0_dp
       END IF
-      ! Some of the checked settings are only defined for certain types of constraints
-      ! We nonetheless use arrays that are large enough to contain settings for all constraints
-      ! This is not completely optimal...
-      ALLOCATE (settings%si(6, nforce_eval))
-      ALLOCATE (settings%sb(8, nforce_eval))
-      ALLOCATE (settings%sr(5, nforce_eval))
-      ALLOCATE (settings%cutoffs(settings%max_nkinds, nforce_eval))
-      ALLOCATE (settings%radii(settings%max_nkinds, nforce_eval))
+      ALLOCATE (settings%si(n_int_fields, nforce_eval))
+      ALLOCATE (settings%sb(n_logical_fields, nforce_eval))
+      ALLOCATE (settings%sr(n_real_fields, nforce_eval))
+      ALLOCATE (settings%cutoffs(nkinds, nforce_eval))
+      ALLOCATE (settings%radii(nkinds, nforce_eval))
       settings%grid_span = 0
       settings%npts = 0
       settings%cutoff = 0.0_dp
@@ -232,53 +266,53 @@ CONTAINS
                              "More CDFT constraint atoms than defined in mixed section. "// &
                              "Use default values for MIXED\MAPPING.")
             settings%atoms(1:cdft_control%natoms, iforce_eval) = cdft_control%atoms
-            IF (mixed_cdft%run_type == mixed_cdft_parallel) &
+            IF (mixed_cdft%run_type == mixed_cdft_parallel) THEN
+               IF (SIZE(cdft_control%group(1)%coeff) /= cdft_control%natoms) &
+                  CPABORT("Parallel CDFT build requires one coefficient per constraint atom.")
                settings%coeffs(1:cdft_control%natoms, iforce_eval) = cdft_control%group(1)%coeff
+            END IF
             ! Integer type settings
             IF (cdft_control%type == outer_scf_becke_constraint) THEN
-               settings%si(1, iforce_eval) = cdft_control%becke_control%cutoff_type
-               settings%si(2, iforce_eval) = cdft_control%becke_control%cavity_shape
+               settings%si(idx_cutoff_type, iforce_eval) = cdft_control%becke_control%cutoff_type
+               settings%si(idx_cavity_shape, iforce_eval) = cdft_control%becke_control%cavity_shape
             END IF
-            settings%si(3, iforce_eval) = dft_control%multiplicity
-            settings%si(4, iforce_eval) = SIZE(cdft_control%group)
-            settings%si(5, iforce_eval) = cdft_control%type
+            settings%si(idx_multiplicity, iforce_eval) = dft_control%multiplicity
+            settings%si(idx_groups, iforce_eval) = SIZE(cdft_control%group)
+            settings%si(idx_method, iforce_eval) = cdft_control%type
             IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-               settings%si(6, iforce_eval) = cdft_control%hirshfeld_control%shape_function
-               settings%si(6, iforce_eval) = cdft_control%hirshfeld_control%gaussian_shape
+               settings%si(idx_shape_function, iforce_eval) = cdft_control%hirshfeld_control%shape_function
+               settings%si(idx_gaussian_shape, iforce_eval) = cdft_control%hirshfeld_control%gaussian_shape
             END IF
             ! Logicals
             IF (cdft_control%type == outer_scf_becke_constraint) THEN
-               settings%sb(1, iforce_eval) = cdft_control%becke_control%cavity_confine
-               settings%sb(2, iforce_eval) = cdft_control%becke_control%should_skip
-               settings%sb(3, iforce_eval) = cdft_control%becke_control%print_cavity
-               settings%sb(4, iforce_eval) = cdft_control%becke_control%in_memory
-               settings%sb(5, iforce_eval) = cdft_control%becke_control%adjust
-               settings%sb(8, iforce_eval) = cdft_control%becke_control%use_bohr
+               settings%sb(idx_confine, iforce_eval) = cdft_control%becke_control%cavity_confine
+               settings%sb(idx_skip, iforce_eval) = cdft_control%becke_control%should_skip
+               settings%sb(idx_print_cavity, iforce_eval) = cdft_control%becke_control%print_cavity
+               settings%sb(idx_in_memory, iforce_eval) = cdft_control%becke_control%in_memory
+               settings%sb(idx_adjust, iforce_eval) = cdft_control%becke_control%adjust
+               settings%sb(idx_use_bohr, iforce_eval) = cdft_control%becke_control%use_bohr
             END IF
             IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-               settings%sb(8, iforce_eval) = cdft_control%hirshfeld_control%use_bohr
+               settings%sb(idx_use_bohr, iforce_eval) = cdft_control%hirshfeld_control%use_bohr
             END IF
-            settings%sb(6, iforce_eval) = cdft_control%atomic_charges
-            settings%sb(7, iforce_eval) = qs_env%has_unit_metric
+            settings%sb(idx_charges, iforce_eval) = cdft_control%atomic_charges
+            settings%sb(idx_unit_metric, iforce_eval) = qs_env%has_unit_metric
             ! Reals
             IF (cdft_control%type == outer_scf_becke_constraint) THEN
-               settings%sr(1, iforce_eval) = cdft_control%becke_control%rcavity
-               settings%sr(2, iforce_eval) = cdft_control%becke_control%rglobal
-               settings%sr(3, iforce_eval) = cdft_control%becke_control%eps_cavity
+               settings%sr(idx_rcavity, iforce_eval) = cdft_control%becke_control%rcavity
+               settings%sr(idx_radius, iforce_eval) = cdft_control%becke_control%rglobal
+               settings%sr(idx_eps_cavity, iforce_eval) = cdft_control%becke_control%eps_cavity
             END IF
             IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-               settings%sr(2, iforce_eval) = cdft_control%hirshfeld_control%radius
+               settings%sr(idx_radius, iforce_eval) = cdft_control%hirshfeld_control%radius
             END IF
-            settings%sr(4, iforce_eval) = dft_control%qs_control%eps_rho_rspace
-            settings%sr(5, iforce_eval) = pw_env%cube_info(pw_env%auxbas_grid)%max_rad_ga
+            settings%sr(idx_eps_rho, iforce_eval) = dft_control%qs_control%eps_rho_rspace
+            settings%sr(idx_max_radius, iforce_eval) = pw_env%cube_info(pw_env%auxbas_grid)%max_rad_ga
             IF (cdft_control%type == outer_scf_becke_constraint) THEN
                IF (cdft_control%becke_control%cutoff_type == becke_cutoff_element) THEN
                   nkinds = SIZE(cdft_control%becke_control%cutoffs_tmp)
-                  IF (nkinds > settings%max_nkinds) &
-                     CALL cp_abort(__LOCATION__, &
-                                   "More than "//TRIM(cp_to_string(settings%max_nkinds))// &
-                                   " unique elements were defined in BECKE_CONSTRAINT\ELEMENT_CUTOFF. Are you sure"// &
-                                   " your input is correct? If yes, please increase max_nkinds and recompile.")
+                  IF (nkinds > SIZE(settings%cutoffs, 1)) &
+                     CALL cp_abort(__LOCATION__, "More Becke cutoffs than atomic kinds.")
                   settings%cutoffs(1:nkinds, iforce_eval) = cdft_control%becke_control%cutoffs_tmp(:)
                END IF
                IF (cdft_control%becke_control%adjust) THEN
@@ -288,11 +322,6 @@ CONTAINS
                                    "Length of keyword BECKE_CONSTRAINT\ATOMIC_RADII does not "// &
                                    "match number of atomic kinds in the input coordinate file.")
                   nkinds = SIZE(cdft_control%becke_control%radii_tmp)
-                  IF (nkinds > settings%max_nkinds) &
-                     CALL cp_abort(__LOCATION__, &
-                                   "More than "//TRIM(cp_to_string(settings%max_nkinds))// &
-                                   " unique elements were defined in BECKE_CONSTRAINT\ATOMIC_RADII. Are you sure"// &
-                                   " your input is correct? If yes, please increase max_nkinds and recompile.")
                   settings%radii(1:nkinds, iforce_eval) = cdft_control%becke_control%radii_tmp(:)
                END IF
             END IF
@@ -304,11 +333,6 @@ CONTAINS
                                    "Length of keyword HIRSHFELD_CONSTRAINT&RADII does not "// &
                                    "match number of atomic kinds in the input coordinate file.")
                   nkinds = SIZE(cdft_control%hirshfeld_control%radii)
-                  IF (nkinds > settings%max_nkinds) &
-                     CALL cp_abort(__LOCATION__, &
-                                   "More than "//TRIM(cp_to_string(settings%max_nkinds))// &
-                                   " unique elements were defined in HIRSHFELD_CONSTRAINT&RADII. Are you sure"// &
-                                   " your input is correct? If yes, please increase max_nkinds and recompile.")
                   settings%radii(1:nkinds, iforce_eval) = cdft_control%hirshfeld_control%radii(:)
                END IF
             END IF
@@ -325,7 +349,7 @@ CONTAINS
       is_match = .TRUE.
       DO iforce_eval = 2, nforce_eval
          is_match = is_match .AND. (settings%grid_span(1) == settings%grid_span(iforce_eval))
-         is_match = is_match .AND. (settings%npts(1, 1) == settings%npts(1, iforce_eval))
+         is_match = is_match .AND. (ALL(settings%npts(:, 1) == settings%npts(:, iforce_eval)))
          is_match = is_match .AND. (settings%cutoff(1) == settings%cutoff(iforce_eval))
          is_match = is_match .AND. (settings%rel_cutoff(1) == settings%rel_cutoff(iforce_eval))
          is_match = is_match .AND. (settings%spherical(1) == settings%spherical(iforce_eval))
@@ -381,13 +405,19 @@ CONTAINS
          CALL cp_abort(__LOCATION__, &
                        "Mismatch detected in the &CDFT settings of the CDFT force_evals.")
       ! Some CDFT features are currently disabled for mixed calculations: check that these features were not requested
-      IF (mixed_cdft%dlb .AND. .NOT. settings%sb(1, 1)) &
+      IF (mixed_cdft%dlb .AND. .NOT. settings%sb(idx_confine, 1)) &
          CALL cp_abort(__LOCATION__, &
                        "Parallel mode mixed CDFT load balancing requires Gaussian cavity confinement.")
       ! Check for identical constraints in case of run type serial/parallel_nobuild
       IF (mixed_cdft%run_type /= mixed_cdft_parallel) THEN
+         CALL force_env%para_env%sum(settings%cutoffs)
+         CALL force_env%para_env%sum(settings%radii)
+         DO iforce_eval = 2, nforce_eval
+            IF (ANY(settings%cutoffs(:, 1) /= settings%cutoffs(:, iforce_eval)) .OR. &
+                ANY(settings%radii(:, 1) /= settings%radii(:, iforce_eval))) mixed_cdft%identical_constraints = .FALSE.
+         END DO
          ! Get array sizes
-         ALLOCATE (array_sizes(nforce_eval, settings%si(4, 1), 2))
+         ALLOCATE (array_sizes(nforce_eval, settings%si(idx_groups, 1), 2))
          array_sizes(:, :, :) = 0
          DO iforce_eval = 1, nforce_eval
             IF (.NOT. ASSOCIATED(force_env%sub_force_env(iforce_eval)%force_env)) CYCLE
@@ -408,18 +438,18 @@ CONTAINS
          END DO
          ! Sum up array sizes and check consistency
          CALL force_env%para_env%sum(array_sizes)
-         IF (ANY(array_sizes(:, :, 1) /= array_sizes(1, 1, 1)) .OR. &
-             ANY(array_sizes(:, :, 2) /= array_sizes(1, 1, 2))) &
-            mixed_cdft%identical_constraints = .FALSE.
+         DO iforce_eval = 2, nforce_eval
+            IF (ANY(array_sizes(iforce_eval, :, :) /= array_sizes(1, :, :))) mixed_cdft%identical_constraints = .FALSE.
+         END DO
          ! Check constraint definitions
          IF (mixed_cdft%identical_constraints) THEN
             ! Prepare temporary storage
-            ALLOCATE (atoms(nforce_eval, settings%si(4, 1)))
-            ALLOCATE (coeff(nforce_eval, settings%si(4, 1)))
-            ALLOCATE (constraint_type(nforce_eval, settings%si(4, 1)))
+            ALLOCATE (atoms(nforce_eval, settings%si(idx_groups, 1)))
+            ALLOCATE (coeff(nforce_eval, settings%si(idx_groups, 1)))
+            ALLOCATE (constraint_type(nforce_eval, settings%si(idx_groups, 1)))
             constraint_type(:, :) = 0
             DO iforce_eval = 1, nforce_eval
-               DO i = 1, settings%si(4, 1)
+               DO i = 1, settings%si(idx_groups, 1)
                   NULLIFY (atoms(iforce_eval, i)%array)
                   NULLIFY (coeff(iforce_eval, i)%array)
                   ALLOCATE (atoms(iforce_eval, i)%array(array_sizes(iforce_eval, i, 1)))
@@ -438,7 +468,7 @@ CONTAINS
                CALL get_qs_env(qs_env, dft_control=dft_control)
                cdft_control => dft_control%qs_control%cdft_control
                IF (force_env_qs%para_env%is_source()) THEN
-                  DO i = 1, settings%si(4, 1)
+                  DO i = 1, settings%si(idx_groups, 1)
                      atoms(iforce_eval, i)%array(:) = cdft_control%group(i)%atoms
                      coeff(iforce_eval, i)%array(:) = cdft_control%group(i)%coeff
                      constraint_type(iforce_eval, i) = cdft_control%group(i)%constraint_type
@@ -446,7 +476,7 @@ CONTAINS
                END IF
             END DO
             ! Sum up constraint definitions and check consistency
-            DO i = 1, settings%si(4, 1)
+            DO i = 1, settings%si(idx_groups, 1)
                DO iforce_eval = 1, nforce_eval
                   CALL force_env%para_env%sum(atoms(iforce_eval, i)%array)
                   CALL force_env%para_env%sum(coeff(iforce_eval, i)%array)
@@ -468,7 +498,7 @@ CONTAINS
             END DO
             ! Deallocate temporary storage
             DO iforce_eval = 1, nforce_eval
-               DO i = 1, settings%si(4, 1)
+               DO i = 1, settings%si(idx_groups, 1)
                   DEALLOCATE (atoms(iforce_eval, i)%array)
                   DEALLOCATE (coeff(iforce_eval, i)%array)
                END DO
@@ -478,46 +508,6 @@ CONTAINS
             DEALLOCATE (constraint_type)
          END IF
          DEALLOCATE (array_sizes)
-      END IF
-      ! Deallocate some arrays that are no longer needed
-      IF (mixed_cdft%identical_constraints .AND. mixed_cdft%run_type /= mixed_cdft_parallel_nobuild) THEN
-         DO iforce_eval = 1, nforce_eval
-            IF (.NOT. ASSOCIATED(force_env%sub_force_env(iforce_eval)%force_env)) CYCLE
-            force_env_qs => force_env%sub_force_env(iforce_eval)%force_env
-            IF (mixed_env%do_mixed_qmmm_cdft) THEN
-               qs_env => force_env_qs%qmmm_env%qs_env
-            ELSE
-               CALL force_env_get(force_env_qs, qs_env=qs_env)
-            END IF
-            CALL get_qs_env(qs_env, dft_control=dft_control)
-            cdft_control => dft_control%qs_control%cdft_control
-            IF (mixed_cdft%run_type == mixed_cdft_parallel) THEN
-               IF (.NOT. dft_control%qs_control%gapw) THEN
-                  DO i = 1, SIZE(cdft_control%group)
-                     DEALLOCATE (cdft_control%group(i)%coeff)
-                     DEALLOCATE (cdft_control%group(i)%atoms)
-                  END DO
-                  IF (.NOT. cdft_control%atomic_charges) DEALLOCATE (cdft_control%atoms)
-               END IF
-            ELSE IF (mixed_cdft%run_type == mixed_cdft_serial) THEN
-               IF (iforce_eval == 1) CYCLE
-               DO igroup = 1, SIZE(cdft_control%group)
-                  IF (.NOT. dft_control%qs_control%gapw) THEN
-                     DEALLOCATE (cdft_control%group(igroup)%coeff)
-                     DEALLOCATE (cdft_control%group(igroup)%atoms)
-                  END IF
-               END DO
-               IF (cdft_control%type == outer_scf_becke_constraint) THEN
-                  IF (.NOT. cdft_control%atomic_charges) DEALLOCATE (cdft_control%atoms)
-                  IF (cdft_control%becke_control%cavity_confine) &
-                     CALL release_hirshfeld_type(cdft_control%becke_control%cavity_env)
-                  IF (cdft_control%becke_control%cutoff_type == becke_cutoff_element) &
-                     DEALLOCATE (cdft_control%becke_control%cutoffs_tmp)
-                  IF (cdft_control%becke_control%adjust) &
-                     DEALLOCATE (cdft_control%becke_control%radii_tmp)
-               END IF
-            END IF
-         END DO
       END IF
 
    END SUBROUTINE mixed_cdft_parse_settings
@@ -542,21 +532,21 @@ CONTAINS
       NULLIFY (cdft_control)
       is_match = .TRUE.
       ! Transfer global settings
-      mixed_cdft%multiplicity = settings%si(3, 1)
-      mixed_cdft%has_unit_metric = settings%sb(7, 1)
-      mixed_cdft%eps_rho_rspace = settings%sr(4, 1)
-      mixed_cdft%nconstraint = settings%si(4, 1)
-      settings%radius = settings%sr(5, 1)
+      mixed_cdft%multiplicity = settings%si(idx_multiplicity, 1)
+      mixed_cdft%has_unit_metric = settings%sb(idx_unit_metric, 1)
+      mixed_cdft%eps_rho_rspace = settings%sr(idx_eps_rho, 1)
+      mixed_cdft%nconstraint = settings%si(idx_groups, 1)
+      settings%radius = settings%sr(idx_max_radius, 1)
       ! Transfer settings only needed if the constraint should be built in parallel
       IF (mixed_cdft%run_type == mixed_cdft_parallel) THEN
-         IF (settings%sb(6, 1)) &
+         IF (settings%sb(idx_charges, 1)) &
             CALL cp_abort(__LOCATION__, &
                           "Calculation of atomic Becke charges not supported with parallel mode mixed CDFT")
          IF (mixed_cdft%nconstraint /= 1) &
             CALL cp_abort(__LOCATION__, &
                           "Parallel mode mixed CDFT does not yet support multiple constraints.")
 
-         IF (settings%si(5, 1) /= outer_scf_becke_constraint) &
+         IF (settings%si(idx_method, 1) /= outer_scf_becke_constraint) &
             CALL cp_abort(__LOCATION__, &
                           "Parallel mode mixed CDFT does not support Hirshfeld constraints.")
 
@@ -574,18 +564,18 @@ CONTAINS
          cdft_control%group(1)%atoms = cdft_control%atoms
          cdft_control%group(1)%coeff = settings%coeffs(1:settings%ncdft, 1)
          cdft_control%natoms = settings%ncdft
-         cdft_control%atomic_charges = settings%sb(6, 1)
-         cdft_control%becke_control%cutoff_type = settings%si(1, 1)
-         cdft_control%becke_control%cavity_confine = settings%sb(1, 1)
-         cdft_control%becke_control%should_skip = settings%sb(2, 1)
-         cdft_control%becke_control%print_cavity = settings%sb(3, 1)
-         cdft_control%becke_control%in_memory = settings%sb(4, 1)
-         cdft_control%becke_control%adjust = settings%sb(5, 1)
-         cdft_control%becke_control%cavity_shape = settings%si(2, 1)
-         cdft_control%becke_control%use_bohr = settings%sb(8, 1)
-         cdft_control%becke_control%rcavity = settings%sr(1, 1)
-         cdft_control%becke_control%rglobal = settings%sr(2, 1)
-         cdft_control%becke_control%eps_cavity = settings%sr(3, 1)
+         cdft_control%atomic_charges = settings%sb(idx_charges, 1)
+         cdft_control%becke_control%cutoff_type = settings%si(idx_cutoff_type, 1)
+         cdft_control%becke_control%cavity_confine = settings%sb(idx_confine, 1)
+         cdft_control%becke_control%should_skip = settings%sb(idx_skip, 1)
+         cdft_control%becke_control%print_cavity = settings%sb(idx_print_cavity, 1)
+         cdft_control%becke_control%in_memory = settings%sb(idx_in_memory, 1)
+         cdft_control%becke_control%adjust = settings%sb(idx_adjust, 1)
+         cdft_control%becke_control%cavity_shape = settings%si(idx_cavity_shape, 1)
+         cdft_control%becke_control%use_bohr = settings%sb(idx_use_bohr, 1)
+         cdft_control%becke_control%rcavity = settings%sr(idx_rcavity, 1)
+         cdft_control%becke_control%rglobal = settings%sr(idx_radius, 1)
+         cdft_control%becke_control%eps_cavity = settings%sr(idx_eps_cavity, 1)
          nkinds = 0
          IF (cdft_control%becke_control%cutoff_type == becke_cutoff_element) THEN
             CALL force_env%para_env%sum(settings%cutoffs)

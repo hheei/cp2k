@@ -66,6 +66,7 @@ MODULE hirshfeld_methods
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'hirshfeld_methods'
 
+   PUBLIC :: hirshfeld_rsgrid_bounds, hirshfeld_intersects_rsgrid, hirshfeld_normalize
    PUBLIC :: create_shape_function, comp_hirshfeld_charges, &
              comp_hirshfeld_i_charges, write_hirshfeld_charges, &
              save_hirshfeld_charges
@@ -295,8 +296,8 @@ CONTAINS
       ! loop over spins
       DO is = 1, SIZE(rho_r)
          IF (rho_r_valid) THEN
-            CALL hfun_scale(rhonorm%array, rho_r(is)%array, &
-                            hirshfeld_env%fnorm%array)
+            CALL hirshfeld_normalize(rhonorm%array, rho_r(is)%array, &
+                            hirshfeld_env%fnorm%array, 1.0e-12_dp)
          ELSE
             CPABORT("We need rho in real space")
          END IF
@@ -311,12 +312,13 @@ CONTAINS
 !> \param fout ...
 !> \param fun1 ...
 !> \param fun2 ...
+!> \param small lower bound for the denominator
 ! **************************************************************************************************
-   SUBROUTINE hfun_scale(fout, fun1, fun2)
+   SUBROUTINE hirshfeld_normalize(fout, fun1, fun2, small)
       REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: fout
       REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: fun1, fun2
 
-      REAL(KIND=dp), PARAMETER                           :: small = 1.0e-12_dp
+      REAL(KIND=dp), INTENT(IN)                          :: small
 
       INTEGER                                            :: i1, i2, i3, n1, n2, n3
 
@@ -330,7 +332,7 @@ CONTAINS
       CPASSERT(n2 == SIZE(fun2, 2))
       CPASSERT(n3 == SIZE(fun2, 3))
 
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(fout, fun1, fun2, n1, n2, n3) &
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(fout, fun1, fun2, n1, n2, n3, small) &
 !$OMP             PRIVATE(i1, i2, i3) COLLAPSE(2) SCHEDULE(STATIC)
       DO i3 = 1, n3
          DO i2 = 1, n2
@@ -345,7 +347,7 @@ CONTAINS
       END DO
 !$OMP END PARALLEL DO
 
-   END SUBROUTINE hfun_scale
+   END SUBROUTINE hirshfeld_normalize
 
 ! **************************************************************************************************
 !> \brief ...
@@ -394,8 +396,8 @@ CONTAINS
          ! loop over spins
          DO is = 1, SIZE(rho_r)
             IF (rho_r_valid) THEN
-               CALL hfun_scale(rhonorm%array, rho_r(is)%array, &
-                               hirshfeld_env%fnorm%array)
+               CALL hirshfeld_normalize(rhonorm%array, rho_r(is)%array, &
+                               hirshfeld_env%fnorm%array, 1.0e-12_dp)
             ELSE
                CPABORT("We need rho in real space")
             END IF
