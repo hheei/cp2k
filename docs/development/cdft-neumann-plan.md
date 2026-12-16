@@ -73,12 +73,32 @@ justify a separate implementation.
 
 ## Integration checks
 
-The production changes through `275cf18` remove 3,897 net lines from `src/`
-relative to `506871d`. The CDFT input, SCF and MPI drivers remain in Fortran.
+The production changes through `ff45366` remove 4,379 net lines from `src/`
+relative to `506871d` (3,550 insertions and 7,929 deletions in 33 files).
+The CDFT input, SCF and MPI drivers remain in Fortran.
 `qs_cdft_becke.F` packs grid blocks for the same C++20 kernel in QS and Mixed.
 `IN_MEMORY` controls derivative storage. The atomic population cache can fall
 back to streaming independently on each rank. Density integration, KS assembly
 and the ET matrix each apply their own volume factor once.
+
+### Becke support and cost
+
+Weights, charges and gradients now use the same support test:
+`abs(sum(P)) > 1e-6`. At `s=0.11` in the three-atom check above, the weight
+and its derivative both vanish. `CELL%perd` controls wrapping for atom
+positions, sample distances and pair vectors. Tests include nonperiodic Z
+faces, translations, skew cells and odd grids.
+
+The first shared implementation raised C1 from 91.920 to 115.230 s, including
+an increase from 1.377 to 8.689 s in `cdft_constraint_force`. In `ff45366`
+the orthogonal path rejects empty lines and tiles before evaluating eight
+adjacent X samples at a time. Rejecting an atom's numerator never removes it
+as a competitor in another atom's product. The derivative contracts each
+pair directly into the two endpoint gradients using the normalized factor
+`(c_gi - W_g) * P_i / sum(P)`. This avoids three atom-by-atom Jacobian
+matrices per point. C1 returned to 91.439 s, including 1.273 s for the force.
+The final Becke kernel passed both optimized and ASan/UBSan tests with one
+and two threads, including the finite-difference and support checks.
 
 ### Mixed and Hirshfeld
 
@@ -90,8 +110,8 @@ and the ET matrix each apply their own volume factor once.
   energy at eight ranks.
 - `QS/regtest-cdft-3` passed all 17 checks on eight MPI ranks with one thread
   per rank. The largest printed Cartesian force difference between serial,
-  parallel and load-balanced builds was `8.111e-16` Ha/bohr across both HeH
-  states. At two ranks and two threads the difference was below `1.04e-15`.
+  parallel and load-balanced builds was `1.884e-15` Ha/bohr across both HeH
+  states. At two ranks and two threads the maximum was `1.697e-15` Ha/bohr.
   A separate `ENERGY_FORCE` run with repeated atom indices and cancelling
   coefficients matched the serial forces to eight decimal places. Streaming
   and stored gradients agreed to the same precision.
@@ -152,3 +172,59 @@ For a separate diagnostic, copies of these six directories used
 outputs after the iteration cap. All 59 checks matched the original
 references. This verifies the values at the prescribed step counts.
 The regular suite retains its original convergence checks and inputs.
+
+## Charged CuPc+ice performance
+
+Compare the archived `eaaaf7e` timings with `ff45366` on an AMD Ryzen 9
+9950X. Run the nine 201-atom, charge +1 inputs sequentially, once per case,
+with 8 MPI ranks × 2 OpenMP threads, `--bind-to core --map-by slot:PE=2`,
+`OMP_PLACES=cores`, `OMP_PROC_BIND=close` and `OPENBLAS_NUM_THREADS=1`.
+Time is the maximum rank `CP2K` **TOTAL TIME** in seconds. RSS is the sum
+of per-rank peak OS RSS in GiB; individual peaks need not be simultaneous.
+Energy differences are absolute in Ha; force differences are the largest
+absolute Cartesian component differences in Ha/bohr over 201 atoms.
+
+- C1 (Becke) and C2 (Hirshfeld) use `MIXED_PERIODIC` at 350 Ry with forces
+  and atomic CDFT populations. Suffix `b` omits those populations and `c`
+  requests energy only.
+- Z1 and Z1b use vacuum `MIXED` with `NEUMANN_DIRECTIONS Z` at 600 and
+  450 Ry, respectively. Z3 uses periodic electrostatics with the surface
+  dipole correction at 600 Ry.
+- The C and Z cases ran 30 and 10 inner SCF steps respectively, matching
+  the baseline. All nine inputs set `IGNORE_CONVERGENCE_FAILURE` and
+  reached the iteration limit. The comparison measures fixed work and
+  numerical differences at that limit, not converged energies or forces.
+
+| Case | Baseline s | Final s | Change | Baseline GiB | Final GiB | Abs ΔE | Max abs ΔF |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| C1 | 91.920 | 91.439 | -0.5% | 14.764 | 14.760 | 2.274e-13 | 1.000e-13 |
+| C1b | 91.223 | 91.099 | -0.1% | 14.517 | 14.511 | 2.274e-13 | 1.000e-13 |
+| C1c | 87.426 | 87.789 | +0.4% | 14.450 | 14.439 | 6.821e-13 | — |
+| C2 | 93.271 | 94.043 | +0.8% | 15.439 | 15.433 | 2.274e-13 | 1.000e-11 |
+| C2b | 90.726 | 89.728 | -1.1% | 15.450 | 15.427 | 4.547e-13 | 1.000e-12 |
+| C2c | 87.363 | 87.017 | -0.4% | 15.249 | 15.233 | 0.000e+00 | — |
+| Z1 | 60.358 | 61.031 | +1.1% | 24.652 | 24.756 | 1.124e-06 | 2.481e-07 |
+| Z1b | 43.133 | 42.675 | -1.1% | 17.883 | 17.877 | 1.313e-06 | 2.911e-07 |
+| Z3 | 59.363 | 59.644 | +0.5% | 24.726 | 24.701 | 4.547e-13 | 1.000e-12 |
+
+All nine final runs used the same `libcp2k.so` (SHA-256
+`e034d8b1aa6b41912a0c0f5dfcd9d932e733044899928ee3ed2d06ab6fe1da10`).
+Total time changed from 704.783 to 704.465 s (−0.045%). This single pass
+shows comparable performance. Both C1 and C2 matched all 57 printed net
+charges and spins against the baseline. Turning population output off left
+the printed energy unchanged in both cases.
+
+The Z1 and Z1b differences reflect the change from a duplicated endpoint to
+the [cell-centred Neumann discretization](neumann-z.md). They exceed roundoff.
+The independent reflected-FFT comparison, energy derivative and charged
+constraint tests check the new operator separately from the old timings.
+
+### Where time remains
+
+In C1, nonlocal vdW took 37.456 of 91.439 s (41%). Grid collocation and
+integration took 9.033 and 7.493 s, versus 1.273 and 0.998 s for CDFT force
+and integration. Inspect vdW transforms and data movement first. The
+14.347 s in `mp_alltoall_z11v` overlap higher-level timers and must not be
+added to them. Within CDFT, investigate reuse of Hirshfeld populations:
+`cdft_constraint_integrate` took 4.246 s with atomic output (C2) and 0.321 s
+without it (C2b), while the force took just 0.136 and 0.135 s.
