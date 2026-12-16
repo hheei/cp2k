@@ -25,7 +25,6 @@ using cp2k::math::exp_expm1_f64;
 using cp2k::math::ExpExpm1;
 using cp2k::math::log1p_f64;
 using cp2k::math::select_bits;
-using cp2k::math::zero_if_nonfinite;
 
 inline constexpr double kInvPi = 3.18309886183790691e-01;
 inline constexpr double kGammaVar = 3.10906908696549009e-02;

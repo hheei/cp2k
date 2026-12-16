@@ -69,31 +69,6 @@ transpose_4x4_c128_zmm(__m512d &r0, __m512d &r1, __m512d &r2,
   r3 = _mm512_shuffle_f64x2(t1, t3, 0xdd);
 }
 
-[[gnu::always_inline]] inline __m512d
-pack_pair4_vals_to_zmm(__m256d va, __m256d vb) noexcept {
-  const __m256d lo = _mm256_unpacklo_pd(va, vb);
-  const __m256d hi = _mm256_unpackhi_pd(va, vb);
-  const __m256d c01 = _mm256_permute2f128_pd(lo, hi, 0x20);
-  const __m256d c23 = _mm256_permute2f128_pd(lo, hi, 0x31);
-  return _mm512_insertf64x4(_mm512_castpd256_pd512(c01), c23, 1);
-}
-
-template <bool AddMode>
-[[gnu::always_inline]] inline void
-store_zmm_to_pair4(__m512d z, double *__restrict__ a4,
-                   double *__restrict__ b4) noexcept {
-  const __m512i idx = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
-  const __m512d ab = _mm512_permutexvar_pd(idx, z);
-  __m256d va = _mm512_castpd512_pd256(ab);
-  __m256d vb = _mm512_extractf64x4_pd(ab, 1);
-  if constexpr (AddMode) {
-    va = _mm256_add_pd(_mm256_loadu_pd(a4), va);
-    vb = _mm256_add_pd(_mm256_loadu_pd(b4), vb);
-  }
-  _mm256_storeu_pd(a4, va);
-  _mm256_storeu_pd(b4, vb);
-}
-
 #elif defined(__AVX2__)
 
 [[gnu::always_inline]] inline void
@@ -118,20 +93,24 @@ transpose_2x2_c128_ymm(__m256d &r0, __m256d &r1) noexcept {
 
 #endif
 
-template <bool HasSrc2, bool AddDst>
-inline void pw_transpose_f64_2d_impl(int64_t nrows, int64_t ncols,
-                                     const double *__restrict__ src1,
-                                     const double *__restrict__ src2,
-                                     int64_t sld, double *__restrict__ dst,
-                                     int64_t dld) noexcept {
+} // namespace detail
+
+inline void pw_transpose_f64_2d(int64_t nrows, int64_t ncols,
+                                const double *__restrict__ src1,
+                                const double *__restrict__ src2,
+                                int32_t has_src2, int64_t sld,
+                                double *__restrict__ dst, int64_t dld,
+                                int32_t add_dst) noexcept {
+  if (nrows <= 0 || ncols <= 0)
+    return;
+  const bool do_src2 = (has_src2 != 0);
+  const bool do_add = (add_dst != 0);
+
   auto load_scalar = [&](int64_t off) noexcept -> double {
-    if constexpr (HasSrc2)
-      return src1[off] + src2[off];
-    else
-      return src1[off];
+    return do_src2 ? (src1[off] + src2[off]) : src1[off];
   };
   auto store_scalar = [&](int64_t doff, double val) noexcept {
-    if constexpr (AddDst)
+    if (do_add)
       dst[doff] += val;
     else
       dst[doff] = val;
@@ -162,7 +141,7 @@ inline void pw_transpose_f64_2d_impl(int64_t nrows, int64_t ncols,
           auto load_row = [&](int64_t k) noexcept -> __m512d {
             const int64_t off = sc0 + k * sld + ro;
             __m512d v = _mm512_loadu_pd(src1 + off);
-            if constexpr (HasSrc2)
+            if (do_src2)
               v = _mm512_add_pd(v, _mm512_loadu_pd(src2 + off));
             return v;
           };
@@ -170,11 +149,11 @@ inline void pw_transpose_f64_2d_impl(int64_t nrows, int64_t ncols,
                   v3 = load_row(3);
           __m512d v4 = load_row(4), v5 = load_row(5), v6 = load_row(6),
                   v7 = load_row(7);
-          transpose_8x8_zmm(v0, v1, v2, v3, v4, v5, v6, v7);
+          detail::transpose_8x8_zmm(v0, v1, v2, v3, v4, v5, v6, v7);
           const int64_t dp0 = ro * dld + co;
           auto store_col = [&](int64_t k, __m512d col) noexcept {
             const int64_t doff = dp0 + k * dld;
-            if constexpr (AddDst)
+            if (do_add)
               _mm512_storeu_pd(dst + doff,
                                _mm512_add_pd(_mm512_loadu_pd(dst + doff), col));
             else
@@ -195,17 +174,17 @@ inline void pw_transpose_f64_2d_impl(int64_t nrows, int64_t ncols,
           auto load_row = [&](int64_t k) noexcept -> __m256d {
             const int64_t off = sc0 + k * sld + ro;
             __m256d v = _mm256_loadu_pd(src1 + off);
-            if constexpr (HasSrc2)
+            if (do_src2)
               v = _mm256_add_pd(v, _mm256_loadu_pd(src2 + off));
             return v;
           };
           __m256d v0 = load_row(0), v1 = load_row(1), v2 = load_row(2),
                   v3 = load_row(3);
-          transpose_4x4_ymm(v0, v1, v2, v3);
+          detail::transpose_4x4_ymm(v0, v1, v2, v3);
           const int64_t dp0 = ro * dld + co;
           auto store_col = [&](int64_t k, __m256d col) noexcept {
             const int64_t doff = dp0 + k * dld;
-            if constexpr (AddDst)
+            if (do_add)
               _mm256_storeu_pd(dst + doff,
                                _mm256_add_pd(_mm256_loadu_pd(dst + doff), col));
             else
@@ -234,33 +213,6 @@ inline void pw_transpose_f64_2d_impl(int64_t nrows, int64_t ncols,
         }
       }
     }
-  }
-}
-
-} // namespace detail
-
-inline void pw_transpose_f64_2d(int64_t nrows, int64_t ncols,
-                                const double *__restrict__ src1,
-                                const double *__restrict__ src2,
-                                int32_t has_src2, int64_t sld,
-                                double *__restrict__ dst, int64_t dld,
-                                int32_t add_dst) noexcept {
-  if (nrows <= 0 || ncols <= 0)
-    return;
-  if (has_src2 != 0) {
-    if (add_dst != 0)
-      detail::pw_transpose_f64_2d_impl<true, true>(nrows, ncols, src1, src2,
-                                                   sld, dst, dld);
-    else
-      detail::pw_transpose_f64_2d_impl<true, false>(nrows, ncols, src1, src2,
-                                                    sld, dst, dld);
-  } else {
-    if (add_dst != 0)
-      detail::pw_transpose_f64_2d_impl<false, true>(nrows, ncols, src1, src2,
-                                                    sld, dst, dld);
-    else
-      detail::pw_transpose_f64_2d_impl<false, false>(nrows, ncols, src1, src2,
-                                                     sld, dst, dld);
   }
 }
 

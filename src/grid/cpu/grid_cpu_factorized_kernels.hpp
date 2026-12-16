@@ -2,7 +2,7 @@
 /*  CP2K: A general program to perform molecular dynamics simulations         */
 /*  Copyright 2000-2026 CP2K developers group <https://cp2k.org>              */
 /*                                                                            */
-/*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
+/*  SPDX-License-Identifier: BSD-3-Clause                                     */
 /*----------------------------------------------------------------------------*/
 /*  CP2K CPU Grid — Pure C++20 Factorized Collocate/Integrate Compute Kernels */
 /*  Zero heap allocations, consteval LUTs, fixed stack scratch (zero VLAs).   */
@@ -494,89 +494,6 @@ void plane_impl(const double *__restrict__ cxy_in, const double *__restrict__ po
           vec8_add_store_partial(g3 + x, r3, rem);
         }
         istart = istop + 1;
-      }
-    } else if constexpr (LP == 6) {
-      // Split k1 (g0, g2) and k2 (g1, g3) at LP == 6 so 14 accs + 2 grid
-      // + 1 polx = 17 <= 32 ZMMs (zero stack spills, full x+=16).
-      for (int p_idx = 0; p_idx < 2; ++p_idx) {
-        const int64_t p_off = (p_idx == 0) ? p0_off : p1_off;
-        const int64_t gba = p_off + jg1_nx;
-        const int64_t gbb = p_off + jg2_nx;
-        Vec8 acc_a[kLp1], acc_b[kLp1];
-#pragma GCC unroll 8
-        for (int l = 0; l < kLp1; ++l) {
-          acc_a[l] = vec8_zero();
-          acc_b[l] = vec8_zero();
-        }
-        int64_t istart = lb;
-        while (istart <= ub) {
-          const int64_t isc = istart + cmax;
-          const int64_t istop =
-              std::min(ub, istart + static_cast<int64_t>(secx[isc]));
-          const int64_t span = istop - istart + 1;
-          const int64_t ig = mapx[isc];
-          const double *ga = grid_inout + gba + ig;
-          const double *gb = grid_inout + gbb + ig;
-          int64_t x = 0;
-          for (; x + 16 <= span; x += 16) {
-            const Vec8 va0 = vec8_load(ga + x);
-            const Vec8 vb0 = vec8_load(gb + x);
-#pragma GCC unroll 8
-            for (int l = 0; l < kLp1; ++l) {
-              const Vec8 pv = vec8_load(polx + l * pol_stride + isc + x);
-              acc_a[l] = vec8_fma_v(pv, va0, acc_a[l]);
-              acc_b[l] = vec8_fma_v(pv, vb0, acc_b[l]);
-            }
-            const Vec8 va1 = vec8_load(ga + x + 8);
-            const Vec8 vb1 = vec8_load(gb + x + 8);
-#pragma GCC unroll 8
-            for (int l = 0; l < kLp1; ++l) {
-              const Vec8 pv = vec8_load(polx + l * pol_stride + isc + x + 8);
-              acc_a[l] = vec8_fma_v(pv, va1, acc_a[l]);
-              acc_b[l] = vec8_fma_v(pv, vb1, acc_b[l]);
-            }
-          }
-          if (x + 8 <= span) {
-            const Vec8 va = vec8_load(ga + x);
-            const Vec8 vb = vec8_load(gb + x);
-#pragma GCC unroll 8
-            for (int l = 0; l < kLp1; ++l) {
-              const Vec8 pv = vec8_load(polx + l * pol_stride + isc + x);
-              acc_a[l] = vec8_fma_v(pv, va, acc_a[l]);
-              acc_b[l] = vec8_fma_v(pv, vb, acc_b[l]);
-            }
-            x += 8;
-          }
-          if (x < span) {
-            const int rem = static_cast<int>(span - x);
-            const Vec8 va = vec8_load_partial(ga + x, rem);
-            const Vec8 vb = vec8_load_partial(gb + x, rem);
-#pragma GCC unroll 8
-            for (int l = 0; l < kLp1; ++l) {
-              const Vec8 pv = vec8_load_partial(polx + l * pol_stride + isc + x, rem);
-              acc_a[l] = vec8_fma_v(pv, va, acc_a[l]);
-              acc_b[l] = vec8_fma_v(pv, vb, acc_b[l]);
-            }
-          }
-          istart = istop + 1;
-        }
-        alignas(64) double r_a[kLp1], r_b[kLp1];
-#pragma GCC unroll 8
-        for (int l = 0; l < kLp1; ++l) {
-          r_a[l] = vec8_hsum(acc_a[l]);
-          r_b[l] = vec8_hsum(acc_b[l]);
-        }
-#pragma GCC unroll 8
-        for (int lyp = 0; lyp < kLp1; ++lyp) {
-          const double py1_v = poly[lyp * pol_stride + j1c];
-          const double py2_v = poly[lyp * pol_stride + j2c];
-#pragma GCC unroll 8
-          for (int lxp = 0; lxp < kLp1 - lyp; ++lxp) {
-            const int idx = lyp * kLp1 * 2 + lxp * 2 + p_idx;
-            cxy_out[idx] =
-                std::fma(r_b[lxp], py2_v, std::fma(r_a[lxp], py1_v, cxy_out[idx]));
-          }
-        }
       }
     } else {
       Vec8 acc[kLp1][4];

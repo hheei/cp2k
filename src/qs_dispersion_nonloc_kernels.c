@@ -536,36 +536,6 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
                    dq0_drho, dq0_dgradrho);
 }
 
-/*******************************************************************************
- * \brief 16x16 L1-tiled transpose of Fortran column-major complex(dp) matrix:
- *        delegates to C++20 cache-blocked butterfly transpose (pw_transpose_c128_2d).
- ******************************************************************************/
-static inline void vdw_transpose_c16(const int nrows, const int ncols,
-                                     const double _Complex *restrict src,
-                                     const int src_ld,
-                                     double _Complex *restrict dst,
-                                     const int dst_ld) {
-  pw_transpose_c128_2d((int64_t)nrows, (int64_t)ncols, (const double *)src,
-                       (int64_t)src_ld, (double *)dst, (int64_t)dst_ld);
-}
-
-void cp2k_vdw_x_pack_b16(const int nx, const int pitch_loc, const int r0,
-                         const int nb, const double _Complex *restrict sbuf_h,
-                         double _Complex *restrict scratch) {
-  if (nx <= 0 || nb <= 0)
-    return;
-  vdw_transpose_c16(nb, nx, sbuf_h + (size_t)r0, pitch_loc, scratch, nx);
-}
-
-void cp2k_vdw_x_unpack_b16(const int nx, const int pitch_loc, const int r0,
-                           const int nb,
-                           const double _Complex *restrict scratch,
-                           double _Complex *restrict sbuf_h) {
-  if (nx <= 0 || nb <= 0)
-    return;
-  vdw_transpose_c16(nx, nb, scratch, nx, sbuf_h + (size_t)r0, pitch_loc);
-}
-
 #if defined(__FFTW3)
 void cp2k_vdw_x_fft_fw_chunk(const int nx, const int pitch_loc, const int r0,
                              const int nb, void *plan,
@@ -577,11 +547,15 @@ void cp2k_vdw_x_fft_fw_chunk(const int nx, const int pitch_loc, const int r0,
   double _Complex *g_chunk = g_2d + (size_t)r0 * (size_t)nx;
   if (__builtin_expect((((uintptr_t)g_chunk ^ (uintptr_t)scratch_a) & 63U) == 0U,
                        1)) {
-    cp2k_vdw_x_pack_b16(nx, pitch_loc, r0, nb, sbuf_h, g_chunk);
+    pw_transpose_c128_2d((int64_t)nb, (int64_t)nx,
+                         (const double *)(sbuf_h + (size_t)r0),
+                         (int64_t)pitch_loc, (double *)g_chunk, (int64_t)nx);
     fftw_execute_dft((fftw_plan)plan, (fftw_complex *)g_chunk,
                      (fftw_complex *)g_chunk);
   } else {
-    cp2k_vdw_x_pack_b16(nx, pitch_loc, r0, nb, sbuf_h, scratch_a);
+    pw_transpose_c128_2d((int64_t)nb, (int64_t)nx,
+                         (const double *)(sbuf_h + (size_t)r0),
+                         (int64_t)pitch_loc, (double *)scratch_a, (int64_t)nx);
     fftw_execute_dft((fftw_plan)plan, (fftw_complex *)scratch_a,
                      (fftw_complex *)scratch_a);
     memcpy(g_chunk, scratch_a, (size_t)nb * (size_t)nx * sizeof(double _Complex));
@@ -608,7 +582,9 @@ void cp2k_vdw_x_fft_bw_chunk(const int nx, const int pitch_loc, const int r0,
   }
   fftw_execute_dft((fftw_plan)plan, (fftw_complex *)in_ptr,
                    (fftw_complex *)scratch_a);
-  cp2k_vdw_x_unpack_b16(nx, pitch_loc, r0, nb, scratch_a, sbuf_h);
+  pw_transpose_c128_2d((int64_t)nx, (int64_t)nb, (const double *)scratch_a,
+                       (int64_t)nx, (double *)(sbuf_h + (size_t)r0),
+                       (int64_t)pitch_loc);
 }
 
 void cp2k_vdw_x_fft_fw_chunk_pe(
@@ -629,8 +605,10 @@ void cp2k_vdw_x_fft_fw_chunk_pe(
       continue;
     const size_t pe_off =
         (size_t)kc * (size_t)rdispl[ip] + (size_t)k_ch * (size_t)rcount[ip];
-    vdw_transpose_c16(nb, xc, sbuf_h + pe_off + (size_t)r0, pitch_loc,
-                      dst + (size_t)x_off[ip], nx);
+    pw_transpose_c128_2d((int64_t)nb, (int64_t)xc,
+                         (const double *)(sbuf_h + pe_off + (size_t)r0),
+                         (int64_t)pitch_loc,
+                         (double *)(dst + (size_t)x_off[ip]), (int64_t)nx);
   }
   fftw_execute_dft((fftw_plan)plan, (fftw_complex *)dst, (fftw_complex *)dst);
   if (!direct) {
@@ -669,8 +647,11 @@ void cp2k_vdw_x_fft_bw_chunk_pe(
       continue;
     const size_t pe_off =
         (size_t)kc * (size_t)rdispl[ip] + (size_t)k_ch * (size_t)rcount[ip];
-    vdw_transpose_c16(xc, nb, scratch_a + (size_t)x_off[ip], nx,
-                      sbuf_h + pe_off + (size_t)r0, pitch_loc);
+    pw_transpose_c128_2d((int64_t)xc, (int64_t)nb,
+                         (const double *)(scratch_a + (size_t)x_off[ip]),
+                         (int64_t)nx,
+                         (double *)(sbuf_h + pe_off + (size_t)r0),
+                         (int64_t)pitch_loc);
     if (pad_tail > 0) {
       const size_t pad_bytes = (size_t)pad_tail * sizeof(double _Complex);
       double _Complex *dst_pad = sbuf_h + pe_off + (size_t)nray_loc;

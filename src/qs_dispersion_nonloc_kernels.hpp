@@ -94,15 +94,11 @@ inline double vdw_contraction_core(
       p_vec[q2] = std::fma(u_row[q2], t_row[q2], p_vec[q2]);
     }
   }
-  auto sum4 = [](const double *p) noexcept -> double {
-    return (p[0] + p[2]) + (p[1] + p[3]);
-  };
-  auto sum8 = [](const double *p) noexcept -> double {
-    const double s0 = (p[0] + p[4]) + (p[2] + p[6]);
-    const double s1 = (p[1] + p[5]) + (p[3] + p[7]);
-    return s0 + s1;
-  };
-  return (sum8(p_vec) + sum8(p_vec + 8)) + sum4(p_vec + 16);
+  double sum = 0.0;
+  for (int q2 = 0; q2 < kVdwNqs; ++q2) {
+    sum += p_vec[q2];
+  }
+  return sum;
 }
 
 /* ============================================================================

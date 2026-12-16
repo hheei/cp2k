@@ -43,13 +43,6 @@ void dgesdd_(const char *jobz, const int *m, const int *n, double *a,
 
 namespace cp2k::ot {
 
-inline double reduce_acc64(const double acc[64]) noexcept {
-  double s = 0.0;
-  for (int i = 0; i < 64; ++i)
-    s += acc[i];
-  return s;
-}
-
 /* Halving-tree sum of 8 lanes: ((a0+a4)+(a2+a6))+((a1+a5)+(a3+a7)). */
 inline double reduce_acc8(const double acc[8]) noexcept {
   double s4[4];
@@ -183,90 +176,63 @@ inline void ot_diag_combine_b(size_t n, const double *ox, const double *sinp_b,
   }
 }
 
-/* One 64-wide DIIS tile: x_out = sum_r c_r*(he_r + hx_r); acc += x_out*gx.
- * Term order: fma(c0, s0, c1*s1), then fma(c_r, s_r, x) for r >= 2. */
-inline void diis_comb_dot_tile64(int m, const double *const *he,
-                                 const double *const *hx, const double *c,
-                                 const double *__restrict__ gx,
-                                 double *__restrict__ x_out, size_t o,
-                                 double *__restrict__ acc) noexcept {
-  alignas(64) double xv[64];
-  {
-    const double *__restrict__ e0 = he[0] + o;
-    const double *__restrict__ x0 = hx[0] + o;
-    if (m >= 2) {
-      const double *__restrict__ e1 = he[1] + o;
-      const double *__restrict__ x1 = hx[1] + o;
-      for (int l = 0; l < 64; ++l)
-        xv[l] = std::fma(c[0], e0[l] + x0[l], c[1] * (e1[l] + x1[l]));
-    } else {
-      for (int l = 0; l < 64; ++l)
-        xv[l] = c[0] * (e0[l] + x0[l]);
-    }
-  }
-  for (int r = 2; r < m; ++r) {
-    const double *__restrict__ er = he[r] + o;
-    const double *__restrict__ xr = hx[r] + o;
-    const double cr = c[r];
-    for (int l = 0; l < 64; ++l)
-      xv[l] = std::fma(cr, er[l] + xr[l], xv[l]);
-  }
-  for (int l = 0; l < 64; ++l) {
-    x_out[o + l] = xv[l];
-    acc[l] = std::fma(xv[l], gx[o + l], acc[l]);
-  }
-}
-
 /* x_out = sum_r c[r]*(he[r] + hx[r]); returns sum(x_out*gx). */
 inline double ot_diis_comb_dot(size_t n, int m, const double *const *he,
                                const double *const *hx, const double *c,
                                const double *gx, double *x_out) {
-  const size_t n64 = n & ~static_cast<size_t>(63);
-  double total = 0.0;
-  if (m >= 1) {
-#pragma omp parallel reduction(+ : total) if (n >= 16384)
-    {
-      alignas(64) double acc[64] = {0.0};
-      int64_t t0 = 0, t1 = 0;
-      const int64_t ntiles = static_cast<int64_t>(n64 / 64);
-      cp2k::hpc::omp_chunk_bounds(ntiles, t0, t1);
-      for (int64_t t = t0; t < t1; ++t)
-        diis_comb_dot_tile64(m, he, hx, c, gx, x_out,
-                             static_cast<size_t>(t) * 64, acc);
-      total += reduce_acc64(acc);
-    }
+  if (n == 0)
+    return 0.0;
+  if (m < 1) {
+    std::memset(x_out, 0, n * sizeof(double));
+    return 0.0;
   }
-  for (size_t i = (m >= 1) ? n64 : 0; i < n; ++i) {
-    double xv = 0.0;
-    for (int r = 0; r < m; ++r)
-      xv += c[r] * (he[r][i] + hx[r][i]);
-    x_out[i] = xv;
-    total += xv * gx[i];
+  double total = 0.0;
+#pragma omp parallel reduction(+ : total) if (n >= 16384)
+  {
+    int64_t lo = 0, hi = 0;
+    cp2k::hpc::omp_chunk_bounds(static_cast<int64_t>(n), lo, hi);
+    const int64_t len = hi - lo;
+    if (len > 0) {
+      const double *__restrict__ g = gx + lo;
+      double *__restrict__ xo = x_out + lo;
+      const int64_t n8 = len & ~int64_t{7};
+      alignas(64) double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+      for (int64_t i = 0; i < n8; i += 8) {
+        alignas(64) double xv[8];
+        const double *__restrict__ e0 = he[0] + lo + i;
+        const double *__restrict__ x0 = hx[0] + lo + i;
+        const double c0 = c[0];
+        for (int l = 0; l < 8; ++l)
+          xv[l] = c0 * (e0[l] + x0[l]);
+        for (int r = 1; r < m; ++r) {
+          const double *__restrict__ er = he[r] + lo + i;
+          const double *__restrict__ xr = hx[r] + lo + i;
+          const double cr = c[r];
+          for (int l = 0; l < 8; ++l)
+            xv[l] = std::fma(cr, er[l] + xr[l], xv[l]);
+        }
+        for (int l = 0; l < 8; ++l) {
+          xo[i + l] = xv[l];
+          acc[l] = std::fma(xv[l], g[i + l], acc[l]);
+        }
+      }
+      double t = reduce_acc8(acc);
+      for (int64_t i = n8; i < len; ++i) {
+        double xv = c[0] * (he[0][lo + i] + hx[0][lo + i]);
+        for (int r = 1; r < m; ++r)
+          xv = std::fma(c[r], he[r][lo + i] + hx[r][lo + i], xv);
+        xo[i] = xv;
+        t = std::fma(xv, g[i], t);
+      }
+      total += t;
+    }
   }
   return total;
 }
 
 inline double qs_ot_sinc_scalar(double x) noexcept {
-  if (std::abs(x) > 0.5)
-    return std::sin(x) / x;
-  constexpr double q1 = 1.0;
-  constexpr double q2 = -q1 / (2.0 * 3.0);
-  constexpr double q3 = -q2 / (4.0 * 5.0);
-  constexpr double q4 = -q3 / (6.0 * 7.0);
-  constexpr double q5 = -q4 / (8.0 * 9.0);
-  constexpr double q6 = -q5 / (10.0 * 11.0);
-  constexpr double q7 = -q6 / (12.0 * 13.0);
-  constexpr double q8 = -q7 / (14.0 * 15.0);
-  constexpr double q9 = -q8 / (16.0 * 17.0);
-  constexpr double q10 = -q9 / (18.0 * 19.0);
-  const double y = x * x;
-  return q1 +
-         y * (q2 +
-              y * (q3 +
-                   y * (q4 +
-                        y * (q5 +
-                             y * (q6 +
-                                  y * (q7 + y * (q8 + y * (q9 + y * q10))))))));
+  return (std::abs(x) > 0.5) ? (std::sin(x) / x)
+                             : cp2k::math::sinc_taylor_u2(x * x);
 }
 
 inline constexpr std::array<double, 10> kOtSincfSeriesCoeffs = []() consteval {

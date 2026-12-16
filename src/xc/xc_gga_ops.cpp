@@ -132,31 +132,7 @@ template <bool IsFirst, bool HasTot>
 }
 
 template <bool Accum>
-[[gnu::noinline]] inline void ig_mul_ortho_disjoint(
-    int64_t ng, int32_t dir0, double b_dir, int32_t nyq,
-    const int32_t *__restrict__ g_hat, const double *__restrict__ z_in,
-    double *__restrict__ z_out) noexcept {
-  const int64_t d = static_cast<int64_t>(dir0);
-  for (int64_t i = 0; i < ng; ++i) {
-    const int32_t k = g_hat[3 * i + d];
-    const double g = cp2k::math::select_bits(
-        k == nyq, 0.0, b_dir * static_cast<double>(k));
-    const double zr = z_in[2 * i];
-    const double zi = z_in[2 * i + 1];
-    const double re = (-g) * zi;
-    const double im = g * zr;
-    if constexpr (Accum) {
-      z_out[2 * i] += re;
-      z_out[2 * i + 1] += im;
-    } else {
-      z_out[2 * i] = re;
-      z_out[2 * i + 1] = im;
-    }
-  }
-}
-
-template <bool Accum>
-[[gnu::noinline]] inline void ig_mul_ortho_inplace_safe(
+[[gnu::noinline]] inline void ig_mul_ortho_impl(
     int64_t ng, int32_t dir0, double b_dir, int32_t nyq,
     const int32_t *__restrict__ g_hat, const double *z_in,
     double *z_out) noexcept {
@@ -334,41 +310,26 @@ void cp2k_hpc_xc_ig_mul_ortho(int64_t ng, int32_t dir0, double b_dir,
   const uintptr_t out_b = reinterpret_cast<uintptr_t>(z_out);
   const uintptr_t out_e =
       reinterpret_cast<uintptr_t>(z_out + 2 * ng);
-  const bool disjoint = (out_e <= in_b) || (in_e <= out_b);
-  if (disjoint) {
+  const bool par_safe = (z_in == z_out) || (out_e <= in_b) || (in_e <= out_b);
+  if (par_safe) {
     cp2k::hpc::parallel_range(ng, kXcOmpMin, 0,
                               [&](int, int64_t lo, int64_t hi) {
                                 const int64_t len = hi - lo;
                                 if (accum != 0) {
-                                  ig_mul_ortho_disjoint<true>(
+                                  ig_mul_ortho_impl<true>(
                                       len, dir0, b_dir, nyq, g_hat + 3 * lo,
                                       z_in + 2 * lo, z_out + 2 * lo);
                                 } else {
-                                  ig_mul_ortho_disjoint<false>(
-                                      len, dir0, b_dir, nyq, g_hat + 3 * lo,
-                                      z_in + 2 * lo, z_out + 2 * lo);
-                                }
-                              });
-  } else if (z_in == z_out) {
-    cp2k::hpc::parallel_range(ng, kXcOmpMin, 0,
-                              [&](int, int64_t lo, int64_t hi) {
-                                const int64_t len = hi - lo;
-                                if (accum != 0) {
-                                  ig_mul_ortho_inplace_safe<true>(
-                                      len, dir0, b_dir, nyq, g_hat + 3 * lo,
-                                      z_in + 2 * lo, z_out + 2 * lo);
-                                } else {
-                                  ig_mul_ortho_inplace_safe<false>(
+                                  ig_mul_ortho_impl<false>(
                                       len, dir0, b_dir, nyq, g_hat + 3 * lo,
                                       z_in + 2 * lo, z_out + 2 * lo);
                                 }
                               });
   } else {
     if (accum != 0) {
-      ig_mul_ortho_inplace_safe<true>(ng, dir0, b_dir, nyq, g_hat, z_in, z_out);
+      ig_mul_ortho_impl<true>(ng, dir0, b_dir, nyq, g_hat, z_in, z_out);
     } else {
-      ig_mul_ortho_inplace_safe<false>(ng, dir0, b_dir, nyq, g_hat, z_in,
-                                       z_out);
+      ig_mul_ortho_impl<false>(ng, dir0, b_dir, nyq, g_hat, z_in, z_out);
     }
   }
 }

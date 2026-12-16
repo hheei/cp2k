@@ -11,9 +11,8 @@
  *
  *        Dense elementwise/pack/unpack/i*G kernels delegate unconditionally
  *        to portable C++20 kernels (pw_ops.hpp).
- *        Indirect 16-byte complex gather/scatter kernels retain evidence-
- *        justified 4x-unrolled 128-bit SSE2 loads/stores + software prefetch
- *        (never split-complex vgatherqpd/vscatterqpd).
+ *        Indirect 16-byte complex gather/scatter kernels use portable C11
+ *        16-byte memcpy + software prefetch where beneficial.
  ******************************************************************************/
 
 #if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
@@ -33,67 +32,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__SSE2__)
-#include <emmintrin.h>
-#include <xmmintrin.h>
-#endif
-
-#if defined(__SSE2__)
-static inline __m128d pw_apply_c128(__m128d v, const int neg, const int has_sc,
-                                    const __m128d cmask, const __m128d vscale) {
-  if (neg)
-    v = _mm_xor_pd(v, cmask);
-  if (has_sc)
-    v = _mm_mul_pd(vscale, v);
-  return v;
-}
-
-#define PW_GATHER4_SSE2(HAS_SC)                                                \
-  do {                                                                         \
-    const __m128d vs = _mm_set1_pd(scale);                                     \
-    const __m128d cm = _mm_setzero_pd();                                       \
-    for (; i <= ngpts - 20; i += 4) {                                          \
-      for (int k = 0; k < 4; ++k)                                              \
-        _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 16 + k]),       \
-                     _MM_HINT_T0);                                             \
-      for (int k = 0; k < 4; ++k)                                              \
-        _mm_storeu_pd(pwd + 2 * (i + k),                                       \
-                      pw_apply_c128(_mm_loadu_pd(cd + 2 * (int64_t)gmap[i + k]),\
-                                    0, (HAS_SC), cm, vs));                     \
-    }                                                                          \
-    for (; i <= ngpts - 4; i += 4) {                                           \
-      for (int k = 0; k < 4; ++k)                                              \
-        _mm_storeu_pd(pwd + 2 * (i + k),                                       \
-                      pw_apply_c128(_mm_loadu_pd(cd + 2 * (int64_t)gmap[i + k]),\
-                                    0, (HAS_SC), cm, vs));                     \
-    }                                                                          \
-  } while (0)
-
-#define PW_SCATTER4_SSE2(NEG, HAS_SC)                                          \
-  do {                                                                         \
-    const __m128d vs = _mm_set1_pd(scale);                                     \
-    const __m128d cm = _mm_setr_pd(0.0, -0.0);                                 \
-    for (; i <= ngpts - 28; i += 4) {                                          \
-      for (int k = 0; k < 4; ++k)                                              \
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24 + k], 1, 3);          \
-      for (int k = 0; k < 4; ++k)                                              \
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + k],                           \
-                      pw_apply_c128(_mm_loadu_pd(pwd + 2 * (i + k)), (NEG),    \
-                                    (HAS_SC), cm, vs));                        \
-    }                                                                          \
-    for (; i <= ngpts - 4; i += 4) {                                           \
-      for (int k = 0; k < 4; ++k)                                              \
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + k],                           \
-                      pw_apply_c128(_mm_loadu_pd(pwd + 2 * (i + k)), (NEG),    \
-                                    (HAS_SC), cm, vs));                        \
-    }                                                                          \
-  } while (0)
-#endif
-
 /*******************************************************************************
  * \brief Gather 1D complex G-space coefficients from 0-based ray map:
  *          pw[i] = c[gmap[i]]  (or scale * c[gmap[i]] when has_scale != 0).
- *        Retained in C (4x-unrolled 128-bit SSE2 + T0 software prefetch).
+ *        Uses 16-byte memcpy + read prefetch (avoids split vgatherqpd).
  ******************************************************************************/
 void cp2k_pw_gather_map_c1d(const int64_t ngpts, const int *restrict gmap,
                             const double _Complex *restrict c,
@@ -103,15 +45,11 @@ void cp2k_pw_gather_map_c1d(const int64_t ngpts, const int *restrict gmap,
     return;
   const double *cd = (const double *)c;
   double *pwd = (double *)pw;
-  int64_t i = 0;
-#if defined(__SSE2__)
-  if (has_scale) {
-    PW_GATHER4_SSE2(1);
-  } else {
-    PW_GATHER4_SSE2(0);
-  }
+  for (int64_t i = 0; i < ngpts; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (i + 12 < ngpts)
+      __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 12], 0, 0);
 #endif
-  for (; i < ngpts; i++) {
     double v[2];
     memcpy(v, cd + 2 * (int64_t)gmap[i], sizeof(v));
     if (has_scale) {
@@ -125,7 +63,7 @@ void cp2k_pw_gather_map_c1d(const int64_t ngpts, const int *restrict gmap,
 /*******************************************************************************
  * \brief Scatter 1D complex G-space coefficients to 0-based ray map:
  *          c[gmap[i]] = [scale *] [CONJG(] pw[i] [)]
- *        Retained in C (4x-unrolled 128-bit SSE2 + write software prefetch).
+ *        Uses 16-byte memcpy (avoids split vscatterqpd).
  ******************************************************************************/
 void cp2k_pw_scatter_map_c1d(const int64_t ngpts, const int *restrict gmap,
                              const double _Complex *restrict pw,
@@ -135,23 +73,11 @@ void cp2k_pw_scatter_map_c1d(const int64_t ngpts, const int *restrict gmap,
     return;
   const double *pwd = (const double *)pw;
   double *cd = (double *)c;
-  int64_t i = 0;
-#if defined(__SSE2__)
-  if (!negative) {
-    if (has_scale) {
-      PW_SCATTER4_SSE2(0, 1);
-    } else {
-      PW_SCATTER4_SSE2(0, 0);
-    }
-  } else {
-    if (has_scale) {
-      PW_SCATTER4_SSE2(1, 1);
-    } else {
-      PW_SCATTER4_SSE2(1, 0);
-    }
-  }
+  for (int64_t i = 0; i < ngpts; i++) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (i + 24 < ngpts)
+      __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24], 1, 3);
 #endif
-  for (; i < ngpts; i++) {
     double v[2];
     memcpy(v, pwd + 2 * i, sizeof(v));
     if (negative)
@@ -183,20 +109,7 @@ void cp2k_rays_to_yz_tile_dp(const int64_t len, const int *restrict yz_lin,
   }
   const double *src = (const double *)rr_seg;
   double *dst = (double *)tb_plane;
-  int64_t k = 0;
-#if defined(__SSE2__)
-  for (; k <= len - 4; k += 4) {
-    const __m128d v0 = _mm_loadu_pd(src + 2 * (k + 0));
-    const __m128d v1 = _mm_loadu_pd(src + 2 * (k + 1));
-    const __m128d v2 = _mm_loadu_pd(src + 2 * (k + 2));
-    const __m128d v3 = _mm_loadu_pd(src + 2 * (k + 3));
-    _mm_storeu_pd(dst + 2 * ((int64_t)yz_lin[k + 0] - 1), v0);
-    _mm_storeu_pd(dst + 2 * ((int64_t)yz_lin[k + 1] - 1), v1);
-    _mm_storeu_pd(dst + 2 * ((int64_t)yz_lin[k + 2] - 1), v2);
-    _mm_storeu_pd(dst + 2 * ((int64_t)yz_lin[k + 3] - 1), v3);
-  }
-#endif
-  for (; k < len; k++) {
+  for (int64_t k = 0; k < len; k++) {
     memcpy(dst + 2 * ((int64_t)yz_lin[k] - 1), src + 2 * k, 2 * sizeof(double));
   }
 }
@@ -220,20 +133,7 @@ void cp2k_yz_to_rays_tile_dp(const int64_t len, const int *restrict yz_lin,
   }
   const double *src = (const double *)tb_plane;
   double *dst = (double *)rr_seg;
-  int64_t k = 0;
-#if defined(__SSE2__)
-  for (; k <= len - 4; k += 4) {
-    const __m128d v0 = _mm_loadu_pd(src + 2 * ((int64_t)yz_lin[k + 0] - 1));
-    const __m128d v1 = _mm_loadu_pd(src + 2 * ((int64_t)yz_lin[k + 1] - 1));
-    const __m128d v2 = _mm_loadu_pd(src + 2 * ((int64_t)yz_lin[k + 2] - 1));
-    const __m128d v3 = _mm_loadu_pd(src + 2 * ((int64_t)yz_lin[k + 3] - 1));
-    _mm_storeu_pd(dst + 2 * (k + 0), v0);
-    _mm_storeu_pd(dst + 2 * (k + 1), v1);
-    _mm_storeu_pd(dst + 2 * (k + 2), v2);
-    _mm_storeu_pd(dst + 2 * (k + 3), v3);
-  }
-#endif
-  for (; k < len; k++) {
+  for (int64_t k = 0; k < len; k++) {
     memcpy(dst + 2 * k, src + 2 * ((int64_t)yz_lin[k] - 1), 2 * sizeof(double));
   }
 }
