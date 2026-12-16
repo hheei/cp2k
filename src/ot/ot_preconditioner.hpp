@@ -4,7 +4,7 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  OT Subsystem — Preconditioner Cache & Dense Schulz-Hotelling Update       */
+/*  OT Subsystem — Read-Only Preconditioner Import & Application              */
 /*----------------------------------------------------------------------------*/
 #ifndef OT_PRECONDITIONER_HPP
 #define OT_PRECONDITIONER_HPP
@@ -30,6 +30,12 @@ struct cp2k_mlir_ot_precond {
 
 namespace cp2k::ot {
 
+/* Collective read-only import of a CP2K-built (ScaLAPACK/DBCSR) preconditioner
+ * into 1D row-slab operators. Every allocation stage is agreed via
+ * allreduce_land before the next exchange; the replacement is staged in a
+ * fresh std::unique_ptr and published to *handle only after all ranks
+ * succeed (atomic swap). On failure *handle is left untouched and every rank
+ * returns 0. */
 int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
                    int n_blk_rows, const int *row_blk_size, int n_ao,
                    int is_sym, int nblk_loc, const int *row_blk,
@@ -37,19 +43,6 @@ int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
                    const int *row_sz, const int *col_sz,
                    const double *const *blk_ptrs, const double *full_evals,
                    int n_occ, const double *occ_evals, double energy_gap);
-
-int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
-                     int n_blk_rows, const int *row_blk_size, int n_ao,
-                     int use_guess, double norm_convergence, int a_is_sym,
-                     int a_nblk_loc, const int *a_row_blk, const int *a_col_blk,
-                     const int *a_row_off, const int *a_col_off,
-                     const int *a_row_sz, const int *a_col_sz,
-                     const double *const *a_blk_ptrs, int x_is_sym,
-                     int x_nblk_loc, const int *x_row_blk, const int *x_col_blk,
-                     const int *x_row_off, const int *x_col_off,
-                     const int *x_row_sz, const int *x_col_sz,
-                     double *const *x_blk_ptrs);
-
 } // namespace cp2k::ot
 
 #endif /* OT_PRECONDITIONER_HPP */

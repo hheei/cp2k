@@ -16,7 +16,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 #include "cp2k_mlir_kernels_abi.h"
 
@@ -29,34 +28,17 @@ void dgemm_(const char *transa, const char *transb, const int *m, const int *n,
 void dgemv_(const char *trans, const int *m, const int *n, const double *alpha,
             const double *a, const int *lda, const double *x, const int *incx,
             const double *beta, double *y, const int *incy);
-void dsyrk_(const char *uplo, const char *trans, const int *n, const int *k,
-            const double *alpha, const double *a, const int *lda,
-            const double *beta, double *c, const int *ldc);
-void dtrsm_(const char *side, const char *uplo, const char *transa,
-            const char *diag, const int *m, const int *n, const double *alpha,
-            const double *a, const int *lda, double *b, const int *ldb);
-void dtrmm_(const char *side, const char *uplo, const char *transa,
-            const char *diag, const int *m, const int *n, const double *alpha,
-            const double *a, const int *lda, double *b, const int *ldb);
 void dsyevd_(const char *jobz, const char *uplo, const int *n, double *a,
              const int *lda, double *w, double *work, const int *lwork,
              int *iwork, const int *liwork, int *info);
 void dpotrf_(const char *uplo, const int *n, double *a, const int *lda,
              int *info);
-void dpotri_(const char *uplo, const int *n, double *a, const int *lda,
-             int *info);
 void dpotrs_(const char *uplo, const int *n, const int *nrhs, const double *a,
              const int *lda, double *b, const int *ldb, int *info);
-void dtrtri_(const char *uplo, const char *diag, const int *n, double *a,
-             const int *lda, int *info);
 void dgesdd_(const char *jobz, const int *m, const int *n, double *a,
              const int *lda, double *s, double *u, const int *ldu, double *vt,
              const int *ldvt, double *work, const int *lwork, int *iwork,
              int *info);
-void dgeev_(const char *jobvl, const char *jobvr, const int *n, double *a,
-            const int *lda, double *wr, double *wi, double *vl, const int *ldvl,
-            double *vr, const int *ldvr, double *work, const int *lwork,
-            int *info);
 }
 
 namespace cp2k::ot {
@@ -287,13 +269,19 @@ inline double qs_ot_sinc_scalar(double x) noexcept {
                                   y * (q7 + y * (q8 + y * (q9 + y * q10))))))));
 }
 
+/* cos/sin b-matrices for columns [j0, j1). Allocation-free: work must hold
+ * >= 4*k doubles (caller-owned, e.g. preallocated session scratch). */
 inline void eval_p2m_b_matrices_mlir(int k, int j0, int j1, const double *evals,
-                                     double *cosp_b, double *sinp_b) {
+                                     double *cosp_b, double *sinp_b,
+                                     double *work) noexcept {
   const int nj = j1 - j0;
   if (k <= 0 || nj <= 0)
     return;
   const size_t ku = static_cast<size_t>(k);
-  std::vector<double> s(ku), sinc_s(ku), sh(ku), ch(ku);
+  double *s = work;
+  double *sinc_s = work + ku;
+  double *sh = work + 2 * ku;
+  double *ch = work + 3 * ku;
   for (int i = 0; i < k; ++i) {
     const double sv = std::sqrt(std::max(0.0, evals[i]));
     s[i] = sv;
@@ -303,8 +291,7 @@ inline void eval_p2m_b_matrices_mlir(int k, int j0, int j1, const double *evals,
   }
 #pragma omp parallel for schedule(static) if (nj >= 32 && k >= 64)
   for (int j = j0; j < j1; ++j) {
-    ot_p2m_b_row(k, s[j], sinc_s[j], sh[j], ch[j], s.data(), sinc_s.data(),
-                 sh.data(), ch.data(),
+    ot_p2m_b_row(k, s[j], sinc_s[j], sh[j], ch[j], s, sinc_s, sh, ch,
                  cosp_b + static_cast<size_t>(j - j0) * ku,
                  sinp_b + static_cast<size_t>(j - j0) * ku);
   }

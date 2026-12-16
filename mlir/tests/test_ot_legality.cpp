@@ -392,8 +392,10 @@ int main(int argc, char **argv) {
       double s = (i < 17) ? special[i] : (0.03 * i + 0.002 * i * i);
       evals[i] = s * s;
     }
-    std::vector<double> cb(k * k), sb(k * k);
-    cp2k_mlir_ot_eval_p2m_b(k, evals.data(), cb.data(), sb.data());
+    std::vector<double> cb(k * k), sb(k * k), p2m_work(4 * k);
+    if (!cp2k_mlir_ot_eval_p2m_b(k, evals.data(), cb.data(), sb.data(),
+                                 p2m_work.data()))
+      ++failures;
     double max_cb = 0.0, max_sb = 0.0;
     for (int j = 0; j < k; ++j) {
       for (int i = 0; i < k; ++i) {
@@ -839,72 +841,84 @@ int main(int argc, char **argv) {
   }
 
   /* ---------------------------------------------------------------------- */
-  /* Test 4: Distributed 1D Ring-Pipelined Hotelling Update + Symmetrize +  */
-  /*         Zero-block-rank scatter safety                                 */
+  /* Test 4: Read-only preconditioner import (ScaLAPACK/DBCSR-built P):     */
+  /*         zero-block ranks, atomic handle swap, collective failure paths */
   /* ---------------------------------------------------------------------- */
   {
     std::vector<int> rbs = {15, 13, 19, 11, 17, 14, 16, 12, 18, 10};
-    int N = 145;
-    Mat A1 = make_spd(N, rbs, 1, 3.0, 0.5);
-    Mat A2 = make_spd(N, rbs, 1, 3.1, 0.55); /* perturbed A for warm update */
-    FakeDbcsr dA1, dA2, dX;
-    dA1.build_from_dense(A1, rbs, rbs, 1, 1, rank, nprocs);
-    dA2.build_from_dense(A2, rbs, rbs, 1, 1, rank, nprocs);
-    /* Force rank 0 to have 0 DBCSR blocks in dX when nprocs > 1 to test
-     * deadlock freedom! */
-    dX.build_from_dense(Mat(N, N, 0.0), rbs, rbs, 0, 1, rank, nprocs, true);
+    std::vector<int> rbs2 = {29, 30, 31, 25, 30}; /* same N, new blocking */
+    const int N = 145;
+    Mat A = make_spd(N, rbs, 1, 3.0, 0.5);
+    FakeDbcsr dA, dA2;
+    /* Force rank 0 to own 0 DBCSR blocks when nprocs > 1 (deadlock check). */
+    dA.build_from_dense(A, rbs, rbs, 1, 1, rank, nprocs, true);
+    dA2.build_from_dense(A, rbs2, rbs2, 0, 1, rank, nprocs, true);
+    std::vector<double> fe(N), oe(9);
+    for (int i = 0; i < N; ++i)
+      fe[i] = -1.0 + 0.05 * i;
+    for (int j = 0; j < 9; ++j)
+      oe[j] = fe[j];
+
+    auto import = [&](cp2k_mlir_ot_precond_t **h, int kind, FakeDbcsr &d,
+                      std::vector<int> &blk, const double *fev,
+                      const double *oev, int nocc) {
+      return cp2k_mlir_ot_precond_import(
+          h, f_comm, kind, static_cast<int>(blk.size()), blk.data(), N,
+          d.is_sym, static_cast<int>(d.blks.size()), d.rb.data(), d.cb.data(),
+          d.ro.data(), d.co.data(), d.rs.data(), d.cs.data(), d.cptrs.data(),
+          fev, nocc, oev, 0.2);
+    };
 
     cp2k_mlir_ot_precond_t *pc = nullptr;
-    int ok1 = cp2k_mlir_ot_hotelling_update(
-        &pc, f_comm, static_cast<int>(rbs.size()), rbs.data(), N,
-        0 /* cold start */, 1e-10, 1, static_cast<int>(dA1.blks.size()),
-        dA1.rb.data(), dA1.cb.data(), dA1.ro.data(), dA1.co.data(),
-        dA1.rs.data(), dA1.cs.data(), dA1.cptrs.data(), 0,
-        static_cast<int>(dX.blks.size()), dX.rb.data(), dX.cb.data(),
-        dX.ro.data(), dX.co.data(), dX.rs.data(), dX.cs.data(), dX.ptrs.data());
-    Mat X1 = dX.gather_to_dense(N, N, MPI_COMM_WORLD);
-    Mat XA1 = mm(X1, A1);
-    double inv_err1 = 0.0, sym_err1 = 0.0;
-    for (int j = 0; j < N; ++j) {
-      for (int i = 0; i < N; ++i) {
-        double target = (i == j) ? 1.0 : 0.0;
-        inv_err1 = std::max(inv_err1, std::abs(XA1(i, j) - target));
-        sym_err1 = std::max(sym_err1, std::abs(X1(i, j) - X1(j, i)));
-      }
-    }
-
-    /* Warm update reusing resident pc on perturbed A2! */
-    int ok2 = cp2k_mlir_ot_hotelling_update(
-        &pc, f_comm, static_cast<int>(rbs.size()), rbs.data(), N,
-        1 /* warm cached guess */, 1e-10, 1, static_cast<int>(dA2.blks.size()),
-        dA2.rb.data(), dA2.cb.data(), dA2.ro.data(), dA2.co.data(),
-        dA2.rs.data(), dA2.cs.data(), dA2.cptrs.data(), 0,
-        static_cast<int>(dX.blks.size()), dX.rb.data(), dX.cb.data(),
-        dX.ro.data(), dX.co.data(), dX.rs.data(), dX.cs.data(), dX.ptrs.data());
-    Mat X2 = dX.gather_to_dense(N, N, MPI_COMM_WORLD);
-    Mat XA2 = mm(X2, A2);
-    double inv_err2 = 0.0, sym_err2 = 0.0;
-    for (int j = 0; j < N; ++j) {
-      for (int i = 0; i < N; ++i) {
-        double target = (i == j) ? 1.0 : 0.0;
-        inv_err2 = std::max(inv_err2, std::abs(XA2(i, j) - target));
-        sym_err2 = std::max(sym_err2, std::abs(X2(i, j) - X2(j, i)));
-      }
-    }
-    if (rank == 0) {
-      std::printf("[Test 4] Hotelling (ranks=%d, r0_empty): ok=%d/%d "
-                  "inv=%.3e/%.3e sym=%.3e/%.3e %s\n",
-                  nprocs, ok1, ok2, inv_err1, inv_err2, sym_err1, sym_err2,
-                  (ok1 && ok2 && inv_err1 < 1e-9 && inv_err2 < 1e-9 &&
-                   sym_err1 < 1e-14 && sym_err2 < 1e-14)
-                      ? "PASS"
-                      : "FAIL");
-    }
-    if (!ok1 || !ok2 || inv_err1 >= 1e-9 || inv_err2 >= 1e-9 ||
-        sym_err1 >= 1e-14 || sym_err2 >= 1e-14) {
-      ++failures;
-    }
+    const int ok_single =
+        import(&pc, CP2K_MLIR_OT_PRECOND_SINGLE, dA, rbs, nullptr, nullptr, 0);
+    cp2k_mlir_ot_precond_t *const published = pc;
+    /* FULL_ALL without eigenvalues: collective failure, handle untouched. */
+    const int ok_bad_all =
+        import(&pc, CP2K_MLIR_OT_PRECOND_ALL, dA, rbs, nullptr, nullptr, 0);
+    const bool kept1 = (pc == published);
+    /* Unsupported kind: collective failure, handle untouched. */
+    const int ok_bad_kind =
+        import(&pc, CP2K_MLIR_OT_PRECOND_NONE, dA, rbs, nullptr, nullptr, 0);
+    const bool kept2 = (pc == published);
+    /* Re-import FULL_ALL on a new blocking: staged, then swapped in. */
+    const int ok_all = import(&pc, CP2K_MLIR_OT_PRECOND_ALL, dA2, rbs2,
+                              fe.data(), oe.data(), 9);
+    const bool swapped = (pc != nullptr);
     cp2k_mlir_ot_precond_destroy(&pc);
+    const bool destroyed = (pc == nullptr);
+
+    /* Allocation-free P2M ABI reports invalid arguments explicitly. */
+    std::vector<double> cb(4), sb(4), work(8);
+    const double ev2[2] = {0.1, 0.2};
+    const int p2m_ok =
+        cp2k_mlir_ot_eval_p2m_b(2, ev2, cb.data(), sb.data(), work.data());
+    const int p2m_bad =
+        cp2k_mlir_ot_eval_p2m_b(2, ev2, cb.data(), sb.data(), nullptr);
+
+    /* Ineligible session (k > 2048) is rejected identically on all ranks. */
+    std::vector<int> kbig = {4096};
+    cp2k_mlir_ot_session_t *bad_sess = cp2k_mlir_ot_session_create(
+        f_comm, 1, static_cast<int>(rbs.size()), rbs.data(), N, kbig.data(), 0,
+        5, 1, 0.15, 1e-16, 4, 0, 0);
+    const bool rejected = (bad_sess == nullptr);
+    if (bad_sess)
+      cp2k_mlir_ot_session_destroy(&bad_sess);
+
+    const bool pass = ok_single == 1 && published != nullptr &&
+                      ok_bad_all == 0 && kept1 && ok_bad_kind == 0 && kept2 &&
+                      ok_all == 1 && swapped && destroyed && p2m_ok == 1 &&
+                      p2m_bad == 0 && rejected;
+    if (rank == 0) {
+      std::printf("[Test 4] Precond import (ranks=%d, r0_empty): single=%d "
+                  "bad_all=%d bad_kind=%d all=%d kept=%d/%d p2m=%d/%d "
+                  "reject=%d %s\n",
+                  nprocs, ok_single, ok_bad_all, ok_bad_kind, ok_all,
+                  kept1 ? 1 : 0, kept2 ? 1 : 0, p2m_ok, p2m_bad,
+                  rejected ? 1 : 0, pass ? "PASS" : "FAIL");
+    }
+    if (!pass)
+      ++failures;
   }
 
   int tot_fail = 0;

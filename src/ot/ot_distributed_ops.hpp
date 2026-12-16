@@ -5,8 +5,9 @@
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
 /*  OT Subsystem — Distributed 1D Row-Slab Matrix Operators & Communication   */
-/*  Decoupled from OT physics: partitioning, DBCSR import/scatter, adaptive   */
-/*  dense/BSR SpMM, ring-pipelined dense GEMM, symmetrization, and Arnoldi.   */
+/*  Decoupled from OT physics: block-aligned 1D row partitioning, collective- */
+/*  validated DBCSR import, and adaptive dense/BSR SpMM. Dense N x N inverses */
+/*  are built by CP2K's ScaLAPACK/DBCSR solvers and only imported read-only.  */
 /*----------------------------------------------------------------------------*/
 #ifndef OT_DISTRIBUTED_OPS_HPP
 #define OT_DISTRIBUTED_OPS_HPP
@@ -14,11 +15,24 @@
 #include "../common/cp2k_hpc_mpi.hpp"
 #include "../common/cp2k_hpc_runtime.hpp"
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace cp2k::ot {
+
+/* Checked non-negative int64 count arithmetic for heap and MPI sizing: block
+ * metadata counts (4 ints per block) overflow int32 beyond 2^29 blocks. */
+inline bool checked_mul(int64_t a, int64_t b, int64_t &out) noexcept {
+  return !__builtin_mul_overflow(a, b, &out) && out >= 0;
+}
+inline bool checked_add(int64_t a, int64_t b, int64_t &out) noexcept {
+  return !__builtin_add_overflow(a, b, &out) && out >= 0;
+}
+inline bool fits_mpi_count(int64_t v) noexcept {
+  return v >= 0 && v <= static_cast<int64_t>(INT_MAX);
+}
 
 /* 1D block-row partition aligned to DBCSR atom-block boundaries. */
 struct RowPartition {
@@ -103,6 +117,9 @@ struct RowSlabOp {
   void release_import_plan() noexcept;
   void reset() noexcept;
 
+  /* Collective: every rank returns the same value. Rank-local allocation or
+   * count-overflow failures are agreed via allreduce_land before any MPI
+   * exchange, so no rank can skip a collective its peers entered. */
   bool import_dbcsr(const RowPartition &part, int is_sym, int transpose_in,
                     int force_dense, int nblk_loc, const int *row_blk,
                     const int *col_blk, const int *row_off, const int *col_off,
@@ -115,63 +132,12 @@ struct RowSlabOp {
                 double *y_loc) const;
 };
 
-/* Exact norms of residual R = I - T for distributed 1D row-slab T. */
-struct ResidualNorms {
-  double frob = 0.0;     /* ||I - T||_F */
-  double inf_norm = 0.0; /* ||I - T||_inf = max_i sum_j |R_ij| */
-  double one_norm = 0.0; /* ||I - T||_1   = max_j sum_i |R_ij| */
-  double max_elem = 0.0; /* max_{i,j} |R_ij| */
-  double cert_spectral_ub =
-      0.0; /* min(||R||_F, sqrt(||R||_1 ||R||_inf)) >= ||R||_2 */
-};
-
-/* Certified extremal spectrum summary from distributed 1D Arnoldi on T. */
-struct ArnoldiSpectrum {
-  double min_ev = 0.0;    /* min Re(theta_i) */
-  double max_ev = 0.0;    /* max Re(theta_i) */
-  double max_ev_ub = 0.0; /* certified upper bound <= min(||T||_inf, ||T||_F) */
-  double max_imag = 0.0;  /* max |Im(theta_i)| */
-  double max_ritz_res =
-      0.0; /* ||T u_max - theta_max u_max||_2 = h_{m+1,m}|e_m^T y| */
-  double min_ritz_res = 0.0; /* ||T u_min - theta_min u_min||_2 */
-  double inf_norm = 0.0;     /* ||T||_inf */
-  double frob_norm = 0.0;    /* ||T||_F */
-  int steps = 0;
-  bool valid = false;
-};
-
-/* Ring-pipelined 1D row-slab dense matmul: C_loc = A_loc @ B_loc. */
-bool ring_dense_matmul(const RowPartition &part, const double *a_loc,
-                       const double *b_loc, double *c_loc,
-                       cp2k::hpc::AlignedBuf<double> &ring_buf);
-
-/* Compute exact unconditional norms of residual R = I - T in one pass. */
-ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc);
-
-/* Symmetrize 1D row-slab dense matrix: X_loc <- 0.5 * (X_loc + X_loc^T). */
-bool symmetrize_1d_row_slab(const RowPartition &part, double *x_loc);
-
-/* Distributed Arnoldi extremal eigenvalue estimator with Ritz residual bounds.
- */
-ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
-                                    const double *t_loc);
-
-/* Distributed 1D row-slab exact SPD Cholesky inversion: X_loc = A^{-1}.
- * Overwrites a_loc in place with L^{-1}; returns false if A is not SPD. */
-bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc);
-
-/* Import rectangular [N_ao x k] DBCSR local blocks into 1D row-slab dst_loc. */
+/* Import rectangular [N_ao x k] DBCSR local blocks into 1D row-slab dst_loc.
+ * Collective with the same agreed-failure contract as import_dbcsr. */
 bool import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
                           const int *row_off, const int *col_off,
                           const int *row_sz, const int *col_sz,
                           const double *const *blk_ptrs, double *dst_loc);
-
-/* Scatter 1D row-slab dense [my_nrows x N_ao] matrix back into DBCSR blocks. */
-bool scatter_slab_to_dbcsr_blocks(const RowPartition &part, const double *xl,
-                                  int x_nblk_loc, const int *x_row_blk,
-                                  const int *x_row_off, const int *x_col_off,
-                                  const int *x_row_sz, const int *x_col_sz,
-                                  double *const *x_blk_ptrs);
 
 } // namespace cp2k::ot
 

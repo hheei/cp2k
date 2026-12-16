@@ -44,8 +44,7 @@ MODULE preconditioner_solvers
    USE kinds,                           ONLY: dp
    USE message_passing,                 ONLY: mp_para_env_type
    USE preconditioner_types,            ONLY: preconditioner_type
-   USE qs_ot_mlir,                      ONLY: ot_mlir_hotelling_update,&
-                                              ot_mlir_precond_invalidate
+   USE qs_ot_mlir,                      ONLY: ot_mlir_precond_invalidate
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -225,7 +224,6 @@ CONTAINS
 
       INTEGER                                            :: handle
       LOGICAL                                            :: use_guess
-      LOGICAL                                            :: mlir_handled
       REAL(KIND=dp)                                      :: filter_eps
 
       CALL timeset(routineN, handle)
@@ -248,20 +246,13 @@ CONTAINS
       ! Try to get a reasonbale guess for the filtering threshold
       filter_eps = 1.0_dp/preconditioner_env%condition_num*0.1_dp
 
-      mlir_handled = .FALSE.
-      IF (use_guess) THEN
-         CALL ot_mlir_hotelling_update(preconditioner_env, preconditioner_env%sparse_matrix, &
-                                       preconditioner_env%dbcsr_matrix, use_guess, 0.4_dp, &
-                                       mlir_handled)
-      END IF
-      IF (.NOT. mlir_handled) THEN
-         CALL ot_mlir_precond_invalidate(preconditioner_env)
+      ! The resident OT session re-imports the DBCSR-built inverse read-only on next use
+      CALL ot_mlir_precond_invalidate(preconditioner_env)
       ! Aggressive filtering on the initial guess is needed to avoid fill ins and retain sparsity
       CALL dbcsr_filter(preconditioner_env%dbcsr_matrix, filter_eps*100.0_dp)
       ! We don't need a high accuracy for the inverse so 0.4 is reasonable for convergence
       CALL invert_Hotelling(preconditioner_env%dbcsr_matrix, preconditioner_env%sparse_matrix, filter_eps*10.0_dp, &
                             use_inv_as_guess=use_guess, norm_convergence=0.4_dp, filter_eps=filter_eps)
-      END IF
 
       CALL timestop(handle)
 

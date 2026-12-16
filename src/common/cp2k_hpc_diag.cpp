@@ -229,16 +229,11 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
                   static_cast<unsigned long long>(pw_rx));
     }
 
-    const uint64_t ot_s = d.ot_schulz_calls.load(std::memory_order_relaxed);
-    const uint64_t ot_c = d.ot_cholesky_calls.load(std::memory_order_relaxed);
     const uint64_t ot_p = d.ot_diis_pulay_calls.load(std::memory_order_relaxed);
     const uint64_t ot_q =
         d.ot_diis_qr_fallbacks.load(std::memory_order_relaxed);
-    if (ot_s + ot_c + ot_p + ot_q > 0) {
-      out.appendf("MLIR|   OT solvers     : Schulz=%llu  Cholesky=%llu  "
-                  "Pulay-DIIS=%llu  QR-DIIS-fb=%llu\n",
-                  static_cast<unsigned long long>(ot_s),
-                  static_cast<unsigned long long>(ot_c),
+    if (ot_p + ot_q > 0) {
+      out.appendf("MLIR|   OT solvers     : Pulay-DIIS=%llu  QR-DIIS-fb=%llu\n",
                   static_cast<unsigned long long>(ot_p),
                   static_cast<unsigned long long>(ot_q));
     }

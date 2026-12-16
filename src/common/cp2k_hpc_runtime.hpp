@@ -218,8 +218,6 @@ struct RuntimeDiag {
   std::atomic<uint64_t> pw_full_calls{0};
   std::atomic<uint64_t> pw_ray_xc_calls{0};
 
-  std::atomic<uint64_t> ot_schulz_calls{0};
-  std::atomic<uint64_t> ot_cholesky_calls{0};
   std::atomic<uint64_t> ot_diis_pulay_calls{0};
   std::atomic<uint64_t> ot_diis_qr_fallbacks{0};
 
@@ -276,8 +274,6 @@ struct RuntimeDiag {
     pw_half_calls.store(0, std::memory_order_relaxed);
     pw_full_calls.store(0, std::memory_order_relaxed);
     pw_ray_xc_calls.store(0, std::memory_order_relaxed);
-    ot_schulz_calls.store(0, std::memory_order_relaxed);
-    ot_cholesky_calls.store(0, std::memory_order_relaxed);
     ot_diis_pulay_calls.store(0, std::memory_order_relaxed);
     ot_diis_qr_fallbacks.store(0, std::memory_order_relaxed);
     xc_pbe_calls.store(0, std::memory_order_relaxed);

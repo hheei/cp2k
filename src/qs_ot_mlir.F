@@ -11,7 +11,7 @@
 MODULE qs_ot_mlir
    USE cp_array_utils,                  ONLY: cp_1d_r_p_type
    USE cp_dbcsr_api,                    ONLY: &
-        dbcsr_get_info, dbcsr_get_num_blocks, dbcsr_get_occupation, dbcsr_iterator_blocks_left, &
+        dbcsr_get_info, dbcsr_get_num_blocks, dbcsr_iterator_blocks_left, &
         dbcsr_iterator_next_block, dbcsr_iterator_start, dbcsr_iterator_stop, dbcsr_iterator_type, &
         dbcsr_p_type, dbcsr_type, dbcsr_type_no_symmetry, dbcsr_type_symmetric
    USE cp_dbcsr_contrib,                ONLY: dbcsr_reserve_all_blocks
@@ -46,10 +46,10 @@ MODULE qs_ot_mlir
 
    PUBLIC :: ot_mlir_precond_invalidate
    PUBLIC :: ot_mlir_precond_ensure
-   PUBLIC :: ot_mlir_hotelling_update
    PUBLIC :: ot_mlir_session_init
    PUBLIC :: ot_mlir_session_set_active
    PUBLIC :: ot_mlir_session_is_active
+   PUBLIC :: ot_mlir_session_dm_resident
    PUBLIC :: ot_mlir_session_sync_preconds
    PUBLIC :: ot_mlir_calc_hc
    PUBLIC :: ot_mlir_compute_derivative
@@ -73,16 +73,6 @@ MODULE qs_ot_mlir
    END TYPE dbcsr_blocks_t
 
    INTERFACE
-      FUNCTION cp2k_mlir_ot_hotelling_enabled() RESULT(res) BIND(C, name="cp2k_mlir_ot_hotelling_enabled")
-         IMPORT :: C_INT
-         INTEGER(C_INT) :: res
-      END FUNCTION cp2k_mlir_ot_hotelling_enabled
-
-      FUNCTION cp2k_mlir_ot_dm_enabled() RESULT(res) BIND(C, name="cp2k_mlir_ot_dm_enabled")
-         IMPORT :: C_INT
-         INTEGER(C_INT) :: res
-      END FUNCTION cp2k_mlir_ot_dm_enabled
-
       SUBROUTINE cp2k_mlir_ot_precond_destroy(handle) BIND(C, name="cp2k_mlir_ot_precond_destroy")
          IMPORT :: C_PTR
          TYPE(C_PTR), INTENT(INOUT) :: handle
@@ -103,28 +93,6 @@ MODULE qs_ot_mlir
          REAL(C_DOUBLE), VALUE             :: energy_gap
          INTEGER(C_INT)                    :: res
       END FUNCTION cp2k_mlir_ot_precond_import
-
-      FUNCTION cp2k_mlir_ot_hotelling_update(handle, f_comm, n_blk_rows, row_blk_size, n_ao, &
-                                             use_guess, norm_convergence, a_is_sym, a_nblk_loc, &
-                                             a_row_blk, a_col_blk, a_row_off, a_col_off, a_row_sz, &
-                                             a_col_sz, a_blk_ptrs, x_is_sym, x_nblk_loc, x_row_blk, &
-                                             x_col_blk, x_row_off, x_col_off, x_row_sz, x_col_sz, &
-                                             x_blk_ptrs) RESULT(res) &
-         BIND(C, name="cp2k_mlir_ot_hotelling_update")
-         IMPORT :: C_DOUBLE, C_INT, C_PTR
-         TYPE(C_PTR), INTENT(INOUT)        :: handle
-         INTEGER(C_INT), VALUE             :: f_comm, n_blk_rows, n_ao, use_guess
-         INTEGER(C_INT), VALUE             :: a_is_sym, a_nblk_loc, x_is_sym, x_nblk_loc
-         REAL(C_DOUBLE), VALUE             :: norm_convergence
-         INTEGER(C_INT), INTENT(IN)        :: row_blk_size(*)
-         INTEGER(C_INT), INTENT(IN)        :: a_row_blk(*), a_col_blk(*), a_row_off(*), a_col_off(*)
-         INTEGER(C_INT), INTENT(IN)        :: a_row_sz(*), a_col_sz(*)
-         TYPE(C_PTR), INTENT(IN)           :: a_blk_ptrs(*)
-         INTEGER(C_INT), INTENT(IN)        :: x_row_blk(*), x_col_blk(*), x_row_off(*), x_col_off(*)
-         INTEGER(C_INT), INTENT(IN)        :: x_row_sz(*), x_col_sz(*)
-         TYPE(C_PTR), INTENT(IN)           :: x_blk_ptrs(*)
-         INTEGER(C_INT)                    :: res
-      END FUNCTION cp2k_mlir_ot_hotelling_update
 
       FUNCTION cp2k_mlir_ot_session_create(f_comm, nspin, n_blk_rows, row_blk_size, n_ao, &
                                            k_per_spin, ot_method_id, diis_m, safer_diis, ds_min, &
@@ -188,6 +156,13 @@ MODULE qs_ot_mlir
          TYPE(C_PTR), VALUE :: session
          INTEGER(C_INT)     :: res
       END FUNCTION cp2k_mlir_ot_session_is_active
+
+      FUNCTION cp2k_mlir_ot_session_dm_resident(session) RESULT(res) &
+         BIND(C, name="cp2k_mlir_ot_session_dm_resident")
+         IMPORT :: C_INT, C_PTR
+         TYPE(C_PTR), VALUE :: session
+         INTEGER(C_INT)     :: res
+      END FUNCTION cp2k_mlir_ot_session_dm_resident
 
       FUNCTION cp2k_mlir_ot_calc_hc(session, ispin, is_sym, nblk_loc, row_blk, col_blk, row_off, &
                                     col_off, row_sz, col_sz, blk_ptrs) RESULT(res) &
@@ -458,7 +433,7 @@ CONTAINS
 
       ok = .FALSE.
 
-      ! Already populated (e.g. from prior step or from ot_mlir_hotelling_update)
+      ! Already populated from a prior step (invalidated whenever CP2K rebuilds P)
       IF (C_ASSOCIATED(preconditioner_env%mlir_ot_precond)) THEN
          ok = .TRUE.
          RETURN
@@ -519,64 +494,6 @@ CONTAINS
       CALL release_dbcsr_blocks(blks)
       CALL timestop(handle)
    END SUBROUTINE ot_mlir_precond_ensure
-
-! **************************************************************************************************
-!> \brief 1D row-slab ring-pipelined BLAS3 Hotelling inverse update for make_inverse_update.
-! **************************************************************************************************
-   SUBROUTINE ot_mlir_hotelling_update(preconditioner_env, matrix_a, matrix_x, use_guess, &
-                                       norm_convergence, handled)
-      TYPE(preconditioner_type), INTENT(INOUT)           :: preconditioner_env
-      TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix_a
-      TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix_x
-      LOGICAL, INTENT(IN)                                :: use_guess
-      REAL(KIND=dp), INTENT(IN)                          :: norm_convergence
-      LOGICAL, INTENT(OUT)                               :: handled
-
-      INTEGER                                            :: en_int, handle, nao, nbr
-      INTEGER(C_INT)                                     :: f_comm, res, ug_c
-      INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: rbs_c
-      INTEGER, DIMENSION(:), POINTER                     :: rbs
-      LOGICAL                                            :: ok_a, ok_x
-      REAL(KIND=dp)                                      :: occ_a
-      TYPE(dbcsr_blocks_t)                               :: a_blks, x_blks
-      TYPE(mp_comm_type)                                 :: mp_comm
-
-      handled = .FALSE.
-      IF (.NOT. use_guess) RETURN
-
-      CALL dbcsr_get_info(matrix_a, nblkrows_total=nbr, nfullrows_total=nao, &
-                          row_blk_size=rbs, group=mp_comm)
-      en_int = MERGE(1, 0, cp2k_mlir_ot_hotelling_enabled() /= 0_C_INT)
-      CALL mp_comm%min(en_int)
-      IF (en_int == 0) RETURN
-      IF (nao <= 0 .OR. nao > 12288) RETURN
-      occ_a = dbcsr_get_occupation(matrix_a)
-      IF (occ_a < 0.15_dp) RETURN
-      ! Require existing blocks in matrix_x so scatter-back keeps DBCSR consistent
-      IF (dbcsr_get_occupation(matrix_x) <= 0.0_dp) RETURN
-
-      CALL timeset("ot_mlir_hotelling_update", handle)
-      f_comm = INT(mp_comm%get_handle(), C_INT)
-      ALLOCATE (rbs_c(nbr))
-      rbs_c(:) = INT(rbs(1:nbr), C_INT)
-
-      CALL extract_dbcsr_blocks(matrix_a, a_blks, ok_a)
-      CALL extract_dbcsr_blocks(matrix_x, x_blks, ok_x)
-      IF (ok_a .AND. ok_x) THEN
-         ug_c = 1_C_INT
-         res = cp2k_mlir_ot_hotelling_update( &
-               preconditioner_env%mlir_ot_precond, f_comm, INT(nbr, C_INT), rbs_c, &
-               INT(nao, C_INT), ug_c, REAL(norm_convergence, C_DOUBLE), &
-               a_blks%is_sym, a_blks%nblk, a_blks%rb, a_blks%cb, a_blks%ro, a_blks%co, &
-               a_blks%rs, a_blks%cs, a_blks%ptrs, &
-               x_blks%is_sym, x_blks%nblk, x_blks%rb, x_blks%cb, x_blks%ro, x_blks%co, &
-               x_blks%rs, x_blks%cs, x_blks%ptrs)
-         handled = (res /= 0_C_INT)
-      END IF
-      CALL release_dbcsr_blocks(a_blks)
-      CALL release_dbcsr_blocks(x_blks)
-      CALL timestop(handle)
-   END SUBROUTINE ot_mlir_hotelling_update
 
 ! **************************************************************************************************
 !> \brief Create & initialize persistent multi-spin OT session (called in ot_scf_init).
@@ -722,6 +639,20 @@ CONTAINS
    END FUNCTION ot_mlir_session_is_active
 
 ! **************************************************************************************************
+!> \brief Whether the active session builds the density matrix from resident orbitals.
+!>        Fixed collectively at session creation (CP2K_MLIR_OT_DM), never changed mid-SCF.
+! **************************************************************************************************
+   FUNCTION ot_mlir_session_dm_resident(qs_ot_env) RESULT(res)
+      TYPE(qs_ot_type), INTENT(IN)                       :: qs_ot_env
+      LOGICAL                                            :: res
+
+      res = .FALSE.
+      IF (ot_mlir_session_is_active(qs_ot_env)) THEN
+         res = (cp2k_mlir_ot_session_dm_resident(qs_ot_env%mlir_ot_session) /= 0_C_INT)
+      END IF
+   END FUNCTION ot_mlir_session_dm_resident
+
+! **************************************************************************************************
 !> \brief Ensure and attach all spin preconditioner caches to the persistent OT session.
 ! **************************************************************************************************
    SUBROUTINE ot_mlir_session_sync_preconds(qs_ot_env, mos, ok)
@@ -729,9 +660,11 @@ CONTAINS
       TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
       LOGICAL, INTENT(OUT)                               :: ok
 
-      INTEGER                                            :: ispin, k, nspin
+      INTEGER                                            :: ispin, k, nspin, ok_int
       LOGICAL                                            :: pc_ok
       TYPE(C_PTR)                                        :: sess
+      TYPE(dbcsr_type), POINTER                          :: mo_coeff
+      TYPE(mp_comm_type)                                 :: mp_comm
 
       ok = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
@@ -745,7 +678,7 @@ CONTAINS
             CALL ot_mlir_precond_ensure(qs_ot_env(ispin)%preconditioner, k, pc_ok)
             IF (.NOT. pc_ok) THEN
                ok = .FALSE.
-               RETURN
+               EXIT
             END IF
             CALL cp2k_mlir_ot_session_set_precond(sess, INT(ispin - 1, C_INT), &
                                                   qs_ot_env(ispin)%preconditioner%mlir_ot_precond)
@@ -753,6 +686,13 @@ CONTAINS
             CALL cp2k_mlir_ot_session_set_precond(sess, INT(ispin - 1, C_INT), C_NULL_PTR)
          END IF
       END DO
+      ! Resident-session eligibility is decided collectively here, before any resident state mutates.
+      CALL get_mo_set(mo_set=mos(1), mo_coeff_b=mo_coeff)
+      CPASSERT(ASSOCIATED(mo_coeff))
+      CALL dbcsr_get_info(mo_coeff, group=mp_comm)
+      ok_int = MERGE(1, 0, ok)
+      CALL mp_comm%min(ok_int)
+      ok = (ok_int == 1)
    END SUBROUTINE ot_mlir_session_sync_preconds
 
 ! **************************************************************************************************
@@ -1000,27 +940,21 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(INOUT)                    :: density_matrix
       LOGICAL, INTENT(OUT)                               :: handled
 
-      INTEGER                                            :: en_int, handle
+      INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: res, unif_c
       LOGICAL                                            :: ok
       TYPE(dbcsr_blocks_t)                               :: blks
-      TYPE(mp_comm_type)                                 :: mp_comm
 
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
-      IF (.NOT. ot_mlir_session_is_active(qs_ot_env(1))) RETURN
+      IF (.NOT. ot_mlir_session_dm_resident(qs_ot_env(1))) RETURN
       IF (ispin < 1 .OR. ispin > SIZE(qs_ot_env)) RETURN
       IF (.NOT. ASSOCIATED(mo_set%occupation_numbers)) RETURN
-      CALL dbcsr_get_info(density_matrix, group=mp_comm)
-      en_int = MERGE(1, 0, cp2k_mlir_ot_dm_enabled() /= 0_C_INT)
-      CALL mp_comm%min(en_int)
-      IF (en_int == 0) RETURN
 
       CALL timeset("ot_mlir_compute_dm", handle)
+      ! extract_dbcsr_blocks agrees ok across ranks; the C++ result is collective as well.
       CALL extract_dbcsr_blocks(density_matrix, blks, ok)
-      en_int = MERGE(1, 0, ok)
-      CALL mp_comm%min(en_int)
-      IF (en_int == 1) THEN
+      IF (ok) THEN
          unif_c = MERGE(1_C_INT, 0_C_INT, &
                         mo_set%uniform_occupation .AND. (mo_set%homo == mo_set%nmo))
          res = cp2k_mlir_ot_compute_dm(qs_ot_env(1)%mlir_ot_session, INT(ispin - 1, C_INT), &

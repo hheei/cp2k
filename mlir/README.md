@@ -59,7 +59,7 @@ For HPC clusters and cross-compilation target selection, see [toolchain/README.m
 Single binary, no rebuild required (`1` = enabled by default when built with `-DCP2K_USE_MLIR=ON`, `0` = native CP2K fallback):
 
 - `CP2K_MLIR_CORE=0|1`: Core pseudopotentials (8-wide MLIR + C++20 `Vec8` Obara–Saika PPL and factorized PPNL forces)
-- `CP2K_MLIR_OT=0|1`: Persistent 1D row-slab SCF/OT/preconditioner engine (`CP2K_MLIR_OT_HOTELLING=0|1`, `CP2K_MLIR_OT_DM=0|1`)
+- `CP2K_MLIR_OT=0|1`: Persistent 1D row-slab SCF/OT engine with read-only preconditioner import (`CP2K_MLIR_OT_DM=0|1`, fixed at session creation)
 - `CP2K_MLIR_PW=0|1`: Distributed FFT/PW pipeline, Half-Z R2C/C2R ray-space RKS XC grad/div, and fast `pw_axpy` (`CP2K_MLIR_PW_HALF=0|1`, `CP2K_MLIR_PW_RAY_XC=0|1`, `CP2K_MLIR_PW_RSPW=0|1`)
 - `CP2K_MLIR_GRID=0|1|7|11|12|14`: Realspace Grid collocate/integrate pipeline (`1`=`7` enables all stages)
 - `CP2K_MLIR_XC=0|1`: GPW XC GGA real-space/G-space, MLIR LibXC (`LDA_C_PW`, `GGA_X_OPTB86B_VDW`), and built-in PBE RKS/UKS

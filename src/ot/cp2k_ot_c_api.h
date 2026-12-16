@@ -15,10 +15,6 @@
 extern "C" {
 #endif
 
-/* Runtime feature toggles (0 = disabled/fallback, 1 = enabled). */
-int cp2k_mlir_ot_hotelling_enabled(void);
-int cp2k_mlir_ot_dm_enabled(void);
-
 /* Preconditioner types matching CP2K input_constants. */
 enum cp2k_mlir_ot_precond_kind {
   CP2K_MLIR_OT_PRECOND_NONE = 0,
@@ -32,11 +28,13 @@ typedef struct cp2k_mlir_ot_precond cp2k_mlir_ot_precond_t;
 typedef struct cp2k_mlir_ot_session cp2k_mlir_ot_session_t;
 
 /*----------------------------------------------------------------------------*/
-/* Preconditioner Cache Lifecycle & Hotelling Update                          */
+/* Read-Only Preconditioner Import (P is built by CP2K ScaLAPACK/DBCSR)      */
 /*----------------------------------------------------------------------------*/
 
 void cp2k_mlir_ot_precond_destroy(cp2k_mlir_ot_precond_t **handle);
 
+/* Collective. Returns the same status on every rank; *handle is replaced
+ * atomically only on success and left untouched on failure. */
 int cp2k_mlir_ot_precond_import(
     cp2k_mlir_ot_precond_t **handle, int f_comm, int kind, int n_blk_rows,
     const int *row_blk_size, int n_ao, int is_sym, int nblk_loc,
@@ -45,20 +43,15 @@ int cp2k_mlir_ot_precond_import(
     const double *const *blk_ptrs, const double *full_evals, int n_occ,
     const double *occ_evals, double energy_gap);
 
-int cp2k_mlir_ot_hotelling_update(
-    cp2k_mlir_ot_precond_t **handle, int f_comm, int n_blk_rows,
-    const int *row_blk_size, int n_ao, int use_guess, double norm_convergence,
-    int a_is_sym, int a_nblk_loc, const int *a_row_blk, const int *a_col_blk,
-    const int *a_row_off, const int *a_col_off, const int *a_row_sz,
-    const int *a_col_sz, const double *const *a_blk_ptrs, int x_is_sym,
-    int x_nblk_loc, const int *x_row_blk, const int *x_col_blk,
-    const int *x_row_off, const int *x_col_off, const int *x_row_sz,
-    const int *x_col_sz, double *const *x_blk_ptrs);
-
 /*----------------------------------------------------------------------------*/
 /* Persistent SCF / OT Group Session Lifecycle                                */
 /*----------------------------------------------------------------------------*/
 
+/* Collective. Preallocates every per-spin and session scratch buffer used by
+ * the inner SCF operators (zero heap allocation in steady-state SCF steps)
+ * and agrees success via allreduce_land before publishing the session; also
+ * fixes the resident density-matrix mode (CP2K_MLIR_OT_DM) collectively.
+ * Returns NULL on every rank on failure. */
 cp2k_mlir_ot_session_t *cp2k_mlir_ot_session_create(
     int f_comm, int nspin, int n_blk_rows, const int *row_blk_size, int n_ao,
     const int *k_per_spin, int ot_method_id, int diis_m, int safer_diis,
@@ -87,6 +80,9 @@ void cp2k_mlir_ot_session_set_precond(cp2k_mlir_ot_session_t *session,
 void cp2k_mlir_ot_session_set_active(cp2k_mlir_ot_session_t *session,
                                      int active);
 int cp2k_mlir_ot_session_is_active(const cp2k_mlir_ot_session_t *session);
+/* 1 if compute_dm builds the density matrix from resident orbitals (fixed at
+ * session creation); 0 if the caller must sync orbitals and use DBCSR. */
+int cp2k_mlir_ot_session_dm_resident(const cp2k_mlir_ot_session_t *session);
 
 /*----------------------------------------------------------------------------*/
 /* Inner SCF Step Operators                                                   */
@@ -146,8 +142,10 @@ int cp2k_mlir_ot_sync_hc_to_dbcsr(cp2k_mlir_ot_session_t *session, int ispin,
                                   const int *col_off, const int *row_sz,
                                   const int *col_sz, double *const *blk_ptrs);
 
-void cp2k_mlir_ot_eval_p2m_b(int k, const double *evals, double *cosp_b,
-                             double *sinp_b);
+/* Allocation-free: work must hold >= 4*k doubles. Returns 1 on success and
+ * 0 (outputs untouched) on invalid arguments. */
+int cp2k_mlir_ot_eval_p2m_b(int k, const double *evals, double *cosp_b,
+                            double *sinp_b, double *work);
 
 #ifdef __cplusplus
 }

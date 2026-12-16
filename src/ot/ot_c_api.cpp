@@ -13,17 +13,12 @@
 
 #include <algorithm>
 #include <memory>
-#include <new>
 
 namespace {
-cp2k::hpc::CachedEnvFlag g_hotelling_enabled{"CP2K_MLIR_OT_HOTELLING", 1};
 cp2k::hpc::CachedEnvFlag g_dm_enabled{"CP2K_MLIR_OT_DM", 1};
 } // namespace
 
 extern "C" {
-
-int cp2k_mlir_ot_hotelling_enabled(void) { return g_hotelling_enabled.get(); }
-int cp2k_mlir_ot_dm_enabled(void) { return g_dm_enabled.get(); }
 
 void cp2k_mlir_ot_precond_destroy(cp2k_mlir_ot_precond_t **handle) {
   if (handle && *handle) {
@@ -49,29 +44,6 @@ int cp2k_mlir_ot_precond_import(
   }
 }
 
-int cp2k_mlir_ot_hotelling_update(
-    cp2k_mlir_ot_precond_t **handle, int f_comm, int n_blk_rows,
-    const int *row_blk_size, int n_ao, int use_guess, double norm_convergence,
-    int a_is_sym, int a_nblk_loc, const int *a_row_blk, const int *a_col_blk,
-    const int *a_row_off, const int *a_col_off, const int *a_row_sz,
-    const int *a_col_sz, const double *const *a_blk_ptrs, int x_is_sym,
-    int x_nblk_loc, const int *x_row_blk, const int *x_col_blk,
-    const int *x_row_off, const int *x_col_off, const int *x_row_sz,
-    const int *x_col_sz, double *const *x_blk_ptrs) {
-  if (!g_hotelling_enabled.enabled())
-    return 0;
-  try {
-    return cp2k::ot::hotelling_update(
-        handle, f_comm, n_blk_rows, row_blk_size, n_ao, use_guess,
-        norm_convergence, a_is_sym, a_nblk_loc, a_row_blk, a_col_blk, a_row_off,
-        a_col_off, a_row_sz, a_col_sz, a_blk_ptrs, x_is_sym, x_nblk_loc,
-        x_row_blk, x_col_blk, x_row_off, x_col_off, x_row_sz, x_col_sz,
-        x_blk_ptrs);
-  } catch (...) {
-    return 0;
-  }
-}
-
 cp2k_mlir_ot_session_t *cp2k_mlir_ot_session_create(
     int f_comm, int nspin, int n_blk_rows, const int *row_blk_size, int n_ao,
     const int *k_per_spin, int ot_method_id, int diis_m, int safer_diis,
@@ -85,14 +57,18 @@ cp2k_mlir_ot_session_t *cp2k_mlir_ot_session_create(
       return nullptr;
     k_max = std::max(k_max, k_per_spin[s]);
   }
-  if (static_cast<size_t>(n_ao) * k_max > 32ULL * 1024ULL * 1024ULL)
+  if (static_cast<size_t>(n_ao) * k_max > 32ULL * 1024ULL * 1024ULL ||
+      diis_m < 0)
     return nullptr;
 
+  /* All argument checks above use replicated inputs, so every rank reaches
+   * this point together; allocation success is agreed before publication. */
+  cp2k::hpc::MpiComm comm;
+  comm.init(f_comm);
+  std::unique_ptr<cp2k_mlir_ot_session> sess;
+  int ok = 1;
   try {
-    std::unique_ptr<cp2k_mlir_ot_session> sess(
-        new (std::nothrow) cp2k_mlir_ot_session());
-    if (!sess)
-      return nullptr;
+    sess = std::make_unique<cp2k_mlir_ot_session>();
     sess->part.init(f_comm, n_blk_rows, row_blk_size, n_ao);
     sess->nspin = nspin;
     sess->ot_method_id = ot_method_id;
@@ -103,20 +79,29 @@ cp2k_mlir_ot_session_t *cp2k_mlir_ot_session_create(
     sess->max_taylor = max_taylor;
     sess->has_unit_metric = (has_unit_metric != 0);
     sess->occupation_precond = (occupation_precond != 0);
-    if (!sess->full_buf.ensure(static_cast<size_t>(n_ao) * k_max))
-      return nullptr;
-    sess->spins.resize(static_cast<size_t>(nspin));
+    sess->dm_resident = g_dm_enabled.enabled();
     const bool use_dx = (ot_method_id == 1 || ot_method_id == 2);
     const bool use_gx_old = (ot_method_id == 1);
-    for (int s = 0; s < nspin; ++s) {
-      if (!sess->spins[s].allocate(sess->part, k_per_spin[s], sess->diis_m,
-                                   use_dx, use_gx_old))
-        return nullptr;
+    if (!sess->full_buf.allocate(static_cast<size_t>(n_ao) * k_max)) {
+      ok = 0;
+    } else {
+      sess->spins.resize(static_cast<size_t>(nspin));
+      for (int s = 0; s < nspin && ok; ++s) {
+        if (!sess->spins[s].allocate(sess->part, k_per_spin[s], sess->diis_m,
+                                     use_dx, use_gx_old))
+          ok = 0;
+      }
+      if (ok && !sess->allocate_scratch())
+        ok = 0;
     }
-    return sess.release();
   } catch (...) {
-    return nullptr;
+    ok = 0;
   }
+  if (!comm.allreduce_land(ok))
+    return nullptr;
+  /* Resident DM strips exist only where enabled: agree on the common mode. */
+  sess->dm_resident = (comm.allreduce_land(sess->dm_resident ? 1 : 0) != 0);
+  return sess.release();
 }
 
 void cp2k_mlir_ot_session_destroy(cp2k_mlir_ot_session_t **session) {
@@ -172,6 +157,10 @@ void cp2k_mlir_ot_session_set_active(cp2k_mlir_ot_session_t *session,
 
 int cp2k_mlir_ot_session_is_active(const cp2k_mlir_ot_session_t *session) {
   return (session && session->active) ? 1 : 0;
+}
+
+int cp2k_mlir_ot_session_dm_resident(const cp2k_mlir_ot_session_t *session) {
+  return (session && session->dm_resident) ? 1 : 0;
 }
 
 int cp2k_mlir_ot_calc_hc(cp2k_mlir_ot_session_t *session, int ispin, int is_sym,
@@ -264,11 +253,8 @@ int cp2k_mlir_ot_sd_direction(cp2k_mlir_ot_session_t *session, int use_dx,
 
 void cp2k_mlir_ot_take_step(cp2k_mlir_ot_session_t *session, double ds,
                             int use_dx) {
-  try {
-    if (session)
-      session->take_step(ds, use_dx);
-  } catch (...) {
-  }
+  if (session)
+    session->take_step(ds, use_dx);
 }
 
 int cp2k_mlir_ot_update_orbitals(cp2k_mlir_ot_session_t *session, int ispin) {
@@ -285,7 +271,7 @@ int cp2k_mlir_ot_compute_dm(cp2k_mlir_ot_session_t *session, int ispin,
                             const int *row_off, const int *col_off,
                             const int *row_sz, const int *col_sz,
                             double *const *blk_ptrs) {
-  if (!session || !g_dm_enabled.enabled())
+  if (!session)
     return 0;
   try {
     return session->compute_dm(ispin, uniform_occ, maxocc, occ_numbers,
@@ -328,12 +314,12 @@ int cp2k_mlir_ot_sync_hc_to_dbcsr(cp2k_mlir_ot_session_t *session, int ispin,
   }
 }
 
-void cp2k_mlir_ot_eval_p2m_b(int k, const double *evals, double *cosp_b,
-                             double *sinp_b) {
-  try {
-    cp2k::ot::eval_p2m_b_matrices_mlir(k, 0, k, evals, cosp_b, sinp_b);
-  } catch (...) {
-  }
+int cp2k_mlir_ot_eval_p2m_b(int k, const double *evals, double *cosp_b,
+                            double *sinp_b, double *work) {
+  if (k <= 0 || !evals || !cosp_b || !sinp_b || !work)
+    return 0;
+  cp2k::ot::eval_p2m_b_matrices_mlir(k, 0, k, evals, cosp_b, sinp_b, work);
+  return 1;
 }
 
 } // extern "C"

@@ -1300,16 +1300,20 @@ CONTAINS
                       dft_control=dft_control, &
                       mos=mo_array)
 
-      IF (.NOT. dft_control%restricted .AND. .NOT. dft_control%do_admm_mo) THEN
-         NULLIFY (scf_env)
-         CALL get_qs_env(qs_env, scf_env=scf_env)
-         IF (ASSOCIATED(scf_env)) THEN
-            IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
-               IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1)) .AND. &
-                   SIZE(mo_derivs) == SIZE(scf_env%qs_ot_env)) THEN
-                  CALL ot_mlir_calc_hc(scf_env%qs_ot_env, ks_matrix, mlir_handled)
-                  IF (mlir_handled) RETURN
+      ! An active resident OT session owns the orbitals (mo_coeff_b is stale): HC must come from
+      ! the session. Eligibility was agreed collectively at SCF init, so failure here aborts.
+      NULLIFY (scf_env)
+      CALL get_qs_env(qs_env, scf_env=scf_env)
+      IF (ASSOCIATED(scf_env)) THEN
+         IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
+            IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+               CPASSERT(.NOT. dft_control%restricted .AND. .NOT. dft_control%do_admm_mo)
+               CPASSERT(SIZE(mo_derivs) == SIZE(scf_env%qs_ot_env))
+               CALL ot_mlir_calc_hc(scf_env%qs_ot_env, ks_matrix, mlir_handled)
+               IF (.NOT. mlir_handled) THEN
+                  CPABORT("Active MLIR OT resident session failed in ot_mlir_calc_hc")
                END IF
+               RETURN
             END IF
          END IF
       END IF
