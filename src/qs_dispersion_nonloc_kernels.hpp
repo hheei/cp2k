@@ -6,30 +6,47 @@
 /*----------------------------------------------------------------------------*/
 /*  Pure C++20 Non-Local vdW-DF Compute Kernels                               */
 /*  - Region 1: vdw_energy_packed (b1/b2 full & energy-only contraction)      */
-/*  - Region 2: vdw_q0 (64-pt stack-staged q0 + bin8 + vdw_div_hpot_ray)      */
-/*  - Region 3: vdw_spline_accum (isolated VdwTab24 LUT + spline/accum)       */
+/*  - Region 2: vdw_q0 (direct variable-span q0 + bin8 + vdw_div_hpot_ray)    */
+/*  - Region 3: vdw_spline_accum (VdwTab24 LUT + K=2/K=1/int32 splines)       */
+/*  - Region 4: plane pack/unpack, X-FFT chunks (cp2k::pw::pw_transpose_*),   */
+/*              3D XYZ<->ZYX transposes, and plane combines                   */
 /*----------------------------------------------------------------------------*/
 #ifndef QS_DISPERSION_NONLOC_KERNELS_HPP
 #define QS_DISPERSION_NONLOC_KERNELS_HPP
 
 #include "common/cp2k_simd_math.hpp"
+#include "pw/pw_transpose.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
+
+#if defined(__FFTW3)
+#include <fftw3.h>
+#endif
 
 #if defined(__AVX512F__)
 #include <immintrin.h>
 #endif
 
-namespace cp2k::vdw::detail {
+#if defined(__GNUC__) && !defined(__clang__)
+#define CP2K_VDW_NO_FP_CONTRACT [[gnu::optimize("fp-contract=off")]]
+#else
+#define CP2K_VDW_NO_FP_CONTRACT
+#endif
+
+namespace cp2k::vdw {
 
 inline constexpr int kVdwNqs = 20;
 inline constexpr int kVdwPilotBatch = 16;
 inline constexpr int kVdwQ0Tile = 64;
+
+namespace detail {
 
 inline constexpr double kVdwPi = 3.14159265358979323846264338;
 inline constexpr double kVdwLdaA = 0.031091;
@@ -43,6 +60,14 @@ inline constexpr double kVdwCRs = 6.20350490899399976e-01;
 inline constexpr double kVdwCLda1 = 8.0 * kVdwPi / 3.0 * kVdwLdaA;
 inline constexpr double kVdwCDlda1 = 8.0 * kVdwPi / 9.0 * kVdwLdaA * kVdwLdaA1;
 inline constexpr double kVdwC2a = 2.0 * kVdwLdaA;
+
+inline double muladd_compat(double a, double b, double c) noexcept {
+#if defined(__FMA__)
+  return std::fma(a, b, c);
+#else
+  return c + a * b;
+#endif
+}
 
 /* ============================================================================
  * Region 1: vdw_energy_packed
@@ -102,7 +127,7 @@ inline double vdw_contraction_core(
 }
 
 /* ============================================================================
- * Region 2: vdw_q0 (Dion eqs. 11-12, Soler eq. 5) + 64-pt Stack Staging
+ * Region 2: vdw_q0 (Dion eqs. 11-12, Soler eq. 5) + Direct Variable Spans
  * ============================================================================
  */
 inline double cbrt_pos_any(double x) noexcept {
@@ -209,14 +234,16 @@ inline void vdw_q0_exact_point(double rho_v, double gx_v, double gy_v,
   dg_out = (((rho_v * dq0_dq) * 2.0) * neg_zab) / denom_g;
 }
 
-inline void vdw_q0_tile64(const double *__restrict__ rho,
-                          const double *__restrict__ gx,
-                          const double *__restrict__ gy,
-                          const double *__restrict__ gz, double q_cut,
-                          double q_min, double z_ab, double epsr,
-                          double *__restrict__ q0_out,
-                          double *__restrict__ dr_out,
-                          double *__restrict__ dg_out) noexcept {
+template <int64_t FixedLen, bool WriteDeriv>
+inline void vdw_q0_span(int64_t runtime_len, const double *__restrict__ rho,
+                        const double *__restrict__ gx,
+                        const double *__restrict__ gy,
+                        const double *__restrict__ gz, double q_cut,
+                        double q_min, double z_ab, double epsr,
+                        double *__restrict__ q0_out,
+                        double *__restrict__ dr_out,
+                        double *__restrict__ dg_out) noexcept {
+  const int64_t n = (FixedLen > 0) ? FixedLen : runtime_len;
   const double inv_qcut = 1.0 / q_cut;
   const double neg_zab = -z_ab;
 
@@ -226,7 +253,7 @@ inline void vdw_q0_tile64(const double *__restrict__ rho,
   alignas(64) uint64_t edge_s[kVdwQ0Tile];
 
   // Stage 1: L1-resident density & gradient preprocessing.
-  for (int k = 0; k < kVdwQ0Tile; ++k) {
+  for (int64_t k = 0; k < n; ++k) {
     const double r = rho[k];
     const bool m_vac = std::isless(r, epsr);
     const double rho_s = cp2k::math::select_bits(m_vac, 1.0, r);
@@ -254,25 +281,26 @@ inline void vdw_q0_tile64(const double *__restrict__ rho,
     const double log_term = cp2k::math::log1p_f64(inv_lda2);
 
     const double av = (kf + std::fma(lda1, log_term, gcorr)) * inv_qcut;
-    const double dlda2 =
-        kVdwC2a * std::fma(2.0 * kVdwB4 / 3.0, rs2,
-                           std::fma(kVdwB3 / 2.0, rs_32,
-                                    std::fma(kVdwB2 / 3.0, rs,
-                                             (kVdwB1 / 6.0) * sq_rs)));
-    const double t4 = ((lda1 * dlda2) * inv_lda2) / (1.0 + lda2);
-    const double dq_dr =
-        std::fma(-(kVdwCDlda1 * rs), log_term,
-                 std::fma(-(7.0 / 3.0), gcorr, kf * (1.0 / 3.0))) +
-        t4;
-    const double dg_pref = (2.0 * rho_s) * gpref;
-
     av_s[k] = av;
-    dq_dr_s[k] = dq_dr;
-    dg_pref_s[k] = dg_pref;
+    if constexpr (WriteDeriv) {
+      const double dlda2 =
+          kVdwC2a * std::fma(2.0 * kVdwB4 / 3.0, rs2,
+                             std::fma(kVdwB3 / 2.0, rs_32,
+                                      std::fma(kVdwB2 / 3.0, rs,
+                                               (kVdwB1 / 6.0) * sq_rs)));
+      const double t4 = ((lda1 * dlda2) * inv_lda2) / (1.0 + lda2);
+      const double dq_dr =
+          std::fma(-(kVdwCDlda1 * rs), log_term,
+                   std::fma(-(7.0 / 3.0), gcorr, kf * (1.0 / 3.0))) +
+          t4;
+      const double dg_pref = (2.0 * rho_s) * gpref;
+      dq_dr_s[k] = dq_dr;
+      dg_pref_s[k] = dg_pref;
+    }
   }
 
   // Stage 2: Saturation polynomial + exp/expm1 + branchless edge detection.
-  for (int k = 0; k < kVdwQ0Tile; ++k) {
+  for (int64_t k = 0; k < n; ++k) {
     const double r = rho[k];
     const bool m_vac = std::isless(r, epsr);
     const double av = av_s[k];
@@ -289,16 +317,18 @@ inline void vdw_q0_tile64(const double *__restrict__ rho,
     const double p2 = std::fma(a2, std::fma(1.0 / 12.0, a_s, 1.0 / 11.0),
                                std::fma(0.1, a_s, 1.0 / 9.0));
     const double expon = a_s * std::fma(a8, p2, std::fma(a4, p1, p0));
-    const double dq_poly = ((1.0 + a_s) * (1.0 + a2)) * ((1.0 + a4) + a8);
 
     const cp2k::math::ExpExpm1 ee = cp2k::math::exp_expm1_f64(-expon);
     const double vq0_raw = (-q_cut) * ee.expm1_val;
-    const double dq0_dq = dq_poly * ee.exp_val;
     const double vq0_c = cp2k::math::select_bits(vq0_raw < q_min, q_min, vq0_raw);
-
     q0_out[k] = cp2k::math::select_bits(m_vac, q_cut, vq0_c);
-    dr_out[k] = cp2k::math::select_bits(m_vac, 0.0, dq0_dq * dq_dr_s[k]);
-    dg_out[k] = cp2k::math::select_bits(m_vac, 0.0, dg_pref_s[k] * dq0_dq);
+
+    if constexpr (WriteDeriv) {
+      const double dq_poly = ((1.0 + a_s) * (1.0 + a2)) * ((1.0 + a4) + a8);
+      const double dq0_dq = dq_poly * ee.exp_val;
+      dr_out[k] = cp2k::math::select_bits(m_vac, 0.0, dq0_dq * dq_dr_s[k]);
+      dg_out[k] = cp2k::math::select_bits(m_vac, 0.0, dg_pref_s[k] * dq0_dq);
+    }
 
     const uint64_t m_sat_u = static_cast<uint64_t>(expon >= 35.0) &
                              static_cast<uint64_t>(expon <= 40.0);
@@ -309,13 +339,16 @@ inline void vdw_q0_tile64(const double *__restrict__ rho,
 
   // Cold scalar edge repair (never executed on normal interior points).
   uint64_t any_edge = 0;
-  for (int k = 0; k < kVdwQ0Tile; ++k)
+  for (int64_t k = 0; k < n; ++k)
     any_edge |= edge_s[k];
   if (__builtin_expect(any_edge != 0, 0)) {
-    for (int k = 0; k < kVdwQ0Tile; ++k) {
+    for (int64_t k = 0; k < n; ++k) {
       if (edge_s[k] != 0) {
+        double tmp_dr = 0.0, tmp_dg = 0.0;
+        double &dr_r = WriteDeriv ? dr_out[k] : tmp_dr;
+        double &dg_r = WriteDeriv ? dg_out[k] : tmp_dg;
         vdw_q0_exact_point(rho[k], gx[k], gy[k], gz[k], q_cut, q_min, z_ab,
-                           epsr, q0_out[k], dr_out[k], dg_out[k]);
+                           epsr, q0_out[k], dr_r, dg_r);
       }
     }
   }
@@ -345,13 +378,13 @@ inline void vdw_bin8_point(int32_t nqs, const double *__restrict__ q_mesh,
   bw_out = bw_sent ? int8_t{-1} : static_cast<int8_t>(lo_bw);
 }
 
-template <bool ComputeBw>
-inline void vdw_bin8_nqs20_tile64(const double *__restrict__ q_mesh,
-                                   const double *__restrict__ q0_s,
-                                   const double *__restrict__ dr_s,
-                                   const double *__restrict__ dg_s,
-                                   int8_t *__restrict__ bin8_fw,
-                                   int8_t *__restrict__ bin8_bw) noexcept {
+template <int64_t FixedLen, bool ComputeBw>
+inline void vdw_bin8_nqs20_span(
+    int64_t runtime_len, const double *__restrict__ q_mesh,
+    const double *__restrict__ q0_s, const double *__restrict__ dr_s,
+    const double *__restrict__ dg_s, int8_t *__restrict__ bin8_fw,
+    int8_t *__restrict__ bin8_bw) noexcept {
+  const int64_t n = (FixedLen > 0) ? FixedLen : runtime_len;
   double knots[kVdwNqs - 1];
   for (int k = 0; k < kVdwNqs - 1; ++k)
     knots[k] = q_mesh[k + 1];
@@ -360,7 +393,7 @@ inline void vdw_bin8_nqs20_tile64(const double *__restrict__ q_mesh,
   alignas(64) int64_t fw64[kVdwQ0Tile];
   alignas(64) int64_t bw64[kVdwQ0Tile];
 
-  for (int k = 0; k < kVdwQ0Tile; ++k) {
+  for (int64_t k = 0; k < n; ++k) {
     const double vq0 = q0_s[k];
     int64_t lo_fw = 1;
 #if defined(__GNUC__) && !defined(__clang__)
@@ -389,214 +422,16 @@ inline void vdw_bin8_nqs20_tile64(const double *__restrict__ q_mesh,
     }
   }
 
-  for (int k = 0; k < kVdwQ0Tile; ++k)
+  for (int64_t k = 0; k < n; ++k)
     bin8_fw[k] = static_cast<int8_t>(fw64[k]);
   if constexpr (ComputeBw) {
-    for (int k = 0; k < kVdwQ0Tile; ++k)
+    for (int64_t k = 0; k < n; ++k)
       bin8_bw[k] = static_cast<int8_t>(bw64[k]);
   }
 }
 
-inline void vdw_q0_dyn_impl(int64_t n, double q_cut, double q_min, double Z_ab,
-                            double epsr, const double *__restrict__ rho,
-                            const double *__restrict__ gx,
-                            const double *__restrict__ gy,
-                            const double *__restrict__ gz,
-                            double *__restrict__ q0,
-                            double *__restrict__ dq0_drho,
-                            double *__restrict__ dq0_dgradrho) noexcept {
-  if (n <= 0)
-    return;
-  const int64_t n_vec = (n / kVdwQ0Tile) * kVdwQ0Tile;
-  alignas(64) double q_s[kVdwQ0Tile];
-  alignas(64) double dr_s[kVdwQ0Tile];
-  alignas(64) double dg_s[kVdwQ0Tile];
-
-  for (int64_t i = 0; i < n_vec; i += kVdwQ0Tile) {
-    bool active = false;
-    for (int k = 0; k < kVdwQ0Tile; ++k)
-      active |= !std::isless(rho[i + k], epsr);
-    if (!active) {
-      for (int k = 0; k < kVdwQ0Tile; ++k) {
-        q0[i + k] = q_cut;
-        dq0_drho[i + k] = 0.0;
-        dq0_dgradrho[i + k] = 0.0;
-      }
-      continue;
-    }
-    vdw_q0_tile64(rho + i, gx + i, gy + i, gz + i, q_cut, q_min, Z_ab, epsr,
-                  q0 + i, dq0_drho + i, dq0_dgradrho + i);
-  }
-
-  const int64_t rem = n - n_vec;
-  if (rem > 0) {
-    const double pad_r = std::min(0.0, epsr) - 1.0;
-    alignas(64) double r_t[kVdwQ0Tile], gx_t[kVdwQ0Tile], gy_t[kVdwQ0Tile],
-        gz_t[kVdwQ0Tile];
-    for (int64_t k = 0; k < rem; ++k) {
-      r_t[k] = rho[n_vec + k];
-      gx_t[k] = gx[n_vec + k];
-      gy_t[k] = gy[n_vec + k];
-      gz_t[k] = gz[n_vec + k];
-    }
-    for (int64_t k = rem; k < kVdwQ0Tile; ++k) {
-      r_t[k] = pad_r;
-      gx_t[k] = 0.0;
-      gy_t[k] = 0.0;
-      gz_t[k] = 0.0;
-    }
-    vdw_q0_tile64(r_t, gx_t, gy_t, gz_t, q_cut, q_min, Z_ab, epsr, q_s, dr_s,
-                  dg_s);
-    for (int64_t k = 0; k < rem; ++k) {
-      q0[n_vec + k] = q_s[k];
-      dq0_drho[n_vec + k] = dr_s[k];
-      dq0_dgradrho[n_vec + k] = dg_s[k];
-    }
-  }
-}
-
-inline void vdw_q0_bin_dyn_impl(
-    int64_t n, int32_t nqs, int32_t compute_bw, double q_cut, double q_min,
-    double Z_ab, double epsr, const double *__restrict__ q_mesh,
-    const double *__restrict__ rho, const double *__restrict__ gx,
-    const double *__restrict__ gy, const double *__restrict__ gz,
-    double *__restrict__ q0, double *__restrict__ dq0_drho,
-    double *__restrict__ dq0_dgradrho, int8_t *__restrict__ bin8_fw,
-    int8_t *__restrict__ bin8_bw) noexcept {
-  if (n <= 0 || nqs < 2 || nqs > 128)
-    return;
-  int8_t vac_fw = 0, vac_bw = 0;
-  vdw_bin8_point(nqs, q_mesh, q_cut, 0.0, 0.0, vac_fw, vac_bw);
-
-  const int64_t n_vec = (n / kVdwQ0Tile) * kVdwQ0Tile;
-  alignas(64) double q_s[kVdwQ0Tile];
-  alignas(64) double dr_s[kVdwQ0Tile];
-  alignas(64) double dg_s[kVdwQ0Tile];
-
-  auto run_tile = [&](int64_t i, int64_t cnt, const double *r_in,
-                      const double *gx_in, const double *gy_in,
-                      const double *gz_in) noexcept {
-    double *q_dst = (cnt == kVdwQ0Tile) ? (q0 + i) : q_s;
-    double *dr_dst =
-        (compute_bw != 0 && cnt == kVdwQ0Tile) ? (dq0_drho + i) : dr_s;
-    double *dg_dst =
-        (compute_bw != 0 && cnt == kVdwQ0Tile) ? (dq0_dgradrho + i) : dg_s;
-    vdw_q0_tile64(r_in, gx_in, gy_in, gz_in, q_cut, q_min, Z_ab, epsr, q_dst,
-                  dr_dst, dg_dst);
-    if (nqs == kVdwNqs && cnt == kVdwQ0Tile) {
-      if (compute_bw != 0) {
-        vdw_bin8_nqs20_tile64<true>(q_mesh, q_dst, dr_dst, dg_dst, bin8_fw + i,
-                                    bin8_bw + i);
-      } else {
-        vdw_bin8_nqs20_tile64<false>(q_mesh, q_dst, dr_dst, dg_dst, bin8_fw + i,
-                                     nullptr);
-      }
-    } else if (nqs == kVdwNqs) {
-      alignas(64) int8_t fw_t[kVdwQ0Tile], bw_t[kVdwQ0Tile];
-      if (compute_bw != 0) {
-        vdw_bin8_nqs20_tile64<true>(q_mesh, q_dst, dr_dst, dg_dst, fw_t, bw_t);
-        for (int64_t k = 0; k < cnt; ++k) {
-          bin8_fw[i + k] = fw_t[k];
-          bin8_bw[i + k] = bw_t[k];
-        }
-      } else {
-        vdw_bin8_nqs20_tile64<false>(q_mesh, q_dst, dr_dst, dg_dst, fw_t,
-                                     nullptr);
-        for (int64_t k = 0; k < cnt; ++k)
-          bin8_fw[i + k] = fw_t[k];
-      }
-    } else {
-      for (int64_t k = 0; k < cnt; ++k) {
-        int8_t fw_b = 0, bw_b = 0;
-        vdw_bin8_point(nqs, q_mesh, q_dst[k], dr_dst[k], dg_dst[k], fw_b, bw_b);
-        bin8_fw[i + k] = fw_b;
-        if (compute_bw != 0)
-          bin8_bw[i + k] = bw_b;
-      }
-    }
-    if (cnt != kVdwQ0Tile) {
-      for (int64_t k = 0; k < cnt; ++k)
-        q0[i + k] = q_dst[k];
-      if (compute_bw != 0) {
-        for (int64_t k = 0; k < cnt; ++k) {
-          dq0_drho[i + k] = dr_dst[k];
-          dq0_dgradrho[i + k] = dg_dst[k];
-        }
-      }
-    }
-  };
-
-  for (int64_t i = 0; i < n_vec; i += kVdwQ0Tile) {
-    bool active = false;
-    for (int k = 0; k < kVdwQ0Tile; ++k)
-      active |= !std::isless(rho[i + k], epsr);
-    if (!active) {
-      for (int k = 0; k < kVdwQ0Tile; ++k) {
-        q0[i + k] = q_cut;
-        bin8_fw[i + k] = vac_fw;
-      }
-      if (compute_bw != 0) {
-        for (int k = 0; k < kVdwQ0Tile; ++k) {
-          dq0_drho[i + k] = 0.0;
-          dq0_dgradrho[i + k] = 0.0;
-          bin8_bw[i + k] = vac_bw;
-        }
-      }
-      continue;
-    }
-    run_tile(i, kVdwQ0Tile, rho + i, gx + i, gy + i, gz + i);
-  }
-
-  const int64_t rem = n - n_vec;
-  if (rem > 0) {
-    const double pad_r = std::min(0.0, epsr) - 1.0;
-    alignas(64) double r_t[kVdwQ0Tile], gx_t[kVdwQ0Tile], gy_t[kVdwQ0Tile],
-        gz_t[kVdwQ0Tile];
-    for (int64_t k = 0; k < rem; ++k) {
-      r_t[k] = rho[n_vec + k];
-      gx_t[k] = gx[n_vec + k];
-      gy_t[k] = gy[n_vec + k];
-      gz_t[k] = gz[n_vec + k];
-    }
-    for (int64_t k = rem; k < kVdwQ0Tile; ++k) {
-      r_t[k] = pad_r;
-      gx_t[k] = 0.0;
-      gy_t[k] = 0.0;
-      gz_t[k] = 0.0;
-    }
-    run_tile(n_vec, rem, r_t, gx_t, gy_t, gz_t);
-  }
-}
-
-inline void vdw_div_hpot_ray_impl(int64_t n, int64_t nyq_x, double c0,
-                                  double c1, double c2, double b00, double b10,
-                                  double b20, const double *__restrict__ t0,
-                                  const double *__restrict__ t1,
-                                  const double *__restrict__ t2,
-                                  double *__restrict__ dst) noexcept {
-  if (n <= 0)
-    return;
-  const double half_f = static_cast<double>((n - 1) / 2);
-  const double n_f = static_cast<double>(n);
-  const double nyq_f = static_cast<double>(nyq_x);
-  for (int64_t ix = 0; ix < n; ++ix) {
-    const double ixf = static_cast<double>(ix);
-    double kx = (ixf > half_f) ? (ixf - n_f) : ixf;
-    if (kx == nyq_f)
-      kx = 0.0;
-    const double g0 = std::fma(kx, b00, c0);
-    const double g1 = std::fma(kx, b10, c1);
-    const double g2 = std::fma(kx, b20, c2);
-    const double z0r = t0[2 * ix], z0i = t0[2 * ix + 1];
-    const double z1r = t1[2 * ix], z1i = t1[2 * ix + 1];
-    const double z2r = t2[2 * ix], z2i = t2[2 * ix + 1];
-    dst[2 * ix] = (g0 * z0i + g1 * z1i) + g2 * z2i;
-    dst[2 * ix + 1] = ((-g0) * z0r + (-g1) * z1r) + (-g2) * z2r;
-  }
-}
-
 /* ============================================================================
- * Region 3: vdw_spline_accum (Isolated VdwTab24 LUT + Pure C++20 Loops)
+ * Region 3: vdw_spline_accum (Isolated VdwTab24 LUT + Scalar Fallbacks)
  * ============================================================================
  */
 struct VdwTab24 {
@@ -632,6 +467,27 @@ struct VdwTab24 {
 #endif
 };
 
+inline constexpr int kVdwTabW = 4;
+inline constexpr int kVdwMaxTabNqs = 128;
+
+inline void vdw_interval_table(int nqs, const double *__restrict__ q_mesh,
+                               double *__restrict__ tab) noexcept {
+  for (int lo = 0; lo < nqs - 1; ++lo) {
+    const double dq = q_mesh[lo + 1] - q_mesh[lo];
+    tab[kVdwTabW * lo + 0] = 1.0 / dq;
+    tab[kVdwTabW * lo + 1] = dq / 6.0;
+    tab[kVdwTabW * lo + 2] = (dq * dq) / 6.0;
+    tab[kVdwTabW * lo + 3] = 0.0;
+  }
+}
+
+inline void vdw_pack_tab24(double dst[24], const double *src, int stride,
+                           int n) noexcept {
+  std::memset(dst, 0, 24U * sizeof(double));
+  for (int k = 0; k < n; ++k)
+    dst[k] = src[stride * k];
+}
+
 inline int64_t vdw_bin8_to_lo0(int8_t b, int64_t max_lo0) noexcept {
   int64_t lo0 = static_cast<int64_t>(b) - 1;
   if (lo0 < 0)
@@ -657,7 +513,7 @@ inline bool vdw_all_neg64(const int8_t *p) noexcept {
   return u == 0x8080808080808080ULL;
 }
 
-inline void vdw_spline_theta_plane_k2_impl(
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane_k2_fast(
     int64_t n_plane, int64_t nqs, int64_t ch0,
     const double *__restrict__ q_mesh24, const double *__restrict__ inv24,
     const double *__restrict__ dq26_24, const double *__restrict__ d2_0_24,
@@ -928,7 +784,7 @@ template <bool IsLastCh1, bool CheckBound>
 }
 
 template <bool IsLastCh1>
-inline void vdw_accum_pot_plane_k2_body(
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane_k2_body(
     int64_t n_plane, int64_t nqs, int64_t ch0,
     const double *__restrict__ q_mesh24, const double *__restrict__ inv24,
     const double *__restrict__ dq6_24, const double *__restrict__ dq26_24,
@@ -1060,28 +916,990 @@ inline void vdw_accum_pot_plane_k2_body(
   }
 }
 
-inline void vdw_accum_pot_plane_k2_impl(
-    int64_t n_plane, int64_t nqs, int64_t ch0,
-    const double *__restrict__ q_mesh24, const double *__restrict__ inv24,
-    const double *__restrict__ dq6_24, const double *__restrict__ dq26_24,
-    const double *__restrict__ d2_0_24, const double *__restrict__ d2_1_24,
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_k2_scalar(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch0, const double *__restrict__ d2y_ch1,
+    const double *__restrict__ tab, const double *__restrict__ q0,
+    const double *__restrict__ rho, const int8_t *__restrict__ bin8,
+    double *__restrict__ r_pl0, double *__restrict__ r_pl1) noexcept {
+  const int ch1 = ch0 + 1;
+  const int max_lo0 = nqs - 2;
+  const double x_end = q_mesh[nqs - 1];
+  const double val_end1 = (ch1 == nqs - 1) ? 1.0 : 0.0;
+  for (int i = 0; i < n_plane; ++i) {
+    const int bin = bin8[i];
+    if (bin < 0) {
+      r_pl0[i] = 0.0 * rho[i];
+      r_pl1[i] = val_end1 * rho[i];
+      continue;
+    }
+    const int lo0 = static_cast<int>(vdw_bin8_to_lo0(bin8[i], max_lo0));
+    const double q0_val = q0[i];
+    if (q0_val == x_end && lo0 == max_lo0) {
+      r_pl0[i] = 0.0 * rho[i];
+      r_pl1[i] = val_end1 * rho[i];
+      continue;
+    }
+    const int hi0 = lo0 + 1;
+    const double q_lo = q_mesh[lo0];
+    const double q_hi = q_mesh[hi0];
+    const double inv = tab[kVdwTabW * lo0 + 0];
+    const double c26 = tab[kVdwTabW * lo0 + 2];
+    const double a = (q0_val == q_lo) ? 1.0 : (q_hi - q0_val) * inv;
+    const double b = (q0_val == q_hi) ? 1.0 : (q0_val - q_lo) * inv;
+    const double c = ((a * a) * a - a) * c26;
+    const double d = ((b * b) * b - b) * c26;
+    const double rv = rho[i];
+    const double y_lo0 = (ch0 == lo0) ? 1.0 : 0.0;
+    const double y_hi0 = (ch0 == hi0) ? 1.0 : 0.0;
+    const double val0 =
+        (a * y_lo0 + b * y_hi0) + (c * d2y_ch0[lo0] + d * d2y_ch0[hi0]);
+    r_pl0[i] = val0 * rv;
+    const double y_lo1 = (ch1 == lo0) ? 1.0 : 0.0;
+    const double y_hi1 = (ch1 == hi0) ? 1.0 : 0.0;
+    const double val1 =
+        (a * y_lo1 + b * y_hi1) + (c * d2y_ch1[lo0] + d * d2y_ch1[hi0]);
+    r_pl1[i] = val1 * rv;
+  }
+}
+
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_k2_scalar(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch0, const double *__restrict__ d2y_ch1,
+    const double *__restrict__ tab, const double *__restrict__ q0,
+    const double *__restrict__ dq0_drho,
+    const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
+    const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
+    double *__restrict__ potential, double *__restrict__ hpot) noexcept {
+  const int ch1 = ch0 + 1;
+  const int max_lo0 = nqs - 2;
+  const double x_end = q_mesh[nqs - 1];
+  const int is_last_ch1 = (ch1 == nqs - 1);
+  for (int i = 0; i < n_plane; ++i) {
+    const int bin = bin8[i];
+    if (bin < 0) {
+      if (is_last_ch1)
+        potential[i] = potential[i] + u_pl1[i];
+      continue;
+    }
+    const int lo0 = static_cast<int>(vdw_bin8_to_lo0(bin8[i], max_lo0));
+    const double q0_val = q0[i];
+    const double dr = dq0_drho[i];
+    const double dg = dq0_dgradrho[i];
+    if (q0_val == x_end && lo0 == max_lo0 && dr == 0.0 && dg == 0.0) {
+      if (is_last_ch1)
+        potential[i] = potential[i] + u_pl1[i];
+      continue;
+    }
+    const double u0 = u_pl0[i];
+    const double u1 = u_pl1[i];
+    const int hi0 = lo0 + 1;
+    const double q_lo = q_mesh[lo0];
+    const double q_hi = q_mesh[hi0];
+    const double inv = tab[kVdwTabW * lo0 + 0];
+    const double dq_6 = tab[kVdwTabW * lo0 + 1];
+    const double c26 = tab[kVdwTabW * lo0 + 2];
+    const double a = (q0_val == q_lo) ? 1.0 : (q_hi - q0_val) * inv;
+    const double b = (q0_val == q_hi) ? 1.0 : (q0_val - q_lo) * inv;
+    const double a2 = a * a;
+    const double b2 = b * b;
+    const double c = (a2 * a - a) * c26;
+    const double d = (b2 * b - b) * c26;
+    const double e = (3.0 * a2 - 1.0) * dq_6;
+    const double f = (3.0 * b2 - 1.0) * dq_6;
+
+    const double y_lo0 = (ch0 == lo0) ? 1.0 : 0.0;
+    const double y_hi0 = (ch0 == hi0) ? 1.0 : 0.0;
+    const double d2_lo0 = d2y_ch0[lo0];
+    const double d2_hi0 = d2y_ch0[hi0];
+    const double dP_dq0_0 = (((y_hi0 - y_lo0) * inv) - e * d2_lo0) + f * d2_hi0;
+    const double P0 =
+        (((a * y_lo0) + (b * y_hi0)) + (c * d2_lo0)) + (d * d2_hi0);
+    const double pot = potential[i] + u0 * (P0 + dP_dq0_0 * dr);
+
+    const double y_lo1 = (ch1 == lo0) ? 1.0 : 0.0;
+    const double y_hi1 = (ch1 == hi0) ? 1.0 : 0.0;
+    const double d2_lo1 = d2y_ch1[lo0];
+    const double d2_hi1 = d2y_ch1[hi0];
+    const double dP_dq0_1 = (((y_hi1 - y_lo1) * inv) - e * d2_lo1) + f * d2_hi1;
+    const double P1 =
+        (((a * y_lo1) + (b * y_hi1)) + (c * d2_lo1)) + (d * d2_hi1);
+    potential[i] = pot + u1 * (P1 + dP_dq0_1 * dr);
+
+    if (q0_val != x_end) {
+      const double hp = hpot[i] + (u0 * dP_dq0_0) * dg;
+      hpot[i] = hp + (u1 * dP_dq0_1) * dg;
+    }
+  }
+}
+
+inline void vdw_transpose_3d_driver(int nx_loc, int ny, int nz,
+                                    const double *__restrict__ src1,
+                                    const double *__restrict__ src2,
+                                    double *__restrict__ dst, bool to_zyx,
+                                    int add_dst) noexcept {
+  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
+    return;
+  const size_t nxy = static_cast<size_t>(nx_loc) * static_cast<size_t>(ny);
+  const size_t nyz = static_cast<size_t>(ny) * static_cast<size_t>(nz);
+  const int64_t nrows = to_zyx ? nx_loc : nz;
+  const int64_t ncols = to_zyx ? nz : nx_loc;
+  const int64_t sld = static_cast<int64_t>(to_zyx ? nxy : nyz);
+  const int64_t dld = static_cast<int64_t>(to_zyx ? nyz : nxy);
+  const size_t s_ystride = static_cast<size_t>(to_zyx ? nx_loc : nz);
+  const size_t d_ystride = static_cast<size_t>(to_zyx ? nz : nx_loc);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (static_cast<size_t>(nx_loc) * nyz >= 16384U)
+#endif
+  for (int iy = 0; iy < ny; ++iy) {
+    const double *s2_y =
+        (src2 != nullptr) ? (src2 + static_cast<size_t>(iy) * s_ystride) : nullptr;
+    cp2k::pw::pw_transpose_f64_2d(
+        nrows, ncols, src1 + static_cast<size_t>(iy) * s_ystride, s2_y,
+        static_cast<int32_t>(src2 != nullptr), sld,
+        dst + static_cast<size_t>(iy) * d_ystride, dld,
+        static_cast<int32_t>(add_dst));
+  }
+}
+
+} // namespace detail
+
+/* ============================================================================
+ * Public Internal C++20 Kernels (called by qs_dispersion_nonloc_ops.cpp & tests)
+ * ============================================================================
+ */
+inline double vdw_kernel_b1_full(const double *k0, const double *k1,
+                                 const double *d0, const double *d1,
+                                 const double *t_in, double *y_out, double ca,
+                                 double cb, double cc, double cd,
+                                 double inv_n) noexcept {
+  return detail::vdw_contraction_core<2, false>(k0, k1, d0, d1, t_in, y_out, ca,
+                                                cb, cc, cd, inv_n);
+}
+
+inline double vdw_kernel_b1_eo(const double *k0, const double *k1,
+                               const double *d0, const double *d1,
+                               const double *t_in, double ca, double cb,
+                               double cc, double cd) noexcept {
+  return detail::vdw_contraction_core<2, true>(k0, k1, d0, d1, t_in, nullptr,
+                                               ca, cb, cc, cd, 0.0);
+}
+
+inline double vdw_batch_b2_full(const double *k_tab, const double *d_tab,
+                                const int64_t *k_idx, const double *av,
+                                const double *bv, const double *cv,
+                                const double *dv, const double *t_batch,
+                                double *y_batch, int64_t n,
+                                double inv_n) noexcept {
+  constexpr size_t kPlane = static_cast<size_t>(kVdwNqs) * kVdwNqs;
+  double e_acc = 0.0;
+  for (int64_t m = 0; m < n; ++m) {
+    const size_t ki = static_cast<size_t>(k_idx[m]);
+    const double *k0 = k_tab + ki * kPlane;
+    const double *d0 = d_tab + ki * kPlane;
+    e_acc += detail::vdw_contraction_core<4, false>(
+        k0, k0 + kPlane, d0, d0 + kPlane,
+        t_batch + static_cast<size_t>(m) * 4U * kVdwNqs,
+        y_batch + static_cast<size_t>(m) * 4U * kVdwNqs, av[m], bv[m], cv[m],
+        dv[m], inv_n);
+  }
+  return e_acc;
+}
+
+inline double vdw_batch_b2_eo(const double *k_tab, const double *d_tab,
+                              const int64_t *k_idx, const double *av,
+                              const double *bv, const double *cv,
+                              const double *dv, const double *t_batch,
+                              int64_t n) noexcept {
+  constexpr size_t kPlane = static_cast<size_t>(kVdwNqs) * kVdwNqs;
+  double e_acc = 0.0;
+  for (int64_t m = 0; m < n; ++m) {
+    const size_t ki = static_cast<size_t>(k_idx[m]);
+    const double *k0 = k_tab + ki * kPlane;
+    const double *d0 = d_tab + ki * kPlane;
+    e_acc += detail::vdw_contraction_core<4, true>(
+        k0, k0 + kPlane, d0, d0 + kPlane,
+        t_batch + static_cast<size_t>(m) * 4U * kVdwNqs, nullptr, av[m], bv[m],
+        cv[m], dv[m], 0.0);
+  }
+  return e_acc;
+}
+
+inline void vdw_q0(int64_t n, double q_cut, double q_min, double z_ab,
+                   double epsr, const double *__restrict__ rho,
+                   const double *__restrict__ gx,
+                   const double *__restrict__ gy,
+                   const double *__restrict__ gz, double *__restrict__ q0,
+                   double *__restrict__ dq0_drho,
+                   double *__restrict__ dq0_dgradrho) noexcept {
+  if (n <= 0)
+    return;
+  int64_t i = 0;
+  for (; i + kVdwQ0Tile <= n; i += kVdwQ0Tile) {
+    bool active = false;
+    for (int k = 0; k < kVdwQ0Tile; ++k)
+      active |= !std::isless(rho[i + k], epsr);
+    if (!active) {
+      for (int k = 0; k < kVdwQ0Tile; ++k) {
+        q0[i + k] = q_cut;
+        dq0_drho[i + k] = 0.0;
+        dq0_dgradrho[i + k] = 0.0;
+      }
+      continue;
+    }
+    detail::vdw_q0_span<kVdwQ0Tile, true>(
+        kVdwQ0Tile, rho + i, gx + i, gy + i, gz + i, q_cut, q_min, z_ab, epsr,
+        q0 + i, dq0_drho + i, dq0_dgradrho + i);
+  }
+  const int64_t rem = n - i;
+  if (rem > 0) {
+    detail::vdw_q0_span<0, true>(rem, rho + i, gx + i, gy + i, gz + i, q_cut,
+                                 q_min, z_ab, epsr, q0 + i, dq0_drho + i,
+                                 dq0_dgradrho + i);
+  }
+}
+
+inline void vdw_q0_bin(int64_t n, int32_t nqs, int32_t compute_bw, double q_cut,
+                       double q_min, double z_ab, double epsr,
+                       const double *__restrict__ q_mesh,
+                       const double *__restrict__ rho,
+                       const double *__restrict__ gx,
+                       const double *__restrict__ gy,
+                       const double *__restrict__ gz, double *__restrict__ q0,
+                       double *__restrict__ dq0_drho,
+                       double *__restrict__ dq0_dgradrho,
+                       int8_t *__restrict__ bin8_fw,
+                       int8_t *__restrict__ bin8_bw) noexcept {
+  if (n <= 0 || nqs < 2 || nqs > 128)
+    return;
+  int8_t vac_fw = 0, vac_bw = 0;
+  detail::vdw_bin8_point(nqs, q_mesh, q_cut, 0.0, 0.0, vac_fw, vac_bw);
+
+  auto run_span = [&](auto fixed_tag, int64_t i, int64_t len) noexcept {
+    constexpr int64_t kFixed = decltype(fixed_tag)::value;
+    if (compute_bw != 0) {
+      detail::vdw_q0_span<kFixed, true>(len, rho + i, gx + i, gy + i, gz + i,
+                                        q_cut, q_min, z_ab, epsr, q0 + i,
+                                        dq0_drho + i, dq0_dgradrho + i);
+      if (nqs == kVdwNqs) {
+        detail::vdw_bin8_nqs20_span<kFixed, true>(
+            len, q_mesh, q0 + i, dq0_drho + i, dq0_dgradrho + i, bin8_fw + i,
+            bin8_bw + i);
+      } else {
+        for (int64_t k = 0; k < len; ++k) {
+          detail::vdw_bin8_point(nqs, q_mesh, q0[i + k], dq0_drho[i + k],
+                                 dq0_dgradrho[i + k], bin8_fw[i + k],
+                                 bin8_bw[i + k]);
+        }
+      }
+    } else {
+      detail::vdw_q0_span<kFixed, false>(len, rho + i, gx + i, gy + i, gz + i,
+                                         q_cut, q_min, z_ab, epsr, q0 + i,
+                                         nullptr, nullptr);
+      if (nqs == kVdwNqs) {
+        detail::vdw_bin8_nqs20_span<kFixed, false>(len, q_mesh, q0 + i, nullptr,
+                                                   nullptr, bin8_fw + i,
+                                                   nullptr);
+      } else {
+        for (int64_t k = 0; k < len; ++k) {
+          int8_t bw_tmp = 0;
+          detail::vdw_bin8_point(nqs, q_mesh, q0[i + k], 0.0, 0.0,
+                                 bin8_fw[i + k], bw_tmp);
+        }
+      }
+    }
+  };
+
+  int64_t i = 0;
+  for (; i + kVdwQ0Tile <= n; i += kVdwQ0Tile) {
+    bool active = false;
+    for (int k = 0; k < kVdwQ0Tile; ++k)
+      active |= !std::isless(rho[i + k], epsr);
+    if (!active) {
+      for (int k = 0; k < kVdwQ0Tile; ++k) {
+        q0[i + k] = q_cut;
+        bin8_fw[i + k] = vac_fw;
+      }
+      if (compute_bw != 0) {
+        for (int k = 0; k < kVdwQ0Tile; ++k) {
+          dq0_drho[i + k] = 0.0;
+          dq0_dgradrho[i + k] = 0.0;
+          bin8_bw[i + k] = vac_bw;
+        }
+      }
+      continue;
+    }
+    run_span(std::integral_constant<int64_t, kVdwQ0Tile>{}, i, kVdwQ0Tile);
+  }
+  const int64_t rem = n - i;
+  if (rem > 0)
+    run_span(std::integral_constant<int64_t, 0>{}, i, rem);
+}
+
+inline void vdw_div_hpot_ray(int64_t n, int64_t nyq_x, double c0, double c1,
+                             double c2, double b00, double b10, double b20,
+                             const double *__restrict__ t0,
+                             const double *__restrict__ t1,
+                             const double *__restrict__ t2,
+                             double *__restrict__ dst) noexcept {
+  if (n <= 0)
+    return;
+  const double half_f = static_cast<double>((n - 1) / 2);
+  const double n_f = static_cast<double>(n);
+  const double nyq_f = static_cast<double>(nyq_x);
+  for (int64_t ix = 0; ix < n; ++ix) {
+    const double ixf = static_cast<double>(ix);
+    double kx = (ixf > half_f) ? (ixf - n_f) : ixf;
+    if (kx == nyq_f)
+      kx = 0.0;
+    const double g0 = std::fma(kx, b00, c0);
+    const double g1 = std::fma(kx, b10, c1);
+    const double g2 = std::fma(kx, b20, c2);
+    const double z0r = t0[2 * ix], z0i = t0[2 * ix + 1];
+    const double z1r = t1[2 * ix], z1i = t1[2 * ix + 1];
+    const double z2r = t2[2 * ix], z2i = t2[2 * ix + 1];
+    dst[2 * ix] = (g0 * z0i + g1 * z1i) + g2 * z2i;
+    dst[2 * ix + 1] = ((-g0) * z0r + (-g1) * z1r) + (-g2) * z2r;
+  }
+}
+
+inline void vdw_matvec_b2(int nqs, const double *__restrict__ kernel,
+                          const double *__restrict__ t1_re,
+                          const double *__restrict__ t1_im,
+                          const double *__restrict__ t2_re,
+                          const double *__restrict__ t2_im,
+                          double *__restrict__ u1_re,
+                          double *__restrict__ u1_im,
+                          double *__restrict__ u2_re,
+                          double *__restrict__ u2_im) noexcept {
+  for (int q2 = 0; q2 < nqs; ++q2) {
+    double s1_re = 0.0, s1_im = 0.0, s2_re = 0.0, s2_im = 0.0;
+    for (int q1 = 0; q1 < nqs; ++q1) {
+      const double k = kernel[static_cast<size_t>(nqs) * q1 + q2];
+      s1_re = detail::muladd_compat(k, t1_re[q1], s1_re);
+      s1_im = detail::muladd_compat(k, t1_im[q1], s1_im);
+      s2_re = detail::muladd_compat(k, t2_re[q1], s2_re);
+      s2_im = detail::muladd_compat(k, t2_im[q1], s2_im);
+    }
+    u1_re[q2] = s1_re;
+    u1_im[q2] = s1_im;
+    u2_re[q2] = s2_re;
+    u2_im[q2] = s2_im;
+  }
+}
+
+inline void vdw_matvec_b1(int nqs, const double *__restrict__ kernel,
+                          const double *__restrict__ t_re,
+                          const double *__restrict__ t_im,
+                          double *__restrict__ u_re,
+                          double *__restrict__ u_im) noexcept {
+  for (int q2 = 0; q2 < nqs; ++q2) {
+    double s_re = 0.0, s_im = 0.0;
+    for (int q1 = 0; q1 < nqs; ++q1) {
+      const double k = kernel[static_cast<size_t>(nqs) * q1 + q2];
+      s_re = detail::muladd_compat(k, t_re[q1], s_re);
+      s_im = detail::muladd_compat(k, t_im[q1], s_im);
+    }
+    u_re[q2] = s_re;
+    u_im[q2] = s_im;
+  }
+}
+
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_interp_kernel(
+    int n, double a, double b, double c, double d,
+    const double *__restrict__ k_lo, const double *__restrict__ k_hi,
+    const double *__restrict__ d2_lo, const double *__restrict__ d2_hi,
+    double *__restrict__ out) noexcept {
+  for (int i = 0; i < n; ++i) {
+    out[i] = detail::muladd_compat(b, k_hi[i], a * k_lo[i]) +
+             detail::muladd_compat(d, d2_hi[i], c * d2_lo[i]);
+  }
+}
+
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch, const double *__restrict__ q0,
+    const double *__restrict__ rho, const int *__restrict__ spline_bin,
+    double *__restrict__ r_pl) noexcept {
+  if (n_plane <= 0 || nqs < 2)
+    return;
+  const int max_lo0 = nqs - 2;
+  const double x_end = q_mesh[nqs - 1];
+  const double val_end = (ch0 == nqs - 1) ? 1.0 : 0.0;
+  for (int i = 0; i < n_plane; ++i) {
+    int lo0 = spline_bin[i] - 1;
+    if (lo0 < 0)
+      lo0 = 0;
+    if (lo0 > max_lo0)
+      lo0 = max_lo0;
+    const double q0_val = q0[i];
+    if (q0_val == x_end && lo0 == max_lo0) {
+      r_pl[i] = val_end * rho[i];
+      continue;
+    }
+    const int hi0 = lo0 + 1;
+    const double q_lo = q_mesh[lo0];
+    const double q_hi = q_mesh[hi0];
+    const double dx = q_hi - q_lo;
+    const double c_const = (dx * dx) / 6.0;
+    const double a = (q_hi - q0_val) / dx;
+    const double b = (q0_val - q_lo) / dx;
+    const double c = ((a * a) * a - a) * c_const;
+    const double d = ((b * b) * b - b) * c_const;
+    const double y_lo = (ch0 == lo0) ? 1.0 : 0.0;
+    const double y_hi = (ch0 == hi0) ? 1.0 : 0.0;
+    const double val =
+        (a * y_lo + b * y_hi) + (c * d2y_ch[lo0] + d * d2y_ch[hi0]);
+    r_pl[i] = val * rho[i];
+  }
+}
+
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch, const double *__restrict__ q0,
+    const double *__restrict__ dq0_drho,
+    const double *__restrict__ dq0_dgradrho,
+    const int *__restrict__ spline_bin, const double *__restrict__ u_pl,
+    double *__restrict__ potential, double *__restrict__ hpot) noexcept {
+  if (n_plane <= 0 || nqs < 2)
+    return;
+  const int max_lo0 = nqs - 2;
+  const double x_end = q_mesh[nqs - 1];
+  const int is_last_ch = (ch0 == nqs - 1);
+  for (int i = 0; i < n_plane; ++i) {
+    const double u_val = u_pl[i];
+    int lo0 = spline_bin[i] - 1;
+    if (lo0 < 0)
+      lo0 = 0;
+    if (lo0 > max_lo0)
+      lo0 = max_lo0;
+    const double q0_val = q0[i];
+    const double dr = dq0_drho[i];
+    const double dg = dq0_dgradrho[i];
+    if (q0_val == x_end && lo0 == max_lo0 && dr == 0.0 && dg == 0.0) {
+      if (is_last_ch)
+        potential[i] = potential[i] + u_val;
+      continue;
+    }
+    const int hi0 = lo0 + 1;
+    const double q_lo = q_mesh[lo0];
+    const double q_hi = q_mesh[hi0];
+    const double dq = q_hi - q_lo;
+    const double dq_6 = dq / 6.0;
+    const double a = (q_hi - q0_val) / dq;
+    const double b = (q0_val - q_lo) / dq;
+    const double a2 = a * a;
+    const double b2 = b * b;
+    const double c = ((a2 * a - a) * dq) * dq_6;
+    const double d = ((b2 * b - b) * dq) * dq_6;
+    const double e = (3.0 * a2 - 1.0) * dq_6;
+    const double f = (3.0 * b2 - 1.0) * dq_6;
+    const double y_lo = (ch0 == lo0) ? 1.0 : 0.0;
+    const double y_hi = (ch0 == hi0) ? 1.0 : 0.0;
+    const double d2_lo = d2y_ch[lo0];
+    const double d2_hi = d2y_ch[hi0];
+    const double dP_dq0 = (((y_hi - y_lo) / dq) - e * d2_lo) + f * d2_hi;
+    const double P = (((a * y_lo) + (b * y_hi)) + (c * d2_lo)) + (d * d2_hi);
+    potential[i] = potential[i] + u_val * (P + dP_dq0 * dr);
+    if (q0_val != x_end)
+      hpot[i] = hpot[i] + (u_val * dP_dq0) * dg;
+  }
+}
+
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane_b8(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch, const double *__restrict__ q0,
+    const double *__restrict__ rho, const int8_t *__restrict__ bin8,
+    double *__restrict__ r_pl) noexcept {
+  if (n_plane <= 0 || nqs < 2 || nqs > detail::kVdwMaxTabNqs)
+    return;
+  double tab[detail::kVdwTabW * (detail::kVdwMaxTabNqs - 1)];
+  detail::vdw_interval_table(nqs, q_mesh, tab);
+  const int max_lo0 = nqs - 2;
+  const double x_end = q_mesh[nqs - 1];
+  const double val_end = (ch0 == nqs - 1) ? 1.0 : 0.0;
+  for (int i = 0; i < n_plane; ++i) {
+    const int bin = bin8[i];
+    if (bin < 0) {
+      r_pl[i] = val_end * rho[i];
+      continue;
+    }
+    const int lo0 = static_cast<int>(detail::vdw_bin8_to_lo0(bin8[i], max_lo0));
+    const double q0_val = q0[i];
+    if (q0_val == x_end && lo0 == max_lo0) {
+      r_pl[i] = val_end * rho[i];
+      continue;
+    }
+    const int hi0 = lo0 + 1;
+    const double q_lo = q_mesh[lo0];
+    const double q_hi = q_mesh[hi0];
+    const double inv = tab[detail::kVdwTabW * lo0 + 0];
+    const double c26 = tab[detail::kVdwTabW * lo0 + 2];
+    const double a = (q0_val == q_lo) ? 1.0 : (q_hi - q0_val) * inv;
+    const double b = (q0_val == q_hi) ? 1.0 : (q0_val - q_lo) * inv;
+    const double c = ((a * a) * a - a) * c26;
+    const double d = ((b * b) * b - b) * c26;
+    const double y_lo = (ch0 == lo0) ? 1.0 : 0.0;
+    const double y_hi = (ch0 == hi0) ? 1.0 : 0.0;
+    const double val =
+        (a * y_lo + b * y_hi) + (c * d2y_ch[lo0] + d * d2y_ch[hi0]);
+    r_pl[i] = val * rho[i];
+  }
+}
+
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane_b8(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch, const double *__restrict__ q0,
+    const double *__restrict__ dq0_drho,
+    const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
+    const double *__restrict__ u_pl, double *__restrict__ potential,
+    double *__restrict__ hpot) noexcept {
+  if (n_plane <= 0 || nqs < 2 || nqs > detail::kVdwMaxTabNqs)
+    return;
+  double tab[detail::kVdwTabW * (detail::kVdwMaxTabNqs - 1)];
+  detail::vdw_interval_table(nqs, q_mesh, tab);
+  const int max_lo0 = nqs - 2;
+  const double x_end = q_mesh[nqs - 1];
+  const int is_last_ch = (ch0 == nqs - 1);
+  for (int i = 0; i < n_plane; ++i) {
+    const double u_val = u_pl[i];
+    const int bin = bin8[i];
+    if (bin < 0) {
+      if (is_last_ch)
+        potential[i] = potential[i] + u_val;
+      continue;
+    }
+    const int lo0 = static_cast<int>(detail::vdw_bin8_to_lo0(bin8[i], max_lo0));
+    const double q0_val = q0[i];
+    const double dr = dq0_drho[i];
+    const double dg = dq0_dgradrho[i];
+    if (q0_val == x_end && lo0 == max_lo0 && dr == 0.0 && dg == 0.0) {
+      if (is_last_ch)
+        potential[i] = potential[i] + u_val;
+      continue;
+    }
+    const int hi0 = lo0 + 1;
+    const double q_lo = q_mesh[lo0];
+    const double q_hi = q_mesh[hi0];
+    const double inv = tab[detail::kVdwTabW * lo0 + 0];
+    const double dq_6 = tab[detail::kVdwTabW * lo0 + 1];
+    const double c26 = tab[detail::kVdwTabW * lo0 + 2];
+    const double a = (q0_val == q_lo) ? 1.0 : (q_hi - q0_val) * inv;
+    const double b = (q0_val == q_hi) ? 1.0 : (q0_val - q_lo) * inv;
+    const double a2 = a * a;
+    const double b2 = b * b;
+    const double c = (a2 * a - a) * c26;
+    const double d = (b2 * b - b) * c26;
+    const double e = (3.0 * a2 - 1.0) * dq_6;
+    const double f = (3.0 * b2 - 1.0) * dq_6;
+    const double y_lo = (ch0 == lo0) ? 1.0 : 0.0;
+    const double y_hi = (ch0 == hi0) ? 1.0 : 0.0;
+    const double d2_lo = d2y_ch[lo0];
+    const double d2_hi = d2y_ch[hi0];
+    const double dP_dq0 = (((y_hi - y_lo) * inv) - e * d2_lo) + f * d2_hi;
+    const double P = (((a * y_lo) + (b * y_hi)) + (c * d2_lo)) + (d * d2_hi);
+    potential[i] = potential[i] + u_val * (P + dP_dq0 * dr);
+    if (q0_val != x_end)
+      hpot[i] = hpot[i] + (u_val * dP_dq0) * dg;
+  }
+}
+
+inline void vdw_spline_theta_plane_k2(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch0, const double *__restrict__ d2y_ch1,
+    const double *__restrict__ q0, const double *__restrict__ rho,
+    const int8_t *__restrict__ bin8, double *__restrict__ r_pl0,
+    double *__restrict__ r_pl1) noexcept {
+  if (n_plane <= 0 || nqs < 2 || nqs > detail::kVdwMaxTabNqs || ch0 < 0 ||
+      ch0 + 1 >= nqs)
+    return;
+  double tab[detail::kVdwTabW * (detail::kVdwMaxTabNqs - 1)];
+  detail::vdw_interval_table(nqs, q_mesh, tab);
+  if (nqs <= 24) {
+    double q_mesh24[24], inv24[24], dq26_24[24], d2_0_24[24], d2_1_24[24];
+    detail::vdw_pack_tab24(q_mesh24, q_mesh, 1, nqs);
+    detail::vdw_pack_tab24(inv24, tab + 0, detail::kVdwTabW, nqs - 1);
+    detail::vdw_pack_tab24(dq26_24, tab + 2, detail::kVdwTabW, nqs - 1);
+    detail::vdw_pack_tab24(d2_0_24, d2y_ch0, 1, nqs);
+    detail::vdw_pack_tab24(d2_1_24, d2y_ch1, 1, nqs);
+    detail::vdw_spline_theta_plane_k2_fast(
+        static_cast<int64_t>(n_plane), static_cast<int64_t>(nqs),
+        static_cast<int64_t>(ch0), q_mesh24, inv24, dq26_24, d2_0_24, d2_1_24,
+        q0, rho, bin8, r_pl0, r_pl1);
+    return;
+  }
+  detail::vdw_spline_theta_k2_scalar(n_plane, nqs, ch0, q_mesh, d2y_ch0,
+                                     d2y_ch1, tab, q0, rho, bin8, r_pl0, r_pl1);
+}
+
+inline void vdw_accum_pot_plane_k2(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch0, const double *__restrict__ d2y_ch1,
     const double *__restrict__ q0, const double *__restrict__ dq0_drho,
     const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
     const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
     double *__restrict__ potential, double *__restrict__ hpot) noexcept {
-  if (n_plane <= 0 || nqs < 2 || nqs > 24 || ch0 < 0 || ch0 + 1 >= nqs)
+  if (n_plane <= 0 || nqs < 2 || nqs > detail::kVdwMaxTabNqs || ch0 < 0 ||
+      ch0 + 1 >= nqs)
     return;
-  if (ch0 + 1 == nqs - 1) {
-    vdw_accum_pot_plane_k2_body<true>(
-        n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
-        q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
+  double tab[detail::kVdwTabW * (detail::kVdwMaxTabNqs - 1)];
+  detail::vdw_interval_table(nqs, q_mesh, tab);
+  if (nqs <= 24) {
+    double q_mesh24[24], inv24[24], dq6_24[24], dq26_24[24];
+    double d2_0_24[24], d2_1_24[24];
+    detail::vdw_pack_tab24(q_mesh24, q_mesh, 1, nqs);
+    detail::vdw_pack_tab24(inv24, tab + 0, detail::kVdwTabW, nqs - 1);
+    detail::vdw_pack_tab24(dq6_24, tab + 1, detail::kVdwTabW, nqs - 1);
+    detail::vdw_pack_tab24(dq26_24, tab + 2, detail::kVdwTabW, nqs - 1);
+    detail::vdw_pack_tab24(d2_0_24, d2y_ch0, 1, nqs);
+    detail::vdw_pack_tab24(d2_1_24, d2y_ch1, 1, nqs);
+    if (ch0 + 1 == nqs - 1) {
+      detail::vdw_accum_pot_plane_k2_body<true>(
+          n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
+          q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
+    } else {
+      detail::vdw_accum_pot_plane_k2_body<false>(
+          n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
+          q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
+    }
+    return;
+  }
+  detail::vdw_accum_pot_k2_scalar(n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
+                                  tab, q0, dq0_drho, dq0_dgradrho, bin8, u_pl0,
+                                  u_pl1, potential, hpot);
+}
+
+/* ============================================================================
+ * Region 4: X-FFT Chunks, Plane Pack/Unpack, 3D Transposes, Plane Combines
+ * ============================================================================
+ */
+#if defined(__FFTW3)
+inline void vdw_x_fft_fw_chunk(int nx, int pitch_loc, int r0, int nb,
+                               void *plan, const double *__restrict__ sbuf_h,
+                               double *__restrict__ g_2d,
+                               double *__restrict__ scratch_a) noexcept {
+  if (nx <= 0 || nb <= 0)
+    return;
+  const size_t r0_ri = static_cast<size_t>(r0) * 2U;
+  double *g_chunk = g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
+  if (__builtin_expect((((reinterpret_cast<uintptr_t>(g_chunk) ^
+                          reinterpret_cast<uintptr_t>(scratch_a)) &
+                         63U) == 0U),
+                       1)) {
+    cp2k::pw::pw_transpose_c128_2d(
+        static_cast<int64_t>(nb), static_cast<int64_t>(nx), sbuf_h + r0_ri,
+        static_cast<int64_t>(pitch_loc), g_chunk, static_cast<int64_t>(nx));
+    fftw_execute_dft(static_cast<fftw_plan>(plan),
+                     reinterpret_cast<fftw_complex *>(g_chunk),
+                     reinterpret_cast<fftw_complex *>(g_chunk));
   } else {
-    vdw_accum_pot_plane_k2_body<false>(
-        n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
-        q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
+    cp2k::pw::pw_transpose_c128_2d(
+        static_cast<int64_t>(nb), static_cast<int64_t>(nx), sbuf_h + r0_ri,
+        static_cast<int64_t>(pitch_loc), scratch_a, static_cast<int64_t>(nx));
+    fftw_execute_dft(static_cast<fftw_plan>(plan),
+                     reinterpret_cast<fftw_complex *>(scratch_a),
+                     reinterpret_cast<fftw_complex *>(scratch_a));
+    std::memcpy(g_chunk, scratch_a,
+                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
+                    sizeof(double));
   }
 }
 
-} // namespace cp2k::vdw::detail
+inline void vdw_x_fft_bw_chunk(int nx, int pitch_loc, int r0, int nb,
+                               void *plan, const double *__restrict__ g_2d,
+                               double *__restrict__ sbuf_h,
+                               double *__restrict__ scratch_a,
+                               double *__restrict__ scratch_b) noexcept {
+  if (nx <= 0 || nb <= 0)
+    return;
+  const double *g_chunk =
+      g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
+  const double *in_ptr = nullptr;
+  if (__builtin_expect((((reinterpret_cast<uintptr_t>(g_chunk) ^
+                          reinterpret_cast<uintptr_t>(scratch_b)) &
+                         63U) == 0U),
+                       1)) {
+    in_ptr = g_chunk;
+  } else {
+    std::memcpy(scratch_b, g_chunk,
+                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
+                    sizeof(double));
+    in_ptr = scratch_b;
+  }
+  fftw_execute_dft(static_cast<fftw_plan>(plan),
+                   reinterpret_cast<fftw_complex *>(const_cast<double *>(in_ptr)),
+                   reinterpret_cast<fftw_complex *>(scratch_a));
+  cp2k::pw::pw_transpose_c128_2d(
+      static_cast<int64_t>(nx), static_cast<int64_t>(nb), scratch_a,
+      static_cast<int64_t>(nx), sbuf_h + static_cast<size_t>(r0) * 2U,
+      static_cast<int64_t>(pitch_loc));
+}
+
+inline void vdw_x_fft_fw_chunk_pe(
+    int nx, int pitch_loc, int r0, int nb, int num_pe,
+    const int *__restrict__ x_cnt, const int *__restrict__ x_off,
+    const int *__restrict__ rcount, const int *__restrict__ rdispl, int kc,
+    int k_ch, void *plan, const double *__restrict__ sbuf_h,
+    double *__restrict__ g_2d, double *__restrict__ scratch_a) noexcept {
+  if (nx <= 0 || nb <= 0)
+    return;
+  double *g_chunk =
+      g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
+  const bool direct = (((reinterpret_cast<uintptr_t>(g_chunk) ^
+                         reinterpret_cast<uintptr_t>(scratch_a)) &
+                        63U) == 0U);
+  double *dst = direct ? g_chunk : scratch_a;
+  for (int ip = 0; ip < num_pe; ++ip) {
+    const int xc = x_cnt[ip];
+    if (xc <= 0)
+      continue;
+    const size_t pe_off =
+        (static_cast<size_t>(kc) * static_cast<size_t>(rdispl[ip]) +
+         static_cast<size_t>(k_ch) * static_cast<size_t>(rcount[ip])) *
+        2U;
+    cp2k::pw::pw_transpose_c128_2d(
+        static_cast<int64_t>(nb), static_cast<int64_t>(xc),
+        sbuf_h + pe_off + static_cast<size_t>(r0) * 2U,
+        static_cast<int64_t>(pitch_loc),
+        dst + static_cast<size_t>(x_off[ip]) * 2U, static_cast<int64_t>(nx));
+  }
+  fftw_execute_dft(static_cast<fftw_plan>(plan),
+                   reinterpret_cast<fftw_complex *>(dst),
+                   reinterpret_cast<fftw_complex *>(dst));
+  if (!direct) {
+    std::memcpy(g_chunk, scratch_a,
+                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
+                    sizeof(double));
+  }
+}
+
+inline void vdw_x_fft_bw_chunk_pe(
+    int nx, int nray_loc, int pitch_loc, int r0, int nb, int num_pe,
+    const int *__restrict__ x_cnt, const int *__restrict__ x_off,
+    const int *__restrict__ rcount, const int *__restrict__ rdispl, int kc,
+    int k_ch, void *plan, const double *__restrict__ g_2d,
+    double *__restrict__ sbuf_h, double *__restrict__ scratch_a,
+    double *__restrict__ scratch_b) noexcept {
+  if (nx <= 0 || nb <= 0)
+    return;
+  const double *g_chunk =
+      g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
+  const double *in_ptr = nullptr;
+  if (__builtin_expect((((reinterpret_cast<uintptr_t>(g_chunk) ^
+                          reinterpret_cast<uintptr_t>(scratch_b)) &
+                         63U) == 0U),
+                       1)) {
+    in_ptr = g_chunk;
+  } else {
+    std::memcpy(scratch_b, g_chunk,
+                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
+                    sizeof(double));
+    in_ptr = scratch_b;
+  }
+  fftw_execute_dft(static_cast<fftw_plan>(plan),
+                   reinterpret_cast<fftw_complex *>(const_cast<double *>(in_ptr)),
+                   reinterpret_cast<fftw_complex *>(scratch_a));
+  const int pad_tail =
+      (r0 + nb == nray_loc && pitch_loc > nray_loc) ? (pitch_loc - nray_loc)
+                                                    : 0;
+  for (int ip = 0; ip < num_pe; ++ip) {
+    const int xc = x_cnt[ip];
+    if (xc <= 0)
+      continue;
+    const size_t pe_off =
+        (static_cast<size_t>(kc) * static_cast<size_t>(rdispl[ip]) +
+         static_cast<size_t>(k_ch) * static_cast<size_t>(rcount[ip])) *
+        2U;
+    cp2k::pw::pw_transpose_c128_2d(
+        static_cast<int64_t>(xc), static_cast<int64_t>(nb),
+        scratch_a + static_cast<size_t>(x_off[ip]) * 2U,
+        static_cast<int64_t>(nx),
+        sbuf_h + pe_off + static_cast<size_t>(r0) * 2U,
+        static_cast<int64_t>(pitch_loc));
+    if (pad_tail > 0) {
+      const size_t pad_bytes = static_cast<size_t>(pad_tail) * 2U * sizeof(double);
+      double *dst_pad = sbuf_h + pe_off + static_cast<size_t>(nray_loc) * 2U;
+      for (int ix = 0; ix < xc; ++ix) {
+        std::memset(dst_pad +
+                        static_cast<size_t>(ix) * static_cast<size_t>(pitch_loc) *
+                            2U,
+                    0, pad_bytes);
+      }
+    }
+  }
+}
+
+inline void vdw_x_fft_fw_chunk_pe_2ch(
+    int nx, int pitch_loc, int r0, int nb, int num_pe,
+    const int *__restrict__ x_cnt, const int *__restrict__ x_off,
+    const int *__restrict__ rcount, const int *__restrict__ rdispl, void *plan,
+    const double *__restrict__ sbuf_h, double *__restrict__ g_2d_0,
+    double *__restrict__ g_2d_1, double *__restrict__ scratch_a) noexcept {
+  if (nx <= 0 || nb <= 0)
+    return;
+  vdw_x_fft_fw_chunk_pe(nx, pitch_loc, r0, nb, num_pe, x_cnt, x_off, rcount,
+                        rdispl, 2, 0, plan, sbuf_h, g_2d_0, scratch_a);
+  vdw_x_fft_fw_chunk_pe(nx, pitch_loc, r0, nb, num_pe, x_cnt, x_off, rcount,
+                        rdispl, 2, 1, plan, sbuf_h, g_2d_1, scratch_a);
+}
+
+inline void vdw_x_fft_bw_chunk_pe_2ch(
+    int nx, int nray_loc, int pitch_loc, int r0, int nb, int num_pe,
+    const int *__restrict__ x_cnt, const int *__restrict__ x_off,
+    const int *__restrict__ rcount, const int *__restrict__ rdispl, void *plan,
+    const double *__restrict__ g_2d_0, const double *__restrict__ g_2d_1,
+    double *__restrict__ sbuf_h, double *__restrict__ scratch_a,
+    double *__restrict__ scratch_b) noexcept {
+  if (nx <= 0 || nb <= 0)
+    return;
+  vdw_x_fft_bw_chunk_pe(nx, nray_loc, pitch_loc, r0, nb, num_pe, x_cnt, x_off,
+                        rcount, rdispl, 2, 0, plan, g_2d_0, sbuf_h, scratch_a,
+                        scratch_b);
+  vdw_x_fft_bw_chunk_pe(nx, nray_loc, pitch_loc, r0, nb, num_pe, x_cnt, x_off,
+                        rcount, rdispl, 2, 1, plan, g_2d_1, sbuf_h, scratch_a,
+                        scratch_b);
+}
+#endif
+
+inline void vdw_pack_rtile_plane(
+    int num_pe, int ix0, int idir0, const int *__restrict__ nray_h,
+    const int *__restrict__ pitch_rt_h, const int *__restrict__ ray_off,
+    const int *__restrict__ sd3, const double *__restrict__ c_flat,
+    double *__restrict__ rr_h) noexcept {
+  const int slot = ix0 * 3 + idir0;
+  for (int ip = 0; ip < num_pe; ++ip) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const int nrt_ip = pitch_rt_h[ip];
+    const size_t base =
+        (static_cast<size_t>(sd3[ip]) +
+         static_cast<size_t>(slot) * static_cast<size_t>(nrt_ip)) *
+        2U;
+    std::memcpy(rr_h + base, c_flat + static_cast<size_t>(ray_off[ip]) * 2U,
+                static_cast<size_t>(nr) * 2U * sizeof(double));
+    if (nrt_ip > nr) {
+      std::memset(rr_h + base + static_cast<size_t>(nr) * 2U, 0,
+                  static_cast<size_t>(nrt_ip - nr) * 2U * sizeof(double));
+    }
+  }
+}
+
+inline void vdw_unpack_plane(int num_pe, int ix0, const int *__restrict__ nray_h,
+                             const int *__restrict__ pitch_h,
+                             const int *__restrict__ ray_off,
+                             const int *__restrict__ sdispl,
+                             const double *__restrict__ rr_h,
+                             double *__restrict__ c_flat) noexcept {
+  for (int ip = 0; ip < num_pe; ++ip) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const size_t base =
+        (static_cast<size_t>(sdispl[ip]) +
+         static_cast<size_t>(pitch_h[ip]) * static_cast<size_t>(ix0)) *
+        2U;
+    std::memcpy(c_flat + static_cast<size_t>(ray_off[ip]) * 2U, rr_h + base,
+                static_cast<size_t>(nr) * 2U * sizeof(double));
+  }
+}
+
+inline void vdw_pack_plane_2ch(int num_pe, int ix0, int k_ch,
+                               const int *__restrict__ nray_h,
+                               const int *__restrict__ pitch_h,
+                               const int *__restrict__ ray_off,
+                               const int *__restrict__ scount,
+                               const int *__restrict__ sdispl,
+                               const double *__restrict__ c_flat,
+                               double *__restrict__ rr_h) noexcept {
+  for (int ip = 0; ip < num_pe; ++ip) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const int ph = pitch_h[ip];
+    const size_t base =
+        (2U * static_cast<size_t>(sdispl[ip]) +
+         static_cast<size_t>(k_ch) * static_cast<size_t>(scount[ip]) +
+         static_cast<size_t>(ph) * static_cast<size_t>(ix0)) *
+        2U;
+    std::memcpy(rr_h + base, c_flat + static_cast<size_t>(ray_off[ip]) * 2U,
+                static_cast<size_t>(nr) * 2U * sizeof(double));
+    if (ph > nr) {
+      std::memset(rr_h + base + static_cast<size_t>(nr) * 2U, 0,
+                  static_cast<size_t>(ph - nr) * 2U * sizeof(double));
+    }
+  }
+}
+
+inline void vdw_unpack_plane_2ch(
+    int num_pe, int ix0, int k_ch, const int *__restrict__ nray_h,
+    const int *__restrict__ pitch_h, const int *__restrict__ ray_off,
+    const int *__restrict__ scount, const int *__restrict__ sdispl,
+    const double *__restrict__ rr_h, double *__restrict__ c_flat) noexcept {
+  for (int ip = 0; ip < num_pe; ++ip) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const size_t base =
+        (2U * static_cast<size_t>(sdispl[ip]) +
+         static_cast<size_t>(k_ch) * static_cast<size_t>(scount[ip]) +
+         static_cast<size_t>(pitch_h[ip]) * static_cast<size_t>(ix0)) *
+        2U;
+    std::memcpy(c_flat + static_cast<size_t>(ray_off[ip]) * 2U, rr_h + base,
+                static_cast<size_t>(nr) * 2U * sizeof(double));
+  }
+}
+
+inline void vdw_transpose_xyz_to_zyx(int nx_loc, int ny, int nz,
+                                     const double *__restrict__ src_xyz,
+                                     double *__restrict__ dst_zyx) noexcept {
+  detail::vdw_transpose_3d_driver(nx_loc, ny, nz, src_xyz, nullptr, dst_zyx,
+                                  true, 0);
+}
+
+inline void vdw_transpose_xyz_sum2_to_zyx(
+    int nx_loc, int ny, int nz, const double *__restrict__ src1_xyz,
+    const double *__restrict__ src2_xyz, double *__restrict__ dst_zyx) noexcept {
+  detail::vdw_transpose_3d_driver(nx_loc, ny, nz, src1_xyz, src2_xyz, dst_zyx,
+                                  true, 0);
+}
+
+inline void vdw_transpose_xyz_add_to_zyx(int nx_loc, int ny, int nz,
+                                         const double *__restrict__ src_xyz,
+                                         double *__restrict__ dst_zyx) noexcept {
+  detail::vdw_transpose_3d_driver(nx_loc, ny, nz, src_xyz, nullptr, dst_zyx,
+                                  true, 1);
+}
+
+inline void vdw_transpose_zyx_to_xyz(int nx_loc, int ny, int nz,
+                                     const double *__restrict__ src_zyx,
+                                     double *__restrict__ dst_xyz) noexcept {
+  detail::vdw_transpose_3d_driver(nx_loc, ny, nz, src_zyx, nullptr, dst_xyz,
+                                  false, 0);
+}
+
+inline void vdw_transpose_zyx_add_to_xyz(int nx_loc, int ny, int nz,
+                                         const double *__restrict__ src_zyx,
+                                         double *__restrict__ dst_xyz) noexcept {
+  detail::vdw_transpose_3d_driver(nx_loc, ny, nz, src_zyx, nullptr, dst_xyz,
+                                  false, 1);
+}
+
+inline void vdw_add_out_plane(int n, const double *__restrict__ a,
+                              const double *__restrict__ b,
+                              double *__restrict__ out) noexcept {
+  for (int i = 0; i < n; ++i)
+    out[i] = a[i] + b[i];
+}
+
+inline void vdw_fma_plane(int64_t n, const double *__restrict__ hpot,
+                          const double *__restrict__ drho,
+                          const double *__restrict__ flux,
+                          double *__restrict__ out) noexcept {
+  for (int64_t i = 0; i < n; ++i)
+    out[i] = detail::muladd_compat(hpot[i], drho[i], flux[i]);
+}
+
+} // namespace cp2k::vdw
 
 #endif /* QS_DISPERSION_NONLOC_KERNELS_HPP */

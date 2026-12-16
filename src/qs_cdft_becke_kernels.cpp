@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 #ifdef _OPENMP
@@ -24,6 +26,71 @@ namespace {
 inline constexpr int kTile = 8;
 inline constexpr double kGradTh = 1.0e-8;
 inline constexpr double kWeightSumTol = 1.0e-6;
+
+inline bool checked_mul(size_t a, size_t b, size_t &out) noexcept {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+    return false;
+  }
+  out = a * b;
+  return true;
+}
+
+inline bool validate_common_args(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const double *coords, const double *cutoffs, int32_t adjust,
+    const double *aij, int32_t ncatom, const int32_t *catoms, int32_t ngroup,
+    const int32_t *group_offsets, const int32_t *group_atoms,
+    const double *group_coeffs) noexcept {
+  if (natom <= 0 || ngroup <= 0 || ncatom < 0 || bo_lo == nullptr ||
+      bo_hi == nullptr || dr == nullptr || shift == nullptr ||
+      cell_diag == nullptr || coords == nullptr || cutoffs == nullptr ||
+      group_offsets == nullptr) {
+    return false;
+  }
+  if ((ncatom > 0 && catoms == nullptr) || (adjust != 0 && aij == nullptr)) {
+    return false;
+  }
+  for (int d = 0; d < 3; ++d) {
+    if (!(cell_diag[d] > 0.0)) {
+      return false;
+    }
+  }
+  if (group_offsets[0] != 0) {
+    return false;
+  }
+  for (int32_t g = 0; g < ngroup; ++g) {
+    if (group_offsets[g + 1] < group_offsets[g]) {
+      return false;
+    }
+  }
+  const int32_t tot_g = group_offsets[ngroup];
+  if (tot_g > 0 && (group_atoms == nullptr || group_coeffs == nullptr)) {
+    return false;
+  }
+  for (int32_t p = 0; p < tot_g; ++p) {
+    if (group_atoms[p] < 1 || group_atoms[p] > natom) {
+      return false;
+    }
+  }
+  for (int32_t c = 0; c < ncatom; ++c) {
+    if (catoms[c] < 1 || catoms[c] > natom) {
+      return false;
+    }
+  }
+  size_t nn = 0, gn = 0, gnt = 0, total_out = 0;
+  if (!checked_mul(static_cast<size_t>(natom), static_cast<size_t>(natom), nn) ||
+      !checked_mul(static_cast<size_t>(ngroup), static_cast<size_t>(natom),
+                   gn) ||
+      !checked_mul(gn, static_cast<size_t>(kTile), gnt) ||
+      !checked_mul(gn, static_cast<size_t>(3), total_out)) {
+    return false;
+  }
+  (void)nn;
+  (void)gnt;
+  (void)total_out;
+  return true;
+}
 
 inline double wrap_coord(double r, double L) noexcept {
   return r - std::floor(r / L) * L - 0.5 * L;
@@ -101,7 +168,11 @@ BeckeSystem build_system(int32_t natom, const int32_t bo_lo[3],
     sys.rz[i] = wrap_coord(coords[3 * i + 2], sys.L[2]);
     const double c = cutoffs[i];
     sys.cutoffs[i] = c;
-    sys.cutoffs2[i] = (c >= 0.0) ? (c * c) : -1.0;
+    // Pad conservative coarse-box cutoff^2 so 1-ULP rounding in filter_tile_atoms
+    // never drops exact Pythagorean boundary points; exact d <= cutoffs[i] still
+    // runs per grid point inside eval_becke_product_tile / force_pairs.
+    const double c_pad = (c >= 0.0) ? (c + 1.0e-9 * (1.0 + c)) : -1.0;
+    sys.cutoffs2[i] = (c >= 0.0) ? (c_pad * c_pad) : -1.0;
   }
 
   sys.is_constraint.assign(natom, 0);
@@ -576,7 +647,7 @@ inline void zero_weight_charge_tile(int32_t ngroup, int32_t ncatom,
 
 extern "C" {
 
-void cp2k_hpc_becke_weight(
+int32_t cp2k_hpc_becke_weight(
     int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
     const double dr[3], const double shift[3], const double cell_diag[3],
     const int32_t perd[3], const double *coords, const double *cutoffs,
@@ -586,200 +657,237 @@ void cp2k_hpc_becke_weight(
     int32_t cavity_confine, double eps_cavity, const double *cavity,
     int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t compute_charges,
     double *const *weight_ptrs, double *const *charge_ptrs) {
-  if (natom <= 0 || ngroup <= 0 || weight_ptrs == nullptr ||
-      coords == nullptr || cutoffs == nullptr) {
-    return;
-  }
-  const BeckeSystem sys = build_system(
-      natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, adjust,
-      aij, should_skip, ncatom, catoms, ngroup, group_offsets, group_atoms,
-      group_coeffs);
-  if (sys.nx <= 0 || sys.ny <= 0 || sys.nz <= 0) {
-    return;
-  }
-
-  const bool cav_on = (cavity_confine != 0);
-  const bool chk_charges = (compute_charges != 0 && charge_ptrs != nullptr);
-  if (cav_on && cavity == nullptr) {
-    const size_t ngrid = static_cast<size_t>(sys.nx) * sys.ny * sys.nz;
+  try {
+    if (!validate_common_args(natom, bo_lo, bo_hi, dr, shift, cell_diag, coords,
+                              cutoffs, adjust, aij, ncatom, catoms, ngroup,
+                              group_offsets, group_atoms, group_coeffs) ||
+        weight_ptrs == nullptr) {
+      return -1;
+    }
+    const bool chk_charges = (compute_charges != 0 && charge_ptrs != nullptr);
+    const int64_t nx = static_cast<int64_t>(bo_hi[0]) - bo_lo[0] + 1;
+    const int64_t ny = static_cast<int64_t>(bo_hi[1]) - bo_lo[1] + 1;
+    const int64_t nz = static_cast<int64_t>(bo_hi[2]) - bo_lo[2] + 1;
+    if (nx <= 0 || ny <= 0 || nz <= 0) {
+      return 0;
+    }
     for (int32_t g = 0; g < ngroup; ++g) {
-      std::memset(weight_ptrs[g], 0, ngrid * sizeof(double));
+      if (weight_ptrs[g] == nullptr) {
+        return -1;
+      }
     }
     if (chk_charges) {
       for (int32_t c = 0; c < ncatom; ++c) {
-        std::memset(charge_ptrs[c], 0, ngrid * sizeof(double));
+        if (charge_ptrs[c] == nullptr) {
+          return -1;
+        }
       }
     }
-    return;
-  }
-  const int64_t total_lines = sys.ny * sys.nz;
+    const BeckeSystem sys = build_system(
+        natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs,
+        adjust, aij, should_skip, ncatom, catoms, ngroup, group_offsets,
+        group_atoms, group_coeffs);
+
+    const bool cav_on = (cavity_confine != 0);
+    if (cav_on && cavity == nullptr) {
+      size_t ngrid_xy = 0, ngrid = 0;
+      if (!checked_mul(static_cast<size_t>(sys.nx), static_cast<size_t>(sys.ny),
+                       ngrid_xy) ||
+          !checked_mul(ngrid_xy, static_cast<size_t>(sys.nz), ngrid)) {
+        return -1;
+      }
+      for (int32_t g = 0; g < ngroup; ++g) {
+        std::memset(weight_ptrs[g], 0, ngrid * sizeof(double));
+      }
+      if (chk_charges) {
+        for (int32_t c = 0; c < ncatom; ++c) {
+          std::memset(charge_ptrs[c], 0, ngrid * sizeof(double));
+        }
+      }
+      return 0;
+    }
+    const int64_t total_lines = sys.ny * sys.nz;
+#ifdef _OPENMP
+    const int max_thr = std::max(1, omp_get_max_threads());
+#else
+    const int max_thr = 1;
+#endif
+    std::vector<ThreadWorkspace> wss(static_cast<size_t>(max_thr));
+    for (int t = 0; t < max_thr; ++t) {
+      wss[static_cast<size_t>(t)].init(natom, ngroup, false);
+    }
 
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
-  {
-    ThreadWorkspace ws;
-    ws.init(natom, ngroup, false);
-    int64_t cached_iz = -1;
+    {
+#ifdef _OPENMP
+      const int tid = omp_get_thread_num();
+#else
+      const int tid = 0;
+#endif
+      ThreadWorkspace &ws = wss[static_cast<size_t>(tid)];
 
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 4)
 #endif
-    for (int64_t line = 0; line < total_lines; ++line) {
-      const int64_t iz = line / sys.ny;
-      const int64_t iy = line - iz * sys.ny;
-      const int32_t fort_z = sys.bo_lo[2] + static_cast<int32_t>(iz);
-      const size_t line_base =
-          static_cast<size_t>(iy) * sys.nx +
-          static_cast<size_t>(iz) * sys.nx * sys.ny;
+      for (int64_t line = 0; line < total_lines; ++line) {
+        const int64_t iz = line / sys.ny;
+        const int64_t iy = line - iz * sys.ny;
+        const int32_t fort_z = sys.bo_lo[2] + static_cast<int32_t>(iz);
+        const size_t line_base =
+            static_cast<size_t>(iy) * sys.nx +
+            static_cast<size_t>(iz) * sys.nx * sys.ny;
 
-      if (cav_on && (fort_z < cav_iz_lo || fort_z > cav_iz_hi)) {
-        zero_weight_charge_tile(ngroup, ncatom, chk_charges, line_base,
-                                static_cast<int32_t>(sys.nx), weight_ptrs,
-                                charge_ptrs);
-        continue;
-      }
+        if (cav_on && (fort_z < cav_iz_lo || fort_z > cav_iz_hi)) {
+          zero_weight_charge_tile(ngroup, ncatom, chk_charges, line_base,
+                                  static_cast<int32_t>(sys.nx), weight_ptrs,
+                                  charge_ptrs);
+          continue;
+        }
 
-      if (iz != cached_iz) {
-        cached_iz = iz;
-      }
-      precompute_line_yz(sys, iy, iz, ws);
+        precompute_line_yz(sys, iy, iz, ws);
 
-      const size_t cav_line_base =
-          cav_on ? (static_cast<size_t>(iy) * sys.nx +
-                    static_cast<size_t>(fort_z - cav_iz_lo) * sys.nx * sys.ny)
-                 : 0;
+        const size_t cav_line_base =
+            cav_on ? (static_cast<size_t>(iy) * sys.nx +
+                      static_cast<size_t>(fort_z - cav_iz_lo) * sys.nx * sys.ny)
+                   : 0;
 
-      for (int64_t x_beg = 0; x_beg < sys.nx; x_beg += kTile) {
-        const int32_t len = static_cast<int32_t>(
-            std::min<int64_t>(kTile, sys.nx - x_beg));
-        const size_t tile_base = line_base + static_cast<size_t>(x_beg);
+        for (int64_t x_beg = 0; x_beg < sys.nx; x_beg += kTile) {
+          const int32_t len = static_cast<int32_t>(
+              std::min<int64_t>(kTile, sys.nx - x_beg));
+          const size_t tile_base = line_base + static_cast<size_t>(x_beg);
 
-        bool cav_active[kTile];
-        bool any_cav = false;
-        if (cav_on) {
-          const double *__restrict__ cp =
-              cavity + cav_line_base + static_cast<size_t>(x_beg);
-          for (int32_t k = 0; k < len; ++k) {
-            const bool ok = (cp[k] >= eps_cavity);
-            cav_active[k] = ok;
-            any_cav |= ok;
+          bool cav_active[kTile];
+          bool any_cav = false;
+          if (cav_on) {
+            const double *__restrict__ cp =
+                cavity + cav_line_base + static_cast<size_t>(x_beg);
+            for (int32_t k = 0; k < len; ++k) {
+              const bool ok = (cp[k] >= eps_cavity);
+              cav_active[k] = ok;
+              any_cav |= ok;
+            }
+            if (!any_cav) {
+              zero_weight_charge_tile(ngroup, ncatom, chk_charges, tile_base,
+                                      len, weight_ptrs, charge_ptrs);
+              continue;
+            }
+          } else {
+            for (int32_t k = 0; k < len; ++k) {
+              cav_active[k] = true;
+            }
           }
-          if (!any_cav) {
+
+          bool any_constraint_act = false;
+          const int32_t n_act =
+              filter_tile_atoms(sys, x_beg, len, ws, any_constraint_act);
+
+          if (n_act == 0 || (sys.should_skip && !any_constraint_act)) {
             zero_weight_charge_tile(ngroup, ncatom, chk_charges, tile_base, len,
                                     weight_ptrs, charge_ptrs);
             continue;
           }
-        } else {
-          for (int32_t k = 0; k < len; ++k) {
-            cav_active[k] = true;
+
+          compute_tile_distances(sys, x_beg, len, false, ws);
+          if (sys.adjust) {
+            eval_becke_product_tile<true>(sys, n_act, len, false, ws);
+          } else {
+            eval_becke_product_tile<false>(sys, n_act, len, false, ws);
           }
-        }
 
-        bool any_constraint_act = false;
-        const int32_t n_act =
-            filter_tile_atoms(sys, x_beg, len, ws, any_constraint_act);
-
-        if (n_act == 0 || (sys.should_skip && !any_constraint_act)) {
-          zero_weight_charge_tile(ngroup, ncatom, chk_charges, tile_base, len,
-                                  weight_ptrs, charge_ptrs);
-          continue;
-        }
-
-        compute_tile_distances(sys, x_beg, len, false, ws);
-        if (sys.adjust) {
-          eval_becke_product_tile<true>(sys, n_act, len, false, ws);
-        } else {
-          eval_becke_product_tile<false>(sys, n_act, len, false, ws);
-        }
-
-        // Check per-point constraint skip (when should_skip) + sum_P
-        bool pt_skip[kTile];
-        for (int32_t k = 0; k < len; ++k) {
-          ws.sumP[k] = 0.0;
-          pt_skip[k] = !cav_active[k];
-        }
-        if (sys.should_skip) {
+          // Check per-point constraint skip (when should_skip) + sum_P
+          bool pt_skip[kTile];
           for (int32_t k = 0; k < len; ++k) {
-            bool any_c = false;
-            for (int32_t c = 0; c < ncatom; ++c) {
-              const int32_t ca = sys.catoms0[c];
-              if (ws.d_tile[static_cast<size_t>(ca) * kTile + k] <=
-                  sys.cutoffs[ca]) {
-                any_c = true;
-                break;
+            ws.sumP[k] = 0.0;
+            pt_skip[k] = !cav_active[k];
+          }
+          if (sys.should_skip) {
+            for (int32_t k = 0; k < len; ++k) {
+              bool any_c = false;
+              for (int32_t c = 0; c < ncatom; ++c) {
+                const int32_t ca = sys.catoms0[c];
+                if (ws.d_tile[static_cast<size_t>(ca) * kTile + k] <=
+                    sys.cutoffs[ca]) {
+                  any_c = true;
+                  break;
+                }
               }
+              pt_skip[k] = pt_skip[k] || !any_c;
             }
-            pt_skip[k] = pt_skip[k] || !any_c;
           }
-        }
 
-        for (int32_t ia = 0; ia < n_act; ++ia) {
-          const double *__restrict__ Pi =
-              ws.P.data() + static_cast<size_t>(ia) * kTile;
-          for (int32_t k = 0; k < len; ++k) {
-            ws.sumP[k] += Pi[k];
-          }
-        }
-
-        for (int32_t g = 0; g < ngroup; ++g) {
-          double *__restrict__ sg =
-              ws.sumG.data() + static_cast<size_t>(g) * kTile;
-          for (int32_t k = 0; k < len; ++k) {
-            sg[k] = 0.0;
-          }
-          const double *__restrict__ gcoeff =
-              sys.group_coeff_mat.data() + static_cast<size_t>(g) * natom;
           for (int32_t ia = 0; ia < n_act; ++ia) {
-            const double cg = gcoeff[ws.act_atoms[ia]];
-            if (cg == 0.0) {
-              continue;
-            }
             const double *__restrict__ Pi =
                 ws.P.data() + static_cast<size_t>(ia) * kTile;
             for (int32_t k = 0; k < len; ++k) {
-              sg[k] += cg * Pi[k];
+              ws.sumP[k] += Pi[k];
             }
           }
-        }
 
-        for (int32_t g = 0; g < ngroup; ++g) {
-          const double *__restrict__ sg =
-              ws.sumG.data() + static_cast<size_t>(g) * kTile;
-          double *__restrict__ wp = weight_ptrs[g] + tile_base;
-          for (int32_t k = 0; k < len; ++k) {
-            const double sp = ws.sumP[k];
-            const bool valid = !pt_skip[k] && (std::abs(sp) > kWeightSumTol);
-            wp[k] = valid ? (sg[k] / sp) : 0.0;
-          }
-        }
-
-        if (chk_charges) {
-          for (int32_t c = 0; c < ncatom; ++c) {
-            const int32_t ca = sys.catoms0[c];
-            const int32_t ia = ws.atom_to_act[ca];
-            double *__restrict__ cp = charge_ptrs[c] + tile_base;
-            if (ia < 0) {
-              for (int32_t k = 0; k < len; ++k) {
-                cp[k] = 0.0;
+          for (int32_t g = 0; g < ngroup; ++g) {
+            double *__restrict__ sg =
+                ws.sumG.data() + static_cast<size_t>(g) * kTile;
+            for (int32_t k = 0; k < len; ++k) {
+              sg[k] = 0.0;
+            }
+            const double *__restrict__ gcoeff =
+                sys.group_coeff_mat.data() + static_cast<size_t>(g) * natom;
+            for (int32_t ia = 0; ia < n_act; ++ia) {
+              const double cg = gcoeff[ws.act_atoms[ia]];
+              if (cg == 0.0) {
+                continue;
               }
-            } else {
-              const double *__restrict__ Pc =
+              const double *__restrict__ Pi =
                   ws.P.data() + static_cast<size_t>(ia) * kTile;
               for (int32_t k = 0; k < len; ++k) {
-                const double sp = ws.sumP[k];
-                const bool valid = !pt_skip[k] && (std::abs(sp) > kWeightSumTol);
-                cp[k] = valid ? (Pc[k] / sp) : 0.0;
+                sg[k] += cg * Pi[k];
+              }
+            }
+          }
+
+          for (int32_t g = 0; g < ngroup; ++g) {
+            const double *__restrict__ sg =
+                ws.sumG.data() + static_cast<size_t>(g) * kTile;
+            double *__restrict__ wp = weight_ptrs[g] + tile_base;
+            for (int32_t k = 0; k < len; ++k) {
+              const double sp = ws.sumP[k];
+              const bool valid = !pt_skip[k] && (std::abs(sp) > kWeightSumTol);
+              wp[k] = valid ? (sg[k] / sp) : 0.0;
+            }
+          }
+
+          if (chk_charges) {
+            for (int32_t c = 0; c < ncatom; ++c) {
+              const int32_t ca = sys.catoms0[c];
+              const int32_t ia = ws.atom_to_act[ca];
+              double *__restrict__ cp = charge_ptrs[c] + tile_base;
+              if (ia < 0) {
+                for (int32_t k = 0; k < len; ++k) {
+                  cp[k] = 0.0;
+                }
+              } else {
+                const double *__restrict__ Pc =
+                    ws.P.data() + static_cast<size_t>(ia) * kTile;
+                for (int32_t k = 0; k < len; ++k) {
+                  const double sp = ws.sumP[k];
+                  const bool valid =
+                      !pt_skip[k] && (std::abs(sp) > kWeightSumTol);
+                  cp[k] = valid ? (Pc[k] / sp) : 0.0;
+                }
               }
             }
           }
         }
       }
     }
+    return 0;
+  } catch (...) {
+    return -1;
   }
 }
 
-void cp2k_hpc_becke_force_streaming(
+int32_t cp2k_hpc_becke_force_streaming(
     int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
     const double dr[3], const double shift[3], const double cell_diag[3],
     const int32_t perd[3], const double *coords, const double *cutoffs,
@@ -790,222 +898,238 @@ void cp2k_hpc_becke_force_streaming(
     int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t nspins,
     const double *rho_alpha, const double *rho_beta, const double *spin_weights,
     double *integrated_out) {
-  if (natom <= 0 || ngroup <= 0 || rho_alpha == nullptr ||
-      spin_weights == nullptr || integrated_out == nullptr ||
-      coords == nullptr || cutoffs == nullptr) {
-    return;
-  }
-  const size_t total_out = static_cast<size_t>(ngroup) * 3 * natom;
-  std::memset(integrated_out, 0, total_out * sizeof(double));
+  try {
+    if (!validate_common_args(natom, bo_lo, bo_hi, dr, shift, cell_diag, coords,
+                              cutoffs, adjust, aij, ncatom, catoms, ngroup,
+                              group_offsets, group_atoms, group_coeffs) ||
+        nspins < 1 || spin_weights == nullptr || integrated_out == nullptr) {
+      return -1;
+    }
+    const size_t total_out = static_cast<size_t>(ngroup) * 3 * natom;
+    std::memset(integrated_out, 0, total_out * sizeof(double));
 
-  const BeckeSystem sys = build_system(
-      natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, adjust,
-      aij, should_skip, ncatom, catoms, ngroup, group_offsets, group_atoms,
-      group_coeffs);
-  if (sys.nx <= 0 || sys.ny <= 0 || sys.nz <= 0) {
-    return;
-  }
+    const int64_t nx = static_cast<int64_t>(bo_hi[0]) - bo_lo[0] + 1;
+    const int64_t ny = static_cast<int64_t>(bo_hi[1]) - bo_lo[1] + 1;
+    const int64_t nz = static_cast<int64_t>(bo_hi[2]) - bo_lo[2] + 1;
+    if (nx <= 0 || ny <= 0 || nz <= 0) {
+      return 0;
+    }
+    if (rho_alpha == nullptr || (nspins >= 2 && rho_beta == nullptr)) {
+      return -1;
+    }
+    if (cavity_confine != 0 && cavity == nullptr) {
+      return 0;
+    }
 
-  if (cavity_confine != 0 && cavity == nullptr) {
-    return;
-  }
-  const bool cav_on = (cavity_confine != 0);
-  const bool has_beta = (nspins >= 2 && rho_beta != nullptr);
-  const int64_t total_lines = sys.ny * sys.nz;
+    const BeckeSystem sys = build_system(
+        natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs,
+        adjust, aij, should_skip, ncatom, catoms, ngroup, group_offsets,
+        group_atoms, group_coeffs);
+
+    const bool cav_on = (cavity_confine != 0);
+    const bool has_beta = (nspins >= 2 && rho_beta != nullptr);
+    const int64_t total_lines = sys.ny * sys.nz;
 
 #ifdef _OPENMP
-  const int max_thr = omp_get_max_threads();
+    const int max_thr = std::max(1, omp_get_max_threads());
 #else
-  const int max_thr = 1;
+    const int max_thr = 1;
 #endif
-  std::vector<std::vector<double>> thr_forces(static_cast<size_t>(max_thr));
+    std::vector<ThreadWorkspace> wss(static_cast<size_t>(max_thr));
+    for (int t = 0; t < max_thr; ++t) {
+      wss[static_cast<size_t>(t)].init(natom, ngroup, true);
+    }
 
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
-  {
+    {
 #ifdef _OPENMP
-    const int tid = omp_get_thread_num();
+      const int tid = omp_get_thread_num();
 #else
-    const int tid = 0;
+      const int tid = 0;
 #endif
-    ThreadWorkspace ws;
-    ws.init(natom, ngroup, true);
+      ThreadWorkspace &ws = wss[static_cast<size_t>(tid)];
 
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 4)
 #endif
-    for (int64_t line = 0; line < total_lines; ++line) {
-      const int64_t iz = line / sys.ny;
-      const int64_t iy = line - iz * sys.ny;
-      const int32_t fort_z = sys.bo_lo[2] + static_cast<int32_t>(iz);
-      if (cav_on && (fort_z < cav_iz_lo || fort_z > cav_iz_hi)) {
-        continue;
-      }
-
-      precompute_line_yz(sys, iy, iz, ws);
-      const size_t line_base =
-          static_cast<size_t>(iy) * sys.nx +
-          static_cast<size_t>(iz) * sys.nx * sys.ny;
-      const size_t cav_line_base =
-          cav_on ? (static_cast<size_t>(iy) * sys.nx +
-                    static_cast<size_t>(fort_z - cav_iz_lo) * sys.nx * sys.ny)
-                 : 0;
-
-      for (int64_t x_beg = 0; x_beg < sys.nx; x_beg += kTile) {
-        const int32_t len = static_cast<int32_t>(
-            std::min<int64_t>(kTile, sys.nx - x_beg));
-        const size_t tile_base = line_base + static_cast<size_t>(x_beg);
-
-        bool cav_active[kTile];
-        bool any_cav = false;
-        if (cav_on) {
-          const double *__restrict__ cp =
-              cavity + cav_line_base + static_cast<size_t>(x_beg);
-          for (int32_t k = 0; k < len; ++k) {
-            const bool ok = (cp[k] >= eps_cavity);
-            cav_active[k] = ok;
-            any_cav |= ok;
-          }
-          if (!any_cav) {
-            continue;
-          }
-        } else {
-          for (int32_t k = 0; k < len; ++k) {
-            cav_active[k] = true;
-          }
+      for (int64_t line = 0; line < total_lines; ++line) {
+        const int64_t iz = line / sys.ny;
+        const int64_t iy = line - iz * sys.ny;
+        const int32_t fort_z = sys.bo_lo[2] + static_cast<int32_t>(iz);
+        if (cav_on && (fort_z < cav_iz_lo || fort_z > cav_iz_hi)) {
+          continue;
         }
 
-        // Quick skip if contracted spin density is identically 0 on active points
-        bool any_rho = false;
-        for (int32_t g = 0; g < ngroup; ++g) {
-          const double wa = spin_weights[2 * g + 0];
-          const double wb = has_beta ? spin_weights[2 * g + 1] : 0.0;
-          const double *__restrict__ ra = rho_alpha + tile_base;
-          const double *__restrict__ rb = has_beta ? (rho_beta + tile_base) : ra;
-          double *__restrict__ rg =
-              ws.rho_g.data() + static_cast<size_t>(g) * kTile;
-          for (int32_t k = 0; k < len; ++k) {
-            const double val = wa * ra[k] + (has_beta ? wb * rb[k] : 0.0);
-            rg[k] = cav_active[k] ? val : 0.0;
-            if (rg[k] != 0.0) {
-              any_rho = true;
+        precompute_line_yz(sys, iy, iz, ws);
+        const size_t line_base =
+            static_cast<size_t>(iy) * sys.nx +
+            static_cast<size_t>(iz) * sys.nx * sys.ny;
+        const size_t cav_line_base =
+            cav_on ? (static_cast<size_t>(iy) * sys.nx +
+                      static_cast<size_t>(fort_z - cav_iz_lo) * sys.nx * sys.ny)
+                   : 0;
+
+        for (int64_t x_beg = 0; x_beg < sys.nx; x_beg += kTile) {
+          const int32_t len = static_cast<int32_t>(
+              std::min<int64_t>(kTile, sys.nx - x_beg));
+          const size_t tile_base = line_base + static_cast<size_t>(x_beg);
+
+          bool cav_active[kTile];
+          bool any_cav = false;
+          if (cav_on) {
+            const double *__restrict__ cp =
+                cavity + cav_line_base + static_cast<size_t>(x_beg);
+            for (int32_t k = 0; k < len; ++k) {
+              const bool ok = (cp[k] >= eps_cavity);
+              cav_active[k] = ok;
+              any_cav |= ok;
             }
-          }
-        }
-        if (!any_rho) {
-          continue;
-        }
-
-        bool any_constraint_act = false;
-        const int32_t n_act =
-            filter_tile_atoms(sys, x_beg, len, ws, any_constraint_act);
-        if (n_act == 0 || !any_constraint_act) {
-          // Even when should_skip == 0, if no constraint atom has dist<=cutoff
-          // then P_c == 0 and dP_c/dR == 0 -> dw_g/dR == 0 identically.
-          continue;
-        }
-
-        compute_tile_distances(sys, x_beg, len, true, ws);
-        if (sys.adjust) {
-          eval_becke_product_tile<true>(sys, n_act, len, true, ws);
-        } else {
-          eval_becke_product_tile<false>(sys, n_act, len, true, ws);
-        }
-
-        bool pt_active[kTile];
-        for (int32_t k = 0; k < len; ++k) {
-          ws.sumP[k] = 0.0;
-          pt_active[k] = cav_active[k];
-        }
-        if (sys.should_skip) {
-          for (int32_t k = 0; k < len; ++k) {
-            bool any_c = false;
-            for (int32_t c = 0; c < ncatom; ++c) {
-              const int32_t ca = sys.catoms0[c];
-              if (ws.d_raw_tile[static_cast<size_t>(ca) * kTile + k] <=
-                  sys.cutoffs[ca]) {
-                any_c = true;
-                break;
-              }
-            }
-            pt_active[k] = pt_active[k] && any_c;
-          }
-        }
-
-        for (int32_t ia = 0; ia < n_act; ++ia) {
-          const double *__restrict__ Pi =
-              ws.P.data() + static_cast<size_t>(ia) * kTile;
-          for (int32_t k = 0; k < len; ++k) {
-            ws.sumP[k] += Pi[k];
-          }
-        }
-
-        bool any_valid = false;
-        alignas(64) double inv_sumP[kTile];
-        for (int32_t k = 0; k < len; ++k) {
-          const double sp = ws.sumP[k];
-          const bool ok = pt_active[k] && (std::abs(sp) > 0.0);
-          inv_sumP[k] = ok ? (1.0 / sp) : 0.0;
-          any_valid |= ok;
-        }
-        if (!any_valid) {
-          continue;
-        }
-
-        const size_t g_stride = static_cast<size_t>(natom) * kTile;
-        for (int32_t g = 0; g < ngroup; ++g) {
-          double *__restrict__ sg =
-              ws.sumG.data() + static_cast<size_t>(g) * kTile;
-          for (int32_t k = 0; k < len; ++k) {
-            sg[k] = 0.0;
-          }
-          const double *__restrict__ gcoeff =
-              sys.group_coeff_mat.data() + static_cast<size_t>(g) * natom;
-          for (int32_t ia = 0; ia < n_act; ++ia) {
-            const double cg = gcoeff[ws.act_atoms[ia]];
-            if (cg == 0.0) {
+            if (!any_cav) {
               continue;
             }
-            const double *__restrict__ Pi =
-                ws.P.data() + static_cast<size_t>(ia) * kTile;
+          } else {
             for (int32_t k = 0; k < len; ++k) {
-              sg[k] += cg * Pi[k];
+              cav_active[k] = true;
             }
           }
 
-          const double *__restrict__ rg =
-              ws.rho_g.data() + static_cast<size_t>(g) * kTile;
+          // Quick skip if contracted spin density is identically 0 on active
+          // points
+          bool any_rho = false;
+          for (int32_t g = 0; g < ngroup; ++g) {
+            const double wa = spin_weights[2 * g + 0];
+            const double wb = has_beta ? spin_weights[2 * g + 1] : 0.0;
+            const double *__restrict__ ra = rho_alpha + tile_base;
+            const double *__restrict__ rb =
+                has_beta ? (rho_beta + tile_base) : ra;
+            double *__restrict__ rg =
+                ws.rho_g.data() + static_cast<size_t>(g) * kTile;
+            for (int32_t k = 0; k < len; ++k) {
+              const double val = wa * ra[k] + (has_beta ? wb * rb[k] : 0.0);
+              rg[k] = cav_active[k] ? val : 0.0;
+              if (rg[k] != 0.0) {
+                any_rho = true;
+              }
+            }
+          }
+          if (!any_rho) {
+            continue;
+          }
+
+          bool any_constraint_act = false;
+          const int32_t n_act =
+              filter_tile_atoms(sys, x_beg, len, ws, any_constraint_act);
+          if (n_act == 0 || !any_constraint_act) {
+            // Even when should_skip == 0, if no constraint atom has
+            // dist<=cutoff then P_c == 0 and dP_c/dR == 0 -> dw_g/dR == 0
+            // identically.
+            continue;
+          }
+
+          compute_tile_distances(sys, x_beg, len, true, ws);
+          if (sys.adjust) {
+            eval_becke_product_tile<true>(sys, n_act, len, true, ws);
+          } else {
+            eval_becke_product_tile<false>(sys, n_act, len, true, ws);
+          }
+
+          bool pt_active[kTile];
+          for (int32_t k = 0; k < len; ++k) {
+            ws.sumP[k] = 0.0;
+            pt_active[k] = cav_active[k];
+          }
+          if (sys.should_skip) {
+            for (int32_t k = 0; k < len; ++k) {
+              bool any_c = false;
+              for (int32_t c = 0; c < ncatom; ++c) {
+                const int32_t ca = sys.catoms0[c];
+                if (ws.d_raw_tile[static_cast<size_t>(ca) * kTile + k] <=
+                    sys.cutoffs[ca]) {
+                  any_c = true;
+                  break;
+                }
+              }
+              pt_active[k] = pt_active[k] && any_c;
+            }
+          }
+
           for (int32_t ia = 0; ia < n_act; ++ia) {
-            const double cg = gcoeff[ws.act_atoms[ia]];
             const double *__restrict__ Pi =
                 ws.P.data() + static_cast<size_t>(ia) * kTile;
-            double *__restrict__ bi =
-                ws.beta.data() + static_cast<size_t>(g) * g_stride +
-                static_cast<size_t>(ia) * kTile;
             for (int32_t k = 0; k < len; ++k) {
-              const double is = inv_sumP[k];
-              const double wg = sg[k] * is;
-              bi[k] = (rg[k] * is) * (cg - wg) * Pi[k];
+              ws.sumP[k] += Pi[k];
             }
           }
-        }
 
-        if (sys.adjust) {
-          accumulate_force_pairs_tile<true>(sys, n_act, len, ws);
-        } else {
-          accumulate_force_pairs_tile<false>(sys, n_act, len, ws);
+          bool any_valid = false;
+          alignas(64) double inv_sumP[kTile];
+          for (int32_t k = 0; k < len; ++k) {
+            const double sp = ws.sumP[k];
+            const bool ok = pt_active[k] && (std::abs(sp) > 0.0);
+            inv_sumP[k] = ok ? (1.0 / sp) : 0.0;
+            any_valid |= ok;
+          }
+          if (!any_valid) {
+            continue;
+          }
+
+          const size_t g_stride = static_cast<size_t>(natom) * kTile;
+          for (int32_t g = 0; g < ngroup; ++g) {
+            double *__restrict__ sg =
+                ws.sumG.data() + static_cast<size_t>(g) * kTile;
+            for (int32_t k = 0; k < len; ++k) {
+              sg[k] = 0.0;
+            }
+            const double *__restrict__ gcoeff =
+                sys.group_coeff_mat.data() + static_cast<size_t>(g) * natom;
+            for (int32_t ia = 0; ia < n_act; ++ia) {
+              const double cg = gcoeff[ws.act_atoms[ia]];
+              if (cg == 0.0) {
+                continue;
+              }
+              const double *__restrict__ Pi =
+                  ws.P.data() + static_cast<size_t>(ia) * kTile;
+              for (int32_t k = 0; k < len; ++k) {
+                sg[k] += cg * Pi[k];
+              }
+            }
+
+            const double *__restrict__ rg =
+                ws.rho_g.data() + static_cast<size_t>(g) * kTile;
+            for (int32_t ia = 0; ia < n_act; ++ia) {
+              const double cg = gcoeff[ws.act_atoms[ia]];
+              const double *__restrict__ Pi =
+                  ws.P.data() + static_cast<size_t>(ia) * kTile;
+              double *__restrict__ bi =
+                  ws.beta.data() + static_cast<size_t>(g) * g_stride +
+                  static_cast<size_t>(ia) * kTile;
+              for (int32_t k = 0; k < len; ++k) {
+                const double is = inv_sumP[k];
+                const double wg = sg[k] * is;
+                bi[k] = (rg[k] * is) * (cg - wg) * Pi[k];
+              }
+            }
+          }
+
+          if (sys.adjust) {
+            accumulate_force_pairs_tile<true>(sys, n_act, len, ws);
+          } else {
+            accumulate_force_pairs_tile<false>(sys, n_act, len, ws);
+          }
         }
       }
     }
 
-    thr_forces[static_cast<size_t>(tid)] = std::move(ws.f_loc);
-  }
-
-  for (const auto &tf : thr_forces) {
-    for (size_t idx = 0; idx < tf.size(); ++idx) {
-      integrated_out[idx] += tf[idx];
+    for (const auto &ws : wss) {
+      for (size_t idx = 0; idx < ws.f_loc.size(); ++idx) {
+        integrated_out[idx] += ws.f_loc[idx];
+      }
     }
+    return 0;
+  } catch (...) {
+    return -1;
   }
 }
 

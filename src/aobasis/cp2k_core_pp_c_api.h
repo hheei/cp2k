@@ -5,7 +5,6 @@
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
 /*  CP2K Core Pseudopotential Integrals (PPL & PPNL) Production C ABI         */
-/*  - Runtime control: CP2K_HPC_CORE=0|1 (default 1 when compiled ON)        */
 /*  - 8-wide SIMD primitive-pair batched Obara-Saika 3-center PPL engine      */
 /*    backed by C++20 core_ppl_aux_tile8                                     */
 /*  - Factorized PPNL contraction & forces (zero MATMUL temporaries)          */

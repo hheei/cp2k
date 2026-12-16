@@ -4,7 +4,7 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  Distributed 3D Plane-FFT & Fused Ray-Space XC Execution Engines           */
+/*  Distributed 3D Plane-FFT & Ray-Space Execution Engines                    */
 /*----------------------------------------------------------------------------*/
 #include "pw_fft_exec.hpp"
 #include "pw_ops.hpp"
@@ -42,121 +42,6 @@ inline void zero_sb_pad(fftw_complex *sb, int32_t nx, int32_t nr,
 }
 
 /* Unified templated plane <-> rr_buf pack/unpack */
-template <bool IsPack>
-inline void transfer_plane_rr(const PwPlan &p, fftw_complex *rr_base,
-                              int32_t ix, fftw_complex *c_out,
-                              bool use_half) noexcept {
-  const int32_t np = p.np;
-  const int32_t *nray = use_half ? p.nray_half.data() : p.nray_full.data();
-  const int32_t *pitch = use_half ? p.pitch_half.data() : p.pitch_full.data();
-  const int32_t *disp =
-      IsPack ? (use_half ? p.fw_sd_half.data() : p.fw_sd_full.data())
-             : (use_half ? p.bw_rd_half.data() : p.bw_rd_full.data());
-  const int32_t *lin = use_half ? p.half_lin.data() : p.full_lin.data();
-  const int32_t *off = use_half ? p.half_lin_off.data() : p.full_lin_off.data();
-  const int32_t *toff =
-      use_half ? (p.half_tile_off.empty() ? nullptr : p.half_tile_off.data())
-               : (p.full_tile_off.empty() ? nullptr : p.full_tile_off.data());
-  const int32_t ntiles = use_half ? p.half_ntiles : p.full_ntiles;
-  double *plane = reinterpret_cast<double *>(c_out);
-
-  if constexpr (!IsPack) {
-    if (!p.is_full_plane) {
-      const int64_t npts =
-          static_cast<int64_t>(p.ny) * (use_half ? p.nz_h : p.nz);
-      std::memset(plane, 0, static_cast<size_t>(npts) * 2 * sizeof(double));
-    }
-  }
-
-  auto copy_seg = [&](const int32_t *idx, double *rr_seg, int32_t len,
-                      bool check_contig) {
-    if (check_contig && idx[len - 1] - idx[0] == len - 1) {
-      if constexpr (IsPack)
-        std::memcpy(rr_seg, plane + 2LL * idx[0],
-                    static_cast<size_t>(len) * 2 * sizeof(double));
-      else
-        std::memcpy(plane + 2LL * idx[0], rr_seg,
-                    static_cast<size_t>(len) * 2 * sizeof(double));
-      return;
-    }
-    int32_t k = 0;
-    for (; k + 4 <= len; k += 4) {
-      if constexpr (IsPack) {
-        std::memcpy(rr_seg + 2LL * (k + 0), plane + 2LL * idx[k + 0],
-                    2 * sizeof(double));
-        std::memcpy(rr_seg + 2LL * (k + 1), plane + 2LL * idx[k + 1],
-                    2 * sizeof(double));
-        std::memcpy(rr_seg + 2LL * (k + 2), plane + 2LL * idx[k + 2],
-                    2 * sizeof(double));
-        std::memcpy(rr_seg + 2LL * (k + 3), plane + 2LL * idx[k + 3],
-                    2 * sizeof(double));
-      } else {
-        std::memcpy(plane + 2LL * idx[k + 0], rr_seg + 2LL * (k + 0),
-                    2 * sizeof(double));
-        std::memcpy(plane + 2LL * idx[k + 1], rr_seg + 2LL * (k + 1),
-                    2 * sizeof(double));
-        std::memcpy(plane + 2LL * idx[k + 2], rr_seg + 2LL * (k + 2),
-                    2 * sizeof(double));
-        std::memcpy(plane + 2LL * idx[k + 3], rr_seg + 2LL * (k + 3),
-                    2 * sizeof(double));
-      }
-    }
-    for (; k < len; ++k) {
-      if constexpr (IsPack) {
-        rr_seg[2LL * k + 0] = plane[2LL * idx[k] + 0];
-        rr_seg[2LL * k + 1] = plane[2LL * idx[k] + 1];
-      } else {
-        plane[2LL * idx[k] + 0] = rr_seg[2LL * k + 0];
-        plane[2LL * idx[k] + 1] = rr_seg[2LL * k + 1];
-      }
-    }
-  };
-
-  if (toff && ntiles > 0) {
-    for (int32_t it = 0; it < ntiles; ++it) {
-      const int32_t *row0 = toff + static_cast<int64_t>(it) * np;
-      const int32_t *row1 = row0 + np;
-      for (int32_t ip = 0; ip < np; ++ip) {
-        const int32_t ir0 = row0[ip], len = row1[ip] - ir0;
-        if (len <= 0)
-          continue;
-        double *rr_seg = reinterpret_cast<double *>(
-            rr_base + static_cast<int64_t>(disp[ip]) +
-            static_cast<int64_t>(ix) * pitch[ip] + ir0);
-        copy_seg(lin + off[ip] + ir0, rr_seg, len, true);
-      }
-    }
-    if constexpr (IsPack) {
-      for (int32_t ip = 0; ip < np; ++ip) {
-        const int32_t nr = nray[ip], pr = pitch[ip];
-        if (pr > nr && nr > 0) {
-          double *dst = reinterpret_cast<double *>(
-              rr_base + static_cast<int64_t>(disp[ip]) +
-              static_cast<int64_t>(ix) * pr);
-          for (int32_t r = nr; r < pr; ++r)
-            dst[2LL * r + 0] = dst[2LL * r + 1] = 0.0;
-        }
-      }
-    }
-    return;
-  }
-
-  for (int32_t ip = 0; ip < np; ++ip) {
-    const int32_t nr = nray[ip];
-    if (nr <= 0)
-      continue;
-    const int32_t pr = pitch[ip];
-    double *rr_seg = reinterpret_cast<double *>(
-        rr_base + static_cast<int64_t>(disp[ip]) +
-        static_cast<int64_t>(ix) * pr);
-    copy_seg(lin + off[ip], rr_seg, nr, false);
-    if constexpr (IsPack) {
-      for (int32_t r = nr; r < pr; ++r)
-        rr_seg[2LL * r + 0] = rr_seg[2LL * r + 1] = 0.0;
-    }
-  }
-}
-
 template <class OnBatch, class OnSingle>
 inline void run_x_fw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
                              const fftw_complex *sb, OnBatch &&on_batch,
@@ -213,95 +98,6 @@ inline void run_x_bw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
         }
       });
   zero_sb_pad(sb, nx, nrays, pitch);
-}
-
-template <class PackStrip>
-inline void run_pair_yz_fw(PwPlan &p, PackStrip &&pack_strip) {
-  const int32_t nx_loc = p.nx_loc, nz = p.nz;
-  if (nx_loc <= 0)
-    return;
-  if (!p.fftw.c2c_ready && !PwPlanRegistry::instance().ensure_c2c_plans(p))
-    return;
-  const int64_t plane_c = static_cast<int64_t>(nz) * p.ny_pad_c;
-  fftw_complex *rr_base = p.rr_data(true);
-  if (!rr_base)
-    return;
-
-  parallel_range(
-      nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-        auto &ws = p.fftw.thr[tid];
-        double *pl = ws.c_pl.as_double();
-        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
-          const int32_t bx =
-              (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
-          pack_strip(static_cast<int32_t>(x0), bx, pl);
-          for (int32_t k = 0; k < bx; ++k) {
-            fftw_execute_dft(p.fftw.c2c_z_fw.get(), ws.c_pl.data() + k * plane_c,
-                             ws.c_tmp.data());
-            fftw_execute_dft(p.fftw.c2c_y_fw.get(), ws.c_tmp.data(),
-                             ws.c_out.data());
-            transfer_plane_rr<true>(p, rr_base, static_cast<int32_t>(x0 + k),
-                                    ws.c_out.data(), false);
-          }
-        }
-      });
-}
-
-template <class ExtractStrip>
-inline void run_r3d_yz_fw(PwPlan &p, ExtractStrip &&extract_strip) {
-  if (p.nx_loc <= 0)
-    return;
-  if (!p.fftw.r2c_ready && !PwPlanRegistry::instance().ensure_r2c_plans(p))
-    return;
-  const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
-  fftw_complex *rr_base = p.rr_data(!p.is_half);
-  if (!rr_base)
-    return;
-
-  parallel_range(
-      p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-        auto &ws = p.fftw.thr[tid];
-        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
-          const int32_t bx =
-              (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
-          extract_strip(static_cast<int32_t>(x0), bx, ws.r_pl.data());
-          for (int32_t b = 0; b < bx; ++b) {
-            fftw_execute_dft_r2c(p.fftw.r2c_z.get(), ws.r_pl.data() + b * plane_sz,
-                                 ws.c_tmp.data());
-            fftw_execute_dft(p.fftw.c2c_y_half_fw.get(), ws.c_tmp.data(),
-                             ws.c_out.data());
-            if (p.is_half) {
-              transfer_plane_rr<true>(p, rr_base, static_cast<int32_t>(x0 + b),
-                                      ws.c_out.data(), true);
-            } else {
-              const double *src = ws.c_out.as_double();
-              for (int32_t ip = 0; ip < p.np; ++ip) {
-                const int32_t nr = p.nray_full[ip];
-                if (nr <= 0)
-                  continue;
-                const int32_t pr = p.pitch_full[ip];
-                const int32_t *rmap =
-                    p.full_r2c_src.data() + p.full_lin_off[ip];
-                double *dst = reinterpret_cast<double *>(
-                    rr_base + p.fw_sd_full[ip] + (x0 + b) * pr);
-                for (int32_t ir = 0; ir < nr; ++ir) {
-                  const int32_t m = rmap[ir];
-                  if (m >= 0) {
-                    dst[2LL * ir + 0] = src[2LL * m + 0];
-                    dst[2LL * ir + 1] = src[2LL * m + 1];
-                  } else {
-                    const int32_t mc = ~m;
-                    dst[2LL * ir + 0] = src[2LL * mc + 0];
-                    dst[2LL * ir + 1] = -src[2LL * mc + 1];
-                  }
-                }
-                for (int32_t r = nr; r < pr; ++r)
-                  dst[2LL * r + 0] = dst[2LL * r + 1] = 0.0;
-              }
-            }
-          }
-        }
-      });
 }
 
 inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
@@ -541,67 +337,6 @@ inline void exec_x_bw_r3d(PwPlan &p, fftw_complex *src_rays) {
                      src_rays, sb_base);
     zero_sb_pad(sb_base, nx, nr, pr);
   }
-}
-
-template <class ScatterStrip>
-inline void run_r3d_yz_bw(PwPlan &p, ScatterStrip &&scatter_strip) {
-  if (p.nx_loc <= 0)
-    return;
-  if (!p.fftw.r2c_ready && !PwPlanRegistry::instance().ensure_r2c_plans(p))
-    return;
-  const int64_t plane_sz = static_cast<int64_t>(p.nz) * p.ny_pad_r;
-  const int64_t half_plane_pts = static_cast<int64_t>(p.ny) * p.nz_h;
-  fftw_complex *rr_base = p.rr_data(!p.is_half);
-  if (!rr_base)
-    return;
-
-  parallel_range(
-      p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
-        auto &ws = p.fftw.thr[tid];
-        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 8) {
-          const int32_t bx =
-              (x0 + 8 <= x_hi) ? 8 : static_cast<int32_t>(x_hi - x0);
-          for (int32_t b = 0; b < bx; ++b) {
-            if (p.is_half) {
-              transfer_plane_rr<false>(p, rr_base, static_cast<int32_t>(x0 + b),
-                                       ws.c_out.data(), true);
-            } else {
-              double *dst = ws.c_out.as_double();
-              std::memset(dst, 0,
-                          static_cast<size_t>(half_plane_pts) * 2 *
-                              sizeof(double));
-              for (int32_t ip = 0; ip < p.np; ++ip) {
-                const int32_t nr = p.nray_full[ip];
-                if (nr <= 0)
-                  continue;
-                const int32_t pr = p.pitch_full[ip], off = p.full_lin_off[ip];
-                const int32_t *dmap = p.full_c2r_dst.data() + off;
-                const int32_t *cmap = p.full_c2r_conj.data() + off;
-                const int32_t *mmap = p.full_c2r_mir.data() + off;
-                const double *src = reinterpret_cast<const double *>(
-                    rr_base + p.bw_rd_full[ip] + (x0 + b) * pr);
-                for (int32_t ir = 0; ir < nr; ++ir) {
-                  const double vr = 0.5 * src[2LL * ir + 0];
-                  const double vi = 0.5 * src[2LL * ir + 1];
-                  const int32_t d = dmap[ir], c = cmap[ir];
-                  dst[2LL * d + 0] += vr;
-                  dst[2LL * d + 1] += (c == 1) ? -vi : vi;
-                  if (c == 2) {
-                    const int32_t m = mmap[ir];
-                    dst[2LL * m + 0] += vr;
-                    dst[2LL * m + 1] -= vi;
-                  }
-                }
-              }
-            }
-            fftw_execute_dft(p.fftw.c2c_y_half_bw.get(), ws.c_out.data(),
-                             ws.c_tmp.data());
-            fftw_execute_dft_c2r(p.fftw.c2r_z.get(), ws.c_tmp.data(),
-                                 ws.r_pl.data() + b * plane_sz);
-          }
-          scatter_strip(static_cast<int32_t>(x0), bx, ws.r_pl.data());
-        }
-      });
 }
 
 /* Unified ray-space derivative kernel (replaces 4x duplicated gx/apply_ray
@@ -963,7 +698,7 @@ void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
 }
 
 /* ============================================================================
- * 3. Fused Spin-Paired UKS Ray-Space XC Stages
+ * 3. Paired Real-Pair YZ Stages
  * ============================================================================
  */
 void pair_yz_fw_pack(PwPlan &p, const double *a, const double *b, double sa,
@@ -980,18 +715,6 @@ void pair_scaled_yz_fw_pack(PwPlan &p, const double *a, const double *b,
   run_pair_yz_fw(p, [&](int32_t x0, int32_t bx, double *pl) {
     pw_pair_scaled_yz_fw_strip(a, b, scale_a, scale_b, sa, sb, p.nx_loc, p.ny,
                                p.nz, x0, bx, p.ny_pad_c, pl);
-  });
-}
-
-void xc_div_post_yz_fw_pack(PwPlan &p, int32_t is_first, int32_t has_tot,
-                            double drho_cutoff, double *da, const double *na,
-                            double *db, const double *nb, double *dt,
-                            const double *nt, const double *dra,
-                            const double *drb) {
-  run_pair_yz_fw(p, [&](int32_t x0, int32_t bx, double *pl) {
-    pw_xc_div_post_yz_fw_strip(is_first, has_tot, drho_cutoff, da, na, db, nb,
-                               dt, nt, dra, drb, p.nx_loc, p.ny, p.nz, x0, bx,
-                               p.ny_pad_c, pl);
   });
 }
 
@@ -1029,7 +752,7 @@ void pair_yz_bw_unpack(PwPlan &p, double *a, double *b, int32_t add_mode) {
 }
 
 /* ============================================================================
- * 4. Unified Ray-Space X-FFT & Derivative Engines (UKS Full & RKS Half-Z)
+ * 4. Unified Ray-Space X-FFT & Derivative Engines (Pair Full & Half-Z)
  * ============================================================================
  */
 void ray_x_fw_store(PwPlan &p, double scale, bool use_half_mode) {
@@ -1128,7 +851,7 @@ void ray_x_bw_from_store(PwPlan &p, bool use_half_mode) {
 }
 
 /* ============================================================================
- * 5. Fused RKS / UKS Direct G-Space Scatter-Store Helpers
+ * 5. Direct G-Space Scatter-Store Helpers
  * ============================================================================
  */
 int32_t pair_scatter_store(PwPlan &p, const double *rho_g1,
@@ -1194,26 +917,6 @@ void r3d_scatter_store(PwPlan &p, const double *pw_c1d) {
   if (!p.ensure_aux(static_cast<size_t>(p.nx) * nr) || !p.aux_data())
     return;
   scatter_c1d_to_rays(p, pw_c1d, p.aux_as_double());
-}
-
-void r3d_yz_bw_unpack_grad_norm(PwPlan &p, double *dz, const double *dx,
-                                const double *dy, double *norm_drho,
-                                int32_t has_tot, double *tx, double *ty,
-                                double *tz) {
-  run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    pw_scatter_r3d_strip_grad_norm(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
-                                   p.ny_pad_r, dz, dx, dy, norm_drho, has_tot,
-                                   tx, ty, tz);
-  });
-}
-
-void r3d_xc_div_post_yz_fw_pack(PwPlan &p, int32_t is_first, double drho_cutoff,
-                                double *dt, const double *nt,
-                                const double *drho) {
-  run_r3d_yz_fw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    pw_extract_r3d_strip_div_post(is_first, drho_cutoff, dt, nt, drho, p.nx_loc,
-                                  p.ny, p.nz, x0, bx, p.ny_pad_r, r_pl);
-  });
 }
 
 void r3d_yz_bw_unpack_add(PwPlan &p, double *r3d) {

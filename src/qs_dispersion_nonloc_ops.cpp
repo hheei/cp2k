@@ -4,13 +4,12 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  Non-Local vdW-DF Orchestration, Externalized Workspace, & C ABI Wrappers  */
-/*  (Pure business logic; compute kernels live in qs_dispersion_nonloc_kernels)*/
+/*  Non-Local vdW-DF Orchestration, Externalized Workspace, & Thin C ABI      */
+/*  (Compute kernels live in qs_dispersion_nonloc_kernels.hpp)                */
 /*----------------------------------------------------------------------------*/
 #include "qs_dispersion_nonloc_ops.h"
 
 #include "common/cp2k_hpc_runtime.hpp"
-#include "pw/pw_transpose.hpp"
 #include "qs_dispersion_nonloc_kernels.hpp"
 
 #include <algorithm>
@@ -21,8 +20,8 @@
 
 namespace {
 
-using cp2k::vdw::detail::kVdwNqs;
-using cp2k::vdw::detail::kVdwPilotBatch;
+using cp2k::vdw::kVdwNqs;
+using cp2k::vdw::kVdwPilotBatch;
 
 cp2k::hpc::CachedEnvFlag g_vdw_persist_ws("CP2K_VDW_PERSIST_WS", 1);
 cp2k::hpc::CachedEnvFlag g_vdw_persist_thetas("CP2K_VDW_PERSIST_THETAS", 1);
@@ -154,63 +153,6 @@ inline void unpack_ray_outer(double *__restrict__ thetas_h_ri, size_t ch_stride,
 
 } // namespace
 
-namespace cp2k::vdw {
-
-double vdw_kernel_b1_full(const double *k0, const double *k1, const double *d0,
-                          const double *d1, const double *t_in, double *y_out,
-                          double ca, double cb, double cc, double cd,
-                          double inv_n) noexcept {
-  return detail::vdw_contraction_core<2, false>(k0, k1, d0, d1, t_in, y_out, ca,
-                                                cb, cc, cd, inv_n);
-}
-
-double vdw_kernel_b1_eo(const double *k0, const double *k1, const double *d0,
-                        const double *d1, const double *t_in, double ca,
-                        double cb, double cc, double cd) noexcept {
-  return detail::vdw_contraction_core<2, true>(k0, k1, d0, d1, t_in, nullptr, ca,
-                                               cb, cc, cd, 0.0);
-}
-
-double vdw_batch_b2_full(const double *k_tab, const double *d_tab,
-                         const int64_t *k_idx, const double *av,
-                         const double *bv, const double *cv, const double *dv,
-                         const double *t_batch, double *y_batch, int64_t n,
-                         double inv_n) noexcept {
-  constexpr size_t kPlane = static_cast<size_t>(kVdwNqs) * kVdwNqs;
-  double e_acc = 0.0;
-  for (int64_t m = 0; m < n; ++m) {
-    const size_t ki = static_cast<size_t>(k_idx[m]);
-    const double *k0 = k_tab + ki * kPlane;
-    const double *d0 = d_tab + ki * kPlane;
-    e_acc += detail::vdw_contraction_core<4, false>(
-        k0, k0 + kPlane, d0, d0 + kPlane,
-        t_batch + static_cast<size_t>(m) * 4U * kVdwNqs,
-        y_batch + static_cast<size_t>(m) * 4U * kVdwNqs, av[m], bv[m], cv[m],
-        dv[m], inv_n);
-  }
-  return e_acc;
-}
-
-double vdw_batch_b2_eo(const double *k_tab, const double *d_tab,
-                       const int64_t *k_idx, const double *av, const double *bv,
-                       const double *cv, const double *dv,
-                       const double *t_batch, int64_t n) noexcept {
-  constexpr size_t kPlane = static_cast<size_t>(kVdwNqs) * kVdwNqs;
-  double e_acc = 0.0;
-  for (int64_t m = 0; m < n; ++m) {
-    const size_t ki = static_cast<size_t>(k_idx[m]);
-    const double *k0 = k_tab + ki * kPlane;
-    const double *d0 = d_tab + ki * kPlane;
-    e_acc += detail::vdw_contraction_core<4, true>(
-        k0, k0 + kPlane, d0, d0 + kPlane,
-        t_batch + static_cast<size_t>(m) * 4U * kVdwNqs, nullptr, av[m], bv[m],
-        cv[m], dv[m], 0.0);
-  }
-  return e_acc;
-}
-
-} // namespace cp2k::vdw
-
 extern "C" {
 
 int32_t cp2k_hpc_vdw_get_persist_ws(void) {
@@ -238,58 +180,6 @@ int cp2k_vdw_effective_batch(void) {
   return static_cast<int>(cp2k_hpc_vdw_get_batch());
 }
 
-void vdw_q0_dyn(int64_t n, double q_cut, double q_min, double Z_ab, double epsr,
-                const double *rho, const double *gx, const double *gy,
-                const double *gz, double *q0, double *dq0_drho,
-                double *dq0_dgradrho) {
-  cp2k::vdw::detail::vdw_q0_dyn_impl(n, q_cut, q_min, Z_ab, epsr, rho, gx, gy,
-                                     gz, q0, dq0_drho, dq0_dgradrho);
-}
-
-void vdw_q0_bin_dyn(int64_t n, int32_t nqs, int32_t compute_bw, double q_cut,
-                    double q_min, double Z_ab, double epsr,
-                    const double *q_mesh, const double *rho, const double *gx,
-                    const double *gy, const double *gz, double *q0,
-                    double *dq0_drho, double *dq0_dgradrho, int8_t *bin8_fw,
-                    int8_t *bin8_bw) {
-  cp2k::vdw::detail::vdw_q0_bin_dyn_impl(n, nqs, compute_bw, q_cut, q_min, Z_ab,
-                                         epsr, q_mesh, rho, gx, gy, gz, q0,
-                                         dq0_drho, dq0_dgradrho, bin8_fw,
-                                         bin8_bw);
-}
-
-void vdw_div_hpot_ray(int64_t n, int64_t nyq_x, double c0, double c1,
-                      double c2, double b00, double b10, double b20,
-                      const double *t0, const double *t1, const double *t2,
-                      double *dst) {
-  cp2k::vdw::detail::vdw_div_hpot_ray_impl(n, nyq_x, c0, c1, c2, b00, b10, b20,
-                                           t0, t1, t2, dst);
-}
-
-void vdw_spline_theta_plane_k2(int64_t n_plane, int64_t nqs, int64_t ch0,
-                               const double *q_mesh24, const double *inv24,
-                               const double *dq26_24, const double *d2_0_24,
-                               const double *d2_1_24, const double *q0,
-                               const double *rho, const int8_t *bin8,
-                               double *r_pl0, double *r_pl1) {
-  cp2k::vdw::detail::vdw_spline_theta_plane_k2_impl(
-      n_plane, nqs, ch0, q_mesh24, inv24, dq26_24, d2_0_24, d2_1_24, q0, rho,
-      bin8, r_pl0, r_pl1);
-}
-
-void vdw_accum_pot_plane_k2(int64_t n_plane, int64_t nqs, int64_t ch0,
-                            const double *q_mesh24, const double *inv24,
-                            const double *dq6_24, const double *dq26_24,
-                            const double *d2_0_24, const double *d2_1_24,
-                            const double *q0, const double *dq0_drho,
-                            const double *dq0_dgradrho, const int8_t *bin8,
-                            const double *u_pl0, const double *u_pl1,
-                            double *potential, double *hpot) {
-  cp2k::vdw::detail::vdw_accum_pot_plane_k2_impl(
-      n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
-      q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
-}
-
 void cp2k_hpc_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
                       double epsr, const double *rho, const double *gx,
                       const double *gy, const double *gz, double *q0,
@@ -299,8 +189,16 @@ void cp2k_hpc_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
   if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().vdw_q0_calls.fetch_add(1,
                                                      std::memory_order_relaxed);
-  vdw_q0_dyn(static_cast<int64_t>(n), q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz,
-             q0, dq0_drho, dq0_dgradrho);
+  cp2k::vdw::vdw_q0(static_cast<int64_t>(n), q_cut, q_min, Z_ab, epsr, rho, gx,
+                    gy, gz, q0, dq0_drho, dq0_dgradrho);
+}
+
+void cp2k_vdw_get_q0_vdw(int n, double q_cut, double q_min, double Z_ab,
+                         double epsr, const double *total_rho, const double *gx,
+                         const double *gy, const double *gz, double *q0,
+                         double *dq0_drho, double *dq0_dgradrho) {
+  cp2k_hpc_vdw_q0(static_cast<int32_t>(n), q_cut, q_min, Z_ab, epsr, total_rho,
+                  gx, gy, gz, q0, dq0_drho, dq0_dgradrho);
 }
 
 void cp2k_hpc_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
@@ -314,9 +212,214 @@ void cp2k_hpc_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
   if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().vdw_q0_calls.fetch_add(1,
                                                      std::memory_order_relaxed);
-  vdw_q0_bin_dyn(static_cast<int64_t>(n), nqs, compute_bw, q_cut, q_min, Z_ab,
-                 epsr, q_mesh, rho, gx, gy, gz, q0, dq0_drho, dq0_dgradrho,
-                 bin8_fw, bin8_bw);
+  cp2k::vdw::vdw_q0_bin(static_cast<int64_t>(n), nqs, compute_bw, q_cut, q_min,
+                        Z_ab, epsr, q_mesh, rho, gx, gy, gz, q0, dq0_drho,
+                        dq0_dgradrho, bin8_fw, bin8_bw);
+}
+
+void cp2k_vdw_spline_theta_plane(int n_plane, int nqs, int ch0,
+                                 const double *q_mesh, const double *d2y_ch,
+                                 const double *q0, const double *rho,
+                                 const int *spline_bin, double *r_pl) {
+  cp2k::vdw::vdw_spline_theta_plane(n_plane, nqs, ch0, q_mesh, d2y_ch, q0, rho,
+                                    spline_bin, r_pl);
+}
+
+void cp2k_vdw_accum_pot_plane(int n_plane, int nqs, int ch0,
+                              const double *q_mesh, const double *d2y_ch,
+                              const double *q0, const double *dq0_drho,
+                              const double *dq0_dgradrho, const int *spline_bin,
+                              const double *u_pl, double *potential,
+                              double *hpot) {
+  cp2k::vdw::vdw_accum_pot_plane(n_plane, nqs, ch0, q_mesh, d2y_ch, q0,
+                                   dq0_drho, dq0_dgradrho, spline_bin, u_pl,
+                                   potential, hpot);
+}
+
+void cp2k_vdw_spline_theta_plane_b8(int n_plane, int nqs, int ch0,
+                                    const double *q_mesh, const double *d2y_ch,
+                                    const double *q0, const double *rho,
+                                    const int8_t *bin8, double *r_pl) {
+  cp2k::vdw::vdw_spline_theta_plane_b8(n_plane, nqs, ch0, q_mesh, d2y_ch, q0,
+                                       rho, bin8, r_pl);
+}
+
+void cp2k_vdw_accum_pot_plane_b8(int n_plane, int nqs, int ch0,
+                                 const double *q_mesh, const double *d2y_ch,
+                                 const double *q0, const double *dq0_drho,
+                                 const double *dq0_dgradrho, const int8_t *bin8,
+                                 const double *u_pl, double *potential,
+                                 double *hpot) {
+  cp2k::vdw::vdw_accum_pot_plane_b8(n_plane, nqs, ch0, q_mesh, d2y_ch, q0,
+                                      dq0_drho, dq0_dgradrho, bin8, u_pl,
+                                      potential, hpot);
+}
+
+void cp2k_vdw_spline_theta_plane_k2(int n_plane, int nqs, int ch0,
+                                    const double *q_mesh, const double *d2y_ch0,
+                                    const double *d2y_ch1, const double *q0,
+                                    const double *rho, const int8_t *bin8,
+                                    double *r_pl0, double *r_pl1) {
+  cp2k::vdw::vdw_spline_theta_plane_k2(n_plane, nqs, ch0, q_mesh, d2y_ch0,
+                                       d2y_ch1, q0, rho, bin8, r_pl0, r_pl1);
+}
+
+void cp2k_vdw_accum_pot_plane_k2(int n_plane, int nqs, int ch0,
+                                 const double *q_mesh, const double *d2y_ch0,
+                                 const double *d2y_ch1, const double *q0,
+                                 const double *dq0_drho,
+                                 const double *dq0_dgradrho, const int8_t *bin8,
+                                 const double *u_pl0, const double *u_pl1,
+                                 double *potential, double *hpot) {
+  cp2k::vdw::vdw_accum_pot_plane_k2(n_plane, nqs, ch0, q_mesh, d2y_ch0,
+                                      d2y_ch1, q0, dq0_drho, dq0_dgradrho, bin8,
+                                      u_pl0, u_pl1, potential, hpot);
+}
+
+#if defined(__FFTW3)
+void cp2k_vdw_x_fft_fw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,
+                             const double *sbuf_h, double *g_2d,
+                             double *scratch_a) {
+  cp2k::vdw::vdw_x_fft_fw_chunk(nx, pitch_loc, r0, nb, plan, sbuf_h, g_2d,
+                                scratch_a);
+}
+
+void cp2k_vdw_x_fft_bw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,
+                             const double *g_2d, double *sbuf_h,
+                             double *scratch_a, double *scratch_b) {
+  cp2k::vdw::vdw_x_fft_bw_chunk(nx, pitch_loc, r0, nb, plan, g_2d, sbuf_h,
+                                scratch_a, scratch_b);
+}
+
+void cp2k_vdw_x_fft_fw_chunk_pe(int nx, int pitch_loc, int r0, int nb,
+                                int num_pe, const int *x_cnt, const int *x_off,
+                                const int *rcount, const int *rdispl, int kc,
+                                int k_ch, void *plan, const double *sbuf_h,
+                                double *g_2d, double *scratch_a) {
+  cp2k::vdw::vdw_x_fft_fw_chunk_pe(nx, pitch_loc, r0, nb, num_pe, x_cnt, x_off,
+                                   rcount, rdispl, kc, k_ch, plan, sbuf_h, g_2d,
+                                   scratch_a);
+}
+
+void cp2k_vdw_x_fft_bw_chunk_pe(int nx, int nray_loc, int pitch_loc, int r0,
+                                int nb, int num_pe, const int *x_cnt,
+                                const int *x_off, const int *rcount,
+                                const int *rdispl, int kc, int k_ch, void *plan,
+                                const double *g_2d, double *sbuf_h,
+                                double *scratch_a, double *scratch_b) {
+  cp2k::vdw::vdw_x_fft_bw_chunk_pe(nx, nray_loc, pitch_loc, r0, nb, num_pe,
+                                   x_cnt, x_off, rcount, rdispl, kc, k_ch, plan,
+                                   g_2d, sbuf_h, scratch_a, scratch_b);
+}
+
+void cp2k_vdw_x_fft_fw_chunk_pe_2ch(int nx, int pitch_loc, int r0, int nb,
+                                    int num_pe, const int *x_cnt,
+                                    const int *x_off, const int *rcount,
+                                    const int *rdispl, void *plan,
+                                    const double *sbuf_h, double *g_2d_0,
+                                    double *g_2d_1, double *scratch_a) {
+  cp2k::vdw::vdw_x_fft_fw_chunk_pe_2ch(nx, pitch_loc, r0, nb, num_pe, x_cnt,
+                                       x_off, rcount, rdispl, plan, sbuf_h,
+                                       g_2d_0, g_2d_1, scratch_a);
+}
+
+void cp2k_vdw_x_fft_bw_chunk_pe_2ch(int nx, int nray_loc, int pitch_loc, int r0,
+                                    int nb, int num_pe, const int *x_cnt,
+                                    const int *x_off, const int *rcount,
+                                    const int *rdispl, void *plan,
+                                    const double *g_2d_0, const double *g_2d_1,
+                                    double *sbuf_h, double *scratch_a,
+                                    double *scratch_b) {
+  cp2k::vdw::vdw_x_fft_bw_chunk_pe_2ch(nx, nray_loc, pitch_loc, r0, nb, num_pe,
+                                       x_cnt, x_off, rcount, rdispl, plan,
+                                       g_2d_0, g_2d_1, sbuf_h, scratch_a,
+                                       scratch_b);
+}
+#endif
+
+void cp2k_vdw_pack_rtile_plane(int num_pe, int ix0, int idir0, const int *nray_h,
+                               const int *pitch_rt_h, const int *ray_off,
+                               const int *sd3, const double *c_flat,
+                               double *rr_h) {
+  cp2k::vdw::vdw_pack_rtile_plane(num_pe, ix0, idir0, nray_h, pitch_rt_h,
+                                  ray_off, sd3, c_flat, rr_h);
+}
+
+void cp2k_vdw_unpack_plane(int num_pe, int ix0, const int *nray_h,
+                           const int *pitch_h, const int *ray_off,
+                           const int *sdispl, const double *rr_h,
+                           double *c_flat) {
+  cp2k::vdw::vdw_unpack_plane(num_pe, ix0, nray_h, pitch_h, ray_off, sdispl,
+                              rr_h, c_flat);
+}
+
+void cp2k_vdw_pack_plane_2ch(int num_pe, int ix0, int k_ch, const int *nray_h,
+                             const int *pitch_h, const int *ray_off,
+                             const int *scount, const int *sdispl,
+                             const double *c_flat, double *rr_h) {
+  cp2k::vdw::vdw_pack_plane_2ch(num_pe, ix0, k_ch, nray_h, pitch_h, ray_off,
+                                scount, sdispl, c_flat, rr_h);
+}
+
+void cp2k_vdw_unpack_plane_2ch(int num_pe, int ix0, int k_ch, const int *nray_h,
+                               const int *pitch_h, const int *ray_off,
+                               const int *scount, const int *sdispl,
+                               const double *rr_h, double *c_flat) {
+  cp2k::vdw::vdw_unpack_plane_2ch(num_pe, ix0, k_ch, nray_h, pitch_h, ray_off,
+                                  scount, sdispl, rr_h, c_flat);
+}
+
+void cp2k_vdw_transpose_xyz_to_zyx(int nx_loc, int ny, int nz,
+                                   const double *src_xyz, double *dst_zyx) {
+  cp2k::vdw::vdw_transpose_xyz_to_zyx(nx_loc, ny, nz, src_xyz, dst_zyx);
+}
+
+void cp2k_vdw_transpose_xyz_sum2_to_zyx(int nx_loc, int ny, int nz,
+                                        const double *src1_xyz,
+                                        const double *src2_xyz,
+                                        double *dst_zyx) {
+  cp2k::vdw::vdw_transpose_xyz_sum2_to_zyx(nx_loc, ny, nz, src1_xyz, src2_xyz,
+                                           dst_zyx);
+}
+
+void cp2k_vdw_transpose_xyz_add_to_zyx(int nx_loc, int ny, int nz,
+                                       const double *src_xyz, double *dst_zyx) {
+  cp2k::vdw::vdw_transpose_xyz_add_to_zyx(nx_loc, ny, nz, src_xyz, dst_zyx);
+}
+
+void cp2k_vdw_transpose_zyx_add_to_xyz(int nx_loc, int ny, int nz,
+                                       const double *src_zyx, double *dst_xyz) {
+  cp2k::vdw::vdw_transpose_zyx_add_to_xyz(nx_loc, ny, nz, src_zyx, dst_xyz);
+}
+
+void cp2k_vdw_add_out_plane(int n, const double *a, const double *b,
+                            double *out) {
+  cp2k::vdw::vdw_add_out_plane(n, a, b, out);
+}
+
+void cp2k_vdw_fma_plane(int64_t n, const double *hpot, const double *drho,
+                        const double *flux, double *out) {
+  cp2k::vdw::vdw_fma_plane(n, hpot, drho, flux, out);
+}
+
+void cp2k_vdw_matvec_b2(int nqs, const double *kernel, const double *t1_re,
+                        const double *t1_im, const double *t2_re,
+                        const double *t2_im, double *u1_re, double *u1_im,
+                        double *u2_re, double *u2_im) {
+  cp2k::vdw::vdw_matvec_b2(nqs, kernel, t1_re, t1_im, t2_re, t2_im, u1_re,
+                           u1_im, u2_re, u2_im);
+}
+
+void cp2k_vdw_matvec_b1(int nqs, const double *kernel, const double *t_re,
+                        const double *t_im, double *u_re, double *u_im) {
+  cp2k::vdw::vdw_matvec_b1(nqs, kernel, t_re, t_im, u_re, u_im);
+}
+
+void cp2k_vdw_interp_kernel(int n, double a, double b, double c, double d,
+                            const double *k_lo, const double *k_hi,
+                            const double *d2_lo, const double *d2_hi,
+                            double *out) {
+  cp2k::vdw::vdw_interp_kernel(n, a, b, c, d, k_lo, k_hi, d2_lo, d2_hi, out);
 }
 
 void cp2k_hpc_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,
@@ -595,20 +698,9 @@ void cp2k_hpc_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
     const double *t2 = t1 + dir_stride;
     double *dst =
         div_h_ri + static_cast<size_t>(iray0) * static_cast<size_t>(nx) * 2U;
-    vdw_div_hpot_ray(nx, nyq_x, c0, c1, c2, b00, b10, b20, t0, t1, t2, dst);
+    cp2k::vdw::vdw_div_hpot_ray(nx, nyq_x, c0, c1, c2, b00, b10, b20, t0, t1, t2,
+                                dst);
   }
-}
-
-void pw_transpose_f64_2d(int64_t nrows, int64_t ncols, const double *src1,
-                         const double *src2, int32_t has_src2, int64_t sld,
-                         double *dst, int64_t dld, int32_t add_dst) {
-  cp2k::pw::pw_transpose_f64_2d(nrows, ncols, src1, src2, has_src2, sld, dst,
-                                dld, add_dst);
-}
-
-void pw_transpose_c128_2d(int64_t nrows, int64_t ncols, const double *src,
-                          int64_t sld, double *dst, int64_t dld) {
-  cp2k::pw::pw_transpose_c128_2d(nrows, ncols, src, sld, dst, dld);
 }
 
 } // extern "C"

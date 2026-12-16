@@ -96,12 +96,12 @@ MODULE qs_cdft_methods
    PUBLIC :: becke_constraint, hirshfeld_constraint
 
    INTERFACE
-      SUBROUTINE cp2k_hpc_becke_weight( &
+      FUNCTION cp2k_hpc_becke_weight( &
          natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, &
          adjust, aij, should_skip, ncatom, catoms, ngroup, group_offsets, &
          group_atoms, group_coeffs, cavity_confine, eps_cavity, cavity, &
          cav_iz_lo, cav_iz_hi, compute_charges, weight_ptrs, charge_ptrs) &
-         BIND(C, name='cp2k_hpc_becke_weight')
+         RESULT(rc) BIND(C, name='cp2k_hpc_becke_weight')
          IMPORT :: C_DOUBLE, C_INT32_T, C_PTR
          INTEGER(C_INT32_T), VALUE                        :: natom
          INTEGER(C_INT32_T), INTENT(IN)                   :: bo_lo(3), bo_hi(3)
@@ -121,14 +121,15 @@ MODULE qs_cdft_methods
          INTEGER(C_INT32_T), VALUE                        :: cav_iz_lo, cav_iz_hi, compute_charges
          TYPE(C_PTR), INTENT(IN)                          :: weight_ptrs(*)
          TYPE(C_PTR), VALUE                               :: charge_ptrs
-      END SUBROUTINE cp2k_hpc_becke_weight
+         INTEGER(C_INT32_T)                               :: rc
+      END FUNCTION cp2k_hpc_becke_weight
 
-      SUBROUTINE cp2k_hpc_becke_force_streaming( &
+      FUNCTION cp2k_hpc_becke_force_streaming( &
          natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, &
          adjust, aij, should_skip, ncatom, catoms, ngroup, group_offsets, &
          group_atoms, group_coeffs, cavity_confine, eps_cavity, cavity, &
          cav_iz_lo, cav_iz_hi, nspins, rho_alpha, rho_beta, spin_weights, &
-         integrated_out) BIND(C, name='cp2k_hpc_becke_force_streaming')
+         integrated_out) RESULT(rc) BIND(C, name='cp2k_hpc_becke_force_streaming')
          IMPORT :: C_DOUBLE, C_INT32_T, C_PTR
          INTEGER(C_INT32_T), VALUE                        :: natom
          INTEGER(C_INT32_T), INTENT(IN)                   :: bo_lo(3), bo_hi(3)
@@ -149,7 +150,8 @@ MODULE qs_cdft_methods
          TYPE(C_PTR), VALUE                               :: rho_alpha, rho_beta
          REAL(C_DOUBLE), INTENT(IN)                       :: spin_weights(*)
          REAL(C_DOUBLE), INTENT(OUT)                      :: integrated_out(*)
-      END SUBROUTINE cp2k_hpc_becke_force_streaming
+         INTEGER(C_INT32_T)                               :: rc
+      END FUNCTION cp2k_hpc_becke_force_streaming
    END INTERFACE
 
 CONTAINS
@@ -357,7 +359,8 @@ CONTAINS
       INTEGER                                            :: handle, i, iatom, igroup, ikind, natom, &
                                                             ng, np(3), nx, ny, nz
       INTEGER(C_INT32_T)                                 :: adj_i, bo_hi(3), bo_lo(3), cav_hi, &
-                                                            cav_lo, cav_on, nsp, perd_c(3), skp_i
+                                                            cav_lo, cav_on, nsp, perd_c(3), rc, &
+                                                            skp_i
       INTEGER(C_INT32_T), ALLOCATABLE                    :: group_atoms(:), group_offsets(:)
       INTEGER(C_INT32_T), ALLOCATABLE, TARGET            :: catoms_c(:)
       INTEGER, DIMENSION(2, 3)                           :: bo
@@ -446,12 +449,14 @@ CONTAINS
             cav_on = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%cavity_confine)
             eps_c = REAL(becke_control%eps_cavity, C_DOUBLE)
             nsp = INT(dft_control%nspins, C_INT32_T)
-            CALL cp2k_hpc_becke_force_streaming( &
-               INT(natom, C_INT32_T), bo_lo, bo_hi, dr_c, shift_c, cell_diag, perd_c, &
-               coords, cutoffs_c, adj_i, aij_ptr, skp_i, INT(cdft_control%natoms, C_INT32_T), &
-               catoms_ptr, INT(ng, C_INT32_T), group_offsets, group_atoms, group_coeffs, &
-               cav_on, eps_c, cav_ptr, cav_lo, cav_hi, nsp, ra_ptr, rb_ptr, spin_weights, &
-               integrated_flat)
+            rc = cp2k_hpc_becke_force_streaming( &
+                 INT(natom, C_INT32_T), bo_lo, bo_hi, dr_c, shift_c, cell_diag, perd_c, &
+                 coords, cutoffs_c, adj_i, aij_ptr, skp_i, INT(cdft_control%natoms, C_INT32_T), &
+                 catoms_ptr, INT(ng, C_INT32_T), group_offsets, group_atoms, group_coeffs, &
+                 cav_on, eps_c, cav_ptr, cav_lo, cav_hi, nsp, ra_ptr, rb_ptr, spin_weights, &
+                 integrated_flat)
+            IF (rc /= 0_C_INT32_T) &
+               CPABORT("C++20 streaming Becke force kernel failed (allocation or invalid args).")
             DO igroup = 1, ng
                DO iatom = 1, natom
                   group(igroup)%integrated(1:3, iatom) = &
@@ -499,7 +504,7 @@ CONTAINS
                                                             natom, ng, np(3), nskipped, nx, ny, nz
       INTEGER(C_INT32_T)                                 :: adj_c, bo_hi_c(3), bo_lo_c(3), &
                                                             cav_hi_c, cav_lo_c, cav_on_c, chg_c, &
-                                                            perd_c(3), skp_c
+                                                            perd_c(3), rc, skp_c
       INTEGER(C_INT32_T), ALLOCATABLE                    :: group_atoms(:), group_offsets(:)
       INTEGER(C_INT32_T), ALLOCATABLE, TARGET            :: catoms_c(:)
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: catom
@@ -566,6 +571,7 @@ CONTAINS
             nx = bo(2, 1) - bo(1, 1) + 1
             ny = bo(2, 2) - bo(1, 2) + 1
             nz = bo(2, 3) - bo(1, 3) + 1
+            rc = 0_C_INT32_T
             IF (nx > 0 .AND. ny > 0 .AND. nz > 0) THEN
                CALL cdft_becke_pack_inputs(natom, cell, particle_set, cdft_control, becke_control, &
                                            bo, dr, np, bo_lo_c, bo_hi_c, dr_c, shift_c, &
@@ -597,29 +603,31 @@ CONTAINS
                cav_on_c = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%cavity_confine)
                cav_iz_lo = INT(cav_lo_c)
                cav_iz_hi = INT(cav_hi_c)
-               CALL cp2k_hpc_becke_weight( &
-                  INT(natom, C_INT32_T), bo_lo_c, bo_hi_c, dr_c, shift_c, cell_diag_c, &
-                  perd_c, coords_c, cutoffs_c, adj_c, aij_ptr, skp_c, &
-                  INT(cdft_control%natoms, C_INT32_T), catoms_ptr, INT(ng, C_INT32_T), &
-                  group_offsets, group_atoms, group_coeffs, cav_on_c, &
-                  REAL(eps_cavity, C_DOUBLE), cav_ptr, INT(cav_iz_lo, C_INT32_T), &
-                  INT(cav_iz_hi, C_INT32_T), chg_c, weight_ptrs, chg_ptr)
+               rc = cp2k_hpc_becke_weight( &
+                    INT(natom, C_INT32_T), bo_lo_c, bo_hi_c, dr_c, shift_c, cell_diag_c, &
+                    perd_c, coords_c, cutoffs_c, adj_c, aij_ptr, skp_c, &
+                    INT(cdft_control%natoms, C_INT32_T), catoms_ptr, INT(ng, C_INT32_T), &
+                    group_offsets, group_atoms, group_coeffs, cav_on_c, &
+                    REAL(eps_cavity, C_DOUBLE), cav_ptr, INT(cav_iz_lo, C_INT32_T), &
+                    INT(cav_iz_hi, C_INT32_T), chg_c, weight_ptrs, chg_ptr)
                DEALLOCATE (coords_c, cutoffs_c, catoms_c, group_offsets, group_atoms, &
                            group_coeffs, weight_ptrs, charge_ptrs)
             END IF
-            NULLIFY (cutoffs)
-            IF (ALLOCATED(becke_control%vector_buffer%R12)) &
-               DEALLOCATE (becke_control%vector_buffer%R12)
-            IF (becke_control%vector_buffer%store_vectors) THEN
-               IF (ALLOCATED(becke_control%vector_buffer%distances)) &
-                  DEALLOCATE (becke_control%vector_buffer%distances)
-               IF (ALLOCATED(becke_control%vector_buffer%distance_vecs)) &
-                  DEALLOCATE (becke_control%vector_buffer%distance_vecs)
-               IF (ALLOCATED(becke_control%vector_buffer%position_vecs)) &
-                  DEALLOCATE (becke_control%vector_buffer%position_vecs)
+            IF (rc == 0_C_INT32_T) THEN
+               NULLIFY (cutoffs)
+               IF (ALLOCATED(becke_control%vector_buffer%R12)) &
+                  DEALLOCATE (becke_control%vector_buffer%R12)
+               IF (becke_control%vector_buffer%store_vectors) THEN
+                  IF (ALLOCATED(becke_control%vector_buffer%distances)) &
+                     DEALLOCATE (becke_control%vector_buffer%distances)
+                  IF (ALLOCATED(becke_control%vector_buffer%distance_vecs)) &
+                     DEALLOCATE (becke_control%vector_buffer%distance_vecs)
+                  IF (ALLOCATED(becke_control%vector_buffer%position_vecs)) &
+                     DEALLOCATE (becke_control%vector_buffer%position_vecs)
+               END IF
+               CALL timestop(handle)
+               RETURN
             END IF
-            CALL timestop(handle)
-            RETURN
          END IF
       END IF
 

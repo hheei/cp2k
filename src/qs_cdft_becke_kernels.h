@@ -35,8 +35,9 @@ extern "C" {
  *  - weight_ptrs[ngroup]: each points to a caller-owned [nx * ny * nz] array.
  *  - charge_ptrs[ncatom]: ignored if compute_charges == 0; otherwise each
  *    points to a caller-owned [nx * ny * nz] array.
+ * Returns 0 on success, -1 on invalid arguments, overflow, or allocation failure.
  */
-void cp2k_hpc_becke_weight(
+int32_t cp2k_hpc_becke_weight(
     int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
     const double dr[3], const double shift[3], const double cell_diag[3],
     const int32_t perd[3], const double *coords, const double *cutoffs,
@@ -56,8 +57,9 @@ void cp2k_hpc_becke_weight(
  *  - integrated_out[ngroup * 3 * natom]: zeroed and filled with
  *    group(g)%integrated(1:3, 1:natom) laid out as
  *    integrated_out[g * 3 * natom + 3 * iatom + dir].
+ * Returns 0 on success, -1 on invalid arguments, overflow, or allocation failure.
  */
-void cp2k_hpc_becke_force_streaming(
+int32_t cp2k_hpc_becke_force_streaming(
     int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
     const double dr[3], const double shift[3], const double cell_diag[3],
     const int32_t perd[3], const double *coords, const double *cutoffs,

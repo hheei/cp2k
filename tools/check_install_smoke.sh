@@ -85,9 +85,9 @@ if find "$PREFIX/include" \( -name 'cp2k_hpc*' -o -name 'cp2k_simd_math*' \) | g
 fi
 if command -v nm >/dev/null 2>&1 && [[ "$LIBCP2K_SO" == *.so* ]]; then
   NM_SYMS="$(nm -D --defined-only "$LIBCP2K_SO")"
-  if grep -Eq ' (cp2k_hpc_|grid_cpu_|vdw_q0_dyn|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS"; then
+  if grep -Eq ' (cp2k_hpc_|cp2k_vdw_|grid_cpu_|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS"; then
     echo "ERROR: Installed $LIBCP2K_SO leaks internal HPC symbols into public dynamic ABI!" >&2
-    grep -E ' (cp2k_hpc_|grid_cpu_|vdw_q0_dyn|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS" | head -n 10 >&2
+    grep -E ' (cp2k_hpc_|cp2k_vdw_|grid_cpu_|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS" | head -n 10 >&2
     exit 1
   fi
 fi

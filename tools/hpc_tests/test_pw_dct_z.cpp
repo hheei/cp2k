@@ -271,6 +271,43 @@ void run_case(int nx, int ny, int nz, int px, int py, double lx, double ly,
   }
 }
 
+void test_concurrent_plan_pinning() {
+  int32_t xs = 0, xc = 8, ys = 0, yc = 8;
+  const int32_t h1 = cp2k_pw_dct_z_plan_ensure(8, 8, 8, 1, 0, &xs, &xc, &ys,
+                                               &yc, 10.0, 10.0, 10.0, 1);
+  const int32_t h2 = cp2k_pw_dct_z_plan_ensure(8, 8, 8, 1, 0, &xs, &xc, &ys,
+                                               &yc, 10.0, 10.0, 10.0, 1);
+  if (h1 < 0 || h2 < 0 || h1 == h2) {
+    std::fprintf(stderr,
+                 "FAIL: concurrent pinned plans shared handle (h1=%d, h2=%d)\n",
+                 h1, h2);
+    std::exit(1);
+  }
+  double *s1 = nullptr, *r1 = nullptr, *s2 = nullptr, *r2 = nullptr;
+  int64_t sl1 = 0, rl1 = 0, sl2 = 0, rl2 = 0;
+  const int32_t *dmy = nullptr;
+  if (cp2k_pw_dct_z_get_mpi_bufs(h1, &s1, &sl1, &r1, &rl1, &dmy, &dmy, &dmy,
+                                 &dmy) != 0 ||
+      cp2k_pw_dct_z_get_mpi_bufs(h2, &s2, &sl2, &r2, &rl2, &dmy, &dmy, &dmy,
+                                 &dmy) != 0 ||
+      !s1 || !r1 || !s2 || !r2 || s1 == s2 || r1 == r2) {
+    std::fprintf(stderr,
+                 "FAIL: concurrent pinned plans share scratch buffers\n");
+    std::exit(1);
+  }
+  cp2k_pw_dct_z_plan_release(h1);
+  const int32_t h3 = cp2k_pw_dct_z_plan_ensure(8, 8, 8, 1, 0, &xs, &xc, &ys,
+                                               &yc, 10.0, 10.0, 10.0, 1);
+  if (h3 != h1) {
+    std::fprintf(stderr,
+                 "FAIL: released plan slot was not reused (h1=%d, h3=%d)\n",
+                 h1, h3);
+    std::exit(1);
+  }
+  cp2k_pw_dct_z_plan_release(h2);
+  cp2k_pw_dct_z_plan_release(h3);
+}
+
 } // namespace
 
 int main() {
@@ -286,6 +323,8 @@ int main() {
     std::fprintf(stderr, "FAIL: accepted nz=1\n");
     return 1;
   }
+
+  test_concurrent_plan_pinning();
 
   run_case(16, 16, 16, 1, 1, 12.0, 14.0, 18.0, 4.0 * 3.14159265358979323846);
   run_case(15, 17, 19, 1, 1, 11.3, 13.7, 21.1, 4.0 * 3.14159265358979323846);

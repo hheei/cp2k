@@ -10,6 +10,7 @@
 /*    6. C++20 G-space derive + RS<->PW 3D box/halo kernels + 0-leak finalize  */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_pw_c_api.h"
+#include "cp2k_xc_pw_c_api.h"
 
 #include <fenv.h>
 #include <fftw3.h>

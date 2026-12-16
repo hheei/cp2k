@@ -17,16 +17,19 @@ Each invocation with `tools/cp2k-dev run` automatically records `provenance.json
 | **Non-orthorhombic / triclinic cell** | [graphite.inp](../../tests/QS/regtest-nonortho/graphite.inp) · [H2O-32_nonortho.inp](../../benchmarks/QS/H2O-32_nonortho.inp) | Non-orthorhombic PW/Grid boundary conditions and automatic Grid fallback | `tools/cp2k-dev run tests/QS/regtest-nonortho/graphite.inp --ranks 2 --env CP2K_HPC_DIAG=1` |
 | **Charged insulator / electrostatics** | [H+solv1.inp](../../tests/QS/regtest-gpw-3/H+solv1.inp) · [H+.inp](../../tests/QS/regtest-gpw-3/H+.inp) | `CHARGE +1` solvated ion, `MULTIPOLE` / `MT` Poisson electrostatics & force-debug | `tools/cp2k-dev run tests/QS/regtest-gpw-3/H+solv1.inp --ranks 2 --env CP2K_HPC_DIAG=1` |
 
-## A/B Verification Pattern
+## Diagnostics & Stage/Fallback Debug Controls
 
-To verify numerical equivalence and backend activation on any diagnostic model without rebuilding:
+Active runtime controls for diagnostics, memory/batching tuning, and localized stage/fallback debugging:
+
+- **Diagnostics**: `CP2K_HPC_DIAG=1` (dispatch/fallback report), `CP2K_HPC_MEM_STATS=1` (workspace & OS RSS report).
+- **Memory / Batching / Algorithm**: `CP2K_VDW_BATCH=1|2` (default `2`), `CP2K_VDW_PERSIST_WS=0|1`, `CP2K_VDW_PERSIST_THETAS=0|1`, `CP2K_HPC_OT_DM=0|1`.
+- **Stage / Fallback Debug Controls**: `CP2K_HPC_GRID=0..7` (stage bitmask), `CP2K_IMPLICIT_VACUUM=0|1`, `CP2K_HPC_CDFT_BECKE=0|1`.
 
 ```shell
-# Baseline (all C++20 HPC accelerated subsystems disabled)
+# Baseline fallback check on selective debuggable stages
 tools/cp2k-dev run <input.inp> --ranks 2 \
-  --env CP2K_HPC_CORE=0 --env CP2K_HPC_OT=0 --env CP2K_HPC_PW=0 \
-  --env CP2K_HPC_GRID=0 --env CP2K_HPC_XC=0 --env CP2K_HPC_VDW=0
+  --env CP2K_HPC_GRID=0 --env CP2K_HPC_OT_DM=0 --env CP2K_HPC_CDFT_BECKE=0
 
 # Accelerated with runtime dispatch, fallback, and workspace memory report
-tools/cp2k-dev run <input.inp> --ranks 2 --env CP2K_HPC_DIAG=1
+tools/cp2k-dev run <input.inp> --ranks 2 --env CP2K_HPC_DIAG=1 --env CP2K_HPC_MEM_STATS=1
 ```

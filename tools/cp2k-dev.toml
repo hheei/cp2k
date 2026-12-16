@@ -26,7 +26,6 @@ auto_base_candidates = ["main", "master", "@{upstream}"]
 # or backend behavior and must partition test cache keys.
 # CP2K_DEV_* tool control variables are excluded automatically.
 extra_env_keys = [
-  "CP2K_HPC_VDW",
   "CP2K_FM_BLAS_THREADS",
   "CP2K_OMP_TRACE",
   "VECLIB_MAXIMUM_THREADS",

@@ -1628,7 +1628,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             "if 'REQUIRE_SIBLING' in txt and not pathlib.Path('helper.inc').exists():\n"
             "    sys.stderr.write('missing staged sibling helper.inc\\n')\n"
             "    sys.exit(9)\n"
-            "mode = os.environ.get('CP2K_VDW_FAST', '0')\n"
+            "mode = os.environ.get('CP2K_VDW_BATCH', '2')\n"
             "vdw_t = 0.500 if mode == '1' else 1.000\n"
             "tot_t = 2.000 if mode == '1' else 3.000\n"
             "energy = -17.123456789012345 if mode != 'bad' else -17.000000000000000\n"
@@ -1691,7 +1691,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         out_log = self.repo / "tmp" / "custom.out"
         r_run = self._run_cli(
             "run", "inputs/sample.inp", "--ranks", "2", "--threads", "2",
-            "--env", "CP2K_VDW_FAST=1", "-o", str(out_log), "--json",
+            "--env", "CP2K_VDW_BATCH=1", "-o", str(out_log), "--json",
         )
         self.assertEqual(r_run.returncode, 0, r_run.stderr)
         run_data = json.loads(r_run.stdout)
@@ -1723,7 +1723,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
 
         # 4. `bench vdw --baseline cpu-vdw-quick --vary backend` compares MODE=1 run against saved baseline
         r_cmp_run = self._run_cli(
-            "bench", "vdw", "--env", "CP2K_VDW_FAST=1", "--baseline", "cpu-vdw-quick", "--vary", "backend", "--json"
+            "bench", "vdw", "--env", "CP2K_VDW_BATCH=1", "--baseline", "cpu-vdw-quick", "--vary", "backend", "--json"
         )
         self.assertEqual(r_cmp_run.returncode, 0, r_cmp_run.stderr)
         cmp_run = json.loads(r_cmp_run.stdout)
@@ -1734,7 +1734,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertAlmostEqual(bc["points"][0]["metrics"]["vdW_energy_half"]["speedup"], 2.0)
 
         # 5. Standalone `compare` works outside any worktree and catches energy mismatch
-        r_bad = self._run_cli("bench", "vdw", "--env", "CP2K_VDW_FAST=bad", "--json")
+        r_bad = self._run_cli("bench", "vdw", "--env", "CP2K_VDW_BATCH=bad", "--json")
         bad_json = json.loads(r_bad.stdout)["result_json"]
         r_off = self._run_cli(
             "compare", "cpu-vdw-quick", bad_json,
@@ -1746,9 +1746,9 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertFalse(off_cmp["comparable"])
         self.assertTrue(any("|dE_total|" in w for w in off_cmp["warnings"]))
 
-        # 6. Interleaved `--compare CP2K_VDW_FAST=0,1` and `--level production` sweep
+        # 6. Interleaved `--compare CP2K_VDW_BATCH=2,1` and `--level production` sweep
         r_ab = self._run_cli(
-            "bench", "vdw", "--compare", "CP2K_VDW_FAST=0,1", "--repeats", "2", "--json"
+            "bench", "vdw", "--compare", "CP2K_VDW_BATCH=2,1", "--repeats", "2", "--json"
         )
         self.assertEqual(r_ab.returncode, 0, r_ab.stderr)
         ab_data = json.loads(r_ab.stdout)
@@ -2421,7 +2421,7 @@ class TestProvenanceAndAdvisories(unittest.TestCase):
                 "CP2K_PW_MODE": "1",
                 "CP2K_XC_MODE": "1",
                 "CP2K_OT_MODE": "1",
-                "CP2K_HPC_VDW": "1",
+                "CP2K_HPC_CDFT_BECKE": "1",
                 "CP2K_HPC_DIAG": "",
             }
         )
@@ -2429,7 +2429,7 @@ class TestProvenanceAndAdvisories(unittest.TestCase):
             got,
             {
                 "CP2K_FM_BLAS_THREADS": "1",
-                "CP2K_HPC_VDW": "1",
+                "CP2K_HPC_CDFT_BECKE": "1",
                 "CP2K_IMPLICIT_VACUUM": "0",
                 "CP2K_OMP_TRACE": "0",
                 "CP2K_VDW_BATCH": "2",

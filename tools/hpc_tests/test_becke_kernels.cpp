@@ -425,17 +425,22 @@ int main() {
       std::vector<std::vector<double>> cc(6, std::vector<double>(ngrid, -99.0));
       double *cptrs[6] = {cc[0].data(), cc[1].data(), cc[2].data(),
                           cc[3].data(), cc[4].data(), cc[5].data()};
-      cp2k_hpc_becke_weight(
+      const int32_t rc_w = cp2k_hpc_becke_weight(
           natom, bo_lo, bo_hi, dr, shift, L, perds[p], coords, cutoffs, adj,
           aij, skp, 6, catoms, 2, goff, gatoms, gcoeffs, cav, 1.0e-6,
           cavity.data(), cav_lo, cav_hi, 1, wptrs, cptrs);
 
       std::vector<double> cf(2 * 3 * natom, -99.0);
-      cp2k_hpc_becke_force_streaming(
+      const int32_t rc_f = cp2k_hpc_becke_force_streaming(
           natom, bo_lo, bo_hi, dr, shift, L, perds[p], coords, cutoffs, adj,
           aij, skp, 6, catoms, 2, goff, gatoms, gcoeffs, cav, 1.0e-6,
           cavity.data(), cav_lo, cav_hi, nsp, rho_a.data(),
           (nsp == 2 ? rho_b.data() : nullptr), sw, cf.data());
+      if (rc_w != 0 || rc_f != 0) {
+        std::fprintf(stderr, "FAIL valid call returned non-zero rc (%d, %d)\n",
+                     rc_w, rc_f);
+        return 1;
+      }
 
       double max_w = 0.0, max_c = 0.0, max_f = 0.0;
       for (size_t i = 0; i < ngrid; ++i) {
@@ -462,13 +467,18 @@ int main() {
     const int32_t e_lo[3] = {1, 0, 0}, e_hi[3] = {0, 2, 2};
     double dummy_w[2]{9.0, 9.0}, *ew[2] = {dummy_w, dummy_w + 1};
     double ef[48]; std::fill(std::begin(ef), std::end(ef), 7.0);
-    cp2k_hpc_becke_weight(natom, e_lo, e_hi, dr, shift, L, perds[1], coords,
-                          cutoffs, 0, nullptr, 1, 6, catoms, 2, goff, gatoms,
-                          gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, ew, nullptr);
-    cp2k_hpc_becke_force_streaming(
-        natom, e_lo, e_hi, dr, shift, L, perds[1], coords, cutoffs, 0, nullptr,
-        1, 6, catoms, 2, goff, gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 1,
-        rho_a.data(), nullptr, (const double[]){dvol, 0.0, dvol, 0.0}, ef);
+    if (cp2k_hpc_becke_weight(natom, e_lo, e_hi, dr, shift, L, perds[1], coords,
+                              cutoffs, 0, nullptr, 1, 6, catoms, 2, goff, gatoms,
+                              gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, ew,
+                              nullptr) != 0 ||
+        cp2k_hpc_becke_force_streaming(
+            natom, e_lo, e_hi, dr, shift, L, perds[1], coords, cutoffs, 0,
+            nullptr, 1, 6, catoms, 2, goff, gatoms, gcoeffs, 0, 1.0e-6, nullptr,
+            1, 0, 1, rho_a.data(), nullptr, (const double[]){dvol, 0.0, dvol, 0.0},
+            ef) != 0) {
+      std::fprintf(stderr, "FAIL empty slab non-zero rc!\n");
+      return 1;
+    }
     for (double v : ef) {
       if (v != 0.0) { std::fprintf(stderr, "FAIL empty slab!\n"); return 1; }
     }
@@ -476,15 +486,45 @@ int main() {
     // Empty cavity_mat (cavity_confine=1, cavity=nullptr) must return exact 0
     std::vector<double> w0(ngrid, 5.0), w1(ngrid, 5.0);
     double *wp[2] = {w0.data(), w1.data()};
-    cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords,
-                          cutoffs, 1, aij, 1, 6, catoms, 2, goff, gatoms,
-                          gcoeffs, 1, 1.0e-6, nullptr, 1, 0, 0, wp, nullptr);
+    if (cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords,
+                              cutoffs, 1, aij, 1, 6, catoms, 2, goff, gatoms,
+                              gcoeffs, 1, 1.0e-6, nullptr, 1, 0, 0, wp,
+                              nullptr) != 0) {
+      std::fprintf(stderr, "FAIL empty cavity weight non-zero rc!\n");
+      return 1;
+    }
     std::fill(std::begin(ef), std::end(ef), 3.0);
-    cp2k_hpc_becke_force_streaming(
-        natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords, cutoffs, 1, aij,
-        1, 6, catoms, 2, goff, gatoms, gcoeffs, 1, 1.0e-6, nullptr, 1, 0, 2,
-        rho_a.data(), rho_b.data(), (const double[]){dvol, dvol, dvol, -dvol},
-        ef);
+    if (cp2k_hpc_becke_force_streaming(
+            natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords, cutoffs, 1,
+            aij, 1, 6, catoms, 2, goff, gatoms, gcoeffs, 1, 1.0e-6, nullptr,
+            1, 0, 2, rho_a.data(), rho_b.data(),
+            (const double[]){dvol, dvol, dvol, -dvol}, ef) != 0) {
+      std::fprintf(stderr, "FAIL empty cavity force non-zero rc!\n");
+      return 1;
+    }
+    // Invalid argument guardrails must return non-zero rc without throwing
+    const int32_t bad_gatoms[5] = {1, 2, 99, 4, 5};
+    const double bad_L[3] = {10.0, 0.0, 12.0};
+    if (cp2k_hpc_becke_weight(0, bo_lo, bo_hi, dr, shift, L, perds[1], coords,
+                              cutoffs, 0, nullptr, 1, 6, catoms, 2, goff, gatoms,
+                              gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, wp,
+                              nullptr) == 0 ||
+        cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, bad_L, perds[1],
+                              coords, cutoffs, 0, nullptr, 1, 6, catoms, 2, goff,
+                              gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, wp,
+                              nullptr) == 0 ||
+        cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1],
+                              coords, cutoffs, 0, nullptr, 1, 6, catoms, 2, goff,
+                              bad_gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0,
+                              wp, nullptr) == 0 ||
+        cp2k_hpc_becke_force_streaming(
+            natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords, cutoffs, 1,
+            nullptr, 1, 6, catoms, 2, goff, gatoms, gcoeffs, 0, 1.0e-6, nullptr,
+            1, 0, 2, rho_a.data(), nullptr,
+            (const double[]){dvol, dvol, dvol, -dvol}, ef) == 0) {
+      std::fprintf(stderr, "FAIL invalid argument returned rc == 0!\n");
+      return 1;
+    }
     for (size_t i = 0; i < ngrid; ++i) {
       if (w0[i] != 0.0 || w1[i] != 0.0) {
         std::fprintf(stderr, "FAIL empty cavity weight!\n"); return 1;

@@ -11,7 +11,7 @@
 #define CP2K_XC_PBE_KERNELS_HPP
 
 #include "../common/cp2k_simd_math.hpp"
-#include "xc_libxc_fast.hpp"
+#include "xc_pw92.hpp"
 
 #include <cmath>
 #include <cstdint>

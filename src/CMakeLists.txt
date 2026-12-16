@@ -1420,7 +1420,6 @@ list(
   APPEND
   CP2K_SRCS_C
   sockets.c
-  qs_dispersion_nonloc_kernels.c
   fm/cp_blas_threads.c
   pw/pw_copy_kernels.c
   xc/xc_libxc_kernels.c
@@ -1617,7 +1616,8 @@ set(CP2K_HPC_SRCS_CPP
     qs_cdft_becke_kernels.cpp
     qs_dispersion_nonloc_ops.cpp
     xc/xc_gga_ops.cpp
-    xc/xc_pbe_driver.cpp)
+    xc/xc_pbe_driver.cpp
+    xc/xc_pw_ray_fused.cpp)
 list(APPEND CP2K_SRCS_CPP ${CP2K_HPC_SRCS_CPP})
 # Keep internal C++20 HPC runtime/kernel symbols out of libcp2k's public dynamic ABI
 # and enable -fno-math-errno so SIMD math lowers directly without @plt libm fallbacks.
@@ -1732,14 +1732,15 @@ if(CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM")
   endif()
 endif()
 
-# Disable implicit FP contraction on qs_dispersion_nonloc_kernels.c so scalar
+# Disable implicit FP contraction on qs_dispersion_nonloc_ops.cpp so scalar
 # knot interpolation and exact q0 fallback never fuse expressions into FMA
 # (explicit fma() and SIMD FMA intrinsics remain unaffected).
-set_source_files_properties(
-  qs_dispersion_nonloc_kernels.c
-  PROPERTIES
+set_property(
+  SOURCE qs_dispersion_nonloc_ops.cpp
+  APPEND
+  PROPERTY
     COMPILE_OPTIONS
-    "$<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang,IntelLLVM>>:-ffp-contract=off>"
+    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,IntelLLVM>>:-ffp-contract=off>"
 )
 
 # set the __SHORT_FILE__ per file for CP2K sources

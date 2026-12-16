@@ -126,7 +126,7 @@ public:
     std::lock_guard<std::mutex> lk(mu_);
     for (int i = 0; i < kDctZMaxPlans; ++i) {
       DctZPlan &p = plans_[i];
-      if (p.in_use && p.nx == nx && p.ny == ny && p.nz == nz && p.np == np &&
+      if (p.in_use && p.pin_count == 0 && p.nx == nx && p.ny == ny && p.nz == nz && p.np == np &&
           p.my_pos == my_pos && p.nx_loc == nx_loc && p.ny_loc == ny_loc &&
           p.plan_style == plan_style && p.plan_nth == cur_nth && p.lx == lx &&
           p.ly == ly && p.lz == lz && p.layout_hash == lhash) {

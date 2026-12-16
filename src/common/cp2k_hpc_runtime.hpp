@@ -133,27 +133,6 @@ inline void parallel_range(int64_t count, int64_t min_par, int nthr_cap,
 #endif
 }
 
-/* Execute a fixed-width tiled kernel in parallel over [0, n) with scalar tail.
- *   tile_fn(int64_t offset) : invokes Tile-wide kernel at element `offset`
- *   tail_fn(int64_t idx)    : computes scalar element `idx` */
-template <int64_t Tile = 64, class TileFn, class TailFn>
-inline void parallel_tile(int64_t n, int64_t min_chunks_par, TileFn &&tile_fn,
-                          TailFn &&tail_fn) {
-  if (n <= 0)
-    return;
-  const int64_t n_chunks = n / Tile;
-  const int64_t n_vec = n_chunks * Tile;
-  if (n_chunks > 0) {
-    parallel_range(n_chunks, min_chunks_par, 0,
-                   [&](int, int64_t c0, int64_t c1) {
-                     for (int64_t c = c0; c < c1; ++c)
-                       tile_fn(c * Tile);
-                   });
-  }
-  for (int64_t i = n_vec; i < n; ++i)
-    tail_fn(i);
-}
-
 /*----------------------------------------------------------------------------*/
 /* Opt-In Runtime Diagnostics & Low-Cost Workspace Memory Accounting          */
 /* Low-overhead opt-in checks (zero locks / zero atomic RMWs when disabled).  */

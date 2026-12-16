@@ -66,6 +66,8 @@ echo "=== [1/2] Compiling C++20/C src/ subsystems and ASan/UBSan legality tests 
   "$SRC_DIR/xc/xc_gga_ops.cpp" -o "$BIN_DIR/xc_gga_ops.o"
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -c \
   "$SRC_DIR/xc/xc_pbe_driver.cpp" -o "$BIN_DIR/xc_pbe_driver.o"
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__FFTW3 -c \
+  "$SRC_DIR/xc/xc_pw_ray_fused.cpp" -o "$BIN_DIR/xc_pw_ray_fused.o"
 
 # PW/FFT subsystem (src/pw/)
 for f in pw_fft_plan pw_fft_exec pw_dct_z pw_ops pw_c_api; do
@@ -87,16 +89,14 @@ done
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -c \
   "$SRC_DIR/grid/cpu/grid_cpu_factorized.cpp" -o "$BIN_DIR/grid_cpu_factorized.o"
 
-# Nonlocal vdW subsystem (src/qs_dispersion_nonloc_*)
-"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__FFTW3 -c \
+# Nonlocal vdW subsystem (pure C++20 src/qs_dispersion_nonloc_*)
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -ffp-contract=off -D__FFTW3 -c \
   "$SRC_DIR/qs_dispersion_nonloc_ops.cpp" -o "$BIN_DIR/qs_dispersion_nonloc_ops.o"
-"$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__FFTW3 -c \
-  "$SRC_DIR/qs_dispersion_nonloc_kernels.c" -o "$BIN_DIR/qs_dispersion_nonloc_kernels.o"
 
-"$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
-  "$SCRIPT_DIR/test_vdw_legality.c" \
-  "$BIN_DIR/qs_dispersion_nonloc_ops.o" "$BIN_DIR/qs_dispersion_nonloc_kernels.o" \
-  "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_vdw_legality"
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__FFTW3 \
+  "$SCRIPT_DIR/test_vdw_legality.cpp" \
+  "$BIN_DIR/qs_dispersion_nonloc_ops.o" \
+  "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lfftw3 -lm -o "$BIN_DIR/test_vdw_legality"
 
 # XC GGA + LibXC
 XC_LIBXC_OBJ=()
@@ -118,7 +118,7 @@ fi
 "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
   "$SCRIPT_DIR/test_pw_fft_legality.c" \
   "$BIN_DIR/pw_fft_plan.o" "$BIN_DIR/pw_fft_exec.o" "$BIN_DIR/pw_dct_z.o" \
-  "$BIN_DIR/pw_ops.o" "$BIN_DIR/pw_c_api.o" \
+  "$BIN_DIR/pw_ops.o" "$BIN_DIR/pw_c_api.o" "$BIN_DIR/xc_pw_ray_fused.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_pw_fft_legality"
 
 # Native zero-expansion Z-DCT Poisson solver
@@ -157,7 +157,7 @@ RUN_MATH_QUAD=0
 if [[ "$("$CXX_BIN" -print-file-name=libquadmath.so)" != "libquadmath.so" ]]; then
   "$CXX_BIN" -std=gnu++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
     "$SCRIPT_DIR/test_math_accuracy.cpp" "$BIN_DIR/qs_dispersion_nonloc_ops.o" \
-    "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lquadmath -lm -o "$BIN_DIR/test_math_accuracy"
+    "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lfftw3 -lquadmath -lm -o "$BIN_DIR/test_math_accuracy"
   RUN_MATH_QUAD=1
 fi
 

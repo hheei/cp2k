@@ -149,17 +149,6 @@ void cp2k_hpc_pw_pair_scaled_yz_fw_pack(int32_t handle, const double *a,
       sa, sb);
 }
 
-void cp2k_hpc_pw_xc_div_post_yz_fw_pack(int32_t handle, int32_t is_first,
-                                         int32_t has_tot, double drho_cutoff,
-                                         double *da, const double *na,
-                                         double *db, const double *nb,
-                                         double *dt, const double *nt,
-                                         const double *dra, const double *drb) {
-  cp2k::pw::xc_div_post_yz_fw_pack(
-      cp2k::pw::PwPlanRegistry::instance().get(handle), is_first, has_tot,
-      drho_cutoff, da, na, db, nb, dt, nt, dra, drb);
-}
-
 void cp2k_hpc_pw_ray_x_fw_store(int32_t handle, double scale) {
   cp2k::pw::ray_x_fw_store(cp2k::pw::PwPlanRegistry::instance().get(handle),
                            scale, false);
@@ -192,13 +181,8 @@ void cp2k_hpc_pw_pair_yz_bw_unpack(int32_t handle, double *a, double *b,
 
 int32_t cp2k_hpc_pw_pair_scatter_store(int32_t handle, const double *rho_g1,
                                         const double *rho_g2) {
-  const int32_t ok = cp2k::pw::pair_scatter_store(
+  return cp2k::pw::pair_scatter_store(
       cp2k::pw::PwPlanRegistry::instance().get(handle), rho_g1, rho_g2);
-  if (ok && cp2k::hpc::diag_enabled()) {
-    cp2k::hpc::runtime_diag().pw_ray_xc_calls.fetch_add(
-        1, std::memory_order_relaxed);
-  }
-  return ok;
 }
 
 void cp2k_hpc_pw_r3d_scatter_store(int32_t handle, const double *pw_c1d) {
@@ -207,10 +191,6 @@ void cp2k_hpc_pw_r3d_scatter_store(int32_t handle, const double *pw_c1d) {
 }
 
 void cp2k_hpc_pw_ray_x_fw_store_rks(int32_t handle, double scale) {
-  if (cp2k::hpc::diag_enabled()) {
-    cp2k::hpc::runtime_diag().pw_ray_xc_calls.fetch_add(
-        1, std::memory_order_relaxed);
-  }
   cp2k::pw::ray_x_fw_store(cp2k::pw::PwPlanRegistry::instance().get(handle),
                            scale, true);
 }
@@ -219,25 +199,6 @@ void cp2k_hpc_pw_ray_derive_x_bw_rks(int32_t handle, int32_t dir0,
                                       double b_dir, int32_t nyq) {
   cp2k::pw::ray_derive_x_bw(cp2k::pw::PwPlanRegistry::instance().get(handle),
                             dir0, b_dir, nyq, true);
-}
-
-void cp2k_hpc_pw_r3d_yz_bw_unpack_grad_norm(int32_t handle, double *dz,
-                                             const double *dx, const double *dy,
-                                             double *norm_drho, int32_t has_tot,
-                                             double *tx, double *ty,
-                                             double *tz) {
-  cp2k::pw::r3d_yz_bw_unpack_grad_norm(
-      cp2k::pw::PwPlanRegistry::instance().get(handle), dz, dx, dy, norm_drho,
-      has_tot, tx, ty, tz);
-}
-
-void cp2k_hpc_pw_r3d_xc_div_post_yz_fw_pack(int32_t handle, int32_t is_first,
-                                             double drho_cutoff, double *dt,
-                                             const double *nt,
-                                             const double *drho) {
-  cp2k::pw::r3d_xc_div_post_yz_fw_pack(
-      cp2k::pw::PwPlanRegistry::instance().get(handle), is_first, drho_cutoff,
-      dt, nt, drho);
 }
 
 void cp2k_hpc_pw_ray_x_fw_derive_accum_rks(int32_t handle, int32_t dir0,
@@ -337,11 +298,6 @@ void cp2k_hpc_pw_pair_yz_fw_pack(int32_t, const double *, const double *,
 void cp2k_hpc_pw_pair_scaled_yz_fw_pack(int32_t, const double *,
                                          const double *, const double *,
                                          const double *, double, double) {}
-void cp2k_hpc_pw_xc_div_post_yz_fw_pack(int32_t, int32_t, int32_t, double,
-                                         double *, const double *, double *,
-                                         const double *, double *,
-                                         const double *, const double *,
-                                         const double *) {}
 void cp2k_hpc_pw_ray_x_fw_store(int32_t, double) {}
 void cp2k_hpc_pw_ray_derive_x_bw(int32_t, int32_t, double, int32_t) {}
 void cp2k_hpc_pw_ray_x_fw_derive_accum(int32_t, int32_t, double, int32_t,
@@ -355,11 +311,6 @@ int32_t cp2k_hpc_pw_pair_scatter_store(int32_t, const double *,
 void cp2k_hpc_pw_r3d_scatter_store(int32_t, const double *) {}
 void cp2k_hpc_pw_ray_x_fw_store_rks(int32_t, double) {}
 void cp2k_hpc_pw_ray_derive_x_bw_rks(int32_t, int32_t, double, int32_t) {}
-void cp2k_hpc_pw_r3d_yz_bw_unpack_grad_norm(int32_t, double *, const double *,
-                                             const double *, double *, int32_t,
-                                             double *, double *, double *) {}
-void cp2k_hpc_pw_r3d_xc_div_post_yz_fw_pack(int32_t, int32_t, double, double *,
-                                             const double *, const double *) {}
 void cp2k_hpc_pw_ray_x_fw_derive_accum_rks(int32_t, int32_t, double, int32_t,
                                             double, int32_t) {}
 void cp2k_hpc_pw_ray_x_bw_from_store_rks(int32_t) {}
