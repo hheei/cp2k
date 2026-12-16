@@ -93,7 +93,7 @@ MODULE qs_cdft_methods
 
 ! *** Public subroutines ***
 
-   PUBLIC :: becke_constraint, hirshfeld_constraint
+   PUBLIC :: becke_constraint, cp2k_hpc_becke_enabled, hirshfeld_constraint
 
    INTERFACE
       FUNCTION cp2k_hpc_becke_weight( &
@@ -152,6 +152,35 @@ MODULE qs_cdft_methods
          REAL(C_DOUBLE), INTENT(OUT)                      :: integrated_out(*)
          INTEGER(C_INT32_T)                               :: rc
       END FUNCTION cp2k_hpc_becke_force_streaming
+
+      FUNCTION cp2k_hpc_becke_atomic_charges_streaming( &
+         natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, &
+         adjust, aij, should_skip, ncatom, catoms, ngroup, group_offsets, &
+         group_atoms, group_coeffs, cavity_confine, eps_cavity, cavity, &
+         cav_iz_lo, cav_iz_hi, nspins, dvol, rho_alpha, rho_beta, charges_out) &
+         RESULT(rc) BIND(C, name='cp2k_hpc_becke_atomic_charges_streaming')
+         IMPORT :: C_DOUBLE, C_INT32_T, C_PTR
+         INTEGER(C_INT32_T), VALUE                        :: natom
+         INTEGER(C_INT32_T), INTENT(IN)                   :: bo_lo(3), bo_hi(3)
+         REAL(C_DOUBLE), INTENT(IN)                       :: dr(3), shift(3), cell_diag(3)
+         INTEGER(C_INT32_T), INTENT(IN)                   :: perd(3)
+         REAL(C_DOUBLE), INTENT(IN)                       :: coords(*), cutoffs(*)
+         INTEGER(C_INT32_T), VALUE                        :: adjust
+         TYPE(C_PTR), VALUE                               :: aij
+         INTEGER(C_INT32_T), VALUE                        :: should_skip, ncatom
+         TYPE(C_PTR), VALUE                               :: catoms
+         INTEGER(C_INT32_T), VALUE                        :: ngroup
+         INTEGER(C_INT32_T), INTENT(IN)                   :: group_offsets(*), group_atoms(*)
+         REAL(C_DOUBLE), INTENT(IN)                       :: group_coeffs(*)
+         INTEGER(C_INT32_T), VALUE                        :: cavity_confine
+         REAL(C_DOUBLE), VALUE                            :: eps_cavity
+         TYPE(C_PTR), VALUE                               :: cavity
+         INTEGER(C_INT32_T), VALUE                        :: cav_iz_lo, cav_iz_hi, nspins
+         REAL(C_DOUBLE), VALUE                            :: dvol
+         TYPE(C_PTR), VALUE                               :: rho_alpha, rho_beta
+         REAL(C_DOUBLE), INTENT(OUT)                      :: charges_out(*)
+         INTEGER(C_INT32_T)                               :: rc
+      END FUNCTION cp2k_hpc_becke_atomic_charges_streaming
    END INTERFACE
 
 CONTAINS
@@ -339,6 +368,114 @@ CONTAINS
          END IF
       END IF
    END SUBROUTINE cdft_becke_pack_inputs
+
+! **************************************************************************************************
+!> \brief Zero-OOM C++20 streaming atomic charge path for orthorhombic Becke CDFT constraints.
+!> \param qs_env ...
+!> \param nspins ...
+!> \param rho_alpha ...
+!> \param rho_beta ...
+!> \param dvol ...
+!> \param charges_out ...
+! **************************************************************************************************
+   SUBROUTINE cdft_becke_integrate_charges_fast(qs_env, nspins, rho_alpha, rho_beta, dvol, charges_out)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      INTEGER, INTENT(IN)                                :: nspins
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_alpha
+      TYPE(pw_r3d_rs_type), INTENT(IN), OPTIONAL         :: rho_beta
+      REAL(kind=dp), INTENT(IN)                          :: dvol
+      REAL(kind=dp), DIMENSION(:, :), INTENT(INOUT)      :: charges_out
+
+      CHARACTER(len=*), PARAMETER :: routineN = 'cdft_becke_integrate_charges_fast'
+
+      INTEGER                                            :: handle, iatom, natom, ncat, np(3), nx, ny, nz
+      INTEGER(C_INT32_T)                                 :: adj_i, bo_hi(3), bo_lo(3), cav_hi, &
+                                                            cav_lo, cav_on, nsp, perd_c(3), rc, &
+                                                            skp_i
+      INTEGER(C_INT32_T), ALLOCATABLE                    :: group_atoms(:), group_offsets(:)
+      INTEGER(C_INT32_T), ALLOCATABLE, TARGET            :: catoms_c(:)
+      INTEGER, DIMENSION(2, 3)                           :: bo
+      REAL(C_DOUBLE)                                     :: cell_diag(3), dr_c(3), eps_c, shift_c(3)
+      REAL(C_DOUBLE), ALLOCATABLE                        :: charges_flat(:), coords(:, :), &
+                                                            cutoffs_c(:), group_coeffs(:)
+      REAL(kind=dp)                                      :: dr(3)
+      TYPE(becke_constraint_type), POINTER               :: becke_control
+      TYPE(C_PTR)                                        :: aij_ptr, catoms_ptr, cav_ptr, ra_ptr, &
+                                                            rb_ptr
+      TYPE(cdft_control_type), POINTER                   :: cdft_control
+      TYPE(cdft_group_type), DIMENSION(:), POINTER       :: group
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+
+      NULLIFY (cell, dft_control, particle_set, cdft_control, becke_control, group)
+      CALL timeset(routineN, handle)
+      charges_out = 0.0_dp
+      CALL get_qs_env(qs_env, &
+                      natom=natom, &
+                      particle_set=particle_set, &
+                      cell=cell, &
+                      dft_control=dft_control)
+      cdft_control => dft_control%qs_control%cdft_control
+      becke_control => cdft_control%becke_control
+      group => cdft_control%group
+      ncat = cdft_control%natoms
+      IF (ncat <= 0 .OR. natom <= 0 .OR. SIZE(group) <= 0) THEN
+         CALL timestop(handle)
+         RETURN
+      END IF
+
+      bo = group(1)%weight%pw_grid%bounds_local
+      dr = group(1)%weight%pw_grid%dr
+      np = group(1)%weight%pw_grid%npts
+      nx = bo(2, 1) - bo(1, 1) + 1
+      ny = bo(2, 2) - bo(1, 2) + 1
+      nz = bo(2, 3) - bo(1, 3) + 1
+
+      IF (nx > 0 .AND. ny > 0 .AND. nz > 0 .AND. ASSOCIATED(rho_alpha%array)) THEN
+         IF (SIZE(rho_alpha%array) > 0) THEN
+            CALL cdft_becke_pack_inputs(natom, cell, particle_set, cdft_control, becke_control, &
+                                        bo, dr, np, bo_lo, bo_hi, dr_c, shift_c, cell_diag, &
+                                        perd_c, coords, cutoffs_c, catoms_c, catoms_ptr, &
+                                        group_offsets, group_atoms, group_coeffs, aij_ptr, &
+                                        cav_ptr, cav_lo, cav_hi)
+            ALLOCATE (charges_flat(ncat*nspins))
+            ra_ptr = C_LOC(rho_alpha%array(LBOUND(rho_alpha%array, 1), &
+                                           LBOUND(rho_alpha%array, 2), &
+                                           LBOUND(rho_alpha%array, 3)))
+            rb_ptr = C_NULL_PTR
+            IF (nspins >= 2 .AND. PRESENT(rho_beta)) THEN
+               IF (ASSOCIATED(rho_beta%array)) THEN
+                  IF (SIZE(rho_beta%array) > 0) THEN
+                     rb_ptr = C_LOC(rho_beta%array(LBOUND(rho_beta%array, 1), &
+                                                   LBOUND(rho_beta%array, 2), &
+                                                   LBOUND(rho_beta%array, 3)))
+                  END IF
+               END IF
+            END IF
+            adj_i = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%adjust)
+            skp_i = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%should_skip)
+            cav_on = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%cavity_confine)
+            eps_c = REAL(becke_control%eps_cavity, C_DOUBLE)
+            nsp = INT(nspins, C_INT32_T)
+            rc = cp2k_hpc_becke_atomic_charges_streaming( &
+                 INT(natom, C_INT32_T), bo_lo, bo_hi, dr_c, shift_c, cell_diag, perd_c, &
+                 coords, cutoffs_c, adj_i, aij_ptr, skp_i, INT(ncat, C_INT32_T), &
+                 catoms_ptr, INT(SIZE(group), C_INT32_T), group_offsets, group_atoms, &
+                 group_coeffs, cav_on, eps_c, cav_ptr, cav_lo, cav_hi, nsp, &
+                 REAL(dvol, C_DOUBLE), ra_ptr, rb_ptr, charges_flat)
+            IF (rc /= 0_C_INT32_T) &
+               CPABORT("C++20 streaming Becke charges kernel failed (alloc/args).")
+            DO iatom = 1, ncat
+               charges_out(iatom, 1) = REAL(charges_flat(iatom), dp)
+               IF (nspins >= 2) charges_out(iatom, 2) = REAL(charges_flat(ncat + iatom), dp)
+            END DO
+            DEALLOCATE (coords, cutoffs_c, catoms_c, group_offsets, group_atoms, group_coeffs, &
+                        charges_flat)
+         END IF
+      END IF
+      CALL timestop(handle)
+   END SUBROUTINE cdft_becke_integrate_charges_fast
 
 ! **************************************************************************************************
 !> \brief Zero-OOM C++20 streaming force path for orthorhombic Becke CDFT constraints.
@@ -588,15 +725,18 @@ CONTAINS
                ALLOCATE (charge_ptrs(MAX(cdft_control%natoms, 1)))
                chg_ptr = C_NULL_PTR
                chg_c = 0_C_INT32_T
-               IF (cdft_control%atomic_charges .AND. cdft_control%natoms > 0) THEN
-                  chg_c = 1_C_INT32_T
-                  DO iatom = 1, cdft_control%natoms
-                     charge_ptrs(iatom) = C_LOC(charge(iatom)%array( &
-                                                LBOUND(charge(iatom)%array, 1), &
-                                                LBOUND(charge(iatom)%array, 2), &
-                                                LBOUND(charge(iatom)%array, 3)))
-                  END DO
-                  chg_ptr = C_LOC(charge_ptrs(1))
+               IF (cdft_control%atomic_charges .AND. cdft_control%natoms > 0 .AND. &
+                   ASSOCIATED(charge)) THEN
+                  IF (ASSOCIATED(charge(1)%array)) THEN
+                     chg_c = 1_C_INT32_T
+                     DO iatom = 1, cdft_control%natoms
+                        charge_ptrs(iatom) = C_LOC(charge(iatom)%array( &
+                                                   LBOUND(charge(iatom)%array, 1), &
+                                                   LBOUND(charge(iatom)%array, 2), &
+                                                   LBOUND(charge(iatom)%array, 3)))
+                     END DO
+                     chg_ptr = C_LOC(charge_ptrs(1))
+                  END IF
                END IF
                adj_c = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%adjust)
                skp_c = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%should_skip)
@@ -977,10 +1117,13 @@ CONTAINS
                   DO igroup = 1, SIZE(group)
                      group(igroup)%weight%array(k, j, i) = sum_cell_f_group(igroup)/sum_cell_f_all
                   END DO
-                  IF (cdft_control%atomic_charges) THEN
-                     DO iatom = 1, cdft_control%natoms
-                        charge(iatom)%array(k, j, i) = cell_functions(catom(iatom))/sum_cell_f_all
-                     END DO
+                  IF (cdft_control%atomic_charges .AND. cdft_control%natoms > 0 .AND. &
+                      ASSOCIATED(charge)) THEN
+                     IF (ASSOCIATED(charge(1)%array)) THEN
+                        DO iatom = 1, cdft_control%natoms
+                           charge(iatom)%array(k, j, i) = cell_functions(catom(iatom))/sum_cell_f_all
+                        END DO
+                     END IF
                   END IF
                END IF
             END DO
@@ -1067,20 +1210,18 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'hirshfeld_constraint_low'
 
-      INTEGER :: atom_a, atoms_memory, atoms_memory_num, handle, i, iatom, iex, igroup, ikind, &
-         it_global, j, k, natom, npme, num_atoms, num_species, numexp, subpatch_pattern
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_to_catom, num_species_small
+      INTEGER :: atom_a, handle, i, iatom, iex, igroup, ikind, it_global, j, natom, npme, &
+         num_species, numexp, subpatch_pattern
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_to_catom
       INTEGER, DIMENSION(2, 3)                           :: bo
-      INTEGER, DIMENSION(3)                              :: b_hi, b_lo, lb_pw, npts, npts_global, &
-                                                            perd, shift_local, ub_pw
+      INTEGER, DIMENSION(3)                              :: b_hi, b_lo, npts_global, perd, &
+                                                            shift_local
       INTEGER, DIMENSION(:), POINTER                     :: atom_list, cores
       LOGICAL                                            :: has_interior, keep_fnorm, my_just_gradients
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_constraint
-      REAL(kind=dp)                                      :: alpha, coef, dvol, eps_rho_rspace, &
-                                                            exp_eval, prefactor, radius, &
-                                                            weight_inv_dvol
+      REAL(kind=dp)                                      :: alpha, coef, eps_rho_rspace, radius
       REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: coefficients
-      REAL(kind=dp), DIMENSION(3)                        :: dr_pw, origin, r2, r_pbc, ra
+      REAL(kind=dp), DIMENSION(3)                        :: ra
       REAL(kind=dp), DIMENSION(3, 3)                     :: dh_inv
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: pab
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -1089,23 +1230,19 @@ CONTAINS
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(hirshfeld_constraint_type), POINTER           :: hirshfeld_control
       TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
-      TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
-      TYPE(pw_r3d_rs_type), ALLOCATABLE, DIMENSION(:)    :: pw_single_dr
-      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r
       TYPE(pw_r3d_rs_type), POINTER                      :: fnorm, pw_rho_all_ptr
-      TYPE(qs_rho_type), POINTER                         :: rho
       TYPE(realspace_grid_desc_type), POINTER            :: auxbas_rs_desc
       TYPE(realspace_grid_type)                          :: rs_rho_all, rs_rho_constr
       TYPE(realspace_grid_type), ALLOCATABLE, &
-         DIMENSION(:)                                    :: rs_single, rs_single_dr
+         DIMENSION(:)                                    :: rs_single
 
       NULLIFY (atom_list, atomic_kind_set, dft_control, &
-               hirshfeld_env, particle_set, pw_env, auxbas_pw_pool, para_env, &
+               hirshfeld_env, particle_set, pw_env, auxbas_pw_pool, &
                auxbas_rs_desc, cdft_control, pab, fnorm, pw_rho_all_ptr, &
-               hirshfeld_control, cell, rho_r, rho)
+               hirshfeld_control, cell)
 
       CALL timeset(routineN, handle)
       CALL get_qs_env(qs_env, &
@@ -1113,13 +1250,8 @@ CONTAINS
                       particle_set=particle_set, &
                       natom=natom, &
                       cell=cell, &
-                      rho=rho, &
                       dft_control=dft_control, &
-                      para_env=para_env, &
                       pw_env=pw_env)
-      CALL qs_rho_get(rho, rho_r=rho_r)
-
-      num_atoms = natom
 
       cdft_control => dft_control%qs_control%cdft_control
       hirshfeld_control => cdft_control%hirshfeld_control
@@ -1132,8 +1264,8 @@ CONTAINS
          cdft_control%in_memory = .TRUE.
          hirshfeld_control%print_density = .FALSE.
       END IF
-      keep_fnorm = (.NOT. my_just_gradients) .AND. (.NOT. cdft_control%in_memory) .AND. &
-                   (cdft_control%atomic_charges .OR. cdft_control%save_pot)
+      keep_fnorm = (.NOT. my_just_gradients) .AND. &
+                   (cdft_control%atomic_charges .OR. cdft_control%save_pot .OR. cdft_control%in_memory)
 
       ALLOCATE (coefficients(natom))
       ALLOCATE (is_constraint(natom))
@@ -1141,17 +1273,6 @@ CONTAINS
       subpatch_pattern = 0
       eps_rho_rspace = dft_control%qs_control%eps_rho_rspace
       radius = 100.0_dp
-
-      dr_pw(1) = rho_r(1)%pw_grid%dr(1)
-      dr_pw(2) = rho_r(1)%pw_grid%dr(2)
-      dr_pw(3) = rho_r(1)%pw_grid%dr(3)
-      dvol = rho_r(1)%pw_grid%dvol
-      lb_pw(1:3) = rho_r(1)%pw_grid%bounds_local(1, 1:3)
-      ub_pw(1:3) = rho_r(1)%pw_grid%bounds_local(2, 1:3)
-      npts = rho_r(1)%pw_grid%npts
-      origin(1) = (dr_pw(1)*npts(1))*0.5_dp
-      origin(2) = (dr_pw(2)*npts(2))*0.5_dp
-      origin(3) = (dr_pw(3)*npts(3))*0.5_dp
 
       CALL pw_env_get(pw_env, auxbas_rs_desc=auxbas_rs_desc, &
                       auxbas_pw_pool=auxbas_pw_pool)
@@ -1163,7 +1284,7 @@ CONTAINS
       ! For each CDFT group
       DO igroup = 1, SIZE(cdft_control%group)
 
-         IF (igroup == 2 .AND. .NOT. cdft_control%in_memory) THEN
+         IF (igroup == 2) THEN
             CALL rs_grid_zero(rs_rho_all)
          END IF
          bo = cdft_control%group(igroup)%weight%pw_grid%bounds_local
@@ -1349,7 +1470,7 @@ CONTAINS
 
          CALL auxbas_pw_pool%give_back_pw(cdft_control%group(igroup)%hw_rho_total_constraint)
 
-         IF (.NOT. cdft_control%in_memory .AND. .NOT. keep_fnorm .AND. igroup == 1) THEN
+         IF (.NOT. keep_fnorm .AND. igroup == 1) THEN
             CALL auxbas_pw_pool%give_back_pw(cdft_control%hw_rho_total)
          END IF
 
@@ -1363,192 +1484,6 @@ CONTAINS
          END IF
 
       END DO
-
-      IF (cdft_control%in_memory) THEN
-         DO igroup = 1, SIZE(cdft_control%group)
-            ALLOCATE (cdft_control%group(igroup)%gradients_x(1*natom, lb_pw(1):ub_pw(1), &
-                                                             lb_pw(2):ub_pw(2), lb_pw(3):ub_pw(3)))
-            cdft_control%group(igroup)%gradients_x(:, :, :, :) = 0.0_dp
-         END DO
-      END IF
-
-      IF (cdft_control%in_memory) THEN
-         DO igroup = 1, SIZE(cdft_control%group)
-
-            ALLOCATE (pab(1, 1))
-            atoms_memory = hirshfeld_control%atoms_memory
-
-            DO ikind = 1, SIZE(atomic_kind_set)
-               numexp = hirshfeld_env%kind_shape_fn(ikind)%numexp
-               IF (numexp <= 0) CYCLE
-               CALL get_atomic_kind(atomic_kind_set(ikind), natom=num_species, atom_list=atom_list)
-
-               ALLOCATE (pw_single_dr(num_species))
-               ALLOCATE (rs_single_dr(num_species))
-
-               DO i = 1, num_species
-                  CALL auxbas_pw_pool%create_pw(pw_single_dr(i))
-                  CALL pw_zero(pw_single_dr(i))
-               END DO
-
-               atoms_memory_num = SIZE([(j, j=1, num_species, atoms_memory)])
-
-               ! Can't store all pw grids, therefore split into groups of size atom_memory
-               ! Ideally this code should be re-written to be more memory efficient
-               IF (num_species > atoms_memory) THEN
-                  ALLOCATE (num_species_small(atoms_memory_num + 1))
-                  num_species_small(1:atoms_memory_num) = [(j, j=1, num_species, atoms_memory)]
-                  num_species_small(atoms_memory_num + 1) = num_species
-               ELSE
-                  ALLOCATE (num_species_small(2))
-                  num_species_small(:) = [1, num_species]
-               END IF
-
-               DO k = 1, SIZE(num_species_small) - 1
-                  IF (num_species > atoms_memory) THEN
-                     ALLOCATE (cores(num_species_small(k + 1) - (num_species_small(k) - 1)))
-                  ELSE
-                     ALLOCATE (cores(num_species))
-                  END IF
-
-                  DO i = num_species_small(k), num_species_small(k + 1)
-                     CALL rs_grid_create(rs_single_dr(i), auxbas_rs_desc)
-                     CALL rs_grid_zero(rs_single_dr(i))
-                  END DO
-                  DO iex = 1, numexp
-
-                     alpha = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
-                     coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)
-                     prefactor = 2.0_dp*alpha
-                     npme = 0
-                     cores = 0
-
-                     DO iatom = 1, SIZE(cores)
-                        atom_a = atom_list(iatom + (num_species_small(k) - 1))
-                        ra(:) = pbc(particle_set(atom_a)%r, cell)
-
-                        IF (rs_rho_all%desc%parallel .AND. .NOT. rs_rho_all%desc%distributed) THEN
-                           IF (MODULO(iatom, rs_rho_all%desc%group_size) == rs_rho_all%desc%my_pos) THEN
-                              npme = npme + 1
-                              cores(npme) = iatom
-                           END IF
-                        ELSE
-                           npme = npme + 1
-                           cores(npme) = iatom
-                        END IF
-                     END DO
-                     DO j = 1, npme
-                        iatom = cores(j)
-                        atom_a = atom_list(iatom + (num_species_small(k) - 1))
-                        pab(1, 1) = coef*hirshfeld_env%charges(atom_a)
-                        ra(:) = pbc(particle_set(atom_a)%r, cell)
-                        subpatch_pattern = 0
-
-                        ! Calculate cutoff
-                        IF (hirshfeld_control%use_atomic_cutoff) THEN
-                           radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
-                                                             ra=ra, rb=ra, rp=ra, &
-                                                             zetp=alpha, eps=hirshfeld_control%atomic_cutoff, &
-                                                             pab=pab, o1=0, o2=0, &  ! without map_consistent
-                                                             prefactor=1.0_dp, cutoff=0.0_dp)
-                        END IF
-
-                        CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
-                                                   [0.0_dp, 0.0_dp, 0.0_dp], prefactor, &
-                                                   pab, 0, 0, rs_single_dr(iatom + (num_species_small(k) - 1)), &
-                                                   radius=radius, &
-                                                   ga_gb_function=GRID_FUNC_AB, use_subpatch=.TRUE., &
-                                                   subpatch_pattern=subpatch_pattern)
-
-                     END DO
-                  END DO
-
-                  DO iatom = num_species_small(k), num_species_small(k + 1)
-                     CALL transfer_rs2pw(rs_single_dr(iatom), pw_single_dr(iatom))
-                     CALL rs_grid_release(rs_single_dr(iatom))
-                  END DO
-
-                  DEALLOCATE (cores)
-               END DO
-
-               DO iatom = 1, num_species
-                  atom_a = atom_list(iatom)
-                  cdft_control%group(igroup)%gradients_x(atom_a, :, :, :) = pw_single_dr(iatom)%array(:, :, :)
-                  CALL auxbas_pw_pool%give_back_pw(pw_single_dr(iatom))
-               END DO
-
-               DEALLOCATE (rs_single_dr)
-               DEALLOCATE (num_species_small)
-               DEALLOCATE (pw_single_dr)
-            END DO
-            DEALLOCATE (pab)
-         END DO
-      END IF
-
-      IF (cdft_control%in_memory) THEN
-         DO igroup = 1, SIZE(cdft_control%group)
-            ALLOCATE (cdft_control%group(igroup)%gradients_y(1*num_atoms, lb_pw(1):ub_pw(1), &
-                                                             lb_pw(2):ub_pw(2), lb_pw(3):ub_pw(3)))
-            ALLOCATE (cdft_control%group(igroup)%gradients_z(1*num_atoms, lb_pw(1):ub_pw(1), &
-                                                             lb_pw(2):ub_pw(2), lb_pw(3):ub_pw(3)))
-            cdft_control%group(igroup)%gradients_y(:, :, :, :) = cdft_control%group(igroup)%gradients_x(:, :, :, :)
-            cdft_control%group(igroup)%gradients_z(:, :, :, :) = cdft_control%group(igroup)%gradients_x(:, :, :, :)
-         END DO
-      END IF
-
-      ! Calculate gradient if requested
-      IF (cdft_control%in_memory) THEN
-         weight_inv_dvol = MERGE(1.0_dp, 1.0_dp/dvol, cdft_control%need_pot .OR. .NOT. my_just_gradients)
-
-         DO igroup = 1, SIZE(cdft_control%group)
-
-            ! Coefficients
-            coefficients(:) = 0.0_dp
-            is_constraint = .FALSE.
-            DO i = 1, SIZE(cdft_control%group(igroup)%atoms)
-               coefficients(cdft_control%group(igroup)%atoms(i)) = cdft_control%group(igroup)%coeff(i)
-               is_constraint(cdft_control%group(igroup)%atoms(i)) = .TRUE.
-            END DO
-
-            DO k = lb_pw(3), ub_pw(3)
-               DO j = lb_pw(2), ub_pw(2)
-                  DO i = lb_pw(1), ub_pw(1)
-                  DO iatom = 1, natom
-
-                     ra(:) = particle_set(iatom)%r
-
-                     IF (cdft_control%hw_rho_total%array(i, j, k) > hirshfeld_control%eps_cutoff) THEN
-
-                        exp_eval = (coefficients(iatom) - &
-                                    cdft_control%group(igroup)%weight%array(i, j, k)*weight_inv_dvol)/ &
-                                   cdft_control%hw_rho_total%array(i, j, k)
-
-                        r2 = [i*dr_pw(1), j*dr_pw(2), k*dr_pw(3)] + origin
-                        r_pbc = pbc(ra, r2, cell)
-
-                        ! Store gradient d/dR_x w, including term: (r_x - R_x)
-                        cdft_control%group(igroup)%gradients_x(iatom, i, j, k) = &
-                           cdft_control%group(igroup)%gradients_x(iatom, i, j, k)* &
-                           r_pbc(1)*exp_eval
-
-                        ! Store gradient d/dR_y w, including term: (r_y - R_y)
-                        cdft_control%group(igroup)%gradients_y(iatom, i, j, k) = &
-                           cdft_control%group(igroup)%gradients_y(iatom, i, j, k)* &
-                           r_pbc(2)*exp_eval
-
-                        ! Store gradient d/dR_z w, including term:(r_z - R_z)
-                        cdft_control%group(igroup)%gradients_z(iatom, i, j, k) = &
-                           cdft_control%group(igroup)%gradients_z(iatom, i, j, k)* &
-                           r_pbc(3)*exp_eval
-
-                     END IF
-                  END DO
-                  END DO
-               END DO
-            END DO
-         END DO
-         CALL auxbas_pw_pool%give_back_pw(cdft_control%hw_rho_total)
-      END IF
 
       CALL rs_grid_release(rs_rho_all)
 
@@ -2312,9 +2247,10 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'cdft_constraint_integrate'
 
-      INTEGER                                            :: handle, i, iatom, igroup, ikind, ivar, &
-                                                            iw, jatom, natom, nvar
-      LOGICAL                                            :: is_becke, paw_atom
+      INTEGER                                            :: handle, i, i_print, iatom, igroup, &
+                                                            ikind, ivar, iw, jatom, natom, nvar
+      LOGICAL                                            :: do_print_charges, has_charge_grids, &
+                                                            is_becke, paw_atom
       REAL(kind=dp)                                      :: dvol, eps_cavity, sign
       REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: dE, strength, target_val
       REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :)        :: electronic_charge, gapw_offset
@@ -2355,6 +2291,13 @@ CONTAINS
       IF (is_becke .AND. .NOT. ASSOCIATED(becke_control)) &
          CPABORT("Becke control has not been allocated.")
       group => cdft_control%group
+      i_print = MERGE(1, 0, iw > 0)
+      CALL para_env%max(i_print)
+      do_print_charges = cdft_control%atomic_charges .AND. (i_print > 0)
+      has_charge_grids = .FALSE.
+      IF (ASSOCIATED(cdft_control%charge) .AND. cdft_control%natoms > 0) THEN
+         has_charge_grids = ASSOCIATED(cdft_control%charge(1)%array)
+      END IF
       ! Initialize
       nvar = SIZE(cdft_control%target)
       ALLOCATE (strength(nvar))
@@ -2365,7 +2308,7 @@ CONTAINS
       sign = 1.0_dp
       dE = 0.0_dp
       dvol = group(1)%weight%pw_grid%dvol
-      IF (cdft_control%atomic_charges) THEN
+      IF (do_print_charges) THEN
          charge => cdft_control%charge
          ALLOCATE (electronic_charge(cdft_control%natoms, dft_control%nspins))
          electronic_charge = 0.0_dp
@@ -2409,19 +2352,28 @@ CONTAINS
                                                              just_sum=(.NOT. cdft_control%need_pot), local_only=.TRUE.)
             END IF
          END DO
-         IF (cdft_control%atomic_charges) THEN
-            IF (is_becke .OR. cdft_control%transfer_pot) THEN
+         IF (do_print_charges) THEN
+            IF (has_charge_grids .AND. (is_becke .OR. cdft_control%transfer_pot)) THEN
                DO iatom = 1, cdft_control%natoms
                   electronic_charge(iatom, i) = pw_integral_ab(charge(iatom), rho_r(i), local_only=.TRUE.)
                END DO
-            ELSE
+            ELSE IF (.NOT. is_becke) THEN
                CALL cdft_hirshfeld_integrate_atoms(qs_env, rho_r(i), electronic_charge(:, i), local_only=.TRUE.)
             END IF
          END IF
       END DO
+      IF (do_print_charges .AND. is_becke .AND. .NOT. has_charge_grids) THEN
+         IF (dft_control%nspins >= 2) THEN
+            CALL cdft_becke_integrate_charges_fast(qs_env, dft_control%nspins, rho_r(1), &
+                                                   rho_r(2), dvol, electronic_charge)
+         ELSE
+            CALL cdft_becke_integrate_charges_fast(qs_env, 1, rho_r(1), dvol=dvol, &
+                                                   charges_out=electronic_charge)
+         END IF
+      END IF
       CALL get_qs_env(qs_env, energy=energy)
       CALL para_env%sum(dE)
-      IF (cdft_control%atomic_charges) THEN
+      IF (do_print_charges) THEN
          CALL para_env%sum(electronic_charge)
       END IF
       ! Use fragment densities as reference value (= Becke deformation density)
@@ -2467,7 +2419,7 @@ CONTAINS
                END DO
             END DO
          END DO
-         IF (cdft_control%atomic_charges) THEN
+         IF (do_print_charges) THEN
             DO iatom = 1, cdft_control%natoms
                jatom = cdft_control%atoms(iatom)
                CALL get_atomic_kind(particle_set(jatom)%atomic_kind, kind_number=ikind)
@@ -2496,7 +2448,7 @@ CONTAINS
       CALL cdft_constraint_print(qs_env, electronic_charge)
       ! Deallocate tmp storage
       DEALLOCATE (dE, strength, target_val)
-      IF (cdft_control%atomic_charges) DEALLOCATE (electronic_charge)
+      IF (do_print_charges) DEALLOCATE (electronic_charge)
       CALL cp_print_key_finished_output(iw, logger, cdft_constraint_section, "PROGRAM_RUN_INFO")
       CALL timestop(handle)
 
@@ -2586,16 +2538,14 @@ CONTAINS
          END IF
 
       ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-         IF (.NOT. cdft_control%in_memory) THEN
-            CALL cdft_hirshfeld_constraint_force(qs_env, force, strength, atom_of_kind, kind_of)
-            DEALLOCATE (strength)
-            DO igroup = 1, SIZE(group)
-               DEALLOCATE (group(igroup)%integrated)
-            END DO
-            NULLIFY (group)
-            CALL timestop(handle)
-            RETURN
-         END IF
+         CALL cdft_hirshfeld_constraint_force(qs_env, force, strength, atom_of_kind, kind_of)
+         DEALLOCATE (strength)
+         DO igroup = 1, SIZE(group)
+            DEALLOCATE (group(igroup)%integrated)
+         END DO
+         NULLIFY (group)
+         CALL timestop(handle)
+         RETURN
       END IF
 
       ! If no Becke Gaussian confinement
@@ -2637,26 +2587,6 @@ CONTAINS
                               cdft_control%group(igroup)%integrated(:, iatom) = &
                                  cdft_control%group(igroup)%integrated(:, iatom) + sign* &
                                  cdft_control%group(igroup)%gradients(3*(iatom - 1) + 1:3*(iatom - 1) + 3, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                           ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-
-                              cdft_control%group(igroup)%integrated(1, iatom) = &
-                                 cdft_control%group(igroup)%integrated(1, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_x(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                              cdft_control%group(igroup)%integrated(2, iatom) = &
-                                 cdft_control%group(igroup)%integrated(2, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_y(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                              cdft_control%group(igroup)%integrated(3, iatom) = &
-                                 cdft_control%group(igroup)%integrated(3, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_z(iatom, k, j, i) &
                                  *rho_r(ispin)%array(k, j, i) &
                                  *dvol
 
@@ -2709,26 +2639,6 @@ CONTAINS
                                  *rho_r(ispin)%array(k, j, i) &
                                  *dvol
 
-                           ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-
-                              cdft_control%group(igroup)%integrated(1, iatom) = &
-                                 cdft_control%group(igroup)%integrated(1, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_x(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                              cdft_control%group(igroup)%integrated(2, iatom) = &
-                                 cdft_control%group(igroup)%integrated(2, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_y(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                              cdft_control%group(igroup)%integrated(3, iatom) = &
-                                 cdft_control%group(igroup)%integrated(3, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_z(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
                            END IF
 
                         END DO
@@ -2743,12 +2653,6 @@ CONTAINS
          IF (cdft_control%type == outer_scf_becke_constraint) THEN
             DO igroup = 1, SIZE(group)
                DEALLOCATE (cdft_control%group(igroup)%gradients)
-            END DO
-         ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-            DO igroup = 1, SIZE(group)
-               DEALLOCATE (cdft_control%group(igroup)%gradients_x)
-               DEALLOCATE (cdft_control%group(igroup)%gradients_y)
-               DEALLOCATE (cdft_control%group(igroup)%gradients_z)
             END DO
          END IF
       END IF
@@ -2792,7 +2696,8 @@ CONTAINS
 
       INTEGER                                            :: handle, i, iatom, igroup, natom, &
                                                             nelectron_total, nfrag_spins
-      LOGICAL                                            :: is_becke, needs_spin_density
+      LOGICAL                                            :: has_charge_grids, is_becke, &
+                                                            needs_spin_density
       REAL(kind=dp)                                      :: dvol, multiplier(2), nelectron_frag
       TYPE(becke_constraint_type), POINTER               :: becke_control
       TYPE(cdft_control_type), POINTER                   :: cdft_control
@@ -2917,16 +2822,30 @@ CONTAINS
       ! Calculate reference atomic charges int( w_i * rho_frag * dr )
       IF (cdft_control%atomic_charges) THEN
          ALLOCATE (cdft_control%charges_fragment(cdft_control%natoms, nfrag_spins))
-         DO i = 1, nfrag_spins
-            IF (is_becke .OR. cdft_control%transfer_pot) THEN
-               DO iatom = 1, cdft_control%natoms
-                  cdft_control%charges_fragment(iatom, i) = &
-                     pw_integral_ab(cdft_control%charge(iatom), rho_frag(i), local_only=.TRUE.)
-               END DO
+         has_charge_grids = .FALSE.
+         IF (ASSOCIATED(cdft_control%charge) .AND. cdft_control%natoms > 0) THEN
+            has_charge_grids = ASSOCIATED(cdft_control%charge(1)%array)
+         END IF
+         IF (is_becke .AND. .NOT. has_charge_grids) THEN
+            IF (nfrag_spins >= 2) THEN
+               CALL cdft_becke_integrate_charges_fast(qs_env, nfrag_spins, rho_frag(1), &
+                                                      rho_frag(2), dvol, cdft_control%charges_fragment)
             ELSE
-               CALL cdft_hirshfeld_integrate_atoms(qs_env, rho_frag(i), cdft_control%charges_fragment(:, i), local_only=.TRUE.)
+               CALL cdft_becke_integrate_charges_fast(qs_env, 1, rho_frag(1), dvol=dvol, &
+                                                      charges_out=cdft_control%charges_fragment)
             END IF
-         END DO
+         ELSE
+            DO i = 1, nfrag_spins
+               IF (has_charge_grids .AND. (is_becke .OR. cdft_control%transfer_pot)) THEN
+                  DO iatom = 1, cdft_control%natoms
+                     cdft_control%charges_fragment(iatom, i) = &
+                        pw_integral_ab(cdft_control%charge(iatom), rho_frag(i), local_only=.TRUE.)
+                  END DO
+               ELSE
+                  CALL cdft_hirshfeld_integrate_atoms(qs_env, rho_frag(i), cdft_control%charges_fragment(:, i), local_only=.TRUE.)
+               END IF
+            END DO
+         END IF
          CALL para_env%sum(cdft_control%charges_fragment)
       END IF
       DO i = 1, nfrag_spins

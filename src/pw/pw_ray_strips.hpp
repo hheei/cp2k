@@ -189,7 +189,11 @@ inline void pw_extract_c3d_strip(const double *__restrict__ c3d, int64_t nx_loc,
                                  double *__restrict__ c_pl) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
-  if (bx == 4)
+  if (bx == 8)
+    detail::pair_fw_core<true, false, 8>(c3d, nullptr, nullptr, nullptr, 0.0,
+                                         0.0, nx_loc, ny, nz, x0, 8, ny_pad,
+                                         c_pl);
+  else if (bx == 4)
     detail::pair_fw_core<true, false, 4>(c3d, nullptr, nullptr, nullptr, 0.0,
                                          0.0, nx_loc, ny, nz, x0, 4, ny_pad,
                                          c_pl);
@@ -205,7 +209,10 @@ inline void pw_scatter_c3d_strip(const double *__restrict__ c_pl,
                                  double *__restrict__ c3d) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
-  if (bx == 4)
+  if (bx == 8)
+    detail::pair_bw_core<true, false, 8>(c_pl, nx_loc, ny, nz, x0, 8, ny_pad,
+                                         c3d, nullptr);
+  else if (bx == 4)
     detail::pair_bw_core<true, false, 4>(c_pl, nx_loc, ny, nz, x0, 4, ny_pad,
                                          c3d, nullptr);
   else
@@ -225,7 +232,10 @@ inline void pw_pair_yz_fw_strip(const double *__restrict__ a,
                                 double *__restrict__ c_pl) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
-  if (bx == 4)
+  if (bx == 8)
+    detail::pair_fw_core<false, false, 8>(a, b, nullptr, nullptr, sa, sb,
+                                          nx_loc, ny, nz, x0, 8, ny_pad, c_pl);
+  else if (bx == 4)
     detail::pair_fw_core<false, false, 4>(a, b, nullptr, nullptr, sa, sb,
                                           nx_loc, ny, nz, x0, 4, ny_pad, c_pl);
   else
@@ -240,7 +250,10 @@ inline void pw_pair_scaled_yz_fw_strip(
     int64_t bx, int64_t ny_pad, double *__restrict__ c_pl) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
-  if (bx == 4)
+  if (bx == 8)
+    detail::pair_fw_core<false, true, 8>(a, b, scale_a, scale_b, sa, sb, nx_loc,
+                                         ny, nz, x0, 8, ny_pad, c_pl);
+  else if (bx == 4)
     detail::pair_fw_core<false, true, 4>(a, b, scale_a, scale_b, sa, sb, nx_loc,
                                          ny, nz, x0, 4, ny_pad, c_pl);
   else
@@ -256,14 +269,20 @@ inline void pw_pair_yz_bw_strip(const double *__restrict__ c_pl, int64_t nx_loc,
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
   if (add_mode != 0) {
-    if (bx == 4)
+    if (bx == 8)
+      detail::pair_bw_core<false, true, 8>(c_pl, nx_loc, ny, nz, x0, 8, ny_pad,
+                                           out_a, out_b);
+    else if (bx == 4)
       detail::pair_bw_core<false, true, 4>(c_pl, nx_loc, ny, nz, x0, 4, ny_pad,
                                            out_a, out_b);
     else
       detail::pair_bw_core<false, true, 0>(c_pl, nx_loc, ny, nz, x0, bx, ny_pad,
                                            out_a, out_b);
   } else {
-    if (bx == 4)
+    if (bx == 8)
+      detail::pair_bw_core<false, false, 8>(c_pl, nx_loc, ny, nz, x0, 8, ny_pad,
+                                            out_a, out_b);
+    else if (bx == 4)
       detail::pair_bw_core<false, false, 4>(c_pl, nx_loc, ny, nz, x0, 4, ny_pad,
                                             out_a, out_b);
     else

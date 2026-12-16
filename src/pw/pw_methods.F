@@ -3545,11 +3545,13 @@ CONTAINS
                                     ASSOCIATED(rho_gb%pw_grid, rho_rb%pw_grid)
                      END IF
 
-                     ! Collectively agree on ray-XC eligibility, use_rho_g, and Half-Z enablement
+                     ! Collectively agree on ray-XC eligibility, use_rho_g, and PairFullZ vs Half-Z
                      ! before any rank branches into collective Alltoallv calls.
+                     ! PairFullZ wins both raw compute (~2-4% on 270x270x450 2T) and halves
+                     ! blocking Alltoallv calls (3 vs 6), matching pw_hpc_xc_div_spin_paired.
                      flags(1) = MERGE(1, 0, local_ok)
                      flags(2) = MERGE(1, 0, use_rho_g)
-                     flags(3) = 1
+                     flags(3) = 0
                      CALL pw_grid%para%group%min(flags)
                      IF (flags(1) == 0) RETURN
                      use_rho_g = (flags(2) == 1)
@@ -3572,7 +3574,7 @@ CONTAINS
                                  CALL cp2k_hpc_pw_r3d_scatter_store(plan_h, dummy_c)
                               END IF
                            ELSE
-                              IF (SIZE(rho_ra%array) > 0) THEN
+                              IF (SIZE(rho_ra%array) > 0 .AND. SIZE(rho_rb%array) > 0) THEN
                                  CALL cp2k_hpc_pw_r3d_yz_fw_pack(plan_h, rho_ra%array)
                               ELSE
                                  CALL cp2k_hpc_pw_r3d_yz_fw_pack(plan_h, dummy_r)
@@ -3586,7 +3588,7 @@ CONTAINS
                                                                     b_vec(idir), INT(nyq(idir), KIND=C_INT))
                               CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
                                                                mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
-                              IF (SIZE(drho_a(idir)%array) > 0) THEN
+                              IF (SIZE(drho_a(idir)%array) > 0 .AND. SIZE(drho_b(idir)%array) > 0) THEN
                                  CALL cp2k_hpc_pw_r3d_yz_bw_unpack(plan_h, drho_a(idir)%array)
                               ELSE
                                  CALL cp2k_hpc_pw_r3d_yz_bw_unpack(plan_h, dummy_r)
@@ -3647,7 +3649,7 @@ CONTAINS
                      CALL pw_grid%para%group%min(scattered_i)
                      IF (scattered_i == 0) THEN
                         norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
-                        IF (SIZE(rho_ra%array) > 0) THEN
+                        IF (SIZE(rho_ra%array) > 0 .AND. SIZE(rho_rb%array) > 0) THEN
                            CALL cp2k_hpc_pw_pair_yz_fw_pack(plan_h, rho_ra%array, rho_rb%array, 1.0_dp, 1.0_dp)
                         ELSE
                            CALL cp2k_hpc_pw_pair_yz_fw_pack(plan_h, dummy_r, dummy_r, 1.0_dp, 1.0_dp)
@@ -3662,7 +3664,7 @@ CONTAINS
                                                           b_vec(idir), INT(nyq(idir), KIND=C_INT))
                         CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
                                                          mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
-                        IF (SIZE(drho_a(idir)%array) > 0) THEN
+                        IF (SIZE(drho_a(idir)%array) > 0 .AND. SIZE(drho_b(idir)%array) > 0) THEN
                            CALL cp2k_hpc_pw_pair_yz_bw_unpack(plan_h, drho_a(idir)%array, &
                                                                drho_b(idir)%array, 0_C_INT)
                         ELSE

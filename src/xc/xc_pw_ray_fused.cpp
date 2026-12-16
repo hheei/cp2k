@@ -143,6 +143,7 @@ inline void pw_xc_div_post_yz_fw_core(
 #endif
   const int64_t plane_d = 2 * nz * ny_pad;
   const int64_t ny_nx = ny * nx_loc;
+  const int64_t w = (BW > 0) ? BW : bx;
   auto upd = [cut](double *__restrict__ d_buf, const double *__restrict__ n_buf,
                    int64_t r) noexcept -> double {
     double fv = d_buf[r];
@@ -154,67 +155,28 @@ inline void pw_xc_div_post_yz_fw_core(
     }
     return fv;
   };
-  if constexpr (BW > 0) {
-    constexpr int64_t kY = 4;
-    alignas(64) double re_t[kY][BW], im_t[kY][BW];
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0;
-      const int64_t z_pl = 2 * iz * ny_pad;
-      for (int64_t y0 = 0; y0 < ny; y0 += kY) {
-        const int64_t ly = std::min(kY, ny - y0);
-        for (int64_t y = 0; y < ly; ++y) {
-          const int64_t row = zb + (y0 + y) * nx_loc;
-          for (int64_t k = 0; k < BW; ++k) {
-            const int64_t r = row + k;
-            const double fa = upd(da, na, r);
-            const double fb = upd(db, nb, r);
-            const double va = dra[r];
-            const double vb = drb[r];
-            double re = fa * va;
-            double im = fb * vb;
-            if constexpr (HasTot) {
-              const double ft = upd(dt, nt, r);
-              const double tt = ft * (va + vb);
-              re += tt;
-              im += tt;
-            }
-            re_t[y][k] = re;
-            im_t[y][k] = im;
-          }
+  for (int64_t iz = 0; iz < nz; ++iz) {
+    const int64_t zb = iz * ny_nx + x0;
+    const int64_t z_pl = 2 * iz * ny_pad;
+    for (int64_t iy = 0; iy < ny; ++iy) {
+      const int64_t row = zb + iy * nx_loc;
+      double *__restrict__ dst = c_pl + z_pl + 2 * iy;
+      for (int64_t k = 0; k < w; ++k) {
+        const int64_t r = row + k;
+        const double fa = upd(da, na, r);
+        const double fb = upd(db, nb, r);
+        const double va = dra[r];
+        const double vb = drb[r];
+        double re = fa * va;
+        double im = fb * vb;
+        if constexpr (HasTot) {
+          const double ft = upd(dt, nt, r);
+          const double tt = ft * (va + vb);
+          re += tt;
+          im += tt;
         }
-        for (int64_t k = 0; k < BW; ++k) {
-          double *__restrict__ dst = c_pl + k * plane_d + z_pl + 2 * y0;
-          for (int64_t y = 0; y < ly; ++y) {
-            dst[2 * y + 0] = re_t[y][k];
-            dst[2 * y + 1] = im_t[y][k];
-          }
-        }
-      }
-    }
-  } else {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0;
-      const int64_t z_pl = 2 * iz * ny_pad;
-      for (int64_t iy = 0; iy < ny; ++iy) {
-        const int64_t row = zb + iy * nx_loc;
-        double *__restrict__ dst = c_pl + z_pl + 2 * iy;
-        for (int64_t k = 0; k < bx; ++k) {
-          const int64_t r = row + k;
-          const double fa = upd(da, na, r);
-          const double fb = upd(db, nb, r);
-          const double va = dra[r];
-          const double vb = drb[r];
-          double re = fa * va;
-          double im = fb * vb;
-          if constexpr (HasTot) {
-            const double ft = upd(dt, nt, r);
-            const double tt = ft * (va + vb);
-            re += tt;
-            im += tt;
-          }
-          dst[k * plane_d + 0] = re;
-          dst[k * plane_d + 1] = im;
-        }
+        dst[k * plane_d + 0] = re;
+        dst[k * plane_d + 1] = im;
       }
     }
   }
@@ -228,7 +190,11 @@ inline void pw_xc_div_post_yz_fw_strip_impl(
     const double *__restrict__ dra, const double *__restrict__ drb,
     int64_t nx_loc, int64_t ny, int64_t nz, int64_t x0, int64_t bx,
     int64_t ny_pad, double *__restrict__ c_pl) noexcept {
-  if (bx == 4)
+  if (bx == 8)
+    pw_xc_div_post_yz_fw_core<IsFirst, HasTot, 8>(
+        cut, da, na, db, nb, dt, nt, dra, drb, nx_loc, ny, nz, x0, 8, ny_pad,
+        c_pl);
+  else if (bx == 4)
     pw_xc_div_post_yz_fw_core<IsFirst, HasTot, 4>(
         cut, da, na, db, nb, dt, nt, dra, drb, nx_loc, ny, nz, x0, 4, ny_pad,
         c_pl);

@@ -9,6 +9,7 @@
 !> \brief Set of routines to apply restraints to the KS hamiltonian
 ! **************************************************************************************************
 MODULE qs_ks_apply_restraints
+   USE cell_types,                      ONLY: cell_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_p_type
    USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
@@ -24,6 +25,7 @@ MODULE qs_ks_apply_restraints
    USE pw_methods,                      ONLY: pw_scale
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE qs_cdft_methods,                 ONLY: becke_constraint,&
+                                              cp2k_hpc_becke_enabled,&
                                               hirshfeld_constraint
    USE qs_cdft_types,                   ONLY: cdft_control_type
    USE qs_energy_types,                 ONLY: qs_energy_type
@@ -62,10 +64,11 @@ CONTAINS
       TYPE(cdft_control_type), POINTER                   :: cdft_control
 
       INTEGER                                            :: iatom, igroup, natom
-      LOGICAL                                            :: do_kpoints
+      LOGICAL                                            :: do_kpoints, need_charge_grids
+      TYPE(cell_type), POINTER                           :: cell
       TYPE(dft_control_type), POINTER                    :: dft_control
 
-      NULLIFY (dft_control)
+      NULLIFY (dft_control, cell)
       CALL get_qs_env(qs_env, dft_control=dft_control)
       IF (dft_control%qs_control%cdft) THEN
          cdft_control => dft_control%qs_control%cdft_control
@@ -86,13 +89,25 @@ CONTAINS
                      CALL cp_abort(__LOCATION__, &
                                    "Spin constraints require a spin polarized calculation.")
                END DO
-               IF (cdft_control%atomic_charges .AND. &
-                   (cdft_control%type /= outer_scf_hirshfeld_constraint .OR. cdft_control%transfer_pot)) THEN
+               IF (cdft_control%atomic_charges) THEN
                   IF (.NOT. ASSOCIATED(cdft_control%charge)) &
                      ALLOCATE (cdft_control%charge(cdft_control%natoms))
-                  DO iatom = 1, cdft_control%natoms
-                     CALL auxbas_pw_pool%create_pw(cdft_control%charge(iatom))
-                  END DO
+                  need_charge_grids = .FALSE.
+                  IF (cdft_control%transfer_pot) THEN
+                     need_charge_grids = .TRUE.
+                  ELSE IF (cdft_control%type == outer_scf_becke_constraint) THEN
+                     CALL get_qs_env(qs_env, cell=cell)
+                     need_charge_grids = .NOT. cell%orthorhombic .OR. &
+                                         .NOT. cp2k_hpc_becke_enabled()
+                     IF (ASSOCIATED(cdft_control%becke_control)) THEN
+                        IF (cdft_control%becke_control%in_memory) need_charge_grids = .TRUE.
+                     END IF
+                  END IF
+                  IF (need_charge_grids) THEN
+                     DO iatom = 1, cdft_control%natoms
+                        CALL auxbas_pw_pool%create_pw(cdft_control%charge(iatom))
+                     END DO
+                  END IF
                END IF
                ! Another sanity check
                CALL get_qs_env(qs_env, natom=natom)

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <omp.h>
+#include <vector>
 
 namespace {
 
@@ -1592,6 +1593,305 @@ void test_vdw_k2_spline_and_accum() {
               max_rel_r, max_rel_p, max_rel_h);
 }
 
+void test_vdw_k4_batch_and_contig() {
+  if (std::getenv("CP2K_VDW_BATCH") == nullptr &&
+      cp2k_hpc_vdw_get_batch() != 4) {
+    fail("cp2k_hpc_vdw_get_batch() default must be 4");
+  }
+
+  // Test K4 scratch alignment & stride
+  for (int64_t np_test : {int64_t{35}, int64_t{64}, int64_t{270 * 450 + 3}}) {
+    int64_t stride = 0;
+    void *p = cp2k_vdw_get_k4_rpl_scratch(2, np_test, &stride);
+    if (!p || stride < np_test || (stride % 8) != 0 ||
+        (reinterpret_cast<uintptr_t>(p) % 64) != 0)
+      fail("cp2k_vdw_get_k4_rpl_scratch invalid alignment or stride");
+  }
+
+  // 1. K=4 spline + accum legality across nqs={12, 13, 20, 25} + greedy 4/2/1 sweep vs K=1
+  const int nqs_cases[] = {12, 13, 20, 25};
+  const int sizes[] = {0, 1, 7, 63, 64, 65, 195};
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  double max_rel_r = 0.0, max_rel_p = 0.0, max_rel_h = 0.0;
+
+  for (int nqs : nqs_cases) {
+    double qm[32], d2[32][32];
+    const double q_cut = 5.0;
+    for (int k = 0; k < nqs; ++k)
+      qm[k] = q_cut * std::pow(static_cast<double>(k) / (nqs - 1), 1.35);
+    qm[0] = 0.0;
+    qm[nqs - 1] = q_cut;
+    for (int ch = 0; ch < nqs; ++ch) {
+      for (int k = 0; k < nqs; ++k)
+        d2[ch][k] = 0.05 * std::sin(0.61 * (k + 1) + 0.27 * ch);
+    }
+
+    for (int n : sizes) {
+      const size_t sz = static_cast<size_t>(n > 0 ? n : 1);
+      std::vector<double> q0(sz), rho(sz), dr(sz), dg(sz), pot4(sz), hpot4(sz),
+          pot1(sz), hpot1(sz), r4_0(sz), r4_1(sz), r4_2(sz), r4_3(sz), r1(sz);
+      std::vector<double> u_all(static_cast<size_t>(nqs) * sz);
+      std::vector<int8_t> bin8(sz);
+
+      for (int i = 0; i < n; ++i) {
+        rho[i] = 0.2 + 0.5 * std::fabs(rand_u());
+        pot4[i] = pot1[i] = 0.1 * rand_u();
+        hpot4[i] = hpot1[i] = 0.1 * rand_u();
+        for (int ch = 0; ch < nqs; ++ch)
+          u_all[static_cast<size_t>(ch) * sz + i] =
+              0.3 * rand_u() + 0.05 * ch;
+        if (n >= 131 && i >= 64 && i < 128) {
+          q0[i] = q_cut;
+          dr[i] = dg[i] = 0.0;
+          bin8[i] = -1;
+        } else if (i % 13 == 0) {
+          q0[i] = q_cut;
+          dr[i] = dg[i] = 0.0;
+          bin8[i] = -1;
+        } else if (i % 13 == 1) {
+          q0[i] = q_cut;
+          dr[i] = dg[i] = 0.0;
+          bin8[i] = static_cast<int8_t>(nqs - 1);
+        } else if (i % 13 == 2) {
+          q0[i] = q_cut;
+          dr[i] = 0.2 * rand_u();
+          dg[i] = 0.15 * rand_u();
+          bin8[i] = static_cast<int8_t>(nqs - 1);
+        } else {
+          const int lo = i % (nqs - 1);
+          const double frac = 0.15 + 0.7 * (0.5 * (rand_u() + 1.0));
+          q0[i] = qm[lo] + frac * (qm[lo + 1] - qm[lo]);
+          dr[i] = 0.3 * rand_u();
+          dg[i] = 0.3 * rand_u();
+          bin8[i] = static_cast<int8_t>(lo + 1);
+        }
+      }
+
+      // Greedy K=4 / K=2 / K=1 forward spline & backward accum sweep vs K=1
+      int ch = 0;
+      while (ch < nqs) {
+        const int rem = nqs - ch;
+        if (rem >= 4) {
+          std::fill(r4_0.begin(), r4_0.end(), qnan);
+          std::fill(r4_1.begin(), r4_1.end(), qnan);
+          std::fill(r4_2.begin(), r4_2.end(), qnan);
+          std::fill(r4_3.begin(), r4_3.end(), qnan);
+          cp2k_vdw_spline_theta_plane_k4(
+              n, nqs, ch, qm, d2[ch], d2[ch + 1], d2[ch + 2], d2[ch + 3],
+              q0.data(), rho.data(), bin8.data(), r4_0.data(), r4_1.data(),
+              r4_2.data(), r4_3.data());
+          double *r4s[4] = {r4_0.data(), r4_1.data(), r4_2.data(), r4_3.data()};
+          for (int k = 0; k < 4; ++k) {
+            cp2k_vdw_spline_theta_plane_b8(n, nqs, ch + k, qm, d2[ch + k],
+                                           q0.data(), rho.data(), bin8.data(),
+                                           r1.data());
+            for (int i = 0; i < n; ++i) {
+              const double er =
+                  std::fabs(r4s[k][i] - r1[i]) / (std::fabs(r1[i]) + 1e-30);
+              max_rel_r = std::fmax(max_rel_r, er);
+              if (!std::isfinite(er) || er > 1e-13)
+                fail("K=4 spline mismatch vs b8");
+            }
+          }
+          cp2k_vdw_accum_pot_plane_k4(
+              n, nqs, ch, qm, d2[ch], d2[ch + 1], d2[ch + 2], d2[ch + 3],
+              q0.data(), dr.data(), dg.data(), bin8.data(),
+              u_all.data() + static_cast<size_t>(ch + 0) * sz,
+              u_all.data() + static_cast<size_t>(ch + 1) * sz,
+              u_all.data() + static_cast<size_t>(ch + 2) * sz,
+              u_all.data() + static_cast<size_t>(ch + 3) * sz, pot4.data(),
+              hpot4.data());
+          ch += 4;
+        } else if (rem >= 2) {
+          cp2k_vdw_spline_theta_plane_k2(n, nqs, ch, qm, d2[ch], d2[ch + 1],
+                                         q0.data(), rho.data(), bin8.data(),
+                                         r4_0.data(), r4_1.data());
+          cp2k_vdw_accum_pot_plane_k2(
+              n, nqs, ch, qm, d2[ch], d2[ch + 1], q0.data(), dr.data(),
+              dg.data(), bin8.data(),
+              u_all.data() + static_cast<size_t>(ch + 0) * sz,
+              u_all.data() + static_cast<size_t>(ch + 1) * sz, pot4.data(),
+              hpot4.data());
+          ch += 2;
+        } else {
+          cp2k_vdw_accum_pot_plane_b8(
+              n, nqs, ch, qm, d2[ch], q0.data(), dr.data(), dg.data(),
+              bin8.data(), u_all.data() + static_cast<size_t>(ch) * sz,
+              pot4.data(), hpot4.data());
+          ch += 1;
+        }
+      }
+      for (int c = 0; c < nqs; ++c) {
+        cp2k_vdw_accum_pot_plane_b8(
+            n, nqs, c, qm, d2[c], q0.data(), dr.data(), dg.data(), bin8.data(),
+            u_all.data() + static_cast<size_t>(c) * sz, pot1.data(),
+            hpot1.data());
+      }
+      for (int i = 0; i < n; ++i) {
+        const double ep =
+            std::fabs(pot4[i] - pot1[i]) / (std::fabs(pot1[i]) + 1e-30);
+        const double eh =
+            std::fabs(hpot4[i] - hpot1[i]) / (std::fabs(hpot1[i]) + 1e-30);
+        max_rel_p = std::fmax(max_rel_p, ep);
+        max_rel_h = std::fmax(max_rel_h, eh);
+        if (!std::isfinite(ep) || !std::isfinite(eh) || ep > 1e-13 ||
+            eh > 1e-13)
+          fail("K=4/2/1 accum sweep mismatch vs b8");
+      }
+    }
+  }
+
+  // 2. Contiguous [ix][k_ch][ray] pack/unpack + X-FFT round-trip for kc={2, 4}
+  for (int kc : {2, 4}) {
+    const int nray_h[4] = {11, 0, 17, 13};
+    const int pitch_h[4] = {12, 0, 20, 16};
+    const int ray_off[4] = {0, 11, 11, 28};
+    const int nx_loc = 5;
+    int sdispl[4] = {};
+    int send_tot = 0;
+    for (int ip = 0; ip < 4; ++ip) {
+      sdispl[ip] = send_tot;
+      send_tot += pitch_h[ip] * nx_loc;
+    }
+    const int tot_rays = 41;
+    std::vector<cdbl> c_in(static_cast<size_t>(kc) * tot_rays), c_out(tot_rays);
+    std::vector<cdbl> rr(static_cast<size_t>(kc) * send_tot, cdbl(qnan, qnan));
+    for (int ix0 = 0; ix0 < nx_loc; ++ix0) {
+      for (int k = 0; k < kc; ++k) {
+        for (int r = 0; r < tot_rays; ++r) {
+          c_in[static_cast<size_t>(k) * tot_rays + r] =
+              cdbl(0.5 * ix0 + 0.1 * k + 0.01 * r, -0.3 * k + 0.02 * r);
+        }
+        cp2k_vdw_pack_plane_contig(
+            4, ix0, kc, k, nray_h, pitch_h, ray_off, sdispl,
+            reinterpret_cast<const double *>(c_in.data() +
+                                             static_cast<size_t>(k) * tot_rays),
+            reinterpret_cast<double *>(rr.data()));
+      }
+      for (int k = 0; k < kc; ++k) {
+        cp2k_vdw_unpack_plane_contig(
+            4, ix0, kc, k, nray_h, pitch_h, ray_off, sdispl,
+            reinterpret_cast<const double *>(rr.data()),
+            reinterpret_cast<double *>(c_out.data()));
+        for (int r = 0; r < tot_rays; ++r) {
+          if (c_out[r] != c_in[static_cast<size_t>(k) * tot_rays + r])
+            fail("pack/unpack_plane_contig round-trip mismatch");
+        }
+      }
+    }
+
+    for (int nb : {1, 3, 4, 16}) {
+      const int nray_loc = nb + 3;
+      const int pitch_loc = ((nray_loc + 3) / 4) * 4;
+      const int r0 = 3;
+      const int nx_tot = 53;
+      const size_t sb_n = static_cast<size_t>(kc) * nx_tot * pitch_loc;
+      std::vector<cdbl> sbuf(sb_n), sbuf_out(sb_n, cdbl(qnan, qnan));
+      cdbl *gs[4] = {nullptr, nullptr, nullptr, nullptr};
+      for (int k = 0; k < kc; ++k)
+        gs[k] = static_cast<cdbl *>(
+            fftw_malloc(static_cast<size_t>(nray_loc) * nx_tot * sizeof(cdbl)));
+      cdbl *sc_a = static_cast<cdbl *>(
+          fftw_malloc(static_cast<size_t>(nb) * nx_tot * sizeof(cdbl)));
+      cdbl *sc_b = static_cast<cdbl *>(
+          fftw_malloc(static_cast<size_t>(nb) * nx_tot * sizeof(cdbl)));
+      for (size_t i = 0; i < sb_n; ++i)
+        sbuf[i] = cdbl(std::sin(0.07 * i), std::cos(0.13 * i));
+      int n_arr[1] = {nx_tot};
+      fftw_plan p_fw = fftw_plan_many_dft(
+          1, n_arr, nb, reinterpret_cast<fftw_complex *>(sc_a), nullptr, 1,
+          nx_tot, reinterpret_cast<fftw_complex *>(sc_a), nullptr, 1, nx_tot,
+          FFTW_FORWARD, FFTW_ESTIMATE);
+      fftw_plan p_bw = fftw_plan_many_dft(
+          1, n_arr, nb, reinterpret_cast<fftw_complex *>(sc_b), nullptr, 1,
+          nx_tot, reinterpret_cast<fftw_complex *>(sc_a), nullptr, 1, nx_tot,
+          FFTW_BACKWARD, FFTW_ESTIMATE);
+      for (int k = 0; k < kc; ++k) {
+        cp2k_vdw_x_fft_fw_chunk_contig(
+            nx_tot, pitch_loc, r0, nb, kc, k, p_fw,
+            reinterpret_cast<const double *>(sbuf.data()),
+            reinterpret_cast<double *>(gs[k]), reinterpret_cast<double *>(sc_a));
+      }
+      for (int k = 0; k < kc; ++k) {
+        cp2k_vdw_x_fft_bw_chunk_contig(
+            nx_tot, nray_loc, pitch_loc, r0, nb, kc, k, p_bw,
+            reinterpret_cast<const double *>(gs[k]),
+            reinterpret_cast<double *>(sbuf_out.data()),
+            reinterpret_cast<double *>(sc_a), reinterpret_cast<double *>(sc_b));
+      }
+      for (int ix = 0; ix < nx_tot; ++ix) {
+        for (int k = 0; k < kc; ++k) {
+          const size_t base =
+              (static_cast<size_t>(ix) * kc + k) * pitch_loc;
+          for (int r = r0; r < r0 + nb; ++r) {
+            cdbl rec = sbuf_out[base + r] / static_cast<double>(nx_tot);
+            if (std::abs(rec - sbuf[base + r]) > 1e-12)
+              fail("x_fft_contig round-trip mismatch");
+          }
+          for (int r = nray_loc; r < pitch_loc; ++r) {
+            if (sbuf_out[base + r] != cdbl(0.0, 0.0))
+              fail("x_fft_bw_chunk_contig padding not zeroed");
+          }
+        }
+      }
+      fftw_destroy_plan(p_fw);
+      fftw_destroy_plan(p_bw);
+      fftw_free(sc_a);
+      fftw_free(sc_b);
+      for (int k = 0; k < kc; ++k)
+        fftw_free(gs[k]);
+    }
+  }
+
+  std::printf("PASS [7/8]: K=4 batching (nqs={12,13,20,25}) + [ix][kc][ray] "
+              "contig X-FFT & K=4 scratch (rel=(%.2e, %.2e, %.2e))\n",
+              max_rel_r, max_rel_p, max_rel_h);
+}
+
+void test_vdw_transpose3_and_plane_ops() {
+  const int nx = 17, ny = 19, nz = 23;
+  const size_t n = static_cast<size_t>(nx) * ny * nz;
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<double> s0(n), s1(n), s2(n), d0(n, qnan), d1(n, qnan),
+      d2(n, qnan), ref(n);
+  for (size_t i = 0; i < n; ++i) {
+    s0[i] = 0.1 + 0.01 * (i % 97);
+    s1[i] = -0.2 + 0.02 * (i % 83);
+    s2[i] = 0.3 - 0.015 * (i % 71);
+  }
+  cp2k_vdw_transpose_xyz3_to_zyx3(nx, ny, nz, s0.data(), s1.data(), s2.data(),
+                                   d0.data(), d1.data(), d2.data());
+  cp2k_vdw_transpose_xyz_to_zyx(nx, ny, nz, s0.data(), ref.data());
+  if (d0 != ref)
+    fail("transpose_xyz3_to_zyx3 d0 mismatch");
+  cp2k_vdw_transpose_xyz_to_zyx(nx, ny, nz, s1.data(), ref.data());
+  if (d1 != ref)
+    fail("transpose_xyz3_to_zyx3 d1 mismatch");
+  cp2k_vdw_transpose_xyz_to_zyx(nx, ny, nz, s2.data(), ref.data());
+  if (d2 != ref)
+    fail("transpose_xyz3_to_zyx3 d2 mismatch");
+
+  std::vector<double> o0 = s0, o1 = s1, r0 = s0, r1 = s1;
+  cp2k_vdw_transpose_zyx2_add_to_xyz(nx, ny, nz, d0.data(), d1.data(),
+                                     o0.data(), o1.data());
+  cp2k_vdw_transpose_zyx_add_to_xyz(nx, ny, nz, d0.data(), r0.data());
+  cp2k_vdw_transpose_zyx_add_to_xyz(nx, ny, nz, d1.data(), r1.data());
+  if (o0 != r0 || o1 != r1)
+    fail("transpose_zyx2_add_to_xyz mismatch");
+
+  std::vector<double> mp(n), ai(n);
+  for (size_t i = 0; i < n; ++i)
+    ai[i] = s0[i];
+  cp2k_vdw_mul_plane(static_cast<int>(n), s0.data(), s1.data(), mp.data());
+  cp2k_vdw_add_inplace_plane(static_cast<int>(n), ai.data(), s2.data());
+  for (size_t i = 0; i < n; ++i) {
+    if (mp[i] != s0[i] * s1[i] || ai[i] != s0[i] + s2[i])
+      fail("mul_plane / add_inplace_plane mismatch");
+  }
+  std::printf("PASS [8/8]: Fused transpose_xyz3/zyx2 + mul_plane + "
+              "add_inplace_plane parity\n");
+}
+
 } // namespace
 
 int main() {
@@ -1604,6 +1904,8 @@ int main() {
   test_vdw_q0_bin_legality();
   test_w3_2a2_transpose_and_2ch();
   test_vdw_k2_spline_and_accum();
+  test_vdw_k4_batch_and_contig();
+  test_vdw_transpose3_and_plane_ops();
   std::printf("ALL VDW LEGALITY & ACCURACY TESTS PASSED.\n");
   return 0;
 }

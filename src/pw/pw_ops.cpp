@@ -13,10 +13,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace cp2k::pw {
 
 namespace {
+
+inline bool in_omp_parallel() noexcept {
+#ifdef _OPENMP
+  return omp_in_parallel() != 0;
+#else
+  return false;
+#endif
+}
 
 inline void add_vec_dp(const double *__restrict__ src, double *__restrict__ dst,
                        int64_t n) noexcept {
@@ -42,36 +53,52 @@ void derive_strided(int64_t ng, int32_t dir0, const double *g3,
   });
 }
 
+template <class Fn>
+inline void for_iz_slices(int32_t bz, int64_t box_pts, Fn &&fn) {
+  if (!in_omp_parallel() && box_pts >= 65536 && bz >= 4) {
+    cp2k::hpc::parallel_range(bz, 2, 0, [&](int, int64_t lo, int64_t hi) {
+      fn(lo, hi);
+    });
+  } else {
+    fn(0, bz);
+  }
+}
+
 void pack_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s, int32_t x0,
                     int32_t y0, int32_t z0, int32_t bx, int32_t by, int32_t bz,
                     double *dst) {
   if (bx <= 0 || by <= 0 || bz <= 0)
     return;
   const int64_t s_xy = static_cast<int64_t>(nx_s) * ny_s;
+  const int64_t box_pts = static_cast<int64_t>(bx) * by * bz;
   if (bx == nx_s && by == ny_s) {
     std::memcpy(dst, src + static_cast<int64_t>(z0) * s_xy,
-                static_cast<size_t>(static_cast<int64_t>(bz) * s_xy) *
-                    sizeof(double));
+                static_cast<size_t>(box_pts) * sizeof(double));
     return;
   }
   if (bx == nx_s) {
-    const size_t pb =
-        static_cast<size_t>(static_cast<int64_t>(bx) * by) * sizeof(double);
-    for (int32_t iz = 0; iz < bz; ++iz)
-      std::memcpy(dst + static_cast<int64_t>(iz) * bx * by,
-                  src + static_cast<int64_t>(z0 + iz) * s_xy +
-                      static_cast<int64_t>(y0) * nx_s,
-                  pb);
+    const int64_t p = static_cast<int64_t>(bx) * by;
+    const size_t pb = static_cast<size_t>(p) * sizeof(double);
+    for_iz_slices(bz, box_pts, [&](int64_t lo, int64_t hi) {
+      for (int64_t iz = lo; iz < hi; ++iz)
+        std::memcpy(dst + iz * p,
+                    src + static_cast<int64_t>(z0 + iz) * s_xy +
+                        static_cast<int64_t>(y0) * nx_s,
+                    pb);
+    });
     return;
   }
   const size_t rb = static_cast<size_t>(bx) * sizeof(double);
-  double *out = dst;
-  for (int32_t iz = 0; iz < bz; ++iz) {
-    const double *zp = src + static_cast<int64_t>(z0 + iz) * s_xy +
-                       static_cast<int64_t>(y0) * nx_s + x0;
-    for (int32_t iy = 0; iy < by; ++iy, out += bx)
-      std::memcpy(out, zp + static_cast<int64_t>(iy) * nx_s, rb);
-  }
+  const int64_t bxy = static_cast<int64_t>(bx) * by;
+  for_iz_slices(bz, box_pts, [&](int64_t lo, int64_t hi) {
+    for (int64_t iz = lo; iz < hi; ++iz) {
+      const double *zp = src + static_cast<int64_t>(z0 + iz) * s_xy +
+                         static_cast<int64_t>(y0) * nx_s + x0;
+      double *out = dst + iz * bxy;
+      for (int32_t iy = 0; iy < by; ++iy, out += bx)
+        std::memcpy(out, zp + static_cast<int64_t>(iy) * nx_s, rb);
+    }
+  });
 }
 
 void unpack_3d_box_dp(const double *src, double *dst, int32_t nx_d,
@@ -80,29 +107,34 @@ void unpack_3d_box_dp(const double *src, double *dst, int32_t nx_d,
   if (bx <= 0 || by <= 0 || bz <= 0)
     return;
   const int64_t d_xy = static_cast<int64_t>(nx_d) * ny_d;
+  const int64_t box_pts = static_cast<int64_t>(bx) * by * bz;
   if (bx == nx_d && by == ny_d) {
     std::memcpy(dst + static_cast<int64_t>(z0) * d_xy, src,
-                static_cast<size_t>(static_cast<int64_t>(bz) * d_xy) *
-                    sizeof(double));
+                static_cast<size_t>(box_pts) * sizeof(double));
     return;
   }
   if (bx == nx_d) {
-    const size_t pb =
-        static_cast<size_t>(static_cast<int64_t>(bx) * by) * sizeof(double);
-    for (int32_t iz = 0; iz < bz; ++iz)
-      std::memcpy(dst + static_cast<int64_t>(z0 + iz) * d_xy +
-                      static_cast<int64_t>(y0) * nx_d,
-                  src + static_cast<int64_t>(iz) * bx * by, pb);
+    const int64_t p = static_cast<int64_t>(bx) * by;
+    const size_t pb = static_cast<size_t>(p) * sizeof(double);
+    for_iz_slices(bz, box_pts, [&](int64_t lo, int64_t hi) {
+      for (int64_t iz = lo; iz < hi; ++iz)
+        std::memcpy(dst + static_cast<int64_t>(z0 + iz) * d_xy +
+                        static_cast<int64_t>(y0) * nx_d,
+                    src + iz * p, pb);
+    });
     return;
   }
   const size_t rb = static_cast<size_t>(bx) * sizeof(double);
-  const double *in = src;
-  for (int32_t iz = 0; iz < bz; ++iz) {
-    double *zp = dst + static_cast<int64_t>(z0 + iz) * d_xy +
-                 static_cast<int64_t>(y0) * nx_d + x0;
-    for (int32_t iy = 0; iy < by; ++iy, in += bx)
-      std::memcpy(zp + static_cast<int64_t>(iy) * nx_d, in, rb);
-  }
+  const int64_t bxy = static_cast<int64_t>(bx) * by;
+  for_iz_slices(bz, box_pts, [&](int64_t lo, int64_t hi) {
+    for (int64_t iz = lo; iz < hi; ++iz) {
+      const double *in = src + iz * bxy;
+      double *zp = dst + static_cast<int64_t>(z0 + iz) * d_xy +
+                   static_cast<int64_t>(y0) * nx_d + x0;
+      for (int32_t iy = 0; iy < by; ++iy, in += bx)
+        std::memcpy(zp + static_cast<int64_t>(iy) * nx_d, in, rb);
+    }
+  });
 }
 
 void unpack_add_3d_box_dp(const double *src, double *dst, int32_t nx_d,
@@ -111,27 +143,35 @@ void unpack_add_3d_box_dp(const double *src, double *dst, int32_t nx_d,
   if (bx <= 0 || by <= 0 || bz <= 0)
     return;
   const int64_t d_xy = static_cast<int64_t>(nx_d) * ny_d;
+  const int64_t box_pts = static_cast<int64_t>(bx) * by * bz;
   if (bx == nx_d && by == ny_d) {
-    add_vec_dp(src, dst + static_cast<int64_t>(z0) * d_xy,
-               static_cast<int64_t>(bz) * d_xy);
+    for_iz_slices(bz, box_pts, [&](int64_t lo, int64_t hi) {
+      add_vec_dp(src + lo * d_xy, dst + static_cast<int64_t>(z0 + lo) * d_xy,
+                 (hi - lo) * d_xy);
+    });
     return;
   }
   if (bx == nx_d) {
     const int64_t p = static_cast<int64_t>(bx) * by;
-    for (int32_t iz = 0; iz < bz; ++iz)
-      add_vec_dp(src + static_cast<int64_t>(iz) * p,
-                 dst + static_cast<int64_t>(z0 + iz) * d_xy +
-                     static_cast<int64_t>(y0) * nx_d,
-                 p);
+    for_iz_slices(bz, box_pts, [&](int64_t lo, int64_t hi) {
+      for (int64_t iz = lo; iz < hi; ++iz)
+        add_vec_dp(src + iz * p,
+                   dst + static_cast<int64_t>(z0 + iz) * d_xy +
+                       static_cast<int64_t>(y0) * nx_d,
+                   p);
+    });
     return;
   }
-  const double *in = src;
-  for (int32_t iz = 0; iz < bz; ++iz) {
-    double *zp = dst + static_cast<int64_t>(z0 + iz) * d_xy +
-                 static_cast<int64_t>(y0) * nx_d + x0;
-    for (int32_t iy = 0; iy < by; ++iy, in += bx)
-      add_vec_dp(in, zp + static_cast<int64_t>(iy) * nx_d, bx);
-  }
+  const int64_t bxy = static_cast<int64_t>(bx) * by;
+  for_iz_slices(bz, box_pts, [&](int64_t lo, int64_t hi) {
+    for (int64_t iz = lo; iz < hi; ++iz) {
+      const double *in = src + iz * bxy;
+      double *zp = dst + static_cast<int64_t>(z0 + iz) * d_xy +
+                   static_cast<int64_t>(y0) * nx_d + x0;
+      for (int32_t iy = 0; iy < by; ++iy, in += bx)
+        add_vec_dp(in, zp + static_cast<int64_t>(iy) * nx_d, bx);
+    }
+  });
 }
 
 void copy_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s, int32_t sx0,
@@ -142,16 +182,19 @@ void copy_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s, int32_t sx0,
     return;
   const int64_t s_xy = static_cast<int64_t>(nx_s) * ny_s;
   const int64_t d_xy = static_cast<int64_t>(nx_d) * ny_d;
+  const int64_t box_pts = static_cast<int64_t>(bx) * by * bz;
   const size_t rb = static_cast<size_t>(bx) * sizeof(double);
-  for (int32_t iz = 0; iz < bz; ++iz) {
-    const double *sp = src + static_cast<int64_t>(sz0 + iz) * s_xy +
-                       static_cast<int64_t>(sy0) * nx_s + sx0;
-    double *dp = dst + static_cast<int64_t>(dz0 + iz) * d_xy +
-                 static_cast<int64_t>(dy0) * nx_d + dx0;
-    for (int32_t iy = 0; iy < by; ++iy)
-      std::memcpy(dp + static_cast<int64_t>(iy) * nx_d,
-                  sp + static_cast<int64_t>(iy) * nx_s, rb);
-  }
+  for_iz_slices(bz, box_pts, [&](int64_t lo, int64_t hi) {
+    for (int64_t iz = lo; iz < hi; ++iz) {
+      const double *sp = src + static_cast<int64_t>(sz0 + iz) * s_xy +
+                         static_cast<int64_t>(sy0) * nx_s + sx0;
+      double *dp = dst + static_cast<int64_t>(dz0 + iz) * d_xy +
+                   static_cast<int64_t>(dy0) * nx_d + dx0;
+      for (int32_t iy = 0; iy < by; ++iy)
+        std::memcpy(dp + static_cast<int64_t>(iy) * nx_d,
+                    sp + static_cast<int64_t>(iy) * nx_s, rb);
+    }
+  });
 }
 
 void pw_axpy_f64(int64_t n, double alpha, double beta, const double *x,

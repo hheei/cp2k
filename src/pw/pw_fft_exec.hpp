@@ -167,10 +167,13 @@ inline void run_pair_yz_fw(PwPlan &p, PackStrip &&pack_strip) {
   cp2k::hpc::parallel_range(
       nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
         auto &ws = p.fftw.thr[tid];
+        const int64_t x_step =
+            ws.c_pl.ensure(8ULL * static_cast<size_t>(plane_c)) ? 8 : 4;
         double *pl = ws.c_pl.as_double();
-        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
-          const int32_t bx =
-              (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += x_step) {
+          const int32_t bx = (x0 + x_step <= x_hi)
+                                 ? static_cast<int32_t>(x_step)
+                                 : static_cast<int32_t>(x_hi - x0);
           pack_strip(static_cast<int32_t>(x0), bx, pl);
           for (int32_t k = 0; k < bx; ++k) {
             fftw_execute_dft(p.fftw.c2c_z_fw.get(), ws.c_pl.data() + k * plane_c,

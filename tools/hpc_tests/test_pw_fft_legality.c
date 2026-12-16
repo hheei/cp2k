@@ -688,6 +688,46 @@ static void test_derive_and_boxes(void) {
   }
   free(cdst);
 
+  /* Large OpenMP 3D box pack/unpack/unpack_add/copy paths (box_pts >= 65536) */
+  {
+    const int lx = 68, ly = 52, lz = 28;
+    const size_t ltot = (size_t)lx * ly * lz;
+    double *lsrc = (double *)malloc(ltot * sizeof(double));
+    double *ldst = (double *)calloc(ltot, sizeof(double));
+    double *ldst2 = (double *)calloc(ltot, sizeof(double));
+    double *lbuf = (double *)malloc(ltot * sizeof(double));
+    for (size_t i = 0; i < ltot; ++i)
+      lsrc[i] = 0.001 * (double)(i % 997) - 0.3;
+    /* Partial x (bx < lx): 59*47*24 = 66552 >= 65536 */
+    cp2k_hpc_pack_3d_box_dp(lsrc, lx, ly, 5, 3, 2, 59, 47, 24, lbuf);
+    cp2k_hpc_unpack_3d_box_dp(lbuf, ldst, lx, ly, 5, 3, 2, 59, 47, 24);
+    cp2k_hpc_unpack_add_3d_box_dp(lbuf, ldst, lx, ly, 5, 3, 2, 59, 47, 24);
+    cp2k_hpc_copy_3d_box_dp(lsrc, lx, ly, 5, 3, 2, ldst2, lx, ly, 5, 3, 2, 59,
+                            47, 24);
+    for (int iz = 2; iz < 26; ++iz)
+      for (int iy = 3; iy < 50; ++iy)
+        for (int ix = 5; ix < 64; ++ix) {
+          size_t idx = ((size_t)iz * ly + iy) * lx + ix;
+          e3 = fmax(e3, fabs(ldst[idx] - 2.0 * lsrc[idx]));
+          e3 = fmax(e3, fabs(ldst2[idx] - lsrc[idx]));
+        }
+    /* Full x (bx == lx): 68*45*24 = 73440 >= 65536 */
+    memset(ldst, 0, ltot * sizeof(double));
+    cp2k_hpc_pack_3d_box_dp(lsrc, lx, ly, 0, 4, 1, lx, 45, 24, lbuf);
+    cp2k_hpc_unpack_3d_box_dp(lbuf, ldst, lx, ly, 0, 4, 1, lx, 45, 24);
+    cp2k_hpc_unpack_add_3d_box_dp(lbuf, ldst, lx, ly, 0, 4, 1, lx, 45, 24);
+    for (int iz = 1; iz < 25; ++iz)
+      for (int iy = 4; iy < 49; ++iy)
+        for (int ix = 0; ix < lx; ++ix) {
+          size_t idx = ((size_t)iz * ly + iy) * lx + ix;
+          e3 = fmax(e3, fabs(ldst[idx] - 2.0 * lsrc[idx]));
+        }
+    free(lsrc);
+    free(ldst);
+    free(ldst2);
+    free(lbuf);
+  }
+
   printf("[C++20 Derive & 3D Box/Halo Kernels   ] gvec=%.3e | strided=%.3e | "
          "box=%.3e\n",
          e1, e2, e3);

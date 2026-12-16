@@ -71,6 +71,25 @@ int32_t cp2k_hpc_becke_force_streaming(
     const double *rho_alpha, const double *rho_beta, const double *spin_weights,
     double *integrated_out);
 
+/* Stream atomic Becke charges directly against spin densities without
+ * allocating charge(1:ncatom, nx, ny, nz) 3D grids.
+ *  - nspins: 1 or 2; rho_beta may be NULL when nspins == 1.
+ *  - charges_out[nspins * ncatom]: zeroed and filled with
+ *    charges_out[s * ncatom + c] = dvol * sum_{grid} rho_s(r) * q_c(r),
+ *    matching Fortran column-major electronic_charge(iatom, ispin).
+ * Returns 0 on success, -1 on invalid arguments, overflow, or allocation failure.
+ */
+int32_t cp2k_hpc_becke_atomic_charges_streaming(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t nspins, double dvol,
+    const double *rho_alpha, const double *rho_beta, double *charges_out);
+
 #ifdef __cplusplus
 }
 #endif

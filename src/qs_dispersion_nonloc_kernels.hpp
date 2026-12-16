@@ -513,27 +513,26 @@ inline bool vdw_all_neg64(const int8_t *p) noexcept {
   return u == 0x8080808080808080ULL;
 }
 
-CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane_k2_fast(
+template <int K>
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane_kn_fast(
     int64_t n_plane, int64_t nqs, int64_t ch0,
     const double *__restrict__ q_mesh24, const double *__restrict__ inv24,
-    const double *__restrict__ dq26_24, const double *__restrict__ d2_0_24,
-    const double *__restrict__ d2_1_24, const double *__restrict__ q0,
-    const double *__restrict__ rho, const int8_t *__restrict__ bin8,
-    double *__restrict__ r_pl0, double *__restrict__ r_pl1) noexcept {
-  if (n_plane <= 0 || nqs < 2 || nqs > 24 || ch0 < 0 || ch0 + 1 >= nqs)
+    const double *__restrict__ dq26_24, const double *const d2_24[K],
+    const double *__restrict__ q0, const double *__restrict__ rho,
+    const int8_t *__restrict__ bin8, double *const r_pl[K]) noexcept {
+  if (n_plane <= 0 || nqs < K || nqs > 24 || ch0 < 0 || ch0 + K > nqs)
     return;
   const int64_t nqs_m1 = nqs - 1;
   const int64_t max_lo0 = nqs - 2;
-  const int64_t ch1 = ch0 + 1;
   const double x_end = q_mesh24[nqs_m1];
-  const double val_end1 = (ch1 == nqs_m1) ? 1.0 : 0.0;
+  const double val_end_last = ((ch0 + K - 1) == nqs_m1) ? 1.0 : 0.0;
 
-  VdwTab24 t_q, t_inv, t_dq26, t_d2_0, t_d2_1;
+  VdwTab24 t_q, t_inv, t_dq26, t_d2[K];
   t_q.load(q_mesh24);
   t_inv.load(inv24);
   t_dq26.load(dq26_24);
-  t_d2_0.load(d2_0_24);
-  t_d2_1.load(d2_1_24);
+  for (int c = 0; c < K; ++c)
+    t_d2[c].load(d2_24[c]);
 
   constexpr int kChunk = kVdwQ0Tile;
   int64_t i = 0;
@@ -541,8 +540,9 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane_k2_fast(
     if (vdw_all_neg64(bin8 + i)) {
       for (int k = 0; k < kChunk; ++k) {
         const double vr = rho[i + k];
-        r_pl0[i + k] = 0.0 * vr;
-        r_pl1[i + k] = val_end1 * vr;
+        for (int c = 0; c < K - 1; ++c)
+          r_pl[c][i + k] = 0.0 * vr;
+        r_pl[K - 1][i + k] = val_end_last * vr;
       }
       continue;
     }
@@ -569,22 +569,23 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane_k2_fast(
         for (int k = 0; k < 8; ++k) {
           const int64_t idx = i + base + k;
           const double vr = rho[idx];
-          r_pl0[idx] = 0.0 * vr;
-          r_pl1[idx] = val_end1 * vr;
+          for (int c = 0; c < K - 1; ++c)
+            r_pl[c][idx] = 0.0 * vr;
+          r_pl[K - 1][idx] = val_end_last * vr;
         }
         continue;
       }
 
       alignas(64) double q_lo[8], q_hi[8], inv[8], c26[8];
-      alignas(64) double d2_lo0[8], d2_hi0[8], d2_lo1[8], d2_hi1[8];
+      alignas(64) double d2_lo[K][8], d2_hi[K][8];
       t_q.gather8(lo0 + base, q_lo);
       t_q.gather8(hi0 + base, q_hi);
       t_inv.gather8(lo0 + base, inv);
       t_dq26.gather8(lo0 + base, c26);
-      t_d2_0.gather8(lo0 + base, d2_lo0);
-      t_d2_0.gather8(hi0 + base, d2_hi0);
-      t_d2_1.gather8(lo0 + base, d2_lo1);
-      t_d2_1.gather8(hi0 + base, d2_hi1);
+      for (int c = 0; c < K; ++c) {
+        t_d2[c].gather8(lo0 + base, d2_lo[c]);
+        t_d2[c].gather8(hi0 + base, d2_hi[c]);
+      }
 
       for (int k = 0; k < 8; ++k) {
         const int64_t idx = i + base + k;
@@ -604,18 +605,15 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane_k2_fast(
         const double vc = ((va * va) * va - va) * c26[k];
         const double vd = ((vb * vb) * vb - vb) * c26[k];
 
-        const double y_lo0 = cp2k::math::select_bits(l == ch0, 1.0, 0.0);
-        const double y_hi0 = cp2k::math::select_bits(h == ch0, 1.0, 0.0);
-        const double val0 =
-            (va * y_lo0 + vb * y_hi0) + (vc * d2_lo0[k] + vd * d2_hi0[k]);
-        r_pl0[idx] = cp2k::math::select_bits(at_end_u != 0, 0.0, val0) * vr;
-
-        const double y_lo1 = cp2k::math::select_bits(l == ch1, 1.0, 0.0);
-        const double y_hi1 = y_lo0;
-        const double val1 =
-            (va * y_lo1 + vb * y_hi1) + (vc * d2_lo1[k] + vd * d2_hi1[k]);
-        r_pl1[idx] =
-            cp2k::math::select_bits(at_end_u != 0, val_end1, val1) * vr;
+        for (int c = 0; c < K; ++c) {
+          const int64_t ch = ch0 + c;
+          const double y_lo = cp2k::math::select_bits(l == ch, 1.0, 0.0);
+          const double y_hi = cp2k::math::select_bits(h == ch, 1.0, 0.0);
+          const double val =
+              (va * y_lo + vb * y_hi) + (vc * d2_lo[c][k] + vd * d2_hi[c][k]);
+          const double end_v = (c == K - 1) ? val_end_last : 0.0;
+          r_pl[c][idx] = cp2k::math::select_bits(at_end_u != 0, end_v, val) * vr;
+        }
       }
     }
   }
@@ -627,15 +625,17 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane_k2_fast(
     const double s_rho = rho[i];
     const int8_t b = bin8[i];
     if (b < 0) {
-      r_pl0[i] = 0.0 * s_rho;
-      r_pl1[i] = val_end1 * s_rho;
+      for (int c = 0; c < K - 1; ++c)
+        r_pl[c][i] = 0.0 * s_rho;
+      r_pl[K - 1][i] = val_end_last * s_rho;
       continue;
     }
     const int64_t lo0 = vdw_bin8_to_lo0(b, max_lo0);
     const double s_q0 = q0[i];
     if (s_q0 == x_end && lo0 == max_lo0) {
-      r_pl0[i] = 0.0 * s_rho;
-      r_pl1[i] = val_end1 * s_rho;
+      for (int c = 0; c < K - 1; ++c)
+        r_pl[c][i] = 0.0 * s_rho;
+      r_pl[K - 1][i] = val_end_last * s_rho;
       continue;
     }
     const int64_t hi0 = lo0 + 1;
@@ -648,33 +648,32 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_plane_k2_fast(
     const double sc = ((sa * sa) * sa - sa) * c26;
     const double sd = ((sb * sb) * sb - sb) * c26;
 
-    auto eval_s = [&](const double *d2_buf, int64_t ch) noexcept -> double {
+    for (int c = 0; c < K; ++c) {
+      const int64_t ch = ch0 + c;
       const double y_lo = (lo0 == ch) ? 1.0 : 0.0;
       const double y_hi = (hi0 == ch) ? 1.0 : 0.0;
-      return ((sa * y_lo + sb * y_hi) +
-              (sc * d2_buf[lo0] + sd * d2_buf[hi0])) *
-             s_rho;
-    };
-    r_pl0[i] = eval_s(d2_0_24, ch0);
-    r_pl1[i] = eval_s(d2_1_24, ch1);
+      r_pl[c][i] = ((sa * y_lo + sb * y_hi) +
+                    (sc * d2_24[c][lo0] + sd * d2_24[c][hi0])) *
+                   s_rho;
+    }
   }
 }
 
-template <bool IsLastCh1, bool CheckBound>
-[[gnu::always_inline]] inline void vdw_accum_subchunk8(
-    int64_t i_base, int64_t ch0, int64_t ch1, int64_t max_lo0, double x_end,
+template <int K, bool IsLastTop, bool CheckBound>
+[[gnu::always_inline]] inline void vdw_accum_subchunk8_kn(
+    int64_t i_base, int64_t ch0, int64_t max_lo0, double x_end,
     const VdwTab24 &t_q, const VdwTab24 &t_inv, const VdwTab24 &t_dq6,
-    const VdwTab24 &t_dq26, const VdwTab24 &t_d2_0, const VdwTab24 &t_d2_1,
+    const VdwTab24 &t_dq26, const VdwTab24 t_d2[K],
     const int64_t *__restrict__ lo0_p, const int64_t *__restrict__ hi0_p,
     const int64_t *__restrict__ sent_p, const double *__restrict__ q0,
     const double *__restrict__ dq0_drho,
     const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
-    const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
-    double *__restrict__ potential, double *__restrict__ hpot) noexcept {
+    const double *const u_pl[K], double *__restrict__ potential,
+    double *__restrict__ hpot) noexcept {
   if (vdw_all_neg8(bin8 + i_base)) {
-    if constexpr (IsLastCh1) {
+    if constexpr (IsLastTop) {
       for (int k = 0; k < 8; ++k)
-        potential[i_base + k] += u_pl1[i_base + k];
+        potential[i_base + k] += u_pl[K - 1][i_base + k];
     }
     return;
   }
@@ -695,25 +694,25 @@ template <bool IsLastCh1, bool CheckBound>
       any_dh |= (s_u ^ 1ULL) & static_cast<uint64_t>(!(vq0 == x_end));
     }
     if (all_sk != 0) {
-      if constexpr (IsLastCh1) {
+      if constexpr (IsLastTop) {
         for (int k = 0; k < 8; ++k)
-          potential[i_base + k] += u_pl1[i_base + k];
+          potential[i_base + k] += u_pl[K - 1][i_base + k];
       }
       return;
     }
   }
 
   alignas(64) double q_lo[8], q_hi[8], inv[8], dq6v[8], c26[8];
-  alignas(64) double d2_lo0[8], d2_hi0[8], d2_lo1[8], d2_hi1[8];
+  alignas(64) double d2_lo[K][8], d2_hi[K][8];
   t_q.gather8(lo0_p, q_lo);
   t_q.gather8(hi0_p, q_hi);
   t_inv.gather8(lo0_p, inv);
   t_dq6.gather8(lo0_p, dq6v);
   t_dq26.gather8(lo0_p, c26);
-  t_d2_0.gather8(lo0_p, d2_lo0);
-  t_d2_0.gather8(hi0_p, d2_hi0);
-  t_d2_1.gather8(lo0_p, d2_lo1);
-  t_d2_1.gather8(hi0_p, d2_hi1);
+  for (int c = 0; c < K; ++c) {
+    t_d2[c].gather8(lo0_p, d2_lo[c]);
+    t_d2[c].gather8(hi0_p, d2_hi[c]);
+  }
 
   for (int k = 0; k < 8; ++k) {
     const int64_t idx = i_base + k;
@@ -745,74 +744,70 @@ template <bool IsLastCh1, bool CheckBound>
     const double ve = (3.0 * a2 - 1.0) * dq6v[k];
     const double vf = (3.0 * b2 - 1.0) * dq6v[k];
 
-    const double u0 = u_pl0[idx];
-    const double u1 = u_pl1[idx];
-
-    const double y_lo0 = cp2k::math::select_bits(l == ch0, 1.0, 0.0);
-    const double y_hi0 = cp2k::math::select_bits(h == ch0, 1.0, 0.0);
-    const double dp0 =
-        (((y_hi0 - y_lo0) * inv[k]) - ve * d2_lo0[k]) + vf * d2_hi0[k];
-    const double p0 =
-        (((va * y_lo0) + (vb * y_hi0)) + (vc * d2_lo0[k])) + (vd * d2_hi0[k]);
-    const double pot_add0 = u0 * (p0 + dp0 * vdr);
-
-    const double y_lo1 = cp2k::math::select_bits(l == ch1, 1.0, 0.0);
-    const double y_hi1 = y_lo0;
-    const double dp1 =
-        (((y_hi1 - y_lo1) * inv[k]) - ve * d2_lo1[k]) + vf * d2_hi1[k];
-    const double p1 =
-        (((va * y_lo1) + (vb * y_hi1)) + (vc * d2_lo1[k])) + (vd * d2_hi1[k]);
-    const double pot_add1 = u1 * (p1 + dp1 * vdr);
-
-    double vpot = potential[idx];
-    if constexpr (IsLastCh1) {
-      vpot = cp2k::math::select_bits(skip_u == 0, vpot + pot_add0, vpot);
-      vpot += cp2k::math::select_bits(skip_u != 0, u1, pot_add1);
-    } else {
-      vpot = cp2k::math::select_bits(skip_u == 0,
-                                     (vpot + pot_add0) + pot_add1, vpot);
+    double pot_acc = 0.0;
+    double hp_acc = 0.0;
+    double u_last = 0.0;
+    for (int c = 0; c < K; ++c) {
+      const int64_t ch = ch0 + c;
+      const double uc = u_pl[c][idx];
+      if (c == K - 1)
+        u_last = uc;
+      const double y_lo = cp2k::math::select_bits(l == ch, 1.0, 0.0);
+      const double y_hi = cp2k::math::select_bits(h == ch, 1.0, 0.0);
+      const double dp =
+          (((y_hi - y_lo) * inv[k]) - ve * d2_lo[c][k]) + vf * d2_hi[c][k];
+      const double p =
+          (((va * y_lo) + (vb * y_hi)) + (vc * d2_lo[c][k])) +
+          (vd * d2_hi[c][k]);
+      pot_acc += uc * (p + dp * vdr);
+      hp_acc += (uc * dp) * vdg;
     }
-    potential[idx] = vpot;
+
+    const double vpot = potential[idx];
+    if constexpr (IsLastTop) {
+      potential[idx] =
+          vpot + cp2k::math::select_bits(skip_u != 0, u_last, pot_acc);
+    } else {
+      potential[idx] =
+          cp2k::math::select_bits(skip_u == 0, vpot + pot_acc, vpot);
+    }
 
     if (!CheckBound || any_dh != 0) {
       const double vh = hpot[idx];
-      const double hp0 = (u0 * dp0) * vdg;
-      const double hp1 = (u1 * dp1) * vdg;
-      hpot[idx] = cp2k::math::select_bits(dh_u != 0, (vh + hp0) + hp1, vh);
+      hpot[idx] = cp2k::math::select_bits(dh_u != 0, vh + hp_acc, vh);
     }
   }
 }
 
-template <bool IsLastCh1>
-CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane_k2_body(
+template <int K, bool IsLastTop>
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane_kn_body(
     int64_t n_plane, int64_t nqs, int64_t ch0,
     const double *__restrict__ q_mesh24, const double *__restrict__ inv24,
     const double *__restrict__ dq6_24, const double *__restrict__ dq26_24,
-    const double *__restrict__ d2_0_24, const double *__restrict__ d2_1_24,
-    const double *__restrict__ q0, const double *__restrict__ dq0_drho,
+    const double *const d2_24[K], const double *__restrict__ q0,
+    const double *__restrict__ dq0_drho,
     const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
-    const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
-    double *__restrict__ potential, double *__restrict__ hpot) noexcept {
+    const double *const u_pl[K], double *__restrict__ potential,
+    double *__restrict__ hpot) noexcept {
   const int64_t nqs_m1 = nqs - 1;
   const int64_t max_lo0 = nqs - 2;
-  const int64_t ch1 = ch0 + 1;
   const double x_end = q_mesh24[nqs_m1];
 
-  VdwTab24 t_q, t_inv, t_dq6, t_dq26, t_d2_0, t_d2_1;
+  VdwTab24 t_q, t_inv, t_dq6, t_dq26, t_d2[K];
   t_q.load(q_mesh24);
   t_inv.load(inv24);
   t_dq6.load(dq6_24);
   t_dq26.load(dq26_24);
-  t_d2_0.load(d2_0_24);
-  t_d2_1.load(d2_1_24);
+  for (int c = 0; c < K; ++c)
+    t_d2[c].load(d2_24[c]);
 
   constexpr int kChunk = kVdwQ0Tile;
   int64_t i = 0;
   for (; i + kChunk <= n_plane; i += kChunk) {
     if (vdw_all_neg64(bin8 + i)) {
-      if constexpr (IsLastCh1) {
+      if constexpr (IsLastTop) {
         for (int k = 0; k < kChunk; ++k)
-          potential[i + k] += u_pl1[i + k];
+          potential[i + k] += u_pl[K - 1][i + k];
       }
       continue;
     }
@@ -838,17 +833,17 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane_k2_body(
 #pragma GCC unroll 1
 #endif
       for (int base = 0; base < kChunk; base += 8) {
-        vdw_accum_subchunk8<IsLastCh1, false>(
-            i + base, ch0, ch1, max_lo0, x_end, t_q, t_inv, t_dq6, t_dq26,
-            t_d2_0, t_d2_1, lo0 + base, hi0 + base, sent + base, q0, dq0_drho,
-            dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
+        vdw_accum_subchunk8_kn<K, IsLastTop, false>(
+            i + base, ch0, max_lo0, x_end, t_q, t_inv, t_dq6, t_dq26, t_d2,
+            lo0 + base, hi0 + base, sent + base, q0, dq0_drho, dq0_dgradrho,
+            bin8, u_pl, potential, hpot);
       }
     } else {
       for (int base = 0; base < kChunk; base += 8) {
-        vdw_accum_subchunk8<IsLastCh1, true>(
-            i + base, ch0, ch1, max_lo0, x_end, t_q, t_inv, t_dq6, t_dq26,
-            t_d2_0, t_d2_1, lo0 + base, hi0 + base, sent + base, q0, dq0_drho,
-            dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
+        vdw_accum_subchunk8_kn<K, IsLastTop, true>(
+            i + base, ch0, max_lo0, x_end, t_q, t_inv, t_dq6, t_dq26, t_d2,
+            lo0 + base, hi0 + base, sent + base, q0, dq0_drho, dq0_dgradrho,
+            bin8, u_pl, potential, hpot);
       }
     }
   }
@@ -859,8 +854,8 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane_k2_body(
   for (; i < n_plane; ++i) {
     const int8_t b = bin8[i];
     if (b < 0) {
-      if constexpr (IsLastCh1)
-        potential[i] += u_pl1[i];
+      if constexpr (IsLastTop)
+        potential[i] += u_pl[K - 1][i];
       continue;
     }
     const int64_t lo0 = vdw_bin8_to_lo0(b, max_lo0);
@@ -868,8 +863,8 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane_k2_body(
     const double s_dr = dq0_drho[i];
     const double s_dg = dq0_dgradrho[i];
     if (s_q0 == x_end && lo0 == max_lo0 && s_dr == 0.0 && s_dg == 0.0) {
-      if constexpr (IsLastCh1)
-        potential[i] += u_pl1[i];
+      if constexpr (IsLastTop)
+        potential[i] += u_pl[K - 1][i];
       continue;
     }
 
@@ -888,56 +883,55 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane_k2_body(
     const double se = (3.0 * a2 - 1.0) * dq6v;
     const double sf = (3.0 * b2 - 1.0) * dq6v;
 
-    const double u0 = u_pl0[i];
-    const double u1 = u_pl1[i];
     double pot = potential[i];
-    double dps[2];
-    const double *d2_bufs[2] = {d2_0_24, d2_1_24};
-    const int64_t chs[2] = {ch0, ch1};
-    const double us[2] = {u0, u1};
-    for (int c = 0; c < 2; ++c) {
-      const double d2_lo = d2_bufs[c][lo0];
-      const double d2_hi = d2_bufs[c][hi0];
-      const double y_lo = (lo0 == chs[c]) ? 1.0 : 0.0;
-      const double y_hi = (hi0 == chs[c]) ? 1.0 : 0.0;
+    double dps[K];
+    double us[K];
+    for (int c = 0; c < K; ++c) {
+      const int64_t ch = ch0 + c;
+      const double d2_lo = d2_24[c][lo0];
+      const double d2_hi = d2_24[c][hi0];
+      const double y_lo = (lo0 == ch) ? 1.0 : 0.0;
+      const double y_hi = (hi0 == ch) ? 1.0 : 0.0;
       const double dp = (((y_hi - y_lo) * inv) - se * d2_lo) + sf * d2_hi;
       const double p =
           (((sa * y_lo) + (sb * y_hi)) + (sc * d2_lo)) + (sd * d2_hi);
+      us[c] = u_pl[c][i];
       pot += us[c] * (p + dp * s_dr);
       dps[c] = dp;
     }
     potential[i] = pot;
     if (std::isunordered(s_q0, x_end) || s_q0 != x_end) {
       double hp = hpot[i];
-      hp += (u0 * dps[0]) * s_dg;
-      hp += (u1 * dps[1]) * s_dg;
+      for (int c = 0; c < K; ++c)
+        hp += (us[c] * dps[c]) * s_dg;
       hpot[i] = hp;
     }
   }
 }
 
-CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_k2_scalar(
+template <int K>
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_kn_scalar(
     int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
-    const double *__restrict__ d2y_ch0, const double *__restrict__ d2y_ch1,
-    const double *__restrict__ tab, const double *__restrict__ q0,
-    const double *__restrict__ rho, const int8_t *__restrict__ bin8,
-    double *__restrict__ r_pl0, double *__restrict__ r_pl1) noexcept {
-  const int ch1 = ch0 + 1;
+    const double *const d2y_chs[K], const double *__restrict__ tab,
+    const double *__restrict__ q0, const double *__restrict__ rho,
+    const int8_t *__restrict__ bin8, double *const r_pls[K]) noexcept {
   const int max_lo0 = nqs - 2;
   const double x_end = q_mesh[nqs - 1];
-  const double val_end1 = (ch1 == nqs - 1) ? 1.0 : 0.0;
+  const double val_end_last = ((ch0 + K - 1) == nqs - 1) ? 1.0 : 0.0;
   for (int i = 0; i < n_plane; ++i) {
     const int bin = bin8[i];
     if (bin < 0) {
-      r_pl0[i] = 0.0 * rho[i];
-      r_pl1[i] = val_end1 * rho[i];
+      for (int c = 0; c < K - 1; ++c)
+        r_pls[c][i] = 0.0 * rho[i];
+      r_pls[K - 1][i] = val_end_last * rho[i];
       continue;
     }
     const int lo0 = static_cast<int>(vdw_bin8_to_lo0(bin8[i], max_lo0));
     const double q0_val = q0[i];
     if (q0_val == x_end && lo0 == max_lo0) {
-      r_pl0[i] = 0.0 * rho[i];
-      r_pl1[i] = val_end1 * rho[i];
+      for (int c = 0; c < K - 1; ++c)
+        r_pls[c][i] = 0.0 * rho[i];
+      r_pls[K - 1][i] = val_end_last * rho[i];
       continue;
     }
     const int hi0 = lo0 + 1;
@@ -950,36 +944,33 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_spline_theta_k2_scalar(
     const double c = ((a * a) * a - a) * c26;
     const double d = ((b * b) * b - b) * c26;
     const double rv = rho[i];
-    const double y_lo0 = (ch0 == lo0) ? 1.0 : 0.0;
-    const double y_hi0 = (ch0 == hi0) ? 1.0 : 0.0;
-    const double val0 =
-        (a * y_lo0 + b * y_hi0) + (c * d2y_ch0[lo0] + d * d2y_ch0[hi0]);
-    r_pl0[i] = val0 * rv;
-    const double y_lo1 = (ch1 == lo0) ? 1.0 : 0.0;
-    const double y_hi1 = (ch1 == hi0) ? 1.0 : 0.0;
-    const double val1 =
-        (a * y_lo1 + b * y_hi1) + (c * d2y_ch1[lo0] + d * d2y_ch1[hi0]);
-    r_pl1[i] = val1 * rv;
+    for (int k = 0; k < K; ++k) {
+      const int ch = ch0 + k;
+      const double y_lo = (ch == lo0) ? 1.0 : 0.0;
+      const double y_hi = (ch == hi0) ? 1.0 : 0.0;
+      const double val = (a * y_lo + b * y_hi) +
+                         (c * d2y_chs[k][lo0] + d * d2y_chs[k][hi0]);
+      r_pls[k][i] = val * rv;
+    }
   }
 }
 
-CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_k2_scalar(
+template <int K>
+CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_kn_scalar(
     int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
-    const double *__restrict__ d2y_ch0, const double *__restrict__ d2y_ch1,
-    const double *__restrict__ tab, const double *__restrict__ q0,
-    const double *__restrict__ dq0_drho,
+    const double *const d2y_chs[K], const double *__restrict__ tab,
+    const double *__restrict__ q0, const double *__restrict__ dq0_drho,
     const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
-    const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
-    double *__restrict__ potential, double *__restrict__ hpot) noexcept {
-  const int ch1 = ch0 + 1;
+    const double *const u_pls[K], double *__restrict__ potential,
+    double *__restrict__ hpot) noexcept {
   const int max_lo0 = nqs - 2;
   const double x_end = q_mesh[nqs - 1];
-  const int is_last_ch1 = (ch1 == nqs - 1);
+  const bool is_last_top = ((ch0 + K - 1) == nqs - 1);
   for (int i = 0; i < n_plane; ++i) {
     const int bin = bin8[i];
     if (bin < 0) {
-      if (is_last_ch1)
-        potential[i] = potential[i] + u_pl1[i];
+      if (is_last_top)
+        potential[i] = potential[i] + u_pls[K - 1][i];
       continue;
     }
     const int lo0 = static_cast<int>(vdw_bin8_to_lo0(bin8[i], max_lo0));
@@ -987,12 +978,10 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_k2_scalar(
     const double dr = dq0_drho[i];
     const double dg = dq0_dgradrho[i];
     if (q0_val == x_end && lo0 == max_lo0 && dr == 0.0 && dg == 0.0) {
-      if (is_last_ch1)
-        potential[i] = potential[i] + u_pl1[i];
+      if (is_last_top)
+        potential[i] = potential[i] + u_pls[K - 1][i];
       continue;
     }
-    const double u0 = u_pl0[i];
-    const double u1 = u_pl1[i];
     const int hi0 = lo0 + 1;
     const double q_lo = q_mesh[lo0];
     const double q_hi = q_mesh[hi0];
@@ -1008,27 +997,27 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_k2_scalar(
     const double e = (3.0 * a2 - 1.0) * dq_6;
     const double f = (3.0 * b2 - 1.0) * dq_6;
 
-    const double y_lo0 = (ch0 == lo0) ? 1.0 : 0.0;
-    const double y_hi0 = (ch0 == hi0) ? 1.0 : 0.0;
-    const double d2_lo0 = d2y_ch0[lo0];
-    const double d2_hi0 = d2y_ch0[hi0];
-    const double dP_dq0_0 = (((y_hi0 - y_lo0) * inv) - e * d2_lo0) + f * d2_hi0;
-    const double P0 =
-        (((a * y_lo0) + (b * y_hi0)) + (c * d2_lo0)) + (d * d2_hi0);
-    const double pot = potential[i] + u0 * (P0 + dP_dq0_0 * dr);
-
-    const double y_lo1 = (ch1 == lo0) ? 1.0 : 0.0;
-    const double y_hi1 = (ch1 == hi0) ? 1.0 : 0.0;
-    const double d2_lo1 = d2y_ch1[lo0];
-    const double d2_hi1 = d2y_ch1[hi0];
-    const double dP_dq0_1 = (((y_hi1 - y_lo1) * inv) - e * d2_lo1) + f * d2_hi1;
-    const double P1 =
-        (((a * y_lo1) + (b * y_hi1)) + (c * d2_lo1)) + (d * d2_hi1);
-    potential[i] = pot + u1 * (P1 + dP_dq0_1 * dr);
+    double pot = potential[i];
+    double dps[K], us[K];
+    for (int k = 0; k < K; ++k) {
+      const int ch = ch0 + k;
+      const double y_lo = (ch == lo0) ? 1.0 : 0.0;
+      const double y_hi = (ch == hi0) ? 1.0 : 0.0;
+      const double d2_lo = d2y_chs[k][lo0];
+      const double d2_hi = d2y_chs[k][hi0];
+      const double dP_dq0 = (((y_hi - y_lo) * inv) - e * d2_lo) + f * d2_hi;
+      const double P = (((a * y_lo) + (b * y_hi)) + (c * d2_lo)) + (d * d2_hi);
+      us[k] = u_pls[k][i];
+      pot = pot + us[k] * (P + dP_dq0 * dr);
+      dps[k] = dP_dq0;
+    }
+    potential[i] = pot;
 
     if (q0_val != x_end) {
-      const double hp = hpot[i] + (u0 * dP_dq0_0) * dg;
-      hpot[i] = hp + (u1 * dP_dq0_1) * dg;
+      double hp = hpot[i];
+      for (int k = 0; k < K; ++k)
+        hp = hp + (us[k] * dps[k]) * dg;
+      hpot[i] = hp;
     }
   }
 }
@@ -1059,6 +1048,39 @@ inline void vdw_transpose_3d_driver(int nx_loc, int ny, int nz,
         static_cast<int32_t>(src2 != nullptr), sld,
         dst + static_cast<size_t>(iy) * d_ystride, dld,
         static_cast<int32_t>(add_dst));
+  }
+}
+
+inline void vdw_transpose_3d_driver3(
+    int nx_loc, int ny, int nz, const double *__restrict__ s0,
+    const double *__restrict__ s1, const double *__restrict__ s2,
+    double *__restrict__ d0, double *__restrict__ d1, double *__restrict__ d2,
+    bool to_zyx, int add_dst) noexcept {
+  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
+    return;
+  const size_t nxy = static_cast<size_t>(nx_loc) * static_cast<size_t>(ny);
+  const size_t nyz = static_cast<size_t>(ny) * static_cast<size_t>(nz);
+  const int64_t nrows = to_zyx ? nx_loc : nz;
+  const int64_t ncols = to_zyx ? nz : nx_loc;
+  const int64_t sld = static_cast<int64_t>(to_zyx ? nxy : nyz);
+  const int64_t dld = static_cast<int64_t>(to_zyx ? nyz : nxy);
+  const size_t s_ystride = static_cast<size_t>(to_zyx ? nx_loc : nz);
+  const size_t d_ystride = static_cast<size_t>(to_zyx ? nz : nx_loc);
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if (static_cast<size_t>(nx_loc) * nyz >= 8192U)
+#endif
+  for (int iy = 0; iy < ny; ++iy) {
+    const size_t sy = static_cast<size_t>(iy) * s_ystride;
+    const size_t dy = static_cast<size_t>(iy) * d_ystride;
+    if (s0 && d0)
+      cp2k::pw::pw_transpose_f64_2d(nrows, ncols, s0 + sy, nullptr, 0, sld,
+                                    d0 + dy, dld, add_dst);
+    if (s1 && d1)
+      cp2k::pw::pw_transpose_f64_2d(nrows, ncols, s1 + sy, nullptr, 0, sld,
+                                    d1 + dy, dld, add_dst);
+    if (s2 && d2)
+      cp2k::pw::pw_transpose_f64_2d(nrows, ncols, s2 + sy, nullptr, 0, sld,
+                                    d2 + dy, dld, add_dst);
   }
 }
 
@@ -1504,32 +1526,89 @@ CP2K_VDW_NO_FP_CONTRACT inline void vdw_accum_pot_plane_b8(
   }
 }
 
+template <int K>
+inline void vdw_spline_theta_plane_kn(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *const d2y_chs[K], const double *__restrict__ q0,
+    const double *__restrict__ rho, const int8_t *__restrict__ bin8,
+    double *const r_pls[K]) noexcept {
+  if (n_plane <= 0 || nqs < K || nqs > detail::kVdwMaxTabNqs || ch0 < 0 ||
+      ch0 + K > nqs)
+    return;
+  double tab[detail::kVdwTabW * (detail::kVdwMaxTabNqs - 1)];
+  detail::vdw_interval_table(nqs, q_mesh, tab);
+  if (nqs <= 24) {
+    double q_mesh24[24], inv24[24], dq26_24[24];
+    double d2_buf[K][24];
+    const double *d2_24[K];
+    detail::vdw_pack_tab24(q_mesh24, q_mesh, 1, nqs);
+    detail::vdw_pack_tab24(inv24, tab + 0, detail::kVdwTabW, nqs - 1);
+    detail::vdw_pack_tab24(dq26_24, tab + 2, detail::kVdwTabW, nqs - 1);
+    for (int c = 0; c < K; ++c) {
+      detail::vdw_pack_tab24(d2_buf[c], d2y_chs[c], 1, nqs);
+      d2_24[c] = d2_buf[c];
+    }
+    detail::vdw_spline_theta_plane_kn_fast<K>(
+        static_cast<int64_t>(n_plane), static_cast<int64_t>(nqs),
+        static_cast<int64_t>(ch0), q_mesh24, inv24, dq26_24, d2_24, q0, rho,
+        bin8, r_pls);
+    return;
+  }
+  detail::vdw_spline_theta_kn_scalar<K>(n_plane, nqs, ch0, q_mesh, d2y_chs, tab,
+                                        q0, rho, bin8, r_pls);
+}
+
+template <int K>
+inline void vdw_accum_pot_plane_kn(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *const d2y_chs[K], const double *__restrict__ q0,
+    const double *__restrict__ dq0_drho,
+    const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
+    const double *const u_pls[K], double *__restrict__ potential,
+    double *__restrict__ hpot) noexcept {
+  if (n_plane <= 0 || nqs < K || nqs > detail::kVdwMaxTabNqs || ch0 < 0 ||
+      ch0 + K > nqs)
+    return;
+  double tab[detail::kVdwTabW * (detail::kVdwMaxTabNqs - 1)];
+  detail::vdw_interval_table(nqs, q_mesh, tab);
+  if (nqs <= 24) {
+    double q_mesh24[24], inv24[24], dq6_24[24], dq26_24[24];
+    double d2_buf[K][24];
+    const double *d2_24[K];
+    detail::vdw_pack_tab24(q_mesh24, q_mesh, 1, nqs);
+    detail::vdw_pack_tab24(inv24, tab + 0, detail::kVdwTabW, nqs - 1);
+    detail::vdw_pack_tab24(dq6_24, tab + 1, detail::kVdwTabW, nqs - 1);
+    detail::vdw_pack_tab24(dq26_24, tab + 2, detail::kVdwTabW, nqs - 1);
+    for (int c = 0; c < K; ++c) {
+      detail::vdw_pack_tab24(d2_buf[c], d2y_chs[c], 1, nqs);
+      d2_24[c] = d2_buf[c];
+    }
+    if (ch0 + K == nqs) {
+      detail::vdw_accum_pot_plane_kn_body<K, true>(
+          n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_24, q0,
+          dq0_drho, dq0_dgradrho, bin8, u_pls, potential, hpot);
+    } else {
+      detail::vdw_accum_pot_plane_kn_body<K, false>(
+          n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_24, q0,
+          dq0_drho, dq0_dgradrho, bin8, u_pls, potential, hpot);
+    }
+    return;
+  }
+  detail::vdw_accum_pot_kn_scalar<K>(n_plane, nqs, ch0, q_mesh, d2y_chs, tab,
+                                     q0, dq0_drho, dq0_dgradrho, bin8, u_pls,
+                                     potential, hpot);
+}
+
 inline void vdw_spline_theta_plane_k2(
     int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
     const double *__restrict__ d2y_ch0, const double *__restrict__ d2y_ch1,
     const double *__restrict__ q0, const double *__restrict__ rho,
     const int8_t *__restrict__ bin8, double *__restrict__ r_pl0,
     double *__restrict__ r_pl1) noexcept {
-  if (n_plane <= 0 || nqs < 2 || nqs > detail::kVdwMaxTabNqs || ch0 < 0 ||
-      ch0 + 1 >= nqs)
-    return;
-  double tab[detail::kVdwTabW * (detail::kVdwMaxTabNqs - 1)];
-  detail::vdw_interval_table(nqs, q_mesh, tab);
-  if (nqs <= 24) {
-    double q_mesh24[24], inv24[24], dq26_24[24], d2_0_24[24], d2_1_24[24];
-    detail::vdw_pack_tab24(q_mesh24, q_mesh, 1, nqs);
-    detail::vdw_pack_tab24(inv24, tab + 0, detail::kVdwTabW, nqs - 1);
-    detail::vdw_pack_tab24(dq26_24, tab + 2, detail::kVdwTabW, nqs - 1);
-    detail::vdw_pack_tab24(d2_0_24, d2y_ch0, 1, nqs);
-    detail::vdw_pack_tab24(d2_1_24, d2y_ch1, 1, nqs);
-    detail::vdw_spline_theta_plane_k2_fast(
-        static_cast<int64_t>(n_plane), static_cast<int64_t>(nqs),
-        static_cast<int64_t>(ch0), q_mesh24, inv24, dq26_24, d2_0_24, d2_1_24,
-        q0, rho, bin8, r_pl0, r_pl1);
-    return;
-  }
-  detail::vdw_spline_theta_k2_scalar(n_plane, nqs, ch0, q_mesh, d2y_ch0,
-                                     d2y_ch1, tab, q0, rho, bin8, r_pl0, r_pl1);
+  const double *d2s[2] = {d2y_ch0, d2y_ch1};
+  double *rpls[2] = {r_pl0, r_pl1};
+  vdw_spline_theta_plane_kn<2>(n_plane, nqs, ch0, q_mesh, d2s, q0, rho, bin8,
+                               rpls);
 }
 
 inline void vdw_accum_pot_plane_k2(
@@ -1539,34 +1618,39 @@ inline void vdw_accum_pot_plane_k2(
     const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
     const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
     double *__restrict__ potential, double *__restrict__ hpot) noexcept {
-  if (n_plane <= 0 || nqs < 2 || nqs > detail::kVdwMaxTabNqs || ch0 < 0 ||
-      ch0 + 1 >= nqs)
-    return;
-  double tab[detail::kVdwTabW * (detail::kVdwMaxTabNqs - 1)];
-  detail::vdw_interval_table(nqs, q_mesh, tab);
-  if (nqs <= 24) {
-    double q_mesh24[24], inv24[24], dq6_24[24], dq26_24[24];
-    double d2_0_24[24], d2_1_24[24];
-    detail::vdw_pack_tab24(q_mesh24, q_mesh, 1, nqs);
-    detail::vdw_pack_tab24(inv24, tab + 0, detail::kVdwTabW, nqs - 1);
-    detail::vdw_pack_tab24(dq6_24, tab + 1, detail::kVdwTabW, nqs - 1);
-    detail::vdw_pack_tab24(dq26_24, tab + 2, detail::kVdwTabW, nqs - 1);
-    detail::vdw_pack_tab24(d2_0_24, d2y_ch0, 1, nqs);
-    detail::vdw_pack_tab24(d2_1_24, d2y_ch1, 1, nqs);
-    if (ch0 + 1 == nqs - 1) {
-      detail::vdw_accum_pot_plane_k2_body<true>(
-          n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
-          q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
-    } else {
-      detail::vdw_accum_pot_plane_k2_body<false>(
-          n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
-          q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
-    }
-    return;
-  }
-  detail::vdw_accum_pot_k2_scalar(n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
-                                  tab, q0, dq0_drho, dq0_dgradrho, bin8, u_pl0,
-                                  u_pl1, potential, hpot);
+  const double *d2s[2] = {d2y_ch0, d2y_ch1};
+  const double *upls[2] = {u_pl0, u_pl1};
+  vdw_accum_pot_plane_kn<2>(n_plane, nqs, ch0, q_mesh, d2s, q0, dq0_drho,
+                            dq0_dgradrho, bin8, upls, potential, hpot);
+}
+
+inline void vdw_spline_theta_plane_k4(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch0, const double *__restrict__ d2y_ch1,
+    const double *__restrict__ d2y_ch2, const double *__restrict__ d2y_ch3,
+    const double *__restrict__ q0, const double *__restrict__ rho,
+    const int8_t *__restrict__ bin8, double *__restrict__ r_pl0,
+    double *__restrict__ r_pl1, double *__restrict__ r_pl2,
+    double *__restrict__ r_pl3) noexcept {
+  const double *d2s[4] = {d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3};
+  double *rpls[4] = {r_pl0, r_pl1, r_pl2, r_pl3};
+  vdw_spline_theta_plane_kn<4>(n_plane, nqs, ch0, q_mesh, d2s, q0, rho, bin8,
+                               rpls);
+}
+
+inline void vdw_accum_pot_plane_k4(
+    int n_plane, int nqs, int ch0, const double *__restrict__ q_mesh,
+    const double *__restrict__ d2y_ch0, const double *__restrict__ d2y_ch1,
+    const double *__restrict__ d2y_ch2, const double *__restrict__ d2y_ch3,
+    const double *__restrict__ q0, const double *__restrict__ dq0_drho,
+    const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
+    const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
+    const double *__restrict__ u_pl2, const double *__restrict__ u_pl3,
+    double *__restrict__ potential, double *__restrict__ hpot) noexcept {
+  const double *d2s[4] = {d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3};
+  const double *upls[4] = {u_pl0, u_pl1, u_pl2, u_pl3};
+  vdw_accum_pot_plane_kn<4>(n_plane, nqs, ch0, q_mesh, d2s, q0, dq0_drho,
+                            dq0_dgradrho, bin8, upls, potential, hpot);
 }
 
 /* ============================================================================
@@ -1759,7 +1843,130 @@ inline void vdw_x_fft_bw_chunk_pe_2ch(
                         rcount, rdispl, 2, 1, plan, g_2d_1, sbuf_h, scratch_a,
                         scratch_b);
 }
+
+inline void vdw_x_fft_fw_chunk_contig(
+    int nx, int pitch_loc, int r0, int nb, int kc, int k_ch, void *plan,
+    const double *__restrict__ sbuf_h, double *__restrict__ g_2d,
+    double *__restrict__ scratch_a) noexcept {
+  if (nx <= 0 || nb <= 0 || kc <= 0 || k_ch < 0 || k_ch >= kc)
+    return;
+  double *g_chunk =
+      g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
+  const bool direct = (((reinterpret_cast<uintptr_t>(g_chunk) ^
+                         reinterpret_cast<uintptr_t>(scratch_a)) &
+                        63U) == 0U);
+  double *dst = direct ? g_chunk : scratch_a;
+  const double *src =
+      sbuf_h + (static_cast<size_t>(k_ch) * static_cast<size_t>(pitch_loc) +
+                static_cast<size_t>(r0)) *
+                   2U;
+  cp2k::pw::pw_transpose_c128_2d(
+      static_cast<int64_t>(nb), static_cast<int64_t>(nx), src,
+      static_cast<int64_t>(kc) * static_cast<int64_t>(pitch_loc), dst,
+      static_cast<int64_t>(nx));
+  fftw_execute_dft(static_cast<fftw_plan>(plan),
+                   reinterpret_cast<fftw_complex *>(dst),
+                   reinterpret_cast<fftw_complex *>(dst));
+  if (!direct) {
+    std::memcpy(g_chunk, scratch_a,
+                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
+                    sizeof(double));
+  }
+}
+
+inline void vdw_x_fft_bw_chunk_contig(
+    int nx, int nray_loc, int pitch_loc, int r0, int nb, int kc, int k_ch,
+    void *plan, const double *__restrict__ g_2d, double *__restrict__ sbuf_h,
+    double *__restrict__ scratch_a, double *__restrict__ scratch_b) noexcept {
+  if (nx <= 0 || nb <= 0 || kc <= 0 || k_ch < 0 || k_ch >= kc)
+    return;
+  const double *g_chunk =
+      g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
+  const double *in_ptr = nullptr;
+  if (__builtin_expect((((reinterpret_cast<uintptr_t>(g_chunk) ^
+                          reinterpret_cast<uintptr_t>(scratch_b)) &
+                         63U) == 0U),
+                       1)) {
+    in_ptr = g_chunk;
+  } else {
+    std::memcpy(scratch_b, g_chunk,
+                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
+                    sizeof(double));
+    in_ptr = scratch_b;
+  }
+  fftw_execute_dft(static_cast<fftw_plan>(plan),
+                   reinterpret_cast<fftw_complex *>(const_cast<double *>(in_ptr)),
+                   reinterpret_cast<fftw_complex *>(scratch_a));
+  const int64_t sld_c =
+      static_cast<int64_t>(kc) * static_cast<int64_t>(pitch_loc);
+  double *dst =
+      sbuf_h + (static_cast<size_t>(k_ch) * static_cast<size_t>(pitch_loc) +
+                static_cast<size_t>(r0)) *
+                   2U;
+  cp2k::pw::pw_transpose_c128_2d(
+      static_cast<int64_t>(nx), static_cast<int64_t>(nb), scratch_a,
+      static_cast<int64_t>(nx), dst, sld_c);
+  if (r0 + nb == nray_loc && pitch_loc > nray_loc) {
+    const size_t pad_bytes =
+        static_cast<size_t>(pitch_loc - nray_loc) * 2U * sizeof(double);
+    double *dst_pad =
+        sbuf_h + (static_cast<size_t>(k_ch) * static_cast<size_t>(pitch_loc) +
+                  static_cast<size_t>(nray_loc)) *
+                     2U;
+    for (int ix = 0; ix < nx; ++ix) {
+      std::memset(dst_pad + static_cast<size_t>(ix) *
+                                static_cast<size_t>(sld_c) * 2U,
+                  0, pad_bytes);
+    }
+  }
+}
 #endif
+
+inline void vdw_pack_plane_contig(int num_pe, int ix0, int kc, int k_ch,
+                                  const int *__restrict__ nray_h,
+                                  const int *__restrict__ pitch_h,
+                                  const int *__restrict__ ray_off,
+                                  const int *__restrict__ sdispl,
+                                  const double *__restrict__ c_flat,
+                                  double *__restrict__ rr_h) noexcept {
+  const int slot = ix0 * kc + k_ch;
+  for (int ip = 0; ip < num_pe; ++ip) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const int ph = pitch_h[ip];
+    const size_t base = (static_cast<size_t>(kc) * static_cast<size_t>(sdispl[ip]) +
+                         static_cast<size_t>(slot) * static_cast<size_t>(ph)) *
+                        2U;
+    std::memcpy(rr_h + base, c_flat + static_cast<size_t>(ray_off[ip]) * 2U,
+                static_cast<size_t>(nr) * 2U * sizeof(double));
+    if (ph > nr) {
+      std::memset(rr_h + base + static_cast<size_t>(nr) * 2U, 0,
+                  static_cast<size_t>(ph - nr) * 2U * sizeof(double));
+    }
+  }
+}
+
+inline void vdw_unpack_plane_contig(int num_pe, int ix0, int kc, int k_ch,
+                                    const int *__restrict__ nray_h,
+                                    const int *__restrict__ pitch_h,
+                                    const int *__restrict__ ray_off,
+                                    const int *__restrict__ sdispl,
+                                    const double *__restrict__ rr_h,
+                                    double *__restrict__ c_flat) noexcept {
+  const int slot = ix0 * kc + k_ch;
+  for (int ip = 0; ip < num_pe; ++ip) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const int ph = pitch_h[ip];
+    const size_t base = (static_cast<size_t>(kc) * static_cast<size_t>(sdispl[ip]) +
+                         static_cast<size_t>(slot) * static_cast<size_t>(ph)) *
+                        2U;
+    std::memcpy(c_flat + static_cast<size_t>(ray_off[ip]) * 2U, rr_h + base,
+                static_cast<size_t>(nr) * 2U * sizeof(double));
+  }
+}
 
 inline void vdw_pack_rtile_plane(
     int num_pe, int ix0, int idir0, const int *__restrict__ nray_h,
@@ -1885,11 +2092,43 @@ inline void vdw_transpose_zyx_add_to_xyz(int nx_loc, int ny, int nz,
                                   false, 1);
 }
 
+inline void vdw_transpose_xyz3_to_zyx3(int nx_loc, int ny, int nz,
+                                       const double *__restrict__ src0_xyz,
+                                       const double *__restrict__ src1_xyz,
+                                       const double *__restrict__ src2_xyz,
+                                       double *__restrict__ dst0_zyx,
+                                       double *__restrict__ dst1_zyx,
+                                       double *__restrict__ dst2_zyx) noexcept {
+  detail::vdw_transpose_3d_driver3(nx_loc, ny, nz, src0_xyz, src1_xyz, src2_xyz,
+                                   dst0_zyx, dst1_zyx, dst2_zyx, true, 0);
+}
+
+inline void vdw_transpose_zyx2_add_to_xyz(
+    int nx_loc, int ny, int nz, const double *__restrict__ src0_zyx,
+    const double *__restrict__ src1_zyx, double *__restrict__ dst0_xyz,
+    double *__restrict__ dst1_xyz) noexcept {
+  detail::vdw_transpose_3d_driver3(nx_loc, ny, nz, src0_zyx, src1_zyx, nullptr,
+                                   dst0_xyz, dst1_xyz, nullptr, false, 1);
+}
+
 inline void vdw_add_out_plane(int n, const double *__restrict__ a,
                               const double *__restrict__ b,
                               double *__restrict__ out) noexcept {
   for (int i = 0; i < n; ++i)
     out[i] = a[i] + b[i];
+}
+
+inline void vdw_add_inplace_plane(int n, double *__restrict__ out,
+                                  const double *__restrict__ src) noexcept {
+  for (int i = 0; i < n; ++i)
+    out[i] += src[i];
+}
+
+inline void vdw_mul_plane(int n, const double *__restrict__ a,
+                          const double *__restrict__ b,
+                          double *__restrict__ out) noexcept {
+  for (int i = 0; i < n; ++i)
+    out[i] = a[i] * b[i];
 }
 
 inline void vdw_fma_plane(int64_t n, const double *__restrict__ hpot,

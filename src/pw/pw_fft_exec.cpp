@@ -80,9 +80,21 @@ inline void run_x_bw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
   double *sb_d = reinterpret_cast<double *>(sb);
   parallel_range(
       nrays, 32, p.nthreads, [&](int tid, int64_t r_lo, int64_t r_hi) {
-        fftw_complex *xa = p.fftw.thr[tid].x_a.data();
-        fftw_complex *xb = p.fftw.thr[tid].x_b.data();
+        auto &ws = p.fftw.thr[tid];
+        const bool can_b16 =
+            ws.x_b.ensure(2ULL * static_cast<size_t>(kPwXChunk) * nx);
+        fftw_complex *xa = ws.x_a.data();
+        fftw_complex *xb = ws.x_b.data();
         int64_t r0 = r_lo;
+        if (can_b16) {
+          for (; r0 + 2 * kPwXChunk <= r_hi; r0 += 2 * kPwXChunk) {
+            exec_batch(r0, xa, xb);
+            exec_batch(r0 + kPwXChunk, xa, xb + static_cast<int64_t>(kPwXChunk) * nx);
+            pw_transpose_c128_2d(nx, 2 * kPwXChunk,
+                                 reinterpret_cast<const double *>(xb), nx,
+                                 sb_d + 2LL * r0, pitch);
+          }
+        }
         for (; r0 + kPwXChunk <= r_hi; r0 += kPwXChunk) {
           exec_batch(r0, xa, xb);
           pw_transpose_c128_2d(nx, kPwXChunk,
@@ -600,9 +612,12 @@ void c3d_yz_fw_pack(PwPlan &p, const double *c3d) {
   parallel_range(
       p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
         auto &ws = p.fftw.thr[tid];
-        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
-          const int32_t bx =
-              (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
+        const int64_t x_step =
+            ws.c_pl.ensure(8ULL * static_cast<size_t>(plane_c)) ? 8 : 4;
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += x_step) {
+          const int32_t bx = (x0 + x_step <= x_hi)
+                                 ? static_cast<int32_t>(x_step)
+                                 : static_cast<int32_t>(x_hi - x0);
           /* Rebase slab pointer to strip x0 so local strip offsets start at 0. */
           pw_extract_c3d_strip(c3d + 2LL * x0, p.nx_loc, p.ny, p.nz, 0, bx,
                                p.ny_pad_c, ws.c_pl.as_double());
@@ -680,9 +695,12 @@ void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
   parallel_range(
       p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
         auto &ws = p.fftw.thr[tid];
-        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
-          const int32_t bx =
-              (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
+        const int64_t x_step =
+            ws.c_pl.ensure(8ULL * static_cast<size_t>(plane_c)) ? 8 : 4;
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += x_step) {
+          const int32_t bx = (x0 + x_step <= x_hi)
+                                 ? static_cast<int32_t>(x_step)
+                                 : static_cast<int32_t>(x_hi - x0);
           for (int32_t b = 0; b < bx; ++b) {
             transfer_plane_rr<false>(p, rr_base, static_cast<int32_t>(x0 + b),
                                      ws.c_out.data(), false);
@@ -733,9 +751,12 @@ void pair_yz_bw_unpack(PwPlan &p, double *a, double *b, int32_t add_mode) {
   parallel_range(
       nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
         auto &ws = p.fftw.thr[tid];
-        for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
-          const int32_t bx =
-              (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
+        const int64_t x_step =
+            ws.c_pl.ensure(8ULL * static_cast<size_t>(plane_c)) ? 8 : 4;
+        for (int64_t x0 = x_lo; x0 < x_hi; x0 += x_step) {
+          const int32_t bx = (x0 + x_step <= x_hi)
+                                 ? static_cast<int32_t>(x_step)
+                                 : static_cast<int32_t>(x_hi - x0);
           for (int32_t k = 0; k < bx; ++k) {
             transfer_plane_rr<false>(p, rr_base, static_cast<int32_t>(x0 + k),
                                      ws.c_out.data(), false);
@@ -876,6 +897,13 @@ int32_t pair_scatter_store(PwPlan &p, const double *rho_g1,
     cp2k::hpc::parallel_range(
         n_pts, 4096, p.nthreads, [&](int, int64_t s, int64_t e) {
       for (int64_t k = s; k < e; ++k) {
+        if (k + 16 < e) {
+          const int32_t gp_p = pos[k + 16], gn_p = neg[k + 16];
+          __builtin_prefetch(rho_g1 + 2LL * gp_p, 0, 3);
+          __builtin_prefetch(rho_g1 + 2LL * gn_p, 0, 3);
+          __builtin_prefetch(rho_g2 + 2LL * gp_p, 0, 3);
+          __builtin_prefetch(rho_g2 + 2LL * gn_p, 0, 3);
+        }
         const int32_t gp = pos[k], gn = neg[k];
         const double a1r = rho_g1[2LL * gp], a1i = rho_g1[2LL * gp + 1];
         const double b1r = rho_g1[2LL * gn], b1i = rho_g1[2LL * gn + 1];

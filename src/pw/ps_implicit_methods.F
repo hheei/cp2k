@@ -412,13 +412,15 @@ CONTAINS
       IF (PRESENT(b_nyq)) THEN
          IF (SIZE(b_nyq) == n1*n2 .AND. lb3_g + n3 - 1 == ub3_g) THEN
             nyq_sum = 0.0_dp
-            idx = 0
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(arr_a, b_nyq, n1, n2, n3) &
+!$OMP             PRIVATE(i1, i2, idx) REDUCTION(+:nyq_sum) IF(n1*n2 >= 4096) SCHEDULE(STATIC)
             DO i2 = 1, n2
                DO i1 = 1, n1
-                  idx = idx + 1
+                  idx = i1 + (i2 - 1)*n1
                   nyq_sum = nyq_sum + arr_a(i1, i2, n3)*b_nyq(idx)
                END DO
             END DO
+!$OMP END PARALLEL DO
             total_sum = total_sum + nyq_sum
          END IF
       END IF
@@ -1351,13 +1353,13 @@ CONTAINS
       REAL(dp), INTENT(IN), OPTIONAL                     :: e_free
       REAL(dp), INTENT(OUT), OPTIONAL                    :: electric_enthalpy
 
-      INTEGER                                            :: data_size, ig, j, n_contacts, &
+      INTEGER                                            :: data_size, ig, it, j, n_contacts, &
                                                             n_tiles_tot, ng, nt, nt_tot, outp_unit
       INTEGER(KIND=int_8)                                :: ngpts
       LOGICAL                                            :: need_Bxv
       REAL(dp)                                           :: c_cstr, cstr_error, ehartree, &
                                                             ehartree_rho, ehartree_rho_cstr, eta, &
-                                                            eta_shift
+                                                            eta_shift, lam1, acc_v
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, Bxv_free, lambda_new, &
                                                             lambda_newNeta, v_D, w
       REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_work1D
@@ -1402,23 +1404,52 @@ CONTAINS
 ! v_work = v_free - (\Delta^-1 B^t) * \lambda + 1 * \eta / ngpts
       eta_shift = eta/ngpts
       IF (data_size /= 0) THEN
-         IF (n_tiles_tot > 0) THEN
-            CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
-                       lambda_new, 1, 1.0_dp, v_work1D, 1)
-         END IF
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_work1D, data_size, eta_shift) PRIVATE(ig)
-         DO ig = 1, data_size
-            v_work1D(ig) = v_work1D(ig) + eta_shift
-         END DO
+         IF (n_tiles_tot == 1) THEN
+            lam1 = lambda_new(1)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_work1D, ps_implicit_env, data_size, eta_shift, lam1) &
+!$OMP             PRIVATE(ig) SCHEDULE(STATIC)
+            DO ig = 1, data_size
+               v_work1D(ig) = (v_work1D(ig) - ps_implicit_env%QAinvxBt(ig, 1)*lam1) + eta_shift
+            END DO
 !$OMP END PARALLEL DO
-         IF (ps_implicit_env%use_native_dct_z .AND. ps_implicit_env%nxy_local > 0) THEN
+         ELSE IF (n_tiles_tot > 1 .AND. n_tiles_tot <= 8) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_work1D, ps_implicit_env, lambda_new, data_size, eta_shift, n_tiles_tot) &
+!$OMP             PRIVATE(ig, it, acc_v) SCHEDULE(STATIC)
+            DO ig = 1, data_size
+               acc_v = 0.0_dp
+               DO it = 1, n_tiles_tot
+                  acc_v = acc_v + ps_implicit_env%QAinvxBt(ig, it)*lambda_new(it)
+               END DO
+               v_work1D(ig) = (v_work1D(ig) - acc_v) + eta_shift
+            END DO
+!$OMP END PARALLEL DO
+         ELSE
             IF (n_tiles_tot > 0) THEN
-               CALL DGEMV('N', ps_implicit_env%nxy_local, n_tiles_tot, -1.0_dp, &
-                          ps_implicit_env%QAinvxBt_nyq, ps_implicit_env%nxy_local, &
-                          lambda_new, 1, 1.0_dp, ps_implicit_env%v_nyq_work, 1)
+               CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
+                          lambda_new, 1, 1.0_dp, v_work1D, 1)
             END IF
-            ps_implicit_env%v_nyq_work(1:ps_implicit_env%nxy_local) = &
-               ps_implicit_env%v_nyq_work(1:ps_implicit_env%nxy_local) + eta_shift
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_work1D, data_size, eta_shift) PRIVATE(ig) SCHEDULE(STATIC)
+            DO ig = 1, data_size
+               v_work1D(ig) = v_work1D(ig) + eta_shift
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+         IF (ps_implicit_env%use_native_dct_z .AND. ps_implicit_env%nxy_local > 0) THEN
+            IF (n_tiles_tot == 1) THEN
+               lam1 = lambda_new(1)
+               DO ig = 1, ps_implicit_env%nxy_local
+                  ps_implicit_env%v_nyq_work(ig) = &
+                     (ps_implicit_env%v_nyq_work(ig) - ps_implicit_env%QAinvxBt_nyq(ig, 1)*lam1) + eta_shift
+               END DO
+            ELSE
+               IF (n_tiles_tot > 0) THEN
+                  CALL DGEMV('N', ps_implicit_env%nxy_local, n_tiles_tot, -1.0_dp, &
+                             ps_implicit_env%QAinvxBt_nyq, ps_implicit_env%nxy_local, &
+                             lambda_new, 1, 1.0_dp, ps_implicit_env%v_nyq_work, 1)
+               END IF
+               ps_implicit_env%v_nyq_work(1:ps_implicit_env%nxy_local) = &
+                  ps_implicit_env%v_nyq_work(1:ps_implicit_env%nxy_local) + eta_shift
+            END IF
          END IF
       END IF
 
@@ -2567,11 +2598,13 @@ CONTAINS
                            END DO
                         END IF
 
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_in, lb3, ub3, lb3_g) PRIVATE(iz) SCHEDULE(STATIC)
                         DO iz = lb3, ub3
                            IF (iz /= lb3_g) THEN
                               pw_in%array(:, :, iz) = 2.0_dp*pw_in%array(:, :, iz)
                            END IF
                         END DO
+!$OMP END PARALLEL DO
                         pw_1d(1:data_size) => pw_in%array
                         CALL pack_sparse_B_tile(pw_1d, tile_runs(indx1 + i - 1), tile_sum)
                         IF (nnz_top > 0) tile_sum = tile_sum + SUM(top_tiles(indx1 + i - 1)%r_vals)

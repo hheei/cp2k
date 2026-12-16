@@ -198,9 +198,10 @@ CONTAINS
       DO igroup = 1, SIZE(group)
          CALL pw_zero(group(igroup)%weight)
       END DO
-      IF (cdft_control%atomic_charges) THEN
+      IF (cdft_control%atomic_charges .AND. ASSOCIATED(cdft_control%charge)) THEN
          DO iatom = 1, cdft_control%natoms
-            CALL pw_zero(cdft_control%charge(iatom))
+            IF (ASSOCIATED(cdft_control%charge(iatom)%array)) &
+               CALL pw_zero(cdft_control%charge(iatom))
          END DO
       END IF
       ! Allocate storage for cell adjustment coefficients and needed distance vectors
@@ -1140,7 +1141,7 @@ CONTAINS
          CALL cdft_print_weight_function(qs_env)
 
       ! Print atomic CDFT charges
-      IF (iw > 0 .AND. cdft_control%atomic_charges) THEN
+      IF (iw > 0 .AND. cdft_control%atomic_charges .AND. ALLOCATED(electronic_charge)) THEN
          IF (.NOT. cdft_control%fragment_density) THEN
             IF (dft_control%nspins == 1) THEN
                WRITE (iw, '(/,T3,A)') &

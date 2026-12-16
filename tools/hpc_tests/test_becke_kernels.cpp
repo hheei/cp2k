@@ -596,8 +596,222 @@ int main() {
       std::fprintf(stderr, "FAIL FD force check max_fd_err=%.3e\n", max_fd_err);
       return 1;
     }
-    std::printf("PASS test_becke_kernels (perd XYZ/XY/NONE, adjust/skip/cavity/empty/FD=%.3e)\n",
-                max_fd_err);
+
+    // Streaming atomic charges verification: nspins=1 & nspins=2, adjust/skip/cavity/perd
+    double max_q_err = 0.0;
+    {
+      const int32_t bo_lo_q[3] = {-2, 1, -1};
+      const int32_t bo_hi_q[3] = {5, 6, 4};
+      const int32_t nxq = bo_hi_q[0] - bo_lo_q[0] + 1;
+      const int32_t nyq = bo_hi_q[1] - bo_lo_q[1] + 1;
+      const int32_t nzq = bo_hi_q[2] - bo_lo_q[2] + 1;
+      const size_t ngridq = static_cast<size_t>(nxq) * nyq * nzq;
+      const double drq[3] = {0.35, 0.40, 0.30};
+      const double dvolq = drq[0] * drq[1] * drq[2];
+      const double shiftq[3] = {0.1, -0.2, 0.05};
+      const double cellq[3] = {4.2, 4.0, 3.6};
+      const int32_t natomq = 4;
+      const double coordsq[12] = {0.5, 0.8, 0.2, 1.9, 1.2, 0.9, -0.3, 1.8, -0.1, 1.1, 0.4, 1.1};
+      const double cutoffsq[4] = {2.5, 2.2, 2.8, 2.4};
+      const double aijq[16] = {0.0, 0.12, -0.08, 0.05, -0.12, 0.0, 0.15, -0.04,
+                               0.08, -0.15, 0.0, 0.09, -0.05, 0.04, -0.09, 0.0};
+      const int32_t catomsq[2] = {1, 3};
+      const int32_t goffq[2] = {0, 2};
+      const int32_t gatomsq[2] = {1, 3};
+      const double gcoeffsq[2] = {1.0, -1.0};
+      std::vector<double> rho_aq(ngridq), rho_bq(ngridq), cavq(ngridq);
+      for (size_t i = 0; i < ngridq; ++i) {
+        rho_aq[i] = 0.2 + 0.01 * static_cast<double>(i % 17);
+        rho_bq[i] = 0.15 + 0.007 * static_cast<double>((i * 3) % 19);
+        cavq[i] = (i % 5 == 0) ? 1.0e-7 : 5.0e-3;
+      }
+      const int32_t perds[3][3] = {{1, 1, 1}, {1, 1, 0}, {0, 0, 0}};
+      for (int p = 0; p < 3; ++p) {
+        for (int adjust = 0; adjust <= 1; ++adjust) {
+          for (int should_skip = 0; should_skip <= 1; ++should_skip) {
+            for (int cav_conf = 0; cav_conf <= 1; ++cav_conf) {
+              for (int nspins = 1; nspins <= 2; ++nspins) {
+                std::vector<std::vector<double>> rw(1, std::vector<double>(ngridq, 0.0));
+                std::vector<std::vector<double>> rq(2, std::vector<double>(ngridq, 0.0));
+                std::vector<double> rint(6, 0.0);
+                const double spin_w[2] = {1.0, 1.0};
+                ref_becke_weight_and_force(
+                    natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[p], coordsq,
+                    cutoffsq, adjust, aijq, should_skip, 2, catomsq, 1, goffq, gatomsq,
+                    gcoeffsq, cav_conf, 1.0e-4, cav_conf ? cavq.data() : nullptr,
+                    bo_lo_q[2], bo_hi_q[2], true, false, nspins, rho_aq.data(),
+                    (nspins == 2) ? rho_bq.data() : nullptr, spin_w, rw, rq, rint);
+                std::vector<double> q_out(static_cast<size_t>(nspins) * 2, -99.0);
+                int32_t rc = cp2k_hpc_becke_atomic_charges_streaming(
+                    natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[p], coordsq,
+                    cutoffsq, adjust, aijq, should_skip, 2, catomsq, 1, goffq, gatomsq,
+                    gcoeffsq, cav_conf, 1.0e-4, cav_conf ? cavq.data() : nullptr,
+                    bo_lo_q[2], bo_hi_q[2], nspins, dvolq, rho_aq.data(),
+                    (nspins == 2) ? rho_bq.data() : nullptr, q_out.data());
+                if (rc != 0) {
+                  std::fprintf(stderr, "FAIL streaming charges rc=%d\n", rc);
+                  return 1;
+                }
+                for (int c = 0; c < 2; ++c) {
+                  double ref_qa = 0.0, ref_qb = 0.0;
+                  for (size_t i = 0; i < ngridq; ++i) {
+                    ref_qa += rq[c][i] * rho_aq[i];
+                    if (nspins == 2) ref_qb += rq[c][i] * rho_bq[i];
+                  }
+                  max_q_err = std::max(max_q_err, std::abs(q_out[c] - dvolq * ref_qa));
+                  if (nspins == 2) {
+                    max_q_err = std::max(max_q_err, std::abs(q_out[2 + c] - dvolq * ref_qb));
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      // Edge cases: empty slab, ncatom == 0, empty cavity pointer, invalid args
+      double q_edge[4] = {1.0, 2.0, 3.0, 4.0};
+      const int32_t bo_empty_lo[3] = {0, 0, 5}, bo_empty_hi[3] = {1, 1, 4};
+      if (cp2k_hpc_becke_atomic_charges_streaming(
+              natomq, bo_empty_lo, bo_empty_hi, drq, shiftq, cellq, perds[0], coordsq,
+              cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
+              nullptr, 5, 4, 2, dvolq, nullptr, nullptr, q_edge) != 0 ||
+          q_edge[0] != 0.0 || q_edge[1] != 0.0 || q_edge[2] != 0.0 || q_edge[3] != 0.0) {
+        std::fprintf(stderr, "FAIL streaming empty slab check\n");
+        return 1;
+      }
+      if (cp2k_hpc_becke_atomic_charges_streaming(
+              natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+              cutoffsq, 0, aijq, 0, 0, nullptr, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
+              nullptr, bo_lo_q[2], bo_hi_q[2], 1, dvolq, rho_aq.data(), nullptr, nullptr) != 0) {
+        std::fprintf(stderr, "FAIL streaming ncatom=0 check\n");
+        return 1;
+      }
+      q_edge[0] = 7.0;
+      q_edge[1] = 8.0;
+      if (cp2k_hpc_becke_atomic_charges_streaming(
+              natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+              cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 1, 1.0e-4,
+              nullptr, bo_lo_q[2], bo_hi_q[2], 1, dvolq, rho_aq.data(), nullptr, q_edge) != 0 ||
+          q_edge[0] != 0.0 || q_edge[1] != 0.0) {
+        std::fprintf(stderr, "FAIL streaming empty cavity check\n");
+        return 1;
+      }
+      if (cp2k_hpc_becke_atomic_charges_streaming(
+              natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+              cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
+              nullptr, bo_lo_q[2], bo_hi_q[2], 0, dvolq, rho_aq.data(), nullptr, q_edge) != -1 ||
+          cp2k_hpc_becke_atomic_charges_streaming(
+              natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+              cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
+              nullptr, bo_lo_q[2], bo_hi_q[2], 3, dvolq, rho_aq.data(), nullptr, q_edge) != -1 ||
+          cp2k_hpc_becke_atomic_charges_streaming(
+              natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+              cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
+              nullptr, bo_lo_q[2], bo_hi_q[2], 1, -1.0, rho_aq.data(), nullptr, q_edge) != -1 ||
+          cp2k_hpc_becke_atomic_charges_streaming(
+              natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+              cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
+              nullptr, bo_lo_q[2], bo_hi_q[2], 1, dvolq, nullptr, nullptr, q_edge) != -1 ||
+          cp2k_hpc_becke_atomic_charges_streaming(
+              natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+              cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
+              nullptr, bo_lo_q[2], bo_hi_q[2], 2, dvolq, rho_aq.data(), nullptr, q_edge) != -1 ||
+          cp2k_hpc_becke_atomic_charges_streaming(
+              natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+              cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
+              nullptr, bo_lo_q[2], bo_hi_q[2], 1, dvolq, rho_aq.data(), nullptr, nullptr) != -1) {
+        std::fprintf(stderr, "FAIL streaming invalid-args rc!=-1 check\n");
+        return 1;
+      }
+      if (max_q_err > 1.0e-13) {
+        std::fprintf(stderr, "FAIL streaming charges max_err=%.3e\n", max_q_err);
+        return 1;
+      }
+    }
+
+    // Exact 3-4-5 Pythagorean boundary split test (HeH-cdft-2, (8,0,-8) on bo_lo[0]=-20 & 0)
+    double max_pyth_err = 0.0;
+    {
+      const double dr_p[3] = {1.0, 1.0, 1.0};
+      const double shift_p[3] = {0.0, 0.0, 0.0};
+      const double cell_p[3] = {40.0, 20.0, 20.0};
+      const int32_t perd_p[3] = {1, 1, 1};
+      const double coords_p[6] = {8.0, 0.0, -8.0, 11.0, 4.0, -8.0};
+      const double cutoffs_p[2] = {10.0, 10.0};
+      const double aij_p[4] = {0.0, 0.1, -0.1, 0.0};
+      const int32_t catoms_p[2] = {1, 2};
+      const int32_t goff_p[2] = {0, 2};
+      const int32_t gatoms_p[2] = {1, 2};
+      const double gcoeffs_p[2] = {1.0, -1.0};
+      const double spin_w_p[2] = {1.0, 1.0};
+      const int32_t slab_lo[2] = {-20, 0};
+      const int32_t slab_hi[2] = {-1, 19};
+      for (int s = 0; s < 2; ++s) {
+        const int32_t bo_lo_p[3] = {slab_lo[s], -10, -10};
+        const int32_t bo_hi_p[3] = {slab_hi[s], 9, 9};
+        const size_t ngrid_p = 20u * 20u * 20u;
+        std::vector<double> rho_ap(ngrid_p), rho_bp(ngrid_p);
+        for (size_t i = 0; i < ngrid_p; ++i) {
+          rho_ap[i] = 0.1 + 0.003 * static_cast<double>(i % 23);
+          rho_bp[i] = 0.08 + 0.002 * static_cast<double>(i % 19);
+        }
+        std::vector<std::vector<double>> rw(1, std::vector<double>(ngrid_p, 0.0));
+        std::vector<std::vector<double>> rq(2, std::vector<double>(ngrid_p, 0.0));
+        std::vector<double> rint(6, 0.0);
+        ref_becke_weight_and_force(
+            2, bo_lo_p, bo_hi_p, dr_p, shift_p, cell_p, perd_p, coords_p, cutoffs_p,
+            1, aij_p, 1, 2, catoms_p, 1, goff_p, gatoms_p, gcoeffs_p, 0, 1.0e-4, nullptr,
+            bo_lo_p[2], bo_hi_p[2], true, true, 2, rho_ap.data(), rho_bp.data(),
+            spin_w_p, rw, rq, rint);
+        std::vector<double> cw(ngrid_p), cc0(ngrid_p), cc1(ngrid_p), cf(2 * 3, 0.0), cq(4, 0.0);
+        double *wptrs_p[1] = {cw.data()};
+        double *cptrs_p[2] = {cc0.data(), cc1.data()};
+        if (cp2k_hpc_becke_weight(
+                2, bo_lo_p, bo_hi_p, dr_p, shift_p, cell_p, perd_p, coords_p, cutoffs_p,
+                1, aij_p, 1, 2, catoms_p, 1, goff_p, gatoms_p, gcoeffs_p, 0, 1.0e-4,
+                nullptr, bo_lo_p[2], bo_hi_p[2], 1, wptrs_p, cptrs_p) != 0 ||
+            cp2k_hpc_becke_atomic_charges_streaming(
+                2, bo_lo_p, bo_hi_p, dr_p, shift_p, cell_p, perd_p, coords_p, cutoffs_p,
+                1, aij_p, 1, 2, catoms_p, 1, goff_p, gatoms_p, gcoeffs_p, 0, 1.0e-4,
+                nullptr, bo_lo_p[2], bo_hi_p[2], 2, 1.0, rho_ap.data(), rho_bp.data(),
+                cq.data()) != 0 ||
+            cp2k_hpc_becke_force_streaming(
+                2, bo_lo_p, bo_hi_p, dr_p, shift_p, cell_p, perd_p, coords_p, cutoffs_p,
+                1, aij_p, 1, 2, catoms_p, 1, goff_p, gatoms_p, gcoeffs_p, 0, 1.0e-4,
+                nullptr, bo_lo_p[2], bo_hi_p[2], 2, rho_ap.data(), rho_bp.data(),
+                spin_w_p, cf.data()) != 0) {
+          std::fprintf(stderr, "FAIL Pythagorean split rc!=0 slab=%d\n", s);
+          return 1;
+        }
+        double mw = 0.0, mc = 0.0, mq = 0.0, mf = 0.0;
+        for (size_t i = 0; i < ngrid_p; ++i) {
+          mw = std::max(mw, std::abs(cw[i] - rw[0][i]));
+          mc = std::max(mc, std::abs(cc0[i] - rq[0][i]));
+          mc = std::max(mc, std::abs(cc1[i] - rq[1][i]));
+        }
+        for (int c = 0; c < 2; ++c) {
+          double q0 = 0.0, q1 = 0.0;
+          for (size_t i = 0; i < ngrid_p; ++i) {
+            q0 += rq[c][i] * rho_ap[i];
+            q1 += rq[c][i] * rho_bp[i];
+          }
+          mq = std::max(mq, std::abs(cq[c] - q0) / std::max(1.0, std::abs(q0)));
+          mq = std::max(mq, std::abs(cq[2 + c] - q1) / std::max(1.0, std::abs(q1)));
+        }
+        for (int k = 0; k < 6; ++k) {
+          mf = std::max(mf, std::abs(cf[k] - rint[k]) / std::max(1.0, std::abs(rint[k])));
+        }
+        max_pyth_err = std::max({max_pyth_err, mw, mc, mq, mf});
+      }
+      if (max_pyth_err > 1.0e-13) {
+        std::fprintf(stderr, "FAIL Pythagorean boundary split err=%.3e\n", max_pyth_err);
+        return 1;
+      }
+    }
+    std::printf(
+        "PASS test_becke_kernels (perd XYZ/XY/NONE, adjust/skip/cavity/empty/FD=%.3e/"
+        "streamQ=%.3e/pyth=%.3e)\n",
+        max_fd_err, max_q_err, max_pyth_err);
   }
   return 0;
 }
