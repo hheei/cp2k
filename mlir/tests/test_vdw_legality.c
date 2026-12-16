@@ -924,12 +924,298 @@ static void test_vdw_q0_bin_legality(void) {
          "(ties, q_end, NaN, edge-repair, tails, eo=0, nqs={20,12,25,129})\n");
 }
 
+void cp2k_vdw_transpose_xyz_to_zyx(int nx_loc, int ny, int nz,
+                                   const double *src_xyz, double *dst_zyx);
+void cp2k_vdw_transpose_xyz_sum2_to_zyx(int nx_loc, int ny, int nz,
+                                        const double *src1_xyz,
+                                        const double *src2_xyz,
+                                        double *dst_zyx);
+void cp2k_vdw_transpose_xyz_add_to_zyx(int nx_loc, int ny, int nz,
+                                       const double *src_xyz, double *dst_zyx);
+void cp2k_vdw_transpose_zyx_to_xyz(int nx_loc, int ny, int nz,
+                                   const double *src_zyx, double *dst_xyz);
+void cp2k_vdw_transpose_zyx_add_to_xyz(int nx_loc, int ny, int nz,
+                                       const double *src_zyx, double *dst_xyz);
+void cp2k_vdw_pack_plane_2ch(int num_pe, int ix0, int k_ch, const int *nray_h,
+                             const int *pitch_h, const int *ray_off,
+                             const int *scount, const int *sdispl,
+                             const double _Complex *c_flat,
+                             double _Complex *rr_h);
+void cp2k_vdw_unpack_plane_2ch(int num_pe, int ix0, int k_ch, const int *nray_h,
+                               const int *pitch_h, const int *ray_off,
+                               const int *scount, const int *sdispl,
+                               const double _Complex *rr_h,
+                               double _Complex *c_flat);
+void cp2k_vdw_x_fft_fw_chunk_pe_2ch(int nx, int pitch_loc, int r0, int nb,
+                                    int num_pe, const int *x_cnt,
+                                    const int *x_off, const int *rcount,
+                                    const int *rdispl, void *plan,
+                                    const double _Complex *sbuf_h,
+                                    double _Complex *g_2d_0,
+                                    double _Complex *g_2d_1,
+                                    double _Complex *scratch_a);
+void cp2k_vdw_x_fft_bw_chunk_pe_2ch(int nx, int nray_loc, int pitch_loc, int r0,
+                                    int nb, int num_pe, const int *x_cnt,
+                                    const int *x_off, const int *rcount,
+                                    const int *rdispl, void *plan,
+                                    const double _Complex *g_2d_0,
+                                    const double _Complex *g_2d_1,
+                                    double _Complex *sbuf_h,
+                                    double _Complex *scratch_a,
+                                    double _Complex *scratch_b);
+
+static void test_w3_2a2_transpose_and_2ch(void) {
+  /* 1. Zero-dimension guards (must never dereference pointers) */
+  cp2k_vdw_transpose_xyz_to_zyx(0, 5, 9, NULL, NULL);
+  cp2k_vdw_transpose_xyz_sum2_to_zyx(7, 0, 9, NULL, NULL, NULL);
+  cp2k_vdw_transpose_xyz_add_to_zyx(7, 5, 0, NULL, NULL);
+  cp2k_vdw_transpose_zyx_to_xyz(0, 1, 1, NULL, NULL);
+  cp2k_vdw_transpose_zyx_add_to_xyz(1, 0, 1, NULL, NULL);
+
+  /* 2. All 5 AVX-512 8x8 transpose variants across odd/even/edge dims */
+  const int nxs[] = {1, 7, 13, 34};
+  const int nys[] = {1, 5, 17};
+  const int nzs[] = {1, 9, 25};
+  for (int ix_c = 0; ix_c < 4; ix_c++) {
+    for (int iy_c = 0; iy_c < 3; iy_c++) {
+      for (int iz_c = 0; iz_c < 3; iz_c++) {
+        const int nx = nxs[ix_c], ny = nys[iy_c], nz = nzs[iz_c];
+        const size_t n = (size_t)nx * (size_t)ny * (size_t)nz;
+        double *a_xyz = (double *)malloc(n * sizeof(double));
+        double *b_xyz = (double *)malloc(n * sizeof(double));
+        double *dst_zyx = (double *)malloc(n * sizeof(double));
+        double *dst_xyz = (double *)malloc(n * sizeof(double));
+        if (!a_xyz || !b_xyz || !dst_zyx || !dst_xyz)
+          fail("oom in transpose test");
+
+        for (size_t i = 0; i < n; i++) {
+          a_xyz[i] = sin(0.13 * (double)i + 0.7);
+          b_xyz[i] = cos(0.29 * (double)i - 0.4);
+          dst_zyx[i] = -999.0;
+          dst_xyz[i] = -888.0;
+        }
+
+        /* xyz_to_zyx */
+        cp2k_vdw_transpose_xyz_to_zyx(nx, ny, nz, a_xyz, dst_zyx);
+        for (int ix = 0; ix < nx; ix++)
+          for (int iy = 0; iy < ny; iy++)
+            for (int iz = 0; iz < nz; iz++) {
+              size_t ixyz = ((size_t)iz * (size_t)ny + (size_t)iy) * (size_t)nx +
+                            (size_t)ix;
+              size_t izyx = ((size_t)ix * (size_t)ny + (size_t)iy) * (size_t)nz +
+                            (size_t)iz;
+              if (dst_zyx[izyx] != a_xyz[ixyz])
+                fail("cp2k_vdw_transpose_xyz_to_zyx mismatch");
+            }
+
+        /* xyz_add_to_zyx */
+        cp2k_vdw_transpose_xyz_add_to_zyx(nx, ny, nz, b_xyz, dst_zyx);
+        for (int ix = 0; ix < nx; ix++)
+          for (int iy = 0; iy < ny; iy++)
+            for (int iz = 0; iz < nz; iz++) {
+              size_t ixyz = ((size_t)iz * (size_t)ny + (size_t)iy) * (size_t)nx +
+                            (size_t)ix;
+              size_t izyx = ((size_t)ix * (size_t)ny + (size_t)iy) * (size_t)nz +
+                            (size_t)iz;
+              if (fabs(dst_zyx[izyx] - (a_xyz[ixyz] + b_xyz[ixyz])) > 1e-15)
+                fail("cp2k_vdw_transpose_xyz_add_to_zyx mismatch");
+            }
+
+        /* xyz_sum2_to_zyx */
+        cp2k_vdw_transpose_xyz_sum2_to_zyx(nx, ny, nz, a_xyz, b_xyz, dst_zyx);
+        for (int ix = 0; ix < nx; ix++)
+          for (int iy = 0; iy < ny; iy++)
+            for (int iz = 0; iz < nz; iz++) {
+              size_t ixyz = ((size_t)iz * (size_t)ny + (size_t)iy) * (size_t)nx +
+                            (size_t)ix;
+              size_t izyx = ((size_t)ix * (size_t)ny + (size_t)iy) * (size_t)nz +
+                            (size_t)iz;
+              if (fabs(dst_zyx[izyx] - (a_xyz[ixyz] + b_xyz[ixyz])) > 1e-15)
+                fail("cp2k_vdw_transpose_xyz_sum2_to_zyx mismatch");
+            }
+
+        /* zyx_to_xyz */
+        cp2k_vdw_transpose_zyx_to_xyz(nx, ny, nz, dst_zyx, dst_xyz);
+        for (size_t i = 0; i < n; i++) {
+          if (fabs(dst_xyz[i] - (a_xyz[i] + b_xyz[i])) > 1e-15)
+            fail("cp2k_vdw_transpose_zyx_to_xyz mismatch");
+        }
+
+        /* zyx_add_to_xyz */
+        cp2k_vdw_transpose_zyx_add_to_xyz(nx, ny, nz, dst_zyx, dst_xyz);
+        for (size_t i = 0; i < n; i++) {
+          if (fabs(dst_xyz[i] - 2.0 * (a_xyz[i] + b_xyz[i])) > 1e-14)
+            fail("cp2k_vdw_transpose_zyx_add_to_xyz mismatch");
+        }
+
+        free(a_xyz);
+        free(b_xyz);
+        free(dst_zyx);
+        free(dst_xyz);
+      }
+    }
+  }
+
+  /* 3. cp2k_vdw_pack_plane_2ch + cp2k_vdw_unpack_plane_2ch with pitch > nray */
+  const int num_pe_p = 4;
+  const int nx_loc_p = 5;
+  const int nray_h[4] = {7, 0, 13, 3};
+  const int pitch_h[4] = {8, 0, 16, 8};
+  const int ray_off[4] = {0, 7, 7, 20};
+  const int tot_rays = 23;
+  int scount[4], sdispl[4];
+  int tot_s = 0;
+  for (int ip = 0; ip < num_pe_p; ip++) {
+    scount[ip] = pitch_h[ip] * nx_loc_p;
+    sdispl[ip] = tot_s;
+    tot_s += scount[ip];
+  }
+  double _Complex *c_in0 =
+      (double _Complex *)malloc((size_t)tot_rays * sizeof(double _Complex));
+  double _Complex *c_in1 =
+      (double _Complex *)malloc((size_t)tot_rays * sizeof(double _Complex));
+  double _Complex *c_out0 =
+      (double _Complex *)malloc((size_t)tot_rays * sizeof(double _Complex));
+  double _Complex *c_out1 =
+      (double _Complex *)malloc((size_t)tot_rays * sizeof(double _Complex));
+  double _Complex *rr_h =
+      (double _Complex *)malloc((size_t)(2 * tot_s) * sizeof(double _Complex));
+  for (int i = 0; i < 2 * tot_s; i++)
+    rr_h[i] = NAN + NAN * I;
+
+  for (int ix0 = 0; ix0 < nx_loc_p; ix0++) {
+    for (int r = 0; r < tot_rays; r++) {
+      c_in0[r] = (double)(ix0 * 100 + r) + (double)(r - ix0) * I;
+      c_in1[r] = (double)(-(ix0 * 100 + r + 1)) + (double)(2 * r + ix0) * I;
+    }
+    cp2k_vdw_pack_plane_2ch(num_pe_p, ix0, 0, nray_h, pitch_h, ray_off, scount,
+                            sdispl, c_in0, rr_h);
+    cp2k_vdw_pack_plane_2ch(num_pe_p, ix0, 1, nray_h, pitch_h, ray_off, scount,
+                            sdispl, c_in1, rr_h);
+    for (int r = 0; r < tot_rays; r++) {
+      c_out0[r] = NAN + NAN * I;
+      c_out1[r] = NAN + NAN * I;
+    }
+    cp2k_vdw_unpack_plane_2ch(num_pe_p, ix0, 0, nray_h, pitch_h, ray_off,
+                              scount, sdispl, rr_h, c_out0);
+    cp2k_vdw_unpack_plane_2ch(num_pe_p, ix0, 1, nray_h, pitch_h, ray_off,
+                              scount, sdispl, rr_h, c_out1);
+    for (int r = 0; r < tot_rays; r++) {
+      if (c_out0[r] != c_in0[r] || c_out1[r] != c_in1[r])
+        fail("pack/unpack_plane_2ch round-trip mismatch");
+    }
+    for (int ip = 0; ip < num_pe_p; ip++) {
+      if (nray_h[ip] <= 0)
+        continue;
+      for (int k = 0; k < 2; k++) {
+        size_t base = (size_t)2 * (size_t)sdispl[ip] +
+                      (size_t)k * (size_t)scount[ip] +
+                      (size_t)pitch_h[ip] * (size_t)ix0;
+        for (int p = nray_h[ip]; p < pitch_h[ip]; p++) {
+          if (creal(rr_h[base + (size_t)p]) != 0.0 ||
+              cimag(rr_h[base + (size_t)p]) != 0.0)
+            fail("pack_plane_2ch padding not zeroed");
+        }
+      }
+    }
+  }
+  free(c_in0);
+  free(c_in1);
+  free(c_out0);
+  free(c_out1);
+  free(rr_h);
+
+  /* 4. vdw_transpose_c16 via x_fft_{fw,bw}_chunk_pe_2ch on odd/even dims */
+  const int nbs_t[] = {1, 3, 4, 16};
+  const int xcs_t[] = {1, 5, 13, 34};
+  for (int ib = 0; ib < 4; ib++) {
+    const int nb = nbs_t[ib];
+    const int nray_loc = nb + 3;
+    const int pitch_loc = nray_loc + 2;
+    const int r0 = 3;
+    int x_cnt[4], x_off[4], rcount[4], rdispl[4];
+    int nx_tot = 0;
+    for (int ip = 0; ip < 4; ip++) {
+      x_cnt[ip] = xcs_t[ip];
+      x_off[ip] = nx_tot;
+      rcount[ip] = x_cnt[ip] * pitch_loc;
+      rdispl[ip] = nx_tot * pitch_loc;
+      nx_tot += x_cnt[ip];
+    }
+    const size_t sbuf_n = (size_t)2 * (size_t)nx_tot * (size_t)pitch_loc;
+    double _Complex *sbuf =
+        (double _Complex *)fftw_malloc(sbuf_n * sizeof(double _Complex));
+    double _Complex *sbuf_out =
+        (double _Complex *)fftw_malloc(sbuf_n * sizeof(double _Complex));
+    double _Complex *g0 = (double _Complex *)fftw_malloc(
+        (size_t)nray_loc * (size_t)nx_tot * sizeof(double _Complex));
+    double _Complex *g1 = (double _Complex *)fftw_malloc(
+        (size_t)nray_loc * (size_t)nx_tot * sizeof(double _Complex));
+    double _Complex *sc_a = (double _Complex *)fftw_malloc(
+        (size_t)nb * (size_t)nx_tot * sizeof(double _Complex));
+    double _Complex *sc_b = (double _Complex *)fftw_malloc(
+        (size_t)nb * (size_t)nx_tot * sizeof(double _Complex));
+    for (size_t i = 0; i < sbuf_n; i++) {
+      sbuf[i] = sin(0.11 * (double)i + 0.2) + cos(0.19 * (double)i - 0.5) * I;
+      sbuf_out[i] = NAN + NAN * I;
+    }
+    int n_arr[1] = {nx_tot};
+    fftw_plan p_fw = fftw_plan_many_dft(1, n_arr, nb, (fftw_complex *)sc_a,
+                                        NULL, 1, nx_tot, (fftw_complex *)sc_a,
+                                        NULL, 1, nx_tot, FFTW_FORWARD,
+                                        FFTW_ESTIMATE);
+    fftw_plan p_bw = fftw_plan_many_dft(1, n_arr, nb, (fftw_complex *)sc_b,
+                                        NULL, 1, nx_tot, (fftw_complex *)sc_a,
+                                        NULL, 1, nx_tot, FFTW_BACKWARD,
+                                        FFTW_ESTIMATE);
+    cp2k_vdw_x_fft_fw_chunk_pe_2ch(nx_tot, pitch_loc, r0, nb, 4, x_cnt, x_off,
+                                   rcount, rdispl, p_fw, sbuf, g0, g1, sc_a);
+    cp2k_vdw_x_fft_bw_chunk_pe_2ch(nx_tot, nray_loc, pitch_loc, r0, nb, 4,
+                                   x_cnt, x_off, rcount, rdispl, p_bw, g0, g1,
+                                   sbuf_out, sc_a, sc_b);
+    double max_err = 0.0;
+    for (int ip = 0; ip < 4; ip++) {
+      for (int k = 0; k < 2; k++) {
+        size_t pe_off =
+            (size_t)2 * (size_t)rdispl[ip] + (size_t)k * (size_t)rcount[ip];
+        for (int ix = 0; ix < x_cnt[ip]; ix++) {
+          for (int r = r0; r < r0 + nb; r++) {
+            size_t idx = pe_off + (size_t)ix * (size_t)pitch_loc + (size_t)r;
+            double _Complex rec = sbuf_out[idx] / (double)nx_tot;
+            max_err = fmax(max_err, cabs(rec - sbuf[idx]));
+          }
+          for (int r = nray_loc; r < pitch_loc; r++) {
+            size_t idx = pe_off + (size_t)ix * (size_t)pitch_loc + (size_t)r;
+            if (creal(sbuf_out[idx]) != 0.0 || cimag(sbuf_out[idx]) != 0.0)
+              fail("x_fft_bw_chunk_pe_2ch padding not zeroed");
+          }
+        }
+      }
+    }
+    if (max_err > 1e-12) {
+      fprintf(stderr, "x_fft_2ch round-trip nb=%d err=%.3e\n", nb, max_err);
+      fail("x_fft_chunk_pe_2ch round-trip mismatch");
+    }
+    fftw_destroy_plan(p_fw);
+    fftw_destroy_plan(p_bw);
+    fftw_free(sbuf);
+    fftw_free(sbuf_out);
+    fftw_free(g0);
+    fftw_free(g1);
+    fftw_free(sc_a);
+    fftw_free(sc_b);
+  }
+  printf("PASS [6/6]: W3-2A2 AVX-512 8x8 transposes + pack/unpack_plane_2ch + "
+         "x_fft_{fw,bw}_chunk_pe_2ch\n");
+}
+
 int main(void) {
   test_vdw_energy_half_legality();
   test_vdw_q0_legality();
   test_rtile_fw_gather_div3();
   test_div_hpot_and_bw_pad();
   test_vdw_q0_bin_legality();
+  test_w3_2a2_transpose_and_2ch();
   printf("ALL VDW LEGALITY & ACCURACY TESTS PASSED.\n");
   return 0;
 }

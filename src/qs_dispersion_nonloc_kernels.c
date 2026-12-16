@@ -1282,11 +1282,10 @@ static inline void vdw_transpose_c16(const int nrows, const int ncols,
         int r = 0;
         for (; r <= nr - 4; r += 4) {
           const size_t ro = (size_t)(r0 + r);
-          __m512d x0, x1, x2, x3;
-          memcpy(&x0, src + sc0 + ro, sizeof(x0));
-          memcpy(&x1, src + sc1 + ro, sizeof(x1));
-          memcpy(&x2, src + sc2 + ro, sizeof(x2));
-          memcpy(&x3, src + sc3 + ro, sizeof(x3));
+          const __m512d x0 = _mm512_loadu_pd((const double *)(src + sc0 + ro));
+          const __m512d x1 = _mm512_loadu_pd((const double *)(src + sc1 + ro));
+          const __m512d x2 = _mm512_loadu_pd((const double *)(src + sc2 + ro));
+          const __m512d x3 = _mm512_loadu_pd((const double *)(src + sc3 + ro));
           const __m512d t0 =
               _mm512_shuffle_f64x2(x0, x1, _MM_SHUFFLE(1, 0, 1, 0));
           const __m512d t1 =
@@ -1305,10 +1304,10 @@ static inline void vdw_transpose_c16(const int nrows, const int ncols,
               _mm512_shuffle_f64x2(t1, t3, _MM_SHUFFLE(3, 1, 3, 1));
           const size_t co = (size_t)(c0 + c);
           const size_t dr0 = (size_t)(r0 + r) * dld + co;
-          memcpy(dst + dr0, &y0, sizeof(y0));
-          memcpy(dst + dr0 + dld, &y1, sizeof(y1));
-          memcpy(dst + dr0 + 2U * dld, &y2, sizeof(y2));
-          memcpy(dst + dr0 + 3U * dld, &y3, sizeof(y3));
+          _mm512_storeu_pd((double *)(dst + dr0), y0);
+          _mm512_storeu_pd((double *)(dst + dr0 + dld), y1);
+          _mm512_storeu_pd((double *)(dst + dr0 + 2U * dld), y2);
+          _mm512_storeu_pd((double *)(dst + dr0 + 3U * dld), y3);
         }
         for (; r < nr; r++) {
           const size_t ro = (size_t)(r0 + r);
@@ -1464,6 +1463,40 @@ void cp2k_vdw_x_fft_bw_chunk_pe(
     }
   }
 }
+
+void cp2k_vdw_x_fft_fw_chunk_pe_2ch(
+    const int nx, const int pitch_loc, const int r0, const int nb,
+    const int num_pe, const int *restrict x_cnt, const int *restrict x_off,
+    const int *restrict rcount, const int *restrict rdispl, void *plan,
+    const double _Complex *restrict sbuf_h, double _Complex *restrict g_2d_0,
+    double _Complex *restrict g_2d_1, double _Complex *restrict scratch_a) {
+  if (nx <= 0 || nb <= 0)
+    return;
+  cp2k_vdw_x_fft_fw_chunk_pe(nx, pitch_loc, r0, nb, num_pe, x_cnt, x_off,
+                             rcount, rdispl, 2, 0, plan, sbuf_h, g_2d_0,
+                             scratch_a);
+  cp2k_vdw_x_fft_fw_chunk_pe(nx, pitch_loc, r0, nb, num_pe, x_cnt, x_off,
+                             rcount, rdispl, 2, 1, plan, sbuf_h, g_2d_1,
+                             scratch_a);
+}
+
+void cp2k_vdw_x_fft_bw_chunk_pe_2ch(
+    const int nx, const int nray_loc, const int pitch_loc, const int r0,
+    const int nb, const int num_pe, const int *restrict x_cnt,
+    const int *restrict x_off, const int *restrict rcount,
+    const int *restrict rdispl, void *plan,
+    const double _Complex *restrict g_2d_0,
+    const double _Complex *restrict g_2d_1, double _Complex *restrict sbuf_h,
+    double _Complex *restrict scratch_a, double _Complex *restrict scratch_b) {
+  if (nx <= 0 || nb <= 0)
+    return;
+  cp2k_vdw_x_fft_bw_chunk_pe(nx, nray_loc, pitch_loc, r0, nb, num_pe, x_cnt,
+                             x_off, rcount, rdispl, 2, 0, plan, g_2d_0, sbuf_h,
+                             scratch_a, scratch_b);
+  cp2k_vdw_x_fft_bw_chunk_pe(nx, nray_loc, pitch_loc, r0, nb, num_pe, x_cnt,
+                             x_off, rcount, rdispl, 2, 1, plan, g_2d_1, sbuf_h,
+                             scratch_a, scratch_b);
+}
 #endif
 
 void cp2k_vdw_mul_plane(const int n, const double *restrict a,
@@ -1588,6 +1621,31 @@ void cp2k_vdw_div_hpot_accum_tile(
   }
 }
 
+void cp2k_vdw_pack_plane_2ch(const int num_pe, const int ix0, const int k_ch,
+                             const int *restrict nray_h,
+                             const int *restrict pitch_h,
+                             const int *restrict ray_off,
+                             const int *restrict scount,
+                             const int *restrict sdispl,
+                             const double _Complex *restrict c_flat,
+                             double _Complex *restrict rr_h) {
+  for (int ip = 0; ip < num_pe; ip++) {
+    const int nr = nray_h[ip];
+    if (nr <= 0)
+      continue;
+    const int ph = pitch_h[ip];
+    const size_t base = (size_t)2 * (size_t)sdispl[ip] +
+                        (size_t)k_ch * (size_t)scount[ip] +
+                        (size_t)ph * (size_t)ix0;
+    memcpy(rr_h + base, c_flat + (size_t)ray_off[ip],
+           (size_t)nr * sizeof(double _Complex));
+    if (ph > nr) {
+      memset(rr_h + base + (size_t)nr, 0,
+             (size_t)(ph - nr) * sizeof(double _Complex));
+    }
+  }
+}
+
 void cp2k_vdw_unpack_plane_2ch(const int num_pe, const int ix0, const int k_ch,
                                const int *restrict nray_h,
                                const int *restrict pitch_h,
@@ -1608,6 +1666,238 @@ void cp2k_vdw_unpack_plane_2ch(const int num_pe, const int ix0, const int k_ch,
   }
 }
 
+#if defined(__AVX512F__)
+static inline void vdw_transpose_8x8_pd(__m512d r0, __m512d r1, __m512d r2,
+                                        __m512d r3, __m512d r4, __m512d r5,
+                                        __m512d r6, __m512d r7, __m512d *c0,
+                                        __m512d *c1, __m512d *c2, __m512d *c3,
+                                        __m512d *c4, __m512d *c5, __m512d *c6,
+                                        __m512d *c7) {
+  const __m512d t0 = _mm512_unpacklo_pd(r0, r1);
+  const __m512d t1 = _mm512_unpackhi_pd(r0, r1);
+  const __m512d t2 = _mm512_unpacklo_pd(r2, r3);
+  const __m512d t3 = _mm512_unpackhi_pd(r2, r3);
+  const __m512d t4 = _mm512_unpacklo_pd(r4, r5);
+  const __m512d t5 = _mm512_unpackhi_pd(r4, r5);
+  const __m512d t6 = _mm512_unpacklo_pd(r6, r7);
+  const __m512d t7 = _mm512_unpackhi_pd(r6, r7);
+
+  const __m512d u0 = _mm512_shuffle_f64x2(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m512d u1 = _mm512_shuffle_f64x2(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m512d u2 = _mm512_shuffle_f64x2(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m512d u3 = _mm512_shuffle_f64x2(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m512d u4 = _mm512_shuffle_f64x2(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m512d u5 = _mm512_shuffle_f64x2(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m512d u6 = _mm512_shuffle_f64x2(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m512d u7 = _mm512_shuffle_f64x2(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+  *c0 = _mm512_shuffle_f64x2(u0, u4, _MM_SHUFFLE(2, 0, 2, 0));
+  *c1 = _mm512_shuffle_f64x2(u1, u5, _MM_SHUFFLE(2, 0, 2, 0));
+  *c2 = _mm512_shuffle_f64x2(u0, u4, _MM_SHUFFLE(3, 1, 3, 1));
+  *c3 = _mm512_shuffle_f64x2(u1, u5, _MM_SHUFFLE(3, 1, 3, 1));
+  *c4 = _mm512_shuffle_f64x2(u2, u6, _MM_SHUFFLE(2, 0, 2, 0));
+  *c5 = _mm512_shuffle_f64x2(u3, u7, _MM_SHUFFLE(2, 0, 2, 0));
+  *c6 = _mm512_shuffle_f64x2(u2, u6, _MM_SHUFFLE(3, 1, 3, 1));
+  *c7 = _mm512_shuffle_f64x2(u3, u7, _MM_SHUFFLE(3, 1, 3, 1));
+}
+#endif
+
+static inline void vdw_transpose_2d_f64(const int nrows, const int ncols,
+                                        const double *restrict src,
+                                        const size_t sld, double *restrict dst,
+                                        const size_t dld, const int add_dst) {
+  for (int c0 = 0; c0 < ncols; c0 += 16) {
+    const int nc = (ncols - c0 < 16) ? (ncols - c0) : 16;
+    for (int r0 = 0; r0 < nrows; r0 += 16) {
+      const int nr = (nrows - r0 < 16) ? (nrows - r0) : 16;
+      int c = 0;
+#if defined(__AVX512F__)
+      for (; c <= nc - 8; c += 8) {
+        const size_t sc0 = (size_t)(c0 + c) * sld;
+        int r = 0;
+        for (; r <= nr - 8; r += 8) {
+          const double *sp = src + sc0 + (size_t)(r0 + r);
+          const __m512d v0 = _mm512_loadu_pd(sp);
+          const __m512d v1 = _mm512_loadu_pd(sp + sld);
+          const __m512d v2 = _mm512_loadu_pd(sp + 2U * sld);
+          const __m512d v3 = _mm512_loadu_pd(sp + 3U * sld);
+          const __m512d v4 = _mm512_loadu_pd(sp + 4U * sld);
+          const __m512d v5 = _mm512_loadu_pd(sp + 5U * sld);
+          const __m512d v6 = _mm512_loadu_pd(sp + 6U * sld);
+          const __m512d v7 = _mm512_loadu_pd(sp + 7U * sld);
+          __m512d y0, y1, y2, y3, y4, y5, y6, y7;
+          vdw_transpose_8x8_pd(v0, v1, v2, v3, v4, v5, v6, v7, &y0, &y1, &y2,
+                               &y3, &y4, &y5, &y6, &y7);
+          double *dp = dst + (size_t)(r0 + r) * dld + (size_t)(c0 + c);
+          if (add_dst) {
+            _mm512_storeu_pd(dp, _mm512_add_pd(_mm512_loadu_pd(dp), y0));
+            _mm512_storeu_pd(dp + dld,
+                             _mm512_add_pd(_mm512_loadu_pd(dp + dld), y1));
+            _mm512_storeu_pd(
+                dp + 2U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 2U * dld), y2));
+            _mm512_storeu_pd(
+                dp + 3U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 3U * dld), y3));
+            _mm512_storeu_pd(
+                dp + 4U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 4U * dld), y4));
+            _mm512_storeu_pd(
+                dp + 5U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 5U * dld), y5));
+            _mm512_storeu_pd(
+                dp + 6U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 6U * dld), y6));
+            _mm512_storeu_pd(
+                dp + 7U * dld,
+                _mm512_add_pd(_mm512_loadu_pd(dp + 7U * dld), y7));
+          } else {
+            _mm512_storeu_pd(dp, y0);
+            _mm512_storeu_pd(dp + dld, y1);
+            _mm512_storeu_pd(dp + 2U * dld, y2);
+            _mm512_storeu_pd(dp + 3U * dld, y3);
+            _mm512_storeu_pd(dp + 4U * dld, y4);
+            _mm512_storeu_pd(dp + 5U * dld, y5);
+            _mm512_storeu_pd(dp + 6U * dld, y6);
+            _mm512_storeu_pd(dp + 7U * dld, y7);
+          }
+        }
+        for (; r < nr; r++) {
+          const size_t ro = (size_t)(r0 + r);
+          double *dp = dst + ro * dld + (size_t)(c0 + c);
+          if (add_dst) {
+            for (int k = 0; k < 8; k++)
+              dp[k] += src[sc0 + (size_t)k * sld + ro];
+          } else {
+            for (int k = 0; k < 8; k++)
+              dp[k] = src[sc0 + (size_t)k * sld + ro];
+          }
+        }
+      }
+#endif
+      for (; c < nc; c++) {
+        const size_t sc = (size_t)(c0 + c) * sld;
+        const size_t co = (size_t)(c0 + c);
+        if (add_dst) {
+          for (int r = 0; r < nr; r++) {
+            const size_t ro = (size_t)(r0 + r);
+            dst[ro * dld + co] += src[sc + ro];
+          }
+        } else {
+          for (int r = 0; r < nr; r++) {
+            const size_t ro = (size_t)(r0 + r);
+            dst[ro * dld + co] = src[sc + ro];
+          }
+        }
+      }
+    }
+  }
+}
+
+static inline void vdw_transpose_2d_sum2_f64(
+    const int nrows, const int ncols, const double *restrict src1,
+    const double *restrict src2, const size_t sld, double *restrict dst,
+    const size_t dld) {
+  for (int c0 = 0; c0 < ncols; c0 += 16) {
+    const int nc = (ncols - c0 < 16) ? (ncols - c0) : 16;
+    for (int r0 = 0; r0 < nrows; r0 += 16) {
+      const int nr = (nrows - r0 < 16) ? (nrows - r0) : 16;
+      int c = 0;
+#if defined(__AVX512F__)
+      for (; c <= nc - 8; c += 8) {
+        const size_t sc0 = (size_t)(c0 + c) * sld;
+        int r = 0;
+        for (; r <= nr - 8; r += 8) {
+          const size_t off = sc0 + (size_t)(r0 + r);
+          const double *s1 = src1 + off;
+          const double *s2 = src2 + off;
+          const __m512d v0 =
+              _mm512_add_pd(_mm512_loadu_pd(s1), _mm512_loadu_pd(s2));
+          const __m512d v1 = _mm512_add_pd(_mm512_loadu_pd(s1 + sld),
+                                           _mm512_loadu_pd(s2 + sld));
+          const __m512d v2 = _mm512_add_pd(_mm512_loadu_pd(s1 + 2U * sld),
+                                           _mm512_loadu_pd(s2 + 2U * sld));
+          const __m512d v3 = _mm512_add_pd(_mm512_loadu_pd(s1 + 3U * sld),
+                                           _mm512_loadu_pd(s2 + 3U * sld));
+          const __m512d v4 = _mm512_add_pd(_mm512_loadu_pd(s1 + 4U * sld),
+                                           _mm512_loadu_pd(s2 + 4U * sld));
+          const __m512d v5 = _mm512_add_pd(_mm512_loadu_pd(s1 + 5U * sld),
+                                           _mm512_loadu_pd(s2 + 5U * sld));
+          const __m512d v6 = _mm512_add_pd(_mm512_loadu_pd(s1 + 6U * sld),
+                                           _mm512_loadu_pd(s2 + 6U * sld));
+          const __m512d v7 = _mm512_add_pd(_mm512_loadu_pd(s1 + 7U * sld),
+                                           _mm512_loadu_pd(s2 + 7U * sld));
+          __m512d y0, y1, y2, y3, y4, y5, y6, y7;
+          vdw_transpose_8x8_pd(v0, v1, v2, v3, v4, v5, v6, v7, &y0, &y1, &y2,
+                               &y3, &y4, &y5, &y6, &y7);
+          double *dp = dst + (size_t)(r0 + r) * dld + (size_t)(c0 + c);
+          _mm512_storeu_pd(dp, y0);
+          _mm512_storeu_pd(dp + dld, y1);
+          _mm512_storeu_pd(dp + 2U * dld, y2);
+          _mm512_storeu_pd(dp + 3U * dld, y3);
+          _mm512_storeu_pd(dp + 4U * dld, y4);
+          _mm512_storeu_pd(dp + 5U * dld, y5);
+          _mm512_storeu_pd(dp + 6U * dld, y6);
+          _mm512_storeu_pd(dp + 7U * dld, y7);
+        }
+        for (; r < nr; r++) {
+          const size_t ro = (size_t)(r0 + r);
+          double *dp = dst + ro * dld + (size_t)(c0 + c);
+          for (int k = 0; k < 8; k++) {
+            const size_t idx = sc0 + (size_t)k * sld + ro;
+            dp[k] = src1[idx] + src2[idx];
+          }
+        }
+      }
+#endif
+      for (; c < nc; c++) {
+        const size_t sc = (size_t)(c0 + c) * sld;
+        const size_t co = (size_t)(c0 + c);
+        for (int r = 0; r < nr; r++) {
+          const size_t ro = (size_t)(r0 + r);
+          dst[ro * dld + co] = src1[sc + ro] + src2[sc + ro];
+        }
+      }
+    }
+  }
+}
+
+void cp2k_vdw_transpose_xyz_to_zyx(const int nx_loc, const int ny, const int nz,
+                                   const double *restrict src_xyz,
+                                   double *restrict dst_zyx) {
+  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
+    return;
+  const size_t nxy = (size_t)nx_loc * (size_t)ny;
+  const size_t nyz = (size_t)ny * (size_t)nz;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
+#endif
+  for (int iy = 0; iy < ny; iy++) {
+    vdw_transpose_2d_f64(nx_loc, nz, src_xyz + (size_t)iy * (size_t)nx_loc, nxy,
+                         dst_zyx + (size_t)iy * (size_t)nz, nyz, 0);
+  }
+}
+
+void cp2k_vdw_transpose_xyz_sum2_to_zyx(const int nx_loc, const int ny,
+                                        const int nz,
+                                        const double *restrict src1_xyz,
+                                        const double *restrict src2_xyz,
+                                        double *restrict dst_zyx) {
+  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
+    return;
+  const size_t nxy = (size_t)nx_loc * (size_t)ny;
+  const size_t nyz = (size_t)ny * (size_t)nz;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
+#endif
+  for (int iy = 0; iy < ny; iy++) {
+    vdw_transpose_2d_sum2_f64(nx_loc, nz,
+                              src1_xyz + (size_t)iy * (size_t)nx_loc,
+                              src2_xyz + (size_t)iy * (size_t)nx_loc, nxy,
+                              dst_zyx + (size_t)iy * (size_t)nz, nyz);
+  }
+}
+
 void cp2k_vdw_transpose_xyz_add_to_zyx(const int nx_loc, const int ny,
                                        const int nz,
                                        const double *restrict src_xyz,
@@ -1616,22 +1906,45 @@ void cp2k_vdw_transpose_xyz_add_to_zyx(const int nx_loc, const int ny,
     return;
   const size_t nxy = (size_t)nx_loc * (size_t)ny;
   const size_t nyz = (size_t)ny * (size_t)nz;
+#if defined(_OPENMP)
 #pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
+#endif
   for (int iy = 0; iy < ny; iy++) {
-    for (int iz0 = 0; iz0 < nz; iz0 += 16) {
-      const int iz_hi = (iz0 + 16 < nz) ? (iz0 + 16) : nz;
-      for (int ix0 = 0; ix0 < nx_loc; ix0 += 16) {
-        const int ix_hi = (ix0 + 16 < nx_loc) ? (ix0 + 16) : nx_loc;
-        for (int iz = iz0; iz < iz_hi; iz++) {
-          const double *restrict s =
-              src_xyz + (size_t)iz * nxy + (size_t)iy * (size_t)nx_loc;
-          for (int ix = ix0; ix < ix_hi; ix++) {
-            dst_zyx[(size_t)ix * nyz + (size_t)iy * (size_t)nz + (size_t)iz] +=
-                s[ix];
-          }
-        }
-      }
-    }
+    vdw_transpose_2d_f64(nx_loc, nz, src_xyz + (size_t)iy * (size_t)nx_loc, nxy,
+                         dst_zyx + (size_t)iy * (size_t)nz, nyz, 1);
+  }
+}
+
+void cp2k_vdw_transpose_zyx_to_xyz(const int nx_loc, const int ny, const int nz,
+                                   const double *restrict src_zyx,
+                                   double *restrict dst_xyz) {
+  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
+    return;
+  const size_t nxy = (size_t)nx_loc * (size_t)ny;
+  const size_t nyz = (size_t)ny * (size_t)nz;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
+#endif
+  for (int iy = 0; iy < ny; iy++) {
+    vdw_transpose_2d_f64(nz, nx_loc, src_zyx + (size_t)iy * (size_t)nz, nyz,
+                         dst_xyz + (size_t)iy * (size_t)nx_loc, nxy, 0);
+  }
+}
+
+void cp2k_vdw_transpose_zyx_add_to_xyz(const int nx_loc, const int ny,
+                                       const int nz,
+                                       const double *restrict src_zyx,
+                                       double *restrict dst_xyz) {
+  if (nx_loc <= 0 || ny <= 0 || nz <= 0)
+    return;
+  const size_t nxy = (size_t)nx_loc * (size_t)ny;
+  const size_t nyz = (size_t)ny * (size_t)nz;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if ((size_t)nx_loc * nyz >= 16384U)
+#endif
+  for (int iy = 0; iy < ny; iy++) {
+    vdw_transpose_2d_f64(nz, nx_loc, src_zyx + (size_t)iy * (size_t)nz, nyz,
+                         dst_xyz + (size_t)iy * (size_t)nx_loc, nxy, 1);
   }
 }
 
