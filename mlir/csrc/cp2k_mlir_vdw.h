@@ -21,6 +21,7 @@ int32_t cp2k_mlir_vdw_is_enabled(void);
 int32_t cp2k_mlir_vdw_get_persist_ws(void);
 int32_t cp2k_mlir_vdw_get_persist_thetas(void);
 int32_t cp2k_mlir_vdw_get_batch(void);
+int32_t cp2k_mlir_vdw_get_q0_bin(void);
 
 /* MLIR-backed get_q0_on_grid_vdw (Dion eqs. 11-12, Soler eq. 5) with 64-pt
  * vacuum fast-path and exact scalar boundary fixup (0.00 ULP parity). */
@@ -28,6 +29,17 @@ void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
                       double epsr, const double *rho, const double *gx,
                       const double *gy, const double *gz, double *q0,
                       double *dq0_drho, double *dq0_dgradrho);
+
+/* Single-pass L1-tiled q0 + forward/backward int8 spline-bin computation.
+ * When compute_bw == 0 (energy_only), dq0_drho, dq0_dgradrho, and bin8_bw are
+ * not dereferenced. Supports 2 <= nqs <= 128 (MLIR tile64 fast-path for
+ * nqs == 20, exact scalar fallback otherwise). */
+void cp2k_mlir_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
+                          double q_cut, double q_min, double Z_ab, double epsr,
+                          const double *q_mesh, const double *rho,
+                          const double *gx, const double *gy, const double *gz,
+                          double *q0, double *dq0_drho, double *dq0_dgradrho,
+                          int8_t *bin8_fw, int8_t *bin8_bw);
 
 /* Fused reciprocal-space contraction vdW_energy_half (Fortran ISO_C_BINDING).
  * Return status: 0=ok, 1=unsupported dims, 2=|G| out of bounds, 3=alloc fail.

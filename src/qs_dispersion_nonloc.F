@@ -380,6 +380,22 @@ MODULE qs_dispersion_nonloc
          IMPORT :: C_INT32_T
          INTEGER(KIND=C_INT32_T)                            :: v
       END FUNCTION cp2k_mlir_vdw_get_batch
+      FUNCTION cp2k_mlir_vdw_get_q0_bin() RESULT(v) &
+         BIND(C, name="cp2k_mlir_vdw_get_q0_bin")
+         IMPORT :: C_INT32_T
+         INTEGER(KIND=C_INT32_T)                            :: v
+      END FUNCTION cp2k_mlir_vdw_get_q0_bin
+      SUBROUTINE cp2k_mlir_vdw_q0_bin(n, nqs, compute_bw, q_cut, q_min, Z_ab, epsr_c, q_mesh, &
+                                      rho, gx, gy, gz, q0, dq0_drho, dq0_dgradrho, bin8_fw, &
+                                      bin8_bw) &
+         BIND(C, name="cp2k_mlir_vdw_q0_bin")
+         IMPORT :: C_DOUBLE, C_INT32_T, C_INT8_T
+         INTEGER(KIND=C_INT32_T), VALUE                     :: n, nqs, compute_bw
+         REAL(KIND=C_DOUBLE), VALUE                         :: q_cut, q_min, Z_ab, epsr_c
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, rho, gx, gy, gz
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: q0, dq0_drho, dq0_dgradrho
+         INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(OUT)  :: bin8_fw, bin8_bw
+      END SUBROUTINE cp2k_mlir_vdw_q0_bin
       SUBROUTINE cp2k_mlir_vdw_rtile_fw_gather(nx, nrt, it, bcur, r_tile, sbuf_ri, tmp_a_ri) &
          BIND(C, name="cp2k_mlir_vdw_rtile_fw_gather")
          IMPORT :: C_INT32_T, C_PTR
@@ -2076,7 +2092,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: q0_t, rho_t
-      INTEGER(int_4), CONTIGUOUS, DIMENSION(:, :, :), &
+      INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: spline_bin_t
       INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
          DIMENSION(:, :, :), INTENT(IN)                  :: spline_bin8_t
@@ -2105,6 +2121,7 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       use_bin8 = ALLOCATED(spline_bin8_t)
+      CPASSERT(use_bin8 .OR. ALLOCATED(spline_bin_t))
       nx_loc = plan%nx_loc
       ny = plan%ny
       nz = plan%nz
@@ -2195,7 +2212,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: q0_t, dq0_drho_t, dq0_dgradrho_t
-      INTEGER(int_4), CONTIGUOUS, DIMENSION(:, :, :), &
+      INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: spline_bin_t
       INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
          DIMENSION(:, :, :), INTENT(IN)                  :: spline_bin8_t
@@ -2226,6 +2243,7 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       use_bin8 = ALLOCATED(spline_bin8_t)
+      CPASSERT(use_bin8 .OR. ALLOCATED(spline_bin_t))
       nx_loc = plan%nx_loc
       ny = plan%ny
       nz = plan%nz
@@ -2445,7 +2463,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: q0_t, rho_t
-      INTEGER(int_4), CONTIGUOUS, DIMENSION(:, :, :), &
+      INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: spline_bin_t
       INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
          DIMENSION(:, :, :), INTENT(IN)                  :: spline_bin8_t
@@ -2474,6 +2492,7 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       use_bin8 = ALLOCATED(spline_bin8_t)
+      CPASSERT(use_bin8 .OR. ALLOCATED(spline_bin_t))
       nx_loc = plan%nx_loc
       ny = plan%ny
       nz = plan%nz
@@ -2586,7 +2605,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: d2y_dx2
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: q0_t, dq0_drho_t, dq0_dgradrho_t
-      INTEGER(int_4), CONTIGUOUS, DIMENSION(:, :, :), &
+      INTEGER(int_4), ALLOCATABLE, DIMENSION(:, :, :), &
          INTENT(IN)                                      :: spline_bin_t
       INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
          DIMENSION(:, :, :), INTENT(IN)                  :: spline_bin8_t
@@ -2617,6 +2636,7 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       use_bin8 = ALLOCATED(spline_bin8_t)
+      CPASSERT(use_bin8 .OR. ALLOCATED(spline_bin_t))
       nx_loc = plan%nx_loc
       ny = plan%ny
       nz = plan%nz
@@ -4272,11 +4292,12 @@ CONTAINS
 !> \param energy_only whether potential-only slabs can be skipped
 !> \param need_thetas whether to ensure ws_thetas_h is currently allocated
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_ws_ensure(plan, dispersion_env, batch_cfg, energy_only, need_thetas)
+   SUBROUTINE vdw_r2c_ws_ensure(plan, dispersion_env, batch_cfg, energy_only, need_thetas, &
+                                use_q0_bin)
       TYPE(vdw_r2c_plan_type), INTENT(INOUT)             :: plan
       TYPE(qs_dispersion_type), INTENT(IN)               :: dispersion_env
       INTEGER, INTENT(IN)                                :: batch_cfg
-      LOGICAL, INTENT(IN)                                :: energy_only, need_thetas
+      LOGICAL, INTENT(IN)                                :: energy_only, need_thetas, use_q0_bin
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_ws_ensure'
 
@@ -4301,10 +4322,15 @@ CONTAINS
          ALLOCATE (plan%ws_slab_a(nz, ny, nx_loc))
          ALLOCATE (plan%ws_drho_t(nz, ny, nx_loc, 3))
          ALLOCATE (plan%ws_q0_t(nz, ny, nx_loc))
+      END IF
+      IF ((.NOT. use_q0_bin) .AND. (.NOT. ALLOCATED(plan%ws_spline_bin_t))) THEN
          ALLOCATE (plan%ws_spline_bin_t(nz, ny, nx_loc))
       END IF
       IF (batch_cfg == 2 .AND. nqs <= 128 .AND. (.NOT. ALLOCATED(plan%ws_spline_bin8_t))) THEN
          ALLOCATE (plan%ws_spline_bin8_t(nz, ny, nx_loc))
+      END IF
+      IF (use_q0_bin .AND. (.NOT. energy_only) .AND. (.NOT. ALLOCATED(plan%ws_spline_bin8_bw_t))) THEN
+         ALLOCATE (plan%ws_spline_bin8_bw_t(nz, ny, nx_loc))
       END IF
       IF (.NOT. energy_only .AND. .NOT. ALLOCATED(plan%ws_dq0_drho_t)) THEN
          ALLOCATE (plan%ws_dq0_drho_t(nz, ny, nx_loc))
@@ -4759,17 +4785,21 @@ CONTAINS
       TYPE(cp_3d_r_cp_type), DIMENSION(3), INTENT(IN), &
          OPTIONAL                                        :: xc_flux_a, xc_flux_b
 
-      INTEGER                                            :: batch_cfg, i, ix, np, nqs, nx_loc, ny, &
-                                                            nz
+      INTEGER, PARAMETER                                 :: q0_chunk_size = 4096
+
+      INTEGER                                            :: batch_cfg, chunk_len, i, i_end, &
+                                                            i_grid, ix, np, nqs, nx_loc, ny, nz
       INTEGER(KIND=int_8)                                :: max_int4
-      INTEGER, DIMENSION(2)                              :: cfg_flags
+      INTEGER, DIMENSION(3)                              :: cfg_flags
       INTEGER(int_4), CONTIGUOUS, DIMENSION(:), POINTER  :: spline_bin_t1d
       INTEGER(KIND=C_INT8_T), CONTIGUOUS, DIMENSION(:), &
-         POINTER                                         :: spline_bin8_t1d
+         POINTER                                         :: spline_bin8_bw_t1d, spline_bin8_t1d
+      INTEGER(KIND=C_INT8_T), DIMENSION(1)               :: dummy_i8
       INTEGER(KIND=C_INT8_T), ALLOCATABLE, &
          DIMENSION(:, :, :)                              :: empty_bin8
-      LOGICAL                                            :: persist_thetas
-      REAL(KIND=dp)                                      :: Ec_nl
+      LOGICAL                                            :: persist_thetas, use_q0_bin
+      REAL(KIND=C_DOUBLE), DIMENSION(1)                  :: dummy_dp
+      REAL(KIND=dp)                                      :: Ec_nl, Z_ab
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: dq0_dgradrho_t1d, dq0_drho_t1d, q0_t1d, &
                                                             rho_t1d
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
@@ -4794,42 +4824,107 @@ CONTAINS
             batch_cfg = 1
          END IF
       END IF
+      use_q0_bin = (batch_cfg == 2 .AND. nqs >= 2 .AND. nqs <= 128 .AND. &
+                    (cp2k_mlir_vdw_get_q0_bin() /= 0_C_INT32_T) .AND. &
+                    (dispersion_env%nl_type == vdw_nl_DRSLL .OR. &
+                     dispersion_env%nl_type == vdw_nl_LMKLL))
       ! Agree across all MPI ranks
-      cfg_flags = [batch_cfg, MERGE(1, 0, persist_thetas)]
+      cfg_flags = [batch_cfg, MERGE(1, 0, persist_thetas), MERGE(1, 0, use_q0_bin)]
       CALL grid%para%group%min(cfg_flags)
       batch_cfg = cfg_flags(1)
       persist_thetas = (cfg_flags(2) == 1)
+      use_q0_bin = (cfg_flags(3) == 1) .AND. (batch_cfg == 2)
 
       CALL vdw_r2c_ws_ensure(dispersion_env%r2c_plan, dispersion_env, batch_cfg, &
-                             energy_only, need_thetas=.TRUE.)
+                             energy_only, need_thetas=.TRUE., use_q0_bin=use_q0_bin)
 
       ! Stage 1: Transpose density & gradient directly into persistent slabs (ws_slab_a = rho_t)
       CALL vdw_r2c_prepare_rho_drho(rho_r, rho_g, pw_pool, use_direct_rho_r, have_drho, &
                                     nx_loc, ny, nz, dispersion_env%r2c_plan%ws_slab_a, &
                                     dispersion_env%r2c_plan%ws_drho_t, drho_tot=drho_tot)
 
-      ! Stage 2-3: q0 (and dq0 derivatives) + forward spline intervals directly into persistent slabs
+      ! Stage 2-3: q0 (and dq0 derivatives) + forward/backward spline intervals directly into persistent slabs
       IF (np > 0) THEN
          rho_t1d(1:np) => dispersion_env%r2c_plan%ws_slab_a
          drho_t2d(1:np, 1:3) => dispersion_env%r2c_plan%ws_drho_t
          q0_t1d(1:np) => dispersion_env%r2c_plan%ws_q0_t
-         IF (energy_only) THEN
-            CALL get_q0_on_grid_eo_vdw(rho_t1d, drho_t2d, q0_t1d, dispersion_env)
-         ELSE
-            dq0_drho_t1d(1:np) => dispersion_env%r2c_plan%ws_dq0_drho_t
-            dq0_dgradrho_t1d(1:np) => dispersion_env%r2c_plan%ws_dq0_dgradrho_t
-            CALL get_q0_on_grid_vdw(rho_t1d, drho_t2d, q0_t1d, dq0_drho_t1d, dq0_dgradrho_t1d, &
-                                    dispersion_env)
-            NULLIFY (dq0_drho_t1d, dq0_dgradrho_t1d)
-         END IF
-         spline_bin_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin_t
-         CALL spline_intervals(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d)
-         IF (batch_cfg == 2 .AND. ALLOCATED(dispersion_env%r2c_plan%ws_spline_bin8_t)) THEN
+         IF (use_q0_bin) THEN
+            SELECT CASE (dispersion_env%nl_type)
+            CASE (vdw_nl_DRSLL)
+               Z_ab = -0.8491_dp
+            CASE (vdw_nl_LMKLL)
+               Z_ab = -1.887_dp
+            CASE DEFAULT
+               CPABORT("Unknown vdW-DF functional")
+            END SELECT
             spline_bin8_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin8_t
-            CALL spline_bins8_forward(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d, spline_bin8_t1d)
-            NULLIFY (spline_bin8_t1d)
+            IF (energy_only) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) NUM_THREADS(dispersion_env%r2c_plan%nthreads) &
+!$OMP             SCHEDULE(DYNAMIC, 1) &
+!$OMP             SHARED(np, nqs, dispersion_env, Z_ab, rho_t1d, drho_t2d, q0_t1d, &
+!$OMP                    spline_bin8_t1d) &
+!$OMP             PRIVATE(i_grid, i_end, chunk_len, dummy_dp, dummy_i8)
+               DO i_grid = 1, np, q0_chunk_size
+                  chunk_len = MIN(q0_chunk_size, np - i_grid + 1)
+                  i_end = i_grid + chunk_len - 1
+                  CALL cp2k_mlir_vdw_q0_bin(INT(chunk_len, KIND=C_INT32_T), &
+                                            INT(nqs, KIND=C_INT32_T), 0_C_INT32_T, &
+                                            dispersion_env%q_cut, dispersion_env%q_min, &
+                                            Z_ab, epsr, dispersion_env%q_mesh, &
+                                            rho_t1d(i_grid:i_end), drho_t2d(i_grid:i_end, 1), &
+                                            drho_t2d(i_grid:i_end, 2), drho_t2d(i_grid:i_end, 3), &
+                                            q0_t1d(i_grid:i_end), dummy_dp, dummy_dp, &
+                                            spline_bin8_t1d(i_grid:i_end), dummy_i8)
+               END DO
+!$OMP END PARALLEL DO
+            ELSE
+               dq0_drho_t1d(1:np) => dispersion_env%r2c_plan%ws_dq0_drho_t
+               dq0_dgradrho_t1d(1:np) => dispersion_env%r2c_plan%ws_dq0_dgradrho_t
+               spline_bin8_bw_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin8_bw_t
+!$OMP PARALLEL DO DEFAULT(NONE) NUM_THREADS(dispersion_env%r2c_plan%nthreads) &
+!$OMP             SCHEDULE(DYNAMIC, 1) &
+!$OMP             SHARED(np, nqs, dispersion_env, Z_ab, rho_t1d, drho_t2d, q0_t1d, &
+!$OMP                    dq0_drho_t1d, dq0_dgradrho_t1d, spline_bin8_t1d, &
+!$OMP                    spline_bin8_bw_t1d) &
+!$OMP             PRIVATE(i_grid, i_end, chunk_len)
+               DO i_grid = 1, np, q0_chunk_size
+                  chunk_len = MIN(q0_chunk_size, np - i_grid + 1)
+                  i_end = i_grid + chunk_len - 1
+                  CALL cp2k_mlir_vdw_q0_bin(INT(chunk_len, KIND=C_INT32_T), &
+                                            INT(nqs, KIND=C_INT32_T), 1_C_INT32_T, &
+                                            dispersion_env%q_cut, dispersion_env%q_min, &
+                                            Z_ab, epsr, dispersion_env%q_mesh, &
+                                            rho_t1d(i_grid:i_end), drho_t2d(i_grid:i_end, 1), &
+                                            drho_t2d(i_grid:i_end, 2), drho_t2d(i_grid:i_end, 3), &
+                                            q0_t1d(i_grid:i_end), dq0_drho_t1d(i_grid:i_end), &
+                                            dq0_dgradrho_t1d(i_grid:i_end), &
+                                            spline_bin8_t1d(i_grid:i_end), &
+                                            spline_bin8_bw_t1d(i_grid:i_end))
+               END DO
+!$OMP END PARALLEL DO
+               NULLIFY (dq0_drho_t1d, dq0_dgradrho_t1d, spline_bin8_bw_t1d)
+            END IF
+            NULLIFY (rho_t1d, drho_t2d, q0_t1d, spline_bin8_t1d)
+         ELSE
+            IF (energy_only) THEN
+               CALL get_q0_on_grid_eo_vdw(rho_t1d, drho_t2d, q0_t1d, dispersion_env)
+            ELSE
+               dq0_drho_t1d(1:np) => dispersion_env%r2c_plan%ws_dq0_drho_t
+               dq0_dgradrho_t1d(1:np) => dispersion_env%r2c_plan%ws_dq0_dgradrho_t
+               CALL get_q0_on_grid_vdw(rho_t1d, drho_t2d, q0_t1d, dq0_drho_t1d, dq0_dgradrho_t1d, &
+                                       dispersion_env)
+               NULLIFY (dq0_drho_t1d, dq0_dgradrho_t1d)
+            END IF
+            spline_bin_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin_t
+            CALL spline_intervals(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d)
+            IF (batch_cfg == 2 .AND. ALLOCATED(dispersion_env%r2c_plan%ws_spline_bin8_t)) THEN
+               spline_bin8_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin8_t
+               CALL spline_bins8_forward(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d, &
+                                         spline_bin8_t1d)
+               NULLIFY (spline_bin8_t1d)
+            END IF
+            NULLIFY (rho_t1d, drho_t2d, q0_t1d, spline_bin_t1d)
          END IF
-         NULLIFY (rho_t1d, drho_t2d, q0_t1d, spline_bin_t1d)
       END IF
 
       ! Stage 4: Forward sweep (B=2 Hybrid K=2 + PersistWS, or B=1 fallback)
@@ -4871,7 +4966,7 @@ CONTAINS
 
       ! Stage 6-8: Backward sweep + zero-alloc div_hpot + transpose_add into vxc_rho
       IF (.NOT. energy_only) THEN
-         IF (np > 0) THEN
+         IF (np > 0 .AND. (.NOT. use_q0_bin)) THEN
             q0_t1d(1:np) => dispersion_env%r2c_plan%ws_q0_t
             spline_bin_t1d(1:np) => dispersion_env%r2c_plan%ws_spline_bin_t
             CALL spline_intervals_backward(dispersion_env%q_mesh, q0_t1d, spline_bin_t1d)
@@ -4897,28 +4992,55 @@ CONTAINS
          IF (batch_cfg == 2) THEN
             DO i = 1, nqs, 2
                IF (i + 1 <= nqs) THEN
-                  CALL vdw_r2c_bw_2ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                      dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                      dispersion_env%r2c_plan%ws_dq0_drho_t, &
-                                      dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
-                                      dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                      dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
-                                      dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                      dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 1), &
-                                      dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
-                                      dispersion_env%r2c_plan%ws_pbuf, &
-                                      dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
+                  IF (use_q0_bin) THEN
+                     CALL vdw_r2c_bw_2ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
+                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
+                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
+                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
+                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
+                                         dispersion_env%r2c_plan%ws_spline_bin8_bw_t, i, &
+                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
+                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 1), &
+                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
+                                         dispersion_env%r2c_plan%ws_pbuf, &
+                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
+                  ELSE
+                     CALL vdw_r2c_bw_2ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
+                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
+                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
+                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
+                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
+                                         dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
+                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
+                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i + 1), &
+                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
+                                         dispersion_env%r2c_plan%ws_pbuf, &
+                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
+                  END IF
                ELSE
-                  CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
-                                      dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
-                                      dispersion_env%r2c_plan%ws_dq0_drho_t, &
-                                      dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
-                                      dispersion_env%r2c_plan%ws_spline_bin_t, &
-                                      dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
-                                      dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
-                                      dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
-                                      dispersion_env%r2c_plan%ws_pbuf, &
-                                      dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
+                  IF (use_q0_bin) THEN
+                     CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
+                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
+                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
+                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
+                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
+                                         dispersion_env%r2c_plan%ws_spline_bin8_bw_t, i, &
+                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
+                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
+                                         dispersion_env%r2c_plan%ws_pbuf, &
+                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
+                  ELSE
+                     CALL vdw_r2c_bw_1ch(dispersion_env%r2c_plan, dispersion_env%q_mesh, &
+                                         dispersion_env%d2y_dx2, dispersion_env%r2c_plan%ws_q0_t, &
+                                         dispersion_env%r2c_plan%ws_dq0_drho_t, &
+                                         dispersion_env%r2c_plan%ws_dq0_dgradrho_t, &
+                                         dispersion_env%r2c_plan%ws_spline_bin_t, &
+                                         dispersion_env%r2c_plan%ws_spline_bin8_t, i, &
+                                         dispersion_env%r2c_plan%ws_thetas_h(:, :, i), &
+                                         dispersion_env%r2c_plan%ws_sbuf_h, dispersion_env%r2c_plan%ws_rr_h, &
+                                         dispersion_env%r2c_plan%ws_pbuf, &
+                                         dispersion_env%r2c_plan%ws_slab_a, dispersion_env%r2c_plan%ws_hpot_t)
+                  END IF
                END IF
             END DO
          ELSE

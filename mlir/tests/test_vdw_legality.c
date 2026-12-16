@@ -6,6 +6,7 @@
 /*       |a|>=1e24, q_min clamp, DRSLL & LMKLL, non-multiple-of-64 tails)     */
 /*    3. Ray-tiled 3-dir fw_gather + FFTW3 unit-stride plan (div_hpot path)   */
 /*----------------------------------------------------------------------------*/
+#include "cp2k_mlir_kernels_abi.h"
 #include "cp2k_mlir_vdw.h"
 
 #include <fftw3.h>
@@ -730,9 +731,197 @@ static void test_div_hpot_and_bw_pad(void) {
   fftw_free(sc_a);
   fftw_free(sc_b);
   fftw_free(ref_out);
-  printf("PASS [4/4]: div_hpot C17 kernels (accum=%.3e) + bw_chunk_pe fused "
+  printf("PASS [4/5]: div_hpot C17 kernels (accum=%.3e) + bw_chunk_pe fused "
          "pad-zero (bw=%.3e)\n",
          accum_err, bw_err);
+}
+
+/* Exact Fortran binary-search reference for spline_intervals + bin8 */
+static int8_t ref_bin8_fw(int32_t nqs, const double *x, double q0) {
+  int32_t lo = 1, hi = nqs;
+  while (hi - lo > 1) {
+    int32_t mid = (lo + hi) / 2;
+    if (x[mid - 1] < q0)
+      lo = mid;
+    else
+      hi = mid;
+  }
+  if (q0 == x[nqs - 1] && lo == nqs - 1)
+    return (int8_t)-1;
+  return (int8_t)lo;
+}
+
+static int8_t ref_bin8_bw(int32_t nqs, const double *x, double q0, double dr,
+                          double dg) {
+  int32_t lo = 1, hi = nqs;
+  while (hi - lo > 1) {
+    int32_t mid = (lo + hi) / 2;
+    if (x[mid - 1] > q0)
+      hi = mid;
+    else
+      lo = mid;
+  }
+  if (q0 == x[nqs - 1] && lo == nqs - 1 && dr == 0.0 && dg == 0.0)
+    return (int8_t)-1;
+  return (int8_t)lo;
+}
+
+static void test_vdw_q0_bin_legality(void) {
+  /* 1. Direct MLIR vdw_bin8_nqs20_tile64 test: exact knot ties, q_end zero vs
+   * nonzero derivatives, NaN, out-of-range, and interior points. */
+  double qm20[NQS];
+  for (int k = 0; k < NQS; k++)
+    qm20[k] = 5.0 * pow((double)k / (double)(NQS - 1), 1.5);
+  qm20[0] = 0.0;
+  qm20[NQS - 1] = 5.0;
+
+  double t_q0[64], t_dr[64], t_dg[64];
+  int8_t t_fw[64], t_bw[64];
+  for (int i = 0; i < 64; i++) {
+    t_dr[i] = 0.0;
+    t_dg[i] = 0.0;
+    if (i < NQS) {
+      t_q0[i] = qm20[i]; /* exact knot ties */
+    } else if (i == 20) {
+      t_q0[i] = qm20[NQS - 1];
+      t_dr[i] = 1e-16; /* q_end with nonzero dr -> fw=-1, bw=19 */
+    } else if (i == 21) {
+      t_q0[i] = qm20[NQS - 1];
+      t_dg[i] = -1e-16; /* q_end with nonzero dg -> fw=-1, bw=19 */
+    } else if (i == 22) {
+      t_q0[i] = NAN; /* NaN -> fw=1, bw=19 */
+    } else if (i == 23) {
+      t_q0[i] = -1.0; /* below qm20[0] -> fw=1, bw=1 */
+    } else if (i == 24) {
+      t_q0[i] = 7.5; /* above qm20[19] -> fw=19, bw=19 */
+    } else {
+      int seg = (i - 25) % (NQS - 1);
+      double frac = 0.1 + 0.8 * ((double)((i - 25) / (NQS - 1) + 1) / 4.0);
+      t_q0[i] = qm20[seg] + frac * (qm20[seg + 1] - qm20[seg]);
+      t_dr[i] = (i & 1) ? 0.25 : 0.0;
+    }
+  }
+  vdw_bin8_nqs20_tile64(qm20, t_q0, t_dr, t_dg, t_fw, t_bw);
+  for (int i = 0; i < 64; i++) {
+    int8_t e_fw = ref_bin8_fw(NQS, qm20, t_q0[i]);
+    int8_t e_bw = ref_bin8_bw(NQS, qm20, t_q0[i], t_dr[i], t_dg[i]);
+    if (t_fw[i] != e_fw || t_bw[i] != e_bw) {
+      fprintf(stderr, "bin8 tile64 lane %d q0=%.17g: got (%d,%d) ref (%d,%d)\n",
+              i, t_q0[i], (int)t_fw[i], (int)t_bw[i], (int)e_fw, (int)e_bw);
+      fail("vdw_bin8_nqs20_tile64 mismatch");
+    }
+  }
+
+  /* 2. Full cp2k_mlir_vdw_q0_bin across nqs={20,12,25}, tails, vacuum,
+   * edge-repair lanes, compute_bw={1,0}, and nqs=129 no-op guard. */
+  const int32_t nqs_cases[] = {20, 12, 25};
+  const int32_t sizes[] = {1, 7, 63, 64, 65, 131, 257};
+  const double q_cut = 5.0, q_min = 1e-5, Z_ab = -0.8491, epsr = 1e-12;
+
+  for (size_t iq = 0; iq < sizeof(nqs_cases) / sizeof(nqs_cases[0]); iq++) {
+    const int32_t nqs = nqs_cases[iq];
+    double qm[32];
+    for (int k = 0; k < nqs; k++)
+      qm[k] = q_cut * pow((double)k / (double)(nqs - 1), 1.4);
+    qm[0] = 0.0;
+    qm[nqs - 1] = q_cut;
+
+    for (size_t is = 0; is < sizeof(sizes) / sizeof(sizes[0]); is++) {
+      const int32_t n = sizes[is];
+      double *rho = (double *)calloc((size_t)n, sizeof(double));
+      double *gx = (double *)calloc((size_t)n, sizeof(double));
+      double *gy = (double *)calloc((size_t)n, sizeof(double));
+      double *gz = (double *)calloc((size_t)n, sizeof(double));
+      double *q0 = (double *)calloc((size_t)n, sizeof(double));
+      double *dr = (double *)calloc((size_t)n, sizeof(double));
+      double *dg = (double *)calloc((size_t)n, sizeof(double));
+      double *q0_eo = (double *)calloc((size_t)n, sizeof(double));
+      int8_t *fw = (int8_t *)calloc((size_t)n, sizeof(int8_t));
+      int8_t *bw = (int8_t *)calloc((size_t)n, sizeof(int8_t));
+      int8_t *fw_eo = (int8_t *)calloc((size_t)n, sizeof(int8_t));
+
+      for (int32_t i = 0; i < n; i++) {
+        if (n >= 131 && i >= 64 && i < 128) {
+          /* Pure vacuum 64-pt tile */
+          rho[i] = 1e-18;
+        } else if (i % 19 == 0) {
+          /* Scalar edge-repair lane: huge gradient -> |alpha| >= 1e24 */
+          rho[i] = 1e-11;
+          gx[i] = 1.0;
+        } else if (i % 17 == 0) {
+          /* Near-saturation edge lane */
+          rho[i] = 1e-8;
+          gx[i] = 1e-5;
+        } else if (i % 11 == 0) {
+          /* Vacuum point inside active tile */
+          rho[i] = 0.5 * epsr;
+        } else {
+          double u = fabs(rand_u());
+          rho[i] = pow(10.0, -6.0 + 7.0 * u);
+          gx[i] = rand_u() * rho[i] * 2.0;
+          gy[i] = rand_u() * rho[i] * 2.0;
+          gz[i] = rand_u() * rho[i] * 2.0;
+        }
+      }
+
+      cp2k_mlir_vdw_q0_bin(n, nqs, 1, q_cut, q_min, Z_ab, epsr, qm, rho, gx, gy,
+                           gz, q0, dr, dg, fw, bw);
+      /* compute_bw=0 must never dereference dr/dg/bw */
+      cp2k_mlir_vdw_q0_bin(n, nqs, 0, q_cut, q_min, Z_ab, epsr, qm, rho, gx, gy,
+                           gz, q0_eo, NULL, NULL, fw_eo, NULL);
+
+      for (int32_t i = 0; i < n; i++) {
+        double rq0, rdr, rdg;
+        ref_vdw_q0_point(rho[i], gx[i], gy[i], gz[i], q_cut, q_min, Z_ab, epsr,
+                         &rq0, &rdr, &rdg);
+        if (!isfinite(q0[i]) || !isfinite(dr[i]) || !isfinite(dg[i]) ||
+            !isfinite(q0_eo[i]))
+          fail("cp2k_mlir_vdw_q0_bin produced non-finite value");
+        if (q0_eo[i] != q0[i] || fw_eo[i] != fw[i])
+          fail("cp2k_mlir_vdw_q0_bin compute_bw=0 diverged from compute_bw=1");
+        double rel_q0 = fabs(q0[i] - rq0) / (fabs(rq0) + 1e-30);
+        if (rel_q0 > 1e-13) {
+          fprintf(stderr, "q0_bin nqs=%d n=%d i=%d rel_q0=%.3e\n", nqs, n, i,
+                  rel_q0);
+          fail("cp2k_mlir_vdw_q0_bin q0 mismatch");
+        }
+        int8_t e_fw = ref_bin8_fw(nqs, qm, q0[i]);
+        int8_t e_bw = ref_bin8_bw(nqs, qm, q0[i], dr[i], dg[i]);
+        if (fw[i] != e_fw || bw[i] != e_bw) {
+          fprintf(stderr,
+                  "q0_bin nqs=%d n=%d i=%d: got (%d,%d) ref (%d,%d)\n", nqs, n,
+                  i, (int)fw[i], (int)bw[i], (int)e_fw, (int)e_bw);
+          fail("cp2k_mlir_vdw_q0_bin bin8 mismatch");
+        }
+      }
+
+      free(rho);
+      free(gx);
+      free(gy);
+      free(gz);
+      free(q0);
+      free(dr);
+      free(dg);
+      free(q0_eo);
+      free(fw);
+      free(bw);
+      free(fw_eo);
+    }
+  }
+
+  /* 3. nqs > 128 no-op guard */
+  double qm129[129], s_rho[4] = {0.1, 0.1, 0.1, 0.1}, s_z[4] = {0};
+  double s_q0[4] = {-99.0, -99.0, -99.0, -99.0};
+  int8_t s_fw[4] = {77, 77, 77, 77};
+  for (int k = 0; k < 129; k++)
+    qm129[k] = (double)k * 0.05;
+  cp2k_mlir_vdw_q0_bin(4, 129, 0, q_cut, q_min, Z_ab, epsr, qm129, s_rho, s_z,
+                       s_z, s_z, s_q0, NULL, NULL, s_fw, NULL);
+  if (s_q0[0] != -99.0 || s_fw[0] != 77)
+    fail("cp2k_mlir_vdw_q0_bin did not guard nqs > 128");
+
+  printf("PASS [5/5]: MLIR vdw_bin8_nqs20_tile64 + cp2k_mlir_vdw_q0_bin "
+         "(ties, q_end, NaN, edge-repair, tails, eo=0, nqs={20,12,25,129})\n");
 }
 
 int main(void) {
@@ -740,6 +929,7 @@ int main(void) {
   test_vdw_q0_legality();
   test_rtile_fw_gather_div3();
   test_div_hpot_and_bw_pad();
+  test_vdw_q0_bin_legality();
   printf("ALL VDW LEGALITY & ACCURACY TESTS PASSED.\n");
   return 0;
 }

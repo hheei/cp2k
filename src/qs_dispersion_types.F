@@ -106,6 +106,7 @@ MODULE qs_dispersion_types
       REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_dq0_drho_t, ws_dq0_dgradrho_t, ws_hpot_t
       INTEGER(KIND=int_4), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin_t
       INTEGER(KIND=C_INT8_T), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin8_t
+      INTEGER(KIND=C_INT8_T), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin8_bw_t
    END TYPE vdw_r2c_plan_type
 
    TYPE qs_dispersion_type
@@ -323,6 +324,7 @@ CONTAINS
       IF (ALLOCATED(plan%ws_hpot_t)) DEALLOCATE (plan%ws_hpot_t)
       IF (ALLOCATED(plan%ws_spline_bin_t)) DEALLOCATE (plan%ws_spline_bin_t)
       IF (ALLOCATED(plan%ws_spline_bin8_t)) DEALLOCATE (plan%ws_spline_bin8_t)
+      IF (ALLOCATED(plan%ws_spline_bin8_bw_t)) DEALLOCATE (plan%ws_spline_bin8_bw_t)
       plan%ws_valid = .FALSE.
       plan%ws_batch = 0; plan%ws_nqs = 0
       plan%ws_rr_cap = 0; plan%ws_sbuf_cap = 0

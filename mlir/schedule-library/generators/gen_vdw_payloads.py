@@ -156,6 +156,31 @@ def build_vdw_q0_kernels() -> None:
 
         func.ReturnOp(emit_generic_1d([rho, gx, gy, gz], [q0_out, dr_out, dg_out, edge_out], _body, role="mem_consumer"))
 
+    # Separate L1-resident tile64 bin8 kernel (avoids adding ZMM spills to vdw_q0_tile64).
+    t_qm = tensor_t(NQS)
+    bin_args = [(t_qm, na), (t, na), (t, na), (t, na), (ti8, wna), (ti8, wna)]
+    with emit_func("vdw_bin8_nqs20_tile64", bin_args, [ti8, ti8], pattern="mem_producer_consumer") as (entry, a):
+        q_mesh, q0_in, dr_in, dg_in, fw_out, bw_out = a
+        b = ScalarMathBuilder(ConstPool(entry))
+        knots = [tensor.ExtractOp(q_mesh, [c_index(k)]).result for k in range(1, NQS)]
+        q_end = knots[NQS - 2]
+
+        def _bin_body(vq0, vdr, vdg, _ofw, _obw):
+            i0, i1, i_last, i_neg1 = b.ic(0, "i8"), b.ic(1, "i8"), b.ic(NQS - 1, "i8"), b.ic(-1, "i8")
+            z0 = b.fc(0.0)
+            lo_fw, lo_bw = i1, i1
+            for k in range(NQS - 2):
+                lo_fw = arith.AddIOp(lo_fw, b.select(b.cmpf("ogt", vq0, knots[k]), i1, i0)).result
+                lo_bw = arith.AddIOp(lo_bw, b.select(b.cmpf("oge", vq0, knots[k]), i1, i0)).result
+            lo_bw = b.select(b.cmpf("oeq", vq0, vq0), lo_bw, i_last)
+            at_end = b.cmpf("oeq", vq0, q_end)
+            fw_sent = b.andi(at_end, arith.CmpIOp(arith.CmpIPredicate.eq, lo_fw, i_last).result)
+            bw_zero = b.andi(b.cmpf("oeq", vdr, z0), b.cmpf("oeq", vdg, z0))
+            bw_sent = b.andi(b.andi(at_end, arith.CmpIOp(arith.CmpIPredicate.eq, lo_bw, i_last).result), bw_zero)
+            return [b.select(fw_sent, i_neg1, lo_fw), b.select(bw_sent, i_neg1, lo_bw)]
+
+        func.ReturnOp(emit_generic_1d([q0_in, dr_in, dg_in], [fw_out, bw_out], _bin_body, role="mem_consumer"))
+
 
 BUILDERS: Dict[str, Callable[[], None]] = {"vdw_energy_packed": build_vdw_energy_packed, "vdw_q0_kernels": build_vdw_q0_kernels}
 
