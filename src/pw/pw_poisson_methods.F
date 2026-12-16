@@ -27,7 +27,8 @@ MODULE pw_poisson_methods
                                   ps_implicit_can_solve_mixed_periodic_g, &
                                   ps_implicit_can_use_native_dct_z, &
                                   ps_implicit_create, &
-                                  ps_implicit_prefers_rspace
+                                  ps_implicit_prefers_rspace, &
+                                  ps_implicit_requires_native_dct_z
    USE ps_implicit_types, ONLY: MIXED_BC, &
                                 MIXED_PERIODIC_BC, &
                                 NEUMANN_BC, &
@@ -197,9 +198,29 @@ CONTAINS
    LOGICAL FUNCTION pw_poisson_prefer_rspace(poisson_env) RESULT(prefer)
       TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
 
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
       prefer = (poisson_env%parameters%solver == pw_poisson_implicit)
-      IF (prefer) THEN
-         prefer = ps_implicit_prefers_rspace(poisson_env%parameters)
+      IF (.NOT. prefer) RETURN
+      NULLIFY (pw_grid)
+      IF (ASSOCIATED(poisson_env%pw_pools)) THEN
+         IF (poisson_env%pw_level >= LBOUND(poisson_env%pw_pools, 1) .AND. &
+             poisson_env%pw_level <= UBOUND(poisson_env%pw_pools, 1)) THEN
+            pw_grid => poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid
+         END IF
+      END IF
+      IF ((.NOT. poisson_env%rebuild) .AND. &
+          (poisson_env%method == poisson_env%parameters%solver) .AND. &
+          ASSOCIATED(poisson_env%implicit_env)) THEN
+         prefer = ASSOCIATED(poisson_env%green_fft)
+         IF (prefer) prefer = (poisson_env%green_fft%method == PS_IMPLICIT)
+         IF (prefer) THEN
+            prefer = ps_implicit_prefers_rspace(poisson_env%parameters, &
+                                                ps_implicit_env=poisson_env%implicit_env, &
+                                                pw_grid=pw_grid)
+         END IF
+      ELSE
+         prefer = ps_implicit_prefers_rspace(poisson_env%parameters, pw_grid=pw_grid)
       END IF
    END FUNCTION pw_poisson_prefer_rspace
 
@@ -214,8 +235,13 @@ CONTAINS
       TYPE(pw_pool_type), POINTER                        :: pw_pool
 
       pw_pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
-      ALLOCATE (poisson_env%green_fft)
       use_native_z = ps_implicit_can_use_native_dct_z(pw_pool%pw_grid, poisson_env%parameters)
+      IF (ps_implicit_requires_native_dct_z(poisson_env%parameters) .AND. (.NOT. use_native_z)) THEN
+         CALL cp_abort(__LOCATION__, &
+                       "Vacuum NEUMANN/MIXED Z-open Poisson requires cell-centred Z-DCT "// &
+                       "(FFTW3, non-ALLTOALL_SGL, orthorhombic grid, nz > 1, unsplit Z).")
+      END IF
+      ALLOCATE (poisson_env%green_fft)
       IF (use_native_z .AND. ASSOCIATED(poisson_env%dct_pw_grid)) THEN
          CALL pw_grid_release(poisson_env%dct_pw_grid)
       END IF

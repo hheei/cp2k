@@ -11,11 +11,11 @@
 #include "pw_transpose.hpp"
 
 #include <algorithm>
-#include <array>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -25,7 +25,7 @@ namespace cp2k::pw {
 
 namespace {
 
-constexpr int kDctZMaxPlans = 16;
+constexpr int kDctZSoftCacheLimit = 16;
 constexpr int32_t kZChunk = 8;
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 constexpr double kPi = 3.1415926535897932384626433832795;
@@ -51,6 +51,7 @@ struct DctZThrWs {
 
 struct DctZPlan {
   bool in_use = false;
+  bool retired = false;
   int32_t pin_count = 0;
   uint64_t lru_tick = 0;
 
@@ -120,6 +121,14 @@ public:
       return -1;
     if (!xs || !xc || !ys || !yc || lx <= 0.0 || ly <= 0.0 || lz <= 0.0)
       return -1;
+    for (int32_t r = 0; r < np; ++r) {
+      if (xc[r] < 0 || yc[r] < 0 || xc[r] > nx || yc[r] > ny)
+        return -1;
+      if (xc[r] > 0 && (xs[r] < 0 || xs[r] > nx - xc[r]))
+        return -1;
+      if (yc[r] > 0 && (ys[r] < 0 || ys[r] > ny - yc[r]))
+        return -1;
+    }
 
     const int32_t nx_loc = xc[my_pos];
     const int32_t ny_loc = yc[my_pos];
@@ -127,61 +136,130 @@ public:
     const uint64_t lhash = hash_rank_boxes(np, xs, xc, ys, yc);
 
     std::lock_guard<std::mutex> lk(mu_);
-    for (int i = 0; i < kDctZMaxPlans; ++i) {
-      DctZPlan &p = plans_[i];
-      if (p.in_use && p.pin_count == 0 && p.nx == nx && p.ny == ny && p.nz == nz && p.np == np &&
-          p.my_pos == my_pos && p.nx_loc == nx_loc && p.ny_loc == ny_loc &&
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      const auto &sp = slots_[i];
+      if (!sp)
+        continue;
+      DctZPlan &p = *sp;
+      if (p.in_use && !p.retired && p.pin_count == 0 && p.nx == nx &&
+          p.ny == ny && p.nz == nz && p.np == np && p.my_pos == my_pos &&
+          p.nx_loc == nx_loc && p.ny_loc == ny_loc &&
           p.plan_style == plan_style && p.plan_nth == cur_nth && p.lx == lx &&
           p.ly == ly && p.lz == lz && p.layout_hash == lhash) {
         p.lru_tick = ++lru_clock_;
         ++p.pin_count;
-        return i;
+        return static_cast<int32_t>(i);
+      }
+    }
+
+    int32_t empty_slot = -1;
+    int32_t lru_slot = -1;
+    uint64_t best_tick = UINT64_MAX;
+    size_t active_cached = 0;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+      const auto &sp = slots_[i];
+      if (!sp) {
+        if (empty_slot < 0)
+          empty_slot = static_cast<int32_t>(i);
+        continue;
+      }
+      ++active_cached;
+      if (!sp->retired && sp->pin_count == 0 && sp->lru_tick < best_tick) {
+        best_tick = sp->lru_tick;
+        lru_slot = static_cast<int32_t>(i);
       }
     }
 
     int32_t slot = -1;
-    uint64_t best_tick = UINT64_MAX;
-    for (int i = 0; i < kDctZMaxPlans; ++i) {
-      if (!plans_[i].in_use && plans_[i].pin_count == 0) {
-        slot = i;
-        break;
-      }
-      if (plans_[i].pin_count == 0 && plans_[i].lru_tick < best_tick) {
-        best_tick = plans_[i].lru_tick;
-        slot = i;
-      }
+    if (empty_slot >= 0) {
+      slot = empty_slot;
+    } else if (active_cached >= static_cast<size_t>(kDctZSoftCacheLimit) &&
+               lru_slot >= 0) {
+      slot = lru_slot;
+    } else if (slots_.size() >= static_cast<size_t>(INT32_MAX)) {
+      return -1;
     }
-    if (slot < 0)
+
+    std::shared_ptr<DctZPlan> fresh;
+    try {
+      fresh = std::make_shared<DctZPlan>();
+    } catch (...) {
+      return -1;
+    }
+    if (!build_plan(*fresh, nx, ny, nz, np, my_pos, xs, xc, ys, yc, lx, ly, lz,
+                    plan_style, cur_nth, lhash))
       return -1;
 
-    plans_[slot] = DctZPlan{};
-    DctZPlan &p = plans_[slot];
-    if (!build_plan(p, nx, ny, nz, np, my_pos, xs, xc, ys, yc, lx, ly, lz,
-                    plan_style, cur_nth, lhash)) {
-      plans_[slot] = DctZPlan{};
+    fresh->in_use = true;
+    fresh->retired = false;
+    fresh->pin_count = 1;
+    fresh->lru_tick = ++lru_clock_;
+    if (slot >= 0) {
+      slots_[slot] = std::move(fresh);
+      return slot;
+    }
+    try {
+      slots_.push_back(std::move(fresh));
+    } catch (...) {
       return -1;
     }
-    p.in_use = true;
-    p.pin_count = 1;
-    p.lru_tick = ++lru_clock_;
-    return slot;
+    return static_cast<int32_t>(slots_.size() - 1);
   }
 
   void release_plan(int32_t handle) noexcept {
-    if (handle < 0 || handle >= kDctZMaxPlans)
+    if (handle < 0)
       return;
     std::lock_guard<std::mutex> lk(mu_);
-    if (plans_[handle].pin_count > 0)
-      --plans_[handle].pin_count;
+    const size_t idx = static_cast<size_t>(handle);
+    if (idx >= slots_.size() || !slots_[idx])
+      return;
+    DctZPlan &p = *slots_[idx];
+    if (p.pin_count > 0)
+      --p.pin_count;
+    if (p.pin_count == 0) {
+      if (p.retired) {
+        slots_[idx].reset();
+      } else {
+        size_t unpinned = 0;
+        for (const auto &sp : slots_) {
+          if (sp && sp->pin_count == 0 && !sp->retired)
+            ++unpinned;
+        }
+        if (unpinned > static_cast<size_t>(kDctZSoftCacheLimit))
+          slots_[idx].reset();
+      }
+      while (!slots_.empty() && !slots_.back())
+        slots_.pop_back();
+    }
   }
 
   void clear() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto &p : plans_)
-      p = DctZPlan{};
+    for (auto &sp : slots_) {
+      if (!sp)
+        continue;
+      if (sp->pin_count > 0) {
+        sp->retired = true;
+      } else {
+        sp.reset();
+      }
+    }
+    while (!slots_.empty() && !slots_.back())
+      slots_.pop_back();
   }
 
-  DctZPlan &get(int32_t handle) noexcept { return plans_[handle]; }
+  std::shared_ptr<DctZPlan> acquire(int32_t handle) noexcept {
+    if (handle < 0)
+      return nullptr;
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t idx = static_cast<size_t>(handle);
+    if (idx >= slots_.size())
+      return nullptr;
+    const auto &sp = slots_[idx];
+    if (!sp || !sp->in_use || sp->pin_count <= 0)
+      return nullptr;
+    return sp;
+  }
 
 private:
   DctZRegistry() = default;
@@ -325,7 +403,7 @@ private:
   }
 
   std::mutex mu_;
-  std::array<DctZPlan, kDctZMaxPlans> plans_{};
+  std::vector<std::shared_ptr<DctZPlan>> slots_;
   uint64_t lru_clock_ = 0;
 };
 
@@ -381,38 +459,56 @@ int32_t cp2k_pw_dct_z_get_mpi_bufs(
     int32_t handle, double **send_buf, int64_t *send_len, double **recv_buf,
     int64_t *recv_len, const int32_t **scount, const int32_t **sdispl,
     const int32_t **rcount, const int32_t **rdispl) {
+  if (send_buf)
+    *send_buf = nullptr;
+  if (send_len)
+    *send_len = 0;
+  if (recv_buf)
+    *recv_buf = nullptr;
+  if (recv_len)
+    *recv_len = 0;
+  if (scount)
+    *scount = nullptr;
+  if (sdispl)
+    *sdispl = nullptr;
+  if (rcount)
+    *rcount = nullptr;
+  if (rdispl)
+    *rdispl = nullptr;
 #if defined(__FFTW3)
-  if (handle < 0 || handle >= cp2k::pw::kDctZMaxPlans)
+  auto sp = cp2k::pw::DctZRegistry::instance().acquire(handle);
+  if (!sp)
     return -1;
-  auto &p = cp2k::pw::DctZRegistry::instance().get(handle);
-  if (!p.in_use)
-    return -1;
-  *send_buf = p.send_buf.data();
-  *send_len = static_cast<int64_t>(p.send_buf.size());
-  *recv_buf = (p.np > 1) ? p.recv_buf.data() : p.send_buf.data();
-  *recv_len = (p.np > 1) ? static_cast<int64_t>(p.recv_buf.size()) : 0;
-  *scount = p.scount.data();
-  *sdispl = p.sdispl.data();
-  *rcount = p.rcount.data();
-  *rdispl = p.rdispl.data();
+  auto &p = *sp;
+  if (send_buf)
+    *send_buf = p.send_buf.data();
+  if (send_len)
+    *send_len = static_cast<int64_t>(p.send_buf.size());
+  if (recv_buf)
+    *recv_buf = (p.np > 1) ? p.recv_buf.data() : p.send_buf.data();
+  if (recv_len)
+    *recv_len = (p.np > 1) ? static_cast<int64_t>(p.recv_buf.size()) : 0;
+  if (scount)
+    *scount = p.scount.data();
+  if (sdispl)
+    *sdispl = p.sdispl.data();
+  if (rcount)
+    *rcount = p.rcount.data();
+  if (rdispl)
+    *rdispl = p.rdispl.data();
   return 0;
 #else
   (void)handle;
-  (void)send_buf;
-  (void)send_len;
-  (void)recv_buf;
-  (void)recv_len;
-  (void)scount;
-  (void)sdispl;
-  (void)rcount;
-  (void)rdispl;
   return -1;
 #endif
 }
 
 void cp2k_pw_dct_z_stage1_fw(int32_t handle, const double *in_r3d) {
 #if defined(__FFTW3)
-  auto &p = cp2k::pw::DctZRegistry::instance().get(handle);
+  auto sp = cp2k::pw::DctZRegistry::instance().acquire(handle);
+  if (!sp)
+    return;
+  auto &p = *sp;
   const int32_t nx_loc = p.nx_loc, ny_loc = p.ny_loc, nz = p.nz;
   const int32_t ldz = p.ldz, np = p.np;
   const int64_t nxy_loc = p.nxy_loc;
@@ -478,7 +574,10 @@ void cp2k_pw_dct_z_stage1_fw(int32_t handle, const double *in_r3d) {
 
 void cp2k_pw_dct_z_stage2_xy_solve(int32_t handle, double scale) {
 #if defined(__FFTW3)
-  auto &p = cp2k::pw::DctZRegistry::instance().get(handle);
+  auto sp = cp2k::pw::DctZRegistry::instance().acquire(handle);
+  if (!sp)
+    return;
+  auto &p = *sp;
   const int32_t nx = p.nx, ny = p.ny, nz = p.nz, nx_h = p.nx_h, np = p.np;
   const int32_t kz_cnt = p.kz_my_cnt, kz_start = p.kz_my_start;
   if (kz_cnt <= 0)
@@ -580,7 +679,10 @@ void cp2k_pw_dct_z_stage2_xy_solve(int32_t handle, double scale) {
 
 void cp2k_pw_dct_z_stage3_bw(int32_t handle, double *out_r3d) {
 #if defined(__FFTW3)
-  auto &p = cp2k::pw::DctZRegistry::instance().get(handle);
+  auto sp = cp2k::pw::DctZRegistry::instance().acquire(handle);
+  if (!sp)
+    return;
+  auto &p = *sp;
   const int32_t nx_loc = p.nx_loc, ny_loc = p.ny_loc, nz = p.nz;
   const int32_t ldz = p.ldz, np = p.np;
   const int64_t nxy_loc = p.nxy_loc;

@@ -19,12 +19,18 @@ numerical changes in commit `d1352b4`:
   `src/pw/ps_implicit_methods.F` and removed the dead
   `PairFullZ` fallback branch in `src/pw/pw_methods.F`.
 - **R-space preference API & plan lifetime**:
-  Added `pw_poisson_prefer_rspace` in
-  `src/pw/pw_poisson_methods.F:197-204` and
-  tracked `dct_z_handle` lifetime in
-  `src/pw/ps_implicit_types.F` and
-  `src/pw/pw_dct_z.cpp` so active plans remain pinned across solves
-  and are cleanly released in `ps_implicit_release` / `pw_poisson_rebuild`.
+  `pw_poisson_prefer_rspace` (`src/pw/pw_poisson_methods.F`) consults the
+  stored backend (`poisson_env%green_fft`, `poisson_env%implicit_env%use_native_dct_z`)
+  when already built (`rebuild == .FALSE.`) and falls back to `ps_implicit_can_use_native_dct_z`
+  before build. `DctZRegistry` (`src/pw/pw_dct_z.cpp`) stores plans as
+  `std::shared_ptr<DctZPlan>` slots with a 16-slot soft cache for unpinned plans,
+  unlimited concurrent pinned leases, `clear()` retirement (deferring destruction
+  until final `release_plan`), and mutex-validated handle `acquire()`.
+- **No silent physics fallback on unsupported Z shapes**:
+  When vacuum `NEUMANN_BC` or `MIXED_BC` with `NEUMANN_DIRECTIONS Z` hits an
+  unsupported configuration (`FFTW3` unavailable, `ALLTOALL_SGL`, non-orthorhombic
+  cell, `nz <= 1`, or rank-split Z bounds), `pw_poisson_rebuild_implicit` and
+  `ps_implicit_create` abort rather than falling back to legacy `dct.F`.
 
 Other Poisson solvers (`PERIODIC`, `ANALYTIC`, `MT`, `WAVELET`,
 `MULTIPOLE`, `MIXED_PERIODIC_BC`, and skewed/non-native fallback `dct.F` cases)
@@ -179,6 +185,7 @@ All C++ and Fortran checks passed after the final edits.
   - Charged `MIXED_BC` Schur constraint & net charge neutrality ($Q \ne 0$, 2 Dirichlet tiles):
     `cstr = (1.066e-14, 8.993e-15)`, `neut = 1.148e-15`
   - Concurrent `cp2k_pw_dct_z_plan_ensure` slot pinning & reuse verified (`pin_count > 0` gets distinct handles and disjoint buffers).
+  - Plan lifecycle hardenings verified: `cp2k_pw_dct_z_finalize()` while active keeps live pinned plans valid until `release_plan`, `24` (`> 16`) concurrent pinned leases succeed with disjoint buffers and accurate solves, and invalid/retired/out-of-range handles and rank boxes are rejected cleanly.
 - **`-O3 -march=native` (`OMP_NUM_THREADS=2`)**: `PASS: test_pw_dct_z` (`parity <= 1.560e-15`, `cstr <= 1.066e-14`).
 
 ### 3.2 Compiler, Multi-ISA, & Symbol Hygiene Checks

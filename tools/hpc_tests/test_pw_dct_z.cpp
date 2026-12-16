@@ -560,13 +560,177 @@ void test_concurrent_plan_pinning() {
   cp2k_pw_dct_z_plan_release(h3);
 }
 
+void test_clear_while_active_and_validation() {
+  constexpr int nx = 8, ny = 8, nz = 8;
+  constexpr double lx = 10.0, ly = 10.0, lz = 12.0;
+  int32_t xs = 0, xc = nx, ys = 0, yc = ny;
+
+  const int32_t h_live = cp2k_pw_dct_z_plan_ensure(nx, ny, nz, 1, 0, &xs, &xc,
+                                                   &ys, &yc, lx, ly, lz, 1);
+  if (h_live < 0) {
+    std::fprintf(stderr, "FAIL: clear-while-active initial ensure failed\n");
+    std::exit(1);
+  }
+
+  std::vector<double> rho(static_cast<size_t>(nx) * ny * nz, 0.0);
+  std::vector<double> v_before(rho.size(), 0.0), v_after(rho.size(), 0.0);
+  const double gx = kTwoPi / lx, gz = kPi / lz;
+  for (int iz = 0; iz < nz; ++iz) {
+    const double cz = std::cos(gz * (iz + 0.5) * (lz / nz));
+    for (int iy = 0; iy < ny; ++iy) {
+      for (int ix = 0; ix < nx; ++ix) {
+        const size_t idx =
+            (static_cast<size_t>(iz) * ny + iy) * nx + ix;
+        rho[idx] = std::cos(gx * ix * (lx / nx)) * cz;
+      }
+    }
+  }
+
+  cp2k_pw_dct_z_stage1_fw(h_live, rho.data());
+  cp2k_pw_dct_z_stage2_xy_solve(h_live, kFourPi);
+  cp2k_pw_dct_z_stage3_bw(h_live, v_before.data());
+
+  // Finalize while h_live is still pinned: must NOT destroy live plan.
+  cp2k_pw_dct_z_finalize();
+
+  double *s = nullptr, *r = nullptr;
+  int64_t sl = 0, rl = 0;
+  const int32_t *dmy = nullptr;
+  if (cp2k_pw_dct_z_get_mpi_bufs(h_live, &s, &sl, &r, &rl, &dmy, &dmy, &dmy,
+                                 &dmy) != 0 ||
+      !s || !r || sl <= 0) {
+    std::fprintf(stderr, "FAIL: finalize() invalidated live pinned plan\n");
+    std::exit(1);
+  }
+
+  cp2k_pw_dct_z_stage1_fw(h_live, rho.data());
+  cp2k_pw_dct_z_stage2_xy_solve(h_live, kFourPi);
+  cp2k_pw_dct_z_stage3_bw(h_live, v_after.data());
+
+  double max_diff = 0.0;
+  for (size_t i = 0; i < v_before.size(); ++i)
+    max_diff = std::max(max_diff, std::fabs(v_before[i] - v_after[i]));
+  if (!std::isfinite(max_diff) || max_diff > 1e-15) {
+    std::fprintf(stderr,
+                 "FAIL: live plan solve degraded after finalize() (%e)\n",
+                 max_diff);
+    std::exit(1);
+  }
+
+  const int32_t h_fresh = cp2k_pw_dct_z_plan_ensure(nx, ny, nz, 1, 0, &xs, &xc,
+                                                    &ys, &yc, lx, ly, lz, 1);
+  if (h_fresh < 0 || h_fresh == h_live) {
+    std::fprintf(stderr,
+                 "FAIL: ensure after finalize reused/failed live retired slot\n");
+    std::exit(1);
+  }
+
+  cp2k_pw_dct_z_plan_release(h_live);
+
+  // Released / retired handle and out-of-range handles must fail safely.
+  if (cp2k_pw_dct_z_get_mpi_bufs(h_live, &s, &sl, &r, &rl, &dmy, &dmy, &dmy,
+                                 &dmy) == 0 ||
+      s != nullptr || sl != 0 ||
+      cp2k_pw_dct_z_get_mpi_bufs(-1, &s, &sl, &r, &rl, &dmy, &dmy, &dmy,
+                                 &dmy) == 0 ||
+      cp2k_pw_dct_z_get_mpi_bufs(99999, &s, &sl, &r, &rl, &dmy, &dmy, &dmy,
+                                 &dmy) == 0) {
+    std::fprintf(stderr, "FAIL: invalid/released handle was accepted\n");
+    std::exit(1);
+  }
+  cp2k_pw_dct_z_stage1_fw(h_live, rho.data());
+  cp2k_pw_dct_z_stage2_xy_solve(-1, kFourPi);
+  cp2k_pw_dct_z_stage3_bw(99999, v_after.data());
+
+  // h_fresh must remain valid after releasing retired h_live.
+  std::fill(v_after.begin(), v_after.end(), 0.0);
+  cp2k_pw_dct_z_stage1_fw(h_fresh, rho.data());
+  cp2k_pw_dct_z_stage2_xy_solve(h_fresh, kFourPi);
+  cp2k_pw_dct_z_stage3_bw(h_fresh, v_after.data());
+  max_diff = 0.0;
+  for (size_t i = 0; i < v_before.size(); ++i)
+    max_diff = std::max(max_diff, std::fabs(v_before[i] - v_after[i]));
+  if (!std::isfinite(max_diff) || max_diff > 1e-15) {
+    std::fprintf(stderr, "FAIL: fresh plan degraded (%e)\n", max_diff);
+    std::exit(1);
+  }
+  cp2k_pw_dct_z_plan_release(h_fresh);
+  cp2k_pw_dct_z_finalize();
+}
+
+void test_many_concurrent_leases() {
+  constexpr int kLeases = 24;
+  constexpr int nx = 8, ny = 8;
+  constexpr double lx = 10.0, ly = 10.0, lz = 12.0;
+  int32_t xs = 0, xc = nx, ys = 0, yc = ny;
+
+  std::vector<int32_t> handles(kLeases, -1);
+  std::vector<double *> sptrs(kLeases, nullptr);
+  for (int i = 0; i < kLeases; ++i) {
+    const int nz = 6 + 2 * (i % 4);
+    handles[i] = cp2k_pw_dct_z_plan_ensure(nx, ny, nz, 1, 0, &xs, &xc, &ys,
+                                           &yc, lx, ly, lz, 1);
+    if (handles[i] < 0) {
+      std::fprintf(stderr, "FAIL: >16 concurrent lease failed at %d\n", i);
+      std::exit(1);
+    }
+    double *r = nullptr;
+    int64_t sl = 0, rl = 0;
+    const int32_t *dmy = nullptr;
+    if (cp2k_pw_dct_z_get_mpi_bufs(handles[i], &sptrs[i], &sl, &r, &rl, &dmy,
+                                   &dmy, &dmy, &dmy) != 0 ||
+        !sptrs[i]) {
+      std::fprintf(stderr, "FAIL: get_mpi_bufs failed for lease %d\n", i);
+      std::exit(1);
+    }
+    for (int j = 0; j < i; ++j) {
+      if (handles[i] == handles[j] || sptrs[i] == sptrs[j]) {
+        std::fprintf(stderr, "FAIL: concurrent lease collision (%d vs %d)\n",
+                     j, i);
+        std::exit(1);
+      }
+    }
+  }
+
+  for (int idx : {0, kLeases - 1}) {
+    const int nz = 6 + 2 * (idx % 4);
+    std::vector<double> rho(static_cast<size_t>(nx) * ny * nz, 0.0);
+    std::vector<double> pot(rho.size(), 0.0);
+    const double gx = kTwoPi / lx, gz = kPi / lz, dz = lz / nz;
+    const double g2 = gx * gx + gz * gz;
+    for (int iz = 0; iz < nz; ++iz) {
+      const double cz = std::cos(gz * (iz + 0.5) * dz);
+      for (int iy = 0; iy < ny; ++iy) {
+        for (int ix = 0; ix < nx; ++ix) {
+          rho[(static_cast<size_t>(iz) * ny + iy) * nx + ix] =
+              std::cos(gx * ix * (lx / nx)) * cz;
+        }
+      }
+    }
+    cp2k_pw_dct_z_stage1_fw(handles[idx], rho.data());
+    cp2k_pw_dct_z_stage2_xy_solve(handles[idx], kFourPi);
+    cp2k_pw_dct_z_stage3_bw(handles[idx], pot.data());
+    double max_err = 0.0;
+    for (size_t i = 0; i < rho.size(); ++i)
+      max_err = std::max(max_err, std::fabs(pot[i] - (kFourPi / g2) * rho[i]));
+    if (!std::isfinite(max_err) || max_err > 1e-13) {
+      std::fprintf(stderr, "FAIL: lease %d solve error %e\n", idx, max_err);
+      std::exit(1);
+    }
+  }
+
+  for (int h : handles)
+    cp2k_pw_dct_z_plan_release(h);
+  cp2k_pw_dct_z_finalize();
+}
+
 } // namespace
 
 int main() {
   feenableexcept(FE_DIVBYZERO | FE_INVALID);
 
   // Invalid parameter guardrails
-  int32_t z0 = 0, z1 = 1;
+  int32_t z0 = 0, z1 = 1, bad_s = -1, oob_c = 9;
   if (cp2k_pw_dct_z_plan_ensure(0, 8, 8, 1, 0, &z0, &z1, &z0, &z1, 1.0, 1.0,
                                 1.0, 1) >= 0) {
     std::fprintf(stderr, "FAIL: accepted nx=0\n");
@@ -577,8 +741,17 @@ int main() {
     std::fprintf(stderr, "FAIL: accepted nz=1\n");
     return 1;
   }
+  if (cp2k_pw_dct_z_plan_ensure(8, 8, 8, 1, 0, &bad_s, &z1, &z0, &z1, 1.0, 1.0,
+                                1.0, 1) >= 0 ||
+      cp2k_pw_dct_z_plan_ensure(8, 8, 8, 1, 0, &z0, &oob_c, &z0, &z1, 1.0, 1.0,
+                                1.0, 1) >= 0) {
+    std::fprintf(stderr, "FAIL: accepted out-of-range rank box\n");
+    return 1;
+  }
 
   test_concurrent_plan_pinning();
+  test_clear_while_active_and_validation();
+  test_many_concurrent_leases();
 
   run_parity_case(16, 16, 16, 1, 1, 12.0, 14.0, 18.0, kFourPi);
   run_parity_case(15, 17, 19, 1, 1, 11.3, 13.7, 21.1, kFourPi);

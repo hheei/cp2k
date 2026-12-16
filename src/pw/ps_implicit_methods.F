@@ -71,6 +71,7 @@ MODULE ps_implicit_methods
       ps_implicit_update_cstr_charge, &
       ps_implicit_can_solve_mixed_periodic_g, &
       ps_implicit_can_use_native_dct_z, &
+      ps_implicit_requires_native_dct_z, &
       ps_implicit_prefers_rspace, &
       implicit_poisson_solver_periodic, &
       implicit_poisson_solver_neumann, &
@@ -136,20 +137,88 @@ MODULE ps_implicit_methods
 CONTAINS
 
 ! **************************************************************************************************
-!> \brief Returns .TRUE. when implicit Poisson should output directly in real space (vacuum solver).
+!> \brief Returns .TRUE. when implicit Poisson parameters select vacuum NEUMANN_Z / MIXED_Z,
+!>        whose cell-centred physics has no legacy dct.F fallback.
 !> \param params Poisson solver parameters
 ! **************************************************************************************************
-   LOGICAL FUNCTION ps_implicit_prefers_rspace(params)
+   LOGICAL FUNCTION ps_implicit_requires_native_dct_z(params)
       TYPE(pw_poisson_parameter_type), INTENT(IN)        :: params
+
+      INTEGER                                            :: bc
+
+      bc = params%ps_implicit_params%boundary_condition
+      ps_implicit_requires_native_dct_z = (.NOT. params%has_dielectric) .AND. &
+                                          (bc == MIXED_BC .OR. bc == NEUMANN_BC) .AND. &
+                                          (params%ps_implicit_params%neumann_directions == neumannZ)
+   END FUNCTION ps_implicit_requires_native_dct_z
+
+! **************************************************************************************************
+!> \brief Returns .TRUE. when implicit Poisson should output directly in real space (vacuum solver),
+!>        consulting the stored ps_implicit_env backend when available.
+!> \param params Poisson solver parameters
+!> \param ps_implicit_env optional built implicit solver state
+!> \param pw_grid optional plane-wave grid for pre-rebuild checks
+! **************************************************************************************************
+   LOGICAL FUNCTION ps_implicit_prefers_rspace(params, ps_implicit_env, pw_grid)
+      TYPE(pw_poisson_parameter_type), INTENT(IN)        :: params
+      TYPE(ps_implicit_type), INTENT(IN), OPTIONAL, &
+         POINTER                                         :: ps_implicit_env
+      TYPE(pw_grid_type), INTENT(IN), OPTIONAL, POINTER  :: pw_grid
 
       INTEGER                                            :: bc
       LOGICAL                                            :: a2a_sgl
 
+      ps_implicit_prefers_rspace = .FALSE.
       CALL fft_get_config(a2a_sgl=a2a_sgl)
+      IF (params%has_dielectric .OR. a2a_sgl) RETURN
       bc = params%ps_implicit_params%boundary_condition
-      ps_implicit_prefers_rspace = (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl) .AND. &
-                                   (bc == MIXED_PERIODIC_BC .OR. bc == MIXED_BC .OR. &
-                                    bc == NEUMANN_BC)
+      SELECT CASE (bc)
+      CASE (MIXED_PERIODIC_BC)
+         IF (PRESENT(ps_implicit_env)) THEN
+            IF (ASSOCIATED(ps_implicit_env)) THEN
+               IF (ASSOCIATED(ps_implicit_env%dielectric)) THEN
+                  IF (ASSOCIATED(ps_implicit_env%dielectric%eps)) RETURN
+               END IF
+            END IF
+         END IF
+         ps_implicit_prefers_rspace = .TRUE.
+      CASE (MIXED_BC)
+         IF (PRESENT(ps_implicit_env)) THEN
+            IF (ASSOCIATED(ps_implicit_env)) THEN
+               IF (ps_implicit_env%use_native_dct_z) THEN
+                  ps_implicit_prefers_rspace = (ps_implicit_env%dct_z_handle >= 0_C_INT)
+                  RETURN
+               END IF
+               IF (ASSOCIATED(ps_implicit_env%dielectric)) THEN
+                  IF (ASSOCIATED(ps_implicit_env%dielectric%eps)) RETURN
+               END IF
+               ps_implicit_prefers_rspace = ASSOCIATED(ps_implicit_env%dct_env%dests_shrink)
+               RETURN
+            END IF
+         END IF
+         IF (params%ps_implicit_params%neumann_directions == neumannZ) THEN
+            IF (PRESENT(pw_grid)) THEN
+               ps_implicit_prefers_rspace = ps_implicit_can_use_native_dct_z(pw_grid, params)
+            ELSE
+               ps_implicit_prefers_rspace = .TRUE.
+            END IF
+         ELSE
+            ps_implicit_prefers_rspace = .TRUE.
+         END IF
+      CASE (NEUMANN_BC)
+         IF (PRESENT(ps_implicit_env)) THEN
+            IF (ASSOCIATED(ps_implicit_env)) THEN
+               ps_implicit_prefers_rspace = ps_implicit_env%use_native_dct_z .AND. &
+                                            (ps_implicit_env%dct_z_handle >= 0_C_INT)
+               RETURN
+            END IF
+         END IF
+         IF (PRESENT(pw_grid)) THEN
+            ps_implicit_prefers_rspace = ps_implicit_can_use_native_dct_z(pw_grid, params)
+         ELSE
+            ps_implicit_prefers_rspace = (params%ps_implicit_params%neumann_directions == neumannZ)
+         END IF
+      END SELECT
    END FUNCTION ps_implicit_prefers_rspace
 
 ! **************************************************************************************************
@@ -212,15 +281,35 @@ CONTAINS
       local_ok = pw_grid%orthorhombic .AND. &
                  (pw_grid%npts(1) > 0 .AND. pw_grid%npts(2) > 0 .AND. pw_grid%npts(3) > 1) .AND. &
                  (pw_grid%npts_local(3) == pw_grid%npts(3)) .AND. &
+                 (pw_grid%bounds_local(1, 3) == pw_grid%bounds(1, 3)) .AND. &
+                 (pw_grid%bounds_local(2, 3) == pw_grid%bounds(2, 3)) .AND. &
                  ALLOCATED(pw_grid%para%bo) .AND. &
                  (pw_grid%para%mode == PW_MODE_LOCAL .OR. pw_grid%para%mode == PW_MODE_DISTRIBUTED) .AND. &
                  (np > 0)
+      IF (local_ok) THEN
+         local_ok = (LBOUND(pw_grid%para%bo, 3) <= 0) .AND. &
+                    (UBOUND(pw_grid%para%bo, 3) >= np - 1)
+      END IF
       IF (local_ok) THEN
          DO ip = 0, np - 1
             IF (pw_grid%para%bo(1, 3, ip, 1) /= 1 .OR. &
                 pw_grid%para%bo(2, 3, ip, 1) /= pw_grid%npts(3)) THEN
                local_ok = .FALSE.
                EXIT
+            END IF
+            IF (pw_grid%para%bo(2, 1, ip, 1) >= pw_grid%para%bo(1, 1, ip, 1)) THEN
+               IF (pw_grid%para%bo(1, 1, ip, 1) < 1 .OR. &
+                   pw_grid%para%bo(2, 1, ip, 1) > pw_grid%npts(1)) THEN
+                  local_ok = .FALSE.
+                  EXIT
+               END IF
+            END IF
+            IF (pw_grid%para%bo(2, 2, ip, 1) >= pw_grid%para%bo(1, 2, ip, 1)) THEN
+               IF (pw_grid%para%bo(1, 2, ip, 1) < 1 .OR. &
+                   pw_grid%para%bo(2, 2, ip, 1) > pw_grid%npts(2)) THEN
+                  local_ok = .FALSE.
+                  EXIT
+               END IF
             END IF
          END DO
       END IF
@@ -492,6 +581,11 @@ CONTAINS
             is_native_z = use_native_z
          ELSE
             is_native_z = ps_implicit_can_use_native_dct_z(pw_pool%pw_grid, poisson_params)
+         END IF
+         IF (ps_implicit_requires_native_dct_z(poisson_params) .AND. (.NOT. is_native_z)) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "Vacuum NEUMANN/MIXED Z-open Poisson requires cell-centred Z-DCT "// &
+                          "(FFTW3, non-ALLTOALL_SGL, orthorhombic grid, nz > 1, unsplit Z).")
          END IF
          ps_implicit_env%use_native_dct_z = is_native_z
 
