@@ -12,12 +12,11 @@ MODULE surface_dipole
    USE cp_control_types,                ONLY: dft_control_type
    USE kahan_sum,                       ONLY: accurate_sum
    USE kinds,                           ONLY: dp
-   USE mathconstants,                   ONLY: pi,&
-                                              twopi
+   USE mathconstants,                   ONLY: pi
    USE physcon,                         ONLY: bohr
-   USE pw_grid_types,                   ONLY: FULLSPACE,&
-                                              HALFSPACE,&
-                                              PW_MODE_LOCAL
+   USE pw_grid_types,                   ONLY: PW_MODE_LOCAL
+   USE pw_plane_modes,                  ONLY: accum_gs_plane_modes,&
+                                              pw_plane_inverse
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
                                               pw_r3d_rs_type
    USE qs_energy_types,                 ONLY: qs_energy_type
@@ -38,38 +37,6 @@ MODULE surface_dipole
 CONTAINS
 
 ! **************************************************************************************************
-!> \brief Accumulate transverse-plane-averaged (0,0,k) Fourier modes from a 1D G-space field.
-! **************************************************************************************************
-   SUBROUTINE accum_gs_plane_modes(pw_gs, idir, isurf, jsurf, n_dir, c_1d)
-      TYPE(pw_c1d_gs_type), INTENT(IN)                   :: pw_gs
-      INTEGER, INTENT(IN)                                :: idir, isurf, jsurf, n_dir
-      COMPLEX(dp), DIMENSION(0:), INTENT(INOUT)          :: c_1d
-
-      COMPLEX(dp)                                        :: cv
-      INTEGER                                            :: idx, ig, k, ng
-      LOGICAL                                            :: is_half
-
-      IF (.NOT. ASSOCIATED(pw_gs%array) .OR. .NOT. ASSOCIATED(pw_gs%pw_grid)) RETURN
-      ng = SIZE(pw_gs%array)
-      IF (ng <= 0) RETURN
-      is_half = (pw_gs%pw_grid%grid_span == HALFSPACE)
-      IF (.NOT. is_half .AND. pw_gs%pw_grid%grid_span /= FULLSPACE) RETURN
-
-      DO ig = 1, ng
-         IF (pw_gs%pw_grid%g_hat(isurf, ig) == 0 .AND. &
-             pw_gs%pw_grid%g_hat(jsurf, ig) == 0) THEN
-            k = pw_gs%pw_grid%g_hat(idir, ig)
-            idx = MERGE(k, k + n_dir, k >= 0)
-            cv = pw_gs%array(ig)
-            c_1d(idx) = c_1d(idx) + cv
-            IF (is_half .AND. idx /= 0 .AND. 2*idx /= n_dir) THEN
-               c_1d(n_dir - idx) = c_1d(n_dir - idx) + CONJG(cv)
-            END IF
-         END IF
-      END DO
-   END SUBROUTINE accum_gs_plane_modes
-
-! **************************************************************************************************
 !> \brief compute the surface dipole and the correction to the hartree potential
 !> \param qs_env the qs environment
 !> \param energy ...
@@ -85,16 +52,17 @@ CONTAINS
       TYPE(qs_energy_type), POINTER                      :: energy
 
       CHARACTER(len=*), PARAMETER :: routineN = 'calc_dipsurf_potential'
+      INTEGER, PARAMETER :: width = 4
 
       COMPLEX(dp), ALLOCATABLE, DIMENSION(:)             :: c_1d
       INTEGER                                            :: handle, i, idir_surfdip, ilayer_min, &
                                                             ilow, irho, ispin, isurf, iup, j, &
-                                                            jsurf, m, n_dir, n_trans, width
+                                                            jsurf, m, n_dir, n_trans
       INTEGER, DIMENSION(3)                              :: ngrid
       INTEGER, DIMENSION(:, :), POINTER                  :: bo
-      REAL(dp)                                           :: ang, cutoff, dh(3, 3), dip_fac, dip_hh, &
-                                                            height_min, hh, n_trans_r, pos_surf_dip, &
-                                                            psum, rhoav_min, surfarea, vdip, &
+      REAL(dp)                                           :: cutoff, dh(3, 3), dip_fac, dip_hh, &
+                                                            hh, n_trans_r, pos_surf_dip, &
+                                                            rhoav_min, surfarea, vdip, &
                                                             vdip_fac
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: plane_sum_tot, rhoav_loc, rhoav_thr, &
                                                             rhoavsurf, vdip_1d
@@ -122,8 +90,6 @@ CONTAINS
       ngrid(1:3) = v_hartree_rspace%pw_grid%npts(1:3)
       idir_surfdip = dft_control%dir_surf_dip
 
-      width = 4
-
       DO i = 1, 3
          IF (i /= idir_surfdip) THEN
             IF (ABS(v_hartree_rspace%pw_grid%dh(idir_surfdip, i)) > 1.E-7_dp) THEN
@@ -137,16 +103,8 @@ CONTAINS
          END IF
       END DO
 
-      IF (idir_surfdip == 3) THEN
-         isurf = 1
-         jsurf = 2
-      ELSE IF (idir_surfdip == 2) THEN
-         isurf = 3
-         jsurf = 1
-      ELSE
-         isurf = 2
-         jsurf = 3
-      END IF
+      isurf = MOD(idir_surfdip, 3) + 1
+      jsurf = MOD(isurf, 3) + 1
 
       ilow = v_hartree_rspace%pw_grid%bounds(1, idir_surfdip)
       iup = v_hartree_rspace%pw_grid%bounds(2, idir_surfdip)
@@ -159,38 +117,18 @@ CONTAINS
       c_1d = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
 
       IF (dft_control%qs_control%gapw) THEN
-         IF (dft_control%qs_control%gapw_control%nopaw_as_gpw) THEN
-            CALL accum_gs_plane_modes(rho0_s_gs, idir_surfdip, isurf, jsurf, n_dir, c_1d)
-            CALL accum_gs_plane_modes(rho_core, idir_surfdip, isurf, jsurf, n_dir, c_1d)
-            IF (ASSOCIATED(rhoz_cneo_s_gs)) THEN
-               CALL accum_gs_plane_modes(rhoz_cneo_s_gs, idir_surfdip, isurf, jsurf, n_dir, c_1d)
-            END IF
-         ELSE
-            CALL accum_gs_plane_modes(rho0_s_gs, idir_surfdip, isurf, jsurf, n_dir, c_1d)
-            IF (ASSOCIATED(rhoz_cneo_s_gs)) THEN
-               CALL accum_gs_plane_modes(rhoz_cneo_s_gs, idir_surfdip, isurf, jsurf, n_dir, c_1d)
-            END IF
-         END IF
+         CALL accum_gs_plane_modes(rho0_s_gs, idir_surfdip, c_1d)
+         IF (dft_control%qs_control%gapw_control%nopaw_as_gpw) CALL accum_gs_plane_modes(rho_core, idir_surfdip, c_1d)
+         IF (ASSOCIATED(rhoz_cneo_s_gs)) CALL accum_gs_plane_modes(rhoz_cneo_s_gs, idir_surfdip, c_1d)
       ELSE
-         CALL accum_gs_plane_modes(rho_core, idir_surfdip, isurf, jsurf, n_dir, c_1d)
+         CALL accum_gs_plane_modes(rho_core, idir_surfdip, c_1d)
       END IF
 
       IF (v_hartree_rspace%pw_grid%para%mode /= PW_MODE_LOCAL) THEN
          CALL v_hartree_rspace%pw_grid%para%group%sum(c_1d)
       END IF
 
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(plane_sum_tot, c_1d, ilow, iup, n_dir, n_trans_r) &
-!$OMP             PRIVATE(i, j, m, ang, psum) SCHEDULE(STATIC)
-      DO i = ilow, iup
-         j = i - ilow
-         psum = 0.0_dp
-         DO m = 0, n_dir - 1
-            ang = twopi*REAL(m*j, dp)/REAL(n_dir, dp)
-            psum = psum + REAL(c_1d(m), dp)*COS(ang) - AIMAG(c_1d(m))*SIN(ang)
-         END DO
-         plane_sum_tot(i) = n_trans_r*psum
-      END DO
-!$OMP END PARALLEL DO
+      CALL pw_plane_inverse(c_1d, n_trans_r, plane_sum_tot)
       DEALLOCATE (c_1d)
 
       bo => v_hartree_rspace%pw_grid%bounds_local
@@ -256,62 +194,34 @@ CONTAINS
       IF (dft_control%pos_dir_surf_dip < 0.0_dp) THEN
          ilayer_min = ilow - 1 + MINLOC(ABS(rhoavsurf(ilow:iup)), 1)
       ELSE
-         pos_surf_dip = dft_control%pos_dir_surf_dip*bohr
-         ilayer_min = ilow - 1 + NINT(pos_surf_dip/dh(idir_surfdip, idir_surfdip)) + 1
+         ! A position within half a grid spacing of the far face rounds to layer zero.
+         pos_surf_dip = MODULO(dft_control%pos_dir_surf_dip*bohr, n_dir*dh(idir_surfdip, idir_surfdip))
+         ilayer_min = ilow + MODULO(NINT(pos_surf_dip/dh(idir_surfdip, idir_surfdip)), n_dir)
       END IF
       rhoav_min = ABS(rhoavsurf(ilayer_min))
       IF (rhoav_min >= 1.E-5_dp) THEN
          CPABORT(" Dipole correction needs more vacuum space above the surface ")
       END IF
 
-      height_min = REAL((ilayer_min - ilow), dp)*dh(idir_surfdip, idir_surfdip)
-
 !   surface dipole form average rhoavsurf
 !   \sum_i NjdjNkdkdi rhoav_i (i-imin)di
       dip_hh = 0.0_dp
       dip_fac = v_hartree_rspace%pw_grid%vol*dh(idir_surfdip, idir_surfdip)/REAL(ngrid(idir_surfdip), dp)
 
-      DO i = ilayer_min + 1, ilayer_min + ngrid(idir_surfdip)
-         hh = REAL((i - ilayer_min), dp)
-         IF (i > iup) THEN
-            irho = i - ngrid(idir_surfdip)
-         ELSE
-            irho = i
-         END IF
-! introduce a cutoff function to smoothen the edges
-         IF (ABS(irho - ilayer_min) > width) THEN
-            cutoff = 1.0_dp
-         ELSE
-            cutoff = ABS(SIN(0.5_dp*pi*REAL(ABS(irho - ilayer_min), dp)/REAL(width, dp)))
-         END IF
+      ! The moment and its potential must use the same smoothed profile.
+      DO i = 1, n_dir
+         irho = ilow + MODULO(ilayer_min - ilow + i, n_dir)
+         hh = REAL(i, dp)
+         cutoff = 1.0_dp
+         IF (ABS(irho - ilayer_min) <= width) &
+            cutoff = SIN(0.5_dp*pi*REAL(ABS(irho - ilayer_min), dp)/REAL(width, dp))
          dip_hh = dip_hh + rhoavsurf(irho)*hh*dip_fac*cutoff
+         vdip_1d(irho) = (-0.5_dp + hh*dh(idir_surfdip, idir_surfdip)/cell%hmat(idir_surfdip, idir_surfdip))*cutoff
       END DO
-
       DEALLOCATE (rhoavsurf, rhoav_loc)
-! for printing purposes [SGh]
       qs_env%surface_dipole_moment = dip_hh/bohr
-
-!    1D dipole potential profile along the perpendicular coordinate
-      vdip_1d = 0.0_dp
-      vdip_fac = dip_hh*4.0_dp*pi
-
-      DO i = ilayer_min + 1, ilayer_min + ngrid(idir_surfdip)
-         hh = REAL((i - ilayer_min), dp)*dh(idir_surfdip, idir_surfdip)
-         vdip = vdip_fac*(-0.5_dp + (hh/cell%hmat(idir_surfdip, idir_surfdip)))* &
-                v_hartree_rspace%pw_grid%dvol/surfarea
-         IF (i > iup) THEN
-            irho = i - ngrid(idir_surfdip)
-         ELSE
-            irho = i
-         END IF
-! introduce a cutoff function to smoothen the edges
-         IF (ABS(irho - ilayer_min) > width) THEN
-            cutoff = 1.0_dp
-         ELSE
-            cutoff = ABS(SIN(0.5_dp*pi*REAL(ABS(irho - ilayer_min), dp)/REAL(width, dp)))
-         END IF
-         vdip_1d(irho) = vdip*cutoff
-      END DO
+      vdip_fac = dip_hh*4.0_dp*pi*v_hartree_rspace%pw_grid%dvol/surfarea
+      vdip_1d(:) = vdip_fac*vdip_1d(:)
 
 !    Dipole correction contribution to the energy
       energy%surf_dipole = 0.5_dp*accurate_sum(vdip_1d(ilow:iup)*plane_sum_tot(ilow:iup))
