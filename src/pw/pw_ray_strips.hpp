@@ -277,7 +277,7 @@ inline void pw_extract_r3d_strip_div_post_impl(
 #if defined(__AVX512F__)
   constexpr int64_t kW = 8;
   const __m512d vcut = _mm512_set1_pd(cut);
-  const __m512d vneg0 = _mm512_set1_pd(-0.0);
+  const __m512i vneg0_i = _mm512_castpd_si512(_mm512_set1_pd(-0.0));
 #elif defined(__AVX2__)
   constexpr int64_t kW = 4;
   const __m256d vcut = _mm256_set1_pd(cut);
@@ -301,7 +301,9 @@ inline void pw_extract_r3d_strip_div_post_impl(
           if constexpr (IsFirst) {
             const __m512d vn = _mm512_loadu_pd(nt + roff);
             const __m512d den = select_gt_pd(vn, vcut, vn, vcut);
-            vft = _mm512_div_pd(_mm512_xor_pd(vft, vneg0), den);
+            const __m512d neg_vft = _mm512_castsi512_pd(
+                _mm512_xor_si512(_mm512_castpd_si512(vft), vneg0_i));
+            vft = _mm512_div_pd(neg_vft, den);
             _mm512_storeu_pd(dt + roff, vft);
           }
           return _mm512_mul_pd(vft, _mm512_loadu_pd(drho + roff));
@@ -377,7 +379,7 @@ inline void pw_scatter_r3d_strip_grad_norm_impl(
     const double vy = dy[roff];
     dz[roff] = vz;
     const double sq = (vx * vx + vy * vy) + vz * vz;
-    norm_drho[roff] = std::sqrt(cp2k::math::select_bits(sq >= 0.0, sq, 0.0));
+    norm_drho[roff] = std::sqrt(sq);
     if constexpr (HasTot) {
       tx[roff] = vx;
       ty[roff] = vy;

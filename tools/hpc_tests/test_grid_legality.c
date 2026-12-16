@@ -196,7 +196,9 @@ int main(void) {
                                                  ra, rb, rp, cab_in, cxyz_mlr);
           assert(ok_c);
           for (int i = 0; i < cxyz_len; ++i) {
+            assert(isfinite(cxyz_ref[i]) && isfinite(cxyz_mlr[i]));
             double e = fabs(cxyz_ref[i] - cxyz_mlr[i]);
+            assert(isfinite(e));
             if (e > max_cab_err)
               max_cab_err = e;
           }
@@ -206,7 +208,9 @@ int main(void) {
                                                  ra, rb, rp, cab_mlr, cxyz_in);
           assert(ok_i);
           for (int i = 0; i < n2 * n1; ++i) {
+            assert(isfinite(cab_ref[i]) && isfinite(cab_mlr[i]));
             double e = fabs(cab_ref[i] - cab_mlr[i]);
+            assert(isfinite(e));
             if (e > max_cab_err)
               max_cab_err = e;
           }
@@ -223,7 +227,9 @@ int main(void) {
             lhs += ax[i] * cxyz_in[i];
           for (int i = 0; i < n2 * n1; ++i)
             rhs += cab_in[i] * aty[i];
+          assert(isfinite(lhs) && isfinite(rhs));
           double ae = fabs(lhs - rhs);
+          assert(isfinite(ae));
           if (ae > max_adj_cab)
             max_adj_cab = ae;
         }
@@ -233,7 +239,8 @@ int main(void) {
   printf("[PASS] cab<->cxyz (25 pairs x lmin, pre-accum + adjoint): "
          "max_err=%.2e, max_adj_err=%.2e\n",
          max_cab_err, max_adj_cab);
-  assert(max_cab_err < 1e-13 && max_adj_cab < 1e-13);
+  assert(isfinite(max_cab_err) && isfinite(max_adj_cab) &&
+         max_cab_err < 1e-13 && max_adj_cab < 1e-13);
 
   /* 2. Triangular z<->xy (lp=0..6) + adjointness */
   double max_z2xy_err = 0.0, max_adj_z2xy = 0.0;
@@ -263,7 +270,9 @@ int main(void) {
       for (int lx = 0; lx <= lp - ly; ++lx)
         for (int s = 0; s < 2; ++s) {
           int idx = ly * lp1 * 2 + lx * 2 + s;
+          assert(isfinite(cxy_ref[idx]) && isfinite(cxy_mlr[idx]));
           double e = fabs(cxy_ref[idx] - cxy_mlr[idx]);
+          assert(isfinite(e));
           if (e > max_z2xy_err)
             max_z2xy_err = e;
         }
@@ -271,7 +280,9 @@ int main(void) {
     assert(grid_cpu_factorized_cxy_to_cxyz_int(lp, 3, 19, stride, polz, cxy_in,
                                           cxyz_mlr));
     for (int i = 0; i < cxyz_len; ++i) {
+      assert(isfinite(cxyz_ref[i]) && isfinite(cxyz_mlr[i]));
       double e = fabs(cxyz_ref[i] - cxyz_mlr[i]);
+      assert(isfinite(e));
       if (e > max_z2xy_err)
         max_z2xy_err = e;
     }
@@ -290,14 +301,17 @@ int main(void) {
         }
     for (int i = 0; i < cxyz_len; ++i)
       rhs += cxyz_in[i] * aty[i];
+    assert(isfinite(lhs) && isfinite(rhs));
     double ae = fabs(lhs - rhs);
+    assert(isfinite(ae));
     if (ae > max_adj_z2xy)
       max_adj_z2xy = ae;
   }
   printf("[PASS] cxyz<->cxy (lp=0..6, dirty-cxy overwrite + adjoint): "
          "max_err=%.2e, max_adj_err=%.2e\n",
          max_z2xy_err, max_adj_z2xy);
-  assert(max_z2xy_err < 1e-13 && max_adj_z2xy < 1e-13);
+  assert(isfinite(max_z2xy_err) && isfinite(max_adj_z2xy) &&
+         max_z2xy_err < 1e-13 && max_adj_z2xy < 1e-13);
 
   /* 3. Per-k1-plane fused masked cxy<->grid across wrapped & aliased grids +
    * adjointness */

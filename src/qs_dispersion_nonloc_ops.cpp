@@ -290,6 +290,15 @@ inline void vdw_q0_exact_point(double rho_v, double gx_v, double gy_v,
     dg_out = nan_v;
     return;
   }
+  if (alpha >= 30.0) {
+    // At alpha >= 30, sum_{k=1}^{12} alpha^k/k > 4.4e16 >> 746, so exp(-expon)
+    // underflows strictly to 0 and expm1(-expon) == -1 without overflowing alpha^11
+    // into (+Inf) * 0.0 = NaN in deriv * exp_neg.
+    q0_out = std::isless(q_cut, q_min) ? q_min : q_cut;
+    dr_out = 0.0;
+    dg_out = 0.0;
+    return;
+  }
 
   double deriv = 0.0;
   double mult = 1.0;
@@ -312,19 +321,12 @@ inline void vdw_q0_exact_point(double rho_v, double gx_v, double gy_v,
   } else if (neg_exp <= -746.0) {
     exp_neg = 0.0;
     expm1_neg = -1.0;
-  } else if (neg_exp < -708.0) {
-    constexpr double kLn2 = 0.69314718055994530942;
-    constexpr double kPow2M100 =
-        std::bit_cast<double>((1023ULL - 100ULL) << 52);
-    exp_neg = cp2k::math::exp_f64(neg_exp + 100.0 * kLn2) * kPow2M100;
-    expm1_neg = -1.0;
   } else if (neg_exp > 708.0) {
     exp_neg = std::numeric_limits<double>::infinity();
     expm1_neg = std::numeric_limits<double>::infinity();
   } else {
-    const cp2k::math::ExpExpm1 ee = cp2k::math::exp_expm1_f64(neg_exp);
-    exp_neg = ee.exp_val;
-    expm1_neg = ee.expm1_val;
+    exp_neg = std::exp(neg_exp);
+    expm1_neg = std::expm1(neg_exp);
   }
 
   const double q0_raw = (-q_cut) * expm1_neg;

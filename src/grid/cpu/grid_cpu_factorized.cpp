@@ -20,6 +20,10 @@
 #include <cstring>
 #include <utility>
 
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace {
 
 constexpr int kGridMcStride = 64;
@@ -29,61 +33,156 @@ constexpr int kZ2xyMaxLp = 6;
 constexpr int kColFusedMaxLp = 5;
 constexpr int kIntFusedMaxLp = 6;
 
-#if defined(__GNUC__) || defined(__clang__)
-using Vec8 = double __attribute__((vector_size(64)));
+#if defined(__AVX512F__)
+using Vec8 = __m512d;
 [[gnu::always_inline]] inline Vec8 vec8_zero() noexcept {
-  return Vec8{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  return _mm512_setzero_pd();
 }
 [[gnu::always_inline]] inline Vec8 vec8_splat(double s) noexcept {
-  return Vec8{s, s, s, s, s, s, s, s};
+  return _mm512_set1_pd(s);
 }
 [[gnu::always_inline]] inline Vec8 vec8_load(const double *p) noexcept {
-  Vec8 v;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
+  return _mm512_loadu_pd(p);
 }
 [[gnu::always_inline]] inline Vec8 vec8_load_partial(const double *p,
                                                       int rem) noexcept {
-  Vec8 v = vec8_zero();
-#pragma GCC unroll 8
-  for (int k = 0; k < 8; ++k)
-    if (k < rem)
-      v[k] = p[k];
-  return v;
+  const __mmask8 m = static_cast<__mmask8>((1u << rem) - 1u);
+  return _mm512_maskz_loadu_pd(m, p);
 }
 [[gnu::always_inline]] inline void vec8_store(double *p, Vec8 v) noexcept {
-  std::memcpy(p, &v, sizeof(v));
+  _mm512_storeu_pd(p, v);
+}
+[[gnu::always_inline]] inline void vec8_store_partial(double *p, Vec8 v,
+                                                      int rem) noexcept {
+  const __mmask8 m = static_cast<__mmask8>((1u << rem) - 1u);
+  _mm512_mask_storeu_pd(p, m, v);
 }
 [[gnu::always_inline]] inline void vec8_add_store(double *p, Vec8 v) noexcept {
-  vec8_store(p, vec8_load(p) + v);
+  _mm512_storeu_pd(p, _mm512_add_pd(_mm512_loadu_pd(p), v));
+}
+[[gnu::always_inline]] inline void vec8_add_store_partial(double *p, Vec8 v,
+                                                          int rem) noexcept {
+  const __mmask8 m = static_cast<__mmask8>((1u << rem) - 1u);
+  _mm512_mask_storeu_pd(p, m, _mm512_add_pd(_mm512_maskz_loadu_pd(m, p), v));
 }
 [[gnu::always_inline]] inline Vec8 vec8_mul_s(Vec8 a, double s) noexcept {
-  return a * vec8_splat(s);
+  return _mm512_mul_pd(a, _mm512_set1_pd(s));
 }
 [[gnu::always_inline]] inline Vec8 vec8_fma_s(Vec8 a, double s,
                                                 Vec8 c) noexcept {
-  return a * vec8_splat(s) + c;
+  return _mm512_fmadd_pd(a, _mm512_set1_pd(s), c);
 }
 [[gnu::always_inline]] inline Vec8 vec8_fma_v(Vec8 a, Vec8 b, Vec8 c) noexcept {
-  return a * b + c;
+  return _mm512_fmadd_pd(a, b, c);
 }
 [[gnu::always_inline]] inline double vec8_hsum(Vec8 a) noexcept {
-  return (((a[0] + a[4]) + (a[2] + a[6])) +
-          ((a[1] + a[5]) + (a[3] + a[7])));
+  const __m256d s256 =
+      _mm256_add_pd(_mm512_castpd512_pd256(a), _mm512_extractf64x4_pd(a, 1));
+  const __m128d s128 =
+      _mm_add_pd(_mm256_castpd256_pd128(s256), _mm256_extractf128_pd(s256, 1));
+  return _mm_cvtsd_f64(_mm_add_sd(s128, _mm_unpackhi_pd(s128, s128)));
+}
+[[gnu::always_inline]] inline void vec8_hsum4(Vec8 a0, Vec8 a1, Vec8 a2, Vec8 a3,
+                                              double out[4]) noexcept {
+  const __m256d s0 =
+      _mm256_add_pd(_mm512_castpd512_pd256(a0), _mm512_extractf64x4_pd(a0, 1));
+  const __m256d s1 =
+      _mm256_add_pd(_mm512_castpd512_pd256(a1), _mm512_extractf64x4_pd(a1, 1));
+  const __m256d s2 =
+      _mm256_add_pd(_mm512_castpd512_pd256(a2), _mm512_extractf64x4_pd(a2, 1));
+  const __m256d s3 =
+      _mm256_add_pd(_mm512_castpd512_pd256(a3), _mm512_extractf64x4_pd(a3, 1));
+  const __m256d p01 = _mm256_hadd_pd(s0, s1);  // [00+01, 10+11, 02+03, 12+13]
+  const __m256d p23 = _mm256_hadd_pd(s2, s3);  // [20+21, 30+31, 22+23, 32+33]
+  const __m128d lo01 = _mm256_castpd256_pd128(p01);
+  const __m128d hi01 = _mm256_extractf128_pd(p01, 1);
+  const __m128d lo23 = _mm256_castpd256_pd128(p23);
+  const __m128d hi23 = _mm256_extractf128_pd(p23, 1);
+  _mm_storeu_pd(out, _mm_add_pd(lo01, hi01));
+  _mm_storeu_pd(out + 2, _mm_add_pd(lo23, hi23));
+}
+#elif defined(__AVX2__)
+struct Vec8 {
+  __m256d lo;
+  __m256d hi;
+};
+[[gnu::always_inline]] inline Vec8 vec8_zero() noexcept {
+  return {_mm256_setzero_pd(), _mm256_setzero_pd()};
+}
+[[gnu::always_inline]] inline Vec8 vec8_splat(double s) noexcept {
+  const __m256d v = _mm256_set1_pd(s);
+  return {v, v};
+}
+[[gnu::always_inline]] inline Vec8 vec8_load(const double *p) noexcept {
+  return {_mm256_loadu_pd(p), _mm256_loadu_pd(p + 4)};
+}
+[[gnu::always_inline]] inline Vec8 vec8_load_partial(const double *p,
+                                                      int rem) noexcept {
+  alignas(32) double buf[8] = {};
+  for (int k = 0; k < rem; ++k)
+    buf[k] = p[k];
+  return vec8_load(buf);
+}
+[[gnu::always_inline]] inline void vec8_store(double *p, Vec8 v) noexcept {
+  _mm256_storeu_pd(p, v.lo);
+  _mm256_storeu_pd(p + 4, v.hi);
+}
+[[gnu::always_inline]] inline void vec8_store_partial(double *p, Vec8 v,
+                                                      int rem) noexcept {
+  alignas(32) double buf[8];
+  vec8_store(buf, v);
+  for (int k = 0; k < rem; ++k)
+    p[k] = buf[k];
+}
+[[gnu::always_inline]] inline void vec8_add_store(double *p, Vec8 v) noexcept {
+  _mm256_storeu_pd(p, _mm256_add_pd(_mm256_loadu_pd(p), v.lo));
+  _mm256_storeu_pd(p + 4, _mm256_add_pd(_mm256_loadu_pd(p + 4), v.hi));
+}
+[[gnu::always_inline]] inline void vec8_add_store_partial(double *p, Vec8 v,
+                                                          int rem) noexcept {
+  alignas(32) double buf[8];
+  vec8_store(buf, v);
+  for (int k = 0; k < rem; ++k)
+    p[k] += buf[k];
+}
+[[gnu::always_inline]] inline Vec8 vec8_mul_s(Vec8 a, double s) noexcept {
+  const __m256d vs = _mm256_set1_pd(s);
+  return {_mm256_mul_pd(a.lo, vs), _mm256_mul_pd(a.hi, vs)};
+}
+[[gnu::always_inline]] inline Vec8 vec8_fma_v(Vec8 a, Vec8 b, Vec8 c) noexcept {
+#ifdef __FMA__
+  return {_mm256_fmadd_pd(a.lo, b.lo, c.lo), _mm256_fmadd_pd(a.hi, b.hi, c.hi)};
+#else
+  return {_mm256_add_pd(_mm256_mul_pd(a.lo, b.lo), c.lo),
+          _mm256_add_pd(_mm256_mul_pd(a.hi, b.hi), c.hi)};
+#endif
+}
+[[gnu::always_inline]] inline Vec8 vec8_fma_s(Vec8 a, double s,
+                                                Vec8 c) noexcept {
+  return vec8_fma_v(a, vec8_splat(s), c);
+}
+[[gnu::always_inline]] inline double vec8_hsum(Vec8 a) noexcept {
+  const __m256d s256 = _mm256_add_pd(a.lo, a.hi);
+  const __m128d s128 =
+      _mm_add_pd(_mm256_castpd256_pd128(s256), _mm256_extractf128_pd(s256, 1));
+  return _mm_cvtsd_f64(_mm_add_sd(s128, _mm_unpackhi_pd(s128, s128)));
+}
+[[gnu::always_inline]] inline void vec8_hsum4(Vec8 a0, Vec8 a1, Vec8 a2, Vec8 a3,
+                                              double out[4]) noexcept {
+  out[0] = vec8_hsum(a0);
+  out[1] = vec8_hsum(a1);
+  out[2] = vec8_hsum(a2);
+  out[3] = vec8_hsum(a3);
 }
 #else
-struct alignas(64) Vec8 {
+struct Vec8 {
   double d[8];
-  double operator[](int k) const noexcept { return d[k]; }
-  double &operator[](int k) noexcept { return d[k]; }
-  Vec8 operator+(const Vec8 &o) const noexcept {
-    Vec8 r;
-    for (int k = 0; k < 8; ++k) r.d[k] = d[k] + o.d[k];
-    return r;
-  }
 };
 [[gnu::always_inline]] inline Vec8 vec8_zero() noexcept {
   return {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+}
+[[gnu::always_inline]] inline Vec8 vec8_splat(double s) noexcept {
+  return {{s, s, s, s, s, s, s, s}};
 }
 [[gnu::always_inline]] inline Vec8 vec8_load(const double *p) noexcept {
   Vec8 v;
@@ -99,8 +198,16 @@ struct alignas(64) Vec8 {
 [[gnu::always_inline]] inline void vec8_store(double *p, Vec8 v) noexcept {
   for (int k = 0; k < 8; ++k) p[k] = v.d[k];
 }
+[[gnu::always_inline]] inline void vec8_store_partial(double *p, Vec8 v,
+                                                      int rem) noexcept {
+  for (int k = 0; k < rem; ++k) p[k] = v.d[k];
+}
 [[gnu::always_inline]] inline void vec8_add_store(double *p, Vec8 v) noexcept {
   for (int k = 0; k < 8; ++k) p[k] += v.d[k];
+}
+[[gnu::always_inline]] inline void vec8_add_store_partial(double *p, Vec8 v,
+                                                          int rem) noexcept {
+  for (int k = 0; k < rem; ++k) p[k] += v.d[k];
 }
 [[gnu::always_inline]] inline Vec8 vec8_mul_s(Vec8 a, double s) noexcept {
   Vec8 r;
@@ -121,6 +228,13 @@ struct alignas(64) Vec8 {
 [[gnu::always_inline]] inline double vec8_hsum(Vec8 a) noexcept {
   return (((a.d[0] + a.d[4]) + (a.d[2] + a.d[6])) +
           ((a.d[1] + a.d[5]) + (a.d[3] + a.d[7])));
+}
+[[gnu::always_inline]] inline void vec8_hsum4(Vec8 a0, Vec8 a1, Vec8 a2, Vec8 a3,
+                                              double out[4]) noexcept {
+  out[0] = vec8_hsum(a0);
+  out[1] = vec8_hsum(a1);
+  out[2] = vec8_hsum(a2);
+  out[3] = vec8_hsum(a3);
 }
 #endif
 
@@ -194,7 +308,7 @@ void move_center_impl(const double *__restrict__ inp, double *__restrict__ out,
 #endif
   constexpr int kNc = mc_ncoset(L);
   static constexpr auto kPlan = make_ruffini_plan<L, Adjoint>();
-  const double d_vals[3] = {dx, dy, dz};
+  const Vec8 vd[3] = {vec8_splat(dx), vec8_splat(dy), vec8_splat(dz)};
 
   for (int64_t b = 0; b < m; b += 8) {
     const int rem = (m - b < 8) ? static_cast<int>(m - b) : 8;
@@ -203,21 +317,14 @@ void move_center_impl(const double *__restrict__ inp, double *__restrict__ out,
       for (int r = 0; r < kNc; ++r)
         cur[r] = vec8_load(inp + r * kGridMcStride + b);
     } else {
-      for (int r = 0; r < kNc; ++r) {
-        const double *__restrict__ row = inp + r * kGridMcStride + b;
-        Vec8 v = vec8_zero();
-#pragma GCC unroll 8
-        for (int k = 0; k < 8; ++k)
-          if (k < rem)
-            v[k] = row[k];
-        cur[r] = v;
-      }
+      for (int r = 0; r < kNc; ++r)
+        cur[r] = vec8_load_partial(inp + r * kGridMcStride + b, rem);
     }
 
     // Apply along each axis; compile-time step expansion vectorizes to ZMM.
     [&]<std::size_t... Is>(std::index_sequence<Is...>) {
       ((cur[kPlan.steps[Is].dst] =
-            vec8_fma_s(cur[kPlan.steps[Is].src], d_vals[kPlan.steps[Is].ax],
+            vec8_fma_v(cur[kPlan.steps[Is].src], vd[kPlan.steps[Is].ax],
                        cur[kPlan.steps[Is].dst])),
        ...);
     }(std::make_index_sequence<static_cast<std::size_t>(kPlan.count)>{});
@@ -226,13 +333,8 @@ void move_center_impl(const double *__restrict__ inp, double *__restrict__ out,
       for (int r = 0; r < kNc; ++r)
         vec8_store(out + r * kGridMcStride + b, cur[r]);
     } else {
-      for (int r = 0; r < kNc; ++r) {
-        double *__restrict__ row = out + r * kGridMcStride + b;
-#pragma GCC unroll 8
-        for (int k = 0; k < 8; ++k)
-          if (k < rem)
-            row[k] = cur[r][k];
-      }
+      for (int r = 0; r < kNc; ++r)
+        vec8_store_partial(out + r * kGridMcStride + b, cur[r], rem);
     }
   }
 }
@@ -320,14 +422,13 @@ void plane_impl(const double *__restrict__ cxy_in, const double *__restrict__ po
     const int64_t gb2 = p0_off + jg2_nx;
     const int64_t gb3 = p1_off + jg2_nx;
 
-    double py1[kLp1], py2[kLp1];
-#pragma GCC unroll 8
-    for (int l = 0; l < kLp1; ++l) {
-      py1[l] = poly[l * pol_stride + j1c];
-      py2[l] = poly[l * pol_stride + j2c];
-    }
-
     if constexpr (!Integrate) {
+      double py1[kLp1], py2[kLp1];
+#pragma GCC unroll 8
+      for (int l = 0; l < kLp1; ++l) {
+        py1[l] = poly[l * pol_stride + j1c];
+        py2[l] = poly[l * pol_stride + j2c];
+      }
       alignas(64) double cx[kLp1][4];
 #pragma GCC unroll 8
       for (int lxp = 0; lxp < kLp1; ++lxp) {
@@ -367,38 +468,7 @@ void plane_impl(const double *__restrict__ cxy_in, const double *__restrict__ po
         double *g3 = grid_inout + gb3 + ig;
 
         int64_t x = 0;
-        for (; x + 16 <= span; x += 16) {
-          const Vec8 p0a = vec8_load(polx + isc + x);
-          const Vec8 p0b = vec8_load(polx + isc + x + 8);
-          Vec8 r0a = vec8_mul_s(p0a, cx[0][0]), r0b = vec8_mul_s(p0b, cx[0][0]);
-          Vec8 r1a = vec8_mul_s(p0a, cx[0][1]), r1b = vec8_mul_s(p0b, cx[0][1]);
-          Vec8 r2a = vec8_mul_s(p0a, cx[0][2]), r2b = vec8_mul_s(p0b, cx[0][2]);
-          Vec8 r3a = vec8_mul_s(p0a, cx[0][3]), r3b = vec8_mul_s(p0b, cx[0][3]);
-#pragma GCC unroll 8
-          for (int l = 1; l < kLp1; ++l) {
-            const double *__restrict__ pl = polx + l * pol_stride + isc + x;
-            const Vec8 pa = vec8_load(pl), pb = vec8_load(pl + 8);
-            const double c0 = cx[l][0], c1 = cx[l][1], c2 = cx[l][2],
-                         c3 = cx[l][3];
-            r0a = vec8_fma_s(pa, c0, r0a);
-            r0b = vec8_fma_s(pb, c0, r0b);
-            r1a = vec8_fma_s(pa, c1, r1a);
-            r1b = vec8_fma_s(pb, c1, r1b);
-            r2a = vec8_fma_s(pa, c2, r2a);
-            r2b = vec8_fma_s(pb, c2, r2b);
-            r3a = vec8_fma_s(pa, c3, r3a);
-            r3b = vec8_fma_s(pb, c3, r3b);
-          }
-          vec8_add_store(g0 + x, r0a);
-          vec8_add_store(g0 + x + 8, r0b);
-          vec8_add_store(g1 + x, r1a);
-          vec8_add_store(g1 + x + 8, r1b);
-          vec8_add_store(g2 + x, r2a);
-          vec8_add_store(g2 + x + 8, r2b);
-          vec8_add_store(g3 + x, r3a);
-          vec8_add_store(g3 + x + 8, r3b);
-        }
-        if (x + 8 <= span) {
+        for (; x + 8 <= span; x += 8) {
           const Vec8 p0 = vec8_load(polx + isc + x);
           Vec8 r0 = vec8_mul_s(p0, cx[0][0]);
           Vec8 r1 = vec8_mul_s(p0, cx[0][1]);
@@ -416,28 +486,111 @@ void plane_impl(const double *__restrict__ cxy_in, const double *__restrict__ po
           vec8_add_store(g1 + x, r1);
           vec8_add_store(g2 + x, r2);
           vec8_add_store(g3 + x, r3);
-          x += 8;
         }
-        for (; x < span; ++x) {
-          const double pv0 = polx[isc + x];
-          double r0 = pv0 * cx[0][0];
-          double r1 = pv0 * cx[0][1];
-          double r2 = pv0 * cx[0][2];
-          double r3 = pv0 * cx[0][3];
+        if (x < span) {
+          const int rem = static_cast<int>(span - x);
+          const Vec8 p0 = vec8_load_partial(polx + isc + x, rem);
+          Vec8 r0 = vec8_mul_s(p0, cx[0][0]);
+          Vec8 r1 = vec8_mul_s(p0, cx[0][1]);
+          Vec8 r2 = vec8_mul_s(p0, cx[0][2]);
+          Vec8 r3 = vec8_mul_s(p0, cx[0][3]);
 #pragma GCC unroll 8
           for (int l = 1; l < kLp1; ++l) {
-            const double pv = polx[l * pol_stride + isc + x];
-            r0 = std::fma(pv, cx[l][0], r0);
-            r1 = std::fma(pv, cx[l][1], r1);
-            r2 = std::fma(pv, cx[l][2], r2);
-            r3 = std::fma(pv, cx[l][3], r3);
+            const Vec8 pv = vec8_load_partial(polx + l * pol_stride + isc + x, rem);
+            r0 = vec8_fma_s(pv, cx[l][0], r0);
+            r1 = vec8_fma_s(pv, cx[l][1], r1);
+            r2 = vec8_fma_s(pv, cx[l][2], r2);
+            r3 = vec8_fma_s(pv, cx[l][3], r3);
           }
-          g0[x] += r0;
-          g1[x] += r1;
-          g2[x] += r2;
-          g3[x] += r3;
+          vec8_add_store_partial(g0 + x, r0, rem);
+          vec8_add_store_partial(g1 + x, r1, rem);
+          vec8_add_store_partial(g2 + x, r2, rem);
+          vec8_add_store_partial(g3 + x, r3, rem);
         }
         istart = istop + 1;
+      }
+    } else if constexpr (LP == 6) {
+      // Split k1 (g0, g2) and k2 (g1, g3) at LP == 6 so 14 accs + 2 grid
+      // + 1 polx = 17 <= 32 ZMMs (zero stack spills, full x+=16).
+      for (int p_idx = 0; p_idx < 2; ++p_idx) {
+        const int64_t p_off = (p_idx == 0) ? p0_off : p1_off;
+        const int64_t gba = p_off + jg1_nx;
+        const int64_t gbb = p_off + jg2_nx;
+        Vec8 acc_a[kLp1], acc_b[kLp1];
+#pragma GCC unroll 8
+        for (int l = 0; l < kLp1; ++l) {
+          acc_a[l] = vec8_zero();
+          acc_b[l] = vec8_zero();
+        }
+        int64_t istart = lb;
+        while (istart <= ub) {
+          const int64_t isc = istart + cmax;
+          const int64_t istop =
+              std::min(ub, istart + static_cast<int64_t>(secx[isc]));
+          const int64_t span = istop - istart + 1;
+          const int64_t ig = mapx[isc];
+          const double *ga = grid_inout + gba + ig;
+          const double *gb = grid_inout + gbb + ig;
+          int64_t x = 0;
+          for (; x + 16 <= span; x += 16) {
+            const Vec8 va0 = vec8_load(ga + x);
+            const Vec8 vb0 = vec8_load(gb + x);
+#pragma GCC unroll 8
+            for (int l = 0; l < kLp1; ++l) {
+              const Vec8 pv = vec8_load(polx + l * pol_stride + isc + x);
+              acc_a[l] = vec8_fma_v(pv, va0, acc_a[l]);
+              acc_b[l] = vec8_fma_v(pv, vb0, acc_b[l]);
+            }
+            const Vec8 va1 = vec8_load(ga + x + 8);
+            const Vec8 vb1 = vec8_load(gb + x + 8);
+#pragma GCC unroll 8
+            for (int l = 0; l < kLp1; ++l) {
+              const Vec8 pv = vec8_load(polx + l * pol_stride + isc + x + 8);
+              acc_a[l] = vec8_fma_v(pv, va1, acc_a[l]);
+              acc_b[l] = vec8_fma_v(pv, vb1, acc_b[l]);
+            }
+          }
+          if (x + 8 <= span) {
+            const Vec8 va = vec8_load(ga + x);
+            const Vec8 vb = vec8_load(gb + x);
+#pragma GCC unroll 8
+            for (int l = 0; l < kLp1; ++l) {
+              const Vec8 pv = vec8_load(polx + l * pol_stride + isc + x);
+              acc_a[l] = vec8_fma_v(pv, va, acc_a[l]);
+              acc_b[l] = vec8_fma_v(pv, vb, acc_b[l]);
+            }
+            x += 8;
+          }
+          if (x < span) {
+            const int rem = static_cast<int>(span - x);
+            const Vec8 va = vec8_load_partial(ga + x, rem);
+            const Vec8 vb = vec8_load_partial(gb + x, rem);
+#pragma GCC unroll 8
+            for (int l = 0; l < kLp1; ++l) {
+              const Vec8 pv = vec8_load_partial(polx + l * pol_stride + isc + x, rem);
+              acc_a[l] = vec8_fma_v(pv, va, acc_a[l]);
+              acc_b[l] = vec8_fma_v(pv, vb, acc_b[l]);
+            }
+          }
+          istart = istop + 1;
+        }
+        alignas(64) double r_a[kLp1], r_b[kLp1];
+#pragma GCC unroll 8
+        for (int l = 0; l < kLp1; ++l) {
+          r_a[l] = vec8_hsum(acc_a[l]);
+          r_b[l] = vec8_hsum(acc_b[l]);
+        }
+#pragma GCC unroll 8
+        for (int lyp = 0; lyp < kLp1; ++lyp) {
+          const double py1_v = poly[lyp * pol_stride + j1c];
+          const double py2_v = poly[lyp * pol_stride + j2c];
+#pragma GCC unroll 8
+          for (int lxp = 0; lxp < kLp1 - lyp; ++lxp) {
+            const int idx = lyp * kLp1 * 2 + lxp * 2 + p_idx;
+            cxy_out[idx] =
+                std::fma(r_b[lxp], py2_v, std::fma(r_a[lxp], py1_v, cxy_out[idx]));
+          }
+        }
       }
     } else {
       Vec8 acc[kLp1][4];
@@ -459,35 +612,62 @@ void plane_impl(const double *__restrict__ cxy_in, const double *__restrict__ po
         const double *g3 = grid_inout + gb3 + ig;
 
         int64_t x = 0;
-        if constexpr (LP >= 2 && LP <= 5) {
+        if constexpr (LP >= 2 && LP <= 4) {
           for (; x + 16 <= span; x += 16) {
-            const Vec8 g0a = vec8_load(g0 + x), g0b = vec8_load(g0 + x + 8);
-            const Vec8 g1a = vec8_load(g1 + x), g1b = vec8_load(g1 + x + 8);
-            const Vec8 g2a = vec8_load(g2 + x), g2b = vec8_load(g2 + x + 8);
-            const Vec8 g3a = vec8_load(g3 + x), g3b = vec8_load(g3 + x + 8);
+            const Vec8 g0a = vec8_load(g0 + x);
+            const Vec8 g1a = vec8_load(g1 + x);
+            const Vec8 g2a = vec8_load(g2 + x);
+            const Vec8 g3a = vec8_load(g3 + x);
 #pragma GCC unroll 8
             for (int l = 0; l < kLp1; ++l) {
-              const double *__restrict__ pl = polx + l * pol_stride + isc + x;
-              const Vec8 pva = vec8_load(pl), pvb = vec8_load(pl + 8);
-              acc[l][0] = vec8_fma_v(pvb, g0b, vec8_fma_v(pva, g0a, acc[l][0]));
-              acc[l][1] = vec8_fma_v(pvb, g1b, vec8_fma_v(pva, g1a, acc[l][1]));
-              acc[l][2] = vec8_fma_v(pvb, g2b, vec8_fma_v(pva, g2a, acc[l][2]));
-              acc[l][3] = vec8_fma_v(pvb, g3b, vec8_fma_v(pva, g3a, acc[l][3]));
+              const Vec8 pva = vec8_load(polx + l * pol_stride + isc + x);
+              acc[l][0] = vec8_fma_v(pva, g0a, acc[l][0]);
+              acc[l][1] = vec8_fma_v(pva, g1a, acc[l][1]);
+              acc[l][2] = vec8_fma_v(pva, g2a, acc[l][2]);
+              acc[l][3] = vec8_fma_v(pva, g3a, acc[l][3]);
+            }
+            const Vec8 g0b = vec8_load(g0 + x + 8);
+            const Vec8 g1b = vec8_load(g1 + x + 8);
+            const Vec8 g2b = vec8_load(g2 + x + 8);
+            const Vec8 g3b = vec8_load(g3 + x + 8);
+#pragma GCC unroll 8
+            for (int l = 0; l < kLp1; ++l) {
+              const Vec8 pvb = vec8_load(polx + l * pol_stride + isc + x + 8);
+              acc[l][0] = vec8_fma_v(pvb, g0b, acc[l][0]);
+              acc[l][1] = vec8_fma_v(pvb, g1b, acc[l][1]);
+              acc[l][2] = vec8_fma_v(pvb, g2b, acc[l][2]);
+              acc[l][3] = vec8_fma_v(pvb, g3b, acc[l][3]);
             }
           }
-        }
-        for (; x + 8 <= span; x += 8) {
-          const Vec8 gv0 = vec8_load(g0 + x);
-          const Vec8 gv1 = vec8_load(g1 + x);
-          const Vec8 gv2 = vec8_load(g2 + x);
-          const Vec8 gv3 = vec8_load(g3 + x);
+          if (x + 8 <= span) {
+            const Vec8 gv0 = vec8_load(g0 + x);
+            const Vec8 gv1 = vec8_load(g1 + x);
+            const Vec8 gv2 = vec8_load(g2 + x);
+            const Vec8 gv3 = vec8_load(g3 + x);
 #pragma GCC unroll 8
-          for (int l = 0; l < kLp1; ++l) {
-            const Vec8 pv = vec8_load(polx + l * pol_stride + isc + x);
-            acc[l][0] = vec8_fma_v(pv, gv0, acc[l][0]);
-            acc[l][1] = vec8_fma_v(pv, gv1, acc[l][1]);
-            acc[l][2] = vec8_fma_v(pv, gv2, acc[l][2]);
-            acc[l][3] = vec8_fma_v(pv, gv3, acc[l][3]);
+            for (int l = 0; l < kLp1; ++l) {
+              const Vec8 pv = vec8_load(polx + l * pol_stride + isc + x);
+              acc[l][0] = vec8_fma_v(pv, gv0, acc[l][0]);
+              acc[l][1] = vec8_fma_v(pv, gv1, acc[l][1]);
+              acc[l][2] = vec8_fma_v(pv, gv2, acc[l][2]);
+              acc[l][3] = vec8_fma_v(pv, gv3, acc[l][3]);
+            }
+            x += 8;
+          }
+        } else {
+          for (; x + 8 <= span; x += 8) {
+            const Vec8 gv0 = vec8_load(g0 + x);
+            const Vec8 gv1 = vec8_load(g1 + x);
+            const Vec8 gv2 = vec8_load(g2 + x);
+            const Vec8 gv3 = vec8_load(g3 + x);
+#pragma GCC unroll 8
+            for (int l = 0; l < kLp1; ++l) {
+              const Vec8 pv = vec8_load(polx + l * pol_stride + isc + x);
+              acc[l][0] = vec8_fma_v(pv, gv0, acc[l][0]);
+              acc[l][1] = vec8_fma_v(pv, gv1, acc[l][1]);
+              acc[l][2] = vec8_fma_v(pv, gv2, acc[l][2]);
+              acc[l][3] = vec8_fma_v(pv, gv3, acc[l][3]);
+            }
           }
         }
         if (x < span) {
@@ -511,20 +691,28 @@ void plane_impl(const double *__restrict__ cxy_in, const double *__restrict__ po
       alignas(64) double cx_r[kLp1][4];
 #pragma GCC unroll 8
       for (int l = 0; l < kLp1; ++l) {
-        for (int k = 0; k < 4; ++k)
-          cx_r[l][k] = vec8_hsum(acc[l][k]);
+        if constexpr (LP >= 4) {
+          vec8_hsum4(acc[l][0], acc[l][1], acc[l][2], acc[l][3], cx_r[l]);
+        } else {
+          cx_r[l][0] = vec8_hsum(acc[l][0]);
+          cx_r[l][1] = vec8_hsum(acc[l][1]);
+          cx_r[l][2] = vec8_hsum(acc[l][2]);
+          cx_r[l][3] = vec8_hsum(acc[l][3]);
+        }
       }
 #pragma GCC unroll 8
       for (int lyp = 0; lyp < kLp1; ++lyp) {
+        const double py1_v = poly[lyp * pol_stride + j1c];
+        const double py2_v = poly[lyp * pol_stride + j2c];
 #pragma GCC unroll 8
         for (int lxp = 0; lxp < kLp1 - lyp; ++lxp) {
           const int idx = lyp * kLp1 * 2 + lxp * 2;
           cxy_out[idx + 0] = std::fma(
-              cx_r[lxp][2], py2[lyp],
-              std::fma(cx_r[lxp][0], py1[lyp], cxy_out[idx + 0]));
+              cx_r[lxp][2], py2_v,
+              std::fma(cx_r[lxp][0], py1_v, cxy_out[idx + 0]));
           cxy_out[idx + 1] = std::fma(
-              cx_r[lxp][3], py2[lyp],
-              std::fma(cx_r[lxp][1], py1[lyp], cxy_out[idx + 1]));
+              cx_r[lxp][3], py2_v,
+              std::fma(cx_r[lxp][1], py1_v, cxy_out[idx + 1]));
         }
       }
     }
@@ -611,12 +799,14 @@ int grid_cpu_factorized_mode(void) {
   int v = g_grid_mode.load(std::memory_order_relaxed);
   if (v < 0) [[unlikely]] {
     const int parsed = cp2k::hpc::parse_env_int("CP2K_MLIR_GRID", 7);
-    if (parsed == 1)
+    if (parsed <= 0)
+      v = 0;
+    else if (parsed == 1)
       v = 7;
     else if (parsed >= 10)
-      v = parsed - 10;
+      v = (parsed - 10) & 7;
     else
-      v = parsed;
+      v = parsed & 7;
     g_grid_mode.store(v, std::memory_order_relaxed);
   }
   return v;

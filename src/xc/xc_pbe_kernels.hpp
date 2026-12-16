@@ -134,10 +134,9 @@ template <bool CalcDeriv, bool WriteE0>
   const double mu_ov_k = mu / kappa;
   for (int64_t i = 0; i < n; ++i) {
     const double rho_v = rho[i];
-    const double nd_v = zero_if_nonfinite(norm_drho[i]);
-    const bool active = (rho_v > eps_rho);
+    const bool active = std::isgreater(rho_v, eps_rho);
     const double r = select_bits(active, rho_v, 1.0);
-    const double nd = select_bits(active, nd_v, 0.0);
+    const double nd = select_bits(active, norm_drho[i], 0.0);
 
     const double r13 = cbrt_pos(r);
     const double inv_r = 1.0 / r;
@@ -191,17 +190,17 @@ template <bool CalcDeriv, bool WriteE0>
   const double mu_ov_k = mu / kappa;
   for (int64_t i = 0; i < n; ++i) {
     const double ra_raw = rhoa[i], rb_raw = rhob[i];
-    const double ra_pos = select_bits(ra_raw > 0.0, ra_raw, 0.0);
-    const double rb_pos = select_bits(rb_raw > 0.0, rb_raw, 0.0);
+    const double ra_pos = select_bits(std::isgreater(ra_raw, 0.0), ra_raw, 0.0);
+    const double rb_pos = select_bits(std::isgreater(rb_raw, 0.0), rb_raw, 0.0);
     const bool active = (ra_pos + rb_pos) > eps_rho;
     const double ra_cl = select_bits(ra_pos > kEpsClamp, ra_pos, kEpsClamp);
     const double rb_cl = select_bits(rb_pos > kEpsClamp, rb_pos, kEpsClamp);
     const double ra = select_bits(active, ra_cl, 0.5);
     const double rb = select_bits(active, rb_cl, 0.5);
 
-    const double ndt = select_bits(active, zero_if_nonfinite(norm_drho[i]), 0.0);
-    const double nda = select_bits(active, zero_if_nonfinite(norm_drhoa[i]), 0.0);
-    const double ndb = select_bits(active, zero_if_nonfinite(norm_drhob[i]), 0.0);
+    const double ndt = select_bits(active, norm_drho[i], 0.0);
+    const double nda = select_bits(active, norm_drhoa[i], 0.0);
+    const double ndb = select_bits(active, norm_drhob[i], 0.0);
 
     const Pw92PolChanOut ch = pw92_pol_channels<CalcDeriv>(ra, rb);
     const Pw92SpinTerms sp = pw92_pol_spin_interp<CalcDeriv, CalcDeriv>(

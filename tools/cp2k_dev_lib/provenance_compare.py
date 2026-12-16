@@ -196,15 +196,33 @@ def _compiler_version_line(compiler: Optional[str]) -> Optional[str]:
     return None
 
 
+RUNTIME_BACKEND_ENV_ALLOWLIST = frozenset(
+    {
+        "CP2K_FM_BLAS_THREADS",
+        "CP2K_GRID_MODE",
+        "CP2K_MLIR_DIAG",
+        "CP2K_MLIR_GRID",
+        "CP2K_MLIR_MEM_STATS",
+        "CP2K_MLIR_OT_DM",
+        "CP2K_OMP_TRACE",
+        "CP2K_OT_DM",
+        "CP2K_OT_MODE",
+        "CP2K_PW_MODE",
+        "CP2K_VDW_BATCH",
+        "CP2K_VDW_FAST",
+        "CP2K_VDW_PERSIST_THETAS",
+        "CP2K_VDW_PERSIST_WS",
+        "CP2K_XC_MODE",
+    }
+)
+
+
 def collect_runtime_backend_env(merged_env: Dict[str, str]) -> Dict[str, str]:
-    """Capture explicit user-configured CP2K runtime backend toggles without duplicating defaults."""
+    """Capture allowlisted CP2K runtime backend/perf controls without leaking paths."""
     return {
         k: merged_env[k]
         for k in sorted(merged_env)
-        if k.startswith("CP2K_")
-        and not k.startswith("CP2K_DEV_")
-        and k != "CP2K_DATA_DIR"
-        and merged_env[k] != ""
+        if k in RUNTIME_BACKEND_ENV_ALLOWLIST and merged_env[k] != ""
     }
 
 

@@ -1766,6 +1766,7 @@ else()
 endif()
 
 target_compile_features(cp2k PUBLIC cuda_std_11)
+target_compile_features(cp2k PRIVATE cxx_std_20)
 target_include_directories(cp2k PUBLIC $<INSTALL_INTERFACE:include/cp2k>)
 
 if(TARGET cp2k_dbm_opencl_kernel)
@@ -2117,6 +2118,7 @@ foreach(__app grid_miniapp grid_unittest)
     ${__app}
     "grid/${__app}.c"
     ${CP2K_GRID_SRCS_C}
+    grid/cpu/grid_cpu_factorized.cpp
     $<$<OR:$<BOOL:${CP2K_USE_CUDA}>,$<BOOL:${CP2K_USE_HIP}>>:${CP2K_GRID_SRCS_GPU}>
     $<$<BOOL:${CP2K_USE_HIP}>:${CP2K_GRID_SRCS_HIP}>
     ${CP2K_MPIWRAP_SRCS_C}
@@ -2160,7 +2162,7 @@ foreach(__app grid_miniapp grid_unittest dbm_miniapp)
                                               "${CMAKE_CUDA_ARCHITECTURES}")
   endif()
 
-  target_compile_features(${__app} PUBLIC cuda_std_14 c_std_99 cxx_std_14)
+  target_compile_features(${__app} PUBLIC cuda_std_14 c_std_99 cxx_std_20)
 
   target_include_directories(
     ${__app}

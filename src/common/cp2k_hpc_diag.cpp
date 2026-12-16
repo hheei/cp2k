@@ -7,6 +7,7 @@
 /*  Runtime Diagnostics & Accelerated Workspace Memory Summary Formatter      */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_hpc_runtime.hpp"
+#include "../grid/cpu/grid_cpu_factorized.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -129,12 +130,14 @@ int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
                                      int buf_len) {
   StrBuf out(buf, buf_len);
 
-  const int grid_mode = cp2k::hpc::parse_env_int("CP2K_MLIR_GRID", 7);
-  const int vdw_batch = cp2k::hpc::parse_env_int("CP2K_VDW_BATCH", 2);
+  const int grid_enabled = grid_cpu_factorized_is_enabled();
+  const int grid_mode = grid_cpu_factorized_mode();
+  const int vdw_batch =
+      (cp2k::hpc::parse_env_int("CP2K_VDW_BATCH", 2) == 1) ? 1 : 2;
   const int dm_res = cp2k::hpc::parse_env_int("CP2K_MLIR_OT_DM", 1) != 0;
 
   char grid_desc[32];
-  if (grid_mode != 0)
+  if (grid_enabled)
     std::snprintf(grid_desc, sizeof(grid_desc), "C++20 (mode=%d)", grid_mode);
   else
     std::snprintf(grid_desc, sizeof(grid_desc), "fallback (CP2K)");
@@ -142,12 +145,23 @@ int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
   char vdw_desc[32];
   std::snprintf(vdw_desc, sizeof(vdw_desc), "C++20 (batch=%d)", vdw_batch);
 
+#ifdef __LIBXC
+  const char *xc_desc = "C++20 (PBE + LibXC)";
+#else
+  const char *xc_desc = "C++20 (PBE)";
+#endif
+#ifdef __FFTW3
+  const char *pw_desc = "Half-Z + Ray-XC";
+#else
+  const char *pw_desc = "disabled (no FFTW3)";
+#endif
+
   out.appendf("C++20| Accelerated Subsystems (isa=%s, MPI=%d, OMP=%d)\n",
               detect_simd_isa(), mpi_ranks, omp_threads);
   out.appendf("C++20|   Grid     : %-20s  XC       : %s\n", grid_desc,
-              "C++20 (PBE + LibXC)");
+              xc_desc);
   out.appendf("C++20|   PW/FFT   : %-20s  vdW      : %s\n",
-              "Half-Z + Ray-XC", vdw_desc);
+              pw_desc, vdw_desc);
   out.appendf("C++20|   OT       : %-20s  Core PP  : %s\n",
               dm_res ? "1D row-slab" : "1D row-slab (DBCSR DM)",
               "C++20 Vec8");

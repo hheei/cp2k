@@ -2404,6 +2404,32 @@ class TestProvenanceAndAdvisories(unittest.TestCase):
         self.assertEqual(dims["runtime_backend"]["status"], "DIFFERENT")
         self.assertTrue(any("Compiler optimization" in w for w in warns))
 
+    def test_collect_runtime_backend_env_allowlist(self):
+        from cp2k_dev_lib.provenance_compare import collect_runtime_backend_env
+
+        got = collect_runtime_backend_env(
+            {
+                "CP2K_VDW_BATCH": "2",
+                "CP2K_VDW_PERSIST_WS": "1",
+                "CP2K_FM_BLAS_THREADS": "1",
+                "CP2K_OMP_TRACE": "0",
+                "CP2K_DATA_DIR": "/opt/cp2k/data",
+                "CP2K_ROOT": "/opt/cp2k",
+                "CP2K_BUILD_DIR": "/tmp/build",
+                "CP2K_DEV_CACHE_DIR": "/tmp/cache",
+                "CP2K_VDW_FAST": "",
+            }
+        )
+        self.assertEqual(
+            got,
+            {
+                "CP2K_FM_BLAS_THREADS": "1",
+                "CP2K_OMP_TRACE": "0",
+                "CP2K_VDW_BATCH": "2",
+                "CP2K_VDW_PERSIST_WS": "1",
+            },
+        )
+
     def test_runtime_thread_advisories(self):
         from cp2k_dev_lib.env_doctor import collect_runtime_advisories, parse_omp_stacksize_bytes
 

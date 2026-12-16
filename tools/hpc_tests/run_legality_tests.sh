@@ -58,7 +58,7 @@ fi
 
 CC_BIN="${CC:-gcc}"
 CXX_BIN="${CXX:-g++}"
-SAN_FLAGS=(-O2 -g -march=native -fno-math-errno -fopenmp -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror)
+SAN_FLAGS=(-O2 -g -march=native -fno-math-errno -fopenmp -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Werror=psabi)
 
 echo "=== [1/2] Compiling C++20/C src/ subsystems and ASan/UBSan legality tests ==="
 # XC/PBE subsystem (src/xc/)
@@ -187,12 +187,16 @@ done
 
 if [[ "$RUN_OT_MPI" -eq 1 ]]; then
   echo "--- OT MPI+ASan+UBSan (1x1T & 2x2T) ---"
+  MPIRUN_OVERSUB=()
+  if "$MPIRUN_BIN" --help 2>&1 | grep -q -- '--oversubscribe'; then
+    MPIRUN_OVERSUB=(--oversubscribe)
+  fi
   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 ASAN_OPTIONS=detect_leaks=0 \
     UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-    "$MPIRUN_BIN" --oversubscribe -np 1 "$BIN_DIR/test_ot_legality"
+    "$MPIRUN_BIN" "${MPIRUN_OVERSUB[@]}" -np 1 "$BIN_DIR/test_ot_legality"
   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 ASAN_OPTIONS=detect_leaks=0 \
     UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-    "$MPIRUN_BIN" --oversubscribe -np 2 "$BIN_DIR/test_ot_legality"
+    "$MPIRUN_BIN" "${MPIRUN_OVERSUB[@]}" -np 2 "$BIN_DIR/test_ot_legality"
   echo "ALL $(( ${#NON_MPI_SUITES[@]} + 1 )) ASan+UBSan LEGALITY SUITES PASSED (incl. OT MPI 1x1T & 2x2T)."
 else
   echo "ALL ${#NON_MPI_SUITES[@]} NON-MPI ASan+UBSan LEGALITY SUITES PASSED (1T & 2T; mpicxx/BLAS not found for OT MPI)."

@@ -13,6 +13,7 @@
 /* clang-format off */
 #include <complex.h>
 /* clang-format on */
+#include <fenv.h>
 #include <math.h>
 #include <omp.h>
 #include <stdint.h>
@@ -204,8 +205,9 @@ static void test_vdw_energy_half_legality(void) {
         fail("cp2k_mlir_vdw_energy_half returned nonzero");
 
       double rel_e = fabs(e_got - e_ref) / (fabs(e_ref) + 1e-30);
-      if (rel_e > 1e-13) {
-        fprintf(stderr, "nx=%ld eo=%d rel_e=%.3e\n", (long)nx, eo, rel_e);
+      if (!isfinite(e_got) || !isfinite(rel_e) || rel_e > 1e-13) {
+        fprintf(stderr, "nx=%ld eo=%d e_got=%.3e rel_e=%.3e\n", (long)nx, eo,
+                e_got, rel_e);
         fail("energy mismatch vs OOP reference");
       }
 
@@ -220,6 +222,8 @@ static void test_vdw_energy_half_legality(void) {
             for (int64_t ix = 0; ix < nx; ix++) {
               const size_t off = (size_t)q * ch_stride +
                                  ((size_t)r * (size_t)nx + (size_t)ix) * 2U;
+              if (!isfinite(th_work[off]) || !isfinite(th_work[off + 1U]))
+                fail("vdW_energy_half produced non-finite output");
               double dr = fabs(th_work[off] - th_ref[off]);
               double di = fabs(th_work[off + 1U] - th_ref[off + 1U]);
               if (dr > max_dy)
@@ -233,7 +237,7 @@ static void test_vdw_energy_half_legality(void) {
             }
           }
         }
-        if (max_dy > 1e-13 * (max_ref + 1e-30)) {
+        if (!isfinite(max_dy) || max_dy > 1e-13 * (max_ref + 1e-30)) {
           fprintf(stderr, "nx=%ld max_dy=%.3e max_ref=%.3e\n", (long)nx, max_dy,
                   max_ref);
           fail("vdW_energy_half output mismatch!");
@@ -385,7 +389,8 @@ static void test_vdw_q0_legality(void) {
           max_rel_dr = er;
         if (eg > max_rel_dg)
           max_rel_dg = eg;
-        if (eq > 1e-13 || er > 1e-12 || eg > 1e-12) {
+        if (!isfinite(eq) || !isfinite(er) || !isfinite(eg) || eq > 1e-13 ||
+            er > 1e-12 || eg > 1e-12) {
           fprintf(stderr, "n=%d i=%d Z=%.4f rho=%.3e eq=%.3e er=%.3e eg=%.3e\n",
                   n, i, Z_ab, rho[i], eq, er, eg);
           fail("cp2k_mlir_vdw_q0 numerical mismatch vs Dion/Soler reference!");
@@ -399,6 +404,91 @@ static void test_vdw_q0_legality(void) {
       free(q0);
       free(dr);
       free(dg);
+    }
+  }
+  /* Regression 1: cold saturation repair at expon ~= 37.2 (x = -37.2).
+   * std::expm1(-37.2) = -0.9999999999999999 != -1.0, so q0 stays < q_cut
+   * and bin8_fw must NOT return a false -1 endpoint sentinel. */
+  {
+    const double z_ab = -0.8491;
+    double lo = 1.0, hi = 3.0;
+    for (int it = 0; it < 80; it++) {
+      double mid = 0.5 * (lo + hi);
+      double kf = cbrt(3.0 * VDW_PI * VDW_PI * mid);
+      double rs = cbrt(3.0 / (4.0 * VDW_PI * mid));
+      double srs = sqrt(rs);
+      double l1 = 8.0 * VDW_PI / 3.0 * (0.031091 * (1.0 + 0.2137 * rs));
+      double l2 = 2.0 * 0.031091 *
+                  (7.5957 * srs + 3.5876 * rs + 1.6382 * rs * srs +
+                   0.49294 * rs * rs);
+      double q = kf + l1 * log1p(1.0 / l2);
+      double a = q / q_cut;
+      double mult = 1.0, ex = 0.0;
+      for (int m = 1; m <= 12; m++) {
+        mult *= a;
+        ex += mult / (double)m;
+      }
+      if (ex < 37.2)
+        lo = mid;
+      else
+        hi = mid;
+    }
+    const double rho_372 = 0.5 * (lo + hi);
+    double r64[64], zero64[64], q0_64[64], dr_64[64], dg_64[64], qm20[NQS];
+    int8_t fw_64[64], bw_64[64];
+    for (int k = 0; k < NQS; k++)
+      qm20[k] = (double)k * (q_cut / (double)(NQS - 1));
+    for (int k = 0; k < 64; k++) {
+      r64[k] = rho_372;
+      zero64[k] = 0.0;
+    }
+    cp2k_mlir_vdw_q0(64, q_cut, q_min, z_ab, epsr, r64, zero64, zero64, zero64,
+                     q0_64, dr_64, dg_64);
+    cp2k_mlir_vdw_q0_bin(64, NQS, 1, q_cut, q_min, z_ab, epsr, qm20, r64,
+                         zero64, zero64, zero64, q0_64, dr_64, dg_64, fw_64,
+                         bw_64);
+    double rq0_372, rdr_372, rdg_372;
+    ref_vdw_q0_point(rho_372, 0.0, 0.0, 0.0, q_cut, q_min, z_ab, epsr, &rq0_372,
+                     &rdr_372, &rdg_372);
+    if (!(q0_64[0] < q_cut) || fw_64[0] == -1 ||
+        fabs(q0_64[0] - rq0_372) > 1e-13 * q_cut) {
+      fprintf(stderr, "FAIL [vdw expon=37.2]: q0=%.17g rq0=%.17g fw=%d\n",
+              q0_64[0], rq0_372, (int)fw_64[0]);
+      fail("expon=37.2 saturation repair regressed");
+    }
+
+    /* Regression 2: extreme gradient saturation at rho=1e-12, grad=(20,20,20),
+     * q_cut=5 must saturate cleanly to q0=q_cut, dr=0, dg=0 without Inf*0=NaN. */
+    double erho[65], egx[65], egy[65], egz[65], eq0[65], edr[65], edg[65];
+    int8_t efw[65], ebw[65];
+    for (int k = 0; k < 65; k++) {
+      erho[k] = 1e-12;
+      egx[k] = 20.0;
+      egy[k] = 20.0;
+      egz[k] = 20.0;
+    }
+    const int32_t ex_sizes[3] = {1, 64, 65};
+    for (int s = 0; s < 3; s++) {
+      const int32_t nn = ex_sizes[s];
+      feclearexcept(FE_ALL_EXCEPT);
+      cp2k_mlir_vdw_q0(nn, 5.0, q_min, z_ab, 1e-12, erho, egx, egy, egz, eq0,
+                       edr, edg);
+      if (fetestexcept(FE_INVALID) != 0)
+        fail("extreme gradient saturation raised FE_INVALID in vdw_q0");
+      for (int32_t k = 0; k < nn; k++) {
+        if (eq0[k] != 5.0 || edr[k] != 0.0 || edg[k] != 0.0)
+          fail("extreme gradient saturation produced wrong/NaN values in vdw_q0");
+      }
+      feclearexcept(FE_ALL_EXCEPT);
+      cp2k_mlir_vdw_q0_bin(nn, NQS, 1, 5.0, q_min, z_ab, 1e-12, qm20, erho, egx,
+                           egy, egz, eq0, edr, edg, efw, ebw);
+      if (fetestexcept(FE_INVALID) != 0)
+        fail("extreme gradient saturation raised FE_INVALID in vdw_q0_bin");
+      for (int32_t k = 0; k < nn; k++) {
+        if (eq0[k] != 5.0 || edr[k] != 0.0 || edg[k] != 0.0 ||
+            efw[k] != -1 || ebw[k] != -1)
+          fail("extreme gradient saturation wrong in vdw_q0_bin");
+      }
     }
   }
   printf("PASS [2/3]: MLIR get_q0_on_grid_vdw (DRSLL+LMKLL, 9 sizes, "
@@ -772,7 +862,7 @@ static void test_div_hpot_and_bw_pad(void) {
       }
     }
   }
-  if (bw_err > 1e-13) {
+  if (!isfinite(bw_err) || bw_err > 1e-13) {
     fprintf(stderr, "bw_chunk_pe err=%.3e\n", bw_err);
     fail("bw_chunk_pe mismatch");
   }
@@ -945,14 +1035,15 @@ static void test_vdw_q0_bin_legality(void) {
         double rel_q0 = fabs(q0[i] - rq0) / (fabs(rq0) + 1e-30);
         double rel_dr = fabs(dr[i] - rdr) / (fabs(rdr) + 1e-30);
         double rel_dg = fabs(dg[i] - rdg) / (fabs(rdg) + 1e-30);
-        if (rel_q0 > 1e-13 || rel_dr > 1e-11 || rel_dg > 1e-11) {
+        if (!isfinite(rel_q0) || !isfinite(rel_dr) || !isfinite(rel_dg) ||
+            rel_q0 > 1e-13 || rel_dr > 1e-11 || rel_dg > 1e-11) {
           fprintf(stderr,
                   "q0_bin nqs=%d n=%d i=%d rel=(%.3e, %.3e, %.3e)\n", nqs, n, i,
                   rel_q0, rel_dr, rel_dg);
           fail("cp2k_mlir_vdw_q0_bin value/derivative mismatch");
         }
-        int8_t e_fw = ref_bin8_fw(nqs, qm, q0[i]);
-        int8_t e_bw = ref_bin8_bw(nqs, qm, q0[i], rdr, rdg);
+        int8_t e_fw = ref_bin8_fw(nqs, qm, rq0);
+        int8_t e_bw = ref_bin8_bw(nqs, qm, rq0, rdr, rdg);
         if (fw[i] != e_fw || bw[i] != e_bw) {
           fprintf(stderr,
                   "q0_bin nqs=%d n=%d i=%d: got (%d,%d) ref (%d,%d)\n", nqs, n,
@@ -1283,7 +1374,7 @@ static void test_w3_2a2_transpose_and_2ch(void) {
         }
       }
     }
-    if (max_err > 1e-12) {
+    if (!isfinite(max_err) || max_err > 1e-12) {
       fprintf(stderr, "x_fft_2ch round-trip nb=%d err=%.3e\n", nb, max_err);
       fail("x_fft_chunk_pe_2ch round-trip mismatch");
     }

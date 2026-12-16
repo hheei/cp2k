@@ -1067,39 +1067,49 @@ static void test_xc_vdw_fuse_kernels(void) {
   }
   /* Verify Inf/NaN in cp2k_mlir_xc_fused_optb86b_pw92_pol raises zero FE_INVALID
    * for n = 1 (tail only), 64 (one full tile) and 65 (tile + tail), for both
-   * want_tot=0 and want_tot=1, including opposite-sign (+Inf,-Inf) gradient
-   * pairs whose masked spin sum must be exactly 0 (no speculated Inf + -Inf). */
+   * want_tot=0 and want_tot=1, restoring immutable inputs before each wt pass. */
   {
     enum { NMAX = 65 };
     const int64_t fe_sizes[] = {1, 64, 65};
     for (int is = 0; is < 3; ++is) {
       const int64_t n = fe_sizes[is];
-      double ra[NMAX], rb[NMAX], ax[NMAX], ay[NMAX], az[NMAX], bx[NMAX],
-          by[NMAX], bz[NMAX];
+      double ra[NMAX], rb[NMAX];
+      double ax0[NMAX], ay0[NMAX], az0[NMAX], bx0[NMAX], by0[NMAX], bz0[NMAX];
+      double ax[NMAX], ay[NMAX], az[NMAX], bx[NMAX], by[NMAX], bz[NMAX];
       double vxa[NMAX], vxb[NMAX], tot_x[NMAX], tot_y[NMAX], tot_z[NMAX];
       int bad[NMAX] = {0};
+      int pair_inf_tot_zero[NMAX] = {0};
       for (int i = 0; i < NMAX; ++i) {
         ra[i] = rb[i] = 0.0;
-        ax[i] = ay[i] = az[i] = bx[i] = by[i] = bz[i] = 0.0;
+        ax0[i] = ay0[i] = az0[i] = bx0[i] = by0[i] = bz0[i] = 0.0;
       }
       if (n == 1) {
-        ax[0] = INFINITY; /* (+Inf,-Inf) pair in the scalar-tail-only case */
-        bx[0] = -INFINITY;
+        ax0[0] = INFINITY; /* (+Inf,-Inf) pair in the scalar-tail-only case */
+        bx0[0] = -INFINITY;
         bad[0] = 1;
+        pair_inf_tot_zero[0] = 1;
       } else {
         ra[0] = INFINITY;
         rb[1] = -INFINITY;
-        ax[2] = INFINITY;
-        bx[2] = -INFINITY;
-        bx[3] = NAN;
+        ax0[2] = INFINITY;
+        bx0[2] = -INFINITY;
+        bx0[3] = NAN;
         bad[0] = bad[1] = bad[2] = bad[3] = 1;
+        pair_inf_tot_zero[2] = 1;
         if (n == NMAX) { /* (+Inf,-Inf) pair in the tail lane */
-          ay[64] = -INFINITY;
-          by[64] = INFINITY;
+          ay0[64] = -INFINITY;
+          by0[64] = INFINITY;
           bad[64] = 1;
+          pair_inf_tot_zero[64] = 1;
         }
       }
       for (int wt = 0; wt <= 1; ++wt) {
+        memcpy(ax, ax0, sizeof(ax0));
+        memcpy(ay, ay0, sizeof(ay0));
+        memcpy(az, az0, sizeof(az0));
+        memcpy(bx, bx0, sizeof(bx0));
+        memcpy(by, by0, sizeof(by0));
+        memcpy(bz, bz0, sizeof(bz0));
         for (int i = 0; i < NMAX; ++i) {
           vxa[i] = vxb[i] = -1.0;
           tot_x[i] = tot_y[i] = tot_z[i] = -1.0;
@@ -1117,7 +1127,7 @@ static void test_xc_vdw_fuse_kernels(void) {
             ok = 0;
           if (!bad[i] && (vxa[i] != 0.0 || vxb[i] != 0.0))
             ok = 0;
-          if (wt && (ax[i] == INFINITY || ay[i] == -INFINITY) &&
+          if (wt && pair_inf_tot_zero[i] &&
               (tot_x[i] != 0.0 || tot_y[i] != 0.0 || tot_z[i] != 0.0))
             ok = 0;
         }
@@ -1127,6 +1137,83 @@ static void test_xc_vdw_fuse_kernels(void) {
                   (long long)n, wt, inv);
           exit(1);
         }
+      }
+    }
+  }
+  /* Verify GRADIENT_CUTOFF == 0 raises zero FE_DIVBYZERO|FE_INVALID AND active
+   * NaN gradients propagate in grad_norm + fused optB86b+PW92 across n={1,64,65}. */
+  {
+    enum { NMAX = 65 };
+    const int64_t edge_sizes[] = {1, 64, 65};
+    for (int is = 0; is < 3; ++is) {
+      const int64_t n = edge_sizes[is];
+      double ra[NMAX], rb[NMAX];
+      double ax[NMAX], ay[NMAX], az[NMAX], bx[NMAX], by[NMAX], bz[NMAX];
+      double vxc[NMAX], vxa[NMAX], vxb[NMAX], ftot[NMAX];
+      double tx[NMAX], ty[NMAX], tz[NMAX], na[NMAX], nb[NMAX], nt[NMAX];
+
+      for (int i = 0; i < NMAX; ++i) {
+        ra[i] = 0.25;
+        rb[i] = 0.20;
+        ax[i] = 0.12;
+        ay[i] = -0.04;
+        az[i] = 0.03;
+        bx[i] = 0.08;
+        by[i] = 0.05;
+        bz[i] = -0.02;
+        vxc[i] = vxa[i] = vxb[i] = ftot[i] = NAN;
+      }
+      double exc_u = 0.0, exc_p = 0.0;
+      feclearexcept(FE_ALL_EXCEPT);
+      cp2k_mlir_xc_fused_optb86b_pw92_unpol(NULL, NULL, n, 1e-10, 0.0, ra, ax,
+                                            ay, az, vxc, ftot, 1, tx, ty, tz,
+                                            &exc_u, NULL, NULL);
+      cp2k_mlir_xc_fused_optb86b_pw92_pol(NULL, NULL, n, 1e-10, 0.0, ra, rb,
+                                          ax, ay, az, bx, by, bz, vxa, vxb, 1,
+                                          tx, ty, tz, &exc_p, NULL, NULL);
+      int fp = fetestexcept(FE_DIVBYZERO | FE_INVALID);
+      if (fp != 0 || !isfinite(exc_u) || !isfinite(exc_p)) {
+        fprintf(stderr, "FAIL [GRADIENT_CUTOFF==0 n=%lld]: fp=0x%x\n",
+                (long long)n, fp);
+        exit(1);
+      }
+      for (int64_t i = 0; i < n; ++i) {
+        if (!isfinite(vxc[i]) || !isfinite(ftot[i]) || !isfinite(vxa[i]) ||
+            !isfinite(vxb[i]) || !isfinite(ax[i]) || !isfinite(bx[i])) {
+          fprintf(stderr, "FAIL [GRADIENT_CUTOFF==0]: non-finite i=%lld\n",
+                  (long long)i);
+          exit(1);
+        }
+      }
+
+      /* Active NaN gradient propagation (grad_norm + fused unpol/pol) */
+      const int64_t p = n - 1;
+      for (int i = 0; i < NMAX; ++i) {
+        ax[i] = 0.12;
+        bx[i] = 0.08;
+      }
+      ax[p] = NAN;
+      cp2k_mlir_xc_grad_norm_rks(n, 1, ax, ay, az, nt, tx, ty, tz);
+      if (!isnan(nt[p]) || !isnan(tx[p])) {
+        fprintf(stderr, "FAIL [grad_norm_rks active NaN n=%lld]\n",
+                (long long)n);
+        exit(1);
+      }
+      cp2k_mlir_xc_grad_norm_lsd(n, 1, 1, ax, ay, az, bx, by, bz, na, nb, nt,
+                                 tx, ty, tz);
+      if (!isnan(na[p]) || !isnan(nt[p]) || !isnan(tx[p])) {
+        fprintf(stderr, "FAIL [grad_norm_lsd active NaN n=%lld]\n",
+                (long long)n);
+        exit(1);
+      }
+      ax[p] = NAN;
+      bx[p] = 0.08;
+      cp2k_mlir_xc_fused_optb86b_pw92_pol(NULL, NULL, n, 1e-10, 1e-10, ra, rb,
+                                          ax, ay, az, bx, by, bz, vxa, vxb, 0,
+                                          NULL, NULL, NULL, &exc_p, NULL, NULL);
+      if (!isnan(vxa[p]) || !isnan(vxb[p]) || !isnan(ax[p])) {
+        fprintf(stderr, "FAIL [fused_pol active NaN n=%lld]\n", (long long)n);
+        exit(1);
       }
     }
   }

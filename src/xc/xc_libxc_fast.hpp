@@ -420,6 +420,8 @@ template <bool WantTot>
     }
   }
   uint64_t any_edge = 0;
+  const double safe_drho_cut =
+      detail::select_bits(drho_cutoff > 0.0, drho_cutoff, 1.0);
   alignas(64) uint64_t e64[64];
   for (int64_t off = 0; off < n; off += 64) {
     const int64_t len = (n - off < 64) ? (n - off) : 64;
@@ -452,8 +454,9 @@ template <bool WantTot>
       const double vxc_v = vc + xo.vrho;
       const double nd = std::sqrt(sig);
       const double two_vs = 2.0 * xo.vsigma;
-      const double f_v = detail::select_bits(nd > drho_cutoff, two_vs,
-                                             (two_vs * nd) / drho_cutoff);
+      const double f_small = detail::select_bits(
+          drho_cutoff > 0.0, (two_vs * nd) / safe_drho_cut, 0.0);
+      const double f_v = detail::select_bits(nd > drho_cutoff, two_vs, f_small);
 
       const bool clean_ok = ok_in & xo.u_ok;
       e0_out[i] = detail::select_bits(vac, 0.0, e0_v);
@@ -514,6 +517,8 @@ template <bool WantTot>
   }
 
   uint64_t any_edge = 0;
+  const double safe_drho_cut =
+      detail::select_bits(drho_cutoff > 0.0, drho_cutoff, 1.0);
   alignas(64) uint64_t e64[64];
   for (int64_t off = 0; off < n; off += 64) {
     const int64_t len = (n - off < 64) ? (n - off) : 64;
@@ -582,10 +587,14 @@ template <bool WantTot>
       const double vxb_v = vcb + xb.vrho;
       const double two_vsa = 2.0 * xa.vsigma;
       const double two_vsb = 2.0 * xb.vsigma;
-      const double fa_v = detail::select_bits(nda > drho_cutoff, two_vsa,
-                                              (two_vsa * nda) / drho_cutoff);
-      const double fb_v = detail::select_bits(ndb > drho_cutoff, two_vsb,
-                                              (two_vsb * ndb) / drho_cutoff);
+      const double fa_small = detail::select_bits(
+          drho_cutoff > 0.0, (two_vsa * nda) / safe_drho_cut, 0.0);
+      const double fb_small = detail::select_bits(
+          drho_cutoff > 0.0, (two_vsb * ndb) / safe_drho_cut, 0.0);
+      const double fa_v =
+          detail::select_bits(nda > drho_cutoff, two_vsa, fa_small);
+      const double fb_v =
+          detail::select_bits(ndb > drho_cutoff, two_vsb, fb_small);
 
       const bool clean_ok = ok_in & xa.u_ok & xb.u_ok;
       const bool keep_orig = (!vac) & (!clean_ok);
