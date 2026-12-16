@@ -189,6 +189,7 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "grid_move_center", "cpu_masked_span", "gpu_grid",
         obj_name="grid_move_center_mlir.o",
         generator="gen_grid_payloads", builder_fn="build_grid_move_center",
+        target_aware=True,
         integrated_path="mlir/csrc/cp2k_mlir_grid_bridge.cpp (CP2K_MLIR_GRID)",
         integrated_targets=("cpu",),
         scientific_validation="standalone_and_cp2k_regtests",

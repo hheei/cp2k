@@ -45,8 +45,10 @@ from mlir_ir import (
     insert_slice,
     map_id,
     map_proj,
+    noalias_attr,
     pad_1d,
     tensor_t,
+    writable_noalias_attr,
 )
 from registry import GRID_MAX_1D, GRID_MC_STRIDE as MC_STRIDE, MAX_1D
 from schedules import TARGETS, TargetSpec
@@ -370,10 +372,130 @@ def _emit_move_center_func(l: int, adjoint: bool) -> None:
         func.ReturnOp([insert_slice(res, out, [0, 0], [nc, m])])
 
 
-def build_grid_move_center() -> None:
+def _axis_chains(l: int, axis: int) -> List[List[int]]:
+    """Partition all coset indices for `axis` into disjoint Ruffini chains (length 1..l+1)."""
+    return [
+        [_idx_dir(axis, a, p, q) for a in range(l + 1 - p - q)]
+        for p in range(l + 1)
+        for q in range(l + 1 - p)
+    ]
+
+
+def _emit_move_center_l4_cpu(adjoint: bool, vf: int) -> None:
+    l = 4
+    nc = ncoset(l)
+    t_mat = tensor_t(nc, MC_STRIDE)
+    t_strip = tensor_t(nc, vf)
+    tv, tdyn = tensor_t(vf), tensor_t(DYN)
+    all_steps = ruffini_steps(l, adjoint)
+    axes = (2, 1, 0) if adjoint else (0, 1, 2)
+
+    with emit_func(
+        f"mlir_grid_move_center_l{l}_{'adj' if adjoint else 'fwd'}",
+        [(t_mat, noalias_attr()), (t_mat, writable_noalias_attr()), index(), f64(), f64(), f64()],
+        [t_mat],
+        pattern="grid_masked_red",
+    ) as (entry, (inp, out, m, dx, dy, dz)):
+        consts = ConstPool(entry)
+        c0, c1, cvf, cst0 = consts.index(0), consts.index(1), consts.index(vf), consts.f64(0.0)
+        d_vals = (dx, dy, dz)
+        rem = arith.RemSIOp(m, cvf).result
+        n_vec = arith.SubIOp(m, rem).result
+        tmp0_init = tensor.EmptyOp([nc, vf], f64()).result
+        tmp1_init = tensor.EmptyOp([nc, vf], f64()).result
+
+        def _run_axis(
+            src_t: ir.Value,
+            src_k: ir.Value,
+            dst_t: ir.Value,
+            dst_k: ir.Value,
+            ax: int,
+            pad_src_rem: Optional[ir.Value] = None,
+            store_dst_rem: Optional[ir.Value] = None,
+        ) -> ir.Value:
+            ax_steps = [(d_i, s_i) for (a, d_i, s_i) in all_steps if a == ax]
+            d_ax = d_vals[ax]
+            cur_dst = dst_t
+            pad_hi = arith.SubIOp(cvf, pad_src_rem).result if pad_src_rem is not None else None
+            for ch in _axis_chains(l, ax):
+                if pad_src_rem is not None:
+                    assert pad_hi is not None
+                    ins = [
+                        pad_1d(extract_slice(src_t, [r, src_k], [1, pad_src_rem], tdyn), pad_hi, cst0, tv)
+                        for r in ch
+                    ]
+                else:
+                    ins = [extract_slice(src_t, [r, src_k], [1, vf], tv) for r in ch]
+                if len(ch) == 1:
+                    upd = ins
+                else:
+                    cmap = {r: k for k, r in enumerate(ch)}
+                    c_steps = [(cmap[d_i], cmap[s_i]) for (d_i, s_i) in ax_steps if d_i in cmap]
+                    nb = len(ch)
+
+                    def _body(
+                        *args: ir.Value,
+                        _nb: int = nb,
+                        _st: Sequence[Tuple[int, int]] = c_steps,
+                        _d: ir.Value = d_ax,
+                    ) -> List[ir.Value]:
+                        v = list(args[:_nb])
+                        for d_k, s_k in _st:
+                            v[d_k] = _fma_add(v[d_k], _d, v[s_k])
+                        return v
+
+                    er = tensor.EmptyOp([vf], f64()).result
+                    upd = emit_generic_1d(ins, [er] * nb, _body)
+                for r, u in zip(ch, upd):
+                    if store_dst_rem is not None:
+                        (cur_dst,) = emit_for(
+                            c0,
+                            store_dst_rem,
+                            c1,
+                            [cur_dst],
+                            lambda ti, cd, _r=r, _u=u: [
+                                tensor.InsertOp(
+                                    tensor.ExtractOp(_u, [ti]).result,
+                                    cd,
+                                    [consts.index(_r), arith.AddIOp(dst_k, ti).result],
+                                ).result
+                            ],
+                        )
+                    else:
+                        cur_dst = insert_slice(u, cur_dst, [r, dst_k], [1, vf])
+            return cur_dst
+
+        def _do_chunk(
+            cur_out: ir.Value,
+            t0: ir.Value,
+            t1: ir.Value,
+            k_off: ir.Value,
+            r_len: Optional[ir.Value],
+        ) -> List[ir.Value]:
+            s0 = _run_axis(inp, k_off, t0, c0, axes[0], pad_src_rem=r_len)
+            s1 = _run_axis(s0, c0, t1, c0, axes[1])
+            o2 = _run_axis(s1, c0, cur_out, k_off, axes[2], store_dst_rem=r_len)
+            return [o2, s0, s1]
+
+        after_main, t0_m, t1_m = emit_for(
+            c0, n_vec, cvf, [out, tmp0_init, tmp1_init], lambda idx, cur, t0, t1: _do_chunk(cur, t0, t1, idx, None)
+        )
+        (after_tail,) = emit_if(
+            arith.CmpIOp(arith.CmpIPredicate.sgt, rem, c0).result,
+            [t_mat],
+            lambda: [_do_chunk(after_main, t0_m, t1_m, n_vec, rem)[0]],
+            lambda: [after_main],
+        )
+        func.ReturnOp([after_tail])
+
+
+def build_grid_move_center(target: TargetSpec = TARGETS["x86_avx512"]) -> None:
     for l in range(1, 5):
         for adj in (False, True):
-            _emit_move_center_func(l, adj)
+            if l == 4 and target.kind != "gpu":
+                _emit_move_center_l4_cpu(adj, target.vf)
+            else:
+                _emit_move_center_func(l, adj)
 
 
 # =============================================================================
@@ -467,20 +589,35 @@ def _emit_plane_col_func(lp: int, vf: int) -> None:
     tg1d = tensor_t(GRID_MAX_1D)
     ti32 = tensor_t(MAX_1D, elem=i32())
     tv, tdyn = tensor_t(vf), tensor_t(DYN)
-    args = [t_cxy, t1d, t1d, ti32, ti32, ti32, ti32, index(), index(), index(), index(), index(), index(), tg1d]
+    args = [
+        (t_cxy, noalias_attr()),
+        (t1d, noalias_attr()),
+        (t1d, noalias_attr()),
+        (ti32, noalias_attr()),
+        (ti32, noalias_attr()),
+        (ti32, noalias_attr()),
+        (ti32, noalias_attr()),
+        index(),
+        index(),
+        index(),
+        index(),
+        index(),
+        index(),
+        (tg1d, writable_noalias_attr()),
+    ]
 
     with emit_func(f"mlir_grid_plane_col_lp{lp}", args, [tg1d], pattern="grid_plane_col") as (entry, a):
         cxy, polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax, pol_stride, nx, p0_off, p1_off, grid = a
         consts = ConstPool(entry)
         poffs = _make_poffs(lp1, pol_stride, consts)
-        cxy_vals = {
-            (lyp, lxp, s): tensor.ExtractOp(cxy, [consts.index(lyp * lp1 * 2 + lxp * 2 + s)]).result
-            for lyp in range(lp1)
-            for lxp in range(lp1 - lyp)
-            for s in range(2)
-        }
 
         def _j_init(j1c: ir.Value, j2c: ir.Value, g_cur: ir.Value) -> Tuple[ir.Value, List[List[ir.Value]]]:
+            cxy_vals = {
+                (lyp, lxp, s): tensor.ExtractOp(cxy, [consts.index(lyp * lp1 * 2 + lxp * 2 + s)]).result
+                for lyp in range(lp1)
+                for lxp in range(lp1 - lyp)
+                for s in range(2)
+            }
             py1, py2 = _extract_pol_pair(poly, j1c, j2c, poffs)
             return g_cur, _compute_cx(cxy_vals, py1, py2, lp1)
 
@@ -600,8 +737,23 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
     tv, tdyn = tensor_t(vf), tensor_t(DYN)
     t_acc_row = tensor_t(4, vf)
     use_int16 = 2 <= lp <= 5
-    args = [t1d, t1d, ti32, ti32, ti32, ti32, index(), index(), index(), index(), index(), index(), tg1d, t_cxy]
-    m_p, m_g, m_acc, m_c = map_proj(3, [0, 2]), map_proj(3, [1, 2]), map_id(3), map_proj(3, [0, 1])
+    args = [
+        (t1d, noalias_attr()),
+        (t1d, noalias_attr()),
+        (ti32, noalias_attr()),
+        (ti32, noalias_attr()),
+        (ti32, noalias_attr()),
+        (ti32, noalias_attr()),
+        index(),
+        index(),
+        index(),
+        index(),
+        index(),
+        index(),
+        (tg1d, noalias_attr()),
+        (t_cxy, writable_noalias_attr()),
+    ]
+    m_p, m_g, m_acc = map_proj(3, [0, 2]), map_proj(3, [1, 2]), map_id(3)
     m_p1d, m_g2d, m_acc2d = map_proj(2, [1]), map_id(2), map_id(2)
 
     with emit_func(f"mlir_grid_plane_int_lp{lp}", args, [t_cxy], pattern="grid_masked_red") as (entry, a):
@@ -672,13 +824,36 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
             j2c: ir.Value,
             _state: Any,
         ) -> ir.Value:
-            cx_r = emit_generic(
-                [acc_final],
-                [emit_fill(cst0, tensor.EmptyOp([lp1, 4], f64()).result)],
-                [m_acc, m_c],
-                ["parallel", "parallel", "reduction"],
-                lambda v, acc: arith.AddFOp(acc, v).result,
-            )[0]
+            cx_r = tensor.EmptyOp([lp1, 4], f64()).result
+            for lxp in range(lp1):
+                red = extract_slice(acc_final, [lxp, 0, 0], [1, 4, vf], tensor_t(4, vf))
+                w = vf
+                while w > 1:
+                    hw = w // 2
+                    if hw == 1:
+                        lo1 = extract_slice(red, [0, 0], [4, 1], tensor_t(4))
+                        hi1 = extract_slice(red, [0, 1], [4, 1], tensor_t(4))
+                        red = emit_generic(
+                            [lo1, hi1],
+                            [tensor.EmptyOp([4], f64()).result],
+                            [map_id(1), map_id(1), map_id(1)],
+                            ["parallel"],
+                            lambda a, b, _o: arith.AddFOp(a, b).result,
+                        )[0]
+                    else:
+                        t_hw = tensor_t(4, hw)
+                        lo = extract_slice(red, [0, 0], [4, hw], t_hw)
+                        hi = extract_slice(red, [0, hw], [4, hw], t_hw)
+                        red = emit_generic(
+                            [lo, hi],
+                            [tensor.EmptyOp([4, hw], f64()).result],
+                            [map_id(2), map_id(2), map_id(2)],
+                            ["parallel", "parallel"],
+                            lambda a, b, _o: arith.AddFOp(a, b).result,
+                        )[0]
+                    w = hw
+                row_v = extract_slice(red, [0, 0], [4, 1], tensor_t(4)) if vf == 1 else red
+                cx_r = insert_slice(row_v, cx_r, [lxp, 0], [1, 4])
             py1, py2 = _extract_pol_pair(poly, j1c, j2c, poffs)
             return _emit_cxy_accum(cxy_cur, cx_r, py1, py2, lp1, consts)
 
@@ -722,7 +897,7 @@ def main() -> None:
     target = TARGETS[args.target]
     args.out_dir.mkdir(parents=True, exist_ok=True)
     builders = {
-        "grid_move_center": build_grid_move_center,
+        "grid_move_center": lambda: build_grid_move_center(target),
         "grid_collocate": lambda: build_grid_collocate(target),
         "grid_integrate": lambda: build_grid_integrate(target),
     }
