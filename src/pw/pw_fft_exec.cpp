@@ -81,8 +81,16 @@ inline void run_x_bw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
   parallel_range(
       nrays, 32, p.nthreads, [&](int tid, int64_t r_lo, int64_t r_hi) {
         auto &ws = p.fftw.thr[tid];
+        const size_t need8 =
+            static_cast<size_t>(kPwXChunk) * static_cast<size_t>(nx);
         const bool can_b16 =
-            ws.x_b.ensure(2ULL * static_cast<size_t>(kPwXChunk) * nx);
+            (need8 <= SIZE_MAX / 2ULL) && ws.x_b.ensure(2ULL * need8);
+        const bool can_b8 =
+            can_b16 || (ws.x_b.data() && ws.x_b.size() >= need8) ||
+            ws.x_b.ensure(need8);
+        if (!ws.x_a.ensure(need8) ||
+            (!can_b8 && !ws.x_b.ensure(static_cast<size_t>(nx))))
+          return;
         fftw_complex *xa = ws.x_a.data();
         fftw_complex *xb = ws.x_b.data();
         int64_t r0 = r_lo;
@@ -95,11 +103,13 @@ inline void run_x_bw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
                                  sb_d + 2LL * r0, pitch);
           }
         }
-        for (; r0 + kPwXChunk <= r_hi; r0 += kPwXChunk) {
-          exec_batch(r0, xa, xb);
-          pw_transpose_c128_2d(nx, kPwXChunk,
-                               reinterpret_cast<const double *>(xb), nx,
-                               sb_d + 2LL * r0, pitch);
+        if (can_b8) {
+          for (; r0 + kPwXChunk <= r_hi; r0 += kPwXChunk) {
+            exec_batch(r0, xa, xb);
+            pw_transpose_c128_2d(nx, kPwXChunk,
+                                 reinterpret_cast<const double *>(xb), nx,
+                                 sb_d + 2LL * r0, pitch);
+          }
         }
         for (; r0 < r_hi; ++r0) {
           exec_single(r0, xa, xb);
@@ -612,8 +622,9 @@ void c3d_yz_fw_pack(PwPlan &p, const double *c3d) {
   parallel_range(
       p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
         auto &ws = p.fftw.thr[tid];
-        const int64_t x_step =
-            ws.c_pl.ensure(8ULL * static_cast<size_t>(plane_c)) ? 8 : 4;
+        const int64_t x_step = select_c_pl_step(ws.c_pl, plane_c);
+        if (x_step <= 0)
+          return;
         for (int64_t x0 = x_lo; x0 < x_hi; x0 += x_step) {
           const int32_t bx = (x0 + x_step <= x_hi)
                                  ? static_cast<int32_t>(x_step)
@@ -695,8 +706,9 @@ void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
   parallel_range(
       p.nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
         auto &ws = p.fftw.thr[tid];
-        const int64_t x_step =
-            ws.c_pl.ensure(8ULL * static_cast<size_t>(plane_c)) ? 8 : 4;
+        const int64_t x_step = select_c_pl_step(ws.c_pl, plane_c);
+        if (x_step <= 0)
+          return;
         for (int64_t x0 = x_lo; x0 < x_hi; x0 += x_step) {
           const int32_t bx = (x0 + x_step <= x_hi)
                                  ? static_cast<int32_t>(x_step)
@@ -751,8 +763,9 @@ void pair_yz_bw_unpack(PwPlan &p, double *a, double *b, int32_t add_mode) {
   parallel_range(
       nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
         auto &ws = p.fftw.thr[tid];
-        const int64_t x_step =
-            ws.c_pl.ensure(8ULL * static_cast<size_t>(plane_c)) ? 8 : 4;
+        const int64_t x_step = select_c_pl_step(ws.c_pl, plane_c);
+        if (x_step <= 0)
+          return;
         for (int64_t x0 = x_lo; x0 < x_hi; x0 += x_step) {
           const int32_t bx = (x0 + x_step <= x_hi)
                                  ? static_cast<int32_t>(x_step)

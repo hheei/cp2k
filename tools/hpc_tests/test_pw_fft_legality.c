@@ -26,12 +26,16 @@
 #define PW_FULLSPACE 212
 #define TWOPI 6.283185307179586476925286766559
 
+static inline double accum_abs_err(double cur, double val, double ref) {
+  if (!isfinite(cur) || !isfinite(val) || !isfinite(ref))
+    return NAN;
+  return fmax(cur, fabs(val - ref));
+}
+
 static double max_abs_diff(const double *a, const double *b, int64_t n) {
   double m = 0.0;
   for (int64_t i = 0; i < n; i++) {
-    double d = fabs(a[i] - b[i]);
-    if (d > m)
-      m = d;
+    m = accum_abs_err(m, a[i], b[i]);
   }
   return m;
 }
@@ -630,14 +634,12 @@ static void test_derive_and_boxes(void) {
   cp2k_hpc_unpack_3d_box_dp(buf, dst, nx, ny, 3, 2, 1, 9, 7, 5);
   cp2k_hpc_unpack_add_3d_box_dp(buf, dst, nx, ny, 3, 2, 1, 9, 7, 5);
   double e3 = 0.0;
-  for (int iz = 1; iz < 6; iz++)
-    for (int iy = 2; iy < 9; iy++)
-      for (int ix = 3; ix < 12; ix++) {
-        int idx = (iz * ny + iy) * nx + ix;
-        double d = fabs(dst[idx] - 2.0 * src[idx]);
-        if (d > e3)
-          e3 = d;
-      }
+    for (int iz = 1; iz < 6; iz++)
+      for (int iy = 2; iy < 9; iy++)
+        for (int ix = 3; ix < 12; ix++) {
+          int idx = (iz * ny + iy) * nx + ix;
+          e3 = accum_abs_err(e3, dst[idx], 2.0 * src[idx]);
+        }
 
   /* Test copy_3d_box_dp: unequal strides/origins, sentinel border, empty boxes,
    * nz < threads, and 1T/2T/4T Z-split */
@@ -680,9 +682,7 @@ static void test_derive_and_boxes(void) {
             double exp_v =
                 in_b ? src[((1 + z - 2) * ny + (2 + y - 4)) * nx + (3 + x - 1)]
                      : 77.0;
-            double d = fabs(cdst[di] - exp_v);
-            if (d > e3)
-              e3 = d;
+            e3 = accum_abs_err(e3, cdst[di], exp_v);
           }
     }
   }
@@ -708,8 +708,8 @@ static void test_derive_and_boxes(void) {
       for (int iy = 3; iy < 50; ++iy)
         for (int ix = 5; ix < 64; ++ix) {
           size_t idx = ((size_t)iz * ly + iy) * lx + ix;
-          e3 = fmax(e3, fabs(ldst[idx] - 2.0 * lsrc[idx]));
-          e3 = fmax(e3, fabs(ldst2[idx] - lsrc[idx]));
+          e3 = accum_abs_err(e3, ldst[idx], 2.0 * lsrc[idx]);
+          e3 = accum_abs_err(e3, ldst2[idx], lsrc[idx]);
         }
     /* Full x (bx == lx): 68*45*24 = 73440 >= 65536 */
     memset(ldst, 0, ltot * sizeof(double));
@@ -720,7 +720,7 @@ static void test_derive_and_boxes(void) {
       for (int iy = 4; iy < 49; ++iy)
         for (int ix = 0; ix < lx; ++ix) {
           size_t idx = ((size_t)iz * ly + iy) * lx + ix;
-          e3 = fmax(e3, fabs(ldst[idx] - 2.0 * lsrc[idx]));
+          e3 = accum_abs_err(e3, ldst[idx], 2.0 * lsrc[idx]);
         }
     free(lsrc);
     free(ldst);
@@ -731,7 +731,8 @@ static void test_derive_and_boxes(void) {
   printf("[C++20 Derive & 3D Box/Halo Kernels   ] gvec=%.3e | strided=%.3e | "
          "box=%.3e\n",
          e1, e2, e3);
-  if (e1 > 1e-13 || e2 > 1e-13 || e3 > 1e-14) {
+  if (!isfinite(e1) || !isfinite(e2) || !isfinite(e3) || e1 > 1e-13 ||
+      e2 > 1e-13 || e3 > 1e-14) {
     fprintf(stderr, "FAIL: derive/box tolerance exceeded!\n");
     exit(1);
   }

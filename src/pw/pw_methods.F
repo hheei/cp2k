@@ -3547,11 +3547,12 @@ CONTAINS
 
                      ! Collectively agree on ray-XC eligibility, use_rho_g, and PairFullZ vs Half-Z
                      ! before any rank branches into collective Alltoallv calls.
-                     ! PairFullZ wins both raw compute (~2-4% on 270x270x450 2T) and halves
-                     ! blocking Alltoallv calls (3 vs 6), matching pw_hpc_xc_div_spin_paired.
+                     ! Prefer Half-Z R2C per spin: on 8-rank MPI workloads Half-Z halves
+                     ! Alltoallv payload volume and uses faster 2D C2R (~16-19% faster
+                     ! than 1x PairFullZ end-to-end on 201-atom CuPc+ice 8x2T).
                      flags(1) = MERGE(1, 0, local_ok)
                      flags(2) = MERGE(1, 0, use_rho_g)
-                     flags(3) = 0
+                     flags(3) = 1
                      CALL pw_grid%para%group%min(flags)
                      IF (flags(1) == 0) RETURN
                      use_rho_g = (flags(2) == 1)

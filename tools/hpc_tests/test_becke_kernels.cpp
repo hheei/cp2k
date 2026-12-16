@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fenv.h>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -444,15 +445,33 @@ int main() {
 
       double max_w = 0.0, max_c = 0.0, max_f = 0.0;
       for (size_t i = 0; i < ngrid; ++i) {
+        if (!std::isfinite(cw0[i]) || !std::isfinite(cw1[i]) ||
+            !std::isfinite(rw[0][i]) || !std::isfinite(rw[1][i])) {
+          std::fprintf(stderr, "FAIL non-finite weight perd=(%d,%d,%d) cfg=%d\n",
+                       perds[p][0], perds[p][1], perds[p][2], cfg);
+          return 1;
+        }
         max_w = std::max(max_w, std::max(std::abs(cw0[i] - rw[0][i]),
                                          std::abs(cw1[i] - rw[1][i])));
-        for (int c = 0; c < 6; ++c)
+        for (int c = 0; c < 6; ++c) {
+          if (!std::isfinite(cc[c][i]) || !std::isfinite(rc[c][i])) {
+            std::fprintf(stderr, "FAIL non-finite charge perd=(%d,%d,%d) cfg=%d\n",
+                         perds[p][0], perds[p][1], perds[p][2], cfg);
+            return 1;
+          }
           max_c = std::max(max_c, std::abs(cc[c][i] - rc[c][i]));
+        }
       }
-      for (size_t i = 0; i < cf.size(); ++i)
+      for (size_t i = 0; i < cf.size(); ++i) {
+        if (!std::isfinite(cf[i]) || !std::isfinite(rf[i])) {
+          std::fprintf(stderr, "FAIL non-finite force perd=(%d,%d,%d) cfg=%d\n",
+                       perds[p][0], perds[p][1], perds[p][2], cfg);
+          return 1;
+        }
         max_f = std::max(max_f, std::abs(cf[i] - rf[i]));
+      }
 
-      if (max_w > 1.0e-14 || max_c > 1.0e-14 || max_f > 1.0e-13) {
+      if (!(max_w <= 1.0e-14) || !(max_c <= 1.0e-14) || !(max_f <= 1.0e-13)) {
         std::fprintf(stderr,
                      "FAIL perd=(%d,%d,%d) cfg=%d max_w=%.3e max_c=%.3e max_f=%.3e\n",
                      perds[p][0], perds[p][1], perds[p][2], cfg, max_w, max_c,
@@ -588,11 +607,18 @@ int main() {
           e1p += smooth_rho[i] * w1p[i] * dvol;
           e1m += smooth_rho[i] * w1m[i] * dvol;
         }
-        max_fd_err = std::max(max_fd_err, std::abs(cf_fd[3 * a + d] - (e0p - e0m) / (2.0 * delta)));
-        max_fd_err = std::max(max_fd_err, std::abs(cf_fd[3 * natom + 3 * a + d] - (e1p - e1m) / (2.0 * delta)));
+        const double fd0 = (e0p - e0m) / (2.0 * delta);
+        const double fd1 = (e1p - e1m) / (2.0 * delta);
+        if (!std::isfinite(cf_fd[3 * a + d]) || !std::isfinite(fd0) ||
+            !std::isfinite(cf_fd[3 * natom + 3 * a + d]) || !std::isfinite(fd1)) {
+          std::fprintf(stderr, "FAIL non-finite FD force check\n");
+          return 1;
+        }
+        max_fd_err = std::max(max_fd_err, std::abs(cf_fd[3 * a + d] - fd0));
+        max_fd_err = std::max(max_fd_err, std::abs(cf_fd[3 * natom + 3 * a + d] - fd1));
       }
     }
-    if (max_fd_err > 1.0e-8) {
+    if (!(max_fd_err <= 1.0e-8)) {
       std::fprintf(stderr, "FAIL FD force check max_fd_err=%.3e\n", max_fd_err);
       return 1;
     }
@@ -652,16 +678,59 @@ int main() {
                   std::fprintf(stderr, "FAIL streaming charges rc=%d\n", rc);
                   return 1;
                 }
+                std::vector<double> w_tmp(ngridq, -99.0);
+                double *wp_tmp[1] = {w_tmp.data()};
+                cp2k_hpc_becke_charge_cache_t *q_cache = nullptr;
+                int32_t rc_wc = cp2k_hpc_becke_weight_and_cache(
+                    natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[p], coordsq,
+                    cutoffsq, adjust, aijq, should_skip, 2, catomsq, 1, goffq, gatomsq,
+                    gcoeffsq, cav_conf, 1.0e-4, cav_conf ? cavq.data() : nullptr,
+                    bo_lo_q[2], bo_hi_q[2], 0, wp_tmp, nullptr, 1, &q_cache);
+                if (rc_wc != 0 || q_cache == nullptr) {
+                  std::fprintf(stderr, "FAIL weight_and_cache rc=%d\n", rc_wc);
+                  return 1;
+                }
+                std::vector<double> q_cached(static_cast<size_t>(nspins) * 2, -99.0);
+                int32_t rc_qc = cp2k_hpc_becke_charges_from_cache(
+                    q_cache, static_cast<int64_t>(ngridq), 2, nspins, dvolq,
+                    rho_aq.data(), (nspins == 2) ? rho_bq.data() : nullptr,
+                    q_cached.data());
+                if (rc_qc != 0) {
+                  std::fprintf(stderr, "FAIL charges_from_cache rc=%d\n", rc_qc);
+                  cp2k_hpc_becke_charge_cache_destroy(&q_cache);
+                  return 1;
+                }
                 for (int c = 0; c < 2; ++c) {
                   double ref_qa = 0.0, ref_qb = 0.0;
                   for (size_t i = 0; i < ngridq; ++i) {
                     ref_qa += rq[c][i] * rho_aq[i];
                     if (nspins == 2) ref_qb += rq[c][i] * rho_bq[i];
                   }
-                  max_q_err = std::max(max_q_err, std::abs(q_out[c] - dvolq * ref_qa));
-                  if (nspins == 2) {
-                    max_q_err = std::max(max_q_err, std::abs(q_out[2 + c] - dvolq * ref_qb));
+                  if (!std::isfinite(q_out[c]) || !std::isfinite(q_cached[c]) ||
+                      !std::isfinite(ref_qa)) {
+                    std::fprintf(stderr, "FAIL non-finite streaming charge c=%d\n", c);
+                    cp2k_hpc_becke_charge_cache_destroy(&q_cache);
+                    return 1;
                   }
+                  max_q_err = std::max(max_q_err, std::abs(q_out[c] - dvolq * ref_qa));
+                  max_q_err = std::max(max_q_err, std::abs(q_cached[c] - dvolq * ref_qa));
+                  max_q_err = std::max(max_q_err, std::abs(q_cached[c] - q_out[c]));
+                  if (nspins == 2) {
+                    if (!std::isfinite(q_out[2 + c]) || !std::isfinite(q_cached[2 + c]) ||
+                        !std::isfinite(ref_qb)) {
+                      std::fprintf(stderr, "FAIL non-finite streaming charge spin2 c=%d\n", c);
+                      cp2k_hpc_becke_charge_cache_destroy(&q_cache);
+                      return 1;
+                    }
+                    max_q_err = std::max(max_q_err, std::abs(q_out[2 + c] - dvolq * ref_qb));
+                    max_q_err = std::max(max_q_err, std::abs(q_cached[2 + c] - dvolq * ref_qb));
+                    max_q_err = std::max(max_q_err, std::abs(q_cached[2 + c] - q_out[2 + c]));
+                  }
+                }
+                cp2k_hpc_becke_charge_cache_destroy(&q_cache);
+                if (q_cache != nullptr) {
+                  std::fprintf(stderr, "FAIL cache destroy did not null handle\n");
+                  return 1;
                 }
               }
             }
@@ -723,7 +792,94 @@ int main() {
         std::fprintf(stderr, "FAIL streaming invalid-args rc!=-1 check\n");
         return 1;
       }
-      if (max_q_err > 1.0e-13) {
+      // Cache lifecycle (rebuild/replace, build_cache=0 reset, empty slab/cavity, invalid args)
+      {
+        cp2k_hpc_becke_charge_cache_destroy(nullptr);
+        std::vector<double> w_lc(ngridq, 0.0), q_lc(4, -99.0);
+        double *wp_lc[1] = {w_lc.data()};
+        cp2k_hpc_becke_charge_cache_t *lc_cache = nullptr;
+        if (cp2k_hpc_becke_weight_and_cache(
+                natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+                cutoffsq, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
+                1.0e-4, nullptr, bo_lo_q[2], bo_hi_q[2], 0, wp_lc, nullptr, 1,
+                &lc_cache) != 0 ||
+            lc_cache == nullptr) {
+          std::fprintf(stderr, "FAIL cache lifecycle build 1\n");
+          return 1;
+        }
+        // Replace live handle in-place (ASan/LSan verifies old cache freed)
+        if (cp2k_hpc_becke_weight_and_cache(
+                natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+                cutoffsq, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
+                1.0e-4, nullptr, bo_lo_q[2], bo_hi_q[2], 0, wp_lc, nullptr, 1,
+                &lc_cache) != 0 ||
+            lc_cache == nullptr) {
+          std::fprintf(stderr, "FAIL cache lifecycle rebuild replace\n");
+          return 1;
+        }
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        if (cp2k_hpc_becke_charges_from_cache(nullptr, static_cast<int64_t>(ngridq), 2,
+                                              1, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq) + 1, 2,
+                                              1, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 3,
+                                              1, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
+                                              0, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
+                                              3, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
+                                              1, -1.0, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
+                                              1, qnan, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
+                                              1, dvolq, nullptr, nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
+                                              2, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
+                                              1, dvolq, rho_aq.data(), nullptr, nullptr) != -1) {
+          std::fprintf(stderr, "FAIL charges_from_cache invalid-args rc!=-1\n");
+          cp2k_hpc_becke_charge_cache_destroy(&lc_cache);
+          return 1;
+        }
+        // build_cache == 0 clears existing cache handle cleanly
+        if (cp2k_hpc_becke_weight_and_cache(
+                natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+                cutoffsq, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
+                1.0e-4, nullptr, bo_lo_q[2], bo_hi_q[2], 0, wp_lc, nullptr, 0,
+                &lc_cache) != 0 ||
+            lc_cache != nullptr) {
+          std::fprintf(stderr, "FAIL build_cache=0 did not clear handle\n");
+          return 1;
+        }
+        // Empty cavity (cavity_confine=1, cavity=nullptr) yields valid empty cache returning 0
+        q_lc = {7.0, 8.0, 9.0, 10.0};
+        if (cp2k_hpc_becke_weight_and_cache(
+                natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
+                cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 1,
+                1.0e-4, nullptr, bo_lo_q[2], bo_hi_q[2], 0, wp_lc, nullptr, 1,
+                &lc_cache) != 0 ||
+            lc_cache == nullptr ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
+                                              2, dvolq, rho_aq.data(), rho_bq.data(),
+                                              q_lc.data()) != 0 ||
+            q_lc[0] != 0.0 || q_lc[1] != 0.0 || q_lc[2] != 0.0 || q_lc[3] != 0.0) {
+          std::fprintf(stderr, "FAIL empty cavity cache check\n");
+          cp2k_hpc_becke_charge_cache_destroy(&lc_cache);
+          return 1;
+        }
+        // Empty slab clears cache handle without error
+        if (cp2k_hpc_becke_weight_and_cache(
+                natomq, bo_empty_lo, bo_empty_hi, drq, shiftq, cellq, perds[0], coordsq,
+                cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
+                1.0e-4, nullptr, 5, 4, 0, wp_lc, nullptr, 1, &lc_cache) != 0 ||
+            lc_cache != nullptr) {
+          std::fprintf(stderr, "FAIL empty slab cache check\n");
+          return 1;
+        }
+        cp2k_hpc_becke_charge_cache_destroy(&lc_cache);
+      }
+      if (!(max_q_err <= 1.0e-14)) {
         std::fprintf(stderr, "FAIL streaming charges max_err=%.3e\n", max_q_err);
         return 1;
       }
@@ -785,6 +941,12 @@ int main() {
         }
         double mw = 0.0, mc = 0.0, mq = 0.0, mf = 0.0;
         for (size_t i = 0; i < ngrid_p; ++i) {
+          if (!std::isfinite(cw[i]) || !std::isfinite(rw[0][i]) ||
+              !std::isfinite(cc0[i]) || !std::isfinite(rq[0][i]) ||
+              !std::isfinite(cc1[i]) || !std::isfinite(rq[1][i])) {
+            std::fprintf(stderr, "FAIL non-finite Pythagorean grid slab=%d\n", s);
+            return 1;
+          }
           mw = std::max(mw, std::abs(cw[i] - rw[0][i]));
           mc = std::max(mc, std::abs(cc0[i] - rq[0][i]));
           mc = std::max(mc, std::abs(cc1[i] - rq[1][i]));
@@ -795,15 +957,24 @@ int main() {
             q0 += rq[c][i] * rho_ap[i];
             q1 += rq[c][i] * rho_bp[i];
           }
+          if (!std::isfinite(cq[c]) || !std::isfinite(q0) ||
+              !std::isfinite(cq[2 + c]) || !std::isfinite(q1)) {
+            std::fprintf(stderr, "FAIL non-finite Pythagorean charge slab=%d\n", s);
+            return 1;
+          }
           mq = std::max(mq, std::abs(cq[c] - q0) / std::max(1.0, std::abs(q0)));
           mq = std::max(mq, std::abs(cq[2 + c] - q1) / std::max(1.0, std::abs(q1)));
         }
         for (int k = 0; k < 6; ++k) {
+          if (!std::isfinite(cf[k]) || !std::isfinite(rint[k])) {
+            std::fprintf(stderr, "FAIL non-finite Pythagorean force slab=%d\n", s);
+            return 1;
+          }
           mf = std::max(mf, std::abs(cf[k] - rint[k]) / std::max(1.0, std::abs(rint[k])));
         }
         max_pyth_err = std::max({max_pyth_err, mw, mc, mq, mf});
       }
-      if (max_pyth_err > 1.0e-13) {
+      if (!(max_pyth_err <= 1.0e-13)) {
         std::fprintf(stderr, "FAIL Pythagorean boundary split err=%.3e\n", max_pyth_err);
         return 1;
       }

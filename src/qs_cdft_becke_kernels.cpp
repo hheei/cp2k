@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #ifdef _OPENMP
@@ -284,9 +285,15 @@ struct ThreadWorkspace {
   std::vector<double> rho_g;        // [ngroup * kTile]
   std::vector<double> f_loc;        // [ngroup * 3 * natom]
   std::vector<double> q_loc;        // [nspins * ncatom]
+  std::vector<int32_t> act_catom_c; // [ncatom]
+  std::vector<int32_t> act_catom_ia;// [ncatom]
+  std::vector<uint32_t> cache_idx;
+  std::vector<uint32_t> cache_catom;
+  std::vector<double> cache_w;
 
   void init(int32_t natom, int32_t ngroup, int32_t ncatom, int32_t nspins,
-            bool for_force, bool for_charges, bool need_d_raw) {
+            bool for_force, bool for_charges, bool need_d_raw,
+            bool build_cache = false) {
     const size_t nt = static_cast<size_t>(natom) * kTile;
     dy_line.resize(natom);
     dz_line.resize(natom);
@@ -315,6 +322,10 @@ struct ThreadWorkspace {
     }
     if (for_charges && ncatom > 0) {
       q_loc.assign(static_cast<size_t>(nspins) * ncatom, 0.0);
+    }
+    if (build_cache && ncatom > 0) {
+      act_catom_c.resize(ncatom);
+      act_catom_ia.resize(ncatom);
     }
   }
 };
@@ -840,9 +851,18 @@ inline uint8_t compute_constraint_point_mask(const BeckeSystem &sys,
 
 } // namespace
 
-extern "C" {
+struct cp2k_hpc_becke_charge_cache {
+  int64_t ngrid = 0;
+  int32_t ncatom = 0;
+  std::vector<uint32_t> idx;
+  std::vector<uint32_t> catom;
+  std::vector<double> w;
+};
 
-int32_t cp2k_hpc_becke_weight(
+namespace {
+
+template <bool BuildCache>
+int32_t becke_weight_impl(
     int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
     const double dr[3], const double shift[3], const double cell_diag[3],
     const int32_t perd[3], const double *coords, const double *cutoffs,
@@ -851,7 +871,8 @@ int32_t cp2k_hpc_becke_weight(
     const int32_t *group_atoms, const double *group_coeffs,
     int32_t cavity_confine, double eps_cavity, const double *cavity,
     int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t compute_charges,
-    double *const *weight_ptrs, double *const *charge_ptrs) {
+    double *const *weight_ptrs, double *const *charge_ptrs,
+    cp2k_hpc_becke_charge_cache_t **cache_out) {
   try {
     if (!validate_common_args(natom, bo_lo, bo_hi, dr, shift, cell_diag, coords,
                               cutoffs, adjust, aij, ncatom, catoms, ngroup,
@@ -878,6 +899,16 @@ int32_t cp2k_hpc_becke_weight(
         }
       }
     }
+    size_t ngrid_xy = 0, ngrid = 0;
+    if (!checked_mul(static_cast<size_t>(nx), static_cast<size_t>(ny),
+                     ngrid_xy) ||
+        !checked_mul(ngrid_xy, static_cast<size_t>(nz), ngrid)) {
+      return -1;
+    }
+    const bool do_cache =
+        BuildCache && (cache_out != nullptr) && (ncatom > 0) &&
+        ((ngrid - 1) <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
+
     const BeckeSystem sys = build_system(
         natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs,
         adjust, aij, should_skip, ncatom, catoms, ngroup, group_offsets,
@@ -885,18 +916,23 @@ int32_t cp2k_hpc_becke_weight(
 
     const bool cav_on = (cavity_confine != 0);
     if (cav_on && cavity == nullptr) {
-      size_t ngrid_xy = 0, ngrid = 0;
-      if (!checked_mul(static_cast<size_t>(sys.nx), static_cast<size_t>(sys.ny),
-                       ngrid_xy) ||
-          !checked_mul(ngrid_xy, static_cast<size_t>(sys.nz), ngrid)) {
-        return -1;
-      }
       for (int32_t g = 0; g < ngroup; ++g) {
         std::memset(weight_ptrs[g], 0, ngrid * sizeof(double));
       }
       if (chk_charges) {
         for (int32_t c = 0; c < ncatom; ++c) {
           std::memset(charge_ptrs[c], 0, ngrid * sizeof(double));
+        }
+      }
+      if (do_cache) {
+        try {
+          std::unique_ptr<cp2k_hpc_becke_charge_cache> empty_cache(
+              new cp2k_hpc_becke_charge_cache{});
+          empty_cache->ngrid = static_cast<int64_t>(ngrid);
+          empty_cache->ncatom = ncatom;
+          *cache_out = empty_cache.release();
+        } catch (...) {
+          *cache_out = nullptr;
         }
       }
       return 0;
@@ -910,7 +946,7 @@ int32_t cp2k_hpc_becke_weight(
     std::vector<ThreadWorkspace> wss(static_cast<size_t>(max_thr));
     for (int t = 0; t < max_thr; ++t) {
       wss[static_cast<size_t>(t)].init(natom, ngroup, ncatom, 1, false, false,
-                                       false);
+                                       false, do_cache);
     }
 
 #ifdef _OPENMP
@@ -1065,8 +1101,220 @@ int32_t cp2k_hpc_becke_weight(
               }
             }
           }
+
+          if constexpr (BuildCache) {
+            if (do_cache) {
+              int32_t n_act_c = 0;
+              for (int32_t c = 0; c < ncatom; ++c) {
+                const int32_t ia = ws.atom_to_act[sys.catoms0[c]];
+                if (ia >= 0) {
+                  ws.act_catom_c[n_act_c] = c;
+                  ws.act_catom_ia[n_act_c] = ia;
+                  ++n_act_c;
+                }
+              }
+              if (n_act_c > 0) {
+                for (int32_t k = 0; k < len; ++k) {
+                  const double isp = inv_sumP[k];
+                  if (isp == 0.0) {
+                    continue;
+                  }
+                  const uint32_t pt = static_cast<uint32_t>(tile_base + k);
+                  for (int32_t m = 0; m < n_act_c; ++m) {
+                    const int32_t ia = ws.act_catom_ia[m];
+                    const double q =
+                        ws.P[static_cast<size_t>(ia) * kTile + k] * isp;
+                    if (q != 0.0) {
+                      ws.cache_idx.push_back(pt);
+                      ws.cache_catom.push_back(
+                          static_cast<uint32_t>(ws.act_catom_c[m]));
+                      ws.cache_w.push_back(q);
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
+    }
+
+    if constexpr (BuildCache) {
+      if (do_cache) {
+        try {
+          size_t total_nnz = 0;
+          for (const auto &ws : wss) {
+            total_nnz += ws.cache_idx.size();
+          }
+          std::unique_ptr<cp2k_hpc_becke_charge_cache> next(
+              new cp2k_hpc_becke_charge_cache{});
+          next->ngrid = static_cast<int64_t>(ngrid);
+          next->ncatom = ncatom;
+          next->idx.resize(total_nnz);
+          next->catom.resize(total_nnz);
+          next->w.resize(total_nnz);
+          size_t off = 0;
+          for (auto &ws : wss) {
+            const size_t n = ws.cache_idx.size();
+            if (n > 0) {
+              std::memcpy(next->idx.data() + off, ws.cache_idx.data(),
+                          n * sizeof(uint32_t));
+              std::memcpy(next->catom.data() + off, ws.cache_catom.data(),
+                          n * sizeof(uint32_t));
+              std::memcpy(next->w.data() + off, ws.cache_w.data(),
+                          n * sizeof(double));
+              off += n;
+            }
+            std::vector<uint32_t>{}.swap(ws.cache_idx);
+            std::vector<uint32_t>{}.swap(ws.cache_catom);
+            std::vector<double>{}.swap(ws.cache_w);
+          }
+          *cache_out = next.release();
+        } catch (...) {
+          *cache_out = nullptr;
+        }
+      }
+    }
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+} // namespace
+
+extern "C" {
+
+void cp2k_hpc_becke_charge_cache_destroy(
+    cp2k_hpc_becke_charge_cache_t **handle) {
+  if (handle != nullptr && *handle != nullptr) {
+    delete *handle;
+    *handle = nullptr;
+  }
+}
+
+int32_t cp2k_hpc_becke_weight(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t compute_charges,
+    double *const *weight_ptrs, double *const *charge_ptrs) {
+  return becke_weight_impl<false>(
+      natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, adjust,
+      aij, should_skip, ncatom, catoms, ngroup, group_offsets, group_atoms,
+      group_coeffs, cavity_confine, eps_cavity, cavity, cav_iz_lo, cav_iz_hi,
+      compute_charges, weight_ptrs, charge_ptrs, nullptr);
+}
+
+int32_t cp2k_hpc_becke_weight_and_cache(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t compute_charges,
+    double *const *weight_ptrs, double *const *charge_ptrs,
+    int32_t build_cache, cp2k_hpc_becke_charge_cache_t **cache_out) {
+  cp2k_hpc_becke_charge_cache_destroy(cache_out);
+  if (build_cache != 0 && cache_out != nullptr) {
+    return becke_weight_impl<true>(
+        natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs,
+        adjust, aij, should_skip, ncatom, catoms, ngroup, group_offsets,
+        group_atoms, group_coeffs, cavity_confine, eps_cavity, cavity,
+        cav_iz_lo, cav_iz_hi, compute_charges, weight_ptrs, charge_ptrs,
+        cache_out);
+  }
+  return becke_weight_impl<false>(
+      natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, adjust,
+      aij, should_skip, ncatom, catoms, ngroup, group_offsets, group_atoms,
+      group_coeffs, cavity_confine, eps_cavity, cavity, cav_iz_lo, cav_iz_hi,
+      compute_charges, weight_ptrs, charge_ptrs, nullptr);
+}
+
+int32_t cp2k_hpc_becke_charges_from_cache(
+    const cp2k_hpc_becke_charge_cache_t *cache, int64_t ngrid, int32_t ncatom,
+    int32_t nspins, double dvol, const double *rho_alpha,
+    const double *rho_beta, double *charges_out) {
+  try {
+    if (cache == nullptr || ngrid < 0 || ncatom < 0 ||
+        cache->ngrid != ngrid || cache->ncatom != ncatom || nspins < 1 ||
+        nspins > 2 || !std::isfinite(dvol) || dvol < 0.0 ||
+        (ncatom > 0 && charges_out == nullptr)) {
+      return -1;
+    }
+    if (ncatom > 0) {
+      std::memset(charges_out, 0,
+                  static_cast<size_t>(nspins) * ncatom * sizeof(double));
+    }
+    if (ngrid == 0 || ncatom == 0) {
+      return 0;
+    }
+    if (rho_alpha == nullptr || (nspins == 2 && rho_beta == nullptr)) {
+      return -1;
+    }
+    const size_t nnz = cache->idx.size();
+    if (nnz == 0) {
+      return 0;
+    }
+
+#ifdef _OPENMP
+    const int max_thr = std::max(1, omp_get_max_threads());
+#else
+    const int max_thr = 1;
+#endif
+    const size_t stride = static_cast<size_t>(nspins) * ncatom;
+    std::vector<double> q_all(static_cast<size_t>(max_thr) * stride, 0.0);
+
+    const uint32_t *__restrict__ idxs = cache->idx.data();
+    const uint32_t *__restrict__ catoms = cache->catom.data();
+    const double *__restrict__ ws_ptr = cache->w.data();
+    const bool has_beta = (nspins == 2);
+
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+#ifdef _OPENMP
+      const int tid = omp_get_thread_num();
+      const int nthr = omp_get_num_threads();
+#else
+      const int tid = 0;
+      const int nthr = 1;
+#endif
+      const size_t beg = (nnz * static_cast<size_t>(tid)) / nthr;
+      const size_t end = (nnz * static_cast<size_t>(tid + 1)) / nthr;
+      double *__restrict__ qa = q_all.data() + static_cast<size_t>(tid) * stride;
+      if (has_beta) {
+        double *__restrict__ qb = qa + ncatom;
+        for (size_t i = beg; i < end; ++i) {
+          const uint32_t pt = idxs[i];
+          const uint32_t ca = catoms[i];
+          const double wi = ws_ptr[i];
+          qa[ca] += wi * rho_alpha[pt];
+          qb[ca] += wi * rho_beta[pt];
+        }
+      } else {
+        for (size_t i = beg; i < end; ++i) {
+          qa[catoms[i]] += ws_ptr[i] * rho_alpha[idxs[i]];
+        }
+      }
+    }
+
+    for (int t = 0; t < max_thr; ++t) {
+      const double *__restrict__ qt =
+          q_all.data() + static_cast<size_t>(t) * stride;
+      for (size_t k = 0; k < stride; ++k) {
+        charges_out[k] += qt[k];
+      }
+    }
+    for (size_t k = 0; k < stride; ++k) {
+      charges_out[k] *= dvol;
     }
     return 0;
   } catch (...) {
@@ -1324,7 +1572,7 @@ int32_t cp2k_hpc_becke_atomic_charges_streaming(
     if (!validate_common_args(natom, bo_lo, bo_hi, dr, shift, cell_diag, coords,
                               cutoffs, adjust, aij, ncatom, catoms, ngroup,
                               group_offsets, group_atoms, group_coeffs) ||
-        nspins < 1 || nspins > 2 || !(dvol >= 0.0) ||
+        nspins < 1 || nspins > 2 || !std::isfinite(dvol) || dvol < 0.0 ||
         (ncatom > 0 && charges_out == nullptr)) {
       return -1;
     }

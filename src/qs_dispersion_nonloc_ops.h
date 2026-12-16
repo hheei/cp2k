@@ -34,10 +34,6 @@ int32_t cp2k_hpc_vdw_get_persist_ws(void);
 int32_t cp2k_hpc_vdw_get_persist_thetas(void);
 int32_t cp2k_hpc_vdw_get_batch(void);
 int cp2k_vdw_effective_batch(void);
-#if defined(__FFTW3)
-void *cp2k_vdw_get_k4_rpl_scratch(int32_t nthreads, int64_t n_plane,
-                                   int64_t *plane_stride_out);
-#endif
 
 /* get_q0_on_grid_vdw (Dion eqs. 11-12, Soler eq. 5) + fused int8 spline bins */
 void cp2k_hpc_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,

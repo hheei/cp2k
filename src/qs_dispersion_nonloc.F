@@ -319,14 +319,6 @@ MODULE qs_dispersion_nonloc
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: sbuf_h, scratch_a, scratch_b
       END SUBROUTINE cp2k_vdw_x_fft_bw_chunk_contig
-      FUNCTION cp2k_vdw_get_k4_rpl_scratch(nthreads, n_plane, plane_stride_out) RESULT(p) &
-         BIND(C, name="cp2k_vdw_get_k4_rpl_scratch")
-         IMPORT :: C_INT32_T, C_INT64_T, C_PTR
-         INTEGER(KIND=C_INT32_T), VALUE                     :: nthreads
-         INTEGER(KIND=C_INT64_T), VALUE                     :: n_plane
-         INTEGER(KIND=C_INT64_T), INTENT(OUT)               :: plane_stride_out
-         TYPE(C_PTR)                                        :: p
-      END FUNCTION cp2k_vdw_get_k4_rpl_scratch
 #endif
       SUBROUTINE cp2k_vdw_pack_rtile_plane(num_pe, ix0, idir0, nray_h, pitch_rt_h, ray_off, sd3, &
                                            c_flat, rr_h) &
@@ -1045,8 +1037,10 @@ CONTAINS
 
          IF (nx_loc > 0) THEN
             DO tid = 0, dispersion_env%r2c_plan%nthreads - 1
-               CALL fftw_dealloc(pbuf(tid)%r_pl)
+               IF (ASSOCIATED(pbuf(tid)%r_pl)) CALL fftw_dealloc(pbuf(tid)%r_pl)
                IF (ASSOCIATED(pbuf(tid)%r_pl2)) CALL fftw_dealloc(pbuf(tid)%r_pl2)
+               IF (ASSOCIATED(pbuf(tid)%r_pl3)) CALL fftw_dealloc(pbuf(tid)%r_pl3)
+               IF (ASSOCIATED(pbuf(tid)%r_pl4)) CALL fftw_dealloc(pbuf(tid)%r_pl4)
                CALL fftw_dealloc(pbuf(tid)%c_pl)
             END DO
          END IF
@@ -2959,7 +2953,7 @@ CONTAINS
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), INTENT(INOUT)                  :: g_2d_0, g_2d_1, g_2d_2, g_2d_3
 
-      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_fw_2ch'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_fw_4ch'
 
 #if defined(__FFTW3)
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
@@ -2969,16 +2963,12 @@ CONTAINS
       INTEGER                                            :: handle, ix, lo, n_plane, nqs, num_pe, &
                                                             nx_loc, ny, nz, nz_h, tid
       INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_h_c, ray_off_c, sdispl_c
-      INTEGER(KIND=C_INT64_T)                            :: plane_stride
       INTEGER, DIMENSION(0:plan%num_pe - 1)              :: rc_k4, rd_k4, sc_k4, sd_k4
       LOGICAL                                            :: use_bin8
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl, r_pl2, r_pl3, r_pl4
-      REAL(KIND=C_DOUBLE), CONTIGUOUS, &
-         DIMENSION(:, :, :), POINTER                     :: k4_scr
       REAL(KIND=C_DOUBLE), DIMENSION(SIZE(q_mesh))       :: d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, &
                                                             q_mesh_loc
-      TYPE(C_PTR)                                        :: scr_ptr
 
       CALL timeset(routineN, handle)
 
@@ -3002,17 +2992,14 @@ CONTAINS
       END DO
 
       IF (nx_loc > 0) THEN
-         scr_ptr = cp2k_vdw_get_k4_rpl_scratch(INT(plan%nthreads, KIND=C_INT32_T), &
-                                               INT(n_plane, KIND=C_INT64_T), plane_stride)
-         CPASSERT(C_ASSOCIATED(scr_ptr))
-         CALL C_F_POINTER(scr_ptr, k4_scr, [INT(plane_stride), 2, plan%nthreads])
+         CPASSERT(ASSOCIATED(pbuf(0)%r_pl3) .AND. ASSOCIATED(pbuf(0)%r_pl4))
          nray_h_c(:) = INT(plan%nray_h(:), KIND=C_INT)
          pitch_h_c(:) = INT(plan%pitch_h(:), KIND=C_INT)
          ray_off_c(:) = INT(plan%ray_off(:), KIND=C_INT)
          sdispl_c(:) = INT(plan%sdispl(:), KIND=C_INT)
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
 !$OMP          SHARED(plan, q_mesh_loc, d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, q0_t, rho_t, &
-!$OMP                 spline_bin_t, spline_bin8_t, use_bin8, channel, pbuf, k4_scr, rr_h, &
+!$OMP                 spline_bin_t, spline_bin8_t, use_bin8, channel, pbuf, rr_h, &
 !$OMP                 nx_loc, ny, nz, nz_h, n_plane, num_pe, nqs, nray_h_c, pitch_h_c, &
 !$OMP                 ray_off_c, sdispl_c) &
 !$OMP          PRIVATE(tid, r_pl, r_pl2, r_pl3, r_pl4, c_pl, c_flat, ix)
@@ -3020,8 +3007,8 @@ CONTAINS
 !$       tid = omp_get_thread_num()
          r_pl => pbuf(tid)%r_pl
          r_pl2 => pbuf(tid)%r_pl2
-         CALL C_F_POINTER(C_LOC(k4_scr(1, 1, tid + 1)), r_pl3, [nz, ny])
-         CALL C_F_POINTER(C_LOC(k4_scr(1, 2, tid + 1)), r_pl4, [nz, ny])
+         r_pl3 => pbuf(tid)%r_pl3
+         r_pl4 => pbuf(tid)%r_pl4
          c_pl => pbuf(tid)%c_pl
          c_flat(1:nz_h*ny) => c_pl
 !$OMP DO SCHEDULE(STATIC)
@@ -3129,7 +3116,7 @@ CONTAINS
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          INTENT(INOUT)                                   :: potential_t, hpot_t
 
-      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_bw_2ch'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdw_r2c_bw_4ch'
 
 #if defined(__FFTW3)
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
@@ -3140,16 +3127,12 @@ CONTAINS
                                                             nray_loc, num_pe, nx_loc, ny, nz, &
                                                             nz_h, tid
       INTEGER(KIND=C_INT), DIMENSION(0:plan%num_pe - 1)  :: nray_h_c, pitch_h_c, ray_off_c, sdispl_c
-      INTEGER(KIND=C_INT64_T)                            :: plane_stride
       INTEGER, DIMENSION(0:plan%num_pe - 1)              :: rc_k4, rd_k4, sc_k4, sd_k4
       LOGICAL                                            :: use_bin8
       REAL(KIND=C_DOUBLE), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: r_pl, r_pl2, r_pl3, r_pl4
-      REAL(KIND=C_DOUBLE), CONTIGUOUS, &
-         DIMENSION(:, :, :), POINTER                     :: k4_scr
       REAL(KIND=C_DOUBLE), DIMENSION(SIZE(q_mesh))       :: d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, &
                                                             q_mesh_loc
-      TYPE(C_PTR)                                        :: scr_ptr
 
       CALL timeset(routineN, handle)
 
@@ -3184,10 +3167,7 @@ CONTAINS
       CALL plan%group%alltoall(sbuf_h, rc_k4, rd_k4, rr_h, sc_k4, sd_k4)
 
       IF (nx_loc > 0) THEN
-         scr_ptr = cp2k_vdw_get_k4_rpl_scratch(INT(plan%nthreads, KIND=C_INT32_T), &
-                                               INT(n_plane, KIND=C_INT64_T), plane_stride)
-         CPASSERT(C_ASSOCIATED(scr_ptr))
-         CALL C_F_POINTER(scr_ptr, k4_scr, [INT(plane_stride), 2, plan%nthreads])
+         CPASSERT(ASSOCIATED(pbuf(0)%r_pl3) .AND. ASSOCIATED(pbuf(0)%r_pl4))
          nray_h_c(:) = INT(plan%nray_h(:), KIND=C_INT)
          pitch_h_c(:) = INT(plan%pitch_h(:), KIND=C_INT)
          ray_off_c(:) = INT(plan%ray_off(:), KIND=C_INT)
@@ -3195,15 +3175,15 @@ CONTAINS
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
 !$OMP          SHARED(plan, q_mesh_loc, d2y_ch0, d2y_ch1, d2y_ch2, d2y_ch3, q0_t, dq0_drho_t, &
 !$OMP                 dq0_dgradrho_t, spline_bin_t, spline_bin8_t, use_bin8, channel, rr_h, &
-!$OMP                 pbuf, k4_scr, potential_t, hpot_t, nx_loc, ny, nz, nz_h, n_plane, num_pe, &
+!$OMP                 pbuf, potential_t, hpot_t, nx_loc, ny, nz, nz_h, n_plane, num_pe, &
 !$OMP                 nqs, nray_h_c, pitch_h_c, ray_off_c, sdispl_c) &
 !$OMP          PRIVATE(tid, r_pl, r_pl2, r_pl3, r_pl4, c_pl, c_flat, ix)
          tid = 0
 !$       tid = omp_get_thread_num()
          r_pl => pbuf(tid)%r_pl
          r_pl2 => pbuf(tid)%r_pl2
-         CALL C_F_POINTER(C_LOC(k4_scr(1, 1, tid + 1)), r_pl3, [nz, ny])
-         CALL C_F_POINTER(C_LOC(k4_scr(1, 2, tid + 1)), r_pl4, [nz, ny])
+         r_pl3 => pbuf(tid)%r_pl3
+         r_pl4 => pbuf(tid)%r_pl4
          c_pl => pbuf(tid)%c_pl
          c_flat(1:nz_h*ny) => c_pl
 !$OMP DO SCHEDULE(STATIC)
@@ -4876,6 +4856,9 @@ CONTAINS
       need_pbuf_rebuild = (.NOT. ALLOCATED(plan%ws_pbuf)) .OR. (plan%ws_batch < bmax)
       IF ((.NOT. need_pbuf_rebuild) .AND. batch_cfg >= 2 .AND. nx_loc > 0) THEN
          IF (.NOT. ASSOCIATED(plan%ws_pbuf(0)%r_pl2)) need_pbuf_rebuild = .TRUE.
+         IF (batch_cfg >= 4 .AND. (.NOT. ASSOCIATED(plan%ws_pbuf(0)%r_pl3) .OR. &
+                                   .NOT. ASSOCIATED(plan%ws_pbuf(0)%r_pl4))) &
+            need_pbuf_rebuild = .TRUE.
       END IF
       IF ((.NOT. need_pbuf_rebuild) .AND. batch_cfg >= 2 .AND. plan%nray_loc > 0) THEN
          IF (.NOT. ASSOCIATED(plan%ws_pbuf(0)%x_tmp_a)) need_pbuf_rebuild = .TRUE.
@@ -4885,6 +4868,8 @@ CONTAINS
             DO tid = LBOUND(plan%ws_pbuf, 1), UBOUND(plan%ws_pbuf, 1)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl2)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl2)
+               IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl3)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl3)
+               IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl4)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl4)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%c_pl)) CALL fftw_dealloc(plan%ws_pbuf(tid)%c_pl)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_a)) CALL fftw_dealloc(plan%ws_pbuf(tid)%x_tmp_a)
                IF (ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_b)) CALL fftw_dealloc(plan%ws_pbuf(tid)%x_tmp_b)
@@ -4901,6 +4886,14 @@ CONTAINS
                   CALL fftw_alloc(plan%ws_pbuf(tid)%r_pl2, [nz, ny])
                   IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%r_pl2)) &
                      CPABORT("fftw_alloc failed for vdW persistent r_pl2 buffer")
+               END IF
+               IF (batch_cfg >= 4) THEN
+                  CALL fftw_alloc(plan%ws_pbuf(tid)%r_pl3, [nz, ny])
+                  IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%r_pl3)) &
+                     CPABORT("fftw_alloc failed for vdW persistent r_pl3 buffer")
+                  CALL fftw_alloc(plan%ws_pbuf(tid)%r_pl4, [nz, ny])
+                  IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%r_pl4)) &
+                     CPABORT("fftw_alloc failed for vdW persistent r_pl4 buffer")
                END IF
                CALL fftw_alloc(plan%ws_pbuf(tid)%c_pl, [nz_h, ny])
                IF (.NOT. ASSOCIATED(plan%ws_pbuf(tid)%c_pl)) &

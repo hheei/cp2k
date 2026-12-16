@@ -46,6 +46,8 @@ MODULE qs_dispersion_types
    TYPE r2c_plane_buf_type
       REAL(KIND=C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER    :: r_pl => NULL()
       REAL(KIND=C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER    :: r_pl2 => NULL()
+      REAL(KIND=C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER    :: r_pl3 => NULL()
+      REAL(KIND=C_DOUBLE), DIMENSION(:, :), CONTIGUOUS, POINTER    :: r_pl4 => NULL()
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:, :), CONTIGUOUS, &
          POINTER                                                   :: c_pl => NULL()
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, &
@@ -310,6 +312,8 @@ CONTAINS
          DO tid = LBOUND(plan%ws_pbuf, 1), UBOUND(plan%ws_pbuf, 1)
             IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl)
             IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl2)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl2)
+            IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl3)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl3)
+            IF (ASSOCIATED(plan%ws_pbuf(tid)%r_pl4)) CALL fftw_dealloc(plan%ws_pbuf(tid)%r_pl4)
             IF (ASSOCIATED(plan%ws_pbuf(tid)%c_pl)) CALL fftw_dealloc(plan%ws_pbuf(tid)%c_pl)
             IF (ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_a)) CALL fftw_dealloc(plan%ws_pbuf(tid)%x_tmp_a)
             IF (ASSOCIATED(plan%ws_pbuf(tid)%x_tmp_b)) CALL fftw_dealloc(plan%ws_pbuf(tid)%x_tmp_b)

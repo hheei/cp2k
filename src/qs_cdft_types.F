@@ -17,6 +17,8 @@ MODULE qs_cdft_types
    USE cp_fm_types,                     ONLY: cp_fm_type
    USE hirshfeld_types,                 ONLY: hirshfeld_type,&
                                               release_hirshfeld_type
+   USE ISO_C_BINDING,                   ONLY: C_NULL_PTR,&
+                                              C_PTR
    USE input_constants,                 ONLY: becke_cutoff_global,&
                                               outer_scf_becke_constraint,&
                                               outer_scf_hirshfeld_constraint,&
@@ -93,6 +95,7 @@ MODULE qs_cdft_types
       REAL(KIND=dp), POINTER, &
          DIMENSION(:, :, :)                :: cavity_mat => NULL()
       TYPE(becke_vector_buffer)            :: vector_buffer = becke_vector_buffer()
+      TYPE(C_PTR)                          :: charge_cache = C_NULL_PTR
       TYPE(hirshfeld_type), POINTER        :: cavity_env => NULL()
       TYPE(pw_r3d_rs_type)                      :: cavity = pw_r3d_rs_type()
    END TYPE becke_constraint_type
@@ -293,7 +296,16 @@ MODULE qs_cdft_types
              cdft_checkpoint_release, &
              cdft_checkpoint_restore, &
              cdft_control_create, &
-             cdft_control_release
+             cdft_control_release, &
+             cp2k_hpc_becke_charge_cache_destroy
+
+   INTERFACE
+      SUBROUTINE cp2k_hpc_becke_charge_cache_destroy(handle) &
+         BIND(C, name='cp2k_hpc_becke_charge_cache_destroy')
+         IMPORT :: C_PTR
+         TYPE(C_PTR), INTENT(INOUT)                       :: handle
+      END SUBROUTINE cp2k_hpc_becke_charge_cache_destroy
+   END INTERFACE
 
 CONTAINS
 
@@ -326,6 +338,7 @@ CONTAINS
       NULLIFY (becke_control%cutoffs_tmp)
       NULLIFY (becke_control%radii)
       NULLIFY (becke_control%radii_tmp)
+      becke_control%charge_cache = C_NULL_PTR
    END SUBROUTINE becke_control_create
 
 ! **************************************************************************************************
@@ -363,6 +376,7 @@ CONTAINS
          DEALLOCATE (becke_control%cavity_mat)
       IF (becke_control%cavity_confine) &
          CALL release_hirshfeld_type(becke_control%cavity_env)
+      CALL cp2k_hpc_becke_charge_cache_destroy(becke_control%charge_cache)
 
    END SUBROUTINE becke_control_release
 

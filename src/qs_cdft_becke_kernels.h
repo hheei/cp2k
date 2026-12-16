@@ -71,6 +71,42 @@ int32_t cp2k_hpc_becke_force_streaming(
     const double *rho_alpha, const double *rho_beta, const double *spin_weights,
     double *integrated_out);
 
+/* Opaque per-instance sparse Becke atomic-charge weight cache. */
+typedef struct cp2k_hpc_becke_charge_cache cp2k_hpc_becke_charge_cache_t;
+
+/* Destroy a sparse charge-weight cache handle (idempotent, null-safe). */
+void cp2k_hpc_becke_charge_cache_destroy(
+    cp2k_hpc_becke_charge_cache_t **handle);
+
+/* Evaluate Becke group weights (and optional atomic_charges + sparse cache).
+ *  - build_cache != 0 && cache_out != NULL: destroys any prior *cache_out and
+ *    stores non-zero (pt_idx, catom, weight) entries for future SCF steps.
+ *    If cache build is skipped/fails, *cache_out is left NULL and weights
+ *    still succeed so callers can fall back to streaming charges.
+ */
+int32_t cp2k_hpc_becke_weight_and_cache(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t compute_charges,
+    double *const *weight_ptrs, double *const *charge_ptrs,
+    int32_t build_cache, cp2k_hpc_becke_charge_cache_t **cache_out);
+
+/* Evaluate atomic Becke charges from a cached sparse charge-weight table.
+ *  - nspins: 1 or 2; rho_beta may be NULL when nspins == 1.
+ *  - charges_out[nspins * ncatom]: zeroed and filled with
+ *    dvol * sum_k cache.w[k] * rho_s[cache.idx[k]].
+ * Returns 0 on success, -1 on invalid arguments or cache mismatch.
+ */
+int32_t cp2k_hpc_becke_charges_from_cache(
+    const cp2k_hpc_becke_charge_cache_t *cache, int64_t ngrid, int32_t ncatom,
+    int32_t nspins, double dvol, const double *rho_alpha,
+    const double *rho_beta, double *charges_out);
+
 /* Stream atomic Becke charges directly against spin densities without
  * allocating charge(1:ncatom, nx, ny, nz) 3D grids.
  *  - nspins: 1 or 2; rho_beta may be NULL when nspins == 1.

@@ -744,8 +744,10 @@ template <int K, bool IsLastTop, bool CheckBound>
     const double ve = (3.0 * a2 - 1.0) * dq6v[k];
     const double vf = (3.0 * b2 - 1.0) * dq6v[k];
 
-    double pot_acc = 0.0;
-    double hp_acc = 0.0;
+    const double vpot = potential[idx];
+    const double vh = hpot[idx];
+    double pot_seq = vpot;
+    double hp_seq = vh;
     double u_last = 0.0;
     for (int c = 0; c < K; ++c) {
       const int64_t ch = ch0 + c;
@@ -759,22 +761,20 @@ template <int K, bool IsLastTop, bool CheckBound>
       const double p =
           (((va * y_lo) + (vb * y_hi)) + (vc * d2_lo[c][k])) +
           (vd * d2_hi[c][k]);
-      pot_acc += uc * (p + dp * vdr);
-      hp_acc += (uc * dp) * vdg;
+      pot_seq += uc * (p + dp * vdr);
+      hp_seq += (uc * dp) * vdg;
     }
 
-    const double vpot = potential[idx];
     if constexpr (IsLastTop) {
       potential[idx] =
-          vpot + cp2k::math::select_bits(skip_u != 0, u_last, pot_acc);
+          cp2k::math::select_bits(skip_u != 0, vpot + u_last, pot_seq);
     } else {
       potential[idx] =
-          cp2k::math::select_bits(skip_u == 0, vpot + pot_acc, vpot);
+          cp2k::math::select_bits(skip_u == 0, pot_seq, vpot);
     }
 
     if (!CheckBound || any_dh != 0) {
-      const double vh = hpot[idx];
-      hpot[idx] = cp2k::math::select_bits(dh_u != 0, vh + hp_acc, vh);
+      hpot[idx] = cp2k::math::select_bits(dh_u != 0, hp_seq, vh);
     }
   }
 }

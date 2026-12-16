@@ -152,6 +152,21 @@ inline void transfer_plane_rr(const PwPlan &p, fftw_complex *rr_base,
   }
 }
 
+inline int64_t select_c_pl_step(FftwBuffer<fftw_complex> &c_pl,
+                                int64_t plane_c) noexcept {
+  if (plane_c <= 0)
+    return 0;
+  const size_t uplane = static_cast<size_t>(plane_c);
+  if (uplane <= SIZE_MAX / 8ULL && c_pl.ensure(8ULL * uplane))
+    return 8;
+  if (uplane <= SIZE_MAX / 4ULL) {
+    const size_t need4 = 4ULL * uplane;
+    if ((c_pl.data() && c_pl.size() >= need4) || c_pl.ensure(need4))
+      return 4;
+  }
+  return 0;
+}
+
 template <class PackStrip>
 inline void run_pair_yz_fw(PwPlan &p, PackStrip &&pack_strip) {
   const int32_t nx_loc = p.nx_loc, nz = p.nz;
@@ -167,8 +182,9 @@ inline void run_pair_yz_fw(PwPlan &p, PackStrip &&pack_strip) {
   cp2k::hpc::parallel_range(
       nx_loc, 2, p.nthreads, [&](int tid, int64_t x_lo, int64_t x_hi) {
         auto &ws = p.fftw.thr[tid];
-        const int64_t x_step =
-            ws.c_pl.ensure(8ULL * static_cast<size_t>(plane_c)) ? 8 : 4;
+        const int64_t x_step = select_c_pl_step(ws.c_pl, plane_c);
+        if (x_step <= 0)
+          return;
         double *pl = ws.c_pl.as_double();
         for (int64_t x0 = x_lo; x0 < x_hi; x0 += x_step) {
           const int32_t bx = (x0 + x_step <= x_hi)

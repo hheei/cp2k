@@ -69,25 +69,30 @@ public:
 
   bool allocate(size_t count, bool zero = false) noexcept {
     reset();
-    const size_t n = count > 0 ? count : 1;
-    const size_t bytes = n * sizeof(T);
-    ptr_ = static_cast<T *>(fftw_malloc(bytes));
-    if (!ptr_) {
-      cp2k::hpc::report_alloc_failure(cp2k::hpc::MemTag::PwFft, bytes);
-      len_ = 0;
-      return false;
-    }
-    len_ = count;
-    alloc_bytes_ = bytes;
-    cp2k::hpc::runtime_diag().record_alloc(cp2k::hpc::MemTag::PwFft, bytes);
-    if (zero)
-      std::memset(ptr_, 0, bytes);
-    return true;
+    return ensure(count, zero);
   }
 
   bool ensure(size_t count, bool zero = false) noexcept {
-    if (!ptr_ || len_ < count)
-      return allocate(count, zero);
+    if (ptr_ && len_ >= count)
+      return true;
+    const size_t n = count > 0 ? count : 1;
+    if (n > SIZE_MAX / sizeof(T)) {
+      cp2k::hpc::report_alloc_failure(cp2k::hpc::MemTag::PwFft, SIZE_MAX);
+      return false;
+    }
+    const size_t bytes = n * sizeof(T);
+    T *new_ptr = static_cast<T *>(fftw_malloc(bytes));
+    if (!new_ptr) {
+      cp2k::hpc::report_alloc_failure(cp2k::hpc::MemTag::PwFft, bytes);
+      return false;
+    }
+    if (zero)
+      std::memset(new_ptr, 0, bytes);
+    reset();
+    ptr_ = new_ptr;
+    len_ = count;
+    alloc_bytes_ = bytes;
+    cp2k::hpc::runtime_diag().record_alloc(cp2k::hpc::MemTag::PwFft, bytes);
     return true;
   }
 

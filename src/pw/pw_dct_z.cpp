@@ -459,6 +459,8 @@ void cp2k_pw_dct_z_stage1_fw(int32_t handle, const double *in_r3d) {
             }
             for (int32_t r = 0; r < np; ++r) {
               const int32_t k0 = kz_start[r], kc = kz_cnt[r];
+              if (kc <= 0)
+                continue;
               double *dst_blk = sbuf + sdispl[r] + xy_off;
               for (int32_t kr = 0; kr < kc; ++kr) {
                 double *dst = dst_blk + static_cast<int64_t>(kr) * nxy_loc;
@@ -625,6 +627,8 @@ void cp2k_pw_dct_z_stage3_bw(int32_t handle, double *out_r3d,
           } else {
             for (int32_t r = 0; r < np; ++r) {
               const int32_t k0 = kz_start[r], kc = kz_cnt[r];
+              if (kc <= 0)
+                continue;
               const double *src_blk = sbuf + sdispl[r] + xy_off;
               for (int32_t kr = 0; kr < kc; ++kr) {
                 const double *src = src_blk + static_cast<int64_t>(kr) * nxy_loc;

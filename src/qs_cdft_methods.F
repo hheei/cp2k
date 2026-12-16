@@ -35,8 +35,10 @@ MODULE qs_cdft_methods
                                               outer_scf_hirshfeld_constraint
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
                                               section_vals_type
-   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+   USE ISO_C_BINDING,                   ONLY: C_ASSOCIATED,&
+                                              C_DOUBLE,&
                                               C_INT32_T,&
+                                              C_INT64_T,&
                                               C_LOC,&
                                               C_NULL_PTR,&
                                               C_PTR
@@ -57,6 +59,7 @@ MODULE qs_cdft_methods
    USE qs_cdft_types,                   ONLY: becke_constraint_type,&
                                               cdft_control_type,&
                                               cdft_group_type,&
+                                              cp2k_hpc_becke_charge_cache_destroy,&
                                               hirshfeld_constraint_type
    USE qs_cdft_utils,                   ONLY: becke_constraint_init,&
                                               cdft_constraint_print,&
@@ -96,12 +99,13 @@ MODULE qs_cdft_methods
    PUBLIC :: becke_constraint, cp2k_hpc_becke_enabled, hirshfeld_constraint
 
    INTERFACE
-      FUNCTION cp2k_hpc_becke_weight( &
+      FUNCTION cp2k_hpc_becke_weight_and_cache( &
          natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, &
          adjust, aij, should_skip, ncatom, catoms, ngroup, group_offsets, &
          group_atoms, group_coeffs, cavity_confine, eps_cavity, cavity, &
-         cav_iz_lo, cav_iz_hi, compute_charges, weight_ptrs, charge_ptrs) &
-         RESULT(rc) BIND(C, name='cp2k_hpc_becke_weight')
+         cav_iz_lo, cav_iz_hi, compute_charges, weight_ptrs, charge_ptrs, &
+         build_cache, cache_out) &
+         RESULT(rc) BIND(C, name='cp2k_hpc_becke_weight_and_cache')
          IMPORT :: C_DOUBLE, C_INT32_T, C_PTR
          INTEGER(C_INT32_T), VALUE                        :: natom
          INTEGER(C_INT32_T), INTENT(IN)                   :: bo_lo(3), bo_hi(3)
@@ -121,8 +125,23 @@ MODULE qs_cdft_methods
          INTEGER(C_INT32_T), VALUE                        :: cav_iz_lo, cav_iz_hi, compute_charges
          TYPE(C_PTR), INTENT(IN)                          :: weight_ptrs(*)
          TYPE(C_PTR), VALUE                               :: charge_ptrs
+         INTEGER(C_INT32_T), VALUE                        :: build_cache
+         TYPE(C_PTR), INTENT(INOUT)                       :: cache_out
          INTEGER(C_INT32_T)                               :: rc
-      END FUNCTION cp2k_hpc_becke_weight
+      END FUNCTION cp2k_hpc_becke_weight_and_cache
+
+      FUNCTION cp2k_hpc_becke_charges_from_cache( &
+         cache, ngrid, ncatom, nspins, dvol, rho_alpha, rho_beta, charges_out) &
+         RESULT(rc) BIND(C, name='cp2k_hpc_becke_charges_from_cache')
+         IMPORT :: C_DOUBLE, C_INT32_T, C_INT64_T, C_PTR
+         TYPE(C_PTR), VALUE                               :: cache
+         INTEGER(C_INT64_T), VALUE                        :: ngrid
+         INTEGER(C_INT32_T), VALUE                        :: ncatom, nspins
+         REAL(C_DOUBLE), VALUE                            :: dvol
+         TYPE(C_PTR), VALUE                               :: rho_alpha, rho_beta
+         REAL(C_DOUBLE), INTENT(OUT)                      :: charges_out(*)
+         INTEGER(C_INT32_T)                               :: rc
+      END FUNCTION cp2k_hpc_becke_charges_from_cache
 
       FUNCTION cp2k_hpc_becke_force_streaming( &
          natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, &
@@ -389,6 +408,7 @@ CONTAINS
       CHARACTER(len=*), PARAMETER :: routineN = 'cdft_becke_integrate_charges_fast'
 
       INTEGER                                            :: handle, iatom, natom, ncat, np(3), nx, ny, nz
+      INTEGER(C_INT64_T)                                 :: ngrid_c
       INTEGER(C_INT32_T)                                 :: adj_i, bo_hi(3), bo_lo(3), cav_hi, &
                                                             cav_lo, cav_on, nsp, perd_c(3), rc, &
                                                             skp_i
@@ -434,11 +454,6 @@ CONTAINS
 
       IF (nx > 0 .AND. ny > 0 .AND. nz > 0 .AND. ASSOCIATED(rho_alpha%array)) THEN
          IF (SIZE(rho_alpha%array) > 0) THEN
-            CALL cdft_becke_pack_inputs(natom, cell, particle_set, cdft_control, becke_control, &
-                                        bo, dr, np, bo_lo, bo_hi, dr_c, shift_c, cell_diag, &
-                                        perd_c, coords, cutoffs_c, catoms_c, catoms_ptr, &
-                                        group_offsets, group_atoms, group_coeffs, aij_ptr, &
-                                        cav_ptr, cav_lo, cav_hi)
             ALLOCATE (charges_flat(ncat*nspins))
             ra_ptr = C_LOC(rho_alpha%array(LBOUND(rho_alpha%array, 1), &
                                            LBOUND(rho_alpha%array, 2), &
@@ -453,25 +468,39 @@ CONTAINS
                   END IF
                END IF
             END IF
-            adj_i = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%adjust)
-            skp_i = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%should_skip)
-            cav_on = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%cavity_confine)
-            eps_c = REAL(becke_control%eps_cavity, C_DOUBLE)
             nsp = INT(nspins, C_INT32_T)
-            rc = cp2k_hpc_becke_atomic_charges_streaming( &
-                 INT(natom, C_INT32_T), bo_lo, bo_hi, dr_c, shift_c, cell_diag, perd_c, &
-                 coords, cutoffs_c, adj_i, aij_ptr, skp_i, INT(ncat, C_INT32_T), &
-                 catoms_ptr, INT(SIZE(group), C_INT32_T), group_offsets, group_atoms, &
-                 group_coeffs, cav_on, eps_c, cav_ptr, cav_lo, cav_hi, nsp, &
-                 REAL(dvol, C_DOUBLE), ra_ptr, rb_ptr, charges_flat)
-            IF (rc /= 0_C_INT32_T) &
-               CPABORT("C++20 streaming Becke charges kernel failed (alloc/args).")
+            ngrid_c = INT(nx, C_INT64_T)*INT(ny, C_INT64_T)*INT(nz, C_INT64_T)
+            IF (C_ASSOCIATED(becke_control%charge_cache)) THEN
+               rc = cp2k_hpc_becke_charges_from_cache( &
+                    becke_control%charge_cache, ngrid_c, INT(ncat, C_INT32_T), &
+                    nsp, REAL(dvol, C_DOUBLE), ra_ptr, rb_ptr, charges_flat)
+               IF (rc /= 0_C_INT32_T) &
+                  CPABORT("C++20 cached Becke charges kernel failed (args).")
+            ELSE
+               CALL cdft_becke_pack_inputs(natom, cell, particle_set, cdft_control, becke_control, &
+                                           bo, dr, np, bo_lo, bo_hi, dr_c, shift_c, cell_diag, &
+                                           perd_c, coords, cutoffs_c, catoms_c, catoms_ptr, &
+                                           group_offsets, group_atoms, group_coeffs, aij_ptr, &
+                                           cav_ptr, cav_lo, cav_hi)
+               adj_i = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%adjust)
+               skp_i = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%should_skip)
+               cav_on = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%cavity_confine)
+               eps_c = REAL(becke_control%eps_cavity, C_DOUBLE)
+               rc = cp2k_hpc_becke_atomic_charges_streaming( &
+                    INT(natom, C_INT32_T), bo_lo, bo_hi, dr_c, shift_c, cell_diag, perd_c, &
+                    coords, cutoffs_c, adj_i, aij_ptr, skp_i, INT(ncat, C_INT32_T), &
+                    catoms_ptr, INT(SIZE(group), C_INT32_T), group_offsets, group_atoms, &
+                    group_coeffs, cav_on, eps_c, cav_ptr, cav_lo, cav_hi, nsp, &
+                    REAL(dvol, C_DOUBLE), ra_ptr, rb_ptr, charges_flat)
+               IF (rc /= 0_C_INT32_T) &
+                  CPABORT("C++20 streaming Becke charges kernel failed (alloc/args).")
+               DEALLOCATE (coords, cutoffs_c, catoms_c, group_offsets, group_atoms, group_coeffs)
+            END IF
             DO iatom = 1, ncat
                charges_out(iatom, 1) = REAL(charges_flat(iatom), dp)
                IF (nspins >= 2) charges_out(iatom, 2) = REAL(charges_flat(ncat + iatom), dp)
             END DO
-            DEALLOCATE (coords, cutoffs_c, catoms_c, group_offsets, group_atoms, group_coeffs, &
-                        charges_flat)
+            DEALLOCATE (charges_flat)
          END IF
       END IF
       CALL timestop(handle)
@@ -640,8 +669,8 @@ CONTAINS
                                                             igroup, ind(3), ip, j, jatom, jp, k, &
                                                             natom, ng, np(3), nskipped, nx, ny, nz
       INTEGER(C_INT32_T)                                 :: adj_c, bo_hi_c(3), bo_lo_c(3), &
-                                                            cav_hi_c, cav_lo_c, cav_on_c, chg_c, &
-                                                            perd_c(3), rc, skp_c
+                                                            build_cache_c, cav_hi_c, cav_lo_c, &
+                                                            cav_on_c, chg_c, perd_c(3), rc, skp_c
       INTEGER(C_INT32_T), ALLOCATABLE                    :: group_atoms(:), group_offsets(:)
       INTEGER(C_INT32_T), ALLOCATABLE, TARGET            :: catoms_c(:)
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: catom
@@ -696,6 +725,9 @@ CONTAINS
       ! Decide if only gradients need to be calculated
       my_just_gradients = .FALSE.
       IF (PRESENT(just_gradients)) my_just_gradients = just_gradients
+      IF (.NOT. my_just_gradients) THEN
+         CALL cp2k_hpc_becke_charge_cache_destroy(becke_control%charge_cache)
+      END IF
 
       ! Pure C++20 fast weight path (orthorhombic cell, non-in_memory weights)
       IF ((.NOT. my_just_gradients) .AND. (.NOT. in_memory) .AND. cell%orthorhombic .AND. &
@@ -741,15 +773,19 @@ CONTAINS
                adj_c = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%adjust)
                skp_c = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%should_skip)
                cav_on_c = MERGE(1_C_INT32_T, 0_C_INT32_T, becke_control%cavity_confine)
+               build_cache_c = MERGE(1_C_INT32_T, 0_C_INT32_T, &
+                                     cdft_control%atomic_charges .AND. &
+                                     cdft_control%natoms > 0 .AND. (chg_c == 0_C_INT32_T))
                cav_iz_lo = INT(cav_lo_c)
                cav_iz_hi = INT(cav_hi_c)
-               rc = cp2k_hpc_becke_weight( &
+               rc = cp2k_hpc_becke_weight_and_cache( &
                     INT(natom, C_INT32_T), bo_lo_c, bo_hi_c, dr_c, shift_c, cell_diag_c, &
                     perd_c, coords_c, cutoffs_c, adj_c, aij_ptr, skp_c, &
                     INT(cdft_control%natoms, C_INT32_T), catoms_ptr, INT(ng, C_INT32_T), &
                     group_offsets, group_atoms, group_coeffs, cav_on_c, &
                     REAL(eps_cavity, C_DOUBLE), cav_ptr, INT(cav_iz_lo, C_INT32_T), &
-                    INT(cav_iz_hi, C_INT32_T), chg_c, weight_ptrs, chg_ptr)
+                    INT(cav_iz_hi, C_INT32_T), chg_c, weight_ptrs, chg_ptr, &
+                    build_cache_c, becke_control%charge_cache)
                DEALLOCATE (coords_c, cutoffs_c, catoms_c, group_offsets, group_atoms, &
                            group_coeffs, weight_ptrs, charge_ptrs)
             END IF
@@ -1289,11 +1325,12 @@ CONTAINS
          END IF
          bo = cdft_control%group(igroup)%weight%pw_grid%bounds_local
 
-         ! Coefficients
+         ! Coefficients (sum duplicates consistently with force calculation)
          coefficients(:) = 0.0_dp
          is_constraint = .FALSE.
          DO i = 1, SIZE(cdft_control%group(igroup)%atoms)
-            coefficients(cdft_control%group(igroup)%atoms(i)) = cdft_control%group(igroup)%coeff(i)
+            coefficients(cdft_control%group(igroup)%atoms(i)) = &
+               coefficients(cdft_control%group(igroup)%atoms(i)) + cdft_control%group(igroup)%coeff(i)
             is_constraint(cdft_control%group(igroup)%atoms(i)) = .TRUE.
          END DO
 
@@ -1899,10 +1936,11 @@ CONTAINS
                                                             shift_local
       LOGICAL                                            :: has_interior, replicated, &
                                                             use_cached_fnorm
+      LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_catom
       REAL(KIND=dp)                                      :: alpha, atomic_cutoff, coef, d_val, &
                                                             dvol, eps_cut, radius, rho_eff, &
                                                             u_val, weight_inv_dvol
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: task_coeff
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: atom_coeff, task_coeff
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: atom_ra, f_acc, task_ra
       REAL(KIND=dp), DIMENSION(3)                        :: force_a, force_b, force_loc, ra
       REAL(KIND=dp), DIMENSION(3, 3)                     :: dh_inv
@@ -1985,7 +2023,7 @@ CONTAINS
          rho2 => rho_r(1)%array
       END IF
 
-      ALLOCATE (atom_ra(3, natom))
+      ALLOCATE (atom_ra(3, natom), atom_coeff(natom), is_catom(natom))
       DO iatom = 1, natom
          atom_ra(:, iatom) = pbc(particle_set(iatom)%r, cell)
       END DO
@@ -2049,13 +2087,20 @@ CONTAINS
          ! Term 1: + kappa_{g,A} * int (rho_eff / D) * d(rho_A)/dR_A d^3r (constraint atoms only)
          CALL transfer_pw2rs(rs_work, pw_u)
          IF (has_interior) THEN
-            ntask_c = 0
+            atom_coeff(:) = 0.0_dp
+            is_catom(:) = .FALSE.
             DO m = 1, SIZE(group(igroup)%atoms)
                atom_a = group(igroup)%atoms(m)
+               atom_coeff(atom_a) = atom_coeff(atom_a) + group(igroup)%coeff(m)
+               is_catom(atom_a) = .TRUE.
+            END DO
+            ntask_c = 0
+            DO atom_a = 1, natom
+               IF (.NOT. is_catom(atom_a)) CYCLE
                ikind = kind_of(atom_a)
                IF (hirshfeld_env%kind_shape_fn(ikind)%numexp <= 0) CYCLE
                IF (replicated) THEN
-                  IF (MODULO(m, rs_work%desc%group_size) /= rs_work%desc%my_pos) CYCLE
+                  IF (MODULO(atom_a, rs_work%desc%group_size) /= rs_work%desc%my_pos) CYCLE
                END IF
                ntask_c = ntask_c + 1
             END DO
@@ -2063,17 +2108,17 @@ CONTAINS
                ALLOCATE (task_atom(ntask_c), task_kind(ntask_c), task_coeff(ntask_c), &
                          task_ra(3, ntask_c), f_acc(3, ntask_c))
                it = 0
-               DO m = 1, SIZE(group(igroup)%atoms)
-                  atom_a = group(igroup)%atoms(m)
+               DO atom_a = 1, natom
+                  IF (.NOT. is_catom(atom_a)) CYCLE
                   ikind = kind_of(atom_a)
                   IF (hirshfeld_env%kind_shape_fn(ikind)%numexp <= 0) CYCLE
                   IF (replicated) THEN
-                     IF (MODULO(m, rs_work%desc%group_size) /= rs_work%desc%my_pos) CYCLE
+                     IF (MODULO(atom_a, rs_work%desc%group_size) /= rs_work%desc%my_pos) CYCLE
                   END IF
                   it = it + 1
                   task_atom(it) = atom_a
                   task_kind(it) = ikind
-                  task_coeff(it) = group(igroup)%coeff(m)
+                  task_coeff(it) = atom_coeff(atom_a)
                   task_ra(:, it) = atom_ra(:, atom_a)
                END DO
 
@@ -2228,7 +2273,7 @@ CONTAINS
          END IF
       END DO
 
-      DEALLOCATE (atom_ra)
+      DEALLOCATE (atom_ra, atom_coeff, is_catom)
       CALL rs_grid_release(rs_work)
       CALL auxbas_pw_pool%give_back_pw(pw_u)
       CALL auxbas_pw_pool%give_back_pw(pw_v)
