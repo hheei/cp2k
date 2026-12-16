@@ -169,23 +169,6 @@ void cp2k_mlir_copy_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s,
                               int32_t dx0, int32_t dy0, int32_t dz0, int32_t bx,
                               int32_t by, int32_t bz);
 
-/* ============================================================================
- * 8. MLIR-Backed Real/Complex Pack-Unpack Kernels (used by pw_copy_kernels.c)
- * ============================================================================
- */
-void cp2k_mlir_pw_r2c(int64_t n, const double *src, double *dst_ri);
-void cp2k_mlir_pw_c2r(int64_t n, const double *src_ri, double *dst);
-void cp2k_mlir_pw_pack_pair(int64_t n, const double *a, const double *b,
-                            double sa, double sb, double *dst_ri);
-void cp2k_mlir_pw_pack_pair_scaled(int64_t n, const double *a, const double *b,
-                                   const double *scale_a, const double *scale_b,
-                                   double sa, double sb, double *dst_ri);
-void cp2k_mlir_pw_unpack_pair(int64_t n, const double *src_ri, double *a,
-                              double *b, int32_t add_mode);
-void cp2k_mlir_pw_ig_mul_ortho_local(int64_t ng, const double *g_nyq,
-                                     const double *z_in_ri, double *z_out_ri,
-                                     int32_t accum);
-
 #ifdef __cplusplus
 }
 #endif

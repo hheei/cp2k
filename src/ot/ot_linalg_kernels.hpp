@@ -81,87 +81,51 @@ inline double local_dot(size_t n, const double *a, const double *b) noexcept {
 
 inline double mlir_scale_dot(size_t n, const double *gx, const double *y_in,
                              double alpha, double *y_out) {
-  const size_t n64 = n & ~static_cast<size_t>(63);
   double total = 0.0;
 #pragma omp parallel reduction(+ : total) if (n >= 16384)
   {
-    alignas(64) double acc[64] = {0.0};
-    int64_t t0 = 0, t1 = 0;
-    const int64_t ntiles = static_cast<int64_t>(n64 / 64);
-    cp2k::hpc::omp_chunk_bounds(ntiles, t0, t1);
-    for (int64_t t = t0; t < t1; ++t) {
-      const size_t off = static_cast<size_t>(t) * 64;
-      linalg_scale_dot_tile64(gx + off, y_in + off, alpha, y_out + off, acc);
-    }
-    total += reduce_acc64(acc);
-  }
-  for (size_t i = n64; i < n; ++i) {
-    const double yv = y_in[i];
-    total += gx[i] * yv;
-    y_out[i] = alpha * yv;
+    int64_t lo = 0, hi = 0;
+    cp2k::hpc::omp_chunk_bounds(static_cast<int64_t>(n), lo, hi);
+    if (hi > lo)
+      total += linalg_scale_dot(hi - lo, gx + lo, y_in + lo, alpha, y_out + lo);
   }
   return total;
 }
 
 inline double mlir_cg_dx_dot(size_t n, const double *gx, double *dx,
                              double beta) {
-  const size_t n64 = n & ~static_cast<size_t>(63);
   double total = 0.0;
 #pragma omp parallel reduction(+ : total) if (n >= 16384)
   {
-    alignas(64) double acc[64] = {0.0};
-    int64_t t0 = 0, t1 = 0;
-    const int64_t ntiles = static_cast<int64_t>(n64 / 64);
-    cp2k::hpc::omp_chunk_bounds(ntiles, t0, t1);
-    for (int64_t t = t0; t < t1; ++t) {
-      const size_t off = static_cast<size_t>(t) * 64;
-      linalg_cg_update_dot_tile64(gx + off, dx + off, beta, dx + off, acc);
-    }
-    total += reduce_acc64(acc);
-  }
-  for (size_t i = n64; i < n; ++i) {
-    const double nd = beta * dx[i] - gx[i];
-    dx[i] = nd;
-    total += gx[i] * nd;
+    int64_t lo = 0, hi = 0;
+    cp2k::hpc::omp_chunk_bounds(static_cast<int64_t>(n), lo, hi);
+    if (hi > lo)
+      total += linalg_cg_update_dot(hi - lo, gx + lo, dx + lo, beta, dx + lo);
   }
   return total;
 }
 
 inline void mlir_axpy(size_t n, double alpha, double *y, double beta,
                       const double *x) {
-  const size_t n64 = n & ~static_cast<size_t>(63);
 #pragma omp parallel if (n >= 16384)
   {
-    int64_t t0 = 0, t1 = 0;
-    const int64_t ntiles = static_cast<int64_t>(n64 / 64);
-    cp2k::hpc::omp_chunk_bounds(ntiles, t0, t1);
-    for (int64_t t = t0; t < t1; ++t) {
-      const size_t off = static_cast<size_t>(t) * 64;
-      linalg_axpby_tile64(x + off, alpha, beta, y + off);
-    }
-  }
-  for (size_t i = n64; i < n; ++i) {
-    y[i] = alpha * y[i] + beta * x[i];
+    int64_t lo = 0, hi = 0;
+    cp2k::hpc::omp_chunk_bounds(static_cast<int64_t>(n), lo, hi);
+    if (hi > lo)
+      linalg_axpby(hi - lo, x + lo, alpha, beta, y + lo);
   }
 }
 
 inline void mlir_diag_combine_b(size_t n, const double *ox,
                                 const double *sinp_b, const double *oc,
                                 const double *cosp_b, double *out) {
-  const size_t n64 = n & ~static_cast<size_t>(63);
 #pragma omp parallel if (n >= 16384)
   {
-    int64_t t0 = 0, t1 = 0;
-    const int64_t ntiles = static_cast<int64_t>(n64 / 64);
-    cp2k::hpc::omp_chunk_bounds(ntiles, t0, t1);
-    for (int64_t t = t0; t < t1; ++t) {
-      const size_t off = static_cast<size_t>(t) * 64;
-      linalg_hadamard_sum2_tile64(ox + off, sinp_b + off, oc + off,
-                                  cosp_b + off, out + off);
-    }
-  }
-  for (size_t i = n64; i < n; ++i) {
-    out[i] = ox[i] * sinp_b[i] + oc[i] * cosp_b[i];
+    int64_t lo = 0, hi = 0;
+    cp2k::hpc::omp_chunk_bounds(static_cast<int64_t>(n), lo, hi);
+    if (hi > lo)
+      linalg_hadamard_sum2(hi - lo, ox + lo, sinp_b + lo, oc + lo, cosp_b + lo,
+                           out + lo);
   }
 }
 

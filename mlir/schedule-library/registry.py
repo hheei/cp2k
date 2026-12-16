@@ -166,6 +166,7 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "linalg_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="linalg_kernels_mlir.o",
         generator="gen_linalg_payloads", builder_fn="build_linalg_kernels",
+        target_aware=True,
         integrated_path="src/pw/pw_ops.cpp + src/ot/ (CP2K_MLIR_PW/OT)",
         integrated_targets=("cpu",),
         scientific_validation="standalone_and_cp2k_regtests",

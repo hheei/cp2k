@@ -184,16 +184,16 @@ MODULE fft_tools
       MODULE PROCEDURE fft3d_s, fft3d_ps, fft3d_pb
    END INTERFACE
 
-   ! real <-> complex copies (pw_copy_kernels.c)
+   ! real <-> complex copies (direct MLIR BIND(C) kernels in pw_kernels_mlir.o)
    INTERFACE
-      SUBROUTINE cp2k_real_to_complex_dp(n, src, dst) BIND(C, name="cp2k_real_to_complex_dp")
+      SUBROUTINE cp2k_real_to_complex_dp(n, src, dst) BIND(C, name="pw_r2c")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: src
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: dst
       END SUBROUTINE cp2k_real_to_complex_dp
-      SUBROUTINE cp2k_complex_to_real_dp(n, src, dst) BIND(C, name="cp2k_complex_to_real_dp")
+      SUBROUTINE cp2k_complex_to_real_dp(n, src, dst) BIND(C, name="pw_c2r")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &

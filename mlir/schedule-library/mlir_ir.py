@@ -478,11 +478,24 @@ def emit_for(
     op = scf.ForOp(lb, ub, step, list(iter_args))
     with ir.InsertionPoint(op.body):
         yielded = body_fn(op.induction_variable, *op.inner_iter_args)
-        if yielded is None:
+        if not iter_args or yielded is None:
             scf.YieldOp([])
         else:
             scf.YieldOp([yielded] if isinstance(yielded, ir.Value) else list(yielded))
     return list(op.results)
+
+
+def emit_1d_vec_loop(
+    n: ir.Value,
+    tw: int,
+    vec_body: Callable[[ir.Value], None],
+    scalar_body: Callable[[ir.Value], None],
+) -> None:
+    """Emit a dynamic-length 1D loop: `tw`-wide vector main loop + scalar tail."""
+    c0, c1, ctw = c_index(0), c_index(1), c_index(tw)
+    n_vec = arith.MulIOp(arith.DivSIOp(n, ctw).result, ctw).result
+    emit_for(c0, n_vec, ctw, [], vec_body)
+    emit_for(n_vec, n, c1, [], scalar_body)
 
 
 def emit_if(

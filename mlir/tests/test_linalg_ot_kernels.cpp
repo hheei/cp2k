@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace {
 
@@ -78,78 +79,80 @@ int main() {
   static_assert(CP2K_MLIR_OT_DIIS_MAX_M == 7);
 
   constexpr int T = CP2K_MLIR_TILE;
-  alignas(64) double he[7][T], hx[7][T], gx[T], x[T], y0[T], ox[T], sb[T],
-      oc[T], cb[T];
+  alignas(64) double he[7][T], hx[7][T], gx[T];
   const double c[7] = {0.31, -0.27, 0.45, -0.19, 0.22, 0.13, 0.35};
   for (int i = 0; i < T; ++i) {
     gx[i] = std::sin(0.13 * i + 0.7);
-    x[i] = std::cos(0.17 * i - 0.3);
-    y0[i] = std::sin(0.29 * i + 1.1);
-    ox[i] = std::cos(0.23 * i + 0.2);
-    sb[i] = std::sin(0.11 * i - 0.5);
-    oc[i] = std::cos(0.31 * i + 0.9);
-    cb[i] = std::sin(0.19 * i + 0.4);
     for (int r = 0; r < 7; ++r) {
       he[r][i] = std::sin(0.10 * (i + 1) * (r + 1));
       hx[r][i] = std::cos(0.07 * (i + 3) * (r + 2));
     }
   }
 
-  /* 1. Reusable linalg_kernels */
-  {
-    alignas(64) double got[T], ref[T];
-    std::memcpy(got, y0, sizeof(got));
-    linalg_axpby_tile64(x, -0.73, 1.42, got);
-    for (int i = 0; i < T; ++i)
-      ref[i] = -0.73 * y0[i] + 1.42 * x[i];
-    check_tol("linalg_axpby_tile64", got, ref, 1e-15);
-
-    std::memcpy(got, y0, sizeof(got));
-    linalg_axpby_tile64(x, 0.0, 2.5, got);
-    for (int i = 0; i < T; ++i)
-      ref[i] = 2.5 * x[i];
-    check_tol("linalg_axpby_tile64(alpha=0)", got, ref, 1e-15);
-
-    /* Pure overwrite scale (zero load of y): poison dst with NaN */
-    for (int i = 0; i < T; ++i)
-      got[i] = std::numeric_limits<double>::quiet_NaN();
-    linalg_scale_tile64(x, -1.75, got);
-    for (int i = 0; i < T; ++i)
-      ref[i] = -1.75 * x[i];
-    check_tol("linalg_scale_tile64(NaN-safe)", got, ref, 1e-15);
-  }
-  {
-    alignas(64) double yg[T], yr[T], dg[T], dr[T];
-    for (int i = 0; i < T; ++i)
-      dg[i] = dr[i] = 0.25 * i;
-    linalg_scale_dot_tile64(gx, y0, 0.85, yg, dg);
-    for (int i = 0; i < T; ++i) {
-      yr[i] = 0.85 * y0[i];
-      dr[i] += gx[i] * y0[i];
+  /* 1. Reusable dynamic-n linalg_kernels across boundary sizes */
+  const int64_t linalg_sizes[] = {0, 1, 7, 8, 63, 64, 65, 131};
+  for (int64_t n : linalg_sizes) {
+    std::vector<double> vx(n), vy0(n), vgx(n), vox(n), vsb(n), voc(n), vcb(n);
+    for (int64_t i = 0; i < n; ++i) {
+      vgx[i] = std::sin(0.13 * i + 0.7);
+      vx[i] = std::cos(0.17 * i - 0.3);
+      vy0[i] = std::sin(0.29 * i + 1.1);
+      vox[i] = std::cos(0.23 * i + 0.2);
+      vsb[i] = std::sin(0.11 * i - 0.5);
+      voc[i] = std::cos(0.31 * i + 0.9);
+      vcb[i] = std::sin(0.19 * i + 0.4);
     }
-    check_tol("linalg_scale_dot_tile64.y", yg, yr, 1e-15);
-    check_tol("linalg_scale_dot_tile64.dot", dg, dr, 1e-14);
-  }
-  {
-    alignas(64) double dx_g[T], dx_r[T], dg[T], dr[T];
-    std::memcpy(dx_g, y0, sizeof(dx_g));
-    std::memcpy(dx_r, y0, sizeof(dx_r));
-    for (int i = 0; i < T; ++i)
-      dg[i] = dr[i] = -0.1 * i;
-    linalg_cg_update_dot_tile64(gx, dx_g, 0.62, dx_g, dg);
-    for (int i = 0; i < T; ++i) {
-      dx_r[i] = 0.62 * dx_r[i] - gx[i];
-      dr[i] += gx[i] * dx_r[i];
+    std::vector<double> got = vy0, ref(n);
+    linalg_axpby(n, vx.data(), -0.73, 1.42, got.data());
+    for (int64_t i = 0; i < n; ++i)
+      ref[i] = -0.73 * vy0[i] + 1.42 * vx[i];
+    for (int64_t i = 0; i < n; ++i)
+      if (std::fabs(got[i] - ref[i]) > 1e-14)
+        std::exit(1);
+
+    /* Pure overwrite scale (NaN-safe) */
+    std::fill(got.begin(), got.end(), std::numeric_limits<double>::quiet_NaN());
+    linalg_scale(n, vx.data(), -1.75, got.data());
+    for (int64_t i = 0; i < n; ++i)
+      if (std::fabs(got[i] - (-1.75 * vx[i])) > 1e-14)
+        std::exit(1);
+
+    /* add_inplace */
+    got = vy0;
+    linalg_add_inplace(n, vx.data(), got.data());
+    for (int64_t i = 0; i < n; ++i)
+      if (std::fabs(got[i] - (vy0[i] + vx[i])) > 1e-14)
+        std::exit(1);
+
+    /* scale_dot */
+    double dg = linalg_scale_dot(n, vgx.data(), vy0.data(), 0.85, got.data());
+    double dr = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+      dr += vgx[i] * vy0[i];
+      if (std::fabs(got[i] - 0.85 * vy0[i]) > 1e-14)
+        std::exit(1);
     }
-    check_tol("linalg_cg_update_dot_tile64.dx", dx_g, dx_r, 1e-15);
-    check_tol("linalg_cg_update_dot_tile64.dot", dg, dr, 1e-14);
-  }
-  {
-    alignas(64) double got[T], ref[T];
-    linalg_hadamard_sum2_tile64(ox, sb, oc, cb, got);
-    for (int i = 0; i < T; ++i)
-      ref[i] = ox[i] * sb[i] + oc[i] * cb[i];
-    check_tol("linalg_hadamard_sum2_tile64", got, ref, 1e-15);
+    if (std::fabs(dg - dr) > 1e-12)
+      std::exit(1);
+
+    /* cg_update_dot (in-place aliasing dx == dx) */
+    got = vy0;
+    double cg_d = linalg_cg_update_dot(n, vgx.data(), got.data(), 0.62, got.data());
+    double cg_r = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+      const double nd = 0.62 * vy0[i] - vgx[i];
+      cg_r += vgx[i] * nd;
+      if (std::fabs(got[i] - nd) > 1e-14)
+        std::exit(1);
+    }
+    if (std::fabs(cg_d - cg_r) > 1e-12)
+      std::exit(1);
+
+    /* hadamard_sum2 */
+    linalg_hadamard_sum2(n, vox.data(), vsb.data(), voc.data(), vcb.data(), got.data());
+    for (int64_t i = 0; i < n; ++i)
+      if (std::fabs(got[i] - (vox[i] * vsb[i] + voc[i] * vcb[i])) > 1e-14)
+        std::exit(1);
   }
 
   /* 3. Specialized ot_diis_comb_dot_m{1..7}_tile64 */

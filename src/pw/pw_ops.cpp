@@ -18,44 +18,21 @@ namespace cp2k::pw {
 namespace {
 
 inline void add_vec_dp(const double *src, double *dst, int64_t n) noexcept {
-  int64_t i = 0;
-  for (; i + kPwTile <= n; i += kPwTile)
-    pw_halo_add_tile64(src + i, dst + i);
-  for (; i < n; ++i)
-    dst[i] += src[i];
+  if (n > 0)
+    linalg_add_inplace(n, src, dst);
 }
 
 } // namespace
 
 void derive_gvec(int64_t ng, const double *g_vec, const double *z_in,
                  double *z_out, double alpha, int32_t accum) {
-  auto tail = [&](int64_t i) {
-    const double g = g_vec[i] * alpha;
-    if (accum) {
-      z_out[2LL * i + 0] += -g * z_in[2LL * i + 1];
-      z_out[2LL * i + 1] += g * z_in[2LL * i + 0];
-    } else {
-      z_out[2LL * i + 0] = -g * z_in[2LL * i + 1];
-      z_out[2LL * i + 1] = g * z_in[2LL * i + 0];
-    }
-  };
-  if (accum) {
-    cp2k::hpc::parallel_tile<kPwTile>(
-        ng, 32,
-        [&](int64_t o) {
-          pw_ray_ig_vec_accum_tile64(g_vec + o, z_in + 2LL * o, alpha,
-                                     z_out + 2LL * o);
-        },
-        tail);
-  } else {
-    cp2k::hpc::parallel_tile<kPwTile>(
-        ng, 32,
-        [&](int64_t o) {
-          pw_ray_ig_vec_over_tile64(g_vec + o, z_in + 2LL * o, alpha,
-                                    z_out + 2LL * o);
-        },
-        tail);
-  }
+  if (ng <= 0)
+    return;
+  cp2k::hpc::parallel_range(
+      ng, 2048, 0, [&](int, int64_t lo, int64_t hi) {
+        pw_ray_ig_vec(hi - lo, g_vec + lo, z_in + 2LL * lo, alpha,
+                      z_out + 2LL * lo, accum);
+      });
 }
 
 void derive_strided(int64_t ng, int32_t dir0, const double *g3,
@@ -63,35 +40,11 @@ void derive_strided(int64_t ng, int32_t dir0, const double *g3,
                     int32_t accum) {
   if (ng <= 0)
     return;
-  const int64_t n_chunks = ng / kPwTile, n_vec = n_chunks * kPwTile;
-  if (n_chunks > 0) {
-    cp2k::hpc::parallel_range(
-        n_chunks, 32, 0, [&](int, int64_t c0, int64_t c1) {
-          alignas(64) double g_buf[kPwTile];
-          for (int64_t c = c0; c < c1; ++c) {
-            const int64_t o = c * kPwTile;
-            const double *gp = g3 + 3LL * o + dir0;
-            for (int k = 0; k < kPwTile; ++k)
-              g_buf[k] = gp[3 * k];
-            if (accum)
-              pw_ray_ig_vec_accum_tile64(g_buf, z_in + 2LL * o, alpha,
-                                         z_out + 2LL * o);
-            else
-              pw_ray_ig_vec_over_tile64(g_buf, z_in + 2LL * o, alpha,
-                                        z_out + 2LL * o);
-          }
-        });
-  }
-  for (int64_t i = n_vec; i < ng; ++i) {
-    const double g = g3[3LL * i + dir0] * alpha;
-    if (accum) {
-      z_out[2LL * i + 0] += -g * z_in[2LL * i + 1];
-      z_out[2LL * i + 1] += g * z_in[2LL * i + 0];
-    } else {
-      z_out[2LL * i + 0] = -g * z_in[2LL * i + 1];
-      z_out[2LL * i + 1] = g * z_in[2LL * i + 0];
-    }
-  }
+  cp2k::hpc::parallel_range(
+      ng, 2048, 0, [&](int, int64_t lo, int64_t hi) {
+        pw_derive_strided(hi - lo, dir0, g3 + 3LL * lo, z_in + 2LL * lo,
+                          z_out + 2LL * lo, alpha, accum);
+      });
 }
 
 void pack_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s, int32_t x0,
@@ -206,103 +159,27 @@ void copy_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s, int32_t sx0,
   }
 }
 
-/* Single-threaded MLIR tile64 drivers for callers already inside !$OMP PARALLEL
- */
-void pw_r2c(int64_t n, const double *src, double *dst_ri) {
-  int64_t i = 0;
-  for (; i + kPwTile <= n; i += kPwTile)
-    pw_r2c_tile64(src + i, dst_ri + 2LL * i);
-  for (; i < n; ++i) {
-    dst_ri[2LL * i] = src[i];
-    dst_ri[2LL * i + 1] = 0.0;
-  }
-}
-
-void pw_c2r(int64_t n, const double *src_ri, double *dst) {
-  int64_t i = 0;
-  for (; i + kPwTile <= n; i += kPwTile)
-    pw_c2r_tile64(src_ri + 2LL * i, dst + i);
-  for (; i < n; ++i)
-    dst[i] = src_ri[2LL * i];
-}
-
-void pw_pack_pair(int64_t n, const double *a, const double *b, double sa,
-                  double sb, double *dst_ri) {
-  int64_t i = 0;
-  for (; i + kPwTile <= n; i += kPwTile)
-    pw_pack_pair_tile64(a + i, b + i, sa, sb, dst_ri + 2LL * i);
-  for (; i < n; ++i) {
-    dst_ri[2LL * i] = sa * a[i];
-    dst_ri[2LL * i + 1] = sb * b[i];
-  }
-}
-
-void pw_pack_pair_scaled(int64_t n, const double *a, const double *b,
-                         const double *scale_a, const double *scale_b,
-                         double sa, double sb, double *dst_ri) {
-  int64_t i = 0;
-  for (; i + kPwTile <= n; i += kPwTile)
-    pw_pack_pair_scaled_tile64(a + i, b + i, scale_a + i, scale_b + i, sa, sb,
-                               dst_ri + 2LL * i);
-  for (; i < n; ++i) {
-    dst_ri[2LL * i] = sa * (scale_a[i] * a[i]);
-    dst_ri[2LL * i + 1] = sb * (scale_b[i] * b[i]);
-  }
-}
-
-void pw_unpack_pair(int64_t n, const double *src_ri, double *a, double *b,
-                    int32_t add_mode) {
-  int64_t i = 0;
-  if (add_mode) {
-    for (; i + kPwTile <= n; i += kPwTile)
-      pw_unpack_pair_accum_tile64(src_ri + 2LL * i, a + i, b + i);
-    for (; i < n; ++i) {
-      a[i] += src_ri[2LL * i];
-      b[i] += src_ri[2LL * i + 1];
-    }
-  } else {
-    for (; i + kPwTile <= n; i += kPwTile)
-      pw_unpack_pair_over_tile64(src_ri + 2LL * i, a + i, b + i);
-    for (; i < n; ++i) {
-      a[i] = src_ri[2LL * i];
-      b[i] = src_ri[2LL * i + 1];
-    }
-  }
-}
-
-void pw_ig_mul_ortho_local(int64_t ng, const double *g_nyq,
-                           const double *z_in_ri, double *z_out_ri,
-                           int32_t accum) {
-  call_mlir_ig_vec(ng, g_nyq, z_in_ri, 1.0, z_out_ri, accum);
-}
-
 void pw_axpy_f64(int64_t n, double alpha, double beta, const double *x,
                  double *y) {
-  if (n <= 0)
+  if (n <= 0 || (beta == 1.0 && alpha == 0.0))
     return;
   constexpr int64_t kOmpMin = 4096;
-  if (beta == 1.0 && alpha == 0.0)
-    return;
-  /* Reuses domain-neutral linalg_kernels (zero OT dependency):
-   *   beta == 0: linalg_scale_tile64(x, alpha, y)  -> y = alpha * x (pure
-   * overwrite, NaN-safe) beta != 0: linalg_axpby_tile64(x, beta, alpha, y) -> y
-   * = beta * y + alpha * x */
   if (beta == 0.0) {
     if (alpha == 0.0) {
       std::memset(y, 0, static_cast<size_t>(n) * sizeof(double));
     } else if (alpha == 1.0) {
       std::memcpy(y, x, static_cast<size_t>(n) * sizeof(double));
     } else {
-      cp2k::hpc::parallel_tile<kPwTile>(
-          n, kOmpMin / kPwTile,
-          [&](int64_t o) { linalg_scale_tile64(x + o, alpha, y + o); },
-          [&](int64_t i) { y[i] = alpha * x[i]; });
+      cp2k::hpc::parallel_range(
+          n, kOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
+            linalg_scale(hi - lo, x + lo, alpha, y + lo);
+          });
     }
   } else {
-    cp2k::hpc::parallel_tile<kPwTile>(
-        n, kOmpMin / kPwTile,
-        [&](int64_t o) { linalg_axpby_tile64(x + o, beta, alpha, y + o); },
-        [&](int64_t i) { y[i] = beta * y[i] + alpha * x[i]; });
+    cp2k::hpc::parallel_range(
+        n, kOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
+          linalg_axpby(hi - lo, x + lo, beta, alpha, y + lo);
+        });
   }
 }
 

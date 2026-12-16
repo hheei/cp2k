@@ -63,7 +63,7 @@ MODULE xc_util
 
    INTERFACE
       SUBROUTINE cp2k_pack_r2c_pair_dp(n, a, b, sa, sb, dst) &
-         BIND(C, name="cp2k_pack_r2c_pair_dp")
+         BIND(C, name="pw_pack_pair")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b
@@ -72,7 +72,7 @@ MODULE xc_util
             INTENT(OUT)                                     :: dst
       END SUBROUTINE cp2k_pack_r2c_pair_dp
       SUBROUTINE cp2k_pack_r2c_pair_scaled_dp(n, a, b, scale_a, scale_b, sa, sb, dst) &
-         BIND(C, name="cp2k_pack_r2c_pair_scaled_dp")
+         BIND(C, name="pw_pack_pair_scaled")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b, scale_a, scale_b
@@ -81,7 +81,7 @@ MODULE xc_util
             INTENT(OUT)                                     :: dst
       END SUBROUTINE cp2k_pack_r2c_pair_scaled_dp
       SUBROUTINE cp2k_unpack_c2r_pair_dp(n, src, a, b, add_mode) &
-         BIND(C, name="cp2k_unpack_c2r_pair_dp")
+         BIND(C, name="pw_unpack_pair")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
@@ -90,7 +90,7 @@ MODULE xc_util
          INTEGER(KIND=C_INT), VALUE                         :: add_mode
       END SUBROUTINE cp2k_unpack_c2r_pair_dp
       SUBROUTINE cp2k_ig_mul_ortho_dp(ng, g_nyq, z_in, z_out, accum) &
-         BIND(C, name="cp2k_ig_mul_ortho_dp")
+         BIND(C, name="pw_ig_mul_ortho")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: ng
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: g_nyq

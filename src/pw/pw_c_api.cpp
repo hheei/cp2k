@@ -406,36 +406,6 @@ void cp2k_mlir_copy_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s,
                            dy0, dz0, bx, by, bz);
 }
 
-void cp2k_mlir_pw_r2c(int64_t n, const double *src, double *dst_ri) {
-  cp2k::pw::pw_r2c(n, src, dst_ri);
-}
-
-void cp2k_mlir_pw_c2r(int64_t n, const double *src_ri, double *dst) {
-  cp2k::pw::pw_c2r(n, src_ri, dst);
-}
-
-void cp2k_mlir_pw_pack_pair(int64_t n, const double *a, const double *b,
-                            double sa, double sb, double *dst_ri) {
-  cp2k::pw::pw_pack_pair(n, a, b, sa, sb, dst_ri);
-}
-
-void cp2k_mlir_pw_pack_pair_scaled(int64_t n, const double *a, const double *b,
-                                   const double *scale_a, const double *scale_b,
-                                   double sa, double sb, double *dst_ri) {
-  cp2k::pw::pw_pack_pair_scaled(n, a, b, scale_a, scale_b, sa, sb, dst_ri);
-}
-
-void cp2k_mlir_pw_unpack_pair(int64_t n, const double *src_ri, double *a,
-                              double *b, int32_t add_mode) {
-  cp2k::pw::pw_unpack_pair(n, src_ri, a, b, add_mode);
-}
-
-void cp2k_mlir_pw_ig_mul_ortho_local(int64_t ng, const double *g_nyq,
-                                     const double *z_in_ri, double *z_out_ri,
-                                     int32_t accum) {
-  cp2k::pw::pw_ig_mul_ortho_local(ng, g_nyq, z_in_ri, z_out_ri, accum);
-}
-
 void cp2k_mlir_pw_axpy_f64(int64_t n, double alpha, double beta,
                            const double *x, double *y) {
   cp2k::pw::pw_axpy_f64(n, alpha, beta, x, y);
