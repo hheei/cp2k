@@ -1598,11 +1598,12 @@ void test_vdw_k4_batch_and_contig() {
   if (persist_ws == 0 && cp2k_vdw_effective_batch() != 1)
     fail("CP2K_VDW_PERSIST_WS=0 must force effective batch 1");
   const char *env_batch = std::getenv("CP2K_VDW_BATCH");
-  if (persist_ws != 0 && env_batch == nullptr &&
+  const bool has_env_batch = (env_batch != nullptr && env_batch[0] != '\0');
+  if (persist_ws != 0 && !has_env_batch &&
       cp2k_vdw_effective_batch() != 2) {
     fail("cp2k_vdw_effective_batch() default must be 2");
   }
-  if (persist_ws != 0 && env_batch != nullptr) {
+  if (persist_ws != 0 && has_env_batch) {
     const int req = std::atoi(env_batch);
     const int exp = (req <= 1) ? 1 : ((req <= 2) ? 2 : 4);
     if (cp2k_vdw_effective_batch() != exp)

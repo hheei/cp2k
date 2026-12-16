@@ -9,6 +9,7 @@
 #include "qs_cdft_becke_kernels.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -949,6 +950,26 @@ int32_t becke_weight_impl(
                                        false, do_cache);
     }
 
+    // Cap per-rank sparse charge cache so consolidation peak (~32 B/nnz) stays
+    // bounded by both a 256 MiB/rank final ceiling (16M entries) and the dense
+    // grid footprint (dense_entries / 4 entries => <= 1.0x dense peak, 0.5x
+    // resident). Tiny unit-test grids keep a 16,384-entry floor (256 KiB).
+    constexpr size_t kHardMaxCacheEntries = 16ULL * 1024ULL * 1024ULL;
+    constexpr size_t kSmallGridMinCap = 16384ULL;
+    size_t max_cache_entries = kHardMaxCacheEntries;
+    if constexpr (BuildCache) {
+      if (do_cache) {
+        size_t dense_entries = 0;
+        if (checked_mul(static_cast<size_t>(ncatom), ngrid, dense_entries)) {
+          max_cache_entries = std::min(
+              kHardMaxCacheEntries,
+              std::max(kSmallGridMinCap, dense_entries / 4));
+        }
+      }
+    }
+    std::atomic<bool> cache_aborted{false};
+    std::atomic<size_t> cache_total_nnz{0};
+
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
@@ -1103,7 +1124,7 @@ int32_t becke_weight_impl(
           }
 
           if constexpr (BuildCache) {
-            if (do_cache) {
+            if (do_cache && !cache_aborted.load(std::memory_order_relaxed)) {
               int32_t n_act_c = 0;
               for (int32_t c = 0; c < ncatom; ++c) {
                 const int32_t ia = ws.atom_to_act[sys.catoms0[c]];
@@ -1114,25 +1135,48 @@ int32_t becke_weight_impl(
                 }
               }
               if (n_act_c > 0) {
-                for (int32_t k = 0; k < len; ++k) {
-                  const double isp = inv_sumP[k];
-                  if (isp == 0.0) {
-                    continue;
-                  }
-                  const uint32_t pt = static_cast<uint32_t>(tile_base + k);
-                  for (int32_t m = 0; m < n_act_c; ++m) {
-                    const int32_t ia = ws.act_catom_ia[m];
-                    const double q =
-                        ws.P[static_cast<size_t>(ia) * kTile + k] * isp;
-                    if (q != 0.0) {
-                      ws.cache_idx.push_back(pt);
-                      ws.cache_catom.push_back(
-                          static_cast<uint32_t>(ws.act_catom_c[m]));
-                      ws.cache_w.push_back(q);
+                const size_t before_sz = ws.cache_idx.size();
+                try {
+                  for (int32_t k = 0; k < len; ++k) {
+                    const double isp = inv_sumP[k];
+                    if (isp == 0.0) {
+                      continue;
+                    }
+                    const uint32_t pt = static_cast<uint32_t>(tile_base + k);
+                    for (int32_t m = 0; m < n_act_c; ++m) {
+                      const int32_t ia = ws.act_catom_ia[m];
+                      const double q =
+                          ws.P[static_cast<size_t>(ia) * kTile + k] * isp;
+                      if (q != 0.0) {
+                        ws.cache_idx.push_back(pt);
+                        ws.cache_catom.push_back(
+                            static_cast<uint32_t>(ws.act_catom_c[m]));
+                        ws.cache_w.push_back(q);
+                      }
                     }
                   }
+                  const size_t added = ws.cache_idx.size() - before_sz;
+                  if (added > 0) {
+                    const size_t prev = cache_total_nnz.fetch_add(
+                        added, std::memory_order_relaxed);
+                    if (prev > max_cache_entries ||
+                        added > max_cache_entries - prev) {
+                      cache_aborted.store(true, std::memory_order_relaxed);
+                    }
+                  }
+                } catch (...) {
+                  cache_aborted.store(true, std::memory_order_relaxed);
+                }
+                if (cache_aborted.load(std::memory_order_relaxed)) {
+                  std::vector<uint32_t>{}.swap(ws.cache_idx);
+                  std::vector<uint32_t>{}.swap(ws.cache_catom);
+                  std::vector<double>{}.swap(ws.cache_w);
                 }
               }
+            } else if (do_cache && !ws.cache_idx.empty()) {
+              std::vector<uint32_t>{}.swap(ws.cache_idx);
+              std::vector<uint32_t>{}.swap(ws.cache_catom);
+              std::vector<double>{}.swap(ws.cache_w);
             }
           }
         }
@@ -1140,38 +1184,49 @@ int32_t becke_weight_impl(
     }
 
     if constexpr (BuildCache) {
-      if (do_cache) {
+      if (do_cache && !cache_aborted.load(std::memory_order_relaxed)) {
         try {
           size_t total_nnz = 0;
           for (const auto &ws : wss) {
             total_nnz += ws.cache_idx.size();
           }
-          std::unique_ptr<cp2k_hpc_becke_charge_cache> next(
-              new cp2k_hpc_becke_charge_cache{});
-          next->ngrid = static_cast<int64_t>(ngrid);
-          next->ncatom = ncatom;
-          next->idx.resize(total_nnz);
-          next->catom.resize(total_nnz);
-          next->w.resize(total_nnz);
-          size_t off = 0;
-          for (auto &ws : wss) {
-            const size_t n = ws.cache_idx.size();
-            if (n > 0) {
-              std::memcpy(next->idx.data() + off, ws.cache_idx.data(),
-                          n * sizeof(uint32_t));
-              std::memcpy(next->catom.data() + off, ws.cache_catom.data(),
-                          n * sizeof(uint32_t));
-              std::memcpy(next->w.data() + off, ws.cache_w.data(),
-                          n * sizeof(double));
-              off += n;
+          if (total_nnz <= max_cache_entries) {
+            std::unique_ptr<cp2k_hpc_becke_charge_cache> next(
+                new cp2k_hpc_becke_charge_cache{});
+            next->ngrid = static_cast<int64_t>(ngrid);
+            next->ncatom = ncatom;
+            next->idx.resize(total_nnz);
+            next->catom.resize(total_nnz);
+            next->w.resize(total_nnz);
+            size_t off = 0;
+            for (auto &ws : wss) {
+              const size_t n = ws.cache_idx.size();
+              if (n > 0) {
+                std::memcpy(next->idx.data() + off, ws.cache_idx.data(),
+                            n * sizeof(uint32_t));
+                std::memcpy(next->catom.data() + off, ws.cache_catom.data(),
+                            n * sizeof(uint32_t));
+                std::memcpy(next->w.data() + off, ws.cache_w.data(),
+                            n * sizeof(double));
+                off += n;
+              }
+              std::vector<uint32_t>{}.swap(ws.cache_idx);
+              std::vector<uint32_t>{}.swap(ws.cache_catom);
+              std::vector<double>{}.swap(ws.cache_w);
             }
-            std::vector<uint32_t>{}.swap(ws.cache_idx);
-            std::vector<uint32_t>{}.swap(ws.cache_catom);
-            std::vector<double>{}.swap(ws.cache_w);
+            *cache_out = next.release();
+          } else {
+            *cache_out = nullptr;
           }
-          *cache_out = next.release();
         } catch (...) {
           *cache_out = nullptr;
+        }
+      }
+      if (do_cache && *cache_out == nullptr) {
+        for (auto &ws : wss) {
+          std::vector<uint32_t>{}.swap(ws.cache_idx);
+          std::vector<uint32_t>{}.swap(ws.cache_catom);
+          std::vector<double>{}.swap(ws.cache_w);
         }
       }
     }

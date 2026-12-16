@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-/* Runtime controls (defaults: persist_ws=1, persist_thetas=1, batch=4) */
+/* Runtime controls (defaults: persist_ws=1, persist_thetas=1, batch=2) */
 int32_t cp2k_hpc_vdw_get_persist_ws(void);
 int32_t cp2k_hpc_vdw_get_persist_thetas(void);
 int32_t cp2k_hpc_vdw_get_batch(void);
