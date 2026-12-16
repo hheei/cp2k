@@ -59,10 +59,6 @@ from cp2k_dev_lib import (  # noqa: E402
     run_install,
     write_run_provenance,
 )
-from cp2k_dev_lib.configure_install import (  # noqa: E402
-    default_mlir_env_dir,
-    setup_mlir_pixi_env,
-)
 
 # Exit codes
 EXIT_OK = 0
@@ -109,7 +105,6 @@ CACHE_RELEVANT_ENV_KEYS: Tuple[str, ...] = (
     "BLIS_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
     "CP2K_DATA_DIR",
-    "CP2K_MLIR_VDW",
     "CP2K_FM_BLAS_THREADS",
     "CP2K_OMP_TRACE",
     "ASAN_OPTIONS",
@@ -3460,7 +3455,6 @@ _INHERIT_CACHE_KEYS: Tuple[str, ...] = (
 _INHERIT_CACHE_PREFIXES: Tuple[str, ...] = (
     "CP2K_USE_",
     "CP2K_ENABLE_",
-    "CP2K_MLIR_",
 )
 
 
@@ -3491,7 +3485,7 @@ def build_cmake_configure_cmd(
         ):
             if flags:
                 _strip_cmake_var_arg(base_args, f"CMAKE_{lang}_FLAGS_{bt_upper}")
-        # Backfill orthogonal feature/MLIR/build-perf options enabled later in CMakeCache.txt.
+        # Backfill orthogonal feature and build-perf options enabled later in CMakeCache.txt.
         for key, val in sorted(cache.items()):
             if (
                 any(key.startswith(pref) for pref in _INHERIT_CACHE_PREFIXES)
@@ -3552,15 +3546,6 @@ def ensure_build_profile_configured(
     )
     if already and not reconfigure:
         return EXIT_OK
-
-    base_cache = parse_cmake_cache(base_build_dir / "CMakeCache.txt")
-    if spec.name == "sanitize":
-        print(
-            "[cp2k-dev] NOTE: MLIR AOT is mandatory. ASan/UBSan flags instrument "
-            "C/C++/Fortran code; MLIR AOT-generated objects require separate LLVM sanitizer "
-            "instrumentation in their lowering/codegen pipeline.",
-            file=sys.stderr,
-        )
 
     cmd = build_cmake_configure_cmd(repo, base_build_dir, target_build_dir, spec)
     lock_path = resolve_lock_path(target_build_dir)
@@ -3636,13 +3621,12 @@ def run_cmake_build(
     ]
     print(f"[cp2k-dev] Acquiring build lock: {lock_path}", flush=True)
     env = _child_env()
-    # Reuse sibling worktree cache directories (ccache, cuda, mlir-aot) without overriding user env.
+    # Reuse sibling worktree cache directories (ccache, cuda) without overriding user env.
     cache = build.build_dir.parent.parent / "cache"
     if cache.is_dir():
         for key, subdir in (("CCACHE_DIR", "ccache"), ("CUDA_CACHE_PATH", "cuda")):
             if (cache / subdir).is_dir():
                 env.setdefault(key, str(cache / subdir))
-        env.setdefault("CP2K_MLIR_CACHE_DIR", str(cache / "mlir-aot"))
     with acquire_build_lock(lock_path, wait=wait_lock):
         print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
         try:
@@ -6069,7 +6053,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  cp2k-dev doctor                          Inspect compilers, MPI, deps, MLIR env\n"
+            "  cp2k-dev doctor                          Inspect compilers, MPI, and deps\n"
             "  cp2k-dev config --json                   Show effective configuration & sources\n"
             "  cp2k-dev plan --level check              Preview change-aware build & tests\n"
             "  cp2k-dev test scf xc --level quick       Run focused domain regtests\n"
@@ -6090,7 +6074,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser(
         "doctor",
         parents=[common],
-        help="Read-only environment diagnostics (compilers, build tools, active env, MLIR, RAM)",
+        help="Read-only environment diagnostics (compilers, build tools, active env, RAM)",
     )
     p_doctor.add_argument("--json", action="store_true", help="Output JSON")
 
@@ -6125,26 +6109,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicitly set CP2K_COMPILER_CACHE (omit to preserve CMake/cached default)",
     )
-    p_cfg.add_argument(
-        "--mlir",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Deprecated no-op: MLIR AOT is mandatory (use --mlir-target / --mlir-mcpu / --mlir-python / --setup-mlir)",
-    )
-    p_cfg.add_argument(
-        "--mlir-target",
-        default=None,
-        choices=("auto", "x86_avx512", "x86_avx2", "x86_generic", "arm_sve", "aarch64_neon"),
-        help="Explicitly set CP2K_MLIR_TARGET (omit to preserve CMake/cached default)",
-    )
-    p_cfg.add_argument("--mlir-mcpu", default="", help="Optional LLVM -mcpu override (empty = portable ISA)")
-    p_cfg.add_argument("--mlir-python", help="Explicit Python interpreter providing mlir.ir bindings")
-    p_cfg.add_argument(
-        "--setup-mlir",
-        action="store_true",
-        help="Optional convenience: provision mlir/toolchain/pixi.toml via pixi outside git worktrees",
-    )
-    p_cfg.add_argument("--mlir-env-dir", help="Custom destination directory for --setup-mlir")
     p_cfg.add_argument(
         "--mpi",
         action=argparse.BooleanOptionalAction,
@@ -6293,12 +6257,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_test = sub.add_parser(
         "test",
         parents=[common],
-        help="Run explicit domain(s) (tric, vdw, mlir, grid, fft, xc, fm, implicit, cdft, scf, motion, core, tools) or CP2K batch(es)",
+        help="Run explicit domain(s) (tric, vdw, grid, fft, xc, fm, implicit, cdft, scf, motion, core, tools) or CP2K batch(es)",
     )
     p_test.add_argument(
         "targets",
         nargs="+",
-        help="Domain name(s) or exact CP2K test batch(es) (e.g. tric, vdw, mlir, QS/regtest-tric)",
+        help="Domain name(s) or exact CP2K test batch(es) (e.g. tric, vdw, xc, QS/regtest-tric)",
     )
     p_test.add_argument(
         "--level",
@@ -6348,7 +6312,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="KEY=VAL",
-        help="Set runtime environment variable (repeatable, e.g. --env CP2K_MLIR_VDW=1)",
+        help="Set runtime environment variable (repeatable, e.g. --env OMP_PROC_BIND=close)",
     )
     p_run.add_argument(
         "--build",
@@ -6812,26 +6776,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     target_bdir, _, _ = resolve_profile_build_dir(
                         repo, base_build_dir, cfg_profile_name, config
                     )
-            mlir_py_override = args.mlir_python
-            if args.setup_mlir and args.mlir is False:
-                raise RuntimeError("--setup-mlir cannot be combined with --no-mlir.")
-            if mlir_py_override and not args.dry_run:
-                py_p = Path(mlir_py_override).expanduser()
-                if not py_p.is_file() or not os.access(str(py_p), os.X_OK):
-                    raise RuntimeError(
-                        f"Explicit --mlir-python '{mlir_py_override}' does not exist or is not executable."
-                    )
-            if args.setup_mlir:
-                env_dir = Path(args.mlir_env_dir) if args.mlir_env_dir else default_mlir_env_dir(repo)
-                rc_px, px_py, px_cmd = setup_mlir_pixi_env(
-                    repo, env_dir=env_dir, dry_run=args.dry_run
-                )
-                if args.dry_run and not args.json:
-                    print(f"[cp2k-dev] MLIR setup (dry-run): {_fmt_cmd(px_cmd)}")
-                if rc_px != 0:
-                    return rc_px
-                if not mlir_py_override:
-                    mlir_py_override = str(px_py)
 
             default_prefix = (
                 (repo.parent / "install")
@@ -6850,10 +6794,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 install_prefix_explicit=bool(args.install_prefix),
                 profile_spec=cfg_profile_spec,
                 build_type=args.cfg_build_type,
-                enable_mlir=args.mlir if args.mlir is not None else (True if args.setup_mlir else None),
-                mlir_target=args.mlir_target,
-                mlir_mcpu=args.mlir_mcpu,
-                mlir_python=mlir_py_override,
                 enable_mpi=args.mpi,
                 enable_tric=args.tric,
                 enable_libxc=args.libxc,

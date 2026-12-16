@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Thin CMake configure orchestration, optional MLIR Pixi setup, and local install."""
+"""Thin CMake configure orchestration and local install."""
 
 from __future__ import annotations
 
@@ -18,65 +18,6 @@ def _fmt_cmd(cmd: Sequence[str]) -> str:
     return " ".join(shlex.quote(str(tok)) for tok in cmd)
 
 
-def default_mlir_env_dir(repo: Path) -> Path:
-    """Resolve the default external MLIR Pixi environment path outside the git checkout.
-
-    Reuses an existing ancestor `dependencies/` directory if present; otherwise defaults
-    to `<repo>/../dependencies/mlir-20-python` (overridable via `--mlir-env-dir`).
-    """
-    cur = repo.resolve().parent
-    while True:
-        cand_parent = cur / "dependencies"
-        if cand_parent.is_dir():
-            return (cand_parent / "mlir-20-python").resolve()
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return (repo.resolve().parent / "dependencies" / "mlir-20-python").resolve()
-
-
-def setup_mlir_pixi_env(
-    repo: Path,
-    *,
-    env_dir: Optional[Path] = None,
-    dry_run: bool = False,
-    env: Optional[Mapping[str, str]] = None,
-) -> Tuple[int, Path, List[str]]:
-    """Provision the repository's locked mlir/toolchain/pixi.toml outside git worktrees."""
-    env_map = env if env is not None else os.environ
-    src_dir = repo / "mlir" / "toolchain"
-    toml_src = src_dir / "pixi.toml"
-    lock_src = src_dir / "pixi.lock"
-    if not toml_src.is_file() or not lock_src.is_file():
-        raise RuntimeError(f"Missing MLIR pixi manifest/lockfile under {src_dir}")
-
-    target_dir = (env_dir or default_mlir_env_dir(repo)).expanduser().resolve()
-    pixi_exe = shutil.which("pixi", path=env_map.get("PATH"))
-    if not pixi_exe and not dry_run:
-        raise RuntimeError(
-            "pixi executable not found on PATH. Install pixi (https://pixi.sh) or pass --mlir-python."
-        )
-    cmd = [
-        pixi_exe or "pixi",
-        "install",
-        "--locked",
-        "--manifest-path",
-        str(target_dir / "pixi.toml"),
-    ]
-    py_path = target_dir / ".pixi" / "envs" / "default" / "bin" / "python3"
-    if dry_run:
-        return 0, py_path, cmd
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-    for src, dst in ((toml_src, target_dir / "pixi.toml"), (lock_src, target_dir / "pixi.lock")):
-        if not dst.is_file() or dst.read_bytes() != src.read_bytes():
-            shutil.copy2(src, dst)
-    print(f"[cp2k-dev] Provisioning MLIR 20 Python environment -> {target_dir}", flush=True)
-    print(f"[cp2k-dev] $ {_fmt_cmd(cmd)}", flush=True)
-    res = subprocess.run(cmd, env=dict(env_map))
-    return res.returncode, py_path, cmd
-
-
 def build_configure_plan(
     repo: Path,
     *,
@@ -85,11 +26,6 @@ def build_configure_plan(
     install_prefix_explicit: bool = False,
     profile_spec: Optional[Any] = None,
     build_type: Optional[str] = None,
-    enable_mlir: Optional[bool] = None,
-    mlir_target: Optional[str] = None,
-    mlir_mcpu: str = "",
-    mlir_python: Optional[str] = None,
-    mlir_cache_dir: Optional[Path] = None,
     enable_mpi: Optional[bool] = None,
     enable_tric: Optional[bool] = None,
     enable_libxc: Optional[bool] = None,
@@ -178,22 +114,11 @@ def build_configure_plan(
         ("libxc", "CP2K_USE_LIBXC", enable_libxc),
         ("tric", "CP2K_USE_TRIC", enable_tric),
     )
-    features_out: Dict[str, Any] = {"mlir": True}
+    features_out: Dict[str, Any] = {}
     for key, cmake_var, val in feature_map:
         features_out[key] = val
         if val is not None:
             cmd.append(f"-D{cmake_var}={'ON' if val else 'OFF'}")
-
-    if mlir_target is not None:
-        cmd.append(f"-DCP2K_MLIR_TARGET={mlir_target}")
-    if mlir_mcpu:
-        cmd.append(f"-DCP2K_MLIR_MCPU={mlir_mcpu}")
-    if mlir_python:
-        cmd.append(f"-DCP2K_MLIR_PYTHON={mlir_python}")
-    if mlir_cache_dir is not None:
-        cmd.append(f"-DCP2K_MLIR_CACHE_DIR={mlir_cache_dir.resolve()}")
-    features_out["mlir_target"] = mlir_target or "auto"
-    features_out["mlir_mcpu"] = mlir_mcpu or "portable"
 
     if profile_spec is not None:
         if profile_spec.c_flags:
@@ -247,7 +172,7 @@ def run_configure(
     print(f"Build dir:      {plan['build_dir']} ({'already configured' if already else 'new'})")
     print(f"Install prefix: {plan['install_prefix']}")
     feat = plan["features"]
-    explicit_on = [k for k in ("mpi", "fftw3", "libxc", "tric", "mlir") if feat.get(k) is True]
+    explicit_on = [k for k in ("mpi", "fftw3", "libxc", "tric") if feat.get(k) is True]
     print(f"Features (ON):  {', '.join(explicit_on) if explicit_on else 'CMake defaults'}")
     print(f"Command:        {_fmt_cmd(plan['command'])}")
 

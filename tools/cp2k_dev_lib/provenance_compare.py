@@ -53,7 +53,6 @@ COMPARABILITY_DIM_ALIASES: Dict[str, str] = {
     "compiler_flags": "build_configuration",
     "build_configuration": "build_configuration",
     "backend": "runtime_backend",
-    "mlir": "runtime_backend",
     "runtime": "runtime_backend",
     "runtime_backend": "runtime_backend",
     "hardware": "hardware",
@@ -80,7 +79,7 @@ def normalize_vary_dimensions(vary: Optional[Sequence[str]]) -> set[str]:
                 valid = ", ".join(sorted(set(COMPARABILITY_DIM_ALIASES.values())))
                 raise ValueError(
                     f"Unknown comparison dimension '{tok}' for --vary (supported: {valid}; "
-                    "aliases: build, flags, compiler, backend, mlir, topology, hardware, protocol, input)."
+                    "aliases: build, flags, compiler, backend, runtime, topology, hardware, protocol, input)."
                 )
             out.add(canon)
     return out
@@ -198,11 +197,14 @@ def _compiler_version_line(compiler: Optional[str]) -> Optional[str]:
 
 
 def collect_runtime_backend_env(merged_env: Dict[str, str]) -> Dict[str, str]:
-    """Capture explicit user-configured CP2K backend toggles without duplicating CP2K's internal defaults."""
+    """Capture explicit user-configured CP2K runtime backend toggles without duplicating defaults."""
     return {
         k: merged_env[k]
         for k in sorted(merged_env)
-        if (k.startswith("CP2K_MLIR_") or k.startswith("CP2K_VDW_")) and merged_env[k] != ""
+        if k.startswith("CP2K_")
+        and not k.startswith("CP2K_DEV_")
+        and k != "CP2K_DATA_DIR"
+        and merged_env[k] != ""
     }
 
 
@@ -317,94 +319,6 @@ def extract_external_input_hashes(
     return hashes
 
 
-# Artifacts only a build with the (mandatory) MLIR AOT stack produces.
-_MLIR_BUILD_ARTIFACTS: Tuple[str, ...] = (
-    "mlir/ir/cp2k_mlir_kernels_abi.h",
-    "lib/libcp2k_mlir.a",
-    "lib64/libcp2k_mlir.a",
-)
-_CMAKE_FALSE = ("OFF", "FALSE", "0", "NO", "N", "IGNORE", "NOTFOUND")
-_CMAKE_TRUE = ("ON", "TRUE", "1", "YES", "Y")
-
-
-_MLIR_MANIFEST_NEEDLES: Tuple[str, ...] = (
-    "_mlir.o",
-    "libcp2k_mlir.a",
-    "cp2k_mlir_kernels_abi.h",
-)
-
-
-def _mlir_linked_in_manifest(bdir: Path) -> Optional[bool]:
-    """Inspect active CMake/Ninja/compile manifests to detect if MLIR is linked now.
-
-    Returns True/False when at least one build manifest exists, else None.
-    This ignores stale MLIR files left on disk after a legacy ON -> OFF reconfigure.
-    """
-    manifests: List[Path] = []
-    for rel in (
-        "build.ninja",
-        "compile_commands.json",
-        "CMakeFiles/cp2k-bin.dir/link.txt",
-        "CMakeFiles/cp2k.dir/link.txt",
-    ):
-        cand = bdir / rel
-        if cand.is_file():
-            manifests.append(cand)
-    if not manifests:
-        return None
-    for path in manifests:
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if any(needle in text for needle in _MLIR_MANIFEST_NEEDLES):
-            return True
-    return False
-
-
-def mlir_build_artifacts_present(build_dir: Optional[Path]) -> Optional[bool]:
-    """Return True/False if MLIR AOT targets are linked in build_dir, None if unbuilt/unknown."""
-    if build_dir is None:
-        return None
-    try:
-        bdir = Path(build_dir)
-        if not bdir.is_dir():
-            return None
-        linked = _mlir_linked_in_manifest(bdir)
-        if linked is not None:
-            return linked
-        if any((bdir / rel).is_file() for rel in _MLIR_BUILD_ARTIFACTS):
-            return True
-        return None
-    except OSError:
-        return None
-
-
-def detect_mlir_enabled(cache: Mapping[str, str], build_dir: Optional[Path] = None) -> bool:
-    """Derive whether a build actually contains the MLIR AOT backends.
-
-    Active link/build manifests (and fallback artifact checks when no manifest exists)
-    win over CMakeCache keys, because both historical directions of reconfiguration leave
-    stale state behind:
-      * legacy optional MLIR reconfigured ON -> OFF keeps CP2K_MLIR_TARGET/OPT and possibly
-        stale *_mlir.o / libcp2k_mlir.a files on disk, but the active build manifest does not
-        link MLIR (not enabled);
-      * modern mandatory MLIR configured over an old OFF cache keeps CP2K_USE_MLIR=OFF but
-        links the AOT kernels (enabled).
-    Without build-tree evidence, an explicit CP2K_USE_MLIR=OFF is authoritative (legacy build);
-    otherwise any modern MLIR key (or an explicit ON) means mandatory MLIR.
-    """
-    present = mlir_build_artifacts_present(build_dir)
-    if present is not None:
-        return present
-    raw_use_mlir = (cache.get("CP2K_USE_MLIR") or "").strip().upper()
-    if raw_use_mlir in _CMAKE_FALSE or raw_use_mlir.endswith("-NOTFOUND"):
-        return False
-    if raw_use_mlir in _CMAKE_TRUE:
-        return True
-    return any(key.startswith("CP2K_MLIR_") for key in cache)
-
-
 def enrich_provenance(
     base_prov: Dict[str, Any],
     build: Any,
@@ -417,7 +331,7 @@ def enrich_provenance(
     merged_env: Optional[Dict[str, str]] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Augment cp2k-dev provenance dict with compiler flags, ISA, library versions, MLIR backends, and input hashes."""
+    """Augment cp2k-dev provenance dict with compiler flags, ISA, library versions, and input hashes."""
     cache: Dict[str, str] = getattr(build, "cache", None) or {}
     btype_upper = (getattr(build, "build_type", "") or "").upper()
     env_map = merged_env if merged_env is not None else dict(os.environ)
@@ -431,8 +345,6 @@ def enrich_provenance(
     cxx = cache.get("CMAKE_CXX_COMPILER")
     fc = cache.get("CMAKE_Fortran_COMPILER")
 
-    mlir_enabled = detect_mlir_enabled(cache, getattr(build, "build_dir", None))
-
     libraries: Dict[str, Any] = {
         "mpi": cache.get("MPI_C_VERSION") or ("enabled" if getattr(build, "use_mpi", False) else "disabled"),
         "blas_vendor": cache.get("CP2K_BLAS_VENDOR"),
@@ -440,9 +352,6 @@ def enrich_provenance(
         "fftw": cache.get("CP2K_FFTW3_LINK_LIBRARIES") or cache.get("FFTW_LIBRARIES"),
         "dbcsr_dir": cache.get("DBCSR_DIR") or cache.get("dbcsr_DIR"),
         "libxc": cache.get("CP2K_LIBXC_LINK_LIBRARIES") or cache.get("Libxc_DIR"),
-        "mlir_enabled": mlir_enabled,
-        "mlir_target": cache.get("CP2K_MLIR_TARGET"),
-        "mlir_mcpu": cache.get("CP2K_MLIR_MCPU") or "portable",
     }
 
     enriched = dict(base_prov)
@@ -683,14 +592,6 @@ def evaluate_comparability(
     if isinstance(fa, dict) and isinstance(fb, dict) and fa != fb:
         bld_diffs.append("compiler_flags")
         bld_warns.append("Compiler optimization/build flags differ between A and B.")
-    la, lb = pa.get("libraries"), pb.get("libraries")
-    if isinstance(la, dict) and isinstance(lb, dict):
-        if (la.get("mlir_target"), la.get("mlir_mcpu")) != (lb.get("mlir_target"), lb.get("mlir_mcpu")):
-            bld_diffs.append("mlir_target/mcpu")
-            bld_warns.append(
-                f"MLIR target/mcpu differs: ({la.get('mlir_target')}, {la.get('mlir_mcpu')}) "
-                f"vs ({lb.get('mlir_target')}, {lb.get('mlir_mcpu')})"
-            )
     _record_dim(
         "build_configuration",
         bld_diffs,
@@ -700,7 +601,7 @@ def evaluate_comparability(
         unknown_detail="missing build metadata",
     )
 
-    # 5. Runtime backend (compiled cp2k_flags + explicit CP2K_MLIR_*/CP2K_VDW_* env toggles)
+    # 5. Runtime backend (compiled cp2k_flags + explicit CP2K_* runtime env toggles)
     be_diffs: List[str] = []
     be_warns: List[str] = []
     has_be = False
@@ -802,7 +703,7 @@ def render_comparability_block(comparability: Dict[str, Dict[str, str]]) -> List
         ("numerical_accuracy", "Numerical tolerance"),
         ("execution_topology", "MPI / OpenMP topology"),
         ("build_configuration", "Build / compiler flags"),
-        ("runtime_backend", "Runtime backend / MLIR"),
+        ("runtime_backend", "Runtime backend"),
         ("hardware", "Hardware / ISA"),
         ("measurement_protocol", "Measurement protocol"),
     )

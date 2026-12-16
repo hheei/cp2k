@@ -4,10 +4,12 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  Thin OpenMP & LibXC Edge-Repair Drivers for Dynamic-Length XC MLIR Kernels*/
+/*  Pure C++20 OpenMP & LibXC Edge-Repair Drivers for XC GGA / Fast-Path      */
 /*----------------------------------------------------------------------------*/
 #include "../common/cp2k_hpc_runtime.hpp"
+#include "../common/cp2k_simd_math.hpp"
 #include "cp2k_xc_c_api.h"
+#include "xc_libxc_fast.hpp"
 
 #include <cfloat>
 #include <cmath>
@@ -15,13 +17,10 @@
 #include <cstdint>
 #include <limits>
 
-#include "cp2k_mlir_kernels_abi.h"
-
 namespace {
 
 constexpr int64_t kXcOmpMin = 2048;
 constexpr int64_t kEdgeChunk = 512;
-constexpr int64_t kMaxStridedChunk = 1LL << 28; /* 3 * chunk < GRID_MAX_1D (2^30) */
 
 template <class RunChunk, class RepairOne>
 inline void run_libxc_chunked(size_t np, RunChunk &&run_chunk,
@@ -40,10 +39,135 @@ inline void run_libxc_chunked(size_t np, RunChunk &&run_chunk,
   }
 }
 
-/* NaN-propagating-to-cutoff clamp shared with the MLIR GGA kernels:
- * returns v when v > cut, else cut (NaN v selects cut). */
-inline double max_cut(double v, double cut) noexcept {
-  return (v > cut) ? v : cut;
+/* Branchless NaN-to-cutoff clamp: returns v when v > cut, else cut. */
+[[gnu::always_inline]] inline double max_cut(double v, double cut) noexcept {
+  return cp2k::math::select_bits(v > cut, v, cut);
+}
+
+template <bool HasNt, bool HasTot>
+[[gnu::noinline]] inline void grad_norm_lsd_impl(
+    int64_t n, const double *__restrict__ ax, const double *__restrict__ ay,
+    const double *__restrict__ az, const double *__restrict__ bx,
+    const double *__restrict__ by, const double *__restrict__ bz,
+    double *__restrict__ na, double *__restrict__ nb, double *__restrict__ nt,
+    double *__restrict__ tx, double *__restrict__ ty,
+    double *__restrict__ tz) noexcept {
+  for (int64_t i = 0; i < n; ++i) {
+    const double vx = ax[i], vy = ay[i], vz = az[i];
+    const double wx = bx[i], wy = by[i], wz = bz[i];
+    na[i] = std::sqrt(std::fma(vx, vx, std::fma(vy, vy, vz * vz)));
+    nb[i] = std::sqrt(std::fma(wx, wx, std::fma(wy, wy, wz * wz)));
+    if constexpr (HasNt || HasTot) {
+      const double sx = vx + wx, sy = vy + wy, sz = vz + wz;
+      if constexpr (HasNt)
+        nt[i] = std::sqrt(std::fma(sx, sx, std::fma(sy, sy, sz * sz)));
+      if constexpr (HasTot) {
+        tx[i] = sx;
+        ty[i] = sy;
+        tz[i] = sz;
+      }
+    }
+  }
+}
+
+template <bool HasTot>
+[[gnu::noinline]] inline void grad_norm_rks_impl(
+    int64_t n, const double *__restrict__ dx, const double *__restrict__ dy,
+    const double *__restrict__ dz, double *__restrict__ nt,
+    double *__restrict__ tx, double *__restrict__ ty,
+    double *__restrict__ tz) noexcept {
+  for (int64_t i = 0; i < n; ++i) {
+    const double vx = dx[i], vy = dy[i], vz = dz[i];
+    nt[i] = std::sqrt(std::fma(vx, vx, std::fma(vy, vy, vz * vz)));
+    if constexpr (HasTot) {
+      tx[i] = vx;
+      ty[i] = vy;
+      tz[i] = vz;
+    }
+  }
+}
+
+template <bool IsFirst, bool HasTot>
+[[gnu::noinline]] inline void post_div_pack_lsd_impl(
+    int64_t n, double drho_cutoff, double *__restrict__ da,
+    const double *__restrict__ na, double *__restrict__ db,
+    const double *__restrict__ nb, double *__restrict__ dt,
+    const double *__restrict__ nt, const double *__restrict__ dra,
+    const double *__restrict__ drb, double *__restrict__ tmp_c) noexcept {
+  for (int64_t i = 0; i < n; ++i) {
+    double fa = da[i];
+    double fb = db[i];
+    if constexpr (IsFirst) {
+      fa = -fa / max_cut(na[i], drho_cutoff);
+      fb = -fb / max_cut(nb[i], drho_cutoff);
+      da[i] = fa;
+      db[i] = fb;
+    }
+    const double va = dra[i];
+    const double vb = drb[i];
+    double re = fa * va;
+    double im = fb * vb;
+    if constexpr (HasTot) {
+      double ft = dt[i];
+      if constexpr (IsFirst) {
+        ft = -ft / max_cut(nt[i], drho_cutoff);
+        dt[i] = ft;
+      }
+      const double tt = ft * (va + vb);
+      re += tt;
+      im += tt;
+    }
+    tmp_c[2 * i] = re;
+    tmp_c[2 * i + 1] = im;
+  }
+}
+
+template <bool Accum>
+[[gnu::noinline]] inline void ig_mul_ortho_disjoint(
+    int64_t ng, int32_t dir0, double b_dir, int32_t nyq,
+    const int32_t *__restrict__ g_hat, const double *__restrict__ z_in,
+    double *__restrict__ z_out) noexcept {
+  const int64_t d = static_cast<int64_t>(dir0);
+  for (int64_t i = 0; i < ng; ++i) {
+    const int32_t k = g_hat[3 * i + d];
+    const double g = cp2k::math::select_bits(
+        k == nyq, 0.0, b_dir * static_cast<double>(k));
+    const double zr = z_in[2 * i];
+    const double zi = z_in[2 * i + 1];
+    const double re = (-g) * zi;
+    const double im = g * zr;
+    if constexpr (Accum) {
+      z_out[2 * i] += re;
+      z_out[2 * i + 1] += im;
+    } else {
+      z_out[2 * i] = re;
+      z_out[2 * i + 1] = im;
+    }
+  }
+}
+
+template <bool Accum>
+[[gnu::noinline]] inline void ig_mul_ortho_inplace_safe(
+    int64_t ng, int32_t dir0, double b_dir, int32_t nyq,
+    const int32_t *__restrict__ g_hat, const double *z_in,
+    double *z_out) noexcept {
+  const int64_t d = static_cast<int64_t>(dir0);
+  for (int64_t i = 0; i < ng; ++i) {
+    const int32_t k = g_hat[3 * i + d];
+    const double g = cp2k::math::select_bits(
+        k == nyq, 0.0, b_dir * static_cast<double>(k));
+    const double zr = z_in[2 * i];
+    const double zi = z_in[2 * i + 1];
+    const double re = (-g) * zi;
+    const double im = g * zr;
+    if constexpr (Accum) {
+      z_out[2 * i] += re;
+      z_out[2 * i + 1] += im;
+    } else {
+      z_out[2 * i] = re;
+      z_out[2 * i + 1] = im;
+    }
+  }
 }
 
 } // namespace
@@ -97,11 +221,28 @@ void cp2k_mlir_xc_grad_norm_lsd(int64_t n, int32_t has_nt, int32_t has_drho_tot,
   if (n <= 0)
     return;
   cp2k::hpc::parallel_range(n, kXcOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-    xc_grad_norm_lsd(hi - lo, has_nt, has_drho_tot, ax + lo, ay + lo, az + lo,
-                     bx + lo, by + lo, bz + lo, na + lo, nb + lo,
-                     has_nt ? (nt + lo) : nt, has_drho_tot ? (tx + lo) : tx,
-                     has_drho_tot ? (ty + lo) : ty,
-                     has_drho_tot ? (tz + lo) : tz);
+    const int64_t len = hi - lo;
+    double *pnt = has_nt ? (nt + lo) : nullptr;
+    double *ptx = has_drho_tot ? (tx + lo) : nullptr;
+    double *pty = has_drho_tot ? (ty + lo) : nullptr;
+    double *ptz = has_drho_tot ? (tz + lo) : nullptr;
+    if (has_nt && has_drho_tot) {
+      grad_norm_lsd_impl<true, true>(len, ax + lo, ay + lo, az + lo, bx + lo,
+                                     by + lo, bz + lo, na + lo, nb + lo, pnt,
+                                     ptx, pty, ptz);
+    } else if (has_nt) {
+      grad_norm_lsd_impl<true, false>(len, ax + lo, ay + lo, az + lo, bx + lo,
+                                      by + lo, bz + lo, na + lo, nb + lo, pnt,
+                                      ptx, pty, ptz);
+    } else if (has_drho_tot) {
+      grad_norm_lsd_impl<false, true>(len, ax + lo, ay + lo, az + lo, bx + lo,
+                                      by + lo, bz + lo, na + lo, nb + lo, pnt,
+                                      ptx, pty, ptz);
+    } else {
+      grad_norm_lsd_impl<false, false>(len, ax + lo, ay + lo, az + lo, bx + lo,
+                                       by + lo, bz + lo, na + lo, nb + lo, pnt,
+                                       ptx, pty, ptz);
+    }
   });
 }
 
@@ -112,10 +253,14 @@ void cp2k_mlir_xc_grad_norm_rks(int64_t n, int32_t has_drho_tot,
   if (n <= 0)
     return;
   cp2k::hpc::parallel_range(n, kXcOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-    xc_grad_norm_rks(hi - lo, has_drho_tot, dx + lo, dy + lo, dz + lo, nt + lo,
-                     has_drho_tot ? (tx + lo) : tx,
-                     has_drho_tot ? (ty + lo) : ty,
-                     has_drho_tot ? (tz + lo) : tz);
+    const int64_t len = hi - lo;
+    if (has_drho_tot) {
+      grad_norm_rks_impl<true>(len, dx + lo, dy + lo, dz + lo, nt + lo,
+                               tx + lo, ty + lo, tz + lo);
+    } else {
+      grad_norm_rks_impl<false>(len, dx + lo, dy + lo, dz + lo, nt + lo,
+                                nullptr, nullptr, nullptr);
+    }
   });
 }
 
@@ -128,12 +273,25 @@ void cp2k_mlir_xc_post_div_pack_lsd(int64_t n, int32_t is_first,
   if (n <= 0)
     return;
   cp2k::hpc::parallel_range(n, kXcOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-    for (int64_t off = lo; off < hi; off += kMaxStridedChunk) {
-      const int64_t len = (hi - off < kMaxStridedChunk) ? (hi - off) : kMaxStridedChunk;
-      xc_post_div_pack_lsd(len, is_first, has_tot, drho_cutoff, da + off,
-                           na + off, db + off, nb + off, has_tot ? (dt + off) : dt,
-                           has_tot ? (nt + off) : nt, dra + off, drb + off,
-                           tmp_c + 2LL * off);
+    const int64_t len = hi - lo;
+    double *pdt = has_tot ? (dt + lo) : nullptr;
+    const double *pnt = has_tot ? (nt + lo) : nullptr;
+    if (is_first && has_tot) {
+      post_div_pack_lsd_impl<true, true>(len, drho_cutoff, da + lo, na + lo,
+                                         db + lo, nb + lo, pdt, pnt, dra + lo,
+                                         drb + lo, tmp_c + 2 * lo);
+    } else if (is_first) {
+      post_div_pack_lsd_impl<true, false>(len, drho_cutoff, da + lo, na + lo,
+                                          db + lo, nb + lo, pdt, pnt, dra + lo,
+                                          drb + lo, tmp_c + 2 * lo);
+    } else if (has_tot) {
+      post_div_pack_lsd_impl<false, true>(len, drho_cutoff, da + lo, na + lo,
+                                          db + lo, nb + lo, pdt, pnt, dra + lo,
+                                          drb + lo, tmp_c + 2 * lo);
+    } else {
+      post_div_pack_lsd_impl<false, false>(len, drho_cutoff, da + lo, na + lo,
+                                           db + lo, nb + lo, pdt, pnt, dra + lo,
+                                           drb + lo, tmp_c + 2 * lo);
     }
   });
 }
@@ -161,13 +319,49 @@ void cp2k_mlir_xc_ig_mul_ortho(int64_t ng, int32_t dir0, double b_dir,
                                int32_t accum) {
   if (ng <= 0)
     return;
-  cp2k::hpc::parallel_range(ng, kXcOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-    for (int64_t off = lo; off < hi; off += kMaxStridedChunk) {
-      const int64_t len = (hi - off < kMaxStridedChunk) ? (hi - off) : kMaxStridedChunk;
-      xc_ig_mul_ortho(len, dir0, b_dir, nyq, g_hat + 3LL * off,
-                      z_in + 2LL * off, z_out + 2LL * off, accum);
+  const uintptr_t in_b = reinterpret_cast<uintptr_t>(z_in);
+  const uintptr_t in_e =
+      reinterpret_cast<uintptr_t>(z_in + 2 * ng);
+  const uintptr_t out_b = reinterpret_cast<uintptr_t>(z_out);
+  const uintptr_t out_e =
+      reinterpret_cast<uintptr_t>(z_out + 2 * ng);
+  const bool disjoint = (out_e <= in_b) || (in_e <= out_b);
+  if (disjoint) {
+    cp2k::hpc::parallel_range(ng, kXcOmpMin, 0,
+                              [&](int, int64_t lo, int64_t hi) {
+                                const int64_t len = hi - lo;
+                                if (accum != 0) {
+                                  ig_mul_ortho_disjoint<true>(
+                                      len, dir0, b_dir, nyq, g_hat + 3 * lo,
+                                      z_in + 2 * lo, z_out + 2 * lo);
+                                } else {
+                                  ig_mul_ortho_disjoint<false>(
+                                      len, dir0, b_dir, nyq, g_hat + 3 * lo,
+                                      z_in + 2 * lo, z_out + 2 * lo);
+                                }
+                              });
+  } else if (z_in == z_out) {
+    cp2k::hpc::parallel_range(ng, kXcOmpMin, 0,
+                              [&](int, int64_t lo, int64_t hi) {
+                                const int64_t len = hi - lo;
+                                if (accum != 0) {
+                                  ig_mul_ortho_inplace_safe<true>(
+                                      len, dir0, b_dir, nyq, g_hat + 3 * lo,
+                                      z_in + 2 * lo, z_out + 2 * lo);
+                                } else {
+                                  ig_mul_ortho_inplace_safe<false>(
+                                      len, dir0, b_dir, nyq, g_hat + 3 * lo,
+                                      z_in + 2 * lo, z_out + 2 * lo);
+                                }
+                              });
+  } else {
+    if (accum != 0) {
+      ig_mul_ortho_inplace_safe<true>(ng, dir0, b_dir, nyq, g_hat, z_in, z_out);
+    } else {
+      ig_mul_ortho_inplace_safe<false>(ng, dir0, b_dir, nyq, g_hat, z_in,
+                                       z_out);
     }
-  });
+  }
 }
 
 void cp2k_mlir_xc_lda_c_pw_pol_fast(const void *func, size_t np,
@@ -179,8 +373,9 @@ void cp2k_mlir_xc_lda_c_pw_pol_fast(const void *func, size_t np,
   run_libxc_chunked(
       np,
       [&](size_t off, size_t len, int8_t *edge) {
-        return xc_lda_c_pw_pol_dyn(static_cast<int64_t>(len), rho + 2 * off,
-                                   zk + off, vrho + 2 * off, edge);
+        return cp2k::xc::xc_lda_c_pw_pol(static_cast<int64_t>(len),
+                                         rho + 2 * off, zk + off,
+                                         vrho + 2 * off, edge);
       },
       [&](size_t j) {
         fallback_fn(func, 1, rho + 2 * j, zk + j, vrho + 2 * j);
@@ -197,10 +392,9 @@ void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
   run_libxc_chunked(
       np,
       [&](size_t off, size_t len, int8_t *edge) {
-        return xc_gga_x_optb86b_pol_dyn(static_cast<int64_t>(len),
-                                        rho + 2 * off, sigma + 3 * off,
-                                        zk + off, vrho + 2 * off,
-                                        vsigma + 3 * off, edge);
+        return cp2k::xc::xc_gga_x_optb86b_pol(
+            static_cast<int64_t>(len), rho + 2 * off, sigma + 3 * off,
+            zk + off, vrho + 2 * off, vsigma + 3 * off, edge);
       },
       [&](size_t j) {
         fallback_fn(func, 1, rho + 2 * j, sigma + 3 * j, zk + j, vrho + 2 * j,
@@ -217,8 +411,8 @@ void cp2k_mlir_xc_lda_c_pw_unpol_fast(
   run_libxc_chunked(
       np,
       [&](size_t off, size_t len, int8_t *edge) {
-        return xc_lda_c_pw_unpol_dyn(static_cast<int64_t>(len), rho + off,
-                                     zk + off, vrho + off, edge);
+        return cp2k::xc::xc_lda_c_pw_unpol(static_cast<int64_t>(len), rho + off,
+                                           zk + off, vrho + off, edge);
       },
       [&](size_t j) { fallback_fn(func, 1, rho + j, zk + j, vrho + j); });
 }
@@ -233,9 +427,9 @@ void cp2k_mlir_xc_gga_x_optb86b_unpol_fast(
   run_libxc_chunked(
       np,
       [&](size_t off, size_t len, int8_t *edge) {
-        return xc_gga_x_optb86b_unpol_dyn(static_cast<int64_t>(len), rho + off,
-                                          sigma + off, zk + off, vrho + off,
-                                          vsigma + off, edge);
+        return cp2k::xc::xc_gga_x_optb86b_unpol(
+            static_cast<int64_t>(len), rho + off, sigma + off, zk + off,
+            vrho + off, vsigma + off, edge);
       },
       [&](size_t j) {
         fallback_fn(func, 1, rho + j, sigma + j, zk + j, vrho + j, vsigma + j);
@@ -271,7 +465,9 @@ void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
   };
 
   double exc_sum = 0.0;
+#ifdef _OPENMP
 #pragma omp parallel reduction(+ : exc_sum) if (n >= kXcOmpMin)
+#endif
   {
     int64_t lo = 0, hi = 0;
     cp2k::hpc::omp_chunk_bounds(n, lo, hi);
@@ -279,12 +475,12 @@ void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
     alignas(64) int8_t edge[kEdgeChunk];
     for (int64_t off = lo; off < hi; off += kEdgeChunk) {
       const int64_t len = (hi - off < kEdgeChunk) ? (hi - off) : kEdgeChunk;
-      const int32_t any_e = xc_fused_optb86b_pw92_unpol_dyn(
+      const int32_t any_e = cp2k::xc::xc_fused_optb86b_pw92_unpol(
           len, rho_cutoff, drho_cutoff, rho + off, drx + off, dry + off,
           drz + off, vxc + off, f_tot + off, want_drho_tot,
-          want_drho_tot ? (tot_x + off) : tot_x,
-          want_drho_tot ? (tot_y + off) : tot_y,
-          want_drho_tot ? (tot_z + off) : tot_z, e0, edge);
+          want_drho_tot ? (tot_x + off) : nullptr,
+          want_drho_tot ? (tot_y + off) : nullptr,
+          want_drho_tot ? (tot_z + off) : nullptr, e0, edge);
       if (__builtin_expect(any_e != 0, 0)) {
         for (int64_t l = 0; l < len; ++l)
           if (edge[l])
@@ -360,7 +556,9 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
   };
 
   double exc_sum = 0.0;
+#ifdef _OPENMP
 #pragma omp parallel reduction(+ : exc_sum) if (n >= kXcOmpMin)
+#endif
   {
     int64_t lo = 0, hi = 0;
     cp2k::hpc::omp_chunk_bounds(n, lo, hi);
@@ -368,13 +566,13 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
     alignas(64) int8_t edge[kEdgeChunk];
     for (int64_t off = lo; off < hi; off += kEdgeChunk) {
       const int64_t len = (hi - off < kEdgeChunk) ? (hi - off) : kEdgeChunk;
-      const int32_t any_e = xc_fused_optb86b_pw92_pol_dyn(
+      const int32_t any_e = cp2k::xc::xc_fused_optb86b_pw92_pol(
           len, rho_cutoff, drho_cutoff, rhoa + off, rhob + off, dra_x + off,
           dra_y + off, dra_z + off, drb_x + off, drb_y + off, drb_z + off,
           vxa + off, vxb + off, want_drho_tot,
-          want_drho_tot ? (tot_x + off) : tot_x,
-          want_drho_tot ? (tot_y + off) : tot_y,
-          want_drho_tot ? (tot_z + off) : tot_z, e0, edge);
+          want_drho_tot ? (tot_x + off) : nullptr,
+          want_drho_tot ? (tot_y + off) : nullptr,
+          want_drho_tot ? (tot_z + off) : nullptr, e0, edge);
       if (__builtin_expect(any_e != 0, 0)) {
         for (int64_t l = 0; l < len; ++l)
           if (edge[l])

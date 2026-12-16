@@ -210,7 +210,6 @@ CONTAINS
 #if defined(__TRIC)
       flags = TRIM(flags)//" tric"
 #endif
-      flags = TRIM(flags)//" mlir"
 #if defined(__HAS_IEEE_EXCEPTIONS)
       flags = TRIM(flags)//" has_ieee_exceptions"
 #endif

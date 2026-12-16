@@ -8,12 +8,12 @@
 /*----------------------------------------------------------------------------*/
 #include "pw_fft_exec.hpp"
 #include "pw_ops.hpp"
+#include "pw_ray_strips.hpp"
+#include "pw_transpose.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-
-#include "cp2k_mlir_kernels_abi.h"
 
 namespace cp2k::pw {
 

@@ -7,7 +7,7 @@ Research-oriented CP2K fork focused on numerical methods, performance, and maint
 - Reason from physics, mathematics, and computational structure; treat existing algorithms and architecture as revisable.
 - Optimize root causes and complete computational regions (data flow, memory, communication), including integration costs.
 - Preserve scientific correctness against independent mathematical references; compare performance at equivalent numerical accuracy.
-- Prefer modern C/C++, mandatory build-time MLIR AOT (zero runtime Python/LLVM dependency), and established libraries for new computational work and substantial refactoring; preserve effective existing Fortran.
+- Prefer modern C++20 (strict-FP `-fno-math-errno`, zero `-ffast-math`), clean C shims, and established libraries for new computational work and substantial refactoring; preserve effective existing Fortran; zero MLIR/LLVM/Python build dependencies.
 - Choose implementation strategies independently and revise plans based on evidence.
 
 ## Workspace & Guardrails
@@ -16,4 +16,4 @@ Research-oriented CP2K fork focused on numerical methods, performance, and maint
 - Use `tools/cp2k-dev` (or a workspace-shared `cp2k-dev` launcher; optional worktree budgets in `../cp2k-dev.local.toml`) by default; drop to native tools when specialized investigation requires it.
 - Keep temporary scripts, logs, experiments, profiling, and intermediate outputs in worktree-local `tmp/`; reuse version-controlled benchmark profiles in `tools/benchmarks/` and optional workspace-shared baselines/datasets in `shared/`.
 - Keep validation proportional to risk and reuse valid builds, caches, and baselines; avoid redundant runs, exhaustive sweeps, and resource contention.
-- Consult [DEVELOP.md](DEVELOP.md) selectively for architecture/modernization, numerical accuracy policy, compiler/MLIR infrastructure, performance engineering, and validation/diagnostics, and [docs/development/engineering-knowledge-handbook.md](docs/development/engineering-knowledge-handbook.md) for subsystem maps, mathematical contracts, and benchmark provenance. Keep detailed derivations, designs, and experimental results in dedicated technical docs.
+- Consult [DEVELOP.md](DEVELOP.md) selectively for architecture/modernization, numerical accuracy policy, compiler & vectorization practices, performance engineering, and validation/diagnostics, and [docs/development/engineering-knowledge-handbook.md](docs/development/engineering-knowledge-handbook.md) for subsystem maps, mathematical contracts, and benchmark provenance. Keep detailed derivations, designs, and experimental results in dedicated technical docs.

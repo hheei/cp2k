@@ -4,14 +4,13 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  Thin OpenMP Dispatch for Dynamic-Length Built-in PBE MLIR Kernels         */
+/*  Thin OpenMP Dispatch for Dynamic-Length Built-in PBE C++20 Kernels        */
 /*----------------------------------------------------------------------------*/
 #include "../common/cp2k_hpc_runtime.hpp"
 #include "cp2k_xc_c_api.h"
+#include "xc_pbe_kernels.hpp"
 
 #include <cstdint>
-
-#include "cp2k_mlir_kernels_abi.h"
 
 namespace {
 constexpr int64_t kPbeOmpMin = 2048;
@@ -34,12 +33,13 @@ void cp2k_mlir_xc_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho,
   cp2k::hpc::parallel_range(n, kPbeOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
     const int64_t len = hi - lo;
     if (do_d1) {
-      xc_pbe_lda_d1(len, do_e0 ? 1 : 0, eps_rho, kappa, beta, mu, scale_ex,
-                    scale_ec, rho + lo, norm_drho + lo,
-                    do_e0 ? (e_0 + lo) : e_0, e_rho + lo, e_ndrho + lo);
+      cp2k::xc::xc_pbe_lda_d1(len, do_e0 ? 1 : 0, eps_rho, kappa, beta, mu,
+                              scale_ex, scale_ec, rho + lo, norm_drho + lo,
+                              do_e0 ? (e_0 + lo) : e_0, e_rho + lo,
+                              e_ndrho + lo);
     } else {
-      xc_pbe_lda_d0(len, eps_rho, kappa, beta, mu, scale_ex, scale_ec, rho + lo,
-                    norm_drho + lo, e_0 + lo);
+      cp2k::xc::xc_pbe_lda_d0(len, eps_rho, kappa, beta, mu, scale_ex, scale_ec,
+                              rho + lo, norm_drho + lo, e_0 + lo);
     }
   });
 }
@@ -61,14 +61,15 @@ void cp2k_mlir_xc_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho,
   cp2k::hpc::parallel_range(n, kPbeOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
     const int64_t len = hi - lo;
     if (do_d1) {
-      xc_pbe_lsd_d1(len, do_e0 ? 1 : 0, eps_rho, kappa, beta, mu, scale_ex,
-                    scale_ec, rhoa + lo, rhob + lo, norm_drho + lo,
-                    norm_drhoa + lo, norm_drhob + lo, do_e0 ? (e_0 + lo) : e_0,
-                    e_ra + lo, e_rb + lo, e_ndr + lo, e_ndra + lo, e_ndrb + lo);
+      cp2k::xc::xc_pbe_lsd_d1(len, do_e0 ? 1 : 0, eps_rho, kappa, beta, mu,
+                              scale_ex, scale_ec, rhoa + lo, rhob + lo,
+                              norm_drho + lo, norm_drhoa + lo, norm_drhob + lo,
+                              do_e0 ? (e_0 + lo) : e_0, e_ra + lo, e_rb + lo,
+                              e_ndr + lo, e_ndra + lo, e_ndrb + lo);
     } else {
-      xc_pbe_lsd_d0(len, eps_rho, kappa, beta, mu, scale_ex, scale_ec,
-                    rhoa + lo, rhob + lo, norm_drho + lo, norm_drhoa + lo,
-                    norm_drhob + lo, e_0 + lo);
+      cp2k::xc::xc_pbe_lsd_d0(len, eps_rho, kappa, beta, mu, scale_ex, scale_ec,
+                              rhoa + lo, rhob + lo, norm_drho + lo,
+                              norm_drhoa + lo, norm_drhob + lo, e_0 + lo);
     }
   });
 }

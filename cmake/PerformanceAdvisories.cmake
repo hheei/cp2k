@@ -21,10 +21,6 @@ function(cp2k_report_performance_advisories)
 
   string(TOUPPER "${CMAKE_BUILD_TYPE}" _btype)
   if(_btype STREQUAL "RELEASE")
-    if(NOT CP2K_MLIR_MCPU)
-      list(APPEND _advice
-           "CP2K_MLIR_MCPU is empty: MLIR AOT kernels use the portable ${CP2K_MLIR_TARGET} ISA baseline (-DCP2K_MLIR_MCPU=native for host-tuned kernels)")
-    endif()
     foreach(_lang IN ITEMS C CXX Fortran)
       # GNU Release builds receive -march=native/-mcpu=native from CompilerConfiguration.cmake.
       if(CMAKE_${_lang}_COMPILER_ID AND NOT CMAKE_${_lang}_COMPILER_ID STREQUAL "GNU")

@@ -28,8 +28,7 @@
 #include <fftw3.h>
 #endif
 
-#include "cp2k_mlir_kernels_abi.h"
-#include "cp2k_mlir_vdw.h"
+#include "qs_dispersion_nonloc_ops.h"
 
 #if defined(__FMA__)
 #define MULADD(a, b, c) fma((a), (b), (c))

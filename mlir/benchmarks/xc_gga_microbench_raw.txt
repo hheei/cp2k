@@ -1,6 +1,0 @@
-pre_optb86b_vdw    | base=  5.522 ms | mlir=  4.049 ms | speedup= 1.36x
-pre_pbe_vdw        | base=  6.716 ms | mlir=  4.346 ms | speedup= 1.55x
-post_optb86b       | base=  9.392 ms | mlir=  6.311 ms | speedup= 1.49x
-post_pbe           | base= 18.721 ms | mlir=  7.180 ms | speedup= 2.61x
-post_rks           | base=  3.875 ms | mlir=  1.797 ms | speedup= 2.16x
-ig_mul_ortho_6x    | base= 16.456 ms | mlir=  9.472 ms | speedup= 1.74x

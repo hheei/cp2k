@@ -162,122 +162,6 @@ def collect_inherited_prefixes(
     return prefixes
 
 
-def probe_mlir_environment(
-    repo: Optional[Path],
-    *,
-    env: Optional[Mapping[str, str]] = None,
-) -> Dict[str, Any]:
-    """Probe MLIR Python bindings using the exact precedence shared with CMake and shell scripts:
-
-    1. Explicit `$MLIR_PYTHON` override (authoritative; reports a clear error if invalid, no fallback)
-    2. Active `python3` on `PATH` with `import mlir.ir` (activated Pixi/Conda/Spack/venv/modules)
-    3. Optional repo-provisioned `<ancestor>/dependencies/mlir-20-python/.pixi/envs/default/bin/python3`
-    """
-    env_map = env if env is not None else os.environ
-    pixi_exe = _which("pixi", env_map)
-
-    candidates: List[Tuple[Path, str]] = []
-    seen: set[Path] = set()
-    probe_error: Optional[str] = None
-    explicit_override = env_map.get("MLIR_PYTHON", "").strip()
-
-    def add_cand(path_like: Path, source: str) -> None:
-        try:
-            res = path_like.expanduser().resolve()
-        except OSError:
-            return
-        if res.is_file() and res not in seen:
-            seen.add(res)
-            candidates.append((res, source))
-
-    # 1. Explicit override (authoritative — never silently fall back if invalid)
-    if explicit_override:
-        explicit_path = Path(explicit_override).expanduser()
-        if not explicit_path.is_file() or not os.access(str(explicit_path), os.X_OK):
-            probe_error = (
-                f"Explicit MLIR_PYTHON='{explicit_override}' does not exist or is not executable."
-            )
-        else:
-            add_cand(explicit_path, "env:MLIR_PYTHON")
-    else:
-        # 2. Activated environment on PATH (Pixi, Conda, Spack, venv, or HPC module)
-        active_py = _which("python3", env_map)
-        if active_py:
-            add_cand(Path(active_py), "PATH:python3")
-
-        # 3. Optional repo-provisioned MLIR convenience environment outside git worktrees
-        if repo is not None:
-            cur = repo.resolve()
-            while True:
-                cand = (
-                    cur
-                    / "dependencies"
-                    / "mlir-20-python"
-                    / ".pixi"
-                    / "envs"
-                    / "default"
-                    / "bin"
-                    / "python3"
-                )
-                if cand.is_file():
-                    add_cand(cand, "repo-convenience:dependencies/mlir-20-python")
-                    break
-                if cur.parent == cur:
-                    break
-                cur = cur.parent
-
-    python_path: Optional[str] = explicit_override if explicit_override else None
-    python_source: Optional[str] = "env:MLIR_PYTHON" if explicit_override else None
-    bindings_ok = False
-    llvm_summary: Optional[str] = None
-    host_target: Optional[str] = None
-    toolchain_prefix: Optional[str] = None
-
-    sched_dir = (repo / "mlir" / "schedule-library") if repo is not None else None
-    for cand, src in candidates:
-        probe_code = (
-            "import json, sys; "
-            "import mlir.ir; "
-            f"sys.path.insert(0, {str(sched_dir)!r}); "
-            "import toolchain as tc; "
-            "t = tc.discover_toolchain(); "
-            "tgt = tc.detect_host_target(); "
-            "print(json.dumps({'prefix': t.prefix_label, 'llvm': t.version_summary(), 'target': tgt}))"
-            if (sched_dir is not None and (sched_dir / "toolchain.py").is_file())
-            else "import mlir.ir; print('{}')"
-        )
-        rc, out, err = _run_probe([str(cand), "-c", probe_code], env=env_map, timeout=12)
-        if rc == 0:
-            python_path = str(cand)
-            python_source = src
-            bindings_ok = True
-            try:
-                meta = json.loads(out.splitlines()[-1])
-                toolchain_prefix = meta.get("prefix")
-                llvm_summary = meta.get("llvm")
-                host_target = meta.get("target")
-            except (ValueError, IndexError):
-                pass
-            break
-        if src == "env:MLIR_PYTHON":
-            detail = err.splitlines()[-1] if err else f"exit code {rc}"
-            probe_error = f"Explicit MLIR_PYTHON='{cand}' failed 'import mlir.ir': {detail}"
-
-    return {
-        "ready": bindings_ok,
-        "python": python_path,
-        "python_source": python_source,
-        "toolchain_prefix": toolchain_prefix,
-        "llvm_version": llvm_summary,
-        "host_target": host_target,
-        "probe_error": probe_error,
-        "pixi": pixi_exe,
-        "manifest": str(repo / "mlir" / "toolchain" / "pixi.toml")
-        if (repo is not None and (repo / "mlir" / "toolchain" / "pixi.toml").is_file())
-        else None,
-    }
-
-
 _BLAS_THREAD_VARS: Tuple[str, ...] = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
 _MIN_OMP_STACKSIZE_BYTES = 32 * 1024 * 1024
 _ARCH_FLAG_RE = re.compile(r"(?:^|\s)(?:-march=|-mcpu=|-xHost\b|-x[A-Z]|-tp=|-hcpu=)")
@@ -388,11 +272,6 @@ def collect_build_advisories(cache: Mapping[str, str]) -> List[str]:
         )
     btype = cache.get("CMAKE_BUILD_TYPE", "").strip()
     if btype.upper() == "RELEASE":
-        if not cache.get("CP2K_MLIR_MCPU", "").strip():
-            advisories.append(
-                "CP2K_MLIR_MCPU is empty (portable MLIR ISA baseline): for host-tuned AOT kernels "
-                "configure with -DCP2K_MLIR_MCPU=native (or the target CPU name)."
-            )
         for lang in ("C", "CXX", "Fortran"):
             comp = Path(cache.get(f"CMAKE_{lang}_COMPILER", "")).name
             if not comp or not _NON_GNU_COMPILER_RE.search(comp):
@@ -442,7 +321,6 @@ def collect_doctor_report(
         "mold": _which("mold", env_map),
         "lld": _which("ld.lld", env_map) or _which("lld", env_map),
         "mpiexec": _which("mpiexec", env_map) or _which("mpirun", env_map) or _which("srun", env_map),
-        "pixi": _which("pixi", env_map),
     }
     cmake_ver = None
     if tools["cmake"]:
@@ -453,7 +331,6 @@ def collect_doctor_report(
                 cmake_ver = m.group(1)
 
     prefixes = collect_inherited_prefixes(repo, env=env_map)
-    mlir = probe_mlir_environment(repo, env=env_map)
 
     active_env = {
         "cmake_prefix_path": env_map.get("CMAKE_PREFIX_PATH") or None,
@@ -494,20 +371,6 @@ def collect_doctor_report(
         warnings.append("Neither mold nor lld found on PATH; system default linker will be used.")
     if not (tools["ccache"] or tools["sccache"]):
         warnings.append("Neither ccache nor sccache found on PATH; C/C++ builds will not be cached.")
-    if mlir.get("probe_error"):
-        errors.append(f"Mandatory MLIR AOT toolchain probe failed: {mlir['probe_error']}")
-    elif not mlir["ready"]:
-        errors.append(
-            "Missing mandatory MLIR AOT toolchain (mlir-python-bindings + LLVM 20 mlir-translate/opt/llc)."
-        )
-        if mlir["pixi"] and mlir["manifest"]:
-            recommendations.append(
-                "Provision the mandatory MLIR AOT toolchain with: tools/cp2k-dev configure --setup-mlir"
-            )
-        else:
-            recommendations.append(
-                "Install pixi or provide an LLVM/MLIR 20 Python environment via MLIR_PYTHON / MLIR_TOOLCHAIN_BIN."
-            )
 
     # Advisories hint at user-controlled flags/settings; they never change the doctor status.
     advisories = collect_runtime_advisories(env_map, ranks=ranks, threads=threads)
@@ -528,7 +391,6 @@ def collect_doctor_report(
         "tools": {**tools, "cmake_version": cmake_ver},
         "active_environment": active_env,
         "inherited_prefixes": prefixes,
-        "mlir": mlir,
         "recommended_resources": {
             "build_jobs": rec_build_jobs,
             "link_jobs": rec_link_jobs,
@@ -547,7 +409,6 @@ def render_doctor_report(report: Mapping[str, Any], *, as_json: bool = False) ->
     host = report["host"]
     tools = report["tools"]
     comps = report["compilers"]
-    mlir = report["mlir"]
     rec = report["recommended_resources"]
     act = report["active_environment"]
 
@@ -593,18 +454,6 @@ def render_doctor_report(report: Mapping[str, Any], *, as_json: bool = False) ->
             lines.append(f"  - {p['path']} ({p['source']})")
     else:
         lines.append("Search prefixes: default system/environment paths (CMake resolves packages natively)")
-
-    if mlir["ready"]:
-        lines.append(
-            f"MLIR AOT:    READY ({mlir['python']} [{mlir['python_source']}], "
-            f"target={mlir['host_target'] or 'auto'}, llvm={mlir['llvm_version'] or '?'}, "
-            f"prefix={mlir['toolchain_prefix'] or '?'})"
-        )
-    else:
-        lines.append(
-            f"MLIR AOT:    MISSING (mandatory; provision with `tools/cp2k-dev configure --setup-mlir`, "
-            f"pixi={mlir['pixi'] or 'not found'})"
-        )
 
     for e in report["errors"]:
         lines.append(f"  [ERROR] {e}")

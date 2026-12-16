@@ -1435,14 +1435,14 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             env=env,
         )
 
-    def test_cache_key_distinguishes_mlir_and_cp2k_runtime_env_vars(self):
+    def test_cache_key_distinguishes_cp2k_runtime_env_vars(self):
         count_file = self.root / "regtest_runs.log"
         _make_executable(
             self.repo / "tests" / "do_regtest.py",
             "#!/usr/bin/env python3\n"
             "import os, sys\n"
             "with open(os.environ['FAKE_RUN_LOG'], 'a', encoding='utf-8') as fh:\n"
-            "    fh.write(os.environ.get('CP2K_MLIR_VDW', '<unset>') + '\\n')\n"
+            "    fh.write(os.environ.get('CP2K_VDW_BATCH', '<unset>') + '\\n')\n"
             "sys.exit(0)\n",
         )
         subprocess.run(["git", "-C", str(self.repo), "add", "tests/do_regtest.py"], check=True)
@@ -1457,10 +1457,10 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         )
         k_unset = cp2k_dev.compute_test_cache_key(self.repo, build, plan, env={}).key
         k_zero = cp2k_dev.compute_test_cache_key(
-            self.repo, build, plan, env={"CP2K_MLIR_VDW": "0"}
+            self.repo, build, plan, env={"CP2K_VDW_BATCH": "0"}
         ).key
         k_one = cp2k_dev.compute_test_cache_key(
-            self.repo, build, plan, env={"CP2K_MLIR_VDW": "1"}
+            self.repo, build, plan, env={"CP2K_VDW_BATCH": "1"}
         ).key
         k_fm = cp2k_dev.compute_test_cache_key(
             self.repo, build, plan, env={"CP2K_FM_BLAS_THREADS": "1"}
@@ -1475,25 +1475,25 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertNotEqual(k_unset, k_fm)
         self.assertEqual(k_unset, k_dev_ignored)
 
-        # End-to-end CLI verification: CP2K_MLIR_VDW=0 cache must NEVER hit for CP2K_MLIR_VDW=1
+        # End-to-end CLI verification: CP2K_VDW_BATCH=0 cache must NEVER hit for CP2K_VDW_BATCH=1
         base_args = [
             "test", "QS/regtest-custom", "--no-build",
             "--cache-dir", str(self.cache_dir),
         ]
         r0 = self._run_cli(
-            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_MLIR_VDW": "0"}
+            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_VDW_BATCH": "0"}
         )
         self.assertEqual(r0.returncode, 0, r0.stderr)
         self.assertIn("Cache stored:", r0.stdout)
 
         r0_hit = self._run_cli(
-            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_MLIR_VDW": "0"}
+            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_VDW_BATCH": "0"}
         )
         self.assertEqual(r0_hit.returncode, 0, r0_hit.stderr)
         self.assertIn("CACHED", r0_hit.stdout)
 
         r1 = self._run_cli(
-            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_MLIR_VDW": "1"}
+            *base_args, env_extra={"FAKE_RUN_LOG": str(count_file), "CP2K_VDW_BATCH": "1"}
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertNotIn("CACHED", r1.stdout)
@@ -1553,25 +1553,27 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertLessEqual(st_noloc["resources"]["jobs"], cp2k_dev.DEFAULT_MAX_AUTO_BUILD_JOBS)
 
     def test_auto_base_on_clean_topic_branch_and_new_domain_routing(self):
-        # Create topic branch with MLIR C file + MLIR README committed
-        subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", "-b", "feat/mlir"], check=True)
-        mlir_dir = self.repo / "mlir" / "csrc"
-        mlir_dir.mkdir(parents=True)
-        (mlir_dir / "cp2k_mlir_vdw_bridge.cpp").write_text("int mlir(void){return 1;}\n", encoding="utf-8")
-        (self.repo / "mlir" / "README.md").write_text("# MLIR\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(self.repo), "add", "mlir"], check=True)
-        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "add mlir bridge"], check=True)
+        # Create topic branch with XC C++ file + docs committed
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", "-b", "feat/xc"], check=True)
+        xc_dir = self.repo / "src" / "xc"
+        xc_dir.mkdir(parents=True, exist_ok=True)
+        (xc_dir / "xc_gga_ops.cpp").write_text("int xc_ok(void){return 1;}\n", encoding="utf-8")
+        docs_dir = self.repo / "docs"
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        (docs_dir / "README.md").write_text("# Docs\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "src/xc", "docs"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "add xc C++ kernels"], check=True)
 
         # Default auto_base_mode="off" returns EXIT_NO_CHANGES on a clean topic branch
         r_clean_default = self._run_cli("check")
         self.assertEqual(r_clean_default.returncode, cp2k_dev.EXIT_NO_CHANGES)
 
-        # Explicit --base main routes committed branch changes to 'mlir' (NOT 'core'!)
+        # Explicit --base main routes committed branch changes to 'xc' (NOT 'core'!)
         r_plan = self._run_cli("plan", "--base", "main", "--level", "check", "--json")
         self.assertEqual(r_plan.returncode, 0, r_plan.stderr)
         pl = json.loads(r_plan.stdout)
-        self.assertEqual(pl["domains"], ["mlir"])
-        self.assertIn("QS/regtest-dft-vdw-corr-1", pl["regtest_batches_runnable"])
+        self.assertEqual(pl["domains"], ["xc"])
+        self.assertIn("QS/regtest-gpw-2-1", pl["regtest_batches_runnable"])
         self.assertNotIn("QS/regtest-tric", pl["regtest_batches_runnable"])
 
         # Explicit opt-in auto_base_mode="clean-only" still resolves 'main' when configured
@@ -1585,10 +1587,10 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         r_noauto = self._run_cli("check", "--no-auto-base")
         self.assertEqual(r_noauto.returncode, cp2k_dev.EXIT_NO_CHANGES)
 
-        # Verify docs-only for mlir markdown and non-core routing for grid/fft/xc/fm
+        # Verify docs-only for markdown under docs/ and non-core routing for grid/fft/xc/fm
         build = cp2k_dev.inspect_build(self.repo, str(self.bdir))
         p_doc = cp2k_dev.build_plan(
-            self.repo, build, "check", ["mlir/README.md", "tmp/debug.log"]
+            self.repo, build, "check", ["docs/README.md", "tmp/debug.log"]
         )
         self.assertEqual(p_doc.mode, "docs-only")
 
@@ -1626,16 +1628,16 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             "if 'REQUIRE_SIBLING' in txt and not pathlib.Path('helper.inc').exists():\n"
             "    sys.stderr.write('missing staged sibling helper.inc\\n')\n"
             "    sys.exit(9)\n"
-            "mlir = os.environ.get('CP2K_MLIR_VDW', '0')\n"
-            "vdw_t = 0.500 if mlir == '1' else 1.000\n"
-            "tot_t = 2.000 if mlir == '1' else 3.000\n"
-            "energy = -17.123456789012345 if mlir != 'bad' else -17.000000000000000\n"
+            "mode = os.environ.get('CP2K_VDW_FAST', '0')\n"
+            "vdw_t = 0.500 if mode == '1' else 1.000\n"
+            "tot_t = 2.000 if mode == '1' else 3.000\n"
+            "energy = -17.123456789012345 if mode != 'bad' else -17.000000000000000\n"
             "report = (\n"
             "    f'DATA_DIR={os.environ.get(\"CP2K_DATA_DIR\")}\\n'\n"
             "    f'SHARED_DIR={os.environ.get(\"CP2K_SHARED_DIR\")}\\n'\n"
             "    f'OMP={os.environ.get(\"OMP_NUM_THREADS\")}\\n'\n"
             "    f'RANKS={os.environ.get(\"FAKE_MPI_RANKS\")}\\n'\n"
-            "    f'MLIR={mlir}\\n'\n"
+            "    f'MODE={mode}\\n'\n"
             "    f'INPUT_BODY={txt.strip()}\\n'\n"
             "    f' ENERGY| Total FORCE_EVAL ( QS ) energy [hartree]  {energy:.15f}\\n'\n"
             "    f' Dispersion energy:  -0.012345678901234\\n'\n"
@@ -1689,7 +1691,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         out_log = self.repo / "tmp" / "custom.out"
         r_run = self._run_cli(
             "run", "inputs/sample.inp", "--ranks", "2", "--threads", "2",
-            "--env", "CP2K_MLIR_VDW=1", "-o", str(out_log), "--json",
+            "--env", "CP2K_VDW_FAST=1", "-o", str(out_log), "--json",
         )
         self.assertEqual(r_run.returncode, 0, r_run.stderr)
         run_data = json.loads(r_run.stdout)
@@ -1699,7 +1701,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertIn(f"DATA_DIR={(self.repo / 'data').resolve()}", log_txt)
         self.assertIn("OMP=2", log_txt)
         self.assertIn("RANKS=2", log_txt)
-        self.assertIn("MLIR=1", log_txt)
+        self.assertIn("MODE=1", log_txt)
         self.assertIn(f"DATA={(self.shared_dir / 'datasets').resolve()}", log_txt)
 
         # 2. `bench --list` works outside any worktree (from workspace root)
@@ -1719,9 +1721,9 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertTrue((self.shared_dir / "baselines" / "cpu-vdw-quick.json").is_file())
         self.assertTrue(Path(base_data["result_json"]).is_file())
 
-        # 4. `bench vdw --baseline cpu-vdw-quick --vary backend` compares MLIR=1 run against saved baseline
+        # 4. `bench vdw --baseline cpu-vdw-quick --vary backend` compares MODE=1 run against saved baseline
         r_cmp_run = self._run_cli(
-            "bench", "vdw", "--env", "CP2K_MLIR_VDW=1", "--baseline", "cpu-vdw-quick", "--vary", "backend", "--json"
+            "bench", "vdw", "--env", "CP2K_VDW_FAST=1", "--baseline", "cpu-vdw-quick", "--vary", "backend", "--json"
         )
         self.assertEqual(r_cmp_run.returncode, 0, r_cmp_run.stderr)
         cmp_run = json.loads(r_cmp_run.stdout)
@@ -1732,7 +1734,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertAlmostEqual(bc["points"][0]["metrics"]["vdW_energy_half"]["speedup"], 2.0)
 
         # 5. Standalone `compare` works outside any worktree and catches energy mismatch
-        r_bad = self._run_cli("bench", "vdw", "--env", "CP2K_MLIR_VDW=bad", "--json")
+        r_bad = self._run_cli("bench", "vdw", "--env", "CP2K_VDW_FAST=bad", "--json")
         bad_json = json.loads(r_bad.stdout)["result_json"]
         r_off = self._run_cli(
             "compare", "cpu-vdw-quick", bad_json,
@@ -1744,9 +1746,9 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertFalse(off_cmp["comparable"])
         self.assertTrue(any("|dE_total|" in w for w in off_cmp["warnings"]))
 
-        # 6. Interleaved `--compare CP2K_MLIR_VDW=0,1` and `--level production` sweep
+        # 6. Interleaved `--compare CP2K_VDW_FAST=0,1` and `--level production` sweep
         r_ab = self._run_cli(
-            "bench", "vdw", "--compare", "CP2K_MLIR_VDW=0,1", "--repeats", "2", "--json"
+            "bench", "vdw", "--compare", "CP2K_VDW_FAST=0,1", "--repeats", "2", "--json"
         )
         self.assertEqual(r_ab.returncode, 0, r_ab.stderr)
         ab_data = json.loads(r_ab.stdout)
@@ -1917,14 +1919,13 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             other_test.resolve(),
         )
 
-    def test_profile_inheritance_backfills_mlir_and_strips_conflicting_local_args(self):
+    def test_profile_inheritance_backfills_features_and_strips_conflicting_local_args(self):
         cfg = cp2k_dev.load_dev_config(self.repo)
-        # Write a CMakeCache with MLIR + linker options enabled after local.args was generated
+        # Write a CMakeCache with FFTW3 + linker options enabled after local.args was generated
         cache_txt = (self.bdir / "CMakeCache.txt").read_text(encoding="utf-8")
         cache_txt += (
-            "CP2K_USE_MLIR:BOOL=ON\n"
-            "CP2K_MLIR_TARGET:STRING=x86_avx512\n"
-            "CP2K_MLIR_MCPU:STRING=\n"
+            "CP2K_USE_FFTW3:BOOL=ON\n"
+            "CP2K_USE_LIBXC:BOOL=ON\n"
             "CP2K_LINKER:STRING=mold\n"
         )
         (self.bdir / "CMakeCache.txt").write_text(cache_txt, encoding="utf-8")
@@ -1938,9 +1939,10 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             self.repo, self.bdir, "profile", cfg
         )
         cmd = cp2k_dev.build_cmake_configure_cmd(self.repo, self.bdir, prof_dir, prof_spec)
-        self.assertIn("-DCP2K_USE_MLIR=ON", cmd)
-        self.assertIn("-DCP2K_MLIR_TARGET=x86_avx512", cmd)
+        self.assertIn("-DCP2K_USE_FFTW3=ON", cmd)
+        self.assertIn("-DCP2K_USE_LIBXC=ON", cmd)
         self.assertIn("-DCP2K_LINKER=mold", cmd)
+        self.assertFalse(any(tok.startswith("-DCP2K_MLIR_") for tok in cmd))
         # Conflicting -O1 -g RELWITHDEBINFO overrides must be stripped so profile's -O3 takes effect
         self.assertFalse(any(tok.startswith("-DCMAKE_C_FLAGS_RELWITHDEBINFO=") for tok in cmd))
         self.assertFalse(any(tok.startswith("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=") for tok in cmd))
@@ -1948,7 +1950,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertTrue(any(tok.startswith("-DCMAKE_C_FLAGS=") and "-O3" in tok for tok in cmd))
 
     def test_doctor_configure_install_and_release_bundle(self):
-        # 1. Read-only doctor JSON output (diagnostic only, no custom library path probing)
+        # 1. Read-only doctor JSON output (diagnostic only, no custom library path probing or MLIR checks)
         r_doc = self._run_cli("doctor", "--json")
         self.assertIn(r_doc.returncode, (0, 1), r_doc.stderr)
         doc = json.loads(r_doc.stdout)
@@ -1956,12 +1958,8 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertIn("active_environment", doc)
         self.assertIn("inherited_prefixes", doc)
         self.assertIn("recommended_resources", doc)
-        if not doc["mlir"]["ready"]:
-            self.assertEqual(doc["status"], "error")
-            self.assertTrue(any("MLIR" in e for e in doc["errors"]))
-            r_doc_txt = self._run_cli("doctor")
-            self.assertNotIn("-DCP2K_USE_MLIR=OFF", r_doc_txt.stdout)
-            self.assertIn("mandatory", r_doc_txt.stdout.lower())
+        self.assertNotIn("mlir", doc)
+        self.assertFalse(any("MLIR" in e for e in doc["errors"]))
 
         # 2. Thin configure --dry-run --json defers compilers and dependency discovery to CMake
         r_cfg = self._run_cli(
@@ -1972,7 +1970,6 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             "Generic",
             "--mpi",
             "--fftw",
-            "--no-mlir",
             "--dry-run",
             "--json",
         )
@@ -1981,11 +1978,12 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertEqual(plan["build_type"], "Generic")
         self.assertTrue(plan["features"]["mpi"])
         self.assertTrue(plan["features"]["fftw3"])
-        self.assertTrue(plan["features"]["mlir"])
+        self.assertNotIn("mlir", plan["features"])
         self.assertIn("-DCMAKE_BUILD_TYPE=Generic", plan["command"])
         self.assertIn("-DCP2K_USE_MPI=ON", plan["command"])
         self.assertIn("-DCP2K_USE_FFTW3=ON", plan["command"])
         self.assertFalse(any(tok.startswith("-DCP2K_USE_MLIR=") for tok in plan["command"]))
+        self.assertFalse(any(tok.startswith("-DCP2K_MLIR_") for tok in plan["command"]))
         # Must NOT auto-switch compilers or inject host-specific library path overrides
         self.assertFalse(any(tok.startswith("-DCMAKE_C_COMPILER=") for tok in plan["command"]))
         self.assertFalse(any(tok.startswith("-DCP2K_BLAS_LINK_LIBRARIES=") for tok in plan["command"]))
@@ -2058,37 +2056,29 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertEqual(prov_doc["schema"], "cp2k-dev-run-provenance-v1")
         self.assertIn("TEST_BASIS", prov_doc["provenance"]["external_inputs"])
         self.assertEqual(prov_doc["provenance"]["execution"]["ranks"], 2)
-        # Historical CP2K_USE_MLIR=OFF build metadata must not be mislabeled as mlir_enabled=True
+        # Verify CMakeCache library/flag provenance extraction without obsolete MLIR metadata
         import types
         from cp2k_dev_lib.provenance_compare import enrich_provenance
-        hist_off = enrich_provenance(
-            {},
-            types.SimpleNamespace(cache={"CP2K_USE_MLIR": "OFF"}, build_type="Release"),
-            inp,
-            self.repo,
-            data_dir=self.repo / "data",
-        )
-        self.assertFalse(hist_off["libraries"]["mlir_enabled"])
-        cur_on = enrich_provenance(
-            {},
-            types.SimpleNamespace(cache={"CP2K_MLIR_TARGET": "x86_avx512"}, build_type="Release"),
-            inp,
-            self.repo,
-            data_dir=self.repo / "data",
-        )
-        self.assertTrue(cur_on["libraries"]["mlir_enabled"])
-        stale_off_cur_on = enrich_provenance(
+        prov_lib = enrich_provenance(
             {},
             types.SimpleNamespace(
-                cache={"CP2K_USE_MLIR": "OFF", "CP2K_MLIR_TARGET": "x86_avx512"},
+                cache={
+                    "CP2K_BLAS_VENDOR": "OpenBLAS",
+                    "CP2K_FFTW3_LINK_LIBRARIES": "/usr/lib/libfftw3.so",
+                    "CMAKE_CXX_FLAGS": "-O3 -march=native",
+                },
                 build_type="Release",
+                use_mpi=True,
             ),
             inp,
             self.repo,
             data_dir=self.repo / "data",
         )
-        # Without verified build artifacts an explicit legacy OFF wins over stale MLIR keys
-        self.assertFalse(stale_off_cur_on["libraries"]["mlir_enabled"])
+        self.assertEqual(prov_lib["libraries"]["blas_vendor"], "OpenBLAS")
+        self.assertEqual(prov_lib["libraries"]["fftw"], "/usr/lib/libfftw3.so")
+        self.assertEqual(prov_lib["compiler_flags"]["cxx"], "-O3 -march=native")
+        self.assertNotIn("mlir_enabled", prov_lib["libraries"])
+        self.assertNotIn("mlir_target", prov_lib["libraries"])
 
         # 4. 6-dimension comparability catches compiler_flags & measurement differences
         base_a = {
@@ -2127,8 +2117,8 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         # 5. Intentional comparison dimensions (--vary) waive declared dims while keeping control vars strict
         base_b_same_proto = json.loads(json.dumps(base_a))
         base_b_same_proto["provenance"]["compiler_flags"]["c"] = "-O2"
-        base_b_same_proto["provenance"]["runtime_backend_env"] = {"CP2K_MLIR_OT": "0"}
-        base_a["provenance"]["runtime_backend_env"] = {"CP2K_MLIR_OT": "1"}
+        base_b_same_proto["provenance"]["runtime_backend_env"] = {"CP2K_OT_MODE": "0"}
+        base_a["provenance"]["runtime_backend_env"] = {"CP2K_OT_MODE": "1"}
         base_b_same_proto["results"][0]["walltime"]["median"] = 12.5
 
         cmp_strict = cp2k_dev.compare_benchmark_payloads(base_a, base_b_same_proto)
@@ -2220,40 +2210,10 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cp2k_dev.save_benchmark_baseline(stale_a, "stale-test", self.shared_dir, allow_dirty=False)
 
-    def test_mlir_python_discovery_consistency_deps_and_setup_mlir(self):
-        from cp2k_dev_lib.env_doctor import collect_inherited_prefixes, probe_mlir_environment
+    def test_inherited_prefixes_and_removed_mlir_flags(self):
+        from cp2k_dev_lib.env_doctor import collect_inherited_prefixes
 
-        # 1. Invalid explicit MLIR_PYTHON fails clearly in Python probe without fallback
-        bad_missing = probe_mlir_environment(
-            self.repo, env={"PATH": "/usr/bin:/bin", "MLIR_PYTHON": "/nonexistent/mlir-python3"}
-        )
-        self.assertFalse(bad_missing["ready"])
-        self.assertIn("does not exist", bad_missing["probe_error"] or "")
-
-        bad_no_mod = probe_mlir_environment(
-            self.repo, env={"PATH": "/usr/bin:/bin", "MLIR_PYTHON": sys.executable}
-        )
-        self.assertFalse(bad_no_mod["ready"])
-        self.assertIn("import mlir.ir", bad_no_mod["probe_error"] or "")
-
-        # 2. Shell _find_mlir_python.sh enforces identical fail-fast on invalid explicit MLIR_PYTHON
-        real_helper = Path(__file__).resolve().parent.parent / "mlir" / "schedule-library" / "_find_mlir_python.sh"
-        if real_helper.is_file():
-            for bad_py, expected_msg in (
-                ("/nonexistent/mlir-python3", "does not exist"),
-                (sys.executable, "cannot import 'mlir.ir'"),
-            ):
-                p = subprocess.run(
-                    ["bash", "-c", f'source "{real_helper}" && resolve_mlir_python "{real_helper.parent}"'],
-                    env={"PATH": "/usr/bin:/bin", "MLIR_PYTHON": bad_py},
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(p.returncode, 0)
-                self.assertIn(expected_msg, p.stderr)
-
-        # 3. ../deps is optional convenience for worktree layout only; plain git checkout ignores it
+        # 1. ../deps is optional convenience for worktree layout only; plain git checkout ignores it
         plain_root = self.repo.parent.parent / "plain_checkout"
         plain_repo = plain_root / "cp2k"
         plain_repo.mkdir(parents=True, exist_ok=True)
@@ -2265,10 +2225,10 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         wt_prefixes = collect_inherited_prefixes(self.repo, env={"PATH": "/usr/bin"})
         self.assertEqual([p["source"] for p in wt_prefixes], ["worktree:../deps"])
 
-        # 4. --setup-mlir cannot combine with --no-mlir
-        r_conflict = self._run_cli("configure", "--setup-mlir", "--no-mlir", "--dry-run")
-        self.assertNotEqual(r_conflict.returncode, 0)
-        self.assertIn("--setup-mlir cannot be combined with --no-mlir", r_conflict.stderr)
+        # 2. Obsolete --setup-mlir / --mlir-target flags are rejected cleanly
+        for bad_flag in ("--setup-mlir", "--mlir-target=x86_avx512"):
+            r_bad = self._run_cli("configure", bad_flag, "--dry-run")
+            self.assertNotEqual(r_bad.returncode, 0)
 
     def test_subtractive_correctness_guards(self):
         from cp2k_dev_lib.configure_install import build_configure_plan, run_install
@@ -2406,8 +2366,8 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             _make_executable(self.bdir / "bin" / "cp2k.psmp", orig_exe)
 
 
-class TestMlirProvenanceAndAdvisories(unittest.TestCase):
-    """Astra LOW #1 (legacy MLIR metadata) + user-flag advisory diagnostics."""
+class TestProvenanceAndAdvisories(unittest.TestCase):
+    """Provenance metadata validation + user-flag advisory diagnostics."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -2416,60 +2376,33 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _build_dir(
-        self,
-        name: str,
-        with_mlir_artifact: bool,
-        *,
-        with_manifest: Optional[bool] = None,
-    ) -> Path:
-        bdir = self.root / name
-        (bdir / "mlir" / "ir").mkdir(parents=True)
-        (bdir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
-        if with_mlir_artifact:
-            (bdir / "mlir" / "ir" / "cp2k_mlir_kernels_abi.h").write_text("/* abi */\n", encoding="utf-8")
-            (bdir / "lib").mkdir(parents=True, exist_ok=True)
-            (bdir / "lib" / "libcp2k_mlir.a").write_text("stale\n", encoding="utf-8")
-        if with_manifest is not None:
-            (bdir / "build.ninja").write_text(
-                "build bin/cp2k.psmp: link lib/libcp2k_mlir.a\n"
-                if with_manifest
-                else "build bin/cp2k.psmp: link src/libcp2k.so\n",
-                encoding="utf-8",
-            )
-        return bdir
+    def test_comparability_reports_compiler_and_backend_diffs(self):
+        from cp2k_dev_lib.provenance_compare import evaluate_comparability
 
-    def test_mlir_enabled_legacy_vs_modern_caches(self):
-        from cp2k_dev_lib.provenance_compare import detect_mlir_enabled
-
-        # (a) legacy optional-MLIR build configured OFF
-        self.assertFalse(detect_mlir_enabled({"CP2K_USE_MLIR": "OFF"}))
-        self.assertFalse(
-            detect_mlir_enabled({"CP2K_USE_MLIR": "OFF"}, self._build_dir("legacy_off", False))
-        )
-        # (b) legacy ON -> OFF reconfigure: stale CP2K_MLIR_TARGET/OPT and stale files on disk
-        stale = {"CP2K_USE_MLIR": "OFF", "CP2K_MLIR_TARGET": "x86_avx512", "CP2K_MLIR_OPT": "opt"}
-        self.assertFalse(detect_mlir_enabled(stale, self._build_dir("legacy_on_off", False)))
-        self.assertFalse(
-            detect_mlir_enabled(
-                stale, self._build_dir("legacy_on_off_stale_files", True, with_manifest=False)
-            )
-        )
-        self.assertFalse(detect_mlir_enabled(stale))
-        # (c) modern mandatory-MLIR fresh build (no CP2K_USE_MLIR key at all)
-        modern = {"CP2K_MLIR_TARGET": "x86_avx512", "CP2K_MLIR_MCPU": ""}
-        self.assertTrue(detect_mlir_enabled(modern, self._build_dir("modern", True)))
-        self.assertTrue(detect_mlir_enabled(modern))
-        self.assertTrue(detect_mlir_enabled(modern, self._build_dir("modern_unbuilt", False)))
-        # (d) modern build reconfigured over a legacy OFF cache: built MLIR manifest is authoritative
-        self.assertTrue(
-            detect_mlir_enabled(
-                {"CP2K_USE_MLIR": "OFF", "CP2K_MLIR_TARGET": "x86_avx512"},
-                self._build_dir("modern_over_off", True, with_manifest=True),
-            )
-        )
-        # Empty/unknown cache stays conservative
-        self.assertFalse(detect_mlir_enabled({}))
+        pa = {
+            "profile": "vdw",
+            "level": "quick",
+            "measurement": {"repeats": 1, "warmup": 0, "wisdom": False},
+            "provenance": {
+                "input_sha256": "abc",
+                "build_type": "Release",
+                "compiler_cxx": "/usr/bin/g++",
+                "compiler_flags": {"c": "-O3", "cxx": "-O3", "fortran": "-O3"},
+                "cp2k_flags": ["fftw3", "libxc"],
+                "runtime_backend_env": {"CP2K_VDW_BATCH": "2"},
+                "host": "n1",
+                "cpu_model": "EPYC",
+                "mpiexec": "mpirun",
+            },
+        }
+        pb = json.loads(json.dumps(pa))
+        pb["provenance"]["compiler_flags"]["cxx"] = "-O2"
+        pb["provenance"]["runtime_backend_env"]["CP2K_VDW_BATCH"] = "1"
+        pts = [{"abs_delta_energy": 0.0}]
+        dims, warns = evaluate_comparability(pa, pb, pts)
+        self.assertEqual(dims["build_configuration"]["status"], "DIFFERENT")
+        self.assertEqual(dims["runtime_backend"]["status"], "DIFFERENT")
+        self.assertTrue(any("Compiler optimization" in w for w in warns))
 
     def test_runtime_thread_advisories(self):
         from cp2k_dev_lib.env_doctor import collect_runtime_advisories, parse_omp_stacksize_bytes
@@ -2519,7 +2452,6 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
             "CP2K_USE_ELPA": "ON",
             "CP2K_USE_LIBXSMM": "ON",
             "CP2K_USE_FFTW3": "ON",
-            "CP2K_MLIR_MCPU": "native",
             "CMAKE_C_COMPILER": "/usr/bin/gcc",
             "CMAKE_CXX_COMPILER": "/usr/bin/g++",
             "CMAKE_Fortran_COMPILER": "/usr/bin/gfortran",
@@ -2542,13 +2474,12 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
             "CP2K_USE_DLAF": "OFF",
             "CP2K_USE_LIBXSMM": "OFF",
             "CP2K_USE_FFTW3": "OFF",
-            "CP2K_MLIR_MCPU": "",
             "CMAKE_CXX_COMPILER": "/opt/intel/bin/icpx",
             "CMAKE_CXX_FLAGS": "-O2",
         }
         adv = collect_build_advisories(weak)
         for needle in ("CP2K_USE_ELPA=ON", "CP2K_USE_DLAF=ON", "CP2K_USE_LIBXSMM=ON",
-                       "CP2K_USE_FFTW3=ON", "CP2K_MLIR_MCPU=native", "icpx"):
+                       "CP2K_USE_FFTW3=ON", "icpx"):
             self.assertTrue(any(needle in a for a in adv), needle)
         # GNU Release builds get -march=native from CP2K itself; non-GNU with -march is fine
         self.assertFalse(any("gcc" in a or "gfortran" in a for a in adv))
@@ -2559,15 +2490,14 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
         )
         # Debug builds skip ISA hints
         self.assertFalse(
-            any("CP2K_MLIR_MCPU" in a for a in collect_build_advisories({**weak, "CMAKE_BUILD_TYPE": "Debug"}))
+            any("icpx" in a for a in collect_build_advisories({**weak, "CMAKE_BUILD_TYPE": "Debug"}))
         )
 
         bdir = self.root / "doctor_build"
         bdir.mkdir()
         (bdir / "CMakeCache.txt").write_text(
             "CMAKE_BUILD_TYPE:STRING=Release\nCP2K_USE_MPI:BOOL=ON\n"
-            "CP2K_USE_ELPA:BOOL=OFF\nCP2K_USE_FFTW3:BOOL=ON\n"
-            "CP2K_MLIR_MCPU:STRING=native\n",
+            "CP2K_USE_ELPA:BOOL=OFF\nCP2K_USE_FFTW3:BOOL=ON\n",
             encoding="utf-8",
         )
         env = {"PATH": os.environ.get("PATH", ""), "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2"}

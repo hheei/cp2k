@@ -5,12 +5,14 @@
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
 /*  8-Wide SIMD Primitive-Pair Batched Obara-Saika Core PPL Integral Engine   */
-/*  - Backed by AOT MLIR core_ppl_aux_tile8                                   */
+/*  - Backed by C++20 SIMD core_ppl_aux_tile8                                */
 /*  - Lock-free CachedEnvFlag (eliminates 50,000+ std::getenv calls/step)     */
 /*  - Stack workspace for mmax <= 6 (s/p/d + forces), explicit TLS fallback   */
 /*----------------------------------------------------------------------------*/
 #include "../common/cp2k_hpc_runtime.hpp"
+#include "../common/cp2k_simd_math.hpp"
 #include "core_os_tables.hpp"
+#include "core_ppl_aux.hpp"
 #include "cp2k_core_pp_c_api.h"
 
 #include <algorithm>
@@ -19,21 +21,20 @@
 #include <cstdint>
 #include <vector>
 
-#include "cp2k_mlir_kernels_abi.h"
-
 namespace {
 
+using cp2k::aobasis::core_ppl_aux_tile8;
 using cp2k::aobasis::DerivInfo;
 using cp2k::aobasis::FlatHrrStep;
 using cp2k::aobasis::FlatVrrStep;
+using cp2k::aobasis::kCorePplBatch;
 using cp2k::aobasis::kOsMaxL;
 using cp2k::aobasis::kOsMaxM;
 using cp2k::aobasis::ncoset;
 using cp2k::aobasis::os_tables;
 using cp2k::aobasis::OsTables;
 
-constexpr int kBatch = CP2K_MLIR_CORE_PPL_BATCH;
-static_assert(kBatch == 8);
+constexpr int kBatch = kCorePplBatch;
 constexpr double kPi = 3.141592653589793238462643383279502884197;
 
 /* 64-byte-aligned 8-wide primitive-pair value tile. Passing Vec8 by value into

@@ -10,14 +10,14 @@
 #define OT_LINALG_KERNELS_HPP
 
 #include "../common/cp2k_hpc_runtime.hpp"
+#include "../common/cp2k_simd_math.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-
-#include "cp2k_mlir_kernels_abi.h"
 
 extern "C" {
 /* Fortran-ABI BLAS / LAPACK */
@@ -267,6 +267,108 @@ inline double qs_ot_sinc_scalar(double x) noexcept {
                         y * (q5 +
                              y * (q6 +
                                   y * (q7 + y * (q8 + y * (q9 + y * q10))))))));
+}
+
+inline constexpr std::array<double, 10> kOtSincfSeriesCoeffs = []() consteval {
+  std::array<double, 10> c{};
+  c[0] = -1.0 / 6.0;
+  for (int m = 2; m <= 10; ++m)
+    c[m - 1] = -c[m - 2] / static_cast<double>((2 * m) * (2 * m + 1));
+  return c;
+}();
+
+[[gnu::always_inline]] inline double ot_sinc_eval(double u, double u2,
+                                                  double sin_u) noexcept {
+  const double poly = cp2k::math::sinc_taylor_u2(u2);
+  const bool u_gt = (u > 0.5);
+  const double den = cp2k::math::select_bits(u_gt, u, 0.5);
+  return cp2k::math::select_bits(u_gt, sin_u / den, poly);
+}
+
+[[gnu::always_inline]] inline double ot_sincf_small_eval(double x,
+                                                         double y) noexcept {
+  const bool x_pos = (x > 0.0);
+  const double den_x = cp2k::math::select_bits(x_pos, x, 1.0);
+  const double r = cp2k::math::select_bits(x_pos, y / den_x, 0.0);
+  const double onep_r = 1.0 + r;
+  const double den_1pr = cp2k::math::select_bits(onep_r != 0.0, onep_r, 1.0);
+  const double inv1pr = 1.0 / den_1pr;
+  const double x2 = x * x;
+
+  double rs = 1.0;
+  double rk = r;
+  double xp = 1.0;
+  double sa = 0.0;
+  for (int m = 0; m < 10; ++m) {
+    sa += kOtSincfSeriesCoeffs[m] * ((rs * xp) * (1.0 + rk));
+    if (m < 9) {
+      rs += rk;
+      rk *= r;
+      xp *= x2;
+    }
+  }
+  return sa * inv1pr;
+}
+
+/* Vectorizable zero-libm row kernel evaluating cosp_b(i, j) and sinp_b(i, j)
+ * matching mlir/schedule-library/generators/gen_ot_payloads.py (`ot_p2m_b_row`).
+ * All branch denominators use select_bits guards so equal eigenvalues, zeros,
+ * and SIMD masked/padded lanes never evaluate a zero division. */
+inline void ot_p2m_b_row(int64_t n, double si, double sinc_i, double sh_i,
+                         double ch_i, const double *__restrict__ sj_arr,
+                         const double *__restrict__ sinc_j_arr,
+                         const double *__restrict__ sh_j_arr,
+                         const double *__restrict__ ch_j_arr,
+                         double *__restrict__ cosp_out,
+                         double *__restrict__ sinp_out) noexcept {
+  for (int64_t j = 0; j < n; ++j) {
+    const double sj = sj_arr[j];
+    const double sinc_j = sinc_j_arr[j];
+    const double sh_j = sh_j_arr[j];
+    const double ch_j = ch_j_arr[j];
+
+    const bool i_ge_j = (si >= sj);
+    const double x = cp2k::math::select_bits(i_ge_j, si, sj);
+    const double y = cp2k::math::select_bits(i_ge_j, sj, si);
+    const double sx = cp2k::math::select_bits(i_ge_j, sinc_i, sinc_j);
+    const double sy = cp2k::math::select_bits(i_ge_j, sinc_j, sinc_i);
+
+    const double sum_xy = x + y;
+    const double dif_xy = x - y;
+    const double a_half = sum_xy * 0.5;
+    const double b_half = dif_xy * 0.5;
+    const double a2 = a_half * a_half;
+    const double b2 = b_half * b_half;
+
+    const double sh_ich_j = sh_i * ch_j;
+    const double ch_ish_j = ch_i * sh_j;
+    const double ch_ich_j = ch_i * ch_j;
+    const double sh_ish_j = sh_i * sh_j;
+    const double sin_a = sh_ich_j + ch_ish_j;
+    const double cos_a = ch_ich_j - sh_ish_j;
+    const double sin_b_signed = sh_ich_j - ch_ish_j;
+    const double sin_b = cp2k::math::select_bits(i_ge_j, sin_b_signed, -sin_b_signed);
+
+    const double sinc_a = ot_sinc_eval(a_half, a2, sin_a);
+    const double sinc_b = ot_sinc_eval(b_half, b2, sin_b);
+    cosp_out[j] = -0.5 * (sinc_b * sinc_a);
+
+    const double sinp_small = ot_sincf_small_eval(x, y);
+    const double prod_xy = sum_xy * dif_xy;
+    const double den_norm =
+        cp2k::math::select_bits(prod_xy > 0.025, prod_xy, 0.025);
+    const double sinp_norm = (sx - sy) / den_norm;
+
+    const double cos_b = cp2k::math::cos_taylor_u2(b2);
+    const double num_c = sinc_b * cos_a - sinc_a * cos_b;
+    const double p2xy = 2.0 * (x * y);
+    const double den_close = cp2k::math::select_bits(p2xy > 0.25, p2xy, 0.25);
+    const double sinp_close = num_c / den_close;
+
+    const double sinp_ge05 =
+        cp2k::math::select_bits(dif_xy > 0.1, sinp_norm, sinp_close);
+    sinp_out[j] = cp2k::math::select_bits(x >= 0.5, sinp_ge05, sinp_small);
+  }
 }
 
 /* cos/sin b-matrices for columns [j0, j1). Allocation-free: work must hold

@@ -53,7 +53,7 @@ if(NOT DEFINED CMAKE_CUDA_STANDARD)
 endif()
 
 if(NOT DEFINED CMAKE_CXX_STANDARD)
-  set(CMAKE_CXX_STANDARD 17)
+  set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
 endif()
 
@@ -1015,10 +1015,6 @@ if(CP2K_USE_TRIC)
   endif()
   add_subdirectory(plugins/tric)
 endif()
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mlir/CMakeLists.txt")
-  message(FATAL_ERROR "Mandatory MLIR AOT subsystem requires mlir/CMakeLists.txt.")
-endif()
-add_subdirectory(mlir)
 add_subdirectory(src)
 
 get_target_property(CP2K_LIBS cp2k_link_libs INTERFACE_LINK_LIBRARIES)
@@ -1255,14 +1251,6 @@ if(CP2K_USE_TRIC)
   message("  - TRIC\n"
           "    - Target: cp2k::tric (in-tree plugins/tric)\n")
 endif()
-if(CP2K_MLIR_MCPU)
-  set(_cp2k_mlir_mcpu_summary "${CP2K_MLIR_MCPU}")
-else()
-  set(_cp2k_mlir_mcpu_summary "portable")
-endif()
-message("  - MLIR (mandatory AOT)\n"
-        "    - Target: cp2k::mlir (in-tree mlir/)\n"
-        "    - Schedule Target: ${CP2K_MLIR_TARGET} (mcpu=${_cp2k_mlir_mcpu_summary})\n")
 
 message(
   "--------------------------------------------------------------------\n"

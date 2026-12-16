@@ -20,7 +20,7 @@
 #include "../common/grid_common.h"
 #include "../common/grid_library.h"
 #include "../common/grid_sphere_cache.h"
-#include "cp2k_mlir_grid.h"
+#include "grid_cpu_factorized.h"
 
 #define GRID_MAX_LP_OPTIMIZED 9
 
@@ -803,18 +803,19 @@ static inline void ortho_cxy_to_grid(
     const int64_t p0_off = (int64_t)kg1 * plane_stride;
     const int64_t p1_off = (int64_t)kg2 * plane_stride;
 #if (GRID_DO_COLLOCATE)
-    if (cp2k_mlir_grid_plane_col(lp, cxy, &pol[0][0][0], &pol[1][0][0], map[0],
-                                 map[1], sections[0], *sphere_bounds_iter,
-                                 jstart, cmax, 2 * cmax + 1, npts_local[0],
-                                 p0_off, p1_off, grid)) {
+    if (grid_cpu_factorized_plane_col(lp, cxy, &pol[0][0][0], &pol[1][0][0],
+                                      map[0], map[1], sections[0],
+                                      *sphere_bounds_iter, jstart, cmax,
+                                      2 * cmax + 1, npts_local[0], p0_off,
+                                      p1_off, grid)) {
       *sphere_bounds_iter += (1 - jstart);
       return;
     }
 #else
-    if (cp2k_mlir_grid_plane_int(lp, &pol[0][0][0], &pol[1][0][0], map[0],
-                                 map[1], sections[0], *sphere_bounds_iter,
-                                 jstart, cmax, 2 * cmax + 1, npts_local[0],
-                                 p0_off, p1_off, grid, cxy)) {
+    if (grid_cpu_factorized_plane_int(lp, &pol[0][0][0], &pol[1][0][0], map[0],
+                                      map[1], sections[0], *sphere_bounds_iter,
+                                      jstart, cmax, 2 * cmax + 1, npts_local[0],
+                                      p0_off, p1_off, grid, cxy)) {
       *sphere_bounds_iter += (1 - jstart);
       return;
     }
@@ -1040,8 +1041,9 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
 
 #if (GRID_DO_COLLOCATE)
     // collocate
-    if (!cp2k_mlir_grid_cxyz_to_cxy_col(lp, k1 + cmax, k2 + cmax, 2 * cmax + 1,
-                                        &pol[2][0][0], cxyz, cxy)) {
+    if (!grid_cpu_factorized_cxyz_to_cxy_col(lp, k1 + cmax, k2 + cmax,
+                                             2 * cmax + 1, &pol[2][0][0], cxyz,
+                                             cxy)) {
       memset(cxy, 0, cxy_size * sizeof(double));
       ortho_cxyz_to_cxy(lp, k1, k2, cmax, pol, cxyz, cxy);
     }
@@ -1054,8 +1056,9 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
     memset(cxy, 0, cxy_size * sizeof(double));
     ortho_cxy_to_grid(lp, kg1, kg2, cmax, pol, map, sections, npts_local,
                       sphere_bounds_iter, cxy, grid);
-    if (!cp2k_mlir_grid_cxy_to_cxyz_int(lp, k1 + cmax, k2 + cmax, 2 * cmax + 1,
-                                        &pol[2][0][0], cxy, cxyz))
+    if (!grid_cpu_factorized_cxy_to_cxyz_int(lp, k1 + cmax, k2 + cmax,
+                                             2 * cmax + 1, &pol[2][0][0], cxy,
+                                             cxyz))
       ortho_cxyz_to_cxy(lp, k1, k2, cmax, pol, cxyz, cxy);
 #endif
   }
@@ -2142,13 +2145,13 @@ static inline void cab_to_cxyz(const int la_max, const int la_min,
                                GRID_CONST_WHEN_INTEGRATE double *cxyz) {
 
 #if (GRID_DO_COLLOCATE)
-  if (cp2k_mlir_grid_cab_to_cxyz(la_max, la_min, lb_max, lb_min, prefactor, ra,
-                                 rb, rp, cab, cxyz)) {
+  if (grid_cpu_factorized_cab_to_cxyz(la_max, la_min, lb_max, lb_min, prefactor,
+                                      ra, rb, rp, cab, cxyz)) {
     return;
   }
 #else
-  if (cp2k_mlir_grid_cxyz_to_cab(la_max, la_min, lb_max, lb_min, prefactor, ra,
-                                 rb, rp, cab, cxyz)) {
+  if (grid_cpu_factorized_cxyz_to_cab(la_max, la_min, lb_max, lb_min, prefactor,
+                                      ra, rb, rp, cab, cxyz)) {
     return;
   }
 #endif

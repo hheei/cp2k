@@ -7,7 +7,6 @@
 /*  Runtime Diagnostics & Accelerated Workspace Memory Summary Formatter      */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_hpc_runtime.hpp"
-#include "cp2k_mlir_kernels_abi.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -83,6 +82,20 @@ private:
   int pos_ = 0;
 };
 
+constexpr const char *detect_simd_isa() noexcept {
+#if defined(__AVX512F__)
+  return "x86_avx512";
+#elif defined(__AVX2__)
+  return "x86_avx2";
+#elif defined(__ARM_FEATURE_SVE)
+  return "arm_sve";
+#elif defined(__ARM_NEON)
+  return "aarch64_neon";
+#else
+  return "portable";
+#endif
+}
+
 /* Rank-0 startup hints for user-controlled runtime settings that silently cost
  * performance. Evaluated once at startup and written to the CP2K output unit
  * only (never stderr, never on hot paths). */
@@ -92,7 +105,7 @@ void append_runtime_advice(StrBuf &out, int mpi_ranks,
     for (const char *var : {"OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"}) {
       const int nblas = cp2k::hpc::parse_env_int(var, 0);
       if (nblas > 1) {
-        out.appendf("MLIR| Advice: %s=%d with MPI=%d x OMP=%d oversubscribes "
+        out.appendf("C++20| Advice: %s=%d with MPI=%d x OMP=%d oversubscribes "
                     "cores; set %s=1\n",
                     var, nblas, mpi_ranks, omp_threads, var);
       }
@@ -101,7 +114,7 @@ void append_runtime_advice(StrBuf &out, int mpi_ranks,
   if (omp_threads > 1) {
     const char *bind = std::getenv("OMP_PROC_BIND");
     if (bind == nullptr || bind[0] == '\0') {
-      out.appendf("MLIR| Advice: OMP_PROC_BIND unset with OMP=%d; set "
+      out.appendf("C++20| Advice: OMP_PROC_BIND unset with OMP=%d; set "
                   "OMP_PROC_BIND=close OMP_PLACES=cores\n",
                   omp_threads);
     }
@@ -122,24 +135,22 @@ int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
 
   char grid_desc[32];
   if (grid_mode != 0)
-    std::snprintf(grid_desc, sizeof(grid_desc), "MLIR (mode=%d)", grid_mode);
+    std::snprintf(grid_desc, sizeof(grid_desc), "C++20 (mode=%d)", grid_mode);
   else
     std::snprintf(grid_desc, sizeof(grid_desc), "fallback (CP2K)");
 
   char vdw_desc[32];
-  std::snprintf(vdw_desc, sizeof(vdw_desc), "MLIR (batch=%d)", vdw_batch);
+  std::snprintf(vdw_desc, sizeof(vdw_desc), "C++20 (batch=%d)", vdw_batch);
 
-  out.appendf("MLIR| Accelerated Subsystems (target=%s, mcpu=%s, MPI=%d, "
-              "OMP=%d)\n",
-              CP2K_MLIR_COMPILED_TARGET, CP2K_MLIR_COMPILED_MCPU, mpi_ranks,
-              omp_threads);
-  out.appendf("MLIR|   Grid     : %-20s  XC       : %s\n", grid_desc,
-              "MLIR (PBE + LibXC)");
-  out.appendf("MLIR|   PW/FFT   : %-20s  vdW      : %s\n",
+  out.appendf("C++20| Accelerated Subsystems (isa=%s, MPI=%d, OMP=%d)\n",
+              detect_simd_isa(), mpi_ranks, omp_threads);
+  out.appendf("C++20|   Grid     : %-20s  XC       : %s\n", grid_desc,
+              "C++20 (PBE + LibXC)");
+  out.appendf("C++20|   PW/FFT   : %-20s  vdW      : %s\n",
               "Half-Z + Ray-XC", vdw_desc);
-  out.appendf("MLIR|   OT       : %-20s  Core PP  : %s\n",
+  out.appendf("C++20|   OT       : %-20s  Core PP  : %s\n",
               dm_res ? "1D row-slab" : "1D row-slab (DBCSR DM)",
-              "C++20 Vec8 / MLIR");
+              "C++20 Vec8");
   append_runtime_advice(out, mpi_ranks, omp_threads);
   return out.length();
 }
@@ -174,14 +185,14 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
   StrBuf out(buf, buf_len);
 
   if (want_diag) {
-    out.appendf("MLIR| Runtime Dispatch & Fallback Diagnostics (rank 0)\n");
+    out.appendf("C++20| Runtime Dispatch & Fallback Diagnostics (rank 0)\n");
 
     const uint64_t gmc_a = d.grid_mc_accel.load(std::memory_order_relaxed);
     const uint64_t gmc_fb = d.grid_mc_fb_l.load(std::memory_order_relaxed);
     const uint64_t gmc_tot = gmc_a + gmc_fb;
     if (gmc_tot > 0) {
       const double pct = 100.0 * static_cast<double>(gmc_a) / gmc_tot;
-      out.appendf("MLIR|   Grid move_cnt  : %5.1f%% accel (%llu/%llu)", pct,
+      out.appendf("C++20|   Grid move_cnt  : %5.1f%% accel (%llu/%llu)", pct,
                   static_cast<unsigned long long>(gmc_a),
                   static_cast<unsigned long long>(gmc_tot));
       if (gmc_fb > 0) {
@@ -198,7 +209,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t gc_tot = gc_a + gc_lp + gc_dis;
     if (gc_tot > 0) {
       const double pct = 100.0 * static_cast<double>(gc_a) / gc_tot;
-      out.appendf("MLIR|   Grid collocate : %5.1f%% accel (%llu/%llu)", pct,
+      out.appendf("C++20|   Grid collocate : %5.1f%% accel (%llu/%llu)", pct,
                   static_cast<unsigned long long>(gc_a),
                   static_cast<unsigned long long>(gc_tot));
       if (gc_lp > 0 || gc_dis > 0) {
@@ -216,7 +227,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t gi_tot = gi_a + gi_lp + gi_dis;
     if (gi_tot > 0) {
       const double pct = 100.0 * static_cast<double>(gi_a) / gi_tot;
-      out.appendf("MLIR|   Grid integrate : %5.1f%% accel (%llu/%llu)", pct,
+      out.appendf("C++20|   Grid integrate : %5.1f%% accel (%llu/%llu)", pct,
                   static_cast<unsigned long long>(gi_a),
                   static_cast<unsigned long long>(gi_tot));
       if (gi_lp > 0 || gi_dis > 0) {
@@ -231,7 +242,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t pw_f = d.pw_full_calls.load(std::memory_order_relaxed);
     const uint64_t pw_rx = d.pw_ray_xc_calls.load(std::memory_order_relaxed);
     if (pw_h + pw_f + pw_rx > 0) {
-      out.appendf("MLIR|   PW/FFT         : half-Z=%llu  full-Z=%llu  "
+      out.appendf("C++20|   PW/FFT         : half-Z=%llu  full-Z=%llu  "
                   "ray-XC=%llu\n",
                   static_cast<unsigned long long>(pw_h),
                   static_cast<unsigned long long>(pw_f),
@@ -242,7 +253,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t ot_q =
         d.ot_diis_qr_fallbacks.load(std::memory_order_relaxed);
     if (ot_p + ot_q > 0) {
-      out.appendf("MLIR|   OT solvers     : Pulay-DIIS=%llu  QR-DIIS-fb=%llu\n",
+      out.appendf("C++20|   OT solvers     : Pulay-DIIS=%llu  QR-DIIS-fb=%llu\n",
                   static_cast<unsigned long long>(ot_p),
                   static_cast<unsigned long long>(ot_q));
     }
@@ -254,7 +265,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t cp_l = d.core_ppl_calls.load(std::memory_order_relaxed);
     const uint64_t cp_n = d.core_ppnl_calls.load(std::memory_order_relaxed);
     if (xc_p + xc_l + vw_e + vw_q + cp_l + cp_n > 0) {
-      out.appendf("MLIR|   Kernels        : PBE=%llu  LibXC=%llu  vdW-E=%llu  "
+      out.appendf("C++20|   Kernels        : PBE=%llu  LibXC=%llu  vdW-E=%llu  "
                   "vdW-q0=%llu  PPL=%llu  PPNL=%llu\n",
                   static_cast<unsigned long long>(xc_p),
                   static_cast<unsigned long long>(xc_l),
@@ -277,30 +288,30 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const double r0_rss_pk = rank0_bytes[2] * kInvMiB;
     const double r0_rss_cur = rank0_bytes[3] * kInvMiB;
 
-    out.appendf("MLIR| Memory Accounting (tracked C++/MLIR workspaces are a "
+    out.appendf("C++20| Memory Accounting (tracked C++20 workspaces are a "
                 "subset of OS process RSS)\n");
-    out.appendf("MLIR|   Rank 0 tracked workspace : peak=%8.2f MiB  "
+    out.appendf("C++20|   Rank 0 tracked workspace : peak=%8.2f MiB  "
                 "(live=%7.2f MiB)\n",
                 r0_ws_pk, r0_ws_cur);
     if (r0_rss_pk > 0.0 || r0_rss_cur > 0.0) {
       if (r0_rss_cur > 0.0) {
-        out.appendf("MLIR|   Rank 0 process RSS (OS)  : peak=%8.2f MiB  "
+        out.appendf("C++20|   Rank 0 process RSS (OS)  : peak=%8.2f MiB  "
                     "(cur =%7.2f MiB)\n",
                     r0_rss_pk, r0_rss_cur);
       } else {
-        out.appendf("MLIR|   Rank 0 process RSS (OS)  : peak=%8.2f MiB\n",
+        out.appendf("C++20|   Rank 0 process RSS (OS)  : peak=%8.2f MiB\n",
                     r0_rss_pk);
       }
     }
     if (mpi_ranks > 1 && min_bytes && max_bytes && sum_bytes) {
       const double inv_n = 1.0 / static_cast<double>(mpi_ranks);
-      out.appendf("MLIR|   All ranks (%d) ws peak   : min=%7.2f  avg=%7.2f  "
+      out.appendf("C++20|   All ranks (%d) ws peak   : min=%7.2f  avg=%7.2f  "
                   "max=%7.2f  sum=%8.2f MiB\n",
                   mpi_ranks, min_bytes[0] * kInvMiB,
                   sum_bytes[0] * inv_n * kInvMiB, max_bytes[0] * kInvMiB,
                   sum_bytes[0] * kInvMiB);
       if (max_bytes[2] > 0.0) {
-        out.appendf("MLIR|   All ranks (%d) OS RSS pk : min=%7.2f  avg=%7.2f  "
+        out.appendf("C++20|   All ranks (%d) OS RSS pk : min=%7.2f  avg=%7.2f  "
                     "max=%7.2f  sum=%8.2f MiB\n",
                     mpi_ranks, min_bytes[2] * kInvMiB,
                     sum_bytes[2] * inv_n * kInvMiB, max_bytes[2] * kInvMiB,
@@ -313,11 +324,11 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
       if (pk <= 0)
         continue;
       if (!printed_header) {
-        out.appendf("MLIR|   Rank 0 workspace breakdown:\n");
+        out.appendf("C++20|   Rank 0 workspace breakdown:\n");
         printed_header = true;
       }
       const int64_t cur = d.mem_cur[i].load(std::memory_order_relaxed);
-      out.appendf("MLIR|     %-18s : peak=%8.2f MiB  (live=%7.2f MiB)\n",
+      out.appendf("C++20|     %-18s : peak=%8.2f MiB  (live=%7.2f MiB)\n",
                   cp2k::hpc::mem_tag_name(static_cast<cp2k::hpc::MemTag>(i)),
                   static_cast<double>(pk) * kInvMiB,
                   static_cast<double>(cur) * kInvMiB);
