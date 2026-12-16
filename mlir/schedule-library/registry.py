@@ -50,6 +50,7 @@ class PayloadSpec:
     builder_fn: Optional[str] = None
     target_aware: bool = False
     uses_math_ops: bool = False
+    extra_deps: Tuple[str, ...] = ()
     integrated_path: Optional[str] = None
     integrated_targets: Tuple[str, ...] = ()
     scientific_validation: str = "codegen_fixture_only"
@@ -142,6 +143,7 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         generator="gen_pbe_payloads", builder_fn="build_xc_pbe_kernels",
         target_aware=True,
         uses_math_ops=True,
+        extra_deps=("generators/gen_xc_payloads.py",),
         integrated_path="src/xc/xc_pbe_driver.cpp (CP2K_MLIR_XC)",
         integrated_targets=("cpu",),
         scientific_validation="standalone_and_cp2k_regtests",
@@ -255,6 +257,8 @@ def payload_deps(spec: PayloadSpec) -> List[Path]:
         deps.append(spec.generator_path)
     elif spec.fixture_path is not None:
         deps.append(spec.fixture_path)
+    for rel in spec.extra_deps:
+        deps.append(LIB_DIR / rel)
     return deps
 
 

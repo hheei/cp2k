@@ -74,6 +74,14 @@ inline int omp_max_threads() noexcept {
 #endif
 }
 
+inline int omp_thread_num() noexcept {
+#ifdef _OPENMP
+  return omp_get_thread_num();
+#else
+  return 0;
+#endif
+}
+
 inline std::pair<int64_t, int64_t> chunk_bounds(int64_t n, int tid,
                                                 int nthr) noexcept {
   const int64_t q = n / nthr;

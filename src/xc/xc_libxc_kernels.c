@@ -25,8 +25,10 @@
 
 #include <float.h>
 #include <math.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__LIBXC)
@@ -188,6 +190,51 @@ static void xc_gga_fallback_cb(const void *func_ptr, size_t np,
   xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,
                  vsigma);
 }
+
+/* Process-lifetime cache of verified default LibXC 7.0.0 {12, 171} pairs
+ * (index 0 = unpol, 1 = pol). Initialized once via pthread_once and released
+ * via atexit so availability checks and fused SCF calls avoid redundant
+ * LibXC alloc/init/check/destroy cycles with zero leaks under ASan/LSan. */
+typedef struct {
+  void *lda;
+  void *gga;
+  int checked_ok;
+} cp2k_libxc_pair_t;
+
+static cp2k_libxc_pair_t g_libxc_pairs[2] = {{NULL, NULL, 0}, {NULL, NULL, 0}};
+static pthread_once_t g_libxc_pair_once = PTHREAD_ONCE_INIT;
+
+static void cp2k_libxc_pair_cleanup(void) {
+  for (int s = 0; s < 2; ++s) {
+    cp2k_libxc_destroy(g_libxc_pairs[s].lda);
+    cp2k_libxc_destroy(g_libxc_pairs[s].gga);
+    g_libxc_pairs[s].lda = NULL;
+    g_libxc_pairs[s].gga = NULL;
+    g_libxc_pairs[s].checked_ok = 0;
+  }
+}
+
+static void cp2k_libxc_pair_init(void) {
+  const int nspins[2] = {XC_UNPOLARIZED, XC_POLARIZED};
+  for (int s = 0; s < 2; ++s) {
+    void *f_lda = cp2k_libxc_create_checked_common(12, nspins[s]);
+    void *f_gga = cp2k_libxc_create_checked_common(171, nspins[s]);
+    if (f_lda != NULL && f_gga != NULL) {
+      g_libxc_pairs[s].lda = f_lda;
+      g_libxc_pairs[s].gga = f_gga;
+      g_libxc_pairs[s].checked_ok = 1;
+    } else {
+      cp2k_libxc_destroy(f_lda);
+      cp2k_libxc_destroy(f_gga);
+    }
+  }
+  atexit(cp2k_libxc_pair_cleanup);
+}
+
+static const cp2k_libxc_pair_t *cp2k_libxc_get_checked_pair(const int is_pol) {
+  pthread_once(&g_libxc_pair_once, cp2k_libxc_pair_init);
+  return &g_libxc_pairs[is_pol ? 1 : 0];
+}
 #endif
 
 #else
@@ -340,13 +387,7 @@ int cp2k_libxc_fused_optb86b_pw92_available(const int is_pol) {
 #if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
   if (!cp2k_mlir_xc_fused_is_enabled())
     return 0;
-  const int nspin = is_pol ? XC_POLARIZED : XC_UNPOLARIZED;
-  void *f_lda = cp2k_libxc_create_checked_common(12, nspin);
-  void *f_gga = cp2k_libxc_create_checked_common(171, nspin);
-  const int ok = (f_lda != NULL && f_gga != NULL) ? 1 : 0;
-  cp2k_libxc_destroy(f_lda);
-  cp2k_libxc_destroy(f_gga);
-  return ok;
+  return cp2k_libxc_get_checked_pair(is_pol)->checked_ok;
 #else
   (void)is_pol;
   return 0;
@@ -362,14 +403,16 @@ void cp2k_libxc_fused_optb86b_pw92_unpol(
     double *vxc, double *f_tot, const int32_t want_drho_tot, double *tot_x,
     double *tot_y, double *tot_z, double *exc_out) {
 #if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
-  void *f_lda = cp2k_libxc_create_checked_common(12, XC_UNPOLARIZED);
-  void *f_gga = cp2k_libxc_create_checked_common(171, XC_UNPOLARIZED);
+  const cp2k_libxc_pair_t *pair = cp2k_libxc_get_checked_pair(0);
+  if (!pair->checked_ok) {
+    if (exc_out)
+      *exc_out = 0.0;
+    return;
+  }
   cp2k_mlir_xc_fused_optb86b_pw92_unpol(
-      f_lda, f_gga, n, rho_cutoff, drho_cutoff, rho, drx, dry, drz, vxc, f_tot,
-      want_drho_tot, tot_x, tot_y, tot_z, exc_out, xc_lda_fallback_cb,
+      pair->lda, pair->gga, n, rho_cutoff, drho_cutoff, rho, drx, dry, drz, vxc,
+      f_tot, want_drho_tot, tot_x, tot_y, tot_z, exc_out, xc_lda_fallback_cb,
       xc_gga_fallback_cb);
-  cp2k_libxc_destroy(f_lda);
-  cp2k_libxc_destroy(f_gga);
 #else
   (void)n;
   (void)rho_cutoff;
@@ -399,14 +442,16 @@ void cp2k_libxc_fused_optb86b_pw92_pol(
     double *vxb, const int32_t want_drho_tot, double *tot_x, double *tot_y,
     double *tot_z, double *exc_out) {
 #if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
-  void *f_lda = cp2k_libxc_create_checked_common(12, XC_POLARIZED);
-  void *f_gga = cp2k_libxc_create_checked_common(171, XC_POLARIZED);
+  const cp2k_libxc_pair_t *pair = cp2k_libxc_get_checked_pair(1);
+  if (!pair->checked_ok) {
+    if (exc_out)
+      *exc_out = 0.0;
+    return;
+  }
   cp2k_mlir_xc_fused_optb86b_pw92_pol(
-      f_lda, f_gga, n, rho_cutoff, drho_cutoff, rhoa, rhob, dra_x, dra_y, dra_z,
-      drb_x, drb_y, drb_z, vxa, vxb, want_drho_tot, tot_x, tot_y, tot_z,
-      exc_out, xc_lda_fallback_cb, xc_gga_fallback_cb);
-  cp2k_libxc_destroy(f_lda);
-  cp2k_libxc_destroy(f_gga);
+      pair->lda, pair->gga, n, rho_cutoff, drho_cutoff, rhoa, rhob, dra_x,
+      dra_y, dra_z, drb_x, drb_y, drb_z, vxa, vxb, want_drho_tot, tot_x, tot_y,
+      tot_z, exc_out, xc_lda_fallback_cb, xc_gga_fallback_cb);
 #else
   (void)n;
   (void)rho_cutoff;

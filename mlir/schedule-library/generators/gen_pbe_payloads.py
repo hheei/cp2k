@@ -43,32 +43,25 @@ from mlir_ir import (
 from mlir_math_ops import ScalarMathBuilder
 from registry import TILE
 from schedules import TARGETS, TargetSpec
+from gen_xc_payloads import (
+    CBRT2,
+    PI,
+    PW92_0,
+    PW92_INV_FZ20_EXACT,
+    compute_rs_terms,
+    pw92_channel,
+    pw92_pol_channels,
+    pw92_pol_spin_interp,
+)
 
 # ---------------------------------------------------------------------------
-# PBE / PW92 Physical Constants (matching src/xc/xc_pbe.F)
+# PBE Physical Constants (matching src/xc/xc_pbe.F)
 # ---------------------------------------------------------------------------
-PI = 3.141592653589793238462643383279502884197
 INV_PI = 1.0 / PI
 GAMMA_VAR = (1.0 - math.log(2.0)) / (PI * PI)
 INV_GAMMA = 1.0 / GAMMA_VAR
-C_RS = (3.0 / (4.0 * PI)) ** (1.0 / 3.0)
 C_KF = (3.0 * PI * PI) ** (1.0 / 3.0)
-CBRT2 = 2.0 ** (1.0 / 3.0)
 EPS_CLAMP = 2.2204460492503131e-16 * 1.0e4  # Fortran EPSILON(0.0_dp) * 1.e4_dp
-
-# Perdew-Wang 92 LDA correlation parameters: (A, alpha_1, beta_1, beta_2, beta_3, beta_4)
-PW92_0 = (0.031091, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)   # unpolarized ec0
-PW92_1 = (0.015545, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)  # polarized ec1
-PW92_A = (0.016887, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)  # spin stiffness alpha_c
-
-
-@dataclass(frozen=True)
-class _RsTerms:
-    rs: ir.Value
-    rs_half: ir.Value
-    inv_rsh: Optional[ir.Value]
-    rs_32: ir.Value
-    rs_sq: ir.Value
 
 
 @dataclass(frozen=True)
@@ -89,54 +82,8 @@ class _PbeCorrResult:
 
 
 # ---------------------------------------------------------------------------
-# Shared Mathematical Building Blocks (RKS + UKS, d0 + d1)
+# Shared PBE Mathematical Building Blocks (RKS + UKS, d0 + d1)
 # ---------------------------------------------------------------------------
-def _compute_rs_terms(b: ScalarMathBuilder, inv_r13: ir.Value, *, need_deriv: bool) -> _RsTerms:
-    rs = b.mul(b.fc(C_RS), inv_r13)
-    rs_half = b.sqrt(rs)
-    inv_rsh = b.div(b.fc(1.0), rs_half) if need_deriv else None
-    rs_32 = b.mul(rs_half, rs)
-    rs_sq = b.mul(rs, rs)
-    return _RsTerms(rs=rs, rs_half=rs_half, inv_rsh=inv_rsh, rs_32=rs_32, rs_sq=rs_sq)
-
-
-def _pw92_channel(
-    b: ScalarMathBuilder,
-    rs_t: _RsTerms,
-    params: Tuple[float, float, float, float, float, float],
-    sign: float,
-    *,
-    need_deriv: bool,
-) -> Tuple[ir.Value, Optional[ir.Value]]:
-    """Compute PW92 g(rs) = sign * 2*A*(1 + a1*rs)*ln(1 + 1/(2*A*Q(rs))) and optional dg/drs."""
-    a_i, a1_i, b1_i, b2_i, b3_i, b4_i = params
-    gp = b.fma(
-        b.fc(b4_i),
-        rs_t.rs_sq,
-        b.fma(b.fc(b3_i), rs_t.rs_32, b.fma(b.fc(b2_i), rs_t.rs, b.mul(b.fc(b1_i), rs_t.rs_half))),
-    )
-    inv_gp = b.div(b.fc(1.0), gp)
-    u_pw = b.mul(b.fc(0.5 / a_i), inv_gp)
-    lg = b.log1p_f64(u_pw)
-    t_lin = b.fma(b.fc(a1_i), rs_t.rs, b.fc(1.0))
-    val = b.mul(b.mul(b.fc(sign * 2.0 * a_i), t_lin), lg)
-    if not need_deriv:
-        return val, None
-
-    assert rs_t.inv_rsh is not None
-    dgp = b.fma(
-        b.fc(2.0 * b4_i),
-        rs_t.rs,
-        b.fma(b.fc(1.5 * b3_i), rs_t.rs_half, b.fma(b.fc(0.5 * b1_i), rs_t.inv_rsh, b.fc(b2_i))),
-    )
-    inv_gp2 = b.mul(inv_gp, inv_gp)
-    arg = b.add(b.fc(1.0), u_pw)
-    term_q = b.div(b.mul(b.mul(t_lin, inv_gp2), dgp), arg)
-    term_l = b.mul(b.fc(2.0 * a_i * a1_i), lg)
-    dval_drs = b.sub(term_l, term_q) if sign > 0.0 else b.sub(term_q, term_l)
-    return val, dval_drs
-
-
 def _pbe_corr_enhancement(
     b: ScalarMathBuilder,
     ec_unif: ir.Value,
@@ -275,8 +222,8 @@ def _emit_pbe_lda_tile(*, need_deriv: bool) -> None:
                 inv_r = b.div(b.fc(1.0), r)
                 inv_r13 = b.div(b.fc(1.0), r13)
 
-                rs_t = _compute_rs_terms(b, inv_r13, need_deriv=False)
-                ec0, _ = _pw92_channel(b, rs_t, PW92_0, -1.0, need_deriv=False)
+                rs_t = compute_rs_terms(b, inv_r13, need_deriv=False)
+                ec0, _ = pw92_channel(b, rs_t, PW92_0, -1.0, need_deriv=False)
 
                 kf = b.mul(b.fc(C_KF), r13)
                 ks = b.mul(b.fc(2.0), b.sqrt(b.mul(kf, b.fc(INV_PI))))
@@ -302,8 +249,8 @@ def _emit_pbe_lda_tile(*, need_deriv: bool) -> None:
             inv_r = b.div(b.fc(1.0), r)
             inv_r13 = b.div(b.fc(1.0), r13)
 
-            rs_t = _compute_rs_terms(b, inv_r13, need_deriv=True)
-            ec0, dec0_drs = _pw92_channel(b, rs_t, PW92_0, -1.0, need_deriv=True)
+            rs_t = compute_rs_terms(b, inv_r13, need_deriv=True)
+            ec0, dec0_drs = pw92_channel(b, rs_t, PW92_0, -1.0, need_deriv=True)
 
             kf = b.mul(b.fc(C_KF), r13)
             ks = b.mul(b.fc(2.0), b.sqrt(b.mul(kf, b.fc(INV_PI))))
@@ -352,8 +299,6 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool, is_gpu: bool = False) -> None:
     n_out = 6 if need_deriv else 1
     tag = "d1" if need_deriv else "d0"
     args = [(t, na)] * 5 + [f64()] * 6 + [(t, wna)] * n_out
-    f_denom_inv = 1.0 / (2.0 * CBRT2 - 2.0)
-    c_fpp0_inv = (9.0 / 8.0) / f_denom_inv
 
     with emit_func(
         f"xc_pbe_lsd_{tag}_tile{TILE}",
@@ -380,17 +325,7 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool, is_gpu: bool = False) -> None:
         # Stage 1: PW92 uniform channels (ec0, ec1, alc [+ derivs] + r13)
         def _stage1_pw(rhoa, rhob, *_outs):
             _, ra, rb = _sanitize_ab(rhoa, rhob)
-            r = b.add(ra, rb)
-            r13 = b.cbrt_pos(r)
-            inv_r13 = b.div(b.fc(1.0), r13)
-            rs_t = _compute_rs_terms(b, inv_r13, need_deriv=need_deriv)
-            ec0, dec0_drs = _pw92_channel(b, rs_t, PW92_0, -1.0, need_deriv=need_deriv)
-            ec1, dec1_drs = _pw92_channel(b, rs_t, PW92_1, -1.0, need_deriv=need_deriv)
-            alc, dalc_drs = _pw92_channel(b, rs_t, PW92_A, 1.0, need_deriv=need_deriv)
-            if not need_deriv:
-                return [r13, ec0, ec1, alc]
-            assert dec0_drs is not None and dec1_drs is not None and dalc_drs is not None
-            return [r13, ec0, dec0_drs, ec1, dec1_drs, alc, dalc_drs]
+            return pw92_pol_channels(b, ra, rb, need_deriv=need_deriv)
 
         # Stage 2: PW92 spin-interp + PBE correlation H -> accumulate into outs & save ra13, rb13
         def _stage2_corr(*vals: ir.Value) -> List[ir.Value]:
@@ -406,45 +341,14 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool, is_gpu: bool = False) -> None:
             active, ra, rb = _sanitize_ab(rhoa, rhob)
             ndt = b.select(active, ndrho, b.fc(0.0))
             one = b.fc(1.0)
-            r = b.add(ra, rb)
-            inv_r = b.div(one, r)
-            inv_r13 = b.div(one, r13)
-            chi = b.mul(b.sub(ra, rb), inv_r)
-            ra13 = b.cbrt_pos(ra)
-            rb13 = b.cbrt_pos(rb)
-
-            op_chi = b.mul(b.mul(b.fc(2.0), ra), inv_r)
-            om_chi = b.mul(b.mul(b.fc(2.0), rb), inv_r)
-            t71 = b.mul(b.fc(CBRT2), b.mul(ra13, inv_r13))
-            t74 = b.mul(b.fc(CBRT2), b.mul(rb13, inv_r13))
-
-            a2 = b.mul(t71, t71)
-            b2 = b.mul(t74, t74)
-            ab = b.mul(t71, t74)
-            d1 = b.add(b.add(a2, ab), b2)
-            d2 = b.mul(b.add(b.add(a2, t71), one), b.add(b.add(b2, t74), one))
-            d12 = b.mul(d1, d2)
-            if need_deriv:
-                three_ab = b.mul(b.fc(3.0), ab)
-                inv_all = b.div(one, b.mul(d12, three_ab))
-                inv_d1d2 = b.mul(three_ab, inv_all)
-                inv_3ab = b.mul(d12, inv_all)
-            else:
-                inv_d1d2 = b.div(one, d12)
-                inv_3ab = None
-            chi2 = b.mul(chi, chi)
-            chi4 = b.mul(chi2, chi2)
-            f_mid = b.fma(ab, b.add(b.add(ab, b.add(t71, t74)), one), b.add(a2, b2))
-            f_spin = b.mul(b.mul(b.fc(2.0 * f_denom_inv), chi2), b.mul(f_mid, inv_d1d2))
-            om_chi4 = b.mul(b.mul(op_chi, om_chi), b.add(one, chi2))
-            diff_ec = b.sub(ec1, ec0)
-            ec_unif = b.fma(
-                b.mul(diff_ec, f_spin),
-                chi4,
-                b.fma(b.mul(b.mul(alc, f_spin), b.fc(c_fpp0_inv)), om_chi4, ec0),
+            sp = pw92_pol_spin_interp(
+                b, ra, rb, r13, ec0, ec1, alc,
+                inv_fz20=PW92_INV_FZ20_EXACT,
+                dec0_drs=dec0_drs, dec1_drs=dec1_drs, dalc_drs=dalc_drs,
+                need_deriv=need_deriv, need_inv_3ab=need_deriv,
             )
 
-            phi = b.mul(b.fc(0.5), b.add(a2, b2))
+            phi = b.mul(b.fc(0.5), b.add(sp.a2, sp.b2))
             phi2 = b.mul(phi, phi)
             phi3 = b.mul(phi2, phi)
             inv_phi = b.div(one, phi)
@@ -454,55 +358,37 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool, is_gpu: bool = False) -> None:
             kf = b.mul(b.fc(C_KF), r13)
             ks = b.mul(b.fc(2.0), b.sqrt(b.mul(kf, b.fc(INV_PI))))
             inv_ks = b.div(one, ks)
-            t_nd = b.mul(b.mul(b.fc(0.5), inv_phi), b.mul(inv_ks, inv_r))
+            t_nd = b.mul(b.mul(b.fc(0.5), inv_phi), b.mul(inv_ks, sp.inv_r))
             t_val = b.mul(ndt, t_nd)
 
             corr = _pbe_corr_enhancement(
-                b, ec_unif, t_val, beta, phi_terms=phi_t, need_deriv=need_deriv
+                b, sp.ec, t_val, beta, phi_terms=phi_t, need_deriv=need_deriv
             )
-            out_e0 = b.add(oe[0], b.select(active, b.mul(scale_ec, b.mul(r, corr.ec_gga)), b.fc(0.0)))
+            out_e0 = b.add(oe[0], b.select(active, b.mul(scale_ec, b.mul(sp.r, corr.ec_gga)), b.fc(0.0)))
             if not need_deriv:
-                return [out_e0, ra13, rb13]
+                return [out_e0, sp.ra13, sp.rb13]
 
-            assert dec0_drs is not None and dec1_drs is not None and dalc_drs is not None
+            assert sp.rs is not None and sp.dec_drs is not None and sp.dec_dchi is not None
+            assert sp.d_ab is not None and sp.inv_3ab is not None
             assert (
                 corr.d_ecgga_decu is not None
                 and corr.d_ecgga_dphi is not None
                 and corr.dh_dt is not None
             )
-            rs = b.mul(b.fc(C_RS), inv_r13)
-            inv_r2 = b.mul(inv_r, inv_r)
+            inv_r2 = b.mul(sp.inv_r, sp.inv_r)
             dchi_dra = b.mul(b.mul(b.fc(2.0), rb), inv_r2)
             dchi_drb = b.mul(b.mul(b.fc(-2.0), ra), inv_r2)
-            rs_rho = b.mul(b.mul(b.fc(-1.0 / 3.0), rs), inv_r)
+            rs_rho = b.mul(b.mul(b.fc(-1.0 / 3.0), sp.rs), sp.inv_r)
 
-            d_ab = b.mul(b.mul(b.fc(2.0), chi), b.mul(d2, inv_d1d2))
-            df_dchi = b.mul(d_ab, b.fc((4.0 / 3.0) * f_denom_inv))
-            chi3 = b.mul(chi2, chi)
-            ddiff_drs = b.sub(dec1_drs, dec0_drs)
-            dec_unif_drs = b.fma(
-                b.mul(ddiff_drs, f_spin),
-                chi4,
-                b.fma(b.mul(b.mul(dalc_drs, f_spin), b.fc(c_fpp0_inv)), om_chi4, dec0_drs),
-            )
-            dec_unif_dchi = b.fma(
-                diff_ec,
-                b.fma(df_dchi, chi4, b.mul(b.fc(4.0), b.mul(f_spin, chi3))),
-                b.mul(
-                    b.mul(alc, b.fc(c_fpp0_inv)),
-                    b.fnma(b.fc(4.0), b.mul(f_spin, chi3), b.mul(df_dchi, om_chi4)),
-                ),
-            )
-            dec_unif_dr = b.mul(dec_unif_drs, rs_rho)
-            dec_unif_dra = b.fma(dec_unif_dchi, dchi_dra, dec_unif_dr)
-            dec_unif_drb = b.fma(dec_unif_dchi, dchi_drb, dec_unif_dr)
+            dec_unif_dr = b.mul(sp.dec_drs, rs_rho)
+            dec_unif_dra = b.fma(sp.dec_dchi, dchi_dra, dec_unif_dr)
+            dec_unif_drb = b.fma(sp.dec_dchi, dchi_drb, dec_unif_dr)
 
-            assert inv_3ab is not None
-            dphi_dchi = b.mul(b.neg(d_ab), inv_3ab)
+            dphi_dchi = b.mul(b.neg(sp.d_ab), sp.inv_3ab)
             dphi_dra = b.mul(dphi_dchi, dchi_dra)
             dphi_drb = b.mul(dphi_dchi, dchi_drb)
 
-            t_dr = b.mul(b.mul(b.fc(-7.0 / 6.0), t_val), inv_r)
+            t_dr = b.mul(b.mul(b.fc(-7.0 / 6.0), t_val), sp.inv_r)
             dt_dphi = b.neg(b.mul(t_val, inv_phi))
             t_dra = b.fma(dt_dphi, dphi_dra, t_dr)
             t_drb = b.fma(dt_dphi, dphi_drb, t_dr)
@@ -520,11 +406,11 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool, is_gpu: bool = False) -> None:
             h_ndrho = b.mul(corr.dh_dt, t_nd)
             return [
                 out_e0,
-                b.add(oe[1], b.select(active, b.mul(scale_ec, b.fma(r, ec_gga_dra, corr.ec_gga)), b.fc(0.0))),
-                b.add(oe[2], b.select(active, b.mul(scale_ec, b.fma(r, ec_gga_drb, corr.ec_gga)), b.fc(0.0))),
-                b.add(oe[3], b.select(active, b.mul(scale_ec, b.mul(r, h_ndrho)), b.fc(0.0))),
-                ra13,
-                rb13,
+                b.add(oe[1], b.select(active, b.mul(scale_ec, b.fma(sp.r, ec_gga_dra, corr.ec_gga)), b.fc(0.0))),
+                b.add(oe[2], b.select(active, b.mul(scale_ec, b.fma(sp.r, ec_gga_drb, corr.ec_gga)), b.fc(0.0))),
+                b.add(oe[3], b.select(active, b.mul(scale_ec, b.mul(sp.r, h_ndrho)), b.fc(0.0))),
+                sp.ra13,
+                sp.rb13,
             ]
 
         # Stage 3: PBE exchange spin-a & spin-b (reuses ra13, rb13; 0 cbrt_pos)
