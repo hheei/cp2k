@@ -194,22 +194,6 @@ MODULE qs_dispersion_nonloc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: total_rho, gx, gy, gz
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: q0, dq0_drho, dq0_dgradrho
       END SUBROUTINE cp2k_vdw_get_q0_vdw
-      FUNCTION cp2k_vdw_energy_half_nqs20(nx, ny, nz, nz_h, nray_alloc, ray_off_loc, &
-                                          r_start, r_end, b2_x, b2_y, b2_z, inv_N, dk, &
-                                          nr_points, energy_only, kernel, d2phi_dk2, &
-                                          thetas_h, e_acc_out) RESULT(stat) &
-         BIND(C, name="cp2k_vdw_energy_half_nqs20")
-         IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT
-         INTEGER(KIND=C_INT), VALUE                         :: nx, ny, nz, nz_h, nray_alloc, &
-                                                               ray_off_loc, r_start, r_end, &
-                                                               nr_points, energy_only
-         REAL(KIND=C_DOUBLE), VALUE                         :: b2_x, b2_y, b2_z, inv_N, dk
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: kernel, d2phi_dk2
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(INOUT)                                   :: thetas_h
-         REAL(KIND=C_DOUBLE), INTENT(OUT)                   :: e_acc_out
-         INTEGER(KIND=C_INT)                                :: stat
-      END FUNCTION cp2k_vdw_energy_half_nqs20
 #if defined(__FFTW3)
       SUBROUTINE cp2k_vdw_x_fft_fw_chunk(nx, pitch_loc, r0, nb, plan, sbuf_h, g_2d, scratch_a) &
          BIND(C, name="cp2k_vdw_x_fft_fw_chunk")
@@ -2690,15 +2674,13 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdW_energy_half'
 
-      INTEGER                                            :: err_stat, g_ray, handle, iq, iray, &
-                                                            ix1, ix2, iy0, iz_h0, j, ky, l, &
-                                                            l_half, nqs, nray_loc, nth, nx, ny, &
-                                                            nz, nz_h, r_end, r_start, &
-                                                            ray_off_loc, stat_loc, tid
+      INTEGER                                            :: g_ray, handle, iq, iray, ix1, ix2, &
+                                                            iy0, iz_h0, j, ky, l, l_half, nqs, &
+                                                            nray_loc, nx, ny, nz, nz_h, ray_off_loc
       INTEGER(KIND=int_8)                                :: ngpts
       LOGICAL                                            :: even_nx, even_nz
-      REAL(KIND=dp)                                      :: b2(3), b_vec(3), e_acc, e_loc, g, g2, &
-                                                            g2_yz, inv_N, inv_N2, w
+      REAL(KIND=dp)                                      :: b2(3), b_vec(3), e_acc, g, g2, g2_yz, &
+                                                            inv_N, inv_N2, w
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: t1_im, t1_re, t2_im, t2_re, u1_im, &
                                                             u1_re, u2_im, u2_re
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: kernel_of_k
@@ -2761,37 +2743,7 @@ CONTAINS
          END IF
       END IF
 
-      IF (nray_loc > 0 .AND. nqs == 20 .AND. &
-          IS_CONTIGUOUS(dispersion_env%kernel) .AND. &
-          IS_CONTIGUOUS(dispersion_env%d2phi_dk2)) THEN
-         err_stat = 0
-!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(plan%nthreads) &
-!$OMP          SHARED(thetas_h, dispersion_env, energy_only, nx, ny, nz, nz_h, nray_loc, &
-!$OMP                 plan, ray_off_loc, b2, inv_N) &
-!$OMP          PRIVATE(tid, nth, r_start, r_end, e_loc, stat_loc) &
-!$OMP          REDUCTION(+: e_acc) REDUCTION(MIN: err_stat)
-         tid = 0
-         nth = 1
-!$       tid = omp_get_thread_num()
-!$       nth = omp_get_num_threads()
-         r_start = INT((INT(nray_loc, KIND=int_8)*INT(tid, KIND=int_8))/INT(nth, KIND=int_8))
-         r_end = INT((INT(nray_loc, KIND=int_8)*INT(tid + 1, KIND=int_8))/INT(nth, KIND=int_8))
-         e_loc = 0.0_dp
-         stat_loc = cp2k_vdw_energy_half_nqs20(INT(nx, KIND=C_INT), INT(ny, KIND=C_INT), &
-                                               INT(nz, KIND=C_INT), INT(nz_h, KIND=C_INT), &
-                                               INT(plan%nray_alloc, KIND=C_INT), &
-                                               INT(ray_off_loc, KIND=C_INT), &
-                                               INT(r_start, KIND=C_INT), INT(r_end, KIND=C_INT), &
-                                               b2(1), b2(2), b2(3), inv_N, dispersion_env%dk, &
-                                               INT(dispersion_env%nr_points, KIND=C_INT), &
-                                               INT(MERGE(1, 0, energy_only), KIND=C_INT), &
-                                               dispersion_env%kernel, dispersion_env%d2phi_dk2, &
-                                               thetas_h, e_loc)
-         e_acc = e_acc + e_loc
-         err_stat = MIN(err_stat, INT(stat_loc))
-!$OMP END PARALLEL
-         CPASSERT(err_stat == 0)
-      ELSE IF (nray_loc > 0) THEN
+      IF (nray_loc > 0) THEN
 !$OMP PARALLEL DEFAULT(NONE) &
 !$OMP          SHARED(thetas_h, dispersion_env, energy_only, nqs, nx, ny, nz, nz_h, nray_loc, &
 !$OMP                 ray_off_loc, even_nx, even_nz, l_half, b2, inv_N) &

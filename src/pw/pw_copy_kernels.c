@@ -38,229 +38,124 @@
 #include <xmmintrin.h>
 #endif
 
+#if defined(__SSE2__)
+static inline __m128d pw_apply_c128(__m128d v, const int neg, const int has_sc,
+                                    const __m128d cmask, const __m128d vscale) {
+  if (neg)
+    v = _mm_xor_pd(v, cmask);
+  if (has_sc)
+    v = _mm_mul_pd(vscale, v);
+  return v;
+}
+
+#define PW_GATHER4_SSE2(HAS_SC)                                                \
+  do {                                                                         \
+    const __m128d vs = _mm_set1_pd(scale);                                     \
+    const __m128d cm = _mm_setzero_pd();                                       \
+    for (; i <= ngpts - 20; i += 4) {                                          \
+      for (int k = 0; k < 4; ++k)                                              \
+        _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 16 + k]),       \
+                     _MM_HINT_T0);                                             \
+      for (int k = 0; k < 4; ++k)                                              \
+        _mm_storeu_pd(pwd + 2 * (i + k),                                       \
+                      pw_apply_c128(_mm_loadu_pd(cd + 2 * (int64_t)gmap[i + k]),\
+                                    0, (HAS_SC), cm, vs));                     \
+    }                                                                          \
+    for (; i <= ngpts - 4; i += 4) {                                           \
+      for (int k = 0; k < 4; ++k)                                              \
+        _mm_storeu_pd(pwd + 2 * (i + k),                                       \
+                      pw_apply_c128(_mm_loadu_pd(cd + 2 * (int64_t)gmap[i + k]),\
+                                    0, (HAS_SC), cm, vs));                     \
+    }                                                                          \
+  } while (0)
+
+#define PW_SCATTER4_SSE2(NEG, HAS_SC)                                          \
+  do {                                                                         \
+    const __m128d vs = _mm_set1_pd(scale);                                     \
+    const __m128d cm = _mm_setr_pd(0.0, -0.0);                                 \
+    for (; i <= ngpts - 28; i += 4) {                                          \
+      for (int k = 0; k < 4; ++k)                                              \
+        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24 + k], 1, 3);          \
+      for (int k = 0; k < 4; ++k)                                              \
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + k],                           \
+                      pw_apply_c128(_mm_loadu_pd(pwd + 2 * (i + k)), (NEG),    \
+                                    (HAS_SC), cm, vs));                        \
+    }                                                                          \
+    for (; i <= ngpts - 4; i += 4) {                                           \
+      for (int k = 0; k < 4; ++k)                                              \
+        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + k],                           \
+                      pw_apply_c128(_mm_loadu_pd(pwd + 2 * (i + k)), (NEG),    \
+                                    (HAS_SC), cm, vs));                        \
+    }                                                                          \
+  } while (0)
+#endif
+
 /*******************************************************************************
  * \brief Gather 1D complex G-space coefficients from 0-based ray map:
  *          pw[i] = c[gmap[i]]  (or scale * c[gmap[i]] when has_scale != 0).
- *        Uses 4x-unrolled 128-bit loads/stores (never split-complex vgatherqpd).
+ *        Retained in C (4x-unrolled 128-bit SSE2 + T0 software prefetch).
  ******************************************************************************/
 void cp2k_pw_gather_map_c1d(const int64_t ngpts, const int *restrict gmap,
                             const double _Complex *restrict c,
                             double _Complex *restrict pw, const int has_scale,
                             const double scale) {
-  if (ngpts <= 0) {
+  if (ngpts <= 0)
     return;
-  }
   const double *cd = (const double *)c;
   double *pwd = (double *)pw;
   int64_t i = 0;
 #if defined(__SSE2__)
   if (has_scale) {
-    const __m128d vscale = _mm_set1_pd(scale);
-    for (; i <= ngpts - 20; i += 4) {
-      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 16]), _MM_HINT_T0);
-      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 17]), _MM_HINT_T0);
-      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 18]), _MM_HINT_T0);
-      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 19]), _MM_HINT_T0);
-      const __m128d v0 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 0]));
-      const __m128d v1 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 1]));
-      const __m128d v2 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 2]));
-      const __m128d v3 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 3]));
-      _mm_storeu_pd(pwd + 2 * (i + 0), v0);
-      _mm_storeu_pd(pwd + 2 * (i + 1), v1);
-      _mm_storeu_pd(pwd + 2 * (i + 2), v2);
-      _mm_storeu_pd(pwd + 2 * (i + 3), v3);
-    }
-    for (; i <= ngpts - 4; i += 4) {
-      const __m128d v0 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 0]));
-      const __m128d v1 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 1]));
-      const __m128d v2 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 2]));
-      const __m128d v3 = _mm_mul_pd(vscale, _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 3]));
-      _mm_storeu_pd(pwd + 2 * (i + 0), v0);
-      _mm_storeu_pd(pwd + 2 * (i + 1), v1);
-      _mm_storeu_pd(pwd + 2 * (i + 2), v2);
-      _mm_storeu_pd(pwd + 2 * (i + 3), v3);
-    }
+    PW_GATHER4_SSE2(1);
   } else {
-    for (; i <= ngpts - 20; i += 4) {
-      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 16]), _MM_HINT_T0);
-      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 17]), _MM_HINT_T0);
-      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 18]), _MM_HINT_T0);
-      _mm_prefetch((const char *)(cd + 2 * (int64_t)gmap[i + 19]), _MM_HINT_T0);
-      const __m128d v0 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 0]);
-      const __m128d v1 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 1]);
-      const __m128d v2 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 2]);
-      const __m128d v3 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 3]);
-      _mm_storeu_pd(pwd + 2 * (i + 0), v0);
-      _mm_storeu_pd(pwd + 2 * (i + 1), v1);
-      _mm_storeu_pd(pwd + 2 * (i + 2), v2);
-      _mm_storeu_pd(pwd + 2 * (i + 3), v3);
-    }
-    for (; i <= ngpts - 4; i += 4) {
-      const __m128d v0 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 0]);
-      const __m128d v1 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 1]);
-      const __m128d v2 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 2]);
-      const __m128d v3 = _mm_loadu_pd(cd + 2 * (int64_t)gmap[i + 3]);
-      _mm_storeu_pd(pwd + 2 * (i + 0), v0);
-      _mm_storeu_pd(pwd + 2 * (i + 1), v1);
-      _mm_storeu_pd(pwd + 2 * (i + 2), v2);
-      _mm_storeu_pd(pwd + 2 * (i + 3), v3);
-    }
+    PW_GATHER4_SSE2(0);
   }
 #endif
-  if (has_scale) {
-    for (; i < ngpts; i++) {
-      double v[2];
-      memcpy(v, cd + 2 * (int64_t)gmap[i], sizeof(v));
+  for (; i < ngpts; i++) {
+    double v[2];
+    memcpy(v, cd + 2 * (int64_t)gmap[i], sizeof(v));
+    if (has_scale) {
       v[0] = scale * v[0];
       v[1] = scale * v[1];
-      memcpy(pwd + 2 * i, v, sizeof(v));
     }
-  } else {
-    for (; i < ngpts; i++) {
-      memcpy(pwd + 2 * i, cd + 2 * (int64_t)gmap[i], 2 * sizeof(double));
-    }
+    memcpy(pwd + 2 * i, v, sizeof(v));
   }
 }
 
 /*******************************************************************************
  * \brief Scatter 1D complex G-space coefficients to 0-based ray map:
  *          c[gmap[i]] = [scale *] [CONJG(] pw[i] [)]
- *        Uses 4x-unrolled 128-bit loads/stores (never split-complex vscatterqpd).
+ *        Retained in C (4x-unrolled 128-bit SSE2 + write software prefetch).
  ******************************************************************************/
 void cp2k_pw_scatter_map_c1d(const int64_t ngpts, const int *restrict gmap,
                              const double _Complex *restrict pw,
                              double _Complex *restrict c, const int negative,
                              const int has_scale, const double scale) {
-  if (ngpts <= 0) {
+  if (ngpts <= 0)
     return;
-  }
   const double *pwd = (const double *)pw;
   double *cd = (double *)c;
   int64_t i = 0;
 #if defined(__SSE2__)
   if (!negative) {
     if (has_scale) {
-      const __m128d vscale = _mm_set1_pd(scale);
-      for (; i <= ngpts - 28; i += 4) {
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 25], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 26], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 27], 1, 3);
-        const __m128d v0 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 0)));
-        const __m128d v1 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 1)));
-        const __m128d v2 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 2)));
-        const __m128d v3 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 3)));
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
-      }
-      for (; i <= ngpts - 4; i += 4) {
-        const __m128d v0 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 0)));
-        const __m128d v1 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 1)));
-        const __m128d v2 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 2)));
-        const __m128d v3 = _mm_mul_pd(vscale, _mm_loadu_pd(pwd + 2 * (i + 3)));
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
-      }
+      PW_SCATTER4_SSE2(0, 1);
     } else {
-      for (; i <= ngpts - 28; i += 4) {
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 25], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 26], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 27], 1, 3);
-        const __m128d v0 = _mm_loadu_pd(pwd + 2 * (i + 0));
-        const __m128d v1 = _mm_loadu_pd(pwd + 2 * (i + 1));
-        const __m128d v2 = _mm_loadu_pd(pwd + 2 * (i + 2));
-        const __m128d v3 = _mm_loadu_pd(pwd + 2 * (i + 3));
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
-      }
-      for (; i <= ngpts - 4; i += 4) {
-        const __m128d v0 = _mm_loadu_pd(pwd + 2 * (i + 0));
-        const __m128d v1 = _mm_loadu_pd(pwd + 2 * (i + 1));
-        const __m128d v2 = _mm_loadu_pd(pwd + 2 * (i + 2));
-        const __m128d v3 = _mm_loadu_pd(pwd + 2 * (i + 3));
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
-      }
+      PW_SCATTER4_SSE2(0, 0);
     }
   } else {
-    const __m128d conj_mask = _mm_setr_pd(0.0, -0.0);
     if (has_scale) {
-      const __m128d vscale = _mm_set1_pd(scale);
-      for (; i <= ngpts - 28; i += 4) {
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 25], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 26], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 27], 1, 3);
-        const __m128d v0 = _mm_mul_pd(
-            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask));
-        const __m128d v1 = _mm_mul_pd(
-            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 1)), conj_mask));
-        const __m128d v2 = _mm_mul_pd(
-            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 2)), conj_mask));
-        const __m128d v3 = _mm_mul_pd(
-            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 3)), conj_mask));
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
-      }
-      for (; i <= ngpts - 4; i += 4) {
-        const __m128d v0 = _mm_mul_pd(
-            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask));
-        const __m128d v1 = _mm_mul_pd(
-            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 1)), conj_mask));
-        const __m128d v2 = _mm_mul_pd(
-            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 2)), conj_mask));
-        const __m128d v3 = _mm_mul_pd(
-            vscale, _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 3)), conj_mask));
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
-      }
+      PW_SCATTER4_SSE2(1, 1);
     } else {
-      for (; i <= ngpts - 28; i += 4) {
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 24], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 25], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 26], 1, 3);
-        __builtin_prefetch(cd + 2 * (int64_t)gmap[i + 27], 1, 3);
-        const __m128d v0 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask);
-        const __m128d v1 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 1)), conj_mask);
-        const __m128d v2 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 2)), conj_mask);
-        const __m128d v3 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 3)), conj_mask);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
-      }
-      for (; i <= ngpts - 4; i += 4) {
-        const __m128d v0 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 0)), conj_mask);
-        const __m128d v1 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 1)), conj_mask);
-        const __m128d v2 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 2)), conj_mask);
-        const __m128d v3 = _mm_xor_pd(_mm_loadu_pd(pwd + 2 * (i + 3)), conj_mask);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 0], v0);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 1], v1);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 2], v2);
-        _mm_storeu_pd(cd + 2 * (int64_t)gmap[i + 3], v3);
-      }
+      PW_SCATTER4_SSE2(1, 0);
     }
   }
 #endif
   for (; i < ngpts; i++) {
     double v[2];
     memcpy(v, pwd + 2 * i, sizeof(v));
-    if (negative) {
+    if (negative)
       v[1] = -v[1];
-    }
     if (has_scale) {
       v[0] = scale * v[0];
       v[1] = scale * v[1];
