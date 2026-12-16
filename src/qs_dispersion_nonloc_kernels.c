@@ -9,7 +9,7 @@
  * \brief Non-local vdW-DF C kernels:
  *        - Portable C17 fallbacks for matvec, kernel interpolation, cold K=1 /
  *          int32 spline paths, energy_half, and scalar q0.
- *        - MLIR dispatch for get_q0_on_grid_vdw (__MLIR -> mlir_math_ops).
+ *        - MLIR dispatch for get_q0_on_grid_vdw (mlir_math_ops).
  *        - Evidence-justified native AVX-512 microkernels retained ONLY where
  *          hardware ISA primitives beat MLIR codegen on Zen 5:
  *            1) vpermi2pd 3-ZMM LUT for K=2 int8 spline_theta & accum_pot
@@ -37,9 +37,7 @@
 #include <immintrin.h>
 #endif
 
-#if defined(__MLIR)
 #include "cp2k_mlir_vdw.h"
-#endif
 
 #if defined(__GNUC__) && !defined(__clang__)
 #define VDW_NO_FP_CONTRACT __attribute__((optimize("fp-contract=off")))
@@ -55,7 +53,7 @@
 
 /*******************************************************************************
  * \brief Portable C17 fallbacks for vdW_energy matvec & kernel interpolation
- *        (superseded on default __MLIR builds by cp2k_mlir_vdw_energy_half).
+ *        (superseded by cp2k_mlir_vdw_energy_half).
  ******************************************************************************/
 void cp2k_vdw_matvec_b2(const int nqs, const double *restrict kernel,
                         const double *restrict t1_re,
@@ -785,77 +783,9 @@ void cp2k_vdw_accum_pot_plane_b8_k2(
 
 /*******************************************************************************
  * \brief get_q0_on_grid_vdw (Dion eqs. 11-12, Soler eq. 5):
- *        Dispatches to target-agnostic MLIR kernel (cp2k_mlir_vdw_q0) when
- *        built with __MLIR and enabled, else portable C17 fallback.
+ *        Dispatches unconditionally to target-agnostic MLIR kernel
+ *        (cp2k_mlir_vdw_q0).
  ******************************************************************************/
-#define VDW_PI 3.14159265358979323846264338
-#define VDW_C_KF 3.09366772628013598e+00
-#define VDW_C_RS 6.20350490899399976e-01
-#define VDW_LDA_A 0.031091
-#define VDW_LDA_A1 0.2137
-#define VDW_LDA_B1 7.5957
-#define VDW_LDA_B2 3.5876
-#define VDW_LDA_B3 1.6382
-#define VDW_LDA_B4 0.49294
-
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((noinline, cold, optimize("fp-contract=off")))
-#elif defined(__GNUC__)
-__attribute__((noinline, cold))
-#endif
-static void vdw_get_q0_vdw_exact_point(const double rho, const double gxi,
-                                       const double gyi, const double gzi,
-                                       const double q_cut, const double q_min,
-                                       const double Z_ab, const double epsr,
-                                       double *q0_out, double *dr_out,
-                                       double *dg_out) {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#pragma clang fp exceptions(strict)
-#endif
-  if (rho < epsr) {
-    *q0_out = q_cut;
-    *dr_out = 0.0;
-    *dg_out = 0.0;
-    return;
-  }
-  const double kF = pow(3.0 * VDW_PI * VDW_PI * rho, 1.0 / 3.0);
-  const double r_s = pow(3.0 / (4.0 * VDW_PI * rho), 1.0 / 3.0);
-  const double sqrt_r_s = sqrt(r_s);
-  const double g2 = gxi * gxi + gyi * gyi + gzi * gzi;
-  const double grad_corr = (-Z_ab) / (36.0 * kF * (rho * rho)) * g2;
-  const double lda1 = 8.0 * VDW_PI / 3.0 * (VDW_LDA_A * (1.0 + VDW_LDA_A1 * r_s));
-  const double lda2 =
-      2.0 * VDW_LDA_A *
-      (VDW_LDA_B1 * sqrt_r_s + VDW_LDA_B2 * r_s +
-       VDW_LDA_B3 * r_s * sqrt_r_s + VDW_LDA_B4 * r_s * r_s);
-  const double log_term = log(1.0 + 1.0 / lda2);
-  const double q = kF + lda1 * log_term + grad_corr;
-  const double alpha = q / q_cut;
-  double deriv = 0.0, mult = 1.0, exponent = 0.0;
-  for (int m = 1; m <= 12; m++) {
-    deriv += mult;
-    mult *= alpha;
-    exponent += mult / (double)m;
-  }
-  const double exp_neg = exp(-exponent);
-  double q0_val = q_cut * (1.0 - exp_neg);
-  const double dq0_dq = deriv * exp_neg;
-  if (q0_val < q_min) {
-    q0_val = q_min;
-  }
-  *q0_out = q0_val;
-  *dr_out = dq0_dq *
-            (kF / 3.0 - 7.0 / 3.0 * grad_corr -
-             8.0 * VDW_PI / 9.0 * VDW_LDA_A * VDW_LDA_A1 * r_s * log_term +
-             lda1 / (lda2 * (1.0 + lda2)) *
-                 (2.0 * VDW_LDA_A *
-                  (VDW_LDA_B1 / 6.0 * sqrt_r_s + VDW_LDA_B2 / 3.0 * r_s +
-                   VDW_LDA_B3 / 2.0 * r_s * sqrt_r_s +
-                   2.0 * VDW_LDA_B4 / 3.0 * r_s * r_s)));
-  *dg_out = rho * dq0_dq * 2.0 * (-Z_ab) / (36.0 * kF * (rho * rho));
-}
-
 void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
                          const double Z_ab, const double epsr,
                          const double *restrict total_rho,
@@ -866,103 +796,12 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
   if (n <= 0) {
     return;
   }
-#if defined(__MLIR)
-  if (cp2k_mlir_vdw_is_enabled()) {
-    cp2k_mlir_vdw_q0(n, q_cut, q_min, Z_ab, epsr, total_rho, gx, gy, gz, q0,
-                     dq0_drho, dq0_dgradrho);
-    return;
-  }
-#endif
-  const double c_lda1 = (8.0 * VDW_PI / 3.0) * VDW_LDA_A;
-  const double c_2a = 2.0 * VDW_LDA_A;
-  const double c_dlda1 = (8.0 * VDW_PI / 9.0) * VDW_LDA_A * VDW_LDA_A1;
-  const double c_b1_6 = VDW_LDA_B1 / 6.0;
-  const double c_b2_3 = VDW_LDA_B2 / 3.0;
-  const double c_b3_2 = VDW_LDA_B3 / 2.0;
-  const double c_2b4_3 = (2.0 * VDW_LDA_B4) / 3.0;
-  const double inv_3 = 1.0 / 3.0;
-  const double c_7_3 = 7.0 / 3.0;
-  const double neg_zab = -Z_ab;
-  const double inv_q_cut = 1.0 / q_cut;
-  const double inv2 = 1.0 / 2.0, inv3 = 1.0 / 3.0, inv4 = 1.0 / 4.0;
-  const double inv5 = 1.0 / 5.0, inv6 = 1.0 / 6.0, inv7 = 1.0 / 7.0;
-  const double inv8 = 1.0 / 8.0, inv9 = 1.0 / 9.0, inv10 = 1.0 / 10.0;
-  const double inv11 = 1.0 / 11.0, inv12 = 1.0 / 12.0;
-
-  for (int i = 0; i < n; i++) {
-    const double rho = total_rho[i];
-    if (rho < epsr) {
-      q0[i] = q_cut;
-      dq0_drho[i] = 0.0;
-      dq0_dgradrho[i] = 0.0;
-      continue;
-    }
-    const double cbrt_rho = cbrt(rho);
-    const double kF = VDW_C_KF * cbrt_rho;
-    const double r_s = VDW_C_RS / cbrt_rho;
-    const double sqrt_r_s = sqrt(r_s);
-    const double r_s_32 = r_s * sqrt_r_s;
-    const double r_s2 = r_s * r_s;
-
-    const double gxi = gx[i], gyi = gy[i], gzi = gz[i];
-    const double g2 = MULADD(gxi, gxi, MULADD(gyi, gyi, gzi * gzi));
-    const double gpref = neg_zab / (36.0 * kF * (rho * rho));
-    const double grad_corr = gpref * g2;
-
-    const double lda1 = c_lda1 * MULADD(VDW_LDA_A1, r_s, 1.0);
-    const double lda2 =
-        c_2a * MULADD(VDW_LDA_B4, r_s2,
-                      MULADD(VDW_LDA_B3, r_s_32,
-                             MULADD(VDW_LDA_B2, r_s, VDW_LDA_B1 * sqrt_r_s)));
-    const double inv_lda2 = 1.0 / lda2;
-    const double log_term = log(1.0 + inv_lda2);
-
-    const double q = kF + MULADD(lda1, log_term, grad_corr);
-    const double a = q * inv_q_cut;
-    if (__builtin_expect(!(fabs(a) < 1.0e24), 0)) {
-      vdw_get_q0_vdw_exact_point(rho, gxi, gyi, gzi, q_cut, q_min, Z_ab, epsr,
-                                 q0 + i, dq0_drho + i, dq0_dgradrho + i);
-      continue;
-    }
-    const double a2 = a * a;
-    const double a4 = a2 * a2;
-    const double a8 = a4 * a4;
-    const double p0 = MULADD(a2, MULADD(inv4, a, inv3), MULADD(inv2, a, 1.0));
-    const double p1 = MULADD(a2, MULADD(inv8, a, inv7), MULADD(inv6, a, inv5));
-    const double p2 =
-        MULADD(a2, MULADD(inv12, a, inv11), MULADD(inv10, a, inv9));
-    const double exponent = a * MULADD(a8, p2, MULADD(a4, p1, p0));
-    if (__builtin_expect(exponent >= 35.0 && exponent <= 40.0, 0)) {
-      vdw_get_q0_vdw_exact_point(rho, gxi, gyi, gzi, q_cut, q_min, Z_ab, epsr,
-                                 q0 + i, dq0_drho + i, dq0_dgradrho + i);
-      continue;
-    }
-    const double dq0_dq_poly = (1.0 + a) * (1.0 + a2) * (1.0 + a4 + a8);
-
-    const double exp_neg = exp(-exponent);
-    double q0_val = q_cut * (1.0 - exp_neg);
-    const double dq0_dq = dq0_dq_poly * exp_neg;
-
-    if (q0_val < q_min) {
-      q0_val = q_min;
-    }
-    q0[i] = q0_val;
-
-    const double dlda2 =
-        c_2a * MULADD(c_2b4_3, r_s2,
-                      MULADD(c_b3_2, r_s_32,
-                             MULADD(c_b2_3, r_s, c_b1_6 * sqrt_r_s)));
-    const double t4 = (lda1 * dlda2) * inv_lda2 / (1.0 + lda2);
-    const double dq_drho_rho =
-        kF * inv_3 - c_7_3 * grad_corr - c_dlda1 * r_s * log_term + t4;
-    dq0_drho[i] = dq0_dq * dq_drho_rho;
-    dq0_dgradrho[i] = (2.0 * rho * gpref) * dq0_dq;
-  }
+  cp2k_mlir_vdw_q0(n, q_cut, q_min, Z_ab, epsr, total_rho, gx, gy, gz, q0,
+                   dq0_drho, dq0_dgradrho);
 }
 
 /*******************************************************************************
- * \brief Exact knot check & fallback vdW_energy_half_nqs20 (used only when
- *        __MLIR is disabled or CP2K_MLIR_VDW=0).
+ * \brief Exact knot check & C17 vdW_energy_half_nqs20 fallback.
  ******************************************************************************/
 int cp2k_vdw_k_knot_check(const double k, const double dk, const int nr_points,
                           int *k_i_out) {

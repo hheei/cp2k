@@ -53,9 +53,7 @@ MODULE preconditioner
    USE qs_mo_types,                     ONLY: get_mo_set,&
                                               mo_set_type,&
                                               set_mo_set
-#if defined(__MLIR)
    USE qs_ot_mlir,                      ONLY: ot_mlir_precond_invalidate
-#endif
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -224,17 +222,13 @@ CONTAINS
       ! dbcsr form and will crash later,...
       IF (my_convert_precond_to_dbcsr) THEN
          CALL transfer_fm_to_dbcsr(preconditioner_env%fm, preconditioner_env%dbcsr_matrix, matrix_h)
-#if defined(__MLIR)
          IF (my_solver_type /= ot_precond_solver_update) THEN
             CALL ot_mlir_precond_invalidate(preconditioner_env)
          END IF
-#endif
       ELSE
          CALL transfer_dbcsr_to_fm(preconditioner_env%dbcsr_matrix, preconditioner_env%fm, &
                                    preconditioner_env%para_env, preconditioner_env%ctxt)
-#if defined(__MLIR)
          CALL ot_mlir_precond_invalidate(preconditioner_env)
-#endif
       END IF
 
       DEALLOCATE (eigenvalues_ot)

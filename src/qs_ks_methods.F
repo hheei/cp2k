@@ -138,11 +138,9 @@ MODULE qs_ks_methods
    USE qs_sccs,                         ONLY: sccs
    USE qs_vxc,                          ONLY: qs_vxc_create
    USE qs_vxc_atom,                     ONLY: calculate_vxc_atom
-#if defined(__MLIR)
    USE qs_ot_mlir,                      ONLY: ot_mlir_calc_hc,&
                                               ot_mlir_session_is_active
    USE qs_scf_types,                    ONLY: qs_scf_env_type
-#endif
    USE rtp_admm_methods,                ONLY: rtp_admm_calc_rho_aux,&
                                               rtp_admm_merge_ks_matrix
    USE se_fock_matrix,                  ONLY: build_se_fock_matrix
@@ -1287,10 +1285,8 @@ CONTAINS
 
       INTEGER                                            :: ispin
       LOGICAL                                            :: uniform_occupation
-#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
-#endif
       REAL(KIND=dp), DIMENSION(:), POINTER               :: occupation_numbers
       TYPE(cp_fm_type), POINTER                          :: mo_coeff
       TYPE(dbcsr_type)                                   :: mo_derivs2_tmp1, mo_derivs2_tmp2
@@ -1304,7 +1300,6 @@ CONTAINS
                       dft_control=dft_control, &
                       mos=mo_array)
 
-#if defined(__MLIR)
       IF (.NOT. dft_control%restricted .AND. .NOT. dft_control%do_admm_mo) THEN
          NULLIFY (scf_env)
          CALL get_qs_env(qs_env, scf_env=scf_env)
@@ -1318,7 +1313,6 @@ CONTAINS
             END IF
          END IF
       END IF
-#endif
 
       DO ispin = 1, SIZE(mo_derivs)
 

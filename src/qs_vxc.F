@@ -15,7 +15,7 @@
 ! **************************************************************************************************
 MODULE qs_vxc
 
-#if defined(__MLIR) && defined(__FFTW3)
+#if defined(__FFTW3)
    USE ISO_C_BINDING,                   ONLY: C_INT
 #endif
    USE cell_types,                      ONLY: cell_type
@@ -44,7 +44,7 @@ MODULE qs_vxc
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
                                               pw_r3d_rs_type
-#if defined(__MLIR) && defined(__FFTW3)
+#if defined(__FFTW3)
    USE qs_dispersion_nonloc,            ONLY: calculate_dispersion_nonloc,&
                                               qs_dispersion_nonloc_can_fuse_xc
 #else
@@ -59,7 +59,7 @@ MODULE qs_vxc
                                               xc_section_uses_native_skala_grid
    USE virial_types,                    ONLY: virial_type
    USE xc,                              ONLY: calc_xc_density,&
-#if defined(__MLIR) && defined(__FFTW3)
+#if defined(__FFTW3)
                                               xc_div_handoff_init,&
                                               xc_div_handoff_release,&
                                               xc_div_handoff_type,&
@@ -78,16 +78,6 @@ MODULE qs_vxc
    PUBLIC :: qs_vxc_create, qs_xc_density
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_vxc'
-
-#if defined(__MLIR) && defined(__FFTW3)
-   INTERFACE
-      FUNCTION cp2k_mlir_xc_vdw_fuse_is_enabled() RESULT(res) &
-         BIND(C, name="cp2k_mlir_xc_vdw_fuse_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT)                                :: res
-      END FUNCTION cp2k_mlir_xc_vdw_fuse_is_enabled
-   END INTERFACE
-#endif
 
 CONTAINS
 
@@ -167,7 +157,7 @@ CONTAINS
                                                             tmp_pw, weights, weights_use, &
                                                             weights_xc
       TYPE(virial_type), POINTER                         :: virial
-#if defined(__MLIR) && defined(__FFTW3)
+#if defined(__FFTW3)
       INTEGER                                            :: fuse_flag
       LOGICAL                                            :: fuse_xc_vdw
       REAL(KIND=dp)                                      :: density_smooth_cut_range
@@ -384,7 +374,7 @@ CONTAINS
                IF (.NOT. ASSOCIATED(rho_g(ispin)%pw_grid, xc_pw_pool%pw_grid)) reuse_drho = .FALSE.
             END DO
          END IF
-#if defined(__MLIR) && defined(__FFTW3)
+#if defined(__FFTW3)
          fuse_xc_vdw = .FALSE.
          IF (reuse_drho .AND. (.NOT. compute_virial) .AND. (.NOT. ASSOCIATED(weights_use)) .AND. &
              (dft_control%sic_method_id == sic_none) .AND. (my_scaling == 1.0_dp) .AND. &
@@ -404,8 +394,7 @@ CONTAINS
                   fuse_xc_vdw = qs_dispersion_nonloc_can_fuse_xc(dispersion_env, &
                                                                  vdw_pw_pool%pw_grid, para_env, &
                                                                  mspin)
-                  fuse_flag = MERGE(1, 0, fuse_xc_vdw .AND. &
-                                    (cp2k_mlir_xc_vdw_fuse_is_enabled() /= 0_C_INT))
+                  fuse_flag = MERGE(1, 0, fuse_xc_vdw)
                   CALL para_env%min(fuse_flag)
                   fuse_xc_vdw = (fuse_flag == 1)
                END IF
@@ -431,7 +420,7 @@ CONTAINS
                               weights=weights_use, pw_pool=xc_pw_pool)
 
          ELSE IF (reuse_drho) THEN
-#if defined(__MLIR) && defined(__FFTW3)
+#if defined(__FFTW3)
             IF (xc_div_handoff%requested) THEN
                CALL xc_vxc_pw_create(vxc_rho=my_vxc_rho, vxc_tau=my_vxc_tau, rho_r=rho_r, &
                                      rho_g=rho_g, tau=tau, exc=exc, &
@@ -494,7 +483,7 @@ CONTAINS
                      IF (.NOT. ASSOCIATED(rho_r(ispin)%pw_grid, vdw_pw_pool%pw_grid)) rho_r_ok = .FALSE.
                   END DO
                END IF
-#if defined(__MLIR) && defined(__FFTW3)
+#if defined(__FFTW3)
                IF (xc_div_handoff%active) THEN
                   CALL calculate_dispersion_nonloc(my_vxc_rho, rho_r, rho_g, edisp, dispersion_env, &
                                                    my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, &
@@ -517,7 +506,7 @@ CONTAINS
                                                 my_just_energy, vdw_pw_pool, xc_pw_pool, para_env, virial=virial)
             END IF
          END IF
-#if defined(__MLIR) && defined(__FFTW3)
+#if defined(__FFTW3)
          CALL xc_div_handoff_release(xc_div_handoff, xc_pw_pool)
 #endif
          IF (ALLOCATED(drho_vdw)) DEALLOCATE (drho_vdw)

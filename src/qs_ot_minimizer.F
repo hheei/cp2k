@@ -13,9 +13,7 @@
 ! **************************************************************************************************
 MODULE qs_ot_minimizer
 
-#if defined(__MLIR)
    USE cp_array_utils,                  ONLY: cp_1d_r_p_type
-#endif
    USE cp_dbcsr_api,                    ONLY: dbcsr_add,&
                                               dbcsr_copy,&
                                               dbcsr_get_info,&
@@ -33,14 +31,12 @@ MODULE qs_ot_minimizer
    USE preconditioner,                  ONLY: apply_preconditioner
    USE qs_ot,                           ONLY: qs_ot_get_derivative,&
                                               qs_ot_get_derivative_ref
-#if defined(__MLIR)
    USE qs_ot_mlir,                      ONLY: ot_mlir_cg_direction,&
                                               ot_mlir_compute_derivative,&
                                               ot_mlir_diis_step,&
                                               ot_mlir_sd_direction,&
                                               ot_mlir_session_is_active,&
                                               ot_mlir_take_step
-#endif
    USE qs_ot_types,                     ONLY: qs_ot_type
 #include "./base/base_uses.f90"
 
@@ -70,25 +66,17 @@ CONTAINS
 !> \param qs_ot_env ...
 !> \param matrix_hc ...
 ! **************************************************************************************************
-#if defined(__MLIR)
    SUBROUTINE ot_mini(qs_ot_env, matrix_hc, scaling_factor)
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_hc
       TYPE(cp_1d_r_p_type), DIMENSION(:), INTENT(IN), &
          OPTIONAL                                        :: scaling_factor
-#else
-   SUBROUTINE ot_mini(qs_ot_env, matrix_hc)
-      TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
-      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_hc
-#endif
 
       CHARACTER(len=*), PARAMETER                        :: routineN = 'ot_mini'
 
       INTEGER                                            :: handle, ispin, nspin
       LOGICAL                                            :: do_ener, do_ks
-#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
-#endif
       REAL(KIND=dp)                                      :: tmp
 
       CALL timeset(routineN, handle)
@@ -102,13 +90,11 @@ CONTAINS
 
       ! compute the gradient for the variables x
       IF (.NOT. qs_ot_env(1)%energy_only) THEN
-#if defined(__MLIR)
          mlir_handled = .FALSE.
          IF (PRESENT(scaling_factor) .AND. ot_mlir_session_is_active(qs_ot_env(1))) THEN
             CALL ot_mlir_compute_derivative(qs_ot_env, matrix_hc, scaling_factor, mlir_handled)
          END IF
          IF (.NOT. mlir_handled) THEN
-#endif
          qs_ot_env(1)%gradient = 0.0_dp
          DO ispin = 1, nspin
             IF (do_ks) THEN
@@ -154,9 +140,7 @@ CONTAINS
                END IF
             END IF
          END DO
-#if defined(__MLIR)
          END IF
-#endif
       END IF
 
       SELECT CASE (qs_ot_env(1)%settings%OT_METHOD)
@@ -267,19 +251,15 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, nspin
       LOGICAL                                            :: do_ener, do_ks
-#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
-#endif
 
       CALL timeset(routineN, handle)
 
-#if defined(__MLIR)
       CALL ot_mlir_take_step(qs_ot_env, ds, mlir_handled)
       IF (mlir_handled) THEN
          CALL timestop(handle)
          RETURN
       END IF
-#endif
 
       nspin = SIZE(qs_ot_env)
 
@@ -702,21 +682,17 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, itmp, k, n, nener, nspin
       LOGICAL                                            :: do_ener, do_ks
-#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
-#endif
       REAL(KIND=dp)                                      :: tmp
       TYPE(cp_logger_type), POINTER                      :: logger
 
       CALL timeset(routineN, handle)
 
-#if defined(__MLIR)
       CALL ot_mlir_sd_direction(qs_ot_env, mlir_handled)
       IF (mlir_handled) THEN
          CALL timestop(handle)
          RETURN
       END IF
-#endif
 
 !***SCP
 
@@ -830,21 +806,17 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, itmp, k, n, nener, nspin
       LOGICAL                                            :: do_ener, do_ks
-#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
-#endif
       REAL(KIND=dp)                                      :: beta_pr, gnorm_cross, test_down, tmp
       TYPE(cp_logger_type), POINTER                      :: logger
 
       CALL timeset(routineN, handle)
 
-#if defined(__MLIR)
       CALL ot_mlir_cg_direction(qs_ot_env, mlir_handled)
       IF (mlir_handled) THEN
          CALL timestop(handle)
          RETURN
       END IF
-#endif
 
       nspin = SIZE(qs_ot_env)
       logger => cp_get_default_logger()
@@ -1024,21 +996,17 @@ CONTAINS
       INTEGER                                            :: diis_bound, diis_m, handle, i, info, &
                                                             ispin, itmp, j, k, n, nener, nspin
       LOGICAL                                            :: do_ener, do_ks, do_ot_sd
-#if defined(__MLIR)
       LOGICAL                                            :: mlir_handled
-#endif
       REAL(KIND=dp)                                      :: overlap, tmp, tr_xnew_gx, tr_xold_gx
       TYPE(cp_logger_type), POINTER                      :: logger
 
       CALL timeset(routineN, handle)
 
-#if defined(__MLIR)
       CALL ot_mlir_diis_step(qs_ot_env, mlir_handled)
       IF (mlir_handled) THEN
          CALL timestop(handle)
          RETURN
       END IF
-#endif
 
       logger => cp_get_default_logger()
 

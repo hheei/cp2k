@@ -11,12 +11,10 @@
  *          - XC_GGA_X_OPTB86B_VDW (id = 171)
  *
  *        Gated strictly on compile-time AND runtime LibXC version 7.0.0, exact
- *        default thresholds, and exact default external parameters. When built
- *        with __MLIR, the hot interior domain delegates to target-agnostic
- *        AOT MLIR kernels (xc_libxc_kernels_mlir.o via mlir_math_ops) and falls
- *        back to real LibXC xc_lda_exc_vxc / xc_gga_exc_vxc on edge/vacuum
- *        lanes. When built without __MLIR (or CP2K_MLIR_XC=0), calls
- *        LibXC directly.
+ *        default thresholds, and exact default external parameters. The hot
+ *        interior domain delegates unconditionally to target-agnostic AOT MLIR
+ *        kernels (xc_libxc_kernels_mlir.o via mlir_math_ops) and falls back to
+ *        real LibXC xc_lda_exc_vxc / xc_gga_exc_vxc on edge/vacuum lanes.
  ******************************************************************************/
 
 #if !defined(__GNUC__) || defined(__clang__) || defined(__INTEL_LLVM_COMPILER)
@@ -39,9 +37,7 @@
 #endif
 #endif
 
-#if defined(__MLIR)
 #include "cp2k_xc_c_api.h"
-#endif
 
 #if defined(CP2K_LIBXC_FAST_V700)
 
@@ -178,7 +174,6 @@ void cp2k_libxc_destroy(void *func_ptr) {
   }
 }
 
-#if defined(__MLIR)
 static void xc_lda_fallback_cb(const void *func_ptr, size_t np,
                                const double *rho, double *zk, double *vrho) {
   xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
@@ -235,7 +230,6 @@ static const cp2k_libxc_pair_t *cp2k_libxc_get_checked_pair(const int is_pol) {
   pthread_once(&g_libxc_pair_once, cp2k_libxc_pair_init);
   return &g_libxc_pairs[is_pol ? 1 : 0];
 }
-#endif
 
 #else
 
@@ -277,13 +271,9 @@ void cp2k_libxc_test_pow_m08(const size_t n, const double *x, double *out) {
 void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
                                      const double *rho, double *zk,
                                      double *vrho) {
-#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
-  if (cp2k_mlir_xc_is_enabled()) {
-    cp2k_mlir_xc_lda_c_pw_pol_fast(func_ptr, np, rho, zk, vrho,
-                                   xc_lda_fallback_cb);
-    return;
-  }
-  xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
+#if defined(CP2K_LIBXC_FAST_V700)
+  cp2k_mlir_xc_lda_c_pw_pol_fast(func_ptr, np, rho, zk, vrho,
+                                 xc_lda_fallback_cb);
 #elif defined(__LIBXC)
   xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
 #else
@@ -302,14 +292,9 @@ void cp2k_libxc_gga_x_optb86b_pol_exc_vxc(const void *func_ptr, const size_t np,
                                           const double *rho,
                                           const double *sigma, double *zk,
                                           double *vrho, double *vsigma) {
-#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
-  if (cp2k_mlir_xc_is_enabled()) {
-    cp2k_mlir_xc_gga_x_optb86b_pol_fast(func_ptr, np, rho, sigma, zk, vrho,
-                                        vsigma, xc_gga_fallback_cb);
-    return;
-  }
-  xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,
-                 vsigma);
+#if defined(CP2K_LIBXC_FAST_V700)
+  cp2k_mlir_xc_gga_x_optb86b_pol_fast(func_ptr, np, rho, sigma, zk, vrho,
+                                      vsigma, xc_gga_fallback_cb);
 #elif defined(__LIBXC)
   xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,
                  vsigma);
@@ -330,13 +315,9 @@ void cp2k_libxc_gga_x_optb86b_pol_exc_vxc(const void *func_ptr, const size_t np,
 void cp2k_libxc_lda_c_pw_unpol_exc_vxc(const void *func_ptr, const size_t np,
                                        const double *rho, double *zk,
                                        double *vrho) {
-#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
-  if (cp2k_mlir_xc_is_enabled()) {
-    cp2k_mlir_xc_lda_c_pw_unpol_fast(func_ptr, np, rho, zk, vrho,
-                                     xc_lda_fallback_cb);
-    return;
-  }
-  xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
+#if defined(CP2K_LIBXC_FAST_V700)
+  cp2k_mlir_xc_lda_c_pw_unpol_fast(func_ptr, np, rho, zk, vrho,
+                                   xc_lda_fallback_cb);
 #elif defined(__LIBXC)
   xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
 #else
@@ -355,14 +336,9 @@ void cp2k_libxc_gga_x_optb86b_unpol_exc_vxc(const void *func_ptr,
                                             const size_t np, const double *rho,
                                             const double *sigma, double *zk,
                                             double *vrho, double *vsigma) {
-#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
-  if (cp2k_mlir_xc_is_enabled()) {
-    cp2k_mlir_xc_gga_x_optb86b_unpol_fast(func_ptr, np, rho, sigma, zk, vrho,
-                                          vsigma, xc_gga_fallback_cb);
-    return;
-  }
-  xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,
-                 vsigma);
+#if defined(CP2K_LIBXC_FAST_V700)
+  cp2k_mlir_xc_gga_x_optb86b_unpol_fast(func_ptr, np, rho, sigma, zk, vrho,
+                                        vsigma, xc_gga_fallback_cb);
 #elif defined(__LIBXC)
   xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,
                  vsigma);
@@ -384,9 +360,7 @@ void cp2k_libxc_gga_x_optb86b_unpol_exc_vxc(const void *func_ptr,
  *        or external parameter overrides before invoking the fused drivers.
  ******************************************************************************/
 int cp2k_libxc_fused_optb86b_pw92_available(const int is_pol) {
-#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
-  if (!cp2k_mlir_xc_fused_is_enabled())
-    return 0;
+#if defined(CP2K_LIBXC_FAST_V700)
   return cp2k_libxc_get_checked_pair(is_pol)->checked_ok;
 #else
   (void)is_pol;
@@ -402,7 +376,7 @@ void cp2k_libxc_fused_optb86b_pw92_unpol(
     const double *rho, const double *drx, const double *dry, const double *drz,
     double *vxc, double *f_tot, const int32_t want_drho_tot, double *tot_x,
     double *tot_y, double *tot_z, double *exc_out) {
-#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
+#if defined(CP2K_LIBXC_FAST_V700)
   const cp2k_libxc_pair_t *pair = cp2k_libxc_get_checked_pair(0);
   if (!pair->checked_ok) {
     if (exc_out)
@@ -441,7 +415,7 @@ void cp2k_libxc_fused_optb86b_pw92_pol(
     double *dra_z, double *drb_x, double *drb_y, double *drb_z, double *vxa,
     double *vxb, const int32_t want_drho_tot, double *tot_x, double *tot_y,
     double *tot_z, double *exc_out) {
-#if defined(CP2K_LIBXC_FAST_V700) && defined(__MLIR)
+#if defined(CP2K_LIBXC_FAST_V700)
   const cp2k_libxc_pair_t *pair = cp2k_libxc_get_checked_pair(1);
   if (!pair->checked_ok) {
     if (exc_out)

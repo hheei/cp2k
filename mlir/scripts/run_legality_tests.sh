@@ -94,7 +94,7 @@ done
 # XC GGA + LibXC
 XC_LIBXC_OBJ=()
 if [[ ${#HAVE_LIBXC_FLAG[@]} -gt 0 ]]; then
-  "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__LIBXC -D__MLIR -c \
+  "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__LIBXC -c \
     "$SRC_DIR/xc/xc_libxc_kernels.c" -o "$BIN_DIR/xc_libxc_kernels.o"
   XC_LIBXC_OBJ=("$BIN_DIR/xc_libxc_kernels.o")
 fi

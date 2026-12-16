@@ -163,7 +163,6 @@ MODULE xc_libxc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: rho, sigma
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: zk, vrho, vsigma
       END SUBROUTINE cp2k_libxc_gga_x_optb86b_pol_exc_vxc
-#if defined(__MLIR)
       FUNCTION cp2k_libxc_create_checked_unpol(func_id) RESULT(ptr) &
          BIND(C, name="cp2k_libxc_create_checked_unpol")
          IMPORT :: C_INT, C_PTR
@@ -186,7 +185,6 @@ MODULE xc_libxc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: rho, sigma
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: zk, vrho, vsigma
       END SUBROUTINE cp2k_libxc_gga_x_optb86b_unpol_exc_vxc
-#endif
    END INTERFACE
 #endif
 
@@ -629,10 +627,8 @@ CONTAINS
       INTEGER(KIND=int_8)                      :: npoints
       INTEGER, DIMENSION(2, 3)                 :: bo
       LOGICAL                                  :: has_laplace, no_exc
-#if defined(__MLIR)
       LOGICAL                                  :: default_scale, is_default_params, scale_explicit
       TYPE(C_PTR)                              :: fast_func_ptr
-#endif
       REAL(KIND=dp)                            :: epsilon_rho, epsilon_tau, func_scale
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER :: dummy, e_0, e_laplace_rho, &
                                                                 e_laplace_rho_laplace_rho, e_laplace_rho_tau, e_ndrho, &
@@ -650,19 +646,14 @@ CONTAINS
       NULLIFY (rho, norm_drho, laplace_rho, tau)
 
       func_name = libxc_params%section%name
-#if defined(__MLIR)
       CALL section_vals_val_get(libxc_params, "scale", r_val=func_scale, explicit=scale_explicit)
       default_scale = (func_scale == 1.0_dp) .AND. (.NOT. scale_explicit)
-#else
-      CALL section_vals_val_get(libxc_params, "scale", r_val=func_scale)
-#endif
 
       IF (ABS(func_scale - 1.0_dp) < 1.0e-10_dp) func_scale = 1.0_dp
 
       func_id = xc_libxc_wrap_functional_get_number(func_name)
       CALL xc_f03_func_init(xc_func, func_id, XC_UNPOLARIZED)
       xc_info = xc_f03_func_get_info(xc_func)
-#if defined(__MLIR)
       CALL xc_libxc_wrap_functional_set_params(xc_func, xc_info, libxc_params, no_exc, &
                                                is_default_params=is_default_params)
       fast_func_ptr = C_NULL_PTR
@@ -670,9 +661,6 @@ CONTAINS
           grad_deriv == 1 .AND. (.NOT. no_exc) .AND. is_default_params .AND. default_scale) THEN
          fast_func_ptr = cp2k_libxc_create_checked_unpol(INT(func_id, KIND=C_INT))
       END IF
-#else
-      CALL xc_libxc_wrap_functional_set_params(xc_func, xc_info, libxc_params, no_exc)
-#endif
 
       CALL xc_rho_set_get(rho_set, can_return_null=.TRUE., &
                           rho=rho, norm_drho=norm_drho, laplace_rho=laplace_rho, &
@@ -826,11 +814,7 @@ CONTAINS
 !$OMP SHARED(e_laplace_rho_tau,e_tau_tau,e_rho_rho_rho),&
 !$OMP SHARED(grad_deriv,npoints),&
 !$OMP SHARED(epsilon_rho,epsilon_tau),&
-#if defined(__MLIR)
 !$OMP SHARED(func_name,func_scale,xc_func,xc_info,no_exc,has_laplace,func_id,fast_func_ptr)
-#else
-!$OMP SHARED(func_name,func_scale,xc_func,xc_info,no_exc,has_laplace)
-#endif
 
       CALL libxc_lda_calc(rho=rho, norm_drho=norm_drho, &
                           laplace_rho=laplace_rho, tau=tau, &
@@ -844,20 +828,14 @@ CONTAINS
                           grad_deriv=grad_deriv, npoints=npoints, &
                           epsilon_rho=epsilon_rho, &
                           epsilon_tau=epsilon_tau, func_name=func_name, &
-#if defined(__MLIR)
                           sc=func_scale, xc_func=xc_func, xc_info=xc_info, no_exc=no_exc, &
                           has_laplace=has_laplace, func_id=func_id, fast_func_ptr=fast_func_ptr)
-#else
-                          sc=func_scale, xc_func=xc_func, xc_info=xc_info, no_exc=no_exc, has_laplace=has_laplace)
-#endif
 
 !$OMP END PARALLEL
 
       NULLIFY (dummy)
 
-#if defined(__MLIR)
       IF (C_ASSOCIATED(fast_func_ptr)) CALL cp2k_libxc_destroy(fast_func_ptr)
-#endif
       CALL xc_f03_func_end(xc_func)
 
       CALL timestop(handle)
@@ -1472,12 +1450,8 @@ CONTAINS
                              e_ndrho_tau, e_laplace_rho_laplace_rho, e_laplace_rho_tau, &
                              e_tau_tau, e_rho_rho_rho, &
                              grad_deriv, npoints, epsilon_rho, &
-#if defined(__MLIR)
                              epsilon_tau, func_name, sc, xc_func, xc_info, no_exc, has_laplace, &
                              func_id, fast_func_ptr)
-#else
-                             epsilon_tau, func_name, sc, xc_func, xc_info, no_exc, has_laplace)
-#endif
 
       REAL(KIND=dp), DIMENSION(*), INTENT(IN)            :: rho, norm_drho, laplace_rho, tau
       REAL(KIND=dp), DIMENSION(*), INTENT(INOUT) :: e_0, e_rho, e_ndrho, e_laplace_rho, e_tau, &
@@ -1491,10 +1465,8 @@ CONTAINS
       TYPE(xc_f03_func_t), INTENT(IN)                    :: xc_func
       TYPE(xc_f03_func_info_t), INTENT(IN)               :: xc_info
       LOGICAL, INTENT(IN)                                :: no_exc, has_laplace
-#if defined(__MLIR)
       INTEGER, INTENT(IN)                                :: func_id
       TYPE(C_PTR), INTENT(IN)                            :: fast_func_ptr
-#endif
 
       INTEGER                                            :: k, nb
       INTEGER(KIND=c_size_t)                             :: np_c
@@ -1573,10 +1545,8 @@ CONTAINS
                   IF (no_exc) THEN
                      CALL xc_f03_lda_vxc(xc_func, np_c, rho_b, vrho_b)
                      exc_b(1:nb) = 0.0_dp
-#if defined(__MLIR)
                   ELSE IF (C_ASSOCIATED(fast_func_ptr) .AND. func_id == libxc_lda_c_pw) THEN
                      CALL cp2k_libxc_lda_c_pw_unpol_exc_vxc(fast_func_ptr, np_c, rho_b, exc_b, vrho_b)
-#endif
                   ELSE
                      CALL xc_f03_lda_exc_vxc(xc_func, np_c, rho_b, exc_b, vrho_b)
                   END IF
@@ -1708,11 +1678,9 @@ CONTAINS
                   IF (no_exc) THEN
                      CALL xc_f03_gga_vxc(xc_func, np_c, rho_b, sigma_b, vrho_b, vsigma_b)
                      exc_b(1:nb) = 0.0_dp
-#if defined(__MLIR)
                   ELSE IF (C_ASSOCIATED(fast_func_ptr) .AND. func_id == libxc_gga_x_optb86b_vdw) THEN
                      CALL cp2k_libxc_gga_x_optb86b_unpol_exc_vxc(fast_func_ptr, np_c, rho_b, sigma_b, &
                                                                  exc_b, vrho_b, vsigma_b)
-#endif
                   ELSE
                      CALL xc_f03_gga_exc_vxc(xc_func, np_c, rho_b, sigma_b, exc_b, vrho_b, vsigma_b)
                   END IF

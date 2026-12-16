@@ -7,8 +7,6 @@
 
 ! **************************************************************************************************
 !> \brief CP2K MLIR — SCF / OT / Preconditioner Fortran Bridge
-!>        Isolated behind #if defined(__MLIR); compiles as zero-overhead fallback stubs
-!>        when -DCP2K_USE_MLIR=OFF.
 ! **************************************************************************************************
 MODULE qs_ot_mlir
    USE cp_array_utils,                  ONLY: cp_1d_r_p_type
@@ -63,7 +61,6 @@ MODULE qs_ot_mlir
    PUBLIC :: ot_mlir_compute_dm
    PUBLIC :: ot_mlir_sync_to_dbcsr
 
-#if defined(__MLIR)
    INTEGER(C_INT), PARAMETER :: CP2K_MLIR_OT_PRECOND_NONE = 0_C_INT
    INTEGER(C_INT), PARAMETER :: CP2K_MLIR_OT_PRECOND_SINGLE = 1_C_INT
    INTEGER(C_INT), PARAMETER :: CP2K_MLIR_OT_PRECOND_ALL = 2_C_INT
@@ -76,11 +73,6 @@ MODULE qs_ot_mlir
    END TYPE dbcsr_blocks_t
 
    INTERFACE
-      FUNCTION cp2k_mlir_ot_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_ot_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(C_INT) :: res
-      END FUNCTION cp2k_mlir_ot_is_enabled
-
       FUNCTION cp2k_mlir_ot_hotelling_enabled() RESULT(res) BIND(C, name="cp2k_mlir_ot_hotelling_enabled")
          IMPORT :: C_INT
          INTEGER(C_INT) :: res
@@ -328,11 +320,9 @@ MODULE qs_ot_mlir
          INTEGER(C_INT)             :: res
       END FUNCTION cp2k_mlir_ot_sync_hc_to_dbcsr
    END INTERFACE
-#endif
 
 CONTAINS
 
-#if defined(__MLIR)
 ! **************************************************************************************************
 !> \brief Release heap storage owned by a dbcsr_blocks_t descriptor.
 ! **************************************************************************************************
@@ -437,7 +427,6 @@ CONTAINS
          END IF
       END IF
    END SUBROUTINE log_ot_warnings
-#endif
 
 ! **************************************************************************************************
 !> \brief Destroy/invalidate cached MLIR preconditioner on preconditioner_env.
@@ -445,13 +434,9 @@ CONTAINS
    SUBROUTINE ot_mlir_precond_invalidate(preconditioner_env)
       TYPE(preconditioner_type), INTENT(INOUT)           :: preconditioner_env
 
-#if defined(__MLIR)
       IF (C_ASSOCIATED(preconditioner_env%mlir_ot_precond)) THEN
          CALL cp2k_mlir_ot_precond_destroy(preconditioner_env%mlir_ot_precond)
       END IF
-#else
-      MARK_USED(preconditioner_env)
-#endif
    END SUBROUTINE ot_mlir_precond_invalidate
 
 ! **************************************************************************************************
@@ -462,7 +447,6 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: nmo_k
       LOGICAL, INTENT(OUT)                               :: ok
 
-#if defined(__MLIR)
       INTEGER                                            :: handle, nao, nbr, nocc
       INTEGER(C_INT)                                     :: f_comm, kind_c, res
       INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: rbs_c
@@ -473,7 +457,6 @@ CONTAINS
       TYPE(mp_comm_type)                                 :: mp_comm
 
       ok = .FALSE.
-      IF (cp2k_mlir_ot_is_enabled() == 0_C_INT) RETURN
 
       ! Already populated (e.g. from prior step or from ot_mlir_hotelling_update)
       IF (C_ASSOCIATED(preconditioner_env%mlir_ot_precond)) THEN
@@ -535,11 +518,6 @@ CONTAINS
       END IF
       CALL release_dbcsr_blocks(blks)
       CALL timestop(handle)
-#else
-      MARK_USED(preconditioner_env)
-      MARK_USED(nmo_k)
-      ok = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_precond_ensure
 
 ! **************************************************************************************************
@@ -554,7 +532,6 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: norm_convergence
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR)
       INTEGER                                            :: handle, nao, nbr
       INTEGER(C_INT)                                     :: f_comm, res, ug_c
       INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: rbs_c
@@ -565,7 +542,7 @@ CONTAINS
       TYPE(mp_comm_type)                                 :: mp_comm
 
       handled = .FALSE.
-      IF (cp2k_mlir_ot_is_enabled() == 0_C_INT .OR. cp2k_mlir_ot_hotelling_enabled() == 0_C_INT) RETURN
+      IF (cp2k_mlir_ot_hotelling_enabled() == 0_C_INT) RETURN
       IF (.NOT. use_guess) RETURN
 
       CALL dbcsr_get_info(matrix_a, nblkrows_total=nbr, nfullrows_total=nao, &
@@ -597,14 +574,6 @@ CONTAINS
       CALL release_dbcsr_blocks(a_blks)
       CALL release_dbcsr_blocks(x_blks)
       CALL timestop(handle)
-#else
-      MARK_USED(preconditioner_env)
-      MARK_USED(matrix_a)
-      MARK_USED(matrix_x)
-      MARK_USED(use_guess)
-      MARK_USED(norm_convergence)
-      handled = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_hotelling_update
 
 ! **************************************************************************************************
@@ -616,7 +585,6 @@ CONTAINS
       TYPE(dbcsr_type), POINTER                          :: matrix_s
       LOGICAL, INTENT(OUT)                               :: ok
 
-#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, k, nao, nbr, nspin
       INTEGER(C_INT)                                     :: f_comm, meth_id, occ_prec_c, res, &
                                                             safer_c, unit_m_c
@@ -632,7 +600,6 @@ CONTAINS
       IF (C_ASSOCIATED(qs_ot_env(1)%mlir_ot_session)) THEN
          CALL cp2k_mlir_ot_session_destroy(qs_ot_env(1)%mlir_ot_session)
       END IF
-      IF (cp2k_mlir_ot_is_enabled() == 0_C_INT) RETURN
 
       nspin = SIZE(qs_ot_env)
       IF (nspin < 1 .OR. nspin > 2 .OR. SIZE(mo_array) /= nspin) RETURN
@@ -717,12 +684,6 @@ CONTAINS
          CALL cp2k_mlir_ot_session_destroy(sess)
       END IF
       CALL timestop(handle)
-#else
-      MARK_USED(qs_ot_env)
-      MARK_USED(mo_array)
-      MARK_USED(matrix_s)
-      ok = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_session_init
 
 ! **************************************************************************************************
@@ -732,15 +693,10 @@ CONTAINS
       TYPE(qs_ot_type), INTENT(INOUT)                    :: qs_ot_env
       LOGICAL, INTENT(IN)                                :: active
 
-#if defined(__MLIR)
       IF (C_ASSOCIATED(qs_ot_env%mlir_ot_session)) THEN
          CALL cp2k_mlir_ot_session_set_active(qs_ot_env%mlir_ot_session, &
                                               MERGE(1_C_INT, 0_C_INT, active))
       END IF
-#else
-      MARK_USED(qs_ot_env)
-      MARK_USED(active)
-#endif
    END SUBROUTINE ot_mlir_session_set_active
 
 ! **************************************************************************************************
@@ -750,15 +706,10 @@ CONTAINS
       TYPE(qs_ot_type), INTENT(IN)                       :: qs_ot_env
       LOGICAL                                            :: res
 
-#if defined(__MLIR)
       res = .FALSE.
       IF (C_ASSOCIATED(qs_ot_env%mlir_ot_session)) THEN
          res = (cp2k_mlir_ot_session_is_active(qs_ot_env%mlir_ot_session) /= 0_C_INT)
       END IF
-#else
-      MARK_USED(qs_ot_env)
-      res = .FALSE.
-#endif
    END FUNCTION ot_mlir_session_is_active
 
 ! **************************************************************************************************
@@ -769,7 +720,6 @@ CONTAINS
       TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
       LOGICAL, INTENT(OUT)                               :: ok
 
-#if defined(__MLIR)
       INTEGER                                            :: ispin, k, nspin
       LOGICAL                                            :: pc_ok
       TYPE(C_PTR)                                        :: sess
@@ -794,11 +744,6 @@ CONTAINS
             CALL cp2k_mlir_ot_session_set_precond(sess, INT(ispin - 1, C_INT), C_NULL_PTR)
          END IF
       END DO
-#else
-      MARK_USED(qs_ot_env)
-      MARK_USED(mos)
-      ok = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_session_sync_preconds
 
 ! **************************************************************************************************
@@ -809,7 +754,6 @@ CONTAINS
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: ks_matrix
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, nspin
       INTEGER(C_INT)                                     :: res
       LOGICAL                                            :: ok
@@ -841,11 +785,6 @@ CONTAINS
          END IF
       END DO
       CALL timestop(handle)
-#else
-      MARK_USED(qs_ot_env)
-      MARK_USED(ks_matrix)
-      handled = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_calc_hc
 
 ! **************************************************************************************************
@@ -857,7 +796,6 @@ CONTAINS
       TYPE(cp_1d_r_p_type), DIMENSION(:), INTENT(IN)     :: scaling_factor
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, nspin
       INTEGER(C_INT)                                     :: res, udx_c
       LOGICAL                                            :: ok
@@ -903,12 +841,6 @@ CONTAINS
          qs_ot_env(1)%gradient = qs_ot_env(1)%gradient + REAL(g_contrib, dp)
       END DO
       CALL timestop(handle)
-#else
-      MARK_USED(qs_ot_env)
-      MARK_USED(matrix_dedc)
-      MARK_USED(scaling_factor)
-      handled = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_compute_derivative
 
 ! **************************************************************************************************
@@ -918,7 +850,6 @@ CONTAINS
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR)
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: diter, is_sd, ld, negp, res, sing
       REAL(C_DOUBLE)                                     :: delta_c, gnorm_c, grad_c
@@ -944,10 +875,6 @@ CONTAINS
          handled = .TRUE.
       END IF
       CALL timestop(handle)
-#else
-      MARK_USED(qs_ot_env)
-      handled = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_diis_step
 
 ! **************************************************************************************************
@@ -957,7 +884,6 @@ CONTAINS
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR)
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: negp, res
       REAL(C_DOUBLE)                                     :: delta_c, gnorm_c, gnorm_old_c, grad_c
@@ -981,10 +907,6 @@ CONTAINS
          handled = .TRUE.
       END IF
       CALL timestop(handle)
-#else
-      MARK_USED(qs_ot_env)
-      handled = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_cg_direction
 
 ! **************************************************************************************************
@@ -994,7 +916,6 @@ CONTAINS
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR)
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: negp, res, udx_c
       REAL(C_DOUBLE)                                     :: delta_c, gnorm_c, grad_c
@@ -1015,10 +936,6 @@ CONTAINS
          handled = .TRUE.
       END IF
       CALL timestop(handle)
-#else
-      MARK_USED(qs_ot_env)
-      handled = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_sd_direction
 
 ! **************************************************************************************************
@@ -1029,18 +946,12 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: ds
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR)
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
       IF (.NOT. ot_mlir_session_is_active(qs_ot_env(1))) RETURN
       CALL cp2k_mlir_ot_take_step(qs_ot_env(1)%mlir_ot_session, REAL(ds, C_DOUBLE), &
                                   MERGE(1_C_INT, 0_C_INT, qs_ot_env(1)%use_dx))
       handled = .TRUE.
-#else
-      MARK_USED(qs_ot_env)
-      MARK_USED(ds)
-      handled = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_take_step
 
 ! **************************************************************************************************
@@ -1050,7 +961,6 @@ CONTAINS
       TYPE(qs_ot_type), DIMENSION(:), POINTER            :: qs_ot_env
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, nspin
       INTEGER(C_INT)                                     :: res
 
@@ -1069,10 +979,6 @@ CONTAINS
          END IF
       END DO
       CALL timestop(handle)
-#else
-      MARK_USED(qs_ot_env)
-      handled = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_update_orbitals
 
 ! **************************************************************************************************
@@ -1085,7 +991,6 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(INOUT)                    :: density_matrix
       LOGICAL, INTENT(OUT)                               :: handled
 
-#if defined(__MLIR)
       INTEGER                                            :: handle
       INTEGER(C_INT)                                     :: res, unif_c
       LOGICAL                                            :: ok
@@ -1111,13 +1016,6 @@ CONTAINS
       END IF
       CALL release_dbcsr_blocks(blks)
       CALL timestop(handle)
-#else
-      MARK_USED(qs_ot_env)
-      MARK_USED(ispin)
-      MARK_USED(mo_set)
-      MARK_USED(density_matrix)
-      handled = .FALSE.
-#endif
    END SUBROUTINE ot_mlir_compute_dm
 
 ! **************************************************************************************************
@@ -1129,7 +1027,6 @@ CONTAINS
       TYPE(dbcsr_p_type), DIMENSION(:), OPTIONAL, &
          POINTER                                         :: mo_derivs
 
-#if defined(__MLIR)
       INTEGER                                            :: handle, ispin, nspin
       INTEGER(C_INT)                                     :: res
       LOGICAL                                            :: ok
@@ -1174,13 +1071,6 @@ CONTAINS
          END IF
       END DO
       CALL timestop(handle)
-#else
-      MARK_USED(qs_ot_env)
-      MARK_USED(mos)
-      IF (PRESENT(mo_derivs)) THEN
-         MARK_USED(mo_derivs)
-      END IF
-#endif
    END SUBROUTINE ot_mlir_sync_to_dbcsr
 
 END MODULE qs_ot_mlir

@@ -23,14 +23,9 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * 1. Runtime Control & Cleanup
+ * 1. Cleanup
  * ============================================================================
  */
-int32_t cp2k_mlir_pw_is_enabled(void);
-int32_t cp2k_mlir_pw_half_is_enabled(void);
-int32_t cp2k_mlir_pw_ray_xc_is_enabled(void);
-int32_t cp2k_mlir_pw_rspw_is_enabled(void);
-
 /* Release all cached FFTW plans, ray maps, and persistent workspaces. */
 void cp2k_mlir_pw_finalize(void);
 

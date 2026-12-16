@@ -24,10 +24,6 @@ constexpr int64_t kXcTile = CP2K_MLIR_TILE;
 static_assert(kXcTile == 64);
 constexpr int64_t kXcOmpMinChunks = 32; /* 2048 points */
 
-cp2k::hpc::CachedEnvFlag g_xc_enabled("CP2K_MLIR_XC", 1);
-cp2k::hpc::CachedEnvFlag g_xc_vdw_fuse_enabled("CP2K_MLIR_XC_VDW_FUSE", 1);
-cp2k::hpc::CachedEnvFlag g_xc_fused_enabled("CP2K_MLIR_XC_FUSED", 1);
-
 inline bool any_edge_set(const int8_t *edge) noexcept {
   uint64_t any_e = 0;
   for (int k = 0; k < kXcTile; k += 8) {
@@ -45,16 +41,6 @@ struct alignas(64) PaddedDouble {
 } // namespace
 
 extern "C" {
-
-int32_t cp2k_mlir_xc_is_enabled(void) { return g_xc_enabled.get() ? 1 : 0; }
-
-int32_t cp2k_mlir_xc_vdw_fuse_is_enabled(void) {
-  return (g_xc_enabled.get() && g_xc_vdw_fuse_enabled.get()) ? 1 : 0;
-}
-
-int32_t cp2k_mlir_xc_fused_is_enabled(void) {
-  return (g_xc_enabled.get() && g_xc_fused_enabled.get()) ? 1 : 0;
-}
 
 void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *nt,
                               double *dt) {

@@ -19,8 +19,6 @@
 extern "C" {
 #endif
 
-int32_t cp2k_mlir_core_is_enabled(void);
-
 int32_t cp2k_mlir_core_ppl_integral(
     int32_t la_max_set, int32_t la_min_set, int32_t npgfa, const double *rpgfa,
     const double *zeta, int32_t lb_max_set, int32_t lb_min_set, int32_t npgfb,

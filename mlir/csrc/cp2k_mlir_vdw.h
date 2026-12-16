@@ -15,9 +15,7 @@
 extern "C" {
 #endif
 
-/* Runtime controls (defaults: enabled=1, persist_ws=1, persist_thetas=1,
- * batch=2) */
-int32_t cp2k_mlir_vdw_is_enabled(void);
+/* Runtime controls (defaults: persist_ws=1, persist_thetas=1, batch=2) */
 int32_t cp2k_mlir_vdw_get_persist_ws(void);
 int32_t cp2k_mlir_vdw_get_persist_thetas(void);
 int32_t cp2k_mlir_vdw_get_batch(void);

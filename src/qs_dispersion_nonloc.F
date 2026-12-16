@@ -25,12 +25,10 @@ MODULE qs_dispersion_nonloc
                                               C_INT8_T,&
                                               C_LOC,&
                                               C_PTR
-#if defined(__MLIR)
    USE ISO_C_BINDING,                   ONLY: C_ASSOCIATED,&
                                               C_F_POINTER,&
                                               C_INT32_T,&
                                               C_INT64_T
-#endif
    USE bibliography,                    ONLY: Dion2004,&
                                               Romanperez2009,&
                                               Sabatini2013,&
@@ -55,10 +53,8 @@ MODULE qs_dispersion_nonloc
                                               fftw3_execute_r2c_2d,&
                                               fftw_alloc,&
                                               fftw_dealloc
-#if defined(__MLIR)
    USE fftw3_lib,                       ONLY: fftw3_create_plan_1dm_contig,&
                                               fftw3_execute_c2c_raw
-#endif
    USE input_constants,                 ONLY: vdw_nl_DRSLL,&
                                               vdw_nl_LMKLL,&
                                               vdw_nl_RVV10,&
@@ -371,7 +367,6 @@ MODULE qs_dispersion_nonloc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: out
       END SUBROUTINE cp2k_vdw_add_out_plane
-#if defined(__MLIR)
       SUBROUTINE cp2k_mlir_xc_vdw_fma_plane(n, hpot, drho, flux, out) &
          BIND(C, name="cp2k_mlir_xc_vdw_fma_plane")
          IMPORT :: C_DOUBLE, C_INT64_T
@@ -379,13 +374,6 @@ MODULE qs_dispersion_nonloc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: hpot, drho, flux
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: out
       END SUBROUTINE cp2k_mlir_xc_vdw_fma_plane
-#endif
-#if defined(__MLIR)
-      FUNCTION cp2k_mlir_vdw_is_enabled() RESULT(enabled) &
-         BIND(C, name="cp2k_mlir_vdw_is_enabled")
-         IMPORT :: C_INT32_T
-         INTEGER(KIND=C_INT32_T)                            :: enabled
-      END FUNCTION cp2k_mlir_vdw_is_enabled
       FUNCTION cp2k_mlir_vdw_energy_half(nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, &
                                          nqs, nr_points, dk, b2, inv_N, energy_only, &
                                          kernel_ptr, d2phi_ptr, thetas_h, e_acc_out) RESULT(status) &
@@ -446,7 +434,6 @@ MODULE qs_dispersion_nonloc
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: div_h_ri
       END SUBROUTINE cp2k_mlir_vdw_div_hpot_accum_tile
-#endif
    END INTERFACE
 
 ! **************************************************************************************************
@@ -587,7 +574,7 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: nspin
       LOGICAL                                            :: ok
 
-#if defined(__MLIR) && defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
+#if defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
       INTEGER                                            :: batch_cfg, fft_type_cur, flag_ok, &
                                                             nl_type, nx_loc, ny, nz, plan_style_cur
       INTEGER(KIND=int_8)                                :: max_int4, np_r2c_8
@@ -606,8 +593,7 @@ CONTAINS
       np_r2c_8 = INT(nx_loc, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
       max_int4 = INT(HUGE(0), KIND=int_8)
 
-      ok = (cp2k_mlir_vdw_is_enabled() /= 0_C_INT32_T) .AND. &
-           (cp2k_mlir_vdw_get_persist_ws() /= 0_C_INT32_T) .AND. &
+      ok = (cp2k_mlir_vdw_get_persist_ws() /= 0_C_INT32_T) .AND. &
            (fft_type_cur == 3) .AND. (.NOT. alltoall_sgl_cur) .AND. &
            (np_r2c_8 <= max_int4) .AND. &
            grid%orthorhombic .AND. (grid%grid_span == FULLSPACE) .AND. (.NOT. grid%spherical) .AND. &
@@ -713,9 +699,6 @@ CONTAINS
       ELSE
          use_virial = .FALSE.
       END IF
-#if !defined(__MLIR)
-      MARK_USED(xc_div_handoff)
-#endif
       IF (use_virial) THEN
          CPASSERT(.NOT. energy_only)
       END IF
@@ -793,18 +776,13 @@ CONTAINS
       iok_flags(1) = MERGE(1, 0, use_r2c)
       iok_flags(2) = MERGE(1, 0, use_direct_rho_r)
       iok_flags(3) = MERGE(1, 0, have_drho)
-#if defined(__MLIR)
       iok_flags(4) = MERGE(1, 0, cp2k_mlir_vdw_get_persist_ws() /= 0_C_INT32_T)
-#else
-      iok_flags(4) = 0
-#endif
       CALL grid%para%group%min(iok_flags)
       use_r2c = (iok_flags(1) == 1)
       have_drho = (iok_flags(3) == 1)
       use_direct_rho_r = use_r2c .AND. have_drho .AND. (iok_flags(2) == 1)
 
       IF (use_r2c) THEN
-#if defined(__MLIR)
          IF (iok_flags(4) == 1) THEN
             CALL calculate_dispersion_nonloc_r2c_opt( &
                vxc_rho, rho_r, rho_g, edispersion, dispersion_env, energy_only, &
@@ -813,7 +791,6 @@ CONTAINS
             CALL timestop(handle)
             RETURN
          END IF
-#endif
          ALLOCATE (rho_t(nz, ny, nx_loc))
          ALLOCATE (drho_t(nz, ny, nx_loc, 3))
          CALL vdw_r2c_prepare_rho_drho(rho_r, rho_g, pw_pool, use_direct_rho_r, have_drho, &
@@ -2724,10 +2701,8 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: t1_im, t1_re, t2_im, t2_re, u1_im, &
                                                             u1_re, u2_im, u2_re
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: kernel_of_k
-#if defined(__MLIR)
       INTEGER(KIND=C_INT32_T)                            :: mlir_eo, mlir_rc
       REAL(KIND=C_DOUBLE)                                :: mlir_b2(3), mlir_e_acc
-#endif
 
       CALL timeset(routineN, handle)
 
@@ -2753,7 +2728,6 @@ CONTAINS
       inv_N2 = inv_N*inv_N
       e_acc = 0.0_dp
 
-#if defined(__MLIR)
       IF (nray_loc > 0 .AND. nqs == 20 .AND. dispersion_env%nr_points >= 1 .AND. &
           SIZE(thetas_h, 1) == nx .AND. SIZE(thetas_h, 2) >= nray_loc .AND. &
           SIZE(thetas_h, 3) == nqs .AND. &
@@ -2763,31 +2737,28 @@ CONTAINS
           LBOUND(dispersion_env%d2phi_dk2, 3) == 0 .AND. &
           UBOUND(dispersion_env%d2phi_dk2, 3) >= dispersion_env%nr_points .AND. &
           IS_CONTIGUOUS(dispersion_env%kernel) .AND. IS_CONTIGUOUS(dispersion_env%d2phi_dk2)) THEN
-         IF (cp2k_mlir_vdw_is_enabled() /= 0_C_INT32_T) THEN
-            mlir_eo = MERGE(1_C_INT32_T, 0_C_INT32_T, energy_only)
-            mlir_b2(:) = REAL(b2(:), KIND=C_DOUBLE)
-            mlir_e_acc = 0.0_C_DOUBLE
-            mlir_rc = cp2k_mlir_vdw_energy_half( &
-                      INT(nx, KIND=C_INT64_T), INT(ny, KIND=C_INT64_T), &
-                      INT(nz, KIND=C_INT64_T), INT(nz_h, KIND=C_INT64_T), &
-                      INT(nray_loc, KIND=C_INT64_T), INT(SIZE(thetas_h, 2), KIND=C_INT64_T), &
-                      INT(ray_off_loc, KIND=C_INT64_T), INT(nqs, KIND=C_INT64_T), &
-                      INT(dispersion_env%nr_points, KIND=C_INT64_T), &
-                      REAL(dispersion_env%dk, KIND=C_DOUBLE), &
-                      mlir_b2, REAL(inv_N, KIND=C_DOUBLE), mlir_eo, &
-                      C_LOC(dispersion_env%kernel(1, 1, 0)), &
-                      C_LOC(dispersion_env%d2phi_dk2(1, 1, 0)), &
-                      thetas_h, mlir_e_acc)
-            IF (mlir_rc == 0_C_INT32_T) THEN
-               vdW_xc_energy = REAL(mlir_e_acc, KIND=dp)*(0.5_dp*grid%vol*inv_N2)
-               CALL timestop(handle)
-               RETURN
-            ELSE IF (mlir_rc == 2_C_INT32_T) THEN
-               CPABORT("vdW_energy_half MLIR kernel: |G| >= nr_points * dk")
-            END IF
+         mlir_eo = MERGE(1_C_INT32_T, 0_C_INT32_T, energy_only)
+         mlir_b2(:) = REAL(b2(:), KIND=C_DOUBLE)
+         mlir_e_acc = 0.0_C_DOUBLE
+         mlir_rc = cp2k_mlir_vdw_energy_half( &
+                   INT(nx, KIND=C_INT64_T), INT(ny, KIND=C_INT64_T), &
+                   INT(nz, KIND=C_INT64_T), INT(nz_h, KIND=C_INT64_T), &
+                   INT(nray_loc, KIND=C_INT64_T), INT(SIZE(thetas_h, 2), KIND=C_INT64_T), &
+                   INT(ray_off_loc, KIND=C_INT64_T), INT(nqs, KIND=C_INT64_T), &
+                   INT(dispersion_env%nr_points, KIND=C_INT64_T), &
+                   REAL(dispersion_env%dk, KIND=C_DOUBLE), &
+                   mlir_b2, REAL(inv_N, KIND=C_DOUBLE), mlir_eo, &
+                   C_LOC(dispersion_env%kernel(1, 1, 0)), &
+                   C_LOC(dispersion_env%d2phi_dk2(1, 1, 0)), &
+                   thetas_h, mlir_e_acc)
+         IF (mlir_rc == 0_C_INT32_T) THEN
+            vdW_xc_energy = REAL(mlir_e_acc, KIND=dp)*(0.5_dp*grid%vol*inv_N2)
+            CALL timestop(handle)
+            RETURN
+         ELSE IF (mlir_rc == 2_C_INT32_T) THEN
+            CPABORT("vdW_energy_half MLIR kernel: |G| >= nr_points * dk")
          END IF
       END IF
-#endif
 
       IF (nray_loc > 0 .AND. nqs == 20 .AND. &
           IS_CONTIGUOUS(dispersion_env%kernel) .AND. &
@@ -4253,7 +4224,6 @@ CONTAINS
 
    END SUBROUTINE interpolate_dkernel_dk
 
-#if defined(__MLIR)
 ! **************************************************************************************************
 !> \brief Ensure persistent reusable workspace and 3-dir ray-tiled C2C FFTW3 plan for Hybrid B=2/1.
 !> \param plan cached R2C plan container
@@ -4789,7 +4759,6 @@ CONTAINS
          END IF
       END IF
       use_q0_bin = (batch_cfg == 2 .AND. nqs >= 2 .AND. nqs <= 128 .AND. &
-                    (cp2k_mlir_vdw_is_enabled() /= 0_C_INT32_T) .AND. &
                     (dispersion_env%nl_type == vdw_nl_DRSLL .OR. &
                      dispersion_env%nl_type == vdw_nl_LMKLL))
       ! Agree across all MPI ranks
@@ -5062,7 +5031,6 @@ CONTAINS
       END IF
 
    END SUBROUTINE calculate_dispersion_nonloc_r2c_opt
-#endif
 
 ! **************************************************************************************************
 

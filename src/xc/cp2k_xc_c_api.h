@@ -16,17 +16,6 @@
 extern "C" {
 #endif
 
-/* Runtime enable/fallback control (CP2K_MLIR_XC=0|1, default 1). */
-int32_t cp2k_mlir_xc_is_enabled(void);
-
-/* Cross-module XC-vdW divergence fusion toggle (CP2K_MLIR_XC_VDW_FUSE=0|1,
- * default 1; also requires CP2K_MLIR_XC != 0). */
-int32_t cp2k_mlir_xc_vdw_fuse_is_enabled(void);
-
-/* Single-pass strip-fused optB86b+PW92 toggle (CP2K_MLIR_XC_FUSED=0|1,
- * default 1; also requires CP2K_MLIR_XC != 0). */
-int32_t cp2k_mlir_xc_fused_is_enabled(void);
-
 /* Fused XC-vdW flux preparation & plane combine (positive sign for -iG). */
 void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *nt,
                               double *dt);

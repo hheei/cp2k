@@ -119,12 +119,10 @@ MODULE environment
                                               timings_report_callgraph,&
                                               timings_report_print
    USE voronoi_interface,               ONLY: finalize_libvori
-#if defined(__MLIR)
    USE ISO_C_BINDING,                   ONLY: C_CHAR,&
                                               C_DOUBLE,&
                                               C_INT,&
                                               C_NEW_LINE
-#endif
 
 !$ USE OMP_LIB, ONLY: omp_get_max_threads, omp_get_thread_num, omp_get_num_threads
 #include "./base/base_uses.f90"
@@ -139,7 +137,6 @@ MODULE environment
 
    PUBLIC :: cp2k_finalize, cp2k_init, cp2k_read, cp2k_setup, cp2k_get_walltime
 
-#if defined(__MLIR)
    INTERFACE
       FUNCTION cp2k_mlir_format_startup_summary(mpi_ranks, omp_threads, buf, buf_len) RESULT(n) &
          BIND(C, NAME="cp2k_mlir_format_startup_summary")
@@ -171,7 +168,6 @@ MODULE environment
          INTEGER(KIND=C_INT) :: n
       END FUNCTION cp2k_mlir_format_finalize_summary
    END INTERFACE
-#endif
 
 CONTAINS
 
@@ -199,10 +195,8 @@ CONTAINS
       CHARACTER(LEN=10*default_string_length)            :: cp_flags
       INTEGER                                            :: i, ilen, my_output_unit
       TYPE(cp_logger_type), POINTER                      :: logger
-#if defined(__MLIR)
       CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(2048)     :: mlir_buf
       INTEGER(KIND=C_INT)                                :: mlir_len, omp_thr
-#endif
 
       ! create a timer_env
 
@@ -264,14 +258,12 @@ CONTAINS
          WRITE (UNIT=my_output_unit, FMT="(T2,A,T31,A50)") &
             "CP2K| Input file name", &
             ADJUSTR(TRIM(input_file_name))
-#if defined(__MLIR)
          omp_thr = 1_C_INT
 !$       omp_thr = INT(omp_get_max_threads(), KIND=C_INT)
          mlir_len = cp2k_mlir_format_startup_summary( &
                     INT(para_env%num_pe, KIND=C_INT), omp_thr, mlir_buf, &
                     INT(SIZE(mlir_buf), KIND=C_INT))
          CALL write_mlir_c_buffer(my_output_unit, mlir_buf, mlir_len)
-#endif
          FLUSH (my_output_unit) ! ignore &GLOBAL / FLUSH_SHOULD_FLUSH
       END IF
 
@@ -1320,10 +1312,8 @@ CONTAINS
                                                             sort_by_self_time
       REAL(KIND=dp)                                      :: r_timings
       TYPE(cp_logger_type), POINTER                      :: logger
-#if defined(__MLIR)
       REAL(KIND=C_DOUBLE), DIMENSION(4)                  :: mlir_mem_max, mlir_mem_min, &
                                                             mlir_mem_r0, mlir_mem_sum
-#endif
 
       ! Look if we inherited a failure, more care is needed if so
       ! i.e. the input is most likely not available
@@ -1404,9 +1394,7 @@ CONTAINS
       CALL rm_mp_perf_env()
       CALL rm_timer_env()
 
-#if defined(__MLIR)
       CALL collect_mlir_finalize_mem(para_env, mlir_mem_r0, mlir_mem_min, mlir_mem_max, mlir_mem_sum)
-#endif
 
       IF (para_env%is_source()) THEN
          iw = cp_print_key_unit_nr(logger, root_section, "GLOBAL%PROGRAM_RUN_INFO", &
@@ -1429,10 +1417,8 @@ CONTAINS
 
          ! Print OpenMP issue counter and number of warnings for this workload
          IF (iw > 0) THEN
-#if defined(__MLIR)
             CALL write_mlir_finalize_report(iw, para_env%num_pe, mlir_mem_r0, mlir_mem_min, &
                                             mlir_mem_max, mlir_mem_sum)
-#endif
             IF (0 <= m_omp_trace_issues()) THEN
                WRITE (iw, "(T2,A,I0)") "The number of traced issues for OpenMP : ", m_omp_trace_issues()
             END IF
@@ -1457,7 +1443,6 @@ CONTAINS
 
    END SUBROUTINE cp2k_finalize
 
-#if defined(__MLIR)
    SUBROUTINE write_mlir_c_buffer(unit_nr, cbuf, nchars)
       INTEGER, INTENT(IN)                                :: unit_nr
       CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(:), &
@@ -1528,6 +1513,5 @@ CONTAINS
          WRITE (UNIT=unit_nr, FMT="()")
       END IF
    END SUBROUTINE write_mlir_finalize_report
-#endif
 
 END MODULE environment

@@ -16,10 +16,8 @@
 !> \author JGH (18-Mar-2001)
 ! **************************************************************************************************
 MODULE realspace_grid_types
-#if defined(__MLIR)
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
                                               C_INT
-#endif
    USE cp_array_utils,                  ONLY: cp_1d_r_cp_type
    USE cp_log_handling,                 ONLY: cp_to_string
    USE kahan_sum,                       ONLY: accurate_sum
@@ -44,11 +42,7 @@ MODULE realspace_grid_types
    USE pw_types,                        ONLY: pw_r3d_rs_type
    USE util,                            ONLY: get_limit
 
-#if defined(__MLIR)
 !$ USE OMP_LIB, ONLY: omp_get_thread_num, omp_get_num_threads, omp_in_parallel
-#else
-!$ USE OMP_LIB, ONLY: omp_get_thread_num, omp_get_num_threads
-#endif
 
 #include "../base/base_uses.f90"
 
@@ -150,24 +144,13 @@ MODULE realspace_grid_types
       REAL(KIND=dp), DIMENSION(:), ALLOCATABLE :: halo_scratch
       LOGICAL :: halo_scratch_in_use = .FALSE.
 
-#if defined(__MLIR)
       ! Persistent flat send/recv workspace for rs <-> pw redistribution (Region 5).
       REAL(KIND=dp), DIMENSION(:), ALLOCATABLE :: rs2pw_buf_scratch
       LOGICAL :: rs2pw_buf_in_use = .FALSE.
-#endif
 
    END TYPE realspace_grid_desc_type
 
-#if defined(__MLIR)
    INTERFACE
-      FUNCTION cp2k_mlir_pw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT) :: res
-      END FUNCTION cp2k_mlir_pw_is_enabled
-      FUNCTION cp2k_mlir_pw_rspw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_rspw_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT) :: res
-      END FUNCTION cp2k_mlir_pw_rspw_is_enabled
       SUBROUTINE cp2k_mlir_pack_3d_box_dp(src, nx_s, ny_s, x0, y0, z0, bx, by, bz, dst) &
          BIND(C, name="cp2k_mlir_pack_3d_box_dp")
          IMPORT :: C_DOUBLE, C_INT
@@ -198,7 +181,6 @@ MODULE realspace_grid_types
          INTEGER(KIND=C_INT), VALUE :: nx_d, ny_d, dx0, dy0, dz0, bx, by, bz
       END SUBROUTINE cp2k_mlir_copy_3d_box_dp
    END INTERFACE
-#endif
 
    TYPE realspace_grid_type
 
@@ -1133,12 +1115,10 @@ CONTAINS
       IF (.NOT. in_use) THEN
          IF (ALLOCATED(desc%halo_scratch)) DEALLOCATE (desc%halo_scratch)
       END IF
-#if defined(__MLIR)
       in_use = in_use .OR. desc%rs2pw_buf_in_use
       IF (.NOT. desc%rs2pw_buf_in_use) THEN
          IF (ALLOCATED(desc%rs2pw_buf_scratch)) DEALLOCATE (desc%rs2pw_buf_scratch)
       END IF
-#endif
 !$OMP END CRITICAL (rs_halo_scratch_lock)
       CPASSERT(.NOT. in_use)
 
@@ -1238,8 +1218,7 @@ CONTAINS
       IF (my_id < num_threads) THEN
          z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
          z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
-#if defined(__MLIR)
-         IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+         IF (.TRUE.) THEN
             CALL cp2k_mlir_pack_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
                                           INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
                                           INT(INT(z_lo) - lb3, KIND=C_INT), &
@@ -1248,15 +1227,12 @@ CONTAINS
                                           INT(z_hi - z_lo + 1_int_8, KIND=C_INT), &
                                           dst(:, :, INT(z_lo):INT(z_hi)))
          ELSE
-#endif
          DO z = z_lo, z_hi
             DO y = INT(lb(2), KIND=int_8), INT(ub(2), KIND=int_8)
                dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
             END DO
          END DO
-#if defined(__MLIR)
          END IF
-#endif
       END IF
 !$OMP END PARALLEL
    END SUBROUTINE halo_pack_3d
@@ -1295,8 +1271,7 @@ CONTAINS
       IF (my_id < num_threads) THEN
          z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
          z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
-#if defined(__MLIR)
-         IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+         IF (.TRUE.) THEN
             CALL cp2k_mlir_unpack_add_3d_box_dp(src(:, :, INT(z_lo):INT(z_hi)), dst, &
                                                 INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
                                                 INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
@@ -1305,15 +1280,12 @@ CONTAINS
                                                 INT(ub(2) - lb(2) + 1, KIND=C_INT), &
                                                 INT(z_hi - z_lo + 1_int_8, KIND=C_INT))
          ELSE
-#endif
          DO z = z_lo, z_hi
             DO y = INT(lb(2), KIND=int_8), INT(ub(2), KIND=int_8)
                dst(lb(1):ub(1), y, z) = dst(lb(1):ub(1), y, z) + src(lb(1):ub(1), y, z)
             END DO
          END DO
-#if defined(__MLIR)
          END IF
-#endif
       END IF
 !$OMP END PARALLEL
    END SUBROUTINE halo_unpack_add_3d
@@ -1352,8 +1324,7 @@ CONTAINS
       IF (my_id < num_threads) THEN
          z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
          z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
-#if defined(__MLIR)
-         IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+         IF (.TRUE.) THEN
             CALL cp2k_mlir_unpack_3d_box_dp(src(:, :, INT(z_lo):INT(z_hi)), dst, &
                                             INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
                                             INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
@@ -1362,15 +1333,12 @@ CONTAINS
                                             INT(ub(2) - lb(2) + 1, KIND=C_INT), &
                                             INT(z_hi - z_lo + 1_int_8, KIND=C_INT))
          ELSE
-#endif
          DO z = z_lo, z_hi
             DO y = INT(lb(2), KIND=int_8), INT(ub(2), KIND=int_8)
                dst(lb(1):ub(1), y, z) = src(lb(1):ub(1), y, z)
             END DO
          END DO
-#if defined(__MLIR)
          END IF
-#endif
       END IF
 !$OMP END PARALLEL
    END SUBROUTINE halo_unpack_copy_3d
@@ -1413,11 +1381,9 @@ CONTAINS
                                                             lb_send_up, ub_recv_down, ub_recv_up, &
                                                             ub_send_down, ub_send_up
       LOGICAL                                            :: self_direct, use_halo_scratch, z_direct
-#if defined(__MLIR)
       LOGICAL                                            :: use_flat_rs2pw
       INTEGER(KIND=int_8)                                :: flat_off, tot_r_sz, tot_s_sz
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: flat_buf
-#endif
       LOGICAL, DIMENSION(3)                              :: halo_swapped
       REAL(KIND=dp)                                      :: pw_sum, rs_sum
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:), TARGET   :: local_halo_scratch
@@ -1676,10 +1642,9 @@ CONTAINS
       ALLOCATE (send_bufs(0:rs%desc%group_size - 1))
       ALLOCATE (recv_bufs(0:rs%desc%group_size - 1))
 
-#if defined(__MLIR)
       use_flat_rs2pw = .FALSE.
       NULLIFY (flat_buf)
-      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+      IF (.TRUE.) THEN
 !$OMP CRITICAL (rs_halo_scratch_lock)
          IF (.NOT. rs%desc%rs2pw_buf_in_use) THEN
             rs%desc%rs2pw_buf_in_use = .TRUE.
@@ -1718,7 +1683,6 @@ CONTAINS
             END IF
          END DO
       ELSE
-#endif
       DO i = 0, rs%desc%group_size - 1
          IF (send_sizes(i) /= 0 .AND. .NOT. (self_direct .AND. i == my_rs_rank)) THEN
             ALLOCATE (send_bufs(i)%array(send_sizes(i)))
@@ -1731,9 +1695,7 @@ CONTAINS
             NULLIFY (recv_bufs(i)%array)
          END IF
       END DO
-#if defined(__MLIR)
       END IF
-#endif
 
       ALLOCATE (recv_reqs(0:rs%desc%group_size - 1))
       recv_reqs = mp_request_null
@@ -1791,7 +1753,6 @@ CONTAINS
       DEALLOCATE (recv_reqs)
       DEALLOCATE (send_reqs)
 
-#if defined(__MLIR)
       IF (use_flat_rs2pw) THEN
          DO i = 0, rs%desc%group_size - 1
             NULLIFY (send_bufs(i)%array)
@@ -1802,7 +1763,6 @@ CONTAINS
          rs%desc%rs2pw_buf_in_use = .FALSE.
 !$OMP END CRITICAL (rs_halo_scratch_lock)
       ELSE
-#endif
       DO i = 0, rs%desc%group_size - 1
          IF (ASSOCIATED(send_bufs(i)%array)) THEN
             DEALLOCATE (send_bufs(i)%array)
@@ -1811,9 +1771,7 @@ CONTAINS
             DEALLOCATE (recv_bufs(i)%array)
          END IF
       END DO
-#if defined(__MLIR)
       END IF
-#endif
 
       DEALLOCATE (send_bufs)
       DEALLOCATE (recv_bufs)
@@ -1862,15 +1820,13 @@ CONTAINS
       nx = x2 - x1 + 1
       ny = y2 - y1 + 1
       IF (nx <= 0 .OR. ny <= 0 .OR. z2 < z1) RETURN
-#if defined(__MLIR)
-      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+      IF (.TRUE.) THEN
          CALL cp2k_mlir_pack_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
                                        INT(x1 - lb1, KIND=C_INT), INT(y1 - lb2, KIND=C_INT), &
                                        INT(z1 - lb3, KIND=C_INT), INT(nx, KIND=C_INT), &
                                        INT(ny, KIND=C_INT), INT(z2 - z1 + 1, KIND=C_INT), buf)
          RETURN
       END IF
-#endif
       DO z = z1, z2
          DO y = y1, y2
             k = ((z - z1)*ny + (y - y1))*nx
@@ -1907,15 +1863,13 @@ CONTAINS
       nx = x2 - x1 + 1
       ny = y2 - y1 + 1
       IF (nx <= 0 .OR. ny <= 0 .OR. z2 < z1) RETURN
-#if defined(__MLIR)
-      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+      IF (.TRUE.) THEN
          CALL cp2k_mlir_unpack_3d_box_dp(buf, dst, INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
                                          INT(x1 - lb1, KIND=C_INT), INT(y1 - lb2, KIND=C_INT), &
                                          INT(z1 - lb3, KIND=C_INT), INT(nx, KIND=C_INT), &
                                          INT(ny, KIND=C_INT), INT(z2 - z1 + 1, KIND=C_INT))
          RETURN
       END IF
-#endif
       DO z = z1, z2
          DO y = y1, y2
             k = ((z - z1)*ny + (y - y1))*nx
@@ -1952,18 +1906,15 @@ CONTAINS
          INTENT(INOUT)                                   :: dst
 
       INTEGER                                            :: nx, ny, nz
-#if defined(__MLIR)
       INTEGER                                            :: my_id, num_threads
       INTEGER(KIND=int_8)                                :: nz_8, z_hi, z_lo
       LOGICAL                                            :: in_omp
-#endif
 
       nx = x2 - x1 + 1
       ny = y2 - y1 + 1
       nz = z2 - z1 + 1
       IF (nx <= 0 .OR. ny <= 0 .OR. nz <= 0) RETURN
-#if defined(__MLIR)
-      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+      IF (.TRUE.) THEN
          in_omp = .FALSE.
 !$       in_omp = omp_in_parallel()
          IF (in_omp) THEN
@@ -1999,7 +1950,6 @@ CONTAINS
          END IF
          RETURN
       END IF
-#endif
       dst(x1:x2, y1:y2, z1:z2) = src(x1:x2, y1:y2, z1:z2)
    END SUBROUTINE copy_3d_box
 
@@ -2040,11 +1990,9 @@ CONTAINS
                                                             lb_send_up, ub_recv_down, ub_recv_up, &
                                                             ub_send_down, ub_send_up
       LOGICAL                                            :: self_direct, use_halo_scratch, z_direct
-#if defined(__MLIR)
       LOGICAL                                            :: use_flat_rs2pw
       INTEGER(KIND=int_8)                                :: flat_off, tot_r_sz, tot_s_sz
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: flat_buf
-#endif
       LOGICAL, DIMENSION(3)                              :: halo_swapped
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:), TARGET   :: local_halo_scratch
       REAL(KIND=dp), ASYNCHRONOUS, CONTIGUOUS, &
@@ -2080,10 +2028,9 @@ CONTAINS
       ALLOCATE (send_bufs(0:rs%desc%group_size - 1))
       ALLOCATE (recv_bufs(0:rs%desc%group_size - 1))
 
-#if defined(__MLIR)
       use_flat_rs2pw = .FALSE.
       NULLIFY (flat_buf)
-      IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT) THEN
+      IF (.TRUE.) THEN
 !$OMP CRITICAL (rs_halo_scratch_lock)
          IF (.NOT. rs%desc%rs2pw_buf_in_use) THEN
             rs%desc%rs2pw_buf_in_use = .TRUE.
@@ -2122,7 +2069,6 @@ CONTAINS
             END IF
          END DO
       ELSE
-#endif
       DO i = 0, rs%desc%group_size - 1
          IF (send_sizes(i) /= 0 .AND. .NOT. (self_direct .AND. i == my_rs_rank)) THEN
             ALLOCATE (send_bufs(i)%array(send_sizes(i)))
@@ -2135,9 +2081,7 @@ CONTAINS
             NULLIFY (recv_bufs(i)%array)
          END IF
       END DO
-#if defined(__MLIR)
       END IF
-#endif
 
       ALLOCATE (recv_reqs(0:rs%desc%group_size - 1))
       recv_reqs = mp_request_null
@@ -2195,7 +2139,6 @@ CONTAINS
       DEALLOCATE (recv_reqs)
       DEALLOCATE (send_reqs)
 
-#if defined(__MLIR)
       IF (use_flat_rs2pw) THEN
          DO i = 0, rs%desc%group_size - 1
             NULLIFY (send_bufs(i)%array)
@@ -2206,7 +2149,6 @@ CONTAINS
          rs%desc%rs2pw_buf_in_use = .FALSE.
 !$OMP END CRITICAL (rs_halo_scratch_lock)
       ELSE
-#endif
       DO i = 0, rs%desc%group_size - 1
          IF (ASSOCIATED(send_bufs(i)%array)) THEN
             DEALLOCATE (send_bufs(i)%array)
@@ -2215,9 +2157,7 @@ CONTAINS
             DEALLOCATE (recv_bufs(i)%array)
          END IF
       END DO
-#if defined(__MLIR)
       END IF
-#endif
 
       DEALLOCATE (send_bufs)
       DEALLOCATE (recv_bufs)

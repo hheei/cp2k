@@ -9,9 +9,8 @@
  * \brief Real/complex pack-unpack, orthorhombic i*G multiplication, indirect
  *        G-space gather/scatter, and ray-tile kernels for plane-wave FFTs.
  *
- *        Dense elementwise/pack/unpack/i*G kernels delegate to target-agnostic
- *        AOT MLIR kernels (pw_kernels_mlir.o) when __MLIR is enabled,
- *        with portable C17 fallbacks (zero AVX-512/AVX2 intrinsics).
+ *        Dense elementwise/pack/unpack/i*G kernels delegate unconditionally
+ *        to target-agnostic AOT MLIR kernels (pw_kernels_mlir.o).
  *        Indirect 16-byte complex gather/scatter kernels retain evidence-
  *        justified 4x-unrolled 128-bit SSE2 loads/stores + software prefetch
  *        (never split-complex vgatherqpd/vscatterqpd).
@@ -39,25 +38,14 @@
 #include <xmmintrin.h>
 #endif
 
-#if defined(__MLIR)
 #include "cp2k_pw_c_api.h"
-#endif
 
 /*******************************************************************************
  * \brief dst[i] = (src[i], 0.0) for i < n.
  ******************************************************************************/
 void cp2k_real_to_complex_dp(const int64_t n, const double *restrict src,
                              double _Complex *restrict dst) {
-#if defined(__MLIR)
-  if (cp2k_mlir_pw_is_enabled()) {
-    cp2k_mlir_pw_r2c(n, src, (double *)dst);
-    return;
-  }
-#endif
-  for (int64_t i = 0; i < n; i++) {
-    const double v[2] = {src[i], 0.0};
-    memcpy(dst + i, v, sizeof(v));
-  }
+  cp2k_mlir_pw_r2c(n, src, (double *)dst);
 }
 
 /*******************************************************************************
@@ -66,17 +54,7 @@ void cp2k_real_to_complex_dp(const int64_t n, const double *restrict src,
 void cp2k_complex_to_real_dp(const int64_t n,
                              const double _Complex *restrict src,
                              double *restrict dst) {
-#if defined(__MLIR)
-  if (cp2k_mlir_pw_is_enabled()) {
-    cp2k_mlir_pw_c2r(n, (const double *)src, dst);
-    return;
-  }
-#endif
-  for (int64_t i = 0; i < n; i++) {
-    double v[2];
-    memcpy(v, src + i, sizeof(v));
-    dst[i] = v[0];
-  }
+  cp2k_mlir_pw_c2r(n, (const double *)src, dst);
 }
 
 /*******************************************************************************
@@ -85,23 +63,7 @@ void cp2k_complex_to_real_dp(const int64_t n,
 void cp2k_pack_r2c_pair_dp(const int64_t n, const double *restrict a,
                            const double *restrict b, const double sa,
                            const double sb, double _Complex *restrict dst) {
-#if defined(__MLIR)
-  if (cp2k_mlir_pw_is_enabled()) {
-    cp2k_mlir_pw_pack_pair(n, a, b, sa, sb, (double *)dst);
-    return;
-  }
-#endif
-  if (sa == 1.0 && sb == 1.0) {
-    for (int64_t i = 0; i < n; i++) {
-      const double v[2] = {a[i], b[i]};
-      memcpy(dst + i, v, sizeof(v));
-    }
-  } else {
-    for (int64_t i = 0; i < n; i++) {
-      const double v[2] = {sa * a[i], sb * b[i]};
-      memcpy(dst + i, v, sizeof(v));
-    }
-  }
+  cp2k_mlir_pw_pack_pair(n, a, b, sa, sb, (double *)dst);
 }
 
 /*******************************************************************************
@@ -111,27 +73,7 @@ void cp2k_unpack_c2r_pair_dp(const int64_t n,
                              const double _Complex *restrict src,
                              double *restrict a, double *restrict b,
                              const int add_mode) {
-#if defined(__MLIR)
-  if (cp2k_mlir_pw_is_enabled()) {
-    cp2k_mlir_pw_unpack_pair(n, (const double *)src, a, b, add_mode);
-    return;
-  }
-#endif
-  if (add_mode) {
-    for (int64_t i = 0; i < n; i++) {
-      double v[2];
-      memcpy(v, src + i, sizeof(v));
-      a[i] += v[0];
-      b[i] += v[1];
-    }
-  } else {
-    for (int64_t i = 0; i < n; i++) {
-      double v[2];
-      memcpy(v, src + i, sizeof(v));
-      a[i] = v[0];
-      b[i] = v[1];
-    }
-  }
+  cp2k_mlir_pw_unpack_pair(n, (const double *)src, a, b, add_mode);
 }
 
 /*******************************************************************************
@@ -144,29 +86,8 @@ void cp2k_pack_r2c_pair_scaled_dp(const int64_t n, const double *restrict a,
                                   const double *restrict scale_b,
                                   const double sa, const double sb,
                                   double _Complex *restrict dst) {
-#if defined(__MLIR)
-  if (cp2k_mlir_pw_is_enabled()) {
-    cp2k_mlir_pw_pack_pair_scaled(n, a, b, scale_a, scale_b, sa, sb,
-                                  (double *)dst);
-    return;
-  }
-#endif
-  if (sa == -1.0 && sb == -1.0) {
-    for (int64_t i = 0; i < n; i++) {
-      const double v[2] = {-(scale_a[i] * a[i]), -(scale_b[i] * b[i])};
-      memcpy(dst + i, v, sizeof(v));
-    }
-  } else if (sa == 1.0 && sb == 1.0) {
-    for (int64_t i = 0; i < n; i++) {
-      const double v[2] = {scale_a[i] * a[i], scale_b[i] * b[i]};
-      memcpy(dst + i, v, sizeof(v));
-    }
-  } else {
-    for (int64_t i = 0; i < n; i++) {
-      const double v[2] = {sa * (scale_a[i] * a[i]), sb * (scale_b[i] * b[i])};
-      memcpy(dst + i, v, sizeof(v));
-    }
-  }
+  cp2k_mlir_pw_pack_pair_scaled(n, a, b, scale_a, scale_b, sa, sb,
+                                (double *)dst);
 }
 
 /*******************************************************************************
@@ -174,43 +95,12 @@ void cp2k_pack_r2c_pair_scaled_dp(const int64_t n, const double *restrict a,
  *        g_nyq[i]:
  *          accum == 0: z_out[i]  = (-Im(z_in[i])*g_nyq[i], Re(z_in[i])*g_nyq[i])
  *          accum != 0: z_out[i] += (-Im(z_in[i])*g_nyq[i], Re(z_in[i])*g_nyq[i])
- *        FP contraction is disabled to preserve exact IEEE-754 parity.
  ******************************************************************************/
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((optimize("fp-contract=off")))
-#endif
 void cp2k_ig_mul_ortho_dp(const int64_t ng, const double *restrict g_nyq,
                           const double _Complex *restrict z_in,
                           double _Complex *restrict z_out, const int accum) {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-#if defined(__MLIR)
-  if (cp2k_mlir_pw_is_enabled()) {
-    cp2k_mlir_pw_ig_mul_ortho_local(ng, g_nyq, (const double *)z_in,
-                                    (double *)z_out, accum);
-    return;
-  }
-#endif
-  if (accum) {
-    for (int64_t i = 0; i < ng; i++) {
-      const double g = g_nyq[i];
-      double zin[2], zout[2];
-      memcpy(zin, z_in + i, sizeof(zin));
-      memcpy(zout, z_out + i, sizeof(zout));
-      zout[0] = zout[0] + (-(zin[1] * g));
-      zout[1] = zout[1] + (zin[0] * g);
-      memcpy(z_out + i, zout, sizeof(zout));
-    }
-  } else {
-    for (int64_t i = 0; i < ng; i++) {
-      const double g = g_nyq[i];
-      double zin[2];
-      memcpy(zin, z_in + i, sizeof(zin));
-      const double zout[2] = {-(zin[1] * g), zin[0] * g};
-      memcpy(z_out + i, zout, sizeof(zout));
-    }
-  }
+  cp2k_mlir_pw_ig_mul_ortho_local(ng, g_nyq, (const double *)z_in,
+                                  (double *)z_out, accum);
 }
 
 /*******************************************************************************

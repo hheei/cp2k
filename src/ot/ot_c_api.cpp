@@ -14,14 +14,12 @@
 #include <algorithm>
 
 namespace {
-cp2k::hpc::CachedEnvFlag g_ot_enabled{"CP2K_MLIR_OT", 1};
 cp2k::hpc::CachedEnvFlag g_hotelling_enabled{"CP2K_MLIR_OT_HOTELLING", 1};
 cp2k::hpc::CachedEnvFlag g_dm_enabled{"CP2K_MLIR_OT_DM", 1};
 } // namespace
 
 extern "C" {
 
-int cp2k_mlir_ot_is_enabled(void) { return g_ot_enabled.get(); }
 int cp2k_mlir_ot_hotelling_enabled(void) { return g_hotelling_enabled.get(); }
 int cp2k_mlir_ot_dm_enabled(void) { return g_dm_enabled.get(); }
 
@@ -54,7 +52,7 @@ int cp2k_mlir_ot_hotelling_update(
     int x_nblk_loc, const int *x_row_blk, const int *x_col_blk,
     const int *x_row_off, const int *x_col_off, const int *x_row_sz,
     const int *x_col_sz, double *const *x_blk_ptrs) {
-  if (!g_ot_enabled.enabled() || !g_hotelling_enabled.enabled())
+  if (!g_hotelling_enabled.enabled())
     return 0;
   return cp2k::ot::hotelling_update(
       handle, f_comm, n_blk_rows, row_blk_size, n_ao, use_guess,
@@ -69,8 +67,6 @@ cp2k_mlir_ot_session_t *cp2k_mlir_ot_session_create(
     const int *k_per_spin, int ot_method_id, int diis_m, int safer_diis,
     double ds_min, double eps_taylor, int max_taylor, int has_unit_metric,
     int occupation_precond) {
-  if (!g_ot_enabled.enabled())
-    return nullptr;
   if (nspin <= 0 || nspin > 2 || n_ao <= 0 || n_ao > 32768 || n_blk_rows <= 0)
     return nullptr;
   int k_max = 0;

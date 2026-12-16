@@ -12,34 +12,7 @@
 #include "pw_fft_plan.hpp"
 #include "pw_ops.hpp"
 
-namespace {
-cp2k::hpc::CachedEnvFlag g_pw_enabled("CP2K_MLIR_PW", 1);
-cp2k::hpc::CachedEnvFlag g_pw_half_enabled("CP2K_MLIR_PW_HALF", 1);
-cp2k::hpc::CachedEnvFlag g_pw_ray_xc_enabled("CP2K_MLIR_PW_RAY_XC", 1);
-cp2k::hpc::CachedEnvFlag g_pw_rspw_enabled("CP2K_MLIR_PW_RSPW", 1);
-} // namespace
-
 extern "C" {
-
-int32_t cp2k_mlir_pw_is_enabled(void) {
-#if defined(__FFTW3)
-  return g_pw_enabled.get() ? 1 : 0;
-#else
-  return 0;
-#endif
-}
-
-int32_t cp2k_mlir_pw_half_is_enabled(void) {
-  return g_pw_half_enabled.get() ? 1 : 0;
-}
-
-int32_t cp2k_mlir_pw_ray_xc_is_enabled(void) {
-  return g_pw_ray_xc_enabled.get() ? 1 : 0;
-}
-
-int32_t cp2k_mlir_pw_rspw_is_enabled(void) {
-  return g_pw_rspw_enabled.get() ? 1 : 0;
-}
 
 #if defined(__FFTW3)
 

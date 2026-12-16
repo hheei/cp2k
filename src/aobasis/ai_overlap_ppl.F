@@ -36,10 +36,8 @@ MODULE ai_overlap_ppl
    USE mathlib,                         ONLY: binomial
    USE orbital_pointers,                ONLY: indco,&
                                               ncoset
-#if defined(__MLIR)
    USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
                                               C_INT
-#endif
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -52,7 +50,6 @@ MODULE ai_overlap_ppl
 
    PUBLIC :: ecploc_integral, ppl_integral, ppl_integral_ri
 
-#if defined(__MLIR)
    INTERFACE
       FUNCTION cp2k_mlir_core_ppl_integral( &
          la_max_set, la_min_set, npgfa, rpgfa, zeta, &
@@ -78,7 +75,6 @@ MODULE ai_overlap_ppl
          INTEGER(C_INT) :: handled
       END FUNCTION cp2k_mlir_core_ppl_integral
    END INTERFACE
-#endif
 
 CONTAINS
 
@@ -164,12 +160,9 @@ CONTAINS
       REAL(KIND=dp)                                      :: rho, sab, t, zetc
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: auxint
       REAL(KIND=dp), DIMENSION(3)                        :: pci
-#if defined(__MLIR)
       INTEGER(C_INT)                                     :: mlir_handled
       REAL(C_DOUBLE)                                     :: dummy_p(1), dummy_f(3)
-#endif
 
-#if defined(__MLIR)
       IF (.NOT. PRESENT(hab2)) THEN
          IF (PRESENT(pab)) THEN
             CPASSERT(PRESENT(force_a))
@@ -194,7 +187,6 @@ CONTAINS
          END IF
          IF (mlir_handled /= 0_C_INT) RETURN
       END IF
-#endif
 
       IF (PRESENT(pab)) THEN
          CPASSERT(PRESENT(force_a))

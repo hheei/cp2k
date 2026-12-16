@@ -19,11 +19,9 @@
 !> \author fawzi
 ! **************************************************************************************************
 MODULE xc_pbe
-#if defined(__MLIR)
    USE ISO_C_BINDING, ONLY: C_DOUBLE, &
                             C_INT, &
                             C_INT64_T
-#endif
    USE bibliography, ONLY: Perdew1996, &
                                               Perdew2008,&
                                               Zhang1998,&
@@ -60,13 +58,7 @@ MODULE xc_pbe
 
    PUBLIC :: pbe_lda_info, pbe_lsd_info, pbe_lda_eval, pbe_lsd_eval
 
-#if defined(__MLIR)
    INTERFACE
-      FUNCTION cp2k_mlir_xc_is_enabled() RESULT(res) &
-         BIND(C, name="cp2k_mlir_xc_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT)                                :: res
-      END FUNCTION cp2k_mlir_xc_is_enabled
       SUBROUTINE cp2k_mlir_xc_pbe_lda(n, grad_deriv, eps_rho, kappa, beta, mu, &
                                       scale_ex, scale_ec, rho, norm_drho, &
                                       e_0, e_rho, e_ndrho) &
@@ -95,7 +87,6 @@ MODULE xc_pbe
                                                                e_ndra, e_ndrb
       END SUBROUTINE cp2k_mlir_xc_pbe_lsd
    END INTERFACE
-#endif
 CONTAINS
 
 ! **************************************************************************************************
@@ -329,9 +320,7 @@ CONTAINS
       INTEGER                                            :: handle, npoints, param
       INTEGER, DIMENSION(2, 3)                           :: bo
       REAL(kind=dp)                                      :: epsilon_rho, scale_ec, scale_ex
-#if defined(__MLIR)
       REAL(kind=dp)                                      :: beta_m, kappa_m, mu_m
-#endif
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER :: dummy, e_0, e_ndrho, &
          e_ndrho_ndrho, e_ndrho_ndrho_ndrho, e_ndrho_ndrho_rho, e_ndrho_rho, e_ndrho_rho_rho, &
          e_rho, e_rho_rho, e_rho_rho_rho, norm_drho, rho
@@ -402,9 +391,7 @@ CONTAINS
       CALL section_vals_val_get(pbe_params, "scale_x", r_val=scale_ex)
       CALL section_vals_val_get(pbe_params, "parametrization", i_val=param)
 
-#if defined(__MLIR)
-      IF (cp2k_mlir_xc_is_enabled() /= 0_C_INT .AND. &
-          (grad_deriv == 0 .OR. grad_deriv == 1 .OR. grad_deriv == -1)) THEN
+      IF (grad_deriv == 0 .OR. grad_deriv == 1 .OR. grad_deriv == -1) THEN
          IF (npoints > 0) THEN
             SELECT CASE (param)
             CASE (xc_pbe_orig)
@@ -429,7 +416,6 @@ CONTAINS
          CALL timestop(handle)
          RETURN
       END IF
-#endif
 
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP SHARED(rho,norm_drho,e_0,e_rho,e_ndrho,e_rho_rho,e_ndrho_rho),&
@@ -1407,9 +1393,7 @@ CONTAINS
       INTEGER                                            :: handle, npoints, param
       INTEGER, DIMENSION(2, 3)                           :: bo
       REAL(kind=dp)                                      :: epsilon_rho, scale_ec, scale_ex
-#if defined(__MLIR)
       REAL(kind=dp)                                      :: beta_m, kappa_m, mu_m
-#endif
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER :: dummy, e_0, e_ndr, e_ndr_ndr, &
          e_ndr_ra, e_ndr_rb, e_ndra, e_ndra_ndra, e_ndra_ra, e_ndrb, e_ndrb_ndrb, e_ndrb_rb, e_ra, &
          e_ra_ra, e_ra_rb, e_rb, e_rb_rb, norm_drho, norm_drhoa, norm_drhob, rhoa, rhob
@@ -1505,9 +1489,7 @@ CONTAINS
       CALL section_vals_val_get(pbe_params, "scale_x", r_val=scale_ex)
       CALL section_vals_val_get(pbe_params, "parametrization", i_val=param)
 
-#if defined(__MLIR)
-      IF (cp2k_mlir_xc_is_enabled() /= 0_C_INT .AND. &
-          (grad_deriv == 0 .OR. grad_deriv == 1 .OR. grad_deriv == -1)) THEN
+      IF (grad_deriv == 0 .OR. grad_deriv == 1 .OR. grad_deriv == -1) THEN
          IF (npoints > 0) THEN
             SELECT CASE (param)
             CASE (xc_pbe_orig)
@@ -1533,7 +1515,6 @@ CONTAINS
          CALL timestop(handle)
          RETURN
       END IF
-#endif
 
 !$OMP PARALLEL DEFAULT(NONE),&
 !$OMP SHARED(rhoa,rhob,norm_drho,norm_drhoa,norm_drhob,e_0,e_ra,e_rb,e_ndra_ra),&

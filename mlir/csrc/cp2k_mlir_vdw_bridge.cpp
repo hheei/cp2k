@@ -28,7 +28,6 @@ constexpr int kPilotBatch = 16;
 constexpr int kQ0Tile = CP2K_MLIR_TILE;
 static_assert(kPilotNqs == 20 && kQ0Tile == 64);
 
-cp2k::hpc::CachedEnvFlag g_vdw_enabled("CP2K_MLIR_VDW", 1);
 cp2k::hpc::CachedEnvFlag g_vdw_persist_ws("CP2K_VDW_PERSIST_WS", 1);
 cp2k::hpc::CachedEnvFlag g_vdw_persist_thetas("CP2K_VDW_PERSIST_THETAS", 1);
 std::atomic<int> g_vdw_batch{-1};
@@ -236,11 +235,7 @@ inline void unpack_ray_outer(double *__restrict__ thetas_h_ri, size_t ch_stride,
 
 extern "C" {
 
-int32_t cp2k_mlir_vdw_is_enabled(void) { return g_vdw_enabled.get(); }
-
 int32_t cp2k_mlir_vdw_get_persist_ws(void) {
-  if (!g_vdw_enabled.enabled())
-    return 0;
   return g_vdw_persist_ws.get();
 }
 

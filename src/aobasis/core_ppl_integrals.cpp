@@ -36,8 +36,6 @@ constexpr int kBatch = CP2K_MLIR_CORE_PPL_BATCH;
 static_assert(kBatch == 8);
 constexpr double kPi = 3.141592653589793238462643383279502884197;
 
-cp2k::hpc::CachedEnvFlag g_core_enabled("CP2K_MLIR_CORE", 1);
-
 /* 64-byte-aligned 8-wide primitive-pair value tile. Passing Vec8 by value into
  * inner loops proves non-aliasing to GCC/Clang, generating portable full-width
  * SIMD (AVX-512 / AVX2 / SVE / NEON) with zero target-specific intrinsics. */
@@ -112,8 +110,6 @@ struct PplWorkspace {
 
 extern "C" {
 
-int32_t cp2k_mlir_core_is_enabled(void) { return g_core_enabled.get() ? 1 : 0; }
-
 int32_t cp2k_mlir_core_ppl_integral(
     int32_t la_max_set, int32_t la_min_set, int32_t npgfa, const double *rpgfa,
     const double *zeta, int32_t lb_max_set, int32_t lb_min_set, int32_t npgfb,
@@ -123,9 +119,6 @@ int32_t cp2k_mlir_core_ppl_integral(
     const double *rac, double dac, const double *rbc, double dbc, double *vab,
     int32_t ld_vab, int32_t do_force_a, int32_t do_force_b, const double *pab,
     int32_t ld_pab, double *force_a, double *force_b) {
-  if (!g_core_enabled.get())
-    return 0;
-
   const int da_max = do_force_a ? 1 : 0;
   const int db_max = do_force_b ? 1 : 0;
   const int la_max = la_max_set + da_max;

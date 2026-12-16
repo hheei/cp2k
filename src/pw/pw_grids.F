@@ -84,19 +84,6 @@ MODULE pw_grids
       MODULE PROCEDURE pw_grid_create_extended
    END INTERFACE
 
-#if defined(__MLIR)
-   INTERFACE
-      FUNCTION cp2k_mlir_pw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT) :: res
-      END FUNCTION cp2k_mlir_pw_is_enabled
-      FUNCTION cp2k_mlir_pw_half_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_half_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT) :: res
-      END FUNCTION cp2k_mlir_pw_half_is_enabled
-   END INTERFACE
-#endif
-
 CONTAINS
 
 ! **************************************************************************************************
@@ -1110,9 +1097,7 @@ CONTAINS
                   n = -lo(2) - 2*lbz + 2
                   pw_grid%para%yzq(m, n) = ip
                   yz_mask(m, n) = 0
-#if defined(__MLIR)
-               ELSE IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. &
-                        cp2k_mlir_pw_half_is_enabled() /= 0_C_INT) THEN
+               ELSE
                   m = MERGE(1, -lo(1) - 2*lby + 2, MOD(ny, 2) == 0 .AND. lo(1) == 1)
                   n = MERGE(1, -lo(2) - 2*lbz + 2, MOD(nz, 2) == 0 .AND. lo(2) == 1)
                   IF ((m /= lo(1) .OR. n /= lo(2)) .AND. m >= 1 .AND. m <= i1 .AND. n >= 1 .AND. n <= i2) THEN
@@ -1124,7 +1109,6 @@ CONTAINS
                         yz_mask(m, n) = 0
                      END IF
                   END IF
-#endif
                END IF
             END DO
 

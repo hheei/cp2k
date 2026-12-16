@@ -24,7 +24,6 @@
 ! **************************************************************************************************
 MODULE pw_methods
    #:include "pw_types.fypp"
-#if defined(__MLIR)
    USE ISO_C_BINDING, ONLY: C_ASSOCIATED, &
                             C_DOUBLE, &
                             C_DOUBLE_COMPLEX, &
@@ -32,12 +31,6 @@ MODULE pw_methods
                             C_INT, &
                             C_INT64_T, &
                             C_PTR
-#else
-   USE ISO_C_BINDING, ONLY: C_DOUBLE, &
-                            C_DOUBLE_COMPLEX, &
-                            C_INT, &
-                            C_INT64_T
-#endif
    USE cp_log_handling, ONLY: cp_logger_get_default_io_unit, &
                               cp_to_string
    USE fft_tools, ONLY: BWFFT, &
@@ -94,18 +87,15 @@ MODULE pw_methods
    PUBLIC :: pw_set, pw_truncated
    PUBLIC :: pw_scatter, pw_gather
    PUBLIC :: pw_copy_to_array, pw_copy_from_array
-#if defined(__MLIR)
    PUBLIC :: pw_mlir_xc_grad_spin_paired, pw_mlir_xc_div_spin_paired, &
              pw_mlir_xc_grad_rks, pw_mlir_xc_div_rks, &
              pw_mlir_fft_r3d_to_c1d_gidx_add, pw_mlir_fft_c1d_gidx_to_r3d_scale
-#endif
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'pw_methods'
    LOGICAL, PARAMETER, PRIVATE :: debug_this_module = .FALSE.
    INTEGER, PARAMETER, PUBLIC  ::  do_accurate_sum = 0, &
                                   do_standard_sum = 1
 
-#if defined(__MLIR)
    TYPE :: pw_mlir_mpi_ctx_t
       INTEGER(KIND=C_INT)                                :: plan_h = -1_C_INT
       LOGICAL                                            :: buf_bound = .FALSE.
@@ -115,7 +105,6 @@ MODULE pw_methods
                                                                 fw_rc => NULL(), fw_rd => NULL(), &
                                                                 fw_sc => NULL(), fw_sd => NULL()
    END TYPE pw_mlir_mpi_ctx_t
-#endif
 
    INTERFACE
       SUBROUTINE cp2k_pw_gather_map_c1d(ngpts, gmap, c, pw, has_scale, scale) &
@@ -142,23 +131,6 @@ MODULE pw_methods
          INTEGER(KIND=C_INT), VALUE                         :: negative, has_scale
          REAL(KIND=C_DOUBLE), VALUE                         :: scale
       END SUBROUTINE cp2k_pw_scatter_map_c1d
-#if defined(__MLIR)
-      FUNCTION cp2k_mlir_pw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT)                                :: res
-      END FUNCTION cp2k_mlir_pw_is_enabled
-      FUNCTION cp2k_mlir_pw_half_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_half_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT)                                :: res
-      END FUNCTION cp2k_mlir_pw_half_is_enabled
-      FUNCTION cp2k_mlir_pw_ray_xc_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_ray_xc_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT)                                :: res
-      END FUNCTION cp2k_mlir_pw_ray_xc_is_enabled
-      FUNCTION cp2k_mlir_pw_rspw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_rspw_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT)                                :: res
-      END FUNCTION cp2k_mlir_pw_rspw_is_enabled
       FUNCTION cp2k_mlir_pw_plan_ensure(grid_id, nx, ny, nz, nx_loc, np, my_pos, max_nray, &
                                         yzp, nyzray, x_start, x_cnt, grid_span, spherical, &
                                         ngpts, g_hat, plan_style, want_half, out_is_half) &
@@ -401,7 +373,6 @@ MODULE pw_methods
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(IN) :: src
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(INOUT) :: dst
       END SUBROUTINE cp2k_mlir_pw_axpy_c1d_gidx
-#endif
    END INTERFACE
 
    INTERFACE pw_zero
@@ -1286,29 +1257,26 @@ CONTAINS
             my_allow_noncompatible_grids = .FALSE.
             IF (PRESENT(allow_noncompatible_grids)) my_allow_noncompatible_grids = allow_noncompatible_grids
 
-#if defined(__MLIR)
             #:if kind == 'r3d' and kind2 == 'r3d'
-            IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT) THEN
-               IF (ASSOCIATED(pw1%pw_grid, pw2%pw_grid)) THEN
-                  IF (SIZE(pw2%array) > 0) THEN
-                     CALL cp2k_mlir_pw_axpy_f64_r(SIZE(pw2%array, KIND=C_INT64_T), &
-                                                  my_alpha, my_beta, pw1%array, pw2%array)
-                  END IF
-                  CALL timestop(handle)
-                  RETURN
-               ELSE IF (pw_compatible(pw1%pw_grid, pw2%pw_grid) .OR. my_allow_noncompatible_grids) THEN
-                  IF (ANY(SHAPE(pw1%array) /= SHAPE(pw2%array))) &
-                     CPABORT("Noncommensurate grids not implemented for 3D grids!")
-                  IF (SIZE(pw2%array) > 0) THEN
-                     CALL cp2k_mlir_pw_axpy_f64_r(SIZE(pw2%array, KIND=C_INT64_T), &
-                                                  my_alpha, my_beta, pw1%array, pw2%array)
-                  END IF
-                  CALL timestop(handle)
-                  RETURN
+            IF (ASSOCIATED(pw1%pw_grid, pw2%pw_grid)) THEN
+               IF (SIZE(pw2%array) > 0) THEN
+                  CALL cp2k_mlir_pw_axpy_f64_r(SIZE(pw2%array, KIND=C_INT64_T), &
+                                               my_alpha, my_beta, pw1%array, pw2%array)
                END IF
+               CALL timestop(handle)
+               RETURN
+            ELSE IF (pw_compatible(pw1%pw_grid, pw2%pw_grid) .OR. my_allow_noncompatible_grids) THEN
+               IF (ANY(SHAPE(pw1%array) /= SHAPE(pw2%array))) &
+                  CPABORT("Noncommensurate grids not implemented for 3D grids!")
+               IF (SIZE(pw2%array) > 0) THEN
+                  CALL cp2k_mlir_pw_axpy_f64_r(SIZE(pw2%array, KIND=C_INT64_T), &
+                                               my_alpha, my_beta, pw1%array, pw2%array)
+               END IF
+               CALL timestop(handle)
+               RETURN
             END IF
             #:elif kind == 'c1d' and kind2 == 'c1d'
-            IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. ASSOCIATED(pw1%pw_grid, pw2%pw_grid)) THEN
+            IF (ASSOCIATED(pw1%pw_grid, pw2%pw_grid)) THEN
                IF (SIZE(pw2%array) > 0) THEN
                   CALL cp2k_mlir_pw_axpy_f64_c(2_C_INT64_T*SIZE(pw2%array, KIND=C_INT64_T), &
                                                my_alpha, my_beta, pw1%array, pw2%array)
@@ -1317,7 +1285,6 @@ CONTAINS
                RETURN
             END IF
             #:endif
-#endif
 
             IF (my_beta /= 1.0_dp) THEN
                IF (my_beta == 0.0_dp) THEN
@@ -1367,9 +1334,8 @@ CONTAINS
 !$OMP END PARALLEL DO
                      END IF
                   ELSE IF ((pw1%pw_grid%id_nr == pw2%pw_grid%reference)) THEN
-#if defined(__MLIR)
                      #:if kind == 'c1d' and kind2 == 'c1d'
-                     IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT) THEN
+                     IF (.TRUE.) THEN
                         IF (ng > 0 .AND. my_alpha /= 0.0_dp) THEN
                            CALL cp2k_mlir_pw_axpy_c1d_gidx(INT(ng, KIND=C_INT64_T), my_alpha, &
                                                            MERGE(0_C_INT, 1_C_INT, ng1 >= ng2), &
@@ -1379,9 +1345,6 @@ CONTAINS
                      #:else
                      IF (ng1 >= ng2) THEN
                      #:endif
-#else
-                     IF (ng1 >= ng2) THEN
-#endif
                         IF (my_alpha == 1.0_dp) THEN
 !$OMP PARALLEL DO PRIVATE(i,j) DEFAULT(NONE) SHARED(ng, pw1, pw2)
                            DO i = 1, ng
@@ -1415,9 +1378,8 @@ CONTAINS
                         END IF
                      END IF
                   ELSE IF ((pw2%pw_grid%id_nr == pw1%pw_grid%reference)) THEN
-#if defined(__MLIR)
                      #:if kind == 'c1d' and kind2 == 'c1d'
-                     IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT) THEN
+                     IF (.TRUE.) THEN
                         IF (ng > 0 .AND. my_alpha /= 0.0_dp) THEN
                            CALL cp2k_mlir_pw_axpy_c1d_gidx(INT(ng, KIND=C_INT64_T), my_alpha, &
                                                            MERGE(0_C_INT, 1_C_INT, ng1 >= ng2), &
@@ -1427,9 +1389,6 @@ CONTAINS
                      #:else
                      IF (ng1 >= ng2) THEN
                      #:endif
-#else
-                     IF (ng1 >= ng2) THEN
-#endif
                         IF (my_alpha == 1.0_dp) THEN
 !$OMP PARALLEL DO PRIVATE(i,j) DEFAULT(NONE) SHARED(ng, pw1, pw2)
                            DO i = 1, ng
@@ -1972,20 +1931,16 @@ CONTAINS
                                           !..transform
                                           gscale = 1.0_dp
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
-#if defined(__MLIR)
                                              IF (.NOT. test .AND. &
                                                  pw_mlir_fft_c3d_c1d(FWFFT, pw1%pw_grid, c_in, grays, gscale)) THEN
                                                 CONTINUE
                                              ELSE
-#endif
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                         pw1%pw_grid%para%bo, debug=test, &
                                                         yz_lin=pw1%pw_grid%para%yz_lin, &
                                                         yz_tile=pw1%pw_grid%para%yz_tile, scale_out=gscale)
-#if defined(__MLIR)
                                              END IF
-#endif
                                           ELSE
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%bo, debug=test)
@@ -2003,14 +1958,12 @@ CONTAINS
                                              CALL pw_gpu_r3dc1d_3d_ps(pw1, pw2)
                                           ELSE
 #endif
-#if defined(__MLIR)
                                              IF (.NOT. test .AND. pw1%pw_grid%para%ray_distribution .AND. &
                                                  pw_mlir_fft_r3d_c1d(FWFFT, pw1%pw_grid, pw1%array, pw2%array)) THEN
                                                 CALL timestop(handle)
                                                 CALL timestop(handle2)
                                                 RETURN
                                              END IF
-#endif
                                              IF (.NOT. ps_plane_fills_grays(pw1%pw_grid, grays)) grays = z_zero
                                              gscale = 1.0_dp
                                              IF (pw1%pw_grid%para%ray_distribution) THEN
@@ -2048,20 +2001,16 @@ CONTAINS
                                           c_in => pw2%array
                                           !..transform
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
-#if defined(__MLIR)
                                              IF (.NOT. test .AND. &
                                                  pw_mlir_fft_c3d_c1d(BWFFT, pw1%pw_grid, c_in, grays)) THEN
                                                 CONTINUE
                                              ELSE
-#endif
                                              CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                         pw1%pw_grid%para%bo, debug=test, &
                                                         yz_lin=pw1%pw_grid%para%yz_lin, &
                                                         yz_tile=pw1%pw_grid%para%yz_tile)
-#if defined(__MLIR)
                                              END IF
-#endif
                                           ELSE
                                              CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
                                                         pw1%pw_grid%para%bo, debug=test)
@@ -2075,14 +2024,12 @@ CONTAINS
                                              CALL pw_gpu_c1dr3d_3d_ps(pw1, pw2)
                                           ELSE
 #endif
-#if defined(__MLIR)
                                              IF (.NOT. test .AND. pw1%pw_grid%para%ray_distribution .AND. &
                                                  pw_mlir_fft_r3d_c1d(BWFFT, pw1%pw_grid, pw2%array, pw1%array)) THEN
                                                 CALL timestop(handle)
                                                 CALL timestop(handle2)
                                                 RETURN
                                              END IF
-#endif
 !..   prepare input
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  PW_SCATTER : 2d -> 1d "
@@ -2712,8 +2659,7 @@ CONTAINS
                      CPASSERT(idir >= 1 .AND. idir <= 3)
                      CPASSERT(ASSOCIATED(pw_in%pw_grid, pw_out%pw_grid))
 
-#if defined(__MLIR)
-                     IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. SIZE(pw_out%array) > 0) THEN
+                     IF (SIZE(pw_out%array) > 0) THEN
                         CALL cp2k_mlir_pw_derive_strided(SIZE(pw_out%array, KIND=C_INT64_T), &
                                                          INT(idir - 1, KIND=C_INT), &
                                                          pw_out%pw_grid%g, pw_in%array, &
@@ -2721,7 +2667,6 @@ CONTAINS
                         CALL timestop(handle)
                         RETURN
                      END IF
-#endif
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_in, pw_out, idir) PRIVATE(idx, g, z)
                      DO idx = 1, SIZE(pw_out%array)
                         g = pw_out%pw_grid%g(idir, idx)
@@ -2760,8 +2705,7 @@ CONTAINS
                      CPASSERT(idir >= 1 .AND. idir <= 3)
                      CPASSERT(ASSOCIATED(pw_in%pw_grid, pw_out%pw_grid))
 
-#if defined(__MLIR)
-                     IF (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. SIZE(pw_out%array) > 0) THEN
+                     IF (SIZE(pw_out%array) > 0) THEN
                         IF (alpha /= 0.0_dp) THEN
                            CALL cp2k_mlir_pw_derive_strided(SIZE(pw_out%array, KIND=C_INT64_T), &
                                                             INT(idir - 1, KIND=C_INT), &
@@ -2771,7 +2715,6 @@ CONTAINS
                         CALL timestop(handle)
                         RETURN
                      END IF
-#endif
                      ! same branches as pw_axpy
                      IF (alpha == 1.0_dp) THEN
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_in, pw_out, idir) PRIVATE(idx, g, z)
@@ -3117,7 +3060,6 @@ CONTAINS
                      END IF
                   END SUBROUTINE pw_axpy_r1d
 
-#if defined(__MLIR)
 ! **************************************************************************************************
 !> \brief Ensure C/FFTW3 distributed plane-FFT plan handle for a PW grid.
 !>        All eligibility checks use global grid/FFT config so MPI ranks never diverge.
@@ -3136,7 +3078,6 @@ CONTAINS
 
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
-                     IF (cp2k_mlir_pw_is_enabled() == 0_C_INT) RETURN
                      CALL fft_get_config(ftype=ftype, a2a_sgl=a2a_sgl, pstyle=pstyle)
                      IF (ftype /= 3 .OR. a2a_sgl) RETURN
                      IF (pw_grid%para%mode /= PW_MODE_DISTRIBUTED) RETURN
@@ -3171,7 +3112,7 @@ CONTAINS
                                  INT(pw_grid%grid_span, KIND=C_INT), &
                                  MERGE(1_C_INT, 0_C_INT, pw_grid%spherical), &
                                  INT(ngpts, KIND=C_INT), pw_grid%g_hat, INT(pstyle, KIND=C_INT), &
-                                 MERGE(1_C_INT, 0_C_INT, want_half .AND. cp2k_mlir_pw_half_is_enabled() /= 0_C_INT), &
+                                 MERGE(1_C_INT, 0_C_INT, want_half), &
                                  is_half)
                      ELSE
                         plan_h = cp2k_mlir_pw_plan_ensure( &
@@ -3183,7 +3124,7 @@ CONTAINS
                                  INT(pw_grid%grid_span, KIND=C_INT), &
                                  MERGE(1_C_INT, 0_C_INT, pw_grid%spherical), &
                                  0_C_INT, dummy_ghat, INT(pstyle, KIND=C_INT), &
-                                 MERGE(1_C_INT, 0_C_INT, want_half .AND. cp2k_mlir_pw_half_is_enabled() /= 0_C_INT), &
+                                 MERGE(1_C_INT, 0_C_INT, want_half), &
                                  is_half)
                      END IF
                      DEALLOCATE (p2p, x_start, x_cnt)
@@ -3364,9 +3305,7 @@ CONTAINS
                      pg_f => c1d_fine%pw_grid
                      ng_coarse = pg_c%ngpts_cut_local
                      ng_fine = SIZE(c1d_fine%array)
-                     local_ok = (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. &
-                                 cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT .AND. &
-                                 (.NOT. pg_c%spherical) .AND. (.NOT. pg_f%spherical) .AND. &
+                     local_ok = ((.NOT. pg_c%spherical) .AND. (.NOT. pg_f%spherical) .AND. &
                                  pg_c%ngpts_cut <= pg_f%ngpts_cut .AND. &
                                  ng_coarse <= ng_fine .AND. &
                                  SIZE(r3d_coarse%array, 2) == pg_c%npts(2) .AND. &
@@ -3445,9 +3384,7 @@ CONTAINS
                      pg_f => c1d_fine%pw_grid
                      ng_coarse = pg_c%ngpts_cut_local
                      ng_fine = SIZE(c1d_fine%array)
-                     local_ok = (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. &
-                                 cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT .AND. &
-                                 (.NOT. pg_c%spherical) .AND. (.NOT. pg_f%spherical) .AND. &
+                     local_ok = ((.NOT. pg_c%spherical) .AND. (.NOT. pg_f%spherical) .AND. &
                                  pg_c%ngpts_cut <= pg_f%ngpts_cut .AND. &
                                  ng_coarse <= ng_fine .AND. &
                                  SIZE(r3d_coarse%array, 2) == pg_c%npts(2) .AND. &
@@ -3591,8 +3528,7 @@ CONTAINS
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
 
                      done = .FALSE.
-                     local_ok = (cp2k_mlir_pw_ray_xc_is_enabled() /= 0_C_INT .AND. &
-                                 pw_grid%grid_span == FULLSPACE .AND. (.NOT. pw_grid%spherical) .AND. &
+                     local_ok = (pw_grid%grid_span == FULLSPACE .AND. (.NOT. pw_grid%spherical) .AND. &
                                  SIZE(rho_ra%array, 2) == pw_grid%npts(2) .AND. &
                                  SIZE(rho_ra%array, 3) == pw_grid%npts(3))
 
@@ -3608,8 +3544,7 @@ CONTAINS
                      ! before any rank branches into collective Alltoallv calls.
                      flags(1) = MERGE(1, 0, local_ok)
                      flags(2) = MERGE(1, 0, use_rho_g)
-                     flags(3) = MERGE(1, 0, cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. &
-                                      cp2k_mlir_pw_half_is_enabled() /= 0_C_INT)
+                     flags(3) = 1
                      CALL pw_grid%para%group%min(flags)
                      IF (flags(1) == 0) RETURN
                      use_rho_g = (flags(2) == 1)
@@ -3772,8 +3707,7 @@ CONTAINS
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
 
                      done = .FALSE.
-                     local_ok = (cp2k_mlir_pw_ray_xc_is_enabled() /= 0_C_INT .AND. &
-                                 pw_grid%grid_span == FULLSPACE .AND. (.NOT. pw_grid%spherical) .AND. &
+                     local_ok = (pw_grid%grid_span == FULLSPACE .AND. (.NOT. pw_grid%spherical) .AND. &
                                  SIZE(vxc_a%array, 2) == pw_grid%npts(2) .AND. &
                                  SIZE(vxc_a%array, 3) == pw_grid%npts(3))
                      plan_h = -1_C_INT
@@ -3863,8 +3797,7 @@ CONTAINS
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
 
                      done = .FALSE.
-                     local_ok = (cp2k_mlir_pw_ray_xc_is_enabled() /= 0_C_INT .AND. &
-                                 (.NOT. pw_grid%spherical) .AND. &
+                     local_ok = ((.NOT. pw_grid%spherical) .AND. &
                                  SIZE(drho(1)%array, 2) == pw_grid%npts(2) .AND. &
                                  SIZE(drho(1)%array, 3) == pw_grid%npts(3))
                      flags(1) = MERGE(1, 0, local_ok)
@@ -3967,8 +3900,7 @@ CONTAINS
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
 
                      done = .FALSE.
-                     local_ok = (cp2k_mlir_pw_ray_xc_is_enabled() /= 0_C_INT .AND. &
-                                 (.NOT. pw_grid%spherical) .AND. &
+                     local_ok = ((.NOT. pw_grid%spherical) .AND. &
                                  SIZE(vxc_r%array, 2) == pw_grid%npts(2) .AND. &
                                  SIZE(vxc_r%array, 3) == pw_grid%npts(3))
                      plan_h = -1_C_INT
@@ -4018,6 +3950,5 @@ CONTAINS
                      done = .TRUE.
                      CALL timestop(handle)
                   END FUNCTION pw_mlir_xc_div_rks
-#endif
 
                   END MODULE pw_methods

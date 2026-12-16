@@ -16,7 +16,6 @@ extern "C" {
 #endif
 
 /* Runtime feature toggles (0 = disabled/fallback, 1 = enabled). */
-int cp2k_mlir_ot_is_enabled(void);
 int cp2k_mlir_ot_hotelling_enabled(void);
 int cp2k_mlir_ot_dm_enabled(void);
 
