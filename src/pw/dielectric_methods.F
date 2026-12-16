@@ -65,23 +65,31 @@ CONTAINS
 !>       06.2014 created [Hossein Bani-Hashemian]
 !> \author Mohammad Hossein Bani-Hashemian
 ! **************************************************************************************************
-   SUBROUTINE dielectric_create(dielectric, pw_pool, dielectric_params, need_derivatives)
+   SUBROUTINE dielectric_create(dielectric, pw_pool, dielectric_params, need_derivatives, need_eps)
       TYPE(dielectric_type), INTENT(INOUT), POINTER      :: dielectric
       TYPE(pw_pool_type), POINTER                        :: pw_pool
       TYPE(dielectric_parameters), INTENT(IN)            :: dielectric_params
       LOGICAL, INTENT(IN)                                :: need_derivatives
+      LOGICAL, INTENT(IN), OPTIONAL                      :: need_eps
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'dielectric_create'
 
       INTEGER                                            :: handle, i
+      LOGICAL                                            :: my_need_eps
 
       CALL timeset(routineN, handle)
 
+      my_need_eps = .TRUE.
+      IF (PRESENT(need_eps)) my_need_eps = need_eps
+
       IF (.NOT. ASSOCIATED(dielectric)) THEN
          ALLOCATE (dielectric)
-         ALLOCATE (dielectric%eps)
-         CALL pw_pool%create_pw(dielectric%eps)
-         CALL pw_set(dielectric%eps, 1.0_dp)
+         NULLIFY (dielectric%eps)
+         IF (my_need_eps) THEN
+            ALLOCATE (dielectric%eps)
+            CALL pw_pool%create_pw(dielectric%eps)
+            CALL pw_set(dielectric%eps, 1.0_dp)
+         END IF
          IF (need_derivatives) THEN
             ALLOCATE (dielectric%deps_drho)
             CALL pw_pool%create_pw(dielectric%deps_drho)

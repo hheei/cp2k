@@ -92,12 +92,14 @@ CONTAINS
       IF (ASSOCIATED(dielectric)) THEN
          can_give_back = PRESENT(pw_pool)
          IF (can_give_back) can_give_back = ASSOCIATED(pw_pool)
-         IF (can_give_back) THEN
-            CALL pw_pool%give_back_pw(dielectric%eps)
-         ELSE
-            CALL dielectric%eps%release()
+         IF (ASSOCIATED(dielectric%eps)) THEN
+            IF (can_give_back) THEN
+               CALL pw_pool%give_back_pw(dielectric%eps)
+            ELSE
+               CALL dielectric%eps%release()
+            END IF
+            DEALLOCATE (dielectric%eps)
          END IF
-         DEALLOCATE (dielectric%eps)
          ! The density derivative and all three gradient fields are allocated together.
          IF (ASSOCIATED(dielectric%deps_drho)) THEN
             IF (can_give_back) THEN

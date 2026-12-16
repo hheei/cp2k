@@ -62,12 +62,15 @@ MODULE ps_implicit_types
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Rinv
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: B
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Bt
-      ! (\Delta^-1)*B^t, kept only for the direct mixed-periodic vacuum solver
+      ! (\Delta^-1)*B^t, kept only for the direct mixed/mixed-periodic vacuum solver
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: QAinvxBt
-      ! contiguous exact-nonzero runs per tile of B^t, for the direct vacuum solver
+      ! local 1D grid size for the direct vacuum solver (when dense B/Bt are omitted)
+      INTEGER :: data_size = 0
+      ! contiguous exact-nonzero runs + exact FP64 values per tile of B^t, for the direct vacuum solver
       INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_ptr
       INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_start
       INTEGER, DIMENSION(:), ALLOCATABLE :: B_run_end
+      REAL(dp), DIMENSION(:), ALLOCATABLE :: B_run_vals
       ! local G-space conjugate partner map (-k mod npts) for direct G-space vacuum solve
       LOGICAL :: has_g_conj = .FALSE.
       INTEGER, DIMENSION(:), ALLOCATABLE :: g_conj_idx
@@ -114,41 +117,54 @@ CONTAINS
                CALL pw_pool%give_back_pw(ps_implicit_env%initial_guess)
                DEALLOCATE (ps_implicit_env%initial_guess)
             END IF
-            CALL pw_pool%give_back_pw(ps_implicit_env%v_eps)
-            CALL pw_pool%give_back_pw(ps_implicit_env%cstr_charge)
-            DEALLOCATE (ps_implicit_env%v_eps, ps_implicit_env%cstr_charge)
+            IF (ASSOCIATED(ps_implicit_env%v_eps)) THEN
+               CALL pw_pool%give_back_pw(ps_implicit_env%v_eps)
+               DEALLOCATE (ps_implicit_env%v_eps)
+            END IF
+            IF (ASSOCIATED(ps_implicit_env%cstr_charge)) THEN
+               IF (ASSOCIATED(ps_implicit_env%cstr_charge%pw_grid, pw_pool%pw_grid)) THEN
+                  CALL pw_pool%give_back_pw(ps_implicit_env%cstr_charge)
+               ELSE
+                  CALL ps_implicit_env%cstr_charge%release()
+               END IF
+               DEALLOCATE (ps_implicit_env%cstr_charge)
+            END IF
             CALL dbc_release(ps_implicit_env%contacts, do_dbc_cube, pw_pool=pw_pool)
          ELSE
             IF (ASSOCIATED(ps_implicit_env%initial_guess)) THEN
                CALL ps_implicit_env%initial_guess%release()
                DEALLOCATE (ps_implicit_env%initial_guess)
             END IF
-            CALL ps_implicit_env%v_eps%release()
+            IF (ASSOCIATED(ps_implicit_env%v_eps)) THEN
+               CALL ps_implicit_env%v_eps%release()
+               DEALLOCATE (ps_implicit_env%v_eps)
+            END IF
             IF (ASSOCIATED(ps_implicit_env%cstr_charge)) THEN
                CALL ps_implicit_env%cstr_charge%release()
                DEALLOCATE (ps_implicit_env%cstr_charge)
             END IF
-            DEALLOCATE (ps_implicit_env%v_eps)
             CALL dbc_release(ps_implicit_env%contacts, do_dbc_cube)
          END IF
 
          IF (ALLOCATED(ps_implicit_env%initial_lambda)) DEALLOCATE (ps_implicit_env%initial_lambda)
          IF (ALLOCATED(ps_implicit_env%latest_lambda)) DEALLOCATE (ps_implicit_env%latest_lambda)
-         DEALLOCATE (ps_implicit_env%B)
-         DEALLOCATE (ps_implicit_env%Bt)
+         IF (ALLOCATED(ps_implicit_env%B)) DEALLOCATE (ps_implicit_env%B)
+         IF (ALLOCATED(ps_implicit_env%Bt)) DEALLOCATE (ps_implicit_env%Bt)
          IF (ALLOCATED(ps_implicit_env%QAinvxBt)) DEALLOCATE (ps_implicit_env%QAinvxBt)
          IF (ALLOCATED(ps_implicit_env%B_run_ptr)) DEALLOCATE (ps_implicit_env%B_run_ptr)
          IF (ALLOCATED(ps_implicit_env%B_run_start)) DEALLOCATE (ps_implicit_env%B_run_start)
          IF (ALLOCATED(ps_implicit_env%B_run_end)) DEALLOCATE (ps_implicit_env%B_run_end)
+         IF (ALLOCATED(ps_implicit_env%B_run_vals)) DEALLOCATE (ps_implicit_env%B_run_vals)
          IF (ALLOCATED(ps_implicit_env%g_conj_idx)) DEALLOCATE (ps_implicit_env%g_conj_idx)
          ps_implicit_env%has_g_conj = .FALSE.
+         ps_implicit_env%data_size = 0
          DEALLOCATE (ps_implicit_env%QS)
          DEALLOCATE (ps_implicit_env%Rinv)
          DEALLOCATE (ps_implicit_env%v_D)
          DEALLOCATE (ps_implicit_env%osc_frac)
          DEALLOCATE (ps_implicit_env%frequency)
          DEALLOCATE (ps_implicit_env%phase)
-         DEALLOCATE (ps_implicit_env%idx_1dto3d)
+         IF (ALLOCATED(ps_implicit_env%idx_1dto3d)) DEALLOCATE (ps_implicit_env%idx_1dto3d)
 
          CALL dielectric_release(ps_implicit_env%dielectric, pw_pool)
          boundary_condition = ps_implicit_params%boundary_condition
