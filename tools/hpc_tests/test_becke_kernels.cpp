@@ -686,19 +686,32 @@ int main() {
                     cutoffsq, adjust, aijq, should_skip, 2, catomsq, 1, goffq, gatomsq,
                     gcoeffsq, cav_conf, 1.0e-4, cav_conf ? cavq.data() : nullptr,
                     bo_lo_q[2], bo_hi_q[2], 0, wp_tmp, nullptr, 1, &q_cache);
-                if (rc_wc != 0 || q_cache == nullptr) {
+                if (rc_wc != 0) {
                   std::fprintf(stderr, "FAIL weight_and_cache rc=%d\n", rc_wc);
                   return 1;
                 }
-                std::vector<double> q_cached(static_cast<size_t>(nspins) * 2, -99.0);
-                int32_t rc_qc = cp2k_hpc_becke_charges_from_cache(
-                    q_cache, static_cast<int64_t>(ngridq), 2, nspins, dvolq,
-                    rho_aq.data(), (nspins == 2) ? rho_bq.data() : nullptr,
-                    q_cached.data());
-                if (rc_qc != 0) {
-                  std::fprintf(stderr, "FAIL charges_from_cache rc=%d\n", rc_qc);
+                // Without small-grid floor, dense small grid aborts caching cleanly
+                // when active entries exceed 25% of dense (ncatom * ngrid).
+                if (cav_conf == 0 && q_cache != nullptr) {
+                  std::fprintf(stderr,
+                               "FAIL expected dense small grid to abort cache without floor\n");
                   cp2k_hpc_becke_charge_cache_destroy(&q_cache);
                   return 1;
+                }
+                for (size_t i = 0; i < ngridq; ++i) {
+                  max_q_err = std::max(max_q_err, std::abs(w_tmp[i] - rw[0][i]));
+                }
+                std::vector<double> q_cached(static_cast<size_t>(nspins) * 2, -99.0);
+                if (q_cache != nullptr) {
+                  int32_t rc_qc = cp2k_hpc_becke_charges_from_cache(
+                      q_cache, static_cast<int64_t>(ngridq), 2, nspins, dvolq,
+                      rho_aq.data(), (nspins == 2) ? rho_bq.data() : nullptr,
+                      q_cached.data());
+                  if (rc_qc != 0) {
+                    std::fprintf(stderr, "FAIL charges_from_cache rc=%d\n", rc_qc);
+                    cp2k_hpc_becke_charge_cache_destroy(&q_cache);
+                    return 1;
+                  }
                 }
                 for (int c = 0; c < 2; ++c) {
                   double ref_qa = 0.0, ref_qb = 0.0;
@@ -706,25 +719,37 @@ int main() {
                     ref_qa += rq[c][i] * rho_aq[i];
                     if (nspins == 2) ref_qb += rq[c][i] * rho_bq[i];
                   }
-                  if (!std::isfinite(q_out[c]) || !std::isfinite(q_cached[c]) ||
-                      !std::isfinite(ref_qa)) {
+                  if (!std::isfinite(q_out[c]) || !std::isfinite(ref_qa)) {
                     std::fprintf(stderr, "FAIL non-finite streaming charge c=%d\n", c);
                     cp2k_hpc_becke_charge_cache_destroy(&q_cache);
                     return 1;
                   }
                   max_q_err = std::max(max_q_err, std::abs(q_out[c] - dvolq * ref_qa));
-                  max_q_err = std::max(max_q_err, std::abs(q_cached[c] - dvolq * ref_qa));
-                  max_q_err = std::max(max_q_err, std::abs(q_cached[c] - q_out[c]));
+                  if (q_cache != nullptr) {
+                    if (!std::isfinite(q_cached[c])) {
+                      std::fprintf(stderr, "FAIL non-finite cached charge c=%d\n", c);
+                      cp2k_hpc_becke_charge_cache_destroy(&q_cache);
+                      return 1;
+                    }
+                    max_q_err = std::max(max_q_err, std::abs(q_cached[c] - dvolq * ref_qa));
+                    max_q_err = std::max(max_q_err, std::abs(q_cached[c] - q_out[c]));
+                  }
                   if (nspins == 2) {
-                    if (!std::isfinite(q_out[2 + c]) || !std::isfinite(q_cached[2 + c]) ||
-                        !std::isfinite(ref_qb)) {
+                    if (!std::isfinite(q_out[2 + c]) || !std::isfinite(ref_qb)) {
                       std::fprintf(stderr, "FAIL non-finite streaming charge spin2 c=%d\n", c);
                       cp2k_hpc_becke_charge_cache_destroy(&q_cache);
                       return 1;
                     }
                     max_q_err = std::max(max_q_err, std::abs(q_out[2 + c] - dvolq * ref_qb));
-                    max_q_err = std::max(max_q_err, std::abs(q_cached[2 + c] - dvolq * ref_qb));
-                    max_q_err = std::max(max_q_err, std::abs(q_cached[2 + c] - q_out[2 + c]));
+                    if (q_cache != nullptr) {
+                      if (!std::isfinite(q_cached[2 + c])) {
+                        std::fprintf(stderr, "FAIL non-finite cached charge spin2 c=%d\n", c);
+                        cp2k_hpc_becke_charge_cache_destroy(&q_cache);
+                        return 1;
+                      }
+                      max_q_err = std::max(max_q_err, std::abs(q_cached[2 + c] - dvolq * ref_qb));
+                      max_q_err = std::max(max_q_err, std::abs(q_cached[2 + c] - q_out[2 + c]));
+                    }
                   }
                 }
                 cp2k_hpc_becke_charge_cache_destroy(&q_cache);
@@ -792,61 +817,90 @@ int main() {
         std::fprintf(stderr, "FAIL streaming invalid-args rc!=-1 check\n");
         return 1;
       }
-      // Cache lifecycle (rebuild/replace, build_cache=0 reset, empty slab/cavity, invalid args)
+      // Sparse cache lifecycle (localized sparse grid succeeds; rebuild/replace,
+      // build_cache=0 reset, empty slab/cavity, invalid args)
       {
         cp2k_hpc_becke_charge_cache_destroy(nullptr);
-        std::vector<double> w_lc(ngridq, 0.0), q_lc(4, -99.0);
+        const int32_t bo_sp_lo[3] = {-8, -8, -8};
+        const int32_t bo_sp_hi[3] = {7, 7, 7};
+        const size_t ngrid_sp = 16u * 16u * 16u;
+        const double dr_sp[3] = {1.0, 1.0, 1.0};
+        const double shift_sp[3] = {0.0, 0.0, 0.0};
+        const double cell_sp[3] = {16.0, 16.0, 16.0};
+        const double dvol_sp = 1.0;
+        const double cutoffs_sp[4] = {2.2, 2.2, 2.2, 2.2};
+        const double coords_sp[12] = {6.0, 8.0, 8.0, 10.0, 8.0, 8.0,
+                                      8.0, 6.0, 8.0, 8.0, 10.0, 8.0};
+        std::vector<double> rho_asp(ngrid_sp), rho_bsp(ngrid_sp);
+        for (size_t i = 0; i < ngrid_sp; ++i) {
+          rho_asp[i] = 0.15 + 0.005 * static_cast<double>(i % 13);
+          rho_bsp[i] = 0.10 + 0.004 * static_cast<double>(i % 11);
+        }
+        std::vector<double> w_lc(ngrid_sp, 0.0), q_stream_sp(4, -99.0),
+            q_lc(4, -99.0);
         double *wp_lc[1] = {w_lc.data()};
         cp2k_hpc_becke_charge_cache_t *lc_cache = nullptr;
-        if (cp2k_hpc_becke_weight_and_cache(
-                natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
-                cutoffsq, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
-                1.0e-4, nullptr, bo_lo_q[2], bo_hi_q[2], 0, wp_lc, nullptr, 1,
-                &lc_cache) != 0 ||
+        if (cp2k_hpc_becke_atomic_charges_streaming(
+                natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0],
+                coords_sp, cutoffs_sp, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq,
+                gcoeffsq, 0, 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 2,
+                dvol_sp, rho_asp.data(), rho_bsp.data(), q_stream_sp.data()) != 0 ||
+            cp2k_hpc_becke_weight_and_cache(
+                natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0],
+                coords_sp, cutoffs_sp, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq,
+                gcoeffsq, 0, 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0,
+                wp_lc, nullptr, 1, &lc_cache) != 0 ||
             lc_cache == nullptr) {
-          std::fprintf(stderr, "FAIL cache lifecycle build 1\n");
+          std::fprintf(stderr, "FAIL sparse cache lifecycle build 1\n");
           return 1;
         }
         // Replace live handle in-place (ASan/LSan verifies old cache freed)
         if (cp2k_hpc_becke_weight_and_cache(
-                natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
-                cutoffsq, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
-                1.0e-4, nullptr, bo_lo_q[2], bo_hi_q[2], 0, wp_lc, nullptr, 1,
-                &lc_cache) != 0 ||
-            lc_cache == nullptr) {
-          std::fprintf(stderr, "FAIL cache lifecycle rebuild replace\n");
+                natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0],
+                coords_sp, cutoffs_sp, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq,
+                gcoeffsq, 0, 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0,
+                wp_lc, nullptr, 1, &lc_cache) != 0 ||
+            lc_cache == nullptr ||
+            cp2k_hpc_becke_charges_from_cache(
+                lc_cache, static_cast<int64_t>(ngrid_sp), 2, 2, dvol_sp,
+                rho_asp.data(), rho_bsp.data(), q_lc.data()) != 0) {
+          std::fprintf(stderr, "FAIL sparse cache lifecycle rebuild replace\n");
+          cp2k_hpc_becke_charge_cache_destroy(&lc_cache);
           return 1;
         }
+        for (int c = 0; c < 4; ++c) {
+          max_q_err = std::max(max_q_err, std::abs(q_lc[c] - q_stream_sp[c]));
+        }
         const double qnan = std::numeric_limits<double>::quiet_NaN();
-        if (cp2k_hpc_becke_charges_from_cache(nullptr, static_cast<int64_t>(ngridq), 2,
-                                              1, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq) + 1, 2,
-                                              1, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 3,
-                                              1, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
-                                              0, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
-                                              3, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
-                                              1, -1.0, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
-                                              1, qnan, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
-                                              1, dvolq, nullptr, nullptr, q_lc.data()) != -1 ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
-                                              2, dvolq, rho_aq.data(), nullptr, q_lc.data()) != -1 ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
-                                              1, dvolq, rho_aq.data(), nullptr, nullptr) != -1) {
+        if (cp2k_hpc_becke_charges_from_cache(nullptr, static_cast<int64_t>(ngrid_sp), 2,
+                                              1, dvol_sp, rho_asp.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp) + 1, 2,
+                                              1, dvol_sp, rho_asp.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp), 3,
+                                              1, dvol_sp, rho_asp.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp), 2,
+                                              0, dvol_sp, rho_asp.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp), 2,
+                                              3, dvol_sp, rho_asp.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp), 2,
+                                              1, -1.0, rho_asp.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp), 2,
+                                              1, qnan, rho_asp.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp), 2,
+                                              1, dvol_sp, nullptr, nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp), 2,
+                                              2, dvol_sp, rho_asp.data(), nullptr, q_lc.data()) != -1 ||
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp), 2,
+                                              1, dvol_sp, rho_asp.data(), nullptr, nullptr) != -1) {
           std::fprintf(stderr, "FAIL charges_from_cache invalid-args rc!=-1\n");
           cp2k_hpc_becke_charge_cache_destroy(&lc_cache);
           return 1;
         }
         // build_cache == 0 clears existing cache handle cleanly
         if (cp2k_hpc_becke_weight_and_cache(
-                natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
-                cutoffsq, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
-                1.0e-4, nullptr, bo_lo_q[2], bo_hi_q[2], 0, wp_lc, nullptr, 0,
+                natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0], coords_sp,
+                cutoffs_sp, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
+                1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0, wp_lc, nullptr, 0,
                 &lc_cache) != 0 ||
             lc_cache != nullptr) {
           std::fprintf(stderr, "FAIL build_cache=0 did not clear handle\n");
@@ -855,13 +909,13 @@ int main() {
         // Empty cavity (cavity_confine=1, cavity=nullptr) yields valid empty cache returning 0
         q_lc = {7.0, 8.0, 9.0, 10.0};
         if (cp2k_hpc_becke_weight_and_cache(
-                natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
-                cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 1,
-                1.0e-4, nullptr, bo_lo_q[2], bo_hi_q[2], 0, wp_lc, nullptr, 1,
+                natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0], coords_sp,
+                cutoffs_sp, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 1,
+                1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0, wp_lc, nullptr, 1,
                 &lc_cache) != 0 ||
             lc_cache == nullptr ||
-            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngridq), 2,
-                                              2, dvolq, rho_aq.data(), rho_bq.data(),
+            cp2k_hpc_becke_charges_from_cache(lc_cache, static_cast<int64_t>(ngrid_sp), 2,
+                                              2, dvol_sp, rho_asp.data(), rho_bsp.data(),
                                               q_lc.data()) != 0 ||
             q_lc[0] != 0.0 || q_lc[1] != 0.0 || q_lc[2] != 0.0 || q_lc[3] != 0.0) {
           std::fprintf(stderr, "FAIL empty cavity cache check\n");
@@ -870,8 +924,8 @@ int main() {
         }
         // Empty slab clears cache handle without error
         if (cp2k_hpc_becke_weight_and_cache(
-                natomq, bo_empty_lo, bo_empty_hi, drq, shiftq, cellq, perds[0], coordsq,
-                cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
+                natomq, bo_empty_lo, bo_empty_hi, dr_sp, shift_sp, cell_sp, perds[0], coords_sp,
+                cutoffs_sp, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
                 1.0e-4, nullptr, 5, 4, 0, wp_lc, nullptr, 1, &lc_cache) != 0 ||
             lc_cache != nullptr) {
           std::fprintf(stderr, "FAIL empty slab cache check\n");
@@ -979,10 +1033,243 @@ int main() {
         return 1;
       }
     }
+
+    // R2 General-cell & stored-gradients verification:
+    //  (a) Orthorhombic parity (eval_general + stored gradients contraction == force_general)
+    //  (b) Partial Z slab grad_iz_lo..grad_iz_hi & just_gradients (weight_ptrs == nullptr)
+    //  (c) Skew triclinic cell weights, charges, stored gradients, and FD derivative parity
+    double max_gen_err = 0.0;
+    {
+      // (a) + (b) Orthorhombic stored gradients & partial Z-slab check
+      const int32_t natom_g = 3;
+      const int32_t bo_lo_g[3] = {-4, -4, -4};
+      const int32_t bo_hi_g[3] = {3, 3, 3};
+      const int32_t nx_g = 8, ny_g = 8, nz_g = 8;
+      const size_t ngrid_g = 512;
+      const double L_g[3] = {10.0, 10.0, 10.0};
+      const double dr_g[3] = {L_g[0] / nx_g, L_g[1] / ny_g, L_g[2] / nz_g};
+      const double dvol_g = dr_g[0] * dr_g[1] * dr_g[2];
+      const double hmat_o[9] = {L_g[0], 0, 0, 0, L_g[1], 0, 0, 0, L_g[2]};
+      const double hinv_o[9] = {1.0 / L_g[0], 0, 0, 0, 1.0 / L_g[1], 0, 0, 0, 1.0 / L_g[2]};
+      const double dh_o[9] = {dr_g[0], 0, 0, 0, dr_g[1], 0, 0, 0, dr_g[2]};
+      const double org_o[3] = {0.5 * L_g[0], 0.5 * L_g[1], 0.5 * L_g[2]};
+      const double shift_o[3] = {0.0, 0.0, 0.0};
+      const int32_t perd_o[3] = {1, 1, 1};
+      const double coords_g[9] = {3.2, 4.1, 4.7, 6.4, 5.3, 4.9, 4.8, 6.7, 5.8};
+      const double cutoffs_g[3] = {4.2, 4.0, 4.1};
+      const double aij_g[9] = {0.0, 0.1, -0.05, -0.1, 0.0, 0.08, 0.05, -0.08, 0.0};
+      const int32_t catoms_g[2] = {1, 3};
+      const int32_t goff_g[3] = {0, 1, 2};
+      const int32_t gatoms_g[2] = {1, 3};
+      const double gcoeffs_g[2] = {1.0, 1.0};
+      const double sw_g[4] = {dvol_g, 0.5 * dvol_g, -dvol_g, 0.25 * dvol_g};
+      std::vector<double> rho_ga(ngrid_g), rho_gb(ngrid_g);
+      for (size_t i = 0; i < ngrid_g; ++i) {
+        rho_ga[i] = 0.05 + 0.01 * std::sin(0.17 * i);
+        rho_gb[i] = 0.03 + 0.008 * std::cos(0.11 * i);
+      }
+
+      std::vector<double> w0_ref(ngrid_g), w1_ref(ngrid_g), w0_gen(ngrid_g), w1_gen(ngrid_g);
+      double *wp_ref[2] = {w0_ref.data(), w1_ref.data()};
+      double *wp_gen[2] = {w0_gen.data(), w1_gen.data()};
+      std::vector<double> c0_gen(ngrid_g), c1_gen(ngrid_g);
+      double *cp_gen[2] = {c0_gen.data(), c1_gen.data()};
+      const size_t grad_sz = 2u * static_cast<size_t>(3 * natom_g) * ngrid_g;
+      std::vector<double> grad0(grad_sz / 2, -99.0), grad1(grad_sz / 2, -99.0);
+      double *gp_gen[2] = {grad0.data(), grad1.data()};
+      std::vector<double> f_gen(2 * 3 * natom_g, 0.0), q_gen(4, 0.0);
+
+      if (cp2k_hpc_becke_weight(
+              natom_g, bo_lo_g, bo_hi_g, dr_g, shift_o, L_g, perd_o, coords_g,
+              cutoffs_g, 1, aij_g, 1, 2, catoms_g, 2, goff_g, gatoms_g, gcoeffs_g,
+              0, 1.0e-6, nullptr, -4, 3, 0, wp_ref, nullptr) != 0 ||
+          cp2k_hpc_becke_eval_general(
+              natom_g, bo_lo_g, bo_hi_g, hmat_o, hinv_o, dh_o, org_o, perd_o,
+              coords_g, cutoffs_g, 1, aij_g, 1, 2, catoms_g, 2, goff_g, gatoms_g,
+              gcoeffs_g, 0, 1.0e-6, nullptr, -4, 3, wp_gen, cp_gen, 0, nullptr,
+              bo_lo_g[2], bo_hi_g[2], gp_gen) != 0 ||
+          cp2k_hpc_becke_force_general(
+              natom_g, bo_lo_g, bo_hi_g, hmat_o, hinv_o, dh_o, org_o, perd_o,
+              coords_g, cutoffs_g, 1, aij_g, 1, 2, catoms_g, 2, goff_g, gatoms_g,
+              gcoeffs_g, 0, 1.0e-6, nullptr, -4, 3, 2, rho_ga.data(), rho_gb.data(),
+              sw_g, f_gen.data()) != 0 ||
+          cp2k_hpc_becke_atomic_charges_general(
+              natom_g, bo_lo_g, bo_hi_g, hmat_o, hinv_o, dh_o, org_o, perd_o,
+              coords_g, cutoffs_g, 1, aij_g, 1, 2, catoms_g, 2, goff_g, gatoms_g,
+              gcoeffs_g, 0, 1.0e-6, nullptr, -4, 3, 2, dvol_g, rho_ga.data(),
+              rho_gb.data(), q_gen.data()) != 0) {
+        std::fprintf(stderr, "FAIL R2 ortho general API rc!=0\n");
+        return 1;
+      }
+      for (size_t i = 0; i < ngrid_g; ++i) {
+        max_gen_err = std::max(max_gen_err, std::abs(w0_gen[i] - w0_ref[i]));
+        max_gen_err = std::max(max_gen_err, std::abs(w1_gen[i] - w1_ref[i]));
+      }
+      // Contract stored gradients against density and compare to force_general
+      for (int g = 0; g < 2; ++g) {
+        const double *gp = gp_gen[g];
+        for (int a = 0; a < natom_g; ++a) {
+          for (int d = 0; d < 3; ++d) {
+            double sum = 0.0;
+            for (size_t i = 0; i < ngrid_g; ++i) {
+              const double reff = sw_g[2 * g + 0] * rho_ga[i] + sw_g[2 * g + 1] * rho_gb[i];
+              sum += gp[i * (3 * natom_g) + 3 * a + d] * reff;
+            }
+            max_gen_err = std::max(max_gen_err, std::abs(sum - f_gen[g * 3 * natom_g + 3 * a + d]));
+          }
+        }
+      }
+      // Compare atomic charges from dense charge_ptrs against atomic_charges_general
+      for (int c = 0; c < 2; ++c) {
+        const double *cp = cp_gen[c];
+        double qa = 0.0, qb = 0.0;
+        for (size_t i = 0; i < ngrid_g; ++i) {
+          qa += cp[i] * rho_ga[i] * dvol_g;
+          qb += cp[i] * rho_gb[i] * dvol_g;
+        }
+        max_gen_err = std::max(max_gen_err, std::abs(qa - q_gen[c]));
+        max_gen_err = std::max(max_gen_err, std::abs(qb - q_gen[2 + c]));
+      }
+      // Partial grad_iz slab [-2..1] + just_gradients (weight_ptrs == nullptr)
+      const int32_t gz_lo = -2, gz_hi = 1;
+      const size_t part_n = static_cast<size_t>(nx_g) * ny_g * (gz_hi - gz_lo + 1);
+      std::vector<double> pgrad0(part_n * 3 * natom_g, -77.0), pgrad1(part_n * 3 * natom_g, -77.0);
+      double *pgp[2] = {pgrad0.data(), pgrad1.data()};
+      if (cp2k_hpc_becke_eval_general(
+              natom_g, bo_lo_g, bo_hi_g, hmat_o, hinv_o, dh_o, org_o, perd_o,
+              coords_g, cutoffs_g, 1, aij_g, 1, 2, catoms_g, 2, goff_g, gatoms_g,
+              gcoeffs_g, 0, 1.0e-6, nullptr, -4, 3, nullptr, nullptr, 0, nullptr,
+              gz_lo, gz_hi, pgp) != 0) {
+        std::fprintf(stderr, "FAIL R2 partial slab just_gradients rc!=0\n");
+        return 1;
+      }
+      const size_t plane_vals = static_cast<size_t>(nx_g) * ny_g * 3 * natom_g;
+      const size_t z_off = static_cast<size_t>(gz_lo - bo_lo_g[2]) * plane_vals;
+      for (size_t k = 0; k < part_n * 3 * natom_g; ++k) {
+        max_gen_err = std::max(max_gen_err, std::abs(pgrad0[k] - grad0[z_off + k]));
+        max_gen_err = std::max(max_gen_err, std::abs(pgrad1[k] - grad1[z_off + k]));
+      }
+
+      // (c) Skew triclinic cell (60-deg + tilt) weights, stored gradients & FD check
+      const int32_t bo_tlo[3] = {-3, -3, -3};
+      const int32_t bo_thi[3] = {2, 2, 2};
+      const int32_t nt[3] = {6, 6, 6};
+      const size_t ngrid_t = 216;
+      // Columns: a1=(9,0,0), a2=(4.5, 7.794228634059948, 0), a3=(1.2, 0.8, 8.5)
+      const double a1[3] = {9.0, 0.0, 0.0};
+      const double a2[3] = {4.5, 4.5 * std::sqrt(3.0), 0.0};
+      const double a3[3] = {1.2, 0.8, 8.5};
+      const double hmat_t[9] = {a1[0], a1[1], a1[2], a2[0], a2[1], a2[2], a3[0], a3[1], a3[2]};
+      const double dh_t[9] = {a1[0] / nt[0], a1[1] / nt[0], a1[2] / nt[0],
+                              a2[0] / nt[1], a2[1] / nt[1], a2[2] / nt[1],
+                              a3[0] / nt[2], a3[1] / nt[2], a3[2] / nt[2]};
+      // Exact analytic upper-triangular 3x3 inverse of hmat_t (col-major):
+      double hinv_t[9] = {0.0};
+      {
+        const double c00 = hmat_t[4] * hmat_t[8] - hmat_t[7] * hmat_t[5];
+        const double c01 = -(hmat_t[3] * hmat_t[8] - hmat_t[6] * hmat_t[5]);
+        const double c02 = hmat_t[3] * hmat_t[7] - hmat_t[6] * hmat_t[4];
+        const double det = hmat_t[0] * c00 + hmat_t[1] * c01 + hmat_t[2] * c02;
+        const double id = 1.0 / det;
+        hinv_t[0] = c00 * id;
+        hinv_t[1] = -(hmat_t[1] * hmat_t[8] - hmat_t[7] * hmat_t[2]) * id;
+        hinv_t[2] = (hmat_t[1] * hmat_t[5] - hmat_t[4] * hmat_t[2]) * id;
+        hinv_t[3] = c01 * id;
+        hinv_t[4] = (hmat_t[0] * hmat_t[8] - hmat_t[6] * hmat_t[2]) * id;
+        hinv_t[5] = -(hmat_t[0] * hmat_t[5] - hmat_t[3] * hmat_t[2]) * id;
+        hinv_t[6] = c02 * id;
+        hinv_t[7] = -(hmat_t[0] * hmat_t[7] - hmat_t[6] * hmat_t[1]) * id;
+        hinv_t[8] = (hmat_t[0] * hmat_t[4] - hmat_t[3] * hmat_t[1]) * id;
+      }
+      const double org_t[3] = {
+          0.5 * (a1[0] + a2[0] + a3[0]),
+          0.5 * (a1[1] + a2[1] + a3[1]),
+          0.5 * (a1[2] + a2[2] + a3[2])};
+      // Fractional coords placed interior to test continuous triclinic minimum-image + FD:
+      const double f_atoms[9] = {0.35, 0.42, 0.48, 0.62, 0.55, 0.44, 0.48, 0.31, 0.61};
+      double coords_t[9]{};
+      for (int a = 0; a < 3; ++a) {
+        for (int r = 0; r < 3; ++r) {
+          coords_t[3 * a + r] =
+              f_atoms[3 * a + 0] * a1[r] +
+              f_atoms[3 * a + 1] * a2[r] +
+              f_atoms[3 * a + 2] * a3[r];
+        }
+      }
+      // Large cutoffs so all pairs active cleanly (smooth interior FD) + Wigner-Seitz wrap check
+      const double cutoffs_t[3] = {20.0, 20.0, 20.0};
+      std::vector<double> rho_t(ngrid_t, 0.0);
+      for (size_t i = 0; i < ngrid_t; ++i) {
+        rho_t[i] = 0.07 + 0.02 * std::sin(0.23 * i);
+      }
+      std::vector<double> wt0(ngrid_t), wt1(ngrid_t), gt0(ngrid_t * 9), gt1(ngrid_t * 9),
+          ft(18, 0.0);
+      double *wtp_t[2] = {wt0.data(), wt1.data()};
+      double *gtp_t[2] = {gt0.data(), gt1.data()};
+      const double sw_t[4] = {1.0, 0.0, 1.0, 0.0};
+      if (cp2k_hpc_becke_eval_general(
+              3, bo_tlo, bo_thi, hmat_t, hinv_t, dh_t, org_t, perd_o, coords_t,
+              cutoffs_t, 1, aij_g, 1, 2, catoms_g, 2, goff_g, gatoms_g, gcoeffs_g,
+              0, 1.0e-6, nullptr, -3, 2, wtp_t, nullptr, 0, nullptr, -3, 2,
+              gtp_t) != 0 ||
+          cp2k_hpc_becke_force_general(
+              3, bo_tlo, bo_thi, hmat_t, hinv_t, dh_t, org_t, perd_o, coords_t,
+              cutoffs_t, 1, aij_g, 1, 2, catoms_g, 2, goff_g, gatoms_g, gcoeffs_g,
+              0, 1.0e-6, nullptr, -3, 2, 1, rho_t.data(), nullptr, sw_t,
+              ft.data()) != 0) {
+        std::fprintf(stderr, "FAIL R2 triclinic eval/force rc!=0\n");
+        return 1;
+      }
+      // Contraction parity on triclinic cell
+      for (int g = 0; g < 2; ++g) {
+        for (int a = 0; a < 3; ++a) {
+          for (int d = 0; d < 3; ++d) {
+            double s = 0.0;
+            for (size_t i = 0; i < ngrid_t; ++i) {
+              s += gtp_t[g][i * 9 + 3 * a + d] * rho_t[i];
+            }
+            max_gen_err = std::max(max_gen_err, std::abs(s - ft[g * 9 + 3 * a + d]));
+          }
+        }
+      }
+      // Finite-difference check on triclinic cell (away from cutoff jumps since cutoffs=20)
+      double max_tri_fd_err = 0.0;
+      const double h_fd = 1.0e-6;
+      for (int a = 0; a < 3; ++a) {
+        for (int d = 0; d < 3; ++d) {
+          double Ip0 = 0.0, Im0 = 0.0;
+          for (int sgn : {+1, -1}) {
+            double c2[9];
+            std::copy(coords_t, coords_t + 9, c2);
+            c2[3 * a + d] += sgn * h_fd;
+            std::vector<double> w_p0(ngrid_t), w_p1(ngrid_t);
+            double *wpp[2] = {w_p0.data(), w_p1.data()};
+            if (cp2k_hpc_becke_eval_general(
+                    3, bo_tlo, bo_thi, hmat_t, hinv_t, dh_t, org_t, perd_o, c2,
+                    cutoffs_t, 1, aij_g, 1, 2, catoms_g, 2, goff_g, gatoms_g,
+                    gcoeffs_g, 0, 1.0e-6, nullptr, -3, 2, wpp, nullptr, 0,
+                    nullptr, 0, -1, nullptr) != 0) {
+              return 1;
+            }
+            double s = 0.0;
+            for (size_t i = 0; i < ngrid_t; ++i) {
+              s += w_p0[i] * rho_t[i];
+            }
+            if (sgn > 0) Ip0 = s; else Im0 = s;
+          }
+          max_tri_fd_err = std::max(max_tri_fd_err, std::abs(ft[3 * a + d] - (Ip0 - Im0) / (2.0 * h_fd)));
+        }
+      }
+      if (!(max_gen_err <= 1.0e-13) || !(max_tri_fd_err <= 1.0e-7)) {
+        std::fprintf(stderr, "FAIL R2 general/triclinic err=%.3e tri_fd=%.3e\n",
+                     max_gen_err, max_tri_fd_err);
+        return 1;
+      }
+    }
     std::printf(
         "PASS test_becke_kernels (perd XYZ/XY/NONE, adjust/skip/cavity/empty/FD=%.3e/"
-        "streamQ=%.3e/pyth=%.3e)\n",
-        max_fd_err, max_q_err, max_pyth_err);
+        "streamQ=%.3e/pyth=%.3e/gen=%.3e)\n",
+        max_fd_err, max_q_err, max_pyth_err, max_gen_err);
   }
   return 0;
 }
