@@ -1942,7 +1942,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertIn("-DCP2K_USE_FFTW3=ON", cmd)
         self.assertIn("-DCP2K_USE_LIBXC=ON", cmd)
         self.assertIn("-DCP2K_LINKER=mold", cmd)
-        self.assertFalse(any(tok.startswith("-DCP2K_MLIR_") for tok in cmd))
+        self.assertFalse(any("MLIR" in tok for tok in cmd))
         # Conflicting -O1 -g RELWITHDEBINFO overrides must be stripped so profile's -O3 takes effect
         self.assertFalse(any(tok.startswith("-DCMAKE_C_FLAGS_RELWITHDEBINFO=") for tok in cmd))
         self.assertFalse(any(tok.startswith("-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=") for tok in cmd))
@@ -1982,8 +1982,7 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertIn("-DCMAKE_BUILD_TYPE=Generic", plan["command"])
         self.assertIn("-DCP2K_USE_MPI=ON", plan["command"])
         self.assertIn("-DCP2K_USE_FFTW3=ON", plan["command"])
-        self.assertFalse(any(tok.startswith("-DCP2K_USE_MLIR=") for tok in plan["command"]))
-        self.assertFalse(any(tok.startswith("-DCP2K_MLIR_") for tok in plan["command"]))
+        self.assertFalse(any("MLIR" in tok for tok in plan["command"]))
         # Must NOT auto-switch compilers or inject host-specific library path overrides
         self.assertFalse(any(tok.startswith("-DCMAKE_C_COMPILER=") for tok in plan["command"]))
         self.assertFalse(any(tok.startswith("-DCP2K_BLAS_LINK_LIBRARIES=") for tok in plan["command"]))
@@ -2422,19 +2421,109 @@ class TestProvenanceAndAdvisories(unittest.TestCase):
                 "CP2K_PW_MODE": "1",
                 "CP2K_XC_MODE": "1",
                 "CP2K_OT_MODE": "1",
-                "CP2K_MLIR_DIAG": "",
+                "CP2K_HPC_VDW": "1",
+                "CP2K_HPC_DIAG": "",
             }
         )
         self.assertEqual(
             got,
             {
                 "CP2K_FM_BLAS_THREADS": "1",
+                "CP2K_HPC_VDW": "1",
                 "CP2K_IMPLICIT_VACUUM": "0",
                 "CP2K_OMP_TRACE": "0",
                 "CP2K_VDW_BATCH": "2",
                 "CP2K_VDW_PERSIST_WS": "1",
             },
         )
+
+    def test_collect_runtime_backend_env_hashes_skala_model_paths(self):
+        import hashlib
+        from cp2k_dev_lib.provenance_compare import (
+            collect_runtime_backend_env,
+            evaluate_comparability,
+            render_comparability_block,
+        )
+
+        dir_a = self.root / "models_alpha"
+        dir_b = self.root / "models_beta"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        model_a = dir_a / "skala_weights_a.pt"
+        model_b = dir_b / "renamed_copy_b.pt"
+        model_diff = dir_b / "skala_weights_v2.pt"
+        model_missing = self.root / "nonexistent_dir" / "missing_skala.pt"
+
+        payload_v1 = b"skala-functional-weights-v1\x00\x01\x02"
+        payload_v2 = b"skala-functional-weights-v2\x00\x01\x03"
+        model_a.write_bytes(payload_v1)
+        model_b.write_bytes(payload_v1)
+        model_diff.write_bytes(payload_v2)
+        digest_v1 = hashlib.sha256(payload_v1).hexdigest()
+        digest_v2 = hashlib.sha256(payload_v2).hexdigest()
+
+        env_a = collect_runtime_backend_env(
+            {
+                "GAUXC_SKALA_MODEL": str(model_a),
+                "GAUXC_SKALA_CUDA_MODEL": str(model_missing),
+            }
+        )
+        env_b = collect_runtime_backend_env(
+            {
+                "GAUXC_SKALA_MODEL": str(model_b),
+                "GAUXC_SKALA_CUDA_MODEL": str(model_missing),
+            }
+        )
+        env_dir = collect_runtime_backend_env({"GAUXC_SKALA_MODEL": str(dir_a)})
+        env_diff = collect_runtime_backend_env(
+            {
+                "GAUXC_SKALA_MODEL": str(model_diff),
+                "GAUXC_SKALA_CUDA_MODEL": str(model_missing),
+            }
+        )
+
+        self.assertEqual(env_a["GAUXC_SKALA_MODEL"], f"sha256:{digest_v1}")
+        self.assertEqual(env_a["GAUXC_SKALA_CUDA_MODEL"], "<missing>")
+        self.assertEqual(env_b, env_a)
+        self.assertEqual(env_dir["GAUXC_SKALA_MODEL"], "<unreadable>")
+        self.assertEqual(env_diff["GAUXC_SKALA_MODEL"], f"sha256:{digest_v2}")
+
+        for forbidden in (str(dir_a), str(dir_b), "skala_weights", "missing_skala"):
+            for record in (env_a, env_b, env_dir, env_diff):
+                self.assertNotIn(forbidden, json.dumps(record))
+
+        base_a = {
+            "profile": "xc",
+            "level": "quick",
+            "measurement": {"repeats": 1, "warmup": 0, "wisdom": False},
+            "provenance": {
+                "input_sha256": "abc",
+                "build_type": "Release",
+                "compiler_cxx": "/usr/bin/g++",
+                "compiler_flags": {"c": "-O3", "cxx": "-O3", "fortran": "-O3"},
+                "cp2k_flags": ["fftw3", "gauxc", "libxc"],
+                "runtime_backend_env": env_a,
+                "host": "n1",
+                "cpu_model": "EPYC",
+                "mpiexec": "mpirun",
+            },
+        }
+        base_b = json.loads(json.dumps(base_a))
+        base_b["provenance"]["runtime_backend_env"] = env_b
+        dims_same, warns_same = evaluate_comparability(base_a, base_b, [{"abs_delta_energy": 0.0}])
+        self.assertEqual(dims_same["runtime_backend"]["status"], "MATCH")
+        self.assertEqual(warns_same, [])
+
+        base_diff = json.loads(json.dumps(base_a))
+        base_diff["provenance"]["runtime_backend_env"] = env_diff
+        dims_diff, warns_diff = evaluate_comparability(base_a, base_diff, [{"abs_delta_energy": 0.0}])
+        self.assertEqual(dims_diff["runtime_backend"]["status"], "DIFFERENT")
+        rendered_diff = "\n".join(render_comparability_block(dims_diff))
+        combined = rendered_diff + "\n" + "\n".join(warns_diff)
+        self.assertIn(f"sha256:{digest_v1}", combined)
+        self.assertIn(f"sha256:{digest_v2}", combined)
+        for forbidden in (str(dir_a), str(dir_b), "skala_weights_a", "skala_weights_v2"):
+            self.assertNotIn(forbidden, combined)
 
     def test_runtime_thread_advisories(self):
         from cp2k_dev_lib.env_doctor import collect_runtime_advisories, parse_omp_stacksize_bytes

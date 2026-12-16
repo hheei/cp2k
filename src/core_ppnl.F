@@ -65,28 +65,28 @@ MODULE core_ppnl
    PUBLIC :: build_core_ppnl
 
    INTERFACE
-      SUBROUTINE cp2k_mlir_core_ppnl_h_accum(na, nb, np, swap_ab, &
+      SUBROUTINE cp2k_hpc_core_ppnl_h_accum(na, nb, np, swap_ab, &
                                              acint0, ld_ac, achint0, ld_ach, &
                                              bcint0, ld_bc, bchint0, ld_bch, &
-                                             h_loc, ld_h) BIND(C, NAME="cp2k_mlir_core_ppnl_h_accum")
+                                             h_loc, ld_h) BIND(C, NAME="cp2k_hpc_core_ppnl_h_accum")
          IMPORT :: C_DOUBLE, C_INT, C_PTR
          INTEGER(C_INT), VALUE :: na, nb, np, swap_ab
          INTEGER(C_INT), VALUE :: ld_ac, ld_ach, ld_bc, ld_bch, ld_h
          TYPE(C_PTR), VALUE :: acint0, achint0, bcint0, bchint0
          REAL(C_DOUBLE), INTENT(INOUT) :: h_loc(*)
-      END SUBROUTINE cp2k_mlir_core_ppnl_h_accum
+      END SUBROUTINE cp2k_hpc_core_ppnl_h_accum
 
-      SUBROUTINE cp2k_mlir_core_ppnl_forces(na, nb, np, swap_ab, &
+      SUBROUTINE cp2k_hpc_core_ppnl_forces(na, nb, np, swap_ab, &
                                             p_block, ld_p, &
                                             acint, ld_ac1, ld_ac2, achint0, ld_ach, &
                                             bcint, ld_bc1, ld_bc2, bchint0, ld_bch, &
-                                            fa, fb) BIND(C, NAME="cp2k_mlir_core_ppnl_forces")
+                                            fa, fb) BIND(C, NAME="cp2k_hpc_core_ppnl_forces")
          IMPORT :: C_DOUBLE, C_INT, C_PTR
          INTEGER(C_INT), VALUE :: na, nb, np, swap_ab, ld_p
          INTEGER(C_INT), VALUE :: ld_ac1, ld_ac2, ld_ach, ld_bc1, ld_bc2, ld_bch
          TYPE(C_PTR), VALUE :: p_block, acint, achint0, bcint, bchint0
          REAL(C_DOUBLE), INTENT(OUT) :: fa(3), fb(3)
-      END SUBROUTINE cp2k_mlir_core_ppnl_forces
+      END SUBROUTINE cp2k_hpc_core_ppnl_forces
    END INTERFACE
 
 CONTAINS
@@ -184,9 +184,9 @@ CONTAINS
 !$    INTEGER(KIND=int_8)                                :: iatom8
 !$    INTEGER                                            :: lock_num, hash
 !$    INTEGER, PARAMETER                                 :: nlock = 501
-      LOGICAL                                            :: has_ppnl_hit, use_mlir_ppnl
+      LOGICAL                                            :: has_ppnl_hit, use_hpc_ppnl
       INTEGER                                            :: h_cols, h_rows, ld_hloc
-      INTEGER(C_INT)                                     :: mlir_swap
+      INTEGER(C_INT)                                     :: hpc_swap
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: h_loc
 
       MARK_USED(int_8)
@@ -526,12 +526,12 @@ CONTAINS
          force_thread = 0.0_dp
          at_thread = 0.0_dp
          pv_thread = 0.0_dp
-         use_mlir_ppnl = (.NOT. do_dR)
+         use_hpc_ppnl = (.NOT. do_dR)
 
 !$OMP PARALLEL &
 !$OMP DEFAULT (NONE) &
-!$OMP SHARED  (use_mlir_ppnl, maxsgf) &
-!$OMP PRIVATE (h_loc, has_ppnl_hit, h_rows, h_cols, ld_hloc, mlir_swap) &
+!$OMP SHARED  (use_hpc_ppnl, maxsgf) &
+!$OMP PRIVATE (h_loc, has_ppnl_hit, h_rows, h_cols, ld_hloc, hpc_swap) &
 !$OMP SHARED  (do_kp, basis_set, matrix_h, matrix_l, cell_to_index,&
 !$OMP          sab_orb, matrix_p, sap_int, nkind, eps_ppnl, force, &
 !$OMP          doat, do_dR, deltaR, maxder, nder, &
@@ -557,7 +557,7 @@ CONTAINS
 !$OMP END DO
 
          ld_hloc = 0
-         IF (use_mlir_ppnl) THEN
+         IF (use_hpc_ppnl) THEN
             ld_hloc = MAX(maxsgf, 1)
             ALLOCATE (h_loc(ld_hloc, ld_hloc))
          END IF
@@ -626,9 +626,9 @@ CONTAINS
                h_rows = SIZE(h_block, 1)
                h_cols = SIZE(h_block, 2)
                IF (iatom <= jatom) THEN
-                  mlir_swap = 0_C_INT
+                  hpc_swap = 0_C_INT
                ELSE
-                  mlir_swap = 1_C_INT
+                  hpc_swap = 1_C_INT
                END IF
 
                DO kkind = 1, nkind
@@ -656,14 +656,14 @@ CONTAINS
                            na = SIZE(acint, 1)
                            np = SIZE(acint, 2)
                            nb = SIZE(bcint, 1)
-                           IF (use_mlir_ppnl .AND. h_rows <= ld_hloc .AND. h_cols <= ld_hloc .AND. &
+                           IF (use_hpc_ppnl .AND. h_rows <= ld_hloc .AND. h_cols <= ld_hloc .AND. &
                                na > 0 .AND. nb > 0 .AND. np > 0) THEN
                               IF (.NOT. has_ppnl_hit) THEN
                                  h_loc(1:h_rows, 1:h_cols) = 0.0_dp
                                  has_ppnl_hit = .TRUE.
                               END IF
-                              CALL cp2k_mlir_core_ppnl_h_accum( &
-                                 INT(na, C_INT), INT(nb, C_INT), INT(np, C_INT), mlir_swap, &
+                              CALL cp2k_hpc_core_ppnl_h_accum( &
+                                 INT(na, C_INT), INT(nb, C_INT), INT(np, C_INT), hpc_swap, &
                                  C_LOC(acint(1, 1, 1)), INT(SIZE(acint, 1), C_INT), &
                                  C_LOC(achint(1, 1, 1)), INT(SIZE(achint, 1), C_INT), &
                                  C_LOC(bcint(1, 1, 1)), INT(SIZE(bcint, 1), C_INT), &
@@ -691,8 +691,8 @@ CONTAINS
                               IF (calculate_forces) THEN
                                  IF (ASSOCIATED(p_block)) THEN
                                     katom = alist_ac%clist(kac)%catom
-                                    CALL cp2k_mlir_core_ppnl_forces( &
-                                       INT(na, C_INT), INT(nb, C_INT), INT(np, C_INT), mlir_swap, &
+                                    CALL cp2k_hpc_core_ppnl_forces( &
+                                       INT(na, C_INT), INT(nb, C_INT), INT(np, C_INT), hpc_swap, &
                                        C_LOC(p_block(1, 1)), INT(SIZE(p_block, 1), C_INT), &
                                        C_LOC(acint(1, 1, 1)), INT(SIZE(acint, 1), C_INT), INT(SIZE(acint, 2), C_INT), &
                                        C_LOC(achint(1, 1, 1)), INT(SIZE(achint, 1), C_INT), &

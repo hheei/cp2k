@@ -107,7 +107,7 @@ void append_runtime_advice(StrBuf &out, int mpi_ranks,
     for (const char *var : {"OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"}) {
       const int nblas = cp2k::hpc::parse_env_int(var, 0);
       if (nblas > 1) {
-        out.appendf("C++20| Advice: %s=%d with MPI=%d x OMP=%d oversubscribes "
+        out.appendf("HPC| Advice: %s=%d with MPI=%d x OMP=%d oversubscribes "
                     "cores; set %s=1\n",
                     var, nblas, mpi_ranks, omp_threads, var);
       }
@@ -116,7 +116,7 @@ void append_runtime_advice(StrBuf &out, int mpi_ranks,
   if (omp_threads > 1) {
     const char *bind = std::getenv("OMP_PROC_BIND");
     if (bind == nullptr || bind[0] == '\0') {
-      out.appendf("C++20| Advice: OMP_PROC_BIND unset with OMP=%d; set "
+      out.appendf("HPC| Advice: OMP_PROC_BIND unset with OMP=%d; set "
                   "OMP_PROC_BIND=close OMP_PLACES=cores\n",
                   omp_threads);
     }
@@ -127,14 +127,14 @@ void append_runtime_advice(StrBuf &out, int mpi_ranks,
 
 extern "C" {
 
-int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
+int cp2k_hpc_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
                                      int buf_len) {
   StrBuf out(buf, buf_len);
 
   const int grid_enabled = grid_cpu_factorized_is_enabled();
   const int grid_mode = grid_cpu_factorized_mode();
   const int vdw_batch = cp2k_vdw_effective_batch();
-  const int dm_res = cp2k::hpc::parse_env_int("CP2K_MLIR_OT_DM", 1) != 0;
+  const int dm_res = cp2k::hpc::parse_env_int("CP2K_HPC_OT_DM", 1) != 0;
 
   char grid_desc[32];
   if (grid_enabled)
@@ -156,24 +156,24 @@ int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
   const char *pw_desc = "disabled (no FFTW3)";
 #endif
 
-  out.appendf("C++20| Accelerated Subsystems (isa=%s, MPI=%d, OMP=%d)\n",
+  out.appendf("HPC| Accelerated Subsystems (isa=%s, MPI=%d, OMP=%d)\n",
               detect_simd_isa(), mpi_ranks, omp_threads);
-  out.appendf("C++20|   Grid     : %-20s  XC       : %s\n", grid_desc,
+  out.appendf("HPC|   Grid     : %-20s  XC       : %s\n", grid_desc,
               xc_desc);
-  out.appendf("C++20|   PW/FFT   : %-20s  vdW      : %s\n",
+  out.appendf("HPC|   PW/FFT   : %-20s  vdW      : %s\n",
               pw_desc, vdw_desc);
-  out.appendf("C++20|   OT       : %-20s  Core PP  : %s\n",
+  out.appendf("HPC|   OT       : %-20s  Core PP  : %s\n",
               dm_res ? "1D row-slab" : "1D row-slab (DBCSR DM)",
               "C++20 Vec8");
   append_runtime_advice(out, mpi_ranks, omp_threads);
   return out.length();
 }
 
-int cp2k_mlir_mem_stats_active(void) {
+int cp2k_hpc_mem_stats_active(void) {
   return cp2k::hpc::mem_stats_enabled() ? 1 : 0;
 }
 
-void cp2k_mlir_query_rank_mem_bytes(double out_bytes[4]) {
+void cp2k_hpc_query_rank_mem_bytes(double out_bytes[4]) {
   if (!out_bytes)
     return;
   auto &d = cp2k::hpc::runtime_diag();
@@ -185,7 +185,7 @@ void cp2k_mlir_query_rank_mem_bytes(double out_bytes[4]) {
   out_bytes[3] = query_process_cur_rss_bytes();
 }
 
-int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
+int cp2k_hpc_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
                                       const double *min_bytes,
                                       const double *max_bytes,
                                       const double *sum_bytes, char *buf,
@@ -199,14 +199,14 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
   StrBuf out(buf, buf_len);
 
   if (want_diag) {
-    out.appendf("C++20| Runtime Dispatch & Fallback Diagnostics (rank 0)\n");
+    out.appendf("HPC| Runtime Dispatch & Fallback Diagnostics (rank 0)\n");
 
     const uint64_t gmc_a = d.grid_mc_accel.load(std::memory_order_relaxed);
     const uint64_t gmc_fb = d.grid_mc_fb_l.load(std::memory_order_relaxed);
     const uint64_t gmc_tot = gmc_a + gmc_fb;
     if (gmc_tot > 0) {
       const double pct = 100.0 * static_cast<double>(gmc_a) / gmc_tot;
-      out.appendf("C++20|   Grid move_cnt  : %5.1f%% accel (%llu/%llu)", pct,
+      out.appendf("HPC|   Grid move_cnt  : %5.1f%% accel (%llu/%llu)", pct,
                   static_cast<unsigned long long>(gmc_a),
                   static_cast<unsigned long long>(gmc_tot));
       if (gmc_fb > 0) {
@@ -223,7 +223,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t gc_tot = gc_a + gc_lp + gc_dis;
     if (gc_tot > 0) {
       const double pct = 100.0 * static_cast<double>(gc_a) / gc_tot;
-      out.appendf("C++20|   Grid collocate : %5.1f%% accel (%llu/%llu)", pct,
+      out.appendf("HPC|   Grid collocate : %5.1f%% accel (%llu/%llu)", pct,
                   static_cast<unsigned long long>(gc_a),
                   static_cast<unsigned long long>(gc_tot));
       if (gc_lp > 0 || gc_dis > 0) {
@@ -241,7 +241,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t gi_tot = gi_a + gi_lp + gi_dis;
     if (gi_tot > 0) {
       const double pct = 100.0 * static_cast<double>(gi_a) / gi_tot;
-      out.appendf("C++20|   Grid integrate : %5.1f%% accel (%llu/%llu)", pct,
+      out.appendf("HPC|   Grid integrate : %5.1f%% accel (%llu/%llu)", pct,
                   static_cast<unsigned long long>(gi_a),
                   static_cast<unsigned long long>(gi_tot));
       if (gi_lp > 0 || gi_dis > 0) {
@@ -256,7 +256,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t pw_f = d.pw_full_calls.load(std::memory_order_relaxed);
     const uint64_t pw_rx = d.pw_ray_xc_calls.load(std::memory_order_relaxed);
     if (pw_h + pw_f + pw_rx > 0) {
-      out.appendf("C++20|   PW/FFT         : half-Z=%llu  full-Z=%llu  "
+      out.appendf("HPC|   PW/FFT         : half-Z=%llu  full-Z=%llu  "
                   "ray-XC=%llu\n",
                   static_cast<unsigned long long>(pw_h),
                   static_cast<unsigned long long>(pw_f),
@@ -267,7 +267,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t ot_q =
         d.ot_diis_qr_fallbacks.load(std::memory_order_relaxed);
     if (ot_p + ot_q > 0) {
-      out.appendf("C++20|   OT solvers     : Pulay-DIIS=%llu  QR-DIIS-fb=%llu\n",
+      out.appendf("HPC|   OT solvers     : Pulay-DIIS=%llu  QR-DIIS-fb=%llu\n",
                   static_cast<unsigned long long>(ot_p),
                   static_cast<unsigned long long>(ot_q));
     }
@@ -279,7 +279,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const uint64_t cp_l = d.core_ppl_calls.load(std::memory_order_relaxed);
     const uint64_t cp_n = d.core_ppnl_calls.load(std::memory_order_relaxed);
     if (xc_p + xc_l + vw_e + vw_q + cp_l + cp_n > 0) {
-      out.appendf("C++20|   Kernels        : PBE=%llu  LibXC=%llu  vdW-E=%llu  "
+      out.appendf("HPC|   Kernels        : PBE=%llu  LibXC=%llu  vdW-E=%llu  "
                   "vdW-q0=%llu  PPL=%llu  PPNL=%llu\n",
                   static_cast<unsigned long long>(xc_p),
                   static_cast<unsigned long long>(xc_l),
@@ -294,7 +294,7 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
     double local_fallback[4] = {0.0, 0.0, 0.0, 0.0};
     if (!rank0_bytes) {
-      cp2k_mlir_query_rank_mem_bytes(local_fallback);
+      cp2k_hpc_query_rank_mem_bytes(local_fallback);
       rank0_bytes = local_fallback;
     }
     const double r0_ws_pk = rank0_bytes[0] * kInvMiB;
@@ -302,30 +302,30 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
     const double r0_rss_pk = rank0_bytes[2] * kInvMiB;
     const double r0_rss_cur = rank0_bytes[3] * kInvMiB;
 
-    out.appendf("C++20| Memory Accounting (tracked C++20 workspaces are a "
+    out.appendf("HPC| Memory Accounting (tracked C++20 workspaces are a "
                 "subset of OS process RSS)\n");
-    out.appendf("C++20|   Rank 0 tracked workspace : peak=%8.2f MiB  "
+    out.appendf("HPC|   Rank 0 tracked workspace : peak=%8.2f MiB  "
                 "(live=%7.2f MiB)\n",
                 r0_ws_pk, r0_ws_cur);
     if (r0_rss_pk > 0.0 || r0_rss_cur > 0.0) {
       if (r0_rss_cur > 0.0) {
-        out.appendf("C++20|   Rank 0 process RSS (OS)  : peak=%8.2f MiB  "
+        out.appendf("HPC|   Rank 0 process RSS (OS)  : peak=%8.2f MiB  "
                     "(cur =%7.2f MiB)\n",
                     r0_rss_pk, r0_rss_cur);
       } else {
-        out.appendf("C++20|   Rank 0 process RSS (OS)  : peak=%8.2f MiB\n",
+        out.appendf("HPC|   Rank 0 process RSS (OS)  : peak=%8.2f MiB\n",
                     r0_rss_pk);
       }
     }
     if (mpi_ranks > 1 && min_bytes && max_bytes && sum_bytes) {
       const double inv_n = 1.0 / static_cast<double>(mpi_ranks);
-      out.appendf("C++20|   All ranks (%d) ws peak   : min=%7.2f  avg=%7.2f  "
+      out.appendf("HPC|   All ranks (%d) ws peak   : min=%7.2f  avg=%7.2f  "
                   "max=%7.2f  sum=%8.2f MiB\n",
                   mpi_ranks, min_bytes[0] * kInvMiB,
                   sum_bytes[0] * inv_n * kInvMiB, max_bytes[0] * kInvMiB,
                   sum_bytes[0] * kInvMiB);
       if (max_bytes[2] > 0.0) {
-        out.appendf("C++20|   All ranks (%d) OS RSS pk : min=%7.2f  avg=%7.2f  "
+        out.appendf("HPC|   All ranks (%d) OS RSS pk : min=%7.2f  avg=%7.2f  "
                     "max=%7.2f  sum=%8.2f MiB\n",
                     mpi_ranks, min_bytes[2] * kInvMiB,
                     sum_bytes[2] * inv_n * kInvMiB, max_bytes[2] * kInvMiB,
@@ -338,11 +338,11 @@ int cp2k_mlir_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
       if (pk <= 0)
         continue;
       if (!printed_header) {
-        out.appendf("C++20|   Rank 0 workspace breakdown:\n");
+        out.appendf("HPC|   Rank 0 workspace breakdown:\n");
         printed_header = true;
       }
       const int64_t cur = d.mem_cur[i].load(std::memory_order_relaxed);
-      out.appendf("C++20|     %-18s : peak=%8.2f MiB  (live=%7.2f MiB)\n",
+      out.appendf("HPC|     %-18s : peak=%8.2f MiB  (live=%7.2f MiB)\n",
                   cp2k::hpc::mem_tag_name(static_cast<cp2k::hpc::MemTag>(i)),
                   static_cast<double>(pk) * kInvMiB,
                   static_cast<double>(cur) * kInvMiB);

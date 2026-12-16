@@ -108,7 +108,7 @@ using cp2k::hpc::AlignedBuf;
 using cp2k::hpc::OpenBlasSingleThreadGuard;
 using namespace cp2k::ot;
 
-bool cp2k_mlir_ot_session::allocate_scratch() {
+bool cp2k_hpc_ot_session::allocate_scratch() {
   int k_max = 0, k_sum = 0, i_kmax = 0;
   for (int s = 0; s < nspin; ++s) {
     if (spins[s].k > k_max) {
@@ -605,7 +605,7 @@ bool solve_distributed_qr_diis(const RowPartition &part,
 
 } // namespace
 
-int cp2k_mlir_ot_session::set_overlap(int is_sym, int nblk_loc,
+int cp2k_hpc_ot_session::set_overlap(int is_sym, int nblk_loc,
                                       const int *row_blk, const int *col_blk,
                                       const int *row_off, const int *col_off,
                                       const int *row_sz, const int *col_sz,
@@ -619,7 +619,7 @@ int cp2k_mlir_ot_session::set_overlap(int is_sym, int nblk_loc,
              : 0;
 }
 
-int cp2k_mlir_ot_session::init_spin(int ispin, int nblk_loc, const int *row_off,
+int cp2k_hpc_ot_session::init_spin(int ispin, int nblk_loc, const int *row_off,
                                     const int *col_off, const int *row_sz,
                                     const int *col_sz,
                                     const double *const *blk_ptrs) {
@@ -669,8 +669,8 @@ int cp2k_mlir_ot_session::init_spin(int ispin, int nblk_loc, const int *row_off,
   return 1;
 }
 
-void cp2k_mlir_ot_session::set_precond(int ispin,
-                                       cp2k_mlir_ot_precond_t *precond) {
+void cp2k_hpc_ot_session::set_precond(int ispin,
+                                       cp2k_hpc_ot_precond_t *precond) {
   if (ispin < 0 || ispin >= nspin)
     return;
   SpinState &st = spins[ispin];
@@ -682,7 +682,7 @@ void cp2k_mlir_ot_session::set_precond(int ispin,
   }
 }
 
-int cp2k_mlir_ot_session::calc_hc(int ispin, int is_sym, int nblk_loc,
+int cp2k_hpc_ot_session::calc_hc(int ispin, int is_sym, int nblk_loc,
                                   const int *row_blk, const int *col_blk,
                                   const int *row_off, const int *col_off,
                                   const int *row_sz, const int *col_sz,
@@ -707,7 +707,7 @@ int cp2k_mlir_ot_session::calc_hc(int ispin, int is_sym, int nblk_loc,
   return 1;
 }
 
-int cp2k_mlir_ot_session::import_hc(int ispin, int nblk_loc, const int *row_off,
+int cp2k_hpc_ot_session::import_hc(int ispin, int nblk_loc, const int *row_off,
                                     const int *col_off, const int *row_sz,
                                     const int *col_sz,
                                     const double *const *blk_ptrs) {
@@ -722,7 +722,7 @@ int cp2k_mlir_ot_session::import_hc(int ispin, int nblk_loc, const int *row_off,
   return 1;
 }
 
-int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
+int cp2k_hpc_ot_session::compute_p_and_funcs(int ispin) {
   SpinState &st = spins[ispin];
   const int k = st.k;
   if (k == 0)
@@ -876,13 +876,13 @@ int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
       std::memcpy(st.cosp.data(), both_cs, kk * sizeof(double));
       std::memcpy(st.sinp.data(), both_cs + kk, kk * sizeof(double));
     }
-    eval_p2m_b_matrices_mlir(k, kc0, kc1, st.evals.data(), st.cosp_b.data(),
+    eval_p2m_b_matrices_hpc(k, kc0, kc1, st.evals.data(), st.cosp_b.data(),
                              st.sinp_b.data(), ws.small.data());
   }
   return 1;
 }
 
-int cp2k_mlir_ot_session::compute_derivative(int ispin,
+int cp2k_hpc_ot_session::compute_derivative(int ispin,
                                              const double *scaling_factor,
                                              int use_dx, double *grad_contrib) {
   if (ispin < 0 || ispin >= nspin)
@@ -1039,7 +1039,7 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
   }
 
   const bool has_prec =
-      (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE);
+      (st.precond && st.precond->kind != CP2K_HPC_OT_PRECOND_NONE);
   /* A re-imported preconditioner keeps its handle but bumps its generation:
    * the cached PSC0 / OS projection must then be rebuilt. Imports are
    * collective, so generations match on every rank. */
@@ -1093,7 +1093,7 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
   return 1;
 }
 
-int cp2k_mlir_ot_session::diis_step(int *diis_iter_inout, double ds_min_in,
+int cp2k_hpc_ot_session::diis_step(int *diis_iter_inout, double ds_min_in,
                                     double *ls_diis, int ld_diis,
                                     double *gnorm_out, double *delta_out,
                                     double *gradient_out, int *is_sd_out,
@@ -1116,7 +1116,7 @@ int cp2k_mlir_ot_session::diis_step(int *diis_iter_inout, double ds_min_in,
     const size_t nk = static_cast<size_t>(my_m) * st.k;
     k_total += st.k;
     std::memcpy(st.H_X[j].data(), st.X.data(), nk * sizeof(double));
-    if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
+    if (st.precond && st.precond->kind != CP2K_HPC_OT_PRECOND_NONE) {
       full_buf_c_spin = -1;
       st.precond->apply(st.k, st.GX.data(), full_buf.data(), st.ag_counts,
                         st.ag_displs, st.H_E[j].data());
@@ -1241,7 +1241,7 @@ int cp2k_mlir_ot_session::diis_step(int *diis_iter_inout, double ds_min_in,
   return 1;
 }
 
-int cp2k_mlir_ot_session::cg_direction(double *gnorm_inout,
+int cp2k_hpc_ot_session::cg_direction(double *gnorm_inout,
                                        double *gnorm_old_inout,
                                        double *delta_out,
                                        double *gradient_inout,
@@ -1262,7 +1262,7 @@ int cp2k_mlir_ot_session::cg_direction(double *gnorm_inout,
   for (int s = 0; s < nspin; ++s) {
     SpinState &st = spins[s];
     const size_t nk = static_cast<size_t>(my_m) * st.k;
-    if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
+    if (st.precond && st.precond->kind != CP2K_HPC_OT_PRECOND_NONE) {
       full_buf_c_spin = -1;
       st.precond->apply(st.k, st.GX.data(), full_buf.data(), st.ag_counts,
                         st.ag_displs, st.GX_old.data());
@@ -1317,7 +1317,7 @@ int cp2k_mlir_ot_session::cg_direction(double *gnorm_inout,
   return 1;
 }
 
-int cp2k_mlir_ot_session::sd_direction(int use_dx, double *gnorm_out,
+int cp2k_hpc_ot_session::sd_direction(int use_dx, double *gnorm_out,
                                        double *delta_out, double *gradient_out,
                                        int *neg_prec_out) {
   const int my_m = part.my_nrows;
@@ -1329,7 +1329,7 @@ int cp2k_mlir_ot_session::sd_direction(int use_dx, double *gnorm_out,
     SpinState &st = spins[s];
     const size_t nk = static_cast<size_t>(my_m) * st.k;
     k_total += st.k;
-    if (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE) {
+    if (st.precond && st.precond->kind != CP2K_HPC_OT_PRECOND_NONE) {
       full_buf_c_spin = -1;
       double *dst = (use_dx && st.use_dx) ? st.DX.data() : ws.nk.data();
       st.precond->apply(st.k, st.GX.data(), full_buf.data(), st.ag_counts,
@@ -1365,7 +1365,7 @@ int cp2k_mlir_ot_session::sd_direction(int use_dx, double *gnorm_out,
   return 1;
 }
 
-void cp2k_mlir_ot_session::take_step(double ds, int use_dx) {
+void cp2k_hpc_ot_session::take_step(double ds, int use_dx) {
   const int my_m = part.my_nrows;
   for (int s = 0; s < nspin; ++s) {
     SpinState &st = spins[s];
@@ -1378,7 +1378,7 @@ void cp2k_mlir_ot_session::take_step(double ds, int use_dx) {
   }
 }
 
-int cp2k_mlir_ot_session::update_orbitals(int ispin) {
+int cp2k_hpc_ot_session::update_orbitals(int ispin) {
   if (ispin < 0 || ispin >= nspin)
     return 0;
   SpinState &st = spins[ispin];
@@ -1406,7 +1406,7 @@ int cp2k_mlir_ot_session::update_orbitals(int ispin) {
   return 1;
 }
 
-int cp2k_mlir_ot_session::compute_dm(int ispin, int uniform_occ, double maxocc,
+int cp2k_hpc_ot_session::compute_dm(int ispin, int uniform_occ, double maxocc,
                                      const double *occ_numbers, int nblk_loc,
                                      const int *row_off, const int *col_off,
                                      const int *row_sz, const int *col_sz,
@@ -1592,7 +1592,7 @@ int cp2k_mlir_ot_session::compute_dm(int ispin, int uniform_occ, double maxocc,
   return 1;
 }
 
-int cp2k_mlir_ot_session::sync_nk_to_dbcsr(int ispin, const double *src_loc,
+int cp2k_hpc_ot_session::sync_nk_to_dbcsr(int ispin, const double *src_loc,
                                            bool use_cached_c, int nblk_loc,
                                            const int *row_off,
                                            const int *col_off,

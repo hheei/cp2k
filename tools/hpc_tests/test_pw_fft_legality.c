@@ -1,13 +1,13 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR — Distributed PW / FFT Standalone ASan + UBSan Legality Test    */
+/*  CP2K HPC — Distributed PW / FFT Standalone ASan + UBSan Legality Test    */
 /*  Simulates np=4 distributed plane-decomposed MPI_Alltoallv in memory and   */
 /*  validates every PW/FFT kernel bit-for-bit (<1e-12) against 3D FFTW3:      */
 /*    1. HALFSPACE r3d <-> c1d (even, odd, mixed, spherical, non-Hermitian)   */
 /*    2. Paired NS-FULLSPACE r3d <-> c1d (is_half=1, incl. anti-Hermitian!)   */
 /*    3. Unpaired NS-FULLSPACE fallback (is_half=0, incl. anti-Hermitian!)    */
 /*    4. Complex c3d <-> c1d (plane-local 2x1D C2C + B=8 X-FFT)               */
-/*    5. Fused Ray-Space Spin-Paired XC Gradient & Divergence (MLIR kernels)  */
-/*    6. MLIR G-space derive + RS<->PW 3D box/halo kernels + 0-leak finalize  */
+/*    5. Fused Ray-Space Spin-Paired XC Gradient & Divergence (C++20 kernels)  */
+/*    6. C++20 G-space derive + RS<->PW 3D box/halo kernels + 0-leak finalize  */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_pw_c_api.h"
 
@@ -169,7 +169,7 @@ static void build_sim_grid(sim_grid_t *g, int32_t grid_id, int32_t nx,
   }
 
   for (int ip = 0; ip < NP; ip++) {
-    g->handles[ip] = cp2k_mlir_pw_plan_ensure(
+    g->handles[ip] = cp2k_hpc_pw_plan_ensure(
         grid_id * 10 + ip, nx, ny, nz, g->x_cnt[ip], NP, ip, g->max_nray,
         g->yzp, g->nyzray, g->x_start, g->x_cnt, grid_span, spherical,
         g->ngpts[ip], g->g_hat[ip], 1, want_half, &g->is_half[ip]);
@@ -188,7 +188,7 @@ static void sim_acquire_grid(sim_grid_t *g, int use_half, int need_yz) {
     exit(1);
   }
   for (int ip = 0; ip < NP; ip++) {
-    int32_t rc = cp2k_mlir_pw_acquire_mpi_bufs(
+    int32_t rc = cp2k_hpc_pw_acquire_mpi_bufs(
         g->handles[ip], use_half, need_yz, &g->rr[ip], &g->rr_len[ip],
         &g->sb[ip], &g->sb_len[ip], &g->fw_sc[ip], &g->fw_sd[ip], &g->fw_rc[ip],
         &g->fw_rd[ip], &g->bw_sc[ip], &g->bw_sd[ip], &g->bw_rc[ip],
@@ -208,7 +208,7 @@ static void sim_release_grid(sim_grid_t *g) {
     return;
   for (int ip = 0; ip < NP; ip++) {
     if (g->handles[ip] >= 0)
-      cp2k_mlir_pw_release_mpi_bufs(g->handles[ip]);
+      cp2k_hpc_pw_release_mpi_bufs(g->handles[ip]);
     g->rr[ip] = NULL;
     g->sb[ip] = NULL;
     g->fw_sc[ip] = g->fw_sd[ip] = g->fw_rc[ip] = g->fw_rd[ip] = NULL;
@@ -221,7 +221,7 @@ static void free_sim_grid(sim_grid_t *g) {
   sim_release_grid(g);
   for (int ip = 0; ip < NP; ip++) {
     if (g->handles[ip] >= 0) {
-      cp2k_mlir_pw_plan_release(g->handles[ip]);
+      cp2k_hpc_pw_plan_release(g->handles[ip]);
       g->handles[ip] = -1;
     }
   }
@@ -305,12 +305,12 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
               r_full[((int64_t)iz * ny + iy) * nx + (g.x_start[ip] + ix)];
     pw_loc[ip] = (double *)calloc(
         (size_t)(2 * (g.ngpts[ip] > 0 ? g.ngpts[ip] : 1)), sizeof(double));
-    cp2k_mlir_pw_r3d_yz_fw_pack(g.handles[ip], r_loc[ip]);
+    cp2k_hpc_pw_r3d_yz_fw_pack(g.handles[ip], r_loc[ip]);
   }
   sim_alltoallv(&g, g.is_half[0], 0);
   double fw_err = 0.0;
   for (int ip = 0; ip < NP; ip++) {
-    cp2k_mlir_pw_r3d_x_fw_gather(g.handles[ip], scale, pw_loc[ip]);
+    cp2k_hpc_pw_r3d_x_fw_gather(g.handles[ip], scale, pw_loc[ip]);
     for (int k = 0; k < g.ngpts[ip]; k++) {
       int l = g.g_hat[ip][3 * k + 0], m = g.g_hat[ip][3 * k + 1],
           n = g.g_hat[ip][3 * k + 2];
@@ -365,14 +365,14 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
   fftw_execute(p3bw);
 
   for (int ip = 0; ip < NP; ip++) {
-    cp2k_mlir_pw_r3d_scatter_x_bw(g.handles[ip], pw_loc[ip]);
+    cp2k_hpc_pw_r3d_scatter_x_bw(g.handles[ip], pw_loc[ip]);
   }
   sim_alltoallv(&g, g.is_half[0], 1);
   double bw_err = 0.0;
   for (int ip = 0; ip < NP; ip++) {
     int nxl = g.x_cnt[ip];
     memset(r_loc[ip], 0, (size_t)((int64_t)nxl * ny * nz) * sizeof(double));
-    cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], r_loc[ip]);
+    cp2k_hpc_pw_r3d_yz_bw_unpack(g.handles[ip], r_loc[ip]);
     for (int iz = 0; iz < nz; iz++)
       for (int iy = 0; iy < ny; iy++)
         for (int ix = 0; ix < nxl; ix++) {
@@ -452,12 +452,12 @@ static void test_complex_and_ray_xc(int grid_id, int nx, int ny, int nz) {
           ra_loc[ip][li] = ra_full[fi];
           rb_loc[ip][li] = rb_full[fi];
         }
-    cp2k_mlir_pw_pair_yz_fw_pack(g.handles[ip], ra_loc[ip], rb_loc[ip], 1.0,
+    cp2k_hpc_pw_pair_yz_fw_pack(g.handles[ip], ra_loc[ip], rb_loc[ip], 1.0,
                                  1.0);
   }
   sim_alltoallv(&g, 0, 0);
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_ray_x_fw_store(g.handles[ip], scale);
+    cp2k_hpc_pw_ray_x_fw_store(g.handles[ip], scale);
 
   double grad_err = 0.0;
   for (int dir0 = 0; dir0 < 3; dir0++) {
@@ -479,11 +479,11 @@ static void test_complex_and_ray_xc(int grid_id, int nx, int ny, int nz) {
     fftw_execute(p3bw);
 
     for (int ip = 0; ip < NP; ip++) {
-      cp2k_mlir_pw_ray_derive_x_bw(g.handles[ip], dir0, b[dir0], nyq[dir0]);
+      cp2k_hpc_pw_ray_derive_x_bw(g.handles[ip], dir0, b[dir0], nyq[dir0]);
     }
     sim_alltoallv(&g, 0, 1);
     for (int ip = 0; ip < NP; ip++) {
-      cp2k_mlir_pw_pair_yz_bw_unpack(g.handles[ip], da_loc[ip], db_loc[ip], 0);
+      cp2k_hpc_pw_pair_yz_bw_unpack(g.handles[ip], da_loc[ip], db_loc[ip], 0);
       int nxl = g.x_cnt[ip];
       for (int iz = 0; iz < nz; iz++)
         for (int iy = 0; iy < ny; iy++)
@@ -523,18 +523,18 @@ static void test_complex_and_ray_xc(int grid_id, int nx, int ny, int nz) {
       }
     }
     for (int ip = 0; ip < NP; ip++) {
-      cp2k_mlir_pw_pair_yz_fw_pack(g.handles[ip], ra_loc[ip], rb_loc[ip],
+      cp2k_hpc_pw_pair_yz_fw_pack(g.handles[ip], ra_loc[ip], rb_loc[ip],
                                    -(double)(dir0 + 1), -(double)(dir0 + 2));
     }
     sim_alltoallv(&g, 0, 0);
     for (int ip = 0; ip < NP; ip++) {
-      cp2k_mlir_pw_ray_x_fw_derive_accum(g.handles[ip], dir0, b[dir0],
+      cp2k_hpc_pw_ray_x_fw_derive_accum(g.handles[ip], dir0, b[dir0],
                                          nyq[dir0], scale, dir0 > 0 ? 1 : 0);
     }
   }
   fftw_execute(p3bw);
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_ray_x_bw_from_store(g.handles[ip]);
+    cp2k_hpc_pw_ray_x_bw_from_store(g.handles[ip]);
   sim_alltoallv(&g, 0, 1);
   double div_err = 0.0;
   for (int ip = 0; ip < NP; ip++) {
@@ -544,7 +544,7 @@ static void test_complex_and_ray_xc(int grid_id, int nx, int ny, int nz) {
       da_loc[ip][i] = 1.25;
       db_loc[ip][i] = -0.75;
     }
-    cp2k_mlir_pw_pair_yz_bw_unpack(g.handles[ip], da_loc[ip], db_loc[ip], 1);
+    cp2k_hpc_pw_pair_yz_bw_unpack(g.handles[ip], da_loc[ip], db_loc[ip], 1);
     for (int iz = 0; iz < nz; iz++)
       for (int iy = 0; iy < ny; iy++)
         for (int ix = 0; ix < nxl; ix++) {
@@ -602,7 +602,7 @@ static void test_derive_and_boxes(void) {
     zref[2 * i + 0] = 0.7;
     zref[2 * i + 1] = -0.2;
   }
-  cp2k_mlir_pw_derive_gvec(ng, g1, zin, zout, 1.5, 1);
+  cp2k_hpc_pw_derive_gvec(ng, g1, zin, zout, 1.5, 1);
   for (int64_t i = 0; i < ng; i++) {
     double gv = g1[i] * 1.5;
     zref[2 * i + 0] += -gv * zin[2 * i + 1];
@@ -610,7 +610,7 @@ static void test_derive_and_boxes(void) {
   }
   double e1 = max_abs_diff(zout, zref, 2 * ng);
 
-  cp2k_mlir_pw_derive_strided(ng, 1, g3, zin, zout, -2.0, 0);
+  cp2k_hpc_pw_derive_strided(ng, 1, g3, zin, zout, -2.0, 0);
   for (int64_t i = 0; i < ng; i++) {
     double gv = g3[3 * i + 1] * (-2.0);
     zref[2 * i + 0] = -gv * zin[2 * i + 1];
@@ -625,9 +625,9 @@ static void test_derive_and_boxes(void) {
   double *buf = (double *)malloc((size_t)(nx * ny * nz) * sizeof(double));
   for (int i = 0; i < nx * ny * nz; i++)
     src[i] = 0.01 * (double)i + 1.0;
-  cp2k_mlir_pack_3d_box_dp(src, nx, ny, 3, 2, 1, 9, 7, 5, buf);
-  cp2k_mlir_unpack_3d_box_dp(buf, dst, nx, ny, 3, 2, 1, 9, 7, 5);
-  cp2k_mlir_unpack_add_3d_box_dp(buf, dst, nx, ny, 3, 2, 1, 9, 7, 5);
+  cp2k_hpc_pack_3d_box_dp(src, nx, ny, 3, 2, 1, 9, 7, 5, buf);
+  cp2k_hpc_unpack_3d_box_dp(buf, dst, nx, ny, 3, 2, 1, 9, 7, 5);
+  cp2k_hpc_unpack_add_3d_box_dp(buf, dst, nx, ny, 3, 2, 1, 9, 7, 5);
   double e3 = 0.0;
   for (int iz = 1; iz < 6; iz++)
     for (int iy = 2; iy < 9; iy++)
@@ -650,11 +650,11 @@ static void test_derive_and_boxes(void) {
       for (int i = 0; i < nxd * nyd * nzd; ++i)
         cdst[i] = 77.0;
       /* Empty-box no-ops must leave sentinels untouched */
-      cp2k_mlir_copy_3d_box_dp(src, nx, ny, 3, 2, 1, cdst, nxd, nyd, 1, 4, 2, 0,
+      cp2k_hpc_copy_3d_box_dp(src, nx, ny, 3, 2, 1, cdst, nxd, nyd, 1, 4, 2, 0,
                                7, bz);
-      cp2k_mlir_copy_3d_box_dp(src, nx, ny, 3, 2, 1, cdst, nxd, nyd, 1, 4, 2, 9,
+      cp2k_hpc_copy_3d_box_dp(src, nx, ny, 3, 2, 1, cdst, nxd, nyd, 1, 4, 2, 9,
                                0, bz);
-      cp2k_mlir_copy_3d_box_dp(src, nx, ny, 3, 2, 1, cdst, nxd, nyd, 1, 4, 2, 9,
+      cp2k_hpc_copy_3d_box_dp(src, nx, ny, 3, 2, 1, cdst, nxd, nyd, 1, 4, 2, 9,
                                7, 0);
       int req_t = nts[it];
 #pragma omp parallel num_threads(req_t)
@@ -666,7 +666,7 @@ static void test_derive_and_boxes(void) {
         if (tid < nt) {
           int zlo = (bz * tid) / nt;
           int zhi = (bz * (tid + 1)) / nt;
-          cp2k_mlir_copy_3d_box_dp(src, nx, ny, 3, 2, 1 + zlo, cdst, nxd, nyd,
+          cp2k_hpc_copy_3d_box_dp(src, nx, ny, 3, 2, 1 + zlo, cdst, nxd, nyd,
                                    1, 4, 2 + zlo, 9, 7, zhi - zlo);
         }
       }
@@ -687,7 +687,7 @@ static void test_derive_and_boxes(void) {
   }
   free(cdst);
 
-  printf("[MLIR Derive & 3D Box/Halo Kernels    ] gvec=%.3e | strided=%.3e | "
+  printf("[C++20 Derive & 3D Box/Halo Kernels   ] gvec=%.3e | strided=%.3e | "
          "box=%.3e\n",
          e1, e2, e3);
   if (e1 > 1e-13 || e2 > 1e-13 || e3 > 1e-14) {
@@ -789,7 +789,7 @@ static void test_pw_copy_pack_kernels(void) {
     free(z2);
     free(zr);
   }
-  printf("[MLIR PW Real/Complex Pack & iG Kernels] 7 sizes, max_err=%.3e\n",
+  printf("[HPC PW Real/Complex Pack & iG Kernels ] 7 sizes, max_err=%.3e\n",
          max_err);
   if (max_err > 1e-14) {
     fprintf(stderr, "FAIL: PW copy/pack/iG tolerance exceeded (%.3e)!\n",
@@ -886,22 +886,22 @@ static void test_rks_ray_xc(const char *label, int grid_id, int nx, int ny,
   /* Path A: real-space r3d -> yz_fw_pack -> ray_x_fw_store_rks ->
    * derive_x_bw_rks -> unpack_grad_norm */
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_yz_fw_pack(g.handles[ip], r_loc[ip]);
+    cp2k_hpc_pw_r3d_yz_fw_pack(g.handles[ip], r_loc[ip]);
   sim_alltoallv(&g, g.is_half[0], 0);
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_ray_x_fw_store_rks(g.handles[ip], scale);
+    cp2k_hpc_pw_ray_x_fw_store_rks(g.handles[ip], scale);
 
   for (int dir0 = 0; dir0 < 3; dir0++) {
     for (int ip = 0; ip < NP; ip++)
-      cp2k_mlir_pw_ray_derive_x_bw_rks(g.handles[ip], dir0, b[dir0], nyq[dir0]);
+      cp2k_hpc_pw_ray_derive_x_bw_rks(g.handles[ip], dir0, b[dir0], nyq[dir0]);
     sim_alltoallv(&g, g.is_half[0], 1);
     for (int ip = 0; ip < NP; ip++) {
       if (dir0 == 0) {
-        cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], dx_loc[ip]);
+        cp2k_hpc_pw_r3d_yz_bw_unpack(g.handles[ip], dx_loc[ip]);
       } else if (dir0 == 1) {
-        cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], dy_loc[ip]);
+        cp2k_hpc_pw_r3d_yz_bw_unpack(g.handles[ip], dy_loc[ip]);
       } else {
-        cp2k_mlir_pw_r3d_yz_bw_unpack_grad_norm(
+        cp2k_hpc_pw_r3d_yz_bw_unpack_grad_norm(
             g.handles[ip], dz_loc[ip], dx_loc[ip], dy_loc[ip], norm_loc[ip],
             has_tot, has_tot ? tx_loc[ip] : NULL, has_tot ? ty_loc[ip] : NULL,
             has_tot ? tz_loc[ip] : NULL);
@@ -946,12 +946,12 @@ static void test_rks_ray_xc(const char *label, int grid_id, int nx, int ny,
         pw_loc[ip][2 * k + 0] = scale * c_hat[ref_i][0];
         pw_loc[ip][2 * k + 1] = scale * c_hat[ref_i][1];
       }
-      cp2k_mlir_pw_r3d_scatter_store(g.handles[ip], pw_loc[ip]);
-      cp2k_mlir_pw_ray_derive_x_bw_rks(g.handles[ip], 0, b[0], nyq[0]);
+      cp2k_hpc_pw_r3d_scatter_store(g.handles[ip], pw_loc[ip]);
+      cp2k_hpc_pw_ray_derive_x_bw_rks(g.handles[ip], 0, b[0], nyq[0]);
     }
     sim_alltoallv(&g, g.is_half[0], 1);
     for (int ip = 0; ip < NP; ip++) {
-      cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], v_loc[ip]);
+      cp2k_hpc_pw_r3d_yz_bw_unpack(g.handles[ip], v_loc[ip]);
       int nxl = g.x_cnt[ip];
       for (int iz = 0; iz < nz; iz++)
         for (int iy = 0; iy < ny; iy++)
@@ -1015,22 +1015,22 @@ static void test_rks_ray_xc(const char *label, int grid_id, int nx, int ny,
     for (int ip = 0; ip < NP; ip++) {
       const double *drho_d =
           (dir0 == 0) ? dx_loc[ip] : (dir0 == 1 ? dy_loc[ip] : dz_loc[ip]);
-      cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(g.handles[ip], dir0 == 0 ? 1 : 0,
+      cp2k_hpc_pw_r3d_xc_div_post_yz_fw_pack(g.handles[ip], dir0 == 0 ? 1 : 0,
                                               drho_cut, dt_loc[ip],
                                               norm_loc[ip], drho_d);
     }
     sim_alltoallv(&g, g.is_half[0], 0);
     for (int ip = 0; ip < NP; ip++) {
-      cp2k_mlir_pw_ray_x_fw_derive_accum_rks(
+      cp2k_hpc_pw_ray_x_fw_derive_accum_rks(
           g.handles[ip], dir0, b[dir0], nyq[dir0], scale, dir0 > 0 ? 1 : 0);
     }
   }
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_ray_x_bw_from_store_rks(g.handles[ip]);
+    cp2k_hpc_pw_ray_x_bw_from_store_rks(g.handles[ip]);
   sim_alltoallv(&g, g.is_half[0], 1);
   double div_err = 0.0;
   for (int ip = 0; ip < NP; ip++) {
-    cp2k_mlir_pw_r3d_yz_bw_unpack_add(g.handles[ip], v_loc[ip]);
+    cp2k_hpc_pw_r3d_yz_bw_unpack_add(g.handles[ip], v_loc[ip]);
     int nxl = g.x_cnt[ip];
     for (int iz = 0; iz < nz; iz++)
       for (int iy = 0; iy < ny; iy++)
@@ -1099,7 +1099,7 @@ static void test_pw_axpy_and_gidx(void) {
            * reads y! */
           y[i] = (beta == 0.0) ? NAN : y0[i];
         }
-        cp2k_mlir_pw_axpy_f64(n, alpha, beta, x, y);
+        cp2k_hpc_pw_axpy_f64(n, alpha, beta, x, y);
         for (int64_t i = 0; i < n; i++) {
           double ref =
               (beta == 0.0) ? (alpha * x[i]) : (beta * y0[i] + alpha * x[i]);
@@ -1144,7 +1144,7 @@ static void test_pw_axpy_and_gidx(void) {
         const double alpha = g_alphas[ia];
         for (int64_t i = 0; i < 2 * nbig; i++)
           dst[i] = ref[i] = 0.3 * sin(0.07 * (double)i);
-        cp2k_mlir_pw_axpy_c1d_gidx(ng, alpha, mode, gidx, src, dst);
+        cp2k_hpc_pw_axpy_c1d_gidx(ng, alpha, mode, gidx, src, dst);
         for (int64_t i = 0; i < ng; i++) {
           int64_t j = (int64_t)(gidx[i] - 1);
           if (mode == 0) {
@@ -1205,14 +1205,14 @@ static void test_pair_scatter_store(const char *label, int grid_id, int nx,
       }
       g_full.ngpts[ip] = ng_out;
       g_half.ngpts[ip] = ng_out;
-      cp2k_mlir_pw_plan_release(g_full.handles[ip]);
-      g_full.handles[ip] = cp2k_mlir_pw_plan_ensure(
+      cp2k_hpc_pw_plan_release(g_full.handles[ip]);
+      g_full.handles[ip] = cp2k_hpc_pw_plan_ensure(
           (grid_id + 200) * 10 + ip, nx, ny, nz, g_full.x_cnt[ip], NP, ip,
           g_full.max_nray, g_full.yzp, g_full.nyzray, g_full.x_start,
           g_full.x_cnt, PW_FULLSPACE, 0, ng_out, g_full.g_hat[ip], 1, 0,
           &g_full.is_half[ip]);
-      cp2k_mlir_pw_plan_release(g_half.handles[ip]);
-      g_half.handles[ip] = cp2k_mlir_pw_plan_ensure(
+      cp2k_hpc_pw_plan_release(g_half.handles[ip]);
+      g_half.handles[ip] = cp2k_hpc_pw_plan_ensure(
           (grid_id + 300) * 10 + ip, nx, ny, nz, g_half.x_cnt[ip], NP, ip,
           g_half.max_nray, g_half.yzp, g_half.nyzray, g_half.x_start,
           g_half.x_cnt, PW_FULLSPACE, 0, ng_out, g_half.g_hat[ip], 1, 1,
@@ -1251,7 +1251,7 @@ static void test_pair_scatter_store(const char *label, int grid_id, int nx,
   /* Verify unpaired ray distribution cleanly returns 0 (fallback) */
   if (!pair_rays) {
     for (int ip = 0; ip < NP; ip++) {
-      int32_t ok = cp2k_mlir_pw_pair_scatter_store(g_full.handles[ip], g1[ip],
+      int32_t ok = cp2k_hpc_pw_pair_scatter_store(g_full.handles[ip], g1[ip],
                                                    g2[ip]);
       if (ok != 0) {
         fprintf(stderr, "FAIL [%s]: expected fallback (0), got %d\n", label,
@@ -1266,16 +1266,16 @@ static void test_pair_scatter_store(const char *label, int grid_id, int nx,
   /* Reference: r1 = IFFT_c2r(g1), r2 = IFFT_c2r(g2) via r3d_scatter_x_bw +
    * r3d_yz_bw_unpack, then pair_yz_fw_pack + alltoall + ray_x_fw_store */
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_scatter_x_bw(g_half.handles[ip], g1[ip]);
+    cp2k_hpc_pw_r3d_scatter_x_bw(g_half.handles[ip], g1[ip]);
   sim_alltoallv(&g_half, 1, 1);
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_yz_bw_unpack(g_half.handles[ip], r1_ref[ip]);
+    cp2k_hpc_pw_r3d_yz_bw_unpack(g_half.handles[ip], r1_ref[ip]);
 
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_scatter_x_bw(g_half.handles[ip], g2[ip]);
+    cp2k_hpc_pw_r3d_scatter_x_bw(g_half.handles[ip], g2[ip]);
   sim_alltoallv(&g_half, 1, 1);
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_yz_bw_unpack(g_half.handles[ip], r2_ref[ip]);
+    cp2k_hpc_pw_r3d_yz_bw_unpack(g_half.handles[ip], r2_ref[ip]);
 
   /* Direct test: pair_scatter_store -> ray_x_bw_from_store -> pair_yz_bw_unpack
    * must match (r1_ref, r2_ref) AND ray_derive_x_bw must match c2r+pair_fw */
@@ -1289,16 +1289,16 @@ static void test_pair_scatter_store(const char *label, int grid_id, int nx,
   double grad_err = 0.0, grad_ref_max = 0.0;
   for (int ip = 0; ip < NP; ip++) {
     int32_t ok =
-        cp2k_mlir_pw_pair_scatter_store(g_full.handles[ip], g1[ip], g2[ip]);
+        cp2k_hpc_pw_pair_scatter_store(g_full.handles[ip], g1[ip], g2[ip]);
     if (ok != 1) {
       fprintf(stderr, "FAIL [%s]: pair_scatter_store returned %d\n", label, ok);
       exit(1);
     }
-    cp2k_mlir_pw_ray_x_bw_from_store(g_full.handles[ip]);
+    cp2k_hpc_pw_ray_x_bw_from_store(g_full.handles[ip]);
   }
   sim_alltoallv(&g_full, 0, 1);
   for (int ip = 0; ip < NP; ip++) {
-    cp2k_mlir_pw_pair_yz_bw_unpack(g_full.handles[ip], da_tst[ip], db_tst[ip],
+    cp2k_hpc_pw_pair_yz_bw_unpack(g_full.handles[ip], da_tst[ip], db_tst[ip],
                                    0);
     int64_t np_loc = (int64_t)g_full.x_cnt[ip] * ny * nz;
     for (int64_t i = 0; i < np_loc; i++) {
@@ -1317,28 +1317,28 @@ static void test_pair_scatter_store(const char *label, int grid_id, int nx,
   for (int dir0 = 0; dir0 < 3; dir0++) {
     /* Reference gradient via real-space pair_yz_fw_pack + ray_x_fw_store */
     for (int ip = 0; ip < NP; ip++)
-      cp2k_mlir_pw_pair_yz_fw_pack(g_full.handles[ip], r1_ref[ip], r2_ref[ip],
+      cp2k_hpc_pw_pair_yz_fw_pack(g_full.handles[ip], r1_ref[ip], r2_ref[ip],
                                    1.0, 1.0);
     sim_alltoallv(&g_full, 0, 0);
     for (int ip = 0; ip < NP; ip++) {
-      cp2k_mlir_pw_ray_x_fw_store(g_full.handles[ip], scale);
-      cp2k_mlir_pw_ray_derive_x_bw(g_full.handles[ip], dir0, b[dir0],
+      cp2k_hpc_pw_ray_x_fw_store(g_full.handles[ip], scale);
+      cp2k_hpc_pw_ray_derive_x_bw(g_full.handles[ip], dir0, b[dir0],
                                    nyq[dir0]);
     }
     sim_alltoallv(&g_full, 0, 1);
     for (int ip = 0; ip < NP; ip++)
-      cp2k_mlir_pw_pair_yz_bw_unpack(g_full.handles[ip], da_ref[ip], db_ref[ip],
+      cp2k_hpc_pw_pair_yz_bw_unpack(g_full.handles[ip], da_ref[ip], db_ref[ip],
                                      0);
 
     /* Direct gradient via pair_scatter_store */
     for (int ip = 0; ip < NP; ip++) {
-      cp2k_mlir_pw_pair_scatter_store(g_full.handles[ip], g1[ip], g2[ip]);
-      cp2k_mlir_pw_ray_derive_x_bw(g_full.handles[ip], dir0, b[dir0],
+      cp2k_hpc_pw_pair_scatter_store(g_full.handles[ip], g1[ip], g2[ip]);
+      cp2k_hpc_pw_ray_derive_x_bw(g_full.handles[ip], dir0, b[dir0],
                                    nyq[dir0]);
     }
     sim_alltoallv(&g_full, 0, 1);
     for (int ip = 0; ip < NP; ip++) {
-      cp2k_mlir_pw_pair_yz_bw_unpack(g_full.handles[ip], da_tst[ip], db_tst[ip],
+      cp2k_hpc_pw_pair_yz_bw_unpack(g_full.handles[ip], da_tst[ip], db_tst[ip],
                                      0);
       int64_t np_loc = (int64_t)g_full.x_cnt[ip] * ny * nz;
       for (int64_t i = 0; i < np_loc; i++) {
@@ -1387,8 +1387,8 @@ static void test_pair_scatter_store_empty_ngpts(void) {
   build_sim_grid(&g, 25, nx, ny, nz, PW_FULLSPACE, 0, 1, 0);
   /* Rebuild rank 0 plan with ngpts = 0 while keeping its full rays intact */
   g.ngpts[0] = 0;
-  cp2k_mlir_pw_plan_release(g.handles[0]);
-  g.handles[0] = cp2k_mlir_pw_plan_ensure(
+  cp2k_hpc_pw_plan_release(g.handles[0]);
+  g.handles[0] = cp2k_hpc_pw_plan_ensure(
       2500, nx, ny, nz, g.x_cnt[0], NP, 0, g.max_nray, g.yzp, g.nyzray,
       g.x_start, g.x_cnt, PW_FULLSPACE, 0, 0, NULL, 1, 0, &g.is_half[0]);
   if (g.handles[0] < 0) {
@@ -1408,11 +1408,11 @@ static void test_pair_scatter_store_empty_ngpts(void) {
       ra[ip][i] = 3.5 + 0.01 * (double)i;
       rb[ip][i] = -2.25 + 0.02 * (double)i;
     }
-    cp2k_mlir_pw_pair_yz_fw_pack(g.handles[ip], ra[ip], rb[ip], 1.0, 1.0);
+    cp2k_hpc_pw_pair_yz_fw_pack(g.handles[ip], ra[ip], rb[ip], 1.0, 1.0);
   }
   sim_alltoallv(&g, 0, 0);
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_ray_x_fw_store(g.handles[ip], 1.0 / (double)(nx * ny * nz));
+    cp2k_hpc_pw_ray_x_fw_store(g.handles[ip], 1.0 / (double)(nx * ny * nz));
 
   /* Now call pair_scatter_store on all ranks: rank 0 has ngpts=0, NULL ptrs;
    * other ranks pass zero spectra. All ranks must return 1 and produce 0.0. */
@@ -1420,19 +1420,19 @@ static void test_pair_scatter_store_empty_ngpts(void) {
     int32_t ng = g.ngpts[ip];
     double *zbuf = (ng > 0) ? (double *)calloc((size_t)(2 * ng), sizeof(double))
                             : NULL;
-    int32_t ok = cp2k_mlir_pw_pair_scatter_store(g.handles[ip], zbuf, zbuf);
+    int32_t ok = cp2k_hpc_pw_pair_scatter_store(g.handles[ip], zbuf, zbuf);
     free(zbuf);
     if (ok != 1) {
       fprintf(stderr, "FAIL [empty_ngpts]: rank %d returned %d (expected 1)\n",
               ip, ok);
       exit(1);
     }
-    cp2k_mlir_pw_ray_x_bw_from_store(g.handles[ip]);
+    cp2k_hpc_pw_ray_x_bw_from_store(g.handles[ip]);
   }
   sim_alltoallv(&g, 0, 1);
   double max_v = 0.0;
   for (int ip = 0; ip < NP; ip++) {
-    cp2k_mlir_pw_pair_yz_bw_unpack(g.handles[ip], da[ip], db[ip], 0);
+    cp2k_hpc_pw_pair_yz_bw_unpack(g.handles[ip], da[ip], db[ip], 0);
     int64_t np_loc = (int64_t)g.x_cnt[ip] * ny * nz;
     for (int64_t i = 0; i < np_loc; i++) {
       if (!isfinite(da[ip][i]) || !isfinite(db[ip][i])) {
@@ -1507,10 +1507,10 @@ static void test_rs_pw_gidx_fuse(const char *label, int grid_id, int nx, int ny,
 
   /* 1. FW: unfused vs fused gidx_add */
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_yz_fw_pack(g.handles[ip], r_in[ip]);
+    cp2k_hpc_pw_r3d_yz_fw_pack(g.handles[ip], r_in[ip]);
   sim_alltoallv(&g, g.is_half[0], 0);
   for (int ip = 0; ip < NP; ip++) {
-    cp2k_mlir_pw_r3d_x_fw_gather(g.handles[ip], norm, c_coarse[ip]);
+    cp2k_hpc_pw_r3d_x_fw_gather(g.handles[ip], norm, c_coarse[ip]);
     for (int k = 0; k < g.ngpts[ip]; k++) {
       int fg = gidx[ip][k] - 1;
       c_fine_ref[ip][2 * fg + 0] += c_coarse[ip][2 * k + 0];
@@ -1518,10 +1518,10 @@ static void test_rs_pw_gidx_fuse(const char *label, int grid_id, int nx, int ny,
     }
   }
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_yz_fw_pack(g.handles[ip], r_in[ip]);
+    cp2k_hpc_pw_r3d_yz_fw_pack(g.handles[ip], r_in[ip]);
   sim_alltoallv(&g, g.is_half[0], 0);
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_x_fw_gather_gidx_add(g.handles[ip], norm, gidx[ip],
+    cp2k_hpc_pw_r3d_x_fw_gather_gidx_add(g.handles[ip], norm, gidx[ip],
                                           c_fine_got[ip]);
 
   double fw_err = 0.0;
@@ -1542,21 +1542,21 @@ static void test_rs_pw_gidx_fuse(const char *label, int grid_id, int nx, int ny,
       c_coarse[ip][2 * k + 0] = c_fine_ref[ip][2 * fg + 0];
       c_coarse[ip][2 * k + 1] = c_fine_ref[ip][2 * fg + 1];
     }
-    cp2k_mlir_pw_r3d_scatter_x_bw(g.handles[ip], c_coarse[ip]);
+    cp2k_hpc_pw_r3d_scatter_x_bw(g.handles[ip], c_coarse[ip]);
   }
   sim_alltoallv(&g, g.is_half[0], 1);
   for (int ip = 0; ip < NP; ip++) {
-    cp2k_mlir_pw_r3d_yz_bw_unpack(g.handles[ip], r_ref[ip]);
+    cp2k_hpc_pw_r3d_yz_bw_unpack(g.handles[ip], r_ref[ip]);
     int64_t nloc = (int64_t)g.x_cnt[ip] * ny * nz;
     for (int64_t i = 0; i < nloc; i++)
       r_ref[ip][i] *= bw_scale;
   }
 
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_scatter_gidx_x_bw(g.handles[ip], c_fine_ref[ip], gidx[ip]);
+    cp2k_hpc_pw_r3d_scatter_gidx_x_bw(g.handles[ip], c_fine_ref[ip], gidx[ip]);
   sim_alltoallv(&g, g.is_half[0], 1);
   for (int ip = 0; ip < NP; ip++)
-    cp2k_mlir_pw_r3d_yz_bw_unpack_scale(g.handles[ip], bw_scale, r_got[ip]);
+    cp2k_hpc_pw_r3d_yz_bw_unpack_scale(g.handles[ip], bw_scale, r_got[ip]);
 
   double bw_err = 0.0;
   for (int ip = 0; ip < NP; ip++) {
@@ -1589,10 +1589,10 @@ static void test_rs_pw_gidx_fuse(const char *label, int grid_id, int nx, int ny,
 }
 
 static void test_scratch_pool_and_pinning(void) {
-  cp2k_mlir_pw_finalize();
+  cp2k_hpc_pw_finalize();
   int64_t prr = -1, psb = -1, paux = -1;
   int32_t ppin = -1, nplans_pin = -1;
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  cp2k_hpc_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (prr != 0 || psb != 0 || paux != 0 || ppin != 0 || nplans_pin != 0) {
     fprintf(stderr, "FAIL: scratch pool not empty after finalize\n");
     exit(1);
@@ -1607,7 +1607,7 @@ static void test_scratch_pool_and_pinning(void) {
     exit(1);
   }
   /* Before acquire, ensure_plan allocates 0 pool bytes */
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  cp2k_hpc_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (prr != 0 || psb != 0 || paux != 0) {
     fprintf(stderr, "FAIL: ensure_plan eagerly allocated scratch pool\n");
     exit(1);
@@ -1621,9 +1621,9 @@ static void test_scratch_pool_and_pinning(void) {
   /* Release non-zero rank handles so only rank-0 handles of g_big/g_small
    * remain pinned in this single-rank pool test. */
   for (int ip = 1; ip < NP; ip++) {
-    cp2k_mlir_pw_plan_release(g_big.handles[ip]);
+    cp2k_hpc_pw_plan_release(g_big.handles[ip]);
     g_big.handles[ip] = -1;
-    cp2k_mlir_pw_plan_release(g_small.handles[ip]);
+    cp2k_hpc_pw_plan_release(g_small.handles[ip]);
     g_small.handles[ip] = -1;
   }
 
@@ -1632,7 +1632,7 @@ static void test_scratch_pool_and_pinning(void) {
   int32_t pinned_h = g_big.handles[0];
   for (int id = 600; id < 635; id++) {
     int32_t is_h = 0;
-    int32_t h = cp2k_mlir_pw_plan_ensure(
+    int32_t h = cp2k_hpc_pw_plan_ensure(
         id, g_small.nx, g_small.ny, g_small.nz, g_small.x_cnt[0], NP, 0,
         g_small.max_nray, g_small.yzp, g_small.nyzray, g_small.x_start,
         g_small.x_cnt, PW_FULLSPACE, 0, g_small.ngpts[0], g_small.g_hat[0], 1,
@@ -1642,7 +1642,7 @@ static void test_scratch_pool_and_pinning(void) {
       exit(1);
     }
     if (h >= 0)
-      cp2k_mlir_pw_plan_release(h);
+      cp2k_hpc_pw_plan_release(h);
   }
 
   /* 0b. Incompatible use_half=1 + need_yz=2 (C2C) MUST be rejected cleanly */
@@ -1650,7 +1650,7 @@ static void test_scratch_pool_and_pinning(void) {
     void *rr_bad = (void *)0x1, *sb_bad = (void *)0x1;
     int64_t rrl_bad = -1, sbl_bad = -1;
     const int32_t *fsc_b = (const int32_t *)0x1;
-    int32_t bad_rc = cp2k_mlir_pw_acquire_mpi_bufs(
+    int32_t bad_rc = cp2k_hpc_pw_acquire_mpi_bufs(
         g_big.handles[0], 1, 2, &rr_bad, &rrl_bad, &sb_bad, &sbl_bad, &fsc_b,
         NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     if (bad_rc != 0 || rr_bad != NULL || sb_bad != NULL || rrl_bad != 0 ||
@@ -1663,14 +1663,14 @@ static void test_scratch_pool_and_pinning(void) {
   }
 
   /* 1. Acquire Half-Z on g_big rank 0 (with R2C YZ preflight) */
-  if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 1, 1, &rr1, &rrl1, &sb1,
+  if (cp2k_hpc_pw_acquire_mpi_bufs(g_big.handles[0], 1, 1, &rr1, &rrl1, &sb1,
                                     &sbl1, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
                                     &brc, &brd) != 1 ||
       !fsc || !fsd || !frc || !frd || !bsc || !bsd || !brc || !brd) {
     fprintf(stderr, "FAIL: Half-Z acquire_mpi_bufs failed\n");
     exit(1);
   }
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  cp2k_hpc_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   int64_t full_rr_est = (int64_t)g_big.x_cnt[0] * g_big.ny * g_big.nz;
   if (ppin != 1 || nplans_pin != 2 || prr <= 0 || prr >= full_rr_est ||
       paux <= 0 || paux >= (int64_t)g_big.nx * g_big.nyzray[0]) {
@@ -1689,7 +1689,7 @@ static void test_scratch_pool_and_pinning(void) {
   void *rr_nest = (void *)0x1, *sb_nest = (void *)0x1;
   int64_t rrl_nest = -1, sbl_nest = -1;
   const int32_t *fsc_n = (const int32_t *)0x1, *bsd_n = (const int32_t *)0x1;
-  int32_t nest_rc = cp2k_mlir_pw_acquire_mpi_bufs(
+  int32_t nest_rc = cp2k_hpc_pw_acquire_mpi_bufs(
       g_big.handles[0], 0, 2, &rr_nest, &rrl_nest, &sb_nest, &sbl_nest, &fsc_n,
       NULL, NULL, NULL, NULL, &bsd_n, NULL, NULL);
   if (nest_rc != 0 || rr_nest != NULL || sb_nest != NULL || rrl_nest != 0 ||
@@ -1707,9 +1707,9 @@ static void test_scratch_pool_and_pinning(void) {
   /* Trigger aux_buf (gin_half / z_rays shared) while pinned */
   double *dummy_c1d = (double *)calloc(
       (size_t)(g_big.ngpts[0] > 0 ? g_big.ngpts[0] : 1) * 2, sizeof(double));
-  cp2k_mlir_pw_r3d_scatter_store(g_big.handles[0], dummy_c1d);
-  cp2k_mlir_pw_r3d_x_fw_gather(g_big.handles[0], 1.0, dummy_c1d);
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  cp2k_hpc_pw_r3d_scatter_store(g_big.handles[0], dummy_c1d);
+  cp2k_hpc_pw_r3d_x_fw_gather(g_big.handles[0], 1.0, dummy_c1d);
+  cp2k_hpc_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (paux <= 0 || paux >= (int64_t)g_big.nx * g_big.nyzray[0]) {
     fprintf(stderr, "FAIL: aux_buf not right-sized to Half-Z (paux=%lld)\n",
             (long long)paux);
@@ -1719,7 +1719,7 @@ static void test_scratch_pool_and_pinning(void) {
 
   /* 2. Concurrent different-handle borrow fallback on g_small while g_big
    * holds pool */
-  if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, 1, &rr2, &rrl2, &sb2,
+  if (cp2k_hpc_pw_acquire_mpi_bufs(g_small.handles[0], 1, 1, &rr2, &rrl2, &sb2,
                                     &sbl2, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
                                     &brc, &brd) != 1) {
     fprintf(stderr, "FAIL: different-handle nested borrow failed\n");
@@ -1729,22 +1729,22 @@ static void test_scratch_pool_and_pinning(void) {
     fprintf(stderr, "FAIL: nested borrow did not fall back to private buf\n");
     exit(1);
   }
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  cp2k_hpc_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (ppin != 1 || nplans_pin != 2) {
     fprintf(stderr, "FAIL: nested pin count wrong (%d, %d)\n", ppin,
             nplans_pin);
     exit(1);
   }
-  cp2k_mlir_pw_release_mpi_bufs(g_small.handles[0]);
-  cp2k_mlir_pw_release_mpi_bufs(g_big.handles[0]);
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  cp2k_hpc_pw_release_mpi_bufs(g_small.handles[0]);
+  cp2k_hpc_pw_release_mpi_bufs(g_big.handles[0]);
+  cp2k_hpc_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (ppin != 0 || nplans_pin != 2) {
     fprintf(stderr, "FAIL: pool not unpinned after buffer release\n");
     exit(1);
   }
 
   /* 3. Multi-grid scratch sharing: g_small now borrows exact same pool bufs */
-  if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, 1, &rr2, &rrl2, &sb2,
+  if (cp2k_hpc_pw_acquire_mpi_bufs(g_small.handles[0], 1, 1, &rr2, &rrl2, &sb2,
                                     &sbl2, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
                                     &brc, &brd) != 1) {
     fprintf(stderr, "FAIL: g_small acquire failed\n");
@@ -1754,18 +1754,18 @@ static void test_scratch_pool_and_pinning(void) {
     fprintf(stderr, "FAIL: g_small did not reuse shared pool buffers\n");
     exit(1);
   }
-  cp2k_mlir_pw_release_mpi_bufs(g_small.handles[0]);
-  cp2k_mlir_pw_plan_release(g_small.handles[0]);
+  cp2k_hpc_pw_release_mpi_bufs(g_small.handles[0]);
+  cp2k_hpc_pw_plan_release(g_small.handles[0]);
   g_small.handles[0] = -1;
 
   /* 4. On-demand Full-Z growth when use_half=0 requested on g_big (with C2C YZ preflight) */
-  if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 0, 2, &rr1, &rrl1, &sb1,
+  if (cp2k_hpc_pw_acquire_mpi_bufs(g_big.handles[0], 0, 2, &rr1, &rrl1, &sb1,
                                     &sbl1, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
                                     &brc, &brd) != 1) {
     fprintf(stderr, "FAIL: Full-Z acquire failed\n");
     exit(1);
   }
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  cp2k_hpc_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (prr <= half_rr_cap || psb <= half_sb_cap) {
     fprintf(stderr,
             "FAIL: Full-Z growth failed (prr=%lld<=%lld psb=%lld<=%lld)\n",
@@ -1776,7 +1776,7 @@ static void test_scratch_pool_and_pinning(void) {
 
   /* 5. Re-lookup g_big.handles[0]: must still hit exact same slot */
   int32_t is_h_chk = 0;
-  int32_t h_chk = cp2k_mlir_pw_plan_ensure(
+  int32_t h_chk = cp2k_hpc_pw_plan_ensure(
       5010, g_big.nx, g_big.ny, g_big.nz, g_big.x_cnt[0], NP, 0, g_big.max_nray,
       g_big.yzp, g_big.nyzray, g_big.x_start, g_big.x_cnt, PW_FULLSPACE, 0,
       g_big.ngpts[0], g_big.g_hat[0], 1, 1, &is_h_chk);
@@ -1785,21 +1785,21 @@ static void test_scratch_pool_and_pinning(void) {
             h_chk, pinned_h);
     exit(1);
   }
-  cp2k_mlir_pw_plan_release(h_chk);
+  cp2k_hpc_pw_plan_release(h_chk);
 
   /* 6. Clean finalize after releasing all leases & plan pins: immediate free
    *    before fftw_cleanup() (no deferred live FFTW plan handles). */
-  cp2k_mlir_pw_release_mpi_bufs(pinned_h);
-  cp2k_mlir_pw_plan_release(pinned_h);
+  cp2k_hpc_pw_release_mpi_bufs(pinned_h);
+  cp2k_hpc_pw_plan_release(pinned_h);
   g_big.handles[0] = -1;
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  cp2k_hpc_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (ppin != 0 || nplans_pin != 0 || prr <= 0) {
     fprintf(stderr, "FAIL: unexpected pin state before finalize (%d/%d)\n", ppin,
             nplans_pin);
     exit(1);
   }
-  cp2k_mlir_pw_finalize();
-  cp2k_mlir_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
+  cp2k_hpc_pw_finalize();
+  cp2k_hpc_pw_scratch_stats(&prr, &psb, &paux, &ppin, &nplans_pin);
   if (ppin != 0 || nplans_pin != 0 || prr != 0 || psb != 0 || paux != 0) {
     fprintf(stderr,
             "FAIL: finalize did not immediately free pool & plans "
@@ -1857,7 +1857,7 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
 
     /* Full-Z paired reference */
     for (int ip = 0; ip < NP; ip++) {
-      if (cp2k_mlir_pw_pair_scatter_store(g_full.handles[ip], rg1[ip],
+      if (cp2k_hpc_pw_pair_scatter_store(g_full.handles[ip], rg1[ip],
                                           rg2[ip]) != 1) {
         fprintf(stderr, "FAIL: pair_scatter_store failed in parity test\n");
         exit(1);
@@ -1865,25 +1865,25 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
     }
     for (int d = 0; d < 3; d++) {
       for (int ip = 0; ip < NP; ip++)
-        cp2k_mlir_pw_ray_derive_x_bw(g_full.handles[ip], d, b_vec[d], nyq[d]);
+        cp2k_hpc_pw_ray_derive_x_bw(g_full.handles[ip], d, b_vec[d], nyq[d]);
       sim_alltoallv(&g_full, 0, 1);
       for (int ip = 0; ip < NP; ip++)
-        cp2k_mlir_pw_pair_yz_bw_unpack(g_full.handles[ip], da_f[d][ip],
+        cp2k_hpc_pw_pair_yz_bw_unpack(g_full.handles[ip], da_f[d][ip],
                                        db_f[d][ip], 0);
     }
 
     /* Half-Z per-spin path */
     for (int ispin = 0; ispin < 2; ispin++) {
       for (int ip = 0; ip < NP; ip++)
-        cp2k_mlir_pw_r3d_scatter_store(g_half.handles[ip],
+        cp2k_hpc_pw_r3d_scatter_store(g_half.handles[ip],
                                        ispin == 0 ? rg1[ip] : rg2[ip]);
       for (int d = 0; d < 3; d++) {
         for (int ip = 0; ip < NP; ip++)
-          cp2k_mlir_pw_ray_derive_x_bw_rks(g_half.handles[ip], d, b_vec[d],
+          cp2k_hpc_pw_ray_derive_x_bw_rks(g_half.handles[ip], d, b_vec[d],
                                            nyq[d]);
         sim_alltoallv(&g_half, 1, 1);
         for (int ip = 0; ip < NP; ip++)
-          cp2k_mlir_pw_r3d_yz_bw_unpack(
+          cp2k_hpc_pw_r3d_yz_bw_unpack(
               g_half.handles[ip], ispin == 0 ? da_h[d][ip] : db_h[d][ip]);
       }
     }
@@ -1937,7 +1937,7 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
   sim_grid_t g_e;
   build_sim_grid(&g_e, 720, 16, 16, 18, PW_FULLSPACE, 0, 1, 1);
   int32_t is_h = 0;
-  int32_t h_empty = cp2k_mlir_pw_plan_ensure(
+  int32_t h_empty = cp2k_hpc_pw_plan_ensure(
       721, g_e.nx, g_e.ny, g_e.nz, g_e.x_cnt[0], NP, 0, g_e.max_nray, g_e.yzp,
       g_e.nyzray, g_e.x_start, g_e.x_cnt, PW_FULLSPACE, 0, 0, NULL, 1, 1,
       &is_h);
@@ -1949,7 +1949,7 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
   int64_t rrl_e = 0, sbl_e = 0;
   const int32_t *fsc_e = NULL, *fsd_e = NULL, *frc_e = NULL, *frd_e = NULL;
   const int32_t *bsc_e = NULL, *bsd_e = NULL, *brc_e = NULL, *brd_e = NULL;
-  if (cp2k_mlir_pw_acquire_mpi_bufs(h_empty, 1, 1, &rr_e, &rrl_e, &sb_e, &sbl_e,
+  if (cp2k_hpc_pw_acquire_mpi_bufs(h_empty, 1, 1, &rr_e, &rrl_e, &sb_e, &sbl_e,
                                     &fsc_e, &fsd_e, &frc_e, &frd_e, &bsc_e,
                                     &bsd_e, &brc_e, &brd_e) != 1 ||
       !sb_e || sbl_e <= 0 || !bsc_e || !bsd_e) {
@@ -1961,8 +1961,8 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
   for (int64_t k = 0; k < 2 * sbl_e; ++k)
     sb_d[k] = 123.45;
   double dummy_c[2] = {0.0, 0.0};
-  cp2k_mlir_pw_r3d_scatter_store(h_empty, dummy_c);
-  cp2k_mlir_pw_ray_derive_x_bw_rks(h_empty, 0, 0.5, 8);
+  cp2k_hpc_pw_r3d_scatter_store(h_empty, dummy_c);
+  cp2k_hpc_pw_ray_derive_x_bw_rks(h_empty, 0, 0.5, 8);
   int64_t checked_elems = 0;
   for (int ip = 0; ip < NP; ++ip) {
     for (int32_t k = 0; k < bsc_e[ip]; ++k) {
@@ -1980,8 +1980,8 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
     fprintf(stderr, "FAIL: empty-rank test checked 0 backward-ray elements\n");
     exit(1);
   }
-  cp2k_mlir_pw_release_mpi_bufs(h_empty);
-  cp2k_mlir_pw_plan_release(h_empty);
+  cp2k_hpc_pw_release_mpi_bufs(h_empty);
+  cp2k_hpc_pw_plan_release(h_empty);
   free_sim_grid(&g_e);
   printf("[UKS Half-Z ngpts==0 && nrays_half>0  ] ASan-clean + zero-fill PASS "
          "(%lld elems)\n",
@@ -2006,7 +2006,7 @@ static void test_pw_stationary_grad0_cutoff0(void) {
       for (int64_t i = 0; i < np_r; i++)
         dt[i] = 0.7;
       feclearexcept(FE_ALL_EXCEPT);
-      cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(gr.handles[ip], 1, 0.0, dt, nt,
+      cp2k_hpc_pw_r3d_xc_div_post_yz_fw_pack(gr.handles[ip], 1, 0.0, dt, nt,
                                               dr);
       int fpe = fetestexcept(FE_DIVBYZERO | FE_INVALID);
       if (fpe != 0) {
@@ -2023,7 +2023,7 @@ static void test_pw_stationary_grad0_cutoff0(void) {
       dt[np_r - 1] = 0.5;
       nt[0] = NAN;
       nt[np_r - 1] = NAN;
-      cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(gr.handles[ip], 1, 0.0, dt, nt,
+      cp2k_hpc_pw_r3d_xc_div_post_yz_fw_pack(gr.handles[ip], 1, 0.0, dt, nt,
                                               dr);
       if (!isnan(dt[0]) || !isnan(dt[np_r - 1])) {
         fprintf(stderr, "FAIL [pw r3d_div_post active norm=NaN]\n");
@@ -2051,7 +2051,7 @@ static void test_pw_stationary_grad0_cutoff0(void) {
         db[i] = 0.6;
       }
       feclearexcept(FE_ALL_EXCEPT);
-      cp2k_mlir_pw_xc_div_post_yz_fw_pack(gc.handles[ip], 1, 1, 0.0, da, na, db,
+      cp2k_hpc_pw_xc_div_post_yz_fw_pack(gc.handles[ip], 1, 1, 0.0, da, na, db,
                                           nb, dt, nt, dra, drb);
       int fpe = fetestexcept(FE_DIVBYZERO | FE_INVALID);
       if (fpe != 0) {
@@ -2068,7 +2068,7 @@ static void test_pw_stationary_grad0_cutoff0(void) {
       da[np_c - 1] = 0.5;
       na[0] = NAN;
       na[np_c - 1] = NAN;
-      cp2k_mlir_pw_xc_div_post_yz_fw_pack(gc.handles[ip], 1, 0, 0.0, da, na, db,
+      cp2k_hpc_pw_xc_div_post_yz_fw_pack(gc.handles[ip], 1, 0, 0.0, da, na, db,
                                           nb, NULL, NULL, dra, drb);
       if (!isnan(da[0]) || !isnan(da[np_c - 1])) {
         fprintf(stderr, "FAIL [pw xc_div_post active norm=NaN]\n");
@@ -2149,7 +2149,7 @@ int main(void) {
   test_scratch_pool_and_pinning();
   test_uks_grad_half_vs_full_and_empty();
   test_pw_stationary_grad0_cutoff0();
-  cp2k_mlir_pw_finalize();
+  cp2k_hpc_pw_finalize();
   printf("ALL PW/FFT LEGALITY TESTS PASSED (0 leaks expected under "
          "ASan/UBSan)!\n");
   return 0;

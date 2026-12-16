@@ -1,6 +1,6 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR — XC GGA Legality & Numerical Correctness Test (ASan/UBSan+OMP) */
-/*  Verifies all 13 MLIR Schedule-Library XC kernels + C bridge across:       */
+/*  CP2K HPC — XC GGA Legality & Numerical Correctness Test (ASan/UBSan+OMP) */
+/*  Verifies all 13 C++20 XC kernels + C bridge across:       */
 /*    - sizes n in {0, 1, 17, 63, 64, 65, 199, 1024, 4123} (tail + OMP paths) */
 /*    - Pre-LibXC UKS (all 4 combinations of has_nt x has_drho_tot) & RKS     */
 /*    - Post-LibXC UKS (spin-only optB86b & full PBE, idir=1,2,3, drho_cutoff)*/
@@ -96,7 +96,7 @@ static void test_size(int64_t n) {
     for (int has_drho = 0; has_drho <= 1; ++has_drho) {
       for (int64_t i = 0; i < n; ++i)
         na[i] = nb[i] = nt[i] = tx[i] = ty[i] = tz[i] = NAN;
-      cp2k_mlir_xc_grad_norm_lsd(n, has_nt, has_drho, ax, ay, az, bx, by, bz,
+      cp2k_hpc_xc_grad_norm_lsd(n, has_nt, has_drho, ax, ay, az, bx, by, bz,
                                  na, nb, has_nt ? nt : na, has_drho ? tx : na,
                                  has_drho ? ty : na, has_drho ? tz : na);
       check_arr("grad_norm_lsd.na", n, na, na_r, 1e-14);
@@ -115,7 +115,7 @@ static void test_size(int64_t n) {
   for (int has_drho = 0; has_drho <= 1; ++has_drho) {
     for (int64_t i = 0; i < n; ++i)
       nt[i] = tx[i] = ty[i] = tz[i] = NAN;
-    cp2k_mlir_xc_grad_norm_rks(n, has_drho, ax, ay, az, nt, has_drho ? tx : nt,
+    cp2k_hpc_xc_grad_norm_rks(n, has_drho, ax, ay, az, nt, has_drho ? tx : nt,
                                has_drho ? ty : nt, has_drho ? tz : nt);
     check_arr("grad_norm_rks.nt", n, nt, na_r, 1e-14);
     if (has_drho) {
@@ -146,7 +146,7 @@ static void test_size(int64_t n) {
     for (int idir = 0; idir < 3; ++idir) {
       for (int64_t i = 0; i < 2 * n; ++i)
         tmp_c[i] = NAN;
-      cp2k_mlir_xc_post_div_pack_lsd(n, idir == 0 ? 1 : 0, has_tot, cut, da,
+      cp2k_hpc_xc_post_div_pack_lsd(n, idir == 0 ? 1 : 0, has_tot, cut, da,
                                      na_r, db, nb_r, has_tot ? dt : da,
                                      has_tot ? nt_r : na_r, dra_arr[idir],
                                      drb_arr[idir], tmp_c);
@@ -171,7 +171,7 @@ static void test_size(int64_t n) {
   memcpy(rx, ax, (size_t)n * sizeof(double));
   memcpy(ry, ay, (size_t)n * sizeof(double));
   memcpy(rz, az, (size_t)n * sizeof(double));
-  cp2k_mlir_xc_post_div_scale_rks(n, cut, dt0, na_r, rx, ry, rz);
+  cp2k_hpc_xc_post_div_scale_rks(n, cut, dt0, na_r, rx, ry, rz);
   for (int64_t i = 0; i < n; ++i) {
     double ft = -dt0[i] / (na_r[i] > cut ? na_r[i] : cut);
     rx_r[i] = ax[i] * ft;
@@ -204,7 +204,7 @@ static void test_size(int64_t n) {
   }
   for (int d = 0; d < 3; ++d) {
     const int accum = (d > 0) ? 1 : 0;
-    cp2k_mlir_xc_ig_mul_ortho(n, d, b_dirs[d], nyq, g_hat, zin, tmp_c, accum);
+    cp2k_hpc_xc_ig_mul_ortho(n, d, b_dirs[d], nyq, g_hat, zin, tmp_c, accum);
     for (int64_t i = 0; i < n; ++i) {
       int32_t k = g_hat[3 * i + d];
       double g = (k == nyq) ? 0.0 : b_dirs[d] * (double)k;
@@ -327,7 +327,7 @@ static void test_libxc_checked_unpol_gating(void) {
   xc_func_end(&fu);
 }
 
-static void test_libxc_mlir_fast(void) {
+static void test_libxc_hpc_fast(void) {
   xc_func_type f_lda, f_gga;
   if (xc_func_init(&f_lda, 12, XC_POLARIZED) != 0 ||
       xc_func_init(&f_gga, 171, XC_POLARIZED) != 0) {
@@ -386,7 +386,7 @@ static void test_libxc_mlir_fast(void) {
     }
 
     xc_lda_exc_vxc(&f_lda, np, rho, zk_r, vr_r);
-    cp2k_mlir_xc_lda_c_pw_pol_fast(&f_lda, np, rho, zk_g, vr_g, cb_lda_exc_vxc);
+    cp2k_hpc_xc_lda_c_pw_pol_fast(&f_lda, np, rho, zk_g, vr_g, cb_lda_exc_vxc);
     for (size_t i = 0; i < np; ++i) {
       double a0 = fabs(zk_g[i] - zk_r[i]);
       double a1 = fabs(vr_g[2 * i] - vr_r[2 * i]);
@@ -408,7 +408,7 @@ static void test_libxc_mlir_fast(void) {
     }
 
     xc_gga_exc_vxc(&f_gga, np, rho, sig, zk_r, vr_r, vs_r);
-    cp2k_mlir_xc_gga_x_optb86b_pol_fast(&f_gga, np, rho, sig, zk_g, vr_g, vs_g,
+    cp2k_hpc_xc_gga_x_optb86b_pol_fast(&f_gga, np, rho, sig, zk_g, vr_g, vs_g,
                                         cb_gga_exc_vxc);
     for (size_t i = 0; i < np; ++i) {
       double e0 = fabs(zk_g[i] - zk_r[i]) / (fabs(zk_r[i]) + 1e-30);
@@ -509,7 +509,7 @@ static void test_libxc_mlir_fast(void) {
     }
 
     xc_lda_exc_vxc(&f_lda_u, np, rho, zk_r, vr_r);
-    cp2k_mlir_xc_lda_c_pw_unpol_fast(&f_lda_u, np, rho, zk_g, vr_g,
+    cp2k_hpc_xc_lda_c_pw_unpol_fast(&f_lda_u, np, rho, zk_g, vr_g,
                                      cb_lda_exc_vxc);
     for (size_t i = 0; i < np; ++i) {
       if (!isfinite(zk_g[i]) || !isfinite(zk_r[i]) || !isfinite(vr_g[i]) ||
@@ -536,7 +536,7 @@ static void test_libxc_mlir_fast(void) {
     }
 
     xc_gga_exc_vxc(&f_gga_u, np, rho, sig, zk_r, vr_r, vs_r);
-    cp2k_mlir_xc_gga_x_optb86b_unpol_fast(&f_gga_u, np, rho, sig, zk_g, vr_g,
+    cp2k_hpc_xc_gga_x_optb86b_unpol_fast(&f_gga_u, np, rho, sig, zk_g, vr_g,
                                           vs_g, cb_gga_exc_vxc);
     for (size_t i = 0; i < np; ++i) {
       if (!isfinite(zk_g[i]) || !isfinite(zk_r[i]) || !isfinite(vr_g[i]) ||
@@ -572,7 +572,7 @@ static void test_libxc_mlir_fast(void) {
   xc_func_end(&f_lda_u);
   xc_func_end(&f_gga_u);
 
-  printf("PASS LibXC MLIR fast-paths (pol: lda_c_pw=%.2e, gga_x_optb86b=%.2e; "
+  printf("PASS LibXC C++20 fast-paths (pol: lda_c_pw=%.2e, gga_x_optb86b=%.2e; "
          "unpol: lda_c_pw=%.2e, gga_x_optb86b=%.2e)\n",
          max_rel_lda, max_rel_gga, max_rel_lda_u, max_rel_gga_u);
 }
@@ -959,24 +959,28 @@ static void test_fused_optb86b_pw92(void) {
       }
       /* Stationary density (grad == 0) with drho_cutoff == 0.0 must trigger
        * LibXC fallback without 0/0 NaN or FE_DIVBYZERO|FE_INVALID. */
-      double rz[64], gz0[64], vz[64], fz[64], daz0[64], dbz0[64], vza[64], vzb[64];
+      double rz[64], rza[64], rzb[64], gz0[64], vz[64], fz[64];
+      double gax[64], gay[64], gaz[64], gbx[64], gby[64], gbz[64];
+      double vza[64], vzb[64];
       for (int i = 0; i < 64; ++i) {
-        rz[i] = 0.25;
+        rz[i] = rza[i] = rzb[i] = 0.25;
         gz0[i] = 0.0;
-        daz0[i] = 0.0;
-        dbz0[i] = 0.0;
+        gax[i] = gay[i] = gaz[i] = 0.0;
+        gbx[i] = gby[i] = gbz[i] = 0.0;
         vz[i] = fz[i] = vza[i] = vzb[i] = NAN;
       }
       double exc_zu = 0.0, exc_zp = 0.0;
       feclearexcept(FE_ALL_EXCEPT);
       cp2k_libxc_fused_optb86b_pw92_unpol(64, rho_cut, 0.0, rz, gz0, gz0, gz0,
                                           vz, fz, 0, NULL, NULL, NULL, &exc_zu);
-      cp2k_libxc_fused_optb86b_pw92_pol(64, rho_cut, 0.0, rz, rz, daz0, daz0,
-                                        daz0, dbz0, dbz0, dbz0, vza, vzb, 0,
-                                        NULL, NULL, NULL, &exc_zp);
+      cp2k_libxc_fused_optb86b_pw92_pol(64, rho_cut, 0.0, rza, rzb, gax, gay,
+                                        gaz, gbx, gby, gbz, vza, vzb, 0, NULL,
+                                        NULL, NULL, &exc_zp);
       if (fetestexcept(FE_DIVBYZERO | FE_INVALID) != 0 || !isfinite(exc_zu) ||
-          !isfinite(exc_zp) || fz[0] != 0.0 || daz0[0] != 0.0 ||
-          !isfinite(vz[0]) || !isfinite(vza[0])) {
+          !isfinite(exc_zp) || fz[0] != 0.0 || gax[0] != 0.0 ||
+          gay[0] != 0.0 || gaz[0] != 0.0 || gbx[0] != 0.0 || gby[0] != 0.0 ||
+          gbz[0] != 0.0 || !isfinite(vz[0]) || !isfinite(vza[0]) ||
+          !isfinite(vzb[0])) {
         fprintf(stderr, "FAIL [fused stationary grad==0 cutoff==0]\n");
         exit(1);
       }
@@ -986,7 +990,7 @@ static void test_fused_optb86b_pw92(void) {
   xc_func_end(&f_gga_u);
   xc_func_end(&f_lda_p);
   xc_func_end(&f_gga_p);
-  printf("PASS Fused optB86b+PW92 MLIR single-pass (unpol=%.2e, pol=%.2e)\n",
+  printf("PASS Fused optB86b+PW92 C++20 single-pass (unpol=%.2e, pol=%.2e)\n",
          max_rel_u, max_rel_p);
 }
 #endif
@@ -1034,8 +1038,8 @@ static void test_xc_vdw_fuse_kernels(void) {
       bz[i] = bz0[i] = cos(0.37 * i);
       fout[i] = dt[i];
     }
-    cp2k_mlir_xc_vdw_rks_fxc(n, cut, nt, fout);
-    cp2k_mlir_xc_vdw_uks_flux(n, cut, da, na, db, nb, ax, ay, az, bx, by, bz);
+    cp2k_hpc_xc_vdw_rks_fxc(n, cut, nt, fout);
+    cp2k_hpc_xc_vdw_uks_flux(n, cut, da, na, db, nb, ax, ay, az, bx, by, bz);
     for (int64_t i = 0; i < n; ++i) {
       const double ft_ref = dt[i] / ((nt[i] > cut) ? nt[i] : cut);
       const double fa_ref = da[i] / ((na[i] > cut) ? na[i] : cut);
@@ -1088,7 +1092,7 @@ static void test_xc_vdw_fuse_kernels(void) {
     fprintf(stderr, "FAIL [xc_vdw_fuse]: max_rel=%.3e > 1e-14\n", max_err);
     exit(1);
   }
-  /* Verify Inf/NaN in cp2k_mlir_xc_fused_optb86b_pw92_pol raises zero FE_INVALID
+  /* Verify Inf/NaN in cp2k_hpc_xc_fused_optb86b_pw92_pol raises zero FE_INVALID
    * for n = 1 (tail only), 64 (one full tile) and 65 (tile + tail), for both
    * want_tot=0 and want_tot=1, restoring immutable inputs before each wt pass. */
   {
@@ -1139,7 +1143,7 @@ static void test_xc_vdw_fuse_kernels(void) {
         }
         double exc_sum = 0.0;
         feclearexcept(FE_ALL_EXCEPT);
-        cp2k_mlir_xc_fused_optb86b_pw92_pol(
+        cp2k_hpc_xc_fused_optb86b_pw92_pol(
             NULL, NULL, n, 1e-10, 1e-10, ra, rb, ax, ay, az, bx, by, bz, vxa,
             vxb, wt, wt ? tot_x : NULL, wt ? tot_y : NULL, wt ? tot_z : NULL,
             &exc_sum, NULL, NULL);
@@ -1188,10 +1192,10 @@ static void test_xc_vdw_fuse_kernels(void) {
       }
       double exc_u = 0.0, exc_p = 0.0;
       feclearexcept(FE_ALL_EXCEPT);
-      cp2k_mlir_xc_fused_optb86b_pw92_unpol(NULL, NULL, n, 1e-10, 0.0, ra, ax,
+      cp2k_hpc_xc_fused_optb86b_pw92_unpol(NULL, NULL, n, 1e-10, 0.0, ra, ax,
                                             ay, az, vxc, ftot, 1, tx, ty, tz,
                                             &exc_u, NULL, NULL);
-      cp2k_mlir_xc_fused_optb86b_pw92_pol(NULL, NULL, n, 1e-10, 0.0, ra, rb,
+      cp2k_hpc_xc_fused_optb86b_pw92_pol(NULL, NULL, n, 1e-10, 0.0, ra, rb,
                                           ax, ay, az, bx, by, bz, vxa, vxb, 1,
                                           tx, ty, tz, &exc_p, NULL, NULL);
       int fp = fetestexcept(FE_DIVBYZERO | FE_INVALID);
@@ -1223,11 +1227,11 @@ static void test_xc_vdw_fuse_kernels(void) {
         s_tc[2 * i] = s_tc[2 * i + 1] = -1.0;
       }
       feclearexcept(FE_ALL_EXCEPT);
-      cp2k_mlir_xc_post_div_pack_lsd(n, 1, 1, 0.0, s_da, s_z, s_db, s_z, s_dt,
+      cp2k_hpc_xc_post_div_pack_lsd(n, 1, 1, 0.0, s_da, s_z, s_db, s_z, s_dt,
                                      s_z, s_z, s_z, s_tc);
-      cp2k_mlir_xc_post_div_scale_rks(n, 0.0, s_dt, s_z, tx, ty, tz);
-      cp2k_mlir_xc_vdw_rks_fxc(n, 0.0, s_z, s_dt);
-      cp2k_mlir_xc_vdw_uks_flux(n, 0.0, s_da, s_z, s_db, s_z, ax, ay, az, bx,
+      cp2k_hpc_xc_post_div_scale_rks(n, 0.0, s_dt, s_z, tx, ty, tz);
+      cp2k_hpc_xc_vdw_rks_fxc(n, 0.0, s_z, s_dt);
+      cp2k_hpc_xc_vdw_uks_flux(n, 0.0, s_da, s_z, s_db, s_z, ax, ay, az, bx,
                                 by, bz);
       if (fetestexcept(FE_DIVBYZERO | FE_INVALID) != 0) {
         fprintf(stderr, "FAIL [stationary grad==0 cutoff==0 FPE n=%lld]\n",
@@ -1245,7 +1249,7 @@ static void test_xc_vdw_fuse_kernels(void) {
       }
       s_z[n - 1] = NAN;
       s_dt[n - 1] = 0.4;
-      cp2k_mlir_xc_post_div_scale_rks(n, 0.0, s_dt, s_z, tx, ty, tz);
+      cp2k_hpc_xc_post_div_scale_rks(n, 0.0, s_dt, s_z, tx, ty, tz);
       if (!isnan(tx[n - 1])) {
         fprintf(stderr, "FAIL [post_div_scale_rks norm=NaN]\n");
         exit(1);
@@ -1258,13 +1262,13 @@ static void test_xc_vdw_fuse_kernels(void) {
         bx[i] = 0.08;
       }
       ax[p] = NAN;
-      cp2k_mlir_xc_grad_norm_rks(n, 1, ax, ay, az, nt, tx, ty, tz);
+      cp2k_hpc_xc_grad_norm_rks(n, 1, ax, ay, az, nt, tx, ty, tz);
       if (!isnan(nt[p]) || !isnan(tx[p])) {
         fprintf(stderr, "FAIL [grad_norm_rks active NaN n=%lld]\n",
                 (long long)n);
         exit(1);
       }
-      cp2k_mlir_xc_grad_norm_lsd(n, 1, 1, ax, ay, az, bx, by, bz, na, nb, nt,
+      cp2k_hpc_xc_grad_norm_lsd(n, 1, 1, ax, ay, az, bx, by, bz, na, nb, nt,
                                  tx, ty, tz);
       if (!isnan(na[p]) || !isnan(nt[p]) || !isnan(tx[p])) {
         fprintf(stderr, "FAIL [grad_norm_lsd active NaN n=%lld]\n",
@@ -1273,7 +1277,7 @@ static void test_xc_vdw_fuse_kernels(void) {
       }
       ax[p] = NAN;
       bx[p] = 0.08;
-      cp2k_mlir_xc_fused_optb86b_pw92_pol(NULL, NULL, n, 1e-10, 1e-10, ra, rb,
+      cp2k_hpc_xc_fused_optb86b_pw92_pol(NULL, NULL, n, 1e-10, 1e-10, ra, rb,
                                           ax, ay, az, bx, by, bz, vxa, vxb, 0,
                                           NULL, NULL, NULL, &exc_p, NULL, NULL);
       if (!isnan(vxa[p]) || !isnan(vxb[p]) || !isnan(ax[p])) {
@@ -1282,7 +1286,7 @@ static void test_xc_vdw_fuse_kernels(void) {
       }
     }
   }
-  printf("PASS XC-vdW fused flux MLIR kernels (%d sizes, max_rel=%.3e)\n", ns,
+  printf("PASS XC-vdW fused flux C++20 kernels (%d sizes, max_rel=%.3e)\n", ns,
          max_err);
 }
 
@@ -1294,7 +1298,7 @@ int main(void) {
   }
   test_xc_vdw_fuse_kernels();
 #ifdef HAVE_LIBXC
-  test_libxc_mlir_fast();
+  test_libxc_hpc_fast();
   test_fused_optb86b_pw92();
 #endif
   printf("PASS test_xc_gga_legality (%d sizes, max_err=%.3e)\n", ns, g_max_err);

@@ -15,20 +15,20 @@
 #include <memory>
 
 namespace {
-cp2k::hpc::CachedEnvFlag g_dm_enabled{"CP2K_MLIR_OT_DM", 1};
+cp2k::hpc::CachedEnvFlag g_dm_enabled{"CP2K_HPC_OT_DM", 1};
 } // namespace
 
 extern "C" {
 
-void cp2k_mlir_ot_precond_destroy(cp2k_mlir_ot_precond_t **handle) {
+void cp2k_hpc_ot_precond_destroy(cp2k_hpc_ot_precond_t **handle) {
   if (handle && *handle) {
     delete *handle;
     *handle = nullptr;
   }
 }
 
-int cp2k_mlir_ot_precond_import(
-    cp2k_mlir_ot_precond_t **handle, int f_comm, int kind, int n_blk_rows,
+int cp2k_hpc_ot_precond_import(
+    cp2k_hpc_ot_precond_t **handle, int f_comm, int kind, int n_blk_rows,
     const int *row_blk_size, int n_ao, int is_sym, int nblk_loc,
     const int *row_blk, const int *col_blk, const int *row_off,
     const int *col_off, const int *row_sz, const int *col_sz,
@@ -44,7 +44,7 @@ int cp2k_mlir_ot_precond_import(
   }
 }
 
-cp2k_mlir_ot_session_t *cp2k_mlir_ot_session_create(
+cp2k_hpc_ot_session_t *cp2k_hpc_ot_session_create(
     int f_comm, int nspin, int n_blk_rows, const int *row_blk_size, int n_ao,
     const int *k_per_spin, int ot_method_id, int diis_m, int safer_diis,
     double ds_min, double eps_taylor, int max_taylor, int has_unit_metric,
@@ -65,10 +65,10 @@ cp2k_mlir_ot_session_t *cp2k_mlir_ot_session_create(
    * this point together; allocation success is agreed before publication. */
   cp2k::hpc::MpiComm comm;
   comm.init(f_comm);
-  std::unique_ptr<cp2k_mlir_ot_session> sess;
+  std::unique_ptr<cp2k_hpc_ot_session> sess;
   int ok = 1;
   try {
-    sess = std::make_unique<cp2k_mlir_ot_session>();
+    sess = std::make_unique<cp2k_hpc_ot_session>();
     sess->part.init(f_comm, n_blk_rows, row_blk_size, n_ao);
     sess->nspin = nspin;
     sess->ot_method_id = ot_method_id;
@@ -104,14 +104,14 @@ cp2k_mlir_ot_session_t *cp2k_mlir_ot_session_create(
   return sess.release();
 }
 
-void cp2k_mlir_ot_session_destroy(cp2k_mlir_ot_session_t **session) {
+void cp2k_hpc_ot_session_destroy(cp2k_hpc_ot_session_t **session) {
   if (session && *session) {
     delete *session;
     *session = nullptr;
   }
 }
 
-int cp2k_mlir_ot_session_set_s(cp2k_mlir_ot_session_t *session, int is_sym,
+int cp2k_hpc_ot_session_set_s(cp2k_hpc_ot_session_t *session, int is_sym,
                                int nblk_loc, const int *row_blk,
                                const int *col_blk, const int *row_off,
                                const int *col_off, const int *row_sz,
@@ -128,7 +128,7 @@ int cp2k_mlir_ot_session_set_s(cp2k_mlir_ot_session_t *session, int is_sym,
   }
 }
 
-int cp2k_mlir_ot_session_init_spin(cp2k_mlir_ot_session_t *session, int ispin,
+int cp2k_hpc_ot_session_init_spin(cp2k_hpc_ot_session_t *session, int ispin,
                                    int nblk_loc, const int *row_off,
                                    const int *col_off, const int *row_sz,
                                    const int *col_sz,
@@ -142,28 +142,28 @@ int cp2k_mlir_ot_session_init_spin(cp2k_mlir_ot_session_t *session, int ispin,
   }
 }
 
-void cp2k_mlir_ot_session_set_precond(cp2k_mlir_ot_session_t *session,
+void cp2k_hpc_ot_session_set_precond(cp2k_hpc_ot_session_t *session,
                                       int ispin,
-                                      cp2k_mlir_ot_precond_t *precond) {
+                                      cp2k_hpc_ot_precond_t *precond) {
   if (session)
     session->set_precond(ispin, precond);
 }
 
-void cp2k_mlir_ot_session_set_active(cp2k_mlir_ot_session_t *session,
+void cp2k_hpc_ot_session_set_active(cp2k_hpc_ot_session_t *session,
                                      int active) {
   if (session)
     session->active = (active != 0);
 }
 
-int cp2k_mlir_ot_session_is_active(const cp2k_mlir_ot_session_t *session) {
+int cp2k_hpc_ot_session_is_active(const cp2k_hpc_ot_session_t *session) {
   return (session && session->active) ? 1 : 0;
 }
 
-int cp2k_mlir_ot_session_dm_resident(const cp2k_mlir_ot_session_t *session) {
+int cp2k_hpc_ot_session_dm_resident(const cp2k_hpc_ot_session_t *session) {
   return (session && session->dm_resident) ? 1 : 0;
 }
 
-int cp2k_mlir_ot_calc_hc(cp2k_mlir_ot_session_t *session, int ispin, int is_sym,
+int cp2k_hpc_ot_calc_hc(cp2k_hpc_ot_session_t *session, int ispin, int is_sym,
                          int nblk_loc, const int *row_blk, const int *col_blk,
                          const int *row_off, const int *col_off,
                          const int *row_sz, const int *col_sz,
@@ -178,7 +178,7 @@ int cp2k_mlir_ot_calc_hc(cp2k_mlir_ot_session_t *session, int ispin, int is_sym,
   }
 }
 
-int cp2k_mlir_ot_import_hc(cp2k_mlir_ot_session_t *session, int ispin,
+int cp2k_hpc_ot_import_hc(cp2k_hpc_ot_session_t *session, int ispin,
                            int nblk_loc, const int *row_off, const int *col_off,
                            const int *row_sz, const int *col_sz,
                            const double *const *blk_ptrs) {
@@ -191,13 +191,13 @@ int cp2k_mlir_ot_import_hc(cp2k_mlir_ot_session_t *session, int ispin,
   }
 }
 
-int cp2k_mlir_ot_is_hc_ready(const cp2k_mlir_ot_session_t *session, int ispin) {
+int cp2k_hpc_ot_is_hc_ready(const cp2k_hpc_ot_session_t *session, int ispin) {
   if (!session || ispin < 0 || ispin >= session->nspin)
     return 0;
   return session->spins[ispin].hc_ready ? 1 : 0;
 }
 
-int cp2k_mlir_ot_compute_derivative(cp2k_mlir_ot_session_t *session, int ispin,
+int cp2k_hpc_ot_compute_derivative(cp2k_hpc_ot_session_t *session, int ispin,
                                     const double *scaling_factor, int use_dx,
                                     double *grad_contrib) {
   try {
@@ -209,7 +209,7 @@ int cp2k_mlir_ot_compute_derivative(cp2k_mlir_ot_session_t *session, int ispin,
   }
 }
 
-int cp2k_mlir_ot_diis_step(cp2k_mlir_ot_session_t *session,
+int cp2k_hpc_ot_diis_step(cp2k_hpc_ot_session_t *session,
                            int *diis_iter_inout, double ds_min, double *ls_diis,
                            int ld_diis, double *gnorm_out, double *delta_out,
                            double *gradient_out, int *is_sd_out,
@@ -225,7 +225,7 @@ int cp2k_mlir_ot_diis_step(cp2k_mlir_ot_session_t *session,
   }
 }
 
-int cp2k_mlir_ot_cg_direction(cp2k_mlir_ot_session_t *session,
+int cp2k_hpc_ot_cg_direction(cp2k_hpc_ot_session_t *session,
                               double *gnorm_inout, double *gnorm_old_inout,
                               double *delta_out, double *gradient_inout,
                               int *neg_prec_out) {
@@ -239,7 +239,7 @@ int cp2k_mlir_ot_cg_direction(cp2k_mlir_ot_session_t *session,
   }
 }
 
-int cp2k_mlir_ot_sd_direction(cp2k_mlir_ot_session_t *session, int use_dx,
+int cp2k_hpc_ot_sd_direction(cp2k_hpc_ot_session_t *session, int use_dx,
                               double *gnorm_out, double *delta_out,
                               double *gradient_out, int *neg_prec_out) {
   try {
@@ -251,13 +251,13 @@ int cp2k_mlir_ot_sd_direction(cp2k_mlir_ot_session_t *session, int use_dx,
   }
 }
 
-void cp2k_mlir_ot_take_step(cp2k_mlir_ot_session_t *session, double ds,
+void cp2k_hpc_ot_take_step(cp2k_hpc_ot_session_t *session, double ds,
                             int use_dx) {
   if (session)
     session->take_step(ds, use_dx);
 }
 
-int cp2k_mlir_ot_update_orbitals(cp2k_mlir_ot_session_t *session, int ispin) {
+int cp2k_hpc_ot_update_orbitals(cp2k_hpc_ot_session_t *session, int ispin) {
   try {
     return session ? session->update_orbitals(ispin) : 0;
   } catch (...) {
@@ -265,7 +265,7 @@ int cp2k_mlir_ot_update_orbitals(cp2k_mlir_ot_session_t *session, int ispin) {
   }
 }
 
-int cp2k_mlir_ot_compute_dm(cp2k_mlir_ot_session_t *session, int ispin,
+int cp2k_hpc_ot_compute_dm(cp2k_hpc_ot_session_t *session, int ispin,
                             int uniform_occ, double maxocc,
                             const double *occ_numbers, int nblk_loc,
                             const int *row_off, const int *col_off,
@@ -282,7 +282,7 @@ int cp2k_mlir_ot_compute_dm(cp2k_mlir_ot_session_t *session, int ispin,
   }
 }
 
-int cp2k_mlir_ot_sync_c_to_dbcsr(cp2k_mlir_ot_session_t *session, int ispin,
+int cp2k_hpc_ot_sync_c_to_dbcsr(cp2k_hpc_ot_session_t *session, int ispin,
                                  int nblk_loc, const int *row_off,
                                  const int *col_off, const int *row_sz,
                                  const int *col_sz, double *const *blk_ptrs) {
@@ -297,7 +297,7 @@ int cp2k_mlir_ot_sync_c_to_dbcsr(cp2k_mlir_ot_session_t *session, int ispin,
   }
 }
 
-int cp2k_mlir_ot_sync_hc_to_dbcsr(cp2k_mlir_ot_session_t *session, int ispin,
+int cp2k_hpc_ot_sync_hc_to_dbcsr(cp2k_hpc_ot_session_t *session, int ispin,
                                   int nblk_loc, const int *row_off,
                                   const int *col_off, const int *row_sz,
                                   const int *col_sz, double *const *blk_ptrs) {
@@ -314,11 +314,11 @@ int cp2k_mlir_ot_sync_hc_to_dbcsr(cp2k_mlir_ot_session_t *session, int ispin,
   }
 }
 
-int cp2k_mlir_ot_eval_p2m_b(int k, const double *evals, double *cosp_b,
+int cp2k_hpc_ot_eval_p2m_b(int k, const double *evals, double *cosp_b,
                             double *sinp_b, double *work) {
   if (k <= 0 || !evals || !cosp_b || !sinp_b || !work)
     return 0;
-  cp2k::ot::eval_p2m_b_matrices_mlir(k, 0, k, evals, cosp_b, sinp_b, work);
+  cp2k::ot::eval_p2m_b_matrices_hpc(k, 0, k, evals, cosp_b, sinp_b, work);
   return 1;
 }
 

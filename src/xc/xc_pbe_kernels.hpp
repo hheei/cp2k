@@ -5,7 +5,7 @@
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
 /*  Pure C++20 Built-in PBE / revPBE / PBEsol XC Kernels (RKS + UKS, d0/d1)   */
-/*  Matches mlir/schedule-library/generators/gen_pbe_payloads.py to <1e-15.   */
+/*  Matches Maple reference xc_pbe.F evaluations to <1e-15 on interior grid. */
 /*----------------------------------------------------------------------------*/
 #ifndef CP2K_XC_PBE_KERNELS_HPP
 #define CP2K_XC_PBE_KERNELS_HPP

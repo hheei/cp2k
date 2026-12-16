@@ -15,7 +15,7 @@
 namespace cp2k::pw {
 
 /*----------------------------------------------------------------------------*/
-/* Portable FP64 elementwise kernels (auto-vectorized C++, no MLIR payload).  */
+/* Portable FP64 elementwise kernels (auto-vectorized C++20).                 */
 /* Complex arrays are interleaved (re, im) doubles; all pointers are          */
 /* restrict-qualified, so in/out must not overlap unless stated otherwise.   */
 /*----------------------------------------------------------------------------*/

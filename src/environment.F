@@ -138,35 +138,35 @@ MODULE environment
    PUBLIC :: cp2k_finalize, cp2k_init, cp2k_read, cp2k_setup, cp2k_get_walltime
 
    INTERFACE
-      FUNCTION cp2k_mlir_format_startup_summary(mpi_ranks, omp_threads, buf, buf_len) RESULT(n) &
-         BIND(C, NAME="cp2k_mlir_format_startup_summary")
+      FUNCTION cp2k_hpc_format_startup_summary(mpi_ranks, omp_threads, buf, buf_len) RESULT(n) &
+         BIND(C, NAME="cp2k_hpc_format_startup_summary")
          IMPORT :: C_CHAR, C_INT
          INTEGER(KIND=C_INT), VALUE :: mpi_ranks, omp_threads, buf_len
          CHARACTER(KIND=C_CHAR), DIMENSION(*), INTENT(OUT) :: buf
          INTEGER(KIND=C_INT) :: n
-      END FUNCTION cp2k_mlir_format_startup_summary
+      END FUNCTION cp2k_hpc_format_startup_summary
 
-      FUNCTION cp2k_mlir_mem_stats_active() RESULT(active) &
-         BIND(C, NAME="cp2k_mlir_mem_stats_active")
+      FUNCTION cp2k_hpc_mem_stats_active() RESULT(active) &
+         BIND(C, NAME="cp2k_hpc_mem_stats_active")
          IMPORT :: C_INT
          INTEGER(KIND=C_INT) :: active
-      END FUNCTION cp2k_mlir_mem_stats_active
+      END FUNCTION cp2k_hpc_mem_stats_active
 
-      SUBROUTINE cp2k_mlir_query_rank_mem_bytes(out_bytes) &
-         BIND(C, NAME="cp2k_mlir_query_rank_mem_bytes")
+      SUBROUTINE cp2k_hpc_query_rank_mem_bytes(out_bytes) &
+         BIND(C, NAME="cp2k_hpc_query_rank_mem_bytes")
          IMPORT :: C_DOUBLE
          REAL(KIND=C_DOUBLE), DIMENSION(4), INTENT(OUT) :: out_bytes
-      END SUBROUTINE cp2k_mlir_query_rank_mem_bytes
+      END SUBROUTINE cp2k_hpc_query_rank_mem_bytes
 
-      FUNCTION cp2k_mlir_format_finalize_summary(mpi_ranks, rank0_bytes, min_bytes, max_bytes, &
+      FUNCTION cp2k_hpc_format_finalize_summary(mpi_ranks, rank0_bytes, min_bytes, max_bytes, &
                                                  sum_bytes, buf, buf_len) RESULT(n) &
-         BIND(C, NAME="cp2k_mlir_format_finalize_summary")
+         BIND(C, NAME="cp2k_hpc_format_finalize_summary")
          IMPORT :: C_CHAR, C_DOUBLE, C_INT
          INTEGER(KIND=C_INT), VALUE :: mpi_ranks, buf_len
          REAL(KIND=C_DOUBLE), DIMENSION(4), INTENT(IN) :: rank0_bytes, min_bytes, max_bytes, sum_bytes
          CHARACTER(KIND=C_CHAR), DIMENSION(*), INTENT(OUT) :: buf
          INTEGER(KIND=C_INT) :: n
-      END FUNCTION cp2k_mlir_format_finalize_summary
+      END FUNCTION cp2k_hpc_format_finalize_summary
    END INTERFACE
 
 CONTAINS
@@ -195,8 +195,8 @@ CONTAINS
       CHARACTER(LEN=10*default_string_length)            :: cp_flags
       INTEGER                                            :: i, ilen, my_output_unit
       TYPE(cp_logger_type), POINTER                      :: logger
-      CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(2048)     :: mlir_buf
-      INTEGER(KIND=C_INT)                                :: mlir_len, omp_thr
+      CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(2048)     :: hpc_buf
+      INTEGER(KIND=C_INT)                                :: hpc_len, omp_thr
 
       ! create a timer_env
 
@@ -260,10 +260,10 @@ CONTAINS
             ADJUSTR(TRIM(input_file_name))
          omp_thr = 1_C_INT
 !$       omp_thr = INT(omp_get_max_threads(), KIND=C_INT)
-         mlir_len = cp2k_mlir_format_startup_summary( &
-                    INT(para_env%num_pe, KIND=C_INT), omp_thr, mlir_buf, &
-                    INT(SIZE(mlir_buf), KIND=C_INT))
-         CALL write_mlir_c_buffer(my_output_unit, mlir_buf, mlir_len)
+         hpc_len = cp2k_hpc_format_startup_summary( &
+                    INT(para_env%num_pe, KIND=C_INT), omp_thr, hpc_buf, &
+                    INT(SIZE(hpc_buf), KIND=C_INT))
+         CALL write_hpc_c_buffer(my_output_unit, hpc_buf, hpc_len)
          FLUSH (my_output_unit) ! ignore &GLOBAL / FLUSH_SHOULD_FLUSH
       END IF
 
@@ -1325,8 +1325,8 @@ CONTAINS
                                                             sort_by_self_time
       REAL(KIND=dp)                                      :: r_timings
       TYPE(cp_logger_type), POINTER                      :: logger
-      REAL(KIND=C_DOUBLE), DIMENSION(4)                  :: mlir_mem_max, mlir_mem_min, &
-                                                            mlir_mem_r0, mlir_mem_sum
+      REAL(KIND=C_DOUBLE), DIMENSION(4)                  :: hpc_mem_max, hpc_mem_min, &
+                                                            hpc_mem_r0, hpc_mem_sum
 
       ! Look if we inherited a failure, more care is needed if so
       ! i.e. the input is most likely not available
@@ -1407,7 +1407,7 @@ CONTAINS
       CALL rm_mp_perf_env()
       CALL rm_timer_env()
 
-      CALL collect_mlir_finalize_mem(para_env, mlir_mem_r0, mlir_mem_min, mlir_mem_max, mlir_mem_sum)
+      CALL collect_hpc_finalize_mem(para_env, hpc_mem_r0, hpc_mem_min, hpc_mem_max, hpc_mem_sum)
 
       IF (para_env%is_source()) THEN
          iw = cp_print_key_unit_nr(logger, root_section, "GLOBAL%PROGRAM_RUN_INFO", &
@@ -1430,8 +1430,8 @@ CONTAINS
 
          ! Print OpenMP issue counter and number of warnings for this workload
          IF (iw > 0) THEN
-            CALL write_mlir_finalize_report(iw, para_env%num_pe, mlir_mem_r0, mlir_mem_min, &
-                                            mlir_mem_max, mlir_mem_sum)
+            CALL write_hpc_finalize_report(iw, para_env%num_pe, hpc_mem_r0, hpc_mem_min, &
+                                            hpc_mem_max, hpc_mem_sum)
             IF (0 <= m_omp_trace_issues()) THEN
                WRITE (iw, "(T2,A,I0)") "The number of traced issues for OpenMP : ", m_omp_trace_issues()
             END IF
@@ -1456,7 +1456,7 @@ CONTAINS
 
    END SUBROUTINE cp2k_finalize
 
-   SUBROUTINE write_mlir_c_buffer(unit_nr, cbuf, nchars)
+   SUBROUTINE write_hpc_c_buffer(unit_nr, cbuf, nchars)
       INTEGER, INTENT(IN)                                :: unit_nr
       CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(:), &
          INTENT(IN)                                      :: cbuf
@@ -1482,16 +1482,16 @@ CONTAINS
       IF (line_len > 0) THEN
          WRITE (UNIT=unit_nr, FMT="(T2,A)") line(1:line_len)
       END IF
-   END SUBROUTINE write_mlir_c_buffer
+   END SUBROUTINE write_hpc_c_buffer
 
-   SUBROUTINE collect_mlir_finalize_mem(para_env, mem_r0, mem_min, mem_max, mem_sum)
+   SUBROUTINE collect_hpc_finalize_mem(para_env, mem_r0, mem_min, mem_max, mem_sum)
       TYPE(mp_para_env_type), INTENT(IN)                 :: para_env
       REAL(KIND=C_DOUBLE), DIMENSION(4), INTENT(OUT)     :: mem_r0, mem_min, mem_max, mem_sum
 
       INTEGER                                            :: want_mem
       REAL(KIND=C_DOUBLE), DIMENSION(4)                  :: local_bytes
 
-      want_mem = INT(cp2k_mlir_mem_stats_active())
+      want_mem = INT(cp2k_hpc_mem_stats_active())
       CALL para_env%max(want_mem)
       IF (want_mem == 0) THEN
          mem_r0 = 0.0_C_DOUBLE
@@ -1500,7 +1500,7 @@ CONTAINS
          mem_sum = 0.0_C_DOUBLE
          RETURN
       END IF
-      CALL cp2k_mlir_query_rank_mem_bytes(local_bytes)
+      CALL cp2k_hpc_query_rank_mem_bytes(local_bytes)
       mem_r0 = local_bytes
       mem_min = local_bytes
       mem_max = local_bytes
@@ -1508,23 +1508,23 @@ CONTAINS
       CALL para_env%min(mem_min)
       CALL para_env%max(mem_max)
       CALL para_env%sum(mem_sum)
-   END SUBROUTINE collect_mlir_finalize_mem
+   END SUBROUTINE collect_hpc_finalize_mem
 
-   SUBROUTINE write_mlir_finalize_report(unit_nr, num_pe, mem_r0, mem_min, mem_max, mem_sum)
+   SUBROUTINE write_hpc_finalize_report(unit_nr, num_pe, mem_r0, mem_min, mem_max, mem_sum)
       INTEGER, INTENT(IN)                                :: unit_nr, num_pe
       REAL(KIND=C_DOUBLE), DIMENSION(4), INTENT(IN)      :: mem_r0, mem_min, mem_max, mem_sum
 
-      CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(4096)     :: mlir_buf
-      INTEGER(KIND=C_INT)                                :: mlir_len
+      CHARACTER(KIND=C_CHAR, LEN=1), DIMENSION(4096)     :: hpc_buf
+      INTEGER(KIND=C_INT)                                :: hpc_len
 
-      mlir_len = cp2k_mlir_format_finalize_summary( &
+      hpc_len = cp2k_hpc_format_finalize_summary( &
                  INT(num_pe, KIND=C_INT), mem_r0, mem_min, mem_max, &
-                 mem_sum, mlir_buf, INT(SIZE(mlir_buf), KIND=C_INT))
-      IF (mlir_len > 0_C_INT) THEN
+                 mem_sum, hpc_buf, INT(SIZE(hpc_buf), KIND=C_INT))
+      IF (hpc_len > 0_C_INT) THEN
          WRITE (UNIT=unit_nr, FMT="()")
-         CALL write_mlir_c_buffer(unit_nr, mlir_buf, mlir_len)
+         CALL write_hpc_c_buffer(unit_nr, hpc_buf, hpc_len)
          WRITE (UNIT=unit_nr, FMT="()")
       END IF
-   END SUBROUTINE write_mlir_finalize_report
+   END SUBROUTINE write_hpc_finalize_report
 
 END MODULE environment

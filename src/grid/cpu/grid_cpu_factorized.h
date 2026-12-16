@@ -10,7 +10,7 @@
 /*    - Factorized O(l^7) Ruffini-Horner cab<->cxyz (la, lb <= 4)             */
 /*    - Triangular z<->xy contractions cxyz<->cxy (lp <= 6)                   */
 /*    - Fused masked cxy<->cx<->grid (collocate lp<=5, integrate lp<=6)       */
-/*  Runtime toggle: CP2K_MLIR_GRID=0|1 (default 7 = all stages enabled).      */
+/*  Runtime toggle: CP2K_HPC_GRID=0|1 (default 7 = all stages enabled).      */
 /*----------------------------------------------------------------------------*/
 #ifndef GRID_CPU_FACTORIZED_H
 #define GRID_CPU_FACTORIZED_H
@@ -22,7 +22,7 @@
 extern "C" {
 #endif
 
-/* Returns bitmask if CP2K_MLIR_GRID is enabled (default 7 = all: bit0=cab,
+/* Returns bitmask if CP2K_HPC_GRID is enabled (default 7 = all: bit0=cab,
  * bit1=z2xy, bit2=cxy_grid; 1 also enables all when set as boolean). 0 = off.
  */
 int grid_cpu_factorized_mode(void);

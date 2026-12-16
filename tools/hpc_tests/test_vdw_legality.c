@@ -1,8 +1,8 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR — Non-Local vdW Legality & Accuracy Tests                       */
+/*  CP2K HPC — Non-Local vdW Legality & Accuracy Tests                       */
 /*  Verifies:                                                                 */
-/*    1. MLIR vdW_energy_half (eo=0/1, even/odd nx, read-only eo=1, <1e-13)   */
-/*    2. MLIR get_q0_on_grid_vdw (vacuum, interior, [35,40] sat, underflow,   */
+/*    1. C++20 vdW_energy_half (eo=0/1, even/odd nx, read-only eo=1, <1e-13)   */
+/*    2. C++20 get_q0_on_grid_vdw (vacuum, interior, [35,40] sat, underflow,   */
 /*       |a|>=1e24, q_min clamp, DRSLL & LMKLL, non-multiple-of-64 tails)     */
 /*    3. Ray-tiled 3-dir fw_gather + FFTW3 unit-stride plan (div_hpot path)   */
 /*    4. Caller-owned energy_half workspace contract & C fma plane combine    */
@@ -174,10 +174,10 @@ static void test_vdw_energy_half_legality(void) {
     for (size_t k = 0; k < total; k++)
       th_orig[k] = rand_u();
     /* Plan-owned scratch, sized once for the current OpenMP team */
-    const size_t ws_bytes = cp2k_mlir_vdw_energy_half_workspace_bytes(
+    const size_t ws_bytes = cp2k_hpc_vdw_energy_half_workspace_bytes(
         nx, NQS, (int32_t)omp_get_max_threads());
     if (ws_bytes == 0 || ws_bytes % sizeof(double) != 0)
-      fail("cp2k_mlir_vdw_energy_half_workspace_bytes returned invalid size");
+      fail("cp2k_hpc_vdw_energy_half_workspace_bytes returned invalid size");
     const int64_t ws_elems = (int64_t)(ws_bytes / sizeof(double));
     double *ws = (double *)fftw_malloc(ws_bytes);
 
@@ -188,21 +188,21 @@ static void test_vdw_energy_half_legality(void) {
           b2, inv_N, eo, K20, D20, th_orig, th_ref);
       double e_got = 0.0;
       /* NULL / undersized workspace: status 3 before thetas_h is touched */
-      int32_t rc = cp2k_mlir_vdw_energy_half(
+      int32_t rc = cp2k_hpc_vdw_energy_half(
           nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, NQS, nr_points,
           dk, b2, inv_N, eo, K20, D20, th_work, NULL, 0, &e_got);
       if (rc != 3 || memcmp(th_work, th_orig, total * sizeof(double)) != 0)
         fail("NULL workspace must return 3 and leave thetas_h untouched");
-      rc = cp2k_mlir_vdw_energy_half(
+      rc = cp2k_hpc_vdw_energy_half(
           nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, NQS, nr_points,
           dk, b2, inv_N, eo, K20, D20, th_work, ws, ws_elems - 1, &e_got);
       if (rc != 3 || memcmp(th_work, th_orig, total * sizeof(double)) != 0)
         fail("undersized workspace must return 3 and leave thetas_h untouched");
-      rc = cp2k_mlir_vdw_energy_half(
+      rc = cp2k_hpc_vdw_energy_half(
           nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, NQS, nr_points,
           dk, b2, inv_N, eo, K20, D20, th_work, ws, ws_elems, &e_got);
       if (rc != 0)
-        fail("cp2k_mlir_vdw_energy_half returned nonzero");
+        fail("cp2k_hpc_vdw_energy_half returned nonzero");
 
       double rel_e = fabs(e_got - e_ref) / (fabs(e_ref) + 1e-30);
       if (!isfinite(e_got) || !isfinite(rel_e) || rel_e > 1e-13) {
@@ -251,7 +251,7 @@ static void test_vdw_energy_half_legality(void) {
   }
   free(K20);
   free(D20);
-  printf("PASS [1/3]: MLIR vdW_energy_half legality (eo=0/1, "
+  printf("PASS [1/3]: C++20 vdW_energy_half legality (eo=0/1, "
          "nx={2,3,17,32,33,64}, rel < 1e-13)\n");
 }
 
@@ -368,7 +368,7 @@ static void test_vdw_q0_legality(void) {
         }
       }
 
-      cp2k_mlir_vdw_q0(n, q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz, q0, dr,
+      cp2k_hpc_vdw_q0(n, q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz, q0, dr,
                        dg);
 
       for (int32_t i = 0; i < n; i++) {
@@ -378,7 +378,7 @@ static void test_vdw_q0_legality(void) {
         if (!isfinite(q0[i]) || !isfinite(dr[i]) || !isfinite(dg[i])) {
           fprintf(stderr, "non-finite q0 at n=%d i=%d rho=%.3e\n", n, i,
                   rho[i]);
-          fail("cp2k_mlir_vdw_q0 produced NaN/Inf!");
+          fail("cp2k_hpc_vdw_q0 produced NaN/Inf!");
         }
         double eq = fabs(q0[i] - rq0) / (fabs(rq0) + 1e-30);
         double er = fabs(dr[i] - rdr) / (fabs(rdr) + 1e-14);
@@ -393,7 +393,7 @@ static void test_vdw_q0_legality(void) {
             er > 1e-12 || eg > 1e-12) {
           fprintf(stderr, "n=%d i=%d Z=%.4f rho=%.3e eq=%.3e er=%.3e eg=%.3e\n",
                   n, i, Z_ab, rho[i], eq, er, eg);
-          fail("cp2k_mlir_vdw_q0 numerical mismatch vs Dion/Soler reference!");
+          fail("cp2k_hpc_vdw_q0 numerical mismatch vs Dion/Soler reference!");
         }
       }
 
@@ -454,23 +454,32 @@ static void test_vdw_q0_legality(void) {
     double rq0_372, rdr_372, rdg_372;
     ref_vdw_q0_point(rho_372, 0.0, 0.0, 0.0, q_cut, q_min, z_ab, epsr, &rq0_372,
                      &rdr_372, &rdg_372);
-    cp2k_mlir_vdw_q0(64, q_cut, q_min, z_ab, epsr, r64, zero64, zero64, zero64,
+    cp2k_hpc_vdw_q0(64, q_cut, q_min, z_ab, epsr, r64, zero64, zero64, zero64,
                      q0_64, dr_64, dg_64);
-    if (!(q0_64[0] < q_cut) || fabs(q0_64[0] - rq0_372) > 1e-13 * q_cut ||
-        fabs(dr_64[0] - rdr_372) > 1e-13 * (fabs(rdr_372) + 1.0) ||
-        fabs(dg_64[0] - rdg_372) > 1e-13 * (fabs(rdg_372) + 1.0)) {
+    if (!(q0_64[0] < q_cut) || !isfinite(q0_64[0]) || !isfinite(dr_64[0]) ||
+        !isfinite(dg_64[0]) || !isfinite(rq0_372) || !isfinite(rdr_372) ||
+        !isfinite(rdg_372) || rq0_372 == 0.0 || rdr_372 == 0.0 ||
+        rdg_372 == 0.0 ||
+        fabs(q0_64[0] - rq0_372) / fabs(rq0_372) > 1e-13 ||
+        fabs(dr_64[0] - rdr_372) / fabs(rdr_372) > 1e-12 ||
+        fabs(dg_64[0] - rdg_372) / fabs(rdg_372) > 1e-12) {
       fprintf(stderr,
-              "FAIL [vdw_q0 expon=37.2]: q0=%.17g rq0=%.17g dr=%.17g rdr=%.17g\n",
-              q0_64[0], rq0_372, dr_64[0], rdr_372);
+              "FAIL [vdw_q0 expon=37.2]: q0=%.17g rq0=%.17g dr=%.17g rdr=%.17g "
+              "dg=%.17g rdg=%.17g\n",
+              q0_64[0], rq0_372, dr_64[0], rdr_372, dg_64[0], rdg_372);
       fail("standalone vdw_q0 expon=37.2 saturation repair failed");
     }
-    cp2k_mlir_vdw_q0_bin(64, NQS, 1, q_cut, q_min, z_ab, epsr, qm20, r64,
+    cp2k_hpc_vdw_q0_bin(64, NQS, 1, q_cut, q_min, z_ab, epsr, qm20, r64,
                          zero64, zero64, zero64, q0_64, dr_64, dg_64, fw_64,
                          bw_64);
-    if (!(q0_64[0] < q_cut) || fw_64[0] == -1 ||
-        fabs(q0_64[0] - rq0_372) > 1e-13 * q_cut) {
-      fprintf(stderr, "FAIL [vdw expon=37.2]: q0=%.17g rq0=%.17g fw=%d\n",
-              q0_64[0], rq0_372, (int)fw_64[0]);
+    if (!(q0_64[0] < q_cut) || fw_64[0] == -1 || !isfinite(q0_64[0]) ||
+        !isfinite(dr_64[0]) || !isfinite(dg_64[0]) ||
+        fabs(q0_64[0] - rq0_372) / fabs(rq0_372) > 1e-13 ||
+        fabs(dr_64[0] - rdr_372) / fabs(rdr_372) > 1e-12 ||
+        fabs(dg_64[0] - rdg_372) / fabs(rdg_372) > 1e-12) {
+      fprintf(stderr, "FAIL [vdw expon=37.2]: q0=%.17g rq0=%.17g dr=%.17g "
+              "rdr=%.17g fw=%d\n",
+              q0_64[0], rq0_372, dr_64[0], rdr_372, (int)fw_64[0]);
       fail("expon=37.2 saturation repair regressed");
     }
 
@@ -488,7 +497,7 @@ static void test_vdw_q0_legality(void) {
     for (int s = 0; s < 3; s++) {
       const int32_t nn = ex_sizes[s];
       feclearexcept(FE_ALL_EXCEPT);
-      cp2k_mlir_vdw_q0(nn, 5.0, q_min, z_ab, 1e-12, erho, egx, egy, egz, eq0,
+      cp2k_hpc_vdw_q0(nn, 5.0, q_min, z_ab, 1e-12, erho, egx, egy, egz, eq0,
                        edr, edg);
       if (fetestexcept(FE_INVALID) != 0)
         fail("extreme gradient saturation raised FE_INVALID in vdw_q0");
@@ -497,7 +506,7 @@ static void test_vdw_q0_legality(void) {
           fail("extreme gradient saturation produced wrong/NaN values in vdw_q0");
       }
       feclearexcept(FE_ALL_EXCEPT);
-      cp2k_mlir_vdw_q0_bin(nn, NQS, 1, 5.0, q_min, z_ab, 1e-12, qm20, erho, egx,
+      cp2k_hpc_vdw_q0_bin(nn, NQS, 1, 5.0, q_min, z_ab, 1e-12, qm20, erho, egx,
                            egy, egz, eq0, edr, edg, efw, ebw);
       if (fetestexcept(FE_INVALID) != 0)
         fail("extreme gradient saturation raised FE_INVALID in vdw_q0_bin");
@@ -508,7 +517,7 @@ static void test_vdw_q0_legality(void) {
       }
     }
   }
-  printf("PASS [2/3]: MLIR get_q0_on_grid_vdw (DRSLL+LMKLL, 9 sizes, "
+  printf("PASS [2/3]: C++20 get_q0_on_grid_vdw (DRSLL+LMKLL, 9 sizes, "
          "max_rel=(%.2e, %.2e, %.2e))\n",
          max_rel_q0, max_rel_dr, max_rel_dg);
 }
@@ -541,7 +550,7 @@ static void test_rtile_fw_gather_div3(void) {
     double max_err = 0.0;
     const double inv_nx = 1.0 / (double)nx;
     for (int32_t it = 0; it < nrt; it++) {
-      cp2k_mlir_vdw_rtile_fw_gather(nx, nrt, it, bcur, r_tile, sbuf,
+      cp2k_hpc_vdw_rtile_fw_gather(nx, nrt, it, bcur, r_tile, sbuf,
                                     (double *)ta);
       fftw_execute_dft(p_fw, ta, tb);
       fftw_execute_dft(p_bw, tb, ta);
@@ -657,7 +666,7 @@ static void test_div_hpot_and_bw_pad(void) {
     }
   }
 
-  /* 2. MLIR div_hpot_accum_tile (even/odd, oblique b_vec, tail-only & multi-tile64) */
+  /* 2. C++20 div_hpot_accum_tile (even/odd, oblique b_vec, tail-only & multi-tile64) */
   const int dims[4][3] = {{12, 10, 8}, {11, 9, 7}, {73, 10, 8}, {130, 12, 10}};
   const double b_vec[9] = {0.71, 0.05, -0.03, -0.04, 0.63, 0.02,
                            0.01, -0.06, 0.59};
@@ -678,7 +687,7 @@ static void test_div_hpot_and_bw_pad(void) {
       tb[i] = sin(0.13 * (double)i + 0.4);
     for (size_t i = 0; i < dh_len; i++)
       dh[i] = NAN;
-    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0,
+    cp2k_hpc_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0,
                                       ray_off_self, nyq_x, nyq_y, nyq_z, b_vec,
                                       inv_N, tb, dh);
     for (int r = 0; r < rcur; r++) {
@@ -730,7 +739,7 @@ static void test_div_hpot_and_bw_pad(void) {
       tb[i] = sin(0.07 * (double)i + 0.2);
     for (size_t i = 0; i < dh_len; i++)
       dh[i] = NAN;
-    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0,
+    cp2k_hpc_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0,
                                       ray_off_self, nyq_x, nyq_y, nyq_z, b_vec,
                                       inv_N, tb, dh);
     for (int r = 0; r < rcur; r++) {
@@ -769,16 +778,16 @@ static void test_div_hpot_and_bw_pad(void) {
       }
     }
     /* Invalid dims / rcur > r_tile / NULL pointers must no-op without crash */
-    cp2k_mlir_vdw_div_hpot_accum_tile(0, ny, nz_h, r_tile, rcur, 0, 0, nyq_x,
+    cp2k_hpc_vdw_div_hpot_accum_tile(0, ny, nz_h, r_tile, rcur, 0, 0, nyq_x,
                                       nyq_y, nyq_z, b_vec, inv_N, tb, dh);
-    cp2k_mlir_vdw_div_hpot_accum_tile(nx, 0, nz_h, r_tile, rcur, 0, 0, nyq_x,
+    cp2k_hpc_vdw_div_hpot_accum_tile(nx, 0, nz_h, r_tile, rcur, 0, 0, nyq_x,
                                       nyq_y, nyq_z, b_vec, inv_N, tb, dh);
-    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, 0, r_tile, rcur, 0, 0, nyq_x,
+    cp2k_hpc_vdw_div_hpot_accum_tile(nx, ny, 0, r_tile, rcur, 0, 0, nyq_x,
                                       nyq_y, nyq_z, b_vec, inv_N, tb, dh);
-    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, r_tile + 1, 0, 0,
+    cp2k_hpc_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, r_tile + 1, 0, 0,
                                       nyq_x, nyq_y, nyq_z, b_vec, inv_N, tb,
                                       dh);
-    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, 0, 0, nyq_x,
+    cp2k_hpc_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, 0, 0, nyq_x,
                                       nyq_y, nyq_z, NULL, inv_N, NULL, NULL);
     free(tb);
     free(dh);
@@ -982,7 +991,7 @@ static void test_vdw_q0_bin_legality(void) {
   if (n_ties < NQS - 2)
     fail("vdw_q0_bin_dyn knot-tie lanes missing");
 
-  /* 2. Full cp2k_mlir_vdw_q0_bin across nqs={20,12,25}, tails, vacuum,
+  /* 2. Full cp2k_hpc_vdw_q0_bin across nqs={20,12,25}, tails, vacuum,
    * edge-repair lanes, compute_bw={1,0}, and nqs=129 no-op guard. */
   const int32_t nqs_cases[] = {20, 12, 25};
   const int32_t sizes[] = {1, 7, 63, 64, 65, 131, 257};
@@ -1034,10 +1043,10 @@ static void test_vdw_q0_bin_legality(void) {
         }
       }
 
-      cp2k_mlir_vdw_q0_bin(n, nqs, 1, q_cut, q_min, Z_ab, epsr, qm, rho, gx, gy,
+      cp2k_hpc_vdw_q0_bin(n, nqs, 1, q_cut, q_min, Z_ab, epsr, qm, rho, gx, gy,
                            gz, q0, dr, dg, fw, bw);
       /* compute_bw=0 must never dereference dr/dg/bw */
-      cp2k_mlir_vdw_q0_bin(n, nqs, 0, q_cut, q_min, Z_ab, epsr, qm, rho, gx, gy,
+      cp2k_hpc_vdw_q0_bin(n, nqs, 0, q_cut, q_min, Z_ab, epsr, qm, rho, gx, gy,
                            gz, q0_eo, NULL, NULL, fw_eo, NULL);
 
       for (int32_t i = 0; i < n; i++) {
@@ -1046,9 +1055,9 @@ static void test_vdw_q0_bin_legality(void) {
                          &rq0, &rdr, &rdg);
         if (!isfinite(q0[i]) || !isfinite(dr[i]) || !isfinite(dg[i]) ||
             !isfinite(q0_eo[i]))
-          fail("cp2k_mlir_vdw_q0_bin produced non-finite value");
+          fail("cp2k_hpc_vdw_q0_bin produced non-finite value");
         if (q0_eo[i] != q0[i] || fw_eo[i] != fw[i])
-          fail("cp2k_mlir_vdw_q0_bin compute_bw=0 diverged from compute_bw=1");
+          fail("cp2k_hpc_vdw_q0_bin compute_bw=0 diverged from compute_bw=1");
         double rel_q0 = fabs(q0[i] - rq0) / (fabs(rq0) + 1e-30);
         double rel_dr = fabs(dr[i] - rdr) / (fabs(rdr) + 1e-30);
         double rel_dg = fabs(dg[i] - rdg) / (fabs(rdg) + 1e-30);
@@ -1057,7 +1066,7 @@ static void test_vdw_q0_bin_legality(void) {
           fprintf(stderr,
                   "q0_bin nqs=%d n=%d i=%d rel=(%.3e, %.3e, %.3e)\n", nqs, n, i,
                   rel_q0, rel_dr, rel_dg);
-          fail("cp2k_mlir_vdw_q0_bin value/derivative mismatch");
+          fail("cp2k_hpc_vdw_q0_bin value/derivative mismatch");
         }
         int8_t e_fw = ref_bin8_fw(nqs, qm, rq0);
         int8_t e_bw = ref_bin8_bw(nqs, qm, rq0, rdr, rdg);
@@ -1065,7 +1074,7 @@ static void test_vdw_q0_bin_legality(void) {
           fprintf(stderr,
                   "q0_bin nqs=%d n=%d i=%d: got (%d,%d) ref (%d,%d)\n", nqs, n,
                   i, (int)fw[i], (int)bw[i], (int)e_fw, (int)e_bw);
-          fail("cp2k_mlir_vdw_q0_bin bin8 mismatch");
+          fail("cp2k_hpc_vdw_q0_bin bin8 mismatch");
         }
       }
 
@@ -1094,15 +1103,15 @@ static void test_vdw_q0_bin_legality(void) {
       nan_g[k] = 0.0;
     }
     nan_rho[0] = NAN;
-    cp2k_mlir_vdw_q0(64, q_cut, q_min, Z_ab, epsr, nan_rho, nan_g, nan_g, nan_g,
+    cp2k_hpc_vdw_q0(64, q_cut, q_min, Z_ab, epsr, nan_rho, nan_g, nan_g, nan_g,
                      nan_q0, nan_dr, nan_dg);
     if (!isnan(nan_q0[0]))
-      fail("cp2k_mlir_vdw_q0 masked NaN+63 vacuum tile");
-    cp2k_mlir_vdw_q0_bin(64, 20, 1, q_cut, q_min, Z_ab, epsr, qm20,
+      fail("cp2k_hpc_vdw_q0 masked NaN+63 vacuum tile");
+    cp2k_hpc_vdw_q0_bin(64, 20, 1, q_cut, q_min, Z_ab, epsr, qm20,
                          nan_rho, nan_g, nan_g, nan_g, nan_q0, nan_dr, nan_dg,
                          nan_fw, nan_bw);
     if (!isnan(nan_q0[0]))
-      fail("cp2k_mlir_vdw_q0_bin masked NaN+63 vacuum tile");
+      fail("cp2k_hpc_vdw_q0_bin masked NaN+63 vacuum tile");
   }
 
   /* 4. nqs > 128 no-op guard */
@@ -1111,12 +1120,12 @@ static void test_vdw_q0_bin_legality(void) {
   int8_t s_fw[4] = {77, 77, 77, 77};
   for (int k = 0; k < 129; k++)
     qm129[k] = (double)k * 0.05;
-  cp2k_mlir_vdw_q0_bin(4, 129, 0, q_cut, q_min, Z_ab, epsr, qm129, s_rho, s_z,
+  cp2k_hpc_vdw_q0_bin(4, 129, 0, q_cut, q_min, Z_ab, epsr, qm129, s_rho, s_z,
                        s_z, s_z, s_q0, NULL, NULL, s_fw, NULL);
   if (s_q0[0] != -99.0 || s_fw[0] != 77)
-    fail("cp2k_mlir_vdw_q0_bin did not guard nqs > 128");
+    fail("cp2k_hpc_vdw_q0_bin did not guard nqs > 128");
 
-  printf("PASS [5/5]: MLIR vdw_q0_bin_dyn + cp2k_mlir_vdw_q0_bin "
+  printf("PASS [5/5]: C++20 vdw_q0_bin_dyn + cp2k_hpc_vdw_q0_bin "
          "(ties, q_end, NaN, edge-repair, tails, eo=0, nqs={20,12,25,129})\n");
 }
 
@@ -1410,15 +1419,15 @@ static void test_w3_2a2_transpose_and_2ch(void) {
 
 /* Workspace-size query: invalid inputs and size_t overflow return 0. */
 static void test_vdw_energy_half_workspace_bytes(void) {
-  if (cp2k_mlir_vdw_energy_half_workspace_bytes(0, NQS, 1) != 0 ||
-      cp2k_mlir_vdw_energy_half_workspace_bytes(33, NQS, 0) != 0 ||
-      cp2k_mlir_vdw_energy_half_workspace_bytes(33, 19, 1) != 0 ||
-      cp2k_mlir_vdw_energy_half_workspace_bytes(INT64_MAX, NQS, 64) != 0)
+  if (cp2k_hpc_vdw_energy_half_workspace_bytes(0, NQS, 1) != 0 ||
+      cp2k_hpc_vdw_energy_half_workspace_bytes(33, NQS, 0) != 0 ||
+      cp2k_hpc_vdw_energy_half_workspace_bytes(33, 19, 1) != 0 ||
+      cp2k_hpc_vdw_energy_half_workspace_bytes(INT64_MAX, NQS, 64) != 0)
     fail("workspace_bytes must return 0 for invalid input / overflow");
   /* nx=33: l_half=16 -> 2 * 16 * 4 * 20 doubles per thread */
-  if (cp2k_mlir_vdw_energy_half_workspace_bytes(33, NQS, 3) !=
+  if (cp2k_hpc_vdw_energy_half_workspace_bytes(33, NQS, 3) !=
           3U * 2U * 16U * 4U * NQS * sizeof(double) ||
-      cp2k_mlir_vdw_energy_half_workspace_bytes(2, NQS, 1) !=
+      cp2k_hpc_vdw_energy_half_workspace_bytes(2, NQS, 1) !=
           2U * 4U * NQS * sizeof(double))
     fail("workspace_bytes size formula mismatch");
 }
@@ -1462,6 +1471,238 @@ static void test_vdw_fma_plane(void) {
          "(bitwise vs MULADD, 8 sizes)\n");
 }
 
+void cp2k_vdw_spline_theta_plane_k2(int n_plane, int nqs, int ch0,
+                                    const double *q_mesh, const double *d2y_ch0,
+                                    const double *d2y_ch1, const double *q0,
+                                    const double *rho, const int8_t *bin8,
+                                    double *r_pl0, double *r_pl1);
+void cp2k_vdw_accum_pot_plane_k2(int n_plane, int nqs, int ch0,
+                                 const double *q_mesh, const double *d2y_ch0,
+                                 const double *d2y_ch1, const double *q0,
+                                 const double *dq0_drho,
+                                 const double *dq0_dgradrho, const int8_t *bin8,
+                                 const double *u_pl0, const double *u_pl1,
+                                 double *potential, double *hpot);
+
+static void ref_k2_spline_and_accum_scalar(
+    int n_plane, int nqs, int ch0, const double *q_mesh, const double *d2y_ch0,
+    const double *d2y_ch1, const double *q0, const double *rho,
+    const double *dq0_drho, const double *dq0_dgradrho, const int8_t *bin8,
+    const double *u_pl0, const double *u_pl1, double *r_pl0_ref,
+    double *r_pl1_ref, double *pot_ref, double *hpot_ref) {
+  const int ch1 = ch0 + 1;
+  const int max_lo0 = nqs - 2;
+  const double x_end = q_mesh[nqs - 1];
+  const int is_last_ch1 = (ch1 == nqs - 1);
+  const double val_end1 = is_last_ch1 ? 1.0 : 0.0;
+
+  for (int i = 0; i < n_plane; i++) {
+    const int bin = bin8[i];
+    const int lo0 = (bin - 1 < 0) ? 0 : ((bin - 1 > max_lo0) ? max_lo0 : bin - 1);
+    const double qv = q0[i];
+
+    /* Forward spline theta (K=2) */
+    if (bin < 0 || (qv == x_end && lo0 == max_lo0)) {
+      r_pl0_ref[i] = 0.0 * rho[i];
+      r_pl1_ref[i] = val_end1 * rho[i];
+    } else {
+      const int hi0 = lo0 + 1;
+      const double q_lo = q_mesh[lo0], q_hi = q_mesh[hi0];
+      const double dq = q_hi - q_lo;
+      const double inv = 1.0 / dq;
+      const double a = (qv == q_lo) ? 1.0 : (q_hi - qv) * inv;
+      const double b = (qv == q_hi) ? 1.0 : (qv - q_lo) * inv;
+      const double c = (a * a * a - a) * (dq * dq) / 6.0;
+      const double d = (b * b * b - b) * (dq * dq) / 6.0;
+      const double y_lo0 = (ch0 == lo0) ? 1.0 : 0.0;
+      const double y_hi0 = (ch0 == hi0) ? 1.0 : 0.0;
+      const double y_lo1 = (ch1 == lo0) ? 1.0 : 0.0;
+      const double y_hi1 = (ch1 == hi0) ? 1.0 : 0.0;
+      r_pl0_ref[i] =
+          ((a * y_lo0 + b * y_hi0) + (c * d2y_ch0[lo0] + d * d2y_ch0[hi0])) *
+          rho[i];
+      r_pl1_ref[i] =
+          ((a * y_lo1 + b * y_hi1) + (c * d2y_ch1[lo0] + d * d2y_ch1[hi0])) *
+          rho[i];
+    }
+
+    /* Backward potential + hpot accumulation (K=2) */
+    const double dr = dq0_drho[i];
+    const double dg = dq0_dgradrho[i];
+    if (bin < 0 || (qv == x_end && lo0 == max_lo0 && dr == 0.0 && dg == 0.0)) {
+      if (is_last_ch1)
+        pot_ref[i] += u_pl1[i];
+    } else {
+      const int hi0 = lo0 + 1;
+      const double q_lo = q_mesh[lo0], q_hi = q_mesh[hi0];
+      const double dq = q_hi - q_lo;
+      const double inv = 1.0 / dq;
+      const double a = (qv == q_lo) ? 1.0 : (q_hi - qv) * inv;
+      const double b = (qv == q_hi) ? 1.0 : (qv - q_lo) * inv;
+      const double c = (a * a * a - a) * (dq * dq) / 6.0;
+      const double d = (b * b * b - b) * (dq * dq) / 6.0;
+      const double e = (3.0 * a * a - 1.0) * dq / 6.0;
+      const double f = (3.0 * b * b - 1.0) * dq / 6.0;
+      const double y_lo0 = (ch0 == lo0) ? 1.0 : 0.0;
+      const double y_hi0 = (ch0 == hi0) ? 1.0 : 0.0;
+      const double dp0 =
+          ((y_hi0 - y_lo0) * inv) - e * d2y_ch0[lo0] + f * d2y_ch0[hi0];
+      const double p0 =
+          (a * y_lo0 + b * y_hi0) + (c * d2y_ch0[lo0] + d * d2y_ch0[hi0]);
+      const double y_lo1 = (ch1 == lo0) ? 1.0 : 0.0;
+      const double y_hi1 = (ch1 == hi0) ? 1.0 : 0.0;
+      const double dp1 =
+          ((y_hi1 - y_lo1) * inv) - e * d2y_ch1[lo0] + f * d2y_ch1[hi0];
+      const double p1 =
+          (a * y_lo1 + b * y_hi1) + (c * d2y_ch1[lo0] + d * d2y_ch1[hi0]);
+      pot_ref[i] += u_pl0[i] * (p0 + dp0 * dr) + u_pl1[i] * (p1 + dp1 * dr);
+      if (qv != x_end)
+        hpot_ref[i] += (u_pl0[i] * dp0 + u_pl1[i] * dp1) * dg;
+    }
+  }
+}
+
+static void test_vdw_k2_spline_and_accum(void) {
+  const int nqs_cases[] = {20, 12, 25}; /* <=24 C++20 SIMD path + >24 scalar path */
+  const int sizes[] = {0, 1, 7, 63, 64, 65, 195};
+  double max_rel_r = 0.0, max_rel_p = 0.0, max_rel_h = 0.0;
+
+  for (size_t iq = 0; iq < sizeof(nqs_cases) / sizeof(nqs_cases[0]); iq++) {
+    const int nqs = nqs_cases[iq];
+    double qm[32], d2_0[32], d2_1[32];
+    const double q_cut = 5.0;
+    for (int k = 0; k < nqs; k++)
+      qm[k] = q_cut * pow((double)k / (double)(nqs - 1), 1.35);
+    qm[0] = 0.0;
+    qm[nqs - 1] = q_cut;
+    const int ch0_cases[3] = {0, nqs / 2 - 1, nqs - 2}; /* interior + last ch1==nqs-1 */
+
+    for (int ic = 0; ic < 3; ic++) {
+      const int ch0 = ch0_cases[ic];
+      for (int k = 0; k < nqs; k++) {
+        d2_0[k] = 0.05 * sin(0.7 * (k + 1) + 0.3 * ch0);
+        d2_1[k] = -0.04 * cos(0.9 * (k + 1) - 0.2 * ch0);
+      }
+
+      for (size_t is = 0; is < sizeof(sizes) / sizeof(sizes[0]); is++) {
+        const int n = sizes[is];
+        const size_t sz = (size_t)(n > 0 ? n : 1);
+        double *q0 = (double *)calloc(sz, sizeof(double));
+        double *rho = (double *)calloc(sz, sizeof(double));
+        double *dr = (double *)calloc(sz, sizeof(double));
+        double *dg = (double *)calloc(sz, sizeof(double));
+        double *u0 = (double *)calloc(sz, sizeof(double));
+        double *u1 = (double *)calloc(sz, sizeof(double));
+        double *r0 = (double *)calloc(sz, sizeof(double));
+        double *r1 = (double *)calloc(sz, sizeof(double));
+        double *r0_ref = (double *)calloc(sz, sizeof(double));
+        double *r1_ref = (double *)calloc(sz, sizeof(double));
+        double *pot = (double *)calloc(sz, sizeof(double));
+        double *hpot = (double *)calloc(sz, sizeof(double));
+        double *pot_ref = (double *)calloc(sz, sizeof(double));
+        double *hpot_ref = (double *)calloc(sz, sizeof(double));
+        int8_t *bin8 = (int8_t *)calloc(sz, sizeof(int8_t));
+
+        for (int i = 0; i < n; i++) {
+          rho[i] = 0.2 + 0.5 * fabs(rand_u());
+          u0[i] = 0.5 + rand_u();
+          u1[i] = -0.3 + rand_u();
+          pot[i] = pot_ref[i] = 0.1 * rand_u();
+          hpot[i] = hpot_ref[i] = 0.1 * rand_u();
+          r0[i] = r1[i] = r0_ref[i] = r1_ref[i] = NAN;
+
+          if (n >= 131 && i >= 64 && i < 128) {
+            /* Full 64-pt negative sentinel tile */
+            q0[i] = q_cut;
+            dr[i] = 0.0;
+            dg[i] = 0.0;
+            bin8[i] = -1;
+          } else if (n >= 195 && i >= 128 && i < 136) {
+            /* 8-pt negative sentinel subchunk inside mixed tile */
+            q0[i] = q_cut;
+            dr[i] = 0.0;
+            dg[i] = 0.0;
+            bin8[i] = -1;
+          } else if (i % 13 == 0) {
+            /* Negative sentinel lane inside mixed tile */
+            q0[i] = q_cut;
+            dr[i] = 0.0;
+            dg[i] = 0.0;
+            bin8[i] = -1;
+          } else if (i % 13 == 1) {
+            /* Endpoint x_end with zero derivatives */
+            q0[i] = q_cut;
+            dr[i] = 0.0;
+            dg[i] = 0.0;
+            bin8[i] = (int8_t)(nqs - 1);
+          } else if (i % 13 == 2) {
+            /* Endpoint x_end with nonzero derivatives (mixed endpoint) */
+            q0[i] = q_cut;
+            dr[i] = 0.25 * rand_u();
+            dg[i] = 0.15 * rand_u();
+            bin8[i] = (int8_t)(nqs - 1);
+          } else if (i % 13 == 3) {
+            /* Exact knot tie */
+            const int lo = i % (nqs - 1);
+            q0[i] = qm[lo];
+            dr[i] = 0.2 * rand_u();
+            dg[i] = 0.2 * rand_u();
+            bin8[i] = (int8_t)(lo + 1);
+          } else {
+            /* Interior point inside interval [qm[lo], qm[lo+1]] */
+            const int lo = i % (nqs - 1);
+            const double frac = 0.1 + 0.8 * (0.5 * (rand_u() + 1.0));
+            q0[i] = qm[lo] + frac * (qm[lo + 1] - qm[lo]);
+            dr[i] = 0.3 * rand_u();
+            dg[i] = 0.3 * rand_u();
+            bin8[i] = (int8_t)(lo + 1);
+          }
+        }
+
+        cp2k_vdw_spline_theta_plane_k2(n, nqs, ch0, qm, d2_0, d2_1, q0, rho,
+                                       bin8, r0, r1);
+        cp2k_vdw_accum_pot_plane_k2(n, nqs, ch0, qm, d2_0, d2_1, q0, dr, dg,
+                                    bin8, u0, u1, pot, hpot);
+        ref_k2_spline_and_accum_scalar(n, nqs, ch0, qm, d2_0, d2_1, q0, rho,
+                                       dr, dg, bin8, u0, u1, r0_ref, r1_ref,
+                                       pot_ref, hpot_ref);
+
+        for (int i = 0; i < n; i++) {
+          if (!isfinite(r0[i]) || !isfinite(r1[i]) || !isfinite(pot[i]) ||
+              !isfinite(hpot[i]))
+            fail("k2 spline/accum produced non-finite output");
+          const double e_r0 = fabs(r0[i] - r0_ref[i]) / (fabs(r0_ref[i]) + 1e-30);
+          const double e_r1 = fabs(r1[i] - r1_ref[i]) / (fabs(r1_ref[i]) + 1e-30);
+          const double e_p =
+              fabs(pot[i] - pot_ref[i]) / (fabs(pot_ref[i]) + 1e-30);
+          const double e_h =
+              fabs(hpot[i] - hpot_ref[i]) / (fabs(hpot_ref[i]) + 1e-30);
+          if (e_r0 > max_rel_r) max_rel_r = e_r0;
+          if (e_r1 > max_rel_r) max_rel_r = e_r1;
+          if (e_p > max_rel_p) max_rel_p = e_p;
+          if (e_h > max_rel_h) max_rel_h = e_h;
+          if (!isfinite(e_r0) || !isfinite(e_r1) || !isfinite(e_p) ||
+              !isfinite(e_h) || e_r0 > 1e-13 || e_r1 > 1e-13 ||
+              e_p > 1e-13 || e_h > 1e-13) {
+            fprintf(stderr,
+                    "k2 mismatch nqs=%d ch0=%d n=%d i=%d bin=%d rel=(%.3e,%.3e,%.3e,%.3e)\n",
+                    nqs, ch0, n, i, (int)bin8[i], fmax(e_r0, e_r1), e_r1, e_p,
+                    e_h);
+            fail("vdw_spline_theta_plane_k2 / vdw_accum_pot_plane_k2 mismatch");
+          }
+        }
+
+        free(q0); free(rho); free(dr); free(dg); free(u0); free(u1);
+        free(r0); free(r1); free(r0_ref); free(r1_ref);
+        free(pot); free(hpot); free(pot_ref); free(hpot_ref); free(bin8);
+      }
+    }
+  }
+  printf("PASS [6/6]: K2 spline_theta + accum_pot (nqs={20,12,25}, bin8<0, "
+         "mixed x_end, last ch, tails: rel=(%.2e, %.2e, %.2e))\n",
+         max_rel_r, max_rel_p, max_rel_h);
+}
+
 int main(void) {
   test_vdw_energy_half_workspace_bytes();
   test_vdw_fma_plane();
@@ -1471,6 +1712,7 @@ int main(void) {
   test_div_hpot_and_bw_pad();
   test_vdw_q0_bin_legality();
   test_w3_2a2_transpose_and_2ch();
+  test_vdw_k2_spline_and_accum();
   printf("ALL VDW LEGALITY & ACCURACY TESTS PASSED.\n");
   return 0;
 }

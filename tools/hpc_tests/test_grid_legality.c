@@ -1,5 +1,5 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR — Realspace Grid Collocate/Integrate ASan/UBSan Legality Test   */
+/*  CP2K HPC — Realspace Grid Collocate/Integrate ASan/UBSan Legality Test   */
 /*                                                                            */
 /*  Verifies:                                                                 */
 /*    1. Factorized O(l^7) cab->cxyz & cxyz->cab vs CP2K O(l^9) reference     */
@@ -461,7 +461,7 @@ int main(void) {
                                    0, 0, 0, 0, 0, 0, NULL));
   assert(!grid_cpu_factorized_plane_int(7, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0,
                                    0, 0, 0, 0, NULL, NULL));
-  printf("[PASS] All Grid MLIR legality, ASan exact-tail, and adjointness "
+  printf("[PASS] All Grid C++20 legality, ASan exact-tail, and adjointness "
          "checks passed!\n");
   return 0;
 }

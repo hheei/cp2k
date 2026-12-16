@@ -6,7 +6,7 @@
 /*----------------------------------------------------------------------------*/
 /*  Pure C++20 <= 1-2 ULP FP64 Transcendental Math Ops                        */
 /*                                                                            */
-/*  Transliterated faithfully from mlir/schedule-library/mlir_math_ops.py.    */
+/*  Pure C++20 FP64 SIMD-friendly elementary math kernels (0 libm calls).    */
 /*  Zero <immintrin.h>, zero libm transcendentals, zero -ffast-math.          */
 /*  Uses only +, -, *, /, std::fma, std::sqrt, and std::bit_cast so GCC/Clang */
 /*  auto-vectorize straight to AVX-512 ZMM / AVX2 YMM / ARM SVE & NEON with   */
@@ -286,7 +286,7 @@ template <int N>
 struct ExpExpm1 {
   double exp_val;
   double expm1_val;
-  bool is_ok;  // (x <= -746.0) || (-708.0 <= x && x <= 708.0), matching mlir_math_ops.py
+  bool is_ok;  // Safe finite domain: (x <= -746.0) || (-708.0 <= x && x <= 708.0)
 };
 
 [[gnu::always_inline]] inline ExpExpm1 exp_expm1_f64(double x) noexcept {

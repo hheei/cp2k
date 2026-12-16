@@ -1,5 +1,5 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR — SCF / OT / Preconditioner MPI+ASan+UBSan Legality Test        */
+/*  CP2K HPC — SCF / OT / Preconditioner MPI+ASan+UBSan Legality Test        */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_ot_c_api.h"
 
@@ -282,9 +282,9 @@ struct DenseOtRef {
   Mat ls_diis;
 
   Mat apply_p(int s, const Mat &M) const {
-    if (pkind[s] == CP2K_MLIR_OT_PRECOND_SINGLE)
+    if (pkind[s] == CP2K_HPC_OT_PRECOND_SINGLE)
       return mm(P_op[s], M);
-    if (pkind[s] == CP2K_MLIR_OT_PRECOND_ALL) {
+    if (pkind[s] == CP2K_HPC_OT_PRECOND_ALL) {
       Mat T = mm(P_op[s], M, 'T', 'N');
       for (int j = 0; j < T.n; ++j)
         for (int i = 0; i < T.m; ++i)
@@ -358,10 +358,10 @@ struct DenseOtRef {
     }
 
     const Mat *target = &SC0[s];
-    if (pkind[s] != CP2K_MLIR_OT_PRECOND_NONE)
+    if (pkind[s] != CP2K_HPC_OT_PRECOND_NONE)
       target = &PSC0[s];
     if (!os_valid[s]) {
-      if (pkind[s] != CP2K_MLIR_OT_PRECOND_NONE)
+      if (pkind[s] != CP2K_HPC_OT_PRECOND_NONE)
         PSC0[s] = apply_p(s, SC0[s]);
       OS[s] = mm(SC0[s], *target, 'T', 'N');
       int info = 0;
@@ -391,7 +391,7 @@ int main(int argc, char **argv) {
   int failures = 0;
 
   /* ---------------------------------------------------------------------- */
-  /* Test 1: MLIR Zero-libm ot_p2m_b_row across all branches + tail         */
+  /* Test 1: C++20 Zero-libm ot_p2m_b_row across all branches + tail         */
   /* ---------------------------------------------------------------------- */
   {
     const int k = 73; /* non-multiple of 64 to stress tail */
@@ -403,7 +403,7 @@ int main(int argc, char **argv) {
       evals[i] = s * s;
     }
     std::vector<double> cb(k * k), sb(k * k), p2m_work(4 * k);
-    if (!cp2k_mlir_ot_eval_p2m_b(k, evals.data(), cb.data(), sb.data(),
+    if (!cp2k_hpc_ot_eval_p2m_b(k, evals.data(), cb.data(), sb.data(),
                                  p2m_work.data()))
       ++failures;
     double max_cb = 0.0, max_sb = 0.0;
@@ -423,7 +423,7 @@ int main(int argc, char **argv) {
       }
     }
     if (rank == 0) {
-      std::printf("[Test 1] MLIR p2m_b (k=%d): max_cb=%.3e max_sb=%.3e %s\n", k,
+      std::printf("[Test 1] C++20 p2m_b (k=%d): max_cb=%.3e max_sb=%.3e %s\n", k,
                   max_cb, max_sb,
                   (std::isfinite(max_cb) && std::isfinite(max_sb) &&
                    max_cb < 1e-13 && max_sb < 1e-13)
@@ -476,7 +476,7 @@ int main(int argc, char **argv) {
     FakeDbcsr dS;
     dS.build_from_dense(S, rbs, rbs, 1, sparse_mod, rank, nprocs);
 
-    cp2k_mlir_ot_precond_t *pc[2] = {nullptr, nullptr};
+    cp2k_hpc_ot_precond_t *pc[2] = {nullptr, nullptr};
     DenseOtRef ref;
     ref.nspin = nspin;
     ref.N = N;
@@ -510,14 +510,14 @@ int main(int argc, char **argv) {
     ref.gap.resize(nspin);
     ref.os_valid.assign(nspin, false);
 
-    cp2k_mlir_ot_session_t *sess = cp2k_mlir_ot_session_create(
+    cp2k_hpc_ot_session_t *sess = cp2k_hpc_ot_session_create(
         f_comm, nspin, static_cast<int>(rbs.size()), rbs.data(), N, ks.data(),
         0 /* DIIS */, ref.diis_m, 1 /* safer_diis */, 0.15, 1e-16, 4, 0, 0);
     if (!sess) {
       ++failures;
       continue;
     }
-    if (!cp2k_mlir_ot_session_set_s(sess, 1, static_cast<int>(dS.blks.size()),
+    if (!cp2k_hpc_ot_session_set_s(sess, 1, static_cast<int>(dS.blks.size()),
                                     dS.rb.data(), dS.cb.data(), dS.ro.data(),
                                     dS.co.data(), dS.rs.data(), dS.cs.data(),
                                     dS.cptrs.data())) {
@@ -542,39 +542,39 @@ int main(int argc, char **argv) {
 
       FakeDbcsr dC0;
       dC0.build_from_dense(ref.C0[s], rbs, cbs_list[s], 0, 1, rank, nprocs);
-      cp2k_mlir_ot_session_init_spin(
+      cp2k_hpc_ot_session_init_spin(
           sess, s, static_cast<int>(dC0.blks.size()), dC0.ro.data(),
           dC0.co.data(), dC0.rs.data(), dC0.cs.data(), dC0.cptrs.data());
 
       if (mode == 0) {
-        ref.pkind[s] = CP2K_MLIR_OT_PRECOND_SINGLE;
+        ref.pkind[s] = CP2K_HPC_OT_PRECOND_SINGLE;
         ref.P_op[s] = Pinv;
         FakeDbcsr dP;
         dP.build_from_dense(Pinv, rbs, rbs, 1, 1, rank, nprocs);
-        cp2k_mlir_ot_precond_import(&pc[s], f_comm, CP2K_MLIR_OT_PRECOND_SINGLE,
+        cp2k_hpc_ot_precond_import(&pc[s], f_comm, CP2K_HPC_OT_PRECOND_SINGLE,
                                     static_cast<int>(rbs.size()), rbs.data(), N,
                                     1, static_cast<int>(dP.blks.size()),
                                     dP.rb.data(), dP.cb.data(), dP.ro.data(),
                                     dP.co.data(), dP.rs.data(), dP.cs.data(),
                                     dP.cptrs.data(), nullptr, 0, nullptr, 0.2);
       } else {
-        ref.pkind[s] = CP2K_MLIR_OT_PRECOND_ALL;
+        ref.pkind[s] = CP2K_HPC_OT_PRECOND_ALL;
         ref.P_op[s] = V;
         ref.fe[s] = fe;
         ref.oe[s].assign(fe.begin(), fe.begin() + ks[s]);
         ref.gap[s] = 0.25;
         FakeDbcsr dV;
         dV.build_from_dense(V, rbs, rbs, 0, 1, rank, nprocs);
-        cp2k_mlir_ot_precond_import(
-            &pc[s], f_comm, CP2K_MLIR_OT_PRECOND_ALL,
+        cp2k_hpc_ot_precond_import(
+            &pc[s], f_comm, CP2K_HPC_OT_PRECOND_ALL,
             static_cast<int>(rbs.size()), rbs.data(), N, 0,
             static_cast<int>(dV.blks.size()), dV.rb.data(), dV.cb.data(),
             dV.ro.data(), dV.co.data(), dV.rs.data(), dV.cs.data(),
             dV.cptrs.data(), fe.data(), ks[s], ref.oe[s].data(), 0.25);
       }
-      cp2k_mlir_ot_session_set_precond(sess, s, pc[s]);
+      cp2k_hpc_ot_session_set_precond(sess, s, pc[s]);
     }
-    cp2k_mlir_ot_session_set_active(sess, 1);
+    cp2k_hpc_ot_session_set_active(sess, 1);
 
     int diis_iter = 0;
     const int ld_diis = ref.diis_m + 1;
@@ -587,33 +587,33 @@ int main(int argc, char **argv) {
       for (int s = 0; s < nspin; ++s) {
         Mat H = make_spd(N, rbs, sparse_mod, 1.5 + 0.1 * step,
                          0.5 + 0.2 * step + s);
-        /* Step 0: test cp2k_mlir_ot_import_hc; steps >= 1: test
-         * cp2k_mlir_ot_calc_hc */
+        /* Step 0: test cp2k_hpc_ot_import_hc; steps >= 1: test
+         * cp2k_hpc_ot_calc_hc */
         ref.HC[s] = mm(H, ref.C[s]);
         if (step == 0) {
           FakeDbcsr dHC;
           dHC.build_from_dense(ref.HC[s], rbs, cbs_list[s], 0, 1, rank, nprocs);
-          cp2k_mlir_ot_import_hc(sess, s, static_cast<int>(dHC.blks.size()),
+          cp2k_hpc_ot_import_hc(sess, s, static_cast<int>(dHC.blks.size()),
                                  dHC.ro.data(), dHC.co.data(), dHC.rs.data(),
                                  dHC.cs.data(), dHC.cptrs.data());
         } else {
           FakeDbcsr dH;
           dH.build_from_dense(H, rbs, rbs, 1, sparse_mod, rank, nprocs);
-          cp2k_mlir_ot_calc_hc(sess, s, 1, static_cast<int>(dH.blks.size()),
+          cp2k_hpc_ot_calc_hc(sess, s, 1, static_cast<int>(dH.blks.size()),
                                dH.rb.data(), dH.cb.data(), dH.ro.data(),
                                dH.co.data(), dH.rs.data(), dH.cs.data(),
                                dH.cptrs.data());
         }
         std::vector<double> sf(ks[s], (nspin == 1) ? 4.0 : 2.0);
         double g_c = 0.0;
-        cp2k_mlir_ot_compute_derivative(sess, s, sf.data(), 0, &g_c);
+        cp2k_hpc_ot_compute_derivative(sess, s, sf.data(), 0, &g_c);
         ref.compute_derivative(s, sf, false);
       }
 
       /* Engine DIIS step */
       double gnorm = 0.0, delta = 0.0, grad = 0.0;
       int is_sd = 0, sing = 0, negp = 0;
-      cp2k_mlir_ot_diis_step(sess, &diis_iter, 0.15, ls_diis.data(), ld_diis,
+      cp2k_hpc_ot_diis_step(sess, &diis_iter, 0.15, ls_diis.data(), ld_diis,
                              &gnorm, &delta, &grad, &is_sd, &sing, &negp);
 
       /* Reference DIIS step */
@@ -671,7 +671,7 @@ int main(int argc, char **argv) {
       }
 
       for (int s = 0; s < nspin; ++s) {
-        cp2k_mlir_ot_update_orbitals(sess, s);
+        cp2k_hpc_ot_update_orbitals(sess, s);
         ref.update_orbitals(s);
 
         /* Test DM computation (uniform on mode 0, non-uniform occ on mode 1) */
@@ -686,7 +686,7 @@ int main(int argc, char **argv) {
 
         FakeDbcsr dDM;
         dDM.build_from_dense(Mat(N, N, 0.0), rbs, rbs, 1, 1, rank, nprocs);
-        cp2k_mlir_ot_compute_dm(sess, s, (mode == 0) ? 1 : 0, 2.0, occ.data(),
+        cp2k_hpc_ot_compute_dm(sess, s, (mode == 0) ? 1 : 0, 2.0, occ.data(),
                                 static_cast<int>(dDM.blks.size()),
                                 dDM.ro.data(), dDM.co.data(), dDM.rs.data(),
                                 dDM.cs.data(), dDM.ptrs.data());
@@ -697,7 +697,7 @@ int main(int argc, char **argv) {
         FakeDbcsr dC;
         dC.build_from_dense(Mat(N, ks[s], 0.0), rbs, cbs_list[s], 0, 1, rank,
                             nprocs);
-        cp2k_mlir_ot_sync_c_to_dbcsr(sess, s, static_cast<int>(dC.blks.size()),
+        cp2k_hpc_ot_sync_c_to_dbcsr(sess, s, static_cast<int>(dC.blks.size()),
                                      dC.ro.data(), dC.co.data(), dC.rs.data(),
                                      dC.cs.data(), dC.ptrs.data());
         Mat got_C = dC.gather_to_dense(N, ks[s], MPI_COMM_WORLD);
@@ -723,9 +723,9 @@ int main(int argc, char **argv) {
         !(max_dm_err < 1e-10) || !(max_gnorm_err < 1e-10))
       ++failures;
 
-    cp2k_mlir_ot_session_destroy(&sess);
+    cp2k_hpc_ot_session_destroy(&sess);
     for (int s = 0; s < nspin; ++s)
-      cp2k_mlir_ot_precond_destroy(&pc[s]);
+      cp2k_hpc_ot_precond_destroy(&pc[s]);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -743,24 +743,24 @@ int main(int argc, char **argv) {
     dP.build_from_dense(Pinv, rbs, rbs, 1, 1, rank, nprocs);
     dC0.build_from_dense(C0, rbs, cbs, 0, 1, rank, nprocs);
 
-    cp2k_mlir_ot_precond_t *pc = nullptr;
-    cp2k_mlir_ot_precond_import(
-        &pc, f_comm, CP2K_MLIR_OT_PRECOND_SINGLE, static_cast<int>(rbs.size()),
+    cp2k_hpc_ot_precond_t *pc = nullptr;
+    cp2k_hpc_ot_precond_import(
+        &pc, f_comm, CP2K_HPC_OT_PRECOND_SINGLE, static_cast<int>(rbs.size()),
         rbs.data(), N, 1, static_cast<int>(dP.blks.size()), dP.rb.data(),
         dP.cb.data(), dP.ro.data(), dP.co.data(), dP.rs.data(), dP.cs.data(),
         dP.cptrs.data(), nullptr, 0, nullptr, 0.2);
-    cp2k_mlir_ot_session_t *sess = cp2k_mlir_ot_session_create(
+    cp2k_hpc_ot_session_t *sess = cp2k_hpc_ot_session_create(
         f_comm, 1, static_cast<int>(rbs.size()), rbs.data(), N, &k, meth, 0, 0,
         0.15, 1e-16, 4, 0, 0);
-    cp2k_mlir_ot_session_set_s(sess, 1, static_cast<int>(dS.blks.size()),
+    cp2k_hpc_ot_session_set_s(sess, 1, static_cast<int>(dS.blks.size()),
                                dS.rb.data(), dS.cb.data(), dS.ro.data(),
                                dS.co.data(), dS.rs.data(), dS.cs.data(),
                                dS.cptrs.data());
-    cp2k_mlir_ot_session_init_spin(sess, 0, static_cast<int>(dC0.blks.size()),
+    cp2k_hpc_ot_session_init_spin(sess, 0, static_cast<int>(dC0.blks.size()),
                                    dC0.ro.data(), dC0.co.data(), dC0.rs.data(),
                                    dC0.cs.data(), dC0.cptrs.data());
-    cp2k_mlir_ot_session_set_precond(sess, 0, pc);
-    cp2k_mlir_ot_session_set_active(sess, 1);
+    cp2k_hpc_ot_session_set_precond(sess, 0, pc);
+    cp2k_hpc_ot_session_set_active(sess, 1);
 
     DenseOtRef ref;
     ref.nspin = 1;
@@ -789,7 +789,7 @@ int main(int argc, char **argv) {
     ref.R = {Mat(k, k)};
     ref.P = {Mat(k, k)};
     ref.P_op = {Pinv};
-    ref.pkind = {CP2K_MLIR_OT_PRECOND_SINGLE};
+    ref.pkind = {CP2K_HPC_OT_PRECOND_SINGLE};
     ref.os_valid = {false};
 
     double gnorm = 0.0, gnorm_old = 1.0, delta = 0.0, grad = 0.0;
@@ -799,20 +799,20 @@ int main(int argc, char **argv) {
       Mat H = make_spd(N, rbs, 1, 1.4, 0.4 + 0.3 * step);
       FakeDbcsr dH;
       dH.build_from_dense(H, rbs, rbs, 1, 1, rank, nprocs);
-      cp2k_mlir_ot_calc_hc(sess, 0, 1, static_cast<int>(dH.blks.size()),
+      cp2k_hpc_ot_calc_hc(sess, 0, 1, static_cast<int>(dH.blks.size()),
                            dH.rb.data(), dH.cb.data(), dH.ro.data(),
                            dH.co.data(), dH.rs.data(), dH.cs.data(),
                            dH.cptrs.data());
       ref.HC[0] = mm(H, ref.C[0]);
       std::vector<double> sf(k, 4.0);
       double gc = 0.0;
-      cp2k_mlir_ot_compute_derivative(sess, 0, sf.data(), 1, &gc);
+      cp2k_hpc_ot_compute_derivative(sess, 0, sf.data(), 1, &gc);
       grad = gc;
       r_grad = ref.compute_derivative(0, sf, true);
 
       int negp = 0;
       if (meth == 1) {
-        cp2k_mlir_ot_cg_direction(sess, &gnorm, &gnorm_old, &delta, &grad,
+        cp2k_hpc_ot_cg_direction(sess, &gnorm, &gnorm_old, &delta, &grad,
                                   &negp);
         double gcross = mdot(ref.GX[0], ref.GX_old[0]);
         ref.GX_old[0] = ref.apply_p(0, ref.GX[0]);
@@ -829,7 +829,7 @@ int main(int argc, char **argv) {
         r_grad = beta * r_grad - r_gnorm;
         r_gnorm_old = r_gnorm;
       } else {
-        cp2k_mlir_ot_sd_direction(sess, 1, &gnorm, &delta, &grad, &negp);
+        cp2k_hpc_ot_sd_direction(sess, 1, &gnorm, &delta, &grad, &negp);
         ref.DX[0] = ref.apply_p(0, ref.GX[0]);
         r_gnorm = mdot(ref.GX[0], ref.DX[0]);
         for (double &v : ref.DX[0].d)
@@ -838,15 +838,15 @@ int main(int argc, char **argv) {
       }
       accum_err(max_err, std::abs(grad - r_grad));
 
-      cp2k_mlir_ot_take_step(sess, 0.12, 1);
+      cp2k_hpc_ot_take_step(sess, 0.12, 1);
       for (size_t i = 0; i < ref.X[0].d.size(); ++i)
         ref.X[0].d[i] += 0.12 * ref.DX[0].d[i];
-      cp2k_mlir_ot_update_orbitals(sess, 0);
+      cp2k_hpc_ot_update_orbitals(sess, 0);
       ref.update_orbitals(0);
 
       FakeDbcsr dC;
       dC.build_from_dense(Mat(N, k, 0.0), rbs, cbs, 0, 1, rank, nprocs);
-      cp2k_mlir_ot_sync_c_to_dbcsr(sess, 0, static_cast<int>(dC.blks.size()),
+      cp2k_hpc_ot_sync_c_to_dbcsr(sess, 0, static_cast<int>(dC.blks.size()),
                                    dC.ro.data(), dC.co.data(), dC.rs.data(),
                                    dC.cs.data(), dC.ptrs.data());
       Mat got_C = dC.gather_to_dense(N, k, MPI_COMM_WORLD);
@@ -859,8 +859,8 @@ int main(int argc, char **argv) {
     }
     if (!std::isfinite(max_err) || !(max_err < 1e-10))
       ++failures;
-    cp2k_mlir_ot_session_destroy(&sess);
-    cp2k_mlir_ot_precond_destroy(&pc);
+    cp2k_hpc_ot_session_destroy(&sess);
+    cp2k_hpc_ot_precond_destroy(&pc);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -882,51 +882,51 @@ int main(int argc, char **argv) {
     for (int j = 0; j < 9; ++j)
       oe[j] = fe[j];
 
-    auto import = [&](cp2k_mlir_ot_precond_t **h, int kind, FakeDbcsr &d,
+    auto import = [&](cp2k_hpc_ot_precond_t **h, int kind, FakeDbcsr &d,
                       std::vector<int> &blk, const double *fev,
                       const double *oev, int nocc) {
-      return cp2k_mlir_ot_precond_import(
+      return cp2k_hpc_ot_precond_import(
           h, f_comm, kind, static_cast<int>(blk.size()), blk.data(), N,
           d.is_sym, static_cast<int>(d.blks.size()), d.rb.data(), d.cb.data(),
           d.ro.data(), d.co.data(), d.rs.data(), d.cs.data(), d.cptrs.data(),
           fev, nocc, oev, 0.2);
     };
 
-    cp2k_mlir_ot_precond_t *pc = nullptr;
+    cp2k_hpc_ot_precond_t *pc = nullptr;
     const int ok_single =
-        import(&pc, CP2K_MLIR_OT_PRECOND_SINGLE, dA, rbs, nullptr, nullptr, 0);
-    cp2k_mlir_ot_precond_t *const published = pc;
+        import(&pc, CP2K_HPC_OT_PRECOND_SINGLE, dA, rbs, nullptr, nullptr, 0);
+    cp2k_hpc_ot_precond_t *const published = pc;
     /* FULL_ALL without eigenvalues: collective failure, handle untouched. */
     const int ok_bad_all =
-        import(&pc, CP2K_MLIR_OT_PRECOND_ALL, dA, rbs, nullptr, nullptr, 0);
+        import(&pc, CP2K_HPC_OT_PRECOND_ALL, dA, rbs, nullptr, nullptr, 0);
     const bool kept1 = (pc == published);
     /* Unsupported kind: collective failure, handle untouched. */
     const int ok_bad_kind =
-        import(&pc, CP2K_MLIR_OT_PRECOND_NONE, dA, rbs, nullptr, nullptr, 0);
+        import(&pc, CP2K_HPC_OT_PRECOND_NONE, dA, rbs, nullptr, nullptr, 0);
     const bool kept2 = (pc == published);
     /* Re-import FULL_ALL on a new blocking: staged, then swapped in. */
-    const int ok_all = import(&pc, CP2K_MLIR_OT_PRECOND_ALL, dA2, rbs2,
+    const int ok_all = import(&pc, CP2K_HPC_OT_PRECOND_ALL, dA2, rbs2,
                               fe.data(), oe.data(), 9);
     const bool swapped = (pc != nullptr);
-    cp2k_mlir_ot_precond_destroy(&pc);
+    cp2k_hpc_ot_precond_destroy(&pc);
     const bool destroyed = (pc == nullptr);
 
     /* Allocation-free P2M ABI reports invalid arguments explicitly. */
     std::vector<double> cb(4), sb(4), work(8);
     const double ev2[2] = {0.1, 0.2};
     const int p2m_ok =
-        cp2k_mlir_ot_eval_p2m_b(2, ev2, cb.data(), sb.data(), work.data());
+        cp2k_hpc_ot_eval_p2m_b(2, ev2, cb.data(), sb.data(), work.data());
     const int p2m_bad =
-        cp2k_mlir_ot_eval_p2m_b(2, ev2, cb.data(), sb.data(), nullptr);
+        cp2k_hpc_ot_eval_p2m_b(2, ev2, cb.data(), sb.data(), nullptr);
 
     /* Ineligible session (k > 2048) is rejected identically on all ranks. */
     std::vector<int> kbig = {4096};
-    cp2k_mlir_ot_session_t *bad_sess = cp2k_mlir_ot_session_create(
+    cp2k_hpc_ot_session_t *bad_sess = cp2k_hpc_ot_session_create(
         f_comm, 1, static_cast<int>(rbs.size()), rbs.data(), N, kbig.data(), 0,
         5, 1, 0.15, 1e-16, 4, 0, 0);
     const bool rejected = (bad_sess == nullptr);
     if (bad_sess)
-      cp2k_mlir_ot_session_destroy(&bad_sess);
+      cp2k_hpc_ot_session_destroy(&bad_sess);
 
     const bool pass = ok_single == 1 && published != nullptr &&
                       ok_bad_all == 0 && kept1 && ok_bad_kind == 0 && kept2 &&

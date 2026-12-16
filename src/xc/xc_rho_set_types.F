@@ -51,24 +51,24 @@ MODULE xc_rho_set_types
              xc_rho_set_update, xc_rho_set_get, xc_rho_set_recover_pw
 
    INTERFACE
-      SUBROUTINE cp2k_mlir_xc_grad_norm_lsd(n, has_nt, has_drho_tot, &
+      SUBROUTINE cp2k_hpc_xc_grad_norm_lsd(n, has_nt, has_drho_tot, &
                                             ax, ay, az, bx, by, bz, &
                                             na, nb, nt, tx, ty, tz) &
-         BIND(C, name="cp2k_mlir_xc_grad_norm_lsd")
+         BIND(C, name="cp2k_hpc_xc_grad_norm_lsd")
          IMPORT :: C_DOUBLE, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          INTEGER(KIND=C_INT), VALUE                         :: has_nt, has_drho_tot
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: ax, ay, az, bx, by, bz
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: na, nb, nt, tx, ty, tz
-      END SUBROUTINE cp2k_mlir_xc_grad_norm_lsd
-      SUBROUTINE cp2k_mlir_xc_grad_norm_rks(n, has_drho_tot, dx, dy, dz, nt, tx, ty, tz) &
-         BIND(C, name="cp2k_mlir_xc_grad_norm_rks")
+      END SUBROUTINE cp2k_hpc_xc_grad_norm_lsd
+      SUBROUTINE cp2k_hpc_xc_grad_norm_rks(n, has_drho_tot, dx, dy, dz, nt, tx, ty, tz) &
+         BIND(C, name="cp2k_hpc_xc_grad_norm_rks")
          IMPORT :: C_DOUBLE, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          INTEGER(KIND=C_INT), VALUE                         :: has_drho_tot
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: dx, dy, dz
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: nt, tx, ty, tz
-      END SUBROUTINE cp2k_mlir_xc_grad_norm_rks
+      END SUBROUTINE cp2k_hpc_xc_grad_norm_rks
    END INTERFACE
 
 ! **************************************************************************************************
@@ -644,7 +644,7 @@ CONTAINS
 
             INTEGER                                            :: i, idir, ispin, j, k, nspins
             INTEGER(KIND=int_8)                                :: npts
-            LOGICAL                                            :: mlir_grad_done, rks_norm_done, &
+            LOGICAL                                            :: hpc_grad_done, rks_norm_done, &
                                                                   rks_ray_grad_done, want_drho_tot
             LOGICAL                                            :: borrow, gradient_f, my_rho_g_local, &
                                                                   needs_laplace, needs_rho_g, do_sf, &
@@ -879,13 +879,13 @@ CONTAINS
                         IF (want_drho_tot) THEN
                            ALLOCATE (drho_tot(npts, 3))
                            IF (npts > 0_int_8) THEN
-                              CALL cp2k_mlir_xc_grad_norm_rks( &
+                              CALL cp2k_hpc_xc_grad_norm_rks( &
                                  INT(npts, KIND=C_INT64_T), 1_C_INT, &
                                  drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
                                  rho_set%norm_drho, drho_tot(:, 1), drho_tot(:, 2), drho_tot(:, 3))
                            END IF
                         ELSE IF (npts > 0_int_8) THEN
-                           CALL cp2k_mlir_xc_grad_norm_rks( &
+                           CALL cp2k_hpc_xc_grad_norm_rks( &
                               INT(npts, KIND=C_INT64_T), 0_C_INT, &
                               drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
                               rho_set%norm_drho, rho_set%norm_drho, rho_set%norm_drho, rho_set%norm_drho)
@@ -991,7 +991,7 @@ CONTAINS
                   rho_set%owns%rho_spin_1_3 = .TRUE.
                   rho_set%has%rho_spin_1_3 = .TRUE.
                END IF
-               mlir_grad_done = .FALSE.
+               hpc_grad_done = .FALSE.
                IF (needs%norm_drho_spin) THEN
                   CALL pw_pool%create_cr3d(rho_set%norm_drhoa)
                   CALL pw_pool%create_cr3d(rho_set%norm_drhob)
@@ -1003,28 +1003,28 @@ CONTAINS
                   IF (want_drho_tot) ALLOCATE (drho_tot(npts, 3))
                   IF (npts > 0_int_8) THEN
                      IF (needs%norm_drho .AND. want_drho_tot) THEN
-                        CALL cp2k_mlir_xc_grad_norm_lsd( &
+                        CALL cp2k_hpc_xc_grad_norm_lsd( &
                            INT(npts, KIND=C_INT64_T), 1_C_INT, 1_C_INT, &
                            drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
                            drho_r(1, 2)%array, drho_r(2, 2)%array, drho_r(3, 2)%array, &
                            rho_set%norm_drhoa, rho_set%norm_drhob, rho_set%norm_drho, &
                            drho_tot(:, 1), drho_tot(:, 2), drho_tot(:, 3))
                      ELSE IF (want_drho_tot) THEN
-                        CALL cp2k_mlir_xc_grad_norm_lsd( &
+                        CALL cp2k_hpc_xc_grad_norm_lsd( &
                            INT(npts, KIND=C_INT64_T), 0_C_INT, 1_C_INT, &
                            drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
                            drho_r(1, 2)%array, drho_r(2, 2)%array, drho_r(3, 2)%array, &
                            rho_set%norm_drhoa, rho_set%norm_drhob, rho_set%norm_drhoa, &
                            drho_tot(:, 1), drho_tot(:, 2), drho_tot(:, 3))
                      ELSE IF (needs%norm_drho) THEN
-                        CALL cp2k_mlir_xc_grad_norm_lsd( &
+                        CALL cp2k_hpc_xc_grad_norm_lsd( &
                            INT(npts, KIND=C_INT64_T), 1_C_INT, 0_C_INT, &
                            drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
                            drho_r(1, 2)%array, drho_r(2, 2)%array, drho_r(3, 2)%array, &
                            rho_set%norm_drhoa, rho_set%norm_drhob, rho_set%norm_drho, &
                            rho_set%norm_drhoa, rho_set%norm_drhoa, rho_set%norm_drhoa)
                      ELSE
-                        CALL cp2k_mlir_xc_grad_norm_lsd( &
+                        CALL cp2k_hpc_xc_grad_norm_lsd( &
                            INT(npts, KIND=C_INT64_T), 0_C_INT, 0_C_INT, &
                            drho_r(1, 1)%array, drho_r(2, 1)%array, drho_r(3, 1)%array, &
                            drho_r(1, 2)%array, drho_r(2, 2)%array, drho_r(3, 2)%array, &
@@ -1038,9 +1038,9 @@ CONTAINS
                      rho_set%owns%norm_drho = .TRUE.
                      rho_set%has%norm_drho = .TRUE.
                   END IF
-                  mlir_grad_done = .TRUE.
+                  hpc_grad_done = .TRUE.
                END IF
-               IF (needs%norm_drho .AND. (.NOT. mlir_grad_done)) THEN
+               IF (needs%norm_drho .AND. (.NOT. hpc_grad_done)) THEN
 
                   CALL pw_pool%create_cr3d(rho_set%norm_drho)
 !$OMP           PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)
@@ -1069,7 +1069,7 @@ CONTAINS
                   rho_set%owns%rho_spin = .NOT. borrow
                   rho_set%has%rho_spin = .TRUE.
                END IF
-               IF (needs%norm_drho_spin .AND. (.NOT. mlir_grad_done)) THEN
+               IF (needs%norm_drho_spin .AND. (.NOT. hpc_grad_done)) THEN
 
                   CALL pw_pool%create_cr3d(rho_set%norm_drhoa)
 !$OMP           PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)

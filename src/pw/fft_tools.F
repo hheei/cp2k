@@ -222,8 +222,8 @@ MODULE fft_tools
             INTENT(INOUT)                                   :: rr_seg
          INTEGER(KIND=C_INT), VALUE                         :: strictly_increasing
       END SUBROUTINE cp2k_yz_to_rays_tile_dp
-      SUBROUTINE cp2k_mlir_pw_finalize() BIND(C, name="cp2k_mlir_pw_finalize")
-      END SUBROUTINE cp2k_mlir_pw_finalize
+      SUBROUTINE cp2k_hpc_pw_finalize() BIND(C, name="cp2k_hpc_pw_finalize")
+      END SUBROUTINE cp2k_hpc_pw_finalize
    END INTERFACE
 
 ! **************************************************************************************************
@@ -3446,7 +3446,7 @@ CONTAINS
       END DO
 
       init_fft_pool = 0
-      CALL cp2k_mlir_pw_finalize()
+      CALL cp2k_hpc_pw_finalize()
 
    END SUBROUTINE release_fft_scratch_pool
 

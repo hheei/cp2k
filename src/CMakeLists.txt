@@ -688,7 +688,7 @@ list(
   qs_ot_eigensolver.F
   qs_ot.F
   qs_ot_minimizer.F
-  qs_ot_mlir.F
+  qs_ot_hpc.F
   qs_ot_scf.F
   qs_ot_types.F
   qs_outer_scf.F

@@ -10,7 +10,7 @@
  *        - Portable C17 fallbacks for matvec, kernel interpolation, and cold
  *          K=1 / int32 / nqs>24 spline paths.
  *        - Thin C shims dispatching K=2 spline/accum, q0, and 2D/3D transposes
- *          to target-agnostic MLIR kernels (zero hand-written AVX-512).
+ *          to portable C++20 kernels (zero hand-written AVX-512).
  ******************************************************************************/
 
 #if !defined(__GNUC__) || defined(__clang__) || defined(__INTEL_LLVM_COMPILER)
@@ -38,7 +38,7 @@
 
 /*******************************************************************************
  * \brief Portable C17 fallbacks for vdW_energy matvec & kernel interpolation
- *        (superseded by cp2k_mlir_vdw_energy_half).
+ *        (superseded by cp2k_hpc_vdw_energy_half).
  ******************************************************************************/
 void cp2k_vdw_matvec_b2(const int nqs, const double *restrict kernel,
                         const double *restrict t1_re,
@@ -326,7 +326,7 @@ void cp2k_vdw_accum_pot_plane_b8(
 /*******************************************************************************
  * \brief K=2 int8-bin spline_theta & accum_pot:
  *        Retains evidence-justified AVX-512 vpermi2pd 3-ZMM LUT microkernel
- *        (nqs <= 24: 2.1x-2.5x faster than MLIR vgatherdpd on Zen 5) plus
+ *        (nqs <= 24: 2.1x-2.5x faster than scalar gather on Zen 5) plus
  *        portable scalar tail / nqs > 24 path.
  ******************************************************************************/
 static inline void vdw_spline_theta_k2_scalar(
@@ -519,8 +519,8 @@ void cp2k_vdw_accum_pot_plane_k2(
 
 /*******************************************************************************
  * \brief get_q0_on_grid_vdw (Dion eqs. 11-12, Soler eq. 5):
- *        Dispatches unconditionally to target-agnostic MLIR kernel
- *        (cp2k_mlir_vdw_q0).
+ *        Dispatches unconditionally to C++20 kernel
+ *        (cp2k_hpc_vdw_q0).
  ******************************************************************************/
 void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
                          const double Z_ab, const double epsr,
@@ -532,13 +532,13 @@ void cp2k_vdw_get_q0_vdw(const int n, const double q_cut, const double q_min,
   if (n <= 0) {
     return;
   }
-  cp2k_mlir_vdw_q0(n, q_cut, q_min, Z_ab, epsr, total_rho, gx, gy, gz, q0,
+  cp2k_hpc_vdw_q0(n, q_cut, q_min, Z_ab, epsr, total_rho, gx, gy, gz, q0,
                    dq0_drho, dq0_dgradrho);
 }
 
 /*******************************************************************************
  * \brief 16x16 L1-tiled transpose of Fortran column-major complex(dp) matrix:
- *        delegates to MLIR target-aware butterfly transpose (pw_transpose_c128_2d).
+ *        delegates to C++20 cache-blocked butterfly transpose (pw_transpose_c128_2d).
  ******************************************************************************/
 static inline void vdw_transpose_c16(const int nrows, const int ncols,
                                      const double _Complex *restrict src,
@@ -880,7 +880,7 @@ void cp2k_vdw_add_out_plane(const int n, const double *restrict a,
 }
 
 /* out = hpot*drho + flux via MULADD (one fma() rounding on __FMA__ targets,
- * bitwise equal to the retired MLIR plane kernel); planes must be disjoint. */
+ * bitwise equal to the reference plane kernel); planes must be disjoint. */
 void cp2k_vdw_fma_plane(const int64_t n, const double *restrict hpot,
                         const double *restrict drho,
                         const double *restrict flux, double *restrict out) {

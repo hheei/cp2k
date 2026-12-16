@@ -35,8 +35,6 @@ def _discover_repo_docs(repo: Path) -> List[Path]:
             docs.append(p)
     for pattern in (
         "docs/development/*.md",
-        "mlir/*.md",
-        "mlir/toolchain/*.md",
         "tools/benchmarks/*.md",
     ):
         for p in sorted(repo.glob(pattern)):

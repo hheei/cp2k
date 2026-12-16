@@ -59,10 +59,10 @@ MODULE xc_pbe
    PUBLIC :: pbe_lda_info, pbe_lsd_info, pbe_lda_eval, pbe_lsd_eval
 
    INTERFACE
-      SUBROUTINE cp2k_mlir_xc_pbe_lda(n, grad_deriv, eps_rho, kappa, beta, mu, &
+      SUBROUTINE cp2k_hpc_xc_pbe_lda(n, grad_deriv, eps_rho, kappa, beta, mu, &
                                       scale_ex, scale_ec, rho, norm_drho, &
                                       e_0, e_rho, e_ndrho) &
-         BIND(C, name="cp2k_mlir_xc_pbe_lda")
+         BIND(C, name="cp2k_hpc_xc_pbe_lda")
          IMPORT :: C_DOUBLE, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          INTEGER(KIND=C_INT), VALUE                         :: grad_deriv
@@ -70,12 +70,12 @@ MODULE xc_pbe
                                                                scale_ex, scale_ec
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: rho, norm_drho
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: e_0, e_rho, e_ndrho
-      END SUBROUTINE cp2k_mlir_xc_pbe_lda
-      SUBROUTINE cp2k_mlir_xc_pbe_lsd(n, grad_deriv, eps_rho, kappa, beta, mu, &
+      END SUBROUTINE cp2k_hpc_xc_pbe_lda
+      SUBROUTINE cp2k_hpc_xc_pbe_lsd(n, grad_deriv, eps_rho, kappa, beta, mu, &
                                       scale_ex, scale_ec, rhoa, rhob, &
                                       norm_drho, norm_drhoa, norm_drhob, &
                                       e_0, e_ra, e_rb, e_ndr, e_ndra, e_ndrb) &
-         BIND(C, name="cp2k_mlir_xc_pbe_lsd")
+         BIND(C, name="cp2k_hpc_xc_pbe_lsd")
          IMPORT :: C_DOUBLE, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          INTEGER(KIND=C_INT), VALUE                         :: grad_deriv
@@ -85,7 +85,7 @@ MODULE xc_pbe
                                                                norm_drhoa, norm_drhob
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: e_0, e_ra, e_rb, e_ndr, &
                                                                e_ndra, e_ndrb
-      END SUBROUTINE cp2k_mlir_xc_pbe_lsd
+      END SUBROUTINE cp2k_hpc_xc_pbe_lsd
    END INTERFACE
 CONTAINS
 
@@ -409,7 +409,7 @@ CONTAINS
             CASE default
                CPABORT("Unsupported parametrization")
             END SELECT
-            CALL cp2k_mlir_xc_pbe_lda(INT(npoints, KIND=C_INT64_T), INT(grad_deriv, KIND=C_INT), &
+            CALL cp2k_hpc_xc_pbe_lda(INT(npoints, KIND=C_INT64_T), INT(grad_deriv, KIND=C_INT), &
                                       epsilon_rho, kappa_m, beta_m, mu_m, scale_ex, scale_ec, &
                                       rho, norm_drho, e_0, e_rho, e_ndrho)
          END IF
@@ -1507,7 +1507,7 @@ CONTAINS
             CASE default
                CPABORT("Unsupported parametrization")
             END SELECT
-            CALL cp2k_mlir_xc_pbe_lsd(INT(npoints, KIND=C_INT64_T), INT(grad_deriv, KIND=C_INT), &
+            CALL cp2k_hpc_xc_pbe_lsd(INT(npoints, KIND=C_INT64_T), INT(grad_deriv, KIND=C_INT), &
                                       epsilon_rho, kappa_m, beta_m, mu_m, scale_ex, scale_ec, &
                                       rhoa, rhob, norm_drho, norm_drhoa, norm_drhob, &
                                       e_0, e_ra, e_rb, e_ndr, e_ndra, e_ndrb)

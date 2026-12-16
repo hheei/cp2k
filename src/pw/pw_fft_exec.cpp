@@ -868,7 +868,7 @@ void c3d_yz_fw_pack(PwPlan &p, const double *c3d) {
         for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
           const int32_t bx =
               (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
-          /* Rebase slab pointer to strip x0 so MLIR memref offsets start at 0. */
+          /* Rebase slab pointer to strip x0 so local strip offsets start at 0. */
           pw_extract_c3d_strip(c3d + 2LL * x0, p.nx_loc, p.ny, p.nz, 0, bx,
                                p.ny_pad_c, ws.c_pl.as_double());
           for (int32_t b = 0; b < bx; ++b) {

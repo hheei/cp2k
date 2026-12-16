@@ -24,8 +24,8 @@ MODULE rs_pw_interface
                                               pw_env_type
    USE pw_methods,                      ONLY: pw_axpy,&
                                               pw_copy,&
-                                              pw_mlir_fft_c1d_gidx_to_r3d_scale,&
-                                              pw_mlir_fft_r3d_to_c1d_gidx_add,&
+                                              pw_hpc_fft_c1d_gidx_to_r3d_scale,&
+                                              pw_hpc_fft_r3d_to_c1d_gidx_add,&
                                               pw_transfer,&
                                               pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_p_type,&
@@ -119,7 +119,7 @@ CONTAINS
             IF (direct_l1) THEN
                CALL pw_transfer(mgrid_rspace(1), rho_gspace)
                DO igrid_level = 2, gridlevel_info%ngrid_levels
-                  fused_ok = pw_mlir_fft_r3d_to_c1d_gidx_add(mgrid_rspace(igrid_level), rho_gspace)
+                  fused_ok = pw_hpc_fft_r3d_to_c1d_gidx_add(mgrid_rspace(igrid_level), rho_gspace)
                   IF (.NOT. fused_ok) THEN
                      CALL pw_pools(igrid_level)%pool%create_pw(mgrid_gspace(igrid_level))
                      CALL pw_transfer(mgrid_rspace(igrid_level), &
@@ -216,7 +216,7 @@ CONTAINS
             IF (igrid_level /= auxbas_grid) THEN
                scale = mgrid_rspace(igrid_level)%pw_grid%dvol/ &
                        mgrid_rspace(auxbas_grid)%pw_grid%dvol
-               fused_ok = pw_mlir_fft_c1d_gidx_to_r3d_scale(mgrid_gspace(auxbas_grid), &
+               fused_ok = pw_hpc_fft_c1d_gidx_to_r3d_scale(mgrid_gspace(auxbas_grid), &
                                                             scale, mgrid_rspace(igrid_level))
                IF (.NOT. fused_ok) THEN
                   CALL pw_pools(igrid_level)%pool%create_pw(mgrid_gspace(igrid_level))

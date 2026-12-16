@@ -138,8 +138,8 @@ MODULE qs_ks_methods
    USE qs_sccs,                         ONLY: sccs
    USE qs_vxc,                          ONLY: qs_vxc_create
    USE qs_vxc_atom,                     ONLY: calculate_vxc_atom
-   USE qs_ot_mlir,                      ONLY: ot_mlir_calc_hc,&
-                                              ot_mlir_session_is_active
+   USE qs_ot_hpc,                      ONLY: ot_hpc_calc_hc,&
+                                              ot_hpc_session_is_active
    USE qs_scf_types,                    ONLY: qs_scf_env_type
    USE rtp_admm_methods,                ONLY: rtp_admm_calc_rho_aux,&
                                               rtp_admm_merge_ks_matrix
@@ -1285,7 +1285,7 @@ CONTAINS
 
       INTEGER                                            :: ispin
       LOGICAL                                            :: uniform_occupation
-      LOGICAL                                            :: mlir_handled
+      LOGICAL                                            :: hpc_handled
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
       REAL(KIND=dp), DIMENSION(:), POINTER               :: occupation_numbers
       TYPE(cp_fm_type), POINTER                          :: mo_coeff
@@ -1306,12 +1306,12 @@ CONTAINS
       CALL get_qs_env(qs_env, scf_env=scf_env)
       IF (ASSOCIATED(scf_env)) THEN
          IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
-            IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+            IF (ot_hpc_session_is_active(scf_env%qs_ot_env(1))) THEN
                CPASSERT(.NOT. dft_control%restricted .AND. .NOT. dft_control%do_admm_mo)
                CPASSERT(SIZE(mo_derivs) == SIZE(scf_env%qs_ot_env))
-               CALL ot_mlir_calc_hc(scf_env%qs_ot_env, ks_matrix, mlir_handled)
-               IF (.NOT. mlir_handled) THEN
-                  CPABORT("Active MLIR OT resident session failed in ot_mlir_calc_hc")
+               CALL ot_hpc_calc_hc(scf_env%qs_ot_env, ks_matrix, hpc_handled)
+               IF (.NOT. hpc_handled) THEN
+                  CPABORT("Active HPC OT resident session failed in ot_hpc_calc_hc")
                END IF
                RETURN
             END IF

@@ -44,7 +44,7 @@ MODULE preconditioner_solvers
    USE kinds,                           ONLY: dp
    USE message_passing,                 ONLY: mp_para_env_type
    USE preconditioner_types,            ONLY: preconditioner_type
-   USE qs_ot_mlir,                      ONLY: ot_mlir_precond_invalidate
+   USE qs_ot_hpc,                      ONLY: ot_hpc_precond_invalidate
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -160,7 +160,7 @@ CONTAINS
 
       CALL cp_fm_uplo_to_full(fm, fm_work)
       CALL cp_fm_release(fm_work)
-      CALL ot_mlir_precond_invalidate(preconditioner_env)
+      CALL ot_hpc_precond_invalidate(preconditioner_env)
 
       CALL timestop(handle)
 
@@ -205,7 +205,7 @@ CONTAINS
             CALL cp_fm_set_all(fm, alpha=0._dp, beta=1._dp)
          END IF
       END IF
-      CALL ot_mlir_precond_invalidate(preconditioner_env)
+      CALL ot_hpc_precond_invalidate(preconditioner_env)
 
       CALL timestop(handle)
 
@@ -247,7 +247,7 @@ CONTAINS
       filter_eps = 1.0_dp/preconditioner_env%condition_num*0.1_dp
 
       ! The resident OT session re-imports the DBCSR-built inverse read-only on next use
-      CALL ot_mlir_precond_invalidate(preconditioner_env)
+      CALL ot_hpc_precond_invalidate(preconditioner_env)
       ! Aggressive filtering on the initial guess is needed to avoid fill ins and retain sparsity
       CALL dbcsr_filter(preconditioner_env%dbcsr_matrix, filter_eps*100.0_dp)
       ! We don't need a high accuracy for the inverse so 0.4 is reasonable for convergence

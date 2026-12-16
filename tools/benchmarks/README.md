@@ -21,7 +21,7 @@ tools/cp2k-dev bench vdw --save-baseline cpu-vdw-quick
 tools/cp2k-dev bench vdw --baseline cpu-vdw-quick
 
 # Interleaved A/B runtime toggle comparison on the same binary
-tools/cp2k-dev bench vdw --compare CP2K_MLIR_VDW=0,1 --repeats 3
+tools/cp2k-dev bench vdw --compare CP2K_HPC_VDW=0,1 --repeats 3
 
 # Compare any two saved benchmark results or baselines offline
 tools/cp2k-dev compare cpu-vdw-quick tmp/bench/<run>/result.json

@@ -56,7 +56,7 @@ endif
 	cd $(dir $<); $(CC) -c -std=c11 $(CFLAGS) $(notdir $<)
 
 %.o: %.cpp $(ALL_HEADERS)
-	cd $(dir $<); $(CXX) -c $(CXXFLAGS) $(notdir $<)
+	$(CXX) $(CXXFLAGS) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
 grid_miniapp.x: grid_miniapp.o $(ALL_OBJECTS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LIBS)

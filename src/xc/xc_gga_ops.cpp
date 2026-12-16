@@ -183,7 +183,7 @@ template <bool Accum>
 
 extern "C" {
 
-void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *nt,
+void cp2k_hpc_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *nt,
                               double *dt) {
   if (n <= 0)
     return;
@@ -195,7 +195,7 @@ void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *nt,
   });
 }
 
-void cp2k_mlir_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
+void cp2k_hpc_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
                                const double *na, const double *db,
                                const double *nb, double *ax, double *ay,
                                double *az, double *bx, double *by, double *bz) {
@@ -221,7 +221,7 @@ void cp2k_mlir_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
   });
 }
 
-void cp2k_mlir_xc_grad_norm_lsd(int64_t n, int32_t has_nt, int32_t has_drho_tot,
+void cp2k_hpc_xc_grad_norm_lsd(int64_t n, int32_t has_nt, int32_t has_drho_tot,
                                 const double *ax, const double *ay,
                                 const double *az, const double *bx,
                                 const double *by, const double *bz, double *na,
@@ -255,7 +255,7 @@ void cp2k_mlir_xc_grad_norm_lsd(int64_t n, int32_t has_nt, int32_t has_drho_tot,
   });
 }
 
-void cp2k_mlir_xc_grad_norm_rks(int64_t n, int32_t has_drho_tot,
+void cp2k_hpc_xc_grad_norm_rks(int64_t n, int32_t has_drho_tot,
                                 const double *dx, const double *dy,
                                 const double *dz, double *nt, double *tx,
                                 double *ty, double *tz) {
@@ -273,7 +273,7 @@ void cp2k_mlir_xc_grad_norm_rks(int64_t n, int32_t has_drho_tot,
   });
 }
 
-void cp2k_mlir_xc_post_div_pack_lsd(int64_t n, int32_t is_first,
+void cp2k_hpc_xc_post_div_pack_lsd(int64_t n, int32_t is_first,
                                     int32_t has_tot, double drho_cutoff,
                                     double *da, const double *na, double *db,
                                     const double *nb, double *dt,
@@ -305,7 +305,7 @@ void cp2k_mlir_xc_post_div_pack_lsd(int64_t n, int32_t is_first,
   });
 }
 
-void cp2k_mlir_xc_post_div_scale_rks(int64_t n, double drho_cutoff,
+void cp2k_hpc_xc_post_div_scale_rks(int64_t n, double drho_cutoff,
                                      const double *dt, const double *nt,
                                      double *dx, double *dy, double *dz) {
   if (n <= 0)
@@ -322,7 +322,7 @@ void cp2k_mlir_xc_post_div_scale_rks(int64_t n, double drho_cutoff,
   });
 }
 
-void cp2k_mlir_xc_ig_mul_ortho(int64_t ng, int32_t dir0, double b_dir,
+void cp2k_hpc_xc_ig_mul_ortho(int64_t ng, int32_t dir0, double b_dir,
                                int32_t nyq, const int32_t *g_hat,
                                const double *z_in, double *z_out,
                                int32_t accum) {
@@ -373,9 +373,9 @@ void cp2k_mlir_xc_ig_mul_ortho(int64_t ng, int32_t dir0, double b_dir,
   }
 }
 
-void cp2k_mlir_xc_lda_c_pw_pol_fast(const void *func, size_t np,
+void cp2k_hpc_xc_lda_c_pw_pol_fast(const void *func, size_t np,
                                     const double *rho, double *zk, double *vrho,
-                                    cp2k_mlir_xc_lda_fallback_fn fallback_fn) {
+                                    cp2k_hpc_xc_lda_fallback_fn fallback_fn) {
   if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
         1, std::memory_order_relaxed);
@@ -391,10 +391,10 @@ void cp2k_mlir_xc_lda_c_pw_pol_fast(const void *func, size_t np,
       });
 }
 
-void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
+void cp2k_hpc_xc_gga_x_optb86b_pol_fast(
     const void *func, size_t np, const double *rho, const double *sigma,
     double *zk, double *vrho, double *vsigma,
-    cp2k_mlir_xc_gga_fallback_fn fallback_fn) {
+    cp2k_hpc_xc_gga_fallback_fn fallback_fn) {
   if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
         1, std::memory_order_relaxed);
@@ -411,9 +411,9 @@ void cp2k_mlir_xc_gga_x_optb86b_pol_fast(
       });
 }
 
-void cp2k_mlir_xc_lda_c_pw_unpol_fast(
+void cp2k_hpc_xc_lda_c_pw_unpol_fast(
     const void *func, size_t np, const double *rho, double *zk, double *vrho,
-    cp2k_mlir_xc_lda_fallback_fn fallback_fn) {
+    cp2k_hpc_xc_lda_fallback_fn fallback_fn) {
   if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
         1, std::memory_order_relaxed);
@@ -426,10 +426,10 @@ void cp2k_mlir_xc_lda_c_pw_unpol_fast(
       [&](size_t j) { fallback_fn(func, 1, rho + j, zk + j, vrho + j); });
 }
 
-void cp2k_mlir_xc_gga_x_optb86b_unpol_fast(
+void cp2k_hpc_xc_gga_x_optb86b_unpol_fast(
     const void *func, size_t np, const double *rho, const double *sigma,
     double *zk, double *vrho, double *vsigma,
-    cp2k_mlir_xc_gga_fallback_fn fallback_fn) {
+    cp2k_hpc_xc_gga_fallback_fn fallback_fn) {
   if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
         1, std::memory_order_relaxed);
@@ -445,12 +445,12 @@ void cp2k_mlir_xc_gga_x_optb86b_unpol_fast(
       });
 }
 
-void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
+void cp2k_hpc_xc_fused_optb86b_pw92_unpol(
     const void *f_lda, const void *f_gga, int64_t n, double rho_cutoff,
     double drho_cutoff, const double *rho, const double *drx, const double *dry,
     const double *drz, double *vxc, double *f_tot, int32_t want_drho_tot,
     double *tot_x, double *tot_y, double *tot_z, double *exc_out,
-    cp2k_mlir_xc_lda_fallback_fn lda_fb, cp2k_mlir_xc_gga_fallback_fn gga_fb) {
+    cp2k_hpc_xc_lda_fallback_fn lda_fb, cp2k_hpc_xc_gga_fallback_fn gga_fb) {
   if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
         1, std::memory_order_relaxed);
@@ -509,13 +509,13 @@ void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
   *exc_out = exc_sum;
 }
 
-void cp2k_mlir_xc_fused_optb86b_pw92_pol(
+void cp2k_hpc_xc_fused_optb86b_pw92_pol(
     const void *f_lda, const void *f_gga, int64_t n, double rho_cutoff,
     double drho_cutoff, const double *rhoa, const double *rhob, double *dra_x,
     double *dra_y, double *dra_z, double *drb_x, double *drb_y, double *drb_z,
     double *vxa, double *vxb, int32_t want_drho_tot, double *tot_x,
     double *tot_y, double *tot_z, double *exc_out,
-    cp2k_mlir_xc_lda_fallback_fn lda_fb, cp2k_mlir_xc_gga_fallback_fn gga_fb) {
+    cp2k_hpc_xc_lda_fallback_fn lda_fb, cp2k_hpc_xc_gga_fallback_fn gga_fb) {
   if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
         1, std::memory_order_relaxed);

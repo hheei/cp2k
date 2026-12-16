@@ -48,7 +48,7 @@ struct SpinState {
   int diag_kc0 = 0;
   int diag_kc1 = 0;
 
-  cp2k_mlir_ot_precond_t *precond = nullptr;
+  cp2k_hpc_ot_precond_t *precond = nullptr;
   uint64_t precond_gen = 0; /* precond->generation behind PSC0 / OS */
   RowSlabOp H_op;
   DmPlan dm_plan;
@@ -115,7 +115,7 @@ struct SessionScratch {
 
 } // namespace cp2k::ot
 
-struct cp2k_mlir_ot_session {
+struct cp2k_hpc_ot_session {
   cp2k::ot::RowPartition part;
   int nspin = 0;
   int ot_method_id = 0; /* 0=DIIS, 1=CG, 2=SD */
@@ -146,7 +146,7 @@ struct cp2k_mlir_ot_session {
   int init_spin(int ispin, int nblk_loc, const int *row_off, const int *col_off,
                 const int *row_sz, const int *col_sz,
                 const double *const *blk_ptrs);
-  void set_precond(int ispin, cp2k_mlir_ot_precond_t *precond);
+  void set_precond(int ispin, cp2k_hpc_ot_precond_t *precond);
   int calc_hc(int ispin, int is_sym, int nblk_loc, const int *row_blk,
               const int *col_blk, const int *row_off, const int *col_off,
               const int *row_sz, const int *col_sz,

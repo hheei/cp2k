@@ -4,7 +4,7 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  Factorized Core PPNL Contraction & Force Kernels (Zero MLIR Dependency)   */
+/*  Factorized Core PPNL Contraction & Force Kernels (Pure C++20)            */
 /*  - Computes PB = P*B and PA = P^T*A once (3x fewer FLOPs vs 6x MATMUL)     */
 /*  - Zero heap allocation on small blocks; explicit TLS fallback otherwise   */
 /*----------------------------------------------------------------------------*/
@@ -31,7 +31,7 @@ struct PpnlScratch {
 
 extern "C" {
 
-void cp2k_mlir_core_ppnl_h_accum(int32_t na, int32_t nb, int32_t np,
+void cp2k_hpc_core_ppnl_h_accum(int32_t na, int32_t nb, int32_t np,
                                  int32_t swap_ab, const double *acint0,
                                  int32_t ld_ac, const double *achint0,
                                  int32_t ld_ach, const double *bcint0,
@@ -68,7 +68,7 @@ void cp2k_mlir_core_ppnl_h_accum(int32_t na, int32_t nb, int32_t np,
   }
 }
 
-void cp2k_mlir_core_ppnl_forces(int32_t na, int32_t nb, int32_t np,
+void cp2k_hpc_core_ppnl_forces(int32_t na, int32_t nb, int32_t np,
                                 int32_t swap_ab, const double *p_block,
                                 int32_t ld_p, const double *acint,
                                 int32_t ld_ac1, int32_t ld_ac2,

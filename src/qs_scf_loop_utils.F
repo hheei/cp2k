@@ -43,10 +43,10 @@ MODULE qs_scf_loop_utils
    USE qs_mom_methods,                  ONLY: do_mom_diag
    USE qs_ot_scf,                       ONLY: ot_scf_destroy,&
                                               ot_scf_mini
-   USE qs_ot_mlir,                      ONLY: ot_mlir_compute_dm,&
-                                              ot_mlir_session_dm_resident,&
-                                              ot_mlir_session_is_active,&
-                                              ot_mlir_sync_to_dbcsr
+   USE qs_ot_hpc,                      ONLY: ot_hpc_compute_dm,&
+                                              ot_hpc_session_dm_resident,&
+                                              ot_hpc_session_is_active,&
+                                              ot_hpc_sync_to_dbcsr
    USE qs_outer_scf,                    ONLY: outer_loop_gradient
    USE qs_rho_methods,                  ONLY: qs_rho_update_rho
    USE qs_rho_types,                    ONLY: qs_rho_get,&
@@ -457,7 +457,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_scf_loop_do_ot'
 
       INTEGER                                            :: handle, ispin
-      LOGICAL                                            :: mlir_dm, mlir_handled
+      LOGICAL                                            :: hpc_dm, hpc_handled
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: rho_ao
       TYPE(dbcsr_type), POINTER                          :: orthogonality_metric
 
@@ -486,17 +486,17 @@ CONTAINS
       ! Resident DM mode is fixed collectively at session creation: either the active session
       ! builds P from resident orbitals (failure aborts), or the orbitals are published once to
       ! mo_coeff_b for the DBCSR path. No silent mid-step fallback on stale orbitals.
-      mlir_dm = .FALSE.
-      IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
-         mlir_dm = ot_mlir_session_dm_resident(scf_env%qs_ot_env(1))
-         IF (.NOT. mlir_dm) CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos)
+      hpc_dm = .FALSE.
+      IF (ot_hpc_session_is_active(scf_env%qs_ot_env(1))) THEN
+         hpc_dm = ot_hpc_session_dm_resident(scf_env%qs_ot_env(1))
+         IF (.NOT. hpc_dm) CALL ot_hpc_sync_to_dbcsr(scf_env%qs_ot_env, mos)
       END IF
       DO ispin = 1, SIZE(mos)
-         IF (mlir_dm) THEN
-            CALL ot_mlir_compute_dm(scf_env%qs_ot_env, ispin, mos(ispin), &
-                                    rho_ao(ispin)%matrix, mlir_handled)
-            IF (.NOT. mlir_handled) THEN
-               CPABORT("Active MLIR OT resident session failed in ot_mlir_compute_dm")
+         IF (hpc_dm) THEN
+            CALL ot_hpc_compute_dm(scf_env%qs_ot_env, ispin, mos(ispin), &
+                                    rho_ao(ispin)%matrix, hpc_handled)
+            IF (.NOT. hpc_handled) THEN
+               CPABORT("Active HPC OT resident session failed in ot_hpc_compute_dm")
             END IF
          ELSE
             CALL calculate_density_matrix(mos(ispin), &

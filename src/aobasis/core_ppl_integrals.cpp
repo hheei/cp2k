@@ -111,7 +111,7 @@ struct PplWorkspace {
 
 extern "C" {
 
-int32_t cp2k_mlir_core_ppl_integral(
+int32_t cp2k_hpc_core_ppl_integral(
     int32_t la_max_set, int32_t la_min_set, int32_t npgfa, const double *rpgfa,
     const double *zeta, int32_t lb_max_set, int32_t lb_min_set, int32_t npgfb,
     const double *rpgfb, const double *zetb, int32_t nexp_ppl,
@@ -230,7 +230,7 @@ int32_t cp2k_mlir_core_ppl_integral(
       p_dir[2].d[l] = sc * rab[2];
     }
 
-    /* Stage 1: Vectorized MLIR ppl_aux -> vrr[0 .. mmax] */
+    /* Stage 1: Vectorized C++20 ppl_aux -> vrr[0 .. mmax] */
     for (int m = 0; m <= mmax; ++m)
       vec8_zero(vrr[m]);
 

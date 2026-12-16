@@ -31,12 +31,12 @@ MODULE qs_ot_minimizer
    USE preconditioner,                  ONLY: apply_preconditioner
    USE qs_ot,                           ONLY: qs_ot_get_derivative,&
                                               qs_ot_get_derivative_ref
-   USE qs_ot_mlir,                      ONLY: ot_mlir_cg_direction,&
-                                              ot_mlir_compute_derivative,&
-                                              ot_mlir_diis_step,&
-                                              ot_mlir_sd_direction,&
-                                              ot_mlir_session_is_active,&
-                                              ot_mlir_take_step
+   USE qs_ot_hpc,                      ONLY: ot_hpc_cg_direction,&
+                                              ot_hpc_compute_derivative,&
+                                              ot_hpc_diis_step,&
+                                              ot_hpc_sd_direction,&
+                                              ot_hpc_session_is_active,&
+                                              ot_hpc_take_step
    USE qs_ot_types,                     ONLY: qs_ot_type
 #include "./base/base_uses.f90"
 
@@ -76,7 +76,7 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, nspin
       LOGICAL                                            :: do_ener, do_ks
-      LOGICAL                                            :: mlir_handled
+      LOGICAL                                            :: hpc_handled
       REAL(KIND=dp)                                      :: tmp
 
       CALL timeset(routineN, handle)
@@ -90,14 +90,14 @@ CONTAINS
 
       ! compute the gradient for the variables x
       IF (.NOT. qs_ot_env(1)%energy_only) THEN
-         mlir_handled = .FALSE.
-         IF (PRESENT(scaling_factor) .AND. ot_mlir_session_is_active(qs_ot_env(1))) THEN
-            CALL ot_mlir_compute_derivative(qs_ot_env, matrix_hc, scaling_factor, mlir_handled)
-            IF (.NOT. mlir_handled) THEN
-               CPABORT("Active MLIR OT resident session failed in ot_mlir_compute_derivative")
+         hpc_handled = .FALSE.
+         IF (PRESENT(scaling_factor) .AND. ot_hpc_session_is_active(qs_ot_env(1))) THEN
+            CALL ot_hpc_compute_derivative(qs_ot_env, matrix_hc, scaling_factor, hpc_handled)
+            IF (.NOT. hpc_handled) THEN
+               CPABORT("Active HPC OT resident session failed in ot_hpc_compute_derivative")
             END IF
          END IF
-         IF (.NOT. mlir_handled) THEN
+         IF (.NOT. hpc_handled) THEN
          qs_ot_env(1)%gradient = 0.0_dp
          DO ispin = 1, nspin
             IF (do_ks) THEN
@@ -254,14 +254,14 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, nspin
       LOGICAL                                            :: do_ener, do_ks
-      LOGICAL                                            :: mlir_handled
+      LOGICAL                                            :: hpc_handled
 
       CALL timeset(routineN, handle)
 
-      IF (ot_mlir_session_is_active(qs_ot_env(1))) THEN
-         CALL ot_mlir_take_step(qs_ot_env, ds, mlir_handled)
-         IF (.NOT. mlir_handled) THEN
-            CPABORT("Active MLIR OT resident session failed in ot_mlir_take_step")
+      IF (ot_hpc_session_is_active(qs_ot_env(1))) THEN
+         CALL ot_hpc_take_step(qs_ot_env, ds, hpc_handled)
+         IF (.NOT. hpc_handled) THEN
+            CPABORT("Active HPC OT resident session failed in ot_hpc_take_step")
          END IF
          CALL timestop(handle)
          RETURN
@@ -688,16 +688,16 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, itmp, k, n, nener, nspin
       LOGICAL                                            :: do_ener, do_ks
-      LOGICAL                                            :: mlir_handled
+      LOGICAL                                            :: hpc_handled
       REAL(KIND=dp)                                      :: tmp
       TYPE(cp_logger_type), POINTER                      :: logger
 
       CALL timeset(routineN, handle)
 
-      IF (ot_mlir_session_is_active(qs_ot_env(1))) THEN
-         CALL ot_mlir_sd_direction(qs_ot_env, mlir_handled)
-         IF (.NOT. mlir_handled) THEN
-            CPABORT("Active MLIR OT resident session failed in ot_mlir_sd_direction")
+      IF (ot_hpc_session_is_active(qs_ot_env(1))) THEN
+         CALL ot_hpc_sd_direction(qs_ot_env, hpc_handled)
+         IF (.NOT. hpc_handled) THEN
+            CPABORT("Active HPC OT resident session failed in ot_hpc_sd_direction")
          END IF
          CALL timestop(handle)
          RETURN
@@ -815,16 +815,16 @@ CONTAINS
 
       INTEGER                                            :: handle, ispin, itmp, k, n, nener, nspin
       LOGICAL                                            :: do_ener, do_ks
-      LOGICAL                                            :: mlir_handled
+      LOGICAL                                            :: hpc_handled
       REAL(KIND=dp)                                      :: beta_pr, gnorm_cross, test_down, tmp
       TYPE(cp_logger_type), POINTER                      :: logger
 
       CALL timeset(routineN, handle)
 
-      IF (ot_mlir_session_is_active(qs_ot_env(1))) THEN
-         CALL ot_mlir_cg_direction(qs_ot_env, mlir_handled)
-         IF (.NOT. mlir_handled) THEN
-            CPABORT("Active MLIR OT resident session failed in ot_mlir_cg_direction")
+      IF (ot_hpc_session_is_active(qs_ot_env(1))) THEN
+         CALL ot_hpc_cg_direction(qs_ot_env, hpc_handled)
+         IF (.NOT. hpc_handled) THEN
+            CPABORT("Active HPC OT resident session failed in ot_hpc_cg_direction")
          END IF
          CALL timestop(handle)
          RETURN
@@ -1008,16 +1008,16 @@ CONTAINS
       INTEGER                                            :: diis_bound, diis_m, handle, i, info, &
                                                             ispin, itmp, j, k, n, nener, nspin
       LOGICAL                                            :: do_ener, do_ks, do_ot_sd
-      LOGICAL                                            :: mlir_handled
+      LOGICAL                                            :: hpc_handled
       REAL(KIND=dp)                                      :: overlap, tmp, tr_xnew_gx, tr_xold_gx
       TYPE(cp_logger_type), POINTER                      :: logger
 
       CALL timeset(routineN, handle)
 
-      IF (ot_mlir_session_is_active(qs_ot_env(1))) THEN
-         CALL ot_mlir_diis_step(qs_ot_env, mlir_handled)
-         IF (.NOT. mlir_handled) THEN
-            CPABORT("Active MLIR OT resident session failed in ot_mlir_diis_step")
+      IF (ot_hpc_session_is_active(qs_ot_env(1))) THEN
+         CALL ot_hpc_diis_step(qs_ot_env, hpc_handled)
+         IF (.NOT. hpc_handled) THEN
+            CPABORT("Active HPC OT resident session failed in ot_hpc_diis_step")
          END IF
          CALL timestop(handle)
          RETURN

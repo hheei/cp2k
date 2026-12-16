@@ -360,18 +360,18 @@ MODULE qs_dispersion_nonloc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: hpot, drho, flux
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: out
       END SUBROUTINE cp2k_vdw_fma_plane
-      FUNCTION cp2k_mlir_vdw_energy_half_workspace_bytes(nx, nqs, nthreads) RESULT(nbytes) &
-         BIND(C, name="cp2k_mlir_vdw_energy_half_workspace_bytes")
+      FUNCTION cp2k_hpc_vdw_energy_half_workspace_bytes(nx, nqs, nthreads) RESULT(nbytes) &
+         BIND(C, name="cp2k_hpc_vdw_energy_half_workspace_bytes")
          IMPORT :: C_INT32_T, C_INT64_T, C_SIZE_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: nx, nqs
          INTEGER(KIND=C_INT32_T), VALUE                     :: nthreads
          INTEGER(KIND=C_SIZE_T)                             :: nbytes
-      END FUNCTION cp2k_mlir_vdw_energy_half_workspace_bytes
-      FUNCTION cp2k_mlir_vdw_energy_half(nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, &
+      END FUNCTION cp2k_hpc_vdw_energy_half_workspace_bytes
+      FUNCTION cp2k_hpc_vdw_energy_half(nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, &
                                          nqs, nr_points, dk, b2, inv_N, energy_only, &
                                          kernel_ptr, d2phi_ptr, thetas_h, workspace, &
                                          workspace_elems, e_acc_out) RESULT(status) &
-         BIND(C, name="cp2k_mlir_vdw_energy_half")
+         BIND(C, name="cp2k_hpc_vdw_energy_half")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT32_T, C_INT64_T, C_PTR
          INTEGER(KIND=C_INT64_T), VALUE                     :: nx, ny, nz, nz_h, nray_loc, &
                                                                nray_alloc, ray_off_loc, nqs, nr_points
@@ -384,42 +384,42 @@ MODULE qs_dispersion_nonloc
          INTEGER(KIND=C_INT64_T), VALUE                     :: workspace_elems
          REAL(KIND=C_DOUBLE), INTENT(OUT)                   :: e_acc_out
          INTEGER(KIND=C_INT32_T)                            :: status
-      END FUNCTION cp2k_mlir_vdw_energy_half
-      FUNCTION cp2k_mlir_vdw_get_persist_ws() RESULT(v) &
-         BIND(C, name="cp2k_mlir_vdw_get_persist_ws")
+      END FUNCTION cp2k_hpc_vdw_energy_half
+      FUNCTION cp2k_hpc_vdw_get_persist_ws() RESULT(v) &
+         BIND(C, name="cp2k_hpc_vdw_get_persist_ws")
          IMPORT :: C_INT32_T
          INTEGER(KIND=C_INT32_T)                            :: v
-      END FUNCTION cp2k_mlir_vdw_get_persist_ws
-      FUNCTION cp2k_mlir_vdw_get_persist_thetas() RESULT(v) &
-         BIND(C, name="cp2k_mlir_vdw_get_persist_thetas")
+      END FUNCTION cp2k_hpc_vdw_get_persist_ws
+      FUNCTION cp2k_hpc_vdw_get_persist_thetas() RESULT(v) &
+         BIND(C, name="cp2k_hpc_vdw_get_persist_thetas")
          IMPORT :: C_INT32_T
          INTEGER(KIND=C_INT32_T)                            :: v
-      END FUNCTION cp2k_mlir_vdw_get_persist_thetas
-      FUNCTION cp2k_mlir_vdw_get_batch() RESULT(v) &
-         BIND(C, name="cp2k_mlir_vdw_get_batch")
+      END FUNCTION cp2k_hpc_vdw_get_persist_thetas
+      FUNCTION cp2k_hpc_vdw_get_batch() RESULT(v) &
+         BIND(C, name="cp2k_hpc_vdw_get_batch")
          IMPORT :: C_INT32_T
          INTEGER(KIND=C_INT32_T)                            :: v
-      END FUNCTION cp2k_mlir_vdw_get_batch
-      SUBROUTINE cp2k_mlir_vdw_q0_bin(n, nqs, compute_bw, q_cut, q_min, Z_ab, epsr_c, q_mesh, &
+      END FUNCTION cp2k_hpc_vdw_get_batch
+      SUBROUTINE cp2k_hpc_vdw_q0_bin(n, nqs, compute_bw, q_cut, q_min, Z_ab, epsr_c, q_mesh, &
                                       rho, gx, gy, gz, q0, dq0_drho, dq0_dgradrho, bin8_fw, &
                                       bin8_bw) &
-         BIND(C, name="cp2k_mlir_vdw_q0_bin")
+         BIND(C, name="cp2k_hpc_vdw_q0_bin")
          IMPORT :: C_DOUBLE, C_INT32_T, C_INT8_T
          INTEGER(KIND=C_INT32_T), VALUE                     :: n, nqs, compute_bw
          REAL(KIND=C_DOUBLE), VALUE                         :: q_cut, q_min, Z_ab, epsr_c
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, rho, gx, gy, gz
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: q0, dq0_drho, dq0_dgradrho
          INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(OUT)  :: bin8_fw, bin8_bw
-      END SUBROUTINE cp2k_mlir_vdw_q0_bin
-      SUBROUTINE cp2k_mlir_vdw_rtile_fw_gather(nx, nrt, it, bcur, r_tile, sbuf_ri, tmp_a_ri) &
-         BIND(C, name="cp2k_mlir_vdw_rtile_fw_gather")
+      END SUBROUTINE cp2k_hpc_vdw_q0_bin
+      SUBROUTINE cp2k_hpc_vdw_rtile_fw_gather(nx, nrt, it, bcur, r_tile, sbuf_ri, tmp_a_ri) &
+         BIND(C, name="cp2k_hpc_vdw_rtile_fw_gather")
          IMPORT :: C_INT32_T, C_PTR
          INTEGER(KIND=C_INT32_T), VALUE                     :: nx, nrt, it, bcur, r_tile
          TYPE(C_PTR), VALUE                                 :: sbuf_ri, tmp_a_ri
-      END SUBROUTINE cp2k_mlir_vdw_rtile_fw_gather
-      SUBROUTINE cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0, ray_off_self, &
+      END SUBROUTINE cp2k_hpc_vdw_rtile_fw_gather
+      SUBROUTINE cp2k_hpc_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0, ray_off_self, &
                                                    nyq_x, nyq_y, nyq_z, b_vec, inv_N, tb_ri, div_h_ri) &
-         BIND(C, name="cp2k_mlir_vdw_div_hpot_accum_tile")
+         BIND(C, name="cp2k_hpc_vdw_div_hpot_accum_tile")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT32_T
          INTEGER(KIND=C_INT32_T), VALUE                     :: nx, ny, nz_h, r_tile, rcur, ir0, &
                                                                ray_off_self, nyq_x, nyq_y, nyq_z
@@ -429,7 +429,7 @@ MODULE qs_dispersion_nonloc
             INTENT(IN)                                      :: tb_ri
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: div_h_ri
-      END SUBROUTINE cp2k_mlir_vdw_div_hpot_accum_tile
+      END SUBROUTINE cp2k_hpc_vdw_div_hpot_accum_tile
    END INTERFACE
 
 ! **************************************************************************************************
@@ -589,7 +589,7 @@ CONTAINS
       np_r2c_8 = INT(nx_loc, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
       max_int4 = INT(HUGE(0), KIND=int_8)
 
-      ok = (cp2k_mlir_vdw_get_persist_ws() /= 0_C_INT32_T) .AND. &
+      ok = (cp2k_hpc_vdw_get_persist_ws() /= 0_C_INT32_T) .AND. &
            (fft_type_cur == 3) .AND. (.NOT. alltoall_sgl_cur) .AND. &
            (np_r2c_8 <= max_int4) .AND. &
            grid%orthorhombic .AND. (grid%grid_span == FULLSPACE) .AND. (.NOT. grid%spherical) .AND. &
@@ -606,7 +606,7 @@ CONTAINS
       ! Ensure R2C plan exists so UKS B=2 and INT32 MPI overflow limits are checked identically
       CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur, dispersion_env%nqs)
       IF (nspin == 2) THEN
-         batch_cfg = INT(cp2k_mlir_vdw_get_batch())
+         batch_cfg = INT(cp2k_hpc_vdw_get_batch())
          ok = (batch_cfg == 2) .AND. (dispersion_env%nqs >= 2) .AND. &
               (dispersion_env%r2c_plan%k_eff == 2) .AND. &
               (3_int_8*INT(dispersion_env%r2c_plan%send_total_rt, KIND=int_8) <= max_int4) .AND. &
@@ -772,7 +772,7 @@ CONTAINS
       iok_flags(1) = MERGE(1, 0, use_r2c)
       iok_flags(2) = MERGE(1, 0, use_direct_rho_r)
       iok_flags(3) = MERGE(1, 0, have_drho)
-      iok_flags(4) = MERGE(1, 0, cp2k_mlir_vdw_get_persist_ws() /= 0_C_INT32_T)
+      iok_flags(4) = MERGE(1, 0, cp2k_hpc_vdw_get_persist_ws() /= 0_C_INT32_T)
       CALL grid%para%group%min(iok_flags)
       use_r2c = (iok_flags(1) == 1)
       have_drho = (iok_flags(3) == 1)
@@ -1773,7 +1773,7 @@ CONTAINS
 
       ! Plan-owned vdW_energy_half scratch: sized once per rebuild for this (nx, nqs, nthreads)
       ! plan so the fused SCF-step contraction never allocates; NULL selects the Fortran path.
-      eh_bytes = cp2k_mlir_vdw_energy_half_workspace_bytes(INT(nx, KIND=C_INT64_T), &
+      eh_bytes = cp2k_hpc_vdw_energy_half_workspace_bytes(INT(nx, KIND=C_INT64_T), &
                                                            INT(nqs, KIND=C_INT64_T), &
                                                            INT(nthreads, KIND=C_INT32_T))
       eh_elems = INT(eh_bytes/8_C_SIZE_T, KIND=int_8)
@@ -2727,9 +2727,9 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: t1_im, t1_re, t2_im, t2_re, u1_im, &
                                                             u1_re, u2_im, u2_re
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: kernel_of_k
-      INTEGER(KIND=C_INT32_T)                            :: mlir_eo, mlir_rc
+      INTEGER(KIND=C_INT32_T)                            :: hpc_eo, hpc_rc
       INTEGER(KIND=C_INT64_T)                            :: ws_elems
-      REAL(KIND=C_DOUBLE)                                :: mlir_b2(3), mlir_e_acc
+      REAL(KIND=C_DOUBLE)                                :: hpc_b2(3), hpc_e_acc
       TYPE(C_PTR)                                        :: ws_ptr
 
       CALL timeset(routineN, handle)
@@ -2765,32 +2765,32 @@ CONTAINS
           LBOUND(dispersion_env%d2phi_dk2, 3) == 0 .AND. &
           UBOUND(dispersion_env%d2phi_dk2, 3) >= dispersion_env%nr_points .AND. &
           IS_CONTIGUOUS(dispersion_env%kernel) .AND. IS_CONTIGUOUS(dispersion_env%d2phi_dk2)) THEN
-         mlir_eo = MERGE(1_C_INT32_T, 0_C_INT32_T, energy_only)
-         mlir_b2(:) = REAL(b2(:), KIND=C_DOUBLE)
-         mlir_e_acc = 0.0_C_DOUBLE
+         hpc_eo = MERGE(1_C_INT32_T, 0_C_INT32_T, energy_only)
+         hpc_b2(:) = REAL(b2(:), KIND=C_DOUBLE)
+         hpc_e_acc = 0.0_C_DOUBLE
          ws_ptr = C_NULL_PTR
          ws_elems = 0_C_INT64_T
          IF (ASSOCIATED(plan%ws_eh)) THEN
             ws_ptr = C_LOC(plan%ws_eh(1))
             ws_elems = SIZE(plan%ws_eh, KIND=C_INT64_T)
          END IF
-         mlir_rc = cp2k_mlir_vdw_energy_half( &
+         hpc_rc = cp2k_hpc_vdw_energy_half( &
                    INT(nx, KIND=C_INT64_T), INT(ny, KIND=C_INT64_T), &
                    INT(nz, KIND=C_INT64_T), INT(nz_h, KIND=C_INT64_T), &
                    INT(nray_loc, KIND=C_INT64_T), INT(SIZE(thetas_h, 2), KIND=C_INT64_T), &
                    INT(ray_off_loc, KIND=C_INT64_T), INT(nqs, KIND=C_INT64_T), &
                    INT(dispersion_env%nr_points, KIND=C_INT64_T), &
                    REAL(dispersion_env%dk, KIND=C_DOUBLE), &
-                   mlir_b2, REAL(inv_N, KIND=C_DOUBLE), mlir_eo, &
+                   hpc_b2, REAL(inv_N, KIND=C_DOUBLE), hpc_eo, &
                    C_LOC(dispersion_env%kernel(1, 1, 0)), &
                    C_LOC(dispersion_env%d2phi_dk2(1, 1, 0)), &
-                   thetas_h, ws_ptr, ws_elems, mlir_e_acc)
-         IF (mlir_rc == 0_C_INT32_T) THEN
-            vdW_xc_energy = REAL(mlir_e_acc, KIND=dp)*(0.5_dp*grid%vol*inv_N2)
+                   thetas_h, ws_ptr, ws_elems, hpc_e_acc)
+         IF (hpc_rc == 0_C_INT32_T) THEN
+            vdW_xc_energy = REAL(hpc_e_acc, KIND=dp)*(0.5_dp*grid%vol*inv_N2)
             CALL timestop(handle)
             RETURN
-         ELSE IF (mlir_rc == 2_C_INT32_T) THEN
-            CPABORT("vdW_energy_half MLIR kernel: |G| >= nr_points * dk")
+         ELSE IF (hpc_rc == 2_C_INT32_T) THEN
+            CPABORT("vdW_energy_half C++20 kernel: |G| >= nr_points * dk")
          END IF
       END IF
 
@@ -4491,11 +4491,11 @@ CONTAINS
          DO it = 0, nrt_loc - 1
             ir0 = it*r_tile
             rcur = MIN(r_tile, nray_loc - ir0)
-            CALL cp2k_mlir_vdw_rtile_fw_gather(INT(nx, KIND=C_INT32_T), INT(nrt_loc, KIND=C_INT32_T), &
+            CALL cp2k_hpc_vdw_rtile_fw_gather(INT(nx, KIND=C_INT32_T), INT(nrt_loc, KIND=C_INT32_T), &
                                                INT(it, KIND=C_INT32_T), 3_C_INT32_T, &
                                                INT(r_tile, KIND=C_INT32_T), C_LOC(plan%ws_sbuf_h(1)), C_LOC(ta(1)))
             CALL fftw3_execute_c2c_raw(plan%plan_x_fw_b3, ta, tb)
-            CALL cp2k_mlir_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT32_T), INT(ny, KIND=C_INT32_T), &
+            CALL cp2k_hpc_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT32_T), INT(ny, KIND=C_INT32_T), &
                                                    INT(nz_h, KIND=C_INT32_T), INT(r_tile, KIND=C_INT32_T), &
                                                    INT(rcur, KIND=C_INT32_T), INT(ir0, KIND=C_INT32_T), &
                                                    INT(ray_off_self, KIND=C_INT32_T), INT(nyq_x, KIND=C_INT32_T), &
@@ -4652,13 +4652,13 @@ CONTAINS
             DO it = 0, nrt_loc - 1
                ir0 = it*r_tile
                rcur = MIN(r_tile, nray_loc - ir0)
-               CALL cp2k_mlir_vdw_rtile_fw_gather(INT(nx, KIND=C_INT32_T), &
+               CALL cp2k_hpc_vdw_rtile_fw_gather(INT(nx, KIND=C_INT32_T), &
                                                   INT(nrt_loc, KIND=C_INT32_T), &
                                                   INT(it, KIND=C_INT32_T), 3_C_INT32_T, &
                                                   INT(r_tile, KIND=C_INT32_T), &
                                                   C_LOC(plan%ws_sbuf_h(1)), C_LOC(ta(1)))
                CALL fftw3_execute_c2c_raw(plan%plan_x_fw_b3, ta, tb)
-               CALL cp2k_mlir_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT32_T), INT(ny, KIND=C_INT32_T), &
+               CALL cp2k_hpc_vdw_div_hpot_accum_tile(INT(nx, KIND=C_INT32_T), INT(ny, KIND=C_INT32_T), &
                                                       INT(nz_h, KIND=C_INT32_T), INT(r_tile, KIND=C_INT32_T), &
                                                       INT(rcur, KIND=C_INT32_T), INT(ir0, KIND=C_INT32_T), &
                                                       INT(ray_off_self, KIND=C_INT32_T), &
@@ -4719,7 +4719,7 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Consolidated R2C fast path: persistent workspace + Hybrid K=2 (vpermi2pd spline/accum +
-!>        2-ch Alltoallv) + MLIR vdW_energy_half + MLIR q0 + 3-dir batched div_hpot.
+!>        2-ch Alltoallv) + C++20 vdW_energy_half + C++20 q0 + 3-dir batched div_hpot.
 ! **************************************************************************************************
    SUBROUTINE calculate_dispersion_nonloc_r2c_opt(vxc_rho, rho_r, rho_g, edispersion, &
                                                   dispersion_env, energy_only, pw_pool, para_env, &
@@ -4767,8 +4767,8 @@ CONTAINS
       ! Ensure FFTW plans & ray-tiled counts exist first so overflow guards can check exact counts
       CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur, dispersion_env%nqs)
 
-      batch_cfg = INT(cp2k_mlir_vdw_get_batch())
-      persist_thetas = (cp2k_mlir_vdw_get_persist_thetas() /= 0_C_INT32_T)
+      batch_cfg = INT(cp2k_hpc_vdw_get_batch())
+      persist_thetas = (cp2k_hpc_vdw_get_persist_thetas() /= 0_C_INT32_T)
 
       ! Guard Hybrid K=2 + 3-dir div_hpot on supported dimensions and 32-bit MPI count limits
       max_int4 = INT(HUGE(0), KIND=int_8)
@@ -4821,7 +4821,7 @@ CONTAINS
                DO i_grid = 1, np, q0_chunk_size
                   chunk_len = MIN(q0_chunk_size, np - i_grid + 1)
                   i_end = i_grid + chunk_len - 1
-                  CALL cp2k_mlir_vdw_q0_bin(INT(chunk_len, KIND=C_INT32_T), &
+                  CALL cp2k_hpc_vdw_q0_bin(INT(chunk_len, KIND=C_INT32_T), &
                                             INT(nqs, KIND=C_INT32_T), 0_C_INT32_T, &
                                             dispersion_env%q_cut, dispersion_env%q_min, &
                                             Z_ab, epsr, dispersion_env%q_mesh, &
@@ -4844,7 +4844,7 @@ CONTAINS
                DO i_grid = 1, np, q0_chunk_size
                   chunk_len = MIN(q0_chunk_size, np - i_grid + 1)
                   i_end = i_grid + chunk_len - 1
-                  CALL cp2k_mlir_vdw_q0_bin(INT(chunk_len, KIND=C_INT32_T), &
+                  CALL cp2k_hpc_vdw_q0_bin(INT(chunk_len, KIND=C_INT32_T), &
                                             INT(nqs, KIND=C_INT32_T), 1_C_INT32_T, &
                                             dispersion_env%q_cut, dispersion_env%q_min, &
                                             Z_ab, epsr, dispersion_env%q_mesh, &
@@ -4912,7 +4912,7 @@ CONTAINS
       END IF
       ! Disjoint lifetime boundary: rho_t in ws_slab_a is now dead; ws_slab_a becomes potential_t below!
 
-      ! Stage 5: Reciprocal-space contraction (MLIR vdW_energy_half on channel_outer ws_thetas_h)
+      ! Stage 5: Reciprocal-space contraction (C++20 vdW_energy_half on channel_outer ws_thetas_h)
       CALL vdW_energy_half(dispersion_env%r2c_plan%ws_thetas_h, dispersion_env%r2c_plan, &
                            grid, dispersion_env, Ec_nl, energy_only)
       CALL para_env%sum(Ec_nl)

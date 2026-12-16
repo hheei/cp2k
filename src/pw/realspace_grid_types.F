@@ -151,35 +151,35 @@ MODULE realspace_grid_types
    END TYPE realspace_grid_desc_type
 
    INTERFACE
-      SUBROUTINE cp2k_mlir_pack_3d_box_dp(src, nx_s, ny_s, x0, y0, z0, bx, by, bz, dst) &
-         BIND(C, name="cp2k_mlir_pack_3d_box_dp")
+      SUBROUTINE cp2k_hpc_pack_3d_box_dp(src, nx_s, ny_s, x0, y0, z0, bx, by, bz, dst) &
+         BIND(C, name="cp2k_hpc_pack_3d_box_dp")
          IMPORT :: C_DOUBLE, C_INT
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN) :: src
          INTEGER(KIND=C_INT), VALUE :: nx_s, ny_s, x0, y0, z0, bx, by, bz
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT) :: dst
-      END SUBROUTINE cp2k_mlir_pack_3d_box_dp
-      SUBROUTINE cp2k_mlir_unpack_3d_box_dp(src, dst, nx_d, ny_d, x0, y0, z0, bx, by, bz) &
-         BIND(C, name="cp2k_mlir_unpack_3d_box_dp")
+      END SUBROUTINE cp2k_hpc_pack_3d_box_dp
+      SUBROUTINE cp2k_hpc_unpack_3d_box_dp(src, dst, nx_d, ny_d, x0, y0, z0, bx, by, bz) &
+         BIND(C, name="cp2k_hpc_unpack_3d_box_dp")
          IMPORT :: C_DOUBLE, C_INT
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN) :: src
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT) :: dst
          INTEGER(KIND=C_INT), VALUE :: nx_d, ny_d, x0, y0, z0, bx, by, bz
-      END SUBROUTINE cp2k_mlir_unpack_3d_box_dp
-      SUBROUTINE cp2k_mlir_unpack_add_3d_box_dp(src, dst, nx_d, ny_d, x0, y0, z0, bx, by, bz) &
-         BIND(C, name="cp2k_mlir_unpack_add_3d_box_dp")
+      END SUBROUTINE cp2k_hpc_unpack_3d_box_dp
+      SUBROUTINE cp2k_hpc_unpack_add_3d_box_dp(src, dst, nx_d, ny_d, x0, y0, z0, bx, by, bz) &
+         BIND(C, name="cp2k_hpc_unpack_add_3d_box_dp")
          IMPORT :: C_DOUBLE, C_INT
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN) :: src
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT) :: dst
          INTEGER(KIND=C_INT), VALUE :: nx_d, ny_d, x0, y0, z0, bx, by, bz
-      END SUBROUTINE cp2k_mlir_unpack_add_3d_box_dp
-      SUBROUTINE cp2k_mlir_copy_3d_box_dp(src, nx_s, ny_s, sx0, sy0, sz0, dst, nx_d, ny_d, dx0, dy0, dz0, bx, by, bz) &
-         BIND(C, name="cp2k_mlir_copy_3d_box_dp")
+      END SUBROUTINE cp2k_hpc_unpack_add_3d_box_dp
+      SUBROUTINE cp2k_hpc_copy_3d_box_dp(src, nx_s, ny_s, sx0, sy0, sz0, dst, nx_d, ny_d, dx0, dy0, dz0, bx, by, bz) &
+         BIND(C, name="cp2k_hpc_copy_3d_box_dp")
          IMPORT :: C_DOUBLE, C_INT
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN) :: src
          INTEGER(KIND=C_INT), VALUE :: nx_s, ny_s, sx0, sy0, sz0
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT) :: dst
          INTEGER(KIND=C_INT), VALUE :: nx_d, ny_d, dx0, dy0, dz0, bx, by, bz
-      END SUBROUTINE cp2k_mlir_copy_3d_box_dp
+      END SUBROUTINE cp2k_hpc_copy_3d_box_dp
    END INTERFACE
 
    TYPE realspace_grid_type
@@ -1219,7 +1219,7 @@ CONTAINS
          z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
          z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
          IF (.TRUE.) THEN
-            CALL cp2k_mlir_pack_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
+            CALL cp2k_hpc_pack_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
                                           INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
                                           INT(INT(z_lo) - lb3, KIND=C_INT), &
                                           INT(ub(1) - lb(1) + 1, KIND=C_INT), &
@@ -1272,7 +1272,7 @@ CONTAINS
          z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
          z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
          IF (.TRUE.) THEN
-            CALL cp2k_mlir_unpack_add_3d_box_dp(src(:, :, INT(z_lo):INT(z_hi)), dst, &
+            CALL cp2k_hpc_unpack_add_3d_box_dp(src(:, :, INT(z_lo):INT(z_hi)), dst, &
                                                 INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
                                                 INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
                                                 INT(INT(z_lo) - lb3, KIND=C_INT), &
@@ -1325,7 +1325,7 @@ CONTAINS
          z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
          z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
          IF (.TRUE.) THEN
-            CALL cp2k_mlir_unpack_3d_box_dp(src(:, :, INT(z_lo):INT(z_hi)), dst, &
+            CALL cp2k_hpc_unpack_3d_box_dp(src(:, :, INT(z_lo):INT(z_hi)), dst, &
                                             INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
                                             INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
                                             INT(INT(z_lo) - lb3, KIND=C_INT), &
@@ -1821,7 +1821,7 @@ CONTAINS
       ny = y2 - y1 + 1
       IF (nx <= 0 .OR. ny <= 0 .OR. z2 < z1) RETURN
       IF (.TRUE.) THEN
-         CALL cp2k_mlir_pack_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
+         CALL cp2k_hpc_pack_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
                                        INT(x1 - lb1, KIND=C_INT), INT(y1 - lb2, KIND=C_INT), &
                                        INT(z1 - lb3, KIND=C_INT), INT(nx, KIND=C_INT), &
                                        INT(ny, KIND=C_INT), INT(z2 - z1 + 1, KIND=C_INT), buf)
@@ -1864,7 +1864,7 @@ CONTAINS
       ny = y2 - y1 + 1
       IF (nx <= 0 .OR. ny <= 0 .OR. z2 < z1) RETURN
       IF (.TRUE.) THEN
-         CALL cp2k_mlir_unpack_3d_box_dp(buf, dst, INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
+         CALL cp2k_hpc_unpack_3d_box_dp(buf, dst, INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
                                          INT(x1 - lb1, KIND=C_INT), INT(y1 - lb2, KIND=C_INT), &
                                          INT(z1 - lb3, KIND=C_INT), INT(nx, KIND=C_INT), &
                                          INT(ny, KIND=C_INT), INT(z2 - z1 + 1, KIND=C_INT))
@@ -1918,7 +1918,7 @@ CONTAINS
          in_omp = .FALSE.
 !$       in_omp = omp_in_parallel()
          IF (in_omp) THEN
-            CALL cp2k_mlir_copy_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
+            CALL cp2k_hpc_copy_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
                                           INT(x1 - slb1, KIND=C_INT), INT(y1 - slb2, KIND=C_INT), &
                                           INT(z1 - slb3, KIND=C_INT), &
                                           dst, INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
@@ -1937,7 +1937,7 @@ CONTAINS
             IF (my_id < num_threads) THEN
                z_lo = INT(z1, KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
                z_hi = INT(z1, KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
-               CALL cp2k_mlir_copy_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
+               CALL cp2k_hpc_copy_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
                                              INT(x1 - slb1, KIND=C_INT), INT(y1 - slb2, KIND=C_INT), &
                                              INT(INT(z_lo) - slb3, KIND=C_INT), &
                                              dst, INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &

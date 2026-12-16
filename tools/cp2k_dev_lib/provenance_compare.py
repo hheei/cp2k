@@ -199,11 +199,19 @@ def _compiler_version_line(compiler: Optional[str]) -> Optional[str]:
 RUNTIME_BACKEND_ENV_ALLOWLIST = frozenset(
     {
         "CP2K_FM_BLAS_THREADS",
+        "CP2K_HPC_CORE",
+        "CP2K_HPC_DIAG",
+        "CP2K_HPC_GRID",
+        "CP2K_HPC_MEM_STATS",
+        "CP2K_HPC_OT",
+        "CP2K_HPC_OT_DM",
+        "CP2K_HPC_PW",
+        "CP2K_HPC_PW_HALF",
+        "CP2K_HPC_PW_RAY_XC",
+        "CP2K_HPC_PW_RSPW",
+        "CP2K_HPC_VDW",
+        "CP2K_HPC_XC",
         "CP2K_IMPLICIT_VACUUM",
-        "CP2K_MLIR_DIAG",
-        "CP2K_MLIR_GRID",
-        "CP2K_MLIR_MEM_STATS",
-        "CP2K_MLIR_OT_DM",
         "CP2K_OMP_TRACE",
         "CP2K_TBLITE_DEBUG_SKIP_SCF_DISPERSION",
         "CP2K_TBLITE_DEBUG_SKIP_SCF_DISPERSION_ENERGY",
@@ -222,14 +230,43 @@ RUNTIME_BACKEND_ENV_ALLOWLIST = frozenset(
     }
 )
 
+RUNTIME_BACKEND_PATH_ENV_VARS = frozenset(
+    {
+        "GAUXC_SKALA_CUDA_MODEL",
+        "GAUXC_SKALA_MODEL",
+    }
+)
+
+
+def _hash_runtime_path_value(raw_path: str) -> str:
+    """Digest a path-valued runtime control without recording or leaking the raw local path."""
+    path = Path(raw_path)
+    try:
+        if not path.exists():
+            return "<missing>"
+        if not path.is_file():
+            return "<unreadable>"
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return f"sha256:{digest.hexdigest()}"
+    except OSError:
+        return "<unreadable>"
+
 
 def collect_runtime_backend_env(merged_env: Dict[str, str]) -> Dict[str, str]:
     """Capture allowlisted CP2K runtime backend/perf controls without leaking paths."""
-    return {
-        k: merged_env[k]
-        for k in sorted(merged_env)
-        if k in RUNTIME_BACKEND_ENV_ALLOWLIST and merged_env[k] != ""
-    }
+    collected: Dict[str, str] = {}
+    for k in sorted(merged_env):
+        val = merged_env[k]
+        if k not in RUNTIME_BACKEND_ENV_ALLOWLIST or val == "":
+            continue
+        if k in RUNTIME_BACKEND_PATH_ENV_VARS:
+            collected[k] = _hash_runtime_path_value(val)
+        else:
+            collected[k] = val
+    return collected
 
 
 def _expand_cp2k_vars(token: str, vars_map: Dict[str, str]) -> str:

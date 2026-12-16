@@ -143,10 +143,10 @@ MODULE qs_scf
    USE qs_ot,                           ONLY: qs_ot_new_preconditioner
    USE qs_ot_scf,                       ONLY: ot_scf_init,&
                                               ot_scf_read_input
-   USE qs_ot_mlir,                      ONLY: ot_mlir_session_is_active,&
-                                              ot_mlir_session_set_active,&
-                                              ot_mlir_session_sync_preconds,&
-                                              ot_mlir_sync_to_dbcsr
+   USE qs_ot_hpc,                      ONLY: ot_hpc_session_is_active,&
+                                              ot_hpc_session_set_active,&
+                                              ot_hpc_session_sync_preconds,&
+                                              ot_hpc_sync_to_dbcsr
    USE qs_outer_scf,                    ONLY: outer_loop_gradient,&
                                               outer_loop_optimize,&
                                               outer_loop_purge_history,&
@@ -371,8 +371,8 @@ CONTAINS
       LOGICAL :: density_full_step, diis_step, do_kpoints, energy_only, exit_inner_loop, &
          exit_outer_loop, inner_loop_converged, internal_tblite_density_full_step, &
          internal_tblite_mixer, just_energy, outer_loop_converged, tblite_native_mixer
-      LOGICAL                                            :: mlir_ot_ok
-      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: mo_derivs_mlir
+      LOGICAL                                            :: hpc_ot_ok
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: mo_derivs_hpc
       REAL(KIND=dp)                                      :: t1, t2
       REAL(KIND=dp), DIMENSION(3)                        :: res_val_3
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -527,8 +527,8 @@ CONTAINS
              (.NOT. dft_control%qs_control%do_ls_scf) .AND. &
              (.NOT. dft_control%qs_control%xtb_control%do_tblite) .AND. &
              (scf_env%mixing_method <= 0)) THEN
-            CALL ot_mlir_session_sync_preconds(scf_env%qs_ot_env, mos, mlir_ot_ok)
-            CALL ot_mlir_session_set_active(scf_env%qs_ot_env(1), mlir_ot_ok)
+            CALL ot_hpc_session_sync_preconds(scf_env%qs_ot_env, mos, hpc_ot_ok)
+            CALL ot_hpc_session_set_active(scf_env%qs_ot_env(1), hpc_ot_ok)
          END IF
 
          scf_loop: DO
@@ -549,12 +549,12 @@ CONTAINS
 
             ! print 'heavy weight' or relatively expensive quantities
             IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
-               IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+               IF (ot_hpc_session_is_active(scf_env%qs_ot_env(1))) THEN
                   IF (BTEST(cp_print_key_should_output(logger%iter_info, &
                                                        scf_section, "PRINT%MO_ORTHONORMALITY"), cp_p_file) .OR. &
                       BTEST(cp_print_key_should_output(logger%iter_info, &
                                                        scf_section, "PRINT%MO_MAGNITUDE"), cp_p_file)) THEN
-                     CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos)
+                     CALL ot_hpc_sync_to_dbcsr(scf_env%qs_ot_env, mos)
                   END IF
                END IF
             END IF
@@ -581,10 +581,10 @@ CONTAINS
 
             ! Print requested MO information (can be computationally expensive with OT)
             IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
-               IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+               IF (ot_hpc_session_is_active(scf_env%qs_ot_env(1))) THEN
                   IF (BTEST(cp_print_key_should_output(logger%iter_info, &
                                                        dft_section, "PRINT%MO"), cp_p_file)) THEN
-                     CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos)
+                     CALL ot_hpc_sync_to_dbcsr(scf_env%qs_ot_env, mos)
                   END IF
                END IF
             END IF
@@ -649,11 +649,11 @@ CONTAINS
             ! is really the last SCF step
             IF (exit_inner_loop) THEN
                IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
-                  IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
-                     NULLIFY (mo_derivs_mlir)
-                     CALL get_qs_env(qs_env, mo_derivs=mo_derivs_mlir)
-                     CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos, mo_derivs_mlir)
-                     CALL ot_mlir_session_set_active(scf_env%qs_ot_env(1), .FALSE.)
+                  IF (ot_hpc_session_is_active(scf_env%qs_ot_env(1))) THEN
+                     NULLIFY (mo_derivs_hpc)
+                     CALL get_qs_env(qs_env, mo_derivs=mo_derivs_hpc)
+                     CALL ot_hpc_sync_to_dbcsr(scf_env%qs_ot_env, mos, mo_derivs_hpc)
+                     CALL ot_hpc_session_set_active(scf_env%qs_ot_env(1), .FALSE.)
                   END IF
                END IF
 
@@ -698,12 +698,12 @@ CONTAINS
                ELSE IF (scf_env%method == ot_method_nr) THEN
                   ! With OT: provide the Kohn-Sham matrix for the calculation of the MO eigenvalues
                   IF (ASSOCIATED(scf_env%qs_ot_env)) THEN
-                     IF (ot_mlir_session_is_active(scf_env%qs_ot_env(1))) THEN
+                     IF (ot_hpc_session_is_active(scf_env%qs_ot_env(1))) THEN
                         IF (BTEST(cp_print_key_should_output(logger%iter_info, &
                                                              dft_section, "SCF%PRINT%RESTART_HISTORY"), cp_p_file) .OR. &
                             BTEST(cp_print_key_should_output(logger%iter_info, &
                                                              dft_section, "SCF%PRINT%RESTART"), cp_p_file)) THEN
-                           CALL ot_mlir_sync_to_dbcsr(scf_env%qs_ot_env, mos)
+                           CALL ot_hpc_sync_to_dbcsr(scf_env%qs_ot_env, mos)
                         END IF
                      END IF
                   END IF

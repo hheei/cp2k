@@ -56,7 +56,7 @@ MODULE preconditioner_types
       REAL(KIND=dp), DIMENSION(:), POINTER :: occ_evals => NULL(), full_evals => NULL()
       REAL(KIND=dp) :: energy_gap = -1.0_dp
       REAL(KIND=dp) :: condition_num = -1.0_dp
-      TYPE(C_PTR) :: mlir_ot_precond = C_NULL_PTR
+      TYPE(C_PTR) :: hpc_ot_precond = C_NULL_PTR
    END TYPE preconditioner_type
 
 ! **************************************************************************************************
@@ -65,10 +65,10 @@ MODULE preconditioner_types
    END TYPE preconditioner_p_type
 
    INTERFACE
-      SUBROUTINE cp2k_mlir_ot_precond_destroy(handle) BIND(C, name="cp2k_mlir_ot_precond_destroy")
+      SUBROUTINE cp2k_hpc_ot_precond_destroy(handle) BIND(C, name="cp2k_hpc_ot_precond_destroy")
          IMPORT :: C_PTR
          TYPE(C_PTR), INTENT(INOUT) :: handle
-      END SUBROUTINE cp2k_mlir_ot_precond_destroy
+      END SUBROUTINE cp2k_hpc_ot_precond_destroy
    END INTERFACE
 
 CONTAINS
@@ -114,7 +114,7 @@ CONTAINS
       ! avoid filtering if the information is not available
       preconditioner_env%condition_num = -1.0_dp
       preconditioner_env%ihistory = 0
-      preconditioner_env%mlir_ot_precond = C_NULL_PTR
+      preconditioner_env%hpc_ot_precond = C_NULL_PTR
 
       CALL preconditioner_env%para_env%retain()
       CALL preconditioner_env%ctxt%retain()
@@ -166,8 +166,8 @@ CONTAINS
          END DO
          DEALLOCATE (preconditioner_env%inverse_history)
       END IF
-      IF (C_ASSOCIATED(preconditioner_env%mlir_ot_precond)) THEN
-         CALL cp2k_mlir_ot_precond_destroy(preconditioner_env%mlir_ot_precond)
+      IF (C_ASSOCIATED(preconditioner_env%hpc_ot_precond)) THEN
+         CALL cp2k_hpc_ot_precond_destroy(preconditioner_env%hpc_ot_precond)
       END IF
       CALL mp_para_env_release(preconditioner_env%para_env)
       CALL cp_blacs_env_release(preconditioner_env%ctxt)

@@ -18,7 +18,7 @@ constexpr int64_t kPbeOmpMin = 2048;
 
 extern "C" {
 
-void cp2k_mlir_xc_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho,
+void cp2k_hpc_xc_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho,
                           double kappa, double beta, double mu, double scale_ex,
                           double scale_ec, const double *rho,
                           const double *norm_drho, double *e_0, double *e_rho,
@@ -44,7 +44,7 @@ void cp2k_mlir_xc_pbe_lda(int64_t n, int32_t grad_deriv, double eps_rho,
   });
 }
 
-void cp2k_mlir_xc_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho,
+void cp2k_hpc_xc_pbe_lsd(int64_t n, int32_t grad_deriv, double eps_rho,
                           double kappa, double beta, double mu, double scale_ex,
                           double scale_ec, const double *rhoa,
                           const double *rhob, const double *norm_drho,

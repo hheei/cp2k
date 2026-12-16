@@ -109,30 +109,30 @@ MODULE xc
                                       "which are not implemented. Use a native CP2K XC functional or disable the coupled XC kernel."
 
    INTERFACE
-      SUBROUTINE cp2k_mlir_xc_post_div_scale_rks(n, drho_cutoff, dt, nt, dx, dy, dz) &
-         BIND(C, name="cp2k_mlir_xc_post_div_scale_rks")
+      SUBROUTINE cp2k_hpc_xc_post_div_scale_rks(n, drho_cutoff, dt, nt, dx, dy, dz) &
+         BIND(C, name="cp2k_hpc_xc_post_div_scale_rks")
          IMPORT :: C_DOUBLE, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), VALUE                         :: drho_cutoff
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: dt, nt
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: dx, dy, dz
-      END SUBROUTINE cp2k_mlir_xc_post_div_scale_rks
-      SUBROUTINE cp2k_mlir_xc_vdw_rks_fxc(n, drho_cutoff, nt, dt) &
-         BIND(C, name="cp2k_mlir_xc_vdw_rks_fxc")
+      END SUBROUTINE cp2k_hpc_xc_post_div_scale_rks
+      SUBROUTINE cp2k_hpc_xc_vdw_rks_fxc(n, drho_cutoff, nt, dt) &
+         BIND(C, name="cp2k_hpc_xc_vdw_rks_fxc")
          IMPORT :: C_DOUBLE, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), VALUE                         :: drho_cutoff
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: nt
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: dt
-      END SUBROUTINE cp2k_mlir_xc_vdw_rks_fxc
-      SUBROUTINE cp2k_mlir_xc_vdw_uks_flux(n, drho_cutoff, da, na, db, nb, ax, ay, az, bx, by, bz) &
-         BIND(C, name="cp2k_mlir_xc_vdw_uks_flux")
+      END SUBROUTINE cp2k_hpc_xc_vdw_rks_fxc
+      SUBROUTINE cp2k_hpc_xc_vdw_uks_flux(n, drho_cutoff, da, na, db, nb, ax, ay, az, bx, by, bz) &
+         BIND(C, name="cp2k_hpc_xc_vdw_uks_flux")
          IMPORT :: C_DOUBLE, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), VALUE                         :: drho_cutoff
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: da, na, db, nb
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: ax, ay, az, bx, by, bz
-      END SUBROUTINE cp2k_mlir_xc_vdw_uks_flux
+      END SUBROUTINE cp2k_hpc_xc_vdw_uks_flux
 #if defined(__LIBXC)
       FUNCTION cp2k_libxc_fused_optb86b_pw92_available(is_pol) RESULT(res) &
          BIND(C, name="cp2k_libxc_fused_optb86b_pw92_available")
@@ -607,7 +607,7 @@ CONTAINS
                                                             has_tau, lsd, use_virial, has_gradient, &
                                                             has_derivs, has_rho, dealloc_pw_to_deriv_rho, &
                                                             negated, my_gs_vxc, pair_div, fused_scale
-      LOGICAL                                            :: do_xc_vdw_fuse, mlir_xc_on, &
+      LOGICAL                                            :: do_xc_vdw_fuse, hpc_xc_on, &
                                                             rks_div_done, rks_fused_done, &
                                                             skip_div_norm, uks_fused_done
       REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :, :), &
@@ -665,13 +665,13 @@ CONTAINS
       npoints = (bo(2, 1) - bo(1, 1) + 1)*(bo(2, 2) - bo(1, 2) + 1)*(bo(2, 3) - bo(1, 3) + 1)
 
       ! calculate the potential derivatives
-      mlir_xc_on = .TRUE.
+      hpc_xc_on = .TRUE.
 #if defined(__LIBXC)
       CALL section_vals_val_get(xc_section, "XC_GRID%XC_DERIV", i_val=xc_deriv_method_id)
       CALL section_vals_val_get(xc_section, "XC_GRID%XC_SMOOTH_RHO", i_val=xc_rho_smooth_id)
       CALL section_vals_val_get(xc_section, "DENSITY_SMOOTH_CUTOFF_RANGE", &
                                 r_val=density_smooth_cut_range)
-      can_fused_optb86b_pw92 = mlir_xc_on .AND. my_gs_vxc .AND. &
+      can_fused_optb86b_pw92 = hpc_xc_on .AND. my_gs_vxc .AND. &
                                (.NOT. use_virial) .AND. (.NOT. ASSOCIATED(weights)) .AND. &
                                (.NOT. PRESENT(exc_r)) .AND. &
                                (xc_deriv_method_id == xc_deriv_pw) .AND. &
@@ -883,7 +883,7 @@ CONTAINS
          RETURN
       END IF
 #endif
-      skip_div_norm = mlir_xc_on .AND. (.NOT. use_virial) .AND. (.NOT. ASSOCIATED(weights))
+      skip_div_norm = hpc_xc_on .AND. (.NOT. use_virial) .AND. (.NOT. ASSOCIATED(weights))
       uks_fused_done = .FALSE.
       rks_fused_done = .FALSE.
       rks_div_done = .FALSE.
@@ -997,7 +997,7 @@ CONTAINS
              ((.NOT. ASSOCIATED(deriv_t)) .OR. ASSOCIATED(norm_drho))) THEN
             IF (do_xc_vdw_fuse .AND. rho_set%owns%drho_spin) THEN
                IF (npoints > 0) THEN
-                  CALL cp2k_mlir_xc_vdw_uks_flux( &
+                  CALL cp2k_hpc_xc_vdw_uks_flux( &
                      INT(npoints, KIND=C_INT64_T), drho_cutoff, &
                      deriv_a%deriv_data, norm_drhoa_ptr, deriv_b%deriv_data, norm_drhob_ptr, &
                      drhoa_set(1)%array, drhoa_set(2)%array, drhoa_set(3)%array, &
@@ -1005,7 +1005,7 @@ CONTAINS
                END IF
                IF (ASSOCIATED(deriv_t)) THEN
                   IF (npoints > 0) THEN
-                     CALL cp2k_mlir_xc_vdw_rks_fxc( &
+                     CALL cp2k_hpc_xc_vdw_rks_fxc( &
                         INT(npoints, KIND=C_INT64_T), drho_cutoff, &
                         norm_drho, deriv_t%deriv_data)
                   END IF
@@ -1069,7 +1069,7 @@ CONTAINS
          IF (ASSOCIATED(deriv_t) .AND. ASSOCIATED(norm_drho) .AND. ASSOCIATED(drho_set(1)%array)) THEN
             IF (do_xc_vdw_fuse) THEN
                IF (npoints > 0) THEN
-                  CALL cp2k_mlir_xc_vdw_rks_fxc( &
+                  CALL cp2k_hpc_xc_vdw_rks_fxc( &
                      INT(npoints, KIND=C_INT64_T), drho_cutoff, &
                      norm_drho, deriv_t%deriv_data)
                END IF
@@ -1107,7 +1107,7 @@ CONTAINS
                ELSE
                   CALL xc_rho_set_recover_pw(rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_rho, drho=pw_to_deriv_rho)
                   IF (npoints > 0) THEN
-                     CALL cp2k_mlir_xc_post_div_scale_rks( &
+                     CALL cp2k_hpc_xc_post_div_scale_rks( &
                         INT(npoints, KIND=C_INT64_T), drho_cutoff, &
                         deriv_t%deriv_data, norm_drho, &
                         pw_to_deriv_rho(1)%array, pw_to_deriv_rho(2)%array, pw_to_deriv_rho(3)%array)

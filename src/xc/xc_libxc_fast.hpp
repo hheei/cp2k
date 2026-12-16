@@ -5,7 +5,7 @@
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
 /*  Pure C++20 LibXC Fast-Path (PW92 + optB86b) & Shared PW92 Building Blocks */
-/*  Matches mlir/schedule-library/generators/gen_xc_payloads.py to <1e-15.    */
+/*  Matches LibXC 7.0.0 reference evaluations to <1e-15 on interior domain.  */
 /*----------------------------------------------------------------------------*/
 #ifndef CP2K_XC_LIBXC_FAST_HPP
 #define CP2K_XC_LIBXC_FAST_HPP

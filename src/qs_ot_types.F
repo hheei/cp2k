@@ -204,14 +204,14 @@ MODULE qs_ot_types
       REAL(KIND=dp), POINTER, DIMENSION(:) :: ener_gx_old => NULL()
       REAL(KIND=dp), POINTER, DIMENSION(:, :) :: ener_h_e => NULL()
       REAL(KIND=dp), POINTER, DIMENSION(:, :) :: ener_h_x => NULL()
-      TYPE(C_PTR) :: mlir_ot_session = C_NULL_PTR
+      TYPE(C_PTR) :: hpc_ot_session = C_NULL_PTR
    END TYPE qs_ot_type
 
    INTERFACE
-      SUBROUTINE cp2k_mlir_ot_session_destroy(session) BIND(C, name="cp2k_mlir_ot_session_destroy")
+      SUBROUTINE cp2k_hpc_ot_session_destroy(session) BIND(C, name="cp2k_hpc_ot_session_destroy")
          IMPORT :: C_PTR
          TYPE(C_PTR), INTENT(INOUT) :: session
-      END SUBROUTINE cp2k_mlir_ot_session_destroy
+      END SUBROUTINE cp2k_hpc_ot_session_destroy
    END INTERFACE
 
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_ot_types'
@@ -735,8 +735,8 @@ CONTAINS
             DEALLOCATE (qs_ot_env%ener_gx_old)
          END IF
       END IF
-      IF (C_ASSOCIATED(qs_ot_env%mlir_ot_session)) THEN
-         CALL cp2k_mlir_ot_session_destroy(qs_ot_env%mlir_ot_session)
+      IF (C_ASSOCIATED(qs_ot_env%hpc_ot_session)) THEN
+         CALL cp2k_hpc_ot_session_destroy(qs_ot_env%hpc_ot_session)
       END IF
 
    END SUBROUTINE qs_ot_destroy

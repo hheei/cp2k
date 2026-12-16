@@ -53,7 +53,7 @@ MODULE preconditioner
    USE qs_mo_types,                     ONLY: get_mo_set,&
                                               mo_set_type,&
                                               set_mo_set
-   USE qs_ot_mlir,                      ONLY: ot_mlir_precond_invalidate
+   USE qs_ot_hpc,                      ONLY: ot_hpc_precond_invalidate
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -223,12 +223,12 @@ CONTAINS
       IF (my_convert_precond_to_dbcsr) THEN
          CALL transfer_fm_to_dbcsr(preconditioner_env%fm, preconditioner_env%dbcsr_matrix, matrix_h)
          IF (my_solver_type /= ot_precond_solver_update) THEN
-            CALL ot_mlir_precond_invalidate(preconditioner_env)
+            CALL ot_hpc_precond_invalidate(preconditioner_env)
          END IF
       ELSE
          CALL transfer_dbcsr_to_fm(preconditioner_env%dbcsr_matrix, preconditioner_env%fm, &
                                    preconditioner_env%para_env, preconditioner_env%ctxt)
-         CALL ot_mlir_precond_invalidate(preconditioner_env)
+         CALL ot_hpc_precond_invalidate(preconditioner_env)
       END IF
 
       DEALLOCATE (eigenvalues_ot)

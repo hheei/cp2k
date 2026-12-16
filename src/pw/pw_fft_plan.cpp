@@ -361,7 +361,7 @@ void PwPlanRegistry::clear() {
     const PwPlan &p = plans_[i];
     if (p.lease.pin_count > 0 || p.lease.leased) {
       std::fprintf(stderr,
-                   "[CP2K-MLIR-PW] FATAL: cp2k_mlir_pw_finalize() called with "
+                   "[CP2K-HPC-PW] FATAL: cp2k_hpc_pw_finalize() called with "
                    "active pin/lease on slot %d (pin_count=%d buf_leased=%d "
                    "pool_pinned=%d)\n",
                    i, p.lease.pin_count, p.lease.leased ? 1 : 0,

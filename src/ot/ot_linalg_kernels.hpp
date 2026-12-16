@@ -4,7 +4,7 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  OT Subsystem — BLAS/LAPACK & External AOT MLIR Vector Kernel Adapters     */
+/*  OT Subsystem — BLAS/LAPACK & Pure C++20 Vector Kernel Adapters            */
 /*----------------------------------------------------------------------------*/
 #ifndef OT_LINALG_KERNELS_HPP
 #define OT_LINALG_KERNELS_HPP
@@ -67,7 +67,7 @@ inline double local_dot(size_t n, const double *a, const double *b) noexcept {
 }
 
 /*----------------------------------------------------------------------------*/
-/* Portable FP64 streaming kernels (auto-vectorized; no MLIR payload).        */
+/* Portable FP64 streaming kernels (auto-vectorized C++20).                  */
 /* Dot partials use 8 FMA lane accumulators + a fixed halving tree, then an   */
 /* FMA scalar tail, so results are deterministic for a fixed thread count.    */
 /* `y_in`/`y_out` (and `d_in`/`d_out`) may alias exactly (in-place update):   */
@@ -311,7 +311,7 @@ inline constexpr std::array<double, 10> kOtSincfSeriesCoeffs = []() consteval {
 }
 
 /* Vectorizable zero-libm row kernel evaluating cosp_b(i, j) and sinp_b(i, j)
- * matching mlir/schedule-library/generators/gen_ot_payloads.py (`ot_p2m_b_row`).
+ * matching reference sincf polynomial evaluation (`ot_p2m_b_row`).
  * All branch denominators use select_bits guards so equal eigenvalues, zeros,
  * and SIMD masked/padded lanes never evaluate a zero division. */
 inline void ot_p2m_b_row(int64_t n, double si, double sinc_i, double sh_i,
@@ -373,7 +373,7 @@ inline void ot_p2m_b_row(int64_t n, double si, double sinc_i, double sh_i,
 
 /* cos/sin b-matrices for columns [j0, j1). Allocation-free: work must hold
  * >= 4*k doubles (caller-owned, e.g. preallocated session scratch). */
-inline void eval_p2m_b_matrices_mlir(int k, int j0, int j1, const double *evals,
+inline void eval_p2m_b_matrices_hpc(int k, int j0, int j1, const double *evals,
                                      double *cosp_b, double *sinp_b,
                                      double *work) noexcept {
   const int nj = j1 - j0;

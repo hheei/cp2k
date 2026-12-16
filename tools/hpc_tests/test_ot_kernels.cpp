@@ -3,7 +3,7 @@
 /*    1. Portable C++ streaming helpers in `src/ot/ot_linalg_kernels.hpp`:    */
 /*       axpy, scale_dot, cg_dx_dot, diag_combine_b, diis_comb_dot (m=1..8),  */
 /*       incl. in-place aliasing, NaN-poisoned outputs and OpenMP sizes       */
-/*    2. MLIR `ot_kernels`: zero-libm ot_p2m_b_row across all 3 qs_ot_sincf   */
+/*    2. C++20 `ot_linalg_kernels`: zero-libm ot_p2m_b_row across all 3 qs_ot_sincf   */
 /*       branches, plus zero FE_DIVBYZERO / FE_INVALID on equal eigenvalues,  */
 /*       all-zero spectra and padded tail lanes (n = 1, 63, 64, 65)           */
 /*----------------------------------------------------------------------------*/

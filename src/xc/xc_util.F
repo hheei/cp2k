@@ -28,10 +28,10 @@ MODULE xc_util
                          pw_derive, &
                          pw_derive_axpy, &
                          pw_laplace, &
-                         pw_mlir_xc_div_rks, &
-                         pw_mlir_xc_div_spin_paired, &
-                         pw_mlir_xc_grad_rks, &
-                         pw_mlir_xc_grad_spin_paired, &
+                         pw_hpc_xc_div_rks, &
+                         pw_hpc_xc_div_spin_paired, &
+                         pw_hpc_xc_grad_rks, &
+                         pw_hpc_xc_grad_spin_paired, &
                          pw_transfer, &
                          pw_zero
    USE pw_pool_types, ONLY: pw_pool_type
@@ -98,9 +98,9 @@ MODULE xc_util
             INTENT(INOUT)                                   :: z_out
          INTEGER(KIND=C_INT), VALUE                         :: accum
       END SUBROUTINE cp2k_ig_mul_ortho_dp
-      SUBROUTINE cp2k_mlir_xc_post_div_pack_lsd(n, is_first, has_tot, drho_cutoff, &
+      SUBROUTINE cp2k_hpc_xc_post_div_pack_lsd(n, is_first, has_tot, drho_cutoff, &
                                                 da, na, db, nb, dt, nt, dra, drb, tmp_c) &
-         BIND(C, name="cp2k_mlir_xc_post_div_pack_lsd")
+         BIND(C, name="cp2k_hpc_xc_post_div_pack_lsd")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          INTEGER(KIND=C_INT), VALUE                         :: is_first, has_tot
@@ -109,9 +109,9 @@ MODULE xc_util
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: na, nb, nt, dra, drb
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(OUT)                                     :: tmp_c
-      END SUBROUTINE cp2k_mlir_xc_post_div_pack_lsd
-      SUBROUTINE cp2k_mlir_xc_ig_mul_ortho(ng, dir0, b_dir, nyq, g_hat, z_in, z_out, accum) &
-         BIND(C, name="cp2k_mlir_xc_ig_mul_ortho")
+      END SUBROUTINE cp2k_hpc_xc_post_div_pack_lsd
+      SUBROUTINE cp2k_hpc_xc_ig_mul_ortho(ng, dir0, b_dir, nyq, g_hat, z_in, z_out, accum) &
+         BIND(C, name="cp2k_hpc_xc_ig_mul_ortho")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: ng
          INTEGER(KIND=C_INT), VALUE                         :: dir0, nyq, accum
@@ -121,7 +121,7 @@ MODULE xc_util
             INTENT(IN)                                      :: z_in
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: z_out
-      END SUBROUTINE cp2k_mlir_xc_ig_mul_ortho
+      END SUBROUTINE cp2k_hpc_xc_ig_mul_ortho
    END INTERFACE
 
    INTERFACE xc_pw_derive
@@ -404,7 +404,7 @@ CONTAINS
       INTEGER                                            :: handle, idir, ng
       INTEGER(KIND=int_8)                                :: npts
       INTEGER, DIMENSION(3)                              :: nyq
-      LOGICAL                                            :: use_mlir_ig
+      LOGICAL                                            :: use_hpc_ig
       REAL(KIND=dp)                                      :: b1, b2, b3
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
       TYPE(pw_c1d_gs_type)                               :: z_g
@@ -424,7 +424,7 @@ CONTAINS
       IF (pw_grid%orthorhombic .AND. &
           (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
            ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)) THEN
-         IF (pw_mlir_xc_grad_spin_paired(pw_grid, rho_ra, rho_rb, &
+         IF (pw_hpc_xc_grad_spin_paired(pw_grid, rho_ra, rho_rb, &
                                          [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
                                          nyq, drho_a, drho_b, rho_ga=rho_ga, rho_gb=rho_gb)) THEN
             CALL timestop(handle)
@@ -446,14 +446,14 @@ CONTAINS
 
       CALL pw_transfer(tmp_c, z_g)
 
-      use_mlir_ig = pw_grid%orthorhombic .AND. &
+      use_hpc_ig = pw_grid%orthorhombic .AND. &
                     (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
                      ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)
 
       DO idir = 1, 3
          IF (pw_grid%orthorhombic) THEN
-            IF (use_mlir_ig .AND. ng > 0) THEN
-               CALL cp2k_mlir_xc_ig_mul_ortho(INT(ng, KIND=C_INT64_T), INT(idir - 1, KIND=C_INT), &
+            IF (use_hpc_ig .AND. ng > 0) THEN
+               CALL cp2k_hpc_xc_ig_mul_ortho(INT(ng, KIND=C_INT64_T), INT(idir - 1, KIND=C_INT), &
                                               twopi*h_inv(idir, idir), INT(nyq(idir), KIND=C_INT), &
                                               pw_grid%g_hat, z_g%array, tmp_g%array, 0_C_INT)
             ELSE IF (ALLOCATED(pw_grid%g_nyq)) THEN
@@ -515,7 +515,7 @@ CONTAINS
       INTEGER(KIND=int_8)                                :: npts
       INTEGER, DIMENSION(3)                              :: nyq
       LOGICAL                                            :: has_scale
-      LOGICAL                                            :: mlir_on, use_mlir_ig
+      LOGICAL                                            :: hpc_on, use_hpc_ig
       REAL(KIND=dp)                                      :: b1, b2, b3, sa, sb
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
       TYPE(pw_c3d_rs_type)                               :: tmp_c
@@ -540,7 +540,7 @@ CONTAINS
           (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
            ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)) THEN
          IF (has_scale) THEN
-            IF (pw_mlir_xc_div_spin_paired(pw_grid, 1, &
+            IF (pw_hpc_xc_div_spin_paired(pw_grid, 1, &
                                            [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
                                            nyq, pw_a(1)%array, pw_a(2)%array, pw_a(3)%array, &
                                            pw_b(1)%array, pw_b(2)%array, pw_b(3)%array, &
@@ -550,7 +550,7 @@ CONTAINS
                RETURN
             END IF
          ELSE
-            IF (pw_mlir_xc_div_spin_paired(pw_grid, 0, &
+            IF (pw_hpc_xc_div_spin_paired(pw_grid, 0, &
                                            [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
                                            nyq, pw_a(1)%array, pw_a(2)%array, pw_a(3)%array, &
                                            pw_b(1)%array, pw_b(2)%array, pw_b(3)%array, &
@@ -562,11 +562,11 @@ CONTAINS
       END IF
 
       CALL pw_pool%create_pw(tmp_c)
-      mlir_on = .TRUE.
-      use_mlir_ig = mlir_on .AND. pw_grid%orthorhombic .AND. &
+      hpc_on = .TRUE.
+      use_hpc_ig = hpc_on .AND. pw_grid%orthorhombic .AND. &
                     (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
                      ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)
-      IF (.NOT. mlir_on) CALL pw_zero(vxc_g)
+      IF (.NOT. hpc_on) CALL pw_zero(vxc_g)
       npts = SIZE(tmp_c%array, KIND=int_8)
       IF (has_scale) THEN
          CPASSERT(SIZE(scale_a, KIND=int_8) == npts)
@@ -594,22 +594,22 @@ CONTAINS
          CALL pw_transfer(tmp_c, tmp_g)
 
          IF (pw_grid%orthorhombic) THEN
-            IF (use_mlir_ig .AND. ng > 0) THEN
-               CALL cp2k_mlir_xc_ig_mul_ortho(INT(ng, KIND=C_INT64_T), INT(idir - 1, KIND=C_INT), &
+            IF (use_hpc_ig .AND. ng > 0) THEN
+               CALL cp2k_hpc_xc_ig_mul_ortho(INT(ng, KIND=C_INT64_T), INT(idir - 1, KIND=C_INT), &
                                               twopi*h_inv(idir, idir), INT(nyq(idir), KIND=C_INT), &
                                               pw_grid%g_hat, tmp_g%array, vxc_g%array, &
                                               MERGE(1_C_INT, 0_C_INT, idir > 1))
             ELSE IF (ALLOCATED(pw_grid%g_nyq)) THEN
                CALL xc_ig_mul_ortho_cached(ng, pw_grid%g_nyq(:, idir), &
-                                           tmp_g%array, vxc_g%array, (.NOT. mlir_on) .OR. (idir > 1))
+                                           tmp_g%array, vxc_g%array, (.NOT. hpc_on) .OR. (idir > 1))
             ELSE
                CALL xc_ig_mul_ortho(ng, idir, nyq(idir), pw_grid%g_hat, pw_grid%g, &
-                                    tmp_g%array, vxc_g%array, (.NOT. mlir_on) .OR. (idir > 1))
+                                    tmp_g%array, vxc_g%array, (.NOT. hpc_on) .OR. (idir > 1))
             END IF
          ELSE
             b1 = twopi*h_inv(1, idir); b2 = twopi*h_inv(2, idir); b3 = twopi*h_inv(3, idir)
             CALL xc_ig_mul_oblique(ng, idir, nyq, b1, b2, b3, pw_grid%g_hat, pw_grid%g, &
-                                   tmp_g%array, vxc_g%array, (.NOT. mlir_on) .OR. (idir > 1))
+                                   tmp_g%array, vxc_g%array, (.NOT. hpc_on) .OR. (idir > 1))
          END IF
       END DO
 
@@ -630,7 +630,7 @@ CONTAINS
    END SUBROUTINE xc_pw_divergence_spin_paired
 
 ! **************************************************************************************************
-!> \brief Fused MLIR post-LibXC normalization + multiply + complex pack + spin-paired PW divergence.
+!> \brief Fused C++20 post-LibXC normalization + multiply + complex pack + spin-paired PW divergence.
 !>        Eliminates divide_by_norm_drho, pw_to_deriv_rho (3 grids), xc_mul_deriv, pw_axpy,
 !>        standalone xc_pack_r2c_pair, dead pw_zero(vxc_g), and g_vec loads.
 !> \param has_tot true when deriv_norm_drho is also present (e.g. PBE/BLYP)
@@ -667,7 +667,7 @@ CONTAINS
       INTEGER                                            :: handle, idir, ng
       INTEGER(KIND=int_8)                                :: npts
       INTEGER, DIMENSION(3)                              :: nyq
-      LOGICAL                                            :: use_mlir_ig
+      LOGICAL                                            :: use_hpc_ig
       REAL(KIND=dp)                                      :: b1, b2, b3
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
       TYPE(pw_c3d_rs_type)                               :: tmp_c
@@ -683,12 +683,12 @@ CONTAINS
 
       CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
       ng = SIZE(vxc_g%array)
-      use_mlir_ig = pw_grid%orthorhombic .AND. &
+      use_hpc_ig = pw_grid%orthorhombic .AND. &
                     (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
                      ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp)
 
-      IF (use_mlir_ig) THEN
-         IF (pw_mlir_xc_div_spin_paired(pw_grid, 2, &
+      IF (use_hpc_ig) THEN
+         IF (pw_hpc_xc_div_spin_paired(pw_grid, 2, &
                                         [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
                                         nyq, drhoa(1)%array, drhoa(2)%array, drhoa(3)%array, &
                                         drhob(1)%array, drhob(2)%array, drhob(3)%array, &
@@ -707,7 +707,7 @@ CONTAINS
          IF (npts > 0_int_8) THEN
             CPASSERT(SIZE(drhoa(idir)%array, KIND=int_8) == npts)
             CPASSERT(SIZE(drhob(idir)%array, KIND=int_8) == npts)
-            CALL cp2k_mlir_xc_post_div_pack_lsd( &
+            CALL cp2k_hpc_xc_post_div_pack_lsd( &
                INT(npts, KIND=C_INT64_T), MERGE(1_C_INT, 0_C_INT, idir == 1), &
                MERGE(1_C_INT, 0_C_INT, has_tot), drho_cutoff, &
                da, na, db, nb, dt, nt, drhoa(idir)%array, drhob(idir)%array, tmp_c%array)
@@ -716,8 +716,8 @@ CONTAINS
          CALL pw_transfer(tmp_c, tmp_g)
 
          IF (pw_grid%orthorhombic) THEN
-            IF (use_mlir_ig .AND. ng > 0) THEN
-               CALL cp2k_mlir_xc_ig_mul_ortho(INT(ng, KIND=C_INT64_T), INT(idir - 1, KIND=C_INT), &
+            IF (use_hpc_ig .AND. ng > 0) THEN
+               CALL cp2k_hpc_xc_ig_mul_ortho(INT(ng, KIND=C_INT64_T), INT(idir - 1, KIND=C_INT), &
                                               twopi*h_inv(idir, idir), INT(nyq(idir), KIND=C_INT), &
                                               pw_grid%g_hat, tmp_g%array, vxc_g%array, &
                                               MERGE(1_C_INT, 0_C_INT, idir > 1))
@@ -776,17 +776,17 @@ CONTAINS
       has_rho_g = ASSOCIATED(rho_g%pw_grid, pw_grid)
       IF (PRESENT(norm_drho)) THEN
          IF (PRESENT(drho_tot)) THEN
-            done = pw_mlir_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, &
+            done = pw_hpc_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, &
                                        [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
                                        nyq, drho, norm_drho=norm_drho, has_tot=.TRUE., &
                                        tx=drho_tot(:, 1), ty=drho_tot(:, 2), tz=drho_tot(:, 3))
          ELSE
-            done = pw_mlir_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, &
+            done = pw_hpc_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, &
                                        [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
                                        nyq, drho, norm_drho=norm_drho, has_tot=.FALSE.)
          END IF
       ELSE
-         done = pw_mlir_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, &
+         done = pw_hpc_xc_grad_rks(pw_grid, rho_r, rho_g, has_rho_g, &
                                     [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
                                     nyq, drho)
       END IF
@@ -816,7 +816,7 @@ CONTAINS
       IF (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
           ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) /= 0.0_dp) RETURN
 
-      done = pw_mlir_xc_div_rks(pw_grid, 1, &
+      done = pw_hpc_xc_div_rks(pw_grid, 1, &
                                 [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
                                 nyq, drho(1)%array, drho(2)%array, drho(3)%array, &
                                 vxc_r, drho_cutoff=drho_cutoff, dt=dt, nt=nt)
@@ -986,7 +986,7 @@ CONTAINS
             CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
             IF (ABS(h_inv(1, 2)) + ABS(h_inv(1, 3)) + ABS(h_inv(2, 1)) + &
                 ABS(h_inv(2, 3)) + ABS(h_inv(3, 1)) + ABS(h_inv(3, 2)) == 0.0_dp) THEN
-               IF (pw_mlir_xc_div_rks(pw_grid, 0, &
+               IF (pw_hpc_xc_div_rks(pw_grid, 0, &
                                       [twopi*h_inv(1, 1), twopi*h_inv(2, 2), twopi*h_inv(3, 3)], &
                                       nyq, pw_to_deriv(1)%array, pw_to_deriv(2)%array, &
                                       pw_to_deriv(3)%array, vxc_r)) THEN

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Public ABI & installation integrity smoke test for CP2K (including CP2K_USE_MLIR=ON).
+# Public ABI & installation integrity smoke test for CP2K.
 # Verifies:
 #   1. cmake --install populates bin/, lib*/, include/cp2k/, cmake/cp2k/, pkgconfig/, data/
 #   2. Installed cp2k.<ext> executes outside the build tree with installed data/
-#   3. pkg-config libcp2k compiles and runs an external C client against libcp2k
-#   4. find_package(cp2k REQUIRED) configures, links cp2k::cp2k, and runs the C client
-#   5. MLIR-enabled installations include MLIR runtime/kernel symbols cleanly
+#   3. Installed libcp2k keeps internal C++20 HPC headers and symbols hidden from public ABI
+#   4. pkg-config libcp2k compiles and runs an external C client against libcp2k
+#   5. find_package(cp2k REQUIRED) configures, links cp2k::cp2k, and runs the C client
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -76,34 +76,19 @@ export LD_LIBRARY_PATH="$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 VER_OUT="$(cd "$STAGE_DIR" && "$CP2K_BIN" --version)"
 echo "$VER_OUT" | grep -q "CP2K version"
 
-MLIR_ON=1
-echo "$VER_OUT" | grep -qw "mlir" || {
-  echo "ERROR: Installed binary --version lacks mandatory 'mlir' flag!" >&2
-  exit 1
-}
-
-echo "=== [3/5] Verify MLIR ABI hygiene in installed libcp2k ==="
+echo "=== [3/5] Verify HPC ABI hygiene in installed libcp2k ==="
 LIBCP2K_SO="$(find "$LIBDIR" -maxdepth 1 -name 'libcp2k.so*' -o -name 'libcp2k.a' | head -n 1)"
 test -n "$LIBCP2K_SO"
-if [[ "$MLIR_ON" -eq 1 ]]; then
-  if find "$PREFIX/include" -name 'cp2k_mlir*' | grep -q .; then
-    echo "ERROR: Internal MLIR headers must not be installed under $PREFIX/include" >&2
+if find "$PREFIX/include" \( -name 'cp2k_hpc*' -o -name 'cp2k_simd_math*' \) | grep -q .; then
+  echo "ERROR: Internal HPC headers must not be installed under $PREFIX/include" >&2
+  exit 1
+fi
+if command -v nm >/dev/null 2>&1 && [[ "$LIBCP2K_SO" == *.so* ]]; then
+  NM_SYMS="$(nm -D --defined-only "$LIBCP2K_SO")"
+  if grep -Eq ' (cp2k_hpc_|grid_cpu_|vdw_q0_dyn|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS"; then
+    echo "ERROR: Installed $LIBCP2K_SO leaks internal HPC symbols into public dynamic ABI!" >&2
+    grep -E ' (cp2k_hpc_|grid_cpu_|vdw_q0_dyn|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS" | head -n 10 >&2
     exit 1
-  fi
-  if command -v nm >/dev/null 2>&1; then
-    if [[ "$LIBCP2K_SO" == *.so* ]]; then
-      NM_SYMS="$(nm -D --defined-only "$LIBCP2K_SO")"
-      if grep -Eq ' (cp2k_mlir_|mlir_grid_|vdw_q0_dyn|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS"; then
-        echo "ERROR: Installed $LIBCP2K_SO leaks internal MLIR symbols into public dynamic ABI!" >&2
-        grep -E ' (cp2k_mlir_|mlir_grid_|vdw_q0_dyn|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS" | head -n 10 >&2
-        exit 1
-      fi
-    else
-      test -f "$LIBDIR/libcp2k_mlir.a" || {
-        echo "ERROR: Static install missing $LIBDIR/libcp2k_mlir.a" >&2
-        exit 1
-      }
-    fi
   fi
 fi
 
@@ -144,7 +129,7 @@ cat > "$CLIENT_SRC/CMakeLists.txt" <<'EOF'
 cmake_minimum_required(VERSION 3.24)
 project(cp2k_install_smoke LANGUAGES C CXX Fortran)
 find_package(cp2k REQUIRED)
-message(STATUS "Consumer found cp2k ${cp2k_VERSION} (CP2K_USE_MLIR=${CP2K_USE_MLIR})")
+message(STATUS "Consumer found cp2k ${cp2k_VERSION}")
 add_executable(client_cmake smoke_client.c)
 target_link_libraries(client_cmake PRIVATE cp2k::cp2k)
 EOF
@@ -163,4 +148,4 @@ cmake -S "$CLIENT_SRC" -B "$CLIENT_BLD" -G Ninja \
 cmake --build "$CLIENT_BLD" --target client_cmake >/dev/null
 "$CLIENT_BLD/client_cmake"
 
-echo "INSTALL SMOKE TEST PASSED (prefix=$PREFIX, mlir=$MLIR_ON)"
+echo "INSTALL SMOKE TEST PASSED (prefix=$PREFIX)"

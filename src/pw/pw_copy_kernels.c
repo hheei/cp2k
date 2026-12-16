@@ -10,7 +10,7 @@
  *        G-space gather/scatter, and ray-tile kernels for plane-wave FFTs.
  *
  *        Dense elementwise/pack/unpack/i*G kernels delegate unconditionally
- *        to target-agnostic AOT MLIR kernels (pw_kernels_mlir.o).
+ *        to portable C++20 kernels (pw_ops.hpp).
  *        Indirect 16-byte complex gather/scatter kernels retain evidence-
  *        justified 4x-unrolled 128-bit SSE2 loads/stores + software prefetch
  *        (never split-complex vgatherqpd/vscatterqpd).

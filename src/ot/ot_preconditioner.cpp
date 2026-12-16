@@ -17,15 +17,15 @@ namespace {
 std::atomic<uint64_t> g_precond_generation{0};
 } // namespace
 
-void cp2k_mlir_ot_precond::apply(int k, const double *x_loc, double *x_full_buf,
+void cp2k_hpc_ot_precond::apply(int k, const double *x_loc, double *x_full_buf,
                                  const std::vector<int> &rcounts,
                                  const std::vector<int> &rdispls,
                                  double *y_loc) {
-  if (kind == CP2K_MLIR_OT_PRECOND_SINGLE) {
+  if (kind == CP2K_HPC_OT_PRECOND_SINGLE) {
     part.mpi.allgatherv_double(x_loc, part.my_nrows * k, x_full_buf,
                                rcounts.data(), rdispls.data());
     op_main.multiply(part, k, x_full_buf, y_loc);
-  } else if (kind == CP2K_MLIR_OT_PRECOND_ALL) {
+  } else if (kind == CP2K_HPC_OT_PRECOND_ALL) {
     const int my_m = part.my_nrows;
     part.mpi.allgatherv_double(x_loc, my_m * k, x_full_buf, rcounts.data(),
                                rdispls.data());
@@ -52,7 +52,7 @@ void cp2k_mlir_ot_precond::apply(int k, const double *x_loc, double *x_full_buf,
 
 namespace cp2k::ot {
 
-int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
+int precond_import(cp2k_hpc_ot_precond_t **handle, int f_comm, int kind,
                    int n_blk_rows, const int *row_blk_size, int n_ao,
                    int is_sym, int nblk_loc, const int *row_blk,
                    const int *col_blk, const int *row_off, const int *col_off,
@@ -65,8 +65,8 @@ int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
   /* Stage 0: agree the kind before any kind-dependent collective (the ALL
    * branch runs an extra transpose import), then validate replicated args. */
   const int all_single =
-      comm.allreduce_land(kind == CP2K_MLIR_OT_PRECOND_SINGLE ? 1 : 0);
-  const int all_all = comm.allreduce_land(kind == CP2K_MLIR_OT_PRECOND_ALL ? 1 : 0);
+      comm.allreduce_land(kind == CP2K_HPC_OT_PRECOND_SINGLE ? 1 : 0);
+  const int all_all = comm.allreduce_land(kind == CP2K_HPC_OT_PRECOND_ALL ? 1 : 0);
   if (all_single == all_all) /* mixed or unsupported kinds across ranks */
     return 0;
   const bool is_all = (all_all != 0);
@@ -78,10 +78,10 @@ int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
     return 0;
 
   /* Stage 1: stage the replacement handle and its replicated metadata. */
-  std::unique_ptr<cp2k_mlir_ot_precond> new_pc;
+  std::unique_ptr<cp2k_hpc_ot_precond> new_pc;
   int ok = 1;
   try {
-    new_pc = std::make_unique<cp2k_mlir_ot_precond>();
+    new_pc = std::make_unique<cp2k_hpc_ot_precond>();
     new_pc->part.init(f_comm, n_blk_rows, row_blk_size, n_ao);
     if (is_all) {
       new_pc->full_evals.assign(full_evals, full_evals + n_ao);
@@ -95,7 +95,7 @@ int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
     return 0;
 
   /* Stage 2/3: collective-validated operator imports (agreed results). */
-  cp2k_mlir_ot_precond &pc = *new_pc;
+  cp2k_hpc_ot_precond &pc = *new_pc;
   if (!pc.op_main.import_dbcsr(pc.part, is_sym, 0, 0, nblk_loc, row_blk,
                                col_blk, row_off, col_off, row_sz, col_sz,
                                blk_ptrs, nullptr, /*keep_plan=*/false))
@@ -105,7 +105,7 @@ int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
                                 col_blk, row_off, col_off, row_sz, col_sz,
                                 blk_ptrs, nullptr, /*keep_plan=*/false))
     return 0;
-  pc.kind = is_all ? CP2K_MLIR_OT_PRECOND_ALL : CP2K_MLIR_OT_PRECOND_SINGLE;
+  pc.kind = is_all ? CP2K_HPC_OT_PRECOND_ALL : CP2K_HPC_OT_PRECOND_SINGLE;
   pc.generation =
       g_precond_generation.fetch_add(1, std::memory_order_relaxed) + 1;
 

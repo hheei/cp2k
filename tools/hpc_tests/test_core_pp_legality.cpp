@@ -1,5 +1,5 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR — Core PPL & PPNL Standalone Legality Test                      */
+/*  CP2K HPC — Core PPL & PPNL Standalone Legality Test                      */
 /*  Verifies 8-wide SIMD Obara-Saika PPL & factorized PPNL against verbatim   */
 /*  CP2K reference algorithms under ASan + UBSan across all L, screening,     */
 /*  force, subnormal/underflow, and swap_ab combinations.                     */
@@ -376,7 +376,7 @@ int main() {
 
     double fa_m[3] = {}, fb_m[3] = {}, fa_r[3] = {}, fb_r[3] = {};
     long double fa_ld[3] = {}, fb_ld[3] = {};
-    const int rc = cp2k_mlir_core_ppl_integral(
+    const int rc = cp2k_hpc_core_ppl_integral(
         c.la_max, c.la_min, c.npgfa, rpgfa.data(), zeta.data(), c.lb_max,
         c.lb_min, c.npgfb, rpgfb.data(), zetb.data(), c.nexp, alpha_ppl, c.nct,
         cexp_ppl, ld_cexp, 50.0, rab, dab, rac, dac, rbc, dbc, vab_m.data(),
@@ -425,7 +425,7 @@ int main() {
     if (cv_m > 2.5 * std::max(cv_r, 1.0e-14) ||
         cf_m > 2.5 * std::max(cf_r, 1.0e-14)) {
       std::fprintf(stderr,
-                   "FAIL: case %zu (mmax=%d) mlir_vs_ld=(%.3e,%.3e) > "
+                   "FAIL: case %zu (mmax=%d) hpc_vs_ld=(%.3e,%.3e) > "
                    "ref_vs_ld=(%.3e,%.3e)\n",
                    ic, mmax, cv_m, cf_m, cv_r, cf_r);
       return 1;
@@ -460,11 +460,11 @@ int main() {
       pblk[i] = std::sin(0.37 * (i + 1));
     std::vector<double> hm(static_cast<size_t>(ld_h) * pc, 0.25), hr = hm;
 
-    cp2k_mlir_core_ppnl_h_accum(na, nb, np, swap_ab, acint.data(), ld_ac,
+    cp2k_hpc_core_ppnl_h_accum(na, nb, np, swap_ab, acint.data(), ld_ac,
                                 achint.data(), ld_ac, bcint.data(), ld_bc,
                                 bchint.data(), ld_bc, hm.data(), ld_h);
     double fa_m[3] = {}, fb_m[3] = {}, fa_r[3] = {}, fb_r[3] = {};
-    cp2k_mlir_core_ppnl_forces(na, nb, np, swap_ab, pblk.data(), ld_p,
+    cp2k_hpc_core_ppnl_forces(na, nb, np, swap_ab, pblk.data(), ld_p,
                                acint.data(), ld_ac, np, achint.data(), ld_ac,
                                bcint.data(), ld_bc, np, bchint.data(), ld_bc,
                                fa_m, fb_m);
@@ -507,7 +507,7 @@ int main() {
   }
 
   std::printf("[PASS] Core PPL & PPNL legality: "
-              "mmax<=6(vab=%.3e, f=%.3e), all<=10 vs 80b-LD(mlir=[%.3e,%.3e], "
+              "mmax<=6(vab=%.3e, f=%.3e), all<=10 vs 80b-LD(hpc=[%.3e,%.3e], "
               "ref=[%.3e,%.3e]), ppnl=%.3e\n",
               max_vab_m6, max_f_m6, max_vab_ld_m, max_f_ld_m, max_vab_ld_r,
               max_f_ld_r, max_ppnl_err);

@@ -15,9 +15,9 @@
 #include <cstdint>
 #include <vector>
 
-struct cp2k_mlir_ot_precond {
+struct cp2k_hpc_ot_precond {
   cp2k::ot::RowPartition part;
-  int kind = CP2K_MLIR_OT_PRECOND_NONE;
+  int kind = CP2K_HPC_OT_PRECOND_NONE;
   /* Process-wide unique content version: bumped on every successful import so
    * sessions holding this (stable) handle invalidate derived projections. */
   uint64_t generation = 0;
@@ -41,7 +41,7 @@ namespace cp2k::ot {
  * succeed. An existing *handle keeps its identity (sessions may hold it): its
  * contents are swapped in place and its generation bumped. On failure *handle
  * is left untouched and every rank returns 0. */
-int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
+int precond_import(cp2k_hpc_ot_precond_t **handle, int f_comm, int kind,
                    int n_blk_rows, const int *row_blk_size, int n_ao,
                    int is_sym, int nblk_loc, const int *row_blk,
                    const int *col_blk, const int *row_off, const int *col_off,

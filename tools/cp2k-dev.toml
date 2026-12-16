@@ -26,7 +26,7 @@ auto_base_candidates = ["main", "master", "@{upstream}"]
 # or backend behavior and must partition test cache keys.
 # CP2K_DEV_* tool control variables are excluded automatically.
 extra_env_keys = [
-  "CP2K_MLIR_VDW",
+  "CP2K_HPC_VDW",
   "CP2K_FM_BLAS_THREADS",
   "CP2K_OMP_TRACE",
   "VECLIB_MAXIMUM_THREADS",
@@ -65,7 +65,7 @@ linker_flags = []
 cmake_args = []
 
 [build_profiles.sanitize]
-description = "AddressSanitizer + UndefinedBehaviorSanitizer (~2x overhead; MLIR AOT objects require separate LLVM sanitizer instrumentation)"
+description = "AddressSanitizer + UndefinedBehaviorSanitizer (~2x overhead across all Fortran, C, and C++20 code)"
 cmake_build_type = "RelWithDebInfo"
 c_flags = ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 cxx_flags = ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
@@ -87,8 +87,6 @@ cmake_args = []
 # Non-code documentation globs (CMakeLists.txt is never treated as docs-only).
 doc_only_globs = [
   "docs/**",
-  "mlir/**/*.md",
-  "mlir/**/*.rst",
   "plugins/**/*.md",
   "plugins/**/*.rst",
   "tools/**/*.md",
@@ -121,14 +119,6 @@ path_rules = [
   ["tools/benchmarks/**", "tools"],
   [".github/*", "tools"],
   [".github/**", "tools"],
-
-  # MLIR compiler, schedules, and bridges
-  ["mlir/*", "mlir"],
-  ["mlir/**", "mlir"],
-  ["plugins/mlir*/*", "mlir"],
-  ["plugins/mlir*/**", "mlir"],
-  ["src/mlir/*", "mlir"],
-  ["src/mlir/**", "mlir"],
 
   # TRIC
   ["plugins/tric/*", "tric"],
@@ -265,24 +255,6 @@ verify_batches = [
   "QS/regtest-dft-vdw-corr-3",
   "QS/regtest-dft-vdw-corr-4",
   "DFTB/regtest-vdw",
-]
-quick_smoketest = true
-
-[domains.mlir]
-description = "MLIR AOT compiler, schedules, and C/Fortran bridges"
-quick_batches = ["QS/regtest-dft-vdw-corr-1", "QS/regtest-gpw-2-1"]
-check_batches = [
-  "QS/regtest-dft-vdw-corr-1",
-  "QS/regtest-dft-vdw-corr-3",
-  "QS/regtest-xc",
-  "QS/regtest-gpw-2-1",
-]
-verify_batches = [
-  "QS/regtest-dft-vdw-corr-1",
-  "QS/regtest-dft-vdw-corr-3",
-  "QS/regtest-xc",
-  "QS/regtest-gpw-2-1",
-  "QS/regtest-ot",
 ]
 quick_smoketest = true
 

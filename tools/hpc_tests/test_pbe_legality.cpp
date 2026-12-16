@@ -1,6 +1,6 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR — Built-in PBE (RKS & UKS) Legality Test                        */
-/*  Verifies MLIR `xc_pbe_lda_d1` & `xc_pbe_lsd_d1` (dynamic ABI) against     */
+/*  CP2K HPC — Built-in PBE (RKS & UKS) Legality Test                        */
+/*  Verifies C++20 `xc_pbe_lda_d1` & `xc_pbe_lsd_d1` (dynamic ABI) against     */
 /*  verbatim CP2K Maple reference formulas (`src/xc/xc_pbe.F`) under ASan+UB. */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_xc_c_api.h"
@@ -563,7 +563,7 @@ int main() {
             end_m[i] = end_r[i] = 0.05 * static_cast<double>(i % 9);
           }
 
-          cp2k_mlir_xc_pbe_lda(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0],
+          cp2k_hpc_xc_pbe_lda(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0],
                                sc[1], rho.data(), ndrho.data(), e0_m.data(),
                                er_m.data(), end_m.data());
           ref_pbe_lda(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1],
@@ -623,7 +623,7 @@ int main() {
             lndb_m[i] = lndb_r[i] = -0.09 * (i % 8);
           }
 
-          cp2k_mlir_xc_pbe_lsd(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0],
+          cp2k_hpc_xc_pbe_lsd(n, gd, eps_rho, p.kappa, p.beta, p.mu, sc[0],
                                sc[1], rhoa.data(), rhob.data(), ndt.data(),
                                nda.data(), ndb.data(), le0_m.data(),
                                lra_m.data(), lrb_m.data(), lndr_m.data(),
@@ -658,7 +658,7 @@ int main() {
   }
 
   std::printf(
-      "[PASS] MLIR PBE legality (vs verbatim Maple xc_pbe.F): "
+      "[PASS] C++20 PBE legality (vs verbatim Maple xc_pbe.F): "
       "max_rel_lda=%.3e, max_rel_lsd_int=%.3e, max_rel_lsd_clamp=%.3e\n",
       max_lda, max_lsd_int, max_lsd_clamp);
   /* Verbatim Maple ref_pbe_lda itself loses ~4.7e-14 on rho~1e-10 via exp(x)-1
@@ -682,7 +682,7 @@ int main() {
       std::vector<double> endr(n, 0.0), enda(n, 0.0), endb(n, 0.0);
       const int64_t p = n - 1;
       ndt[p] = std::numeric_limits<double>::quiet_NaN();
-      cp2k_mlir_xc_pbe_lsd(n, 0, eps_rho, 0.804, 0.066725, 0.219515, sc_ex,
+      cp2k_hpc_xc_pbe_lsd(n, 0, eps_rho, 0.804, 0.066725, 0.219515, sc_ex,
                            sc_ec, ra.data(), rb.data(), ndt.data(), nda.data(),
                            ndb.data(), e0.data(), nullptr, nullptr, nullptr,
                            nullptr, nullptr);
@@ -694,7 +694,7 @@ int main() {
         return 1;
       }
       std::fill(e0.begin(), e0.end(), 0.0);
-      cp2k_mlir_xc_pbe_lsd(n, 1, eps_rho, 0.804, 0.066725, 0.219515, sc_ex,
+      cp2k_hpc_xc_pbe_lsd(n, 1, eps_rho, 0.804, 0.066725, 0.219515, sc_ex,
                            sc_ec, ra.data(), rb.data(), ndt.data(), nda.data(),
                            ndb.data(), e0.data(), era.data(), erb.data(),
                            endr.data(), enda.data(), endb.data());
@@ -709,7 +709,7 @@ int main() {
     std::vector<double> ra(n, 0.0), rb(n, 0.0), ndt(n, NAN), nda(n, 0.1),
         ndb(n, 0.1), e0(n, 0.0);
     std::feclearexcept(FE_ALL_EXCEPT);
-    cp2k_mlir_xc_pbe_lsd(n, 0, eps_rho, 0.804, 0.066725, 0.219515, 1.0, 1.0,
+    cp2k_hpc_xc_pbe_lsd(n, 0, eps_rho, 0.804, 0.066725, 0.219515, 1.0, 1.0,
                          ra.data(), rb.data(), ndt.data(), nda.data(),
                          ndb.data(), e0.data(), nullptr, nullptr, nullptr,
                          nullptr, nullptr);

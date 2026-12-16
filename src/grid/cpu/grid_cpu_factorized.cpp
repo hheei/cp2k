@@ -44,7 +44,7 @@ extern "C" {
 int grid_cpu_factorized_mode(void) {
   int v = g_grid_mode.load(std::memory_order_relaxed);
   if (v < 0) [[unlikely]] {
-    const int parsed = cp2k::hpc::parse_env_int("CP2K_MLIR_GRID", 7);
+    const int parsed = cp2k::hpc::parse_env_int("CP2K_HPC_GRID", 7);
     if (parsed <= 0)
       v = 0;
     else if (parsed == 1)

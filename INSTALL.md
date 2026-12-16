@@ -22,7 +22,7 @@ Activate your preferred environment (system packages, HPC `module load`, Spack, 
 ./tools/cp2k-dev install --prefix ../install
 ```
 
-To enable optional MLIR AOT acceleration, add `--mlir --setup-mlir` (provisions the locked [mlir/toolchain/pixi.toml](./mlir/toolchain/pixi.toml) environment once outside git worktrees; add `--mlir-mcpu native` for hardware-specific local workstation tuning). See [docs/development/developer-build-guide.md](./docs/development/developer-build-guide.md) for fast linker (`mold`/`lld`), `ccache`, Fortran/MLIR incremental caching, and HPC module reuse.
+All modernized C++20 computational subsystems are built natively by standard CMake + C++20 compilers with zero MLIR, Python, or LLVM-20 build dependencies. For host-tuned local builds, pass `-march=native` via `CMAKE_{C,CXX,Fortran}_FLAGS`. See [docs/development/developer-build-guide.md](./docs/development/developer-build-guide.md) for fast linker (`mold`/`lld`), `ccache`, Fortran incremental caching, and HPC module reuse.
 
 ### Method 2: `make_cp2k.sh` (Full Spack dependency stack + binary cache)
 

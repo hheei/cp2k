@@ -1,12 +1,12 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR Pilot — Independent 113-bit Quad-Precision & FD Accuracy Suite  */
-/*  Validates all math-bearing AOT MLIR kernels directly against independent  */
+/*  CP2K HPC — Independent 113-bit Quad-Precision & FD Accuracy Suite  */
+/*  Validates all math-bearing C++20 kernels directly against independent  */
 /*  113-bit IEEE binary128 (`__float128` / libquadmath) mathematical formulas */
 /*  and central finite-difference energy-derivative consistency across normal */
 /*  and numerically challenging scientific regimes:                           */
 /*    1. PBE RKS (`xc_pbe_lda_{d0,d1}`): low-rho, large/huge-y, small-t       */
 /*    2. PBE UKS (`xc_pbe_lsd_{d0,d1}`): weak-chi, high-chi, EPS_CLAMP        */
-/*    3. vdW-DF (`cp2k_mlir_vdw_q0`): epsr edge, sat, FD                      */
+/*    3. vdW-DF (`cp2k_hpc_vdw_q0`): epsr edge, sat, FD                      */
 /*    4. LibXC PW92 (`xc_lda_c_pw_pol_dyn`): large rs, weak spin, FD          */
 /*    5. OT Taylor (`ot_p2m_b_row`) & Core PPL (`core_ppl_aux_tile8`)         */
 /*----------------------------------------------------------------------------*/
@@ -502,7 +502,7 @@ void test_pbe_uks_quad_and_fd() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. vdW-DF (`cp2k_mlir_vdw_q0` = `vdw_q0_dyn` + scalar fallback)
+// 3. vdW-DF (`cp2k_hpc_vdw_q0` = `vdw_q0_dyn` + scalar fallback)
 // ---------------------------------------------------------------------------
 struct VdwQ {
   __float128 q0, dr, dg;
@@ -591,7 +591,7 @@ void test_vdw_q0_quad_and_fd() {
 
   double max_q0 = 0.0, max_dr = 0.0, max_dg = 0.0, max_fd = 0.0;
   for (double Z_ab : zabs) {
-    cp2k_mlir_vdw_q0(n, q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz, q0, dr, dg);
+    cp2k_hpc_vdw_q0(n, q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz, q0, dr, dg);
     // Verify analytical reachability: at rho = epsr = 1e-12, grad = 0, q0 >>
     // q_min = 1e-5
     if (!(q0[0] > 50.0 * q_min)) {
@@ -609,7 +609,7 @@ void test_vdw_q0_quad_and_fd() {
       if (i < ncases && cases[i].fd_ok && rho[i] > 1.001 * epsr) {
         auto eval_q0 = [&](double rr, double x, double y, double z) {
           double oq = 0.0, odr = 0.0, odg = 0.0;
-          cp2k_mlir_vdw_q0(1, q_cut, q_min, Z_ab, epsr, &rr, &x, &y, &z, &oq,
+          cp2k_hpc_vdw_q0(1, q_cut, q_min, Z_ab, epsr, &rr, &x, &y, &z, &oq,
                            &odr, &odg);
           return oq;
         };

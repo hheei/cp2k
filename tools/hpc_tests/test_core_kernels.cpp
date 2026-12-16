@@ -1,6 +1,6 @@
 /*----------------------------------------------------------------------------*/
-/*  CP2K MLIR — Core Pseudopotential MLIR Kernel Legality Test                */
-/*  Verifies `core_ppl_aux_tile8` against generated `cp2k_mlir_kernels_abi.h` */
+/*  CP2K HPC — Core Pseudopotential C++20 Kernel Legality Test                */
+/*  Verifies `core_ppl_aux_tile8` against generated `cp2k_hpc_kernels_abi.h` */
 /*  and 80-bit `long double` analytical formulas under ASan + UBSan:          */
 /*    1. Normal range across nct in {1..4}, t=0, sab_arg=0, wide rho/zetc     */
 /*    2. Subnormal transition (-746 < x < -708 -> ok==0)                      */

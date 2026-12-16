@@ -194,8 +194,8 @@ inline const char *mem_tag_name(MemTag tag) noexcept {
 struct RuntimeDiag {
   static constexpr size_t kNumTags = static_cast<size_t>(MemTag::Count);
 
-  CachedEnvFlag diag_flag{"CP2K_MLIR_DIAG", 0};
-  CachedEnvFlag mem_flag{"CP2K_MLIR_MEM_STATS", 0};
+  CachedEnvFlag diag_flag{"CP2K_HPC_DIAG", 0};
+  CachedEnvFlag mem_flag{"CP2K_HPC_MEM_STATS", 0};
 
   /* Workspace allocation counters (updated only on heap allocate/free). */
   std::atomic<int64_t> mem_cur[kNumTags]{};
@@ -203,7 +203,7 @@ struct RuntimeDiag {
   std::atomic<int64_t> mem_total_cur{0};
   std::atomic<int64_t> mem_total_peak{0};
 
-  /* Opt-in dispatch & fallback counters (updated only when CP2K_MLIR_DIAG=1).
+  /* Opt-in dispatch & fallback counters (updated only when CP2K_HPC_DIAG=1).
    */
   std::atomic<uint64_t> grid_col_accel{0};
   std::atomic<uint64_t> grid_col_fb_lp{0};

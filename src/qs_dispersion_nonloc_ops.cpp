@@ -213,18 +213,18 @@ double vdw_batch_b2_eo(const double *k_tab, const double *d_tab,
 
 extern "C" {
 
-int32_t cp2k_mlir_vdw_get_persist_ws(void) {
+int32_t cp2k_hpc_vdw_get_persist_ws(void) {
   return g_vdw_persist_ws.get();
 }
 
-int32_t cp2k_mlir_vdw_get_persist_thetas(void) {
-  if (!cp2k_mlir_vdw_get_persist_ws())
+int32_t cp2k_hpc_vdw_get_persist_thetas(void) {
+  if (!cp2k_hpc_vdw_get_persist_ws())
     return 0;
   return g_vdw_persist_thetas.get();
 }
 
-int32_t cp2k_mlir_vdw_get_batch(void) {
-  if (!cp2k_mlir_vdw_get_persist_ws())
+int32_t cp2k_hpc_vdw_get_batch(void) {
+  if (!cp2k_hpc_vdw_get_persist_ws())
     return 1;
   int b = g_vdw_batch.load(std::memory_order_relaxed);
   if (b < 0) {
@@ -235,7 +235,7 @@ int32_t cp2k_mlir_vdw_get_batch(void) {
 }
 
 int cp2k_vdw_effective_batch(void) {
-  return static_cast<int>(cp2k_mlir_vdw_get_batch());
+  return static_cast<int>(cp2k_hpc_vdw_get_batch());
 }
 
 void vdw_q0_dyn(int64_t n, double q_cut, double q_min, double Z_ab, double epsr,
@@ -290,7 +290,7 @@ void vdw_accum_pot_plane_k2(int64_t n_plane, int64_t nqs, int64_t ch0,
       q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
 }
 
-void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
+void cp2k_hpc_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
                       double epsr, const double *rho, const double *gx,
                       const double *gy, const double *gz, double *q0,
                       double *dq0_drho, double *dq0_dgradrho) {
@@ -303,7 +303,7 @@ void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
              q0, dq0_drho, dq0_dgradrho);
 }
 
-void cp2k_mlir_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
+void cp2k_hpc_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
                           double q_cut, double q_min, double Z_ab, double epsr,
                           const double *q_mesh, const double *rho,
                           const double *gx, const double *gy, const double *gz,
@@ -319,7 +319,7 @@ void cp2k_mlir_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
                  bin8_fw, bin8_bw);
 }
 
-void cp2k_mlir_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,
+void cp2k_hpc_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,
                                    int32_t bcur, int32_t r_tile,
                                    const double *__restrict__ sbuf_ri,
                                    double *__restrict__ tmp_a_ri) {
@@ -375,7 +375,7 @@ void cp2k_mlir_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,
   }
 }
 
-size_t cp2k_mlir_vdw_energy_half_workspace_bytes(int64_t nx, int64_t nqs,
+size_t cp2k_hpc_vdw_energy_half_workspace_bytes(int64_t nx, int64_t nqs,
                                                  int32_t nthreads) {
   if (nx <= 0 || nqs != kVdwNqs || nthreads <= 0)
     return 0;
@@ -390,7 +390,7 @@ size_t cp2k_mlir_vdw_energy_half_workspace_bytes(int64_t nx, int64_t nqs,
   return bytes;
 }
 
-int32_t cp2k_mlir_vdw_energy_half(
+int32_t cp2k_hpc_vdw_energy_half(
     int64_t nx, int64_t ny, int64_t nz, int64_t nz_h, int64_t nray_loc,
     int64_t nray_alloc, int64_t ray_off_loc, int64_t nqs, int64_t nr_points,
     double dk, const double *b2, double inv_N, int32_t energy_only,
@@ -404,7 +404,7 @@ int32_t cp2k_mlir_vdw_energy_half(
    * thetas_h_ri is touched, so a failed call leaves every input unchanged. */
   const int nthr = std::max(cp2k::hpc::omp_max_threads(), 1);
   const size_t ws_bytes =
-      cp2k_mlir_vdw_energy_half_workspace_bytes(nx, nqs, nthr);
+      cp2k_hpc_vdw_energy_half_workspace_bytes(nx, nqs, nthr);
   if (workspace == nullptr || ws_bytes == 0 || workspace_elems < 0 ||
       static_cast<size_t>(workspace_elems) < ws_bytes / sizeof(double))
     return 3;
@@ -556,7 +556,7 @@ int32_t cp2k_mlir_vdw_energy_half(
   return 0;
 }
 
-void cp2k_mlir_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
+void cp2k_hpc_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
                                        int32_t r_tile, int32_t rcur,
                                        int32_t ir0, int32_t ray_off_self,
                                        int32_t nyq_x, int32_t nyq_y,

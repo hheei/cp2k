@@ -12,8 +12,8 @@
  *
  *        Gated strictly on compile-time AND runtime LibXC version 7.0.0, exact
  *        default thresholds, and exact default external parameters. The hot
- *        interior domain delegates unconditionally to target-agnostic AOT MLIR
- *        kernels (xc_libxc_kernels_mlir.o via mlir_math_ops) and falls back to
+ *        interior domain delegates unconditionally to C++20 fast-path
+ *        kernels (xc_libxc_fast.hpp via cp2k_simd_math.hpp) and falls back to
  *        real LibXC xc_lda_exc_vxc / xc_gga_exc_vxc on edge/vacuum lanes.
  ******************************************************************************/
 
@@ -266,13 +266,13 @@ void cp2k_libxc_test_pow_m08(const size_t n, const double *x, double *out) {
 }
 
 /*******************************************************************************
- * \brief XC_LDA_C_PW (id=12) UKS exc+vxc kernel (LibXC 7.0.0 + MLIR).
+ * \brief XC_LDA_C_PW (id=12) UKS exc+vxc kernel (LibXC 7.0.0 + C++20).
  ******************************************************************************/
 void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
                                      const double *rho, double *zk,
                                      double *vrho) {
 #if defined(CP2K_LIBXC_FAST_V700)
-  cp2k_mlir_xc_lda_c_pw_pol_fast(func_ptr, np, rho, zk, vrho,
+  cp2k_hpc_xc_lda_c_pw_pol_fast(func_ptr, np, rho, zk, vrho,
                                  xc_lda_fallback_cb);
 #elif defined(__LIBXC)
   xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
@@ -286,14 +286,14 @@ void cp2k_libxc_lda_c_pw_pol_exc_vxc(const void *func_ptr, const size_t np,
 }
 
 /*******************************************************************************
- * \brief XC_GGA_X_OPTB86B_VDW (id=171) UKS exc+vxc kernel (LibXC 7.0.0 + MLIR).
+ * \brief XC_GGA_X_OPTB86B_VDW (id=171) UKS exc+vxc kernel (LibXC 7.0.0 + C++20).
  ******************************************************************************/
 void cp2k_libxc_gga_x_optb86b_pol_exc_vxc(const void *func_ptr, const size_t np,
                                           const double *rho,
                                           const double *sigma, double *zk,
                                           double *vrho, double *vsigma) {
 #if defined(CP2K_LIBXC_FAST_V700)
-  cp2k_mlir_xc_gga_x_optb86b_pol_fast(func_ptr, np, rho, sigma, zk, vrho,
+  cp2k_hpc_xc_gga_x_optb86b_pol_fast(func_ptr, np, rho, sigma, zk, vrho,
                                       vsigma, xc_gga_fallback_cb);
 #elif defined(__LIBXC)
   xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,
@@ -310,13 +310,13 @@ void cp2k_libxc_gga_x_optb86b_pol_exc_vxc(const void *func_ptr, const size_t np,
 }
 
 /*******************************************************************************
- * \brief XC_LDA_C_PW (id=12) RKS unpolarized exc+vxc kernel (LibXC 7.0.0 + MLIR).
+ * \brief XC_LDA_C_PW (id=12) RKS unpolarized exc+vxc kernel (LibXC 7.0.0 + C++20).
  ******************************************************************************/
 void cp2k_libxc_lda_c_pw_unpol_exc_vxc(const void *func_ptr, const size_t np,
                                        const double *rho, double *zk,
                                        double *vrho) {
 #if defined(CP2K_LIBXC_FAST_V700)
-  cp2k_mlir_xc_lda_c_pw_unpol_fast(func_ptr, np, rho, zk, vrho,
+  cp2k_hpc_xc_lda_c_pw_unpol_fast(func_ptr, np, rho, zk, vrho,
                                    xc_lda_fallback_cb);
 #elif defined(__LIBXC)
   xc_lda_exc_vxc((const xc_func_type *)func_ptr, np, rho, zk, vrho);
@@ -337,7 +337,7 @@ void cp2k_libxc_gga_x_optb86b_unpol_exc_vxc(const void *func_ptr,
                                             const double *sigma, double *zk,
                                             double *vrho, double *vsigma) {
 #if defined(CP2K_LIBXC_FAST_V700)
-  cp2k_mlir_xc_gga_x_optb86b_unpol_fast(func_ptr, np, rho, sigma, zk, vrho,
+  cp2k_hpc_xc_gga_x_optb86b_unpol_fast(func_ptr, np, rho, sigma, zk, vrho,
                                         vsigma, xc_gga_fallback_cb);
 #elif defined(__LIBXC)
   xc_gga_exc_vxc((const xc_func_type *)func_ptr, np, rho, sigma, zk, vrho,
@@ -369,7 +369,7 @@ int cp2k_libxc_fused_optb86b_pw92_available(const int is_pol) {
 }
 
 /*******************************************************************************
- * \brief Single-pass strip-fused RKS optB86b+PW92 driver (LibXC 7.0.0 + MLIR).
+ * \brief Single-pass strip-fused RKS optB86b+PW92 driver (LibXC 7.0.0 + C++20).
  ******************************************************************************/
 void cp2k_libxc_fused_optb86b_pw92_unpol(
     const int64_t n, const double rho_cutoff, const double drho_cutoff,
@@ -383,7 +383,7 @@ void cp2k_libxc_fused_optb86b_pw92_unpol(
       *exc_out = 0.0;
     return;
   }
-  cp2k_mlir_xc_fused_optb86b_pw92_unpol(
+  cp2k_hpc_xc_fused_optb86b_pw92_unpol(
       pair->lda, pair->gga, n, rho_cutoff, drho_cutoff, rho, drx, dry, drz, vxc,
       f_tot, want_drho_tot, tot_x, tot_y, tot_z, exc_out, xc_lda_fallback_cb,
       xc_gga_fallback_cb);
@@ -407,7 +407,7 @@ void cp2k_libxc_fused_optb86b_pw92_unpol(
 }
 
 /*******************************************************************************
- * \brief Single-pass strip-fused UKS optB86b+PW92 driver (LibXC 7.0.0 + MLIR).
+ * \brief Single-pass strip-fused UKS optB86b+PW92 driver (LibXC 7.0.0 + C++20).
  ******************************************************************************/
 void cp2k_libxc_fused_optb86b_pw92_pol(
     const int64_t n, const double rho_cutoff, const double drho_cutoff,
@@ -422,7 +422,7 @@ void cp2k_libxc_fused_optb86b_pw92_pol(
       *exc_out = 0.0;
     return;
   }
-  cp2k_mlir_xc_fused_optb86b_pw92_pol(
+  cp2k_hpc_xc_fused_optb86b_pw92_pol(
       pair->lda, pair->gga, n, rho_cutoff, drho_cutoff, rhoa, rhob, dra_x,
       dra_y, dra_z, drb_x, drb_y, drb_z, vxa, vxb, want_drho_tot, tot_x, tot_y,
       tot_z, exc_out, xc_lda_fallback_cb, xc_gga_fallback_cb);
