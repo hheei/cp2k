@@ -71,6 +71,7 @@ MODULE ps_implicit_methods
       ps_implicit_update_cstr_charge, &
       ps_implicit_can_solve_mixed_periodic_g, &
       ps_implicit_can_use_native_dct_z, &
+      ps_implicit_prefers_rspace, &
       implicit_poisson_solver_periodic, &
       implicit_poisson_solver_neumann, &
       implicit_poisson_solver_mixed_periodic, &
@@ -135,20 +136,21 @@ MODULE ps_implicit_methods
 CONTAINS
 
 ! **************************************************************************************************
-!> \brief Runtime toggle for the direct mixed vacuum solver (CP2K_IMPLICIT_VACUUM=0 disables).
+!> \brief Returns .TRUE. when implicit Poisson should output directly in real space (vacuum solver).
+!> \param params Poisson solver parameters
 ! **************************************************************************************************
-   LOGICAL FUNCTION implicit_vacuum_enabled()
-      CHARACTER(LEN=16)                                  :: env_val
-      INTEGER                                            :: env_len, env_stat
+   LOGICAL FUNCTION ps_implicit_prefers_rspace(params)
+      TYPE(pw_poisson_parameter_type), INTENT(IN)        :: params
 
-      env_val = ""
-      CALL GET_ENVIRONMENT_VARIABLE("CP2K_IMPLICIT_VACUUM", env_val, LENGTH=env_len, STATUS=env_stat)
-      IF (env_stat == 0 .AND. env_len > 0) THEN
-         implicit_vacuum_enabled = (TRIM(ADJUSTL(env_val)) /= "0")
-      ELSE
-         implicit_vacuum_enabled = .TRUE.
-      END IF
-   END FUNCTION implicit_vacuum_enabled
+      INTEGER                                            :: bc
+      LOGICAL                                            :: a2a_sgl
+
+      CALL fft_get_config(a2a_sgl=a2a_sgl)
+      bc = params%ps_implicit_params%boundary_condition
+      ps_implicit_prefers_rspace = (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl) .AND. &
+                                   (bc == MIXED_PERIODIC_BC .OR. bc == MIXED_BC .OR. &
+                                    bc == NEUMANN_BC)
+   END FUNCTION ps_implicit_prefers_rspace
 
 ! **************************************************************************************************
 !> \brief Only an absent DIELECTRIC section (and non-ALLTOALL_SGL FFT) selects the
@@ -162,8 +164,7 @@ CONTAINS
 
       CALL fft_get_config(a2a_sgl=a2a_sgl)
       mixed_periodic_vacuum = (params%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .AND. &
-                              (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl) .AND. &
-                              implicit_vacuum_enabled()
+                              (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl)
    END FUNCTION mixed_periodic_vacuum
 
 ! **************************************************************************************************
@@ -178,13 +179,12 @@ CONTAINS
 
       CALL fft_get_config(a2a_sgl=a2a_sgl)
       mixed_vacuum = (params%ps_implicit_params%boundary_condition == MIXED_BC) .AND. &
-                     (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl) .AND. &
-                     implicit_vacuum_enabled()
+                     (.NOT. params%has_dielectric) .AND. (.NOT. a2a_sgl)
    END FUNCTION mixed_vacuum
 
 ! **************************************************************************************************
-!> \brief Returns .TRUE. when vacuum MIXED_BC / NEUMANN_BC with NEUMANN_DIRECTIONS Z can use the
-!>        zero-expansion FFTW_REDFT00 + 2D-XY solver directly on the original 1x pw_grid.
+!> \brief Collective check returning .TRUE. when vacuum MIXED_BC / NEUMANN_BC with
+!>        NEUMANN_DIRECTIONS Z can use the zero-expansion Z-DCT solver on the 1x pw_grid.
 !> \param pw_grid original plane-wave grid
 !> \param params Poisson solver parameters
 ! **************************************************************************************************
@@ -192,8 +192,8 @@ CONTAINS
       TYPE(pw_grid_type), POINTER, INTENT(IN)            :: pw_grid
       TYPE(pw_poisson_parameter_type), INTENT(IN)        :: params
 
-      INTEGER                                            :: bc, ftype, ip, np
-      LOGICAL                                            :: a2a_sgl
+      INTEGER                                            :: bc, chk, ftype, ip, np
+      LOGICAL                                            :: a2a_sgl, local_ok
 
       ps_implicit_can_use_native_dct_z = .FALSE.
 #if !defined(__FFTW3)
@@ -203,28 +203,36 @@ CONTAINS
 #else
       CALL fft_get_config(ftype=ftype, a2a_sgl=a2a_sgl)
       IF (ftype /= 3 .OR. a2a_sgl) RETURN
-      IF (.NOT. implicit_vacuum_enabled()) RETURN
       IF (params%has_dielectric) RETURN
       bc = params%ps_implicit_params%boundary_condition
       IF (bc /= MIXED_BC .AND. bc /= NEUMANN_BC) RETURN
       IF (params%ps_implicit_params%neumann_directions /= neumannZ) RETURN
       IF (.NOT. ASSOCIATED(pw_grid)) RETURN
-      IF (.NOT. pw_grid%orthorhombic) RETURN
-      IF (pw_grid%npts(1) <= 0 .OR. pw_grid%npts(2) <= 0 .OR. pw_grid%npts(3) <= 1) RETURN
-      IF (pw_grid%npts_local(3) /= pw_grid%npts(3)) RETURN
-      IF (.NOT. ALLOCATED(pw_grid%para%bo)) RETURN
-      IF (pw_grid%para%mode /= PW_MODE_LOCAL .AND. pw_grid%para%mode /= PW_MODE_DISTRIBUTED) RETURN
       np = pw_grid%para%group%num_pe
-      IF (np <= 0) RETURN
-      DO ip = 0, np - 1
-         IF (pw_grid%para%bo(1, 3, ip, 1) /= 1 .OR. &
-             pw_grid%para%bo(2, 3, ip, 1) /= pw_grid%npts(3)) RETURN
-      END DO
-      IF (INT(pw_grid%npts(1), KIND=int_8)*INT(pw_grid%npts(2), KIND=int_8) > &
-          INT(HUGE(0_int_4), KIND=int_8)) RETURN
-      IF (INT(pw_grid%npts_local(1), KIND=int_8)*INT(pw_grid%npts_local(2), KIND=int_8)* &
-          INT(pw_grid%npts(3) + 1, KIND=int_8) > INT(HUGE(0_int_4), KIND=int_8)) RETURN
-      ps_implicit_can_use_native_dct_z = .TRUE.
+      local_ok = pw_grid%orthorhombic .AND. &
+                 (pw_grid%npts(1) > 0 .AND. pw_grid%npts(2) > 0 .AND. pw_grid%npts(3) > 1) .AND. &
+                 (pw_grid%npts_local(3) == pw_grid%npts(3)) .AND. &
+                 ALLOCATED(pw_grid%para%bo) .AND. &
+                 (pw_grid%para%mode == PW_MODE_LOCAL .OR. pw_grid%para%mode == PW_MODE_DISTRIBUTED) .AND. &
+                 (np > 0)
+      IF (local_ok) THEN
+         DO ip = 0, np - 1
+            IF (pw_grid%para%bo(1, 3, ip, 1) /= 1 .OR. &
+                pw_grid%para%bo(2, 3, ip, 1) /= pw_grid%npts(3)) THEN
+               local_ok = .FALSE.
+               EXIT
+            END IF
+         END DO
+      END IF
+      IF (local_ok) THEN
+         local_ok = (INT(pw_grid%npts(1), KIND=int_8)*INT(pw_grid%npts(2), KIND=int_8) <= &
+                     INT(HUGE(0_int_4), KIND=int_8)) .AND. &
+                    (INT(pw_grid%npts_local(1), KIND=int_8)*INT(pw_grid%npts_local(2), KIND=int_8)* &
+                     INT(pw_grid%npts(3) + 1, KIND=int_8) <= INT(HUGE(0_int_4), KIND=int_8))
+      END IF
+      chk = MERGE(1, 0, local_ok)
+      CALL pw_grid%para%group%min(chk)
+      ps_implicit_can_use_native_dct_z = (chk == 1)
 #endif
    END FUNCTION ps_implicit_can_use_native_dct_z
 
@@ -484,7 +492,6 @@ CONTAINS
 
       ps_implicit_can_solve_mixed_periodic_g = .FALSE.
       IF (.NOT. mixed_periodic_vacuum(poisson_env%parameters)) RETURN
-      IF (.NOT. implicit_vacuum_enabled()) RETURN
       IF (.NOT. ASSOCIATED(poisson_env%implicit_env)) RETURN
       IF (.NOT. poisson_env%implicit_env%has_g_conj) RETURN
       pw_grid => poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid
@@ -581,13 +588,15 @@ CONTAINS
 !>       06.2014 created [Hossein Bani-Hashemian]
 !> \author Mohammad Hossein Bani-Hashemian
 ! **************************************************************************************************
-   SUBROUTINE ps_implicit_create(pw_pool, poisson_params, dct_pw_grid, green, ps_implicit_env)
+   SUBROUTINE ps_implicit_create(pw_pool, poisson_params, dct_pw_grid, green, ps_implicit_env, &
+                                 use_native_z)
 
       TYPE(pw_pool_type), INTENT(IN), POINTER            :: pw_pool
       TYPE(pw_poisson_parameter_type), INTENT(INOUT)     :: poisson_params
       TYPE(pw_grid_type), INTENT(IN), POINTER            :: dct_pw_grid
       TYPE(greens_fn_type), INTENT(IN), POINTER          :: green
       TYPE(ps_implicit_type), INTENT(INOUT), POINTER     :: ps_implicit_env
+      LOGICAL, INTENT(IN), OPTIONAL                      :: use_native_z
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_create'
 
@@ -607,7 +616,11 @@ CONTAINS
          boundary_condition = poisson_params%ps_implicit_params%boundary_condition
          neumann_directions = poisson_params%ps_implicit_params%neumann_directions
          is_vacuum = mixed_periodic_vacuum(poisson_params) .OR. mixed_vacuum(poisson_params)
-         is_native_z = ps_implicit_can_use_native_dct_z(pw_pool%pw_grid, poisson_params)
+         IF (PRESENT(use_native_z)) THEN
+            is_native_z = use_native_z
+         ELSE
+            is_native_z = ps_implicit_can_use_native_dct_z(pw_pool%pw_grid, poisson_params)
+         END IF
          ps_implicit_env%use_native_dct_z = is_native_z
 
 ! create dielectric

@@ -26,11 +26,13 @@ MODULE pw_poisson_methods
                                   implicit_poisson_solver_periodic, &
                                   ps_implicit_can_solve_mixed_periodic_g, &
                                   ps_implicit_can_use_native_dct_z, &
-                                  ps_implicit_create
+                                  ps_implicit_create, &
+                                  ps_implicit_prefers_rspace
    USE ps_implicit_types, ONLY: MIXED_BC, &
                                 MIXED_PERIODIC_BC, &
                                 NEUMANN_BC, &
-                                PERIODIC_BC
+                                PERIODIC_BC, &
+                                ps_implicit_release
    USE ps_wavelet_methods, ONLY: cp2k_distribution_to_z_slices, &
                                  ps_wavelet_create, &
                                  ps_wavelet_solve, &
@@ -68,7 +70,8 @@ MODULE pw_poisson_methods
    CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'pw_poisson_methods'
 
    PUBLIC :: pw_poisson_rebuild, &
-             pw_poisson_solve, pw_poisson_set, pw_func_u_convolution
+             pw_poisson_solve, pw_poisson_set, pw_poisson_prefer_rspace, &
+             pw_func_u_convolution
 
    INTEGER, PARAMETER                       :: use_rs_grid = 0, &
                                                use_gs_grid = 1
@@ -115,6 +118,11 @@ CONTAINS
       IF (ASSOCIATED(poisson_env%green_fft)) THEN
          CALL pw_green_release(poisson_env%green_fft, pw_pool=pw_pool)
          DEALLOCATE (poisson_env%green_fft)
+      END IF
+      IF (ASSOCIATED(poisson_env%implicit_env)) THEN
+         CALL ps_implicit_release(poisson_env%implicit_env, &
+                                  poisson_env%parameters%ps_implicit_params, &
+                                  pw_pool=pw_pool)
       END IF
       poisson_env%rebuild = .TRUE.
 
@@ -168,6 +176,10 @@ CONTAINS
             rebuild = (poisson_env%parameters%mt_alpha /= green%mt_alpha) .OR. rebuild
          CASE (pw_poisson_wavelet)
             rebuild = (poisson_env%parameters%wavelet_scf_type /= wavelet%itype_scf) .OR. rebuild
+         CASE (pw_poisson_periodic, pw_poisson_multipole)
+            ! no solver-specific rebuild checks beyond solver change
+         CASE (pw_poisson_implicit)
+            rebuild = (green%method /= PS_IMPLICIT) .OR. rebuild
          CASE default
             CPABORT("Unknown Poisson solver")
          END SELECT
@@ -177,6 +189,46 @@ CONTAINS
          CALL pw_poisson_cleanup(poisson_env)
       END IF
    END SUBROUTINE pw_poisson_check
+
+! **************************************************************************************************
+!> \brief Returns .TRUE. when Poisson solver prefers direct real-space potential output.
+!> \param poisson_env ...
+! **************************************************************************************************
+   LOGICAL FUNCTION pw_poisson_prefer_rspace(poisson_env) RESULT(prefer)
+      TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+
+      prefer = (poisson_env%parameters%solver == pw_poisson_implicit)
+      IF (prefer) THEN
+         prefer = ps_implicit_prefers_rspace(poisson_env%parameters)
+      END IF
+   END FUNCTION pw_poisson_prefer_rspace
+
+! **************************************************************************************************
+!> \brief Collective implicit Poisson setup retaining physical boundary conditions.
+!> \param poisson_env ...
+! **************************************************************************************************
+   SUBROUTINE pw_poisson_rebuild_implicit(poisson_env)
+      TYPE(pw_poisson_type), INTENT(INOUT)               :: poisson_env
+
+      LOGICAL                                            :: use_native_z
+      TYPE(pw_pool_type), POINTER                        :: pw_pool
+
+      pw_pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
+      ALLOCATE (poisson_env%green_fft)
+      use_native_z = ps_implicit_can_use_native_dct_z(pw_pool%pw_grid, poisson_env%parameters)
+      IF (use_native_z .AND. ASSOCIATED(poisson_env%dct_pw_grid)) THEN
+         CALL pw_grid_release(poisson_env%dct_pw_grid)
+      END IF
+      CALL pw_green_create(poisson_env%green_fft, cell_hmat=poisson_env%cell_hmat, &
+                           pw_pool=pw_pool, poisson_params=poisson_env%parameters, &
+                           mt_super_ref_pw_grid=poisson_env%mt_super_ref_pw_grid, &
+                           dct_pw_grid=poisson_env%dct_pw_grid, &
+                           skip_dct_grid=use_native_z)
+      CALL ps_implicit_create(pw_pool, poisson_env%parameters, &
+                              poisson_env%dct_pw_grid, &
+                              poisson_env%green_fft, poisson_env%implicit_env, &
+                              use_native_z=use_native_z)
+   END SUBROUTINE pw_poisson_rebuild_implicit
 
 ! **************************************************************************************************
 !> \brief rebuilds all the internal values needed to use the poisson solver
@@ -191,8 +243,7 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'pw_poisson_rebuild'
 
-      INTEGER                                            :: handle, saved_bc
-      LOGICAL                                            :: use_native_z
+      INTEGER                                            :: handle
 
       CALL timeset(routineN, handle)
 
@@ -211,27 +262,7 @@ CONTAINS
          CASE (pw_poisson_wavelet)
             CPABORT("Wavelet solver requires a density!")
          CASE (pw_poisson_implicit)
-            ALLOCATE (poisson_env%green_fft)
-            use_native_z = ps_implicit_can_use_native_dct_z( &
-                           poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid, &
-                           poisson_env%parameters)
-            saved_bc = poisson_env%parameters%ps_implicit_params%boundary_condition
-            IF (use_native_z) THEN
-               IF (ASSOCIATED(poisson_env%dct_pw_grid)) THEN
-                  CALL pw_grid_release(poisson_env%dct_pw_grid)
-               END IF
-               poisson_env%parameters%ps_implicit_params%boundary_condition = MIXED_PERIODIC_BC
-            END IF
-            CALL pw_green_create(poisson_env%green_fft, cell_hmat=poisson_env%cell_hmat, &
-                                 pw_pool=poisson_env%pw_pools(poisson_env%pw_level)%pool, &
-                                 poisson_params=poisson_env%parameters, &
-                                 mt_super_ref_pw_grid=poisson_env%mt_super_ref_pw_grid, &
-                                 dct_pw_grid=poisson_env%dct_pw_grid)
-            poisson_env%parameters%ps_implicit_params%boundary_condition = saved_bc
-            CALL ps_implicit_create(poisson_env%pw_pools(poisson_env%pw_level)%pool, &
-                                    poisson_env%parameters, &
-                                    poisson_env%dct_pw_grid, &
-                                    poisson_env%green_fft, poisson_env%implicit_env)
+            CALL pw_poisson_rebuild_implicit(poisson_env)
          CASE (pw_poisson_none)
          CASE default
             CPABORT("Unknown Poisson solver")
@@ -258,8 +289,7 @@ CONTAINS
 
          CHARACTER(len=*), PARAMETER :: routineN = 'pw_poisson_rebuild'
 
-         INTEGER                                            :: handle, saved_bc
-         LOGICAL                                            :: use_native_z
+         INTEGER                                            :: handle
 
          CALL timeset(routineN, handle)
 
@@ -280,27 +310,7 @@ CONTAINS
                CALL ps_wavelet_create(poisson_env%parameters, poisson_env%wavelet, &
                                       density%pw_grid)
             CASE (pw_poisson_implicit)
-               ALLOCATE (poisson_env%green_fft)
-               use_native_z = ps_implicit_can_use_native_dct_z( &
-                              poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid, &
-                              poisson_env%parameters)
-               saved_bc = poisson_env%parameters%ps_implicit_params%boundary_condition
-               IF (use_native_z) THEN
-                  IF (ASSOCIATED(poisson_env%dct_pw_grid)) THEN
-                     CALL pw_grid_release(poisson_env%dct_pw_grid)
-                  END IF
-                  poisson_env%parameters%ps_implicit_params%boundary_condition = MIXED_PERIODIC_BC
-               END IF
-               CALL pw_green_create(poisson_env%green_fft, cell_hmat=poisson_env%cell_hmat, &
-                                    pw_pool=poisson_env%pw_pools(poisson_env%pw_level)%pool, &
-                                    poisson_params=poisson_env%parameters, &
-                                    mt_super_ref_pw_grid=poisson_env%mt_super_ref_pw_grid, &
-                                    dct_pw_grid=poisson_env%dct_pw_grid)
-               poisson_env%parameters%ps_implicit_params%boundary_condition = saved_bc
-               CALL ps_implicit_create(poisson_env%pw_pools(poisson_env%pw_level)%pool, &
-                                       poisson_env%parameters, &
-                                       poisson_env%dct_pw_grid, &
-                                       poisson_env%green_fft, poisson_env%implicit_env)
+               CALL pw_poisson_rebuild_implicit(poisson_env)
             CASE (pw_poisson_none)
             CASE default
                CPABORT("Unknown Poisson solver")

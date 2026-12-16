@@ -179,14 +179,16 @@ CONTAINS
 !> \author Fawzi, based on previous functions by JGH and Teo
 ! **************************************************************************************************
    SUBROUTINE pw_green_create(green, poisson_params, cell_hmat, pw_pool, &
-                              mt_super_ref_pw_grid, dct_pw_grid)
+                              mt_super_ref_pw_grid, dct_pw_grid, skip_dct_grid)
       TYPE(greens_fn_type), INTENT(OUT)                  :: green
       TYPE(pw_poisson_parameter_type), INTENT(IN)        :: poisson_params
       REAL(KIND=dp), DIMENSION(3, 3), INTENT(IN)         :: cell_hmat
       TYPE(pw_pool_type), POINTER                        :: pw_pool
       TYPE(pw_grid_type), POINTER                        :: mt_super_ref_pw_grid, dct_pw_grid
+      LOGICAL, INTENT(IN), OPTIONAL                      :: skip_dct_grid
 
       INTEGER                                            :: dim, i, ig, iz, n, nz
+      LOGICAL                                            :: skip_dct
       REAL(KIND=dp)                                      :: g2, g3d, gg, gxy, gz, j0g, j1g, k0g, &
                                                             k1g, rlength, zlength
       REAL(KIND=dp), DIMENSION(3)                        :: abc
@@ -194,6 +196,8 @@ CONTAINS
       TYPE(pw_grid_type), POINTER                        :: dct_grid
       TYPE(pw_pool_type), POINTER                        :: pw_pool_xpndd
 
+      skip_dct = .FALSE.
+      IF (PRESENT(skip_dct_grid)) skip_dct = skip_dct_grid
       !CPASSERT(cell%orthorhombic)
       DO i = 1, 3
          abc(i) = cell_hmat(i, i)
@@ -294,8 +298,9 @@ CONTAINS
                                        special_dimension=green%special_dimension, slab_size=green%slab_size, &
                                        super_ref_pw_grid=mt_super_ref_pw_grid)
          CASE (PS_IMPLICIT)
-            IF ((poisson_params%ps_implicit_params%boundary_condition == MIXED_BC) .OR. &
-                (poisson_params%ps_implicit_params%boundary_condition == NEUMANN_BC)) THEN
+            IF ((.NOT. skip_dct) .AND. &
+                ((poisson_params%ps_implicit_params%boundary_condition == MIXED_BC) .OR. &
+                 (poisson_params%ps_implicit_params%boundary_condition == NEUMANN_BC))) THEN
                CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
                NULLIFY (green%dct_influence_fn)
                ALLOCATE (green%dct_influence_fn)
