@@ -1,6 +1,6 @@
 # CP2K Accelerated Feature Coverage Matrix
 
-Summary of computational paths accelerated by the MLIR AOT stack and modernized C++20 subsystems (`-DCP2K_USE_MLIR=ON`), clearly distinguishing three separate maturity stages:
+Summary of computational paths accelerated by the MLIR AOT stack and modernized C++20 subsystems (mandatory build-time MLIR AOT), clearly distinguishing three separate maturity stages:
 
 1. **Generated Kernel (Codegen)**: MLIR schedule compiles to native `.o` / PTX and passes IR/ASM structural checks (`0` heap allocations, expected SIMD/PTX instruction classes).
 2. **Integrated Computational Path**: Wired into CP2K's production C/Fortran runtime with native fallback and explicit runtime switches.

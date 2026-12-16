@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _KEY_ISA_FLAGS = (
     "avx2",
@@ -317,6 +317,51 @@ def extract_external_input_hashes(
     return hashes
 
 
+# Artifacts only a build with the (mandatory) MLIR AOT stack produces.
+_MLIR_BUILD_ARTIFACTS: Tuple[str, ...] = (
+    "mlir/ir/cp2k_mlir_kernels_abi.h",
+    "lib/libcp2k_mlir.a",
+    "lib64/libcp2k_mlir.a",
+)
+_CMAKE_FALSE = ("OFF", "FALSE", "0", "NO", "N", "IGNORE", "NOTFOUND")
+_CMAKE_TRUE = ("ON", "TRUE", "1", "YES", "Y")
+
+
+def mlir_build_artifacts_present(build_dir: Optional[Path]) -> Optional[bool]:
+    """Return True/False if MLIR AOT build artifacts exist in a configured build dir, None if unknown."""
+    if build_dir is None:
+        return None
+    try:
+        bdir = Path(build_dir)
+        if not bdir.is_dir():
+            return None
+        return any((bdir / rel).is_file() for rel in _MLIR_BUILD_ARTIFACTS)
+    except OSError:
+        return None
+
+
+def detect_mlir_enabled(cache: Mapping[str, str], build_dir: Optional[Path] = None) -> bool:
+    """Derive whether a build actually contains the MLIR AOT backends.
+
+    Verified build artifacts win over CMakeCache keys, because both historical directions of
+    reconfiguration leave stale keys behind:
+      * legacy optional MLIR reconfigured ON -> OFF keeps CP2K_MLIR_TARGET/OPT next to
+        CP2K_USE_MLIR=OFF but never builds MLIR artifacts (not enabled);
+      * modern mandatory MLIR configured over an old OFF cache keeps CP2K_USE_MLIR=OFF but
+        builds the AOT kernels (enabled).
+    Without artifact evidence, an explicit CP2K_USE_MLIR=OFF is authoritative (legacy build);
+    otherwise any modern MLIR key (or an explicit ON) means mandatory MLIR.
+    """
+    if mlir_build_artifacts_present(build_dir):
+        return True
+    raw_use_mlir = (cache.get("CP2K_USE_MLIR") or "").strip().upper()
+    if raw_use_mlir in _CMAKE_FALSE or raw_use_mlir.endswith("-NOTFOUND"):
+        return False
+    if raw_use_mlir in _CMAKE_TRUE:
+        return True
+    return any(key.startswith("CP2K_MLIR_") for key in cache)
+
+
 def enrich_provenance(
     base_prov: Dict[str, Any],
     build: Any,
@@ -343,15 +388,7 @@ def enrich_provenance(
     cxx = cache.get("CMAKE_CXX_COMPILER")
     fc = cache.get("CMAKE_Fortran_COMPILER")
 
-    raw_use_mlir = (cache.get("CP2K_USE_MLIR") or "").strip().upper()
-    if bool(cache.get("CP2K_MLIR_TARGET") or cache.get("CP2K_MLIR_OPT")):
-        mlir_enabled = True
-    elif raw_use_mlir in ("OFF", "FALSE", "0", "NO"):
-        mlir_enabled = False
-    elif raw_use_mlir in ("ON", "TRUE", "1", "YES"):
-        mlir_enabled = True
-    else:
-        mlir_enabled = False
+    mlir_enabled = detect_mlir_enabled(cache, getattr(build, "build_dir", None))
 
     libraries: Dict[str, Any] = {
         "mpi": cache.get("MPI_C_VERSION") or ("enabled" if getattr(build, "use_mpi", False) else "disabled"),

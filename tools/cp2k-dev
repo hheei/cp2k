@@ -6776,7 +6776,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         eff_auto_base_mode = "off" if args.no_auto_base else config.auto_base_mode
 
         if args.command == "doctor":
-            report = collect_doctor_report(repo, build.build_dir)
+            report = collect_doctor_report(
+                repo, build.build_dir, ranks=budget["mpiranks"], threads=budget["ompthreads"]
+            )
             print(render_doctor_report(report, as_json=args.json))
             return EXIT_FAIL if report["status"] == "error" else EXIT_OK
 

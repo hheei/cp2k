@@ -2087,7 +2087,8 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             self.repo,
             data_dir=self.repo / "data",
         )
-        self.assertTrue(stale_off_cur_on["libraries"]["mlir_enabled"])
+        # Without verified build artifacts an explicit legacy OFF wins over stale MLIR keys
+        self.assertFalse(stale_off_cur_on["libraries"]["mlir_enabled"])
 
         # 4. 6-dimension comparability catches compiler_flags & measurement differences
         base_a = {
@@ -2403,6 +2404,147 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             self.assertEqual(pre_restart.read_text(encoding="utf-8"), "MUTATED_AFTER_RUN\n")
         finally:
             _make_executable(self.bdir / "bin" / "cp2k.psmp", orig_exe)
+
+
+class TestMlirProvenanceAndAdvisories(unittest.TestCase):
+    """Astra LOW #1 (legacy MLIR metadata) + user-flag advisory diagnostics."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _build_dir(self, name: str, with_mlir_artifact: bool) -> Path:
+        bdir = self.root / name
+        (bdir / "mlir" / "ir").mkdir(parents=True)
+        (bdir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
+        if with_mlir_artifact:
+            (bdir / "mlir" / "ir" / "cp2k_mlir_kernels_abi.h").write_text("/* abi */\n", encoding="utf-8")
+        return bdir
+
+    def test_mlir_enabled_legacy_vs_modern_caches(self):
+        from cp2k_dev_lib.provenance_compare import detect_mlir_enabled
+
+        # (a) legacy optional-MLIR build configured OFF
+        self.assertFalse(detect_mlir_enabled({"CP2K_USE_MLIR": "OFF"}))
+        self.assertFalse(
+            detect_mlir_enabled({"CP2K_USE_MLIR": "OFF"}, self._build_dir("legacy_off", False))
+        )
+        # (b) legacy ON -> OFF reconfigure: stale CP2K_MLIR_TARGET/OPT, no MLIR artifact built
+        stale = {"CP2K_USE_MLIR": "OFF", "CP2K_MLIR_TARGET": "x86_avx512", "CP2K_MLIR_OPT": "opt"}
+        self.assertFalse(detect_mlir_enabled(stale, self._build_dir("legacy_on_off", False)))
+        self.assertFalse(detect_mlir_enabled(stale))
+        # (c) modern mandatory-MLIR fresh build (no CP2K_USE_MLIR key at all)
+        modern = {"CP2K_MLIR_TARGET": "x86_avx512", "CP2K_MLIR_MCPU": ""}
+        self.assertTrue(detect_mlir_enabled(modern, self._build_dir("modern", True)))
+        self.assertTrue(detect_mlir_enabled(modern))
+        self.assertTrue(detect_mlir_enabled(modern, self._build_dir("modern_unbuilt", False)))
+        # (d) modern build reconfigured over a legacy OFF cache: built MLIR artifact is authoritative
+        self.assertTrue(
+            detect_mlir_enabled(
+                {"CP2K_USE_MLIR": "OFF", "CP2K_MLIR_TARGET": "x86_avx512"},
+                self._build_dir("modern_over_off", True),
+            )
+        )
+        # Empty/unknown cache stays conservative
+        self.assertFalse(detect_mlir_enabled({}))
+
+    def test_runtime_thread_advisories(self):
+        from cp2k_dev_lib.env_doctor import collect_runtime_advisories, parse_omp_stacksize_bytes
+
+        self.assertEqual(parse_omp_stacksize_bytes("64M"), 64 * 1024**2)
+        self.assertEqual(parse_omp_stacksize_bytes("512"), 512 * 1024)
+        self.assertEqual(parse_omp_stacksize_bytes("2g"), 2 * 1024**3)
+        self.assertIsNone(parse_omp_stacksize_bytes("huge"))
+
+        good = {
+            "OMP_NUM_THREADS": "2",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_PROC_BIND": "close",
+            "OMP_STACKSIZE": "64M",
+        }
+        self.assertEqual(collect_runtime_advisories(good, ranks=8), [])
+        # Serial single-thread runs never warn
+        self.assertEqual(collect_runtime_advisories({}, ranks=1, threads=1), [])
+
+        over = collect_runtime_advisories({**good, "OPENBLAS_NUM_THREADS": "4"}, ranks=2)
+        self.assertTrue(any("OPENBLAS_NUM_THREADS=4" in a and "oversubscribes" in a for a in over))
+        mkl = collect_runtime_advisories({**good, "MKL_NUM_THREADS": "8"}, ranks=2)
+        self.assertTrue(any("MKL_NUM_THREADS=8" in a for a in mkl))
+        unset = dict(good)
+        del unset["OPENBLAS_NUM_THREADS"]
+        unset_adv = collect_runtime_advisories(unset, ranks=4, threads=1)
+        self.assertTrue(any("unset" in a and "OPENBLAS_NUM_THREADS=1" in a for a in unset_adv))
+
+        nobind = dict(good)
+        del nobind["OMP_PROC_BIND"]
+        self.assertTrue(any("OMP_PROC_BIND unset" in a for a in collect_runtime_advisories(nobind)))
+        small = collect_runtime_advisories({**good, "OMP_STACKSIZE": "4M"})
+        self.assertTrue(any("OMP_STACKSIZE=4M" in a for a in small))
+        # Explicit thread count overrides OMP_NUM_THREADS
+        self.assertEqual(collect_runtime_advisories({**good, "OMP_PROC_BIND": ""}, threads=1), [])
+
+    def test_build_advisories_and_doctor_report(self):
+        from cp2k_dev_lib.env_doctor import (
+            collect_build_advisories,
+            collect_doctor_report,
+            render_doctor_report,
+        )
+
+        tuned = {
+            "CMAKE_BUILD_TYPE": "Release",
+            "CP2K_USE_ELPA": "ON",
+            "CP2K_USE_LIBXSMM": "ON",
+            "CP2K_USE_FFTW3": "ON",
+            "CP2K_MLIR_MCPU": "native",
+            "CMAKE_C_COMPILER": "/usr/bin/gcc",
+            "CMAKE_CXX_COMPILER": "/usr/bin/g++",
+            "CMAKE_Fortran_COMPILER": "/usr/bin/gfortran",
+        }
+        self.assertEqual(collect_build_advisories(tuned), [])
+        self.assertEqual(collect_build_advisories({}), [])
+
+        weak = {
+            **tuned,
+            "CP2K_USE_ELPA": "OFF",
+            "CP2K_USE_LIBXSMM": "OFF",
+            "CP2K_USE_FFTW3": "OFF",
+            "CP2K_MLIR_MCPU": "",
+            "CMAKE_CXX_COMPILER": "/opt/intel/bin/icpx",
+            "CMAKE_CXX_FLAGS": "-O2",
+        }
+        adv = collect_build_advisories(weak)
+        for needle in ("CP2K_USE_ELPA=ON", "CP2K_USE_LIBXSMM=ON", "CP2K_USE_FFTW3=ON",
+                       "CP2K_MLIR_MCPU=native", "icpx"):
+            self.assertTrue(any(needle in a for a in adv), needle)
+        # GNU Release builds get -march=native from CP2K itself; non-GNU with -march is fine
+        self.assertFalse(any("gcc" in a or "gfortran" in a for a in adv))
+        self.assertEqual(
+            [a for a in collect_build_advisories({**tuned, "CMAKE_CXX_COMPILER": "icpx",
+                                                  "CMAKE_CXX_FLAGS": "-march=native"})],
+            [],
+        )
+        # Debug builds skip ISA hints
+        self.assertFalse(
+            any("CP2K_MLIR_MCPU" in a for a in collect_build_advisories({**weak, "CMAKE_BUILD_TYPE": "Debug"}))
+        )
+
+        bdir = self.root / "doctor_build"
+        bdir.mkdir()
+        (bdir / "CMakeCache.txt").write_text(
+            "CMAKE_BUILD_TYPE:STRING=Release\nCP2K_USE_ELPA:BOOL=OFF\nCP2K_USE_FFTW3:BOOL=ON\n"
+            "CP2K_MLIR_MCPU:STRING=native\n",
+            encoding="utf-8",
+        )
+        env = {"PATH": os.environ.get("PATH", ""), "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2"}
+        report = collect_doctor_report(None, bdir, env=env, ranks=2, threads=2)
+        self.assertTrue(any("ELPA" in a for a in report["advisories"]))
+        self.assertTrue(any("OPENBLAS_NUM_THREADS=2" in a for a in report["advisories"]))
+        self.assertIn("[ADVISE]", render_doctor_report(report))
+        # Advisories never escalate the doctor status on their own
+        self.assertEqual(report["status"] == "warn", bool(report["warnings"]) and not report["errors"])
 
 
 if __name__ == "__main__":

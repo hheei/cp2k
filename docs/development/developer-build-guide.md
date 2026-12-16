@@ -6,7 +6,7 @@ Technical reference for CP2K's build-performance architecture, orthogonal config
 
 ## 1. Measured Build-Performance Baseline & Improvements
 
-Measured on Linux x86-64 (AMD Ryzen 9 9950X 16c/32t, 46 GiB RAM, GCC 14.2 / GFortran 13.3, CMake 3.28.3, Ninja 1.11.1, `ccache` 4.9.1, `mold` 2.30.0, MLIR 20.1.7) against `build/cp2k` (`RelWithDebInfo`, `CP2K_USE_MPI=ON`, `CP2K_USE_MLIR=ON`, `CP2K_USE_TRIC=ON`, `BUILD_SHARED_LIBS=ON`):
+Measured on Linux x86-64 (AMD Ryzen 9 9950X 16c/32t, 46 GiB RAM, GCC 14.2 / GFortran 13.3, CMake 3.28.3, Ninja 1.11.1, `ccache` 4.9.1, `mold` 2.30.0, MLIR 20.1.7) against `build/cp2k` (`RelWithDebInfo`, `CP2K_USE_MPI=ON`, mandatory MLIR AOT, `CP2K_USE_TRIC=ON`, `BUILD_SHARED_LIBS=ON`):
 
 | Developer Workflow (`ninja -j 8 cp2k-bin`) | Before | After | Speedup / Reduction | Root Cause Resolved |
 | --- | ---: | ---: | ---: | --- |
@@ -37,7 +37,7 @@ Configuration dimensions remain orthogonal—reusing native CMake options and ex
 | **Compiler Cache** | `CP2K_COMPILER_CACHE=auto\|ON\|OFF` | `auto` enables `ccache`/`sccache` for C/C++ when `CMAKE_{C,CXX}_COMPILER_LAUNCHER` and `CCACHE_DISABLE` are unset. |
 | **Fortran / Dependency Graph** | `CP2K_FYPP_SKIP_PLAIN=ON\|OFF`, `CP2K_OPTIMIZE_DEPENDENCIES=ON\|OFF`, `CP2K_LINK_DEPENDS_NO_SHARED=ON\|OFF` | All `ON` by default; `CP2K_FYPP_SKIP_PLAIN` routes only files containing `#:`, `$:`, `@:`, `${`, `@{`, or leading `#!` through `fypp` (re-run `cmake <build-dir>` if adding a new fypp directive to a previously plain `.F` file). |
 | **Resource-Aware Ninja Pools** | `CP2K_LINK_JOBS=auto\|<N>\|0`, `CP2K_COMPILE_JOBS=0\|<N>` | `CP2K_LINK_JOBS=auto` caps concurrent links to `1` (<16 GiB RAM) or `2` (>=16 GiB) via `CMAKE_JOB_POOLS`. |
-| **MLIR AOT & Caching** | `CP2K_USE_MLIR=OFF\|ON`, `CP2K_MLIR_TARGET=auto\|x86_avx512\|x86_avx2\|arm_sve`, `CP2K_MLIR_MCPU=""` (or `native` for workstation tuning), `CP2K_MLIR_CACHE_DIR` | Single-target AOT (`OFF` default); when `ON`, compiles only dirty payloads in parallel under Ninja and preserves `cp2k_mlir_kernels_abi.h` mtime when declarations are unchanged. Shared `CP2K_MLIR_CACHE_DIR` is used for portable/named targets and bypassed for `-mcpu=native`. |
+| **MLIR AOT & Caching** | `CP2K_MLIR_TARGET=auto\|x86_avx512\|x86_avx2\|x86_generic\|arm_sve\|aarch64_neon`, `CP2K_MLIR_MCPU=""` (or `native` for workstation tuning), `CP2K_MLIR_CACHE_DIR` | Mandatory single-target AOT; compiles only dirty payloads in parallel under Ninja and preserves `cp2k_mlir_kernels_abi.h` mtime when declarations are unchanged. Shared `CP2K_MLIR_CACHE_DIR` is used for portable/named targets and bypassed for `-mcpu=native`. |
 
 ---
 
@@ -58,4 +58,4 @@ Configuration dimensions remain orthogonal—reusing native CMake options and ex
 | Workflow | Trigger | Behavior & Resource Guardrails |
 | --- | --- | --- |
 | [ci.yml](../../.github/workflows/ci.yml) | `push` / `pull_request` (`dev`, `main`) | `cancel-in-progress: true` per PR/branch, consolidated into 2 jobs. Job 1 (`checks`) runs `tools/check_quality.py --base "$BASE_REF"`, coarse change classification, and CLI self-tests when `tools/` or `.github/` changed. Job 2 (`build-and-test`) runs only on code/test/MLIR changes using a single shared Pixi MLIR env: single-target (`x86_avx2`) verification of affected MLIR payloads, minimal Ubuntu deps + cached DBCSR/Libxc prefix, `mold`, `-j 4`, `CP2K_LINK_JOBS=1`, `CP2K_COMPILE_JOBS=4`, `-DTRIC_BUILD_TESTS=ON`, and `tools/cp2k-dev quick --base "$BASE_REF"` (without forcing `--smoketest` on directly modified regtest inputs and without per-SHA `ccache`/AOT cache churn). |
-| [extended-validation.yml](../../.github/workflows/extended-validation.yml) | `workflow_dispatch` *(opt-in)* | On-demand full 4-target MLIR matrix + ASan/UBSan/MPI legality suites, `check`/`verify` tiers across `Release`/`RelWithDebInfo`/`Debug`/`Generic`, `CP2K_USE_MLIR=ON\|OFF`, and optional `tools/check_install_smoke.sh`. |
+| [extended-validation.yml](../../.github/workflows/extended-validation.yml) | `workflow_dispatch` *(opt-in)* | On-demand full multi-target MLIR verify matrix + ASan/UBSan/MPI legality suites (`enable_mlir`), `check`/`verify` tiers across `Release`/`RelWithDebInfo`/`Debug`/`Generic`, and optional `tools/check_install_smoke.sh`. |

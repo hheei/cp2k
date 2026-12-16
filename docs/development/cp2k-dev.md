@@ -43,7 +43,7 @@ multi-worktree workspaces with an optional external `shared/` directory
 
 | Command | Mutates build? | Purpose |
 | --- | --- | --- |
-| `tools/cp2k-dev doctor` | No | Read-only environment diagnostics: inherited compilers (`CC`/`CXX`/`FC`/`PATH`), `cmake`/`ninja`/`mold`/`ccache`, active environment context, MLIR Python availability, and RAM-aware parallelism (`--json`). |
+| `tools/cp2k-dev doctor` | No | Read-only environment diagnostics: inherited compilers (`CC`/`CXX`/`FC`/`PATH`), `cmake`/`ninja`/`mold`/`ccache`, active environment context, MLIR Python availability, RAM-aware parallelism, and non-fatal `[ADVISE]` hints (BLAS/OpenMP oversubscription, `OMP_PROC_BIND`/`OMP_STACKSIZE`, ELPA/LIBXSMM/FFTW3, `CP2K_MLIR_MCPU`) (`--json`). |
 | `tools/cp2k-dev configure` | Yes | Thin CMake configure wrapper over inherited environment, build profiles, and explicit feature/compiler overrides (`--profile`, `--build-type`, `--mpi`, `--fftw`, `--libxc`, `--tric`, `--mlir`, optional `--setup-mlir`, `--reconfigure`, `--dry-run`). |
 | `tools/cp2k-dev install` | Yes | Build (optional `--skip-build`), run `cmake --install`, and verify installed `cp2k.<ext> --version`. |
 | `tools/cp2k-dev status` | No | Show worktree, config, git changes, build tree, MPI launcher, locks, cache, and binaries (`--json`). |

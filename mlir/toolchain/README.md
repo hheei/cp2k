@@ -33,11 +33,11 @@ To point at an environment in another location, set `MLIR_PYTHON=/path/to/python
 
 | Scenario | Recommended CMake Options |
 | --- | --- |
-| Personal workstation (portable default) | `-DCP2K_USE_MLIR=ON` (`TARGET=auto`, `MCPU=""` → `x86-64-v4` / `x86-64-v3` / `+sve`) |
-| Personal workstation (host-tuned) | `-DCP2K_USE_MLIR=ON -DCP2K_MLIR_MCPU=native` |
-| Homogeneous HPC cluster | `-DCP2K_USE_MLIR=ON -DCP2K_MLIR_TARGET=x86_avx512 -DCP2K_MLIR_MCPU=znver4` (or `sapphirerapids`) |
-| Heterogeneous HPC cluster | `-DCP2K_USE_MLIR=ON -DCP2K_MLIR_TARGET=x86_avx2` (`x86-64-v3` common ISA) |
-| Cross-compilation | `-DCP2K_USE_MLIR=ON -DCP2K_MLIR_TARGET=arm_sve` (optional `-DCP2K_MLIR_MCPU=neoverse-v2`) |
+| Personal workstation (portable default) | default (`TARGET=auto`, `MCPU=""` → `x86-64-v4` / `x86-64-v3` / `+sve`) |
+| Personal workstation (host-tuned) | `-DCP2K_MLIR_MCPU=native` |
+| Homogeneous HPC cluster | `-DCP2K_MLIR_TARGET=x86_avx512 -DCP2K_MLIR_MCPU=znver4` (or `sapphirerapids`) |
+| Heterogeneous HPC cluster | `-DCP2K_MLIR_TARGET=x86_avx2` (`x86-64-v3` common ISA) |
+| Cross-compilation | `-DCP2K_MLIR_TARGET=arm_sve` (optional `-DCP2K_MLIR_MCPU=neoverse-v2`) |
 
 ## Platform & Backend Support Levels
 

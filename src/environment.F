@@ -71,7 +71,7 @@ MODULE environment
    USE input_constants,                 ONLY: &
         callgraph_all, callgraph_none, do_cosma, do_cp2k, do_dgemm_blas, do_dgemm_spla, do_eip, &
         do_farming, do_fft_fftw3, do_fft_sg, do_fist, do_qs, do_scalapack, do_sirius, do_test, &
-        energy_run, mol_dyn_run, none_run
+        energy_run, fftw_plan_estimate, mol_dyn_run, none_run
    USE input_cp2k_global,               ONLY: create_global_section
    USE input_enumeration_types,         ONLY: enum_i2c,&
                                               enumeration_type
@@ -573,7 +573,7 @@ CONTAINS
       INTEGER, DIMENSION(:), POINTER                     :: i_force_eval
       LOGICAL                                            :: ata, do_echo_all_hosts, efl, explicit, &
                                                             flag, report_maxloc, trace, &
-                                                            trace_master
+                                                            trace_master, wisdom_exists
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(enumeration_type), POINTER                    :: enum1, enum2
       TYPE(keyword_type), POINTER                        :: keyword
@@ -892,6 +892,19 @@ CONTAINS
             WRITE (UNIT=output_unit, FMT="(T2,A,T71,I10)") &
                start_section_label//"| Minimum matrix size for Cholesky decomposition with DLAF", &
                globenv%dlaf_cholesky_n_min
+         END IF
+
+         ! Rank-0 advisory for production-scale parallel runs: FFTW ESTIMATE plans without
+         ! wisdom leave FFT performance on the table (hint only, never changes behaviour).
+         IF (globenv%default_fft_library == "FFTW3" .AND. &
+             globenv%fftw_plan_type == fftw_plan_estimate .AND. &
+             para_env%num_pe*num_threads >= 8) THEN
+            INQUIRE (FILE=TRIM(globenv%fftw_wisdom_file_name), EXIST=wisdom_exists)
+            IF (.NOT. wisdom_exists) THEN
+               WRITE (UNIT=output_unit, FMT="(T2,A)") &
+                  start_section_label//"| Advice: FFTW_PLAN_TYPE ESTIMATE and no FFTW wisdom file;", &
+                  start_section_label//"|   consider FFTW_PLAN_TYPE MEASURE + FFTW_WISDOM_FILE_NAME"
+            END IF
          END IF
 
 #if defined(__CHECK_DIAG)

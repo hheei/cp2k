@@ -278,14 +278,142 @@ def probe_mlir_environment(
     }
 
 
+_BLAS_THREAD_VARS: Tuple[str, ...] = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+_MIN_OMP_STACKSIZE_BYTES = 32 * 1024 * 1024
+_ARCH_FLAG_RE = re.compile(r"(?:^|\s)(?:-march=|-mcpu=|-xHost\b|-x[A-Z]|-tp=|-hcpu=)")
+_NON_GNU_COMPILER_RE = re.compile(
+    r"(icx|icpx|ifx|ifort|nvc|nvfortran|pgf|clang|flang|armclang|armflang|crayftn|craycc|amdclang)",
+    re.IGNORECASE,
+)
+
+
+def _env_int(env: Mapping[str, str], name: str) -> Optional[int]:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return None
+    m = re.match(r"^\s*(\d+)", raw)  # OMP_NUM_THREADS may be a nested list ("4,2")
+    return int(m.group(1)) if m else None
+
+
+def parse_omp_stacksize_bytes(raw: Optional[str]) -> Optional[int]:
+    """Parse OMP_STACKSIZE (number + optional B/K/M/G suffix; bare numbers are KiB)."""
+    if not raw:
+        return None
+    m = re.match(r"^\s*(\d+)\s*([bBkKmMgG]?)\s*$", raw)
+    if not m:
+        return None
+    scale = {"b": 1, "k": 1024, "": 1024, "m": 1024**2, "g": 1024**3}[m.group(2).lower()]
+    return int(m.group(1)) * scale
+
+
+def parse_cmake_cache_file(cache_path: Path) -> Dict[str, str]:
+    """Minimal read-only CMakeCache.txt parser (KEY:TYPE=VALUE)."""
+    data: Dict[str, str] = {}
+    try:
+        text = cache_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return data
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", "//")) or "=" not in line:
+            continue
+        lhs, val = line.split("=", 1)
+        key = lhs.split(":", 1)[0].strip()
+        if key:
+            data[key] = val.strip()
+    return data
+
+
+def _cache_on(cache: Mapping[str, str], key: str) -> bool:
+    return cache.get(key, "").strip().upper() in ("ON", "TRUE", "1", "YES", "Y")
+
+
+def collect_runtime_advisories(
+    env: Mapping[str, str], *, ranks: Optional[int] = None, threads: Optional[int] = None
+) -> List[str]:
+    """Advise on BLAS/OpenMP runtime settings that silently cost performance (never fatal)."""
+    nthreads = threads if threads is not None else (_env_int(env, "OMP_NUM_THREADS") or 1)
+    nranks = ranks if ranks is not None else 1
+    advisories: List[str] = []
+    if nranks > 1 or nthreads > 1:
+        blas = {var: _env_int(env, var) for var in _BLAS_THREAD_VARS}
+        if all(v is None for v in blas.values()):
+            advisories.append(
+                f"OPENBLAS_NUM_THREADS/MKL_NUM_THREADS unset with {nranks} rank(s) x {nthreads} "
+                "thread(s): threaded BLAS may oversubscribe cores; export OPENBLAS_NUM_THREADS=1 "
+                "(MKL_NUM_THREADS=1) for direct mpiexec launches (cp2k-dev run defaults to 1)."
+            )
+        for var, val in blas.items():
+            if val is not None and val > 1:
+                advisories.append(
+                    f"{var}={val} with {nranks} rank(s) x {nthreads} thread(s) oversubscribes "
+                    f"cores (CP2K parallelizes with MPI/OpenMP itself); set {var}=1."
+                )
+    if nthreads > 1:
+        if not env.get("OMP_PROC_BIND", "").strip():
+            advisories.append(
+                f"OMP_PROC_BIND unset with {nthreads} OpenMP threads: threads may migrate; "
+                "set OMP_PROC_BIND=close and OMP_PLACES=cores."
+            )
+        stack = parse_omp_stacksize_bytes(env.get("OMP_STACKSIZE"))
+        if stack is None or stack < _MIN_OMP_STACKSIZE_BYTES:
+            shown = env.get("OMP_STACKSIZE", "").strip() or "unset"
+            advisories.append(
+                f"OMP_STACKSIZE={shown} with {nthreads} OpenMP threads: small per-thread stacks "
+                "can crash large threaded kernels; set OMP_STACKSIZE=64M."
+            )
+    return advisories
+
+
+def collect_build_advisories(cache: Mapping[str, str]) -> List[str]:
+    """Hint at mature performance libraries/flags left off in a configured build (never fatal)."""
+    if not cache:
+        return []
+    advisories: List[str] = []
+    if not _cache_on(cache, "CP2K_USE_ELPA"):
+        advisories.append(
+            "ELPA disabled: dense eigensolvers fall back to ScaLAPACK; consider -DCP2K_USE_ELPA=ON."
+        )
+    if not _cache_on(cache, "CP2K_USE_LIBXSMM"):
+        advisories.append(
+            "LIBXSMM disabled: DBCSR/DBM small-matrix kernels lose JIT GEMMs; consider "
+            "-DCP2K_USE_LIBXS=ON -DCP2K_USE_LIBXSMM=ON."
+        )
+    if not _cache_on(cache, "CP2K_USE_FFTW3"):
+        advisories.append(
+            "FFTW3 disabled: FFTs fall back to the slower built-in FFTSG; consider -DCP2K_USE_FFTW3=ON."
+        )
+    btype = cache.get("CMAKE_BUILD_TYPE", "").strip()
+    if btype.upper() == "RELEASE":
+        if not cache.get("CP2K_MLIR_MCPU", "").strip():
+            advisories.append(
+                "CP2K_MLIR_MCPU is empty (portable MLIR ISA baseline): for host-tuned AOT kernels "
+                "configure with -DCP2K_MLIR_MCPU=native (or the target CPU name)."
+            )
+        for lang in ("C", "CXX", "Fortran"):
+            comp = Path(cache.get(f"CMAKE_{lang}_COMPILER", "")).name
+            if not comp or not _NON_GNU_COMPILER_RE.search(comp):
+                continue  # GNU Release builds add -march=native automatically
+            flags = " ".join(
+                cache.get(key, "") for key in (f"CMAKE_{lang}_FLAGS", f"CMAKE_{lang}_FLAGS_RELEASE")
+            )
+            if not _ARCH_FLAG_RE.search(flags):
+                advisories.append(
+                    f"Release {lang} compiler {comp} has no -march/-mcpu in CMAKE_{lang}_FLAGS: "
+                    "add a host ISA flag (e.g. -march=native) for vectorized kernels."
+                )
+    return advisories
+
+
 def collect_doctor_report(
     repo: Optional[Path],
     build_dir: Optional[Path] = None,
     *,
     env: Optional[Mapping[str, str]] = None,
+    ranks: Optional[int] = None,
+    threads: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Collect read-only host/environment diagnostics without managing external environments."""
-    del build_dir
     env_map = env if env is not None else os.environ
     cpus = os.cpu_count() or 1
     ram_gib = detect_memory_gib()
@@ -378,6 +506,11 @@ def collect_doctor_report(
                 "Install pixi or provide an LLVM/MLIR 20 Python environment via MLIR_PYTHON / MLIR_TOOLCHAIN_BIN."
             )
 
+    # Advisories hint at user-controlled flags/settings; they never change the doctor status.
+    advisories = collect_runtime_advisories(env_map, ranks=ranks, threads=threads)
+    if build_dir is not None:
+        advisories.extend(collect_build_advisories(parse_cmake_cache_file(Path(build_dir) / "CMakeCache.txt")))
+
     status = "error" if errors else ("warn" if warnings else "ok")
     return {
         "status": status,
@@ -400,6 +533,7 @@ def collect_doctor_report(
         "errors": errors,
         "warnings": warnings,
         "recommendations": recommendations,
+        "advisories": advisories,
     }
 
 
@@ -475,4 +609,6 @@ def render_doctor_report(report: Mapping[str, Any], *, as_json: bool = False) ->
         lines.append(f"  [WARN]  {w}")
     for r in report["recommendations"]:
         lines.append(f"  -> {r}")
+    for a in report.get("advisories", []):
+        lines.append(f"  [ADVISE] {a}")
     return "\n".join(lines)

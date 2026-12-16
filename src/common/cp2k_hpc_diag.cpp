@@ -11,6 +11,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/resource.h>
@@ -82,6 +83,31 @@ private:
   int pos_ = 0;
 };
 
+/* Rank-0 startup hints for user-controlled runtime settings that silently cost
+ * performance. Evaluated once at startup and written to the CP2K output unit
+ * only (never stderr, never on hot paths). */
+void append_runtime_advice(StrBuf &out, int mpi_ranks,
+                           int omp_threads) noexcept {
+  if (mpi_ranks > 1 || omp_threads > 1) {
+    for (const char *var : {"OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"}) {
+      const int nblas = cp2k::hpc::parse_env_int(var, 0);
+      if (nblas > 1) {
+        out.appendf("MLIR| Advice: %s=%d with MPI=%d x OMP=%d oversubscribes "
+                    "cores; set %s=1\n",
+                    var, nblas, mpi_ranks, omp_threads, var);
+      }
+    }
+  }
+  if (omp_threads > 1) {
+    const char *bind = std::getenv("OMP_PROC_BIND");
+    if (bind == nullptr || bind[0] == '\0') {
+      out.appendf("MLIR| Advice: OMP_PROC_BIND unset with OMP=%d; set "
+                  "OMP_PROC_BIND=close OMP_PLACES=cores\n",
+                  omp_threads);
+    }
+  }
+}
+
 } // namespace
 
 extern "C" {
@@ -132,6 +158,7 @@ int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
   out.appendf("MLIR|   OT       : %-20s  Core PP  : %s\n",
               ot_on ? "1D row-slab" : "fallback (CP2K)",
               core_on ? "C++20 Vec8 / MLIR" : "fallback (CP2K)");
+  append_runtime_advice(out, mpi_ranks, omp_threads);
   return out.length();
 }
 

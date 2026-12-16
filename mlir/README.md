@@ -1,6 +1,6 @@
 # CP2K MLIR AOT Compiler & Accelerated Subsystems
 
-Opt-in MLIR AOT compiler infrastructure (`-DCP2K_USE_MLIR=OFF` by default) paired with modern C++20 computational subsystems for **nonlocal vdW**, **GPW XC/PBE**, **realspace Grid**, **distributed PW/FFT**, **SCF/OT**, and **Core pseudopotentials**.
+Mandatory build-time MLIR AOT compiler infrastructure (zero runtime Python/LLVM dependency) paired with modern C++20 computational subsystems for **nonlocal vdW**, **GPW XC/PBE**, **realspace Grid**, **distributed PW/FFT**, **SCF/OT**, and **Core pseudopotentials**.
 
 - **MLIR Python Bindings AOT Stack** (`mlir/schedule-library/`): target-agnostic `tensor`/`linalg` payloads, shared FP64 transcendental math, upstream Transform Dialect schedules validated by pre-transform `PatternContract` checks, and an IR-derived C ABI header (`cp2k_mlir_kernels_abi.h`) compiled AOT into native object libraries.
 - **Production C++20 Subsystems** (`src/{common,ot,pw,xc,aobasis}/`): clean `ISO_C_BINDING` / C ABI boundaries, with active `vdW` and `Grid` bridges in `mlir/csrc/`. Zero Python or LLVM/MLIR runtime dependencies in `cp2k.psmp` or `libcp2k.so`.
@@ -33,8 +33,8 @@ Standalone scripts default to worktree-local `tmp/` scratch paths (gitignored vi
 # Run standalone ASan + UBSan (+ MPI for OT) legality and 113-bit quad-precision math suites
 ./mlir/scripts/run_legality_tests.sh
 
-# Build CP2K with MLIR enabled (portable host-detected target; add -DCP2K_MLIR_MCPU=native for workstation tuning)
-cmake -S . -B <build_dir> -DCP2K_USE_MLIR=ON
+# Build CP2K (MLIR AOT is mandatory; portable host-detected target, add -DCP2K_MLIR_MCPU=native for workstation tuning)
+cmake -S . -B <build_dir>
 cmake --build <build_dir> --target cp2k-bin -j 16
 ```
 
@@ -56,7 +56,7 @@ For HPC clusters and cross-compilation target selection, see [toolchain/README.m
 
 ## Runtime Attribution Switches
 
-Single binary, no rebuild required (`1` = enabled by default when built with `-DCP2K_USE_MLIR=ON`, `0` = native CP2K fallback):
+Single binary, no rebuild required (`1` = enabled by default, `0` = native CP2K fallback):
 
 - `CP2K_MLIR_CORE=0|1`: Core pseudopotentials (8-wide MLIR + C++20 `Vec8` Obara–Saika PPL and factorized PPNL forces)
 - `CP2K_MLIR_OT=0|1`: Persistent 1D row-slab SCF/OT engine with read-only preconditioner import (`CP2K_MLIR_OT_DM=0|1`, fixed at session creation)

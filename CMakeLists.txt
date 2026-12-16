@@ -1399,6 +1399,9 @@ if(NOT CP2K_USE_TRIC)
   message("  - TRIC")
 endif()
 
+include(PerformanceAdvisories)
+cp2k_report_performance_advisories()
+
 message(
   "\n"
   "After building and installing CP2K, run the regtests with:\n"

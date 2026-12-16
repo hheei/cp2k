@@ -9,7 +9,7 @@ Research-oriented fork of [CP2K v2026.2](https://github.com/cp2k/cp2k/tree/v2026
 
 | Area | What changes in this fork |
 | --- | --- |
-| MLIR AOT compiler (`mlir/`) | Official MLIR Python bindings stack with a single payload registry, IR-derived C ABI, portable multi-target schedules (`x86_avx512`, `x86_avx2`, `arm_sve`, `sm_80` PTX), and cancellation-free FP64 transcendentals (opt-in via `-DCP2K_USE_MLIR=ON`, zero runtime Python/MLIR dependency). |
+| MLIR AOT compiler (`mlir/`) | Official MLIR Python bindings stack with a single payload registry, IR-derived C ABI, portable multi-target schedules (`x86_avx512`, `x86_avx2`, `x86_generic`, VL-agnostic `arm_sve`, `aarch64_neon`, `nvidia_gpu`, `amd_gpu`), and cancellation-free FP64 transcendentals (mandatory build-time AOT, zero runtime Python/MLIR dependency). |
 | Modernized C++20 subsystems (`src/`) | Shared header-only HPC runtime (`src/common/`), 1D row-slab distributed OT/preconditioner solver (`src/ot/`), distributed half-spectrum PW/FFT and ray-space XC (`src/pw/`, `src/xc/`), and portable zero-intrinsic Core pseudopotentials (`src/aobasis/`). |
 | TRIC optimizer (`plugins/tric/`) | Rewritten and extended Translation-Rotation-Internal-Coordinates geometry optimizer plugin. |
 | Incremental workflow (`tools/cp2k-dev`) | Isolated build-timestamp/Git-revision modules, change-aware target and regtest selection, content-hashed pass caching, on-demand build profiles, declarative benchmarks (`tools/benchmarks/`), and lock-coordinated concurrent worktrees. |
@@ -44,7 +44,7 @@ To enable the opt-in MLIR AOT compiler and accelerated C++20 subsystems (disable
 
 ```shell
 cmake -S . -B build -G Ninja \
-  -DCP2K_USE_MPI=ON -DCP2K_USE_DBCSR_CONFIG=ON -DCP2K_USE_MLIR=ON
+  -DCP2K_USE_MPI=ON -DCP2K_USE_DBCSR_CONFIG=ON
 cmake --build build --target cp2k-bin
 ```
 
