@@ -4,7 +4,7 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  Zero-Expansion Native NEUMANN_DIRECTIONS Z (FFTW_REDFT00 + 2D-XY R2C/C2R)  */
+/*  Zero-Expansion Cell-Centred Z-DCT (FFTW_REDFT10/01 + 2D-XY R2C/C2R)       */
 /*----------------------------------------------------------------------------*/
 #include "pw_dct_z.hpp"
 #include "pw_fft_plan.hpp"
@@ -62,15 +62,14 @@ struct DctZPlan {
   uint64_t layout_hash = 0;
 
   /* Derived sizes */
-  int32_t n_z1 = 0; /* nz + 1 */
-  int32_t ldz = 0;  /* 8-aligned padded row stride >= n_z1 */
+  int32_t ldz = 0;  /* 8-aligned padded row stride >= nz */
   int32_t nx_h = 0; /* nx / 2 + 1 */
   int64_t nxy_loc = 0;
   int32_t kz_my_start = 0, kz_my_cnt = 0;
 
   /* Per-rank tile bounds & kz partitions */
   std::vector<int32_t> x_start, x_cnt, y_start, y_cnt;
-  std::vector<int32_t> kz_start, kz_cnt, kz_owner, kz_rel;
+  std::vector<int32_t> kz_start, kz_cnt;
   std::vector<int32_t> scount, sdispl, rcount, rdispl;
 
   /* Precomputed squared wavevector tables */
@@ -81,8 +80,10 @@ struct DctZPlan {
   FftwBuffer<double> recv_buf;
 
   /* Single-threaded FFTW plans & thread-local scratch */
-  FftwPlan z_dct_b8;
-  FftwPlan z_dct_b1;
+  FftwPlan z_dct_fw_b8;
+  FftwPlan z_dct_fw_b1;
+  FftwPlan z_dct_bw_b8;
+  FftwPlan z_dct_bw_b1;
   FftwPlan xy_r2c;
   FftwPlan xy_c2r;
   std::vector<DctZThrWs> thr;
@@ -208,8 +209,7 @@ private:
       p.lz = lz;
       p.layout_hash = lhash;
 
-      p.n_z1 = nz + 1;
-      p.ldz = (p.n_z1 + 7) & ~7;
+      p.ldz = (nz + 7) & ~7;
       p.nx_h = nx / 2 + 1;
       p.nxy_loc = static_cast<int64_t>(p.nx_loc) * p.ny_loc;
 
@@ -220,16 +220,10 @@ private:
 
       p.kz_start.assign(np, 0);
       p.kz_cnt.assign(np, 0);
-      p.kz_owner.assign(p.n_z1, 0);
-      p.kz_rel.assign(p.n_z1, 0);
       for (int32_t r = 0; r < np; ++r) {
-        const auto [b, e] = cp2k::hpc::chunk_bounds(p.n_z1, r, np);
+        const auto [b, e] = cp2k::hpc::chunk_bounds(nz, r, np);
         p.kz_start[r] = static_cast<int32_t>(b);
         p.kz_cnt[r] = static_cast<int32_t>(e - b);
-        for (int64_t kz = b; kz < e; ++kz) {
-          p.kz_owner[kz] = r;
-          p.kz_rel[kz] = static_cast<int32_t>(kz - b);
-        }
       }
       p.kz_my_start = p.kz_start[my_pos];
       p.kz_my_cnt = p.kz_cnt[my_pos];
@@ -277,9 +271,9 @@ private:
         const double gy = by * static_cast<double>(ky);
         p.gy2[iy0] = gy * gy;
       }
-      p.gz2.resize(p.n_z1);
+      p.gz2.resize(nz);
       const double bz = kPi / lz;
-      for (int32_t kz = 0; kz < p.n_z1; ++kz) {
+      for (int32_t kz = 0; kz < nz; ++kz) {
         const double gz = bz * static_cast<double>(kz);
         p.gz2[kz] = gz * gz;
       }
@@ -291,7 +285,7 @@ private:
       const size_t pc_sz =
           static_cast<size_t>(ny) * static_cast<size_t>(p.nx_h);
       for (auto &w : p.thr) {
-        if (!w.z_wrk.allocate(z_sz) || !w.plane_r.allocate(pr_sz) ||
+        if (!w.z_wrk.allocate(z_sz, true) || !w.plane_r.allocate(pr_sz) ||
             !w.plane_c.allocate(pc_sz))
           return false;
       }
@@ -303,19 +297,27 @@ private:
       FftwSingleThreadGuard st_guard(saved_nth);
       const unsigned flag = dct_fftw_flag(plan_style);
 
-      int n_arr[1] = {p.n_z1};
-      fftw_r2r_kind kind[1] = {FFTW_REDFT00};
+      int n_arr[1] = {nz};
+      fftw_r2r_kind kind_fw[1] = {FFTW_REDFT10};
+      fftw_r2r_kind kind_bw[1] = {FFTW_REDFT01};
       double *z0 = p.thr[0].z_wrk.data();
-      p.z_dct_b8.reset(fftw_plan_many_r2r(1, n_arr, kZChunk, z0, nullptr, 1,
-                                           p.ldz, z0, nullptr, 1, p.ldz, kind,
-                                           flag));
-      p.z_dct_b1.reset(fftw_plan_r2r_1d(p.n_z1, z0, z0, FFTW_REDFT00, flag));
+      p.z_dct_fw_b8.reset(fftw_plan_many_r2r(1, n_arr, kZChunk, z0, nullptr, 1,
+                                              p.ldz, z0, nullptr, 1, p.ldz,
+                                              kind_fw, flag));
+      p.z_dct_fw_b1.reset(fftw_plan_r2r_1d(nz, z0, z0, FFTW_REDFT10, flag));
+      p.z_dct_bw_b8.reset(fftw_plan_many_r2r(1, n_arr, kZChunk, z0, nullptr, 1,
+                                              p.ldz, z0, nullptr, 1, p.ldz,
+                                              kind_bw, flag));
+      p.z_dct_bw_b1.reset(fftw_plan_r2r_1d(nz, z0, z0, FFTW_REDFT01, flag));
       p.xy_r2c.reset(fftw_plan_dft_r2c_2d(ny, nx, p.thr[0].plane_r.data(),
                                           p.thr[0].plane_c.data(), flag));
       p.xy_c2r.reset(fftw_plan_dft_c2r_2d(ny, nx, p.thr[0].plane_c.data(),
                                           p.thr[0].plane_r.data(), flag));
 
-      return static_cast<bool>(p.z_dct_b8) && static_cast<bool>(p.z_dct_b1) &&
+      return static_cast<bool>(p.z_dct_fw_b8) &&
+             static_cast<bool>(p.z_dct_fw_b1) &&
+             static_cast<bool>(p.z_dct_bw_b8) &&
+             static_cast<bool>(p.z_dct_bw_b1) &&
              static_cast<bool>(p.xy_r2c) && static_cast<bool>(p.xy_c2r);
     } catch (...) {
       return false;
@@ -436,10 +438,8 @@ void cp2k_pw_dct_z_stage1_fw(int32_t handle, const double *in_r3d) {
           if (bx == cp2k::pw::kZChunk) {
             cp2k::pw::pw_transpose_f64_2d(cp2k::pw::kZChunk, nz, in_r3d + xy_off,
                                           nullptr, 0, nxy_loc, z_wrk, ldz, 0);
-            for (int32_t b = 0; b < cp2k::pw::kZChunk; ++b)
-              z_wrk[b * ldz + nz] = z_wrk[b * ldz + (nz - 1)];
 
-            fftw_execute_r2r(p.z_dct_b8.get(), z_wrk, z_wrk);
+            fftw_execute_r2r(p.z_dct_fw_b8.get(), z_wrk, z_wrk);
 
             for (int32_t r = 0; r < np; ++r) {
               const int32_t kc = kz_cnt[r];
@@ -454,8 +454,7 @@ void cp2k_pw_dct_z_stage1_fw(int32_t handle, const double *in_r3d) {
               double *zb = z_wrk + b * ldz;
               for (int32_t iz = 0; iz < nz; ++iz)
                 zb[iz] = in_r3d[static_cast<int64_t>(iz) * nxy_loc + xy_off + b];
-              zb[nz] = zb[nz - 1];
-              fftw_execute_r2r(p.z_dct_b1.get(), zb, zb);
+              fftw_execute_r2r(p.z_dct_fw_b1.get(), zb, zb);
             }
             for (int32_t r = 0; r < np; ++r) {
               const int32_t k0 = kz_start[r], kc = kz_cnt[r];
@@ -579,8 +578,7 @@ void cp2k_pw_dct_z_stage2_xy_solve(int32_t handle, double scale) {
 #endif
 }
 
-void cp2k_pw_dct_z_stage3_bw(int32_t handle, double *out_r3d,
-                             double *out_nyq_xy) {
+void cp2k_pw_dct_z_stage3_bw(int32_t handle, double *out_r3d) {
 #if defined(__FFTW3)
   auto &p = cp2k::pw::DctZRegistry::instance().get(handle);
   const int32_t nx_loc = p.nx_loc, ny_loc = p.ny_loc, nz = p.nz;
@@ -615,15 +613,10 @@ void cp2k_pw_dct_z_stage3_bw(int32_t handle, double *out_r3d,
               }
             }
 
-            fftw_execute_r2r(p.z_dct_b8.get(), z_wrk, z_wrk);
+            fftw_execute_r2r(p.z_dct_bw_b8.get(), z_wrk, z_wrk);
 
             cp2k::pw::pw_transpose_f64_2d(nz, cp2k::pw::kZChunk, z_wrk, nullptr,
                                           0, ldz, out_r3d + xy_off, nxy_loc, 0);
-            if (out_nyq_xy) {
-              double *nyq_dst = out_nyq_xy + xy_off;
-              for (int32_t b = 0; b < cp2k::pw::kZChunk; ++b)
-                nyq_dst[b] = z_wrk[b * ldz + nz];
-            }
           } else {
             for (int32_t r = 0; r < np; ++r) {
               const int32_t k0 = kz_start[r], kc = kz_cnt[r];
@@ -638,11 +631,9 @@ void cp2k_pw_dct_z_stage3_bw(int32_t handle, double *out_r3d,
             }
             for (int32_t b = 0; b < bx; ++b) {
               double *zb = z_wrk + b * ldz;
-              fftw_execute_r2r(p.z_dct_b1.get(), zb, zb);
+              fftw_execute_r2r(p.z_dct_bw_b1.get(), zb, zb);
               for (int32_t iz = 0; iz < nz; ++iz)
                 out_r3d[static_cast<int64_t>(iz) * nxy_loc + xy_off + b] = zb[iz];
-              if (out_nyq_xy)
-                out_nyq_xy[xy_off + b] = zb[nz];
             }
           }
         }
@@ -650,7 +641,6 @@ void cp2k_pw_dct_z_stage3_bw(int32_t handle, double *out_r3d,
 #else
   (void)handle;
   (void)out_r3d;
-  (void)out_nyq_xy;
 #endif
 }
 

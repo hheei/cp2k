@@ -113,11 +113,11 @@ MODULE ps_implicit_methods
          REAL(C_DOUBLE), VALUE :: scale
       END SUBROUTINE cp2k_pw_dct_z_stage2_xy_solve
 
-      SUBROUTINE cp2k_pw_dct_z_stage3_bw(handle, out_r3d, out_nyq_xy) &
+      SUBROUTINE cp2k_pw_dct_z_stage3_bw(handle, out_r3d) &
          BIND(C, name="cp2k_pw_dct_z_stage3_bw")
          IMPORT :: C_INT, C_PTR
          INTEGER(C_INT), VALUE :: handle
-         TYPE(C_PTR), VALUE :: out_r3d, out_nyq_xy
+         TYPE(C_PTR), VALUE :: out_r3d
       END SUBROUTINE cp2k_pw_dct_z_stage3_bw
    END INTERFACE
 
@@ -228,7 +228,7 @@ CONTAINS
          local_ok = (INT(pw_grid%npts(1), KIND=int_8)*INT(pw_grid%npts(2), KIND=int_8) <= &
                      INT(HUGE(0_int_4), KIND=int_8)) .AND. &
                     (INT(pw_grid%npts_local(1), KIND=int_8)*INT(pw_grid%npts_local(2), KIND=int_8)* &
-                     INT(pw_grid%npts(3) + 1, KIND=int_8) <= INT(HUGE(0_int_4), KIND=int_8))
+                     INT(pw_grid%npts(3), KIND=int_8) <= INT(HUGE(0_int_4), KIND=int_8))
       END IF
       chk = MERGE(1, 0, local_ok)
       CALL pw_grid%para%group%min(chk)
@@ -280,20 +280,18 @@ CONTAINS
                                      INT(pstyle, KIND=C_INT))
       DEALLOCATE (p2p, x_start, x_cnt, y_start, y_cnt)
       IF (ps_implicit_env%dct_z_handle < 0_C_INT) &
-         CPABORT("Failed to create native FFTW_REDFT00 Z-DCT plan")
+         CPABORT("Failed to create cell-centred FFTW_REDFT10/01 Z-DCT plan")
    END SUBROUTINE ensure_native_dct_z_plan
 
 ! **************************************************************************************************
 !> \brief Applies scale * \Delta_{DCT-Z}^{-1} directly on the original 1x pw_grid.
 ! **************************************************************************************************
-   SUBROUTINE apply_inv_laplace_dct_z(pw_pool, ps_implicit_env, pw_in, pw_out, scale, v_nyq)
+   SUBROUTINE apply_inv_laplace_dct_z(pw_pool, ps_implicit_env, pw_in, pw_out, scale)
       TYPE(pw_pool_type), INTENT(IN), POINTER            :: pw_pool
       TYPE(ps_implicit_type), INTENT(INOUT)              :: ps_implicit_env
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pw_in
       TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: pw_out
       REAL(dp), INTENT(IN)                               :: scale
-      REAL(dp), CONTIGUOUS, DIMENSION(:), INTENT(OUT), &
-         OPTIONAL, TARGET                                :: v_nyq
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'apply_inv_laplace_dct_z'
 
@@ -302,8 +300,8 @@ CONTAINS
       INTEGER(C_INT64_T)                                 :: r_len, s_len
       INTEGER(C_INT), DIMENSION(:), POINTER              :: rc_f, rd_f, sc_f, sd_f
       REAL(C_DOUBLE), DIMENSION(:), POINTER              :: rbuf_f, sbuf_f
-      TYPE(C_PTR)                                        :: in_ptr, nyq_ptr, out_ptr, rbuf_p, &
-                                                            rc_p, rd_p, sbuf_p, sc_p, sd_p
+      TYPE(C_PTR)                                        :: in_ptr, out_ptr, rbuf_p, rc_p, rd_p, &
+                                                            sbuf_p, sc_p, sd_p
       TYPE(pw_grid_type), POINTER                        :: pw_grid
 
       CALL timeset(routineN, handle)
@@ -328,10 +326,6 @@ CONTAINS
       ELSE
          out_ptr = C_NULL_PTR
       END IF
-      nyq_ptr = C_NULL_PTR
-      IF (PRESENT(v_nyq)) THEN
-         IF (SIZE(v_nyq) > 0) nyq_ptr = C_LOC(v_nyq)
-      END IF
 
       CALL cp2k_pw_dct_z_stage1_fw(ps_implicit_env%dct_z_handle, in_ptr)
 
@@ -351,132 +345,10 @@ CONTAINS
          CALL pw_grid%para%group%alltoall(rbuf_f, rc_f, rd_f, sbuf_f, sc_f, sd_f)
       END IF
 
-      CALL cp2k_pw_dct_z_stage3_bw(ps_implicit_env%dct_z_handle, out_ptr, nyq_ptr)
+      CALL cp2k_pw_dct_z_stage3_bw(ps_implicit_env%dct_z_handle, out_ptr)
 
       CALL timestop(handle)
    END SUBROUTINE apply_inv_laplace_dct_z
-
-! **************************************************************************************************
-!> \brief Adds top-boundary z = nz (Nyquist plane) contribution of B * v into Bxv.
-! **************************************************************************************************
-   SUBROUTINE apply_B_top_nyq(ps_implicit_env, v_nyq, Bxv)
-      TYPE(ps_implicit_type), INTENT(IN)                 :: ps_implicit_env
-      REAL(dp), DIMENSION(:), INTENT(IN)                 :: v_nyq
-      REAL(dp), DIMENSION(:), INTENT(INOUT)              :: Bxv
-
-      INTEGER                                            :: it, n_tiles_tot
-      INTEGER(KIND=int_8)                                :: k
-      REAL(dp)                                           :: acc
-
-      IF (.NOT. ALLOCATED(ps_implicit_env%B_top_ptr)) RETURN
-      IF (SIZE(v_nyq) == 0) RETURN
-      n_tiles_tot = SIZE(Bxv)
-      DO it = 1, n_tiles_tot
-         acc = 0.0_dp
-         DO k = ps_implicit_env%B_top_ptr(it), ps_implicit_env%B_top_ptr(it + 1) - 1_int_8
-            acc = acc + ps_implicit_env%B_top_vals(k)*v_nyq(ps_implicit_env%B_top_idx(k))
-         END DO
-         Bxv(it) = Bxv(it) + acc
-      END DO
-   END SUBROUTINE apply_B_top_nyq
-
-! **************************************************************************************************
-!> \brief Z-quadrature weighted dot product matching dct.F 2*nz expansion (weights 1, 2..2 + 1*nyq).
-! **************************************************************************************************
-   FUNCTION dct_z_weighted_dot(arr_a, arr_b, lb3_g, ub3_g, b_nyq) RESULT(res)
-      REAL(dp), DIMENSION(:, :, :), INTENT(IN)           :: arr_a, arr_b
-      INTEGER, INTENT(IN)                                :: lb3_g, ub3_g
-      REAL(dp), DIMENSION(:), INTENT(IN), OPTIONAL       :: b_nyq
-      REAL(dp)                                           :: res
-
-      INTEGER                                            :: i1, i2, i3, idx, n1, n2, n3
-      REAL(dp)                                           :: nyq_sum, plane_sum, total_sum, wz
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: z_sums
-
-      n1 = SIZE(arr_a, 1)
-      n2 = SIZE(arr_a, 2)
-      n3 = SIZE(arr_a, 3)
-      res = 0.0_dp
-      IF (n1 == 0 .OR. n2 == 0 .OR. n3 == 0) RETURN
-      ALLOCATE (z_sums(n3))
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(arr_a, arr_b, z_sums, n1, n2, n3, lb3_g) &
-!$OMP             PRIVATE(i1, i2, i3, plane_sum, wz) SCHEDULE(STATIC)
-      DO i3 = 1, n3
-         IF (lb3_g + i3 - 1 == lb3_g) THEN
-            wz = 1.0_dp
-         ELSE
-            wz = 2.0_dp
-         END IF
-         plane_sum = 0.0_dp
-         DO i2 = 1, n2
-            DO i1 = 1, n1
-               plane_sum = plane_sum + arr_a(i1, i2, i3)*arr_b(i1, i2, i3)
-            END DO
-         END DO
-         z_sums(i3) = wz*plane_sum
-      END DO
-!$OMP END PARALLEL DO
-      total_sum = accurate_sum(z_sums)
-      IF (PRESENT(b_nyq)) THEN
-         IF (SIZE(b_nyq) == n1*n2 .AND. lb3_g + n3 - 1 == ub3_g) THEN
-            nyq_sum = 0.0_dp
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(arr_a, b_nyq, n1, n2, n3) &
-!$OMP             PRIVATE(i1, i2, idx) REDUCTION(+:nyq_sum) IF(n1*n2 >= 4096) SCHEDULE(STATIC)
-            DO i2 = 1, n2
-               DO i1 = 1, n1
-                  idx = i1 + (i2 - 1)*n1
-                  nyq_sum = nyq_sum + arr_a(i1, i2, n3)*b_nyq(idx)
-               END DO
-            END DO
-!$OMP END PARALLEL DO
-            total_sum = total_sum + nyq_sum
-         END IF
-      END IF
-      DEALLOCATE (z_sums)
-      res = total_sum
-   END FUNCTION dct_z_weighted_dot
-
-! **************************************************************************************************
-!> \brief Z-quadrature weighted sum of arr matching dct.F 2*nz expansion (weights 1, 2..2, 3).
-! **************************************************************************************************
-   FUNCTION dct_z_weighted_sum(arr, lb3_g, ub3_g) RESULT(res)
-      REAL(dp), DIMENSION(:, :, :), INTENT(IN)           :: arr
-      INTEGER, INTENT(IN)                                :: lb3_g, ub3_g
-      REAL(dp)                                           :: res
-
-      INTEGER                                            :: i1, i2, i3, n1, n2, n3
-      REAL(dp)                                           :: plane_sum, total_sum, wz
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: z_sums
-
-      n1 = SIZE(arr, 1)
-      n2 = SIZE(arr, 2)
-      n3 = SIZE(arr, 3)
-      res = 0.0_dp
-      IF (n1 == 0 .OR. n2 == 0 .OR. n3 == 0) RETURN
-      ALLOCATE (z_sums(n3))
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(arr, z_sums, n1, n2, n3, lb3_g, ub3_g) &
-!$OMP             PRIVATE(i1, i2, i3, plane_sum, wz) SCHEDULE(STATIC)
-      DO i3 = 1, n3
-         IF (lb3_g + i3 - 1 == lb3_g) THEN
-            wz = 1.0_dp
-         ELSE IF (lb3_g + i3 - 1 == ub3_g) THEN
-            wz = 3.0_dp
-         ELSE
-            wz = 2.0_dp
-         END IF
-         plane_sum = 0.0_dp
-         DO i2 = 1, n2
-            DO i1 = 1, n1
-               plane_sum = plane_sum + arr(i1, i2, i3)
-            END DO
-         END DO
-         z_sums(i3) = wz*plane_sum
-      END DO
-!$OMP END PARALLEL DO
-      total_sum = accurate_sum(z_sums)
-      DEALLOCATE (z_sums)
-      res = total_sum
-   END FUNCTION dct_z_weighted_sum
 
 ! **************************************************************************************************
 !> \brief Returns .TRUE. when MIXED_PERIODIC_BC vacuum can be solved directly from G-space density
@@ -885,18 +757,9 @@ CONTAINS
       dct_env => ps_implicit_env%dct_env
 
       IF (ps_implicit_env%use_native_dct_z) THEN
-         ps_implicit_env%nxy_local = pw_pool%pw_grid%npts_local(1)*pw_pool%pw_grid%npts_local(2)
-         IF (.NOT. ALLOCATED(ps_implicit_env%v_nyq_work)) THEN
-            ALLOCATE (ps_implicit_env%v_nyq_work(MAX(1, ps_implicit_env%nxy_local)))
-         END IF
-         CALL apply_inv_laplace_dct_z(pw_pool, ps_implicit_env, density, v_new, fourpi, &
-                                      ps_implicit_env%v_nyq_work)
+         CALL apply_inv_laplace_dct_z(pw_pool, ps_implicit_env, density, v_new, fourpi)
          IF (PRESENT(ehartree)) THEN
-            ehartree = 0.25_dp*pw_pool%pw_grid%dvol* &
-                       dct_z_weighted_dot(density%array, v_new%array, &
-                                          pw_pool%pw_grid%bounds(1, 3), &
-                                          pw_pool%pw_grid%bounds(2, 3), &
-                                          ps_implicit_env%v_nyq_work)
+            ehartree = 0.5_dp*pw_pool%pw_grid%dvol*accurate_sum(density%array*v_new%array)
             CALL pw_pool%pw_grid%para%group%sum(ehartree)
             ps_implicit_env%ehartree = ehartree
          END IF
@@ -1378,7 +1241,7 @@ CONTAINS
       REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_work1D
       TYPE(cp_logger_type), POINTER                      :: logger
 
-      ngpts = MERGE(2_int_8*pw_grid%ngpts, pw_grid%ngpts, ps_implicit_env%use_native_dct_z)
+      ngpts = pw_grid%ngpts
       n_contacts = SIZE(ps_implicit_env%contacts)
       n_tiles_tot = 0
       DO j = 1, n_contacts
@@ -1392,15 +1255,10 @@ CONTAINS
       ALLOCATE (Bxv(n_tiles_tot), Bxv_free(n_tiles_tot), lambda_new(n_tiles_tot), &
                 lambda_newNeta(n_tiles_tot + 1), w(n_tiles_tot + 1))
 
-! B * v_free over exact-nonzero contiguous runs of B^t (+ optional top z=nz Nyquist plane)
+! B * v_free over exact-nonzero contiguous runs of B^t
       IF (data_size /= 0) THEN
          v_work1D(1:data_size) => v_work%array
-         IF (n_tiles_tot > 0) THEN
-            CALL apply_B_sparse(ps_implicit_env, v_work1D, Bxv)
-            IF (ps_implicit_env%use_native_dct_z .AND. ps_implicit_env%nxy_local > 0) THEN
-               CALL apply_B_top_nyq(ps_implicit_env, ps_implicit_env%v_nyq_work, Bxv)
-            END IF
-         END IF
+         IF (n_tiles_tot > 0) CALL apply_B_sparse(ps_implicit_env, v_work1D, Bxv)
       ELSE
          Bxv = 0.0_dp
       END IF
@@ -1447,23 +1305,6 @@ CONTAINS
             END DO
 !$OMP END PARALLEL DO
          END IF
-         IF (ps_implicit_env%use_native_dct_z .AND. ps_implicit_env%nxy_local > 0) THEN
-            IF (n_tiles_tot == 1) THEN
-               lam1 = lambda_new(1)
-               DO ig = 1, ps_implicit_env%nxy_local
-                  ps_implicit_env%v_nyq_work(ig) = &
-                     (ps_implicit_env%v_nyq_work(ig) - ps_implicit_env%QAinvxBt_nyq(ig, 1)*lam1) + eta_shift
-               END DO
-            ELSE
-               IF (n_tiles_tot > 0) THEN
-                  CALL DGEMV('N', ps_implicit_env%nxy_local, n_tiles_tot, -1.0_dp, &
-                             ps_implicit_env%QAinvxBt_nyq, ps_implicit_env%nxy_local, &
-                             lambda_new, 1, 1.0_dp, ps_implicit_env%v_nyq_work, 1)
-               END IF
-               ps_implicit_env%v_nyq_work(1:ps_implicit_env%nxy_local) = &
-                  ps_implicit_env%v_nyq_work(1:ps_implicit_env%nxy_local) + eta_shift
-            END IF
-         END IF
       END IF
 
 ! defer cstr_charge = B^t * \lambda until requested (e.g. cube print)
@@ -1485,9 +1326,6 @@ CONTAINS
       IF (need_Bxv .AND. n_tiles_tot > 0) THEN
          IF (data_size /= 0) THEN
             CALL apply_B_sparse(ps_implicit_env, v_work1D, Bxv)
-            IF (ps_implicit_env%use_native_dct_z .AND. ps_implicit_env%nxy_local > 0) THEN
-               CALL apply_B_top_nyq(ps_implicit_env, ps_implicit_env%v_nyq_work, Bxv)
-            END IF
          ELSE
             Bxv = 0.0_dp
          END IF
@@ -1500,14 +1338,7 @@ CONTAINS
       IF (PRESENT(electric_enthalpy)) THEN
          c_cstr = 0.5_dp*pw_grid%dvol/fourpi
          IF (PRESENT(density_r)) THEN
-            IF (ps_implicit_env%use_native_dct_z) THEN
-               ehartree_rho = 0.5_dp*pw_grid%dvol* &
-                              dct_z_weighted_dot(density_r%array, v_work%array, &
-                                                 pw_grid%bounds(1, 3), pw_grid%bounds(2, 3), &
-                                                 ps_implicit_env%v_nyq_work)
-            ELSE
-               ehartree_rho = 0.5_dp*accurate_sum(density_r%array*v_work%array)*pw_grid%dvol
-            END IF
+            ehartree_rho = 0.5_dp*accurate_sum(density_r%array*v_work%array)*pw_grid%dvol
             CALL pw_grid%para%group%sum(ehartree_rho)
          ELSE
             CPASSERT(PRESENT(e_free))
@@ -1672,9 +1503,7 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_update_cstr_charge'
 
-      INTEGER                                            :: data_size, handle, iz, lb3_g, my_bc, &
-                                                            n_tiles_tot, ub3_g
-      REAL(dp)                                           :: inv_wz
+      INTEGER                                            :: data_size, handle, my_bc, n_tiles_tot
       REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: Btxlambda
       TYPE(pw_grid_type), POINTER                        :: my_dct_grid
       TYPE(pw_pool_type), POINTER                        :: pw_pool_xpndd
@@ -1724,16 +1553,6 @@ CONTAINS
                CPASSERT(data_size == SIZE(cstr_1x%array))
                Btxlambda(1:data_size) => cstr_1x%array
                CALL apply_Bt_sparse(ps_implicit_env, ps_implicit_env%latest_lambda, Btxlambda)
-               lb3_g = pw_pool%pw_grid%bounds(1, 3)
-               ub3_g = pw_pool%pw_grid%bounds(2, 3)
-               DO iz = LBOUND(cstr_1x%array, 3), UBOUND(cstr_1x%array, 3)
-                  IF (iz == lb3_g) THEN
-                     inv_wz = 1.0_dp
-                  ELSE
-                     inv_wz = 0.5_dp
-                  END IF
-                  IF (inv_wz /= 1.0_dp) cstr_1x%array(:, :, iz) = inv_wz*cstr_1x%array(:, :, iz)
-               END DO
             END IF
             CALL pw_expand(neumannZ, &
                            ps_implicit_env%dct_env%recv_msgs_bnds, &
@@ -2355,17 +2174,12 @@ CONTAINS
       IF (ps_implicit_env%use_native_dct_z) THEN
          pw_pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
          pw_grid => pw_pool%pw_grid
-         ngpts = 2_int_8*pw_grid%ngpts
-         IF (.NOT. ALLOCATED(ps_implicit_env%v_nyq_work)) THEN
-            ALLOCATE (ps_implicit_env%v_nyq_work(MAX(1, ps_implicit_env%nxy_local)))
-         END IF
-         CALL apply_inv_laplace_dct_z(pw_pool, ps_implicit_env, density, v_new, fourpi, &
-                                      ps_implicit_env%v_nyq_work)
-         g_avg = fourpi*dct_z_weighted_sum(density%array, &
-                                             pw_grid%bounds(1, 3), pw_grid%bounds(2, 3))/ngpts
+         ngpts = pw_grid%ngpts
+         CALL apply_inv_laplace_dct_z(pw_pool, ps_implicit_env, density, v_new, fourpi)
+         g_avg = fourpi*accurate_sum(density%array)/ngpts
          CALL pw_grid%para%group%sum(g_avg)
          CALL solve_vacuum_constraint_core(poisson_env, ps_implicit_env, pw_grid, v_new, g_avg, &
-                                           2.0_dp, "mixed", density_r=density, &
+                                           1.0_dp, "mixed", density_r=density, &
                                            electric_enthalpy=electric_enthalpy)
          CALL timestop(handle)
          RETURN
@@ -2514,7 +2328,7 @@ CONTAINS
 
          IF (ps_implicit_env%use_native_dct_z) THEN
             ngpts_local = pw_grid_orig%ngpts_local
-            ngpts = 2_int_8*pw_grid_orig%ngpts
+            ngpts = pw_grid_orig%ngpts
             npts_local = pw_grid_orig%npts_local
             npts = pw_grid_orig%npts
             bounds_local = pw_grid_orig%bounds_local
@@ -2533,8 +2347,6 @@ CONTAINS
             END IF
 
             ps_implicit_env%data_size = data_size
-            ps_implicit_env%nxy_local = ps_implicit_checked_int32(INT(npts_local(1), KIND=int_8)* &
-                                                                  INT(npts_local(2), KIND=int_8))
             n_contacts = SIZE(ps_implicit_env%contacts)
             n_tiles_tot = 0
             DO j = 1, n_contacts
@@ -2550,136 +2362,47 @@ CONTAINS
             ALLOCATE (ps_implicit_env%phase(n_tiles_tot))
 
             ALLOCATE (QAinvxBt(data_size, n_tiles_tot))
-            ALLOCATE (ps_implicit_env%QAinvxBt_nyq(MAX(1, ps_implicit_env%nxy_local), MAX(1, n_tiles_tot)))
-            ps_implicit_env%QAinvxBt_nyq = 0.0_dp
-            ALLOCATE (ps_implicit_env%v_nyq_work(MAX(1, ps_implicit_env%nxy_local)))
-            ps_implicit_env%v_nyq_work = 0.0_dp
             ALLOCATE (Bxunit_vec(n_tiles_tot))
             ALLOCATE (test_vec(n_tiles_tot))
             ALLOCATE (R(n_tiles_tot + 1, n_tiles_tot + 1))
             ALLOCATE (work_arr(n_tiles_tot + 1), ipiv(n_tiles_tot + 1))
 
-            BLOCK
-               INTEGER :: ix, iy, iz, lb3_g, nnz_top, off_t, top_cnt, ub3_g
-               INTEGER(KIND=int_8) :: tot_top
-               TYPE(sparse_tile_runs_t), ALLOCATABLE, DIMENSION(:) :: top_tiles
-               ALLOCATE (top_tiles(n_tiles_tot))
-               lb3_g = pw_grid_orig%bounds(1, 3)
-               ub3_g = pw_grid_orig%bounds(2, 3)
+            indx1 = 1
+            DO j = 1, n_contacts
+               n_tiles = ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
+               indx2 = indx1 + n_tiles - 1
+               DO i = 1, n_tiles
+                  CALL pw_pool_orig%create_pw(pw_in)
+                  CALL pw_copy(ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%tile_pw, pw_in)
 
-               indx1 = 1
-               DO j = 1, n_contacts
-                  n_tiles = ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
-                  indx2 = indx1 + n_tiles - 1
-                  DO i = 1, n_tiles
-                     CALL pw_pool_orig%create_pw(pw_in)
-                     CALL pw_copy(ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%tile_pw, pw_in)
+                  tile_volume = ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%volume
+                  CALL pw_scale(pw_in, 1.0_dp/tile_volume)
 
-                     tile_volume = ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%volume
-                     CALL pw_scale(pw_in, 1.0_dp/(2.0_dp*tile_volume))
-
-                     CALL pw_pool_orig%create_pw(pw_out)
-                     IF (ps_implicit_env%nxy_local > 0) THEN
-                        CALL apply_inv_laplace_dct_z(pw_pool_orig, ps_implicit_env, pw_in, pw_out, 1.0_dp, &
-                                                     ps_implicit_env%QAinvxBt_nyq(:, indx1 + i - 1))
-                     ELSE
-                        CALL apply_inv_laplace_dct_z(pw_pool_orig, ps_implicit_env, pw_in, pw_out, 1.0_dp)
-                     END IF
-                     IF (data_size /= 0) THEN
-                        pw_1d(1:data_size) => pw_out%array
-                        QAinvxBt(:, indx1 + i - 1) = pw_1d(:)
-                     END IF
-
-                     IF (data_size /= 0) THEN
-                        nnz_top = 0
-                        IF (ub3_g >= lb3 .AND. ub3_g <= ub3) THEN
-                           nnz_top = COUNT(pw_in%array(:, :, ub3_g) /= 0.0_dp)
-                        END IF
-                        ALLOCATE (top_tiles(indx1 + i - 1)%r_start(nnz_top))
-                        ALLOCATE (top_tiles(indx1 + i - 1)%r_vals(nnz_top))
-                        top_cnt = 0
-                        IF (nnz_top > 0) THEN
-                           DO iy = lb2, ub2
-                              DO ix = lb1, ub1
-                                 IF (pw_in%array(ix, iy, ub3_g) /= 0.0_dp) THEN
-                                    top_cnt = top_cnt + 1
-                                    top_tiles(indx1 + i - 1)%r_start(top_cnt) = (ix - lb1 + 1) + &
-                                                                                (iy - lb2)*npts_local(1)
-                                    top_tiles(indx1 + i - 1)%r_vals(top_cnt) = pw_in%array(ix, iy, ub3_g)
-                                 END IF
-                              END DO
-                           END DO
-                        END IF
-
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_in, lb3, ub3, lb3_g) PRIVATE(iz) SCHEDULE(STATIC)
-                        DO iz = lb3, ub3
-                           IF (iz /= lb3_g) THEN
-                              pw_in%array(:, :, iz) = 2.0_dp*pw_in%array(:, :, iz)
-                           END IF
-                        END DO
-!$OMP END PARALLEL DO
-                        pw_1d(1:data_size) => pw_in%array
-                        CALL pack_sparse_B_tile(pw_1d, tile_runs(indx1 + i - 1), tile_sum)
-                        IF (nnz_top > 0) tile_sum = tile_sum + SUM(top_tiles(indx1 + i - 1)%r_vals)
-                        Bxunit_vec(indx1 + i - 1) = tile_sum/ngpts
-                     ELSE
-                        ALLOCATE (top_tiles(indx1 + i - 1)%r_start(0))
-                        ALLOCATE (top_tiles(indx1 + i - 1)%r_vals(0))
-                        Bxunit_vec(indx1 + i - 1) = 0.0_dp
-                     END IF
-
-                     ps_implicit_env%v_D(indx1 + i - 1) = -1.0_dp*ps_implicit_env%contacts(j)%dirichlet_bc%v_D
-                     ps_implicit_env%osc_frac(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%osc_frac
-                     ps_implicit_env%frequency(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%frequency
-                     ps_implicit_env%phase(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%phase
-
-                     CALL pw_pool_orig%give_back_pw(pw_in)
-                     CALL pw_pool_orig%give_back_pw(pw_out)
-                  END DO
-                  indx1 = indx2 + 1
-               END DO
-
-               ALLOCATE (ps_implicit_env%B_top_ptr(n_tiles_tot + 1))
-               tot_top = 0_int_8
-               ps_implicit_env%B_top_ptr(1) = 1_int_8
-               DO i = 1, n_tiles_tot
-                  tot_top = tot_top + SIZE(top_tiles(i)%r_vals, KIND=int_8)
-                  ps_implicit_env%B_top_ptr(i + 1) = tot_top + 1_int_8
-               END DO
-               ALLOCATE (ps_implicit_env%B_top_idx(tot_top))
-               ALLOCATE (ps_implicit_env%B_top_vals(tot_top))
-               off_t = 0
-               DO i = 1, n_tiles_tot
-                  nnz_top = SIZE(top_tiles(i)%r_vals)
-                  IF (nnz_top > 0) THEN
-                     ps_implicit_env%B_top_idx(off_t + 1:off_t + nnz_top) = top_tiles(i)%r_start(:)
-                     ps_implicit_env%B_top_vals(off_t + 1:off_t + nnz_top) = top_tiles(i)%r_vals(:)
-                     off_t = off_t + nnz_top
+                  CALL pw_pool_orig%create_pw(pw_out)
+                  CALL apply_inv_laplace_dct_z(pw_pool_orig, ps_implicit_env, pw_in, pw_out, 1.0_dp)
+                  IF (data_size /= 0) THEN
+                     pw_1d(1:data_size) => pw_out%array
+                     QAinvxBt(:, indx1 + i - 1) = pw_1d(:)
+                     pw_1d(1:data_size) => pw_in%array
+                     CALL pack_sparse_B_tile(pw_1d, tile_runs(indx1 + i - 1), tile_sum)
+                     Bxunit_vec(indx1 + i - 1) = tile_sum/ngpts
+                  ELSE
+                     Bxunit_vec(indx1 + i - 1) = 0.0_dp
                   END IF
+
+                  ps_implicit_env%v_D(indx1 + i - 1) = -1.0_dp*ps_implicit_env%contacts(j)%dirichlet_bc%v_D
+                  ps_implicit_env%osc_frac(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%osc_frac
+                  ps_implicit_env%frequency(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%frequency
+                  ps_implicit_env%phase(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%phase
+
+                  CALL pw_pool_orig%give_back_pw(pw_in)
+                  CALL pw_pool_orig%give_back_pw(pw_out)
                END DO
-               DEALLOCATE (top_tiles)
-            END BLOCK
+               indx1 = indx2 + 1
+            END DO
 
             CALL finalize_sparse_B_and_QS(ps_implicit_env, tile_runs, QAinvxBt, Bxunit_vec, &
                                           pw_grid_orig)
-            BLOCK
-               INTEGER :: top_any
-               REAL(dp), ALLOCATABLE, DIMENSION(:) :: Bxv_top
-               top_any = MERGE(1, 0, SIZE(ps_implicit_env%B_top_vals) > 0)
-               CALL pw_grid_orig%para%group%sum(top_any)
-               IF (n_tiles_tot > 0 .AND. top_any > 0) THEN
-                  ALLOCATE (Bxv_top(n_tiles_tot))
-                  DO i = 1, n_tiles_tot
-                     Bxv_top = 0.0_dp
-                     IF (ps_implicit_env%nxy_local > 0 .AND. SIZE(ps_implicit_env%B_top_vals) > 0) THEN
-                        CALL apply_B_top_nyq(ps_implicit_env, ps_implicit_env%QAinvxBt_nyq(:, i), Bxv_top)
-                     END IF
-                     CALL pw_grid_orig%para%group%sum(Bxv_top)
-                     ps_implicit_env%QS(:, i) = ps_implicit_env%QS(:, i) - Bxv_top(:)
-                  END DO
-                  DEALLOCATE (Bxv_top)
-               END IF
-            END BLOCK
             DEALLOCATE (tile_runs)
 
             R = 0.0_dp

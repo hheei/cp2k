@@ -76,15 +76,9 @@ MODULE ps_implicit_types
       ! local G-space conjugate partner map (-k mod npts) for direct G-space vacuum solve
       LOGICAL :: has_g_conj = .FALSE.
       INTEGER, DIMENSION(:), ALLOCATABLE :: g_conj_idx
-      ! zero-expansion native NEUMANN_DIRECTIONS Z (FFTW_REDFT00 + 2D-XY) state
+      ! zero-expansion cell-centred NEUMANN_DIRECTIONS Z (FFTW_REDFT10/01 + 2D-XY) state
       LOGICAL :: use_native_dct_z = .FALSE.
       INTEGER(C_INT) :: dct_z_handle = -1_C_INT
-      INTEGER :: nxy_local = 0
-      REAL(dp), DIMENSION(:, :), ALLOCATABLE :: QAinvxBt_nyq
-      REAL(dp), DIMENSION(:), ALLOCATABLE :: v_nyq_work
-      INTEGER(KIND=int_8), DIMENSION(:), ALLOCATABLE :: B_top_ptr
-      INTEGER, DIMENSION(:), ALLOCATABLE :: B_top_idx
-      REAL(dp), DIMENSION(:), ALLOCATABLE :: B_top_vals
       REAL(dp), DIMENSION(:), ALLOCATABLE :: v_D
       REAL(dp), DIMENSION(:), ALLOCATABLE :: osc_frac
       REAL(dp), DIMENSION(:), ALLOCATABLE :: frequency
@@ -188,12 +182,6 @@ CONTAINS
             CALL cp2k_pw_dct_z_plan_release(ps_implicit_env%dct_z_handle)
             ps_implicit_env%dct_z_handle = -1_C_INT
          END IF
-         IF (ALLOCATED(ps_implicit_env%QAinvxBt_nyq)) DEALLOCATE (ps_implicit_env%QAinvxBt_nyq)
-         IF (ALLOCATED(ps_implicit_env%v_nyq_work)) DEALLOCATE (ps_implicit_env%v_nyq_work)
-         IF (ALLOCATED(ps_implicit_env%B_top_ptr)) DEALLOCATE (ps_implicit_env%B_top_ptr)
-         IF (ALLOCATED(ps_implicit_env%B_top_idx)) DEALLOCATE (ps_implicit_env%B_top_idx)
-         IF (ALLOCATED(ps_implicit_env%B_top_vals)) DEALLOCATE (ps_implicit_env%B_top_vals)
-         ps_implicit_env%nxy_local = 0
          ps_implicit_env%use_native_dct_z = .FALSE.
 
          CALL dielectric_release(ps_implicit_env%dielectric, pw_pool)
