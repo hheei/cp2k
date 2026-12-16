@@ -1086,6 +1086,7 @@ CONTAINS
 
       INTEGER                                            :: handle, idir
 #if defined(__MLIR)
+      INTEGER                                            :: mlir_xc_flag
       INTEGER, DIMENSION(3)                              :: nyq
       LOGICAL                                            :: fast_pw_div
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
@@ -1118,9 +1119,13 @@ CONTAINS
             END IF
          END IF
       END IF
-      fast_pw_div = (cp2k_mlir_xc_is_enabled() /= 0_C_INT) .AND. &
-                    (xc_deriv_method_id == xc_deriv_pw) .AND. &
+      fast_pw_div = (xc_deriv_method_id == xc_deriv_pw) .AND. &
                     ASSOCIATED(vxc_g%pw_grid) .AND. ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid)
+      IF (fast_pw_div) THEN
+         mlir_xc_flag = MERGE(1, 0, cp2k_mlir_xc_is_enabled() /= 0_C_INT)
+         CALL vxc_g%pw_grid%para%group%min(mlir_xc_flag)
+         fast_pw_div = (mlir_xc_flag /= 0)
+      END IF
       IF (ASSOCIATED(vxc_g%pw_grid) .AND. (.NOT. fast_pw_div)) CALL pw_zero(vxc_g)
 #else
       IF (ASSOCIATED(vxc_g%pw_grid)) CALL pw_zero(vxc_g)

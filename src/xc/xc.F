@@ -643,6 +643,7 @@ CONTAINS
                                                             has_derivs, has_rho, dealloc_pw_to_deriv_rho, &
                                                             negated, my_gs_vxc, pair_div, fused_scale
 #if defined(__MLIR)
+      INTEGER                                            :: mlir_xc_flag
       LOGICAL                                            :: do_xc_vdw_fuse, mlir_xc_on, &
                                                             rks_div_done, rks_fused_done, &
                                                             skip_div_norm, uks_fused_done
@@ -703,7 +704,9 @@ CONTAINS
 
       ! calculate the potential derivatives
 #if defined(__MLIR)
-      mlir_xc_on = (cp2k_mlir_xc_is_enabled() /= 0_C_INT)
+      mlir_xc_flag = MERGE(1, 0, cp2k_mlir_xc_is_enabled() /= 0_C_INT)
+      CALL pw_grid%para%group%min(mlir_xc_flag)
+      mlir_xc_on = (mlir_xc_flag /= 0)
 #if defined(__LIBXC)
       CALL section_vals_val_get(xc_section, "XC_GRID%XC_DERIV", i_val=xc_deriv_method_id)
       CALL section_vals_val_get(xc_section, "XC_GRID%XC_SMOOTH_RHO", i_val=xc_rho_smooth_id)

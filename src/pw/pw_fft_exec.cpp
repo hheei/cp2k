@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 namespace cp2k::pw {
 
@@ -667,11 +666,18 @@ inline RayDerivParams select_ray_mode(const PwPlan &p,
 
 inline void apply_ray_ig(int32_t nx, int32_t ny, int32_t nz, int32_t dir0,
                          double b_dir, int32_t nyq, double scale, int32_t accum,
-                         const double *gx, const int32_t *ky0,
-                         const int32_t *kz0, int64_t ray, const double *src,
-                         double *dst) noexcept {
+                         const int32_t *ky0, const int32_t *kz0, int64_t ray,
+                         const double *src, double *dst) noexcept {
   if (dir0 == 0) {
-    call_mlir_ig_vec(nx, gx, src, scale, dst, accum);
+    constexpr int32_t kStrip = 64;
+    alignas(64) double gx_strip[kStrip];
+    for (int32_t lx0 = 0; lx0 < nx; lx0 += kStrip) {
+      const int32_t chunk = (nx - lx0 < kStrip) ? (nx - lx0) : kStrip;
+      for (int32_t k = 0; k < chunk; ++k)
+        gx_strip[k] = miller_g_eff(lx0 + k, nx, b_dir, nyq);
+      call_mlir_ig_vec(chunk, gx_strip, src + 2LL * lx0, scale, dst + 2LL * lx0,
+                       accum);
+    }
   } else {
     const double gv =
         scale * ((dir0 == 1) ? miller_g_eff(ky0[ray], ny, b_dir, nyq)
@@ -1239,13 +1245,6 @@ void ray_derive_x_bw(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
   const int32_t nx = p.nx;
   if (rm.nr <= 0 || !p.has_aux())
     return;
-  std::vector<double> gx;
-  if (dir0 == 0) {
-    gx.resize(nx);
-    for (int32_t lx0 = 0; lx0 < nx; ++lx0)
-      gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
-  }
-  const double *gx_ptr = gx.empty() ? nullptr : gx.data();
   fftw_complex *sb_base = p.sb_data(!(use_half_mode && p.is_half));
   const double *aux_d = p.aux_as_double();
   if (!sb_base || !aux_d)
@@ -1255,16 +1254,15 @@ void ray_derive_x_bw(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         for (int b = 0; b < kPwXChunk; ++b) {
           apply_ray_ig(
-              nx, p.ny, p.nz, dir0, b_dir, nyq, 1.0, 0, gx_ptr, rm.ky0, rm.kz0,
-              r0 + b, aux_d + 2LL * (r0 + b) * nx,
+              nx, p.ny, p.nz, dir0, b_dir, nyq, 1.0, 0, rm.ky0, rm.kz0, r0 + b,
+              aux_d + 2LL * (r0 + b) * nx,
               reinterpret_cast<double *>(xa + static_cast<int64_t>(b) * nx));
         }
         fftw_execute_dft(p.fftw.x_bw_b8.get(), xa, xb);
       },
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
-        apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, 1.0, 0, gx_ptr, rm.ky0,
-                     rm.kz0, r0, aux_d + 2LL * r0 * nx,
-                     reinterpret_cast<double *>(xa));
+        apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, 1.0, 0, rm.ky0, rm.kz0,
+                     r0, aux_d + 2LL * r0 * nx, reinterpret_cast<double *>(xa));
         fftw_execute_dft(p.fftw.x_bw_b1.get(), xa, xb);
       });
 }
@@ -1277,13 +1275,6 @@ void ray_x_fw_derive_accum(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
     return;
   if (!p.ensure_aux(static_cast<size_t>(nx) * rm.nr))
     return;
-  std::vector<double> gx;
-  if (dir0 == 0) {
-    gx.resize(nx);
-    for (int32_t lx0 = 0; lx0 < nx; ++lx0)
-      gx[lx0] = miller_g_eff(lx0, nx, b_dir, nyq);
-  }
-  const double *gx_ptr = gx.empty() ? nullptr : gx.data();
   fftw_complex *sb_base = p.sb_data(!(use_half_mode && p.is_half));
   double *aux_d = p.aux_as_double();
   if (!sb_base || !aux_d)
@@ -1293,8 +1284,8 @@ void ray_x_fw_derive_accum(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.fftw.x_fw_b8.get(), xa, xb);
         for (int b = 0; b < kPwXChunk; ++b) {
-          apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, scale, accum, gx_ptr,
-                       rm.ky0, rm.kz0, r0 + b,
+          apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, scale, accum, rm.ky0,
+                       rm.kz0, r0 + b,
                        reinterpret_cast<const double *>(
                            xb + static_cast<int64_t>(b) * nx),
                        aux_d + 2LL * (r0 + b) * nx);
@@ -1302,8 +1293,8 @@ void ray_x_fw_derive_accum(PwPlan &p, int32_t dir0, double b_dir, int32_t nyq,
       },
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.fftw.x_fw_b1.get(), xa, xb);
-        apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, scale, accum, gx_ptr,
-                     rm.ky0, rm.kz0, r0, reinterpret_cast<const double *>(xb),
+        apply_ray_ig(nx, p.ny, p.nz, dir0, b_dir, nyq, scale, accum, rm.ky0,
+                     rm.kz0, r0, reinterpret_cast<const double *>(xb),
                      aux_d + 2LL * r0 * nx);
       });
 }

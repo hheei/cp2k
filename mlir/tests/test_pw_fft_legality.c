@@ -181,14 +181,14 @@ static void build_sim_grid(sim_grid_t *g, int32_t grid_id, int32_t nx,
   free(mask);
 }
 
-static void sim_acquire_grid(sim_grid_t *g, int use_half) {
+static void sim_acquire_grid(sim_grid_t *g, int use_half, int need_yz) {
   if (g->leased) {
     fprintf(stderr, "FAIL: sim_acquire_grid called on already leased grid\n");
     exit(1);
   }
   for (int ip = 0; ip < NP; ip++) {
     int32_t rc = cp2k_mlir_pw_acquire_mpi_bufs(
-        g->handles[ip], use_half, use_half ? 1 : 2, &g->rr[ip], &g->rr_len[ip],
+        g->handles[ip], use_half, need_yz, &g->rr[ip], &g->rr_len[ip],
         &g->sb[ip], &g->sb_len[ip], &g->fw_sc[ip], &g->fw_sd[ip], &g->fw_rc[ip],
         &g->fw_rd[ip], &g->bw_sc[ip], &g->bw_sd[ip], &g->bw_rc[ip],
         &g->bw_rd[ip]);
@@ -268,7 +268,7 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
   sim_grid_t g;
   build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, spherical, pair_full,
                  want_half);
-  sim_acquire_grid(&g, g.is_half[0]);
+  sim_acquire_grid(&g, g.is_half[0], 1);
   const int64_t ntot = (int64_t)nx * ny * nz;
   const double scale = 1.0 / (double)ntot;
 
@@ -406,7 +406,7 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
 static void test_complex_and_ray_xc(int grid_id, int nx, int ny, int nz) {
   sim_grid_t g;
   build_sim_grid(&g, grid_id, nx, ny, nz, PW_FULLSPACE, 0, 1, 1);
-  sim_acquire_grid(&g, 0);
+  sim_acquire_grid(&g, 0, 2);
   const int64_t ntot = (int64_t)nx * ny * nz;
   const double scale = 1.0 / (double)ntot;
   const double b[3] = {TWOPI / 11.3, TWOPI / 12.7, TWOPI / 15.1};
@@ -803,7 +803,7 @@ static void test_rks_ray_xc(const char *label, int grid_id, int nx, int ny,
   sim_grid_t g;
   build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, spherical, pair_full,
                  want_half);
-  sim_acquire_grid(&g, g.is_half[0]);
+  sim_acquire_grid(&g, g.is_half[0], 1);
   const int64_t ntot = (int64_t)nx * ny * nz;
   const double scale = 1.0 / (double)ntot;
   const double b[3] = {TWOPI / 11.0, TWOPI / 13.0, TWOPI / 15.0};
@@ -1218,8 +1218,8 @@ static void test_pair_scatter_store(const char *label, int grid_id, int nx,
           &g_half.is_half[ip]);
     }
   }
-  sim_acquire_grid(&g_full, 0);
-  sim_acquire_grid(&g_half, 1);
+  sim_acquire_grid(&g_full, 0, 2);
+  sim_acquire_grid(&g_half, 1, 1);
 
   /* Populate arbitrary NON-Hermitian rho_g1, rho_g2 (including non-zero Im on
    * DC and Nyquist self-conjugate modes) */
@@ -1394,7 +1394,7 @@ static void test_pair_scatter_store_empty_ngpts(void) {
     fprintf(stderr, "FAIL [empty_ngpts]: plan_ensure returned -1\n");
     exit(1);
   }
-  sim_acquire_grid(&g, 0);
+  sim_acquire_grid(&g, 0, 2);
   /* First pollute z_rays on rank 0 via pair_yz_fw_pack + ray_x_fw_store */
   double *ra[NP], *rb[NP], *da[NP], *db[NP];
   for (int ip = 0; ip < NP; ip++) {
@@ -1460,7 +1460,7 @@ static void test_rs_pw_gidx_fuse(const char *label, int grid_id, int nx, int ny,
                                  int nz, int grid_span, int want_half) {
   sim_grid_t g;
   build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, 0, 1, want_half);
-  sim_acquire_grid(&g, g.is_half[0]);
+  sim_acquire_grid(&g, g.is_half[0], 1);
   const int64_t ntot = (int64_t)nx * ny * nz;
   const double norm = 1.0 / (double)ntot;
   const double bw_scale = 8.0;
@@ -1644,6 +1644,23 @@ static void test_scratch_pool_and_pinning(void) {
       cp2k_mlir_pw_plan_release(h);
   }
 
+  /* 0b. Incompatible use_half=1 + need_yz=2 (C2C) MUST be rejected cleanly */
+  {
+    void *rr_bad = (void *)0x1, *sb_bad = (void *)0x1;
+    int64_t rrl_bad = -1, sbl_bad = -1;
+    const int32_t *fsc_b = (const int32_t *)0x1;
+    int32_t bad_rc = cp2k_mlir_pw_acquire_mpi_bufs(
+        g_big.handles[0], 1, 2, &rr_bad, &rrl_bad, &sb_bad, &sbl_bad, &fsc_b,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    if (bad_rc != 0 || rr_bad != NULL || sb_bad != NULL || rrl_bad != 0 ||
+        sbl_bad != 0 || fsc_b != NULL) {
+      fprintf(stderr,
+              "FAIL: use_half=1 + need_yz=2 was not rejected (rc=%d)\n",
+              bad_rc);
+      exit(1);
+    }
+  }
+
   /* 1. Acquire Half-Z on g_big rank 0 (with R2C YZ preflight) */
   if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 1, 1, &rr1, &rrl1, &sb1,
                                     &sbl1, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
@@ -1809,8 +1826,8 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
     sim_grid_t g_full, g_half;
     build_sim_grid(&g_full, 710 + ic * 2, nx, ny, nz, PW_FULLSPACE, 0, 1, 0);
     build_sim_grid(&g_half, 711 + ic * 2, nx, ny, nz, PW_FULLSPACE, 0, 1, 1);
-    sim_acquire_grid(&g_full, 0);
-    sim_acquire_grid(&g_half, 1);
+    sim_acquire_grid(&g_full, 0, 2);
+    sim_acquire_grid(&g_half, 1, 1);
     if (!g_half.is_half[0]) {
       fprintf(stderr, "FAIL: expected is_half=1 for UKS grad half parity\n");
       exit(1);

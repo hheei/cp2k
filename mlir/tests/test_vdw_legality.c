@@ -629,6 +629,12 @@ static void test_div_hpot_and_bw_pad(void) {
           ref_im -= tb[tidx + 0] * gs;
         }
         size_t didx = ((size_t)iray0 * (size_t)nx + (size_t)ix) * 2U;
+        if (!isfinite(dh[didx]) || !isfinite(dh[didx + 1]) ||
+            !isfinite(ref_re) || !isfinite(ref_im)) {
+          fprintf(stderr, "FAIL: non-finite div_hpot nx=600 at r=%d ix=%d\n",
+                  r, ix);
+          exit(1);
+        }
         accum_err = fmax(accum_err, fabs(dh[didx] - ref_re));
         accum_err = fmax(accum_err, fabs(dh[didx + 1] - ref_im));
       }

@@ -932,6 +932,31 @@ static void test_fused_optb86b_pw92(void) {
     free(dtz);
     free(va);
     free(vb);
+
+    /* UKS NaN + 63 vacuum lanes: NaN MUST NOT be clamped to finite kEpsFloor */
+    if (np == 64) {
+      double ra64[64], rb64[64], dax64[64], day64[64], daz64[64];
+      double dbx64[64], dby64[64], dbz64[64], va64[64], vb64[64];
+      for (int i = 0; i < 64; ++i) {
+        ra64[i] = rb64[i] = 0.0;
+        dax64[i] = day64[i] = daz64[i] = 0.0;
+        dbx64[i] = dby64[i] = dbz64[i] = 0.0;
+        va64[i] = vb64[i] = 0.0;
+      }
+      ra64[19] = NAN;
+      double exc_nan_p = 0.0;
+      cp2k_libxc_fused_optb86b_pw92_pol(64, rho_cut, drho_cut, ra64, rb64,
+                                        dax64, day64, daz64, dbx64, dby64,
+                                        dbz64, va64, vb64, 0, NULL, NULL, NULL,
+                                        &exc_nan_p);
+      if (!isnan(exc_nan_p) || !isnan(va64[19]) || !isnan(vb64[19])) {
+        fprintf(stderr,
+                "FAIL [fused_pol]: NaN + 63 vacuum lanes was clamped or "
+                "zeroed (exc=%g va=%g vb=%g)\n",
+                exc_nan_p, va64[19], vb64[19]);
+        exit(1);
+      }
+    }
   }
   xc_func_end(&f_lda_u);
   xc_func_end(&f_gga_u);

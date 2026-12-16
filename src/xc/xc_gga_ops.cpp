@@ -14,7 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <vector>
+#include <limits>
 
 #include "cp2k_mlir_kernels_abi.h"
 
@@ -516,8 +516,11 @@ void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
     cp2k::hpc::runtime_diag().xc_libxc_calls.fetch_add(
         1, std::memory_order_relaxed);
   }
+  constexpr int kMaxStackThr = 256;
   const int nthr = cp2k::hpc::omp_max_threads();
-  std::vector<PaddedDouble> thr_exc(static_cast<size_t>(nthr));
+  const int nthr_stack = (nthr < kMaxStackThr) ? nthr : kMaxStackThr;
+  PaddedDouble thr_exc[kMaxStackThr]{};
+  double overflow_exc = 0.0;
 
   auto eval_point = [&](int64_t j, bool write_tot) -> double {
     const double r = rho[j];
@@ -601,13 +604,21 @@ void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
           for (int l = 0; l < kXcTile; ++l)
             t_sum += eval_point(i + l, false);
         }
-        thr_exc[static_cast<size_t>(cp2k::hpc::omp_thread_num())].v += t_sum;
+        const int tid = cp2k::hpc::omp_thread_num();
+        if (tid < kMaxStackThr) {
+          thr_exc[tid].v += t_sum;
+        } else {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+          overflow_exc += t_sum;
+        }
       },
       [&](int64_t j) { tail_exc += eval_point(j, true); });
 
-  double exc_sum = tail_exc;
-  for (int t = 0; t < nthr; ++t)
-    exc_sum += thr_exc[static_cast<size_t>(t)].v;
+  double exc_sum = tail_exc + overflow_exc;
+  for (int t = 0; t < nthr_stack; ++t)
+    exc_sum += thr_exc[t].v;
   *exc_out = exc_sum;
 }
 
@@ -623,8 +634,11 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
         1, std::memory_order_relaxed);
   }
   constexpr double kEpsFloor = DBL_EPSILON * 1.0e4;
+  constexpr int kMaxStackThr = 256;
   const int nthr = cp2k::hpc::omp_max_threads();
-  std::vector<PaddedDouble> thr_exc(static_cast<size_t>(nthr));
+  const int nthr_stack = (nthr < kMaxStackThr) ? nthr : kMaxStackThr;
+  PaddedDouble thr_exc[kMaxStackThr]{};
+  double overflow_exc = 0.0;
 
   auto eval_point = [&](int64_t j, bool write_tot, double *fa_out,
                         double *fb_out) -> double {
@@ -635,8 +649,24 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
       tot_y[j] = ay + by;
       tot_z[j] = az + bz;
     }
-    const double my_ra = (!(rhoa[j] <= 0.0)) ? rhoa[j] : 0.0;
-    const double my_rb = (!(rhob[j] <= 0.0)) ? rhob[j] : 0.0;
+    const double ra_in = rhoa[j], rb_in = rhob[j];
+    if (!std::isfinite(ra_in) || !std::isfinite(rb_in) || !std::isfinite(ax) ||
+        !std::isfinite(ay) || !std::isfinite(az) || !std::isfinite(bx) ||
+        !std::isfinite(by) || !std::isfinite(bz)) {
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      vxa[j] = qnan;
+      vxb[j] = qnan;
+      if (fa_out && fb_out) {
+        *fa_out = qnan;
+        *fb_out = qnan;
+      } else {
+        dra_x[j] = dra_y[j] = dra_z[j] = qnan;
+        drb_x[j] = drb_y[j] = drb_z[j] = qnan;
+      }
+      return qnan;
+    }
+    const double my_ra = (ra_in > 0.0) ? ra_in : 0.0;
+    const double my_rb = (rb_in > 0.0) ? rb_in : 0.0;
     if ((my_ra + my_rb) <= rho_cutoff) {
       vxa[j] = 0.0;
       vxb[j] = 0.0;
@@ -705,10 +735,22 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
 
         unsigned any_act = 0, any_ok = 0, all_ok = 1;
         for (int l = 0; l < kXcTile; ++l) {
-          const double my_ra = (!(rhoa[i + l] <= 0.0)) ? rhoa[i + l] : 0.0;
-          const double my_rb = (!(rhob[i + l] <= 0.0)) ? rhob[i + l] : 0.0;
+          const double ra_in = rhoa[i + l], rb_in = rhob[i + l];
+          const double ax = dra_x[i + l], ay = dra_y[i + l], az = dra_z[i + l];
+          const double bx = drb_x[i + l], by = drb_y[i + l], bz = drb_z[i + l];
+          if (!std::isfinite(ra_in) || !std::isfinite(rb_in) ||
+              !std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az) ||
+              !std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz)) {
+            any_act = 1;
+            ra_s[l] = rb_s[l] = saa_s[l] = sbb_s[l] = nda_s[l] = ndb_s[l] = 1.0;
+            ok_arr[l] = 0;
+            all_ok = 0;
+            continue;
+          }
+          const double my_ra = (ra_in > 0.0) ? ra_in : 0.0;
+          const double my_rb = (rb_in > 0.0) ? rb_in : 0.0;
           const unsigned act =
-              static_cast<unsigned>(!((my_ra + my_rb) <= rho_cutoff));
+              static_cast<unsigned>((my_ra + my_rb) > rho_cutoff);
           any_act |= act;
           if (!act) {
             ra_s[l] = rb_s[l] = saa_s[l] = sbb_s[l] = nda_s[l] = ndb_s[l] = 1.0;
@@ -718,8 +760,6 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
           }
           const double ra = (my_ra > kEpsFloor) ? my_ra : kEpsFloor;
           const double rb = (my_rb > kEpsFloor) ? my_rb : kEpsFloor;
-          const double ax = dra_x[i + l], ay = dra_y[i + l], az = dra_z[i + l];
-          const double bx = drb_x[i + l], by = drb_y[i + l], bz = drb_z[i + l];
           const double na_raw = std::sqrt(ax * ax + ay * ay + az * az);
           const double nb_raw = std::sqrt(bx * bx + by * by + bz * bz);
           const double nda = (na_raw > kEpsFloor) ? na_raw : kEpsFloor;
@@ -777,13 +817,21 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
           for (int l = 0; l < kXcTile; ++l)
             t_sum += eval_point(i + l, false, nullptr, nullptr);
         }
-        thr_exc[static_cast<size_t>(cp2k::hpc::omp_thread_num())].v += t_sum;
+        const int tid = cp2k::hpc::omp_thread_num();
+        if (tid < kMaxStackThr) {
+          thr_exc[tid].v += t_sum;
+        } else {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+          overflow_exc += t_sum;
+        }
       },
       [&](int64_t j) { tail_exc += eval_point(j, true, nullptr, nullptr); });
 
-  double exc_sum = tail_exc;
-  for (int t = 0; t < nthr; ++t)
-    exc_sum += thr_exc[static_cast<size_t>(t)].v;
+  double exc_sum = tail_exc + overflow_exc;
+  for (int t = 0; t < nthr_stack; ++t)
+    exc_sum += thr_exc[t].v;
   *exc_out = exc_sum;
 }
 
