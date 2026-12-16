@@ -4,7 +4,7 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  ASan+UBSan Legality & Numerical Parity Test for Native Z-DCT Solver       */
+/*  ASan+UBSan Legality & Math Verification for Cell-Centred Z-DCT Solver     */
 /*----------------------------------------------------------------------------*/
 #include "pw_dct_z.hpp"
 
@@ -13,38 +13,33 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fenv.h>
 #include <fftw3.h>
 #include <vector>
 
 namespace {
 
+constexpr double kPi = 3.1415926535897932384626433832795;
 constexpr double kTwoPi = 6.283185307179586476925286766559;
+constexpr double kFourPi = 12.566370614359172953850573533118;
 
-// Reference: exact CP2K dct.F 2*nz even-symmetric expansion (z[nz] = z[nz-1],
-// z[nz+1..2*nz-1] = z[nz-1..1]) solved via full 3D FFTW R2C/C2R inverse
-// Laplacian in a [lx, ly, 2*lz] periodic box.
-void reference_2nz_solve(int nx, int ny, int nz, double lx, double ly,
-                         double lz, double scale, const std::vector<double> &in,
-                         std::vector<double> &out_r3d,
-                         std::vector<double> &out_nyq) {
+// Independent reference: 2*nz even half-sample mirror extension
+// [z_0..z_{nz-1}, z_{nz-1}..z_0] solved via full 3D FFTW R2C/C2R on [lx, ly, 2*lz].
+void reference_cell_centred_2nz_solve(int nx, int ny, int nz, double lx,
+                                      double ly, double lz, double scale,
+                                      const std::vector<double> &in,
+                                      std::vector<double> &out_r3d) {
   const int nz2 = 2 * nz;
   const int nxh = nx / 2 + 1;
   std::vector<double> exp_r(static_cast<size_t>(nz2) * ny * nx, 0.0);
-  // Fortran layout: ix + nx*(iy + ny*iz) -> C row-major [iz][iy][ix]
-  for (int iy = 0; iy < ny; ++iy) {
-    for (int ix = 0; ix < nx; ++ix) {
-      for (int iz = 0; iz < nz; ++iz) {
+  for (int iz = 0; iz < nz; ++iz) {
+    for (int iy = 0; iy < ny; ++iy) {
+      for (int ix = 0; ix < nx; ++ix) {
         const double v = in[static_cast<size_t>(ix) +
                             nx * (static_cast<size_t>(iy) + ny * iz)];
         exp_r[(static_cast<size_t>(iz) * ny + iy) * nx + ix] = v;
-        if (iz > 0) {
-          exp_r[(static_cast<size_t>(nz2 - iz) * ny + iy) * nx + ix] = v;
-        }
+        exp_r[(static_cast<size_t>(nz2 - 1 - iz) * ny + iy) * nx + ix] = v;
       }
-      // dct.F places z = nz copy of z = nz-1 (matches REDFT00(nz+1) z[nz]=z[nz-1])
-      const double v_top = in[static_cast<size_t>(ix) +
-                              nx * (static_cast<size_t>(iy) + ny * (nz - 1))];
-      exp_r[(static_cast<size_t>(nz) * ny + iy) * nx + ix] = v_top;
     }
   }
 
@@ -87,7 +82,6 @@ void reference_2nz_solve(int nx, int ny, int nz, double lx, double ly,
   fftw_destroy_plan(pb);
 
   out_r3d.assign(static_cast<size_t>(nx) * ny * nz, 0.0);
-  out_nyq.assign(static_cast<size_t>(nx) * ny, 0.0);
   for (int iz = 0; iz < nz; ++iz) {
     for (int iy = 0; iy < ny; ++iy) {
       for (int ix = 0; ix < nx; ++ix) {
@@ -97,16 +91,12 @@ void reference_2nz_solve(int nx, int ny, int nz, double lx, double ly,
       }
     }
   }
-  for (int iy = 0; iy < ny; ++iy) {
-    for (int ix = 0; ix < nx; ++ix) {
-      out_nyq[static_cast<size_t>(ix) + nx * iy] =
-          exp_r[(static_cast<size_t>(nz) * ny + iy) * nx + ix];
-    }
-  }
 }
 
-void run_case(int nx, int ny, int nz, int px, int py, double lx, double ly,
-              double lz, double scale) {
+void solve_distributed(int nx, int ny, int nz, int px, int py, double lx,
+                       double ly, double lz, double scale,
+                       const std::vector<double> &in_global,
+                       std::vector<double> &out_global) {
   const int np = px * py;
   std::vector<int32_t> xs(np), xc(np), ys(np), yc(np);
   for (int ry = 0; ry < py; ++ry) {
@@ -123,35 +113,12 @@ void run_case(int nx, int ny, int nz, int px, int py, double lx, double ly,
     }
   }
 
-  // Smooth + oscillatory non-zero-mean input (also stresses G=0 mode removal)
-  std::vector<double> in_global(static_cast<size_t>(nx) * ny * nz);
-  for (int iz = 0; iz < nz; ++iz) {
-    for (int iy = 0; iy < ny; ++iy) {
-      for (int ix = 0; ix < nx; ++ix) {
-        const double x = static_cast<double>(ix) / nx;
-        const double y = static_cast<double>(iy) / ny;
-        const double z = static_cast<double>(iz) / nz;
-        const double val =
-            0.37 + std::sin(kTwoPi * (x + 2.0 * y)) * std::cos(kTwoPi * 0.5 * z) +
-            0.4 * std::exp(-12.0 * ((x - 0.3) * (x - 0.3) + (y - 0.6) * (y - 0.6) +
-                                    (z - 0.4) * (z - 0.4))) -
-            0.25 * std::cos(kTwoPi * (3.0 * x - y)) * (z - 0.5);
-        in_global[static_cast<size_t>(ix) +
-                  nx * (static_cast<size_t>(iy) + ny * iz)] = val;
-      }
-    }
-  }
-
-  std::vector<double> ref_r3d, ref_nyq;
-  reference_2nz_solve(nx, ny, nz, lx, ly, lz, scale, in_global, ref_r3d,
-                      ref_nyq);
-
   std::vector<int32_t> handles(np, -1);
   std::vector<double *> sbuf(np, nullptr), rbuf(np, nullptr);
   std::vector<int64_t> slen(np, 0), rlen(np, 0);
   std::vector<const int32_t *> sc(np, nullptr), sd(np, nullptr), rc(np, nullptr),
       rd(np, nullptr);
-  std::vector<std::vector<double>> loc_in(np), loc_out(np), loc_nyq(np);
+  std::vector<std::vector<double>> loc_in(np), loc_out(np);
 
   for (int r = 0; r < np; ++r) {
     handles[r] = cp2k_pw_dct_z_plan_ensure(nx, ny, nz, np, r, xs.data(),
@@ -171,7 +138,6 @@ void run_case(int nx, int ny, int nz, int px, int py, double lx, double ly,
     const size_t nloc_xy = static_cast<size_t>(xc[r]) * yc[r];
     loc_in[r].resize(nloc_xy * nz);
     loc_out[r].assign(nloc_xy * nz, 0.0);
-    loc_nyq[r].assign(nloc_xy, 0.0);
     for (int iz = 0; iz < nz; ++iz) {
       for (int ly_i = 0; ly_i < yc[r]; ++ly_i) {
         for (int lx_i = 0; lx_i < xc[r]; ++lx_i) {
@@ -184,12 +150,10 @@ void run_case(int nx, int ny, int nz, int px, int py, double lx, double ly,
     }
   }
 
-  // Stage 1: forward Z-DCT
   for (int r = 0; r < np; ++r) {
     cp2k_pw_dct_z_stage1_fw(handles[r],
                             loc_in[r].empty() ? nullptr : loc_in[r].data());
   }
-  // Simulated forward MPI_Alltoallv (sbuf -> rbuf)
   if (np > 1) {
     for (int src = 0; src < np; ++src) {
       for (int dst = 0; dst < np; ++dst) {
@@ -205,11 +169,9 @@ void run_case(int nx, int ny, int nz, int px, int py, double lx, double ly,
       }
     }
   }
-  // Stage 2: 2D-XY R2C -> Green's op -> C2R
   for (int r = 0; r < np; ++r) {
     cp2k_pw_dct_z_stage2_xy_solve(handles[r], scale);
   }
-  // Simulated reverse MPI_Alltoallv (rbuf -> sbuf)
   if (np > 1) {
     for (int src = 0; src < np; ++src) {
       for (int dst = 0; dst < np; ++dst) {
@@ -221,53 +183,343 @@ void run_case(int nx, int ny, int nz, int px, int py, double lx, double ly,
       }
     }
   }
-  // Stage 3: backward Z-DCT (with Nyquist plane)
   for (int r = 0; r < np; ++r) {
     cp2k_pw_dct_z_stage3_bw(handles[r],
-                            loc_out[r].empty() ? nullptr : loc_out[r].data(),
-                            loc_nyq[r].empty() ? nullptr : loc_nyq[r].data());
+                            loc_out[r].empty() ? nullptr : loc_out[r].data());
   }
 
-  double max_err = 0.0, max_ref = 0.0;
-  double max_nyq_err = 0.0, max_nyq_ref = 0.0;
+  out_global.assign(static_cast<size_t>(nx) * ny * nz, 0.0);
   for (int r = 0; r < np; ++r) {
     for (int iz = 0; iz < nz; ++iz) {
       for (int ly_i = 0; ly_i < yc[r]; ++ly_i) {
         for (int lx_i = 0; lx_i < xc[r]; ++lx_i) {
-          const double got =
+          out_global[static_cast<size_t>(xs[r] + lx_i) +
+                     nx * (static_cast<size_t>(ys[r] + ly_i) + ny * iz)] =
               loc_out[r][static_cast<size_t>(lx_i) +
                          xc[r] * (static_cast<size_t>(ly_i) + yc[r] * iz)];
-          const double ref =
-              ref_r3d[static_cast<size_t>(xs[r] + lx_i) +
-                      nx * (static_cast<size_t>(ys[r] + ly_i) + ny * iz)];
-          max_err = std::fmax(max_err, std::fabs(got - ref));
-          max_ref = std::fmax(max_ref, std::fabs(ref));
         }
       }
     }
-    for (int ly_i = 0; ly_i < yc[r]; ++ly_i) {
-      for (int lx_i = 0; lx_i < xc[r]; ++lx_i) {
-        const double got =
-            loc_nyq[r][static_cast<size_t>(lx_i) + xc[r] * ly_i];
-        const double ref =
-            ref_nyq[static_cast<size_t>(xs[r] + lx_i) + nx * (ys[r] + ly_i)];
-        max_nyq_err = std::fmax(max_nyq_err, std::fabs(got - ref));
-        max_nyq_ref = std::fmax(max_nyq_ref, std::fabs(ref));
+    cp2k_pw_dct_z_plan_release(handles[r]);
+  }
+}
+
+void run_parity_case(int nx, int ny, int nz, int px, int py, double lx,
+                     double ly, double lz, double scale) {
+  std::vector<double> in_global(static_cast<size_t>(nx) * ny * nz);
+  for (int iz = 0; iz < nz; ++iz) {
+    for (int iy = 0; iy < ny; ++iy) {
+      for (int ix = 0; ix < nx; ++ix) {
+        const double x = static_cast<double>(ix) / nx;
+        const double y = static_cast<double>(iy) / ny;
+        const double z = (static_cast<double>(iz) + 0.5) / nz;
+        const double val =
+            0.37 +
+            std::sin(kTwoPi * (x + 2.0 * y)) * std::cos(kPi * 2.0 * z) +
+            0.4 * std::exp(-12.0 * ((x - 0.3) * (x - 0.3) + (y - 0.6) * (y - 0.6) +
+                                    (z - 0.4) * (z - 0.4))) -
+            0.25 * std::cos(kTwoPi * (3.0 * x - y)) * (z - 0.5);
+        in_global[static_cast<size_t>(ix) +
+                  nx * (static_cast<size_t>(iy) + ny * iz)] = val;
       }
     }
   }
 
+  std::vector<double> ref_r3d, got_r3d;
+  reference_cell_centred_2nz_solve(nx, ny, nz, lx, ly, lz, scale, in_global,
+                                   ref_r3d);
+  solve_distributed(nx, ny, nz, px, py, lx, ly, lz, scale, in_global, got_r3d);
+
+  double max_err = 0.0, max_ref = 0.0;
+  for (size_t i = 0; i < got_r3d.size(); ++i) {
+    if (!std::isfinite(got_r3d[i]) || !std::isfinite(ref_r3d[i])) {
+      std::fprintf(stderr, "FAIL: non-finite value in parity test\n");
+      std::exit(1);
+    }
+    max_err = std::fmax(max_err, std::fabs(got_r3d[i] - ref_r3d[i]));
+    max_ref = std::fmax(max_ref, std::fabs(ref_r3d[i]));
+  }
+
   const double rel = max_err / std::fmax(max_ref, 1.0);
-  const double rel_nyq = max_nyq_err / std::fmax(max_nyq_ref, 1.0);
-  std::printf("pw_dct_z %dx%dx%d (%dx%d): rel=%.3e rel_nyq=%.3e\n", nx, ny, nz,
-              px, py, rel, rel_nyq);
-  if (rel > 1e-13 || rel_nyq > 1e-13) {
-    std::fprintf(stderr, "FAIL: accuracy threshold exceeded\n");
+  std::printf("pw_dct_z parity %dx%dx%d (%dx%d): rel=%.3e\n", nx, ny, nz, px,
+              py, rel);
+  if (!std::isfinite(rel) || rel > 1e-13) {
+    std::fprintf(stderr, "FAIL: parity threshold exceeded\n");
+    std::exit(1);
+  }
+}
+
+void test_analytic_modes_zero_mode_and_adjoint() {
+  const int nx = 16, ny = 14, nz = 20;
+  const double lx = 11.0, ly = 13.0, lz = 17.0;
+  const size_t ntot = static_cast<size_t>(nx) * ny * nz;
+  std::vector<double> rho(ntot), v_got(ntot), rho_shifted(ntot), v_shifted(ntot);
+
+  // Eigenmode: cos(2*pi*kx*x/lx) * cos(2*pi*ky*y/ly) * cos(pi*mz*z/lz)
+  // at cell centres z_j = (j + 0.5) * lz / nz
+  const int kx = 2, ky = 1, mz = 3;
+  const double gx = kTwoPi * kx / lx;
+  const double gy = kTwoPi * ky / ly;
+  const double gz = kPi * mz / lz;
+  const double inv_g2 = kFourPi / (gx * gx + gy * gy + gz * gz);
+
+  double mean_rho = 0.0;
+  for (int iz = 0; iz < nz; ++iz) {
+    const double z = (static_cast<double>(iz) + 0.5) * (lz / nz);
+    for (int iy = 0; iy < ny; ++iy) {
+      const double y = static_cast<double>(iy) * (ly / ny);
+      for (int ix = 0; ix < nx; ++ix) {
+        const double x = static_cast<double>(ix) * (lx / nx);
+        const size_t idx = static_cast<size_t>(ix) +
+                           nx * (static_cast<size_t>(iy) + ny * iz);
+        const double val = std::cos(gx * x) * std::cos(gy * y) * std::cos(gz * z);
+        rho[idx] = val;
+        rho_shifted[idx] = val + 2.75; // add non-zero net charge
+        mean_rho += val;
+      }
+    }
+  }
+  mean_rho /= static_cast<double>(ntot);
+  if (std::fabs(mean_rho) > 1e-14) {
+    std::fprintf(stderr, "FAIL: test eigenmode mean not zero (%g)\n", mean_rho);
     std::exit(1);
   }
 
-  for (int r = 0; r < np; ++r) {
-    cp2k_pw_dct_z_plan_release(handles[r]);
+  solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, kFourPi, rho, v_got);
+  solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, kFourPi, rho_shifted, v_shifted);
+
+  double err_mode = 0.0, err_shift = 0.0, sum_v = 0.0;
+  for (size_t i = 0; i < ntot; ++i) {
+    const double ref = inv_g2 * rho[i];
+    err_mode = std::fmax(err_mode, std::fabs(v_got[i] - ref));
+    err_shift = std::fmax(err_shift, std::fabs(v_shifted[i] - v_got[i]));
+    sum_v += v_got[i];
+  }
+
+  // Constant input -> identically zero potential
+  std::vector<double> ones(ntot, 1.5), v_zero;
+  solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, kFourPi, ones, v_zero);
+  double err_const = 0.0;
+  for (double v : v_zero)
+    err_const = std::fmax(err_const, std::fabs(v));
+
+  // Unweighted l2 self-adjointness: <u, Q w> == <Q u, w>
+  std::vector<double> u(ntot), w(ntot), Qu, Qw;
+  for (size_t i = 0; i < ntot; ++i) {
+    u[i] = 0.4 + std::sin(0.11 * static_cast<double>(i));
+    w[i] = -0.7 + std::cos(0.17 * static_cast<double>(i));
+  }
+  solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, 1.0, u, Qu);
+  solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, 1.0, w, Qw);
+  double ip_uw = 0.0, ip_wu = 0.0;
+  for (size_t i = 0; i < ntot; ++i) {
+    ip_uw += u[i] * Qw[i];
+    ip_wu += Qu[i] * w[i];
+  }
+  const double err_adj = std::fabs(ip_uw - ip_wu) / std::fmax(std::fabs(ip_uw), 1.0);
+
+  // Energy functional derivative: (E(u + eps*du) - E(u - eps*du)) / (2*eps) == dvol * <Q(4pi u), du>
+  const double dvol = (lx / nx) * (ly / ny) * (lz / nz);
+  auto energy_fn = [&](const std::vector<double> &r) {
+    std::vector<double> v;
+    solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, kFourPi, r, v);
+    double s = 0.0;
+    for (size_t i = 0; i < ntot; ++i)
+      s += r[i] * v[i];
+    return 0.5 * dvol * s;
+  };
+  const double eps = 1e-2;
+  std::vector<double> up(ntot), um(ntot), vu;
+  for (size_t i = 0; i < ntot; ++i) {
+    up[i] = u[i] + eps * w[i];
+    um[i] = u[i] - eps * w[i];
+  }
+  const double fd_deriv = (energy_fn(up) - energy_fn(um)) / (2.0 * eps);
+  solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, kFourPi, u, vu);
+  double ana_deriv = 0.0;
+  for (size_t i = 0; i < ntot; ++i)
+    ana_deriv += dvol * vu[i] * w[i];
+  const double err_ed =
+      std::fabs(fd_deriv - ana_deriv) / std::fmax(std::fabs(ana_deriv), 1.0);
+
+  std::printf("pw_dct_z physics: mode=%.3e shift=%.3e const=%.3e zero_mean=%.3e "
+              "adjoint=%.3e dE/drho=%.3e\n",
+              err_mode, err_shift, err_const, std::fabs(sum_v) / ntot, err_adj,
+              err_ed);
+  if (!std::isfinite(err_mode) || err_mode > 1e-13 || err_shift > 1e-13 ||
+      err_const > 1e-14 || std::fabs(sum_v) / ntot > 1e-14 ||
+      err_adj > 1e-13 || err_ed > 1e-9) {
+    std::fprintf(stderr, "FAIL: analytic/adjoint/energy-derivative check\n");
+    std::exit(1);
+  }
+}
+
+void test_grid_refinement_and_fd_residual() {
+  const double lx = 10.0, ly = 10.0, lz = 12.0;
+  const int ns[3] = {16, 32, 64};
+  double prev_res = 0.0;
+  for (int k = 0; k < 3; ++k) {
+    const int n = ns[k];
+    const double dx = lx / n, dy = ly / n, dz = lz / n;
+    std::vector<double> rho(static_cast<size_t>(n) * n * n), v;
+    double mean = 0.0;
+    for (int iz = 0; iz < n; ++iz) {
+      const double z = (static_cast<double>(iz) + 0.5) * dz;
+      for (int iy = 0; iy < n; ++iy) {
+        const double y = static_cast<double>(iy) * dy;
+        for (int ix = 0; ix < n; ++ix) {
+          const double x = static_cast<double>(ix) * dx;
+          const double r =
+              0.25 + std::sin(kTwoPi * x / lx) * std::cos(kPi * 2.0 * z / lz) +
+              0.5 * std::cos(kTwoPi * y / ly) * std::cos(kPi * 3.0 * z / lz);
+          rho[static_cast<size_t>(ix) + n * (static_cast<size_t>(iy) + n * iz)] = r;
+          mean += r;
+        }
+      }
+    }
+    mean /= static_cast<double>(rho.size());
+    solve_distributed(n, n, n, 2, 2, lx, ly, lz, kFourPi, rho, v);
+
+    // Second-order FD Laplacian residual with cell-centred Neumann ghosts:
+    // v(-1) = v(0), v(n) = v(n-1)
+    double l2_res = 0.0;
+    auto at = [&](int ix, int iy, int iz) -> double {
+      const int px = (ix + n) % n;
+      const int py = (iy + n) % n;
+      const int pz = (iz < 0) ? 0 : (iz >= n ? n - 1 : iz);
+      return v[static_cast<size_t>(px) + n * (static_cast<size_t>(py) + n * pz)];
+    };
+    for (int iz = 0; iz < n; ++iz) {
+      for (int iy = 0; iy < n; ++iy) {
+        for (int ix = 0; ix < n; ++ix) {
+          const double lap =
+              (at(ix + 1, iy, iz) - 2.0 * at(ix, iy, iz) + at(ix - 1, iy, iz)) /
+                  (dx * dx) +
+              (at(ix, iy + 1, iz) - 2.0 * at(ix, iy, iz) + at(ix, iy - 1, iz)) /
+                  (dy * dy) +
+              (at(ix, iy, iz + 1) - 2.0 * at(ix, iy, iz) + at(ix, iy, iz - 1)) /
+                  (dz * dz);
+          const double rhs =
+              -kFourPi * (rho[static_cast<size_t>(ix) +
+                              n * (static_cast<size_t>(iy) + n * iz)] -
+                          mean);
+          const double res = lap - rhs;
+          l2_res += res * res;
+        }
+      }
+    }
+    l2_res = std::sqrt(l2_res / static_cast<double>(rho.size()));
+    std::printf("pw_dct_z FD refine n=%d: L2(-Delta_FD v - 4pi*rho_perp)=%.3e\n",
+                n, l2_res);
+    if (k > 0) {
+      const double ratio = prev_res / l2_res;
+      if (!std::isfinite(ratio) || ratio < 3.6) {
+        std::fprintf(stderr, "FAIL: expected O(h^2) ~4x refinement ratio, got %g\n",
+                     ratio);
+        std::exit(1);
+      }
+    }
+    prev_res = l2_res;
+  }
+}
+
+void test_charged_mixed_schur_constraints() {
+  // Two planar Dirichlet contacts on z=1 and z=nz-2 in a charged cell (mean(rho) != 0)
+  const int nx = 10, ny = 10, nz = 16;
+  const double lx = 10.0, ly = 10.0, lz = 16.0;
+  const size_t ntot = static_cast<size_t>(nx) * ny * nz;
+  const double nxy = static_cast<double>(nx * ny);
+
+  std::vector<double> b0(ntot, 0.0), b1(ntot, 0.0), q0, q1;
+  for (int iy = 0; iy < ny; ++iy) {
+    for (int ix = 0; ix < nx; ++ix) {
+      b0[static_cast<size_t>(ix) + nx * (static_cast<size_t>(iy) + ny * 1)] =
+          1.0 / nxy;
+      b1[static_cast<size_t>(ix) +
+         nx * (static_cast<size_t>(iy) + ny * (nz - 2))] = 1.0 / nxy;
+    }
+  }
+  solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, 1.0, b0, q0);
+  solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, 1.0, b1, q1);
+
+  auto dot = [](const std::vector<double> &a, const std::vector<double> &b) {
+    double s = 0.0;
+    for (size_t i = 0; i < a.size(); ++i)
+      s += a[i] * b[i];
+    return s;
+  };
+  const double qs00 = -dot(b0, q0), qs01 = -dot(b0, q1);
+  const double qs10 = -dot(b1, q0), qs11 = -dot(b1, q1);
+  if (std::fabs(qs01 - qs10) > 1e-14) {
+    std::fprintf(stderr, "FAIL: Schur QS asymmetry (%g)\n",
+                 std::fabs(qs01 - qs10));
+    std::exit(1);
+  }
+  const double b1_0 = 1.0 / static_cast<double>(ntot);
+  const double b1_1 = 1.0 / static_cast<double>(ntot);
+
+  // Charged density + unequal voltages v_D = [0.4, -0.9]
+  std::vector<double> rho(ntot), v_free;
+  double sum_rho = 0.0;
+  for (int iz = 0; iz < nz; ++iz) {
+    const double z = (static_cast<double>(iz) + 0.5) * (lz / nz);
+    for (int iy = 0; iy < ny; ++iy) {
+      for (int ix = 0; ix < nx; ++ix) {
+        const double val =
+            0.05 + 0.2 * std::exp(-0.5 * (z - 0.5 * lz) * (z - 0.5 * lz));
+        rho[static_cast<size_t>(ix) + nx * (static_cast<size_t>(iy) + ny * iz)] =
+            val;
+        sum_rho += val;
+      }
+    }
+  }
+  const double g_avg = kFourPi * sum_rho / static_cast<double>(ntot);
+  solve_distributed(nx, ny, nz, 2, 2, lx, ly, lz, kFourPi, rho, v_free);
+
+  const double vd[2] = {0.4, -0.9};
+  const double rhs[3] = {vd[0] - dot(b0, v_free), vd[1] - dot(b1, v_free),
+                         g_avg};
+  // Exact 3x3 solve for [lambda0, lambda1, eta]
+  double R[3][4] = {{qs00, qs01, b1_0, rhs[0]},
+                    {qs10, qs11, b1_1, rhs[1]},
+                    {b1_0, b1_1, 0.0, rhs[2]}};
+  for (int col = 0; col < 3; ++col) {
+    int piv = col;
+    for (int r = col + 1; r < 3; ++r)
+      if (std::fabs(R[r][col]) > std::fabs(R[piv][col]))
+        piv = r;
+    for (int c = col; c < 4; ++c)
+      std::swap(R[col][c], R[piv][c]);
+    const double inv = 1.0 / R[col][col];
+    for (int r = 0; r < 3; ++r) {
+      if (r == col)
+        continue;
+      const double f = R[r][col] * inv;
+      for (int c = col; c < 4; ++c)
+        R[r][c] -= f * R[col][c];
+    }
+  }
+  const double lam0 = R[0][3] / R[0][0];
+  const double lam1 = R[1][3] / R[1][1];
+  const double eta = R[2][3] / R[2][2];
+
+  std::vector<double> v_sol(ntot);
+  double net_rhs = 0.0;
+  for (size_t i = 0; i < ntot; ++i) {
+    v_sol[i] = v_free[i] - (lam0 * q0[i] + lam1 * q1[i]) +
+               eta / static_cast<double>(ntot);
+    net_rhs += kFourPi * rho[i] - (lam0 * b0[i] + lam1 * b1[i]);
+  }
+  const double res_cstr0 = std::fabs(dot(b0, v_sol) - vd[0]);
+  const double res_cstr1 = std::fabs(dot(b1, v_sol) - vd[1]);
+  const double res_neut = std::fabs(net_rhs) / ntot;
+
+  std::printf("pw_dct_z charged mixed Schur: cstr=(%.3e, %.3e) neut=%.3e\n",
+              res_cstr0, res_cstr1, res_neut);
+  if (!std::isfinite(res_cstr0) || res_cstr0 > 1e-13 || res_cstr1 > 1e-13 ||
+      res_neut > 1e-13) {
+    std::fprintf(stderr, "FAIL: charged MIXED_BC Schur residual\n");
+    std::exit(1);
   }
 }
 
@@ -311,6 +563,8 @@ void test_concurrent_plan_pinning() {
 } // namespace
 
 int main() {
+  feenableexcept(FE_DIVBYZERO | FE_INVALID);
+
   // Invalid parameter guardrails
   int32_t z0 = 0, z1 = 1;
   if (cp2k_pw_dct_z_plan_ensure(0, 8, 8, 1, 0, &z0, &z1, &z0, &z1, 1.0, 1.0,
@@ -326,12 +580,16 @@ int main() {
 
   test_concurrent_plan_pinning();
 
-  run_case(16, 16, 16, 1, 1, 12.0, 14.0, 18.0, 4.0 * 3.14159265358979323846);
-  run_case(15, 17, 19, 1, 1, 11.3, 13.7, 21.1, 4.0 * 3.14159265358979323846);
-  run_case(24, 20, 28, 4, 1, 18.0, 15.0, 24.0, 4.0 * 3.14159265358979323846);
-  run_case(27, 25, 29, 4, 2, 19.5, 17.5, 27.5, 4.0 * 3.14159265358979323846);
+  run_parity_case(16, 16, 16, 1, 1, 12.0, 14.0, 18.0, kFourPi);
+  run_parity_case(15, 17, 19, 1, 1, 11.3, 13.7, 21.1, kFourPi);
+  run_parity_case(24, 20, 28, 4, 1, 18.0, 15.0, 24.0, kFourPi);
+  run_parity_case(27, 25, 29, 4, 2, 19.5, 17.5, 27.5, kFourPi);
   // Also test np > nz (idle ranks in kz partition)
-  run_case(18, 16, 4, 4, 2, 10.0, 10.0, 8.0, 4.0 * 3.14159265358979323846);
+  run_parity_case(18, 16, 4, 4, 2, 10.0, 10.0, 8.0, kFourPi);
+
+  test_analytic_modes_zero_mode_and_adjoint();
+  test_grid_refinement_and_fd_residual();
+  test_charged_mixed_schur_constraints();
 
   cp2k_pw_dct_z_finalize();
   std::printf("PASS: test_pw_dct_z\n");
