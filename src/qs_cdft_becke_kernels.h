@@ -1,0 +1,76 @@
+/*----------------------------------------------------------------------------*/
+/*  CP2K: A general program to perform molecular dynamics simulations         */
+/*  Copyright 2000-2026 CP2K developers group <https://cp2k.org>              */
+/*                                                                            */
+/*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
+/*----------------------------------------------------------------------------*/
+/*  Pure C++20 Spatial-Pruned Becke CDFT Weight & Zero-OOM Streaming Force    */
+/*----------------------------------------------------------------------------*/
+#ifndef QS_CDFT_BECKE_KERNELS_H
+#define QS_CDFT_BECKE_KERNELS_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Data layout & ownership contract (all FP64 buffers, Fortran column-major
+ * local slabs with X contiguous: linear offset = ix + nx*(iy + ny*iz)):
+ *  - Grid bounds bo_lo[3], bo_hi[3] match pw_grid%bounds_local(1:2, 1:3):
+ *      nx = bo_hi[0] - bo_lo[0] + 1, ny = bo_hi[1] - bo_lo[1] + 1,
+ *      nz = bo_hi[2] - bo_lo[2] + 1.
+ *  - grid_p(d) = (bo_lo[d] + idx[d]) * dr[d] + shift[d].
+ *  - coords[3*natom] stores interleaved (x, y, z) per atom (wrapped via
+ *    CP2K's MODULO(r, L) - L/2 internally).
+ *  - aij[natom*natom] is Fortran column-major aij(iatom, jatom) indexed
+ *    i + natom*j (ignored when adjust == 0).
+ *  - catoms[ncatom] and group_atoms[group_offsets[ngroup]] hold 1-based
+ *    Fortran atom indices in [1, natom].
+ *  - cavity (if cavity_confine != 0 and non-NULL) has dimensions
+ *    (nx, ny, cav_iz_hi - cav_iz_lo + 1) covering Z in [cav_iz_lo, cav_iz_hi].
+ */
+
+/* Evaluate Becke group weights (and optional atomic_charges) on a local slab.
+ *  - weight_ptrs[ngroup]: each points to a caller-owned [nx * ny * nz] array.
+ *  - charge_ptrs[ncatom]: ignored if compute_charges == 0; otherwise each
+ *    points to a caller-owned [nx * ny * nz] array.
+ */
+void cp2k_hpc_becke_weight(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t compute_charges,
+    double *const *weight_ptrs, double *const *charge_ptrs);
+
+/* Stream Becke nuclear forces directly into integrated_out[ngroup * 3 * natom]
+ * without allocating gradients(3*natom, nx, ny, nz).
+ *  - perd[3]: cell periodicity flags per axis (accepted for ABI completeness;
+ *    matches CP2K becke_constraint_low which wraps all axes via MODULO/ANINT).
+ *  - nspins: 1 or 2; rho_beta may be NULL when nspins == 1.
+ *  - spin_weights[2 * ngroup]: (dvol * sign_alpha, dvol * sign_beta) per group.
+ *  - integrated_out[ngroup * 3 * natom]: zeroed and filled with
+ *    group(g)%integrated(1:3, 1:natom) laid out as
+ *    integrated_out[g * 3 * natom + 3 * iatom + dir].
+ */
+void cp2k_hpc_becke_force_streaming(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t nspins,
+    const double *rho_alpha, const double *rho_beta, const double *spin_weights,
+    double *integrated_out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* QS_CDFT_BECKE_KERNELS_H */

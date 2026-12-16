@@ -80,7 +80,8 @@ MODULE qs_ks_methods
    USE mathlib,                         ONLY: abnormal_value
    USE message_passing,                 ONLY: mp_para_env_type
    USE particle_types,                  ONLY: particle_type
-   USE ps_implicit_types,               ONLY: MIXED_PERIODIC_BC
+   USE ps_implicit_types,               ONLY: MIXED_BC,&
+                                              MIXED_PERIODIC_BC
    USE pw_env_types,                    ONLY: pw_env_get,&
                                               pw_env_type
    USE pw_methods,                      ONLY: pw_axpy,&
@@ -390,7 +391,8 @@ CONTAINS
       CALL fft_get_config(a2a_sgl=a2a_sgl)
       use_rspace_vhartree = (.NOT. a2a_sgl) .AND. &
                             (poisson_env%parameters%solver == pw_poisson_implicit) .AND. &
-                            (poisson_env%parameters%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .AND. &
+                            ((poisson_env%parameters%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .OR. &
+                             (poisson_env%parameters%ps_implicit_params%boundary_condition == MIXED_BC)) .AND. &
                             (.NOT. poisson_env%parameters%has_dielectric) .AND. &
                             (.NOT. dft_control%do_sccs) .AND. &
                             (.NOT. (use_virial .AND. calculate_forces)) .AND. &

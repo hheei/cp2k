@@ -1,0 +1,563 @@
+/*----------------------------------------------------------------------------*/
+/*  CP2K: A general program to perform molecular dynamics simulations         */
+/*  Copyright 2000-2026 CP2K developers group <https://cp2k.org>              */
+/*                                                                            */
+/*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
+/*----------------------------------------------------------------------------*/
+/*  Standalone ASan+UBSan+FPE Legality Test for C++20 Becke CDFT Kernels      */
+/*----------------------------------------------------------------------------*/
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "qs_cdft_becke_kernels.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fenv.h>
+#include <vector>
+
+namespace {
+
+inline double fort_modulo(double a, double p) noexcept {
+  return a - std::floor(a / p) * p;
+}
+
+inline double fort_anint(double x) noexcept { return std::round(x); }
+
+// Exact verbatim reference matching src/qs_cdft_methods.F:becke_constraint_low
+// and cdft_constraint_force.
+void ref_becke_weight_and_force(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij_fort, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, bool calc_weights,
+    bool calc_forces, int32_t nspins, const double *rho_alpha,
+    const double *rho_beta, const double *spin_weights,
+    std::vector<std::vector<double>> &weights,
+    std::vector<std::vector<double>> &charges, std::vector<double> &integrated) {
+  (void)perd; // becke_constraint_low wraps all 3 axes unconditionally.
+  const int64_t nx = static_cast<int64_t>(bo_hi[0]) - bo_lo[0] + 1;
+  const int64_t ny = static_cast<int64_t>(bo_hi[1]) - bo_lo[1] + 1;
+  const int64_t nz = static_cast<int64_t>(bo_hi[2]) - bo_lo[2] + 1;
+  const size_t ngrid = static_cast<size_t>(nx) * ny * nz;
+
+  if (calc_weights) {
+    weights.assign(ngroup, std::vector<double>(ngrid, 0.0));
+    for (auto &c : charges)
+      c.assign(ngrid, 0.0);
+  }
+  if (calc_forces) {
+    integrated.assign(static_cast<size_t>(ngroup) * 3 * natom, 0.0);
+  }
+  if (nx <= 0 || ny <= 0 || nz <= 0 || (cavity_confine && !cavity)) {
+    return;
+  }
+
+  std::vector<double> rwrap(3 * natom);
+  for (int32_t a = 0; a < natom; ++a) {
+    for (int d = 0; d < 3; ++d) {
+      rwrap[3 * a + d] =
+          fort_modulo(coords[3 * a + d], cell_diag[d]) - 0.5 * cell_diag[d];
+    }
+  }
+
+  std::vector<double> R12(natom * natom, 0.0), pair_vec(3 * natom * natom, 0.0);
+  for (int32_t i = 0; i < natom - 1; ++i) {
+    for (int32_t j = i + 1; j < natom; ++j) {
+      double dv[3], r2 = 0.0;
+      for (int d = 0; d < 3; ++d) {
+        const double diff = rwrap[3 * i + d] - rwrap[3 * j + d];
+        dv[d] = diff - fort_anint(diff / cell_diag[d]) * cell_diag[d];
+        r2 += dv[d] * dv[d];
+        pair_vec[(i * natom + j) * 3 + d] = dv[d];
+        pair_vec[(j * natom + i) * 3 + d] = -dv[d];
+      }
+      R12[i * natom + j] = R12[j * natom + i] = std::sqrt(r2);
+    }
+  }
+
+  std::vector<uint8_t> is_constraint(natom, 0);
+  for (int32_t i = 0; i < ncatom; ++i)
+    is_constraint[catoms[i] - 1] = 1;
+
+  std::vector<uint8_t> atom_in_group(ngroup * natom, 0);
+  std::vector<double> group_coeff_mat(ngroup * natom, 0.0);
+  for (int32_t g = 0; g < ngroup; ++g) {
+    for (int32_t p = group_offsets[g]; p < group_offsets[g + 1]; ++p) {
+      const int32_t a = group_atoms[p] - 1;
+      atom_in_group[g * natom + a] = 1;
+      group_coeff_mat[g * natom + a] += group_coeffs[p];
+    }
+  }
+
+  const double th = 1.0e-8;
+  std::vector<double> cell_fn(natom), dists(natom), dist_vecs(3 * natom);
+  std::vector<uint8_t> skip_me(natom);
+  std::vector<double> d_sum_Pm_dR(3 * natom), dP_i_dRi(3 * natom),
+      dP_i_dRj(3 * natom * natom), d_sum_const_dR(ngroup * 3 * natom),
+      sum_g(ngroup);
+
+  for (int32_t k = bo_lo[0]; k <= bo_hi[0]; ++k) {
+    for (int32_t j = bo_lo[1]; j <= bo_hi[1]; ++j) {
+      for (int32_t i = bo_lo[2]; i <= bo_hi[2]; ++i) {
+        const size_t idx =
+            static_cast<size_t>(k - bo_lo[0]) +
+            static_cast<size_t>(nx) *
+                (static_cast<size_t>(j - bo_lo[1]) +
+                 static_cast<size_t>(ny) * (i - bo_lo[2]));
+        if (cavity_confine) {
+          if (i < cav_iz_lo || i > cav_iz_hi)
+            continue;
+          const size_t cidx =
+              static_cast<size_t>(k - bo_lo[0]) +
+              static_cast<size_t>(nx) *
+                  (static_cast<size_t>(j - bo_lo[1]) +
+                   static_cast<size_t>(ny) * (i - cav_iz_lo));
+          if (cavity[cidx] < eps_cavity)
+            continue;
+        }
+
+        const double gp[3] = {k * dr[0] + shift[0], j * dr[1] + shift[1],
+                              i * dr[2] + shift[2]};
+        int32_t nskipped = 0;
+        std::fill(cell_fn.begin(), cell_fn.end(), 1.0);
+        std::fill(skip_me.begin(), skip_me.end(), 0);
+        std::fill(dists.begin(), dists.end(), 0.0);
+        if (calc_forces) {
+          std::fill(d_sum_Pm_dR.begin(), d_sum_Pm_dR.end(), 0.0);
+          std::fill(dP_i_dRi.begin(), dP_i_dRi.end(), 0.0);
+          std::fill(d_sum_const_dR.begin(), d_sum_const_dR.end(), 0.0);
+        }
+
+        for (int32_t iatom = 0; iatom < natom; ++iatom) {
+          if (skip_me[iatom]) {
+            cell_fn[iatom] = 0.0;
+            if (should_skip) {
+              if (is_constraint[iatom])
+                nskipped++;
+              if (nskipped == ncatom)
+                break;
+            }
+            continue;
+          }
+          double dv1[3], dist1;
+          if (dists[iatom] == 0.0) {
+            double r2 = 0.0;
+            for (int d = 0; d < 3; ++d) {
+              const double df = rwrap[3 * iatom + d] - gp[d];
+              dv1[d] = df - fort_anint(df / cell_diag[d]) * cell_diag[d];
+              r2 += dv1[d] * dv1[d];
+              dist_vecs[3 * iatom + d] = dv1[d];
+            }
+            dist1 = std::sqrt(r2);
+            dists[iatom] = dist1;
+          } else {
+            for (int d = 0; d < 3; ++d)
+              dv1[d] = dist_vecs[3 * iatom + d];
+            dist1 = dists[iatom];
+          }
+
+          if (dist1 <= cutoffs[iatom]) {
+            double dr_i_dR[3]{};
+            if (calc_forces) {
+              if (dist1 <= th)
+                dist1 = th;
+              for (int d = 0; d < 3; ++d)
+                dr_i_dR[d] = dv1[d] / dist1;
+            }
+
+            for (int32_t jatom = 0; jatom < natom; ++jatom) {
+              if (jatom == iatom || (jatom < iatom && !skip_me[jatom]))
+                continue;
+              double dv2[3], dist2;
+              if (dists[jatom] == 0.0) {
+                double r2 = 0.0;
+                for (int d = 0; d < 3; ++d) {
+                  const double df = rwrap[3 * jatom + d] - gp[d];
+                  dv2[d] = df - fort_anint(df / cell_diag[d]) * cell_diag[d];
+                  r2 += dv2[d] * dv2[d];
+                  dist_vecs[3 * jatom + d] = dv2[d];
+                }
+                dist2 = std::sqrt(r2);
+                dists[jatom] = dist2;
+              } else {
+                for (int d = 0; d < 3; ++d)
+                  dv2[d] = dist_vecs[3 * jatom + d];
+                dist2 = dists[jatom];
+              }
+
+              const double r12 = R12[iatom * natom + jatom];
+              double dmy_dR_i[3]{}, dmy_dR_j[3]{};
+              if (calc_forces) {
+                if (dist2 <= th)
+                  dist2 = th;
+                const double r12_3 = r12 * r12 * r12;
+                for (int d = 0; d < 3; ++d) {
+                  const double dr_ij_dR =
+                      pair_vec[(iatom * natom + jatom) * 3 + d] / r12_3;
+                  const double dr_j_dR = dv2[d] / dist2;
+                  dmy_dR_j[d] =
+                      -(dr_j_dR / r12 - (dist1 - dist2) * dr_ij_dR);
+                  dmy_dR_i[d] = dr_i_dR[d] / r12 - (dist1 - dist2) * dr_ij_dR;
+                }
+              }
+
+              double my1 = (dist1 - dist2) / r12;
+              const double my1_homo = my1;
+              const double aij_v =
+                  (adjust && aij_fort) ? aij_fort[iatom + natom * jatom] : 0.0;
+              if (adjust)
+                my1 = my1 + aij_v * (1.0 - my1 * my1);
+
+              double myexp = 1.5 * my1 - 0.5 * (my1 * my1 * my1);
+              double ds_dR_i[3]{}, ds_dR_j[3]{};
+              if (calc_forces) {
+                const double dmyexp = 1.5 - 1.5 * my1 * my1;
+                const double f2 = 1.5 * myexp - 0.5 * (myexp * myexp * myexp);
+                double tmp =
+                    2.25 * dmyexp * (1.0 - myexp * myexp) * (1.0 - f2 * f2);
+                if (adjust)
+                  tmp *= (1.0 - 2.0 * my1_homo * aij_v);
+                for (int d = 0; d < 3; ++d) {
+                  ds_dR_i[d] = -0.5 * tmp * dmy_dR_i[d];
+                  ds_dR_j[d] = -0.5 * tmp * dmy_dR_j[d];
+                }
+              }
+              myexp = 1.5 * myexp - 0.5 * (myexp * myexp * myexp);
+              myexp = 1.5 * myexp - 0.5 * (myexp * myexp * myexp);
+              double tmp_const = 0.5 * (1.0 - myexp);
+              cell_fn[iatom] *= tmp_const;
+              if (calc_forces) {
+                if (std::abs(tmp_const) <= th)
+                  tmp_const += th;
+                for (int d = 0; d < 3; ++d) {
+                  dP_i_dRi[3 * iatom + d] += ds_dR_i[d] / tmp_const;
+                  dP_i_dRj[(iatom * natom + jatom) * 3 + d] =
+                      ds_dR_j[d] / tmp_const;
+                }
+              }
+              if (dist2 <= cutoffs[jatom]) {
+                double tc2 = 0.5 * (1.0 + myexp);
+                cell_fn[jatom] *= tc2;
+                if (calc_forces) {
+                  if (std::abs(tc2) <= th)
+                    tc2 += th;
+                  for (int d = 0; d < 3; ++d) {
+                    dP_i_dRj[(jatom * natom + iatom) * 3 + d] =
+                        -ds_dR_i[d] / tc2;
+                    dP_i_dRi[3 * jatom + d] -= ds_dR_j[d] / tc2;
+                  }
+                }
+              } else {
+                skip_me[jatom] = 1;
+              }
+            }
+
+            if (calc_forces) {
+              for (int d = 0; d < 3; ++d) {
+                dP_i_dRi[3 * iatom + d] *= cell_fn[iatom];
+                d_sum_Pm_dR[3 * iatom + d] += dP_i_dRi[3 * iatom + d];
+              }
+              if (is_constraint[iatom]) {
+                for (int32_t g = 0; g < ngroup; ++g) {
+                  if (!atom_in_group[g * natom + iatom])
+                    continue;
+                  const double c = group_coeff_mat[g * natom + iatom];
+                  for (int d = 0; d < 3; ++d)
+                    d_sum_const_dR[(g * natom + iatom) * 3 + d] +=
+                        c * dP_i_dRi[3 * iatom + d];
+                }
+              }
+              for (int32_t jatom = 0; jatom < natom; ++jatom) {
+                if (jatom == iatom)
+                  continue;
+                for (int d = 0; d < 3; ++d) {
+                  const double v =
+                      cell_fn[iatom] * dP_i_dRj[(iatom * natom + jatom) * 3 + d];
+                  d_sum_Pm_dR[3 * jatom + d] += v;
+                  if (is_constraint[iatom]) {
+                    for (int32_t g = 0; g < ngroup; ++g) {
+                      if (!atom_in_group[g * natom + iatom])
+                        continue;
+                      const double c = group_coeff_mat[g * natom + iatom];
+                      d_sum_const_dR[(g * natom + jatom) * 3 + d] += c * v;
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            cell_fn[iatom] = 0.0;
+            skip_me[iatom] = 1;
+            if (should_skip) {
+              if (is_constraint[iatom])
+                nskipped++;
+              if (nskipped == ncatom)
+                break;
+            }
+          }
+        }
+        if (nskipped == ncatom)
+          continue;
+
+        std::fill(sum_g.begin(), sum_g.end(), 0.0);
+        for (int32_t g = 0; g < ngroup; ++g) {
+          for (int32_t p = group_offsets[g]; p < group_offsets[g + 1]; ++p) {
+            sum_g[g] += group_coeffs[p] * cell_fn[group_atoms[p] - 1];
+          }
+        }
+        double sum_all = 0.0;
+        for (int32_t a = 0; a < natom; ++a)
+          sum_all += cell_fn[a];
+
+        if (calc_forces && std::abs(sum_all) > 0.0) {
+          for (int32_t g = 0; g < ngroup; ++g) {
+            const double rho_val =
+                spin_weights[2 * g + 0] * rho_alpha[idx] +
+                ((nspins >= 2 && rho_beta)
+                     ? spin_weights[2 * g + 1] * rho_beta[idx]
+                     : 0.0);
+            for (int32_t a = 0; a < natom; ++a) {
+              for (int d = 0; d < 3; ++d) {
+                const double grad =
+                    d_sum_const_dR[(g * natom + a) * 3 + d] / sum_all -
+                    sum_g[g] * d_sum_Pm_dR[3 * a + d] / (sum_all * sum_all);
+                integrated[(g * natom + a) * 3 + d] += grad * rho_val;
+              }
+            }
+          }
+        }
+        if (calc_weights && std::abs(sum_all) > 1.0e-6) {
+          for (int32_t g = 0; g < ngroup; ++g)
+            weights[g][idx] = sum_g[g] / sum_all;
+          for (int32_t c = 0; c < ncatom; ++c)
+            charges[c][idx] = cell_fn[catoms[c] - 1] / sum_all;
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+int main() {
+#ifdef __GLIBC__
+  feenableexcept(FE_DIVBYZERO | FE_INVALID);
+#endif
+  const int32_t natom = 8;
+  const double L[3] = {10.0, 11.0, 12.0};
+  const int32_t bo_lo[3] = {-7, -7, -8};
+  const int32_t bo_hi[3] = {6, 7, 7};
+  const int64_t nx = bo_hi[0] - bo_lo[0] + 1;
+  const int64_t ny = bo_hi[1] - bo_lo[1] + 1;
+  const int64_t nz = bo_hi[2] - bo_lo[2] + 1;
+  const size_t ngrid = static_cast<size_t>(nx) * ny * nz;
+  const double dr[3] = {L[0] / nx, L[1] / ny, L[2] / nz};
+  const double shift[3] = {0.0, -0.5 * dr[1], 0.0};
+  const double dvol = dr[0] * dr[1] * dr[2];
+
+  double coords[24] = {
+      0.15, 10.7, 11.8,
+      9.85, 0.25, 0.12,
+      (-7 + 3) * dr[0] + shift[0] + 5.0, (-7 + 4) * dr[1] + shift[1] + 5.5,
+      (-8 + 5) * dr[2] + shift[2] + 6.0,
+      3.2, 4.1, 5.2,
+      6.8, 5.9, 6.1,
+      2.1, 7.2, 3.3,
+      7.9, 2.3, 8.7,
+      5.0, 5.5, 6.0};
+  double cutoffs[8] = {4.2, 3.8, 4.5, 3.5, 4.0, 3.2, 3.6, 4.1};
+  double radii[8] = {1.2, 0.7, 1.5, 1.0, 1.3, 0.8, 1.1, 1.4};
+  double aij[64]{};
+  for (int i = 0; i < 8; ++i)
+    for (int j = 0; j < 8; ++j)
+      if (i != j) {
+        const double u = (radii[i] / radii[j] - 1.0) / (radii[i] / radii[j] + 1.0);
+        aij[i + 8 * j] = std::clamp(u / (u * u - 1.0), -0.5, 0.5);
+      }
+
+  int32_t catoms[6] = {1, 2, 3, 4, 5, 6};
+  int32_t goff[3] = {0, 3, 5};
+  int32_t gatoms[5] = {1, 2, 3, 4, 5};
+  double gcoeffs[5] = {1.0, 1.0, -0.5, 1.0, 1.0};
+
+  std::vector<double> rho_a(ngrid), rho_b(ngrid);
+  const int32_t cav_lo = bo_lo[2] + 2, cav_hi = bo_hi[2] - 2;
+  const size_t cav_sz = static_cast<size_t>(nx) * ny * (cav_hi - cav_lo + 1);
+  std::vector<double> cavity(cav_sz);
+  for (size_t idx = 0; idx < ngrid; ++idx) {
+    rho_a[idx] = 0.02 + 0.01 * std::sin(0.1 * idx);
+    rho_b[idx] = 0.015 + 0.008 * std::cos(0.13 * idx);
+  }
+  for (size_t idx = 0; idx < cav_sz; ++idx) {
+    cavity[idx] = ((idx % 7) == 0) ? 1.0e-9 : 1.0e-4;
+  }
+
+  const int32_t perds[3][3] = {{1, 1, 1}, {1, 1, 0}, {0, 0, 0}};
+  for (int p = 0; p < 3; ++p) {
+    for (int cfg = 0; cfg < 4; ++cfg) {
+      const int32_t adj = (cfg & 1);
+      const int32_t skp = (cfg & 2) ? 1 : 0;
+      const int32_t cav = (cfg >= 2) ? 1 : 0;
+      const int32_t nsp = (cfg == 0) ? 1 : 2;
+      const double sw[4] = {dvol, (nsp == 2 ? dvol : 0.0),
+                            (cfg == 2 ? dvol : 0.0),
+                            (cfg == 3 ? dvol : (nsp == 2 ? -dvol : 0.0))};
+
+      std::vector<std::vector<double>> rw, rc(6);
+      std::vector<double> rf;
+      ref_becke_weight_and_force(
+          natom, bo_lo, bo_hi, dr, shift, L, perds[p], coords, cutoffs, adj,
+          aij, skp, 6, catoms, 2, goff, gatoms, gcoeffs, cav, 1.0e-6,
+          cavity.data(), cav_lo, cav_hi, true, true, nsp, rho_a.data(),
+          rho_b.data(), sw, rw, rc, rf);
+
+      std::vector<double> cw0(ngrid, -99.0), cw1(ngrid, -99.0);
+      double *wptrs[2] = {cw0.data(), cw1.data()};
+      std::vector<std::vector<double>> cc(6, std::vector<double>(ngrid, -99.0));
+      double *cptrs[6] = {cc[0].data(), cc[1].data(), cc[2].data(),
+                          cc[3].data(), cc[4].data(), cc[5].data()};
+      cp2k_hpc_becke_weight(
+          natom, bo_lo, bo_hi, dr, shift, L, perds[p], coords, cutoffs, adj,
+          aij, skp, 6, catoms, 2, goff, gatoms, gcoeffs, cav, 1.0e-6,
+          cavity.data(), cav_lo, cav_hi, 1, wptrs, cptrs);
+
+      std::vector<double> cf(2 * 3 * natom, -99.0);
+      cp2k_hpc_becke_force_streaming(
+          natom, bo_lo, bo_hi, dr, shift, L, perds[p], coords, cutoffs, adj,
+          aij, skp, 6, catoms, 2, goff, gatoms, gcoeffs, cav, 1.0e-6,
+          cavity.data(), cav_lo, cav_hi, nsp, rho_a.data(),
+          (nsp == 2 ? rho_b.data() : nullptr), sw, cf.data());
+
+      double max_w = 0.0, max_c = 0.0, max_f = 0.0;
+      for (size_t i = 0; i < ngrid; ++i) {
+        max_w = std::max(max_w, std::max(std::abs(cw0[i] - rw[0][i]),
+                                         std::abs(cw1[i] - rw[1][i])));
+        for (int c = 0; c < 6; ++c)
+          max_c = std::max(max_c, std::abs(cc[c][i] - rc[c][i]));
+      }
+      for (size_t i = 0; i < cf.size(); ++i)
+        max_f = std::max(max_f, std::abs(cf[i] - rf[i]));
+
+      if (max_w > 1.0e-14 || max_c > 1.0e-14 || max_f > 1.0e-13) {
+        std::fprintf(stderr,
+                     "FAIL perd=(%d,%d,%d) cfg=%d max_w=%.3e max_c=%.3e max_f=%.3e\n",
+                     perds[p][0], perds[p][1], perds[p][2], cfg, max_w, max_c,
+                     max_f);
+        return 1;
+      }
+    }
+  }
+
+  // Empty slab, empty cavity_mat (cavity == nullptr), and tiny cutoffs (sum_P == 0)
+  {
+    const int32_t e_lo[3] = {1, 0, 0}, e_hi[3] = {0, 2, 2};
+    double dummy_w[2]{9.0, 9.0}, *ew[2] = {dummy_w, dummy_w + 1};
+    double ef[48]; std::fill(std::begin(ef), std::end(ef), 7.0);
+    cp2k_hpc_becke_weight(natom, e_lo, e_hi, dr, shift, L, perds[1], coords,
+                          cutoffs, 0, nullptr, 1, 6, catoms, 2, goff, gatoms,
+                          gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, ew, nullptr);
+    cp2k_hpc_becke_force_streaming(
+        natom, e_lo, e_hi, dr, shift, L, perds[1], coords, cutoffs, 0, nullptr,
+        1, 6, catoms, 2, goff, gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 1,
+        rho_a.data(), nullptr, (const double[]){dvol, 0.0, dvol, 0.0}, ef);
+    for (double v : ef) {
+      if (v != 0.0) { std::fprintf(stderr, "FAIL empty slab!\n"); return 1; }
+    }
+
+    // Empty cavity_mat (cavity_confine=1, cavity=nullptr) must return exact 0
+    std::vector<double> w0(ngrid, 5.0), w1(ngrid, 5.0);
+    double *wp[2] = {w0.data(), w1.data()};
+    cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords,
+                          cutoffs, 1, aij, 1, 6, catoms, 2, goff, gatoms,
+                          gcoeffs, 1, 1.0e-6, nullptr, 1, 0, 0, wp, nullptr);
+    std::fill(std::begin(ef), std::end(ef), 3.0);
+    cp2k_hpc_becke_force_streaming(
+        natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords, cutoffs, 1, aij,
+        1, 6, catoms, 2, goff, gatoms, gcoeffs, 1, 1.0e-6, nullptr, 1, 0, 2,
+        rho_a.data(), rho_b.data(), (const double[]){dvol, dvol, dvol, -dvol},
+        ef);
+    for (size_t i = 0; i < ngrid; ++i) {
+      if (w0[i] != 0.0 || w1[i] != 0.0) {
+        std::fprintf(stderr, "FAIL empty cavity weight!\n"); return 1;
+      }
+    }
+    for (double v : ef) {
+      if (v != 0.0) { std::fprintf(stderr, "FAIL empty cavity force!\n"); return 1; }
+    }
+  }
+
+  // Finite-difference force verification (PERIODIC XY, adjust=1)
+  {
+    double coords_fd[24];
+    std::memcpy(coords_fd, coords, sizeof(coords_fd));
+    coords_fd[2 * 3 + 0] += 0.17;
+    coords_fd[2 * 3 + 1] += 0.13;
+    coords_fd[2 * 3 + 2] += 0.19;
+    std::vector<double> smooth_rho(ngrid, 0.0);
+    for (int32_t kz = bo_lo[2]; kz <= bo_hi[2]; ++kz) {
+      for (int32_t jy = bo_lo[1]; jy <= bo_hi[1]; ++jy) {
+        for (int32_t ix = bo_lo[0]; ix <= bo_hi[0]; ++ix) {
+          const size_t idx = (ix - bo_lo[0]) + nx * ((jy - bo_lo[1]) + ny * (kz - bo_lo[2]));
+          const double gx = ix * dr[0] + shift[0], gy = jy * dr[1] + shift[1], gz = kz * dr[2] + shift[2];
+          const double r2 = (gx - 3.0) * (gx - 3.0) + (gy - 4.0) * (gy - 4.0) + (gz - 5.0) * (gz - 5.0);
+          const double r2a = (gx - 2.0) * (gx - 2.0) + (gy - 4.0) * (gy - 4.0) + (gz - 5.0) * (gz - 5.0);
+          if (r2 < 2.2) smooth_rho[idx] = std::exp(-2.0 * r2) * (1.0 - std::exp(-5.0 * r2a));
+        }
+      }
+    }
+    const double big_cut[8] = {20, 20, 20, 20, 20, 20, 20, 20};
+    const double sw_fd[4] = {dvol, 0.0, dvol, 0.0};
+    std::vector<double> cf_fd(2 * 3 * natom);
+    cp2k_hpc_becke_force_streaming(
+        natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords_fd, big_cut, 1, aij,
+        1, 6, catoms, 2, goff, gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 1,
+        smooth_rho.data(), nullptr, sw_fd, cf_fd.data());
+
+    double max_fd_err = 0.0;
+    const double delta = 1.0e-6;
+    std::vector<double> w0p(ngrid), w1p(ngrid), w0m(ngrid), w1m(ngrid);
+    double *wp[2] = {w0p.data(), w1p.data()};
+    double *wm[2] = {w0m.data(), w1m.data()};
+    for (int32_t a = 0; a < natom; ++a) {
+      for (int d = 0; d < 3; ++d) {
+        const double c_save = coords_fd[3 * a + d];
+        coords_fd[3 * a + d] = c_save + delta;
+        cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1],
+                              coords_fd, big_cut, 1, aij, 1, 6, catoms, 2, goff,
+                              gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, wp,
+                              nullptr);
+        coords_fd[3 * a + d] = c_save - delta;
+        cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1],
+                              coords_fd, big_cut, 1, aij, 1, 6, catoms, 2, goff,
+                              gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, wm,
+                              nullptr);
+        coords_fd[3 * a + d] = c_save;
+        double e0p = 0.0, e0m = 0.0, e1p = 0.0, e1m = 0.0;
+        for (size_t i = 0; i < ngrid; ++i) {
+          e0p += smooth_rho[i] * w0p[i] * dvol;
+          e0m += smooth_rho[i] * w0m[i] * dvol;
+          e1p += smooth_rho[i] * w1p[i] * dvol;
+          e1m += smooth_rho[i] * w1m[i] * dvol;
+        }
+        max_fd_err = std::max(max_fd_err, std::abs(cf_fd[3 * a + d] - (e0p - e0m) / (2.0 * delta)));
+        max_fd_err = std::max(max_fd_err, std::abs(cf_fd[3 * natom + 3 * a + d] - (e1p - e1m) / (2.0 * delta)));
+      }
+    }
+    if (max_fd_err > 1.0e-8) {
+      std::fprintf(stderr, "FAIL FD force check max_fd_err=%.3e\n", max_fd_err);
+      return 1;
+    }
+    std::printf("PASS test_becke_kernels (perd XYZ/XY/NONE, adjust/skip/cavity/empty/FD=%.3e)\n",
+                max_fd_err);
+  }
+  return 0;
+}

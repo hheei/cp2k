@@ -1611,8 +1611,10 @@ set(CP2K_HPC_SRCS_CPP
     ot/ot_c_api.cpp
     pw/pw_fft_plan.cpp
     pw/pw_fft_exec.cpp
+    pw/pw_dct_z.cpp
     pw/pw_ops.cpp
     pw/pw_c_api.cpp
+    qs_cdft_becke_kernels.cpp
     qs_dispersion_nonloc_ops.cpp
     xc/xc_gga_ops.cpp
     xc/xc_pbe_driver.cpp)

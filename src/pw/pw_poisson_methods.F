@@ -25,6 +25,7 @@ MODULE pw_poisson_methods
                                   implicit_poisson_solver_neumann, &
                                   implicit_poisson_solver_periodic, &
                                   ps_implicit_can_solve_mixed_periodic_g, &
+                                  ps_implicit_can_use_native_dct_z, &
                                   ps_implicit_create
    USE ps_implicit_types, ONLY: MIXED_BC, &
                                 MIXED_PERIODIC_BC, &
@@ -190,7 +191,8 @@ CONTAINS
 
       CHARACTER(len=*), PARAMETER :: routineN = 'pw_poisson_rebuild'
 
-      INTEGER                                            :: handle
+      INTEGER                                            :: handle, saved_bc
+      LOGICAL                                            :: use_native_z
 
       CALL timeset(routineN, handle)
 
@@ -210,11 +212,22 @@ CONTAINS
             CPABORT("Wavelet solver requires a density!")
          CASE (pw_poisson_implicit)
             ALLOCATE (poisson_env%green_fft)
+            use_native_z = ps_implicit_can_use_native_dct_z( &
+                           poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid, &
+                           poisson_env%parameters)
+            saved_bc = poisson_env%parameters%ps_implicit_params%boundary_condition
+            IF (use_native_z) THEN
+               IF (ASSOCIATED(poisson_env%dct_pw_grid)) THEN
+                  CALL pw_grid_release(poisson_env%dct_pw_grid)
+               END IF
+               poisson_env%parameters%ps_implicit_params%boundary_condition = MIXED_PERIODIC_BC
+            END IF
             CALL pw_green_create(poisson_env%green_fft, cell_hmat=poisson_env%cell_hmat, &
                                  pw_pool=poisson_env%pw_pools(poisson_env%pw_level)%pool, &
                                  poisson_params=poisson_env%parameters, &
                                  mt_super_ref_pw_grid=poisson_env%mt_super_ref_pw_grid, &
                                  dct_pw_grid=poisson_env%dct_pw_grid)
+            poisson_env%parameters%ps_implicit_params%boundary_condition = saved_bc
             CALL ps_implicit_create(poisson_env%pw_pools(poisson_env%pw_level)%pool, &
                                     poisson_env%parameters, &
                                     poisson_env%dct_pw_grid, &
@@ -245,7 +258,8 @@ CONTAINS
 
          CHARACTER(len=*), PARAMETER :: routineN = 'pw_poisson_rebuild'
 
-         INTEGER                                            :: handle
+         INTEGER                                            :: handle, saved_bc
+         LOGICAL                                            :: use_native_z
 
          CALL timeset(routineN, handle)
 
@@ -267,11 +281,22 @@ CONTAINS
                                       density%pw_grid)
             CASE (pw_poisson_implicit)
                ALLOCATE (poisson_env%green_fft)
+               use_native_z = ps_implicit_can_use_native_dct_z( &
+                              poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid, &
+                              poisson_env%parameters)
+               saved_bc = poisson_env%parameters%ps_implicit_params%boundary_condition
+               IF (use_native_z) THEN
+                  IF (ASSOCIATED(poisson_env%dct_pw_grid)) THEN
+                     CALL pw_grid_release(poisson_env%dct_pw_grid)
+                  END IF
+                  poisson_env%parameters%ps_implicit_params%boundary_condition = MIXED_PERIODIC_BC
+               END IF
                CALL pw_green_create(poisson_env%green_fft, cell_hmat=poisson_env%cell_hmat, &
                                     pw_pool=poisson_env%pw_pools(poisson_env%pw_level)%pool, &
                                     poisson_params=poisson_env%parameters, &
                                     mt_super_ref_pw_grid=poisson_env%mt_super_ref_pw_grid, &
                                     dct_pw_grid=poisson_env%dct_pw_grid)
+               poisson_env%parameters%ps_implicit_params%boundary_condition = saved_bc
                CALL ps_implicit_create(poisson_env%pw_pools(poisson_env%pw_level)%pool, &
                                        poisson_env%parameters, &
                                        poisson_env%dct_pw_grid, &

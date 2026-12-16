@@ -871,6 +871,8 @@ CONTAINS
       CPASSERT(n3 == SIZE(fun2, 3))
 
       IF (divide) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(fout, fun1, fun2, n1, n2, n3, small) &
+!$OMP             PRIVATE(i1, i2, i3) COLLAPSE(2) SCHEDULE(STATIC)
          DO i3 = 1, n3
             DO i2 = 1, n2
                DO i1 = 1, n1
@@ -882,7 +884,10 @@ CONTAINS
                END DO
             END DO
          END DO
+!$OMP END PARALLEL DO
       ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(fout, fun1, fun2, n1, n2, n3) &
+!$OMP             PRIVATE(i1, i2, i3) COLLAPSE(2) SCHEDULE(STATIC)
          DO i3 = 1, n3
             DO i2 = 1, n2
                DO i1 = 1, n1
@@ -890,6 +895,7 @@ CONTAINS
                END DO
             END DO
          END DO
+!$OMP END PARALLEL DO
       END IF
 
    END SUBROUTINE hfun_scale

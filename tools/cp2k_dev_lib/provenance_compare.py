@@ -199,6 +199,7 @@ def _compiler_version_line(compiler: Optional[str]) -> Optional[str]:
 RUNTIME_BACKEND_ENV_ALLOWLIST = frozenset(
     {
         "CP2K_FM_BLAS_THREADS",
+        "CP2K_HPC_CDFT_BECKE",
         "CP2K_HPC_CORE",
         "CP2K_HPC_DIAG",
         "CP2K_HPC_GRID",

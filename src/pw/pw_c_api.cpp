@@ -8,6 +8,7 @@
 /*----------------------------------------------------------------------------*/
 #include "../common/cp2k_hpc_runtime.hpp"
 #include "cp2k_pw_c_api.h"
+#include "pw_dct_z.hpp"
 #include "pw_fft_exec.hpp"
 #include "pw_fft_plan.hpp"
 #include "pw_ops.hpp"
@@ -18,6 +19,7 @@ extern "C" {
 
 void cp2k_hpc_pw_finalize(void) {
   cp2k::pw::PwPlanRegistry::instance().clear();
+  cp2k_pw_dct_z_finalize();
 }
 
 int32_t cp2k_hpc_pw_plan_ensure(

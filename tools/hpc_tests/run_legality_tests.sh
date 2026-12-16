@@ -68,10 +68,14 @@ echo "=== [1/2] Compiling C++20/C src/ subsystems and ASan/UBSan legality tests 
   "$SRC_DIR/xc/xc_pbe_driver.cpp" -o "$BIN_DIR/xc_pbe_driver.o"
 
 # PW/FFT subsystem (src/pw/)
-for f in pw_fft_plan pw_fft_exec pw_ops pw_c_api; do
+for f in pw_fft_plan pw_fft_exec pw_dct_z pw_ops pw_c_api; do
   "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__FFTW3 -c \
     "$SRC_DIR/pw/${f}.cpp" -o "$BIN_DIR/${f}.o"
 done
+
+# CDFT Becke subsystem (src/qs_cdft_becke_kernels.cpp)
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -c \
+  "$SRC_DIR/qs_cdft_becke_kernels.cpp" -o "$BIN_DIR/qs_cdft_becke_kernels.o"
 
 # Core PP subsystem (src/aobasis/)
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -c \
@@ -113,8 +117,19 @@ fi
 # Distributed PW / Half-Z FFT / Ray-Space XC
 "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
   "$SCRIPT_DIR/test_pw_fft_legality.c" \
-  "$BIN_DIR/pw_fft_plan.o" "$BIN_DIR/pw_fft_exec.o" "$BIN_DIR/pw_ops.o" "$BIN_DIR/pw_c_api.o" \
+  "$BIN_DIR/pw_fft_plan.o" "$BIN_DIR/pw_fft_exec.o" "$BIN_DIR/pw_dct_z.o" \
+  "$BIN_DIR/pw_ops.o" "$BIN_DIR/pw_c_api.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_pw_fft_legality"
+
+# Native zero-expansion Z-DCT Poisson solver
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" -D__FFTW3 \
+  "$SCRIPT_DIR/test_pw_dct_z.cpp" "$BIN_DIR/pw_dct_z.o" \
+  "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lfftw3 -lm -o "$BIN_DIR/test_pw_dct_z"
+
+# CDFT Becke weight & zero-OOM streaming force kernels
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
+  "$SCRIPT_DIR/test_becke_kernels.cpp" "$BIN_DIR/qs_cdft_becke_kernels.o" \
+  -lm -o "$BIN_DIR/test_becke_kernels"
 
 # OT portable C++20 streaming & p2m kernel unit test
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
@@ -172,6 +187,7 @@ fi
 echo "=== [2/2] Running standalone legality suites under ASan+UBSan (1T & 2T) ==="
 NON_MPI_SUITES=(
   test_vdw_legality test_xc_gga_legality test_grid_legality test_pw_fft_legality
+  test_pw_dct_z test_becke_kernels
   test_ot_kernels test_pbe_legality test_core_kernels test_core_pp_legality
 )
 if [[ "$RUN_MATH_QUAD" -eq 1 ]]; then

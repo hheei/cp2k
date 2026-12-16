@@ -523,7 +523,7 @@ CONTAINS
              (.NOT. dft_control%roks) .AND. (.NOT. dft_control%low_spin_roks) .AND. &
              (.NOT. dft_control%do_admm_mo) .AND. (.NOT. dft_control%apply_period_efield) .AND. &
              (.NOT. dft_control%qs_control%s2_restraint) .AND. &
-             (dft_control%sic_method_id == 0) .AND. (.NOT. dft_control%qs_control%cdft) .AND. &
+             (dft_control%sic_method_id == 0) .AND. &
              (.NOT. dft_control%qs_control%do_ls_scf) .AND. &
              (.NOT. dft_control%qs_control%xtb_control%do_tblite) .AND. &
              (scf_env%mixing_method <= 0)) THEN
@@ -1419,7 +1419,7 @@ CONTAINS
             CALL auxbas_pw_pool%give_back_pw(cdft_control%group(iatom)%weight)
             DEALLOCATE (cdft_control%group(iatom)%weight)
          END DO
-         IF (cdft_control%atomic_charges) THEN
+         IF (cdft_control%atomic_charges .AND. ASSOCIATED(cdft_control%charge)) THEN
             DO iatom = 1, cdft_control%natoms
                CALL auxbas_pw_pool%give_back_pw(cdft_control%charge(iatom))
             END DO

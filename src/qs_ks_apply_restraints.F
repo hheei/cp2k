@@ -63,7 +63,6 @@ CONTAINS
 
       INTEGER                                            :: iatom, igroup, natom
       LOGICAL                                            :: do_kpoints
-      REAL(KIND=dp)                                      :: inv_vol
       TYPE(dft_control_type), POINTER                    :: dft_control
 
       NULLIFY (dft_control)
@@ -87,7 +86,8 @@ CONTAINS
                      CALL cp_abort(__LOCATION__, &
                                    "Spin constraints require a spin polarized calculation.")
                END DO
-               IF (cdft_control%atomic_charges) THEN
+               IF (cdft_control%atomic_charges .AND. &
+                   (cdft_control%type /= outer_scf_hirshfeld_constraint .OR. cdft_control%transfer_pot)) THEN
                   IF (.NOT. ASSOCIATED(cdft_control%charge)) &
                      ALLOCATE (cdft_control%charge(cdft_control%natoms))
                   DO iatom = 1, cdft_control%natoms
@@ -99,11 +99,6 @@ CONTAINS
                IF (natom < cdft_control%natoms) &
                   CALL cp_abort(__LOCATION__, &
                                 "The number of constraint atoms exceeds the total number of atoms.")
-            ELSE
-               DO igroup = 1, SIZE(cdft_control%group)
-                  inv_vol = 1.0_dp/cdft_control%group(igroup)%weight%pw_grid%dvol
-                  CALL pw_scale(cdft_control%group(igroup)%weight, inv_vol)
-               END DO
             END IF
             ! Build/Integrate CDFT constraints with selected population analysis method
             IF (cdft_control%type == outer_scf_becke_constraint) THEN
@@ -111,10 +106,12 @@ CONTAINS
             ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
                CALL hirshfeld_constraint(qs_env, calc_pot=cdft_control%need_pot, calculate_forces=calculate_forces)
             END IF
-            DO igroup = 1, SIZE(cdft_control%group)
-               CALL pw_scale(cdft_control%group(igroup)%weight, cdft_control%group(igroup)%weight%pw_grid%dvol)
-            END DO
-            IF (cdft_control%need_pot) cdft_control%need_pot = .FALSE.
+            IF (cdft_control%need_pot) THEN
+               DO igroup = 1, SIZE(cdft_control%group)
+                  CALL pw_scale(cdft_control%group(igroup)%weight, cdft_control%group(igroup)%weight%pw_grid%dvol)
+               END DO
+               cdft_control%need_pot = .FALSE.
+            END IF
          CASE DEFAULT
             CPABORT("Unknown constraint type.")
          END SELECT
