@@ -23,12 +23,13 @@ from mlir.dialects import arith, func, linalg, llvm, math as mlir_math, memref, 
 
 from gen_pw_payloads import extract_c128, mul_ig_c128
 from mlir_ir import (
-    CONTRACT, ConstPool, _ensure_llvm_pure_intrinsic, c_f64, c_index, c_int, emit_fill, emit_for, emit_func,
+    CONTRACT, ConstPool, _ensure_llvm_pure_intrinsic, c_f64, c_index, c_int,
+    call_tile64, emit_dyn_chunk_driver, emit_fill, emit_for, emit_func,
     emit_generic, emit_generic_1d, emit_if, emit_interleave_2ch, emit_matmul,
     emit_reduce_add, emit_small_table_lookup24, extract_slice, f64, i1, i8,
-    i32, i64, index, insert_slice, load_small_table24, map_id,
-    materialize_in_dest, memref_t, noalias_attr, run_generator_cli, subview_1d,
-    tensor_t, to_tensor_restrict, vec_t, writable_attr, writable_noalias_attr,
+    i32, i64, index, insert_slice, load_small_table24, map_id, memref_t,
+    noalias_attr, run_generator_cli, subview_1d, tensor_t, vec_t,
+    writable_attr, writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
 from registry import (
@@ -347,235 +348,108 @@ def _emit_vdw_q0_dyn_wrappers() -> None:
         bw_b = arith.SelectOp(bw_sent, i_neg1, arith.TruncIOp(i8(), lo_bw).result).result
         return fw_b, bw_b
 
+    def _scan_active(rho, i, epsr):
+        c0, c1, c64, i0_32, i1_32 = c_index(0), c_index(1), c_index(TILE), c_int(0, i32()), c_int(1, i32())
+        return emit_for(c0, c64, c1, [i0_32], lambda k, act: [arith.OrIOp(
+            act, arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.UGE, memref.LoadOp(rho, [arith.AddIOp(i, k).result]).result, epsr).result, i1_32, i0_32).result
+        ).result])[0]
+
+    def _repair_tile(i, e64, rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, q_dst, dr_dst, dg_dst):
+        c0, c1, c64, i0_8 = c_index(0), c_index(1), c_index(TILE), c_int(0, i8())
+        def _chk(k):
+            def _fix():
+                g = arith.AddIOp(i, k).result
+                qv, drv, dgv = _emit_exact_point(*[memref.LoadOp(b, [g]).result for b in (rho, gx, gy, gz)], q_cut, q_min, z_ab, epsr)
+                memref.StoreOp(qv, q_dst, [k]); memref.StoreOp(drv, dr_dst, [k]); memref.StoreOp(dgv, dg_dst, [k])
+            emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, memref.LoadOp(e64, [k]).result, i0_8).result, [], _fix)
+        emit_for(c0, c64, c1, [], _chk)
+
     # 1. vdw_q0_dyn(n, q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz, q0, dr, dg)
     q0_args = [index(), f64(), f64(), f64(), f64(), (m, na), (m, na), (m, na), (m, na), (m, wna), (m, wna), (m, wna)]
     with emit_func("vdw_q0_dyn", q0_args, [], pattern="direct_vector") as (_, a):
         n, q_cut, q_min, z_ab, epsr, rho, gx, gy, gz, q0, dr, dg = a
-        c0, c1, c64 = c_index(0), c_index(1), c_index(TILE)
-        i0_32, i1_32, i0_8 = c_int(0, i32()), c_int(1, i32()), c_int(0, i8())
-        z0 = c_f64(0.0)
-        n_vec = arith.MulIOp(arith.DivSIOp(n, c64).result, c64).result
+        c0, c1, c64, i0_32, i0_8, z0 = c_index(0), c_index(1), c_index(TILE), c_int(0, i32()), c_int(0, i8()), c_f64(0.0)
         e64 = memref.AllocaOp(m64_i8, [], []).result
 
-        def _tile(i: ir.Value) -> None:
-            def _scan(k: ir.Value, act: ir.Value):
-                r = memref.LoadOp(rho, [arith.AddIOp(i, k).result]).result
-                # UGE: !(r < epsr), so NaN sets active=1!
-                a1 = arith.CmpFOp(arith.CmpFPredicate.UGE, r, epsr).result
-                return [arith.OrIOp(act, arith.SelectOp(a1, i1_32, i0_32).result).result]
-            any_act = emit_for(c0, c64, c1, [i0_32], _scan)[0]
-
-            def _vac() -> None:
-                def _z(k: ir.Value) -> None:
-                    g = arith.AddIOp(i, k).result
-                    memref.StoreOp(q_cut, q0, [g])
-                    memref.StoreOp(z0, dr, [g])
-                    memref.StoreOp(z0, dg, [g])
-                emit_for(c0, c64, c1, [], _z)
-
-            def _act() -> None:
-                sv_r, sv_x, sv_y, sv_z = subview_1d(rho, i, TILE), subview_1d(gx, i, TILE), subview_1d(gy, i, TILE), subview_1d(gz, i, TILE)
+        def _tile(i):
+            def _vac():
+                emit_for(c0, c64, c1, [], lambda k: (
+                    memref.StoreOp(q_cut, q0, [arith.AddIOp(i, k).result]),
+                    memref.StoreOp(z0, dr, [arith.AddIOp(i, k).result]),
+                    memref.StoreOp(z0, dg, [arith.AddIOp(i, k).result]),
+                ) and None)
+            def _act():
                 sv_q, sv_dr, sv_dg = subview_1d(q0, i, TILE), subview_1d(dr, i, TILE), subview_1d(dg, i, TILE)
-                res = func.CallOp(
-                    [t64, t64, t64, t64_i8], "vdw_q0_tile64",
-                    [to_tensor_restrict(sv_r), to_tensor_restrict(sv_x), to_tensor_restrict(sv_y), to_tensor_restrict(sv_z),
-                     q_cut, q_min, z_ab, epsr,
-                     to_tensor_restrict(sv_q, writable=True), to_tensor_restrict(sv_dr, writable=True),
-                     to_tensor_restrict(sv_dg, writable=True), to_tensor_restrict(e64, writable=True)],
-                ).results
-                for r_v, dst_m in zip(res, (sv_q, sv_dr, sv_dg, e64)):
-                    materialize_in_dest(r_v, dst_m)
+                call_tile64("vdw_q0_tile64", [subview_1d(b, i, TILE) for b in (rho, gx, gy, gz)],
+                            [q_cut, q_min, z_ab, epsr], [sv_q, sv_dr, sv_dg, e64])
+                _repair_tile(i, e64, rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, sv_q, sv_dr, sv_dg)
+            emit_if(arith.CmpIOp(arith.CmpIPredicate.eq, _scan_active(rho, i, epsr), i0_32).result, [], _vac, _act)
 
-                def _chk(k: ir.Value) -> None:
-                    eb = memref.LoadOp(e64, [k]).result
-                    def _fix() -> None:
-                        g = arith.AddIOp(i, k).result
-                        qv, drv, dgv = _emit_exact_point(
-                            memref.LoadOp(rho, [g]).result, memref.LoadOp(gx, [g]).result,
-                            memref.LoadOp(gy, [g]).result, memref.LoadOp(gz, [g]).result,
-                            q_cut, q_min, z_ab, epsr,
-                        )
-                        memref.StoreOp(qv, q0, [g])
-                        memref.StoreOp(drv, dr, [g])
-                        memref.StoreOp(dgv, dg, [g])
-                    emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, eb, i0_8).result, [], _fix)
-                emit_for(c0, c64, c1, [], _chk)
-
-            emit_if(arith.CmpIOp(arith.CmpIPredicate.eq, any_act, i0_32).result, [], _vac, _act)
-
-        emit_for(c0, n_vec, c64, [], _tile)
-
-        def _tail() -> None:
-            rem = arith.SubIOp(n, n_vec).result
-            r_t, x_t, y_t, z_t, q_t, dr_t, dg_t = [memref.AllocaOp(m64, [], []).result for _ in range(7)]
+        def _tail(n_vec, rem):
+            in_t = [memref.AllocaOp(m64, [], []).result for _ in range(4)]
+            q_t, dr_t, dg_t = [memref.AllocaOp(m64, [], []).result for _ in range(3)]
             pad_r = arith.SubFOp(arith.MinimumFOp(z0, epsr).result, c_f64(1.0)).result
-            emit_for(c0, c64, c1, [], lambda k: (
-                memref.StoreOp(pad_r, r_t, [k]), memref.StoreOp(z0, x_t, [k]),
-                memref.StoreOp(z0, y_t, [k]), memref.StoreOp(z0, z_t, [k]),
-            ) and None)
-            emit_for(c0, rem, c1, [], lambda k: (
-                memref.StoreOp(memref.LoadOp(rho, [arith.AddIOp(n_vec, k).result]).result, r_t, [k]),
-                memref.StoreOp(memref.LoadOp(gx, [arith.AddIOp(n_vec, k).result]).result, x_t, [k]),
-                memref.StoreOp(memref.LoadOp(gy, [arith.AddIOp(n_vec, k).result]).result, y_t, [k]),
-                memref.StoreOp(memref.LoadOp(gz, [arith.AddIOp(n_vec, k).result]).result, z_t, [k]),
-            ) and None)
-            res = func.CallOp(
-                [t64, t64, t64, t64_i8], "vdw_q0_tile64",
-                [to_tensor_restrict(r_t), to_tensor_restrict(x_t), to_tensor_restrict(y_t), to_tensor_restrict(z_t),
-                 q_cut, q_min, z_ab, epsr,
-                 to_tensor_restrict(q_t, writable=True), to_tensor_restrict(dr_t, writable=True),
-                 to_tensor_restrict(dg_t, writable=True), to_tensor_restrict(e64, writable=True)],
-            ).results
-            for r_v, dst_m in zip(res, (q_t, dr_t, dg_t, e64)):
-                materialize_in_dest(r_v, dst_m)
-
-            def _cp(k: ir.Value) -> None:
+            emit_for(c0, c64, c1, [], lambda k: [memref.StoreOp(pad_r if j == 0 else z0, b, [k]) for j, b in enumerate(in_t)] and None)
+            emit_for(c0, rem, c1, [], lambda k: [memref.StoreOp(memref.LoadOp(s, [arith.AddIOp(n_vec, k).result]).result, d, [k]) for s, d in zip((rho, gx, gy, gz), in_t)] and None)
+            call_tile64("vdw_q0_tile64", in_t, [q_cut, q_min, z_ab, epsr], [q_t, dr_t, dg_t, e64])
+            def _cp(k):
                 g = arith.AddIOp(n_vec, k).result
-                eb = memref.LoadOp(e64, [k]).result
-
-                def _fix() -> None:
-                    qv, drv, dgv = _emit_exact_point(
-                        memref.LoadOp(rho, [g]).result, memref.LoadOp(gx, [g]).result,
-                        memref.LoadOp(gy, [g]).result, memref.LoadOp(gz, [g]).result,
-                        q_cut, q_min, z_ab, epsr,
-                    )
+                def _fix():
+                    qv, drv, dgv = _emit_exact_point(*[memref.LoadOp(b, [g]).result for b in (rho, gx, gy, gz)], q_cut, q_min, z_ab, epsr)
                     memref.StoreOp(qv, q0, [g]); memref.StoreOp(drv, dr, [g]); memref.StoreOp(dgv, dg, [g])
-
-                def _ok() -> None:
-                    memref.StoreOp(memref.LoadOp(q_t, [k]).result, q0, [g])
-                    memref.StoreOp(memref.LoadOp(dr_t, [k]).result, dr, [g])
-                    memref.StoreOp(memref.LoadOp(dg_t, [k]).result, dg, [g])
-
-                emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, eb, i0_8).result, [], _fix, _ok)
-
+                def _ok():
+                    for s, d in ((q_t, q0), (dr_t, dr), (dg_t, dg)):
+                        memref.StoreOp(memref.LoadOp(s, [k]).result, d, [g])
+                emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, memref.LoadOp(e64, [k]).result, i0_8).result, [], _fix, _ok)
             emit_for(c0, rem, c1, [], _cp)
 
-        emit_if(arith.CmpIOp(arith.CmpIPredicate.sgt, n, n_vec).result, [], _tail)
+        emit_dyn_chunk_driver(n, TILE, _tile, tail_block=_tail)
         func.ReturnOp([])
 
     # 2. vdw_q0_bin_dyn(n, nqs, compute_bw, q_cut, q_min, Z_ab, epsr, q_mesh, rho, gx, gy, gz, q0, dr, dg, bin8_fw, bin8_bw)
-    bin_args = [
-        index(), i32(), i32(), f64(), f64(), f64(), f64(),
-        (m, na), (m, na), (m, na), (m, na), (m, na),
-        (m, wna), (m, wna), (m, wna), (mi8, wna), (mi8, wna),
-    ]
+    bin_args = [index(), i32(), i32(), f64(), f64(), f64(), f64()] + [(m, na)] * 5 + [(m, wna)] * 3 + [(mi8, wna)] * 2
     with emit_func("vdw_q0_bin_dyn", bin_args, [], pattern="direct_vector") as (_, a):
         n, nqs_32, bw_32, q_cut, q_min, z_ab, epsr, q_mesh, rho, gx, gy, gz, q0, dr, dg, bin8_fw, bin8_bw = a
-        c0, c1, c64 = c_index(0), c_index(1), c_index(TILE)
-        i0_32, i1_32, i0_8 = c_int(0, i32()), c_int(1, i32()), c_int(0, i8())
-        z0 = c_f64(0.0)
+        c0, c1, c64, i0_32, z0 = c_index(0), c_index(1), c_index(TILE), c_int(0, i32()), c_f64(0.0)
         nqs_idx = arith.IndexCastOp(index(), nqs_32).result
         do_bw = arith.CmpIOp(arith.CmpIPredicate.ne, bw_32, i0_32).result
         is_nqs20 = arith.CmpIOp(arith.CmpIPredicate.eq, nqs_32, c_int(NQS, i32())).result
         vac_fw, vac_bw = _emit_bin8_point(nqs_idx, q_mesh, q_cut, z0, z0)
-        n_vec = arith.MulIOp(arith.DivSIOp(n, c64).result, c64).result
-        e64 = memref.AllocaOp(m64_i8, [], []).result
+        e64, bw_s = memref.AllocaOp(m64_i8, [], []).result, memref.AllocaOp(m64_i8, [], []).result
         dr_s, dg_s = memref.AllocaOp(m64, [], []).result, memref.AllocaOp(m64, [], []).result
-        bw_s = memref.AllocaOp(m64_i8, [], []).result
 
-        def _tile(i: ir.Value) -> None:
-            def _scan(k: ir.Value, act: ir.Value):
-                r = memref.LoadOp(rho, [arith.AddIOp(i, k).result]).result
-                a1 = arith.CmpFOp(arith.CmpFPredicate.UGE, r, epsr).result
-                return [arith.OrIOp(act, arith.SelectOp(a1, i1_32, i0_32).result).result]
-            any_act = emit_for(c0, c64, c1, [i0_32], _scan)[0]
-
-            def _vac() -> None:
-                def _z(k: ir.Value) -> None:
-                    g = arith.AddIOp(i, k).result
-                    memref.StoreOp(q_cut, q0, [g])
-                    memref.StoreOp(vac_fw, bin8_fw, [g])
-                emit_for(c0, c64, c1, [], _z)
-                emit_if(
-                    do_bw, [],
-                    lambda: emit_for(c0, c64, c1, [], lambda k: (
-                        memref.StoreOp(z0, dr, [arith.AddIOp(i, k).result]),
-                        memref.StoreOp(z0, dg, [arith.AddIOp(i, k).result]),
-                        memref.StoreOp(vac_bw, bin8_bw, [arith.AddIOp(i, k).result]),
-                    ) and None),
-                )
-
-            def _run_active(with_bw: bool) -> None:
-                sv_r, sv_x, sv_y, sv_z = subview_1d(rho, i, TILE), subview_1d(gx, i, TILE), subview_1d(gy, i, TILE), subview_1d(gz, i, TILE)
-                sv_q = subview_1d(q0, i, TILE)
-                sv_fw = subview_1d(bin8_fw, i, TILE, elem=i8())
+        def _tile(i):
+            def _vac():
+                emit_for(c0, c64, c1, [], lambda k: (memref.StoreOp(q_cut, q0, [arith.AddIOp(i, k).result]), memref.StoreOp(vac_fw, bin8_fw, [arith.AddIOp(i, k).result])) and None)
+                emit_if(do_bw, [], lambda: emit_for(c0, c64, c1, [], lambda k: (
+                    memref.StoreOp(z0, dr, [arith.AddIOp(i, k).result]), memref.StoreOp(z0, dg, [arith.AddIOp(i, k).result]),
+                    memref.StoreOp(vac_bw, bin8_bw, [arith.AddIOp(i, k).result]),
+                ) and None))
+            def _run_active(with_bw: bool):
+                sv_q, sv_fw = subview_1d(q0, i, TILE), subview_1d(bin8_fw, i, TILE, elem=i8())
                 dr_m = subview_1d(dr, i, TILE) if with_bw else dr_s
                 dg_m = subview_1d(dg, i, TILE) if with_bw else dg_s
                 bw_m = subview_1d(bin8_bw, i, TILE, elem=i8()) if with_bw else bw_s
-                res = func.CallOp(
-                    [t64, t64, t64, t64_i8], "vdw_q0_tile64",
-                    [to_tensor_restrict(sv_r), to_tensor_restrict(sv_x), to_tensor_restrict(sv_y), to_tensor_restrict(sv_z),
-                     q_cut, q_min, z_ab, epsr,
-                     to_tensor_restrict(sv_q, writable=True), to_tensor_restrict(dr_m, writable=True),
-                     to_tensor_restrict(dg_m, writable=True), to_tensor_restrict(e64, writable=True)],
-                ).results
-                for r_v, dst_m in zip(res, (sv_q, dr_m, dg_m, e64)):
-                    materialize_in_dest(r_v, dst_m)
+                call_tile64("vdw_q0_tile64", [subview_1d(b, i, TILE) for b in (rho, gx, gy, gz)],
+                            [q_cut, q_min, z_ab, epsr], [sv_q, dr_m, dg_m, e64])
+                _repair_tile(i, e64, rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, sv_q, dr_m, dg_m)
+                emit_if(
+                    is_nqs20, [],
+                    lambda: call_tile64("vdw_bin8_nqs20_tile64", [subview_1d(q_mesh, c0, NQS), sv_q, dr_m, dg_m], [], [sv_fw, bw_m]),
+                    lambda: emit_for(c0, c64, c1, [], lambda k: (
+                        lambda fw_b, bw_b: (memref.StoreOp(fw_b, sv_fw, [k]), memref.StoreOp(bw_b, bw_m, [k])) and None
+                    )(*_emit_bin8_point(nqs_idx, q_mesh, memref.LoadOp(sv_q, [k]).result, memref.LoadOp(dr_m, [k]).result, memref.LoadOp(dg_m, [k]).result))),
+                )
+            emit_if(arith.CmpIOp(arith.CmpIPredicate.eq, _scan_active(rho, i, epsr), i0_32).result, [],
+                    _vac, lambda: emit_if(do_bw, [], lambda: _run_active(True), lambda: _run_active(False)))
 
-                def _chk(k: ir.Value) -> None:
-                    eb = memref.LoadOp(e64, [k]).result
-                    def _fix() -> None:
-                        g = arith.AddIOp(i, k).result
-                        qv, drv, dgv = _emit_exact_point(
-                            memref.LoadOp(rho, [g]).result, memref.LoadOp(gx, [g]).result,
-                            memref.LoadOp(gy, [g]).result, memref.LoadOp(gz, [g]).result,
-                            q_cut, q_min, z_ab, epsr,
-                        )
-                        memref.StoreOp(qv, sv_q, [k])
-                        memref.StoreOp(drv, dr_m, [k])
-                        memref.StoreOp(dgv, dg_m, [k])
-                    emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, eb, i0_8).result, [], _fix)
-                emit_for(c0, c64, c1, [], _chk)
-
-                def _bin20() -> None:
-                    sv_qm = subview_1d(q_mesh, c0, NQS)
-                    bres = func.CallOp(
-                        [t64_i8, t64_i8], "vdw_bin8_nqs20_tile64",
-                        [to_tensor_restrict(sv_qm), to_tensor_restrict(sv_q), to_tensor_restrict(dr_m), to_tensor_restrict(dg_m),
-                         to_tensor_restrict(sv_fw, writable=True), to_tensor_restrict(bw_m, writable=True)],
-                    ).results
-                    materialize_in_dest(bres[0], sv_fw)
-                    materialize_in_dest(bres[1], bw_m)
-
-                def _bin_gen() -> None:
-                    def _bk(k: ir.Value) -> None:
-                        fw_b, bw_b = _emit_bin8_point(
-                            nqs_idx, q_mesh,
-                            memref.LoadOp(sv_q, [k]).result, memref.LoadOp(dr_m, [k]).result, memref.LoadOp(dg_m, [k]).result,
-                        )
-                        memref.StoreOp(fw_b, sv_fw, [k])
-                        memref.StoreOp(bw_b, bw_m, [k])
-                    emit_for(c0, c64, c1, [], _bk)
-
-                emit_if(is_nqs20, [], _bin20, _bin_gen)
-
-            emit_if(
-                arith.CmpIOp(arith.CmpIPredicate.eq, any_act, i0_32).result, [],
-                _vac,
-                lambda: emit_if(do_bw, [], lambda: _run_active(True), lambda: _run_active(False)),
-            )
-
-        emit_for(c0, n_vec, c64, [], _tile)
-
-        def _tail(j: ir.Value) -> None:
-            qv, drv, dgv = _emit_exact_point(
-                memref.LoadOp(rho, [j]).result, memref.LoadOp(gx, [j]).result,
-                memref.LoadOp(gy, [j]).result, memref.LoadOp(gz, [j]).result,
-                q_cut, q_min, z_ab, epsr,
-            )
+        def _tail(j):
+            qv, drv, dgv = _emit_exact_point(*[memref.LoadOp(b, [j]).result for b in (rho, gx, gy, gz)], q_cut, q_min, z_ab, epsr)
             fw_b, bw_b = _emit_bin8_point(nqs_idx, q_mesh, qv, drv, dgv)
-            memref.StoreOp(qv, q0, [j])
-            memref.StoreOp(fw_b, bin8_fw, [j])
-            emit_if(
-                do_bw, [],
-                lambda: (
-                    memref.StoreOp(drv, dr, [j]),
-                    memref.StoreOp(dgv, dg, [j]),
-                    memref.StoreOp(bw_b, bin8_bw, [j]),
-                ) and None,
-            )
+            memref.StoreOp(qv, q0, [j]); memref.StoreOp(fw_b, bin8_fw, [j])
+            emit_if(do_bw, [], lambda: (memref.StoreOp(drv, dr, [j]), memref.StoreOp(dgv, dg, [j]), memref.StoreOp(bw_b, bin8_bw, [j])) and None)
 
-        emit_for(n_vec, n, c1, [], _tail)
+        emit_dyn_chunk_driver(n, TILE, _tile, tail_scalar=_tail)
         func.ReturnOp([])
 
 

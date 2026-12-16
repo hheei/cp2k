@@ -498,6 +498,85 @@ def emit_1d_vec_loop(
     emit_for(n_vec, n, c1, [], scalar_body)
 
 
+class VecCtx:
+    """Unified vector/scalar emitter for `direct_vector` 1D kernels (width > 1 or 1)."""
+
+    _INTER_4 = (0, 4, 1, 5, 2, 6, 3, 7)
+    _DEINT_RE = (0, 2, 4, 6)
+    _DEINT_IM = (1, 3, 5, 7)
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+
+    def load(self, buf: ir.Value, i: ir.Value) -> ir.Value:
+        if self.width > 1:
+            return vector.LoadOp(vec_t(self.width), buf, [i]).result
+        return memref.LoadOp(buf, [i]).result
+
+    def store(self, val: ir.Value, buf: ir.Value, i: ir.Value) -> None:
+        if self.width > 1:
+            vector.StoreOp(val, buf, [i])
+        else:
+            memref.StoreOp(val, buf, [i])
+
+    def splat(self, scalar: ir.Value) -> ir.Value:
+        return vector.SplatOp(vec_t(self.width), scalar).result if self.width > 1 else scalar
+
+    def load_c2(self, buf: ir.Value, i: ir.Value) -> Tuple[ir.Value, ir.Value]:
+        i2 = arith.MulIOp(i, c_index(2)).result
+        if self.width == 4:
+            z = vector.LoadOp(vec_t(8), buf, [i2]).result
+            return vshuffle(z, z, self._DEINT_RE), vshuffle(z, z, self._DEINT_IM)
+        assert self.width == 1
+        return (
+            memref.LoadOp(buf, [i2]).result,
+            memref.LoadOp(buf, [arith.AddIOp(i2, c_index(1)).result]).result,
+        )
+
+    def store_c2(
+        self, re: ir.Value, im: ir.Value, buf: ir.Value, i: ir.Value, *, accum: bool = False
+    ) -> None:
+        i2 = arith.MulIOp(i, c_index(2)).result
+        if self.width == 4:
+            z = vshuffle(re, im, self._INTER_4)
+            if accum:
+                z = arith.AddFOp(vector.LoadOp(vec_t(8), buf, [i2]).result, z).result
+            vector.StoreOp(z, buf, [i2])
+        else:
+            assert self.width == 1
+            i2p1 = arith.AddIOp(i2, c_index(1)).result
+            if accum:
+                re = arith.AddFOp(memref.LoadOp(buf, [i2]).result, re).result
+                im = arith.AddFOp(memref.LoadOp(buf, [i2p1]).result, im).result
+            memref.StoreOp(re, buf, [i2])
+            memref.StoreOp(im, buf, [i2p1])
+
+
+def emit_1d_vec_kernel(
+    n: ir.Value, tw: int, body: Callable[[VecCtx, ir.Value], None]
+) -> None:
+    """Emit a 1D vector+scalar-tail kernel from a single unified `body(ctx, i)`."""
+    emit_1d_vec_loop(n, tw, lambda i: body(VecCtx(tw), i), lambda i: body(VecCtx(1), i))
+
+
+def emit_1d_vec_reduce(
+    n: ir.Value, tw: int, body: Callable[[VecCtx, ir.Value], ir.Value]
+) -> ir.Value:
+    """Emit a 1D vector+scalar-tail sum-reduction kernel from a single `body(ctx, i)`."""
+    c0, c1, ctw = c_index(0), c_index(1), c_index(tw)
+    n_vec = arith.MulIOp(arith.DivSIOp(n, ctw).result, ctw).result
+    vctx, sctx = VecCtx(tw), VecCtx(1)
+    v_sum = emit_for(
+        c0, n_vec, ctw, [vctx.splat(c_f64(0.0))],
+        lambda i, acc: [arith.AddFOp(acc, body(vctx, i)).result],
+    )[0]
+    s0 = vector.ReductionOp(f64(), vector.CombiningKind.ADD, v_sum).result
+    return emit_for(
+        n_vec, n, c1, [s0],
+        lambda i, acc: [arith.AddFOp(acc, body(sctx, i)).result],
+    )[0]
+
+
 def subview_1d(buf: ir.Value, offset: ir.Value, size: int, elem: Optional[ir.Type] = None) -> ir.Value:
     """Zero-copy 1D `memref.subview` of `[size]` elements at dynamic `offset`."""
     ety = f64() if elem is None else elem
@@ -517,6 +596,46 @@ def to_tensor_restrict(sv: ir.Value, *, writable: bool = False) -> ir.Value:
 def materialize_in_dest(t_val: ir.Value, dst_memref: ir.Value) -> None:
     """Write a tensor result back into a `restrict writable` memref in-place."""
     bufferization.MaterializeInDestinationOp(None, t_val, dst_memref, restrict=True, writable=True)
+
+
+def call_tile64(
+    tile_fn: str,
+    in_bufs: Sequence[ir.Value],
+    extra_args: Sequence[ir.Value],
+    out_bufs: Sequence[ir.Value],
+) -> None:
+    """Invoke a staged `tile64` tensor kernel on 1D memref buffers with 0 heap allocs."""
+    t_ins = [to_tensor_restrict(b, writable=False) for b in in_bufs]
+    t_outs = [to_tensor_restrict(b, writable=True) for b in out_bufs]
+    res_tys = [o.type for o in t_outs]
+    res = func.CallOp(res_tys, tile_fn, t_ins + list(extra_args) + t_outs).results
+    for r, dst in zip(res, out_bufs):
+        materialize_in_dest(r, dst)
+
+
+def emit_dyn_chunk_driver(
+    n: ir.Value,
+    tile: int,
+    tile_body: Callable,
+    *,
+    iter_args: Sequence[ir.Value] = (),
+    tail_block: Optional[Callable] = None,
+    tail_scalar: Optional[Callable] = None,
+) -> List[ir.Value]:
+    """Emit a dynamic-length chunked driver: `step=tile` main loop + block/scalar tail."""
+    c0, c1, ct = c_index(0), c_index(1), c_index(tile)
+    n_vec = arith.MulIOp(arith.DivSIOp(n, ct).result, ct).result
+    res = emit_for(c0, n_vec, ct, iter_args, tile_body)
+    if tail_block is not None:
+        rem = arith.SubIOp(n, n_vec).result
+        has_rem = arith.CmpIOp(arith.CmpIPredicate.sgt, rem, c0).result
+        if iter_args:
+            res = emit_if(has_rem, [v.type for v in res], lambda: tail_block(n_vec, rem, *res), lambda: list(res))
+        else:
+            emit_if(has_rem, [], lambda: tail_block(n_vec, rem))
+    elif tail_scalar is not None:
+        res = emit_for(n_vec, n, c1, res, tail_scalar)
+    return res
 
 
 def emit_if(

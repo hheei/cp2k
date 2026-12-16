@@ -17,7 +17,7 @@ from mlir.dialects import arith, func, linalg, math, memref, scf, tensor, vector
 
 from gen_linalg_payloads import emit_add_inplace_tile, emit_scale_tile
 from mlir_ir import (
-    c_f64, c_index, c_int, emit_1d_vec_loop, emit_for, emit_func, emit_generic, emit_generic_1d, emit_if,
+    c_f64, c_index, c_int, emit_1d_vec_kernel, emit_for, emit_func, emit_generic, emit_generic_1d, emit_if,
     emit_interleave_2ch, emit_transpose_c128_4x4, emit_transpose_fp64_tile, f64, i32, index,
     map_id, map_proj, memref_t, noalias_attr, run_generator_cli, tensor_t, vec_t, vshuffle,
     writable_noalias_attr,
@@ -907,181 +907,70 @@ def _emit_cpu_dynamic_pw_kernels() -> None:
     """Dynamic-length CPU PW real/complex pack, unpack, and i*G derivative kernels."""
     m = memref_t(GRID_MAX_1D)
     na, wna = noalias_attr(), writable_noalias_attr()
-    inter_4 = (0, 4, 1, 5, 2, 6, 3, 7)
-    deint_re = (0, 2, 4, 6)
-    deint_im = (1, 3, 5, 7)
 
-    # 1. pw_r2c(n, src, dst_ri)
     with emit_func("pw_r2c", [index(), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, src, dst)):
-        c1, c2 = c_index(1), c_index(2)
-        v0 = _vsplat(c_f64(0.0), 4)
-        z0 = c_f64(0.0)
-        emit_1d_vec_loop(
-            n, 4,
-            lambda i: _vstore(vshuffle(_vload(src, i, 4), v0, inter_4), dst, _idx_mul(i, c2)),
-            lambda i: (
-                memref.StoreOp(memref.LoadOp(src, [i]).result, dst, [_idx_mul(i, c2)]),
-                memref.StoreOp(z0, dst, [_idx_add(_idx_mul(i, c2), c1)]),
-            ) and None,
-        )
+        emit_1d_vec_kernel(n, 4, lambda c, i: c.store_c2(c.load(src, i), c.splat(c_f64(0.0)), dst, i))
         func.ReturnOp([])
 
-    # 2. pw_c2r(n, src_ri, dst)
     with emit_func("pw_c2r", [index(), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, src, dst)):
-        c2 = c_index(2)
-        emit_1d_vec_loop(
-            n, 4,
-            lambda i: _vstore(vshuffle(_vload(src, _idx_mul(i, c2), 8), _vload(src, _idx_mul(i, c2), 8), deint_re), dst, i),
-            lambda i: memref.StoreOp(memref.LoadOp(src, [_idx_mul(i, c2)]).result, dst, [i]),
-        )
+        emit_1d_vec_kernel(n, 4, lambda c, i: c.store(c.load_c2(src, i)[0], dst, i))
         func.ReturnOp([])
 
-    # 3. pw_pack_pair(n, a, b, sa, sb, dst_ri)
     with emit_func("pw_pack_pair", [index(), (m, na), (m, na), f64(), f64(), (m, wna)], [], pattern="direct_vector") as (_, (n, a, b, sa, sb, dst)):
-        c1, c2 = c_index(1), c_index(2)
-        vsa, vsb = _vsplat(sa, 4), _vsplat(sb, 4)
-        emit_1d_vec_loop(
-            n, 4,
-            lambda i: _vstore(
-                vshuffle(arith.MulFOp(vsa, _vload(a, i, 4)).result, arith.MulFOp(vsb, _vload(b, i, 4)).result, inter_4),
-                dst, _idx_mul(i, c2),
-            ),
-            lambda i: (
-                memref.StoreOp(arith.MulFOp(sa, memref.LoadOp(a, [i]).result).result, dst, [_idx_mul(i, c2)]),
-                memref.StoreOp(arith.MulFOp(sb, memref.LoadOp(b, [i]).result).result, dst, [_idx_add(_idx_mul(i, c2), c1)]),
-            ) and None,
-        )
+        emit_1d_vec_kernel(n, 4, lambda c, i: c.store_c2(
+            arith.MulFOp(c.splat(sa), c.load(a, i)).result,
+            arith.MulFOp(c.splat(sb), c.load(b, i)).result, dst, i))
         func.ReturnOp([])
 
-    # 4. pw_pack_pair_scaled(n, a, b, scale_a, scale_b, sa, sb, dst_ri)
     args = [index(), (m, na), (m, na), (m, na), (m, na), f64(), f64(), (m, wna)]
     with emit_func("pw_pack_pair_scaled", args, [], pattern="direct_vector") as (_, (n, a, b, ska, skb, sa, sb, dst)):
-        c1, c2 = c_index(1), c_index(2)
-        vsa, vsb = _vsplat(sa, 4), _vsplat(sb, 4)
-        emit_1d_vec_loop(
-            n, 4,
-            lambda i: _vstore(
-                vshuffle(
-                    arith.MulFOp(vsa, arith.MulFOp(_vload(ska, i, 4), _vload(a, i, 4)).result).result,
-                    arith.MulFOp(vsb, arith.MulFOp(_vload(skb, i, 4), _vload(b, i, 4)).result).result,
-                    inter_4,
-                ),
-                dst, _idx_mul(i, c2),
-            ),
-            lambda i: (
-                memref.StoreOp(arith.MulFOp(sa, arith.MulFOp(memref.LoadOp(ska, [i]).result, memref.LoadOp(a, [i]).result).result).result, dst, [_idx_mul(i, c2)]),
-                memref.StoreOp(arith.MulFOp(sb, arith.MulFOp(memref.LoadOp(skb, [i]).result, memref.LoadOp(b, [i]).result).result).result, dst, [_idx_add(_idx_mul(i, c2), c1)]),
-            ) and None,
-        )
+        emit_1d_vec_kernel(n, 4, lambda c, i: c.store_c2(
+            arith.MulFOp(c.splat(sa), arith.MulFOp(c.load(ska, i), c.load(a, i)).result).result,
+            arith.MulFOp(c.splat(sb), arith.MulFOp(c.load(skb, i), c.load(b, i)).result).result, dst, i))
         func.ReturnOp([])
 
-    # 5. pw_unpack_pair(n, src_ri, a, b, add_mode)
     with emit_func("pw_unpack_pair", [index(), (m, na), (m, wna), (m, wna), i32()], [], pattern="direct_vector") as (_, (n, src, a, b, add_mode)):
-        c1, c2 = c_index(1), c_index(2)
-        do_add = arith.CmpIOp(arith.CmpIPredicate.ne, add_mode, c_int(0, i32())).result
-
         def _run_unpack(accum: bool) -> None:
-            def _v(i: ir.Value) -> None:
-                z = _vload(src, _idx_mul(i, c2), 8)
-                re, im = vshuffle(z, z, deint_re), vshuffle(z, z, deint_im)
-                if accum:
-                    _vstore(arith.AddFOp(_vload(a, i, 4), re).result, a, i)
-                    _vstore(arith.AddFOp(_vload(b, i, 4), im).result, b, i)
-                else:
-                    _vstore(re, a, i)
-                    _vstore(im, b, i)
-
-            def _s(i: ir.Value) -> None:
-                i2 = _idx_mul(i, c2)
-                re, im = memref.LoadOp(src, [i2]).result, memref.LoadOp(src, [_idx_add(i2, c1)]).result
-                if accum:
-                    memref.StoreOp(arith.AddFOp(memref.LoadOp(a, [i]).result, re).result, a, [i])
-                    memref.StoreOp(arith.AddFOp(memref.LoadOp(b, [i]).result, im).result, b, [i])
-                else:
-                    memref.StoreOp(re, a, [i])
-                    memref.StoreOp(im, b, [i])
-
-            emit_1d_vec_loop(n, 4, _v, _s)
-
-        emit_if(do_add, [], lambda: _run_unpack(True), lambda: _run_unpack(False))
+            def _body(c, i):
+                re, im = c.load_c2(src, i)
+                c.store(arith.AddFOp(c.load(a, i), re).result if accum else re, a, i)
+                c.store(arith.AddFOp(c.load(b, i), im).result if accum else im, b, i)
+            emit_1d_vec_kernel(n, 4, _body)
+        emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, add_mode, c_int(0, i32())).result, [], lambda: _run_unpack(True), lambda: _run_unpack(False))
         func.ReturnOp([])
 
-    def _emit_ig_loop(n: ir.Value, z_in: ir.Value, z_out: ir.Value, accum_i32: ir.Value, get_gv, get_gs) -> None:
-        c1, c2 = c_index(1), c_index(2)
-        do_add = arith.CmpIOp(arith.CmpIPredicate.ne, accum_i32, c_int(0, i32())).result
-
+    def _emit_ig_loop(n: ir.Value, z_in: ir.Value, z_out: ir.Value, accum_i32: ir.Value, get_g) -> None:
         def _run_ig(accum: bool) -> None:
-            def _v(i: ir.Value) -> None:
-                i2 = _idx_mul(i, c2)
-                g = get_gv(i)
-                z = _vload(z_in, i2, 8)
-                zr, zi = vshuffle(z, z, deint_re), vshuffle(z, z, deint_im)
-                re, im = arith.MulFOp(arith.NegFOp(g).result, zi).result, arith.MulFOp(g, zr).result
-                out_z = vshuffle(re, im, inter_4)
-                if accum:
-                    out_z = arith.AddFOp(_vload(z_out, i2, 8), out_z).result
-                _vstore(out_z, z_out, i2)
+            def _body(c, i):
+                g = get_g(c, i)
+                zr, zi = c.load_c2(z_in, i)
+                c.store_c2(arith.MulFOp(arith.NegFOp(g).result, zi).result, arith.MulFOp(g, zr).result, z_out, i, accum=accum)
+            emit_1d_vec_kernel(n, 4, _body)
+        emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, accum_i32, c_int(0, i32())).result, [], lambda: _run_ig(True), lambda: _run_ig(False))
 
-            def _s(i: ir.Value) -> None:
-                i2 = _idx_mul(i, c2)
-                i2p1 = _idx_add(i2, c1)
-                g = get_gs(i)
-                zr, zi = memref.LoadOp(z_in, [i2]).result, memref.LoadOp(z_in, [i2p1]).result
-                re, im = arith.MulFOp(arith.NegFOp(g).result, zi).result, arith.MulFOp(g, zr).result
-                if accum:
-                    re = arith.AddFOp(memref.LoadOp(z_out, [i2]).result, re).result
-                    im = arith.AddFOp(memref.LoadOp(z_out, [i2p1]).result, im).result
-                memref.StoreOp(re, z_out, [i2])
-                memref.StoreOp(im, z_out, [i2p1])
-
-            emit_1d_vec_loop(n, 4, _v, _s)
-
-        emit_if(do_add, [], lambda: _run_ig(True), lambda: _run_ig(False))
-
-    # 6. pw_ray_ig_vec(n, g_vec, z_in, alpha, z_out, accum)
     with emit_func("pw_ray_ig_vec", [index(), (m, na), (m, na), f64(), (m, wna), i32()], [], pattern="direct_vector") as (_, (n, g_vec, z_in, alpha, z_out, accum)):
-        va = _vsplat(alpha, 4)
-        _emit_ig_loop(
-            n, z_in, z_out, accum,
-            lambda i: arith.MulFOp(_vload(g_vec, i, 4), va).result,
-            lambda i: arith.MulFOp(memref.LoadOp(g_vec, [i]).result, alpha).result,
-        )
+        _emit_ig_loop(n, z_in, z_out, accum, lambda c, i: arith.MulFOp(c.load(g_vec, i), c.splat(alpha)).result)
         func.ReturnOp([])
 
-    # 7. pw_ig_mul_ortho(ng, g_nyq, z_in, z_out, accum) (direct Fortran BIND(C) target)
     with emit_func("pw_ig_mul_ortho", [index(), (m, na), (m, na), (m, wna), i32()], [], pattern="direct_vector") as (_, (n, g_nyq, z_in, z_out, accum)):
-        _emit_ig_loop(
-            n, z_in, z_out, accum,
-            lambda i: _vload(g_nyq, i, 4),
-            lambda i: memref.LoadOp(g_nyq, [i]).result,
-        )
+        _emit_ig_loop(n, z_in, z_out, accum, lambda c, i: c.load(g_nyq, i))
         func.ReturnOp([])
 
-    # 8. pw_ray_ig_const(n, z_in, g_val, z_out, accum)
     with emit_func("pw_ray_ig_const", [index(), (m, na), f64(), (m, wna), i32()], [], pattern="direct_vector") as (_, (n, z_in, g_val, z_out, accum)):
-        vg = _vsplat(g_val, 4)
-        _emit_ig_loop(n, z_in, z_out, accum, lambda _i: vg, lambda _i: g_val)
+        _emit_ig_loop(n, z_in, z_out, accum, lambda c, _i: c.splat(g_val))
         func.ReturnOp([])
 
-    # 9. pw_derive_strided(n, dir0, g3, z_in, z_out, alpha, accum)
     with emit_func("pw_derive_strided", [index(), i32(), (m, na), (m, na), (m, wna), f64(), i32()], [], pattern="direct_vector") as (_, (n, dir0, g3, z_in, z_out, alpha, accum)):
-        c3 = c_index(3)
-        d_idx = arith.IndexCastOp(index(), dir0).result
-        va = _vsplat(alpha, 4)
-
-        def _gv(i: ir.Value) -> ir.Value:
+        c3, d_idx = c_index(3), arith.IndexCastOp(index(), dir0).result
+        def _get_g(c, i):
             base = _idx_add(_idx_mul(i, c3), d_idx)
-            v = _vsplat(c_f64(0.0), 4)
-            for k in range(4):
-                val = memref.LoadOp(g3, [_idx_add(base, c_index(3 * k))]).result
-                v = vector.InsertOp(val, v, [], [k]).result
-            return arith.MulFOp(v, va).result
-
-        _emit_ig_loop(
-            n, z_in, z_out, accum,
-            _gv,
-            lambda i: arith.MulFOp(memref.LoadOp(g3, [_idx_add(_idx_mul(i, c3), d_idx)]).result, alpha).result,
-        )
+            if c.width == 1:
+                return arith.MulFOp(memref.LoadOp(g3, [base]).result, alpha).result
+            v = c.splat(c_f64(0.0))
+            for k in range(c.width):
+                v = vector.InsertOp(memref.LoadOp(g3, [_idx_add(base, c_index(3 * k))]).result, v, [], [k]).result
+            return arith.MulFOp(v, c.splat(alpha)).result
+        _emit_ig_loop(n, z_in, z_out, accum, _get_g)
         func.ReturnOp([])
 
 

@@ -28,10 +28,8 @@ import mlir.ir as ir
 from mlir.dialects import arith, func, memref, tensor, vector
 
 from mlir_ir import (
-    c_f64,
-    c_index,
-    emit_1d_vec_loop,
-    emit_for,
+    emit_1d_vec_kernel,
+    emit_1d_vec_reduce,
     emit_func,
     emit_generic_1d,
     f64,
@@ -40,7 +38,6 @@ from mlir_ir import (
     noalias_attr,
     run_generator_cli,
     tensor_t,
-    vec_t,
     writable_attr,
     writable_noalias_attr,
 )
@@ -198,109 +195,36 @@ def emit_hadamard_sum2_tile(
 def _emit_cpu_dynamic_linalg_kernels(tw: int) -> None:
     m = memref_t(GRID_MAX_1D)
     na, wna, wa = noalias_attr(), writable_noalias_attr(), writable_attr()
-    vf = vec_t(tw, f64())
 
-    def _vl(buf: ir.Value, i: ir.Value) -> ir.Value:
-        return vector.LoadOp(vf, buf, [i]).result
-
-    def _vs(val: ir.Value, buf: ir.Value, i: ir.Value) -> None:
-        vector.StoreOp(val, buf, [i])
-
-    def _sp(val: ir.Value) -> ir.Value:
-        return vector.SplatOp(vf, val).result
-
-    # 1. linalg_axpby(n, x, alpha, beta, y): y[i] = alpha * y[i] + beta * x[i]
     with emit_func("linalg_axpby", [index(), (m, na), f64(), f64(), (m, wna)], [], pattern="direct_vector") as (_, (n, x, alpha, beta, y)):
-        va, vb = _sp(alpha), _sp(beta)
-        emit_1d_vec_loop(
-            n, tw,
-            lambda i: _vs(arith.AddFOp(arith.MulFOp(va, _vl(y, i)).result, arith.MulFOp(vb, _vl(x, i)).result).result, y, i),
-            lambda i: memref.StoreOp(arith.AddFOp(arith.MulFOp(alpha, memref.LoadOp(y, [i]).result).result, arith.MulFOp(beta, memref.LoadOp(x, [i]).result).result).result, y, [i]),
-        )
+        emit_1d_vec_kernel(n, tw, lambda c, i: c.store(arith.AddFOp(arith.MulFOp(c.splat(alpha), c.load(y, i)).result, arith.MulFOp(c.splat(beta), c.load(x, i)).result).result, y, i))
         func.ReturnOp([])
 
-    # 2. linalg_scale(n, x, alpha, y): y[i] = alpha * x[i] (pure overwrite, NaN-safe)
     with emit_func("linalg_scale", [index(), (m, na), f64(), (m, wna)], [], pattern="direct_vector") as (_, (n, x, alpha, y)):
-        va = _sp(alpha)
-        emit_1d_vec_loop(
-            n, tw,
-            lambda i: _vs(arith.MulFOp(va, _vl(x, i)).result, y, i),
-            lambda i: memref.StoreOp(arith.MulFOp(alpha, memref.LoadOp(x, [i]).result).result, y, [i]),
-        )
+        emit_1d_vec_kernel(n, tw, lambda c, i: c.store(arith.MulFOp(c.splat(alpha), c.load(x, i)).result, y, i))
         func.ReturnOp([])
 
-    # 3. linalg_add_inplace(n, src, dst): dst[i] += src[i]
     with emit_func("linalg_add_inplace", [index(), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, src, dst)):
-        emit_1d_vec_loop(
-            n, tw,
-            lambda i: _vs(arith.AddFOp(_vl(dst, i), _vl(src, i)).result, dst, i),
-            lambda i: memref.StoreOp(arith.AddFOp(memref.LoadOp(dst, [i]).result, memref.LoadOp(src, [i]).result).result, dst, [i]),
-        )
+        emit_1d_vec_kernel(n, tw, lambda c, i: c.store(arith.AddFOp(c.load(dst, i), c.load(src, i)).result, dst, i))
         func.ReturnOp([])
 
-    # 4. linalg_scale_dot(n, g, y_in, alpha, y_out) -> f64 (supports y_in == y_out)
     with emit_func("linalg_scale_dot", [index(), (m, na), m, f64(), (m, wa)], [f64()], pattern="direct_vector") as (_, (n, g, y_in, alpha, y_out)):
-        c0, c1, ctw = c_index(0), c_index(1), c_index(tw)
-        va = _sp(alpha)
-        n_vec = arith.MulIOp(arith.DivSIOp(n, ctw).result, ctw).result
-        v_zero = _sp(c_f64(0.0))
+        def _sdot(c, i):
+            vy = c.load(y_in, i)
+            c.store(arith.MulFOp(c.splat(alpha), vy).result, y_out, i)
+            return arith.MulFOp(c.load(g, i), vy).result
+        func.ReturnOp([emit_1d_vec_reduce(n, tw, _sdot)])
 
-        def _vbody(i: ir.Value, acc: ir.Value):
-            vy = _vl(y_in, i)
-            vg = _vl(g, i)
-            _vs(arith.MulFOp(va, vy).result, y_out, i)
-            return [arith.AddFOp(acc, arith.MulFOp(vg, vy).result).result]
-
-        v_sum = emit_for(c0, n_vec, ctw, [v_zero], _vbody)[0]
-        s0 = vector.ReductionOp(f64(), vector.CombiningKind.ADD, v_sum).result
-
-        def _sbody(i: ir.Value, acc: ir.Value):
-            vy = memref.LoadOp(y_in, [i]).result
-            vg = memref.LoadOp(g, [i]).result
-            memref.StoreOp(arith.MulFOp(alpha, vy).result, y_out, [i])
-            return [arith.AddFOp(acc, arith.MulFOp(vg, vy).result).result]
-
-        total = emit_for(n_vec, n, c1, [s0], _sbody)[0]
-        func.ReturnOp([total])
-
-    # 5. linalg_cg_update_dot(n, g, d_in, beta, d_out) -> f64 (supports d_in == d_out)
     with emit_func("linalg_cg_update_dot", [index(), (m, na), m, f64(), (m, wa)], [f64()], pattern="direct_vector") as (_, (n, g, d_in, beta, d_out)):
-        c0, c1, ctw = c_index(0), c_index(1), c_index(tw)
-        vb = _sp(beta)
-        n_vec = arith.MulIOp(arith.DivSIOp(n, ctw).result, ctw).result
-        v_zero = _sp(c_f64(0.0))
+        def _cgdot(c, i):
+            vg = c.load(g, i)
+            nd = arith.SubFOp(arith.MulFOp(c.splat(beta), c.load(d_in, i)).result, vg).result
+            c.store(nd, d_out, i)
+            return arith.MulFOp(vg, nd).result
+        func.ReturnOp([emit_1d_vec_reduce(n, tw, _cgdot)])
 
-        def _vbody(i: ir.Value, acc: ir.Value):
-            vg = _vl(g, i)
-            nd = arith.SubFOp(arith.MulFOp(vb, _vl(d_in, i)).result, vg).result
-            _vs(nd, d_out, i)
-            return [arith.AddFOp(acc, arith.MulFOp(vg, nd).result).result]
-
-        v_sum = emit_for(c0, n_vec, ctw, [v_zero], _vbody)[0]
-        s0 = vector.ReductionOp(f64(), vector.CombiningKind.ADD, v_sum).result
-
-        def _sbody(i: ir.Value, acc: ir.Value):
-            vg = memref.LoadOp(g, [i]).result
-            nd = arith.SubFOp(arith.MulFOp(beta, memref.LoadOp(d_in, [i]).result).result, vg).result
-            memref.StoreOp(nd, d_out, [i])
-            return [arith.AddFOp(acc, arith.MulFOp(vg, nd).result).result]
-
-        total = emit_for(n_vec, n, c1, [s0], _sbody)[0]
-        func.ReturnOp([total])
-
-    # 6. linalg_hadamard_sum2(n, a, b, c, d, out): out[i] = a[i]*b[i] + c[i]*d[i]
-    with emit_func("linalg_hadamard_sum2", [index(), (m, na), (m, na), (m, na), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, a, b, c, d, out)):
-        emit_1d_vec_loop(
-            n, tw,
-            lambda i: _vs(arith.AddFOp(arith.MulFOp(_vl(a, i), _vl(b, i)).result, arith.MulFOp(_vl(c, i), _vl(d, i)).result).result, out, i),
-            lambda i: memref.StoreOp(
-                arith.AddFOp(
-                    arith.MulFOp(memref.LoadOp(a, [i]).result, memref.LoadOp(b, [i]).result).result,
-                    arith.MulFOp(memref.LoadOp(c, [i]).result, memref.LoadOp(d, [i]).result).result,
-                ).result,
-                out, [i],
-            ),
-        )
+    with emit_func("linalg_hadamard_sum2", [index(), (m, na), (m, na), (m, na), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, a, b, c_buf, d, out)):
+        emit_1d_vec_kernel(n, tw, lambda c, i: c.store(arith.AddFOp(arith.MulFOp(c.load(a, i), c.load(b, i)).result, arith.MulFOp(c.load(c_buf, i), c.load(d, i)).result).result, out, i))
         func.ReturnOp([])
 
 

@@ -261,8 +261,10 @@ void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
           if (edge[l])
             e0[l] = eval_point(off + l);
       }
+      double c_sum = 0.0;
       for (int64_t l = 0; l < len; ++l)
-        exc_sum += e0[l];
+        c_sum += e0[l];
+      exc_sum += c_sum;
     }
   }
   *exc_out = exc_sum;
@@ -349,8 +351,10 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
           if (edge[l])
             e0[l] = eval_point(off + l);
       }
+      double c_sum = 0.0;
       for (int64_t l = 0; l < len; ++l)
-        exc_sum += e0[l];
+        c_sum += e0[l];
+      exc_sum += c_sum;
     }
   }
   *exc_out = exc_sum;
