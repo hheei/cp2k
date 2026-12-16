@@ -89,6 +89,7 @@ done
   "$MLIR_DIR/tests/test_vdw_legality.c" "$BIN_DIR/vdw_bridge.o" \
   "$BIN_DIR/qs_dispersion_nonloc_kernels.o" \
   "$IR_DIR/vdw_energy_mlir.o" "$IR_DIR/vdw_q0_kernels_mlir.o" \
+  "$IR_DIR/pw_kernels_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_vdw_legality"
 
 # XC GGA + LibXC

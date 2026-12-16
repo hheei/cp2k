@@ -148,6 +148,10 @@ PATTERN_CONTRACTS: Dict[str, PatternContract] = {
         pipelines=frozenset({"cpu_memory_bound", "gpu_memory"}),
         required_roles=frozenset({"mem_stage", "mem_consumer"}),
     ),
+    "direct_vector": PatternContract(
+        pipelines=frozenset({"cpu_memory_bound"}),
+        required_roles=frozenset(),
+    ),
     "grid_masked_1d": PatternContract(
         pipelines=frozenset({"cpu_masked_span", "gpu_grid"}),
         required_roles=frozenset({"masked_1d_op"}),

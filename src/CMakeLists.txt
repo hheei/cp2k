@@ -1911,7 +1911,7 @@ if(CP2K_USE_TRIC)
 endif()
 add_dependencies(cp2k cp2k_mlir_abi)
 set_property(
-  SOURCE ${CP2K_MLIR_SRCS_CPP}
+  SOURCE ${CP2K_MLIR_SRCS_CPP} qs_dispersion_nonloc_kernels.c
   APPEND PROPERTY OBJECT_DEPENDS "${CP2K_MLIR_ABI_HEADER}")
 if(BUILD_SHARED_LIBS)
   target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir>)

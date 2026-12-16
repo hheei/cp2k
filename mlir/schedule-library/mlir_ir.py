@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, linalg, scf, tensor
+from mlir.dialects import arith, func, linalg, memref, scf, tensor, vector
 
 DYN = ir.ShapedType.get_dynamic_size()
 CONTRACT = arith.FastMathFlags.contract
@@ -51,6 +51,87 @@ def index() -> ir.Type:
 
 def tensor_t(*shape: int, elem: Optional[ir.Type] = None) -> ir.RankedTensorType:
     return ir.RankedTensorType.get(list(shape), f64() if elem is None else elem)
+
+
+def memref_t(*shape: int, elem: Optional[ir.Type] = None) -> ir.MemRefType:
+    return ir.MemRefType.get(list(shape), f64() if elem is None else elem)
+
+
+def vec_t(width: int, elem: Optional[ir.Type] = None) -> ir.VectorType:
+    return ir.VectorType.get([width], f64() if elem is None else elem)
+
+
+def vshuffle(a: ir.Value, b: ir.Value, mask: Sequence[int]) -> ir.Value:
+    return vector.ShuffleOp(a, b, list(mask)).result
+
+
+def emit_transpose_fp64_tile(rows: Sequence[ir.Value], tile_w: int) -> List[ir.Value]:
+    """Target-aware butterfly in-register FP64 transpose (bypasses vector.transpose).
+
+    - tile_w == 8 (8x vector<8xf64>, AVX-512): 3-stage 24-shuffle butterfly
+      (vunpcklpd/vunpckhpd + vshuff64x2 0x44/0xee + vshuff64x2 0x88/0xdd).
+    - tile_w == 4 (4x vector<4xf64>, AVX2/NEON/SSE2/SVE): 2-stage 8-shuffle 4x4 butterfly.
+    """
+    if tile_w == 8:
+        assert len(rows) == 8
+        lo = (0, 8, 2, 10, 4, 12, 6, 14)
+        hi = (1, 9, 3, 11, 5, 13, 7, 15)
+        t0, t1 = vshuffle(rows[0], rows[1], lo), vshuffle(rows[0], rows[1], hi)
+        t2, t3 = vshuffle(rows[2], rows[3], lo), vshuffle(rows[2], rows[3], hi)
+        t4, t5 = vshuffle(rows[4], rows[5], lo), vshuffle(rows[4], rows[5], hi)
+        t6, t7 = vshuffle(rows[6], rows[7], lo), vshuffle(rows[6], rows[7], hi)
+
+        m44 = (0, 1, 8, 9, 4, 5, 12, 13)
+        mee = (2, 3, 10, 11, 6, 7, 14, 15)
+        s0, s2 = vshuffle(t0, t2, m44), vshuffle(t0, t2, mee)
+        s1, s3 = vshuffle(t1, t3, m44), vshuffle(t1, t3, mee)
+        s4, s6 = vshuffle(t4, t6, m44), vshuffle(t4, t6, mee)
+        s5, s7 = vshuffle(t5, t7, m44), vshuffle(t5, t7, mee)
+
+        m88 = (0, 1, 2, 3, 8, 9, 10, 11)
+        mdd = (4, 5, 6, 7, 12, 13, 14, 15)
+        return [
+            vshuffle(s0, s4, m88),
+            vshuffle(s1, s5, m88),
+            vshuffle(s2, s6, m88),
+            vshuffle(s3, s7, m88),
+            vshuffle(s0, s4, mdd),
+            vshuffle(s1, s5, mdd),
+            vshuffle(s2, s6, mdd),
+            vshuffle(s3, s7, mdd),
+        ]
+    if tile_w == 4:
+        assert len(rows) == 4
+        lo = (0, 4, 2, 6)
+        hi = (1, 5, 3, 7)
+        t0, t1 = vshuffle(rows[0], rows[1], lo), vshuffle(rows[0], rows[1], hi)
+        t2, t3 = vshuffle(rows[2], rows[3], lo), vshuffle(rows[2], rows[3], hi)
+        m01 = (0, 1, 4, 5)
+        m23 = (2, 3, 6, 7)
+        return [
+            vshuffle(t0, t2, m01),
+            vshuffle(t1, t3, m01),
+            vshuffle(t0, t2, m23),
+            vshuffle(t1, t3, m23),
+        ]
+    raise ValueError(f"Unsupported FP64 transpose tile_w={tile_w} (expected 4 or 8)")
+
+
+def emit_transpose_c128_4x4(rows: Sequence[ir.Value]) -> List[ir.Value]:
+    """2-stage 8-shuffle 4x4 complex<double> (128-bit lane) butterfly on 4x vector<8xf64>."""
+    assert len(rows) == 4
+    m44 = (0, 1, 8, 9, 4, 5, 12, 13)
+    mee = (2, 3, 10, 11, 6, 7, 14, 15)
+    t0, t1 = vshuffle(rows[0], rows[1], m44), vshuffle(rows[0], rows[1], mee)
+    t2, t3 = vshuffle(rows[2], rows[3], m44), vshuffle(rows[2], rows[3], mee)
+    m88 = (0, 1, 2, 3, 8, 9, 10, 11)
+    mdd = (4, 5, 6, 7, 12, 13, 14, 15)
+    return [
+        vshuffle(t0, t2, m88),
+        vshuffle(t1, t3, m88),
+        vshuffle(t0, t2, mdd),
+        vshuffle(t1, t3, mdd),
+    ]
 
 
 def noalias_attr() -> Dict[str, ir.Attribute]:
@@ -317,7 +398,10 @@ def emit_for(
     op = scf.ForOp(lb, ub, step, list(iter_args))
     with ir.InsertionPoint(op.body):
         yielded = body_fn(op.induction_variable, *op.inner_iter_args)
-        scf.YieldOp([yielded] if isinstance(yielded, ir.Value) else list(yielded))
+        if yielded is None:
+            scf.YieldOp([])
+        else:
+            scf.YieldOp([yielded] if isinstance(yielded, ir.Value) else list(yielded))
     return list(op.results)
 
 
@@ -325,13 +409,18 @@ def emit_if(
     cond: ir.Value,
     res_types: Sequence[ir.Type],
     then_fn: Callable,
-    else_fn: Callable,
+    else_fn: Optional[Callable] = None,
 ) -> List[ir.Value]:
-    op = scf.IfOp(cond, list(res_types), hasElse=True)
-    for blk, fn in ((op.then_block, then_fn), (op.else_block, else_fn)):
-        with ir.InsertionPoint(blk):
-            val = fn()
-            scf.YieldOp([val] if isinstance(val, ir.Value) else list(val))
+    has_else = else_fn is not None
+    op = scf.IfOp(cond, list(res_types), hasElse=has_else)
+    with ir.InsertionPoint(op.then_block):
+        val = then_fn()
+        scf.YieldOp([] if val is None else ([val] if isinstance(val, ir.Value) else list(val)))
+    if has_else:
+        assert else_fn is not None
+        with ir.InsertionPoint(op.else_block):
+            val = else_fn()
+            scf.YieldOp([] if val is None else ([val] if isinstance(val, ir.Value) else list(val)))
     return list(op.results)
 
 

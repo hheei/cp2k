@@ -8,8 +8,6 @@
 /*----------------------------------------------------------------------------*/
 #include "pw_fft_exec.hpp"
 #include "pw_ops.hpp"
-#include "pw_simd_transpose.hpp"
-#include "pw_xc_ray_ops.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -80,29 +78,27 @@ inline void transfer_plane_rr(const PwPlan &p, fftw_complex *rr_base,
       return;
     }
     int32_t k = 0;
-#if defined(__SSE2__)
     for (; k + 4 <= len; k += 4) {
       if constexpr (IsPack) {
-        const __m128d v0 = _mm_loadu_pd(plane + 2LL * idx[k + 0]);
-        const __m128d v1 = _mm_loadu_pd(plane + 2LL * idx[k + 1]);
-        const __m128d v2 = _mm_loadu_pd(plane + 2LL * idx[k + 2]);
-        const __m128d v3 = _mm_loadu_pd(plane + 2LL * idx[k + 3]);
-        _mm_storeu_pd(rr_seg + 2LL * (k + 0), v0);
-        _mm_storeu_pd(rr_seg + 2LL * (k + 1), v1);
-        _mm_storeu_pd(rr_seg + 2LL * (k + 2), v2);
-        _mm_storeu_pd(rr_seg + 2LL * (k + 3), v3);
+        std::memcpy(rr_seg + 2LL * (k + 0), plane + 2LL * idx[k + 0],
+                    2 * sizeof(double));
+        std::memcpy(rr_seg + 2LL * (k + 1), plane + 2LL * idx[k + 1],
+                    2 * sizeof(double));
+        std::memcpy(rr_seg + 2LL * (k + 2), plane + 2LL * idx[k + 2],
+                    2 * sizeof(double));
+        std::memcpy(rr_seg + 2LL * (k + 3), plane + 2LL * idx[k + 3],
+                    2 * sizeof(double));
       } else {
-        const __m128d v0 = _mm_loadu_pd(rr_seg + 2LL * (k + 0));
-        const __m128d v1 = _mm_loadu_pd(rr_seg + 2LL * (k + 1));
-        const __m128d v2 = _mm_loadu_pd(rr_seg + 2LL * (k + 2));
-        const __m128d v3 = _mm_loadu_pd(rr_seg + 2LL * (k + 3));
-        _mm_storeu_pd(plane + 2LL * idx[k + 0], v0);
-        _mm_storeu_pd(plane + 2LL * idx[k + 1], v1);
-        _mm_storeu_pd(plane + 2LL * idx[k + 2], v2);
-        _mm_storeu_pd(plane + 2LL * idx[k + 3], v3);
+        std::memcpy(plane + 2LL * idx[k + 0], rr_seg + 2LL * (k + 0),
+                    2 * sizeof(double));
+        std::memcpy(plane + 2LL * idx[k + 1], rr_seg + 2LL * (k + 1),
+                    2 * sizeof(double));
+        std::memcpy(plane + 2LL * idx[k + 2], rr_seg + 2LL * (k + 2),
+                    2 * sizeof(double));
+        std::memcpy(plane + 2LL * idx[k + 3], rr_seg + 2LL * (k + 3),
+                    2 * sizeof(double));
       }
     }
-#endif
     for (; k < len; ++k) {
       if constexpr (IsPack) {
         rr_seg[2LL * k + 0] = plane[2LL * idx[k] + 0];
@@ -173,8 +169,8 @@ inline void run_x_fw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
                    fftw_complex *xb = p.fftw.thr[tid].x_b.data();
                    int64_t r0 = r_lo;
                    for (; r0 + kPwXChunk <= r_hi; r0 += kPwXChunk) {
-                     simd::gather_x_rays_cd<kPwXChunk>(
-                         sb_d, nx, pitch, r0, reinterpret_cast<double *>(xa));
+                     pw_transpose_c128_2d(kPwXChunk, nx, sb_d + 2LL * r0, pitch,
+                                          reinterpret_cast<double *>(xa), nx);
                      on_batch(r0, xa, xb);
                    }
                    for (; r0 < r_hi; ++r0) {
@@ -202,8 +198,9 @@ inline void run_x_bw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
         int64_t r0 = r_lo;
         for (; r0 + kPwXChunk <= r_hi; r0 += kPwXChunk) {
           exec_batch(r0, xa, xb);
-          simd::scatter_x_rays_cd<kPwXChunk>(
-              reinterpret_cast<const double *>(xb), nx, pitch, r0, sb_d);
+          pw_transpose_c128_2d(nx, kPwXChunk,
+                               reinterpret_cast<const double *>(xb), nx,
+                               sb_d + 2LL * r0, pitch);
         }
         for (; r0 < r_hi; ++r0) {
           exec_single(r0, xa, xb);
@@ -216,15 +213,14 @@ inline void run_x_bw_chunked(PwPlan &p, int32_t nrays, int32_t pitch,
   zero_sb_pad(sb, nx, nrays, pitch);
 }
 
-template <class Pack4, class Pack1>
-inline void run_pair_yz_fw(PwPlan &p, Pack4 &&pack4, Pack1 &&pack1) {
-  const int32_t nx_loc = p.nx_loc, ny = p.ny, nz = p.nz;
+template <class PackStrip>
+inline void run_pair_yz_fw(PwPlan &p, PackStrip &&pack_strip) {
+  const int32_t nx_loc = p.nx_loc, nz = p.nz;
   if (nx_loc <= 0)
     return;
   if (!p.fftw.c2c_ready && !PwPlanRegistry::instance().ensure_c2c_plans(p))
     return;
   const int64_t plane_c = static_cast<int64_t>(nz) * p.ny_pad_c;
-  const int32_t ny_pad = p.ny_pad_c;
   fftw_complex *rr_base = p.rr_data(true);
   if (!rr_base)
     return;
@@ -236,45 +232,7 @@ inline void run_pair_yz_fw(PwPlan &p, Pack4 &&pack4, Pack1 &&pack1) {
         for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
           const int32_t bx =
               (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
-#if defined(__AVX512F__)
-          if (bx == 4) {
-            double *dsts[4];
-            for (int k = 0; k < 4; ++k)
-              dsts[k] = pl + 2LL * k * plane_c;
-            for (int32_t iz = 0; iz < nz; ++iz) {
-              const int64_t zoff = static_cast<int64_t>(iz) * ny * nx_loc + x0;
-              int32_t iy = 0;
-              for (; iy + 4 <= ny; iy += 4) {
-                __m512d r[4];
-                for (int m = 0; m < 4; ++m)
-                  r[m] = pack4(zoff + static_cast<int64_t>(iy + m) * nx_loc);
-                simd::transpose_4x4_store_cd(
-                    r[0], r[1], r[2], r[3], dsts,
-                    2LL * (static_cast<int64_t>(iz) * ny_pad + iy));
-              }
-              for (; iy < ny; ++iy) {
-                const int64_t roff = zoff + static_cast<int64_t>(iy) * nx_loc;
-                for (int k = 0; k < 4; ++k)
-                  pack1(roff + k,
-                        dsts[k] +
-                            2LL * (static_cast<int64_t>(iz) * ny_pad + iy));
-              }
-            }
-          } else
-#endif
-          {
-            (void)pack4;
-            for (int32_t iz = 0; iz < nz; ++iz) {
-              const int64_t zoff = static_cast<int64_t>(iz) * ny * nx_loc + x0;
-              for (int32_t iy = 0; iy < ny; ++iy) {
-                const int64_t roff = zoff + static_cast<int64_t>(iy) * nx_loc;
-                for (int32_t k = 0; k < bx; ++k)
-                  pack1(roff + k,
-                        pl + 2LL * (static_cast<int64_t>(k) * plane_c +
-                                    static_cast<int64_t>(iz) * ny_pad + iy));
-              }
-            }
-          }
+          pack_strip(static_cast<int32_t>(x0), bx, pl);
           for (int32_t k = 0; k < bx; ++k) {
             fftw_execute_dft(p.fftw.c2c_z_fw.get(), ws.c_pl.data() + k * plane_c,
                              ws.c_tmp.data());
@@ -694,8 +652,7 @@ inline void apply_ray_ig(int32_t nx, int32_t ny, int32_t nz, int32_t dir0,
  */
 void r3d_yz_fw_pack(PwPlan &p, const double *r3d) {
   run_r3d_yz_fw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::extract_r3d_strip(r3d, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
-                            r_pl);
+    pw_extract_r3d_strip(r3d, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r, r_pl);
   });
 }
 
@@ -782,8 +739,8 @@ void r3d_scatter_x_bw(PwPlan &p, const double *pw_c1d) {
 
 void r3d_yz_bw_unpack(PwPlan &p, double *r3d) {
   run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::scatter_r3d_strip(r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
-                            r3d);
+    pw_scatter_r3d_strip(r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r, 1.0, 0,
+                         r3d);
   });
 }
 
@@ -881,8 +838,8 @@ void r3d_scatter_gidx_x_bw(PwPlan &p, const double *pw_c1d_fine,
 
 void r3d_yz_bw_unpack_scale(PwPlan &p, double scale, double *r3d) {
   run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::scatter_r3d_strip_scale(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
-                                  p.ny_pad_r, scale, r3d);
+    pw_scatter_r3d_strip(r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r, scale,
+                         1, r3d);
   });
 }
 
@@ -906,9 +863,9 @@ void c3d_yz_fw_pack(PwPlan &p, const double *c3d) {
         for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
           const int32_t bx =
               (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
-          simd::extract_c3d_strip(c3d, p.nx_loc, p.ny, p.nz,
-                                  static_cast<int32_t>(x0), bx, p.ny_pad_c,
-                                  ws.c_pl.as_double());
+          pw_extract_c3d_strip(c3d, p.nx_loc, p.ny, p.nz,
+                               static_cast<int32_t>(x0), bx, p.ny_pad_c,
+                               ws.c_pl.as_double());
           for (int32_t b = 0; b < bx; ++b) {
             fftw_execute_dft(p.fftw.c2c_z_fw.get(), ws.c_pl.data() + b * plane_c,
                              ws.c_tmp.data());
@@ -991,9 +948,8 @@ void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
             fftw_execute_dft(p.fftw.c2c_z_bw.get(), ws.c_tmp.data(),
                              ws.c_pl.data() + b * plane_c);
           }
-          simd::scatter_c3d_strip(ws.c_pl.as_double(), p.nx_loc, p.ny, p.nz,
-                                  static_cast<int32_t>(x0), bx, p.ny_pad_c,
-                                  c3d);
+          pw_scatter_c3d_strip(ws.c_pl.as_double(), p.nx_loc, p.ny, p.nz,
+                               static_cast<int32_t>(x0), bx, p.ny_pad_c, c3d);
         }
       });
 }
@@ -1004,42 +960,18 @@ void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
  */
 void pair_yz_fw_pack(PwPlan &p, const double *a, const double *b, double sa,
                      double sb) {
-#if defined(__AVX512F__)
-  const __m256d vsa = _mm256_set1_pd(sa), vsb = _mm256_set1_pd(sb);
-  auto pack4 = [&](int64_t roff) noexcept {
-    return simd::pack_pair4_vals_to_zmm(
-        _mm256_mul_pd(_mm256_loadu_pd(a + roff), vsa),
-        _mm256_mul_pd(_mm256_loadu_pd(b + roff), vsb));
-  };
-#else
-  auto pack4 = [&](int64_t) noexcept { return 0; };
-#endif
-  run_pair_yz_fw(p, pack4, [&](int64_t idx, double *dst) noexcept {
-    dst[0] = sa * a[idx];
-    dst[1] = sb * b[idx];
+  run_pair_yz_fw(p, [&](int32_t x0, int32_t bx, double *pl) {
+    pw_pair_yz_fw_strip(a, b, sa, sb, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_c,
+                        pl);
   });
 }
 
 void pair_scaled_yz_fw_pack(PwPlan &p, const double *a, const double *b,
                             const double *scale_a, const double *scale_b,
                             double sa, double sb) {
-#if defined(__AVX512F__)
-  const __m256d vsa = _mm256_set1_pd(sa), vsb = _mm256_set1_pd(sb);
-  auto pack4 = [&](int64_t roff) noexcept {
-    const __m256d va =
-        _mm256_mul_pd(vsa, _mm256_mul_pd(_mm256_loadu_pd(scale_a + roff),
-                                         _mm256_loadu_pd(a + roff)));
-    const __m256d vb =
-        _mm256_mul_pd(vsb, _mm256_mul_pd(_mm256_loadu_pd(scale_b + roff),
-                                         _mm256_loadu_pd(b + roff)));
-    return simd::pack_pair4_vals_to_zmm(va, vb);
-  };
-#else
-  auto pack4 = [&](int64_t) noexcept { return 0; };
-#endif
-  run_pair_yz_fw(p, pack4, [&](int64_t idx, double *dst) noexcept {
-    dst[0] = sa * (scale_a[idx] * a[idx]);
-    dst[1] = sb * (scale_b[idx] * b[idx]);
+  run_pair_yz_fw(p, [&](int32_t x0, int32_t bx, double *pl) {
+    pw_pair_scaled_yz_fw_strip(a, b, scale_a, scale_b, sa, sb, p.nx_loc, p.ny,
+                               p.nz, x0, bx, p.ny_pad_c, pl);
   });
 }
 
@@ -1048,62 +980,10 @@ void xc_div_post_yz_fw_pack(PwPlan &p, int32_t is_first, int32_t has_tot,
                             double *db, const double *nb, double *dt,
                             const double *nt, const double *dra,
                             const double *drb) {
-#if defined(__AVX512F__)
-  const __m256d vcut = _mm256_set1_pd(drho_cutoff);
-  const __m256d vsign = _mm256_set1_pd(-0.0);
-  auto pack4 = [&](int64_t roff) noexcept {
-    __m256d vfa = _mm256_loadu_pd(da + roff);
-    __m256d vfb = _mm256_loadu_pd(db + roff);
-    if (is_first) {
-      vfa = _mm256_div_pd(_mm256_xor_pd(vfa, vsign),
-                          _mm256_max_pd(_mm256_loadu_pd(na + roff), vcut));
-      vfb = _mm256_div_pd(_mm256_xor_pd(vfb, vsign),
-                          _mm256_max_pd(_mm256_loadu_pd(nb + roff), vcut));
-      _mm256_storeu_pd(da + roff, vfa);
-      _mm256_storeu_pd(db + roff, vfb);
-    }
-    const __m256d vva = _mm256_loadu_pd(dra + roff);
-    const __m256d vvb = _mm256_loadu_pd(drb + roff);
-    __m256d vre = _mm256_mul_pd(vfa, vva);
-    __m256d vim = _mm256_mul_pd(vfb, vvb);
-    if (has_tot) {
-      __m256d vft = _mm256_loadu_pd(dt + roff);
-      if (is_first) {
-        vft = _mm256_div_pd(_mm256_xor_pd(vft, vsign),
-                            _mm256_max_pd(_mm256_loadu_pd(nt + roff), vcut));
-        _mm256_storeu_pd(dt + roff, vft);
-      }
-      const __m256d vtt = _mm256_mul_pd(vft, _mm256_add_pd(vva, vvb));
-      vre = _mm256_add_pd(vre, vtt);
-      vim = _mm256_add_pd(vim, vtt);
-    }
-    return simd::pack_pair4_vals_to_zmm(vre, vim);
-  };
-#else
-  auto pack4 = [&](int64_t) noexcept { return 0; };
-#endif
-  run_pair_yz_fw(p, pack4, [&](int64_t idx, double *dst) noexcept {
-    double fa = da[idx], fb = db[idx];
-    if (is_first) {
-      fa = -fa / ((na[idx] > drho_cutoff) ? na[idx] : drho_cutoff);
-      fb = -fb / ((nb[idx] > drho_cutoff) ? nb[idx] : drho_cutoff);
-      da[idx] = fa;
-      db[idx] = fb;
-    }
-    const double va = dra[idx], vb = drb[idx];
-    double re = fa * va, im = fb * vb;
-    if (has_tot) {
-      double ft = dt[idx];
-      if (is_first) {
-        ft = -ft / ((nt[idx] > drho_cutoff) ? nt[idx] : drho_cutoff);
-        dt[idx] = ft;
-      }
-      const double tt = ft * (va + vb);
-      re += tt;
-      im += tt;
-    }
-    dst[0] = re;
-    dst[1] = im;
+  run_pair_yz_fw(p, [&](int32_t x0, int32_t bx, double *pl) {
+    pw_xc_div_post_yz_fw_strip(is_first, has_tot, drho_cutoff, da, na, db, nb,
+                               dt, nt, dra, drb, p.nx_loc, p.ny, p.nz, x0, bx,
+                               p.ny_pad_c, pl);
   });
 }
 
@@ -1133,78 +1013,9 @@ void pair_yz_bw_unpack(PwPlan &p, double *a, double *b, int32_t add_mode) {
             fftw_execute_dft(p.fftw.c2c_z_bw.get(), ws.c_tmp.data(),
                              ws.c_pl.data() + k * plane_c);
           }
-          const double *pl = ws.c_pl.as_double();
-#if defined(__AVX512F__)
-          if (bx == 4) {
-            const double *srcs[4];
-            for (int k = 0; k < 4; ++k)
-              srcs[k] = pl + 2LL * k * plane_c;
-            for (int32_t iz = 0; iz < nz; ++iz) {
-              double *za = a + static_cast<int64_t>(iz) * ny * nx_loc + x0;
-              double *zb = b + static_cast<int64_t>(iz) * ny * nx_loc + x0;
-              int32_t iy = 0;
-              for (; iy + 4 <= ny; iy += 4) {
-                const int64_t off =
-                    2LL * (static_cast<int64_t>(iz) * ny_pad + iy);
-                __m512d r0 = _mm512_loadu_pd(srcs[0] + off);
-                __m512d r1 = _mm512_loadu_pd(srcs[1] + off);
-                __m512d r2 = _mm512_loadu_pd(srcs[2] + off);
-                __m512d r3 = _mm512_loadu_pd(srcs[3] + off);
-                simd::transpose_4x4_c128_zmm(r0, r1, r2, r3);
-                const bool add = (add_mode != 0);
-                simd::store_zmm_to_pair4(
-                    r0, za + static_cast<int64_t>(iy + 0) * nx_loc,
-                    zb + static_cast<int64_t>(iy + 0) * nx_loc, add);
-                simd::store_zmm_to_pair4(
-                    r1, za + static_cast<int64_t>(iy + 1) * nx_loc,
-                    zb + static_cast<int64_t>(iy + 1) * nx_loc, add);
-                simd::store_zmm_to_pair4(
-                    r2, za + static_cast<int64_t>(iy + 2) * nx_loc,
-                    zb + static_cast<int64_t>(iy + 2) * nx_loc, add);
-                simd::store_zmm_to_pair4(
-                    r3, za + static_cast<int64_t>(iy + 3) * nx_loc,
-                    zb + static_cast<int64_t>(iy + 3) * nx_loc, add);
-              }
-              for (; iy < ny; ++iy) {
-                double *ra = za + static_cast<int64_t>(iy) * nx_loc;
-                double *rb = zb + static_cast<int64_t>(iy) * nx_loc;
-                for (int k = 0; k < 4; ++k) {
-                  const double *s =
-                      srcs[k] + 2LL * (static_cast<int64_t>(iz) * ny_pad + iy);
-                  if (add_mode) {
-                    ra[k] += s[0];
-                    rb[k] += s[1];
-                  } else {
-                    ra[k] = s[0];
-                    rb[k] = s[1];
-                  }
-                }
-              }
-            }
-          } else
-#endif
-          {
-            for (int32_t iz = 0; iz < nz; ++iz) {
-              double *za = a + static_cast<int64_t>(iz) * ny * nx_loc + x0;
-              double *zb = b + static_cast<int64_t>(iz) * ny * nx_loc + x0;
-              for (int32_t iy = 0; iy < ny; ++iy) {
-                double *ra = za + static_cast<int64_t>(iy) * nx_loc;
-                double *rb = zb + static_cast<int64_t>(iy) * nx_loc;
-                for (int32_t k = 0; k < bx; ++k) {
-                  const double *s =
-                      pl + 2LL * (static_cast<int64_t>(k) * plane_c +
-                                  static_cast<int64_t>(iz) * ny_pad + iy);
-                  if (add_mode) {
-                    ra[k] += s[0];
-                    rb[k] += s[1];
-                  } else {
-                    ra[k] = s[0];
-                    rb[k] = s[1];
-                  }
-                }
-              }
-            }
-          }
+          pw_pair_yz_bw_strip(ws.c_pl.as_double(), nx_loc, ny, nz,
+                              static_cast<int32_t>(x0), bx, ny_pad, add_mode, a,
+                              b);
         }
       });
 }
@@ -1383,9 +1194,9 @@ void r3d_yz_bw_unpack_grad_norm(PwPlan &p, double *dz, const double *dx,
                                 int32_t has_tot, double *tx, double *ty,
                                 double *tz) {
   run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    xc_ray::scatter_r3d_strip_grad_norm(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
-                                        p.ny_pad_r, dz, dx, dy, norm_drho,
-                                        has_tot, tx, ty, tz);
+    pw_scatter_r3d_strip_grad_norm(r_pl, p.nx_loc, p.ny, p.nz, x0, bx,
+                                   p.ny_pad_r, dz, dx, dy, norm_drho, has_tot,
+                                   tx, ty, tz);
   });
 }
 
@@ -1393,16 +1204,15 @@ void r3d_xc_div_post_yz_fw_pack(PwPlan &p, int32_t is_first, double drho_cutoff,
                                 double *dt, const double *nt,
                                 const double *drho) {
   run_r3d_yz_fw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    xc_ray::extract_r3d_strip_div_post(is_first, drho_cutoff, dt, nt, drho,
-                                       p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
-                                       r_pl);
+    pw_extract_r3d_strip_div_post(is_first, drho_cutoff, dt, nt, drho, p.nx_loc,
+                                  p.ny, p.nz, x0, bx, p.ny_pad_r, r_pl);
   });
 }
 
 void r3d_yz_bw_unpack_add(PwPlan &p, double *r3d) {
   run_r3d_yz_bw(p, [&](int32_t x0, int32_t bx, double *r_pl) {
-    simd::scatter_r3d_strip_add(r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r,
-                                r3d);
+    pw_scatter_r3d_strip(r_pl, p.nx_loc, p.ny, p.nz, x0, bx, p.ny_pad_r, 1.0, 2,
+                         r3d);
   });
 }
 

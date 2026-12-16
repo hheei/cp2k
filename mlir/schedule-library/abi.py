@@ -88,6 +88,10 @@ def infer_c_abi_decls(mod: ir.Module) -> List[str]:
                 elem_c = _scalar_c_type(ir.RankedTensorType(arg_ty).element_type)
                 is_mut = _is_tensor_arg_mutable(op.operation, idx, arg_val)
                 params.append(f"{elem_c} *" if is_mut else f"const {elem_c} *")
+            elif ir.MemRefType.isinstance(arg_ty):
+                elem_c = _scalar_c_type(ir.MemRefType(arg_ty).element_type)
+                is_mut = _is_tensor_arg_mutable(op.operation, idx, arg_val)
+                params.append(f"{elem_c} *" if is_mut else f"const {elem_c} *")
             else:
                 params.append(_scalar_c_type(arg_ty))
 
