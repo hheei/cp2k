@@ -169,21 +169,6 @@ template <int N>
   return std::bit_cast<double>(xi & mask);
 }
 
-// Masks non-finite inputs to +0.0 cleanly at the integer bit level and inserts a
-// scalar register barrier on x86/aarch64 (note: scalar asm barrier blocks loop
-// auto-vectorization; prefer zero_if_nonfinite() inside vectorized loops).
-[[gnu::always_inline]] inline double zero_if_nonfinite_barrier(double x) noexcept {
-  const uint64_t xi = std::bit_cast<uint64_t>(x);
-  const uint64_t mask = -static_cast<uint64_t>((xi & kF64ExpMask) != kF64ExpMask);
-  double res = std::bit_cast<double>(xi & mask);
-#if defined(__x86_64__) || defined(_M_X64)
-  __asm__ volatile("" : "+x"(res));
-#elif defined(__aarch64__)
-  __asm__ volatile("" : "+w"(res));
-#endif
-  return res;
-}
-
 // ---------------------------------------------------------------------------
 // 1. Trig Taylor Helpers (|u| <= 0.5, given u2 = u * u)
 // ---------------------------------------------------------------------------

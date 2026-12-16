@@ -10,362 +10,133 @@
 #define PW_RAY_STRIPS_HPP
 
 #include "../common/cp2k_simd_math.hpp"
-#include "pw_transpose.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace cp2k::pw {
 
 namespace detail {
 
-#if defined(__AVX512F__)
-[[gnu::always_inline]] inline __m512d
-select_gt_pd(__m512d a, __m512d b, __m512d if_true, __m512d if_false) noexcept {
-  const __mmask8 m = _mm512_cmp_pd_mask(a, b, _CMP_GT_OQ);
-  return _mm512_mask_blend_pd(m, if_false, if_true);
-}
-#elif defined(__AVX2__)
-[[gnu::always_inline]] inline __m256d
-select_gt_pd(__m256d a, __m256d b, __m256d if_true, __m256d if_false) noexcept {
-  const __m256d m = _mm256_cmp_pd(a, b, _CMP_GT_OQ);
-  return _mm256_blendv_pd(if_false, if_true, m);
-}
-#endif
-
-// Generic fused forward pair strip shell (matches gen_pw_payloads.py).
-// VecPairFn(int64_t roff, __m256d &va, __m256d &vb) for AVX-512 (4-wide),
-// Vec2PairFn(int64_t roff, __m128d &va, __m128d &vb) for AVX2 (2-wide),
-// ScalarPairFn(int64_t roff, double &re, double &im).
-template <class VecPairFn, class ScalarPairFn>
-inline void pair_yz_fw_strip_impl(int64_t nx_loc, int64_t ny, int64_t nz,
-                                  int64_t x0, int64_t bx, int64_t ny_pad,
-                                  double *__restrict__ c_pl, VecPairFn &&vec_fn,
-                                  ScalarPairFn &&scalar_fn) noexcept {
-  if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
-    return;
-  const int64_t plane_d = 2 * nz * ny_pad;
+// Direct (iz, iy, b) streaming real 3D <-> YZ strip core.
+// Compile-time BW=8 exposes the 8-wide strip along X for SLP/ZMM auto-vec;
+// BW=0 handles trailing/arbitrary widths cleanly without duplicate loop tails.
+template <int64_t BW>
+inline void extract_r3d_core(const double *__restrict__ r3d, int64_t nx_loc,
+                             int64_t ny, int64_t nz, int64_t x0, int64_t bx,
+                             int64_t ny_pad,
+                             double *__restrict__ r_pl) noexcept {
+  const int64_t plane_sz = nz * ny_pad;
   const int64_t ny_nx = ny * nx_loc;
-
-#if defined(__AVX512F__)
-  const int64_t bx_vec_end = (bx / 4) * 4;
-  const int64_t ny_vec_end = (ny / 4) * 4;
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += 4) {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0 + b0;
-      const int64_t z_pl = 2 * iz * ny_pad;
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 4) {
-        __m256d va0, vb0, va1, vb1, va2, vb2, va3, vb3;
-        vec_fn(zb + (iy + 0) * nx_loc, va0, vb0);
-        vec_fn(zb + (iy + 1) * nx_loc, va1, vb1);
-        vec_fn(zb + (iy + 2) * nx_loc, va2, vb2);
-        vec_fn(zb + (iy + 3) * nx_loc, va3, vb3);
-        __m512d r0 = pack_pair4_vals_to_zmm(va0, vb0);
-        __m512d r1 = pack_pair4_vals_to_zmm(va1, vb1);
-        __m512d r2 = pack_pair4_vals_to_zmm(va2, vb2);
-        __m512d r3 = pack_pair4_vals_to_zmm(va3, vb3);
-        transpose_4x4_c128_zmm(r0, r1, r2, r3);
-        const int64_t off = z_pl + 2 * iy;
-        _mm512_storeu_pd(c_pl + (b0 + 0) * plane_d + off, r0);
-        _mm512_storeu_pd(c_pl + (b0 + 1) * plane_d + off, r1);
-        _mm512_storeu_pd(c_pl + (b0 + 2) * plane_d + off, r2);
-        _mm512_storeu_pd(c_pl + (b0 + 3) * plane_d + off, r3);
-      }
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx_loc;
-        const int64_t off = z_pl + 2 * iy;
-        for (int64_t k = 0; k < 4; ++k) {
-          double re = 0.0, im = 0.0;
-          scalar_fn(roff + k, re, im);
-          const int64_t doff = (b0 + k) * plane_d + off;
-          c_pl[doff + 0] = re;
-          c_pl[doff + 1] = im;
-        }
-      }
-    }
-  }
-#elif defined(__AVX2__)
-  (void)vec_fn;
-  const int64_t bx_vec_end = (bx / 2) * 2;
-  const int64_t ny_vec_end = (ny / 2) * 2;
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += 2) {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0 + b0;
-      const int64_t z_pl = 2 * iz * ny_pad;
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 2) {
-        double r0_re, r0_im, r1_re, r1_im, r2_re, r2_im, r3_re, r3_im;
-        scalar_fn(zb + (iy + 0) * nx_loc + 0, r0_re, r0_im);
-        scalar_fn(zb + (iy + 0) * nx_loc + 1, r1_re, r1_im);
-        scalar_fn(zb + (iy + 1) * nx_loc + 0, r2_re, r2_im);
-        scalar_fn(zb + (iy + 1) * nx_loc + 1, r3_re, r3_im);
-        const int64_t off = z_pl + 2 * iy;
-        double *d0 = c_pl + (b0 + 0) * plane_d + off;
-        double *d1 = c_pl + (b0 + 1) * plane_d + off;
-        d0[0] = r0_re;
-        d0[1] = r0_im;
-        d0[2] = r2_re;
-        d0[3] = r2_im;
-        d1[0] = r1_re;
-        d1[1] = r1_im;
-        d1[2] = r3_re;
-        d1[3] = r3_im;
-      }
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx_loc;
-        const int64_t off = z_pl + 2 * iy;
-        for (int64_t k = 0; k < 2; ++k) {
-          double re = 0.0, im = 0.0;
-          scalar_fn(roff + k, re, im);
-          const int64_t doff = (b0 + k) * plane_d + off;
-          c_pl[doff + 0] = re;
-          c_pl[doff + 1] = im;
-        }
-      }
-    }
-  }
-#else
-  (void)vec_fn;
-  const int64_t bx_vec_end = 0;
-#endif
-
+  const int64_t w = (BW > 0) ? BW : bx;
   for (int64_t iz = 0; iz < nz; ++iz) {
     const int64_t zb = iz * ny_nx + x0;
-    const int64_t z_pl = 2 * iz * ny_pad;
+    const int64_t z_pl = iz * ny_pad;
     for (int64_t iy = 0; iy < ny; ++iy) {
-      const int64_t roff = zb + iy * nx_loc;
-      const int64_t off = z_pl + 2 * iy;
-      for (int64_t b = bx_vec_end; b < bx; ++b) {
-        double re = 0.0, im = 0.0;
-        scalar_fn(roff + b, re, im);
-        const int64_t doff = b * plane_d + off;
-        c_pl[doff + 0] = re;
-        c_pl[doff + 1] = im;
-      }
+      const double *__restrict__ src = r3d + zb + iy * nx_loc;
+      double *__restrict__ dst = r_pl + z_pl + iy;
+      for (int64_t b = 0; b < w; ++b)
+        dst[b * plane_sz] = src[b];
     }
   }
 }
 
-template <int Mode>
-inline void pw_scatter_r3d_strip_impl(const double *__restrict__ r_pl,
-                                      int64_t nx_loc, int64_t ny, int64_t nz,
-                                      int64_t x0, int64_t bx, int64_t ny_pad,
-                                      double scale,
-                                      double *__restrict__ r3d) noexcept {
+template <int Mode, int64_t BW>
+inline void scatter_r3d_core(const double *__restrict__ r_pl, int64_t nx_loc,
+                             int64_t ny, int64_t nz, int64_t x0, int64_t bx,
+                             int64_t ny_pad, double scale,
+                             double *__restrict__ r3d) noexcept {
   const int64_t plane_sz = nz * ny_pad;
   const int64_t ny_nx = ny * nx_loc;
-
-  auto store_scalar = [&](int64_t off, double val) noexcept {
-    if constexpr (Mode == 2)
-      r3d[off] += val;
-    else if constexpr (Mode == 1)
-      r3d[off] = val * scale;
-    else
-      r3d[off] = val;
-  };
-
-#if defined(__AVX512F__)
-  constexpr int64_t kW = 8;
-  const __m512d vscale = _mm512_set1_pd(scale);
-#elif defined(__AVX2__)
-  constexpr int64_t kW = 4;
-  const __m256d vscale = _mm256_set1_pd(scale);
-#else
-  constexpr int64_t kW = 1;
-#endif
-
-  const int64_t bx_vec_end = (kW > 1) ? (bx / kW) * kW : 0;
-  const int64_t ny_vec_end = (kW > 1) ? (ny / kW) * kW : 0;
-
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += kW) {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0 + b0;
-      const int64_t z_pl = iz * ny_pad;
-#if defined(__AVX512F__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 8) {
-        const int64_t off = z_pl + iy;
-        __m512d v0 = _mm512_loadu_pd(r_pl + (b0 + 0) * plane_sz + off);
-        __m512d v1 = _mm512_loadu_pd(r_pl + (b0 + 1) * plane_sz + off);
-        __m512d v2 = _mm512_loadu_pd(r_pl + (b0 + 2) * plane_sz + off);
-        __m512d v3 = _mm512_loadu_pd(r_pl + (b0 + 3) * plane_sz + off);
-        __m512d v4 = _mm512_loadu_pd(r_pl + (b0 + 4) * plane_sz + off);
-        __m512d v5 = _mm512_loadu_pd(r_pl + (b0 + 5) * plane_sz + off);
-        __m512d v6 = _mm512_loadu_pd(r_pl + (b0 + 6) * plane_sz + off);
-        __m512d v7 = _mm512_loadu_pd(r_pl + (b0 + 7) * plane_sz + off);
-        transpose_8x8_zmm(v0, v1, v2, v3, v4, v5, v6, v7);
-        auto store_v = [&](int64_t k, __m512d val) noexcept {
-          double *d = r3d + zb + (iy + k) * nx_loc;
-          if constexpr (Mode == 2)
-            _mm512_storeu_pd(d, _mm512_add_pd(_mm512_loadu_pd(d), val));
-          else if constexpr (Mode == 1)
-            _mm512_storeu_pd(d, _mm512_mul_pd(val, vscale));
-          else
-            _mm512_storeu_pd(d, val);
-        };
-        store_v(0, v0);
-        store_v(1, v1);
-        store_v(2, v2);
-        store_v(3, v3);
-        store_v(4, v4);
-        store_v(5, v5);
-        store_v(6, v6);
-        store_v(7, v7);
+  const int64_t w = (BW > 0) ? BW : bx;
+  for (int64_t iz = 0; iz < nz; ++iz) {
+    const int64_t zb = iz * ny_nx + x0;
+    const int64_t z_pl = iz * ny_pad;
+    for (int64_t iy = 0; iy < ny; ++iy) {
+      const double *__restrict__ src = r_pl + z_pl + iy;
+      double *__restrict__ dst = r3d + zb + iy * nx_loc;
+      for (int64_t b = 0; b < w; ++b) {
+        const double v = src[b * plane_sz];
+        if constexpr (Mode == 2)
+          dst[b] += v;
+        else if constexpr (Mode == 1)
+          dst[b] = v * scale;
+        else
+          dst[b] = v;
       }
-#elif defined(__AVX2__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 4) {
-        const int64_t off = z_pl + iy;
-        __m256d v0 = _mm256_loadu_pd(r_pl + (b0 + 0) * plane_sz + off);
-        __m256d v1 = _mm256_loadu_pd(r_pl + (b0 + 1) * plane_sz + off);
-        __m256d v2 = _mm256_loadu_pd(r_pl + (b0 + 2) * plane_sz + off);
-        __m256d v3 = _mm256_loadu_pd(r_pl + (b0 + 3) * plane_sz + off);
-        transpose_4x4_ymm(v0, v1, v2, v3);
-        auto store_v = [&](int64_t k, __m256d val) noexcept {
-          double *d = r3d + zb + (iy + k) * nx_loc;
-          if constexpr (Mode == 2)
-            _mm256_storeu_pd(d, _mm256_add_pd(_mm256_loadu_pd(d), val));
-          else if constexpr (Mode == 1)
-            _mm256_storeu_pd(d, _mm256_mul_pd(val, vscale));
-          else
-            _mm256_storeu_pd(d, val);
-        };
-        store_v(0, v0);
-        store_v(1, v1);
-        store_v(2, v2);
-        store_v(3, v3);
-      }
-#endif
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx_loc;
-        const int64_t off = z_pl + iy;
-        for (int64_t k = 0; k < kW; ++k)
-          store_scalar(roff + k, r_pl[(b0 + k) * plane_sz + off]);
-      }
-    }
-  }
-
-  for (int64_t b = bx_vec_end; b < bx; ++b) {
-    const int64_t pb = b * plane_sz;
-    const int64_t xb = x0 + b;
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + xb;
-      const int64_t z_pl = pb + iz * ny_pad;
-      for (int64_t iy = 0; iy < ny; ++iy)
-        store_scalar(zb + iy * nx_loc, r_pl[z_pl + iy]);
     }
   }
 }
 
-template <bool IsFirst>
-inline void pw_extract_r3d_strip_div_post_impl(
-    double cut, double *__restrict__ dt, const double *__restrict__ nt,
-    const double *__restrict__ drho, int64_t nx_loc, int64_t ny, int64_t nz,
-    int64_t x0, int64_t bx, int64_t ny_pad,
-    double *__restrict__ r_pl) noexcept {
+// Staged 8x8 L1/register-resident tile for divide-heavy real post-div extract
+// (avoids plane_sz L1 set aliasing while vectorizing vdivpd in ZMM).
+template <bool IsFirst, int64_t BW>
+inline void extract_div_post_core(double cut, double *__restrict__ dt,
+                                  const double *__restrict__ nt,
+                                  const double *__restrict__ drho,
+                                  int64_t nx_loc, int64_t ny, int64_t nz,
+                                  int64_t x0, int64_t bx, int64_t ny_pad,
+                                  double *__restrict__ r_pl) noexcept {
   const int64_t plane_sz = nz * ny_pad;
   const int64_t ny_nx = ny * nx_loc;
-
-  auto eval_s = [&](int64_t roff) noexcept -> double {
-    double ft = dt[roff];
-    if constexpr (IsFirst) {
-      const double nv = nt[roff];
-      const double den = std::isgreater(nv, cut) ? nv : cut;
-      ft = (-ft) / den;
-      dt[roff] = ft;
-    }
-    return ft * drho[roff];
-  };
-
-#if defined(__AVX512F__)
-  constexpr int64_t kW = 8;
-  const __m512d vcut = _mm512_set1_pd(cut);
-  const __m512i vneg0_i = _mm512_castpd_si512(_mm512_set1_pd(-0.0));
-#elif defined(__AVX2__)
-  constexpr int64_t kW = 4;
-  const __m256d vcut = _mm256_set1_pd(cut);
-  const __m256d vneg0 = _mm256_set1_pd(-0.0);
-#else
-  constexpr int64_t kW = 1;
-#endif
-
-  const int64_t bx_vec_end = (kW > 1) ? (bx / kW) * kW : 0;
-  const int64_t ny_vec_end = (kW > 1) ? (ny / kW) * kW : 0;
-
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += kW) {
+  if constexpr (BW > 0) {
+    constexpr int64_t kY = 8;
+    alignas(64) double tile[kY][BW];
     for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0 + b0;
+      const int64_t zb = iz * ny_nx + x0;
       const int64_t z_pl = iz * ny_pad;
-#if defined(__AVX512F__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 8) {
-        auto eval_v = [&](int64_t k) noexcept -> __m512d {
-          const int64_t roff = zb + (iy + k) * nx_loc;
-          __m512d vft = _mm512_loadu_pd(dt + roff);
-          if constexpr (IsFirst) {
-            const __m512d vn = _mm512_loadu_pd(nt + roff);
-            const __m512d den = select_gt_pd(vn, vcut, vn, vcut);
-            const __m512d neg_vft = _mm512_castsi512_pd(
-                _mm512_xor_si512(_mm512_castpd_si512(vft), vneg0_i));
-            vft = _mm512_div_pd(neg_vft, den);
-            _mm512_storeu_pd(dt + roff, vft);
+      for (int64_t y0 = 0; y0 < ny; y0 += kY) {
+        const int64_t ly = std::min(kY, ny - y0);
+        for (int64_t y = 0; y < ly; ++y) {
+          const int64_t row = zb + (y0 + y) * nx_loc;
+          for (int64_t b = 0; b < BW; ++b) {
+            const int64_t r = row + b;
+            double ft = dt[r];
+            if constexpr (IsFirst) {
+              const double nv = nt[r];
+              const double den =
+                  cp2k::math::select_bits(std::isgreater(nv, cut), nv, cut);
+              ft = (-ft) / den;
+              dt[r] = ft;
+            }
+            tile[y][b] = ft * drho[r];
           }
-          return _mm512_mul_pd(vft, _mm512_loadu_pd(drho + roff));
-        };
-        __m512d v0 = eval_v(0), v1 = eval_v(1), v2 = eval_v(2), v3 = eval_v(3);
-        __m512d v4 = eval_v(4), v5 = eval_v(5), v6 = eval_v(6), v7 = eval_v(7);
-        transpose_8x8_zmm(v0, v1, v2, v3, v4, v5, v6, v7);
-        const int64_t off = z_pl + iy;
-        _mm512_storeu_pd(r_pl + (b0 + 0) * plane_sz + off, v0);
-        _mm512_storeu_pd(r_pl + (b0 + 1) * plane_sz + off, v1);
-        _mm512_storeu_pd(r_pl + (b0 + 2) * plane_sz + off, v2);
-        _mm512_storeu_pd(r_pl + (b0 + 3) * plane_sz + off, v3);
-        _mm512_storeu_pd(r_pl + (b0 + 4) * plane_sz + off, v4);
-        _mm512_storeu_pd(r_pl + (b0 + 5) * plane_sz + off, v5);
-        _mm512_storeu_pd(r_pl + (b0 + 6) * plane_sz + off, v6);
-        _mm512_storeu_pd(r_pl + (b0 + 7) * plane_sz + off, v7);
-      }
-#elif defined(__AVX2__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 4) {
-        auto eval_v = [&](int64_t k) noexcept -> __m256d {
-          const int64_t roff = zb + (iy + k) * nx_loc;
-          __m256d vft = _mm256_loadu_pd(dt + roff);
-          if constexpr (IsFirst) {
-            const __m256d vn = _mm256_loadu_pd(nt + roff);
-            const __m256d den = select_gt_pd(vn, vcut, vn, vcut);
-            vft = _mm256_div_pd(_mm256_xor_pd(vft, vneg0), den);
-            _mm256_storeu_pd(dt + roff, vft);
-          }
-          return _mm256_mul_pd(vft, _mm256_loadu_pd(drho + roff));
-        };
-        __m256d v0 = eval_v(0), v1 = eval_v(1), v2 = eval_v(2), v3 = eval_v(3);
-        transpose_4x4_ymm(v0, v1, v2, v3);
-        const int64_t off = z_pl + iy;
-        _mm256_storeu_pd(r_pl + (b0 + 0) * plane_sz + off, v0);
-        _mm256_storeu_pd(r_pl + (b0 + 1) * plane_sz + off, v1);
-        _mm256_storeu_pd(r_pl + (b0 + 2) * plane_sz + off, v2);
-        _mm256_storeu_pd(r_pl + (b0 + 3) * plane_sz + off, v3);
-      }
-#endif
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx_loc;
-        const int64_t off = z_pl + iy;
-        for (int64_t k = 0; k < kW; ++k)
-          r_pl[(b0 + k) * plane_sz + off] = eval_s(roff + k);
+        }
+        for (int64_t b = 0; b < BW; ++b) {
+          double *__restrict__ d = r_pl + b * plane_sz + z_pl + y0;
+          for (int64_t y = 0; y < ly; ++y)
+            d[y] = tile[y][b];
+        }
       }
     }
-  }
-
-  for (int64_t b = bx_vec_end; b < bx; ++b) {
-    const int64_t pb = b * plane_sz;
-    const int64_t xb = x0 + b;
+  } else {
     for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + xb;
-      const int64_t z_pl = pb + iz * ny_pad;
-      for (int64_t iy = 0; iy < ny; ++iy)
-        r_pl[z_pl + iy] = eval_s(zb + iy * nx_loc);
+      const int64_t zb = iz * ny_nx + x0;
+      const int64_t z_pl = iz * ny_pad;
+      for (int64_t iy = 0; iy < ny; ++iy) {
+        const int64_t row = zb + iy * nx_loc;
+        double *__restrict__ dst = r_pl + z_pl + iy;
+        for (int64_t b = 0; b < bx; ++b) {
+          const int64_t r = row + b;
+          double ft = dt[r];
+          if constexpr (IsFirst) {
+            const double nv = nt[r];
+            const double den =
+                cp2k::math::select_bits(std::isgreater(nv, cut), nv, cut);
+            ft = (-ft) / den;
+            dt[r] = ft;
+          }
+          dst[b * plane_sz] = ft * drho[r];
+        }
+      }
     }
   }
 }
 
-template <bool HasTot>
-inline void pw_scatter_r3d_strip_grad_norm_impl(
+template <bool HasTot, int64_t BW>
+inline void scatter_grad_norm_core(
     const double *__restrict__ r_pl, int64_t nx_loc, int64_t ny, int64_t nz,
     int64_t x0, int64_t bx, int64_t ny_pad, double *__restrict__ dz,
     const double *__restrict__ dx, const double *__restrict__ dy,
@@ -373,125 +144,103 @@ inline void pw_scatter_r3d_strip_grad_norm_impl(
     double *__restrict__ ty, double *__restrict__ tz) noexcept {
   const int64_t plane_sz = nz * ny_pad;
   const int64_t ny_nx = ny * nx_loc;
-
-  auto store_s = [&](int64_t roff, double vz) noexcept {
-    const double vx = dx[roff];
-    const double vy = dy[roff];
-    dz[roff] = vz;
-    const double sq = (vx * vx + vy * vy) + vz * vz;
-    norm_drho[roff] = std::sqrt(sq);
-    if constexpr (HasTot) {
-      tx[roff] = vx;
-      ty[roff] = vy;
-      tz[roff] = vz;
-    }
-  };
-
-#if defined(__AVX512F__)
-  constexpr int64_t kW = 8;
-#elif defined(__AVX2__)
-  constexpr int64_t kW = 4;
-#else
-  constexpr int64_t kW = 1;
-#endif
-
-  const int64_t bx_vec_end = (kW > 1) ? (bx / kW) * kW : 0;
-  const int64_t ny_vec_end = (kW > 1) ? (ny / kW) * kW : 0;
-
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += kW) {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0 + b0;
-      const int64_t z_pl = iz * ny_pad;
-#if defined(__AVX512F__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 8) {
-        const int64_t off = z_pl + iy;
-        __m512d v0 = _mm512_loadu_pd(r_pl + (b0 + 0) * plane_sz + off);
-        __m512d v1 = _mm512_loadu_pd(r_pl + (b0 + 1) * plane_sz + off);
-        __m512d v2 = _mm512_loadu_pd(r_pl + (b0 + 2) * plane_sz + off);
-        __m512d v3 = _mm512_loadu_pd(r_pl + (b0 + 3) * plane_sz + off);
-        __m512d v4 = _mm512_loadu_pd(r_pl + (b0 + 4) * plane_sz + off);
-        __m512d v5 = _mm512_loadu_pd(r_pl + (b0 + 5) * plane_sz + off);
-        __m512d v6 = _mm512_loadu_pd(r_pl + (b0 + 6) * plane_sz + off);
-        __m512d v7 = _mm512_loadu_pd(r_pl + (b0 + 7) * plane_sz + off);
-        transpose_8x8_zmm(v0, v1, v2, v3, v4, v5, v6, v7);
-        auto store_v = [&](int64_t k, __m512d vz) noexcept {
-          const int64_t roff = zb + (iy + k) * nx_loc;
-          const __m512d vx = _mm512_loadu_pd(dx + roff);
-          const __m512d vy = _mm512_loadu_pd(dy + roff);
-          _mm512_storeu_pd(dz + roff, vz);
-          const __m512d sq = _mm512_fmadd_pd(
-              vz, vz, _mm512_fmadd_pd(vy, vy, _mm512_mul_pd(vx, vx)));
-          _mm512_storeu_pd(norm_drho + roff, _mm512_sqrt_pd(sq));
-          if constexpr (HasTot) {
-            _mm512_storeu_pd(tx + roff, vx);
-            _mm512_storeu_pd(ty + roff, vy);
-            _mm512_storeu_pd(tz + roff, vz);
-          }
-        };
-        store_v(0, v0);
-        store_v(1, v1);
-        store_v(2, v2);
-        store_v(3, v3);
-        store_v(4, v4);
-        store_v(5, v5);
-        store_v(6, v6);
-        store_v(7, v7);
+  const int64_t w = (BW > 0) ? BW : bx;
+  for (int64_t iz = 0; iz < nz; ++iz) {
+    const int64_t zb = iz * ny_nx + x0;
+    const int64_t z_pl = iz * ny_pad;
+    for (int64_t iy = 0; iy < ny; ++iy) {
+      const int64_t row = zb + iy * nx_loc;
+      const double *__restrict__ src = r_pl + z_pl + iy;
+      for (int64_t b = 0; b < w; ++b) {
+        const int64_t r = row + b;
+        const double vx = dx[r];
+        const double vy = dy[r];
+        const double vz = src[b * plane_sz];
+        dz[r] = vz;
+        norm_drho[r] = std::sqrt((vx * vx + vy * vy) + vz * vz);
+        if constexpr (HasTot) {
+          tx[r] = vx;
+          ty[r] = vy;
+          tz[r] = vz;
+        }
       }
-#elif defined(__AVX2__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 4) {
-        const int64_t off = z_pl + iy;
-        __m256d v0 = _mm256_loadu_pd(r_pl + (b0 + 0) * plane_sz + off);
-        __m256d v1 = _mm256_loadu_pd(r_pl + (b0 + 1) * plane_sz + off);
-        __m256d v2 = _mm256_loadu_pd(r_pl + (b0 + 2) * plane_sz + off);
-        __m256d v3 = _mm256_loadu_pd(r_pl + (b0 + 3) * plane_sz + off);
-        transpose_4x4_ymm(v0, v1, v2, v3);
-        auto store_v = [&](int64_t k, __m256d vz) noexcept {
-          const int64_t roff = zb + (iy + k) * nx_loc;
-          const __m256d vx = _mm256_loadu_pd(dx + roff);
-          const __m256d vy = _mm256_loadu_pd(dy + roff);
-          _mm256_storeu_pd(dz + roff, vz);
-          const __m256d sq = _mm256_add_pd(
-              _mm256_add_pd(_mm256_mul_pd(vx, vx), _mm256_mul_pd(vy, vy)),
-              _mm256_mul_pd(vz, vz));
-          _mm256_storeu_pd(norm_drho + roff, _mm256_sqrt_pd(sq));
-          if constexpr (HasTot) {
-            _mm256_storeu_pd(tx + roff, vx);
-            _mm256_storeu_pd(ty + roff, vy);
-            _mm256_storeu_pd(tz + roff, vz);
-          }
-        };
-        store_v(0, v0);
-        store_v(1, v1);
-        store_v(2, v2);
-        store_v(3, v3);
-      }
-#endif
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx_loc;
-        const int64_t off = z_pl + iy;
-        for (int64_t k = 0; k < kW; ++k)
-          store_s(roff + k, r_pl[(b0 + k) * plane_sz + off]);
-      }
-    }
-  }
-
-  for (int64_t b = bx_vec_end; b < bx; ++b) {
-    const int64_t pb = b * plane_sz;
-    const int64_t xb = x0 + b;
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + xb;
-      const int64_t z_pl = pb + iz * ny_pad;
-      for (int64_t iy = 0; iy < ny; ++iy)
-        store_s(zb + iy * nx_loc, r_pl[z_pl + iy]);
     }
   }
 }
 
-template <bool IsFirst, bool HasTot>
+template <bool IsC3d, bool IsScaled, int64_t BW>
+inline void pair_fw_core(const double *__restrict__ a,
+                         const double *__restrict__ b,
+                         const double *__restrict__ scale_a,
+                         const double *__restrict__ scale_b, double sa,
+                         double sb, int64_t nx_loc, int64_t ny, int64_t nz,
+                         int64_t x0, int64_t bx, int64_t ny_pad,
+                         double *__restrict__ c_pl) noexcept {
+  const int64_t plane_d = 2 * nz * ny_pad;
+  const int64_t ny_nx = ny * nx_loc;
+  const int64_t w = (BW > 0) ? BW : bx;
+  for (int64_t iz = 0; iz < nz; ++iz) {
+    const int64_t zb = iz * ny_nx + x0;
+    const int64_t z_pl = 2 * iz * ny_pad;
+    for (int64_t iy = 0; iy < ny; ++iy) {
+      const int64_t row = zb + iy * nx_loc;
+      double *__restrict__ dst = c_pl + z_pl + 2 * iy;
+      for (int64_t k = 0; k < w; ++k) {
+        const int64_t r = row + k;
+        if constexpr (IsC3d) {
+          dst[k * plane_d + 0] = a[2 * r + 0];
+          dst[k * plane_d + 1] = a[2 * r + 1];
+        } else if constexpr (IsScaled) {
+          dst[k * plane_d + 0] = sa * (scale_a[r] * a[r]);
+          dst[k * plane_d + 1] = sb * (scale_b[r] * b[r]);
+        } else {
+          dst[k * plane_d + 0] = a[r] * sa;
+          dst[k * plane_d + 1] = b[r] * sb;
+        }
+      }
+    }
+  }
+}
+
+template <bool IsC3d, bool AddMode, int64_t BW>
+inline void pair_bw_core(const double *__restrict__ c_pl, int64_t nx_loc,
+                         int64_t ny, int64_t nz, int64_t x0, int64_t bx,
+                         int64_t ny_pad, double *__restrict__ out_a,
+                         double *__restrict__ out_b) noexcept {
+  const int64_t plane_d = 2 * nz * ny_pad;
+  const int64_t ny_nx = ny * nx_loc;
+  const int64_t w = (BW > 0) ? BW : bx;
+  for (int64_t iz = 0; iz < nz; ++iz) {
+    const int64_t zb = iz * ny_nx + x0;
+    const int64_t z_pl = 2 * iz * ny_pad;
+    for (int64_t iy = 0; iy < ny; ++iy) {
+      const int64_t row = zb + iy * nx_loc;
+      const double *__restrict__ src = c_pl + z_pl + 2 * iy;
+      for (int64_t k = 0; k < w; ++k) {
+        const int64_t r = row + k;
+        const double re = src[k * plane_d + 0];
+        const double im = src[k * plane_d + 1];
+        if constexpr (IsC3d) {
+          out_a[2 * r + 0] = re;
+          out_a[2 * r + 1] = im;
+        } else if constexpr (AddMode) {
+          out_a[r] += re;
+          out_b[r] += im;
+        } else {
+          out_a[r] = re;
+          out_b[r] = im;
+        }
+      }
+    }
+  }
+}
+
+// Staged 4x4 L1/register-resident tile for multi-divide UKS ray-XC forward pack.
+template <bool IsFirst, bool HasTot, int64_t BW>
 #if defined(__GNUC__) && !defined(__clang__)
 [[gnu::optimize("fp-contract=off")]]
 #endif
-inline void pw_xc_div_post_yz_fw_strip_impl(
+inline void pw_xc_div_post_yz_fw_core(
     double cut, double *__restrict__ da, const double *__restrict__ na,
     double *__restrict__ db, const double *__restrict__ nb,
     double *__restrict__ dt, const double *__restrict__ nt,
@@ -501,168 +250,104 @@ inline void pw_xc_div_post_yz_fw_strip_impl(
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-#if defined(__AVX512F__)
-  const __m256d vcut = _mm256_set1_pd(cut);
-  const __m256d vneg0 = _mm256_set1_pd(-0.0);
-  auto upd_v = [&](double *__restrict__ d_buf,
-                   const double *__restrict__ n_buf,
-                   int64_t r) noexcept -> __m256d {
-    __m256d vf0 = _mm256_loadu_pd(d_buf + r);
-    if constexpr (IsFirst) {
-      const __m256d vn = _mm256_loadu_pd(n_buf + r);
-      const __m256d m = _mm256_cmp_pd(vn, vcut, _CMP_GT_OQ);
-      const __m256d den = _mm256_blendv_pd(vcut, vn, m);
-      vf0 = _mm256_div_pd(_mm256_xor_pd(vf0, vneg0), den);
-      _mm256_storeu_pd(d_buf + r, vf0);
-    }
-    return vf0;
-  };
-  auto vec_fn = [&](int64_t r, __m256d &vre, __m256d &vim) noexcept {
-    const __m256d vfa = upd_v(da, na, r);
-    const __m256d vfb = upd_v(db, nb, r);
-    const __m256d vva = _mm256_loadu_pd(dra + r);
-    const __m256d vvb = _mm256_loadu_pd(drb + r);
-    vre = _mm256_mul_pd(vfa, vva);
-    vim = _mm256_mul_pd(vfb, vvb);
-    if constexpr (HasTot) {
-      const __m256d vft = upd_v(dt, nt, r);
-      const __m256d vtt = _mm256_mul_pd(vft, _mm256_add_pd(vva, vvb));
-      vre = _mm256_add_pd(vre, vtt);
-      vim = _mm256_add_pd(vim, vtt);
-    }
-  };
-#else
-  struct DummyVecFn {};
-  DummyVecFn vec_fn{};
-#endif
-
-  auto upd_s = [&](double *__restrict__ d_buf,
-                   const double *__restrict__ n_buf,
+  const int64_t plane_d = 2 * nz * ny_pad;
+  const int64_t ny_nx = ny * nx_loc;
+  auto upd = [cut](double *__restrict__ d_buf, const double *__restrict__ n_buf,
                    int64_t r) noexcept -> double {
     double fv = d_buf[r];
     if constexpr (IsFirst) {
       const double nv = n_buf[r];
-      const double den = std::isgreater(nv, cut) ? nv : cut;
+      const double den =
+          cp2k::math::select_bits(std::isgreater(nv, cut), nv, cut);
       fv = (-fv) / den;
       d_buf[r] = fv;
+    } else {
+      (void)cut;
     }
     return fv;
   };
-  auto scalar_fn = [&](int64_t r, double &re, double &im) noexcept {
-    const double fa = upd_s(da, na, r);
-    const double fb = upd_s(db, nb, r);
-    const double va = dra[r];
-    const double vb = drb[r];
-    re = fa * va;
-    im = fb * vb;
-    if constexpr (HasTot) {
-      const double ft = upd_s(dt, nt, r);
-      const double tt = ft * (va + vb);
-      re += tt;
-      im += tt;
+  if constexpr (BW > 0) {
+    constexpr int64_t kY = 4;
+    alignas(64) double re_t[kY][BW], im_t[kY][BW];
+    for (int64_t iz = 0; iz < nz; ++iz) {
+      const int64_t zb = iz * ny_nx + x0;
+      const int64_t z_pl = 2 * iz * ny_pad;
+      for (int64_t y0 = 0; y0 < ny; y0 += kY) {
+        const int64_t ly = std::min(kY, ny - y0);
+        for (int64_t y = 0; y < ly; ++y) {
+          const int64_t row = zb + (y0 + y) * nx_loc;
+          for (int64_t k = 0; k < BW; ++k) {
+            const int64_t r = row + k;
+            const double fa = upd(da, na, r);
+            const double fb = upd(db, nb, r);
+            const double va = dra[r];
+            const double vb = drb[r];
+            double re = fa * va;
+            double im = fb * vb;
+            if constexpr (HasTot) {
+              const double ft = upd(dt, nt, r);
+              const double tt = ft * (va + vb);
+              re += tt;
+              im += tt;
+            }
+            re_t[y][k] = re;
+            im_t[y][k] = im;
+          }
+        }
+        for (int64_t k = 0; k < BW; ++k) {
+          double *__restrict__ dst = c_pl + k * plane_d + z_pl + 2 * y0;
+          for (int64_t y = 0; y < ly; ++y) {
+            dst[2 * y + 0] = re_t[y][k];
+            dst[2 * y + 1] = im_t[y][k];
+          }
+        }
+      }
     }
-  };
-
-  pair_yz_fw_strip_impl(nx_loc, ny, nz, x0, bx, ny_pad, c_pl, vec_fn,
-                        scalar_fn);
+  } else {
+    for (int64_t iz = 0; iz < nz; ++iz) {
+      const int64_t zb = iz * ny_nx + x0;
+      const int64_t z_pl = 2 * iz * ny_pad;
+      for (int64_t iy = 0; iy < ny; ++iy) {
+        const int64_t row = zb + iy * nx_loc;
+        double *__restrict__ dst = c_pl + z_pl + 2 * iy;
+        for (int64_t k = 0; k < bx; ++k) {
+          const int64_t r = row + k;
+          const double fa = upd(da, na, r);
+          const double fb = upd(db, nb, r);
+          const double va = dra[r];
+          const double vb = drb[r];
+          double re = fa * va;
+          double im = fb * vb;
+          if constexpr (HasTot) {
+            const double ft = upd(dt, nt, r);
+            const double tt = ft * (va + vb);
+            re += tt;
+            im += tt;
+          }
+          dst[k * plane_d + 0] = re;
+          dst[k * plane_d + 1] = im;
+        }
+      }
+    }
+  }
 }
 
-template <bool AddMode>
-inline void pw_pair_yz_bw_strip_impl(const double *__restrict__ c_pl,
-                                     int64_t nx_loc, int64_t ny, int64_t nz,
-                                     int64_t x0, int64_t bx, int64_t ny_pad,
-                                     double *__restrict__ out_a,
-                                     double *__restrict__ out_b) noexcept {
-  const int64_t plane_d = 2 * nz * ny_pad;
-  const int64_t ny_nx = ny * nx_loc;
-
-  auto store_pair_s = [&](int64_t roff, double re, double im) noexcept {
-    if constexpr (AddMode) {
-      out_a[roff] += re;
-      out_b[roff] += im;
-    } else {
-      out_a[roff] = re;
-      out_b[roff] = im;
-    }
-  };
-
-#if defined(__AVX512F__)
-  const int64_t bx_vec_end = (bx / 4) * 4;
-  const int64_t ny_vec_end = (ny / 4) * 4;
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += 4) {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0 + b0;
-      const int64_t z_pl = 2 * iz * ny_pad;
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 4) {
-        const int64_t off = z_pl + 2 * iy;
-        __m512d r0 = _mm512_loadu_pd(c_pl + (b0 + 0) * plane_d + off);
-        __m512d r1 = _mm512_loadu_pd(c_pl + (b0 + 1) * plane_d + off);
-        __m512d r2 = _mm512_loadu_pd(c_pl + (b0 + 2) * plane_d + off);
-        __m512d r3 = _mm512_loadu_pd(c_pl + (b0 + 3) * plane_d + off);
-        transpose_4x4_c128_zmm(r0, r1, r2, r3);
-        store_zmm_to_pair4<AddMode>(r0, out_a + zb + (iy + 0) * nx_loc,
-                                    out_b + zb + (iy + 0) * nx_loc);
-        store_zmm_to_pair4<AddMode>(r1, out_a + zb + (iy + 1) * nx_loc,
-                                    out_b + zb + (iy + 1) * nx_loc);
-        store_zmm_to_pair4<AddMode>(r2, out_a + zb + (iy + 2) * nx_loc,
-                                    out_b + zb + (iy + 2) * nx_loc);
-        store_zmm_to_pair4<AddMode>(r3, out_a + zb + (iy + 3) * nx_loc,
-                                    out_b + zb + (iy + 3) * nx_loc);
-      }
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx_loc;
-        const int64_t off = z_pl + 2 * iy;
-        for (int64_t k = 0; k < 4; ++k) {
-          const int64_t soff = (b0 + k) * plane_d + off;
-          store_pair_s(roff + k, c_pl[soff + 0], c_pl[soff + 1]);
-        }
-      }
-    }
-  }
-#elif defined(__AVX2__)
-  const int64_t bx_vec_end = (bx / 2) * 2;
-  const int64_t ny_vec_end = (ny / 2) * 2;
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += 2) {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0 + b0;
-      const int64_t z_pl = 2 * iz * ny_pad;
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 2) {
-        const int64_t off = z_pl + 2 * iy;
-        const double *s0 = c_pl + (b0 + 0) * plane_d + off;
-        const double *s1 = c_pl + (b0 + 1) * plane_d + off;
-        const int64_t r0 = zb + (iy + 0) * nx_loc;
-        const int64_t r1 = zb + (iy + 1) * nx_loc;
-        store_pair_s(r0 + 0, s0[0], s0[1]);
-        store_pair_s(r0 + 1, s1[0], s1[1]);
-        store_pair_s(r1 + 0, s0[2], s0[3]);
-        store_pair_s(r1 + 1, s1[2], s1[3]);
-      }
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx_loc;
-        const int64_t off = z_pl + 2 * iy;
-        for (int64_t k = 0; k < 2; ++k) {
-          const int64_t soff = (b0 + k) * plane_d + off;
-          store_pair_s(roff + k, c_pl[soff + 0], c_pl[soff + 1]);
-        }
-      }
-    }
-  }
-#else
-  const int64_t bx_vec_end = 0;
-#endif
-
-  for (int64_t iz = 0; iz < nz; ++iz) {
-    const int64_t zb = iz * ny_nx + x0;
-    const int64_t z_pl = 2 * iz * ny_pad;
-    for (int64_t iy = 0; iy < ny; ++iy) {
-      const int64_t roff = zb + iy * nx_loc;
-      const int64_t off = z_pl + 2 * iy;
-      for (int64_t b = bx_vec_end; b < bx; ++b) {
-        const int64_t soff = b * plane_d + off;
-        store_pair_s(roff + b, c_pl[soff + 0], c_pl[soff + 1]);
-      }
-    }
-  }
+template <bool IsFirst, bool HasTot>
+inline void pw_xc_div_post_yz_fw_strip_impl(
+    double cut, double *__restrict__ da, const double *__restrict__ na,
+    double *__restrict__ db, const double *__restrict__ nb,
+    double *__restrict__ dt, const double *__restrict__ nt,
+    const double *__restrict__ dra, const double *__restrict__ drb,
+    int64_t nx_loc, int64_t ny, int64_t nz, int64_t x0, int64_t bx,
+    int64_t ny_pad, double *__restrict__ c_pl) noexcept {
+  if (bx == 4)
+    pw_xc_div_post_yz_fw_core<IsFirst, HasTot, 4>(
+        cut, da, na, db, nb, dt, nt, dra, drb, nx_loc, ny, nz, x0, 4, ny_pad,
+        c_pl);
+  else
+    pw_xc_div_post_yz_fw_core<IsFirst, HasTot, 0>(
+        cut, da, na, db, nb, dt, nt, dra, drb, nx_loc, ny, nz, x0, bx, ny_pad,
+        c_pl);
 }
 
 } // namespace detail
@@ -677,78 +362,10 @@ inline void pw_extract_r3d_strip(const double *__restrict__ r3d, int64_t nx_loc,
                                  double *__restrict__ r_pl) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
-  const int64_t plane_sz = nz * ny_pad;
-  const int64_t ny_nx = ny * nx_loc;
-
-#if defined(__AVX512F__)
-  constexpr int64_t kW = 8;
-#elif defined(__AVX2__)
-  constexpr int64_t kW = 4;
-#else
-  constexpr int64_t kW = 1;
-#endif
-
-  const int64_t bx_vec_end = (kW > 1) ? (bx / kW) * kW : 0;
-  const int64_t ny_vec_end = (kW > 1) ? (ny / kW) * kW : 0;
-
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += kW) {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + x0 + b0;
-      const int64_t z_pl = iz * ny_pad;
-#if defined(__AVX512F__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 8) {
-        __m512d v0 = _mm512_loadu_pd(r3d + zb + (iy + 0) * nx_loc);
-        __m512d v1 = _mm512_loadu_pd(r3d + zb + (iy + 1) * nx_loc);
-        __m512d v2 = _mm512_loadu_pd(r3d + zb + (iy + 2) * nx_loc);
-        __m512d v3 = _mm512_loadu_pd(r3d + zb + (iy + 3) * nx_loc);
-        __m512d v4 = _mm512_loadu_pd(r3d + zb + (iy + 4) * nx_loc);
-        __m512d v5 = _mm512_loadu_pd(r3d + zb + (iy + 5) * nx_loc);
-        __m512d v6 = _mm512_loadu_pd(r3d + zb + (iy + 6) * nx_loc);
-        __m512d v7 = _mm512_loadu_pd(r3d + zb + (iy + 7) * nx_loc);
-        detail::transpose_8x8_zmm(v0, v1, v2, v3, v4, v5, v6, v7);
-        const int64_t off = z_pl + iy;
-        _mm512_storeu_pd(r_pl + (b0 + 0) * plane_sz + off, v0);
-        _mm512_storeu_pd(r_pl + (b0 + 1) * plane_sz + off, v1);
-        _mm512_storeu_pd(r_pl + (b0 + 2) * plane_sz + off, v2);
-        _mm512_storeu_pd(r_pl + (b0 + 3) * plane_sz + off, v3);
-        _mm512_storeu_pd(r_pl + (b0 + 4) * plane_sz + off, v4);
-        _mm512_storeu_pd(r_pl + (b0 + 5) * plane_sz + off, v5);
-        _mm512_storeu_pd(r_pl + (b0 + 6) * plane_sz + off, v6);
-        _mm512_storeu_pd(r_pl + (b0 + 7) * plane_sz + off, v7);
-      }
-#elif defined(__AVX2__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 4) {
-        __m256d v0 = _mm256_loadu_pd(r3d + zb + (iy + 0) * nx_loc);
-        __m256d v1 = _mm256_loadu_pd(r3d + zb + (iy + 1) * nx_loc);
-        __m256d v2 = _mm256_loadu_pd(r3d + zb + (iy + 2) * nx_loc);
-        __m256d v3 = _mm256_loadu_pd(r3d + zb + (iy + 3) * nx_loc);
-        detail::transpose_4x4_ymm(v0, v1, v2, v3);
-        const int64_t off = z_pl + iy;
-        _mm256_storeu_pd(r_pl + (b0 + 0) * plane_sz + off, v0);
-        _mm256_storeu_pd(r_pl + (b0 + 1) * plane_sz + off, v1);
-        _mm256_storeu_pd(r_pl + (b0 + 2) * plane_sz + off, v2);
-        _mm256_storeu_pd(r_pl + (b0 + 3) * plane_sz + off, v3);
-      }
-#endif
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx_loc;
-        const int64_t off = z_pl + iy;
-        for (int64_t k = 0; k < kW; ++k)
-          r_pl[(b0 + k) * plane_sz + off] = r3d[roff + k];
-      }
-    }
-  }
-
-  for (int64_t b = bx_vec_end; b < bx; ++b) {
-    const int64_t pb = b * plane_sz;
-    const int64_t xb = x0 + b;
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = iz * ny_nx + xb;
-      const int64_t z_pl = pb + iz * ny_pad;
-      for (int64_t iy = 0; iy < ny; ++iy)
-        r_pl[z_pl + iy] = r3d[zb + iy * nx_loc];
-    }
-  }
+  if (bx == 8)
+    detail::extract_r3d_core<8>(r3d, nx_loc, ny, nz, x0, 8, ny_pad, r_pl);
+  else
+    detail::extract_r3d_core<0>(r3d, nx_loc, ny, nz, x0, bx, ny_pad, r_pl);
 }
 
 inline void pw_scatter_r3d_strip(const double *__restrict__ r_pl,
@@ -758,15 +375,21 @@ inline void pw_scatter_r3d_strip(const double *__restrict__ r_pl,
                                  double *__restrict__ r3d) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
+  auto dispatch = [&](auto tag_mode) noexcept {
+    constexpr int M = decltype(tag_mode)::value;
+    if (bx == 8)
+      detail::scatter_r3d_core<M, 8>(r_pl, nx_loc, ny, nz, x0, 8, ny_pad, scale,
+                                     r3d);
+    else
+      detail::scatter_r3d_core<M, 0>(r_pl, nx_loc, ny, nz, x0, bx, ny_pad,
+                                     scale, r3d);
+  };
   if (mode == 2)
-    detail::pw_scatter_r3d_strip_impl<2>(r_pl, nx_loc, ny, nz, x0, bx, ny_pad,
-                                         scale, r3d);
+    dispatch(std::integral_constant<int, 2>{});
   else if (mode == 1)
-    detail::pw_scatter_r3d_strip_impl<1>(r_pl, nx_loc, ny, nz, x0, bx, ny_pad,
-                                         scale, r3d);
+    dispatch(std::integral_constant<int, 1>{});
   else
-    detail::pw_scatter_r3d_strip_impl<0>(r_pl, nx_loc, ny, nz, x0, bx, ny_pad,
-                                         scale, r3d);
+    dispatch(std::integral_constant<int, 0>{});
 }
 
 inline void pw_extract_r3d_strip_div_post(
@@ -776,12 +399,19 @@ inline void pw_extract_r3d_strip_div_post(
     int64_t ny_pad, double *__restrict__ r_pl) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
+  auto dispatch = [&](auto tag_first) noexcept {
+    constexpr bool IsFirst = decltype(tag_first)::value;
+    if (bx == 8)
+      detail::extract_div_post_core<IsFirst, 8>(
+          cut, dt, nt, drho, nx_loc, ny, nz, x0, 8, ny_pad, r_pl);
+    else
+      detail::extract_div_post_core<IsFirst, 0>(
+          cut, dt, nt, drho, nx_loc, ny, nz, x0, bx, ny_pad, r_pl);
+  };
   if (is_first != 0)
-    detail::pw_extract_r3d_strip_div_post_impl<true>(
-        cut, dt, nt, drho, nx_loc, ny, nz, x0, bx, ny_pad, r_pl);
+    dispatch(std::true_type{});
   else
-    detail::pw_extract_r3d_strip_div_post_impl<false>(
-        cut, dt, nt, drho, nx_loc, ny, nz, x0, bx, ny_pad, r_pl);
+    dispatch(std::false_type{});
 }
 
 inline void pw_scatter_r3d_strip_grad_norm(
@@ -792,14 +422,21 @@ inline void pw_scatter_r3d_strip_grad_norm(
     double *__restrict__ ty, double *__restrict__ tz) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
+  auto dispatch = [&](auto tag_tot) noexcept {
+    constexpr bool HasTot = decltype(tag_tot)::value;
+    if (bx == 8)
+      detail::scatter_grad_norm_core<HasTot, 8>(r_pl, nx_loc, ny, nz, x0, 8,
+                                                ny_pad, dz, dx, dy, norm_drho,
+                                                tx, ty, tz);
+    else
+      detail::scatter_grad_norm_core<HasTot, 0>(r_pl, nx_loc, ny, nz, x0, bx,
+                                                ny_pad, dz, dx, dy, norm_drho,
+                                                tx, ty, tz);
+  };
   if (has_tot != 0)
-    detail::pw_scatter_r3d_strip_grad_norm_impl<true>(
-        r_pl, nx_loc, ny, nz, x0, bx, ny_pad, dz, dx, dy, norm_drho, tx, ty,
-        tz);
+    dispatch(std::true_type{});
   else
-    detail::pw_scatter_r3d_strip_grad_norm_impl<false>(
-        r_pl, nx_loc, ny, nz, x0, bx, ny_pad, dz, dx, dy, norm_drho, tx, ty,
-        tz);
+    dispatch(std::false_type{});
 }
 
 /* ============================================================================
@@ -812,73 +449,14 @@ inline void pw_extract_c3d_strip(const double *__restrict__ c3d, int64_t nx_loc,
                                  double *__restrict__ c_pl) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
-  const int64_t plane_d = 2 * nz * ny_pad;
-  const int64_t ny_nx = ny * nx_loc;
-  const int64_t nx2 = 2 * nx_loc;
-
-#if defined(__AVX512F__)
-  constexpr int64_t kW = 4;
-#elif defined(__AVX2__)
-  constexpr int64_t kW = 2;
-#else
-  constexpr int64_t kW = 1;
-#endif
-
-  const int64_t bx_vec_end = (kW > 1) ? (bx / kW) * kW : 0;
-  const int64_t ny_vec_end = (kW > 1) ? (ny / kW) * kW : 0;
-
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += kW) {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = 2 * (iz * ny_nx + x0 + b0);
-      const int64_t z_pl = 2 * iz * ny_pad;
-#if defined(__AVX512F__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 4) {
-        __m512d v0 = _mm512_loadu_pd(c3d + zb + (iy + 0) * nx2);
-        __m512d v1 = _mm512_loadu_pd(c3d + zb + (iy + 1) * nx2);
-        __m512d v2 = _mm512_loadu_pd(c3d + zb + (iy + 2) * nx2);
-        __m512d v3 = _mm512_loadu_pd(c3d + zb + (iy + 3) * nx2);
-        detail::transpose_4x4_c128_zmm(v0, v1, v2, v3);
-        const int64_t off = z_pl + 2 * iy;
-        _mm512_storeu_pd(c_pl + (b0 + 0) * plane_d + off, v0);
-        _mm512_storeu_pd(c_pl + (b0 + 1) * plane_d + off, v1);
-        _mm512_storeu_pd(c_pl + (b0 + 2) * plane_d + off, v2);
-        _mm512_storeu_pd(c_pl + (b0 + 3) * plane_d + off, v3);
-      }
-#elif defined(__AVX2__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 2) {
-        __m256d v0 = _mm256_loadu_pd(c3d + zb + (iy + 0) * nx2);
-        __m256d v1 = _mm256_loadu_pd(c3d + zb + (iy + 1) * nx2);
-        detail::transpose_2x2_c128_ymm(v0, v1);
-        const int64_t off = z_pl + 2 * iy;
-        _mm256_storeu_pd(c_pl + (b0 + 0) * plane_d + off, v0);
-        _mm256_storeu_pd(c_pl + (b0 + 1) * plane_d + off, v1);
-      }
-#endif
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx2;
-        const int64_t off = z_pl + 2 * iy;
-        for (int64_t k = 0; k < kW; ++k) {
-          const int64_t doff = (b0 + k) * plane_d + off;
-          c_pl[doff + 0] = c3d[roff + 2 * k + 0];
-          c_pl[doff + 1] = c3d[roff + 2 * k + 1];
-        }
-      }
-    }
-  }
-
-  for (int64_t iz = 0; iz < nz; ++iz) {
-    const int64_t zb = 2 * (iz * ny_nx + x0);
-    const int64_t z_pl = 2 * iz * ny_pad;
-    for (int64_t iy = 0; iy < ny; ++iy) {
-      const int64_t roff = zb + iy * nx2;
-      const int64_t off = z_pl + 2 * iy;
-      for (int64_t b = bx_vec_end; b < bx; ++b) {
-        const int64_t doff = b * plane_d + off;
-        c_pl[doff + 0] = c3d[roff + 2 * b + 0];
-        c_pl[doff + 1] = c3d[roff + 2 * b + 1];
-      }
-    }
-  }
+  if (bx == 4)
+    detail::pair_fw_core<true, false, 4>(c3d, nullptr, nullptr, nullptr, 0.0,
+                                         0.0, nx_loc, ny, nz, x0, 4, ny_pad,
+                                         c_pl);
+  else
+    detail::pair_fw_core<true, false, 0>(c3d, nullptr, nullptr, nullptr, 0.0,
+                                         0.0, nx_loc, ny, nz, x0, bx, ny_pad,
+                                         c_pl);
 }
 
 inline void pw_scatter_c3d_strip(const double *__restrict__ c_pl,
@@ -887,73 +465,12 @@ inline void pw_scatter_c3d_strip(const double *__restrict__ c_pl,
                                  double *__restrict__ c3d) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
-  const int64_t plane_d = 2 * nz * ny_pad;
-  const int64_t ny_nx = ny * nx_loc;
-  const int64_t nx2 = 2 * nx_loc;
-
-#if defined(__AVX512F__)
-  constexpr int64_t kW = 4;
-#elif defined(__AVX2__)
-  constexpr int64_t kW = 2;
-#else
-  constexpr int64_t kW = 1;
-#endif
-
-  const int64_t bx_vec_end = (kW > 1) ? (bx / kW) * kW : 0;
-  const int64_t ny_vec_end = (kW > 1) ? (ny / kW) * kW : 0;
-
-  for (int64_t b0 = 0; b0 < bx_vec_end; b0 += kW) {
-    for (int64_t iz = 0; iz < nz; ++iz) {
-      const int64_t zb = 2 * (iz * ny_nx + x0 + b0);
-      const int64_t z_pl = 2 * iz * ny_pad;
-#if defined(__AVX512F__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 4) {
-        const int64_t off = z_pl + 2 * iy;
-        __m512d v0 = _mm512_loadu_pd(c_pl + (b0 + 0) * plane_d + off);
-        __m512d v1 = _mm512_loadu_pd(c_pl + (b0 + 1) * plane_d + off);
-        __m512d v2 = _mm512_loadu_pd(c_pl + (b0 + 2) * plane_d + off);
-        __m512d v3 = _mm512_loadu_pd(c_pl + (b0 + 3) * plane_d + off);
-        detail::transpose_4x4_c128_zmm(v0, v1, v2, v3);
-        _mm512_storeu_pd(c3d + zb + (iy + 0) * nx2, v0);
-        _mm512_storeu_pd(c3d + zb + (iy + 1) * nx2, v1);
-        _mm512_storeu_pd(c3d + zb + (iy + 2) * nx2, v2);
-        _mm512_storeu_pd(c3d + zb + (iy + 3) * nx2, v3);
-      }
-#elif defined(__AVX2__)
-      for (int64_t iy = 0; iy < ny_vec_end; iy += 2) {
-        const int64_t off = z_pl + 2 * iy;
-        __m256d v0 = _mm256_loadu_pd(c_pl + (b0 + 0) * plane_d + off);
-        __m256d v1 = _mm256_loadu_pd(c_pl + (b0 + 1) * plane_d + off);
-        detail::transpose_2x2_c128_ymm(v0, v1);
-        _mm256_storeu_pd(c3d + zb + (iy + 0) * nx2, v0);
-        _mm256_storeu_pd(c3d + zb + (iy + 1) * nx2, v1);
-      }
-#endif
-      for (int64_t iy = ny_vec_end; iy < ny; ++iy) {
-        const int64_t roff = zb + iy * nx2;
-        const int64_t off = z_pl + 2 * iy;
-        for (int64_t k = 0; k < kW; ++k) {
-          const int64_t soff = (b0 + k) * plane_d + off;
-          c3d[roff + 2 * k + 0] = c_pl[soff + 0];
-          c3d[roff + 2 * k + 1] = c_pl[soff + 1];
-        }
-      }
-    }
-  }
-
-  for (int64_t iz = 0; iz < nz; ++iz) {
-    const int64_t zb = 2 * (iz * ny_nx + x0);
-    const int64_t z_pl = 2 * iz * ny_pad;
-    for (int64_t iy = 0; iy < ny; ++iy) {
-      const int64_t roff = zb + iy * nx2;
-      const int64_t off = z_pl + 2 * iy;
-      for (int64_t b = bx_vec_end; b < bx; ++b) {
-        const int64_t soff = b * plane_d + off;
-        c3d[roff + 2 * b + 0] = c_pl[soff + 0];
-        c3d[roff + 2 * b + 1] = c_pl[soff + 1];
-      }
-    }
-  }
+  if (bx == 4)
+    detail::pair_bw_core<true, false, 4>(c_pl, nx_loc, ny, nz, x0, 4, ny_pad,
+                                         c3d, nullptr);
+  else
+    detail::pair_bw_core<true, false, 0>(c_pl, nx_loc, ny, nz, x0, bx, ny_pad,
+                                         c3d, nullptr);
 }
 
 /* ============================================================================
@@ -966,23 +483,14 @@ inline void pw_pair_yz_fw_strip(const double *__restrict__ a,
                                 int64_t nz, int64_t x0, int64_t bx,
                                 int64_t ny_pad,
                                 double *__restrict__ c_pl) noexcept {
-#if defined(__AVX512F__)
-  const __m256d vsa = _mm256_set1_pd(sa);
-  const __m256d vsb = _mm256_set1_pd(sb);
-  auto vec_fn = [&](int64_t r, __m256d &va, __m256d &vb) noexcept {
-    va = _mm256_mul_pd(_mm256_loadu_pd(a + r), vsa);
-    vb = _mm256_mul_pd(_mm256_loadu_pd(b + r), vsb);
-  };
-#else
-  struct DummyVecFn {};
-  DummyVecFn vec_fn{};
-#endif
-  auto scalar_fn = [&](int64_t r, double &re, double &im) noexcept {
-    re = a[r] * sa;
-    im = b[r] * sb;
-  };
-  detail::pair_yz_fw_strip_impl(nx_loc, ny, nz, x0, bx, ny_pad, c_pl, vec_fn,
-                                scalar_fn);
+  if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
+    return;
+  if (bx == 4)
+    detail::pair_fw_core<false, false, 4>(a, b, nullptr, nullptr, sa, sb,
+                                          nx_loc, ny, nz, x0, 4, ny_pad, c_pl);
+  else
+    detail::pair_fw_core<false, false, 0>(a, b, nullptr, nullptr, sa, sb,
+                                          nx_loc, ny, nz, x0, bx, ny_pad, c_pl);
 }
 
 inline void pw_pair_scaled_yz_fw_strip(
@@ -990,25 +498,14 @@ inline void pw_pair_scaled_yz_fw_strip(
     const double *__restrict__ scale_a, const double *__restrict__ scale_b,
     double sa, double sb, int64_t nx_loc, int64_t ny, int64_t nz, int64_t x0,
     int64_t bx, int64_t ny_pad, double *__restrict__ c_pl) noexcept {
-#if defined(__AVX512F__)
-  const __m256d vsa = _mm256_set1_pd(sa);
-  const __m256d vsb = _mm256_set1_pd(sb);
-  auto vec_fn = [&](int64_t r, __m256d &va, __m256d &vb) noexcept {
-    va = _mm256_mul_pd(
-        vsa, _mm256_mul_pd(_mm256_loadu_pd(scale_a + r), _mm256_loadu_pd(a + r)));
-    vb = _mm256_mul_pd(
-        vsb, _mm256_mul_pd(_mm256_loadu_pd(scale_b + r), _mm256_loadu_pd(b + r)));
-  };
-#else
-  struct DummyVecFn {};
-  DummyVecFn vec_fn{};
-#endif
-  auto scalar_fn = [&](int64_t r, double &re, double &im) noexcept {
-    re = sa * (scale_a[r] * a[r]);
-    im = sb * (scale_b[r] * b[r]);
-  };
-  detail::pair_yz_fw_strip_impl(nx_loc, ny, nz, x0, bx, ny_pad, c_pl, vec_fn,
-                                scalar_fn);
+  if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
+    return;
+  if (bx == 4)
+    detail::pair_fw_core<false, true, 4>(a, b, scale_a, scale_b, sa, sb, nx_loc,
+                                         ny, nz, x0, 4, ny_pad, c_pl);
+  else
+    detail::pair_fw_core<false, true, 0>(a, b, scale_a, scale_b, sa, sb, nx_loc,
+                                         ny, nz, x0, bx, ny_pad, c_pl);
 }
 
 inline void pw_xc_div_post_yz_fw_strip(
@@ -1049,12 +546,21 @@ inline void pw_pair_yz_bw_strip(const double *__restrict__ c_pl, int64_t nx_loc,
                                 double *__restrict__ out_b) noexcept {
   if (nx_loc <= 0 || ny <= 0 || nz <= 0 || bx <= 0)
     return;
-  if (add_mode != 0)
-    detail::pw_pair_yz_bw_strip_impl<true>(c_pl, nx_loc, ny, nz, x0, bx, ny_pad,
+  if (add_mode != 0) {
+    if (bx == 4)
+      detail::pair_bw_core<false, true, 4>(c_pl, nx_loc, ny, nz, x0, 4, ny_pad,
                                            out_a, out_b);
-  else
-    detail::pw_pair_yz_bw_strip_impl<false>(c_pl, nx_loc, ny, nz, x0, bx,
+    else
+      detail::pair_bw_core<false, true, 0>(c_pl, nx_loc, ny, nz, x0, bx, ny_pad,
+                                           out_a, out_b);
+  } else {
+    if (bx == 4)
+      detail::pair_bw_core<false, false, 4>(c_pl, nx_loc, ny, nz, x0, 4, ny_pad,
+                                            out_a, out_b);
+    else
+      detail::pair_bw_core<false, false, 0>(c_pl, nx_loc, ny, nz, x0, bx,
                                             ny_pad, out_a, out_b);
+  }
 }
 
 } // namespace cp2k::pw
