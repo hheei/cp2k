@@ -48,8 +48,6 @@ MODULE xc_util
       xc_rho_nn50, xc_rho_no_smooth, xc_rho_spline2_smooth, xc_rho_spline3_smooth
 #include "../base/base_uses.f90"
 
-!$ USE OMP_LIB, ONLY: omp_get_num_threads, omp_get_thread_num
-
    IMPLICIT NONE
 
    PRIVATE
@@ -63,7 +61,7 @@ MODULE xc_util
 
    INTERFACE
       SUBROUTINE cp2k_pack_r2c_pair_dp(n, a, b, sa, sb, dst) &
-         BIND(C, name="pw_pack_pair")
+         BIND(C, name="cp2k_pw_pack_pair_dp")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b
@@ -72,7 +70,7 @@ MODULE xc_util
             INTENT(OUT)                                     :: dst
       END SUBROUTINE cp2k_pack_r2c_pair_dp
       SUBROUTINE cp2k_pack_r2c_pair_scaled_dp(n, a, b, scale_a, scale_b, sa, sb, dst) &
-         BIND(C, name="pw_pack_pair_scaled")
+         BIND(C, name="cp2k_pw_pack_pair_scaled_dp")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b, scale_a, scale_b
@@ -81,7 +79,7 @@ MODULE xc_util
             INTENT(OUT)                                     :: dst
       END SUBROUTINE cp2k_pack_r2c_pair_scaled_dp
       SUBROUTINE cp2k_unpack_c2r_pair_dp(n, src, a, b, add_mode) &
-         BIND(C, name="pw_unpack_pair")
+         BIND(C, name="cp2k_pw_unpack_pair_dp")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
@@ -90,7 +88,7 @@ MODULE xc_util
          INTEGER(KIND=C_INT), VALUE                         :: add_mode
       END SUBROUTINE cp2k_unpack_c2r_pair_dp
       SUBROUTINE cp2k_ig_mul_ortho_dp(ng, g_nyq, z_in, z_out, accum) &
-         BIND(C, name="pw_ig_mul_ortho")
+         BIND(C, name="cp2k_pw_ig_mul_ortho_dp")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: ng
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: g_nyq
@@ -203,26 +201,8 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: sa, sb
       COMPLEX(KIND=dp), DIMENSION(n), INTENT(OUT)        :: c
 
-      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
-      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, pos, seg, tid
-
       IF (n <= 0_int_8) RETURN
-!$OMP PARALLEL DEFAULT(NONE) SHARED(n, a, b, sa, sb, c) PRIVATE(tid, nth, chunk, i0, i1, pos, seg)
-      tid = 0_int_8
-      nth = 1_int_8
-!$    tid = INT(omp_get_thread_num(), KIND=int_8)
-!$    nth = INT(omp_get_num_threads(), KIND=int_8)
-      chunk = (n + nth - 1_int_8)/nth
-      i0 = tid*chunk + 1_int_8
-      i1 = MIN(n, i0 + chunk - 1_int_8)
-      pos = i0
-      DO WHILE (pos <= i1)
-         seg = MIN(max_chunk, i1 - pos + 1_int_8)
-         CALL cp2k_pack_r2c_pair_dp(INT(seg, KIND=C_INT64_T), &
-                                    a(pos), b(pos), sa, sb, c(pos))
-         pos = pos + seg
-      END DO
-!$OMP END PARALLEL
+      CALL cp2k_pack_r2c_pair_dp(INT(n, KIND=C_INT64_T), a, b, sa, sb, c)
    END SUBROUTINE xc_pack_r2c_pair
 
 ! **************************************************************************************************
@@ -242,28 +222,8 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: sa, sb
       COMPLEX(KIND=dp), DIMENSION(n), INTENT(OUT)        :: c
 
-      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
-      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, pos, seg, tid
-
       IF (n <= 0_int_8) RETURN
-!$OMP PARALLEL DEFAULT(NONE) SHARED(n, a, b, scale_a, scale_b, sa, sb, c) &
-!$OMP PRIVATE(tid, nth, chunk, i0, i1, pos, seg)
-      tid = 0_int_8
-      nth = 1_int_8
-!$    tid = INT(omp_get_thread_num(), KIND=int_8)
-!$    nth = INT(omp_get_num_threads(), KIND=int_8)
-      chunk = (n + nth - 1_int_8)/nth
-      i0 = tid*chunk + 1_int_8
-      i1 = MIN(n, i0 + chunk - 1_int_8)
-      pos = i0
-      DO WHILE (pos <= i1)
-         seg = MIN(max_chunk, i1 - pos + 1_int_8)
-         CALL cp2k_pack_r2c_pair_scaled_dp(INT(seg, KIND=C_INT64_T), &
-                                           a(pos), b(pos), scale_a(pos), scale_b(pos), &
-                                           sa, sb, c(pos))
-         pos = pos + seg
-      END DO
-!$OMP END PARALLEL
+      CALL cp2k_pack_r2c_pair_scaled_dp(INT(n, KIND=C_INT64_T), a, b, scale_a, scale_b, sa, sb, c)
    END SUBROUTINE xc_pack_r2c_pair_scaled
 
 ! **************************************************************************************************
@@ -280,28 +240,8 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(n), INTENT(INOUT)         :: a, b
       LOGICAL, INTENT(IN)                                :: add_mode
 
-      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
-      INTEGER(KIND=C_INT)                                :: imode
-      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, pos, seg, tid
-
       IF (n <= 0_int_8) RETURN
-      imode = MERGE(1_C_INT, 0_C_INT, add_mode)
-!$OMP PARALLEL DEFAULT(NONE) SHARED(n, c, a, b, imode) PRIVATE(tid, nth, chunk, i0, i1, pos, seg)
-      tid = 0_int_8
-      nth = 1_int_8
-!$    tid = INT(omp_get_thread_num(), KIND=int_8)
-!$    nth = INT(omp_get_num_threads(), KIND=int_8)
-      chunk = (n + nth - 1_int_8)/nth
-      i0 = tid*chunk + 1_int_8
-      i1 = MIN(n, i0 + chunk - 1_int_8)
-      pos = i0
-      DO WHILE (pos <= i1)
-         seg = MIN(max_chunk, i1 - pos + 1_int_8)
-         CALL cp2k_unpack_c2r_pair_dp(INT(seg, KIND=C_INT64_T), &
-                                      c(pos), a(pos), b(pos), imode)
-         pos = pos + seg
-      END DO
-!$OMP END PARALLEL
+      CALL cp2k_unpack_c2r_pair_dp(INT(n, KIND=C_INT64_T), c, a, b, MERGE(1_C_INT, 0_C_INT, add_mode))
    END SUBROUTINE xc_unpack_c2r_pair
 
 ! **************************************************************************************************
@@ -319,30 +259,9 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(ng), INTENT(INOUT)     :: z_out
       LOGICAL, INTENT(IN)                                :: accum
 
-      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
-      INTEGER(KIND=C_INT)                                :: iaccum
-      INTEGER(KIND=int_8)                                :: chunk, i0, i1, ng8, nth, pos, seg, tid
-
       IF (ng <= 0) RETURN
-      ng8 = INT(ng, KIND=int_8)
-      iaccum = MERGE(1_C_INT, 0_C_INT, accum)
-!$OMP PARALLEL DEFAULT(NONE) SHARED(ng8, g_nyq_dir, z_in, z_out, iaccum) &
-!$OMP PRIVATE(tid, nth, chunk, i0, i1, pos, seg)
-      tid = 0_int_8
-      nth = 1_int_8
-!$    tid = INT(omp_get_thread_num(), KIND=int_8)
-!$    nth = INT(omp_get_num_threads(), KIND=int_8)
-      chunk = (ng8 + nth - 1_int_8)/nth
-      i0 = tid*chunk + 1_int_8
-      i1 = MIN(ng8, i0 + chunk - 1_int_8)
-      pos = i0
-      DO WHILE (pos <= i1)
-         seg = MIN(max_chunk, i1 - pos + 1_int_8)
-         CALL cp2k_ig_mul_ortho_dp(INT(seg, KIND=C_INT64_T), &
-                                   g_nyq_dir(pos), z_in(pos), z_out(pos), iaccum)
-         pos = pos + seg
-      END DO
-!$OMP END PARALLEL
+      CALL cp2k_ig_mul_ortho_dp(INT(ng, KIND=C_INT64_T), g_nyq_dir, z_in, z_out, &
+                                MERGE(1_C_INT, 0_C_INT, accum))
    END SUBROUTINE xc_ig_mul_ortho_cached
 
 ! **************************************************************************************************

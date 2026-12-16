@@ -384,7 +384,7 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
         if (!ring_dense_matmul(part, T_loc.data(), X_loc.data(),
                                tmp2_loc.data(), ring_buf))
           return 0;
-        mlir_axpy(loc_elems, 2.0, X_loc.data(), -1.0, tmp2_loc.data());
+        ot_axpy(loc_elems, 2.0, X_loc.data(), -1.0, tmp2_loc.data());
 
         /* Algebraic submultiplicativity certification for single-step loose
          * tol:

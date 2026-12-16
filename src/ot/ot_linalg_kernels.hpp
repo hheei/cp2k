@@ -20,9 +20,6 @@
 
 #include "cp2k_mlir_kernels_abi.h"
 
-static_assert(CP2K_MLIR_TILE == 64);
-static_assert(CP2K_MLIR_OT_DIIS_MAX_M == 7);
-
 extern "C" {
 /* Fortran-ABI BLAS / LAPACK */
 void dgemm_(const char *transa, const char *transb, const int *m, const int *n,
@@ -71,6 +68,14 @@ inline double reduce_acc64(const double acc[64]) noexcept {
   return s;
 }
 
+/* Halving-tree sum of 8 lanes: ((a0+a4)+(a2+a6))+((a1+a5)+(a3+a7)). */
+inline double reduce_acc8(const double acc[8]) noexcept {
+  double s4[4];
+  for (int k = 0; k < 4; ++k)
+    s4[k] = acc[k] + acc[k + 4];
+  return (s4[0] + s4[2]) + (s4[1] + s4[3]);
+}
+
 inline double local_dot(size_t n, const double *a, const double *b) noexcept {
   double s = 0.0;
 #pragma omp parallel for reduction(+ : s) schedule(static) if (n >= 16384)
@@ -79,129 +84,182 @@ inline double local_dot(size_t n, const double *a, const double *b) noexcept {
   return s;
 }
 
-inline double mlir_scale_dot(size_t n, const double *gx, const double *y_in,
-                             double alpha, double *y_out) {
+/*----------------------------------------------------------------------------*/
+/* Portable FP64 streaming kernels (auto-vectorized; no MLIR payload).        */
+/* Dot partials use 8 FMA lane accumulators + a fixed halving tree, then an   */
+/* FMA scalar tail, so results are deterministic for a fixed thread count.    */
+/* `y_in`/`y_out` (and `d_in`/`d_out`) may alias exactly (in-place update):   */
+/* each 8-lane block is loaded before it is stored.                           */
+/*----------------------------------------------------------------------------*/
+
+/* y_out = alpha*y_in; returns sum(g*y_in). */
+inline double scale_dot_range(int64_t n, const double *g, const double *y_in,
+                              double alpha, double *y_out) noexcept {
+  alignas(64) double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  const int64_t n8 = n & ~int64_t{7};
+  for (int64_t i = 0; i < n8; i += 8) {
+    double gv[8], yv[8];
+    for (int l = 0; l < 8; ++l) {
+      gv[l] = g[i + l];
+      yv[l] = y_in[i + l];
+    }
+    for (int l = 0; l < 8; ++l) {
+      acc[l] = std::fma(gv[l], yv[l], acc[l]);
+      y_out[i + l] = alpha * yv[l];
+    }
+  }
+  double t = reduce_acc8(acc);
+  for (int64_t i = n8; i < n; ++i) {
+    const double yv = y_in[i];
+    t = std::fma(g[i], yv, t);
+    y_out[i] = alpha * yv;
+  }
+  return t;
+}
+
+/* d_out = beta*d_in - g; returns sum(g*d_out). */
+inline double cg_update_dot_range(int64_t n, const double *g,
+                                  const double *d_in, double beta,
+                                  double *d_out) noexcept {
+  alignas(64) double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  const int64_t n8 = n & ~int64_t{7};
+  for (int64_t i = 0; i < n8; i += 8) {
+    double gv[8], nd[8];
+    for (int l = 0; l < 8; ++l) {
+      gv[l] = g[i + l];
+      nd[l] = std::fma(beta, d_in[i + l], -gv[l]);
+    }
+    for (int l = 0; l < 8; ++l) {
+      d_out[i + l] = nd[l];
+      acc[l] = std::fma(gv[l], nd[l], acc[l]);
+    }
+  }
+  double t = reduce_acc8(acc);
+  for (int64_t i = n8; i < n; ++i) {
+    const double nd = std::fma(beta, d_in[i], -g[i]);
+    d_out[i] = nd;
+    t = std::fma(g[i], nd, t);
+  }
+  return t;
+}
+
+inline double ot_scale_dot(size_t n, const double *gx, const double *y_in,
+                           double alpha, double *y_out) {
   double total = 0.0;
 #pragma omp parallel reduction(+ : total) if (n >= 16384)
   {
     int64_t lo = 0, hi = 0;
     cp2k::hpc::omp_chunk_bounds(static_cast<int64_t>(n), lo, hi);
     if (hi > lo)
-      total += linalg_scale_dot(hi - lo, gx + lo, y_in + lo, alpha, y_out + lo);
+      total += scale_dot_range(hi - lo, gx + lo, y_in + lo, alpha, y_out + lo);
   }
   return total;
 }
 
-inline double mlir_cg_dx_dot(size_t n, const double *gx, double *dx,
-                             double beta) {
+inline double ot_cg_dx_dot(size_t n, const double *gx, double *dx,
+                           double beta) {
   double total = 0.0;
 #pragma omp parallel reduction(+ : total) if (n >= 16384)
   {
     int64_t lo = 0, hi = 0;
     cp2k::hpc::omp_chunk_bounds(static_cast<int64_t>(n), lo, hi);
     if (hi > lo)
-      total += linalg_cg_update_dot(hi - lo, gx + lo, dx + lo, beta, dx + lo);
+      total += cg_update_dot_range(hi - lo, gx + lo, dx + lo, beta, dx + lo);
   }
   return total;
 }
 
-inline void mlir_axpy(size_t n, double alpha, double *y, double beta,
-                      const double *x) {
+/* y = alpha*y + beta*x (x and y must not overlap). */
+inline void ot_axpy(size_t n, double alpha, double *y, double beta,
+                    const double *x) {
 #pragma omp parallel if (n >= 16384)
   {
     int64_t lo = 0, hi = 0;
     cp2k::hpc::omp_chunk_bounds(static_cast<int64_t>(n), lo, hi);
-    if (hi > lo)
-      linalg_axpby(hi - lo, x + lo, alpha, beta, y + lo);
+    const double *__restrict__ xs = x;
+    double *__restrict__ ys = y;
+    for (int64_t i = lo; i < hi; ++i)
+      ys[i] = std::fma(alpha, ys[i], beta * xs[i]);
   }
 }
 
-inline void mlir_diag_combine_b(size_t n, const double *ox,
-                                const double *sinp_b, const double *oc,
-                                const double *cosp_b, double *out) {
+/* out = ox*sinp_b + oc*cosp_b (out must not overlap the inputs). */
+inline void ot_diag_combine_b(size_t n, const double *ox, const double *sinp_b,
+                              const double *oc, const double *cosp_b,
+                              double *out) {
 #pragma omp parallel if (n >= 16384)
   {
     int64_t lo = 0, hi = 0;
     cp2k::hpc::omp_chunk_bounds(static_cast<int64_t>(n), lo, hi);
-    if (hi > lo)
-      linalg_hadamard_sum2(hi - lo, ox + lo, sinp_b + lo, oc + lo, cosp_b + lo,
-                           out + lo);
+    const double *__restrict__ a = ox;
+    const double *__restrict__ b = sinp_b;
+    const double *__restrict__ c = oc;
+    const double *__restrict__ d = cosp_b;
+    double *__restrict__ o = out;
+    for (int64_t i = lo; i < hi; ++i)
+      o[i] = std::fma(a[i], b[i], c[i] * d[i]);
   }
 }
 
-inline double mlir_diis_comb_dot(size_t n, int m, const double *const *he,
+/* One 64-wide DIIS tile: x_out = sum_r c_r*(he_r + hx_r); acc += x_out*gx.
+ * Term order: fma(c0, s0, c1*s1), then fma(c_r, s_r, x) for r >= 2. */
+inline void diis_comb_dot_tile64(int m, const double *const *he,
                                  const double *const *hx, const double *c,
-                                 const double *gx, double *x_out) {
+                                 const double *__restrict__ gx,
+                                 double *__restrict__ x_out, size_t o,
+                                 double *__restrict__ acc) noexcept {
+  alignas(64) double xv[64];
+  {
+    const double *__restrict__ e0 = he[0] + o;
+    const double *__restrict__ x0 = hx[0] + o;
+    if (m >= 2) {
+      const double *__restrict__ e1 = he[1] + o;
+      const double *__restrict__ x1 = hx[1] + o;
+      for (int l = 0; l < 64; ++l)
+        xv[l] = std::fma(c[0], e0[l] + x0[l], c[1] * (e1[l] + x1[l]));
+    } else {
+      for (int l = 0; l < 64; ++l)
+        xv[l] = c[0] * (e0[l] + x0[l]);
+    }
+  }
+  for (int r = 2; r < m; ++r) {
+    const double *__restrict__ er = he[r] + o;
+    const double *__restrict__ xr = hx[r] + o;
+    const double cr = c[r];
+    for (int l = 0; l < 64; ++l)
+      xv[l] = std::fma(cr, er[l] + xr[l], xv[l]);
+  }
+  for (int l = 0; l < 64; ++l) {
+    x_out[o + l] = xv[l];
+    acc[l] = std::fma(xv[l], gx[o + l], acc[l]);
+  }
+}
+
+/* x_out = sum_r c[r]*(he[r] + hx[r]); returns sum(x_out*gx). */
+inline double ot_diis_comb_dot(size_t n, int m, const double *const *he,
+                               const double *const *hx, const double *c,
+                               const double *gx, double *x_out) {
   const size_t n64 = n & ~static_cast<size_t>(63);
   double total = 0.0;
-  if (m >= 1 && m <= 7) {
+  if (m >= 1) {
 #pragma omp parallel reduction(+ : total) if (n >= 16384)
     {
       alignas(64) double acc[64] = {0.0};
       int64_t t0 = 0, t1 = 0;
       const int64_t ntiles = static_cast<int64_t>(n64 / 64);
       cp2k::hpc::omp_chunk_bounds(ntiles, t0, t1);
-      for (int64_t t = t0; t < t1; ++t) {
-        const size_t o = static_cast<size_t>(t) * 64;
-        switch (m) {
-        case 1:
-          ot_diis_comb_dot_m1_tile64(he[0] + o, hx[0] + o, c[0], gx + o,
-                                     x_out + o, acc);
-          break;
-        case 2:
-          ot_diis_comb_dot_m2_tile64(he[0] + o, hx[0] + o, he[1] + o, hx[1] + o,
-                                     c[0], c[1], gx + o, x_out + o, acc);
-          break;
-        case 3:
-          ot_diis_comb_dot_m3_tile64(he[0] + o, hx[0] + o, he[1] + o, hx[1] + o,
-                                     he[2] + o, hx[2] + o, c[0], c[1], c[2],
-                                     gx + o, x_out + o, acc);
-          break;
-        case 4:
-          ot_diis_comb_dot_m4_tile64(he[0] + o, hx[0] + o, he[1] + o, hx[1] + o,
-                                     he[2] + o, hx[2] + o, he[3] + o, hx[3] + o,
-                                     c[0], c[1], c[2], c[3], gx + o, x_out + o,
-                                     acc);
-          break;
-        case 5:
-          ot_diis_comb_dot_m5_tile64(he[0] + o, hx[0] + o, he[1] + o, hx[1] + o,
-                                     he[2] + o, hx[2] + o, he[3] + o, hx[3] + o,
-                                     he[4] + o, hx[4] + o, c[0], c[1], c[2],
-                                     c[3], c[4], gx + o, x_out + o, acc);
-          break;
-        case 6:
-          ot_diis_comb_dot_m6_tile64(
-              he[0] + o, hx[0] + o, he[1] + o, hx[1] + o, he[2] + o, hx[2] + o,
-              he[3] + o, hx[3] + o, he[4] + o, hx[4] + o, he[5] + o, hx[5] + o,
-              c[0], c[1], c[2], c[3], c[4], c[5], gx + o, x_out + o, acc);
-          break;
-        case 7:
-          ot_diis_comb_dot_m7_tile64(
-              he[0] + o, hx[0] + o, he[1] + o, hx[1] + o, he[2] + o, hx[2] + o,
-              he[3] + o, hx[3] + o, he[4] + o, hx[4] + o, he[5] + o, hx[5] + o,
-              he[6] + o, hx[6] + o, c[0], c[1], c[2], c[3], c[4], c[5], c[6],
-              gx + o, x_out + o, acc);
-          break;
-        }
-      }
+      for (int64_t t = t0; t < t1; ++t)
+        diis_comb_dot_tile64(m, he, hx, c, gx, x_out,
+                             static_cast<size_t>(t) * 64, acc);
       total += reduce_acc64(acc);
     }
-    for (size_t i = n64; i < n; ++i) {
-      double xv = 0.0;
-      for (int r = 0; r < m; ++r)
-        xv += c[r] * (he[r][i] + hx[r][i]);
-      x_out[i] = xv;
-      total += xv * gx[i];
-    }
-  } else {
-#pragma omp parallel for reduction(+ : total) schedule(static) if (n >= 16384)
-    for (size_t i = 0; i < n; ++i) {
-      double xv = 0.0;
-      for (int r = 0; r < m; ++r)
-        xv += c[r] * (he[r][i] + hx[r][i]);
-      x_out[i] = xv;
-      total += xv * gx[i];
-    }
+  }
+  for (size_t i = (m >= 1) ? n64 : 0; i < n; ++i) {
+    double xv = 0.0;
+    for (int r = 0; r < m; ++r)
+      xv += c[r] * (he[r][i] + hx[r][i]);
+    x_out[i] = xv;
+    total += xv * gx[i];
   }
   return total;
 }

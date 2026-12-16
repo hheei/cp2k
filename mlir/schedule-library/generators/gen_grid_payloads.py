@@ -449,7 +449,7 @@ def _emit_move_center_func(l: int, adjoint: bool) -> None:
         f"mlir_grid_move_center_l{l}_{'adj' if adjoint else 'fwd'}",
         [t_mat, t_mat, index(), f64(), f64(), f64()],
         [t_mat],
-        pattern="grid_masked_2d",
+        pattern="grid_masked",
     ) as (entry, (inp, out, m, dx, dy, dz)):
         consts = ConstPool(entry)
         slices = [extract_slice(inp, [r, 0], [1, m], t_row) for r in range(nc)]
@@ -560,7 +560,7 @@ def _emit_move_center_l4_cpu(adjoint: bool, vf: int) -> None:
         f"mlir_grid_move_center_l{l}_{'adj' if adjoint else 'fwd'}",
         [(t_mat, noalias_attr()), (t_mat, writable_noalias_attr()), index(), f64(), f64(), f64()],
         [t_mat],
-        pattern="grid_masked_red",
+        pattern="grid_masked",
     ) as (entry, (inp, out, m, dx, dy, dz)):
         consts = ConstPool(entry)
         c0 = consts.index(0)
@@ -611,7 +611,7 @@ def _emit_z2xy_func(lp: int, adjoint: bool) -> None:
     name = f"mlir_grid_cxy_to_cxyz_int_lp{lp}" if adjoint else f"mlir_grid_cxyz_to_cxy_col_lp{lp}"
     args = [t_pol, index(), index(), index(), t_cxy if adjoint else t_cxyz, t_cxyz if adjoint else t_cxy]
 
-    with emit_func(name, args, [t_cxyz if adjoint else t_cxy], pattern="grid_tri_static") as (entry, a):
+    with emit_func(name, args, [t_cxyz if adjoint else t_cxy], pattern="direct") as (entry, a):
         polz, k1_off, k2_off, pol_stride, src, dst = a
         consts = ConstPool(entry)
         pz1, pz2 = _extract_pol_pair(polz, k1_off, k2_off, _make_poffs(lp1, pol_stride, consts))
@@ -651,7 +651,7 @@ def _emit_col_gpu_func(lp: int) -> None:
     t_cxy, t1d, tdyn = tensor_t(lp1 * lp1 * 2), tensor_t(MAX_1D), tensor_t(DYN)
     args = [t_cxy, t1d, index(), index(), t1d, index(), t1d, t1d, t1d, t1d, index()]
 
-    with emit_func(f"mlir_grid_cxy_to_grid_col_lp{lp}", args, [t1d] * 4, pattern="grid_masked_1d") as (entry, a):
+    with emit_func(f"mlir_grid_cxy_to_grid_col_lp{lp}", args, [t1d] * 4, pattern="grid_masked") as (entry, a):
         cxy, poly, j1_off, j2_off, polx, pol_stride, g0, g1, g2, g3, n = a
         consts = ConstPool(entry)
         poffs = _make_poffs(lp1, pol_stride, consts)
@@ -688,7 +688,7 @@ def _emit_plane_col_func(lp: int, vf: int) -> None:
     tv, tdyn = tensor_t(vf), tensor_t(DYN)
     args = [(t_cxy, noalias_attr()), *_plane_common_args(t1d, ti32), (tg1d, writable_noalias_attr())]
 
-    with emit_func(f"mlir_grid_plane_col_lp{lp}", args, [tg1d], pattern="grid_plane_col") as (entry, a):
+    with emit_func(f"mlir_grid_plane_col_lp{lp}", args, [tg1d], pattern="grid_masked") as (entry, a):
         cxy, polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax, pol_stride, nx, p0_off, p1_off, grid = a
         consts = ConstPool(entry)
         poffs = _make_poffs(lp1, pol_stride, consts)
@@ -818,7 +818,7 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
     m_p, m_g, m_acc = map_proj(3, [0, 2]), map_proj(3, [1, 2]), map_id(3)
     m_p1d, m_g2d, m_acc2d = map_proj(2, [1]), map_id(2), map_id(2)
 
-    with emit_func(f"mlir_grid_plane_int_lp{lp}", args, [t_cxy], pattern="grid_masked_red") as (entry, a):
+    with emit_func(f"mlir_grid_plane_int_lp{lp}", args, [t_cxy], pattern="grid_masked") as (entry, a):
         polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax, pol_stride, nx, p0_off, p1_off, grid, cxy = a
         consts = ConstPool(entry)
         poffs = _make_poffs(lp1, pol_stride, consts)

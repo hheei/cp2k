@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "cp2k_mlir_kernels_abi.h"
+
 namespace cp2k::pw {
 
 #if defined(__FFTW3)
@@ -633,14 +635,14 @@ inline void apply_ray_ig(int32_t nx, int32_t ny, int32_t nz, int32_t dir0,
       const int32_t chunk = (nx - lx0 < kStrip) ? (nx - lx0) : kStrip;
       for (int32_t k = 0; k < chunk; ++k)
         gx_strip[k] = miller_g_eff(lx0 + k, nx, b_dir, nyq);
-      call_mlir_ig_vec(chunk, gx_strip, src + 2LL * lx0, scale, dst + 2LL * lx0,
-                       accum);
+      ig_mul<1>(chunk, gx_strip, scale, src + 2LL * lx0, dst + 2LL * lx0,
+                accum);
     }
   } else {
     const double gv =
         scale * ((dir0 == 1) ? miller_g_eff(ky0[ray], ny, b_dir, nyq)
                              : miller_g_eff(kz0[ray], nz, b_dir, nyq));
-    call_mlir_ig_const(nx, src, gv, dst, accum);
+    ig_mul<0>(nx, &gv, 1.0, src, dst, accum);
   }
 }
 
@@ -1039,14 +1041,13 @@ void ray_x_fw_store(PwPlan &p, double scale, bool use_half_mode) {
       p, rm.nr, rm.pr, sb_base,
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.fftw.x_fw_b8.get(), xa, xb);
-        call_mlir_scale_complex(kPwXChunk * nx,
-                                reinterpret_cast<const double *>(xb), scale,
-                                aux_d + 2LL * r0 * nx);
+        scale_dp(2LL * kPwXChunk * nx, reinterpret_cast<const double *>(xb),
+                 scale, aux_d + 2LL * r0 * nx);
       },
       [&](int64_t r0, fftw_complex *xa, fftw_complex *xb) {
         fftw_execute_dft(p.fftw.x_fw_b1.get(), xa, xb);
-        call_mlir_scale_complex(nx, reinterpret_cast<const double *>(xb), scale,
-                                aux_d + 2LL * r0 * nx);
+        scale_dp(2LL * nx, reinterpret_cast<const double *>(xb), scale,
+                 aux_d + 2LL * r0 * nx);
       });
 }
 

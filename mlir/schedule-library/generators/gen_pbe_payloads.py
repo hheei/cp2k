@@ -465,7 +465,7 @@ def _emit_pbe_dyn_wrapper(is_lsd: bool, need_deriv: bool) -> None:
     tile_fn = f"{dyn_name}_tile64"
     args = [index()] + ([i32()] if need_deriv else []) + [f64()] * 6 + [(m, na)] * n_in + [(m, wna)] * n_out
 
-    with emit_func(dyn_name, args, [], pattern="direct_vector") as (_, a):
+    with emit_func(dyn_name, args, [], pattern="direct") as (_, a):
         n = a[0]
         off = 2 if need_deriv else 1
         scalars = list(a[off : off + 6])

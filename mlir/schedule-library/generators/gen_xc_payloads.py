@@ -128,22 +128,6 @@ def _emit_post_div_pack_chunk64(has_tot: bool) -> None:
         func.ReturnOp([*fs, rc])
 
 
-def _emit_post_div_scale_rks_tile() -> None:
-    t, w = tensor_t(TILE), writable_attr()
-    with emit_func("xc_post_div_scale_rks_tile64", [t, t, f64(), (t, w), (t, w), (t, w)], [t, t, t], pattern="mem_producer_consumer") as (_, a):
-        dt, nt, cut, dx, dy, dz = a
-        ft = emit_generic_1d(
-            [dt, nt], [tensor.EmptyOp([TILE], f64()).result],
-            lambda vd, vn, _o: arith.DivFOp(arith.NegFOp(vd).result, arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, vn, cut).result, vn, cut).result).result,
-            role="mem_producer",
-        )[0]
-        func.ReturnOp(emit_generic_1d(
-            [ft], [dx, dy, dz],
-            lambda f, vx, vy, vz: [arith.MulFOp(v, f, fastmath=CONTRACT).result for v in (vx, vy, vz)],
-            role="mem_consumer",
-        ))
-
-
 def _emit_ig_mul_ortho_tile(accum: bool) -> None:
     t, t2, tc, tg = tensor_t(TILE), tensor_t(TILE * 2), tensor_t(TILE, 2), tensor_t(TILE * 3, elem=i32())
     na, wna = noalias_attr(), writable_noalias_attr()
@@ -165,99 +149,15 @@ def _emit_ig_mul_ortho_tile(accum: bool) -> None:
         func.ReturnOp([emit_interleave_2ch(re, im, z_out, c0, accum=accum)])
 
 
-def _emit_xc_vdw_rks_fxc_tile() -> None:
-    """RKS/total XC-vdW fused flux factor (in-place): dt /= max(nt, cut) (positive sign for -iG)."""
-    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
-    with emit_func("xc_vdw_rks_fxc_tile64", [(t, na), f64(), (t, wna)], [t], pattern="mem_producer_consumer") as (_, a):
-        nt, cut, dt = a
-        den = emit_generic_1d(
-            [nt], [tensor.EmptyOp([TILE], f64()).result],
-            lambda vn, _o: arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, vn, cut).result, vn, cut).result,
-            role="mem_producer",
-        )[0]
-        func.ReturnOp(emit_generic_1d(
-            [den], [dt],
-            lambda vm, vd: arith.DivFOp(vd, vm).result,
-            role="mem_consumer",
-        ))
-
-
-def _emit_xc_vdw_uks_flux_tile() -> None:
-    """UKS XC-vdW fused spin flux: dra *= da/max(na,cut), drb *= db/max(nb,cut) (positive sign for -iG)."""
-    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
-    args = [(t, na)] * 4 + [f64()] + [(t, wna)] * 6
-    with emit_func("xc_vdw_uks_flux_tile64", args, [t] * 6, pattern="mem_producer_consumer") as (_, a):
-        da, na_v, db, nb_v, cut = a[:5]
-        e = tensor.EmptyOp([TILE], f64()).result
-        fa, fb = emit_generic_1d(
-            [da, na_v, db, nb_v], [e, e],
-            lambda vda, vna, vdb, vnb, _o0, _o1: [
-                arith.DivFOp(vda, arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, vna, cut).result, vna, cut).result).result,
-                arith.DivFOp(vdb, arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, vnb, cut).result, vnb, cut).result).result,
-            ],
-            role="mem_producer",
-        )
-        func.ReturnOp(emit_generic_1d(
-            [fa, fb], a[5:],
-            lambda vfa, vfb, ax, ay, az, bx, by, bz: [
-                arith.MulFOp(ax, vfa, fastmath=CONTRACT).result,
-                arith.MulFOp(ay, vfa, fastmath=CONTRACT).result,
-                arith.MulFOp(az, vfa, fastmath=CONTRACT).result,
-                arith.MulFOp(bx, vfb, fastmath=CONTRACT).result,
-                arith.MulFOp(by, vfb, fastmath=CONTRACT).result,
-                arith.MulFOp(bz, vfb, fastmath=CONTRACT).result,
-            ],
-            role="mem_consumer",
-        ))
-
-
-def _emit_xc_vdw_fma_plane_tile() -> None:
-    """Fused plane flux combine: out = hpot * drho + flux."""
-    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
-    with emit_func("xc_vdw_fma_plane_tile64", [(t, na), (t, na), (t, na), (t, wna)], [t], pattern="mem_producer_consumer") as (_, a):
-        hpot, drho, flux, out = a
-        prod = emit_generic_1d(
-            [hpot, drho], [tensor.EmptyOp([TILE], f64()).result],
-            lambda vh, vd, _o: arith.MulFOp(vh, vd, fastmath=CONTRACT).result,
-            role="mem_producer",
-        )[0]
-        func.ReturnOp(emit_generic_1d(
-            [prod, flux], [out],
-            lambda vp, vf, _o: arith.AddFOp(vp, vf, fastmath=CONTRACT).result,
-            role="mem_consumer",
-        ))
-
-
 def _emit_cpu_dynamic_xc_gga_kernels(tw: int) -> None:
-    """Dynamic-length CPU XC GGA & XC-vdW pointwise kernels (`direct_vector`)."""
+    """Dynamic-length CPU XC GGA pointwise kernels (`direct`)."""
     m, m_i32 = memref_t(GRID_MAX_1D), memref_t(GRID_MAX_1D, elem=i32())
     na, wna = noalias_attr(), writable_noalias_attr()
 
     def _max_cut(v: ir.Value, cut: ir.Value) -> ir.Value:
         return arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, v, cut).result, v, cut).result
 
-    with emit_func("xc_vdw_rks_fxc", [index(), f64(), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, cut, nt, dt)):
-        emit_1d_vec_kernel(n, tw, lambda c, i: c.store(arith.DivFOp(c.load(dt, i), _max_cut(c.load(nt, i), c.splat(cut))).result, dt, i))
-        func.ReturnOp([])
-
-    with emit_func("xc_vdw_uks_flux", [index(), f64()] + [(m, na)] * 4 + [(m, wna)] * 6, [], pattern="direct_vector") as (_, a):
-        n, cut, da, na_, db, nb_, ax, ay, az, bx, by, bz = a
-        def _uks(c, i):
-            vc = c.splat(cut)
-            fa = arith.DivFOp(c.load(da, i), _max_cut(c.load(na_, i), vc)).result
-            fb = arith.DivFOp(c.load(db, i), _max_cut(c.load(nb_, i), vc)).result
-            for buf in (ax, ay, az):
-                c.store(arith.MulFOp(c.load(buf, i), fa).result, buf, i)
-            for buf in (bx, by, bz):
-                c.store(arith.MulFOp(c.load(buf, i), fb).result, buf, i)
-        emit_1d_vec_kernel(n, tw, _uks)
-        func.ReturnOp([])
-
-    with emit_func("xc_vdw_fma_plane", [index(), (m, na), (m, na), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, hpot, drho, flux, out)):
-        emit_1d_vec_kernel(n, tw, lambda c, i: c.store(arith.AddFOp(arith.MulFOp(c.load(hpot, i), c.load(drho, i), fastmath=CONTRACT).result, c.load(flux, i), fastmath=CONTRACT).result, out, i))
-        func.ReturnOp([])
-
-    with emit_func("xc_grad_norm_lsd", [index(), i32(), i32()] + [(m, na)] * 6 + [(m, wna)] * 6, [], pattern="direct_vector") as (_, a):
+    with emit_func("xc_grad_norm_lsd", [index(), i32(), i32()] + [(m, na)] * 6 + [(m, wna)] * 6, [], pattern="direct") as (_, a):
         n, has_nt_i, has_tot_i, ax, ay, az, bx, by, bz, na_o, nb_o, nt_o, tx, ty, tz = a
         c0_32 = c_int(0, i32())
         b_nt, b_tot = arith.CmpIOp(arith.CmpIPredicate.ne, has_nt_i, c0_32).result, arith.CmpIOp(arith.CmpIPredicate.ne, has_tot_i, c0_32).result
@@ -278,7 +178,7 @@ def _emit_cpu_dynamic_xc_gga_kernels(tw: int) -> None:
                 lambda: emit_if(b_tot, [], lambda: _lsd_case(False, True), lambda: _lsd_case(False, False)))
         func.ReturnOp([])
 
-    with emit_func("xc_grad_norm_rks", [index(), i32()] + [(m, na)] * 3 + [(m, wna)] * 4, [], pattern="direct_vector") as (_, (n, has_tot_i, dx, dy, dz, nt_o, tx, ty, tz)):
+    with emit_func("xc_grad_norm_rks", [index(), i32()] + [(m, na)] * 3 + [(m, wna)] * 4, [], pattern="direct") as (_, (n, has_tot_i, dx, dy, dz, nt_o, tx, ty, tz)):
         def _rks_case(want_tot: bool) -> None:
             def _body(c, i):
                 vx, vy, vz = c.load(dx, i), c.load(dy, i), c.load(dz, i)
@@ -290,7 +190,7 @@ def _emit_cpu_dynamic_xc_gga_kernels(tw: int) -> None:
         func.ReturnOp([])
 
     args = [index(), i32(), i32(), f64(), (m, wna), (m, na), (m, wna), (m, na), (m, wna), (m, na), (m, na), (m, na), (m, wna)]
-    with emit_func("xc_post_div_pack_lsd", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("xc_post_div_pack_lsd", args, [], pattern="direct") as (_, a):
         n, first_i, tot_i, cut, da, na_, db, nb_, dt, nt_, dra, drb, tmp_c = a
         c0_32 = c_int(0, i32())
         b_first, b_tot = arith.CmpIOp(arith.CmpIPredicate.ne, first_i, c0_32).result, arith.CmpIOp(arith.CmpIPredicate.ne, tot_i, c0_32).result
@@ -317,15 +217,7 @@ def _emit_cpu_dynamic_xc_gga_kernels(tw: int) -> None:
                 lambda: emit_if(b_tot, [], lambda: _pack_case(False, True), lambda: _pack_case(False, False)))
         func.ReturnOp([])
 
-    with emit_func("xc_post_div_scale_rks", [index(), f64(), (m, na), (m, na), (m, wna), (m, wna), (m, wna)], [], pattern="direct_vector") as (_, (n, cut, dt, nt_, dx, dy, dz)):
-        def _rks_sc(c, i):
-            ft = arith.DivFOp(arith.NegFOp(c.load(dt, i)).result, _max_cut(c.load(nt_, i), c.splat(cut))).result
-            for buf in (dx, dy, dz):
-                c.store(arith.MulFOp(c.load(buf, i), ft).result, buf, i)
-        emit_1d_vec_kernel(n, tw, _rks_sc)
-        func.ReturnOp([])
-
-    with emit_func("xc_ig_mul_ortho", [index(), i32(), f64(), i32(), (m_i32, na), (m, na), (m, wna), i32()], [], pattern="direct_vector") as (_, (ng, dir0, b_dir, nyq, g_hat, z_in, z_out, accum_i)):
+    with emit_func("xc_ig_mul_ortho", [index(), i32(), f64(), i32(), (m_i32, na), (m, na), (m, wna), i32()], [], pattern="direct") as (_, (ng, dir0, b_dir, nyq, g_hat, z_in, z_out, accum_i)):
         c3, d_idx, z0 = c_index(3), arith.IndexCastOp(index(), dir0).result, c_f64(0.0)
         def _run_ig(accum: bool) -> None:
             def _body(c, i):
@@ -362,12 +254,8 @@ def build_xc_gga_kernels(target: Optional[TargetSpec] = None) -> None:
         _emit_post_mul_pack_tile("xc_post_mul_pack_full_tile64", True)
         _emit_post_div_pack_chunk64(False)
         _emit_post_div_pack_chunk64(True)
-        _emit_post_div_scale_rks_tile()
         _emit_ig_mul_ortho_tile(False)
         _emit_ig_mul_ortho_tile(True)
-        _emit_xc_vdw_rks_fxc_tile()
-        _emit_xc_vdw_uks_flux_tile()
-        _emit_xc_vdw_fma_plane_tile()
 
 
 # ---------------------------------------------------------------------------
@@ -842,7 +730,7 @@ def _emit_cpu_dynamic_libxc_wrappers(target: Optional[TargetSpec] = None) -> Non
         )[0]
 
     # 1. xc_lda_c_pw_pol_dyn
-    with emit_func("xc_lda_c_pw_pol_dyn", [index(), (m, na), (m, wna), (m, wna), (mi8, wna)], [i32()], pattern="direct_vector") as (_, (n, rho, zk, vrho, edge)):
+    with emit_func("xc_lda_c_pw_pol_dyn", [index(), (m, na), (m, wna), (m, wna), (mi8, wna)], [i32()], pattern="direct") as (_, (n, rho, zk, vrho, edge)):
         c1, c2, f1, f_lo, f_hi, f_b = c_index(1), c_index(2), c_f64(1.0), c_f64(1e-15), c_f64(1e50), c_f64(1e-2)
         ra, rb, vra, vrb = [memref.AllocaOp(m64, [], []).result for _ in range(4)]
         def _scan(g, l):
@@ -862,7 +750,7 @@ def _emit_cpu_dynamic_libxc_wrappers(target: Optional[TargetSpec] = None) -> Non
         func.ReturnOp([_emit_libxc_driver(n, edge, scan_lane=_scan, run_tile=_run)])
 
     # 2. xc_lda_c_pw_unpol_dyn
-    with emit_func("xc_lda_c_pw_unpol_dyn", [index(), (m, na), (m, wna), (m, wna), (mi8, wna)], [i32()], pattern="direct_vector") as (_, (n, rho, zk, vrho, edge)):
+    with emit_func("xc_lda_c_pw_unpol_dyn", [index(), (m, na), (m, wna), (m, wna), (mi8, wna)], [i32()], pattern="direct") as (_, (n, rho, zk, vrho, edge)):
         f1, f_lo, f_hi = c_f64(1.0), c_f64(1e-15), c_f64(1e50)
         r_b = memref.AllocaOp(m64, [], []).result
         def _scan(g, l):
@@ -877,7 +765,7 @@ def _emit_cpu_dynamic_libxc_wrappers(target: Optional[TargetSpec] = None) -> Non
 
     # 3. xc_gga_x_optb86b_pol_dyn
     args = [index(), (m, na), (m, na), (m, wna), (m, wna), (m, wna), (mi8, wna)]
-    with emit_func("xc_gga_x_optb86b_pol_dyn", args, [i32()], pattern="direct_vector") as (_, (n, rho, sigma, zk, vrho, vsigma, edge)):
+    with emit_func("xc_gga_x_optb86b_pol_dyn", args, [i32()], pattern="direct") as (_, (n, rho, sigma, zk, vrho, vsigma, edge)):
         c1, c2, c3, z0, f1 = c_index(1), c_index(2), c_index(3), c_f64(0.0), c_f64(1.0)
         f_rlo, f_rhi, f_slo, f_shi, f_n300, f_p300, f_b = c_f64(1e-15), c_f64(1e50), c_f64(1e-38), c_f64(1e60), c_f64(-1e300), c_f64(1e300), c_f64(1e-2)
         ra, rb, saa, sbb, vra, vrb, vsa, vsb = [memref.AllocaOp(m64, [], []).result for _ in range(8)]
@@ -909,7 +797,7 @@ def _emit_cpu_dynamic_libxc_wrappers(target: Optional[TargetSpec] = None) -> Non
         func.ReturnOp([_emit_libxc_driver(n, edge, scan_lane=_scan, run_tile=_run)])
 
     # 4. xc_gga_x_optb86b_unpol_dyn
-    with emit_func("xc_gga_x_optb86b_unpol_dyn", args, [i32()], pattern="direct_vector") as (_, (n, rho, sigma, zk, vrho, vsigma, edge)):
+    with emit_func("xc_gga_x_optb86b_unpol_dyn", args, [i32()], pattern="direct") as (_, (n, rho, sigma, zk, vrho, vsigma, edge)):
         f1, f_rlo, f_rhi, f_slo, f_shi = c_f64(1.0), c_f64(2e-15), c_f64(1e50), c_f64(1e-40), c_f64(1e60)
         r_b, s_b = memref.AllocaOp(m64, [], []).result, memref.AllocaOp(m64, [], []).result
         e64 = memref.AllocaOp(m64_i8, [], []).result
@@ -926,7 +814,7 @@ def _emit_cpu_dynamic_libxc_wrappers(target: Optional[TargetSpec] = None) -> Non
 
     # 5. xc_fused_optb86b_pw92_unpol_dyn
     u_args = [index(), f64(), f64(), (m, na), (m, na), (m, na), (m, na), (m, wna), (m, wna), i32(), (m, wna), (m, wna), (m, wna), (m, wna), (mi8, wna)]
-    with emit_func("xc_fused_optb86b_pw92_unpol_dyn", u_args, [i32()], pattern="direct_vector") as (_, a):
+    with emit_func("xc_fused_optb86b_pw92_unpol_dyn", u_args, [i32()], pattern="direct") as (_, a):
         n, rho_cut, drho_cut, rho, drx, dry, drz, vxc, f_tot, want_tot, tot_x, tot_y, tot_z, e0_out, edge = a
         c0, c1, z0, f1 = c_index(0), c_index(1), c_f64(0.0), c_f64(1.0)
         f_rlo, f_rhi, f_slo, f_shi = c_f64(2e-15), c_f64(1e50), c_f64(1e-40), c_f64(1e60)
@@ -951,7 +839,7 @@ def _emit_cpu_dynamic_libxc_wrappers(target: Optional[TargetSpec] = None) -> Non
 
     # 6. xc_fused_optb86b_pw92_pol_dyn
     p_args = [index(), f64(), f64(), (m, na), (m, na)] + [(m, wna)] * 8 + [i32()] + [(m, wna)] * 4 + [(mi8, wna)]
-    with emit_func("xc_fused_optb86b_pw92_pol_dyn", p_args, [i32()], pattern="direct_vector") as (_, a):
+    with emit_func("xc_fused_optb86b_pw92_pol_dyn", p_args, [i32()], pattern="direct") as (_, a):
         n, rho_cut, drho_cut, rhoa, rhob, dra_x, dra_y, dra_z, drb_x, drb_y, drb_z, vxa, vxb, want_tot, tot_x, tot_y, tot_z, e0_out, edge = a
         c0, c1, i0_8, z0, f1, f_eps = c_index(0), c_index(1), c_int(0, i8()), c_f64(0.0), c_f64(1.0), c_f64(2.220446049250313e-12)
         exp_mask = c_int(0x7FF0000000000000, i64())

@@ -254,18 +254,39 @@ void cp2k_mlir_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,
   }
 }
 
-int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
-                                  int64_t nz_h, int64_t nray_loc,
-                                  int64_t nray_alloc, int64_t ray_off_loc,
-                                  int64_t nqs, int64_t nr_points, double dk,
-                                  const double *b2, double inv_N,
-                                  int32_t energy_only, const double *kernel,
-                                  const double *d2phi_dk2, double *thetas_h_ri,
-                                  double *e_acc_out) {
+size_t cp2k_mlir_vdw_energy_half_workspace_bytes(int64_t nx, int64_t nqs,
+                                                 int32_t nthreads) {
+  if (nx <= 0 || nqs != kPilotNqs || nthreads <= 0)
+    return 0;
+  /* Per thread: pair_in + pair_out, each max(l_half, 1) * 4 * nqs doubles. */
+  const size_t l_half = static_cast<size_t>(std::max<int64_t>((nx - 1) / 2, 1));
+  size_t elems = 0, bytes = 0;
+  if (__builtin_mul_overflow(l_half, 2U * 4U * static_cast<size_t>(nqs),
+                             &elems) ||
+      __builtin_mul_overflow(elems, static_cast<size_t>(nthreads), &elems) ||
+      __builtin_mul_overflow(elems, sizeof(double), &bytes))
+    return 0;
+  return bytes;
+}
+
+int32_t cp2k_mlir_vdw_energy_half(
+    int64_t nx, int64_t ny, int64_t nz, int64_t nz_h, int64_t nray_loc,
+    int64_t nray_alloc, int64_t ray_off_loc, int64_t nqs, int64_t nr_points,
+    double dk, const double *b2, double inv_N, int32_t energy_only,
+    const double *kernel, const double *d2phi_dk2, double *thetas_h_ri,
+    double *workspace, int64_t workspace_elems, double *e_acc_out) {
   constexpr int64_t kMaxKtabPacked = 65536;
   if (nqs != kPilotNqs || nr_points < 1 || nr_points >= kMaxKtabPacked ||
       nx <= 0 || ny <= 0 || nz <= 0 || nz_h <= 0 || nray_alloc < nray_loc)
     return 1;
+  /* Caller-owned workspace sized for the current OpenMP team; validated before
+   * thetas_h_ri is touched, so a failed call leaves every input unchanged. */
+  const int nthr = std::max(cp2k::hpc::omp_max_threads(), 1);
+  const size_t ws_bytes =
+      cp2k_mlir_vdw_energy_half_workspace_bytes(nx, nqs, nthr);
+  if (workspace == nullptr || ws_bytes == 0 || workspace_elems < 0 ||
+      static_cast<size_t>(workspace_elems) < ws_bytes / sizeof(double))
+    return 3;
   if (nray_loc <= 0) {
     *e_acc_out = 0.0;
     return 0;
@@ -290,18 +311,7 @@ int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
   const size_t k_plane = static_cast<size_t>(kPilotNqs) * kPilotNqs;
 
   const size_t pair_elems =
-      (l_half > 0) ? (static_cast<size_t>(l_half) * 4U * kPilotNqs) : 80U;
-  const int nthr = std::max(cp2k::hpc::omp_max_threads(), 1);
-  const size_t nthr_u = static_cast<size_t>(nthr);
-  if (pair_elems > (SIZE_MAX / sizeof(double)) / nthr_u)
-    return 3;
-  const size_t total_pair_elems = nthr_u * pair_elems;
-  cp2k::hpc::AlignedBuf<double> pair_in_all(cp2k::hpc::MemTag::VdwWorkspace),
-      pair_out_all(cp2k::hpc::MemTag::VdwWorkspace);
-  if (!pair_in_all.allocate(total_pair_elems))
-    return 3;
-  if (!energy_only && !pair_out_all.allocate(total_pair_elems))
-    return 3;
+      static_cast<size_t>(std::max<int64_t>(l_half, 1)) * 4U * kPilotNqs;
 
   double e_acc = 0.0;
   int32_t err_flag = 0;
@@ -311,15 +321,13 @@ int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
     shared(nx, ny, nz_h, nray_loc, ray_off_loc, nr_points, dk, inv_dk, dk2_6,  \
                nr_points_dk, b2_0, b2_1, b2_2, inv_N, energy_only, kernel,     \
                d2phi_dk2, thetas_h_ri, even_nx, even_nz, l_half, ny_half,      \
-               nz_half, nx_half, ch_stride, k_plane, pair_elems, pair_in_all,  \
-               pair_out_all) reduction(+ : e_acc) reduction(| : err_flag)
+               nz_half, nx_half, ch_stride, k_plane, pair_elems, workspace)    \
+    reduction(+ : e_acc) reduction(| : err_flag)
 #endif
   {
     const int tid = cp2k::hpc::omp_thread_num();
-    double *pair_in = pair_in_all.data() + static_cast<size_t>(tid) * pair_elems;
-    double *pair_out =
-        energy_only ? nullptr
-                    : (pair_out_all.data() + static_cast<size_t>(tid) * pair_elems);
+    double *pair_in = workspace + static_cast<size_t>(tid) * 2U * pair_elems;
+    double *pair_out = energy_only ? nullptr : (pair_in + pair_elems);
 
     alignas(64) int64_t k_idx[kPilotBatch];
     alignas(64) double Av[kPilotBatch], Bv[kPilotBatch], Cv[kPilotBatch],

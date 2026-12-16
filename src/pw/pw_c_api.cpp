@@ -365,6 +365,94 @@ void cp2k_mlir_pw_r3d_yz_bw_unpack_add(int32_t, double *) {}
 
 #endif /* __FFTW3 */
 
+/* Portable OpenMP elementwise real <-> interleaved-complex helpers. */
+namespace {
+constexpr int64_t kPwEltOmpMin = 4096;
+} // namespace
+
+void cp2k_pw_r2c_dp(int64_t n, const double *src, double *dst) {
+  cp2k::hpc::parallel_range(n, kPwEltOmpMin, 0,
+                            [&](int, int64_t lo, int64_t hi) {
+                              const double *__restrict__ s = src;
+                              double *__restrict__ d = dst;
+                              for (int64_t i = lo; i < hi; ++i) {
+                                d[2 * i] = s[i];
+                                d[2 * i + 1] = 0.0;
+                              }
+                            });
+}
+
+void cp2k_pw_c2r_dp(int64_t n, const double *src, double *dst) {
+  cp2k::hpc::parallel_range(n, kPwEltOmpMin, 0,
+                            [&](int, int64_t lo, int64_t hi) {
+                              const double *__restrict__ s = src;
+                              double *__restrict__ d = dst;
+                              for (int64_t i = lo; i < hi; ++i)
+                                d[i] = s[2 * i];
+                            });
+}
+
+void cp2k_pw_pack_pair_dp(int64_t n, const double *a, const double *b,
+                          double sa, double sb, double *dst) {
+  cp2k::hpc::parallel_range(n, kPwEltOmpMin, 0,
+                            [&](int, int64_t lo, int64_t hi) {
+                              const double *__restrict__ pa = a;
+                              const double *__restrict__ pb = b;
+                              double *__restrict__ d = dst;
+                              for (int64_t i = lo; i < hi; ++i) {
+                                d[2 * i] = sa * pa[i];
+                                d[2 * i + 1] = sb * pb[i];
+                              }
+                            });
+}
+
+void cp2k_pw_pack_pair_scaled_dp(int64_t n, const double *a, const double *b,
+                                 const double *scale_a, const double *scale_b,
+                                 double sa, double sb, double *dst) {
+  cp2k::hpc::parallel_range(n, kPwEltOmpMin, 0,
+                            [&](int, int64_t lo, int64_t hi) {
+                              const double *__restrict__ pa = a;
+                              const double *__restrict__ pb = b;
+                              const double *__restrict__ ka = scale_a;
+                              const double *__restrict__ kb = scale_b;
+                              double *__restrict__ d = dst;
+                              for (int64_t i = lo; i < hi; ++i) {
+                                d[2 * i] = sa * (ka[i] * pa[i]);
+                                d[2 * i + 1] = sb * (kb[i] * pb[i]);
+                              }
+                            });
+}
+
+void cp2k_pw_unpack_pair_dp(int64_t n, const double *src, double *a, double *b,
+                            int32_t add_mode) {
+  cp2k::hpc::parallel_range(n, kPwEltOmpMin, 0,
+                            [&](int, int64_t lo, int64_t hi) {
+                              const double *__restrict__ s = src;
+                              double *__restrict__ pa = a;
+                              double *__restrict__ pb = b;
+                              if (add_mode) {
+                                for (int64_t i = lo; i < hi; ++i) {
+                                  pa[i] += s[2 * i];
+                                  pb[i] += s[2 * i + 1];
+                                }
+                              } else {
+                                for (int64_t i = lo; i < hi; ++i) {
+                                  pa[i] = s[2 * i];
+                                  pb[i] = s[2 * i + 1];
+                                }
+                              }
+                            });
+}
+
+void cp2k_pw_ig_mul_ortho_dp(int64_t ng, const double *g_nyq,
+                             const double *z_in, double *z_out, int32_t accum) {
+  cp2k::hpc::parallel_range(
+      ng, kPwEltOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
+        cp2k::pw::ig_mul<1>(hi - lo, g_nyq + lo, 1.0, z_in + 2 * lo,
+                            z_out + 2 * lo, accum);
+      });
+}
+
 void cp2k_mlir_pw_derive_gvec(int64_t ng, const double *g_vec,
                               const double *z_in, double *z_out, double alpha,
                               int32_t accum) {

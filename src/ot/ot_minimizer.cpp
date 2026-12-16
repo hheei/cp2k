@@ -710,8 +710,8 @@ int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
     if (N >= 1) {
       double cosf = -1.0 / 2.0;
       double sinf = -1.0 / 6.0;
-      mlir_axpy(kk, 1.0, st.cosp.data(), cosf, st.P.data());
-      mlir_axpy(kk, 1.0, st.sinp.data(), sinf, st.P.data());
+      ot_axpy(kk, 1.0, st.cosp.data(), cosf, st.P.data());
+      ot_axpy(kk, 1.0, st.sinp.data(), sinf, st.P.data());
       if (N >= 2) {
         std::memcpy(st.R.data(), st.P.data(), kk * sizeof(double));
         for (int i = 2; i <= N; ++i) {
@@ -720,8 +720,8 @@ int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
           std::memcpy(st.R.data(), st.buf1.data(), kk * sizeof(double));
           cosf *= -1.0 / static_cast<double>(2 * i * (2 * i - 1));
           sinf *= -1.0 / static_cast<double>(2 * i * (2 * i + 1));
-          mlir_axpy(kk, 1.0, st.cosp.data(), cosf, st.R.data());
-          mlir_axpy(kk, 1.0, st.sinp.data(), sinf, st.R.data());
+          ot_axpy(kk, 1.0, st.cosp.data(), cosf, st.R.data());
+          ot_axpy(kk, 1.0, st.sinp.data(), sinf, st.R.data());
         }
       }
     }
@@ -902,15 +902,15 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
                 m_in[j + static_cast<size_t>(i) * k];
         std::memcpy(right, left, kk * sizeof(double));
         double cf = c1;
-        mlir_axpy(kk, 1.0, R_acc, cf, left);
+        ot_axpy(kk, 1.0, R_acc, cf, left);
         for (int ord = 2; ord <= st.taylor_order; ++ord) {
           cf *= -1.0 / static_cast<double>(
                            2 * ord * (is_sin ? (2 * ord + 1) : (2 * ord - 1)));
           kk_gemm('N', 'N', k, 1.0, st.P.data(), left, 0.0, b1);
           kk_gemm('N', 'N', k, 1.0, right, st.P.data(), 0.0, left);
           std::memcpy(right, left, kk * sizeof(double));
-          mlir_axpy(kk, 1.0, left, 1.0, b1);
-          mlir_axpy(kk, 1.0, R_acc, cf, left);
+          ot_axpy(kk, 1.0, left, 1.0, b1);
+          ot_axpy(kk, 1.0, R_acc, cf, left);
         }
       };
       accum_taylor_series(both.data(), -1.0 / 6.0, true);
@@ -951,8 +951,8 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
       kk_gemm('T', 'N', k, 1.0, st.R.data(), st.buf1.data(), 0.0,
               st.buf4.data());
 
-      mlir_diag_combine_b(kk, st.buf2.data(), st.sinp_b.data(), st.buf4.data(),
-                          st.cosp_b.data(), st.buf3.data());
+      ot_diag_combine_b(kk, st.buf2.data(), st.sinp_b.data(), st.buf4.data(),
+                        st.cosp_b.data(), st.buf3.data());
 
       kk_gemm('N', 'T', k, 1.0, st.buf3.data(), st.R.data(), 0.0,
               st.buf1.data());
@@ -974,9 +974,9 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
           dgemm_(&trT, &trN, &k, &kc, &k, &one, st.R.data(), &k, st.buf1.data(),
                  &k, &zero, st.buf4.data(), &k);
         }
-        mlir_diag_combine_b(static_cast<size_t>(k) * kc, st.buf2.data(),
-                            st.sinp_b.data(), st.buf4.data(), st.cosp_b.data(),
-                            st.buf3.data());
+        ot_diag_combine_b(static_cast<size_t>(k) * kc, st.buf2.data(),
+                          st.sinp_b.data(), st.buf4.data(), st.cosp_b.data(),
+                          st.buf3.data());
         {
           OpenBlasSingleThreadGuard blas_guard;
           dgemm_(&trN, &trN, &k, &kc, &k, &one, st.R.data(), &k, st.buf3.data(),
@@ -1097,11 +1097,11 @@ int cp2k_mlir_ot_session::diis_step(int *diis_iter_inout, double ds_min_in,
       full_buf_c_spin = -1;
       st.precond->apply(st.k, st.GX.data(), full_buf.data(), st.ag_counts,
                         st.ag_displs, st.H_E[j].data());
-      gnorm_loc += mlir_scale_dot(nk, st.GX.data(), st.H_E[j].data(),
-                                  -ds_min_in, st.H_E[j].data());
+      gnorm_loc += ot_scale_dot(nk, st.GX.data(), st.H_E[j].data(), -ds_min_in,
+                                st.H_E[j].data());
     } else {
-      gnorm_loc += mlir_scale_dot(nk, st.GX.data(), st.GX.data(), -ds_min_in,
-                                  st.H_E[j].data());
+      gnorm_loc += ot_scale_dot(nk, st.GX.data(), st.GX.data(), -ds_min_in,
+                                st.H_E[j].data());
     }
   }
 
@@ -1188,8 +1188,8 @@ int cp2k_mlir_ot_session::diis_step(int *diis_iter_inout, double ds_min_in,
         hx_ptrs[i] = st.H_X[i].data();
       }
       tr_xnew_gx_loc +=
-          mlir_diis_comb_dot(nk, diis_bound, he_ptrs.data(), hx_ptrs.data(),
-                             c_diis.data(), st.GX.data(), st.X.data());
+          ot_diis_comb_dot(nk, diis_bound, he_ptrs.data(), hx_ptrs.data(),
+                           c_diis.data(), st.GX.data(), st.X.data());
     }
     *diis_iter_inout = diis_iter + 1;
     if (safer_diis) {
@@ -1271,7 +1271,7 @@ int cp2k_mlir_ot_session::cg_direction(double *gnorm_inout,
   for (int s = 0; s < nspin; ++s) {
     SpinState &st = spins[s];
     const size_t nk = static_cast<size_t>(my_m) * st.k;
-    test_down_loc += mlir_cg_dx_dot(nk, st.GX.data(), st.DX.data(), beta_pr);
+    test_down_loc += ot_cg_dx_dot(nk, st.GX.data(), st.DX.data(), beta_pr);
   }
   double test_down = test_down_loc;
   part.mpi.allreduce_sum(&test_down, 1);
@@ -1318,7 +1318,7 @@ int cp2k_mlir_ot_session::sd_direction(int use_dx, double *gnorm_out,
       st.precond->apply(st.k, st.GX.data(), full_buf.data(), st.ag_counts,
                         st.ag_displs, dst);
       if (use_dx && st.use_dx) {
-        gnorm_loc += mlir_scale_dot(nk, st.GX.data(), dst, -1.0, dst);
+        gnorm_loc += ot_scale_dot(nk, st.GX.data(), dst, -1.0, dst);
       } else {
         gnorm_loc += local_dot(nk, st.GX.data(), dst);
         std::memcpy(st.GX.data(), dst, nk * sizeof(double));
@@ -1326,7 +1326,7 @@ int cp2k_mlir_ot_session::sd_direction(int use_dx, double *gnorm_out,
     } else {
       if (use_dx && st.use_dx) {
         gnorm_loc +=
-            mlir_scale_dot(nk, st.GX.data(), st.GX.data(), -1.0, st.DX.data());
+            ot_scale_dot(nk, st.GX.data(), st.GX.data(), -1.0, st.DX.data());
       } else {
         gnorm_loc += local_dot(nk, st.GX.data(), st.GX.data());
       }
@@ -1354,9 +1354,9 @@ void cp2k_mlir_ot_session::take_step(double ds, int use_dx) {
     SpinState &st = spins[s];
     const size_t nk = static_cast<size_t>(my_m) * st.k;
     if (use_dx) {
-      mlir_axpy(nk, 1.0, st.X.data(), ds, st.DX.data());
+      ot_axpy(nk, 1.0, st.X.data(), ds, st.DX.data());
     } else {
-      mlir_axpy(nk, 1.0, st.X.data(), -ds, st.GX.data());
+      ot_axpy(nk, 1.0, st.X.data(), -ds, st.GX.data());
     }
   }
 }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Callable, Dict, Optional, Sequence
+from typing import Callable, Dict, Sequence
 
 _LIB_DIR = str(Path(__file__).resolve().parent.parent)
 _GEN_DIR = str(Path(__file__).resolve().parent)
@@ -13,13 +13,12 @@ for _p in (_LIB_DIR, _GEN_DIR):
         sys.path.insert(0, _p)
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, linalg, math, memref, scf, tensor, vector
+from mlir.dialects import arith, func, linalg, math, memref, tensor, vector
 
-from gen_linalg_payloads import emit_add_inplace_tile, emit_scale_tile
 from mlir_ir import (
-    c_f64, c_index, c_int, emit_1d_vec_kernel, emit_for, emit_func, emit_generic, emit_generic_1d, emit_if,
+    c_index, c_int, emit_for, emit_func, emit_generic_1d, emit_if,
     emit_interleave_2ch, emit_transpose_c128_4x4, emit_transpose_fp64_tile, f64, i32, index,
-    map_id, map_proj, memref_t, noalias_attr, run_generator_cli, tensor_t, vec_t, vshuffle,
+    memref_t, noalias_attr, run_generator_cli, tensor_t, vec_t, vshuffle,
     writable_noalias_attr,
 )
 from registry import GRID_MAX_1D, TILE
@@ -68,64 +67,6 @@ def _emit_ray_ig_tile(vec_g: bool, accum: bool) -> None:
         func.ReturnOp([emit_interleave_2ch(re, im, z_out, c0, accum=accum)])
 
 
-def _emit_scale_complex_tile() -> None:
-    emit_scale_tile(f"pw_scale_complex_tile{TILE}", tile=TILE * 2)
-
-
-def _emit_halo_add_tile() -> None:
-    emit_add_inplace_tile(f"pw_halo_add_tile{TILE}", tile=TILE)
-
-
-def _emit_r2c_tile() -> None:
-    t, tc, na, wna = tensor_t(TILE), tensor_t(TILE, 2), noalias_attr(), writable_noalias_attr()
-    with emit_func("pw_r2c_tile64", [(t, na), (tc, wna)], [tc], pattern="mem_producer_consumer") as (_, (src, dst)):
-        c0, zero = c_index(0), c_f64(0.0)
-        re = emit_generic_1d([src], [tensor.EmptyOp([TILE], f64()).result], lambda v, _o: v, role="mem_producer")[0]
-        res = emit_generic(
-            [re], [dst], [map_proj(2, [0]), map_id(2)], ["parallel", "parallel"],
-            lambda v, _o: arith.SelectOp(arith.CmpIOp(arith.CmpIPredicate.eq, linalg.IndexOp(1).result, c0).result, v, zero).result,
-            role="mem_consumer",
-        )
-        func.ReturnOp(res)
-
-
-def _emit_c2r_tile() -> None:
-    t, t2, na, wna = tensor_t(TILE), tensor_t(TILE * 2), noalias_attr(), writable_noalias_attr()
-    with emit_func("pw_c2r_tile64", [(t2, na), (t, wna)], [t], pattern="mem_interleaved") as (_, (src, dst)):
-        c2 = c_index(2)
-        re = emit_generic_1d([], [tensor.EmptyOp([TILE], f64()).result], lambda _o: tensor.ExtractOp(src, [arith.MulIOp(linalg.IndexOp(0).result, c2).result]).result, role="mem_producer")[0]
-        func.ReturnOp(emit_generic_1d([re], [dst], lambda v, _o: v, role="mem_consumer"))
-
-
-def _emit_pack_pair_tile(scaled: bool) -> None:
-    t, tc, na, wna = tensor_t(TILE), tensor_t(TILE, 2), noalias_attr(), writable_noalias_attr()
-    name = "pw_pack_pair_scaled_tile64" if scaled else "pw_pack_pair_tile64"
-    args = [(t, na)] * (4 if scaled else 2) + [f64(), f64(), (tc, wna)]
-    with emit_func(name, args, [tc], pattern="mem_producer_consumer") as (_, a):
-        e, c0 = tensor.EmptyOp([TILE], f64()).result, c_index(0)
-        if scaled:
-            va, vb, ska, skb, sa, sb, dst = a
-            re, im = emit_generic_1d(
-                [va, vb, ska, skb], [e, e],
-                lambda x, y, kx, ky, _o0, _o1: [arith.MulFOp(sa, arith.MulFOp(kx, x).result).result, arith.MulFOp(sb, arith.MulFOp(ky, y).result).result],
-                role="mem_producer",
-            )
-        else:
-            va, vb, sa, sb, dst = a
-            re, im = emit_generic_1d([va, vb], [e, e], lambda x, y, _o0, _o1: [arith.MulFOp(sa, x).result, arith.MulFOp(sb, y).result], role="mem_producer")
-        func.ReturnOp([emit_interleave_2ch(re, im, dst, c0)])
-
-
-def _emit_unpack_pair_tile(accum: bool) -> None:
-    t, t2, na, wna = tensor_t(TILE), tensor_t(TILE * 2), noalias_attr(), writable_noalias_attr()
-    name = "pw_unpack_pair_accum_tile64" if accum else "pw_unpack_pair_over_tile64"
-    with emit_func(name, [(t2, na), (t, wna), (t, wna)], [t, t], pattern="mem_interleaved") as (_, (src, a_out, b_out)):
-        c1, c2, e = c_index(1), c_index(2), tensor.EmptyOp([TILE], f64()).result
-        re, im = emit_generic_1d([], [e, e], lambda _o0, _o1: list(extract_c128(src, linalg.IndexOp(0).result, c1, c2)), role="mem_producer")
-        body = (lambda vr, vi, oa, ob: [arith.AddFOp(oa, vr).result, arith.AddFOp(ob, vi).result]) if accum else (lambda vr, vi, _oa, _ob: [vr, vi])
-        func.ReturnOp(emit_generic_1d([re, im], [a_out, b_out], body, role="mem_consumer"))
-
-
 def _vload(buf: ir.Value, off: ir.Value, w: int) -> ir.Value:
     return vector.LoadOp(vec_t(w), buf, [off]).result
 
@@ -159,7 +100,7 @@ def _emit_transpose_f64_2d(tw: int) -> None:
     m = memref_t(GRID_MAX_1D)
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [index(), index(), (m, na), (m, na), i32(), index(), (m, wna), index(), i32()]
-    with emit_func("pw_transpose_f64_2d", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("pw_transpose_f64_2d", args, [], pattern="direct") as (_, a):
         nrows, ncols, src1, src2, has_src2, sld, dst, dld, add_dst = a
         c0, c1, c16, ctw = c_index(0), c_index(1), c_index(16), c_index(tw)
         c0_i32 = c_int(0, i32())
@@ -250,7 +191,7 @@ def _emit_transpose_c128_2d() -> None:
     m = memref_t(GRID_MAX_1D)
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [index(), index(), (m, na), index(), (m, wna), index()]
-    with emit_func("pw_transpose_c128_2d", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("pw_transpose_c128_2d", args, [], pattern="direct") as (_, a):
         nrows, ncols, src, sld, dst, dld = a
         c0, c1, c2, c4, c16 = c_index(0), c_index(1), c_index(2), c_index(4), c_index(16)
         sld2, dld2 = _idx_mul(sld, c2), _idx_mul(dld, c2)
@@ -319,7 +260,7 @@ def _emit_r3d_strip_kernels(tw: int) -> None:
 
     # 1. pw_extract_r3d_strip
     args = [(m, na), index(), index(), index(), index(), index(), index(), (m, wna)]
-    with emit_func("pw_extract_r3d_strip", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("pw_extract_r3d_strip", args, [], pattern="direct") as (_, a):
         r3d, nx_loc, ny, nz, x0, bx, ny_pad, r_pl = a
         c0, c1, ctw = c_index(0), c_index(1), c_index(tw)
         plane_sz = _idx_mul(nz, ny_pad)
@@ -364,7 +305,7 @@ def _emit_r3d_strip_kernels(tw: int) -> None:
 
     # 2. pw_scatter_r3d_strip (mode: 0=store, 1=scale, 2=add)
     args = [(m, na), index(), index(), index(), index(), index(), index(), f64(), i32(), (m, wna)]
-    with emit_func("pw_scatter_r3d_strip", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("pw_scatter_r3d_strip", args, [], pattern="direct") as (_, a):
         r_pl, nx_loc, ny, nz, x0, bx, ny_pad, scale, mode, r3d = a
         c0, c1, ctw = c_index(0), c_index(1), c_index(tw)
         plane_sz = _idx_mul(nz, ny_pad)
@@ -434,7 +375,7 @@ def _emit_r3d_strip_kernels(tw: int) -> None:
 
     # 3. pw_extract_r3d_strip_div_post (replaces pw_xc_ray_ops.hpp)
     args = [i32(), f64(), (m, wna), (m, na), (m, na), index(), index(), index(), index(), index(), index(), (m, wna)]
-    with emit_func("pw_extract_r3d_strip_div_post", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("pw_extract_r3d_strip_div_post", args, [], pattern="direct") as (_, a):
         is_first, cut, dt, nt, drho, nx_loc, ny, nz, x0, bx, ny_pad, r_pl = a
         c0, c1, ctw = c_index(0), c_index(1), c_index(tw)
         plane_sz = _idx_mul(nz, ny_pad)
@@ -508,7 +449,7 @@ def _emit_r3d_strip_kernels(tw: int) -> None:
         (m, na), index(), index(), index(), index(), index(), index(),
         (m, wna), (m, na), (m, na), (m, wna), i32(), (m, wna), (m, wna), (m, wna),
     ]
-    with emit_func("pw_scatter_r3d_strip_grad_norm", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("pw_scatter_r3d_strip_grad_norm", args, [], pattern="direct") as (_, a):
         r_pl, nx_loc, ny, nz, x0, bx, ny_pad, dz, dx, dy, norm_drho, has_tot, tx, ty, tz = a
         c0, c1, ctw = c_index(0), c_index(1), c_index(tw)
         plane_sz = _idx_mul(nz, ny_pad)
@@ -586,7 +527,7 @@ def _emit_c3d_and_pair_strip_kernels() -> None:
 
     # 1. pw_extract_c3d_strip
     args = [(m, na), index(), index(), index(), index(), index(), index(), (m, wna)]
-    with emit_func("pw_extract_c3d_strip", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("pw_extract_c3d_strip", args, [], pattern="direct") as (_, a):
         c3d, nx_loc, ny, nz, x0, bx, ny_pad, c_pl = a
         c0, c1, c2, c4 = c_index(0), c_index(1), c_index(2), c_index(4)
         plane_d = _idx_mul(c2, _idx_mul(nz, ny_pad))
@@ -637,7 +578,7 @@ def _emit_c3d_and_pair_strip_kernels() -> None:
 
     # 2. pw_scatter_c3d_strip
     args = [(m, na), index(), index(), index(), index(), index(), index(), (m, wna)]
-    with emit_func("pw_scatter_c3d_strip", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("pw_scatter_c3d_strip", args, [], pattern="direct") as (_, a):
         c_pl, nx_loc, ny, nz, x0, bx, ny_pad, c3d = a
         c0, c1, c2, c4 = c_index(0), c_index(1), c_index(2), c_index(4)
         plane_d = _idx_mul(c2, _idx_mul(nz, ny_pad))
@@ -688,7 +629,7 @@ def _emit_c3d_and_pair_strip_kernels() -> None:
 
     def _emit_pair_fw_shell(name: str, extra_args, make_vec_pair, make_scalar_pair) -> None:
         args = [*extra_args, index(), index(), index(), index(), index(), index(), (m, wna)]
-        with emit_func(name, args, [], pattern="direct_vector") as (_, a):
+        with emit_func(name, args, [], pattern="direct") as (_, a):
             n_ex = len(extra_args)
             ex = a[:n_ex]
             nx_loc, ny, nz, x0, bx, ny_pad, c_pl = a[n_ex:]
@@ -838,7 +779,7 @@ def _emit_c3d_and_pair_strip_kernels() -> None:
 
     # 6. pw_pair_yz_bw_strip
     args = [(m, na), index(), index(), index(), index(), index(), index(), i32(), (m, wna), (m, wna)]
-    with emit_func("pw_pair_yz_bw_strip", args, [], pattern="direct_vector") as (_, args_v):
+    with emit_func("pw_pair_yz_bw_strip", args, [], pattern="direct") as (_, args_v):
         c_pl, nx_loc, ny, nz, x0, bx, ny_pad, add_mode, out_a, out_b = args_v
         c0, c1, c2, c4 = c_index(0), c_index(1), c_index(2), c_index(4)
         plane_d = _idx_mul(c2, _idx_mul(nz, ny_pad))
@@ -903,80 +844,8 @@ def _emit_c3d_and_pair_strip_kernels() -> None:
         func.ReturnOp([])
 
 
-def _emit_cpu_dynamic_pw_kernels() -> None:
-    """Dynamic-length CPU PW real/complex pack, unpack, and i*G derivative kernels."""
-    m = memref_t(GRID_MAX_1D)
-    na, wna = noalias_attr(), writable_noalias_attr()
-
-    with emit_func("pw_r2c", [index(), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, src, dst)):
-        emit_1d_vec_kernel(n, 4, lambda c, i: c.store_c2(c.load(src, i), c.splat(c_f64(0.0)), dst, i))
-        func.ReturnOp([])
-
-    with emit_func("pw_c2r", [index(), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, src, dst)):
-        emit_1d_vec_kernel(n, 4, lambda c, i: c.store(c.load_c2(src, i)[0], dst, i))
-        func.ReturnOp([])
-
-    with emit_func("pw_pack_pair", [index(), (m, na), (m, na), f64(), f64(), (m, wna)], [], pattern="direct_vector") as (_, (n, a, b, sa, sb, dst)):
-        emit_1d_vec_kernel(n, 4, lambda c, i: c.store_c2(
-            arith.MulFOp(c.splat(sa), c.load(a, i)).result,
-            arith.MulFOp(c.splat(sb), c.load(b, i)).result, dst, i))
-        func.ReturnOp([])
-
-    args = [index(), (m, na), (m, na), (m, na), (m, na), f64(), f64(), (m, wna)]
-    with emit_func("pw_pack_pair_scaled", args, [], pattern="direct_vector") as (_, (n, a, b, ska, skb, sa, sb, dst)):
-        emit_1d_vec_kernel(n, 4, lambda c, i: c.store_c2(
-            arith.MulFOp(c.splat(sa), arith.MulFOp(c.load(ska, i), c.load(a, i)).result).result,
-            arith.MulFOp(c.splat(sb), arith.MulFOp(c.load(skb, i), c.load(b, i)).result).result, dst, i))
-        func.ReturnOp([])
-
-    with emit_func("pw_unpack_pair", [index(), (m, na), (m, wna), (m, wna), i32()], [], pattern="direct_vector") as (_, (n, src, a, b, add_mode)):
-        def _run_unpack(accum: bool) -> None:
-            def _body(c, i):
-                re, im = c.load_c2(src, i)
-                c.store(arith.AddFOp(c.load(a, i), re).result if accum else re, a, i)
-                c.store(arith.AddFOp(c.load(b, i), im).result if accum else im, b, i)
-            emit_1d_vec_kernel(n, 4, _body)
-        emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, add_mode, c_int(0, i32())).result, [], lambda: _run_unpack(True), lambda: _run_unpack(False))
-        func.ReturnOp([])
-
-    def _emit_ig_loop(n: ir.Value, z_in: ir.Value, z_out: ir.Value, accum_i32: ir.Value, get_g) -> None:
-        def _run_ig(accum: bool) -> None:
-            def _body(c, i):
-                g = get_g(c, i)
-                zr, zi = c.load_c2(z_in, i)
-                c.store_c2(arith.MulFOp(arith.NegFOp(g).result, zi).result, arith.MulFOp(g, zr).result, z_out, i, accum=accum)
-            emit_1d_vec_kernel(n, 4, _body)
-        emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, accum_i32, c_int(0, i32())).result, [], lambda: _run_ig(True), lambda: _run_ig(False))
-
-    with emit_func("pw_ray_ig_vec", [index(), (m, na), (m, na), f64(), (m, wna), i32()], [], pattern="direct_vector") as (_, (n, g_vec, z_in, alpha, z_out, accum)):
-        _emit_ig_loop(n, z_in, z_out, accum, lambda c, i: arith.MulFOp(c.load(g_vec, i), c.splat(alpha)).result)
-        func.ReturnOp([])
-
-    with emit_func("pw_ig_mul_ortho", [index(), (m, na), (m, na), (m, wna), i32()], [], pattern="direct_vector") as (_, (n, g_nyq, z_in, z_out, accum)):
-        _emit_ig_loop(n, z_in, z_out, accum, lambda c, i: c.load(g_nyq, i))
-        func.ReturnOp([])
-
-    with emit_func("pw_ray_ig_const", [index(), (m, na), f64(), (m, wna), i32()], [], pattern="direct_vector") as (_, (n, z_in, g_val, z_out, accum)):
-        _emit_ig_loop(n, z_in, z_out, accum, lambda c, _i: c.splat(g_val))
-        func.ReturnOp([])
-
-    with emit_func("pw_derive_strided", [index(), i32(), (m, na), (m, na), (m, wna), f64(), i32()], [], pattern="direct_vector") as (_, (n, dir0, g3, z_in, z_out, alpha, accum)):
-        c3, d_idx = c_index(3), arith.IndexCastOp(index(), dir0).result
-        def _get_g(c, i):
-            base = _idx_add(_idx_mul(i, c3), d_idx)
-            if c.width == 1:
-                return arith.MulFOp(memref.LoadOp(g3, [base]).result, alpha).result
-            v = c.splat(c_f64(0.0))
-            for k in range(c.width):
-                v = vector.InsertOp(memref.LoadOp(g3, [_idx_add(base, c_index(3 * k))]).result, v, [], [k]).result
-            return arith.MulFOp(v, c.splat(alpha)).result
-        _emit_ig_loop(n, z_in, z_out, accum, _get_g)
-        func.ReturnOp([])
-
-
 def build_pw_kernels(target: TargetSpec = TARGETS["x86_avx512"]) -> None:
     if target.kind == "cpu":
-        _emit_cpu_dynamic_pw_kernels()
         tw = target.tile_w if target.tile_w in (4, 8) else 4
         _emit_transpose_f64_2d(tw)
         _emit_transpose_c128_2d()
@@ -986,14 +855,6 @@ def build_pw_kernels(target: TargetSpec = TARGETS["x86_avx512"]) -> None:
         for vec_g in (True, False):
             for accum in (False, True):
                 _emit_ray_ig_tile(vec_g, accum)
-        _emit_scale_complex_tile()
-        _emit_halo_add_tile()
-        _emit_r2c_tile()
-        _emit_c2r_tile()
-        _emit_pack_pair_tile(False)
-        _emit_pack_pair_tile(True)
-        _emit_unpack_pair_tile(False)
-        _emit_unpack_pair_tile(True)
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"pw_kernels": build_pw_kernels}

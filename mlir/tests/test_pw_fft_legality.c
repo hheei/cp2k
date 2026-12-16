@@ -705,7 +705,7 @@ static void test_derive_and_boxes(void) {
 }
 
 static void test_pw_copy_pack_kernels(void) {
-  const int64_t sizes[] = {0, 1, 7, 8, 63, 64, 65, 131, 197};
+  const int64_t sizes[] = {0, 1, 7, 8, 63, 64, 65, 131, 197, 5003};
   double max_err = 0.0;
   for (size_t is = 0; is < sizeof(sizes) / sizeof(sizes[0]); is++) {
     const int64_t n = sizes[is];
@@ -727,8 +727,8 @@ static void test_pw_copy_pack_kernels(void) {
     }
 
     /* 1. r2c & c2r */
-    pw_r2c(n, a, z);
-    pw_c2r(n, z, oa);
+    cp2k_pw_r2c_dp(n, a, z);
+    cp2k_pw_c2r_dp(n, z, oa);
     for (int64_t i = 0; i < n; i++) {
       double e = fmax(fabs(z[2 * i] - a[i]),
                       fmax(fabs(z[2 * i + 1]), fabs(oa[i] - a[i])));
@@ -737,15 +737,15 @@ static void test_pw_copy_pack_kernels(void) {
     }
 
     /* 2. pack_pair & unpack_pair (overwrite + accum) */
-    pw_pack_pair(n, a, b, 1.0, 1.0, z);
-    pw_unpack_pair(n, z, oa, ob, 0);
-    pw_unpack_pair(n, z, oa, ob, 1);
+    cp2k_pw_pack_pair_dp(n, a, b, 1.0, 1.0, z);
+    cp2k_pw_unpack_pair_dp(n, z, oa, ob, 0);
+    cp2k_pw_unpack_pair_dp(n, z, oa, ob, 1);
     for (int64_t i = 0; i < n; i++) {
       double e = fmax(fabs(oa[i] - 2.0 * a[i]), fabs(ob[i] - 2.0 * b[i]));
       if (e > max_err)
         max_err = e;
     }
-    pw_pack_pair(n, a, b, -1.5, 2.25, z);
+    cp2k_pw_pack_pair_dp(n, a, b, -1.5, 2.25, z);
     for (int64_t i = 0; i < n; i++) {
       double e = fmax(fabs(z[2 * i] - (-1.5 * a[i])),
                       fabs(z[2 * i + 1] - (2.25 * b[i])));
@@ -756,7 +756,8 @@ static void test_pw_copy_pack_kernels(void) {
     /* 3. pack_pair_scaled (sa=sb=-1, +1, general) */
     const double scs[3][2] = {{-1.0, -1.0}, {1.0, 1.0}, {-0.75, 1.25}};
     for (int k = 0; k < 3; k++) {
-      pw_pack_pair_scaled(n, a, b, sa_arr, sb_arr, scs[k][0], scs[k][1], z);
+      cp2k_pw_pack_pair_scaled_dp(n, a, b, sa_arr, sb_arr, scs[k][0], scs[k][1],
+                                  z);
       for (int64_t i = 0; i < n; i++) {
         double rr = scs[k][0] * (sa_arr[i] * a[i]);
         double ri = scs[k][1] * (sb_arr[i] * b[i]);
@@ -767,8 +768,8 @@ static void test_pw_copy_pack_kernels(void) {
     }
 
     /* 4. ig_mul_ortho (overwrite + accum) */
-    pw_ig_mul_ortho(n, sa_arr, z, z2, 0);
-    pw_ig_mul_ortho(n, sa_arr, z, z2, 1);
+    cp2k_pw_ig_mul_ortho_dp(n, sa_arr, z, z2, 0);
+    cp2k_pw_ig_mul_ortho_dp(n, sa_arr, z, z2, 1);
     for (int64_t i = 0; i < n; i++) {
       double rr = -(z[2 * i + 1] * sa_arr[i]);
       double ri = z[2 * i] * sa_arr[i];
@@ -1094,7 +1095,7 @@ static void test_pw_axpy_and_gidx(void) {
       for (size_t ia = 0; ia < 3; ia++) {
         const double beta = betas[ib], alpha = alphas[ia];
         for (int64_t i = 0; i < n; i++) {
-          /* Poison y with NaN when beta == 0 to prove linalg_scale_tile64 never
+          /* Poison y with NaN when beta == 0 to prove the scale path never
            * reads y! */
           y[i] = (beta == 0.0) ? NAN : y0[i];
         }

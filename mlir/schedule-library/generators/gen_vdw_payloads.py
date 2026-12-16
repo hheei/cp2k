@@ -31,8 +31,8 @@ from mlir_ir import (
     call_tile64, emit_1d_vec_kernel, emit_dyn_chunk_driver, emit_fill, emit_for, emit_func,
     emit_generic, emit_generic_1d, emit_if, emit_interleave_2ch, emit_matmul,
     emit_reduce_add, emit_small_table_lookup24, extract_slice, f64, i1, i8,
-    i32, i64, index, insert_slice, load_small_table24, map_id, memref_t,
-    noalias_attr, run_generator_cli, subview_1d, tensor_t, vec_t,
+    i32, i64, index, insert_slice, load_small_table24, map_id, materialize_in_dest, memref_t,
+    noalias_attr, run_generator_cli, subview_1d, tensor_t, to_tensor_restrict, vec_t,
     writable_attr, writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
@@ -47,8 +47,7 @@ def _emit_contraction_core(name: str, rows: int, full: bool, *, private: bool = 
     args = [k_ty] * 4 + [t_ty] + ([(t_ty, writable_attr())] if full else []) + [f64()] * (5 if full else 4)
     res_tys = [t_ty, f64()] if full else [f64()]
 
-    pattern = "contraction_2cons" if full else "contraction_1cons"
-    with emit_func(name, args, res_tys, pattern=pattern, private=private) as (_, a):
+    with emit_func(name, args, res_tys, pattern="contraction", private=private) as (_, a):
         k0, k1, d0, d1, t_snap = a[:5]
         y_init, coeff_idx = (a[5], 6) if full else (None, 5)
         ca, cb, cc, cd = a[coeff_idx : coeff_idx + 4]
@@ -248,7 +247,7 @@ def _emit_vdw_div_hpot_ray() -> None:
     m = memref_t(GRID_MAX_1D)
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [index(), i64()] + [f64()] * 6 + [(m, na)] * 3 + [(m, wna)]
-    with emit_func("vdw_div_hpot_ray", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("vdw_div_hpot_ray", args, [], pattern="direct") as (_, a):
         n, nyq_x, c0_v, c1_v, c2_v, b00, b10, b20, t0, t1, t2, dst = a
         n_f = arith.SIToFPOp(f64(), arith.IndexCastOp(i64(), n).result).result
         half_f = arith.SIToFPOp(f64(), arith.DivSIOp(arith.SubIOp(arith.IndexCastOp(i64(), n).result, c_int(1, i64())).result, c_int(2, i64())).result).result
@@ -283,9 +282,6 @@ def _emit_vdw_q0_dyn_wrappers() -> None:
     mi8 = memref_t(GRID_MAX_1D, elem=i8())
     m64 = memref_t(TILE)
     m64_i8 = memref_t(TILE, elem=i8())
-    t64 = tensor_t(TILE)
-    t64_i8 = tensor_t(TILE, elem=i8())
-    t_qm20 = tensor_t(NQS)
     na, wna = noalias_attr(), writable_noalias_attr()
     pi = 3.14159265358979323846
     lda_a, lda_a1 = 0.031091, 0.21370
@@ -395,9 +391,21 @@ def _emit_vdw_q0_dyn_wrappers() -> None:
             emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, memref.LoadOp(e64, [k]).result, i0_8).result, [], _fix)
         emit_for(c0, c64, c1, [], _chk)
 
+    def _repair_tile_t(i, e_t, rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, q_t, dr_t, dg_t):
+        """Tensor-threaded `_repair_tile`: returns `(q, dr, dg)` with cold edge lanes recomputed."""
+        c0, c1, c64, i0_8 = c_index(0), c_index(1), c_index(TILE), c_int(0, i8())
+        def _chk(k, q, d1, d2):
+            def _fix():
+                g = arith.AddIOp(i, k).result
+                vals = _emit_exact_point(*[memref.LoadOp(b, [g]).result for b in (rho, gx, gy, gz)], q_cut, q_min, z_ab, epsr)
+                return [tensor.InsertOp(v, t, [k]).result for v, t in zip(vals, (q, d1, d2))]
+            edge = arith.CmpIOp(arith.CmpIPredicate.ne, tensor.ExtractOp(e_t, [k]).result, i0_8).result
+            return emit_if(edge, [q.type, d1.type, d2.type], _fix, lambda: [q, d1, d2])
+        return emit_for(c0, c64, c1, [q_t, dr_t, dg_t], _chk)
+
     # 1. vdw_q0_dyn(n, q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz, q0, dr, dg)
     q0_args = [index(), f64(), f64(), f64(), f64(), (m, na), (m, na), (m, na), (m, na), (m, wna), (m, wna), (m, wna)]
-    with emit_func("vdw_q0_dyn", q0_args, [], pattern="direct_vector") as (_, a):
+    with emit_func("vdw_q0_dyn", q0_args, [], pattern="direct") as (_, a):
         n, q_cut, q_min, z_ab, epsr, rho, gx, gy, gz, q0, dr, dg = a
         c0, c1, c64, i0_32, i0_8, z0 = c_index(0), c_index(1), c_index(TILE), c_int(0, i32()), c_int(0, i8()), c_f64(0.0)
         e64 = memref.AllocaOp(m64_i8, [], []).result
@@ -439,7 +447,7 @@ def _emit_vdw_q0_dyn_wrappers() -> None:
 
     # 2. vdw_q0_bin_dyn(n, nqs, compute_bw, q_cut, q_min, Z_ab, epsr, q_mesh, rho, gx, gy, gz, q0, dr, dg, bin8_fw, bin8_bw)
     bin_args = [index(), i32(), i32(), f64(), f64(), f64(), f64()] + [(m, na)] * 5 + [(m, wna)] * 3 + [(mi8, wna)] * 2
-    with emit_func("vdw_q0_bin_dyn", bin_args, [], pattern="direct_vector") as (_, a):
+    with emit_func("vdw_q0_bin_dyn", bin_args, [], pattern="direct") as (_, a):
         n, nqs_32, bw_32, q_cut, q_min, z_ab, epsr, q_mesh, rho, gx, gy, gz, q0, dr, dg, bin8_fw, bin8_bw = a
         c0, c1, c64, i0_32, z0 = c_index(0), c_index(1), c_index(TILE), c_int(0, i32()), c_f64(0.0)
         nqs_idx = arith.IndexCastOp(index(), nqs_32).result
@@ -462,16 +470,24 @@ def _emit_vdw_q0_dyn_wrappers() -> None:
                 dr_m = subview_1d(dr, i, TILE) if with_bw else dr_s
                 dg_m = subview_1d(dg, i, TILE) if with_bw else dg_s
                 bw_m = subview_1d(bin8_bw, i, TILE, elem=i8()) if with_bw else bw_s
-                call_tile64("vdw_q0_tile64", [subview_1d(b, i, TILE) for b in (rho, gx, gy, gz)],
-                            [q_cut, q_min, z_ab, epsr], [sv_q, dr_m, dg_m, e64])
-                _repair_tile(i, e64, rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, sv_q, dr_m, dg_m)
+                # Thread q0/dr/dg as tensors from the q0 tile through the edge repair into the
+                # bin8 tile: each destination buffer is wrapped by exactly one `restrict` to_tensor
+                # and materialized once (no second restrict view of the same memref).
+                outs = [to_tensor_restrict(b, writable=True) for b in (sv_q, dr_m, dg_m, e64)]
+                q_t, dr_t, dg_t, e_t = func.CallOp(
+                    [o.type for o in outs], "vdw_q0_tile64",
+                    [to_tensor_restrict(subview_1d(b, i, TILE)) for b in (rho, gx, gy, gz)] + [q_cut, q_min, z_ab, epsr] + outs,
+                ).results
+                q_t, dr_t, dg_t = _repair_tile_t(i, e_t, rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, q_t, dr_t, dg_t)
                 emit_if(
                     is_nqs20, [],
-                    lambda: call_tile64("vdw_bin8_nqs20_tile64", [subview_1d(q_mesh, c0, NQS), sv_q, dr_m, dg_m], [], [sv_fw, bw_m]),
+                    lambda: call_tile64("vdw_bin8_nqs20_tile64", [subview_1d(q_mesh, c0, NQS)], [], [sv_fw, bw_m], mid_tensors=[q_t, dr_t, dg_t]),
                     lambda: emit_for(c0, c64, c1, [], lambda k: (
                         lambda fw_b, bw_b: (memref.StoreOp(fw_b, sv_fw, [k]), memref.StoreOp(bw_b, bw_m, [k])) and None
-                    )(*_emit_bin8_point(nqs_idx, q_mesh, memref.LoadOp(sv_q, [k]).result, memref.LoadOp(dr_m, [k]).result, memref.LoadOp(dg_m, [k]).result))),
+                    )(*_emit_bin8_point(nqs_idx, q_mesh, *[tensor.ExtractOp(t, [k]).result for t in (q_t, dr_t, dg_t)]))),
                 )
+                for t, dst in ((q_t, sv_q), (dr_t, dr_m), (dg_t, dg_m)):
+                    materialize_in_dest(t, dst)
             emit_if(arith.CmpIOp(arith.CmpIPredicate.eq, _scan_active(rho, i, epsr), i0_32).result, [],
                     _vac, lambda: emit_if(do_bw, [], lambda: _run_active(True), lambda: _run_active(False)))
 
@@ -538,7 +554,7 @@ def _emit_vdw_spline_and_accum_k2(target: Optional[TargetSpec]) -> None:
         (m24, na), (m24, na), (m24, na), (m24, na), (m24, na),
         (m_f64, na), (m_f64, na), (m_i8, na), (m_f64, wna), (m_f64, wna),
     ]
-    with emit_func("vdw_spline_theta_plane_k2", sp_args, [], pattern="direct_vector") as (_, a):
+    with emit_func("vdw_spline_theta_plane_k2", sp_args, [], pattern="direct") as (_, a):
         n_plane, nqs, ch0, q_mesh24, inv24, dq26_24, d2_0_24, d2_1_24, q0, rho, bin8, r_pl0, r_pl1 = a
         c0_idx, c1_idx, ctw_idx = c_index(0), c_index(1), c_index(tw)
         c0_i, c1_i, c2_i, c16_i = c_int(0, i64()), c_int(1, i64()), c_int(2, i64()), c_int(16, i64())
@@ -678,7 +694,7 @@ def _emit_vdw_spline_and_accum_k2(target: Optional[TargetSpec]) -> None:
         (m_f64, na), (m_f64, na), (m_f64, na), (m_i8, na),
         (m_f64, na), (m_f64, na), (m_f64, wna), (m_f64, wna),
     ]
-    with emit_func("vdw_accum_pot_plane_k2", ac_args, [], pattern="direct_vector") as (_, a):
+    with emit_func("vdw_accum_pot_plane_k2", ac_args, [], pattern="direct") as (_, a):
         (
             n_plane, nqs, ch0,
             q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,

@@ -4,35 +4,51 @@
 /*                                                                            */
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
-/*  Target-Agnostic PW Operations & AOT MLIR Kernel Wrappers (No FFTW3 Dep)   */
+/*  Target-Agnostic PW Operations & Portable Elementwise Kernels (No FFTW3)  */
 /*----------------------------------------------------------------------------*/
 #ifndef PW_OPS_HPP
 #define PW_OPS_HPP
 
+#include <cmath>
 #include <cstdint>
-
-#include "cp2k_mlir_kernels_abi.h"
 
 namespace cp2k::pw {
 
-/* Inline dynamic-length MLIR helpers shared between pw_ops.cpp and pw_fft_exec.cpp */
-inline void call_mlir_ig_vec(int64_t n, const double *g_vec, const double *z_in,
-                             double alpha, double *z_out,
-                             int32_t accum) noexcept {
-  if (n > 0)
-    pw_ray_ig_vec(n, g_vec, z_in, alpha, z_out, accum);
+/*----------------------------------------------------------------------------*/
+/* Portable FP64 elementwise kernels (auto-vectorized C++, no MLIR payload).  */
+/* Complex arrays are interleaved (re, im) doubles; all pointers are          */
+/* restrict-qualified, so in/out must not overlap unless stated otherwise.   */
+/*----------------------------------------------------------------------------*/
+
+/* z_out[i] (=|+=) i*g_i*z_in[i] with g_i = g[GStride*i]*alpha.
+ * GStride: 1 = contiguous G, 3 = one Cartesian column of a (3, ng) G array,
+ * 0 = constant G (g points at one value). accum uses FMA. */
+template <int GStride>
+inline void ig_mul(int64_t n, const double *__restrict__ g, double alpha,
+                   const double *__restrict__ z_in, double *__restrict__ z_out,
+                   int32_t accum) noexcept {
+  if (accum) {
+    for (int64_t i = 0; i < n; ++i) {
+      const double gi = g[GStride * i] * alpha;
+      const double zr = z_in[2 * i], zi = z_in[2 * i + 1];
+      z_out[2 * i] = std::fma(-gi, zi, z_out[2 * i]);
+      z_out[2 * i + 1] = std::fma(gi, zr, z_out[2 * i + 1]);
+    }
+  } else {
+    for (int64_t i = 0; i < n; ++i) {
+      const double gi = g[GStride * i] * alpha;
+      const double zr = z_in[2 * i], zi = z_in[2 * i + 1];
+      z_out[2 * i] = -(gi * zi);
+      z_out[2 * i + 1] = gi * zr;
+    }
+  }
 }
 
-inline void call_mlir_ig_const(int32_t n, const double *z_in, double g_val,
-                               double *z_out, int32_t accum) noexcept {
-  if (n > 0)
-    pw_ray_ig_const(n, z_in, g_val, z_out, accum);
-}
-
-inline void call_mlir_scale_complex(int32_t n, const double *z_in, double scale,
-                                    double *z_out) noexcept {
-  if (n > 0)
-    linalg_scale(2LL * n, z_in, scale, z_out);
+/* y[i] = alpha * x[i] (x == y allowed: pure elementwise, no restrict). */
+inline void scale_dp(int64_t n, const double *x, double alpha,
+                     double *y) noexcept {
+  for (int64_t i = 0; i < n; ++i)
+    y[i] = alpha * x[i];
 }
 
 /* G-space derivatives */

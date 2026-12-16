@@ -9,6 +9,7 @@
 #include "pw_ops.hpp"
 #include "../common/cp2k_hpc_runtime.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -17,44 +18,28 @@ namespace cp2k::pw {
 
 namespace {
 
-constexpr int64_t kMaxStridedChunk = 1LL << 28; /* 3 * chunk < GRID_MAX_1D (2^30) */
-
-inline void add_vec_dp(const double *src, double *dst, int64_t n) noexcept {
-  if (n > 0)
-    linalg_add_inplace(n, src, dst);
+inline void add_vec_dp(const double *__restrict__ src, double *__restrict__ dst,
+                       int64_t n) noexcept {
+  for (int64_t i = 0; i < n; ++i)
+    dst[i] += src[i];
 }
 
 } // namespace
 
 void derive_gvec(int64_t ng, const double *g_vec, const double *z_in,
                  double *z_out, double alpha, int32_t accum) {
-  if (ng <= 0)
-    return;
-  cp2k::hpc::parallel_range(
-      ng, 2048, 0, [&](int, int64_t lo, int64_t hi) {
-        for (int64_t off = lo; off < hi; off += kMaxStridedChunk) {
-          const int64_t len =
-              (hi - off < kMaxStridedChunk) ? (hi - off) : kMaxStridedChunk;
-          pw_ray_ig_vec(len, g_vec + off, z_in + 2LL * off, alpha,
-                        z_out + 2LL * off, accum);
-        }
-      });
+  cp2k::hpc::parallel_range(ng, 2048, 0, [&](int, int64_t lo, int64_t hi) {
+    ig_mul<1>(hi - lo, g_vec + lo, alpha, z_in + 2 * lo, z_out + 2 * lo, accum);
+  });
 }
 
 void derive_strided(int64_t ng, int32_t dir0, const double *g3,
                     const double *z_in, double *z_out, double alpha,
                     int32_t accum) {
-  if (ng <= 0)
-    return;
-  cp2k::hpc::parallel_range(
-      ng, 2048, 0, [&](int, int64_t lo, int64_t hi) {
-        for (int64_t off = lo; off < hi; off += kMaxStridedChunk) {
-          const int64_t len =
-              (hi - off < kMaxStridedChunk) ? (hi - off) : kMaxStridedChunk;
-          pw_derive_strided(len, dir0, g3 + 3LL * off, z_in + 2LL * off,
-                            z_out + 2LL * off, alpha, accum);
-        }
-      });
+  cp2k::hpc::parallel_range(ng, 2048, 0, [&](int, int64_t lo, int64_t hi) {
+    ig_mul<3>(hi - lo, g3 + 3 * lo + dir0, alpha, z_in + 2 * lo, z_out + 2 * lo,
+              accum);
+  });
 }
 
 void pack_3d_box_dp(const double *src, int32_t nx_s, int32_t ny_s, int32_t x0,
@@ -180,16 +165,18 @@ void pw_axpy_f64(int64_t n, double alpha, double beta, const double *x,
     } else if (alpha == 1.0) {
       std::memcpy(y, x, static_cast<size_t>(n) * sizeof(double));
     } else {
-      cp2k::hpc::parallel_range(
-          n, kOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-            linalg_scale(hi - lo, x + lo, alpha, y + lo);
-          });
+      cp2k::hpc::parallel_range(n, kOmpMin, 0,
+                                [&](int, int64_t lo, int64_t hi) {
+                                  scale_dp(hi - lo, x + lo, alpha, y + lo);
+                                });
     }
   } else {
-    cp2k::hpc::parallel_range(
-        n, kOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-          linalg_axpby(hi - lo, x + lo, beta, alpha, y + lo);
-        });
+    cp2k::hpc::parallel_range(n, kOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
+      const double *__restrict__ xs = x + lo;
+      double *__restrict__ ys = y + lo;
+      for (int64_t i = 0; i < hi - lo; ++i)
+        ys[i] = std::fma(beta, ys[i], alpha * xs[i]);
+    });
   }
 }
 

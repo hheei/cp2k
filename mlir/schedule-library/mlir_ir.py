@@ -503,7 +503,7 @@ def emit_1d_vec_loop(
 
 
 class VecCtx:
-    """Unified vector/scalar emitter for `direct_vector` 1D kernels (width > 1 or 1)."""
+    """Unified vector/scalar emitter for `direct` 1D kernels (width > 1 or 1)."""
 
     _INTER_4 = (0, 4, 1, 5, 2, 6, 3, 7)
     _DEINT_RE = (0, 2, 4, 6)
@@ -609,12 +609,15 @@ def call_tile64(
     out_bufs: Sequence[ir.Value],
     *,
     lead_args: Sequence[ir.Value] = (),
+    mid_tensors: Sequence[ir.Value] = (),
 ) -> None:
     """Invoke a staged `tile64` tensor kernel in place on 1D memref buffers (0 heap/stack temporaries).
 
-    Call operands: `lead_args, ins, extra_args, outs`.
+    Call operands: `lead_args, ins, mid_tensors, extra_args, outs`. `mid_tensors` are already
+    tensor-valued inputs (e.g. results threaded from a previous tile call), passed through
+    without a second `restrict` view of their backing buffers.
     """
-    t_ins = [to_tensor_restrict(b, writable=False) for b in in_bufs]
+    t_ins = [to_tensor_restrict(b, writable=False) for b in in_bufs] + list(mid_tensors)
     t_outs = [to_tensor_restrict(b, writable=True) for b in out_bufs]
     res_tys = [o.type for o in t_outs]
     res = func.CallOp(res_tys, tile_fn, list(lead_args) + t_ins + list(extra_args) + t_outs).results

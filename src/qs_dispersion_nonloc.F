@@ -28,7 +28,9 @@ MODULE qs_dispersion_nonloc
    USE ISO_C_BINDING,                   ONLY: C_ASSOCIATED,&
                                               C_F_POINTER,&
                                               C_INT32_T,&
-                                              C_INT64_T
+                                              C_INT64_T,&
+                                              C_NULL_PTR,&
+                                              C_SIZE_T
    USE bibliography,                    ONLY: Dion2004,&
                                               Romanperez2009,&
                                               Sabatini2013,&
@@ -351,16 +353,24 @@ MODULE qs_dispersion_nonloc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: a, b
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: out
       END SUBROUTINE cp2k_vdw_add_out_plane
-      SUBROUTINE xc_vdw_fma_plane(n, hpot, drho, flux, out) &
-         BIND(C, name="xc_vdw_fma_plane")
+      SUBROUTINE cp2k_vdw_fma_plane(n, hpot, drho, flux, out) &
+         BIND(C, name="cp2k_vdw_fma_plane")
          IMPORT :: C_DOUBLE, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: hpot, drho, flux
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: out
-      END SUBROUTINE xc_vdw_fma_plane
+      END SUBROUTINE cp2k_vdw_fma_plane
+      FUNCTION cp2k_mlir_vdw_energy_half_workspace_bytes(nx, nqs, nthreads) RESULT(nbytes) &
+         BIND(C, name="cp2k_mlir_vdw_energy_half_workspace_bytes")
+         IMPORT :: C_INT32_T, C_INT64_T, C_SIZE_T
+         INTEGER(KIND=C_INT64_T), VALUE                     :: nx, nqs
+         INTEGER(KIND=C_INT32_T), VALUE                     :: nthreads
+         INTEGER(KIND=C_SIZE_T)                             :: nbytes
+      END FUNCTION cp2k_mlir_vdw_energy_half_workspace_bytes
       FUNCTION cp2k_mlir_vdw_energy_half(nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, &
                                          nqs, nr_points, dk, b2, inv_N, energy_only, &
-                                         kernel_ptr, d2phi_ptr, thetas_h, e_acc_out) RESULT(status) &
+                                         kernel_ptr, d2phi_ptr, thetas_h, workspace, &
+                                         workspace_elems, e_acc_out) RESULT(status) &
          BIND(C, name="cp2k_mlir_vdw_energy_half")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT32_T, C_INT64_T, C_PTR
          INTEGER(KIND=C_INT64_T), VALUE                     :: nx, ny, nz, nz_h, nray_loc, &
@@ -370,6 +380,8 @@ MODULE qs_dispersion_nonloc
          INTEGER(KIND=C_INT32_T), VALUE                     :: energy_only
          TYPE(C_PTR), VALUE                                 :: kernel_ptr, d2phi_ptr
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), INTENT(INOUT) :: thetas_h
+         TYPE(C_PTR), VALUE                                 :: workspace
+         INTEGER(KIND=C_INT64_T), VALUE                     :: workspace_elems
          REAL(KIND=C_DOUBLE), INTENT(OUT)                   :: e_acc_out
          INTEGER(KIND=C_INT32_T)                            :: status
       END FUNCTION cp2k_mlir_vdw_energy_half
@@ -592,7 +604,7 @@ CONTAINS
       IF (.NOT. ok) RETURN
 
       ! Ensure R2C plan exists so UKS B=2 and INT32 MPI overflow limits are checked identically
-      CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur)
+      CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur, dispersion_env%nqs)
       IF (nspin == 2) THEN
          batch_cfg = INT(cp2k_mlir_vdw_get_batch())
          ok = (batch_cfg == 2) .AND. (dispersion_env%nqs >= 2) .AND. &
@@ -806,7 +818,7 @@ CONTAINS
             END IF
          END IF
 
-         CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur)
+         CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur, dispersion_env%nqs)
          ALLOCATE (spline_bin_t(nz, ny, nx_loc))
          ! int8 spline bins with vacuum sentinel if they can hold all intervals, int32 otherwise
          IF (dispersion_env%nqs <= 128) ALLOCATE (spline_bin8_t(nz, ny, nx_loc))
@@ -1490,11 +1502,12 @@ CONTAINS
 !> \param plan cached plan structure
 !> \param grid plane-wave grid
 !> \param plan_style CP2K FFTW plan style (1..4)
+!> \param nqs number of q-mesh points (sizes the plan-owned vdW_energy_half workspace)
 ! **************************************************************************************************
-   SUBROUTINE vdw_r2c_plan_ensure(plan, grid, plan_style)
+   SUBROUTINE vdw_r2c_plan_ensure(plan, grid, plan_style, nqs)
       TYPE(vdw_r2c_plan_type), INTENT(INOUT)             :: plan
       TYPE(pw_grid_type), INTENT(IN)                     :: grid
-      INTEGER, INTENT(IN)                                :: plan_style
+      INTEGER, INTENT(IN)                                :: plan_style, nqs
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'vdw_r2c_plan_ensure'
 
@@ -1508,7 +1521,8 @@ CONTAINS
                                                             nr, nray_tot, nthreads, num_pe, nx, &
                                                             nx_loc, ny, nz, nz_h, off_r, rem_r, &
                                                             x_off_loc
-      INTEGER(KIND=int_8)                                :: cnt_8, disp_8, max_int4, &
+      INTEGER(KIND=C_SIZE_T)                             :: eh_bytes
+      INTEGER(KIND=int_8)                                :: cnt_8, disp_8, eh_elems, max_int4, &
                                                             nray_alloc_8, nray_tot_8
 #if defined(__FFTW3)
       INTEGER(KIND=int_8)                                :: max_peer_cnt_8, max_tot_8
@@ -1755,6 +1769,19 @@ CONTAINS
          CALL fftw_dealloc(sbuf_tmp)
          CALL fftw_dealloc(th_tmp)
 #endif
+      END IF
+
+      ! Plan-owned vdW_energy_half scratch: sized once per rebuild for this (nx, nqs, nthreads)
+      ! plan so the fused SCF-step contraction never allocates; NULL selects the Fortran path.
+      eh_bytes = cp2k_mlir_vdw_energy_half_workspace_bytes(INT(nx, KIND=C_INT64_T), &
+                                                           INT(nqs, KIND=C_INT64_T), &
+                                                           INT(nthreads, KIND=C_INT32_T))
+      eh_elems = INT(eh_bytes/8_C_SIZE_T, KIND=int_8)
+      IF (eh_elems > 0 .AND. eh_elems <= INT(HUGE(0), KIND=int_8)) THEN
+         CALL fftw_alloc(plan%ws_eh, [INT(eh_elems)])
+         IF (.NOT. ASSOCIATED(plan%ws_eh)) THEN
+            CPABORT("fftw_alloc failed for vdW energy_half workspace")
+         END IF
       END IF
 
       plan%valid = .TRUE.
@@ -2701,7 +2728,9 @@ CONTAINS
                                                             u1_re, u2_im, u2_re
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: kernel_of_k
       INTEGER(KIND=C_INT32_T)                            :: mlir_eo, mlir_rc
+      INTEGER(KIND=C_INT64_T)                            :: ws_elems
       REAL(KIND=C_DOUBLE)                                :: mlir_b2(3), mlir_e_acc
+      TYPE(C_PTR)                                        :: ws_ptr
 
       CALL timeset(routineN, handle)
 
@@ -2739,6 +2768,12 @@ CONTAINS
          mlir_eo = MERGE(1_C_INT32_T, 0_C_INT32_T, energy_only)
          mlir_b2(:) = REAL(b2(:), KIND=C_DOUBLE)
          mlir_e_acc = 0.0_C_DOUBLE
+         ws_ptr = C_NULL_PTR
+         ws_elems = 0_C_INT64_T
+         IF (ASSOCIATED(plan%ws_eh)) THEN
+            ws_ptr = C_LOC(plan%ws_eh(1))
+            ws_elems = SIZE(plan%ws_eh, KIND=C_INT64_T)
+         END IF
          mlir_rc = cp2k_mlir_vdw_energy_half( &
                    INT(nx, KIND=C_INT64_T), INT(ny, KIND=C_INT64_T), &
                    INT(nz, KIND=C_INT64_T), INT(nz_h, KIND=C_INT64_T), &
@@ -2749,7 +2784,7 @@ CONTAINS
                    mlir_b2, REAL(inv_N, KIND=C_DOUBLE), mlir_eo, &
                    C_LOC(dispersion_env%kernel(1, 1, 0)), &
                    C_LOC(dispersion_env%d2phi_dk2(1, 1, 0)), &
-                   thetas_h, mlir_e_acc)
+                   thetas_h, ws_ptr, ws_elems, mlir_e_acc)
          IF (mlir_rc == 0_C_INT32_T) THEN
             vdW_xc_energy = REAL(mlir_e_acc, KIND=dp)*(0.5_dp*grid%vol*inv_N2)
             CALL timestop(handle)
@@ -4579,17 +4614,17 @@ CONTAINS
             DO ix = 1, nx_loc
                DO idir = 1, 3
                   IF (idir == 1) THEN
-                     CALL xc_vdw_fma_plane(INT(nplane, KIND=C_INT64_T), &
-                                           hpot_t(:, :, ix), drho_t(:, :, ix, 1), &
-                                           plan%ws_q0_t(:, :, ix), r_pl)
+                     CALL cp2k_vdw_fma_plane(INT(nplane, KIND=C_INT64_T), &
+                                             hpot_t(:, :, ix), drho_t(:, :, ix, 1), &
+                                             plan%ws_q0_t(:, :, ix), r_pl)
                   ELSE IF (idir == 2) THEN
-                     CALL xc_vdw_fma_plane(INT(nplane, KIND=C_INT64_T), &
-                                           hpot_t(:, :, ix), drho_t(:, :, ix, 2), &
-                                           plan%ws_dq0_drho_t(:, :, ix), r_pl)
+                     CALL cp2k_vdw_fma_plane(INT(nplane, KIND=C_INT64_T), &
+                                             hpot_t(:, :, ix), drho_t(:, :, ix, 2), &
+                                             plan%ws_dq0_drho_t(:, :, ix), r_pl)
                   ELSE
-                     CALL xc_vdw_fma_plane(INT(nplane, KIND=C_INT64_T), &
-                                           hpot_t(:, :, ix), drho_t(:, :, ix, 3), &
-                                           plan%ws_dq0_dgradrho_t(:, :, ix), r_pl)
+                     CALL cp2k_vdw_fma_plane(INT(nplane, KIND=C_INT64_T), &
+                                             hpot_t(:, :, ix), drho_t(:, :, ix, 3), &
+                                             plan%ws_dq0_dgradrho_t(:, :, ix), r_pl)
                   END IF
                   CALL fftw3_execute_r2c_2d(plan%plan_r2c_2d, r_pl, c_pl)
                   CALL cp2k_vdw_pack_rtile_plane(INT(num_pe, KIND=C_INT), INT(ix - 1, KIND=C_INT), &
@@ -4730,7 +4765,7 @@ CONTAINS
       nqs = dispersion_env%nqs
 
       ! Ensure FFTW plans & ray-tiled counts exist first so overflow guards can check exact counts
-      CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur)
+      CALL vdw_r2c_plan_ensure(dispersion_env%r2c_plan, grid, plan_style_cur, dispersion_env%nqs)
 
       batch_cfg = INT(cp2k_mlir_vdw_get_batch())
       persist_thetas = (cp2k_mlir_vdw_get_persist_thetas() /= 0_C_INT32_T)

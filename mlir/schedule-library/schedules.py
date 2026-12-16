@@ -113,28 +113,26 @@ SUPPORTED_MASKED_2D_NC: Tuple[int, ...] = (4, 10, 20, 35)
 
 @dataclass(frozen=True)
 class PatternContract:
-    """Explicit contract coupling a payload's `cp2k.pattern` to its schedule's expected roles."""
+    """Explicit contract coupling a payload's `cp2k.pattern` to its schedule's expected roles.
+
+    `dispatch_roles` are mutually exclusive variant markers: at most one may occur per function,
+    and the schedule selects its variant from the one present (none = default variant).
+    """
     pipelines: FrozenSet[str]
     required_roles: FrozenSet[str]
     optional_roles: FrozenSet[str] = frozenset()
+    dispatch_roles: FrozenSet[str] = frozenset()
     required_nc_on_role: Optional[str] = None
     allowed_nc_values: FrozenSet[int] = frozenset()
 
 
 PATTERN_CONTRACTS: Dict[str, PatternContract] = {
-    "contraction_2cons": PatternContract(
+    # Small dense contraction + dot epilogue; `consumer_scale` marks the full (scaled-update) variant.
+    "contraction": PatternContract(
         pipelines=frozenset({"cpu_compute_bound", "gpu_compute"}),
-        required_roles=frozenset(
-            {"producer", "fill_acc", "contraction", "consumer_scale", "consumer_dotmul", "consumer_dotcol", "consumer_dotred"}
-        ),
+        required_roles=frozenset({"producer", "fill_acc", "contraction", "consumer_dotmul", "consumer_dotcol", "consumer_dotred"}),
         optional_roles=frozenset({"fill_col", "fill_dotcol", "fill_red"}),
-    ),
-    "contraction_1cons": PatternContract(
-        pipelines=frozenset({"cpu_compute_bound", "gpu_compute"}),
-        required_roles=frozenset(
-            {"producer", "fill_acc", "contraction", "consumer_dotmul", "consumer_dotcol", "consumer_dotred"}
-        ),
-        optional_roles=frozenset({"fill_col", "fill_dotcol", "fill_red"}),
+        dispatch_roles=frozenset({"consumer_scale"}),
     ),
     "mem_producer_consumer": PatternContract(
         pipelines=frozenset({"cpu_memory_bound", "gpu_memory"}),
@@ -149,35 +147,23 @@ PATTERN_CONTRACTS: Dict[str, PatternContract] = {
         pipelines=frozenset({"cpu_memory_bound", "gpu_memory"}),
         required_roles=frozenset({"mem_stage", "mem_consumer"}),
     ),
-    "direct_vector": PatternContract(
-        pipelines=frozenset({"cpu_memory_bound"}),
+    # Hand-structured kernels (explicit vector / static loops): no transform schedule applies.
+    "direct": PatternContract(
+        pipelines=frozenset({"cpu_memory_bound", "cpu_masked_span"}),
         required_roles=frozenset(),
     ),
-    "grid_masked_1d": PatternContract(
+    # Masked dynamic-span grid kernels; the role present selects 1D / 2D (nc-specialized) /
+    # plane-column tiling, and no role selects the padded plane reduction.
+    "grid_masked": PatternContract(
         pipelines=frozenset({"cpu_masked_span", "gpu_grid"}),
-        required_roles=frozenset({"masked_1d_op"}),
-    ),
-    "grid_masked_2d": PatternContract(
-        pipelines=frozenset({"cpu_masked_span", "gpu_grid"}),
-        required_roles=frozenset({"masked_2d_op"}),
+        required_roles=frozenset(),
+        dispatch_roles=frozenset({"masked_1d_op", "masked_2d_op", "tail_masked_op"}),
         required_nc_on_role="masked_2d_op",
         allowed_nc_values=frozenset(SUPPORTED_MASKED_2D_NC),
-    ),
-    "grid_plane_col": PatternContract(
-        pipelines=frozenset({"cpu_masked_span"}),
-        required_roles=frozenset({"tail_masked_op"}),
-    ),
-    "grid_masked_red": PatternContract(
-        pipelines=frozenset({"cpu_masked_span"}),
-        required_roles=frozenset(),
     ),
     "grid_gpu_int": PatternContract(
         pipelines=frozenset({"gpu_grid"}),
         required_roles=frozenset({"grid_int_contract", "grid_view_p", "grid_view_g"}),
-    ),
-    "grid_tri_static": PatternContract(
-        pipelines=frozenset({"cpu_masked_span"}),
-        required_roles=frozenset(),
     ),
 }
 
@@ -226,12 +212,15 @@ def validate_payload_contract(mod: ir.Module, pipeline: str) -> None:
 
         op.operation.walk(_visit)
         missing = contract.required_roles - found_roles
-        allowed = contract.required_roles | contract.optional_roles
+        allowed = contract.required_roles | contract.optional_roles | contract.dispatch_roles
         unexpected = found_roles - allowed
+        variants = found_roles & contract.dispatch_roles
         if missing:
             errors.append(f"missing required {ATTR_ROLE}(s): {sorted(missing)}")
         if unexpected:
             errors.append(f"unexpected {ATTR_ROLE}(s): {sorted(unexpected)} (allowed: {sorted(allowed)})")
+        if len(variants) > 1:
+            errors.append(f"mutually exclusive dispatch {ATTR_ROLE}s co-occur: {sorted(variants)}")
         if errors:
             raise ValueError(
                 f"Schedule contract violation in @{fn_name} ({ATTR_PATTERN}='{pat}', pipeline='{pipeline}'): "
@@ -346,6 +335,24 @@ def _alts(scope: ir.Value, branches: Sequence[Callable[[ir.Value], None]]) -> No
             transform.YieldOp()
 
 
+def _dispatch_on_role(
+    scope: ir.Value, variants: Sequence[Tuple[Optional[str], Callable[[ir.Value], None]]]
+) -> None:
+    """Apply the first variant whose guard `cp2k.role` occurs in `scope` (`None` = default).
+
+    The guard split-handle fails silenceably on an empty match, so `transform.alternatives`
+    rolls back and tries the next variant (PatternContract `dispatch_roles`).
+    """
+    def _guarded(role: Optional[str], fn: Callable[[ir.Value], None]) -> Callable[[ir.Value], None]:
+        def _branch(f: ir.Value) -> None:
+            if role is not None:
+                transform.SplitHandleOp([_any()], _match(f, role=role), overflow_result=0, pass_through_empty_handle=False)
+            fn(f)
+        return _branch
+
+    _alts(scope, [_guarded(r, fn) for r, fn in variants])
+
+
 def _patterns(target: ir.Value, *fns: Callable[[], None], cse: bool = False) -> None:
     ap = transform.ApplyPatternsOp(target)
     with ir.InsertionPoint(ap.patterns):
@@ -395,18 +402,21 @@ def _tile_forall(op: ir.Value, sizes: Sequence[int]) -> Tuple[ir.Value, ir.Value
 # ---------------------------------------------------------------------------
 # 1. CPU Compute-Bound Small Contraction
 # ---------------------------------------------------------------------------
-def _schedule_contraction(f: ir.Value, tile_q2: int, *, two_cons: bool, peel: bool, unroll: int = 2) -> None:
+def _schedule_contraction(f: ir.Value, tile_q2: int, *, peel: bool, unroll: int = 2) -> None:
     _, loop_dr = _tile_for(_match(f, role="consumer_dotred"), [tile_q2])
     for role in ("consumer_dotcol", "fill_col", "consumer_dotmul"):
         _fuse_into(_match(f, role=role), loop_dr)
 
-    if two_cons:
-        _, loop_sc = _tile_for(_match(f, role="consumer_scale"), [0, tile_q2])
+    # Full variant only (0 or 1 `consumer_scale`): tile the scaled update and sibling-fuse it
+    # into the dot-reduction loop; then re-derive the q2 loop from the tiled reduction.
+    def _fuse_scale(sc: ir.Value) -> None:
+        _, loop_sc = _tile_for(sc, [0, tile_q2])
         transform.ApplyCommonSubexpressionEliminationOp(f)
-        loop_q2 = tloop.LoopFuseSiblingOp(_for_t(), loop_sc, loop_dr).result
+        tloop.LoopFuseSiblingOp(_for_t(), loop_sc, loop_dr)
         transform.ApplyCommonSubexpressionEliminationOp(f)
-    else:
-        loop_q2 = loop_dr
+
+    _foreach(_match(f, role="consumer_scale"), _fuse_scale)
+    loop_q2 = transform.GetParentOp(_for_t(), _match(f, role="consumer_dotred"), op_name="scf.for").result
 
     mm_q2, _ = _fuse_into(_match(f, role="contraction"), loop_q2)
     _fuse_into(_match(f, role="fill_acc"), loop_q2)
@@ -436,13 +446,10 @@ def _schedule_contraction(f: ir.Value, tile_q2: int, *, two_cons: bool, peel: bo
 
 
 def _stage1_cpu_compute(root: ir.Value, target: TargetSpec) -> None:
-    for pat, two_cons in (("contraction_2cons", True), ("contraction_1cons", False)):
-        _foreach(
-            _match(root, ops=["func.func"], pattern=pat),
-            lambda f, tc=two_cons: _schedule_contraction(
-                f, target.tile_w, two_cons=tc, peel=target.peel_contraction, unroll=target.unroll
-            ),
-        )
+    _foreach(
+        _match(root, ops=["func.func"], pattern="contraction"),
+        lambda f: _schedule_contraction(f, target.tile_w, peel=target.peel_contraction, unroll=target.unroll),
+    )
 
 
 def _stage2_cpu_compute(root: ir.Value) -> None:
@@ -478,10 +485,7 @@ def _stage2_cpu_compute(root: ir.Value) -> None:
 def _stage3_cpu_compute(root: ir.Value, target: TargetSpec) -> None:
     if not target.peel_contraction:
         return
-    funcs = transform.MergeHandlesOp([
-        _match(root, ops=["func.func"], pattern="contraction_2cons"),
-        _match(root, ops=["func.func"], pattern="contraction_1cons"),
-    ]).result
+    funcs = _match(root, ops=["func.func"], pattern="contraction")
 
     def _fuse_n(n_loops: int) -> Callable[[ir.Value], None]:
         def _branch(cand: ir.Value) -> None:
@@ -595,21 +599,20 @@ def _stage2_cpu_masked_span(root: ir.Value, target: TargetSpec) -> None:
         )
         _hoist_and_clean(f)
 
-    for pat, fn in (
-        ("grid_masked_1d", _vec_1d),
-        ("grid_masked_2d", _vec_2d),
-        ("grid_plane_col", _vec_col),
-        ("grid_masked_red", _vec_red),
-    ):
-        _foreach(_match(root, ops=["func.func"], pattern=pat), fn)
+    _foreach(
+        _match(root, ops=["func.func"], pattern="grid_masked"),
+        lambda f: _dispatch_on_role(
+            f, [("masked_1d_op", _vec_1d), ("masked_2d_op", _vec_2d), ("tail_masked_op", _vec_col), (None, _vec_red)]
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
 # 4. NVIDIA GPU scf.forall Fusion Schedules
 # ---------------------------------------------------------------------------
 def _stage1_gpu_compute(root: ir.Value) -> None:
-    def _sched(f: ir.Value) -> None:
-        _, fa = _tile_forall(_match(f, role="consumer_scale"), [0, 1])
+    def _sched(f: ir.Value, sc: ir.Value) -> None:
+        _, fa = _tile_forall(sc, [0, 1])
         mm_t, _ = _fuse_into(_match(f, role="contraction"), fa)
         _fuse_into(_match(f, role="fill_acc"), fa)
         prod_t, _ = _fuse_into(_match(f, role="producer"), fa)
@@ -617,7 +620,11 @@ def _stage1_gpu_compute(root: ir.Value) -> None:
         _fuse_into(prod_t, lq1)
         _cleanup_tiling(f, cse=False)
 
-    _foreach(_match(root, ops=["func.func"], pattern="contraction_2cons"), _sched)
+    # Only the full (scaled-update) variant is device-scheduled; energy-only cores stay host-side.
+    _foreach(
+        _match(root, ops=["func.func"], pattern="contraction"),
+        lambda f: _foreach(_match(f, role="consumer_scale"), lambda sc: _sched(f, sc)),
+    )
 
 
 _GPU_MAX_STAGES = 4
@@ -651,12 +658,22 @@ def _stage1_gpu_memory(root: ir.Value) -> None:
 
 
 def _stage1_gpu_grid(root: ir.Value) -> None:
-    for pat, role, sz in (("grid_masked_2d", "masked_2d_op", [0, 1]), ("grid_masked_1d", "masked_1d_op", [1])):
-        def _simple(f: ir.Value, r: str = role, s: Sequence[int] = sz) -> None:
-            _tile_forall(_match(f, role=r), s)
+    def _simple(role: str, sizes: Sequence[int]) -> Callable[[ir.Value], None]:
+        def _sched(f: ir.Value) -> None:
+            _tile_forall(_match(f, role=role), sizes)
             _cleanup_tiling(f, cse=False)
+        return _sched
 
-        _foreach(_match(root, ops=["func.func"], pattern=pat), _simple)
+    _foreach(
+        _match(root, ops=["func.func"], pattern="grid_masked"),
+        lambda f: _dispatch_on_role(
+            f, [
+                ("masked_2d_op", _simple("masked_2d_op", [0, 1])),
+                ("masked_1d_op", _simple("masked_1d_op", [1])),
+                (None, lambda _: None),
+            ]
+        ),
+    )
 
     def _sched_int(f: ir.Value) -> None:
         t, fa = _tile_forall(_match(f, role="grid_int_contract"), [1, 1, 0])

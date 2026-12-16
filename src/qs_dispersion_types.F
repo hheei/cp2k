@@ -91,6 +91,9 @@ MODULE qs_dispersion_types
       INTEGER, DIMENSION(:), ALLOCATABLE     :: scount_rt, sdispl_rt, rcount_rt, rdispl_rt
       INTEGER                                :: send_total_rt = 0, recv_total_rt = 0
       TYPE(C_PTR)                            :: plan_x_fw_b3 = C_NULL_PTR
+      ! Plan-owned vdW_energy_half scratch, sized once per plan (nx, nqs, nthreads) and freed
+      ! only in vdw_r2c_plan_release (NULL when the fused kernel does not apply)
+      REAL(KIND=C_DOUBLE), DIMENSION(:), CONTIGUOUS, POINTER :: ws_eh => NULL()
       ! Persistent reusable workspace (allocated lazily, freed in vdw_r2c_plan_release)
       LOGICAL                                :: ws_valid = .FALSE.
       INTEGER                                :: ws_batch = 0, ws_nqs = 0
@@ -347,6 +350,7 @@ CONTAINS
       CALL fftw3_destroy_raw_plan(plan%plan_x_bw_rem)
       IF (ASSOCIATED(plan%x_scratch_a)) CALL fftw_dealloc(plan%x_scratch_a)
       IF (ASSOCIATED(plan%x_scratch_b)) CALL fftw_dealloc(plan%x_scratch_b)
+      IF (ASSOCIATED(plan%ws_eh)) CALL fftw_dealloc(plan%ws_eh)
       CALL fft_destroy_plan(plan%plan_x_fw)
       CALL fft_destroy_plan(plan%plan_x_bw)
       IF (ALLOCATED(plan%x_cnt)) DEALLOCATE (plan%x_cnt)

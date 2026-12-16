@@ -996,9 +996,6 @@ static void test_xc_vdw_fuse_kernels(void) {
     double *bx0 = (double *)malloc(alloc * sizeof(double));
     double *by0 = (double *)malloc(alloc * sizeof(double));
     double *bz0 = (double *)malloc(alloc * sizeof(double));
-    double *hpot = (double *)malloc(alloc * sizeof(double));
-    double *drho = (double *)malloc(alloc * sizeof(double));
-    double *fma_out = (double *)malloc(alloc * sizeof(double));
     for (int64_t i = 0; i < n; ++i) {
       da[i] = sin(0.17 * i + 0.2);
       db[i] = cos(0.23 * i - 0.3);
@@ -1013,14 +1010,10 @@ static void test_xc_vdw_fuse_kernels(void) {
       bx[i] = bx0[i] = cos(0.21 * i);
       by[i] = by0[i] = sin(0.29 * i);
       bz[i] = bz0[i] = cos(0.37 * i);
-      hpot[i] = 0.5 * cos(0.07 * i + 0.1);
-      drho[i] = 0.8 * sin(0.05 * i - 0.2);
       fout[i] = dt[i];
-      fma_out[i] = NAN;
     }
     cp2k_mlir_xc_vdw_rks_fxc(n, cut, nt, fout);
     cp2k_mlir_xc_vdw_uks_flux(n, cut, da, na, db, nb, ax, ay, az, bx, by, bz);
-    xc_vdw_fma_plane(n, hpot, drho, ax, fma_out);
     for (int64_t i = 0; i < n; ++i) {
       const double ft_ref = dt[i] / ((nt[i] > cut) ? nt[i] : cut);
       const double fa_ref = da[i] / ((na[i] > cut) ? na[i] : cut);
@@ -1031,11 +1024,9 @@ static void test_xc_vdw_fuse_kernels(void) {
       const double bx_ref = bx0[i] * fb_ref;
       const double by_ref = by0[i] * fb_ref;
       const double bz_ref = bz0[i] * fb_ref;
-      const double fma_ref = hpot[i] * drho[i] + ax_ref;
       if (!isfinite(fout[i]) || !isfinite(ft_ref) || !isfinite(ax[i]) ||
           !isfinite(ay[i]) || !isfinite(az[i]) || !isfinite(bx[i]) ||
-          !isfinite(by[i]) || !isfinite(bz[i]) || !isfinite(fma_out[i]) ||
-          !isfinite(fma_ref)) {
+          !isfinite(by[i]) || !isfinite(bz[i])) {
         fprintf(stderr, "FAIL [xc_vdw_fuse]: non-finite at n=%lld i=%lld\n",
                 (long long)n, (long long)i);
         exit(1);
@@ -1047,10 +1038,9 @@ static void test_xc_vdw_fuse_kernels(void) {
       double rel_bx = fabs(bx[i] - bx_ref) / fmax(fabs(bx_ref), 1.0);
       double rel_by = fabs(by[i] - by_ref) / fmax(fabs(by_ref), 1.0);
       double rel_bz = fabs(bz[i] - bz_ref) / fmax(fabs(bz_ref), 1.0);
-      double rel_fm = fabs(fma_out[i] - fma_ref) / fmax(fabs(fma_ref), 1.0);
-      max_err = fmax(max_err, fmax(fmax(rel_ft, rel_fm),
-                                   fmax(fmax(rel_ax, fmax(rel_ay, rel_az)),
-                                        fmax(rel_bx, fmax(rel_by, rel_bz)))));
+      max_err =
+          fmax(max_err, fmax(rel_ft, fmax(fmax(rel_ax, fmax(rel_ay, rel_az)),
+                                          fmax(rel_bx, fmax(rel_by, rel_bz)))));
     }
     free(da);
     free(na);
@@ -1071,9 +1061,6 @@ static void test_xc_vdw_fuse_kernels(void) {
     free(bx0);
     free(by0);
     free(bz0);
-    free(hpot);
-    free(drho);
-    free(fma_out);
   }
   if (max_err > 1e-14) {
     fprintf(stderr, "FAIL [xc_vdw_fuse]: max_rel=%.3e > 1e-14\n", max_err);

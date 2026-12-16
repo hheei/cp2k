@@ -18,6 +18,23 @@
 
 #include <stdint.h>
 
+/* Data layout, aliasing & ownership contract (plain-old-data FP64/int32):
+ *  - r3d/c3d: the rank's local x-slab of CP2K's XYZ pw array, Fortran
+ *    column-major, x fastest: off = ix_loc + nx_loc*(iy + ny*iz); c3d holds
+ *    interleaved (re, im) pairs at 2*off.
+ *  - pw_c1d / rho_g*: ngpts complex coefficients as interleaved (re, im) FP64
+ *    in the order of g_hat, which is [ngpts][3] int32 Miller indices (l, m, n),
+ *    possibly negative. gidx is 1-based into that order.
+ *  - yzp: [np][max_nray][2] 1-based (iy, iz) ray coordinates per rank; nyzray,
+ *    x_start, x_cnt: [np]. Half-Z plans keep only rays with iz < nz/2 + 1.
+ *  - Ownership: plan handles, FFTW plans, ray maps and scratch live in the
+ *    plan registry until cp2k_mlir_pw_plan_release / cp2k_mlir_pw_finalize.
+ *    Buffers/count arrays from cp2k_mlir_pw_acquire_mpi_bufs are borrowed and
+ *    valid only until cp2k_mlir_pw_release_mpi_bufs. Caller arrays are never
+ *    retained beyond the call.
+ *  - Aliasing: distinct array arguments of one call must not overlap, except
+ *    where an argument is updated in place (y in axpy, dst in *_add/_accum). */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -139,9 +156,24 @@ void cp2k_mlir_pw_axpy_c1d_gidx(int64_t ng, double alpha, int32_t mode,
                                 double *dst);
 
 /* ============================================================================
- * 6. MLIR-Backed G-Space Derivatives & General Scatter/Gather Helpers
+ * 6. G-Space Derivatives & Portable Elementwise Helpers
  * ============================================================================
  */
+/* Portable OpenMP elementwise helpers (no MLIR payload, no 2^28 chunking).
+ * Complex buffers are interleaved (re, im) FP64 pairs of length 2*n; inputs and
+ * outputs must not overlap. Element i of a real array pairs with complex i. */
+void cp2k_pw_r2c_dp(int64_t n, const double *src, double *dst);
+void cp2k_pw_c2r_dp(int64_t n, const double *src, double *dst);
+void cp2k_pw_pack_pair_dp(int64_t n, const double *a, const double *b,
+                          double sa, double sb, double *dst);
+void cp2k_pw_pack_pair_scaled_dp(int64_t n, const double *a, const double *b,
+                                 const double *scale_a, const double *scale_b,
+                                 double sa, double sb, double *dst);
+void cp2k_pw_unpack_pair_dp(int64_t n, const double *src, double *a, double *b,
+                            int32_t add_mode);
+void cp2k_pw_ig_mul_ortho_dp(int64_t ng, const double *g_nyq,
+                             const double *z_in, double *z_out, int32_t accum);
+
 void cp2k_mlir_pw_derive_gvec(int64_t ng, const double *g_vec,
                               const double *z_in, double *z_out, double alpha,
                               int32_t accum);

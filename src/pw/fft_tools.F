@@ -184,16 +184,16 @@ MODULE fft_tools
       MODULE PROCEDURE fft3d_s, fft3d_ps, fft3d_pb
    END INTERFACE
 
-   ! real <-> complex copies (direct MLIR BIND(C) kernels in pw_kernels_mlir.o)
+   ! real <-> complex copies (portable OpenMP C++ helpers in pw/pw_c_api.cpp)
    INTERFACE
-      SUBROUTINE cp2k_real_to_complex_dp(n, src, dst) BIND(C, name="pw_r2c")
+      SUBROUTINE cp2k_real_to_complex_dp(n, src, dst) BIND(C, name="cp2k_pw_r2c_dp")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: src
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: dst
       END SUBROUTINE cp2k_real_to_complex_dp
-      SUBROUTINE cp2k_complex_to_real_dp(n, src, dst) BIND(C, name="pw_c2r")
+      SUBROUTINE cp2k_complex_to_real_dp(n, src, dst) BIND(C, name="cp2k_pw_c2r_dp")
          IMPORT :: C_DOUBLE, C_DOUBLE_COMPLEX, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
@@ -488,7 +488,7 @@ CONTAINS
    END SUBROUTINE fft_c3d_buffer_put
 
 ! **************************************************************************************************
-!> \brief c(i) = CMPLX(r(i), 0.0_dp) for i = 1..n, threaded over contiguous chunks.
+!> \brief c(i) = CMPLX(r(i), 0.0_dp) for i = 1..n (OpenMP-threaded C++ helper).
 !> \param n number of elements
 !> \param r real input
 !> \param c complex output
@@ -498,31 +498,12 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(*), INTENT(IN)            :: r
       COMPLEX(KIND=dp), DIMENSION(*), INTENT(INOUT)      :: c
 
-      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
-      INTEGER                                            :: it, nt
-      INTEGER(KIND=int_8)                                :: i0, i1, pos, seg
-
       IF (n <= 0) RETURN
-      nt = 1
-!$    IF (n >= 4096_int_8) THEN
-!$       IF (.NOT. omp_in_parallel()) nt = omp_get_max_threads()
-!$    END IF
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, nt, r, c) PRIVATE(i0, i1, pos, seg) NUM_THREADS(nt) IF(nt > 1)
-      DO it = 0, nt - 1
-         i0 = (n*it)/nt + 1
-         i1 = (n*(it + 1))/nt
-         pos = i0
-         DO WHILE (pos <= i1)
-            seg = MIN(max_chunk, i1 - pos + 1_int_8)
-            CALL cp2k_real_to_complex_dp(seg, r(pos), c(pos))
-            pos = pos + seg
-         END DO
-      END DO
-!$OMP END PARALLEL DO
+      CALL cp2k_real_to_complex_dp(n, r, c)
    END SUBROUTINE fft_copy_r2c
 
 ! **************************************************************************************************
-!> \brief r(i) = REAL(c(i)) for i = 1..n, threaded over contiguous chunks.
+!> \brief r(i) = REAL(c(i)) for i = 1..n (OpenMP-threaded C++ helper).
 !> \param n number of elements
 !> \param c complex input
 !> \param r real output
@@ -532,27 +513,8 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(*), INTENT(IN)         :: c
       REAL(KIND=dp), DIMENSION(*), INTENT(INOUT)         :: r
 
-      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
-      INTEGER                                            :: it, nt
-      INTEGER(KIND=int_8)                                :: i0, i1, pos, seg
-
       IF (n <= 0) RETURN
-      nt = 1
-!$    IF (n >= 4096_int_8) THEN
-!$       IF (.NOT. omp_in_parallel()) nt = omp_get_max_threads()
-!$    END IF
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, nt, r, c) PRIVATE(i0, i1, pos, seg) NUM_THREADS(nt) IF(nt > 1)
-      DO it = 0, nt - 1
-         i0 = (n*it)/nt + 1
-         i1 = (n*(it + 1))/nt
-         pos = i0
-         DO WHILE (pos <= i1)
-            seg = MIN(max_chunk, i1 - pos + 1_int_8)
-            CALL cp2k_complex_to_real_dp(seg, c(pos), r(pos))
-            pos = pos + seg
-         END DO
-      END DO
-!$OMP END PARALLEL DO
+      CALL cp2k_complex_to_real_dp(n, c, r)
    END SUBROUTINE fft_copy_c2r
 
 ! **************************************************************************************************

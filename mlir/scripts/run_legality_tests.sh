@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Host-neutral ASan + UBSan standalone legality & numerical accuracy runner for CP2K MLIR kernels.
-# Builds all 12 production MLIR AOT objects + generated cp2k_mlir_kernels_abi.h, compiles the
+# Builds all registered production MLIR AOT objects + generated cp2k_mlir_kernels_abi.h, compiles the
 # consolidated src/{xc,pw,ot,aobasis}/ production modules + mlir/csrc/ bridges and all subsystem
 # legality & 113-bit math accuracy tests with -Wall -Wextra -Werror + ASan/UBSan.
 set -euo pipefail
@@ -15,8 +15,10 @@ else
   mkdir -p "$REPO_ROOT/tmp"
   OUT_DIR="$(mktemp -d "$REPO_ROOT/tmp/mlir-legality.XXXXXX")"
 fi
-IR_DIR="$OUT_DIR/ir"
-BIN_DIR="$OUT_DIR/bin"
+# Keep standalone artifacts in their own subtree so pointing the runner at a CMake build dir
+# never mixes test objects into `<build>/bin` or leaves a shadow `<build>/ir` next to `mlir/ir`.
+IR_DIR="$OUT_DIR/mlir-legality/ir"
+BIN_DIR="$OUT_DIR/mlir-legality/bin"
 mkdir -p "$IR_DIR" "$BIN_DIR"
 
 # Auto-discover optional dependency prefix relative to the active repository (FFTW3 / LibXC).
@@ -114,14 +116,14 @@ fi
 "$CC_BIN" -std=c11 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
   "$MLIR_DIR/tests/test_pw_fft_legality.c" \
   "$BIN_DIR/pw_fft_plan.o" "$BIN_DIR/pw_fft_exec.o" "$BIN_DIR/pw_ops.o" "$BIN_DIR/pw_c_api.o" \
-  "$IR_DIR/pw_kernels_mlir.o" "$IR_DIR/linalg_kernels_mlir.o" \
+  "$IR_DIR/pw_kernels_mlir.o" \
   "${LIB_FLAGS[@]}" "${RPATH_FLAGS[@]}" -lstdc++ -lfftw3 -lm -o "$BIN_DIR/test_pw_fft_legality"
 
-# Linalg & OT MLIR kernel unit test
-"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" -I"$IR_DIR" \
-  "$MLIR_DIR/tests/test_linalg_ot_kernels.cpp" \
-  "$IR_DIR/linalg_kernels_mlir.o" "$IR_DIR/ot_kernels_mlir.o" \
-  -lm -o "$BIN_DIR/test_linalg_ot_kernels"
+# OT portable C++ streaming helpers + MLIR p2m kernel unit test
+"$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
+  "$MLIR_DIR/tests/test_ot_kernels.cpp" \
+  "$IR_DIR/ot_kernels_mlir.o" \
+  -lm -o "$BIN_DIR/test_ot_kernels"
 
 # Built-in PBE RKS/UKS (d1 + d0 + padded tails)
 "$CXX_BIN" -std=c++20 "${SAN_FLAGS[@]}" "${INC_FLAGS[@]}" \
@@ -173,7 +175,7 @@ if [[ -n "$MPICXX_BIN" && -n "$MPIRUN_BIN" && ${#BLAS_LINK[@]} -gt 0 ]]; then
     "$MLIR_DIR/tests/test_ot_legality.cpp" \
     "$BIN_DIR/ot_distributed_ops.o" "$BIN_DIR/ot_preconditioner.o" \
     "$BIN_DIR/ot_minimizer.o" "$BIN_DIR/ot_c_api.o" \
-    "$IR_DIR/linalg_kernels_mlir.o" "$IR_DIR/ot_kernels_mlir.o" \
+    "$IR_DIR/ot_kernels_mlir.o" \
     "${BLAS_LINK[@]}" -lm -o "$BIN_DIR/test_ot_legality"
   RUN_OT_MPI=1
 fi
@@ -181,7 +183,7 @@ fi
 echo "=== [3/3] Running standalone legality suites under ASan+UBSan (1T & 2T) ==="
 NON_MPI_SUITES=(
   test_vdw_legality test_xc_gga_legality test_grid_legality test_pw_fft_legality
-  test_linalg_ot_kernels test_pbe_legality test_core_kernels test_core_pp_legality
+  test_ot_kernels test_pbe_legality test_core_kernels test_core_pp_legality
 )
 if [[ "$RUN_MATH_QUAD" -eq 1 ]]; then
   NON_MPI_SUITES+=(test_math_accuracy)

@@ -5,13 +5,17 @@
 /*    2. MLIR get_q0_on_grid_vdw (vacuum, interior, [35,40] sat, underflow,   */
 /*       |a|>=1e24, q_min clamp, DRSLL & LMKLL, non-multiple-of-64 tails)     */
 /*    3. Ray-tiled 3-dir fw_gather + FFTW3 unit-stride plan (div_hpot path)   */
+/*    4. Caller-owned energy_half workspace contract & C fma plane combine    */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_mlir_kernels_abi.h"
 #include "cp2k_mlir_vdw.h"
 
-#include <fftw3.h>
+#include <fftw3.h> /* before complex.h: keep fftw_complex as double[2] */
+/* clang-format off */
 #include <complex.h>
+/* clang-format on */
 #include <math.h>
+#include <omp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -169,6 +173,13 @@ static void test_vdw_energy_half_legality(void) {
     double *th_work = (double *)fftw_malloc(total * sizeof(double));
     for (size_t k = 0; k < total; k++)
       th_orig[k] = rand_u();
+    /* Plan-owned scratch, sized once for the current OpenMP team */
+    const size_t ws_bytes = cp2k_mlir_vdw_energy_half_workspace_bytes(
+        nx, NQS, (int32_t)omp_get_max_threads());
+    if (ws_bytes == 0 || ws_bytes % sizeof(double) != 0)
+      fail("cp2k_mlir_vdw_energy_half_workspace_bytes returned invalid size");
+    const int64_t ws_elems = (int64_t)(ws_bytes / sizeof(double));
+    double *ws = (double *)fftw_malloc(ws_bytes);
 
     for (int eo = 0; eo <= 1; eo++) {
       memcpy(th_work, th_orig, total * sizeof(double));
@@ -176,9 +187,20 @@ static void test_vdw_energy_half_legality(void) {
           nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, nr_points, dk,
           b2, inv_N, eo, K20, D20, th_orig, th_ref);
       double e_got = 0.0;
+      /* NULL / undersized workspace: status 3 before thetas_h is touched */
       int32_t rc = cp2k_mlir_vdw_energy_half(
           nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, NQS, nr_points,
-          dk, b2, inv_N, eo, K20, D20, th_work, &e_got);
+          dk, b2, inv_N, eo, K20, D20, th_work, NULL, 0, &e_got);
+      if (rc != 3 || memcmp(th_work, th_orig, total * sizeof(double)) != 0)
+        fail("NULL workspace must return 3 and leave thetas_h untouched");
+      rc = cp2k_mlir_vdw_energy_half(
+          nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, NQS, nr_points,
+          dk, b2, inv_N, eo, K20, D20, th_work, ws, ws_elems - 1, &e_got);
+      if (rc != 3 || memcmp(th_work, th_orig, total * sizeof(double)) != 0)
+        fail("undersized workspace must return 3 and leave thetas_h untouched");
+      rc = cp2k_mlir_vdw_energy_half(
+          nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, NQS, nr_points,
+          dk, b2, inv_N, eo, K20, D20, th_work, ws, ws_elems, &e_got);
       if (rc != 0)
         fail("cp2k_mlir_vdw_energy_half returned nonzero");
 
@@ -222,6 +244,7 @@ static void test_vdw_energy_half_legality(void) {
     fftw_free(th_orig);
     fftw_free(th_ref);
     fftw_free(th_work);
+    fftw_free(ws);
   }
   free(K20);
   free(D20);
@@ -1278,7 +1301,63 @@ static void test_w3_2a2_transpose_and_2ch(void) {
          "x_fft_{fw,bw}_chunk_pe_2ch\n");
 }
 
+/* Workspace-size query: invalid inputs and size_t overflow return 0. */
+static void test_vdw_energy_half_workspace_bytes(void) {
+  if (cp2k_mlir_vdw_energy_half_workspace_bytes(0, NQS, 1) != 0 ||
+      cp2k_mlir_vdw_energy_half_workspace_bytes(33, NQS, 0) != 0 ||
+      cp2k_mlir_vdw_energy_half_workspace_bytes(33, 19, 1) != 0 ||
+      cp2k_mlir_vdw_energy_half_workspace_bytes(INT64_MAX, NQS, 64) != 0)
+    fail("workspace_bytes must return 0 for invalid input / overflow");
+  /* nx=33: l_half=16 -> 2 * 16 * 4 * 20 doubles per thread */
+  if (cp2k_mlir_vdw_energy_half_workspace_bytes(33, NQS, 3) !=
+          3U * 2U * 16U * 4U * NQS * sizeof(double) ||
+      cp2k_mlir_vdw_energy_half_workspace_bytes(2, NQS, 1) !=
+          2U * 4U * NQS * sizeof(double))
+    fail("workspace_bytes size formula mismatch");
+}
+
+/* Portable C plane combine out = hpot*drho + flux (one fma() rounding when
+ * __FMA__, else unfused; matches qs_dispersion_nonloc_kernels.c MULADD). */
+void cp2k_vdw_fma_plane(int64_t n, const double *hpot, const double *drho,
+                        const double *flux, double *out);
+static void test_vdw_fma_plane(void) {
+  const int64_t sizes[] = {0, 1, 7, 8, 63, 64, 65, 1000};
+  for (size_t is = 0; is < sizeof(sizes) / sizeof(sizes[0]); is++) {
+    const int64_t n = sizes[is];
+    const size_t sz = (size_t)(n > 0 ? n : 1);
+    double *h = (double *)malloc(sz * sizeof(double));
+    double *d = (double *)malloc(sz * sizeof(double));
+    double *f = (double *)malloc(sz * sizeof(double));
+    double *o = (double *)malloc(sz * sizeof(double));
+    for (int64_t i = 0; i < n; i++) {
+      h[i] = rand_u();
+      d[i] = rand_u();
+      f[i] = rand_u();
+      o[i] = NAN;
+    }
+    cp2k_vdw_fma_plane(n, h, d, f, o);
+    for (int64_t i = 0; i < n; i++) {
+#if defined(__FMA__)
+      const double ref = fma(h[i], d[i], f[i]);
+#else
+      volatile double prod = h[i] * d[i]; /* MULADD fallback: unfused */
+      const double ref = f[i] + prod;
+#endif
+      if (o[i] != ref)
+        fail("cp2k_vdw_fma_plane mismatch vs MULADD reference");
+    }
+    free(h);
+    free(d);
+    free(f);
+    free(o);
+  }
+  printf("PASS [0]: energy_half workspace_bytes contract + cp2k_vdw_fma_plane "
+         "(bitwise vs MULADD, 8 sizes)\n");
+}
+
 int main(void) {
+  test_vdw_energy_half_workspace_bytes();
+  test_vdw_fma_plane();
   test_vdw_energy_half_legality();
   test_vdw_q0_legality();
   test_rtile_fw_gather_div3();

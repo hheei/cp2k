@@ -10,7 +10,7 @@ from typing import List
 
 import mlir.ir as ir
 
-from registry import CORE_PPL_BATCH, GRID_MC_STRIDE, OT_DIIS_MAX_M, PRODUCTION_PAYLOADS, TILE, VDW_NQS
+from registry import CORE_PPL_BATCH, GRID_MC_STRIDE, PRODUCTION_PAYLOADS, TILE, VDW_NQS
 
 
 def _scalar_c_type(ty: ir.Type) -> str:
@@ -123,7 +123,6 @@ def generate_abi_header(target_name: str = "x86_avx512", mcpu_label: str = "port
         f"#define CP2K_MLIR_TILE {TILE}",
         f"#define CP2K_MLIR_VDW_NQS {VDW_NQS}",
         f"#define CP2K_MLIR_GRID_MC_STRIDE {GRID_MC_STRIDE}",
-        f"#define CP2K_MLIR_OT_DIIS_MAX_M {OT_DIIS_MAX_M}",
         f"#define CP2K_MLIR_CORE_PPL_BATCH {CORE_PPL_BATCH}",
         "",
         "#ifdef __cplusplus",

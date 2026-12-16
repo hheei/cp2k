@@ -31,7 +31,6 @@ GRID_MAX_1D = 1073741824    # Static upper bound for flattened 3D CP2K real-spac
 VDW_NQS = 20                # Non-local vdW-DF spline q-point count
 VDW_MAX_KTAB_PACKED = 65536 # Static upper bound for packed vdW kernel tables
 GRID_MC_STRIDE = 64         # Leading batch stride for Ruffini-Horner grid_move_center matrices
-OT_DIIS_MAX_M = 7           # Maximum fused OT-DIIS subspace history depth (m = 1..7)
 CORE_PPL_BATCH = 8          # 8-wide primitive-Gaussian-pair SIMD batch width (Core PPL)
 ABI_HEADER_NAME = "cp2k_mlir_kernels_abi.h"
 
@@ -137,22 +136,12 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         obj_name="pw_kernels_mlir.o",
         generator="gen_pw_payloads", builder_fn="build_pw_kernels",
         target_aware=True,
-        integrated_path="src/pw/pw_ops.cpp + pw_fft_exec.cpp + qs_dispersion_nonloc_kernels.c",
+        integrated_path="src/pw/pw_fft_exec.cpp + qs_dispersion_nonloc_kernels.c",
         integrated_targets=("cpu",),
         scientific_validation="standalone_and_cp2k_regtests",
         validated_targets=("x86_64_cpu",),
     ),
-    # --- Reusable domain-neutral linear algebra & OT specialized kernels ---
-    PayloadSpec(
-        "linalg_kernels", "cpu_memory_bound", "gpu_memory",
-        obj_name="linalg_kernels_mlir.o",
-        generator="gen_linalg_payloads", builder_fn="build_linalg_kernels",
-        target_aware=True,
-        integrated_path="src/pw/pw_ops.cpp + src/ot/ (CP2K_MLIR_PW/OT)",
-        integrated_targets=("cpu",),
-        scientific_validation="standalone_and_cp2k_regtests",
-        validated_targets=("x86_64_cpu",),
-    ),
+    # --- OT specialized kernels ---
     PayloadSpec(
         "ot_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="ot_kernels_mlir.o",

@@ -40,6 +40,12 @@ inline void run_libxc_chunked(size_t np, RunChunk &&run_chunk,
   }
 }
 
+/* NaN-propagating-to-cutoff clamp shared with the MLIR GGA kernels:
+ * returns v when v > cut, else cut (NaN v selects cut). */
+inline double max_cut(double v, double cut) noexcept {
+  return (v > cut) ? v : cut;
+}
+
 } // namespace
 
 extern "C" {
@@ -49,7 +55,10 @@ void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *nt,
   if (n <= 0)
     return;
   cp2k::hpc::parallel_range(n, kXcOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-    xc_vdw_rks_fxc(hi - lo, drho_cutoff, nt + lo, dt + lo);
+    const double *__restrict__ pn = nt;
+    double *__restrict__ pd = dt;
+    for (int64_t i = lo; i < hi; ++i)
+      pd[i] = pd[i] / max_cut(pn[i], drho_cutoff);
   });
 }
 
@@ -60,8 +69,22 @@ void cp2k_mlir_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
   if (n <= 0)
     return;
   cp2k::hpc::parallel_range(n, kXcOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-    xc_vdw_uks_flux(hi - lo, drho_cutoff, da + lo, na + lo, db + lo, nb + lo,
-                    ax + lo, ay + lo, az + lo, bx + lo, by + lo, bz + lo);
+    const double *__restrict__ pda = da, *__restrict__ pna = na;
+    const double *__restrict__ pdb = db, *__restrict__ pnb = nb;
+    double *__restrict__ pax = ax, *__restrict__ pay = ay,
+                         *__restrict__ paz = az;
+    double *__restrict__ pbx = bx, *__restrict__ pby = by,
+                         *__restrict__ pbz = bz;
+    for (int64_t i = lo; i < hi; ++i) {
+      const double fa = pda[i] / max_cut(pna[i], drho_cutoff);
+      const double fb = pdb[i] / max_cut(pnb[i], drho_cutoff);
+      pax[i] *= fa;
+      pay[i] *= fa;
+      paz[i] *= fa;
+      pbx[i] *= fb;
+      pby[i] *= fb;
+      pbz[i] *= fb;
+    }
   });
 }
 
@@ -121,8 +144,14 @@ void cp2k_mlir_xc_post_div_scale_rks(int64_t n, double drho_cutoff,
   if (n <= 0)
     return;
   cp2k::hpc::parallel_range(n, kXcOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-    xc_post_div_scale_rks(hi - lo, drho_cutoff, dt + lo, nt + lo, dx + lo,
-                          dy + lo, dz + lo);
+    const double *__restrict__ pt = dt, *__restrict__ pn = nt;
+    double *__restrict__ px = dx, *__restrict__ py = dy, *__restrict__ pz = dz;
+    for (int64_t i = lo; i < hi; ++i) {
+      const double ft = -pt[i] / max_cut(pn[i], drho_cutoff);
+      px[i] *= ft;
+      py[i] *= ft;
+      pz[i] *= ft;
+    }
   });
 }
 

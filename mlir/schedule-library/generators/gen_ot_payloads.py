@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """Structured MLIR payload generator for CP2K SCF / OT specialized kernels.
 
-Owns ONLY domain-specific Orbital Transformation kernels (reusable BLAS-1 / streaming
-linear-algebra primitives such as AXPY, scale+dot, CG update+dot, and Hadamard sum
-live in `gen_linalg_payloads.py`):
-  1. `ot_diis_comb_dot_m{1..7}_tile64`:
-       Fuses paired OT-DIIS subspace combination `X[i] = sum_{r=0}^{M-1} c_r * (HE_r[i] + HX_r[i])`
-       with safer-DIIS partial dot `dot_acc[i] += X[i] * GX[i]` into one streaming pass.
-  2. `ot_p2m_b_row(n, ...)` (CPU public ABI; GPU/standalone: `ot_p2m_b_row_tile64`):
+Owns ONLY the domain-specific Orbital Transformation `p2m` kernel (streaming BLAS-1 style
+OT updates such as AXPY, scale+dot, CG update+dot, Hadamard sum and the fused DIIS
+combination+dot are portable C++ in `src/ot/ot_linalg_kernels.hpp`):
+  `ot_p2m_b_row(n, ...)` (CPU public ABI; GPU/standalone: `ot_p2m_b_row_tile64`):
        Zero-libm, fully vectorized FP64 evaluation of `cosp_b(s_i, s_j)` and `sinp_b(s_i, s_j)`
        for `qs_ot_p2m` using precomputed O(k) half-angle trig tables (`sin(s/2)`, `cos(s/2)`,
        `sinc(s)`) plus exact degree-9/8 Taylor polynomials from `mlir_math_ops.ScalarMathBuilder`
@@ -26,9 +23,8 @@ for _p in (_LIB_DIR, _GEN_DIR):
         sys.path.insert(0, _p)
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, memref, tensor
+from mlir.dialects import arith, func, memref
 
-from gen_linalg_payloads import emit_fused_dot_consumer
 from mlir_ir import (
     ConstPool,
     c_f64,
@@ -48,7 +44,7 @@ from mlir_ir import (
     writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
-from registry import GRID_MAX_1D, OT_DIIS_MAX_M, TILE
+from registry import GRID_MAX_1D, TILE
 from schedules import TargetSpec
 
 
@@ -61,35 +57,6 @@ def _make_sincf_series_coeffs(n_terms: int = 10) -> Tuple[float, ...]:
 
 
 OT_SINCF_SERIES_COEFFS: Tuple[float, ...] = _make_sincf_series_coeffs(10)
-
-
-def _emit_diis_comb_dot(m: int) -> None:
-    """Emit fused M-vector paired OT-DIIS linear combination + safer-DIIS dot accumulator."""
-    t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
-    args = (
-        [(t, na), (t, na)] * m
-        + [f64()] * m
-        + [(t, na), (t, wna), (t, wna)]
-    )
-
-    with emit_func(
-        f"ot_diis_comb_dot_m{m}_tile{TILE}", args, [t, t], pattern="mem_producer_consumer"
-    ) as (_, a):
-        pair_tensors = a[: 2 * m]
-        coeffs = a[2 * m : 3 * m]
-        gx, x_out, dot_acc = a[3 * m : 3 * m + 3]
-        empty = tensor.EmptyOp([TILE], f64()).result
-
-        def _prod(*vals: ir.Value) -> List[ir.Value]:
-            acc = arith.MulFOp(coeffs[0], arith.AddFOp(vals[0], vals[1]).result).result
-            for r in range(1, m):
-                sr = arith.AddFOp(vals[2 * r], vals[2 * r + 1]).result
-                acc = arith.AddFOp(acc, arith.MulFOp(coeffs[r], sr).result).result
-            dprod = arith.MulFOp(acc, vals[2 * m]).result
-            return [acc, dprod]
-
-        xv, dv = emit_generic_1d([*pair_tensors, gx], [empty, empty], _prod, role="mem_producer")
-        func.ReturnOp(emit_fused_dot_consumer(xv, dv, x_out, dot_acc))
 
 
 def _emit_p2m_b_row(private: bool) -> None:
@@ -212,7 +179,7 @@ def _emit_p2m_b_row_dyn() -> None:
     na, wna = noalias_attr(), writable_noalias_attr()
     tile_fn = f"ot_p2m_b_row_tile{TILE}"
     args = [index()] + [f64()] * 4 + [(m, na)] * 4 + [(m, wna)] * 2
-    with emit_func("ot_p2m_b_row", args, [], pattern="direct_vector") as (_, a):
+    with emit_func("ot_p2m_b_row", args, [], pattern="direct") as (_, a):
         n, scalars, ins, outs = a[0], list(a[1:5]), list(a[5:9]), list(a[9:])
         c0, c1, c64 = c_index(0), c_index(1), c_index(TILE)
 
@@ -238,8 +205,6 @@ def _emit_p2m_b_row_dyn() -> None:
 
 def build_ot_kernels(target: Optional[TargetSpec] = None) -> None:
     is_cpu = target is None or target.kind == "cpu"
-    for m in range(1, OT_DIIS_MAX_M + 1):
-        _emit_diis_comb_dot(m)
     _emit_p2m_b_row(private=is_cpu)
     if is_cpu:
         _emit_p2m_b_row_dyn()

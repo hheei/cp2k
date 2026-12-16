@@ -880,4 +880,14 @@ void cp2k_vdw_add_out_plane(const int n, const double *restrict a,
   }
 }
 
+/* out = hpot*drho + flux via MULADD (one fma() rounding on __FMA__ targets,
+ * bitwise equal to the retired MLIR plane kernel); planes must be disjoint. */
+void cp2k_vdw_fma_plane(const int64_t n, const double *restrict hpot,
+                        const double *restrict drho,
+                        const double *restrict flux, double *restrict out) {
+  for (int64_t i = 0; i < n; i++) {
+    out[i] = MULADD(hpot[i], drho[i], flux[i]);
+  }
+}
+
 // EOF
