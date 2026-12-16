@@ -21,8 +21,9 @@ extern "C" {
  *      nx = bo_hi[0] - bo_lo[0] + 1, ny = bo_hi[1] - bo_lo[1] + 1,
  *      nz = bo_hi[2] - bo_lo[2] + 1.
  *  - grid_p(d) = (bo_lo[d] + idx[d]) * dr[d] + shift[d].
- *  - coords[3*natom] stores interleaved (x, y, z) per atom (wrapped via
- *    CP2K's MODULO(r, L) - L/2 internally).
+ *  - coords[3*natom] stores interleaved (x, y, z) per atom (periodic axes
+ *    perd[d] != 0 wrap via MODULO(r, L) - L/2; non-periodic axes perd[d] == 0
+ *    center via r - L/2 without wrapping).
  *  - aij[natom*natom] is Fortran column-major aij(iatom, jatom) indexed
  *    i + natom*j (ignored when adjust == 0).
  *  - catoms[ncatom] and group_atoms[group_offsets[ngroup]] hold 1-based
@@ -50,8 +51,8 @@ int32_t cp2k_hpc_becke_weight(
 
 /* Stream Becke nuclear forces directly into integrated_out[ngroup * 3 * natom]
  * without allocating gradients(3*natom, nx, ny, nz).
- *  - perd[3]: cell periodicity flags per axis (accepted for ABI completeness;
- *    matches CP2K becke_constraint_low which wraps all axes via MODULO/ANINT).
+ *  - perd[3]: cell periodicity flags per axis (honored across coordinates,
+ *    point-to-atom distances, and pairwise atom distances).
  *  - nspins: 1 or 2; rho_beta may be NULL when nspins == 1.
  *  - spin_weights[2 * ngroup]: (dvol * sign_alpha, dvol * sign_beta) per group.
  *  - integrated_out[ngroup * 3 * natom]: zeroed and filled with

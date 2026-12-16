@@ -38,7 +38,6 @@ struct ShiftVec {
 
 struct BeckeGeometry {
   bool is_ortho = true;
-  bool legacy_wrap_all_axes = false;
   int32_t bo_lo[3] = {0, 0, 0};
   int32_t bo_hi[3] = {-1, -1, -1};
   int64_t nx = 0;
@@ -63,21 +62,15 @@ struct BeckeGeometry {
   inline void min_img_vec(double dx, double dy, double dz, double &ox,
                           double &oy, double &oz) const {
     if (is_ortho) {
-      if (legacy_wrap_all_axes || perd[0] != 0) {
-        ox = dx - anint_f64(dx * inv_cell_diag[0]) * cell_diag[0];
-      } else {
-        ox = dx;
-      }
-      if (legacy_wrap_all_axes || perd[1] != 0) {
-        oy = dy - anint_f64(dy * inv_cell_diag[1]) * cell_diag[1];
-      } else {
-        oy = dy;
-      }
-      if (legacy_wrap_all_axes || perd[2] != 0) {
-        oz = dz - anint_f64(dz * inv_cell_diag[2]) * cell_diag[2];
-      } else {
-        oz = dz;
-      }
+      ox = (perd[0] != 0)
+               ? (dx - anint_f64(dx * inv_cell_diag[0]) * cell_diag[0])
+               : dx;
+      oy = (perd[1] != 0)
+               ? (dy - anint_f64(dy * inv_cell_diag[1]) * cell_diag[1])
+               : dy;
+      oz = (perd[2] != 0)
+               ? (dz - anint_f64(dz * inv_cell_diag[2]) * cell_diag[2])
+               : dz;
       return;
     }
 
@@ -141,7 +134,6 @@ struct BeckeSystem {
   const double *cavity = nullptr;
   int32_t cav_iz_lo = 0;
   int32_t cav_iz_hi = -1;
-  bool force_consistent_support = true;
 
   BeckeGeometry geom;
   std::vector<double> atom_x;
@@ -294,8 +286,7 @@ inline bool init_ortho_geometry(BeckeGeometry &geom, const int32_t bo_lo[3],
                                 const int32_t bo_hi[3], const double dr[3],
                                 const double shift[3],
                                 const double cell_diag[3],
-                                const int32_t perd[3],
-                                bool legacy_wrap_all_axes) {
+                                const int32_t perd[3]) {
   if (!dr || !shift || !cell_diag) {
     return false;
   }
@@ -313,7 +304,6 @@ inline bool init_ortho_geometry(BeckeGeometry &geom, const int32_t bo_lo[3],
     geom.inv_cell_diag[d] = 1.0 / cell_diag[d];
   }
   geom.is_ortho = true;
-  geom.legacy_wrap_all_axes = legacy_wrap_all_axes;
   geom.nx = static_cast<int64_t>(bo_hi[0]) - bo_lo[0] + 1;
   geom.ny = static_cast<int64_t>(bo_hi[1]) - bo_lo[1] + 1;
   geom.nz = static_cast<int64_t>(bo_hi[2]) - bo_lo[2] + 1;
@@ -357,7 +347,6 @@ inline bool init_general_geometry(BeckeGeometry &geom, const int32_t bo_lo[3],
     geom.perd[d] = (perd[d] != 0) ? 1 : 0;
     geom.grid_origin[d] = grid_origin[d];
   }
-  geom.legacy_wrap_all_axes = false;
   geom.nx = static_cast<int64_t>(bo_hi[0]) - bo_lo[0] + 1;
   geom.ny = static_cast<int64_t>(bo_hi[1]) - bo_lo[1] + 1;
   geom.nz = static_cast<int64_t>(bo_hi[2]) - bo_lo[2] + 1;
@@ -466,8 +455,7 @@ inline void build_becke_system(
     const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
     const int32_t *group_atoms, const double *group_coeffs,
     int32_t cavity_confine, double eps_cavity, const double *cavity,
-    int32_t cav_iz_lo, int32_t cav_iz_hi, bool legacy_centered_frame,
-    bool force_consistent_support) {
+    int32_t cav_iz_lo, int32_t cav_iz_hi, bool legacy_centered_frame) {
   sys.natom = natom;
   sys.ncatom = ncatom;
   sys.ngroup = ngroup;
@@ -478,7 +466,6 @@ inline void build_becke_system(
   sys.cavity = cavity;
   sys.cav_iz_lo = cav_iz_lo;
   sys.cav_iz_hi = cav_iz_hi;
-  sys.force_consistent_support = force_consistent_support;
   sys.geom = geom;
 
   sys.atom_x.resize(static_cast<size_t>(natom));
@@ -488,19 +475,20 @@ inline void build_becke_system(
 
   if (geom.is_ortho && legacy_centered_frame) {
     // Legacy centered grid ABI: grid is centered around (0,0,0), coords around 0.5*cell_diag.
+    // Wrap periodic axes via MODULO; on non-periodic axes keep raw offset without wrapping.
     for (int32_t a = 0; a < natom; ++a) {
       const double cx = coords[3 * a + 0];
       const double cy = coords[3 * a + 1];
       const double cz = coords[3 * a + 2];
-      sys.atom_x[a] = (geom.legacy_wrap_all_axes || geom.perd[0] != 0)
+      sys.atom_x[a] = (geom.perd[0] != 0)
                           ? (fort_modulo(cx, geom.cell_diag[0]) -
                              0.5 * geom.cell_diag[0])
                           : (cx - 0.5 * geom.cell_diag[0]);
-      sys.atom_y[a] = (geom.legacy_wrap_all_axes || geom.perd[1] != 0)
+      sys.atom_y[a] = (geom.perd[1] != 0)
                           ? (fort_modulo(cy, geom.cell_diag[1]) -
                              0.5 * geom.cell_diag[1])
                           : (cy - 0.5 * geom.cell_diag[1]);
-      sys.atom_z[a] = (geom.legacy_wrap_all_axes || geom.perd[2] != 0)
+      sys.atom_z[a] = (geom.perd[2] != 0)
                           ? (fort_modulo(cz, geom.cell_diag[2]) -
                              0.5 * geom.cell_diag[2])
                           : (cz - 0.5 * geom.cell_diag[2]);
@@ -708,13 +696,13 @@ inline void eval_tile_core(const BeckeSystem &sys, ThreadWorkspace &ws,
       double oy = 0.0, oz = 0.0;
       const double dy = ay - base_y;
       const double dz = az - base_z;
-      if (sys.geom.legacy_wrap_all_axes || sys.geom.perd[1] != 0) {
+      if (sys.geom.perd[1] != 0) {
         oy = dy - anint_f64(dy * sys.geom.inv_cell_diag[1]) *
                       sys.geom.cell_diag[1];
       } else {
         oy = dy;
       }
-      if (sys.geom.legacy_wrap_all_axes || sys.geom.perd[2] != 0) {
+      if (sys.geom.perd[2] != 0) {
         oz = dz - anint_f64(dz * sys.geom.inv_cell_diag[2]) *
                       sys.geom.cell_diag[2];
       } else {
@@ -732,7 +720,7 @@ inline void eval_tile_core(const BeckeSystem &sys, ThreadWorkspace &ws,
               sys.geom.grid_origin[0];
           const double dx = ax - gx;
           const double ox =
-              (sys.geom.legacy_wrap_all_axes || sys.geom.perd[0] != 0)
+              (sys.geom.perd[0] != 0)
                   ? (dx - anint_f64(dx * sys.geom.inv_cell_diag[0]) *
                               sys.geom.cell_diag[0])
                   : dx;
@@ -749,7 +737,7 @@ inline void eval_tile_core(const BeckeSystem &sys, ThreadWorkspace &ws,
               sys.geom.grid_origin[0];
           const double dx = ax - gx;
           const double ox =
-              (sys.geom.legacy_wrap_all_axes || sys.geom.perd[0] != 0)
+              (sys.geom.perd[0] != 0)
                   ? (dx - anint_f64(dx * sys.geom.inv_cell_diag[0]) *
                               sys.geom.cell_diag[0])
                   : dx;
@@ -1068,9 +1056,7 @@ inline bool eval_point_with_grad(const BeckeSystem &sys, ThreadWorkspace &ws,
   }
   ws.sum_all[m] = sum_all;
 
-  const double deriv_tol =
-      sys.force_consistent_support ? kWeightSumTol : 0.0;
-  if (std::abs(sum_all) <= deriv_tol) {
+  if (std::abs(sum_all) <= kWeightSumTol) {
     ws.skip_pt[m] = 1;
     return false;
   }
@@ -1402,19 +1388,6 @@ inline int32_t run_eval_driver(
               std::copy(src, src + static_cast<size_t>(3 * natom),
                         gradient_ptrs[g] + goff);
             }
-          }
-          if (std::abs(sum_all) <= kWeightSumTol) {
-            if (do_weights) {
-              for (int32_t g = 0; g < ngroup; ++g) {
-                weight_ptrs[g][gidx] = 0.0;
-              }
-            }
-            if (do_charges) {
-              for (int32_t cm = 0; cm < ncatom; ++cm) {
-                charge_ptrs[cm][gidx] = 0.0;
-              }
-            }
-            return;
           }
           const double inv_sum = 1.0 / sum_all;
           if (do_weights) {

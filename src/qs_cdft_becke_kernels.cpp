@@ -61,8 +61,7 @@ int32_t cp2k_hpc_becke_weight_and_cache(
     return -1;
   }
   BeckeGeometry geom;
-  if (!init_ortho_geometry(geom, bo_lo, bo_hi, dr, shift, cell_diag, perd,
-                           /*legacy_wrap_all_axes=*/true)) {
+  if (!init_ortho_geometry(geom, bo_lo, bo_hi, dr, shift, cell_diag, perd)) {
     return -1;
   }
   BeckeSystem sys;
@@ -70,8 +69,7 @@ int32_t cp2k_hpc_becke_weight_and_cache(
                      should_skip, ncatom, catoms, ngroup, group_offsets,
                      group_atoms, group_coeffs, cavity_confine, eps_cavity,
                      cavity, cav_iz_lo, cav_iz_hi,
-                     /*legacy_centered_frame=*/true,
-                     /*force_consistent_support=*/false);
+                     /*legacy_centered_frame=*/true);
   return run_eval_driver(
       sys, weight_ptrs, (compute_charges != 0) ? charge_ptrs : nullptr,
       build_cache, cache_out, 0, -1, nullptr);
@@ -112,8 +110,7 @@ int32_t cp2k_hpc_becke_force_streaming(
     return -1;
   }
   BeckeGeometry geom;
-  if (!init_ortho_geometry(geom, bo_lo, bo_hi, dr, shift, cell_diag, perd,
-                           /*legacy_wrap_all_axes=*/true)) {
+  if (!init_ortho_geometry(geom, bo_lo, bo_hi, dr, shift, cell_diag, perd)) {
     return -1;
   }
   BeckeSystem sys;
@@ -121,8 +118,7 @@ int32_t cp2k_hpc_becke_force_streaming(
                      should_skip, ncatom, catoms, ngroup, group_offsets,
                      group_atoms, group_coeffs, cavity_confine, eps_cavity,
                      cavity, cav_iz_lo, cav_iz_hi,
-                     /*legacy_centered_frame=*/true,
-                     /*force_consistent_support=*/false);
+                     /*legacy_centered_frame=*/true);
   return run_force_driver(sys, nspins, rho_alpha, rho_beta, spin_weights,
                           integrated_out);
 }
@@ -144,8 +140,7 @@ int32_t cp2k_hpc_becke_atomic_charges_streaming(
     return -1;
   }
   BeckeGeometry geom;
-  if (!init_ortho_geometry(geom, bo_lo, bo_hi, dr, shift, cell_diag, perd,
-                           /*legacy_wrap_all_axes=*/true)) {
+  if (!init_ortho_geometry(geom, bo_lo, bo_hi, dr, shift, cell_diag, perd)) {
     return -1;
   }
   BeckeSystem sys;
@@ -153,8 +148,7 @@ int32_t cp2k_hpc_becke_atomic_charges_streaming(
                      should_skip, ncatom, catoms, ngroup, group_offsets,
                      group_atoms, group_coeffs, cavity_confine, eps_cavity,
                      cavity, cav_iz_lo, cav_iz_hi,
-                     /*legacy_centered_frame=*/true,
-                     /*force_consistent_support=*/false);
+                     /*legacy_centered_frame=*/true);
   return run_atomic_charges_driver(sys, nspins, dvol, rho_alpha, rho_beta,
                                    charges_out);
 }
@@ -187,8 +181,7 @@ int32_t cp2k_hpc_becke_eval_general(
                      should_skip, ncatom, catoms, ngroup, group_offsets,
                      group_atoms, group_coeffs, cavity_confine, eps_cavity,
                      cavity, cav_iz_lo, cav_iz_hi,
-                     /*legacy_centered_frame=*/false,
-                     /*force_consistent_support=*/true);
+                     /*legacy_centered_frame=*/false);
   return run_eval_driver(sys, weight_ptrs, charge_ptrs, build_cache, cache_out,
                          grad_iz_lo, grad_iz_hi, gradient_ptrs);
 }
@@ -220,8 +213,7 @@ int32_t cp2k_hpc_becke_force_general(
                      should_skip, ncatom, catoms, ngroup, group_offsets,
                      group_atoms, group_coeffs, cavity_confine, eps_cavity,
                      cavity, cav_iz_lo, cav_iz_hi,
-                     /*legacy_centered_frame=*/false,
-                     /*force_consistent_support=*/true);
+                     /*legacy_centered_frame=*/false);
   return run_force_driver(sys, nspins, rho_alpha, rho_beta, spin_weights,
                           integrated_out);
 }
@@ -253,8 +245,7 @@ int32_t cp2k_hpc_becke_atomic_charges_general(
                      should_skip, ncatom, catoms, ngroup, group_offsets,
                      group_atoms, group_coeffs, cavity_confine, eps_cavity,
                      cavity, cav_iz_lo, cav_iz_hi,
-                     /*legacy_centered_frame=*/false,
-                     /*force_consistent_support=*/true);
+                     /*legacy_centered_frame=*/false);
   return run_atomic_charges_driver(sys, nspins, dvol, rho_alpha, rho_beta,
                                    charges_out);
 }

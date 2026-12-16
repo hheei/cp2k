@@ -44,7 +44,6 @@ void ref_becke_weight_and_force(
     const double *rho_beta, const double *spin_weights,
     std::vector<std::vector<double>> &weights,
     std::vector<std::vector<double>> &charges, std::vector<double> &integrated) {
-  (void)perd; // becke_constraint_low wraps all 3 axes unconditionally.
   const int64_t nx = static_cast<int64_t>(bo_hi[0]) - bo_lo[0] + 1;
   const int64_t ny = static_cast<int64_t>(bo_hi[1]) - bo_lo[1] + 1;
   const int64_t nz = static_cast<int64_t>(bo_hi[2]) - bo_lo[2] + 1;
@@ -66,7 +65,10 @@ void ref_becke_weight_and_force(
   for (int32_t a = 0; a < natom; ++a) {
     for (int d = 0; d < 3; ++d) {
       rwrap[3 * a + d] =
-          fort_modulo(coords[3 * a + d], cell_diag[d]) - 0.5 * cell_diag[d];
+          (perd[d] != 0)
+              ? (fort_modulo(coords[3 * a + d], cell_diag[d]) -
+                 0.5 * cell_diag[d])
+              : (coords[3 * a + d] - 0.5 * cell_diag[d]);
     }
   }
 
@@ -76,7 +78,9 @@ void ref_becke_weight_and_force(
       double dv[3], r2 = 0.0;
       for (int d = 0; d < 3; ++d) {
         const double diff = rwrap[3 * i + d] - rwrap[3 * j + d];
-        dv[d] = diff - fort_anint(diff / cell_diag[d]) * cell_diag[d];
+        dv[d] = (perd[d] != 0)
+                    ? (diff - fort_anint(diff / cell_diag[d]) * cell_diag[d])
+                    : diff;
         r2 += dv[d] * dv[d];
         pair_vec[(i * natom + j) * 3 + d] = dv[d];
         pair_vec[(j * natom + i) * 3 + d] = -dv[d];
@@ -154,7 +158,9 @@ void ref_becke_weight_and_force(
             double r2 = 0.0;
             for (int d = 0; d < 3; ++d) {
               const double df = rwrap[3 * iatom + d] - gp[d];
-              dv1[d] = df - fort_anint(df / cell_diag[d]) * cell_diag[d];
+              dv1[d] = (perd[d] != 0)
+                           ? (df - fort_anint(df / cell_diag[d]) * cell_diag[d])
+                           : df;
               r2 += dv1[d] * dv1[d];
               dist_vecs[3 * iatom + d] = dv1[d];
             }
@@ -183,7 +189,9 @@ void ref_becke_weight_and_force(
                 double r2 = 0.0;
                 for (int d = 0; d < 3; ++d) {
                   const double df = rwrap[3 * jatom + d] - gp[d];
-                  dv2[d] = df - fort_anint(df / cell_diag[d]) * cell_diag[d];
+                  dv2[d] = (perd[d] != 0)
+                               ? (df - fort_anint(df / cell_diag[d]) * cell_diag[d])
+                               : df;
                   r2 += dv2[d] * dv2[d];
                   dist_vecs[3 * jatom + d] = dv2[d];
                 }
@@ -319,7 +327,7 @@ void ref_becke_weight_and_force(
         for (int32_t a = 0; a < natom; ++a)
           sum_all += cell_fn[a];
 
-        if (calc_forces && std::abs(sum_all) > 0.0) {
+        if (calc_forces && std::abs(sum_all) > 1.0e-6) {
           for (int32_t g = 0; g < ngroup; ++g) {
             const double rho_val =
                 spin_weights[2 * g + 0] * rho_alpha[idx] +
@@ -690,9 +698,9 @@ int main() {
                   std::fprintf(stderr, "FAIL weight_and_cache rc=%d\n", rc_wc);
                   return 1;
                 }
-                // Without small-grid floor, dense small grid aborts caching cleanly
-                // when active entries exceed 25% of dense (ncatom * ngrid).
-                if (cav_conf == 0 && q_cache != nullptr) {
+                // Without small-grid floor, fully-periodic dense small grid aborts
+                // caching cleanly when active entries exceed 25% of dense (ncatom * ngrid).
+                if (p == 0 && cav_conf == 0 && q_cache != nullptr) {
                   std::fprintf(stderr,
                                "FAIL expected dense small grid to abort cache without floor\n");
                   cp2k_hpc_becke_charge_cache_destroy(&q_cache);
@@ -930,6 +938,22 @@ int main() {
             lc_cache != nullptr) {
           std::fprintf(stderr, "FAIL empty slab cache check\n");
           return 1;
+        }
+        // Dense grid without unit-test floor must abort cache cleanly (rc=0, handle=NULL)
+        {
+          const double cutoffs_dense[4] = {30.0, 30.0, 30.0, 30.0};
+          cp2k_hpc_becke_charge_cache_t *dense_cache = nullptr;
+          if (cp2k_hpc_becke_weight_and_cache(
+                  natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0],
+                  coords_sp, cutoffs_dense, 1, aijq, 0, 2, catomsq, 1, goffq, gatomsq,
+                  gcoeffsq, 0, 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0,
+                  wp_lc, nullptr, 1, &dense_cache) != 0 ||
+              dense_cache != nullptr) {
+            std::fprintf(stderr, "FAIL expected dense grid cache abort without floor\n");
+            cp2k_hpc_becke_charge_cache_destroy(&dense_cache);
+            cp2k_hpc_becke_charge_cache_destroy(&lc_cache);
+            return 1;
+          }
         }
         cp2k_hpc_becke_charge_cache_destroy(&lc_cache);
       }
@@ -1266,10 +1290,379 @@ int main() {
         return 1;
       }
     }
+
+    // R3 Becke physics verification:
+    //  1) Independent 3-atom Becke check (s=0.11 inactive vs s=0.13 active, h=1e-4,1e-5,1e-6,
+    //     radial cutoff fixed-side vs crossing continuity, partition sums)
+    //  2) Partition sums across active/inactive grid points
+    //  3) CELL%perd XYZ/XY/NONE nonperiodic Z faces, translation, odd grids, triclinic XY/NONE FD
+    double max_r3_err = 0.0;
+    {
+      // 1) Independent 3-atom Becke check from docs/development/cdft-neumann-plan.md
+      const double dr_3[3] = {1.0, 1.0, 1.0};
+      const double shift_3[3] = {0.0, 0.0, 0.0};
+      const double cell_3[3] = {12.0, 12.0, 12.0};
+      const double hmat_3[9] = {12.0, 0, 0, 0, 12.0, 0, 0, 0, 12.0};
+      const double hinv_3[9] = {1.0 / 12.0, 0, 0, 0, 1.0 / 12.0, 0, 0, 0, 1.0 / 12.0};
+      const double dh_3[9] = {1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0};
+      const double org_phys_3[3] = {0.0, 0.0, 0.0};
+      const int32_t bo_cen_3[3] = {-1, -1, -1};
+      const int32_t bo_phys_3[3] = {5, 5, 5};
+      const int32_t perd_3[3] = {1, 1, 1};
+      const double cutoffs_3[3] = {3.0, 3.0, 0.1};
+      const int32_t catoms_3[3] = {1, 2, 3};
+      const int32_t goff_3[2] = {0, 1};
+      const int32_t gatoms_3[1] = {1};
+      const double gcoeffs_3[1] = {1.0};
+      const double rho_unit[1] = {1.0};
+      const double sw_unit[2] = {1.0, 0.0};
+      const double hs[3] = {1.0e-4, 1.0e-5, 1.0e-6};
+
+      for (double s : {0.11, 0.13, 0.05}) {
+        const double coords_3[9] = {7.0, 5.0, 5.0, 5.0, 7.0, 5.0, 5.0 - s, 5.0 - s, 5.0};
+        double w_c = -1.0, w_g = -1.0;
+        double *wp_c[1] = {&w_c}, *wp_g[1] = {&w_g};
+        double c_g[3] = {-1.0, -1.0, -1.0};
+        double *cp_g[3] = {&c_g[0], &c_g[1], &c_g[2]};
+        double grad_g[9] = {};
+        double *gp_g[1] = {grad_g};
+        double f_c[9] = {}, f_g[9] = {};
+
+        if (cp2k_hpc_becke_weight(
+                3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, coords_3,
+                cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3, gcoeffs_3,
+                0, 1.0e-6, nullptr, -1, -1, 0, wp_c, nullptr) != 0 ||
+            cp2k_hpc_becke_force_streaming(
+                3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, coords_3,
+                cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3, gcoeffs_3,
+                0, 1.0e-6, nullptr, -1, -1, 1, rho_unit, nullptr, sw_unit, f_c) != 0 ||
+            cp2k_hpc_becke_eval_general(
+                3, bo_phys_3, bo_phys_3, hmat_3, hinv_3, dh_3, org_phys_3, perd_3,
+                coords_3, cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3,
+                gcoeffs_3, 0, 1.0e-6, nullptr, 5, 5, wp_g, cp_g, 0, nullptr, 5, 5,
+                gp_g) != 0 ||
+            cp2k_hpc_becke_force_general(
+                3, bo_phys_3, bo_phys_3, hmat_3, hinv_3, dh_3, org_phys_3, perd_3,
+                coords_3, cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3,
+                gcoeffs_3, 0, 1.0e-6, nullptr, 5, 5, 1, rho_unit, nullptr, sw_unit,
+                f_g) != 0) {
+          std::fprintf(stderr, "FAIL R3 3-atom rc!=0 s=%.2f\n", s);
+          return 1;
+        }
+        max_r3_err = std::max(max_r3_err, std::abs(w_c - w_g));
+        for (int k = 0; k < 9; ++k) {
+          max_r3_err = std::max(max_r3_err, std::abs(f_c[k] - f_g[k]));
+          max_r3_err = std::max(max_r3_err, std::abs(f_g[k] - grad_g[k]));
+        }
+        const double psum = c_g[0] + c_g[1] + c_g[2];
+        if (s == 0.11) {
+          // Inactive side of kWeightSumTol (sum_all ~ 4.87e-7 <= 1e-6): value & deriv must BOTH be 0.
+          if (w_c != 0.0 || f_c[0] != 0.0 || psum != 0.0) {
+            std::fprintf(stderr, "FAIL R3 s=0.11 expected zero support (w=%.3e f=%.3e p=%.3e)\n",
+                         w_c, f_c[0], psum);
+            return 1;
+          }
+        } else {
+          // Active support: partition sum must equal 1.0
+          max_r3_err = std::max(max_r3_err, std::abs(psum - 1.0));
+          if (s == 0.13 && std::abs(f_c[0] - (-1.513914)) > 1.0e-4) {
+            std::fprintf(stderr, "FAIL R3 s=0.13 expected ~-1.513914 got %.9f\n", f_c[0]);
+            return 1;
+          }
+        }
+        double max_h_err = 0.0;
+        for (double h : hs) {
+          double wp_x = 0.0, wm_x = 0.0, wp_gen = 0.0, wm_gen = 0.0;
+          double *wpp[1] = {&wp_x}, *wpm[1] = {&wm_x};
+          double *wpg_p[1] = {&wp_gen}, *wpg_m[1] = {&wm_gen};
+          double cp[9], cm[9];
+          std::copy(coords_3, coords_3 + 9, cp);
+          std::copy(coords_3, coords_3 + 9, cm);
+          cp[0] += h;
+          cm[0] -= h;
+          if (cp2k_hpc_becke_weight(
+                  3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, cp,
+                  cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3, gcoeffs_3,
+                  0, 1.0e-6, nullptr, -1, -1, 0, wpp, nullptr) != 0 ||
+              cp2k_hpc_becke_weight(
+                  3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, cm,
+                  cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3, gcoeffs_3,
+                  0, 1.0e-6, nullptr, -1, -1, 0, wpm, nullptr) != 0 ||
+              cp2k_hpc_becke_eval_general(
+                  3, bo_phys_3, bo_phys_3, hmat_3, hinv_3, dh_3, org_phys_3, perd_3,
+                  cp, cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3,
+                  gcoeffs_3, 0, 1.0e-6, nullptr, 5, 5, wpg_p, nullptr, 0, nullptr,
+                  0, -1, nullptr) != 0 ||
+              cp2k_hpc_becke_eval_general(
+                  3, bo_phys_3, bo_phys_3, hmat_3, hinv_3, dh_3, org_phys_3, perd_3,
+                  cm, cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3,
+                  gcoeffs_3, 0, 1.0e-6, nullptr, 5, 5, wpg_m, nullptr, 0, nullptr,
+                  0, -1, nullptr) != 0) {
+            return 1;
+          }
+          const double fd_cen = (wp_x - wm_x) / (2.0 * h);
+          const double fd_gen = (wp_gen - wm_gen) / (2.0 * h);
+          max_r3_err = std::max(max_r3_err, std::abs(fd_cen - fd_gen));
+          const double err = std::abs(f_c[0] - fd_cen);
+          max_h_err = std::max(max_h_err, err);
+          if (h == 1.0e-4 && !(err <= 1.0e-7)) {
+            std::fprintf(stderr, "FAIL R3 s=%.2f h=1e-4 FD err=%.3e\n", s, err);
+            return 1;
+          }
+          if (h == 1.0e-5 && !(err <= 1.0e-6)) {
+            std::fprintf(stderr, "FAIL R3 s=%.2f h=1e-5 FD err=%.3e\n", s, err);
+            return 1;
+          }
+        }
+        // Account for FP64 1-f3 subtractive cancellation at h=1e-6 near s=0.13 (<= 1e-5).
+        if (!(max_h_err <= 1.0e-5)) {
+          std::fprintf(stderr, "FAIL R3 s=%.2f FD max_h_err=%.3e\n", s, max_h_err);
+          return 1;
+        }
+      }
+      // Crossing check: radial cutoff at d_2 = cutoffs_3[2] = 0.1 (s = 0.1 / sqrt(2) ~ 0.07071):
+      // Verify step discontinuity between s=0.068 (d_2<0.1, P2>0) and s=0.074 (d_2>0.1, P2=0),
+      // while weight+force agree on active/inactive support crossing between s=0.11 and s=0.13.
+      {
+        const double c_in[9] = {7.0, 5.0, 5.0, 5.0, 7.0, 5.0, 5.0 - 0.068, 5.0 - 0.068, 5.0};
+        const double c_out[9] = {7.0, 5.0, 5.0, 5.0, 7.0, 5.0, 5.0 - 0.074, 5.0 - 0.074, 5.0};
+        double w_in = 0.0, w_out = 0.0;
+        double *wpi[1] = {&w_in}, *wpo[1] = {&w_out};
+        cp2k_hpc_becke_weight(3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, c_in,
+                              cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3,
+                              gcoeffs_3, 0, 1.0e-6, nullptr, -1, -1, 0, wpi, nullptr);
+        cp2k_hpc_becke_weight(3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, c_out,
+                              cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3,
+                              gcoeffs_3, 0, 1.0e-6, nullptr, -1, -1, 0, wpo, nullptr);
+        if (!(w_in > 0.0 && w_out == 0.0)) {
+          std::fprintf(stderr, "FAIL R3 cutoff crossing expectation w_in=%.3e w_out=%.3e\n",
+                       w_in, w_out);
+          return 1;
+        }
+      }
+
+      // 2) Partition sum + 3) Nonperiodic Z faces, translation, odd grids (npts={11,13,15})
+      {
+        const int32_t np_o[3] = {11, 13, 15};
+        const int32_t bo_olo[3] = {-5, -6, -7};
+        const int32_t bo_ohi[3] = {5, 6, 7};
+        const size_t ngrid_o = 11u * 13u * 15u;
+        const double L_o[3] = {11.0, 13.0, 15.0};
+        const double dr_o[3] = {1.0, 1.0, 1.0};
+        const double shift_odd[3] = {-0.5 * dr_o[0], -0.5 * dr_o[1], -0.5 * dr_o[2]};
+        const double org_odd[3] = {0.5 * L_o[0] + shift_odd[0],
+                                   0.5 * L_o[1] + shift_odd[1],
+                                   0.5 * L_o[2] + shift_odd[2]};
+        const double hm_o[9] = {L_o[0], 0, 0, 0, L_o[1], 0, 0, 0, L_o[2]};
+        const double hi_o[9] = {1.0 / L_o[0], 0, 0, 0, 1.0 / L_o[1], 0, 0, 0, 1.0 / L_o[2]};
+        const double dhm_o[9] = {dr_o[0], 0, 0, 0, dr_o[1], 0, 0, 0, dr_o[2]};
+
+        // Place atoms near opposite Z faces (z=0.6 & z=14.4 -> nonperiodic dist=13.8 vs XYZ=1.2)
+        // plus one atom beyond Z=+15 face (z=16.2) to verify no wrap when perd[2]==0.
+        const double c_zface[9] = {4.3, 6.2, 0.6, 4.3, 6.2, 14.4, 7.1, 6.2, 16.2};
+        const double cut_z[3] = {6.0, 6.0, 6.0};
+        const int32_t cat_z[3] = {1, 2, 3};
+        const int32_t goff_z[2] = {0, 2};
+        const int32_t gat_z[2] = {1, 2};
+        const double gc_z[2] = {1.0, -1.0};
+        const int32_t perd_xy[3] = {1, 1, 0};
+        const int32_t perd_none[3] = {0, 0, 0};
+        const int32_t perd_xyz[3] = {1, 1, 1};
+
+        std::vector<double> w_cen(ngrid_o), w_gen(ngrid_o), w_xyz(ngrid_o),
+            w_xy_ref(ngrid_o);
+        std::vector<double> c0(ngrid_o), c1(ngrid_o), c2(ngrid_o);
+        double *wpc[1] = {w_cen.data()}, *wpg[1] = {w_gen.data()}, *wpx[1] = {w_xyz.data()};
+        double *cpg[3] = {c0.data(), c1.data(), c2.data()};
+        std::vector<double> grad_z(ngrid_o * 9, 0.0), grad_xy_ref(ngrid_o * 9, 0.0),
+            rho_o(ngrid_o), f_o(9, 0.0);
+        double *gp_z[1] = {grad_z.data()};
+        for (size_t i = 0; i < ngrid_o; ++i) {
+          rho_o[i] = 0.04 + 0.01 * std::sin(0.19 * i);
+        }
+        const double sw_z[2] = {1.0, 0.0};
+
+        for (int pidx = 0; pidx < 2; ++pidx) {
+          const int32_t *pr = (pidx == 0) ? perd_xy : perd_none;
+          if (cp2k_hpc_becke_weight(
+                  3, bo_olo, bo_ohi, dr_o, shift_odd, L_o, pr, c_zface, cut_z,
+                  0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0, 1.0e-6,
+                  nullptr, -7, 7, 0, wpc, nullptr) != 0 ||
+              cp2k_hpc_becke_eval_general(
+                  3, bo_olo, bo_ohi, hm_o, hi_o, dhm_o, org_odd, pr, c_zface,
+                  cut_z, 0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0,
+                  1.0e-6, nullptr, -7, 7, wpg, cpg, 0, nullptr, -7, 7,
+                  gp_z) != 0 ||
+              cp2k_hpc_becke_force_general(
+                  3, bo_olo, bo_ohi, hm_o, hi_o, dhm_o, org_odd, pr, c_zface,
+                  cut_z, 0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0,
+                  1.0e-6, nullptr, -7, 7, 1, rho_o.data(), nullptr, sw_z,
+                  f_o.data()) != 0) {
+            std::fprintf(stderr, "FAIL R3 odd/Zface rc!=0\n");
+            return 1;
+          }
+          if (pidx == 0) {
+            w_xy_ref = w_cen;
+            grad_xy_ref = grad_z;
+          }
+          // Odd-grid centered vs general parity + partition sums across every point
+          for (size_t i = 0; i < ngrid_o; ++i) {
+            max_r3_err = std::max(max_r3_err, std::abs(w_cen[i] - w_gen[i]));
+            const double ps = c0[i] + c1[i] + c2[i];
+            if (ps != 0.0) {
+              max_r3_err = std::max(max_r3_err, std::abs(ps - 1.0));
+            }
+          }
+          // Gradient contraction == force_general
+          for (int k = 0; k < 9; ++k) {
+            double acc = 0.0;
+            for (size_t i = 0; i < ngrid_o; ++i) {
+              acc += grad_z[i * 9 + k] * rho_o[i];
+            }
+            max_r3_err = std::max(max_r3_err, std::abs(acc - f_o[k]));
+          }
+        }
+
+        // Verify perd_xy vs perd_xyz differs at z faces (z=16.2 & z=0.6/14.4 wrap only in XYZ)
+        cp2k_hpc_becke_weight(3, bo_olo, bo_ohi, dr_o, shift_odd, L_o, perd_xyz, c_zface,
+                              cut_z, 0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0,
+                              1.0e-6, nullptr, -7, 7, 0, wpx, nullptr);
+        double max_xyz_xy_diff = 0.0;
+        for (size_t i = 0; i < ngrid_o; ++i) {
+          max_xyz_xy_diff = std::max(max_xyz_xy_diff, std::abs(w_xyz[i] - w_xy_ref[i]));
+        }
+        if (!(max_xyz_xy_diff > 0.1)) {
+          std::fprintf(stderr, "FAIL R3 expected XYZ and XY to differ across Z face\n");
+          return 1;
+        }
+
+        // Periodic X/Y translation invariance on full cell & rigid Z translation invariance for XY
+        double c_tr_xy[9], c_tr_z[9];
+        for (int a = 0; a < 3; ++a) {
+          c_tr_xy[3 * a + 0] = c_zface[3 * a + 0] + 7.0 * dr_o[0]; // integer periodic step
+          c_tr_xy[3 * a + 1] = c_zface[3 * a + 1] + 5.0 * dr_o[1];
+          c_tr_xy[3 * a + 2] = c_zface[3 * a + 2];
+          c_tr_z[3 * a + 0] = c_zface[3 * a + 0];
+          c_tr_z[3 * a + 1] = c_zface[3 * a + 1];
+          c_tr_z[3 * a + 2] = c_zface[3 * a + 2] + 3.25; // rigid shift along nonperiodic Z
+        }
+        double q_orig[3] = {}, q_txy[3] = {}, q_tz[3] = {};
+        std::vector<double> rho_unit_o(ngrid_o, 1.0), w_tz(ngrid_o), grad_tz(ngrid_o * 9);
+        const double org_tz[3] = {org_odd[0], org_odd[1], org_odd[2] + 3.25};
+        double *wp_tz[1] = {w_tz.data()}, *gp_tz[1] = {grad_tz.data()};
+        if (cp2k_hpc_becke_atomic_charges_general(
+                3, bo_olo, bo_ohi, hm_o, hi_o, dhm_o, org_odd, perd_xy, c_zface,
+                cut_z, 0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0, 1.0e-6,
+                nullptr, -7, 7, 1, 1.0, rho_unit_o.data(), nullptr, q_orig) != 0 ||
+            cp2k_hpc_becke_atomic_charges_general(
+                3, bo_olo, bo_ohi, hm_o, hi_o, dhm_o, org_odd, perd_xy, c_tr_xy,
+                cut_z, 0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0, 1.0e-6,
+                nullptr, -7, 7, 1, 1.0, rho_unit_o.data(), nullptr, q_txy) != 0 ||
+            cp2k_hpc_becke_eval_general(
+                3, bo_olo, bo_ohi, hm_o, hi_o, dhm_o, org_tz, perd_xy, c_tr_z,
+                cut_z, 0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0, 1.0e-6,
+                nullptr, -7, 7, wp_tz, nullptr, 0, nullptr, -7, 7, gp_tz) != 0 ||
+            cp2k_hpc_becke_atomic_charges_general(
+                3, bo_olo, bo_ohi, hm_o, hi_o, dhm_o, org_tz, perd_xy, c_tr_z,
+                cut_z, 0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0, 1.0e-6,
+                nullptr, -7, 7, 1, 1.0, rho_unit_o.data(), nullptr, q_tz) != 0) {
+          return 1;
+        }
+        for (int m = 0; m < 3; ++m) {
+          max_r3_err = std::max(max_r3_err, std::abs(q_orig[m] - q_txy[m]));
+          max_r3_err = std::max(max_r3_err, std::abs(q_orig[m] - q_tz[m]));
+        }
+        for (size_t i = 0; i < ngrid_o; ++i) {
+          max_r3_err = std::max(max_r3_err, std::abs(w_xy_ref[i] - w_tz[i]));
+        }
+        for (size_t k = 0; k < ngrid_o * 9; ++k) {
+          max_r3_err = std::max(max_r3_err, std::abs(grad_xy_ref[k] - grad_tz[k]));
+        }
+        (void)np_o;
+      }
+
+      // 4) Skew triclinic XY (perd={1,1,0}) and NONE (perd={0,0,0}) FD verification
+      {
+        const int32_t bo_slo[3] = {-3, -3, -3}, bo_shi[3] = {2, 2, 2};
+        const size_t ngrid_s = 216;
+        const double a1[3] = {9.0, 0.0, 0.0};
+        const double a2[3] = {4.5, 4.5 * std::sqrt(3.0), 0.0};
+        const double a3[3] = {1.2, 0.8, 12.0};
+        const double hm_s[9] = {a1[0], a1[1], a1[2], a2[0], a2[1], a2[2], a3[0], a3[1], a3[2]};
+        const double dh_s[9] = {a1[0] / 6.0, a1[1] / 6.0, a1[2] / 6.0,
+                                a2[0] / 6.0, a2[1] / 6.0, a2[2] / 6.0,
+                                a3[0] / 6.0, a3[1] / 6.0, a3[2] / 6.0};
+        double hi_s[9] = {};
+        const double c00 = hm_s[4] * hm_s[8] - hm_s[7] * hm_s[5];
+        const double c01 = -(hm_s[3] * hm_s[8] - hm_s[6] * hm_s[5]);
+        const double c02 = hm_s[3] * hm_s[7] - hm_s[6] * hm_s[4];
+        const double det = hm_s[0] * c00 + hm_s[1] * c01 + hm_s[2] * c02;
+        const double id = 1.0 / det;
+        hi_s[0] = c00 * id;
+        hi_s[1] = -(hm_s[1] * hm_s[8] - hm_s[7] * hm_s[2]) * id;
+        hi_s[2] = (hm_s[1] * hm_s[5] - hm_s[4] * hm_s[2]) * id;
+        hi_s[3] = c01 * id;
+        hi_s[4] = (hm_s[0] * hm_s[8] - hm_s[6] * hm_s[2]) * id;
+        hi_s[5] = -(hm_s[0] * hm_s[5] - hm_s[3] * hm_s[2]) * id;
+        hi_s[6] = c02 * id;
+        hi_s[7] = -(hm_s[0] * hm_s[7] - hm_s[6] * hm_s[1]) * id;
+        hi_s[8] = (hm_s[0] * hm_s[4] - hm_s[3] * hm_s[1]) * id;
+        const double org_s[3] = {0.5 * (a1[0] + a2[0] + a3[0]),
+                                 0.5 * (a1[1] + a2[1] + a3[1]),
+                                 0.5 * (a1[2] + a2[2] + a3[2])};
+        // Non-periodic Z faces (1.2 vs 10.6) avoiding exact periodic Voronoi seam at dx=-4.5.
+        const double cs[6] = {2.13, 2.5, 1.2, 5.4, 3.8, 10.6};
+        const double cuts[2] = {25.0, 25.0};
+        const int32_t cats[2] = {1, 2}, goff_s[2] = {0, 2}, gat_s[2] = {1, 2};
+        const double gc_s[2] = {1.0, -1.0}, sw_s[2] = {1.0, 0.0};
+        std::vector<double> rhos(ngrid_s);
+        for (size_t i = 0; i < ngrid_s; ++i) {
+          rhos[i] = 0.08 + 0.015 * std::cos(0.21 * i);
+        }
+        const int32_t pr_xy[3] = {1, 1, 0}, pr_none[3] = {0, 0, 0};
+        for (const int32_t *pr : {pr_xy, pr_none}) {
+          double fs[6] = {};
+          if (cp2k_hpc_becke_force_general(
+                  2, bo_slo, bo_shi, hm_s, hi_s, dh_s, org_s, pr, cs, cuts, 0,
+                  nullptr, 0, 2, cats, 1, goff_s, gat_s, gc_s, 0, 1.0e-6,
+                  nullptr, -3, 2, 1, rhos.data(), nullptr, sw_s, fs) != 0) {
+            return 1;
+          }
+          const double h = 1.0e-6;
+          for (int a = 0; a < 2; ++a) {
+            for (int d = 0; d < 3; ++d) {
+              double Ip = 0.0, Im = 0.0;
+              for (int sgn : {+1, -1}) {
+                double c2[6];
+                std::copy(cs, cs + 6, c2);
+                c2[3 * a + d] += sgn * h;
+                std::vector<double> w(ngrid_s);
+                double *wp[1] = {w.data()};
+                if (cp2k_hpc_becke_eval_general(
+                        2, bo_slo, bo_shi, hm_s, hi_s, dh_s, org_s, pr, c2, cuts,
+                        0, nullptr, 0, 2, cats, 1, goff_s, gat_s, gc_s, 0, 1.0e-6,
+                        nullptr, -3, 2, wp, nullptr, 0, nullptr, 0, -1, nullptr) != 0) {
+                  return 1;
+                }
+                double s = 0.0;
+                for (size_t i = 0; i < ngrid_s; ++i) s += w[i] * rhos[i];
+                if (sgn > 0) Ip = s; else Im = s;
+              }
+              max_r3_err = std::max(max_r3_err, std::abs(fs[3 * a + d] - (Ip - Im) / (2.0 * h)));
+            }
+          }
+        }
+      }
+
+      if (!(max_r3_err <= 1.0e-8)) {
+        std::fprintf(stderr, "FAIL R3 physics max_r3_err=%.3e\n", max_r3_err);
+        return 1;
+      }
+    }
     std::printf(
         "PASS test_becke_kernels (perd XYZ/XY/NONE, adjust/skip/cavity/empty/FD=%.3e/"
-        "streamQ=%.3e/pyth=%.3e/gen=%.3e)\n",
-        max_fd_err, max_q_err, max_pyth_err, max_gen_err);
+        "streamQ=%.3e/pyth=%.3e/gen=%.3e/R3=%.3e)\n",
+        max_fd_err, max_q_err, max_pyth_err, max_gen_err, max_r3_err);
   }
   return 0;
 }
