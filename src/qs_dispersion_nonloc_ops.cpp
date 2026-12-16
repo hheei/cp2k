@@ -234,6 +234,10 @@ int32_t cp2k_mlir_vdw_get_batch(void) {
   return b;
 }
 
+int cp2k_vdw_effective_batch(void) {
+  return static_cast<int>(cp2k_mlir_vdw_get_batch());
+}
+
 void vdw_q0_dyn(int64_t n, double q_cut, double q_min, double Z_ab, double epsr,
                 const double *rho, const double *gx, const double *gy,
                 const double *gz, double *q0, double *dq0_drho,

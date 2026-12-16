@@ -8,6 +8,7 @@
 /*----------------------------------------------------------------------------*/
 #include "cp2k_hpc_runtime.hpp"
 #include "../grid/cpu/grid_cpu_factorized.h"
+#include "../qs_dispersion_nonloc_ops.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -132,8 +133,7 @@ int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
 
   const int grid_enabled = grid_cpu_factorized_is_enabled();
   const int grid_mode = grid_cpu_factorized_mode();
-  const int vdw_batch =
-      (cp2k::hpc::parse_env_int("CP2K_VDW_BATCH", 2) == 1) ? 1 : 2;
+  const int vdw_batch = cp2k_vdw_effective_batch();
   const int dm_res = cp2k::hpc::parse_env_int("CP2K_MLIR_OT_DM", 1) != 0;
 
   char grid_desc[32];

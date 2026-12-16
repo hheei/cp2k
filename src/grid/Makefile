@@ -3,15 +3,15 @@
 all: grid_miniapp.x grid_unittest.x
 
 clean:
-	rm -fv *.o */*.o *.x ../offload/*.o
+	rm -fv *.o */*.o *.d */*.d *.x ../offload/*.o ../offload/*.d
 
 CXX ?= g++
-CFLAGS := -fopenmp -g -O3 -march=native -Wall -Wextra -Wno-vla-parameter
-CXXFLAGS := -std=c++20 -fopenmp -g -O3 -march=native -fno-math-errno -Wall -Wextra -Werror=psabi
+CFLAGS := -fopenmp -g -O3 -march=native -Wall -Wextra -Wno-vla-parameter -MMD -MP
+CXXFLAGS := -std=c++20 -fopenmp -g -O3 -march=native -fno-math-errno -Wall -Wextra -Werror=psabi -MMD -MP
 NVFLAGS := -g -O3 -lineinfo -arch sm_70 -Wno-deprecated-gpu-targets -Xcompiler "$(CFLAGS)" -D__OFFLOAD_CUDA
 LIBS := -lm -lblas -lstdc++
 
-ALL_HEADERS := $(shell find . -name "*.h") $(shell find ../offload/ -name "*.h")
+ALL_HEADERS := $(shell find . -name "*.h" -o -name "*.hpp") $(shell find ../offload/ -name "*.h")
 ALL_OBJECTS := ../offload/offload_buffer.o \
         ../offload/offload_library.o \
         grid_replay.o \
@@ -63,5 +63,8 @@ grid_miniapp.x: grid_miniapp.o $(ALL_OBJECTS)
 
 grid_unittest.x: grid_unittest.o $(ALL_OBJECTS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LIBS)
+
+ALL_DEPS := $(ALL_OBJECTS:.o=.d) grid_miniapp.d grid_unittest.d
+-include $(ALL_DEPS)
 
 #EOF

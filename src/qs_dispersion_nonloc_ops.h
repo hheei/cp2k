@@ -36,6 +36,7 @@ extern "C" {
 int32_t cp2k_mlir_vdw_get_persist_ws(void);
 int32_t cp2k_mlir_vdw_get_persist_thetas(void);
 int32_t cp2k_mlir_vdw_get_batch(void);
+int cp2k_vdw_effective_batch(void);
 
 /* get_q0_on_grid_vdw (Dion eqs. 11-12, Soler eq. 5) with 64-pt vacuum
  * fast-path and exact boundary handling. */

@@ -2412,18 +2412,24 @@ class TestProvenanceAndAdvisories(unittest.TestCase):
                 "CP2K_VDW_BATCH": "2",
                 "CP2K_VDW_PERSIST_WS": "1",
                 "CP2K_FM_BLAS_THREADS": "1",
+                "CP2K_IMPLICIT_VACUUM": "0",
                 "CP2K_OMP_TRACE": "0",
                 "CP2K_DATA_DIR": "/opt/cp2k/data",
                 "CP2K_ROOT": "/opt/cp2k",
                 "CP2K_BUILD_DIR": "/tmp/build",
                 "CP2K_DEV_CACHE_DIR": "/tmp/cache",
-                "CP2K_VDW_FAST": "",
+                "CP2K_GRID_MODE": "1",
+                "CP2K_PW_MODE": "1",
+                "CP2K_XC_MODE": "1",
+                "CP2K_OT_MODE": "1",
+                "CP2K_MLIR_DIAG": "",
             }
         )
         self.assertEqual(
             got,
             {
                 "CP2K_FM_BLAS_THREADS": "1",
+                "CP2K_IMPLICIT_VACUUM": "0",
                 "CP2K_OMP_TRACE": "0",
                 "CP2K_VDW_BATCH": "2",
                 "CP2K_VDW_PERSIST_WS": "1",

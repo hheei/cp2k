@@ -957,6 +957,29 @@ static void test_fused_optb86b_pw92(void) {
                 exc_nan_p, va64[19], vb64[19]);
         exit(1);
       }
+      /* Stationary density (grad == 0) with drho_cutoff == 0.0 must trigger
+       * LibXC fallback without 0/0 NaN or FE_DIVBYZERO|FE_INVALID. */
+      double rz[64], gz0[64], vz[64], fz[64], daz0[64], dbz0[64], vza[64], vzb[64];
+      for (int i = 0; i < 64; ++i) {
+        rz[i] = 0.25;
+        gz0[i] = 0.0;
+        daz0[i] = 0.0;
+        dbz0[i] = 0.0;
+        vz[i] = fz[i] = vza[i] = vzb[i] = NAN;
+      }
+      double exc_zu = 0.0, exc_zp = 0.0;
+      feclearexcept(FE_ALL_EXCEPT);
+      cp2k_libxc_fused_optb86b_pw92_unpol(64, rho_cut, 0.0, rz, gz0, gz0, gz0,
+                                          vz, fz, 0, NULL, NULL, NULL, &exc_zu);
+      cp2k_libxc_fused_optb86b_pw92_pol(64, rho_cut, 0.0, rz, rz, daz0, daz0,
+                                        daz0, dbz0, dbz0, dbz0, vza, vzb, 0,
+                                        NULL, NULL, NULL, &exc_zp);
+      if (fetestexcept(FE_DIVBYZERO | FE_INVALID) != 0 || !isfinite(exc_zu) ||
+          !isfinite(exc_zp) || fz[0] != 0.0 || daz0[0] != 0.0 ||
+          !isfinite(vz[0]) || !isfinite(vza[0])) {
+        fprintf(stderr, "FAIL [fused stationary grad==0 cutoff==0]\n");
+        exit(1);
+      }
     }
   }
   xc_func_end(&f_lda_u);
@@ -1184,6 +1207,48 @@ static void test_xc_vdw_fuse_kernels(void) {
                   (long long)i);
           exit(1);
         }
+      }
+
+      /* Stationary density (grad == 0, norm == 0) with drho_cutoff == 0.0
+       * across all div/flux helpers under FE_DIVBYZERO|FE_INVALID. */
+      double s_da[NMAX], s_db[NMAX], s_dt[NMAX], s_z[NMAX], s_tc[2 * NMAX];
+      for (int i = 0; i < NMAX; ++i) {
+        s_da[i] = 0.5;
+        s_db[i] = -0.3;
+        s_dt[i] = 0.7;
+        s_z[i] = 0.0;
+        tx[i] = ty[i] = tz[i] = 0.0;
+        ax[i] = ay[i] = az[i] = 0.0;
+        bx[i] = by[i] = bz[i] = 0.0;
+        s_tc[2 * i] = s_tc[2 * i + 1] = -1.0;
+      }
+      feclearexcept(FE_ALL_EXCEPT);
+      cp2k_mlir_xc_post_div_pack_lsd(n, 1, 1, 0.0, s_da, s_z, s_db, s_z, s_dt,
+                                     s_z, s_z, s_z, s_tc);
+      cp2k_mlir_xc_post_div_scale_rks(n, 0.0, s_dt, s_z, tx, ty, tz);
+      cp2k_mlir_xc_vdw_rks_fxc(n, 0.0, s_z, s_dt);
+      cp2k_mlir_xc_vdw_uks_flux(n, 0.0, s_da, s_z, s_db, s_z, ax, ay, az, bx,
+                                by, bz);
+      if (fetestexcept(FE_DIVBYZERO | FE_INVALID) != 0) {
+        fprintf(stderr, "FAIL [stationary grad==0 cutoff==0 FPE n=%lld]\n",
+                (long long)n);
+        exit(1);
+      }
+      for (int64_t i = 0; i < n; ++i) {
+        if (s_da[i] != 0.0 || s_db[i] != 0.0 || s_dt[i] != 0.0 ||
+            s_tc[2 * i] != 0.0 || s_tc[2 * i + 1] != 0.0 || ax[i] != 0.0 ||
+            bx[i] != 0.0) {
+          fprintf(stderr, "FAIL [stationary grad==0 cutoff==0 out i=%lld]\n",
+                  (long long)i);
+          exit(1);
+        }
+      }
+      s_z[n - 1] = NAN;
+      s_dt[n - 1] = 0.4;
+      cp2k_mlir_xc_post_div_scale_rks(n, 0.0, s_dt, s_z, tx, ty, tz);
+      if (!isnan(tx[n - 1])) {
+        fprintf(stderr, "FAIL [post_div_scale_rks norm=NaN]\n");
+        exit(1);
       }
 
       /* Active NaN gradient propagation (grad_norm + fused unpol/pol) */

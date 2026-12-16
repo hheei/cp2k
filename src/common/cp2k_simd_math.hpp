@@ -274,7 +274,10 @@ template <int N>
 
   const double s2 = s + s;
   const double lo = std::fma(ed, kLn2Lo, std::fma(s2 * w, poly, s2));
-  return std::fma(ed, kLn2Hi, lo);
+  const double poly_res = std::fma(ed, kLn2Hi, lo);
+  constexpr double kQNaN = std::bit_cast<double>(0x7FF8000000000000ULL);
+  const double nonfin = detail::select_bits(std::isgreater(x, 0.0), x, kQNaN);
+  return detail::select_bits(is_finite_bits(x), poly_res, nonfin);
 }
 
 // ---------------------------------------------------------------------------

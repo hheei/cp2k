@@ -188,7 +188,8 @@ done
 if [[ "$RUN_OT_MPI" -eq 1 ]]; then
   echo "--- OT MPI+ASan+UBSan (1x1T & 2x2T) ---"
   MPIRUN_OVERSUB=()
-  if "$MPIRUN_BIN" --help 2>&1 | grep -q -- '--oversubscribe'; then
+  if "$MPIRUN_BIN" --help mapping 2>&1 | grep -qi -- 'oversubscribe' ||
+     "$MPIRUN_BIN" --version 2>&1 | grep -qi 'Open MPI'; then
     MPIRUN_OVERSUB=(--oversubscribe)
   fi
   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 ASAN_OPTIONS=detect_leaks=0 \

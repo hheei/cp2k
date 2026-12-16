@@ -11,6 +11,7 @@
 /*----------------------------------------------------------------------------*/
 #include "cp2k_pw_c_api.h"
 
+#include <fenv.h>
 #include <fftw3.h>
 #include <math.h>
 #include <omp.h>
@@ -1987,6 +1988,107 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
          (long long)checked_elems);
 }
 
+static void test_pw_stationary_grad0_cutoff0(void) {
+  const int nx = 36, ny = 24, nz = 26;
+  sim_grid_t gr, gc;
+  build_sim_grid(&gr, 29, nx, ny, nz, PW_HALFSPACE, 0, 1, 1);
+  sim_acquire_grid(&gr, gr.is_half[0], 1);
+  build_sim_grid(&gc, 30, nx, ny, nz, PW_FULLSPACE, 0, 1, 1);
+  sim_acquire_grid(&gc, 0, 2);
+
+  for (int ip = 0; ip < NP; ip++) {
+    int nxl_r = gr.x_cnt[ip];
+    int64_t np_r = (int64_t)nxl_r * ny * nz;
+    if (np_r > 0) {
+      double *dt = (double *)malloc((size_t)np_r * sizeof(double));
+      double *nt = (double *)calloc((size_t)np_r, sizeof(double));
+      double *dr = (double *)calloc((size_t)np_r, sizeof(double));
+      for (int64_t i = 0; i < np_r; i++)
+        dt[i] = 0.7;
+      feclearexcept(FE_ALL_EXCEPT);
+      cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(gr.handles[ip], 1, 0.0, dt, nt,
+                                              dr);
+      int fpe = fetestexcept(FE_DIVBYZERO | FE_INVALID);
+      if (fpe != 0) {
+        fprintf(stderr, "FAIL [pw r3d stationary cutoff=0]: fpe=0x%x\n", fpe);
+        exit(1);
+      }
+      for (int64_t i = 0; i < np_r; i++) {
+        if (dt[i] != 0.0) {
+          fprintf(stderr, "FAIL [pw r3d stationary cutoff=0]: nonzero\n");
+          exit(1);
+        }
+      }
+      dt[0] = 0.5;
+      dt[np_r - 1] = 0.5;
+      nt[0] = NAN;
+      nt[np_r - 1] = NAN;
+      cp2k_mlir_pw_r3d_xc_div_post_yz_fw_pack(gr.handles[ip], 1, 0.0, dt, nt,
+                                              dr);
+      if (!isnan(dt[0]) || !isnan(dt[np_r - 1])) {
+        fprintf(stderr, "FAIL [pw r3d_div_post active norm=NaN]\n");
+        exit(1);
+      }
+      free(dt);
+      free(nt);
+      free(dr);
+    }
+
+    int nxl_c = gc.x_cnt[ip];
+    int64_t np_c = (int64_t)nxl_c * ny * nz;
+    if (np_c > 0) {
+      double *dt = (double *)malloc((size_t)np_c * sizeof(double));
+      double *nt = (double *)calloc((size_t)np_c, sizeof(double));
+      double *da = (double *)malloc((size_t)np_c * sizeof(double));
+      double *na = (double *)calloc((size_t)np_c, sizeof(double));
+      double *db = (double *)malloc((size_t)np_c * sizeof(double));
+      double *nb = (double *)calloc((size_t)np_c, sizeof(double));
+      double *dra = (double *)calloc((size_t)np_c, sizeof(double));
+      double *drb = (double *)calloc((size_t)np_c, sizeof(double));
+      for (int64_t i = 0; i < np_c; i++) {
+        dt[i] = 0.7;
+        da[i] = -0.4;
+        db[i] = 0.6;
+      }
+      feclearexcept(FE_ALL_EXCEPT);
+      cp2k_mlir_pw_xc_div_post_yz_fw_pack(gc.handles[ip], 1, 1, 0.0, da, na, db,
+                                          nb, dt, nt, dra, drb);
+      int fpe = fetestexcept(FE_DIVBYZERO | FE_INVALID);
+      if (fpe != 0) {
+        fprintf(stderr, "FAIL [pw xc stationary cutoff=0]: fpe=0x%x\n", fpe);
+        exit(1);
+      }
+      for (int64_t i = 0; i < np_c; i++) {
+        if (dt[i] != 0.0 || da[i] != 0.0 || db[i] != 0.0) {
+          fprintf(stderr, "FAIL [pw xc stationary cutoff=0]: nonzero\n");
+          exit(1);
+        }
+      }
+      da[0] = 0.5;
+      da[np_c - 1] = 0.5;
+      na[0] = NAN;
+      na[np_c - 1] = NAN;
+      cp2k_mlir_pw_xc_div_post_yz_fw_pack(gc.handles[ip], 1, 0, 0.0, da, na, db,
+                                          nb, NULL, NULL, dra, drb);
+      if (!isnan(da[0]) || !isnan(da[np_c - 1])) {
+        fprintf(stderr, "FAIL [pw xc_div_post active norm=NaN]\n");
+        exit(1);
+      }
+      free(dt);
+      free(nt);
+      free(da);
+      free(na);
+      free(db);
+      free(nb);
+      free(dra);
+      free(drb);
+    }
+  }
+  free_sim_grid(&gr);
+  free_sim_grid(&gc);
+  printf("[PW Stationary grad==0 cutoff==0 + NaN norm] ASan+FPE PASS\n");
+}
+
 int main(void) {
   test_real_case("HALFSPACE even 16x16x18 (sph=0)", 1, 16, 16, 18, PW_HALFSPACE,
                  0, 1, 1);
@@ -2046,6 +2148,7 @@ int main(void) {
   test_pw_axpy_and_gidx();
   test_scratch_pool_and_pinning();
   test_uks_grad_half_vs_full_and_empty();
+  test_pw_stationary_grad0_cutoff0();
   cp2k_mlir_pw_finalize();
   printf("ALL PW/FFT LEGALITY TESTS PASSED (0 leaks expected under "
          "ASan/UBSan)!\n");

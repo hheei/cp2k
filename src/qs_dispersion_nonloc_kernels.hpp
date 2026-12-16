@@ -645,6 +645,22 @@ inline int64_t vdw_bin8_to_lo0(int8_t b, int64_t max_lo0) noexcept {
   return lo0;
 }
 
+inline bool vdw_all_neg8(const int8_t *p) noexcept {
+  uint64_t u = 0;
+  std::memcpy(&u, p, sizeof(u));
+  return (u & 0x8080808080808080ULL) == 0x8080808080808080ULL;
+}
+
+inline bool vdw_all_neg64(const int8_t *p) noexcept {
+  uint64_t u = 0x8080808080808080ULL;
+  for (int k = 0; k < 8; ++k) {
+    uint64_t w = 0;
+    std::memcpy(&w, p + k * 8, sizeof(w));
+    u &= w;
+  }
+  return u == 0x8080808080808080ULL;
+}
+
 inline void vdw_spline_theta_plane_k2_impl(
     int64_t n_plane, int64_t nqs, int64_t ch0,
     const double *__restrict__ q_mesh24, const double *__restrict__ inv24,
@@ -670,6 +686,15 @@ inline void vdw_spline_theta_plane_k2_impl(
   constexpr int kChunk = kVdwQ0Tile;
   int64_t i = 0;
   for (; i + kChunk <= n_plane; i += kChunk) {
+    if (vdw_all_neg64(bin8 + i)) {
+      for (int k = 0; k < kChunk; ++k) {
+        const double vr = rho[i + k];
+        r_pl0[i + k] = 0.0 * vr;
+        r_pl1[i + k] = val_end1 * vr;
+      }
+      continue;
+    }
+
     alignas(64) int64_t lo0[kChunk], hi0[kChunk], sent[kChunk];
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
@@ -688,6 +713,16 @@ inline void vdw_spline_theta_plane_k2_impl(
 #pragma GCC unroll 1
 #endif
     for (int base = 0; base < kChunk; base += 8) {
+      if (vdw_all_neg8(bin8 + i + base)) {
+        for (int k = 0; k < 8; ++k) {
+          const int64_t idx = i + base + k;
+          const double vr = rho[idx];
+          r_pl0[idx] = 0.0 * vr;
+          r_pl1[idx] = val_end1 * vr;
+        }
+        continue;
+      }
+
       alignas(64) double q_lo[8], q_hi[8], inv[8], c26[8];
       alignas(64) double d2_lo0[8], d2_hi0[8], d2_lo1[8], d2_hi1[8];
       t_q.gather8(lo0 + base, q_lo);
@@ -773,7 +808,131 @@ inline void vdw_spline_theta_plane_k2_impl(
   }
 }
 
-inline void vdw_accum_pot_plane_k2_impl(
+template <bool IsLastCh1, bool CheckBound>
+[[gnu::always_inline]] inline void vdw_accum_subchunk8(
+    int64_t i_base, int64_t ch0, int64_t ch1, int64_t max_lo0, double x_end,
+    const VdwTab24 &t_q, const VdwTab24 &t_inv, const VdwTab24 &t_dq6,
+    const VdwTab24 &t_dq26, const VdwTab24 &t_d2_0, const VdwTab24 &t_d2_1,
+    const int64_t *__restrict__ lo0_p, const int64_t *__restrict__ hi0_p,
+    const int64_t *__restrict__ sent_p, const double *__restrict__ q0,
+    const double *__restrict__ dq0_drho,
+    const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
+    const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
+    double *__restrict__ potential, double *__restrict__ hpot) noexcept {
+  if (vdw_all_neg8(bin8 + i_base)) {
+    if constexpr (IsLastCh1) {
+      for (int k = 0; k < 8; ++k)
+        potential[i_base + k] += u_pl1[i_base + k];
+    }
+    return;
+  }
+
+  uint64_t any_dh = 1;
+  if constexpr (CheckBound) {
+    uint64_t all_sk = 1;
+    any_dh = 0;
+    for (int k = 0; k < 8; ++k) {
+      const int64_t idx = i_base + k;
+      const uint64_t s_u = static_cast<uint64_t>(sent_p[k] != 0);
+      const double vq0 = q0[idx];
+      all_sk &=
+          s_u | (static_cast<uint64_t>(vq0 == x_end) &
+                 static_cast<uint64_t>(lo0_p[k] == max_lo0) &
+                 static_cast<uint64_t>(dq0_drho[idx] == 0.0) &
+                 static_cast<uint64_t>(dq0_dgradrho[idx] == 0.0));
+      any_dh |= (s_u ^ 1ULL) & static_cast<uint64_t>(!(vq0 == x_end));
+    }
+    if (all_sk != 0) {
+      if constexpr (IsLastCh1) {
+        for (int k = 0; k < 8; ++k)
+          potential[i_base + k] += u_pl1[i_base + k];
+      }
+      return;
+    }
+  }
+
+  alignas(64) double q_lo[8], q_hi[8], inv[8], dq6v[8], c26[8];
+  alignas(64) double d2_lo0[8], d2_hi0[8], d2_lo1[8], d2_hi1[8];
+  t_q.gather8(lo0_p, q_lo);
+  t_q.gather8(hi0_p, q_hi);
+  t_inv.gather8(lo0_p, inv);
+  t_dq6.gather8(lo0_p, dq6v);
+  t_dq26.gather8(lo0_p, c26);
+  t_d2_0.gather8(lo0_p, d2_lo0);
+  t_d2_0.gather8(hi0_p, d2_hi0);
+  t_d2_1.gather8(lo0_p, d2_lo1);
+  t_d2_1.gather8(hi0_p, d2_hi1);
+
+  for (int k = 0; k < 8; ++k) {
+    const int64_t idx = i_base + k;
+    const double vq0 = q0[idx];
+    const double vdr = dq0_drho[idx];
+    const double vdg = dq0_dgradrho[idx];
+    const int64_t l = lo0_p[k];
+    const int64_t h = hi0_p[k];
+    const uint64_t s_u = static_cast<uint64_t>(sent_p[k] != 0);
+    const uint64_t skip_u =
+        CheckBound
+            ? (s_u | (static_cast<uint64_t>(vq0 == x_end) &
+                      static_cast<uint64_t>(l == max_lo0) &
+                      static_cast<uint64_t>(vdr == 0.0) &
+                      static_cast<uint64_t>(vdg == 0.0)))
+            : s_u;
+    const uint64_t dh_u =
+        CheckBound ? ((s_u ^ 1ULL) & static_cast<uint64_t>(!(vq0 == x_end)))
+                   : (s_u ^ 1ULL);
+
+    const double va = cp2k::math::select_bits(vq0 == q_lo[k], 1.0,
+                                              (q_hi[k] - vq0) * inv[k]);
+    const double vb = cp2k::math::select_bits(vq0 == q_hi[k], 1.0,
+                                              (vq0 - q_lo[k]) * inv[k]);
+    const double a2 = va * va;
+    const double b2 = vb * vb;
+    const double vc = (a2 * va - va) * c26[k];
+    const double vd = (b2 * vb - vb) * c26[k];
+    const double ve = (3.0 * a2 - 1.0) * dq6v[k];
+    const double vf = (3.0 * b2 - 1.0) * dq6v[k];
+
+    const double u0 = u_pl0[idx];
+    const double u1 = u_pl1[idx];
+
+    const double y_lo0 = cp2k::math::select_bits(l == ch0, 1.0, 0.0);
+    const double y_hi0 = cp2k::math::select_bits(h == ch0, 1.0, 0.0);
+    const double dp0 =
+        (((y_hi0 - y_lo0) * inv[k]) - ve * d2_lo0[k]) + vf * d2_hi0[k];
+    const double p0 =
+        (((va * y_lo0) + (vb * y_hi0)) + (vc * d2_lo0[k])) + (vd * d2_hi0[k]);
+    const double pot_add0 = u0 * (p0 + dp0 * vdr);
+
+    const double y_lo1 = cp2k::math::select_bits(l == ch1, 1.0, 0.0);
+    const double y_hi1 = y_lo0;
+    const double dp1 =
+        (((y_hi1 - y_lo1) * inv[k]) - ve * d2_lo1[k]) + vf * d2_hi1[k];
+    const double p1 =
+        (((va * y_lo1) + (vb * y_hi1)) + (vc * d2_lo1[k])) + (vd * d2_hi1[k]);
+    const double pot_add1 = u1 * (p1 + dp1 * vdr);
+
+    double vpot = potential[idx];
+    if constexpr (IsLastCh1) {
+      vpot = cp2k::math::select_bits(skip_u == 0, vpot + pot_add0, vpot);
+      vpot += cp2k::math::select_bits(skip_u != 0, u1, pot_add1);
+    } else {
+      vpot = cp2k::math::select_bits(skip_u == 0,
+                                     (vpot + pot_add0) + pot_add1, vpot);
+    }
+    potential[idx] = vpot;
+
+    if (!CheckBound || any_dh != 0) {
+      const double vh = hpot[idx];
+      const double hp0 = (u0 * dp0) * vdg;
+      const double hp1 = (u1 * dp1) * vdg;
+      hpot[idx] = cp2k::math::select_bits(dh_u != 0, (vh + hp0) + hp1, vh);
+    }
+  }
+}
+
+template <bool IsLastCh1>
+inline void vdw_accum_pot_plane_k2_body(
     int64_t n_plane, int64_t nqs, int64_t ch0,
     const double *__restrict__ q_mesh24, const double *__restrict__ inv24,
     const double *__restrict__ dq6_24, const double *__restrict__ dq26_24,
@@ -782,13 +941,10 @@ inline void vdw_accum_pot_plane_k2_impl(
     const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
     const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
     double *__restrict__ potential, double *__restrict__ hpot) noexcept {
-  if (n_plane <= 0 || nqs < 2 || nqs > 24 || ch0 < 0 || ch0 + 1 >= nqs)
-    return;
   const int64_t nqs_m1 = nqs - 1;
   const int64_t max_lo0 = nqs - 2;
   const int64_t ch1 = ch0 + 1;
   const double x_end = q_mesh24[nqs_m1];
-  const bool is_last_ch1 = (ch1 == nqs_m1);
 
   VdwTab24 t_q, t_inv, t_dq6, t_dq26, t_d2_0, t_d2_1;
   t_q.load(q_mesh24);
@@ -801,7 +957,16 @@ inline void vdw_accum_pot_plane_k2_impl(
   constexpr int kChunk = kVdwQ0Tile;
   int64_t i = 0;
   for (; i + kChunk <= n_plane; i += kChunk) {
+    if (vdw_all_neg64(bin8 + i)) {
+      if constexpr (IsLastCh1) {
+        for (int k = 0; k < kChunk; ++k)
+          potential[i + k] += u_pl1[i + k];
+      }
+      continue;
+    }
+
     alignas(64) int64_t lo0[kChunk], hi0[kChunk], sent[kChunk];
+    uint64_t any_xe = 0;
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
 #endif
@@ -813,84 +978,25 @@ inline void vdw_accum_pot_plane_k2_impl(
       l = (l > max_lo0) ? max_lo0 : l;
       lo0[k] = l;
       hi0[k] = l + 1;
+      any_xe |= static_cast<uint64_t>(q0[i + k] == x_end);
     }
 
+    if (__builtin_expect(any_xe == 0, 1)) {
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
 #endif
-    for (int base = 0; base < kChunk; base += 8) {
-      alignas(64) double q_lo[8], q_hi[8], inv[8], dq6v[8], c26[8];
-      alignas(64) double d2_lo0[8], d2_hi0[8], d2_lo1[8], d2_hi1[8];
-      t_q.gather8(lo0 + base, q_lo);
-      t_q.gather8(hi0 + base, q_hi);
-      t_inv.gather8(lo0 + base, inv);
-      t_dq6.gather8(lo0 + base, dq6v);
-      t_dq26.gather8(lo0 + base, c26);
-      t_d2_0.gather8(lo0 + base, d2_lo0);
-      t_d2_0.gather8(hi0 + base, d2_hi0);
-      t_d2_1.gather8(lo0 + base, d2_lo1);
-      t_d2_1.gather8(hi0 + base, d2_hi1);
-
-      for (int k = 0; k < 8; ++k) {
-        const int64_t idx = i + base + k;
-        const double vq0 = q0[idx];
-        const double vdr = dq0_drho[idx];
-        const double vdg = dq0_dgradrho[idx];
-        const int64_t l = lo0[base + k];
-        const int64_t h = hi0[base + k];
-        const uint64_t s_u = static_cast<uint64_t>(sent[base + k] != 0);
-        const uint64_t skip_u =
-            s_u | (static_cast<uint64_t>(vq0 == x_end) &
-                   static_cast<uint64_t>(l == max_lo0) &
-                   static_cast<uint64_t>(vdr == 0.0) &
-                   static_cast<uint64_t>(vdg == 0.0));
-
-        const double va = cp2k::math::select_bits(vq0 == q_lo[k], 1.0,
-                                                  (q_hi[k] - vq0) * inv[k]);
-        const double vb = cp2k::math::select_bits(vq0 == q_hi[k], 1.0,
-                                                  (vq0 - q_lo[k]) * inv[k]);
-        const double a2 = va * va;
-        const double b2 = vb * vb;
-        const double vc = (a2 * va - va) * c26[k];
-        const double vd = (b2 * vb - vb) * c26[k];
-        const double ve = (3.0 * a2 - 1.0) * dq6v[k];
-        const double vf = (3.0 * b2 - 1.0) * dq6v[k];
-
-        const double u0 = u_pl0[idx];
-        const double u1 = u_pl1[idx];
-
-        const double y_lo0 = cp2k::math::select_bits(l == ch0, 1.0, 0.0);
-        const double y_hi0 = cp2k::math::select_bits(h == ch0, 1.0, 0.0);
-        const double dp0 =
-            (((y_hi0 - y_lo0) * inv[k]) - ve * d2_lo0[k]) + vf * d2_hi0[k];
-        const double p0 = (((va * y_lo0) + (vb * y_hi0)) + (vc * d2_lo0[k])) +
-                          (vd * d2_hi0[k]);
-        const double pot_add0 = u0 * (p0 + dp0 * vdr);
-
-        const double y_lo1 = cp2k::math::select_bits(l == ch1, 1.0, 0.0);
-        const double y_hi1 = y_lo0;
-        const double dp1 =
-            (((y_hi1 - y_lo1) * inv[k]) - ve * d2_lo1[k]) + vf * d2_hi1[k];
-        const double p1 = (((va * y_lo1) + (vb * y_hi1)) + (vc * d2_lo1[k])) +
-                          (vd * d2_hi1[k]);
-        const double pot_add1 = u1 * (p1 + dp1 * vdr);
-
-        double vpot = potential[idx];
-        if (is_last_ch1) {
-          vpot = cp2k::math::select_bits(skip_u == 0, vpot + pot_add0, vpot);
-          vpot += cp2k::math::select_bits(skip_u != 0, u1, pot_add1);
-        } else {
-          vpot = cp2k::math::select_bits(skip_u == 0,
-                                         (vpot + pot_add0) + pot_add1, vpot);
-        }
-        potential[idx] = vpot;
-
-        const uint64_t dh_u =
-            (s_u ^ 1ULL) & static_cast<uint64_t>(!(vq0 == x_end));
-        const double vh = hpot[idx];
-        const double hp0 = (u0 * dp0) * vdg;
-        const double hp1 = (u1 * dp1) * vdg;
-        hpot[idx] = cp2k::math::select_bits(dh_u != 0, (vh + hp0) + hp1, vh);
+      for (int base = 0; base < kChunk; base += 8) {
+        vdw_accum_subchunk8<IsLastCh1, false>(
+            i + base, ch0, ch1, max_lo0, x_end, t_q, t_inv, t_dq6, t_dq26,
+            t_d2_0, t_d2_1, lo0 + base, hi0 + base, sent + base, q0, dq0_drho,
+            dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
+      }
+    } else {
+      for (int base = 0; base < kChunk; base += 8) {
+        vdw_accum_subchunk8<IsLastCh1, true>(
+            i + base, ch0, ch1, max_lo0, x_end, t_q, t_inv, t_dq6, t_dq26,
+            t_d2_0, t_d2_1, lo0 + base, hi0 + base, sent + base, q0, dq0_drho,
+            dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
       }
     }
   }
@@ -901,7 +1007,7 @@ inline void vdw_accum_pot_plane_k2_impl(
   for (; i < n_plane; ++i) {
     const int8_t b = bin8[i];
     if (b < 0) {
-      if (is_last_ch1)
+      if constexpr (IsLastCh1)
         potential[i] += u_pl1[i];
       continue;
     }
@@ -910,7 +1016,7 @@ inline void vdw_accum_pot_plane_k2_impl(
     const double s_dr = dq0_drho[i];
     const double s_dg = dq0_dgradrho[i];
     if (s_q0 == x_end && lo0 == max_lo0 && s_dr == 0.0 && s_dg == 0.0) {
-      if (is_last_ch1)
+      if constexpr (IsLastCh1)
         potential[i] += u_pl1[i];
       continue;
     }
@@ -955,6 +1061,28 @@ inline void vdw_accum_pot_plane_k2_impl(
       hp += (u1 * dps[1]) * s_dg;
       hpot[i] = hp;
     }
+  }
+}
+
+inline void vdw_accum_pot_plane_k2_impl(
+    int64_t n_plane, int64_t nqs, int64_t ch0,
+    const double *__restrict__ q_mesh24, const double *__restrict__ inv24,
+    const double *__restrict__ dq6_24, const double *__restrict__ dq26_24,
+    const double *__restrict__ d2_0_24, const double *__restrict__ d2_1_24,
+    const double *__restrict__ q0, const double *__restrict__ dq0_drho,
+    const double *__restrict__ dq0_dgradrho, const int8_t *__restrict__ bin8,
+    const double *__restrict__ u_pl0, const double *__restrict__ u_pl1,
+    double *__restrict__ potential, double *__restrict__ hpot) noexcept {
+  if (n_plane <= 0 || nqs < 2 || nqs > 24 || ch0 < 0 || ch0 + 1 >= nqs)
+    return;
+  if (ch0 + 1 == nqs - 1) {
+    vdw_accum_pot_plane_k2_body<true>(
+        n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
+        q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
+  } else {
+    vdw_accum_pot_plane_k2_body<false>(
+        n_plane, nqs, ch0, q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,
+        q0, dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, potential, hpot);
   }
 }
 

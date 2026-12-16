@@ -6,6 +6,7 @@
 #include "cp2k_xc_c_api.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -666,6 +667,56 @@ int main() {
   if (max_lda > 1.0e-13 || max_lsd_int > 1.0e-14 || max_lsd_clamp > 1.0e-11) {
     std::fprintf(stderr, "FAIL: error exceeds tolerance!\n");
     return 1;
+  }
+
+  /* Regression: UKS d0 & d1 with NaN total gradient (ndrho) and finite spin
+   * gradients (ndrhoa, ndrhob) must propagate NaN into e_0 (not finite ~710.188
+   * from log1p_f64 bit decomposition), while inactive vacuum lanes stay 0. */
+  for (int64_t n : {int64_t(1), int64_t(8), int64_t(65)}) {
+    for (int sc_idx = 0; sc_idx < 2; ++sc_idx) {
+      const double sc_ex = (sc_idx == 0) ? 1.0 : 0.0;
+      const double sc_ec = 1.0;
+      std::vector<double> ra(n, 0.25), rb(n, 0.20);
+      std::vector<double> ndt(n, 0.1), nda(n, 0.05), ndb(n, 0.05);
+      std::vector<double> e0(n, 0.0), era(n, 0.0), erb(n, 0.0);
+      std::vector<double> endr(n, 0.0), enda(n, 0.0), endb(n, 0.0);
+      const int64_t p = n - 1;
+      ndt[p] = std::numeric_limits<double>::quiet_NaN();
+      cp2k_mlir_xc_pbe_lsd(n, 0, eps_rho, 0.804, 0.066725, 0.219515, sc_ex,
+                           sc_ec, ra.data(), rb.data(), ndt.data(), nda.data(),
+                           ndb.data(), e0.data(), nullptr, nullptr, nullptr,
+                           nullptr, nullptr);
+      if (!std::isnan(e0[p])) {
+        std::fprintf(stderr,
+                     "FAIL PBE UKS d0 active NaN total grad gave finite %g "
+                     "(n=%lld sc_ex=%.1f)\n",
+                     e0[p], (long long)n, sc_ex);
+        return 1;
+      }
+      std::fill(e0.begin(), e0.end(), 0.0);
+      cp2k_mlir_xc_pbe_lsd(n, 1, eps_rho, 0.804, 0.066725, 0.219515, sc_ex,
+                           sc_ec, ra.data(), rb.data(), ndt.data(), nda.data(),
+                           ndb.data(), e0.data(), era.data(), erb.data(),
+                           endr.data(), enda.data(), endb.data());
+      if (!std::isnan(e0[p]) || !std::isnan(era[p]) || !std::isnan(erb[p]) ||
+          !std::isnan(endr[p])) {
+        std::fprintf(stderr, "FAIL PBE UKS d1 active NaN total grad\n");
+        return 1;
+      }
+    }
+
+    /* Inactive vacuum lane with NaN total gradient stays 0 with 0 FPE flags */
+    std::vector<double> ra(n, 0.0), rb(n, 0.0), ndt(n, NAN), nda(n, 0.1),
+        ndb(n, 0.1), e0(n, 0.0);
+    std::feclearexcept(FE_ALL_EXCEPT);
+    cp2k_mlir_xc_pbe_lsd(n, 0, eps_rho, 0.804, 0.066725, 0.219515, 1.0, 1.0,
+                         ra.data(), rb.data(), ndt.data(), nda.data(),
+                         ndb.data(), e0.data(), nullptr, nullptr, nullptr,
+                         nullptr, nullptr);
+    if (std::fetestexcept(FE_DIVBYZERO | FE_INVALID) != 0 || e0[n - 1] != 0.0) {
+      std::fprintf(stderr, "FAIL PBE UKS d0 vacuum NaN grad trapped/nonzero\n");
+      return 1;
+    }
   }
   return 0;
 }

@@ -199,20 +199,26 @@ def _compiler_version_line(compiler: Optional[str]) -> Optional[str]:
 RUNTIME_BACKEND_ENV_ALLOWLIST = frozenset(
     {
         "CP2K_FM_BLAS_THREADS",
-        "CP2K_GRID_MODE",
+        "CP2K_IMPLICIT_VACUUM",
         "CP2K_MLIR_DIAG",
         "CP2K_MLIR_GRID",
         "CP2K_MLIR_MEM_STATS",
         "CP2K_MLIR_OT_DM",
         "CP2K_OMP_TRACE",
-        "CP2K_OT_DM",
-        "CP2K_OT_MODE",
-        "CP2K_PW_MODE",
+        "CP2K_TBLITE_DEBUG_SKIP_SCF_DISPERSION",
+        "CP2K_TBLITE_DEBUG_SKIP_SCF_DISPERSION_ENERGY",
+        "CP2K_TBLITE_DEBUG_SKIP_SCF_DISPERSION_GRADIENT",
+        "CP2K_TBLITE_DEBUG_SKIP_SCF_DISPERSION_POTENTIAL",
         "CP2K_VDW_BATCH",
         "CP2K_VDW_FAST",
         "CP2K_VDW_PERSIST_THETAS",
         "CP2K_VDW_PERSIST_WS",
-        "CP2K_XC_MODE",
+        "DFTD4_DISP2_SMOOTH_WIDTH",
+        "DFTD4_DISP3_SMOOTH_WIDTH",
+        "GAUXC_SKALA_CUDA_MODEL",
+        "GAUXC_SKALA_MODEL",
+        "TBLITE_D4_DISP2_SMOOTH_WIDTH",
+        "TBLITE_D4_DISP3_SMOOTH_WIDTH",
     }
 )
 

@@ -70,6 +70,18 @@ inline void scatter_r3d_core(const double *__restrict__ r_pl, int64_t nx_loc,
   }
 }
 
+[[gnu::always_inline]] inline double safe_neg_div_cut(double fv, double nv,
+                                                      double cut) noexcept {
+  const double den =
+      cp2k::math::select_bits(std::isgreater(nv, cut), nv, cut);
+  const bool safe_ok = std::isgreater(den, 0.0);
+  const double safe_den = cp2k::math::select_bits(safe_ok, den, 1.0);
+  const double q = (-fv) / safe_den;
+  const bool zero_norm = (nv == 0.0) & !safe_ok;
+  const double r0 = cp2k::math::select_bits(zero_norm & (fv == fv), 0.0, q);
+  return cp2k::math::select_bits(nv == nv, r0, nv);
+}
+
 // Staged 8x8 L1/register-resident tile for divide-heavy real post-div extract
 // (avoids plane_sz L1 set aliasing while vectorizing vdivpd in ZMM).
 template <bool IsFirst, int64_t BW>
@@ -95,10 +107,7 @@ inline void extract_div_post_core(double cut, double *__restrict__ dt,
             const int64_t r = row + b;
             double ft = dt[r];
             if constexpr (IsFirst) {
-              const double nv = nt[r];
-              const double den =
-                  cp2k::math::select_bits(std::isgreater(nv, cut), nv, cut);
-              ft = (-ft) / den;
+              ft = safe_neg_div_cut(ft, nt[r], cut);
               dt[r] = ft;
             }
             tile[y][b] = ft * drho[r];
@@ -122,10 +131,7 @@ inline void extract_div_post_core(double cut, double *__restrict__ dt,
           const int64_t r = row + b;
           double ft = dt[r];
           if constexpr (IsFirst) {
-            const double nv = nt[r];
-            const double den =
-                cp2k::math::select_bits(std::isgreater(nv, cut), nv, cut);
-            ft = (-ft) / den;
+            ft = safe_neg_div_cut(ft, nt[r], cut);
             dt[r] = ft;
           }
           dst[b * plane_sz] = ft * drho[r];
@@ -256,10 +262,7 @@ inline void pw_xc_div_post_yz_fw_core(
                    int64_t r) noexcept -> double {
     double fv = d_buf[r];
     if constexpr (IsFirst) {
-      const double nv = n_buf[r];
-      const double den =
-          cp2k::math::select_bits(std::isgreater(nv, cut), nv, cut);
-      fv = (-fv) / den;
+      fv = safe_neg_div_cut(fv, n_buf[r], cut);
       d_buf[r] = fv;
     } else {
       (void)cut;

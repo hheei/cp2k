@@ -411,8 +411,8 @@ static void test_vdw_q0_legality(void) {
    * and bin8_fw must NOT return a false -1 endpoint sentinel. */
   {
     const double z_ab = -0.8491;
-    double lo = 1.0, hi = 3.0;
-    for (int it = 0; it < 80; it++) {
+    double lo = 10.0, hi = 12.0, ex_check = 0.0;
+    for (int it = 0; it <= 80; it++) {
       double mid = 0.5 * (lo + hi);
       double kf = cbrt(3.0 * VDW_PI * VDW_PI * mid);
       double rs = cbrt(3.0 / (4.0 * VDW_PI * mid));
@@ -428,10 +428,19 @@ static void test_vdw_q0_legality(void) {
         mult *= a;
         ex += mult / (double)m;
       }
+      if (it == 80) {
+        ex_check = ex;
+        break;
+      }
       if (ex < 37.2)
         lo = mid;
       else
         hi = mid;
+    }
+    if (!(ex_check >= 37.0 && ex_check <= 37.5)) {
+      fprintf(stderr, "FAIL [vdw expon=37.2 bracket]: achieved expon=%.17g\n",
+              ex_check);
+      fail("expon=37.2 density bracket failed to reach target exponent");
     }
     const double rho_372 = 0.5 * (lo + hi);
     double r64[64], zero64[64], q0_64[64], dr_64[64], dg_64[64], qm20[NQS];
@@ -442,14 +451,22 @@ static void test_vdw_q0_legality(void) {
       r64[k] = rho_372;
       zero64[k] = 0.0;
     }
-    cp2k_mlir_vdw_q0(64, q_cut, q_min, z_ab, epsr, r64, zero64, zero64, zero64,
-                     q0_64, dr_64, dg_64);
-    cp2k_mlir_vdw_q0_bin(64, NQS, 1, q_cut, q_min, z_ab, epsr, qm20, r64,
-                         zero64, zero64, zero64, q0_64, dr_64, dg_64, fw_64,
-                         bw_64);
     double rq0_372, rdr_372, rdg_372;
     ref_vdw_q0_point(rho_372, 0.0, 0.0, 0.0, q_cut, q_min, z_ab, epsr, &rq0_372,
                      &rdr_372, &rdg_372);
+    cp2k_mlir_vdw_q0(64, q_cut, q_min, z_ab, epsr, r64, zero64, zero64, zero64,
+                     q0_64, dr_64, dg_64);
+    if (!(q0_64[0] < q_cut) || fabs(q0_64[0] - rq0_372) > 1e-13 * q_cut ||
+        fabs(dr_64[0] - rdr_372) > 1e-13 * (fabs(rdr_372) + 1.0) ||
+        fabs(dg_64[0] - rdg_372) > 1e-13 * (fabs(rdg_372) + 1.0)) {
+      fprintf(stderr,
+              "FAIL [vdw_q0 expon=37.2]: q0=%.17g rq0=%.17g dr=%.17g rdr=%.17g\n",
+              q0_64[0], rq0_372, dr_64[0], rdr_372);
+      fail("standalone vdw_q0 expon=37.2 saturation repair failed");
+    }
+    cp2k_mlir_vdw_q0_bin(64, NQS, 1, q_cut, q_min, z_ab, epsr, qm20, r64,
+                         zero64, zero64, zero64, q0_64, dr_64, dg_64, fw_64,
+                         bw_64);
     if (!(q0_64[0] < q_cut) || fw_64[0] == -1 ||
         fabs(q0_64[0] - rq0_372) > 1e-13 * q_cut) {
       fprintf(stderr, "FAIL [vdw expon=37.2]: q0=%.17g rq0=%.17g fw=%d\n",

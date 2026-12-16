@@ -39,9 +39,18 @@ inline void run_libxc_chunked(size_t np, RunChunk &&run_chunk,
   }
 }
 
-/* Branchless NaN-to-cutoff clamp: returns v when v > cut, else cut. */
-[[gnu::always_inline]] inline double max_cut(double v, double cut) noexcept {
-  return cp2k::math::select_bits(v > cut, v, cut);
+/* Branchless NaN/zero-cutoff safe divider: guards denominator before divide
+ * (FE_DIVBYZERO-safe at drho_cutoff==0), zeros finite 0-norm when cut<=0,
+ * and preserves active-lane NaN when norm is NaN. */
+[[gnu::always_inline]] inline double safe_div_cut(double num, double norm,
+                                                  double cut) noexcept {
+  const double den = cp2k::math::select_bits(std::isgreater(norm, cut), norm, cut);
+  const bool safe_ok = std::isgreater(den, 0.0);
+  const double safe_den = cp2k::math::select_bits(safe_ok, den, 1.0);
+  const double q = num / safe_den;
+  const bool zero_norm = (norm == 0.0) & !safe_ok;
+  const double r0 = cp2k::math::select_bits(zero_norm & (num == num), 0.0, q);
+  return cp2k::math::select_bits(norm == norm, r0, norm);
 }
 
 template <bool HasNt, bool HasTot>
@@ -98,8 +107,8 @@ template <bool IsFirst, bool HasTot>
     double fa = da[i];
     double fb = db[i];
     if constexpr (IsFirst) {
-      fa = -fa / max_cut(na[i], drho_cutoff);
-      fb = -fb / max_cut(nb[i], drho_cutoff);
+      fa = safe_div_cut(-fa, na[i], drho_cutoff);
+      fb = safe_div_cut(-fb, nb[i], drho_cutoff);
       da[i] = fa;
       db[i] = fb;
     }
@@ -110,7 +119,7 @@ template <bool IsFirst, bool HasTot>
     if constexpr (HasTot) {
       double ft = dt[i];
       if constexpr (IsFirst) {
-        ft = -ft / max_cut(nt[i], drho_cutoff);
+        ft = safe_div_cut(-ft, nt[i], drho_cutoff);
         dt[i] = ft;
       }
       const double tt = ft * (va + vb);
@@ -182,7 +191,7 @@ void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *nt,
     const double *__restrict__ pn = nt;
     double *__restrict__ pd = dt;
     for (int64_t i = lo; i < hi; ++i)
-      pd[i] = pd[i] / max_cut(pn[i], drho_cutoff);
+      pd[i] = safe_div_cut(pd[i], pn[i], drho_cutoff);
   });
 }
 
@@ -200,8 +209,8 @@ void cp2k_mlir_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
     double *__restrict__ pbx = bx, *__restrict__ pby = by,
                          *__restrict__ pbz = bz;
     for (int64_t i = lo; i < hi; ++i) {
-      const double fa = pda[i] / max_cut(pna[i], drho_cutoff);
-      const double fb = pdb[i] / max_cut(pnb[i], drho_cutoff);
+      const double fa = safe_div_cut(pda[i], pna[i], drho_cutoff);
+      const double fb = safe_div_cut(pdb[i], pnb[i], drho_cutoff);
       pax[i] *= fa;
       pay[i] *= fa;
       paz[i] *= fa;
@@ -305,7 +314,7 @@ void cp2k_mlir_xc_post_div_scale_rks(int64_t n, double drho_cutoff,
     const double *__restrict__ pt = dt, *__restrict__ pn = nt;
     double *__restrict__ px = dx, *__restrict__ py = dy, *__restrict__ pz = dz;
     for (int64_t i = lo; i < hi; ++i) {
-      const double ft = -pt[i] / max_cut(pn[i], drho_cutoff);
+      const double ft = safe_div_cut(-pt[i], pn[i], drho_cutoff);
       px[i] *= ft;
       py[i] *= ft;
       pz[i] *= ft;
@@ -459,8 +468,13 @@ void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
     gga_fb(f_gga, 1, &r, &sig, &ex, &vx, &vsx);
     vxc[j] = vc + vx;
     const double nd = std::sqrt(sig);
-    f_tot[j] = (nd > drho_cutoff) ? (2.0 * vsx)
-                                  : ((2.0 * vsx * nd) / drho_cutoff);
+    const double safe_cut = (drho_cutoff > 0.0) ? drho_cutoff : 1.0;
+    f_tot[j] =
+        (nd > drho_cutoff)
+            ? (2.0 * vsx)
+            : (((nd == 0.0) && !(drho_cutoff > 0.0) && (vsx == vsx))
+                   ? 0.0
+                   : ((2.0 * vsx * nd) / safe_cut));
     return (ec + ex) * r;
   };
 
@@ -540,12 +554,17 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
     gga_fb(f_gga, 1, rp2, sp3, &ex, vx2, vs3);
     vxa[j] = vc2[0] + vx2[0];
     vxb[j] = vc2[1] + vx2[1];
+    const double safe_cut = (drho_cutoff > 0.0) ? drho_cutoff : 1.0;
     const double fa_v = (nda > drho_cutoff)
                             ? (2.0 * vs3[0])
-                            : ((2.0 * vs3[0] * nda) / drho_cutoff);
+                            : ((drho_cutoff > 0.0)
+                                   ? ((2.0 * vs3[0] * nda) / safe_cut)
+                                   : 0.0);
     const double fb_v = (ndb > drho_cutoff)
                             ? (2.0 * vs3[2])
-                            : ((2.0 * vs3[2] * ndb) / drho_cutoff);
+                            : ((drho_cutoff > 0.0)
+                                   ? ((2.0 * vs3[2] * ndb) / safe_cut)
+                                   : 0.0);
     dra_x[j] = ax * fa_v;
     dra_y[j] = ay * fa_v;
     dra_z[j] = az * fa_v;
