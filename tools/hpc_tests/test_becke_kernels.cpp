@@ -23,11 +23,108 @@
 
 namespace {
 
-inline double fort_modulo(double a, double p) noexcept {
-  return a - std::floor(a / p) * p;
+inline double fort_anint(double x) noexcept {
+  return std::trunc(x + std::copysign(0x1.fffffffffffffp-2, x));
 }
 
-inline double fort_anint(double x) noexcept { return std::round(x); }
+// Single local conversion helper mapping legacy centered grid test inputs onto
+// the production general-cell C ABI (grid_origin = 0.5 * cell_diag + shift).
+inline void centered_to_general_mats(const double dr[3], const double shift[3],
+                                     const double cell_diag[3], double hmat[9],
+                                     double h_inv[9], double dh[9],
+                                     double grid_origin[3]) noexcept {
+  for (int i = 0; i < 9; ++i) {
+    hmat[i] = 0.0;
+    h_inv[i] = 0.0;
+    dh[i] = 0.0;
+  }
+  for (int d = 0; d < 3; ++d) {
+    hmat[d * 3 + d] = cell_diag[d];
+    h_inv[d * 3 + d] = (cell_diag[d] > 0.0) ? (1.0 / cell_diag[d]) : 0.0;
+    dh[d * 3 + d] = dr[d];
+    grid_origin[d] = 0.5 * cell_diag[d] + shift[d];
+  }
+}
+
+int32_t call_becke_weight_and_cache(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t compute_charges,
+    double *const *weight_ptrs, double *const *charge_ptrs,
+    int32_t build_cache, cp2k_hpc_becke_charge_cache_t **cache_out) {
+  if (!weight_ptrs || (compute_charges != 0 && !charge_ptrs)) {
+    return -1;
+  }
+  double hmat[9], h_inv[9], dh[9], org[3];
+  centered_to_general_mats(dr, shift, cell_diag, hmat, h_inv, dh, org);
+  return cp2k_hpc_becke_eval_general(
+      natom, bo_lo, bo_hi, hmat, h_inv, dh, org, perd, coords, cutoffs, adjust,
+      aij, should_skip, ncatom, catoms, ngroup, group_offsets, group_atoms,
+      group_coeffs, cavity_confine, eps_cavity, cavity, cav_iz_lo, cav_iz_hi,
+      weight_ptrs, (compute_charges != 0) ? charge_ptrs : nullptr, build_cache,
+      cache_out, 0, -1, nullptr);
+}
+
+int32_t call_becke_weight(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t compute_charges,
+    double *const *weight_ptrs, double *const *charge_ptrs) {
+  return call_becke_weight_and_cache(
+      natom, bo_lo, bo_hi, dr, shift, cell_diag, perd, coords, cutoffs, adjust,
+      aij, should_skip, ncatom, catoms, ngroup, group_offsets, group_atoms,
+      group_coeffs, cavity_confine, eps_cavity, cavity, cav_iz_lo, cav_iz_hi,
+      compute_charges, weight_ptrs, charge_ptrs, 0, nullptr);
+}
+
+int32_t call_becke_force(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t nspins,
+    const double *rho_alpha, const double *rho_beta, const double *spin_weights,
+    double *integrated_out) {
+  double hmat[9], h_inv[9], dh[9], org[3];
+  centered_to_general_mats(dr, shift, cell_diag, hmat, h_inv, dh, org);
+  return cp2k_hpc_becke_force_general(
+      natom, bo_lo, bo_hi, hmat, h_inv, dh, org, perd, coords, cutoffs, adjust,
+      aij, should_skip, ncatom, catoms, ngroup, group_offsets, group_atoms,
+      group_coeffs, cavity_confine, eps_cavity, cavity, cav_iz_lo, cav_iz_hi,
+      nspins, rho_alpha, rho_beta, spin_weights, integrated_out);
+}
+
+int32_t call_becke_atomic_charges(
+    int32_t natom, const int32_t bo_lo[3], const int32_t bo_hi[3],
+    const double dr[3], const double shift[3], const double cell_diag[3],
+    const int32_t perd[3], const double *coords, const double *cutoffs,
+    int32_t adjust, const double *aij, int32_t should_skip, int32_t ncatom,
+    const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
+    const int32_t *group_atoms, const double *group_coeffs,
+    int32_t cavity_confine, double eps_cavity, const double *cavity,
+    int32_t cav_iz_lo, int32_t cav_iz_hi, int32_t nspins, double dvol,
+    const double *rho_alpha, const double *rho_beta, double *charges_out) {
+  double hmat[9], h_inv[9], dh[9], org[3];
+  centered_to_general_mats(dr, shift, cell_diag, hmat, h_inv, dh, org);
+  return cp2k_hpc_becke_atomic_charges_general(
+      natom, bo_lo, bo_hi, hmat, h_inv, dh, org, perd, coords, cutoffs, adjust,
+      aij, should_skip, ncatom, catoms, ngroup, group_offsets, group_atoms,
+      group_coeffs, cavity_confine, eps_cavity, cavity, cav_iz_lo, cav_iz_hi,
+      nspins, dvol, rho_alpha, rho_beta, charges_out);
+}
 
 // Exact verbatim reference matching src/qs_cdft_methods.F:becke_constraint_low
 // and cdft_constraint_force.
@@ -61,14 +158,20 @@ void ref_becke_weight_and_force(
     return;
   }
 
+  const double org[3] = {0.5 * cell_diag[0] + shift[0],
+                         0.5 * cell_diag[1] + shift[1],
+                         0.5 * cell_diag[2] + shift[2]};
+  const double mid[3] = {org[0] + 0.5 * (bo_lo[0] + bo_hi[0]) * dr[0],
+                         org[1] + 0.5 * (bo_lo[1] + bo_hi[1]) * dr[1],
+                         org[2] + 0.5 * (bo_lo[2] + bo_hi[2]) * dr[2]};
   std::vector<double> rwrap(3 * natom);
   for (int32_t a = 0; a < natom; ++a) {
     for (int d = 0; d < 3; ++d) {
+      const double cx = coords[3 * a + d];
       rwrap[3 * a + d] =
           (perd[d] != 0)
-              ? (fort_modulo(coords[3 * a + d], cell_diag[d]) -
-                 0.5 * cell_diag[d])
-              : (coords[3 * a + d] - 0.5 * cell_diag[d]);
+              ? (cx - fort_anint((cx - mid[d]) / cell_diag[d]) * cell_diag[d])
+              : cx;
     }
   }
 
@@ -130,8 +233,8 @@ void ref_becke_weight_and_force(
             continue;
         }
 
-        const double gp[3] = {k * dr[0] + shift[0], j * dr[1] + shift[1],
-                              i * dr[2] + shift[2]};
+        const double gp[3] = {k * dr[0] + org[0], j * dr[1] + org[1],
+                              i * dr[2] + org[2]};
         int32_t nskipped = 0;
         std::fill(cell_fn.begin(), cell_fn.end(), 1.0);
         std::fill(skip_me.begin(), skip_me.end(), 0);
@@ -434,13 +537,13 @@ int main() {
       std::vector<std::vector<double>> cc(6, std::vector<double>(ngrid, -99.0));
       double *cptrs[6] = {cc[0].data(), cc[1].data(), cc[2].data(),
                           cc[3].data(), cc[4].data(), cc[5].data()};
-      const int32_t rc_w = cp2k_hpc_becke_weight(
+      const int32_t rc_w = call_becke_weight(
           natom, bo_lo, bo_hi, dr, shift, L, perds[p], coords, cutoffs, adj,
           aij, skp, 6, catoms, 2, goff, gatoms, gcoeffs, cav, 1.0e-6,
           cavity.data(), cav_lo, cav_hi, 1, wptrs, cptrs);
 
       std::vector<double> cf(2 * 3 * natom, -99.0);
-      const int32_t rc_f = cp2k_hpc_becke_force_streaming(
+      const int32_t rc_f = call_becke_force(
           natom, bo_lo, bo_hi, dr, shift, L, perds[p], coords, cutoffs, adj,
           aij, skp, 6, catoms, 2, goff, gatoms, gcoeffs, cav, 1.0e-6,
           cavity.data(), cav_lo, cav_hi, nsp, rho_a.data(),
@@ -494,11 +597,11 @@ int main() {
     const int32_t e_lo[3] = {1, 0, 0}, e_hi[3] = {0, 2, 2};
     double dummy_w[2]{9.0, 9.0}, *ew[2] = {dummy_w, dummy_w + 1};
     double ef[48]; std::fill(std::begin(ef), std::end(ef), 7.0);
-    if (cp2k_hpc_becke_weight(natom, e_lo, e_hi, dr, shift, L, perds[1], coords,
+    if (call_becke_weight(natom, e_lo, e_hi, dr, shift, L, perds[1], coords,
                               cutoffs, 0, nullptr, 1, 6, catoms, 2, goff, gatoms,
                               gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, ew,
                               nullptr) != 0 ||
-        cp2k_hpc_becke_force_streaming(
+        call_becke_force(
             natom, e_lo, e_hi, dr, shift, L, perds[1], coords, cutoffs, 0,
             nullptr, 1, 6, catoms, 2, goff, gatoms, gcoeffs, 0, 1.0e-6, nullptr,
             1, 0, 1, rho_a.data(), nullptr, (const double[]){dvol, 0.0, dvol, 0.0},
@@ -513,7 +616,7 @@ int main() {
     // Empty cavity_mat (cavity_confine=1, cavity=nullptr) must return exact 0
     std::vector<double> w0(ngrid, 5.0), w1(ngrid, 5.0);
     double *wp[2] = {w0.data(), w1.data()};
-    if (cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords,
+    if (call_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords,
                               cutoffs, 1, aij, 1, 6, catoms, 2, goff, gatoms,
                               gcoeffs, 1, 1.0e-6, nullptr, 1, 0, 0, wp,
                               nullptr) != 0) {
@@ -521,7 +624,7 @@ int main() {
       return 1;
     }
     std::fill(std::begin(ef), std::end(ef), 3.0);
-    if (cp2k_hpc_becke_force_streaming(
+    if (call_becke_force(
             natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords, cutoffs, 1,
             aij, 1, 6, catoms, 2, goff, gatoms, gcoeffs, 1, 1.0e-6, nullptr,
             1, 0, 2, rho_a.data(), rho_b.data(),
@@ -532,19 +635,19 @@ int main() {
     // Invalid argument guardrails must return non-zero rc without throwing
     const int32_t bad_gatoms[5] = {1, 2, 99, 4, 5};
     const double bad_L[3] = {10.0, 0.0, 12.0};
-    if (cp2k_hpc_becke_weight(0, bo_lo, bo_hi, dr, shift, L, perds[1], coords,
+    if (call_becke_weight(0, bo_lo, bo_hi, dr, shift, L, perds[1], coords,
                               cutoffs, 0, nullptr, 1, 6, catoms, 2, goff, gatoms,
                               gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, wp,
                               nullptr) == 0 ||
-        cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, bad_L, perds[1],
+        call_becke_weight(natom, bo_lo, bo_hi, dr, shift, bad_L, perds[1],
                               coords, cutoffs, 0, nullptr, 1, 6, catoms, 2, goff,
                               gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, wp,
                               nullptr) == 0 ||
-        cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1],
+        call_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1],
                               coords, cutoffs, 0, nullptr, 1, 6, catoms, 2, goff,
                               bad_gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0,
                               wp, nullptr) == 0 ||
-        cp2k_hpc_becke_force_streaming(
+        call_becke_force(
             natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords, cutoffs, 1,
             nullptr, 1, 6, catoms, 2, goff, gatoms, gcoeffs, 0, 1.0e-6, nullptr,
             1, 0, 2, rho_a.data(), nullptr,
@@ -584,7 +687,7 @@ int main() {
     const double big_cut[8] = {20, 20, 20, 20, 20, 20, 20, 20};
     const double sw_fd[4] = {dvol, 0.0, dvol, 0.0};
     std::vector<double> cf_fd(2 * 3 * natom);
-    cp2k_hpc_becke_force_streaming(
+    call_becke_force(
         natom, bo_lo, bo_hi, dr, shift, L, perds[1], coords_fd, big_cut, 1, aij,
         1, 6, catoms, 2, goff, gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 1,
         smooth_rho.data(), nullptr, sw_fd, cf_fd.data());
@@ -598,12 +701,12 @@ int main() {
       for (int d = 0; d < 3; ++d) {
         const double c_save = coords_fd[3 * a + d];
         coords_fd[3 * a + d] = c_save + delta;
-        cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1],
+        call_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1],
                               coords_fd, big_cut, 1, aij, 1, 6, catoms, 2, goff,
                               gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, wp,
                               nullptr);
         coords_fd[3 * a + d] = c_save - delta;
-        cp2k_hpc_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1],
+        call_becke_weight(natom, bo_lo, bo_hi, dr, shift, L, perds[1],
                               coords_fd, big_cut, 1, aij, 1, 6, catoms, 2, goff,
                               gatoms, gcoeffs, 0, 1.0e-6, nullptr, 1, 0, 0, wm,
                               nullptr);
@@ -676,7 +779,7 @@ int main() {
                     bo_lo_q[2], bo_hi_q[2], true, false, nspins, rho_aq.data(),
                     (nspins == 2) ? rho_bq.data() : nullptr, spin_w, rw, rq, rint);
                 std::vector<double> q_out(static_cast<size_t>(nspins) * 2, -99.0);
-                int32_t rc = cp2k_hpc_becke_atomic_charges_streaming(
+                int32_t rc = call_becke_atomic_charges(
                     natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[p], coordsq,
                     cutoffsq, adjust, aijq, should_skip, 2, catomsq, 1, goffq, gatomsq,
                     gcoeffsq, cav_conf, 1.0e-4, cav_conf ? cavq.data() : nullptr,
@@ -689,7 +792,7 @@ int main() {
                 std::vector<double> w_tmp(ngridq, -99.0);
                 double *wp_tmp[1] = {w_tmp.data()};
                 cp2k_hpc_becke_charge_cache_t *q_cache = nullptr;
-                int32_t rc_wc = cp2k_hpc_becke_weight_and_cache(
+                int32_t rc_wc = call_becke_weight_and_cache(
                     natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[p], coordsq,
                     cutoffsq, adjust, aijq, should_skip, 2, catomsq, 1, goffq, gatomsq,
                     gcoeffsq, cav_conf, 1.0e-4, cav_conf ? cavq.data() : nullptr,
@@ -773,7 +876,7 @@ int main() {
       // Edge cases: empty slab, ncatom == 0, empty cavity pointer, invalid args
       double q_edge[4] = {1.0, 2.0, 3.0, 4.0};
       const int32_t bo_empty_lo[3] = {0, 0, 5}, bo_empty_hi[3] = {1, 1, 4};
-      if (cp2k_hpc_becke_atomic_charges_streaming(
+      if (call_becke_atomic_charges(
               natomq, bo_empty_lo, bo_empty_hi, drq, shiftq, cellq, perds[0], coordsq,
               cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
               nullptr, 5, 4, 2, dvolq, nullptr, nullptr, q_edge) != 0 ||
@@ -781,7 +884,7 @@ int main() {
         std::fprintf(stderr, "FAIL streaming empty slab check\n");
         return 1;
       }
-      if (cp2k_hpc_becke_atomic_charges_streaming(
+      if (call_becke_atomic_charges(
               natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
               cutoffsq, 0, aijq, 0, 0, nullptr, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
               nullptr, bo_lo_q[2], bo_hi_q[2], 1, dvolq, rho_aq.data(), nullptr, nullptr) != 0) {
@@ -790,7 +893,7 @@ int main() {
       }
       q_edge[0] = 7.0;
       q_edge[1] = 8.0;
-      if (cp2k_hpc_becke_atomic_charges_streaming(
+      if (call_becke_atomic_charges(
               natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
               cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 1, 1.0e-4,
               nullptr, bo_lo_q[2], bo_hi_q[2], 1, dvolq, rho_aq.data(), nullptr, q_edge) != 0 ||
@@ -798,27 +901,27 @@ int main() {
         std::fprintf(stderr, "FAIL streaming empty cavity check\n");
         return 1;
       }
-      if (cp2k_hpc_becke_atomic_charges_streaming(
+      if (call_becke_atomic_charges(
               natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
               cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
               nullptr, bo_lo_q[2], bo_hi_q[2], 0, dvolq, rho_aq.data(), nullptr, q_edge) != -1 ||
-          cp2k_hpc_becke_atomic_charges_streaming(
+          call_becke_atomic_charges(
               natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
               cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
               nullptr, bo_lo_q[2], bo_hi_q[2], 3, dvolq, rho_aq.data(), nullptr, q_edge) != -1 ||
-          cp2k_hpc_becke_atomic_charges_streaming(
+          call_becke_atomic_charges(
               natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
               cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
               nullptr, bo_lo_q[2], bo_hi_q[2], 1, -1.0, rho_aq.data(), nullptr, q_edge) != -1 ||
-          cp2k_hpc_becke_atomic_charges_streaming(
+          call_becke_atomic_charges(
               natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
               cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
               nullptr, bo_lo_q[2], bo_hi_q[2], 1, dvolq, nullptr, nullptr, q_edge) != -1 ||
-          cp2k_hpc_becke_atomic_charges_streaming(
+          call_becke_atomic_charges(
               natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
               cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
               nullptr, bo_lo_q[2], bo_hi_q[2], 2, dvolq, rho_aq.data(), nullptr, q_edge) != -1 ||
-          cp2k_hpc_becke_atomic_charges_streaming(
+          call_becke_atomic_charges(
               natomq, bo_lo_q, bo_hi_q, drq, shiftq, cellq, perds[0], coordsq,
               cutoffsq, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0, 1.0e-4,
               nullptr, bo_lo_q[2], bo_hi_q[2], 1, dvolq, rho_aq.data(), nullptr, nullptr) != -1) {
@@ -848,12 +951,12 @@ int main() {
             q_lc(4, -99.0);
         double *wp_lc[1] = {w_lc.data()};
         cp2k_hpc_becke_charge_cache_t *lc_cache = nullptr;
-        if (cp2k_hpc_becke_atomic_charges_streaming(
+        if (call_becke_atomic_charges(
                 natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0],
                 coords_sp, cutoffs_sp, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq,
                 gcoeffsq, 0, 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 2,
                 dvol_sp, rho_asp.data(), rho_bsp.data(), q_stream_sp.data()) != 0 ||
-            cp2k_hpc_becke_weight_and_cache(
+            call_becke_weight_and_cache(
                 natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0],
                 coords_sp, cutoffs_sp, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq,
                 gcoeffsq, 0, 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0,
@@ -863,7 +966,7 @@ int main() {
           return 1;
         }
         // Replace live handle in-place (ASan/LSan verifies old cache freed)
-        if (cp2k_hpc_becke_weight_and_cache(
+        if (call_becke_weight_and_cache(
                 natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0],
                 coords_sp, cutoffs_sp, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq,
                 gcoeffsq, 0, 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0,
@@ -905,7 +1008,7 @@ int main() {
           return 1;
         }
         // build_cache == 0 clears existing cache handle cleanly
-        if (cp2k_hpc_becke_weight_and_cache(
+        if (call_becke_weight_and_cache(
                 natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0], coords_sp,
                 cutoffs_sp, 1, aijq, 1, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
                 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0, wp_lc, nullptr, 0,
@@ -916,7 +1019,7 @@ int main() {
         }
         // Empty cavity (cavity_confine=1, cavity=nullptr) yields valid empty cache returning 0
         q_lc = {7.0, 8.0, 9.0, 10.0};
-        if (cp2k_hpc_becke_weight_and_cache(
+        if (call_becke_weight_and_cache(
                 natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0], coords_sp,
                 cutoffs_sp, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 1,
                 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0, wp_lc, nullptr, 1,
@@ -931,7 +1034,7 @@ int main() {
           return 1;
         }
         // Empty slab clears cache handle without error
-        if (cp2k_hpc_becke_weight_and_cache(
+        if (call_becke_weight_and_cache(
                 natomq, bo_empty_lo, bo_empty_hi, dr_sp, shift_sp, cell_sp, perds[0], coords_sp,
                 cutoffs_sp, 0, aijq, 0, 2, catomsq, 1, goffq, gatomsq, gcoeffsq, 0,
                 1.0e-4, nullptr, 5, 4, 0, wp_lc, nullptr, 1, &lc_cache) != 0 ||
@@ -943,7 +1046,7 @@ int main() {
         {
           const double cutoffs_dense[4] = {30.0, 30.0, 30.0, 30.0};
           cp2k_hpc_becke_charge_cache_t *dense_cache = nullptr;
-          if (cp2k_hpc_becke_weight_and_cache(
+          if (call_becke_weight_and_cache(
                   natomq, bo_sp_lo, bo_sp_hi, dr_sp, shift_sp, cell_sp, perds[0],
                   coords_sp, cutoffs_dense, 1, aijq, 0, 2, catomsq, 1, goffq, gatomsq,
                   gcoeffsq, 0, 1.0e-4, nullptr, bo_sp_lo[2], bo_sp_hi[2], 0,
@@ -1000,16 +1103,16 @@ int main() {
         std::vector<double> cw(ngrid_p), cc0(ngrid_p), cc1(ngrid_p), cf(2 * 3, 0.0), cq(4, 0.0);
         double *wptrs_p[1] = {cw.data()};
         double *cptrs_p[2] = {cc0.data(), cc1.data()};
-        if (cp2k_hpc_becke_weight(
+        if (call_becke_weight(
                 2, bo_lo_p, bo_hi_p, dr_p, shift_p, cell_p, perd_p, coords_p, cutoffs_p,
                 1, aij_p, 1, 2, catoms_p, 1, goff_p, gatoms_p, gcoeffs_p, 0, 1.0e-4,
                 nullptr, bo_lo_p[2], bo_hi_p[2], 1, wptrs_p, cptrs_p) != 0 ||
-            cp2k_hpc_becke_atomic_charges_streaming(
+            call_becke_atomic_charges(
                 2, bo_lo_p, bo_hi_p, dr_p, shift_p, cell_p, perd_p, coords_p, cutoffs_p,
                 1, aij_p, 1, 2, catoms_p, 1, goff_p, gatoms_p, gcoeffs_p, 0, 1.0e-4,
                 nullptr, bo_lo_p[2], bo_hi_p[2], 2, 1.0, rho_ap.data(), rho_bp.data(),
                 cq.data()) != 0 ||
-            cp2k_hpc_becke_force_streaming(
+            call_becke_force(
                 2, bo_lo_p, bo_hi_p, dr_p, shift_p, cell_p, perd_p, coords_p, cutoffs_p,
                 1, aij_p, 1, 2, catoms_p, 1, goff_p, gatoms_p, gcoeffs_p, 0, 1.0e-4,
                 nullptr, bo_lo_p[2], bo_hi_p[2], 2, rho_ap.data(), rho_bp.data(),
@@ -1103,7 +1206,7 @@ int main() {
       double *gp_gen[2] = {grad0.data(), grad1.data()};
       std::vector<double> f_gen(2 * 3 * natom_g, 0.0), q_gen(4, 0.0);
 
-      if (cp2k_hpc_becke_weight(
+      if (call_becke_weight(
               natom_g, bo_lo_g, bo_hi_g, dr_g, shift_o, L_g, perd_o, coords_g,
               cutoffs_g, 1, aij_g, 1, 2, catoms_g, 2, goff_g, gatoms_g, gcoeffs_g,
               0, 1.0e-6, nullptr, -4, 3, 0, wp_ref, nullptr) != 0 ||
@@ -1328,11 +1431,11 @@ int main() {
         double *gp_g[1] = {grad_g};
         double f_c[9] = {}, f_g[9] = {};
 
-        if (cp2k_hpc_becke_weight(
+        if (call_becke_weight(
                 3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, coords_3,
                 cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3, gcoeffs_3,
                 0, 1.0e-6, nullptr, -1, -1, 0, wp_c, nullptr) != 0 ||
-            cp2k_hpc_becke_force_streaming(
+            call_becke_force(
                 3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, coords_3,
                 cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3, gcoeffs_3,
                 0, 1.0e-6, nullptr, -1, -1, 1, rho_unit, nullptr, sw_unit, f_c) != 0 ||
@@ -1380,11 +1483,11 @@ int main() {
           std::copy(coords_3, coords_3 + 9, cm);
           cp[0] += h;
           cm[0] -= h;
-          if (cp2k_hpc_becke_weight(
+          if (call_becke_weight(
                   3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, cp,
                   cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3, gcoeffs_3,
                   0, 1.0e-6, nullptr, -1, -1, 0, wpp, nullptr) != 0 ||
-              cp2k_hpc_becke_weight(
+              call_becke_weight(
                   3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, cm,
                   cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3, gcoeffs_3,
                   0, 1.0e-6, nullptr, -1, -1, 0, wpm, nullptr) != 0 ||
@@ -1428,10 +1531,10 @@ int main() {
         const double c_out[9] = {7.0, 5.0, 5.0, 5.0, 7.0, 5.0, 5.0 - 0.074, 5.0 - 0.074, 5.0};
         double w_in = 0.0, w_out = 0.0;
         double *wpi[1] = {&w_in}, *wpo[1] = {&w_out};
-        cp2k_hpc_becke_weight(3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, c_in,
+        call_becke_weight(3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, c_in,
                               cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3,
                               gcoeffs_3, 0, 1.0e-6, nullptr, -1, -1, 0, wpi, nullptr);
-        cp2k_hpc_becke_weight(3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, c_out,
+        call_becke_weight(3, bo_cen_3, bo_cen_3, dr_3, shift_3, cell_3, perd_3, c_out,
                               cutoffs_3, 0, nullptr, 0, 3, catoms_3, 1, goff_3, gatoms_3,
                               gcoeffs_3, 0, 1.0e-6, nullptr, -1, -1, 0, wpo, nullptr);
         if (!(w_in > 0.0 && w_out == 0.0)) {
@@ -1484,7 +1587,7 @@ int main() {
 
         for (int pidx = 0; pidx < 2; ++pidx) {
           const int32_t *pr = (pidx == 0) ? perd_xy : perd_none;
-          if (cp2k_hpc_becke_weight(
+          if (call_becke_weight(
                   3, bo_olo, bo_ohi, dr_o, shift_odd, L_o, pr, c_zface, cut_z,
                   0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0, 1.0e-6,
                   nullptr, -7, 7, 0, wpc, nullptr) != 0 ||
@@ -1524,7 +1627,7 @@ int main() {
         }
 
         // Verify perd_xy vs perd_xyz differs at z faces (z=16.2 & z=0.6/14.4 wrap only in XYZ)
-        cp2k_hpc_becke_weight(3, bo_olo, bo_ohi, dr_o, shift_odd, L_o, perd_xyz, c_zface,
+        call_becke_weight(3, bo_olo, bo_ohi, dr_o, shift_odd, L_o, perd_xyz, c_zface,
                               cut_z, 0, nullptr, 1, 3, cat_z, 1, goff_z, gat_z, gc_z, 0,
                               1.0e-6, nullptr, -7, 7, 0, wpx, nullptr);
         double max_xyz_xy_diff = 0.0;

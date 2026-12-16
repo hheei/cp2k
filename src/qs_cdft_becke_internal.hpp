@@ -22,10 +22,6 @@ constexpr double kDistClamp = 1.0e-8;
 constexpr double kWeightSumTol = 1.0e-6;
 constexpr double kOrthoTol = 1.0e-12;
 
-inline double fort_modulo(double a, double p) {
-  return a - std::floor(a / p) * p;
-}
-
 inline double anint_f64(double x) noexcept {
   return std::trunc(x + std::copysign(0x1.fffffffffffffp-2, x));
 }
@@ -282,44 +278,6 @@ inline bool validate_common_inputs(
   return true;
 }
 
-inline bool init_ortho_geometry(BeckeGeometry &geom, const int32_t bo_lo[3],
-                                const int32_t bo_hi[3], const double dr[3],
-                                const double shift[3],
-                                const double cell_diag[3],
-                                const int32_t perd[3]) {
-  if (!dr || !shift || !cell_diag) {
-    return false;
-  }
-  for (int d = 0; d < 3; ++d) {
-    if (!std::isfinite(dr[d]) || dr[d] <= 0.0 || !std::isfinite(shift[d]) ||
-        !std::isfinite(cell_diag[d]) || cell_diag[d] <= 0.0) {
-      return false;
-    }
-    geom.bo_lo[d] = bo_lo[d];
-    geom.bo_hi[d] = bo_hi[d];
-    geom.perd[d] = (perd[d] != 0) ? 1 : 0;
-    geom.dr[d] = dr[d];
-    geom.grid_origin[d] = shift[d];
-    geom.cell_diag[d] = cell_diag[d];
-    geom.inv_cell_diag[d] = 1.0 / cell_diag[d];
-  }
-  geom.is_ortho = true;
-  geom.nx = static_cast<int64_t>(bo_hi[0]) - bo_lo[0] + 1;
-  geom.ny = static_cast<int64_t>(bo_hi[1]) - bo_lo[1] + 1;
-  geom.nz = static_cast<int64_t>(bo_hi[2]) - bo_lo[2] + 1;
-  if (geom.nx <= 0 || geom.ny <= 0 || geom.nz <= 0) {
-    geom.ngrid = 0;
-  } else {
-    size_t nxy = 0;
-    if (!checked_mul_size(static_cast<size_t>(geom.nx),
-                          static_cast<size_t>(geom.ny), nxy) ||
-        !checked_mul_size(nxy, static_cast<size_t>(geom.nz), geom.ngrid)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 inline bool init_general_geometry(BeckeGeometry &geom, const int32_t bo_lo[3],
                                   const int32_t bo_hi[3],
                                   const double hmat[9], const double h_inv[9],
@@ -455,7 +413,7 @@ inline void build_becke_system(
     const int32_t *catoms, int32_t ngroup, const int32_t *group_offsets,
     const int32_t *group_atoms, const double *group_coeffs,
     int32_t cavity_confine, double eps_cavity, const double *cavity,
-    int32_t cav_iz_lo, int32_t cav_iz_hi, bool legacy_centered_frame) {
+    int32_t cav_iz_lo, int32_t cav_iz_hi) {
   sys.natom = natom;
   sys.ncatom = ncatom;
   sys.ngroup = ngroup;
@@ -473,27 +431,7 @@ inline void build_becke_system(
   sys.atom_z.resize(static_cast<size_t>(natom));
   sys.cutoffs.assign(cutoffs, cutoffs + natom);
 
-  if (geom.is_ortho && legacy_centered_frame) {
-    // Legacy centered grid ABI: grid is centered around (0,0,0), coords around 0.5*cell_diag.
-    // Wrap periodic axes via MODULO; on non-periodic axes keep raw offset without wrapping.
-    for (int32_t a = 0; a < natom; ++a) {
-      const double cx = coords[3 * a + 0];
-      const double cy = coords[3 * a + 1];
-      const double cz = coords[3 * a + 2];
-      sys.atom_x[a] = (geom.perd[0] != 0)
-                          ? (fort_modulo(cx, geom.cell_diag[0]) -
-                             0.5 * geom.cell_diag[0])
-                          : (cx - 0.5 * geom.cell_diag[0]);
-      sys.atom_y[a] = (geom.perd[1] != 0)
-                          ? (fort_modulo(cy, geom.cell_diag[1]) -
-                             0.5 * geom.cell_diag[1])
-                          : (cy - 0.5 * geom.cell_diag[1]);
-      sys.atom_z[a] = (geom.perd[2] != 0)
-                          ? (fort_modulo(cz, geom.cell_diag[2]) -
-                             0.5 * geom.cell_diag[2])
-                          : (cz - 0.5 * geom.cell_diag[2]);
-    }
-  } else if (geom.is_ortho) {
+  if (geom.is_ortho) {
     // General ABI (orthorhombic fast path): grid & coords share physical frame.
     // Wrap only periodic axes toward cell midpoint along those axes.
     const double mid[3] = {
