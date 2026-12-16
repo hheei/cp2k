@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end multi-target verification matrix (all registered payloads x 6 targets) via official MLIR Python bindings.
+# End-to-end multi-target verification matrix (all registered payloads x 7 targets) via official MLIR Python bindings.
 set -euo pipefail
 
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"

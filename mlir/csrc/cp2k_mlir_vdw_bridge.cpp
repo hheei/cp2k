@@ -438,12 +438,10 @@ void cp2k_mlir_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
                b21 = b_vec[5] * inv_N;
   const double b02 = b_vec[6] * inv_N, b12 = b_vec[7] * inv_N,
                b22 = b_vec[8] * inv_N;
-  const int32_t half_x = (nx - 1) / 2;
   const int32_t half_y = (ny - 1) / 2;
   const size_t dir_stride =
       static_cast<size_t>(r_tile) * static_cast<size_t>(nx) * 2U;
 
-  alignas(64) double kx_strip[kQ0Tile];
   for (int32_t r = 0; r < rcur; ++r) {
     const int32_t iray0 = ir0 + r;
     const int32_t g_ray0 = ray_off_self + iray0;
@@ -462,29 +460,7 @@ void cp2k_mlir_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
     const double *t2 = t1 + dir_stride;
     double *dst =
         div_h_ri + static_cast<size_t>(iray0) * static_cast<size_t>(nx) * 2U;
-
-    int32_t ix = 0;
-    for (; ix <= nx - kQ0Tile; ix += kQ0Tile) {
-      for (int32_t l = 0; l < kQ0Tile; ++l) {
-        const int32_t j = ix + l;
-        const int32_t kx = (j > half_x) ? (j - nx) : j;
-        kx_strip[l] = static_cast<double>((kx == nyq_x) ? 0 : kx);
-      }
-      vdw_div_hpot_ray_tile64(kx_strip, t0 + 2LL * ix, t1 + 2LL * ix,
-                              t2 + 2LL * ix, c0, c1, c2, b00, b10, b20,
-                              dst + 2LL * ix);
-    }
-    for (; ix < nx; ++ix) {
-      const int32_t kx_i = (ix > half_x) ? (ix - nx) : ix;
-      const double kx = static_cast<double>((kx_i == nyq_x) ? 0 : kx_i);
-      const double g0 = c0 + kx * b00;
-      const double g1 = c1 + kx * b10;
-      const double g2 = c2 + kx * b20;
-      dst[2LL * ix + 0] =
-          t0[2LL * ix + 1] * g0 + t1[2LL * ix + 1] * g1 + t2[2LL * ix + 1] * g2;
-      dst[2LL * ix + 1] = -(t0[2LL * ix + 0] * g0 + t1[2LL * ix + 0] * g1 +
-                            t2[2LL * ix + 0] * g2);
-    }
+    vdw_div_hpot_ray(nx, nyq_x, c0, c1, c2, b00, b10, b20, t0, t1, t2, dst);
   }
 }
 

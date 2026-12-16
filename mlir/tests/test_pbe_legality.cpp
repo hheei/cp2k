@@ -1,6 +1,6 @@
 /*----------------------------------------------------------------------------*/
 /*  CP2K MLIR — Built-in PBE (RKS & UKS) Legality Test                        */
-/*  Verifies MLIR `xc_pbe_lda_d1_tile64` & `xc_pbe_lsd_d1_tile64` against     */
+/*  Verifies MLIR `xc_pbe_lda_d1` & `xc_pbe_lsd_d1` (dynamic ABI) against     */
 /*  verbatim CP2K Maple reference formulas (`src/xc/xc_pbe.F`) under ASan+UB. */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_xc_c_api.h"

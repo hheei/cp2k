@@ -157,26 +157,26 @@ MODULE qs_dispersion_nonloc
          INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(IN)   :: bin8
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: potential, hpot
       END SUBROUTINE cp2k_vdw_accum_pot_plane_b8
-      SUBROUTINE cp2k_vdw_spline_theta_plane_b8_k2(n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1, &
+      SUBROUTINE cp2k_vdw_spline_theta_plane_k2(n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1, &
                                                    q0, rho, bin8, r_pl0, r_pl1) &
-         BIND(C, name="cp2k_vdw_spline_theta_plane_b8_k2")
+         BIND(C, name="cp2k_vdw_spline_theta_plane_k2")
          IMPORT :: C_DOUBLE, C_INT, C_INT8_T
          INTEGER(KIND=C_INT), VALUE                         :: n_plane, nqs, ch0
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, d2y_ch0, d2y_ch1, q0, rho
          INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(IN)   :: bin8
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT)     :: r_pl0, r_pl1
-      END SUBROUTINE cp2k_vdw_spline_theta_plane_b8_k2
-      SUBROUTINE cp2k_vdw_accum_pot_plane_b8_k2(n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1, q0, &
+      END SUBROUTINE cp2k_vdw_spline_theta_plane_k2
+      SUBROUTINE cp2k_vdw_accum_pot_plane_k2(n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1, q0, &
                                                 dq0_drho, dq0_dgradrho, bin8, u_pl0, u_pl1, &
                                                 potential, hpot) &
-         BIND(C, name="cp2k_vdw_accum_pot_plane_b8_k2")
+         BIND(C, name="cp2k_vdw_accum_pot_plane_k2")
          IMPORT :: C_DOUBLE, C_INT, C_INT8_T
          INTEGER(KIND=C_INT), VALUE                         :: n_plane, nqs, ch0
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: q_mesh, d2y_ch0, d2y_ch1, q0, &
                                                                dq0_drho, dq0_dgradrho, u_pl0, u_pl1
          INTEGER(KIND=C_INT8_T), DIMENSION(*), INTENT(IN)   :: bin8
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: potential, hpot
-      END SUBROUTINE cp2k_vdw_accum_pot_plane_b8_k2
+      END SUBROUTINE cp2k_vdw_accum_pot_plane_k2
       SUBROUTINE cp2k_vdw_interp_kernel(n, a, b, c, d, k_lo, k_hi, d2_lo, d2_hi, kernel_of_k) &
          BIND(C, name="cp2k_vdw_interp_kernel")
          IMPORT :: C_DOUBLE, C_INT
@@ -2487,7 +2487,7 @@ CONTAINS
 !$OMP DO SCHEDULE(STATIC)
          DO ix = 1, nx_loc
             IF (use_bin8) THEN
-               CALL cp2k_vdw_spline_theta_plane_b8_k2(INT(n_plane, KIND=C_INT), &
+               CALL cp2k_vdw_spline_theta_plane_k2(INT(n_plane, KIND=C_INT), &
                                                       INT(nqs, KIND=C_INT), &
                                                       INT(channel - 1, KIND=C_INT), q_mesh_loc, &
                                                       d2y_ch0, d2y_ch1, q0_t(:, :, ix), &
@@ -2641,7 +2641,7 @@ CONTAINS
                                            sdispl_c, rr_h, c_flat)
             CALL fftw3_execute_c2r_2d(plan%plan_c2r_2d, c_pl, r_pl2)
             IF (use_bin8) THEN
-               CALL cp2k_vdw_accum_pot_plane_b8_k2(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
+               CALL cp2k_vdw_accum_pot_plane_k2(INT(n_plane, KIND=C_INT), INT(nqs, KIND=C_INT), &
                                                    INT(channel - 1, KIND=C_INT), q_mesh_loc, &
                                                    d2y_ch0, d2y_ch1, q0_t(:, :, ix), &
                                                    dq0_drho_t(:, :, ix), dq0_dgradrho_t(:, :, ix), &

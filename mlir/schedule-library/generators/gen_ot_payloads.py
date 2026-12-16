@@ -7,7 +7,7 @@ live in `gen_linalg_payloads.py`):
   1. `ot_diis_comb_dot_m{1..7}_tile64`:
        Fuses paired OT-DIIS subspace combination `X[i] = sum_{r=0}^{M-1} c_r * (HE_r[i] + HX_r[i])`
        with safer-DIIS partial dot `dot_acc[i] += X[i] * GX[i]` into one streaming pass.
-  2. `ot_p2m_b_row_tile64`:
+  2. `ot_p2m_b_row(n, ...)` (CPU public ABI; GPU/standalone: `ot_p2m_b_row_tile64`):
        Zero-libm, fully vectorized FP64 evaluation of `cosp_b(s_i, s_j)` and `sinp_b(s_i, s_j)`
        for `qs_ot_p2m` using precomputed O(k) half-angle trig tables (`sin(s/2)`, `cos(s/2)`,
        `sinc(s)`) plus exact degree-9/8 Taylor polynomials from `mlir_math_ops.ScalarMathBuilder`
@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 _LIB_DIR = str(Path(__file__).resolve().parent.parent)
 _GEN_DIR = str(Path(__file__).resolve().parent)
@@ -26,21 +26,30 @@ for _p in (_LIB_DIR, _GEN_DIR):
         sys.path.insert(0, _p)
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, tensor
+from mlir.dialects import arith, func, memref, tensor
 
 from gen_linalg_payloads import emit_fused_dot_consumer
 from mlir_ir import (
     ConstPool,
+    c_f64,
+    c_index,
+    call_tile64,
+    emit_dyn_chunk_driver,
+    emit_for,
     emit_func,
     emit_generic_1d,
     f64,
+    index,
+    memref_t,
     noalias_attr,
     run_generator_cli,
+    subview_1d,
     tensor_t,
     writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
-from registry import OT_DIIS_MAX_M, TILE
+from registry import GRID_MAX_1D, OT_DIIS_MAX_M, TILE
+from schedules import TargetSpec
 
 
 def _make_sincf_series_coeffs(n_terms: int = 10) -> Tuple[float, ...]:
@@ -83,7 +92,7 @@ def _emit_diis_comb_dot(m: int) -> None:
         func.ReturnOp(emit_fused_dot_consumer(xv, dv, x_out, dot_acc))
 
 
-def _emit_p2m_b_row() -> None:
+def _emit_p2m_b_row(private: bool) -> None:
     """Emit zero-libm vectorized row kernel for `cosp_b(i, j..j+63)` & `sinp_b(i, j..j+63)`.
 
     Given O(k) half-angle tables `s = sqrt(evals)`, `sinc_s = sinc(s)`,
@@ -98,11 +107,10 @@ def _emit_p2m_b_row() -> None:
     args = [f64()] * 4 + [(t, na)] * 4 + [(t, wna)] * 2
 
     with emit_func(
-        f"ot_p2m_b_row_tile{TILE}", args, [t, t], pattern="mem_producer_consumer"
+        f"ot_p2m_b_row_tile{TILE}", args, [t, t], pattern="mem_producer_consumer", private=private
     ) as (entry, a):
         si, sinc_i, sh_i, ch_i, sj_arr, sinc_j_arr, sh_j_arr, ch_j_arr, cosp_out, sinp_out = a
         b = ScalarMathBuilder(ConstPool(entry))
-        empty = tensor.EmptyOp([TILE], f64()).result
 
         def _eval_sinc(u: ir.Value, u2: ir.Value, sin_u: ir.Value) -> ir.Value:
             poly = b.sinc_taylor_u2(u2)
@@ -189,19 +197,52 @@ def _emit_p2m_b_row() -> None:
             sb_val = b.select(x_ge05, sinp_ge05, sinp_small)
             return [cb_val, sb_val]
 
-        cb, sb = emit_generic_1d(
-            [sj_arr, sinc_j_arr, sh_j_arr, ch_j_arr], [empty, empty], _prod, role="mem_producer"
-        )
-        res = emit_generic_1d(
-            [cb, sb], [cosp_out, sinp_out], lambda cv, sv, _co, _so: [cv, sv], role="mem_consumer"
-        )
-        func.ReturnOp(res)
+        func.ReturnOp(emit_generic_1d(
+            [sj_arr, sinc_j_arr, sh_j_arr, ch_j_arr], [cosp_out, sinp_out], _prod, role="mem_consumer"
+        ))
 
 
-def build_ot_kernels() -> None:
+def _emit_p2m_b_row_dyn() -> None:
+    """Dynamic-length CPU `ot_p2m_b_row(n, s_i, sinc_i, sh_i, ch_i, s_j*, sinc_j*, sh_j*, ch_j*, cosp*, sinp*)`.
+
+    Full 64-wide tiles run the private `tile64` kernel in place on zero-copy subviews; the
+    `n % 64` tail is padded on the stack with the benign pair `(s, sinc, sh, ch) = (0, 1, 0, 1)`.
+    """
+    m, m64 = memref_t(GRID_MAX_1D), memref_t(TILE)
+    na, wna = noalias_attr(), writable_noalias_attr()
+    tile_fn = f"ot_p2m_b_row_tile{TILE}"
+    args = [index()] + [f64()] * 4 + [(m, na)] * 4 + [(m, wna)] * 2
+    with emit_func("ot_p2m_b_row", args, [], pattern="direct_vector") as (_, a):
+        n, scalars, ins, outs = a[0], list(a[1:5]), list(a[5:9]), list(a[9:])
+        c0, c1, c64 = c_index(0), c_index(1), c_index(TILE)
+
+        def _tile(i: ir.Value) -> None:
+            call_tile64(tile_fn, [subview_1d(b, i, TILE) for b in ins], [], [subview_1d(b, i, TILE) for b in outs], lead_args=scalars)
+
+        def _tail(n_vec: ir.Value, rem: ir.Value) -> None:
+            in_t = [memref.AllocaOp(m64, [], []).result for _ in ins]
+            out_t = [memref.AllocaOp(m64, [], []).result for _ in outs]
+            pads = [c_f64(v) for v in (0.0, 1.0, 0.0, 1.0)]
+            emit_for(c0, c64, c1, [], lambda k: [memref.StoreOp(v, b, [k]) for v, b in zip(pads, in_t)] and None)
+            emit_for(c0, rem, c1, [], lambda k: [
+                memref.StoreOp(memref.LoadOp(s, [arith.AddIOp(n_vec, k).result]).result, d, [k]) for s, d in zip(ins, in_t)
+            ] and None)
+            call_tile64(tile_fn, in_t, [], out_t, lead_args=scalars)
+            emit_for(c0, rem, c1, [], lambda k: [
+                memref.StoreOp(memref.LoadOp(s, [k]).result, d, [arith.AddIOp(n_vec, k).result]) for s, d in zip(out_t, outs)
+            ] and None)
+
+        emit_dyn_chunk_driver(n, TILE, _tile, tail_block=_tail)
+        func.ReturnOp([])
+
+
+def build_ot_kernels(target: Optional[TargetSpec] = None) -> None:
+    is_cpu = target is None or target.kind == "cpu"
     for m in range(1, OT_DIIS_MAX_M + 1):
         _emit_diis_comb_dot(m)
-    _emit_p2m_b_row()
+    _emit_p2m_b_row(private=is_cpu)
+    if is_cpu:
+        _emit_p2m_b_row_dyn()
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"ot_kernels": build_ot_kernels}

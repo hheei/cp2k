@@ -330,7 +330,7 @@ void cp2k_vdw_accum_pot_plane_b8(
  *        (nqs <= 24: 2.1x-2.5x faster than MLIR vgatherdpd on Zen 5) plus
  *        portable scalar tail / nqs > 24 path.
  ******************************************************************************/
-static inline void vdw_spline_theta_b8_k2_scalar(
+static inline void vdw_spline_theta_k2_scalar(
     const int n_start, const int n_plane, const int nqs, const int ch0,
     const double *restrict q_mesh, const double *restrict d2y_ch0,
     const double *restrict d2y_ch1, const double *restrict tab,
@@ -378,7 +378,7 @@ static inline void vdw_spline_theta_b8_k2_scalar(
   }
 }
 
-static inline void vdw_accum_pot_b8_k2_scalar(
+static inline void vdw_accum_pot_k2_scalar(
     const int n_start, const int n_plane, const int nqs, const int ch0,
     const double *restrict q_mesh, const double *restrict d2y_ch0,
     const double *restrict d2y_ch1, const double *restrict tab,
@@ -458,7 +458,7 @@ static inline void vdw_pack_tab24(double dst[24], const double *src,
   }
 }
 
-void cp2k_vdw_spline_theta_plane_b8_k2(
+void cp2k_vdw_spline_theta_plane_k2(
     const int n_plane, const int nqs, const int ch0,
     const double *restrict q_mesh, const double *restrict d2y_ch0,
     const double *restrict d2y_ch1, const double *restrict q0,
@@ -476,16 +476,16 @@ void cp2k_vdw_spline_theta_plane_b8_k2(
     vdw_pack_tab24(dq26_24, tab + 2, VDW_TAB_W, nqs - 1);
     vdw_pack_tab24(d2_0_24, d2y_ch0, 1, nqs);
     vdw_pack_tab24(d2_1_24, d2y_ch1, 1, nqs);
-    vdw_spline_theta_plane_b8_k2((int64_t)n_plane, (int64_t)nqs, (int64_t)ch0,
+    vdw_spline_theta_plane_k2((int64_t)n_plane, (int64_t)nqs, (int64_t)ch0,
                                  q_mesh24, inv24, dq26_24, d2_0_24, d2_1_24, q0,
                                  rho, bin8, r_pl0, r_pl1);
     return;
   }
-  vdw_spline_theta_b8_k2_scalar(0, n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
+  vdw_spline_theta_k2_scalar(0, n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
                                 tab, q0, rho, bin8, r_pl0, r_pl1);
 }
 
-void cp2k_vdw_accum_pot_plane_b8_k2(
+void cp2k_vdw_accum_pot_plane_k2(
     const int n_plane, const int nqs, const int ch0,
     const double *restrict q_mesh, const double *restrict d2y_ch0,
     const double *restrict d2y_ch1, const double *restrict q0,
@@ -507,13 +507,13 @@ void cp2k_vdw_accum_pot_plane_b8_k2(
     vdw_pack_tab24(dq26_24, tab + 2, VDW_TAB_W, nqs - 1);
     vdw_pack_tab24(d2_0_24, d2y_ch0, 1, nqs);
     vdw_pack_tab24(d2_1_24, d2y_ch1, 1, nqs);
-    vdw_accum_pot_plane_b8_k2((int64_t)n_plane, (int64_t)nqs, (int64_t)ch0,
+    vdw_accum_pot_plane_k2((int64_t)n_plane, (int64_t)nqs, (int64_t)ch0,
                               q_mesh24, inv24, dq6_24, dq26_24, d2_0_24,
                               d2_1_24, q0, dq0_drho, dq0_dgradrho, bin8, u_pl0,
                               u_pl1, potential, hpot);
     return;
   }
-  vdw_accum_pot_b8_k2_scalar(0, n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
+  vdw_accum_pot_k2_scalar(0, n_plane, nqs, ch0, q_mesh, d2y_ch0, d2y_ch1,
                              tab, q0, dq0_drho, dq0_dgradrho, bin8, u_pl0,
                              u_pl1, potential, hpot);
 }

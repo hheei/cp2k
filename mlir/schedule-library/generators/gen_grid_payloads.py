@@ -771,12 +771,14 @@ def build_grid_collocate(target: TargetSpec = TARGETS["x86_avx512"]) -> None:
 # 4. Integrate (GPU pure linalg & CPU fused per-k1-plane masked reduction)
 # =============================================================================
 def _emit_int_gpu_func(lp: int) -> None:
+    """GPU integrate: the (lp+1)x4 reduction tile lives in the caller-provided ``cx_acc`` buffer
+    (device-visible), never in host stack scratch captured by the kernel."""
     lp1 = lp + 1
-    t_cxy, t1d, tdyn = tensor_t(lp1 * lp1 * 2), tensor_t(MAX_1D), tensor_t(DYN)
-    args = [t1d, t1d, index(), index(), index(), t1d, t1d, t1d, t1d, index(), t_cxy]
+    t_cxy, t_cx, t1d, tdyn = tensor_t(lp1 * lp1 * 2), ir.RankedTensorType.get([lp1, 4], f64()), tensor_t(MAX_1D), tensor_t(DYN)
+    args = [t1d, t1d, index(), index(), index(), t1d, t1d, t1d, t1d, index(), t_cxy, t_cx]
 
-    with emit_func(f"mlir_grid_to_cxy_int_lp{lp}", args, [t_cxy], pattern="grid_gpu_int") as (entry, a):
-        polx, poly, j1_off, j2_off, pol_stride, g0, g1, g2, g3, n, cxy = a
+    with emit_func(f"mlir_grid_to_cxy_int_lp{lp}", args, [t_cxy, t_cx], pattern="grid_gpu_int") as (entry, a):
+        polx, poly, j1_off, j2_off, pol_stride, g0, g1, g2, g3, n, cxy, cx_acc = a
         consts = ConstPool(entry)
         poffs = _make_poffs(lp1, pol_stride, consts)
         p_view = _emit_virtual_view(
@@ -791,7 +793,7 @@ def _emit_int_gpu_func(lp: int) -> None:
             consts,
             role="grid_view_g",
         )
-        cx_z = emit_fill(consts.f64(0.0), tensor.EmptyOp([lp1, 4], f64()).result)
+        cx_z = emit_fill(consts.f64(0.0), cx_acc)
         cx_r = emit_generic(
             [p_view, g_view],
             [cx_z],
@@ -801,7 +803,7 @@ def _emit_int_gpu_func(lp: int) -> None:
             role="grid_int_contract",
         )[0]
         py1, py2 = _extract_pol_pair(poly, j1_off, j2_off, poffs)
-        func.ReturnOp([_emit_cxy_accum(cxy, cx_r, py1, py2, lp1, consts)])
+        func.ReturnOp([_emit_cxy_accum(cxy, cx_r, py1, py2, lp1, consts), cx_r])
 
 
 def _emit_plane_int_func(lp: int, vf: int) -> None:

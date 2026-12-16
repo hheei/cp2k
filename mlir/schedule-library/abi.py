@@ -73,6 +73,8 @@ def infer_c_abi_decls(mod: ir.Module) -> List[str]:
     for op in mod.body.operations:
         if op.operation.name != "func.func":
             continue
+        if "sym_visibility" in op.attributes and ir.StringAttr(op.attributes["sym_visibility"]).value == "private":
+            continue
         fn_name = ir.StringAttr(op.attributes["sym_name"]).value
         fty = ir.FunctionType(ir.TypeAttr(op.attributes["function_type"]).value)
         entry = op.regions[0].blocks[0]

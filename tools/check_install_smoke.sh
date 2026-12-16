@@ -93,9 +93,9 @@ if [[ "$MLIR_ON" -eq 1 ]]; then
   if command -v nm >/dev/null 2>&1; then
     if [[ "$LIBCP2K_SO" == *.so* ]]; then
       NM_SYMS="$(nm -D --defined-only "$LIBCP2K_SO")"
-      if grep -Eq ' (cp2k_mlir_|mlir_grid_|vdw_q0_tile64|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS"; then
+      if grep -Eq ' (cp2k_mlir_|mlir_grid_|vdw_q0_dyn|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS"; then
         echo "ERROR: Installed $LIBCP2K_SO leaks internal MLIR symbols into public dynamic ABI!" >&2
-        grep -E ' (cp2k_mlir_|mlir_grid_|vdw_q0_tile64|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS" | head -n 10 >&2
+        grep -E ' (cp2k_mlir_|mlir_grid_|vdw_q0_dyn|core_ppl_aux_tile8|xc_pbe_rks_d0_tile64|ot_axpy_tile64)' <<<"$NM_SYMS" | head -n 10 >&2
         exit 1
       fi
     else

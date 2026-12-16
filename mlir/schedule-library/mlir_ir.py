@@ -315,7 +315,9 @@ def emit_func(
     results: Sequence[ir.Type],
     *,
     pattern: Optional[str] = None,
+    private: bool = False,
 ):
+    """Emit a `func.func`; `private=True` keeps internal staging kernels out of the C ABI."""
     arg_types: List[ir.Type] = []
     arg_attrs: List[ir.DictAttr] = []
     has_attrs = False
@@ -334,6 +336,8 @@ def emit_func(
         fn.arg_attrs = ir.ArrayAttr.get(arg_attrs)
     if pattern is not None:
         fn.attributes[ATTR_PATTERN] = ir.StringAttr.get(pattern)
+    if private:
+        fn.attributes["sym_visibility"] = ir.StringAttr.get("private")
     entry = fn.add_entry_block()
     with ir.InsertionPoint(entry):
         yield entry, list(entry.arguments)
@@ -604,19 +608,16 @@ def call_tile64(
     extra_args: Sequence[ir.Value],
     out_bufs: Sequence[ir.Value],
     *,
-    empty_outs: bool = False,
+    lead_args: Sequence[ir.Value] = (),
 ) -> None:
-    """Invoke a staged `tile64` tensor kernel on 1D memref buffers with 0 heap allocs."""
+    """Invoke a staged `tile64` tensor kernel in place on 1D memref buffers (0 heap/stack temporaries).
+
+    Call operands: `lead_args, ins, extra_args, outs`.
+    """
     t_ins = [to_tensor_restrict(b, writable=False) for b in in_bufs]
-    if empty_outs:
-        t_outs = [
-            tensor.EmptyOp(list(ir.MemRefType(b.type).shape), ir.MemRefType(b.type).element_type).result
-            for b in out_bufs
-        ]
-    else:
-        t_outs = [to_tensor_restrict(b, writable=True) for b in out_bufs]
+    t_outs = [to_tensor_restrict(b, writable=True) for b in out_bufs]
     res_tys = [o.type for o in t_outs]
-    res = func.CallOp(res_tys, tile_fn, t_ins + list(extra_args) + t_outs).results
+    res = func.CallOp(res_tys, tile_fn, list(lead_args) + t_ins + list(extra_args) + t_outs).results
     for r, dst in zip(res, out_bufs):
         materialize_in_dest(r, dst)
 

@@ -234,11 +234,8 @@ inline void eval_p2m_b_matrices_mlir(int k, int j0, int j1, const double *evals,
   const int nj = j1 - j0;
   if (k <= 0 || nj <= 0)
     return;
-  const int kpad = (k + 63) & ~63;
-  std::vector<double> s(static_cast<size_t>(kpad), 0.0);
-  std::vector<double> sinc_s(static_cast<size_t>(kpad), 1.0);
-  std::vector<double> sh(static_cast<size_t>(kpad), 0.0);
-  std::vector<double> ch(static_cast<size_t>(kpad), 1.0);
+  const size_t ku = static_cast<size_t>(k);
+  std::vector<double> s(ku), sinc_s(ku), sh(ku), ch(ku);
   for (int i = 0; i < k; ++i) {
     const double sv = std::sqrt(std::max(0.0, evals[i]));
     s[i] = sv;
@@ -246,27 +243,12 @@ inline void eval_p2m_b_matrices_mlir(int k, int j0, int j1, const double *evals,
     sh[i] = std::sin(0.5 * sv);
     ch[i] = std::cos(0.5 * sv);
   }
-  const int k64 = k & ~63;
 #pragma omp parallel for schedule(static) if (nj >= 32 && k >= 64)
   for (int j = j0; j < j1; ++j) {
-    const double sj = s[j], sincj = sinc_s[j], shj = sh[j], chj = ch[j];
-    double *cb_col = cosp_b + static_cast<size_t>(j - j0) * k;
-    double *sb_col = sinp_b + static_cast<size_t>(j - j0) * k;
-    for (int i = 0; i < k64; i += 64) {
-      ot_p2m_b_row_tile64(sj, sincj, shj, chj, s.data() + i, sinc_s.data() + i,
-                          sh.data() + i, ch.data() + i, cb_col + i, sb_col + i);
-    }
-    if (k > k64) {
-      alignas(64) double cb_tmp[64], sb_tmp[64];
-      ot_p2m_b_row_tile64(sj, sincj, shj, chj, s.data() + k64,
-                          sinc_s.data() + k64, sh.data() + k64, ch.data() + k64,
-                          cb_tmp, sb_tmp);
-      const int rem = k - k64;
-      std::memcpy(cb_col + k64, cb_tmp,
-                  static_cast<size_t>(rem) * sizeof(double));
-      std::memcpy(sb_col + k64, sb_tmp,
-                  static_cast<size_t>(rem) * sizeof(double));
-    }
+    ot_p2m_b_row(k, s[j], sinc_s[j], sh[j], ch[j], s.data(), sinc_s.data(),
+                 sh.data(), ch.data(),
+                 cosp_b + static_cast<size_t>(j - j0) * ku,
+                 sinp_b + static_cast<size_t>(j - j0) * ku);
   }
 }
 

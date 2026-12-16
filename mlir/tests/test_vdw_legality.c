@@ -799,51 +799,59 @@ static int8_t ref_bin8_bw(int32_t nqs, const double *x, double q0, double dr,
   return (int8_t)lo;
 }
 
-static void test_vdw_q0_bin_legality(void) {
-  /* 1. Direct MLIR vdw_bin8_nqs20_tile64 test: exact knot ties, q_end zero vs
-   * nonzero derivatives, NaN, out-of-range, and interior points. */
-  double qm20[NQS];
-  for (int k = 0; k < NQS; k++)
-    qm20[k] = 5.0 * pow((double)k / (double)(NQS - 1), 1.5);
-  qm20[0] = 0.0;
-  qm20[NQS - 1] = 5.0;
+static int cmp_double(const void *a, const void *b) {
+  const double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
 
-  double t_q0[64], t_dr[64], t_dg[64];
+static void test_vdw_q0_bin_legality(void) {
+  /* 1. Public vdw_q0_bin_dyn on exact knot ties: the interior mesh knots are
+   * the very q0 values vdw_q0_dyn yields for the same points, so the binning
+   * sees exact ties next to NaN, vacuum, below/above-mesh and interior lanes. */
+  const double q_cut1 = 5.0, q_min1 = 1e-5, z_ab1 = -0.8491, epsr1 = 1e-12;
+  double qm20[NQS], t_rho[64], t_gx[64], t_gy[64], t_gz[64];
+  double t_q0[64], t_dr[64], t_dg[64], b_q0[64], b_dr[64], b_dg[64];
+  double knots[64];
   int8_t t_fw[64], t_bw[64];
   for (int i = 0; i < 64; i++) {
-    t_dr[i] = 0.0;
-    t_dg[i] = 0.0;
-    if (i < NQS) {
-      t_q0[i] = qm20[i]; /* exact knot ties */
-    } else if (i == 20) {
-      t_q0[i] = qm20[NQS - 1];
-      t_dr[i] = 1e-16; /* q_end with nonzero dr -> fw=-1, bw=19 */
-    } else if (i == 21) {
-      t_q0[i] = qm20[NQS - 1];
-      t_dg[i] = -1e-16; /* q_end with nonzero dg -> fw=-1, bw=19 */
-    } else if (i == 22) {
-      t_q0[i] = NAN; /* NaN -> fw=1, bw=19 */
-    } else if (i == 23) {
-      t_q0[i] = -1.0; /* below qm20[0] -> fw=1, bw=1 */
-    } else if (i == 24) {
-      t_q0[i] = 7.5; /* above qm20[19] -> fw=19, bw=19 */
-    } else {
-      int seg = (i - 25) % (NQS - 1);
-      double frac = 0.1 + 0.8 * ((double)((i - 25) / (NQS - 1) + 1) / 4.0);
-      t_q0[i] = qm20[seg] + frac * (qm20[seg + 1] - qm20[seg]);
-      t_dr[i] = (i & 1) ? 0.25 : 0.0;
-    }
+    t_rho[i] = pow(10.0, -6.0 + 7.0 * (double)i / 63.0);
+    t_gx[i] = (i & 1) ? 0.3 * t_rho[i] : 0.0;
+    t_gy[i] = (i % 3 == 0) ? -0.2 * t_rho[i] : 0.0;
+    t_gz[i] = 0.0;
   }
-  vdw_bin8_nqs20_tile64(qm20, t_q0, t_dr, t_dg, t_fw, t_bw);
+  t_rho[22] = NAN;         /* NaN lane */
+  t_rho[23] = 0.5 * epsr1; /* vacuum lane inside an active tile */
+  vdw_q0_dyn(64, q_cut1, q_min1, z_ab1, epsr1, t_rho, t_gx, t_gy, t_gz, t_q0,
+             t_dr, t_dg);
+  int nk = 0;
+  for (int i = 0; i < 64; i++)
+    if (isfinite(t_q0[i]) && t_q0[i] > q_min1 && t_q0[i] < q_cut1)
+      knots[nk++] = t_q0[i];
+  qsort(knots, (size_t)nk, sizeof(double), cmp_double);
+  if (nk < 2 * (NQS - 2))
+    fail("vdw_q0_dyn produced too few interior q0 values for knot ties");
+  qm20[0] = 0.0;
+  qm20[NQS - 1] = q_cut1;
+  for (int k = 1; k < NQS - 1; k++) /* strictly increasing: every 2nd value */
+    qm20[k] = knots[2 * (k - 1) + (nk - 2 * (NQS - 2)) / 2];
+  vdw_q0_bin_dyn(64, NQS, 1, q_cut1, q_min1, z_ab1, epsr1, qm20, t_rho, t_gx,
+                 t_gy, t_gz, b_q0, b_dr, b_dg, t_fw, t_bw);
+  int n_ties = 0;
   for (int i = 0; i < 64; i++) {
-    int8_t e_fw = ref_bin8_fw(NQS, qm20, t_q0[i]);
-    int8_t e_bw = ref_bin8_bw(NQS, qm20, t_q0[i], t_dr[i], t_dg[i]);
+    if (memcmp(&b_q0[i], &t_q0[i], sizeof(double)) != 0)
+      fail("vdw_q0_bin_dyn q0 differs from vdw_q0_dyn");
+    for (int k = 0; k < NQS; k++)
+      n_ties += (b_q0[i] == qm20[k]);
+    int8_t e_fw = ref_bin8_fw(NQS, qm20, b_q0[i]);
+    int8_t e_bw = ref_bin8_bw(NQS, qm20, b_q0[i], b_dr[i], b_dg[i]);
     if (t_fw[i] != e_fw || t_bw[i] != e_bw) {
-      fprintf(stderr, "bin8 tile64 lane %d q0=%.17g: got (%d,%d) ref (%d,%d)\n",
-              i, t_q0[i], (int)t_fw[i], (int)t_bw[i], (int)e_fw, (int)e_bw);
-      fail("vdw_bin8_nqs20_tile64 mismatch");
+      fprintf(stderr, "bin8 lane %d q0=%.17g: got (%d,%d) ref (%d,%d)\n", i,
+              b_q0[i], (int)t_fw[i], (int)t_bw[i], (int)e_fw, (int)e_bw);
+      fail("vdw_q0_bin_dyn bin8 mismatch");
     }
   }
+  if (n_ties < NQS - 2)
+    fail("vdw_q0_bin_dyn knot-tie lanes missing");
 
   /* 2. Full cp2k_mlir_vdw_q0_bin across nqs={20,12,25}, tails, vacuum,
    * edge-repair lanes, compute_bw={1,0}, and nqs=129 no-op guard. */
@@ -978,7 +986,7 @@ static void test_vdw_q0_bin_legality(void) {
   if (s_q0[0] != -99.0 || s_fw[0] != 77)
     fail("cp2k_mlir_vdw_q0_bin did not guard nqs > 128");
 
-  printf("PASS [5/5]: MLIR vdw_bin8_nqs20_tile64 + cp2k_mlir_vdw_q0_bin "
+  printf("PASS [5/5]: MLIR vdw_q0_bin_dyn + cp2k_mlir_vdw_q0_bin "
          "(ties, q_end, NaN, edge-repair, tails, eo=0, nqs={20,12,25,129})\n");
 }
 

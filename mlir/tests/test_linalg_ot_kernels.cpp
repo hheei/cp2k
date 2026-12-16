@@ -4,7 +4,7 @@
 /*    1. Reusable `linalg_kernels`: axpby, scale, scale_dot, cg_update_dot,   */
 /*       hadamard_sum2 (incl. in-place aliasing & NaN-safe overwrite)         */
 /*    2. Specialized `ot_kernels`: ot_diis_comb_dot_m{1..7}_tile64 and        */
-/*       zero-libm ot_p2m_b_row_tile64 across all 3 qs_ot_sincf branches      */
+/*       zero-libm ot_p2m_b_row across all 3 qs_ot_sincf branches             */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_mlir_kernels_abi.h"
 
@@ -205,7 +205,7 @@ int main() {
     check_tol("ot_diis_comb_dot.dot", dg, dr, 1e-14);
   }
 
-  /* 4. Zero-libm ot_p2m_b_row_tile64 across all 3 qs_ot_sincf branches */
+  /* 4. Zero-libm ot_p2m_b_row across all 3 qs_ot_sincf branches */
   alignas(64) double s[T], sinc_s[T], sh[T], ch[T];
   const double special[] = {0.0,  1e-12,  1e-8, 0.05, 0.25, 0.49, 0.4999,
                             0.50, 0.5001, 0.55, 0.60, 0.99, 1.00, 1.05,
@@ -219,8 +219,8 @@ int main() {
   double max_cb = 0.0, max_sb = 0.0;
   for (int j = 0; j < T; ++j) {
     alignas(64) double cb_out[T], sb_out[T];
-    ot_p2m_b_row_tile64(s[j], sinc_s[j], sh[j], ch[j], s, sinc_s, sh, ch,
-                        cb_out, sb_out);
+    ot_p2m_b_row(T, s[j], sinc_s[j], sh[j], ch[j], s, sinc_s, sh, ch, cb_out,
+                 sb_out);
     for (int i = 0; i < T; ++i) {
       const double rc =
           -0.5 * ref_sinc(0.5 * (s[j] - s[i])) * ref_sinc(0.5 * (s[j] + s[i]));
@@ -231,7 +231,7 @@ int main() {
   }
   if (max_cb >= 1e-13 || max_sb >= 1e-13) {
     std::fprintf(stderr,
-                 "FAIL [ot_p2m_b_row_tile64]: max_cb=%.3e max_sb=%.3e\n",
+                 "FAIL [ot_p2m_b_row]: max_cb=%.3e max_sb=%.3e\n",
                  max_cb, max_sb);
     return 1;
   }

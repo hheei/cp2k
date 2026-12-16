@@ -27,7 +27,7 @@ Standalone scripts default to worktree-local `tmp/` scratch paths (gitignored vi
 # AOT compile all MLIR object libraries + cp2k_mlir_kernels_abi.h (TARGET=auto, portable ISA default)
 ./mlir/scripts/build_mlir_kernels.sh tmp/mlir-ir
 
-# Verify full multi-target matrix (x86_avx512/x86-64-v4, x86_avx2/x86-64-v3, arm_sve/+sve, sm_80 PTX)
+# Verify full 7-target matrix (x86_avx512, x86_avx2, x86_generic, arm_sve/VL-agnostic +sve, aarch64_neon, sm_80 PTX, gfx90a AMDGCN)
 ./mlir/schedule-library/verify_schedule_library.sh tmp/mlir-verify
 
 # Run standalone ASan + UBSan (+ MPI for OT) legality and 113-bit quad-precision math suites
@@ -49,7 +49,7 @@ For HPC clusters and cross-compilation target selection, see [toolchain/README.m
 | IR & FP64 Math Builders | [schedule-library/mlir_ir.py](schedule-library/mlir_ir.py), [schedule-library/mlir_math_ops.py](schedule-library/mlir_math_ops.py) | Thin upstream `mlir.ir` helpers (`ConstPool`, `emit_func`, `emit_generic`, `emit_matmul`) and zero-libm FP64 `cbrt`/`log`/`log1p`/`exp`/`expm1`/`pow`/Taylor primitives. |
 | Schedules & Contracts | [schedule-library/schedules.py](schedule-library/schedules.py) | `TargetSpec` definitions, pre-transform `PatternContract` validation (`cp2k.pattern`/`cp2k.role`), Transform Dialect schedules, and PassManager pipelines. |
 | Compiler & Verifier CLI | [schedule-library/compile_mlir.py](schedule-library/compile_mlir.py), [scripts/build_mlir_kernels.sh](scripts/build_mlir_kernels.sh), [schedule-library/verify_schedule_library.sh](schedule-library/verify_schedule_library.sh) | `build`, `verify`, `manifest`, and `abi-header` subcommands with `-v/--verbose` diagnostics. |
-| Payload Generators & Fixtures | [schedule-library/generators/](schedule-library/generators/), [schedule-library/payloads/](schedule-library/payloads/) | `vdW`, `XC/LibXC`, `PBE`, `PW/FFT`, `Linalg`, `OT`, `Core` PPL, and `Grid` generators plus 4 static `.mlir` test fixtures. |
+| Payload Generators | [schedule-library/generators/](schedule-library/generators/) | `vdW`, `XC/LibXC`, `PBE`, `PW/FFT`, `Linalg`, `OT`, `Core` PPL, and `Grid` generators. |
 | Production C++20 Subsystems | `src/common/`, `src/ot/`, `src/pw/`, `src/xc/`, `src/aobasis/` | Header-only HPC runtime, opt-in MPI wrapper, 1D row-slab SCF/OT, Half-Z PW/FFT/Ray-XC, XC/PBE, and portable Core PPL/PPNL. |
 | CMake Integration & Bridges | [CMakeLists.txt](CMakeLists.txt), [csrc/](csrc/) | Opt-in `cp2k::mlir` target (`cp2k_mlir_codegen`, AOT `.o` modules, `vdW` & `Grid` bridges, `PUBLIC` generated ABI header). |
 | Standalone Verification Suites | [scripts/run_legality_tests.sh](scripts/run_legality_tests.sh), [tests/](tests/) | ASan + UBSan (`-Wall -Wextra -Werror`) parity, adjointness, OT MPI, and 113-bit `__float128` + finite-difference accuracy tests. |

@@ -4,7 +4,11 @@
 Constructs verified MLIR IR directly via official MLIR Python bindings:
   1. `vdw_energy_packed`: Fused cubic-spline interpolation + NQS=20 contraction +
      energy reduction + scaled writeback (B2 & B1, full & eo) + packed batch drivers.
-  2. `vdw_q0_kernels`: Vectorized `get_q0_on_grid_vdw` built on `mlir_math_ops`.
+  2. `vdw_q0_kernels`: Vectorized `get_q0_on_grid_vdw` built on `mlir_math_ops`, dynamic-length
+     `vdw_div_hpot_ray`, and VL-agnostic `vdw_{spline_theta,accum_pot}_plane_k2`.
+
+Internal staging kernels (`*_tile64`, `vdw_kernel_b2_*`) are `private` on CPU targets: one
+authoritative math definition, inlined into the public dynamic-length wrappers.
 """
 from __future__ import annotations
 
@@ -24,7 +28,7 @@ from mlir.dialects import arith, func, linalg, llvm, math as mlir_math, memref, 
 from gen_pw_payloads import extract_c128, mul_ig_c128
 from mlir_ir import (
     CONTRACT, ConstPool, _ensure_llvm_pure_intrinsic, c_f64, c_index, c_int,
-    call_tile64, emit_dyn_chunk_driver, emit_fill, emit_for, emit_func,
+    call_tile64, emit_1d_vec_kernel, emit_dyn_chunk_driver, emit_fill, emit_for, emit_func,
     emit_generic, emit_generic_1d, emit_if, emit_interleave_2ch, emit_matmul,
     emit_reduce_add, emit_small_table_lookup24, extract_slice, f64, i1, i8,
     i32, i64, index, insert_slice, load_small_table24, map_id, memref_t,
@@ -38,12 +42,13 @@ from registry import (
 from schedules import TargetSpec
 
 
-def _emit_contraction_core(name: str, rows: int, full: bool) -> None:
+def _emit_contraction_core(name: str, rows: int, full: bool, *, private: bool = False) -> None:
     k_ty, t_ty, m2 = tensor_t(NQS, NQS), tensor_t(rows, NQS), map_id(2)
     args = [k_ty] * 4 + [t_ty] + ([(t_ty, writable_attr())] if full else []) + [f64()] * (5 if full else 4)
     res_tys = [t_ty, f64()] if full else [f64()]
 
-    with emit_func(name, args, res_tys, pattern="contraction_2cons" if full else "contraction_1cons") as (_, a):
+    pattern = "contraction_2cons" if full else "contraction_1cons"
+    with emit_func(name, args, res_tys, pattern=pattern, private=private) as (_, a):
         k0, k1, d0, d1, t_snap = a[:5]
         y_init, coeff_idx = (a[5], 6) if full else (None, 5)
         ca, cb, cc, cd = a[coeff_idx : coeff_idx + 4]
@@ -95,26 +100,34 @@ def _emit_packed_batch(full: bool) -> None:
         func.ReturnOp(emit_for(c0, n, c1, [y_batch, c_f64(0.0)] if full else [c_f64(0.0)], _body))
 
 
-def build_vdw_energy_packed() -> None:
+def build_vdw_energy_packed(target: Optional[TargetSpec] = None) -> None:
+    is_cpu = target is None or target.kind == "cpu"
     for name, rows, full in (("vdw_kernel_b2_full", 4, True), ("vdw_kernel_b2_eo", 4, False),
                              ("vdw_kernel_b1_full", 2, True), ("vdw_kernel_b1_eo", 2, False)):
-        _emit_contraction_core(name, rows, full)
+        # B2 cores are only reached through the packed batch drivers (private on CPU).
+        _emit_contraction_core(name, rows, full, private=is_cpu and rows == 4)
     _emit_packed_batch(True)
     _emit_packed_batch(False)
 
 
+def _div_hpot_point(kx, cs, bs, zs):
+    """(-iG) . F for one reciprocal-space point: G_d = c_d + kx * b_d (shares `mul_ig_c128` with PW/XC)."""
+    re = im = None
+    for c_d, b_d, (zr, zi) in zip(cs, bs, zs):
+        g = arith.AddFOp(c_d, arith.MulFOp(kx, b_d, fastmath=CONTRACT).result, fastmath=CONTRACT).result
+        r_d, i_d = mul_ig_c128(g, zr, zi, sign=-1)
+        re = r_d if re is None else arith.AddFOp(re, r_d).result
+        im = i_d if im is None else arith.AddFOp(im, i_d).result
+    return re, im
+
+
 def build_vdw_q0_kernels(target: Optional[TargetSpec] = None) -> None:
-    is_gpu = target is not None and target.kind == "gpu"
+    is_cpu = target is None or target.kind == "cpu"
     t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [(t, na)] * 4 + [f64()] * 4 + [(t, wna)] * 3 + [(ti8, wna)]
 
-    with emit_func(
-        "vdw_q0_tile64",
-        args,
-        [t, t, t, ti8],
-        pattern="mem_producer_consumer" if is_gpu else "mem_staged",
-    ) as (entry, a):
+    with emit_func("vdw_q0_tile64", args, [t, t, t, ti8], pattern="mem_staged", private=is_cpu) as (entry, a):
         rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, q0_out, dr_out, dg_out, edge_out = a
         b = ScalarMathBuilder(ConstPool(entry))
         inv_qcut, neg_zab = b.div(b.fc(1.0), q_cut), b.neg(z_ab)
@@ -123,7 +136,7 @@ def build_vdw_q0_kernels(target: Optional[TargetSpec] = None) -> None:
         c_kf, c_rs = 3.09366772628013598e+00, 6.20350490899399976e-01
         c_lda1, c_dlda1, c_2a = 8.0 * pi / 3.0 * lda_a, 8.0 * pi / 9.0 * lda_a * lda_a1, 2.0 * lda_a
 
-        def _stage1_q(vrho, vgx_r, vgy_r, vgz_r, _oq, _odr, _odg):
+        def _stage1_q(vrho, vgx_r, vgy_r, vgz_r, _oa, _odq, _odg):
             m_vac = b.cmpf("olt", vrho, epsr)
             rho_s = b.select(m_vac, b.fc(1.0), vrho)
             vgx, vgy, vgz = (b.select(m_vac, b.fc(0.0), g) for g in (vgx_r, vgy_r, vgz_r))
@@ -147,7 +160,7 @@ def build_vdw_q0_kernels(target: Optional[TargetSpec] = None) -> None:
             dg_pref = b.mul(b.mul(b.fc(2.0), rho_s), gpref)
             return [av, dq_dr, dg_pref]
 
-        def _stage2_sat(vrho, av, dq_dr, dg_pref, _oe):
+        def _stage2_sat(vrho, av, dq_dr, dg_pref, _oq, _odr, _odg, _oe):
             m_vac = b.cmpf("olt", vrho, epsr)
             a_ok = b.andi(b.cmpf("ogt", av, b.fc(-1.0e24)), b.cmpf("olt", av, b.fc(1.0e24)))
             a_s = b.select(a_ok, av, b.fc(0.0))
@@ -174,20 +187,14 @@ def build_vdw_q0_kernels(target: Optional[TargetSpec] = None) -> None:
             eb = b.select(m_vac, b0, b.ori(b.ori(b.select(a_ok, b0, b1i), b.select(m_sat, b1i, b0)), b.select(exp_ok, b0, b1i)))
             return [q0_f, dr_f, dg_f, eb]
 
-        if is_gpu:
-            def _fused_gpu(vrho, vgx_r, vgy_r, vgz_r, _oq, _odr, _odg, _oe):
-                av, dq_dr, dg_pref = _stage1_q(vrho, vgx_r, vgy_r, vgz_r, _oq, _odr, _odg)
-                return _stage2_sat(vrho, av, dq_dr, dg_pref, _oe)
-
-            func.ReturnOp(emit_generic_1d([rho, gx, gy, gz], [q0_out, dr_out, dg_out, edge_out], _fused_gpu, role="mem_consumer"))
-        else:
-            s1 = emit_generic_1d([rho, gx, gy, gz], [q0_out, dr_out, dg_out], _stage1_q, role="mem_stage")
-            func.ReturnOp(emit_generic_1d([rho], [s1[0], s1[1], s1[2], edge_out], _stage2_sat, role="mem_consumer"))
+        # Staged form shared by CPU (L1 scratch) and GPU (fused per-thread registers).
+        s1 = emit_generic_1d([rho, gx, gy, gz], [tensor.EmptyOp([TILE], f64()).result for _ in range(3)], _stage1_q, role="mem_stage")
+        func.ReturnOp(emit_generic_1d([rho, *s1], [q0_out, dr_out, dg_out, edge_out], _stage2_sat, role="mem_consumer"))
 
     # Separate L1-resident tile64 bin8 kernel (avoids adding ZMM spills to vdw_q0_tile64).
     t_qm = tensor_t(NQS)
     bin_args = [(t_qm, na), (t, na), (t, na), (t, na), (ti8, wna), (ti8, wna)]
-    with emit_func("vdw_bin8_nqs20_tile64", bin_args, [ti8, ti8], pattern="mem_producer_consumer") as (entry, a):
+    with emit_func("vdw_bin8_nqs20_tile64", bin_args, [ti8, ti8], pattern="mem_producer_consumer", private=is_cpu) as (entry, a):
         q_mesh, q0_in, dr_in, dg_in, fw_out, bw_out = a
         b = ScalarMathBuilder(ConstPool(entry))
         knots = [tensor.ExtractOp(q_mesh, [c_index(k)]).result for k in range(1, NQS)]
@@ -209,7 +216,13 @@ def build_vdw_q0_kernels(target: Optional[TargetSpec] = None) -> None:
 
         func.ReturnOp(emit_generic_1d([q0_in, dr_in, dg_in], [fw_out, bw_out], _bin_body, role="mem_consumer"))
 
-    # Reciprocal-space -iG . F divergence tile (shares mul_ig_c128 with PW & XC).
+    if is_cpu:
+        _emit_vdw_q0_dyn_wrappers()
+        _emit_vdw_div_hpot_ray()
+        _emit_vdw_spline_and_accum_k2(target)
+        return
+
+    # GPU: one thread per reciprocal-space point of a 64-point ray tile.
     t2, tc = tensor_t(TILE * 2), tensor_t(TILE, 2)
     div_args = [(t, na), (t2, na), (t2, na), (t2, na)] + [f64()] * 6 + [(tc, wna)]
     with emit_func("vdw_div_hpot_ray_tile64", div_args, [tc], pattern="mem_interleaved") as (_, a):
@@ -219,25 +232,43 @@ def build_vdw_q0_kernels(target: Optional[TargetSpec] = None) -> None:
 
         def _div_prod(kx, _o0, _o1):
             idx = linalg.IndexOp(0).result
-            g0 = arith.AddFOp(c0_v, arith.MulFOp(kx, b00, fastmath=CONTRACT).result, fastmath=CONTRACT).result
-            g1 = arith.AddFOp(c1_v, arith.MulFOp(kx, b10, fastmath=CONTRACT).result, fastmath=CONTRACT).result
-            g2 = arith.AddFOp(c2_v, arith.MulFOp(kx, b20, fastmath=CONTRACT).result, fastmath=CONTRACT).result
-            r0, i0 = extract_c128(t0_in, idx, c1_i, c2_i)
-            r1, i1 = extract_c128(t1_in, idx, c1_i, c2_i)
-            r2, i2 = extract_c128(t2_in, idx, c1_i, c2_i)
-            re0, im0 = mul_ig_c128(g0, r0, i0, sign=-1)
-            re1, im1 = mul_ig_c128(g1, r1, i1, sign=-1)
-            re2, im2 = mul_ig_c128(g2, r2, i2, sign=-1)
-            re = arith.AddFOp(arith.AddFOp(re0, re1).result, re2).result
-            im = arith.AddFOp(arith.AddFOp(im0, im1).result, im2).result
-            return [re, im]
+            zs = [extract_c128(z, idx, c1_i, c2_i) for z in (t0_in, t1_in, t2_in)]
+            return list(_div_hpot_point(kx, (c0_v, c1_v, c2_v), (b00, b10, b20), zs))
 
         re_v, im_v = emit_generic_1d([kx_in], [e, e], _div_prod, role="mem_producer")
         func.ReturnOp([emit_interleave_2ch(re_v, im_v, dst, c0_i, accum=False)])
 
-    if target is None or target.kind == "cpu":
-        _emit_vdw_q0_dyn_wrappers()
-        _emit_vdw_spline_and_accum_k2(target)
+
+def _emit_vdw_div_hpot_ray() -> None:
+    """Dynamic-length CPU `vdw_div_hpot_ray(n, nyq_x, c0, c1, c2, b00, b10, b20, t0, t1, t2, dst)`.
+
+    One full Half-Z ray of `n = nx` points: `dst[ix] = (-iG) . (t0, t1, t2)[ix]` with the FFT
+    frequency `kx(ix) = (ix > (n-1)/2 ? ix - n : ix)`, zeroed at the Nyquist index `nyq_x`.
+    """
+    m = memref_t(GRID_MAX_1D)
+    na, wna = noalias_attr(), writable_noalias_attr()
+    args = [index(), i64()] + [f64()] * 6 + [(m, na)] * 3 + [(m, wna)]
+    with emit_func("vdw_div_hpot_ray", args, [], pattern="direct_vector") as (_, a):
+        n, nyq_x, c0_v, c1_v, c2_v, b00, b10, b20, t0, t1, t2, dst = a
+        n_f = arith.SIToFPOp(f64(), arith.IndexCastOp(i64(), n).result).result
+        half_f = arith.SIToFPOp(f64(), arith.DivSIOp(arith.SubIOp(arith.IndexCastOp(i64(), n).result, c_int(1, i64())).result, c_int(2, i64())).result).result
+        nyq_f = arith.SIToFPOp(f64(), nyq_x).result
+
+        def _body(c, i):
+            ix = c.splat(arith.SIToFPOp(f64(), arith.IndexCastOp(i64(), i).result).result)
+            if c.width > 1:  # lane offsets [0, 1, ..., w-1]
+                lanes = c.splat(c_f64(0.0))
+                for k in range(1, c.width):
+                    lanes = vector.InsertOp(c_f64(float(k)), lanes, [], [k]).result
+                ix = arith.AddFOp(ix, lanes).result
+            kx = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, ix, c.splat(half_f)).result, arith.SubFOp(ix, c.splat(n_f)).result, ix).result
+            kx = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OEQ, kx, c.splat(nyq_f)).result, c.splat(c_f64(0.0)), kx).result
+            zs = [c.load_c2(z, i) for z in (t0, t1, t2)]
+            re, im = _div_hpot_point(kx, [c.splat(v) for v in (c0_v, c1_v, c2_v)], [c.splat(v) for v in (b00, b10, b20)], zs)
+            c.store_c2(re, im, dst, i)
+
+        emit_1d_vec_kernel(n, 4, _body)
+        func.ReturnOp([])
 
 
 def _emit_vdw_q0_dyn_wrappers() -> None:
@@ -415,6 +446,7 @@ def _emit_vdw_q0_dyn_wrappers() -> None:
         do_bw = arith.CmpIOp(arith.CmpIPredicate.ne, bw_32, i0_32).result
         is_nqs20 = arith.CmpIOp(arith.CmpIPredicate.eq, nqs_32, c_int(NQS, i32())).result
         vac_fw, vac_bw = _emit_bin8_point(nqs_idx, q_mesh, q_cut, z0, z0)
+        # Pre-loop hoisted scratch: the tile kernels write in place (no per-tile stack temporaries).
         e64, bw_s = memref.AllocaOp(m64_i8, [], []).result, memref.AllocaOp(m64_i8, [], []).result
         dr_s, dg_s = memref.AllocaOp(m64, [], []).result, memref.AllocaOp(m64, [], []).result
 
@@ -431,11 +463,11 @@ def _emit_vdw_q0_dyn_wrappers() -> None:
                 dg_m = subview_1d(dg, i, TILE) if with_bw else dg_s
                 bw_m = subview_1d(bin8_bw, i, TILE, elem=i8()) if with_bw else bw_s
                 call_tile64("vdw_q0_tile64", [subview_1d(b, i, TILE) for b in (rho, gx, gy, gz)],
-                            [q_cut, q_min, z_ab, epsr], [sv_q, dr_m, dg_m, e64], empty_outs=True)
+                            [q_cut, q_min, z_ab, epsr], [sv_q, dr_m, dg_m, e64])
                 _repair_tile(i, e64, rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, sv_q, dr_m, dg_m)
                 emit_if(
                     is_nqs20, [],
-                    lambda: call_tile64("vdw_bin8_nqs20_tile64", [subview_1d(q_mesh, c0, NQS), sv_q, dr_m, dg_m], [], [sv_fw, bw_m], empty_outs=True),
+                    lambda: call_tile64("vdw_bin8_nqs20_tile64", [subview_1d(q_mesh, c0, NQS), sv_q, dr_m, dg_m], [], [sv_fw, bw_m]),
                     lambda: emit_for(c0, c64, c1, [], lambda k: (
                         lambda fw_b, bw_b: (memref.StoreOp(fw_b, sv_fw, [k]), memref.StoreOp(bw_b, bw_m, [k])) and None
                     )(*_emit_bin8_point(nqs_idx, q_mesh, memref.LoadOp(sv_q, [k]).result, memref.LoadOp(dr_m, [k]).result, memref.LoadOp(dg_m, [k]).result))),
@@ -499,14 +531,14 @@ def _emit_vdw_spline_and_accum_k2(target: Optional[TargetSpec]) -> None:
         return lo0, m_sent
 
     # ------------------------------------------------------------------
-    # 1. vdw_spline_theta_plane_b8_k2
+    # 1. vdw_spline_theta_plane_k2
     # ------------------------------------------------------------------
     sp_args = [
         index(), i64(), i64(),
         (m24, na), (m24, na), (m24, na), (m24, na), (m24, na),
         (m_f64, na), (m_f64, na), (m_i8, na), (m_f64, wna), (m_f64, wna),
     ]
-    with emit_func("vdw_spline_theta_plane_b8_k2", sp_args, [], pattern="direct_vector") as (_, a):
+    with emit_func("vdw_spline_theta_plane_k2", sp_args, [], pattern="direct_vector") as (_, a):
         n_plane, nqs, ch0, q_mesh24, inv24, dq26_24, d2_0_24, d2_1_24, q0, rho, bin8, r_pl0, r_pl1 = a
         c0_idx, c1_idx, ctw_idx = c_index(0), c_index(1), c_index(tw)
         c0_i, c1_i, c2_i, c16_i = c_int(0, i64()), c_int(1, i64()), c_int(2, i64()), c_int(16, i64())
@@ -638,7 +670,7 @@ def _emit_vdw_spline_and_accum_k2(target: Optional[TargetSpec]) -> None:
         func.ReturnOp([])
 
     # ------------------------------------------------------------------
-    # 2. vdw_accum_pot_plane_b8_k2
+    # 2. vdw_accum_pot_plane_k2
     # ------------------------------------------------------------------
     ac_args = [
         index(), i64(), i64(),
@@ -646,7 +678,7 @@ def _emit_vdw_spline_and_accum_k2(target: Optional[TargetSpec]) -> None:
         (m_f64, na), (m_f64, na), (m_f64, na), (m_i8, na),
         (m_f64, na), (m_f64, na), (m_f64, wna), (m_f64, wna),
     ]
-    with emit_func("vdw_accum_pot_plane_b8_k2", ac_args, [], pattern="direct_vector") as (_, a):
+    with emit_func("vdw_accum_pot_plane_k2", ac_args, [], pattern="direct_vector") as (_, a):
         (
             n_plane, nqs, ch0,
             q_mesh24, inv24, dq6_24, dq26_24, d2_0_24, d2_1_24,

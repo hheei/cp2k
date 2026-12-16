@@ -32,22 +32,17 @@ def _host_aarch64_neon_triple() -> str:
 class TargetSpec:
     name: str
     kind: str  # "cpu" | "gpu"
-    hw_vf: int  # hardware SIMD width in f64 lanes (0 for GPU)
-    tile_w: int  # logical tile / transpose width in f64 elements (0 for GPU)
+    tile_w: int  # fixed-width logical tile / register-transpose width in f64 lanes (0 for GPU)
     unroll: int  # loop unroll factor
     peel_contraction: bool
-    enable_arm_sve: bool
     triple: str
     default_mcpu: str
     mattr: str
-    extra_llc_flags: Tuple[str, ...]
     asm_ext: str
     verify_regex: str
-
-    @property
-    def vf(self) -> int:
-        """Hardware f64 vector width (alias for `hw_vf`)."""
-        return self.hw_vf
+    scalable_vf: int = 0  # >0: VL-agnostic scalable elementwise tiling `[[scalable_vf]] x vscale` (SVE)
+    forbid_regex: str = ""  # assembly patterns that must NOT appear (e.g. fixed-VL SVE predicates)
+    gpu_dialect: str = ""  # "nvvm" | "rocdl" (GPU targets only)
 
     def opt_flags(self, mcpu: Optional[str] = None) -> Tuple[str, ...]:
         cpu = self.default_mcpu if mcpu is None else mcpu
@@ -62,7 +57,6 @@ class TargetSpec:
         flags = list(self.opt_flags(mcpu)) + ["-fp-contract=fast"]
         if self.kind == "cpu":
             flags.append("-relocation-model=pic")
-        flags.extend(self.extra_llc_flags)
         if obj:
             flags.append("-filetype=obj")
         return tuple(flags)
@@ -70,37 +64,43 @@ class TargetSpec:
 
 TARGETS: Dict[str, TargetSpec] = {
     "x86_avx512": TargetSpec(
-        name="x86_avx512", kind="cpu", hw_vf=8, tile_w=8, unroll=2, peel_contraction=True, enable_arm_sve=False,
+        name="x86_avx512", kind="cpu", tile_w=8, unroll=2, peel_contraction=True,
         triple=_host_x86_triple(), default_mcpu="x86-64-v4", mattr="",
-        extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*zmm|vmulpd.*zmm|vaddpd.*zmm",
+        asm_ext="s", verify_regex=r"vfmadd.*zmm|vmulpd.*zmm|vaddpd.*zmm",
     ),
     "x86_avx2": TargetSpec(
-        name="x86_avx2", kind="cpu", hw_vf=4, tile_w=4, unroll=2, peel_contraction=False, enable_arm_sve=False,
+        name="x86_avx2", kind="cpu", tile_w=4, unroll=2, peel_contraction=False,
         triple=_host_x86_triple(), default_mcpu="x86-64-v3", mattr="",
-        extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*ymm|vmulpd.*ymm|vaddpd.*ymm",
+        asm_ext="s", verify_regex=r"vfmadd.*ymm|vmulpd.*ymm|vaddpd.*ymm",
     ),
     "x86_generic": TargetSpec(
-        name="x86_generic", kind="cpu", hw_vf=2, tile_w=4, unroll=2, peel_contraction=False, enable_arm_sve=False,
+        name="x86_generic", kind="cpu", tile_w=4, unroll=2, peel_contraction=False,
         triple=_host_x86_triple(), default_mcpu="x86-64", mattr="",
-        extra_llc_flags=(), asm_ext="s", verify_regex=r"(mulpd|addpd|subpd|divpd|movapd|movupd).*xmm",
+        asm_ext="s", verify_regex=r"(mulpd|addpd|subpd|divpd|movapd|movupd).*xmm",
     ),
-    # Requires >=256-bit SVE (e.g., Neoverse V1/V2/A64FX); 128-bit SVE hosts auto-select aarch64_neon.
+    # VL-agnostic SVE (VL128/256/512): elementwise linalg tiles are scalable (`cntd` + `whilelo`
+    # predication); fixed-width transposes/contractions stay on 128-bit NEON `v.2d` registers.
     "arm_sve": TargetSpec(
-        name="arm_sve", kind="cpu", hw_vf=4, tile_w=4, unroll=1, peel_contraction=False, enable_arm_sve=True,
+        name="arm_sve", kind="cpu", tile_w=4, unroll=1, peel_contraction=False,
         triple="aarch64-linux-gnu", default_mcpu="", mattr="+sve",
-        extra_llc_flags=("-aarch64-sve-vector-bits-min=256",), asm_ext="s",
-        verify_regex=r"(fmla|fmul|fadd|ld1d).*z[0-9]+\.d",
+        asm_ext="s", verify_regex=r"(fmla|fmad|fmul|fadd|fsub|fdiv|ld1d).*(z[0-9]+\.d|v[0-9]+\.2d)",
+        scalable_vf=2, forbid_regex=r"ptrue\s+p[0-9]+\.d,\s*vl(?:[3-9]|[1-9][0-9]+)\b",
     ),
     "aarch64_neon": TargetSpec(
-        name="aarch64_neon", kind="cpu", hw_vf=2, tile_w=4, unroll=2, peel_contraction=False, enable_arm_sve=False,
+        name="aarch64_neon", kind="cpu", tile_w=4, unroll=2, peel_contraction=False,
         triple=_host_aarch64_neon_triple(), default_mcpu="", mattr="+neon",
-        extra_llc_flags=(), asm_ext="s",
-        verify_regex=r"(fmla|fmul|fadd|fsub|fdiv).*v[0-9]+\.2d",
+        asm_ext="s", verify_regex=r"(fmla|fmul|fadd|fsub|fdiv).*v[0-9]+\.2d",
     ),
     "nvidia_gpu": TargetSpec(
-        name="nvidia_gpu", kind="gpu", hw_vf=0, tile_w=0, unroll=1, peel_contraction=False, enable_arm_sve=False,
+        name="nvidia_gpu", kind="gpu", tile_w=0, unroll=1, peel_contraction=False,
         triple="nvptx64-nvidia-cuda", default_mcpu="sm_80", mattr="",
-        extra_llc_flags=(), asm_ext="ptx", verify_regex=r"\.visible \.entry",
+        asm_ext="ptx", verify_regex=r"\.visible \.entry", gpu_dialect="nvvm",
+    ),
+    # AMD Instinct (gfx90a/gfx942) and HYGON DCU share the `amdgcn` ROCm/HIP code-object ABI.
+    "amd_gpu": TargetSpec(
+        name="amd_gpu", kind="gpu", tile_w=0, unroll=1, peel_contraction=False,
+        triple="amdgcn-amd-amdhsa", default_mcpu="gfx90a", mattr="",
+        asm_ext="s", verify_regex=r"\.amdhsa_kernel", gpu_dialect="rocdl",
     ),
 }
 
@@ -255,21 +255,37 @@ CPU_BUFFER_ELIM_PIPELINE = (
     "func.func(convert-linalg-to-loops),canonicalize,cse,loop-invariant-code-motion)"
 )
 
-GPU_OUTLINE_TO_NVVM_PIPELINE = (
+
+GPU_OUTLINE_PIPELINE = (
     "builtin.module(canonicalize,cse,empty-tensor-to-alloc-tensor,"
     "one-shot-bufferize{bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map},"
     "canonicalize,cse,drop-equivalent-buffer-results,func.func(promote-buffers-to-stack),"
     "convert-bufferization-to-memref,canonicalize,cse,mem2reg,"
     "func.func(convert-linalg-to-loops,scf-forall-to-parallel,gpu-map-parallel-loops,convert-parallel-loops-to-gpu),"
-    "gpu-kernel-outlining,"
-    "gpu.module(strip-debuginfo,expand-strided-metadata,lower-affine,convert-scf-to-cf,convert-gpu-to-nvvm,reconcile-unrealized-casts))"
+    "gpu-kernel-outlining)"
 )
 
 
-def cpu_llvm_lowering_pipeline(target: TargetSpec) -> str:
-    vec = "reassociate-fp-reductions=true" + (" enable-arm-sve=true" if target.enable_arm_sve else "")
+def gpu_device_lowering_pipeline(target: TargetSpec) -> str:
+    """Lower outlined `gpu.module` kernels to NVVM (NVIDIA) or ROCDL (AMD Instinct / HYGON DCU)."""
+    if target.gpu_dialect == "nvvm":
+        pre, dev_lower = "", "convert-gpu-to-nvvm"
+    elif target.gpu_dialect == "rocdl":
+        pre, dev_lower = "convert-math-to-rocdl,", "convert-gpu-to-rocdl{index-bitwidth=32 runtime=HIP}"
+    else:
+        raise ValueError(f"Target '{target.name}' has no GPU lowering dialect")
     return (
-        "builtin.module(func.func(convert-vector-to-scf{full-unroll=true}),"
+        f"builtin.module({pre}gpu.module(strip-debuginfo,expand-strided-metadata,lower-affine,"
+        f"convert-scf-to-cf,{dev_lower},reconcile-unrealized-casts))"
+    )
+
+
+def cpu_llvm_lowering_pipeline(target: TargetSpec) -> str:
+    scalable = target.scalable_vf > 0
+    v2scf = "full-unroll=true" + (" lower-scalable=true" if scalable else "")
+    vec = "reassociate-fp-reductions=true" + (" enable-arm-sve=true" if scalable else "")
+    return (
+        f"builtin.module(func.func(convert-vector-to-scf{{{v2scf}}}),"
         f"expand-strided-metadata,lower-affine,convert-scf-to-cf,convert-vector-to-llvm{{{vec}}},"
         "convert-math-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm{use-bare-ptr-memref-call-conv=1},"
         "convert-arith-to-llvm,convert-cf-to-llvm,reconcile-unrealized-casts)"
@@ -481,28 +497,43 @@ def _stage3_cpu_compute(root: ir.Value, target: TargetSpec) -> None:
 # ---------------------------------------------------------------------------
 # 2. CPU Memory-Bound & 3. CPU Masked Dynamic-Span
 # ---------------------------------------------------------------------------
+def _elementwise_tile(target: TargetSpec) -> list:
+    """1D elementwise tile: VL-agnostic scalable `[[vf]]` (x vscale) on SVE, fixed `[tile_w]` otherwise."""
+    return [[target.scalable_vf]] if target.scalable_vf > 0 else [target.tile_w]
+
+
 def _stage1_cpu_memory(root: ir.Value, target: TargetSpec) -> None:
-    def _fuse_1d(f: ir.Value, tile_size: int) -> None:
-        _, lp = _tile_for(_match(f, role="mem_consumer"), [tile_size])
+    tile = _elementwise_tile(target)
+
+    def _fuse_1d(f: ir.Value, sizes: list) -> None:
+        _, lp = _tile_for(_match(f, role="mem_consumer"), sizes)
         _fuse_into(_match(f, role="mem_producer"), lp)
         _cleanup_tiling(f)
 
-    def _tile_staged(f: ir.Value, tile_size: int) -> None:
-        _foreach(_match(f, role="mem_stage"), lambda op: _tile_for(op, [tile_size]))
-        _tile_for(_match(f, role="mem_consumer"), [tile_size])
+    def _tile_staged(f: ir.Value) -> None:
+        _foreach(_match(f, role="mem_stage"), lambda op: _tile_for(op, tile))
+        _tile_for(_match(f, role="mem_consumer"), tile)
         _cleanup_tiling(f)
 
-    _foreach(_match(root, ops=["func.func"], pattern="mem_producer_consumer"), lambda f: _fuse_1d(f, target.tile_w))
-    _foreach(_match(root, ops=["func.func"], pattern="mem_interleaved"), lambda f: _fuse_1d(f, 1))
-    _foreach(_match(root, ops=["func.func"], pattern="mem_staged"), lambda f: _tile_staged(f, target.tile_w))
+    _foreach(_match(root, ops=["func.func"], pattern="mem_producer_consumer"), lambda f: _fuse_1d(f, tile))
+    _foreach(_match(root, ops=["func.func"], pattern="mem_interleaved"), lambda f: _fuse_1d(f, [1]))
+    _foreach(_match(root, ops=["func.func"], pattern="mem_staged"), _tile_staged)
 
 
-def _stage2_cpu_memory(root: ir.Value) -> None:
+def _stage2_cpu_memory(root: ir.Value, target: TargetSpec) -> None:
+    vsizes = _elementwise_tile(target) if target.scalable_vf > 0 else None
+
     def _vec(f: ir.Value) -> None:
-        structured.VectorizeOp(_match(f, interface=structured.MatchInterfaceEnum.LinalgOp))
+        linalg_ops = _match(f, interface=structured.MatchInterfaceEnum.LinalgOp)
+        if vsizes is None:
+            structured.VectorizeOp(linalg_ops)
+            pats = [transform.ApplyCanonicalizationPatternsOp]
+        else:
+            _foreach(linalg_ops, lambda op: structured.VectorizeOp(op, vector_sizes=vsizes))
+            pats = [transform.ApplyCanonicalizationPatternsOp, tvec.ApplyLowerMaskedTransfersPatternsOp]
         _patterns(
             f,
-            transform.ApplyCanonicalizationPatternsOp,
+            *pats,
             tvec.ApplyLowerBroadcastPatternsOp,
             tvec.ApplyTransferPermutationPatternsOp,
             ttensor.ApplyFoldTensorSubsetOpsPatternsOp,
@@ -589,25 +620,34 @@ def _stage1_gpu_compute(root: ir.Value) -> None:
     _foreach(_match(root, ops=["func.func"], pattern="contraction_2cons"), _sched)
 
 
+_GPU_MAX_STAGES = 4
+
+
 def _stage1_gpu_memory(root: ir.Value) -> None:
+    """One forall-per-point schedule for every elementwise memory pattern.
+
+    The consumer is tiled into an ``scf.forall`` and the producer/stage ops are fused into it
+    one at a time, last stage first.  Stages are only ever read through ``ins``, so every
+    fusion takes the extract-slice path; a multi-result stage is cloned once per consumed
+    result and the trailing CSE merges the clones.  The strict bottom-up order matters:
+    ``fuse_into`` retires a producer from its worklist once it is down to one use, so fusing
+    an earlier stage before all clones of a later one exist would strand host-side uses.
+    """
     fm = transform.MergeHandlesOp([
-        _match(root, ops=["func.func"], pattern="mem_producer_consumer"),
-        _match(root, ops=["func.func"], pattern="mem_interleaved"),
+        _match(root, ops=["func.func"], pattern=p) for p in ("mem_producer_consumer", "mem_interleaved", "mem_staged")
     ]).result
 
     def _sched(f: ir.Value) -> None:
         _, fa = _tile_forall(_match(f, role="mem_consumer"), [1])
-        _fuse_into(_match(f, role="mem_producer"), fa)
-        _cleanup_tiling(f, cse=False)
+        stages = transform.SplitHandleOp(
+            [_any()] * _GPU_MAX_STAGES, _match(f, role="mem_stage"),
+            pass_through_empty_handle=True, fail_on_payload_too_small=False,
+        ).results
+        for prod in [_match(f, role="mem_producer"), *reversed(list(stages))]:
+            _, fa = _fuse_into(prod, fa)
+        _cleanup_tiling(f, cse=True)
 
     _foreach(fm, _sched)
-
-    def _sched_staged(f: ir.Value) -> None:
-        _, fa = _tile_forall(_match(f, role="mem_consumer"), [1])
-        _fuse_into(_match(f, role="mem_stage"), fa)
-        _cleanup_tiling(f, cse=False)
-
-    _foreach(_match(root, ops=["func.func"], pattern="mem_staged"), _sched_staged)
 
 
 def _stage1_gpu_grid(root: ir.Value) -> None:
@@ -655,7 +695,7 @@ def build_schedule_module(
         ),
         "cpu_memory_bound": (
             ("stage1_fuse_and_tile", lambda r: _stage1_cpu_memory(r, target)),
-            ("stage2_vectorize", _stage2_cpu_memory),
+            ("stage2_vectorize", lambda r: _stage2_cpu_memory(r, target)),
             ("stage3_post_hoist", lambda _r: None),
         ),
         "cpu_masked_span": (

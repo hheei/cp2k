@@ -1080,33 +1080,64 @@ static void test_xc_vdw_fuse_kernels(void) {
     exit(1);
   }
   /* Verify Inf/NaN in xc_fused_optb86b_pw92_pol_dyn raises zero FE_INVALID
-   * for both want_tot=0 and want_tot=1 (including opposite-sign (+Inf,-Inf)). */
+   * for n = 1 (tail only), 64 (one full tile) and 65 (tile + tail), for both
+   * want_tot=0 and want_tot=1, including opposite-sign (+Inf,-Inf) gradient
+   * pairs whose masked spin sum must be exactly 0 (no speculated Inf + -Inf). */
   {
-    double ra[64], rb[64], ax[64], ay[64], az[64], bx[64], by[64], bz[64];
-    double vxa[64], vxb[64], e0[64], tot_x[64], tot_y[64], tot_z[64];
-    int8_t edge[64];
-    for (int i = 0; i < 64; ++i) {
-      ra[i] = rb[i] = 0.0;
-      ax[i] = ay[i] = az[i] = bx[i] = by[i] = bz[i] = 0.0;
-    }
-    ra[0] = INFINITY;
-    rb[1] = -INFINITY;
-    ax[2] = INFINITY;
-    bx[2] = -INFINITY;
-    bx[3] = NAN;
-    for (int wt = 0; wt <= 1; ++wt) {
-      feclearexcept(FE_ALL_EXCEPT);
-      int32_t any_e = xc_fused_optb86b_pw92_pol_dyn(
-          64, 1e-10, 1e-10, ra, rb, ax, ay, az, bx, by, bz, vxa, vxb, wt,
-          wt ? tot_x : NULL, wt ? tot_y : NULL, wt ? tot_z : NULL, e0, edge);
-      int inv = fetestexcept(FE_INVALID);
-      if (inv != 0 || any_e == 0 || !edge[0] || !edge[1] || !edge[2] ||
-          !edge[3]) {
-        fprintf(stderr,
-                "FAIL [xc_fused_pol FE_INVALID wt=%d]: inv=%d any_e=%d "
-                "edges=%d%d%d%d\n",
-                wt, inv, any_e, edge[0], edge[1], edge[2], edge[3]);
-        exit(1);
+    enum { NMAX = 65 };
+    const int64_t fe_sizes[] = {1, 64, 65};
+    for (int is = 0; is < 3; ++is) {
+      const int64_t n = fe_sizes[is];
+      double ra[NMAX], rb[NMAX], ax[NMAX], ay[NMAX], az[NMAX], bx[NMAX],
+          by[NMAX], bz[NMAX];
+      double vxa[NMAX], vxb[NMAX], e0[NMAX], tot_x[NMAX], tot_y[NMAX],
+          tot_z[NMAX];
+      int8_t edge[NMAX];
+      int bad[NMAX] = {0};
+      for (int i = 0; i < NMAX; ++i) {
+        ra[i] = rb[i] = 0.0;
+        ax[i] = ay[i] = az[i] = bx[i] = by[i] = bz[i] = 0.0;
+      }
+      if (n == 1) {
+        ax[0] = INFINITY; /* (+Inf,-Inf) pair in the scalar-tail-only case */
+        bx[0] = -INFINITY;
+        bad[0] = 1;
+      } else {
+        ra[0] = INFINITY;
+        rb[1] = -INFINITY;
+        ax[2] = INFINITY;
+        bx[2] = -INFINITY;
+        bx[3] = NAN;
+        bad[0] = bad[1] = bad[2] = bad[3] = 1;
+        if (n == NMAX) { /* (+Inf,-Inf) pair in the tail lane */
+          ay[64] = -INFINITY;
+          by[64] = INFINITY;
+          bad[64] = 1;
+        }
+      }
+      for (int wt = 0; wt <= 1; ++wt) {
+        for (int i = 0; i < NMAX; ++i)
+          tot_x[i] = tot_y[i] = tot_z[i] = -1.0;
+        feclearexcept(FE_ALL_EXCEPT);
+        int32_t any_e = xc_fused_optb86b_pw92_pol_dyn(
+            n, 1e-10, 1e-10, ra, rb, ax, ay, az, bx, by, bz, vxa, vxb, wt,
+            wt ? tot_x : NULL, wt ? tot_y : NULL, wt ? tot_z : NULL, e0, edge);
+        int inv = fetestexcept(FE_INVALID);
+        int ok = (inv == 0 && any_e != 0);
+        for (int64_t i = 0; i < n; ++i) {
+          if (bad[i] && !edge[i])
+            ok = 0;
+          if (wt && (ax[i] == INFINITY || ay[i] == -INFINITY) &&
+              (tot_x[i] != 0.0 || tot_y[i] != 0.0 || tot_z[i] != 0.0))
+            ok = 0;
+        }
+        if (!ok) {
+          fprintf(stderr,
+                  "FAIL [xc_fused_pol FE_INVALID n=%lld wt=%d]: inv=%d "
+                  "any_e=%d\n",
+                  (long long)n, wt, inv, any_e);
+          exit(1);
+        }
       }
     }
   }

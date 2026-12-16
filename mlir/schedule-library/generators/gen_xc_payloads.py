@@ -15,7 +15,7 @@ for _p in (_LIB_DIR, _GEN_DIR):
         sys.path.insert(0, _p)
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, linalg, math as mlir_math, memref, tensor, vector
+from mlir.dialects import arith, func, linalg, llvm, math as mlir_math, memref, tensor, vector
 
 from gen_pw_payloads import extract_c128, mul_ig_c128
 
@@ -44,18 +44,18 @@ def _emit_grad_norm_lsd_tile(name: str, want_tot: bool, want_drho_tot: bool) -> 
     n_out = 2 + int(want_tot) + (3 if want_drho_tot else 0)
 
     with emit_func(name, [t] * 6 + [(t, w)] * n_out, [t] * n_out, pattern="mem_producer_consumer") as (_, a):
-        e = tensor.EmptyOp([TILE], f64()).result
-
         def _prod(*vals):
             vx, vy, vz, wx, wy, wz = vals[:6]
             out = [_norm_sq3(vx, vy, vz), _norm_sq3(wx, wy, wz)]
             if need_sum:
                 sx, sy, sz = arith.AddFOp(vx, wx).result, arith.AddFOp(vy, wy).result, arith.AddFOp(vz, wz).result
-                out.extend([_norm_sq3(sx, sy, sz), sx, sy, sz])
+                out += ([_norm_sq3(sx, sy, sz)] if want_tot else []) + ([sx, sy, sz] if want_drho_tot else [])
             return out
 
-        p = emit_generic_1d(a[:6], [e] * (6 if need_sum else 2), _prod, role="mem_producer")
-        c_ins: List[ir.Value] = [p[0], p[1]] + ([p[2]] if want_tot else []) + (p[3:6] if want_drho_tot else [])
+        # Producer yields exactly the values the consumer reads (no dead results -> no GPU host scratch).
+        c_ins: List[ir.Value] = list(emit_generic_1d(
+            a[:6], [tensor.EmptyOp([TILE], f64()).result for _ in range(n_out)], _prod, role="mem_producer"
+        ))
 
         def _cons(*vals):
             res = [mlir_math.SqrtOp(vals[0]).result, mlir_math.SqrtOp(vals[1]).result]
@@ -622,14 +622,11 @@ def optb86b_unpol_exc_vxc(
     return optb86b_exchange_channel(b, r, b.cbrt_pos(r), s, per_particle=True, vsigma_scale=0.5)
 
 
-def _emit_xc_lda_c_pw_pol_tile(is_gpu: bool = False) -> None:
+def _emit_xc_lda_c_pw_pol_tile(private: bool) -> None:
     """Cancellation-free polarized Perdew-Wang 92 LDA correlation (LibXC XC_LDA_C_PW)."""
     t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
     with emit_func(
-        "xc_lda_c_pw_pol_tile64",
-        [(t, na)] * 2 + [(t, wna)] * 3,
-        [t] * 3,
-        pattern="mem_producer_consumer" if is_gpu else "mem_staged",
+        "xc_lda_c_pw_pol_tile64", [(t, na)] * 2 + [(t, wna)] * 3, [t] * 3, pattern="mem_staged", private=private,
     ) as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
 
@@ -645,23 +642,16 @@ def _emit_xc_lda_c_pw_pol_tile(is_gpu: bool = False) -> None:
             vrho0, vrho1 = pw92_pol_potentials(b, sp)
             return [sp.ec, vrho0, vrho1]
 
-        if is_gpu:
-            def _fused_gpu(ra, rb, *_outs):
-                return _stage2_interp(ra, rb, *_stage1_pw(ra, rb))
-
-            func.ReturnOp(emit_generic_1d(a[:2], a[2:], _fused_gpu, role="mem_consumer"))
-        else:
-            s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(7)]
-            s1_res = emit_generic_1d(a[:2], s1_init, _stage1_pw, role="mem_stage")
-            func.ReturnOp(emit_generic_1d(list(a[:2]) + list(s1_res), a[2:], _stage2_interp, role="mem_consumer"))
+        s1_res = emit_generic_1d(a[:2], [tensor.EmptyOp([TILE], f64()).result for _ in range(7)], _stage1_pw, role="mem_stage")
+        func.ReturnOp(emit_generic_1d(list(a[:2]) + list(s1_res), a[2:], _stage2_interp, role="mem_consumer"))
 
 
-def _emit_xc_gga_x_optb86b_pol_tile() -> None:
+def _emit_xc_gga_x_optb86b_pol_tile(private: bool) -> None:
     t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [(t, na)] * 4 + [(t, wna)] * 5 + [(ti8, wna)]
 
-    with emit_func("xc_gga_x_optb86b_pol_tile64", args, [t] * 5 + [ti8], pattern="mem_producer_consumer") as (entry, a):
+    with emit_func("xc_gga_x_optb86b_pol_tile64", args, [t] * 5 + [ti8], pattern="mem_producer_consumer", private=private) as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
 
         def _body(ra, rb, saa, sbb, *_outs):
@@ -672,21 +662,21 @@ def _emit_xc_gga_x_optb86b_pol_tile() -> None:
         func.ReturnOp(emit_generic_1d(a[:4], a[4:], _body, role="mem_consumer"))
 
 
-def _emit_xc_lda_c_pw_unpol_tile() -> None:
+def _emit_xc_lda_c_pw_unpol_tile(private: bool) -> None:
     """Cancellation-free unpolarized Perdew-Wang 92 LDA correlation (LibXC XC_LDA_C_PW)."""
     t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
-    with emit_func("xc_lda_c_pw_unpol_tile64", [(t, na)] + [(t, wna)] * 2, [t] * 2, pattern="mem_producer_consumer") as (entry, a):
+    with emit_func("xc_lda_c_pw_unpol_tile64", [(t, na)] + [(t, wna)] * 2, [t] * 2, pattern="mem_producer_consumer", private=private) as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
         func.ReturnOp(emit_generic_1d(a[:1], a[1:], lambda r, _oz, _ov: list(pw92_unpol_exc_vxc(b, r)), role="mem_consumer"))
 
 
-def _emit_xc_gga_x_optb86b_unpol_tile() -> None:
+def _emit_xc_gga_x_optb86b_unpol_tile(private: bool) -> None:
     """Unpolarized optB86b-vdW exchange (LibXC XC_GGA_X_OPTB86B_VDW, nspin=XC_UNPOLARIZED)."""
     t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [(t, na)] * 2 + [(t, wna)] * 3 + [(ti8, wna)]
 
-    with emit_func("xc_gga_x_optb86b_unpol_tile64", args, [t] * 3 + [ti8], pattern="mem_producer_consumer") as (entry, a):
+    with emit_func("xc_gga_x_optb86b_unpol_tile64", args, [t] * 3 + [ti8], pattern="mem_producer_consumer", private=private) as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
 
         def _body(rho, sig, *_outs):
@@ -696,13 +686,13 @@ def _emit_xc_gga_x_optb86b_unpol_tile() -> None:
         func.ReturnOp(emit_generic_1d(a[:2], a[2:], _body, role="mem_consumer"))
 
 
-def _emit_xc_fused_optb86b_pw92_unpol_tile() -> None:
+def _emit_xc_fused_optb86b_pw92_unpol_tile(private: bool) -> None:
     """Single-pass fused RKS (unpolarized) optB86b-vdW + PW92 kernel."""
     t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [(t, na)] * 4 + [f64()] + [(t, wna)] * 3 + [(ti8, wna)]
 
-    with emit_func("xc_fused_optb86b_pw92_unpol_tile64", args, [t] * 3 + [ti8], pattern="mem_producer_consumer") as (entry, a):
+    with emit_func("xc_fused_optb86b_pw92_unpol_tile64", args, [t] * 3 + [ti8], pattern="mem_producer_consumer", private=private) as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
         drho_cut = a[4]
 
@@ -720,17 +710,14 @@ def _emit_xc_fused_optb86b_pw92_unpol_tile() -> None:
         func.ReturnOp(emit_generic_1d(a[:4], a[5:], _body, role="mem_consumer"))
 
 
-def _emit_xc_fused_optb86b_pw92_pol_tile(is_gpu: bool = False) -> None:
+def _emit_xc_fused_optb86b_pw92_pol_tile(private: bool) -> None:
     """Single-pass fused UKS (polarized) optB86b-vdW + PW92 kernel."""
     t, ti8 = tensor_t(TILE), tensor_t(TILE, elem=i8())
     na, wna = noalias_attr(), writable_noalias_attr()
     args = [(t, na)] * 6 + [f64()] + [(t, wna)] * 5 + [(ti8, wna)]
 
     with emit_func(
-        "xc_fused_optb86b_pw92_pol_tile64",
-        args,
-        [t] * 5 + [ti8],
-        pattern="mem_producer_consumer" if is_gpu else "mem_staged",
+        "xc_fused_optb86b_pw92_pol_tile64", args, [t] * 5 + [ti8], pattern="mem_staged", private=private,
     ) as (entry, a):
         b = ScalarMathBuilder(ConstPool(entry))
         drho_cut = a[6]
@@ -747,7 +734,7 @@ def _emit_xc_fused_optb86b_pw92_pol_tile(is_gpu: bool = False) -> None:
             vca, vcb = pw92_pol_potentials(b, sp)
             return [b.mul(sp.ec, sp.r), vca, vcb, sp.ra13, sp.rb13]
 
-        def _stage3_optb86b(ra, rb, saa, sbb, nda, ndb, ra13, rb13, oe0, ovxa, ovxb, _ofa, _ofb, _oe):
+        def _stage3_optb86b(ra, rb, saa, sbb, nda, ndb, ra13, rb13, oe0, ovxa, ovxb, _oe0, _ovxa, _ovxb, _ofa, _ofb, _oe):
             exa, vxa_x, vsa, oka = optb86b_exchange_channel(b, ra, ra13, saa)
             exb, vxb_x, vsb, okb = optb86b_exchange_channel(b, rb, rb13, sbb)
             e0 = b.add(oe0, b.add(exa, exb))
@@ -760,36 +747,24 @@ def _emit_xc_fused_optb86b_pw92_pol_tile(is_gpu: bool = False) -> None:
             edge = b.select(arith.AndIOp(oka, okb).result, b.ic(0, "i8"), b.ic(1, "i8"))
             return [e0, vxa, vxb, fa, fb, edge]
 
-        if is_gpu:
-            def _fused_gpu(ra, rb, saa, sbb, nda, ndb, _oe0, _ovxa, _ovxb, _ofa, _ofb, _oe):
-                s1_vals = _stage1_pw_ch(ra, rb)
-                ec_r, vca, vcb, ra13, rb13 = _stage2_pw_spin(ra, rb, *s1_vals)
-                return _stage3_optb86b(ra, rb, saa, sbb, nda, ndb, ra13, rb13, ec_r, vca, vcb, _ofa, _ofb, _oe)
+        def _scratch(k: int) -> list:
+            return [tensor.EmptyOp([TILE], f64()).result for _ in range(k)]
 
-            func.ReturnOp(emit_generic_1d(list(a[:6]), list(a[7:]), _fused_gpu, role="mem_consumer"))
-        else:
-            s1_init = [tensor.EmptyOp([TILE], f64()).result for _ in range(7)]
-            s1_res = emit_generic_1d([a[0], a[1]], s1_init, _stage1_pw_ch, role="mem_stage")
-            ra13_init = tensor.EmptyOp([TILE], f64()).result
-            rb13_init = tensor.EmptyOp([TILE], f64()).result
-            s2_res = emit_generic_1d(
-                [a[0], a[1]] + list(s1_res),
-                [a[7], a[8], a[9], ra13_init, rb13_init],
-                _stage2_pw_spin,
-                role="mem_stage",
-            )
-            func.ReturnOp(
-                emit_generic_1d(
-                    list(a[:6]) + [s2_res[3], s2_res[4]],
-                    [s2_res[0], s2_res[1], s2_res[2], a[10], a[11], a[12]],
-                    _stage3_optb86b,
-                    role="mem_consumer",
-                )
-            )
+        s1_res = emit_generic_1d([a[0], a[1]], _scratch(7), _stage1_pw_ch, role="mem_stage")
+        s2_res = emit_generic_1d([a[0], a[1], *s1_res], _scratch(5), _stage2_pw_spin, role="mem_stage")
+        func.ReturnOp(emit_generic_1d(
+            list(a[:6]) + [s2_res[3], s2_res[4], s2_res[0], s2_res[1], s2_res[2]], list(a[7:]), _stage3_optb86b, role="mem_consumer"
+        ))
 
 
-def _emit_cpu_dynamic_libxc_wrappers() -> None:
+def _opaque_f64_constraint(target: Optional[TargetSpec]) -> str:
+    """Register-class constraint for a 0-instruction ``llvm.inline_asm`` value barrier (CPU only)."""
+    return "=w,0" if target is not None and target.triple.startswith("aarch64") else "=x,0"
+
+
+def _emit_cpu_dynamic_libxc_wrappers(target: Optional[TargetSpec] = None) -> None:
     """Dynamic-length CPU LibXC fast-path & fused optB86b+PW92 wrappers."""
+    opaque_constraint = _opaque_f64_constraint(target)
     m, mi8 = memref_t(GRID_MAX_1D), memref_t(GRID_MAX_1D, elem=i8())
     m64, m64_i8 = memref_t(TILE), memref_t(TILE, elem=i8())
     na, wna = noalias_attr(), writable_noalias_attr()
@@ -981,15 +956,19 @@ def _emit_cpu_dynamic_libxc_wrappers() -> None:
         c0, c1, i0_8, z0, f1, f_eps = c_index(0), c_index(1), c_int(0, i8()), c_f64(0.0), c_f64(1.0), c_f64(2.220446049250313e-12)
         exp_mask = c_int(0x7FF0000000000000, i64())
         f_rlo, f_rhi, f_slo, f_shi, f_b = c_f64(1e-15), c_f64(1e50), c_f64(1e-38), c_f64(1e60), c_f64(1e-2)
+        def _masked_opaque(x: ir.Value, keep: ir.Value) -> ir.Value:
+            # x if keep else +0.0, via an i64 bitmask hidden behind an empty inline-asm barrier:
+            # InstCombine would otherwise fold select(c,a,0)+select(c,b,0) -> select(c,a+b,0) and
+            # speculate (+Inf)+(-Inf), raising FE_INVALID on the very lanes the mask discards.
+            bits = arith.AndIOp(arith.BitcastOp(i64(), x).result, keep).result
+            return llvm.inline_asm(f64(), [arith.BitcastOp(f64(), bits).result], "", opaque_constraint)
+
         def _safe_tot_grad(j):
             for ga, gb, dst in ((dra_x, drb_x, tot_x), (dra_y, drb_y, tot_y), (dra_z, drb_z, tot_z)):
                 av, bv = memref.LoadOp(ga, [j]).result, memref.LoadOp(gb, [j]).result
                 fin_g = arith.AndIOp(_is_finite(av, exp_mask), _is_finite(bv, exp_mask)).result
-                memref.StoreOp(
-                    arith.AddFOp(arith.SelectOp(fin_g, av, z0).result, arith.SelectOp(fin_g, bv, z0).result).result,
-                    dst,
-                    [j],
-                )
+                keep = arith.ExtSIOp(i64(), fin_g).result
+                memref.StoreOp(arith.AddFOp(_masked_opaque(av, keep), _masked_opaque(bv, keep)).result, dst, [j])
         emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, want_tot, c_int(0, i32())).result, [], lambda: emit_for(c0, n, c1, [], _safe_tot_grad))
         ra_s, rb_s, saa_s, sbb_s, nda_s, ndb_s, fa_b, fb_b = [memref.AllocaOp(m64, [], []).result for _ in range(8)]
         e64 = memref.AllocaOp(m64_i8, [], []).result
@@ -1039,15 +1018,13 @@ def _emit_cpu_dynamic_libxc_wrappers() -> None:
 
 
 def build_xc_libxc_kernels(target: Optional[TargetSpec] = None) -> None:
-    is_gpu = target is not None and target.kind == "gpu"
-    _emit_xc_lda_c_pw_pol_tile(is_gpu)
-    _emit_xc_gga_x_optb86b_pol_tile()
-    _emit_xc_lda_c_pw_unpol_tile()
-    _emit_xc_gga_x_optb86b_unpol_tile()
-    _emit_xc_fused_optb86b_pw92_unpol_tile()
-    _emit_xc_fused_optb86b_pw92_pol_tile(is_gpu)
-    if not is_gpu:
-        _emit_cpu_dynamic_libxc_wrappers()
+    is_cpu = target is None or target.kind == "cpu"
+    for emit in (_emit_xc_lda_c_pw_pol_tile, _emit_xc_gga_x_optb86b_pol_tile, _emit_xc_lda_c_pw_unpol_tile,
+                 _emit_xc_gga_x_optb86b_unpol_tile, _emit_xc_fused_optb86b_pw92_unpol_tile,
+                 _emit_xc_fused_optb86b_pw92_pol_tile):
+        emit(private=is_cpu)
+    if is_cpu:
+        _emit_cpu_dynamic_libxc_wrappers(target)
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"xc_gga_kernels": build_xc_gga_kernels, "xc_libxc_kernels": build_xc_libxc_kernels}

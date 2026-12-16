@@ -4,11 +4,11 @@
 /*  113-bit IEEE binary128 (`__float128` / libquadmath) mathematical formulas */
 /*  and central finite-difference energy-derivative consistency across normal */
 /*  and numerically challenging scientific regimes:                           */
-/*    1. PBE RKS (`xc_pbe_lda_{d0,d1}_tile64`): low-rho, large/huge-y, small-t*/
-/*    2. PBE UKS (`xc_pbe_lsd_{d0,d1}_tile64`): weak-chi, high-chi, EPS_CLAMP */
-/*    3. vdW-DF (`vdw_q0_tile64` + `cp2k_mlir_vdw_q0`): epsr edge, sat, FD    */
-/*    4. LibXC PW92 (`xc_lda_c_pw_pol_tile64`): large rs, weak/high spin, FD  */
-/*    5. OT Taylor (`ot_p2m_b_row_tile64`) & Core PPL (`core_ppl_aux_tile8`)  */
+/*    1. PBE RKS (`xc_pbe_lda_{d0,d1}`): low-rho, large/huge-y, small-t       */
+/*    2. PBE UKS (`xc_pbe_lsd_{d0,d1}`): weak-chi, high-chi, EPS_CLAMP        */
+/*    3. vdW-DF (`cp2k_mlir_vdw_q0`): epsr edge, sat, FD                      */
+/*    4. LibXC PW92 (`xc_lda_c_pw_pol_dyn`): large rs, weak spin, FD          */
+/*    5. OT Taylor (`ot_p2m_b_row`) & Core PPL (`core_ppl_aux_tile8`)         */
 /*----------------------------------------------------------------------------*/
 #include "cp2k_mlir_kernels_abi.h"
 #include "cp2k_mlir_vdw.h"
@@ -75,7 +75,7 @@ std::pair<__float128, __float128> pw92_channel_q(__float128 rs, int idx,
 }
 
 // ---------------------------------------------------------------------------
-// 1. PBE RKS (`xc_pbe_lda_d1_tile64` & `xc_pbe_lda_d0_tile64`)
+// 1. PBE RKS (`xc_pbe_lda_d1` & `xc_pbe_lda_d0`)
 // ---------------------------------------------------------------------------
 struct PbeLdaQ {
   __float128 e0, er, end, end_mag;
@@ -176,10 +176,10 @@ void test_pbe_rks_quad_and_fd() {
     for (const auto &sc : scales) {
       const bool is_pure = (sc[0] == 0.0 || sc[1] == 0.0);
       alignas(64) double e0[64] = {}, er[64] = {}, end[64] = {}, e0_d0[64] = {};
-      xc_pbe_lda_d1_tile64(rho, nd, eps_rho, p.kappa, p.beta, p.mu, sc[0],
-                           sc[1], e0, er, end);
-      xc_pbe_lda_d0_tile64(rho, nd, eps_rho, p.kappa, p.beta, p.mu, sc[0],
-                           sc[1], e0_d0);
+      xc_pbe_lda_d1(64, 1, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1], rho,
+                    nd, e0, er, end);
+      xc_pbe_lda_d0(64, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1], rho, nd,
+                    e0_d0);
       for (int i = 0; i < 64; ++i) {
         const PbeLdaQ q =
             pbe_lda_quad(rho[i], nd[i], p.kappa, p.beta, p.mu, sc[0], sc[1]);
@@ -216,14 +216,14 @@ void test_pbe_rks_quad_and_fd() {
           alignas(64) double r0[64], n0[64];
           std::fill_n(r0, 64, rho[i]);
           std::fill_n(n0, 64, nd[i]);
-          xc_pbe_lda_d0_tile64(rp, n0, eps_rho, p.kappa, p.beta, p.mu, sc[0],
-                               sc[1], ep);
-          xc_pbe_lda_d0_tile64(rm, n0, eps_rho, p.kappa, p.beta, p.mu, sc[0],
-                               sc[1], em);
-          xc_pbe_lda_d0_tile64(r0, np, eps_rho, p.kappa, p.beta, p.mu, sc[0],
-                               sc[1], epn);
-          xc_pbe_lda_d0_tile64(r0, nm, eps_rho, p.kappa, p.beta, p.mu, sc[0],
-                               sc[1], emn);
+          xc_pbe_lda_d0(64, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1], rp,
+                        n0, ep);
+          xc_pbe_lda_d0(64, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1], rm,
+                        n0, em);
+          xc_pbe_lda_d0(64, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1], r0,
+                        np, epn);
+          xc_pbe_lda_d0(64, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1], r0,
+                        nm, emn);
           const double fd_r = (ep[0] - em[0]) / (2.0 * hr);
           const double fd_n = (epn[0] - emn[0]) / (2.0 * hn);
           if (std::abs(2.0 * hr * er[i]) > 1.0e-8 * std::abs(e0[i])) {
@@ -247,7 +247,7 @@ void test_pbe_rks_quad_and_fd() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. PBE UKS (`xc_pbe_lsd_d1_tile64` & `xc_pbe_lsd_d0_tile64`)
+// 2. PBE UKS (`xc_pbe_lsd_d1` & `xc_pbe_lsd_d0`)
 // ---------------------------------------------------------------------------
 struct PbeLsdQ {
   __float128 e0, era, erb, endr, endra, endrb;
@@ -414,11 +414,10 @@ void test_pbe_uks_quad_and_fd() {
       alignas(64) double e0[64] = {}, era[64] = {}, erb[64] = {};
       alignas(64) double endr[64] = {}, endra[64] = {}, endrb[64] = {},
                          e0_d0[64] = {};
-      xc_pbe_lsd_d1_tile64(ra, rb, ndt, nda, ndb, eps_rho, p.kappa, p.beta,
-                           p.mu, sc[0], sc[1], e0, era, erb, endr, endra,
-                           endrb);
-      xc_pbe_lsd_d0_tile64(ra, rb, ndt, nda, ndb, eps_rho, p.kappa, p.beta,
-                           p.mu, sc[0], sc[1], e0_d0);
+      xc_pbe_lsd_d1(64, 1, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1], ra, rb,
+                    ndt, nda, ndb, e0, era, erb, endr, endra, endrb);
+      xc_pbe_lsd_d0(64, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1], ra, rb,
+                    ndt, nda, ndb, e0_d0);
 
       // Verify physical regularization floor invariance: rb=0 gives identical
       // output to rb=EPS_CLAMP
@@ -448,8 +447,8 @@ void test_pbe_uks_quad_and_fd() {
             std::fill_n(t1, 64, xt);
             std::fill_n(na1, 64, xna);
             std::fill_n(nb1, 64, xnb);
-            xc_pbe_lsd_d0_tile64(a1, b1, t1, na1, nb1, eps_rho, p.kappa, p.beta,
-                                 p.mu, sc[0], sc[1], out);
+            xc_pbe_lsd_d0(64, eps_rho, p.kappa, p.beta, p.mu, sc[0], sc[1], a1,
+                          b1, t1, na1, nb1, out);
             return out[0];
           };
           const double ha = ra[i] * 1.0e-6;
@@ -493,7 +492,7 @@ void test_pbe_uks_quad_and_fd() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. vdW-DF (`cp2k_mlir_vdw_q0` = `vdw_q0_tile64` + scalar fallback)
+// 3. vdW-DF (`cp2k_mlir_vdw_q0` = `vdw_q0_dyn` + scalar fallback)
 // ---------------------------------------------------------------------------
 struct VdwQ {
   __float128 q0, dr, dg;
@@ -637,8 +636,25 @@ void test_vdw_q0_quad_and_fd() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. LibXC PW92 (`xc_lda_c_pw_pol_tile64`, preserving LibXC fz20 = 1.709921)
+// 4. LibXC PW92 (`xc_lda_c_pw_pol_dyn`, preserving LibXC fz20 = 1.709921)
 // ---------------------------------------------------------------------------
+// Spin-split wrapper over the interleaved public ABI; `edge[i] != 0` marks
+// points the fast path hands back to LibXC (outputs there are not checked),
+// which includes every point of a partial (`n % 64`) tail.
+void pw92_pol_dyn(int n, const double *ra, const double *rb, double *zk,
+                  double *va, double *vb, int8_t *edge) {
+  std::vector<double> rho(2 * static_cast<size_t>(n)), vrho(rho.size());
+  for (int i = 0; i < n; ++i) {
+    rho[2 * i] = ra[i];
+    rho[2 * i + 1] = rb[i];
+  }
+  xc_lda_c_pw_pol_dyn(n, rho.data(), zk, vrho.data(), edge);
+  for (int i = 0; i < n; ++i) {
+    va[i] = vrho[2 * i];
+    vb[i] = vrho[2 * i + 1];
+  }
+}
+
 void test_libxc_pw92_quad_and_fd() {
   struct Case {
     double ra, rb;
@@ -650,11 +666,13 @@ void test_libxc_pw92_quad_and_fd() {
       {1.0e-10, 1.0e-10, true},           // large rs (~1060)
       {1.0e-10, 2.0e-11, true},           // large rs + spin polarized
       {0.1 + 1.0e-9, 0.1 - 1.0e-9, true}, // weak spin (|chi|=1e-8)
-      {0.5, 1.0e-11, false}, // high spin polarization (1-|chi|~4e-11)
-      {1.0e-11, 0.5, false}, // mirrored high spin
+      {0.5, 1.0e-11, false}, // high spin polarization -> LibXC edge lane
+      {1.0e-11, 0.5, false}, // mirrored high spin -> LibXC edge lane
   };
+  constexpr int nfast = 5; // leading cases that must take the fast path
   constexpr int ncases = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
   alignas(64) double ra[64], rb[64], zk[64], va[64], vb[64];
+  alignas(64) int8_t edge[64];
   for (int i = 0; i < 64; ++i) {
     if (i < ncases) {
       ra[i] = cases[i].ra;
@@ -668,13 +686,20 @@ void test_libxc_pw92_quad_and_fd() {
       rb[i] = rtot * (1.0 - pol);
     }
   }
-  xc_lda_c_pw_pol_tile64(ra, rb, zk, va, vb);
+  pw92_pol_dyn(64, ra, rb, zk, va, vb, edge);
 
   const __float128 PI = M_PIq, CBRT2 = cbrtq(2.0Q),
                    C_RS = cbrtq(3.0Q / (4.0Q * PI));
   const __float128 fden = 2.0Q * CBRT2 - 2.0Q, inv_fz20 = 1.0Q / 1.709921Q;
   double max_rel = 0.0, max_fd = 0.0;
+  int n_fast = 0;
   for (int i = 0; i < 64; ++i) {
+    if (edge[i] != 0) {
+      if (i < nfast)
+        fail_msg("LibXC PW92 fast path rejected a regular test point");
+      continue;
+    }
+    ++n_fast;
     const __float128 a_r = ra[i], b_r = rb[i], r = a_r + b_r,
                      chi = (a_r - b_r) / r;
     const __float128 rs = C_RS / cbrtq(r);
@@ -708,10 +733,14 @@ void test_libxc_pw92_quad_and_fd() {
 
     if (i < ncases && cases[i].fd_ok) {
       auto eval_rzk = [](double xa, double xb) {
+        // One full 64-point tile: the `n % 64` tail is always a LibXC edge.
         alignas(64) double a1[64], b1[64], z1[64], va1[64], vb1[64];
+        alignas(64) int8_t e1[64];
         std::fill_n(a1, 64, xa);
         std::fill_n(b1, 64, xb);
-        xc_lda_c_pw_pol_tile64(a1, b1, z1, va1, vb1);
+        pw92_pol_dyn(64, a1, b1, z1, va1, vb1, e1);
+        if (e1[0] != 0)
+          fail_msg("LibXC PW92 FD probe fell off the fast path");
         return (xa + xb) * z1[0];
       };
       const double ha = ra[i] * 1.0e-6, hb = rb[i] * 1.0e-6;
@@ -725,20 +754,20 @@ void test_libxc_pw92_quad_and_fd() {
       max_fd = std::max(max_fd, fd_rel(vb[i], fd_vb));
     }
   }
-  std::printf("PASS [4/5]: LibXC PW92 (`xc_lda_c_pw_pol_tile64`) vs 113-bit "
-              "quad: max_rel=%.2e, max_FD=%.2e\n",
-              max_rel, max_fd);
-  if (max_rel > 5.0e-15 || max_fd > 5.0e-8) {
+  std::printf("PASS [4/5]: LibXC PW92 (`xc_lda_c_pw_pol_dyn`, %d fast-path "
+              "pts) vs 113-bit quad: max_rel=%.2e, max_FD=%.2e\n",
+              n_fast, max_rel, max_fd);
+  if (n_fast < 32 || max_rel > 5.0e-15 || max_fd > 5.0e-8) {
     fail_msg(
         "LibXC PW92 quad-precision or FD consistency check exceeded tolerance");
   }
 }
 
 // ---------------------------------------------------------------------------
-// 5. OT `ot_p2m_b_row_tile64` & Core `core_ppl_aux_tile8` vs 113-bit quad
+// 5. OT `ot_p2m_b_row` & Core `core_ppl_aux_tile8` vs 113-bit quad
 // ---------------------------------------------------------------------------
 void test_ot_and_core_quad() {
-  // 5a. OT `ot_p2m_b_row_tile64` across all 3 branches (small, close, normal)
+  // 5a. OT `ot_p2m_b_row` across all 3 branches (small, close, normal)
   alignas(64) double sj[64], sinc_j[64], sh_j[64], ch_j[64], cb[64], sb[64];
   const double si_cases[] = {0.0, 1.0e-7, 0.25, 0.75, 2.3};
   for (int j = 0; j < 64; ++j) {
@@ -757,8 +786,8 @@ void test_ot_and_core_quad() {
   double max_ot = 0.0;
   for (double si : si_cases) {
     const double sinc_i = (si == 0.0) ? 1.0 : std::sin(si) / si;
-    ot_p2m_b_row_tile64(si, sinc_i, std::sin(0.5 * si), std::cos(0.5 * si), sj,
-                        sinc_j, sh_j, ch_j, cb, sb);
+    ot_p2m_b_row(64, si, sinc_i, std::sin(0.5 * si), std::cos(0.5 * si), sj,
+                 sinc_j, sh_j, ch_j, cb, sb);
     for (int j = 0; j < 64; ++j) {
       const __float128 a = 0.5Q * (static_cast<__float128>(si) + sj[j]);
       const __float128 b = 0.5Q * fabsq(static_cast<__float128>(si) - sj[j]);
@@ -813,7 +842,7 @@ void test_ot_and_core_quad() {
     max_core = std::max(max_core, true_rel_q(ff[i], fq));
     max_core = std::max(max_core, true_rel_q(cc[i], cc_ref));
   }
-  std::printf("PASS [5/5]: OT `ot_p2m_b_row_tile64` (max_rel=%.2e) & Core "
+  std::printf("PASS [5/5]: OT `ot_p2m_b_row` (max_rel=%.2e) & Core "
               "`core_ppl_aux_tile8` (max_rel=%.2e) vs 113-bit quad\n",
               max_ot, max_core);
   if (max_ot > 5.0e-15 || max_core > 2.0e-15) {

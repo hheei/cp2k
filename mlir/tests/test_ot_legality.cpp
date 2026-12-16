@@ -381,7 +381,7 @@ int main(int argc, char **argv) {
   int failures = 0;
 
   /* ---------------------------------------------------------------------- */
-  /* Test 1: MLIR Zero-libm ot_p2m_b_row_tile64 across all branches + tail  */
+  /* Test 1: MLIR Zero-libm ot_p2m_b_row across all branches + tail         */
   /* ---------------------------------------------------------------------- */
   {
     const int k = 73; /* non-multiple of 64 to stress tail */
