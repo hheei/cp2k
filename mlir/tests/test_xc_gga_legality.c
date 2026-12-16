@@ -8,12 +8,14 @@
 /*    - G-space ig_mul_ortho (dir0 in {0,1,2}, accum={0,1}, Nyquist zeroing,  */
 /*      NaN-poison overwrite verification)                                    */
 /*----------------------------------------------------------------------------*/
+#include "cp2k_mlir_kernels_abi.h"
 #include "cp2k_xc_c_api.h"
 
 #ifdef HAVE_LIBXC
 #include <xc.h>
 #endif
 
+#include <fenv.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1018,7 +1020,7 @@ static void test_xc_vdw_fuse_kernels(void) {
     }
     cp2k_mlir_xc_vdw_rks_fxc(n, cut, nt, fout);
     cp2k_mlir_xc_vdw_uks_flux(n, cut, da, na, db, nb, ax, ay, az, bx, by, bz);
-    cp2k_mlir_xc_vdw_fma_plane(n, hpot, drho, ax, fma_out);
+    xc_vdw_fma_plane(n, hpot, drho, ax, fma_out);
     for (int64_t i = 0; i < n; ++i) {
       const double ft_ref = dt[i] / ((nt[i] > cut) ? nt[i] : cut);
       const double fa_ref = da[i] / ((na[i] > cut) ? na[i] : cut);
@@ -1076,6 +1078,31 @@ static void test_xc_vdw_fuse_kernels(void) {
   if (max_err > 1e-14) {
     fprintf(stderr, "FAIL [xc_vdw_fuse]: max_rel=%.3e > 1e-14\n", max_err);
     exit(1);
+  }
+  /* Verify Inf/NaN in xc_fused_optb86b_pw92_pol_dyn raises zero FE_INVALID. */
+  {
+    double ra[64], rb[64], ax[64], ay[64], az[64], bx[64], by[64], bz[64];
+    double vxa[64], vxb[64], e0[64];
+    int8_t edge[64];
+    for (int i = 0; i < 64; ++i) {
+      ra[i] = rb[i] = 0.0;
+      ax[i] = ay[i] = az[i] = bx[i] = by[i] = bz[i] = 0.0;
+    }
+    ra[0] = INFINITY;
+    rb[1] = -INFINITY;
+    ax[2] = INFINITY;
+    bx[3] = NAN;
+    feclearexcept(FE_ALL_EXCEPT);
+    int32_t any_e = xc_fused_optb86b_pw92_pol_dyn(
+        64, 1e-10, 1e-10, ra, rb, ax, ay, az, bx, by, bz, vxa, vxb, 0, NULL,
+        NULL, NULL, e0, edge);
+    int inv = fetestexcept(FE_INVALID);
+    if (inv != 0 || any_e == 0 || !edge[0] || !edge[1] || !edge[2] || !edge[3]) {
+      fprintf(stderr,
+              "FAIL [xc_fused_pol FE_INVALID]: inv=%d any_e=%d edges=%d%d%d%d\n",
+              inv, any_e, edge[0], edge[1], edge[2], edge[3]);
+      exit(1);
+    }
   }
   printf("PASS XC-vdW fused flux MLIR kernels (%d sizes, max_rel=%.3e)\n", ns,
          max_err);

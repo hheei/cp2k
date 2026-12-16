@@ -594,8 +594,8 @@ def to_tensor_restrict(sv: ir.Value, *, writable: bool = False) -> ir.Value:
 
 
 def materialize_in_dest(t_val: ir.Value, dst_memref: ir.Value) -> None:
-    """Write a tensor result back into a `restrict writable` memref in-place."""
-    bufferization.MaterializeInDestinationOp(None, t_val, dst_memref, restrict=True, writable=True)
+    """Write a tensor result back into a `writable` memref in-place (no duplicate `restrict`)."""
+    bufferization.MaterializeInDestinationOp(None, t_val, dst_memref, writable=True)
 
 
 def call_tile64(

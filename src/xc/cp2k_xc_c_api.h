@@ -23,9 +23,6 @@ void cp2k_mlir_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
                                const double *na, const double *db,
                                const double *nb, double *ax, double *ay,
                                double *az, double *bx, double *by, double *bz);
-void cp2k_mlir_xc_vdw_fma_plane(int64_t n, const double *hpot,
-                                const double *drho, const double *flux,
-                                double *out);
 
 /* Pre-LibXC UKS: fused norm_drhoa, norm_drhob, optional norm_drho, optional
  * drho_tot. */

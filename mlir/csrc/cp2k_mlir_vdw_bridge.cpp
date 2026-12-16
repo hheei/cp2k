@@ -14,6 +14,7 @@
 #include "cp2k_mlir_kernels_abi.h"
 #include "cp2k_mlir_vdw.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -287,24 +288,37 @@ int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
       static_cast<size_t>(nray_alloc) * static_cast<size_t>(nx) * 2U;
   const size_t k_plane = static_cast<size_t>(kPilotNqs) * kPilotNqs;
 
+  const size_t pair_elems =
+      (l_half > 0) ? (static_cast<size_t>(l_half) * 4U * kPilotNqs) : 80U;
+  const int nthr = std::max(cp2k::hpc::omp_max_threads(), 1);
+  const size_t nthr_u = static_cast<size_t>(nthr);
+  if (pair_elems > (SIZE_MAX / sizeof(double)) / nthr_u)
+    return 3;
+  const size_t total_pair_elems = nthr_u * pair_elems;
+  cp2k::hpc::AlignedBuf<double> pair_in_all(cp2k::hpc::MemTag::VdwWorkspace),
+      pair_out_all(cp2k::hpc::MemTag::VdwWorkspace);
+  if (!pair_in_all.allocate(total_pair_elems))
+    return 3;
+  if (!energy_only && !pair_out_all.allocate(total_pair_elems))
+    return 3;
+
   double e_acc = 0.0;
   int32_t err_flag = 0;
 
 #if defined(_OPENMP)
-#pragma omp parallel default(none)                                             \
+#pragma omp parallel default(none) num_threads(nthr)                           \
     shared(nx, ny, nz_h, nray_loc, ray_off_loc, nr_points, dk, inv_dk, dk2_6,  \
                nr_points_dk, b2_0, b2_1, b2_2, inv_N, energy_only, kernel,     \
                d2phi_dk2, thetas_h_ri, even_nx, even_nz, l_half, ny_half,      \
-               nz_half, nx_half, ch_stride, k_plane) reduction(+ : e_acc)      \
-    reduction(| : err_flag)
+               nz_half, nx_half, ch_stride, k_plane, pair_elems, pair_in_all,  \
+               pair_out_all) reduction(+ : e_acc) reduction(| : err_flag)
 #endif
   {
-    const size_t pair_elems =
-        (l_half > 0) ? (static_cast<size_t>(l_half) * 4U * kPilotNqs) : 80U;
-    cp2k::hpc::AlignedBuf<double> pair_in(cp2k::hpc::MemTag::VdwWorkspace),
-        pair_out(cp2k::hpc::MemTag::VdwWorkspace);
-    const bool ok_in = pair_in.allocate(pair_elems);
-    const bool ok_out = energy_only ? true : pair_out.allocate(pair_elems);
+    const int tid = cp2k::hpc::omp_thread_num();
+    double *pair_in = pair_in_all.data() + static_cast<size_t>(tid) * pair_elems;
+    double *pair_out =
+        energy_only ? nullptr
+                    : (pair_out_all.data() + static_cast<size_t>(tid) * pair_elems);
 
     alignas(64) int64_t k_idx[kPilotBatch];
     alignas(64) double Av[kPilotBatch], Bv[kPilotBatch], Cv[kPilotBatch],
@@ -312,98 +326,92 @@ int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
     alignas(64) double t0_in[2 * kPilotNqs], t0_out[2 * kPilotNqs];
     alignas(64) double tnyq_in[2 * kPilotNqs], tnyq_out[2 * kPilotNqs];
 
-    if (!ok_in || !ok_out) {
-      err_flag |= 3;
-    } else {
-      int32_t local_err = 0;
+    int32_t local_err = 0;
 #if defined(_OPENMP)
 #pragma omp for schedule(static)
 #endif
-      for (int64_t iray = 0; iray < nray_loc; ++iray) {
-        if (local_err != 0)
-          continue;
+    for (int64_t iray = 0; iray < nray_loc; ++iray) {
+      if (local_err != 0)
+        continue;
 
-        double g2_yz = 0.0, w = 1.0;
-        compute_ray_yz(ray_off_loc + iray, ny, ny_half, nz_h, nz_half, even_nz,
-                       b2_1, b2_2, g2_yz, w);
-        const size_t ray_off =
-            static_cast<size_t>(iray) * static_cast<size_t>(nx) * 2U;
-        pack_ray_outer(thetas_h_ri, ch_stride, ray_off, nx, l_half, even_nx,
-                       nx_half, t0_in, pair_in.data(), tnyq_in);
+      double g2_yz = 0.0, w = 1.0;
+      compute_ray_yz(ray_off_loc + iray, ny, ny_half, nz_h, nz_half, even_nz,
+                     b2_1, b2_2, g2_yz, w);
+      const size_t ray_off =
+          static_cast<size_t>(iray) * static_cast<size_t>(nx) * 2U;
+      pack_ray_outer(thetas_h_ri, ch_stride, ray_off, nx, l_half, even_nx,
+                     nx_half, t0_in, pair_in, tnyq_in);
 
-        double e_ray = 0.0, A = 0.0, B = 0.0, C = 0.0, D = 0.0;
-        int64_t k_i = 0;
+      double e_ray = 0.0, A = 0.0, B = 0.0, C = 0.0, D = 0.0;
+      int64_t k_i = 0;
 
-        /* 1. Mode l = 0 */
-        local_err =
-            compute_spline_weights(std::sqrt(g2_yz), dk, inv_dk, dk2_6,
-                                   nr_points_dk, nr_points, k_i, A, B, C, D);
-        if (local_err != 0)
-          continue;
-        {
-          const double *K0 = kernel + static_cast<size_t>(k_i) * k_plane;
-          const double *D0 = d2phi_dk2 + static_cast<size_t>(k_i) * k_plane;
-          e_ray += (!energy_only)
-                       ? vdw_kernel_b1_full(K0, K0 + k_plane, D0, D0 + k_plane,
-                                            t0_in, t0_out, A, B, C, D, inv_N)
-                       : vdw_kernel_b1_eo(K0, K0 + k_plane, D0, D0 + k_plane,
-                                          t0_in, A, B, C, D);
-        }
+      /* 1. Mode l = 0 */
+      local_err =
+          compute_spline_weights(std::sqrt(g2_yz), dk, inv_dk, dk2_6,
+                                 nr_points_dk, nr_points, k_i, A, B, C, D);
+      if (local_err != 0)
+        continue;
+      {
+        const double *K0 = kernel + static_cast<size_t>(k_i) * k_plane;
+        const double *D0 = d2phi_dk2 + static_cast<size_t>(k_i) * k_plane;
+        e_ray += (!energy_only)
+                     ? vdw_kernel_b1_full(K0, K0 + k_plane, D0, D0 + k_plane,
+                                          t0_in, t0_out, A, B, C, D, inv_N)
+                     : vdw_kernel_b1_eo(K0, K0 + k_plane, D0, D0 + k_plane,
+                                        t0_in, A, B, C, D);
+      }
 
-        /* 2. Paired modes l = 1..l_half */
-        for (int64_t l0 = 1; l0 <= l_half; l0 += kPilotBatch) {
-          const int64_t nb =
-              (l_half - l0 + 1 < kPilotBatch) ? (l_half - l0 + 1) : kPilotBatch;
-          for (int64_t m = 0; m < nb; ++m) {
-            const double ld = static_cast<double>(l0 + m);
-            local_err = compute_spline_weights(
-                std::sqrt(ld * ld * b2_0 + g2_yz), dk, inv_dk, dk2_6,
-                nr_points_dk, nr_points, k_idx[m], Av[m], Bv[m], Cv[m], Dv[m]);
-            if (local_err != 0)
-              break;
-          }
+      /* 2. Paired modes l = 1..l_half */
+      for (int64_t l0 = 1; l0 <= l_half; l0 += kPilotBatch) {
+        const int64_t nb =
+            (l_half - l0 + 1 < kPilotBatch) ? (l_half - l0 + 1) : kPilotBatch;
+        for (int64_t m = 0; m < nb; ++m) {
+          const double ld = static_cast<double>(l0 + m);
+          local_err = compute_spline_weights(
+              std::sqrt(ld * ld * b2_0 + g2_yz), dk, inv_dk, dk2_6,
+              nr_points_dk, nr_points, k_idx[m], Av[m], Bv[m], Cv[m], Dv[m]);
           if (local_err != 0)
             break;
-          const size_t batch_off =
-              static_cast<size_t>(l0 - 1) * (4U * kPilotNqs);
-          e_ray +=
-              (!energy_only)
-                  ? vdw_batch_b2_full(kernel, d2phi_dk2, k_idx, Av, Bv, Cv, Dv,
-                                      pair_in.data() + batch_off,
-                                      pair_out.data() + batch_off, nb, inv_N)
-                  : vdw_batch_b2_eo(kernel, d2phi_dk2, k_idx, Av, Bv, Cv, Dv,
-                                    pair_in.data() + batch_off, nb);
         }
         if (local_err != 0)
-          continue;
-
-        /* 3. Even-nx Nyquist mode l = nx/2 */
-        if (even_nx) {
-          const double ld = static_cast<double>(nx_half);
-          local_err = compute_spline_weights(std::sqrt(ld * ld * b2_0 + g2_yz),
-                                             dk, inv_dk, dk2_6, nr_points_dk,
-                                             nr_points, k_i, A, B, C, D);
-          if (local_err != 0)
-            continue;
-          const double *K0 = kernel + static_cast<size_t>(k_i) * k_plane;
-          const double *D0 = d2phi_dk2 + static_cast<size_t>(k_i) * k_plane;
-          e_ray +=
-              (!energy_only)
-                  ? vdw_kernel_b1_full(K0, K0 + k_plane, D0, D0 + k_plane,
-                                       tnyq_in, tnyq_out, A, B, C, D, inv_N)
-                  : vdw_kernel_b1_eo(K0, K0 + k_plane, D0, D0 + k_plane,
-                                     tnyq_in, A, B, C, D);
-        }
-
-        e_acc += w * e_ray;
-
-        if (!energy_only) {
-          unpack_ray_outer(thetas_h_ri, ch_stride, ray_off, nx, l_half, even_nx,
-                           nx_half, t0_out, pair_out.data(), tnyq_out);
-        }
+          break;
+        const size_t batch_off =
+            static_cast<size_t>(l0 - 1) * (4U * kPilotNqs);
+        e_ray += (!energy_only)
+                     ? vdw_batch_b2_full(kernel, d2phi_dk2, k_idx, Av, Bv, Cv,
+                                         Dv, pair_in + batch_off,
+                                         pair_out + batch_off, nb, inv_N)
+                     : vdw_batch_b2_eo(kernel, d2phi_dk2, k_idx, Av, Bv, Cv, Dv,
+                                       pair_in + batch_off, nb);
       }
-      err_flag |= local_err;
+      if (local_err != 0)
+        continue;
+
+      /* 3. Even-nx Nyquist mode l = nx/2 */
+      if (even_nx) {
+        const double ld = static_cast<double>(nx_half);
+        local_err = compute_spline_weights(std::sqrt(ld * ld * b2_0 + g2_yz),
+                                           dk, inv_dk, dk2_6, nr_points_dk,
+                                           nr_points, k_i, A, B, C, D);
+        if (local_err != 0)
+          continue;
+        const double *K0 = kernel + static_cast<size_t>(k_i) * k_plane;
+        const double *D0 = d2phi_dk2 + static_cast<size_t>(k_i) * k_plane;
+        e_ray += (!energy_only)
+                     ? vdw_kernel_b1_full(K0, K0 + k_plane, D0, D0 + k_plane,
+                                          tnyq_in, tnyq_out, A, B, C, D, inv_N)
+                     : vdw_kernel_b1_eo(K0, K0 + k_plane, D0, D0 + k_plane,
+                                        tnyq_in, A, B, C, D);
+      }
+
+      e_acc += w * e_ray;
+
+      if (!energy_only) {
+        unpack_ray_outer(thetas_h_ri, ch_stride, ray_off, nx, l_half, even_nx,
+                         nx_half, t0_out, pair_out, tnyq_out);
+      }
     }
+    err_flag |= local_err;
   }
 
   if (err_flag != 0)

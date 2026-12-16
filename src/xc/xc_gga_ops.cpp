@@ -21,6 +21,7 @@ namespace {
 
 constexpr int64_t kXcOmpMin = 2048;
 constexpr int64_t kEdgeChunk = 512;
+constexpr int64_t kMaxStridedChunk = 1LL << 28; /* 3 * chunk < GRID_MAX_1D (2^30) */
 
 template <class RunChunk, class RepairOne>
 inline void run_libxc_chunked(size_t np, RunChunk &&run_chunk,
@@ -64,13 +65,6 @@ void cp2k_mlir_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
   });
 }
 
-void cp2k_mlir_xc_vdw_fma_plane(int64_t n, const double *hpot,
-                                const double *drho, const double *flux,
-                                double *out) {
-  if (n > 0)
-    xc_vdw_fma_plane(n, hpot, drho, flux, out);
-}
-
 void cp2k_mlir_xc_grad_norm_lsd(int64_t n, int32_t has_nt, int32_t has_drho_tot,
                                 const double *ax, const double *ay,
                                 const double *az, const double *bx,
@@ -111,10 +105,13 @@ void cp2k_mlir_xc_post_div_pack_lsd(int64_t n, int32_t is_first,
   if (n <= 0)
     return;
   cp2k::hpc::parallel_range(n, kXcOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-    xc_post_div_pack_lsd(hi - lo, is_first, has_tot, drho_cutoff, da + lo,
-                         na + lo, db + lo, nb + lo, has_tot ? (dt + lo) : dt,
-                         has_tot ? (nt + lo) : nt, dra + lo, drb + lo,
-                         tmp_c + 2LL * lo);
+    for (int64_t off = lo; off < hi; off += kMaxStridedChunk) {
+      const int64_t len = (hi - off < kMaxStridedChunk) ? (hi - off) : kMaxStridedChunk;
+      xc_post_div_pack_lsd(len, is_first, has_tot, drho_cutoff, da + off,
+                           na + off, db + off, nb + off, has_tot ? (dt + off) : dt,
+                           has_tot ? (nt + off) : nt, dra + off, drb + off,
+                           tmp_c + 2LL * off);
+    }
   });
 }
 
@@ -136,8 +133,11 @@ void cp2k_mlir_xc_ig_mul_ortho(int64_t ng, int32_t dir0, double b_dir,
   if (ng <= 0)
     return;
   cp2k::hpc::parallel_range(ng, kXcOmpMin, 0, [&](int, int64_t lo, int64_t hi) {
-    xc_ig_mul_ortho(hi - lo, dir0, b_dir, nyq, g_hat + 3LL * lo,
-                    z_in + 2LL * lo, z_out + 2LL * lo, accum);
+    for (int64_t off = lo; off < hi; off += kMaxStridedChunk) {
+      const int64_t len = (hi - off < kMaxStridedChunk) ? (hi - off) : kMaxStridedChunk;
+      xc_ig_mul_ortho(len, dir0, b_dir, nyq, g_hat + 3LL * off,
+                      z_in + 2LL * off, z_out + 2LL * off, accum);
+    }
   });
 }
 

@@ -10,6 +10,7 @@ explicit cross-toolchain compatibility testing.
 """
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -45,11 +46,35 @@ def _read_cpuinfo_tokens(field_name: str) -> set[str]:
     return set()
 
 
+def _detect_sve_vl_bytes() -> int:
+    """Return active Linux AArch64 SVE vector length in bytes (0 if unavailable)."""
+    if sys.platform != "linux":
+        return 0
+    try:
+        libc = ctypes.CDLL(None)
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        libc.prctl.restype = ctypes.c_int
+        rc = libc.prctl(51, 0, 0, 0, 0)  # PR_SVE_GET_VL = 51
+        if rc >= 0:
+            return rc & 0xFFFF
+    except (OSError, AttributeError):
+        pass
+    proc_vl = Path("/proc/sys/abi/sve_default_vector_length")
+    if proc_vl.is_file():
+        try:
+            vl = int(proc_vl.read_text(encoding="utf-8", errors="ignore").strip())
+            if vl > 0:
+                return vl
+        except (OSError, ValueError):
+            pass
+    return 0
+
+
 def detect_host_target() -> str:
     """Detect the highest supported CP2K MLIR CPU target, falling back to portable ISA baselines.
 
     - x86_64: x86_avx512 -> x86_avx2 -> x86_generic (baseline x86-64 SSE2)
-    - aarch64/arm64: arm_sve (Linux with SVE) -> aarch64_neon (macOS/Apple Silicon & Linux NEON)
+    - aarch64/arm64: arm_sve (Linux with >=256-bit SVE) -> aarch64_neon (macOS/Apple Silicon & Linux NEON/128-bit SVE)
     """
     arch = platform.machine().lower()
     if arch in ("x86_64", "amd64"):
@@ -63,7 +88,7 @@ def detect_host_target() -> str:
         if sys.platform == "darwin":
             return "aarch64_neon"
         features = _read_cpuinfo_tokens("features")
-        if "sve" in features:
+        if "sve" in features and _detect_sve_vl_bytes() >= 32:
             return "arm_sve"
         return "aarch64_neon"
     raise RuntimeError(
@@ -93,6 +118,13 @@ def resolve_target_and_mcpu(target: str, mcpu: Optional[str]) -> Tuple[str, Opti
                 f"Cannot use --mcpu=native when cross-compiling for {eff_target} on {arch}; "
                 "leave CP2K_MLIR_MCPU empty for portable ISA or specify an explicit target CPU."
             )
+        if eff_target == "arm_sve" and sys.platform == "linux" and is_arm64:
+            vl_bytes = _detect_sve_vl_bytes()
+            if vl_bytes < 32:
+                raise RuntimeError(
+                    f"Target 'arm_sve' with --mcpu=native requires >=256-bit SVE (32 bytes), "
+                    f"but host SVE vector length is {vl_bytes} bytes; use CP2K_MLIR_TARGET=aarch64_neon."
+                )
         return eff_target, "native"
 
     return eff_target, raw_mcpu

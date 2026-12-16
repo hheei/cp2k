@@ -17,6 +17,8 @@ namespace cp2k::pw {
 
 namespace {
 
+constexpr int64_t kMaxStridedChunk = 1LL << 28; /* 3 * chunk < GRID_MAX_1D (2^30) */
+
 inline void add_vec_dp(const double *src, double *dst, int64_t n) noexcept {
   if (n > 0)
     linalg_add_inplace(n, src, dst);
@@ -30,8 +32,12 @@ void derive_gvec(int64_t ng, const double *g_vec, const double *z_in,
     return;
   cp2k::hpc::parallel_range(
       ng, 2048, 0, [&](int, int64_t lo, int64_t hi) {
-        pw_ray_ig_vec(hi - lo, g_vec + lo, z_in + 2LL * lo, alpha,
-                      z_out + 2LL * lo, accum);
+        for (int64_t off = lo; off < hi; off += kMaxStridedChunk) {
+          const int64_t len =
+              (hi - off < kMaxStridedChunk) ? (hi - off) : kMaxStridedChunk;
+          pw_ray_ig_vec(len, g_vec + off, z_in + 2LL * off, alpha,
+                        z_out + 2LL * off, accum);
+        }
       });
 }
 
@@ -42,8 +48,12 @@ void derive_strided(int64_t ng, int32_t dir0, const double *g3,
     return;
   cp2k::hpc::parallel_range(
       ng, 2048, 0, [&](int, int64_t lo, int64_t hi) {
-        pw_derive_strided(hi - lo, dir0, g3 + 3LL * lo, z_in + 2LL * lo,
-                          z_out + 2LL * lo, alpha, accum);
+        for (int64_t off = lo; off < hi; off += kMaxStridedChunk) {
+          const int64_t len =
+              (hi - off < kMaxStridedChunk) ? (hi - off) : kMaxStridedChunk;
+          pw_derive_strided(len, dir0, g3 + 3LL * off, z_in + 2LL * off,
+                            z_out + 2LL * off, alpha, accum);
+        }
       });
 }
 

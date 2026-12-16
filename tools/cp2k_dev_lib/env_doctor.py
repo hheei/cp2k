@@ -364,11 +364,19 @@ def collect_doctor_report(
     if not (tools["ccache"] or tools["sccache"]):
         warnings.append("Neither ccache nor sccache found on PATH; C/C++ builds will not be cached.")
     if mlir.get("probe_error"):
-        warnings.append(f"MLIR_PYTHON probe failed: {mlir['probe_error']}")
-    elif not mlir["ready"] and mlir["pixi"] and mlir["manifest"]:
-        recommendations.append(
-            "Required MLIR AOT toolchain can be provisioned with: tools/cp2k-dev configure --setup-mlir"
+        errors.append(f"Mandatory MLIR AOT toolchain probe failed: {mlir['probe_error']}")
+    elif not mlir["ready"]:
+        errors.append(
+            "Missing mandatory MLIR AOT toolchain (mlir-python-bindings + LLVM 20 mlir-translate/opt/llc)."
         )
+        if mlir["pixi"] and mlir["manifest"]:
+            recommendations.append(
+                "Provision the mandatory MLIR AOT toolchain with: tools/cp2k-dev configure --setup-mlir"
+            )
+        else:
+            recommendations.append(
+                "Install pixi or provide an LLVM/MLIR 20 Python environment via MLIR_PYTHON / MLIR_TOOLCHAIN_BIN."
+            )
 
     status = "error" if errors else ("warn" if warnings else "ok")
     return {
@@ -457,7 +465,8 @@ def render_doctor_report(report: Mapping[str, Any], *, as_json: bool = False) ->
         )
     else:
         lines.append(
-            f"MLIR AOT:    not detected (optional; CP2K defaults to -DCP2K_USE_MLIR=OFF, pixi={mlir['pixi'] or 'not found'})"
+            f"MLIR AOT:    MISSING (mandatory; provision with `tools/cp2k-dev configure --setup-mlir`, "
+            f"pixi={mlir['pixi'] or 'not found'})"
         )
 
     for e in report["errors"]:

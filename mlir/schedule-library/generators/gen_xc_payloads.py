@@ -22,7 +22,7 @@ from gen_pw_payloads import extract_c128, mul_ig_c128
 from mlir_ir import (
     CONTRACT, ConstPool, c_f64, c_index, c_int, call_tile64,
     emit_1d_vec_kernel, emit_dyn_chunk_driver, emit_for, emit_func,
-    emit_generic_1d, emit_if, emit_interleave_2ch, f64, i1, i8, i32, index,
+    emit_generic_1d, emit_if, emit_interleave_2ch, f64, i1, i8, i32, i64, index,
     memref_t, noalias_attr, run_generator_cli, subview_1d, tensor_t,
     writable_attr, writable_noalias_attr,
 )
@@ -804,8 +804,9 @@ def _emit_cpu_dynamic_libxc_wrappers() -> None:
         mn = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OLT, a, b).result, a, b).result
         return arith.CmpFOp(arith.CmpFPredicate.OGT, mn, arith.MulFOp(c1e2, arith.AddFOp(a, b).result).result).result
 
-    def _is_finite(x: ir.Value, z0: ir.Value) -> ir.Value:
-        return arith.CmpFOp(arith.CmpFPredicate.OEQ, arith.SubFOp(x, x).result, z0).result
+    def _is_finite(x: ir.Value, exp_mask: ir.Value) -> ir.Value:
+        bits = arith.BitcastOp(i64(), x).result
+        return arith.CmpIOp(arith.CmpIPredicate.ne, arith.AndIOp(bits, exp_mask).result, exp_mask).result
 
     def _emit_libxc_driver(
         n: ir.Value, edge: ir.Value, *, scan_lane, run_tile, vac_zero_bufs=(),
@@ -978,6 +979,7 @@ def _emit_cpu_dynamic_libxc_wrappers() -> None:
     with emit_func("xc_fused_optb86b_pw92_pol_dyn", p_args, [i32()], pattern="direct_vector") as (_, a):
         n, rho_cut, drho_cut, rhoa, rhob, dra_x, dra_y, dra_z, drb_x, drb_y, drb_z, vxa, vxb, want_tot, tot_x, tot_y, tot_z, e0_out, edge = a
         c0, c1, i0_8, z0, f1, f_eps = c_index(0), c_index(1), c_int(0, i8()), c_f64(0.0), c_f64(1.0), c_f64(2.220446049250313e-12)
+        exp_mask = c_int(0x7FF0000000000000, i64())
         f_rlo, f_rhi, f_slo, f_shi, f_b = c_f64(1e-15), c_f64(1e50), c_f64(1e-38), c_f64(1e60), c_f64(1e-2)
         emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, want_tot, c_int(0, i32())).result, [], lambda: emit_for(c0, n, c1, [], lambda j: (
             memref.StoreOp(arith.AddFOp(memref.LoadOp(dra_x, [j]).result, memref.LoadOp(drb_x, [j]).result).result, tot_x, [j]),
@@ -988,10 +990,10 @@ def _emit_cpu_dynamic_libxc_wrappers() -> None:
         e64 = memref.AllocaOp(m64_i8, [], []).result
         def _scan(g, l):
             vals = [memref.LoadOp(b, [g]).result for b in (rhoa, rhob, dra_x, dra_y, dra_z, drb_x, drb_y, drb_z)]
-            ra_in, rb_in, ax, ay, az, bx, by, bz = vals
-            fin = _is_finite(ra_in, z0)
+            fin = _is_finite(vals[0], exp_mask)
             for v in vals[1:]:
-                fin = arith.AndIOp(fin, _is_finite(v, z0)).result
+                fin = arith.AndIOp(fin, _is_finite(v, exp_mask)).result
+            ra_in, rb_in, ax, ay, az, bx, by, bz = [arith.SelectOp(fin, v, z0).result for v in vals]
             my_ra = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, ra_in, z0).result, ra_in, z0).result
             my_rb = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, rb_in, z0).result, rb_in, z0).result
             act_fin = arith.CmpFOp(arith.CmpFPredicate.OGT, arith.AddFOp(my_ra, my_rb).result, rho_cut).result

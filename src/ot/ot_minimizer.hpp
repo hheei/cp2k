@@ -59,7 +59,7 @@ struct SpinState {
       buf4{cp2k::hpc::MemTag::OtTemp};
   std::vector<double> evals;
 
-  void allocate(const RowPartition &part, int k_in, int diis_m_in, bool udx,
+  bool allocate(const RowPartition &part, int k_in, int diis_m_in, bool udx,
                 bool ugx);
 };
 

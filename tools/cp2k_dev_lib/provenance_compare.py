@@ -343,6 +343,16 @@ def enrich_provenance(
     cxx = cache.get("CMAKE_CXX_COMPILER")
     fc = cache.get("CMAKE_Fortran_COMPILER")
 
+    raw_use_mlir = (cache.get("CP2K_USE_MLIR") or "").strip().upper()
+    if raw_use_mlir in ("OFF", "FALSE", "0", "NO"):
+        mlir_enabled = False
+    elif raw_use_mlir in ("ON", "TRUE", "1", "YES") or bool(
+        cache.get("CP2K_MLIR_TARGET") or cache.get("CP2K_MLIR_OPT")
+    ):
+        mlir_enabled = True
+    else:
+        mlir_enabled = False
+
     libraries: Dict[str, Any] = {
         "mpi": cache.get("MPI_C_VERSION") or ("enabled" if getattr(build, "use_mpi", False) else "disabled"),
         "blas_vendor": cache.get("CP2K_BLAS_VENDOR"),
@@ -350,7 +360,7 @@ def enrich_provenance(
         "fftw": cache.get("CP2K_FFTW3_LINK_LIBRARIES") or cache.get("FFTW_LIBRARIES"),
         "dbcsr_dir": cache.get("DBCSR_DIR") or cache.get("dbcsr_DIR"),
         "libxc": cache.get("CP2K_LIBXC_LINK_LIBRARIES") or cache.get("Libxc_DIR"),
-        "mlir_enabled": True,
+        "mlir_enabled": mlir_enabled,
         "mlir_target": cache.get("CP2K_MLIR_TARGET"),
         "mlir_mcpu": cache.get("CP2K_MLIR_MCPU") or "portable",
     }

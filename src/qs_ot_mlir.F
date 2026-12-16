@@ -532,7 +532,7 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: norm_convergence
       LOGICAL, INTENT(OUT)                               :: handled
 
-      INTEGER                                            :: handle, nao, nbr
+      INTEGER                                            :: en_int, handle, nao, nbr
       INTEGER(C_INT)                                     :: f_comm, res, ug_c
       INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: rbs_c
       INTEGER, DIMENSION(:), POINTER                     :: rbs
@@ -542,11 +542,13 @@ CONTAINS
       TYPE(mp_comm_type)                                 :: mp_comm
 
       handled = .FALSE.
-      IF (cp2k_mlir_ot_hotelling_enabled() == 0_C_INT) RETURN
       IF (.NOT. use_guess) RETURN
 
       CALL dbcsr_get_info(matrix_a, nblkrows_total=nbr, nfullrows_total=nao, &
                           row_blk_size=rbs, group=mp_comm)
+      en_int = MERGE(1, 0, cp2k_mlir_ot_hotelling_enabled() /= 0_C_INT)
+      CALL mp_comm%min(en_int)
+      IF (en_int == 0) RETURN
       IF (nao <= 0 .OR. nao > 12288) RETURN
       occ_a = dbcsr_get_occupation(matrix_a)
       IF (occ_a < 0.15_dp) RETURN
@@ -585,7 +587,8 @@ CONTAINS
       TYPE(dbcsr_type), POINTER                          :: matrix_s
       LOGICAL, INTENT(OUT)                               :: ok
 
-      INTEGER                                            :: handle, ispin, k, nao, nbr, nspin
+      INTEGER                                            :: handle, ispin, k, nao, nbr, nspin, &
+                                                            ok_int, sess_ok
       INTEGER(C_INT)                                     :: f_comm, meth_id, occ_prec_c, res, &
                                                             safer_c, unit_m_c
       INTEGER(C_INT), ALLOCATABLE, DIMENSION(:)          :: k_arr, rbs_c
@@ -646,7 +649,10 @@ CONTAINS
              REAL(qs_ot_env(1)%settings%ds_min, C_DOUBLE), &
              REAL(qs_ot_env(1)%settings%eps_taylor, C_DOUBLE), &
              INT(qs_ot_env(1)%settings%max_taylor, C_INT), unit_m_c, occ_prec_c)
-      IF (.NOT. C_ASSOCIATED(sess)) THEN
+      sess_ok = MERGE(1, 0, C_ASSOCIATED(sess))
+      CALL mp_comm%min(sess_ok)
+      IF (sess_ok == 0) THEN
+         IF (C_ASSOCIATED(sess)) CALL cp2k_mlir_ot_session_destroy(sess)
          CALL timestop(handle)
          RETURN
       END IF
@@ -678,6 +684,9 @@ CONTAINS
          END DO
       END IF
 
+      ok_int = MERGE(1, 0, ok)
+      CALL mp_comm%min(ok_int)
+      ok = (ok_int == 1)
       IF (ok) THEN
          qs_ot_env(1)%mlir_ot_session = sess
       ELSE
@@ -991,17 +1000,21 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(INOUT)                    :: density_matrix
       LOGICAL, INTENT(OUT)                               :: handled
 
-      INTEGER                                            :: handle
+      INTEGER                                            :: en_int, handle
       INTEGER(C_INT)                                     :: res, unif_c
       LOGICAL                                            :: ok
       TYPE(dbcsr_blocks_t)                               :: blks
+      TYPE(mp_comm_type)                                 :: mp_comm
 
       handled = .FALSE.
       IF (.NOT. ASSOCIATED(qs_ot_env)) RETURN
       IF (.NOT. ot_mlir_session_is_active(qs_ot_env(1))) RETURN
-      IF (cp2k_mlir_ot_dm_enabled() == 0_C_INT) RETURN
       IF (ispin < 1 .OR. ispin > SIZE(qs_ot_env)) RETURN
       IF (.NOT. ASSOCIATED(mo_set%occupation_numbers)) RETURN
+      CALL dbcsr_get_info(density_matrix, group=mp_comm)
+      en_int = MERGE(1, 0, cp2k_mlir_ot_dm_enabled() /= 0_C_INT)
+      CALL mp_comm%min(en_int)
+      IF (en_int == 0) RETURN
 
       CALL timeset("ot_mlir_compute_dm", handle)
       CALL extract_dbcsr_blocks(density_matrix, blks, ok)

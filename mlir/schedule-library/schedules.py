@@ -71,12 +71,12 @@ class TargetSpec:
 TARGETS: Dict[str, TargetSpec] = {
     "x86_avx512": TargetSpec(
         name="x86_avx512", kind="cpu", hw_vf=8, tile_w=8, unroll=2, peel_contraction=True, enable_arm_sve=False,
-        triple="x86_64-unknown-linux-gnu", default_mcpu="x86-64-v4", mattr="",
+        triple=_host_x86_triple(), default_mcpu="x86-64-v4", mattr="",
         extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*zmm|vmulpd.*zmm|vaddpd.*zmm",
     ),
     "x86_avx2": TargetSpec(
         name="x86_avx2", kind="cpu", hw_vf=4, tile_w=4, unroll=2, peel_contraction=False, enable_arm_sve=False,
-        triple="x86_64-unknown-linux-gnu", default_mcpu="x86-64-v3", mattr="",
+        triple=_host_x86_triple(), default_mcpu="x86-64-v3", mattr="",
         extra_llc_flags=(), asm_ext="s", verify_regex=r"vfmadd.*ymm|vmulpd.*ymm|vaddpd.*ymm",
     ),
     "x86_generic": TargetSpec(
@@ -84,6 +84,7 @@ TARGETS: Dict[str, TargetSpec] = {
         triple=_host_x86_triple(), default_mcpu="x86-64", mattr="",
         extra_llc_flags=(), asm_ext="s", verify_regex=r"(mulpd|addpd|subpd|divpd|movapd|movupd).*xmm",
     ),
+    # Requires >=256-bit SVE (e.g., Neoverse V1/V2/A64FX); 128-bit SVE hosts auto-select aarch64_neon.
     "arm_sve": TargetSpec(
         name="arm_sve", kind="cpu", hw_vf=4, tile_w=4, unroll=1, peel_contraction=False, enable_arm_sve=True,
         triple="aarch64-linux-gnu", default_mcpu="", mattr="+sve",

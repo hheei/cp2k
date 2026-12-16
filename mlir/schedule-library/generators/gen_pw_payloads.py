@@ -17,7 +17,7 @@ from mlir.dialects import arith, func, linalg, math, memref, scf, tensor, vector
 
 from gen_linalg_payloads import emit_add_inplace_tile, emit_scale_tile
 from mlir_ir import (
-    CONTRACT, c_f64, c_index, c_int, emit_1d_vec_kernel, emit_for, emit_func, emit_generic, emit_generic_1d, emit_if,
+    c_f64, c_index, c_int, emit_1d_vec_kernel, emit_for, emit_func, emit_generic, emit_generic_1d, emit_if,
     emit_interleave_2ch, emit_transpose_c128_4x4, emit_transpose_fp64_tile, f64, i32, index,
     map_id, map_proj, memref_t, noalias_attr, run_generator_cli, tensor_t, vec_t, vshuffle,
     writable_noalias_attr,
@@ -572,67 +572,6 @@ def _emit_r3d_strip_kernels(tw: int) -> None:
                     _store_s(_idx_add(zb, _idx_mul(iy, nx_loc)), vz)
                 emit_for(c0, ny, c1, [], _y)
             emit_for(c0, nz, c1, [], _z)
-        emit_for(bx_vec_end, bx, c1, [], _b_tail)
-        func.ReturnOp([])
-
-
-    # 4. pw_transpose_fma_zyx_strip: fused XYZ->ZYX butterfly transpose + hpot*drho + flux into r_strip
-    args = [index(), index(), index(), index(), index(), index(), (m, na), (m, na), (m, na), (m, wna)]
-    with emit_func("pw_transpose_fma_zyx_strip", args, [], pattern="direct_vector") as (_, a):
-        nx_loc, ny, nz, x0, bx, pl_stride, flux_xyz, hpot_t, drho_t, r_strip = a
-        c0, c1, ctw = c_index(0), c_index(1), c_index(tw)
-        nxy = _idx_mul(nx_loc, ny)
-        nplane = _idx_mul(nz, ny)
-        bx_vec_end = _idx_mul(arith.DivSIOp(bx, ctw).result, ctw)
-        nz_vec_end = _idx_mul(arith.DivSIOp(nz, ctw).result, ctw)
-
-        def _b_vec(b0: ir.Value) -> None:
-            xb0 = _idx_add(x0, b0)
-            def _y(iy: ir.Value) -> None:
-                y_xyz = _idx_add(_idx_mul(iy, nx_loc), xb0)
-                y_zyx = _idx_mul(iy, nz)
-                def _z_vec(iz: ir.Value) -> None:
-                    rows = [_vload(flux_xyz, _idx_add(_idx_mul(_idx_add(iz, c_index(k)), nxy), y_xyz), tw) for k in range(tw)]
-                    cols = emit_transpose_fp64_tile(rows, tw)
-                    zy_off = _idx_add(y_zyx, iz)
-                    for k in range(tw):
-                        z_off = _idx_add(_idx_mul(_idx_add(xb0, c_index(k)), nplane), zy_off)
-                        vout = arith.AddFOp(
-                            arith.MulFOp(_vload(hpot_t, z_off, tw), _vload(drho_t, z_off, tw), fastmath=CONTRACT).result,
-                            cols[k], fastmath=CONTRACT,
-                        ).result
-                        _vstore(vout, r_strip, _idx_add(_idx_mul(_idx_add(b0, c_index(k)), pl_stride), zy_off))
-                emit_for(c0, nz_vec_end, ctw, [], _z_vec)
-                def _z_tail(iz: ir.Value) -> None:
-                    f_base = _idx_add(_idx_mul(iz, nxy), y_xyz)
-                    zy_off = _idx_add(y_zyx, iz)
-                    for k in range(tw):
-                        z_off = _idx_add(_idx_mul(_idx_add(xb0, c_index(k)), nplane), zy_off)
-                        val = arith.AddFOp(
-                            arith.MulFOp(memref.LoadOp(hpot_t, [z_off]).result, memref.LoadOp(drho_t, [z_off]).result, fastmath=CONTRACT).result,
-                            memref.LoadOp(flux_xyz, [_idx_add(f_base, c_index(k))]).result, fastmath=CONTRACT,
-                        ).result
-                        memref.StoreOp(val, r_strip, [_idx_add(_idx_mul(_idx_add(b0, c_index(k)), pl_stride), zy_off)])
-                emit_for(nz_vec_end, nz, c1, [], _z_tail)
-            emit_for(c0, ny, c1, [], _y)
-        emit_for(c0, bx_vec_end, ctw, [], _b_vec)
-
-        def _b_tail(b: ir.Value) -> None:
-            xb = _idx_add(x0, b)
-            pb_in, pb_out = _idx_mul(xb, nplane), _idx_mul(b, pl_stride)
-            def _y(iy: ir.Value) -> None:
-                y_xyz = _idx_add(_idx_mul(iy, nx_loc), xb)
-                y_zyx = _idx_mul(iy, nz)
-                def _z(iz: ir.Value) -> None:
-                    zy_off = _idx_add(y_zyx, iz)
-                    z_off = _idx_add(pb_in, zy_off)
-                    val = arith.AddFOp(
-                        arith.MulFOp(memref.LoadOp(hpot_t, [z_off]).result, memref.LoadOp(drho_t, [z_off]).result, fastmath=CONTRACT).result,
-                        memref.LoadOp(flux_xyz, [_idx_add(_idx_mul(iz, nxy), y_xyz)]).result, fastmath=CONTRACT,
-                    ).result
-                    memref.StoreOp(val, r_strip, [_idx_add(pb_out, zy_off)])
-                emit_for(c0, nz, c1, [], _z)
-            emit_for(c0, ny, c1, [], _y)
         emit_for(bx_vec_end, bx, c1, [], _b_tail)
         func.ReturnOp([])
 

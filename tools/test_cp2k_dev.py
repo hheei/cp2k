@@ -1956,6 +1956,12 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertIn("active_environment", doc)
         self.assertIn("inherited_prefixes", doc)
         self.assertIn("recommended_resources", doc)
+        if not doc["mlir"]["ready"]:
+            self.assertEqual(doc["status"], "error")
+            self.assertTrue(any("MLIR" in e for e in doc["errors"]))
+            r_doc_txt = self._run_cli("doctor")
+            self.assertNotIn("-DCP2K_USE_MLIR=OFF", r_doc_txt.stdout)
+            self.assertIn("mandatory", r_doc_txt.stdout.lower())
 
         # 2. Thin configure --dry-run --json defers compilers and dependency discovery to CMake
         r_cfg = self._run_cli(
@@ -2052,6 +2058,25 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertEqual(prov_doc["schema"], "cp2k-dev-run-provenance-v1")
         self.assertIn("TEST_BASIS", prov_doc["provenance"]["external_inputs"])
         self.assertEqual(prov_doc["provenance"]["execution"]["ranks"], 2)
+        # Historical CP2K_USE_MLIR=OFF build metadata must not be mislabeled as mlir_enabled=True
+        import types
+        from cp2k_dev_lib.provenance_compare import enrich_provenance
+        hist_off = enrich_provenance(
+            {},
+            types.SimpleNamespace(cache={"CP2K_USE_MLIR": "OFF"}, build_type="Release"),
+            inp,
+            self.repo,
+            data_dir=self.repo / "data",
+        )
+        self.assertFalse(hist_off["libraries"]["mlir_enabled"])
+        cur_on = enrich_provenance(
+            {},
+            types.SimpleNamespace(cache={"CP2K_MLIR_TARGET": "x86_avx512"}, build_type="Release"),
+            inp,
+            self.repo,
+            data_dir=self.repo / "data",
+        )
+        self.assertTrue(cur_on["libraries"]["mlir_enabled"])
 
         # 4. 6-dimension comparability catches compiler_flags & measurement differences
         base_a = {
