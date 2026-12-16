@@ -110,8 +110,10 @@ MODULE pw_methods
       INTEGER(KIND=C_INT)                                :: plan_h = -1_C_INT
       LOGICAL                                            :: buf_bound = .FALSE.
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER :: rr_f => NULL(), sb_f => NULL()
-      INTEGER(KIND=C_INT), ALLOCATABLE, DIMENSION(:)      :: bw_rc, bw_rd, bw_sc, bw_sd, &
-                                                             fw_rc, fw_rd, fw_sc, fw_sd
+      INTEGER(KIND=C_INT), CONTIGUOUS, DIMENSION(:), POINTER :: bw_rc => NULL(), bw_rd => NULL(), &
+                                                                bw_sc => NULL(), bw_sd => NULL(), &
+                                                                fw_rc => NULL(), fw_rd => NULL(), &
+                                                                fw_sc => NULL(), fw_sd => NULL()
    END TYPE pw_mlir_mpi_ctx_t
 #endif
 
@@ -153,15 +155,10 @@ MODULE pw_methods
          IMPORT :: C_INT
          INTEGER(KIND=C_INT)                                :: res
       END FUNCTION cp2k_mlir_pw_ray_xc_is_enabled
-      FUNCTION cp2k_mlir_pw_rs_fuse_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_rs_fuse_is_enabled")
+      FUNCTION cp2k_mlir_pw_rspw_is_enabled() RESULT(res) BIND(C, name="cp2k_mlir_pw_rspw_is_enabled")
          IMPORT :: C_INT
          INTEGER(KIND=C_INT)                                :: res
-      END FUNCTION cp2k_mlir_pw_rs_fuse_is_enabled
-      FUNCTION cp2k_mlir_pw_uks_grad_half_is_enabled() RESULT(res) &
-         BIND(C, name="cp2k_mlir_pw_uks_grad_half_is_enabled")
-         IMPORT :: C_INT
-         INTEGER(KIND=C_INT)                                :: res
-      END FUNCTION cp2k_mlir_pw_uks_grad_half_is_enabled
+      END FUNCTION cp2k_mlir_pw_rspw_is_enabled
       FUNCTION cp2k_mlir_pw_plan_ensure(grid_id, nx, ny, nz, nx_loc, np, my_pos, max_nray, &
                                         yzp, nyzray, x_start, x_cnt, grid_span, spherical, &
                                         ngpts, g_hat, plan_style, want_half, out_is_half) &
@@ -188,8 +185,8 @@ MODULE pw_methods
          INTEGER(KIND=C_INT), VALUE                         :: handle, use_half
          TYPE(C_PTR), INTENT(OUT)                           :: rr_buf, sb_buf
          INTEGER(KIND=C_INT64_T), INTENT(OUT)               :: rr_len, sb_len
-         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(OUT)     :: fw_sc, fw_sd, fw_rc, fw_rd
-         INTEGER(KIND=C_INT), DIMENSION(*), INTENT(OUT)     :: bw_sc, bw_sd, bw_rc, bw_rd
+         TYPE(C_PTR), INTENT(OUT)                           :: fw_sc, fw_sd, fw_rc, fw_rd
+         TYPE(C_PTR), INTENT(OUT)                           :: bw_sc, bw_sd, bw_rc, bw_rd
          INTEGER(KIND=C_INT)                                :: ok
       END FUNCTION cp2k_mlir_pw_acquire_mpi_bufs
       SUBROUTINE cp2k_mlir_pw_release_mpi_bufs(handle) &
@@ -3206,27 +3203,30 @@ CONTAINS
                      INTEGER(KIND=C_INT)                                :: rc
                      INTEGER(KIND=C_INT64_T)                            :: rr_len, sb_len
                      LOGICAL                                            :: do_bind, local_ok
-                     TYPE(C_PTR)                                        :: rr_ptr, sb_ptr
+                     TYPE(C_PTR)                                        :: bw_rc_p, bw_rd_p, bw_sc_p, &
+                                                                           bw_sd_p, fw_rc_p, fw_rd_p, &
+                                                                           fw_sc_p, fw_sd_p, rr_ptr, &
+                                                                           sb_ptr
 
                      np = pw_grid%para%group%num_pe
                      ctx%plan_h = plan_h
                      ctx%buf_bound = .FALSE.
-                     do_bind = (plan_h >= 0_C_INT)
+                     do_bind = (plan_h >= 0_C_INT .AND. np > 0)
                      IF (PRESENT(allow_bind)) do_bind = do_bind .AND. allow_bind
                      local_ok = .FALSE.
                      IF (do_bind) THEN
-                        ALLOCATE (ctx%fw_sc(0:np - 1), ctx%fw_sd(0:np - 1), &
-                                  ctx%fw_rc(0:np - 1), ctx%fw_rd(0:np - 1), &
-                                  ctx%bw_sc(0:np - 1), ctx%bw_sd(0:np - 1), &
-                                  ctx%bw_rc(0:np - 1), ctx%bw_rd(0:np - 1))
                         rc = cp2k_mlir_pw_acquire_mpi_bufs(plan_h, use_half, rr_ptr, rr_len, &
                                                            sb_ptr, sb_len, &
-                                                           ctx%fw_sc, ctx%fw_sd, ctx%fw_rc, ctx%fw_rd, &
-                                                           ctx%bw_sc, ctx%bw_sd, ctx%bw_rc, ctx%bw_rd)
+                                                           fw_sc_p, fw_sd_p, fw_rc_p, fw_rd_p, &
+                                                           bw_sc_p, bw_sd_p, bw_rc_p, bw_rd_p)
+                        IF (rc /= 0_C_INT) ctx%buf_bound = .TRUE.
                         local_ok = (rc /= 0_C_INT .AND. C_ASSOCIATED(rr_ptr) .AND. &
                                     C_ASSOCIATED(sb_ptr) .AND. rr_len > 0_C_INT64_T .AND. &
-                                    sb_len > 0_C_INT64_T)
-                        IF (local_ok) ctx%buf_bound = .TRUE.
+                                    sb_len > 0_C_INT64_T .AND. &
+                                    C_ASSOCIATED(fw_sc_p) .AND. C_ASSOCIATED(fw_sd_p) .AND. &
+                                    C_ASSOCIATED(fw_rc_p) .AND. C_ASSOCIATED(fw_rd_p) .AND. &
+                                    C_ASSOCIATED(bw_sc_p) .AND. C_ASSOCIATED(bw_sd_p) .AND. &
+                                    C_ASSOCIATED(bw_rc_p) .AND. C_ASSOCIATED(bw_rd_p))
                      END IF
                      mode_i = MERGE(1, 0, use_half /= 0_C_INT)
                      chk(1) = MERGE(1, 0, local_ok)
@@ -3237,18 +3237,27 @@ CONTAINS
                      IF (ok) THEN
                         CALL C_F_POINTER(rr_ptr, ctx%rr_f, [rr_len])
                         CALL C_F_POINTER(sb_ptr, ctx%sb_f, [sb_len])
+                        CALL C_F_POINTER(fw_sc_p, ctx%fw_sc, [np])
+                        CALL C_F_POINTER(fw_sd_p, ctx%fw_sd, [np])
+                        CALL C_F_POINTER(fw_rc_p, ctx%fw_rc, [np])
+                        CALL C_F_POINTER(fw_rd_p, ctx%fw_rd, [np])
+                        CALL C_F_POINTER(bw_sc_p, ctx%bw_sc, [np])
+                        CALL C_F_POINTER(bw_sd_p, ctx%bw_sd, [np])
+                        CALL C_F_POINTER(bw_rc_p, ctx%bw_rc, [np])
+                        CALL C_F_POINTER(bw_rd_p, ctx%bw_rd, [np])
                      ELSE
                         CALL pw_mlir_mpi_release(ctx)
                      END IF
                   END SUBROUTINE pw_mlir_mpi_bind
 
 ! **************************************************************************************************
-!> \brief Release Alltoallv metadata tables and plan pin owned by a pw_mlir_mpi_ctx_t.
+!> \brief Release Alltoallv metadata bindings and plan pin owned by a pw_mlir_mpi_ctx_t.
 ! **************************************************************************************************
                   SUBROUTINE pw_mlir_mpi_release(ctx)
                      TYPE(pw_mlir_mpi_ctx_t), INTENT(INOUT)             :: ctx
 
-                     NULLIFY (ctx%rr_f, ctx%sb_f)
+                     NULLIFY (ctx%rr_f, ctx%sb_f, ctx%fw_sc, ctx%fw_sd, ctx%fw_rc, ctx%fw_rd, &
+                              ctx%bw_sc, ctx%bw_sd, ctx%bw_rc, ctx%bw_rd)
                      IF (ctx%buf_bound .AND. ctx%plan_h >= 0_C_INT) THEN
                         CALL cp2k_mlir_pw_release_mpi_bufs(ctx%plan_h)
                         ctx%buf_bound = .FALSE.
@@ -3256,10 +3265,6 @@ CONTAINS
                      IF (ctx%plan_h >= 0_C_INT) THEN
                         CALL cp2k_mlir_pw_plan_release(ctx%plan_h)
                         ctx%plan_h = -1_C_INT
-                     END IF
-                     IF (ALLOCATED(ctx%fw_sc)) THEN
-                        DEALLOCATE (ctx%fw_sc, ctx%fw_sd, ctx%fw_rc, ctx%fw_rd, &
-                                    ctx%bw_sc, ctx%bw_sd, ctx%bw_rc, ctx%bw_rd)
                      END IF
                   END SUBROUTINE pw_mlir_mpi_release
 
@@ -3359,7 +3364,8 @@ CONTAINS
                      pg_f => c1d_fine%pw_grid
                      ng_coarse = pg_c%ngpts_cut_local
                      ng_fine = SIZE(c1d_fine%array)
-                     local_ok = (cp2k_mlir_pw_rs_fuse_is_enabled() /= 0_C_INT .AND. &
+                     local_ok = (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. &
+                                 cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT .AND. &
                                  (.NOT. pg_c%spherical) .AND. (.NOT. pg_f%spherical) .AND. &
                                  pg_c%ngpts_cut <= pg_f%ngpts_cut .AND. &
                                  ng_coarse <= ng_fine .AND. &
@@ -3439,7 +3445,8 @@ CONTAINS
                      pg_f => c1d_fine%pw_grid
                      ng_coarse = pg_c%ngpts_cut_local
                      ng_fine = SIZE(c1d_fine%array)
-                     local_ok = (cp2k_mlir_pw_rs_fuse_is_enabled() /= 0_C_INT .AND. &
+                     local_ok = (cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. &
+                                 cp2k_mlir_pw_rspw_is_enabled() /= 0_C_INT .AND. &
                                  (.NOT. pg_c%spherical) .AND. (.NOT. pg_f%spherical) .AND. &
                                  pg_c%ngpts_cut <= pg_f%ngpts_cut .AND. &
                                  ng_coarse <= ng_fine .AND. &
@@ -3601,7 +3608,8 @@ CONTAINS
                      ! before any rank branches into collective Alltoallv calls.
                      flags(1) = MERGE(1, 0, local_ok)
                      flags(2) = MERGE(1, 0, use_rho_g)
-                     flags(3) = MERGE(1, 0, cp2k_mlir_pw_uks_grad_half_is_enabled() /= 0_C_INT)
+                     flags(3) = MERGE(1, 0, cp2k_mlir_pw_is_enabled() /= 0_C_INT .AND. &
+                                      cp2k_mlir_pw_half_is_enabled() /= 0_C_INT)
                      CALL pw_grid%para%group%min(flags)
                      IF (flags(1) == 0) RETURN
                      use_rho_g = (flags(2) == 1)

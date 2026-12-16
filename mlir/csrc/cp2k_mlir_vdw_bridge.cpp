@@ -31,7 +31,6 @@ static_assert(kPilotNqs == 20 && kQ0Tile == 64);
 cp2k::hpc::CachedEnvFlag g_vdw_enabled("CP2K_MLIR_VDW", 1);
 cp2k::hpc::CachedEnvFlag g_vdw_persist_ws("CP2K_VDW_PERSIST_WS", 1);
 cp2k::hpc::CachedEnvFlag g_vdw_persist_thetas("CP2K_VDW_PERSIST_THETAS", 1);
-cp2k::hpc::CachedEnvFlag g_vdw_q0_bin("CP2K_MLIR_VDW_Q0_BIN", 1);
 std::atomic<int> g_vdw_batch{-1};
 
 constexpr double kVdwPi = 3.14159265358979323846264338;
@@ -260,12 +259,6 @@ int32_t cp2k_mlir_vdw_get_batch(void) {
     g_vdw_batch.store(b, std::memory_order_relaxed);
   }
   return b;
-}
-
-int32_t cp2k_mlir_vdw_get_q0_bin(void) {
-  if (!g_vdw_enabled.enabled())
-    return 0;
-  return g_vdw_q0_bin.get();
 }
 
 void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,

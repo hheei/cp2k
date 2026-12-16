@@ -44,6 +44,11 @@ typedef struct {
   int32_t *g_hat[NP]; /* [3 * ngpts[ip]] */
   int32_t handles[NP];
   int32_t is_half[NP];
+  int32_t leased;
+  void *rr[NP], *sb[NP];
+  int64_t rr_len[NP], sb_len[NP];
+  const int32_t *fw_sc[NP], *fw_sd[NP], *fw_rc[NP], *fw_rd[NP];
+  const int32_t *bw_sc[NP], *bw_sd[NP], *bw_rc[NP], *bw_rd[NP];
 } sim_grid_t;
 
 static void build_sim_grid(sim_grid_t *g, int32_t grid_id, int32_t nx,
@@ -176,7 +181,43 @@ static void build_sim_grid(sim_grid_t *g, int32_t grid_id, int32_t nx,
   free(mask);
 }
 
+static void sim_acquire_grid(sim_grid_t *g, int use_half) {
+  if (g->leased) {
+    fprintf(stderr, "FAIL: sim_acquire_grid called on already leased grid\n");
+    exit(1);
+  }
+  for (int ip = 0; ip < NP; ip++) {
+    int32_t rc = cp2k_mlir_pw_acquire_mpi_bufs(
+        g->handles[ip], use_half, &g->rr[ip], &g->rr_len[ip], &g->sb[ip],
+        &g->sb_len[ip], &g->fw_sc[ip], &g->fw_sd[ip], &g->fw_rc[ip],
+        &g->fw_rd[ip], &g->bw_sc[ip], &g->bw_sd[ip], &g->bw_rc[ip],
+        &g->bw_rd[ip]);
+    if (rc != 1 || !g->rr[ip] || !g->sb[ip] || !g->fw_sc[ip] || !g->fw_sd[ip] ||
+        !g->fw_rc[ip] || !g->fw_rd[ip] || !g->bw_sc[ip] || !g->bw_sd[ip] ||
+        !g->bw_rc[ip] || !g->bw_rd[ip]) {
+      fprintf(stderr, "FAIL: sim_acquire_grid failed on rank %d\n", ip);
+      exit(1);
+    }
+  }
+  g->leased = 1;
+}
+
+static void sim_release_grid(sim_grid_t *g) {
+  if (!g->leased)
+    return;
+  for (int ip = 0; ip < NP; ip++) {
+    if (g->handles[ip] >= 0)
+      cp2k_mlir_pw_release_mpi_bufs(g->handles[ip]);
+    g->rr[ip] = NULL;
+    g->sb[ip] = NULL;
+    g->fw_sc[ip] = g->fw_sd[ip] = g->fw_rc[ip] = g->fw_rd[ip] = NULL;
+    g->bw_sc[ip] = g->bw_sd[ip] = g->bw_rc[ip] = g->bw_rd[ip] = NULL;
+  }
+  g->leased = 0;
+}
+
 static void free_sim_grid(sim_grid_t *g) {
+  sim_release_grid(g);
   for (int ip = 0; ip < NP; ip++) {
     if (g->handles[ip] >= 0) {
       cp2k_mlir_pw_plan_release(g->handles[ip]);
@@ -191,35 +232,31 @@ static void free_sim_grid(sim_grid_t *g) {
 /* Simulate exact MPI_Alltoallv across NP ranks (dir=0: FW rr->sb, dir=1: BW
  * sb->rr) */
 static void sim_alltoallv(const sim_grid_t *g, int use_half, int dir) {
-  void *rr[NP], *sb[NP];
-  int64_t rr_len[NP], sb_len[NP];
-  int32_t fsc[NP][NP], fsd[NP][NP], frc[NP][NP], frd[NP][NP];
-  int32_t bsc[NP][NP], bsd[NP][NP], brc[NP][NP], brd[NP][NP];
-  for (int ip = 0; ip < NP; ip++) {
-    cp2k_mlir_pw_get_mpi_bufs(g->handles[ip], use_half, &rr[ip], &rr_len[ip],
-                              &sb[ip], &sb_len[ip], fsc[ip], fsd[ip], frc[ip],
-                              frd[ip], bsc[ip], bsd[ip], brc[ip], brd[ip]);
+  (void)use_half;
+  if (!g->leased) {
+    fprintf(stderr, "FAIL: sim_alltoallv called without active MPI lease\n");
+    exit(1);
   }
   for (int src = 0; src < NP; src++) {
     for (int dst = 0; dst < NP; dst++) {
       if (dir == 0) {
-        if (fsc[src][dst] != frc[dst][src]) {
-          fprintf(stderr, "FAIL: FW count mismatch %d vs %d\n", fsc[src][dst],
-                  frc[dst][src]);
+        if (g->fw_sc[src][dst] != g->fw_rc[dst][src]) {
+          fprintf(stderr, "FAIL: FW count mismatch %d vs %d\n",
+                  g->fw_sc[src][dst], g->fw_rc[dst][src]);
           exit(1);
         }
-        memcpy((fftw_complex *)sb[dst] + frd[dst][src],
-               (const fftw_complex *)rr[src] + fsd[src][dst],
-               (size_t)fsc[src][dst] * sizeof(fftw_complex));
+        memcpy((fftw_complex *)g->sb[dst] + g->fw_rd[dst][src],
+               (const fftw_complex *)g->rr[src] + g->fw_sd[src][dst],
+               (size_t)g->fw_sc[src][dst] * sizeof(fftw_complex));
       } else {
-        if (bsc[src][dst] != brc[dst][src]) {
-          fprintf(stderr, "FAIL: BW count mismatch %d vs %d\n", bsc[src][dst],
-                  brc[dst][src]);
+        if (g->bw_sc[src][dst] != g->bw_rc[dst][src]) {
+          fprintf(stderr, "FAIL: BW count mismatch %d vs %d\n",
+                  g->bw_sc[src][dst], g->bw_rc[dst][src]);
           exit(1);
         }
-        memcpy((fftw_complex *)rr[dst] + brd[dst][src],
-               (const fftw_complex *)sb[src] + bsd[src][dst],
-               (size_t)bsc[src][dst] * sizeof(fftw_complex));
+        memcpy((fftw_complex *)g->rr[dst] + g->bw_rd[dst][src],
+               (const fftw_complex *)g->sb[src] + g->bw_sd[src][dst],
+               (size_t)g->bw_sc[src][dst] * sizeof(fftw_complex));
       }
     }
   }
@@ -231,6 +268,7 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
   sim_grid_t g;
   build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, spherical, pair_full,
                  want_half);
+  sim_acquire_grid(&g, g.is_half[0]);
   const int64_t ntot = (int64_t)nx * ny * nz;
   const double scale = 1.0 / (double)ntot;
 
@@ -368,6 +406,7 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
 static void test_complex_and_ray_xc(int grid_id, int nx, int ny, int nz) {
   sim_grid_t g;
   build_sim_grid(&g, grid_id, nx, ny, nz, PW_FULLSPACE, 0, 1, 1);
+  sim_acquire_grid(&g, 0);
   const int64_t ntot = (int64_t)nx * ny * nz;
   const double scale = 1.0 / (double)ntot;
   const double b[3] = {TWOPI / 11.3, TWOPI / 12.7, TWOPI / 15.1};
@@ -764,6 +803,7 @@ static void test_rks_ray_xc(const char *label, int grid_id, int nx, int ny,
   sim_grid_t g;
   build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, spherical, pair_full,
                  want_half);
+  sim_acquire_grid(&g, g.is_half[0]);
   const int64_t ntot = (int64_t)nx * ny * nz;
   const double scale = 1.0 / (double)ntot;
   const double b[3] = {TWOPI / 11.0, TWOPI / 13.0, TWOPI / 15.0};
@@ -1178,6 +1218,8 @@ static void test_pair_scatter_store(const char *label, int grid_id, int nx,
           &g_half.is_half[ip]);
     }
   }
+  sim_acquire_grid(&g_full, 0);
+  sim_acquire_grid(&g_half, 1);
 
   /* Populate arbitrary NON-Hermitian rho_g1, rho_g2 (including non-zero Im on
    * DC and Nyquist self-conjugate modes) */
@@ -1352,6 +1394,7 @@ static void test_pair_scatter_store_empty_ngpts(void) {
     fprintf(stderr, "FAIL [empty_ngpts]: plan_ensure returned -1\n");
     exit(1);
   }
+  sim_acquire_grid(&g, 0);
   /* First pollute z_rays on rank 0 via pair_yz_fw_pack + ray_x_fw_store */
   double *ra[NP], *rb[NP], *da[NP], *db[NP];
   for (int ip = 0; ip < NP; ip++) {
@@ -1417,6 +1460,7 @@ static void test_rs_pw_gidx_fuse(const char *label, int grid_id, int nx, int ny,
                                  int nz, int grid_span, int want_half) {
   sim_grid_t g;
   build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, 0, 1, want_half);
+  sim_acquire_grid(&g, g.is_half[0]);
   const int64_t ntot = (int64_t)nx * ny * nz;
   const double norm = 1.0 / (double)ntot;
   const double bw_scale = 8.0;
@@ -1570,8 +1614,8 @@ static void test_scratch_pool_and_pinning(void) {
 
   void *rr1 = NULL, *sb1 = NULL, *rr2 = NULL, *sb2 = NULL;
   int64_t rrl1 = 0, sbl1 = 0, rrl2 = 0, sbl2 = 0;
-  int32_t fsc[NP], fsd[NP], frc[NP], frd[NP], bsc[NP], bsd[NP], brc[NP],
-      brd[NP];
+  const int32_t *fsc = NULL, *fsd = NULL, *frc = NULL, *frd = NULL;
+  const int32_t *bsc = NULL, *bsd = NULL, *brc = NULL, *brd = NULL;
 
   /* Release non-zero rank handles so only rank-0 handles of g_big/g_small
    * remain pinned in this single-rank pool test. */
@@ -1602,8 +1646,9 @@ static void test_scratch_pool_and_pinning(void) {
 
   /* 1. Acquire Half-Z on g_big rank 0 */
   if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 1, &rr1, &rrl1, &sb1,
-                                    &sbl1, fsc, fsd, frc, frd, bsc, bsd, brc,
-                                    brd) != 1) {
+                                    &sbl1, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
+                                    &brc, &brd) != 1 ||
+      !fsc || !fsd || !frc || !frd || !bsc || !bsd || !brc || !brd) {
     fprintf(stderr, "FAIL: Half-Z acquire_mpi_bufs failed\n");
     exit(1);
   }
@@ -1625,25 +1670,16 @@ static void test_scratch_pool_and_pinning(void) {
    * cleanly without sharing or underrunning live Half-Z buffers. */
   void *rr_nest = (void *)0x1, *sb_nest = (void *)0x1;
   int64_t rrl_nest = -1, sbl_nest = -1;
+  const int32_t *fsc_n = (const int32_t *)0x1, *bsd_n = (const int32_t *)0x1;
   int32_t nest_rc = cp2k_mlir_pw_acquire_mpi_bufs(
-      g_big.handles[0], 0, &rr_nest, &rrl_nest, &sb_nest, &sbl_nest, fsc, fsd,
-      frc, frd, bsc, bsd, brc, brd);
+      g_big.handles[0], 0, &rr_nest, &rrl_nest, &sb_nest, &sbl_nest, &fsc_n,
+      NULL, NULL, NULL, NULL, &bsd_n, NULL, NULL);
   if (nest_rc != 0 || rr_nest != NULL || sb_nest != NULL || rrl_nest != 0 ||
-      sbl_nest != 0) {
+      sbl_nest != 0 || fsc_n != NULL || bsd_n != NULL) {
     fprintf(stderr,
             "FAIL: nested same-handle Half-Z->Full-Z acquire was not rejected "
             "(rc=%d)\n",
             nest_rc);
-    exit(1);
-  }
-  /* Legacy get_mpi_bufs must also reject conflicting live leases cleanly */
-  void *rr_leg = (void *)0x1, *sb_leg = (void *)0x1;
-  int64_t rrl_leg = -1, sbl_leg = -1;
-  cp2k_mlir_pw_get_mpi_bufs(g_big.handles[0], 0, &rr_leg, &rrl_leg, &sb_leg,
-                            &sbl_leg, fsc, fsd, frc, frd, bsc, bsd, brc, brd);
-  if (rr_leg != NULL || sb_leg != NULL || rrl_leg != 0 || sbl_leg != 0) {
-    fprintf(stderr,
-            "FAIL: legacy get_mpi_bufs did not reject live leased handle\n");
     exit(1);
   }
   /* Live Half-Z buffers must remain intact & writable under ASan */
@@ -1666,8 +1702,8 @@ static void test_scratch_pool_and_pinning(void) {
   /* 2. Concurrent different-handle borrow fallback on g_small while g_big
    * holds pool */
   if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2,
-                                    &sbl2, fsc, fsd, frc, frd, bsc, bsd, brc,
-                                    brd) != 1) {
+                                    &sbl2, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
+                                    &brc, &brd) != 1) {
     fprintf(stderr, "FAIL: different-handle nested borrow failed\n");
     exit(1);
   }
@@ -1691,8 +1727,8 @@ static void test_scratch_pool_and_pinning(void) {
 
   /* 3. Multi-grid scratch sharing: g_small now borrows exact same pool bufs */
   if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2,
-                                    &sbl2, fsc, fsd, frc, frd, bsc, bsd, brc,
-                                    brd) != 1) {
+                                    &sbl2, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
+                                    &brc, &brd) != 1) {
     fprintf(stderr, "FAIL: g_small acquire failed\n");
     exit(1);
   }
@@ -1706,8 +1742,8 @@ static void test_scratch_pool_and_pinning(void) {
 
   /* 4. On-demand Full-Z growth when use_half=0 requested on g_big */
   if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 0, &rr1, &rrl1, &sb1,
-                                    &sbl1, fsc, fsd, frc, frd, bsc, bsd, brc,
-                                    brd) != 1) {
+                                    &sbl1, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
+                                    &brc, &brd) != 1) {
     fprintf(stderr, "FAIL: Full-Z acquire failed\n");
     exit(1);
   }
@@ -1773,6 +1809,8 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
     sim_grid_t g_full, g_half;
     build_sim_grid(&g_full, 710 + ic * 2, nx, ny, nz, PW_FULLSPACE, 0, 1, 0);
     build_sim_grid(&g_half, 711 + ic * 2, nx, ny, nz, PW_FULLSPACE, 0, 1, 1);
+    sim_acquire_grid(&g_full, 0);
+    sim_acquire_grid(&g_half, 1);
     if (!g_half.is_half[0]) {
       fprintf(stderr, "FAIL: expected is_half=1 for UKS grad half parity\n");
       exit(1);
@@ -1891,12 +1929,12 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
   }
   void *rr_e = NULL, *sb_e = NULL;
   int64_t rrl_e = 0, sbl_e = 0;
-  int32_t fsc_e[NP], fsd_e[NP], frc_e[NP], frd_e[NP];
-  int32_t bsc_e[NP], bsd_e[NP], brc_e[NP], brd_e[NP];
+  const int32_t *fsc_e = NULL, *fsd_e = NULL, *frc_e = NULL, *frd_e = NULL;
+  const int32_t *bsc_e = NULL, *bsd_e = NULL, *brc_e = NULL, *brd_e = NULL;
   if (cp2k_mlir_pw_acquire_mpi_bufs(h_empty, 1, &rr_e, &rrl_e, &sb_e, &sbl_e,
-                                    fsc_e, fsd_e, frc_e, frd_e, bsc_e, bsd_e,
-                                    brc_e, brd_e) != 1 ||
-      !sb_e || sbl_e <= 0) {
+                                    &fsc_e, &fsd_e, &frc_e, &frd_e, &bsc_e,
+                                    &bsd_e, &brc_e, &brd_e) != 1 ||
+      !sb_e || sbl_e <= 0 || !bsc_e || !bsd_e) {
     fprintf(stderr, "FAIL: empty-rank acquire_mpi_bufs failed\n");
     exit(1);
   }

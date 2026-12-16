@@ -184,8 +184,6 @@ struct PwPlan {
   int32_t use_chunk_x_full = 0, use_chunk_x_half = 0;
   int32_t nthreads = 1, nrays_self_half = 0;
   int32_t full_ntiles = 0, half_ntiles = 0;
-  bool r2c_plans_ready = false, c2c_plans_ready = false;
-  size_t c_wrk_cap = 0;
 
   /* Per-rank counts, pitches, and MPI Alltoallv tables */
   std::vector<int32_t> nray_full, pitch_full, nray_half, pitch_half;
@@ -200,26 +198,47 @@ struct PwPlan {
   size_t aux_len_half = 1, aux_len_full = 1;
 
   /* Active scratch binding (borrowed from PwScratchPool or private fallback) */
-  int32_t pin_count = 0;
-  bool buf_leased = false;
-  bool using_pool = false;
-  fftw_complex *rr_ptr = nullptr;
-  size_t rr_cap = 0;
-  fftw_complex *sb_ptr = nullptr;
-  size_t sb_cap = 0;
-  fftw_complex *aux_ptr = nullptr;
-  size_t aux_cap = 0;
+  struct ScratchLease {
+    int32_t pin_count = 0;
+    bool leased = false;
+    bool using_pool = false;
+    fftw_complex *rr_ptr = nullptr;
+    size_t rr_cap = 0;
+    fftw_complex *sb_ptr = nullptr;
+    size_t sb_cap = 0;
+    fftw_complex *aux_ptr = nullptr;
+    size_t aux_cap = 0;
 
-  /* Private fallback buffers (nested borrow or unpinned legacy C calls only) */
-  FftwBuffer<fftw_complex> priv_rr_buf, priv_sb_buf, priv_aux_buf;
+    void clear_binding() noexcept {
+      leased = false;
+      using_pool = false;
+      rr_ptr = nullptr;
+      rr_cap = 0;
+      sb_ptr = nullptr;
+      sb_cap = 0;
+      aux_ptr = nullptr;
+      aux_cap = 0;
+    }
+  } lease{};
+
+  /* Private fallback buffers (nested borrow when shared pool is pinned) */
+  struct PrivateScratch {
+    FftwBuffer<fftw_complex> rr_buf, sb_buf, aux_buf;
+
+    void reset() noexcept {
+      rr_buf.reset();
+      sb_buf.reset();
+      aux_buf.reset();
+    }
+  } priv{};
 
   fftw_complex *rr_data(bool full_z = false) noexcept;
   fftw_complex *sb_data(bool full_z = false) noexcept;
-  fftw_complex *aux_data() noexcept { return aux_ptr; }
+  fftw_complex *aux_data() noexcept { return lease.aux_ptr; }
   double *aux_as_double() noexcept {
-    return reinterpret_cast<double *>(aux_ptr);
+    return reinterpret_cast<double *>(lease.aux_ptr);
   }
-  bool has_aux() const noexcept { return aux_ptr != nullptr; }
+  bool has_aux() const noexcept { return lease.aux_ptr != nullptr; }
   bool ensure_aux(size_t need) noexcept;
 
   /* Ray-plane linear index tables */
@@ -240,14 +259,38 @@ struct PwPlan {
   std::vector<int32_t> full_sym_pos, full_sym_neg;
   bool full_conj_ok = false, full_sym_all_present = false;
 
-  /* Single-threaded FFTW3 plans executed across OpenMP threads */
-  FftwPlan p_r2c_z, p_c2c_y_half_fw, p_c2c_y_half_bw, p_c2r_z;
-  FftwPlan p_c2c_z_fw, p_c2c_y_fw, p_c2c_y_bw, p_c2c_z_bw;
-  FftwPlan p_x_fw_b8, p_x_fw_b1, p_x_bw_b8, p_x_bw_b1;
-  FftwPlan p_x_str_fw_half, p_x_str_bw_half;
-  FftwPlan p_x_str_fw_full, p_x_str_bw_full;
+  /* Single-threaded FFTW3 plans & per-thread workspaces */
+  struct FftwResources {
+    bool r2c_ready = false, c2c_ready = false;
+    size_t c_wrk_cap = 0;
+    FftwPlan r2c_z, c2c_y_half_fw, c2c_y_half_bw, c2r_z;
+    FftwPlan c2c_z_fw, c2c_y_fw, c2c_y_bw, c2c_z_bw;
+    FftwPlan x_fw_b8, x_fw_b1, x_bw_b8, x_bw_b1;
+    FftwPlan x_str_fw_half, x_str_bw_half;
+    FftwPlan x_str_fw_full, x_str_bw_full;
+    std::vector<PwThrWs> thr;
 
-  std::vector<PwThrWs> thr;
+    void destroy_plans() noexcept {
+      r2c_z.reset();
+      c2c_y_half_fw.reset();
+      c2c_y_half_bw.reset();
+      c2r_z.reset();
+      c2c_z_fw.reset();
+      c2c_y_fw.reset();
+      c2c_y_bw.reset();
+      c2c_z_bw.reset();
+      x_fw_b8.reset();
+      x_fw_b1.reset();
+      x_bw_b8.reset();
+      x_bw_b1.reset();
+      x_str_fw_half.reset();
+      x_str_bw_half.reset();
+      x_str_fw_full.reset();
+      x_str_bw_full.reset();
+      r2c_ready = false;
+      c2c_ready = false;
+    }
+  } fftw{};
 };
 
 /* Thread-safe LRU cache owning all active PwPlan instances (no naked globals).
@@ -269,20 +312,15 @@ public:
 
   void release_plan(int32_t handle) noexcept;
 
-  int32_t acquire_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
-                           int64_t *rr_len, void **sb_buf, int64_t *sb_len,
-                           int32_t *fw_scount, int32_t *fw_sdispl,
-                           int32_t *fw_rcount, int32_t *fw_rdispl,
-                           int32_t *bw_scount, int32_t *bw_sdispl,
-                           int32_t *bw_rcount, int32_t *bw_rdispl) noexcept;
+  int32_t acquire_mpi_bufs(
+      int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
+      void **sb_buf, int64_t *sb_len, const int32_t **fw_scount,
+      const int32_t **fw_sdispl, const int32_t **fw_rcount,
+      const int32_t **fw_rdispl, const int32_t **bw_scount,
+      const int32_t **bw_sdispl, const int32_t **bw_rcount,
+      const int32_t **bw_rdispl) noexcept;
 
   void release_mpi_bufs(int32_t handle) noexcept;
-
-  void get_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
-                    int64_t *rr_len, void **sb_buf, int64_t *sb_len,
-                    int32_t *fw_scount, int32_t *fw_sdispl, int32_t *fw_rcount,
-                    int32_t *fw_rdispl, int32_t *bw_scount, int32_t *bw_sdispl,
-                    int32_t *bw_rcount, int32_t *bw_rdispl) noexcept;
 
   bool ensure_aux(PwPlan &p, size_t need) noexcept;
 

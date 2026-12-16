@@ -30,8 +30,6 @@ int32_t cp2k_mlir_pw_is_enabled(void);
 int32_t cp2k_mlir_pw_half_is_enabled(void);
 int32_t cp2k_mlir_pw_ray_xc_is_enabled(void);
 int32_t cp2k_mlir_pw_rspw_is_enabled(void);
-int32_t cp2k_mlir_pw_rs_fuse_is_enabled(void);
-int32_t cp2k_mlir_pw_uks_grad_half_is_enabled(void);
 
 /* Release all cached FFTW plans, ray maps, and persistent workspaces. */
 void cp2k_mlir_pw_finalize(void);
@@ -51,20 +49,15 @@ void cp2k_mlir_pw_plan_release(int32_t handle);
 
 int32_t cp2k_mlir_pw_acquire_mpi_bufs(
     int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
-    void **sb_buf, int64_t *sb_len, int32_t *fw_scount, int32_t *fw_sdispl,
-    int32_t *fw_rcount, int32_t *fw_rdispl, int32_t *bw_scount,
-    int32_t *bw_sdispl, int32_t *bw_rcount, int32_t *bw_rdispl);
+    void **sb_buf, int64_t *sb_len, const int32_t **fw_scount,
+    const int32_t **fw_sdispl, const int32_t **fw_rcount,
+    const int32_t **fw_rdispl, const int32_t **bw_scount,
+    const int32_t **bw_sdispl, const int32_t **bw_rcount,
+    const int32_t **bw_rdispl);
 void cp2k_mlir_pw_release_mpi_bufs(int32_t handle);
 void cp2k_mlir_pw_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
                                 int64_t *pool_aux_cap, int32_t *pool_pinned,
                                 int32_t *pinned_plans);
-
-void cp2k_mlir_pw_get_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
-                               int64_t *rr_len, void **sb_buf, int64_t *sb_len,
-                               int32_t *fw_scount, int32_t *fw_sdispl,
-                               int32_t *fw_rcount, int32_t *fw_rdispl,
-                               int32_t *bw_scount, int32_t *bw_sdispl,
-                               int32_t *bw_rcount, int32_t *bw_rdispl);
 
 /* ============================================================================
  * 3. Distributed Real (r3d <-> c1d) 3D FFT Stages (True 2x1D R2C/C2R + Half-Z)

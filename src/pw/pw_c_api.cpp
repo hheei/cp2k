@@ -17,9 +17,6 @@ cp2k::hpc::CachedEnvFlag g_pw_enabled("CP2K_MLIR_PW", 1);
 cp2k::hpc::CachedEnvFlag g_pw_half_enabled("CP2K_MLIR_PW_HALF", 1);
 cp2k::hpc::CachedEnvFlag g_pw_ray_xc_enabled("CP2K_MLIR_PW_RAY_XC", 1);
 cp2k::hpc::CachedEnvFlag g_pw_rspw_enabled("CP2K_MLIR_PW_RSPW", 1);
-cp2k::hpc::CachedEnvFlag g_pw_rs_fuse_enabled("CP2K_MLIR_RS_FUSE", 1);
-cp2k::hpc::CachedEnvFlag g_pw_uks_grad_half_enabled("CP2K_MLIR_UKS_GRAD_HALF",
-                                                    1);
 } // namespace
 
 extern "C" {
@@ -42,17 +39,6 @@ int32_t cp2k_mlir_pw_ray_xc_is_enabled(void) {
 
 int32_t cp2k_mlir_pw_rspw_is_enabled(void) {
   return g_pw_rspw_enabled.get() ? 1 : 0;
-}
-
-int32_t cp2k_mlir_pw_rs_fuse_is_enabled(void) {
-  return (cp2k_mlir_pw_is_enabled() && g_pw_rs_fuse_enabled.get()) ? 1 : 0;
-}
-
-int32_t cp2k_mlir_pw_uks_grad_half_is_enabled(void) {
-  return (cp2k_mlir_pw_is_enabled() && g_pw_half_enabled.get() &&
-          g_pw_uks_grad_half_enabled.get())
-             ? 1
-             : 0;
 }
 
 #if defined(__FFTW3)
@@ -79,9 +65,11 @@ void cp2k_mlir_pw_plan_release(int32_t handle) {
 
 int32_t cp2k_mlir_pw_acquire_mpi_bufs(
     int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
-    void **sb_buf, int64_t *sb_len, int32_t *fw_scount, int32_t *fw_sdispl,
-    int32_t *fw_rcount, int32_t *fw_rdispl, int32_t *bw_scount,
-    int32_t *bw_sdispl, int32_t *bw_rcount, int32_t *bw_rdispl) {
+    void **sb_buf, int64_t *sb_len, const int32_t **fw_scount,
+    const int32_t **fw_sdispl, const int32_t **fw_rcount,
+    const int32_t **fw_rdispl, const int32_t **bw_scount,
+    const int32_t **bw_sdispl, const int32_t **bw_rcount,
+    const int32_t **bw_rdispl) {
   return cp2k::pw::PwPlanRegistry::instance().acquire_mpi_bufs(
       handle, use_half, rr_buf, rr_len, sb_buf, sb_len, fw_scount, fw_sdispl,
       fw_rcount, fw_rdispl, bw_scount, bw_sdispl, bw_rcount, bw_rdispl);
@@ -96,17 +84,6 @@ void cp2k_mlir_pw_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
                                 int32_t *pinned_plans) {
   cp2k::pw::PwPlanRegistry::instance().get_scratch_stats(
       pool_rr_cap, pool_sb_cap, pool_aux_cap, pool_pinned, pinned_plans);
-}
-
-void cp2k_mlir_pw_get_mpi_bufs(int32_t handle, int32_t use_half, void **rr_buf,
-                               int64_t *rr_len, void **sb_buf, int64_t *sb_len,
-                               int32_t *fw_scount, int32_t *fw_sdispl,
-                               int32_t *fw_rcount, int32_t *fw_rdispl,
-                               int32_t *bw_scount, int32_t *bw_sdispl,
-                               int32_t *bw_rcount, int32_t *bw_rdispl) {
-  cp2k::pw::PwPlanRegistry::instance().get_mpi_bufs(
-      handle, use_half, rr_buf, rr_len, sb_buf, sb_len, fw_scount, fw_sdispl,
-      fw_rcount, fw_rdispl, bw_scount, bw_sdispl, bw_rcount, bw_rdispl);
 }
 
 void cp2k_mlir_pw_r3d_yz_fw_pack(int32_t handle, const double *r3d) {
@@ -319,11 +296,12 @@ int32_t cp2k_mlir_pw_plan_ensure(int32_t, int32_t, int32_t, int32_t, int32_t,
   return -1;
 }
 void cp2k_mlir_pw_plan_release(int32_t) {}
-int32_t cp2k_mlir_pw_acquire_mpi_bufs(int32_t, int32_t, void **rr_buf,
-                                      int64_t *rr_len, void **sb_buf,
-                                      int64_t *sb_len, int32_t *, int32_t *,
-                                      int32_t *, int32_t *, int32_t *,
-                                      int32_t *, int32_t *, int32_t *) {
+int32_t cp2k_mlir_pw_acquire_mpi_bufs(
+    int32_t, int32_t, void **rr_buf, int64_t *rr_len, void **sb_buf,
+    int64_t *sb_len, const int32_t **fw_scount, const int32_t **fw_sdispl,
+    const int32_t **fw_rcount, const int32_t **fw_rdispl,
+    const int32_t **bw_scount, const int32_t **bw_sdispl,
+    const int32_t **bw_rcount, const int32_t **bw_rdispl) {
   if (rr_buf)
     *rr_buf = nullptr;
   if (rr_len)
@@ -332,6 +310,22 @@ int32_t cp2k_mlir_pw_acquire_mpi_bufs(int32_t, int32_t, void **rr_buf,
     *sb_buf = nullptr;
   if (sb_len)
     *sb_len = 0;
+  if (fw_scount)
+    *fw_scount = nullptr;
+  if (fw_sdispl)
+    *fw_sdispl = nullptr;
+  if (fw_rcount)
+    *fw_rcount = nullptr;
+  if (fw_rdispl)
+    *fw_rdispl = nullptr;
+  if (bw_scount)
+    *bw_scount = nullptr;
+  if (bw_sdispl)
+    *bw_sdispl = nullptr;
+  if (bw_rcount)
+    *bw_rcount = nullptr;
+  if (bw_rdispl)
+    *bw_rdispl = nullptr;
   return 0;
 }
 void cp2k_mlir_pw_release_mpi_bufs(int32_t) {}
@@ -349,10 +343,6 @@ void cp2k_mlir_pw_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
   if (pinned_plans)
     *pinned_plans = 0;
 }
-void cp2k_mlir_pw_get_mpi_bufs(int32_t, int32_t, void **, int64_t *, void **,
-                               int64_t *, int32_t *, int32_t *, int32_t *,
-                               int32_t *, int32_t *, int32_t *, int32_t *,
-                               int32_t *) {}
 void cp2k_mlir_pw_r3d_yz_fw_pack(int32_t, const double *) {}
 void cp2k_mlir_pw_r3d_x_fw_gather(int32_t, double, double *) {}
 void cp2k_mlir_pw_r3d_scatter_x_bw(int32_t, const double *) {}

@@ -416,11 +416,6 @@ MODULE qs_dispersion_nonloc
          IMPORT :: C_INT32_T
          INTEGER(KIND=C_INT32_T)                            :: v
       END FUNCTION cp2k_mlir_vdw_get_batch
-      FUNCTION cp2k_mlir_vdw_get_q0_bin() RESULT(v) &
-         BIND(C, name="cp2k_mlir_vdw_get_q0_bin")
-         IMPORT :: C_INT32_T
-         INTEGER(KIND=C_INT32_T)                            :: v
-      END FUNCTION cp2k_mlir_vdw_get_q0_bin
       SUBROUTINE cp2k_mlir_vdw_q0_bin(n, nqs, compute_bw, q_cut, q_min, Z_ab, epsr_c, q_mesh, &
                                       rho, gx, gy, gz, q0, dq0_drho, dq0_dgradrho, bin8_fw, &
                                       bin8_bw) &
@@ -4788,7 +4783,7 @@ CONTAINS
          END IF
       END IF
       use_q0_bin = (batch_cfg == 2 .AND. nqs >= 2 .AND. nqs <= 128 .AND. &
-                    (cp2k_mlir_vdw_get_q0_bin() /= 0_C_INT32_T) .AND. &
+                    (cp2k_mlir_vdw_is_enabled() /= 0_C_INT32_T) .AND. &
                     (dispersion_env%nl_type == vdw_nl_DRSLL .OR. &
                      dispersion_env%nl_type == vdw_nl_LMKLL))
       ! Agree across all MPI ranks
