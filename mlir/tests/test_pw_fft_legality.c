@@ -1687,6 +1687,136 @@ static void test_scratch_pool_and_pinning(void) {
          "sharing, aux reuse, nested fallback, LRU pin, deferred clear\n");
 }
 
+static void test_uks_grad_half_vs_full_and_empty(void) {
+  /* 1. Parity between Half-Z per-spin Hermitian gradient and Full-Z paired
+   * gradient on both even (16x16x18) and odd (15x17x19) grids. */
+  const int dims[2][3] = {{16, 16, 18}, {15, 17, 19}};
+  const double b_vec[3] = {0.57, 0.43, 0.39};
+  for (int ic = 0; ic < 2; ic++) {
+    const int nx = dims[ic][0], ny = dims[ic][1], nz = dims[ic][2];
+    const int nyq[3] = {(nx & 1) ? (nx + 1) : -(nx / 2),
+                        (ny & 1) ? (ny + 1) : -(ny / 2),
+                        (nz & 1) ? (nz + 1) : -(nz / 2)};
+    sim_grid_t g_full, g_half;
+    build_sim_grid(&g_full, 710 + ic * 2, nx, ny, nz, PW_FULLSPACE, 0, 1, 0);
+    build_sim_grid(&g_half, 711 + ic * 2, nx, ny, nz, PW_FULLSPACE, 0, 1, 1);
+    if (!g_half.is_half[0]) {
+      fprintf(stderr, "FAIL: expected is_half=1 for UKS grad half parity\n");
+      exit(1);
+    }
+
+    double *rg1[NP], *rg2[NP];
+    double *da_f[3][NP], *db_f[3][NP], *da_h[3][NP], *db_h[3][NP];
+    for (int ip = 0; ip < NP; ip++) {
+      int ng = g_full.ngpts[ip];
+      rg1[ip] = (double *)calloc((size_t)(ng > 0 ? ng : 1) * 2, sizeof(double));
+      rg2[ip] = (double *)calloc((size_t)(ng > 0 ? ng : 1) * 2, sizeof(double));
+      for (int g = 0; g < ng; g++) {
+        rg1[ip][2 * g + 0] = sin(0.13 * (g + 1) + 0.7 * ip);
+        rg1[ip][2 * g + 1] = cos(0.19 * (g + 1) - 0.5 * ip);
+        rg2[ip][2 * g + 0] = cos(0.17 * (g + 1) + 0.3 * ip);
+        rg2[ip][2 * g + 1] = sin(0.23 * (g + 1) + 0.9 * ip);
+      }
+      size_t rsz = (size_t)g_full.x_cnt[ip] * (size_t)ny * (size_t)nz;
+      for (int d = 0; d < 3; d++) {
+        da_f[d][ip] = (double *)calloc(rsz > 0 ? rsz : 1, sizeof(double));
+        db_f[d][ip] = (double *)calloc(rsz > 0 ? rsz : 1, sizeof(double));
+        da_h[d][ip] = (double *)calloc(rsz > 0 ? rsz : 1, sizeof(double));
+        db_h[d][ip] = (double *)calloc(rsz > 0 ? rsz : 1, sizeof(double));
+      }
+    }
+
+    /* Full-Z paired reference */
+    for (int ip = 0; ip < NP; ip++) {
+      if (cp2k_mlir_pw_pair_scatter_store(g_full.handles[ip], rg1[ip],
+                                          rg2[ip]) != 1) {
+        fprintf(stderr, "FAIL: pair_scatter_store failed in parity test\n");
+        exit(1);
+      }
+    }
+    for (int d = 0; d < 3; d++) {
+      for (int ip = 0; ip < NP; ip++)
+        cp2k_mlir_pw_ray_derive_x_bw(g_full.handles[ip], d, b_vec[d], nyq[d]);
+      sim_alltoallv(&g_full, 0, 1);
+      for (int ip = 0; ip < NP; ip++)
+        cp2k_mlir_pw_pair_yz_bw_unpack(g_full.handles[ip], da_f[d][ip],
+                                       db_f[d][ip], 0);
+    }
+
+    /* Half-Z per-spin path */
+    for (int ispin = 0; ispin < 2; ispin++) {
+      for (int ip = 0; ip < NP; ip++)
+        cp2k_mlir_pw_r3d_scatter_store(g_half.handles[ip],
+                                       ispin == 0 ? rg1[ip] : rg2[ip]);
+      for (int d = 0; d < 3; d++) {
+        for (int ip = 0; ip < NP; ip++)
+          cp2k_mlir_pw_ray_derive_x_bw_rks(g_half.handles[ip], d, b_vec[d],
+                                           nyq[d]);
+        sim_alltoallv(&g_half, 1, 1);
+        for (int ip = 0; ip < NP; ip++)
+          cp2k_mlir_pw_r3d_yz_bw_unpack(
+              g_half.handles[ip], ispin == 0 ? da_h[d][ip] : db_h[d][ip]);
+      }
+    }
+
+    double max_err = 0.0, max_ref = 0.0;
+    for (int d = 0; d < 3; d++) {
+      for (int ip = 0; ip < NP; ip++) {
+        size_t rsz = (size_t)g_full.x_cnt[ip] * (size_t)ny * (size_t)nz;
+        for (size_t k = 0; k < rsz; k++) {
+          double ea = fabs(da_h[d][ip][k] - da_f[d][ip][k]);
+          double eb = fabs(db_h[d][ip][k] - db_f[d][ip][k]);
+          if (ea > max_err) max_err = ea;
+          if (eb > max_err) max_err = eb;
+          double ra = fabs(da_f[d][ip][k]);
+          double rb = fabs(db_f[d][ip][k]);
+          if (ra > max_ref) max_ref = ra;
+          if (rb > max_ref) max_ref = rb;
+        }
+      }
+    }
+    double rel = max_err / (max_ref + 1e-30);
+    if (rel > 1e-13) {
+      fprintf(stderr, "FAIL: UKS Half-Z vs Full-Z grad %dx%dx%d rel=%.3e\n", nx,
+              ny, nz, rel);
+      exit(1);
+    }
+    printf("[UKS Half-Z vs Full-Z Grad %2dx%2dx%2d   ] rel=%.3e PASS\n", nx, ny,
+           nz, rel);
+
+    for (int ip = 0; ip < NP; ip++) {
+      free(rg1[ip]);
+      free(rg2[ip]);
+      for (int d = 0; d < 3; d++) {
+        free(da_f[d][ip]);
+        free(db_f[d][ip]);
+        free(da_h[d][ip]);
+        free(db_h[d][ip]);
+      }
+    }
+    free_sim_grid(&g_full);
+    free_sim_grid(&g_half);
+  }
+
+  /* 2. Empty-rank safety: ngpts == 0 && nrays_self_half > 0 on Half-Z plan */
+  sim_grid_t g_e;
+  build_sim_grid(&g_e, 720, 16, 16, 18, PW_FULLSPACE, 0, 1, 1);
+  int32_t is_h = 0;
+  int32_t h_empty = cp2k_mlir_pw_plan_ensure(
+      721, g_e.nx, g_e.ny, g_e.nz, g_e.x_cnt[0], NP, 0, g_e.max_nray, g_e.yzp,
+      g_e.nyzray, g_e.x_start, g_e.x_cnt, PW_FULLSPACE, 0, 0, NULL, 1, 1,
+      &is_h);
+  if (h_empty < 0 || !is_h) {
+    fprintf(stderr, "FAIL: empty-rank Half-Z plan_ensure failed\n");
+    exit(1);
+  }
+  double dummy_c[2] = {0.0, 0.0};
+  cp2k_mlir_pw_r3d_scatter_store(h_empty, dummy_c);
+  cp2k_mlir_pw_ray_derive_x_bw_rks(h_empty, 0, 0.5, 8);
+  free_sim_grid(&g_e);
+  printf("[UKS Half-Z ngpts==0 && nrays_half>0  ] ASan-clean PASS\n");
+}
+
 int main(void) {
   test_real_case("HALFSPACE even 16x16x18 (sph=0)", 1, 16, 16, 18, PW_HALFSPACE,
                  0, 1, 1);
@@ -1745,6 +1875,7 @@ int main(void) {
   test_pw_copy_pack_kernels();
   test_pw_axpy_and_gidx();
   test_scratch_pool_and_pinning();
+  test_uks_grad_half_vs_full_and_empty();
   cp2k_mlir_pw_finalize();
   printf("ALL PW/FFT LEGALITY TESTS PASSED (0 leaks expected under "
          "ASan/UBSan)!\n");

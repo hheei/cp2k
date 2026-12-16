@@ -18,6 +18,8 @@ cp2k::hpc::CachedEnvFlag g_pw_half_enabled("CP2K_MLIR_PW_HALF", 1);
 cp2k::hpc::CachedEnvFlag g_pw_ray_xc_enabled("CP2K_MLIR_PW_RAY_XC", 1);
 cp2k::hpc::CachedEnvFlag g_pw_rspw_enabled("CP2K_MLIR_PW_RSPW", 1);
 cp2k::hpc::CachedEnvFlag g_pw_rs_fuse_enabled("CP2K_MLIR_RS_FUSE", 1);
+cp2k::hpc::CachedEnvFlag g_pw_uks_grad_half_enabled("CP2K_MLIR_UKS_GRAD_HALF",
+                                                    1);
 } // namespace
 
 extern "C" {
@@ -44,6 +46,13 @@ int32_t cp2k_mlir_pw_rspw_is_enabled(void) {
 
 int32_t cp2k_mlir_pw_rs_fuse_is_enabled(void) {
   return (cp2k_mlir_pw_is_enabled() && g_pw_rs_fuse_enabled.get()) ? 1 : 0;
+}
+
+int32_t cp2k_mlir_pw_uks_grad_half_is_enabled(void) {
+  return (cp2k_mlir_pw_is_enabled() && g_pw_half_enabled.get() &&
+          g_pw_uks_grad_half_enabled.get())
+             ? 1
+             : 0;
 }
 
 #if defined(__FFTW3)

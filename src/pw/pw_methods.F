@@ -148,6 +148,11 @@ MODULE pw_methods
          IMPORT :: C_INT
          INTEGER(KIND=C_INT)                                :: res
       END FUNCTION cp2k_mlir_pw_rs_fuse_is_enabled
+      FUNCTION cp2k_mlir_pw_uks_grad_half_is_enabled() RESULT(res) &
+         BIND(C, name="cp2k_mlir_pw_uks_grad_half_is_enabled")
+         IMPORT :: C_INT
+         INTEGER(KIND=C_INT)                                :: res
+      END FUNCTION cp2k_mlir_pw_uks_grad_half_is_enabled
       FUNCTION cp2k_mlir_pw_plan_ensure(grid_id, nx, ny, nz, nx_loc, np, my_pos, max_nray, &
                                         yzp, nyzray, x_start, x_cnt, grid_span, spherical, &
                                         ngpts, g_hat, plan_style, want_half, out_is_half) &
@@ -3508,7 +3513,7 @@ CONTAINS
                      CHARACTER(len=*), PARAMETER                        :: routineN = 'pw_mlir_xc_grad_ray'
 
                      COMPLEX(KIND=dp), DIMENSION(1)                     :: dummy_c
-                     INTEGER                                            :: handle, idir
+                     INTEGER                                            :: half_ok, handle, idir
                      INTEGER(KIND=C_INT)                                :: is_half, plan_h, scattered
                      LOGICAL                                            :: use_rho_g
                      REAL(KIND=dp)                                      :: norm
@@ -3519,20 +3524,98 @@ CONTAINS
                      IF (cp2k_mlir_pw_ray_xc_is_enabled() == 0_C_INT) RETURN
                      IF (pw_grid%grid_span /= FULLSPACE .OR. pw_grid%spherical) RETURN
                      IF (SIZE(rho_ra%array, 2) /= pw_grid%npts(2) .OR. SIZE(rho_ra%array, 3) /= pw_grid%npts(3)) RETURN
+
+                     dummy_r = 0.0_dp
+                     dummy_c = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
+                     use_rho_g = PRESENT(rho_ga) .AND. PRESENT(rho_gb)
+                     IF (use_rho_g) THEN
+                        use_rho_g = ASSOCIATED(rho_ga%pw_grid, rho_ra%pw_grid) .AND. &
+                                    ASSOCIATED(rho_gb%pw_grid, rho_rb%pw_grid)
+                     END IF
+
+                     ! Prefer Half-Z R2C per spin when enabled and agreed across all MPI ranks
+                     ! (keeps PwScratchPool Half-Z-sized and replaces 2D C2C with faster 2D C2R)
+                     IF (cp2k_mlir_pw_uks_grad_half_is_enabled() /= 0_C_INT) THEN
+                        plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
+                        half_ok = MERGE(1, 0, plan_h >= 0_C_INT .AND. is_half /= 0_C_INT)
+                        CALL pw_grid%para%group%min(half_ok)
+                        IF (half_ok == 1) THEN
+                           CALL timeset(routineN, handle)
+                           CALL pw_mlir_mpi_bind(plan_h, 1_C_INT, pw_grid%para%group%num_pe, mpi)
+                           norm = 1.0_dp/REAL(PRODUCT(INT(pw_grid%npts, KIND=int_8)), KIND=dp)
+
+                           ! Spin alpha
+                           IF (use_rho_g) THEN
+                              IF (SIZE(rho_ga%array) > 0) THEN
+                                 CALL cp2k_mlir_pw_r3d_scatter_store(plan_h, rho_ga%array)
+                              ELSE
+                                 CALL cp2k_mlir_pw_r3d_scatter_store(plan_h, dummy_c)
+                              END IF
+                           ELSE
+                              IF (SIZE(rho_ra%array) > 0) THEN
+                                 CALL cp2k_mlir_pw_r3d_yz_fw_pack(plan_h, rho_ra%array)
+                              ELSE
+                                 CALL cp2k_mlir_pw_r3d_yz_fw_pack(plan_h, dummy_r)
+                              END IF
+                              CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
+                                                               mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                              CALL cp2k_mlir_pw_ray_x_fw_store_rks(plan_h, norm)
+                           END IF
+                           DO idir = 1, 3
+                              CALL cp2k_mlir_pw_ray_derive_x_bw_rks(plan_h, INT(idir - 1, KIND=C_INT), &
+                                                                    b_vec(idir), INT(nyq(idir), KIND=C_INT))
+                              CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
+                                                               mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
+                              IF (SIZE(drho_a(idir)%array) > 0) THEN
+                                 CALL cp2k_mlir_pw_r3d_yz_bw_unpack(plan_h, drho_a(idir)%array)
+                              ELSE
+                                 CALL cp2k_mlir_pw_r3d_yz_bw_unpack(plan_h, dummy_r)
+                              END IF
+                           END DO
+
+                           ! Spin beta
+                           IF (use_rho_g) THEN
+                              IF (SIZE(rho_gb%array) > 0) THEN
+                                 CALL cp2k_mlir_pw_r3d_scatter_store(plan_h, rho_gb%array)
+                              ELSE
+                                 CALL cp2k_mlir_pw_r3d_scatter_store(plan_h, dummy_c)
+                              END IF
+                           ELSE
+                              IF (SIZE(rho_rb%array) > 0) THEN
+                                 CALL cp2k_mlir_pw_r3d_yz_fw_pack(plan_h, rho_rb%array)
+                              ELSE
+                                 CALL cp2k_mlir_pw_r3d_yz_fw_pack(plan_h, dummy_r)
+                              END IF
+                              CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
+                                                               mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                              CALL cp2k_mlir_pw_ray_x_fw_store_rks(plan_h, norm)
+                           END IF
+                           DO idir = 1, 3
+                              CALL cp2k_mlir_pw_ray_derive_x_bw_rks(plan_h, INT(idir - 1, KIND=C_INT), &
+                                                                    b_vec(idir), INT(nyq(idir), KIND=C_INT))
+                              CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
+                                                               mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
+                              IF (SIZE(drho_b(idir)%array) > 0) THEN
+                                 CALL cp2k_mlir_pw_r3d_yz_bw_unpack(plan_h, drho_b(idir)%array)
+                              ELSE
+                                 CALL cp2k_mlir_pw_r3d_yz_bw_unpack(plan_h, dummy_r)
+                              END IF
+                           END DO
+
+                           CALL pw_mlir_mpi_release(mpi)
+                           done = .TRUE.
+                           CALL timestop(handle)
+                           RETURN
+                        END IF
+                     END IF
+
                      plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
                      IF (plan_h < 0_C_INT) RETURN
 
                      CALL timeset(routineN, handle)
                      CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid%para%group%num_pe, mpi)
 
-                     dummy_r = 0.0_dp
-                     dummy_c = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
                      scattered = 0_C_INT
-                     use_rho_g = PRESENT(rho_ga) .AND. PRESENT(rho_gb)
-                     IF (use_rho_g) THEN
-                        use_rho_g = ASSOCIATED(rho_ga%pw_grid, rho_ra%pw_grid) .AND. &
-                                    ASSOCIATED(rho_gb%pw_grid, rho_rb%pw_grid)
-                     END IF
                      IF (use_rho_g) THEN
                         IF (SIZE(rho_ga%array) > 0 .AND. SIZE(rho_gb%array) > 0) THEN
                            scattered = cp2k_mlir_pw_pair_scatter_store(plan_h, rho_ga%array, rho_gb%array)

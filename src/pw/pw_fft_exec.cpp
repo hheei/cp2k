@@ -347,6 +347,10 @@ inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
   if (nr <= 0)
     return;
   const int64_t n_pts = static_cast<int64_t>(nx) * nr;
+  if (ngpts <= 0) {
+    std::memset(dst, 0, static_cast<size_t>(n_pts) * 2 * sizeof(double));
+    return;
+  }
 
   if (p.is_half) {
     if (p.grid_span == kPwGridHalfspace) {
@@ -378,6 +382,10 @@ inline void scatter_c1d_to_rays(const PwPlan &p, const double *pw_c1d,
       for (int32_t k = 0; k < p.hs_n_self_conj; ++k)
         dst[2LL * p.hs_self_conj_dst[k] + 1] = 0.0;
     } else {
+      if (p.fs_sym_pos.empty() || p.fs_sym_neg.empty()) {
+        std::memset(dst, 0, static_cast<size_t>(n_pts) * 2 * sizeof(double));
+        return;
+      }
       const int32_t *spos = p.fs_sym_pos.data();
       const int32_t *sneg = p.fs_sym_neg.data();
       if (p.fs_sym_all_present) {
@@ -436,6 +444,10 @@ inline void scatter_c1d_gidx_to_rays(const PwPlan &p, const double *pw_c1d_fine,
   if (nr <= 0)
     return;
   const int64_t n_pts = static_cast<int64_t>(nx) * nr;
+  if (ngpts <= 0) {
+    std::memset(dst, 0, static_cast<size_t>(n_pts) * 2 * sizeof(double));
+    return;
+  }
 
   if (p.is_half) {
     if (p.grid_span == kPwGridHalfspace) {
