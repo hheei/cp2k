@@ -587,6 +587,67 @@ static void test_div_hpot_and_bw_pad(void) {
     free(tb);
     free(dh);
   }
+  /* Large nx > 512 (zero-heap stack strip) + invalid-dimension/NULL guards */
+  {
+    const int nx = 600, ny = 8, nz_h = 5, r_tile = 4, rcur = 3, ir0 = 1,
+              ray_off_self = 2;
+    const int nyq_x = -nx / 2, nyq_y = -ny / 2, nyq_z = -999;
+    const double inv_N = 1.0 / (double)(nx * ny * 8);
+    size_t tb_len = (size_t)3 * r_tile * nx * 2U;
+    size_t dh_len = (size_t)(ir0 + rcur) * nx * 2U;
+    double *tb = (double *)malloc(tb_len * sizeof(double));
+    double *dh = (double *)malloc(dh_len * sizeof(double));
+    for (size_t i = 0; i < tb_len; i++)
+      tb[i] = sin(0.07 * (double)i + 0.2);
+    for (size_t i = 0; i < dh_len; i++)
+      dh[i] = NAN;
+    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, ir0,
+                                      ray_off_self, nyq_x, nyq_y, nyq_z, b_vec,
+                                      inv_N, tb, dh);
+    for (int r = 0; r < rcur; r++) {
+      int iray0 = ir0 + r;
+      int g_ray0 = ray_off_self + iray0;
+      int iz_h0 = g_ray0 % nz_h;
+      int iy0 = g_ray0 / nz_h;
+      int ky = (iy0 > (ny - 1) / 2) ? (iy0 - ny) : iy0;
+      int ky_eff = (ky == nyq_y) ? 0 : ky;
+      int kz_eff = (iz_h0 == nyq_z) ? 0 : iz_h0;
+      for (int ix = 0; ix < nx; ix++) {
+        int kx = (ix > (nx - 1) / 2) ? (ix - nx) : ix;
+        int kx_eff = (kx == nyq_x) ? 0 : kx;
+        double ref_re = 0.0, ref_im = 0.0;
+        for (int idir = 0; idir < 3; idir++) {
+          double gs = ((double)kx_eff * b_vec[0 * 3 + idir] +
+                       (double)ky_eff * b_vec[1 * 3 + idir] +
+                       (double)kz_eff * b_vec[2 * 3 + idir]) *
+                      inv_N;
+          size_t tidx =
+              (((size_t)idir * (size_t)r_tile + (size_t)r) * (size_t)nx +
+               (size_t)ix) *
+              2U;
+          ref_re += tb[tidx + 1] * gs;
+          ref_im -= tb[tidx + 0] * gs;
+        }
+        size_t didx = ((size_t)iray0 * (size_t)nx + (size_t)ix) * 2U;
+        accum_err = fmax(accum_err, fabs(dh[didx] - ref_re));
+        accum_err = fmax(accum_err, fabs(dh[didx + 1] - ref_im));
+      }
+    }
+    /* Invalid dims / rcur > r_tile / NULL pointers must no-op without crash */
+    cp2k_mlir_vdw_div_hpot_accum_tile(0, ny, nz_h, r_tile, rcur, 0, 0, nyq_x,
+                                      nyq_y, nyq_z, b_vec, inv_N, tb, dh);
+    cp2k_mlir_vdw_div_hpot_accum_tile(nx, 0, nz_h, r_tile, rcur, 0, 0, nyq_x,
+                                      nyq_y, nyq_z, b_vec, inv_N, tb, dh);
+    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, 0, r_tile, rcur, 0, 0, nyq_x,
+                                      nyq_y, nyq_z, b_vec, inv_N, tb, dh);
+    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, r_tile + 1, 0, 0,
+                                      nyq_x, nyq_y, nyq_z, b_vec, inv_N, tb,
+                                      dh);
+    cp2k_mlir_vdw_div_hpot_accum_tile(nx, ny, nz_h, r_tile, rcur, 0, 0, nyq_x,
+                                      nyq_y, nyq_z, NULL, inv_N, NULL, NULL);
+    free(tb);
+    free(dh);
+  }
   if (accum_err > 1e-14) {
     fprintf(stderr, "div_hpot_accum_tile err=%.3e\n", accum_err);
     fail("div_hpot_accum_tile mismatch");

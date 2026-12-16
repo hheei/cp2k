@@ -630,7 +630,9 @@ void cp2k_mlir_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
                                        int32_t nyq_z, const double *b_vec,
                                        double inv_N, const double *tb_ri,
                                        double *div_h_ri) {
-  if (nx <= 0 || rcur <= 0)
+  if (nx <= 0 || ny <= 0 || nz_h <= 0 || r_tile <= 0 || rcur <= 0 ||
+      rcur > r_tile || ir0 < 0 || ray_off_self < 0 || !b_vec || !tb_ri ||
+      !div_h_ri)
     return;
   const double b00 = b_vec[0] * inv_N, b10 = b_vec[1] * inv_N,
                b20 = b_vec[2] * inv_N;
@@ -643,18 +645,7 @@ void cp2k_mlir_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
   const size_t dir_stride =
       static_cast<size_t>(r_tile) * static_cast<size_t>(nx) * 2U;
 
-  alignas(64) double kx_stack[512];
-  std::vector<double> kx_heap;
-  double *kx_eff = kx_stack;
-  if (nx > 512) {
-    kx_heap.resize(static_cast<size_t>(nx));
-    kx_eff = kx_heap.data();
-  }
-  for (int32_t ix = 0; ix < nx; ++ix) {
-    const int32_t kx = (ix > half_x) ? (ix - nx) : ix;
-    kx_eff[ix] = static_cast<double>((kx == nyq_x) ? 0 : kx);
-  }
-
+  alignas(64) double kx_strip[kQ0Tile];
   for (int32_t r = 0; r < rcur; ++r) {
     const int32_t iray0 = ir0 + r;
     const int32_t g_ray0 = ray_off_self + iray0;
@@ -676,12 +667,18 @@ void cp2k_mlir_vdw_div_hpot_accum_tile(int32_t nx, int32_t ny, int32_t nz_h,
 
     int32_t ix = 0;
     for (; ix <= nx - kQ0Tile; ix += kQ0Tile) {
-      vdw_div_hpot_ray_tile64(kx_eff + ix, t0 + 2LL * ix, t1 + 2LL * ix,
+      for (int32_t l = 0; l < kQ0Tile; ++l) {
+        const int32_t j = ix + l;
+        const int32_t kx = (j > half_x) ? (j - nx) : j;
+        kx_strip[l] = static_cast<double>((kx == nyq_x) ? 0 : kx);
+      }
+      vdw_div_hpot_ray_tile64(kx_strip, t0 + 2LL * ix, t1 + 2LL * ix,
                               t2 + 2LL * ix, c0, c1, c2, b00, b10, b20,
                               dst + 2LL * ix);
     }
     for (; ix < nx; ++ix) {
-      const double kx = kx_eff[ix];
+      const int32_t kx_i = (ix > half_x) ? (ix - nx) : ix;
+      const double kx = static_cast<double>((kx_i == nyq_x) ? 0 : kx_i);
       const double g0 = c0 + kx * b00;
       const double g1 = c1 + kx * b10;
       const double g2 = c2 + kx * b20;

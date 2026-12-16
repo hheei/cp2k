@@ -313,12 +313,12 @@ public:
   void release_plan(int32_t handle) noexcept;
 
   int32_t acquire_mpi_bufs(
-      int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
-      void **sb_buf, int64_t *sb_len, const int32_t **fw_scount,
-      const int32_t **fw_sdispl, const int32_t **fw_rcount,
-      const int32_t **fw_rdispl, const int32_t **bw_scount,
-      const int32_t **bw_sdispl, const int32_t **bw_rcount,
-      const int32_t **bw_rdispl) noexcept;
+      int32_t handle, int32_t use_half, int32_t need_yz, void **rr_buf,
+      int64_t *rr_len, void **sb_buf, int64_t *sb_len,
+      const int32_t **fw_scount, const int32_t **fw_sdispl,
+      const int32_t **fw_rcount, const int32_t **fw_rdispl,
+      const int32_t **bw_scount, const int32_t **bw_sdispl,
+      const int32_t **bw_rcount, const int32_t **bw_rdispl) noexcept;
 
   void release_mpi_bufs(int32_t handle) noexcept;
 
@@ -340,6 +340,9 @@ private:
     int32_t owner_handle = -1;
     bool pinned = false;
   };
+
+  bool ensure_r2c_plans_locked(PwPlan &p) noexcept;
+  bool ensure_c2c_plans_locked(PwPlan &p) noexcept;
 
   PwPlanRegistry() = default;
   PwPlanRegistry(const PwPlanRegistry &) = delete;

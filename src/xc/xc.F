@@ -127,13 +127,13 @@ MODULE xc
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: dt, nt
          REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: dx, dy, dz
       END SUBROUTINE cp2k_mlir_xc_post_div_scale_rks
-      SUBROUTINE cp2k_mlir_xc_vdw_rks_fxc(n, drho_cutoff, dt, nt, out) &
+      SUBROUTINE cp2k_mlir_xc_vdw_rks_fxc(n, drho_cutoff, nt, dt) &
          BIND(C, name="cp2k_mlir_xc_vdw_rks_fxc")
          IMPORT :: C_DOUBLE, C_INT64_T
          INTEGER(KIND=C_INT64_T), VALUE                     :: n
          REAL(KIND=C_DOUBLE), VALUE                         :: drho_cutoff
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: dt, nt
-         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: out
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(IN)      :: nt
+         REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(INOUT)   :: dt
       END SUBROUTINE cp2k_mlir_xc_vdw_rks_fxc
       SUBROUTINE cp2k_mlir_xc_vdw_uks_flux(n, drho_cutoff, da, na, db, nb, ax, ay, az, bx, by, bz) &
          BIND(C, name="cp2k_mlir_xc_vdw_uks_flux")
@@ -650,6 +650,7 @@ CONTAINS
          POINTER                                         :: norm_drhoa_ptr, norm_drhob_ptr
       TYPE(xc_derivative_type), POINTER                  :: deriv_a, deriv_b, deriv_t
 #if defined(__LIBXC)
+      INTEGER                                            :: fused_flag
       INTEGER, DIMENSION(3)                              :: n_deriv
       LOGICAL                                            :: can_fused_optb86b_pw92, &
                                                             rks_ray_grad_done, want_drho_tot
@@ -725,6 +726,9 @@ CONTAINS
                                   (cp2k_libxc_fused_optb86b_pw92_available( &
                                    MERGE(1_C_INT, 0_C_INT, lsd)) /= 0_C_INT)
       END IF
+      fused_flag = MERGE(1, 0, can_fused_optb86b_pw92)
+      CALL pw_grid%para%group%min(fused_flag)
+      can_fused_optb86b_pw92 = (fused_flag == 1)
       IF (can_fused_optb86b_pw92) THEN
          rho_cutoff = section_get_rval(xc_section, "density_cutoff")
          drho_cutoff = section_get_rval(xc_section, "gradient_cutoff")
@@ -1049,7 +1053,7 @@ CONTAINS
                   IF (npoints > 0) THEN
                      CALL cp2k_mlir_xc_vdw_rks_fxc( &
                         INT(npoints, KIND=C_INT64_T), drho_cutoff, &
-                        deriv_t%deriv_data, norm_drho, deriv_t%deriv_data)
+                        norm_drho, deriv_t%deriv_data)
                   END IF
                   xc_div_handoff%f_tot => deriv_t%deriv_data
                   NULLIFY (deriv_t%deriv_data)
@@ -1113,7 +1117,7 @@ CONTAINS
                IF (npoints > 0) THEN
                   CALL cp2k_mlir_xc_vdw_rks_fxc( &
                      INT(npoints, KIND=C_INT64_T), drho_cutoff, &
-                     deriv_t%deriv_data, norm_drho, deriv_t%deriv_data)
+                     norm_drho, deriv_t%deriv_data)
                END IF
                xc_div_handoff%f_tot => deriv_t%deriv_data
                NULLIFY (deriv_t%deriv_data)

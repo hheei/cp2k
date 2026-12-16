@@ -597,8 +597,6 @@ CONTAINS
       IF (.NOT. ASSOCIATED(dispersion_env) .OR. .NOT. ASSOCIATED(grid) .OR. &
           .NOT. ASSOCIATED(para_env)) RETURN
       IF (nspin /= 1 .AND. nspin /= 2) RETURN
-      IF (cp2k_mlir_vdw_is_enabled() == 0_C_INT32_T) RETURN
-      IF (cp2k_mlir_vdw_get_persist_ws() == 0_C_INT32_T) RETURN
 
       nl_type = dispersion_env%nl_type
       IF (nl_type /= vdw_nl_DRSLL .AND. nl_type /= vdw_nl_LMKLL) RETURN
@@ -608,7 +606,9 @@ CONTAINS
       np_r2c_8 = INT(nx_loc, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
       max_int4 = INT(HUGE(0), KIND=int_8)
 
-      ok = (fft_type_cur == 3) .AND. (.NOT. alltoall_sgl_cur) .AND. &
+      ok = (cp2k_mlir_vdw_is_enabled() /= 0_C_INT32_T) .AND. &
+           (cp2k_mlir_vdw_get_persist_ws() /= 0_C_INT32_T) .AND. &
+           (fft_type_cur == 3) .AND. (.NOT. alltoall_sgl_cur) .AND. &
            (np_r2c_8 <= max_int4) .AND. &
            grid%orthorhombic .AND. (grid%grid_span == FULLSPACE) .AND. (.NOT. grid%spherical) .AND. &
            (grid%para%mode == PW_MODE_DISTRIBUTED) .AND. (.NOT. grid%para%blocked) .AND. &
@@ -677,7 +677,8 @@ CONTAINS
       INTEGER(KIND=C_INT8_T), CONTIGUOUS, DIMENSION(:), &
          POINTER                                         :: spline_bin8_t1d
       INTEGER(KIND=int_8)                                :: np_8, np_r2c_8
-      INTEGER, DIMENSION(1:3)                            :: hi, iok_flags, lo
+      INTEGER, DIMENSION(1:3)                            :: hi, lo
+      INTEGER, DIMENSION(1:4)                            :: iok_flags
       LOGICAL :: alltoall_sgl_cur, have_drho, my_rho_r_valid, same_xc_grid, stream_thetas, &
          use_direct_rho_r, use_r2c, use_virial
       REAL(KIND=dp)                                      :: b_value, beta, const, Ec_nl, sumnp
@@ -792,6 +793,11 @@ CONTAINS
       iok_flags(1) = MERGE(1, 0, use_r2c)
       iok_flags(2) = MERGE(1, 0, use_direct_rho_r)
       iok_flags(3) = MERGE(1, 0, have_drho)
+#if defined(__MLIR)
+      iok_flags(4) = MERGE(1, 0, cp2k_mlir_vdw_get_persist_ws() /= 0_C_INT32_T)
+#else
+      iok_flags(4) = 0
+#endif
       CALL grid%para%group%min(iok_flags)
       use_r2c = (iok_flags(1) == 1)
       have_drho = (iok_flags(3) == 1)
@@ -799,7 +805,7 @@ CONTAINS
 
       IF (use_r2c) THEN
 #if defined(__MLIR)
-         IF (cp2k_mlir_vdw_get_persist_ws() /= 0_C_INT32_T) THEN
+         IF (iok_flags(4) == 1) THEN
             CALL calculate_dispersion_nonloc_r2c_opt( &
                vxc_rho, rho_r, rho_g, edispersion, dispersion_env, energy_only, &
                pw_pool, para_env, grid, plan_style_cur, use_direct_rho_r, have_drho, &

@@ -723,6 +723,27 @@ static void test_fused_optb86b_pw92(void) {
     free(vxc);
     free(ftot);
 
+    /* NaN + 63 vacuum lanes: NaN MUST NOT be silently zeroed by vacuum shortcut */
+    if (np == 64) {
+      double r64[64], gx64[64], gy64[64], gz64[64], v64[64], f64[64];
+      for (int i = 0; i < 64; ++i) {
+        r64[i] = 0.0;
+        gx64[i] = gy64[i] = gz64[i] = 0.0;
+        v64[i] = f64[i] = 0.0;
+      }
+      r64[17] = NAN;
+      double exc_nan = 0.0;
+      cp2k_libxc_fused_optb86b_pw92_unpol(64, rho_cut, drho_cut, r64, gx64,
+                                          gy64, gz64, v64, f64, 0, NULL, NULL,
+                                          NULL, &exc_nan);
+      if (!isnan(exc_nan) && !isnan(v64[17])) {
+        fprintf(
+            stderr,
+            "FAIL [fused_unpol]: NaN + 63 vacuum lanes was silently zeroed\n");
+        exit(1);
+      }
+    }
+
     /* --- UKS (polarized) --- */
     double *ra = (double *)malloc(alloc * sizeof(double));
     double *rb = (double *)malloc(alloc * sizeof(double));
@@ -967,10 +988,10 @@ static void test_xc_vdw_fuse_kernels(void) {
       bz[i] = bz0[i] = cos(0.37 * i);
       hpot[i] = 0.5 * cos(0.07 * i + 0.1);
       drho[i] = 0.8 * sin(0.05 * i - 0.2);
-      fout[i] = NAN;
+      fout[i] = dt[i];
       fma_out[i] = NAN;
     }
-    cp2k_mlir_xc_vdw_rks_fxc(n, cut, dt, nt, fout);
+    cp2k_mlir_xc_vdw_rks_fxc(n, cut, nt, fout);
     cp2k_mlir_xc_vdw_uks_flux(n, cut, da, na, db, nb, ax, ay, az, bx, by, bz);
     cp2k_mlir_xc_vdw_fma_plane(n, hpot, drho, ax, fma_out);
     for (int64_t i = 0; i < n; ++i) {

@@ -177,12 +177,12 @@ MODULE pw_methods
          IMPORT :: C_INT
          INTEGER(KIND=C_INT), VALUE                         :: handle
       END SUBROUTINE cp2k_mlir_pw_plan_release
-      FUNCTION cp2k_mlir_pw_acquire_mpi_bufs(handle, use_half, rr_buf, rr_len, sb_buf, sb_len, &
-                                             fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, bw_rc, &
-                                             bw_rd) RESULT(ok) &
+      FUNCTION cp2k_mlir_pw_acquire_mpi_bufs(handle, use_half, need_yz, rr_buf, rr_len, sb_buf, &
+                                             sb_len, fw_sc, fw_sd, fw_rc, fw_rd, bw_sc, bw_sd, &
+                                             bw_rc, bw_rd) RESULT(ok) &
          BIND(C, name="cp2k_mlir_pw_acquire_mpi_bufs")
          IMPORT :: C_INT, C_INT64_T, C_PTR
-         INTEGER(KIND=C_INT), VALUE                         :: handle, use_half
+         INTEGER(KIND=C_INT), VALUE                         :: handle, use_half, need_yz
          TYPE(C_PTR), INTENT(OUT)                           :: rr_buf, sb_buf
          INTEGER(KIND=C_INT64_T), INTENT(OUT)               :: rr_len, sb_len
          TYPE(C_PTR), INTENT(OUT)                           :: fw_sc, fw_sd, fw_rc, fw_rd
@@ -3192,8 +3192,8 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Bind persistent C++ MPI buffers and Alltoallv count/displacement tables for a PW plan.
 ! **************************************************************************************************
-                  SUBROUTINE pw_mlir_mpi_bind(plan_h, use_half, pw_grid, ctx, ok, allow_bind)
-                     INTEGER(KIND=C_INT), INTENT(IN)                    :: plan_h, use_half
+                  SUBROUTINE pw_mlir_mpi_bind(plan_h, use_half, yz_mode, pw_grid, ctx, ok, allow_bind)
+                     INTEGER(KIND=C_INT), INTENT(IN)                    :: plan_h, use_half, yz_mode
                      TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
                      TYPE(pw_mlir_mpi_ctx_t), INTENT(OUT)               :: ctx
                      LOGICAL, INTENT(OUT)                               :: ok
@@ -3215,8 +3215,8 @@ CONTAINS
                      IF (PRESENT(allow_bind)) do_bind = do_bind .AND. allow_bind
                      local_ok = .FALSE.
                      IF (do_bind) THEN
-                        rc = cp2k_mlir_pw_acquire_mpi_bufs(plan_h, use_half, rr_ptr, rr_len, &
-                                                           sb_ptr, sb_len, &
+                        rc = cp2k_mlir_pw_acquire_mpi_bufs(plan_h, use_half, yz_mode, rr_ptr, &
+                                                           rr_len, sb_ptr, sb_len, &
                                                            fw_sc_p, fw_sd_p, fw_rc_p, fw_rd_p, &
                                                            bw_sc_p, bw_sd_p, bw_rc_p, bw_rd_p)
                         IF (rc /= 0_C_INT) ctx%buf_bound = .TRUE.
@@ -3295,7 +3295,7 @@ CONTAINS
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
                      IF (local_ok) plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pw_grid, mpi, bind_ok, allow_bind=local_ok)
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, 1_C_INT, pw_grid, mpi, bind_ok, allow_bind=local_ok)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
@@ -3389,7 +3389,7 @@ CONTAINS
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
                      IF (local_ok) plan_h = pw_mlir_plan_get(pg_c, .TRUE., is_half)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pg_c, mpi, bind_ok, allow_bind=local_ok)
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, 1_C_INT, pg_c, mpi, bind_ok, allow_bind=local_ok)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
@@ -3470,7 +3470,7 @@ CONTAINS
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
                      IF (local_ok) plan_h = pw_mlir_plan_get(pg_c, .TRUE., is_half)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pg_c, mpi, bind_ok, allow_bind=local_ok)
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, 1_C_INT, pg_c, mpi, bind_ok, allow_bind=local_ok)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
@@ -3524,7 +3524,7 @@ CONTAINS
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
                      IF (local_ok) plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
-                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid, mpi, bind_ok, allow_bind=local_ok)
+                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, 2_C_INT, pw_grid, mpi, bind_ok, allow_bind=local_ok)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
@@ -3618,7 +3618,7 @@ CONTAINS
                      ! (keeps PwScratchPool Half-Z-sized and replaces 2D C2C with faster 2D C2R)
                      IF (flags(3) == 1) THEN
                         plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
-                        CALL pw_mlir_mpi_bind(plan_h, 1_C_INT, pw_grid, mpi, bind_ok, &
+                        CALL pw_mlir_mpi_bind(plan_h, 1_C_INT, 1_C_INT, pw_grid, mpi, bind_ok, &
                                               allow_bind=(is_half /= 0_C_INT))
                         IF (bind_ok) THEN
                            CALL timeset(routineN, handle)
@@ -3690,7 +3690,7 @@ CONTAINS
                      END IF
 
                      plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
-                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid, mpi, bind_ok)
+                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, 2_C_INT, pw_grid, mpi, bind_ok)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
@@ -3779,7 +3779,7 @@ CONTAINS
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
                      IF (local_ok) plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)
-                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, pw_grid, mpi, bind_ok, allow_bind=local_ok)
+                     CALL pw_mlir_mpi_bind(plan_h, 0_C_INT, 2_C_INT, pw_grid, mpi, bind_ok, allow_bind=local_ok)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
@@ -3874,7 +3874,7 @@ CONTAINS
                      use_rho_g = (flags(2) == 1)
 
                      plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pw_grid, mpi, bind_ok)
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, 1_C_INT, pw_grid, mpi, bind_ok)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
@@ -3974,7 +3974,7 @@ CONTAINS
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
                      IF (local_ok) plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
-                     CALL pw_mlir_mpi_bind(plan_h, is_half, pw_grid, mpi, bind_ok, allow_bind=local_ok)
+                     CALL pw_mlir_mpi_bind(plan_h, is_half, 1_C_INT, pw_grid, mpi, bind_ok, allow_bind=local_ok)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)

@@ -164,18 +164,18 @@ def _emit_ig_mul_ortho_tile(accum: bool) -> None:
 
 
 def _emit_xc_vdw_rks_fxc_tile() -> None:
-    """RKS/total XC-vdW fused flux factor: out = dt / max(nt, cut) (positive sign for -iG)."""
+    """RKS/total XC-vdW fused flux factor (in-place): dt /= max(nt, cut) (positive sign for -iG)."""
     t, na, wna = tensor_t(TILE), noalias_attr(), writable_noalias_attr()
-    with emit_func("xc_vdw_rks_fxc_tile64", [(t, na), (t, na), f64(), (t, wna)], [t], pattern="mem_producer_consumer") as (_, a):
-        dt, nt, cut, out = a
+    with emit_func("xc_vdw_rks_fxc_tile64", [(t, na), f64(), (t, wna)], [t], pattern="mem_producer_consumer") as (_, a):
+        nt, cut, dt = a
         den = emit_generic_1d(
             [nt], [tensor.EmptyOp([TILE], f64()).result],
             lambda vn, _o: arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, vn, cut).result, vn, cut).result,
             role="mem_producer",
         )[0]
         func.ReturnOp(emit_generic_1d(
-            [dt, den], [out],
-            lambda vd, vm, _o: arith.DivFOp(vd, vm).result,
+            [den], [dt],
+            lambda vm, vd: arith.DivFOp(vd, vm).result,
             role="mem_consumer",
         ))
 

@@ -168,6 +168,7 @@ CONTAINS
                                                             weights_xc
       TYPE(virial_type), POINTER                         :: virial
 #if defined(__MLIR) && defined(__FFTW3)
+      INTEGER                                            :: fuse_flag
       LOGICAL                                            :: fuse_xc_vdw
       REAL(KIND=dp)                                      :: density_smooth_cut_range
       TYPE(xc_div_handoff_type)                          :: xc_div_handoff
@@ -388,8 +389,7 @@ CONTAINS
          IF (reuse_drho .AND. (.NOT. compute_virial) .AND. (.NOT. ASSOCIATED(weights_use)) .AND. &
              (dft_control%sic_method_id == sic_none) .AND. (my_scaling == 1.0_dp) .AND. &
              (.NOT. do_adiabatic_rescaling) .AND. (mspin == 1 .OR. mspin == 2) .AND. &
-             (.NOT. xc_pw_pool%pw_grid%spherical) .AND. &
-             (cp2k_mlir_xc_vdw_fuse_is_enabled() /= 0_C_INT)) THEN
+             (.NOT. xc_pw_pool%pw_grid%spherical)) THEN
             rho_r_ok = rho_r_is_valid .AND. (.NOT. ASSOCIATED(rho_nlcc_use)) .AND. ASSOCIATED(rho_r)
             IF (rho_r_ok) THEN
                DO ispin = 1, SIZE(rho_r)
@@ -404,6 +404,10 @@ CONTAINS
                   fuse_xc_vdw = qs_dispersion_nonloc_can_fuse_xc(dispersion_env, &
                                                                  vdw_pw_pool%pw_grid, para_env, &
                                                                  mspin)
+                  fuse_flag = MERGE(1, 0, fuse_xc_vdw .AND. &
+                                    (cp2k_mlir_xc_vdw_fuse_is_enabled() /= 0_C_INT))
+                  CALL para_env%min(fuse_flag)
+                  fuse_xc_vdw = (fuse_flag == 1)
                END IF
             END IF
          END IF

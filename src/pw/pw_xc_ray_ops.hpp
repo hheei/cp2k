@@ -28,7 +28,7 @@ inline void extract_r3d_strip_div_post(int32_t is_first, double drho_cutoff,
 #if defined(__AVX512F__)
   if (bx == 8) {
     const __m512d vcut = _mm512_set1_pd(drho_cutoff);
-    const __m512d vsign = _mm512_set1_pd(-0.0);
+    const __m512i vsign = _mm512_castpd_si512(_mm512_set1_pd(-0.0));
     double *dsts[8];
     for (int b = 0; b < 8; ++b)
       dsts[b] = r_pl_buf + static_cast<int64_t>(b) * plane_sz;
@@ -41,9 +41,10 @@ inline void extract_r3d_strip_div_post(int32_t is_first, double drho_cutoff,
           const int64_t roff = zoff + static_cast<int64_t>(iy + m) * nx_loc;
           __m512d vft = _mm512_loadu_pd(dt + roff);
           if (is_first) {
-            vft =
-                _mm512_div_pd(_mm512_xor_pd(vft, vsign),
-                              _mm512_max_pd(_mm512_loadu_pd(nt + roff), vcut));
+            const __m512d neg_vft = _mm512_castsi512_pd(
+                _mm512_xor_si512(_mm512_castpd_si512(vft), vsign));
+            vft = _mm512_div_pd(
+                neg_vft, _mm512_max_pd(_mm512_loadu_pd(nt + roff), vcut));
             _mm512_storeu_pd(dt + roff, vft);
           }
           r[m] = _mm512_mul_pd(vft, _mm512_loadu_pd(drho + roff));

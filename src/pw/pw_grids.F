@@ -1166,7 +1166,8 @@ CONTAINS
                END DO
             END DO
 
-            pw_grid%ngpts_local = PRODUCT(pw_grid%npts_local)
+            CPASSERT(PRODUCT(INT(pw_grid%npts_local, KIND=int_8)) <= INT(HUGE(0), KIND=int_8))
+            pw_grid%ngpts_local = INT(PRODUCT(INT(pw_grid%npts_local, KIND=int_8)))
 
          ELSE
             !

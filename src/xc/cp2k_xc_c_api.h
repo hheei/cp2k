@@ -28,8 +28,8 @@ int32_t cp2k_mlir_xc_vdw_fuse_is_enabled(void);
 int32_t cp2k_mlir_xc_fused_is_enabled(void);
 
 /* Fused XC-vdW flux preparation & plane combine (positive sign for -iG). */
-void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *dt,
-                              const double *nt, double *out);
+void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *nt,
+                              double *dt);
 void cp2k_mlir_xc_vdw_uks_flux(int64_t n, double drho_cutoff, const double *da,
                                const double *na, const double *db,
                                const double *nb, double *ax, double *ay,

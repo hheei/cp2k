@@ -355,7 +355,7 @@ void PwPlanRegistry::clear() {
   std::lock_guard<std::mutex> lk(mu_);
   bool leaked = pool_.pinned;
   for (int i = 0; i < kPwMaxPlans; ++i) {
-    PwPlan &p = plans_[i];
+    const PwPlan &p = plans_[i];
     if (p.lease.pin_count > 0 || p.lease.leased) {
       std::fprintf(stderr,
                    "[CP2K-MLIR-PW] FATAL: cp2k_mlir_pw_finalize() called with "
@@ -365,15 +365,16 @@ void PwPlanRegistry::clear() {
                    pool_.pinned ? 1 : 0);
       leaked = true;
     }
-    /* Destroy all live FFTW plan handles immediately before fftw_cleanup() */
-    p.fftw.destroy_plans();
-    if (p.lease.pin_count == 0 && !p.lease.leased) {
-      p = PwPlan{};
-    }
   }
   if (leaked) {
     std::fflush(stderr);
     std::abort();
+  }
+  for (int i = 0; i < kPwMaxPlans; ++i) {
+    PwPlan &p = plans_[i];
+    /* Destroy all live FFTW plan handles immediately before fftw_cleanup() */
+    p.fftw.destroy_plans();
+    p = PwPlan{};
   }
   pool_.rr_buf.reset();
   pool_.sb_buf.reset();
@@ -383,57 +384,138 @@ void PwPlanRegistry::clear() {
   lru_clock_ = 0;
 }
 
-bool PwPlanRegistry::ensure_r2c_plans(PwPlan &p) noexcept {
-  if (p.fftw.r2c_ready)
-    return true;
-  std::lock_guard<std::mutex> lk(mu_);
+bool PwPlanRegistry::ensure_r2c_plans_locked(PwPlan &p) noexcept {
   if (p.fftw.r2c_ready)
     return true;
 
+  const size_t nthr = p.fftw.thr.size();
   const size_t r_pl_sz = 8ULL * static_cast<size_t>(p.nz) * p.ny_pad_r;
   const size_t need_c = static_cast<size_t>(p.ny) * p.nz_h;
   const bool grow_c = (p.fftw.c_wrk_cap < need_c);
-  for (auto &w : p.fftw.thr) {
-    if (!w.r_pl && !w.r_pl.allocate(r_pl_sz))
-      return false;
-    if (grow_c) {
-      if (!w.c_tmp.allocate(need_c) || !w.c_out.allocate(need_c)) {
-        p.fftw.c_wrk_cap = 0;
-        for (auto &w2 : p.fftw.thr) {
-          w2.c_tmp.reset();
-          w2.c_out.reset();
-        }
-        return false;
-      }
-    }
+
+  std::vector<FftwBuffer<double>> new_r_pl(nthr);
+  std::vector<FftwBuffer<fftw_complex>> new_tmp, new_out;
+  if (grow_c) {
+    new_tmp.resize(nthr);
+    new_out.resize(nthr);
   }
-  if (grow_c)
-    p.fftw.c_wrk_cap = need_c;
+  for (size_t t = 0; t < nthr; ++t) {
+    if (!p.fftw.thr[t].r_pl && !new_r_pl[t].allocate(r_pl_sz))
+      return false;
+    if (grow_c && (!new_tmp[t].allocate(need_c) || !new_out[t].allocate(need_c)))
+      return false;
+  }
+
+  double *r_pl0 =
+      p.fftw.thr[0].r_pl ? p.fftw.thr[0].r_pl.data() : new_r_pl[0].data();
+  fftw_complex *c_tmp0 =
+      grow_c ? new_tmp[0].data() : p.fftw.thr[0].c_tmp.data();
+  fftw_complex *c_out0 =
+      grow_c ? new_out[0].data() : p.fftw.thr[0].c_out.data();
 
   FftwSingleThreadGuard guard(p.nthreads);
   const unsigned flag = cp2k_fftw_flag(p.plan_style);
   int n_z[1] = {p.nz}, n_y[1] = {p.ny};
-  p.fftw.r2c_z.reset(fftw_plan_many_dft_r2c(
-      1, n_z, p.ny, p.fftw.thr[0].r_pl.data(), nullptr, p.ny_pad_r, 1,
-      p.fftw.thr[0].c_tmp.data(), nullptr, 1, p.nz_h, flag));
-  p.fftw.c2c_y_half_fw.reset(fftw_plan_many_dft(
-      1, n_y, p.nz_h, p.fftw.thr[0].c_tmp.data(), nullptr, p.nz_h, 1,
-      p.fftw.thr[0].c_out.data(), nullptr, 1, p.ny, FFTW_FORWARD, flag));
-  p.fftw.c2c_y_half_bw.reset(fftw_plan_many_dft(
-      1, n_y, p.nz_h, p.fftw.thr[0].c_out.data(), nullptr, 1, p.ny,
-      p.fftw.thr[0].c_tmp.data(), nullptr, p.nz_h, 1, FFTW_BACKWARD, flag));
-  p.fftw.c2r_z.reset(fftw_plan_many_dft_c2r(
-      1, n_z, p.ny, p.fftw.thr[0].c_tmp.data(), nullptr, 1, p.nz_h,
-      p.fftw.thr[0].r_pl.data(), nullptr, p.ny_pad_r, 1, flag));
-  if (!p.fftw.r2c_z || !p.fftw.c2c_y_half_fw || !p.fftw.c2c_y_half_bw ||
-      !p.fftw.c2r_z) {
-    p.fftw.r2c_z.reset();
-    p.fftw.c2c_y_half_fw.reset();
-    p.fftw.c2c_y_half_bw.reset();
-    p.fftw.c2r_z.reset();
+  FftwPlan pr2c(fftw_plan_many_dft_r2c(1, n_z, p.ny, r_pl0, nullptr, p.ny_pad_r,
+                                       1, c_tmp0, nullptr, 1, p.nz_h, flag));
+  FftwPlan pyfw(fftw_plan_many_dft(1, n_y, p.nz_h, c_tmp0, nullptr, p.nz_h, 1,
+                                   c_out0, nullptr, 1, p.ny, FFTW_FORWARD,
+                                   flag));
+  FftwPlan pybw(fftw_plan_many_dft(1, n_y, p.nz_h, c_out0, nullptr, 1, p.ny,
+                                   c_tmp0, nullptr, p.nz_h, 1, FFTW_BACKWARD,
+                                   flag));
+  FftwPlan pc2r(fftw_plan_many_dft_c2r(1, n_z, p.ny, c_tmp0, nullptr, 1, p.nz_h,
+                                       r_pl0, nullptr, p.ny_pad_r, 1, flag));
+  if (!pr2c || !pyfw || !pybw || !pc2r)
     return false;
+
+  for (size_t t = 0; t < nthr; ++t) {
+    if (new_r_pl[t])
+      p.fftw.thr[t].r_pl = std::move(new_r_pl[t]);
+    if (grow_c) {
+      p.fftw.thr[t].c_tmp = std::move(new_tmp[t]);
+      p.fftw.thr[t].c_out = std::move(new_out[t]);
+    }
   }
+  if (grow_c)
+    p.fftw.c_wrk_cap = need_c;
+  p.fftw.r2c_z = std::move(pr2c);
+  p.fftw.c2c_y_half_fw = std::move(pyfw);
+  p.fftw.c2c_y_half_bw = std::move(pybw);
+  p.fftw.c2r_z = std::move(pc2r);
   p.fftw.r2c_ready = true;
+  return true;
+}
+
+bool PwPlanRegistry::ensure_r2c_plans(PwPlan &p) noexcept {
+  if (p.fftw.r2c_ready)
+    return true;
+  std::lock_guard<std::mutex> lk(mu_);
+  return ensure_r2c_plans_locked(p);
+}
+
+bool PwPlanRegistry::ensure_c2c_plans_locked(PwPlan &p) noexcept {
+  if (p.fftw.c2c_ready)
+    return true;
+
+  const size_t nthr = p.fftw.thr.size();
+  const size_t c_pl_sz = 4ULL * static_cast<size_t>(p.nz) * p.ny_pad_c;
+  const size_t need_c = static_cast<size_t>(p.ny) * p.nz;
+  const bool grow_c = (p.fftw.c_wrk_cap < need_c);
+
+  std::vector<FftwBuffer<fftw_complex>> new_c_pl(nthr);
+  std::vector<FftwBuffer<fftw_complex>> new_tmp, new_out;
+  if (grow_c) {
+    new_tmp.resize(nthr);
+    new_out.resize(nthr);
+  }
+  for (size_t t = 0; t < nthr; ++t) {
+    if (!p.fftw.thr[t].c_pl && !new_c_pl[t].allocate(c_pl_sz))
+      return false;
+    if (grow_c && (!new_tmp[t].allocate(need_c) || !new_out[t].allocate(need_c)))
+      return false;
+  }
+
+  fftw_complex *c_pl0 =
+      p.fftw.thr[0].c_pl ? p.fftw.thr[0].c_pl.data() : new_c_pl[0].data();
+  fftw_complex *c_tmp0 =
+      grow_c ? new_tmp[0].data() : p.fftw.thr[0].c_tmp.data();
+  fftw_complex *c_out0 =
+      grow_c ? new_out[0].data() : p.fftw.thr[0].c_out.data();
+
+  FftwSingleThreadGuard guard(p.nthreads);
+  const unsigned flag = cp2k_fftw_flag(p.plan_style);
+  int n_z[1] = {p.nz}, n_y[1] = {p.ny};
+  FftwPlan pzfw(fftw_plan_many_dft(1, n_z, p.ny, c_pl0, nullptr, p.ny_pad_c, 1,
+                                   c_tmp0, nullptr, 1, p.nz, FFTW_FORWARD,
+                                   flag));
+  FftwPlan pyfw(fftw_plan_many_dft(1, n_y, p.nz, c_tmp0, nullptr, p.nz, 1,
+                                   c_out0, nullptr, 1, p.ny, FFTW_FORWARD,
+                                   flag));
+  FftwPlan pybw(fftw_plan_many_dft(1, n_y, p.nz, c_out0, nullptr, 1, p.ny,
+                                   c_tmp0, nullptr, p.nz, 1, FFTW_BACKWARD,
+                                   flag));
+  FftwPlan pzbw(fftw_plan_many_dft(1, n_z, p.ny, c_tmp0, nullptr, 1, p.nz,
+                                   c_pl0, nullptr, p.ny_pad_c, 1, FFTW_BACKWARD,
+                                   flag));
+  if (!pzfw || !pyfw || !pybw || !pzbw)
+    return false;
+
+  for (size_t t = 0; t < nthr; ++t) {
+    if (new_c_pl[t])
+      p.fftw.thr[t].c_pl = std::move(new_c_pl[t]);
+    if (grow_c) {
+      p.fftw.thr[t].c_tmp = std::move(new_tmp[t]);
+      p.fftw.thr[t].c_out = std::move(new_out[t]);
+    }
+  }
+  if (grow_c)
+    p.fftw.c_wrk_cap = need_c;
+  p.fftw.c2c_z_fw = std::move(pzfw);
+  p.fftw.c2c_y_fw = std::move(pyfw);
+  p.fftw.c2c_y_bw = std::move(pybw);
+  p.fftw.c2c_z_bw = std::move(pzbw);
+  p.fftw.c2c_ready = true;
   return true;
 }
 
@@ -441,54 +523,7 @@ bool PwPlanRegistry::ensure_c2c_plans(PwPlan &p) noexcept {
   if (p.fftw.c2c_ready)
     return true;
   std::lock_guard<std::mutex> lk(mu_);
-  if (p.fftw.c2c_ready)
-    return true;
-
-  const size_t c_pl_sz = 4ULL * static_cast<size_t>(p.nz) * p.ny_pad_c;
-  const size_t need_c = static_cast<size_t>(p.ny) * p.nz;
-  const bool grow_c = (p.fftw.c_wrk_cap < need_c);
-  for (auto &w : p.fftw.thr) {
-    if (!w.c_pl && !w.c_pl.allocate(c_pl_sz))
-      return false;
-    if (grow_c) {
-      if (!w.c_tmp.allocate(need_c) || !w.c_out.allocate(need_c)) {
-        p.fftw.c_wrk_cap = 0;
-        for (auto &w2 : p.fftw.thr) {
-          w2.c_tmp.reset();
-          w2.c_out.reset();
-        }
-        return false;
-      }
-    }
-  }
-  if (grow_c)
-    p.fftw.c_wrk_cap = need_c;
-
-  FftwSingleThreadGuard guard(p.nthreads);
-  const unsigned flag = cp2k_fftw_flag(p.plan_style);
-  int n_z[1] = {p.nz}, n_y[1] = {p.ny};
-  p.fftw.c2c_z_fw.reset(fftw_plan_many_dft(
-      1, n_z, p.ny, p.fftw.thr[0].c_pl.data(), nullptr, p.ny_pad_c, 1,
-      p.fftw.thr[0].c_tmp.data(), nullptr, 1, p.nz, FFTW_FORWARD, flag));
-  p.fftw.c2c_y_fw.reset(fftw_plan_many_dft(
-      1, n_y, p.nz, p.fftw.thr[0].c_tmp.data(), nullptr, p.nz, 1,
-      p.fftw.thr[0].c_out.data(), nullptr, 1, p.ny, FFTW_FORWARD, flag));
-  p.fftw.c2c_y_bw.reset(fftw_plan_many_dft(
-      1, n_y, p.nz, p.fftw.thr[0].c_out.data(), nullptr, 1, p.ny,
-      p.fftw.thr[0].c_tmp.data(), nullptr, p.nz, 1, FFTW_BACKWARD, flag));
-  p.fftw.c2c_z_bw.reset(fftw_plan_many_dft(
-      1, n_z, p.ny, p.fftw.thr[0].c_tmp.data(), nullptr, 1, p.nz,
-      p.fftw.thr[0].c_pl.data(), nullptr, p.ny_pad_c, 1, FFTW_BACKWARD, flag));
-  if (!p.fftw.c2c_z_fw || !p.fftw.c2c_y_fw || !p.fftw.c2c_y_bw ||
-      !p.fftw.c2c_z_bw) {
-    p.fftw.c2c_z_fw.reset();
-    p.fftw.c2c_y_fw.reset();
-    p.fftw.c2c_y_bw.reset();
-    p.fftw.c2c_z_bw.reset();
-    return false;
-  }
-  p.fftw.c2c_ready = true;
-  return true;
+  return ensure_c2c_plans_locked(p);
 }
 
 int32_t PwPlanRegistry::ensure_plan(
@@ -783,8 +818,8 @@ void PwPlanRegistry::release_plan(int32_t handle) noexcept {
 }
 
 int32_t PwPlanRegistry::acquire_mpi_bufs(
-    int32_t handle, int32_t use_half, void **rr_buf, int64_t *rr_len,
-    void **sb_buf, int64_t *sb_len, const int32_t **fw_scount,
+    int32_t handle, int32_t use_half, int32_t need_yz, void **rr_buf,
+    int64_t *rr_len, void **sb_buf, int64_t *sb_len, const int32_t **fw_scount,
     const int32_t **fw_sdispl, const int32_t **fw_rcount,
     const int32_t **fw_rdispl, const int32_t **bw_scount,
     const int32_t **bw_sdispl, const int32_t **bw_rcount,
@@ -819,6 +854,13 @@ int32_t PwPlanRegistry::acquire_mpi_bufs(
   std::lock_guard<std::mutex> lk(mu_);
   PwPlan &p = plans_[handle];
   if (!p.in_use || p.lease.leased)
+    return 0;
+
+  /* Preflight required YZ FFTW plans before committing lease so any OOM/plan
+   * failure is caught prior to collective MPI Alltoallv consensus. */
+  if (need_yz == 1 && !ensure_r2c_plans_locked(p))
+    return 0;
+  if (need_yz == 2 && !ensure_c2c_plans_locked(p))
     return 0;
 
   const bool half = (use_half && p.is_half);

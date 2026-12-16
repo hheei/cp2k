@@ -188,8 +188,8 @@ static void sim_acquire_grid(sim_grid_t *g, int use_half) {
   }
   for (int ip = 0; ip < NP; ip++) {
     int32_t rc = cp2k_mlir_pw_acquire_mpi_bufs(
-        g->handles[ip], use_half, &g->rr[ip], &g->rr_len[ip], &g->sb[ip],
-        &g->sb_len[ip], &g->fw_sc[ip], &g->fw_sd[ip], &g->fw_rc[ip],
+        g->handles[ip], use_half, use_half ? 1 : 2, &g->rr[ip], &g->rr_len[ip],
+        &g->sb[ip], &g->sb_len[ip], &g->fw_sc[ip], &g->fw_sd[ip], &g->fw_rc[ip],
         &g->fw_rd[ip], &g->bw_sc[ip], &g->bw_sd[ip], &g->bw_rc[ip],
         &g->bw_rd[ip]);
     if (rc != 1 || !g->rr[ip] || !g->sb[ip] || !g->fw_sc[ip] || !g->fw_sd[ip] ||
@@ -1644,8 +1644,8 @@ static void test_scratch_pool_and_pinning(void) {
       cp2k_mlir_pw_plan_release(h);
   }
 
-  /* 1. Acquire Half-Z on g_big rank 0 */
-  if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 1, &rr1, &rrl1, &sb1,
+  /* 1. Acquire Half-Z on g_big rank 0 (with R2C YZ preflight) */
+  if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 1, 1, &rr1, &rrl1, &sb1,
                                     &sbl1, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
                                     &brc, &brd) != 1 ||
       !fsc || !fsd || !frc || !frd || !bsc || !bsd || !brc || !brd) {
@@ -1672,7 +1672,7 @@ static void test_scratch_pool_and_pinning(void) {
   int64_t rrl_nest = -1, sbl_nest = -1;
   const int32_t *fsc_n = (const int32_t *)0x1, *bsd_n = (const int32_t *)0x1;
   int32_t nest_rc = cp2k_mlir_pw_acquire_mpi_bufs(
-      g_big.handles[0], 0, &rr_nest, &rrl_nest, &sb_nest, &sbl_nest, &fsc_n,
+      g_big.handles[0], 0, 2, &rr_nest, &rrl_nest, &sb_nest, &sbl_nest, &fsc_n,
       NULL, NULL, NULL, NULL, &bsd_n, NULL, NULL);
   if (nest_rc != 0 || rr_nest != NULL || sb_nest != NULL || rrl_nest != 0 ||
       sbl_nest != 0 || fsc_n != NULL || bsd_n != NULL) {
@@ -1701,7 +1701,7 @@ static void test_scratch_pool_and_pinning(void) {
 
   /* 2. Concurrent different-handle borrow fallback on g_small while g_big
    * holds pool */
-  if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2,
+  if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, 1, &rr2, &rrl2, &sb2,
                                     &sbl2, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
                                     &brc, &brd) != 1) {
     fprintf(stderr, "FAIL: different-handle nested borrow failed\n");
@@ -1726,7 +1726,7 @@ static void test_scratch_pool_and_pinning(void) {
   }
 
   /* 3. Multi-grid scratch sharing: g_small now borrows exact same pool bufs */
-  if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, &rr2, &rrl2, &sb2,
+  if (cp2k_mlir_pw_acquire_mpi_bufs(g_small.handles[0], 1, 1, &rr2, &rrl2, &sb2,
                                     &sbl2, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
                                     &brc, &brd) != 1) {
     fprintf(stderr, "FAIL: g_small acquire failed\n");
@@ -1740,8 +1740,8 @@ static void test_scratch_pool_and_pinning(void) {
   cp2k_mlir_pw_plan_release(g_small.handles[0]);
   g_small.handles[0] = -1;
 
-  /* 4. On-demand Full-Z growth when use_half=0 requested on g_big */
-  if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 0, &rr1, &rrl1, &sb1,
+  /* 4. On-demand Full-Z growth when use_half=0 requested on g_big (with C2C YZ preflight) */
+  if (cp2k_mlir_pw_acquire_mpi_bufs(g_big.handles[0], 0, 2, &rr1, &rrl1, &sb1,
                                     &sbl1, &fsc, &fsd, &frc, &frd, &bsc, &bsd,
                                     &brc, &brd) != 1) {
     fprintf(stderr, "FAIL: Full-Z acquire failed\n");
@@ -1931,7 +1931,7 @@ static void test_uks_grad_half_vs_full_and_empty(void) {
   int64_t rrl_e = 0, sbl_e = 0;
   const int32_t *fsc_e = NULL, *fsd_e = NULL, *frc_e = NULL, *frd_e = NULL;
   const int32_t *bsc_e = NULL, *bsd_e = NULL, *brc_e = NULL, *brd_e = NULL;
-  if (cp2k_mlir_pw_acquire_mpi_bufs(h_empty, 1, &rr_e, &rrl_e, &sb_e, &sbl_e,
+  if (cp2k_mlir_pw_acquire_mpi_bufs(h_empty, 1, 1, &rr_e, &rrl_e, &sb_e, &sbl_e,
                                     &fsc_e, &fsd_e, &frc_e, &frd_e, &bsc_e,
                                     &bsd_e, &brc_e, &brd_e) != 1 ||
       !sb_e || sbl_e <= 0 || !bsc_e || !bsd_e) {

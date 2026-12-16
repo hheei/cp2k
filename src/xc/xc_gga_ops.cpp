@@ -56,15 +56,13 @@ int32_t cp2k_mlir_xc_fused_is_enabled(void) {
   return (g_xc_enabled.get() && g_xc_fused_enabled.get()) ? 1 : 0;
 }
 
-void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *dt,
-                              const double *nt, double *out) {
+void cp2k_mlir_xc_vdw_rks_fxc(int64_t n, double drho_cutoff, const double *nt,
+                              double *dt) {
   cp2k::hpc::parallel_tile<kXcTile>(
       n, kXcOmpMinChunks,
-      [&](int64_t o) {
-        xc_vdw_rks_fxc_tile64(dt + o, nt + o, drho_cutoff, out + o);
-      },
+      [&](int64_t o) { xc_vdw_rks_fxc_tile64(nt + o, drho_cutoff, dt + o); },
       [&](int64_t i) {
-        out[i] = dt[i] / ((nt[i] > drho_cutoff) ? nt[i] : drho_cutoff);
+        dt[i] = dt[i] / ((nt[i] > drho_cutoff) ? nt[i] : drho_cutoff);
       });
 }
 
@@ -564,7 +562,7 @@ void cp2k_mlir_xc_fused_optb86b_pw92_unpol(
         for (int l = 0; l < kXcTile; ++l) {
           const double r = rho[i + l];
           const double gx = drx[i + l], gy = dry[i + l], gz = drz[i + l];
-          const unsigned act = static_cast<unsigned>(r > rho_cutoff);
+          const unsigned act = static_cast<unsigned>(!(r <= rho_cutoff));
           const double sig = gx * gx + gy * gy + gz * gz;
           const unsigned ok = static_cast<unsigned>(
               act & (r > 2e-15) & (r < 1e50) & (sig > 1e-40) & (sig <= 1e60));
@@ -637,8 +635,8 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
       tot_y[j] = ay + by;
       tot_z[j] = az + bz;
     }
-    const double my_ra = (rhoa[j] > 0.0) ? rhoa[j] : 0.0;
-    const double my_rb = (rhob[j] > 0.0) ? rhob[j] : 0.0;
+    const double my_ra = (!(rhoa[j] <= 0.0)) ? rhoa[j] : 0.0;
+    const double my_rb = (!(rhob[j] <= 0.0)) ? rhob[j] : 0.0;
     if ((my_ra + my_rb) <= rho_cutoff) {
       vxa[j] = 0.0;
       vxb[j] = 0.0;
@@ -707,10 +705,10 @@ void cp2k_mlir_xc_fused_optb86b_pw92_pol(
 
         unsigned any_act = 0, any_ok = 0, all_ok = 1;
         for (int l = 0; l < kXcTile; ++l) {
-          const double my_ra = (rhoa[i + l] > 0.0) ? rhoa[i + l] : 0.0;
-          const double my_rb = (rhob[i + l] > 0.0) ? rhob[i + l] : 0.0;
+          const double my_ra = (!(rhoa[i + l] <= 0.0)) ? rhoa[i + l] : 0.0;
+          const double my_rb = (!(rhob[i + l] <= 0.0)) ? rhob[i + l] : 0.0;
           const unsigned act =
-              static_cast<unsigned>((my_ra + my_rb) > rho_cutoff);
+              static_cast<unsigned>(!((my_ra + my_rb) <= rho_cutoff));
           any_act |= act;
           if (!act) {
             ra_s[l] = rb_s[l] = saa_s[l] = sbb_s[l] = nda_s[l] = ndb_s[l] = 1.0;
