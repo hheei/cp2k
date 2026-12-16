@@ -181,6 +181,124 @@ def _emit_virtual_view(
     )[0]
 
 
+def _extract_cxy_map(
+    cxy: ir.Value, lp1: int, consts: ConstPool
+) -> Dict[Tuple[int, int, int], ir.Value]:
+    return {
+        (lyp, lxp, s): tensor.ExtractOp(cxy, [consts.index(lyp * lp1 * 2 + lxp * 2 + s)]).result
+        for lyp in range(lp1)
+        for lxp in range(lp1 - lyp)
+        for s in range(2)
+    }
+
+
+def _slice_or_pad_1d(
+    src: ir.Value,
+    off: ir.Value,
+    vf: int,
+    rem: Optional[ir.Value],
+    consts: ConstPool,
+    *,
+    row: Optional[int] = None,
+) -> ir.Value:
+    """Extract a `vf`-wide strip (1D or 2D row) or zero-pad a dynamic `rem` tail to `vf`."""
+    tv, tdyn = tensor_t(vf), tensor_t(DYN)
+    prefix = [row] if row is not None else []
+    unit_p = [1] if row is not None else []
+    if rem is None:
+        return extract_slice(src, prefix + [off], unit_p + [vf], tv)
+    pad_hi = arith.SubIOp(consts.index(vf), rem).result
+    return pad_1d(extract_slice(src, prefix + [off], unit_p + [rem], tdyn), pad_hi, consts.f64(0.0), tv)
+
+
+def _emit_chunk_loop_with_tail(
+    n: ir.Value,
+    vf: int,
+    init_vals: Sequence[ir.Value],
+    on_chunk: Callable[[ir.Value, Sequence[ir.Value], Optional[ir.Value]], List[ir.Value]],
+    consts: ConstPool,
+    *,
+    tail_result_idx: Optional[int] = None,
+) -> List[ir.Value]:
+    """Emit a `vf`-strided main scf.for loop followed by an optional dynamic remainder scf.if."""
+    c0, cvf = consts.index(0), consts.index(vf)
+    rem = arith.RemSIOp(n, cvf).result
+    n_vec = arith.SubIOp(n, rem).result
+    after_main = list(
+        emit_for(c0, n_vec, cvf, list(init_vals), lambda idx, *cur: on_chunk(idx, cur, None))
+    )
+    if tail_result_idx is not None:
+        res_ty = [after_main[tail_result_idx].type]
+        return list(
+            emit_if(
+                arith.CmpIOp(arith.CmpIPredicate.sgt, rem, c0).result,
+                res_ty,
+                lambda: [on_chunk(n_vec, after_main, rem)[tail_result_idx]],
+                lambda: [after_main[tail_result_idx]],
+            )
+        )
+    return list(
+        emit_if(
+            arith.CmpIOp(arith.CmpIPredicate.sgt, rem, c0).result,
+            [v.type for v in after_main],
+            lambda: on_chunk(n_vec, after_main, rem),
+            lambda: after_main,
+        )
+    )
+
+
+def _plane_common_args(t1d: ir.Type, ti32: ir.Type) -> List[Any]:
+    return [
+        (t1d, noalias_attr()),
+        (t1d, noalias_attr()),
+        (ti32, noalias_attr()),
+        (ti32, noalias_attr()),
+        (ti32, noalias_attr()),
+        (ti32, noalias_attr()),
+        index(),
+        index(),
+        index(),
+        index(),
+        index(),
+        index(),
+    ]
+
+
+def _emit_reduce_4xvf_rows(acc_final: ir.Value, lp1: int, vf: int) -> ir.Value:
+    """Tree-reduce `[lp1, 4, vf]` vector accumulators down to `[lp1, 4]` without scalar vaddsd."""
+    cx_r = tensor.EmptyOp([lp1, 4], f64()).result
+    for lxp in range(lp1):
+        red = extract_slice(acc_final, [lxp, 0, 0], [1, 4, vf], tensor_t(4, vf))
+        w = vf
+        while w > 1:
+            hw = w // 2
+            if hw == 1:
+                lo1 = extract_slice(red, [0, 0], [4, 1], tensor_t(4))
+                hi1 = extract_slice(red, [0, 1], [4, 1], tensor_t(4))
+                red = emit_generic(
+                    [lo1, hi1],
+                    [tensor.EmptyOp([4], f64()).result],
+                    [map_id(1), map_id(1), map_id(1)],
+                    ["parallel"],
+                    lambda a, b, _o: arith.AddFOp(a, b).result,
+                )[0]
+            else:
+                t_hw = tensor_t(4, hw)
+                lo = extract_slice(red, [0, 0], [4, hw], t_hw)
+                hi = extract_slice(red, [0, hw], [4, hw], t_hw)
+                red = emit_generic(
+                    [lo, hi],
+                    [tensor.EmptyOp([4, hw], f64()).result],
+                    [map_id(2), map_id(2), map_id(2)],
+                    ["parallel", "parallel"],
+                    lambda a, b, _o: arith.AddFOp(a, b).result,
+                )[0]
+            w = hw
+        row_v = extract_slice(red, [0, 0], [4, 1], tensor_t(4)) if vf == 1 else red
+        cx_r = insert_slice(row_v, cx_r, [lxp, 0], [1, 4])
+    return cx_r
+
+
 def _emit_cxy_accum(
     cxy_in: ir.Value,
     cx_r: ir.Value,
@@ -293,25 +411,14 @@ def _emit_plane_j_loop(
                 )
                 return [arith.AddIOp(istop, c1).result, after_tail]
 
-            rem = arith.RemSIOp(span, cvf).result
-            n_vec = arith.SubIOp(span, rem).result
-
-            (after_main,) = emit_for(
-                c0,
-                n_vec,
-                cvf,
+            (after_tail,) = _emit_chunk_loop_with_tail(
+                span,
+                ctx.vf,
                 [seg_cur],
-                lambda idx, cur: [
-                    on_chunk(cur, arith.AddIOp(isc, idx).result, go, idx, None, j_state)
+                lambda idx, cur, rem: [
+                    on_chunk(cur[0], arith.AddIOp(isc, idx).result, go, idx, rem, j_state)
                 ],
-            )
-            (after_tail,) = emit_if(
-                arith.CmpIOp(arith.CmpIPredicate.sgt, rem, c0).result,
-                [seg_cur.type],
-                lambda: [
-                    on_chunk(after_main, arith.AddIOp(isc, n_vec).result, go, n_vec, rem, j_state)
-                ],
-                lambda: [after_main],
+                ctx.consts,
             )
             return [arith.AddIOp(istop, c1).result, after_tail]
 
@@ -381,12 +488,71 @@ def _axis_chains(l: int, axis: int) -> List[List[int]]:
     ]
 
 
+def _emit_ruffini_axis_stage(
+    l: int,
+    vf: int,
+    ax: int,
+    all_steps: Sequence[Tuple[int, int, int]],
+    d_ax: ir.Value,
+    src_t: ir.Value,
+    src_k: ir.Value,
+    dst_t: ir.Value,
+    dst_k: ir.Value,
+    consts: ConstPool,
+    *,
+    pad_src_rem: Optional[ir.Value] = None,
+    store_dst_rem: Optional[ir.Value] = None,
+) -> ir.Value:
+    """Apply all disjoint Ruffini-Horner chains along one axis on a `vf`-wide strip."""
+    c0, c1 = consts.index(0), consts.index(1)
+    ax_steps = [(d_i, s_i) for (a, d_i, s_i) in all_steps if a == ax]
+    cur_dst = dst_t
+    for ch in _axis_chains(l, ax):
+        ins = [_slice_or_pad_1d(src_t, src_k, vf, pad_src_rem, consts, row=r) for r in ch]
+        if len(ch) == 1:
+            upd = ins
+        else:
+            cmap = {r: k for k, r in enumerate(ch)}
+            c_steps = [(cmap[d_i], cmap[s_i]) for (d_i, s_i) in ax_steps if d_i in cmap]
+            nb = len(ch)
+
+            def _body(
+                *args: ir.Value,
+                _nb: int = nb,
+                _st: Sequence[Tuple[int, int]] = c_steps,
+                _d: ir.Value = d_ax,
+            ) -> List[ir.Value]:
+                v = list(args[:_nb])
+                for d_k, s_k in _st:
+                    v[d_k] = _fma_add(v[d_k], _d, v[s_k])
+                return v
+
+            er = tensor.EmptyOp([vf], f64()).result
+            upd = emit_generic_1d(ins, [er] * nb, _body)
+        for r, u in zip(ch, upd):
+            if store_dst_rem is not None:
+                (cur_dst,) = emit_for(
+                    c0,
+                    store_dst_rem,
+                    c1,
+                    [cur_dst],
+                    lambda ti, cd, _r=r, _u=u: [
+                        tensor.InsertOp(
+                            tensor.ExtractOp(_u, [ti]).result,
+                            cd,
+                            [consts.index(_r), arith.AddIOp(dst_k, ti).result],
+                        ).result
+                    ],
+                )
+            else:
+                cur_dst = insert_slice(u, cur_dst, [r, dst_k], [1, vf])
+    return cur_dst
+
+
 def _emit_move_center_l4_cpu(adjoint: bool, vf: int) -> None:
     l = 4
     nc = ncoset(l)
     t_mat = tensor_t(nc, MC_STRIDE)
-    t_strip = tensor_t(nc, vf)
-    tv, tdyn = tensor_t(vf), tensor_t(DYN)
     all_steps = ruffini_steps(l, adjoint)
     axes = (2, 1, 0) if adjoint else (0, 1, 2)
 
@@ -397,94 +563,30 @@ def _emit_move_center_l4_cpu(adjoint: bool, vf: int) -> None:
         pattern="grid_masked_red",
     ) as (entry, (inp, out, m, dx, dy, dz)):
         consts = ConstPool(entry)
-        c0, c1, cvf, cst0 = consts.index(0), consts.index(1), consts.index(vf), consts.f64(0.0)
+        c0 = consts.index(0)
         d_vals = (dx, dy, dz)
-        rem = arith.RemSIOp(m, cvf).result
-        n_vec = arith.SubIOp(m, rem).result
         tmp0_init = tensor.EmptyOp([nc, vf], f64()).result
         tmp1_init = tensor.EmptyOp([nc, vf], f64()).result
 
-        def _run_axis(
-            src_t: ir.Value,
-            src_k: ir.Value,
-            dst_t: ir.Value,
-            dst_k: ir.Value,
-            ax: int,
-            pad_src_rem: Optional[ir.Value] = None,
-            store_dst_rem: Optional[ir.Value] = None,
-        ) -> ir.Value:
-            ax_steps = [(d_i, s_i) for (a, d_i, s_i) in all_steps if a == ax]
-            d_ax = d_vals[ax]
-            cur_dst = dst_t
-            pad_hi = arith.SubIOp(cvf, pad_src_rem).result if pad_src_rem is not None else None
-            for ch in _axis_chains(l, ax):
-                if pad_src_rem is not None:
-                    assert pad_hi is not None
-                    ins = [
-                        pad_1d(extract_slice(src_t, [r, src_k], [1, pad_src_rem], tdyn), pad_hi, cst0, tv)
-                        for r in ch
-                    ]
-                else:
-                    ins = [extract_slice(src_t, [r, src_k], [1, vf], tv) for r in ch]
-                if len(ch) == 1:
-                    upd = ins
-                else:
-                    cmap = {r: k for k, r in enumerate(ch)}
-                    c_steps = [(cmap[d_i], cmap[s_i]) for (d_i, s_i) in ax_steps if d_i in cmap]
-                    nb = len(ch)
-
-                    def _body(
-                        *args: ir.Value,
-                        _nb: int = nb,
-                        _st: Sequence[Tuple[int, int]] = c_steps,
-                        _d: ir.Value = d_ax,
-                    ) -> List[ir.Value]:
-                        v = list(args[:_nb])
-                        for d_k, s_k in _st:
-                            v[d_k] = _fma_add(v[d_k], _d, v[s_k])
-                        return v
-
-                    er = tensor.EmptyOp([vf], f64()).result
-                    upd = emit_generic_1d(ins, [er] * nb, _body)
-                for r, u in zip(ch, upd):
-                    if store_dst_rem is not None:
-                        (cur_dst,) = emit_for(
-                            c0,
-                            store_dst_rem,
-                            c1,
-                            [cur_dst],
-                            lambda ti, cd, _r=r, _u=u: [
-                                tensor.InsertOp(
-                                    tensor.ExtractOp(_u, [ti]).result,
-                                    cd,
-                                    [consts.index(_r), arith.AddIOp(dst_k, ti).result],
-                                ).result
-                            ],
-                        )
-                    else:
-                        cur_dst = insert_slice(u, cur_dst, [r, dst_k], [1, vf])
-            return cur_dst
-
         def _do_chunk(
-            cur_out: ir.Value,
-            t0: ir.Value,
-            t1: ir.Value,
-            k_off: ir.Value,
-            r_len: Optional[ir.Value],
+            k_off: ir.Value, cur: Sequence[ir.Value], r_len: Optional[ir.Value]
         ) -> List[ir.Value]:
-            s0 = _run_axis(inp, k_off, t0, c0, axes[0], pad_src_rem=r_len)
-            s1 = _run_axis(s0, c0, t1, c0, axes[1])
-            o2 = _run_axis(s1, c0, cur_out, k_off, axes[2], store_dst_rem=r_len)
+            cur_out, t0, t1 = cur
+            s0 = _emit_ruffini_axis_stage(
+                l, vf, axes[0], all_steps, d_vals[axes[0]], inp, k_off, t0, c0, consts,
+                pad_src_rem=r_len,
+            )
+            s1 = _emit_ruffini_axis_stage(
+                l, vf, axes[1], all_steps, d_vals[axes[1]], s0, c0, t1, c0, consts
+            )
+            o2 = _emit_ruffini_axis_stage(
+                l, vf, axes[2], all_steps, d_vals[axes[2]], s1, c0, cur_out, k_off, consts,
+                store_dst_rem=r_len,
+            )
             return [o2, s0, s1]
 
-        after_main, t0_m, t1_m = emit_for(
-            c0, n_vec, cvf, [out, tmp0_init, tmp1_init], lambda idx, cur, t0, t1: _do_chunk(cur, t0, t1, idx, None)
-        )
-        (after_tail,) = emit_if(
-            arith.CmpIOp(arith.CmpIPredicate.sgt, rem, c0).result,
-            [t_mat],
-            lambda: [_do_chunk(after_main, t0_m, t1_m, n_vec, rem)[0]],
-            lambda: [after_main],
+        (after_tail,) = _emit_chunk_loop_with_tail(
+            m, vf, [out, tmp0_init, tmp1_init], _do_chunk, consts, tail_result_idx=0
         )
         func.ReturnOp([after_tail])
 
@@ -554,12 +656,7 @@ def _emit_col_gpu_func(lp: int) -> None:
         consts = ConstPool(entry)
         poffs = _make_poffs(lp1, pol_stride, consts)
         py1, py2 = _extract_pol_pair(poly, j1_off, j2_off, poffs)
-        cxy_vals = {
-            (lyp, lxp, s): tensor.ExtractOp(cxy, [consts.index(lyp * lp1 * 2 + lxp * 2 + s)]).result
-            for lyp in range(lp1)
-            for lxp in range(lp1 - lyp)
-            for s in range(2)
-        }
+        cxy_vals = _extract_cxy_map(cxy, lp1, consts)
         cx = _compute_cx(cxy_vals, py1, py2, lp1)
         gs = [g0, g1, g2, g3]
 
@@ -589,22 +686,7 @@ def _emit_plane_col_func(lp: int, vf: int) -> None:
     tg1d = tensor_t(GRID_MAX_1D)
     ti32 = tensor_t(MAX_1D, elem=i32())
     tv, tdyn = tensor_t(vf), tensor_t(DYN)
-    args = [
-        (t_cxy, noalias_attr()),
-        (t1d, noalias_attr()),
-        (t1d, noalias_attr()),
-        (ti32, noalias_attr()),
-        (ti32, noalias_attr()),
-        (ti32, noalias_attr()),
-        (ti32, noalias_attr()),
-        index(),
-        index(),
-        index(),
-        index(),
-        index(),
-        index(),
-        (tg1d, writable_noalias_attr()),
-    ]
+    args = [(t_cxy, noalias_attr()), *_plane_common_args(t1d, ti32), (tg1d, writable_noalias_attr())]
 
     with emit_func(f"mlir_grid_plane_col_lp{lp}", args, [tg1d], pattern="grid_plane_col") as (entry, a):
         cxy, polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax, pol_stride, nx, p0_off, p1_off, grid = a
@@ -612,14 +694,8 @@ def _emit_plane_col_func(lp: int, vf: int) -> None:
         poffs = _make_poffs(lp1, pol_stride, consts)
 
         def _j_init(j1c: ir.Value, j2c: ir.Value, g_cur: ir.Value) -> Tuple[ir.Value, List[List[ir.Value]]]:
-            cxy_vals = {
-                (lyp, lxp, s): tensor.ExtractOp(cxy, [consts.index(lyp * lp1 * 2 + lxp * 2 + s)]).result
-                for lyp in range(lp1)
-                for lxp in range(lp1 - lyp)
-                for s in range(2)
-            }
             py1, py2 = _extract_pol_pair(poly, j1c, j2c, poffs)
-            return g_cur, _compute_cx(cxy_vals, py1, py2, lp1)
+            return g_cur, _compute_cx(_extract_cxy_map(cxy, lp1, consts), py1, py2, lp1)
 
         def _chunk(
             g_in: ir.Value,
@@ -734,36 +810,19 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
     t1d = tensor_t(MAX_1D)
     tg1d = tensor_t(GRID_MAX_1D)
     ti32 = tensor_t(MAX_1D, elem=i32())
-    tv, tdyn = tensor_t(vf), tensor_t(DYN)
     t_acc_row = tensor_t(4, vf)
     use_int16 = 2 <= lp <= 5
-    args = [
-        (t1d, noalias_attr()),
-        (t1d, noalias_attr()),
-        (ti32, noalias_attr()),
-        (ti32, noalias_attr()),
-        (ti32, noalias_attr()),
-        (ti32, noalias_attr()),
-        index(),
-        index(),
-        index(),
-        index(),
-        index(),
-        index(),
-        (tg1d, noalias_attr()),
-        (t_cxy, writable_noalias_attr()),
-    ]
+    args = [*_plane_common_args(t1d, ti32), (tg1d, noalias_attr()), (t_cxy, writable_noalias_attr())]
     m_p, m_g, m_acc = map_proj(3, [0, 2]), map_proj(3, [1, 2]), map_id(3)
     m_p1d, m_g2d, m_acc2d = map_proj(2, [1]), map_id(2), map_id(2)
 
     with emit_func(f"mlir_grid_plane_int_lp{lp}", args, [t_cxy], pattern="grid_masked_red") as (entry, a):
         polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax, pol_stride, nx, p0_off, p1_off, grid, cxy = a
         consts = ConstPool(entry)
-        cvf, cst0 = consts.index(vf), consts.f64(0.0)
         poffs = _make_poffs(lp1, pol_stride, consts)
 
         def _j_init(_j1c: ir.Value, _j2c: ir.Value, _outer: ir.Value) -> Tuple[ir.Value, None]:
-            return emit_fill(cst0, tensor.EmptyOp([lp1, 4, vf], f64()).result), None
+            return emit_fill(consts.f64(0.0), tensor.EmptyOp([lp1, 4, vf], f64()).result), None
 
         def _chunk(
             acc_in: ir.Value,
@@ -773,25 +832,20 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
             rem: Optional[ir.Value],
             _state: Any,
         ) -> ir.Value:
-            def _slice_or_pad(src: ir.Value, off: ir.Value) -> ir.Value:
-                if rem is None:
-                    return extract_slice(src, [off], [vf], tv)
-                return pad_1d(
-                    extract_slice(src, [off], [rem], tdyn),
-                    arith.SubIOp(cvf, rem).result,
-                    cst0,
-                    tv,
-                )
-
             g_slices = [
-                _slice_or_pad(grid, arith.AddIOp(go[k], x_off).result) for k in range(4)
+                _slice_or_pad_1d(grid, arith.AddIOp(go[k], x_off).result, vf, rem, consts)
+                for k in range(4)
             ]
             g_view = _emit_virtual_view(g_slices, None, consts)
             if use_int16:
                 cur = acc_in
                 for l in range(lp1):
-                    p_l = _slice_or_pad(
-                        polx, px_base if l == 0 else arith.AddIOp(poffs[l], px_base).result
+                    p_l = _slice_or_pad_1d(
+                        polx,
+                        px_base if l == 0 else arith.AddIOp(poffs[l], px_base).result,
+                        vf,
+                        rem,
+                        consts,
                     )
                     acc_l = extract_slice(cur, [l, 0, 0], [1, 4, vf], t_acc_row)
                     upd_l = emit_generic(
@@ -805,7 +859,13 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
                 return cur
 
             p_slices = [
-                _slice_or_pad(polx, px_base if l == 0 else arith.AddIOp(poffs[l], px_base).result)
+                _slice_or_pad_1d(
+                    polx,
+                    px_base if l == 0 else arith.AddIOp(poffs[l], px_base).result,
+                    vf,
+                    rem,
+                    consts,
+                )
                 for l in range(lp1)
             ]
             p_view = _emit_virtual_view(p_slices, None, consts)
@@ -824,36 +884,7 @@ def _emit_plane_int_func(lp: int, vf: int) -> None:
             j2c: ir.Value,
             _state: Any,
         ) -> ir.Value:
-            cx_r = tensor.EmptyOp([lp1, 4], f64()).result
-            for lxp in range(lp1):
-                red = extract_slice(acc_final, [lxp, 0, 0], [1, 4, vf], tensor_t(4, vf))
-                w = vf
-                while w > 1:
-                    hw = w // 2
-                    if hw == 1:
-                        lo1 = extract_slice(red, [0, 0], [4, 1], tensor_t(4))
-                        hi1 = extract_slice(red, [0, 1], [4, 1], tensor_t(4))
-                        red = emit_generic(
-                            [lo1, hi1],
-                            [tensor.EmptyOp([4], f64()).result],
-                            [map_id(1), map_id(1), map_id(1)],
-                            ["parallel"],
-                            lambda a, b, _o: arith.AddFOp(a, b).result,
-                        )[0]
-                    else:
-                        t_hw = tensor_t(4, hw)
-                        lo = extract_slice(red, [0, 0], [4, hw], t_hw)
-                        hi = extract_slice(red, [0, hw], [4, hw], t_hw)
-                        red = emit_generic(
-                            [lo, hi],
-                            [tensor.EmptyOp([4, hw], f64()).result],
-                            [map_id(2), map_id(2), map_id(2)],
-                            ["parallel", "parallel"],
-                            lambda a, b, _o: arith.AddFOp(a, b).result,
-                        )[0]
-                    w = hw
-                row_v = extract_slice(red, [0, 0], [4, 1], tensor_t(4)) if vf == 1 else red
-                cx_r = insert_slice(row_v, cx_r, [lxp, 0], [1, 4])
+            cx_r = _emit_reduce_4xvf_rows(acc_final, lp1, vf)
             py1, py2 = _extract_pol_pair(poly, j1c, j2c, poffs)
             return _emit_cxy_accum(cxy_cur, cx_r, py1, py2, lp1, consts)
 

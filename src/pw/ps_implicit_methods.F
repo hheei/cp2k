@@ -78,6 +78,11 @@ MODULE ps_implicit_methods
 
    REAL(dp), PRIVATE, PARAMETER         :: large_error = 1.0E4_dp
 
+   TYPE :: sparse_tile_runs_t
+      INTEGER, ALLOCATABLE, DIMENSION(:)  :: r_start, r_end
+      REAL(dp), ALLOCATABLE, DIMENSION(:) :: r_vals
+   END TYPE sparse_tile_runs_t
+
 CONTAINS
 
 ! **************************************************************************************************
@@ -965,6 +970,160 @@ CONTAINS
 !>         This is the fixed point of the iteration in implicit_poisson_solver_mixed_periodic.
 !>         cstr_charge = B^t \lambda is materialized lazily via ps_implicit_update_cstr_charge.
 ! **************************************************************************************************
+   SUBROUTINE solve_vacuum_constraint_core(poisson_env, ps_implicit_env, pw_grid, v_work, &
+                                           g_avg, vol_scfac, solver_label, density_r, e_free, &
+                                           electric_enthalpy)
+
+      TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+      TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: v_work
+      REAL(dp), INTENT(IN)                               :: g_avg, vol_scfac
+      CHARACTER(LEN=*), INTENT(IN)                       :: solver_label
+      TYPE(pw_r3d_rs_type), INTENT(IN), OPTIONAL         :: density_r
+      REAL(dp), INTENT(IN), OPTIONAL                     :: e_free
+      REAL(dp), INTENT(OUT), OPTIONAL                    :: electric_enthalpy
+
+      INTEGER                                            :: data_size, ig, j, n_contacts, &
+                                                            n_tiles_tot, ng, nt, nt_tot, outp_unit
+      INTEGER(KIND=int_8)                                :: ngpts
+      LOGICAL                                            :: need_Bxv
+      REAL(dp)                                           :: c_cstr, cstr_error, ehartree, &
+                                                            ehartree_rho, ehartree_rho_cstr, eta, &
+                                                            eta_shift
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, Bxv_free, lambda_new, &
+                                                            lambda_newNeta, v_D, w
+      REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_work1D
+      TYPE(cp_logger_type), POINTER                      :: logger
+
+      ngpts = pw_grid%ngpts
+      n_contacts = SIZE(ps_implicit_env%contacts)
+      n_tiles_tot = 0
+      DO j = 1, n_contacts
+         n_tiles_tot = n_tiles_tot + ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
+      END DO
+      data_size = ps_implicit_env%data_size
+      CPASSERT(data_size == SIZE(v_work%array))
+
+      CALL get_voltage(poisson_env%parameters%dbc_params%time, ps_implicit_env%v_D, ps_implicit_env%osc_frac, &
+                       ps_implicit_env%frequency, ps_implicit_env%phase, v_D)
+      ALLOCATE (Bxv(n_tiles_tot), Bxv_free(n_tiles_tot), lambda_new(n_tiles_tot), &
+                lambda_newNeta(n_tiles_tot + 1), w(n_tiles_tot + 1))
+
+! B * v_free over exact-nonzero contiguous runs of B^t
+      IF (data_size /= 0) THEN
+         v_work1D(1:data_size) => v_work%array
+         IF (n_tiles_tot > 0) CALL apply_B_sparse(ps_implicit_env, v_work1D, Bxv)
+      ELSE
+         Bxv = 0.0_dp
+      END IF
+      IF (n_tiles_tot > 0) CALL pw_grid%para%group%sum(Bxv)
+      Bxv_free(:) = Bxv(:)
+
+! solve R [\lambda; \eta] = [v_D - B * v_free; 1^t * g / ngpts]
+      w(:) = [v_D - Bxv, g_avg]
+      CALL DGEMV('N', n_tiles_tot + 1, n_tiles_tot + 1, 1.0_dp, ps_implicit_env%Rinv, n_tiles_tot + 1, &
+                 w, 1, 0.0_dp, lambda_newNeta, 1)
+      lambda_new(:) = lambda_newNeta(1:n_tiles_tot)
+      eta = lambda_newNeta(n_tiles_tot + 1)
+
+! v_work = v_free - (\Delta^-1 B^t) * \lambda + 1 * \eta / ngpts
+      eta_shift = eta/ngpts
+      IF (data_size /= 0) THEN
+         IF (n_tiles_tot > 0) THEN
+            CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
+                       lambda_new, 1, 1.0_dp, v_work1D, 1)
+         END IF
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_work1D, data_size, eta_shift) PRIVATE(ig)
+         DO ig = 1, data_size
+            v_work1D(ig) = v_work1D(ig) + eta_shift
+         END DO
+!$OMP END PARALLEL DO
+      END IF
+
+! defer cstr_charge = B^t * \lambda until requested (e.g. cube print)
+      IF (.NOT. ALLOCATED(ps_implicit_env%latest_lambda)) THEN
+         ALLOCATE (ps_implicit_env%latest_lambda(n_tiles_tot))
+      ELSE IF (SIZE(ps_implicit_env%latest_lambda) /= n_tiles_tot) THEN
+         DEALLOCATE (ps_implicit_env%latest_lambda)
+         ALLOCATE (ps_implicit_env%latest_lambda(n_tiles_tot))
+      END IF
+      ps_implicit_env%latest_lambda(:) = lambda_new(:)
+      ps_implicit_env%cstr_charge_valid = .FALSE.
+
+! B * v_work is used for vacuum constraint energy, constraint residual, and verbose output
+      logger => cp_get_default_logger()
+      need_Bxv = PRESENT(electric_enthalpy) .OR. &
+                 poisson_env%parameters%dbc_params%verbose_output .OR. &
+                 (logger%iter_info%print_level > 1)
+      cstr_error = 0.0_dp
+      IF (need_Bxv .AND. n_tiles_tot > 0) THEN
+         IF (data_size /= 0) THEN
+            CALL apply_B_sparse(ps_implicit_env, v_work1D, Bxv)
+         ELSE
+            Bxv = 0.0_dp
+         END IF
+         CALL pw_grid%para%group%sum(Bxv)
+         cstr_error = MAXVAL(ABS(Bxv - v_D))
+      END IF
+
+! direct-solve diagnostic output with actual constraint residual
+      CALL ps_implicit_output_direct(cstr_error, outp_unit)
+      IF (PRESENT(electric_enthalpy)) THEN
+         c_cstr = 0.5_dp*pw_grid%dvol/fourpi
+         IF (PRESENT(density_r)) THEN
+            ehartree_rho = 0.5_dp*accurate_sum(density_r%array*v_work%array)*pw_grid%dvol
+            CALL pw_grid%para%group%sum(ehartree_rho)
+         ELSE
+            CPASSERT(PRESENT(e_free))
+            IF (n_tiles_tot > 0) THEN
+               ehartree_rho = e_free + c_cstr*(eta*g_avg - DOT_PRODUCT(lambda_new, Bxv_free))
+            ELSE
+               ehartree_rho = e_free + c_cstr*(eta*g_avg)
+            END IF
+         END IF
+         IF (n_tiles_tot > 0) THEN
+            ehartree_rho_cstr = c_cstr*DOT_PRODUCT(lambda_new, Bxv)
+         ELSE
+            ehartree_rho_cstr = 0.0_dp
+         END IF
+         electric_enthalpy = (ehartree_rho + ehartree_rho_cstr)/vol_scfac
+         ehartree = (ehartree_rho - ehartree_rho_cstr)/vol_scfac
+         CALL ps_implicit_report_ehartree(ps_implicit_env, outp_unit, ehartree)
+         ps_implicit_env%ehartree = ehartree
+         ps_implicit_env%electric_enthalpy = electric_enthalpy
+      ELSE
+         IF (outp_unit > 0) WRITE (outp_unit, '(A1,/)')
+      END IF
+
+! verbose output
+      IF (poisson_env%parameters%dbc_params%verbose_output) THEN
+         IF (outp_unit > 0) THEN
+            WRITE (outp_unit, '(T3,A,A)') "======== verbose ", REPEAT('=', 61)
+            WRITE (outp_unit, '(T20,A)') "Drgn       tile      vhartree      lambda "
+            WRITE (outp_unit, '(T19,A)') REPEAT('-', 46)
+            nt_tot = 1
+            DO ng = 1, n_contacts
+               DO nt = 1, ps_implicit_env%contacts(ng)%dirichlet_bc%n_tiles
+                  WRITE (outp_unit, '(T17,I6,5X,I6,3X,E13.4,E13.4)') ng, nt, Bxv(nt_tot), lambda_new(nt_tot)
+                  nt_tot = nt_tot + 1
+               END DO
+            END DO
+            WRITE (outp_unit, '(T3,A)') REPEAT('=', 78)
+         END IF
+      END IF
+
+      ps_implicit_env%times_called = ps_implicit_env%times_called + 1
+      IF (outp_unit > 0) THEN
+         WRITE (outp_unit, '(T3,A)') "POISSON| Direct "//TRIM(solver_label)//" vacuum Poisson solver completed."
+      END IF
+
+   END SUBROUTINE solve_vacuum_constraint_core
+
+! **************************************************************************************************
+!> \brief  Direct one-step vacuum solver for MIXED_PERIODIC_BC when dielectric%eps == 1 everywhere.
+!>         Delegates constraint solve, energy, and diagnostics to solve_vacuum_constraint_core.
+! **************************************************************************************************
    SUBROUTINE solve_mixed_periodic_vacuum(poisson_env, v_new, density, electric_enthalpy, &
                                           density_g)
 
@@ -976,18 +1135,11 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_mixed_periodic_vacuum'
 
-      INTEGER                                            :: data_size, handle, ig, j, jc, &
-                                                            n_contacts, n_tiles_tot, ng, nt, &
-                                                            nt_tot, outp_unit
+      INTEGER                                            :: handle, ig, jc, ng
       INTEGER(KIND=int_8)                                :: ngpts
-      LOGICAL                                            :: need_Bxv, use_density_g, use_g_only
-      REAL(dp)                                           :: c_cstr, cstr_error, e_free, ehartree, &
-                                                            ehartree_rho, ehartree_rho_cstr, eta, &
-                                                            eta_shift, g_avg, pr_im, pr_re
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, Bxv_free, e_free_buf, lambda_new, &
-                                                            lambda_newNeta, v_D, w
-      REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_new1D
-      TYPE(cp_logger_type), POINTER                      :: logger
+      LOGICAL                                            :: use_density_g, use_g_only
+      REAL(dp)                                           :: e_free, g_avg, pr_im, pr_re
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: e_free_buf
       TYPE(greens_fn_type), POINTER                      :: green
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
       TYPE(pw_c1d_gs_type)                               :: v_gs
@@ -1010,22 +1162,6 @@ CONTAINS
       END IF
 
       ngpts = pw_grid%ngpts
-      n_contacts = SIZE(ps_implicit_env%contacts)
-      n_tiles_tot = 0
-      DO j = 1, n_contacts
-         n_tiles_tot = n_tiles_tot + ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
-      END DO
-      data_size = ps_implicit_env%data_size
-      CPASSERT(data_size == SIZE(v_new%array))
-
-      CALL get_voltage(poisson_env%parameters%dbc_params%time, ps_implicit_env%v_D, ps_implicit_env%osc_frac, &
-                       ps_implicit_env%frequency, ps_implicit_env%phase, v_D)
-      ALLOCATE (Bxv(n_tiles_tot), Bxv_free(n_tiles_tot), lambda_new(n_tiles_tot), &
-                lambda_newNeta(n_tiles_tot + 1), w(n_tiles_tot + 1))
-
-! v_new = \Delta^-1 (4 \pi \rho); influence_fn = 4 \pi / G^2 already carries the 4 \pi.
-! On orthorhombic NS-FULLSPACE, influence_fn(k) = influence_fn(-k) is real and even, so
-! real-part projection commutes with influence_fn and density_g can be multiplied directly.
       use_density_g = .FALSE.
       IF (PRESENT(density_g)) THEN
          use_density_g = pw_grid%orthorhombic .AND. &
@@ -1053,77 +1189,11 @@ CONTAINS
       CALL pw_transfer(v_gs, v_new)
       CALL pw_pool%give_back_pw(v_gs)
 
-! 1^t * g / ngpts with g = 4 \pi \rho
+      e_free = 0.0_dp
       IF (use_g_only) THEN
          g_avg = 0.0_dp
          IF (pw_grid%have_g0) g_avg = fourpi*REAL(density_g%array(1), KIND=dp)
-      ELSE
-         g_avg = fourpi*accurate_sum(density%array)/ngpts
-      END IF
-      CALL pw_grid%para%group%sum(g_avg)
-
-! B * v_free over exact-nonzero contiguous runs of B^t
-      ! idx_1dto3d is generated in Fortran storage order; this view uses that same order.
-      IF (data_size /= 0) THEN
-         v_new1D(1:data_size) => v_new%array
-         CALL apply_B_sparse(ps_implicit_env, v_new1D, Bxv)
-      ELSE
-         Bxv = 0.0_dp
-      END IF
-      CALL pw_grid%para%group%sum(Bxv)
-      Bxv_free(:) = Bxv(:)
-
-! solve R [\lambda; \eta] = [v_D - B * v_free; 1^t * g / ngpts]
-      w(:) = [v_D - Bxv, g_avg]
-      CALL DGEMV('N', n_tiles_tot + 1, n_tiles_tot + 1, 1.0_dp, ps_implicit_env%Rinv, n_tiles_tot + 1, &
-                 w, 1, 0.0_dp, lambda_newNeta, 1)
-      lambda_new(:) = lambda_newNeta(1:n_tiles_tot)
-      eta = lambda_newNeta(n_tiles_tot + 1)
-
-! v_new = v_free - (\Delta^-1 B^t) * \lambda + 1 * \eta / ngpts
-      eta_shift = eta/ngpts
-      IF (data_size /= 0) THEN
-         CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
-                    lambda_new, 1, 1.0_dp, v_new1D, 1)
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_new1D, data_size, eta_shift) PRIVATE(ig)
-         DO ig = 1, data_size
-            v_new1D(ig) = v_new1D(ig) + eta_shift
-         END DO
-!$OMP END PARALLEL DO
-      END IF
-
-! defer cstr_charge = B^t * \lambda until requested (e.g. cube print)
-      IF (.NOT. ALLOCATED(ps_implicit_env%latest_lambda)) THEN
-         ALLOCATE (ps_implicit_env%latest_lambda(n_tiles_tot))
-      ELSE IF (SIZE(ps_implicit_env%latest_lambda) /= n_tiles_tot) THEN
-         DEALLOCATE (ps_implicit_env%latest_lambda)
-         ALLOCATE (ps_implicit_env%latest_lambda(n_tiles_tot))
-      END IF
-      ps_implicit_env%latest_lambda(:) = lambda_new(:)
-      ps_implicit_env%cstr_charge_valid = .FALSE.
-
-! B * v_new is used for vacuum constraint energy (dvol/(8*pi) * lambda^t (B v_new)),
-! constraint residual ||B*v_new - v_D||_inf when reporting, and verbose output
-      logger => cp_get_default_logger()
-      need_Bxv = PRESENT(electric_enthalpy) .OR. &
-                 poisson_env%parameters%dbc_params%verbose_output .OR. &
-                 (logger%iter_info%print_level > 1)
-      cstr_error = 0.0_dp
-      IF (need_Bxv) THEN
-         IF (data_size /= 0) THEN
-            CALL apply_B_sparse(ps_implicit_env, v_new1D, Bxv)
-         ELSE
-            Bxv = 0.0_dp
-         END IF
-         CALL pw_grid%para%group%sum(Bxv)
-         IF (n_tiles_tot > 0) cstr_error = MAXVAL(ABS(Bxv - v_D))
-      END IF
-
-! direct-solve diagnostic output with actual constraint residual (no fabricated pres/nabs errors)
-      CALL ps_implicit_output_direct(cstr_error, outp_unit)
-      IF (PRESENT(electric_enthalpy)) THEN
-         c_cstr = 0.5_dp*pw_grid%dvol/fourpi
-         IF (use_g_only) THEN
+         IF (PRESENT(electric_enthalpy)) THEN
             ALLOCATE (e_free_buf(ng))
 !$OMP PARALLEL DO DEFAULT(NONE) SHARED(e_free_buf, density_g, green, ps_implicit_env, ng) &
 !$OMP             PRIVATE(ig, jc, pr_re, pr_im)
@@ -1137,53 +1207,15 @@ CONTAINS
             e_free = 0.5_dp*pw_grid%vol*accurate_sum(e_free_buf)
             DEALLOCATE (e_free_buf)
             CALL pw_grid%para%group%sum(e_free)
-            IF (n_tiles_tot > 0) THEN
-               ehartree_rho = e_free + c_cstr*(eta*g_avg - DOT_PRODUCT(lambda_new, Bxv_free))
-            ELSE
-               ehartree_rho = e_free + c_cstr*(eta*g_avg)
-            END IF
-         ELSE
-            ehartree_rho = 0.5_dp*accurate_sum(density%array*v_new%array)*pw_grid%dvol
-            CALL pw_grid%para%group%sum(ehartree_rho)
          END IF
-         IF (n_tiles_tot > 0) THEN
-            ehartree_rho_cstr = c_cstr*DOT_PRODUCT(lambda_new, Bxv)
-         ELSE
-            ehartree_rho_cstr = 0.0_dp
-         END IF
-         electric_enthalpy = ehartree_rho + ehartree_rho_cstr
-         ehartree = ehartree_rho - ehartree_rho_cstr
-         CALL ps_implicit_report_ehartree(ps_implicit_env, outp_unit, ehartree)
-         ps_implicit_env%ehartree = ehartree
-         ps_implicit_env%electric_enthalpy = electric_enthalpy
       ELSE
-         IF (outp_unit > 0) WRITE (outp_unit, '(A1,/)')
+         g_avg = fourpi*accurate_sum(density%array)/ngpts
       END IF
+      CALL pw_grid%para%group%sum(g_avg)
 
-! verbose output
-      IF (poisson_env%parameters%dbc_params%verbose_output) THEN
-         IF (outp_unit > 0) THEN
-            WRITE (outp_unit, '(T3,A,A)') "======== verbose ", REPEAT('=', 61)
-            WRITE (outp_unit, '(T20,A)') "Drgn       tile      vhartree      lambda "
-            WRITE (outp_unit, '(T19,A)') REPEAT('-', 46)
-            nt_tot = 1
-            DO ng = 1, n_contacts
-               DO nt = 1, ps_implicit_env%contacts(ng)%dirichlet_bc%n_tiles
-                  WRITE (outp_unit, '(T17,I6,5X,I6,3X,E13.4,E13.4)') ng, nt, Bxv(nt_tot), lambda_new(nt_tot)
-                  nt_tot = nt_tot + 1
-               END DO
-            END DO
-            WRITE (outp_unit, '(T3,A)') REPEAT('=', 78)
-         END IF
-      END IF
-
-      ps_implicit_env%times_called = ps_implicit_env%times_called + 1
-      IF (outp_unit > 0) THEN
-         WRITE (outp_unit, '(T3,A)') "POISSON| Direct mixed-periodic vacuum Poisson solver completed."
-      END IF
-
-      IF (PRESENT(electric_enthalpy)) electric_enthalpy = ps_implicit_env%electric_enthalpy
-! no dielectric: v_eps is zeroed once at creation and never written in vacuum
+      CALL solve_vacuum_constraint_core(poisson_env, ps_implicit_env, pw_grid, v_new, g_avg, &
+                                        1.0_dp, "mixed-periodic", density_r=density, e_free=e_free, &
+                                        electric_enthalpy=electric_enthalpy)
 
       CALL timestop(handle)
 
@@ -1276,46 +1308,32 @@ CONTAINS
    END FUNCTION ps_implicit_checked_int32
 
 ! **************************************************************************************************
-!> \brief  Appends exact-nonzero contiguous runs and FP64 weights of one tile into sparse B storage.
+!> \brief  Exact 2-pass per-tile extraction of nonzero contiguous runs and FP64 weights.
 !> \param tile_1d 1D local tile weights in Fortran storage order
-!> \param it 1-based tile index
-!> \param run_ptr start index in run_start/run_end for each tile, length n_tiles_tot + 1
-!> \param run_start growable array of run start indices
-!> \param run_end growable array of run end indices
-!> \param run_vals growable array of exact FP64 nonzero weights
-!> \param n_runs running total number of runs across tiles 1..it
-!> \param nnz running total number of nonzeros across tiles 1..it
+!> \param tile exact-sized sparse runs container for this tile
 !> \param tile_sum exact sum of tile_1d nonzeros
 ! **************************************************************************************************
-   SUBROUTINE append_sparse_B_tile(tile_1d, it, run_ptr, run_start, run_end, run_vals, &
-                                   n_runs, nnz, tile_sum)
+   SUBROUTINE pack_sparse_B_tile(tile_1d, tile, tile_sum)
 
       REAL(dp), DIMENSION(:), INTENT(IN)                 :: tile_1d
-      INTEGER, INTENT(IN)                                :: it
-      INTEGER(KIND=int_8), DIMENSION(:), INTENT(INOUT)   :: run_ptr
-      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(INOUT)  :: run_start, run_end
-      REAL(dp), ALLOCATABLE, DIMENSION(:), INTENT(INOUT) :: run_vals
-      INTEGER(KIND=int_8), INTENT(INOUT)                 :: n_runs, nnz
+      TYPE(sparse_tile_runs_t), INTENT(OUT)              :: tile
       REAL(dp), INTENT(OUT)                              :: tile_sum
 
       INTEGER                                            :: data_size, p
-      INTEGER(KIND=int_8)                                :: cur_cap, new_cap, tile_nnz, tile_runs
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: tmp_i
+      INTEGER(KIND=int_8)                                :: nnz, nruns
       LOGICAL                                            :: in_run
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: tmp_r
 
       data_size = ps_implicit_checked_int32(SIZE(tile_1d, KIND=int_8))
-      run_ptr(it) = n_runs + 1_int_8
-      tile_runs = 0_int_8
-      tile_nnz = 0_int_8
+      nruns = 0_int_8
+      nnz = 0_int_8
       tile_sum = 0.0_dp
       in_run = .FALSE.
       DO p = 1, data_size
          IF (tile_1d(p) /= 0.0_dp) THEN
-            tile_nnz = tile_nnz + 1_int_8
+            nnz = nnz + 1_int_8
             tile_sum = tile_sum + tile_1d(p)
             IF (.NOT. in_run) THEN
-               tile_runs = tile_runs + 1_int_8
+               nruns = nruns + 1_int_8
                in_run = .TRUE.
             END IF
          ELSE
@@ -1323,73 +1341,94 @@ CONTAINS
          END IF
       END DO
 
-      cur_cap = SIZE(run_start, KIND=int_8)
-      IF (n_runs + tile_runs > cur_cap) THEN
-         new_cap = MAX(2_int_8*cur_cap, n_runs + tile_runs, 64_int_8)
-         ALLOCATE (tmp_i(new_cap))
-         IF (n_runs > 0_int_8) tmp_i(1:n_runs) = run_start(1:n_runs)
-         CALL MOVE_ALLOC(tmp_i, run_start)
-         ALLOCATE (tmp_i(new_cap))
-         IF (n_runs > 0_int_8) tmp_i(1:n_runs) = run_end(1:n_runs)
-         CALL MOVE_ALLOC(tmp_i, run_end)
-      END IF
-      cur_cap = SIZE(run_vals, KIND=int_8)
-      IF (nnz + tile_nnz > cur_cap) THEN
-         new_cap = MAX(2_int_8*cur_cap, nnz + tile_nnz, 256_int_8)
-         ALLOCATE (tmp_r(new_cap))
-         IF (nnz > 0_int_8) tmp_r(1:nnz) = run_vals(1:nnz)
-         CALL MOVE_ALLOC(tmp_r, run_vals)
-      END IF
-
+      ALLOCATE (tile%r_start(nruns), tile%r_end(nruns), tile%r_vals(nnz))
+      nruns = 0_int_8
+      nnz = 0_int_8
       in_run = .FALSE.
       DO p = 1, data_size
          IF (tile_1d(p) /= 0.0_dp) THEN
             IF (.NOT. in_run) THEN
-               n_runs = n_runs + 1_int_8
-               run_start(n_runs) = p
+               nruns = nruns + 1_int_8
+               tile%r_start(nruns) = p
                in_run = .TRUE.
             END IF
-            run_end(n_runs) = p
+            tile%r_end(nruns) = p
             nnz = nnz + 1_int_8
-            run_vals(nnz) = tile_1d(p)
+            tile%r_vals(nnz) = tile_1d(p)
          ELSE
             in_run = .FALSE.
          END IF
       END DO
-      run_ptr(it + 1) = n_runs + 1_int_8
 
-   END SUBROUTINE append_sparse_B_tile
+   END SUBROUTINE pack_sparse_B_tile
 
 ! **************************************************************************************************
-!> \brief  Shrinks growable sparse B buffers to exact (n_runs, nnz) size.
-!> \param run_start run start indices buffer
-!> \param run_end run end indices buffer
-!> \param run_vals exact FP64 nonzero weights buffer
-!> \param n_runs final run count
-!> \param nnz final nonzero count
+!> \brief  Packs per-tile exact sparse runs into contiguous B_run_* storage and computes
+!>         QS = -B * QAinvxBt + global reductions for vacuum implicit solvers.
 ! **************************************************************************************************
-   SUBROUTINE finalize_sparse_B_runs(run_start, run_end, run_vals, n_runs, nnz)
+   SUBROUTINE finalize_sparse_B_and_QS(ps_implicit_env, tile_runs, QAinvxBt, Bxunit_vec, pw_grid)
 
-      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(INOUT)  :: run_start, run_end
-      REAL(dp), ALLOCATABLE, DIMENSION(:), INTENT(INOUT) :: run_vals
-      INTEGER(KIND=int_8), INTENT(IN)                    :: n_runs, nnz
+      TYPE(ps_implicit_type), INTENT(INOUT)              :: ps_implicit_env
+      TYPE(sparse_tile_runs_t), DIMENSION(:), INTENT(IN) :: tile_runs
+      REAL(dp), DIMENSION(:, :), INTENT(IN)              :: QAinvxBt
+      REAL(dp), DIMENSION(:), INTENT(INOUT)              :: Bxunit_vec
+      TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
 
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: tmp_i
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: tmp_r
+      INTEGER                                            :: it, jt, n_tiles_tot
+      INTEGER(KIND=int_8)                                :: nr, nv, off_r, off_v, total_nnz, &
+                                                            total_runs
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_tmp
 
-      ALLOCATE (tmp_i(n_runs))
-      IF (n_runs > 0_int_8) tmp_i(1:n_runs) = run_start(1:n_runs)
-      CALL MOVE_ALLOC(tmp_i, run_start)
+      n_tiles_tot = SIZE(tile_runs)
+      total_runs = 0_int_8
+      total_nnz = 0_int_8
+      DO it = 1, n_tiles_tot
+         IF (ALLOCATED(tile_runs(it)%r_start)) THEN
+            total_runs = total_runs + SIZE(tile_runs(it)%r_start, KIND=int_8)
+            total_nnz = total_nnz + SIZE(tile_runs(it)%r_vals, KIND=int_8)
+         END IF
+      END DO
 
-      ALLOCATE (tmp_i(n_runs))
-      IF (n_runs > 0_int_8) tmp_i(1:n_runs) = run_end(1:n_runs)
-      CALL MOVE_ALLOC(tmp_i, run_end)
+      ALLOCATE (ps_implicit_env%B_run_ptr(n_tiles_tot + 1))
+      ALLOCATE (ps_implicit_env%B_run_start(total_runs))
+      ALLOCATE (ps_implicit_env%B_run_end(total_runs))
+      ALLOCATE (ps_implicit_env%B_run_vals(total_nnz))
 
-      ALLOCATE (tmp_r(nnz))
-      IF (nnz > 0_int_8) tmp_r(1:nnz) = run_vals(1:nnz)
-      CALL MOVE_ALLOC(tmp_r, run_vals)
+      off_r = 0_int_8
+      off_v = 0_int_8
+      ps_implicit_env%B_run_ptr(1) = 1_int_8
+      DO it = 1, n_tiles_tot
+         IF (ALLOCATED(tile_runs(it)%r_start)) THEN
+            nr = SIZE(tile_runs(it)%r_start, KIND=int_8)
+            nv = SIZE(tile_runs(it)%r_vals, KIND=int_8)
+            IF (nr > 0_int_8) THEN
+               ps_implicit_env%B_run_start(off_r + 1_int_8:off_r + nr) = tile_runs(it)%r_start(:)
+               ps_implicit_env%B_run_end(off_r + 1_int_8:off_r + nr) = tile_runs(it)%r_end(:)
+               off_r = off_r + nr
+            END IF
+            IF (nv > 0_int_8) THEN
+               ps_implicit_env%B_run_vals(off_v + 1_int_8:off_v + nv) = tile_runs(it)%r_vals(:)
+               off_v = off_v + nv
+            END IF
+         END IF
+         ps_implicit_env%B_run_ptr(it + 1) = off_r + 1_int_8
+      END DO
 
-   END SUBROUTINE finalize_sparse_B_runs
+      ! evaluate QS = - B*(\Delta^-1)*B^t via sparse B without dense B/Bt
+      IF (ps_implicit_env%data_size /= 0 .AND. n_tiles_tot > 0) THEN
+         ALLOCATE (Bxv_tmp(n_tiles_tot))
+         DO jt = 1, n_tiles_tot
+            CALL apply_B_sparse(ps_implicit_env, QAinvxBt(:, jt), Bxv_tmp)
+            ps_implicit_env%QS(:, jt) = -Bxv_tmp(:)
+         END DO
+         DEALLOCATE (Bxv_tmp)
+      ELSE
+         ps_implicit_env%QS = 0.0_dp
+      END IF
+      CALL pw_grid%para%group%sum(ps_implicit_env%QS)
+      CALL pw_grid%para%group%sum(Bxunit_vec)
+
+   END SUBROUTINE finalize_sparse_B_and_QS
 
 ! **************************************************************************************************
 !> \brief  Evaluates local B * v using precomputed exact-nonzero contiguous runs & weights of B^t.
@@ -1789,17 +1828,9 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_mixed_vacuum'
 
-      INTEGER                                            :: data_size, handle, ig, j, n_contacts, &
-                                                            n_tiles_tot, neumann_directions, ng, &
-                                                            nt, nt_tot, outp_unit
+      INTEGER                                            :: handle, ig, neumann_directions, ng
       INTEGER(KIND=int_8)                                :: ngpts
-      LOGICAL                                            :: need_Bxv
-      REAL(dp)                                           :: cstr_error, ehartree, ehartree_rho, &
-                                                            ehartree_rho_cstr, eta, eta_shift, &
-                                                            g_avg, vol_scfac
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_new, lambda_newNeta, v_D, w
-      REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: v_new1D
-      TYPE(cp_logger_type), POINTER                      :: logger
+      REAL(dp)                                           :: g_avg, vol_scfac
       TYPE(dct_type), POINTER                            :: dct_env
       TYPE(greens_fn_type), POINTER                      :: green
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
@@ -1831,24 +1862,11 @@ CONTAINS
          CPABORT("Unsupported neumann_directions in solve_mixed_vacuum.")
       END SELECT
 
-      n_contacts = SIZE(ps_implicit_env%contacts)
-      n_tiles_tot = 0
-      DO j = 1, n_contacts
-         n_tiles_tot = n_tiles_tot + ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
-      END DO
-      data_size = ps_implicit_env%data_size
-
       CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
       CALL pw_pool_xpndd%create_pw(density_xpndd)
       CALL pw_pool_xpndd%create_pw(v_new_xpndd)
-      CPASSERT(data_size == SIZE(v_new_xpndd%array))
 
-      CALL get_voltage(poisson_env%parameters%dbc_params%time, ps_implicit_env%v_D, ps_implicit_env%osc_frac, &
-                       ps_implicit_env%frequency, ps_implicit_env%phase, v_D)
-      ALLOCATE (Bxv(n_tiles_tot), lambda_new(n_tiles_tot), lambda_newNeta(n_tiles_tot + 1), w(n_tiles_tot + 1))
-
-! expand density onto DCT grid and solve v_free = \Delta_DCT^-1 (4 \pi \rho_xpndd);
-! dct_influence_fn already carries the 4 \pi factor.
+! expand density onto DCT grid and solve v_free = \Delta_DCT^-1 (4 \pi \rho_xpndd)
       CALL pw_expand(neumann_directions, &
                      dct_env%recv_msgs_bnds, dct_env%dests_expand, dct_env%srcs_expand, &
                      dct_env%flipg_stat, dct_env%bounds_shftd, density, density_xpndd)
@@ -1864,115 +1882,16 @@ CONTAINS
       CALL pw_transfer(v_gs, v_new_xpndd)
       CALL pw_pool_xpndd%give_back_pw(v_gs)
 
-! 1^t * g / ngpts with g = 4 \pi \rho_xpndd
       g_avg = fourpi*accurate_sum(density_xpndd%array)/ngpts
       CALL dct_pw_grid%para%group%sum(g_avg)
 
-! B * v_free over exact-nonzero contiguous runs of B^t
-      IF (data_size /= 0) THEN
-         v_new1D(1:data_size) => v_new_xpndd%array
-         IF (n_tiles_tot > 0) THEN
-            CALL apply_B_sparse(ps_implicit_env, v_new1D, Bxv)
-         END IF
-      ELSE
-         Bxv = 0.0_dp
-      END IF
-      IF (n_tiles_tot > 0) CALL dct_pw_grid%para%group%sum(Bxv)
-
-! solve R [\lambda; \eta] = [v_D - B * v_free; 1^t * g / ngpts]
-      w(:) = [v_D - Bxv, g_avg]
-      CALL DGEMV('N', n_tiles_tot + 1, n_tiles_tot + 1, 1.0_dp, ps_implicit_env%Rinv, n_tiles_tot + 1, &
-                 w, 1, 0.0_dp, lambda_newNeta, 1)
-      lambda_new(:) = lambda_newNeta(1:n_tiles_tot)
-      eta = lambda_newNeta(n_tiles_tot + 1)
-
-! v_new_xpndd = v_free - (\Delta_DCT^-1 B^t) * \lambda + 1 * \eta / ngpts
-      eta_shift = eta/ngpts
-      IF (data_size /= 0) THEN
-         IF (n_tiles_tot > 0) THEN
-            CALL DGEMV('N', data_size, n_tiles_tot, -1.0_dp, ps_implicit_env%QAinvxBt, data_size, &
-                       lambda_new, 1, 1.0_dp, v_new1D, 1)
-         END IF
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(v_new1D, data_size, eta_shift) PRIVATE(ig)
-         DO ig = 1, data_size
-            v_new1D(ig) = v_new1D(ig) + eta_shift
-         END DO
-!$OMP END PARALLEL DO
-      END IF
+      CALL solve_vacuum_constraint_core(poisson_env, ps_implicit_env, dct_pw_grid, v_new_xpndd, &
+                                        g_avg, vol_scfac, "mixed", density_r=density_xpndd, &
+                                        electric_enthalpy=electric_enthalpy)
 
 ! shrink potential back to the original grid
       CALL pw_shrink(neumann_directions, dct_env%dests_shrink, dct_env%srcs_shrink, &
                      dct_env%bounds_local_shftd, v_new_xpndd, v_new)
-
-! defer cstr_charge = B^t * \lambda until requested (e.g. cube print)
-      IF (.NOT. ALLOCATED(ps_implicit_env%latest_lambda)) THEN
-         ALLOCATE (ps_implicit_env%latest_lambda(n_tiles_tot))
-      ELSE IF (SIZE(ps_implicit_env%latest_lambda) /= n_tiles_tot) THEN
-         DEALLOCATE (ps_implicit_env%latest_lambda)
-         ALLOCATE (ps_implicit_env%latest_lambda(n_tiles_tot))
-      END IF
-      ps_implicit_env%latest_lambda(:) = lambda_new(:)
-      ps_implicit_env%cstr_charge_valid = .FALSE.
-
-! B * v_new_xpndd is used for vacuum constraint energy, constraint residual, and verbose output
-      logger => cp_get_default_logger()
-      need_Bxv = PRESENT(electric_enthalpy) .OR. &
-                 poisson_env%parameters%dbc_params%verbose_output .OR. &
-                 (logger%iter_info%print_level > 1)
-      cstr_error = 0.0_dp
-      IF (need_Bxv .AND. n_tiles_tot > 0) THEN
-         IF (data_size /= 0) THEN
-            CALL apply_B_sparse(ps_implicit_env, v_new1D, Bxv)
-         ELSE
-            Bxv = 0.0_dp
-         END IF
-         CALL dct_pw_grid%para%group%sum(Bxv)
-         cstr_error = MAXVAL(ABS(Bxv - v_D))
-      END IF
-
-! direct-solve diagnostic output with actual constraint residual
-      CALL ps_implicit_output_direct(cstr_error, outp_unit)
-      IF (PRESENT(electric_enthalpy)) THEN
-         ehartree_rho = 0.5_dp*accurate_sum(density_xpndd%array*v_new_xpndd%array)*dct_pw_grid%dvol
-         CALL dct_pw_grid%para%group%sum(ehartree_rho)
-         IF (n_tiles_tot > 0) THEN
-            ehartree_rho_cstr = (0.5_dp*dct_pw_grid%dvol/fourpi)*DOT_PRODUCT(lambda_new, Bxv)
-         ELSE
-            ehartree_rho_cstr = 0.0_dp
-         END IF
-         electric_enthalpy = (ehartree_rho + ehartree_rho_cstr)/vol_scfac
-         ehartree = (ehartree_rho - ehartree_rho_cstr)/vol_scfac
-         CALL ps_implicit_report_ehartree(ps_implicit_env, outp_unit, ehartree)
-         ps_implicit_env%ehartree = ehartree
-         ps_implicit_env%electric_enthalpy = electric_enthalpy
-      ELSE
-         IF (outp_unit > 0) WRITE (outp_unit, '(A1,/)')
-      END IF
-
-! verbose output
-      IF (poisson_env%parameters%dbc_params%verbose_output) THEN
-         IF (outp_unit > 0) THEN
-            WRITE (outp_unit, '(T3,A,A)') "======== verbose ", REPEAT('=', 61)
-            WRITE (outp_unit, '(T20,A)') "Drgn       tile      vhartree      lambda "
-            WRITE (outp_unit, '(T19,A)') REPEAT('-', 46)
-            nt_tot = 1
-            DO ng = 1, n_contacts
-               DO nt = 1, ps_implicit_env%contacts(ng)%dirichlet_bc%n_tiles
-                  WRITE (outp_unit, '(T17,I6,5X,I6,3X,E13.4,E13.4)') ng, nt, Bxv(nt_tot), lambda_new(nt_tot)
-                  nt_tot = nt_tot + 1
-               END DO
-            END DO
-            WRITE (outp_unit, '(T3,A)') REPEAT('=', 78)
-         END IF
-      END IF
-
-      ps_implicit_env%times_called = ps_implicit_env%times_called + 1
-      IF (outp_unit > 0) THEN
-         WRITE (outp_unit, '(T3,A)') "POISSON| Direct mixed vacuum Poisson solver completed."
-      END IF
-
-      IF (PRESENT(electric_enthalpy)) electric_enthalpy = ps_implicit_env%electric_enthalpy
-! no dielectric: v_eps is zeroed once at creation and never written in vacuum
 
       CALL pw_pool_xpndd%give_back_pw(density_xpndd)
       CALL pw_pool_xpndd%give_back_pw(v_new_xpndd)
@@ -2035,15 +1954,15 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_prepare_blocks'
 
-      INTEGER :: data_size, handle, i, indx1, indx2, info, j, jt, k, l, lb1, lb2, lb3, n_contacts, &
+      INTEGER :: data_size, handle, i, indx1, indx2, info, j, k, l, lb1, lb2, lb3, n_contacts, &
          n_tiles, n_tiles_tot, neumann_directions, ngpts_local, ub1, ub2, ub3, unit_nr
-      INTEGER(KIND=int_8)                                :: n_runs, ngpts, nnz
+      INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: ipiv
       INTEGER, DIMENSION(2, 3)                           :: bounds, bounds_local
       INTEGER, DIMENSION(3)                              :: npts, npts_local
       LOGICAL                                            :: done_preparing, is_vacuum
       REAL(dp)                                           :: tile_sum, tile_volume, vol_scfac
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec, Bxv_tmp, test_vec, work_arr
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec, test_vec, work_arr
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: QAinvxBt, R
       REAL(dp), CONTIGUOUS, DIMENSION(:), POINTER        :: pw_1d
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -2051,6 +1970,7 @@ CONTAINS
       TYPE(pw_grid_type), POINTER                        :: pw_grid_orig
       TYPE(pw_pool_type), POINTER                        :: pw_pool_xpndd
       TYPE(pw_r3d_rs_type)                               :: pw_in, pw_out
+      TYPE(sparse_tile_runs_t), ALLOCATABLE, DIMENSION(:) :: tile_runs
 
       CALL timeset(routineN, handle)
 
@@ -2130,13 +2050,7 @@ CONTAINS
             ALLOCATE (ps_implicit_env%B(n_tiles_tot, data_size))
             ALLOCATE (ps_implicit_env%Bt(data_size, n_tiles_tot))
          ELSE
-            ALLOCATE (ps_implicit_env%B_run_ptr(n_tiles_tot + 1))
-            ps_implicit_env%B_run_ptr(1) = 1
-            ALLOCATE (ps_implicit_env%B_run_start(0))
-            ALLOCATE (ps_implicit_env%B_run_end(0))
-            ALLOCATE (ps_implicit_env%B_run_vals(0))
-            n_runs = 0
-            nnz = 0
+            ALLOCATE (tile_runs(n_tiles_tot))
          END IF
          ALLOCATE (ps_implicit_env%QS(n_tiles_tot, n_tiles_tot))
          ALLOCATE (ps_implicit_env%Rinv(n_tiles_tot + 1, n_tiles_tot + 1))
@@ -2172,13 +2086,9 @@ CONTAINS
                IF (is_vacuum) THEN
                   IF (data_size /= 0) THEN
                      pw_1d(1:data_size) => pw_in%array
-                     CALL append_sparse_B_tile(pw_1d, indx1 + i - 1, ps_implicit_env%B_run_ptr, &
-                                               ps_implicit_env%B_run_start, ps_implicit_env%B_run_end, &
-                                               ps_implicit_env%B_run_vals, n_runs, nnz, tile_sum)
+                     CALL pack_sparse_B_tile(pw_1d, tile_runs(indx1 + i - 1), tile_sum)
                      Bxunit_vec(indx1 + i - 1) = tile_sum/ngpts
                   ELSE
-                     ps_implicit_env%B_run_ptr(indx1 + i - 1) = n_runs + 1
-                     ps_implicit_env%B_run_ptr(indx1 + i) = n_runs + 1
                      Bxunit_vec(indx1 + i - 1) = 0.0_dp
                   END IF
                ELSE
@@ -2208,21 +2118,9 @@ CONTAINS
          END DO
 
          IF (is_vacuum) THEN
-            CALL finalize_sparse_B_runs(ps_implicit_env%B_run_start, ps_implicit_env%B_run_end, &
-                                        ps_implicit_env%B_run_vals, n_runs, nnz)
-            ! evaluate QS = - B*(\Delta^-1)*B^t via sparse B without dense B/Bt
-            IF (data_size /= 0 .AND. n_tiles_tot > 0) THEN
-               ALLOCATE (Bxv_tmp(n_tiles_tot))
-               DO jt = 1, n_tiles_tot
-                  CALL apply_B_sparse(ps_implicit_env, QAinvxBt(:, jt), Bxv_tmp)
-                  ps_implicit_env%QS(:, jt) = -Bxv_tmp(:)
-               END DO
-               DEALLOCATE (Bxv_tmp)
-            ELSE
-               ps_implicit_env%QS = 0.0_dp
-            END IF
-            CALL pw_grid_orig%para%group%sum(ps_implicit_env%QS)
-            CALL pw_grid_orig%para%group%sum(Bxunit_vec)
+            CALL finalize_sparse_B_and_QS(ps_implicit_env, tile_runs, QAinvxBt, Bxunit_vec, &
+                                          pw_grid_orig)
+            DEALLOCATE (tile_runs)
          ELSE
             ps_implicit_env%B(:, :) = TRANSPOSE(ps_implicit_env%Bt)
 
@@ -2326,13 +2224,7 @@ CONTAINS
             ALLOCATE (ps_implicit_env%B(n_tiles_tot, data_size))
             ALLOCATE (ps_implicit_env%Bt(data_size, n_tiles_tot))
          ELSE
-            ALLOCATE (ps_implicit_env%B_run_ptr(n_tiles_tot + 1))
-            ps_implicit_env%B_run_ptr(1) = 1
-            ALLOCATE (ps_implicit_env%B_run_start(0))
-            ALLOCATE (ps_implicit_env%B_run_end(0))
-            ALLOCATE (ps_implicit_env%B_run_vals(0))
-            n_runs = 0
-            nnz = 0
+            ALLOCATE (tile_runs(n_tiles_tot))
          END IF
          ALLOCATE (ps_implicit_env%QS(n_tiles_tot, n_tiles_tot))
          ALLOCATE (ps_implicit_env%Rinv(n_tiles_tot + 1, n_tiles_tot + 1))
@@ -2361,13 +2253,9 @@ CONTAINS
                IF (is_vacuum) THEN
                   IF (data_size /= 0) THEN
                      pw_1d(1:data_size) => pw_in%array
-                     CALL append_sparse_B_tile(pw_1d, indx1 + i - 1, ps_implicit_env%B_run_ptr, &
-                                               ps_implicit_env%B_run_start, ps_implicit_env%B_run_end, &
-                                               ps_implicit_env%B_run_vals, n_runs, nnz, tile_sum)
+                     CALL pack_sparse_B_tile(pw_1d, tile_runs(indx1 + i - 1), tile_sum)
                      Bxunit_vec(indx1 + i - 1) = tile_sum/ngpts
                   ELSE
-                     ps_implicit_env%B_run_ptr(indx1 + i - 1) = n_runs + 1
-                     ps_implicit_env%B_run_ptr(indx1 + i) = n_runs + 1
                      Bxunit_vec(indx1 + i - 1) = 0.0_dp
                   END IF
                ELSE
@@ -2397,21 +2285,9 @@ CONTAINS
          END DO
 
          IF (is_vacuum) THEN
-            CALL finalize_sparse_B_runs(ps_implicit_env%B_run_start, ps_implicit_env%B_run_end, &
-                                        ps_implicit_env%B_run_vals, n_runs, nnz)
-            ! evaluate QS = - B*(\Delta^-1)*B^t via sparse B without dense B/Bt
-            IF (data_size /= 0 .AND. n_tiles_tot > 0) THEN
-               ALLOCATE (Bxv_tmp(n_tiles_tot))
-               DO jt = 1, n_tiles_tot
-                  CALL apply_B_sparse(ps_implicit_env, QAinvxBt(:, jt), Bxv_tmp)
-                  ps_implicit_env%QS(:, jt) = -Bxv_tmp(:)
-               END DO
-               DEALLOCATE (Bxv_tmp)
-            ELSE
-               ps_implicit_env%QS = 0.0_dp
-            END IF
-            CALL pw_grid_orig%para%group%sum(ps_implicit_env%QS)
-            CALL pw_grid_orig%para%group%sum(Bxunit_vec)
+            CALL finalize_sparse_B_and_QS(ps_implicit_env, tile_runs, QAinvxBt, Bxunit_vec, &
+                                          pw_grid_orig)
+            DEALLOCATE (tile_runs)
          ELSE
             ps_implicit_env%B(:, :) = TRANSPOSE(ps_implicit_env%Bt)
 
