@@ -70,3 +70,85 @@ forces, printed charges, convergence, wall time and peak memory using
 consistent metrics. Report any intentional changes with their independent
 checks. A single timing difference below one percent is insufficient to
 justify a separate implementation.
+
+## Integration checks
+
+The production changes through `275cf18` remove 3,897 net lines from `src/`
+relative to `506871d`. The CDFT input, SCF and MPI drivers remain in Fortran.
+`qs_cdft_becke.F` packs grid blocks for the same C++20 kernel in QS and Mixed.
+`IN_MEMORY` controls derivative storage. The atomic population cache can fall
+back to streaming independently on each rank. Density integration, KS assembly
+and the ET matrix each apply their own volume factor once.
+
+### Mixed and Hirshfeld
+
+- Each helper in a Mixed calculation receives work from a single owner. Excess
+  slices remain local. The producer applies the confinement mask, then returns
+  the weights and gradients. Different XY blocks can cover different Z intervals.
+  The receiving rank initializes the full gradient array to zero before filling
+  those intervals. This fixes nonfinite forces that were invisible in the total
+  energy at eight ranks.
+- `QS/regtest-cdft-3` passed all 17 checks on eight MPI ranks with one thread
+  per rank. The largest printed Cartesian force difference between serial,
+  parallel and load-balanced builds was `8.111e-16` Ha/bohr across both HeH
+  states. At two ranks and two threads the difference was below `1.04e-15`.
+  A separate `ENERGY_FORCE` run with repeated atom indices and cancelling
+  coefficients matched the serial forces to eight decimal places. Streaming
+  and stored gradients agreed to the same precision.
+- For the Hirshfeld HeH coupling inputs 1 and 8, changing `RUN_TYPE` to
+  `ENERGY_FORCE` and printing the Mixed forces gave the same Cartesian forces
+  to eight decimal places with `NGROUPS 1` and `2`. In a two-group HeH density
+  dump with one atom per group, each numerator cube matched its atomic cube at
+  every printed point. All group numerators are ready before printing.
+
+To check both state force tables after a run, use the test directory created
+by the launcher. The force check also rejects missing rows and NaNs.
+
+```sh
+cp2k-dev test --no-build --no-cache --ranks 8 --threads 1 --maxtasks 8 \
+  --no-keepalive --workbasedir "$PWD/tmp/mixed8" QS/regtest-cdft-3
+python3 tools/hpc_tests/check_mixed_cdft.py tmp/mixed8/TEST-*/QS/regtest-cdft-3
+```
+
+### Poisson, surface dipole and vdW
+
+- For `Ar_neumann_z_periodic_xy.inp` with the dielectric section removed,
+  `ENERGY_FORCE` and a unit-stride Hartree cube, 1, 2 and 4 MPI ranks gave
+  identical printed cubes and energies within `4e-15` Ha. The timer confirmed
+  the native Z transform. See [Neumann Z](neumann-z.md) for the mathematical
+  checks, including the charged mixed-boundary problem.
+- In `run-corr_dipm-RKS.inp`, translate the four atoms by 6 Å in Z to put the
+  boundary in vacuum. `SURF_DIP_POS` values 0, 28.649999 and 28.650 Å selected
+  the wrapped plane and gave energies within `1.11e-11` Ha.
+- `CP2K_VDW_PERSIST_WS=0` passed 16/16 tests in `QS/regtest-dft-vdw-corr-3`.
+  The default uses paired channels when space is available, plus a single
+  channel for an odd tail. The retired batch parameter has no effect.
+
+### Regression baseline
+
+`cp2k-dev build -j 8 --target cp2k.psmp` linked the Release executable.
+The 12 standalone ASan/UBSan suites passed with the shared Becke API. The
+58 CLI tests passed with `TMPDIR` inside the checkout after fixing nested
+variant discovery in `8ff2835`.
+
+For the 2 MPI × 2 OpenMP comparison, 24 of 26 requested directories were
+eligible. `regtest-dft-vdw-corr-2` requires Libint and `regtest-dft-vdw-corr-4`
+requires libdftd4. Both `506871d` and the final code had 166 correct results,
+24 CDFT convergence aborts and zero wrong results out of 190 checks. The
+input and matcher names agreed individually. All 24 aborts reached the
+same convergence check in `cdft_scf`, introduced in `9b60877`.
+
+| QS directory | Inputs that reached the convergence check without converging |
+| --- | --- |
+| `regtest-cdft-1` | `water-cdft-9` |
+| `regtest-cdft-2` | `HeH-cdft-` 1, 3, 5, 6, 7, 8 |
+| `regtest-cdft-4-1` | `HeH-cdft-` broyden-bt1, broyden-bt1explicit, broyden-bt2, secant |
+| `regtest-cdft-4-2` | `HeH-cdft-newton-` fd1backward, fd1backward-restjacobian, fd1central, fd2, ls-fd2backward |
+| `regtest-cdft-diag` | `He2-cdft-alphabeta-diag-` 3, md-1, md-2, md-3, md-4 |
+| `regtest-cdft-hirshfeld` | `HeH-cdft-` 1, 2, 3 |
+
+For a separate diagnostic, copies of these six directories used
+`SCF/IGNORE_CONVERGENCE_FAILURE TRUE` to let the original matchers see
+outputs after the iteration cap. All 59 checks matched the original
+references. This verifies the values at the prescribed step counts.
+The regular suite retains its original convergence checks and inputs.
