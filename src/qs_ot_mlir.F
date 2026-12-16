@@ -992,15 +992,20 @@ CONTAINS
       nspin = SIZE(qs_ot_env)
       DO ispin = 1, nspin
          CALL get_mo_set(mo_set=mos(ispin), mo_coeff_b=mo_coeff_b)
-         IF (ASSOCIATED(mo_coeff_b)) THEN
-            CALL dbcsr_reserve_all_blocks(mo_coeff_b)
-            CALL extract_dbcsr_blocks(mo_coeff_b, blks, ok)
-            IF (ok) THEN
-               res = cp2k_mlir_ot_sync_c_to_dbcsr(sess, INT(ispin - 1, C_INT), blks%nblk, &
-                                                  blks%ro, blks%co, blks%rs, blks%cs, blks%ptrs)
-               CPASSERT(res /= 0_C_INT)
-            END IF
+         IF (.NOT. ASSOCIATED(mo_coeff_b)) THEN
+            CPABORT("ot_mlir_sync_to_dbcsr: missing DBCSR MO matrix")
+         END IF
+         CALL dbcsr_reserve_all_blocks(mo_coeff_b)
+         CALL extract_dbcsr_blocks(mo_coeff_b, blks, ok)
+         IF (.NOT. ok) THEN
             CALL release_dbcsr_blocks(blks)
+            CPABORT("ot_mlir_sync_to_dbcsr: failed to extract MO DBCSR blocks")
+         END IF
+         res = cp2k_mlir_ot_sync_c_to_dbcsr(sess, INT(ispin - 1, C_INT), blks%nblk, &
+                                            blks%ro, blks%co, blks%rs, blks%cs, blks%ptrs)
+         CALL release_dbcsr_blocks(blks)
+         IF (res == 0_C_INT) THEN
+            CPABORT("ot_mlir_sync_to_dbcsr: C -> DBCSR publication failed")
          END IF
          IF (PRESENT(mo_derivs)) THEN
             IF (ASSOCIATED(mo_derivs)) THEN
@@ -1008,12 +1013,17 @@ CONTAINS
                   IF (ASSOCIATED(mo_derivs(ispin)%matrix)) THEN
                      CALL dbcsr_reserve_all_blocks(mo_derivs(ispin)%matrix)
                      CALL extract_dbcsr_blocks(mo_derivs(ispin)%matrix, blks, ok)
-                     IF (ok) THEN
-                        res = cp2k_mlir_ot_sync_hc_to_dbcsr(sess, INT(ispin - 1, C_INT), &
-                                                            blks%nblk, blks%ro, blks%co, blks%rs, &
-                                                            blks%cs, blks%ptrs)
+                     IF (.NOT. ok) THEN
+                        CALL release_dbcsr_blocks(blks)
+                        CPABORT("ot_mlir_sync_to_dbcsr: failed to extract MO derivative blocks")
                      END IF
+                     res = cp2k_mlir_ot_sync_hc_to_dbcsr(sess, INT(ispin - 1, C_INT), &
+                                                         blks%nblk, blks%ro, blks%co, blks%rs, &
+                                                         blks%cs, blks%ptrs)
                      CALL release_dbcsr_blocks(blks)
+                     IF (res == 0_C_INT) THEN
+                        CPABORT("ot_mlir_sync_to_dbcsr: HC -> DBCSR publication failed")
+                     END IF
                   END IF
                END IF
             END IF

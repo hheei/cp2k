@@ -852,6 +852,9 @@ void r3d_yz_bw_unpack_scale(PwPlan &p, double scale, double *r3d) {
 void c3d_yz_fw_pack(PwPlan &p, const double *c3d) {
   if (p.nx_loc <= 0)
     return;
+  constexpr int64_t kMaxC3dPts = (1LL << 29);
+  if (static_cast<int64_t>(p.nx_loc) * p.ny * p.nz > kMaxC3dPts)
+    return;
   if (!p.fftw.c2c_ready && !PwPlanRegistry::instance().ensure_c2c_plans(p))
     return;
   const int64_t plane_c = static_cast<int64_t>(p.nz) * p.ny_pad_c;
@@ -865,9 +868,9 @@ void c3d_yz_fw_pack(PwPlan &p, const double *c3d) {
         for (int64_t x0 = x_lo; x0 < x_hi; x0 += 4) {
           const int32_t bx =
               (x0 + 4 <= x_hi) ? 4 : static_cast<int32_t>(x_hi - x0);
-          pw_extract_c3d_strip(c3d, p.nx_loc, p.ny, p.nz,
-                               static_cast<int32_t>(x0), bx, p.ny_pad_c,
-                               ws.c_pl.as_double());
+          /* Rebase slab pointer to strip x0 so MLIR memref offsets start at 0. */
+          pw_extract_c3d_strip(c3d + 2LL * x0, p.nx_loc, p.ny, p.nz, 0, bx,
+                               p.ny_pad_c, ws.c_pl.as_double());
           for (int32_t b = 0; b < bx; ++b) {
             fftw_execute_dft(p.fftw.c2c_z_fw.get(), ws.c_pl.data() + b * plane_c,
                              ws.c_tmp.data());
@@ -929,6 +932,9 @@ void c3d_x_bw(PwPlan &p, const double *gin) {
 void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
   if (p.nx_loc <= 0)
     return;
+  constexpr int64_t kMaxC3dPts = (1LL << 29);
+  if (static_cast<int64_t>(p.nx_loc) * p.ny * p.nz > kMaxC3dPts)
+    return;
   if (!p.fftw.c2c_ready && !PwPlanRegistry::instance().ensure_c2c_plans(p))
     return;
   const int64_t plane_c = static_cast<int64_t>(p.nz) * p.ny_pad_c;
@@ -950,8 +956,8 @@ void c3d_yz_bw_unpack(PwPlan &p, double *c3d) {
             fftw_execute_dft(p.fftw.c2c_z_bw.get(), ws.c_tmp.data(),
                              ws.c_pl.data() + b * plane_c);
           }
-          pw_scatter_c3d_strip(ws.c_pl.as_double(), p.nx_loc, p.ny, p.nz,
-                               static_cast<int32_t>(x0), bx, p.ny_pad_c, c3d);
+          pw_scatter_c3d_strip(ws.c_pl.as_double(), p.nx_loc, p.ny, p.nz, 0, bx,
+                               p.ny_pad_c, c3d + 2LL * x0);
         }
       });
 }

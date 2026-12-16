@@ -117,14 +117,8 @@ int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
   StrBuf out(buf, buf_len);
 
   const int grid_mode = cp2k::hpc::parse_env_int("CP2K_MLIR_GRID", 7);
-  const int xc_on = cp2k::hpc::parse_env_int("CP2K_MLIR_XC", 1) != 0;
-  const int pw_on = cp2k::hpc::parse_env_int("CP2K_MLIR_PW", 1) != 0;
-  const int pw_half = cp2k::hpc::parse_env_int("CP2K_MLIR_PW_HALF", 1) != 0;
-  const int pw_ray_xc = cp2k::hpc::parse_env_int("CP2K_MLIR_PW_RAY_XC", 1) != 0;
-  const int vdw_on = cp2k::hpc::parse_env_int("CP2K_MLIR_VDW", 1) != 0;
   const int vdw_batch = cp2k::hpc::parse_env_int("CP2K_VDW_BATCH", 2);
-  const int ot_on = cp2k::hpc::parse_env_int("CP2K_MLIR_OT", 1) != 0;
-  const int core_on = cp2k::hpc::parse_env_int("CP2K_MLIR_CORE", 1) != 0;
+  const int dm_res = cp2k::hpc::parse_env_int("CP2K_MLIR_OT_DM", 1) != 0;
 
   char grid_desc[32];
   if (grid_mode != 0)
@@ -132,32 +126,20 @@ int cp2k_mlir_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
   else
     std::snprintf(grid_desc, sizeof(grid_desc), "fallback (CP2K)");
 
-  const char *pw_desc = "fallback (CP2K)";
-  if (pw_on) {
-    if (pw_half && pw_ray_xc)
-      pw_desc = "Half-Z + Ray-XC";
-    else if (pw_half)
-      pw_desc = "Half-Z FFT";
-    else
-      pw_desc = "Full-Z FFT";
-  }
-
   char vdw_desc[32];
-  if (vdw_on)
-    std::snprintf(vdw_desc, sizeof(vdw_desc), "MLIR (batch=%d)", vdw_batch);
-  else
-    std::snprintf(vdw_desc, sizeof(vdw_desc), "fallback (CP2K)");
+  std::snprintf(vdw_desc, sizeof(vdw_desc), "MLIR (batch=%d)", vdw_batch);
 
   out.appendf("MLIR| Accelerated Subsystems (target=%s, mcpu=%s, MPI=%d, "
               "OMP=%d)\n",
               CP2K_MLIR_COMPILED_TARGET, CP2K_MLIR_COMPILED_MCPU, mpi_ranks,
               omp_threads);
   out.appendf("MLIR|   Grid     : %-20s  XC       : %s\n", grid_desc,
-              xc_on ? "MLIR (PBE + LibXC)" : "fallback (CP2K)");
-  out.appendf("MLIR|   PW/FFT   : %-20s  vdW      : %s\n", pw_desc, vdw_desc);
+              "MLIR (PBE + LibXC)");
+  out.appendf("MLIR|   PW/FFT   : %-20s  vdW      : %s\n",
+              "Half-Z + Ray-XC", vdw_desc);
   out.appendf("MLIR|   OT       : %-20s  Core PP  : %s\n",
-              ot_on ? "1D row-slab" : "fallback (CP2K)",
-              core_on ? "C++20 Vec8 / MLIR" : "fallback (CP2K)");
+              dm_res ? "1D row-slab" : "1D row-slab (DBCSR DM)",
+              "C++20 Vec8 / MLIR");
   append_runtime_advice(out, mpi_ranks, omp_threads);
   return out.length();
 }

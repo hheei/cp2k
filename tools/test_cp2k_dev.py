@@ -2416,12 +2416,27 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def _build_dir(self, name: str, with_mlir_artifact: bool) -> Path:
+    def _build_dir(
+        self,
+        name: str,
+        with_mlir_artifact: bool,
+        *,
+        with_manifest: Optional[bool] = None,
+    ) -> Path:
         bdir = self.root / name
         (bdir / "mlir" / "ir").mkdir(parents=True)
         (bdir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
         if with_mlir_artifact:
             (bdir / "mlir" / "ir" / "cp2k_mlir_kernels_abi.h").write_text("/* abi */\n", encoding="utf-8")
+            (bdir / "lib").mkdir(parents=True, exist_ok=True)
+            (bdir / "lib" / "libcp2k_mlir.a").write_text("stale\n", encoding="utf-8")
+        if with_manifest is not None:
+            (bdir / "build.ninja").write_text(
+                "build bin/cp2k.psmp: link lib/libcp2k_mlir.a\n"
+                if with_manifest
+                else "build bin/cp2k.psmp: link src/libcp2k.so\n",
+                encoding="utf-8",
+            )
         return bdir
 
     def test_mlir_enabled_legacy_vs_modern_caches(self):
@@ -2432,20 +2447,25 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
         self.assertFalse(
             detect_mlir_enabled({"CP2K_USE_MLIR": "OFF"}, self._build_dir("legacy_off", False))
         )
-        # (b) legacy ON -> OFF reconfigure: stale CP2K_MLIR_TARGET/OPT, no MLIR artifact built
+        # (b) legacy ON -> OFF reconfigure: stale CP2K_MLIR_TARGET/OPT and stale files on disk
         stale = {"CP2K_USE_MLIR": "OFF", "CP2K_MLIR_TARGET": "x86_avx512", "CP2K_MLIR_OPT": "opt"}
         self.assertFalse(detect_mlir_enabled(stale, self._build_dir("legacy_on_off", False)))
+        self.assertFalse(
+            detect_mlir_enabled(
+                stale, self._build_dir("legacy_on_off_stale_files", True, with_manifest=False)
+            )
+        )
         self.assertFalse(detect_mlir_enabled(stale))
         # (c) modern mandatory-MLIR fresh build (no CP2K_USE_MLIR key at all)
         modern = {"CP2K_MLIR_TARGET": "x86_avx512", "CP2K_MLIR_MCPU": ""}
         self.assertTrue(detect_mlir_enabled(modern, self._build_dir("modern", True)))
         self.assertTrue(detect_mlir_enabled(modern))
         self.assertTrue(detect_mlir_enabled(modern, self._build_dir("modern_unbuilt", False)))
-        # (d) modern build reconfigured over a legacy OFF cache: built MLIR artifact is authoritative
+        # (d) modern build reconfigured over a legacy OFF cache: built MLIR manifest is authoritative
         self.assertTrue(
             detect_mlir_enabled(
                 {"CP2K_USE_MLIR": "OFF", "CP2K_MLIR_TARGET": "x86_avx512"},
-                self._build_dir("modern_over_off", True),
+                self._build_dir("modern_over_off", True, with_manifest=True),
             )
         )
         # Empty/unknown cache stays conservative
@@ -2495,6 +2515,7 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
 
         tuned = {
             "CMAKE_BUILD_TYPE": "Release",
+            "CP2K_USE_MPI": "ON",
             "CP2K_USE_ELPA": "ON",
             "CP2K_USE_LIBXSMM": "ON",
             "CP2K_USE_FFTW3": "ON",
@@ -2505,10 +2526,20 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
         }
         self.assertEqual(collect_build_advisories(tuned), [])
         self.assertEqual(collect_build_advisories({}), [])
+        # Serial builds and DLA-Future builds must not request ELPA.
+        self.assertEqual(
+            collect_build_advisories({**tuned, "CP2K_USE_MPI": "OFF", "CP2K_USE_ELPA": "OFF"}),
+            [],
+        )
+        self.assertEqual(
+            collect_build_advisories({**tuned, "CP2K_USE_ELPA": "OFF", "CP2K_USE_DLAF": "ON"}),
+            [],
+        )
 
         weak = {
             **tuned,
             "CP2K_USE_ELPA": "OFF",
+            "CP2K_USE_DLAF": "OFF",
             "CP2K_USE_LIBXSMM": "OFF",
             "CP2K_USE_FFTW3": "OFF",
             "CP2K_MLIR_MCPU": "",
@@ -2516,8 +2547,8 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
             "CMAKE_CXX_FLAGS": "-O2",
         }
         adv = collect_build_advisories(weak)
-        for needle in ("CP2K_USE_ELPA=ON", "CP2K_USE_LIBXSMM=ON", "CP2K_USE_FFTW3=ON",
-                       "CP2K_MLIR_MCPU=native", "icpx"):
+        for needle in ("CP2K_USE_ELPA=ON", "CP2K_USE_DLAF=ON", "CP2K_USE_LIBXSMM=ON",
+                       "CP2K_USE_FFTW3=ON", "CP2K_MLIR_MCPU=native", "icpx"):
             self.assertTrue(any(needle in a for a in adv), needle)
         # GNU Release builds get -march=native from CP2K itself; non-GNU with -march is fine
         self.assertFalse(any("gcc" in a or "gfortran" in a for a in adv))
@@ -2534,7 +2565,8 @@ class TestMlirProvenanceAndAdvisories(unittest.TestCase):
         bdir = self.root / "doctor_build"
         bdir.mkdir()
         (bdir / "CMakeCache.txt").write_text(
-            "CMAKE_BUILD_TYPE:STRING=Release\nCP2K_USE_ELPA:BOOL=OFF\nCP2K_USE_FFTW3:BOOL=ON\n"
+            "CMAKE_BUILD_TYPE:STRING=Release\nCP2K_USE_MPI:BOOL=ON\n"
+            "CP2K_USE_ELPA:BOOL=OFF\nCP2K_USE_FFTW3:BOOL=ON\n"
             "CP2K_MLIR_MCPU:STRING=native\n",
             encoding="utf-8",
         )

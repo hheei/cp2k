@@ -3232,7 +3232,9 @@ CONTAINS
                      TYPE(pw_mlir_mpi_ctx_t)                            :: mpi
 
                      done = .FALSE.
-                     local_ok = (SIZE(r3d, 2) == pw_grid%npts(2) .AND. SIZE(r3d, 3) == pw_grid%npts(3))
+                     local_ok = (SIZE(r3d, 2) == pw_grid%npts(2) .AND. SIZE(r3d, 3) == pw_grid%npts(3) .AND. &
+                                 INT(SIZE(r3d, 1), KIND=int_8)*INT(SIZE(r3d, 2), KIND=int_8)* &
+                                 INT(SIZE(r3d, 3), KIND=int_8) <= 1073741824_int_8)
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
                      IF (local_ok) plan_h = pw_mlir_plan_get(pw_grid, .TRUE., is_half)
@@ -3457,7 +3459,10 @@ CONTAINS
                      done = .FALSE.
                      local_ok = (SIZE(c3d, 2) == pw_grid%npts(2) .AND. &
                                  SIZE(c3d, 3) == pw_grid%npts(3) .AND. &
-                                 SIZE(gin, 1) == pw_grid%npts(1))
+                                 SIZE(gin, 1) == pw_grid%npts(1) .AND. &
+                                 2_int_8*INT(SIZE(c3d, 1), KIND=int_8)* &
+                                 INT(SIZE(c3d, 2), KIND=int_8)* &
+                                 INT(SIZE(c3d, 3), KIND=int_8) <= 1073741824_int_8)
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
                      IF (local_ok) plan_h = pw_mlir_plan_get(pw_grid, .FALSE., is_half)

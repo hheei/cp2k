@@ -9,7 +9,13 @@
 #include "ot_preconditioner.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
+#include <utility>
+
+namespace {
+std::atomic<uint64_t> g_precond_generation{0};
+} // namespace
 
 void cp2k_mlir_ot_precond::apply(int k, const double *x_loc, double *x_full_buf,
                                  const std::vector<int> &rcounts,
@@ -56,10 +62,15 @@ int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
   cp2k::hpc::MpiComm comm;
   comm.init(f_comm);
 
-  /* Stage 0: argument validation (replicated inputs, agreed collectively). */
-  const bool is_all = (kind == CP2K_MLIR_OT_PRECOND_ALL);
+  /* Stage 0: agree the kind before any kind-dependent collective (the ALL
+   * branch runs an extra transpose import), then validate replicated args. */
+  const int all_single =
+      comm.allreduce_land(kind == CP2K_MLIR_OT_PRECOND_SINGLE ? 1 : 0);
+  const int all_all = comm.allreduce_land(kind == CP2K_MLIR_OT_PRECOND_ALL ? 1 : 0);
+  if (all_single == all_all) /* mixed or unsupported kinds across ranks */
+    return 0;
+  const bool is_all = (all_all != 0);
   const int args_ok = (handle && n_ao > 0 && n_blk_rows > 0 && row_blk_size &&
-                       (kind == CP2K_MLIR_OT_PRECOND_SINGLE || is_all) &&
                        (!is_all || (full_evals && occ_evals && n_occ > 0)))
                           ? 1
                           : 0;
@@ -94,11 +105,18 @@ int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
                                 col_blk, row_off, col_off, row_sz, col_sz,
                                 blk_ptrs, nullptr, /*keep_plan=*/false))
     return 0;
-  pc.kind = kind;
+  pc.kind = is_all ? CP2K_MLIR_OT_PRECOND_ALL : CP2K_MLIR_OT_PRECOND_SINGLE;
+  pc.generation =
+      g_precond_generation.fetch_add(1, std::memory_order_relaxed) + 1;
 
-  /* Publish: every rank succeeded, swap atomically and release the old one. */
-  std::unique_ptr<cp2k_mlir_ot_precond> old_pc(*handle);
-  *handle = new_pc.release();
+  /* Publish: every rank succeeded. Keep a live handle's identity (attached
+   * sessions point at it) and swap the new contents in; the old contents are
+   * released with new_pc. Only a null handle receives a fresh object. */
+  if (*handle) {
+    std::swap(**handle, pc);
+  } else {
+    *handle = new_pc.release();
+  }
   return 1;
 }
 

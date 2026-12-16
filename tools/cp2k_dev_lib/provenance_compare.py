@@ -327,15 +327,55 @@ _CMAKE_FALSE = ("OFF", "FALSE", "0", "NO", "N", "IGNORE", "NOTFOUND")
 _CMAKE_TRUE = ("ON", "TRUE", "1", "YES", "Y")
 
 
+_MLIR_MANIFEST_NEEDLES: Tuple[str, ...] = (
+    "_mlir.o",
+    "libcp2k_mlir.a",
+    "cp2k_mlir_kernels_abi.h",
+)
+
+
+def _mlir_linked_in_manifest(bdir: Path) -> Optional[bool]:
+    """Inspect active CMake/Ninja/compile manifests to detect if MLIR is linked now.
+
+    Returns True/False when at least one build manifest exists, else None.
+    This ignores stale MLIR files left on disk after a legacy ON -> OFF reconfigure.
+    """
+    manifests: List[Path] = []
+    for rel in (
+        "build.ninja",
+        "compile_commands.json",
+        "CMakeFiles/cp2k-bin.dir/link.txt",
+        "CMakeFiles/cp2k.dir/link.txt",
+    ):
+        cand = bdir / rel
+        if cand.is_file():
+            manifests.append(cand)
+    if not manifests:
+        return None
+    for path in manifests:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(needle in text for needle in _MLIR_MANIFEST_NEEDLES):
+            return True
+    return False
+
+
 def mlir_build_artifacts_present(build_dir: Optional[Path]) -> Optional[bool]:
-    """Return True/False if MLIR AOT build artifacts exist in a configured build dir, None if unknown."""
+    """Return True/False if MLIR AOT targets are linked in build_dir, None if unbuilt/unknown."""
     if build_dir is None:
         return None
     try:
         bdir = Path(build_dir)
         if not bdir.is_dir():
             return None
-        return any((bdir / rel).is_file() for rel in _MLIR_BUILD_ARTIFACTS)
+        linked = _mlir_linked_in_manifest(bdir)
+        if linked is not None:
+            return linked
+        if any((bdir / rel).is_file() for rel in _MLIR_BUILD_ARTIFACTS):
+            return True
+        return None
     except OSError:
         return None
 
@@ -343,17 +383,20 @@ def mlir_build_artifacts_present(build_dir: Optional[Path]) -> Optional[bool]:
 def detect_mlir_enabled(cache: Mapping[str, str], build_dir: Optional[Path] = None) -> bool:
     """Derive whether a build actually contains the MLIR AOT backends.
 
-    Verified build artifacts win over CMakeCache keys, because both historical directions of
-    reconfiguration leave stale keys behind:
-      * legacy optional MLIR reconfigured ON -> OFF keeps CP2K_MLIR_TARGET/OPT next to
-        CP2K_USE_MLIR=OFF but never builds MLIR artifacts (not enabled);
+    Active link/build manifests (and fallback artifact checks when no manifest exists)
+    win over CMakeCache keys, because both historical directions of reconfiguration leave
+    stale state behind:
+      * legacy optional MLIR reconfigured ON -> OFF keeps CP2K_MLIR_TARGET/OPT and possibly
+        stale *_mlir.o / libcp2k_mlir.a files on disk, but the active build manifest does not
+        link MLIR (not enabled);
       * modern mandatory MLIR configured over an old OFF cache keeps CP2K_USE_MLIR=OFF but
-        builds the AOT kernels (enabled).
-    Without artifact evidence, an explicit CP2K_USE_MLIR=OFF is authoritative (legacy build);
+        links the AOT kernels (enabled).
+    Without build-tree evidence, an explicit CP2K_USE_MLIR=OFF is authoritative (legacy build);
     otherwise any modern MLIR key (or an explicit ON) means mandatory MLIR.
     """
-    if mlir_build_artifacts_present(build_dir):
-        return True
+    present = mlir_build_artifacts_present(build_dir)
+    if present is not None:
+        return present
     raw_use_mlir = (cache.get("CP2K_USE_MLIR") or "").strip().upper()
     if raw_use_mlir in _CMAKE_FALSE or raw_use_mlir.endswith("-NOTFOUND"):
         return False

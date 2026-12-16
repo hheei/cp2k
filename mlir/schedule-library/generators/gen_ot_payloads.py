@@ -79,18 +79,29 @@ def _emit_p2m_b_row(private: bool) -> None:
         si, sinc_i, sh_i, ch_i, sj_arr, sinc_j_arr, sh_j_arr, ch_j_arr, cosp_out, sinp_out = a
         b = ScalarMathBuilder(ConstPool(entry))
 
+        # Non-speculative safe denominators. `x / select(c, d, 1.0)` lets InstCombine rewrite to
+        # `select(c, x / d, x)`, evaluating `x / d` on every SIMD lane (FE_DIVBYZERO / FE_INVALID
+        # on equal eigenvalues, zeros and padded tail lanes). Instead clamp each denominator with
+        # `maxnum(d, floor)` where `floor` is a proven lower bound of `d` on every lane that
+        # consumes the quotient, so the value is bit-identical there and strictly positive
+        # everywhere else. No select remains for LLVM to distribute over the division.
+        def _safe_den(d: ir.Value, floor: float) -> ir.Value:
+            return arith.MaxNumFOp(d, b.fc(floor)).result
+
         def _eval_sinc(u: ir.Value, u2: ir.Value, sin_u: ir.Value) -> ir.Value:
             poly = b.sinc_taylor_u2(u2)
             u_gt = b.cmpf("ogt", u, b.fc(0.5))
-            u_safe = b.select(u_gt, u, b.fc(1.0))
-            return b.select(u_gt, b.div(sin_u, u_safe), poly)
+            # consumed only for u > 0.5
+            return b.select(u_gt, b.div(sin_u, _safe_den(u, 0.5)), poly)
 
         def _eval_sincf_small(x: ir.Value, y: ir.Value) -> ir.Value:
             # 10-term exact series matching CP2K qs_ot_sincf for x < 0.5:
             #   (1 / (1 + r)) * sum_{m=0}^{9} sf[m] * rs_m * x^(2m) * (1 + r^(m+1))
             # where r = y/x (0 if x == 0) and rs_m = sum_{t=0}^{m} r^t.
+            # x = max(s_i, s_j) with s = sqrt(eval >= 0): every x > 0 is >= sqrt(min subnormal)
+            # ~ 2.2e-162 > DBL_MIN, so the DBL_MIN floor is exact on consumed lanes (x > 0).
             x_pos = b.cmpf("ogt", x, b.fc(0.0))
-            r = b.select(x_pos, b.div(y, b.select(x_pos, x, b.fc(1.0))), b.fc(0.0))
+            r = b.select(x_pos, b.div(y, _safe_den(x, 2.2250738585072014e-308)), b.fc(0.0))
             inv1pr = b.div(b.fc(1.0), b.add(b.fc(1.0), r))
             x2 = b.mul(x, x)
 
@@ -150,15 +161,13 @@ def _emit_p2m_b_row(private: bool) -> None:
 
             x_ge05 = b.cmpf("oge", x, b.fc(0.5))
             dif_gt01 = b.cmpf("ogt", dif_xy, b.fc(0.1))
-            use_norm = b.andi(x_ge05, dif_gt01)
-            denom_n = b.select(use_norm, b.mul(sum_xy, dif_xy), b.fc(1.0))
-            sinp_norm = b.div(b.sub(sx, sy), denom_n)
+            # consumed only for x >= 0.5, x - y > 0.1: (x + y)(x - y) > 0.05 > 0.025
+            sinp_norm = b.div(b.sub(sx, sy), _safe_den(b.mul(sum_xy, dif_xy), 0.025))
 
             cos_b = b.cos_taylor_u2(b2)
             num_c = b.sub(b.mul(sinc_b, cos_a), b.mul(sinc_a, cos_b))
-            use_close = b.andi(x_ge05, b.cmpf("ole", dif_xy, b.fc(0.1)))
-            two_xy = b.select(use_close, b.mul(b.fc(2.0), b.mul(x, y)), b.fc(1.0))
-            sinp_close = b.div(num_c, two_xy)
+            # consumed only for x >= 0.5, x - y <= 0.1: y >= 0.4 - eps, so 2xy >= 0.39 > 0.25
+            sinp_close = b.div(num_c, _safe_den(b.mul(b.fc(2.0), b.mul(x, y)), 0.25))
 
             sinp_ge05 = b.select(dif_gt01, sinp_norm, sinp_close)
             sb_val = b.select(x_ge05, sinp_ge05, sinp_small)

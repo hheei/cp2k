@@ -143,10 +143,15 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
   if (!same_all) {
     /* Phase 1 (rank-local): validate blocks, size the exchange with checked
      * int64 counts, and pack metadata. Any failure is agreed collectively
-     * before the first all-to-all. */
+     * before the first all-to-all. Always validate pointers/offsets/sizes
+     * (including on cached pattern hits) against RowPartition before reads. */
     std::vector<int> meta_send_cnt, meta_send_disp, meta_recv_cnt,
         meta_recv_disp, meta_send, meta_recv;
-    int ok = (nblk_loc >= 0) ? 1 : 0;
+    int ok = (nblk_loc >= 0 &&
+              (nblk_loc == 0 || (row_blk && col_blk && row_off && col_off &&
+                                 row_sz && col_sz && blk_ptrs)))
+                 ? 1
+                 : 0;
     try {
       meta_send_cnt.assign(P, 0);
       meta_send_disp.assign(P, 0);
@@ -159,13 +164,18 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
       std::vector<int64_t> mcnt(P, 0), vcnt(P, 0);
       for (int b = 0; b < nblk_loc && ok; ++b) {
         const int rb = row_blk[b], cb = col_blk[b];
+        const int ro = row_off[b], co = col_off[b];
+        const int rs = row_sz[b], cs = col_sz[b];
         if (rb < 0 || rb >= part.n_blk_rows || cb < 0 ||
-            cb >= part.n_blk_rows || row_sz[b] <= 0 || col_sz[b] <= 0) {
+            cb >= part.n_blk_rows || rs <= 0 || cs <= 0 || ro < 0 || co < 0 ||
+            ro != part.blk_off[rb] || rs != part.blk_size[rb] ||
+            co != part.blk_off[cb] || cs != part.blk_size[cb] ||
+            static_cast<int64_t>(ro) + rs > part.n_ao ||
+            static_cast<int64_t>(co) + cs > part.n_ao || !blk_ptrs[b]) {
           ok = 0;
           break;
         }
-        const int64_t elems =
-            static_cast<int64_t>(row_sz[b]) * static_cast<int64_t>(col_sz[b]);
+        const int64_t elems = static_cast<int64_t>(rs) * static_cast<int64_t>(cs);
         const int dst1 = transpose_in ? part.blk_owner[cb] : part.blk_owner[rb];
         mcnt[dst1] += 4;
         vcnt[dst1] += elems;
@@ -268,14 +278,25 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
 
     int voff = 0;
     size_t nnz_loc = 0;
-    for (int i = 0; i < nrecv_blks; ++i) {
+    for (int i = 0; i < nrecv_blks && ok; ++i) {
       const int ro = meta_recv[4 * i + 0];
       const int co = meta_recv[4 * i + 1];
       const int rs = meta_recv[4 * i + 2];
       const int cs = meta_recv[4 * i + 3];
+      if (rs <= 0 || cs <= 0 || ro < part.my_row0 ||
+          static_cast<int64_t>(ro) + rs >
+              static_cast<int64_t>(part.my_row0) + part.my_nrows ||
+          co < 0 || static_cast<int64_t>(co) + cs > part.n_ao) {
+        ok = 0;
+        break;
+      }
       recv_items[i] = {ro - part.my_row0, co, rs, cs, voff, 0, 0};
       voff += rs * cs;
       nnz_loc += static_cast<size_t>(rs) * static_cast<size_t>(cs);
+    }
+    if (!part.mpi.allreduce_land(ok)) {
+      reset();
+      return false;
     }
 
     const size_t dense_elems =
@@ -366,6 +387,31 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
     cached_nblk = nblk_loc;
     cached_is_sym = (is_sym != 0);
     cached_transpose = (transpose_in != 0);
+  } else {
+    /* Cached layout hit: still validate block pointers, offsets, and extents
+     * against RowPartition collectively before reading blk_ptrs. */
+    int hit_ok = (nblk_loc >= 0 &&
+                  (nblk_loc == 0 || (row_blk && col_blk && row_off && col_off &&
+                                     row_sz && col_sz && blk_ptrs)))
+                     ? 1
+                     : 0;
+    for (int b = 0; b < nblk_loc && hit_ok; ++b) {
+      const int rb = row_blk[b], cb = col_blk[b];
+      const int ro = row_off[b], co = col_off[b];
+      const int rs = row_sz[b], cs = col_sz[b];
+      if (rb < 0 || rb >= part.n_blk_rows || cb < 0 ||
+          cb >= part.n_blk_rows || rs <= 0 || cs <= 0 || ro < 0 || co < 0 ||
+          ro != part.blk_off[rb] || rs != part.blk_size[rb] ||
+          co != part.blk_off[cb] || cs != part.blk_size[cb] ||
+          static_cast<int64_t>(ro) + rs > part.n_ao ||
+          static_cast<int64_t>(co) + cs > part.n_ao || !blk_ptrs[b]) {
+        hit_ok = 0;
+      }
+    }
+    if (!part.mpi.allreduce_land(hit_ok)) {
+      reset();
+      return false;
+    }
   }
 
   AlignedBuf<double> local_sbuf(cp2k::hpc::MemTag::OtTemp),
@@ -501,7 +547,11 @@ bool import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
       vrecv(cp2k::hpc::MemTag::OtTemp);
 
   /* Phase 1 (rank-local): validate, size with checked int64, and pack. */
-  int ok = (nblk_loc >= 0 && k >= 0) ? 1 : 0;
+  int ok = (nblk_loc >= 0 && k >= 0 &&
+            (nblk_loc == 0 ||
+             (row_off && col_off && row_sz && col_sz && blk_ptrs)))
+               ? 1
+               : 0;
   try {
     msc.assign(P, 0);
     vsc.assign(P, 0);
@@ -513,16 +563,25 @@ bool import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
     vrd.assign(P, 0);
     std::vector<int64_t> mc(P, 0), vc(P, 0);
     for (int b = 0; b < nblk_loc && ok; ++b) {
-      if (row_off[b] < 0 || row_sz[b] <= 0 ||
-          static_cast<int64_t>(row_off[b]) + row_sz[b] > part.n_ao ||
-          col_off[b] < 0 || col_sz[b] <= 0 ||
-          static_cast<int64_t>(col_off[b]) + col_sz[b] > k) {
+      const int ro = row_off[b], co = col_off[b];
+      const int rs = row_sz[b], cs = col_sz[b];
+      if (ro < 0 || rs <= 0 || static_cast<int64_t>(ro) + rs > part.n_ao ||
+          co < 0 || cs <= 0 || static_cast<int64_t>(co) + cs > k ||
+          !blk_ptrs[b]) {
         ok = 0;
         break;
       }
-      const int dst = part.owner_of_row(row_off[b]);
+      const int dst = part.owner_of_row(ro);
+      const int dst_end = part.owner_of_row(ro + rs - 1);
+      if (dst != dst_end || ro < part.rank_row_disp[dst] ||
+          static_cast<int64_t>(ro) + rs >
+              static_cast<int64_t>(part.rank_row_disp[dst]) +
+                  part.rank_row_count[dst]) {
+        ok = 0;
+        break;
+      }
       mc[dst] += 4;
-      vc[dst] += static_cast<int64_t>(row_sz[b]) * col_sz[b];
+      vc[dst] += static_cast<int64_t>(rs) * cs;
     }
     int64_t tot_ms = 0, tot_vs = 0;
     for (int p = 0; p < P && ok; ++p) {
@@ -597,9 +656,24 @@ bool import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
                             vrc.data(), vrd.data());
 
   const size_t nk = static_cast<size_t>(part.my_nrows) * k;
+  const int n_mr = static_cast<int>(tot_mr);
+  int recv_ok = 1;
+  for (int m = 0; m < n_mr; m += 4) {
+    const int ro_loc = mrecv[m + 0] - part.my_row0;
+    const int co = mrecv[m + 1];
+    const int rs = mrecv[m + 2];
+    const int cs = mrecv[m + 3];
+    if (rs <= 0 || cs <= 0 || ro_loc < 0 ||
+        static_cast<int64_t>(ro_loc) + rs > part.my_nrows || co < 0 ||
+        static_cast<int64_t>(co) + cs > k) {
+      recv_ok = 0;
+      break;
+    }
+  }
+  if (!part.mpi.allreduce_land(recv_ok))
+    return false;
   std::memset(dst_loc, 0, nk * sizeof(double));
   int vp = 0;
-  const int n_mr = static_cast<int>(tot_mr);
   for (int m = 0; m < n_mr; m += 4) {
     const int ro_loc = mrecv[m + 0] - part.my_row0;
     const int co = mrecv[m + 1];

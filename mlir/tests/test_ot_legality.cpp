@@ -97,9 +97,19 @@ double mdot(const Mat &A, const Mat &B) {
 
 double max_diff(const Mat &A, const Mat &B) {
   double mx = 0.0;
-  for (size_t i = 0; i < A.d.size(); ++i)
-    mx = std::max(mx, std::abs(A.d[i] - B.d[i]));
+  for (size_t i = 0; i < A.d.size(); ++i) {
+    if (!std::isfinite(A.d[i]) || !std::isfinite(B.d[i]))
+      return std::numeric_limits<double>::quiet_NaN();
+    const double d = std::abs(A.d[i] - B.d[i]);
+    mx = std::max(mx, d);
+  }
   return mx;
+}
+
+inline void accum_err(double &mx, double v) {
+  mx = (std::isfinite(mx) && std::isfinite(v))
+           ? std::max(mx, v)
+           : std::numeric_limits<double>::quiet_NaN();
 }
 
 /* Simulated 2D-distributed DBCSR block storage */
@@ -403,16 +413,25 @@ int main(int argc, char **argv) {
         double rc =
             -0.5 * ref_sinc(0.5 * (si - sj)) * ref_sinc(0.5 * (si + sj));
         double rs = ref_sincf(si, sj);
-        max_cb = std::max(max_cb, std::abs(cb[i + j * k] - rc));
-        max_sb = std::max(max_sb, std::abs(sb[i + j * k] - rs));
+        if (!std::isfinite(cb[i + j * k]) || !std::isfinite(sb[i + j * k])) {
+          accum_err(max_cb, std::numeric_limits<double>::quiet_NaN());
+          accum_err(max_sb, std::numeric_limits<double>::quiet_NaN());
+          break;
+        }
+        accum_err(max_cb, std::abs(cb[i + j * k] - rc));
+        accum_err(max_sb, std::abs(sb[i + j * k] - rs));
       }
     }
     if (rank == 0) {
       std::printf("[Test 1] MLIR p2m_b (k=%d): max_cb=%.3e max_sb=%.3e %s\n", k,
                   max_cb, max_sb,
-                  (max_cb < 1e-13 && max_sb < 1e-13) ? "PASS" : "FAIL");
+                  (std::isfinite(max_cb) && std::isfinite(max_sb) &&
+                   max_cb < 1e-13 && max_sb < 1e-13)
+                      ? "PASS"
+                      : "FAIL");
     }
-    if (max_cb >= 1e-13 || max_sb >= 1e-13)
+    if (!std::isfinite(max_cb) || !std::isfinite(max_sb) ||
+        !(max_cb < 1e-13) || !(max_sb < 1e-13))
       ++failures;
   }
 
@@ -609,7 +628,7 @@ int main(int argc, char **argv) {
           v *= -0.15;
         ref.H_E[s][j] = pgx;
       }
-      max_gnorm_err = std::max(max_gnorm_err, std::abs(gnorm - ref_gnorm));
+      accum_err(max_gnorm_err, std::abs(gnorm - ref_gnorm));
       for (int i = 0; i < db; ++i) {
         double v = 0.0;
         for (int s = 0; s < nspin; ++s)
@@ -672,7 +691,7 @@ int main(int argc, char **argv) {
                                 dDM.ro.data(), dDM.co.data(), dDM.rs.data(),
                                 dDM.cs.data(), dDM.ptrs.data());
         Mat got_DM = dDM.gather_to_dense(N, N, MPI_COMM_WORLD);
-        max_dm_err = std::max(max_dm_err, max_diff(got_DM, ref_DM));
+        accum_err(max_dm_err, max_diff(got_DM, ref_DM));
 
         /* Sync C back to DBCSR and check exact match */
         FakeDbcsr dC;
@@ -682,7 +701,7 @@ int main(int argc, char **argv) {
                                      dC.ro.data(), dC.co.data(), dC.rs.data(),
                                      dC.cs.data(), dC.ptrs.data());
         Mat got_C = dC.gather_to_dense(N, ks[s], MPI_COMM_WORLD);
-        max_c_err = std::max(max_c_err, max_diff(got_C, ref.C[s]));
+        accum_err(max_c_err, max_diff(got_C, ref.C[s]));
       }
     }
 
@@ -693,11 +712,15 @@ int main(int argc, char **argv) {
           mode, (nspin == 1 ? "RKS/dense/SINGLE" : "UKS/BSR/ALL"),
           (mode == 0 ? "unif_occ" : "nonunif_occ"), max_c_err, max_dm_err,
           max_gnorm_err,
-          (max_c_err < 1e-10 && max_dm_err < 1e-10 && max_gnorm_err < 1e-10)
+          (std::isfinite(max_c_err) && std::isfinite(max_dm_err) &&
+           std::isfinite(max_gnorm_err) && max_c_err < 1e-10 &&
+           max_dm_err < 1e-10 && max_gnorm_err < 1e-10)
               ? "PASS"
               : "FAIL");
     }
-    if (max_c_err >= 1e-10 || max_dm_err >= 1e-10 || max_gnorm_err >= 1e-10)
+    if (!std::isfinite(max_c_err) || !std::isfinite(max_dm_err) ||
+        !std::isfinite(max_gnorm_err) || !(max_c_err < 1e-10) ||
+        !(max_dm_err < 1e-10) || !(max_gnorm_err < 1e-10))
       ++failures;
 
     cp2k_mlir_ot_session_destroy(&sess);
@@ -813,7 +836,7 @@ int main(int argc, char **argv) {
           v = -v;
         r_grad = -r_gnorm;
       }
-      max_err = std::max(max_err, std::abs(grad - r_grad));
+      accum_err(max_err, std::abs(grad - r_grad));
 
       cp2k_mlir_ot_take_step(sess, 0.12, 1);
       for (size_t i = 0; i < ref.X[0].d.size(); ++i)
@@ -827,14 +850,14 @@ int main(int argc, char **argv) {
                                    dC.ro.data(), dC.co.data(), dC.rs.data(),
                                    dC.cs.data(), dC.ptrs.data());
       Mat got_C = dC.gather_to_dense(N, k, MPI_COMM_WORLD);
-      max_err = std::max(max_err, max_diff(got_C, ref.C[0]));
+      accum_err(max_err, max_diff(got_C, ref.C[0]));
     }
     if (rank == 0) {
       std::printf("[Test 3.%d] OT-%s (precond use_dx=1): max_err=%.3e %s\n",
                   meth, (meth == 1 ? "CG" : "SD"), max_err,
-                  (max_err < 1e-10) ? "PASS" : "FAIL");
+                  (std::isfinite(max_err) && max_err < 1e-10) ? "PASS" : "FAIL");
     }
-    if (max_err >= 1e-10)
+    if (!std::isfinite(max_err) || !(max_err < 1e-10))
       ++failures;
     cp2k_mlir_ot_session_destroy(&sess);
     cp2k_mlir_ot_precond_destroy(&pc);

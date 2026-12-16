@@ -4,11 +4,13 @@
 /*       axpy, scale_dot, cg_dx_dot, diag_combine_b, diis_comb_dot (m=1..8),  */
 /*       incl. in-place aliasing, NaN-poisoned outputs and OpenMP sizes       */
 /*    2. MLIR `ot_kernels`: zero-libm ot_p2m_b_row across all 3 qs_ot_sincf   */
-/*       branches                                                             */
+/*       branches, plus zero FE_DIVBYZERO / FE_INVALID on equal eigenvalues,  */
+/*       all-zero spectra and padded tail lanes (n = 1, 63, 64, 65)           */
 /*----------------------------------------------------------------------------*/
 #include "ot_linalg_kernels.hpp"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -65,7 +67,7 @@ void check_tol(const char *tag, const double *got, const double *ref,
     }
     max_err = std::max(max_err, std::abs(got[i] - ref[i]));
   }
-  if (max_err > tol) {
+  if (!std::isfinite(max_err) || !(max_err <= tol)) {
     std::fprintf(stderr, "FAIL [%s]: max_err=%.3e > tol=%.3e\n", tag, max_err,
                  tol);
     std::exit(1);
@@ -167,6 +169,54 @@ void check_ot_streaming_helpers() {
   }
 }
 
+/* Equal eigenvalues (s_i == s_j), all-zero spectra and the padded n % 64 tail
+ * must not raise FE_DIVBYZERO / FE_INVALID: LLVM is free to evaluate quotients
+ * on every SIMD lane, so every denominator must be safe on discarded lanes. */
+void check_p2m_fp_exceptions() {
+  const int sizes[] = {1, 63, 64, 65};
+  const double probes[] = {0.0, 1e-12, 0.3, 0.4999, 0.5, 0.55, 0.7, 1.0, 5.0};
+  for (int n : sizes) {
+    std::vector<double> s(n), sinc_s(n), sh(n), ch(n), cb(n), sb(n);
+    for (int mode = 0; mode < 3; ++mode) {
+      for (double si : probes) {
+        for (int i = 0; i < n; ++i) {
+          /* mode 0: diagonal (s_j == s_i); 1: all zero; 2: mixed with zeros */
+          s[i] = (mode == 0) ? si : (mode == 1) ? 0.0 : ((i % 3 == 0) ? 0.0 : si + 0.01 * i);
+          sinc_s[i] = ref_sinc(s[i]);
+          sh[i] = std::sin(0.5 * s[i]);
+          ch[i] = std::cos(0.5 * s[i]);
+        }
+        const double sinc_i = ref_sinc(si);
+        const double sh_i = std::sin(0.5 * si), ch_i = std::cos(0.5 * si);
+        std::feclearexcept(FE_ALL_EXCEPT);
+        ot_p2m_b_row(n, si, sinc_i, sh_i, ch_i, s.data(), sinc_s.data(),
+                     sh.data(), ch.data(), cb.data(), sb.data());
+        const int raised = std::fetestexcept(FE_DIVBYZERO | FE_INVALID);
+        if (raised != 0) {
+          std::fprintf(stderr,
+                       "FAIL [ot_p2m_b_row FP]: n=%d mode=%d s_i=%g raised%s%s\n",
+                       n, mode, si, (raised & FE_DIVBYZERO) ? " FE_DIVBYZERO" : "",
+                       (raised & FE_INVALID) ? " FE_INVALID" : "");
+          std::exit(1);
+        }
+        for (int i = 0; i < n; ++i) {
+          const double rc = -0.5 * ref_sinc(0.5 * (si - s[i])) *
+                            ref_sinc(0.5 * (si + s[i]));
+          const double rs = ref_sincf(si, s[i]);
+          if (!std::isfinite(cb[i]) || !std::isfinite(sb[i]) ||
+              !(std::abs(cb[i] - rc) < 1e-13) || !(std::abs(sb[i] - rs) < 1e-13)) {
+            std::fprintf(stderr,
+                         "FAIL [ot_p2m_b_row FP]: n=%d mode=%d s_i=%g i=%d cb=%g "
+                         "(ref %g) sb=%g (ref %g)\n",
+                         n, mode, si, i, cb[i], rc, sb[i], rs);
+            std::exit(1);
+          }
+        }
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -193,18 +243,25 @@ int main() {
       const double rc =
           -0.5 * ref_sinc(0.5 * (s[j] - s[i])) * ref_sinc(0.5 * (s[j] + s[i]));
       const double rs = ref_sincf(s[j], s[i]);
+      if (!std::isfinite(cb_out[i]) || !std::isfinite(sb_out[i])) {
+        std::fprintf(stderr, "FAIL [ot_p2m_b_row]: non-finite at j=%d i=%d\n",
+                     j, i);
+        return 1;
+      }
       max_cb = std::max(max_cb, std::abs(cb_out[i] - rc));
       max_sb = std::max(max_sb, std::abs(sb_out[i] - rs));
     }
   }
-  if (max_cb >= 1e-13 || max_sb >= 1e-13) {
+  if (!(max_cb < 1e-13) || !(max_sb < 1e-13)) {
     std::fprintf(stderr, "FAIL [ot_p2m_b_row]: max_cb=%.3e max_sb=%.3e\n",
                  max_cb, max_sb);
     return 1;
   }
 
-  std::printf("PASS test_ot_kernels (5 C++ helpers + ot_p2m_b_row; max_cb=%.3e "
-              "max_sb=%.3e)\n",
+  check_p2m_fp_exceptions();
+
+  std::printf("PASS test_ot_kernels (5 C++ helpers + ot_p2m_b_row + FE_DIVBYZERO/"
+              "FE_INVALID-free tails; max_cb=%.3e max_sb=%.3e)\n",
               max_cb, max_sb);
   return 0;
 }

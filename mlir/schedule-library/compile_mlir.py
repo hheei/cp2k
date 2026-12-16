@@ -375,7 +375,7 @@ def compile_one(
         else:
             if dump_ir:
                 (out_dir / "00_input.mlir").write_text(str(mod))
-            pipeline = "gpu_fused_compute"
+            pipeline = spec.gpu_pipeline
             smod, seqs = build_schedule_module(spec.gpu_pipeline, tgt)
             tinterp.apply_named_sequence(mod, seqs["stage1_gpu"], smod)
             PassManager.parse(GPU_OUTLINE_PIPELINE).run(mod.operation)
@@ -548,7 +548,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
         (
             p.name,
             t,
-            str(args.out_dir / f"{p.name}__{'gpu_fused_compute' if t in GPU_TARGETS else p.cpu_pipeline}__{t}"),
+            str(args.out_dir / f"{p.name}__{p.gpu_pipeline if t in GPU_TARGETS else p.cpu_pipeline}__{t}"),
             None,
             False,
             None,

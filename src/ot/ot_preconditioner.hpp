@@ -12,11 +12,15 @@
 #include "cp2k_ot_c_api.h"
 #include "ot_distributed_ops.hpp"
 
+#include <cstdint>
 #include <vector>
 
 struct cp2k_mlir_ot_precond {
   cp2k::ot::RowPartition part;
   int kind = CP2K_MLIR_OT_PRECOND_NONE;
+  /* Process-wide unique content version: bumped on every successful import so
+   * sessions holding this (stable) handle invalidate derived projections. */
+  uint64_t generation = 0;
   cp2k::ot::RowSlabOp op_main;  /* P_inv (SINGLE) or V (ALL) */
   cp2k::ot::RowSlabOp op_trans; /* V^T (ALL only) */
   std::vector<double> full_evals;
@@ -31,11 +35,12 @@ struct cp2k_mlir_ot_precond {
 namespace cp2k::ot {
 
 /* Collective read-only import of a CP2K-built (ScaLAPACK/DBCSR) preconditioner
- * into 1D row-slab operators. Every allocation stage is agreed via
- * allreduce_land before the next exchange; the replacement is staged in a
- * fresh std::unique_ptr and published to *handle only after all ranks
- * succeed (atomic swap). On failure *handle is left untouched and every rank
- * returns 0. */
+ * into 1D row-slab operators. The preconditioner kind and every allocation
+ * stage are agreed via allreduce_land before the next exchange; the
+ * replacement is staged in a fresh object and published only after all ranks
+ * succeed. An existing *handle keeps its identity (sessions may hold it): its
+ * contents are swapped in place and its generation bumped. On failure *handle
+ * is left untouched and every rank returns 0. */
 int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
                    int n_blk_rows, const int *row_blk_size, int n_ao,
                    int is_sym, int nblk_loc, const int *row_blk,

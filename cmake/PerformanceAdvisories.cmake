@@ -7,9 +7,9 @@
 function(cp2k_report_performance_advisories)
   set(_advice "")
 
-  if(NOT CP2K_USE_ELPA)
+  if(CP2K_USE_MPI AND NOT CP2K_USE_ELPA AND NOT CP2K_USE_DLAF)
     list(APPEND _advice
-         "ELPA is OFF: dense eigensolvers use ScaLAPACK only (-DCP2K_USE_ELPA=ON)")
+         "ELPA/DLA-Future are OFF in MPI build: dense eigensolvers use ScaLAPACK only (-DCP2K_USE_ELPA=ON or -DCP2K_USE_DLAF=ON)")
   endif()
   if(NOT CP2K_USE_LIBXSMM)
     list(APPEND _advice

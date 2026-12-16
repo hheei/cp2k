@@ -49,6 +49,7 @@ struct SpinState {
   int diag_kc1 = 0;
 
   cp2k_mlir_ot_precond_t *precond = nullptr;
+  uint64_t precond_gen = 0; /* precond->generation behind PSC0 / OS */
   RowSlabOp H_op;
   DmPlan dm_plan;
 

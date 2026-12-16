@@ -370,9 +370,12 @@ def collect_build_advisories(cache: Mapping[str, str]) -> List[str]:
     if not cache:
         return []
     advisories: List[str] = []
-    if not _cache_on(cache, "CP2K_USE_ELPA"):
+    if _cache_on(cache, "CP2K_USE_MPI") and not (
+        _cache_on(cache, "CP2K_USE_ELPA") or _cache_on(cache, "CP2K_USE_DLAF")
+    ):
         advisories.append(
-            "ELPA disabled: dense eigensolvers fall back to ScaLAPACK; consider -DCP2K_USE_ELPA=ON."
+            "ELPA/DLA-Future disabled in MPI build: dense eigensolvers fall back to ScaLAPACK; "
+            "consider -DCP2K_USE_ELPA=ON or -DCP2K_USE_DLAF=ON."
         )
     if not _cache_on(cache, "CP2K_USE_LIBXSMM"):
         advisories.append(

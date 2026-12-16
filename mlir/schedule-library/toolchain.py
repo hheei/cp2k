@@ -58,9 +58,15 @@ def detect_host_target() -> str:
     arch = platform.machine().lower()
     if arch in ("x86_64", "amd64"):
         flags = _read_cpuinfo_tokens("flags")
-        if {"avx512f", "avx512dq", "avx512bw", "avx512vl"} <= flags:
+        v3_ok = {"avx2", "fma", "bmi1", "bmi2", "f16c", "movbe"} <= flags and (
+            "abm" in flags or "lzcnt" in flags
+        )
+        v4_ok = v3_ok and {
+            "avx512f", "avx512dq", "avx512bw", "avx512vl", "avx512cd"
+        } <= flags
+        if v4_ok:
             return "x86_avx512"
-        if {"avx2", "fma"} <= flags:
+        if v3_ok:
             return "x86_avx2"
         return "x86_generic"
     if arch in ("aarch64", "arm64"):

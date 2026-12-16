@@ -12,24 +12,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 
 namespace cp2k::ot {
 
 namespace {
 
-constexpr int kLanczosMax = 20;
 constexpr int kDmMaxStripCols = 256;
 
 /* Exact scratch sizes of the tiny replicated dense kernels below. */
-size_t lanczos_ws_doubles(int k) {
-  const size_t kk = static_cast<size_t>(std::max(k, 0));
-  const size_t m = static_cast<size_t>(std::min(kLanczosMax, std::max(k, 0)));
-  return kk * (m + 1) + kk + 2 * m + m * m + m + (1 + 6 * m + 2 * m * m);
-}
-size_t lanczos_ws_ints(int k) {
-  return 3 + 5 * static_cast<size_t>(std::min(kLanczosMax, std::max(k, 0)));
-}
 size_t pulay_ws_doubles(int m_in) {
   const size_t m = static_cast<size_t>(std::max(m_in, 1));
   const size_t p = m - 1;
@@ -144,9 +136,9 @@ bool cp2k_mlir_ot_session::allocate_scratch() {
       return false;
   }
 
-  size_t nd =
-      std::max(lanczos_ws_doubles(k_max), 4 * static_cast<size_t>(k_max));
-  size_t ni = lanczos_ws_ints(k_max);
+  /* 2k: certified PSD bound vectors; 4k: p2m half-angle tables. */
+  size_t nd = 4 * static_cast<size_t>(k_max);
+  size_t ni = 1;
   if (diis_m > 0) {
     nd = std::max({nd, pulay_ws_doubles(diis_m), qr_ws_doubles(p_max)});
     ni = std::max({ni, pulay_ws_ints(diis_m), qr_ws_ints(p_max)});
@@ -234,154 +226,73 @@ int taylor_order_for_bound(double x, double eps_taylor, int max_taylor) {
 }
 
 /* Certified upper bound on lambda_max(P) for symmetric PSD P (col-major k x k).
- * Runs on rank 0 only when cheap O(k^2) PSD norm bounds cannot already certify
- * the Taylor branch. Combines max-norm column + irrational trig mix so no
- * localized or antisymmetric dominant eigenvector can be missed. */
+ * Every candidate is a rigorous bound for symmetric PSD P (no Ritz value is
+ * ever trusted as an upper bound, so components orthogonal to a Krylov space
+ * cannot be missed):
+ *   lambda_max(P) <= ||P||_F,   lambda_max(P) <= tr(P),
+ *   lambda_max(P) <= rho(|P|) <= max_i (|P| v)_i / v_i   for any v > 0
+ * (Collatz-Wielandt bound for the nonnegative matrix |P|; v = 1 gives the
+ * Gershgorin bound ||P||_1). When the cheap bounds cannot certify the Taylor
+ * branch, a few O(k^2) power steps v <- |P| v tighten the Collatz-Wielandt
+ * bound; if Taylor still cannot be certified the caller diagonalizes exactly.
+ * Returns NaN if P holds a non-finite entry (the caller rejects it). ws holds
+ * >= 2k doubles. */
 double certified_psd_max_ev(int k, const double *P, double eps_taylor,
-                            int max_taylor, double *ws, int *iws) {
-  double gersh = 0.0;
+                            int max_taylor, double *ws) {
+  constexpr int kCollatzWielandtSteps = 12;
+  double *v = ws;
+  double *w = ws + k;
   double frob2 = 0.0;
   double tr = 0.0;
-  double d_max = 0.0;
-  int max_col = 0;
-  double max_col_n2 = -1.0;
-
+  double gersh = 0.0;
+  bool finite = true;
   for (int j = 0; j < k; ++j) {
     const double *pcol = P + static_cast<size_t>(j) * k;
     double col_l1 = 0.0;
-    double col_n2 = 0.0;
     for (int i = 0; i < k; ++i) {
-      const double v = pcol[i];
-      col_l1 += std::abs(v);
-      col_n2 += v * v;
+      const double p = pcol[i];
+      finite = finite && std::isfinite(p);
+      col_l1 += std::abs(p);
+      frob2 += p * p;
     }
+    w[j] = col_l1; /* = (|P| 1)_j by symmetry */
     gersh = std::max(gersh, col_l1);
-    frob2 += col_n2;
-    const double d = pcol[j];
-    tr += d;
-    d_max = std::max(d_max, d);
-    if (col_n2 > max_col_n2) {
-      max_col_n2 = col_n2;
-      max_col = j;
-    }
+    tr += pcol[j];
   }
-  const double frob = std::sqrt(std::max(0.0, frob2));
-  const double ub_cheap = std::min({gersh, frob, (tr > 0.0 ? tr : frob)});
-  if (ub_cheap <= 0.0 || !std::isfinite(ub_cheap))
-    return ub_cheap;
+  if (!finite || !std::isfinite(frob2) || !std::isfinite(gersh))
+    return std::numeric_limits<double>::quiet_NaN();
+  double ub = std::min(std::sqrt(frob2), gersh);
+  if (tr >= 0.0)
+    ub = std::min(ub, tr);
+  if (ub <= 0.0 ||
+      taylor_order_for_bound(ub, eps_taylor, max_taylor) <= max_taylor)
+    return std::max(ub, 0.0);
 
-  /* Fast exit: cheap exact upper bound already certifies the Taylor branch. */
-  if (taylor_order_for_bound(ub_cheap, eps_taylor, max_taylor) <= max_taylor) {
-    return ub_cheap;
-  }
-
-  const double lb_cheap =
-      std::max({d_max, frob / std::sqrt(static_cast<double>(k)),
-                std::max(0.0, tr) / static_cast<double>(k)});
-
-  /* Certified symmetric Lanczos with full 2-pass reorthogonalization. */
-  const int m_max = std::min(kLanczosMax, k);
-  const size_t ku = static_cast<size_t>(k);
-  const size_t mu = static_cast<size_t>(m_max);
-  double *cur = ws;
-  double *V = carve(cur, ku * (mu + 1));
-  double *w = carve(cur, ku);
-  double *alpha = carve(cur, mu);
-  double *beta = carve(cur, mu);
-  double *T = carve(cur, mu * mu);
-  double *ev = carve(cur, mu);
-  double *work = carve(cur, 1 + 6 * mu + 2 * mu * mu);
-  std::fill(ws, work, 0.0);
-
-  const double *seed_col = P + static_cast<size_t>(max_col) * k;
-  const double col_scale =
-      (max_col_n2 > 0.0) ? (1.0 / std::sqrt(max_col_n2)) : 0.0;
-  double v0_n2 = 0.0;
-  for (int i = 0; i < k; ++i) {
-    const double trig =
-        std::sin(0.731 * (i + 1)) + 0.37 * std::cos(1.193 * (i + 1));
-    const double val = seed_col[i] * col_scale + 0.25 * trig;
-    V[i] = val;
-    v0_n2 += val * val;
-  }
-  if (v0_n2 <= 0.0)
-    return ub_cheap;
-  const double inv_v0 = 1.0 / std::sqrt(v0_n2);
-  for (int i = 0; i < k; ++i)
-    V[i] *= inv_v0;
-
-  const char trN = 'N';
-  const double one = 1.0, zero = 0.0;
-  const int inc1 = 1;
-  int m_eff = 0;
-  double beta_last = 0.0;
-  {
-    OpenBlasSingleThreadGuard blas_guard;
-    for (int j = 0; j < m_max; ++j) {
-      m_eff = j + 1;
-      const double *vj = V + static_cast<size_t>(j) * k;
-      dgemv_(&trN, &k, &k, &one, P, &k, vj, &inc1, &zero, w, &inc1);
-
-      double aj = 0.0;
+  for (int step = 0; step < kCollatzWielandtSteps; ++step) {
+    /* v <- w / max(w) with a strictly positive floor (any v > 0 is valid). */
+    double vmax = 0.0;
+    for (int i = 0; i < k; ++i)
+      vmax = std::max(vmax, w[i]);
+    if (!(vmax > 0.0))
+      break;
+    const double inv = 1.0 / vmax;
+    for (int i = 0; i < k; ++i)
+      v[i] = std::max(w[i] * inv, 1.0e-14);
+    std::fill(w, w + k, 0.0);
+    for (int j = 0; j < k; ++j) {
+      const double *pcol = P + static_cast<size_t>(j) * k;
+      const double vj = v[j];
       for (int i = 0; i < k; ++i)
-        aj += vj[i] * w[i];
-      alpha[j] = aj;
-
-      /* Full 2-pass reorthogonalization against V[:, 0..j] for exact symmetry.
-       */
-      for (int pass = 0; pass < 2; ++pass) {
-        for (int s = 0; s <= j; ++s) {
-          const double *vs = V + static_cast<size_t>(s) * k;
-          double d = 0.0;
-          for (int i = 0; i < k; ++i)
-            d += vs[i] * w[i];
-          for (int i = 0; i < k; ++i)
-            w[i] -= d * vs[i];
-        }
-      }
-      double wn2 = 0.0;
-      for (int i = 0; i < k; ++i)
-        wn2 += w[i] * w[i];
-      const double bj = std::sqrt(std::max(0.0, wn2));
-      beta_last = bj;
-      if (bj <= 1e-13 * std::max(1.0, ub_cheap))
-        break;
-      if (j + 1 < m_max) {
-        beta[j] = bj;
-        double *vnext = V + static_cast<size_t>(j + 1) * k;
-        const double invb = 1.0 / bj;
-        for (int i = 0; i < k; ++i)
-          vnext[i] = w[i] * invb;
-      }
+        w[i] += std::abs(pcol[i]) * vj;
     }
+    double cw = 0.0;
+    for (int i = 0; i < k; ++i)
+      cw = std::max(cw, w[i] / v[i]);
+    ub = std::min(ub, cw);
+    if (taylor_order_for_bound(ub, eps_taylor, max_taylor) <= max_taylor)
+      break;
   }
-
-  for (int j = 0; j < m_eff; ++j) {
-    T[j + static_cast<size_t>(j) * m_eff] = alpha[j];
-    if (j + 1 < m_eff) {
-      T[(j + 1) + static_cast<size_t>(j) * m_eff] = beta[j];
-      T[j + static_cast<size_t>(j + 1) * m_eff] = beta[j];
-    }
-  }
-  const char jobV = 'V', uploU = 'U';
-  int lwork = 1 + 6 * m_eff + 2 * m_eff * m_eff;
-  int liwork = 3 + 5 * m_eff;
-  int info = 0;
-  dsyevd_(&jobV, &uploU, &m_eff, T, &m_eff, ev, work, &lwork, iws, &liwork,
-          &info);
-  if (info != 0)
-    return ub_cheap;
-
-  const double theta_max = ev[m_eff - 1];
-  const double ritz_res =
-      beta_last *
-      std::abs(T[(m_eff - 1) + static_cast<size_t>(m_eff - 1) * m_eff]);
-  if (!std::isfinite(theta_max) || theta_max <= 0.0 ||
-      ritz_res > 0.02 * theta_max) {
-    /* Unconverged Lanczos: fall back to 100% certified norm upper bound. */
-    return ub_cheap;
-  }
-  return std::min(ub_cheap, std::max(lb_cheap, theta_max + ritz_res));
+  return ub;
 }
 
 /* Equilibrated Householder nullspace-projected weighted Pulay DIIS solver:
@@ -762,9 +673,12 @@ void cp2k_mlir_ot_session::set_precond(int ispin,
                                        cp2k_mlir_ot_precond_t *precond) {
   if (ispin < 0 || ispin >= nspin)
     return;
-  if (spins[ispin].precond != precond) {
-    spins[ispin].precond = precond;
-    spins[ispin].os_valid = false;
+  SpinState &st = spins[ispin];
+  const uint64_t gen = precond ? precond->generation : 0;
+  if (st.precond != precond || st.precond_gen != gen) {
+    st.precond = precond;
+    st.precond_gen = gen;
+    st.os_valid = false;
   }
 }
 
@@ -831,10 +745,14 @@ int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
       }
     }
     max_ev = certified_psd_max_ev(k, pm, eps_taylor, max_taylor,
-                                  ws.small.data(), ws.small_i.data());
+                                  ws.small.data());
   }
   part.mpi.bcast_double(st.P.data(), static_cast<int>(kk));
   part.mpi.bcast_double(&max_ev, 1);
+  /* NaN/Inf in P = X^T S X (rank-0 decision, broadcast): reject collectively
+   * rather than letting a non-finite bound pick the Taylor order. */
+  if (!std::isfinite(max_ev))
+    return 0;
   st.largest_eval_ub = max_ev;
 
   const int N = taylor_order_for_bound(max_ev, eps_taylor, max_taylor);
@@ -893,8 +811,12 @@ int cp2k_mlir_ot_session::compute_p_and_funcs(int ispin) {
     part.mpi.bcast_double(st.evals.data(), k);
     part.mpi.bcast_double(st.R.data(), static_cast<int>(kk));
 
-    for (int i = 0; i < k; ++i)
-      st.evals[i] = std::max(0.0, st.evals[i]);
+    /* Identical broadcast data on every rank -> collectively consistent. */
+    for (int i = 0; i < k; ++i) {
+      if (!std::isfinite(st.evals[i]))
+        return 0;
+      st.evals[i] = std::max(0.0, st.evals[i]); /* finite PSD round-off */
+    }
 
     const int kc0 = st.diag_kc0;
     const int kc1 = st.diag_kc1;
@@ -1118,6 +1040,13 @@ int cp2k_mlir_ot_session::compute_derivative(int ispin,
 
   const bool has_prec =
       (st.precond && st.precond->kind != CP2K_MLIR_OT_PRECOND_NONE);
+  /* A re-imported preconditioner keeps its handle but bumps its generation:
+   * the cached PSC0 / OS projection must then be rebuilt. Imports are
+   * collective, so generations match on every rank. */
+  if (has_prec && st.precond->generation != st.precond_gen) {
+    st.precond_gen = st.precond->generation;
+    st.os_valid = false;
+  }
   if (!st.os_valid) {
     if (has_prec) {
       full_buf_c_spin = -1;
@@ -1491,10 +1420,17 @@ int cp2k_mlir_ot_session::compute_dm(int ispin, int uniform_occ, double maxocc,
 
   /* Reuse the cached block layout while the DBCSR pattern is unchanged (the
    * steady-state SCF case: allocation-free); otherwise rebuild it under
-   * checked bounds. Either way the outcome is agreed collectively before the
-   * first MPI exchange. */
-  int ok = (nblk_loc >= 0) ? 1 : 0;
-  const size_t nb = static_cast<size_t>(std::max(nblk_loc, 0));
+   * checked bounds. Every call validates pointers and bounds collectively. */
+  int ok = (nblk_loc >= 0 && (uniform_occ != 0 || occ_numbers != nullptr) &&
+            (nblk_loc == 0 ||
+             (row_off && col_off && row_sz && col_sz && blk_ptrs)))
+               ? 1
+               : 0;
+  for (int b = 0; b < nblk_loc && ok; ++b) {
+    if (!blk_ptrs[b])
+      ok = 0;
+  }
+  const size_t nb = static_cast<size_t>(ok ? nblk_loc : 0);
   const bool same = ok && plan.valid &&
                     plan.uniform_occ == (uniform_occ != 0) &&
                     plan.ro.size() == nb &&
@@ -1522,22 +1458,24 @@ int cp2k_mlir_ot_session::compute_dm(int ispin, int uniform_occ, double maxocc,
       const int max_blk = ws.dm_max_blk;
       for (int i = 0; i < nblk_loc && ok;) {
         const int ro = row_off[order[i]];
+        const int rs = row_sz[order[i]];
         int j = i + 1;
         while (j < nblk_loc && row_off[order[j]] == ro)
           ++j;
         /* Preallocated strips hold max(kMaxStripCols, max_blk) x k columns
-         * and max_blk x kMaxStripCols products. */
-        if (row_sz[order[i]] <= 0 || row_sz[order[i]] > max_blk)
+         * and max_blk x kMaxStripCols products. Every block in the row group
+         * must share height rs and have valid bounds and destination ptr. */
+        if (rs <= 0 || rs > max_blk || ro < 0 ||
+            static_cast<int64_t>(ro) + rs > part.n_ao)
           ok = 0;
-        for (int t = i; t < j; ++t) {
-          if (col_sz[order[t]] <= 0 || col_sz[order[t]] > max_blk ||
-              col_off[order[t]] < 0 ||
-              static_cast<int64_t>(col_off[order[t]]) + col_sz[order[t]] >
-                  part.n_ao)
+        for (int t = i; t < j && ok; ++t) {
+          const int b = order[t];
+          if (row_sz[b] != rs || col_sz[b] <= 0 || col_sz[b] > max_blk ||
+              col_off[b] < 0 ||
+              static_cast<int64_t>(col_off[b]) + col_sz[b] > part.n_ao ||
+              !blk_ptrs[b])
             ok = 0;
         }
-        if (ro < 0 || static_cast<int64_t>(ro) + row_sz[order[i]] > part.n_ao)
-          ok = 0;
         plan.groups.push_back({i, j});
         i = j;
       }
@@ -1664,6 +1602,22 @@ int cp2k_mlir_ot_session::sync_nk_to_dbcsr(int ispin, const double *src_loc,
     return 0;
   SpinState &st = spins[ispin];
   const int k = st.k;
+  int ok = (nblk_loc >= 0 &&
+            (nblk_loc == 0 ||
+             (row_off && col_off && row_sz && col_sz && blk_ptrs)))
+               ? 1
+               : 0;
+  for (int b = 0; b < nblk_loc && ok; ++b) {
+    const int ro = row_off[b], co = col_off[b];
+    const int rs = row_sz[b], cs = col_sz[b];
+    if (ro < 0 || rs <= 0 || static_cast<int64_t>(ro) + rs > part.n_ao ||
+        co < 0 || cs <= 0 || static_cast<int64_t>(co) + cs > k ||
+        !blk_ptrs[b]) {
+      ok = 0;
+    }
+  }
+  if (!part.mpi.allreduce_land(ok))
+    return 0;
   if (!use_cached_c || full_buf_c_spin != ispin) {
     part.mpi.allgatherv_double(src_loc, part.my_nrows * k, full_buf.data(),
                                st.ag_counts.data(), st.ag_displs.data());
