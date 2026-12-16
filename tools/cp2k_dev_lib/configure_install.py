@@ -177,25 +177,23 @@ def build_configure_plan(
         ("fftw3", "CP2K_USE_FFTW3", enable_fftw),
         ("libxc", "CP2K_USE_LIBXC", enable_libxc),
         ("tric", "CP2K_USE_TRIC", enable_tric),
-        ("mlir", "CP2K_USE_MLIR", enable_mlir),
     )
-    features_out: Dict[str, Any] = {}
+    features_out: Dict[str, Any] = {"mlir": True}
     for key, cmake_var, val in feature_map:
         features_out[key] = val
         if val is not None:
             cmd.append(f"-D{cmake_var}={'ON' if val else 'OFF'}")
 
-    if enable_mlir is True:
-        if mlir_target is not None:
-            cmd.append(f"-DCP2K_MLIR_TARGET={mlir_target}")
-        if mlir_mcpu:
-            cmd.append(f"-DCP2K_MLIR_MCPU={mlir_mcpu}")
-        if mlir_python:
-            cmd.append(f"-DCP2K_MLIR_PYTHON={mlir_python}")
-        if mlir_cache_dir is not None:
-            cmd.append(f"-DCP2K_MLIR_CACHE_DIR={mlir_cache_dir.resolve()}")
-        features_out["mlir_target"] = mlir_target or "auto"
-        features_out["mlir_mcpu"] = mlir_mcpu or "portable"
+    if mlir_target is not None:
+        cmd.append(f"-DCP2K_MLIR_TARGET={mlir_target}")
+    if mlir_mcpu:
+        cmd.append(f"-DCP2K_MLIR_MCPU={mlir_mcpu}")
+    if mlir_python:
+        cmd.append(f"-DCP2K_MLIR_PYTHON={mlir_python}")
+    if mlir_cache_dir is not None:
+        cmd.append(f"-DCP2K_MLIR_CACHE_DIR={mlir_cache_dir.resolve()}")
+    features_out["mlir_target"] = mlir_target or "auto"
+    features_out["mlir_mcpu"] = mlir_mcpu or "portable"
 
     if profile_spec is not None:
         if profile_spec.c_flags:

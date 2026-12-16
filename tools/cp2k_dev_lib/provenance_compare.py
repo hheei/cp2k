@@ -350,7 +350,7 @@ def enrich_provenance(
         "fftw": cache.get("CP2K_FFTW3_LINK_LIBRARIES") or cache.get("FFTW_LIBRARIES"),
         "dbcsr_dir": cache.get("DBCSR_DIR") or cache.get("dbcsr_DIR"),
         "libxc": cache.get("CP2K_LIBXC_LINK_LIBRARIES") or cache.get("Libxc_DIR"),
-        "mlir_enabled": cache.get("CP2K_USE_MLIR", "OFF") in ("ON", "TRUE", "1"),
+        "mlir_enabled": True,
         "mlir_target": cache.get("CP2K_MLIR_TARGET"),
         "mlir_mcpu": cache.get("CP2K_MLIR_MCPU") or "portable",
     }

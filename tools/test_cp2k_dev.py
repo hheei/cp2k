@@ -1975,11 +1975,11 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
         self.assertEqual(plan["build_type"], "Generic")
         self.assertTrue(plan["features"]["mpi"])
         self.assertTrue(plan["features"]["fftw3"])
-        self.assertFalse(plan["features"]["mlir"])
+        self.assertTrue(plan["features"]["mlir"])
         self.assertIn("-DCMAKE_BUILD_TYPE=Generic", plan["command"])
         self.assertIn("-DCP2K_USE_MPI=ON", plan["command"])
         self.assertIn("-DCP2K_USE_FFTW3=ON", plan["command"])
-        self.assertIn("-DCP2K_USE_MLIR=OFF", plan["command"])
+        self.assertFalse(any(tok.startswith("-DCP2K_USE_MLIR=") for tok in plan["command"]))
         # Must NOT auto-switch compilers or inject host-specific library path overrides
         self.assertFalse(any(tok.startswith("-DCMAKE_C_COMPILER=") for tok in plan["command"]))
         self.assertFalse(any(tok.startswith("-DCP2K_BLAS_LINK_LIBRARIES=") for tok in plan["command"]))

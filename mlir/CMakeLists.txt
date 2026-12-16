@@ -1,6 +1,6 @@
 #!-------------------------------------------------------------------------------------------------!
-#!   CP2K MLIR AOT Kernel Library — Isolated CMake Integration                                     !
-#!   Opt-in via -DCP2K_USE_MLIR=ON (default OFF in top-level CMakeLists.txt).                      !
+#!   CP2K MLIR AOT Kernel Library — Mandatory Build-Time AOT Integration                           !
+#!   Zero runtime Python/LLVM dependency in compiled CP2K binaries.                                !
 #!-------------------------------------------------------------------------------------------------!
 
 cmake_minimum_required(VERSION 3.22)

@@ -367,7 +367,7 @@ def collect_doctor_report(
         warnings.append(f"MLIR_PYTHON probe failed: {mlir['probe_error']}")
     elif not mlir["ready"] and mlir["pixi"] and mlir["manifest"]:
         recommendations.append(
-            "Optional MLIR AOT toolchain can be provisioned with: tools/cp2k-dev configure --mlir --setup-mlir"
+            "Required MLIR AOT toolchain can be provisioned with: tools/cp2k-dev configure --setup-mlir"
         )
 
     status = "error" if errors else ("warn" if warnings else "ok")

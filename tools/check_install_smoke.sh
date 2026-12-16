@@ -76,14 +76,11 @@ export LD_LIBRARY_PATH="$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 VER_OUT="$(cd "$STAGE_DIR" && "$CP2K_BIN" --version)"
 echo "$VER_OUT" | grep -q "CP2K version"
 
-MLIR_ON=0
-if grep -q "^CP2K_USE_MLIR:BOOL=ON" "$BUILD_DIR/CMakeCache.txt"; then
-  MLIR_ON=1
-  echo "$VER_OUT" | grep -qw "mlir" || {
-    echo "ERROR: CP2K_USE_MLIR=ON in cache, but installed binary --version lacks 'mlir' flag!" >&2
-    exit 1
-  }
-fi
+MLIR_ON=1
+echo "$VER_OUT" | grep -qw "mlir" || {
+  echo "ERROR: Installed binary --version lacks mandatory 'mlir' flag!" >&2
+  exit 1
+}
 
 echo "=== [3/5] Verify MLIR ABI hygiene in installed libcp2k ==="
 LIBCP2K_SO="$(find "$LIBDIR" -maxdepth 1 -name 'libcp2k.so*' -o -name 'libcp2k.a' | head -n 1)"

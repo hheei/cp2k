@@ -7,7 +7,7 @@ Research-oriented CP2K fork focused on numerical methods, performance, and maint
 - Reason from physics, mathematics, and computational structure; treat existing algorithms and architecture as revisable.
 - Optimize root causes and complete computational regions (data flow, memory, communication), including integration costs.
 - Preserve scientific correctness against independent mathematical references; compare performance at equivalent numerical accuracy.
-- Prefer modern C/C++, MLIR, and established libraries for new computational work and substantial refactoring; preserve effective existing Fortran.
+- Prefer modern C/C++, mandatory build-time MLIR AOT (zero runtime Python/LLVM dependency), and established libraries for new computational work and substantial refactoring; preserve effective existing Fortran.
 - Choose implementation strategies independently and revise plans based on evidence.
 
 ## Workspace & Guardrails

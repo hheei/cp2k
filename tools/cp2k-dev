@@ -3554,9 +3554,9 @@ def ensure_build_profile_configured(
         return EXIT_OK
 
     base_cache = parse_cmake_cache(base_build_dir / "CMakeCache.txt")
-    if spec.name == "sanitize" and is_cmake_true(base_cache.get("CP2K_USE_MLIR")):
+    if spec.name == "sanitize":
         print(
-            "[cp2k-dev] NOTE: CP2K_USE_MLIR=ON detected. ASan/UBSan flags instrument "
+            "[cp2k-dev] NOTE: MLIR AOT is mandatory. ASan/UBSan flags instrument "
             "C/C++/Fortran code; MLIR AOT-generated objects require separate LLVM sanitizer "
             "instrumentation in their lowering/codegen pipeline.",
             file=sys.stderr,
@@ -6129,7 +6129,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mlir",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Explicitly set CP2K_USE_MLIR=ON|OFF (default: CMake OFF unless --setup-mlir is given)",
+        help="Deprecated no-op: MLIR AOT is mandatory (use --mlir-target / --mlir-mcpu / --mlir-python / --setup-mlir)",
     )
     p_cfg.add_argument(
         "--mlir-target",

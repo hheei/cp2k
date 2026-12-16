@@ -126,7 +126,7 @@ jobs:
           fetch-depth: 0
 
       - name: Provision locked MLIR 20 Python environment (shared across MLIR verify & CP2K build)
-        if: needs.checks.outputs.run_mlir_verify == 'true' || needs.checks.outputs.enable_mlir_build == 'true'
+        if: needs.checks.outputs.run_mlir_verify == 'true' || needs.checks.outputs.run_cp2k == 'true'
         uses: prefix-dev/setup-pixi@v0.8.1
         with:
           manifest-path: mlir/toolchain/pixi.toml
@@ -168,11 +168,8 @@ jobs:
       - name: Configure CP2K and run change-aware quick validation
         if: needs.checks.outputs.run_cp2k == 'true'
         run: |
-          MLIR_FLAG="--no-mlir"
-          if [[ "${{ needs.checks.outputs.enable_mlir_build }}" == "true" ]]; then
-            MLIR_PY="$(pixi run --manifest-path mlir/toolchain/pixi.toml which python3)"
-            MLIR_FLAG="--mlir --mlir-target x86_avx2 --mlir-python ${MLIR_PY}"
-          fi
+          MLIR_PY="$(pixi run --manifest-path mlir/toolchain/pixi.toml which python3)"
+          MLIR_FLAG="--mlir-target x86_avx2 --mlir-python ${MLIR_PY}"
           # shellcheck disable=SC2086
           python3 tools/cp2k-dev configure \
             --build-dir "${{ runner.temp }}/build-cp2k" \

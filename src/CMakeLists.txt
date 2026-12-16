@@ -1614,16 +1614,14 @@ set(CP2K_MLIR_SRCS_CPP
     pw/pw_c_api.cpp
     xc/xc_gga_ops.cpp
     xc/xc_pbe_driver.cpp)
-if(CP2K_USE_MLIR)
-  list(APPEND CP2K_SRCS_CPP ${CP2K_MLIR_SRCS_CPP})
-  # Keep internal MLIR runtime/bridge symbols out of libcp2k's public dynamic ABI.
-  set_source_files_properties(
-    ${CP2K_MLIR_SRCS_CPP}
-    PROPERTIES
-      COMPILE_OPTIONS
-      "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,IntelLLVM>>:-Wall;-Wextra;-fvisibility=hidden>"
-  )
-endif()
+list(APPEND CP2K_SRCS_CPP ${CP2K_MLIR_SRCS_CPP})
+# Keep internal MLIR runtime/bridge symbols out of libcp2k's public dynamic ABI.
+set_source_files_properties(
+  ${CP2K_MLIR_SRCS_CPP}
+  PROPERTIES
+    COMPILE_OPTIONS
+    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang,IntelLLVM>>:-Wall;-Wextra;-fvisibility=hidden>"
+)
 
 # ##############################################################################
 # check that the files registered in CMakeLists.txt are all present and return
@@ -1911,21 +1909,19 @@ target_link_libraries(cp2k PUBLIC cp2k_link_libs)
 if(CP2K_USE_TRIC)
   target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::tric>)
 endif()
-if(CP2K_USE_MLIR)
-  add_dependencies(cp2k cp2k_mlir_abi)
-  set_property(
-    SOURCE ${CP2K_MLIR_SRCS_CPP}
-    APPEND PROPERTY OBJECT_DEPENDS "${CP2K_MLIR_ABI_HEADER}")
-  if(BUILD_SHARED_LIBS)
-    target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir>)
-    if(NOT APPLE AND NOT WIN32)
-      # Prevent AOT MLIR kernel object symbols in libcp2k_mlir.a from leaking
-      # into libcp2k.so's dynamic symbol table as unintended public ABI.
-      target_link_options(cp2k PRIVATE "-Wl,--exclude-libs,libcp2k_mlir.a")
-    endif()
-  else()
-    target_link_libraries(cp2k PRIVATE cp2k::mlir)
+add_dependencies(cp2k cp2k_mlir_abi)
+set_property(
+  SOURCE ${CP2K_MLIR_SRCS_CPP}
+  APPEND PROPERTY OBJECT_DEPENDS "${CP2K_MLIR_ABI_HEADER}")
+if(BUILD_SHARED_LIBS)
+  target_link_libraries(cp2k PRIVATE $<BUILD_INTERFACE:cp2k::mlir>)
+  if(NOT APPLE AND NOT WIN32)
+    # Prevent AOT MLIR kernel object symbols in libcp2k_mlir.a from leaking
+    # into libcp2k.so's dynamic symbol table as unintended public ABI.
+    target_link_options(cp2k PRIVATE "-Wl,--exclude-libs,libcp2k_mlir.a")
   endif()
+else()
+  target_link_libraries(cp2k PRIVATE cp2k::mlir)
 endif()
 target_compile_definitions(
   cp2k
@@ -1937,7 +1933,7 @@ target_compile_definitions(
     __COMPILE_ARCH=\"${CMAKE_SYSTEM_PROCESSOR}\"
     $<$<BOOL:${CP2K_USE_PLUMED}>:__PLUMED2>
     $<$<BOOL:${CP2K_USE_TRIC}>:__TRIC>
-    $<$<BOOL:${CP2K_USE_MLIR}>:__MLIR>
+    __MLIR
     $<$<BOOL:${CP2K_USE_MAXWELL}>:__LIBMAXWELL>
     $<$<BOOL:${CP2K_USE_VORI}>:__LIBVORI>
     $<$<BOOL:${CP2K_USE_SPGLIB}>:__SPGLIB>
@@ -2220,7 +2216,7 @@ endif()
 
 # Static builds export cp2k_mlir solely for link closure of libcp2k.a;
 # internal MLIR kernel symbols and headers are NOT part of CP2K's public ABI.
-if(CP2K_USE_MLIR AND NOT BUILD_SHARED_LIBS)
+if(NOT BUILD_SHARED_LIBS)
   list(APPEND cp2k_export_libs cp2k_mlir)
 endif()
 
