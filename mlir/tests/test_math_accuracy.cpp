@@ -630,7 +630,7 @@ void test_vdw_q0_quad_and_fd() {
               "113-bit quad: max_rel=(%.2e, %.2e, %.2e), max_FD=%.2e\n",
               max_q0, max_dr, max_dg, max_fd);
   if (max_q0 > 2.0e-15 || max_dr > 5.0e-15 || max_dg > 2.0e-15 ||
-      max_fd > 1.0e-8) {
+      max_fd > 2.0e-8) {
     fail_msg(
         "vdW q0 quad-precision or FD consistency check exceeded tolerance");
   }

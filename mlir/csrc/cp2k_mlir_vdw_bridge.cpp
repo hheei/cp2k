@@ -32,94 +32,6 @@ cp2k::hpc::CachedEnvFlag g_vdw_persist_ws("CP2K_VDW_PERSIST_WS", 1);
 cp2k::hpc::CachedEnvFlag g_vdw_persist_thetas("CP2K_VDW_PERSIST_THETAS", 1);
 std::atomic<int> g_vdw_batch{-1};
 
-constexpr double kVdwPi = 3.14159265358979323846264338;
-constexpr double kLdaA = 0.031091;
-constexpr double kLdaA1 = 0.2137;
-constexpr double kLdaB1 = 7.5957;
-constexpr double kLdaB2 = 3.5876;
-constexpr double kLdaB3 = 1.6382;
-constexpr double kLdaB4 = 0.49294;
-
-/* Numerically stable exact scalar fallback for rare boundary/extreme lanes
- * (exponent in [35, 40], |q/q_cut| >= 1e24, or exp subnormal/overflow). */
-#if defined(__GNUC__) && !defined(__clang__)
-__attribute__((noinline, cold, optimize("fp-contract=off")))
-#elif defined(__GNUC__)
-__attribute__((noinline, cold))
-#endif
-void vdw_q0_exact_point(double rho, double gxi, double gyi, double gzi,
-                        double q_cut, double q_min, double Z_ab, double epsr,
-                        double *q0_out, double *dr_out, double *dg_out) {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-  if (rho < epsr) {
-    *q0_out = q_cut;
-    *dr_out = 0.0;
-    *dg_out = 0.0;
-    return;
-  }
-  const double kF = std::cbrt(3.0 * kVdwPi * kVdwPi * rho);
-  const double r_s = std::cbrt(3.0 / (4.0 * kVdwPi * rho));
-  const double sqrt_r_s = std::sqrt(r_s);
-  const double g2 = gxi * gxi + gyi * gyi + gzi * gzi;
-  const double grad_corr = (-Z_ab) / (36.0 * kF * (rho * rho)) * g2;
-  const double lda1 = 8.0 * kVdwPi / 3.0 * (kLdaA * (1.0 + kLdaA1 * r_s));
-  const double lda2 = 2.0 * kLdaA *
-                      (kLdaB1 * sqrt_r_s + kLdaB2 * r_s +
-                       kLdaB3 * r_s * sqrt_r_s + kLdaB4 * r_s * r_s);
-  const double log_term = std::log1p(1.0 / lda2);
-  const double q = kF + lda1 * log_term + grad_corr;
-  const double alpha = q / q_cut;
-  double deriv = 0.0, mult = 1.0, exponent = 0.0;
-  for (int m = 1; m <= 12; ++m) {
-    deriv += mult;
-    mult *= alpha;
-    exponent += mult / static_cast<double>(m);
-  }
-  const double exp_neg = std::exp(-exponent);
-  double q0_val = -q_cut * std::expm1(-exponent);
-  const double dq0_dq = deriv * exp_neg;
-  if (q0_val < q_min)
-    q0_val = q_min;
-  *q0_out = q0_val;
-  *dr_out =
-      dq0_dq *
-      (kF / 3.0 - 7.0 / 3.0 * grad_corr -
-       8.0 * kVdwPi / 9.0 * kLdaA * kLdaA1 * r_s * log_term +
-       lda1 / (lda2 * (1.0 + lda2)) *
-           (2.0 * kLdaA *
-            (kLdaB1 / 6.0 * sqrt_r_s + kLdaB2 / 3.0 * r_s +
-             kLdaB3 / 2.0 * r_s * sqrt_r_s + 2.0 * kLdaB4 / 3.0 * r_s * r_s)));
-  *dg_out = rho * dq0_dq * 2.0 * (-Z_ab) / (36.0 * kF * (rho * rho));
-}
-
-inline void vdw_bin8_scalar_point(int32_t nqs, const double *__restrict__ q_mesh,
-                                  double q0, double dr, double dg,
-                                  int8_t *__restrict__ fw_out,
-                                  int8_t *__restrict__ bw_out) noexcept {
-  int32_t lo_fw = 1;
-  int32_t lo_bw = 1;
-  if (std::isnan(q0)) {
-    lo_bw = nqs - 1;
-  } else {
-    for (int32_t k = 1; k < nqs - 1; ++k) {
-      const double xk = q_mesh[k];
-      if (q0 > xk)
-        ++lo_fw;
-      if (q0 >= xk)
-        ++lo_bw;
-    }
-  }
-  const double q_end = q_mesh[nqs - 1];
-  const bool at_end = (q0 == q_end);
-  *fw_out = (at_end && lo_fw == nqs - 1) ? int8_t{-1}
-                                         : static_cast<int8_t>(lo_fw);
-  *bw_out = (at_end && lo_bw == nqs - 1 && dr == 0.0 && dg == 0.0)
-                ? int8_t{-1}
-                : static_cast<int8_t>(lo_bw);
-}
-
 inline int compute_spline_weights(double g, double dk, double inv_dk,
                                   double dk2_6, double nr_points_dk,
                                   int64_t nr_points, int64_t &k_i_out,
@@ -262,51 +174,11 @@ void cp2k_mlir_vdw_q0(int32_t n, double q_cut, double q_min, double Z_ab,
                       double *dq0_drho, double *dq0_dgradrho) {
   if (n <= 0)
     return;
-  if (cp2k::hpc::diag_enabled()) {
+  if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().vdw_q0_calls.fetch_add(1,
                                                      std::memory_order_relaxed);
-  }
-  alignas(64) int8_t edge[kQ0Tile];
-  int64_t i = 0;
-  const int64_t n64 = static_cast<int64_t>(n);
-  for (; i <= n64 - kQ0Tile; i += kQ0Tile) {
-    bool any_active = false;
-    for (int k = 0; k < kQ0Tile; ++k) {
-      if (!(rho[i + k] < epsr)) {
-        any_active = true;
-        break;
-      }
-    }
-    if (!any_active) {
-      for (int k = 0; k < kQ0Tile; ++k) {
-        q0[i + k] = q_cut;
-        dq0_drho[i + k] = 0.0;
-        dq0_dgradrho[i + k] = 0.0;
-      }
-      continue;
-    }
-    vdw_q0_tile64(rho + i, gx + i, gy + i, gz + i, q_cut, q_min, Z_ab, epsr,
-                  q0 + i, dq0_drho + i, dq0_dgradrho + i, edge);
-    uint64_t any_edge = 0;
-    for (int k = 0; k < kQ0Tile; k += 8) {
-      uint64_t word;
-      std::memcpy(&word, edge + k, sizeof(word));
-      any_edge |= word;
-    }
-    if (__builtin_expect(any_edge != 0, 0)) {
-      for (int k = 0; k < kQ0Tile; ++k) {
-        if (edge[k]) {
-          vdw_q0_exact_point(rho[i + k], gx[i + k], gy[i + k], gz[i + k], q_cut,
-                             q_min, Z_ab, epsr, &q0[i + k], &dq0_drho[i + k],
-                             &dq0_dgradrho[i + k]);
-        }
-      }
-    }
-  }
-  for (; i < n; ++i) {
-    vdw_q0_exact_point(rho[i], gx[i], gy[i], gz[i], q_cut, q_min, Z_ab, epsr,
-                       &q0[i], &dq0_drho[i], &dq0_dgradrho[i]);
-  }
+  vdw_q0_dyn(static_cast<int64_t>(n), q_cut, q_min, Z_ab, epsr, rho, gx, gy, gz,
+             q0, dq0_drho, dq0_dgradrho);
 }
 
 void cp2k_mlir_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
@@ -317,90 +189,12 @@ void cp2k_mlir_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
                           int8_t *bin8_fw, int8_t *bin8_bw) {
   if (n <= 0 || nqs < 2 || nqs > 128)
     return;
-  if (cp2k::hpc::diag_enabled()) {
+  if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().vdw_q0_calls.fetch_add(1,
                                                      std::memory_order_relaxed);
-  }
-  const bool do_bw = (compute_bw != 0);
-  int8_t vac_fw = 1;
-  int8_t vac_bw = 1;
-  vdw_bin8_scalar_point(nqs, q_mesh, q_cut, 0.0, 0.0, &vac_fw, &vac_bw);
-
-  alignas(64) int8_t edge[kQ0Tile];
-  alignas(64) double dr_scratch[kQ0Tile];
-  alignas(64) double dg_scratch[kQ0Tile];
-  alignas(64) int8_t bw_scratch[kQ0Tile];
-
-  int64_t i = 0;
-  const int64_t n64 = static_cast<int64_t>(n);
-  for (; i <= n64 - kQ0Tile; i += kQ0Tile) {
-    bool any_active = false;
-    for (int k = 0; k < kQ0Tile; ++k) {
-      if (!(rho[i + k] < epsr)) {
-        any_active = true;
-        break;
-      }
-    }
-    if (!any_active) {
-      for (int k = 0; k < kQ0Tile; ++k) {
-        q0[i + k] = q_cut;
-        bin8_fw[i + k] = vac_fw;
-      }
-      if (do_bw) {
-        for (int k = 0; k < kQ0Tile; ++k) {
-          dq0_drho[i + k] = 0.0;
-          dq0_dgradrho[i + k] = 0.0;
-          bin8_bw[i + k] = vac_bw;
-        }
-      }
-      continue;
-    }
-
-    double *dr_tile = do_bw ? (dq0_drho + i) : dr_scratch;
-    double *dg_tile = do_bw ? (dq0_dgradrho + i) : dg_scratch;
-    int8_t *bw_tile = do_bw ? (bin8_bw + i) : bw_scratch;
-
-    vdw_q0_tile64(rho + i, gx + i, gy + i, gz + i, q_cut, q_min, Z_ab, epsr,
-                  q0 + i, dr_tile, dg_tile, edge);
-    uint64_t any_edge = 0;
-    for (int k = 0; k < kQ0Tile; k += 8) {
-      uint64_t word;
-      std::memcpy(&word, edge + k, sizeof(word));
-      any_edge |= word;
-    }
-    if (__builtin_expect(any_edge != 0, 0)) {
-      for (int k = 0; k < kQ0Tile; ++k) {
-        if (edge[k]) {
-          vdw_q0_exact_point(rho[i + k], gx[i + k], gy[i + k], gz[i + k], q_cut,
-                             q_min, Z_ab, epsr, &q0[i + k], &dr_tile[k],
-                             &dg_tile[k]);
-        }
-      }
-    }
-    if (nqs == kPilotNqs) {
-      vdw_bin8_nqs20_tile64(q_mesh, q0 + i, dr_tile, dg_tile, bin8_fw + i,
-                            bw_tile);
-    } else {
-      for (int k = 0; k < kQ0Tile; ++k) {
-        vdw_bin8_scalar_point(nqs, q_mesh, q0[i + k], dr_tile[k], dg_tile[k],
-                              &bin8_fw[i + k], &bw_tile[k]);
-      }
-    }
-  }
-  for (; i < n; ++i) {
-    double dr_val = 0.0;
-    double dg_val = 0.0;
-    int8_t bw_val = 1;
-    vdw_q0_exact_point(rho[i], gx[i], gy[i], gz[i], q_cut, q_min, Z_ab, epsr,
-                       &q0[i], &dr_val, &dg_val);
-    vdw_bin8_scalar_point(nqs, q_mesh, q0[i], dr_val, dg_val, &bin8_fw[i],
-                          &bw_val);
-    if (do_bw) {
-      dq0_drho[i] = dr_val;
-      dq0_dgradrho[i] = dg_val;
-      bin8_bw[i] = bw_val;
-    }
-  }
+  vdw_q0_bin_dyn(static_cast<int64_t>(n), nqs, compute_bw, q_cut, q_min, Z_ab,
+                 epsr, q_mesh, rho, gx, gy, gz, q0, dq0_drho, dq0_dgradrho,
+                 bin8_fw, bin8_bw);
 }
 
 void cp2k_mlir_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,
