@@ -28,20 +28,31 @@ if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 import mlir.ir as ir
-from mlir.dialects import func, tensor
+from mlir.dialects import arith, func, memref, tensor
 
 from mlir_ir import (
     ConstPool,
+    c_f64,
+    c_index,
+    c_int,
+    emit_for,
     emit_func,
     emit_generic_1d,
+    emit_if,
     f64,
+    i32,
+    index,
+    materialize_in_dest,
+    memref_t,
     noalias_attr,
     run_generator_cli,
+    subview_1d,
     tensor_t,
+    to_tensor_restrict,
     writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
-from registry import TILE
+from registry import GRID_MAX_1D, TILE
 from schedules import TARGETS, TargetSpec
 from gen_xc_payloads import (
     CBRT2,
@@ -497,12 +508,127 @@ def _emit_pbe_lsd_tile(*, need_deriv: bool, is_gpu: bool = False) -> None:
             func.ReturnOp(s3_res)
 
 
+def _emit_pbe_dyn_wrapper(is_lsd: bool, need_deriv: bool) -> None:
+    """Dynamic-length CPU PBE wrapper calling the 0-spill staged `tile64` kernel.
+
+    Handles full 64-lane tiles via zero-copy `memref.subview` and `n % 64` tail
+    via stack `memref.alloca` padded with `min(0, eps_rho)` / `0.0` (0 heap allocs).
+    """
+    m = memref_t(GRID_MAX_1D)
+    m64 = memref_t(TILE)
+    t64 = tensor_t(TILE)
+    na, wna = noalias_attr(), writable_noalias_attr()
+    n_in = 5 if is_lsd else 2
+    n_out = (6 if is_lsd else 3) if need_deriv else 1
+    tile_fn = f"xc_pbe_{'lsd' if is_lsd else 'lda'}_d{'1' if need_deriv else '0'}_tile64"
+    dyn_name = f"xc_pbe_{'lsd' if is_lsd else 'lda'}_d{'1' if need_deriv else '0'}"
+    # Args: (n, [do_e0 if need_deriv], eps_rho, kappa, beta, mu, scale_ex, scale_ec, ins..., outs...)
+    args = [index()] + ([i32()] if need_deriv else []) + [f64()] * 6 + [(m, na)] * n_in + [(m, wna)] * n_out
+
+    with emit_func(dyn_name, args, [], pattern="direct_vector") as (_, a):
+        n = a[0]
+        off = 1
+        do_e0 = a[off] if need_deriv else None
+        if need_deriv:
+            off += 1
+        scalars = list(a[off : off + 6])
+        eps_rho = scalars[0]
+        ins = list(a[off + 6 : off + 6 + n_in])
+        outs = list(a[off + 6 + n_in :])
+
+        c0, c1, c64 = c_index(0), c_index(1), c_index(TILE)
+        z0 = c_f64(0.0)
+        n_vec = arith.MulIOp(arith.DivSIOp(n, c64).result, c64).result
+        rem = arith.SubIOp(n, n_vec).result
+        has_rem = arith.CmpIOp(arith.CmpIPredicate.sgt, rem, c0).result
+        write_e0 = arith.CmpIOp(arith.CmpIPredicate.ne, do_e0, c_int(0, i32())).result if need_deriv else None
+
+        def _call_tile(in_svs: List[ir.Value], out_svs: List[ir.Value]) -> None:
+            t_ins = [to_tensor_restrict(sv, writable=False) for sv in in_svs]
+            t_outs = [to_tensor_restrict(sv, writable=True) for sv in out_svs]
+            res = func.CallOp([t64] * n_out, tile_fn, t_ins + scalars + t_outs).results
+            for r, sv in zip(res, out_svs):
+                materialize_in_dest(r, sv)
+
+        # Full 64-lane tiles
+        def _run_tiles(use_e0: bool) -> None:
+            s0 = None if use_e0 else memref.AllocaOp(m64, [], []).result
+            if s0 is not None:
+                emit_for(c0, c64, c1, [], lambda k: memref.StoreOp(z0, s0, [k]))
+
+            def _tile_body(i: ir.Value) -> None:
+                in_svs = [subview_1d(buf, i, TILE) for buf in ins]
+                out_svs = [subview_1d(buf, i, TILE) for buf in outs] if use_e0 else [s0] + [subview_1d(buf, i, TILE) for buf in outs[1:]]
+                _call_tile(in_svs, out_svs)
+
+            emit_for(c0, n_vec, c64, [], _tile_body)
+
+        if need_deriv:
+            emit_if(write_e0, [], lambda: _run_tiles(True), lambda: _run_tiles(False))
+        else:
+            _run_tiles(True)
+
+        # Tail (n % 64) via stack-padded 64-lane tile
+        def _tail() -> None:
+            in_t = [memref.AllocaOp(m64, [], []).result for _ in range(n_in)]
+            out_t = [memref.AllocaOp(m64, [], []).result for _ in range(n_out)]
+            pad_rho = arith.MinimumFOp(z0, arith.MulFOp(c_f64(0.5), eps_rho).result if is_lsd else eps_rho).result
+            n_rho = 2 if is_lsd else 1
+
+            def _init_pad(k: ir.Value) -> None:
+                for idx_i, buf in enumerate(in_t):
+                    memref.StoreOp(pad_rho if idx_i < n_rho else z0, buf, [k])
+                for buf in out_t:
+                    memref.StoreOp(z0, buf, [k])
+
+            emit_for(c0, c64, c1, [], _init_pad)
+
+            def _copy_in(k: ir.Value) -> None:
+                src_i = arith.AddIOp(n_vec, k).result
+                for src, dst in zip(ins, in_t):
+                    memref.StoreOp(memref.LoadOp(src, [src_i]).result, dst, [k])
+
+            emit_for(c0, rem, c1, [], _copy_in)
+            _call_tile(in_t, out_t)
+
+            def _accum_out(k: ir.Value) -> None:
+                dst_i = arith.AddIOp(n_vec, k).result
+                if need_deriv:
+                    emit_if(
+                        write_e0, [],
+                        lambda: memref.StoreOp(
+                            arith.AddFOp(memref.LoadOp(outs[0], [dst_i]).result, memref.LoadOp(out_t[0], [k]).result).result,
+                            outs[0], [dst_i],
+                        ),
+                    )
+                    for idx_o in range(1, n_out):
+                        memref.StoreOp(
+                            arith.AddFOp(memref.LoadOp(outs[idx_o], [dst_i]).result, memref.LoadOp(out_t[idx_o], [k]).result).result,
+                            outs[idx_o], [dst_i],
+                        )
+                else:
+                    memref.StoreOp(
+                        arith.AddFOp(memref.LoadOp(outs[0], [dst_i]).result, memref.LoadOp(out_t[0], [k]).result).result,
+                        outs[0], [dst_i],
+                    )
+
+            emit_for(c0, rem, c1, [], _accum_out)
+
+        emit_if(has_rem, [], _tail)
+        func.ReturnOp([])
+
+
 def build_xc_pbe_kernels(target: TargetSpec = TARGETS["x86_avx512"]) -> None:
     is_gpu = target.kind == "gpu"
     _emit_pbe_lda_tile(need_deriv=True)
     _emit_pbe_lda_tile(need_deriv=False)
     _emit_pbe_lsd_tile(need_deriv=True, is_gpu=is_gpu)
     _emit_pbe_lsd_tile(need_deriv=False, is_gpu=is_gpu)
+    if not is_gpu:
+        _emit_pbe_dyn_wrapper(is_lsd=False, need_deriv=True)
+        _emit_pbe_dyn_wrapper(is_lsd=False, need_deriv=False)
+        _emit_pbe_dyn_wrapper(is_lsd=True, need_deriv=True)
+        _emit_pbe_dyn_wrapper(is_lsd=True, need_deriv=False)
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"xc_pbe_kernels": build_xc_pbe_kernels}

@@ -121,6 +121,7 @@ PAYLOADS: Tuple[PayloadSpec, ...] = (
         "xc_gga_kernels", "cpu_memory_bound", "gpu_memory",
         obj_name="xc_gga_kernels_mlir.o",
         generator="gen_xc_payloads", builder_fn="build_xc_gga_kernels",
+        target_aware=True,
         uses_math_ops=True,
         extra_deps=("generators/gen_pw_payloads.py",),
         integrated_path="src/xc/xc_gga_ops.cpp (CP2K_MLIR_XC)",

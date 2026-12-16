@@ -15,18 +15,20 @@ for _p in (_LIB_DIR, _GEN_DIR):
         sys.path.insert(0, _p)
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, linalg, math as mlir_math, tensor
+from mlir.dialects import arith, func, linalg, math as mlir_math, memref, tensor, vector
 
 from gen_pw_payloads import extract_c128, mul_ig_c128
 
 from mlir_ir import (
-    CONTRACT, ConstPool, c_f64, c_index, emit_func, emit_generic_1d,
-    emit_interleave_2ch, f64, i8, i32, index, noalias_attr, run_generator_cli,
-    tensor_t, writable_attr, writable_noalias_attr,
+    CONTRACT, ConstPool, c_f64, c_index, c_int, emit_1d_vec_loop, emit_for,
+    emit_func, emit_generic_1d, emit_if, emit_interleave_2ch, f64, i8, i32,
+    index, materialize_in_dest, memref_t, noalias_attr, run_generator_cli,
+    subview_1d, tensor_t, to_tensor_restrict, vec_t, vshuffle, writable_attr,
+    writable_noalias_attr,
 )
 from mlir_math_ops import ScalarMathBuilder
-from registry import TILE
-from schedules import TargetSpec
+from registry import GRID_MAX_1D, TILE
+from schedules import TARGETS, TargetSpec
 
 
 def _norm_sq3(x: ir.Value, y: ir.Value, z: ir.Value) -> ir.Value:
@@ -226,24 +228,282 @@ def _emit_xc_vdw_fma_plane_tile() -> None:
         ))
 
 
-def build_xc_gga_kernels() -> None:
-    for name, wt, wd in (("xc_grad_norm_lsd_full_tile64", True, True), ("xc_grad_norm_lsd_vdw_tile64", False, True),
-                         ("xc_grad_norm_lsd_pbe_tile64", True, False), ("xc_grad_norm_lsd_spin_tile64", False, False)):
-        _emit_grad_norm_lsd_tile(name, wt, wd)
-    _emit_grad_norm_rks_tile("xc_grad_norm_rks_vdw_tile64", True)
-    _emit_grad_norm_rks_tile("xc_grad_norm_rks_tile64", False)
-    _emit_div_norm_tile("xc_div_norm_spin_tile64", False)
-    _emit_div_norm_tile("xc_div_norm_full_tile64", True)
-    _emit_post_mul_pack_tile("xc_post_mul_pack_spin_tile64", False)
-    _emit_post_mul_pack_tile("xc_post_mul_pack_full_tile64", True)
-    _emit_post_div_pack_chunk64(False)
-    _emit_post_div_pack_chunk64(True)
-    _emit_post_div_scale_rks_tile()
-    _emit_ig_mul_ortho_tile(False)
-    _emit_ig_mul_ortho_tile(True)
-    _emit_xc_vdw_rks_fxc_tile()
-    _emit_xc_vdw_uks_flux_tile()
-    _emit_xc_vdw_fma_plane_tile()
+def _emit_cpu_dynamic_xc_gga_kernels(tw: int) -> None:
+    """Dynamic-length CPU XC GGA & XC-vdW pointwise kernels (`direct_vector`)."""
+    m = memref_t(GRID_MAX_1D)
+    m_i32 = memref_t(GRID_MAX_1D, elem=i32())
+    na, wna = noalias_attr(), writable_noalias_attr()
+    inter_4 = (0, 4, 1, 5, 2, 6, 3, 7)
+    deint_re = (0, 2, 4, 6)
+    deint_im = (1, 3, 5, 7)
+
+    def _vl(buf: ir.Value, i: ir.Value, w: int = tw) -> ir.Value:
+        return vector.LoadOp(vec_t(w, f64()), buf, [i]).result
+
+    def _vs(val: ir.Value, buf: ir.Value, i: ir.Value) -> None:
+        vector.StoreOp(val, buf, [i])
+
+    def _sp(val: ir.Value, w: int = tw) -> ir.Value:
+        return vector.SplatOp(vec_t(w, f64()), val).result
+
+    def _max_cut(v: ir.Value, cut: ir.Value) -> ir.Value:
+        return arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, v, cut).result, v, cut).result
+
+    # 1. xc_vdw_rks_fxc(n, drho_cutoff, nt, dt)
+    with emit_func("xc_vdw_rks_fxc", [index(), f64(), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, cut, nt, dt)):
+        vcut = _sp(cut)
+        emit_1d_vec_loop(
+            n, tw,
+            lambda i: _vs(arith.DivFOp(_vl(dt, i), _max_cut(_vl(nt, i), vcut)).result, dt, i),
+            lambda i: memref.StoreOp(arith.DivFOp(memref.LoadOp(dt, [i]).result, _max_cut(memref.LoadOp(nt, [i]).result, cut)).result, dt, [i]),
+        )
+        func.ReturnOp([])
+
+    # 2. xc_vdw_uks_flux(n, drho_cutoff, da, na_, db, nb_, ax, ay, az, bx, by, bz)
+    args = [index(), f64()] + [(m, na)] * 4 + [(m, wna)] * 6
+    with emit_func("xc_vdw_uks_flux", args, [], pattern="direct_vector") as (_, a):
+        n, cut, da, na_, db, nb_, ax, ay, az, bx, by, bz = a
+        vcut = _sp(cut)
+
+        def _v(i: ir.Value) -> None:
+            fa = arith.DivFOp(_vl(da, i), _max_cut(_vl(na_, i), vcut)).result
+            fb = arith.DivFOp(_vl(db, i), _max_cut(_vl(nb_, i), vcut)).result
+            for buf in (ax, ay, az):
+                _vs(arith.MulFOp(_vl(buf, i), fa).result, buf, i)
+            for buf in (bx, by, bz):
+                _vs(arith.MulFOp(_vl(buf, i), fb).result, buf, i)
+
+        def _s(i: ir.Value) -> None:
+            fa = arith.DivFOp(memref.LoadOp(da, [i]).result, _max_cut(memref.LoadOp(na_, [i]).result, cut)).result
+            fb = arith.DivFOp(memref.LoadOp(db, [i]).result, _max_cut(memref.LoadOp(nb_, [i]).result, cut)).result
+            for buf in (ax, ay, az):
+                memref.StoreOp(arith.MulFOp(memref.LoadOp(buf, [i]).result, fa).result, buf, [i])
+            for buf in (bx, by, bz):
+                memref.StoreOp(arith.MulFOp(memref.LoadOp(buf, [i]).result, fb).result, buf, [i])
+
+        emit_1d_vec_loop(n, tw, _v, _s)
+        func.ReturnOp([])
+
+    # 3. xc_vdw_fma_plane(n, hpot, drho, flux, out)
+    with emit_func("xc_vdw_fma_plane", [index(), (m, na), (m, na), (m, na), (m, wna)], [], pattern="direct_vector") as (_, (n, hpot, drho, flux, out)):
+        emit_1d_vec_loop(
+            n, tw,
+            lambda i: _vs(arith.AddFOp(arith.MulFOp(_vl(hpot, i), _vl(drho, i), fastmath=CONTRACT).result, _vl(flux, i), fastmath=CONTRACT).result, out, i),
+            lambda i: memref.StoreOp(arith.AddFOp(arith.MulFOp(memref.LoadOp(hpot, [i]).result, memref.LoadOp(drho, [i]).result, fastmath=CONTRACT).result, memref.LoadOp(flux, [i]).result, fastmath=CONTRACT).result, out, [i]),
+        )
+        func.ReturnOp([])
+
+    # 4. xc_grad_norm_lsd(n, has_nt, has_tot, ax, ay, az, bx, by, bz, na, nb, nt, tx, ty, tz)
+    args = [index(), i32(), i32()] + [(m, na)] * 6 + [(m, wna)] * 6
+    with emit_func("xc_grad_norm_lsd", args, [], pattern="direct_vector") as (_, a):
+        n, has_nt_i, has_tot_i, ax, ay, az, bx, by, bz, na_o, nb_o, nt_o, tx, ty, tz = a
+        c0_32 = c_int(0, i32())
+        b_nt = arith.CmpIOp(arith.CmpIPredicate.ne, has_nt_i, c0_32).result
+        b_tot = arith.CmpIOp(arith.CmpIPredicate.ne, has_tot_i, c0_32).result
+
+        def _emit_lsd_case(want_nt: bool, want_tot: bool) -> None:
+            def _v(i: ir.Value) -> None:
+                vx, vy, vz = _vl(ax, i), _vl(ay, i), _vl(az, i)
+                wx, wy, wz = _vl(bx, i), _vl(by, i), _vl(bz, i)
+                _vs(mlir_math.SqrtOp(_norm_sq3(vx, vy, vz)).result, na_o, i)
+                _vs(mlir_math.SqrtOp(_norm_sq3(wx, wy, wz)).result, nb_o, i)
+                if want_nt or want_tot:
+                    sx, sy, sz = arith.AddFOp(vx, wx).result, arith.AddFOp(vy, wy).result, arith.AddFOp(vz, wz).result
+                    if want_nt:
+                        _vs(mlir_math.SqrtOp(_norm_sq3(sx, sy, sz)).result, nt_o, i)
+                    if want_tot:
+                        _vs(sx, tx, i); _vs(sy, ty, i); _vs(sz, tz, i)
+
+            def _s(i: ir.Value) -> None:
+                vx, vy, vz = memref.LoadOp(ax, [i]).result, memref.LoadOp(ay, [i]).result, memref.LoadOp(az, [i]).result
+                wx, wy, wz = memref.LoadOp(bx, [i]).result, memref.LoadOp(by, [i]).result, memref.LoadOp(bz, [i]).result
+                memref.StoreOp(mlir_math.SqrtOp(_norm_sq3(vx, vy, vz)).result, na_o, [i])
+                memref.StoreOp(mlir_math.SqrtOp(_norm_sq3(wx, wy, wz)).result, nb_o, [i])
+                if want_nt or want_tot:
+                    sx, sy, sz = arith.AddFOp(vx, wx).result, arith.AddFOp(vy, wy).result, arith.AddFOp(vz, wz).result
+                    if want_nt:
+                        memref.StoreOp(mlir_math.SqrtOp(_norm_sq3(sx, sy, sz)).result, nt_o, [i])
+                    if want_tot:
+                        memref.StoreOp(sx, tx, [i]); memref.StoreOp(sy, ty, [i]); memref.StoreOp(sz, tz, [i])
+
+            emit_1d_vec_loop(n, tw, _v, _s)
+
+        emit_if(
+            b_nt, [],
+            lambda: emit_if(b_tot, [], lambda: _emit_lsd_case(True, True), lambda: _emit_lsd_case(True, False)),
+            lambda: emit_if(b_tot, [], lambda: _emit_lsd_case(False, True), lambda: _emit_lsd_case(False, False)),
+        )
+        func.ReturnOp([])
+
+    # 5. xc_grad_norm_rks(n, has_tot, dx, dy, dz, nt, tx, ty, tz)
+    args = [index(), i32()] + [(m, na)] * 3 + [(m, wna)] * 4
+    with emit_func("xc_grad_norm_rks", args, [], pattern="direct_vector") as (_, (n, has_tot_i, dx, dy, dz, nt_o, tx, ty, tz)):
+        b_tot = arith.CmpIOp(arith.CmpIPredicate.ne, has_tot_i, c_int(0, i32())).result
+
+        def _emit_rks_case(want_tot: bool) -> None:
+            def _v(i: ir.Value) -> None:
+                vx, vy, vz = _vl(dx, i), _vl(dy, i), _vl(dz, i)
+                _vs(mlir_math.SqrtOp(_norm_sq3(vx, vy, vz)).result, nt_o, i)
+                if want_tot:
+                    _vs(vx, tx, i); _vs(vy, ty, i); _vs(vz, tz, i)
+
+            def _s(i: ir.Value) -> None:
+                vx, vy, vz = memref.LoadOp(dx, [i]).result, memref.LoadOp(dy, [i]).result, memref.LoadOp(dz, [i]).result
+                memref.StoreOp(mlir_math.SqrtOp(_norm_sq3(vx, vy, vz)).result, nt_o, [i])
+                if want_tot:
+                    memref.StoreOp(vx, tx, [i]); memref.StoreOp(vy, ty, [i]); memref.StoreOp(vz, tz, [i])
+
+            emit_1d_vec_loop(n, tw, _v, _s)
+
+        emit_if(b_tot, [], lambda: _emit_rks_case(True), lambda: _emit_rks_case(False))
+        func.ReturnOp([])
+
+    # 6. xc_post_div_pack_lsd(n, is_first, has_tot, cut, da, na, db, nb, dt, nt, dra, drb, tmp_c)
+    args = [index(), i32(), i32(), f64(), (m, wna), (m, na), (m, wna), (m, na), (m, wna), (m, na), (m, na), (m, na), (m, wna)]
+    with emit_func("xc_post_div_pack_lsd", args, [], pattern="direct_vector") as (_, a):
+        n, first_i, tot_i, cut, da, na_, db, nb_, dt, nt_, dra, drb, tmp_c = a
+        c0_32, c1, c2 = c_int(0, i32()), c_index(1), c_index(2)
+        b_first = arith.CmpIOp(arith.CmpIPredicate.ne, first_i, c0_32).result
+        b_tot = arith.CmpIOp(arith.CmpIPredicate.ne, tot_i, c0_32).result
+        vcut4 = _sp(cut, 4)
+
+        def _emit_case(is_first: bool, has_tot: bool) -> None:
+            def _v(i: ir.Value) -> None:
+                fa, fb = _vl(da, i, 4), _vl(db, i, 4)
+                if is_first:
+                    fa = arith.DivFOp(arith.NegFOp(fa).result, _max_cut(_vl(na_, i, 4), vcut4)).result
+                    fb = arith.DivFOp(arith.NegFOp(fb).result, _max_cut(_vl(nb_, i, 4), vcut4)).result
+                    _vs(fa, da, i); _vs(fb, db, i)
+                va, vb = _vl(dra, i, 4), _vl(drb, i, 4)
+                re, im = arith.MulFOp(fa, va).result, arith.MulFOp(fb, vb).result
+                if has_tot:
+                    ft = _vl(dt, i, 4)
+                    if is_first:
+                        ft = arith.DivFOp(arith.NegFOp(ft).result, _max_cut(_vl(nt_, i, 4), vcut4)).result
+                        _vs(ft, dt, i)
+                    tt = arith.MulFOp(ft, arith.AddFOp(va, vb).result).result
+                    re, im = arith.AddFOp(re, tt).result, arith.AddFOp(im, tt).result
+                _vs(vshuffle(re, im, inter_4), tmp_c, arith.MulIOp(i, c2).result)
+
+            def _s(i: ir.Value) -> None:
+                fa, fb = memref.LoadOp(da, [i]).result, memref.LoadOp(db, [i]).result
+                if is_first:
+                    fa = arith.DivFOp(arith.NegFOp(fa).result, _max_cut(memref.LoadOp(na_, [i]).result, cut)).result
+                    fb = arith.DivFOp(arith.NegFOp(fb).result, _max_cut(memref.LoadOp(nb_, [i]).result, cut)).result
+                    memref.StoreOp(fa, da, [i]); memref.StoreOp(fb, db, [i])
+                va, vb = memref.LoadOp(dra, [i]).result, memref.LoadOp(drb, [i]).result
+                re, im = arith.MulFOp(fa, va).result, arith.MulFOp(fb, vb).result
+                if has_tot:
+                    ft = memref.LoadOp(dt, [i]).result
+                    if is_first:
+                        ft = arith.DivFOp(arith.NegFOp(ft).result, _max_cut(memref.LoadOp(nt_, [i]).result, cut)).result
+                        memref.StoreOp(ft, dt, [i])
+                    tt = arith.MulFOp(ft, arith.AddFOp(va, vb).result).result
+                    re, im = arith.AddFOp(re, tt).result, arith.AddFOp(im, tt).result
+                i2 = arith.MulIOp(i, c2).result
+                memref.StoreOp(re, tmp_c, [i2])
+                memref.StoreOp(im, tmp_c, [arith.AddIOp(i2, c1).result])
+
+            emit_1d_vec_loop(n, 4, _v, _s)
+
+        emit_if(
+            b_first, [],
+            lambda: emit_if(b_tot, [], lambda: _emit_case(True, True), lambda: _emit_case(True, False)),
+            lambda: emit_if(b_tot, [], lambda: _emit_case(False, True), lambda: _emit_case(False, False)),
+        )
+        func.ReturnOp([])
+
+    # 7. xc_post_div_scale_rks(n, cut, dt, nt, dx, dy, dz)
+    args = [index(), f64(), (m, na), (m, na), (m, wna), (m, wna), (m, wna)]
+    with emit_func("xc_post_div_scale_rks", args, [], pattern="direct_vector") as (_, (n, cut, dt, nt_, dx, dy, dz)):
+        vcut = _sp(cut)
+
+        def _v(i: ir.Value) -> None:
+            ft = arith.DivFOp(arith.NegFOp(_vl(dt, i)).result, _max_cut(_vl(nt_, i), vcut)).result
+            for buf in (dx, dy, dz):
+                _vs(arith.MulFOp(_vl(buf, i), ft).result, buf, i)
+
+        def _s(i: ir.Value) -> None:
+            ft = arith.DivFOp(arith.NegFOp(memref.LoadOp(dt, [i]).result).result, _max_cut(memref.LoadOp(nt_, [i]).result, cut)).result
+            for buf in (dx, dy, dz):
+                memref.StoreOp(arith.MulFOp(memref.LoadOp(buf, [i]).result, ft).result, buf, [i])
+
+        emit_1d_vec_loop(n, tw, _v, _s)
+        func.ReturnOp([])
+
+    # 8. xc_ig_mul_ortho(ng, dir0, b_dir, nyq, g_hat, z_in, z_out, accum)
+    args = [index(), i32(), f64(), i32(), (m_i32, na), (m, na), (m, wna), i32()]
+    with emit_func("xc_ig_mul_ortho", args, [], pattern="direct_vector") as (_, (ng, dir0, b_dir, nyq, g_hat, z_in, z_out, accum_i)):
+        c1, c2, c3 = c_index(1), c_index(2), c_index(3)
+        d_idx = arith.IndexCastOp(index(), dir0).result
+        z0 = c_f64(0.0)
+        do_add = arith.CmpIOp(arith.CmpIPredicate.ne, accum_i, c_int(0, i32())).result
+
+        def _run_ig(accum: bool) -> None:
+            def _v(i: ir.Value) -> None:
+                base = arith.AddIOp(arith.MulIOp(i, c3).result, d_idx).result
+                gv = _sp(z0, 4)
+                for k in range(4):
+                    kv = memref.LoadOp(g_hat, [arith.AddIOp(base, c_index(3 * k)).result]).result
+                    g = arith.SelectOp(
+                        arith.CmpIOp(arith.CmpIPredicate.eq, kv, nyq).result,
+                        z0,
+                        arith.MulFOp(b_dir, arith.SIToFPOp(f64(), kv).result).result,
+                    ).result
+                    gv = vector.InsertOp(g, gv, [], [k]).result
+                i2 = arith.MulIOp(i, c2).result
+                z = _vl(z_in, i2, 8)
+                zr, zi = vshuffle(z, z, deint_re), vshuffle(z, z, deint_im)
+                out_z = vshuffle(arith.MulFOp(arith.NegFOp(gv).result, zi).result, arith.MulFOp(gv, zr).result, inter_4)
+                if accum:
+                    out_z = arith.AddFOp(_vl(z_out, i2, 8), out_z).result
+                _vs(out_z, z_out, i2)
+
+            def _s(i: ir.Value) -> None:
+                kv = memref.LoadOp(g_hat, [arith.AddIOp(arith.MulIOp(i, c3).result, d_idx).result]).result
+                g = arith.SelectOp(
+                    arith.CmpIOp(arith.CmpIPredicate.eq, kv, nyq).result,
+                    z0,
+                    arith.MulFOp(b_dir, arith.SIToFPOp(f64(), kv).result).result,
+                ).result
+                i2 = arith.MulIOp(i, c2).result
+                i2p1 = arith.AddIOp(i2, c1).result
+                zr, zi = memref.LoadOp(z_in, [i2]).result, memref.LoadOp(z_in, [i2p1]).result
+                re, im = arith.MulFOp(arith.NegFOp(g).result, zi).result, arith.MulFOp(g, zr).result
+                if accum:
+                    re = arith.AddFOp(memref.LoadOp(z_out, [i2]).result, re).result
+                    im = arith.AddFOp(memref.LoadOp(z_out, [i2p1]).result, im).result
+                memref.StoreOp(re, z_out, [i2])
+                memref.StoreOp(im, z_out, [i2p1])
+
+            emit_1d_vec_loop(ng, 4, _v, _s)
+
+        emit_if(do_add, [], lambda: _run_ig(True), lambda: _run_ig(False))
+        func.ReturnOp([])
+
+
+def build_xc_gga_kernels(target: Optional[TargetSpec] = None) -> None:
+    tgt = TARGETS["x86_avx512"] if target is None else target
+    if tgt.kind == "cpu":
+        _emit_cpu_dynamic_xc_gga_kernels(tgt.tile_w)
+    else:
+        for name, wt, wd in (("xc_grad_norm_lsd_full_tile64", True, True), ("xc_grad_norm_lsd_vdw_tile64", False, True),
+                             ("xc_grad_norm_lsd_pbe_tile64", True, False), ("xc_grad_norm_lsd_spin_tile64", False, False)):
+            _emit_grad_norm_lsd_tile(name, wt, wd)
+        _emit_grad_norm_rks_tile("xc_grad_norm_rks_vdw_tile64", True)
+        _emit_grad_norm_rks_tile("xc_grad_norm_rks_tile64", False)
+        _emit_div_norm_tile("xc_div_norm_spin_tile64", False)
+        _emit_div_norm_tile("xc_div_norm_full_tile64", True)
+        _emit_post_mul_pack_tile("xc_post_mul_pack_spin_tile64", False)
+        _emit_post_mul_pack_tile("xc_post_mul_pack_full_tile64", True)
+        _emit_post_div_pack_chunk64(False)
+        _emit_post_div_pack_chunk64(True)
+        _emit_post_div_scale_rks_tile()
+        _emit_ig_mul_ortho_tile(False)
+        _emit_ig_mul_ortho_tile(True)
+        _emit_xc_vdw_rks_fxc_tile()
+        _emit_xc_vdw_uks_flux_tile()
+        _emit_xc_vdw_fma_plane_tile()
 
 
 # ---------------------------------------------------------------------------
@@ -664,6 +924,471 @@ def _emit_xc_fused_optb86b_pw92_pol_tile(is_gpu: bool = False) -> None:
             )
 
 
+def _emit_cpu_dynamic_libxc_wrappers() -> None:
+    """Dynamic-length CPU LibXC fast-path & fused optB86b+PW92 wrappers.
+
+    Moves deinterleaving, domain/cutoff checks (NaN-safe, dens_thr, sigma_thr^2,
+    _BETA 0.005), vacuum fast-skip, and edge-flag assembly into MLIR while
+    invoking the 0-spill staged `*_tile64` kernels via `subview_1d` + `alloca`.
+    Returns `i32` (`any_edge != 0`) so C++ only runs fallback callbacks on flagged
+    lanes.
+    """
+    m = memref_t(GRID_MAX_1D)
+    mi8 = memref_t(GRID_MAX_1D, elem=i8())
+    m64 = memref_t(TILE)
+    m64_i8 = memref_t(TILE, elem=i8())
+    t64 = tensor_t(TILE)
+    t64_i8 = tensor_t(TILE, elem=i8())
+    na, wna = noalias_attr(), writable_noalias_attr()
+
+    def _in_range(x: ir.Value, lo: ir.Value, hi: ir.Value, *, lo_ge: bool = False, hi_le: bool = False) -> ir.Value:
+        p_lo = arith.CmpFPredicate.OGE if lo_ge else arith.CmpFPredicate.OGT
+        p_hi = arith.CmpFPredicate.OLE if hi_le else arith.CmpFPredicate.OLT
+        return arith.AndIOp(arith.CmpFOp(p_lo, x, lo).result, arith.CmpFOp(p_hi, x, hi).result).result
+
+    def _beta_ok(a: ir.Value, b: ir.Value, c1e2: ir.Value) -> ir.Value:
+        mn = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OLT, a, b).result, a, b).result
+        return arith.CmpFOp(arith.CmpFPredicate.OGT, mn, arith.MulFOp(c1e2, arith.AddFOp(a, b).result).result).result
+
+    def _is_finite(x: ir.Value, z0: ir.Value) -> ir.Value:
+        return arith.CmpFOp(arith.CmpFPredicate.OEQ, arith.SubFOp(x, x).result, z0).result
+
+    # 1. xc_lda_c_pw_pol_dyn(n, rho, zk, vrho, edge) -> i32
+    with emit_func("xc_lda_c_pw_pol_dyn", [index(), (m, na), (m, wna), (m, wna), (mi8, wna)], [i32()], pattern="direct_vector") as (_, (n, rho, zk, vrho, edge)):
+        c0, c1, c2, c64 = c_index(0), c_index(1), c_index(2), c_index(TILE)
+        i0_32, i1_32 = c_int(0, i32()), c_int(1, i32())
+        i0_8, i1_8 = c_int(0, i8()), c_int(1, i8())
+        f1, f_lo, f_hi, f_b = c_f64(1.0), c_f64(1e-15), c_f64(1e50), c_f64(1e-2)
+        n_vec = arith.MulIOp(arith.DivSIOp(n, c64).result, c64).result
+        ra = memref.AllocaOp(m64, [], []).result
+        rb = memref.AllocaOp(m64, [], []).result
+        vra = memref.AllocaOp(m64, [], []).result
+        vrb = memref.AllocaOp(m64, [], []).result
+        ok_b = memref.AllocaOp(m64_i8, [], []).result
+
+        def _tile(i: ir.Value, any_e: ir.Value):
+            def _scan(l: ir.Value, a_ok: ir.Value):
+                p = arith.MulIOp(arith.AddIOp(i, l).result, c2).result
+                a = memref.LoadOp(rho, [p]).result
+                b = memref.LoadOp(rho, [arith.AddIOp(p, c1).result]).result
+                ok = arith.AndIOp(arith.AndIOp(_in_range(a, f_lo, f_hi), _in_range(b, f_lo, f_hi)).result, _beta_ok(a, b, f_b)).result
+                memref.StoreOp(arith.SelectOp(ok, a, f1).result, ra, [l])
+                memref.StoreOp(arith.SelectOp(ok, b, f1).result, rb, [l])
+                memref.StoreOp(arith.SelectOp(ok, i0_8, i1_8).result, ok_b, [l])
+                return [arith.OrIOp(a_ok, arith.SelectOp(ok, i1_32, i0_32).result).result]
+
+            any_ok = emit_for(c0, c64, c1, [i0_32], _scan)[0]
+
+            def _do_tile():
+                sv_zk = subview_1d(zk, i, TILE)
+                res = func.CallOp(
+                    [t64, t64, t64], "xc_lda_c_pw_pol_tile64",
+                    [to_tensor_restrict(ra), to_tensor_restrict(rb),
+                     to_tensor_restrict(sv_zk, writable=True),
+                     to_tensor_restrict(vra, writable=True), to_tensor_restrict(vrb, writable=True)],
+                ).results
+                materialize_in_dest(res[0], sv_zk)
+                materialize_in_dest(res[1], vra)
+                materialize_in_dest(res[2], vrb)
+
+                def _store(l: ir.Value, ae: ir.Value):
+                    idx_g = arith.AddIOp(i, l).result
+                    p = arith.MulIOp(idx_g, c2).result
+                    memref.StoreOp(memref.LoadOp(vra, [l]).result, vrho, [p])
+                    memref.StoreOp(memref.LoadOp(vrb, [l]).result, vrho, [arith.AddIOp(p, c1).result])
+                    eb = memref.LoadOp(ok_b, [l]).result
+                    memref.StoreOp(eb, edge, [idx_g])
+                    return [arith.OrIOp(ae, arith.ExtSIOp(i32(), eb).result).result]
+
+                return emit_for(c0, c64, c1, [any_e], _store)
+
+            def _all_edge():
+                emit_for(c0, c64, c1, [], lambda l: memref.StoreOp(i1_8, edge, [arith.AddIOp(i, l).result]))
+                return [i1_32]
+
+            return emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, any_ok, i0_32).result, [i32()], _do_tile, _all_edge)
+
+        any_e = emit_for(c0, n_vec, c64, [i0_32], _tile)[0]
+
+        def _tail(j: ir.Value, ae: ir.Value):
+            memref.StoreOp(i1_8, edge, [j])
+            return [i1_32]
+
+        any_e = emit_for(n_vec, n, c1, [any_e], _tail)[0]
+        func.ReturnOp([any_e])
+
+    # 2. xc_lda_c_pw_unpol_dyn(n, rho, zk, vrho, edge) -> i32
+    with emit_func("xc_lda_c_pw_unpol_dyn", [index(), (m, na), (m, wna), (m, wna), (mi8, wna)], [i32()], pattern="direct_vector") as (_, (n, rho, zk, vrho, edge)):
+        c0, c1, c64 = c_index(0), c_index(1), c_index(TILE)
+        i0_32, i1_32 = c_int(0, i32()), c_int(1, i32())
+        i0_8, i1_8 = c_int(0, i8()), c_int(1, i8())
+        f1, f_lo, f_hi = c_f64(1.0), c_f64(1e-15), c_f64(1e50)
+        n_vec = arith.MulIOp(arith.DivSIOp(n, c64).result, c64).result
+        r_b = memref.AllocaOp(m64, [], []).result
+
+        def _tile(i: ir.Value, any_e: ir.Value):
+            def _scan(l: ir.Value, a_ok: ir.Value, ae: ir.Value):
+                idx_g = arith.AddIOp(i, l).result
+                r = memref.LoadOp(rho, [idx_g]).result
+                ok = _in_range(r, f_lo, f_hi)
+                memref.StoreOp(arith.SelectOp(ok, r, f1).result, r_b, [l])
+                eb = arith.SelectOp(ok, i0_8, i1_8).result
+                memref.StoreOp(eb, edge, [idx_g])
+                return [
+                    arith.OrIOp(a_ok, arith.SelectOp(ok, i1_32, i0_32).result).result,
+                    arith.OrIOp(ae, arith.SelectOp(ok, i0_32, i1_32).result).result,
+                ]
+
+            any_ok, ae_out = emit_for(c0, c64, c1, [i0_32, any_e], _scan)
+
+            def _do_tile() -> None:
+                sv_zk, sv_vr = subview_1d(zk, i, TILE), subview_1d(vrho, i, TILE)
+                res = func.CallOp(
+                    [t64, t64], "xc_lda_c_pw_unpol_tile64",
+                    [to_tensor_restrict(r_b), to_tensor_restrict(sv_zk, writable=True), to_tensor_restrict(sv_vr, writable=True)],
+                ).results
+                materialize_in_dest(res[0], sv_zk)
+                materialize_in_dest(res[1], sv_vr)
+
+            emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, any_ok, i0_32).result, [], _do_tile)
+            return [ae_out]
+
+        any_e = emit_for(c0, n_vec, c64, [i0_32], _tile)[0]
+        any_e = emit_for(n_vec, n, c1, [any_e], lambda j, _ae: (memref.StoreOp(i1_8, edge, [j]), [i1_32])[1])[0]
+        func.ReturnOp([any_e])
+
+    # 3. xc_gga_x_optb86b_pol_dyn(n, rho, sigma, zk, vrho, vsigma, edge) -> i32
+    args = [index(), (m, na), (m, na), (m, wna), (m, wna), (m, wna), (mi8, wna)]
+    with emit_func("xc_gga_x_optb86b_pol_dyn", args, [i32()], pattern="direct_vector") as (_, (n, rho, sigma, zk, vrho, vsigma, edge)):
+        c0, c1, c2, c3, c64 = c_index(0), c_index(1), c_index(2), c_index(3), c_index(TILE)
+        i0_32, i1_32 = c_int(0, i32()), c_int(1, i32())
+        i0_8, i1_8 = c_int(0, i8()), c_int(1, i8())
+        z0, f1 = c_f64(0.0), c_f64(1.0)
+        f_rlo, f_rhi, f_slo, f_shi, f_n300, f_p300, f_b = c_f64(1e-15), c_f64(1e50), c_f64(1e-38), c_f64(1e60), c_f64(-1e300), c_f64(1e300), c_f64(1e-2)
+        n_vec = arith.MulIOp(arith.DivSIOp(n, c64).result, c64).result
+        ra, rb, saa, sbb = [memref.AllocaOp(m64, [], []).result for _ in range(4)]
+        vra, vrb, vsa, vsb = [memref.AllocaOp(m64, [], []).result for _ in range(4)]
+        ok_b, e64 = memref.AllocaOp(m64_i8, [], []).result, memref.AllocaOp(m64_i8, [], []).result
+
+        def _tile(i: ir.Value, any_e: ir.Value):
+            def _scan(l: ir.Value, a_ok: ir.Value):
+                idx_g = arith.AddIOp(i, l).result
+                p2, p3 = arith.MulIOp(idx_g, c2).result, arith.MulIOp(idx_g, c3).result
+                a = memref.LoadOp(rho, [p2]).result
+                b = memref.LoadOp(rho, [arith.AddIOp(p2, c1).result]).result
+                sa = memref.LoadOp(sigma, [p3]).result
+                sab = memref.LoadOp(sigma, [arith.AddIOp(p3, c1).result]).result
+                sb = memref.LoadOp(sigma, [arith.AddIOp(p3, c2).result]).result
+                ok = arith.AndIOp(
+                    arith.AndIOp(_in_range(a, f_rlo, f_rhi), _in_range(b, f_rlo, f_rhi)).result,
+                    arith.AndIOp(
+                        arith.AndIOp(_in_range(sa, f_slo, f_shi, lo_ge=True, hi_le=True), _in_range(sb, f_slo, f_shi, lo_ge=True, hi_le=True)).result,
+                        arith.AndIOp(_in_range(sab, f_n300, f_p300, lo_ge=True, hi_le=True), _beta_ok(a, b, f_b)).result,
+                    ).result,
+                ).result
+                memref.StoreOp(arith.SelectOp(ok, a, f1).result, ra, [l])
+                memref.StoreOp(arith.SelectOp(ok, b, f1).result, rb, [l])
+                memref.StoreOp(arith.SelectOp(ok, sa, f1).result, saa, [l])
+                memref.StoreOp(arith.SelectOp(ok, sb, f1).result, sbb, [l])
+                memref.StoreOp(arith.SelectOp(ok, i0_8, i1_8).result, ok_b, [l])
+                return [arith.OrIOp(a_ok, arith.SelectOp(ok, i1_32, i0_32).result).result]
+
+            any_ok = emit_for(c0, c64, c1, [i0_32], _scan)[0]
+
+            def _do_tile():
+                sv_zk = subview_1d(zk, i, TILE)
+                res = func.CallOp(
+                    [t64] * 5 + [t64_i8], "xc_gga_x_optb86b_pol_tile64",
+                    [to_tensor_restrict(ra), to_tensor_restrict(rb), to_tensor_restrict(saa), to_tensor_restrict(sbb),
+                     to_tensor_restrict(sv_zk, writable=True), to_tensor_restrict(vra, writable=True),
+                     to_tensor_restrict(vrb, writable=True), to_tensor_restrict(vsa, writable=True),
+                     to_tensor_restrict(vsb, writable=True), to_tensor_restrict(e64, writable=True)],
+                ).results
+                for r_v, dst_m in zip(res, (sv_zk, vra, vrb, vsa, vsb, e64)):
+                    materialize_in_dest(r_v, dst_m)
+
+                def _store(l: ir.Value, ae: ir.Value):
+                    idx_g = arith.AddIOp(i, l).result
+                    p2, p3 = arith.MulIOp(idx_g, c2).result, arith.MulIOp(idx_g, c3).result
+                    memref.StoreOp(memref.LoadOp(vra, [l]).result, vrho, [p2])
+                    memref.StoreOp(memref.LoadOp(vrb, [l]).result, vrho, [arith.AddIOp(p2, c1).result])
+                    memref.StoreOp(memref.LoadOp(vsa, [l]).result, vsigma, [p3])
+                    memref.StoreOp(z0, vsigma, [arith.AddIOp(p3, c1).result])
+                    memref.StoreOp(memref.LoadOp(vsb, [l]).result, vsigma, [arith.AddIOp(p3, c2).result])
+                    eb = arith.OrIOp(memref.LoadOp(ok_b, [l]).result, memref.LoadOp(e64, [l]).result).result
+                    memref.StoreOp(eb, edge, [idx_g])
+                    return [arith.OrIOp(ae, arith.ExtSIOp(i32(), eb).result).result]
+
+                return emit_for(c0, c64, c1, [any_e], _store)
+
+            def _all_edge():
+                emit_for(c0, c64, c1, [], lambda l: memref.StoreOp(i1_8, edge, [arith.AddIOp(i, l).result]))
+                return [i1_32]
+
+            return emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, any_ok, i0_32).result, [i32()], _do_tile, _all_edge)
+
+        any_e = emit_for(c0, n_vec, c64, [i0_32], _tile)[0]
+        any_e = emit_for(n_vec, n, c1, [any_e], lambda j, _ae: (memref.StoreOp(i1_8, edge, [j]), [i1_32])[1])[0]
+        func.ReturnOp([any_e])
+
+    # 4. xc_gga_x_optb86b_unpol_dyn(n, rho, sigma, zk, vrho, vsigma, edge) -> i32
+    args = [index(), (m, na), (m, na), (m, wna), (m, wna), (m, wna), (mi8, wna)]
+    with emit_func("xc_gga_x_optb86b_unpol_dyn", args, [i32()], pattern="direct_vector") as (_, (n, rho, sigma, zk, vrho, vsigma, edge)):
+        c0, c1, c64 = c_index(0), c_index(1), c_index(TILE)
+        i0_32, i1_32 = c_int(0, i32()), c_int(1, i32())
+        i0_8, i1_8 = c_int(0, i8()), c_int(1, i8())
+        f1, f_rlo, f_rhi, f_slo, f_shi = c_f64(1.0), c_f64(2e-15), c_f64(1e50), c_f64(1e-40), c_f64(1e60)
+        n_vec = arith.MulIOp(arith.DivSIOp(n, c64).result, c64).result
+        r_b, s_b = memref.AllocaOp(m64, [], []).result, memref.AllocaOp(m64, [], []).result
+        ok_b, e64 = memref.AllocaOp(m64_i8, [], []).result, memref.AllocaOp(m64_i8, [], []).result
+
+        def _tile(i: ir.Value, any_e: ir.Value):
+            def _scan(l: ir.Value, a_ok: ir.Value):
+                idx_g = arith.AddIOp(i, l).result
+                r, s = memref.LoadOp(rho, [idx_g]).result, memref.LoadOp(sigma, [idx_g]).result
+                ok = arith.AndIOp(_in_range(r, f_rlo, f_rhi), _in_range(s, f_slo, f_shi, hi_le=True)).result
+                memref.StoreOp(arith.SelectOp(ok, r, f1).result, r_b, [l])
+                memref.StoreOp(arith.SelectOp(ok, s, f1).result, s_b, [l])
+                memref.StoreOp(arith.SelectOp(ok, i0_8, i1_8).result, ok_b, [l])
+                return [arith.OrIOp(a_ok, arith.SelectOp(ok, i1_32, i0_32).result).result]
+
+            any_ok = emit_for(c0, c64, c1, [i0_32], _scan)[0]
+
+            def _do_tile():
+                sv_zk, sv_vr, sv_vs = subview_1d(zk, i, TILE), subview_1d(vrho, i, TILE), subview_1d(vsigma, i, TILE)
+                res = func.CallOp(
+                    [t64, t64, t64, t64_i8], "xc_gga_x_optb86b_unpol_tile64",
+                    [to_tensor_restrict(r_b), to_tensor_restrict(s_b),
+                     to_tensor_restrict(sv_zk, writable=True), to_tensor_restrict(sv_vr, writable=True),
+                     to_tensor_restrict(sv_vs, writable=True), to_tensor_restrict(e64, writable=True)],
+                ).results
+                for r_v, dst_m in zip(res, (sv_zk, sv_vr, sv_vs, e64)):
+                    materialize_in_dest(r_v, dst_m)
+
+                def _merge(l: ir.Value, ae: ir.Value):
+                    eb = arith.OrIOp(memref.LoadOp(ok_b, [l]).result, memref.LoadOp(e64, [l]).result).result
+                    memref.StoreOp(eb, edge, [arith.AddIOp(i, l).result])
+                    return [arith.OrIOp(ae, arith.ExtSIOp(i32(), eb).result).result]
+
+                return emit_for(c0, c64, c1, [any_e], _merge)
+
+            def _all_edge():
+                emit_for(c0, c64, c1, [], lambda l: memref.StoreOp(i1_8, edge, [arith.AddIOp(i, l).result]))
+                return [i1_32]
+
+            return emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, any_ok, i0_32).result, [i32()], _do_tile, _all_edge)
+
+        any_e = emit_for(c0, n_vec, c64, [i0_32], _tile)[0]
+        any_e = emit_for(n_vec, n, c1, [any_e], lambda j, _ae: (memref.StoreOp(i1_8, edge, [j]), [i1_32])[1])[0]
+        func.ReturnOp([any_e])
+
+    # 5. xc_fused_optb86b_pw92_unpol_dyn(...) -> i32
+    args = [
+        index(), f64(), f64(), (m, na), (m, na), (m, na), (m, na),
+        (m, wna), (m, wna), i32(), (m, wna), (m, wna), (m, wna), (m, wna), (mi8, wna),
+    ]
+    with emit_func("xc_fused_optb86b_pw92_unpol_dyn", args, [i32()], pattern="direct_vector") as (_, a):
+        n, rho_cut, drho_cut, rho, drx, dry, drz, vxc, f_tot, want_tot, tot_x, tot_y, tot_z, e0_out, edge = a
+        c0, c1, c64 = c_index(0), c_index(1), c_index(TILE)
+        i0_32, i1_32 = c_int(0, i32()), c_int(1, i32())
+        i0_8, i1_8 = c_int(0, i8()), c_int(1, i8())
+        z0, f1, f_rlo, f_rhi, f_slo, f_shi = c_f64(0.0), c_f64(1.0), c_f64(2e-15), c_f64(1e50), c_f64(1e-40), c_f64(1e60)
+        emit_if(
+            arith.CmpIOp(arith.CmpIPredicate.ne, want_tot, i0_32).result, [],
+            lambda: emit_for(c0, n, c1, [], lambda j: (
+                memref.StoreOp(memref.LoadOp(drx, [j]).result, tot_x, [j]),
+                memref.StoreOp(memref.LoadOp(dry, [j]).result, tot_y, [j]),
+                memref.StoreOp(memref.LoadOp(drz, [j]).result, tot_z, [j]),
+            ) and None),
+        )
+        n_vec = arith.MulIOp(arith.DivSIOp(n, c64).result, c64).result
+        r_s, gx_s, gy_s, gz_s = [memref.AllocaOp(m64, [], []).result for _ in range(4)]
+        ok_b, e64 = memref.AllocaOp(m64_i8, [], []).result, memref.AllocaOp(m64_i8, [], []).result
+
+        def _tile(i: ir.Value, any_e: ir.Value):
+            def _scan(l: ir.Value, a_act: ir.Value, a_ok: ir.Value):
+                idx_g = arith.AddIOp(i, l).result
+                r = memref.LoadOp(rho, [idx_g]).result
+                gx, gy, gz = memref.LoadOp(drx, [idx_g]).result, memref.LoadOp(dry, [idx_g]).result, memref.LoadOp(drz, [idx_g]).result
+                act = arith.CmpFOp(arith.CmpFPredicate.UGT, r, rho_cut).result  # !(r <= rho_cut), NaN-safe
+                sig = _norm_sq3(gx, gy, gz)
+                ok = arith.AndIOp(act, arith.AndIOp(_in_range(r, f_rlo, f_rhi), _in_range(sig, f_slo, f_shi, hi_le=True)).result).result
+                memref.StoreOp(arith.SelectOp(ok, r, f1).result, r_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, gx, f1).result, gx_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, gy, z0).result, gy_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, gz, z0).result, gz_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, i0_8, i1_8).result, ok_b, [l])
+                return [
+                    arith.OrIOp(a_act, arith.SelectOp(act, i1_32, i0_32).result).result,
+                    arith.OrIOp(a_ok, arith.SelectOp(ok, i1_32, i0_32).result).result,
+                ]
+
+            any_act, any_ok = emit_for(c0, c64, c1, [i0_32, i0_32], _scan)
+
+            def _vac():
+                def _z(l: ir.Value) -> None:
+                    idx_g = arith.AddIOp(i, l).result
+                    memref.StoreOp(z0, vxc, [idx_g])
+                    memref.StoreOp(z0, f_tot, [idx_g])
+                    memref.StoreOp(z0, e0_out, [idx_g])
+                    memref.StoreOp(i0_8, edge, [idx_g])
+                emit_for(c0, c64, c1, [], _z)
+                return [any_e]
+
+            def _act():
+                def _do_tile():
+                    sv_e0, sv_v, sv_f = subview_1d(e0_out, i, TILE), subview_1d(vxc, i, TILE), subview_1d(f_tot, i, TILE)
+                    res = func.CallOp(
+                        [t64, t64, t64, t64_i8], "xc_fused_optb86b_pw92_unpol_tile64",
+                        [to_tensor_restrict(r_s), to_tensor_restrict(gx_s), to_tensor_restrict(gy_s), to_tensor_restrict(gz_s),
+                         drho_cut, to_tensor_restrict(sv_e0, writable=True), to_tensor_restrict(sv_v, writable=True),
+                         to_tensor_restrict(sv_f, writable=True), to_tensor_restrict(e64, writable=True)],
+                    ).results
+                    for r_v, dst_m in zip(res, (sv_e0, sv_v, sv_f, e64)):
+                        materialize_in_dest(r_v, dst_m)
+
+                    def _merge(l: ir.Value, ae: ir.Value):
+                        eb = arith.OrIOp(memref.LoadOp(ok_b, [l]).result, memref.LoadOp(e64, [l]).result).result
+                        memref.StoreOp(eb, edge, [arith.AddIOp(i, l).result])
+                        return [arith.OrIOp(ae, arith.ExtSIOp(i32(), eb).result).result]
+
+                    return emit_for(c0, c64, c1, [any_e], _merge)
+
+                def _all_edge():
+                    emit_for(c0, c64, c1, [], lambda l: memref.StoreOp(i1_8, edge, [arith.AddIOp(i, l).result]))
+                    return [i1_32]
+
+                return emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, any_ok, i0_32).result, [i32()], _do_tile, _all_edge)
+
+            return emit_if(arith.CmpIOp(arith.CmpIPredicate.eq, any_act, i0_32).result, [i32()], _vac, _act)
+
+        any_e = emit_for(c0, n_vec, c64, [i0_32], _tile)[0]
+        any_e = emit_for(n_vec, n, c1, [any_e], lambda j, _ae: (memref.StoreOp(i1_8, edge, [j]), [i1_32])[1])[0]
+        func.ReturnOp([any_e])
+
+    # 6. xc_fused_optb86b_pw92_pol_dyn(...) -> i32
+    args = [
+        index(), f64(), f64(), (m, na), (m, na),
+        (m, wna), (m, wna), (m, wna), (m, wna), (m, wna), (m, wna),
+        (m, wna), (m, wna), i32(), (m, wna), (m, wna), (m, wna), (m, wna), (mi8, wna),
+    ]
+    with emit_func("xc_fused_optb86b_pw92_pol_dyn", args, [i32()], pattern="direct_vector") as (_, a):
+        n, rho_cut, drho_cut, rhoa, rhob, dra_x, dra_y, dra_z, drb_x, drb_y, drb_z, vxa, vxb, want_tot, tot_x, tot_y, tot_z, e0_out, edge = a
+        c0, c1, c64 = c_index(0), c_index(1), c_index(TILE)
+        i0_32, i1_32 = c_int(0, i32()), c_int(1, i32())
+        i0_8, i1_8 = c_int(0, i8()), c_int(1, i8())
+        z0, f1, f_eps = c_f64(0.0), c_f64(1.0), c_f64(2.220446049250313e-12)  # DBL_EPSILON * 1e4
+        f_rlo, f_rhi, f_slo, f_shi, f_b = c_f64(1e-15), c_f64(1e50), c_f64(1e-38), c_f64(1e60), c_f64(1e-2)
+        emit_if(
+            arith.CmpIOp(arith.CmpIPredicate.ne, want_tot, i0_32).result, [],
+            lambda: emit_for(c0, n, c1, [], lambda j: (
+                memref.StoreOp(arith.AddFOp(memref.LoadOp(dra_x, [j]).result, memref.LoadOp(drb_x, [j]).result).result, tot_x, [j]),
+                memref.StoreOp(arith.AddFOp(memref.LoadOp(dra_y, [j]).result, memref.LoadOp(drb_y, [j]).result).result, tot_y, [j]),
+                memref.StoreOp(arith.AddFOp(memref.LoadOp(dra_z, [j]).result, memref.LoadOp(drb_z, [j]).result).result, tot_z, [j]),
+            ) and None),
+        )
+        n_vec = arith.MulIOp(arith.DivSIOp(n, c64).result, c64).result
+        ra_s, rb_s, saa_s, sbb_s, nda_s, ndb_s, fa_b, fb_b = [memref.AllocaOp(m64, [], []).result for _ in range(8)]
+        ok_b, e64 = memref.AllocaOp(m64_i8, [], []).result, memref.AllocaOp(m64_i8, [], []).result
+
+        def _tile(i: ir.Value, any_e: ir.Value):
+            def _scan(l: ir.Value, a_act: ir.Value, a_ok: ir.Value):
+                idx_g = arith.AddIOp(i, l).result
+                ra_in, rb_in = memref.LoadOp(rhoa, [idx_g]).result, memref.LoadOp(rhob, [idx_g]).result
+                ax, ay, az = memref.LoadOp(dra_x, [idx_g]).result, memref.LoadOp(dra_y, [idx_g]).result, memref.LoadOp(dra_z, [idx_g]).result
+                bx, by, bz = memref.LoadOp(drb_x, [idx_g]).result, memref.LoadOp(drb_y, [idx_g]).result, memref.LoadOp(drb_z, [idx_g]).result
+                fin = _is_finite(ra_in, z0)
+                for v in (rb_in, ax, ay, az, bx, by, bz):
+                    fin = arith.AndIOp(fin, _is_finite(v, z0)).result
+                my_ra = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, ra_in, z0).result, ra_in, z0).result
+                my_rb = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, rb_in, z0).result, rb_in, z0).result
+                act_fin = arith.CmpFOp(arith.CmpFPredicate.OGT, arith.AddFOp(my_ra, my_rb).result, rho_cut).result
+                act = arith.OrIOp(arith.XOrIOp(fin, c_int(1, ir.IntegerType.get_signless(1))).result, act_fin).result
+                ra = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, my_ra, f_eps).result, my_ra, f_eps).result
+                rb = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, my_rb, f_eps).result, my_rb, f_eps).result
+                na_raw = mlir_math.SqrtOp(_norm_sq3(ax, ay, az)).result
+                nb_raw = mlir_math.SqrtOp(_norm_sq3(bx, by, bz)).result
+                nda = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, na_raw, f_eps).result, na_raw, f_eps).result
+                ndb = arith.SelectOp(arith.CmpFOp(arith.CmpFPredicate.OGT, nb_raw, f_eps).result, nb_raw, f_eps).result
+                saa, sbb = arith.MulFOp(nda, nda).result, arith.MulFOp(ndb, ndb).result
+                ok = arith.AndIOp(
+                    arith.AndIOp(fin, act_fin).result,
+                    arith.AndIOp(
+                        arith.AndIOp(_in_range(ra, f_rlo, f_rhi), _in_range(rb, f_rlo, f_rhi)).result,
+                        arith.AndIOp(
+                            arith.AndIOp(_in_range(saa, f_slo, f_shi, lo_ge=True, hi_le=True), _in_range(sbb, f_slo, f_shi, lo_ge=True, hi_le=True)).result,
+                            _beta_ok(ra, rb, f_b),
+                        ).result,
+                    ).result,
+                ).result
+                memref.StoreOp(arith.SelectOp(ok, ra, f1).result, ra_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, rb, f1).result, rb_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, saa, f1).result, saa_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, sbb, f1).result, sbb_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, nda, f1).result, nda_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, ndb, f1).result, ndb_s, [l])
+                memref.StoreOp(arith.SelectOp(ok, i0_8, i1_8).result, ok_b, [l])
+                return [
+                    arith.OrIOp(a_act, arith.SelectOp(act, i1_32, i0_32).result).result,
+                    arith.OrIOp(a_ok, arith.SelectOp(ok, i1_32, i0_32).result).result,
+                ]
+
+            any_act, any_ok = emit_for(c0, c64, c1, [i0_32, i0_32], _scan)
+
+            def _vac():
+                def _z(l: ir.Value) -> None:
+                    idx_g = arith.AddIOp(i, l).result
+                    for buf in (vxa, vxb, dra_x, dra_y, dra_z, drb_x, drb_y, drb_z, e0_out):
+                        memref.StoreOp(z0, buf, [idx_g])
+                    memref.StoreOp(i0_8, edge, [idx_g])
+                emit_for(c0, c64, c1, [], _z)
+                return [any_e]
+
+            def _act():
+                def _do_tile():
+                    sv_e0, sv_va, sv_vb = subview_1d(e0_out, i, TILE), subview_1d(vxa, i, TILE), subview_1d(vxb, i, TILE)
+                    res = func.CallOp(
+                        [t64] * 5 + [t64_i8], "xc_fused_optb86b_pw92_pol_tile64",
+                        [to_tensor_restrict(ra_s), to_tensor_restrict(rb_s), to_tensor_restrict(saa_s), to_tensor_restrict(sbb_s),
+                         to_tensor_restrict(nda_s), to_tensor_restrict(ndb_s), drho_cut,
+                         to_tensor_restrict(sv_e0, writable=True), to_tensor_restrict(sv_va, writable=True),
+                         to_tensor_restrict(sv_vb, writable=True), to_tensor_restrict(fa_b, writable=True),
+                         to_tensor_restrict(fb_b, writable=True), to_tensor_restrict(e64, writable=True)],
+                    ).results
+                    for r_v, dst_m in zip(res, (sv_e0, sv_va, sv_vb, fa_b, fb_b, e64)):
+                        materialize_in_dest(r_v, dst_m)
+
+                    def _merge(l: ir.Value, ae: ir.Value):
+                        idx_g = arith.AddIOp(i, l).result
+                        eb = arith.OrIOp(memref.LoadOp(ok_b, [l]).result, memref.LoadOp(e64, [l]).result).result
+                        memref.StoreOp(eb, edge, [idx_g])
+                        is_ok = arith.CmpIOp(arith.CmpIPredicate.eq, eb, i0_8).result
+
+                        def _scale_dr() -> None:
+                            fa_v, fb_v = memref.LoadOp(fa_b, [l]).result, memref.LoadOp(fb_b, [l]).result
+                            for buf in (dra_x, dra_y, dra_z):
+                                memref.StoreOp(arith.MulFOp(memref.LoadOp(buf, [idx_g]).result, fa_v).result, buf, [idx_g])
+                            for buf in (drb_x, drb_y, drb_z):
+                                memref.StoreOp(arith.MulFOp(memref.LoadOp(buf, [idx_g]).result, fb_v).result, buf, [idx_g])
+
+                        emit_if(is_ok, [], _scale_dr)
+                        return [arith.OrIOp(ae, arith.ExtSIOp(i32(), eb).result).result]
+
+                    return emit_for(c0, c64, c1, [any_e], _merge)
+
+                def _all_edge():
+                    emit_for(c0, c64, c1, [], lambda l: memref.StoreOp(i1_8, edge, [arith.AddIOp(i, l).result]))
+                    return [i1_32]
+
+                return emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, any_ok, i0_32).result, [i32()], _do_tile, _all_edge)
+
+            return emit_if(arith.CmpIOp(arith.CmpIPredicate.eq, any_act, i0_32).result, [i32()], _vac, _act)
+
+        any_e = emit_for(c0, n_vec, c64, [i0_32], _tile)[0]
+        any_e = emit_for(n_vec, n, c1, [any_e], lambda j, _ae: (memref.StoreOp(i1_8, edge, [j]), [i1_32])[1])[0]
+        func.ReturnOp([any_e])
+
+
 def build_xc_libxc_kernels(target: Optional[TargetSpec] = None) -> None:
     is_gpu = target is not None and target.kind == "gpu"
     _emit_xc_lda_c_pw_pol_tile(is_gpu)
@@ -672,6 +1397,8 @@ def build_xc_libxc_kernels(target: Optional[TargetSpec] = None) -> None:
     _emit_xc_gga_x_optb86b_unpol_tile()
     _emit_xc_fused_optb86b_pw92_unpol_tile()
     _emit_xc_fused_optb86b_pw92_pol_tile(is_gpu)
+    if not is_gpu:
+        _emit_cpu_dynamic_libxc_wrappers()
 
 
 BUILDERS: Dict[str, Callable[[], None]] = {"xc_gga_kernels": build_xc_gga_kernels, "xc_libxc_kernels": build_xc_libxc_kernels}

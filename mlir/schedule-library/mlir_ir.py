@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import mlir.ir as ir
-from mlir.dialects import arith, func, linalg, llvm, memref, scf, tensor, vector
+from mlir.dialects import arith, bufferization, func, linalg, llvm, memref, scf, tensor, vector
 
 DYN = ir.ShapedType.get_dynamic_size()
 CONTRACT = arith.FastMathFlags.contract
@@ -498,6 +498,27 @@ def emit_1d_vec_loop(
     emit_for(n_vec, n, c1, [], scalar_body)
 
 
+def subview_1d(buf: ir.Value, offset: ir.Value, size: int, elem: Optional[ir.Type] = None) -> ir.Value:
+    """Zero-copy 1D `memref.subview` of `[size]` elements at dynamic `offset`."""
+    ety = f64() if elem is None else elem
+    res_ty = ir.MemRefType.get([size], ety, ir.StridedLayoutAttr.get(DYN, [1]))
+    return memref.SubViewOp(
+        res_ty, buf, [offset], [], [], [DYN], [size], [1]
+    ).result
+
+
+def to_tensor_restrict(sv: ir.Value, *, writable: bool = False) -> ir.Value:
+    """Wrap a 1D memref/subview as a `restrict` tensor for zero-alloc `tile64` calls."""
+    mty = ir.MemRefType(sv.type)
+    tty = ir.RankedTensorType.get(list(mty.shape), mty.element_type)
+    return bufferization.ToTensorOp(tty, sv, restrict=True, writable=writable).result
+
+
+def materialize_in_dest(t_val: ir.Value, dst_memref: ir.Value) -> None:
+    """Write a tensor result back into a `restrict writable` memref in-place."""
+    bufferization.MaterializeInDestinationOp(None, t_val, dst_memref, restrict=True, writable=True)
+
+
 def emit_if(
     cond: ir.Value,
     res_types: Sequence[ir.Type],
@@ -508,12 +529,12 @@ def emit_if(
     op = scf.IfOp(cond, list(res_types), hasElse=has_else)
     with ir.InsertionPoint(op.then_block):
         val = then_fn()
-        scf.YieldOp([] if val is None else ([val] if isinstance(val, ir.Value) else list(val)))
+        scf.YieldOp([] if (not res_types or val is None) else ([val] if isinstance(val, ir.Value) else list(val)))
     if has_else:
         assert else_fn is not None
         with ir.InsertionPoint(op.else_block):
             val = else_fn()
-            scf.YieldOp([] if val is None else ([val] if isinstance(val, ir.Value) else list(val)))
+            scf.YieldOp([] if (not res_types or val is None) else ([val] if isinstance(val, ir.Value) else list(val)))
     return list(op.results)
 
 
