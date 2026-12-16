@@ -825,9 +825,12 @@ CONTAINS
          NULLIFY (rr_h, sbuf_h, thetas_h)
          k_eff = dispersion_env%r2c_plan%k_eff
          CALL fftw_alloc(rr_h, [MAX(1, k_eff*dispersion_env%r2c_plan%send_total)])
+         IF (.NOT. ASSOCIATED(rr_h)) CPABORT("fftw_alloc failed for vdW rr_h buffer")
          CALL fftw_alloc(sbuf_h, [MAX(1, k_eff*dispersion_env%r2c_plan%recv_total)])
+         IF (.NOT. ASSOCIATED(sbuf_h)) CPABORT("fftw_alloc failed for vdW sbuf_h buffer")
          CALL fftw_alloc(thetas_h, [dispersion_env%r2c_plan%nx, &
                                     dispersion_env%r2c_plan%nray_alloc, dispersion_env%nqs])
+         IF (.NOT. ASSOCIATED(thetas_h)) CPABORT("fftw_alloc failed for vdW thetas_h buffer")
          ALLOCATE (pbuf(0:dispersion_env%r2c_plan%nthreads - 1))
          IF (nx_loc > 0) THEN
             DO tid = 0, dispersion_env%r2c_plan%nthreads - 1
@@ -1695,7 +1698,9 @@ CONTAINS
       IF (nx_loc > 0) THEN
          NULLIFY (r_pl, c_pl)
          CALL fftw_alloc(r_pl, [nz, ny])
+         IF (.NOT. ASSOCIATED(r_pl)) CPABORT("fftw_alloc failed for vdW plan r_pl buffer")
          CALL fftw_alloc(c_pl, [nz_h, ny])
+         IF (.NOT. ASSOCIATED(c_pl)) CPABORT("fftw_alloc failed for vdW plan c_pl buffer")
          r_pl = 0.0_dp
          c_pl = z_zero
          CALL fftw3_create_plan_r2c_2d(plan%plan_r2c_2d, nz, ny, r_pl, c_pl, plan_style)
@@ -1712,7 +1717,11 @@ CONTAINS
          cnt_8 = INT(nx, KIND=int_8)*16_int_8*INT(plan%nthreads, KIND=int_8)
          CPASSERT(cnt_8 <= max_int4)
          CALL fftw_alloc(plan%x_scratch_a, [nx, 16, plan%nthreads])
+         IF (.NOT. ASSOCIATED(plan%x_scratch_a)) &
+            CPABORT("fftw_alloc failed for vdW x_scratch_a buffer")
          CALL fftw_alloc(plan%x_scratch_b, [nx, 16, plan%nthreads])
+         IF (.NOT. ASSOCIATED(plan%x_scratch_b)) &
+            CPABORT("fftw_alloc failed for vdW x_scratch_b buffer")
          plan%x_scratch_a = z_zero
          plan%x_scratch_b = z_zero
          IF (plan%nray_loc >= 16) THEN
@@ -1734,7 +1743,9 @@ CONTAINS
 #else
          NULLIFY (sbuf_tmp, th_tmp)
          CALL fftw_alloc(sbuf_tmp, [plan%pitch_loc, nx])
+         IF (.NOT. ASSOCIATED(sbuf_tmp)) CPABORT("fftw_alloc failed for vdW sbuf_tmp buffer")
          CALL fftw_alloc(th_tmp, [nx, plan%nray_alloc])
+         IF (.NOT. ASSOCIATED(th_tmp)) CPABORT("fftw_alloc failed for vdW th_tmp buffer")
          sbuf_tmp = z_zero
          th_tmp = z_zero
          CALL fft_create_plan_1dm(plan%plan_x_fw, 3, FWFFT, .TRUE., nx, plan%nray_loc, &
@@ -2923,7 +2934,9 @@ CONTAINS
       own_bufs = .NOT. (PRESENT(div_h_ext) .AND. PRESENT(tmp_h_ext))
       IF (own_bufs) THEN
          CALL fftw_alloc(div_h, [nx, plan%nray_alloc])
+         IF (.NOT. ASSOCIATED(div_h)) CPABORT("fftw_alloc failed for vdW div_h buffer")
          CALL fftw_alloc(tmp_h, [nx, plan%nray_alloc])
+         IF (.NOT. ASSOCIATED(tmp_h)) CPABORT("fftw_alloc failed for vdW tmp_h buffer")
       ELSE
          div_h => div_h_ext
          tmp_h => tmp_h_ext
@@ -4293,11 +4306,14 @@ CONTAINS
       IF ((.NOT. ASSOCIATED(plan%ws_rr_h)) .OR. plan%ws_rr_cap < req_rr) THEN
          IF (ASSOCIATED(plan%ws_rr_h)) CALL fftw_dealloc(plan%ws_rr_h)
          CALL fftw_alloc(plan%ws_rr_h, [req_rr])
+         IF (.NOT. ASSOCIATED(plan%ws_rr_h)) CPABORT("fftw_alloc failed for vdW ws_rr_h buffer")
          plan%ws_rr_cap = req_rr
       END IF
       IF ((.NOT. ASSOCIATED(plan%ws_sbuf_h)) .OR. plan%ws_sbuf_cap < req_sbuf) THEN
          IF (ASSOCIATED(plan%ws_sbuf_h)) CALL fftw_dealloc(plan%ws_sbuf_h)
          CALL fftw_alloc(plan%ws_sbuf_h, [req_sbuf])
+         IF (.NOT. ASSOCIATED(plan%ws_sbuf_h)) &
+            CPABORT("fftw_alloc failed for vdW ws_sbuf_h buffer")
          plan%ws_sbuf_cap = req_sbuf
       END IF
 
@@ -4317,6 +4333,8 @@ CONTAINS
          IF ((.NOT. ASSOCIATED(plan%ws_thetas_h)) .OR. plan%ws_nqs /= nqs) THEN
             IF (ASSOCIATED(plan%ws_thetas_h)) CALL fftw_dealloc(plan%ws_thetas_h)
             CALL fftw_alloc(plan%ws_thetas_h, [nx, plan%nray_alloc, nqs])
+            IF (.NOT. ASSOCIATED(plan%ws_thetas_h)) &
+               CPABORT("fftw_alloc failed for vdW ws_thetas_h buffer")
          END IF
       END IF
 

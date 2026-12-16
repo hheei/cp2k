@@ -330,7 +330,10 @@ int cp2k_mlir_ot_sync_hc_to_dbcsr(cp2k_mlir_ot_session_t *session, int ispin,
 
 void cp2k_mlir_ot_eval_p2m_b(int k, const double *evals, double *cosp_b,
                              double *sinp_b) {
-  cp2k::ot::eval_p2m_b_matrices_mlir(k, 0, k, evals, cosp_b, sinp_b);
+  try {
+    cp2k::ot::eval_p2m_b_matrices_mlir(k, 0, k, evals, cosp_b, sinp_b);
+  } catch (...) {
+  }
 }
 
 } // extern "C"

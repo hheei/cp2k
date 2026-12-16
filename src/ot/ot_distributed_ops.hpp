@@ -141,7 +141,7 @@ struct ArnoldiSpectrum {
 };
 
 /* Ring-pipelined 1D row-slab dense matmul: C_loc = A_loc @ B_loc. */
-void ring_dense_matmul(const RowPartition &part, const double *a_loc,
+bool ring_dense_matmul(const RowPartition &part, const double *a_loc,
                        const double *b_loc, double *c_loc,
                        cp2k::hpc::AlignedBuf<double> &ring_buf);
 
@@ -149,7 +149,7 @@ void ring_dense_matmul(const RowPartition &part, const double *a_loc,
 ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc);
 
 /* Symmetrize 1D row-slab dense matrix: X_loc <- 0.5 * (X_loc + X_loc^T). */
-void symmetrize_1d_row_slab(const RowPartition &part, double *x_loc);
+bool symmetrize_1d_row_slab(const RowPartition &part, double *x_loc);
 
 /* Distributed Arnoldi extremal eigenvalue estimator with Ritz residual bounds.
  */
@@ -161,13 +161,13 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
 bool cholesky_invert_1d(const RowPartition &part, double *a_loc, double *x_loc);
 
 /* Import rectangular [N_ao x k] DBCSR local blocks into 1D row-slab dst_loc. */
-void import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
+bool import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
                           const int *row_off, const int *col_off,
                           const int *row_sz, const int *col_sz,
                           const double *const *blk_ptrs, double *dst_loc);
 
 /* Scatter 1D row-slab dense [my_nrows x N_ao] matrix back into DBCSR blocks. */
-void scatter_slab_to_dbcsr_blocks(const RowPartition &part, const double *xl,
+bool scatter_slab_to_dbcsr_blocks(const RowPartition &part, const double *xl,
                                   int x_nblk_loc, const int *x_row_blk,
                                   const int *x_row_off, const int *x_col_off,
                                   const int *x_row_sz, const int *x_col_sz,

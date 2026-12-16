@@ -431,11 +431,11 @@ def _emit_vdw_q0_dyn_wrappers() -> None:
                 dg_m = subview_1d(dg, i, TILE) if with_bw else dg_s
                 bw_m = subview_1d(bin8_bw, i, TILE, elem=i8()) if with_bw else bw_s
                 call_tile64("vdw_q0_tile64", [subview_1d(b, i, TILE) for b in (rho, gx, gy, gz)],
-                            [q_cut, q_min, z_ab, epsr], [sv_q, dr_m, dg_m, e64])
+                            [q_cut, q_min, z_ab, epsr], [sv_q, dr_m, dg_m, e64], empty_outs=True)
                 _repair_tile(i, e64, rho, gx, gy, gz, q_cut, q_min, z_ab, epsr, sv_q, dr_m, dg_m)
                 emit_if(
                     is_nqs20, [],
-                    lambda: call_tile64("vdw_bin8_nqs20_tile64", [subview_1d(q_mesh, c0, NQS), sv_q, dr_m, dg_m], [], [sv_fw, bw_m]),
+                    lambda: call_tile64("vdw_bin8_nqs20_tile64", [subview_1d(q_mesh, c0, NQS), sv_q, dr_m, dg_m], [], [sv_fw, bw_m], empty_outs=True),
                     lambda: emit_for(c0, c64, c1, [], lambda k: (
                         lambda fw_b, bw_b: (memref.StoreOp(fw_b, sv_fw, [k]), memref.StoreOp(bw_b, bw_m, [k])) and None
                     )(*_emit_bin8_point(nqs_idx, q_mesh, memref.LoadOp(sv_q, [k]).result, memref.LoadOp(dr_m, [k]).result, memref.LoadOp(dg_m, [k]).result))),

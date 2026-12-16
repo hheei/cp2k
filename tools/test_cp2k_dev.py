@@ -2077,6 +2077,17 @@ class TestDecoupledWorkspaceAndCacheV2(unittest.TestCase):
             data_dir=self.repo / "data",
         )
         self.assertTrue(cur_on["libraries"]["mlir_enabled"])
+        stale_off_cur_on = enrich_provenance(
+            {},
+            types.SimpleNamespace(
+                cache={"CP2K_USE_MLIR": "OFF", "CP2K_MLIR_TARGET": "x86_avx512"},
+                build_type="Release",
+            ),
+            inp,
+            self.repo,
+            data_dir=self.repo / "data",
+        )
+        self.assertTrue(stale_off_cur_on["libraries"]["mlir_enabled"])
 
         # 4. 6-dimension comparability catches compiler_flags & measurement differences
         base_a = {

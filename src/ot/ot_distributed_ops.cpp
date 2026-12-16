@@ -247,12 +247,16 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
     is_dense = (force_dense != 0) || (dense_elems <= kMaxDenseElems &&
                                       nnz_loc * 100 >= dense_elems * 35);
 
+    int storage_ok = 1;
     if (is_dense) {
       bsr_vals.reset();
       std::vector<BsrRun>().swap(bsr_runs);
       std::vector<int>().swap(row_run_ptr);
-      dense_vals.ensure(std::max<size_t>(dense_elems, 1));
-      std::memset(dense_vals.data(), 0, dense_elems * sizeof(double));
+      if (!dense_vals.ensure(std::max<size_t>(dense_elems, 1))) {
+        storage_ok = 0;
+      } else {
+        std::memset(dense_vals.data(), 0, dense_elems * sizeof(double));
+      }
     } else {
       dense_vals.reset();
       std::vector<std::vector<int>> row_bucket(
@@ -306,7 +310,13 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
         }
       }
       row_run_ptr[part.my_nblks] = static_cast<int>(bsr_runs.size());
-      bsr_vals.ensure(std::max<size_t>(total_bsr_vals, 1));
+      if (!bsr_vals.ensure(std::max<size_t>(total_bsr_vals, 1))) {
+        storage_ok = 0;
+      }
+    }
+    if (!part.mpi.allreduce_land(storage_ok)) {
+      reset();
+      return false;
     }
 
     valid = true;
@@ -320,8 +330,15 @@ bool RowSlabOp::import_dbcsr(const RowPartition &part, int is_sym,
       local_rbuf(cp2k::hpc::MemTag::OtTemp);
   AlignedBuf<double> &sbuf_ref = scratch ? scratch->send_buf : local_sbuf;
   AlignedBuf<double> &rbuf_ref = scratch ? scratch->recv_buf : local_rbuf;
-  sbuf_ref.ensure(std::max<size_t>(total_val_send, 1));
-  rbuf_ref.ensure(std::max<size_t>(total_val_recv, 1));
+  const int buf_ok =
+      (sbuf_ref.ensure(std::max<size_t>(total_val_send, 1)) &&
+       rbuf_ref.ensure(std::max<size_t>(total_val_recv, 1)))
+          ? 1
+          : 0;
+  if (!part.mpi.allreduce_land(buf_ok)) {
+    reset();
+    return false;
+  }
 
   const int nsend = static_cast<int>(send_items.size());
   double *sbuf = sbuf_ref.data();
@@ -432,7 +449,7 @@ void RowSlabOp::multiply(const RowPartition &part, int k, const double *x_full,
   }
 }
 
-void ring_dense_matmul(const RowPartition &part, const double *a_loc,
+bool ring_dense_matmul(const RowPartition &part, const double *a_loc,
                        const double *b_loc, double *c_loc,
                        AlignedBuf<double> &ring_buf) {
   const int P = part.mpi.nprocs;
@@ -457,13 +474,17 @@ void ring_dense_matmul(const RowPartition &part, const double *a_loc,
         }
       }
     }
-    return;
+    return true;
   }
 
   int max_rows = 0;
   for (int r = 0; r < P; ++r)
     max_rows = std::max(max_rows, part.rank_row_count[r]);
-  ring_buf.ensure(static_cast<size_t>(std::max(max_rows, 1)) * N * 2);
+  const int ring_ok =
+      ring_buf.ensure(static_cast<size_t>(std::max(max_rows, 1)) * N * 2) ? 1
+                                                                          : 0;
+  if (!part.mpi.allreduce_land(ring_ok))
+    return false;
   double *cur_b = ring_buf.data();
   double *nxt_b = cur_b + static_cast<size_t>(max_rows) * N;
 
@@ -524,6 +545,7 @@ void ring_dense_matmul(const RowPartition &part, const double *a_loc,
 #endif
     std::swap(cur_b, nxt_b);
   }
+  return true;
 }
 
 ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc) {
@@ -539,13 +561,50 @@ ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc) {
   double max_elem = 0.0;
   double frob2 = 0.0;
 
-#pragma omp parallel if (my_m >= 32)
-  {
-    std::vector<double> col_priv(static_cast<size_t>(N), 0.0);
-    double rmax_priv = 0.0;
-    double emax_priv = 0.0;
-    double f2_priv = 0.0;
+  const int nthr = (my_m >= 32) ? std::max(cp2k::hpc::omp_max_threads(), 1) : 1;
+  AlignedBuf<double> col_priv_all(cp2k::hpc::MemTag::OtTemp);
+  const bool use_par =
+      (nthr > 1) &&
+      col_priv_all.allocate(static_cast<size_t>(nthr) * static_cast<size_t>(N),
+                            /*zero=*/true);
+  if (use_par) {
+#pragma omp parallel num_threads(nthr)
+    {
+      const int tid = cp2k::hpc::omp_thread_num();
+      double *col_priv =
+          col_priv_all.data() + static_cast<size_t>(tid) * static_cast<size_t>(N);
+      double rmax_priv = 0.0;
+      double emax_priv = 0.0;
+      double f2_priv = 0.0;
 #pragma omp for schedule(static)
+      for (int i = 0; i < my_m; ++i) {
+        const int gi = my_r0 + i;
+        const double *row = t_loc + static_cast<size_t>(i) * N;
+        double rsum = 0.0;
+        for (int j = 0; j < N; ++j) {
+          const double e = (gi == j ? 1.0 : 0.0) - row[j];
+          const double ae = std::abs(e);
+          rsum += ae;
+          col_priv[j] += ae;
+          f2_priv += e * e;
+          if (ae > emax_priv)
+            emax_priv = ae;
+        }
+        if (rsum > rmax_priv)
+          rmax_priv = rsum;
+      }
+#pragma omp critical
+      {
+        for (int j = 0; j < N; ++j)
+          col_frob[j] += col_priv[j];
+        frob2 += f2_priv;
+        if (rmax_priv > max_row_sum)
+          max_row_sum = rmax_priv;
+        if (emax_priv > max_elem)
+          max_elem = emax_priv;
+      }
+    }
+  } else {
     for (int i = 0; i < my_m; ++i) {
       const int gi = my_r0 + i;
       const double *row = t_loc + static_cast<size_t>(i) * N;
@@ -554,23 +613,13 @@ ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc) {
         const double e = (gi == j ? 1.0 : 0.0) - row[j];
         const double ae = std::abs(e);
         rsum += ae;
-        col_priv[j] += ae;
-        f2_priv += e * e;
-        if (ae > emax_priv)
-          emax_priv = ae;
+        col_frob[j] += ae;
+        frob2 += e * e;
+        if (ae > max_elem)
+          max_elem = ae;
       }
-      if (rsum > rmax_priv)
-        rmax_priv = rsum;
-    }
-#pragma omp critical
-    {
-      for (int j = 0; j < N; ++j)
-        col_frob[j] += col_priv[j];
-      frob2 += f2_priv;
-      if (rmax_priv > max_row_sum)
-        max_row_sum = rmax_priv;
-      if (emax_priv > max_elem)
-        max_elem = emax_priv;
+      if (rsum > max_row_sum)
+        max_row_sum = rsum;
     }
   }
 
@@ -593,7 +642,7 @@ ResidualNorms residual_norms_1d(const RowPartition &part, const double *t_loc) {
   return out;
 }
 
-void symmetrize_1d_row_slab(const RowPartition &part, double *x_loc) {
+bool symmetrize_1d_row_slab(const RowPartition &part, double *x_loc) {
   const int P = part.mpi.nprocs;
   const int N = part.n_ao;
   const int my_m = part.my_nrows;
@@ -606,7 +655,7 @@ void symmetrize_1d_row_slab(const RowPartition &part, double *x_loc) {
         x_loc[static_cast<size_t>(j) * N + i] = avg;
       }
     }
-    return;
+    return true;
   }
   std::vector<int> scnt(P, 0), sdisp(P, 0), rcnt(P, 0), rdisp(P, 0);
   int tot = 0;
@@ -622,6 +671,8 @@ void symmetrize_1d_row_slab(const RowPartition &part, double *x_loc) {
                           cp2k::hpc::MemTag::OtTemp);
   AlignedBuf<double> rbuf(static_cast<size_t>(std::max(tot, 1)), false,
                           cp2k::hpc::MemTag::OtTemp);
+  if (!part.mpi.allreduce_land((sbuf.data() && rbuf.data()) ? 1 : 0))
+    return false;
   for (int q = 0; q < P; ++q) {
     const int q0 = part.rank_row_disp[q];
     const int qn = part.rank_row_count[q];
@@ -647,6 +698,7 @@ void symmetrize_1d_row_slab(const RowPartition &part, double *x_loc) {
       }
     }
   }
+  return true;
 }
 
 ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
@@ -692,6 +744,9 @@ ArnoldiSpectrum arnoldi_extremal_1d(const RowPartition &part,
                             cp2k::hpc::MemTag::OtTemp);
   AlignedBuf<double> w_loc(static_cast<size_t>(std::max(my_m, 1)), false,
                            cp2k::hpc::MemTag::OtTemp);
+  if (!part.mpi.allreduce_land(
+          (V_loc.data() && v_full.data() && w_loc.data()) ? 1 : 0))
+    return spec;
   std::vector<double> H(static_cast<size_t>(m_max) * m_max, 0.0);
 
   double nrm2 = 0.0;
@@ -919,6 +974,9 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc,
                                 false, cp2k::hpc::MemTag::OtTemp);
   AlignedBuf<double> panel_full(static_cast<size_t>(N) * kNbMax, false,
                                 cp2k::hpc::MemTag::OtTemp);
+  if (!part.mpi.allreduce_land(
+          (Lbb_cm.data() && panel_send.data() && panel_full.data()) ? 1 : 0))
+    return false;
   std::vector<int> ag_cnt(P), ag_disp(P);
 
   /* Phase 1: In-place lower Cholesky A -> L in a_loc. */
@@ -1126,6 +1184,8 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc,
   AlignedBuf<double> part_slab(static_cast<size_t>(std::max(max_rows, 1)) *
                                    static_cast<size_t>(N),
                                false, cp2k::hpc::MemTag::OtTemp);
+  if (!part.mpi.allreduce_land(part_slab.data() ? 1 : 0))
+    return false;
 
   for (int d = 0; d < P; ++d) {
     const int d0 = part.rank_row_disp[d];
@@ -1167,7 +1227,7 @@ bool cholesky_invert_1d(const RowPartition &part, double *a_loc,
   return true;
 }
 
-void import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
+bool import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
                           const int *row_off, const int *col_off,
                           const int *row_sz, const int *col_sz,
                           const double *const *blk_ptrs, double *dst_loc) {
@@ -1190,6 +1250,8 @@ void import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
   std::vector<int> msend(static_cast<size_t>(std::max(tot_ms, 1)));
   AlignedBuf<double> vsend(static_cast<size_t>(std::max(tot_vs, 1)), false,
                            cp2k::hpc::MemTag::OtTemp);
+  if (!part.mpi.allreduce_land(vsend.data() ? 1 : 0))
+    return false;
   std::vector<int> cm = msd, cv = vsd;
   for (int b = 0; b < nblk_loc; ++b) {
     const int dst = part.owner_of_row(row_off[b]);
@@ -1220,6 +1282,8 @@ void import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
   std::vector<int> mrecv(static_cast<size_t>(std::max(tot_mr, 1)));
   AlignedBuf<double> vrecv(static_cast<size_t>(std::max(tot_vr, 1)), false,
                            cp2k::hpc::MemTag::OtTemp);
+  if (!part.mpi.allreduce_land(vrecv.data() ? 1 : 0))
+    return false;
   part.mpi.alltoallv_int(msend.data(), msc.data(), msd.data(), mrecv.data(),
                          mrc.data(), mrd.data());
   part.mpi.alltoallv_double(vsend.data(), vsc.data(), vsd.data(), vrecv.data(),
@@ -1240,9 +1304,10 @@ void import_nk_from_dbcsr(const RowPartition &part, int k, int nblk_loc,
     }
     vp += rs * cs;
   }
+  return true;
 }
 
-void scatter_slab_to_dbcsr_blocks(const RowPartition &part, const double *xl,
+bool scatter_slab_to_dbcsr_blocks(const RowPartition &part, const double *xl,
                                   int x_nblk_loc, const int *x_row_blk,
                                   const int *x_row_off, const int *x_col_off,
                                   const int *x_row_sz, const int *x_col_sz,
@@ -1299,6 +1364,8 @@ void scatter_slab_to_dbcsr_blocks(const RowPartition &part, const double *xl,
                            cp2k::hpc::MemTag::OtTemp);
   AlignedBuf<double> rvals(std::max<size_t>(tot_recv_vals, 1), false,
                            cp2k::hpc::MemTag::OtTemp);
+  if (!part.mpi.allreduce_land((svals.data() && rvals.data()) ? 1 : 0))
+    return false;
   int pos = 0;
   for (int m = 0; m < tot_srv; m += 4) {
     const int ro_loc = srv_meta[m + 0] - part.my_row0;
@@ -1322,6 +1389,7 @@ void scatter_slab_to_dbcsr_blocks(const RowPartition &part, const double *xl,
                 static_cast<size_t>(elems) * sizeof(double));
     rpos += elems;
   }
+  return true;
 }
 
 } // namespace cp2k::ot

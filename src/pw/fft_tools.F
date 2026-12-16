@@ -498,19 +498,25 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(*), INTENT(IN)            :: r
       COMPLEX(KIND=dp), DIMENSION(*), INTENT(INOUT)      :: c
 
+      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
       INTEGER                                            :: it, nt
-      INTEGER(KIND=int_8)                                :: i0, i1
+      INTEGER(KIND=int_8)                                :: i0, i1, pos, seg
 
       IF (n <= 0) RETURN
       nt = 1
 !$    IF (n >= 4096_int_8) THEN
 !$       IF (.NOT. omp_in_parallel()) nt = omp_get_max_threads()
 !$    END IF
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, nt, r, c) PRIVATE(i0, i1) NUM_THREADS(nt) IF(nt > 1)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, nt, r, c) PRIVATE(i0, i1, pos, seg) NUM_THREADS(nt) IF(nt > 1)
       DO it = 0, nt - 1
          i0 = (n*it)/nt + 1
          i1 = (n*(it + 1))/nt
-         IF (i1 >= i0) CALL cp2k_real_to_complex_dp(i1 - i0 + 1, r(i0), c(i0))
+         pos = i0
+         DO WHILE (pos <= i1)
+            seg = MIN(max_chunk, i1 - pos + 1_int_8)
+            CALL cp2k_real_to_complex_dp(seg, r(pos), c(pos))
+            pos = pos + seg
+         END DO
       END DO
 !$OMP END PARALLEL DO
    END SUBROUTINE fft_copy_r2c
@@ -526,19 +532,25 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(*), INTENT(IN)         :: c
       REAL(KIND=dp), DIMENSION(*), INTENT(INOUT)         :: r
 
+      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
       INTEGER                                            :: it, nt
-      INTEGER(KIND=int_8)                                :: i0, i1
+      INTEGER(KIND=int_8)                                :: i0, i1, pos, seg
 
       IF (n <= 0) RETURN
       nt = 1
 !$    IF (n >= 4096_int_8) THEN
 !$       IF (.NOT. omp_in_parallel()) nt = omp_get_max_threads()
 !$    END IF
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, nt, r, c) PRIVATE(i0, i1) NUM_THREADS(nt) IF(nt > 1)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, nt, r, c) PRIVATE(i0, i1, pos, seg) NUM_THREADS(nt) IF(nt > 1)
       DO it = 0, nt - 1
          i0 = (n*it)/nt + 1
          i1 = (n*(it + 1))/nt
-         IF (i1 >= i0) CALL cp2k_complex_to_real_dp(i1 - i0 + 1, c(i0), r(i0))
+         pos = i0
+         DO WHILE (pos <= i1)
+            seg = MIN(max_chunk, i1 - pos + 1_int_8)
+            CALL cp2k_complex_to_real_dp(seg, c(pos), r(pos))
+            pos = pos + seg
+         END DO
       END DO
 !$OMP END PARALLEL DO
    END SUBROUTINE fft_copy_c2r

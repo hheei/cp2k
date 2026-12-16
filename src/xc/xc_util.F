@@ -203,10 +203,11 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: sa, sb
       COMPLEX(KIND=dp), DIMENSION(n), INTENT(OUT)        :: c
 
-      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, tid
+      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
+      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, pos, seg, tid
 
       IF (n <= 0_int_8) RETURN
-!$OMP PARALLEL DEFAULT(NONE) SHARED(n, a, b, sa, sb, c) PRIVATE(tid, nth, chunk, i0, i1)
+!$OMP PARALLEL DEFAULT(NONE) SHARED(n, a, b, sa, sb, c) PRIVATE(tid, nth, chunk, i0, i1, pos, seg)
       tid = 0_int_8
       nth = 1_int_8
 !$    tid = INT(omp_get_thread_num(), KIND=int_8)
@@ -214,10 +215,13 @@ CONTAINS
       chunk = (n + nth - 1_int_8)/nth
       i0 = tid*chunk + 1_int_8
       i1 = MIN(n, i0 + chunk - 1_int_8)
-      IF (i1 >= i0) THEN
-         CALL cp2k_pack_r2c_pair_dp(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
-                                    a(i0), b(i0), sa, sb, c(i0))
-      END IF
+      pos = i0
+      DO WHILE (pos <= i1)
+         seg = MIN(max_chunk, i1 - pos + 1_int_8)
+         CALL cp2k_pack_r2c_pair_dp(INT(seg, KIND=C_INT64_T), &
+                                    a(pos), b(pos), sa, sb, c(pos))
+         pos = pos + seg
+      END DO
 !$OMP END PARALLEL
    END SUBROUTINE xc_pack_r2c_pair
 
@@ -238,11 +242,12 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: sa, sb
       COMPLEX(KIND=dp), DIMENSION(n), INTENT(OUT)        :: c
 
-      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, tid
+      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
+      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, pos, seg, tid
 
       IF (n <= 0_int_8) RETURN
 !$OMP PARALLEL DEFAULT(NONE) SHARED(n, a, b, scale_a, scale_b, sa, sb, c) &
-!$OMP PRIVATE(tid, nth, chunk, i0, i1)
+!$OMP PRIVATE(tid, nth, chunk, i0, i1, pos, seg)
       tid = 0_int_8
       nth = 1_int_8
 !$    tid = INT(omp_get_thread_num(), KIND=int_8)
@@ -250,10 +255,14 @@ CONTAINS
       chunk = (n + nth - 1_int_8)/nth
       i0 = tid*chunk + 1_int_8
       i1 = MIN(n, i0 + chunk - 1_int_8)
-      IF (i1 >= i0) THEN
-         CALL cp2k_pack_r2c_pair_scaled_dp(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
-                                           a(i0), b(i0), scale_a(i0), scale_b(i0), sa, sb, c(i0))
-      END IF
+      pos = i0
+      DO WHILE (pos <= i1)
+         seg = MIN(max_chunk, i1 - pos + 1_int_8)
+         CALL cp2k_pack_r2c_pair_scaled_dp(INT(seg, KIND=C_INT64_T), &
+                                           a(pos), b(pos), scale_a(pos), scale_b(pos), &
+                                           sa, sb, c(pos))
+         pos = pos + seg
+      END DO
 !$OMP END PARALLEL
    END SUBROUTINE xc_pack_r2c_pair_scaled
 
@@ -271,12 +280,13 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(n), INTENT(INOUT)         :: a, b
       LOGICAL, INTENT(IN)                                :: add_mode
 
+      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
       INTEGER(KIND=C_INT)                                :: imode
-      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, tid
+      INTEGER(KIND=int_8)                                :: chunk, i0, i1, nth, pos, seg, tid
 
       IF (n <= 0_int_8) RETURN
       imode = MERGE(1_C_INT, 0_C_INT, add_mode)
-!$OMP PARALLEL DEFAULT(NONE) SHARED(n, c, a, b, imode) PRIVATE(tid, nth, chunk, i0, i1)
+!$OMP PARALLEL DEFAULT(NONE) SHARED(n, c, a, b, imode) PRIVATE(tid, nth, chunk, i0, i1, pos, seg)
       tid = 0_int_8
       nth = 1_int_8
 !$    tid = INT(omp_get_thread_num(), KIND=int_8)
@@ -284,10 +294,13 @@ CONTAINS
       chunk = (n + nth - 1_int_8)/nth
       i0 = tid*chunk + 1_int_8
       i1 = MIN(n, i0 + chunk - 1_int_8)
-      IF (i1 >= i0) THEN
-         CALL cp2k_unpack_c2r_pair_dp(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
-                                      c(i0), a(i0), b(i0), imode)
-      END IF
+      pos = i0
+      DO WHILE (pos <= i1)
+         seg = MIN(max_chunk, i1 - pos + 1_int_8)
+         CALL cp2k_unpack_c2r_pair_dp(INT(seg, KIND=C_INT64_T), &
+                                      c(pos), a(pos), b(pos), imode)
+         pos = pos + seg
+      END DO
 !$OMP END PARALLEL
    END SUBROUTINE xc_unpack_c2r_pair
 
@@ -306,14 +319,15 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(ng), INTENT(INOUT)     :: z_out
       LOGICAL, INTENT(IN)                                :: accum
 
+      INTEGER(KIND=int_8), PARAMETER                     :: max_chunk = 268435456_int_8
       INTEGER(KIND=C_INT)                                :: iaccum
-      INTEGER(KIND=int_8)                                :: chunk, i0, i1, ng8, nth, tid
+      INTEGER(KIND=int_8)                                :: chunk, i0, i1, ng8, nth, pos, seg, tid
 
       IF (ng <= 0) RETURN
       ng8 = INT(ng, KIND=int_8)
       iaccum = MERGE(1_C_INT, 0_C_INT, accum)
 !$OMP PARALLEL DEFAULT(NONE) SHARED(ng8, g_nyq_dir, z_in, z_out, iaccum) &
-!$OMP PRIVATE(tid, nth, chunk, i0, i1)
+!$OMP PRIVATE(tid, nth, chunk, i0, i1, pos, seg)
       tid = 0_int_8
       nth = 1_int_8
 !$    tid = INT(omp_get_thread_num(), KIND=int_8)
@@ -321,10 +335,13 @@ CONTAINS
       chunk = (ng8 + nth - 1_int_8)/nth
       i0 = tid*chunk + 1_int_8
       i1 = MIN(ng8, i0 + chunk - 1_int_8)
-      IF (i1 >= i0) THEN
-         CALL cp2k_ig_mul_ortho_dp(INT(i1 - i0 + 1_int_8, KIND=C_INT64_T), &
-                                   g_nyq_dir(i0), z_in(i0), z_out(i0), iaccum)
-      END IF
+      pos = i0
+      DO WHILE (pos <= i1)
+         seg = MIN(max_chunk, i1 - pos + 1_int_8)
+         CALL cp2k_ig_mul_ortho_dp(INT(seg, KIND=C_INT64_T), &
+                                   g_nyq_dir(pos), z_in(pos), z_out(pos), iaccum)
+         pos = pos + seg
+      END DO
 !$OMP END PARALLEL
    END SUBROUTINE xc_ig_mul_ortho_cached
 

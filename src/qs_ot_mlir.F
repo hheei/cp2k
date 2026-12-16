@@ -1018,7 +1018,9 @@ CONTAINS
 
       CALL timeset("ot_mlir_compute_dm", handle)
       CALL extract_dbcsr_blocks(density_matrix, blks, ok)
-      IF (ok) THEN
+      en_int = MERGE(1, 0, ok)
+      CALL mp_comm%min(en_int)
+      IF (en_int == 1) THEN
          unif_c = MERGE(1_C_INT, 0_C_INT, &
                         mo_set%uniform_occupation .AND. (mo_set%homo == mo_set%nmo))
          res = cp2k_mlir_ot_compute_dm(qs_ot_env(1)%mlir_ot_session, INT(ispin - 1, C_INT), &

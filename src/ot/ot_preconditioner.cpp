@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <new>
 
 void cp2k_mlir_ot_precond::apply(int k, const double *x_loc, double *x_full_buf,
                                  const std::vector<int> &rcounts,
@@ -167,13 +169,14 @@ int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
     return 0;
   }
   auto *pc = *handle;
+  std::unique_ptr<cp2k_mlir_ot_precond> new_pc;
   if (!pc || pc->part.n_ao != n_ao || pc->part.n_blk_rows != n_blk_rows) {
-    delete pc;
-    pc = new cp2k_mlir_ot_precond();
-    pc->part.init(f_comm, n_blk_rows, row_blk_size, n_ao);
-    *handle = pc;
+    new_pc.reset(new (std::nothrow) cp2k_mlir_ot_precond());
+    if (!new_pc)
+      return 0;
+    new_pc->part.init(f_comm, n_blk_rows, row_blk_size, n_ao);
+    pc = new_pc.get();
   }
-  pc->kind = kind;
   if (!pc->op_main.import_dbcsr(pc->part, is_sym, 0, 0, nblk_loc, row_blk,
                                 col_blk, row_off, col_off, row_sz, col_sz,
                                 blk_ptrs, nullptr, /*keep_plan=*/false)) {
@@ -194,6 +197,11 @@ int precond_import(cp2k_mlir_ot_precond_t **handle, int f_comm, int kind,
     pc->op_trans.reset();
     std::vector<double>().swap(pc->full_evals);
     std::vector<double>().swap(pc->occ_evals);
+  }
+  pc->kind = kind;
+  if (new_pc) {
+    delete *handle;
+    *handle = new_pc.release();
   }
   return 1;
 }
@@ -216,7 +224,9 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
   part.init(f_comm, n_blk_rows, row_blk_size, n_ao);
   const size_t loc_elems =
       static_cast<size_t>(part.my_nrows) * static_cast<size_t>(n_ao);
-  if (loc_elems > 32ULL * 1024ULL * 1024ULL)
+  const int elig_ok =
+      part.mpi.allreduce_land(loc_elems <= 32ULL * 1024ULL * 1024ULL ? 1 : 0);
+  if (!elig_ok)
     return 0;
 
   RowSlabOp A_op;
@@ -238,8 +248,9 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
 
   const int has_guess = (use_cached_pc || (use_guess && any_x_blk)) ? 1 : 0;
   const double tol = std::max(norm_convergence, 1e-13);
-  const DistInversionCost cost_model(n_ao, part.mpi.nprocs,
-                                     cp2k::hpc::omp_max_threads());
+  int cost_threads = cp2k::hpc::omp_max_threads();
+  part.mpi.bcast_int(&cost_threads, 1);
+  const DistInversionCost cost_model(n_ao, part.mpi.nprocs, cost_threads);
 
   AlignedBuf<double> X_loc(cp2k::hpc::MemTag::OtTemp);
   bool used_cholesky = false;
@@ -249,7 +260,10 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
     /* Cold start: exact 1D distributed Cholesky avoids Arnoldi + multi-step
      * ring GEMMs and stays within 3 slabs of peak memory with ~1e-15 accuracy.
      */
-    X_loc.allocate(std::max<size_t>(loc_elems, 1), /*zero=*/false);
+    const int x_ok =
+        X_loc.allocate(std::max<size_t>(loc_elems, 1), /*zero=*/false) ? 1 : 0;
+    if (!part.mpi.allreduce_land(x_ok))
+      return 0;
     converged = cholesky_invert_1d(part, A_op.dense_vals.data(), X_loc.data());
     used_cholesky = converged;
     if (converged && cp2k::hpc::diag_enabled()) {
@@ -259,6 +273,14 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
     if (!converged)
       return 0;
   } else {
+    AlignedBuf<double> T_loc(std::max<size_t>(loc_elems, 1), false,
+                             cp2k::hpc::MemTag::OtTemp);
+    AlignedBuf<double> tmp2_loc(std::max<size_t>(loc_elems, 1), false,
+                                cp2k::hpc::MemTag::OtTemp);
+    AlignedBuf<double> ring_buf(cp2k::hpc::MemTag::OtTemp);
+    if (!part.mpi.allreduce_land((T_loc.data() && tmp2_loc.data()) ? 1 : 0))
+      return 0;
+
     if (use_cached_pc) {
       X_loc = std::move(pc->op_main.dense_vals);
       pc->op_main.valid = false;
@@ -274,14 +296,9 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
       X_loc = std::move(X_imp.dense_vals);
     }
 
-    AlignedBuf<double> T_loc(std::max<size_t>(loc_elems, 1), false,
-                             cp2k::hpc::MemTag::OtTemp);
-    AlignedBuf<double> tmp2_loc(std::max<size_t>(loc_elems, 1), false,
-                                cp2k::hpc::MemTag::OtTemp);
-    AlignedBuf<double> ring_buf(cp2k::hpc::MemTag::OtTemp);
-
-    ring_dense_matmul(part, X_loc.data(), A_op.dense_vals.data(), T_loc.data(),
-                      ring_buf);
+    if (!ring_dense_matmul(part, X_loc.data(), A_op.dense_vals.data(),
+                           T_loc.data(), ring_buf))
+      return 0;
     ResidualNorms res = residual_norms_1d(part, T_loc.data());
 
     enum class InvAlg { kDone, kSchulz2, kSchulz3, kCholesky };
@@ -351,13 +368,22 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
       }
     }
 
+    int alg_cfg[3] = {static_cast<int>(alg), use_pan_reif ? 1 : 0,
+                      converged ? 1 : 0};
+    part.mpi.bcast_int(alg_cfg, 3);
+    alg = static_cast<InvAlg>(alg_cfg[0]);
+    use_pan_reif = (alg_cfg[1] != 0);
+    converged = (alg_cfg[2] != 0);
+    part.mpi.bcast_double(&tracked_min, 1);
+
     if (alg == InvAlg::kSchulz2) {
       double prev_frob = res.frob;
       const double div_floor = std::sqrt(static_cast<double>(n_ao));
       for (int iter = 0; iter < 30; ++iter) {
         const double cur_ub = res.cert_spectral_ub;
-        ring_dense_matmul(part, T_loc.data(), X_loc.data(), tmp2_loc.data(),
-                          ring_buf);
+        if (!ring_dense_matmul(part, T_loc.data(), X_loc.data(),
+                               tmp2_loc.data(), ring_buf))
+          return 0;
         mlir_axpy(loc_elems, 2.0, X_loc.data(), -1.0, tmp2_loc.data());
 
         /* Algebraic submultiplicativity certification for single-step loose
@@ -384,8 +410,9 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
           }
         }
 
-        ring_dense_matmul(part, X_loc.data(), A_op.dense_vals.data(),
-                          T_loc.data(), ring_buf);
+        if (!ring_dense_matmul(part, X_loc.data(), A_op.dense_vals.data(),
+                               T_loc.data(), ring_buf))
+          return 0;
         prev_frob = res.frob;
         res = residual_norms_1d(part, T_loc.data());
         if (!std::isfinite(res.frob) ||
@@ -412,7 +439,8 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
             row[j] = (gi == j ? 1.0 : 0.0) - row[j];
         }
         /* tmp2 = R^2; tmp2 += R + I */
-        ring_dense_matmul(part, rl, rl, tmp2_loc.data(), ring_buf);
+        if (!ring_dense_matmul(part, rl, rl, tmp2_loc.data(), ring_buf))
+          return 0;
         double *p3 = tmp2_loc.data();
 #pragma omp parallel for schedule(static) if (part.my_nrows >= 32)
         for (int i = 0; i < part.my_nrows; ++i) {
@@ -425,11 +453,13 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
         }
         /* X_new = (I + R + R^2) * X -> write into T_loc, then swap into X_loc
          */
-        ring_dense_matmul(part, p3, X_loc.data(), T_loc.data(), ring_buf);
+        if (!ring_dense_matmul(part, p3, X_loc.data(), T_loc.data(), ring_buf))
+          return 0;
         std::swap(X_loc, T_loc);
 
-        ring_dense_matmul(part, X_loc.data(), A_op.dense_vals.data(),
-                          T_loc.data(), ring_buf);
+        if (!ring_dense_matmul(part, X_loc.data(), A_op.dense_vals.data(),
+                               T_loc.data(), ring_buf))
+          return 0;
         prev_frob = res.frob;
         res = residual_norms_1d(part, T_loc.data());
         if (!std::isfinite(res.frob) ||
@@ -470,14 +500,27 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
 
   A_op.reset();
   if (!used_cholesky) {
-    symmetrize_1d_row_slab(part, X_loc.data());
+    if (!symmetrize_1d_row_slab(part, X_loc.data()))
+      return 0;
   }
 
-  if (!pc || pc->part.n_ao != n_ao || pc->part.n_blk_rows != n_blk_rows) {
-    delete pc;
-    pc = new cp2k_mlir_ot_precond();
-    pc->part = part;
-    *handle = pc;
+  std::unique_ptr<cp2k_mlir_ot_precond> new_pc;
+  const bool need_new =
+      (!pc || pc->part.n_ao != n_ao || pc->part.n_blk_rows != n_blk_rows);
+  if (need_new) {
+    new_pc.reset(new (std::nothrow) cp2k_mlir_ot_precond());
+  }
+  if (!part.mpi.allreduce_land((!need_new || new_pc != nullptr) ? 1 : 0))
+    return 0;
+  if (new_pc) {
+    new_pc->part = part;
+    pc = new_pc.get();
+  }
+  if (any_x_blk) {
+    if (!scatter_slab_to_dbcsr_blocks(part, X_loc.data(), x_nblk_loc,
+                                      x_row_blk, x_row_off, x_col_off,
+                                      x_row_sz, x_col_sz, x_blk_ptrs))
+      return 0;
   }
   pc->kind = CP2K_MLIR_OT_PRECOND_SINGLE;
   pc->op_trans.reset();
@@ -488,11 +531,9 @@ int hotelling_update(cp2k_mlir_ot_precond_t **handle, int f_comm,
   pc->op_main.is_dense = true;
   X_loc.set_tag(cp2k::hpc::MemTag::OtPersistent);
   pc->op_main.dense_vals = std::move(X_loc);
-
-  if (any_x_blk) {
-    scatter_slab_to_dbcsr_blocks(part, pc->op_main.dense_vals.data(),
-                                 x_nblk_loc, x_row_blk, x_row_off, x_col_off,
-                                 x_row_sz, x_col_sz, x_blk_ptrs);
+  if (new_pc) {
+    delete *handle;
+    *handle = new_pc.release();
   }
   return 1;
 }

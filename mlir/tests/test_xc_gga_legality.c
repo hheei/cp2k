@@ -1079,10 +1079,11 @@ static void test_xc_vdw_fuse_kernels(void) {
     fprintf(stderr, "FAIL [xc_vdw_fuse]: max_rel=%.3e > 1e-14\n", max_err);
     exit(1);
   }
-  /* Verify Inf/NaN in xc_fused_optb86b_pw92_pol_dyn raises zero FE_INVALID. */
+  /* Verify Inf/NaN in xc_fused_optb86b_pw92_pol_dyn raises zero FE_INVALID
+   * for both want_tot=0 and want_tot=1 (including opposite-sign (+Inf,-Inf)). */
   {
     double ra[64], rb[64], ax[64], ay[64], az[64], bx[64], by[64], bz[64];
-    double vxa[64], vxb[64], e0[64];
+    double vxa[64], vxb[64], e0[64], tot_x[64], tot_y[64], tot_z[64];
     int8_t edge[64];
     for (int i = 0; i < 64; ++i) {
       ra[i] = rb[i] = 0.0;
@@ -1091,17 +1092,22 @@ static void test_xc_vdw_fuse_kernels(void) {
     ra[0] = INFINITY;
     rb[1] = -INFINITY;
     ax[2] = INFINITY;
+    bx[2] = -INFINITY;
     bx[3] = NAN;
-    feclearexcept(FE_ALL_EXCEPT);
-    int32_t any_e = xc_fused_optb86b_pw92_pol_dyn(
-        64, 1e-10, 1e-10, ra, rb, ax, ay, az, bx, by, bz, vxa, vxb, 0, NULL,
-        NULL, NULL, e0, edge);
-    int inv = fetestexcept(FE_INVALID);
-    if (inv != 0 || any_e == 0 || !edge[0] || !edge[1] || !edge[2] || !edge[3]) {
-      fprintf(stderr,
-              "FAIL [xc_fused_pol FE_INVALID]: inv=%d any_e=%d edges=%d%d%d%d\n",
-              inv, any_e, edge[0], edge[1], edge[2], edge[3]);
-      exit(1);
+    for (int wt = 0; wt <= 1; ++wt) {
+      feclearexcept(FE_ALL_EXCEPT);
+      int32_t any_e = xc_fused_optb86b_pw92_pol_dyn(
+          64, 1e-10, 1e-10, ra, rb, ax, ay, az, bx, by, bz, vxa, vxb, wt,
+          wt ? tot_x : NULL, wt ? tot_y : NULL, wt ? tot_z : NULL, e0, edge);
+      int inv = fetestexcept(FE_INVALID);
+      if (inv != 0 || any_e == 0 || !edge[0] || !edge[1] || !edge[2] ||
+          !edge[3]) {
+        fprintf(stderr,
+                "FAIL [xc_fused_pol FE_INVALID wt=%d]: inv=%d any_e=%d "
+                "edges=%d%d%d%d\n",
+                wt, inv, any_e, edge[0], edge[1], edge[2], edge[3]);
+        exit(1);
+      }
     }
   }
   printf("PASS XC-vdW fused flux MLIR kernels (%d sizes, max_rel=%.3e)\n", ns,

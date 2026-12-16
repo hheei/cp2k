@@ -93,6 +93,9 @@ CONTAINS
          mlir_handled = .FALSE.
          IF (PRESENT(scaling_factor) .AND. ot_mlir_session_is_active(qs_ot_env(1))) THEN
             CALL ot_mlir_compute_derivative(qs_ot_env, matrix_hc, scaling_factor, mlir_handled)
+            IF (.NOT. mlir_handled) THEN
+               CPABORT("Active MLIR OT resident session failed in ot_mlir_compute_derivative")
+            END IF
          END IF
          IF (.NOT. mlir_handled) THEN
          qs_ot_env(1)%gradient = 0.0_dp
@@ -255,8 +258,11 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-      CALL ot_mlir_take_step(qs_ot_env, ds, mlir_handled)
-      IF (mlir_handled) THEN
+      IF (ot_mlir_session_is_active(qs_ot_env(1))) THEN
+         CALL ot_mlir_take_step(qs_ot_env, ds, mlir_handled)
+         IF (.NOT. mlir_handled) THEN
+            CPABORT("Active MLIR OT resident session failed in ot_mlir_take_step")
+         END IF
          CALL timestop(handle)
          RETURN
       END IF
@@ -688,8 +694,11 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-      CALL ot_mlir_sd_direction(qs_ot_env, mlir_handled)
-      IF (mlir_handled) THEN
+      IF (ot_mlir_session_is_active(qs_ot_env(1))) THEN
+         CALL ot_mlir_sd_direction(qs_ot_env, mlir_handled)
+         IF (.NOT. mlir_handled) THEN
+            CPABORT("Active MLIR OT resident session failed in ot_mlir_sd_direction")
+         END IF
          CALL timestop(handle)
          RETURN
       END IF
@@ -812,8 +821,11 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-      CALL ot_mlir_cg_direction(qs_ot_env, mlir_handled)
-      IF (mlir_handled) THEN
+      IF (ot_mlir_session_is_active(qs_ot_env(1))) THEN
+         CALL ot_mlir_cg_direction(qs_ot_env, mlir_handled)
+         IF (.NOT. mlir_handled) THEN
+            CPABORT("Active MLIR OT resident session failed in ot_mlir_cg_direction")
+         END IF
          CALL timestop(handle)
          RETURN
       END IF
@@ -1002,8 +1014,11 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-      CALL ot_mlir_diis_step(qs_ot_env, mlir_handled)
-      IF (mlir_handled) THEN
+      IF (ot_mlir_session_is_active(qs_ot_env(1))) THEN
+         CALL ot_mlir_diis_step(qs_ot_env, mlir_handled)
+         IF (.NOT. mlir_handled) THEN
+            CPABORT("Active MLIR OT resident session failed in ot_mlir_diis_step")
+         END IF
          CALL timestop(handle)
          RETURN
       END IF

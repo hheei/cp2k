@@ -344,11 +344,11 @@ def enrich_provenance(
     fc = cache.get("CMAKE_Fortran_COMPILER")
 
     raw_use_mlir = (cache.get("CP2K_USE_MLIR") or "").strip().upper()
-    if raw_use_mlir in ("OFF", "FALSE", "0", "NO"):
+    if bool(cache.get("CP2K_MLIR_TARGET") or cache.get("CP2K_MLIR_OPT")):
+        mlir_enabled = True
+    elif raw_use_mlir in ("OFF", "FALSE", "0", "NO"):
         mlir_enabled = False
-    elif raw_use_mlir in ("ON", "TRUE", "1", "YES") or bool(
-        cache.get("CP2K_MLIR_TARGET") or cache.get("CP2K_MLIR_OPT")
-    ):
+    elif raw_use_mlir in ("ON", "TRUE", "1", "YES"):
         mlir_enabled = True
     else:
         mlir_enabled = False

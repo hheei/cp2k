@@ -981,11 +981,16 @@ def _emit_cpu_dynamic_libxc_wrappers() -> None:
         c0, c1, i0_8, z0, f1, f_eps = c_index(0), c_index(1), c_int(0, i8()), c_f64(0.0), c_f64(1.0), c_f64(2.220446049250313e-12)
         exp_mask = c_int(0x7FF0000000000000, i64())
         f_rlo, f_rhi, f_slo, f_shi, f_b = c_f64(1e-15), c_f64(1e50), c_f64(1e-38), c_f64(1e60), c_f64(1e-2)
-        emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, want_tot, c_int(0, i32())).result, [], lambda: emit_for(c0, n, c1, [], lambda j: (
-            memref.StoreOp(arith.AddFOp(memref.LoadOp(dra_x, [j]).result, memref.LoadOp(drb_x, [j]).result).result, tot_x, [j]),
-            memref.StoreOp(arith.AddFOp(memref.LoadOp(dra_y, [j]).result, memref.LoadOp(drb_y, [j]).result).result, tot_y, [j]),
-            memref.StoreOp(arith.AddFOp(memref.LoadOp(dra_z, [j]).result, memref.LoadOp(drb_z, [j]).result).result, tot_z, [j]),
-        ) and None))
+        def _safe_tot_grad(j):
+            for ga, gb, dst in ((dra_x, drb_x, tot_x), (dra_y, drb_y, tot_y), (dra_z, drb_z, tot_z)):
+                av, bv = memref.LoadOp(ga, [j]).result, memref.LoadOp(gb, [j]).result
+                fin_g = arith.AndIOp(_is_finite(av, exp_mask), _is_finite(bv, exp_mask)).result
+                memref.StoreOp(
+                    arith.AddFOp(arith.SelectOp(fin_g, av, z0).result, arith.SelectOp(fin_g, bv, z0).result).result,
+                    dst,
+                    [j],
+                )
+        emit_if(arith.CmpIOp(arith.CmpIPredicate.ne, want_tot, c_int(0, i32())).result, [], lambda: emit_for(c0, n, c1, [], _safe_tot_grad))
         ra_s, rb_s, saa_s, sbb_s, nda_s, ndb_s, fa_b, fb_b = [memref.AllocaOp(m64, [], []).result for _ in range(8)]
         e64 = memref.AllocaOp(m64_i8, [], []).result
         def _scan(g, l):

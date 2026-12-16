@@ -262,8 +262,9 @@ int32_t cp2k_mlir_vdw_energy_half(int64_t nx, int64_t ny, int64_t nz,
                                   int32_t energy_only, const double *kernel,
                                   const double *d2phi_dk2, double *thetas_h_ri,
                                   double *e_acc_out) {
-  if (nqs != kPilotNqs || nr_points < 1 || nx <= 0 || ny <= 0 || nz <= 0 ||
-      nz_h <= 0 || nray_alloc < nray_loc)
+  constexpr int64_t kMaxKtabPacked = 65536;
+  if (nqs != kPilotNqs || nr_points < 1 || nr_points >= kMaxKtabPacked ||
+      nx <= 0 || ny <= 0 || nz <= 0 || nz_h <= 0 || nray_alloc < nray_loc)
     return 1;
   if (nray_loc <= 0) {
     *e_acc_out = 0.0;

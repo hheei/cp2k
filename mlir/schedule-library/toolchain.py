@@ -103,14 +103,22 @@ def resolve_target_and_mcpu(target: str, mcpu: Optional[str]) -> Tuple[str, Opti
     if eff_target not in PORTABLE_TARGET_MCPU:
         raise ValueError(f"Unknown MLIR target '{eff_target}'")
 
+    arch = platform.machine().lower()
+    is_x86 = arch in ("x86_64", "amd64")
+    is_arm64 = arch in ("aarch64", "arm64")
+    if eff_target == "arm_sve" and sys.platform == "linux" and is_arm64:
+        vl_bytes = _detect_sve_vl_bytes()
+        if vl_bytes < 32:
+            raise RuntimeError(
+                f"Target 'arm_sve' requires >=256-bit SVE (32 bytes), "
+                f"but host SVE vector length is {vl_bytes} bytes; use CP2K_MLIR_TARGET=aarch64_neon."
+            )
+
     raw_mcpu = (mcpu or "").strip()
     if raw_mcpu in ("", "auto", "portable", "default"):
         return eff_target, None
 
     if raw_mcpu == "native":
-        arch = platform.machine().lower()
-        is_x86 = arch in ("x86_64", "amd64")
-        is_arm64 = arch in ("aarch64", "arm64")
         if (eff_target.startswith("x86_") and not is_x86) or (
             eff_target in ("arm_sve", "aarch64_neon") and not is_arm64
         ):
@@ -118,13 +126,6 @@ def resolve_target_and_mcpu(target: str, mcpu: Optional[str]) -> Tuple[str, Opti
                 f"Cannot use --mcpu=native when cross-compiling for {eff_target} on {arch}; "
                 "leave CP2K_MLIR_MCPU empty for portable ISA or specify an explicit target CPU."
             )
-        if eff_target == "arm_sve" and sys.platform == "linux" and is_arm64:
-            vl_bytes = _detect_sve_vl_bytes()
-            if vl_bytes < 32:
-                raise RuntimeError(
-                    f"Target 'arm_sve' with --mcpu=native requires >=256-bit SVE (32 bytes), "
-                    f"but host SVE vector length is {vl_bytes} bytes; use CP2K_MLIR_TARGET=aarch64_neon."
-                )
         return eff_target, "native"
 
     return eff_target, raw_mcpu
