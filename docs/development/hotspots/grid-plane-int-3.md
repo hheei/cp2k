@@ -1,12 +1,12 @@
 # Grid integration: `plane_int_entry<3>`
 
 **Keep the original reduction.** Four-way packing preserved its addition
-tree but did not consistently improve performance. On C2 the masked tail
-had the most estimated L1 misses per vector load while the main loop
-accounted for the largest share of sampled misses; beyond L2, both tail
-paths trigger ~1.7× more `L2_MISS` per vector load than `main` (`8wide`
-leads `L3_MISS`), while the kernel's share of user misses drops from
-8.62% (L1) to 3.47% (L2) and 1.28% (L3) (stalls unmeasured).
+tree but did not consistently improve performance. On C2 `plane_int_entry<3>`,
+tail loads miss L1/L2 more often per vector load than `main`, yet `97.7%` of
+sampled long-latency `grid` loads (`ldlat=20`, observed `weight >= 24`) resolve
+in `L2 hit` (`42.95%`), `LFB hit` (`33.61%`), or `L1 hit` (`21.16%`), with only
+`10` `L3 hit` (`2.07%`) and `1` `Local RAM` (`0.21%`) samples (`insufficient` for
+DRAM attribution; `weight` is load age, not core stall time).
 
 The [integrate specialization](../../../src/grid/cpu/grid_cpu_factorized_kernels.hpp#L519-L620)
 uses 16 independent `vec8_hsum` reductions. It is reached through
@@ -285,3 +285,58 @@ however, `plane_int_entry<3>`'s miss share drops from `8.62%` (L1) to `3.47%`
 (L2) and `1.28%` (L3), and without stall/fill-buffer attribution (not measured
 here) retired miss counts do not establish how much of the kernel's `2.75%`
 user cycles stem from L2/DRAM stalls vs. L1/L2 hit or execution latency.
+
+## Long-latency grid load sources: PEBS mem-loads data_src and weight (C2-64)
+
+**Question:** For long-latency `grid` loads in C2 `plane_int_entry<3>`, is the
+resolved `data_src` dominated by L2, L3, DRAM, or something else, and what are
+their `weight` distributions?
+
+**Prior data check, PMU probe and capture method:** Prior `pebs-c2` and `pebs-l2`
+captures recorded `sample_type: IP|TID|TIME|ID` (no `DATA_SRC` or `WEIGHT`). A
+single-core `comput26` probe inside job `956744` verified that Ice Lake (`model 106`,
+`pmu=icelake`, `max_precise=3`) supports `perf record -d -W -e cpu/mem-loads,ldlat=.../uppp`
+(`event=0xcd,umask=0x1`, `sample_type: IP|TID|TIME|ADDR|DATA_SRC|WEIGHT`) without
+needing a separate auxiliary event. Captured **one** fixed 30-OT `2×32` C2
+contract run (`runs/C2-haffinity-mem-2-64-32x1-rs881`, `libcp2k.so.2026.2.1`
+SHA-256 `a0f2817a...`, `case.inp` SHA-256 `d94ca0ed...`) on ranks `0, 31, 32, 63`
+(`h-affinity/pebs-mem/perf.C2.mem.r{0,31,32,63}.data`):
+
+* Threshold & period: `cpu/mem-loads,ldlat=20,period=20011/uppp` (`config1 = 0x17`,
+  minimum observed hardware `weight = 24` cycles); `# Total Lost Samples: 0`,
+  `throttle_events = 0`, matching `libcp2k.so.2026.2.1` `MMAP2` on all 4 ranks.
+* *Workload & numeric parity:* `CP2K` wall `44.142–44.145 s`, `grid_integrate_task_list`
+  `4.051–4.666 s`, `Grid integrate 100.0% accel (3904998/3905380)`,
+  `ENERGY -1147.091367848349364` Ha (`|ΔE| = 2.274e-13` Ha vs. baseline `slab-full-a`,
+  `max OT |ΔE| = 0.000e+00`, `max |ΔF|` across 603 components `1.000e-11` a.u.).
+* IP & denominator pairing: reused the 16 `grid_load` IPs and direct `grid_vloads`
+  / effective lane counts from `C2-haffinity-intcount`.
+
+**Observations (pooled `{0,31,32,63}`, conditioned on `ldlat=20`, observed `weight >= 24`):**
+
+* *Binary-wide vs. `plane_int_entry<3>` totals:*
+  * Binary-wide: `18,412` samples (`r0=4894, r31=4401, r32=4501, r63=4616`, est. `368,442,532`; `weight` `p50=49, p90=302, p99=1332, max=6352, mean=126.7`): `L1 hit` `11,407` (`61.95%`), `LFB hit` `3,869` (`21.01%`), `L2 hit` `2,437` (`13.24%`), `Local RAM` `373` (`2.03%`, plus `1` `Remote RAM` + `4` `Remote Cache`), `L3 hit` `321` (`1.74%`).
+  * `plane_int_entry<3>`: `1,057` samples (`r0=270, r31=291, r32=231, r63=265`, est. `21,151,627`, `5.74%` of user `>=24c` loads; `weight` `min=24, p50=37, p90=60, p99=170, max=414, mean=44.0`). Non-grid loads (`575` samples: `polx`, `[rsp...]`, `row_init`) are `574` `L1 hit` + `1` `LFB hit` (`p50=37, p90=57, max=122`).
+* *16 `grid` load IPs (`482` samples total, `100.00%` `TLB L1 or L2 hit`):*
+  * `L2 hit`: `207` (`42.95%`; `weight min=24, p10=28, p50=33, p90=51, p99=119, max=291, mean=38.7`)
+  * `LFB hit`: `162` (`33.61%`; `weight min=24, p10=30, p50=41, p90=114, p99=276, max=414, mean=60.2`)
+  * `L1 hit`: `102` (`21.16%`; `weight min=24, p10=26, p50=36, p90=51, p99=59, max=79, mean=37.3`)
+  * `L3 hit`: `10` (`2.07%`; `insufficient` per segment; `weight min=102, p50=118, p90=289, max=299, mean=156.7`)
+  * `Local RAM`: `1` (`0.21%`, at `+0x86d` in `mask`, `weight=319`; `insufficient`)
+
+| Segment (`grid` IPs) | Samples (`r0,r31,r32,r63`) | Est. `>=24c` / 100 vloads (lanes) | `weight` `p50 / p90 / max (mean)` | `L2 hit` | `LFB hit` | `L1 hit` | `L3 hit` / `RAM` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `main` (`SUFFICIENT`) | `249` (`61,75,55,58`) | `0.658 ± 0.042` (`0.082`) | `40 / 74 / 414 (51.9)` | `79` (`31.73%`) | `93` (`37.35%`) | `73` (`29.32%`) | `4` (`1.61%`, `insuff.`) / `0` |
+| `8wide` (`SUFFICIENT`) | `78` (`15,20,21,22`) | `0.832 ± 0.094` (`0.104`) | `33 / 110 / 299 (53.7)` | `38` (`48.72%`) | `25` (`32.05%`) | `11` (`14.10%`) | `4` (`5.13%`, `insuff.`) / `0` |
+| `mask` (`SUFFICIENT`) | `155` (`34,50,34,37`) | `1.016 ± 0.082` (`0.259`) | `33 / 52 / 319 (41.0)` | `90` (`58.06%`) | `44` (`28.39%`) | `18` (`11.61%`) | `2` (`1.29%`, `insuff.`) / `1` (`0.65%`, `insuff.`) |
+
+* *Methodological bounds and interpretation:*
+  * Segment totals (`249` `main`, `78` `8wide`, `155` `mask`) are sufficient to show that among `ldlat=20` (`weight >= 24`) `grid` loads, **`L2 hit` (`42.95%`), `LFB hit` (`33.61%`), and `L1 hit` (`21.16%`)** make up `97.72%` of samples (`mask` `58.06%` `L2 hit`, `main` `37.35%` `LFB hit`, `8wide` `48.72%` `L2 hit`). Deep-hierarchy buckets (`10` `L3 hit`, `1` `Local RAM`) are **insufficient** (`<30`) to quantify exact L3/DRAM shares, though `Local RAM` is rare (`0.21%` of `grid` samples vs. `2.03%` binary-wide) and all `482` samples hit L1/L2 TLB.
+  * **Strict limits:** (1) `ldlat=20` samples are conditioned on `weight >= 24` (~`0.77%` of direct `grid` vloads) and must **not** be extrapolated to all loads; (2) PEBS `weight` is dispatch-to-completion load latency (shown by `574/575` non-grid `L1 hit`s reaching `24–122` cycles), **not** core stall/blocking duration or IPC loss; (3) PEBS `mem-loads` samples only one tagged micro-op per `20,011` qualifying loads and excludes hardware-prefetched fills.
+
+**Conclusion:** Long-latency (`ldlat=20`, observed `weight >= 24`) `grid` loads in
+C2 `plane_int_entry<3>` resolve predominantly in **`L2 hit` (`42.95%`), `LFB hit`
+(`33.61%`, line-fill buffers), and `L1 hit` (`21.16%`)**, not DRAM (`1 / 482`
+`Local RAM` sample, `10 / 482` `L3 hit`—both `insufficient` for per-segment
+rates). No further kernel tuning or parameter sweep is warranted on `plane_int_entry<3>`
+without separate stall-cycle evidence.
