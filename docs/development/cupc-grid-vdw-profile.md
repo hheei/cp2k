@@ -76,11 +76,10 @@ sweeps and UKS divergence on both grid sizes.
 
 ## Hirshfeld populations
 
-**Approved for a later production change.** Keep the prototype
-out of the production build during the vdW and grid investigation. Use the
-existing atomic population request to select this calculation. It needs no
-additional runtime switch. The scope is the Hirshfeld population integral;
-retain the constraint weight and force paths and their existing quadrature.
+The [production implementation](cupc-fft-ownership.md#production-exchange)
+now uses the existing atomic population request to select local PW
+integration. Constraint weights and forces retain their RS quadrature.
+The experiment below measured the population change in isolation.
 
 In C2, `cdft_hirshfeld_integrate_atoms` runs 62 times (31 densities ×
 two spins). Of 3.856 s mean rank time, `transfer_pw2rs` accounts for
@@ -367,7 +366,12 @@ were `4.547e-13` Ha in energy, about `1e-11` Ha/bohr in force components
 and `6e-12` electrons in the C2 constraint. These timings exclude the
 separate PW-local Hirshfeld change.
 
-### Scope of a production implementation
+### Original proposal and production decision
+
+The [integrated implementation](cupc-fft-ownership.md#production-exchange)
+supersedes the proposed vdW-only lifetime below. PW and vdW can lease
+different views of the same grid's window. The stride belongs to each
+view; the window belongs to the FFT communicator.
 
 The prototype uses one active plan and allocates the window in addition to
 the ordinary MPI buffers. The UKS forward divergence still needs those

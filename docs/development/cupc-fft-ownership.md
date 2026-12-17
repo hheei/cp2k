@@ -6,6 +6,10 @@ distributed intermediate. A common transport need not dictate the FFTW
 strides, which rank owns a frequency, or the operator applied to that
 frequency.
 
+For the integrated code and acceptance checks, see
+[Production exchange](#production-exchange). The probes below isolate the
+cost of individual changes.
+
 This continues the [single-node vdW experiments](cupc-grid-vdw-profile.md#single-node-shared-planes-for-nonlocal-vdw)
 at `6d29eef`. Separate libraries reused the Release build, 8 MPI × 2
 OpenMP pinning and unchanged 201-atom C2 and Z1 inputs from that study.
@@ -190,3 +194,180 @@ experiments differed by at most `2.274e-13` Ha in final energy and about
    concurrent plans, rebinding, empty partitions and multi-node fallback.
    Check storage with shared-page-aware accounting. The three experiments
    changed different libraries; their speedups cannot be added.
+
+## Production exchange
+
+Phase 0 keeps the six DCT-Z exchange pointers contiguous through the
+Fortran MPI wrappers. DCT-Z still uses real-valued MPI communication.
+The same contract applies to the three allocated vdW kernel tables at
+broadcast and the allocated `Bxunit_vec` passed to the sparse Schur
+construction. No FFT normalization or Poisson boundary condition changed.
+
+Each eligible PW grid owns one collective workspace in Phase 1.
+
+1. `pw_grids.F` supplies the **grid** communicator on distributed,
+   unblocked, one-dimensional CPU FFTW layouts. At first use
+   `pw_exchange.cpp` splits it by `MPI_COMM_TYPE_SHARED`. Only a complete
+   shared domain of at least two ranks can use this backend. A communicator
+   spanning multiple domains uses the existing MPI route throughout.
+2. Callers request a global number of complex doubles. A zero request on
+   any rank, inconsistent extents, overflow, a nested lease or an unusable
+   window select native MPI. The shared path requires MPI 3, a unified
+   window and a common 64-byte-aligned offset. On Linux, a `/dev/shm`
+   space check precedes allocation. Other processes can still consume
+   space after this check.
+3. Each producer finishes its OpenMP work before `MPI_Win_sync`, a team
+   barrier and another `MPI_Win_sync`. Readers finish before overwrite or
+   release, including ranks with zero local work. Release retains capacity.
+   Growth replaces the window. The grid tears it down collectively before
+   freeing its group. No rank-local FFT plan destructor owns MPI resources.
+
+The fine PW transforms and paired XC gradients address blocks grouped by
+the existing ray owners. Each slab writes only its X range within those
+blocks. Conjugate pairs, `gidx` and half-spectrum indexing are unchanged.
+The two-channel vdW sweeps and paired UKS inverse divergence instead use
+the dense natural plane order. Forward YZ R2C writes the window directly.
+Inverse YZ C2R operates on thread-local copies because FFTW can destroy
+its input. Each inverse X writer stops at its own ray boundary, without
+clearing the next owner's data as padding. Single-channel tails, the
+forward divergence and coarse `gidx` transforms retain MPI.
+
+Hirshfeld populations integrate the normalized spin density on the
+existing PW partition using the same primitive Gaussian integration
+kernel as RS grids. A zero-halo layout and `subpatch_pattern=0` select
+the owned points. The existing caller sums the rank contributions.
+The RS layout no longer determines whether to split atoms among ranks.
+Construction of the weights and the force calculation retain their RS
+grids.
+
+`CP2K_HPC_MEM_STATS=1` reports `Shared FFT window` under the allocating
+rank's workspace breakdown. The allocation is charged once, even if all
+ranks touch it. Summing OS peak RSS across ranks can count shared pages
+multiple times. There is no new runtime switch.
+
+### Reproducing the exchange checks
+
+For a parallel shared-library build, run on one MPI-3 shared domain from
+the checkout root (adjust `lib` for the build profile):
+
+```sh
+lib=$(realpath ../build/cp2k/src)
+mkdir -p tmp/exchange
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+for test in test_pw_exchange test_pw_hirshfeld; do
+  mpifort -fcheck=all -I"$lib/mod_files" "tools/hpc_tests/$test.f90" \
+    -L"$lib" -lcp2k -Wl,-rpath,"$lib" -o "tmp/exchange/$test"
+  for n in 1 2 4; do mpiexec -n "$n" "tmp/exchange/$test"; done
+done
+bash tools/hpc_tests/run_legality_tests.sh "$PWD/tmp/exchange"
+```
+
+The MPI check exercises reordered subgroups, singleton fallback, invalid
+and unequal extents, independent live windows, nested leases, visibility,
+reuse, growth and teardown. When launched across multiple shared domains,
+it also requires native fallback on the parent communicator while testing
+each local team independently. The standalone PW tests compare simulated
+owner blocks and `Alltoallv` against 3D FFTW, including empty X slabs,
+odd grids and non-Hermitian inputs. The vdW test guards neighboring rays
+with canaries during a shared-plane round trip.
+
+`test_pw_hirshfeld` compares the MPI sum of local Gaussian integrals
+with a direct sum over periodic images of an asymmetric test field.
+It exercises two cutoffs, orthorhombic and skew cells, an empty slab
+and a two-dimensional partition. The absolute tolerance is `1e-12`.
+
+### Integrated CuPc+ice measurements
+
+Compare the [archived Release library](cdft-neumann-plan.md#charged-cupcice-performance)
+used for `ff45366` (same `src/` as `e1ece2f`) with `7742a2e`. The
+control reports the earlier revision `4c6e62c` in its banner. Identify
+the artifacts by SHA-256 of `libcp2k.so.2026.2.1`:
+
+```
+control  e034d8b1aa6b41912a0c0f5dfcd9d932e733044899928ee3ed2d06ab6fe1da10
+phase01  315dcd773fc2ccf833c0276519fa57836ba1cc05cdf5aa79a732a33d67ad3e47
+```
+
+Both used 16 physical cores of the Ryzen 9 9950X, core binding with
+`--map-by slot:PE=<threads>`, `OMP_PLACES=cores`, `OMP_PROC_BIND=close`,
+single-threaded OpenBLAS, `FFTW_PLAN_TYPE ESTIMATE` and HPC memory
+diagnostics. The 8 × 2 jobs used the original `4 2 1` RS distribution.
+The 16 × 1 jobs changed only `DISTRIBUTION_LAYOUT` to `4 4 1`. Compare
+within each pair. C2 reached 30 inner steps, Z1 reached 10. Neither
+converged. Z1 exercises vacuum Neumann Z, not a dielectric material.
+
+Maximum rank `CP2K` total time in seconds, one pair per configuration.
+The order column indicates which library ran first. In the `vader`
+runs, both libraries used Open MPI `--mca pml ob1 --mca btl self,vader`,
+so the control already had node-local MPI transport.
+
+| Case | MPI × OMP | Transport | First | Control | Phase 0/1 | Reduction |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| C2 | 8 × 2 | vader | control | 92.971 | 81.308 | 12.54% |
+| Z1 | 8 × 2 | vader | new | 61.337 | 56.446 | 7.97% |
+| C2 | 16 × 1 | vader | new | 100.923 | 86.952 | 13.84% |
+| Z1 | 16 × 1 | vader | control | 64.064 | 59.635 | 6.91% |
+| C2 | 8 × 2 | default | new | 94.134 | 81.973 | 12.92% |
+| Z1 | 8 × 2 | default | control | 61.085 | 56.367 | 7.72% |
+
+The default Open MPI 4.1.6 runs reversed the order of the 8 × 2 `vader`
+pairs. The reduction persisted on both inputs. The faster absolute
+configuration on this machine was 8 × 2 for both cases. Open MPI printed
+`tcp_peer_recv_connect_ack: invalid header type: 48` intermittently with
+both libraries. All 12 jobs exited successfully.
+
+Input hashes matched within each pair. All six comparisons reproduced
+the OT methods, convergence indicators and energies at print precision.
+Every C2 pair matched all 31 tables of 57 atomic charges and spins, with
+constraint values differing by at most `6e-12`. Maximum absolute differences
+over both cases were `4.55e-13` Ha in final energy and about `1e-11`
+Ha/bohr in any force component across 201 atoms.
+
+The following timers are accumulated **rank means** in seconds for 8 × 2
+with `vader`. Timers overlap: the collective time
+is inside the caller, and the caller also pays for synchronization,
+reordering and memory access outside MPI.
+
+| Timer | C2 control → Phase 0/1 | Z1 control → Phase 0/1 |
+| --- | ---: | ---: |
+| Nonlocal vdW | 37.664 → 31.439 | 26.973 → 24.406 |
+| Fine PW R2C | 9.075 → 8.073 | 6.537 → 5.815 |
+| Paired XC gradient | 6.481 → 5.421 | 4.747 → 4.049 |
+| Hirshfeld populations | 3.818 → 0.540 | — |
+| Inverse Laplacian DCT-Z | — | 1.461 → 0.785 |
+| Complex Alltoallv, all callers | 12.661 → 1.483 | 9.279 → 1.096 |
+
+Complex Alltoallv calls fell from 1,617 to 558 on C2 and 573 to 198 on
+Z1. The remaining calls match coarse `gidx` and forward divergence
+exactly: `496 + 62` and `176 + 22`. DCT-Z still performed 24 real
+exchanges over 12 solves. The C2 population integration removed exactly
+62 PW→RS transfers (375 to 313). Z1 retained all 113.
+
+The shared workspace peaked at 257.74 MiB for C2 and 502.82 MiB for Z1.
+A `/proc/<pid>/smaps` snapshot during Z1 at 16 × 1 showed the same shared
+mapping inode on all 16 ranks. Its proportional set sizes summed to
+502.82 MiB, versus 1,872.05 MiB summed RSS for that mapping alone.
+
+### Regression coverage
+
+* All 12 standalone ASan/UBSan suites passed. `test_pw_exchange` and
+  `test_pw_hirshfeld` passed on one host with 1, 2, 4 and 8 ranks using
+  `-O2 -Wall -Wextra -Werror -fcheck=all`. The multi-domain case needs
+  a cluster allocation.
+* For a separate 8 × 2 fallback check, recompile only `pw_exchange.cpp`
+  without `__parallel` and relink the otherwise parallel `7742a2e` library.
+  The stub returned no window. The native and shared builds used 265
+  versus 90 complex exchanges over four C2 steps, and 157 versus 54 over
+  two Z1 steps. The maximum energy and force component differences were
+  `6.83e-13` Ha and about `1e-11` Ha/bohr. The OT traces and C2 tables
+  matched. This tests the native consumers on a single host.
+* The same 24 QS directories as the [CDFT comparison](cdft-neumann-plan.md)
+  ran at 2 MPI × 2 OpenMP. All 190 existing outcomes matched by name:
+  166 correct and the same 24 CDFT convergence aborts. Four new checks
+  passed for the skew-cell and replicated multi-group Hirshfeld inputs.
+  The normal run therefore had 170 correct, 24 failed and zero wrong
+  results. Libint and libdftd4 were unavailable for two other directories.
+* In scratch copies of the six affected directories, allowing output
+  after the SCF cap gave 61/61 correct results with the original matchers.
+  This checks fixed-step values without changing the tracked convergence
+  policy. All four Mixed CDFT force tables matched to `1.7e-15` Ha/bohr.
