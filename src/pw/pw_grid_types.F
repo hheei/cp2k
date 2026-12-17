@@ -15,6 +15,7 @@ MODULE pw_grid_types
    USE kinds,                           ONLY: dp,&
                                               int_8
    USE message_passing,                 ONLY: mp_cart_type
+   USE pw_exchange,                     ONLY: pw_exchange_type
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -45,6 +46,7 @@ MODULE pw_grid_types
       INTEGER, DIMENSION(:, :), ALLOCATABLE :: yz_tile ! first ray of each yz_lin tile (tile,pe), 0x0 if unusable
       INTEGER, DIMENSION(:), ALLOCATABLE :: nyzray ! number of g-space rays (pe)
       TYPE(mp_cart_type) :: group = mp_cart_type() ! real space group (2-dim cart)
+      TYPE(pw_exchange_type), POINTER :: exchange => NULL()
       INTEGER, DIMENSION(:, :, :, :), ALLOCATABLE :: bo ! list of axis distribution
       INTEGER, DIMENSION(:), ALLOCATABLE :: pos_of_x ! what my_pos holds a given x plane....should go: hard-codes to plane distributed
    END TYPE pw_para_type

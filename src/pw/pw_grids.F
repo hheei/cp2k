@@ -51,6 +51,8 @@ MODULE pw_grids
    USE offload_api,                     ONLY: offload_activate_chosen_device,&
                                               offload_free_pinned_mem,&
                                               offload_malloc_pinned_mem
+   USE pw_exchange,                     ONLY: pw_exchange_destroy,&
+                                              pw_exchange_init
    USE pw_grid_info,                    ONLY: pw_find_cutoff,&
                                               pw_grid_bounds_from_n,&
                                               pw_grid_init_setup
@@ -988,6 +990,11 @@ CONTAINS
          !..create group for real space distribution
          CALL pw_grid%para%group%create(mp_comm, 2, my_rs_dims)
 
+#if defined(__parallel) && defined(__FFTW3) && !(defined(__OFFLOAD) && !defined(__NO_OFFLOAD_PW))
+         IF (my_rs_dims(2) == 1 .AND. .NOT. blocking) THEN
+            CALL pw_exchange_init(pw_grid%para%exchange, pw_grid%para%group%get_handle())
+         END IF
+#endif
          IF (PRESENT(bounds_local)) THEN
             pw_grid%bounds_local = bounds_local
          ELSE
@@ -2379,6 +2386,7 @@ CONTAINS
                END IF
             END IF
             ! also release groups
+            CALL pw_exchange_destroy(pw_grid%para%exchange)
             CALL pw_grid%para%group%free()
             IF (ALLOCATED(pw_grid%para%pos_of_x)) THEN
                DEALLOCATE (pw_grid%para%pos_of_x)

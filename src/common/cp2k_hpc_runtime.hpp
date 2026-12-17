@@ -146,7 +146,8 @@ enum class MemTag : uint8_t {
   GridWorkspace = 5,
   XcWorkspace = 6,
   CoreWorkspace = 7,
-  Count = 8
+  SharedExchange = 8,
+  Count = 9
 };
 
 inline const char *mem_tag_name(MemTag tag) noexcept {
@@ -165,6 +166,8 @@ inline const char *mem_tag_name(MemTag tag) noexcept {
     return "XC workspace";
   case MemTag::CoreWorkspace:
     return "Core PP workspace";
+  case MemTag::SharedExchange:
+    return "Shared FFT window";
   default:
     return "Other workspace";
   }

@@ -1262,6 +1262,7 @@ list(
   pw/ps_wavelet_types.F
   pw/ps_wavelet_util.F
   pw/pw_copy_all.F
+  pw/pw_exchange.F
   pw/pw_fpga.F
   pw/pw_grid_info.F
   pw/pw_grids.F
@@ -1610,6 +1611,7 @@ set(CP2K_HPC_SRCS_CPP
     ot/ot_preconditioner.cpp
     ot/ot_minimizer.cpp
     ot/ot_c_api.cpp
+    pw/pw_exchange.cpp
     pw/pw_fft_plan.cpp
     pw/pw_fft_exec.cpp
     pw/pw_dct_z.cpp
