@@ -11,12 +11,43 @@ For application timings see [two-node scaling](../cupc-ileqm-scaling.md) and
 | [`plane_int_entry<3>`](grid-plane-int-3.md) | Do packed sums help? Are slow loads coming from DRAM? | Reject packed sums: no consistent speedup. Of 482 latency-selected grid samples, 471 reported L1, L2 or line-fill buffer hits; just one reported local RAM. |
 | [`vdw_contract<4>`](vdw-contract-4.md) | Does the 20-channel contraction spill accumulators? | No stack traffic in the hot accumulation loop. |
 | [`vdW_energy_half`](vdw-energy-half.md) | Do all ranks spend the same time contracting reciprocal rays? | The maximum timer exceeds the mean by about 41%. |
-| [`__intel_avx_rep_memcpy`](intel-avx-rep-memcpy.md) | Which CP2K callers account for copy samples? | In C2-64, compiler-generated halo temporaries account for 54.4% of `memcpy` self period, or 6.36% of the four ranks' sampled user cycles. |
+| [`__intel_avx_rep_memcpy`](intel-avx-rep-memcpy.md) | Which copies are redundant? | Halo temporaries account for 54.4% of `memcpy` self period (6.36% of four ranks' sampled user cycles). Removing them [cut fixed-work C2 wall time by 6.24%](intel-avx-rep-memcpy.md#c2-64-ab-eliminate-fortran-halo-buffer-slice-temporaries) in a separate ABBA test. |
+| [`halo_pack_3d`](../cupc-ileqm-hybrid.md#z1-4-mib-thread-stack-failure) | Why did Z1 crash with two OpenMP threads per rank? | In the original Intel build, GDB located the fault in the temporary copy. The worker's 6.25 MiB frame exceeded its 4 MiB stack. |
+| [Halo interface history](halo-pack-3d-history.md) | Was the slice passed to C upstream? | Upstream `v2026.2` and fork baseline `57da755` did the work in Fortran. `c088de5` introduced the slice argument for unpack-add; `18d5836` added it for pack and unpack-copy. |
+| [Halo argument passing](halo-pack-3d-codegen.md) | Is the temporary required by the language, flags or CPU? | `ifx` 2026.2 copied the old slice at generic `-O2` and `-O3 -xHOST`; GNU Fortran 12.4 and 13.3 passed it directly. All tested builds passed the new form directly. |
 | [`MPI_Alltoallv`](mpi-alltoallv.md) | How much time is inside the collective after synchronizing arrivals? | The synchronized collective averages 7.831 s across C2 ranks. |
 
 The communication and load-balance notes also use earlier, separate runs
 identified by name. The [OT spectral-bound investigation](../cupc-fft-ownership.md#separating-ot-drift-from-the-vdw-change)
 documents the numerical contract used for subsequent comparisons.
+
+## Reading the C2-64 copy profile
+
+The [mutually exclusive LBR attribution](intel-avx-rep-memcpy.md#denominators-and-lbr-methodology)
+counts each sample once, at the caller that actually performed the copy. The
+same halo operation can include both a useful pack and redundant staging.
+Before the fix, one pack went through these three steps:
+
+1. `ifx` copied the old contents of the packed destination into a temporary.
+2. The C++ kernel packed rows from the original grid into that temporary.
+3. `ifx` copied the temporary back to the packed destination.
+
+Passing the first element of the packed slab lets step 2 write to the final
+buffer. Both unpack wrappers also lose one temporary input copy each.
+The C++ kernels and MPI transfer remain in place.
+
+| Pre-fix copy origin | Share of `__intel_avx_rep_memcpy` self cycles | Share of sampled user cycles |
+| --- | ---: | ---: |
+| Fortran argument temporaries in the three halo wrappers | 54.37% | 6.36% |
+| PW box pack and unpack (halo and redistribution) | 30.03% | 3.51% |
+| vdW plane and FFT chunk copies | 13.09% | 1.53% |
+| Other callers, including direct box copies, OT and runtime code | 2.50% | 0.29% |
+
+The denominators are 65,927,013,664 and 563,912,025,814 sampled cycles,
+respectively. These are neither byte counts nor a breakdown of all memory
+traffic: inline loads/stores and MPI's own copy routine are outside this
+symbol. The [post-fix timing](intel-avx-rep-memcpy.md#formal-production-implementation-and-verification)
+is a separate experiment.
 
 ## Writing a result
 

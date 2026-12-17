@@ -2,10 +2,64 @@
 
 On dual-node `ileqm` (`2 × 32` physical cores, Xeon Gold 6326 @ 2.90 GHz, 2 sockets × 16 cores/socket, `Thread(s) per core: 1`, `memlock=unlimited`, `mlx5_0` 200 Gb/s HDR InfiniBand), reducing the MPI rank count per node via hybrid `MPI × OpenMP` outperforms `32 × 1` pure-MPI on both the fixed-work 30/10 OT contract benchmark (`fefa3a3`, banner `8906662`) and full converged runs (`6a0a1e6`, relinked resident OT `libcp2k.so.2026.2.1` SHA-256 `85e7a33df9d0256e2c1558b4d3696e4e98c711d804de85f836d3e98599e357eb`).
 
-Two constraints apply across all configurations:
+Two details matter when reproducing these pre-fix runs:
 
 1. **No shared FFT window across nodes**: All tested layouts (`64`, `32`, and `16` global ranks) span both hosts, so `MPI_COMM_TYPE_SHARED` falls back to native MPI for all `mp_alltoall_z11v` and `mp_alltoall_d11v` exchanges (`Shared FFT window = 0`).
-2. **Thread stack size for Z1**: Under Intel `libiomp5` default `OMP_STACKSIZE` (4 MiB), `C2` (`350 Ry`) ran cleanly at `16 × 2`, whereas `Z1` (`600 Ry`, Neumann-Z DCT) segfaulted at ~1.91 s uptime immediately after `RS_GRID` initialization. Setting `OMP_STACKSIZE=64M` resolved the crash across all `Z1` `16 × 2` and `8 × 4` runs (`64M` is an empirically verified working value; the minimum threshold between 4 MiB and 64 MiB was not bisected).
+2. **Thread stack size for Z1**: Under Intel `libiomp5` default `OMP_STACKSIZE` (4 MiB), `C2` (`350 Ry`) ran cleanly at `16 × 2`, whereas `Z1` (`600 Ry`, Neumann-Z DCT) segfaulted at `1.961 s` uptime immediately after `RS_GRID` initialization. Setting `OMP_STACKSIZE=64M` resolved the crash across all `Z1` `16 × 2` and `8 × 4` runs (`64M` is an empirically verified working value; the minimum threshold between 4 MiB and 64 MiB was not bisected).
+
+## Z1 4 MiB thread stack failure
+
+The failure and the [C2 copy overhead](hotspots/intel-avx-rep-memcpy.md#c2-64-ab-eliminate-fortran-halo-buffer-slice-temporaries)
+come from the same temporary. Increasing the stack allowed the original build to
+finish; it did not remove the copy. The [fixed build](hotspots/intel-avx-rep-memcpy.md#formal-production-implementation-and-verification)
+completed all 10 fixed Z1 steps at `16 × 2` per node with `OMP_STACKSIZE`,
+`KMP_STACKSIZE` and `GOMP_STACKSIZE` unset. It matched the large-stack
+control in printed energy and all 603 force components to `1e-14 Ha/bohr`.
+
+Source lines and addresses below refer to the `fefa3a3` contract build
+(`libcp2k.so.2026.2.1` SHA-256 `a0f2817a...`).
+
+* **Original run:** `Z1-hhybrid-2-32-16x2-rs841-full-a` failed just after grid 5
+  initialization (`tmp/phase2c/hybrid/h-hybrid/batch.log:232–273`). The finest
+  grid was `270 × 270 × 450` with border 35 and `8 × 4` groups.
+* **Reproduction:** `MAX_SCF 1`, `16 × 2` per node, `OMP_STACKSIZE` unset, GDB
+  on rank 0. Thread 3 (`openmp_worker`) received `SIGSEGV` at `0x331f8e` in
+  `__intel_avx_rep_memcpy` (`vmovdqa %ymm6,0xa0(%rdi)`). Its caller was the
+  OpenMP region of [`halo_pack_3d`](../../src/pw/realspace_grid_types.F#L1197)
+  at line 1222 (ELF return address `0x55beb43`). The observed frame span
+  `rbp - rsp = 0x15547d8109f0 - 0x15547d1d0f40 = 6,552,240 B` (6.25 MiB)
+  exceeded the 4 MiB default worker stack.
+* **Disassembly:** Lines 1222–1228 passed `dst(:, :, INT(z_lo):INT(z_hi))` to
+  [`cp2k_hpc_pack_3d_box_dp`](../../src/pw/realspace_grid_types.F#L154-L160)
+  (`BIND(C)`, `DIMENSION(*), INTENT(OUT)`). `ifx` allocated
+  `round16(bx * by * (z_hi - z_lo + 1) * 8)` bytes on each active worker's stack
+  (`sub %rax,%r12; mov %r12,%rsp` at `0x55be9d5`–`0x55be9dc`). It copied `dst`
+  in before calling the kernel (`0x55bec3c`) and back out afterwards (`0x55bed1b`).
+  Both unpack routines (lines 1275 and 1328) also allocated dynamic temporaries.
+
+Rank-0 diagnostic (`tmp/phase2c/hybrid/z1_stack_diag.sh`, `gdb.r0.log` under
+`runs/Z1-hhybrid-2-32-16x2-rs841-short-gdb/`). Use a fresh directory with the
+short Z1 input and the benchmark environment:
+
+```bash
+export root=/public/share/lmxu/Documents/chlo/phase2a-8906662
+export LD_LIBRARY_PATH="$root/contract:${LD_LIBRARY_PATH:-}"
+unset OMP_STACKSIZE KMP_STACKSIZE GOMP_STACKSIZE
+ulimit -c 0
+OMP_NUM_THREADS=2 srun --jobid="$ALLOC" --propagate=NONE --exact \
+  --mpi=pmi2 --cpu-bind=cores --distribution=block:block \
+  -t 2 -N2 -n32 --ntasks-per-node=16 -c2 bash -c '
+  ulimit -c 0
+  if [[ "$SLURM_PROCID" == "0" ]]; then
+    exec gdb -batch -return-child-result -ex "set pagination off" \
+      -ex "handle SIGPIPE SIGUSR1 SIGUSR2 nostop noprint pass" -ex run \
+      -ex "x/16i \$pc-24" -ex "info registers rsp rbp r12 rax rdx rcx" \
+      -ex "thread apply all bt 25" \
+      --args "$root/contract/cp2k.psmp" -i case.inp -o cp2k.out > gdb.r0.log 2>&1
+  else
+    exec "$root/contract/cp2k.psmp" -i case.inp -o cp2k.out > cp2k.other.err 2>&1
+  fi'
+```
 
 ## Hardware Placement and Verified Pinning
 
@@ -78,7 +132,7 @@ export I_MPI_FABRICS=shm:ofi
 export OMP_PLACES=cores
 export OMP_PROC_BIND=close
 export OMP_DYNAMIC=FALSE
-export OMP_STACKSIZE=64M
+export OMP_STACKSIZE=64M  # original benchmark builds, before the halo fix
 export MKL_NUM_THREADS=1
 export MKL_DYNAMIC=FALSE
 export OPENBLAS_NUM_THREADS=1

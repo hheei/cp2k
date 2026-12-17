@@ -1,9 +1,15 @@
 # Grid data movement: `__intel_avx_rep_memcpy`
 
-**Open — 54.4% of `__intel_avx_rep_memcpy` self cycles come from Fortran slice-temporary copies around C++ halo wrappers, led by [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1197-L1238) (`37.00%`).**
+**Remove compiler-generated copies at three Fortran call sites; keep the C++
+packing kernels.** On two ileqm nodes the [production change](#formal-production-implementation-and-verification)
+cut fixed-30-step C2 wall time by 6.54% and let Z1 run with the default
+worker stack. See the [interface history](halo-pack-3d-history.md) and
+[compiler comparison](halo-pack-3d-codegen.md) for the origin of the copies.
+Source line numbers in the profiling and scratch sections refer to `fefa3a3`.
+
 This runtime symbol lives in `cp2k.psmp`, not `libcp2k.so.2026.2.1`, and its
 self time spans multiple subsystems. Results below separate the earlier `perf1`
-capture from [capture C2-64](README.md#capture-c2-64).
+capture from [capture C2-64](README.md#capture-c2-64) and the causal A/B test.
 
 ## Two-node `perf1`: attribute copy samples
 
@@ -111,7 +117,7 @@ user cycles, not a prediction of wall-time savings.
 
 ### Largest direct caller: `halo_pack_3d` (`0x55beb3e` and `0x55bed1b`, `37.00%`)
 
-In [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1197-L1238), `dst` is
+In the original `halo_pack_3d`, `dst` is
 declared `CONTIGUOUS, DIMENSION(lb(1):, lb(2):, lb(3):), INTENT(OUT)`, and
 [`cp2k_hpc_pack_3d_box_dp`](../../../src/pw/realspace_grid_types.F#L154-L160)
 declares `REAL(KIND=C_DOUBLE), DIMENSION(*), INTENT(OUT) :: dst`. However, line
@@ -185,8 +191,188 @@ counts or total bytes transferred per call site, and `addr2line` on `C++`
 `pw_ops.cpp` / `qs_dispersion_nonloc_ops.cpp` frames returns `:?` (no line
 entries for those C++ objects in the measured library).
 
-**Next test:** pass a contiguous base element `dst(lb(1), lb(2), INT(z_lo))` (or
-`C_LOC` slice-offset pointer) instead of `dst(:, :, INT(z_lo):INT(z_hi))` in
-[`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1228) (and `halo_unpack_*`
-at lines 1275 and 1328), rebuild, and verify in `objdump` that `halo_pack_3d_.DIR.OMP.PARALLEL.2`
-contains zero `call __intel_avx_rep_memcpy@plt` instructions before benchmarking.
+## C2-64 A/B: eliminate Fortran halo-buffer slice temporaries
+
+Tested a single-variable scratch patch to
+[`realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F#L1199-L1329)
+(`B0` vs. identically rebuilt unmodified control `A`, linking against the
+`fefa3a3` objects into independent `libcp2k.so.2026.2.1` builds without altering
+any C++ kernel, arithmetic, or MPI calls):
+
+1. Change the halo-buffer dummy in
+   [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1199-L1233) (`dst`),
+   [`halo_unpack_add_3d`](../../../src/pw/realspace_grid_types.F#L1247-L1281) (`src`),
+   and [`halo_unpack_copy_3d`](../../../src/pw/realspace_grid_types.F#L1295-L1329) (`src`)
+   from `CONTIGUOUS, DIMENSION(lb(1):, lb(2):, lb(3):)` assumed-shape to
+   explicit-shape `DIMENSION(lb(1):ub(1), lb(2):ub(2), lb(3):ub(3))` (dropping
+   `CONTIGUOUS`, which Fortran disallows on explicit-shape dummies).
+2. Replace `dst(:, :, INT(z_lo):INT(z_hi))` and `src(:, :, INT(z_lo):INT(z_hi))`
+   at lines 1228, 1275, and 1328 with the scalar base element
+   `dst(lb(1), lb(2), INT(z_lo))` / `src(lb(1), lb(2), INT(z_lo))`, using
+   standard Fortran sequence association onto the C-binding `DIMENSION(*)`
+   dummy.
+
+All eight caller actual arguments (`send_buf_3d_down/up`, `recv_buf_3d_down/up`
+in `transfer_rs2pw_distributed` and `transfer_pw2rs_distributed`) are already
+declared `ASYNCHRONOUS, CONTIGUOUS, DIMENSION(:, :, :), POINTER`
+(original lines 1390–1392 and 1998–2000) and rank-remapped
+onto contiguous 1D `halo_buf` slices, with `IF (ub < lb) RETURN` guarding empty
+slices before indexing.
+
+### Legality, multi-thread bounds, and `objdump` checks
+
+* **`gfortran` 13.3** (`-O2 -fopenmp -Wall -Wextra -Warray-temporaries -fcheck=all,array-temps`,
+  `OMP_NUM_THREADS=4`, `nz=0..13`): zero `-Warray-temporaries` warnings and zero
+  runtime array temporaries when callers pass `CONTIGUOUS` pointers (a control
+  pointer omitting `CONTIGUOUS` triggered `-Warray-temporaries` at the caller).
+* **`ifx` 2026.2.0** (`-O2 -qopenmp -stand f08 -check arg_temp_created,bounds`),
+  linked directly against compiled `pw_ops.cpp.o` (`cp2k::pw::pack_3d_box_dp`,
+  `unpack_3d_box_dp`, `unpack_add_3d_box_dp`) for `nz=0..17` (covering non-divisible
+  Z slices with `OMP_NUM_THREADS=1, 3, 4` and out-of-bounds guard canaries):
+  passed all checks with zero `arg_temp_created` or bounds violations.
+* **Production `ifx -O3` `objdump`** (`A` SHA-256 `9ff125da...` vs. `B0` SHA-256 `0dba39bd...`):
+  * `halo_pack_3d_.DIR.OMP.PARALLEL.2` shrank from `0x537` bytes (`2` `memcpy`
+    calls, `3` stack-temp `sub r1X,rax`/`mov rsp,r1X` ops) to `.split318` `0x183`
+    bytes (`0` `memcpy`, `0` stack-temp ops), passing `&dst(lb(1), lb(2), z_lo)`
+    directly to `cp2k_hpc_pack_3d_box_dp`.
+  * `halo_unpack_add_3d_.DIR.OMP.PARALLEL.2` (`0x357`, `1` `memcpy`, `1`
+    stack-temp) and `halo_unpack_copy_3d_.DIR.OMP.PARALLEL.2` (`0x357`, `1`
+    `memcpy`, `1` stack-temp) both shrank to `0x177` bytes (`0` `memcpy`, `0`
+    stack-temp ops).
+  * Callers `transfer_rs2pw_distributed_` (`0x91a5` → `0x9465` B) and
+    `transfer_pw2rs_distributed_` (`0x91b6` → `0x94f2` B) kept identical
+    `for_contig_array` (`14`) and `__intel_avx_rep_memcpy` (`20`) call counts
+    (`sub r1X,rax` stack-temp ops `6→5` and `10→6`); no temporary moved to
+    callers.
+
+### Fixed-work 2×32 C2 ABBA results (`956744`, no `perf`)
+
+Matched [C2-64](README.md#capture-c2-64) layout (`comput[26,29]`,
+`-N2 -n64 --ntasks-per-node=32 -c1 --cpu-bind=cores --distribution=block:block --mpi=pmi2`,
+`OMP_NUM_THREADS=1`, `RS_GRID 8 8 1`, `case.inp` SHA-256 `d94ca0ed...`,
+`cp2k.psmp` SHA-256 `1f6f6293...`), fixed 30 OT steps (**not** converged) in
+`A1 → B1 → B2 → A2` order:
+
+| Run | `CP2K` avg / max (s) | `transfer_rs2pw` (313 calls) avg / max (s) | `transfer_pw2rs` (313 calls) avg / max (s) | `ENERGY\|` (Ha) |
+| --- | ---: | ---: | ---: | ---: |
+| `A1` (`A`) | 44.545 / 44.549 | 4.445 / 4.880 | 4.030 / 4.038 | -1147.091367848349364 |
+| `A2` (`A`) | 44.572 / 44.577 | 4.391 / 4.806 | 4.066 / 4.076 | -1147.091367848349364 |
+| `B1` (`B0`) | 41.833 / 41.836 | 3.075 / 3.520 | 2.599 / 2.604 | -1147.091367848349137 |
+| `B2` (`B0`) | 41.726 / 41.729 | 3.057 / 3.490 | 2.643 / 2.655 | -1147.091367848349364 |
+| **Mean (`A` → `B0`)** | **44.559 → 41.780 / 44.563 → 41.782 (-2.781 s, -6.24%)** | **4.418 → 3.066 / 4.843 → 3.505 (-1.338 s, -27.63%)** | **4.048 → 2.621 / 4.057 → 2.630 (-1.428 s, -35.19%)** | **max ΔE = 2.27e-13** |
+
+* **Timing:** Both transfer timers fell along with the `CP2K` wall time.
+  Rank maxima need not occur on the same rank, so their sum is not an exact
+  critical-path attribution. The wall-time ranges do not overlap (`A` `44.549–44.577 s` vs. `B0`
+  `41.729–41.836 s`). Non-halo timers stayed within run-to-run noise
+  (`mp_alltoall_z11v` avg `9.205 → 9.493 s`, `grid_collocate_task_list` max
+  `4.551 → 4.570 s`, `grid_integrate_task_list` max `4.772 → 4.683 s`).
+* **Numerical agreement** (against both `contract` and `A1`/`A2`): 30-step OT
+  trajectory identical (`max ΔOT_E = 0`), all 31 CDFT atomic charge tables (57
+  lines each) identical (`tables == True`), `Δstrength = 0`, `max Δconstraint ≤ 3.000e-12`
+  (`≤ 2.000e-12` vs. `contract`), `max ΔE ≤ 2.270e-13 Ha` (`0.000` for `B1` vs.
+  `contract`), and `max ΔF ≤ 1.000e-12 Ha/bohr` across all 603 force components
+  (`2.000e-13 Ha/bohr` vs. `contract`).
+
+**Accept for production:** explicit-shape halo-buffer dummies with scalar base
+elements eliminate all compiler-emitted halo slice temporaries cleanly, cut
+fixed-30-OT C2 wall time by `2.78 s` (`-6.24%`), and match the numerical
+baseline to `10⁻¹²` Ha/bohr.
+
+## Formal production implementation and verification
+
+Landed the single-path Fortran halo-buffer fix directly in
+[`realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F#L1199-L1329):
+
+* [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1199-L1233) (`dst`),
+  [`halo_unpack_add_3d`](../../../src/pw/realspace_grid_types.F#L1247-L1281) (`src`),
+  and [`halo_unpack_copy_3d`](../../../src/pw/realspace_grid_types.F#L1295-L1329) (`src`)
+  now take explicit-shape `DIMENSION(lb(1):ub(1), lb(2):ub(2), lb(3):ub(3))`
+  buffers and pass the contiguous scalar base element `dst(lb(1), lb(2), INT(z_lo))` /
+  `src(lb(1), lb(2), INT(z_lo))` into `cp2k_hpc_*_3d_box_dp`.
+* Removed the dead `IF (.TRUE.) ... ELSE ... END IF` fallback branches and
+  unused `y, z` locals while keeping the empty-box guard (`ub < lb`), grid
+  strides, non-overlapping OpenMP Z-slice partition, and C++ kernel arithmetic
+  unchanged.
+
+### Matched `ileqm` cluster verification (`956744`, `comput[26,29]`)
+
+Verified with same-version matched `libcp2k.so.2026.2.1` builds linking
+`fefa3a3` objects plus the updated `dev` OT `res` objects (6 modified OT source
+files verified bit-identical to `3da5d09`) with unmodified `realspace_grid_types.F`
+(`RES_OLD`, SHA-256 `c7ddc679...`) versus formal `dev` `realspace_grid_types.F`
+(`RES_NEW`, SHA-256 `316d199b...`), paired with `cp2k.psmp` (`1f6f6293...`):
+
+* **`objdump` (`ifx -O3`):** `halo_pack_3d_.DIR.OMP.PARALLEL.2` shrank from
+  `0x537` bytes (`2` `memcpy`, `3` stack-temp ops) in `RES_OLD` to `.split201`
+  `0x183` bytes (`0`, `0`) in `RES_NEW`; `halo_unpack_add_3d_.DIR.OMP.PARALLEL.2`
+  and `halo_unpack_copy_3d_.DIR.OMP.PARALLEL.2` shrank from `0x357` bytes (`1`,
+  `1`) to `.split201` `0x177` bytes (`0`, `0`). Callers
+  `transfer_rs2pw_distributed_` (`0x91a5 → 0x9465` B) and
+  `transfer_pw2rs_distributed_` (`0x91b6 → 0x94f2` B) kept `14`
+  `for_contig_array` and `20` `memcpy` calls (`stack_tmp` `6→5` and `10→6`).
+* **Z1 `16×2` (`600 Ry` Neumann-Z, `-N2 -n32 --ntasks-per-node=16 -c2`,
+  `OMP_NUM_THREADS=2`, `RS_GRID 8 4 1`, `case.inp` `0a5b932d...`, fixed 10 OT):**
+  * `Z1-hotcheck-RES_NEW-unset` with `OMP_STACKSIZE`/`KMP_STACKSIZE`/`GOMP_STACKSIZE`
+    explicitly unset completed (`rc=0`), resolving the prior 4 MiB OpenMP
+    thread-stack `SIGSEGV` in `halo_pack_3d` ([`cupc-ileqm-hybrid.md`](../cupc-ileqm-hybrid.md)):
+    `ENERGY| = -1146.762606560888798 Ha`, `CP2K = 23.644 / 23.646 s` avg / max
+    (`transfer_rs2pw = 1.344 / 1.516 s`, `transfer_pw2rs = 1.252 / 1.258 s`).
+  * Matched large-stack control `Z1-hotcheck-RES_OLD-64m` (`OMP_STACKSIZE=64M`):
+    `ENERGY| = -1146.762606560888798 Ha`, `CP2K = 24.947 / 24.949 s`
+    (`transfer_rs2pw = 1.942 / 2.117 s`, `transfer_pw2rs = 1.892 / 1.899 s`);
+    `ΔE = 0.000e+00 Ha`, `max|ΔF| = 1.000e-14 Ha/bohr` across all 603 force
+    components, 10 OT printed steps identical (`ΔE = 2.274e-13 Ha`,
+    `max|ΔF| = 0.000` vs. `Z1-hhybrid-2-32-16x2-rs841-full-a` on `contract`).
+  * Multi-thread non-divisible Z harness check (`ifx -O2 -qopenmp -stand f08 -check arg_temp_created,bounds`
+    against `pw_ops.cpp.o`, `OMP_NUM_THREADS=1, 3, 4` on `comput26`): passed.
+* **C2 `2×32` (`350 Ry` Hirshfeld CDFT, `-N2 -n64 --ntasks-per-node=32 -c1`,
+  `OMP_NUM_THREADS=1`, `RS_GRID 8 8 1`, `case.inp` `d94ca0ed...`, fixed 30 OT, ABBA
+  `RES_OLD_1 → RES_NEW_1 → RES_NEW_2 → RES_OLD_2`):**
+  * Mean `CP2K`: `44.884 → 41.949 s` avg / `44.888 → 41.9515 s` max (`-6.54%`;
+    OLD `45.288, 44.488 s`, NEW `41.712, 42.191 s`);
+    `transfer_rs2pw` (313 calls): `4.365 → 3.039 s` avg / `4.7905 → 3.464 s` max
+    (`-30.37%` / `-27.69%`); `transfer_pw2rs` (313 calls): `4.091 → 2.666 s`
+    avg / `4.0975 → 2.6725 s` max (`-34.82%` / `-34.78%`). Other measured timers changed little
+    (`mp_alltoall_z11v` max `10.468 → 10.462 s`,
+    `grid_collocate_task_list` max `4.540 → 4.548 s`,
+    `grid_integrate_task_list` max `4.684 → 4.710 s`).
+  * Numerical agreement (`RES_NEW_1/2` vs. `RES_OLD_1/2` and `C2-contract-2-64-slab-full-a`):
+    `ENERGY|` `-1147.091367848349137` (`RES_OLD_1`, `contract`),
+    `-1147.091367848348682` (`RES_NEW_1`), `-1147.091367848349364 Ha`
+    (`RES_NEW_2`, `RES_OLD_2`). Relative to `RES_OLD_1` (and `contract`):
+    `max|ΔE| = 4.55e-13 Ha`, `max|Δconstraint| = 2e-12` (34 blocks).
+    Across all ABBA pairings (including `RES_NEW_1` vs. `RES_OLD_2` and
+    `RES_NEW_1` vs. `RES_NEW_2`): `max|ΔE| = 6.82e-13 Ha`,
+    `max|ΔF| = 1.000e-11 Ha/bohr` (603 components), all 30 OT printed energies
+    identical, `max|Δconstraint| = 3e-12`, `Δstrength = 0`, and all 31
+    `CDFT atomic charges` tables identical.
+
+### Local `dev` verification
+
+* `cp2k-dev build -j 8 --target cp2k.psmp`: succeeded.
+* `tools/hpc_tests/run_legality_tests.sh`: all 12 ASan+UBSan suites passed
+  (including OT MPI `1x1T` and `2x2T`).
+* `cp2k-dev test --no-build --ranks 4 --threads 2`: `QS/regtest-gpw-2-1` +
+  `QS/regtest-gpw-2-2` (`24/24` OK), `QS/regtest-gpw-3` + `QS/regtest-ot`
+  (`80/80` OK), `QS/regtest-grid` (`16/16` OK), and distributed `H2O-8` in
+  `QS/regtest-gpw-4` OK.
+* **Matched `4×2` same-version control** (isolated scratch relink using
+  `3da5d09:src/pw/realspace_grid_types.F`, `libcp2k.so.2026.2.1` SHA-256
+  `20f8f392...`, vs. formal `dev` `dc41f383...`, identical flags and dependencies
+  across `QS/regtest-gpw-4`, `QS/regtest-cdft-1`, `QS/regtest-cdft-hirshfeld`):
+  both produced `64 / 69` OK, `1` WRONG, `4` FAILED with identical failure
+  modes and `≤ 4.4e-13 Ha` difference:
+  * `h2o-otdiag.inp` (`QS/regtest-gpw-4`): first diff at `OT eigensolver`
+    warning gradient (`0.1516936931E-04` vs. `...34E-04`), final `Total energy`
+    `-17.09951346556715` vs. `...671` (`|ΔE| = 4.4e-13 Ha`), both `WRONG RESULT`
+    (`2.77e-10 > 8e-13`).
+  * `water-cdft-9.inp` (`QS/regtest-cdft-1`): first diff in outer iter 1 `Core
+    Hamiltonian energy` (`1.3e-13 Ha`), outer iter 2 `Total energy`
+    `-76.26808370866976` vs. `...82` (`6e-14 Ha`), constraint `9.993315307080`,
+    both `CDFT SCF loop FAILED` after 23 steps (`qs_scf.F:1346`).
+  * `HeH-cdft-1..3` (`QS/regtest-cdft-hirshfeld`): first diff at `Core
+    Hamiltonian energy` (`3e-14 Ha`), `Total energy` `-3.01067446617599` vs.
+    `...98` (`1e-14 Ha`), identical constraints (`1.135281643193`,
+    `1.681172869381`, `1.197176182553`), all `CDFT SCF loop FAILED` after 1
+    step (`qs_scf.F:1346`).
