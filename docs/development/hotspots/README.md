@@ -23,6 +23,13 @@ documents the numerical contract used for subsequent comparisons.
 
 ## Reading the C2-64 copy profile
 
+Start with the [post-fix breakdown](memcpy-after-halo.md#where-the-remaining-copies-come-from)
+for the current implementation. The three wrapper copy sites disappeared;
+the `memcpy` routine now accounts for 5.74% of the four ranks' sampled
+user cycles. Halo packing and restoration alone account for 3.49%, compared
+with 0.42% for redistribution between RS and PW. The largest remaining
+source is the exchange of boundary cells with neighbors.
+
 The [mutually exclusive LBR attribution](intel-avx-rep-memcpy.md#denominators-and-lbr-methodology)
 counts each sample once, at the caller that actually performed the copy. The
 same halo operation can include both a useful pack and redundant staging.
@@ -39,8 +46,11 @@ The C++ kernels and MPI transfer remain in place.
 | Pre-fix copy origin | Share of `__intel_avx_rep_memcpy` self cycles | Share of sampled user cycles |
 | --- | ---: | ---: |
 | Fortran argument temporaries in the three halo wrappers | 54.37% | 6.36% |
-| PW box pack and unpack (halo and redistribution) | 30.03% | 3.51% |
-| vdW plane and FFT chunk copies | 13.09% | 1.53% |
+| [PW box copies](pw-pack-3d-box.md) for neighboring halo cells | 26.87% | 3.14% |
+| [PW box copies](pw-pack-3d-box.md) for RS↔PW redistribution | 3.16% | 0.37% |
+| [vdW planes](vdw-plane-copies.md) packed for the current exchange layout | 8.95% | 1.05% |
+| [vdW X-FFT chunks](vdw-plane-copies.md) staged for the modulo-64 alignment check | 4.14% | 0.48% |
+| vdW integer metadata (one sample) | <0.01% | <0.01% |
 | Other callers, including direct box copies, OT and runtime code | 2.50% | 0.29% |
 
 The denominators are 65,927,013,664 and 563,912,025,814 sampled cycles,

@@ -103,6 +103,12 @@ enclosing CP2K routine. Across all 4 ranks (pooled denominator =
 | 7. Other `libcp2k` & `cp2k.psmp` RTL | 544 | 1,647,668,361 | **2.50%** | 2.50 / 2.18 / 3.00 / 2.34% | HPC OT/RowSlabOp (`1.18%`), `copy_3d_box_dp` (`0.55%`), DBCSR/grid/parser (`0.68%`), `cp2k.psmp` Fortran RTL `for_trim`/`for_concat`/`for_adjustl`/`for__format_value` (`0.10%`, 25 samples from `offload_timeset_`, `cp__l_`, `libxc_add_sections_`, `cp_print_key_section_create_`, `qs_scf_print_scf_summary_`). |
 | Unattributed (`NO_LBR` / unresolved) | 0 | 0 | **0.00%** | 0.00 / 0.00 / 0.00 / 0.00% | None. |
 
+Rows 2 and 3 are [explicit C++ box copies](pw-pack-3d-box.md), distinct from
+the wrapper temporaries in rows 1, 4 and 5. In row 6, the Fortran label on
+1.83% of the period is the last recorded call before a tail jump in
+`cp2k_vdw_x_fft_fw_chunk_contig`. The [vdW disassembly](vdw-plane-copies.md)
+identifies the actual copy as C++ staging from `scratch_a` into `g_chunk`.
+
 **Verification of the "mostly halo pack" claim:** confirmed and sharpened.
 Combined non-overlapping `halo_pack_3d` slice temporaries (`37.00%`) plus C++
 `pack_3d_box_dp` called inside `halo_pack_3d` (`18.31%`) account for
