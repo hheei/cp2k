@@ -30,6 +30,7 @@ MODULE pw_methods
                             C_F_POINTER, &
                             C_INT, &
                             C_INT64_T, &
+                            C_LOC, &
                             C_PTR
    USE cp_log_handling, ONLY: cp_logger_get_default_io_unit, &
                               cp_to_string
@@ -49,6 +50,10 @@ MODULE pw_methods
    USE mathconstants, ONLY: gaussi, &
                             z_zero
    USE pw_copy_all, ONLY: pw_copy_match
+   USE pw_exchange, ONLY: pw_exchange_acquire, &
+                          pw_exchange_release, &
+                          pw_exchange_sync, &
+                          pw_exchange_type
    USE pw_fpga, ONLY: pw_fpga_c1dr3d_3d_dp, &
                       pw_fpga_c1dr3d_3d_sp, &
                       pw_fpga_init_bitstream, &
@@ -100,6 +105,9 @@ MODULE pw_methods
    TYPE :: pw_hpc_mpi_ctx_t
       INTEGER(KIND=C_INT)                                :: plan_h = -1_C_INT
       LOGICAL                                            :: buf_bound = .FALSE.
+      LOGICAL                                            :: owner_mode = .FALSE.
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER :: owner_buf => NULL()
+      TYPE(pw_exchange_type), POINTER                    :: exchange => NULL()
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER :: rr_f => NULL(), sb_f => NULL()
       INTEGER(KIND=C_INT), CONTIGUOUS, DIMENSION(:), POINTER :: bw_rc => NULL(), bw_rd => NULL(), &
                                                                 bw_sc => NULL(), bw_sd => NULL(), &
@@ -167,6 +175,20 @@ MODULE pw_methods
          IMPORT :: C_INT
          INTEGER(KIND=C_INT), VALUE                         :: handle
       END SUBROUTINE cp2k_hpc_pw_release_mpi_bufs
+      FUNCTION cp2k_hpc_pw_owner_nelem(handle, yz_mode) RESULT(nelem) &
+         BIND(C, name="cp2k_hpc_pw_owner_nelem")
+         IMPORT :: C_INT, C_INT64_T
+         INTEGER(KIND=C_INT), VALUE                         :: handle, yz_mode
+         INTEGER(KIND=C_INT64_T)                            :: nelem
+      END FUNCTION cp2k_hpc_pw_owner_nelem
+      FUNCTION cp2k_hpc_pw_bind_owner_buf(handle, yz_mode, owner_buf, owner_len) RESULT(ok) &
+         BIND(C, name="cp2k_hpc_pw_bind_owner_buf")
+         IMPORT :: C_INT, C_INT64_T, C_PTR
+         INTEGER(KIND=C_INT), VALUE                         :: handle, yz_mode
+         TYPE(C_PTR), VALUE                                 :: owner_buf
+         INTEGER(KIND=C_INT64_T), VALUE                     :: owner_len
+         INTEGER(KIND=C_INT)                                :: ok
+      END FUNCTION cp2k_hpc_pw_bind_owner_buf
       SUBROUTINE cp2k_hpc_pw_r3d_yz_fw_pack(handle, r3d) BIND(C, name="cp2k_hpc_pw_r3d_yz_fw_pack")
          IMPORT :: C_DOUBLE, C_INT
          INTEGER(KIND=C_INT), VALUE                         :: handle
@@ -3134,17 +3156,20 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Bind persistent C++ MPI buffers and Alltoallv count/displacement tables for a PW plan.
 ! **************************************************************************************************
-                  SUBROUTINE pw_hpc_mpi_bind(plan_h, use_half, yz_mode, pw_grid, ctx, ok, allow_bind)
+                  SUBROUTINE pw_hpc_mpi_bind(plan_h, use_half, yz_mode, pw_grid, ctx, ok, allow_bind, allow_owner)
                      INTEGER(KIND=C_INT), INTENT(IN)                    :: plan_h, use_half, yz_mode
                      TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
                      TYPE(pw_hpc_mpi_ctx_t), INTENT(OUT)               :: ctx
                      LOGICAL, INTENT(OUT)                               :: ok
-                     LOGICAL, INTENT(IN), OPTIONAL                      :: allow_bind
+                     LOGICAL, INTENT(IN), OPTIONAL                      :: allow_bind, allow_owner
 
                      INTEGER                                            :: chk(3), mode_i, np
                      INTEGER(KIND=C_INT)                                :: rc
-                     INTEGER(KIND=C_INT64_T)                            :: rr_len, sb_len
-                     LOGICAL                                            :: do_bind, local_ok
+                     INTEGER(KIND=C_INT64_T)                            :: owner_nelem, rr_len, sb_len
+                     INTEGER(KIND=int_8)                                :: ochk(5)
+                     LOGICAL                                            :: do_bind, local_ok, &
+                                                                           local_owner_ok, &
+                                                                           try_owner, want_owner
                      TYPE(C_PTR)                                        :: bw_rc_p, bw_rd_p, bw_sc_p, &
                                                                            bw_sd_p, fw_rc_p, fw_rd_p, &
                                                                            fw_sc_p, fw_sd_p, rr_ptr, &
@@ -3153,8 +3178,62 @@ CONTAINS
                      np = pw_grid%para%group%num_pe
                      ctx%plan_h = plan_h
                      ctx%buf_bound = .FALSE.
+                     ctx%owner_mode = .FALSE.
+                     NULLIFY (ctx%owner_buf, ctx%exchange)
                      do_bind = (plan_h >= 0_C_INT .AND. np > 0)
                      IF (PRESENT(allow_bind)) do_bind = do_bind .AND. allow_bind
+                     want_owner = .FALSE.
+                     IF (PRESENT(allow_owner)) want_owner = allow_owner
+
+                     IF (want_owner) THEN
+                        owner_nelem = 0_C_INT64_T
+                        local_owner_ok = (do_bind .AND. use_half /= 0_C_INT .AND. &
+                                          yz_mode == 1_C_INT .AND. ASSOCIATED(pw_grid%para%exchange))
+                        IF (local_owner_ok) THEN
+                           owner_nelem = cp2k_hpc_pw_owner_nelem(plan_h, yz_mode)
+                           local_owner_ok = (owner_nelem > 0_C_INT64_T)
+                        END IF
+                        ochk(1) = MERGE(1_int_8, 0_int_8, local_owner_ok)
+                        ochk(2) = MERGE(1_int_8, 0_int_8, use_half /= 0_C_INT)
+                        ochk(3) = -ochk(2)
+                        ochk(4) = INT(owner_nelem, KIND=int_8)
+                        ochk(5) = -ochk(4)
+                        CALL pw_grid%para%group%min(ochk)
+                        try_owner = (ochk(1) == 1_int_8 .AND. ochk(2) == -ochk(3) .AND. &
+                                     ochk(4) == -ochk(5) .AND. ochk(4) > 0_int_8)
+                        IF (try_owner) THEN
+                           CALL pw_exchange_acquire(pw_grid%para%exchange, INT(owner_nelem, KIND=int_8), &
+                                                    ctx%owner_buf)
+                           local_ok = .FALSE.
+                           IF (ASSOCIATED(ctx%owner_buf)) THEN
+                              IF (SIZE(ctx%owner_buf, KIND=int_8) >= INT(owner_nelem, KIND=int_8)) THEN
+                                 rc = cp2k_hpc_pw_bind_owner_buf( &
+                                      plan_h, yz_mode, C_LOC(ctx%owner_buf(1)), &
+                                      INT(SIZE(ctx%owner_buf, KIND=int_8), KIND=C_INT64_T))
+                                 IF (rc /= 0_C_INT) THEN
+                                    ctx%buf_bound = .TRUE.
+                                    local_ok = .TRUE.
+                                 END IF
+                              END IF
+                           END IF
+                           chk(1) = MERGE(1, 0, local_ok)
+                           CALL pw_grid%para%group%min(chk(1))
+                           IF (chk(1) == 1) THEN
+                              ctx%owner_mode = .TRUE.
+                              ctx%exchange => pw_grid%para%exchange
+                              ok = .TRUE.
+                              RETURN
+                           END IF
+                           IF (ctx%buf_bound) THEN
+                              CALL cp2k_hpc_pw_release_mpi_bufs(plan_h)
+                              ctx%buf_bound = .FALSE.
+                           END IF
+                           IF (ASSOCIATED(ctx%owner_buf)) THEN
+                              CALL pw_exchange_release(pw_grid%para%exchange, ctx%owner_buf)
+                           END IF
+                        END IF
+                     END IF
+
                      local_ok = .FALSE.
                      IF (do_bind) THEN
                         rc = cp2k_hpc_pw_acquire_mpi_bufs(plan_h, use_half, yz_mode, rr_ptr, &
@@ -3204,6 +3283,11 @@ CONTAINS
                         CALL cp2k_hpc_pw_release_mpi_bufs(ctx%plan_h)
                         ctx%buf_bound = .FALSE.
                      END IF
+                     IF (ASSOCIATED(ctx%owner_buf)) THEN
+                        CALL pw_exchange_release(ctx%exchange, ctx%owner_buf)
+                     END IF
+                     ctx%owner_mode = .FALSE.
+                     NULLIFY (ctx%exchange)
                      IF (ctx%plan_h >= 0_C_INT) THEN
                         CALL cp2k_hpc_pw_plan_release(ctx%plan_h)
                         ctx%plan_h = -1_C_INT
@@ -3239,7 +3323,8 @@ CONTAINS
                      plan_h = -1_C_INT
                      is_half = 0_C_INT
                      IF (local_ok) plan_h = pw_hpc_plan_get(pw_grid, .TRUE., is_half)
-                     CALL pw_hpc_mpi_bind(plan_h, is_half, 1_C_INT, pw_grid, mpi, bind_ok, allow_bind=local_ok)
+                     CALL pw_hpc_mpi_bind(plan_h, is_half, 1_C_INT, pw_grid, mpi, bind_ok, &
+                                          allow_bind=local_ok, allow_owner=.TRUE.)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
@@ -3253,8 +3338,12 @@ CONTAINS
                         ELSE
                            CALL cp2k_hpc_pw_r3d_yz_fw_pack(plan_h, dummy_r)
                         END IF
-                        CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
-                                                         mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                        IF (mpi%owner_mode) THEN
+                           CALL pw_exchange_sync(mpi%exchange)
+                        ELSE
+                           CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
+                                                            mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                        END IF
                         IF (SIZE(pw_c1d) > 0) THEN
                            CALL cp2k_hpc_pw_r3d_x_fw_gather(plan_h, norm, pw_c1d)
                         ELSE
@@ -3266,8 +3355,12 @@ CONTAINS
                         ELSE
                            CALL cp2k_hpc_pw_r3d_scatter_x_bw(plan_h, dummy_c)
                         END IF
-                        CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
-                                                         mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
+                        IF (mpi%owner_mode) THEN
+                           CALL pw_exchange_sync(mpi%exchange)
+                        ELSE
+                           CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
+                                                            mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
+                        END IF
                         IF (SIZE(r3d) > 0) THEN
                            CALL cp2k_hpc_pw_r3d_yz_bw_unpack(plan_h, r3d)
                         ELSE
@@ -3555,7 +3648,7 @@ CONTAINS
 
                      plan_h = pw_hpc_plan_get(pw_grid, .TRUE., is_half)
                      CALL pw_hpc_mpi_bind(plan_h, 1_C_INT, 1_C_INT, pw_grid, mpi, bind_ok, &
-                                           allow_bind=(is_half /= 0_C_INT))
+                                           allow_bind=(is_half /= 0_C_INT), allow_owner=.TRUE.)
                      IF (.NOT. bind_ok) RETURN
 
                      CALL timeset(routineN, handle)
@@ -3574,20 +3667,29 @@ CONTAINS
                         ELSE
                            CALL cp2k_hpc_pw_r3d_yz_fw_pack(plan_h, dummy_r)
                         END IF
-                        CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
-                                                         mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                        IF (mpi%owner_mode) THEN
+                           CALL pw_exchange_sync(mpi%exchange)
+                        ELSE
+                           CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
+                                                            mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                        END IF
                         CALL cp2k_hpc_pw_ray_x_fw_store_rks(plan_h, norm)
                      END IF
                      DO idir = 1, 3
                         CALL cp2k_hpc_pw_ray_derive_x_bw_rks(plan_h, INT(idir - 1, KIND=C_INT), &
                                                               b_vec(idir), INT(nyq(idir), KIND=C_INT))
-                        CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
-                                                         mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
+                        IF (mpi%owner_mode) THEN
+                           CALL pw_exchange_sync(mpi%exchange)
+                        ELSE
+                           CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
+                                                            mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
+                        END IF
                         IF (SIZE(drho_a(idir)%array) > 0 .AND. SIZE(drho_b(idir)%array) > 0) THEN
                            CALL cp2k_hpc_pw_r3d_yz_bw_unpack(plan_h, drho_a(idir)%array)
                         ELSE
                            CALL cp2k_hpc_pw_r3d_yz_bw_unpack(plan_h, dummy_r)
                         END IF
+                        IF (mpi%owner_mode) CALL pw_exchange_sync(mpi%exchange)
                      END DO
 
                      ! Spin beta
@@ -3603,20 +3705,29 @@ CONTAINS
                         ELSE
                            CALL cp2k_hpc_pw_r3d_yz_fw_pack(plan_h, dummy_r)
                         END IF
-                        CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
-                                                         mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                        IF (mpi%owner_mode) THEN
+                           CALL pw_exchange_sync(mpi%exchange)
+                        ELSE
+                           CALL pw_grid%para%group%alltoall(mpi%rr_f, mpi%fw_sc, mpi%fw_sd, &
+                                                            mpi%sb_f, mpi%fw_rc, mpi%fw_rd)
+                        END IF
                         CALL cp2k_hpc_pw_ray_x_fw_store_rks(plan_h, norm)
                      END IF
                      DO idir = 1, 3
                         CALL cp2k_hpc_pw_ray_derive_x_bw_rks(plan_h, INT(idir - 1, KIND=C_INT), &
                                                               b_vec(idir), INT(nyq(idir), KIND=C_INT))
-                        CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
-                                                         mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
+                        IF (mpi%owner_mode) THEN
+                           CALL pw_exchange_sync(mpi%exchange)
+                        ELSE
+                           CALL pw_grid%para%group%alltoall(mpi%sb_f, mpi%bw_sc, mpi%bw_sd, &
+                                                            mpi%rr_f, mpi%bw_rc, mpi%bw_rd)
+                        END IF
                         IF (SIZE(drho_b(idir)%array) > 0) THEN
                            CALL cp2k_hpc_pw_r3d_yz_bw_unpack(plan_h, drho_b(idir)%array)
                         ELSE
                            CALL cp2k_hpc_pw_r3d_yz_bw_unpack(plan_h, dummy_r)
                         END IF
+                        IF (mpi%owner_mode .AND. idir < 3) CALL pw_exchange_sync(mpi%exchange)
                      END DO
 
                      CALL pw_hpc_mpi_release(mpi)

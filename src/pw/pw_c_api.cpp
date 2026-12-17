@@ -55,6 +55,16 @@ void cp2k_hpc_pw_release_mpi_bufs(int32_t handle) {
   cp2k::pw::PwPlanRegistry::instance().release_mpi_bufs(handle);
 }
 
+int64_t cp2k_hpc_pw_owner_nelem(int32_t handle, int32_t yz_mode) {
+  return cp2k::pw::PwPlanRegistry::instance().owner_nelem(handle, yz_mode);
+}
+
+int32_t cp2k_hpc_pw_bind_owner_buf(int32_t handle, int32_t yz_mode,
+                                   void *owner_buf, int64_t owner_len) {
+  return cp2k::pw::PwPlanRegistry::instance().bind_owner_buf(
+      handle, yz_mode, owner_buf, owner_len);
+}
+
 void cp2k_hpc_pw_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
                                 int64_t *pool_aux_cap, int32_t *pool_pinned,
                                 int32_t *pinned_plans) {
@@ -266,6 +276,10 @@ int32_t cp2k_hpc_pw_acquire_mpi_bufs(
   return 0;
 }
 void cp2k_hpc_pw_release_mpi_bufs(int32_t) {}
+int64_t cp2k_hpc_pw_owner_nelem(int32_t, int32_t) { return 0; }
+int32_t cp2k_hpc_pw_bind_owner_buf(int32_t, int32_t, void *, int64_t) {
+  return 0;
+}
 void cp2k_hpc_pw_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
                                 int64_t *pool_aux_cap, int32_t *pool_pinned,
                                 int32_t *pinned_plans) {

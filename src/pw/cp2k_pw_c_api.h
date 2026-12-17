@@ -63,6 +63,10 @@ int32_t cp2k_hpc_pw_acquire_mpi_bufs(
     const int32_t **bw_sdispl, const int32_t **bw_rcount,
     const int32_t **bw_rdispl);
 void cp2k_hpc_pw_release_mpi_bufs(int32_t handle);
+/* Query/bind externally owned shared Half-Z owner-block exchange buffer. */
+int64_t cp2k_hpc_pw_owner_nelem(int32_t handle, int32_t yz_mode);
+int32_t cp2k_hpc_pw_bind_owner_buf(int32_t handle, int32_t yz_mode,
+                                   void *owner_buf, int64_t owner_len);
 void cp2k_hpc_pw_scratch_stats(int64_t *pool_rr_cap, int64_t *pool_sb_cap,
                                 int64_t *pool_aux_cap, int32_t *pool_pinned,
                                 int32_t *pinned_plans);

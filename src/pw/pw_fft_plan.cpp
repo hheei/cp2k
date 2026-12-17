@@ -314,6 +314,8 @@ bool build_x_plans(PwPlan &p, int cur_nth, int32_t pf_self, int32_t ph_self) {
 } // namespace
 
 fftw_complex *PwPlan::rr_data(bool full_z) noexcept {
+  if (lease.leased && lease.using_owner)
+    return (!full_z && is_half && owner_ok) ? lease.owner_base : nullptr;
   const size_t need = (full_z || !is_half) ? rr_len_full : rr_len_half;
   if (lease.leased)
     return (lease.rr_ptr && lease.rr_cap >= need) ? lease.rr_ptr : nullptr;
@@ -329,8 +331,11 @@ fftw_complex *PwPlan::rr_data(bool full_z) noexcept {
 
 fftw_complex *PwPlan::sb_data(bool full_z) noexcept {
   const size_t need = (full_z || !is_half) ? sb_len_full : sb_len_half;
-  if (lease.leased)
+  if (lease.leased) {
+    if (lease.using_owner && (full_z || !is_half))
+      return nullptr;
     return (lease.sb_ptr && lease.sb_cap >= need) ? lease.sb_ptr : nullptr;
+  }
   if (!priv.sb_buf.ensure(need, true)) {
     lease.sb_ptr = nullptr;
     lease.sb_cap = 0;
@@ -803,6 +808,76 @@ int32_t PwPlanRegistry::ensure_plan(
   p.aux_len_full = static_cast<size_t>(
       std::max<int64_t>(static_cast<int64_t>(nx) * p.nrays_self_full, 1));
 
+  p.owner_block_off.assign(np, 0);
+  p.owner_block_len.assign(np, 0);
+  p.owner_write_disp.assign(np, 0);
+  p.owner_total = 0;
+  p.owner_local_off = 0;
+  p.owner_local_cap = 0;
+  p.owner_ok = false;
+  if (p.is_half && nx_loc == x_cnt[my_pos]) {
+    std::vector<uint8_t> x_seen(static_cast<size_t>(nx), 0);
+    bool x_disjoint = true;
+    for (int32_t ip = 0; ip < np && x_disjoint; ++ip) {
+      if (x_cnt[ip] < 0) {
+        x_disjoint = false;
+        break;
+      }
+      if (x_cnt[ip] == 0)
+        continue;
+      if (x_start[ip] < 0 ||
+          static_cast<int64_t>(x_start[ip]) + x_cnt[ip] > nx) {
+        x_disjoint = false;
+        break;
+      }
+      for (int32_t x = x_start[ip]; x < x_start[ip] + x_cnt[ip]; ++x) {
+        if (x_seen[static_cast<size_t>(x)]) {
+          x_disjoint = false;
+          break;
+        }
+        x_seen[static_cast<size_t>(x)] = 1;
+      }
+    }
+    if (x_disjoint) {
+      constexpr int64_t kMaxOwnerElems = INT64_MAX / 2;
+      int64_t total = 0;
+      bool ok = true;
+      const int64_t x0_me =
+          (nx_loc > 0) ? static_cast<int64_t>(x_start[my_pos]) : 0;
+      for (int32_t ip = 0; ip < np; ++ip) {
+        const int64_t ph = p.pitch_half[ip];
+        if (ph < 0 ||
+            static_cast<int64_t>(nx) >
+                kMaxOwnerElems / std::max<int64_t>(ph, 1)) {
+          ok = false;
+          break;
+        }
+        const int64_t raw = static_cast<int64_t>(nx) * ph;
+        if (raw > kMaxOwnerElems - 4) {
+          ok = false;
+          break;
+        }
+        const int64_t blk = std::max<int64_t>(((raw + 3) / 4) * 4, 4);
+        if (total > kMaxOwnerElems - blk) {
+          ok = false;
+          break;
+        }
+        p.owner_block_off[ip] = total;
+        p.owner_block_len[ip] = blk;
+        p.owner_write_disp[ip] = (nx_loc > 0) ? (total + x0_me * ph) : total;
+        total += blk;
+      }
+      if (ok && total > 0 &&
+          p.owner_block_len[my_pos] >=
+              static_cast<int64_t>(p.sb_len_half)) {
+        p.owner_total = total;
+        p.owner_local_off = p.owner_block_off[my_pos];
+        p.owner_local_cap = p.owner_block_len[my_pos];
+        p.owner_ok = true;
+      }
+    }
+  }
+
   p.fftw.thr.resize(static_cast<size_t>(cur_nth));
   const size_t x_wrk_sz = static_cast<size_t>(kPwXChunk) * nx;
   for (auto &w : p.fftw.thr) {
@@ -960,6 +1035,72 @@ void PwPlanRegistry::release_mpi_bufs(int32_t handle) noexcept {
   }
   if (p.lease.pin_count > 0)
     --p.lease.pin_count;
+}
+
+int64_t PwPlanRegistry::owner_nelem(int32_t handle, int32_t yz_mode) noexcept {
+  if (handle < 0 || handle >= kPwMaxPlans || yz_mode != 1)
+    return 0;
+  std::lock_guard<std::mutex> lk(mu_);
+  PwPlan &p = plans_[handle];
+  if (!p.in_use || p.lease.leased || !p.is_half || !p.owner_ok ||
+      p.owner_total <= 0)
+    return 0;
+  if (!ensure_r2c_plans_locked(p))
+    return 0;
+  return p.owner_total;
+}
+
+int32_t PwPlanRegistry::bind_owner_buf(int32_t handle, int32_t yz_mode,
+                                       void *owner_buf,
+                                       int64_t owner_len) noexcept {
+  if (handle < 0 || handle >= kPwMaxPlans || yz_mode != 1 ||
+      owner_buf == nullptr || owner_len <= 0)
+    return 0;
+  if ((reinterpret_cast<uintptr_t>(owner_buf) & 63U) != 0)
+    return 0;
+
+  std::lock_guard<std::mutex> lk(mu_);
+  PwPlan &p = plans_[handle];
+  if (!p.in_use || p.lease.leased || !p.is_half || !p.owner_ok ||
+      p.owner_total <= 0 || owner_len < p.owner_total)
+    return 0;
+  if (p.owner_local_off < 0 ||
+      p.owner_local_cap < static_cast<int64_t>(p.sb_len_half) ||
+      p.owner_local_off + p.owner_local_cap > p.owner_total)
+    return 0;
+  if (!ensure_r2c_plans_locked(p))
+    return 0;
+
+  const size_t need_aux = p.aux_len_half;
+  if (!pool_.pinned) {
+    if (!pool_.aux_buf.ensure(need_aux))
+      return 0;
+    pool_.pinned = true;
+    pool_.owner_handle = handle;
+    p.lease.using_pool = true;
+    p.lease.aux_ptr = pool_.aux_buf.data();
+    p.lease.aux_cap = pool_.aux_buf.size();
+  } else {
+    if (!p.priv.aux_buf.ensure(need_aux)) {
+      p.priv.reset();
+      return 0;
+    }
+    p.lease.using_pool = false;
+    p.lease.aux_ptr = p.priv.aux_buf.data();
+    p.lease.aux_cap = p.priv.aux_buf.size();
+  }
+
+  auto *base = static_cast<fftw_complex *>(owner_buf);
+  p.lease.leased = true;
+  p.lease.using_owner = true;
+  p.lease.owner_base = base;
+  p.lease.owner_cap = static_cast<size_t>(owner_len);
+  p.lease.rr_ptr = nullptr;
+  p.lease.rr_cap = 0;
+  p.lease.sb_ptr = base + p.owner_local_off;
+  p.lease.sb_cap = static_cast<size_t>(p.owner_local_cap);
+  ++p.lease.pin_count;
+  return 1;
 }
 
 bool PwPlanRegistry::ensure_aux(PwPlan &p, size_t need) noexcept {

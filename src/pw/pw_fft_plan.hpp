@@ -202,27 +202,41 @@ struct PwPlan {
   size_t sb_len_half = 1, sb_len_full = 1;
   size_t aux_len_half = 1, aux_len_full = 1;
 
-  /* Active scratch binding (borrowed from PwScratchPool or private fallback) */
+  /* Precomputed Half-Z shared owner-block layout (checked complex offsets) */
+  std::vector<int64_t> owner_block_off, owner_block_len, owner_write_disp;
+  int64_t owner_total = 0;
+  int64_t owner_local_off = 0;
+  int64_t owner_local_cap = 0;
+  bool owner_ok = false;
+
+  /* Active scratch binding (borrowed from PwScratchPool, owner window, or
+   * private fallback) */
   struct ScratchLease {
     int32_t pin_count = 0;
     bool leased = false;
     bool using_pool = false;
+    bool using_owner = false;
     fftw_complex *rr_ptr = nullptr;
     size_t rr_cap = 0;
     fftw_complex *sb_ptr = nullptr;
     size_t sb_cap = 0;
     fftw_complex *aux_ptr = nullptr;
     size_t aux_cap = 0;
+    fftw_complex *owner_base = nullptr;
+    size_t owner_cap = 0;
 
     void clear_binding() noexcept {
       leased = false;
       using_pool = false;
+      using_owner = false;
       rr_ptr = nullptr;
       rr_cap = 0;
       sb_ptr = nullptr;
       sb_cap = 0;
       aux_ptr = nullptr;
       aux_cap = 0;
+      owner_base = nullptr;
+      owner_cap = 0;
     }
   } lease{};
 
@@ -326,6 +340,10 @@ public:
       const int32_t **bw_rcount, const int32_t **bw_rdispl) noexcept;
 
   void release_mpi_bufs(int32_t handle) noexcept;
+
+  int64_t owner_nelem(int32_t handle, int32_t yz_mode) noexcept;
+  int32_t bind_owner_buf(int32_t handle, int32_t yz_mode, void *owner_buf,
+                         int64_t owner_len) noexcept;
 
   bool ensure_aux(PwPlan &p, size_t need) noexcept;
 

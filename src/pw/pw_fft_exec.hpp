@@ -42,11 +42,16 @@ inline void transfer_plane_rr(const PwPlan &p, fftw_complex *rr_base,
                               int32_t ix, fftw_complex *c_out,
                               bool use_half) noexcept {
   const int32_t np = p.np;
+  const bool use_owner = use_half && p.lease.using_owner;
   const int32_t *nray = use_half ? p.nray_half.data() : p.nray_full.data();
   const int32_t *pitch = use_half ? p.pitch_half.data() : p.pitch_full.data();
-  const int32_t *disp =
+  const int32_t *disp32 =
       IsPack ? (use_half ? p.fw_sd_half.data() : p.fw_sd_full.data())
              : (use_half ? p.bw_rd_half.data() : p.bw_rd_full.data());
+  const int64_t *disp64 = use_owner ? p.owner_write_disp.data() : nullptr;
+  auto disp_of = [&](int32_t ip) noexcept -> int64_t {
+    return use_owner ? disp64[ip] : static_cast<int64_t>(disp32[ip]);
+  };
   const int32_t *lin = use_half ? p.half_lin.data() : p.full_lin.data();
   const int32_t *off = use_half ? p.half_lin_off.data() : p.full_lin_off.data();
   const int32_t *toff =
@@ -116,8 +121,7 @@ inline void transfer_plane_rr(const PwPlan &p, fftw_complex *rr_base,
         if (len <= 0)
           continue;
         double *rr_seg = reinterpret_cast<double *>(
-            rr_base + static_cast<int64_t>(disp[ip]) +
-            static_cast<int64_t>(ix) * pitch[ip] + ir0);
+            rr_base + disp_of(ip) + static_cast<int64_t>(ix) * pitch[ip] + ir0);
         copy_seg(lin + off[ip] + ir0, rr_seg, len, true);
       }
     }
@@ -126,8 +130,7 @@ inline void transfer_plane_rr(const PwPlan &p, fftw_complex *rr_base,
         const int32_t nr = nray[ip], pr = pitch[ip];
         if (pr > nr && nr > 0) {
           double *dst = reinterpret_cast<double *>(
-              rr_base + static_cast<int64_t>(disp[ip]) +
-              static_cast<int64_t>(ix) * pr);
+              rr_base + disp_of(ip) + static_cast<int64_t>(ix) * pr);
           for (int32_t r = nr; r < pr; ++r)
             dst[2LL * r + 0] = dst[2LL * r + 1] = 0.0;
         }
@@ -142,8 +145,7 @@ inline void transfer_plane_rr(const PwPlan &p, fftw_complex *rr_base,
       continue;
     const int32_t pr = pitch[ip];
     double *rr_seg = reinterpret_cast<double *>(
-        rr_base + static_cast<int64_t>(disp[ip]) +
-        static_cast<int64_t>(ix) * pr);
+        rr_base + disp_of(ip) + static_cast<int64_t>(ix) * pr);
     copy_seg(lin + off[ip], rr_seg, nr, false);
     if constexpr (IsPack) {
       for (int32_t r = nr; r < pr; ++r)
