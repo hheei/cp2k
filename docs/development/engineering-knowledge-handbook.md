@@ -79,7 +79,7 @@ Observed on Zen 5 (AVX-512, 16 physical cores, DDR5) under MPI-dominant `16×1T`
 | --- | --- | --- |
 | **Pure C++20 `cp2k_simd_math.hpp` vs. MLIR AOT** | GCC 14.2 ZMM auto-vectorization with branchless `select_bits` + `-fno-math-errno`: `optb86b` `3.98` vs. MLIR `4.49 ns/pt`; XC/PBE `0.94×`–`2.51×` parity with `<= 6.58e-16` err and `0` `@plt` calls. | Phase 4 retired MLIR/LLVM-20 build stack entirely into pure C++20 + GCC/Clang vectorization. |
 | **Strict-FP `libmvec` vs. `cp2k_simd_math.hpp`** (`-O3 -march=znver5 -fno-math-errno`, no `-ffast-math`) | GCC 14 emits no `libmvec` calls: `libm` scalar calls cost `31.27` vs. `3.98 ns/pt` (`optB86b+pw92`) and `8× exp@PLT` (`core_ppl_aux`). | Use `cp2k_simd_math.hpp` for vectorized fused FP64 loops; general non-fused code uses `libm`. |
-| **LIBXSMM `libxsmm_meqn` vs. fused `vdw_energy_packed`** (`1T`, `NQS=20`) | Direct vector kernel `96.08 ns/mode`; C++ + `libxsmm_dispatch_gemm` `109.65` (`1.14×` slower); `libxsmm_meqn` + GEMM `117.98` (`1.23×` slower, cannot fuse). | Keep direct fused C++20 kernel; LIBXSMM stays at DBCSR/DBM/Grid GEMM boundaries. |
+| **LIBXSMM vs. fused vdW contraction** (`1T`, `NQS=20`) | Original `vdw_energy_packed` `96.08 ns/mode`; C++ + `libxsmm_dispatch_gemm` `109.65` (`1.14×` slower); `libxsmm_meqn` + GEMM `117.98` (`1.23×` slower, cannot fuse). | Keep the fused [`vdw_contract`](hotspots/vdw-contract-4.md); LIBXSMM stays at DBCSR/DBM/Grid GEMM boundaries. |
 | **`src/ot/` custom distributed $N\times N$ inversion vs. ScaLAPACK/DBCSR** | `h2o64` `-0.14 s`, `h2o128` `0.001 s`, Struct A `0.609 s` (`0.18%`) gain, and loses to 2D block-cyclic ScaLAPACK at $P \ge 64$. | Retired custom inversion; keep read-only import + 1D slab residency. |
 
 ### 3.3 Anti-Patterns & Measured Pitfalls

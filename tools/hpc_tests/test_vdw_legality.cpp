@@ -1072,11 +1072,10 @@ void test_vdw_q0_bin_legality() {
               "(ties, q_end, NaN, edge-repair, tails, eo=0, nqs={20,12,25,129})\n");
 }
 
-void test_w3_2a2_transpose_and_2ch() {
+void test_transpose_and_2ch() {
   cp2k_vdw_transpose_xyz_to_zyx(0, 5, 9, nullptr, nullptr);
   cp2k_vdw_transpose_xyz_sum2_to_zyx(7, 0, 9, nullptr, nullptr, nullptr);
   cp2k_vdw_transpose_xyz_add_to_zyx(7, 5, 0, nullptr, nullptr);
-  cp2k::vdw::vdw_transpose_zyx_to_xyz(0, 1, 1, nullptr, nullptr);
   cp2k_vdw_transpose_zyx_add_to_xyz(1, 0, 1, nullptr, nullptr);
 
   const int nxs[] = {1, 7, 13, 34};
@@ -1131,10 +1130,10 @@ void test_w3_2a2_transpose_and_2ch() {
                 fail("cp2k_vdw_transpose_xyz_sum2_to_zyx mismatch");
             }
 
-        cp2k::vdw::vdw_transpose_zyx_to_xyz(nx, ny, nz, dst_zyx, dst_xyz);
+        cp2k_vdw_transpose_xyz_to_zyx(nz, ny, nx, dst_zyx, dst_xyz);
         for (size_t i = 0; i < n; i++) {
           if (std::fabs(dst_xyz[i] - (a_xyz[i] + b_xyz[i])) > 1e-15)
-            fail("cp2k::vdw::vdw_transpose_zyx_to_xyz mismatch");
+            fail("inverse X/Z transpose mismatch");
         }
 
         cp2k_vdw_transpose_zyx_add_to_xyz(nx, ny, nz, dst_zyx, dst_xyz);
@@ -1966,6 +1965,26 @@ void test_vdw_auto2ch_and_cancellation() {
               max_rel_r, max_rel_p, max_rel_h);
 }
 
+void test_vdw_matvec() {
+  // Non-symmetric matrix and distinct real/imaginary parts catch layout swaps.
+  const double kernel[] = {1, 2, -3, 4, 0, 5, 6, 7, 8};
+  const double t[4][3] = {{1, 2, 3}, {-1, 2, 4}, {0, 1, -2}, {7, 0, 1}};
+  double pair[4][3]{}, single[2][3]{};
+  cp2k_vdw_matvec_b2(3, kernel, t[0], t[1], t[2], t[3], pair[0], pair[1],
+                     pair[2], pair[3]);
+  for (int r : {0, 2}) {
+    cp2k_vdw_matvec_b1(3, kernel, t[r], t[r + 1], single[0], single[1]);
+    for (int c : {0, 1}) {
+      const auto &[a, b, d] = t[r + c];
+      const double expected[] = {a + 4 * b + 6 * d, 2 * a + 7 * d,
+                                 -3 * a + 5 * b + 8 * d};
+      for (int i = 0; i < 3; ++i)
+        if (single[c][i] != expected[i] || pair[r + c][i] != expected[i])
+          fail("vdW single/paired matrix-vector product mismatch");
+    }
+  }
+}
+
 void test_vdw_transpose3_and_plane_ops() {
   const int nx = 17, ny = 19, nz = 23;
   const size_t n = static_cast<size_t>(nx) * ny * nz;
@@ -2146,7 +2165,8 @@ int main() {
   test_rtile_fw_gather_div3();
   test_div_hpot_and_bw_pad();
   test_vdw_q0_bin_legality();
-  test_w3_2a2_transpose_and_2ch();
+  test_transpose_and_2ch();
+  test_vdw_matvec();
   test_vdw_k2_spline_and_accum();
   test_vdw_auto2ch_and_cancellation();
   test_vdw_transpose3_and_plane_ops();

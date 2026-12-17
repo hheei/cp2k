@@ -11,7 +11,10 @@ FFT ownership. The measurements below are **separate** two-node C2 comparisons
 
 `RES_OLD` includes the [certified OT bound](../cupc-fft-ownership.md#separating-ot-drift-from-the-vdw-change).
 `RES_NEW` is a different run in each comparison. The percentages do not add.
-The later `7db6057` refactor was checked locally; these timings predate it.
+These timings predate the subsequent C++ refactors. See the local
+[PW microbenchmarks](pw-pack-3d-box.md#current-c-implementation-and-local-checks)
+and [numerical comparisons](vdw-plane-copies.md#independent-x-fft-regression-and-local-cp2k-checks)
+for the shared kernels.
 For layout and convergence results see [two-node scaling](../cupc-ileqm-scaling.md)
 and [hybrid MPI/OpenMP](../cupc-ileqm-hybrid.md).
 

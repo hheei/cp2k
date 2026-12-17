@@ -1,9 +1,9 @@
 # Half-Z vdW contraction: `vdw_contract<4>`
 
 **Reject shrinking the tile to avoid spills.** The 20-channel
-specialization of [`vdw_contract<4>`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1080-L1089)
-([`contract_tile<4>`](../../../src/qs_dispersion_nonloc_kernels.hpp#L78-L113),
-called from [`qs_dispersion_nonloc_ops.cpp`](../../../src/qs_dispersion_nonloc_ops.cpp#L575-L578))
+specialization of [`vdw_contract<4>`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1006-L1021)
+([`contract_tile<4>`](../../../src/qs_dispersion_nonloc_kernels.hpp#L79-L112),
+called from [`qs_dispersion_nonloc_ops.cpp`](../../../src/qs_dispersion_nonloc_ops.cpp#L569-L572))
 has zero stack memory operands in the hot `q1` accumulation loop. This finding
 applies to the measured `fefa3a3` AVX-512 EVEX binary (`libcp2k.so.2026.2.1`
 SHA-256 `a0f2817acfea62eb6feaa945aa393db1d2d5ca8bf814314248c8eebc9b3dcea4`), not

@@ -27,7 +27,7 @@ and `cp2k_hpc_vdw_energy_half.extracted`, not inclusive caller costs.
 
 For the 18 × 18 × 30 Å C2 cell at 350 Ry, the [ray partition](../../../src/qs_dispersion_nonloc.F#L1575-L1590)
 splits `ny × (nz/2 + 1) = 216 × 181 = 39,096` contiguous rays.
-[The contraction](../../../src/qs_dispersion_nonloc_ops.cpp#L529-L608) evaluates
+[The contraction](../../../src/qs_dispersion_nonloc_ops.cpp#L523-L607) evaluates
 all 216 X modes per ray: modes 0 and 108 use `vdw_contract<2>`, while 107
 positive/negative pairs use `vdw_contract<4>`. The 175 Ha cutoff does not
 prune this loop. The spline range check guards the table bounds.

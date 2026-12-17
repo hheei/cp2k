@@ -3,7 +3,7 @@
 Functions: `cp2k_vdw_pack_plane_contig`, `cp2k_vdw_unpack_plane_contig`,
 `cp2k_vdw_x_fft_{fw,bw}_chunk{,_contig}`, `cp2k_vdw_pack_rtile_plane`,
 `cp2k_vdw_x_fft_init`
-([`src/qs_dispersion_nonloc_kernels.hpp`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1580-L1765)
+([`src/qs_dispersion_nonloc_kernels.hpp`](../../../src/qs_dispersion_nonloc_kernels.hpp)
 and [`src/qs_dispersion_nonloc.F`](../../../src/qs_dispersion_nonloc.F#L1703-L2420)).
 
 **Use the linked FFTW provider's alignment classes for X-FFT execution.**
@@ -183,7 +183,7 @@ alone.
 ### X-transform contract
 
 During serial planning `vdw_r2c_plan_ensure` calls `cp2k_vdw_x_fft_init`.
-[`FftwAlignment`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1582-L1610)
+[`FftwAlignment`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1476-L1504)
 queries `fftw_alignment_of` for each double offset in two adjacent 64-byte
 blocks. `x_fft_alignment()` exposes the immutable result to OpenMP workers.
 A direct transform requires matching classes and a successful 64-byte
@@ -194,7 +194,7 @@ its input and writes A.
 Since `7db6057`, the four [C entry points](../../../src/qs_dispersion_nonloc_ops.cpp#L266-L300)
 translate single-channel and interleaved planes into an `XTransformBatch`.
 It centralizes complex strides and offsets into interleaved doubles.
-[`x_fft_forward` and `x_fft_backward`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1636-L1684)
+[`x_fft_forward` and `x_fft_backward`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1531-L1578)
 each implement one direction. Only the final backward chunk may clear
 padding, and only when the caller owns that padding.
 
@@ -291,14 +291,50 @@ and `STRESS = NONE, ANALYTICAL`. Maximum differences across the four runs:
 | --- | ---: | ---: | ---: |
 | Pre-alignment `dc41f383` vs alignment fix `0662cb2d` | 1.4e-14 | 0 | 2e-10 |
 | Alignment fix `0662cb2d` vs refactor `f5832ed3` | 1.4e-14 | 0 | 2e-10 |
+| Refactor `f5832ed3` vs shared C++ kernels `f59c2222` | 1.4e-14 | 0 | 1e-10 |
 
-For `7db6057`, `cp2k-dev build -j 8 --target cp2k.psmp` and all 12
-ASan/UBSan suites in `tools/hpc_tests/run_legality_tests.sh` passed. At 4 ranks × 2 threads, 73/73 cases passed across
-`QS/regtest-{dft-vdw-corr-1,dft-vdw-corr-3,ps-implicit-1-1,gpw-2-1,gpw-2-2,grid}`.
-The C++ operations unit also compiled with GCC without `__FFTW3`.
+For `f59c2222`, `cp2k-dev build -j 8 --target cp2k.psmp` and all 12
+ASan/UBSan suites in `tools/hpc_tests/run_legality_tests.sh` passed, including
+the independent 113-bit and finite-difference checks. At 4 ranks × 2 threads,
+153/153 cases passed across `QS/regtest-{dft-vdw-corr-1,dft-vdw-corr-3,ps-implicit-1-1,gpw-2-1,gpw-2-2,grid,gpw-3,ot}`.
+The modified translation units passed GCC syntax checks without `__FFTW3`
+and Clang syntax checks with it.
 
 ## Decision
 
 **Accept the alignment change.** Use the planning buffer only when the
 alignment contract prevents direct execution. Packing and unpacking between
 planes and the MPI exchange layout remain separate operations.
+
+## Shared C++ kernels
+
+The four plane pack/unpack entry points use one
+[`transfer_plane`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1581-L1615).
+Channel offsets scale by the batch width; gradient displacements arrive
+pre-scaled. Only packing writes padding. `transpose_xz` uses the PW transpose
+for each Y slice, swapping X and Z extents for the inverse. The ray gather
+uses the same complex transpose as the X transforms.
+
+Single and paired matrix-vector products share one loop with the original
+`q1` order. The energy sum uses ordered `std::accumulate`. The following
+changes leave the C ABI, FFTW alignment checks and IEEE edge cases intact:
+
+* Removed duplicate `if (n <= 0 || nqs < 2 || nqs > detail::kVdwMaxTabNqs)` in
+  [`vdw_q0_bin`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1055) (kept once
+  at [`cp2k_hpc_vdw_q0_bin`](../../../src/qs_dispersion_nonloc_ops.cpp#L196)
+  using `kVdwMaxTabNqs`, matching `cp2k_hpc_vdw_q0`/`vdw_q0`) and removed
+  unreachable `if (n <= 0) return;` in
+  [`vdw_div_hpot_ray`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1130)
+  (already validated by sole caller
+  [`cp2k_hpc_vdw_div_hpot_accum_tile`](../../../src/qs_dispersion_nonloc_ops.cpp#L610-L620)).
+* Replaced duplicated manual clamp/bounds boilerplate with `std::clamp<int64_t>`
+  in [`vdw_bin8_to_lo0`](../../../src/qs_dispersion_nonloc_kernels.hpp#L475-L477)
+  and [`compute_spline_weights`](../../../src/qs_dispersion_nonloc_ops.cpp#L50-L51),
+  reused `vdw_bin8_to_lo0` in `vdw_spline_theta_plane_kn_fast` and
+  `vdw_accum_pot_plane_kn_body`, and simplified `std::isunordered(s_q0, x_end) ||
+  s_q0 != x_end` to `s_q0 != x_end` (unchanged assembly on `objdump`).
+* **Verification (`tmp/cpp-slim/h1`)**: GCC 14 non-`__FFTW3` compile passed
+  (`after_no_fftw.o`), `objdump` confirmed identical code for
+  `cp2k_hpc_vdw_div_hpot_accum_tile` and `vdw_accum_pot_plane_kn_body`, and
+  all 12 ASan+UBSan suites in `tools/hpc_tests/run_legality_tests.sh`
+  (incl. 113-bit quad precision and `test_vdw_legality` at 1T/2T) passed.

@@ -16,10 +16,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace {
 
-using cp2k::vdw::kVdwPilotBatch;
+using cp2k::vdw::PlaneTransfer;
+using cp2k::vdw::transfer_plane;
+using cp2k::vdw::transpose_xz;
 
 cp2k::hpc::CachedEnvFlag g_vdw_persist_ws("CP2K_VDW_PERSIST_WS", 1);
 cp2k::hpc::CachedEnvFlag g_vdw_persist_thetas("CP2K_VDW_PERSIST_THETAS", 1);
@@ -44,11 +47,8 @@ inline int compute_spline_weights(double g, double dk, double inv_dk,
                                   double &D_out) noexcept {
   if (!(g < nr_points_dk))
     return 2;
-  int64_t k_i = static_cast<int64_t>(g * inv_dk);
-  if (k_i < 0)
-    k_i = 0;
-  if (k_i > nr_points - 1)
-    k_i = nr_points - 1;
+  int64_t k_i =
+      std::clamp<int64_t>(static_cast<int64_t>(g * inv_dk), 0, nr_points - 1);
   if (__builtin_expect(g < dk * static_cast<double>(k_i) && k_i > 0, 0))
     --k_i;
   else if (__builtin_expect(g >= dk * static_cast<double>(k_i + 1) &&
@@ -193,7 +193,7 @@ void cp2k_hpc_vdw_q0_bin(int32_t n, int32_t nqs, int32_t compute_bw,
                           const double *gx, const double *gy, const double *gz,
                           double *q0, double *dq0_drho, double *dq0_dgradrho,
                           int8_t *bin8_fw, int8_t *bin8_bw) {
-  if (n <= 0 || nqs < 2 || nqs > 128)
+  if (n <= 0 || nqs < 2 || nqs > cp2k::vdw::detail::kVdwMaxTabNqs)
     return;
   if (cp2k::hpc::diag_enabled())
     cp2k::hpc::runtime_diag().vdw_q0_calls.fetch_add(1,
@@ -302,55 +302,59 @@ void cp2k_vdw_pack_rtile_plane(int num_pe, int ix0, int idir0, const int *nray_h
                                const int *pitch_rt_h, const int *ray_off,
                                const int *sd3, const double *c_flat,
                                double *rr_h) {
-  cp2k::vdw::vdw_pack_rtile_plane(num_pe, ix0, idir0, nray_h, pitch_rt_h,
-                                  ray_off, sd3, c_flat, rr_h);
+  transfer_plane<PlaneTransfer::Pack>(
+      {num_pe, nray_h, pitch_rt_h, ray_off, sd3, 3 * size_t(ix0) + idir0},
+      c_flat, rr_h);
 }
 
 void cp2k_vdw_unpack_plane(int num_pe, int ix0, const int *nray_h,
                            const int *pitch_h, const int *ray_off,
                            const int *sdispl, const double *rr_h,
                            double *c_flat) {
-  cp2k::vdw::vdw_unpack_plane(num_pe, ix0, nray_h, pitch_h, ray_off, sdispl,
-                              rr_h, c_flat);
+  transfer_plane<PlaneTransfer::Unpack>(
+      {num_pe, nray_h, pitch_h, ray_off, sdispl, size_t(ix0)}, rr_h, c_flat);
 }
 
 void cp2k_vdw_pack_plane_contig(int num_pe, int ix0, int kc, int k_ch,
                                   const int *nray_h, const int *pitch_h,
                                   const int *ray_off, const int *sdispl,
                                   const double *c_flat, double *rr_h) {
-  cp2k::vdw::vdw_pack_plane_contig(num_pe, ix0, kc, k_ch, nray_h, pitch_h,
-                                   ray_off, sdispl, c_flat, rr_h);
+  transfer_plane<PlaneTransfer::Pack>(
+      {num_pe, nray_h, pitch_h, ray_off, sdispl, size_t(ix0) * kc + k_ch,
+       size_t(kc)},
+      c_flat, rr_h);
 }
 
 void cp2k_vdw_unpack_plane_contig(int num_pe, int ix0, int kc, int k_ch,
                                     const int *nray_h, const int *pitch_h,
                                     const int *ray_off, const int *sdispl,
                                     const double *rr_h, double *c_flat) {
-  cp2k::vdw::vdw_unpack_plane_contig(num_pe, ix0, kc, k_ch, nray_h, pitch_h,
-                                     ray_off, sdispl, rr_h, c_flat);
+  transfer_plane<PlaneTransfer::Unpack>(
+      {num_pe, nray_h, pitch_h, ray_off, sdispl, size_t(ix0) * kc + k_ch,
+       size_t(kc)},
+      rr_h, c_flat);
 }
 
 void cp2k_vdw_transpose_xyz_to_zyx(int nx_loc, int ny, int nz,
                                    const double *src_xyz, double *dst_zyx) {
-  cp2k::vdw::vdw_transpose_xyz_to_zyx(nx_loc, ny, nz, src_xyz, dst_zyx);
+  transpose_xz(nx_loc, ny, nz, {{src_xyz, dst_zyx}});
 }
 
 void cp2k_vdw_transpose_xyz_sum2_to_zyx(int nx_loc, int ny, int nz,
                                         const double *src1_xyz,
                                         const double *src2_xyz,
                                         double *dst_zyx) {
-  cp2k::vdw::vdw_transpose_xyz_sum2_to_zyx(nx_loc, ny, nz, src1_xyz, src2_xyz,
-                                           dst_zyx);
+  transpose_xz(nx_loc, ny, nz, {{src1_xyz, dst_zyx, src2_xyz}});
 }
 
 void cp2k_vdw_transpose_xyz_add_to_zyx(int nx_loc, int ny, int nz,
                                        const double *src_xyz, double *dst_zyx) {
-  cp2k::vdw::vdw_transpose_xyz_add_to_zyx(nx_loc, ny, nz, src_xyz, dst_zyx);
+  transpose_xz(nx_loc, ny, nz, {{src_xyz, dst_zyx}}, true);
 }
 
 void cp2k_vdw_transpose_zyx_add_to_xyz(int nx_loc, int ny, int nz,
                                        const double *src_zyx, double *dst_xyz) {
-  cp2k::vdw::vdw_transpose_zyx_add_to_xyz(nx_loc, ny, nz, src_zyx, dst_xyz);
+  transpose_xz(nz, ny, nx_loc, {{src_zyx, dst_xyz}}, true);
 }
 
 void cp2k_vdw_transpose_xyz3_to_zyx3(int nx_loc, int ny, int nz,
@@ -359,29 +363,32 @@ void cp2k_vdw_transpose_xyz3_to_zyx3(int nx_loc, int ny, int nz,
                                        const double *src2_xyz,
                                        double *dst0_zyx, double *dst1_zyx,
                                        double *dst2_zyx) {
-  cp2k::vdw::vdw_transpose_xyz3_to_zyx3(nx_loc, ny, nz, src0_xyz, src1_xyz,
-                                        src2_xyz, dst0_zyx, dst1_zyx, dst2_zyx);
+  transpose_xz(nx_loc, ny, nz, {{src0_xyz, dst0_zyx}, {src1_xyz, dst1_zyx},
+                                {src2_xyz, dst2_zyx}});
 }
 
 void cp2k_vdw_transpose_zyx2_add_to_xyz(int nx_loc, int ny, int nz,
                                         const double *src0_zyx,
                                         const double *src1_zyx,
                                         double *dst0_xyz, double *dst1_xyz) {
-  cp2k::vdw::vdw_transpose_zyx2_add_to_xyz(nx_loc, ny, nz, src0_zyx, src1_zyx,
-                                           dst0_xyz, dst1_xyz);
+  transpose_xz(nz, ny, nx_loc, {{src0_zyx, dst0_xyz}, {src1_zyx, dst1_xyz}},
+               true);
 }
 
 void cp2k_vdw_add_out_plane(int n, const double *a, const double *b,
                             double *out) {
-  cp2k::vdw::vdw_add_out_plane(n, a, b, out);
+  if (n > 0)
+    std::transform(a, a + n, b, out, std::plus<>{});
 }
 
 void cp2k_vdw_add_inplace_plane(int n, double *out, const double *src) {
-  cp2k::vdw::vdw_add_inplace_plane(n, out, src);
+  if (n > 0)
+    std::transform(out, out + n, src, out, std::plus<>{});
 }
 
 void cp2k_vdw_mul_plane(int n, const double *a, const double *b, double *out) {
-  cp2k::vdw::vdw_mul_plane(n, a, b, out);
+  if (n > 0)
+    std::transform(a, a + n, b, out, std::multiplies<>{});
 }
 
 void cp2k_vdw_fma_plane(int64_t n, const double *hpot, const double *drho,
@@ -393,13 +400,13 @@ void cp2k_vdw_matvec_b2(int nqs, const double *kernel, const double *t1_re,
                         const double *t1_im, const double *t2_re,
                         const double *t2_im, double *u1_re, double *u1_im,
                         double *u2_re, double *u2_im) {
-  cp2k::vdw::vdw_matvec_b2(nqs, kernel, t1_re, t1_im, t2_re, t2_im, u1_re,
-                           u1_im, u2_re, u2_im);
+  cp2k::vdw::matvec<4>(nqs, kernel, {t1_re, t1_im, t2_re, t2_im},
+                        {u1_re, u1_im, u2_re, u2_im});
 }
 
 void cp2k_vdw_matvec_b1(int nqs, const double *kernel, const double *t_re,
                         const double *t_im, double *u_re, double *u_im) {
-  cp2k::vdw::vdw_matvec_b1(nqs, kernel, t_re, t_im, u_re, u_im);
+  cp2k::vdw::matvec<2>(nqs, kernel, {t_re, t_im}, {u_re, u_im});
 }
 
 void cp2k_vdw_interp_kernel(int n, double a, double b, double c, double d,
@@ -415,27 +422,12 @@ void cp2k_hpc_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,
                                    double *__restrict__ tmp_a_ri) {
   if (nx <= 0 || nrt <= 0 || it < 0 || it >= nrt || bcur <= 0 || r_tile <= 0)
     return;
-  const size_t ch_stride =
-      static_cast<size_t>(nrt) * static_cast<size_t>(r_tile) * 2U;
-  const size_t x_stride = static_cast<size_t>(bcur) * ch_stride;
-  const size_t tile_off =
-      static_cast<size_t>(it) * static_cast<size_t>(r_tile) * 2U;
-  for (int32_t c = 0; c < bcur; ++c) {
-    const double *__restrict__ s_c = sbuf_ri + c * ch_stride + tile_off;
-    double *__restrict__ t_c =
-        tmp_a_ri + static_cast<size_t>(c) * static_cast<size_t>(r_tile) *
-                       static_cast<size_t>(nx) * 2U;
-    for (int32_t ix = 0; ix < nx; ++ix) {
-      const double *__restrict__ src = s_c + ix * x_stride;
-      for (int32_t r = 0; r < r_tile; ++r) {
-        double *__restrict__ dst =
-            t_c + (static_cast<size_t>(r) * static_cast<size_t>(nx) +
-                   static_cast<size_t>(ix)) *
-                      2U;
-        dst[0] = src[static_cast<size_t>(r) * 2U];
-        dst[1] = src[static_cast<size_t>(r) * 2U + 1U];
-      }
-    }
+  // Source [x][channel][tile][ray] -> destination [channel][ray][x].
+  const int64_t pitch = int64_t(nrt) * r_tile;
+  for (int64_t c = 0; c < bcur; ++c) {
+    const double *src = sbuf_ri + 2 * (c * pitch + int64_t(it) * r_tile);
+    double *dst = tmp_a_ri + 2 * c * r_tile * nx;
+    cp2k::pw::pw_transpose_c128_2d(r_tile, nx, src, bcur * pitch, dst, nx);
   }
 }
 
@@ -518,9 +510,11 @@ int32_t cp2k_hpc_vdw_energy_half(
     double *tnyq_out = t0_out + 2 * nqs;
     double *pair_out = tnyq_out + 2 * nqs;
 
-    alignas(64) int64_t k_idx[kVdwPilotBatch];
-    alignas(64) double Av[kVdwPilotBatch], Bv[kVdwPilotBatch],
-        Cv[kVdwPilotBatch], Dv[kVdwPilotBatch];
+    // Batch boundaries fix the order of the energy reduction.
+    constexpr int64_t kModeBatch = 16;
+    alignas(64) int64_t k_idx[kModeBatch];
+    alignas(64) double Av[kModeBatch], Bv[kModeBatch],
+        Cv[kModeBatch], Dv[kModeBatch];
 
     int32_t local_err = 0;
 #if defined(_OPENMP)
@@ -556,10 +550,8 @@ int32_t cp2k_hpc_vdw_energy_half(
       }
 
       /* 2. Paired modes l = 1..l_half */
-      for (int64_t l0 = 1; l0 <= l_half; l0 += kVdwPilotBatch) {
-        const int64_t nb = (l_half - l0 + 1 < kVdwPilotBatch)
-                               ? (l_half - l0 + 1)
-                               : kVdwPilotBatch;
+      for (int64_t l0 = 1; l0 <= l_half; l0 += kModeBatch) {
+        const int64_t nb = std::min(l_half - l0 + 1, kModeBatch);
         for (int64_t m = 0; m < nb; ++m) {
           const double ld = static_cast<double>(l0 + m);
           local_err = compute_spline_weights(
