@@ -2,8 +2,11 @@
 
 **Keep the original reduction.** Four-way packing preserved its addition
 tree but did not consistently improve performance. On C2 the masked tail
-had the most estimated L1 misses per vector load, while the main loop
-accounted for the largest number of sampled grid misses.
+had the most estimated L1 misses per vector load while the main loop
+accounted for the largest share of sampled misses; beyond L2, both tail
+paths trigger ~1.7× more `L2_MISS` per vector load than `main` (`8wide`
+leads `L3_MISS`), while the kernel's share of user misses drops from
+8.62% (L1) to 3.47% (L2) and 1.28% (L3) (stalls unmeasured).
 
 The [integrate specialization](../../../src/grid/cpu/grid_cpu_factorized_kernels.hpp#L519-L620)
 uses 16 independent `vec8_hsum` reductions. It is reached through
@@ -234,4 +237,51 @@ grid vector-load split (`60.58%` `main`, `15.00%` `8wide`, `24.42%` `mask` on
 the PEBS `ALL_LOADS` denominator bias (`0.78×` vs. `1.51×`–`1.84×`), and shifts
 the cross-run `PEBS L1_MISS / direct grid_vload` ranking to **`mask` (`53.87%`) >
 `8wide` (`49.62%`) > `main` (`34.30%`)** (subject to PEBS numerator skew, cross-run
-pairing, and split-load caveats). Investigation closed.
+pairing, and split-load caveats).
+
+## Beyond-L2 load misses: PEBS L1/L2/L3_MISS vs. direct counts (C2-64)
+
+**Question:** Does `mask` tail's higher `L1_MISS` rate per grid vector load
+persist beyond L2 (`MEM_LOAD_RETIRED.L2_MISS` and `L3_MISS`) relative to
+`8wide` and `main` on real C2 `plane_int_entry<3>`?
+
+**Host availability, PMU checks, build and method:** Verified `comput26` (`cpu family 6, model 106, stepping 6`, Xeon Gold 6326, `pmu=icelake`, `max_precise=3`, `paranoid=2`, `max_sample_rate=1000`, `avx512*`) inside job `956744`. A `perf stat` micro-probe confirmed all three `MEM_LOAD_RETIRED` events fit without multiplexing (`100%` runtime across 3 events; adding 5 events scaled to `~80%`). Recorded **one** simultaneous non-multiplexed 3-event PEBS `:uppp` capture (`h-affinity/pebs-l2/perf.C2.l2l3.r{0,31,32,63}.data`) on the fixed 30-OT `2×32` C2 contract (`runs/C2-haffinity-l2l3-2-64-32x1-rs881`, `libcp2k.so.2026.2.1` SHA-256 `a0f2817a...`, `case.inp` SHA-256 `d94ca0ed...`):
+
+* Events: `cpu/event=0xd1,umask=0x08,period=20011/uppp` (`L1_MISS`), `cpu/event=0xd1,umask=0x10,period=5003/uppp` (`L2_MISS`), `cpu/event=0xd1,umask=0x20,period=2003/uppp` (`L3_MISS`); `# Total Lost Samples: 0` and identical `libcp2k.so.2026.2.1` `PERF_RECORD_MMAP2` on all 4 ranks.
+* *Workload & numeric parity:* `CP2K` wall `45.010–45.013 s`, `grid_integrate_task_list` `4.053–4.640 s`, `Grid integrate 100.0% accel (3904998/3905380)`, `ENERGY -1147.091367848348909` Ha (`|ΔE| = 2.274e-13` Ha vs. baseline `slab-full-a`; `4.547e-13` Ha vs. prior `PEBS-L1`), `max OT |ΔE| = 0.000e+00`, `max |ΔF|` across 603 components `1.000e-12` a.u.
+* Denominators & IP map: reused the identical 16 `grid_load` IPs and direct `grid_vloads` / effective scalar-lane counts (`{0,31,32,63}` `1,250,299,504` vloads, `8,756,977,440` lanes) from `C2-haffinity-intcount`.
+
+**Observations (pooled `{0,31,32,63}`):**
+
+* *Kernel share of CP2K user misses:*
+  * `L1_MISS` (`p=20011`): `302,685` binary (`6,057,029,535`) / `26,085` `int3` (`521,986,935`, **`8.62%`** of user; `99.02%` on 16 `grid` IPs); matches prior `PEBS-L1` capture (`522.87M`, within `0.17%`).
+  * `L2_MISS` (`p=5003`): `237,100` binary (`1,186,211,300`) / `8,220` `int3` (`41,124,660`, **`3.47%`** of user; `99.78%` on 16 `grid` IPs).
+  * `L3_MISS` (`p=2003`): `257,550` binary (`515,872,650`) / `3,284` `int3` (`6,577,852`, **`1.28%`** of user; `99.91%` on 16 `grid` IPs).
+
+| Segment (`grid` IPs) | Event (period) | Raw samples (`r0,r31,r32,r63`) | Est. count (`% of int3`) | Per 100 `grid` vloads (rank range) | Per 100 eff. lanes |
+| --- | --- | --- | ---: | ---: | ---: |
+| `main` (`757.43M` v, `6.059B` d) | `L1_MISS` (`20011`) | `13,029` (`3280,3626,2789,3334`) | `260,723,319` (`49.95%`) | `34.42 ± 0.30` (`34.03–34.99`) | `4.30` |
+| `8wide` (`187.51M` v, `1.500B` d) | `L1_MISS` (`20011`) | `4,535` (`1084,1277,1012,1162`) | `90,749,885` (`17.39%`) | `48.40 ± 0.72` (`46.47–50.10`) | `6.05` |
+| `mask` (`305.36M` v, `1.197B` d) | `L1_MISS` (`20011`) | `8,266` (`2029,2237,1827,2173`) | `165,410,926` (`31.69%`) | `54.17 ± 0.60` (`49.94–60.35`) | `13.81` |
+| `main` (`757.43M` v, `6.059B` d) | `L2_MISS` (`5003`) | `3,916` (`1025,1077,894,920`) | `19,591,748` (`47.64%`) | `2.59 ± 0.04` (`2.36–2.73`) | `0.32` |
+| `8wide` (`187.51M` v, `1.500B` d) | `L2_MISS` (`5003`) | `1,663` (`385,474,427,377`) | `8,319,989` (`20.23%`) | `4.44 ± 0.11` (`3.93–4.90`) | `0.55` |
+| `mask` (`305.36M` v, `1.197B` d) | `L2_MISS` (`5003`) | `2,623` (`659,707,655,602`) | `13,122,869` (`31.91%`) | `4.30 ± 0.08` (`3.82–4.90`) | `1.10` |
+| `main` (`757.43M` v, `6.059B` d) | `L3_MISS` (`2003`) | `1,651` (`353,501,436,361`) | `3,306,953` (`50.27%`) | `0.44 ± 0.01` (`0.37–0.53`) | `0.05` |
+| `8wide` (`187.51M` v, `1.500B` d) | `L3_MISS` (`2003`) | `713` (`146,197,215,155`) | `1,428,139` (`21.71%`) | `0.76 ± 0.03` (`0.65–0.99`) | `0.10` |
+| `mask` (`305.36M` v, `1.197B` d) | `L3_MISS` (`2003`) | `917` (`221,248,271,177`) | `1,836,751` (`27.92%`) | `0.60 ± 0.02` (`0.45–0.74`) | `0.15` |
+
+* *Relative rankings & cross-tier sanity:*
+  * **Per `grid` vector load:** `L1_MISS`: `mask (54.17) > 8wide (48.40) > main (34.42)`; `L2_MISS`: `8wide (4.44) ≈ mask (4.30) > main (2.59)`; `L3_MISS`: `8wide (0.76) > mask (0.60) > main (0.44)`. Both tail paths show `1.66×–1.71×` more `L2_MISS` per vector load than `main`, though `8wide` catches up to `mask` at `L2_MISS` and leads `L3_MISS`.
+  * **Per effective double lane:** `mask` stays highest across all tiers (`13.81` L1, `1.10` L2, `0.15` L3 per 100 doubles vs. `4.30`, `0.32`, `0.05` in `main`). The denominator counts an average of only `3.92/8` active lanes per masked load. These counters do not tell us how many cache lines each load fetched.
+  * **Total kernel share:** `main` accounts for roughly half of misses at every tier (`49.95%` L1, `47.64%` L2, `50.27%` L3) due to `60.58%` vload share; `mask` holds `31.69%` L1, `31.91%` L2, `27.92%` L3; `8wide` holds `17.39%` L1, `20.23%` L2, `21.71%` L3.
+  * Pooled cross-tier ratios are consistent (`L2/L1`: `0.075` `main`, `0.092` `8wide`, `0.079` `mask`; `L3/L2`: `0.169`, `0.172`, `0.140`), while rare non-`grid` IPs show single-sample artifacts (e.g., `+0x595` `1` `L2_MISS` sample with `0` `L1_MISS`). Cross-tier ratios are empirical sample ratios, not exact hardware cache-hit probabilities.
+* *Sample skew & counting limits:* (1) Every event here is sampled PEBS `:uppp` on retired demand loads (`MEM_LOAD_RETIRED.*`), which excludes hardware-prefetched fills and can still suffer PEBS overflow attribution bias (notice `g0` generates `43%–60%` of `L1_MISS` inside each block, whereas `g1..g3` approach `g0` in `L2_MISS`/`L3_MISS`, e.g., `mask` `g2` `+0x86d` has `751` `L2` samples vs. `765` on `g0` `+0x847`); (2) unaligned `vmovupd zmm` split loads across 64B boundaries may alter `L1/L2/L3_MISS` vs. architectural vload counts; (3) denominators come from `C2-haffinity-intcount` (`|ΔE| = 2.27e-13 Ha`, 603 forces `≤1e-12`); (4) `L2_MISS` and `L3_MISS` counts do **not** measure DRAM latency, memory stalls, or application wall percentage.
+
+**Conclusion:** Compared with `main` (`2.59` `L2_MISS` / `100` vloads), `mask`
+(`4.30`) and `8wide` (`4.44`) both generate `~1.7×` more beyond-L2 demand misses
+per `grid` vector load (`3.4×` per active double in `mask`), while `8wide` leads
+`L3_MISS` (`0.76` vs. `0.60` `mask`, `0.44` `main`). Across the whole binary,
+however, `plane_int_entry<3>`'s miss share drops from `8.62%` (L1) to `3.47%`
+(L2) and `1.28%` (L3), and without stall/fill-buffer attribution (not measured
+here) retired miss counts do not establish how much of the kernel's `2.75%`
+user cycles stem from L2/DRAM stalls vs. L1/L2 hit or execution latency.

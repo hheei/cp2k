@@ -8,7 +8,7 @@ For application timings see [two-node scaling](../cupc-ileqm-scaling.md) and
 | Function | Question | Evidence and decision |
 | --- | --- | --- |
 | [`plane_col_entry<3>`](grid-plane-col-3.md) | Do overlapping rows or load/store ordering explain the four hot updates? | No overlap in 1,758,098,226 C2 sections. `__restrict__` left the schedule unchanged. Explicit load hoisting plus guards increased mean collocate time by 1.31%. |
-| [`plane_int_entry<3>`](grid-plane-int-3.md) | Do packed sums help? Where do L1 misses concentrate? | Reject packed sums: 211/211 bitwise matches but no consistent speedup. [Direct counts](grid-plane-int-3.md#direct-dynamic-grid-vector-load-counts-vs-pebs-denominator-c2-64) put the highest estimated misses per load in the masked tail; the main loop has the most misses overall. |
+| [`plane_int_entry<3>`](grid-plane-int-3.md) | Do packed sums help? Where do cache misses concentrate? | Reject packed sums: 211/211 bitwise matches but no consistent speedup. [PEBS and direct counts](grid-plane-int-3.md#beyond-l2-load-misses-pebs-l1l2l3_miss-vs-direct-counts-c2-64) show ~1.7× as many L2 misses per vector load in both tails as in the main loop. The main loop accounts for about half the misses. |
 | [`vdw_contract<4>`](vdw-contract-4.md) | Does the 20-channel contraction spill accumulators? | No stack traffic in the hot accumulation loop. |
 | [`vdW_energy_half`](vdw-energy-half.md) | Do all ranks spend the same time contracting reciprocal rays? | The maximum timer exceeds the mean by about 41%. |
 | [`__intel_avx_rep_memcpy`](intel-avx-rep-memcpy.md) | Which CP2K callers account for copy samples? | The RS/PW transfer call chains contain halo and box copies. |
