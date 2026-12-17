@@ -17,6 +17,7 @@ For application timings see [two-node scaling](../cupc-ileqm-scaling.md) and
 | [Halo interface history](halo-pack-3d-history.md) | Was the slice passed to C upstream? | Upstream `v2026.2` and fork baseline `57da755` did the work in Fortran. `c088de5` introduced the slice argument for unpack-add; `18d5836` added it for pack and unpack-copy. |
 | [Halo argument passing](halo-pack-3d-codegen.md) | Is the temporary required by the language, flags or CPU? | `ifx` 2026.2 copied the old slice at generic `-O2` and `-O3 -xHOST`; GNU Fortran 12.4 and 13.3 passed it directly. All tested builds passed the new form directly. |
 | [Halo exchange volume](pw-pack-3d-box.md#judgement-on-eliminating-duplicate-data-movement) | Would sending directly to diagonal neighbors save bytes? | No for C2 `8 × 8 × 1`. The two axis sweeps already pack exactly one halo volume; direct exchange triples the box count and changes the order of additions. |
+| [Halo pack by axis](pw-halo-pack-axis.md) | Do the short X copies dominate? | No. Y accounts for 78.17% of bytes and 67.48% of packing time, averaging 0.694 s per rank across both directions. |
 | [`MPI_Alltoallv`](mpi-alltoallv.md) | How much time is inside the collective after synchronizing arrivals? | The synchronized collective averages 7.831 s across C2 ranks. |
 
 The communication and load-balance notes also use earlier, separate runs
