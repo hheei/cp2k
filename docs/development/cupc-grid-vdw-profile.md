@@ -1,5 +1,8 @@
 # Charged CuPc+ice: data movement after the CDFT refactor
 
+For instruction-level evidence from the later ileqm runs, see the
+[CPU hotspot index](hotspots/README.md).
+
 This follow-up to the [nine-case screen](cdft-neumann-plan.md#charged-cupcice-performance)
 uses `d58d224` and the same inputs, pinning, strict-FP Release flags and
 `FFTW_PLAN_TYPE ESTIMATE`. The three probes are C1 (Becke, 350 Ry), C2
