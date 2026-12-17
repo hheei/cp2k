@@ -72,3 +72,71 @@ Sizes below follow from representative grid bounds; branch samples do not encode
 
 * C++ clone split (`.extracted` vs `.extracted.17` / `.extracted.30`) is assigned from `brstack` call-site counts and `pw_ops.cpp` structure; `libcp2k.so.2026.2.1` ELF disassembly of `0x5ce4580..0x5ce7700` was not re-extracted in this local-only check.
 * Percentages reflect pooled `cycles:u` self samples inside `__intel_avx_rep_memcpy` (`11.69%` of sampled user cycles across 4 ranks), not full-application wall time.
+
+---
+
+## Post-`2294a2e` C2 (`8×8×1`) Halo Volume, Corner Relay, and Necessary vs. Redundant Movement
+
+After `2294a2e` removed the Fortran wrapper temporaries ([`memcpy-after-halo.md`](memcpy-after-halo.md)), PW halo `pack_3d_box_dp` (`4,157` hits) + `unpack_3d_box_dp` (`1,928` hits) remains at `6,085` hits (`18,321,563,774` cycles = **3.49%** of pooled `cycles:u`). Reconstructing all 5 C2 multigrid levels on `64` ranks (`8×8×1`) from [`rs_grid_create_descriptor`](../../../src/pw/realspace_grid_types.F#L250-L520), [`transfer_rs2pw_distributed`](../../../src/pw/realspace_grid_types.F#L1401-L1595), [`transfer_pw2rs_distributed`](../../../src/pw/realspace_grid_types.F#L2161-L2359), and C2 `TIMING` call counts (`65` L1, `62` L2, `62` L3, `124` L4+L5; model `mp_waitany` range `[3,810, 4,064]` vs observed `3,934`) gives exact deterministic box counts across all `64` ranks:
+
+* **Levels 3–5 (`72×72×120`, `40×40×72`, `24×24×40`)**: `group_size = 1` (`RS_GRID| Real space fully replicated`) -> **0** distributed halo calls or boxes.
+* **Levels 1–2 (`8×8×1`, `perd = [0, 0, 1]`, `neighbours = [2, 2, 0]`)**: `idir = 3` (`z_direct`) is skipped (`perd(3) = 1`); **all `64` ranks have identical per-rank box shapes and 0 empty boxes** across `idir = 1, 2` and `n_shifts = 1, 2`:
+
+| Grid level (calls) | Dir (`axis order`) | `idir`, `n_shifts` | Box `(bx, by, bz)` | `pw_ops.cpp` mode (bytes/call) | Ops (`valid`/`empty`) | Points / call / rank | Corner-relay points (`%`) | `std::memcpy` calls / call / rank |
+| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| L1 `216×216×360` (`b=29`, `65`) | `rs2pw` (`2→1`) | `idir=2`, `ns=1` | `(85, 27, 360)` | `plane` (`18,360` B) | `pack` (2/0), `unpack_add` (2/0) | `1,652,400` | `1,127,520` (`68.24%`) | `720` (`pack`), `0` (`add`) |
+| L1 `216×216×360` (`b=29`, `65`) | `rs2pw` (`2→1`) | `idir=2`, `ns=2` | `(85, 2, 360)` | `plane` (`1,360` B) | `pack` (2/0), `unpack_add` (2/0) | `122,400` | `83,520` (`68.24%`) | `720` (`pack`), `0` (`add`) |
+| L1 `216×216×360` (`b=29`, `65`) | `rs2pw` (`2→1`) | `idir=1`, `ns=1` | `(27, 27, 360)` | `row` (`216` B) | `pack` (2/0), `unpack_add` (2/0) | `524,880` | `0` (`0.00%`) | `19,440` (`pack`), `0` (`add`) |
+| L1 `216×216×360` (`b=29`, `65`) | `rs2pw` (`2→1`) | `idir=1`, `ns=2` | `(2, 27, 360)` | `row` (`16` B) | `pack` (2/0), `unpack_add` (2/0) | `38,880` | `0` (`0.00%`) | `19,440` (`pack`), `0` (`add`) |
+| L1 `216×216×360` (`b=29`, `65`) | `pw2rs` (`1→2`) | `idir=1`, `ns=1` | `(27, 27, 360)` | `row` (`216` B) | `pack` (2/0), `unpack_copy` (2/0) | `524,880` | `0` (`0.00%`) | `19,440` + `19,440` |
+| L1 `216×216×360` (`b=29`, `65`) | `pw2rs` (`1→2`) | `idir=1`, `ns=2` | `(2, 27, 360)` | `row` (`16` B) | `pack` (2/0), `unpack_copy` (2/0) | `38,880` | `0` (`0.00%`) | `19,440` + `19,440` |
+| L1 `216×216×360` (`b=29`, `65`) | `pw2rs` (`1→2`) | `idir=2`, `ns=1` | `(85, 27, 360)` | `plane` (`18,360` B) | `pack` (2/0), `unpack_copy` (2/0) | `1,652,400` | `1,127,520` (`68.24%`) | `720` + `720` |
+| L1 `216×216×360` (`b=29`, `65`) | `pw2rs` (`1→2`) | `idir=2`, `ns=2` | `(85, 2, 360)` | `plane` (`1,360` B) | `pack` (2/0), `unpack_copy` (2/0) | `122,400` | `83,520` (`68.24%`) | `720` + `720` |
+| L2 `120×120×200` (`b=30`, `62`) | `rs2pw` (`2→1`) | `idir=2`, `ns=1,2` | `(75, 15, 200)` | `plane` (`9,000` B) | `pack` (4/0), `unpack_add` (4/0) | `900,000` | `720,000` (`80.00%`) | `800` (`pack`), `0` (`add`) |
+| L2 `120×120×200` (`b=30`, `62`) | `rs2pw` (`2→1`) | `idir=1`, `ns=1,2` | `(15, 15, 200)` | `row` (`120` B) | `pack` (4/0), `unpack_add` (4/0) | `180,000` | `0` (`0.00%`) | `12,000` (`pack`), `0` (`add`) |
+| L2 `120×120×200` (`b=30`, `62`) | `pw2rs` (`1→2`) | `idir=1`, `ns=1,2` | `(15, 15, 200)` | `row` (`120` B) | `pack` (4/0), `unpack_copy` (4/0) | `180,000` | `0` (`0.00%`) | `12,000` + `12,000` |
+| L2 `120×120×200` (`b=30`, `62`) | `pw2rs` (`1→2`) | `idir=2`, `ns=1,2` | `(75, 15, 200)` | `plane` (`9,000` B) | `pack` (4/0), `unpack_copy` (4/0) | `900,000` | `720,000` (`80.00%`) | `800` + `800` |
+
+### Run Totals and Hop / Axis Breakdown (`64` ranks, `65` L1 + `62` L2 calls)
+
+For a square interior of width `w`, border `b` and `z` planes, the Y exchange
+covers the full X extent, including both X halos, while the X exchange
+covers only the interior Y extent. Each direction (RS→PW or PW→RS) packs
+
+```text
+Y faces + X faces = [2b(w + 2b) + 2bw] z = [(w + 2b)² − w²] z
+corner subset     = 4b² z
+```
+
+Substituting `(w,b,z) = (27,29,360)` and `(15,30,200)` with multiplicities
+65 and 62 gives 218,966,400 packed doubles, of which 123,357,600 are corners.
+The counts describe the MPI payload including on-node neighbors, not network
+traffic. A corner contribution can travel through two ranks without requiring
+another packed cell: the second exchange carries a combined value.
+
+* **Total halo volume per rank (×64 across job)**:
+  * **`pack` (`rs2pw` + `pw2rs`)**: `2,032` boxes, `437,932,800` doubles (`3.503 GB`/rank, `224.222 GB` total), `6,828,800` `std::memcpy` calls/rank.
+  * **`unpack_copy` (`pw2rs` only)**: `1,016` boxes, `218,966,400` doubles (`1.752 GB`/rank, `112.111 GB` total), `3,414,400` `std::memcpy` calls/rank.
+  * **`unpack_add` (`rs2pw` only)**: `1,016` boxes, `218,966,400` doubles (`1.752 GB`/rank, `112.111 GB` total), `0` `std::memcpy` calls (uses `add_vec_dp` loops).
+* **Multi-hop / corner relay vs. 1-hop cardinal**:
+  * **Diagonal corner entries (`2-hop` across `idir = 1 ↔ 2`)**: **`56.34%`** of halo cells/bytes (`246,715,200` doubles/rank in `pack`, `123,357,600` in `unpack_copy`, `123,357,600` in `unpack_add`).
+  * **Cardinal axis entries (`1-hop` `±1, ±2` along one axis)**: **`43.66%`** (`191,217,600` doubles/rank in `pack`, `95,608,800` in `unpack_copy`, `95,608,800` in `unpack_add`).
+  * Note `n_shifts = 2` sends directly to rank `±2` via `cart_shift(rs, idir, ±2)` (not relayed via `±1`), accounting for `20.08%` of halo doubles (`87.93M` pack) but `50.00%` of `std::memcpy` calls (`3.41M` pack).
+* **Logical cells, bytes, and calls vs. sampled `3.49%` cycles**:
+  * `pack : unpack_copy` is `2 : 1` in boxes (`2,032 : 1,016`), doubles (`437.9M : 219.0M`), and `std::memcpy` calls (`6.83M : 3.41M`), matching the `RES_NEW` sample ratio `4,157 : 1,928 = 2.16 : 1` (`42.05% : 18.70%` of `memcpy` cycles).
+  * By axis, `idir = 2` moves **`78.17%`** of packed doubles (`342.3M`) with **`4.19%`** of source-level `std::memcpy` calls (`286,400`, `1,360–18,360 B`/call), whereas `idir = 1` moves **`21.83%`** of packed doubles (`95.6M`) with **`95.81%`** of those calls (`6,542,400`, `16–216 B`/call). Only boxes with `box_pts >= 65536` (`L1 idir=1,2 ns=1` and `L2 idir=2`) trigger `for_iz_slices` OpenMP outlining under `OMP=1`; smaller boxes (`L1 idir=1,2 ns=2` and `L2 idir=1`) stay in base `pack/unpack_3d_box_dp`. Neither call counts nor bytes alone determine elapsed time.
+
+### Judgement on Eliminating Duplicate Data Movement
+
+1. **Direct 24-neighbor 2D diagonal exchange**: **Reject (`0%` cell/byte reduction; breaks `rs2pw` FP sum order).**
+   * On an `8 × 8` torus, both 2-stage 1D (`4,930 + 1,566 = 6,496 = 85² - 27²` XY columns on L1; `4,500 + 900 = 5,400 = 75² - 15²` on L2) and 24-neighbor direct 2D move **1× the rank's halo volume** per direction (`218,966,400` doubles/rank packed and unpacked in each direction).
+   * In **`rs2pw`**, `halo_unpack_add_3d` folds incoming `idir = 2` corners into each neighbor's existing X-halo **before** `idir = 1` packs `bx × 27 × 360`, piggybacking forwarded corners without extra packed cells; direct 24-way summation changes the FP accumulation order (`max_rel_diff = 1.251e-12` on a 64-rank L1 Z-plane verification).
+   * In **`pw2rs`**, direct 2D preserves bitwise overwrite equality (`max_abs_diff = 0.000e+00`) and avoids passing `123.36M` corner doubles through intermediate X-halos, **but** moves the exact same `123.36M` pack work onto source ranks' interiors while tripling box/MPI message counts (`8 -> 24` boxes/call) and splitting `85`-wide rows down to `27` and `2` (`16 B`).
+2. **Avoiding `halo_scratch` staging**: **Unproven; only `idir = 2` send / `pw2rs` recv is single-stride.**
+   * `rs2pw` receives (`unpack_add`) must accumulate into `rs%r`, and `idir = 1` (`bx < nx_local`) is doubly strided across `y` and `z`. Only `idir = 2` (`bx == nx_local`, `78.17%` of halo bytes) has contiguous `(x, y)` planes (`stride = nx_local * ny_local * 8` B across `z`). Offloading `idir = 2` sends (and `pw2rs` recvs) to `MPI_Type_vector` would replace explicit `pack_3d_box_dp`/`unpack_3d_box_dp` calls with MPI-internal strided gather/scatter and cannot be assumed faster without a controlled A/B test.
+   * Separately, `for_iz_slices` OpenMP re-entry at `OMP_NUM_THREADS=1` (`omp_in_parallel() == 0`) accounts for `libiomp5` `.extracted*` dispatch on `box_pts >= 65536` boxes, which adds threading overhead rather than extra copied bytes.
+
+```sh
+# Deterministic 5-level C2 halo volume, memcpy call count, and 64-rank FP sum-order verification
+python3 tmp/phase2c/affinity/halo-quant/quantify_c2_halo.py
+```
