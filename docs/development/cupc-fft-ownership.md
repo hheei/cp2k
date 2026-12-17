@@ -7,8 +7,9 @@ strides, which rank owns a frequency, or the operator applied to that
 frequency.
 
 For the integrated code and acceptance checks, see
-[Production exchange](#production-exchange). The probes below isolate the
-cost of individual changes.
+[Production exchange](#production-exchange) and
+[One nonlocal vdW driver](#one-nonlocal-vdw-driver). The probes below
+isolate the cost of individual changes.
 
 This continues the [single-node vdW experiments](cupc-grid-vdw-profile.md#single-node-shared-planes-for-nonlocal-vdw)
 at `6d29eef`. Separate libraries reused the Release build, 8 MPI × 2
@@ -254,7 +255,7 @@ the checkout root (adjust `lib` for the build profile):
 lib=$(realpath ../build/cp2k/src)
 mkdir -p tmp/exchange
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-for test in test_pw_exchange test_pw_hirshfeld; do
+for test in test_pw_exchange test_pw_hirshfeld test_pw_plane_layout; do
   mpifort -fcheck=all -I"$lib/mod_files" "tools/hpc_tests/$test.f90" \
     -L"$lib" -lcp2k -Wl,-rpath,"$lib" -o "tmp/exchange/$test"
   for n in 1 2 4; do mpiexec -n "$n" "tmp/exchange/$test"; done
@@ -493,3 +494,215 @@ and `-42.463876253505589` Ha on two. The fixed single-node run used a
 2.50 MiB window. Both local vdW regression directories
 (`QS/regtest-dft-vdw-corr-1` and `-3`) passed all 26 checks after the
 Fortran change.
+
+## One nonlocal vdW driver
+
+`calculate_dispersion_nonloc` now owns the full lifetime of the density,
+gradient, q0, spline channels, energy and potential. The real-space rank
+layout no longer selects a second functional implementation. With identical
+cutoffs, reciprocal blocking alone does not require another sampling grid.
+Commensurate levels, super-reference grids and different cutoffs retain
+their grid construction rules.
+
+For a pencil layout, intersect each rank's actual `xyZ` box from
+`pw_grid%para%bo` with each complete YZ plane owner's X interval.
+`pw_plane_layout` uses the intersections in both directions. Pencil owners
+transpose; the wire order is Z, Y, X. Slabs retain their native ownership
+and allocate no redistribution buffers. The collective cache key checks
+each rank's original box, the communicator, grid dimensions, FFT settings,
+thread count and number of spline knots. A change on any rank rebuilds
+the plan. With persistence disabled only the maps and FFT plans survive.
+
+1. Transfer total density and its three Cartesian derivatives **once**.
+2. Evaluate all spline channels, convolve and form the divergence on the
+   plane layout. No channel goes back through the pencil distribution.
+3. Return the spin-independent potential once, then add it to each spin.
+   An energy-only evaluation omits this last exchange.
+
+The Half-Z contraction uses one C++ kernel for standard and custom
+tables. It tiles output channels in groups of 20 and sums input channels
+in the original order. Zero and Nyquist modes have two real rows;
+the other X modes share a kernel across four rows for the ±X pair.
+Hermitian weights apply to energy, not the returned potential. The
+separate Fortran Half-Z contraction is gone. Explicit G-vector storage
+remains necessary for analytic stress, skew cells, projected grids and
+other cases outside the Half-Z contract. The explicit representation
+streams one real channel at a time and preserves the spline evaluation
+order for `ALLTOALL_SGL`. No new selection option was introduced.
+
+The PW and XC transforms outside vdW retain their own layout constraints.
+In particular, deferred UKS XC flux requires a matching slab. The 2D
+case computes the XC divergence separately and uses native MPI.
+
+### Reproducing the 4-rank regression
+
+Run in a CPU MPI build with FFTW3 and the default paired workspace.
+The asymmetric Ar dimer has nonzero forces and off-diagonal stresses.
+Use the same 250 Ry cutoff for DRSLL and the density. The checker
+requires one PW grid, eight SCF steps, the expected number of paired
+transforms, the total energy, all six force components and, when
+requested, all nine analytical stress components. Reference values are
+from the pre-refactor `ddb1ee0` library.
+
+```sh
+exe=$(realpath ../build/cp2k/bin/cp2k.psmp)
+export CP2K_DATA_DIR="$PWD/data" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+out="$PWD/tmp/vdw-layout"
+mkdir -p "$out"
+for x in 4 2; do
+  for stress in NONE ANALYTICAL; do
+    mpiexec -n 4 "$exe" -E PX="$x" -E PY="$((4/x))" -E STRESS="$stress" \
+      -i tools/hpc_tests/vdw_layout.inp > "$out/$x-$stress.out" || exit 1
+  done
+done
+python3 -B tools/hpc_tests/check_vdw_layout.py "$out"
+```
+
+`test_pw_plane_layout` checks gather and scatter against independently
+encoded global coordinates, including reversed rank order, uneven
+partitions, empty owners and workspace release. A round trip alone
+would miss a consistent permutation in both directions.
+
+### Local accuracy checks
+
+The GNU Release build passed all 33 tests in `QS/regtest-dft-vdw-corr-1`,
+`QS/regtest-dft-vdw-corr-3` and `QS/regtest-ps-implicit-1-1` (2 MPI × 2
+OpenMP). The standalone remap passed on 1, 2, 4, 6 and 8 ranks. The
+ASan/UBSan vdW test compared the packed contraction with an independent
+out-of-place reference for 13, 20, 25 and 129 channels, both energy-only
+and potential, at 1 and 4 threads. Relative errors were below `1e-13`.
+
+* Thirteen 4-rank comparisons against the pre-refactor library covered
+  spin, energy only, different cutoffs, skew stress, rVV10, workspace
+  release and single-precision communication. All had the same SCF counts.
+  Maximum differences: `2.2e-14` Ha, `2.63e-14` Ha/bohr and `1e-8` bar.
+  Seven cases also passed with Fortran runtime checks.
+* The asymmetric dimer above converged in eight SCF steps in all four
+  configurations. With `EPS_SCF 1e-10` and a `2 × 2` PW layout, central
+  energy differences at fractional steps `1e-4`, `5e-5` and `2.5e-5`
+  checked the first atom's X force and fixed-fractional-coordinate XX
+  strain derivative. The `54 × 60 × 60` grid stayed fixed. Maximum
+  deviations from analytical results were `4.74e-10` Ha/bohr and
+  `6.03e-4` bar. Use CP2K's printed unit conversions and `-dE/dε / V`.
+* Adding the implicit Neumann-Z Poisson section from
+  `Ar_neumann_z_periodic_xy.inp` (dielectric constant 1.50, `TOL 1e-8`)
+  to the same dimer without stress gave nine steps on both layouts and
+  both builds. All six printed forces agreed; the maximum energy
+  difference was `6.4e-14` Ha. This tests a dielectric, unlike Z1.
+* For odd channel counts, subsample the supplied kernel, its second
+  derivatives and its q-mesh together. Retaining zero-based knots
+  `0..6,8,10,12,14,16,19` or `0..17,19` gave 13 or 19 channels and
+  nine or eight steps respectively. Maximum pre/post energy difference
+  was `3.6e-14` Ha with identical printed forces on slabs and pencils.
+  These synthetic tables exercise the single-channel tail, not physical
+  reference energies.
+
+### Phase 2B: ileqm fixed-work measurements
+
+Compare `ddb1ee0` with `fefa3a3` on the same Xeon Gold 6326 nodes as
+Phase 2A. The latter used allocation `956744`, ifx 2026.2, Intel MPI,
+one thread per rank and system FFTW3 before MKL. The incremental build
+retained the `8906662` banner; all six modified production source hashes
+matched the checkout. The tested `libcp2k.so.2026.2.1` SHA-256 was
+`a0f2817acfea62eb6feaa945aa393db1d2d5ca8bf814314248c8eebc9b3dcea4`.
+Wall times are CP2K rank maxima, vdW times are rank means. Each row is
+one pair with identical inputs. Positive savings mean less wall time.
+
+| Case | Nodes × ranks/node | Fine PW | Wall before → after (s) | Savings | Nonlocal vdW before → after (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C2 | 1 × 32 | 32 × 1 | 60.419 → 61.123 | −1.17% | 19.522 → 19.775 |
+| Z1 | 1 × 32 | 32 × 1 | 39.893 → 40.393 | −1.25% | 15.729 → 15.628 |
+| C2 | 2 × 32 | 64 × 1 | 44.684 → 44.835 | −0.34% | 16.052 → 15.948 |
+| Z1 | 2 × 32 | 64 × 1 | 27.563 → 26.420 | 4.15% | 10.431 → 10.260 |
+| C2 | 2 × 32 | 8 × 8 | 82.900 → 51.352 | 38.06% | 46.238 → 14.868 |
+| Z1 | 2 × 32 | 8 × 8 | 55.992 → 31.121 | 44.42% | 34.663 → 9.937 |
+
+Keep automatic placement at 64 ranks. The improvement is specific to
+the pencil layout; slab timings do not show a consistent gain. In the
+forced 8 × 8 runs, the grid count fell from six to five, the extra real
+`Alltoallv` calls were exactly `5 × 31 = 155` and `5 × 11 = 55`, and
+`fft3d_ps` fell from 36.449 to 0.814 s and 26.759 to 0.603 s. Each
+layout now has 310 and 110 paired forward calls respectively. Only the
+single-node runs report shared FFT windows; both return to zero live
+bytes. The standalone remap passed on the two nodes at 64 ranks.
+
+Across these six comparisons, the maximum absolute differences were
+`1.819e-12` Ha in final energy, `1e-12` Ha/bohr in force components,
+`1e-10` Ha in printed OT energies and `1e-12` in constraint values.
+Every C2 run matched all 31 tables of 57 atoms and all printed
+constraint strengths. C2 used 30 inner iterations, Z1 used 10.
+
+### Separating OT drift from the vdW change
+
+On ileqm, use `cp2k/2026.2.3` (`57da755`) as the installed reference,
+not the version string `2026.2.1` in the banner. The data files
+`BASIS_MOLOPT`, `BASIS_MOLOPT_UCL`, `GTH_POTENTIALS` and
+`vdW_kernel_table.dat` were byte-identical. The physics comparison
+includes solver changes since `57da755`. The performance-only control
+is instead `ddb1ee0`, including the ifx shared-window correction.
+
+On identical fixed-work C2 inputs at 2 × 32, the first printed OT
+energy deviation from `57da755` occurs at step 12, just after the
+first nonzero constraint strength. Isolate the OT session with the
+same ifx build of `01ce12e` and the same 30-step input. The last row
+used a separately linked diagnostic object in scratch; there is no
+production switch for this experiment.
+
+| OT computation | Density matrix | \|ΔE\| (Ha) | max \|ΔF\| (Ha/bohr) | max \|Δconstraint\| |
+| --- | --- | ---: | ---: | ---: |
+| Resident | Resident | 1.461e-8 | 6.115e-7 | 3.166e-6 |
+| Resident | DBCSR (`CP2K_HPC_OT_DM=0`) | 1.461e-8 | 6.115e-7 | 3.166e-6 |
+| DBCSR | DBCSR | 6.82e-13 | 1e-11 | 3e-12 |
+
+The density-matrix-only change leaves the original discrepancy intact.
+Removing the resident OT session brings C2 back to rounding agreement.
+All 31 tables of 57 printed populations and spins agree. This localizes
+the fixed-work discrepancy to the OT session, not to an individual
+operation inside it. Z1 additionally uses the
+[cell-centred Neumann-Z discretization](neumann-z.md).
+
+For convergence, set `IGNORE_CONVERGENCE_FAILURE .FALSE.`. On the
+installed C2 build, simply raising the iteration limits let Broyden
+BT1 jump from `-0.008749793550` to `-1.175785615631` after the fifth
+CDFT step. The subsequent electronic solve failed. Use the **same**
+stabilized input on both builds: SD with `STEP_SIZE -0.12`, CDFT
+`MAX_SCF 10`, unchanged `TARGET 194` and `EPS_SCF 1e-3`, electronic
+`EPS_SCF 1e-7` in both loops with limits 150 and 3. Z1 retains its
+electronic `EPS_SCF 1e-6`, with limits 100 and 3. Start from atomic
+densities without a restart. Compare terminal observables and iteration
+counts separately; the capped 30/10-step runs cannot establish convergence.
+
+### Converged comparison with the installed 2026.2.3
+
+Both runs in each row used identical input bytes, the installed data
+directory and automatic PW placement on 2 × 32 ranks. These are single
+end-to-end comparisons of `57da755` → `fefa3a3`, including different
+builds and all intervening changes. Force errors are over 603 Cartesian
+components in Ha/bohr.
+
+| Case | OT steps | Wall (s) | Savings | \|ΔE\| (Ha) | max \|ΔF\| | RMS ΔF |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| C2 | 318 → 328 | 532.393 → 446.875 | 16.06% | 8.969e-9 | 3.864e-6 | 4.287e-7 |
+| Z1 | 117 → 117 | 505.041 → 257.809 | 48.95% | 5.207e-7 | 3.560e-6 | 3.320e-7 |
+
+C2 energies were `-1147.091084386304601` and `-1147.091084377335847`
+Ha. Both builds converged in three CDFT iterations. The terminal
+populations were `193.999550253969` and `193.999627509384`, both within
+`1e-3` of 194; multipliers were `-0.010287420448` and `-0.010291919150`.
+All 57 final atomic charge and spin rows matched at printed precision.
+Z1 energies were `-1147.049814477825066` and `-1147.049814998501233`
+Ha. This is vacuum with a charged slab and a planar Dirichlet constraint.
+The CuPc inputs requested forces, not stress. With the separate dimer
+fixture at 2 × 2 ranks across two nodes, all four comparisons against
+the installed build matched eight SCF steps, with maximum differences
+`5.7e-14` Ha, zero in the printed forces and `1e-8` bar in stress.
+
+The main Z1 change is in `pw_poisson_solve` (rank mean 241.330 → 9.580 s).
+On C2, `cdft_constraint_integrate` fell from 57.588 to 7.565 s. Compare
+the enclosing `qs_vxc_create` for XC plus nonlocal vdW: 196.569 → 195.194 s
+on C2 and 136.393 → 130.091 s on Z1. The vdW timer now includes deferred
+XC divergence on slabs, and by itself increased from 132.509 to 169.570 s
+and 90.324 to 110.615 s. The paired forward FFT timer also increased.
+The next performance comparison should hold the FFT library fixed and
+measure those paired transforms separately. The large fixed-work 8 × 8
+gain above is distinct from the installed-build time to convergence.
