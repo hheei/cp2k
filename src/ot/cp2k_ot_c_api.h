@@ -147,6 +147,14 @@ int cp2k_hpc_ot_sync_hc_to_dbcsr(cp2k_hpc_ot_session_t *session, int ispin,
 int cp2k_hpc_ot_eval_p2m_b(int k, const double *evals, double *cosp_b,
                             double *sinp_b, double *work);
 
+/* Pure strategy decision shared by resident OT and DBCSR OT: returns 1 iff a
+ * Taylor expansion of degree <= max_taylor certifies both value and gradient
+ * truncation errors <= eps_taylor for spectral upper bound max_eval_ub, and
+ * writes the selected degree to *taylor_order (when non-null). Zero
+ * allocation, no MPI. */
+int cp2k_hpc_ot_taylor_order(double max_eval_ub, double eps_taylor,
+                              int max_taylor, int *taylor_order);
+
 #ifdef __cplusplus
 }
 #endif

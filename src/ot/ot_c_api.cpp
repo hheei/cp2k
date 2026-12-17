@@ -322,4 +322,13 @@ int cp2k_hpc_ot_eval_p2m_b(int k, const double *evals, double *cosp_b,
   return 1;
 }
 
+int cp2k_hpc_ot_taylor_order(double max_eval_ub, double eps_taylor,
+                              int max_taylor, int *taylor_order) {
+  const int ord = cp2k::ot::taylor_order_for_bound(max_eval_ub, eps_taylor,
+                                                   max_taylor);
+  if (taylor_order)
+    *taylor_order = ord;
+  return (max_taylor >= 0 && ord <= max_taylor) ? 1 : 0;
+}
+
 } // extern "C"

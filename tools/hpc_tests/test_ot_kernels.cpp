@@ -171,6 +171,140 @@ void check_ot_streaming_helpers() {
   }
 }
 
+/* Independent long double (extended precision on x86_64) high-order series
+ * reference for cos(sqrt(x)), sinc(sqrt(x)), and sqrt(x)*d/dx cos(sqrt(x)). */
+void check_taylor_order_selection() {
+  using cp2k::ot::taylor_order_for_bound;
+  constexpr double eps = 1.0e-16;
+  constexpr int max_t = 4;
+
+  auto eval_ref_cos_sinc_dcos = [](long double x, long double &cos_exact,
+                                   long double &sinc_exact,
+                                   long double &sx_dcos_exact,
+                                   long double &x_dsinc_exact) {
+    const long double sx = std::sqrt(x);
+    /* Independent trigonometric form; half-angle avoids cos(sx)-1 cancellation */
+    const long double s_half = std::sin(0.5L * sx);
+    cos_exact = 1.0L - 2.0L * s_half * s_half;
+    if (x == 0.0L) {
+      sinc_exact = 1.0L;
+      sx_dcos_exact = 0.0L;
+      x_dsinc_exact = 0.0L;
+    } else {
+      sinc_exact = std::sin(sx) / sx;
+      sx_dcos_exact = -0.5L * sx * sinc_exact;
+      x_dsinc_exact = 0.5L * (cos_exact - sinc_exact);
+    }
+  };
+  auto eval_taylor_trunc = [](long double x, int ord, long double &t_cos,
+                              long double &t_sinc, long double &sx_dt_cos,
+                              long double &x_dt_sinc) {
+    const long double sx = std::sqrt(x);
+    long double f_even = 1.0L, xp = 1.0L, sign = 1.0L;
+    t_cos = 0.0L;
+    t_sinc = 0.0L;
+    sx_dt_cos = 0.0L;
+    x_dt_sinc = 0.0L;
+    for (int k = 0; k <= ord; ++k) {
+      if (k > 0) {
+        f_even *= static_cast<long double>(2 * k - 1) *
+                  static_cast<long double>(2 * k);
+        xp *= x;
+        sign = -sign;
+      }
+      t_cos += sign * xp / f_even;
+      const long double denom_s = f_even * static_cast<long double>(2 * k + 1);
+      t_sinc += sign * xp / denom_s;
+      if (k > 0) {
+        const long double xp_m1 = (k == 1) ? 1.0L : (xp / x);
+        sx_dt_cos += sx * sign * static_cast<long double>(k) * xp_m1 / f_even;
+        x_dt_sinc += sign * static_cast<long double>(k) * xp / denom_s;
+      }
+    }
+  };
+
+  /* 1. Underestimate regression (C2 step-11 spin 1/2 spiked P eigenvalues):
+   * legacy unscaled arnoldi returned ~3.56e-5 -> N=2 (~2.38e-9 error at true
+   * lambda_max=1.1968273e-2). Certified bound triggers exact diag (N > 4). */
+  const double spiked_x[2] = {1.1968273084454384e-2, 6.9430321170634154e-3};
+  for (int i = 0; i < 2; ++i) {
+    if (taylor_order_for_bound(spiked_x[i], eps, max_t) <= max_t) {
+      std::fprintf(stderr,
+                   "FAIL [taylor_order]: spiked x=%.6e must reject N<=%d\n",
+                   spiked_x[i], max_t);
+      std::exit(1);
+    }
+  }
+  {
+    long double ce, se, de, dse, tc, ts, dt, dts;
+    eval_ref_cos_sinc_dcos(spiked_x[0], ce, se, de, dse);
+    eval_taylor_trunc(spiked_x[0], 2, tc, ts, dt, dts);
+    const double err_n2 = static_cast<double>(std::abs(ce - tc));
+    if (!(err_n2 > 1.0e-9 && err_n2 < 5.0e-9)) {
+      std::fprintf(stderr, "FAIL [taylor_order]: unexpected N=2 error %.3e\n",
+                   err_n2);
+      std::exit(1);
+    }
+  }
+
+  /* 2. Gradient threshold & derivative monotonicity boundary:
+   * - For N=1..4 gradient error gates order before value error (1e-8 -> N=2,
+   *   1e-3 -> N=4, 1.1968e-2 -> diag).
+   * - Derivative ratio is x/[(2N+2)(2N+3)]: for N=0 (max_taylor=0), at x=8.0
+   *   (6 < 8 < 12) value terms decrease but derivative terms grow, so N=0 is
+   *   rejected even with loose eps; x=5.0 (< 6) passes N=0. */
+  if (taylor_order_for_bound(1.0e-8, eps, max_t) != 2 ||
+      taylor_order_for_bound(1.0e-3, eps, max_t) != 4 ||
+      taylor_order_for_bound(8.0, 100.0, 0) != 1 ||
+      taylor_order_for_bound(5.0, 100.0, 0) != 0) {
+    std::fprintf(stderr,
+                 "FAIL [taylor_order]: gradient gate or mono_limit failed\n");
+    std::exit(1);
+  }
+
+  /* 3. Retained Taylor: small steps keep N <= 4 with all errors <= eps. */
+  const struct {
+    double x;
+    int expected_n;
+  } retained[] = {
+      {0.0, 0},
+      {1.0e-10, 1},
+      {2.307330e-3, 4},
+      {5.359723e-3, 4},
+  };
+  for (const auto &rc : retained) {
+    const int n = taylor_order_for_bound(rc.x, eps, max_t);
+    if (n != rc.expected_n || n > max_t) {
+      std::fprintf(stderr, "FAIL [taylor_order]: x=%.3e got N=%d exp %d\n",
+                   rc.x, n, rc.expected_n);
+      std::exit(1);
+    }
+    long double ce, se, de, dse, tc, ts, dt, dts;
+    eval_ref_cos_sinc_dcos(rc.x, ce, se, de, dse);
+    eval_taylor_trunc(rc.x, n, tc, ts, dt, dts);
+    if (!(std::abs(ce - tc) <= 2.0e-16L && std::abs(se - ts) <= 2.0e-16L &&
+          std::abs(de - dt) <= 2.0e-16L && std::abs(dse - dts) <= 2.0e-16L)) {
+      std::fprintf(stderr,
+                   "FAIL [taylor_order]: N=%d truncation exceeds tol at %.3e\n",
+                   n, rc.x);
+      std::exit(1);
+    }
+  }
+
+  /* 4. Boundary settings preservation: MAX_TAYLOR -1, EPS_TAYLOR 0, NaN/Inf. */
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  if (taylor_order_for_bound(0.0, eps, -1) != 0 ||
+      taylor_order_for_bound(1.0e-6, eps, -1) != 0 ||
+      taylor_order_for_bound(0.0, 0.0, max_t) != 0 ||
+      taylor_order_for_bound(1.0e-6, 0.0, max_t) != max_t + 1 ||
+      taylor_order_for_bound(nan, eps, max_t) != max_t + 1 ||
+      taylor_order_for_bound(inf, eps, max_t) != max_t + 1) {
+    std::fprintf(stderr, "FAIL [taylor_order]: flag/non-finite handling\n");
+    std::exit(1);
+  }
+}
+
 /* Equal eigenvalues (s_i == s_j), all-zero spectra and the padded n % 64 tail
  * must not raise FE_DIVBYZERO / FE_INVALID: LLVM is free to evaluate quotients
  * on every SIMD lane, so every denominator must be safe on discarded lanes. */
@@ -260,10 +394,11 @@ int main() {
     return 1;
   }
 
+  check_taylor_order_selection();
   check_p2m_fp_exceptions();
 
-  std::printf("PASS test_ot_kernels (5 C++ helpers + ot_p2m_b_row + FE_DIVBYZERO/"
-              "FE_INVALID-free tails; max_cb=%.3e max_sb=%.3e)\n",
+  std::printf("PASS test_ot_kernels (5 C++ helpers + ot_p2m_b_row + taylor_order"
+              " + FE_DIVBYZERO/FE_INVALID-free tails; max_cb=%.3e max_sb=%.3e)\n",
               max_cb, max_sb);
   return 0;
 }

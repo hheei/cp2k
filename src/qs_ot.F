@@ -13,7 +13,8 @@
 !> \author Joost VandeVondele (06.2002)
 ! **************************************************************************************************
 MODULE qs_ot
-   USE arnoldi_api,                     ONLY: arnoldi_extremal
+   USE ISO_C_BINDING,                   ONLY: C_DOUBLE,&
+                                              C_INT
    USE cp_dbcsr_api,                    ONLY: &
         dbcsr_add, dbcsr_copy, dbcsr_distribution_type, dbcsr_filter, dbcsr_get_block_p, &
         dbcsr_get_info, dbcsr_get_occupation, dbcsr_init_p, dbcsr_iterator_blocks_left, &
@@ -34,6 +35,7 @@ MODULE qs_ot
    USE message_passing,                 ONLY: mp_comm_type
    USE preconditioner,                  ONLY: apply_preconditioner
    USE preconditioner_types,            ONLY: preconditioner_type
+   USE qs_ot_hpc,                       ONLY: cp2k_hpc_ot_taylor_order
    USE qs_ot_types,                     ONLY: qs_ot_type
 #include "./base/base_uses.f90"
 
@@ -752,9 +754,7 @@ CONTAINS
       CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_ot_get_p'
       REAL(KIND=dp), PARAMETER                           :: rone = 1.0_dp, rzero = 0.0_dp
 
-      INTEGER                                            :: handle, k, max_iter, n
-      LOGICAL                                            :: converged
-      REAL(KIND=dp)                                      :: max_ev, min_ev, threshold
+      INTEGER                                            :: handle, k, n
 
       CALL timeset(routineN, handle)
 
@@ -764,14 +764,28 @@ CONTAINS
       CALL dbcsr_multiply('T', 'N', rone, matrix_x, matrix_sx, rzero, &
                           qs_ot_env%matrix_p)
 
-      ! get an upper bound for the largest eigenvalue
-      ! try using lancos first and fall back to gershgorin norm if it fails
-      max_iter = 30; threshold = 1.0E-03_dp
-      CALL arnoldi_extremal(qs_ot_env%matrix_p, max_ev, min_ev, converged, threshold, max_iter)
-      qs_ot_env%largest_eval_upper_bound = MAX(max_ev, ABS(min_ev))
-
-      IF (.NOT. converged) qs_ot_env%largest_eval_upper_bound = dbcsr_gershgorin_norm(qs_ot_env%matrix_p)
-      CALL decide_strategy(qs_ot_env)
+      ! Certified symmetric PSD spectral upper bound + shared value/gradient Taylor check:
+      ! Replaced legacy arnoldi_extremal(..., threshold=1.0e-3), whose unscaled residual check
+      ! is NOT a guaranteed upper bound on small spiked P = X^T S X (e.g. C2 step 11
+      ! underestimated lambda_max(P) ~ 1.20e-2 as 3.56e-5 -> N=2 Taylor ~2.4e-9 error).
+      ! Skip norms when MAX_TAYLOR < 0; check ||P||_F first (1 scalar collective) and query
+      ! ||P||_1 via dbcsr_gershgorin_norm (k-vector collective) only if needed to tighten.
+      ! See src/ot/ot_minimizer.cpp and
+      ! docs/development/cupc-fft-ownership.md#separating-ot-drift-from-the-vdw-change.
+      IF (qs_ot_env%settings%max_taylor < 0) THEN
+         qs_ot_env%largest_eval_upper_bound = 0.0_dp
+         CALL decide_strategy(qs_ot_env)
+      ELSE
+         qs_ot_env%largest_eval_upper_bound = dbcsr_frobenius_norm(qs_ot_env%matrix_p)
+         CALL decide_strategy(qs_ot_env)
+         IF (.NOT. qs_ot_env%do_taylor .AND. &
+             qs_ot_env%settings%eps_taylor > 0.0_dp .AND. &
+             qs_ot_env%largest_eval_upper_bound > 0.0_dp) THEN
+            qs_ot_env%largest_eval_upper_bound = MIN(qs_ot_env%largest_eval_upper_bound, &
+                                                     dbcsr_gershgorin_norm(qs_ot_env%matrix_p))
+            CALL decide_strategy(qs_ot_env)
+         END IF
+      END IF
       IF (qs_ot_env%do_taylor) THEN
          CALL qs_ot_p2m_taylor(qs_ot_env)
       ELSE
@@ -980,31 +994,20 @@ CONTAINS
    END SUBROUTINE qs_ot_rot_mat_derivative
 
 ! **************************************************************************************************
-!> \brief decide strategy
-!>        tries to decide if the taylor expansion of cos(sqrt(xsx)) converges rapidly enough
-!>        to make a taylor expansion of the functions cos(sqrt(xsx)) and sin(sqrt(xsx))/sqrt(xsx)
-!>        and their derivatives faster than their computation based on diagonalization since xsx can
-!>        be very small, especially during dynamics, only a few terms might indeed be needed we find
-!>        the necessary order N to have largest_eval_upper_bound**(N+1)/(2(N+1))! < eps_taylor
+!> \brief decide strategy using shared value + gradient Taylor bound check
 !> \param qs_ot_env ...
 ! **************************************************************************************************
    SUBROUTINE decide_strategy(qs_ot_env)
       TYPE(qs_ot_type)                                   :: qs_ot_env
 
-      INTEGER                                            :: N
-      REAL(KIND=dp)                                      :: num_error
+      INTEGER(C_INT)                                     :: do_taylor_c, ord_c
 
-      qs_ot_env%do_taylor = .FALSE.
-      N = 0
-      num_error = qs_ot_env%largest_eval_upper_bound/(2.0_dp)
-      DO WHILE (num_error > qs_ot_env%settings%eps_taylor .AND. N <= qs_ot_env%settings%max_taylor)
-         N = N + 1
-         num_error = num_error*qs_ot_env%largest_eval_upper_bound/REAL((2*N + 1)*(2*N + 2), KIND=dp)
-      END DO
-      qs_ot_env%taylor_order = N
-      IF (qs_ot_env%taylor_order <= qs_ot_env%settings%max_taylor) THEN
-         qs_ot_env%do_taylor = .TRUE.
-      END IF
+      do_taylor_c = cp2k_hpc_ot_taylor_order( &
+                    REAL(qs_ot_env%largest_eval_upper_bound, C_DOUBLE), &
+                    REAL(qs_ot_env%settings%eps_taylor, C_DOUBLE), &
+                    INT(qs_ot_env%settings%max_taylor, C_INT), ord_c)
+      qs_ot_env%taylor_order = INT(ord_c)
+      qs_ot_env%do_taylor = (do_taylor_c /= 0_C_INT)
 
    END SUBROUTINE decide_strategy
 

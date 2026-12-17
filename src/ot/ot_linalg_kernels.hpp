@@ -463,6 +463,42 @@ inline int kk_potrs(int k, const double *u_chol, double *b) {
   return info;
 }
 
+/* Joint value + gradient Taylor order bound for cos(sqrt(P)) and
+ * sinc(sqrt(P)):
+ *   |cos(sqrt(x)) - T_N(x)|      <= x^{N+1} / (2N+2)!
+ *   sqrt(x) * |d/dx (cos - T_N)| <= (N+1) * x^{N+1/2} / (2N+2)!
+ * Monotonic decrease of omitted terms for both value (ratio x/[(2N+3)(2N+4)])
+ * and derivative (ratio x/[(2N+2)(2N+3)]) requires x < (2N+2)*(2N+3).
+ * Returns 0 when max_taylor < 0 or x <= 0; returns max_taylor + 1 if degree
+ * max_taylor cannot certify eps_taylor (including non-finite x or
+ * eps_taylor <= 0 for x > 0). Shared by resident OT (ot_minimizer.cpp) and
+ * DBCSR OT (src/qs_ot.F via cp2k_hpc_ot_taylor_order). */
+inline int taylor_order_for_bound(double x, double eps_taylor,
+                                  int max_taylor) noexcept {
+  if (max_taylor < 0)
+    return 0;
+  if (!std::isfinite(x))
+    return max_taylor + 1;
+  if (x <= 0.0)
+    return 0;
+  if (!std::isfinite(eps_taylor) || eps_taylor <= 0.0)
+    return max_taylor + 1;
+  const double sx = std::sqrt(x);
+  double fact = 2.0;  /* (2*0 + 2)! = 2 */
+  double x_pow = 1.0; /* x^N */
+  for (int n = 0; n <= max_taylor; ++n) {
+    const double mono_limit =
+        static_cast<double>(2 * n + 2) * static_cast<double>(2 * n + 3);
+    const double err_val = (x_pow * x) / fact;
+    const double err_grad = (static_cast<double>(n + 1) * x_pow * sx) / fact;
+    if (x < mono_limit && std::max(err_val, err_grad) <= eps_taylor)
+      return n;
+    x_pow *= x;
+    fact *= static_cast<double>(2 * n + 3) * static_cast<double>(2 * n + 4);
+  }
+  return max_taylor + 1;
+}
+
 } // namespace cp2k::ot
 
 #endif /* OT_LINALG_KERNELS_HPP */

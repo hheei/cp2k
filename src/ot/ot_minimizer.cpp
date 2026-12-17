@@ -197,35 +197,9 @@ bool cp2k_hpc_ot_session::allocate_scratch() {
 
 namespace {
 
-/* Joint value + gradient Taylor order bound for cos(sqrt(P)) and sinc(sqrt(P)):
- * For alternating series of cos(sqrt(x)) (x >= 0):
- *   |cos(sqrt(x)) - T_N(x)|      <= x^{N+1} / (2N+2)!
- *   sqrt(x) * |d/dx (cos - T_N)| <= (N+1) * x^{N+1/2} / (2N+2)!
- * Monotonic decrease of omitted terms requires x < (2N+3)*(2N+4).
- * Returns max_taylor + 1 if degree max_taylor cannot certify eps_taylor. */
-int taylor_order_for_bound(double x, double eps_taylor, int max_taylor) {
-  if (x <= 0.0)
-    return 0;
-  if (!std::isfinite(x))
-    return max_taylor + 1;
-  const double sx = std::sqrt(x);
-  double fact = 2.0;  /* (2*0 + 2)! = 2 */
-  double x_pow = 1.0; /* x^N */
-  for (int n = 0; n <= max_taylor; ++n) {
-    const double mono_limit =
-        static_cast<double>(2 * n + 3) * static_cast<double>(2 * n + 4);
-    const double err_val = (x_pow * x) / fact;
-    const double err_grad = (static_cast<double>(n + 1) * x_pow * sx) / fact;
-    if (x < mono_limit && std::max(err_val, err_grad) <= eps_taylor) {
-      return n;
-    }
-    x_pow *= x;
-    fact *= static_cast<double>(2 * n + 3) * static_cast<double>(2 * n + 4);
-  }
-  return max_taylor + 1;
-}
-
 /* Certified upper bound on lambda_max(P) for symmetric PSD P (col-major k x k).
+ * Uses shared cp2k::ot::taylor_order_for_bound (ot_linalg_kernels.hpp) to
+ * check both value and gradient truncation error bounds.
  * Every candidate is a rigorous bound for symmetric PSD P (no Ritz value is
  * ever trusted as an upper bound, so components orthogonal to a Krylov space
  * cannot be missed):
@@ -235,6 +209,16 @@ int taylor_order_for_bound(double x, double eps_taylor, int max_taylor) {
  * Gershgorin bound ||P||_1). When the cheap bounds cannot certify the Taylor
  * branch, a few O(k^2) power steps v <- |P| v tighten the Collatz-Wielandt
  * bound; if Taylor still cannot be certified the caller diagonalizes exactly.
+ *
+ * Historical note (accuracy improvement over pre-unification DBCSR OT):
+ * Pre-unification src/qs_ot.F used arnoldi_extremal(..., threshold=1e-3), which
+ * checked an unscaled residual and underestimated spiked small P (e.g. C2 step
+ * 11 lambda_max ~ 1.20e-2 reported as 3.56e-5 -> N=2 Taylor ~2.4e-9 error vs
+ * eps_taylor=1e-16). Both resident OT and src/qs_ot.F now reject uncertified
+ * Ritz estimates and share taylor_order_for_bound, while still taking N=4
+ * Taylor on smaller later steps. See
+ * docs/development/cupc-fft-ownership.md#separating-ot-drift-from-the-vdw-change.
+ *
  * Returns NaN if P holds a non-finite entry (the caller rejects it). ws holds
  * >= 2k doubles. */
 double certified_psd_max_ev(int k, const double *P, double eps_taylor,

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #define OMPI_SKIP_MPICXX 1
 #define MPICH_SKIP_MPICXX 1
 #include <mpi.h>
@@ -942,6 +943,148 @@ int main(int argc, char **argv) {
     }
     if (!pass)
       ++failures;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Test 5: Shared cp2k_hpc_ot_taylor_order ABI & spiked-P vs tiny-P parity*/
+  /* ---------------------------------------------------------------------- */
+  {
+    int ord = -1;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const bool abi_ok =
+        cp2k_hpc_ot_taylor_order(0.0, 1e-16, 4, &ord) == 1 && ord == 0 &&
+        cp2k_hpc_ot_taylor_order(1.0e-3, 1e-16, 4, &ord) == 1 && ord == 4 &&
+        cp2k_hpc_ot_taylor_order(5.3597e-3, 1e-16, 4, &ord) == 1 && ord == 4 &&
+        cp2k_hpc_ot_taylor_order(1.1968e-2, 1e-16, 4, &ord) == 0 && ord == 5 &&
+        cp2k_hpc_ot_taylor_order(1.0e-6, 1e-16, -1, &ord) == 0 && ord == 0 &&
+        cp2k_hpc_ot_taylor_order(1.0e-6, 0.0, 4, &ord) == 0 && ord == 5 &&
+        cp2k_hpc_ot_taylor_order(nan, 1e-16, 4, &ord) == 0 && ord == 5 &&
+        cp2k_hpc_ot_taylor_order(inf, 1e-16, 4, &ord) == 0 && ord == 5;
+
+    std::vector<int> rbs = {9, 11, 13, 15};
+    int N = 48, k = 12;
+    std::vector<int> cbs = {6, 6};
+    Mat S = make_spd(N, rbs, 1, 2.0, 0.4);
+    Mat Pinv = make_spd(N, rbs, 1, 1.8, 1.7);
+    Mat C0 = make_orthonormal_c0(S, N, k, 2.3);
+    FakeDbcsr dS, dP, dC0;
+    dS.build_from_dense(S, rbs, rbs, 1, 1, rank, nprocs);
+    dP.build_from_dense(Pinv, rbs, rbs, 1, 1, rank, nprocs);
+    dC0.build_from_dense(C0, rbs, cbs, 0, 1, rank, nprocs);
+
+    cp2k_hpc_ot_precond_t *pc = nullptr;
+    cp2k_hpc_ot_precond_import(
+        &pc, f_comm, CP2K_HPC_OT_PRECOND_SINGLE, static_cast<int>(rbs.size()),
+        rbs.data(), N, 1, static_cast<int>(dP.blks.size()), dP.rb.data(),
+        dP.cb.data(), dP.ro.data(), dP.co.data(), dP.rs.data(), dP.cs.data(),
+        dP.cptrs.data(), nullptr, 0, nullptr, 0.2);
+    cp2k_hpc_ot_session_t *sess = cp2k_hpc_ot_session_create(
+        f_comm, 1, static_cast<int>(rbs.size()), rbs.data(), N, &k, 2, 0, 0,
+        0.15, 1e-16, 4, 0, 0);
+    cp2k_hpc_ot_session_set_s(sess, 1, static_cast<int>(dS.blks.size()),
+                               dS.rb.data(), dS.cb.data(), dS.ro.data(),
+                               dS.co.data(), dS.rs.data(), dS.cs.data(),
+                               dS.cptrs.data());
+    cp2k_hpc_ot_session_init_spin(sess, 0, static_cast<int>(dC0.blks.size()),
+                                   dC0.ro.data(), dC0.co.data(), dC0.rs.data(),
+                                   dC0.cs.data(), dC0.cptrs.data());
+    cp2k_hpc_ot_session_set_precond(sess, 0, pc);
+    cp2k_hpc_ot_session_set_active(sess, 1);
+
+    DenseOtRef ref;
+    ref.nspin = 1;
+    ref.N = N;
+    ref.ks = {k};
+    ref.S = S;
+    ref.C0 = {C0};
+    ref.SC0 = {mm(S, C0)};
+    ref.PSC0 = {Mat(N, k)};
+    ref.C = {C0};
+    ref.X = {Mat(N, k, 0.0)};
+    ref.SX = {Mat(N, k, 0.0)};
+    ref.HC = {Mat(N, k)};
+    ref.GX = {Mat(N, k)};
+    ref.DX = {Mat(N, k, 0.0)};
+    ref.GX_old = {Mat(N, k, 0.0)};
+    ref.OS = {Mat(k, k)};
+    ref.cosp = {Mat(k, k, 0.0)};
+    ref.sinp = {Mat(k, k, 0.0)};
+    for (int i = 0; i < k; ++i) {
+      ref.cosp[0](i, i) = 1.0;
+      ref.sinp[0](i, i) = 1.0;
+    }
+    ref.cosp_b = {Mat(k, k)};
+    ref.sinp_b = {Mat(k, k)};
+    ref.R = {Mat(k, k)};
+    ref.P = {Mat(k, k)};
+    ref.P_op = {Pinv};
+    ref.pkind = {CP2K_HPC_OT_PRECOND_SINGLE};
+    ref.os_valid = {false};
+
+    /* Construct spiked small P (~1.2e-2 along last orbital, ~1e-5 elsewhere) */
+    Mat H = make_spd(N, rbs, 1, 1.3, 0.7);
+    FakeDbcsr dH;
+    dH.build_from_dense(H, rbs, rbs, 1, 1, rank, nprocs);
+    cp2k_hpc_ot_calc_hc(sess, 0, 1, static_cast<int>(dH.blks.size()),
+                         dH.rb.data(), dH.cb.data(), dH.ro.data(), dH.co.data(),
+                         dH.rs.data(), dH.cs.data(), dH.cptrs.data());
+    ref.HC[0] = mm(H, ref.C[0]);
+    std::vector<double> sf(k, 1.0e-3);
+    sf[k - 1] = 2.0;
+    double gnorm = 0.0, delta = 0.0, grad = 0.0, gc = 0.0;
+    int negp = 0;
+    cp2k_hpc_ot_compute_derivative(sess, 0, sf.data(), 1, &gc);
+    ref.compute_derivative(0, sf, true);
+    cp2k_hpc_ot_sd_direction(sess, 1, &gnorm, &delta, &grad, &negp);
+    ref.DX[0] = ref.apply_p(0, ref.GX[0]);
+    for (double &v : ref.DX[0].d)
+      v = -v;
+
+    const double sd_s_sd = mdot(ref.DX[0], mm(S, ref.DX[0]));
+    const double ds_vals[2] = {
+        std::sqrt(1.2e-2 / sd_s_sd), /* spiked step -> exact diag */
+        std::sqrt(2.5e-3 / sd_s_sd), /* smaller step -> retained N=4 Taylor */
+    };
+    double max_c_err = 0.0, max_g_err = 0.0;
+    for (int sub = 0; sub < 2; ++sub) {
+      const double ds = (sub == 0) ? ds_vals[0] : (ds_vals[1] - ds_vals[0]);
+      cp2k_hpc_ot_take_step(sess, ds, 1);
+      for (size_t i = 0; i < ref.X[0].d.size(); ++i)
+        ref.X[0].d[i] += ds * ref.DX[0].d[i];
+      cp2k_hpc_ot_update_orbitals(sess, 0);
+      ref.update_orbitals(0);
+
+      FakeDbcsr dC;
+      dC.build_from_dense(Mat(N, k, 0.0), rbs, cbs, 0, 1, rank, nprocs);
+      cp2k_hpc_ot_sync_c_to_dbcsr(sess, 0, static_cast<int>(dC.blks.size()),
+                                   dC.ro.data(), dC.co.data(), dC.rs.data(),
+                                   dC.cs.data(), dC.ptrs.data());
+      Mat got_C = dC.gather_to_dense(N, k, MPI_COMM_WORLD);
+      accum_err(max_c_err, max_diff(got_C, ref.C[0]));
+
+      cp2k_hpc_ot_calc_hc(sess, 0, 1, static_cast<int>(dH.blks.size()),
+                           dH.rb.data(), dH.cb.data(), dH.ro.data(),
+                           dH.co.data(), dH.rs.data(), dH.cs.data(),
+                           dH.cptrs.data());
+      ref.HC[0] = mm(H, ref.C[0]);
+      double gc_step = 0.0;
+      cp2k_hpc_ot_compute_derivative(sess, 0, sf.data(), 1, &gc_step);
+      const double rc_step = ref.compute_derivative(0, sf, true);
+      accum_err(max_g_err, std::abs(gc_step - rc_step));
+    }
+    const bool pass = abi_ok && std::isfinite(max_c_err) &&
+                      std::isfinite(max_g_err) && max_c_err < 1e-13 &&
+                      max_g_err < 1e-13;
+    if (rank == 0) {
+      std::printf("[Test 5] Taylor ABI & spiked/retained P parity: abi=%d "
+                  "max_C=%.3e max_grad=%.3e %s\n",
+                  abi_ok ? 1 : 0, max_c_err, max_g_err, pass ? "PASS" : "FAIL");
+    }
+    if (!pass)
+      ++failures;
+    cp2k_hpc_ot_session_destroy(&sess);
+    cp2k_hpc_ot_precond_destroy(&pc);
   }
 
   int tot_fail = 0;

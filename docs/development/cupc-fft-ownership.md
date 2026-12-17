@@ -656,10 +656,90 @@ production switch for this experiment.
 
 The density-matrix-only change leaves the original discrepancy intact.
 Removing the resident OT session brings C2 back to rounding agreement.
-All 31 tables of 57 printed populations and spins agree. This localizes
-the fixed-work discrepancy to the OT session, not to an individual
-operation inside it. Z1 additionally uses the
+All 31 tables of 57 printed populations and spins agree. This initially
+localized the cluster 2 × 32 discrepancy to the OT session rather than
+the density-matrix update or vdW changes. Z1 additionally uses the
 [cell-centred Neumann-Z discretization](neumann-z.md).
+
+Subsequent operator attribution explains **why the resident OT trajectory
+differs and why that difference is a numerical accuracy improvement rather
+than a regression**, leading to single-path unification in `dev`:
+
+* **Installed `2026.2.3` (`57da755`) / pre-unification DBCSR OT vs. unified
+  production `dev`**: Both `2026.2.3` (`57da755`) and pre-unification
+  `src/qs_ot.F` (`qs_ot_get_p`) estimated `λ_max(P)` with
+  `arnoldi_extremal(..., threshold=1.0E-03_dp)`. Because
+  `arnoldi_methods.F` / `arnoldi_data_methods.F` test an unscaled residual,
+  small spiked `P = X^T S X` matrices declare premature convergence.
+  Production resident OT (`src/ot/ot_minimizer.cpp`, `certified_psd_max_ev`)
+  already used certified upper bounds (`min(||P||_F, ||P||_1, tr(P))`
+  tightened by Collatz-Wielandt iterations) and joint value + gradient Taylor
+  certification (`cp2k::ot::taylor_order_for_bound` in
+  `src/ot/ot_linalg_kernels.hpp`). Production `dev` removes `arnoldi_extremal`
+  from `src/qs_ot.F` (`qs_ot_get_p`), replacing it with
+  `dbcsr_frobenius_norm` (tightened by `dbcsr_gershgorin_norm` only when
+  needed and skipped for `MAX_TAYLOR < 0`) and routing `decide_strategy`
+  through the same `cp2k_hpc_ot_taylor_order` decision function.
+* **Cluster `2 × 32` independent confirmation (`57da755` vs. pre-patch
+  resident `dev` `fefa3a3`, C2 30 OT steps; pre-unification diagnostic, not
+  cluster validation of the `src/qs_ot.F` patch)**: On `ileqm` at `2 × 32`
+  ranks, default `MAX_TAYLOR 4` gave `|ΔE| = 1.460694e-8` Ha,
+  `max |ΔF| = 6.1147e-7` Ha/bohr, and `max |Δconstraint| = 3.165613e-6`
+  between `57da755` and `fefa3a3`. Adding `MAX_TAYLOR -1` to both inputs
+  reduced those differences to `6.82e-13` Ha, `1e-11` Ha/bohr, and
+  `5e-12` with all 30 printed OT step energies identical, while `fefa3a3`
+  resident OT produced the identical final energy `-1147.091367848349137` Ha
+  with both `MAX_TAYLOR 4` and `MAX_TAYLOR -1`.
+* **Local 8 × 2 step-by-step attribution (diagnostic scratch libraries,
+  not run on `ileqm`)**: On local 8 MPI × 2 OpenMP runs of the 201-atom C2
+  `ENERGY_FORCE` input at default `MAX_TAYLOR 4`, all inputs and
+  intermediates (`C0`, `SC0`, `HC`, `PSC0`, `GX`, `HE_J`, DIIS metadata,
+  `X`, `SX`, `P`) agree to `1e-12`–`1e-16` through global OT step 11 (first
+  step of the second CDFT outer iteration, `P` `||.||_F^2` difference
+  `+1.660e-16`). Inside `qs_ot_get_p` at step 11, pre-fix DBCSR
+  `arnoldi_extremal` reported converged upper bounds `3.556e-5` (spin 1,
+  true `λ_max = 1.197e-2`, 336.6× underestimate) and `3.105e-5` (spin 2,
+  true `6.943e-3`, 223.6× underestimate), selecting Taylor order `N = 2`
+  (~`2.381e-9` error in `cos(sqrt(P))`, `4.733e-9` in `cos^2` vs
+  `EPS_TAYLOR = 1e-16`) and causing the step-12 printed energy deviation
+  (`1.7e-9` Ha). Resident OT certifies `1.197e-2` and takes exact `dsyevd` at
+  step 11, while still taking certified `N = 4` Taylor on later smaller steps
+  (steps 16–18); `MAX_TAYLOR -1` vs default `MAX_TAYLOR 4` in resident OT
+  agrees to `0` Ha over 20 steps.
+* **Post-unification cluster `2 × 32` acceptance (C2 fixed 30 OT steps, base
+  build `8906662` + separately compiled unified OT objects)**: Recompiling
+  the unified OT sources (`src/ot/*`, `src/qs_ot{_hpc,}.F`) on `ileqm`
+  against the read-only `8906662` build produced two relinked libraries
+  paired with `contract/cp2k.psmp` on identical `C2` inputs (`d94ca0ed...`):
+  - **Unified resident vs. `contract` (`a0f2817a...`, `44.798 s` vs `44.961 s`)**:
+    `30/30` OT steps, `|ΔE| = 2.28e-13` Ha (`-1147.091367848348909` vs
+    `-1147.091367848349137`), `max |ΔF| = 1.00e-11` Ha/bohr (`RMS 4.09e-13`),
+    `max |Δconstraint| = 1.00e-12`, all 31 tables equal, zero printed OT
+    step diffs (`6 ot_hpc_session_init`, `30 ot_hpc_update_orbitals`,
+    `12 dbcsr_frobenius_norm`, `0 arnoldi_extremal`).
+  - **Unified DBCSR (`ot_hpc_session_init` bypassed, `45.431 s`) vs. unified
+    resident**: `30/30` OT steps, `|ΔE| = 4.55e-13` Ha
+    (`-1147.091367848349364`), `max |ΔF| = 1.00e-12` Ha/bohr (`RMS 4.15e-14`),
+    `max |Δconstraint| = 2.00e-12`, all 31 tables equal, zero printed OT step
+    diffs (`72 qs_ot_get_p`: `37 p2m_diag / 35 p2m_taylor`, `72
+    dbcsr_frobenius_norm`, `37 dbcsr_gershgorin_norm`, `0 arnoldi_extremal`;
+    `2.27e-13` Ha vs `contract`).
+* **Local 8 × 2 fixed 30-step C2 ablations (vs. local 8 × 2 resident OT)**:
+  Using separately linked DBCSR-only overrides (`ot_hpc_session_init`
+  bypassed in scratch) against local 8 × 2 resident OT:
+  1. Pre-fix `src/qs_ot.F` (`MAX_TAYLOR 4`, 33 `p2m_diag` / 39 `p2m_taylor`
+     calls): reproduced `|ΔE| = 1.461e-8` Ha, `max |ΔF| = 6.115e-7` Ha/bohr,
+     `max |Δconstraint| = 3.166e-6`, first printed OT diff at step 12 (`1.7e-9` Ha).
+  2. DBCSR with `MAX_TAYLOR -1` (72 `p2m_diag` / 0 `p2m_taylor`):
+     `|ΔE| = 0` Ha, `max |ΔF| = 1e-11` Ha/bohr, `max |Δconstraint| = 5e-12`,
+     no printed OT step diffs over 30 steps.
+  3. Unified `src/qs_ot.F` (DBCSR-only bypass relink against the newly built
+     `qs_ot` object, keeping `MAX_TAYLOR 4`, `37 p2m_diag / 35 p2m_taylor`,
+     `72 dbcsr_frobenius_norm`, `37 dbcsr_gershgorin_norm`,
+     `0 arnoldi_extremal`): `|ΔE| = 9.09e-13` Ha, `max |ΔF| = 1.00e-12`
+     Ha/bohr (`RMS 4.17e-14`), `max |Δconstraint| = 2.00e-12`, and zero printed
+     OT step diffs across all 30 steps; wall-time or speed claims are not
+     attached to these local diagnostic runs.
 
 For convergence, set `IGNORE_CONVERGENCE_FAILURE .FALSE.`. On the
 installed C2 build, simply raising the iteration limits let Broyden

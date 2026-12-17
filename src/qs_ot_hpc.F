@@ -60,6 +60,7 @@ MODULE qs_ot_hpc
    PUBLIC :: ot_hpc_update_orbitals
    PUBLIC :: ot_hpc_compute_dm
    PUBLIC :: ot_hpc_sync_to_dbcsr
+   PUBLIC :: cp2k_hpc_ot_taylor_order
 
    INTEGER(C_INT), PARAMETER :: CP2K_HPC_OT_PRECOND_NONE = 0_C_INT
    INTEGER(C_INT), PARAMETER :: CP2K_HPC_OT_PRECOND_SINGLE = 1_C_INT
@@ -294,6 +295,15 @@ MODULE qs_ot_hpc
          TYPE(C_PTR), INTENT(IN)    :: blk_ptrs(*)
          INTEGER(C_INT)             :: res
       END FUNCTION cp2k_hpc_ot_sync_hc_to_dbcsr
+
+      FUNCTION cp2k_hpc_ot_taylor_order(max_eval_ub, eps_taylor, max_taylor, taylor_order) &
+         RESULT(res) BIND(C, name="cp2k_hpc_ot_taylor_order")
+         IMPORT :: C_DOUBLE, C_INT
+         REAL(C_DOUBLE), VALUE       :: max_eval_ub, eps_taylor
+         INTEGER(C_INT), VALUE       :: max_taylor
+         INTEGER(C_INT), INTENT(OUT) :: taylor_order
+         INTEGER(C_INT)              :: res
+      END FUNCTION cp2k_hpc_ot_taylor_order
    END INTERFACE
 
 CONTAINS
