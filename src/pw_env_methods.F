@@ -478,10 +478,10 @@ CONTAINS
             IF (dispersion_env%pw_cutoff > 0._dp) set_vdw_pool = .TRUE.
          END IF
       END IF
-      ! Share the auxbas pool when the vdW grid would be an exact copy of the auxbas grid
+      ! Reuse the same real-space grid even when reciprocal vectors are blocked.
       IF (set_vdw_pool) set_vdw_pool = .NOT. vdw_grid_is_auxbas_grid( &
                                        dispersion_env%pw_cutoff, cutoff(pw_env%auxbas_grid), &
-                                       pw_pools(pw_env%auxbas_grid)%pool%pw_grid, ncommensurate, ASSOCIATED(super_ref_grid))
+                                       ncommensurate, ASSOCIATED(super_ref_grid))
       IF (set_vdw_pool) THEN
          CPASSERT(ASSOCIATED(old_pw_grid))
          IF (.NOT. ASSOCIATED(vdw_ref_grid)) vdw_ref_grid => old_pw_grid
@@ -778,21 +778,18 @@ CONTAINS
    END SUBROUTINE pw_env_rebuild
 
 ! **************************************************************************************************
-!> \brief Whether the non-local vdW grid of pw_env_rebuild would be identical to the auxbas grid.
+!> \brief Whether non-local vdW can operate on the auxbas real-space samples.
 !> \param vdw_cutoff cutoff of the vdW grid
 !> \param auxbas_cutoff cutoff of the auxbas grid
-!> \param auxbas_grid the auxbas grid
 !> \param ncommensurate number of commensurate grid levels
 !> \param has_super_ref_grid whether the grid levels use a super reference grid
 !> \return ...
-!> \note The vdW grid is built without commensurate levels and blocking, with grid level 1 as
-!>       reference. Levels above 1 are built the same way. Level 1 has no reference; pre_tag then
-!>       reproduces its ray distribution for even and odd npts.
+!> \note Blocking changes G-vector ownership, not sampling. The vdW transform obtains
+!>       complete YZ planes from the actual real-space bounds of the selected grid.
 ! **************************************************************************************************
-   PURE FUNCTION vdw_grid_is_auxbas_grid(vdw_cutoff, auxbas_cutoff, auxbas_grid, ncommensurate, &
+   PURE FUNCTION vdw_grid_is_auxbas_grid(vdw_cutoff, auxbas_cutoff, ncommensurate, &
                                          has_super_ref_grid) RESULT(is_auxbas)
       REAL(KIND=dp), INTENT(IN)                          :: vdw_cutoff, auxbas_cutoff
-      TYPE(pw_grid_type), INTENT(IN)                     :: auxbas_grid
       INTEGER, INTENT(IN)                                :: ncommensurate
       LOGICAL, INTENT(IN)                                :: has_super_ref_grid
       LOGICAL                                            :: is_auxbas
@@ -800,7 +797,6 @@ CONTAINS
       is_auxbas = .FALSE.
       IF (vdw_cutoff /= auxbas_cutoff) RETURN
       IF (ncommensurate /= 0 .OR. has_super_ref_grid) RETURN
-      IF (auxbas_grid%para%blocked) RETURN
       is_auxbas = .TRUE.
 
    END FUNCTION vdw_grid_is_auxbas_grid

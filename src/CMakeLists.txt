@@ -1269,6 +1269,7 @@ list(
   pw/pw_gpu.F
   pw/pw_grid_types.F
   pw/pw_methods.F
+  pw/pw_plane_layout.F
   pw/pw_plane_modes.F
   pw/pw_poisson_methods.F
   pw/pw_poisson_types.F

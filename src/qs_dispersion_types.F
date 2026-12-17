@@ -29,6 +29,8 @@ MODULE qs_dispersion_types
                                               int_8
    USE message_passing,                 ONLY: mp_comm_type
    USE pw_exchange,                     ONLY: pw_exchange_type
+   USE pw_plane_layout,                 ONLY: pw_plane_buffers_release,&
+                                              pw_plane_layout_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type,&
                                               release_neighbor_list_sets
 #include "./base/base_uses.f90"
@@ -64,12 +66,23 @@ MODULE qs_dispersion_types
          CONTIGUOUS, POINTER                 :: planes => NULL()
    END TYPE vdw_r2c_shared_planes_type
 
+   ! Pointwise data follows the transform's storage order, XYZ or ZYX. The density
+   ! and the local part of the potential have disjoint lifetimes.
+   TYPE vdw_fields_type
+      REAL(dp), ALLOCATABLE :: field(:, :, :), grad(:, :, :, :), q0(:, :, :)
+      REAL(dp), ALLOCATABLE :: dq(:, :, :), dg(:, :, :), hpot(:, :, :)
+      INTEGER(int_4), ALLOCATABLE :: bins(:, :, :)
+      INTEGER(C_INT8_T), ALLOCATABLE :: bin8(:, :, :), bin8_bw(:, :, :)
+   END TYPE vdw_fields_type
+
    ! Cached FFTW3 half-Z R2C/C2R plans, ray layout, and reusable persistent workspace for non-local vdW
    TYPE vdw_r2c_plan_type
       LOGICAL                                :: valid = .FALSE.
       INTEGER                                :: nx = 0, ny = 0, nz = 0, nz_h = 0
       INTEGER                                :: num_pe = 0, my_pos = 0, nthreads = 0
-      INTEGER                                :: plan_style = 0
+      INTEGER                                :: plan_style = 0, nqs = 0
+      INTEGER                                :: local_box(2, 3) = 0
+      TYPE(pw_plane_layout_type)             :: layout
       TYPE(mp_comm_type)                     :: group = mp_comm_type()
       INTEGER                                :: nx_loc = 0, x_off_loc = 0
       INTEGER                                :: nray_loc = 0, pitch_loc = 0, nray_alloc = 0
@@ -105,21 +118,13 @@ MODULE qs_dispersion_types
       ! only in vdw_r2c_plan_release (NULL when the fused kernel does not apply)
       REAL(KIND=C_DOUBLE), DIMENSION(:), CONTIGUOUS, POINTER :: ws_eh => NULL()
       ! Persistent reusable workspace (allocated lazily, freed in vdw_r2c_plan_release)
-      LOGICAL                                :: ws_valid = .FALSE.
-      INTEGER                                :: ws_batch = 0, ws_nqs = 0
+      INTEGER                                :: ws_batch = 0
       INTEGER                                :: ws_rr_cap = 0, ws_sbuf_cap = 0
       TYPE(r2c_plane_buf_type), DIMENSION(:), ALLOCATABLE :: ws_pbuf
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, POINTER :: ws_rr_h => NULL()
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, POINTER :: ws_sbuf_h => NULL()
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:, :, :), CONTIGUOUS, POINTER :: ws_thetas_h => NULL()
-      ! Disjoint-lifetime shared real-space slabs: ws_slab_a serves rho_t (Stage 1-4) & potential_t (Stage 6-8)
-      REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_slab_a
-      REAL(KIND=dp), DIMENSION(:, :, :, :), ALLOCATABLE :: ws_drho_t
-      REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_q0_t
-      REAL(KIND=dp), DIMENSION(:, :, :), ALLOCATABLE :: ws_dq0_drho_t, ws_dq0_dgradrho_t, ws_hpot_t
-      INTEGER(KIND=int_4), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin_t
-      INTEGER(KIND=C_INT8_T), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin8_t
-      INTEGER(KIND=C_INT8_T), DIMENSION(:, :, :), ALLOCATABLE :: ws_spline_bin8_bw_t
+      TYPE(vdw_fields_type) :: fields
    END TYPE vdw_r2c_plan_type
 
    TYPE qs_dispersion_type
@@ -224,7 +229,7 @@ MODULE qs_dispersion_types
 ! **************************************************************************************************
 
    PUBLIC :: qs_atom_dispersion_type, qs_dispersion_type, r2c_plane_buf_type, vdw_r2c_plan_type, &
-             vdw_r2c_shared_planes_type
+             vdw_r2c_shared_planes_type, vdw_fields_type
    PUBLIC :: dftd2_pp, dftd3_pp, dftd4_pp
    PUBLIC :: qs_dispersion_release, vdw_r2c_plan_release, vdw_r2c_ws_release
 
@@ -309,7 +314,7 @@ CONTAINS
    END SUBROUTINE qs_dispersion_release
 
 ! **************************************************************************************************
-!> \brief Destroy cached FFTW3 half-Z R2C/C2R plans and metadata for non-local vdW.
+!> \brief Release the SCF workspace while retaining the FFT plans and exchange maps.
 !> \param plan cached R2C plan container
 ! **************************************************************************************************
    SUBROUTINE vdw_r2c_ws_release(plan)
@@ -330,17 +335,9 @@ CONTAINS
       IF (ASSOCIATED(plan%ws_rr_h)) CALL fftw_dealloc(plan%ws_rr_h)
       IF (ASSOCIATED(plan%ws_sbuf_h)) CALL fftw_dealloc(plan%ws_sbuf_h)
       IF (ASSOCIATED(plan%ws_thetas_h)) CALL fftw_dealloc(plan%ws_thetas_h)
-      IF (ALLOCATED(plan%ws_slab_a)) DEALLOCATE (plan%ws_slab_a)
-      IF (ALLOCATED(plan%ws_drho_t)) DEALLOCATE (plan%ws_drho_t)
-      IF (ALLOCATED(plan%ws_q0_t)) DEALLOCATE (plan%ws_q0_t)
-      IF (ALLOCATED(plan%ws_dq0_drho_t)) DEALLOCATE (plan%ws_dq0_drho_t)
-      IF (ALLOCATED(plan%ws_dq0_dgradrho_t)) DEALLOCATE (plan%ws_dq0_dgradrho_t)
-      IF (ALLOCATED(plan%ws_hpot_t)) DEALLOCATE (plan%ws_hpot_t)
-      IF (ALLOCATED(plan%ws_spline_bin_t)) DEALLOCATE (plan%ws_spline_bin_t)
-      IF (ALLOCATED(plan%ws_spline_bin8_t)) DEALLOCATE (plan%ws_spline_bin8_t)
-      IF (ALLOCATED(plan%ws_spline_bin8_bw_t)) DEALLOCATE (plan%ws_spline_bin8_bw_t)
-      plan%ws_valid = .FALSE.
-      plan%ws_batch = 0; plan%ws_nqs = 0
+      plan%fields = vdw_fields_type()
+      CALL pw_plane_buffers_release(plan%layout)
+      plan%ws_batch = 0
       plan%ws_rr_cap = 0; plan%ws_sbuf_cap = 0
    END SUBROUTINE vdw_r2c_ws_release
 
@@ -386,7 +383,8 @@ CONTAINS
       plan%valid = .FALSE.
       plan%nx = 0; plan%ny = 0; plan%nz = 0; plan%nz_h = 0
       plan%num_pe = 0; plan%my_pos = 0; plan%nthreads = 0
-      plan%plan_style = 0
+      plan%plan_style = 0; plan%nqs = 0
+      plan%layout = pw_plane_layout_type()
       plan%nx_loc = 0; plan%x_off_loc = 0
       plan%nray_loc = 0; plan%pitch_loc = 0; plan%nray_alloc = 0; plan%nray_rem = 0
       plan%send_total = 0; plan%recv_total = 0; plan%k_eff = 1
