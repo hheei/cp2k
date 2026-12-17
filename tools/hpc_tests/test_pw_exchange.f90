@@ -1,5 +1,6 @@
 ! SPDX-License-Identifier: GPL-2.0-or-later
-! Run on a single shared-memory domain, with a parallel MPI-3 CP2K build.
+! Run with a parallel MPI-3 CP2K build. Across domains only local teams
+! may lease a window; the full communicator must fall back to native MPI.
 PROGRAM test_pw_exchange
    USE ISO_C_BINDING, ONLY: C_INTPTR_T, C_LOC
    USE kinds, ONLY: dp, int_8
@@ -7,19 +8,36 @@ PROGRAM test_pw_exchange
    USE pw_exchange, ONLY: pw_exchange_type, pw_exchange_init, pw_exchange_destroy, &
                           pw_exchange_acquire, pw_exchange_sync, pw_exchange_release
    IMPLICIT NONE
-   INTEGER :: comm, err, rank
+   INTEGER :: comm, err, rank, local, local_rank, local_size, world_size
 
    CALL MPI_Init(err)
    CALL MPI_Comm_rank(MPI_COMM_WORLD, rank, err)
+   CALL MPI_Comm_size(MPI_COMM_WORLD, world_size, err)
+   CALL MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, local, err)
+   CALL MPI_Comm_rank(local, local_rank, err)
+   CALL MPI_Comm_size(local, local_size, err)
    CALL exercise(MPI_COMM_SELF)
-   CALL exercise(MPI_COMM_WORLD)
+   CALL exercise(local)
+   IF (world_size > local_size) CALL check_fallback()
    ! Different team sizes and different rank ordering from the world.
-   CALL MPI_Comm_split(MPI_COMM_WORLD, MOD(rank, 2), -rank, comm, err)
+   CALL MPI_Comm_split(local, MOD(local_rank, 2), -local_rank, comm, err)
    CALL exercise(comm)
    CALL MPI_Comm_free(comm, err)
+   CALL MPI_Comm_free(local, err)
    IF (rank == 0) PRINT *, "PW exchange passed"
    CALL MPI_Finalize(err)
 CONTAINS
+   SUBROUTINE check_fallback()
+      TYPE(pw_exchange_type), POINTER :: work
+      COMPLEX(dp), CONTIGUOUS, POINTER :: buffer(:)
+
+      NULLIFY (work)
+      CALL pw_exchange_init(work, MPI_COMM_WORLD)
+      CALL pw_exchange_acquire(work, 8_int_8, buffer)
+      IF (ASSOCIATED(buffer)) ERROR STOP "window spans shared-memory domains"
+      CALL pw_exchange_destroy(work)
+   END SUBROUTINE check_fallback
+
    SUBROUTINE exercise(group)
       INTEGER, INTENT(IN) :: group
       INTEGER :: me, np, ierr, i
@@ -63,6 +81,9 @@ CONTAINS
          CALL pw_exchange_destroy(other)
          CALL pw_exchange_release(work, a)
          IF (ASSOCIATED(a)) ERROR STOP "stale view"
+         ! One rank vetoes an otherwise valid request for the cached buffer.
+         CALL pw_exchange_acquire(work, MERGE(0_int_8, n, me == np - 1), a)
+         IF (ASSOCIATED(a)) ERROR STOP "ignored local veto"
          CALL pw_exchange_acquire(work, 1_int_8, a)
          IF (TRANSFER(C_LOC(a(1)), address) /= address) ERROR STOP "reuse"
          CALL pw_exchange_release(work, a)
