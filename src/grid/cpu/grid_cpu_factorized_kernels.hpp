@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #if defined(__AVX512F__) || defined(__AVX2__)
@@ -27,9 +28,6 @@ namespace cp2k::grid {
 inline constexpr int kGridMcStride = 64;
 inline constexpr int kMcMaxL = 4;
 inline constexpr int kMaxNcoset = 35;
-inline constexpr int kZ2xyMaxLp = 6;
-inline constexpr int kColFusedMaxLp = 5;
-inline constexpr int kIntFusedMaxLp = 6;
 
 namespace detail {
 
@@ -385,7 +383,8 @@ void plane_impl(const double *__restrict__ cxy_in, const double *__restrict__ po
                 const int32_t *__restrict__ secx,
                 const int32_t *__restrict__ sb_lb, int64_t jstart, int64_t cmax,
                 int64_t pol_stride, int64_t nx, int64_t p0_off, int64_t p1_off,
-                double *grid_inout, double *__restrict__ cxy_out) noexcept {
+                std::conditional_t<Integrate, const double *, double *> grid_inout,
+                double *__restrict__ cxy_out) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(fast)
 #endif
@@ -641,25 +640,12 @@ void plane_int_entry(const double *polx, const double *poly,
                      double *cxy) noexcept {
   plane_impl<LP, true>(nullptr, polx, poly, mapx, mapy, secx, sb_lb, jstart,
                        cmax, pol_stride, nx, p0_off, p1_off,
-                       const_cast<double *>(grid), cxy);
+                       grid, cxy);
 }
 
 }  // namespace detail
 
-using mc_fn_t = void (*)(const double *, double *, int64_t, double, double,
-                         double);
-using z2xy_fn_t = void (*)(const double *, int64_t, int64_t, int64_t,
-                           const double *, double *);
-using col_plane_fn_t = void (*)(const double *, const double *, const double *,
-                                const int32_t *, const int32_t *,
-                                const int32_t *, const int32_t *, int64_t,
-                                int64_t, int64_t, int64_t, int64_t, int64_t,
-                                double *);
-using int_plane_fn_t = void (*)(const double *, const double *, const int32_t *,
-                                const int32_t *, const int32_t *,
-                                const int32_t *, int64_t, int64_t, int64_t,
-                                int64_t, int64_t, int64_t, const double *,
-                                double *);
+using mc_fn_t = decltype(&detail::move_center_impl<1, false>);
 
 inline constexpr std::array<mc_fn_t, kMcMaxL + 1> kMcFwd = {
     nullptr, detail::move_center_impl<1, false>,
@@ -669,21 +655,21 @@ inline constexpr std::array<mc_fn_t, kMcMaxL + 1> kMcAdj = {
     nullptr, detail::move_center_impl<1, true>,
     detail::move_center_impl<2, true>, detail::move_center_impl<3, true>,
     detail::move_center_impl<4, true>};
-inline constexpr std::array<z2xy_fn_t, kZ2xyMaxLp + 1> kZ2xyCol = {
+inline constexpr std::array kZ2xyCol = {
     detail::z2xy_impl<0, false>, detail::z2xy_impl<1, false>,
     detail::z2xy_impl<2, false>, detail::z2xy_impl<3, false>,
     detail::z2xy_impl<4, false>, detail::z2xy_impl<5, false>,
     detail::z2xy_impl<6, false>};
-inline constexpr std::array<z2xy_fn_t, kZ2xyMaxLp + 1> kZ2xyInt = {
+inline constexpr std::array kZ2xyInt = {
     detail::z2xy_impl<0, true>, detail::z2xy_impl<1, true>,
     detail::z2xy_impl<2, true>, detail::z2xy_impl<3, true>,
     detail::z2xy_impl<4, true>, detail::z2xy_impl<5, true>,
     detail::z2xy_impl<6, true>};
-inline constexpr std::array<col_plane_fn_t, kColFusedMaxLp + 1> kColPlane = {
+inline constexpr std::array kColPlane = {
     detail::plane_col_entry<0>, detail::plane_col_entry<1>,
     detail::plane_col_entry<2>, detail::plane_col_entry<3>,
     detail::plane_col_entry<4>, detail::plane_col_entry<5>};
-inline constexpr std::array<int_plane_fn_t, kIntFusedMaxLp + 1> kIntPlane = {
+inline constexpr std::array kIntPlane = {
     detail::plane_int_entry<0>, detail::plane_int_entry<1>,
     detail::plane_int_entry<2>, detail::plane_int_entry<3>,
     detail::plane_int_entry<4>, detail::plane_int_entry<5>,

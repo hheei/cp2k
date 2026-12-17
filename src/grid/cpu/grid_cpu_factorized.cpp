@@ -12,19 +12,18 @@
 #include "grid_cpu_factorized.h"
 #include "grid_cpu_factorized_kernels.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstring>
+#include <iterator>
 
 namespace {
 
-using cp2k::grid::kColFusedMaxLp;
 using cp2k::grid::kColPlane;
 using cp2k::grid::kCosetLx;
 using cp2k::grid::kCosetLy;
 using cp2k::grid::kCosetLz;
 using cp2k::grid::kGridMcStride;
-using cp2k::grid::kIntFusedMaxLp;
 using cp2k::grid::kIntPlane;
 using cp2k::grid::kMaxNcoset;
 using cp2k::grid::kMcAdj;
@@ -33,29 +32,35 @@ using cp2k::grid::kMcMaxL;
 using cp2k::grid::kNcoset;
 using cp2k::grid::kZ2xyCol;
 using cp2k::grid::kZ2xyInt;
-using cp2k::grid::kZ2xyMaxLp;
 
-std::atomic<int> g_grid_mode{-1};
+bool plane_enabled(int lp, int count, cp2k::hpc::GridPlaneCounters &stats) {
+  const bool enabled = (grid_cpu_factorized_mode() & 4) != 0;
+  const bool supported = lp >= 0 && lp < count;
+  if (cp2k::hpc::diag_enabled()) [[unlikely]] {
+    if (!enabled)
+      stats.disabled.fetch_add(1, std::memory_order_relaxed);
+    else if (!supported)
+      stats.unsupported_lp.fetch_add(1, std::memory_order_relaxed);
+    else
+      stats.accelerated.fetch_add(1, std::memory_order_relaxed);
+  }
+  return enabled && supported;
+}
 
 }  // namespace
 
 extern "C" {
 
 int grid_cpu_factorized_mode(void) {
-  int v = g_grid_mode.load(std::memory_order_relaxed);
-  if (v < 0) [[unlikely]] {
+  static const int mode = [] {
     const int parsed = cp2k::hpc::parse_env_int("CP2K_HPC_GRID", 7);
     if (parsed <= 0)
-      v = 0;
-    else if (parsed == 1)
-      v = 7;
-    else if (parsed >= 10)
-      v = (parsed - 10) & 7;
-    else
-      v = parsed & 7;
-    g_grid_mode.store(v, std::memory_order_relaxed);
-  }
-  return v;
+      return 0;
+    if (parsed == 1)
+      return 7;
+    return (parsed >= 10 ? parsed - 10 : parsed) & 7;
+  }();
+  return mode;
 }
 
 bool grid_cpu_factorized_cab_to_cxyz(int la_max, int la_min, int lb_max,
@@ -66,11 +71,9 @@ bool grid_cpu_factorized_cab_to_cxyz(int la_max, int la_min, int lb_max,
   const bool mc_enabled = (grid_cpu_factorized_mode() & 1) != 0;
   if (!mc_enabled || la_max < 0 || lb_max < 0 || la_max > kMcMaxL ||
       lb_max > kMcMaxL) {
-    if (cp2k::hpc::diag_enabled()) [[unlikely]] {
-      if (mc_enabled)
-        cp2k::hpc::runtime_diag().grid_mc_fb_l.fetch_add(
-            1, std::memory_order_relaxed);
-    }
+    if (mc_enabled && cp2k::hpc::diag_enabled()) [[unlikely]]
+      cp2k::hpc::runtime_diag().grid_mc_fb_l.fetch_add(
+          1, std::memory_order_relaxed);
     return false;
   }
   if (cp2k::hpc::diag_enabled()) [[unlikely]] {
@@ -92,21 +95,11 @@ bool grid_cpu_factorized_cab_to_cxyz(int la_max, int la_min, int lb_max,
   alignas(64) double buf1[kMaxNcoset * kGridMcStride];
   alignas(64) double buf2[kMaxNcoset * kGridMcStride];
 
-  if (i0 == 0 && j0 == 0) {
-    for (int j = 0; j < n2; ++j)
-      std::memcpy(&buf1[j * kGridMcStride], &cab[j * n1],
-                  static_cast<size_t>(n1) * sizeof(double));
-  } else {
-    for (int j = 0; j < j0; ++j)
-      std::memset(&buf1[j * kGridMcStride], 0,
-                  static_cast<size_t>(n1) * sizeof(double));
-    for (int j = j0; j < n2; ++j) {
-      if (i0 > 0)
-        std::memset(&buf1[j * kGridMcStride], 0,
-                    static_cast<size_t>(i0) * sizeof(double));
-      std::memcpy(&buf1[j * kGridMcStride + i0], &cab[j * n1 + i0],
-                  static_cast<size_t>(n1 - i0) * sizeof(double));
-    }
+  for (int j = 0; j < n2; ++j) {
+    double *row = buf1 + j * kGridMcStride;
+    const int first = j < j0 ? n1 : i0;
+    std::fill_n(row, first, 0.0);
+    std::copy_n(cab + j * n1 + first, n1 - first, row + first);
   }
 
   const double *after_b = buf1;
@@ -115,8 +108,9 @@ bool grid_cpu_factorized_cab_to_cxyz(int la_max, int la_min, int lb_max,
     after_b = buf2;
   }
 
-  alignas(64) double cxyz_tmp[9 * 9 * 9];
-  std::memset(cxyz_tmp, 0, static_cast<size_t>(lp1 * lp1_2) * sizeof(double));
+  constexpr int extent = 2 * kMcMaxL + 1;
+  alignas(64) double cxyz_tmp[extent * extent * extent];
+  std::fill_n(cxyz_tmp, lp1 * lp1_2, 0.0);
 
   if (la_max >= 1) {
     for (int i = 0; i < n1; ++i)
@@ -208,7 +202,7 @@ bool grid_cpu_factorized_cxyz_to_cab(int la_max, int la_min, int lb_max,
 bool grid_cpu_factorized_cxyz_to_cxy_col(int lp, int k1_off, int k2_off,
                                          int pol_stride, const double *polz,
                                          const double *cxyz, double *cxy) {
-  if (!(grid_cpu_factorized_mode() & 2) || lp < 0 || lp > kZ2xyMaxLp)
+  if (!(grid_cpu_factorized_mode() & 2) || lp < 0 || lp >= std::ssize(kZ2xyCol))
     return false;
   kZ2xyCol[lp](polz, k1_off, k2_off, pol_stride, cxyz, cxy);
   return true;
@@ -217,7 +211,7 @@ bool grid_cpu_factorized_cxyz_to_cxy_col(int lp, int k1_off, int k2_off,
 bool grid_cpu_factorized_cxy_to_cxyz_int(int lp, int k1_off, int k2_off,
                                          int pol_stride, const double *polz,
                                          const double *cxy, double *cxyz) {
-  if (!(grid_cpu_factorized_mode() & 2) || lp < 0 || lp > kZ2xyMaxLp)
+  if (!(grid_cpu_factorized_mode() & 2) || lp < 0 || lp >= std::ssize(kZ2xyInt))
     return false;
   kZ2xyInt[lp](polz, k1_off, k2_off, pol_stride, cxy, cxyz);
   return true;
@@ -229,26 +223,10 @@ bool grid_cpu_factorized_plane_col(int lp, const double *cxy, const double *polx
                                    const int *sb_lb, int jstart, int cmax,
                                    int pol_stride, int nx, int64_t p0_off,
                                    int64_t p1_off, double *grid) {
-  static_assert(sizeof(int) == sizeof(int32_t), "CP2K int must be 32-bit");
-  const bool enabled = (grid_cpu_factorized_mode() & 4) != 0;
-  if (!enabled || lp < 0 || lp > kColFusedMaxLp) {
-    if (cp2k::hpc::diag_enabled()) [[unlikely]] {
-      auto &d = cp2k::hpc::runtime_diag();
-      if (!enabled)
-        d.grid_col_fb_disabled.fetch_add(1, std::memory_order_relaxed);
-      else
-        d.grid_col_fb_lp.fetch_add(1, std::memory_order_relaxed);
-    }
+  if (!plane_enabled(lp, std::ssize(kColPlane),
+                     cp2k::hpc::runtime_diag().grid_col))
     return false;
-  }
-  if (cp2k::hpc::diag_enabled()) [[unlikely]] {
-    cp2k::hpc::runtime_diag().grid_col_accel.fetch_add(
-        1, std::memory_order_relaxed);
-  }
-  kColPlane[lp](cxy, polx, poly, reinterpret_cast<const int32_t *>(mapx),
-                reinterpret_cast<const int32_t *>(mapy),
-                reinterpret_cast<const int32_t *>(secx),
-                reinterpret_cast<const int32_t *>(sb_lb), jstart, cmax,
+  kColPlane[lp](cxy, polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax,
                 pol_stride, nx, p0_off, p1_off, grid);
   return true;
 }
@@ -260,26 +238,10 @@ bool grid_cpu_factorized_plane_int(int lp, const double *polx,
                                    int pol_stride, int nx, int64_t p0_off,
                                    int64_t p1_off, const double *grid,
                                    double *cxy) {
-  static_assert(sizeof(int) == sizeof(int32_t), "CP2K int must be 32-bit");
-  const bool enabled = (grid_cpu_factorized_mode() & 4) != 0;
-  if (!enabled || lp < 0 || lp > kIntFusedMaxLp) {
-    if (cp2k::hpc::diag_enabled()) [[unlikely]] {
-      auto &d = cp2k::hpc::runtime_diag();
-      if (!enabled)
-        d.grid_int_fb_disabled.fetch_add(1, std::memory_order_relaxed);
-      else
-        d.grid_int_fb_lp.fetch_add(1, std::memory_order_relaxed);
-    }
+  if (!plane_enabled(lp, std::ssize(kIntPlane),
+                     cp2k::hpc::runtime_diag().grid_int))
     return false;
-  }
-  if (cp2k::hpc::diag_enabled()) [[unlikely]] {
-    cp2k::hpc::runtime_diag().grid_int_accel.fetch_add(
-        1, std::memory_order_relaxed);
-  }
-  kIntPlane[lp](polx, poly, reinterpret_cast<const int32_t *>(mapx),
-                reinterpret_cast<const int32_t *>(mapy),
-                reinterpret_cast<const int32_t *>(secx),
-                reinterpret_cast<const int32_t *>(sb_lb), jstart, cmax,
+  kIntPlane[lp](polx, poly, mapx, mapy, secx, sb_lb, jstart, cmax,
                 pol_stride, nx, p0_off, p1_off, grid, cxy);
   return true;
 }

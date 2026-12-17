@@ -26,9 +26,6 @@ extern "C" {
  * bit1=z2xy, bit2=cxy_grid; 1 also enables all when set as boolean). 0 = off.
  */
 int grid_cpu_factorized_mode(void);
-static inline int grid_cpu_factorized_is_enabled(void) {
-  return grid_cpu_factorized_mode() != 0;
-}
 
 /* Factorized O(l^7) cab -> cxyz (Collocate). Returns true if handled
  * (la,lb<=4). Matches CP2K cab_to_cxyz semantics including la_min / lb_min and

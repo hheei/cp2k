@@ -54,17 +54,6 @@ struct MpiComm {
 #endif
   }
 
-  void allreduce_max(double *buf, int count) const {
-#ifdef __parallel
-    if (nprocs > 1 && count > 0) {
-      MPI_Allreduce(MPI_IN_PLACE, buf, count, MPI_DOUBLE, MPI_MAX, comm);
-    }
-#else
-    (void)buf;
-    (void)count;
-#endif
-  }
-
   void reduce_sum(const double *sendbuf, double *recvbuf, int count,
                   int root) const {
 #ifdef __parallel
@@ -115,17 +104,6 @@ struct MpiComm {
     if (nprocs > 1) {
       int out = 0;
       MPI_Allreduce(&flag, &out, 1, MPI_INT, MPI_LAND, comm);
-      return out;
-    }
-#endif
-    return flag;
-  }
-
-  int allreduce_lor(int flag) const {
-#ifdef __parallel
-    if (nprocs > 1) {
-      int out = 0;
-      MPI_Allreduce(&flag, &out, 1, MPI_INT, MPI_LOR, comm);
       return out;
     }
 #endif
@@ -196,28 +174,6 @@ struct MpiComm {
     if (n > 0 && (sendbuf + sdisp[0]) != (recvbuf + rdisp[0])) {
       std::memcpy(recvbuf + rdisp[0], sendbuf + sdisp[0],
                   static_cast<size_t>(n) * sizeof(double));
-    }
-  }
-
-  void sendrecv_double(const double *sendbuf, int sendcount, int dest,
-                       int sendtag, double *recvbuf, int recvcount, int source,
-                       int recvtag) const {
-#ifdef __parallel
-    if (nprocs > 1) {
-      MPI_Sendrecv(sendbuf, sendcount, MPI_DOUBLE, dest, sendtag, recvbuf,
-                   recvcount, MPI_DOUBLE, source, recvtag, comm,
-                   MPI_STATUS_IGNORE);
-      return;
-    }
-#else
-    (void)dest;
-    (void)sendtag;
-    (void)source;
-    (void)recvtag;
-#endif
-    if (sendcount > 0 && recvcount > 0 && sendbuf != recvbuf) {
-      std::memcpy(recvbuf, sendbuf,
-                  static_cast<size_t>(sendcount) * sizeof(double));
     }
   }
 };

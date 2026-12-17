@@ -131,13 +131,12 @@ int cp2k_hpc_format_startup_summary(int mpi_ranks, int omp_threads, char *buf,
                                      int buf_len) {
   StrBuf out(buf, buf_len);
 
-  const int grid_enabled = grid_cpu_factorized_is_enabled();
   const int grid_mode = grid_cpu_factorized_mode();
   const int vdw_batch = cp2k_vdw_effective_batch();
   const int dm_res = cp2k::hpc::parse_env_int("CP2K_HPC_OT_DM", 1) != 0;
 
   char grid_desc[32];
-  if (grid_enabled)
+  if (grid_mode)
     std::snprintf(grid_desc, sizeof(grid_desc), "C++20 (mode=%d)", grid_mode);
   else
     std::snprintf(grid_desc, sizeof(grid_desc), "fallback (CP2K)");
@@ -219,41 +218,25 @@ int cp2k_hpc_format_finalize_summary(int mpi_ranks, const double *rank0_bytes,
       out.appendf("\n");
     }
 
-    const uint64_t gc_a = d.grid_col_accel.load(std::memory_order_relaxed);
-    const uint64_t gc_lp = d.grid_col_fb_lp.load(std::memory_order_relaxed);
-    const uint64_t gc_dis =
-        d.grid_col_fb_disabled.load(std::memory_order_relaxed);
-    const uint64_t gc_tot = gc_a + gc_lp + gc_dis;
-    if (gc_tot > 0) {
-      const double pct = 100.0 * static_cast<double>(gc_a) / gc_tot;
-      out.appendf("HPC|   Grid collocate : %5.1f%% accel (%llu/%llu)", pct,
-                  static_cast<unsigned long long>(gc_a),
-                  static_cast<unsigned long long>(gc_tot));
-      if (gc_lp > 0 || gc_dis > 0) {
-        out.appendf("  [fallback: lp>5=%llu, disabled=%llu]",
-                    static_cast<unsigned long long>(gc_lp),
-                    static_cast<unsigned long long>(gc_dis));
-      }
+    const auto report_plane = [&](const char *name, int max_lp,
+                                  const cp2k::hpc::GridPlaneCounters &counts) {
+      const auto hits = counts.accelerated.load(std::memory_order_relaxed);
+      const auto lp = counts.unsupported_lp.load(std::memory_order_relaxed);
+      const auto off = counts.disabled.load(std::memory_order_relaxed);
+      const auto total = hits + lp + off;
+      if (!total)
+        return;
+      out.appendf("HPC|   Grid %s : %5.1f%% accel (%llu/%llu)", name,
+                  100.0 * hits / total, static_cast<unsigned long long>(hits),
+                  static_cast<unsigned long long>(total));
+      if (lp || off)
+        out.appendf("  [fallback: lp>%d=%llu, disabled=%llu]", max_lp,
+                    static_cast<unsigned long long>(lp),
+                    static_cast<unsigned long long>(off));
       out.appendf("\n");
-    }
-
-    const uint64_t gi_a = d.grid_int_accel.load(std::memory_order_relaxed);
-    const uint64_t gi_lp = d.grid_int_fb_lp.load(std::memory_order_relaxed);
-    const uint64_t gi_dis =
-        d.grid_int_fb_disabled.load(std::memory_order_relaxed);
-    const uint64_t gi_tot = gi_a + gi_lp + gi_dis;
-    if (gi_tot > 0) {
-      const double pct = 100.0 * static_cast<double>(gi_a) / gi_tot;
-      out.appendf("HPC|   Grid integrate : %5.1f%% accel (%llu/%llu)", pct,
-                  static_cast<unsigned long long>(gi_a),
-                  static_cast<unsigned long long>(gi_tot));
-      if (gi_lp > 0 || gi_dis > 0) {
-        out.appendf("  [fallback: lp>6=%llu, disabled=%llu]",
-                    static_cast<unsigned long long>(gi_lp),
-                    static_cast<unsigned long long>(gi_dis));
-      }
-      out.appendf("\n");
-    }
+    };
+    report_plane("collocate", 5, d.grid_col);
+    report_plane("integrate", 6, d.grid_int);
 
     const uint64_t pw_h = d.pw_half_calls.load(std::memory_order_relaxed);
     const uint64_t pw_f = d.pw_full_calls.load(std::memory_order_relaxed);

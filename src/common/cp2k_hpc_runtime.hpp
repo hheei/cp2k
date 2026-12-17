@@ -173,6 +173,16 @@ inline const char *mem_tag_name(MemTag tag) noexcept {
   }
 }
 
+struct GridPlaneCounters {
+  std::atomic<uint64_t> accelerated{0}, unsupported_lp{0}, disabled{0};
+
+  void reset() noexcept {
+    accelerated.store(0, std::memory_order_relaxed);
+    unsupported_lp.store(0, std::memory_order_relaxed);
+    disabled.store(0, std::memory_order_relaxed);
+  }
+};
+
 struct RuntimeDiag {
   static constexpr size_t kNumTags = static_cast<size_t>(MemTag::Count);
 
@@ -187,12 +197,7 @@ struct RuntimeDiag {
 
   /* Opt-in dispatch & fallback counters (updated only when CP2K_HPC_DIAG=1).
    */
-  std::atomic<uint64_t> grid_col_accel{0};
-  std::atomic<uint64_t> grid_col_fb_lp{0};
-  std::atomic<uint64_t> grid_col_fb_disabled{0};
-  std::atomic<uint64_t> grid_int_accel{0};
-  std::atomic<uint64_t> grid_int_fb_lp{0};
-  std::atomic<uint64_t> grid_int_fb_disabled{0};
+  GridPlaneCounters grid_col, grid_int;
   std::atomic<uint64_t> grid_mc_accel{0};
   std::atomic<uint64_t> grid_mc_fb_l{0};
 
@@ -245,12 +250,8 @@ struct RuntimeDiag {
   }
 
   void reset_counters() noexcept {
-    grid_col_accel.store(0, std::memory_order_relaxed);
-    grid_col_fb_lp.store(0, std::memory_order_relaxed);
-    grid_col_fb_disabled.store(0, std::memory_order_relaxed);
-    grid_int_accel.store(0, std::memory_order_relaxed);
-    grid_int_fb_lp.store(0, std::memory_order_relaxed);
-    grid_int_fb_disabled.store(0, std::memory_order_relaxed);
+    grid_col.reset();
+    grid_int.reset();
     grid_mc_accel.store(0, std::memory_order_relaxed);
     grid_mc_fb_l.store(0, std::memory_order_relaxed);
     pw_half_calls.store(0, std::memory_order_relaxed);
@@ -366,7 +367,6 @@ public:
   T *data() noexcept { return ptr_; }
   const T *data() const noexcept { return ptr_; }
   size_t size() const noexcept { return len_; }
-  size_t allocated_bytes() const noexcept { return alloc_bytes_; }
   explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
 private:

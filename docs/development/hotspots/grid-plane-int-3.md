@@ -8,7 +8,7 @@ in `L2 hit` (`42.95%`), `LFB hit` (`33.61%`), or `L1 hit` (`21.16%`), with only
 `10` `L3 hit` (`2.07%`) and `1` `Local RAM` (`0.21%`) samples (`insufficient` for
 DRAM attribution; `weight` is load age, not core stall time).
 
-The [integrate specialization](../../../src/grid/cpu/grid_cpu_factorized_kernels.hpp#L519-L620)
+The [integrate specialization](../../../src/grid/cpu/grid_cpu_factorized_kernels.hpp#L511-L619)
 uses 16 independent `vec8_hsum` reductions. It is reached through
 `grid_integrate_task_list` and `grid_cpu_factorized_plane_int`.
 
@@ -39,7 +39,7 @@ in the first row. The hottest load and extract are in different regions:
 ```
 
 The samples do not establish memory latency as the cause. Test packing
-independent sums while preserving the [original reduction tree](../../../src/grid/cpu/grid_cpu_factorized_kernels.hpp#L74-L99):
+independent sums while preserving the [original reduction tree](../../../src/grid/cpu/grid_cpu_factorized_kernels.hpp#L73-L98):
 first pair lanes four apart, then two apart, then adjacent. Directly using
 the existing `vec8_hsum4` would change the addition order.
 

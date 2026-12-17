@@ -62,7 +62,7 @@ an unconditional no-alias assumption apply?
 
 From [`ortho_cxy_to_grid` / `ortho_cxyz_to_grid`](../../../src/grid/cpu/grid_cpu_collint.h#L767-L810),
 [grid index mapping](../../../src/grid/cpu/grid_cpu_collint.h#L945-L1040) and
-[`plane_impl`](../../../src/grid/cpu/grid_cpu_factorized_kernels.hpp#L395-L454):
+[`plane_impl`](../../../src/grid/cpu/grid_cpu_factorized_kernels.hpp#L379-L454):
 
 1. **`k1 = 0` and `j1 = 0` do not alias**: `k1 <= 0` pairs with `k2 = 1 - k1`
    and `j1 <= 0` pairs with `j2 = 1 - j1`. At `k1 = 0` or `j1 = 0`, the paired
