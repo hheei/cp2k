@@ -29,7 +29,6 @@ MODULE qs_dispersion_nonloc
                                               C_F_POINTER,&
                                               C_INT32_T,&
                                               C_INT64_T,&
-                                              C_NULL_PTR,&
                                               C_SIZE_T
    USE bibliography,                    ONLY: Dion2004,&
                                               Romanperez2009,&
@@ -1745,13 +1744,12 @@ CONTAINS
 #endif
       END IF
 
-      ! Plan-owned vdW_energy_half scratch: sized once per rebuild for this (nx, nqs, nthreads)
-      ! plan so the fused SCF-step contraction never allocates; NULL selects the Fortran path.
-      eh_bytes = cp2k_hpc_vdw_energy_half_workspace_bytes(INT(nx, KIND=C_INT64_T), &
-                                                           INT(nqs, KIND=C_INT64_T), &
-                                                           INT(nthreads, KIND=C_INT32_T))
-      eh_elems = INT(eh_bytes/8_C_SIZE_T, KIND=int_8)
-      IF (eh_elems > 0 .AND. eh_elems <= INT(HUGE(0), KIND=int_8)) THEN
+      ! The contraction and the cached bins depend on the same q-mesh size.
+      IF (plan%nray_loc > 0) THEN
+         eh_bytes = cp2k_hpc_vdw_energy_half_workspace_bytes(INT(nx, C_INT64_T), INT(nqs, C_INT64_T), &
+                                                             INT(nthreads, C_INT32_T))
+         eh_elems = INT(eh_bytes/8_C_SIZE_T, KIND=int_8)
+         CPASSERT(eh_elems > 0 .AND. eh_elems <= HUGE(0))
          CALL fftw_alloc(plan%ws_eh, [INT(eh_elems)])
          IF (.NOT. ASSOCIATED(plan%ws_eh)) THEN
             CPABORT("fftw_alloc failed for vdW energy_half workspace")
@@ -2872,8 +2870,8 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Half-spectrum non-local vdW energy and u_i(k) convolution on orthorhombic NS-FULLSPACE.
-!>        Pairs (+kx, -kx) with identical |G| via cp2k_vdw_matvec_b2 and folds 1/N normalization
-!>        into energy (1/N^2) and u_h (1/N) without scaling u_h by the Hermitian weight w.
+!>        Pair (+kx, -kx) at the same |G|. Apply Hermitian weights to energy only;
+!>        the inverse transform consumes u_h normalized by 1/N.
 !> \param thetas_h half-spectrum theta(nx, nray_alloc, nqs) on input, u_h on output
 !> \param plan cached R2C plan
 !> \param grid plane-wave grid (supplies live dh_inv and vol on every call)
@@ -2892,187 +2890,34 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'vdW_energy_half'
 
-      INTEGER                                            :: g_ray, handle, iq, iray, ix1, ix2, &
-                                                            iy0, iz_h0, j, ky, l, l_half, nqs, &
-                                                            nray_loc, nx, ny, nz, nz_h, ray_off_loc
-      INTEGER(KIND=int_8)                                :: ngpts
-      LOGICAL                                            :: even_nx, even_nz
-      REAL(KIND=dp)                                      :: b2(3), b_vec(3), e_acc, g, g2, g2_yz, &
-                                                            inv_N, inv_N2, w
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: t1_im, t1_re, t2_im, t2_re, u1_im, &
-                                                            u1_re, u2_im, u2_re
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: kernel_of_k
-      INTEGER(KIND=C_INT32_T)                            :: hpc_eo, hpc_rc
-      INTEGER(KIND=C_INT64_T)                            :: ws_elems
-      REAL(KIND=C_DOUBLE)                                :: hpc_b2(3), hpc_e_acc
-      TYPE(C_PTR)                                        :: ws_ptr
+      INTEGER                                            :: handle, j
+      INTEGER(C_INT32_T)                                 :: status
+      REAL(dp)                                           :: b2(3), b_vec(3), e_acc, inv_N
 
       CALL timeset(routineN, handle)
-
-      nqs = dispersion_env%nqs
-      nx = plan%nx
-      ny = plan%ny
-      nz = plan%nz
-      nz_h = plan%nz_h
-      nray_loc = plan%nray_loc
-      ray_off_loc = plan%ray_off(plan%my_pos)
-      even_nx = (MOD(nx, 2) == 0)
-      even_nz = (MOD(nz, 2) == 0)
-      l_half = (nx - 1)/2
-
-      ! Recompute reciprocal lattice squared lengths on every call (cell-change safe)
-      DO j = 1, 3
-         b_vec(:) = twopi*grid%dh_inv(j, :)/REAL(grid%npts(j), KIND=dp)
-         b2(j) = DOT_PRODUCT(b_vec, b_vec)
-      END DO
-
-      ngpts = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
-      inv_N = 1.0_dp/REAL(ngpts, KIND=dp)
-      inv_N2 = inv_N*inv_N
-      e_acc = 0.0_dp
-
-      IF (nray_loc > 0 .AND. nqs == 20 .AND. dispersion_env%nr_points >= 1 .AND. &
-          SIZE(thetas_h, 1) == nx .AND. SIZE(thetas_h, 2) >= nray_loc .AND. &
-          SIZE(thetas_h, 3) == nqs .AND. &
-          ASSOCIATED(dispersion_env%kernel) .AND. ASSOCIATED(dispersion_env%d2phi_dk2) .AND. &
-          LBOUND(dispersion_env%kernel, 3) == 0 .AND. &
-          UBOUND(dispersion_env%kernel, 3) >= dispersion_env%nr_points .AND. &
-          LBOUND(dispersion_env%d2phi_dk2, 3) == 0 .AND. &
-          UBOUND(dispersion_env%d2phi_dk2, 3) >= dispersion_env%nr_points .AND. &
-          IS_CONTIGUOUS(dispersion_env%kernel) .AND. IS_CONTIGUOUS(dispersion_env%d2phi_dk2)) THEN
-         hpc_eo = MERGE(1_C_INT32_T, 0_C_INT32_T, energy_only)
-         hpc_b2(:) = REAL(b2(:), KIND=C_DOUBLE)
-         hpc_e_acc = 0.0_C_DOUBLE
-         ws_ptr = C_NULL_PTR
-         ws_elems = 0_C_INT64_T
-         IF (ASSOCIATED(plan%ws_eh)) THEN
-            ws_ptr = C_LOC(plan%ws_eh(1))
-            ws_elems = SIZE(plan%ws_eh, KIND=C_INT64_T)
-         END IF
-         hpc_rc = cp2k_hpc_vdw_energy_half( &
-                   INT(nx, KIND=C_INT64_T), INT(ny, KIND=C_INT64_T), &
-                   INT(nz, KIND=C_INT64_T), INT(nz_h, KIND=C_INT64_T), &
-                   INT(nray_loc, KIND=C_INT64_T), INT(SIZE(thetas_h, 2), KIND=C_INT64_T), &
-                   INT(ray_off_loc, KIND=C_INT64_T), INT(nqs, KIND=C_INT64_T), &
-                   INT(dispersion_env%nr_points, KIND=C_INT64_T), &
-                   REAL(dispersion_env%dk, KIND=C_DOUBLE), &
-                   hpc_b2, REAL(inv_N, KIND=C_DOUBLE), hpc_eo, &
-                   C_LOC(dispersion_env%kernel(1, 1, 0)), &
-                   C_LOC(dispersion_env%d2phi_dk2(1, 1, 0)), &
-                   thetas_h, ws_ptr, ws_elems, hpc_e_acc)
-         IF (hpc_rc == 0_C_INT32_T) THEN
-            vdW_xc_energy = REAL(hpc_e_acc, KIND=dp)*(0.5_dp*grid%vol*inv_N2)
-            CALL timestop(handle)
-            RETURN
-         ELSE IF (hpc_rc == 2_C_INT32_T) THEN
-            CPABORT("vdW_energy_half C++20 kernel: |G| >= nr_points * dk")
-         END IF
-      END IF
-
-      IF (nray_loc > 0) THEN
-!$OMP PARALLEL DEFAULT(NONE) &
-!$OMP          SHARED(thetas_h, dispersion_env, energy_only, nqs, nx, ny, nz, nz_h, nray_loc, &
-!$OMP                 ray_off_loc, even_nx, even_nz, l_half, b2, inv_N) &
-!$OMP          PRIVATE(kernel_of_k, t1_re, t1_im, t2_re, t2_im, u1_re, u1_im, u2_re, u2_im, &
-!$OMP                  iray, g_ray, iz_h0, iy0, ky, g2_yz, w, g2, g, l, ix1, ix2, iq) &
-!$OMP          REDUCTION(+: e_acc)
-
-         ALLOCATE (kernel_of_k(nqs, nqs))
-         ALLOCATE (t1_re(nqs), t1_im(nqs), t2_re(nqs), t2_im(nqs))
-         ALLOCATE (u1_re(nqs), u1_im(nqs), u2_re(nqs), u2_im(nqs))
-
-!$OMP DO SCHEDULE(STATIC)
-         DO iray = 1, nray_loc
-            g_ray = ray_off_loc + iray
-            iz_h0 = MOD(g_ray - 1, nz_h)
-            iy0 = (g_ray - 1)/nz_h
-            ky = iy0
-            IF (ky > (ny - 1)/2) ky = ky - ny
-            g2_yz = REAL(ky, dp)**2*b2(2) + REAL(iz_h0, dp)**2*b2(3)
-            IF (iz_h0 == 0 .OR. (even_nz .AND. iz_h0 == nz/2)) THEN
-               w = 1.0_dp
-            ELSE
-               w = 2.0_dp
-            END IF
-
-            ! l = 0 (ix = 1, kx = 0)
-            g = SQRT(g2_yz)
-            CALL interpolate_kernel(g, kernel_of_k, dispersion_env)
-            DO iq = 1, nqs
-               t1_re(iq) = REAL(thetas_h(1, iray, iq), KIND=dp)
-               t1_im(iq) = AIMAG(thetas_h(1, iray, iq))
-            END DO
-            CALL cp2k_vdw_matvec_b1(INT(nqs, KIND=C_INT), kernel_of_k, t1_re, t1_im, u1_re, u1_im)
-            DO iq = 1, nqs
-               e_acc = e_acc + w*(u1_re(iq)*t1_re(iq) + u1_im(iq)*t1_im(iq))
-            END DO
-            IF (.NOT. energy_only) THEN
-               DO iq = 1, nqs
-                  thetas_h(1, iray, iq) = CMPLX(inv_N*u1_re(iq), inv_N*u1_im(iq), KIND=C_DOUBLE_COMPLEX)
-               END DO
-            END IF
-
-            ! l = 1 .. (nx - 1)/2: pair kx = +l (ix1 = l + 1) and kx = -l (ix2 = nx + 1 - l)
-            DO l = 1, l_half
-               ix1 = l + 1
-               ix2 = nx + 1 - l
-               g2 = REAL(l, dp)**2*b2(1) + g2_yz
-               g = SQRT(g2)
-               CALL interpolate_kernel(g, kernel_of_k, dispersion_env)
-               DO iq = 1, nqs
-                  t1_re(iq) = REAL(thetas_h(ix1, iray, iq), KIND=dp)
-                  t1_im(iq) = AIMAG(thetas_h(ix1, iray, iq))
-                  t2_re(iq) = REAL(thetas_h(ix2, iray, iq), KIND=dp)
-                  t2_im(iq) = AIMAG(thetas_h(ix2, iray, iq))
-               END DO
-               CALL cp2k_vdw_matvec_b2(INT(nqs, KIND=C_INT), kernel_of_k, t1_re, t1_im, t2_re, t2_im, &
-                                       u1_re, u1_im, u2_re, u2_im)
-               DO iq = 1, nqs
-                  e_acc = e_acc + w*(u1_re(iq)*t1_re(iq) + u1_im(iq)*t1_im(iq))
-               END DO
-               DO iq = 1, nqs
-                  e_acc = e_acc + w*(u2_re(iq)*t2_re(iq) + u2_im(iq)*t2_im(iq))
-               END DO
-               IF (.NOT. energy_only) THEN
-                  DO iq = 1, nqs
-                     thetas_h(ix1, iray, iq) = CMPLX(inv_N*u1_re(iq), inv_N*u1_im(iq), KIND=C_DOUBLE_COMPLEX)
-                     thetas_h(ix2, iray, iq) = CMPLX(inv_N*u2_re(iq), inv_N*u2_im(iq), KIND=C_DOUBLE_COMPLEX)
-                  END DO
-               END IF
-            END DO
-
-            ! Even nx Nyquist mode: l = nx/2 (ix = nx/2 + 1)
-            IF (even_nx) THEN
-               ix1 = nx/2 + 1
-               g2 = REAL(nx/2, dp)**2*b2(1) + g2_yz
-               g = SQRT(g2)
-               CALL interpolate_kernel(g, kernel_of_k, dispersion_env)
-               DO iq = 1, nqs
-                  t1_re(iq) = REAL(thetas_h(ix1, iray, iq), KIND=dp)
-                  t1_im(iq) = AIMAG(thetas_h(ix1, iray, iq))
-               END DO
-               CALL cp2k_vdw_matvec_b1(INT(nqs, KIND=C_INT), kernel_of_k, t1_re, t1_im, u1_re, u1_im)
-               DO iq = 1, nqs
-                  e_acc = e_acc + w*(u1_re(iq)*t1_re(iq) + u1_im(iq)*t1_im(iq))
-               END DO
-               IF (.NOT. energy_only) THEN
-                  DO iq = 1, nqs
-                     thetas_h(ix1, iray, iq) = CMPLX(inv_N*u1_re(iq), inv_N*u1_im(iq), KIND=C_DOUBLE_COMPLEX)
-                  END DO
-               END IF
-            END IF
+      vdW_xc_energy = 0.0_dp
+      IF (plan%nray_loc > 0) THEN
+         ! Recompute lengths on a cell change even if the FFT sizes did not change.
+         DO j = 1, 3
+            b_vec(:) = twopi*grid%dh_inv(j, :)/REAL(grid%npts(j), dp)
+            b2(j) = DOT_PRODUCT(b_vec, b_vec)
          END DO
-!$OMP END DO
-
-         DEALLOCATE (t1_re, t1_im, t2_re, t2_im, u1_re, u1_im, u2_re, u2_im)
-         DEALLOCATE (kernel_of_k)
-!$OMP END PARALLEL
+         inv_N = 1.0_dp/REAL(PRODUCT(INT(grid%npts, int_8)), dp)
+         CPASSERT(IS_CONTIGUOUS(dispersion_env%kernel))
+         CPASSERT(IS_CONTIGUOUS(dispersion_env%d2phi_dk2))
+         status = cp2k_hpc_vdw_energy_half( &
+                  INT(plan%nx, C_INT64_T), INT(plan%ny, C_INT64_T), INT(plan%nz, C_INT64_T), &
+                  INT(plan%nz_h, C_INT64_T), INT(plan%nray_loc, C_INT64_T), SIZE(thetas_h, 2, KIND=C_INT64_T), &
+                  INT(plan%ray_off(plan%my_pos), C_INT64_T), INT(plan%nqs, C_INT64_T), &
+                  INT(dispersion_env%nr_points, C_INT64_T), dispersion_env%dk, b2, inv_N, &
+                  MERGE(1_C_INT32_T, 0_C_INT32_T, energy_only), C_LOC(dispersion_env%kernel(1, 1, 0)), &
+                  C_LOC(dispersion_env%d2phi_dk2(1, 1, 0)), thetas_h, C_LOC(plan%ws_eh(1)), &
+                  SIZE(plan%ws_eh, KIND=C_INT64_T), e_acc)
+         IF (status == 2) CPABORT("vdW_energy_half: |G| >= nr_points * dk")
+         CPASSERT(status == 0)
+         vdW_xc_energy = e_acc*(0.5_dp*grid%vol*(inv_N*inv_N))
       END IF
-
-      vdW_xc_energy = e_acc*(0.5_dp*grid%vol*inv_N2)
-
       CALL timestop(handle)
-
    END SUBROUTINE vdW_energy_half
 
 ! **************************************************************************************************

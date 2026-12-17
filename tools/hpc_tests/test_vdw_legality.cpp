@@ -44,12 +44,13 @@ double rand_u() {
 }
 
 /* Independent out-of-place reference for vdW_energy_half on channel_outer */
+template <int NQS>
 double ref_vdw_energy_half_oop(int64_t nx, int64_t ny, int64_t nz, int64_t nz_h,
                                int64_t nray_loc, int64_t nray_alloc,
                                int64_t ray_off_loc, int64_t nr_points,
                                double dk, const double *b2, double inv_N,
-                               int32_t energy_only, const double *kernel_20,
-                               const double *d2phi_20, const double *thetas_in,
+                               int32_t energy_only, const double *kernel,
+                               const double *d2phi, const double *thetas_in,
                                double *thetas_out) {
   const bool even_nx = ((nx & 1) == 0);
   const bool even_nz = ((nz & 1) == 0);
@@ -103,10 +104,10 @@ double ref_vdw_energy_half_oop(int64_t nx, int64_t ny, int64_t nz, int64_t nz_h,
       }
 
       double K[NQS][NQS];
-      const double *K0 = kernel_20 + static_cast<size_t>(k_i) * NQS * NQS;
-      const double *K1 = kernel_20 + static_cast<size_t>(k_i + 1) * NQS * NQS;
-      const double *D0 = d2phi_20 + static_cast<size_t>(k_i) * NQS * NQS;
-      const double *D1 = d2phi_20 + static_cast<size_t>(k_i + 1) * NQS * NQS;
+      const double *K0 = kernel + static_cast<size_t>(k_i) * NQS * NQS;
+      const double *K1 = kernel + static_cast<size_t>(k_i + 1) * NQS * NQS;
+      const double *D0 = d2phi + static_cast<size_t>(k_i) * NQS * NQS;
+      const double *D1 = d2phi + static_cast<size_t>(k_i + 1) * NQS * NQS;
       for (int q1 = 0; q1 < NQS; q1++) {
         for (int q2 = 0; q2 < NQS; q2++) {
           K[q1][q2] = A * K0[q1 * NQS + q2] + B * K1[q1 * NQS + q2] +
@@ -151,12 +152,13 @@ double ref_vdw_energy_half_oop(int64_t nx, int64_t ny, int64_t nz, int64_t nz_h,
   return e_acc;
 }
 
+template <int NQS>
 void test_vdw_energy_half_legality() {
   const int64_t nr_points = 128;
   const double dk = 0.1;
-  double *K20 = static_cast<double *>(
+  double *kernel = static_cast<double *>(
       std::calloc(static_cast<size_t>(nr_points + 1) * NQS * NQS, sizeof(double)));
-  double *D20 = static_cast<double *>(
+  double *d2phi = static_cast<double *>(
       std::calloc(static_cast<size_t>(nr_points + 1) * NQS * NQS, sizeof(double)));
 
   for (int64_t k = 0; k <= nr_points; k++) {
@@ -164,10 +166,10 @@ void test_vdw_energy_half_legality() {
       for (int q2 = q1; q2 < NQS; q2++) {
         double kv = rand_u() * std::exp(-0.02 * static_cast<double>(k));
         double dv = rand_u() * 0.1 * std::exp(-0.02 * static_cast<double>(k));
-        K20[k * 400 + q1 * 20 + q2] = kv;
-        K20[k * 400 + q2 * 20 + q1] = kv;
-        D20[k * 400 + q1 * 20 + q2] = dv;
-        D20[k * 400 + q2 * 20 + q1] = dv;
+        kernel[k * NQS * NQS + q1 * NQS + q2] = kv;
+        kernel[k * NQS * NQS + q2 * NQS + q1] = kv;
+        d2phi[k * NQS * NQS + q1 * NQS + q2] = dv;
+        d2phi[k * NQS * NQS + q2 * NQS + q1] = dv;
       }
     }
   }
@@ -197,23 +199,23 @@ void test_vdw_energy_half_legality() {
 
     for (int eo = 0; eo <= 1; eo++) {
       std::memcpy(th_work, th_orig, total * sizeof(double));
-      double e_ref = ref_vdw_energy_half_oop(
+      double e_ref = ref_vdw_energy_half_oop<NQS>(
           nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, nr_points, dk,
-          b2, inv_N, eo, K20, D20, th_orig, th_ref);
+          b2, inv_N, eo, kernel, d2phi, th_orig, th_ref);
       double e_got = 0.0;
       int32_t rc = cp2k_hpc_vdw_energy_half(
           nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, NQS, nr_points,
-          dk, b2, inv_N, eo, K20, D20, th_work, nullptr, 0, &e_got);
+          dk, b2, inv_N, eo, kernel, d2phi, th_work, nullptr, 0, &e_got);
       if (rc != 3 || std::memcmp(th_work, th_orig, total * sizeof(double)) != 0)
         fail("NULL workspace must return 3 and leave thetas_h untouched");
       rc = cp2k_hpc_vdw_energy_half(
           nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, NQS, nr_points,
-          dk, b2, inv_N, eo, K20, D20, th_work, ws, ws_elems - 1, &e_got);
+          dk, b2, inv_N, eo, kernel, d2phi, th_work, ws, ws_elems - 1, &e_got);
       if (rc != 3 || std::memcmp(th_work, th_orig, total * sizeof(double)) != 0)
         fail("undersized workspace must return 3 and leave thetas_h untouched");
       rc = cp2k_hpc_vdw_energy_half(
           nx, ny, nz, nz_h, nray_loc, nray_alloc, ray_off_loc, NQS, nr_points,
-          dk, b2, inv_N, eo, K20, D20, th_work, ws, ws_elems, &e_got);
+          dk, b2, inv_N, eo, kernel, d2phi, th_work, ws, ws_elems, &e_got);
       if (rc != 0)
         fail("cp2k_hpc_vdw_energy_half returned nonzero");
 
@@ -261,10 +263,10 @@ void test_vdw_energy_half_legality() {
     fftw_free(th_work);
     fftw_free(ws);
   }
-  std::free(K20);
-  std::free(D20);
+  std::free(kernel);
+  std::free(d2phi);
   std::printf("PASS [1/3]: C++20 vdW_energy_half legality (eo=0/1, "
-              "nx={2,3,17,32,33,64}, rel < 1e-13)\n");
+              "nqs=%d, nx={2,3,17,32,33,64}, rel < 1e-13)\n", NQS);
 }
 
 void ref_vdw_q0_point(double rho, double gxi, double gyi, double gzi,
@@ -1308,11 +1310,11 @@ void test_w3_2a2_transpose_and_2ch() {
 void test_vdw_energy_half_workspace_bytes() {
   if (cp2k_hpc_vdw_energy_half_workspace_bytes(0, NQS, 1) != 0 ||
       cp2k_hpc_vdw_energy_half_workspace_bytes(33, NQS, 0) != 0 ||
-      cp2k_hpc_vdw_energy_half_workspace_bytes(33, 19, 1) != 0 ||
+      cp2k_hpc_vdw_energy_half_workspace_bytes(33, 1, 1) != 0 ||
       cp2k_hpc_vdw_energy_half_workspace_bytes(INT64_MAX, NQS, 64) != 0)
     fail("workspace_bytes must return 0 for invalid input / overflow");
   if (cp2k_hpc_vdw_energy_half_workspace_bytes(33, NQS, 3) !=
-          3U * 2U * 16U * 4U * NQS * sizeof(double) ||
+          3U * 2U * 17U * 4U * NQS * sizeof(double) ||
       cp2k_hpc_vdw_energy_half_workspace_bytes(2, NQS, 1) !=
           2U * 4U * NQS * sizeof(double))
     fail("workspace_bytes size formula mismatch");
@@ -2011,7 +2013,7 @@ void test_vdw_transpose3_and_plane_ops() {
 int main() {
   test_vdw_energy_half_workspace_bytes();
   test_vdw_fma_plane();
-  test_vdw_energy_half_legality();
+  test_vdw_energy_half_legality<20>();
   test_vdw_q0_legality();
   test_rtile_fw_gather_div3();
   test_div_hpot_and_bw_pad();
@@ -2020,6 +2022,10 @@ int main() {
   test_vdw_k2_spline_and_accum();
   test_vdw_auto2ch_and_cancellation();
   test_vdw_transpose3_and_plane_ops();
+  // Keep the original deterministic samples for the independent spline tests.
+  test_vdw_energy_half_legality<13>();
+  test_vdw_energy_half_legality<25>();
+  test_vdw_energy_half_legality<129>();
   std::printf("ALL VDW LEGALITY & ACCURACY TESTS PASSED.\n");
   return 0;
 }

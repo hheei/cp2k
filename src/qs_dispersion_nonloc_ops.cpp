@@ -19,7 +19,6 @@
 
 namespace {
 
-using cp2k::vdw::kVdwNqs;
 using cp2k::vdw::kVdwPilotBatch;
 
 cp2k::hpc::CachedEnvFlag g_vdw_persist_ws("CP2K_VDW_PERSIST_WS", 1);
@@ -94,57 +93,57 @@ inline void compute_ray_yz(int64_t g_ray, int64_t ny, int64_t ny_half,
 inline void pack_ray_outer(const double *__restrict__ thetas_h_ri,
                            size_t ch_stride, size_t ray_off, int64_t nx,
                            int64_t l_half, bool even_nx, int64_t nx_half,
-                           double *__restrict__ t0_in,
+                           int64_t nqs, double *__restrict__ t0_in,
                            double *__restrict__ pair_in,
                            double *__restrict__ tnyq_in) noexcept {
-  for (int iq = 0; iq < kVdwNqs; ++iq) {
+  for (int64_t iq = 0; iq < nqs; ++iq) {
     const double *__restrict__ src =
         thetas_h_ri + static_cast<size_t>(iq) * ch_stride + ray_off;
     t0_in[iq] = src[0];
-    t0_in[kVdwNqs + iq] = src[1];
+    t0_in[nqs + iq] = src[1];
     for (int64_t l = 1; l <= l_half; ++l) {
       double *__restrict__ dst =
-          pair_in + static_cast<size_t>(l - 1) * (4U * kVdwNqs);
+          pair_in + static_cast<size_t>(l - 1) * (4U * nqs);
       const size_t p1 = static_cast<size_t>(l) * 2U;
       const size_t p2 = static_cast<size_t>(nx - l) * 2U;
       dst[iq] = src[p1];
-      dst[kVdwNqs + iq] = src[p1 + 1U];
-      dst[2 * kVdwNqs + iq] = src[p2];
-      dst[3 * kVdwNqs + iq] = src[p2 + 1U];
+      dst[nqs + iq] = src[p1 + 1U];
+      dst[2 * nqs + iq] = src[p2];
+      dst[3 * nqs + iq] = src[p2 + 1U];
     }
     if (even_nx) {
       const size_t pn = static_cast<size_t>(nx_half) * 2U;
       tnyq_in[iq] = src[pn];
-      tnyq_in[kVdwNqs + iq] = src[pn + 1U];
+      tnyq_in[nqs + iq] = src[pn + 1U];
     }
   }
 }
 
 inline void unpack_ray_outer(double *__restrict__ thetas_h_ri, size_t ch_stride,
                              size_t ray_off, int64_t nx, int64_t l_half,
-                             bool even_nx, int64_t nx_half,
+                             bool even_nx, int64_t nx_half, int64_t nqs,
                              const double *__restrict__ t0_out,
                              const double *__restrict__ pair_out,
                              const double *__restrict__ tnyq_out) noexcept {
-  for (int iq = 0; iq < kVdwNqs; ++iq) {
+  for (int64_t iq = 0; iq < nqs; ++iq) {
     double *__restrict__ dst =
         thetas_h_ri + static_cast<size_t>(iq) * ch_stride + ray_off;
     dst[0] = t0_out[iq];
-    dst[1] = t0_out[kVdwNqs + iq];
+    dst[1] = t0_out[nqs + iq];
     for (int64_t l = 1; l <= l_half; ++l) {
       const double *__restrict__ src =
-          pair_out + static_cast<size_t>(l - 1) * (4U * kVdwNqs);
+          pair_out + static_cast<size_t>(l - 1) * (4U * nqs);
       const size_t p1 = static_cast<size_t>(l) * 2U;
       const size_t p2 = static_cast<size_t>(nx - l) * 2U;
       dst[p1] = src[iq];
-      dst[p1 + 1U] = src[kVdwNqs + iq];
-      dst[p2] = src[2 * kVdwNqs + iq];
-      dst[p2 + 1U] = src[3 * kVdwNqs + iq];
+      dst[p1 + 1U] = src[nqs + iq];
+      dst[p2] = src[2 * nqs + iq];
+      dst[p2 + 1U] = src[3 * nqs + iq];
     }
     if (even_nx) {
       const size_t pn = static_cast<size_t>(nx_half) * 2U;
       dst[pn] = tnyq_out[iq];
-      dst[pn + 1U] = tnyq_out[kVdwNqs + iq];
+      dst[pn + 1U] = tnyq_out[nqs + iq];
     }
   }
 }
@@ -440,13 +439,14 @@ void cp2k_hpc_vdw_rtile_fw_gather(int32_t nx, int32_t nrt, int32_t it,
 
 size_t cp2k_hpc_vdw_energy_half_workspace_bytes(int64_t nx, int64_t nqs,
                                                  int32_t nthreads) {
-  if (nx <= 0 || nqs != kVdwNqs || nthreads <= 0)
+  if (nx <= 0 || nqs < 2 || nthreads <= 0)
     return 0;
-  /* Per thread: pair_in + pair_out, each max(l_half, 1) * 4 * nqs doubles. */
-  const size_t l_half = static_cast<size_t>(std::max<int64_t>((nx - 1) / 2, 1));
+  // Per thread: input and output, each holding (+x,-x) pairs plus the
+  // zero and (optional) Nyquist modes. Reserve one endpoint pair in all cases.
+  const size_t slots = static_cast<size_t>((nx - 1) / 2) + 1U;
   size_t elems = 0, bytes = 0;
-  if (__builtin_mul_overflow(l_half, 2U * 4U * static_cast<size_t>(nqs),
-                             &elems) ||
+  if (__builtin_mul_overflow(slots, static_cast<size_t>(nqs), &elems) ||
+      __builtin_mul_overflow(elems, 8U, &elems) ||
       __builtin_mul_overflow(elems, static_cast<size_t>(nthreads), &elems) ||
       __builtin_mul_overflow(elems, sizeof(double), &bytes))
     return 0;
@@ -459,8 +459,8 @@ int32_t cp2k_hpc_vdw_energy_half(
     double dk, const double *b2, double inv_N, int32_t energy_only,
     const double *kernel, const double *d2phi_dk2, double *thetas_h_ri,
     double *workspace, int64_t workspace_elems, double *e_acc_out) {
-  constexpr int64_t kMaxKtabPacked = 65536;
-  if (nqs != kVdwNqs || nr_points < 1 || nr_points >= kMaxKtabPacked ||
+  // Match the Fortran reader's bound on the complete (q1,q2,0:nr_points) table.
+  if (nqs < 2 || nr_points < 1 || nr_points >= INT32_MAX / nqs / nqs ||
       nx <= 0 || ny <= 0 || nz <= 0 || nz_h <= 0 || nray_alloc < nray_loc)
     return 1;
   /* Caller-owned workspace sized for the current OpenMP team; validated before
@@ -492,10 +492,9 @@ int32_t cp2k_hpc_vdw_energy_half(
   const double nr_points_dk = static_cast<double>(nr_points) * dk;
   const size_t ch_stride =
       static_cast<size_t>(nray_alloc) * static_cast<size_t>(nx) * 2U;
-  const size_t k_plane = static_cast<size_t>(kVdwNqs) * kVdwNqs;
+  const size_t k_plane = static_cast<size_t>(nqs) * nqs;
 
-  const size_t pair_elems =
-      static_cast<size_t>(std::max<int64_t>(l_half, 1)) * 4U * kVdwNqs;
+  const size_t ray_elems = static_cast<size_t>(l_half + 1) * 4U * nqs;
 
   double e_acc = 0.0;
   int32_t err_flag = 0;
@@ -505,19 +504,21 @@ int32_t cp2k_hpc_vdw_energy_half(
     shared(nx, ny, nz_h, nray_loc, ray_off_loc, nr_points, dk, inv_dk, dk2_6,  \
                nr_points_dk, b2_0, b2_1, b2_2, inv_N, energy_only, kernel,     \
                d2phi_dk2, thetas_h_ri, even_nx, even_nz, l_half, ny_half,      \
-               nz_half, nx_half, ch_stride, k_plane, pair_elems, workspace)    \
-    reduction(+ : e_acc) reduction(| : err_flag)
+               nz_half, nx_half, ch_stride, k_plane, ray_elems, workspace,     \
+               nqs) reduction(+ : e_acc) reduction(| : err_flag)
 #endif
   {
     const int tid = cp2k::hpc::omp_thread_num();
-    double *pair_in = workspace + static_cast<size_t>(tid) * 2U * pair_elems;
-    double *pair_out = energy_only ? nullptr : (pair_in + pair_elems);
+    double *t0_in = workspace + static_cast<size_t>(tid) * 2U * ray_elems;
+    double *tnyq_in = t0_in + 2 * nqs;
+    double *pair_in = tnyq_in + 2 * nqs;
+    double *t0_out = t0_in + ray_elems;
+    double *tnyq_out = t0_out + 2 * nqs;
+    double *pair_out = tnyq_out + 2 * nqs;
 
     alignas(64) int64_t k_idx[kVdwPilotBatch];
     alignas(64) double Av[kVdwPilotBatch], Bv[kVdwPilotBatch],
         Cv[kVdwPilotBatch], Dv[kVdwPilotBatch];
-    alignas(64) double t0_in[2 * kVdwNqs], t0_out[2 * kVdwNqs];
-    alignas(64) double tnyq_in[2 * kVdwNqs], tnyq_out[2 * kVdwNqs];
 
     int32_t local_err = 0;
 #if defined(_OPENMP)
@@ -533,7 +534,7 @@ int32_t cp2k_hpc_vdw_energy_half(
       const size_t ray_off =
           static_cast<size_t>(iray) * static_cast<size_t>(nx) * 2U;
       pack_ray_outer(thetas_h_ri, ch_stride, ray_off, nx, l_half, even_nx,
-                     nx_half, t0_in, pair_in, tnyq_in);
+                     nx_half, nqs, t0_in, pair_in, tnyq_in);
 
       double e_ray = 0.0, A = 0.0, B = 0.0, C = 0.0, D = 0.0;
       int64_t k_i = 0;
@@ -547,13 +548,9 @@ int32_t cp2k_hpc_vdw_energy_half(
       {
         const double *K0 = kernel + static_cast<size_t>(k_i) * k_plane;
         const double *D0 = d2phi_dk2 + static_cast<size_t>(k_i) * k_plane;
-        e_ray += (!energy_only)
-                     ? cp2k::vdw::vdw_kernel_b1_full(
-                           K0, K0 + k_plane, D0, D0 + k_plane, t0_in, t0_out, A,
-                           B, C, D, inv_N)
-                     : cp2k::vdw::vdw_kernel_b1_eo(
-                           K0, K0 + k_plane, D0, D0 + k_plane, t0_in, A, B, C,
-                           D);
+        e_ray += cp2k::vdw::vdw_contract<2>(nqs, K0, D0, t0_in,
+                                            energy_only ? nullptr : t0_out, A,
+                                            B, C, D, inv_N);
       }
 
       /* 2. Paired modes l = 1..l_half */
@@ -571,15 +568,16 @@ int32_t cp2k_hpc_vdw_energy_half(
         }
         if (local_err != 0)
           break;
-        const size_t batch_off =
-            static_cast<size_t>(l0 - 1) * (4U * kVdwNqs);
-        e_ray += (!energy_only)
-                     ? cp2k::vdw::vdw_batch_b2_full(
-                           kernel, d2phi_dk2, k_idx, Av, Bv, Cv, Dv,
-                           pair_in + batch_off, pair_out + batch_off, nb, inv_N)
-                     : cp2k::vdw::vdw_batch_b2_eo(kernel, d2phi_dk2, k_idx, Av,
-                                                  Bv, Cv, Dv,
-                                                  pair_in + batch_off, nb);
+        double e_batch = 0.0;
+        for (int64_t m = 0; m < nb; ++m) {
+          const size_t offset = static_cast<size_t>(l0 - 1 + m) * 4U * nqs;
+          const size_t k = static_cast<size_t>(k_idx[m]) * k_plane;
+          e_batch += cp2k::vdw::vdw_contract<4>(
+              nqs, kernel + k, d2phi_dk2 + k, pair_in + offset,
+              energy_only ? nullptr : pair_out + offset, Av[m], Bv[m], Cv[m],
+              Dv[m], inv_N);
+        }
+        e_ray += e_batch;
       }
       if (local_err != 0)
         continue;
@@ -594,20 +592,16 @@ int32_t cp2k_hpc_vdw_energy_half(
           continue;
         const double *K0 = kernel + static_cast<size_t>(k_i) * k_plane;
         const double *D0 = d2phi_dk2 + static_cast<size_t>(k_i) * k_plane;
-        e_ray += (!energy_only)
-                     ? cp2k::vdw::vdw_kernel_b1_full(
-                           K0, K0 + k_plane, D0, D0 + k_plane, tnyq_in,
-                           tnyq_out, A, B, C, D, inv_N)
-                     : cp2k::vdw::vdw_kernel_b1_eo(
-                           K0, K0 + k_plane, D0, D0 + k_plane, tnyq_in, A, B, C,
-                           D);
+        e_ray += cp2k::vdw::vdw_contract<2>(nqs, K0, D0, tnyq_in,
+                                            energy_only ? nullptr : tnyq_out, A,
+                                            B, C, D, inv_N);
       }
 
       e_acc += w * e_ray;
 
       if (!energy_only) {
         unpack_ray_outer(thetas_h_ri, ch_stride, ray_off, nx, l_half, even_nx,
-                         nx_half, t0_out, pair_out, tnyq_out);
+                         nx_half, nqs, t0_out, pair_out, tnyq_out);
       }
     }
     err_flag |= local_err;

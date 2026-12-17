@@ -73,56 +73,42 @@ inline double muladd_compat(double a, double b, double c) noexcept {
  * Region 1: vdw_energy_packed
  * ============================================================================
  */
-template <int Rows, bool EnergyOnly>
-inline double vdw_contraction_core(
-    const double *__restrict__ k0, const double *__restrict__ k1,
-    const double *__restrict__ d0, const double *__restrict__ d1,
-    const double *__restrict__ t_in, double *__restrict__ y_out, double ca,
-    double cb, double cc, double cd, double inv_n) noexcept {
-  alignas(64) double u_mat[Rows][kVdwNqs]{};
-  for (int q1 = 0; q1 < kVdwNqs; ++q1) {
-    const int row_off = q1 * kVdwNqs;
-    const double *__restrict__ k0_r = k0 + row_off;
-    const double *__restrict__ k1_r = k1 + row_off;
-    const double *__restrict__ d0_r = d0 + row_off;
-    const double *__restrict__ d1_r = d1 + row_off;
-    alignas(64) double k_row[kVdwNqs];
-    for (int q2 = 0; q2 < kVdwNqs; ++q2) {
-      const double ab = std::fma(ca, k0_r[q2], cb * k1_r[q2]);
-      const double cdv = std::fma(cc, d0_r[q2], cd * d1_r[q2]);
-      k_row[q2] = ab + cdv;
+// Tile output channels, not the reduction: sum q1 in table order.
+template <int Rows>
+inline double contract_tile(size_t nqs, size_t first, size_t width,
+                            const double *__restrict__ k,
+                            const double *__restrict__ d2,
+                            const double *__restrict__ input, double *output,
+                            double a, double b, double c, double d,
+                            double inv_n) noexcept {
+  const size_t plane = nqs * nqs;
+  alignas(64) double u[Rows][kVdwNqs]{};
+  for (size_t q1 = 0; q1 < nqs; ++q1) {
+    alignas(64) double row[kVdwNqs];
+    for (size_t q2 = 0; q2 < width; ++q2) {
+      const size_t i = q1 * nqs + first + q2;
+      row[q2] = std::fma(a, k[i], b * k[plane + i]) +
+                std::fma(c, d2[i], d * d2[plane + i]);
     }
     for (int r = 0; r < Rows; ++r) {
-      const double tr = t_in[r * kVdwNqs + q1];
-      double *__restrict__ u_row = u_mat[r];
-      for (int q2 = 0; q2 < kVdwNqs; ++q2) {
-        u_row[q2] = std::fma(tr, k_row[q2], u_row[q2]);
-      }
+      const double tr = input[r * nqs + q1];
+      for (size_t q2 = 0; q2 < width; ++q2)
+        u[r][q2] = std::fma(tr, row[q2], u[r][q2]);
     }
   }
-
-  if constexpr (!EnergyOnly) {
-    for (int r = 0; r < Rows; ++r) {
-      const double *__restrict__ u_row = u_mat[r];
-      double *__restrict__ y_row = y_out + r * kVdwNqs;
-      for (int q2 = 0; q2 < kVdwNqs; ++q2) {
-        y_row[q2] = inv_n * u_row[q2];
-      }
-    }
+  if (output) {
+    for (int r = 0; r < Rows; ++r)
+      for (size_t q2 = 0; q2 < width; ++q2)
+        output[r * nqs + first + q2] = inv_n * u[r][q2];
   }
-
-  alignas(64) double p_vec[kVdwNqs]{};
-  for (int r = 0; r < Rows; ++r) {
-    const double *__restrict__ u_row = u_mat[r];
-    const double *__restrict__ t_row = t_in + r * kVdwNqs;
-    for (int q2 = 0; q2 < kVdwNqs; ++q2) {
-      p_vec[q2] = std::fma(u_row[q2], t_row[q2], p_vec[q2]);
-    }
-  }
+  alignas(64) double products[kVdwNqs]{};
+  for (int r = 0; r < Rows; ++r)
+    for (size_t q2 = 0; q2 < width; ++q2)
+      products[q2] =
+          std::fma(u[r][q2], input[r * nqs + first + q2], products[q2]);
   double sum = 0.0;
-  for (int q2 = 0; q2 < kVdwNqs; ++q2) {
-    sum += p_vec[q2];
-  }
+  for (size_t q2 = 0; q2 < width; ++q2)
+    sum += products[q2];
   return sum;
 }
 
@@ -1090,61 +1076,23 @@ inline void vdw_transpose_3d_driver3(
  * Public Internal C++20 Kernels (called by qs_dispersion_nonloc_ops.cpp & tests)
  * ============================================================================
  */
-inline double vdw_kernel_b1_full(const double *k0, const double *k1,
-                                 const double *d0, const double *d1,
-                                 const double *t_in, double *y_out, double ca,
-                                 double cb, double cc, double cd,
-                                 double inv_n) noexcept {
-  return detail::vdw_contraction_core<2, false>(k0, k1, d0, d1, t_in, y_out, ca,
-                                                cb, cc, cd, inv_n);
-}
-
-inline double vdw_kernel_b1_eo(const double *k0, const double *k1,
-                               const double *d0, const double *d1,
-                               const double *t_in, double ca, double cb,
-                               double cc, double cd) noexcept {
-  return detail::vdw_contraction_core<2, true>(k0, k1, d0, d1, t_in, nullptr,
-                                               ca, cb, cc, cd, 0.0);
-}
-
-inline double vdw_batch_b2_full(const double *k_tab, const double *d_tab,
-                                const int64_t *k_idx, const double *av,
-                                const double *bv, const double *cv,
-                                const double *dv, const double *t_batch,
-                                double *y_batch, int64_t n,
-                                double inv_n) noexcept {
-  constexpr size_t kPlane = static_cast<size_t>(kVdwNqs) * kVdwNqs;
-  double e_acc = 0.0;
-  for (int64_t m = 0; m < n; ++m) {
-    const size_t ki = static_cast<size_t>(k_idx[m]);
-    const double *k0 = k_tab + ki * kPlane;
-    const double *d0 = d_tab + ki * kPlane;
-    e_acc += detail::vdw_contraction_core<4, false>(
-        k0, k0 + kPlane, d0, d0 + kPlane,
-        t_batch + static_cast<size_t>(m) * 4U * kVdwNqs,
-        y_batch + static_cast<size_t>(m) * 4U * kVdwNqs, av[m], bv[m], cv[m],
-        dv[m], inv_n);
+// Two rows for a single complex mode; four for a pair with the same |G|.
+template <int Rows>
+inline double vdw_contract(size_t nqs, const double *k, const double *d2,
+                           const double *input, double *output, double a,
+                           double b, double c, double d,
+                           double inv_n) noexcept {
+  // Expose constant bounds for the standard table to the vectorizer.
+  if (nqs == kVdwNqs)
+    return detail::contract_tile<Rows>(kVdwNqs, 0, kVdwNqs, k, d2, input,
+                                       output, a, b, c, d, inv_n);
+  double energy = 0.0;
+  for (size_t i = 0; i < nqs; i += kVdwNqs) {
+    const size_t width = std::min<size_t>(kVdwNqs, nqs - i);
+    energy += detail::contract_tile<Rows>(nqs, i, width, k, d2, input, output,
+                                          a, b, c, d, inv_n);
   }
-  return e_acc;
-}
-
-inline double vdw_batch_b2_eo(const double *k_tab, const double *d_tab,
-                              const int64_t *k_idx, const double *av,
-                              const double *bv, const double *cv,
-                              const double *dv, const double *t_batch,
-                              int64_t n) noexcept {
-  constexpr size_t kPlane = static_cast<size_t>(kVdwNqs) * kVdwNqs;
-  double e_acc = 0.0;
-  for (int64_t m = 0; m < n; ++m) {
-    const size_t ki = static_cast<size_t>(k_idx[m]);
-    const double *k0 = k_tab + ki * kPlane;
-    const double *d0 = d_tab + ki * kPlane;
-    e_acc += detail::vdw_contraction_core<4, true>(
-        k0, k0 + kPlane, d0, d0 + kPlane,
-        t_batch + static_cast<size_t>(m) * 4U * kVdwNqs, nullptr, av[m], bv[m],
-        cv[m], dv[m], 0.0);
-  }
-  return e_acc;
+  return energy;
 }
 
 inline void vdw_q0(int64_t n, double q_cut, double q_min, double z_ab,
