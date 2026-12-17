@@ -228,9 +228,7 @@ MODULE qs_dispersion_nonloc
          IMPORT :: C_DOUBLE_COMPLEX, C_INT, C_INT64_T, C_PTR
          INTEGER(KIND=C_INT), VALUE                         :: nx, r0, nb, kc, k_ch
          INTEGER(KIND=C_INT64_T), VALUE                     :: pitch_loc
-         TYPE(C_PTR), VALUE                                 :: plan
-         COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(IN)                                      :: sbuf_h
+         TYPE(C_PTR), VALUE                                 :: plan, sbuf_h
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: g_2d, scratch_a
       END SUBROUTINE cp2k_vdw_x_fft_fw_chunk_contig
@@ -241,11 +239,11 @@ MODULE qs_dispersion_nonloc
          INTEGER(KIND=C_INT), VALUE                         :: nx, nray_loc, r0, nb, kc, k_ch, &
                                                                zero_pad
          INTEGER(KIND=C_INT64_T), VALUE                     :: pitch_loc
-         TYPE(C_PTR), VALUE                                 :: plan
+         TYPE(C_PTR), VALUE                                 :: plan, sbuf_h
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(IN)                                      :: g_2d
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
-            INTENT(INOUT)                                   :: sbuf_h, scratch_a, scratch_b
+            INTENT(INOUT)                                   :: scratch_a, scratch_b
       END SUBROUTINE cp2k_vdw_x_fft_bw_chunk_contig
 #endif
       SUBROUTINE cp2k_vdw_pack_rtile_plane(num_pe, ix0, idir0, nray_h, pitch_rt_h, ray_off, sd3, &
@@ -2380,15 +2378,14 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Chunked B=16 forward 1D X-FFT for K=2 contiguous [ix][k_ch][ray] layout.
 !> \param plan cached R2C plan
-!> \param sbuf_h contiguous [ix][k_ch][ray] X-ray buffer (kc = 2)
+!> \param sbuf_h address of the first owned ray in [ix][k_ch][ray] storage
 !> \param g_2d_0 half-spectrum output for channel 0 (nx, nray_alloc)
 !> \param g_2d_1 half-spectrum output for channel 1 (nx, nray_alloc)
 !> \param pitch_in optional 64-bit complex stride (defaults to plan%pitch_loc)
 ! **************************************************************************************************
    SUBROUTINE vdw_r2c_x_fw_2ch(plan, sbuf_h, g_2d_0, g_2d_1, pitch_in)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:), INTENT(IN)                        :: sbuf_h
+      TYPE(C_PTR), INTENT(IN)                            :: sbuf_h
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), INTENT(INOUT)                  :: g_2d_0, g_2d_1
       INTEGER(KIND=int_8), INTENT(IN), OPTIONAL          :: pitch_in
@@ -2447,7 +2444,7 @@ CONTAINS
 !> \param plan cached R2C plan
 !> \param g_2d_0 half-spectrum input for channel 0 (nx, nray_alloc), preserved read-only
 !> \param g_2d_1 half-spectrum input for channel 1 (nx, nray_alloc), preserved read-only
-!> \param sbuf_h contiguous [ix][k_ch][ray] X-ray send/shared buffer (kc = 2)
+!> \param sbuf_h address of the first owned ray in [ix][k_ch][ray] storage
 !> \param pitch_in optional 64-bit complex stride (defaults to plan%pitch_loc)
 !> \param zero_pad whether to zero trailing ray padding [nray_loc, pitch_loc) (default .TRUE.)
 ! **************************************************************************************************
@@ -2455,8 +2452,7 @@ CONTAINS
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), INTENT(IN)                     :: g_2d_0, g_2d_1
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
-         DIMENSION(:), INTENT(INOUT)                     :: sbuf_h
+      TYPE(C_PTR), INTENT(IN)                            :: sbuf_h
       INTEGER(KIND=int_8), INTENT(IN), OPTIONAL          :: pitch_in
       LOGICAL, INTENT(IN), OPTIONAL                      :: zero_pad
 
@@ -2525,7 +2521,7 @@ CONTAINS
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), INTENT(IN)                     :: g_2d_0, g_2d_1
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, TARGET, &
          DIMENSION(:), INTENT(INOUT)                     :: sbuf_h, rr_h
       TYPE(vdw_r2c_shared_planes_type), INTENT(INOUT), &
          OPTIONAL                                        :: sh_view
@@ -2537,14 +2533,17 @@ CONTAINS
 
       IF (use_shared) THEN
          IF (plan%nray_loc > 0) THEN
+            ! A Fortran section from this ray to the end overlaps other owners.
+            ! ifx can copy that whole section back, undoing their writes. Pass
+            ! only the address; the X kernel visits nray_loc rays per plane.
             CALL vdw_r2c_x_bw_2ch(plan, g_2d_0, g_2d_1, &
-                                  sh_view%planes(1_int_8 + INT(plan%ray_off(plan%my_pos), KIND=int_8):), &
+                                  C_LOC(sh_view%planes(1_int_8 + plan%ray_off(plan%my_pos))), &
                                   pitch_in=sh_view%pitch, zero_pad=.FALSE.)
          END IF
          CALL pw_exchange_sync(sh_view%work)
       ELSE
          IF (plan%nray_loc > 0) THEN
-            CALL vdw_r2c_x_bw_2ch(plan, g_2d_0, g_2d_1, sbuf_h)
+            CALL vdw_r2c_x_bw_2ch(plan, g_2d_0, g_2d_1, C_LOC(sbuf_h(1)))
          END IF
          CALL plan%group%alltoall(sbuf_h, plan%rcount_k2, plan%rdispl_k2, &
                                   rr_h, plan%scount_k2, plan%sdispl_k2)
@@ -2581,7 +2580,7 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: channel
       TYPE(r2c_plane_buf_type), DIMENSION(0:), &
          INTENT(INOUT)                                   :: pbuf
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, TARGET, &
          DIMENSION(:), INTENT(INOUT)                     :: rr_h, sbuf_h
       COMPLEX(KIND=C_DOUBLE_COMPLEX), CONTIGUOUS, &
          DIMENSION(:, :), INTENT(INOUT)                  :: g_2d_0, g_2d_1
@@ -2702,7 +2701,7 @@ CONTAINS
          CALL pw_exchange_sync(sh_view%work)
          IF (plan%nray_loc > 0) THEN
             CALL vdw_r2c_x_fw_2ch(plan, &
-                                  planes(1_int_8 + INT(plan%ray_off(plan%my_pos), KIND=int_8):), &
+                                  C_LOC(planes(1_int_8 + plan%ray_off(plan%my_pos))), &
                                   g_2d_0, g_2d_1, pitch_in=pitch_8)
          END IF
          CALL pw_exchange_sync(sh_view%work)
@@ -2710,7 +2709,7 @@ CONTAINS
          CALL plan%group%alltoall(rr_h, plan%scount_k2, plan%sdispl_k2, &
                                   sbuf_h, plan%rcount_k2, plan%rdispl_k2)
          IF (plan%nray_loc > 0) THEN
-            CALL vdw_r2c_x_fw_2ch(plan, sbuf_h, g_2d_0, g_2d_1)
+            CALL vdw_r2c_x_fw_2ch(plan, C_LOC(sbuf_h(1)), g_2d_0, g_2d_1)
          END IF
       END IF
 
