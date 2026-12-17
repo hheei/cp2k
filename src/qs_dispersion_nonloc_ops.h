@@ -104,6 +104,9 @@ void cp2k_vdw_accum_pot_plane_k2(int n_plane, int nqs, int ch0,
 
 /* Ray-tiled X-FFT & MPI Alltoallv plane pack/unpack helpers */
 #if defined(__FFTW3)
+/* Call during serial plan setup. The single-channel and interleaved entry
+ * points use the same X transforms. Forward plans run in-place on A; backward
+ * plans preserve B and write A. Only the last chunk may clear owned padding. */
 void cp2k_vdw_x_fft_init(void);
 
 void cp2k_vdw_x_fft_fw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,

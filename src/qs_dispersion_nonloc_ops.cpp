@@ -263,28 +263,28 @@ void cp2k_vdw_accum_pot_plane_k2(int n_plane, int nqs, int ch0,
 }
 
 #if defined(__FFTW3)
-void cp2k_vdw_x_fft_init(void) { cp2k::vdw::vdw_x_fft_init(); }
+void cp2k_vdw_x_fft_init(void) { (void)cp2k::vdw::x_fft_alignment(); }
 
 void cp2k_vdw_x_fft_fw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,
                              const double *sbuf_h, double *g_2d,
                              double *scratch_a) {
-  cp2k::vdw::vdw_x_fft_fw_chunk(nx, pitch_loc, r0, nb, plan, sbuf_h, g_2d,
-                                scratch_a);
+  cp2k::vdw::x_fft_forward({nx, pitch_loc, r0, nb}, static_cast<fftw_plan>(plan),
+                           sbuf_h, g_2d, scratch_a);
 }
 
 void cp2k_vdw_x_fft_bw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,
                              const double *g_2d, double *sbuf_h,
                              double *scratch_a, double *scratch_b) {
-  cp2k::vdw::vdw_x_fft_bw_chunk(nx, pitch_loc, r0, nb, plan, g_2d, sbuf_h,
-                                scratch_a, scratch_b);
+  cp2k::vdw::x_fft_backward({nx, pitch_loc, r0, nb}, static_cast<fftw_plan>(plan),
+                            g_2d, sbuf_h, scratch_a, scratch_b);
 }
 
 void cp2k_vdw_x_fft_fw_chunk_contig(int nx, int64_t pitch_loc, int r0, int nb,
                                     int kc, int k_ch, void *plan,
                                     const double *sbuf_h, double *g_2d,
                                     double *scratch_a) {
-  cp2k::vdw::vdw_x_fft_fw_chunk_contig(nx, pitch_loc, r0, nb, kc, k_ch, plan,
-                                       sbuf_h, g_2d, scratch_a);
+  cp2k::vdw::x_fft_forward({nx, pitch_loc, r0, nb, kc, k_ch},
+                           static_cast<fftw_plan>(plan), sbuf_h, g_2d, scratch_a);
 }
 
 void cp2k_vdw_x_fft_bw_chunk_contig(int nx, int nray_loc, int64_t pitch_loc,
@@ -292,9 +292,9 @@ void cp2k_vdw_x_fft_bw_chunk_contig(int nx, int nray_loc, int64_t pitch_loc,
                                     int zero_pad, void *plan,
                                     const double *g_2d, double *sbuf_h,
                                     double *scratch_a, double *scratch_b) {
-  cp2k::vdw::vdw_x_fft_bw_chunk_contig(nx, nray_loc, pitch_loc, r0, nb, kc,
-                                       k_ch, (zero_pad != 0), plan, g_2d,
-                                       sbuf_h, scratch_a, scratch_b);
+  cp2k::vdw::x_fft_backward({nx, pitch_loc, r0, nb, kc, k_ch},
+                            static_cast<fftw_plan>(plan), g_2d, sbuf_h,
+                            scratch_a, scratch_b, nray_loc, zero_pad != 0);
 }
 #endif
 

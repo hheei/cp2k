@@ -1185,11 +1185,39 @@ CONTAINS
    END SUBROUTINE rs_halo_scratch_ensure
 
 ! **************************************************************************************************
+!> \brief Partition a nonempty halo box into disjoint contiguous Z slabs.
+!> \param lower first plane of the box
+!> \param upper last plane of the box
+!> \param first_z first plane owned by this thread
+!> \param plane_count number of owned planes, zero for idle threads
+! **************************************************************************************************
+   SUBROUTINE halo_thread_planes(lower, upper, first_z, plane_count)
+      INTEGER, INTENT(IN)                                :: lower, upper
+      INTEGER, INTENT(OUT)                               :: first_z
+      INTEGER(KIND=C_INT), INTENT(OUT)                   :: plane_count
+
+      INTEGER(KIND=int_8)                                :: nplanes, offset, thread, workers
+
+      nplanes = INT(upper, int_8) - INT(lower, int_8) + 1_int_8
+      thread = 0
+      workers = 1
+!$    thread = omp_get_thread_num()
+!$    workers = MIN(INT(omp_get_num_threads(), int_8), nplanes)
+      first_z = lower
+      plane_count = 0
+      IF (thread >= workers) RETURN
+
+      offset = nplanes*thread/workers
+      first_z = INT(lower + offset)
+      plane_count = INT(nplanes*(thread + 1_int_8)/workers - offset, C_INT)
+   END SUBROUTINE halo_thread_planes
+
+! **************************************************************************************************
 !> \brief Packs a 3D halo box from a contiguous 3D realspace grid into a contiguous 3D halo buffer.
 !> \param src contiguous source grid with explicit lower bounds
-!> \param lb1 ...
-!> \param lb2 ...
-!> \param lb3 ...
+!> \param lb1 lower X bound of the local grid
+!> \param lb2 lower Y bound of the local grid
+!> \param lb3 lower Z bound of the local grid
 !> \param lb box lower bounds
 !> \param ub box upper bounds
 !> \param dst contiguous packed destination halo buffer with bounds lb:ub
@@ -1205,29 +1233,21 @@ CONTAINS
          DIMENSION(lb(1):ub(1), lb(2):ub(2), lb(3):ub(3)), &
          INTENT(OUT)                                     :: dst
 
-      INTEGER                                            :: my_id, num_threads
-      INTEGER(KIND=int_8)                                :: nz_8, z_hi, z_lo
+      INTEGER                                            :: first_z
+      INTEGER(KIND=C_INT)                                :: plane_count
 
-      IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
+      IF (ANY(ub < lb)) RETURN
 
-      nz_8 = INT(ub(3), KIND=int_8) - INT(lb(3), KIND=int_8) + 1_int_8
-      num_threads = 1
-      my_id = 0
-!$OMP PARALLEL DEFAULT(NONE) &
-!$OMP          PRIVATE(z_lo, z_hi, my_id, num_threads) &
-!$OMP          SHARED(src, dst, lb, ub, nz_8, lb1, lb2, lb3)
-!$    num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
-!$    my_id = omp_get_thread_num()
-      IF (my_id < num_threads) THEN
-         z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
-         z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
+!$OMP PARALLEL DEFAULT(NONE) PRIVATE(first_z, plane_count) SHARED(src, dst, lb, ub, lb1, lb2, lb3)
+      CALL halo_thread_planes(lb(3), ub(3), first_z, plane_count)
+      IF (plane_count > 0) THEN
          CALL cp2k_hpc_pack_3d_box_dp(src, INT(SIZE(src, 1), KIND=C_INT), INT(SIZE(src, 2), KIND=C_INT), &
                                        INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
-                                       INT(INT(z_lo) - lb3, KIND=C_INT), &
+                                       INT(first_z - lb3, KIND=C_INT), &
                                        INT(ub(1) - lb(1) + 1, KIND=C_INT), &
                                        INT(ub(2) - lb(2) + 1, KIND=C_INT), &
-                                       INT(z_hi - z_lo + 1_int_8, KIND=C_INT), &
-                                       dst(lb(1), lb(2), INT(z_lo)))
+                                       plane_count, &
+                                       dst(lb(1), lb(2), first_z))
       END IF
 !$OMP END PARALLEL
    END SUBROUTINE halo_pack_3d
@@ -1237,9 +1257,9 @@ CONTAINS
 !> \param src contiguous packed received halo buffer with bounds lb:ub
 !> \param lb box lower bounds
 !> \param ub box upper bounds
-!> \param lb1 ...
-!> \param lb2 ...
-!> \param lb3 ...
+!> \param lb1 lower X bound of the local grid
+!> \param lb2 lower Y bound of the local grid
+!> \param lb3 lower Z bound of the local grid
 !> \param dst contiguous destination grid with explicit lower bounds
 !> \note Callers pass a CONTIGUOUS 1D-remapped halo buffer; explicit shape plus base-element
 !>       sequence association avoids compiler slice-temporary allocations and copies.
@@ -1253,29 +1273,21 @@ CONTAINS
       REAL(KIND=dp), CONTIGUOUS, &
          DIMENSION(lb1:, lb2:, lb3:), INTENT(INOUT)      :: dst
 
-      INTEGER                                            :: my_id, num_threads
-      INTEGER(KIND=int_8)                                :: nz_8, z_hi, z_lo
+      INTEGER                                            :: first_z
+      INTEGER(KIND=C_INT)                                :: plane_count
 
-      IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
+      IF (ANY(ub < lb)) RETURN
 
-      nz_8 = INT(ub(3), KIND=int_8) - INT(lb(3), KIND=int_8) + 1_int_8
-      num_threads = 1
-      my_id = 0
-!$OMP PARALLEL DEFAULT(NONE) &
-!$OMP          PRIVATE(z_lo, z_hi, my_id, num_threads) &
-!$OMP          SHARED(src, dst, lb, ub, nz_8, lb1, lb2, lb3)
-!$    num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
-!$    my_id = omp_get_thread_num()
-      IF (my_id < num_threads) THEN
-         z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
-         z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
-         CALL cp2k_hpc_unpack_add_3d_box_dp(src(lb(1), lb(2), INT(z_lo)), dst, &
+!$OMP PARALLEL DEFAULT(NONE) PRIVATE(first_z, plane_count) SHARED(src, dst, lb, ub, lb1, lb2, lb3)
+      CALL halo_thread_planes(lb(3), ub(3), first_z, plane_count)
+      IF (plane_count > 0) THEN
+         CALL cp2k_hpc_unpack_add_3d_box_dp(src(lb(1), lb(2), first_z), dst, &
                                              INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
                                              INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
-                                             INT(INT(z_lo) - lb3, KIND=C_INT), &
+                                             INT(first_z - lb3, KIND=C_INT), &
                                              INT(ub(1) - lb(1) + 1, KIND=C_INT), &
                                              INT(ub(2) - lb(2) + 1, KIND=C_INT), &
-                                             INT(z_hi - z_lo + 1_int_8, KIND=C_INT))
+                                             plane_count)
       END IF
 !$OMP END PARALLEL
    END SUBROUTINE halo_unpack_add_3d
@@ -1285,9 +1297,9 @@ CONTAINS
 !> \param src contiguous packed received halo buffer with bounds lb:ub
 !> \param lb box lower bounds
 !> \param ub box upper bounds
-!> \param lb1 ...
-!> \param lb2 ...
-!> \param lb3 ...
+!> \param lb1 lower X bound of the local grid
+!> \param lb2 lower Y bound of the local grid
+!> \param lb3 lower Z bound of the local grid
 !> \param dst contiguous destination grid with explicit lower bounds
 !> \note Callers pass a CONTIGUOUS 1D-remapped halo buffer; explicit shape plus base-element
 !>       sequence association avoids compiler slice-temporary allocations and copies.
@@ -1301,29 +1313,21 @@ CONTAINS
       REAL(KIND=dp), CONTIGUOUS, &
          DIMENSION(lb1:, lb2:, lb3:), INTENT(INOUT)      :: dst
 
-      INTEGER                                            :: my_id, num_threads
-      INTEGER(KIND=int_8)                                :: nz_8, z_hi, z_lo
+      INTEGER                                            :: first_z
+      INTEGER(KIND=C_INT)                                :: plane_count
 
-      IF (ub(1) < lb(1) .OR. ub(2) < lb(2) .OR. ub(3) < lb(3)) RETURN
+      IF (ANY(ub < lb)) RETURN
 
-      nz_8 = INT(ub(3), KIND=int_8) - INT(lb(3), KIND=int_8) + 1_int_8
-      num_threads = 1
-      my_id = 0
-!$OMP PARALLEL DEFAULT(NONE) &
-!$OMP          PRIVATE(z_lo, z_hi, my_id, num_threads) &
-!$OMP          SHARED(src, dst, lb, ub, nz_8, lb1, lb2, lb3)
-!$    num_threads = INT(MIN(INT(omp_get_num_threads(), KIND=int_8), nz_8))
-!$    my_id = omp_get_thread_num()
-      IF (my_id < num_threads) THEN
-         z_lo = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id, KIND=int_8))/INT(num_threads, KIND=int_8)
-         z_hi = INT(lb(3), KIND=int_8) + (nz_8*INT(my_id + 1, KIND=int_8))/INT(num_threads, KIND=int_8) - 1_int_8
-         CALL cp2k_hpc_unpack_3d_box_dp(src(lb(1), lb(2), INT(z_lo)), dst, &
+!$OMP PARALLEL DEFAULT(NONE) PRIVATE(first_z, plane_count) SHARED(src, dst, lb, ub, lb1, lb2, lb3)
+      CALL halo_thread_planes(lb(3), ub(3), first_z, plane_count)
+      IF (plane_count > 0) THEN
+         CALL cp2k_hpc_unpack_3d_box_dp(src(lb(1), lb(2), first_z), dst, &
                                          INT(SIZE(dst, 1), KIND=C_INT), INT(SIZE(dst, 2), KIND=C_INT), &
                                          INT(lb(1) - lb1, KIND=C_INT), INT(lb(2) - lb2, KIND=C_INT), &
-                                         INT(INT(z_lo) - lb3, KIND=C_INT), &
+                                         INT(first_z - lb3, KIND=C_INT), &
                                          INT(ub(1) - lb(1) + 1, KIND=C_INT), &
                                          INT(ub(2) - lb(2) + 1, KIND=C_INT), &
-                                         INT(z_hi - z_lo + 1_int_8, KIND=C_INT))
+                                         plane_count)
       END IF
 !$OMP END PARALLEL
    END SUBROUTINE halo_unpack_copy_3d

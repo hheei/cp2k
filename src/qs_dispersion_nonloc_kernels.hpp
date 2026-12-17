@@ -1577,176 +1577,109 @@ inline void vdw_accum_pot_plane_k2(
  * ============================================================================
  */
 #if defined(__FFTW3)
-namespace detail {
+// Query FFTW during serial planning, not inside the OpenMP execution loop.
+// Both the channel pitch and thread scratch stride are multiples of 64 bytes.
+class FftwAlignment {
+  static constexpr size_t period = 64;
+  static constexpr size_t offsets = period / sizeof(double);
+  std::array<int, offsets> classes{};
+  bool periodic = true;
 
-struct VdwFftwAlignLut {
-  std::array<int, 8> cls{};
-  bool periodic64 = false;
+  static size_t index(const double *ptr) noexcept {
+    return (reinterpret_cast<uintptr_t>(ptr) % period) / sizeof(double);
+  }
+
+public:
+  FftwAlignment() noexcept {
+    alignas(2 * period) double probe[2 * offsets]{};
+    for (size_t i = 0; i < offsets; ++i) {
+      classes[i] = fftw_alignment_of(probe + i);
+      if (classes[i] != fftw_alignment_of(probe + i + offsets))
+        periodic = false;
+    }
+  }
+
+  bool compatible(const double *chunk, const double *planned) const noexcept {
+    return periodic && classes[index(chunk)] == classes[index(planned)];
+  }
 };
 
-// Query FFTW during serial planning, not inside the OpenMP execution loop.
-// The channel pitch and thread scratch stride are multiples of 64 bytes.
-// Only use this table if the provider repeats its classes over that stride.
-inline const VdwFftwAlignLut &vdw_fftw_align_lut() noexcept {
-  static const VdwFftwAlignLut lut = []() noexcept {
-    alignas(128) double probe[16] = {};
-    VdwFftwAlignLut out{};
-    out.periodic64 = true;
-    for (int i = 0; i < 8; ++i) {
-      out.cls[i] = fftw_alignment_of(&probe[i]);
-    }
-    for (int i = 0; i < 8; ++i) {
-      if (fftw_alignment_of(&probe[i + 8]) != out.cls[i]) {
-        out.periodic64 = false;
-        break;
-      }
-    }
-    return out;
-  }();
-  return lut;
+inline const FftwAlignment &x_fft_alignment() noexcept {
+  static const FftwAlignment alignment;
+  return alignment;
 }
 
-inline bool vdw_fftw_same_align(const void *a, const void *b) noexcept {
-  const VdwFftwAlignLut &lut = vdw_fftw_align_lut();
-  const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
-  const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
-  if (!lut.periodic64 || (((pa ^ pb) & uintptr_t{7U}) != 0U)) {
-    return false;
+// Planes are [x][channel][ray]; the spectrum is [ray][x]. FFTW and the
+// transpose count complex numbers, while the C ABI passes interleaved doubles.
+struct XTransformBatch {
+  int nx;
+  int64_t pitch;
+  int first_ray;
+  int ray_count;
+  int channels = 1;
+  int channel = 0;
+
+  bool valid() const noexcept {
+    return nx > 0 && pitch > 0 && first_ray >= 0 && ray_count > 0 &&
+           channel >= 0 && channel < channels;
   }
-  return lut.cls[(pa >> 3U) & 7U] == lut.cls[(pb >> 3U) & 7U];
-}
 
-} // namespace detail
+  int64_t plane_stride() const noexcept { return channels * pitch; }
+  size_t plane_offset_doubles() const noexcept {
+    return 2 * (channel * static_cast<size_t>(pitch) + first_ray);
+  }
+  size_t spectrum_offset_doubles() const noexcept {
+    return 2 * static_cast<size_t>(first_ray) * nx;
+  }
+  size_t bytes() const noexcept { return sizeof(fftw_complex) * ray_count * nx; }
+};
 
-inline void vdw_x_fft_init() noexcept {
-  (void)detail::vdw_fftw_align_lut();
-}
-
-inline void vdw_x_fft_fw_chunk(int nx, int pitch_loc, int r0, int nb,
-                               void *plan, const double *__restrict__ sbuf_h,
-                               double *__restrict__ g_2d,
-                               double *__restrict__ scratch_a) noexcept {
-  if (nx <= 0 || nb <= 0)
+inline void x_fft_forward(XTransformBatch rays, fftw_plan plan,
+                          const double *__restrict__ planes,
+                          double *__restrict__ spectrum,
+                          double *__restrict__ scratch) noexcept {
+  if (!rays.valid())
     return;
-  const size_t r0_ri = static_cast<size_t>(r0) * 2U;
-  double *g_chunk = g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
-  if (__builtin_expect(detail::vdw_fftw_same_align(g_chunk, scratch_a), 1)) {
-    cp2k::pw::pw_transpose_c128_2d(
-        static_cast<int64_t>(nb), static_cast<int64_t>(nx), sbuf_h + r0_ri,
-        static_cast<int64_t>(pitch_loc), g_chunk, static_cast<int64_t>(nx));
-    fftw_execute_dft(static_cast<fftw_plan>(plan),
-                     reinterpret_cast<fftw_complex *>(g_chunk),
-                     reinterpret_cast<fftw_complex *>(g_chunk));
-  } else {
-    cp2k::pw::pw_transpose_c128_2d(
-        static_cast<int64_t>(nb), static_cast<int64_t>(nx), sbuf_h + r0_ri,
-        static_cast<int64_t>(pitch_loc), scratch_a, static_cast<int64_t>(nx));
-    fftw_execute_dft(static_cast<fftw_plan>(plan),
-                     reinterpret_cast<fftw_complex *>(scratch_a),
-                     reinterpret_cast<fftw_complex *>(scratch_a));
-    std::memcpy(g_chunk, scratch_a,
-                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
-                    sizeof(double));
-  }
+  double *chunk = spectrum + rays.spectrum_offset_doubles();
+  const bool direct = x_fft_alignment().compatible(chunk, scratch);
+  double *dst = direct ? chunk : scratch;
+  cp2k::pw::pw_transpose_c128_2d(rays.ray_count, rays.nx,
+                                 planes + rays.plane_offset_doubles(),
+                                 rays.plane_stride(), dst, rays.nx);
+  auto *inplace = reinterpret_cast<fftw_complex *>(dst);
+  fftw_execute_dft(plan, inplace, inplace);
+  if (!direct)
+    std::memcpy(chunk, scratch, rays.bytes());
 }
 
-inline void vdw_x_fft_bw_chunk(int nx, int pitch_loc, int r0, int nb,
-                               void *plan, const double *__restrict__ g_2d,
-                               double *__restrict__ sbuf_h,
-                               double *__restrict__ scratch_a,
-                               double *__restrict__ scratch_b) noexcept {
-  if (nx <= 0 || nb <= 0)
+inline void x_fft_backward(XTransformBatch rays, fftw_plan plan,
+                           const double *__restrict__ spectrum,
+                           double *__restrict__ planes,
+                           double *__restrict__ scratch_out,
+                           double *__restrict__ scratch_in,
+                           int local_rays = 0, bool zero_pad = false) noexcept {
+  if (!rays.valid())
     return;
-  const double *g_chunk =
-      g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
-  const double *in_ptr = nullptr;
-  if (__builtin_expect(detail::vdw_fftw_same_align(g_chunk, scratch_b), 1)) {
-    in_ptr = g_chunk;
-  } else {
-    std::memcpy(scratch_b, g_chunk,
-                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
-                    sizeof(double));
-    in_ptr = scratch_b;
+  const double *input = spectrum + rays.spectrum_offset_doubles();
+  if (!x_fft_alignment().compatible(input, scratch_in)) {
+    std::memcpy(scratch_in, input, rays.bytes());
+    input = scratch_in;
   }
-  fftw_execute_dft(static_cast<fftw_plan>(plan),
-                   reinterpret_cast<fftw_complex *>(const_cast<double *>(in_ptr)),
-                   reinterpret_cast<fftw_complex *>(scratch_a));
-  cp2k::pw::pw_transpose_c128_2d(
-      static_cast<int64_t>(nx), static_cast<int64_t>(nb), scratch_a,
-      static_cast<int64_t>(nx), sbuf_h + static_cast<size_t>(r0) * 2U,
-      static_cast<int64_t>(pitch_loc));
-}
+  // The out-of-place backward plan is created with FFTW_PRESERVE_INPUT.
+  fftw_execute_dft(plan, reinterpret_cast<fftw_complex *>(const_cast<double *>(input)),
+                   reinterpret_cast<fftw_complex *>(scratch_out));
+  double *dst = planes + rays.plane_offset_doubles();
+  cp2k::pw::pw_transpose_c128_2d(rays.nx, rays.ray_count, scratch_out, rays.nx,
+                                 dst, rays.plane_stride());
 
-inline void vdw_x_fft_fw_chunk_contig(
-    int nx, int64_t pitch_loc, int r0, int nb, int kc, int k_ch, void *plan,
-    const double *__restrict__ sbuf_h, double *__restrict__ g_2d,
-    double *__restrict__ scratch_a) noexcept {
-  if (nx <= 0 || nb <= 0 || pitch_loc <= 0 || kc <= 0 || k_ch < 0 || k_ch >= kc)
-    return;
-  double *g_chunk =
-      g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
-  const bool direct = detail::vdw_fftw_same_align(g_chunk, scratch_a);
-  double *dst = direct ? g_chunk : scratch_a;
-  const double *src =
-      sbuf_h + (static_cast<size_t>(k_ch) * static_cast<size_t>(pitch_loc) +
-                static_cast<size_t>(r0)) *
-                   2U;
-  cp2k::pw::pw_transpose_c128_2d(
-      static_cast<int64_t>(nb), static_cast<int64_t>(nx), src,
-      static_cast<int64_t>(kc) * pitch_loc, dst, static_cast<int64_t>(nx));
-  fftw_execute_dft(static_cast<fftw_plan>(plan),
-                   reinterpret_cast<fftw_complex *>(dst),
-                   reinterpret_cast<fftw_complex *>(dst));
-  if (!direct) {
-    std::memcpy(g_chunk, scratch_a,
-                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
-                    sizeof(double));
-  }
-}
-
-inline void vdw_x_fft_bw_chunk_contig(
-    int nx, int nray_loc, int64_t pitch_loc, int r0, int nb, int kc, int k_ch,
-    bool zero_pad, void *plan, const double *__restrict__ g_2d,
-    double *__restrict__ sbuf_h, double *__restrict__ scratch_a,
-    double *__restrict__ scratch_b) noexcept {
-  if (nx <= 0 || nb <= 0 || pitch_loc <= 0 || kc <= 0 || k_ch < 0 || k_ch >= kc)
-    return;
-  const double *g_chunk =
-      g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
-  const double *in_ptr = nullptr;
-  if (__builtin_expect(detail::vdw_fftw_same_align(g_chunk, scratch_b), 1)) {
-    in_ptr = g_chunk;
-  } else {
-    std::memcpy(scratch_b, g_chunk,
-                static_cast<size_t>(nb) * static_cast<size_t>(nx) * 2U *
-                    sizeof(double));
-    in_ptr = scratch_b;
-  }
-  fftw_execute_dft(static_cast<fftw_plan>(plan),
-                   reinterpret_cast<fftw_complex *>(const_cast<double *>(in_ptr)),
-                   reinterpret_cast<fftw_complex *>(scratch_a));
-  const int64_t sld_c = static_cast<int64_t>(kc) * pitch_loc;
-  double *dst =
-      sbuf_h + (static_cast<size_t>(k_ch) * static_cast<size_t>(pitch_loc) +
-                static_cast<size_t>(r0)) *
-                   2U;
-  cp2k::pw::pw_transpose_c128_2d(
-      static_cast<int64_t>(nx), static_cast<int64_t>(nb), scratch_a,
-      static_cast<int64_t>(nx), dst, sld_c);
-  if (zero_pad && r0 + nb == nray_loc &&
-      pitch_loc > static_cast<int64_t>(nray_loc)) {
-    const size_t pad_bytes =
-        static_cast<size_t>(pitch_loc - static_cast<int64_t>(nray_loc)) * 2U *
-        sizeof(double);
-    double *dst_pad =
-        sbuf_h + (static_cast<size_t>(k_ch) * static_cast<size_t>(pitch_loc) +
-                  static_cast<size_t>(nray_loc)) *
-                     2U;
-    for (int ix = 0; ix < nx; ++ix) {
-      std::memset(dst_pad + static_cast<size_t>(ix) *
-                                static_cast<size_t>(sld_c) * 2U,
-                  0, pad_bytes);
-    }
+  // Only the last chunk owns the padding. Shared planes have neighboring rays.
+  if (zero_pad && rays.first_ray + rays.ray_count == local_rays &&
+      rays.pitch > local_rays) {
+    const size_t pad_bytes = (rays.pitch - local_rays) * sizeof(fftw_complex);
+    double *padding = dst + 2 * static_cast<size_t>(rays.ray_count);
+    for (int x = 0; x < rays.nx; ++x)
+      std::memset(padding + 2 * static_cast<size_t>(x) * rays.plane_stride(), 0,
+                  pad_bytes);
   }
 }
 #endif
