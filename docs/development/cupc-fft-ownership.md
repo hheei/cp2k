@@ -352,8 +352,8 @@ mapping inode on all 16 ranks. Its proportional set sizes summed to
 
 * All 12 standalone ASan/UBSan suites passed. `test_pw_exchange` and
   `test_pw_hirshfeld` passed on one host with 1, 2, 4 and 8 ranks using
-  `-O2 -Wall -Wextra -Werror -fcheck=all`. The multi-domain case needs
-  a cluster allocation.
+  `-O2 -Wall -Wextra -Werror -fcheck=all`. See the two-node checks below
+  for the multi-domain case.
 * For a separate 8 × 2 fallback check, recompile only `pw_exchange.cpp`
   without `__parallel` and relink the otherwise parallel `7742a2e` library.
   The stub returned no window. The native and shared builds used 265
@@ -371,3 +371,125 @@ mapping inode on all 16 ranks. Its proportional set sizes summed to
   after the SCF cap gave 61/61 correct results with the original matchers.
   This checks fixed-step values without changing the tracked convergence
   policy. All four Mixed CDFT force tables matched to `1.7e-15` Ha/bohr.
+
+## Phase 2A: two-node CPU measurements
+
+Slurm allocation `956738` on ileqm used two dual-socket Xeon Gold 6326
+nodes with 32 physical cores and two NUMA domains per node. Intel MPI
+2021.19 selected `shm:ofi` with the `mlx` provider on 200 Gb/s HDR links.
+Use one MPI process per core, one OpenMP and MKL thread, block placement,
+Slurm core binding and `I_MPI_PIN=0`. `srun --propagate=NONE` gave
+unlimited memlock. `test_pw_exchange` passed with 4 and 64 ranks across
+both machines: separate local teams could allocate windows, while their
+parent communicator declined the lease. `test_pw_hirshfeld` passed on
+8 ranks across the two nodes.
+
+### Portability findings
+
+1. With Intel oneAPI 2026.2, MKL's FFTW interface returned null for both
+   `fftw_plan_many_r2r` calls in Z1. An isolated length-450, batch-8,
+   stride-1, distance-456 in-place `REDFT10`/`REDFT01` probe reproduced
+   this even though the single-transform plans succeeded. Both benchmark
+   libraries and executables were relinked with system `libfftw3.so.3`
+   (3.3.5) ahead of MKL, keeping MKL for BLAS and ScaLAPACK. The site
+   FFTW 3.3.10 static archive was not position-independent.
+2. With `8906662`, a 32-rank shared-domain run completed but returned
+   incorrect forces and energies. The two-node native route matched the
+   control. In the original ifx binary, `vdw_r2c_bw_2ch_exchange` copied
+   `planes(first:)` to a temporary before the X transform and copied it
+   back before synchronization. Each rank owns only part of **each**
+   plane, so the copy-back overwrote other ranks' results. `ddb1ee0`
+   passes the first ray's address and the pitch without a Fortran section.
+   Disassembly confirmed removal of the copy loops. Check the end-to-end
+   Fortran path on ifx: C++ kernel canaries alone cannot detect this bug.
+
+The following measurements compare `e1ece2f` with `8906662` relinked
+using the `qs_dispersion_nonloc.F` object from `ddb1ee0` (the banner
+still reads `8906662`). The two libraries have SHA-256 prefixes
+`c5d00ee0a102` and `680535b7562c`, respectively. Use the same C2/Z1
+inputs and iteration caps as above, with `DISTRIBUTION_LAYOUT 8 4 1`
+for 32 ranks and `8 8 1` for 64. This is RS placement, independent of
+the PW partition. Wall times below are maximum rank CP2K seconds.
+
+### Automatic PW layout
+
+| Case | Nodes × ranks/node | Control | Fixed | Time reduction |
+| --- | ---: | ---: | ---: | ---: |
+| C2 | 1 × 32 | 64.193 | 60.419 | 5.88% |
+| C2 | 2 × 16 | 68.048 | 65.075 | 4.37% |
+| C2 | 2 × 32, A | 47.165 | 44.684 | 5.26% |
+| C2 | 2 × 32, B | 46.775 | 44.788 | 4.25% |
+| Z1 | 1 × 32 | 40.519 | 39.893 | 1.54% |
+| Z1 | 2 × 16 | 40.895 | 40.840 | 0.13% |
+| Z1 | 2 × 32, A | 26.694 | 27.563 | −3.26% |
+| Z1 | 2 × 32, B | 27.347 | 26.704 | 2.35% |
+| Z1 | 2 × 32, C | 26.675 | 26.677 | −0.01% |
+
+Trial A used the earlier control runs. Trial B ran the fixed build
+first on C2 and the control first on Z1. Trial C reversed Z1. C2 averaged
+46.970 → 44.736 s (4.76% less time). Z1 changed sign between trials
+and averaged 26.905 → 26.981 s; there is no repeatable gain. Doubling
+the cores from 1 × 32 to 2 × 32 with the fixed build gave 1.35× and
+1.48× speedups respectively. These ratios include the change in placement
+and transport. With the same 32 ranks and identical input, spreading
+the fixed build across two nodes **increased** wall time by 7.71% on
+C2 and 2.37% on Z1. Moving to two nodes alone gave no speedup.
+
+Only the single-node fixed runs used shared FFT windows (257.74 MiB for
+C2 and 502.82 MiB for Z1). Complex `Alltoallv` counts fell from 1,617
+to 558 and 573 to 198 there, but were unchanged on two nodes. The
+64-rank C2 gain is consistent with the local Hirshfeld integration:
+the rank-mean timer fell from 2.744 / 2.622 to 0.391 / 0.391 s and
+`transfer_pw2rs` calls fell from 375 to 313. Z1 has no such calculation.
+Neither case used inter-node aggregation.
+
+### Cost of leaving the fine-grid slab path
+
+At 64 ranks, automatic PW placement used `64 × 1` on the first three
+grid levels and `8 × 8` on the two coarsest. Force `PW_GRID_LAYOUT 8 8`
+in `&QS` and compare with trial A of the fixed build at the same rank
+count. This changes the PW layout across levels. Both forced runs also
+report a sixth grid at the finest cutoff. Both layouts use native MPI.
+The wall times use rank maxima; the component timers use rank means.
+
+| Case | Wall time, auto → forced (s) | Increase | Nonlocal vdW (s) | `fft3d_ps` (s) |
+| --- | ---: | ---: | ---: | ---: |
+| C2 | 44.684 → 82.900 | 85.53% | 16.052 → 46.238 | 0.050 → 36.449 |
+| Z1 | 27.563 → 55.992 | 103.14% | 10.431 → 34.663 | 0.052 → 26.759 |
+
+The fine Half-Z PW, paired XC gradient and paired vdW timers disappear.
+Nonlocal vdW accounts for 79% and 85% of the **rank-mean** total time
+increase. `fft3d_ps` is nested in its callers; do not add its time to
+vdW. Z1 still performed 12 DCT-Z solves (0.504 → 0.461 s).
+
+Keep automatic placement for these jobs. Prioritize retaining the paired
+vdW transforms on a 2D decomposition before tuning the transport of the
+slab path. The forced comparison measures the cost of the current fallback,
+not the crossover at larger rank counts: 64 ranks are below both fine
+grid X dimensions (216 and 270).
+
+### Numerical checks
+
+Compare the same input within each control/fixed pair. Both 201-atom
+cases reached their iteration caps (30 inner steps for C2, 10 for Z1).
+Z1 has vacuum Neumann Z boundaries. These are fixed-work measurements,
+not times to convergence or tests of a dielectric material.
+
+Across nine control/fixed pairs, final energies differed by at most
+`4.55e-13` Ha and force components by `1e-12` Ha/bohr. Printed OT
+energies matched except for a last-digit difference (`1e-10` Ha) in
+Z1 trial C. All C2 population tables and constraint strengths matched;
+constraint values differed by at most `1e-12`.
+
+Across the two forced-layout comparisons with automatic placement, the
+maximum differences were `1.819e-12` Ha in final energy, `1e-11` Ha/bohr
+in force components and `1e-10` Ha in printed OT energies. All 31 C2
+tables of 57 populations and spins matched.
+
+As a converged check, `argon-beef.inp` took eight SCF steps with eight
+ranks on either one or two nodes. The two builds printed identical
+energies within each placement: `-42.463876253505596` Ha on one node
+and `-42.463876253505589` Ha on two. The fixed single-node run used a
+2.50 MiB window. Both local vdW regression directories
+(`QS/regtest-dft-vdw-corr-1` and `-3`) passed all 26 checks after the
+Fortran change.
