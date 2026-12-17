@@ -1,21 +1,21 @@
 # vdW plane/chunk `memcpy` attribution and FFTW alignment check
 
 Functions: `cp2k_vdw_pack_plane_contig`, `cp2k_vdw_unpack_plane_contig`,
-`cp2k_vdw_x_fft_{fw,bw}_chunk_contig`, `cp2k_vdw_pack_rtile_plane`
-([`src/qs_dispersion_nonloc_kernels.hpp`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1641-L1788)
-and [`src/qs_dispersion_nonloc.F`](../../../src/qs_dispersion_nonloc.F#L2292-L2780)).
+`cp2k_vdw_x_fft_{fw,bw}_chunk{,_contig}`, `cp2k_vdw_pack_rtile_plane`,
+`cp2k_vdw_x_fft_init`
+([`src/qs_dispersion_nonloc_kernels.hpp`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1580-L1765)
+and [`src/qs_dispersion_nonloc.F`](../../../src/qs_dispersion_nonloc.F#L1703-L2420)).
 
-**The fork's X-FFT alignment guard triggers extra copies on ileqm.** The
-forward transform stages through `scratch_a` and the backward transform through
-`scratch_b` when the corresponding addresses differ modulo 64. In the 64-rank
-pointer probe, every mismatch was 32 bytes and the addresses belonged to the
-same FFTW alignment class. The installed FFTW library accepts these addresses
-for the tested plans. This is independent of the Fortran halo temporary.
+**Use the linked FFTW provider's alignment classes for X-FFT execution.**
+On ileqm the previous modulo-64 check staged some chunks through scratch
+even though the new arrays met the FFTW plan's alignment requirements. The
+replacement eliminated staging in the 64-rank probe. In a separate 30-OT
+C2 comparison, mean wall time decreased from 42.341 to 41.6325 s (1.67%).
+Only part of this difference appeared in the vdW timer.
 
-After the halo fix, 18.94% of the sampled copy period was spent moving vdW
-planes into or out of the MPI exchange layout, and 7.38% staging FFT chunks.
-The latter was 0.42% of sampled user cycles. The pointer probe and the cycle
-profiles are separate runs, so the ranks taking the copy path may differ.
+After the halo fix and before the FFTW change, 18.94% of sampled `memcpy`
+self cycles were spent moving vdW planes into or out of the MPI exchange
+layout, and 7.38% staging FFT chunks (0.42% of sampled user cycles).
 
 ## Denominator Comparison (`C2-64` vs `RES_NEW`) and Tail-Call Correction
 
@@ -175,10 +175,134 @@ alone.
   `cp2k_vdw_pack_rtile_plane`, and the `Kc=2` `_contig` X-FFT kernels (`de0d266`,
   `c4862bf`, `6dfd2ec`, plus `cab0ade`/`01ce12e`).
 
+## Production Fix and Matched `ABBA` Validation (`RES_CAND` vs `RES_NEW`)
+
+### Design (`src/qs_dispersion_nonloc*`)
+
+* **Native alignment-class LUT
+  ([`qs_dispersion_nonloc_kernels.hpp`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1580-L1622))**:
+  Under `#if defined(__FFTW3)`, `detail::vdw_fftw_align_lut()` probes a
+  `128`-byte-aligned `double[16]` array via `fftw_alignment_of(&probe[i])` once
+  using C++11 thread-safe function-local `static const` initialization (no
+  explicit mutex/atomic/once_flag), recording the classes for eight double offsets within
+  a `64`-byte period (`cls[0..7]`) and `periodic64` (whether `+64 B` matches
+  `+0 B` across all `8` offsets). `vdw_fftw_same_align(a, b)` accepts direct
+  `fftw_execute_dft` only when `periodic64` holds, `((pa ^ pb) & 7U) == 0`,
+  and `cls[(pa >> 3) & 7] == cls[(pb >> 3) & 7]`, preserving the fallback
+  `scratch_a`/`scratch_b` copy whenever FFTW alignment classes differ or
+  periodicity exceeds `64 B`.
+* **Serial plan-time warmup & ABI compatibility
+  ([`qs_dispersion_nonloc_ops.h`](../../../src/qs_dispersion_nonloc_ops.h#L106-L108),
+  [`qs_dispersion_nonloc_ops.cpp`](../../../src/qs_dispersion_nonloc_ops.cpp#L266),
+  [`qs_dispersion_nonloc.F`](../../../src/qs_dispersion_nonloc.F#L252-L253))**:
+  All four X-FFT kernels (`vdw_x_fft_{fw,bw}_chunk` and `_contig`) use the
+  same helper without changing their existing C signatures, keeping standalone
+  C++ callers compatible. `vdw_r2c_plan_ensure` calls `cp2k_vdw_x_fft_init()`
+  outside OpenMP so `fftw_alignment_of` runs serially during planning rather
+  than inside `!$OMP PARALLEL`. Non-`__FFTW3` builds remain unaffected.
+* **Provider symbol check on `ileqm` Intel oneMKL (`2026.2`)**:
+  `$MKLROOT/include/fftw/fftw3.h:347` declares `FFTW_EXTERN int
+  X(alignment_of)(R *p)` and `fftw_alignment_of` is exported by
+  `libmkl_intel_lp64.so` (`and eax, 0x3f`), `libmkl_intel_ilp64.so`,
+  `libmkl_gf_lp64.so`, `libmkl_gf_ilp64.so`, and `libmkl_rt.so`.
+
+### Two-node execution probe (ileqm, allocation 956744)
+
+`RES_NEW` (`316d199b5716c23033cf02503807d62f2e48916c1d74e33179e15b92caa0af0f`)
+includes the OT and halo fixes. `RES_CAND`
+(`22bb7908d84a95a7307a74b455a40f3d5158ca2dd99df03f1aeb94e08a9c6862`)
+relinks only the two vdW objects. Both ran on `comput[26,29]` with 32 MPI
+ranks per node, one thread per rank and `block:block` placement.
+
+An `LD_PRELOAD` probe compared actual `fftw_execute_dft` addresses with the
+planning buffers. This 20-OT test used `CDFT MAX_SCF 1` (input `eef1599f…`),
+separate from the timings below. Each rank had 39 chunks per channel and
+21 density evaluations. Forward used 20 channels and backward 22 including
+the two extra transforms. Thus the expected vdW counts per rank were
+16,380 and 18,018. The observed direct counts per rank were either zero or
+exactly those totals.
+
+| Plan | Old direct | Old staged | New direct | New staged | New direct with different address mod 64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Forward (in place on A) | 556,920 | 491,400 | 1,048,320 | 0 | 573,300 |
+| Backward (B → A) | 558,558 | 594,594 | 1,153,152 | 0 | 576,576 |
+
+No execution had a mismatching input alignment class. The raw backward
+scratch counters (1,235,052 and 640,458) also include PW plans. The
+rank-0 per-plan trace separates PW plans 0–3 from vdW plans 4–7. Subtracting
+the expected vdW counts leaves the same distribution of PW calls across
+ranks in both runs (640,458 total). These are excluded from the table.
+
+### C2 fixed work: ABBA without instrumentation
+
+Each run used `case.inp` SHA-256
+`d94ca0ed9b9c4f477d806af0c3d13f075eb3385a5af701c545db401c9cf2b4d7`,
+30 OT steps and `ENERGY_FORCE`, without `perf` or `LD_PRELOAD`. Values
+are **rank maxima in seconds**, averaged over two runs per build.
+
+| Timer | A1 | B1 | B2 | A2 | Mean B − A |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `CP2K` | 42.266 | 41.551 | 41.714 | 42.416 | −0.7085 |
+| `calculate_dispersion_nonloc` | 16.340 | 16.194 | 16.120 | 16.344 | −0.1850 |
+| `vdw_r2c_fw_2ch` | 6.103 | 6.119 | 6.079 | 6.004 | +0.0455 |
+| `vdw_r2c_bw_2ch` | 5.920 | 5.726 | 5.825 | 6.014 | −0.1915 |
+| `mp_alltoall_z11v` | 10.718 | 10.188 | 10.228 | 10.554 | −0.4280 |
+
+MPI time includes waiting and overlaps the vdW timers. Do not add these
+rows or attribute the entire wall difference to eliminated copies.
+
+Across all six pairs the largest differences were `4.55e-13 Ha` in total
+energy, `1e-11 Ha/bohr` across 603 force components and `2e-12` across 34
+constraints. Constraint strengths, all 30 printed OT energies and 31 tables
+of 57 atomic charges agreed exactly. The inputs, outputs, sources, relink
+scripts and probe logs are archived in `tmp/phase2c/hybrid/cand-accept/`.
+
+### Comparison with 2026.2.3
+
+Compared with the archived `57da755` C2 runs, the **unmodified candidate
+input** gives the following maximum differences over B1 and B2. Only the
+second reference disables Taylor expansion. The reference and candidate
+use different installations; the ABBA above isolates the FFTW change.
+
+| 2026.2.3 reference | Energy (Ha) | Force (Ha/bohr) | Printed OT energy (Ha) | Constraint |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 1.4607167e-8 | 6.1147e-7 | 9.30e-8 | 3.165614e-6 |
+| `MAX_TAYLOR -1` | 9.10e-13 | 1e-11 | 0 | 1e-12 |
+
+This reproduces the [previously isolated OT spectral-bound difference](../cupc-fft-ownership.md#separating-ot-drift-from-the-vdw-change).
+The candidate retains the certified bound and its default Taylor setting.
+
+## Independent X-FFT regression and local CP2K checks
+
+The [legality test](../../../tools/hpc_tests/test_vdw_legality.cpp) shifts
+one of the spectrum, forward workspace A and backward input workspace B at
+a time by 0–7 doubles from a known alignment. It checks the actual chunk's
+`fftw_alignment_of` against the corresponding planning buffer, then checks
+that compatible chunks leave staging untouched. Backward output always goes
+to A. The previous guard fails this test on the local FFTW 3.3.10 build.
+The new guard passes for both chunk layouts, a full batch of 16 and a final
+single ray, with forward values checked against a direct 17-point DFT,
+normalized round trips, unchanged inputs, bounds and padding checks.
+All 12 suites in `tools/hpc_tests/run_legality_tests.sh` passed with
+ASan/UBSan. The vdW suite ran at both one and two OpenMP threads.
+
+On the local Ryzen 9 9950X, compare the pre-change `libcp2k.so` (`dc41f383`)
+with the candidate (`0662cb2d`) using [the Ar dimer input](../../../tools/hpc_tests/vdw_layout.inp)
+at 4 MPI ranks × 2 OpenMP threads. All four `PX/PY = 4/1, 2/2` ×
+`STRESS = NONE, ANALYTICAL` runs converged. Across matched pairs, maximum
+absolute differences were `1.4e-14 Ha` for total energy, zero at printed
+precision for all six force components and `2e-10 bar` over all nine
+analytical stress components. The half-spectrum timer recorded 90 forward
+and 90 backward two-channel calls without stress, and 80 each with stress.
+`cp2k-dev test --no-build --ranks 2 --threads 2 QS/regtest-dft-vdw-corr-1
+QS/regtest-dft-vdw-corr-3 QS/regtest-ps-implicit-1-1` passed **33/33**.
+
+The production build (`cp2k-dev build -j 8 --target cp2k.psmp`) passed.
+The C++ operations unit also compiled with GCC without `__FFTW3` and
+with Clang using FFTW.
+
 ## Decision
 
-The alignment copies are explicit C++ staging introduced by the fork. The
-other major group is the plane rearrangement for the current `MPI_Alltoallv`
-layout. Neither group is a hidden Fortran slice copy. Keep the safety check in
-production pending a matched comparison using the provider's actual alignment
-classes. The isolated probe measured compatibility, not a wall-time gain.
+**Accept the alignment change.** Use the planning buffer only when the
+alignment contract prevents direct execution. Packing and unpacking between
+planes and the MPI exchange layout remain separate operations.

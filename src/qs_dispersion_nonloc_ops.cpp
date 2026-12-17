@@ -263,6 +263,8 @@ void cp2k_vdw_accum_pot_plane_k2(int n_plane, int nqs, int ch0,
 }
 
 #if defined(__FFTW3)
+void cp2k_vdw_x_fft_init(void) { cp2k::vdw::vdw_x_fft_init(); }
+
 void cp2k_vdw_x_fft_fw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,
                              const double *sbuf_h, double *g_2d,
                              double *scratch_a) {

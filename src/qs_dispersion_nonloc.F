@@ -249,6 +249,8 @@ MODULE qs_dispersion_nonloc
          COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(*), &
             INTENT(INOUT)                                   :: scratch_a, scratch_b
       END SUBROUTINE cp2k_vdw_x_fft_bw_chunk_contig
+      SUBROUTINE cp2k_vdw_x_fft_init() BIND(C, name="cp2k_vdw_x_fft_init")
+      END SUBROUTINE cp2k_vdw_x_fft_init
 #endif
       SUBROUTINE cp2k_vdw_pack_rtile_plane(num_pe, ix0, idir0, nray_h, pitch_rt_h, ray_off, sd3, &
                                            c_flat, rr_h) &
@@ -1700,6 +1702,7 @@ CONTAINS
       ! with fallback to fft_1dm when built without FFTW3.
       IF (plan%nray_loc > 0) THEN
 #if defined(__FFTW3)
+         CALL cp2k_vdw_x_fft_init()
          plan%nray_rem = MOD(plan%nray_loc, 16)
          cnt_8 = INT(nx, KIND=int_8)*16_int_8*INT(plan%nthreads, KIND=int_8)
          CPASSERT(cnt_8 <= max_int4)

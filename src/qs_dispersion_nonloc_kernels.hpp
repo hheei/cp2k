@@ -1577,6 +1577,51 @@ inline void vdw_accum_pot_plane_k2(
  * ============================================================================
  */
 #if defined(__FFTW3)
+namespace detail {
+
+struct VdwFftwAlignLut {
+  std::array<int, 8> cls{};
+  bool periodic64 = false;
+};
+
+// Query FFTW during serial planning, not inside the OpenMP execution loop.
+// The channel pitch and thread scratch stride are multiples of 64 bytes.
+// Only use this table if the provider repeats its classes over that stride.
+inline const VdwFftwAlignLut &vdw_fftw_align_lut() noexcept {
+  static const VdwFftwAlignLut lut = []() noexcept {
+    alignas(128) double probe[16] = {};
+    VdwFftwAlignLut out{};
+    out.periodic64 = true;
+    for (int i = 0; i < 8; ++i) {
+      out.cls[i] = fftw_alignment_of(&probe[i]);
+    }
+    for (int i = 0; i < 8; ++i) {
+      if (fftw_alignment_of(&probe[i + 8]) != out.cls[i]) {
+        out.periodic64 = false;
+        break;
+      }
+    }
+    return out;
+  }();
+  return lut;
+}
+
+inline bool vdw_fftw_same_align(const void *a, const void *b) noexcept {
+  const VdwFftwAlignLut &lut = vdw_fftw_align_lut();
+  const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+  if (!lut.periodic64 || (((pa ^ pb) & uintptr_t{7U}) != 0U)) {
+    return false;
+  }
+  return lut.cls[(pa >> 3U) & 7U] == lut.cls[(pb >> 3U) & 7U];
+}
+
+} // namespace detail
+
+inline void vdw_x_fft_init() noexcept {
+  (void)detail::vdw_fftw_align_lut();
+}
+
 inline void vdw_x_fft_fw_chunk(int nx, int pitch_loc, int r0, int nb,
                                void *plan, const double *__restrict__ sbuf_h,
                                double *__restrict__ g_2d,
@@ -1585,10 +1630,7 @@ inline void vdw_x_fft_fw_chunk(int nx, int pitch_loc, int r0, int nb,
     return;
   const size_t r0_ri = static_cast<size_t>(r0) * 2U;
   double *g_chunk = g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
-  if (__builtin_expect((((reinterpret_cast<uintptr_t>(g_chunk) ^
-                          reinterpret_cast<uintptr_t>(scratch_a)) &
-                         63U) == 0U),
-                       1)) {
+  if (__builtin_expect(detail::vdw_fftw_same_align(g_chunk, scratch_a), 1)) {
     cp2k::pw::pw_transpose_c128_2d(
         static_cast<int64_t>(nb), static_cast<int64_t>(nx), sbuf_h + r0_ri,
         static_cast<int64_t>(pitch_loc), g_chunk, static_cast<int64_t>(nx));
@@ -1618,10 +1660,7 @@ inline void vdw_x_fft_bw_chunk(int nx, int pitch_loc, int r0, int nb,
   const double *g_chunk =
       g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
   const double *in_ptr = nullptr;
-  if (__builtin_expect((((reinterpret_cast<uintptr_t>(g_chunk) ^
-                          reinterpret_cast<uintptr_t>(scratch_b)) &
-                         63U) == 0U),
-                       1)) {
+  if (__builtin_expect(detail::vdw_fftw_same_align(g_chunk, scratch_b), 1)) {
     in_ptr = g_chunk;
   } else {
     std::memcpy(scratch_b, g_chunk,
@@ -1646,9 +1685,7 @@ inline void vdw_x_fft_fw_chunk_contig(
     return;
   double *g_chunk =
       g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
-  const bool direct = (((reinterpret_cast<uintptr_t>(g_chunk) ^
-                         reinterpret_cast<uintptr_t>(scratch_a)) &
-                        63U) == 0U);
+  const bool direct = detail::vdw_fftw_same_align(g_chunk, scratch_a);
   double *dst = direct ? g_chunk : scratch_a;
   const double *src =
       sbuf_h + (static_cast<size_t>(k_ch) * static_cast<size_t>(pitch_loc) +
@@ -1677,10 +1714,7 @@ inline void vdw_x_fft_bw_chunk_contig(
   const double *g_chunk =
       g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
   const double *in_ptr = nullptr;
-  if (__builtin_expect((((reinterpret_cast<uintptr_t>(g_chunk) ^
-                          reinterpret_cast<uintptr_t>(scratch_b)) &
-                         63U) == 0U),
-                       1)) {
+  if (__builtin_expect(detail::vdw_fftw_same_align(g_chunk, scratch_b), 1)) {
     in_ptr = g_chunk;
   } else {
     std::memcpy(scratch_b, g_chunk,

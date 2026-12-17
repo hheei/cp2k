@@ -10,6 +10,7 @@ For application timings see [two-node scaling](../cupc-ileqm-scaling.md) and
 | [`plane_col_entry<3>`](grid-plane-col-3.md) | Does narrowing unaligned short tails help? | [Misalignment costs cycles](grid-plane-col-3.md#c2-64-64b-cache-line-split-test-causal-replay-and-real-c2-exposure), but 256-bit updates saved only 0.63% of mean C2 collocate time. No demonstrated end-to-end gain; keep the original code. |
 | [`plane_int_entry<3>`](grid-plane-int-3.md) | Do packed sums help? Are slow loads coming from DRAM? | Reject packed sums: no consistent speedup. Of 482 latency-selected grid samples, 471 reported L1, L2 or line-fill buffer hits; just one reported local RAM. |
 | [`vdw_contract<4>`](vdw-contract-4.md) | Does the 20-channel contraction spill accumulators? | No stack traffic in the hot accumulation loop. |
+| [vdW X-FFT chunks](vdw-plane-copies.md) | Which copies does FFTW actually require? | The provider-aware check removed all X-FFT staging in the 20-OT C2 probe. In the separate 30-OT ABBA, mean wall time fell 1.67% and the vdW timer fell 0.185 s. |
 | [`vdW_energy_half`](vdw-energy-half.md) | Do all ranks spend the same time contracting reciprocal rays? | The maximum timer exceeds the mean by about 41%. |
 | [`__intel_avx_rep_memcpy`](intel-avx-rep-memcpy.md) | Which copies are redundant? | Halo temporaries account for 54.4% of `memcpy` self period (6.36% of four ranks' sampled user cycles). Removing them [cut fixed-work C2 wall time by 6.24%](intel-avx-rep-memcpy.md#c2-64-ab-eliminate-fortran-halo-buffer-slice-temporaries) in a separate ABBA test. |
 | [`halo_pack_3d`](../cupc-ileqm-hybrid.md#z1-4-mib-thread-stack-failure) | Why did Z1 crash with two OpenMP threads per rank? | In the original Intel build, GDB located the fault in the temporary copy. The worker's 6.25 MiB frame exceeded its 4 MiB stack. |
@@ -25,8 +26,8 @@ documents the numerical contract used for subsequent comparisons.
 ## Reading the C2-64 copy profile
 
 Start with the [post-fix breakdown](memcpy-after-halo.md#where-the-remaining-copies-come-from)
-for the current implementation. The three wrapper copy sites disappeared;
-the `memcpy` routine now accounts for 5.74% of the four ranks' sampled
+for the build after `2294a2e`, before the vdW alignment change. The three
+wrapper copy sites disappeared; `memcpy` accounted for 5.74% of the four ranks' sampled
 user cycles. Halo packing and restoration alone account for 3.49%, compared
 with 0.42% for redistribution between RS and PW. The largest remaining
 source is the exchange of boundary cells with neighbors.

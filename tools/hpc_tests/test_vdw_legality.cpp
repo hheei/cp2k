@@ -12,6 +12,8 @@
 #include "qs_dispersion_nonloc_ops.h"
 
 #include <fftw3.h>
+#include <algorithm>
+#include <array>
 #include <cfenv>
 #include <cmath>
 #include <complex>
@@ -2008,6 +2010,132 @@ void test_vdw_transpose3_and_plane_ops() {
               "add_inplace_plane parity\n");
 }
 
+// Use known offsets rather than relying on the allocator to return different
+// addresses modulo 64. Forward is planned in-place on A, backward from B to A.
+void run_x_fft_align_case(bool contig, bool zero_pad, int g_shift, int a_shift,
+                          int b_shift) {
+  constexpr int nx = 17, first = 4, nrays = first + 17, pitch = 24;
+  constexpr int guard = 16; // doubles, including space for each shift (0..7)
+  constexpr double sentinel = -710.0;
+  const int channels = contig ? 2 : 1;
+  const auto index = [channels](int x, int k, int ray) {
+    return ((x * channels + k) * pitch + ray) * 2;
+  };
+  std::vector<double> input(2 * channels * nx * pitch, sentinel);
+  for (int x = 0; x < nx; ++x)
+    for (int k = 0; k < channels; ++k)
+      for (int r = first; r < nrays; ++r) {
+        const int i = index(x, k, r);
+        input[i] = std::sin(0.13 * x + 0.21 * r + 0.5 * k);
+        input[i + 1] = std::cos(0.19 * x - 0.17 * r + 0.3 * k);
+      }
+  const auto original = input;
+  std::vector<double> output(input.size(), sentinel);
+  alignas(128) std::array<double, 2 * nx * nrays + 2 * guard> spectrum;
+  alignas(128) std::array<double, 2 * nx * 16 + 2 * guard> work_a, work_b;
+  double *g = spectrum.data() + guard + g_shift;
+  double *a = work_a.data() + guard + a_shift;
+  double *b = work_b.data() + guard + b_shift;
+  auto check_guard = [](const auto &buf, const double *start, int count) {
+    auto untouched = [](double v) { return v == sentinel; };
+    if (!std::all_of(buf.data(), start, untouched) ||
+        !std::all_of(start + count, buf.data() + buf.size(), untouched))
+      fail("X-FFT wrote outside the active range");
+  };
+  for (int r0 = first; r0 < nrays; r0 += 16) {
+    const int nb = std::min(16, nrays - r0);
+    const int count = 2 * nx * nb;
+    auto make_plan = [&](double *src, int sign) {
+      return fftw_plan_many_dft(
+          1, &nx, nb, reinterpret_cast<fftw_complex *>(src), nullptr, 1, nx,
+          reinterpret_cast<fftw_complex *>(a), nullptr, 1, nx, sign,
+          FFTW_ESTIMATE | (sign == FFTW_BACKWARD ? FFTW_PRESERVE_INPUT : 0));
+    };
+    fftw_plan fw = make_plan(a, FFTW_FORWARD);
+    fftw_plan bw = make_plan(b, FFTW_BACKWARD);
+    if (!fw || !bw)
+      fail("X-FFT alignment test: plan creation failed");
+    double *chunk = g + 2 * nx * r0;
+    auto check_staging = [&](const auto &work, double *scratch) {
+      check_guard(work, scratch, count);
+      const bool direct = fftw_alignment_of(chunk) == fftw_alignment_of(scratch);
+      const bool untouched = std::all_of(scratch, scratch + count,
+                                         [](double v) { return v == sentinel; });
+      if (direct != untouched)
+        fail("X-FFT staging disagrees with FFTW alignment class");
+    };
+    for (int k = 0; k < channels; ++k) {
+      spectrum.fill(sentinel);
+      work_a.fill(sentinel);
+      work_b.fill(sentinel);
+      if (contig)
+        cp2k_vdw_x_fft_fw_chunk_contig(nx, pitch, r0, nb, channels, k, fw,
+                                       input.data(), g, a);
+      else
+        cp2k_vdw_x_fft_fw_chunk(nx, pitch, r0, nb, fw, input.data(), g, a);
+      if (input != original)
+        fail("X-FFT forward modified its input");
+      check_guard(spectrum, chunk, count);
+      check_staging(work_a, a);
+      for (int r = r0; r < r0 + nb; ++r) {
+        for (int freq = 0; freq < nx; ++freq) {
+          cdbl ref{};
+          for (int x = 0; x < nx; ++x) {
+            const int i = index(x, k, r);
+            ref += cdbl(input[i], input[i + 1]) *
+                   std::polar(1.0, -2 * VDW_PI * x * freq / nx);
+          }
+          const int j = 2 * (r * nx + freq);
+          if (!(std::abs(cdbl(g[j], g[j + 1]) - ref) < 1e-12))
+            fail("X-FFT forward differs from direct DFT");
+        }
+      }
+      const auto saved = spectrum;
+      work_a.fill(sentinel);
+      if (contig)
+        cp2k_vdw_x_fft_bw_chunk_contig(nx, nrays, pitch, r0, nb, channels, k,
+                                       zero_pad, bw, g, output.data(), a, b);
+      else
+        cp2k_vdw_x_fft_bw_chunk(nx, pitch, r0, nb, bw, g, output.data(), a, b);
+      if (spectrum != saved)
+        fail("X-FFT backward modified its input");
+      check_guard(work_a, a, count);
+      check_staging(work_b, b);
+    }
+    fftw_destroy_plan(fw);
+    fftw_destroy_plan(bw);
+  }
+  for (int x = 0; x < nx; ++x)
+    for (int k = 0; k < channels; ++k)
+      for (int r = 0; r < pitch; ++r) {
+        const int i = index(x, k, r);
+        if (first <= r && r < nrays) {
+          const cdbl actual(output[i], output[i + 1]);
+          const cdbl ref(input[i], input[i + 1]);
+          if (!(std::abs(actual / static_cast<double>(nx) - ref) < 1e-12))
+            fail("X-FFT round-trip mismatch");
+        } else {
+          const double expected = zero_pad && r >= nrays ? 0.0 : sentinel;
+          if (output[i] != expected || output[i + 1] != expected)
+            fail("X-FFT overwrote neighboring rays or left incorrect padding");
+        }
+      }
+}
+
+void test_vdw_x_fft_alignment() {
+  // Sweep double offsets through a cache line. Shift A and B independently
+  // so a backward check against the forward workspace cannot pass by accident.
+  for (int d = 0; d < 8; ++d) {
+    for (auto [g, a, b] : {std::array{d, 0, 0}, std::array{0, d, 0},
+                           std::array{0, 0, d}}) {
+      run_x_fft_align_case(false, false, g, a, b);
+      run_x_fft_align_case(true, false, g, a, b);
+      run_x_fft_align_case(true, true, g, a, b);
+    }
+  }
+  std::printf("PASS [9/9]: X-FFT alignment, scratch, DFT and padding\n");
+}
+
 } // namespace
 
 int main() {
@@ -2022,6 +2150,7 @@ int main() {
   test_vdw_k2_spline_and_accum();
   test_vdw_auto2ch_and_cancellation();
   test_vdw_transpose3_and_plane_ops();
+  test_vdw_x_fft_alignment();
   // Keep the original deterministic samples for the independent spline tests.
   test_vdw_energy_half_legality<13>();
   test_vdw_energy_half_legality<25>();
