@@ -15,6 +15,7 @@ MODULE grid_api
    USE kinds,                           ONLY: dp
    USE message_passing,                 ONLY: mp_comm_type
    USE offload_api,                     ONLY: offload_buffer_type
+   USE pw_types,                        ONLY: pw_r3d_rs_type
    USE realspace_grid_types,            ONLY: realspace_grid_type
 #include "../base/base_uses.f90"
 
@@ -69,10 +70,21 @@ MODULE grid_api
 
    PUBLIC :: grid_library_init, grid_library_finalize
    PUBLIC :: grid_library_set_config, grid_library_print_stats
+   PUBLIC :: grid_layout_type, grid_rs_layout, grid_pw_layout, grid_layout_subpatch_bounds
    PUBLIC :: collocate_pgf_product, integrate_pgf_product
    PUBLIC :: grid_basis_set_type, grid_create_basis_set, grid_free_basis_set
    PUBLIC :: grid_task_list_type, grid_create_task_list, grid_free_task_list
    PUBLIC :: grid_collocate_task_list, grid_integrate_task_list
+
+   TYPE grid_layout_type
+      LOGICAL                        :: orthorhombic = .TRUE.
+      REAL(KIND=dp), DIMENSION(3, 3) :: dh = 0.0_dp
+      REAL(KIND=dp), DIMENSION(3, 3) :: dh_inv = 0.0_dp
+      INTEGER, DIMENSION(3)          :: npts_global = 0
+      INTEGER, DIMENSION(3)          :: npts_local = 0
+      INTEGER, DIMENSION(3)          :: shift_local = 0
+      INTEGER, DIMENSION(3)          :: border_width = 0
+   END TYPE grid_layout_type
 
    TYPE grid_basis_set_type
       PRIVATE
@@ -83,6 +95,12 @@ MODULE grid_api
       PRIVATE
       TYPE(C_PTR) :: c_ptr = C_NULL_PTR
    END TYPE grid_task_list_type
+
+   INTERFACE integrate_pgf_product
+      MODULE PROCEDURE integrate_pgf_product_rs
+      MODULE PROCEDURE integrate_pgf_product_pw
+      MODULE PROCEDURE integrate_pgf_product_layout
+   END INTERFACE integrate_pgf_product
 
 CONTAINS
 
@@ -236,7 +254,96 @@ CONTAINS
    END SUBROUTINE collocate_pgf_product
 
 ! **************************************************************************************************
-!> \brief low level function to compute matrix elements of primitive gaussian functions
+!> \brief Extract a read-only grid layout descriptor from a realspace grid.
+!> \param rsgrid realspace grid
+!> \param layout read-only grid layout descriptor
+! **************************************************************************************************
+   SUBROUTINE grid_rs_layout(rsgrid, layout)
+      TYPE(realspace_grid_type), INTENT(IN)              :: rsgrid
+      TYPE(grid_layout_type), INTENT(OUT)                :: layout
+
+      layout%orthorhombic = rsgrid%desc%orthorhombic
+      layout%dh(:, :) = rsgrid%desc%dh(:, :)
+      layout%dh_inv(:, :) = rsgrid%desc%dh_inv(:, :)
+      CALL get_rsgrid_properties(rsgrid, npts_global=layout%npts_global, &
+                                 npts_local=layout%npts_local, &
+                                 shift_local=layout%shift_local, &
+                                 border_width=layout%border_width)
+   END SUBROUTINE grid_rs_layout
+
+! **************************************************************************************************
+!> \brief Extract a read-only grid layout descriptor from a real-space PW grid.
+!> \param pwgrid real-space PW grid
+!> \param layout read-only grid layout descriptor
+! **************************************************************************************************
+   SUBROUTINE grid_pw_layout(pwgrid, layout)
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pwgrid
+      TYPE(grid_layout_type), INTENT(OUT)                :: layout
+
+      CPASSERT(ASSOCIATED(pwgrid%pw_grid))
+      ASSOCIATE (pg => pwgrid%pw_grid)
+         layout%orthorhombic = pg%orthorhombic
+         layout%dh(:, :) = pg%dh(:, :)
+         layout%dh_inv(:, :) = pg%dh_inv(:, :)
+         layout%npts_global(:) = pg%bounds(2, :) - pg%bounds(1, :) + 1
+         CPASSERT(ALL(layout%npts_global == pg%npts))
+         layout%npts_local(:) = pg%bounds_local(2, :) - pg%bounds_local(1, :) + 1
+         CPASSERT(ALL(layout%npts_local == pg%npts_local))
+         layout%shift_local(:) = pg%bounds_local(1, :) - pg%bounds(1, :)
+         layout%border_width(:) = 0
+         IF (ALL(layout%npts_local > 0)) THEN
+            CPASSERT(ALL(layout%npts_local <= layout%npts_global))
+            CPASSERT(ASSOCIATED(pwgrid%array))
+            CPASSERT(ALL(LBOUND(pwgrid%array) == pg%bounds_local(1, :)))
+            CPASSERT(ALL(UBOUND(pwgrid%array) == pg%bounds_local(2, :)))
+         ELSE IF (ASSOCIATED(pwgrid%array)) THEN
+            CPASSERT(SIZE(pwgrid%array) == 0)
+         END IF
+      END ASSOCIATE
+   END SUBROUTINE grid_pw_layout
+
+! **************************************************************************************************
+!> \brief Compute 0-based owned interior bounds and axis periodicity flags for a grid layout.
+!> \param layout read-only grid layout descriptor
+!> \param subpatch_pattern bitmask of faces whose border width is excluded (0 excludes all 6 faces)
+!> \param npts_global global grid dimensions
+!> \param shift_local local grid shift wrt global grid
+!> \param b_lo lower owned interior index (0-based)
+!> \param b_hi upper owned interior index (0-based)
+!> \param perd per-axis full-grid local flags (1 = full axis local without border, 0 = distributed/bordered)
+!> \param has_interior true if this rank owns at least one interior grid point
+! **************************************************************************************************
+   PURE SUBROUTINE grid_layout_subpatch_bounds(layout, subpatch_pattern, npts_global, shift_local, &
+                                               b_lo, b_hi, perd, has_interior)
+      TYPE(grid_layout_type), INTENT(IN)                 :: layout
+      INTEGER, INTENT(IN)                                :: subpatch_pattern
+      INTEGER, DIMENSION(3), INTENT(OUT)                 :: npts_global, shift_local, b_lo, b_hi, &
+                                                            perd
+      LOGICAL, INTENT(OUT)                               :: has_interior
+
+      INTEGER                                            :: border_mask, bw, idir
+
+      border_mask = IAND(63, NOT(subpatch_pattern))
+      npts_global(:) = layout%npts_global(:)
+      shift_local(:) = layout%shift_local(:)
+      has_interior = .TRUE.
+      DO idir = 1, 3
+         bw = layout%border_width(idir)
+         IF (layout%npts_local(idir) == layout%npts_global(idir) .AND. &
+             layout%shift_local(idir) == 0 .AND. bw == 0) THEN
+            perd(idir) = 1
+         ELSE
+            perd(idir) = 0
+         END IF
+         b_lo(idir) = MERGE(bw, 0, IAND(border_mask, ISHFT(1, 2*(idir - 1))) /= 0)
+         b_hi(idir) = layout%npts_local(idir) - 1 - &
+                      MERGE(bw, 0, IAND(border_mask, ISHFT(1, 2*(idir - 1) + 1)) /= 0)
+         IF (b_lo(idir) > b_hi(idir)) has_interior = .FALSE.
+      END DO
+   END SUBROUTINE grid_layout_subpatch_bounds
+
+! **************************************************************************************************
+!> \brief low level function to compute matrix elements of primitive gaussian functions on rsgrid
 !> \param la_max ...
 !> \param zeta ...
 !> \param la_min ...
@@ -264,15 +371,15 @@ CONTAINS
 !> \param use_subpatch ...
 !> \param subpatch_pattern ...
 ! **************************************************************************************************
-   SUBROUTINE integrate_pgf_product(la_max, zeta, la_min, &
-                                    lb_max, zetb, lb_min, &
-                                    ra, rab, rsgrid, &
-                                    hab, pab, o1, o2, &
-                                    radius, &
-                                    calculate_forces, force_a, force_b, &
-                                    compute_tau, &
-                                    use_virial, my_virial_a, &
-                                    my_virial_b, hdab, hadb, a_hdab, use_subpatch, subpatch_pattern)
+   SUBROUTINE integrate_pgf_product_rs(la_max, zeta, la_min, &
+                                       lb_max, zetb, lb_min, &
+                                       ra, rab, rsgrid, &
+                                       hab, pab, o1, o2, &
+                                       radius, &
+                                       calculate_forces, force_a, force_b, &
+                                       compute_tau, &
+                                       use_virial, my_virial_a, &
+                                       my_virial_b, hdab, hadb, a_hdab, use_subpatch, subpatch_pattern)
 
       INTEGER, INTENT(IN)                                :: la_max
       REAL(KIND=dp), INTENT(IN)                          :: zeta
@@ -297,14 +404,178 @@ CONTAINS
       LOGICAL, OPTIONAL                                  :: use_subpatch
       INTEGER, INTENT(IN), OPTIONAL                      :: subpatch_pattern
 
-      INTEGER                                            :: border_mask
-      INTEGER, DIMENSION(3), TARGET                      :: border_width, npts_global, npts_local, &
-                                                            shift_local
+      TYPE(grid_layout_type)                             :: layout
+
+      IF (radius <= 0.0_dp) RETURN
+      CALL grid_rs_layout(rsgrid, layout)
+      IF (ANY(layout%npts_local <= 0)) RETURN
+
+      CALL integrate_pgf_product_layout(la_max=la_max, zeta=zeta, la_min=la_min, &
+                                        lb_max=lb_max, zetb=zetb, lb_min=lb_min, &
+                                        ra=ra, rab=rab, layout=layout, grid_data=rsgrid%r, &
+                                        hab=hab, pab=pab, o1=o1, o2=o2, &
+                                        radius=radius, &
+                                        calculate_forces=calculate_forces, &
+                                        force_a=force_a, force_b=force_b, &
+                                        compute_tau=compute_tau, &
+                                        use_virial=use_virial, &
+                                        my_virial_a=my_virial_a, my_virial_b=my_virial_b, &
+                                        hdab=hdab, hadb=hadb, a_hdab=a_hdab, &
+                                        use_subpatch=use_subpatch, subpatch_pattern=subpatch_pattern)
+   END SUBROUTINE integrate_pgf_product_rs
+
+! **************************************************************************************************
+!> \brief low level function to compute matrix elements of primitive gaussian functions on a pw grid
+!> \param la_max ...
+!> \param zeta ...
+!> \param la_min ...
+!> \param lb_max ...
+!> \param zetb ...
+!> \param lb_min ...
+!> \param ra ...
+!> \param rab ...
+!> \param pwgrid ...
+!> \param hab ...
+!> \param pab ...
+!> \param o1 ...
+!> \param o2 ...
+!> \param radius ...
+!> \param calculate_forces ...
+!> \param force_a ...
+!> \param force_b ...
+!> \param compute_tau ...
+!> \param use_virial ...
+!> \param my_virial_a ...
+!> \param my_virial_b ...
+!> \param hdab Derivative with respect to the primitive on the left.
+!> \param hadb Derivative with respect to the primitive on the right.
+!> \param a_hdab ...
+!> \param use_subpatch ...
+!> \param subpatch_pattern ...
+! **************************************************************************************************
+   SUBROUTINE integrate_pgf_product_pw(la_max, zeta, la_min, &
+                                       lb_max, zetb, lb_min, &
+                                       ra, rab, pwgrid, &
+                                       hab, pab, o1, o2, &
+                                       radius, &
+                                       calculate_forces, force_a, force_b, &
+                                       compute_tau, &
+                                       use_virial, my_virial_a, &
+                                       my_virial_b, hdab, hadb, a_hdab, use_subpatch, subpatch_pattern)
+
+      INTEGER, INTENT(IN)                                :: la_max
+      REAL(KIND=dp), INTENT(IN)                          :: zeta
+      INTEGER, INTENT(IN)                                :: la_min, lb_max
+      REAL(KIND=dp), INTENT(IN)                          :: zetb
+      INTEGER, INTENT(IN)                                :: lb_min
+      REAL(KIND=dp), DIMENSION(3), INTENT(IN), TARGET    :: ra, rab
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pwgrid
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: hab
+      REAL(KIND=dp), DIMENSION(:, :), OPTIONAL, POINTER  :: pab
+      INTEGER, INTENT(IN)                                :: o1, o2
+      REAL(KIND=dp), INTENT(IN)                          :: radius
+      LOGICAL, INTENT(IN)                                :: calculate_forces
+      REAL(KIND=dp), DIMENSION(3), INTENT(INOUT), &
+         OPTIONAL                                        :: force_a, force_b
+      LOGICAL, INTENT(IN), OPTIONAL                      :: compute_tau, use_virial
+      REAL(KIND=dp), DIMENSION(3, 3), OPTIONAL           :: my_virial_a, my_virial_b
+      REAL(KIND=dp), DIMENSION(:, :, :), OPTIONAL, &
+         POINTER                                         :: hdab, hadb
+      REAL(KIND=dp), DIMENSION(:, :, :, :), OPTIONAL, &
+         POINTER                                         :: a_hdab
+      LOGICAL, OPTIONAL                                  :: use_subpatch
+      INTEGER, INTENT(IN), OPTIONAL                      :: subpatch_pattern
+
+      TYPE(grid_layout_type)                             :: layout
+
+      IF (radius <= 0.0_dp) RETURN
+      CALL grid_pw_layout(pwgrid, layout)
+      IF (ANY(layout%npts_local <= 0)) RETURN
+
+      CALL integrate_pgf_product_layout(la_max=la_max, zeta=zeta, la_min=la_min, &
+                                        lb_max=lb_max, zetb=zetb, lb_min=lb_min, &
+                                        ra=ra, rab=rab, layout=layout, grid_data=pwgrid%array, &
+                                        hab=hab, pab=pab, o1=o1, o2=o2, &
+                                        radius=radius, &
+                                        calculate_forces=calculate_forces, &
+                                        force_a=force_a, force_b=force_b, &
+                                        compute_tau=compute_tau, &
+                                        use_virial=use_virial, &
+                                        my_virial_a=my_virial_a, my_virial_b=my_virial_b, &
+                                        hdab=hdab, hadb=hadb, a_hdab=a_hdab, &
+                                        use_subpatch=use_subpatch, subpatch_pattern=subpatch_pattern)
+   END SUBROUTINE integrate_pgf_product_pw
+
+! **************************************************************************************************
+!> \brief low level function to compute matrix elements of primitive gaussian functions on a grid layout
+!> \param la_max ...
+!> \param zeta ...
+!> \param la_min ...
+!> \param lb_max ...
+!> \param zetb ...
+!> \param lb_min ...
+!> \param ra ...
+!> \param rab ...
+!> \param layout read-only grid layout descriptor
+!> \param grid_data contiguous 3D grid values matching layout%npts_local
+!> \param hab ...
+!> \param pab ...
+!> \param o1 ...
+!> \param o2 ...
+!> \param radius ...
+!> \param calculate_forces ...
+!> \param force_a ...
+!> \param force_b ...
+!> \param compute_tau ...
+!> \param use_virial ...
+!> \param my_virial_a ...
+!> \param my_virial_b ...
+!> \param hdab Derivative with respect to the primitive on the left.
+!> \param hadb Derivative with respect to the primitive on the right.
+!> \param a_hdab ...
+!> \param use_subpatch ...
+!> \param subpatch_pattern ...
+! **************************************************************************************************
+   SUBROUTINE integrate_pgf_product_layout(la_max, zeta, la_min, &
+                                           lb_max, zetb, lb_min, &
+                                           ra, rab, layout, grid_data, &
+                                           hab, pab, o1, o2, &
+                                           radius, &
+                                           calculate_forces, force_a, force_b, &
+                                           compute_tau, &
+                                           use_virial, my_virial_a, &
+                                           my_virial_b, hdab, hadb, a_hdab, use_subpatch, subpatch_pattern)
+
+      INTEGER, INTENT(IN)                                :: la_max
+      REAL(KIND=dp), INTENT(IN)                          :: zeta
+      INTEGER, INTENT(IN)                                :: la_min, lb_max
+      REAL(KIND=dp), INTENT(IN)                          :: zetb
+      INTEGER, INTENT(IN)                                :: lb_min
+      REAL(KIND=dp), DIMENSION(3), INTENT(IN), TARGET    :: ra, rab
+      TYPE(grid_layout_type), INTENT(IN), TARGET         :: layout
+      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN), &
+         TARGET                                          :: grid_data
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: hab
+      REAL(KIND=dp), DIMENSION(:, :), OPTIONAL, POINTER  :: pab
+      INTEGER, INTENT(IN)                                :: o1, o2
+      REAL(KIND=dp), INTENT(IN)                          :: radius
+      LOGICAL, INTENT(IN)                                :: calculate_forces
+      REAL(KIND=dp), DIMENSION(3), INTENT(INOUT), &
+         OPTIONAL                                        :: force_a, force_b
+      LOGICAL, INTENT(IN), OPTIONAL                      :: compute_tau, use_virial
+      REAL(KIND=dp), DIMENSION(3, 3), OPTIONAL           :: my_virial_a, my_virial_b
+      REAL(KIND=dp), DIMENSION(:, :, :), OPTIONAL, &
+         POINTER                                         :: hdab, hadb
+      REAL(KIND=dp), DIMENSION(:, :, :, :), OPTIONAL, &
+         POINTER                                         :: a_hdab
+      LOGICAL, OPTIONAL                                  :: use_subpatch
+      INTEGER, INTENT(IN), OPTIONAL                      :: subpatch_pattern
+
+      INTEGER                                            :: b_hi, b_lo, border_mask, i
       LOGICAL                                            :: my_use_virial
       LOGICAL(KIND=C_BOOL)                               :: my_compute_tau, orthorhombic
       REAL(KIND=dp), DIMENSION(3, 2), TARGET             :: forces
       REAL(KIND=dp), DIMENSION(3, 3, 2), TARGET          :: virials
-      REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: grid
       TYPE(C_PTR)                                        :: a_hdab_cptr, forces_cptr, hadb_cptr, &
                                                             hdab_cptr, pab_cptr, virials_cptr
       INTERFACE
@@ -350,9 +621,10 @@ CONTAINS
          END SUBROUTINE grid_cpu_integrate_pgf_product_c
       END INTERFACE
 
-      IF (radius == 0.0_dp) THEN
-         RETURN
-      END IF
+      IF (radius <= 0.0_dp) RETURN
+      IF (ANY(layout%npts_local <= 0)) RETURN
+
+      CPASSERT(ALL(SHAPE(grid_data) == layout%npts_local))
 
       border_mask = 0
       IF (PRESENT(use_subpatch)) THEN
@@ -361,6 +633,19 @@ CONTAINS
             border_mask = IAND(63, NOT(subpatch_pattern))  ! invert last 6 bits
          END IF
       END IF
+
+      ! Distributed grids without halo borders cannot use the non-wrapping ortho fast path.
+      IF (border_mask == 0 .AND. &
+          ANY(layout%npts_local /= layout%npts_global .AND. layout%border_width == 0)) THEN
+         border_mask = 63
+      END IF
+
+      DO i = 1, 3
+         b_lo = MERGE(layout%border_width(i), 0, IAND(border_mask, ISHFT(1, 2*(i - 1))) /= 0)
+         b_hi = layout%npts_local(i) - 1 - &
+                MERGE(layout%border_width(i), 0, IAND(border_mask, ISHFT(1, 2*(i - 1) + 1)) /= 0)
+         IF (b_lo > b_hi) RETURN
+      END DO
 
       ! When true then 0.5 * (nabla x_a).(v(r) nabla x_b) is computed.
       IF (PRESENT(compute_tau)) THEN
@@ -410,25 +695,18 @@ CONTAINS
          a_hdab_cptr = C_NULL_PTR
       END IF
 
-      orthorhombic = LOGICAL(rsgrid%desc%orthorhombic, C_BOOL)
-
-      CALL get_rsgrid_properties(rsgrid, npts_global=npts_global, &
-                                 npts_local=npts_local, &
-                                 shift_local=shift_local, &
-                                 border_width=border_width)
-
-      grid(1:, 1:, 1:) => rsgrid%r(:, :, :) ! pointer assignment
+      orthorhombic = LOGICAL(layout%orthorhombic, C_BOOL)
 
 #if __GNUC__ >= 9
-      CPASSERT(IS_CONTIGUOUS(rsgrid%desc%dh))
-      CPASSERT(IS_CONTIGUOUS(rsgrid%desc%dh_inv))
+      CPASSERT(IS_CONTIGUOUS(layout%dh))
+      CPASSERT(IS_CONTIGUOUS(layout%dh_inv))
       CPASSERT(IS_CONTIGUOUS(ra))
       CPASSERT(IS_CONTIGUOUS(rab))
-      CPASSERT(IS_CONTIGUOUS(npts_global))
-      CPASSERT(IS_CONTIGUOUS(npts_local))
-      CPASSERT(IS_CONTIGUOUS(shift_local))
-      CPASSERT(IS_CONTIGUOUS(border_width))
-      CPASSERT(IS_CONTIGUOUS(grid))
+      CPASSERT(IS_CONTIGUOUS(layout%npts_global))
+      CPASSERT(IS_CONTIGUOUS(layout%npts_local))
+      CPASSERT(IS_CONTIGUOUS(layout%shift_local))
+      CPASSERT(IS_CONTIGUOUS(layout%border_width))
+      CPASSERT(IS_CONTIGUOUS(grid_data))
       CPASSERT(IS_CONTIGUOUS(hab))
       CPASSERT(IS_CONTIGUOUS(forces))
       CPASSERT(IS_CONTIGUOUS(virials))
@@ -452,20 +730,20 @@ CONTAINS
                                             lb_min=lb_min, &
                                             zeta=zeta, &
                                             zetb=zetb, &
-                                            dh=C_LOC(rsgrid%desc%dh(1, 1)), &
-                                            dh_inv=C_LOC(rsgrid%desc%dh_inv(1, 1)), &
+                                            dh=C_LOC(layout%dh(1, 1)), &
+                                            dh_inv=C_LOC(layout%dh_inv(1, 1)), &
                                             ra=C_LOC(ra(1)), &
                                             rab=C_LOC(rab(1)), &
-                                            npts_global=C_LOC(npts_global(1)), &
-                                            npts_local=C_LOC(npts_local(1)), &
-                                            shift_local=C_LOC(shift_local(1)), &
-                                            border_width=C_LOC(border_width(1)), &
+                                            npts_global=C_LOC(layout%npts_global(1)), &
+                                            npts_local=C_LOC(layout%npts_local(1)), &
+                                            shift_local=C_LOC(layout%shift_local(1)), &
+                                            border_width=C_LOC(layout%border_width(1)), &
                                             radius=radius, &
                                             o1=o1, &
                                             o2=o2, &
                                             n1=SIZE(hab, 1), &
                                             n2=SIZE(hab, 2), &
-                                            grid=C_LOC(grid(1, 1, 1)), &
+                                            grid=C_LOC(grid_data(1, 1, 1)), &
                                             hab=C_LOC(hab(1, 1)), &
                                             pab=pab_cptr, &
                                             forces=forces_cptr, &
@@ -483,7 +761,7 @@ CONTAINS
       IF (PRESENT(my_virial_b) .AND. C_ASSOCIATED(virials_cptr)) &
          my_virial_b = my_virial_b + virials(:, :, 2)
 
-   END SUBROUTINE integrate_pgf_product
+   END SUBROUTINE integrate_pgf_product_layout
 
 ! **************************************************************************************************
 !> \brief Helper routines for getting rsgrid properties and asserting underlying assumptions.

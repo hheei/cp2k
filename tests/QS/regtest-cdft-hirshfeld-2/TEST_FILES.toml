@@ -15,3 +15,4 @@
 # Rerun some tests using parallel mode (NGROUPS 2)
 # Electronic coupling and related
 "HeH-mixed-cdft-8.inp"                  = [{matcher="M073", tol=1e-7, ref=204.357138287651}]
+"HeH-cdft-multigroup-rep.inp"           = [{matcher="E_total", tol=1e-10, ref=-2.95744017008450}, {matcher="M071", tol=1e-7, ref=-0.010538902312}]

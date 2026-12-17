@@ -466,15 +466,17 @@ CONTAINS
    END SUBROUTINE hirshfeld_constraint_low
 
 ! **************************************************************************************************
-!> \brief Stream Hirshfeld atomic charges int(rho_A(r)/D(r) * rho_pw(r) dr) without natom 3D grids.
+!> \brief Stream Hirshfeld atomic charges int(rho_A(r)/D(r) * rho_pw(r) dr) directly on local PW points.
 !> \param qs_env ...
 !> \param rho_pw ...
 !> \param charges_out ...
 ! **************************************************************************************************
    SUBROUTINE cdft_hirshfeld_integrate_atoms(qs_env, rho_pw, charges_out)
-      USE grid_api,                        ONLY: integrate_pgf_product
+      USE grid_api,                        ONLY: grid_layout_subpatch_bounds,&
+                                                 grid_layout_type,&
+                                                 grid_pw_layout,&
+                                                 integrate_pgf_product
       USE hirshfeld_types,                 ONLY: get_hirshfeld_info
-      USE realspace_grid_types,            ONLY: transfer_pw2rs
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_pw
       REAL(KIND=dp), DIMENSION(:), INTENT(OUT)           :: charges_out
@@ -486,7 +488,7 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: kind_of, task_atom, task_catom, task_kind
       INTEGER, DIMENSION(3)                              :: b_hi, b_lo, npts_global, perd, &
                                                             shift_local
-      LOGICAL                                            :: has_interior, replicated
+      LOGICAL                                            :: has_interior
       REAL(KIND=dp)                                      :: alpha, atomic_cutoff, coef, dvol, &
                                                             fval_acc, radius
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: task_val
@@ -498,6 +500,7 @@ CONTAINS
       TYPE(cdft_control_type), POINTER                   :: cdft_control
       TYPE(cell_type), POINTER                           :: cell
       TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(grid_layout_type)                             :: layout
       TYPE(hirshfeld_constraint_type), POINTER           :: hirshfeld_control
       TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
@@ -505,14 +508,11 @@ CONTAINS
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
       TYPE(pw_r3d_rs_type)                               :: rho_div_d
       TYPE(pw_r3d_rs_type), POINTER                      :: fnorm
-      TYPE(realspace_grid_desc_type), POINTER            :: auxbas_rs_desc
-      TYPE(realspace_grid_type)                          :: rs_v
 
       CALL timeset(routineN, handle)
       charges_out = 0.0_dp
 
-      NULLIFY (atomic_kind_set, cell, dft_control, particle_set, pw_env, auxbas_pw_pool, &
-               auxbas_rs_desc, fnorm)
+      NULLIFY (atomic_kind_set, cell, dft_control, particle_set, pw_env, auxbas_pw_pool, fnorm)
       CALL get_qs_env(qs_env, atomic_kind_set=atomic_kind_set, cell=cell, dft_control=dft_control, &
                       particle_set=particle_set, pw_env=pw_env)
       cdft_control => dft_control%qs_control%cdft_control
@@ -524,7 +524,7 @@ CONTAINS
          RETURN
       END IF
 
-      CALL pw_env_get(pw_env, auxbas_rs_desc=auxbas_rs_desc, auxbas_pw_pool=auxbas_pw_pool)
+      CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
       CALL get_hirshfeld_info(hirshfeld_env, fnorm=fnorm)
       CPASSERT(ASSOCIATED(fnorm))
       CPASSERT(ASSOCIATED(fnorm%array))
@@ -532,25 +532,19 @@ CONTAINS
       CALL auxbas_pw_pool%create_pw(rho_div_d)
       CALL hirshfeld_normalize(rho_div_d%array, rho_pw%array, fnorm%array, small=hirshfeld_control%eps_cutoff)
 
-      CALL rs_grid_create(rs_v, auxbas_rs_desc)
-      CALL transfer_pw2rs(rs_v, rho_div_d)
-      CALL auxbas_pw_pool%give_back_pw(rho_div_d)
-
-      CALL hirshfeld_rsgrid_bounds(rs_v, npts_global, shift_local, b_lo, b_hi, perd, has_interior)
-      dh_inv(:, :) = rs_v%desc%dh_inv(:, :)
-      dvol = rho_pw%pw_grid%dvol
+      CALL grid_pw_layout(rho_div_d, layout)
+      CALL grid_layout_subpatch_bounds(layout, 0, npts_global, shift_local, b_lo, b_hi, perd, &
+                                       has_interior)
+      dh_inv(:, :) = layout%dh_inv(:, :)
+      dvol = rho_div_d%pw_grid%dvol
 
       IF (has_interior) THEN
          CALL get_atomic_kind_set(atomic_kind_set=atomic_kind_set, kind_of=kind_of)
-         replicated = rs_v%desc%parallel .AND. .NOT. rs_v%desc%distributed
          ntask = 0
          DO m = 1, ncatom
             atom_a = cdft_control%atoms(m)
             ikind = kind_of(atom_a)
             IF (hirshfeld_env%kind_shape_fn(ikind)%numexp <= 0) CYCLE
-            IF (replicated) THEN
-               IF (MODULO(m, rs_v%desc%group_size) /= rs_v%desc%my_pos) CYCLE
-            END IF
             ntask = ntask + 1
          END DO
 
@@ -562,9 +556,6 @@ CONTAINS
                atom_a = cdft_control%atoms(m)
                ikind = kind_of(atom_a)
                IF (hirshfeld_env%kind_shape_fn(ikind)%numexp <= 0) CYCLE
-               IF (replicated) THEN
-                  IF (MODULO(m, rs_v%desc%group_size) /= rs_v%desc%my_pos) CYCLE
-               END IF
                it = it + 1
                task_catom(it) = m
                task_atom(it) = atom_a
@@ -574,8 +565,8 @@ CONTAINS
 
             atomic_cutoff = hirshfeld_control%atomic_cutoff
 !$OMP PARALLEL DEFAULT(NONE) &
-!$OMP          SHARED(ntask, task_atom, task_kind, task_ra, task_val, hirshfeld_env, rs_v, &
-!$OMP                 hirshfeld_control, atomic_cutoff, dvol, dh_inv, npts_global, &
+!$OMP          SHARED(ntask, task_atom, task_kind, task_ra, task_val, hirshfeld_env, layout, &
+!$OMP                 rho_div_d, hirshfeld_control, atomic_cutoff, dvol, dh_inv, npts_global, &
 !$OMP                 shift_local, b_lo, b_hi, perd) &
 !$OMP          PRIVATE(it, ikind, atom_a, numexp, iex, alpha, coef, ra, radius, hab, pab, fval_acc)
             ALLOCATE (hab(1, 1), pab(1, 1))
@@ -601,11 +592,11 @@ CONTAINS
                   END IF
                   IF (radius <= 0.0_dp) CYCLE
                   IF (.NOT. hirshfeld_intersects_rsgrid(ra, radius, dh_inv, npts_global, &
-                                                   shift_local, b_lo, b_hi, perd)) CYCLE
+                                                        shift_local, b_lo, b_hi, perd)) CYCLE
                   hab(1, 1) = 0.0_dp
                   CALL integrate_pgf_product(0, alpha, 0, &
                                              0, 0.0_dp, 0, ra, [0.0_dp, 0.0_dp, 0.0_dp], &
-                                             rs_v, hab, pab=pab, o1=0, o2=0, &
+                                             layout, rho_div_d%array, hab, pab=pab, o1=0, o2=0, &
                                              radius=radius, calculate_forces=.FALSE., &
                                              use_subpatch=.TRUE., subpatch_pattern=0)
                   fval_acc = fval_acc + hab(1, 1)*dvol*pab(1, 1)
@@ -623,7 +614,7 @@ CONTAINS
          END IF
       END IF
 
-      CALL rs_grid_release(rs_v)
+      CALL auxbas_pw_pool%give_back_pw(rho_div_d)
       CALL timestop(handle)
 
    END SUBROUTINE cdft_hirshfeld_integrate_atoms
