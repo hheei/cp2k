@@ -7,15 +7,15 @@ For application timings see [two-node scaling](../cupc-ileqm-scaling.md) and
 
 | Function | Question | Evidence and decision |
 | --- | --- | --- |
-| [`plane_col_entry<3>`](grid-plane-col-3.md) | Do overlapping rows or load/store ordering explain the four hot updates? | No overlap in 1,758,098,226 C2 sections. `__restrict__` left the schedule unchanged. Explicit load hoisting plus guards increased mean collocate time by 1.31%. |
-| [`plane_int_entry<3>`](grid-plane-int-3.md) | Do packed sums help? Where do cache misses concentrate? | Reject packed sums: 211/211 bitwise matches but no consistent speedup. [PEBS and direct counts](grid-plane-int-3.md#beyond-l2-load-misses-pebs-l1l2l3_miss-vs-direct-counts-c2-64) show ~1.7× as many L2 misses per vector load in both tails as in the main loop. The main loop accounts for about half the misses. |
+| [`plane_col_entry<3>`](grid-plane-col-3.md) | Does narrowing unaligned short tails help? | [Misalignment costs cycles](grid-plane-col-3.md#c2-64-64b-cache-line-split-test-causal-replay-and-real-c2-exposure), but 256-bit updates saved only 0.63% of mean C2 collocate time. No demonstrated end-to-end gain; keep the original code. |
+| [`plane_int_entry<3>`](grid-plane-int-3.md) | Do packed sums help? Are slow loads coming from DRAM? | Reject packed sums: no consistent speedup. Of 482 latency-selected grid samples, 471 reported L1, L2 or line-fill buffer hits; just one reported local RAM. |
 | [`vdw_contract<4>`](vdw-contract-4.md) | Does the 20-channel contraction spill accumulators? | No stack traffic in the hot accumulation loop. |
 | [`vdW_energy_half`](vdw-energy-half.md) | Do all ranks spend the same time contracting reciprocal rays? | The maximum timer exceeds the mean by about 41%. |
-| [`__intel_avx_rep_memcpy`](intel-avx-rep-memcpy.md) | Which CP2K callers account for copy samples? | The RS/PW transfer call chains contain halo and box copies. |
+| [`__intel_avx_rep_memcpy`](intel-avx-rep-memcpy.md) | Which CP2K callers account for copy samples? | In C2-64, compiler-generated halo temporaries account for 54.4% of `memcpy` self period, or 6.36% of the four ranks' sampled user cycles. |
 | [`MPI_Alltoallv`](mpi-alltoallv.md) | How much time is inside the collective after synchronizing arrivals? | The synchronized collective averages 7.831 s across C2 ranks. |
 
-The last three notes use **earlier, separate runs**, not the instruction
-capture below. The [OT spectral-bound investigation](../cupc-fft-ownership.md#separating-ot-drift-from-the-vdw-change)
+The communication and load-balance notes also use earlier, separate runs
+identified by name. The [OT spectral-bound investigation](../cupc-fft-ownership.md#separating-ot-drift-from-the-vdw-change)
 documents the numerical contract used for subsequent comparisons.
 
 ## Writing a result

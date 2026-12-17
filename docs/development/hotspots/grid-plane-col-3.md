@@ -1,11 +1,14 @@
 # Grid collocation: `plane_col_entry<3>`
 
-**Reject RMW overlap folding, `__restrict__`-only hints, and explicit four-load hoisting in `plane_col_entry<3>` on C2.**
-None of the 1,758,098,226 sections had overlapping rows (`79.57%` hit the masked
-tail), `__restrict__` alone does not change `icpx 2026.2.0` instruction
-scheduling, and explicitly hoisting all four `vec8` grid loads before stores
-in ABBA runs slightly slower (`grid_collocate_task_list` `+0.054 s` avg /
-`+0.043 s` max across `62` calls, including the runtime disjointness guard).
+**Keep the original C2 kernel.** Narrowing the last one to four grid updates
+helped the synthetic replay but did not improve application wall time.
+
+None of the 1,758,098,226 sections overlapped (`79.57%` hit the masked tail),
+`__restrict__` left `icpx 2026.2.0` scheduling unchanged, and load hoisting ran
+slightly slower (`+0.054 s` avg). Narrowing `rem=1..4` grid RMWs to 256-bit
+AVX-512VL cuts synthetic C2 replay cycles by `4.20%` and trims C2 `2 × 32`
+`grid_collocate_task_list` by `25.5 ms` avg / `35.0 ms` max, well below whole-run
+MPI/cluster variance.
 The [collocation loop](../../../src/grid/cpu/grid_cpu_factorized_kernels.hpp#L450-L475)
 generates AVX-512 arithmetic across four grid row pointers (`g0..g3`). Those
 pointers can only alias on odd periodic axes when mapped Y or Z indices
@@ -290,3 +293,187 @@ populations and spins matched A1 in each run.
 * **Open** (`plane_col_entry<3>` overall): `79.57%` of X sections still fall in
   the masked tail (`22.35%` of `cycles:u` sampled period); this collocate RMW
   scheduling line stops here.
+
+## C2-64 64B cache-line split test: causal replay and real C2 exposure
+
+**Question**: Does shifting `grid` alignment by 1 double (`+8 B`, causing 64B
+cache-line splits while holding code, FP inputs, spans, masks and `polx`
+constant) carry a real performance penalty on `ileqm` (`Xeon Gold 6326`), and
+how often do those splits occur in real C2 `plane_col_entry<3>`?
+
+### Method: controlled paired single-core replay
+
+* **Exact binary**: Linked baseline `A`'s unmodified `grid_cpu_factorized.o`
+  (`SHA-256 878086a4...`, `a0f2817a...` build) directly into scratch harness
+  `h-hybrid/split_replay/split_replay`, verified on `comput26` (`objdump -d`:
+  all `355` instructions of `plane_col_entry<3>` match baseline `A`).
+* **Confounding control (`comput26`, single pinned core `-N1 -n1 -c1`)**: Used
+  `nx = 64` (`512 B`, exact 1/8 of a 4 KiB page), `ny = 64`, `plane_stride = 4096`
+  (`32 KiB`), `p0_off = 8192`, `p1_off = 12288`, `jstart = -9` (`nj = 10` rows,
+  `40` disjoint rows = `7.5 KiB` L1D-resident), `ig = 8` (`+64 B` aligned
+  start), and two separate `2 MiB`-aligned `madvise(..., MADV_HUGEPAGE)`-hinted
+  buffers (`gridA + 0` vs `gridB + shift_doubles`), avoiding 4 KiB page
+  crossings inside `[64, 3840)` (`MADV_HUGEPAGE` is only an advisory request, so
+  transparent hugepage backing and identical physical L2/L3 cache-set coloring
+  were not independently verified via `/proc/self/smaps`). `polx`, `poly`, `cxy`,
+  `mapx`, `mapy`, `secx` and `sb_lb` stayed fixed.
+* **Bitwise check & PMU**: Pre-run `memcmp` across `32,768` doubles verified `0`
+  bitwise mismatches in every case. Timed `20` interleaved `A-B-B-A` pairs per
+  case (`40,000` calls/block for `span=24/22`; `80,000` calls/block for `span=4`)
+  with `CLOCK_MONOTONIC_RAW` and in-process `perf_event_open` `:u` (`cycles:u`,
+  `instructions:u`, Ice Lake `MEM_INST_RETIRED.SPLIT_LOADS` `0x41d0` and
+  `SPLIT_STORES` `0x42d0`).
+
+### Paired replay observations (synthetic L1D-resident)
+
+| Case (`nj=10`, 4 rows/row) | `grid` shift | Effective mask 2-line doubles | `split_ld` / `split_st` per call (`A` → `B`) | `A` cyc med (IQR) | `B` cyc med (IQR) | `Δ(B−A)` cyc / ns (`%`) |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| `vec8_only` (`span=24`, `3 vec8`) | `+8 B` | `960/960` (`100.00%`) | `90.00/0.00` → `210.00/120.00` (`+120/+120`) | `977.13` (`0.11`) | `1263.24` (`0.47`) | **`+286.12` / `+92.37 ns` (`+29.28%`)** |
+| `mixed_c2` (`span=22`, `2 vec8 + rem 6`) | `+8 B` | `640/880` (`72.73%`) | `90.00/0.00` → `210.00/120.00` (`+120/+120`) | `988.91` (`0.33`) | `1279.83` (`0.26`) | **`+290.92` / `+93.89 ns` (`+29.42%`)** |
+| `tail_only` (`span=4`, `rem=4`, `[8..39]`) | `+8 B` | `0/160` (`0.00%`) | `30.00/0.00` → `70.00/40.00` (`+40/+40`) | `563.99` (`0.70`) | `648.95` (`0.37`) | **`+84.97` / `+25.78 ns` (`+15.07%`)** |
+| `tail_only` (`span=4`, `rem=4`, `[56..87]`) | `+56 B` | `160/160` (`100.00%`) | `30.00/0.00` → `70.00/40.00` (`+40/+40`) | `564.02` (`0.57`) | `640.13` (`0.01`) | **`+76.11` / `+23.08 ns` (`+13.49%`)** |
+
+* **Instruction & value invariance**: Identical `instructions:u` per call between
+  `A` and `B` (`3,096.0` on `span=24`, `3,336.0` on `span=22`, `2,266.0` on
+  `span=4`), zero bitwise output mismatches.
+* **Observed vs. inferred on masked 512-bit splits**: On `tail_only_span4_1d`
+  (`+8 B`, `k1=0x0f`, active lanes `[8..39]` strictly inside one 64B line, `0%`
+  effective 2-line crossing), `vmovupd (%reg),%zmm{%k1}{z}` and
+  `vmovupd %zmm,(%reg){%k1}` still fired `+40.00` `SPLIT_LOADS` and `+40.00`
+  `SPLIT_STORES` per call (`+84.97` cycles = `+15.07%`), matching `+56 B`
+  (`[56..87]`, `+76.11` cycles = `+13.49%`). Similarly, baseline `A`'s unaligned
+  `polx` loads contributed constant `90.00` / `30.00` `split_ld` across both `A`
+  and `B`. On Xeon Gold 6326, unaligned `(addr & 63) != 0` 512-bit masked
+  load/store operations pay a `~2.0`–`2.4` cycles/RMW-pair split penalty even when
+  active mask lanes stay within one 64B line.
+
+### Real C2 `2 × 32` 30 OT exposure calibration
+
+Reuse-instrumented only `plane_col_entry<3>` (`h-hybrid/split_calib`, same C2
+`32 × 1` `RS 8 8 1` 30 OT run, `ENERGY = -1147.091367848349137 Ha`, `|ΔE| =
+2.274e-13 Ha`, `max |ΔF| = 1.000e-11` over `603`, `max |ΔC| = 1.023e-12` over
+`34`, `grid_collocate_task_list` `4.486 s` avg / `5.029 s` max, `CP2K` `45.059 s`
+max):
+
+| C2 `plane_col_entry<3>` address metric (64-rank sum) | Measured count | Share |
+| --- | ---: | ---: |
+| `calls` / `sections` / `total_doubles` | `116,225,076` / `1,758,098,226` / `157,671,391,024` | `0` `<8B`-misaligned accesses |
+| `vec8` splits (`addr % 64 != 0`, crosses 64B) | `14,985,924,024` / `16,971,903,560` ops | **`88.30%`** (`119.89B` doubles) |
+| Tail effective-mask 2-line crossings (`mod64 + rem*8 > 64`) | `2,113,978,598` / `5,595,949,376` ops | **`37.78%`** (`10.50B` / `21.90B` tail doubles) |
+| Tail unaligned 512-bit (`addr % 64 != 0`, HW trigger) | `4,972,831,830` / `5,595,949,376` ops | **`88.86%`** (`19.24B` / `21.90B` tail doubles) |
+| Combined RMW ops: effective 2-line / unaligned 512-bit | `17.10B` / `19.96B` of `22.57B` ops | **`75.77%`** / **`88.44%`** (`82.69%` / `88.24%` doubles) |
+| Row-start `mod 64B` lanes `h0..h7` (`sum = 7.032B`) | `h0..h5,h7 ≈ 782M–785M` (`11.1%` each); **`h6 = 1,549.7M`** | **`h0` (`+0 B`) = `11.12%`**; **`h6` (`+48 B`) = `22.04%`** |
+
+### Scope limits, conclusion and next step
+
+* **Accept causal effect (bounded scope)**: A 64B misalignment penalty is real
+  (`+29.3%` on `span=22..24`, `+15.1%` on `span=4` in L1D-resident single-core
+  replay), and real C2 exposes `88.44%` of `plane_col_entry<3>` grid RMW
+  operations (`88.24%` of doubles) to unaligned `(addr & 63) != 0` 512-bit
+  accesses. However, **synthetic replay ≠ application wall gain**: single-core
+  L1D replay (`nx = 64`) does not model distributed/replicated C2 local X
+  extents (`Planes = 85` on RS Grid 1 with `8` X groups and border `29`, `75` on
+  RS Grid 2 with border `30`, and replicated `72`/`40`/`24` on RS Grids 3–5 per
+  `cp2k.out`), single-core kernel percentages must **not** be extrapolated as an
+  application wall ceiling, and `collocate` split behavior must **not** be
+  extrapolated to `integrate` (`plane_int_entry`).
+* **Next test**: Evaluate scratch **256-bit AVX-512VL masked grid RMWs on `rem = 1..4`**
+  inside `plane_col_entry<3>`—first checking `objdump`, `mask=1..7` bitwise parity,
+  and `SPLIT_LOADS/STORES` in single-core replay before any C2 `2 × 32` ABBA run.
+
+## C2-64 256-bit low-half tail test: `rem = 1..4` AVX-512VL grid RMWs
+
+**Question**: Leaving `polx`, FMA evaluation order, the `vec8` loop, `rem = 5..7`,
+and row update order unchanged in `plane_col_entry<3>`, does narrowing only the
+four `rem = 1..4` grid RMWs from 512-bit `%zmm{%k1}` to low 256-bit AVX-512VL
+`%ymm{%k1}` reduce `SPLIT_LOADS`/`SPLIT_STORES` and speed up C2-calibrated replay
+and `2 × 32` C2 `grid_collocate_task_list`?
+
+### Codegen (`objdump -d`) and replay setup
+
+* **Isolated variant `B` (`LP == 3 && !Integrate` only)**: Added
+  `vec4_add_store_partial_low` (`_mm256_maskz_loadu_pd` + `_mm256_add_pd` +
+  `_mm256_mask_storeu_pd` on `_mm512_castpd512_pd256(r)`) behind `if (rem <= 4)`
+  in `h-hybrid/tail256_build/B/lib/libcp2k.so.2026.2.1` (`SHA-256 691a13db...`)
+  vs unmodified baseline `A` (`SHA-256 a0f2817a...`, same `icpx 2026.2.0`
+  `-O3 -xHOST -fp-model=precise` flags).
+* **`objdump -d` verification (`comput26`)**: `plane_col_entry<4>` is untouched
+  (`500` lines). `plane_col_entry<3>` (`436` vs `445` lines) keeps the shared
+  `polx` + FMA tree intact (`5c8aa3f`–`5c8aaf4`), branches once (`cmp $0x5,%r13d;
+  jge 5c8a7e0`), keeps `rem >= 5` on 512-bit `%zmm{%k1}` (`5c8a7e0`–`5c8a827`),
+  and emits 256-bit AVX-512VL `%ymm{%k1}` ops for `rem <= 4` (`5c8ab08`–`5c8ab4b`):
+
+```asm
+5c8aafe: cmp     $0x5,%r13d
+5c8ab02: jge     5c8a7e0                          # rem = 5..7 -> 512-bit %zmm{%k1}
+5c8ab08: vmovupd (%r8),%ymm9{%k1}{z}              # g0 256-bit masked load
+5c8ab0e: vaddpd  %ymm9,%ymm8,%ymm8
+5c8ab13: vmovupd %ymm8,(%r8){%k1}                 # g0 256-bit masked store
+# ... identical 3-insn pattern for g1 (%rdi), g2 (%rdx), g3 (%rax)
+```
+
+* **Paired single-core ABBA harness (`tail256_replay`, `comput26`)**: Loaded
+  `A` and `B` `.o` code via `dlopen(..., RTLD_LOCAL)` into one pinned single-core
+  process (`-N1 -n1 -c1`) sharing the same `gridW` buffer across `20` interleaved
+  `A-B-B-A` blocks per case (`CLOCK_MONOTONIC_RAW` + `perf_event_open` `:u`
+  `cycles`, `instructions`, `0x41d0`/`0x42d0`).
+* **Synthetic C2 mix (`c2_mix_85_75_72`)**: **Synthetic** `140`-call sequence
+  (`× 300` = `42,000` calls/block) mixing C2 local X pitches (`85`, `75`, `72`),
+  `+48 B` base (`h6`) plus `ig = 0` wrap restarts (`11%`), targeting C2's
+  remainder profile; realized `2,160` X sections (`1.54`/row), `1.38` `vec8`/sec,
+  `12.96%` `rem=0`, `87.04%` tail (`43.52%` `rem=1..4`, `43.52%` `rem=5..7`,
+  mean `rem|tail = 4.33`).
+
+### Single-core ABBA replay observations (`A 512b` vs `B 256b rem=1..4`)
+
+`BITWISE_VERIFY` across all `mask = 1..7` at `+0 B`, `+8 B` and `+56 B`:
+`total_mismatch = 0`; `MIX_BITWISE_MISMATCH = 0`.
+
+| Replay case (`ncalls`/block) | `A` cyc med (IQR) | `B` cyc med (IQR) | `Δ(B−A)` cyc (`%`) / ns | `Δ split_ld` / `Δ split_st` |
+| --- | ---: | ---: | ---: | ---: |
+| `rem2_8B` (`60,000`, `[8..23]`) | `703.62` (`0.32`) | `571.09` (`0.14`) | **`-132.52` (`-18.83%`)** / `-40.22 ns` | **`-40.00` / `-40.00`** |
+| `rem4_8B` (`60,000`, `[8..39]`) | `722.94` (`0.37`) | `576.26` (`0.04`) | **`-146.68` (`-20.29%`)** / `-44.52 ns` | **`-40.00` / `-40.00`** |
+| `rem4_32B` (`60,000`, `[32..63]`) | `732.67` (`0.61`) | `578.42` (`0.30`) | **`-154.25` (`-21.05%`)** / `-46.79 ns` | **`-40.00` / `-40.00`** |
+| `rem4_56B` (`60,000`, `[56..87]`) | `731.30` (`0.67`) | `617.97` (`0.42`) | **`-113.33` (`-15.50%`)** / `-34.40 ns` | `+0.00` / `+0.00` |
+| `rem6_8B` (`60,000`, `rem>=5` path) | `704.15` (`1.71`) | `671.50` (`0.18`) | **`-32.65` (`-4.64%`)** / `-9.95 ns` | `+0.00` / `+0.00` |
+| `vec8_span24_8B` (`30,000`, `rem=0`) | `1283.24` (`0.85`) | `1282.97` (`0.38`) | `-0.27` (`-0.02%`) / `-0.14 ns` | `+0.00` / `+0.00` |
+| **`c2_mix_85_75_72`** (`42,000`, synthetic) | `1542.30` (`0.52`) | `1477.52` (`0.42`) | **`-64.79` (`-4.20%`)** / `-20.93 ns` | **`-13.74` / `-13.74`** |
+
+In `rem2_8B`, `rem4_8B` and `rem4_32B`, the variant eliminates all 40 grid
+load splits and 40 grid store splits per call. At `+56 B`, B also saves 15.50%
+even though both variants cross a line. Even the `rem6_8B` control, which still
+uses 512-bit updates, changes by 4.64%. The mixed result includes the cost of
+the new branch and changes in generated code layout; fewer split operations
+alone do not explain it.
+
+### Real C2 `2 × 32` 30 OT ABBA benchmark (`956744`)
+
+Triggered by the `4.20%` replay gain, ran one locked `A1 → B1 → B2 → A2` batch
+(no `perf`, `32 × 1` pure MPI, `block:block`, `RS 8 8 1`, `ENERGY_FORCE`, `30`
+inner OT / `6` outer SCF / `62` collocate calls):
+
+| Run | `grid_collocate_task_list` avg / max [s] | `CP2K` wall avg / max [s] | `ENERGY` [Hartree] | Abs. ΔE vs A1 [Ha] | Max abs. ΔF [Ha/bohr] | Max abs. ΔC |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `A1` | `4.050` / `4.532` | `44.411` / `44.415` | `-1147.091367848349137` | ref | ref | ref |
+| `B1` | `4.032` / `4.510` | `45.190` / `45.194` | `-1147.091367848349137` | `0.000e+00` | `1.000e-12` | `9.948e-13` |
+| `B2` | `4.034` / `4.507` | `44.589` / `44.593` | `-1147.091367848348682` | `4.547e-13` | `1.000e-11` | `1.990e-12` |
+| `A2` | `4.067` / `4.555` | `44.594` / `44.597` | `-1147.091367848349137` | `0.000e+00` | `1.000e-12` | `9.948e-13` |
+
+* **Collocate comparison**: `A` mean `4.0585 s` avg (spread `0.0170 s`) /
+  `4.5435 s` max (spread `0.0230 s`); `B` mean `4.0330 s` avg (spread `0.0020 s`) /
+  `4.5085 s` max (spread `0.0030 s`). `B − A` is **`-0.0255 s` avg (`-0.63%`)**
+  and **`-0.0350 s` max (`-0.77%`)**, with both `B` runs faster than both `A` runs.
+* **Application wall vs. noise**: `CP2K` total wall spread was `0.182 s` in `A`
+  and `0.601 s` in `B` (`B − A = +0.388 s`), dominated by cluster/MPI variance in
+  `B1` (`mp_alltoall_z11v` `+0.719 s`, `calculate_dispersion_nonloc` `+0.743 s`),
+  which is an order of magnitude larger than collocate's `26`–`35 ms` saving.
+
+### Conclusion
+
+* **Stop / do not land for C2 wall time alone**: Narrowing `rem = 1..4` grid RMWs
+  to 256-bit AVX-512VL is bitwise exact and delivers a real, repeatable kernel
+  gain (`-4.20%` in synthetic C2-mixed replay; `-25.5 ms` / `-0.63%` avg and
+  `-35.0 ms` / `-0.77%` max in real C2 `grid_collocate_task_list`), but the
+  whole-application effect (`~0.03 s` out of `~44.5 s`) is far below MPI/cluster
+  run-to-run noise (`0.18`–`0.60 s`). No further `plane_col_entry<3>` tail/split
+  follow-up is planned.
