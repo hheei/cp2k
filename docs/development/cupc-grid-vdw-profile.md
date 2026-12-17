@@ -76,7 +76,7 @@ sweeps and UKS divergence on both grid sizes.
 
 ## Hirshfeld populations
 
-**Decision: approved for a later production change.** Keep the prototype
+**Approved for a later production change.** Keep the prototype
 out of the production build during the vdW and grid investigation. Use the
 existing atomic population request to select this calculation. It needs no
 additional runtime switch. The scope is the Hirshfeld population integral;
@@ -158,3 +158,239 @@ averages 7.088 s with a 7.496 s maximum. For Z1 the corresponding pairs
 are 3.166/3.442 and 2.422/2.532 s. Compare cost-weighted block placement
 across levels before changing the reduction. Include RS↔PW transfer times
 in that comparison: a smaller per-level spread alone need not shorten SCF.
+
+## Follow-up experiments on rank placement and vdW exchange
+
+The follow-up used separate experimental libraries with the same Release
+objects as the control except for the files under test. The control reports
+`4c6e62c` in the CP2K banner. The only `src` change between that revision
+and the checkout at `73c7216` is in the Becke kernel, unused by these two
+cases. All C2 runs here use the original Hirshfeld path.
+The controls and candidates ran sequentially on a Ryzen 9 9950X with
+8 MPI ranks × 2 threads, `--bind-to core --map-by slot:PE=2`,
+`OMP_PROC_BIND=close`, `OMP_PLACES=cores` and `OPENBLAS_NUM_THREADS=1`.
+The inputs, iteration limits and accuracy settings follow the nine-case
+screen. Only the layout experiment changes `DISTRIBUTION_LAYOUT` in a copy
+of the input.
+
+### Why the grid model misses the slowest rank
+
+`task_list_methods.F` already estimates Gaussian cost from the bounding
+cube, angular momentum and fraction of the cube assigned to a task.
+`distribute_tasks` balances each distributed level and estimates how much
+work on replicated levels can compensate for the remaining imbalance.
+It reverses the rank ordering by predicted load on a subsequent level
+only when the load gap exceeds 1.05 times the available replicated cost.
+`load_balance_replicated` then moves the remaining work.
+
+In the 4 × 2 × 1 controls, levels 1 and 2 are distributed, levels 3–5
+replicated. The level 2 gap is 16.90 million cost units in C2 versus
+27.06 million available. Z1 has 13.51 versus 29.40 million. Both skip
+reordering. After redistribution the model predicts a maximum within
+0.01% of the mean in both cases.
+
+To check the relative cost of a unit, divide the sum of collocation block
+and integration times across ranks by the task list's summed model cost
+and number of calls. Exclude shared-grid initialization and reduction.
+
+| Mean ns per model unit per collocate/integrate pair | Level 1 | Level 2 | Level 3 | Level 4 | Level 5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C2 | 47.23 | 32.96 | 30.97 | 26.87 | 33.56 |
+| Z1 | 58.34 | 35.25 | 36.00 | 30.69 | 29.17 |
+
+The finest level costs 1.52 times as much per unit as level 3 in C2 and
+1.62 times as much in Z1.
+Three independent tests isolate the effects of placement and cost.
+
+- **Reorder** uses the existing opposite-load pairing for any positive gap.
+- **8 × 1 × 1** aligns the RS split axis with the PW slabs. In Z1 this
+  also makes level 3 distributed, changing the available replicated work.
+- **Weight** multiplies the finest level's predicted load by 1.5 only
+  when assigning replicated work. The rounded C2 ratio is held fixed on
+  Z1. This is a sensitivity test, not a proposed universal constant.
+
+The measured imbalance is `max / mean − 1` across ranks after summing
+their level times, including initialization and reduction. The grid
+pipeline column adds mean rank times for `calculate_rho_elec` and
+`integrate_v_rspace`. These include transfers and matrix work. The
+job column is the maximum rank `CP2K` time. These metrics have different
+scopes and should not be added together.
+
+| Case | Placement | Imbalance | Grid pipeline (s) | Job (s) |
+| --- | --- | ---: | ---: | ---: |
+| C2 | Control | 10.22% | 34.049 | 94.098 |
+| C2 | Reorder | 6.54% | 33.849 | 92.889 |
+| C2 | 8 × 1 × 1 | 16.25% | 34.179 | 93.663 |
+| C2 | Weight | 3.63% | 33.674 | 92.844 |
+| Z1 | Control | 7.45% | 18.476 | 60.254 |
+| Z1 | Reorder | 5.18% | 18.748 | 60.447 |
+| Z1 | 8 × 1 × 1 | 12.36% | 18.230 | 59.927 |
+| Z1 | Weight | 2.24% | 18.612 | 60.538 |
+
+Weighting lowers the maximum rank time and raises the mean in both cases.
+The first two columns below come from the per-level probes. The last two
+are rank means from CP2K timers inside the pipeline. `density_rs2pw`
+follows collocation and includes waiting for data from other ranks.
+
+| Control → weight (s) | Grid mean | Grid max | `density_rs2pw` | `potential_pw2rs` |
+| --- | ---: | ---: | ---: | ---: |
+| C2 | 14.645 → 14.991 | 16.141 → 15.534 | 10.322 → 9.929 | 7.852 → 7.858 |
+| Z1 | 5.446 → 5.550 | 5.851 → 5.674 | 7.074 → 7.142 | 5.478 → 5.504 |
+
+In both controls rank 5 was slowest in both collocation and integration.
+After weighting, rank 7 was slowest in integration, while collocation was
+slowest on rank 5 in C2 and rank 3 in Z1. Each phase communicates
+separately. The pipeline saved 0.375 s on C2 and cost 0.136 s more on Z1.
+In C2 the vdW timer alone varied by 0.672 s between control and weight.
+The full job difference cannot all be attributed to grid placement.
+
+Keep the current policy. For a future scheduler, measure each phase through
+its following communication, including the matrix gather after integration.
+The `8 × 1 × 1` layout illustrates why this matters. It has the largest Z1
+imbalance but the shortest measured Z1 pipeline. Each configuration ran once.
+Across all six placement comparisons the largest differences from the
+respective controls were `9.095e-13` Ha in energy and about `1e-11` Ha/bohr
+in any force component. All printed C2 population tables matched.
+
+### Single-node shared planes for nonlocal vdW
+
+The forward transform distributes X planes before a YZ FFT, then switches
+ownership to contiguous ranges of YZ frequencies for the X FFT. On one
+node both groups of owners can access a common plane array. The prototype
+uses one `MPI_Win_allocate_shared` window on a shared-memory communicator.
+It checks that the entire plan communicator is local. It stores two
+channels for every global X plane, with complex Z varying fastest. For
+each channel the stride is `round_up(ny * (nz/2 + 1), 4) + 4` complex
+doubles. Each rank uses the **global** X offset and its assigned range of
+rays, including uneven X splits on Z1.
+
+1. The plane owners transform disjoint X slabs. The ray owners transpose
+   their frequency ranges from the window into contiguous X batches for
+   the existing FFTW plans. The inverse uses the reverse ownership order.
+2. `MPI_Win_sync`, a communicator barrier and another `MPI_Win_sync`
+   separate producers from consumers, and readers from the next overwrite.
+   Each direction needs both boundaries. The local ray padding from the
+   original receive buffer must never overwrite a neighbouring rank's rays.
+3. Apply the same exchange to the paired backward UKS divergence transform.
+   Keep the two three-direction forward exchanges on their original path.
+
+For 20 channels this removes 10 forward, 10 backward and one divergence
+`Alltoallv` per vdW evaluation. The program-wide `mp_alltoall_z11v` count
+fell from 1,617 to 966 in C2 and from 573 to 342 in Z1. The following
+instrumented runs used FFTW directly on the shared planes. Exchange time
+includes all new synchronization and the remaining vdW collectives.
+
+| Case | Exchange (s) | X regions (s) | YZ regions (s) | Total vdW (s) | Job (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C2 control | 10.222 | 8.372 | 10.312 | 37.967 | 94.098 |
+| C2 shared | 2.794 | 8.941 | 12.499 | 33.153 | 89.210 |
+| Z1 control | 6.955 | 5.284 | 8.116 | 26.553 | 60.254 |
+| Z1 shared | 1.750 | 5.840 | 10.014 | 23.761 | 57.511 |
+
+X and YZ regions here include the backward UKS transform. Direct access
+eliminates explicit plane packing, but the two-channel YZ FFTW calls
+themselves rose from 3.958 to 7.764 s on C2 and from 2.649 to 5.151 s on
+Z1 (worker means). This motivates a second design that copies each complete
+plane between the window and the existing thread-local FFTW buffer.
+
+### Paired runs without additional kernel timers
+
+Use the production library as the control. Compare two versions of the
+shared exchange. **Direct** uses the window as FFTW's complex YZ buffer.
+**Buffered** uses the existing per-thread FFTW buffer and copies one
+contiguous complex plane to the window after R2C or from it before C2R.
+Both keep the same X transforms and the same synchronization. The earlier
+backward X staging experiment changed a different buffer.
+
+Run C2 in control, direct, buffered order, then Z1 in buffered, direct,
+control order. Reverse the entire six-run sequence for the second round.
+Compare each candidate against the control for the same input and round.
+Report maximum rank `CP2K` time and mean rank `calculate_dispersion_nonloc`
+time in seconds. Compute reductions from the two-run arithmetic means,
+excluding the instrumented measurements above.
+
+| Case | YZ buffer | Job 1 | Job 2 | Job reduction | vdW 1 | vdW 2 | vdW reduction |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| C2 | Control | 93.043 | 93.492 | — | 37.414 | 37.468 | — |
+| C2 | Direct | 89.125 | 88.580 | 4.73% | 33.143 | 32.365 | 12.52% |
+| C2 | Buffered | 87.735 | 87.114 | 6.26% | 31.481 | 31.004 | 16.56% |
+| Z1 | Control | 60.925 | 60.742 | — | 26.915 | 26.939 | — |
+| Z1 | Direct | 58.266 | 57.606 | 4.76% | 24.002 | 23.843 | 11.16% |
+| Z1 | Buffered | 58.324 | 58.397 | 4.07% | 24.414 | 24.575 | 9.03% |
+
+Both versions reduced job time in every pairing. In C2 the buffered
+version finished 1.390 and 1.466 s ahead of direct. In Z1 direct finished
+0.058 and 0.791 s ahead of buffered. The difference between the two Z1
+candidates is small relative to the run-to-run variation.
+
+Inspecting the two-channel sweeps separately gives a consistent direction
+in all four comparisons. Direct was faster for the forward transform.
+Buffered was faster for the backward transform. In C2 the backward saving
+of 1.721 s outweighed the 0.377 s forward penalty. The Z1 backward saving
+was only 0.203 s against a 0.591 s forward penalty. These are two-run
+means of the rank-average `vdw_r2c_fw_2ch` and `vdw_r2c_bw_2ch` timers.
+
+All twelve runs used the same input hash within each case. In the eight
+candidate/control pairs the largest absolute `FORCE_EVAL` energy difference
+was `9.095e-13` Ha. The largest force component difference over 201 atoms
+was about `1e-11` Ha/bohr. The printed OT update methods, convergence
+values and energies matched at each of the 30 C2 or 10 Z1 inner steps.
+In C2 all 31 printed tables of 57 atomic populations and spins matched,
+as did the constraint strengths. The largest difference among the 34
+higher-precision constraint values was `7e-12` electrons. Both inputs
+reached their SCF iteration limits with `IGNORE_CONVERGENCE_FAILURE`.
+
+### Direct forward and buffered backward
+
+The combined prototype writes the forward YZ transform directly into
+the window and copies the complex plane into the thread-local buffer
+before each inverse YZ transform, including UKS divergence. It uses the
+same code for both grid sizes. These four additional runs followed the
+paired experiment in C2, Z1, Z1, C2 order. The percentages compare the
+means against the two earlier controls for each case. The controls were
+not interleaved with this follow-up.
+
+| Case | YZ buffer | Job 1 | Job 2 | Job reduction | vdW 1 | vdW 2 | vdW reduction |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| C2 | Combined | 85.694 | 86.605 | 7.63% | 30.400 | 30.665 | 18.45% |
+| Z1 | Combined | 57.432 | 57.779 | 5.31% | 23.772 | 24.119 | 11.07% |
+
+Both C2 runs finished faster than either buffered run. In Z1 the direct
+and combined vdW means differed by just 0.023 s, with overlapping run
+times. Carry the combined design forward as one single-node candidate.
+There is no evidence here for a grid-size threshold or user switch.
+Compare against fresh interleaved controls when testing the implementation.
+
+Each additional run passed the same input, call count, OT history and
+population checks against both controls. The largest absolute differences
+were `4.547e-13` Ha in energy, about `1e-11` Ha/bohr in force components
+and `6e-12` electrons in the C2 constraint. These timings exclude the
+separate PW-local Hirshfeld change.
+
+### Scope of a production implementation
+
+The prototype uses one active plan and allocates the window in addition to
+the ordinary MPI buffers. The UKS forward divergence still needs those
+buffers. The sizes below include 64 bytes reserved for alignment. Summed
+process RSS can count the same shared pages multiple times.
+
+| Case | PW grid | X planes per rank | Complex stride | Window per node |
+| --- | --- | ---: | ---: | ---: |
+| C2 | 216 × 216 × 360 | 27 | 39,100 | 257.74 MiB |
+| Z1 | 270 × 270 × 450 | 33 or 34 | 61,024 | 502.82 MiB |
+
+1. Store the communicator, window, stride and common byte offset on
+   `vdw_r2c_plan_type`. Allocate once when the two-channel workspace is
+   needed and release collectively in `vdw_r2c_ws_release`. Exercise plan
+   rebuilds, concurrent plans and communicator teardown.
+2. Select the exchange collectively alongside the existing `use_2ch`
+   decision. Check locality, unified MPI window semantics, alignment and
+   memory capacity. Use checked wide arithmetic for the global size and
+   offsets. Keep `Alltoallv` for multi-node and unsupported plans and the
+   single-channel tail. This decision requires no new input or environment
+   variable.
+3. Verify that ranks owning no planes or rays still enter every collective.
+   Test odd channel counts, energy-only runs, spin-restricted inputs and
+   the original multi-node route. Repeat the comparison at 16 ranks × 1
+   thread and on a second machine before selecting a default. The timing
+   results here cover a single node and a single rank/thread layout.
