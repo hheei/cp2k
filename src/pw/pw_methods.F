@@ -3166,10 +3166,7 @@ CONTAINS
                      INTEGER                                            :: chk(3), mode_i, np
                      INTEGER(KIND=C_INT)                                :: rc
                      INTEGER(KIND=C_INT64_T)                            :: owner_nelem, rr_len, sb_len
-                     INTEGER(KIND=int_8)                                :: ochk(5)
-                     LOGICAL                                            :: do_bind, local_ok, &
-                                                                           local_owner_ok, &
-                                                                           try_owner, want_owner
+                     LOGICAL                                            :: do_bind, local_ok, want_owner
                      TYPE(C_PTR)                                        :: bw_rc_p, bw_rd_p, bw_sc_p, &
                                                                            bw_sd_p, fw_rc_p, fw_rd_p, &
                                                                            fw_sc_p, fw_sd_p, rr_ptr, &
@@ -3185,38 +3182,19 @@ CONTAINS
                      want_owner = .FALSE.
                      IF (PRESENT(allow_owner)) want_owner = allow_owner
 
-                     IF (want_owner) THEN
+                     IF (want_owner .AND. ASSOCIATED(pw_grid%para%exchange)) THEN
+                        ! A zero extent vetoes the lease collectively. The exchange checks
+                        ! for matching extents, then each rank binds its own FFT scratch.
                         owner_nelem = 0_C_INT64_T
-                        local_owner_ok = (do_bind .AND. use_half /= 0_C_INT .AND. &
-                                          yz_mode == 1_C_INT .AND. ASSOCIATED(pw_grid%para%exchange))
-                        IF (local_owner_ok) THEN
+                        IF (do_bind .AND. use_half /= 0_C_INT) THEN
                            owner_nelem = cp2k_hpc_pw_owner_nelem(plan_h, yz_mode)
-                           local_owner_ok = (owner_nelem > 0_C_INT64_T)
                         END IF
-                        ochk(1) = MERGE(1_int_8, 0_int_8, local_owner_ok)
-                        ochk(2) = MERGE(1_int_8, 0_int_8, use_half /= 0_C_INT)
-                        ochk(3) = -ochk(2)
-                        ochk(4) = INT(owner_nelem, KIND=int_8)
-                        ochk(5) = -ochk(4)
-                        CALL pw_grid%para%group%min(ochk)
-                        try_owner = (ochk(1) == 1_int_8 .AND. ochk(2) == -ochk(3) .AND. &
-                                     ochk(4) == -ochk(5) .AND. ochk(4) > 0_int_8)
-                        IF (try_owner) THEN
-                           CALL pw_exchange_acquire(pw_grid%para%exchange, INT(owner_nelem, KIND=int_8), &
-                                                    ctx%owner_buf)
-                           local_ok = .FALSE.
-                           IF (ASSOCIATED(ctx%owner_buf)) THEN
-                              IF (SIZE(ctx%owner_buf, KIND=int_8) >= INT(owner_nelem, KIND=int_8)) THEN
-                                 rc = cp2k_hpc_pw_bind_owner_buf( &
-                                      plan_h, yz_mode, C_LOC(ctx%owner_buf(1)), &
-                                      INT(SIZE(ctx%owner_buf, KIND=int_8), KIND=C_INT64_T))
-                                 IF (rc /= 0_C_INT) THEN
-                                    ctx%buf_bound = .TRUE.
-                                    local_ok = .TRUE.
-                                 END IF
-                              END IF
-                           END IF
-                           chk(1) = MERGE(1, 0, local_ok)
+                        CALL pw_exchange_acquire(pw_grid%para%exchange, INT(owner_nelem, KIND=int_8), &
+                                                 ctx%owner_buf)
+                        IF (ASSOCIATED(ctx%owner_buf)) THEN
+                           rc = cp2k_hpc_pw_bind_owner_buf(plan_h, yz_mode, C_LOC(ctx%owner_buf(1)), owner_nelem)
+                           ctx%buf_bound = (rc /= 0_C_INT)
+                           chk(1) = MERGE(1, 0, ctx%buf_bound)
                            CALL pw_grid%para%group%min(chk(1))
                            IF (chk(1) == 1) THEN
                               ctx%owner_mode = .TRUE.
@@ -3224,13 +3202,9 @@ CONTAINS
                               ok = .TRUE.
                               RETURN
                            END IF
-                           IF (ctx%buf_bound) THEN
-                              CALL cp2k_hpc_pw_release_mpi_bufs(plan_h)
-                              ctx%buf_bound = .FALSE.
-                           END IF
-                           IF (ASSOCIATED(ctx%owner_buf)) THEN
-                              CALL pw_exchange_release(pw_grid%para%exchange, ctx%owner_buf)
-                           END IF
+                           IF (ctx%buf_bound) CALL cp2k_hpc_pw_release_mpi_bufs(plan_h)
+                           ctx%buf_bound = .FALSE.
+                           CALL pw_exchange_release(pw_grid%para%exchange, ctx%owner_buf)
                         END IF
                      END IF
 

@@ -58,14 +58,10 @@ MODULE qs_dispersion_types
 
    ! Transient shared-plane view acquired per calculation from pw_exchange
    TYPE vdw_r2c_shared_planes_type
-      LOGICAL                                :: active = .FALSE.
       INTEGER(KIND=int_8)                    :: pitch = 0_int_8
-      INTEGER(KIND=int_8)                    :: nelem = 0_int_8
       TYPE(pw_exchange_type), POINTER        :: work => NULL()
       COMPLEX(KIND=dp), DIMENSION(:), &
-         CONTIGUOUS, POINTER                 :: buffer => NULL()
-      COMPLEX(KIND=C_DOUBLE_COMPLEX), &
-         DIMENSION(:), CONTIGUOUS, POINTER   :: planes => NULL()
+         CONTIGUOUS, POINTER                 :: planes => NULL()
    END TYPE vdw_r2c_shared_planes_type
 
    ! Cached FFTW3 half-Z R2C/C2R plans, ray layout, and reusable persistent workspace for non-local vdW
@@ -193,12 +189,12 @@ MODULE qs_dispersion_types
       !! Note that, during a vdW run, values of q0 found
       !! larger than q_cut will be saturated (SOLER 6-7) to
       !! q_cut
-      REAL(KIND=dp), DIMENSION(:), POINTER    :: q_mesh => NULL() !! The values of all the q points used
-      REAL(KIND=dp), DIMENSION(:, :, :), POINTER &
+      REAL(KIND=dp), DIMENSION(:), CONTIGUOUS, POINTER :: q_mesh => NULL() !! The values of all the q points used
+      REAL(KIND=dp), DIMENSION(:, :, :), CONTIGUOUS, POINTER &
          :: kernel => NULL() !! A matrix holding the Fourier transformed kernel function
       !! for each pair of q values.  The ordering is
       !! kernel(q1_value, q2_value, k_point)
-      REAL(KIND=dp), DIMENSION(:, :, :), POINTER &
+      REAL(KIND=dp), DIMENSION(:, :, :), CONTIGUOUS, POINTER &
          :: d2phi_dk2 => NULL() !! A matrix holding the second derivatives of the above
       !! kernel matrix at each of the q points.  Stored as
       !! d2phi_dk2(q1_value, q2_value, k_point)

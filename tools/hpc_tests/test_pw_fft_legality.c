@@ -268,13 +268,42 @@ static void sim_alltoallv(const sim_grid_t *g, int use_half, int dir) {
   }
 }
 
-static void test_real_case(const char *label, int grid_id, int nx, int ny,
-                           int nz, int grid_span, int spherical, int pair_full,
-                           int want_half) {
+/* All simulated ranks bind the same window. Each loop over ranks completes
+ * before the next stage, standing in for the shared-window synchronization. */
+static void *sim_acquire_owner(sim_grid_t *g) {
+  const int64_t n = cp2k_hpc_pw_owner_nelem(g->handles[0], 1);
+  if (n <= 0 || n % 4 != 0) {
+    fprintf(stderr, "FAIL: invalid shared window extent\n");
+    exit(1);
+  }
+  void *base = aligned_alloc(64, (size_t)n * sizeof(fftw_complex));
+  for (int ip = 0; ip < NP; ++ip) {
+    const int h = g->handles[ip];
+    if (!base || cp2k_hpc_pw_owner_nelem(h, 1) != n ||
+        cp2k_hpc_pw_owner_nelem(h, 2) != 0 ||
+        cp2k_hpc_pw_bind_owner_buf(h, 1, (char *)base + 16, n) ||
+        cp2k_hpc_pw_bind_owner_buf(h, 1, base, n - 1) ||
+        !cp2k_hpc_pw_bind_owner_buf(h, 1, base, n) ||
+        cp2k_hpc_pw_bind_owner_buf(h, 1, base, n)) {
+      fprintf(stderr, "FAIL: shared owner binding on rank %d\n", ip);
+      exit(1);
+    }
+  }
+  g->leased = 1;
+  return base;
+}
+
+static void test_real_transport(const char *label, int grid_id, int nx, int ny,
+                                int nz, int grid_span, int spherical,
+                                int pair_full, int want_half, int owner) {
   sim_grid_t g;
   build_sim_grid(&g, grid_id, nx, ny, nz, grid_span, spherical, pair_full,
                  want_half);
-  sim_acquire_grid(&g, g.is_half[0], 1);
+  void *window = NULL;
+  if (owner)
+    window = sim_acquire_owner(&g);
+  else
+    sim_acquire_grid(&g, g.is_half[0], 1);
   const int64_t ntot = (int64_t)nx * ny * nz;
   const double scale = 1.0 / (double)ntot;
 
@@ -312,7 +341,8 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
         (size_t)(2 * (g.ngpts[ip] > 0 ? g.ngpts[ip] : 1)), sizeof(double));
     cp2k_hpc_pw_r3d_yz_fw_pack(g.handles[ip], r_loc[ip]);
   }
-  sim_alltoallv(&g, g.is_half[0], 0);
+  if (!owner)
+    sim_alltoallv(&g, g.is_half[0], 0);
   double fw_err = 0.0;
   for (int ip = 0; ip < NP; ip++) {
     cp2k_hpc_pw_r3d_x_fw_gather(g.handles[ip], scale, pw_loc[ip]);
@@ -372,7 +402,8 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
   for (int ip = 0; ip < NP; ip++) {
     cp2k_hpc_pw_r3d_scatter_x_bw(g.handles[ip], pw_loc[ip]);
   }
-  sim_alltoallv(&g, g.is_half[0], 1);
+  if (!owner)
+    sim_alltoallv(&g, g.is_half[0], 1);
   double bw_err = 0.0;
   for (int ip = 0; ip < NP; ip++) {
     int nxl = g.x_cnt[ip];
@@ -390,8 +421,8 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
   }
 
   double bw_rel = bw_err * scale;
-  printf("[%-38s] is_half=%d | fw_err=%.3e | bw_nonherm_rel=%.3e\n", label,
-         g.is_half[0], fw_err, bw_rel);
+  printf("[%-38s] is_half=%d owner=%d | fw_err=%.3e | bw_nonherm_rel=%.3e\n",
+         label, g.is_half[0], owner, fw_err, bw_rel);
   if (fw_err > 1e-13 || bw_rel > 1e-13) {
     fprintf(stderr, "FAIL: tolerance exceeded for %s\n", label);
     exit(1);
@@ -407,6 +438,17 @@ static void test_real_case(const char *label, int grid_id, int nx, int ny,
     free(pw_loc[ip]);
   }
   free_sim_grid(&g);
+  free(window);
+}
+
+static void test_real_case(const char *label, int grid_id, int nx, int ny,
+                           int nz, int grid_span, int spherical, int pair_full,
+                           int want_half) {
+  test_real_transport(label, grid_id, nx, ny, nz, grid_span, spherical,
+                      pair_full, want_half, 0);
+  if (want_half && pair_full)
+    test_real_transport(label, grid_id, nx, ny, nz, grid_span, spherical,
+                        pair_full, want_half, 1);
 }
 
 static void test_complex_and_ray_xc(int grid_id, int nx, int ny, int nz) {
@@ -2132,6 +2174,7 @@ static void test_pw_stationary_grad0_cutoff0(void) {
 }
 
 int main(void) {
+  test_real_case("FULLSPACE empty X slabs", 101, 2, 8, 8, PW_FULLSPACE, 0, 1, 1);
   test_real_case("HALFSPACE even 16x16x18 (sph=0)", 1, 16, 16, 18, PW_HALFSPACE,
                  0, 1, 1);
   test_real_case("HALFSPACE even 16x16x18 (sph=1)", 2, 16, 16, 18, PW_HALFSPACE,

@@ -98,7 +98,6 @@ MODULE grid_api
 
    INTERFACE integrate_pgf_product
       MODULE PROCEDURE integrate_pgf_product_rs
-      MODULE PROCEDURE integrate_pgf_product_pw
       MODULE PROCEDURE integrate_pgf_product_layout
    END INTERFACE integrate_pgf_product
 
@@ -425,88 +424,6 @@ CONTAINS
    END SUBROUTINE integrate_pgf_product_rs
 
 ! **************************************************************************************************
-!> \brief low level function to compute matrix elements of primitive gaussian functions on a pw grid
-!> \param la_max ...
-!> \param zeta ...
-!> \param la_min ...
-!> \param lb_max ...
-!> \param zetb ...
-!> \param lb_min ...
-!> \param ra ...
-!> \param rab ...
-!> \param pwgrid ...
-!> \param hab ...
-!> \param pab ...
-!> \param o1 ...
-!> \param o2 ...
-!> \param radius ...
-!> \param calculate_forces ...
-!> \param force_a ...
-!> \param force_b ...
-!> \param compute_tau ...
-!> \param use_virial ...
-!> \param my_virial_a ...
-!> \param my_virial_b ...
-!> \param hdab Derivative with respect to the primitive on the left.
-!> \param hadb Derivative with respect to the primitive on the right.
-!> \param a_hdab ...
-!> \param use_subpatch ...
-!> \param subpatch_pattern ...
-! **************************************************************************************************
-   SUBROUTINE integrate_pgf_product_pw(la_max, zeta, la_min, &
-                                       lb_max, zetb, lb_min, &
-                                       ra, rab, pwgrid, &
-                                       hab, pab, o1, o2, &
-                                       radius, &
-                                       calculate_forces, force_a, force_b, &
-                                       compute_tau, &
-                                       use_virial, my_virial_a, &
-                                       my_virial_b, hdab, hadb, a_hdab, use_subpatch, subpatch_pattern)
-
-      INTEGER, INTENT(IN)                                :: la_max
-      REAL(KIND=dp), INTENT(IN)                          :: zeta
-      INTEGER, INTENT(IN)                                :: la_min, lb_max
-      REAL(KIND=dp), INTENT(IN)                          :: zetb
-      INTEGER, INTENT(IN)                                :: lb_min
-      REAL(KIND=dp), DIMENSION(3), INTENT(IN), TARGET    :: ra, rab
-      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pwgrid
-      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: hab
-      REAL(KIND=dp), DIMENSION(:, :), OPTIONAL, POINTER  :: pab
-      INTEGER, INTENT(IN)                                :: o1, o2
-      REAL(KIND=dp), INTENT(IN)                          :: radius
-      LOGICAL, INTENT(IN)                                :: calculate_forces
-      REAL(KIND=dp), DIMENSION(3), INTENT(INOUT), &
-         OPTIONAL                                        :: force_a, force_b
-      LOGICAL, INTENT(IN), OPTIONAL                      :: compute_tau, use_virial
-      REAL(KIND=dp), DIMENSION(3, 3), OPTIONAL           :: my_virial_a, my_virial_b
-      REAL(KIND=dp), DIMENSION(:, :, :), OPTIONAL, &
-         POINTER                                         :: hdab, hadb
-      REAL(KIND=dp), DIMENSION(:, :, :, :), OPTIONAL, &
-         POINTER                                         :: a_hdab
-      LOGICAL, OPTIONAL                                  :: use_subpatch
-      INTEGER, INTENT(IN), OPTIONAL                      :: subpatch_pattern
-
-      TYPE(grid_layout_type)                             :: layout
-
-      IF (radius <= 0.0_dp) RETURN
-      CALL grid_pw_layout(pwgrid, layout)
-      IF (ANY(layout%npts_local <= 0)) RETURN
-
-      CALL integrate_pgf_product_layout(la_max=la_max, zeta=zeta, la_min=la_min, &
-                                        lb_max=lb_max, zetb=zetb, lb_min=lb_min, &
-                                        ra=ra, rab=rab, layout=layout, grid_data=pwgrid%array, &
-                                        hab=hab, pab=pab, o1=o1, o2=o2, &
-                                        radius=radius, &
-                                        calculate_forces=calculate_forces, &
-                                        force_a=force_a, force_b=force_b, &
-                                        compute_tau=compute_tau, &
-                                        use_virial=use_virial, &
-                                        my_virial_a=my_virial_a, my_virial_b=my_virial_b, &
-                                        hdab=hdab, hadb=hadb, a_hdab=a_hdab, &
-                                        use_subpatch=use_subpatch, subpatch_pattern=subpatch_pattern)
-   END SUBROUTINE integrate_pgf_product_pw
-
-! **************************************************************************************************
 !> \brief low level function to compute matrix elements of primitive gaussian functions on a grid layout
 !> \param la_max ...
 !> \param zeta ...
@@ -636,7 +553,7 @@ CONTAINS
 
       ! Distributed grids without halo borders cannot use the non-wrapping ortho fast path.
       IF (border_mask == 0 .AND. &
-          ANY(layout%npts_local /= layout%npts_global .AND. layout%border_width == 0)) THEN
+          ALL(layout%border_width == 0) .AND. ANY(layout%npts_local /= layout%npts_global)) THEN
          border_mask = 63
       END IF
 

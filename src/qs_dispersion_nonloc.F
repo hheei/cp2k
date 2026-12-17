@@ -29,7 +29,6 @@ MODULE qs_dispersion_nonloc
                                               C_F_POINTER,&
                                               C_INT32_T,&
                                               C_INT64_T,&
-                                              C_INTPTR_T,&
                                               C_NULL_PTR,&
                                               C_SIZE_T
    USE bibliography,                    ONLY: Dion2004,&
@@ -2306,25 +2305,18 @@ CONTAINS
 !> \param grid plane-wave grid owning the exchange context
 !> \param para_env parallel environment for communicator consistency check
 !> \param use_2ch whether 2-channel batched execution is enabled
-!> \param sh_view transient shared-plane view (active=.FALSE. on fallback)
+!> \param sh_view transient shared-plane view (null planes on fallback)
 ! **************************************************************************************************
    SUBROUTINE vdw_r2c_shared_acquire(plan, grid, para_env, use_2ch, sh_view)
       TYPE(vdw_r2c_plan_type), INTENT(IN)                :: plan
       TYPE(pw_grid_type), INTENT(IN)                     :: grid
       TYPE(mp_para_env_type), INTENT(IN)                 :: para_env
       LOGICAL, INTENT(IN)                                :: use_2ch
-      TYPE(vdw_r2c_shared_planes_type), INTENT(INOUT)    :: sh_view
+      TYPE(vdw_r2c_shared_planes_type), INTENT(OUT)      :: sh_view
 
-      INTEGER                                            :: elig_flag, ok_flag
       INTEGER(KIND=int_8)                                :: nelem_8, nray_tot_8, nx_8, ny_8, &
                                                             nz_h_8, pitch_8
-      INTEGER(KIND=int_8), DIMENSION(1)                  :: shape_1d
       LOGICAL                                            :: eligible
-
-      NULLIFY (sh_view%work, sh_view%buffer, sh_view%planes)
-      sh_view%pitch = 0_int_8
-      sh_view%nelem = 0_int_8
-      sh_view%active = .FALSE.
 
       eligible = use_2ch .AND. plan%valid .AND. (plan%k_eff == 2) .AND. &
                  (grid%para%mode == PW_MODE_DISTRIBUTED) .AND. &
@@ -2366,33 +2358,11 @@ CONTAINS
                     (INT(plan%ray_off(plan%my_pos), KIND=int_8) + INT(plan%nray_loc, KIND=int_8) <= nray_tot_8)
       END IF
 
-      elig_flag = MERGE(1, 0, eligible)
-      CALL grid%para%group%min(elig_flag)
-      IF (elig_flag /= 1) RETURN
-
+      ! The exchange collectively rejects any zero or mismatched extent.
+      IF (.NOT. eligible) nelem_8 = 0_int_8
       sh_view%work => grid%para%exchange
-      CALL pw_exchange_acquire(sh_view%work, nelem_8, sh_view%buffer)
-
-      ok_flag = MERGE(1, 0, ASSOCIATED(sh_view%buffer))
-      IF (ok_flag == 1) THEN
-         IF (SIZE(sh_view%buffer, KIND=int_8) < nelem_8) THEN
-            ok_flag = 0
-         ELSE IF (IAND(TRANSFER(C_LOC(sh_view%buffer(1)), 0_C_INTPTR_T), 63_C_INTPTR_T) /= 0_C_INTPTR_T) THEN
-            ok_flag = 0
-         END IF
-      END IF
-      CALL grid%para%group%min(ok_flag)
-      IF (ok_flag /= 1) THEN
-         IF (ASSOCIATED(sh_view%buffer)) CALL pw_exchange_release(sh_view%work, sh_view%buffer)
-         NULLIFY (sh_view%work, sh_view%buffer, sh_view%planes)
-         RETURN
-      END IF
-
-      shape_1d(1) = nelem_8
-      CALL C_F_POINTER(C_LOC(sh_view%buffer(1)), sh_view%planes, shape_1d)
-      sh_view%pitch = pitch_8
-      sh_view%nelem = nelem_8
-      sh_view%active = .TRUE.
+      CALL pw_exchange_acquire(sh_view%work, nelem_8, sh_view%planes)
+      IF (ASSOCIATED(sh_view%planes)) sh_view%pitch = pitch_8
    END SUBROUTINE vdw_r2c_shared_acquire
 
 ! **************************************************************************************************
@@ -2402,14 +2372,9 @@ CONTAINS
    SUBROUTINE vdw_r2c_shared_release(sh_view)
       TYPE(vdw_r2c_shared_planes_type), INTENT(INOUT)    :: sh_view
 
-      NULLIFY (sh_view%planes)
-      IF (ASSOCIATED(sh_view%buffer)) THEN
-         CALL pw_exchange_release(sh_view%work, sh_view%buffer)
-      END IF
+      IF (ASSOCIATED(sh_view%planes)) CALL pw_exchange_release(sh_view%work, sh_view%planes)
       NULLIFY (sh_view%work)
       sh_view%pitch = 0_int_8
-      sh_view%nelem = 0_int_8
-      sh_view%active = .FALSE.
    END SUBROUTINE vdw_r2c_shared_release
 
 ! **************************************************************************************************
@@ -2568,7 +2533,7 @@ CONTAINS
       LOGICAL                                            :: use_shared
 
       use_shared = .FALSE.
-      IF (PRESENT(sh_view)) use_shared = sh_view%active
+      IF (PRESENT(sh_view)) use_shared = ASSOCIATED(sh_view%planes)
 
       IF (use_shared) THEN
          IF (plan%nray_loc > 0) THEN
@@ -2662,7 +2627,7 @@ CONTAINS
       END DO
 
       use_shared = .FALSE.
-      IF (PRESENT(sh_view)) use_shared = sh_view%active
+      IF (PRESENT(sh_view)) use_shared = ASSOCIATED(sh_view%planes)
       NULLIFY (planes)
       pitch_8 = 0_int_8
       IF (use_shared) THEN
@@ -2836,7 +2801,7 @@ CONTAINS
       END DO
 
       use_shared = .FALSE.
-      IF (PRESENT(sh_view)) use_shared = sh_view%active
+      IF (PRESENT(sh_view)) use_shared = ASSOCIATED(sh_view%planes)
       NULLIFY (planes)
       pitch_8 = 0_int_8
       IF (use_shared) THEN
@@ -4889,7 +4854,7 @@ CONTAINS
       n_cplane_8 = INT(nz_h, KIND=int_8)*INT(ny, KIND=int_8)
 
       use_shared = .FALSE.
-      IF (PRESENT(sh_view)) use_shared = sh_view%active
+      IF (PRESENT(sh_view)) use_shared = ASSOCIATED(sh_view%planes)
       NULLIFY (planes)
       pitch_8 = 0_int_8
       IF (use_shared) THEN

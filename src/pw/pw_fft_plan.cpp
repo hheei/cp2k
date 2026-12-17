@@ -808,8 +808,6 @@ int32_t PwPlanRegistry::ensure_plan(
   p.aux_len_full = static_cast<size_t>(
       std::max<int64_t>(static_cast<int64_t>(nx) * p.nrays_self_full, 1));
 
-  p.owner_block_off.assign(np, 0);
-  p.owner_block_len.assign(np, 0);
   p.owner_write_disp.assign(np, 0);
   p.owner_total = 0;
   p.owner_local_off = 0;
@@ -838,7 +836,8 @@ int32_t PwPlanRegistry::ensure_plan(
         x_seen[static_cast<size_t>(x)] = 1;
       }
     }
-    if (x_disjoint) {
+    if (x_disjoint &&
+        std::find(x_seen.begin(), x_seen.end(), 0) == x_seen.end()) {
       constexpr int64_t kMaxOwnerElems = INT64_MAX / 2;
       int64_t total = 0;
       bool ok = true;
@@ -862,17 +861,16 @@ int32_t PwPlanRegistry::ensure_plan(
           ok = false;
           break;
         }
-        p.owner_block_off[ip] = total;
-        p.owner_block_len[ip] = blk;
+        if (ip == my_pos) {
+          p.owner_local_off = total;
+          p.owner_local_cap = blk;
+        }
         p.owner_write_disp[ip] = (nx_loc > 0) ? (total + x0_me * ph) : total;
         total += blk;
       }
       if (ok && total > 0 &&
-          p.owner_block_len[my_pos] >=
-              static_cast<int64_t>(p.sb_len_half)) {
+          p.owner_local_cap >= static_cast<int64_t>(p.sb_len_half)) {
         p.owner_total = total;
-        p.owner_local_off = p.owner_block_off[my_pos];
-        p.owner_local_cap = p.owner_block_len[my_pos];
         p.owner_ok = true;
       }
     }

@@ -1791,7 +1791,7 @@ CONTAINS
       TYPE(ps_implicit_type), INTENT(INOUT)              :: ps_implicit_env
       TYPE(sparse_tile_runs_t), DIMENSION(:), INTENT(IN) :: tile_runs
       REAL(dp), DIMENSION(:, :), INTENT(IN)              :: QAinvxBt
-      REAL(dp), DIMENSION(:), INTENT(INOUT)              :: Bxunit_vec
+      REAL(dp), CONTIGUOUS, DIMENSION(:), INTENT(INOUT)  :: Bxunit_vec
       TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
 
       INTEGER                                            :: it, jt, n_tiles_tot

@@ -203,7 +203,7 @@ struct PwPlan {
   size_t aux_len_half = 1, aux_len_full = 1;
 
   /* Precomputed Half-Z shared owner-block layout (checked complex offsets) */
-  std::vector<int64_t> owner_block_off, owner_block_len, owner_write_disp;
+  std::vector<int64_t> owner_write_disp;
   int64_t owner_total = 0;
   int64_t owner_local_off = 0;
   int64_t owner_local_cap = 0;
