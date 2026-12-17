@@ -115,7 +115,7 @@ Combined non-overlapping `halo_pack_3d` slice temporaries (`37.00%`) plus C++
 `unpack_3d_box_dp` inside `halo_unpack_copy_3d` (`8.56%`), the `halo_*_3d`
 routines account for **81.25%** of all `__intel_avx_rep_memcpy` self cycles —
 with **54.4%** (`35,847,504,036 / 65,927,013,664`) spent in compiler-emitted
-Fortran slice temporaries rather than the C++ [`pw_ops.cpp`](../../../src/pw/pw_ops.cpp#L67-L138)
+Fortran slice temporaries rather than the C++ [`pw_ops.cpp`](../../../src/pw/pw_ops.cpp)
 copy kernels themselves. That is **6.36%** of the four ranks' pooled sampled
 user cycles, not a prediction of wall-time savings.
 

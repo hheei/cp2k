@@ -764,6 +764,47 @@ static void test_derive_and_boxes(void) {
           size_t idx = ((size_t)iz * ly + iy) * lx + ix;
           e3 = accum_abs_err(e3, ldst[idx], 2.0 * lsrc[idx]);
         }
+    /* Empty-box and NULL-pointer guards across all 4 box kernels */
+    cp2k_hpc_pack_3d_box_dp(NULL, lx, ly, 0, 0, 0, 0, 4, 4, NULL);
+    cp2k_hpc_unpack_3d_box_dp(NULL, NULL, lx, ly, 0, 0, 0, 4, 0, 4);
+    cp2k_hpc_unpack_add_3d_box_dp(NULL, NULL, lx, ly, 0, 0, 0, 4, 4, 0);
+    cp2k_hpc_copy_3d_box_dp(NULL, lx, ly, 0, 0, 0, NULL, lx, ly, 0, 0, 0, 0, 4,
+                            4);
+    /* Full-row coalesced copy_3d_box_dp across unequal Y extents (full_rows) */
+    {
+      const int c_nyd = ly + 7, c_nzd = 30;
+      double *cd2 = (double *)malloc((size_t)(lx * c_nyd * c_nzd) * sizeof(double));
+      for (int i = 0; i < lx * c_nyd * c_nzd; ++i)
+        cd2[i] = -55.0;
+      cp2k_hpc_copy_3d_box_dp(lsrc, lx, ly, 0, 4, 1, cd2, lx, c_nyd, 0, 6, 3,
+                              lx, 45, 24);
+      for (int iz = 0; iz < c_nzd; ++iz)
+        for (int iy = 0; iy < c_nyd; ++iy)
+          for (int ix = 0; ix < lx; ++ix) {
+            size_t di = ((size_t)iz * c_nyd + iy) * lx + ix;
+            int inside = (iy >= 6 && iy < 51 && iz >= 3 && iz < 27);
+            double exp_v =
+                inside ? lsrc[((size_t)(1 + iz - 3) * ly + (4 + iy - 6)) * lx +
+                              ix]
+                       : -55.0;
+            e3 = accum_abs_err(e3, cd2[di], exp_v);
+          }
+      free(cd2);
+    }
+    /* A full XY slab coalesces across Z but must preserve both borders. */
+    memset(ldst, 0, ltot * sizeof(double));
+    memset(ldst2, 0, ltot * sizeof(double));
+    cp2k_hpc_pack_3d_box_dp(lsrc, lx, ly, 0, 0, 1, lx, ly, 23, lbuf);
+    cp2k_hpc_unpack_3d_box_dp(lbuf, ldst, lx, ly, 0, 0, 3, lx, ly, 23);
+    cp2k_hpc_unpack_add_3d_box_dp(lbuf, ldst, lx, ly, 0, 0, 3, lx, ly, 23);
+    cp2k_hpc_copy_3d_box_dp(lsrc, lx, ly, 0, 0, 1, ldst2, lx, ly, 0, 0, 3,
+                            lx, ly, 23);
+    for (size_t i = 0; i < ltot; ++i) {
+      const size_t z = i / (lx * ly);
+      const double expected = z >= 3 && z < 26 ? lsrc[i - 2 * lx * ly] : 0.0;
+      e3 = accum_abs_err(e3, ldst[i], 2 * expected);
+      e3 = accum_abs_err(e3, ldst2[i], expected);
+    }
     free(lsrc);
     free(ldst);
     free(ldst2);
@@ -1202,6 +1243,17 @@ static void test_pw_axpy_and_gidx(void) {
     free(y0);
   }
 
+  /* Self-alias (x == y, beta == 0, alpha == 1) and no-op (alpha == 0, beta == 1) */
+  {
+    double yself[17];
+    for (int i = 0; i < 17; i++)
+      yself[i] = 0.25 * (double)(i + 1);
+    cp2k_hpc_pw_axpy_f64(17, 1.0, 0.0, yself, yself);
+    cp2k_hpc_pw_axpy_f64(17, 0.0, 1.0, NULL, yself);
+    for (int i = 0; i < 17; i++)
+      axpy_err = fmax(axpy_err, fabs(yself[i] - 0.25 * (double)(i + 1)));
+  }
+
   /* Indirect c1d gidx gather (mode=0) and scatter (mode=1) */
   const int64_t ng_list[] = {0, 1, 17, 197, 4500};
   const double g_alphas[] = {0.0, 1.0, -1.75};
@@ -1219,10 +1271,12 @@ static void test_pw_axpy_and_gidx(void) {
       src[2 * i + 1] = cos(0.21 * (double)i - 0.2);
     }
     for (int64_t i = 0; i < ng; i++) {
-      /* Unique 1-based Fortran indices (stride 2 + offset, safe for OMP
-       * scatter) */
-      gidx[i] = (int32_t)(2 * i + 5);
+      /* Non-monotone unique 1-based Fortran indices (permutes odd/even pairs) */
+      const int64_t pi = (i ^ 1) < ng ? (i ^ 1) : i;
+      gidx[i] = (int32_t)(2 * pi + 5);
     }
+    cp2k_hpc_pw_axpy_c1d_gidx(0, 1.0, 0, NULL, NULL, NULL);
+    cp2k_hpc_pw_axpy_c1d_gidx(ng, 0.0, 1, NULL, NULL, NULL);
     for (int mode = 0; mode <= 1; mode++) {
       for (size_t ia = 0; ia < 3; ia++) {
         const double alpha = g_alphas[ia];

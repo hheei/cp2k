@@ -1,6 +1,6 @@
 # `cp2k::pw::pack_3d_box_dp` via `halo_pack_3d`: X vs. Y Axis Split
 
-* **Subject**: [`cp2k::pw::pack_3d_box_dp`](../../../src/pw/pw_ops.cpp#L67-L102) reached through [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1227-L1253) from [`transfer_rs2pw_distributed`](../../../src/pw/realspace_grid_types.F#L1552-L1574) and [`transfer_pw2rs_distributed`](../../../src/pw/realspace_grid_types.F#L2324-L2332).
+* **Subject**: [`cp2k::pw::pack_3d_box_dp`](../../../src/pw/pw_ops.cpp) reached through [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1227-L1253) from [`transfer_rs2pw_distributed`](../../../src/pw/realspace_grid_types.F#L1552-L1574) and [`transfer_pw2rs_distributed`](../../../src/pw/realspace_grid_types.F#L2324-L2332).
 
 **Y takes 67.48% of halo packing time despite only 4.19% of the row/plane
 copy operations.** In C2 (`2×32`, RS `8×8×1`), X takes 1.73 times longer
@@ -19,7 +19,7 @@ Explicit exclusions for this denominator (`12,681,484,649` cycles = `100.00%`):
 
 ## LBR + `objdump` Branch Attribution (`RES_NEW`, `316d199b...`)
 
-In `RES_NEW`, outer `brstack` callers (`0x55ad103`/`0x55ae061` in `transfer_rs2pw_distributed_`; `0x55bb621`/`0x55bbd06` in `transfer_pw2rs_distributed_`) sit outside the `DO idir` loops' inner `halo_pack_3d` wrapper (`0x55bf7b0..0x55bf933`, callsite `0x55bf91f`), so outer callsite addresses alone mix `idir=1` and `idir=2`. Instead, [`pack_3d_box_dp`](../../../src/pw/pw_ops.cpp#L74-L101) branches cleanly at ELF `0x5ce4f8c`:
+In `RES_NEW`, outer `brstack` callers (`0x55ad103`/`0x55ae061` in `transfer_rs2pw_distributed_`; `0x55bb621`/`0x55bbd06` in `transfer_pw2rs_distributed_`) sit outside the `DO idir` loops' inner `halo_pack_3d` wrapper (`0x55bf7b0..0x55bf933`, callsite `0x55bf91f`), so outer callsite addresses alone mix `idir=1` and `idir=2`. Instead, the profiled `pack_3d_box_dp` branches cleanly at ELF `0x5ce4f8c`:
 
 ```asm
 5ce4f4d: cmp r9d, r14d          # bx == nx_s ?

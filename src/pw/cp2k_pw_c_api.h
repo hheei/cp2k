@@ -133,7 +133,8 @@ void cp2k_hpc_pw_ray_x_fw_derive_accum_rks(int32_t handle, int32_t dir0,
 void cp2k_hpc_pw_ray_x_bw_from_store_rks(int32_t handle);
 void cp2k_hpc_pw_r3d_yz_bw_unpack_add(int32_t handle, double *r3d);
 
-/* Fast single-pass AXPY (y = beta*y + alpha*x) & prefetched gidx c1d AXPY */
+/* Real AXPY (y = beta*y + alpha*x) and indexed complex AXPY.
+ * gidx is one-based. Mode 0 gathers; mode 1 scatters to unique indices. */
 void cp2k_hpc_pw_axpy_f64(int64_t n, double alpha, double beta,
                            const double *x, double *y);
 void cp2k_hpc_pw_axpy_c1d_gidx(int64_t ng, double alpha, int32_t mode,

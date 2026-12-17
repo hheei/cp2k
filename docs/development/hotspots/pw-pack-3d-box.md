@@ -1,6 +1,8 @@
 # `cp2k::pw::pack_3d_box_dp` and `cp2k::pw::unpack_3d_box_dp`
 
-* **Subject**: [`cp2k::pw::pack_3d_box_dp`](../../../src/pw/pw_ops.cpp#L67-L102) and [`cp2k::pw::unpack_3d_box_dp`](../../../src/pw/pw_ops.cpp#L104-L138) called through [`src/pw/pw_c_api.cpp`](../../../src/pw/pw_c_api.cpp#L435-L446) from [`src/pw/realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F).
+[`pack_3d_box_dp` and `unpack_3d_box_dp`](../../../src/pw/pw_ops.cpp#L97-L109)
+share the same transfer loop. [`realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F)
+calls them through the [C ABI](../../../src/pw/pw_c_api.cpp#L435-L446).
 
 **Keep the C++ kernels.** In [C2-64](README.md#capture-c2-64), these two
 functions account for 30.03% of `__intel_avx_rep_memcpy` self cycles. Within
@@ -12,7 +14,7 @@ contiguous MPI buffers. The same logical transfers existed in `67b5da8` and
 
 ## Caller Partition in C2-64 (`fefa3a3`, LBR Attribution)
 
-Every `__intel_avx_rep_memcpy` self sample in `pack_3d_box_dp` and `unpack_3d_box_dp` across ranks 0, 31, 32, and 63 resolves via `brstack` to explicit `std::memcpy` call sites ([`pw_ops.cpp`](../../../src/pw/pw_ops.cpp#L75-L135)) entering `__intel_avx_rep_memcpy@plt` (`0x62f9200` in `libcp2k.so.2026.2.1`) -> `__intel_avx_rep_memcpy` (`0x331ea0..0x333665` in `cp2k.psmp`).
+Every `__intel_avx_rep_memcpy` self sample in `pack_3d_box_dp` and `unpack_3d_box_dp` across ranks 0, 31, 32, and 63 resolves via `brstack` to explicit `std::memcpy` call sites in `fefa3a3:src/pw/pw_ops.cpp` entering `__intel_avx_rep_memcpy@plt` (`0x62f9200` in `libcp2k.so.2026.2.1`) -> `__intel_avx_rep_memcpy` (`0x331ea0..0x333665` in `cp2k.psmp`).
 
 | Kernel (`pw_ops.cpp`) | Fortran caller (links to fixed source) | Outer routine | Samples | Self cycles | Share of `memcpy` | Copy mechanism & MPI / grid consumer |
 | --- | --- | --- | ---: | ---: | ---: | --- |
@@ -32,11 +34,11 @@ Three distinct mechanisms sit outside these two C++ functions and must not be co
 
 ---
 
-## Proof of Explicit `std::memcpy` vs. OpenMP Outlining and Compiler Temps
+## Explicit copies and OpenMP outlining in `fefa3a3`
 
-* **C++ source (`pw_ops.cpp`)**: Both [`pack_3d_box_dp`](../../../src/pw/pw_ops.cpp#L67-L102) and [`unpack_3d_box_dp`](../../../src/pw/pw_ops.cpp#L104-L138) contain only 3 explicit `std::memcpy` paths each: contiguous whole-box (`bx == nx && by == ny`), plane-wise (`bx == nx`), and row-wise (`for (iy) std::memcpy(..., bx * 8)`). Neither allocates C++ buffers nor uses implicit `std::copy` loops.
+* The profiled pack and unpack routines each copied a contiguous box, plane or row with `std::memcpy`. Neither allocated an intermediate C++ buffer.
 * **Why `halo_*_3d` hits `.extracted` / `libiomp5` while `pack_3d_box` / `unpack_3d_box` stay in base**:
-  * [`for_iz_slices`](../../../src/pw/pw_ops.cpp#L57-L65) checks `if (!in_omp_parallel() && box_pts >= 65536 && bz >= 4)` where `in_omp_parallel()` is `omp_in_parallel() != 0` ([`:24-30`](../../../src/pw/pw_ops.cpp#L24-L30)).
+  * The old `for_iz_slices` helper checked `!omp_in_parallel() && box_pts >= 65536 && bz >= 4` without checking the thread count.
   * Under C2-64 (`OMP_NUM_THREADS=1`), OpenMP `!$OMP PARALLEL` in `halo_*_3d` is an inactive (1-thread) team, so `omp_in_parallel()` returns `0`. Because C2 Grid-1 halo boxes have `box_pts >= 65536` (`bz = 360 >= 4`), `for_iz_slices` invokes `cp2k::hpc::parallel_range` ([`cp2k_hpc_runtime.hpp:109-128`](../../../src/common/cp2k_hpc_runtime.hpp#L109-L128)), entering `libiomp5.so` and ICX's outlined lambda clones (`.extracted` `1` `std::memcpy` call site at `+0xfc`; `.extracted.17` / `.extracted.30` `4` unrolled `std::memcpy` call sites).
   * By contrast, C2 RS<->PW MPI task boxes intersect `8x8x1` RS tiles with `64x1` PW slabs (`box_pts < 65536`, see derivation below), so `for_iz_slices` executes `fn(0, bz)` in the base function directly.
 
@@ -124,7 +126,7 @@ another packed cell: the second exchange carries a combined value.
   * Note `n_shifts = 2` sends directly to rank `±2` via `cart_shift(rs, idir, ±2)` (not relayed via `±1`), accounting for `20.08%` of halo doubles (`87.93M` pack) but `50.00%` of `std::memcpy` calls (`3.41M` pack).
 * **Logical cells, bytes, and calls vs. sampled `3.49%` cycles**:
   * `pack : unpack_copy` is `2 : 1` in boxes (`2,032 : 1,016`), doubles (`437.9M : 219.0M`), and `std::memcpy` calls (`6.83M : 3.41M`), matching the `RES_NEW` sample ratio `4,157 : 1,928 = 2.16 : 1` (`42.05% : 18.70%` of `memcpy` cycles).
-  * By axis, `idir = 2` moves **`78.17%`** of packed doubles (`342.3M`) with **`4.19%`** of source-level `std::memcpy` calls (`286,400`, `1,360–18,360 B`/call), whereas `idir = 1` moves **`21.83%`** of packed doubles (`95.6M`) with **`95.81%`** of those calls (`6,542,400`, `16–216 B`/call). Only boxes with `box_pts >= 65536` (`L1 idir=1,2 ns=1` and `L2 idir=2`) trigger `for_iz_slices` OpenMP outlining under `OMP=1`; smaller boxes (`L1 idir=1,2 ns=2` and `L2 idir=1`) stay in base `pack/unpack_3d_box_dp`. Neither call counts nor bytes alone determine elapsed time.
+  * By axis, `idir = 2` moves **`78.17%`** of packed doubles (`342.3M`) with **`4.19%`** of source-level `std::memcpy` calls (`286,400`, `1,360–18,360 B`/call), whereas `idir = 1` moves **`21.83%`** of packed doubles (`95.6M`) with **`95.81%`** of those calls (`6,542,400`, `16–216 B`/call). Neither call counts nor bytes alone determine [elapsed time by axis](pw-halo-pack-axis.md).
 
 ### Judgement on Eliminating Duplicate Data Movement
 
@@ -137,9 +139,49 @@ another packed cell: the second exchange carries a combined value.
    strided and RS→PW receives must accumulate. Even for Y, the measured
    reduction in the PW→RS timer did not establish a whole-job benefit.
 
-Separately, `for_iz_slices` OpenMP re-entry at `OMP_NUM_THREADS=1` (`omp_in_parallel() == 0`) accounts for `libiomp5` `.extracted*` dispatch on `box_pts >= 65536` boxes, which adds threading overhead rather than extra copied bytes.
-
 ```sh
 # Deterministic 5-level C2 halo volume, memcpy call count, and 64-rank FP sum-order verification
 python3 tmp/phase2c/affinity/halo-quant/quantify_c2_halo.py
 ```
+
+---
+
+## Current C++ implementation and local checks
+
+[`transfer_box`](../../../src/pw/pw_ops.cpp#L60-L93) handles pack, unpack,
+unpack-add and direct copy. Both layouts must be contiguous along a dimension
+before it can be merged. Each run uses `std::memcpy` for copies or
+`std::transform` for addition. Large boxes only start an OpenMP team outside
+an active region and when more than one thread is available.
+
+Standalone GCC (`-O3 -march=native -mtune=native -funroll-loops -fopenmp -fno-math-errno`) microbenchmarks vs `7db6057` on the local host (`OMP=1` pinned core 4; `OMP=2,4` pinned cores 4–7; artifacts in `tmp/cpp-slim/h2/`):
+
+* **Keep `full_rows` and `full_planes` coalescing**:
+  * Disabling `full_rows` (`bx == from.nx && bx == to.nx`) regressed `pack_3d_box_dp` by **+12.1%** on `85×27×360` (`94.6 -> 106.0 us`) and **+8.2%** on `85×2×360` (`6.66 -> 7.20 us`).
+  * Disabling `full_planes` (`by == from.ny && by == to.ny`) regressed small/medium contiguous boxes (`16×16×16` `244.8 -> 374.9 ns`, `1.53x` slower; `68×52×23` `6.98 -> 7.23 us` at `OMP=1`, `1.67 -> 1.73 us` at `OMP=4`).
+    The largest synthetic full box (`85×85×360`) favored per-plane copies
+    instead: 420 vs 463 µs at 1T and 261 vs 326 µs at 4T. The C2 halo
+    boxes above span only part of X or Y, so they do not take this branch.
+* **Keep `omp_get_max_threads() > 1 && !omp_in_parallel()` guard in `transfer_box`**:
+  * In [`realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F#L1732-L2124), `halo_*_3d`, `pack_3d_box`, and `copy_3d_box` enter OpenMP beforehand, whereas `unpack_3d_box` runs serially inside the `mp_waitany` loop (`!omp_in_parallel()` is true).
+  * At `OMP=1`, `omp_get_max_threads() > 1` skips `__kmpc_fork_call`/`GOMP_parallel` (`ratio ~1.00` vs no-OMP). At `OMP=2` and `OMP=4`, removing OpenMP regressed `unpack_3d_box_dp` (`59×47×24`, `36×9×480`, `72×18×480`, `85×27×360`) by **1.71x–2.38x** (`OMP=2`) and **3.08x–3.91x** (`OMP=4`).
+* **Indexed AXPY**: [`pw_axpy_c1d_gidx`](../../../src/pw/pw_ops.cpp#L153-L173)
+  uses one gather/scatter loop without software prefetch. Selecting `std::identity`
+  outside the loop for `alpha == 1` avoids unconditional multiplication.
+  Always multiplying cost 16.3–25.0% across eight cases. A handwritten
+  identity gave time ratios of 0.993–1.005 versus `std::identity`.
+* **Unpack-add**: at 1T the ratios for `std::transform` versus a handwritten
+  addition loop were 1.026, 0.988, 0.837, 0.981 and 0.994 for `27×27`,
+  `85×27`, `2×27`, `85×2` and `85×85` over 360 planes respectively
+  (`tmp/cpp-slim/final-uadd.log`). Keep the standard algorithm.
+* **Final comparison with `7db6057`** (`tmp/cpp-slim/final-bench.log`):
+  `OMP_NUM_THREADS=1 taskset -c 4`, 16 samples per build, alternating ABBA.
+  Ratios of upper medians (new/old) were 0.953–0.997 for four pack shapes,
+  0.603–0.787 for block-ordered indices and 0.827–1.004 for shuffled
+  indices (100,000 complex values, gather/scatter, `alpha = 1, -1.75`).
+  These are local microbenchmarks, not C2 wall times.
+* [`test_pw_fft_legality.c`](../../../tools/hpc_tests/test_pw_fft_legality.c)
+  covers empty boxes, full XY slabs with nonzero Z origins, unequal Y strides,
+  self-copy and non-monotone one-based indices. At one and two OpenMP
+  threads the maximum error was zero for box transfers and `4.441e-16`
+  for both AXPY tests.
