@@ -76,6 +76,12 @@ sweeps and UKS divergence on both grid sizes.
 
 ## Hirshfeld populations
 
+**Decision: approved for a later production change.** Keep the prototype
+out of the production build during the vdW and grid investigation. Use the
+existing atomic population request to select this calculation. It needs no
+additional runtime switch. The scope is the Hirshfeld population integral;
+retain the constraint weight and force paths and their existing quadrature.
+
 In C2, `cdft_hirshfeld_integrate_atoms` runs 62 times (31 densities ×
 two spins). Of 3.856 s mean rank time, `transfer_pw2rs` accounts for
 3.252 s, normalization and PW buffer checkout for 0.454 s, and task
