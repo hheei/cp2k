@@ -1691,10 +1691,10 @@ inline void vdw_x_fft_bw_chunk(int nx, int pitch_loc, int r0, int nb,
 }
 
 inline void vdw_x_fft_fw_chunk_contig(
-    int nx, int pitch_loc, int r0, int nb, int kc, int k_ch, void *plan,
+    int nx, int64_t pitch_loc, int r0, int nb, int kc, int k_ch, void *plan,
     const double *__restrict__ sbuf_h, double *__restrict__ g_2d,
     double *__restrict__ scratch_a) noexcept {
-  if (nx <= 0 || nb <= 0 || kc <= 0 || k_ch < 0 || k_ch >= kc)
+  if (nx <= 0 || nb <= 0 || pitch_loc <= 0 || kc <= 0 || k_ch < 0 || k_ch >= kc)
     return;
   double *g_chunk =
       g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
@@ -1708,8 +1708,7 @@ inline void vdw_x_fft_fw_chunk_contig(
                    2U;
   cp2k::pw::pw_transpose_c128_2d(
       static_cast<int64_t>(nb), static_cast<int64_t>(nx), src,
-      static_cast<int64_t>(kc) * static_cast<int64_t>(pitch_loc), dst,
-      static_cast<int64_t>(nx));
+      static_cast<int64_t>(kc) * pitch_loc, dst, static_cast<int64_t>(nx));
   fftw_execute_dft(static_cast<fftw_plan>(plan),
                    reinterpret_cast<fftw_complex *>(dst),
                    reinterpret_cast<fftw_complex *>(dst));
@@ -1721,10 +1720,11 @@ inline void vdw_x_fft_fw_chunk_contig(
 }
 
 inline void vdw_x_fft_bw_chunk_contig(
-    int nx, int nray_loc, int pitch_loc, int r0, int nb, int kc, int k_ch,
-    void *plan, const double *__restrict__ g_2d, double *__restrict__ sbuf_h,
-    double *__restrict__ scratch_a, double *__restrict__ scratch_b) noexcept {
-  if (nx <= 0 || nb <= 0 || kc <= 0 || k_ch < 0 || k_ch >= kc)
+    int nx, int nray_loc, int64_t pitch_loc, int r0, int nb, int kc, int k_ch,
+    bool zero_pad, void *plan, const double *__restrict__ g_2d,
+    double *__restrict__ sbuf_h, double *__restrict__ scratch_a,
+    double *__restrict__ scratch_b) noexcept {
+  if (nx <= 0 || nb <= 0 || pitch_loc <= 0 || kc <= 0 || k_ch < 0 || k_ch >= kc)
     return;
   const double *g_chunk =
       g_2d + static_cast<size_t>(r0) * static_cast<size_t>(nx) * 2U;
@@ -1743,8 +1743,7 @@ inline void vdw_x_fft_bw_chunk_contig(
   fftw_execute_dft(static_cast<fftw_plan>(plan),
                    reinterpret_cast<fftw_complex *>(const_cast<double *>(in_ptr)),
                    reinterpret_cast<fftw_complex *>(scratch_a));
-  const int64_t sld_c =
-      static_cast<int64_t>(kc) * static_cast<int64_t>(pitch_loc);
+  const int64_t sld_c = static_cast<int64_t>(kc) * pitch_loc;
   double *dst =
       sbuf_h + (static_cast<size_t>(k_ch) * static_cast<size_t>(pitch_loc) +
                 static_cast<size_t>(r0)) *
@@ -1752,9 +1751,11 @@ inline void vdw_x_fft_bw_chunk_contig(
   cp2k::pw::pw_transpose_c128_2d(
       static_cast<int64_t>(nx), static_cast<int64_t>(nb), scratch_a,
       static_cast<int64_t>(nx), dst, sld_c);
-  if (r0 + nb == nray_loc && pitch_loc > nray_loc) {
+  if (zero_pad && r0 + nb == nray_loc &&
+      pitch_loc > static_cast<int64_t>(nray_loc)) {
     const size_t pad_bytes =
-        static_cast<size_t>(pitch_loc - nray_loc) * 2U * sizeof(double);
+        static_cast<size_t>(pitch_loc - static_cast<int64_t>(nray_loc)) * 2U *
+        sizeof(double);
     double *dst_pad =
         sbuf_h + (static_cast<size_t>(k_ch) * static_cast<size_t>(pitch_loc) +
                   static_cast<size_t>(nray_loc)) *

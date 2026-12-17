@@ -112,13 +112,14 @@ void cp2k_vdw_x_fft_bw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,
                              const double *g_2d, double *sbuf_h,
                              double *scratch_a, double *scratch_b);
 
-void cp2k_vdw_x_fft_fw_chunk_contig(int nx, int pitch_loc, int r0, int nb,
+void cp2k_vdw_x_fft_fw_chunk_contig(int nx, int64_t pitch_loc, int r0, int nb,
                                     int kc, int k_ch, void *plan,
                                     const double *sbuf_h, double *g_2d,
                                     double *scratch_a);
 
-void cp2k_vdw_x_fft_bw_chunk_contig(int nx, int nray_loc, int pitch_loc, int r0,
-                                    int nb, int kc, int k_ch, void *plan,
+void cp2k_vdw_x_fft_bw_chunk_contig(int nx, int nray_loc, int64_t pitch_loc,
+                                    int r0, int nb, int kc, int k_ch,
+                                    int zero_pad, void *plan,
                                     const double *g_2d, double *sbuf_h,
                                     double *scratch_a, double *scratch_b);
 #endif

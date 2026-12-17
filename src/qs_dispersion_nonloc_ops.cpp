@@ -278,7 +278,7 @@ void cp2k_vdw_x_fft_bw_chunk(int nx, int pitch_loc, int r0, int nb, void *plan,
                                 scratch_a, scratch_b);
 }
 
-void cp2k_vdw_x_fft_fw_chunk_contig(int nx, int pitch_loc, int r0, int nb,
+void cp2k_vdw_x_fft_fw_chunk_contig(int nx, int64_t pitch_loc, int r0, int nb,
                                     int kc, int k_ch, void *plan,
                                     const double *sbuf_h, double *g_2d,
                                     double *scratch_a) {
@@ -286,13 +286,14 @@ void cp2k_vdw_x_fft_fw_chunk_contig(int nx, int pitch_loc, int r0, int nb,
                                        sbuf_h, g_2d, scratch_a);
 }
 
-void cp2k_vdw_x_fft_bw_chunk_contig(int nx, int nray_loc, int pitch_loc, int r0,
-                                    int nb, int kc, int k_ch, void *plan,
+void cp2k_vdw_x_fft_bw_chunk_contig(int nx, int nray_loc, int64_t pitch_loc,
+                                    int r0, int nb, int kc, int k_ch,
+                                    int zero_pad, void *plan,
                                     const double *g_2d, double *sbuf_h,
                                     double *scratch_a, double *scratch_b) {
   cp2k::vdw::vdw_x_fft_bw_chunk_contig(nx, nray_loc, pitch_loc, r0, nb, kc,
-                                       k_ch, plan, g_2d, sbuf_h, scratch_a,
-                                       scratch_b);
+                                       k_ch, (zero_pad != 0), plan, g_2d,
+                                       sbuf_h, scratch_a, scratch_b);
 }
 #endif
 

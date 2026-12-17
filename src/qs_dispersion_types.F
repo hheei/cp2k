@@ -25,8 +25,10 @@ MODULE qs_dispersion_types
    USE kinds,                           ONLY: default_path_length,&
                                               default_string_length,&
                                               dp,&
-                                              int_4
+                                              int_4,&
+                                              int_8
    USE message_passing,                 ONLY: mp_comm_type
+   USE pw_exchange,                     ONLY: pw_exchange_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type,&
                                               release_neighbor_list_sets
 #include "./base/base_uses.f90"
@@ -53,6 +55,18 @@ MODULE qs_dispersion_types
       COMPLEX(KIND=C_DOUBLE_COMPLEX), DIMENSION(:), CONTIGUOUS, &
          POINTER                                                   :: x_tmp_b => NULL()
    END TYPE r2c_plane_buf_type
+
+   ! Transient shared-plane view acquired per calculation from pw_exchange
+   TYPE vdw_r2c_shared_planes_type
+      LOGICAL                                :: active = .FALSE.
+      INTEGER(KIND=int_8)                    :: pitch = 0_int_8
+      INTEGER(KIND=int_8)                    :: nelem = 0_int_8
+      TYPE(pw_exchange_type), POINTER        :: work => NULL()
+      COMPLEX(KIND=dp), DIMENSION(:), &
+         CONTIGUOUS, POINTER                 :: buffer => NULL()
+      COMPLEX(KIND=C_DOUBLE_COMPLEX), &
+         DIMENSION(:), CONTIGUOUS, POINTER   :: planes => NULL()
+   END TYPE vdw_r2c_shared_planes_type
 
    ! Cached FFTW3 half-Z R2C/C2R plans, ray layout, and reusable persistent workspace for non-local vdW
    TYPE vdw_r2c_plan_type
@@ -213,7 +227,8 @@ MODULE qs_dispersion_types
 
 ! **************************************************************************************************
 
-   PUBLIC :: qs_atom_dispersion_type, qs_dispersion_type, r2c_plane_buf_type, vdw_r2c_plan_type
+   PUBLIC :: qs_atom_dispersion_type, qs_dispersion_type, r2c_plane_buf_type, vdw_r2c_plan_type, &
+             vdw_r2c_shared_planes_type
    PUBLIC :: dftd2_pp, dftd3_pp, dftd4_pp
    PUBLIC :: qs_dispersion_release, vdw_r2c_plan_release, vdw_r2c_ws_release
 

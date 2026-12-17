@@ -798,11 +798,11 @@ void test_div_hpot_and_bw_pad() {
   fftw_plan pls[2] = {p_b16, p_rem};
   for (int ic = 0; ic < 2; ic++) {
     cp2k_vdw_x_fft_bw_chunk_contig(
-        nx, nray_loc, pitch_loc, r0s[ic], nbs[ic], kc, 0, pls[ic],
+        nx, nray_loc, pitch_loc, r0s[ic], nbs[ic], kc, 0, 1, pls[ic],
         reinterpret_cast<const double *>(g0), reinterpret_cast<double *>(sbuf),
         reinterpret_cast<double *>(sc_a), reinterpret_cast<double *>(sc_b));
     cp2k_vdw_x_fft_bw_chunk_contig(
-        nx, nray_loc, pitch_loc, r0s[ic], nbs[ic], kc, 1, pls[ic],
+        nx, nray_loc, pitch_loc, r0s[ic], nbs[ic], kc, 1, 1, pls[ic],
         reinterpret_cast<const double *>(g1), reinterpret_cast<double *>(sbuf),
         reinterpret_cast<double *>(sc_a), reinterpret_cast<double *>(sc_b));
   }
@@ -1260,12 +1260,12 @@ void test_w3_2a2_transpose_and_2ch() {
         reinterpret_cast<const double *>(sbuf), reinterpret_cast<double *>(g1),
         reinterpret_cast<double *>(sc_a));
     cp2k_vdw_x_fft_bw_chunk_contig(
-        nx_tot, nray_loc, pitch_loc, r0, nb, 2, 0, p_bw,
+        nx_tot, nray_loc, pitch_loc, r0, nb, 2, 0, 1, p_bw,
         reinterpret_cast<const double *>(g0),
         reinterpret_cast<double *>(sbuf_out),
         reinterpret_cast<double *>(sc_a), reinterpret_cast<double *>(sc_b));
     cp2k_vdw_x_fft_bw_chunk_contig(
-        nx_tot, nray_loc, pitch_loc, r0, nb, 2, 1, p_bw,
+        nx_tot, nray_loc, pitch_loc, r0, nb, 2, 1, 1, p_bw,
         reinterpret_cast<const double *>(g1),
         reinterpret_cast<double *>(sbuf_out),
         reinterpret_cast<double *>(sc_a), reinterpret_cast<double *>(sc_b));
@@ -1822,7 +1822,7 @@ void test_vdw_auto2ch_and_cancellation() {
       }
       for (int k = 0; k < kc; ++k) {
         cp2k_vdw_x_fft_bw_chunk_contig(
-            nx_tot, nray_loc, pitch_loc, r0, nb, kc, k, p_bw,
+            nx_tot, nray_loc, pitch_loc, r0, nb, kc, k, 1, p_bw,
             reinterpret_cast<const double *>(gs[k]),
             reinterpret_cast<double *>(sbuf_out.data()),
             reinterpret_cast<double *>(sc_a), reinterpret_cast<double *>(sc_b));
@@ -1852,6 +1852,109 @@ void test_vdw_auto2ch_and_cancellation() {
       for (int k = 0; k < kc; ++k)
         fftw_free(gs[k]);
     }
+  }
+
+  // 3. Shared-plane layout (zero_pad = 0) with neighbor canary rays & 64-bit pitch
+  {
+    const int nx = 37, nray_tot = 49, ray_off_self = 7, nray_loc = 19;
+    const int64_t pitch = ((static_cast<int64_t>(nray_tot) + 3) / 4) * 4 + 4;
+    const int kc = 2;
+    const size_t plane_elems =
+        static_cast<size_t>(kc) * static_cast<size_t>(nx) *
+        static_cast<size_t>(pitch);
+    cdbl *planes = static_cast<cdbl *>(fftw_malloc(plane_elems * sizeof(cdbl)));
+    if (!planes)
+      fail("fftw_malloc failed for shared-plane legality test");
+    for (int ix = 0; ix < nx; ++ix) {
+      for (int k = 0; k < kc; ++k) {
+        const size_t base =
+            (static_cast<size_t>(ix) * kc + k) * static_cast<size_t>(pitch);
+        for (int64_t g = 0; g < pitch; ++g) {
+          planes[base + g] = cdbl(1000.0 + 0.1 * static_cast<double>(g),
+                                  -500.0 - 0.05 * static_cast<double>(ix));
+        }
+        for (int r = 0; r < nray_loc; ++r) {
+          const int g = ray_off_self + r;
+          planes[base + g] =
+              cdbl(std::sin(0.09 * ix + 0.17 * g + k),
+                   std::cos(0.11 * ix - 0.13 * g + 0.3 * k));
+        }
+      }
+    }
+    std::vector<cdbl> planes_orig(planes, planes + plane_elems);
+    cdbl *g0 = static_cast<cdbl *>(
+        fftw_malloc(static_cast<size_t>(nray_loc) * nx * sizeof(cdbl)));
+    cdbl *g1 = static_cast<cdbl *>(
+        fftw_malloc(static_cast<size_t>(nray_loc) * nx * sizeof(cdbl)));
+    cdbl *sc_a = static_cast<cdbl *>(fftw_malloc(16U * nx * sizeof(cdbl)));
+    cdbl *sc_b = static_cast<cdbl *>(fftw_malloc(16U * nx * sizeof(cdbl)));
+    int n_arr[1] = {nx};
+    fftw_plan p_fw16 = fftw_plan_many_dft(
+        1, n_arr, 16, reinterpret_cast<fftw_complex *>(sc_a), nullptr, 1, nx,
+        reinterpret_cast<fftw_complex *>(sc_a), nullptr, 1, nx, FFTW_FORWARD,
+        FFTW_ESTIMATE);
+    fftw_plan p_fwrem = fftw_plan_many_dft(
+        1, n_arr, nray_loc - 16, reinterpret_cast<fftw_complex *>(sc_a),
+        nullptr, 1, nx, reinterpret_cast<fftw_complex *>(sc_a), nullptr, 1, nx,
+        FFTW_FORWARD, FFTW_ESTIMATE);
+    fftw_plan p_bw16 = fftw_plan_many_dft(
+        1, n_arr, 16, reinterpret_cast<fftw_complex *>(sc_b), nullptr, 1, nx,
+        reinterpret_cast<fftw_complex *>(sc_a), nullptr, 1, nx, FFTW_BACKWARD,
+        FFTW_ESTIMATE);
+    fftw_plan p_bwrem = fftw_plan_many_dft(
+        1, n_arr, nray_loc - 16, reinterpret_cast<fftw_complex *>(sc_b),
+        nullptr, 1, nx, reinterpret_cast<fftw_complex *>(sc_a), nullptr, 1, nx,
+        FFTW_BACKWARD, FFTW_ESTIMATE);
+    double *self_ptr = reinterpret_cast<double *>(planes + ray_off_self);
+    for (int ich = 0; ich < 2; ++ich) {
+      const int r0 = ich * 16;
+      const int nb = std::min(16, nray_loc - r0);
+      fftw_plan pfw = (nb == 16) ? p_fw16 : p_fwrem;
+      cp2k_vdw_x_fft_fw_chunk_contig(nx, pitch, r0, nb, kc, 0, pfw, self_ptr,
+                                     reinterpret_cast<double *>(g0),
+                                     reinterpret_cast<double *>(sc_a));
+      cp2k_vdw_x_fft_fw_chunk_contig(nx, pitch, r0, nb, kc, 1, pfw, self_ptr,
+                                     reinterpret_cast<double *>(g1),
+                                     reinterpret_cast<double *>(sc_a));
+    }
+    for (int ich = 0; ich < 2; ++ich) {
+      const int r0 = ich * 16;
+      const int nb = std::min(16, nray_loc - r0);
+      fftw_plan pbw = (nb == 16) ? p_bw16 : p_bwrem;
+      cp2k_vdw_x_fft_bw_chunk_contig(
+          nx, nray_loc, pitch, r0, nb, kc, 0, 0, pbw,
+          reinterpret_cast<const double *>(g0), self_ptr,
+          reinterpret_cast<double *>(sc_a), reinterpret_cast<double *>(sc_b));
+      cp2k_vdw_x_fft_bw_chunk_contig(
+          nx, nray_loc, pitch, r0, nb, kc, 1, 0, pbw,
+          reinterpret_cast<const double *>(g1), self_ptr,
+          reinterpret_cast<double *>(sc_a), reinterpret_cast<double *>(sc_b));
+    }
+    for (int ix = 0; ix < nx; ++ix) {
+      for (int k = 0; k < kc; ++k) {
+        const size_t base =
+            (static_cast<size_t>(ix) * kc + k) * static_cast<size_t>(pitch);
+        for (int64_t g = 0; g < pitch; ++g) {
+          if (g >= ray_off_self && g < ray_off_self + nray_loc) {
+            cdbl rec = planes[base + g] / static_cast<double>(nx);
+            if (!std::isfinite(rec.real()) || !std::isfinite(rec.imag()) ||
+                std::abs(rec - planes_orig[base + g]) > 1e-12)
+              fail("shared-plane x_fft_contig round-trip mismatch");
+          } else if (planes[base + g] != planes_orig[base + g]) {
+            fail("shared-plane zero_pad=0 overwrote neighbor/padding rays!");
+          }
+        }
+      }
+    }
+    fftw_destroy_plan(p_fw16);
+    fftw_destroy_plan(p_fwrem);
+    fftw_destroy_plan(p_bw16);
+    fftw_destroy_plan(p_bwrem);
+    fftw_free(planes);
+    fftw_free(g0);
+    fftw_free(g1);
+    fftw_free(sc_a);
+    fftw_free(sc_b);
   }
 
   std::printf("PASS [7/8]: Auto 2ch+1ch sweep (nqs={12,13,20,25}) + [ix][kc][ray] "
