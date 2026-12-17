@@ -7,7 +7,8 @@ pack and unpack the data. `__intel_avx_rep_memcpy` fell from 11.69% to 5.74%
 of sampled user cycles. The 54.26% drop in that routine's sampled period
 (65.93B → 30.16B) is distinct from the [6.54% wall-time reduction](intel-avx-rep-memcpy.md#formal-production-implementation-and-verification)
 measured without profiling in a matched ABBA experiment. The earlier `C2-64`
-profile used `contract`; the newer `RES_NEW` build also includes the OT update.
+profile used `contract`. `RES_NEW` includes the OT update and halo fix
+(`2294a2e`), but predates the vdW alignment fix (`fca5aaf`).
 
 ## Where the remaining copies come from
 
@@ -30,7 +31,7 @@ copy symbol; they do not count inlined copies, bytes or MPI library traffic.
 
 ## Post-fix C2 `2×32` `RES_NEW` LBR capture (`956744`)
 
-Matched the [C2-64](README.md#capture-c2-64) capture conditions (`comput[26,29]`, `-N2 -n64 --ntasks-per-node=32 -c1 --cpu-bind=cores --distribution=block:block --mpi=pmi2`, `OMP_NUM_THREADS=1`, `RS_GRID 8 8 1`, fixed 30 OT steps, `perf record -e cycles:u -F 997 --call-graph lbr` on ranks `0, 31, 32, 63`, plus `perf stat` on ranks `1, 33`) using the formal [`realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F#L1199-L1329) build `RES_NEW`:
+Matched the [C2-64](README.md#capture-c2-64) capture conditions (`comput[26,29]`, `-N2 -n64 --ntasks-per-node=32 -c1 --cpu-bind=cores --distribution=block:block --mpi=pmi2`, `OMP_NUM_THREADS=1`, `RS_GRID 8 8 1`, fixed 30 OT steps, `perf record -e cycles:u -F 997 --call-graph lbr` on ranks `0, 31, 32, 63`, plus `perf stat` on ranks `1, 33`) using the formal [`realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F#L1227-L1333) build `RES_NEW`:
 
 * **Executable:** `cp2k.psmp` (SHA-256 `1f6f6293950ed6b0a56305c4b08c9337efe68f58b20811827a192b77b8f88c38`, GNU build ID `33cc6238b14205e1170e1c80bb811b184451d2d2`), `R E` segment (`vaddr 0x27aa40`, `offset 0x79a40`, bias `0x201000`), defining `_intel_fast_memcpy` (`0x325c30`, `0x16` B) and `__intel_avx_rep_memcpy` (`0x331ea0..0x333665`, `0x17c5` B).
 * **Shared library (`RES_NEW`):** `libcp2k.so.2026.2.1` (SHA-256 `316d199b5716c23033cf02503807d62f2e48916c1d74e33179e15b92caa0af0f`, no GNU build ID; `R E` segment `p_vaddr = 0x225cbe0`, `p_offset = 0x225bbe0`, segment `p_vaddr - p_offset = 0x1000`), mapped `r-xp` (`@ 0x225b000`, length `0x40ce000`) at `0x14bcfbd7f000` (r0), `0x14b1b0581000` (r31), `0x14cef0d77000` (r32), and `0x1486ef2e1000` (r63). Compared against `contract` (`a0f2817a...`, `p_vaddr = 0x225c360`, `p_offset = 0x225b360`, bias `0x1000`).
@@ -95,10 +96,10 @@ Pooled matched `perf script` user-DSO totals are `164,937` samples (`510,082,486
 
 ### Decision
 
-Keep the C++ box kernels. The largest remaining group is packing and restoring
-non-contiguous halo rows, not copies made by the Fortran interface. Optimizing
-that group requires changing how the consumer receives those rows. The X-FFT
-alignment copies have a different cause and are tracked separately.
+Keep the C++ box kernels. [Y dominates halo packing time](pw-halo-pack-axis.md),
+but [direct Y exchange](pw-halo-y-exchange.md) did not establish a wall-time
+benefit. The [vdW alignment change](vdw-plane-copies.md) separately removed
+all observed X-FFT staging in the C2 probe.
 
 ### Reproducible commands
 

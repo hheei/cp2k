@@ -121,7 +121,6 @@ bitwise equivalence (`211/211`) but fails to reliably lower cycles (`+2.13%`
 regression on `long_span22`; `+0.19%` user cycles in `perf stat`). Supersedes
 the prior assumption that scalar `vec8_hsum` calls lacked vector pairing—the
 baseline compiler already emits `8 × vhaddpd xmm` without stack spills.
-The next experiment measures loads and misses on the real workload.
 
 ## C2-64 PEBS L1D misses vs. retired loads
 
@@ -172,10 +171,6 @@ frequently per grid load?
   * `g0` loads trigger `43%–60%` of misses in every block: `+0x847` (`tail_mask` `g0`, `4,735` miss / `548` load), `+0x675` (`main` `g0a`, `3,882`/`377`), `+0x509` (`tail_8wide` `g0`, `2,808`/`213`), `+0x71f` (`main` `g1b`, `2,099`/`108`), and `+0x67d` (`main` `g0b`, `1,747`/`65`, yielding an artifactual `134.46%` raw ratio).
   * **Instrumentation limitation:** Within `main_loop_body`, `tail_8wide`, and `tail_mask`, every path executes `grid` and `polx` loads in an exact `1:1` dynamic ratio (`8:8`, `4:4`, `4:4`). Yet `:uppp` `ALL_LOADS` varies `10.8×` across equal-count `polx` instructions in `main_loop_body` (`35` at `+0x684` vs. `368` at `+0x758`), drops to `65` at `+0x67d` (producing `>100%` apparent ratio), and skews `3.80:1` onto `grid` over `polx` in `tail_mask` (`1,406` vs. `370`, versus `1,480` vs. `2,022` in `main_loop_body`). Both `134.46%` and the `29%–46%` range above are artifacts of skewed PEBS `ALL_LOADS` denominators, not verified miss probabilities. Normalizing by the `1:1` invariant `(grid+polx)/2` load count reverses the `main_loop_body` vs. `tail_mask` ordering (`37.09%` vs. `46.31%`). Macro-fused `cmp [rsp]+jcc` also attributes `1,090` stack-compare loads to `+0x48b jge` (`0` misses).
 * *Observation vs. inference:* Observed counts establish that `98.94%` of L1D misses hit the 16 `grid` loads and `g0` (`+0x509`, `+0x675/+0x67d`, `+0x847`) carries the largest raw miss share. Because single-IP PEBS `ALL_LOADS` shows `3.8×–10.8×` intra-block attribution skew across `1:1` instructions, raw PEBS load denominators cannot rank `main_loop_body` vs. `tail_mask`.
-
-**Conclusion (before direct count):** Superseded for segment ranking—requires a
-direct dynamic vector-load count to replace the skewed PEBS `ALL_LOADS`
-denominator (measured below).
 
 ## Direct dynamic grid vector load counts vs. PEBS denominator (C2-64)
 
@@ -282,9 +277,9 @@ persist beyond L2 (`MEM_LOAD_RETIRED.L2_MISS` and `L3_MISS`) relative to
 per `grid` vector load (`3.4×` per active double in `mask`), while `8wide` leads
 `L3_MISS` (`0.76` vs. `0.60` `mask`, `0.44` `main`). Across the whole binary,
 however, `plane_int_entry<3>`'s miss share drops from `8.62%` (L1) to `3.47%`
-(L2) and `1.28%` (L3), and without stall/fill-buffer attribution (not measured
-here) retired miss counts do not establish how much of the kernel's `2.75%`
-user cycles stem from L2/DRAM stalls vs. L1/L2 hit or execution latency.
+(L2) and `1.28%` (L3). Retired misses alone do not measure stall time.
+The latency-selected samples below distinguish fill-buffer hits from
+cache and memory accesses.
 
 ## Long-latency grid load sources: PEBS mem-loads data_src and weight (C2-64)
 

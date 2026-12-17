@@ -21,8 +21,10 @@ commit object still records that parent. The first downstream commit is
 | `c088de5` (parent `76d37de`) | First `BIND(C)` assumed-size array call with a Z slice: `halo_unpack_add_3d` passes `src(:, :, INT(z_lo):INT(z_hi))`. |
 | `18d5836` (parent `42dad1b`) | `halo_pack_3d` passes the `dst` slice and `halo_unpack_copy_3d` the `src` slice. In contrast, `copy_3d_box` passes whole arrays and offsets. |
 | `fefa3a3` / `3da5d09` | The three calls remain after removal of the MLIR guards and renaming to `cp2k_hpc_*`. The [C2-64 build](README.md#capture-c2-64) and pre-fix revision have identical file contents (lines 1228, 1275, 1328). |
+| `2294a2e` | Explicit-shape packed buffers and first-element association remove the slice temporaries. |
+| `7db6057` | The three wrappers share `halo_thread_planes` for OpenMP partitioning. |
 
-See the [current wrappers](../../../src/pw/realspace_grid_types.F#L1199-L1329)
+See the [current wrappers](../../../src/pw/realspace_grid_types.F#L1227-L1333)
 and [C entry points](../../../src/pw/pw_c_api.cpp#L435-L453).
 
 ## Upstream `67b5da8` vs. `57da755` Disassembly and Z1-Scale 2T Replay

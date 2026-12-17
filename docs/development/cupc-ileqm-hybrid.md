@@ -1,15 +1,23 @@
 # Two-Node Hybrid MPI × OpenMP Scaling on ileqm (CuPc+Ice)
 
-On dual-node `ileqm` (`2 × 32` physical cores, Xeon Gold 6326 @ 2.90 GHz, 2 sockets × 16 cores/socket, `Thread(s) per core: 1`, `memlock=unlimited`, `mlx5_0` 200 Gb/s HDR InfiniBand), reducing the MPI rank count per node via hybrid `MPI × OpenMP` outperforms `32 × 1` pure-MPI on both the fixed-work 30/10 OT contract benchmark (`fefa3a3`, banner `8906662`) and full converged runs (`6a0a1e6`, relinked resident OT `libcp2k.so.2026.2.1` SHA-256 `85e7a33df9d0256e2c1558b4d3696e4e98c711d804de85f836d3e98599e357eb`).
+Hybrid MPI/OpenMP outperformed pure MPI on the two ileqm nodes in both
+benchmarks. Layouts below count **MPI ranks × threads per node**. Each node
+had two 16-core Xeon Gold 6326 sockets, one hardware thread per core and
+200 Gb/s HDR InfiniBand. All tested layouts spanned both hosts and used
+native MPI (`Shared FFT window = 0`).
 
-Two details matter when reproducing these pre-fix runs:
+| Benchmark | Build before the halo fix | Library SHA-256 prefix |
+| --- | --- | --- |
+| Fixed 30/10 OT steps | `fefa3a3` (banner `8906662`) | `a0f2817a` |
+| Converged | `6a0a1e6` resident OT relink | `85e7a33d` |
 
-1. **No shared FFT window across nodes**: All tested layouts (`64`, `32`, and `16` global ranks) span both hosts, so `MPI_COMM_TYPE_SHARED` falls back to native MPI for all `mp_alltoall_z11v` and `mp_alltoall_d11v` exchanges (`Shared FFT window = 0`).
-2. **Thread stack size for Z1**: Under Intel `libiomp5` default `OMP_STACKSIZE` (4 MiB), `C2` (`350 Ry`) ran cleanly at `16 × 2`, whereas `Z1` (`600 Ry`, Neumann-Z DCT) segfaulted at `1.961 s` uptime immediately after `RS_GRID` initialization. Setting `OMP_STACKSIZE=64M` resolved the crash across all `Z1` `16 × 2` and `8 × 4` runs (`64M` is an empirically verified working value; the minimum threshold between 4 MiB and 64 MiB was not bisected).
+`OMP_STACKSIZE=64M` reproduced the original successful Z1 runs. The
+[halo fix](hotspots/intel-avx-rep-memcpy.md#formal-production-implementation-and-verification)
+removed the need for this workaround in the tested Z1 `16 × 2` layout.
 
 ## Z1 4 MiB thread stack failure
 
-The failure and the [C2 copy overhead](hotspots/intel-avx-rep-memcpy.md#c2-64-ab-eliminate-fortran-halo-buffer-slice-temporaries)
+The failure and the [C2 copy overhead](hotspots/intel-avx-rep-memcpy.md)
 come from the same temporary. Increasing the stack allowed the original build to
 finish; it did not remove the copy. The [fixed build](hotspots/intel-avx-rep-memcpy.md#formal-production-implementation-and-verification)
 completed all 10 fixed Z1 steps at `16 × 2` per node with `OMP_STACKSIZE`,
@@ -25,7 +33,7 @@ Source lines and addresses below refer to the `fefa3a3` contract build
 * **Reproduction:** `MAX_SCF 1`, `16 × 2` per node, `OMP_STACKSIZE` unset, GDB
   on rank 0. Thread 3 (`openmp_worker`) received `SIGSEGV` at `0x331f8e` in
   `__intel_avx_rep_memcpy` (`vmovdqa %ymm6,0xa0(%rdi)`). Its caller was the
-  OpenMP region of [`halo_pack_3d`](../../src/pw/realspace_grid_types.F#L1197)
+  OpenMP region of [`halo_pack_3d`](../../src/pw/realspace_grid_types.F#L1227-L1253)
   at line 1222 (ELF return address `0x55beb43`). The observed frame span
   `rbp - rsp = 0x15547d8109f0 - 0x15547d1d0f40 = 6,552,240 B` (6.25 MiB)
   exceeded the 4 MiB default worker stack.

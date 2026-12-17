@@ -70,6 +70,9 @@ runtime pointer and FFTW-library checks below.
 
 ## Per-Path Source, LBR, and `objdump` Evidence
 
+The addresses and `F:` / `hpp:` line references below refer to `fefa3a3`
+([capture C2-64](README.md#capture-c2-64)), before the alignment fix.
+
 ### 1. `cp2k_vdw_pack_plane_contig` and `cp2k_vdw_unpack_plane_contig`
 
 * **Active branch**: In `C2-64` (`&MGRID / &RS_GRID DISTRIBUTION_LAYOUT 8 8 1`,
@@ -177,29 +180,24 @@ alone.
 
 ## Production Fix and Matched `ABBA` Validation (`RES_CAND` vs `RES_NEW`)
 
-### Design (`src/qs_dispersion_nonloc*`)
+### X-transform contract
 
-* **Native alignment-class LUT
-  ([`qs_dispersion_nonloc_kernels.hpp`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1580-L1622))**:
-  Under `#if defined(__FFTW3)`, `detail::vdw_fftw_align_lut()` probes a
-  `128`-byte-aligned `double[16]` array via `fftw_alignment_of(&probe[i])` once
-  using C++11 thread-safe function-local `static const` initialization (no
-  explicit mutex/atomic/once_flag), recording the classes for eight double offsets within
-  a `64`-byte period (`cls[0..7]`) and `periodic64` (whether `+64 B` matches
-  `+0 B` across all `8` offsets). `vdw_fftw_same_align(a, b)` accepts direct
-  `fftw_execute_dft` only when `periodic64` holds, `((pa ^ pb) & 7U) == 0`,
-  and `cls[(pa >> 3) & 7] == cls[(pb >> 3) & 7]`, preserving the fallback
-  `scratch_a`/`scratch_b` copy whenever FFTW alignment classes differ or
-  periodicity exceeds `64 B`.
-* **Serial plan-time warmup & ABI compatibility
-  ([`qs_dispersion_nonloc_ops.h`](../../../src/qs_dispersion_nonloc_ops.h#L106-L108),
-  [`qs_dispersion_nonloc_ops.cpp`](../../../src/qs_dispersion_nonloc_ops.cpp#L266),
-  [`qs_dispersion_nonloc.F`](../../../src/qs_dispersion_nonloc.F#L252-L253))**:
-  All four X-FFT kernels (`vdw_x_fft_{fw,bw}_chunk` and `_contig`) use the
-  same helper without changing their existing C signatures, keeping standalone
-  C++ callers compatible. `vdw_r2c_plan_ensure` calls `cp2k_vdw_x_fft_init()`
-  outside OpenMP so `fftw_alignment_of` runs serially during planning rather
-  than inside `!$OMP PARALLEL`. Non-`__FFTW3` builds remain unaffected.
+During serial planning `vdw_r2c_plan_ensure` calls `cp2k_vdw_x_fft_init`.
+[`FftwAlignment`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1582-L1610)
+queries `fftw_alignment_of` for each double offset in two adjacent 64-byte
+blocks. `x_fft_alignment()` exposes the immutable result to OpenMP workers.
+A direct transform requires matching classes and a successful 64-byte
+period check. Otherwise the kernel stages through the planning buffer.
+The forward plan runs in place on A; the backward plan reads B, preserves
+its input and writes A.
+
+Since `7db6057`, the four [C entry points](../../../src/qs_dispersion_nonloc_ops.cpp#L266-L300)
+translate single-channel and interleaved planes into an `XTransformBatch`.
+It centralizes complex strides and offsets into interleaved doubles.
+[`x_fft_forward` and `x_fft_backward`](../../../src/qs_dispersion_nonloc_kernels.hpp#L1636-L1684)
+each implement one direction. Only the final backward chunk may clear
+padding, and only when the caller owns that padding.
+
 * **Provider symbol check on `ileqm` Intel oneMKL (`2026.2`)**:
   `$MKLROOT/include/fftw/fftw3.h:347` declares `FFTW_EXTERN int
   X(alignment_of)(R *p)` and `fftw_alignment_of` is exported by
@@ -211,7 +209,7 @@ alone.
 `RES_NEW` (`316d199b5716c23033cf02503807d62f2e48916c1d74e33179e15b92caa0af0f`)
 includes the OT and halo fixes. `RES_CAND`
 (`22bb7908d84a95a7307a74b455a40f3d5158ca2dd99df03f1aeb94e08a9c6862`)
-relinks only the two vdW objects. Both ran on `comput[26,29]` with 32 MPI
+relinks only the two vdW objects for `fca5aaf`. Both ran on `comput[26,29]` with 32 MPI
 ranks per node, one thread per rank and `block:block` placement.
 
 An `LD_PRELOAD` probe compared actual `fftw_execute_dft` addresses with the
@@ -283,23 +281,21 @@ to A. The previous guard fails this test on the local FFTW 3.3.10 build.
 The new guard passes for both chunk layouts, a full batch of 16 and a final
 single ray, with forward values checked against a direct 17-point DFT,
 normalized round trips, unchanged inputs, bounds and padding checks.
-All 12 suites in `tools/hpc_tests/run_legality_tests.sh` passed with
-ASan/UBSan. The vdW suite ran at both one and two OpenMP threads.
+The vdW suite ran at both one and two OpenMP threads.
 
-On the local Ryzen 9 9950X, compare the pre-change `libcp2k.so` (`dc41f383`)
-with the candidate (`0662cb2d`) using [the Ar dimer input](../../../tools/hpc_tests/vdw_layout.inp)
-at 4 MPI ranks × 2 OpenMP threads. All four `PX/PY = 4/1, 2/2` ×
-`STRESS = NONE, ANALYTICAL` runs converged. Across matched pairs, maximum
-absolute differences were `1.4e-14 Ha` for total energy, zero at printed
-precision for all six force components and `2e-10 bar` over all nine
-analytical stress components. The half-spectrum timer recorded 90 forward
-and 90 backward two-channel calls without stress, and 80 each with stress.
-`cp2k-dev test --no-build --ranks 2 --threads 2 QS/regtest-dft-vdw-corr-1
-QS/regtest-dft-vdw-corr-3 QS/regtest-ps-implicit-1-1` passed **33/33**.
+On the Ryzen 9 9950X, [the Ar dimer](../../../tools/hpc_tests/vdw_layout.inp)
+converged at 4 MPI ranks × 2 OpenMP threads for both `PX/PY = 4/1, 2/2`
+and `STRESS = NONE, ANALYTICAL`. Maximum differences across the four runs:
 
-The production build (`cp2k-dev build -j 8 --target cp2k.psmp`) passed.
-The C++ operations unit also compiled with GCC without `__FFTW3` and
-with Clang using FFTW.
+| Local libraries (SHA-256 prefixes) | Energy (Ha) | Printed forces (Ha/bohr) | Analytical stress (bar) |
+| --- | ---: | ---: | ---: |
+| Pre-alignment `dc41f383` vs alignment fix `0662cb2d` | 1.4e-14 | 0 | 2e-10 |
+| Alignment fix `0662cb2d` vs refactor `f5832ed3` | 1.4e-14 | 0 | 2e-10 |
+
+For `7db6057`, `cp2k-dev build -j 8 --target cp2k.psmp` and all 12
+ASan/UBSan suites in `tools/hpc_tests/run_legality_tests.sh` passed. At 4 ranks × 2 threads, 73/73 cases passed across
+`QS/regtest-{dft-vdw-corr-1,dft-vdw-corr-3,ps-implicit-1-1,gpw-2-1,gpw-2-2,grid}`.
+The C++ operations unit also compiled with GCC without `__FFTW3`.
 
 ## Decision
 

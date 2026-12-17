@@ -24,10 +24,10 @@ observed compiler-generated slice copies and stack overflow in the Intel
   DIMENSION(:, :, :) :: send_buf_3d`, line `1390-1392`). Inside `!$OMP
   PARALLEL`, each active thread calls `cp2k_hpc_pack_3d_box_dp(..., dst(:, :,
   INT(z_lo):INT(z_hi)))`.
-* **Variant B ([production source](../../../src/pw/realspace_grid_types.F#L1199))**:
+* **Variant B (`2294a2e`, [wrapper after refactoring](../../../src/pw/realspace_grid_types.F#L1227-L1253))**:
   `dst` uses explicit bounds `DIMENSION(lb(1):ub(1), lb(2):ub(2),
-  lb(3):ub(3))` (without `CONTIGUOUS`), guarded by `IF (ub(3) < lb(3))
-  RETURN`, and passes scalar element `dst(lb(1), lb(2), INT(z_lo))` to
+  lb(3):ub(3))` (without `CONTIGUOUS`), guarded against empty boxes on all
+  three axes, and passes scalar element `dst(lb(1), lb(2), INT(z_lo))` to
   `cp2k_hpc_pack_3d_box_dp`. Note that the `CP2K` patch covers
   `halo_pack_3d`, `halo_unpack_add_3d`, and `halo_unpack_copy_3d`; this study
   isolates `halo_pack_3d`.
@@ -149,11 +149,11 @@ From `nm -n` + `objdump -d` on the `comput26` binaries (archived locally in
 
 Extract the actual wrapper and interface from each revision into a temporary
 module. Compile without linking so that the `BIND(C)` callee stays opaque.
-From the repository root, after committing the fix:
+From the repository root, use the two measured revisions:
 
 ```bash
 work=$(mktemp -d tmp/halo-codegen.XXXXXX)
-for rev in 3da5d09 HEAD; do
+for rev in 3da5d09 2294a2e; do
   git show "${rev}:src/pw/realspace_grid_types.F" | awk '
     BEGIN {
       print "module probe\nuse iso_c_binding\nuse omp_lib\nimplicit none"

@@ -25,11 +25,9 @@ include `halo_pack_3d`, `halo_unpack_copy_3d`, `halo_unpack_add_3d`,
 not measure the share of any one caller. The original `perf1` raw data was
 removed after export; use the saved flat and call-graph reports for this run.
 
-For a new capture, compare `perf report --stdio --no-children` with
-`perf report --stdio --children -g caller` on the same profile. The next
-test is to count calls and bytes by caller and grid level, separating
-overwrite from additive halo updates. A copy that feeds an accumulation
-cannot simply be dropped.
+The [box counts and volumes](pw-pack-3d-box.md) and [axis timings](pw-halo-pack-axis.md)
+separate useful packing from temporary copies. PW→RS overwrites received
+halo cells, whereas RS→PW adds the received values into the destination.
 
 ## C2-64: exclusive LBR caller attribution and top call site
 
@@ -200,15 +198,15 @@ entries for those C++ objects in the measured library).
 ## C2-64 A/B: eliminate Fortran halo-buffer slice temporaries
 
 Tested a single-variable scratch patch to
-[`realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F#L1199-L1329)
+[`realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F#L1227-L1333)
 (`B0` vs. identically rebuilt unmodified control `A`, linking against the
 `fefa3a3` objects into independent `libcp2k.so.2026.2.1` builds without altering
 any C++ kernel, arithmetic, or MPI calls):
 
 1. Change the halo-buffer dummy in
-   [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1199-L1233) (`dst`),
-   [`halo_unpack_add_3d`](../../../src/pw/realspace_grid_types.F#L1247-L1281) (`src`),
-   and [`halo_unpack_copy_3d`](../../../src/pw/realspace_grid_types.F#L1295-L1329) (`src`)
+   [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1227-L1253) (`dst`),
+   [`halo_unpack_add_3d`](../../../src/pw/realspace_grid_types.F#L1267-L1293) (`src`),
+   and [`halo_unpack_copy_3d`](../../../src/pw/realspace_grid_types.F#L1307-L1333) (`src`)
    from `CONTIGUOUS, DIMENSION(lb(1):, lb(2):, lb(3):)` assumed-shape to
    explicit-shape `DIMENSION(lb(1):ub(1), lb(2):ub(2), lb(3):ub(3))` (dropping
    `CONTIGUOUS`, which Fortran disallows on explicit-shape dummies).
@@ -280,26 +278,25 @@ Matched [C2-64](README.md#capture-c2-64) layout (`comput[26,29]`,
   `contract`), and `max ΔF ≤ 1.000e-12 Ha/bohr` across all 603 force components
   (`2.000e-13 Ha/bohr` vs. `contract`).
 
-**Accept for production:** explicit-shape halo-buffer dummies with scalar base
-elements eliminate all compiler-emitted halo slice temporaries cleanly, cut
-fixed-30-OT C2 wall time by `2.78 s` (`-6.24%`), and match the numerical
-baseline to `10⁻¹²` Ha/bohr.
+**Scratch result:** removing the slice temporaries saved 2.78 s (6.24%)
+in this trial. The production comparison below used a different control
+that also included the OT fix.
 
 ## Formal production implementation and verification
 
-Landed the single-path Fortran halo-buffer fix directly in
-[`realspace_grid_types.F`](../../../src/pw/realspace_grid_types.F#L1199-L1329):
+`2294a2e` made the packed buffer explicit-shape in `halo_pack_3d` (`dst`),
+`halo_unpack_add_3d` and `halo_unpack_copy_3d` (`src`). Each wrapper passes
+`buffer(lb(1), lb(2), first_z)` to the C++ box kernel by sequence association.
+The grid strides and arithmetic are unchanged. The cluster results below
+measure this fix, separately from the earlier scratch trial.
 
-* [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1199-L1233) (`dst`),
-  [`halo_unpack_add_3d`](../../../src/pw/realspace_grid_types.F#L1247-L1281) (`src`),
-  and [`halo_unpack_copy_3d`](../../../src/pw/realspace_grid_types.F#L1295-L1329) (`src`)
-  now take explicit-shape `DIMENSION(lb(1):ub(1), lb(2):ub(2), lb(3):ub(3))`
-  buffers and pass the contiguous scalar base element `dst(lb(1), lb(2), INT(z_lo))` /
-  `src(lb(1), lb(2), INT(z_lo))` into `cp2k_hpc_*_3d_box_dp`.
-* Removed the dead `IF (.TRUE.) ... ELSE ... END IF` fallback branches and
-  unused `y, z` locals while keeping the empty-box guard (`ub < lb`), grid
-  strides, non-overlapping OpenMP Z-slice partition, and C++ kernel arithmetic
-  unchanged.
+`7db6057` consolidated the Z partition in
+[`halo_thread_planes`](../../../src/pw/realspace_grid_types.F#L1194-L1213).
+The [three wrappers](../../../src/pw/realspace_grid_types.F#L1227-L1333)
+return on empty boxes. Active workers receive disjoint ranges; excess
+workers receive zero planes. A local bounds and array-temporary check linked
+the wrappers to the C++ kernels and passed for 0–17 planes at 1, 2, 3, 4 and
+8 threads, with no temporary diagnostics in the wrappers.
 
 ### Matched `ileqm` cluster verification (`956744`, `comput[26,29]`)
 

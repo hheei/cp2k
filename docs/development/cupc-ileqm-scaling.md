@@ -6,9 +6,9 @@ measurements on `ileqm` for the unified nonlocal vdW contract (`fefa3a3`,
 incrementally built with the `8906662` banner). OT numerical solver behavior is
 documented separately and omitted here.
 
-For per-function disassembly and follow-up experiments, see the
-[CPU hotspot index](hotspots/README.md). The instruction profiles there
-use a separate C2 capture with the same library.
+These timings predate the halo and FFTW alignment fixes. The
+[CPU hotspot index](hotspots/README.md) distinguishes the original C2
+instruction capture from the later matched comparisons.
 
 ## Reproduction environment and launch
 
@@ -144,7 +144,7 @@ sums.
   `cycles:u` shows a symmetric edge-heavy U-shape across `r0 / r31 / r32 / r63`:
   `3.21% / 1.84% / 1.89% / 3.76%` on C2 and `4.47% / 2.74% / 2.94% / 5.44%` on Z1
   (`vdw_contract<4>` self ranges `0.94%–2.45%` on C2 and `1.59%–4.04%` on Z1),
-  matching the CP2K timer `avg/max` spread (`1.17/1.65 s` C2; `1.01/1.42 s` Z1).
+  with `perf1` CP2K timers of `1.159/1.669 s` C2 and `1.005/1.404 s` Z1 (mean/max).
   Contiguous `ky * (nz/2 + 1) + kz` assignment (`qs_dispersion_nonloc.F`) puts
   small-`|ky|` rays at `r0` and `r63` while central ranks hold large-`|ky|` rays.
 
@@ -287,29 +287,22 @@ that `I_MPI_PIN=0` preserves Slurm's `--cpu-bind=cores` single-CPU mask on all
    `OMP_NUM_THREADS=1`, and cleared `SLURM_*` binding/distribution env vars; do
    not combine `plane=16` with `I_MPI_ADJUST_ALLTOALLV=6`.
 
-## Optimization priority order
+## What the follow-up measurements established
 
-Based on measured 64-rank shares (without assuming additive gains across overlapping
-timers or predicting exact wall-time deltas):
-
-1. **P1 — Node-local shared FFT/vdW exchange + aggregated inter-node transport**:
-   `mp_alltoall_z11v` (`+d11v`) takes ~23% of C2 (`9.1–10.5 s` + `0.9–1.3 s`) and
-   ~22% of Z1 (`5.2–5.9 s` + `0.6–0.7 s`), nearly half of its logical volume is
-   node-local, `32 ppn` small messages underutilize HDR vs `4–16 ppn`, and Intel
-   MPI's `MPIDI_coll_select` executes an `Allreduce` match check on every call.
-2. **P2 — `RS(8×8)↔PW(64×1)` transfer and halo `memcpy` reduction**:
-   `transfer_rs2pw + transfer_pw2rs` accounts for ~19–20% of runtime (`8.44 s` C2,
-   `5.32 s` Z1) and scales poorly (`1.24×`/`1.38×`), with `__intel_avx_rep_memcpy`
-   consuming `11–15%` of sampled rank `cycles:u` across all callers, including
-   `halo_pack_3d` / `halo_unpack_*_3d`. `8 8 1` was the fastest tested 64-rank RS layout.
-3. **P3 — Rank load-balance in `vdW_energy_half` and `grid_integrate`**:
-   `vdW_energy_half` exhibits a `~2×` edge-vs-center rank imbalance under
-   contiguous ray intervals (`1.17/1.65 s` C2, `1.01/1.42 s` Z1), and
-   `grid_integrate_task_list` skew (`0.66 s` max − mean on C2) propagates into
-   collective wait (`rs_gather_matrices`).
-4. **P4 — Local vdW compute kernels (`fw/bw_2ch`, `div_hpot`)**:
-   After excluding `Alltoallv`, vdW compute scales nearly linearly (`~2×` from 32
-   to 64 ranks at IPC `~1.84`) and is lower leverage than P1–P3.
+* **MPI:** [Synchronized collective time](hotspots/mpi-alltoallv.md) and
+  arrival skew both matter. About half the logical traffic stayed on node.
+  The HDR microbenchmark did not test an aggregated CP2K implementation.
+* **Grid transfers:** Before `2294a2e`, `transfer_rs2pw + transfer_pw2rs`
+  averaged 8.44 s in C2 and 5.32 s in Z1. [Removing argument temporaries](hotspots/intel-avx-rep-memcpy.md#formal-production-implementation-and-verification)
+  kept the C++ kernels and reduced C2 wall time by 6.54%. A separate
+  [direct Y exchange](hotspots/pw-halo-y-exchange.md) failed to establish
+  a whole-job benefit.
+* **Rank imbalance:** [C2 contractions](hotspots/vdw-energy-half.md) differed
+  by just 0.16% in count. The slowest rank took twice as long as the fastest.
+  Grid integration also showed a 0.66 s max-minus-mean gap before matrix gather.
+* **vdW staging:** The [provider-aware check](hotspots/vdw-plane-copies.md)
+  removed redundant X-transform staging on ileqm. Packing planes for the
+  distributed exchange is a separate operation.
 
 ## Artifacts and scripts
 
@@ -330,7 +323,7 @@ timers or predicting exact wall-time deltas):
   - `adj6-perf` (`C2-contract-2-64-slab-full-adj6-perf`, `I_MPI_ADJUST_ALLTOALLV=6`):
     `perf_wrap_adj6.sh` sampled ranks `0, 32` (`cycles:u -F 997 --call-graph lbr`)
     into node-local `/tmp/chlo-perf-956744/perf.adj6.r{0,32}.data` on `comput26`/`comput29`
-    (persistence unprobed); callgraph reports `perf.adj6.r{0,32}.cg.txt` are
+    (raw files no longer present). Callgraph reports `perf.adj6.r{0,32}.cg.txt` are
     saved under `runs/C2-contract-2-64-slab-full-adj6-perf/` (and locally under
     `tmp/phase2c/runs/C2-contract-2-64-slab-full-adj6-perf/`).
 - Local analysis & unpacked logs (`source/dev/worktree/tmp/phase2c/`):

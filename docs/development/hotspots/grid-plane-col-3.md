@@ -121,7 +121,7 @@ From [`ortho_cxy_to_grid` / `ortho_cxyz_to_grid`](../../../src/grid/cpu/grid_cpu
 | `vec8_chunks` | `4,242,975,890` | `2.41` full `vec8` iters/section avg (`86.11%` of doubles) |
 | `tail_sections` / `tail_doubles` per row | `1,398,987,344` / `5,474,040,636` | **`79.57%` of sections** (`3.91` doubles avg, `13.89%` of doubles) |
 
-### Conclusion and next step
+### Conclusion
 
 * **Reject** coefficient-folding / redundant-RMW elimination for C2: `g0..g3`
   never alias on C2 (`0` of `157,671,391,024` updated doubles overlap), and
@@ -129,8 +129,6 @@ From [`ortho_cxy_to_grid` / `ortho_cxyz_to_grid`](../../../src/grid/cpu/grid_cpu
   with `gb_m % nx == 0`). Because odd periodic grids can still trigger full-row
   aliasing, any no-alias fast path in `plane_col_entry<LP>` must keep a runtime
   `p0_off != p1_off && jg1 != jg2` check (alias contract).
-* The next experiment tests whether a no-alias contract changes instruction
-  scheduling without reducing the number of grid updates.
 
 ## C2-64 no-alias codegen test: `__restrict__` does not reorder updates
 
@@ -199,13 +197,12 @@ Comparing `objdump -d` outputs (`h-hybrid/ab_build/objdump.lp3.{A,B}.txt`):
   extra live `zmm` pressure when `_mm512_loadu_pd` / `_mm512_storeu_pd` follow
   back-to-back is inferred (since Intel `icpx` rejects `-emit-llvm`).
 
-### Conclusion and next step
+### Conclusion
 
 * **Reject** adding `__restrict__` / `noalias` metadata alone to
   `plane_col_entry<3>`: `icpx 2026.2.0` (`-O3 -xHOST -fp-model=precise`)
   produces equivalent sequential RMW instruction schedules, so no CP2K ABBA run
   is warranted.
-* The final scheduling experiment moves the loads explicitly in the source.
 
 ## C2-64 hoisted-load schedule test: explicit load hoisting does not speed up collocate
 
@@ -290,9 +287,6 @@ populations and spins matched A1 in each run.
   `+0.054 s` avg / `+0.043 s` max in ABBA (combined hoisting + runtime guard).
   Wait-on-store serialization in the `vec8` loop is not a worthwhile target
   under `icpx 2026.2.0` on Xeon Gold 6326.
-* **Open** (`plane_col_entry<3>` overall): `79.57%` of X sections still fall in
-  the masked tail (`22.35%` of `cycles:u` sampled period); this collocate RMW
-  scheduling line stops here.
 
 ## C2-64 64B cache-line split test: causal replay and real C2 exposure
 
@@ -364,7 +358,7 @@ max):
 | Combined RMW ops: effective 2-line / unaligned 512-bit | `17.10B` / `19.96B` of `22.57B` ops | **`75.77%`** / **`88.44%`** (`82.69%` / `88.24%` doubles) |
 | Row-start `mod 64B` lanes `h0..h7` (`sum = 7.032B`) | `h0..h5,h7 ≈ 782M–785M` (`11.1%` each); **`h6 = 1,549.7M`** | **`h0` (`+0 B`) = `11.12%`**; **`h6` (`+48 B`) = `22.04%`** |
 
-### Scope limits, conclusion and next step
+### Scope of the replay
 
 * **Accept causal effect (bounded scope)**: A 64B misalignment penalty is real
   (`+29.3%` on `span=22..24`, `+15.1%` on `span=4` in L1D-resident single-core
@@ -377,9 +371,6 @@ max):
   `cp2k.out`), single-core kernel percentages must **not** be extrapolated as an
   application wall ceiling, and `collocate` split behavior must **not** be
   extrapolated to `integrate` (`plane_int_entry`).
-* **Next test**: Evaluate scratch **256-bit AVX-512VL masked grid RMWs on `rem = 1..4`**
-  inside `plane_col_entry<3>`—first checking `objdump`, `mask=1..7` bitwise parity,
-  and `SPLIT_LOADS/STORES` in single-core replay before any C2 `2 × 32` ABBA run.
 
 ## C2-64 256-bit low-half tail test: `rem = 1..4` AVX-512VL grid RMWs
 
@@ -475,5 +466,4 @@ inner OT / `6` outer SCF / `62` collocate calls):
   gain (`-4.20%` in synthetic C2-mixed replay; `-25.5 ms` / `-0.63%` avg and
   `-35.0 ms` / `-0.77%` max in real C2 `grid_collocate_task_list`), but the
   whole-application effect (`~0.03 s` out of `~44.5 s`) is far below MPI/cluster
-  run-to-run noise (`0.18`–`0.60 s`). No further `plane_col_entry<3>` tail/split
-  follow-up is planned.
+  run-to-run noise (`0.18`–`0.60 s`). Keep the original kernel.

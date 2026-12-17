@@ -104,5 +104,5 @@ observed in disassembly and `cycles:u` annotations; whether that concentration
 reflects L1/L2 bandwidth, cache misses, or non-precise PMU skid is inferred and
 not established by `cycles:u` alone.
 
-**Next test (only if pursuing `vdw_contract<4>` further):** sample hardware
-cache-miss events on the streaming `k`/`d2` `row` build (`0x5d175d0..0x5d17682`).
+The [64-rank workload probe](vdw-energy-half.md) separates the number of
+contractions from the elapsed time per unit of work.

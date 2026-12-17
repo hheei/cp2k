@@ -1,12 +1,12 @@
 # `cp2k::pw::pack_3d_box_dp` via `halo_pack_3d`: X vs. Y Axis Split
 
-* **Subject**: [`cp2k::pw::pack_3d_box_dp`](../../../src/pw/pw_ops.cpp#L67-L102) reached through [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1199-L1233) from [`transfer_rs2pw_distributed`](../../../src/pw/realspace_grid_types.F#L1548-L1570) and [`transfer_pw2rs_distributed`](../../../src/pw/realspace_grid_types.F#L2320-L2328).
+* **Subject**: [`cp2k::pw::pack_3d_box_dp`](../../../src/pw/pw_ops.cpp#L67-L102) reached through [`halo_pack_3d`](../../../src/pw/realspace_grid_types.F#L1227-L1253) from [`transfer_rs2pw_distributed`](../../../src/pw/realspace_grid_types.F#L1552-L1574) and [`transfer_pw2rs_distributed`](../../../src/pw/realspace_grid_types.F#L2324-L2332).
 
 **Y takes 67.48% of halo packing time despite only 4.19% of the row/plane
 copy operations.** In C2 (`2×32`, RS `8×8×1`), X takes 1.73 times longer
 per byte, but Y moves 3.58 times more bytes because its planes include both
-X halos. There is no Z exchange. This makes Y the first target for reducing
-packing time in this layout.
+X halos. There is no Z exchange. The [Y exchange trial](pw-halo-y-exchange.md) measured
+packing, communication and restoration together.
 
 ## Question and Scope
 
@@ -106,5 +106,5 @@ Note why `idir=2` (Y) dominates by `3.58×` in bytes: in [`pw-pack-3d-box.md`](p
 ## Decision
 
 Keep the C++ row kernel. The Y pack copies account for 1.69% of sampled user
-cycles versus 0.72% for X. Evaluate Y packing, transfer and unpacking together:
-removing an explicit copy can move the same work into MPI.
+cycles versus 0.72% for X. Direct Y receives saved 0.188 s in PW→RS,
+with no clear reduction in total wall time and higher peak RSS.

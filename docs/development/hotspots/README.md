@@ -1,66 +1,51 @@
 # CuPc+ice CPU hotspots
 
-Each note tracks **one function or template specialization** across experiments.
-Start with the measured loop, then follow the evidence for or against a change.
-For application timings see [two-node scaling](../cupc-ileqm-scaling.md) and
-[hybrid MPI/OpenMP](../cupc-ileqm-hybrid.md).
+Two changes removed unnecessary copies without changing the grid layout or
+FFT ownership. The measurements below are **separate** two-node C2 comparisons
+(64 MPI ranks, 30 OT steps, mean of two maximum-rank times per build).
+
+| Change | Control → modified library | CP2K wall time | Independent check |
+| --- | --- | ---: | --- |
+| [Pass packed halo buffers directly](intel-avx-rep-memcpy.md#formal-production-implementation-and-verification) (`2294a2e`) | `RES_OLD` → `RES_NEW` | 44.888 → 41.952 s (−6.54%) | Z1 completed 10 OT steps at 16 ranks × 2 threads per node with default worker stacks. |
+| [Use FFTW alignment classes](vdw-plane-copies.md#c2-fixed-work-abba-without-instrumentation) (`fca5aaf`) | `RES_NEW` → `RES_CAND` | 42.341 → 41.633 s (−1.67%) | The 20-OT probe found no staged X transforms. The 30-OT vdW timer fell 0.185 s, less than the whole-job difference. |
+
+`RES_OLD` includes the [certified OT bound](../cupc-fft-ownership.md#separating-ot-drift-from-the-vdw-change).
+`RES_NEW` is a different run in each comparison. The percentages do not add.
+The later `7db6057` refactor was checked locally; these timings predate it.
+For layout and convergence results see [two-node scaling](../cupc-ileqm-scaling.md)
+and [hybrid MPI/OpenMP](../cupc-ileqm-hybrid.md).
+
+## Findings by function
 
 | Function | Question | Evidence and decision |
 | --- | --- | --- |
 | [`plane_col_entry<3>`](grid-plane-col-3.md) | Does narrowing unaligned short tails help? | [Misalignment costs cycles](grid-plane-col-3.md#c2-64-64b-cache-line-split-test-causal-replay-and-real-c2-exposure), but 256-bit updates saved only 0.63% of mean C2 collocate time. No demonstrated end-to-end gain; keep the original code. |
 | [`plane_int_entry<3>`](grid-plane-int-3.md) | Do packed sums help? Are slow loads coming from DRAM? | Reject packed sums: no consistent speedup. Of 482 latency-selected grid samples, 471 reported L1, L2 or line-fill buffer hits; just one reported local RAM. |
 | [`vdw_contract<4>`](vdw-contract-4.md) | Does the 20-channel contraction spill accumulators? | No stack traffic in the hot accumulation loop. |
-| [vdW X-FFT chunks](vdw-plane-copies.md) | Which copies does FFTW actually require? | The provider-aware check removed all X-FFT staging in the 20-OT C2 probe. In the separate 30-OT ABBA, mean wall time fell 1.67% and the vdW timer fell 0.185 s. |
-| [`vdW_energy_half`](vdw-energy-half.md) | Do all ranks spend the same time contracting reciprocal rays? | The maximum timer exceeds the mean by about 41%. |
-| [`__intel_avx_rep_memcpy`](intel-avx-rep-memcpy.md) | Which copies are redundant? | Halo temporaries account for 54.4% of `memcpy` self period (6.36% of four ranks' sampled user cycles). Removing them [cut fixed-work C2 wall time by 6.24%](intel-avx-rep-memcpy.md#c2-64-ab-eliminate-fortran-halo-buffer-slice-temporaries) in a separate ABBA test. |
+| [vdW X-FFT chunks](vdw-plane-copies.md) | Is a 64-byte address match necessary? | No on ileqm. Match the provider's alignment class, staging only incompatible arrays. |
+| [`vdW_energy_half`](vdw-energy-half.md) | Does uneven ray count explain the slow ranks? | No. C2 counts differ by 0.16%, but elapsed time per unit of work varies 2.02×. Spline index reuse correlates with time. |
+| [`__intel_avx_rep_memcpy`](intel-avx-rep-memcpy.md) | Which copies were redundant? | Before `2294a2e`, Fortran halo argument temporaries accounted for 54.37% of this routine's sampled user cycles. |
 | [`halo_pack_3d`](../cupc-ileqm-hybrid.md#z1-4-mib-thread-stack-failure) | Why did Z1 crash with two OpenMP threads per rank? | In the original Intel build, GDB located the fault in the temporary copy. The worker's 6.25 MiB frame exceeded its 4 MiB stack. |
 | [Halo interface history](halo-pack-3d-history.md) | Was the slice passed to C upstream? | Upstream `v2026.2` and fork baseline `57da755` did the work in Fortran. `c088de5` introduced the slice argument for unpack-add; `18d5836` added it for pack and unpack-copy. |
 | [Halo argument passing](halo-pack-3d-codegen.md) | Is the temporary required by the language, flags or CPU? | `ifx` 2026.2 copied the old slice at generic `-O2` and `-O3 -xHOST`; GNU Fortran 12.4 and 13.3 passed it directly. All tested builds passed the new form directly. |
 | [Halo exchange volume](pw-pack-3d-box.md#judgement-on-eliminating-duplicate-data-movement) | Would sending directly to diagonal neighbors save bytes? | No for C2 `8 × 8 × 1`. The two axis sweeps already pack exactly one halo volume; direct exchange triples the box count and changes the order of additions. |
 | [Halo pack by axis](pw-halo-pack-axis.md) | Do the short X copies dominate? | No. Y accounts for 78.17% of bytes and 67.48% of packing time, averaging 0.694 s per rank across both directions. |
+| [Y halo exchange](pw-halo-y-exchange.md) | Replace explicit packing with `MPI_Type_vector`? | Reject. The PW→RS timer fell 0.188 s, but wall time varied more than the gain and peak RSS rose 14.66 MiB/rank. |
 | [`MPI_Alltoallv`](mpi-alltoallv.md) | How much time is inside the collective after synchronizing arrivals? | The synchronized collective averages 7.831 s across C2 ranks. |
-
-The communication and load-balance notes also use earlier, separate runs
-identified by name. The [OT spectral-bound investigation](../cupc-fft-ownership.md#separating-ot-drift-from-the-vdw-change)
-documents the numerical contract used for subsequent comparisons.
 
 ## Reading the C2-64 copy profile
 
-Start with the [post-fix breakdown](memcpy-after-halo.md#where-the-remaining-copies-come-from)
-for the build after `2294a2e`, before the vdW alignment change. The three
-wrapper copy sites disappeared; `memcpy` accounted for 5.74% of the four ranks' sampled
-user cycles. Halo packing and restoration alone account for 3.49%, compared
-with 0.42% for redistribution between RS and PW. The largest remaining
-source is the exchange of boundary cells with neighbors.
+[Capture C2-64](#capture-c2-64) predates both fixes. The [caller breakdown](intel-avx-rep-memcpy.md#denominators-and-lbr-methodology)
+assigns each sample to one copy site. `ifx` copied the packed destination into
+a temporary and back around a useful C++ pack. Both unpack wrappers copied
+their inputs. Passing the first element of each packed slab removed these
+four copy sites without changing the C++ kernels or MPI transfers.
 
-The [mutually exclusive LBR attribution](intel-avx-rep-memcpy.md#denominators-and-lbr-methodology)
-counts each sample once, at the caller that actually performed the copy. The
-same halo operation can include both a useful pack and redundant staging.
-Before the fix, one pack went through these three steps:
-
-1. `ifx` copied the old contents of the packed destination into a temporary.
-2. The C++ kernel packed rows from the original grid into that temporary.
-3. `ifx` copied the temporary back to the packed destination.
-
-Passing the first element of the packed slab lets step 2 write to the final
-buffer. Both unpack wrappers also lose one temporary input copy each.
-The C++ kernels and MPI transfer remain in place.
-
-| Pre-fix copy origin | Share of `__intel_avx_rep_memcpy` self cycles | Share of sampled user cycles |
-| --- | ---: | ---: |
-| Fortran argument temporaries in the three halo wrappers | 54.37% | 6.36% |
-| [PW box copies](pw-pack-3d-box.md) for neighboring halo cells | 26.87% | 3.14% |
-| [PW box copies](pw-pack-3d-box.md) for RS↔PW redistribution | 3.16% | 0.37% |
-| [vdW planes](vdw-plane-copies.md) packed for the current exchange layout | 8.95% | 1.05% |
-| [vdW X-FFT chunks](vdw-plane-copies.md) staged for the modulo-64 alignment check | 4.14% | 0.48% |
-| vdW integer metadata (one sample) | <0.01% | <0.01% |
-| Other callers, including direct box copies, OT and runtime code | 2.50% | 0.29% |
-
-The denominators are 65,927,013,664 and 563,912,025,814 sampled cycles,
-respectively. These are neither byte counts nor a breakdown of all memory
-traffic: inline loads/stores and MPI's own copy routine are outside this
-symbol. The [post-fix timing](intel-avx-rep-memcpy.md#formal-production-implementation-and-verification)
-is a separate experiment.
+In the [RES_NEW profile](memcpy-after-halo.md#where-the-remaining-copies-come-from),
+`memcpy` accounted for 5.74% of sampled user cycles, down from 11.69%.
+[PW box copies](pw-pack-3d-box.md) for halo cells accounted for 3.49% of
+user cycles and RS↔PW redistribution for 0.42%. These samples exclude MPI's
+own copy routine and inline loads/stores. They measure neither bytes nor wall time.
 
 ## Writing a result
 
@@ -79,8 +64,8 @@ experimental builds in scratch. Use relative links to source and other notes.
    spread and numerical checks. Label synthetic replay, fixed work and converged
    runs separately. Give commands or enough detail to reproduce the comparison.
 5. Conclude with **accept**, **reject** or **open** and the reason. Preserve
-   negative results; explicitly correct superseded interpretations. Give at most
-   one next test. In the handoff, link the note and summarize the new finding.
+   negative results. Replace superseded plans with the measured decision and
+   link the note in the handoff.
 
 ## Capture C2-64
 

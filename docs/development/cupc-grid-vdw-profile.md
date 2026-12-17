@@ -3,8 +3,8 @@
 For instruction-level evidence from the later ileqm runs, see the
 [CPU hotspot index](hotspots/README.md).
 
-This follow-up to the [nine-case screen](cdft-neumann-plan.md#charged-cupcice-performance)
-uses `d58d224` and the same inputs, pinning, strict-FP Release flags and
+This historical follow-up to the [nine-case screen](cdft-neumann-plan.md#charged-cupcice-performance)
+used `d58d224` and the same inputs, pinning, strict-FP Release flags and
 `FFTW_PLAN_TYPE ESTIMATE`. The three probes are C1 (Becke, 350 Ry), C2
 (Hirshfeld, 350 Ry) and Z1 (mixed Neumann Z, 600 Ry). These are fixed-work
 profiles, 30 inner SCF iterations for C1/C2 and 10 for Z1. None converged.
@@ -73,9 +73,8 @@ In C1 the explicit copy took 1.492 worker seconds on average and the
 following transpose rose from 0.785 to 1.607 s. The four collective
 regions together rose from 9.736 to 10.047 s per rank. Keep the direct
 path. A smaller FFTW timer alone does not establish a faster job.
-For further vdW work, measure layouts that remove a memory pass across
-the packing, exchange and X transpose boundary. Compare the complete
-sweeps and UKS divergence on both grid sizes.
+The [later ileqm test](hotspots/vdw-plane-copies.md) identified staging
+caused by an unnecessarily strict address check on another FFTW build.
 
 ## Hirshfeld populations
 
@@ -127,10 +126,8 @@ after all threads finished. No per-atom 3D cache was required.
 
 Removing 62 redistributions reduced job time by 3.201 s (3.43%) in this
 single pair. The saving is specific to requests for atomic populations.
-A production implementation should share a read-only grid layout
-interface with `grid_api.F`, not construct an owning RS grid. Check empty
-partitions, local and replicated grids, skew cells, fragment densities,
-mixed CDFT and multiple groups before replacing the existing path.
+The [integrated regression checks](cupc-fft-ownership.md#regression-coverage)
+include skew cells and replicated multi-group Hirshfeld inputs.
 
 ## Grid task distribution
 
@@ -147,10 +144,9 @@ and 22 for Z1. The Z1 input has no CDFT population calculation.
 | C2 | 0.414 | 7.378 | 0.185 | 7.049 |
 | Z1 | 0.280 | 2.703 | 0.182 | 2.407 |
 
-The production CPU path dynamically assigns blocks to threads. Thread zero
-writes to the shared grid, workers use separate buffers and their reduction
-partitions the Z planes. A disjoint Z partition of the **collocation work**
-is a proposal, not the current implementation.
+The profiled CPU path dynamically assigned blocks to threads. Thread zero
+wrote to the shared grid, workers used separate buffers and only their
+reduction partitioned the Z planes.
 
 On C2 the finest level has 2,860–14,461 tasks per rank. Its collocation
 block times span 0.687–4.420 s. Coarser levels partially compensate:
@@ -369,35 +365,19 @@ were `4.547e-13` Ha in energy, about `1e-11` Ha/bohr in force components
 and `6e-12` electrons in the C2 constraint. These timings exclude the
 separate PW-local Hirshfeld change.
 
-### Original proposal and production decision
+### Shared window ownership
 
-The [integrated implementation](cupc-fft-ownership.md#production-exchange)
-supersedes the proposed vdW-only lifetime below. PW and vdW can lease
-different views of the same grid's window. The stride belongs to each
-view; the window belongs to the FFT communicator.
-
-The prototype uses one active plan and allocates the window in addition to
-the ordinary MPI buffers. The UKS forward divergence still needs those
-buffers. The sizes below include 64 bytes reserved for alignment. Summed
-process RSS can count the same shared pages multiple times.
+The [production exchange](cupc-fft-ownership.md#production-exchange) uses
+one communicator-owned window. PW and vdW lease different views with their
+own strides. The prototype measured here had a single active vdW plan and
+retained MPI buffers for UKS forward divergence. Window sizes include 64
+bytes for alignment. Summing process RSS can count shared pages repeatedly.
 
 | Case | PW grid | X planes per rank | Complex stride | Window per node |
 | --- | --- | ---: | ---: | ---: |
 | C2 | 216 × 216 × 360 | 27 | 39,100 | 257.74 MiB |
 | Z1 | 270 × 270 × 450 | 33 or 34 | 61,024 | 502.82 MiB |
 
-1. Store the communicator, window, stride and common byte offset on
-   `vdw_r2c_plan_type`. Allocate once when the two-channel workspace is
-   needed and release collectively in `vdw_r2c_ws_release`. Exercise plan
-   rebuilds, concurrent plans and communicator teardown.
-2. Select the exchange collectively alongside the existing `use_2ch`
-   decision. Check locality, unified MPI window semantics, alignment and
-   memory capacity. Use checked wide arithmetic for the global size and
-   offsets. Keep `Alltoallv` for multi-node and unsupported plans and the
-   single-channel tail. This decision requires no new input or environment
-   variable.
-3. Verify that ranks owning no planes or rays still enter every collective.
-   Test odd channel counts, energy-only runs, spin-restricted inputs and
-   the original multi-node route. Repeat the comparison at 16 ranks × 1
-   thread and on a second machine before selecting a default. The timing
-   results here cover a single node and a single rank/thread layout.
+See the [integrated measurements](cupc-fft-ownership.md#integrated-cupcice-measurements)
+for 8 × 2 and 16 × 1 single-node layouts, and [ileqm scaling](cupc-ileqm-scaling.md)
+for the native MPI route across nodes.

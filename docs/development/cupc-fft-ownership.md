@@ -167,9 +167,8 @@ in the compiled routine. The FFT, MPI calls and solver were unchanged.
 | Full job, maximum rank (s) | 62.299 | 61.322 |
 
 The pointer-only trial ran before the Z1 control. It reduced the inverse
-Laplacian timer by 47.25%. Fix this interface independently before
-considering any shared transport for DCT. These measurements concern
-vacuum Neumann Z, not a dielectric solve.
+Laplacian timer by 47.25% for vacuum Neumann Z. The production fix
+kept DCT-Z communication on MPI. This trial did not use a dielectric.
 
 ## Validation and design decision
 
@@ -182,19 +181,9 @@ and spins matched. Against the corresponding new control, both uninstrumented
 experiments differed by at most `2.274e-13` Ha in final energy and about
 `1e-11` Ha/bohr in any of the 201 atoms' force components.
 
-1. Keep the existing PW, dense vdW and DCT spectral contracts. Share
-   checked sizes, ownership ranges, alignment, and the producer/consumer
-   protocol. Use natural YZ planes for vdW and owner blocks for PW.
-   Do not add a conversion between them.
-2. Own the collective window at a communicator-scoped lifetime boundary.
-   The PW C++ registry evicts plans independently per process; eviction
-   must not invoke collective window teardown. Lease views to operations,
-   keep a common alignment offset across ranks and retain MPI for
-   nonlocal or unsupported layouts. Avoid an extra user switch.
-3. Test a combined build with interleaved controls, 16 × 1 and 8 × 2,
-   concurrent plans, rebinding, empty partitions and multi-node fallback.
-   Check storage with shared-page-aware accounting. The three experiments
-   changed different libraries; their speedups cannot be added.
+The three tests used different libraries. Their speedups cannot be added.
+See the [integrated measurements](#integrated-cupcice-measurements) and
+[regression coverage](#regression-coverage) for the combined implementation.
 
 ## Production exchange
 
@@ -783,6 +772,7 @@ the enclosing `qs_vxc_create` for XC plus nonlocal vdW: 196.569 → 195.194 s
 on C2 and 136.393 → 130.091 s on Z1. The vdW timer now includes deferred
 XC divergence on slabs, and by itself increased from 132.509 to 169.570 s
 and 90.324 to 110.615 s. The paired forward FFT timer also increased.
-The next performance comparison should hold the FFT library fixed and
-measure those paired transforms separately. The large fixed-work 8 × 8
-gain above is distinct from the installed-build time to convergence.
+The [matched X-FFT study](hotspots/vdw-plane-copies.md#c2-fixed-work-abba-without-instrumentation)
+held the FFT library fixed and measured the paired transforms separately.
+That study and the 8 × 8 comparison used fixed work; the installed-build
+comparison here measures time to convergence.
