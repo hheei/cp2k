@@ -387,8 +387,9 @@ CONTAINS
       INTEGER                                            :: handle, np
       INTEGER(C_INT)                                     :: rc
       INTEGER(C_INT64_T)                                 :: r_len, s_len
-      INTEGER(C_INT), DIMENSION(:), POINTER              :: rc_f, rd_f, sc_f, sd_f
-      REAL(C_DOUBLE), DIMENSION(:), POINTER              :: rbuf_f, sbuf_f
+      ! Flat C++ storage; preserve contiguity through the MPI wrapper.
+      INTEGER(C_INT), CONTIGUOUS, DIMENSION(:), POINTER  :: rc_f, rd_f, sc_f, sd_f
+      REAL(C_DOUBLE), CONTIGUOUS, DIMENSION(:), POINTER  :: rbuf_f, sbuf_f
       TYPE(C_PTR)                                        :: in_ptr, out_ptr, rbuf_p, rc_p, rd_p, &
                                                             sbuf_p, sc_p, sd_p
       TYPE(pw_grid_type), POINTER                        :: pw_grid
