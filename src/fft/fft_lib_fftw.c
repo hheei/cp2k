@@ -135,13 +135,41 @@ static inline size_t max_size3(const size_t a, const size_t b, const size_t c) {
 }
 
 /*******************************************************************************
+ * \brief Check whether caller pointers and thread-chunk steps are SIMD-aligned.
+ ******************************************************************************/
+static inline bool fft_ptrs_aligned(const void *in, const void *out,
+                                    const size_t step_in_bytes,
+                                    const size_t step_out_bytes) {
+  if (in == NULL || out == NULL) {
+    return false;
+  }
+  if (fftw_alignment_of((double *)in) != 0 ||
+      fftw_alignment_of((double *)out) != 0) {
+    return false;
+  }
+  if (step_in_bytes != 0 &&
+      fftw_alignment_of((double *)((const char *)in + step_in_bytes)) != 0) {
+    return false;
+  }
+  if (step_out_bytes != 0 &&
+      fftw_alignment_of((double *)((const char *)out + step_out_bytes)) != 0) {
+    return false;
+  }
+  return true;
+}
+
+/*******************************************************************************
  * \brief Decide whether FFTW_ESTIMATE can plan directly on caller pointers.
  ******************************************************************************/
-static inline bool can_plan_with_caller_buffers(const void *grid_in,
+static inline bool can_plan_with_caller_buffers(const fft_key_t key,
+                                                const void *grid_in,
                                                 const void *grid_out,
                                                 const bool inplace) {
   return (fftw_planning_mode == FFTW_ESTIMATE) && (grid_in != NULL) &&
-         (grid_out != NULL) && ((grid_in == grid_out) == inplace);
+         (grid_out != NULL) && ((grid_in == grid_out) == inplace) &&
+         (is_key_unaligned(key) ||
+          (fftw_alignment_of((double *)grid_in) == 0 &&
+           fftw_alignment_of((double *)grid_out) == 0));
 }
 
 /*******************************************************************************
@@ -299,65 +327,73 @@ static inline fftw_plan *get_guru_plan_r2c(const fft_key_t key, void *grid_in,
 }
 
 /*******************************************************************************
- * \brief Register FFTW plans for a threaded batched complex 3D FFT.
- * \param direction FFT direction.
- * \param fft_size Size of the 3D transform.
- * \param number_of_ffts Number of batched transforms.
- * \param in_place Whether the transform is in-place.
- * \param grid_in Input complex grid buffer.
- * \param grid_out Output complex grid buffer.
- * \author Frederick Stein
+ * \brief Acquire full and tail FFTW plans for a threaded batched 3D FFT.
  ******************************************************************************/
-static void
-register_threaded_3d_c2c(const bool direction, const int fft_size[3],
-                         const int number_of_ffts, const bool in_place,
-                         double complex *grid_in, double complex *grid_out) {
+static void acquire_threaded_3d_plans(
+    const bool is_r2c, const bool direction, const int fft_size[3],
+    const int number_of_ffts, const bool in_place, void *grid_in,
+    void *grid_out, int *block_size_out, int *full_blocks_out,
+    int *total_blocks_out, fftw_plan **plan_out, fftw_plan **plan_tail_out) {
   const int number_of_threads = fft_team_size();
   const int block_size =
       (number_of_ffts + number_of_threads - 1) / number_of_threads;
-  const int number_of_full_blocks = number_of_ffts / block_size;
-  fft_key_t key;
-  get_key_3d(direction, fft_size, block_size, false, false, 1, in_place, key);
-  (void)get_nd_plan(key, grid_in, grid_out);
-  if (block_size * number_of_full_blocks != number_of_ffts) {
-    const int block_size_last_thread = number_of_ffts % block_size;
-    fft_key_t key_last;
-    get_key_3d(direction, fft_size, block_size_last_thread, false, false, 1,
-               in_place, key_last);
-    (void)get_nd_plan(key_last, grid_in, grid_out);
+  const int full_blocks = number_of_ffts / block_size;
+  const int tail = number_of_ffts % block_size;
+  const int total_blocks = full_blocks + (tail != 0);
+  const size_t plane = (size_t)fft_size[0] * (size_t)fft_size[1];
+  size_t step_in = 0, step_out = 0;
+  if (total_blocks > 1) {
+    if (is_r2c) {
+      const size_t complex_vol = plane * (size_t)(fft_size[2] / 2 + 1);
+      const size_t real_vol =
+          in_place ? 2 * complex_vol : plane * (size_t)fft_size[2];
+      const size_t step_real = (size_t)block_size * real_vol * sizeof(double);
+      const size_t step_complex =
+          (size_t)block_size * complex_vol * sizeof(double complex);
+      step_in = direction ? step_real : step_complex;
+      step_out = direction ? step_complex : step_real;
+    } else {
+      step_in = (size_t)block_size * plane * (size_t)fft_size[2] *
+                sizeof(double complex);
+      step_out = step_in;
+    }
   }
-}
-
-/*******************************************************************************
- * \brief Register FFTW plans for a threaded batched real-to-complex 3D FFT.
- * \param direction FFT direction.
- * \param fft_size Size of the 3D transform.
- * \param number_of_ffts Number of batched transforms.
- * \param in_place Whether the transform is in-place.
- * \param grid_in Input grid buffer.
- * \param grid_out Output grid buffer.
- * \author Frederick Stein
- ******************************************************************************/
-static void register_threaded_3d_r2c(const bool direction,
-                                     const int fft_size[3],
-                                     const int number_of_ffts,
-                                     const bool in_place, void *grid_in,
-                                     void *grid_out) {
-  const int number_of_threads = fft_team_size();
-  const int block_size =
-      (number_of_ffts + number_of_threads - 1) / number_of_threads;
-  const int number_of_full_blocks = number_of_ffts / block_size;
+  const bool unaligned =
+      !fft_ptrs_aligned(grid_in, grid_out, step_in, step_out);
   fft_key_t key;
-  get_key_3d_r2c(direction, fft_size, block_size, false, false, 1, in_place,
-                 key);
-  (void)get_nd_plan_r2c(key, grid_in, grid_out);
-  if (block_size * number_of_full_blocks != number_of_ffts) {
-    const int block_size_last_thread = number_of_ffts % block_size;
-    fft_key_t key_last;
-    get_key_3d_r2c(direction, fft_size, block_size_last_thread, false, false, 1,
-                   in_place, key_last);
-    (void)get_nd_plan_r2c(key_last, grid_in, grid_out);
+  fftw_plan *plan = NULL, *plan_tail = NULL;
+  if (is_r2c) {
+    get_key_3d_r2c(direction, fft_size, block_size, false, false, 1, in_place,
+                   key);
+    set_key_unaligned(key, unaligned);
+    plan = get_nd_plan_r2c(key, grid_in, grid_out);
+    if (tail != 0) {
+      get_key_3d_r2c(direction, fft_size, tail, false, false, 1, in_place, key);
+      set_key_unaligned(key, unaligned);
+      plan_tail = get_nd_plan_r2c(key, grid_in, grid_out);
+    }
+  } else {
+    get_key_3d(direction, fft_size, block_size, false, false, 1, in_place, key);
+    set_key_unaligned(key, unaligned);
+    plan =
+        get_nd_plan(key, (double complex *)grid_in, (double complex *)grid_out);
+    if (tail != 0) {
+      get_key_3d(direction, fft_size, tail, false, false, 1, in_place, key);
+      set_key_unaligned(key, unaligned);
+      plan_tail = get_nd_plan(key, (double complex *)grid_in,
+                              (double complex *)grid_out);
+    }
   }
+  if (block_size_out != NULL)
+    *block_size_out = block_size;
+  if (full_blocks_out != NULL)
+    *full_blocks_out = full_blocks;
+  if (total_blocks_out != NULL)
+    *total_blocks_out = total_blocks;
+  if (plan_out != NULL)
+    *plan_out = plan;
+  if (plan_tail_out != NULL)
+    *plan_tail_out = plan_tail;
 }
 
 /*******************************************************************************
@@ -376,29 +412,26 @@ static void execute_threaded_3d_c2c(const bool direction, const int fft_size[3],
                                     double complex *grid_in,
                                     double complex *grid_out) {
   const int number_of_threads = fft_team_size();
-  const int block_size =
-      (number_of_ffts + number_of_threads - 1) / number_of_threads;
-  const int number_of_full_blocks = number_of_ffts / block_size;
-  const int total_number_of_blocks =
-      number_of_full_blocks + (number_of_ffts % block_size != 0);
+  int block_size, number_of_full_blocks, total_number_of_blocks;
+  fftw_plan *plan = NULL, *plan_tail = NULL;
+  acquire_threaded_3d_plans(false, direction, fft_size, number_of_ffts,
+                            in_place, grid_in, grid_out, &block_size,
+                            &number_of_full_blocks, &total_number_of_blocks,
+                            &plan, &plan_tail);
   const size_t volume =
       (size_t)fft_size[0] * (size_t)fft_size[1] * (size_t)fft_size[2];
-#pragma omp parallel default(none) num_threads(number_of_threads) shared(      \
-        block_size, number_of_full_blocks, total_number_of_blocks, direction,  \
-            fft_size, grid_in, grid_out, in_place, number_of_ffts, volume)
+#pragma omp parallel default(none) num_threads(number_of_threads)              \
+    shared(block_size, number_of_full_blocks, total_number_of_blocks, plan,    \
+               plan_tail, grid_in, grid_out, volume)
   {
     const int thread_id = omp_get_thread_num();
     const int active_threads = omp_get_num_threads();
-    fft_key_t key;
     for (int block = thread_id; block < total_number_of_blocks;
          block += active_threads) {
-      const bool is_full = block < number_of_full_blocks;
-      const int nffts = is_full ? block_size : number_of_ffts % block_size;
-      get_key_3d(direction, fft_size, nffts, false, false, 1, in_place, key);
-      fftw_plan *plan = get_nd_plan(key, grid_in, grid_out);
+      fftw_plan *p = (block < number_of_full_blocks) ? plan : plan_tail;
       const ptrdiff_t offset =
           (ptrdiff_t)block * (ptrdiff_t)block_size * (ptrdiff_t)volume;
-      fftw_execute_dft(*plan, grid_in + offset, grid_out + offset);
+      fftw_execute_dft(*p, grid_in + offset, grid_out + offset);
     }
   }
 }
@@ -418,40 +451,34 @@ static void execute_threaded_3d_r2c(const bool direction, const int fft_size[3],
                                     const bool in_place, void *grid_in,
                                     void *grid_out) {
   const int number_of_threads = fft_team_size();
-  const int block_size =
-      (number_of_ffts + number_of_threads - 1) / number_of_threads;
-  const int number_of_full_blocks = number_of_ffts / block_size;
-  const int total_number_of_blocks =
-      number_of_full_blocks + (number_of_ffts % block_size != 0);
+  int block_size, number_of_full_blocks, total_number_of_blocks;
+  fftw_plan *plan = NULL, *plan_tail = NULL;
+  acquire_threaded_3d_plans(true, direction, fft_size, number_of_ffts, in_place,
+                            grid_in, grid_out, &block_size,
+                            &number_of_full_blocks, &total_number_of_blocks,
+                            &plan, &plan_tail);
   const size_t real_volume =
       (size_t)fft_size[0] * (size_t)fft_size[1] * (size_t)fft_size[2];
   const size_t complex_volume =
       (size_t)fft_size[0] * (size_t)fft_size[1] * (size_t)(fft_size[2] / 2 + 1);
   const size_t real_offset = in_place ? 2 * complex_volume : real_volume;
-#pragma omp parallel default(none) num_threads(number_of_threads)              \
-    shared(block_size, number_of_full_blocks, total_number_of_blocks,          \
-               direction, fft_size, grid_in, grid_out, in_place,               \
-               number_of_ffts, complex_volume, real_offset)
+#pragma omp parallel default(none) num_threads(number_of_threads) shared(      \
+        block_size, number_of_full_blocks, total_number_of_blocks, direction,  \
+            plan, plan_tail, grid_in, grid_out, complex_volume, real_offset)
   {
     const int thread_id = omp_get_thread_num();
     const int active_threads = omp_get_num_threads();
-    fft_key_t key;
     for (int block = thread_id; block < total_number_of_blocks;
          block += active_threads) {
-      const bool is_full = block < number_of_full_blocks;
-      const int nffts = is_full ? block_size : number_of_ffts % block_size;
-      get_key_3d_r2c(direction, fft_size, nffts, false, false, 1, in_place,
-                     key);
-      fftw_plan *plan = get_nd_plan_r2c(key, grid_in, grid_out);
+      fftw_plan *p = (block < number_of_full_blocks) ? plan : plan_tail;
       const ptrdiff_t start = (ptrdiff_t)block * (ptrdiff_t)block_size;
       if (direction) {
         fftw_execute_dft_r2c(
-            *plan, (double *)grid_in + start * (ptrdiff_t)real_offset,
+            *p, (double *)grid_in + start * (ptrdiff_t)real_offset,
             (double complex *)grid_out + start * (ptrdiff_t)complex_volume);
       } else {
         fftw_execute_dft_c2r(
-            *plan,
-            (double complex *)grid_in + start * (ptrdiff_t)complex_volume,
+            *p, (double complex *)grid_in + start * (ptrdiff_t)complex_volume,
             (double *)grid_out + start * (ptrdiff_t)real_offset);
       }
     }
@@ -482,27 +509,44 @@ static void acquire_threaded_3d_r2c_1d(
     const int tail = extent % block_sizes[stage];
     const bool needs_tail = tail != 0;
     if (stage == 0) {
+      const size_t step = (total_number_of_blocks[0] > 1)
+                              ? (size_t)block_sizes[0] * sizeof(double complex)
+                              : 0;
+      const void *chk_in = (input_c != NULL) ? input_c : grid_complex;
+      const void *chk_out = (output_c != NULL) ? output_c : grid_complex;
+      const bool unaligned = !fft_ptrs_aligned(chk_in, chk_out, step, step);
       fft_iodim dim = {.n = fft_size[0], .is = ny_half, .os = ny_half};
       fft_iodim howmany = {.n = block_sizes[0], .is = 1, .os = 1};
       fft_key_t key;
       get_key_guru(direction, 1, &dim, 1, &howmany, 1, in_place, key);
+      set_key_unaligned(key, unaligned);
       plans[0] = get_guru_plan(key, input_c, output_c);
       if (needs_tail) {
         howmany.n = tail;
         get_key_guru(direction, 1, &dim, 1, &howmany, 1, in_place, key);
+        set_key_unaligned(key, unaligned);
         plans_last_thread[0] = get_guru_plan(key, input_c, output_c);
       }
     } else if (stage == 1) {
+      const size_t step = (total_number_of_blocks[1] > 1)
+                              ? (size_t)block_sizes[1] * (size_t)fft_size[1] *
+                                    (size_t)half * sizeof(double complex)
+                              : 0;
+      const void *chk_in = (output_c != NULL) ? output_c : grid_complex;
+      const void *chk_out = (input_c != NULL) ? input_c : grid_complex;
+      const bool unaligned = !fft_ptrs_aligned(chk_in, chk_out, step, step);
       fft_iodim dim = {.n = fft_size[1], .is = half, .os = half};
       fft_iodim howmany[2] = {
           {.n = block_sizes[1], .is = ny_half, .os = ny_half},
           {.n = half, .is = 1, .os = 1}};
       fft_key_t key;
       get_key_guru(direction, 1, &dim, 2, howmany, 1, in_place, key);
+      set_key_unaligned(key, unaligned);
       plans[1] = get_guru_plan(key, output_c, input_c);
       if (needs_tail) {
         howmany[0].n = tail;
         get_key_guru(direction, 1, &dim, 2, howmany, 1, in_place, key);
+        set_key_unaligned(key, unaligned);
         plans_last_thread[1] = get_guru_plan(key, output_c, input_c);
       }
     } else {
@@ -510,16 +554,31 @@ static void acquire_threaded_3d_r2c_1d(
       const int complex_stride = half;
       void *stage_in = direction ? (void *)grid_real : (void *)grid_complex;
       void *stage_out = direction ? (void *)grid_complex : (void *)grid_real;
+      const size_t step_real =
+          (total_number_of_blocks[2] > 1)
+              ? (size_t)block_sizes[2] * (size_t)real_stride * sizeof(double)
+              : 0;
+      const size_t step_complex = (total_number_of_blocks[2] > 1)
+                                      ? (size_t)block_sizes[2] *
+                                            (size_t)complex_stride *
+                                            sizeof(double complex)
+                                      : 0;
+      const size_t step_in = direction ? step_real : step_complex;
+      const size_t step_out = direction ? step_complex : step_real;
+      const bool unaligned =
+          !fft_ptrs_aligned(stage_in, stage_out, step_in, step_out);
       fft_iodim dim = {.n = fft_size[2], .is = 1, .os = 1};
       fft_iodim howmany = {.n = block_sizes[2],
                            .is = direction ? real_stride : complex_stride,
                            .os = direction ? complex_stride : real_stride};
       fft_key_t key;
       get_key_guru_r2c(direction, 1, &dim, 1, &howmany, 1, in_place, key);
+      set_key_unaligned(key, unaligned);
       plans[2] = get_guru_plan_r2c(key, stage_in, stage_out);
       if (needs_tail) {
         howmany.n = tail;
         get_key_guru_r2c(direction, 1, &dim, 1, &howmany, 1, in_place, key);
+        set_key_unaligned(key, unaligned);
         plans_last_thread[2] = get_guru_plan_r2c(key, stage_in, stage_out);
       }
     }
@@ -681,11 +740,14 @@ static void acquire_threaded_3d_c2c_1d(
     fft_iodim howmany[2];
     int rank = 1;
     int howmany_rank = 1;
+    size_t step_bytes = 0;
     double complex *stage_in = grid_in;
     double complex *stage_out = grid_out;
     if (stage == 0) {
       dim[0] = (fft_iodim){.n = fft_size[0], .is = nyz, .os = nyz};
       howmany[0] = (fft_iodim){.n = block_sizes[0], .is = 1, .os = 1};
+      if (total_number_of_blocks[0] > 1)
+        step_bytes = (size_t)block_sizes[0] * sizeof(double complex);
     } else if (stage == 1) {
       dim[0] =
           (fft_iodim){.n = fft_size[1], .is = fft_size[2], .os = fft_size[2]};
@@ -694,19 +756,29 @@ static void acquire_threaded_3d_c2c_1d(
       howmany_rank = 2;
       stage_in = grid_out;
       stage_out = grid_in;
+      if (total_number_of_blocks[1] > 1)
+        step_bytes = (size_t)block_sizes[1] * (size_t)fft_size[1] *
+                     (size_t)fft_size[2] * sizeof(double complex);
     } else {
       dim[0] = (fft_iodim){.n = fft_size[2], .is = 1, .os = 1};
       howmany[0] = (fft_iodim){
           .n = block_sizes[2], .is = fft_size[2], .os = fft_size[2]};
+      if (total_number_of_blocks[2] > 1)
+        step_bytes = (size_t)block_sizes[2] * (size_t)fft_size[2] *
+                     sizeof(double complex);
     }
 
+    const bool unaligned =
+        !fft_ptrs_aligned(stage_in, stage_out, step_bytes, step_bytes);
     fft_key_t key;
     get_key_guru(direction, rank, dim, howmany_rank, howmany, 1, in_place, key);
+    set_key_unaligned(key, unaligned);
     plans[stage] = get_guru_plan(key, stage_in, stage_out);
     if (needs_tail) {
       howmany[0].n = tail;
       get_key_guru(direction, rank, dim, howmany_rank, howmany, 1, in_place,
                    key);
+      set_key_unaligned(key, unaligned);
       plans_last_thread[stage] = get_guru_plan(key, stage_in, stage_out);
     }
   }
@@ -1133,10 +1205,11 @@ static fftw_plan *create_nd_plan(const fft_key_t key, double complex *grid_in,
   if (grid_in != NULL && grid_out != NULL) {
     cp_assert((grid_in == grid_out) == inplace);
   }
-  const unsigned flags = (unsigned)fftw_planning_mode;
+  const unsigned flags = (unsigned)fftw_planning_mode |
+                         (is_key_unaligned(key) ? FFTW_UNALIGNED : 0U);
   double complex *plan_in = NULL, *plan_out = NULL;
   const bool use_caller =
-      can_plan_with_caller_buffers(grid_in, grid_out, inplace);
+      can_plan_with_caller_buffers(key, grid_in, grid_out, inplace);
   if (use_caller) {
     plan_in = grid_in;
     plan_out = grid_out;
@@ -1193,12 +1266,13 @@ static fftw_plan *create_nd_plan_r2c(const fft_key_t key, void *grid_in,
   if (grid_in != NULL && grid_out != NULL) {
     cp_assert((grid_in == grid_out) == inplace);
   }
-  const unsigned flags = (unsigned)fftw_planning_mode;
+  const unsigned flags = (unsigned)fftw_planning_mode |
+                         (is_key_unaligned(key) ? FFTW_UNALIGNED : 0U);
   void *plan_in = NULL, *plan_out = NULL;
   double *alloc1 = NULL;
   double complex *alloc2 = NULL;
   const bool use_caller =
-      can_plan_with_caller_buffers(grid_in, grid_out, inplace);
+      can_plan_with_caller_buffers(key, grid_in, grid_out, inplace);
   if (use_caller) {
     plan_in = grid_in;
     plan_out = grid_out;
@@ -1259,10 +1333,11 @@ static fftw_plan *create_guru_plan(const fft_key_t key, double complex *grid_in,
   if (grid_in != NULL && grid_out != NULL) {
     cp_assert((grid_in == grid_out) == inplace);
   }
-  const unsigned flags = (unsigned)fftw_planning_mode;
+  const unsigned flags = (unsigned)fftw_planning_mode |
+                         (is_key_unaligned(key) ? FFTW_UNALIGNED : 0U);
   double complex *plan_in = NULL, *plan_out = NULL;
   const bool use_caller =
-      can_plan_with_caller_buffers(grid_in, grid_out, inplace);
+      can_plan_with_caller_buffers(key, grid_in, grid_out, inplace);
   if (use_caller) {
     plan_in = grid_in;
     plan_out = grid_out;
@@ -1323,12 +1398,13 @@ static fftw_plan *create_guru_plan_r2c(const fft_key_t key, void *grid_in,
   if (grid_in != NULL && grid_out != NULL) {
     cp_assert((grid_in == grid_out) == inplace);
   }
-  const unsigned flags = (unsigned)fftw_planning_mode;
+  const unsigned flags = (unsigned)fftw_planning_mode |
+                         (is_key_unaligned(key) ? FFTW_UNALIGNED : 0U);
   void *plan_in = NULL, *plan_out = NULL;
   double *alloc1 = NULL;
   double complex *alloc2 = NULL;
   const bool use_caller =
-      can_plan_with_caller_buffers(grid_in, grid_out, inplace);
+      can_plan_with_caller_buffers(key, grid_in, grid_out, inplace);
   if (use_caller) {
     plan_in = grid_in;
     plan_out = grid_out;
@@ -1356,6 +1432,208 @@ static fftw_plan *create_guru_plan_r2c(const fft_key_t key, void *grid_in,
   omp_unset_nest_lock(&cache_lock);
   return plan;
 }
+
+/*******************************************************************************
+ * \brief Acquire full and optional tail plans for a local 1D batched FFT.
+ ******************************************************************************/
+static void
+acquire_1d_plans(const bool is_r2c, const bool direction, const int fft_size,
+                 const int number_of_ffts, const bool transpose_in,
+                 const bool transpose_out, const int leading_dimension_in,
+                 const int leading_dimension_out, const bool in_place,
+                 const bool use_blocked, void *grid_in, void *grid_out,
+                 int *full_blocks_out, int *total_blocks_out,
+                 ptrdiff_t *offset_in_out, ptrdiff_t *offset_out_out,
+                 fftw_plan **plan_out, fftw_plan **plan_tail_out) {
+  const int number_of_threads = fft_team_size();
+  const size_t in_elem =
+      (is_r2c && direction) ? sizeof(double) : sizeof(double complex);
+  const size_t out_elem =
+      (is_r2c && !direction) ? sizeof(double) : sizeof(double complex);
+  fftw_plan *plan = NULL, *plan_tail = NULL;
+  int full_blocks = 0, total_blocks = 0;
+  ptrdiff_t offset_in = 0, offset_out = 0;
+  fft_key_t key;
+  if (use_blocked) {
+    const int block_size =
+        (number_of_ffts + number_of_threads - 1) / number_of_threads;
+    full_blocks = number_of_ffts / block_size;
+    const int tail = number_of_ffts % block_size;
+    total_blocks = full_blocks + (tail != 0);
+    offset_in = transpose_in
+                    ? (ptrdiff_t)block_size
+                    : (ptrdiff_t)block_size * (ptrdiff_t)leading_dimension_in;
+    offset_out = transpose_out
+                     ? (ptrdiff_t)block_size
+                     : (ptrdiff_t)block_size * (ptrdiff_t)leading_dimension_out;
+    const size_t step_in = (total_blocks > 1) ? (size_t)offset_in * in_elem : 0;
+    const size_t step_out =
+        (total_blocks > 1) ? (size_t)offset_out * out_elem : 0;
+    const bool unaligned =
+        !fft_ptrs_aligned(grid_in, grid_out, step_in, step_out);
+    if (is_r2c) {
+      get_key_1d_r2c(direction, fft_size, block_size, transpose_in,
+                     transpose_out, leading_dimension_in, leading_dimension_out,
+                     1, in_place, key);
+      set_key_unaligned(key, unaligned);
+      plan = get_nd_plan_r2c(key, grid_in, grid_out);
+      if (tail != 0) {
+        get_key_1d_r2c(direction, fft_size, tail, transpose_in, transpose_out,
+                       leading_dimension_in, leading_dimension_out, 1, in_place,
+                       key);
+        set_key_unaligned(key, unaligned);
+        plan_tail = get_nd_plan_r2c(key, grid_in, grid_out);
+      }
+    } else {
+      get_key_1d(direction, fft_size, block_size, transpose_in, transpose_out,
+                 leading_dimension_in, leading_dimension_out, 1, in_place, key);
+      set_key_unaligned(key, unaligned);
+      plan = get_nd_plan(key, (double complex *)grid_in,
+                         (double complex *)grid_out);
+      if (tail != 0) {
+        get_key_1d(direction, fft_size, tail, transpose_in, transpose_out,
+                   leading_dimension_in, leading_dimension_out, 1, in_place,
+                   key);
+        set_key_unaligned(key, unaligned);
+        plan_tail = get_nd_plan(key, (double complex *)grid_in,
+                                (double complex *)grid_out);
+      }
+    }
+  } else {
+    const bool unaligned = !fft_ptrs_aligned(grid_in, grid_out, 0, 0);
+    if (is_r2c) {
+      get_key_1d_r2c(direction, fft_size, number_of_ffts, transpose_in,
+                     transpose_out, leading_dimension_in, leading_dimension_out,
+                     number_of_threads, in_place, key);
+      set_key_unaligned(key, unaligned);
+      plan = get_nd_plan_r2c(key, grid_in, grid_out);
+    } else {
+      get_key_1d(direction, fft_size, number_of_ffts, transpose_in,
+                 transpose_out, leading_dimension_in, leading_dimension_out,
+                 number_of_threads, in_place, key);
+      set_key_unaligned(key, unaligned);
+      plan = get_nd_plan(key, (double complex *)grid_in,
+                         (double complex *)grid_out);
+    }
+  }
+  if (full_blocks_out != NULL)
+    *full_blocks_out = full_blocks;
+  if (total_blocks_out != NULL)
+    *total_blocks_out = total_blocks;
+  if (offset_in_out != NULL)
+    *offset_in_out = offset_in;
+  if (offset_out_out != NULL)
+    *offset_out_out = offset_out;
+  if (plan_out != NULL)
+    *plan_out = plan;
+  if (plan_tail_out != NULL)
+    *plan_tail_out = plan_tail;
+}
+
+/*******************************************************************************
+ * \brief Acquire full and optional tail plans for a local 2D batched FFT.
+ ******************************************************************************/
+static void acquire_2d_plans(const bool is_r2c, const bool direction,
+                             const int fft_size[2], const int number_of_ffts,
+                             const bool transpose_in, const bool transpose_out,
+                             const bool in_place, const bool use_blocked,
+                             void *grid_in, void *grid_out,
+                             int *full_blocks_out, int *total_blocks_out,
+                             ptrdiff_t *offset_in_out,
+                             ptrdiff_t *offset_out_out, fftw_plan **plan_out,
+                             fftw_plan **plan_tail_out) {
+  const int number_of_threads = fft_team_size();
+  const int full_slice = checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
+  const int64_t half = (int64_t)(fft_size[1] / 2) + 1;
+  const int complex_slice = checked_int_prod2(fft_size[0], half);
+  const int real_slice = checked_int_prod2(
+      fft_size[0], in_place ? 2 * half : (int64_t)fft_size[1]);
+  const int in_slice = !is_r2c     ? full_slice
+                       : direction ? real_slice
+                                   : complex_slice;
+  const int out_slice = !is_r2c     ? full_slice
+                        : direction ? complex_slice
+                                    : real_slice;
+  const int ld_in = transpose_in ? number_of_ffts : in_slice;
+  const int ld_out = transpose_out ? number_of_ffts : out_slice;
+  const size_t in_elem =
+      (is_r2c && direction) ? sizeof(double) : sizeof(double complex);
+  const size_t out_elem =
+      (is_r2c && !direction) ? sizeof(double) : sizeof(double complex);
+  fftw_plan *plan = NULL, *plan_tail = NULL;
+  int full_blocks = 0, total_blocks = 0;
+  ptrdiff_t offset_in = 0, offset_out = 0;
+  fft_key_t key;
+  if (use_blocked) {
+    const int block_size =
+        (number_of_ffts + number_of_threads - 1) / number_of_threads;
+    full_blocks = number_of_ffts / block_size;
+    const int tail = number_of_ffts % block_size;
+    total_blocks = full_blocks + (tail != 0);
+    offset_in = transpose_in ? (ptrdiff_t)block_size
+                             : (ptrdiff_t)block_size * (ptrdiff_t)in_slice;
+    offset_out = transpose_out ? (ptrdiff_t)block_size
+                               : (ptrdiff_t)block_size * (ptrdiff_t)out_slice;
+    const size_t step_in = (total_blocks > 1) ? (size_t)offset_in * in_elem : 0;
+    const size_t step_out =
+        (total_blocks > 1) ? (size_t)offset_out * out_elem : 0;
+    const bool unaligned =
+        !fft_ptrs_aligned(grid_in, grid_out, step_in, step_out);
+    if (is_r2c) {
+      get_key_2d_r2c(direction, fft_size, block_size, transpose_in,
+                     transpose_out, ld_in, ld_out, 1, in_place, key);
+      set_key_unaligned(key, unaligned);
+      plan = get_nd_plan_r2c(key, grid_in, grid_out);
+      if (tail != 0) {
+        get_key_2d_r2c(direction, fft_size, tail, transpose_in, transpose_out,
+                       ld_in, ld_out, 1, in_place, key);
+        set_key_unaligned(key, unaligned);
+        plan_tail = get_nd_plan_r2c(key, grid_in, grid_out);
+      }
+    } else {
+      get_key_2d(direction, fft_size, block_size, transpose_in, transpose_out,
+                 ld_in, ld_out, 1, in_place, key);
+      set_key_unaligned(key, unaligned);
+      plan = get_nd_plan(key, (double complex *)grid_in,
+                         (double complex *)grid_out);
+      if (tail != 0) {
+        get_key_2d(direction, fft_size, tail, transpose_in, transpose_out,
+                   ld_in, ld_out, 1, in_place, key);
+        set_key_unaligned(key, unaligned);
+        plan_tail = get_nd_plan(key, (double complex *)grid_in,
+                                (double complex *)grid_out);
+      }
+    }
+  } else {
+    const bool unaligned = !fft_ptrs_aligned(grid_in, grid_out, 0, 0);
+    if (is_r2c) {
+      get_key_2d_r2c(direction, fft_size, number_of_ffts, transpose_in,
+                     transpose_out, ld_in, ld_out, number_of_threads, in_place,
+                     key);
+      set_key_unaligned(key, unaligned);
+      plan = get_nd_plan_r2c(key, grid_in, grid_out);
+    } else {
+      get_key_2d(direction, fft_size, number_of_ffts, transpose_in,
+                 transpose_out, ld_in, ld_out, number_of_threads, in_place,
+                 key);
+      set_key_unaligned(key, unaligned);
+      plan = get_nd_plan(key, (double complex *)grid_in,
+                         (double complex *)grid_out);
+    }
+  }
+  if (full_blocks_out != NULL)
+    *full_blocks_out = full_blocks;
+  if (total_blocks_out != NULL)
+    *total_blocks_out = total_blocks;
+  if (offset_in_out != NULL)
+    *offset_in_out = offset_in;
+  if (offset_out_out != NULL)
+    *offset_out_out = offset_out;
+  if (plan_out != NULL)
+    *plan_out = plan;
+  if (plan_tail_out != NULL)
+    *plan_tail_out = plan_tail;
+}
 #endif
 
 /*******************************************************************************
@@ -1381,30 +1659,11 @@ void fft_fftw_register_1d_local(
   if (fft_size == 0 || number_of_ffts == 0)
     return;
   const bool in_place = grid_in == grid_out;
-  const int number_of_threads = fft_team_size();
-  if (fftw_planning_mode == FFTW_ESTIMATE) {
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    fft_key_t key;
-    get_key_1d(direction, fft_size, block_size, transpose_in, transpose_out,
-               leading_dimension_in, leading_dimension_out, 1, in_place, key);
-    (void)get_nd_plan(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_1d(direction, fft_size, block_size_last_thread, transpose_in,
-                 transpose_out, leading_dimension_in, leading_dimension_out, 1,
-                 in_place, key);
-      (void)get_nd_plan(key, grid_in, grid_out);
-    }
-  } else {
-    fft_key_t key;
-    get_key_1d(direction, fft_size, number_of_ffts, transpose_in, transpose_out,
-               leading_dimension_in, leading_dimension_out, fft_team_size(),
-               in_place, key);
-    (void)get_nd_plan(key, grid_in, grid_out);
-  }
+  const bool use_blocked = (fftw_planning_mode == FFTW_ESTIMATE);
+  acquire_1d_plans(false, direction, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, leading_dimension_in, leading_dimension_out,
+                   in_place, use_blocked, grid_in, grid_out, NULL, NULL, NULL,
+                   NULL, NULL, NULL);
 #else
   (void)direction;
   (void)fft_size;
@@ -1443,33 +1702,14 @@ void fft_fftw_register_1d_r2c_local(const int fft_size,
   if (fft_size == 0 || number_of_ffts == 0)
     return;
   const bool in_place = grid_in == (double *)grid_out;
-  const int number_of_threads = fft_team_size();
   // The self-written plans do not work with in-place transforms using the
   // transposed format
-  if (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in)) {
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    fft_key_t key;
-    get_key_1d_r2c(true, fft_size, block_size, transpose_in, transpose_out,
-                   leading_dimension_in, leading_dimension_out, 1, in_place,
-                   key);
-    (void)get_nd_plan_r2c(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_1d_r2c(true, fft_size, block_size_last_thread, transpose_in,
-                     transpose_out, leading_dimension_in, leading_dimension_out,
-                     1, in_place, key);
-      (void)get_nd_plan_r2c(key, grid_in, grid_out);
-    }
-  } else {
-    fft_key_t key;
-    get_key_1d_r2c(true, fft_size, number_of_ffts, transpose_in, transpose_out,
-                   leading_dimension_in, leading_dimension_out, fft_team_size(),
-                   in_place, key);
-    (void)get_nd_plan_r2c(key, grid_in, grid_out);
-  }
+  const bool use_blocked =
+      (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in));
+  acquire_1d_plans(true, true, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, leading_dimension_in, leading_dimension_out,
+                   in_place, use_blocked, grid_in, grid_out, NULL, NULL, NULL,
+                   NULL, NULL, NULL);
 #else
   (void)fft_size;
   (void)number_of_ffts;
@@ -1507,33 +1747,14 @@ void fft_fftw_register_1d_c2r_local(const int fft_size,
   if (fft_size == 0 || number_of_ffts == 0)
     return;
   const bool in_place = (double *)grid_in == grid_out;
-  const int number_of_threads = fft_team_size();
   // The self-written plans do not work with in-place transforms using the
   // transposed format
-  if (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in)) {
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    fft_key_t key;
-    get_key_1d_r2c(false, fft_size, block_size, transpose_in, transpose_out,
-                   leading_dimension_in, leading_dimension_out, 1, in_place,
-                   key);
-    (void)get_nd_plan_r2c(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_1d_r2c(false, fft_size, block_size_last_thread, transpose_in,
-                     transpose_out, leading_dimension_in, leading_dimension_out,
-                     1, in_place, key);
-      (void)get_nd_plan_r2c(key, grid_in, grid_out);
-    }
-  } else {
-    fft_key_t key;
-    get_key_1d_r2c(false, fft_size, number_of_ffts, transpose_in, transpose_out,
-                   leading_dimension_in, leading_dimension_out, fft_team_size(),
-                   in_place, key);
-    (void)get_nd_plan_r2c(key, grid_in, grid_out);
-  }
+  const bool use_blocked =
+      (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in));
+  acquire_1d_plans(true, false, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, leading_dimension_in, leading_dimension_out,
+                   in_place, use_blocked, grid_in, grid_out, NULL, NULL, NULL,
+                   NULL, NULL, NULL);
 #else
   (void)fft_size;
   (void)number_of_ffts;
@@ -1569,31 +1790,10 @@ void fft_fftw_register_2d_local(const bool direction, const int fft_size[2],
   if (fft_size[0] == 0 || fft_size[1] == 0 || number_of_ffts == 0)
     return;
   const bool in_place = grid_in == grid_out;
-  const int slice = checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
-  const int ld_in = transpose_in ? number_of_ffts : slice;
-  const int ld_out = transpose_out ? number_of_ffts : slice;
-  const int number_of_threads = fft_team_size();
-  if (fftw_planning_mode == FFTW_ESTIMATE) {
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    fft_key_t key;
-    get_key_2d(direction, fft_size, block_size, transpose_in, transpose_out,
-               ld_in, ld_out, 1, in_place, key);
-    (void)get_nd_plan(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_2d(direction, fft_size, block_size_last_thread, transpose_in,
-                 transpose_out, ld_in, ld_out, 1, in_place, key);
-      (void)get_nd_plan(key, grid_in, grid_out);
-    }
-  } else {
-    fft_key_t key;
-    get_key_2d(direction, fft_size, number_of_ffts, transpose_in, transpose_out,
-               ld_in, ld_out, fft_team_size(), in_place, key);
-    (void)get_nd_plan(key, grid_in, grid_out);
-  }
+  const bool use_blocked = (fftw_planning_mode == FFTW_ESTIMATE);
+  acquire_2d_plans(false, direction, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, in_place, use_blocked, grid_in, grid_out,
+                   NULL, NULL, NULL, NULL, NULL, NULL);
 #else
   (void)direction;
   (void)fft_size;
@@ -1626,37 +1826,13 @@ void fft_fftw_register_2d_r2c_local(const int fft_size[2],
   if (fft_size[0] == 0 || fft_size[1] == 0 || number_of_ffts == 0)
     return;
   const bool in_place = grid_in == (double *)grid_out;
-  (void)checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
-  const int64_t half = (int64_t)(fft_size[1] / 2) + 1;
-  const int complex_slice = checked_int_prod2(fft_size[0], half);
-  const int real_slice = checked_int_prod2(
-      fft_size[0], in_place ? 2 * half : (int64_t)fft_size[1]);
-  const int ld_in = transpose_in ? number_of_ffts : real_slice;
-  const int ld_out = transpose_out ? number_of_ffts : complex_slice;
-  const int number_of_threads = fft_team_size();
   // The self-written plans do not work with in-place transforms using the
   // transposed format
-  if (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in)) {
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    fft_key_t key;
-    get_key_2d_r2c(true, fft_size, block_size, transpose_in, transpose_out,
-                   ld_in, ld_out, 1, in_place, key);
-    (void)get_nd_plan_r2c(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_2d_r2c(true, fft_size, block_size_last_thread, transpose_in,
-                     transpose_out, ld_in, ld_out, 1, in_place, key);
-      (void)get_nd_plan_r2c(key, grid_in, grid_out);
-    }
-  } else {
-    fft_key_t key;
-    get_key_2d_r2c(true, fft_size, number_of_ffts, transpose_in, transpose_out,
-                   ld_in, ld_out, fft_team_size(), in_place, key);
-    (void)get_nd_plan_r2c(key, grid_in, grid_out);
-  }
+  const bool use_blocked =
+      (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in));
+  acquire_2d_plans(true, true, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, in_place, use_blocked, grid_in, grid_out,
+                   NULL, NULL, NULL, NULL, NULL, NULL);
 #else
   (void)fft_size;
   (void)number_of_ffts;
@@ -1688,37 +1864,13 @@ void fft_fftw_register_2d_c2r_local(const int fft_size[2],
   if (fft_size[0] == 0 || fft_size[1] == 0 || number_of_ffts == 0)
     return;
   const bool in_place = (double *)grid_in == grid_out;
-  (void)checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
-  const int64_t half = (int64_t)(fft_size[1] / 2) + 1;
-  const int complex_slice = checked_int_prod2(fft_size[0], half);
-  const int real_slice = checked_int_prod2(
-      fft_size[0], in_place ? 2 * half : (int64_t)fft_size[1]);
-  const int ld_in = transpose_in ? number_of_ffts : complex_slice;
-  const int ld_out = transpose_out ? number_of_ffts : real_slice;
-  const int number_of_threads = fft_team_size();
   // The self-written plans do not work with in-place transforms using the
   // transposed format
-  if (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in)) {
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    fft_key_t key;
-    get_key_2d_r2c(false, fft_size, block_size, transpose_in, transpose_out,
-                   ld_in, ld_out, 1, in_place, key);
-    (void)get_nd_plan_r2c(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_2d_r2c(false, fft_size, block_size_last_thread, transpose_in,
-                     transpose_out, ld_in, ld_out, 1, in_place, key);
-      (void)get_nd_plan_r2c(key, grid_in, grid_out);
-    }
-  } else {
-    fft_key_t key;
-    get_key_2d_r2c(false, fft_size, number_of_ffts, transpose_in, transpose_out,
-                   ld_in, ld_out, fft_team_size(), in_place, key);
-    (void)get_nd_plan_r2c(key, grid_in, grid_out);
-  }
+  const bool use_blocked =
+      (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in));
+  acquire_2d_plans(true, false, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, in_place, use_blocked, grid_in, grid_out,
+                   NULL, NULL, NULL, NULL, NULL, NULL);
 #else
   (void)fft_size;
   (void)number_of_ffts;
@@ -1755,8 +1907,9 @@ void fft_fftw_register_3d_local(const bool direction, const int fft_size[3],
   const bool in_place = grid_in == grid_out;
   if (number_of_ffts > 1 &&
       use_threaded_3d(fft_size, transpose_in, transpose_out, in_place)) {
-    register_threaded_3d_c2c(direction, fft_size, number_of_ffts, in_place,
-                             grid_in, grid_out);
+    acquire_threaded_3d_plans(false, direction, fft_size, number_of_ffts,
+                              in_place, grid_in, grid_out, NULL, NULL, NULL,
+                              NULL, NULL);
   } else if (number_of_ffts == 1 &&
              use_threaded_3d(fft_size, transpose_in, transpose_out, in_place)) {
     register_threaded_3d_c2c_1d(direction, fft_size, in_place, grid_in,
@@ -1765,6 +1918,7 @@ void fft_fftw_register_3d_local(const bool direction, const int fft_size[3],
     fft_key_t key;
     get_key_3d(direction, fft_size, number_of_ffts, transpose_in, transpose_out,
                fft_team_size(), in_place, key);
+    set_key_unaligned(key, !fft_ptrs_aligned(grid_in, grid_out, 0, 0));
     (void)get_nd_plan(key, grid_in, grid_out);
   }
 #else
@@ -1801,8 +1955,8 @@ void fft_fftw_register_3d_r2c_local(const int fft_size[3],
   const bool in_place = grid_in == (double *)grid_out;
   if (number_of_ffts > 1 &&
       use_threaded_3d(fft_size, transpose_in, transpose_out, in_place)) {
-    register_threaded_3d_r2c(true, fft_size, number_of_ffts, in_place, grid_in,
-                             grid_out);
+    acquire_threaded_3d_plans(true, true, fft_size, number_of_ffts, in_place,
+                              grid_in, grid_out, NULL, NULL, NULL, NULL, NULL);
   } else if (number_of_ffts == 1 &&
              use_threaded_3d(fft_size, transpose_in, transpose_out, in_place)) {
     register_threaded_3d_r2c_1d(true, fft_size, in_place, grid_in, grid_out);
@@ -1810,6 +1964,7 @@ void fft_fftw_register_3d_r2c_local(const int fft_size[3],
     fft_key_t key;
     get_key_3d_r2c(true, fft_size, number_of_ffts, transpose_in, transpose_out,
                    fft_team_size(), in_place, key);
+    set_key_unaligned(key, !fft_ptrs_aligned(grid_in, grid_out, 0, 0));
     (void)get_nd_plan_r2c(key, grid_in, grid_out);
   }
 #else
@@ -1846,8 +2001,8 @@ void fft_fftw_register_3d_c2r_local(const int fft_size[3],
   const bool in_place = (double *)grid_in == grid_out;
   if (number_of_ffts > 1 &&
       use_threaded_3d(fft_size, transpose_in, transpose_out, in_place)) {
-    register_threaded_3d_r2c(false, fft_size, number_of_ffts, in_place, grid_in,
-                             grid_out);
+    acquire_threaded_3d_plans(true, false, fft_size, number_of_ffts, in_place,
+                              grid_in, grid_out, NULL, NULL, NULL, NULL, NULL);
   } else if (number_of_ffts == 1 &&
              use_threaded_3d(fft_size, transpose_in, transpose_out, in_place)) {
     register_threaded_3d_r2c_1d(false, fft_size, in_place, grid_out, grid_in);
@@ -1855,6 +2010,7 @@ void fft_fftw_register_3d_c2r_local(const int fft_size[3],
     fft_key_t key;
     get_key_3d_r2c(false, fft_size, number_of_ffts, transpose_in, transpose_out,
                    fft_team_size(), in_place, key);
+    set_key_unaligned(key, !fft_ptrs_aligned(grid_in, grid_out, 0, 0));
     (void)get_nd_plan_r2c(key, grid_in, grid_out);
   }
 #else
@@ -1892,33 +2048,18 @@ void fft_fftw_1d_local(const bool direction, const int fft_size,
     return;
   const bool in_place = grid_in == grid_out;
   const int number_of_threads = fft_team_size();
-  if (number_of_threads == 1 && fftw_planning_mode == FFTW_ESTIMATE) {
+  const bool use_blocked =
+      (number_of_threads == 1 && fftw_planning_mode == FFTW_ESTIMATE);
+  int number_of_full_blocks, total_number_of_blocks;
+  ptrdiff_t offset_in, offset_out;
+  fftw_plan *plan = NULL, *plan_last_thread = NULL;
+  acquire_1d_plans(false, direction, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, leading_dimension_in, leading_dimension_out,
+                   in_place, use_blocked, grid_in, grid_out,
+                   &number_of_full_blocks, &total_number_of_blocks, &offset_in,
+                   &offset_out, &plan, &plan_last_thread);
+  if (use_blocked) {
     // Called from inside an OpenMP region: use the original batched strategy.
-    fftw_plan *plan = NULL, *plan_last_thread = NULL;
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    const int total_number_of_blocks =
-        number_of_full_blocks + (number_of_ffts % block_size != 0);
-    fft_key_t key;
-    get_key_1d(direction, fft_size, block_size, transpose_in, transpose_out,
-               leading_dimension_in, leading_dimension_out, 1, in_place, key);
-    plan = get_nd_plan(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key_last;
-      get_key_1d(direction, fft_size, block_size_last_thread, transpose_in,
-                 transpose_out, leading_dimension_in, leading_dimension_out, 1,
-                 in_place, key_last);
-      plan_last_thread = get_nd_plan(key_last, grid_in, grid_out);
-    }
-    const ptrdiff_t offset_in =
-        transpose_in ? (ptrdiff_t)block_size
-                     : (ptrdiff_t)block_size * (ptrdiff_t)leading_dimension_in;
-    const ptrdiff_t offset_out =
-        transpose_out
-            ? (ptrdiff_t)block_size
-            : (ptrdiff_t)block_size * (ptrdiff_t)leading_dimension_out;
 #pragma omp parallel num_threads(number_of_threads) default(none)              \
     shared(number_of_full_blocks, plan, grid_in, grid_out, offset_in,          \
                offset_out, plan_last_thread, total_number_of_blocks)
@@ -1934,11 +2075,6 @@ void fft_fftw_1d_local(const bool direction, const int fft_size,
       }
     }
   } else {
-    fft_key_t key;
-    get_key_1d(direction, fft_size, number_of_ffts, transpose_in, transpose_out,
-               leading_dimension_in, leading_dimension_out, number_of_threads,
-               in_place, key);
-    fftw_plan *plan = get_nd_plan(key, grid_in, grid_out);
     fftw_execute_dft(*plan, grid_in, grid_out);
   }
 #else
@@ -1977,36 +2113,19 @@ void fft_fftw_1d_r2c_local(const int fft_size, const int number_of_ffts,
   if (fft_size == 0 || number_of_ffts == 0)
     return;
   const bool in_place = grid_in == (double *)grid_out;
-  const int number_of_threads = fft_team_size();
   // The self-written plans do not work with in-place transforms using the
   // transposed format
-  if (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in)) {
-    fftw_plan *plan = NULL, *plan_last_thread = NULL;
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    const int total_number_of_blocks =
-        number_of_full_blocks + (number_of_ffts % block_size != 0);
-    fft_key_t key;
-    get_key_1d_r2c(true, fft_size, block_size, transpose_in, transpose_out,
-                   leading_dimension_in, leading_dimension_out, 1, in_place,
-                   key);
-    plan = get_nd_plan_r2c(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_1d_r2c(true, fft_size, block_size_last_thread, transpose_in,
-                     transpose_out, leading_dimension_in, leading_dimension_out,
-                     1, in_place, key);
-      plan_last_thread = get_nd_plan_r2c(key, grid_in, grid_out);
-    }
-    const ptrdiff_t offset_in =
-        transpose_in ? (ptrdiff_t)block_size
-                     : (ptrdiff_t)block_size * (ptrdiff_t)leading_dimension_in;
-    const ptrdiff_t offset_out =
-        transpose_out
-            ? (ptrdiff_t)block_size
-            : (ptrdiff_t)block_size * (ptrdiff_t)leading_dimension_out;
+  const bool use_blocked =
+      (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in));
+  int number_of_full_blocks, total_number_of_blocks;
+  ptrdiff_t offset_in, offset_out;
+  fftw_plan *plan = NULL, *plan_last_thread = NULL;
+  acquire_1d_plans(true, true, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, leading_dimension_in, leading_dimension_out,
+                   in_place, use_blocked, grid_in, grid_out,
+                   &number_of_full_blocks, &total_number_of_blocks, &offset_in,
+                   &offset_out, &plan, &plan_last_thread);
+  if (use_blocked) {
 #pragma omp parallel default(none)                                             \
     shared(number_of_full_blocks, plan, grid_in, grid_out, offset_in,          \
                offset_out, plan_last_thread, total_number_of_blocks)
@@ -2022,11 +2141,6 @@ void fft_fftw_1d_r2c_local(const int fft_size, const int number_of_ffts,
       }
     }
   } else {
-    fft_key_t key;
-    get_key_1d_r2c(true, fft_size, number_of_ffts, transpose_in, transpose_out,
-                   leading_dimension_in, leading_dimension_out, fft_team_size(),
-                   in_place, key);
-    fftw_plan *plan = get_nd_plan_r2c(key, grid_in, grid_out);
     cp_assert(plan != NULL);
     fftw_execute_dft_r2c(*plan, grid_in, grid_out);
   }
@@ -2065,36 +2179,19 @@ void fft_fftw_1d_c2r_local(const int fft_size, const int number_of_ffts,
   if (fft_size == 0 || number_of_ffts == 0)
     return;
   const bool in_place = (double *)grid_in == grid_out;
-  const int number_of_threads = fft_team_size();
   // The self-written plans do not work with in-place transforms using the
   // transposed format
-  if (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in)) {
-    fftw_plan *plan = NULL, *plan_last_thread = NULL;
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    const int total_number_of_blocks =
-        number_of_full_blocks + (number_of_ffts % block_size != 0);
-    fft_key_t key;
-    get_key_1d_r2c(false, fft_size, block_size, transpose_in, transpose_out,
-                   leading_dimension_in, leading_dimension_out, 1, in_place,
-                   key);
-    plan = get_nd_plan_r2c(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_1d_r2c(false, fft_size, block_size_last_thread, transpose_in,
-                     transpose_out, leading_dimension_in, leading_dimension_out,
-                     1, in_place, key);
-      plan_last_thread = get_nd_plan_r2c(key, grid_in, grid_out);
-    }
-    const ptrdiff_t offset_in =
-        transpose_in ? (ptrdiff_t)block_size
-                     : (ptrdiff_t)block_size * (ptrdiff_t)leading_dimension_in;
-    const ptrdiff_t offset_out =
-        transpose_out
-            ? (ptrdiff_t)block_size
-            : (ptrdiff_t)block_size * (ptrdiff_t)leading_dimension_out;
+  const bool use_blocked =
+      (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in));
+  int number_of_full_blocks, total_number_of_blocks;
+  ptrdiff_t offset_in, offset_out;
+  fftw_plan *plan = NULL, *plan_last_thread = NULL;
+  acquire_1d_plans(true, false, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, leading_dimension_in, leading_dimension_out,
+                   in_place, use_blocked, grid_in, grid_out,
+                   &number_of_full_blocks, &total_number_of_blocks, &offset_in,
+                   &offset_out, &plan, &plan_last_thread);
+  if (use_blocked) {
 #pragma omp parallel default(none)                                             \
     shared(number_of_full_blocks, plan, grid_in, grid_out, offset_in,          \
                offset_out, plan_last_thread, total_number_of_blocks)
@@ -2110,11 +2207,6 @@ void fft_fftw_1d_c2r_local(const int fft_size, const int number_of_ffts,
       }
     }
   } else {
-    fft_key_t key;
-    get_key_1d_r2c(false, fft_size, number_of_ffts, transpose_in, transpose_out,
-                   leading_dimension_in, leading_dimension_out, fft_team_size(),
-                   in_place, key);
-    fftw_plan *plan = get_nd_plan_r2c(key, grid_in, grid_out);
     cp_assert(plan != NULL);
     fftw_execute_dft_c2r(*plan, grid_in, grid_out);
   }
@@ -2151,34 +2243,15 @@ void fft_fftw_2d_local(const bool direction, const int fft_size[2],
   if (fft_size[0] == 0 || fft_size[1] == 0 || number_of_ffts == 0)
     return;
   const bool in_place = grid_in == grid_out;
-  const int slice = checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
-  const int ld_in = transpose_in ? number_of_ffts : slice;
-  const int ld_out = transpose_out ? number_of_ffts : slice;
-  const int number_of_threads = fft_team_size();
-  if (fftw_planning_mode == FFTW_ESTIMATE) {
-    fftw_plan *plan = NULL, *plan_last_thread = NULL;
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    const int total_number_of_blocks =
-        number_of_full_blocks + (number_of_ffts % block_size != 0);
-    fft_key_t key;
-    get_key_2d(direction, fft_size, block_size, transpose_in, transpose_out,
-               ld_in, ld_out, 1, in_place, key);
-    plan = get_nd_plan(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_2d(direction, fft_size, block_size_last_thread, transpose_in,
-                 transpose_out, ld_in, ld_out, 1, in_place, key);
-      plan_last_thread = get_nd_plan(key, grid_in, grid_out);
-    }
-    const ptrdiff_t offset_in = transpose_in
-                                    ? (ptrdiff_t)block_size
-                                    : (ptrdiff_t)block_size * (ptrdiff_t)slice;
-    const ptrdiff_t offset_out = transpose_out
-                                     ? (ptrdiff_t)block_size
-                                     : (ptrdiff_t)block_size * (ptrdiff_t)slice;
+  const bool use_blocked = (fftw_planning_mode == FFTW_ESTIMATE);
+  int number_of_full_blocks, total_number_of_blocks;
+  ptrdiff_t offset_in, offset_out;
+  fftw_plan *plan = NULL, *plan_last_thread = NULL;
+  acquire_2d_plans(false, direction, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, in_place, use_blocked, grid_in, grid_out,
+                   &number_of_full_blocks, &total_number_of_blocks, &offset_in,
+                   &offset_out, &plan, &plan_last_thread);
+  if (use_blocked) {
 #pragma omp parallel default(none)                                             \
     shared(number_of_full_blocks, plan, grid_in, grid_out, offset_in,          \
                offset_out, plan_last_thread, total_number_of_blocks)
@@ -2194,10 +2267,6 @@ void fft_fftw_2d_local(const bool direction, const int fft_size[2],
       }
     }
   } else {
-    fft_key_t key;
-    get_key_2d(direction, fft_size, number_of_ffts, transpose_in, transpose_out,
-               ld_in, ld_out, fft_team_size(), in_place, key);
-    fftw_plan *plan = get_nd_plan(key, grid_in, grid_out);
     fftw_execute_dft(*plan, grid_in, grid_out);
   }
 #else
@@ -2230,40 +2299,18 @@ void fft_fftw_2d_r2c_local(const int fft_size[2], const int number_of_ffts,
   if (fft_size[0] == 0 || fft_size[1] == 0 || number_of_ffts == 0)
     return;
   const bool in_place = grid_in == (double *)grid_out;
-  (void)checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
-  const int64_t half = (int64_t)(fft_size[1] / 2) + 1;
-  const int complex_slice = checked_int_prod2(fft_size[0], half);
-  const int real_slice = checked_int_prod2(
-      fft_size[0], in_place ? 2 * half : (int64_t)fft_size[1]);
-  const int ld_in = transpose_in ? number_of_ffts : real_slice;
-  const int ld_out = transpose_out ? number_of_ffts : complex_slice;
-  const int number_of_threads = fft_team_size();
   // The self-written plans do not work with in-place transforms using the
   // transposed format
-  if (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in)) {
-    fftw_plan *plan = NULL, *plan_last_thread = NULL;
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    const int total_number_of_blocks =
-        number_of_full_blocks + (number_of_ffts % block_size != 0);
-    fft_key_t key;
-    get_key_2d_r2c(true, fft_size, block_size, transpose_in, transpose_out,
-                   ld_in, ld_out, 1, in_place, key);
-    plan = get_nd_plan_r2c(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_2d_r2c(true, fft_size, block_size_last_thread, transpose_in,
-                     transpose_out, ld_in, ld_out, 1, in_place, key);
-      plan_last_thread = get_nd_plan_r2c(key, grid_in, grid_out);
-    }
-    const ptrdiff_t offset_in =
-        transpose_in ? (ptrdiff_t)block_size
-                     : (ptrdiff_t)block_size * (ptrdiff_t)real_slice;
-    const ptrdiff_t offset_out =
-        transpose_out ? (ptrdiff_t)block_size
-                      : (ptrdiff_t)block_size * (ptrdiff_t)complex_slice;
+  const bool use_blocked =
+      (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in));
+  int number_of_full_blocks, total_number_of_blocks;
+  ptrdiff_t offset_in, offset_out;
+  fftw_plan *plan = NULL, *plan_last_thread = NULL;
+  acquire_2d_plans(true, true, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, in_place, use_blocked, grid_in, grid_out,
+                   &number_of_full_blocks, &total_number_of_blocks, &offset_in,
+                   &offset_out, &plan, &plan_last_thread);
+  if (use_blocked) {
 #pragma omp parallel default(none)                                             \
     shared(number_of_full_blocks, plan, grid_in, grid_out, offset_in,          \
                offset_out, plan_last_thread, total_number_of_blocks)
@@ -2279,10 +2326,6 @@ void fft_fftw_2d_r2c_local(const int fft_size[2], const int number_of_ffts,
       }
     }
   } else {
-    fft_key_t key;
-    get_key_2d_r2c(true, fft_size, number_of_ffts, transpose_in, transpose_out,
-                   ld_in, ld_out, fft_team_size(), in_place, key);
-    fftw_plan *plan = get_nd_plan_r2c(key, grid_in, grid_out);
     fftw_execute_dft_r2c(*plan, grid_in, grid_out);
   }
 #else
@@ -2314,40 +2357,18 @@ void fft_fftw_2d_c2r_local(const int fft_size[2], const int number_of_ffts,
   if (fft_size[0] == 0 || fft_size[1] == 0 || number_of_ffts == 0)
     return;
   const bool in_place = (double *)grid_in == grid_out;
-  (void)checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
-  const int64_t half = (int64_t)(fft_size[1] / 2) + 1;
-  const int complex_slice = checked_int_prod2(fft_size[0], half);
-  const int real_slice = checked_int_prod2(
-      fft_size[0], in_place ? 2 * half : (int64_t)fft_size[1]);
-  const int ld_in = transpose_in ? number_of_ffts : complex_slice;
-  const int ld_out = transpose_out ? number_of_ffts : real_slice;
-  const int number_of_threads = fft_team_size();
   // The self-written plans do not work with in-place transforms using the
   // transposed format
-  if (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in)) {
-    fftw_plan *plan = NULL, *plan_last_thread = NULL;
-    const int block_size =
-        (number_of_ffts + number_of_threads - 1) / number_of_threads;
-    const int number_of_full_blocks = number_of_ffts / block_size;
-    const int total_number_of_blocks =
-        number_of_full_blocks + (number_of_ffts % block_size != 0);
-    fft_key_t key;
-    get_key_2d_r2c(false, fft_size, block_size, transpose_in, transpose_out,
-                   ld_in, ld_out, 1, in_place, key);
-    plan = get_nd_plan_r2c(key, grid_in, grid_out);
-    if (block_size * number_of_full_blocks != number_of_ffts) {
-      const int block_size_last_thread = number_of_ffts % block_size;
-      fft_key_t key;
-      get_key_2d_r2c(false, fft_size, block_size_last_thread, transpose_in,
-                     transpose_out, ld_in, ld_out, 1, in_place, key);
-      plan_last_thread = get_nd_plan_r2c(key, grid_in, grid_out);
-    }
-    const ptrdiff_t offset_in =
-        transpose_in ? (ptrdiff_t)block_size
-                     : (ptrdiff_t)block_size * (ptrdiff_t)complex_slice;
-    const ptrdiff_t offset_out =
-        transpose_out ? (ptrdiff_t)block_size
-                      : (ptrdiff_t)block_size * (ptrdiff_t)real_slice;
+  const bool use_blocked =
+      (fftw_planning_mode == FFTW_ESTIMATE && (!in_place || !transpose_in));
+  int number_of_full_blocks, total_number_of_blocks;
+  ptrdiff_t offset_in, offset_out;
+  fftw_plan *plan = NULL, *plan_last_thread = NULL;
+  acquire_2d_plans(true, false, fft_size, number_of_ffts, transpose_in,
+                   transpose_out, in_place, use_blocked, grid_in, grid_out,
+                   &number_of_full_blocks, &total_number_of_blocks, &offset_in,
+                   &offset_out, &plan, &plan_last_thread);
+  if (use_blocked) {
 #pragma omp parallel default(none)                                             \
     shared(number_of_full_blocks, plan, grid_in, grid_out, offset_in,          \
                offset_out, plan_last_thread, total_number_of_blocks)
@@ -2363,10 +2384,6 @@ void fft_fftw_2d_c2r_local(const int fft_size[2], const int number_of_ffts,
       }
     }
   } else {
-    fft_key_t key;
-    get_key_2d_r2c(false, fft_size, number_of_ffts, transpose_in, transpose_out,
-                   ld_in, ld_out, fft_team_size(), in_place, key);
-    fftw_plan *plan = get_nd_plan_r2c(key, grid_in, grid_out);
     fftw_execute_dft_c2r(*plan, grid_in, grid_out);
   }
 #else
@@ -2413,6 +2430,7 @@ void fft_fftw_3d_local(const bool direction, const int fft_size[3],
     fft_key_t key;
     get_key_3d(direction, fft_size, number_of_ffts, transpose_in, transpose_out,
                fft_team_size(), in_place, key);
+    set_key_unaligned(key, !fft_ptrs_aligned(grid_in, grid_out, 0, 0));
     fftw_plan *plan = get_nd_plan(key, grid_in, grid_out);
     cp_assert(plan != NULL);
     cp_assert(grid_in != NULL);
@@ -2460,6 +2478,7 @@ void fft_fftw_3d_r2c_local(const int fft_size[3], const int number_of_ffts,
     fft_key_t key;
     get_key_3d_r2c(true, fft_size, number_of_ffts, transpose_in, transpose_out,
                    fft_team_size(), in_place, key);
+    set_key_unaligned(key, !fft_ptrs_aligned(grid_in, grid_out, 0, 0));
     fftw_plan *plan = get_nd_plan_r2c(key, grid_in, grid_out);
     cp_assert(plan != NULL);
     cp_assert(grid_in != NULL);
@@ -2507,6 +2526,7 @@ void fft_fftw_3d_c2r_local(const int fft_size[3], const int number_of_ffts,
     fft_key_t key;
     get_key_3d_r2c(false, fft_size, number_of_ffts, transpose_in, transpose_out,
                    fft_team_size(), in_place, key);
+    set_key_unaligned(key, !fft_ptrs_aligned(grid_in, grid_out, 0, 0));
     fftw_plan *plan = get_nd_plan_r2c(key, grid_in, grid_out);
     cp_assert(plan != NULL);
     cp_assert(grid_in != NULL);
