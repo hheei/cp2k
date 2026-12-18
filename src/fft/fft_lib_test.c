@@ -2796,17 +2796,15 @@ static int test_key_buffer_sizes(void) {
 #endif
 
 /*******************************************************************************
- * \brief Test aligned threaded 3D C2C, out-of-place R2C/C2R, and in-place
- *        R2C/C2R transforms, analytic forward spectra, and roundtrips.
+ * \brief Test threaded 3D C2C, out-of-place R2C/C2R, and in-place R2C/C2R
+ *        transforms at a given double-precision pointer alignment offset.
+ * \param shift Element offset in doubles (0 = aligned, 1 = +8B misaligned).
+ * \return Number of errors detected.
  ******************************************************************************/
-int fft_test_3d_local_threaded_r2c(void) {
+static int run_3d_local_threaded_cases(const int shift) {
   int errors = 0;
   const double two_pi = 2.0 * acos(-1.0);
-
-#if defined(__FFTW3)
-  errors += test_key_buffer_sizes();
-#endif
-
+  const char *label = (shift != 0) ? "UNALIGNED" : "ALIGNED";
   const int sizes[4][3] = {
       {3, 3, 257},
       {6, 4, 129},
@@ -2831,12 +2829,21 @@ int fft_test_3d_local_threaded_r2c(void) {
       const size_t total_padded_r =
           (size_t)padded_real_volume * (size_t)number_of_ffts;
 
-      double complex *c_in = NULL, *c_out = NULL, *c_ref = NULL,
-                     *c_out_ref = NULL;
-      fft_allocate_complex((int)total_c, &c_in);
-      fft_allocate_complex((int)total_c, &c_out);
+      double *c_in_raw = NULL, *c_out_raw = NULL;
+      double complex *c_ref = NULL, *c_out_ref = NULL;
+      fft_allocate_double(2 * (int)total_c + 8, &c_in_raw);
+      fft_allocate_double(2 * (int)total_c + 8, &c_out_raw);
       fft_allocate_complex((int)total_c, &c_ref);
       fft_allocate_complex((int)total_c, &c_out_ref);
+      double complex *c_in = (double complex *)(c_in_raw + shift);
+      double complex *c_out = (double complex *)(c_out_raw + shift);
+#if defined(__FFTW3)
+      if ((fftw_alignment_of((double *)c_in) != 0) != (shift != 0) ||
+          (fftw_alignment_of((double *)c_out) != 0) != (shift != 0)) {
+        printf("%s C2C unexpected alignment shift=%d\n", label, shift);
+        errors++;
+      }
+#endif
 
       for (int batch = 0; batch < number_of_ffts; batch++) {
         for (int x = 0; x < fft_size[0]; x++) {
@@ -2865,7 +2872,7 @@ int fft_test_3d_local_threaded_r2c(void) {
                             c_out, c_in);
       if (memcmp(c_in, c_ref, total_c * sizeof(double complex)) != 0 ||
           memcmp(c_out, c_out_ref, total_c * sizeof(double complex)) != 0) {
-        printf("LIVE C2C register clobber s=%d b=%d\n", s, b);
+        printf("%s LIVE C2C register clobber s=%d b=%d\n", label, s, b);
         errors++;
       }
       fft_3d_local(true, fft_size, number_of_ffts, false, false, c_in, c_out);
@@ -2879,8 +2886,8 @@ int fft_test_3d_local_threaded_r2c(void) {
             fft3d_index(fft_size, 0, 0, 0, batch, number_of_ffts, false);
         const double zerr = cabs(c_out[zero_idx]);
         if (!isfinite(perr) || perr > tol || !isfinite(zerr) || zerr > tol) {
-          printf("C2C spectrum error s=%d b=%d batch=%d perr=%g zerr=%g\n", s,
-                 b, batch, perr, zerr);
+          printf("%s C2C spectrum error s=%d b=%d batch=%d perr=%g zerr=%g\n",
+                 label, s, b, batch, perr, zerr);
           errors++;
           break;
         }
@@ -2889,23 +2896,33 @@ int fft_test_3d_local_threaded_r2c(void) {
       for (size_t i = 0; i < total_c; i++) {
         const double err = cabs(c_in[i] - (double)volume * c_ref[i]);
         if (!isfinite(err) || err > tol) {
-          printf("C2C roundtrip s=%d b=%d idx=%zu err=%g\n", s, b, i, err);
+          printf("%s C2C roundtrip s=%d b=%d idx=%zu err=%g\n", label, s, b, i,
+                 err);
           errors++;
           break;
         }
       }
 
-      fft_free_complex(c_in);
-      fft_free_complex(c_out);
+      fft_free_double(c_in_raw);
+      fft_free_double(c_out_raw);
       fft_free_complex(c_ref);
       fft_free_complex(c_out_ref);
 
-      double *r_in = NULL, *r_ref = NULL;
-      double complex *r_out = NULL, *r_out_ref = NULL;
-      fft_allocate_double((int)total_r, &r_in);
+      double *r_in_raw = NULL, *r_ref = NULL, *r_out_raw = NULL;
+      double complex *r_out_ref = NULL;
+      fft_allocate_double((int)total_r + 8, &r_in_raw);
       fft_allocate_double((int)total_r, &r_ref);
-      fft_allocate_complex((int)total_rc, &r_out);
+      fft_allocate_double(2 * (int)total_rc + 8, &r_out_raw);
       fft_allocate_complex((int)total_rc, &r_out_ref);
+      double *r_in = r_in_raw + shift;
+      double complex *r_out = (double complex *)(r_out_raw + shift);
+#if defined(__FFTW3)
+      if ((fftw_alignment_of(r_in) != 0) != (shift != 0) ||
+          (fftw_alignment_of((double *)r_out) != 0) != (shift != 0)) {
+        printf("%s R2C unexpected alignment shift=%d\n", label, shift);
+        errors++;
+      }
+#endif
 
       for (int batch = 0; batch < number_of_ffts; batch++) {
         for (int x = 0; x < fft_size[0]; x++) {
@@ -2932,7 +2949,7 @@ int fft_test_3d_local_threaded_r2c(void) {
                                 r_in);
       if (memcmp(r_in, r_ref, total_r * sizeof(double)) != 0 ||
           memcmp(r_out, r_out_ref, total_rc * sizeof(double complex)) != 0) {
-        printf("LIVE R2C register clobber s=%d b=%d\n", s, b);
+        printf("%s LIVE R2C register clobber s=%d b=%d\n", label, s, b);
         errors++;
       }
       fft_3d_r2c_local(fft_size, number_of_ffts, false, false, r_in, r_out);
@@ -2946,9 +2963,9 @@ int fft_test_3d_local_threaded_r2c(void) {
         const double perr = cabs(r_out[peak] - expected);
         const double serr = cabs(r_out[swap_idx]);
         if (!isfinite(perr) || perr > tol || !isfinite(serr) || serr > tol) {
-          printf("R2C out-of-place spectrum s=%d b=%d batch=%d perr=%g "
+          printf("%s R2C out-of-place spectrum s=%d b=%d batch=%d perr=%g "
                  "serr=%g\n",
-                 s, b, batch, perr, serr);
+                 label, s, b, batch, perr, serr);
           errors++;
           break;
         }
@@ -2957,22 +2974,29 @@ int fft_test_3d_local_threaded_r2c(void) {
       for (size_t i = 0; i < total_r; i++) {
         const double err = fabs(r_in[i] - (double)volume * r_ref[i]);
         if (!isfinite(err) || err > tol) {
-          printf("R2C out-of-place roundtrip s=%d b=%d idx=%zu err=%g\n", s, b,
-                 i, err);
+          printf("%s R2C out-of-place roundtrip s=%d b=%d idx=%zu err=%g\n",
+                 label, s, b, i, err);
           errors++;
           break;
         }
       }
 
-      fft_free_double(r_in);
+      fft_free_double(r_in_raw);
       fft_free_double(r_ref);
-      fft_free_complex(r_out);
+      fft_free_double(r_out_raw);
       fft_free_complex(r_out_ref);
 
-      double *ip_r = NULL, *ip_ref = NULL;
-      fft_allocate_double((int)total_padded_r, &ip_r);
+      double *ip_raw = NULL, *ip_ref = NULL;
+      fft_allocate_double((int)total_padded_r + 8, &ip_raw);
       fft_allocate_double((int)total_padded_r, &ip_ref);
+      double *ip_r = ip_raw + shift;
       double complex *ip_c = (double complex *)ip_r;
+#if defined(__FFTW3)
+      if ((fftw_alignment_of(ip_r) != 0) != (shift != 0)) {
+        printf("%s INPLACE R2C unexpected alignment shift=%d\n", label, shift);
+        errors++;
+      }
+#endif
 
       for (size_t i = 0; i < total_padded_r; i++) {
         ip_r[i] = -7.5 + 0.11 * (double)(i % 37);
@@ -2999,7 +3023,7 @@ int fft_test_3d_local_threaded_r2c(void) {
       fft_register_3d_c2r_local(fft_size, number_of_ffts, false, false, ip_c,
                                 ip_r);
       if (memcmp(ip_r, ip_ref, total_padded_r * sizeof(double)) != 0) {
-        printf("LIVE INPLACE R2C register clobber s=%d b=%d\n", s, b);
+        printf("%s LIVE INPLACE R2C register clobber s=%d b=%d\n", label, s, b);
         errors++;
         goto next_inplace_iter;
       }
@@ -3027,8 +3051,8 @@ int fft_test_3d_local_threaded_r2c(void) {
         const double perr = cabs(ip_c[peak] - expected);
         const double serr = cabs(ip_c[swap_idx]);
         if (!isfinite(perr) || perr > tol || !isfinite(serr) || serr > tol) {
-          printf("INPLACE R2C spectrum s=%d b=%d batch=%d perr=%g serr=%g\n", s,
-                 b, batch, perr, serr);
+          printf("%s INPLACE R2C spectrum s=%d b=%d batch=%d perr=%g serr=%g\n",
+                 label, s, b, batch, perr, serr);
           errors++;
           goto next_inplace_iter;
         }
@@ -3046,7 +3070,8 @@ int fft_test_3d_local_threaded_r2c(void) {
                   (double)volume * (1.0 + 0.25 * (double)batch) * cos(phase);
               const double err = fabs(ip_r[pidx] - expected);
               if (!isfinite(err) || err > tol) {
-                printf("INPLACE R2C roundtrip s=%d b=%d err=%g\n", s, b, err);
+                printf("%s INPLACE R2C roundtrip s=%d b=%d err=%g\n", label, s,
+                       b, err);
                 errors++;
                 goto next_inplace_iter;
               }
@@ -3055,10 +3080,54 @@ int fft_test_3d_local_threaded_r2c(void) {
         }
       }
     next_inplace_iter:
-      fft_free_double(ip_r);
+      fft_free_double(ip_raw);
       fft_free_double(ip_ref);
     }
   }
+  return errors;
+}
+
+/*******************************************************************************
+ * \brief Test key buffer sizing, unaligned key tracking, and aligned/+8B
+ *        misaligned threaded 3D C2C/R2C/C2R transforms.
+ ******************************************************************************/
+int fft_test_3d_local_threaded_r2c(void) {
+  int errors = 0;
+
+#if defined(__FFTW3)
+  errors += test_key_buffer_sizes();
+  {
+    const int k_size[3] = {6, 4, 129};
+    const int k_batch = 5;
+    const size_t real_elems =
+        (size_t)k_size[0] * (size_t)k_size[1] * (size_t)k_size[2] * k_batch;
+    const size_t half = (size_t)(k_size[2] / 2 + 1);
+    const size_t complex_elems =
+        (size_t)k_size[0] * (size_t)k_size[1] * half * k_batch;
+    fft_key_t key;
+
+    get_key_3d(true, k_size, k_batch, false, false, 1, false, key);
+    if (is_key_unaligned(key))
+      errors++;
+    set_key_unaligned(key, true);
+    if (!is_key_unaligned(key))
+      errors++;
+    errors += check_key_sizes("UNALIGNED 3D C2C", key, real_elems, real_elems);
+    set_key_unaligned(key, false);
+    if (is_key_unaligned(key))
+      errors++;
+
+    get_key_3d_r2c(true, k_size, k_batch, false, false, 1, false, key);
+    set_key_unaligned(key, true);
+    if (!is_key_unaligned(key))
+      errors++;
+    errors +=
+        check_key_sizes("UNALIGNED 3D R2C", key, real_elems, complex_elems);
+  }
+#endif
+
+  errors += run_3d_local_threaded_cases(0);
+  errors += run_3d_local_threaded_cases(1);
   return errors;
 }
 
