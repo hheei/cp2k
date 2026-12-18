@@ -46,6 +46,20 @@ typedef int fft_key_t[KEY_SIZE];
 // The fifth bit encodes the direction (1 is forward, 0 is backward FFT)
 // 16 == 2^4
 #define FFT_KEY_FORWARD 16
+// The sixth bit encodes unaligned FFTW planning (FFTW_UNALIGNED)
+// 32 == 2^5
+#define FFT_KEY_UNALIGNED 32
+
+static inline void set_key_unaligned(fft_key_t key, const bool unaligned) {
+  if (unaligned)
+    key[0] |= FFT_KEY_UNALIGNED;
+  else
+    key[0] &= ~FFT_KEY_UNALIGNED;
+}
+
+static inline bool is_key_unaligned(const fft_key_t key) {
+  return (key[0] & FFT_KEY_UNALIGNED) == FFT_KEY_UNALIGNED;
+}
 
 static inline int checked_int_prod2(const int a, const int64_t b) {
   cp_assert(a >= 0 && b >= 0);
