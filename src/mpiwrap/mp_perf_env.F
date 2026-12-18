@@ -10,7 +10,9 @@
 ! **************************************************************************************************
 MODULE mp_perf_env
    ! performance gathering
-   USE kinds,                           ONLY: dp
+   USE kinds,                           ONLY: dp,&
+                                              int_4,&
+                                              int_8
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -21,6 +23,10 @@ MODULE mp_perf_env
    PUBLIC :: mp_perf_env_retain, mp_perf_env_release
    PUBLIC :: add_mp_perf_env, rm_mp_perf_env, get_mp_perf_env, describe_mp_perf_env
    PUBLIC :: add_perf
+
+   INTERFACE add_perf
+      MODULE PROCEDURE add_perf_i4, add_perf_i8
+   END INTERFACE add_perf
 
    TYPE mp_perf_type
       CHARACTER(LEN=20) :: name = ""
@@ -233,10 +239,10 @@ CONTAINS
 !> \note The performance-environment stack must not be modified while MPI wrappers are called
 !>       concurrently. Counter updates themselves are thread-safe.
 ! **************************************************************************************************
-   SUBROUTINE add_perf(perf_id, count, msg_size)
+   SUBROUTINE add_perf_i4(perf_id, count, msg_size)
       INTEGER, INTENT(IN)                                :: perf_id
       INTEGER, INTENT(IN), OPTIONAL                      :: count
-      INTEGER, INTENT(IN), OPTIONAL                      :: msg_size
+      INTEGER(KIND=int_4), INTENT(IN), OPTIONAL          :: msg_size
 
 #if defined(__parallel)
       TYPE(mp_perf_type), POINTER                        :: mp_perf
@@ -259,6 +265,40 @@ CONTAINS
       MARK_USED(msg_size)
 #endif
 
-   END SUBROUTINE add_perf
+   END SUBROUTINE add_perf_i4
+
+! **************************************************************************************************
+!> \brief adds the performance informations of one call with 64-bit byte count
+!> \param perf_id ...
+!> \param count ...
+!> \param msg_size ...
+!> \note The performance-environment stack must not be modified while MPI wrappers are called
+!>       concurrently. Counter updates themselves are thread-safe.
+! **************************************************************************************************
+   SUBROUTINE add_perf_i8(perf_id, count, msg_size)
+      INTEGER, INTENT(IN)                                :: perf_id
+      INTEGER, INTENT(IN), OPTIONAL                      :: count
+      INTEGER(KIND=int_8), INTENT(IN)                    :: msg_size
+
+#if defined(__parallel)
+      TYPE(mp_perf_type), POINTER                        :: mp_perf
+
+      IF (stack_pointer < 1) RETURN
+      IF (.NOT. ASSOCIATED(mp_perf_stack(stack_pointer)%mp_perf_env)) RETURN
+
+      mp_perf => mp_perf_stack(stack_pointer)%mp_perf_env%mp_perfs(perf_id)
+      IF (PRESENT(count)) THEN
+!$OMP ATOMIC UPDATE
+         mp_perf%count = mp_perf%count + count
+      END IF
+!$OMP ATOMIC UPDATE
+      mp_perf%msg_size = mp_perf%msg_size + REAL(msg_size, dp)
+#else
+      MARK_USED(perf_id)
+      MARK_USED(count)
+      MARK_USED(msg_size)
+#endif
+
+   END SUBROUTINE add_perf_i8
 
 END MODULE mp_perf_env

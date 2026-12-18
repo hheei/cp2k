@@ -63,7 +63,7 @@
       CALL mpi_sendrecv_replace(msg, msglen, ${mpi_type1}$, right, tag, left, tag, &
                                 comm%handle, MPI_STATUS_IGNORE, ierror)
       IF (ierror /= 0) CALL mp_stop(ierror, "mpi_sendrecv_replace @ "//routineN)
-      CALL add_perf(perf_id=7, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=7, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -119,7 +119,7 @@
       CALL mpi_sendrecv_replace(msg, msglen, ${mpi_type1}$, right, tag, left, &
                                 tag, comm%handle, MPI_STATUS_IGNORE, ierror)
       IF (ierror /= 0) CALL mp_stop(ierror, "mpi_sendrecv_replace @ "//routineN)
-      CALL add_perf(perf_id=7, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=7, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -160,7 +160,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen
+      INTEGER                                            :: ierr
+      INTEGER(KIND=int_8)                                :: msglen
 #else
       INTEGER                                            :: i
 #endif
@@ -171,8 +172,8 @@
       CALL mpi_alltoallv(sb, scount, sdispl, ${mpi_type1}$, &
                          rb, rcount, rdispl, ${mpi_type1}$, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoallv @ "//routineN)
-      msglen = SUM(scount) + SUM(rcount)
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = SUM(INT(scount, KIND=int_8)) + SUM(INT(rcount, KIND=int_8))
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(comm)
       MARK_USED(scount)
@@ -213,7 +214,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen
+      INTEGER                                            :: ierr
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -222,8 +224,8 @@
       CALL mpi_alltoallv(sb, scount, sdispl, ${mpi_type1}$, &
                          rb, rcount, rdispl, ${mpi_type1}$, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoallv @ "//routineN)
-      msglen = SUM(scount) + SUM(rcount)
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*2*${bytes1}$)
+      msglen = SUM(INT(scount, KIND=int_8)) + SUM(INT(rcount, KIND=int_8))
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(comm)
       MARK_USED(scount)
@@ -262,7 +264,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen, np
+      INTEGER                                            :: ierr, np
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -273,8 +276,8 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoall @ "//routineN)
       CALL mpi_comm_size(comm%handle, np, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_comm_size @ "//routineN)
-      msglen = 2*count*np
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = 2_int_8*INT(count, KIND=int_8)*INT(np, KIND=int_8)
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(count)
       MARK_USED(comm)
@@ -303,7 +306,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen, np
+      INTEGER                                            :: ierr, np
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -314,8 +318,8 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoall @ "//routineN)
       CALL mpi_comm_size(comm%handle, np, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_comm_size @ "//routineN)
-      msglen = 2*SIZE(sb)*np
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = 2_int_8*INT(SIZE(sb), KIND=int_8)*INT(np, KIND=int_8)
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(count)
       MARK_USED(comm)
@@ -344,7 +348,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen, np
+      INTEGER                                            :: ierr, np
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -355,8 +360,8 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoall @ "//routineN)
       CALL mpi_comm_size(comm%handle, np, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_comm_size @ "//routineN)
-      msglen = 2*count*np
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = 2_int_8*INT(count, KIND=int_8)*INT(np, KIND=int_8)
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(count)
       MARK_USED(comm)
@@ -387,7 +392,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen, np
+      INTEGER                                            :: ierr, np
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -398,8 +404,8 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoall @ "//routineN)
       CALL mpi_comm_size(comm%handle, np, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_comm_size @ "//routineN)
-      msglen = 2*count*np
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = 2_int_8*INT(count, KIND=int_8)*INT(np, KIND=int_8)
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(count)
       MARK_USED(comm)
@@ -430,7 +436,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen, np
+      INTEGER                                            :: ierr, np
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -441,8 +448,8 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoall @ "//routineN)
       CALL mpi_comm_size(comm%handle, np, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_comm_size @ "//routineN)
-      msglen = 2*count*np
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = 2_int_8*INT(count, KIND=int_8)*INT(np, KIND=int_8)
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(count)
       MARK_USED(comm)
@@ -474,7 +481,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen, np
+      INTEGER                                            :: ierr, np
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -485,8 +493,8 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoall @ "//routineN)
       CALL mpi_comm_size(comm%handle, np, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_comm_size @ "//routineN)
-      msglen = 2*count*np
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = 2_int_8*INT(count, KIND=int_8)*INT(np, KIND=int_8)
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(count)
       MARK_USED(comm)
@@ -518,7 +526,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen, np
+      INTEGER                                            :: ierr, np
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -529,8 +538,8 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoall @ "//routineN)
       CALL mpi_comm_size(comm%handle, np, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_comm_size @ "//routineN)
-      msglen = 2*count*np
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = 2_int_8*INT(count, KIND=int_8)*INT(np, KIND=int_8)
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(count)
       MARK_USED(comm)
@@ -562,7 +571,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen, np
+      INTEGER                                            :: ierr, np
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -573,8 +583,8 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoall @ "//routineN)
       CALL mpi_comm_size(comm%handle, np, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_comm_size @ "//routineN)
-      msglen = 2*count*np
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = 2_int_8*INT(count, KIND=int_8)*INT(np, KIND=int_8)
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(count)
       MARK_USED(comm)
@@ -606,7 +616,8 @@
 
       INTEGER                                            :: handle
 #if defined(__parallel)
-      INTEGER                                            :: ierr, msglen, np
+      INTEGER                                            :: ierr, np
+      INTEGER(KIND=int_8)                                :: msglen
 #endif
 
       CALL mp_timeset(routineN, handle)
@@ -617,8 +628,8 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_alltoall @ "//routineN)
       CALL mpi_comm_size(comm%handle, np, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_comm_size @ "//routineN)
-      msglen = 2*count*np
-      CALL add_perf(perf_id=6, count=1, msg_size=msglen*${bytes1}$)
+      msglen = 2_int_8*INT(count, KIND=int_8)*INT(np, KIND=int_8)
+      CALL add_perf(perf_id=6, count=1, msg_size=msglen*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(count)
       MARK_USED(comm)
@@ -655,7 +666,7 @@
       msglen = 1
       CALL mpi_send(msg, msglen, ${mpi_type1}$, dest, tag, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_send @ "//routineN)
-      CALL add_perf(perf_id=13, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=13, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(dest)
@@ -693,7 +704,7 @@
       msglen = SIZE(msg)
       CALL mpi_send(msg, msglen, ${mpi_type1}$, dest, tag, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_send @ "//routineN)
-      CALL add_perf(perf_id=13, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=13, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(dest)
@@ -731,7 +742,7 @@
       msglen = SIZE(msg)
       CALL mpi_send(msg, msglen, ${mpi_type1}$, dest, tag, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_send @ "//routineN)
-      CALL add_perf(perf_id=13, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=13, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(dest)
@@ -769,7 +780,7 @@
       msglen = SIZE(msg)
       CALL mpi_send(msg, msglen, ${mpi_type1}$, dest, tag, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_send @ "//routineN)
-      CALL add_perf(perf_id=13, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=13, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(dest)
@@ -813,10 +824,10 @@
       ELSE
          CALL mpi_recv(msg, msglen, ${mpi_type1}$, source, tag, comm%handle, status, ierr)
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_recv @ "//routineN)
-         CALL add_perf(perf_id=14, count=1, msg_size=msglen*${bytes1}$)
          source = status MPI_STATUS_EXTRACT(MPI_SOURCE)
          tag = status MPI_STATUS_EXTRACT(MPI_TAG)
       END IF
+      CALL add_perf(perf_id=14, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -859,10 +870,10 @@
       ELSE
          CALL mpi_recv(msg, msglen, ${mpi_type1}$, source, tag, comm%handle, status, ierr)
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_recv @ "//routineN)
-         CALL add_perf(perf_id=14, count=1, msg_size=msglen*${bytes1}$)
          source = status MPI_STATUS_EXTRACT(MPI_SOURCE)
          tag = status MPI_STATUS_EXTRACT(MPI_TAG)
       END IF
+      CALL add_perf(perf_id=14, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -905,10 +916,10 @@
       ELSE
          CALL mpi_recv(msg, msglen, ${mpi_type1}$, source, tag, comm%handle, status, ierr)
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_recv @ "//routineN)
-         CALL add_perf(perf_id=14, count=1, msg_size=msglen*${bytes1}$)
          source = status MPI_STATUS_EXTRACT(MPI_SOURCE)
          tag = status MPI_STATUS_EXTRACT(MPI_TAG)
       END IF
+      CALL add_perf(perf_id=14, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -951,10 +962,10 @@
       ELSE
          CALL mpi_recv(msg, msglen, ${mpi_type1}$, source, tag, comm%handle, status, ierr)
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_recv @ "//routineN)
-         CALL add_perf(perf_id=14, count=1, msg_size=msglen*${bytes1}$)
          source = status MPI_STATUS_EXTRACT(MPI_SOURCE)
          tag = status MPI_STATUS_EXTRACT(MPI_TAG)
       END IF
+      CALL add_perf(perf_id=14, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -992,7 +1003,7 @@
       msglen = 1
       CALL mpi_bcast(msg, msglen, ${mpi_type1}$, source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_bcast @ "//routineN)
-      CALL add_perf(perf_id=2, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=2, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -1025,7 +1036,7 @@
       msglen = 1
       CALL mpi_bcast(msg, msglen, ${mpi_type1}$, comm%source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_bcast @ "//routineN)
-      CALL add_perf(perf_id=2, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=2, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1060,7 +1071,7 @@
       msglen = 1
       CALL mpi_ibcast(msg, msglen, ${mpi_type1}$, source, comm%handle, request%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_ibcast @ "//routineN)
-      CALL add_perf(perf_id=22, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=22, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -1095,7 +1106,7 @@
       msglen = SIZE(msg)
       CALL mpi_bcast(msg, msglen, ${mpi_type1}$, source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_bcast @ "//routineN)
-      CALL add_perf(perf_id=2, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=2, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -1127,7 +1138,7 @@
       msglen = SIZE(msg)
       CALL mpi_bcast(msg, msglen, ${mpi_type1}$, comm%source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_bcast @ "//routineN)
-      CALL add_perf(perf_id=2, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=2, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1162,7 +1173,7 @@
       msglen = SIZE(msg)
       CALL mpi_ibcast(msg, msglen, ${mpi_type1}$, source, comm%handle, request%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_ibcast @ "//routineN)
-      CALL add_perf(perf_id=22, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=22, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -1197,7 +1208,7 @@
       msglen = SIZE(msg)
       CALL mpi_bcast(msg, msglen, ${mpi_type1}$, source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_bcast @ "//routineN)
-      CALL add_perf(perf_id=2, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=2, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -1230,7 +1241,7 @@
       msglen = SIZE(msg)
       CALL mpi_bcast(msg, msglen, ${mpi_type1}$, comm%source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_bcast @ "//routineN)
-      CALL add_perf(perf_id=2, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=2, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1263,7 +1274,7 @@
       msglen = SIZE(msg)
       CALL mpi_bcast(msg, msglen, ${mpi_type1}$, source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_bcast @ "//routineN)
-      CALL add_perf(perf_id=2, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=2, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(source)
@@ -1296,7 +1307,7 @@
       msglen = SIZE(msg)
       CALL mpi_bcast(msg, msglen, ${mpi_type1}$, comm%source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_bcast @ "//routineN)
-      CALL add_perf(perf_id=2, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=2, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1332,7 +1343,7 @@
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1368,7 +1379,7 @@
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = msgbuf
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1405,7 +1416,7 @@
       ELSE
          request = mp_request_null
       END IF
-      CALL add_perf(perf_id=23, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=23, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1429,8 +1440,8 @@
       INTEGER                                            :: handle
 #if defined(__parallel)
       INTEGER, PARAMETER                                 :: max_msg = 2**25
-      INTEGER                                            :: ierr, m1, msglen, ncols, step, &
-                                                            msglensum
+      INTEGER                                            :: ierr, m1, msglen, ncols, step
+      INTEGER(KIND=int_8)                                :: msglensum
       ${type1}$, ALLOCATABLE                             :: msgbuf(:)
 #endif
 
@@ -1439,10 +1450,10 @@
 #if defined(__parallel)
       ! chunk up the call so that message sizes are limited, to avoid overflows in mpich triggered in large rpa calcs
       step = MAX(1, SIZE(msg, 2)/MAX(1, SIZE(msg)/max_msg))
-      msglensum = 0
+      msglensum = 0_int_8
       DO m1 = LBOUND(msg, 2), UBOUND(msg, 2), step
          msglen = SIZE(msg, 1)*(MIN(UBOUND(msg, 2), m1 + step - 1) - m1 + 1)
-         msglensum = msglensum + msglen
+         msglensum = msglensum + INT(msglen, KIND=int_8)
          IF (msglen > 0 .AND. comm%num_pe > 1) THEN
             ncols = MIN(UBOUND(msg, 2), m1 + step - 1) - m1 + 1
             ALLOCATE (msgbuf(msglen))
@@ -1452,7 +1463,7 @@
             DEALLOCATE (msgbuf)
          END IF
       END DO
-      CALL add_perf(perf_id=3, count=1, msg_size=msglensum*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=msglensum*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1488,7 +1499,7 @@
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = RESHAPE(msgbuf, SHAPE(msg))
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1524,7 +1535,7 @@
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = RESHAPE(msgbuf, SHAPE(msg))
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1572,7 +1583,7 @@
          END IF
          DEALLOCATE (res)
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(root)
@@ -1620,7 +1631,7 @@
          END IF
          DEALLOCATE (res)
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(root)
       MARK_USED(msg)
@@ -1678,7 +1689,7 @@
          CALL mpi_scan(msg, res, msglen, ${mpi_type1}$, MPI_SUM, comm%handle, ierr)
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_scan @ "//routineN)
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
       ! perf_id is same as for other summation routines
 #else
       res = msg
@@ -1716,7 +1727,7 @@
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1752,7 +1763,7 @@
       CALL mpi_reduce(msg, res, msglen, ${mpi_type1}$, MPI_MAX, root, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_reduce @ "//routineN)
       IF (root == comm%mepos) msg = res
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1791,7 +1802,7 @@
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = msgbuf
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1816,8 +1827,8 @@
       INTEGER                                            :: handle
 #if defined(__parallel)
       INTEGER, PARAMETER                                 :: max_msg = 2**25
-      INTEGER                                            :: ierr, m1, msglen, ncols, step, &
-                                                            msglensum
+      INTEGER                                            :: ierr, m1, msglen, ncols, step
+      INTEGER(KIND=int_8)                                :: msglensum
       ${type1}$, ALLOCATABLE                             :: msgbuf(:)
 #endif
 
@@ -1826,10 +1837,10 @@
 #if defined(__parallel)
       ! chunk up the call so that message sizes are limited, to avoid overflows in mpich triggered in large rpa calcs
       step = MAX(1, SIZE(msg, 2)/MAX(1, SIZE(msg)/max_msg))
-      msglensum = 0
+      msglensum = 0_int_8
       DO m1 = LBOUND(msg, 2), UBOUND(msg, 2), step
          msglen = SIZE(msg, 1)*(MIN(UBOUND(msg, 2), m1 + step - 1) - m1 + 1)
-         msglensum = msglensum + msglen
+         msglensum = msglensum + INT(msglen, KIND=int_8)
          IF (msglen > 0 .AND. comm%num_pe > 1) THEN
             ncols = MIN(UBOUND(msg, 2), m1 + step - 1) - m1 + 1
             ALLOCATE (msgbuf(msglen))
@@ -1839,7 +1850,7 @@
             DEALLOCATE (msgbuf)
          END IF
       END DO
-      CALL add_perf(perf_id=3, count=1, msg_size=msglensum*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=msglensum*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1875,7 +1886,7 @@
       CALL mpi_reduce(msg, res, msglen, ${mpi_type1}$, MPI_MAX, root, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
       IF (root == comm%mepos) msg = res
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1913,7 +1924,7 @@
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1953,7 +1964,7 @@
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = msgbuf
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -1978,8 +1989,8 @@
       INTEGER                                            :: handle
 #if defined(__parallel)
       INTEGER, PARAMETER                                 :: max_msg = 2**25
-      INTEGER                                            :: ierr, m1, msglen, ncols, step, &
-                                                            msglensum
+      INTEGER                                            :: ierr, m1, msglen, ncols, step
+      INTEGER(KIND=int_8)                                :: msglensum
       ${type1}$, ALLOCATABLE                             :: msgbuf(:)
 #endif
 
@@ -1988,10 +1999,10 @@
 #if defined(__parallel)
       ! chunk up the call so that message sizes are limited, to avoid overflows in mpich triggered in large rpa calcs
       step = MAX(1, SIZE(msg, 2)/MAX(1, SIZE(msg)/max_msg))
-      msglensum = 0
+      msglensum = 0_int_8
       DO m1 = LBOUND(msg, 2), UBOUND(msg, 2), step
          msglen = SIZE(msg, 1)*(MIN(UBOUND(msg, 2), m1 + step - 1) - m1 + 1)
-         msglensum = msglensum + msglen
+         msglensum = msglensum + INT(msglen, KIND=int_8)
          IF (msglen > 0 .AND. comm%num_pe > 1) THEN
             ncols = MIN(UBOUND(msg, 2), m1 + step - 1) - m1 + 1
             ALLOCATE (msgbuf(msglen))
@@ -2001,7 +2012,7 @@
             DEALLOCATE (msgbuf)
          END IF
       END DO
-      CALL add_perf(perf_id=3, count=1, msg_size=msglensum*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=msglensum*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -2038,7 +2049,7 @@
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
       END IF
-      CALL add_perf(perf_id=3, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=3, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msg)
       MARK_USED(comm)
@@ -2075,7 +2086,7 @@
       CALL mpi_scatter(msg_scatter, msglen, ${mpi_type1}$, msg, &
                        msglen, ${mpi_type1}$, root, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_scatter @ "//routineN)
-      CALL add_perf(perf_id=4, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=4, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(root)
       MARK_USED(comm)
@@ -2239,7 +2250,7 @@
       CALL mpi_gather(msg, msglen, ${mpi_type1}$, msg_gather, &
                       msglen, ${mpi_type1}$, root, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gather @ "//routineN)
-      CALL add_perf(perf_id=4, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=4, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(root)
       MARK_USED(comm)
@@ -2275,7 +2286,7 @@
       CALL mpi_gather(msg, msglen, ${mpi_type1}$, msg_gather, &
                       msglen, ${mpi_type1}$, comm%source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gather @ "//routineN)
-      CALL add_perf(perf_id=4, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=4, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(comm)
       msg_gather(1) = msg
@@ -2315,7 +2326,7 @@
       CALL mpi_gather(msg, msglen, ${mpi_type1}$, msg_gather, &
                       msglen, ${mpi_type1}$, root, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gather @ "//routineN)
-      CALL add_perf(perf_id=4, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=4, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(root)
       MARK_USED(comm)
@@ -2354,7 +2365,7 @@
       CALL mpi_gather(msg, msglen, ${mpi_type1}$, msg_gather, &
                       msglen, ${mpi_type1}$, comm%source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gather @ "//routineN)
-      CALL add_perf(perf_id=4, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=4, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(comm)
       msg_gather = msg
@@ -2394,7 +2405,7 @@
       CALL mpi_gather(msg, msglen, ${mpi_type1}$, msg_gather, &
                       msglen, ${mpi_type1}$, root, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gather @ "//routineN)
-      CALL add_perf(perf_id=4, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=4, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(root)
       MARK_USED(comm)
@@ -2433,7 +2444,7 @@
       CALL mpi_gather(msg, msglen, ${mpi_type1}$, msg_gather, &
                       msglen, ${mpi_type1}$, comm%source, comm%handle, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gather @ "//routineN)
-      CALL add_perf(perf_id=4, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=4, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(comm)
       msg_gather = msg
@@ -2481,7 +2492,7 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gatherv @ "//routineN)
       CALL add_perf(perf_id=4, &
                     count=1, &
-                    msg_size=sendcount*${bytes1}$)
+                    msg_size=INT(sendcount, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(recvcounts)
       MARK_USED(root)
@@ -2529,7 +2540,7 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gatherv @ "//routineN)
       CALL add_perf(perf_id=4, &
                     count=1, &
-                    msg_size=sendcount*${bytes1}$)
+                    msg_size=INT(sendcount, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(recvcounts)
       MARK_USED(comm)
@@ -2578,7 +2589,7 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gatherv @ "//routineN)
       CALL add_perf(perf_id=4, &
                     count=1, &
-                    msg_size=sendcount*${bytes1}$)
+                    msg_size=INT(sendcount, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(recvcounts)
       MARK_USED(root)
@@ -2626,7 +2637,7 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gatherv @ "//routineN)
       CALL add_perf(perf_id=4, &
                     count=1, &
-                    msg_size=sendcount*${bytes1}$)
+                    msg_size=INT(sendcount, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(recvcounts)
       MARK_USED(comm)
@@ -2678,7 +2689,7 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_gatherv @ "//routineN)
       CALL add_perf(perf_id=24, &
                     count=1, &
-                    msg_size=sendcount*${bytes1}$)
+                    msg_size=INT(sendcount, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(sendcount)
       MARK_USED(recvcounts)
@@ -3422,7 +3433,7 @@
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_reduce_scatter @ "//routineN)
 
       CALL add_perf(perf_id=3, count=1, &
-                    msg_size=rcount(1)*2*${bytes1}$)
+                    msg_size=INT(rcount(1), KIND=int_8)*2_int_8*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(rcount)
       MARK_USED(comm)
@@ -3471,7 +3482,8 @@
                         msglen_out, ${mpi_type1}$, source, recv_tag, comm%handle, MPI_STATUS_IGNORE, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_sendrecv @ "//routineN)
       CALL add_perf(perf_id=7, count=1, &
-                    msg_size=(msglen_in + msglen_out)*${bytes1}$/2)
+                    msg_size=(INT(msglen_in, KIND=int_8) + INT(msglen_out, KIND=int_8))* &
+                    INT(${bytes1}$, KIND=int_8)/2_int_8)
 #else
       MARK_USED(dest)
       MARK_USED(source)
@@ -3522,7 +3534,8 @@
                         msglen_out, ${mpi_type1}$, source, recv_tag, comm%handle, MPI_STATUS_IGNORE, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_sendrecv @ "//routineN)
       CALL add_perf(perf_id=7, count=1, &
-                    msg_size=(msglen_in + msglen_out)*${bytes1}$/2)
+                    msg_size=(INT(msglen_in, KIND=int_8) + INT(msglen_out, KIND=int_8))* &
+                    INT(${bytes1}$, KIND=int_8)/2_int_8)
 #else
       MARK_USED(dest)
       MARK_USED(source)
@@ -3574,7 +3587,8 @@
                         msglen_out, ${mpi_type1}$, source, recv_tag, comm%handle, MPI_STATUS_IGNORE, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_sendrecv @ "//routineN)
       CALL add_perf(perf_id=7, count=1, &
-                    msg_size=(msglen_in + msglen_out)*${bytes1}$/2)
+                    msg_size=(INT(msglen_in, KIND=int_8) + INT(msglen_out, KIND=int_8))* &
+                    INT(${bytes1}$, KIND=int_8)/2_int_8)
 #else
       MARK_USED(dest)
       MARK_USED(source)
@@ -3625,7 +3639,8 @@
                         msglen_out, ${mpi_type1}$, source, recv_tag, comm%handle, MPI_STATUS_IGNORE, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_sendrecv @ "//routineN)
       CALL add_perf(perf_id=7, count=1, &
-                    msg_size=(msglen_in + msglen_out)*${bytes1}$/2)
+                    msg_size=(INT(msglen_in, KIND=int_8) + INT(msglen_out, KIND=int_8))* &
+                    INT(${bytes1}$, KIND=int_8)/2_int_8)
 #else
       MARK_USED(dest)
       MARK_USED(source)
@@ -3676,7 +3691,8 @@
                         msglen_out, ${mpi_type1}$, source, recv_tag, comm%handle, MPI_STATUS_IGNORE, ierr)
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_sendrecv @ "//routineN)
       CALL add_perf(perf_id=7, count=1, &
-                    msg_size=(msglen_in + msglen_out)*${bytes1}$/2)
+                    msg_size=(INT(msglen_in, KIND=int_8) + INT(msglen_out, KIND=int_8))* &
+                    INT(${bytes1}$, KIND=int_8)/2_int_8)
 #else
       MARK_USED(dest)
       MARK_USED(source)
@@ -3810,8 +3826,9 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_isend @ "//routineN)
 
-      msglen = (msglen + SIZE(msgout, 1) + 1)/2
-      CALL add_perf(perf_id=8, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=8, count=1, &
+                    msg_size=((INT(msglen, KIND=int_8) + INT(SIZE(msgout, 1), KIND=int_8) + 1_int_8)/2_int_8)* &
+                    INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(dest)
       MARK_USED(source)
@@ -3869,7 +3886,7 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_isend @ "//routineN)
 
-      CALL add_perf(perf_id=11, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=11, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msgin)
       MARK_USED(dest)
@@ -3931,7 +3948,7 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_isend @ "//routineN)
 
-      CALL add_perf(perf_id=11, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=11, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msgin)
       MARK_USED(dest)
@@ -3995,7 +4012,7 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_isend @ "//routineN)
 
-      CALL add_perf(perf_id=11, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=11, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msgin)
       MARK_USED(dest)
@@ -4056,7 +4073,7 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_isend @ "//routineN)
 
-      CALL add_perf(perf_id=11, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=11, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msgin)
       MARK_USED(dest)
@@ -4117,7 +4134,7 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_irecv @ "//routineN)
 
-      CALL add_perf(perf_id=12, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=12, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       CPABORT("mp_irecv called in non parallel case")
       MARK_USED(msgout)
@@ -4177,7 +4194,7 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_irecv @ "//routineN)
 
-      CALL add_perf(perf_id=12, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=12, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msgout)
       MARK_USED(source)
@@ -4238,7 +4255,7 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_ircv @ "//routineN)
 
-      CALL add_perf(perf_id=12, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=12, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msgout)
       MARK_USED(source)
@@ -4297,7 +4314,7 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_ircv @ "//routineN)
 
-      CALL add_perf(perf_id=12, count=1, msg_size=msglen*${bytes1}$)
+      CALL add_perf(perf_id=12, count=1, msg_size=INT(msglen, KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(msgout)
       MARK_USED(source)
@@ -4426,7 +4443,7 @@
       END IF
       IF (ierr /= 0) CALL mp_stop(ierr, "mpi_rget @ "//routineN)
 
-      CALL add_perf(perf_id=25, count=1, msg_size=SIZE(base)*${bytes1}$)
+      CALL add_perf(perf_id=25, count=1, msg_size=INT(SIZE(base), KIND=int_8)*INT(${bytes1}$, KIND=int_8))
 #else
       MARK_USED(source)
       MARK_USED(win)
