@@ -348,6 +348,7 @@ char *openPMD_json_merge(char const *into, char const *from,
 #include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -856,9 +857,22 @@ int openPMD_Mesh_setUnitDimension(
     // in
     openPMD_Mesh mesh_param, double const *unitDimension) {
   auto mesh = reinterpret_cast<openPMD::Mesh *>(mesh_param);
+#if OPENPMDAPI_VERSION_GE(0, 17, 0)
   std::array<double, 7> unitDim{};
   std::copy_n(unitDimension, 7, unitDim.begin());
   mesh->setUnitDimension(unitDim);
+#else
+  std::map<openPMD::UnitDimension, double> unitDim{
+      {openPMD::UnitDimension::L, unitDimension[0]},
+      {openPMD::UnitDimension::M, unitDimension[1]},
+      {openPMD::UnitDimension::T, unitDimension[2]},
+      {openPMD::UnitDimension::I, unitDimension[3]},
+      {openPMD::UnitDimension::theta, unitDimension[4]},
+      {openPMD::UnitDimension::N, unitDimension[5]},
+      {openPMD::UnitDimension::J, unitDimension[6]},
+  };
+  mesh->setUnitDimension(unitDim);
+#endif
   return 0;
 }
 
@@ -1010,9 +1024,22 @@ int openPMD_Record_setUnitDimension(
     // in
     openPMD_Record record_param, double const *unitDimension) {
   auto record = reinterpret_cast<openPMD::Record *>(record_param);
+#if OPENPMDAPI_VERSION_GE(0, 17, 0)
   std::array<double, 7> unitDim{};
   std::copy_n(unitDimension, 7, unitDim.begin());
   record->setUnitDimension(unitDim);
+#else
+  std::map<openPMD::UnitDimension, double> unitDim{
+      {openPMD::UnitDimension::L, unitDimension[0]},
+      {openPMD::UnitDimension::M, unitDimension[1]},
+      {openPMD::UnitDimension::T, unitDimension[2]},
+      {openPMD::UnitDimension::I, unitDimension[3]},
+      {openPMD::UnitDimension::theta, unitDimension[4]},
+      {openPMD::UnitDimension::N, unitDimension[5]},
+      {openPMD::UnitDimension::J, unitDimension[6]},
+  };
+  record->setUnitDimension(unitDim);
+#endif
   return 0;
 }
 
