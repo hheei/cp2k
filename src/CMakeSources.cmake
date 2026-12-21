@@ -1569,6 +1569,8 @@ list(
   xc/skala/skala_torch_api.F
   xc_pot_saop.F
   xc_write_output.F
+  xc/xc_2nd_deriv.F
+  xc/xc_3rd_deriv.F
   xc/xc_atom.F
   xc/xc_b97.F
   xc/xc_b97_fxc.F

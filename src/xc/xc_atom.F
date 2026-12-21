@@ -8,15 +8,8 @@
 ! **************************************************************************************************
 MODULE xc_atom
 
-   USE cp_linked_list_xc_deriv,         ONLY: cp_sll_xc_deriv_next,&
-                                              cp_sll_xc_deriv_type
-   USE input_section_types,             ONLY: section_vals_get_subs_vals,&
-                                              section_vals_type
+   USE input_section_types,             ONLY: section_vals_type
    USE kinds,                           ONLY: dp
-   USE pw_pool_types,                   ONLY: pw_pool_type
-   USE pw_types,                        ONLY: pw_r3d_rs_type
-   USE xc,                              ONLY: divide_by_norm_drho,&
-                                              xc_calc_2nd_deriv_analytical
    USE xc_derivative_desc,              ONLY: &
         deriv_norm_drho, deriv_norm_drhoa, deriv_norm_drhob, deriv_rho, deriv_rhoa, deriv_rhob, &
         deriv_tau, deriv_tau_a, deriv_tau_b
@@ -36,7 +29,7 @@ MODULE xc_atom
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'xc_atom'
 
-   PUBLIC :: vxc_of_r_new, vxc_of_r_epr, xc_rho_set_atom_update, xc_2nd_deriv_of_r, fill_rho_set
+   PUBLIC :: vxc_of_r_new, vxc_of_r_epr, xc_rho_set_atom_update, fill_rho_set
 
 CONTAINS
 
@@ -400,117 +393,6 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE vxc_of_r_epr
-
-! **************************************************************************************************
-!> \brief ...
-!> \param rho_set ...
-!> \param rho1_set ...
-!> \param xc_section ...
-!> \param deriv_set ...
-!> \param w ...
-!> \param vxc ...
-!> \param vxg ...
-!> \param vtau ...
-!> \param do_triplet ...
-!> \param do_sf ...
-! **************************************************************************************************
-   SUBROUTINE xc_2nd_deriv_of_r(rho_set, rho1_set, xc_section, &
-                                deriv_set, w, vxc, vxg, vtau, do_triplet, do_sf)
-
-! As input of this routine one gets rho and drho on a one dimensional grid.
-! The grid is the angular grid corresponding to a given point ir on the radial grid.
-! The derivatives are calculated on this one dimensional grid, the results are stored in
-! vxc(1:na,ir,ispin), vxg(1:na,ir,ispin), vxg_cross(1:na,ir,ispin)
-! Afterwords the arrays containing the derivatives are put to zero so that the routine
-! can safely be called for the next radial point ir
-
-      TYPE(xc_rho_set_type), INTENT(IN)                  :: rho_set, rho1_set
-      TYPE(section_vals_type), POINTER                   :: xc_section
-      TYPE(xc_derivative_set_type), INTENT(INOUT)        :: deriv_set
-      REAL(dp), DIMENSION(:, :), INTENT(IN)              :: w
-      REAL(dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER  :: vxc
-      REAL(dp), DIMENSION(:, :, :, :), POINTER           :: vxg
-      REAL(dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         OPTIONAL, POINTER                               :: vtau
-      LOGICAL, INTENT(IN), OPTIONAL                      :: do_triplet, do_sf
-
-      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'xc_2nd_deriv_of_r'
-
-      INTEGER                                            :: handle, ispin, nspins
-      LOGICAL                                            :: lsd, my_do_sf
-      REAL(dp)                                           :: drho_cutoff, my_fac_triplet
-      TYPE(cp_sll_xc_deriv_type), POINTER                :: pos
-      TYPE(pw_pool_type), POINTER                        :: pw_pool
-      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_pw, vxc_tau_pw
-      TYPE(section_vals_type), POINTER                   :: xc_fun_section
-      TYPE(xc_derivative_type), POINTER                  :: deriv_att
-
-      CALL timeset(routineN, handle)
-
-      nspins = SIZE(vxc, 3)
-      lsd = (nspins == 2)
-      IF (ASSOCIATED(rho_set%rhoa)) THEN
-         lsd = .TRUE.
-      END IF
-      my_fac_triplet = 1.0_dp
-      IF (PRESENT(do_triplet)) THEN
-         IF (do_triplet) my_fac_triplet = -1.0_dp
-      END IF
-
-      my_do_sf = .FALSE.
-      IF (PRESENT(do_sf)) my_do_sf = do_sf
-
-      CALL xc_rho_set_get(rho_set, drho_cutoff=drho_cutoff)
-      xc_fun_section => section_vals_get_subs_vals(xc_section, &
-                                                   "XC_FUNCTIONAL")
-
-      !  Calculate the derivatives
-      CALL xc_functionals_eval(xc_fun_section, &
-                               lsd=lsd, &
-                               rho_set=rho_set, &
-                               deriv_set=deriv_set, &
-                               deriv_order=2)
-
-      CALL divide_by_norm_drho(deriv_set, rho_set, lsd)
-
-      ! multiply by w
-      pos => deriv_set%derivs
-      DO WHILE (cp_sll_xc_deriv_next(pos, el_att=deriv_att))
-         deriv_att%deriv_data(:, :, 1) = w(:, :)*deriv_att%deriv_data(:, :, 1)
-      END DO
-
-      NULLIFY (pw_pool)
-      ALLOCATE (vxc_pw(nspins))
-      DO ispin = 1, nspins
-         vxc_pw(ispin)%array => vxc(:, :, ispin:ispin)
-      END DO
-
-      NULLIFY (vxc_tau_pw)
-      IF (PRESENT(vtau)) THEN
-         IF (ASSOCIATED(vtau)) THEN
-            ALLOCATE (vxc_tau_pw(nspins))
-            DO ispin = 1, nspins
-               vxc_tau_pw(ispin)%array => vtau(:, :, ispin:ispin)
-            END DO
-         END IF
-      END IF
-
-      CALL xc_calc_2nd_deriv_analytical(vxc_pw, vxc_tau_pw, deriv_set, rho_set, rho1_set, pw_pool, &
-                                        xc_section, gapw=.TRUE., vxg=vxg, &
-                                        tddfpt_fac=my_fac_triplet, spinflip=do_sf)
-
-      DEALLOCATE (vxc_pw)
-      IF (ASSOCIATED(vxc_tau_pw)) DEALLOCATE (vxc_tau_pw)
-
-      ! zero the derivative data for the next call
-      pos => deriv_set%derivs
-      DO WHILE (cp_sll_xc_deriv_next(pos, el_att=deriv_att))
-         deriv_att%deriv_data = 0.0_dp
-      END DO
-
-      CALL timestop(handle)
-
-   END SUBROUTINE xc_2nd_deriv_of_r
 
 ! **************************************************************************************************
 !> \brief ...

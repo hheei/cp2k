@@ -36,9 +36,9 @@ MODULE qs_fgxc_atom
         create_tau_basis_cache, dgaVtaudgb, gaVxcgb_GC, gaVxcgb_noGC, release_tau_basis_cache, &
         tau_basis_cache_type
    USE util,                            ONLY: get_limit
+   USE xc_2nd_deriv,                    ONLY: xc_2nd_deriv_of_r
    USE xc_atom,                         ONLY: fill_rho_set,&
                                               vxc_of_r_new,&
-                                              xc_2nd_deriv_of_r,&
                                               xc_rho_set_atom_update
    USE xc_derivative_set_types,         ONLY: xc_derivative_set_type,&
                                               xc_dset_create,&

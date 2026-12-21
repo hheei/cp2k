@@ -60,9 +60,9 @@ MODULE qs_fxc
    USE skala_model_selection,           ONLY: skala_model_for_section,&
                                               skala_model_info_type,&
                                               xc_section_uses_native_skala_grid
-   USE xc,                              ONLY: xc_calc_2nd_deriv_analytical,&
-                                              xc_calc_2nd_deriv_numerical,&
-                                              xc_prep_2nd_deriv
+   USE xc,                              ONLY: xc_prep_2nd_deriv
+   USE xc_2nd_deriv,                    ONLY: xc_calc_2nd_deriv_analytical,&
+                                              xc_calc_2nd_deriv_numerical
    USE xc_derivative_set_types,         ONLY: xc_derivative_set_type,&
                                               xc_dset_create,&
                                               xc_dset_release
