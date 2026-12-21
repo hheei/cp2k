@@ -63,9 +63,9 @@ MODULE qs_fgxc
                                               qs_rho_release,&
                                               qs_rho_type
    USE qs_vxc,                          ONLY: qs_vxc_create
-   USE xc,                              ONLY: xc_calc_2nd_deriv_analytical,&
-                                              xc_calc_3rd_deriv_analytical,&
-                                              xc_prep_3rd_deriv
+   USE xc,                              ONLY: xc_prep_3rd_deriv
+   USE xc_2nd_deriv,                    ONLY: xc_calc_2nd_deriv_analytical
+   USE xc_3rd_deriv,                    ONLY: xc_calc_3rd_deriv_analytical
    USE xc_derivative_set_types,         ONLY: xc_derivative_set_type,&
                                               xc_dset_release
    USE xc_derivatives,                  ONLY: xc_functionals_get_needs
