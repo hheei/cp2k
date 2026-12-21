@@ -185,11 +185,14 @@ add_fypp_sources(CP2K_PROGS_F_FYPP ${CP2K_PROGS_F})
 # Intel oneAPI workarounds for known compiler optimization bugs
 if(CMAKE_C_COMPILER_ID STREQUAL "IntelLLVM")
   set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/hfxbase/hfx_contract_block.F
     ${CMAKE_CURRENT_BINARY_DIR}/hfxbase/hfx_contract_block.F
     PROPERTIES COMPILE_FLAGS "${COMPILE_FLAGS} -O1")
   if(CMAKE_Fortran_COMPILER_ID STREQUAL "Intel")
     set_source_files_properties(
+      ${CMAKE_CURRENT_SOURCE_DIR}/aobasis/paw_basis_types.F
       ${CMAKE_CURRENT_BINARY_DIR}/aobasis/paw_basis_types.F
+      ${CMAKE_CURRENT_SOURCE_DIR}/mp2_optimize_ri_basis.F
       ${CMAKE_CURRENT_BINARY_DIR}/mp2_optimize_ri_basis.F
       PROPERTIES COMPILE_FLAGS "${COMPILE_FLAGS} -O1")
   endif()
@@ -197,8 +200,15 @@ endif()
 
 # set the __SHORT_FILE__ per file for CP2K sources
 foreach(cp2k_src ${CP2K_SRCS} ${CP2K_PROGS_F_FYPP})
-  # add_fypp_sources returns a path in the current binary dir
-  file(RELATIVE_PATH short_file "${CMAKE_BINARY_DIR}/src" "${cp2k_src}")
+  # add_fypp_sources returns a binary-dir path for preprocessed files and the
+  # source-dir path for plain Fortran files
+  cmake_path(IS_PREFIX CMAKE_CURRENT_BINARY_DIR "${cp2k_src}" NORMALIZE
+             _is_binary_src)
+  if(_is_binary_src)
+    file(RELATIVE_PATH short_file "${CMAKE_CURRENT_BINARY_DIR}" "${cp2k_src}")
+  else()
+    file(RELATIVE_PATH short_file "${CMAKE_CURRENT_SOURCE_DIR}" "${cp2k_src}")
+  endif()
   set_source_files_properties(
     ${cp2k_src} PROPERTIES COMPILE_DEFINITIONS __SHORT_FILE__="${short_file}")
 endforeach()
@@ -214,6 +224,7 @@ else()
   add_library(cp2k STATIC
               "${CP2K_SRCS};${CP2K_SRCS_C};${CP2K_SRCS_GPU};${CP2K_SRCS_CPP}")
 endif()
+add_dependencies(cp2k cp2k_check_plain_fypp)
 
 # Current CUB and rocPRIM require C++17. Keep other kernels unchanged.
 if(CP2K_ENABLE_ECP_GPU)
@@ -334,8 +345,10 @@ add_custom_target(
   BYPRODUCTS ${CP2K_BUILD_INFO_FILE}
   COMMENT "Updating CP2K build timestamp and git revision"
   VERBATIM)
-set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/cp2k_info.F
-                            PROPERTIES OBJECT_DEPENDS "${CP2K_BUILD_INFO_FILE}")
+set_source_files_properties(
+  ${CMAKE_CURRENT_SOURCE_DIR}/cp2k_info.F
+  ${CMAKE_CURRENT_BINARY_DIR}/cp2k_info.F PROPERTIES OBJECT_DEPENDS
+                                                     "${CP2K_BUILD_INFO_FILE}")
 
 # The data folder is installed to a destination relative to the installation
 # prefix by default, whereas the CP2K binaries need its absolute path
@@ -589,6 +602,7 @@ set_target_properties(
 
 target_link_libraries(cp2k-bin PRIVATE stdc++)
 target_link_libraries(cp2k-bin PUBLIC cp2k)
+add_dependencies(cp2k-bin cp2k_check_plain_fypp)
 
 foreach(_app ${__CP2K_APPS})
   # libcp2k_unittest is a C main program; keep linking it with CXX
@@ -621,6 +635,7 @@ foreach(_app ${__CP2K_APPS})
   endif()
 
   target_link_libraries(${_app} PUBLIC cp2k)
+  add_dependencies(${_app} cp2k_check_plain_fypp)
 endforeach()
 
 # ##############################################################################
