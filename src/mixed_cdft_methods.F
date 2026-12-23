@@ -60,7 +60,8 @@ MODULE mixed_cdft_methods
    USE input_constants,                 ONLY: &
         becke_cutoff_element, becke_cutoff_global, cdft_alpha_constraint, cdft_beta_constraint, &
         cdft_charge_constraint, cdft_magnetization_constraint, mix_cdft, mixed_cdft_parallel, &
-        mixed_cdft_parallel_nobuild, mixed_cdft_serial, outer_scf_becke_constraint
+        mixed_cdft_parallel_nobuild, mixed_cdft_serial, outer_scf_becke_constraint, &
+        outer_scf_hirshfeld_constraint
    USE input_section_types,             ONLY: section_get_lval,&
                                               section_vals_get,&
                                               section_vals_get_subs_vals,&
@@ -96,7 +97,8 @@ MODULE mixed_cdft_methods
                                               pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE qs_cdft_types,                   ONLY: cdft_control_type
-   USE qs_cdft_utils,                   ONLY: becke_cavity_bounds
+   USE qs_cdft_utils,                   ONLY: becke_cavity_bounds,&
+                                              hirshfeld_constraint_init
    USE qs_energy_types,                 ONLY: qs_energy_type
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
@@ -895,6 +897,8 @@ CONTAINS
       TYPE(cdft_control_type), POINTER                   :: cdft_control_source, cdft_control_target
       TYPE(dft_control_type), POINTER                    :: dft_control_source, dft_control_target
       TYPE(force_env_type), POINTER                      :: force_env_qs_source, force_env_qs_target
+      TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env_source, &
+                                                            hirshfeld_env_target
       TYPE(mixed_cdft_type), POINTER                     :: mixed_cdft
       TYPE(mixed_environment_type), POINTER              :: mixed_env
       TYPE(pw_env_type), POINTER                         :: pw_env_source, pw_env_target
@@ -976,7 +980,7 @@ CONTAINS
                END IF
             END IF
             ! Gradients
-            IF (calculate_forces) THEN
+            IF (calculate_forces .AND. cdft_control_source%type == outer_scf_becke_constraint) THEN
                DO igroup = 1, SIZE(cdft_control_source%group)
                   bounds_of = [LBOUND(cdft_control_source%group(igroup)%gradients, 1), &
                                UBOUND(cdft_control_source%group(igroup)%gradients, 1), &
@@ -1014,6 +1018,16 @@ CONTAINS
                cdft_control_target%transfer_pot = .TRUE.
             END IF
             cdft_control_target%first_iteration = .FALSE.
+            ! Hirshfeld forces need the promolecule density
+            IF (cdft_control_source%type == outer_scf_hirshfeld_constraint) THEN
+               CALL hirshfeld_constraint_init(qs_env_target)
+               hirshfeld_env_source => cdft_control_source%hirshfeld_control%hirshfeld_env
+               hirshfeld_env_target => cdft_control_target%hirshfeld_control%hirshfeld_env
+               IF (.NOT. ASSOCIATED(hirshfeld_env_target%fnorm)) ALLOCATE (hirshfeld_env_target%fnorm)
+               CALL auxbas_pw_pool_target%create_pw(hirshfeld_env_target%fnorm)
+               CALL pw_copy(hirshfeld_env_source%fnorm, hirshfeld_env_target%fnorm)
+               CALL auxbas_pw_pool_source%give_back_pw(hirshfeld_env_source%fnorm)
+            END IF
          ELSE
             ! Force rebuild of constraint and dont save it
             cdft_control_target%external_control = .FALSE.

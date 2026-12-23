@@ -1923,7 +1923,8 @@ CONTAINS
                           " initial formation of constraint and store them in memory. Does"// &
                           " nothing if forces are not calculated.", &
                           usage="IN_MEMORY", &
-                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE., &
+                          deprecation_notice="It has no effect, see BECKE_CONSTRAINT%IN_MEMORY.")
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -2009,7 +2010,8 @@ CONTAINS
                           description="Number of atomic gradients to store in memory.", &
                           usage="ATOMS_MEMORY", &
                           n_var=1, type_of_var=integer_t, &
-                          default_i_val=80)
+                          default_i_val=80, &
+                          deprecation_notice="It has no effect, no gradients are stored.")
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

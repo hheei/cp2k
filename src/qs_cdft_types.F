@@ -18,8 +18,6 @@ MODULE qs_cdft_types
    USE hirshfeld_types,                 ONLY: hirshfeld_type,&
                                               release_hirshfeld_type
    USE input_constants,                 ONLY: becke_cutoff_global,&
-                                              outer_scf_becke_constraint,&
-                                              outer_scf_hirshfeld_constraint,&
                                               outer_scf_none,&
                                               radius_single,&
                                               shape_function_gaussian
@@ -100,16 +98,14 @@ MODULE qs_cdft_types
 !> \param radius          Gaussian radius parameter
 !> \param shape_function  the constraint type: atomic density or single Gaussian
 !> \param use_bohr        determines whether to use angstrom or bohr units for the radii of Gaussians
-!> \param use_atomic_cutoff        Logical to control use of ATOMIC_CUTOFF
 !> \param atomic_cutoff        Numerical cutoff for calculation of Hirshfeld densities
-!> \param atoms_memory        Number of atomic gradients to store in memory
 !> \param eps_cutoff       Numerical cutoff for calculation of weight function
 !> \param print_density    Logical to control printing of Hirshfeld densities to .cube file
 !> \param hirshfeld_env   auxiliary type storing information about the Gaussians
 ! **************************************************************************************************
    TYPE hirshfeld_constraint_type
-      INTEGER                              :: gaussian_shape = -1, shape_function = -1, atoms_memory = -1
-      LOGICAL                              :: use_bohr = .FALSE., print_density = .FALSE., use_atomic_cutoff = .FALSE.
+      INTEGER                              :: gaussian_shape = -1, shape_function = -1
+      LOGICAL                              :: use_bohr = .FALSE., print_density = .FALSE.
       REAL(KIND=dp)                        :: radius = -1.0_dp, eps_cutoff = -1.0_dp, atomic_cutoff = -1.0_dp
       REAL(KIND=dp), DIMENSION(:), POINTER :: radii => NULL()
       TYPE(hirshfeld_type), POINTER        :: hirshfeld_env => NULL()
@@ -160,7 +156,6 @@ MODULE qs_cdft_types
 !>                              in a mixed_env that holds multiple CDFT states
 !> \param first_iteration       a flag to mark the first iteration for printing of additional data
 !> \param print_weight          logical which determines if CDFT weight functions should be saved to a file
-!> \param in_memory       logical which determines if the gradients of the Becke potential should be
 !> \param is_constraint         list of logicals which determines if an atom is included in a constraint group
 !> \param strength              Lagrangian multipliers of the constraints
 !> \param target                target values of the constraints
@@ -201,18 +196,8 @@ MODULE qs_cdft_types
       ! Atomic gradients of the weight function at every grid point
       REAL(KIND=dp), POINTER, &
          DIMENSION(:, :, :, :)             :: gradients => NULL()
-      REAL(KIND=dp), POINTER, &
-         DIMENSION(:, :, :, :)             :: gradients_x => NULL()
-      REAL(KIND=dp), POINTER, &
-         DIMENSION(:, :, :, :)             :: gradients_y => NULL()
-      REAL(KIND=dp), POINTER, &
-         DIMENSION(:, :, :, :)             :: gradients_z => NULL()
       ! The weight function of this constraint group
       TYPE(pw_r3d_rs_type), POINTER                      :: weight => NULL()
-      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER             :: hw_rho_atomic => NULL()
-      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER             :: hw_rho_atomic_dr => NULL()
-      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER             :: hw_rho_atomic_charge => NULL()
-      TYPE(pw_r3d_rs_type)             :: hw_rho_total_constraint = pw_r3d_rs_type()
    END TYPE cdft_group_type
 
    TYPE cdft_control_type
@@ -231,7 +216,7 @@ MODULE qs_cdft_types
                                               atomic_charges = .FALSE., fragment_density = .FALSE., &
                                               fragments_integrated = .FALSE., flip_fragment(2) = .FALSE., &
                                               transfer_pot = .FALSE., external_control = .FALSE., &
-                                              first_iteration = .FALSE., print_weight = .FALSE., in_memory = .FALSE.
+                                              first_iteration = .FALSE., print_weight = .FALSE.
       LOGICAL, POINTER, DIMENSION(:)       :: is_constraint => NULL()
       REAL(KIND=dp), DIMENSION(:), POINTER :: strength => NULL(), TARGET => NULL(), value => NULL()
       REAL(KIND=dp), POINTER, &
@@ -254,7 +239,6 @@ MODULE qs_cdft_types
       TYPE(pw_r3d_rs_type), POINTER, &
          DIMENSION(:, :)                   :: fragments => NULL()
       TYPE(qs_outer_scf_type)              :: constraint = qs_outer_scf_type()
-      TYPE(pw_r3d_rs_type)                 :: hw_rho_total = pw_r3d_rs_type()
    END TYPE cdft_control_type
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'qs_cdft_types'
@@ -392,7 +376,6 @@ CONTAINS
       cdft_control%should_purge = .FALSE.
       cdft_control%purge_history = .FALSE.
       cdft_control%calculate_metric = .FALSE.
-      cdft_control%in_memory = .FALSE.
       cdft_control%purge_freq = 0
       cdft_control%nbad_conv = 0
       cdft_control%purge_offset = 0
@@ -482,20 +465,8 @@ CONTAINS
             IF (ALLOCATED(cdft_control%group(i)%d_sum_const_dR)) THEN
                DEALLOCATE (cdft_control%group(i)%d_sum_const_dR)
             END IF
-            IF (cdft_control%type == outer_scf_becke_constraint) THEN
-               IF (ASSOCIATED(cdft_control%group(i)%gradients)) THEN
-                  DEALLOCATE (cdft_control%group(i)%gradients)
-               END IF
-            ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-               IF (ASSOCIATED(cdft_control%group(i)%gradients_x)) THEN
-                  DEALLOCATE (cdft_control%group(i)%gradients_x)
-               END IF
-               IF (ASSOCIATED(cdft_control%group(i)%gradients_y)) THEN
-                  DEALLOCATE (cdft_control%group(i)%gradients_y)
-               END IF
-               IF (ASSOCIATED(cdft_control%group(i)%gradients_z)) THEN
-                  DEALLOCATE (cdft_control%group(i)%gradients_z)
-               END IF
+            IF (ASSOCIATED(cdft_control%group(i)%gradients)) THEN
+               DEALLOCATE (cdft_control%group(i)%gradients)
             END IF
             IF (ASSOCIATED(cdft_control%group(i)%integrated)) THEN
                DEALLOCATE (cdft_control%group(i)%integrated)
@@ -555,12 +526,10 @@ CONTAINS
 
       hirshfeld_control%use_bohr = .FALSE.
       hirshfeld_control%print_density = .FALSE.
-      hirshfeld_control%use_atomic_cutoff = .TRUE.
       hirshfeld_control%radius = 3.0_dp
       hirshfeld_control%eps_cutoff = 1.0e-12_dp
       hirshfeld_control%atomic_cutoff = 1.0e-12_dp
       hirshfeld_control%shape_function = shape_function_gaussian
-      hirshfeld_control%atoms_memory = 80
       hirshfeld_control%gaussian_shape = radius_single
       NULLIFY (hirshfeld_control%hirshfeld_env)
       NULLIFY (hirshfeld_control%radii)
