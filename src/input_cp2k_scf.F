@@ -1924,7 +1924,7 @@ CONTAINS
                           " nothing if forces are not calculated.", &
                           usage="IN_MEMORY", &
                           default_l_val=.FALSE., lone_keyword_l_val=.TRUE., &
-                          deprecation_notice="It has no effect, see BECKE_CONSTRAINT%IN_MEMORY.")
+                          deprecation_notice="It has no effect, no gradients are stored.")
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -2074,7 +2074,8 @@ CONTAINS
                           description="If grid point is farther than GLOBAL_CUTOFF from all constraint atoms, "// &
                           "move directly to next grid point, thus saving computational resources.", &
                           usage="SHOULD_SKIP", &
-                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE., &
+                          deprecation_notice="It has no effect, distant grid points are always skipped.")
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -2170,7 +2171,8 @@ CONTAINS
                           " in combination with confinement, memory intensive otherwise. Does"// &
                           " nothing if forces are not calculated.", &
                           usage="IN_MEMORY", &
-                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE., &
+                          deprecation_notice="It has no effect, no gradients are stored.")
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

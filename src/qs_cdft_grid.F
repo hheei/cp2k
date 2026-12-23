@@ -17,16 +17,15 @@ MODULE qs_cdft_grid
    USE cp_units,                        ONLY: cp_unit_from_cp2k
    USE hirshfeld_methods,               ONLY: create_shape_function
    USE hirshfeld_types,                 ONLY: hirshfeld_type
-   USE input_constants,                 ONLY: becke_cutoff_element,&
-                                              becke_cutoff_global,&
-                                              outer_scf_becke_constraint,&
+   USE input_constants,                 ONLY: outer_scf_becke_constraint,&
                                               outer_scf_hirshfeld_constraint
    USE kinds,                           ONLY: dp
    USE particle_types,                  ONLY: particle_type
    USE qs_cdft_types,                   ONLY: becke_constraint_type,&
                                               cdft_control_type,&
                                               hirshfeld_constraint_type
-   USE qs_cdft_utils,                   ONLY: hirshfeld_constraint_init
+   USE qs_cdft_utils,                   ONLY: becke_setup,&
+                                              hirshfeld_constraint_init
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
    USE qs_kind_types,                   ONLY: qs_kind_type
@@ -75,7 +74,6 @@ CONTAINS
 
       INTEGER                                            :: atom, iatom, igroup, ikind, jatom, &
                                                             natom
-      REAL(KIND=dp)                                      :: chi, ircov, jrcov, uij
       REAL(KIND=dp), DIMENSION(3)                        :: pair_vector
       REAL(KIND=dp), DIMENSION(:), POINTER               :: radii, radii_list
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -133,52 +131,10 @@ CONTAINS
             ALLOCATE (context%dcell_point(3, natom), context%dcell_atom(3, natom, natom), &
                       context%datom_sum(3, natom), context%datom_numerator(3, natom))
          END IF
-         IF (ASSOCIATED(becke_control%cutoffs)) THEN
-            context%cutoffs(:) = becke_control%cutoffs
-         ELSE
-            SELECT CASE (becke_control%cutoff_type)
-            CASE (becke_cutoff_global)
-               context%cutoffs = becke_control%rglobal
-            CASE (becke_cutoff_element)
-               CPASSERT(ASSOCIATED(becke_control%cutoffs_tmp))
-               CPASSERT(SIZE(becke_control%cutoffs_tmp) == SIZE(atomic_kind_set))
-               DO atom = 1, natom
-                  CALL get_atomic_kind(particle_set(atom)%atomic_kind, kind_number=ikind)
-                  context%cutoffs(atom) = becke_control%cutoffs_tmp(ikind)
-               END DO
-            CASE DEFAULT
-               CPABORT("Unknown Becke cutoff type.")
-            END SELECT
-         END IF
+         CALL becke_setup(becke_control, particle_set, atomic_kind_set)
+         context%cutoffs(:) = becke_control%cutoffs
          context%aij = 0.0_dp
-         IF (becke_control%adjust) THEN
-            IF (ASSOCIATED(becke_control%aij)) THEN
-               context%aij(:, :) = becke_control%aij
-            ELSE
-               IF (ASSOCIATED(becke_control%radii)) THEN
-                  radii => becke_control%radii
-               ELSE
-                  radii => becke_control%radii_tmp
-               END IF
-               CPASSERT(ASSOCIATED(radii))
-               CPASSERT(SIZE(radii) == SIZE(atomic_kind_set))
-               DO iatom = 1, natom - 1
-                  CALL get_atomic_kind(particle_set(iatom)%atomic_kind, kind_number=ikind)
-                  ircov = radii(ikind)
-                  DO jatom = iatom + 1, natom
-                     CALL get_atomic_kind(particle_set(jatom)%atomic_kind, kind_number=ikind)
-                     jrcov = radii(ikind)
-                     IF (ircov /= jrcov) THEN
-                        chi = ircov/jrcov
-                        uij = (chi - 1.0_dp)/(chi + 1.0_dp)
-                        context%aij(iatom, jatom) = MAX(-0.5_dp, MIN(0.5_dp, &
-                                                                     uij/(uij**2 - 1.0_dp)))
-                        context%aij(jatom, iatom) = -context%aij(iatom, jatom)
-                     END IF
-                  END DO
-               END DO
-            END IF
-         END IF
+         IF (becke_control%adjust) context%aij(:, :) = becke_control%aij
          context%pair_vectors = 0.0_dp
          DO iatom = 1, natom - 1
             DO jatom = iatom + 1, natom
@@ -194,11 +150,7 @@ CONTAINS
             hirshfeld_env => becke_control%cavity_env
             CPASSERT(ASSOCIATED(hirshfeld_env))
             IF (.NOT. ASSOCIATED(hirshfeld_env%kind_shape_fn)) THEN
-               IF (ASSOCIATED(becke_control%radii)) THEN
-                  radii => becke_control%radii
-               ELSE IF (ASSOCIATED(becke_control%radii_tmp)) THEN
-                  radii => becke_control%radii_tmp
-               END IF
+               radii => becke_control%radii
                IF (ASSOCIATED(radii)) THEN
                   ALLOCATE (radii_list(SIZE(radii)))
                   DO ikind = 1, SIZE(radii)

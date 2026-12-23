@@ -1256,10 +1256,6 @@ CONTAINS
                WRITE (output_unit, '(A)') &
                   "  Using element specific cutoffs for partitioning"
             END SELECT
-            WRITE (output_unit, '(A,L7)') &
-               "  Skipping distant gpoints: ", cdft_control%becke_control%should_skip
-            WRITE (output_unit, '(A,L7)') &
-               "  Precompute gradients    : ", cdft_control%becke_control%in_memory
             WRITE (output_unit, '(A)') "  "
             IF (cdft_control%becke_control%adjust) THEN
                WRITE (output_unit, '(A)') &

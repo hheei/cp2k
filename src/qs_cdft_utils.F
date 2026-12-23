@@ -14,7 +14,8 @@
 MODULE qs_cdft_utils
    USE ao_util,                         ONLY: exp_radius_very_extended
    USE atomic_kind_types,               ONLY: atomic_kind_type,&
-                                              get_atomic_kind
+                                              get_atomic_kind,&
+                                              get_atomic_kind_set
    USE bibliography,                    ONLY: Becke1988b,&
                                               Holmberg2017,&
                                               Holmberg2018,&
@@ -82,7 +83,7 @@ MODULE qs_cdft_utils
    LOGICAL, PARAMETER, PRIVATE          :: debug_this_module = .FALSE.
 
 ! *** Public subroutines ***
-   PUBLIC :: becke_cavity_bounds, becke_constraint_init, read_becke_section, &
+   PUBLIC :: becke_cavity_bounds, becke_constraint_init, becke_setup, read_becke_section, &
              read_cdft_control_section
    PUBLIC :: hirshfeld_constraint_init, cdft_constraint_print, &
              cdft_print_hirshfeld_density, cdft_print_weight_function
@@ -103,16 +104,14 @@ CONTAINS
 
       CHARACTER(LEN=2)                                   :: element_symbol
       INTEGER                                            :: atom_a, handle, i, iatom, iex, igroup, &
-                                                            ikind, ip, ithread, iw, j, jatom, &
-                                                            katom, natom, nkind, npme, nthread, &
-                                                            numexp, unit_nr
-      INTEGER, DIMENSION(3)                              :: np
+                                                            ikind, ip, ithread, iw, j, katom, &
+                                                            natom, nkind, npme, nthread, numexp, &
+                                                            unit_nr
       INTEGER, DIMENSION(:), POINTER                     :: atom_list, cores, stride
-      LOGICAL                                            :: build, in_memory, mpi_io
+      LOGICAL                                            :: mpi_io
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_constraint
-      REAL(KIND=dp)                                      :: alpha, chi, coef, eps_cavity, ircov, &
-                                                            jrcov, radius, uij
-      REAL(KIND=dp), DIMENSION(3)                        :: dist_vec, k_c, p_shift, r, r1, ra
+      REAL(KIND=dp)                                      :: alpha, coef, eps_cavity, ircov, radius
+      REAL(KIND=dp), DIMENSION(3)                        :: ra
       REAL(KIND=dp), DIMENSION(:), POINTER               :: radii_list
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: pab
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -150,10 +149,6 @@ CONTAINS
       cdft_control => dft_control%qs_control%cdft_control
       becke_control => cdft_control%becke_control
       group => cdft_control%group
-      in_memory = .FALSE.
-      IF (cdft_control%save_pot) THEN
-         in_memory = becke_control%in_memory
-      END IF
       IF (becke_control%cavity_confine) THEN
          ALLOCATE (is_constraint(natom))
          is_constraint = .FALSE.
@@ -164,43 +159,8 @@ CONTAINS
          END DO
       END IF
       eps_cavity = becke_control%eps_cavity
-      ! Setup atomic radii for adjusting cell boundaries
-      IF (becke_control%adjust) THEN
-         IF (.NOT. ASSOCIATED(becke_control%radii)) THEN
-            CALL get_qs_env(qs_env, atomic_kind_set=atomic_kind_set)
-            IF (.NOT. SIZE(atomic_kind_set) == SIZE(becke_control%radii_tmp)) THEN
-               CALL cp_abort(__LOCATION__, &
-                             "Length of keyword BECKE_CONSTRAINT\ATOMIC_RADII does not "// &
-                             "match number of atomic kinds in the input coordinate file.")
-            END IF
-            ALLOCATE (becke_control%radii(SIZE(atomic_kind_set)))
-            becke_control%radii(:) = becke_control%radii_tmp(:)
-            DEALLOCATE (becke_control%radii_tmp)
-         END IF
-      END IF
-      ! Setup cutoff scheme
-      IF (.NOT. ASSOCIATED(becke_control%cutoffs)) THEN
-         CALL get_qs_env(qs_env, atomic_kind_set=atomic_kind_set)
-         ALLOCATE (becke_control%cutoffs(natom))
-         SELECT CASE (becke_control%cutoff_type)
-         CASE (becke_cutoff_global)
-            becke_control%cutoffs(:) = becke_control%rglobal
-         CASE (becke_cutoff_element)
-            IF (.NOT. SIZE(atomic_kind_set) == SIZE(becke_control%cutoffs_tmp)) THEN
-               CALL cp_abort(__LOCATION__, &
-                             "Length of keyword BECKE_CONSTRAINT\ELEMENT_CUTOFFS does not "// &
-                             "match number of atomic kinds in the input coordinate file.")
-            END IF
-            DO ikind = 1, SIZE(atomic_kind_set)
-               CALL get_atomic_kind(atomic_kind_set(ikind), natom=katom, atom_list=atom_list)
-               DO iatom = 1, katom
-                  atom_a = atom_list(iatom)
-                  becke_control%cutoffs(atom_a) = becke_control%cutoffs_tmp(ikind)
-               END DO
-            END DO
-            DEALLOCATE (becke_control%cutoffs_tmp)
-         END SELECT
-      END IF
+      CALL get_qs_env(qs_env, atomic_kind_set=atomic_kind_set)
+      CALL becke_setup(becke_control, particle_set, atomic_kind_set)
       ! Zero weight functions
       DO igroup = 1, SIZE(group)
          CALL pw_zero(group(igroup)%weight)
@@ -210,62 +170,6 @@ CONTAINS
             CALL pw_zero(cdft_control%charge(iatom))
          END DO
       END IF
-      ! Allocate storage for cell adjustment coefficients and needed distance vectors
-      build = .FALSE.
-      IF (becke_control%adjust .AND. .NOT. ASSOCIATED(becke_control%aij)) THEN
-         ALLOCATE (becke_control%aij(natom, natom))
-         build = .TRUE.
-      END IF
-      IF (becke_control%vector_buffer%store_vectors) THEN
-         ALLOCATE (becke_control%vector_buffer%distances(natom))
-         ALLOCATE (becke_control%vector_buffer%distance_vecs(3, natom))
-         IF (in_memory) ALLOCATE (becke_control%vector_buffer%pair_dist_vecs(3, natom, natom))
-         ALLOCATE (becke_control%vector_buffer%position_vecs(3, natom))
-      END IF
-      ALLOCATE (becke_control%vector_buffer%R12(natom, natom))
-      np = group(1)%weight%pw_grid%npts
-      k_c = 0.5_dp*REAL(np, dp)
-      p_shift = MATMUL(group(1)%weight%pw_grid%dh, k_c)
-      ! Calculate pairwise distances between each atom pair
-      DO iatom = 1, natom - 1
-         DO jatom = iatom + 1, natom
-            r = pbc(particle_set(iatom)%r, cell, positive_range=.TRUE.) - p_shift
-            r1 = pbc(particle_set(jatom)%r, cell, positive_range=.TRUE.) - p_shift
-            dist_vec = pbc(r1, r, cell)
-            ! Store pbc corrected position and pairwise distance vectors for later reuse
-            IF (becke_control%vector_buffer%store_vectors) THEN
-               becke_control%vector_buffer%position_vecs(:, iatom) = r(:)
-               IF (iatom == 1 .AND. jatom == natom) becke_control%vector_buffer%position_vecs(:, jatom) = r1(:)
-               IF (in_memory) THEN
-                  becke_control%vector_buffer%pair_dist_vecs(:, iatom, jatom) = dist_vec(:)
-                  becke_control%vector_buffer%pair_dist_vecs(:, jatom, iatom) = -dist_vec(:)
-               END IF
-            END IF
-            becke_control%vector_buffer%R12(iatom, jatom) = NORM2(dist_vec)
-            becke_control%vector_buffer%R12(jatom, iatom) = becke_control%vector_buffer%R12(iatom, jatom)
-            ! Set up heteronuclear cell partitioning using user defined radii
-            IF (build) THEN
-               CALL get_atomic_kind(atomic_kind=particle_set(iatom)%atomic_kind, kind_number=ikind)
-               ircov = becke_control%radii(ikind)
-               CALL get_atomic_kind(atomic_kind=particle_set(jatom)%atomic_kind, kind_number=ikind)
-               jrcov = becke_control%radii(ikind)
-               IF (ircov /= jrcov) THEN
-                  chi = ircov/jrcov
-                  uij = (chi - 1.0_dp)/(chi + 1.0_dp)
-                  becke_control%aij(iatom, jatom) = uij/(uij**2 - 1.0_dp)
-                  IF (becke_control%aij(iatom, jatom) > 0.5_dp) THEN
-                     becke_control%aij(iatom, jatom) = 0.5_dp
-                  ELSE IF (becke_control%aij(iatom, jatom) < -0.5_dp) THEN
-                     becke_control%aij(iatom, jatom) = -0.5_dp
-                  END IF
-               ELSE
-                  becke_control%aij(iatom, jatom) = 0.0_dp
-               END IF
-               ! Note change of sign
-               becke_control%aij(jatom, iatom) = -becke_control%aij(iatom, jatom)
-            END IF
-         END DO
-      END DO
       ! Dump some additional information about the calculation
       IF (cdft_control%first_iteration) THEN
          IF (iw > 0) THEN
@@ -314,7 +218,7 @@ CONTAINS
       ! Setup cavity confinement using spherical Gaussians
       IF (becke_control%cavity_confine) THEN
          cavity_env => becke_control%cavity_env
-         CALL get_qs_env(qs_env, atomic_kind_set=atomic_kind_set, pw_env=pw_env, qs_kind_set=qs_kind_set)
+         CALL get_qs_env(qs_env, pw_env=pw_env, qs_kind_set=qs_kind_set)
          CPASSERT(ASSOCIATED(qs_kind_set))
          nkind = SIZE(qs_kind_set)
          ! Setup the Gaussian shape function
@@ -390,14 +294,6 @@ CONTAINS
          DEALLOCATE (pab)
          CALL auxbas_pw_pool%create_pw(becke_control%cavity)
          CALL transfer_rs2pw(rs_cavity, becke_control%cavity)
-         ! Grid points where the Gaussian density falls below eps_cavity are ignored
-         ! We can calculate the smallest/largest values along z-direction outside
-         ! which the cavity is zero at every point (x, y)
-         ! If gradients are needed storage needs to be allocated only for grid points within
-         ! these bounds
-         IF (in_memory .OR. cdft_control%save_pot) THEN
-            CALL becke_cavity_bounds(becke_control%cavity, eps_cavity, becke_control%confine_bounds)
-         END IF
          ! Optional printing of cavity (meant for testing, so options currently hardcoded...)
          IF (becke_control%print_cavity) THEN
             WHERE (becke_control%cavity%array < eps_cavity) becke_control%cavity%array = 0.0_dp
@@ -426,6 +322,57 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE becke_constraint_init
+
+! **************************************************************************************************
+!> \brief Set the cutoff of each atom and the adjustment of the cell boundaries to the atomic radii
+!> \param becke_control ...
+!> \param particle_set ...
+!> \param atomic_kind_set ...
+! **************************************************************************************************
+   SUBROUTINE becke_setup(becke_control, particle_set, atomic_kind_set)
+      TYPE(becke_constraint_type), INTENT(INOUT)         :: becke_control
+      TYPE(particle_type), DIMENSION(:), INTENT(IN)      :: particle_set
+      TYPE(atomic_kind_type), DIMENSION(:), INTENT(IN)   :: atomic_kind_set
+
+      INTEGER                                            :: iatom, jatom, natom
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: kind_of
+      REAL(KIND=dp)                                      :: chi
+
+      natom = SIZE(particle_set)
+      CALL get_atomic_kind_set(atomic_kind_set, kind_of=kind_of)
+      IF (.NOT. ASSOCIATED(becke_control%cutoffs)) THEN
+         ALLOCATE (becke_control%cutoffs(natom))
+         IF (becke_control%cutoff_type == becke_cutoff_global) THEN
+            becke_control%cutoffs(:) = becke_control%rglobal
+         ELSE
+            IF (SIZE(atomic_kind_set) /= SIZE(becke_control%cutoffs_tmp)) THEN
+               CALL cp_abort(__LOCATION__, &
+                             "Length of keyword BECKE_CONSTRAINT\ELEMENT_CUTOFFS does not "// &
+                             "match number of atomic kinds in the input coordinate file.")
+            END IF
+            becke_control%cutoffs(:) = becke_control%cutoffs_tmp(kind_of)
+            DEALLOCATE (becke_control%cutoffs_tmp)
+         END IF
+      END IF
+      IF (becke_control%adjust .AND. .NOT. ASSOCIATED(becke_control%aij)) THEN
+         IF (SIZE(atomic_kind_set) /= SIZE(becke_control%radii_tmp)) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "Length of keyword BECKE_CONSTRAINT\ATOMIC_RADII does not "// &
+                          "match number of atomic kinds in the input coordinate file.")
+         END IF
+         becke_control%radii => becke_control%radii_tmp
+         NULLIFY (becke_control%radii_tmp)
+         ALLOCATE (becke_control%aij(natom, natom))
+         DO jatom = 1, natom
+            DO iatom = 1, natom
+               chi = becke_control%radii(kind_of(iatom))/becke_control%radii(kind_of(jatom))
+               ! u/(u**2 - 1) with u = (chi - 1)/(chi + 1)
+               becke_control%aij(iatom, jatom) = MAX(-0.5_dp, MIN(0.5_dp, 0.25_dp*(1.0_dp/chi - chi)))
+            END DO
+         END DO
+      END IF
+
+   END SUBROUTINE becke_setup
 
 ! **************************************************************************************************
 !> \brief reads the input parameters specific to Becke-based CDFT constraints
@@ -479,8 +426,6 @@ CONTAINS
 
       ! Gaussian cavity confinement
       CALL section_vals_val_get(becke_section, "CAVITY_CONFINE", l_val=becke_control%cavity_confine)
-      CALL section_vals_val_get(becke_section, "SHOULD_SKIP", l_val=becke_control%should_skip)
-      CALL section_vals_val_get(becke_section, "IN_MEMORY", l_val=becke_control%in_memory)
       IF (cdft_control%becke_control%cavity_confine) THEN
          CALL section_vals_val_get(becke_section, "CAVITY_SHAPE", i_val=becke_control%cavity_shape)
          IF (becke_control%cavity_shape == radius_user .AND. .NOT. becke_control%adjust) THEN
@@ -545,7 +490,6 @@ CONTAINS
          ALLOCATE (cdft_control%group(k)%atoms(natoms))
          ALLOCATE (cdft_control%group(k)%coeff(natoms))
          NULLIFY (cdft_control%group(k)%weight)
-         NULLIFY (cdft_control%group(k)%integrated)
          tot_natoms = tot_natoms + natoms
          ! Now parse
          jj = 0
@@ -711,20 +655,16 @@ CONTAINS
       TYPE(qs_control_type), INTENT(INOUT)               :: qs_control
       TYPE(section_vals_type), POINTER                   :: cdft_control_section
 
-      INTEGER                                            :: k, nvar
       LOGICAL                                            :: exists
       TYPE(cdft_control_type), POINTER                   :: cdft_control
-      TYPE(section_vals_type), POINTER                   :: becke_constraint_section, group_section, &
+      TYPE(section_vals_type), POINTER                   :: becke_constraint_section, &
                                                             hirshfeld_constraint_section, &
                                                             outer_scf_section, print_section
 
       NULLIFY (outer_scf_section, hirshfeld_constraint_section, becke_constraint_section, &
-               print_section, group_section)
+               print_section)
       cdft_control => qs_control%cdft_control
       CPASSERT(ASSOCIATED(cdft_control))
-      group_section => section_vals_get_subs_vals(cdft_control_section, "ATOM_GROUP")
-      CALL section_vals_get(group_section, n_repetition=nvar, explicit=exists)
-
       CALL section_vals_val_get(cdft_control_section, "TYPE_OF_CONSTRAINT", &
                                 i_val=qs_control%cdft_control%type)
 
@@ -760,9 +700,6 @@ CONTAINS
                becke_constraint_section => section_vals_get_subs_vals(cdft_control_section, "BECKE_CONSTRAINT")
                CALL section_vals_get(becke_constraint_section, explicit=exists)
                IF (.NOT. exists) CPABORT("BECKE_CONSTRAINT section is missing.")
-               DO k = 1, nvar
-                  NULLIFY (cdft_control%group(k)%gradients)
-               END DO
                CALL read_becke_section(cdft_control, becke_constraint_section)
             CASE (outer_scf_hirshfeld_constraint)
                hirshfeld_constraint_section => section_vals_get_subs_vals(cdft_control_section, "HIRSHFELD_CONSTRAINT")

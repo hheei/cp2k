@@ -78,14 +78,11 @@ MODULE mixed_cdft_types
 !> \param rank indices of the processors the data in this buffer should be sent to
 !> \param cavity the cavity to send
 !> \param weight the weight to send
-!> \param gradients the gradients to send
 ! **************************************************************************************************
    TYPE buffers
       INTEGER                                          :: rank(2) = -1
       REAL(KIND=dp), POINTER, &
          DIMENSION(:, :, :)                            :: cavity => NULL(), weight => NULL()
-      REAL(KIND=dp), POINTER, &
-         DIMENSION(:, :, :, :)                         :: gradients => NULL()
    END TYPE buffers
 ! **************************************************************************************************
 !> \brief To build array of buffers
@@ -120,7 +117,6 @@ MODULE mixed_cdft_types
 !> \param cavity the cavity that this processor builds in addition to its own cavity defined
 !>               on the grid points which were redistributed to this processor
 !> \param weight the weight that this processor builds in addition to its own weight
-!> \param gradients the gradients that this processor builds in addition to its own gradients
 !> \param sendbuffer buffer to hold the data this processor will send
 !> \param sendbuffer buffer to hold the data this processor will receive
 !> \param recv_info additional information on the data this processor will receive
@@ -135,8 +131,6 @@ MODULE mixed_cdft_types
       REAL(KIND=dp)                                    :: load_scale = 0.0_dp, very_overloaded = 0.0_dp
       REAL(KIND=dp), POINTER, &
          DIMENSION(:, :, :)                            :: cavity => NULL(), weight => NULL()
-      REAL(KIND=dp), POINTER, &
-         DIMENSION(:, :, :, :)                         :: gradients => NULL()
       ! Should convert to TYPE(p_buffers), POINTER
       TYPE(buffers), DIMENSION(:), POINTER             :: sendbuff => NULL()
       TYPE(p_buffers), DIMENSION(:), POINTER           :: recvbuff => NULL()
@@ -422,9 +416,6 @@ CONTAINS
       IF (ASSOCIATED(dlb_control%weight)) THEN
          DEALLOCATE (dlb_control%weight)
       END IF
-      IF (ASSOCIATED(dlb_control%gradients)) THEN
-         DEALLOCATE (dlb_control%gradients)
-      END IF
       DEALLOCATE (dlb_control)
 
    END SUBROUTINE mixed_cdft_dlb_release
@@ -442,9 +433,6 @@ CONTAINS
       END IF
       IF (ASSOCIATED(buffer%weight)) THEN
          DEALLOCATE (buffer%weight)
-      END IF
-      IF (ASSOCIATED(buffer%gradients)) THEN
-         DEALLOCATE (buffer%gradients)
       END IF
 
    END SUBROUTINE mixed_cdft_buffers_release

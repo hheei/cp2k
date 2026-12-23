@@ -166,7 +166,7 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="PARALLEL_BUILD", &
-                          description="Build CDFT weight function and gradients in parallel on all "// &
+                          description="Build CDFT weight function in parallel on all "// &
                           "N MPI processors before starting the CDFT SCF calculations of the 2 "// &
                           "involved CDFT states in parallel on N/2 processors. Supports only Becke "// &
                           "constraints that are identical in both states. Limited to 1 "// &

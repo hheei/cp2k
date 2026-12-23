@@ -1598,7 +1598,7 @@ CONTAINS
       ! For mixed CDFT calculations parallelized over CDFT states
       ! build weight and gradient on all processors before splitting into groups and
       ! starting energy calculation
-      CALL mixed_cdft_build_weight(force_env, calculate_forces)
+      CALL mixed_cdft_build_weight(force_env)
       DO iforce_eval = 1, nforce_eval
          IF (.NOT. ASSOCIATED(force_env%sub_force_env(iforce_eval)%force_env)) CYCLE
          ! From this point on the error is the sub_error
@@ -1612,7 +1612,7 @@ CONTAINS
          CALL cp_iteration_info_copy_iter(logger%iter_info, my_logger%iter_info)
          CALL cp_add_default_logger(my_logger)
          ! Serial CDFT calculation: transfer weight/gradient
-         CALL mixed_cdft_build_weight(force_env, calculate_forces, iforce_eval)
+         CALL mixed_cdft_build_weight(force_env, iforce_eval)
          ! Calculate energy and forces for each sub_force_env
          CALL force_env_calc_energy_force(force_env%sub_force_env(iforce_eval)%force_env, &
                                           calc_force=calculate_forces, &
