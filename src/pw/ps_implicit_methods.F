@@ -805,6 +805,27 @@ CONTAINS
       dct_env => ps_implicit_env%dct_env
 
       dct_pw_grid => poisson_env%dct_pw_grid
+      neumann_directions = poisson_env%parameters%ps_implicit_params%neumann_directions
+
+      CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
+      CALL pw_pool_xpndd%create_pw(density_xpndd)
+      CALL pw_pool_xpndd%create_pw(v_new_xpndd)
+      CALL pw_expand(neumann_directions, &
+                     dct_env%recv_msgs_bnds, dct_env%dests_expand, dct_env%srcs_expand, &
+                     dct_env%flipg_stat, dct_env%bounds_shftd, density, density_xpndd)
+
+      IF (.NOT. poisson_env%parameters%has_dielectric) THEN
+         CALL apply_inv_laplace_operator_dct(pw_pool_xpndd, green, density_xpndd, v_new_xpndd)
+         CALL solve_vacuum_constraints(poisson_env, density_xpndd, v_new_xpndd, electric_enthalpy)
+         CALL pw_shrink(neumann_directions, dct_env%dests_shrink, dct_env%srcs_shrink, &
+                        dct_env%bounds_local_shftd, v_new_xpndd, v_new)
+         CALL pw_pool_xpndd%give_back_pw(density_xpndd)
+         CALL pw_pool_xpndd%give_back_pw(v_new_xpndd)
+         CALL pw_pool_release(pw_pool_xpndd)
+         CALL timestop(handle)
+         RETURN
+      END IF
+
       ngpts_local = dct_pw_grid%ngpts_local
       ngpts = dct_pw_grid%ngpts
       npts_local = dct_pw_grid%npts_local
@@ -813,7 +834,6 @@ CONTAINS
       omega = poisson_env%parameters%ps_implicit_params%omega
       max_iter = poisson_env%parameters%ps_implicit_params%max_iter
       use_zero_initial_guess = poisson_env%parameters%ps_implicit_params%zero_initial_guess
-      neumann_directions = poisson_env%parameters%ps_implicit_params%neumann_directions
       times_called = ps_implicit_env%times_called
 
       SELECT CASE (neumann_directions)
@@ -838,8 +858,6 @@ CONTAINS
       ELSE ! parallel run with np = 1
          data_size = PRODUCT(npts_local)
       END IF
-
-      CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
 
 ! check if this is the first scf iteration
       IF (times_called == 0) CALL ps_implicit_initial_guess_create(ps_implicit_env, pw_pool_xpndd)
@@ -879,8 +897,6 @@ CONTAINS
       CALL pw_pool_xpndd%create_pw(QAinvxres)
       CALL pw_pool_xpndd%create_pw(PxQAinvxres)
       CALL pw_pool_xpndd%create_pw(Axvbar)
-      CALL pw_pool_xpndd%create_pw(density_xpndd)
-      CALL pw_pool_xpndd%create_pw(v_new_xpndd)
       CALL pw_pool_xpndd%create_pw(v_eps_xpndd)
 
       IF (use_zero_initial_guess) THEN
@@ -891,9 +907,6 @@ CONTAINS
          lambda0(:) = ps_implicit_env%initial_lambda
       END IF
 
-      CALL pw_expand(neumann_directions, &
-                     dct_env%recv_msgs_bnds, dct_env%dests_expand, dct_env%srcs_expand, &
-                     dct_env%flipg_stat, dct_env%bounds_shftd, density, density_xpndd)
       CALL pw_expand(neumann_directions, &
                      dct_env%recv_msgs_bnds, dct_env%dests_expand, dct_env%srcs_expand, &
                      dct_env%flipg_stat, dct_env%bounds_shftd, v_new, v_new_xpndd)
@@ -1064,7 +1077,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_vacuum_constraints'
 
       INTEGER                                            :: handle, lda, n, n_tiles_tot, outp_unit
-      REAL(dp)                                           :: ehartree_rho, ehartree_rho_cstr
+      REAL(dp)                                           :: ehartree_rho, ehartree_rho_cstr, images
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_eta, v_D
       TYPE(pw_grid_type), POINTER                        :: pw_grid
 
@@ -1097,9 +1110,10 @@ CONTAINS
          outp_unit = cp_logger_get_default_io_unit()
          IF (outp_unit > 0) WRITE (outp_unit, '(T3,A)') "POISSON| Direct solution in vacuum."
          IF (PRESENT(electric_enthalpy)) THEN
-! see compute_ehartree_mixed_bc, with B * v = v_D
-            ehartree_rho = 0.5_dp*pw_integral_ab(density, v)
-            ehartree_rho_cstr = 0.5_dp*pw_grid%dvol/fourpi*DOT_PRODUCT(lambda_eta(1:n_tiles_tot), v_D)
+! see compute_ehartree_mixed_bc, with B * v = v_D; a DCT grid holds several images of the cell
+            images = REAL(pw_grid%ngpts, dp)/poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid%ngpts
+            ehartree_rho = 0.5_dp*pw_integral_ab(density, v)/images
+            ehartree_rho_cstr = 0.5_dp*pw_grid%dvol/fourpi*DOT_PRODUCT(lambda_eta(1:n_tiles_tot), v_D)/images
             electric_enthalpy = ehartree_rho + ehartree_rho_cstr
             env%electric_enthalpy = electric_enthalpy
             env%ehartree = ehartree_rho - ehartree_rho_cstr
@@ -1318,7 +1332,11 @@ CONTAINS
             CPABORT("Inversion of R failed!")
          END IF
 
-         DEALLOCATE (QAinvxBt, Bxunit_vec, R, work_arr, ipiv)
+         IF (.NOT. poisson_params%has_dielectric) THEN
+            CALL check_inverse(R, ps_implicit_env%Rinv)
+            CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
+         END IF
+         DEALLOCATE (Bxunit_vec, R, work_arr, ipiv)
          CALL pw_pool_release(pw_pool_xpndd)
 
          done_preparing = .TRUE.
