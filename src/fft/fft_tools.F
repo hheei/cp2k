@@ -101,7 +101,7 @@ MODULE fft_tools
             p5buf => NULL(), p6buf => NULL(), p7buf => NULL()
       ! to be used in fft3d_ps : plane distribution
       COMPLEX(KIND=dp), DIMENSION(:, :), POINTER, CONTIGUOUS &
-         :: r1buf => NULL(), r2buf => NULL()
+         :: r1buf => NULL()
       COMPLEX(KIND=dp), DIMENSION(:, :, :), POINTER, CONTIGUOUS &
          :: tbuf => NULL()
       ! to be used in fft3d_pb
@@ -3080,9 +3080,6 @@ CONTAINS
          CALL fft_deallocate(fft_scratch%r1buf)
 #endif
       END IF
-      IF (ASSOCIATED(fft_scratch%r2buf)) THEN
-         CALL fft_deallocate(fft_scratch%r2buf)
-      END IF
       IF (ASSOCIATED(fft_scratch%tbuf)) THEN
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
          dummy_ptr_z => fft_scratch%tbuf(1, 1, 1)
@@ -3296,6 +3293,8 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'get_fft_scratch'
 
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
+         POINTER                                         :: plan_buf
       INTEGER :: coord(2), DIM(2), handle, i, ix, iz, lg, lmax, m1, m2, &
                  mcx2, mcy3, mcz1, mcz2, mg, mmax, mx1, mx2, my1, my3, mz1, mz2, mz3, &
                  nbx, nbz, nm, nmax, nmray, np, nx, ny, nyzray, nz, pos(2)
@@ -3500,7 +3499,6 @@ CONTAINS
                CALL fft_allocate(fft_scratch_new%fft_scratch%tbuf, [ny, nz, nx])
 #endif
                fft_scratch_new%fft_scratch%group = fft_sizes%rs_group
-               CALL fft_allocate(fft_scratch_new%fft_scratch%r2buf, [lg, mg])
                nm = nmray*mx2
                IF (alltoall_sgl) THEN
                   ALLOCATE (fft_scratch_new%fft_scratch%ss(mmax, lmax))
@@ -3512,12 +3510,17 @@ CONTAINS
                !set up fft plans
                CALL fft_create_plan_2d(fft_scratch_new%fft_scratch%fft_plan(1), FWFFT, .TRUE., .FALSE., &
                                        [ny, nz], nx, fft_scratch_new%fft_scratch%r1buf, fft_scratch_new%fft_scratch%tbuf)
+               ! The temporary buffer is only needed for plan registration;
+               ! execution uses the runtime sbuf and gin arrays.
+               NULLIFY (plan_buf)
+               CALL fft_allocate(plan_buf, [lg, mg])
                CALL fft_create_plan_1d(fft_scratch_new%fft_scratch%fft_plan(3), FWFFT, .TRUE., .FALSE., &
                                        nyzray, n(1), n(1), nyzray, &
-                                       fft_scratch_new%fft_scratch%r1buf, fft_scratch_new%fft_scratch%r2buf)
+                                       fft_scratch_new%fft_scratch%r1buf, plan_buf)
                CALL fft_create_plan_1d(fft_scratch_new%fft_scratch%fft_plan(4), BWFFT, .FALSE., .TRUE., &
                                        n(1), nyzray, n(1), nyzray, &
-                                       fft_scratch_new%fft_scratch%r2buf, fft_scratch_new%fft_scratch%r1buf)
+                                       plan_buf, fft_scratch_new%fft_scratch%r1buf)
+               IF (ASSOCIATED(plan_buf)) CALL fft_deallocate(plan_buf)
                CALL fft_create_plan_2d(fft_scratch_new%fft_scratch%fft_plan(5), BWFFT, .FALSE., .TRUE., &
                                        [ny, nz], nx, &
                                        fft_scratch_new%fft_scratch%tbuf, fft_scratch_new%fft_scratch%r1buf)
