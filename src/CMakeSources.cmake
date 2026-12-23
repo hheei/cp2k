@@ -1359,6 +1359,7 @@ list(
   pw/ps_wavelet_types.F
   pw/ps_wavelet_util.F
   pw/pw_copy_all.F
+  pw/pw_dct_z.F
   pw/pw_grid_info.F
   pw/pw_grids.F
   pw/pw_grid_types.F

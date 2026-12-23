@@ -629,7 +629,10 @@ CONTAINS
          description="Directions in which homogeneous Neumann conditions are imposed. In the remaining directions "// &
          "periodic conditions will be enforced. Having specified MIXED or NEUMANN as BOUNDARY_CONDITIONS, "// &
          "the keyword is meant to be used to combine periodic and homogeneous Neumann conditions at the "// &
-         "boundaries of the simulation cell.", &
+         "boundaries of the simulation cell. Without a DIELECTRIC section, Z is treated on the original grid "// &
+         "with the boundaries half a grid spacing outside of the first and last grid points, instead of a "// &
+         "grid of twice the size with the boundaries on the first point and one spacing behind the last. "// &
+         "This requires a cell vector C along z.", &
          usage="NEUMANN_DIRECTIONS <direction>", default_i_val=neumannXYZ)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)

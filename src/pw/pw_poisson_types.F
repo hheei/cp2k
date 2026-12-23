@@ -40,6 +40,8 @@ MODULE pw_poisson_types
    USE ps_wavelet_types,                ONLY: WAVELET0D,&
                                               ps_wavelet_release,&
                                               ps_wavelet_type
+   USE pw_dct_z,                        ONLY: pw_dct_z_create,&
+                                              pw_dct_z_type
    USE pw_grid_types,                   ONLY: pw_grid_type
    USE pw_grids,                        ONLY: pw_grid_release
    USE pw_pool_types,                   ONLY: pw_pool_create,&
@@ -161,6 +163,7 @@ MODULE pw_poisson_types
       REAL(KIND=dp) :: sr_rc = 0.0_dp
       TYPE(pw_c1d_gs_type) :: influence_fn = pw_c1d_gs_type()
       TYPE(pw_c1d_gs_type), POINTER :: dct_influence_fn => NULL()
+      TYPE(pw_dct_z_type), POINTER :: dct_z => NULL()
       TYPE(pw_c1d_gs_type), POINTER :: screen_fn => NULL()
       TYPE(pw_r1d_gs_type), POINTER :: p3m_charge => NULL()
    END TYPE greens_fn_type
@@ -302,6 +305,10 @@ CONTAINS
                CALL pw_pool_xpndd%create_pw(green%dct_influence_fn)
                CALL pw_pool_release(pw_pool_xpndd)
             END IF
+            IF (poisson_params%ps_implicit_params%use_dct_z) THEN
+               ALLOCATE (green%dct_z)
+               CALL pw_dct_z_create(green%dct_z, pw_pool%pw_grid)
+            END IF
          END SELECT
 
       CASE DEFAULT
@@ -423,6 +430,7 @@ CONTAINS
 
       LOGICAL                                            :: can_give_back
 
+      IF (ASSOCIATED(gftype%dct_z)) DEALLOCATE (gftype%dct_z)
       can_give_back = PRESENT(pw_pool)
       IF (can_give_back) can_give_back = ASSOCIATED(pw_pool)
       IF (can_give_back) THEN
