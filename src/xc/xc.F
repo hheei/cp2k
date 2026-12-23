@@ -213,7 +213,8 @@ CONTAINS
 
       ! Calculate density stuff, for example the gradient of rho, according to the functional needs
       CALL xc_rho_set_update(rho_set, rho_r, rho_g, tau, &
-                             xc_functionals_get_needs(xc_fun_sections, lsd, calc_potential), &
+                             xc_functionals_get_needs(xc_fun_sections, lsd, calc_potential, &
+                                                      gs_vxc=skip_div_norm), &
                              section_get_ival(xc_section, "XC_GRID%XC_DERIV"), &
                              section_get_ival(xc_section, "XC_GRID%XC_SMOOTH_RHO"), &
                              pw_pool, borrow_rho_r=borrow_rho_r)
