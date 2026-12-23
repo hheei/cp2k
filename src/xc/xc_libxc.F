@@ -483,10 +483,11 @@ CONTAINS
 !> \param max_deriv maximum implemented derivative of the xc functional
 !> \param print_warn whether to print warning about development status of a functional
 !> \param func_name_override optional LibXC functional name overriding the section name
+!> \param gs_vxc if true, omit cross-spin norm_drho for allowlisted spin-scaling exchange functionals
 !> \author F. Tran
 ! **************************************************************************************************
    SUBROUTINE libxc_spin_polarized_info(libxc_params, reference, shortform, needs, max_deriv, print_warn, &
-                                        func_name_override)
+                                        func_name_override, gs_vxc)
 
       TYPE(section_vals_type), POINTER                   :: libxc_params
       CHARACTER(LEN=*), INTENT(OUT), OPTIONAL            :: reference, shortform
@@ -495,14 +496,19 @@ CONTAINS
       INTEGER, INTENT(OUT), OPTIONAL                     :: max_deriv
       LOGICAL, INTENT(IN), OPTIONAL                      :: print_warn
       CHARACTER(LEN=*), INTENT(IN), OPTIONAL             :: func_name_override
+      LOGICAL, INTENT(IN), OPTIONAL                      :: gs_vxc
 
 #if defined (__LIBXC)
       CHARACTER(LEN=128)                                 :: s1, s2
       CHARACTER(LEN=default_string_length)               :: func_name
       INTEGER                                            :: func_id
+      LOGICAL                                            :: my_gs_vxc
       REAL(KIND=dp)                                      :: func_scale
       TYPE(xc_f03_func_t)                                :: xc_func
       TYPE(xc_f03_func_info_t)                           :: xc_info
+
+      my_gs_vxc = .FALSE.
+      IF (PRESENT(gs_vxc)) my_gs_vxc = gs_vxc
 
       IF (PRESENT(func_name_override)) THEN
          func_name = func_name_override
@@ -542,7 +548,13 @@ CONTAINS
             needs%rho_spin = .TRUE.
          CASE (XC_FAMILY_GGA, XC_FAMILY_HYB_GGA)
             needs%rho_spin = .TRUE.
-            needs%norm_drho = .TRUE.
+            IF (my_gs_vxc) THEN
+               IF (.NOT. libxc_omits_cross_spin_norm_drho(func_id)) THEN
+                  needs%norm_drho = .TRUE.
+               END IF
+            ELSE
+               needs%norm_drho = .TRUE.
+            END IF
             needs%norm_drho_spin = .TRUE.
          CASE (XC_FAMILY_MGGA, XC_FAMILY_HYB_MGGA)
             needs%rho_spin = .TRUE.
@@ -581,6 +593,7 @@ CONTAINS
       MARK_USED(max_deriv)
       MARK_USED(print_warn)
       MARK_USED(func_name_override)
+      MARK_USED(gs_vxc)
 
       CALL cp_abort(__LOCATION__, "Unknown functional! If you are "// &
                     "asking for a functional of the LibXC library, "// &
@@ -945,7 +958,9 @@ CONTAINS
                           rho_cutoff=epsilon_rho, tau_cutoff=epsilon_tau, &
                           tau=tau, local_bounds=bo)
 
-      npoints = (bo(2, 1) - bo(1, 1) + 1)*(bo(2, 2) - bo(1, 2) + 1)*(bo(2, 3) - bo(1, 3) + 1)
+      npoints = MAX(0, bo(2, 1) - bo(1, 1) + 1)* &
+                MAX(0, bo(2, 2) - bo(1, 2) + 1)* &
+                MAX(0, bo(2, 3) - bo(1, 3) + 1)
 
       ! One functional object per thread, kept across calls. The cutoffs are part
       ! of the worker setup because LibXC does the screening itself.
@@ -1243,7 +1258,7 @@ CONTAINS
       CHARACTER(LEN=default_string_length)               :: func_name
       INTEGER                                            :: handle, iw, npoints
       INTEGER, DIMENSION(2, 3)                           :: bo
-      LOGICAL                                            :: has_laplace
+      LOGICAL                                            :: has_laplace, has_norm_drho
       REAL(KIND=dp)                                      :: epsilon_rho, epsilon_tau, func_scale
       TYPE(libxc_worker_set_type), POINTER               :: workers
       TYPE(section_vals_type), POINTER                   :: no_params
@@ -1304,7 +1319,9 @@ CONTAINS
                           rho_cutoff=epsilon_rho, tau_cutoff=epsilon_tau, &
                           tau_a=tau_a, tau_b=tau_b, local_bounds=bo)
 
-      npoints = (bo(2, 1) - bo(1, 1) + 1)*(bo(2, 2) - bo(1, 2) + 1)*(bo(2, 3) - bo(1, 3) + 1)
+      npoints = MAX(0, bo(2, 1) - bo(1, 1) + 1)* &
+                MAX(0, bo(2, 2) - bo(1, 2) + 1)* &
+                MAX(0, bo(2, 3) - bo(1, 3) + 1)
 
       ! One functional object per thread, kept across calls. The cutoffs are part
       ! of the worker setup because LibXC does the screening itself.
@@ -1325,6 +1342,16 @@ CONTAINS
       ! never touched, but they still have to point somewhere
       CALL libxc_reserve_unused(npoints)
       dummy(bo(1, 1):bo(2, 1), bo(1, 2):bo(2, 2), bo(1, 3):bo(2, 3)) => libxc_unused(1:npoints)
+
+      ! Save before aliasing norm_drho to rhoa for assumed-shape dummy compatibility.
+      has_norm_drho = ASSOCIATED(norm_drho)
+      SELECT CASE (xc_f03_func_info_get_family(xc_info))
+      CASE (XC_FAMILY_GGA, XC_FAMILY_HYB_GGA, XC_FAMILY_MGGA, XC_FAMILY_HYB_MGGA)
+         IF (.NOT. has_norm_drho) THEN
+            CPASSERT(grad_deriv == 1)
+            CPASSERT(libxc_omits_cross_spin_norm_drho(workers%func_id))
+         END IF
+      END SELECT
 
       ! due to assumed shape array usage in next routine
       IF (.NOT. ASSOCIATED(norm_drho)) norm_drho => rhoa
@@ -1420,9 +1447,11 @@ CONTAINS
             deriv => xc_dset_get_derivative(deriv_set, [deriv_rhob], &
                                             allocate_deriv=.TRUE.)
             CALL xc_derivative_get(deriv, deriv_data=e_rhob)
-            deriv => xc_dset_get_derivative(deriv_set, [deriv_norm_drho], &
-                                            allocate_deriv=.TRUE.)
-            CALL xc_derivative_get(deriv, deriv_data=e_ndrho)
+            IF (has_norm_drho) THEN
+               deriv => xc_dset_get_derivative(deriv_set, [deriv_norm_drho], &
+                                               allocate_deriv=.TRUE.)
+               CALL xc_derivative_get(deriv, deriv_data=e_ndrho)
+            END IF
             deriv => xc_dset_get_derivative(deriv_set, [deriv_norm_drhoa], &
                                             allocate_deriv=.TRUE.)
             CALL xc_derivative_get(deriv, deriv_data=e_ndrhoa)
@@ -1767,7 +1796,7 @@ CONTAINS
       #:for descs, arr, idx in mgga_all
 !$OMP SHARED(e_${'_'.join(descs)}$),&
       #:endfor
-!$OMP SHARED(grad_deriv,npoints),&
+!$OMP SHARED(grad_deriv,npoints,has_norm_drho),&
 !$OMP SHARED(func_name,func_scale,workers)
 
       CALL libxc_spin_polarized_calc(rhoa=rhoa, rhob=rhob, norm_drho=norm_drho, &
@@ -1816,7 +1845,8 @@ CONTAINS
                                      e_${'_'.join(descs)}$=e_${'_'.join(descs)}$, &
                                       #:endfor
                                      grad_deriv=grad_deriv, npoints=npoints, &
-                                     func_name=func_name, sc=func_scale, workers=workers)
+                                     func_name=func_name, sc=func_scale, workers=workers, &
+                                     has_norm_drho=has_norm_drho)
 
 !$OMP END PARALLEL
 
@@ -2417,6 +2447,22 @@ CONTAINS
          #:endfor
       END DO
    END SUBROUTINE libxc_spin_density_pullback
+
+! **************************************************************************************************
+!> \brief Currently allowlisted spin-scaling exchange functionals for which d e / d sigma_ab === 0.
+!> \param func_id canonical LibXC functional ID
+!> \return omits whether cross-spin norm_drho may be omitted for ground-state Vxc
+! **************************************************************************************************
+   FUNCTION libxc_omits_cross_spin_norm_drho(func_id) RESULT(omits)
+      INTEGER, INTENT(IN)                                :: func_id
+      LOGICAL                                            :: omits
+
+      INTEGER                                            :: optb86b_vdw_id
+
+      optb86b_vdw_id = xc_libxc_wrap_functional_get_number("GGA_X_OPTB86B_VDW")
+      omits = (func_id == optb86b_vdw_id)
+
+   END FUNCTION libxc_omits_cross_spin_norm_drho
 #endif
 
 ! **************************************************************************************************
@@ -2487,6 +2533,8 @@ CONTAINS
 !$ ithread = omp_get_thread_num()
 !$ nthreads = omp_get_num_threads()
    CPASSERT(ithread < SIZE(workers%worker))
+
+   IF (npoints <= 0) RETURN
 
    ! On the GPU path the whole grid is handed to LibXC in a single call (no
    ! block cap), so the per-thread staging and device buffers are grown to
@@ -2758,7 +2806,7 @@ SUBROUTINE libxc_spin_polarized_calc(rhoa, rhob, norm_drho, norm_drhoa, &
                                         #:for descs, arr, idx in mgga_all
                                      e_${'_'.join(descs)}$, &
                                         #:endfor
-                                     grad_deriv, npoints, func_name, sc, workers)
+                                     grad_deriv, npoints, func_name, sc, workers, has_norm_drho)
 
 REAL(KIND=dp), DIMENSION(*), INTENT(IN)            :: rhoa, rhob, norm_drho, norm_drhoa, &
                                                       norm_drhob, laplace_rhoa, &
@@ -2783,6 +2831,7 @@ INTEGER, INTENT(IN)                                :: grad_deriv, npoints
 CHARACTER(LEN=default_string_length), INTENT(IN)   :: func_name
 REAL(KIND=dp), INTENT(IN)                          :: sc
 TYPE(libxc_worker_set_type), INTENT(INOUT), TARGET :: workers
+LOGICAL, INTENT(IN)                                :: has_norm_drho
 
 INTEGER                                            :: bsize, family, i, i0, ib, ii, ithread, &
                                                       nb, nblocks, nthreads
@@ -2797,6 +2846,8 @@ nthreads = 1
 CPASSERT(ithread < SIZE(workers%worker))
 
 ! See the spin-unpolarized calc: the device is activated per evaluation.
+
+IF (npoints <= 0) RETURN
 
 ! See the spin-unpolarized calc: on the GPU path the whole grid is evaluated
 ! in a single LibXC call, while the CPU/OpenMP path keeps its per-footprint
@@ -2833,15 +2884,27 @@ DO ib = 1, nblocks
    END DO
    IF (is_gga) THEN
       ! CP2K works with gradient norms, LibXC with their contractions.
-      DO i = 1, nb
-         ii = i0 + i
-         w%nda(i) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
-         w%ndb(i) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
-         w%nd(i) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
-         w%sigma(1, i) = w%nda(i)**2
-         w%sigma(3, i) = w%ndb(i)**2
-         w%sigma(2, i) = 0.5_dp*(w%nd(i)**2 - w%sigma(1, i) - w%sigma(3, i))
-      END DO
+      IF (has_norm_drho) THEN
+         DO i = 1, nb
+            ii = i0 + i
+            w%nda(i) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
+            w%ndb(i) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
+            w%nd(i) = MAX(norm_drho(ii), EPSILON(0.0_dp)*1.e4_dp)
+            w%sigma(1, i) = w%nda(i)**2
+            w%sigma(3, i) = w%ndb(i)**2
+            w%sigma(2, i) = 0.5_dp*(w%nd(i)**2 - w%sigma(1, i) - w%sigma(3, i))
+         END DO
+      ELSE
+         DO i = 1, nb
+            ii = i0 + i
+            w%nda(i) = MAX(norm_drhoa(ii), EPSILON(0.0_dp)*1.e4_dp)
+            w%ndb(i) = MAX(norm_drhob(ii), EPSILON(0.0_dp)*1.e4_dp)
+            w%nd(i) = 0.0_dp
+            w%sigma(1, i) = w%nda(i)**2
+            w%sigma(3, i) = w%ndb(i)**2
+            w%sigma(2, i) = 0.0_dp
+         END DO
+      END IF
    END IF
    IF (is_mgga) THEN
       DO i = 1, nb
@@ -2889,14 +2952,22 @@ DO ib = 1, nblocks
          e_rhob(ii) = e_rhob(ii) + sc*w%vrho(2, i)
       END DO
       IF (is_gga) THEN
-         DO i = 1, nb
-            ii = i0 + i
-            e_ndrho(ii) = e_ndrho(ii) + sc*w%vsigma(2, i)*w%nd(i)
-            e_ndrhoa(ii) = e_ndrhoa(ii) + &
-                           sc*(2.0_dp*w%vsigma(1, i) - w%vsigma(2, i))*w%nda(i)
-            e_ndrhob(ii) = e_ndrhob(ii) + &
-                           sc*(2.0_dp*w%vsigma(3, i) - w%vsigma(2, i))*w%ndb(i)
-         END DO
+         IF (has_norm_drho) THEN
+            DO i = 1, nb
+               ii = i0 + i
+               e_ndrho(ii) = e_ndrho(ii) + sc*w%vsigma(2, i)*w%nd(i)
+               e_ndrhoa(ii) = e_ndrhoa(ii) + &
+                              sc*(2.0_dp*w%vsigma(1, i) - w%vsigma(2, i))*w%nda(i)
+               e_ndrhob(ii) = e_ndrhob(ii) + &
+                              sc*(2.0_dp*w%vsigma(3, i) - w%vsigma(2, i))*w%ndb(i)
+            END DO
+         ELSE
+            DO i = 1, nb
+               ii = i0 + i
+               e_ndrhoa(ii) = e_ndrhoa(ii) + sc*2.0_dp*w%vsigma(1, i)*w%nda(i)
+               e_ndrhob(ii) = e_ndrhob(ii) + sc*2.0_dp*w%vsigma(3, i)*w%ndb(i)
+            END DO
+         END IF
       END IF
       IF (is_mgga) THEN
          DO i = 1, nb

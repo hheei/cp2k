@@ -144,16 +144,17 @@ CONTAINS
 !>        functional are set to true (the flags not needed aren't touched)
 !> \param max_deriv the maximal derivative available
 !> \param print_warn whether to print warnings (mainly relevant for libxc)
+!> \param gs_vxc if true, allow ground-state Vxc omissions of unused cross-spin inputs
 !> \author fawzi
 ! **************************************************************************************************
    SUBROUTINE xc_functional_get_info(functional, lsd, reference, shortform, &
-                                     needs, max_deriv, print_warn)
+                                     needs, max_deriv, print_warn, gs_vxc)
       TYPE(section_vals_type), POINTER                   :: functional
       LOGICAL, INTENT(IN)                                :: lsd
       CHARACTER(LEN=*), INTENT(OUT), OPTIONAL            :: reference, shortform
       TYPE(xc_rho_cflags_type), INTENT(INOUT), OPTIONAL  :: needs
       INTEGER, INTENT(OUT), OPTIONAL                     :: max_deriv
-      LOGICAL, INTENT(IN), OPTIONAL                      :: print_warn
+      LOGICAL, INTENT(IN), OPTIONAL                      :: print_warn, gs_vxc
 
       INTEGER                                            :: i_param
       REAL(KIND=dp)                                      :: r_param
@@ -286,7 +287,7 @@ CONTAINS
       CASE ("GAUXC")
          IF (gauxc_model_none_selected(functional)) THEN
             CALL gauxc_model_none_xc_info(functional, lsd, reference, shortform, &
-                                          needs, max_deriv, print_warn)
+                                          needs, max_deriv, print_warn, gs_vxc=gs_vxc)
          ELSE
             CALL skala_info(functional, lsd, reference, shortform, needs, max_deriv)
             ! Note: SKALA functional routes through apply_gauxc in qs_ks_methods.F
@@ -327,7 +328,8 @@ CONTAINS
       CASE default
          ! If the functional has not been implemented internally, it's from LibXC
          IF (lsd) THEN
-            CALL libxc_spin_polarized_info(functional, reference, shortform, needs, max_deriv, print_warn)
+            CALL libxc_spin_polarized_info(functional, reference, shortform, needs, max_deriv, print_warn, &
+                                           gs_vxc=gs_vxc)
          ELSE
             CALL libxc_spin_unpolarized_info(functional, reference, shortform, needs, max_deriv, print_warn)
          END IF
@@ -635,15 +637,16 @@ CONTAINS
 !> \param needs density ingredients needed by the wrapped functional
 !> \param max_deriv maximum implemented derivative order
 !> \param print_warn whether LibXC should print development warnings
+!> \param gs_vxc if true, allow ground-state Vxc omissions of unused cross-spin inputs
 ! **************************************************************************************************
    SUBROUTINE gauxc_model_none_xc_info(functional, lsd, reference, shortform, &
-                                       needs, max_deriv, print_warn)
+                                       needs, max_deriv, print_warn, gs_vxc)
       TYPE(section_vals_type), POINTER                   :: functional
       LOGICAL, INTENT(IN)                                :: lsd
       CHARACTER(LEN=*), INTENT(OUT), OPTIONAL            :: reference, shortform
       TYPE(xc_rho_cflags_type), INTENT(INOUT), OPTIONAL  :: needs
       INTEGER, INTENT(OUT), OPTIONAL                     :: max_deriv
-      LOGICAL, INTENT(IN), OPTIONAL                      :: print_warn
+      LOGICAL, INTENT(IN), OPTIONAL                      :: print_warn, gs_vxc
 
       CHARACTER(LEN=default_string_length)               :: libxc_names(2), xc_fun_name
       INTEGER                                            :: ifunc, max_deriv_i, max_deriv_min, nfunc
@@ -654,7 +657,8 @@ CONTAINS
          IF (lsd) THEN
             CALL libxc_spin_polarized_info(functional, needs=needs, max_deriv=max_deriv_i, &
                                            print_warn=print_warn, &
-                                           func_name_override=TRIM(libxc_names(ifunc)))
+                                           func_name_override=TRIM(libxc_names(ifunc)), &
+                                           gs_vxc=gs_vxc)
          ELSE
             CALL libxc_spin_unpolarized_info(functional, needs=needs, max_deriv=max_deriv_i, &
                                              print_warn=print_warn, &
@@ -749,14 +753,15 @@ CONTAINS
 !> \param lsd if a local spin desnity is performed
 !> \param calc_potential set, if potential calculation will be carried out later.
 !>        helps to save memory and flops. defaults to false.
+!> \param gs_vxc if true, allow ground-state Vxc omissions of unused cross-spin inputs
 !> \return ...
 !> \author fawzi
 ! **************************************************************************************************
-   FUNCTION xc_functionals_get_needs(functionals, lsd, calc_potential) &
+   FUNCTION xc_functionals_get_needs(functionals, lsd, calc_potential, gs_vxc) &
       RESULT(needs)
       TYPE(section_vals_type), POINTER                   :: functionals
       LOGICAL, INTENT(IN)                                :: lsd
-      LOGICAL, INTENT(IN), OPTIONAL                      :: calc_potential
+      LOGICAL, INTENT(IN), OPTIONAL                      :: calc_potential, gs_vxc
       TYPE(xc_rho_cflags_type)                           :: needs
 
       INTEGER                                            :: ifun
@@ -774,7 +779,7 @@ CONTAINS
          ifun = ifun + 1
          xc_fun => section_vals_get_subs_vals2(functionals, i_section=ifun)
          IF (.NOT. ASSOCIATED(xc_fun)) EXIT
-         CALL xc_functional_get_info(xc_fun, lsd=lsd, needs=needs)
+         CALL xc_functional_get_info(xc_fun, lsd=lsd, needs=needs, gs_vxc=gs_vxc)
       END DO
 
       IF (my_calc_potential) THEN
