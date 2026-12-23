@@ -33,7 +33,8 @@ MODULE qs_dispersion_nonloc
                                               section_vals_type,&
                                               section_vals_val_get
    USE kinds,                           ONLY: default_path_length,&
-                                              dp
+                                              dp,&
+                                              int_8
    USE mathconstants,                   ONLY: pi,&
                                               rootpi
    USE message_passing,                 ONLY: mp_para_env_type
@@ -62,6 +63,10 @@ MODULE qs_dispersion_nonloc
 
    REAL(KIND=dp), PARAMETER :: epsr = 1.e-12_dp
    INTEGER, DIMENSION(3, 3), PARAMETER :: nd = RESHAPE([1, 0, 0, 0, 1, 0, 0, 0, 1], [3, 3])
+   ! Direct allocation/release threshold per rank-local complex reciprocal-space channel.
+   ! Below this size, retaining thetas_g in pw_pool amortizes repeated allocations;
+   ! above it, caching all nqs channels pins >1 GiB/rank across SCF phases.
+   INTEGER(KIND=int_8), PARAMETER :: theta_direct_release_min_bytes = 64_int_8*1024_int_8*1024_int_8
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'qs_dispersion_nonloc'
 
@@ -177,7 +182,7 @@ CONTAINS
       INTEGER                                            :: handle, handle_fft, i, i_grid, idir, &
                                                             nl_type, np, s
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: q_low
-      LOGICAL                                            :: use_virial
+      LOGICAL                                            :: release_thetas, use_virial
       REAL(KIND=dp)                                      :: b_value, beta, Ec_nl, sumnp
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: dq0_dgradrho, dq0_drho, hpot, q0, &
                                                             theta_scale
@@ -206,6 +211,7 @@ CONTAINS
 
       CALL pw_pool%create_pw(tmp_g)
       CALL pw_pool%create_pw(tmp_r)
+      release_thetas = (SIZE(tmp_g%array, KIND=int_8)*16_int_8 >= theta_direct_release_min_bytes)
       np = SIZE(tmp_r%array)
       tmp_1d(1:np) => tmp_r%array
 
@@ -247,7 +253,13 @@ CONTAINS
       CALL timeset("vdW_theta_forward", handle_fft)
       DO i = 1, dispersion_env%nqs
          CALL build_theta(i, q_low, spline_coeff, theta_scale, dispersion_env, tmp_1d)
-         CALL pw_pool%create_pw(thetas_g(i))
+         IF (.NOT. release_thetas .OR. (i == 1 .AND. .NOT. energy_only)) THEN
+            CALL pw_pool%create_pw(thetas_g(i))
+         ELSE
+            ! Avoid draining pre-existing cached c1d buffers from pw_pool and keep
+            ! transient burst allocations above the single retained channel.
+            CALL thetas_g(i)%create(pw_pool%pw_grid)
+         END IF
          CALL pw_transfer(tmp_r, thetas_g(i))
       END DO
       CALL timestop(handle_fft)
@@ -282,9 +294,17 @@ CONTAINS
       CALL para_env%sum(Ec_nl)
       IF (nl_type == vdw_nl_RVV10) Ec_nl = Ec_nl*dispersion_env%scale_rvv10
       edispersion = Ec_nl
+      NULLIFY (grid)
 
       IF (energy_only) THEN
          DEALLOCATE (q0, q_low)
+         DO i = 1, dispersion_env%nqs
+            IF (release_thetas) THEN
+               CALL thetas_g(i)%release()
+            ELSE
+               CALL pw_pool%give_back_pw(thetas_g(i))
+            END IF
+         END DO
       ELSE
          ! Accumulate the two spline contractions and their endpoint values as each
          ! inverse FFT finishes. Keep the original potential-side knot convention.
@@ -301,6 +321,12 @@ CONTAINS
          CALL timeset("vdW_theta_inverse", handle_fft)
          DO i = 1, dispersion_env%nqs
             CALL pw_transfer(thetas_g(i), tmp_r)
+            IF (.NOT. release_thetas .OR. i == 1) THEN
+               ! Keep cached pool buffers for small grids, or one buffer for div_g.
+               CALL pw_pool%give_back_pw(thetas_g(i))
+            ELSE
+               CALL thetas_g(i)%release()
+            END IF
             CALL accumulate_potential(i, q_low, dispersion_env, tmp_1d, u_contract)
          END DO
          CALL timestop(handle_fft)
@@ -333,9 +359,6 @@ CONTAINS
 
       NULLIFY (tmp_1d)
 
-      DO i = 1, dispersion_env%nqs
-         CALL pw_pool%give_back_pw(thetas_g(i))
-      END DO
       CALL pw_pool%give_back_pw(tmp_r)
       CALL pw_pool%give_back_pw(tmp_g)
 
