@@ -240,7 +240,8 @@ CONTAINS
          native_gapw_composite_direct_ao, native_gapw_composite_reference, &
          native_gapw_periodic_atom_composite, native_grid_diagnostics, native_grid_use_cuda, &
          native_skala_evaluator, native_skala_restore_exc
-      LOGICAL :: paw_composite_representation, rigpw, upf_charge_admm, use_gauxc_matrix, use_virial
+      LOGICAL :: paw_composite_representation, rigpw, upf_charge_admm, use_gauxc_matrix, &
+         use_virial, vhartree_in_rspace
       LOGICAL, SAVE :: native_grid_cpu_kpoints_warned = .FALSE.
       REAL(KIND=dp) :: ecore_ppl, edisp, ee_ener, ekin_mol, mulliken_order_p, &
          native_skala_composite_contraction, native_skala_composite_rho_contraction, &
@@ -458,6 +459,9 @@ CONTAINS
       END IF
 
       ! Calculate the Hartree potential
+      ! The implicit solvers obtain it in real space: skip the detour over G space if possible
+      vhartree_in_rspace = (poisson_env%parameters%solver == pw_poisson_implicit) .AND. &
+                           .NOT. do_ddapc .AND. .NOT. just_energy
       CALL auxbas_pw_pool%create_pw(v_hartree_gspace)
       CALL auxbas_pw_pool%create_pw(rho_tot_gspace)
 
@@ -519,6 +523,9 @@ CONTAINS
                                   rho_core=rho_core)
             virial%pv_ehartree = virial%pv_ehartree + h_stress/REAL(para_env%num_pe, dp)
             virial%pv_virial = virial%pv_virial + h_stress/REAL(para_env%num_pe, dp)
+         ELSE IF (vhartree_in_rspace) THEN
+            CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                  v_hartree_rspace, rho_core=rho_core)
          ELSE
             CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
                                   v_hartree_gspace, rho_core=rho_core)
@@ -526,7 +533,7 @@ CONTAINS
       END IF
 
       IF (dft_control%do_paep .OR. qs_env%scf_control%gce%do_gce) THEN
-         CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
+         IF (.NOT. vhartree_in_rspace) CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
          CALL planar_averaged_v_hartree_3d(v_hartree_rspace, dft_control, qs_env%scf_control%gce%do_gce, &
                                            qs_env%scf_control%gce%ref_esp, para_env)
       END IF
@@ -540,7 +547,7 @@ CONTAINS
          dft_control%qs_control%ddapc_explicit_potential = .FALSE.
          dft_control%qs_control%ddapc_restraint_is_spin = .FALSE.
          IF (.NOT. just_energy) THEN
-            CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
+            IF (.NOT. vhartree_in_rspace) CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
             CALL pw_scale(v_hartree_rspace, v_hartree_rspace%pw_grid%dvol)
          END IF
       END IF
