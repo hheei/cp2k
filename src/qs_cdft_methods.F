@@ -826,16 +826,15 @@ CONTAINS
                   END IF
 
                   IF (hirshfeld_control%print_density .AND. igroup == 1) THEN
-                     IF (is_constraint(atom_a)) THEN
                      DO iatom = 1, cdft_control%natoms
                         IF (atom_a == cdft_control%atoms(iatom)) EXIT
                      END DO
-                     CPASSERT(iatom <= cdft_control%natoms)
-                     CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
-                                                [0.0_dp, 0.0_dp, 0.0_dp], 1.0_dp, pab, 0, 0, &
-                                                rs_single(iatom), radius=radius, &
-                                                ga_gb_function=GRID_FUNC_AB, use_subpatch=.TRUE., &
-                                                subpatch_pattern=subpatch_pattern)
+                     IF (iatom <= cdft_control%natoms) THEN
+                        CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
+                                                   [0.0_dp, 0.0_dp, 0.0_dp], 1.0_dp, pab, 0, 0, &
+                                                   rs_single(iatom), radius=radius, &
+                                                   ga_gb_function=GRID_FUNC_AB, use_subpatch=.TRUE., &
+                                                   subpatch_pattern=subpatch_pattern)
                      END IF
                   END IF
 
@@ -883,15 +882,16 @@ CONTAINS
             END DO
          END IF
 
-         ! Print atomic densities if requested
          IF (hirshfeld_control%print_density .AND. igroup == 1) THEN
             DO i = 1, cdft_control%natoms
                CALL transfer_rs2pw(rs_single(i), cdft_control%group(igroup)%hw_rho_atomic(i))
             END DO
-            CALL cdft_print_hirshfeld_density(qs_env)
          END IF
 
       END DO
+
+      ! Print the densities of all groups if requested
+      IF (hirshfeld_control%print_density) CALL cdft_print_hirshfeld_density(qs_env)
 
       DO igroup = 1, SIZE(cdft_control%group)
 

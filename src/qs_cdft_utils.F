@@ -1321,20 +1321,19 @@ CONTAINS
 
       END DO
 
-      DO igroup = 1, SIZE(cdft_control%group)
-         DO iatom = 1, (cdft_control%natoms)
+      ! The first group holds the densities of all constraint atoms
+      DO iatom = 1, cdft_control%natoms
 
-            middle_name = "hw_rho_atomic_"//TRIM(ADJUSTL(cp_to_string(iatom)))
-            unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io, &
-                                           file_position="REWIND", middle_name=middle_name, extension=".cube")
+         middle_name = "hw_rho_atomic_"//TRIM(ADJUSTL(cp_to_string(iatom)))
+         unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io, &
+                                        file_position="REWIND", middle_name=middle_name, extension=".cube")
 
-            CALL cp_pw_to_cube(cdft_control%group(igroup)%hw_rho_atomic(iatom), unit_nr, &
-                               "CDFT Weight Function", mpi_io=mpi_io, particles=particles, &
-                               stride=section_get_ivals(cdft_constraint_section, "PROGRAM_RUN_INFO%WEIGHT_FUNCTION%STRIDE"))
+         CALL cp_pw_to_cube(cdft_control%group(1)%hw_rho_atomic(iatom), unit_nr, &
+                            "CDFT Weight Function", mpi_io=mpi_io, particles=particles, &
+                            stride=section_get_ivals(cdft_constraint_section, "PROGRAM_RUN_INFO%WEIGHT_FUNCTION%STRIDE"))
 
-            CALL cp_print_key_finished_output(unit_nr, logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io)
+         CALL cp_print_key_finished_output(unit_nr, logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io)
 
-         END DO
       END DO
 
    END SUBROUTINE cdft_print_hirshfeld_density
