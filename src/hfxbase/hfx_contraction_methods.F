@@ -112,7 +112,8 @@ MODULE hfx_contraction_methods
    IMPLICIT NONE
 
    PRIVATE
-   PUBLIC :: contract, contract_canonical
+   PUBLIC :: contract, contract_canonical, transform_c2s_canonical, &
+             accumulate_spherical, accumulate_ket_stage
 
 #if defined(__LIBINT)
    INTEGER, PARAMETER :: nc_sparse_max = 15, &
@@ -353,7 +354,7 @@ CONTAINS
       END IF
 
       ns_orig = [nsoa, nsob, nsoc, nsod]
-      CALL transform_c2s_canonical(nc_orig, ns_orig, q, work_canon, &
+      CALL transform_c2s_canonical(nc_orig, ns_orig, permutation, work_canon, &
                                    angular_a, angular_b, angular_c, angular_d, &
                                    buffer1, buffer2, out_buf)
       IF (out_buf == 1) THEN
@@ -369,12 +370,11 @@ CONTAINS
 
    END SUBROUTINE contract_canonical
 
-#if defined(__LIBINT)
 ! **************************************************************************************************
 !> \brief Transform a canonical Cartesian block to an original-order spherical block.
 !> \param nc_orig Cartesian sizes in original A,B,C,D order
 !> \param ns_orig Spherical sizes in original A,B,C,D order
-!> \param q Original center index for each canonical Fortran axis (p4, p3, p2, p1)
+!> \param permutation Original center index for each Libint canonical center
 !> \param src_canon Canonical Cartesian integral block
 !> \param angular_a Cartesian-to-spherical transformation on center A
 !> \param angular_b Cartesian-to-spherical transformation on center B
@@ -384,10 +384,10 @@ CONTAINS
 !> \param buf2 Scratch buffer (must not alias src_canon)
 !> \param out_buf Which buffer holds the output spherical block (1 or 2)
 ! **************************************************************************************************
-   PURE SUBROUTINE transform_c2s_canonical(nc_orig, ns_orig, q, src_canon, &
-                                           angular_a, angular_b, angular_c, angular_d, &
-                                           buf1, buf2, out_buf)
-      INTEGER, INTENT(IN)                                :: nc_orig(4), ns_orig(4), q(4)
+   SUBROUTINE transform_c2s_canonical(nc_orig, ns_orig, permutation, src_canon, &
+                                      angular_a, angular_b, angular_c, angular_d, &
+                                      buf1, buf2, out_buf)
+      INTEGER, INTENT(IN)                                :: nc_orig(4), ns_orig(4), permutation(4)
       REAL(dp), INTENT(IN)                               :: src_canon(*)
       REAL(dp), DIMENSION(nc_orig(1), ns_orig(1)), &
          INTENT(IN)                                      :: angular_a
@@ -400,11 +400,26 @@ CONTAINS
       REAL(dp), INTENT(INOUT)                            :: buf1(*), buf2(*)
       INTEGER, INTENT(OUT)                               :: out_buf
 
+#if !defined(__LIBINT)
+      MARK_USED(nc_orig)
+      MARK_USED(ns_orig)
+      MARK_USED(permutation)
+      MARK_USED(src_canon(1))
+      MARK_USED(angular_a)
+      MARK_USED(angular_b)
+      MARK_USED(angular_c)
+      MARK_USED(angular_d)
+      MARK_USED(buf1(1))
+      MARK_USED(buf2(1))
+      out_buf = 1
+      CPABORT("HFX requires a CP2K build with libint.")
+#else
       INTEGER                                            :: buf, cs(4), cs_q(4), d(4), last_orig, &
                                                             max_nc, nc_q(4), nc_r, ni, no, &
-                                                            ns_q(4), ns_r, pass, r, t
+                                                            ns_q(4), ns_r, pass, q(4), r, t
       LOGICAL                                            :: needs_reorder
 
+      q = [permutation(4), permutation(3), permutation(2), permutation(1)]
       max_nc = MAXVAL(nc_orig)
       IF (max_nc == 1) THEN
          buf1(1) = src_canon(1)
@@ -478,7 +493,134 @@ CONTAINS
          END IF
       END IF
       out_buf = buf
+#endif
    END SUBROUTINE transform_c2s_canonical
+
+! **************************************************************************************************
+!> \brief Accumulate ket radial contractions of a spherical block into a contiguous stage buffer.
+!> \param n_abc Product nsoa*nsob*nsoc (unit-stride leading extent)
+!> \param nsod Number of spherical functions on center D
+!> \param nl_c Number of contractions on center C
+!> \param nl_d Number of contractions on center D
+!> \param weight_c Radial weights for the current primitive on center C
+!> \param weight_d Radial weights for the current primitive on center D
+!> \param sph Original-order spherical block of shape (n_abc, nsod)
+!> \param stage Contiguous stage buffer of shape (n_abc, nl_c, nsod, nl_d)
+!> \param first_hit Overwrite stage instead of accumulating when true
+! **************************************************************************************************
+   PURE SUBROUTINE accumulate_ket_stage(n_abc, nsod, nl_c, nl_d, weight_c, weight_d, &
+                                        sph, stage, first_hit)
+      INTEGER, INTENT(IN)                                :: n_abc, nsod, nl_c, nl_d
+      REAL(dp), INTENT(IN)                               :: weight_c(nl_c), weight_d(nl_d), &
+                                                            sph(n_abc, nsod)
+      REAL(dp), INTENT(INOUT)                            :: stage(n_abc, nl_c, nsod, nl_d)
+      LOGICAL, INTENT(IN)                                :: first_hit
+
+      INTEGER                                            :: jc, jd, md
+      REAL(dp)                                           :: w_cd, w_d
+
+      IF (first_hit) THEN
+         DO jd = 1, nl_d
+            w_d = weight_d(jd)
+            DO md = 1, nsod
+               DO jc = 1, nl_c
+                  w_cd = w_d*weight_c(jc)
+                  IF (ABS(w_cd) <= 0.0_dp) THEN
+                     stage(1:n_abc, jc, md, jd) = 0.0_dp
+                  ELSE
+                     stage(1:n_abc, jc, md, jd) = w_cd*sph(1:n_abc, md)
+                  END IF
+               END DO
+            END DO
+         END DO
+      ELSE
+         DO jd = 1, nl_d
+            w_d = weight_d(jd)
+            IF (ABS(w_d) <= 0.0_dp) CYCLE
+            DO md = 1, nsod
+               DO jc = 1, nl_c
+                  w_cd = w_d*weight_c(jc)
+                  IF (ABS(w_cd) <= 0.0_dp) CYCLE
+                  stage(1:n_abc, jc, md, jd) = stage(1:n_abc, jc, md, jd) + w_cd*sph(1:n_abc, md)
+               END DO
+            END DO
+         END DO
+      END IF
+   END SUBROUTINE accumulate_ket_stage
+
+! **************************************************************************************************
+!> \brief Dispatch radial accumulation for a transformed original-order spherical block.
+!> \param nsoa ...
+!> \param nsob ...
+!> \param nsoc ...
+!> \param nsod ...
+!> \param nl_a ...
+!> \param nl_b ...
+!> \param nl_c ...
+!> \param nl_d ...
+!> \param weight_a ...
+!> \param weight_b ...
+!> \param weight_c ...
+!> \param weight_d ...
+!> \param nsgfa ...
+!> \param nsgfb ...
+!> \param nsgfc ...
+!> \param sph ...
+!> \param primitives ...
+! **************************************************************************************************
+   SUBROUTINE accumulate_spherical(nsoa, nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
+                                   weight_a, weight_b, weight_c, weight_d, &
+                                   nsgfa, nsgfb, nsgfc, sph, primitives)
+      INTEGER, INTENT(IN)                                :: nsoa, nsob, nsoc, nsod, nl_a, nl_b, &
+                                                            nl_c, nl_d
+      REAL(dp), INTENT(IN)                               :: weight_a(nl_a), weight_b(nl_b), &
+                                                            weight_c(nl_c), weight_d(nl_d)
+      INTEGER, INTENT(IN)                                :: nsgfa, nsgfb, nsgfc
+      REAL(dp), INTENT(IN)                               :: sph(*)
+      REAL(dp), INTENT(INOUT)                            :: primitives(*)
+
+#if !defined(__LIBINT)
+      MARK_USED(nsoa)
+      MARK_USED(nsob)
+      MARK_USED(nsoc)
+      MARK_USED(nsod)
+      MARK_USED(nl_a)
+      MARK_USED(nl_b)
+      MARK_USED(nl_c)
+      MARK_USED(nl_d)
+      MARK_USED(weight_a)
+      MARK_USED(weight_b)
+      MARK_USED(weight_c)
+      MARK_USED(weight_d)
+      MARK_USED(nsgfa)
+      MARK_USED(nsgfb)
+      MARK_USED(nsgfc)
+      MARK_USED(sph(1))
+      MARK_USED(primitives(1))
+      CPABORT("HFX requires a CP2K build with libint.")
+#else
+      SELECT CASE (nsoa)
+      CASE (1)
+         CALL accumulate_s(nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
+                           weight_a, weight_b, weight_c, weight_d, &
+                           nsgfa, nsgfb, nsgfc, sph, primitives)
+      CASE (3)
+         CALL accumulate_p(nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
+                           weight_a, weight_b, weight_c, weight_d, &
+                           nsgfa, nsgfb, nsgfc, sph, primitives)
+      CASE (5)
+         CALL accumulate_d(nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
+                           weight_a, weight_b, weight_c, weight_d, &
+                           nsgfa, nsgfb, nsgfc, sph, primitives)
+      CASE DEFAULT
+         CALL accumulate_hi(nsoa, nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
+                            weight_a, weight_b, weight_c, weight_d, &
+                            nsgfa, nsgfb, nsgfc, sph, primitives)
+      END SELECT
+#endif
+   END SUBROUTINE accumulate_spherical
+
+#if defined(__LIBINT)
 
 ! **************************************************************************************************
 !> \brief Reorder a compact spherical block from canonical Fortran order q to original A,B,C,D order.
@@ -562,57 +704,6 @@ CONTAINS
          $:emit_sph_reorder("generic")
       END IF
    END SUBROUTINE reorder_sph_block
-
-! **************************************************************************************************
-!> \brief Dispatch radial accumulation for a transformed original-order spherical block.
-!> \param nsoa ...
-!> \param nsob ...
-!> \param nsoc ...
-!> \param nsod ...
-!> \param nl_a ...
-!> \param nl_b ...
-!> \param nl_c ...
-!> \param nl_d ...
-!> \param weight_a ...
-!> \param weight_b ...
-!> \param weight_c ...
-!> \param weight_d ...
-!> \param nsgfa ...
-!> \param nsgfb ...
-!> \param nsgfc ...
-!> \param sph ...
-!> \param primitives ...
-! **************************************************************************************************
-   PURE SUBROUTINE accumulate_spherical(nsoa, nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
-                                        weight_a, weight_b, weight_c, weight_d, &
-                                        nsgfa, nsgfb, nsgfc, sph, primitives)
-      INTEGER, INTENT(IN)                                :: nsoa, nsob, nsoc, nsod, nl_a, nl_b, &
-                                                            nl_c, nl_d
-      REAL(dp), INTENT(IN)                               :: weight_a(nl_a), weight_b(nl_b), &
-                                                            weight_c(nl_c), weight_d(nl_d)
-      INTEGER, INTENT(IN)                                :: nsgfa, nsgfb, nsgfc
-      REAL(dp), INTENT(IN)                               :: sph(*)
-      REAL(dp), INTENT(INOUT)                            :: primitives(*)
-
-      SELECT CASE (nsoa)
-      CASE (1)
-         CALL accumulate_s(nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
-                           weight_a, weight_b, weight_c, weight_d, &
-                           nsgfa, nsgfb, nsgfc, sph, primitives)
-      CASE (3)
-         CALL accumulate_p(nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
-                           weight_a, weight_b, weight_c, weight_d, &
-                           nsgfa, nsgfb, nsgfc, sph, primitives)
-      CASE (5)
-         CALL accumulate_d(nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
-                           weight_a, weight_b, weight_c, weight_d, &
-                           nsgfa, nsgfb, nsgfc, sph, primitives)
-      CASE DEFAULT
-         CALL accumulate_hi(nsoa, nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
-                            weight_a, weight_b, weight_c, weight_d, &
-                            nsgfa, nsgfb, nsgfc, sph, primitives)
-      END SELECT
-   END SUBROUTINE accumulate_spherical
 
 ! **************************************************************************************************
 !> \brief Dispatch two-p contraction for an ordered pair of active centers u < v.
