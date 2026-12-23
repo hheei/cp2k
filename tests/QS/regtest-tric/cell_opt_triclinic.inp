@@ -1,0 +1,28 @@
+&GLOBAL
+  PRINT_LEVEL LOW
+  PROJECT cell_opt_triclinic
+  RUN_TYPE CELL_OPT
+&END GLOBAL
+
+&MOTION
+  &CELL_OPT
+    EXTERNAL_PRESSURE [bar] 5000
+    MAX_DR 1.0E-4
+    MAX_FORCE 1.0E-6
+    MAX_ITER 400
+    OPTIMIZER TRIC
+    PRESSURE_TOLERANCE [bar] 1
+    RMS_DR 1.0E-4
+    RMS_FORCE 1.0E-6
+    &TRIC
+      &CLUSTER
+        LIST 1..3
+        LIST 4..6
+        LIST 7..9
+        LIST 10..12
+      &END CLUSTER
+    &END TRIC
+  &END CELL_OPT
+&END MOTION
+
+@INCLUDE "water_triclinic.inc"

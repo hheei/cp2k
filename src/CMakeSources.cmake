@@ -1298,6 +1298,8 @@ list(
   motion/thermostat/thermostat_methods.F
   motion/thermostat/thermostat_types.F
   motion/thermostat/thermostat_utils.F
+  motion/tric_coords.F
+  motion/tric_optimizer.F
   motion/velocity_verlet_control.F
   motion/vibrational_analysis.F
   motion/wiener_process.F)
