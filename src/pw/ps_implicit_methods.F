@@ -17,6 +17,7 @@ MODULE ps_implicit_methods
    USE bibliography,                    ONLY: BaniHashemian2016,&
                                               cite_reference
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
+                                              cp_logger_get_default_io_unit,&
                                               cp_logger_get_default_unit_nr,&
                                               cp_logger_type
    USE dct,                             ONLY: &
@@ -42,6 +43,7 @@ MODULE ps_implicit_methods
    USE pw_methods,                      ONLY: pw_axpy,&
                                               pw_copy,&
                                               pw_integral_ab,&
+                                              pw_integrate_function,&
                                               pw_scale,&
                                               pw_transfer,&
                                               pw_zero
@@ -504,8 +506,8 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'implicit_poisson_solver_mixed_periodic'
 
-      INTEGER :: data_size, handle, iter, j, lb1, lb2, lb3, max_iter, n_contacts, n_tiles_tot, ng, &
-         ngpts_local, nt, nt_tot, outp_unit, times_called, ub1, ub2, ub3
+      INTEGER :: data_size, handle, iter, j, lb1, lb2, lb3, max_iter, n_contacts, n_tiles_tot, &
+         ngpts_local, outp_unit, times_called, ub1, ub2, ub3
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
@@ -533,6 +535,13 @@ CONTAINS
       dielectric => poisson_env%implicit_env%dielectric
       green => poisson_env%green_fft
       ps_implicit_env => poisson_env%implicit_env
+
+      IF (.NOT. poisson_env%parameters%has_dielectric) THEN
+         CALL apply_inv_laplace_operator_fft(pw_pool, green, density, v_new)
+         CALL solve_vacuum_constraints(poisson_env, density, v_new, electric_enthalpy)
+         CALL timestop(handle)
+         RETURN
+      END IF
 
       ngpts_local = pw_grid%ngpts_local
       ngpts = pw_grid%ngpts
@@ -693,19 +702,7 @@ CONTAINS
                Bxv_new = 0.0_dp
             END IF
             CALL pw_grid%para%group%sum(Bxv_new)
-            IF (outp_unit > 0) THEN
-               WRITE (outp_unit, '(T3,A,A)') "======== verbose ", REPEAT('=', 61)
-               WRITE (outp_unit, '(T20,A)') "Drgn       tile      vhartree      lambda "
-               WRITE (outp_unit, '(T19,A)') REPEAT('-', 46)
-               nt_tot = 1
-               DO ng = 1, n_contacts
-                  DO nt = 1, ps_implicit_env%contacts(ng)%dirichlet_bc%n_tiles
-                     WRITE (outp_unit, '(T17,I6,5X,I6,3X,E13.4,E13.4)') ng, nt, Bxv_new(nt_tot), lambda_new(nt_tot)
-                     nt_tot = nt_tot + 1
-                  END DO
-               END DO
-               WRITE (outp_unit, '(T3,A)') REPEAT('=', 78)
-            END IF
+            CALL ps_implicit_print_tiles(ps_implicit_env, Bxv_new, lambda_new, outp_unit)
          END IF
 
 ! check the convergence
@@ -775,7 +772,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'implicit_poisson_solver_mixed'
 
       INTEGER :: data_size, handle, iter, j, lb1, lb2, lb3, max_iter, n_contacts, n_tiles_tot, &
-         neumann_directions, ng, ngpts_local, nt, nt_tot, outp_unit, times_called, ub1, ub2, ub3
+         neumann_directions, ngpts_local, outp_unit, times_called, ub1, ub2, ub3
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
@@ -990,19 +987,7 @@ CONTAINS
                Bxv_new = 0.0_dp
             END IF
             CALL pw_grid%para%group%sum(Bxv_new)
-            IF (outp_unit > 0) THEN
-               WRITE (outp_unit, '(T3,A)') "======== verbose "//REPEAT('=', 61)
-               WRITE (outp_unit, '(T20,A)') "Drgn       tile      vhartree      lambda "
-               WRITE (outp_unit, '(T19,A)') REPEAT('-', 46)
-               nt_tot = 1
-               DO ng = 1, n_contacts
-                  DO nt = 1, ps_implicit_env%contacts(ng)%dirichlet_bc%n_tiles
-                     WRITE (outp_unit, '(T17,I6,5X,I6,3X,E13.4,E13.4)') ng, nt, Bxv_new(nt_tot), lambda_new(nt_tot)
-                     nt_tot = nt_tot + 1
-                  END DO
-               END DO
-               WRITE (outp_unit, '(T3,A)') REPEAT('=', 78)
-            END IF
+            CALL ps_implicit_print_tiles(ps_implicit_env, Bxv_new, lambda_new, outp_unit)
          END IF
 
 ! check the convergence
@@ -1054,6 +1039,82 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE implicit_poisson_solver_mixed
+
+! **************************************************************************************************
+!> \brief  imposes the Dirichlet constraints on the solution of the Poisson equation in vacuum
+!> \param poisson_env poisson environment
+!> \param density electron density
+!> \param v on entry \Delta^-1(density), on exit the electrostatic potential
+!> \param electric_enthalpy electric enthalpy
+!> \note   Without a dielectric the operator P vanishes, and
+!>            \Delta(v) + B^t * \lambda = 4 \pi \rho,  B * v = v_D,  1^t * (4 \pi \rho - B^t * \lambda) = 0
+!>         is solved, where \Delta denotes -\nabla^2 as everywhere in this module. With
+!>         v_0 = \Delta^-1(4 \pi \rho) and the number of grid points N the solution is
+!>            [\lambda; \eta] = R^-1 * [v_D - B * v_0; 1^t * 4 \pi \rho / N]
+!>            v = v_0 - \Delta^-1(B^t) * \lambda + \eta / N
+!>         This is the fixed point of the iterative solvers.
+! **************************************************************************************************
+   SUBROUTINE solve_vacuum_constraints(poisson_env, density, v, electric_enthalpy)
+
+      TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: density
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: v
+      REAL(dp), INTENT(OUT), OPTIONAL                    :: electric_enthalpy
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_vacuum_constraints'
+
+      INTEGER                                            :: handle, lda, n, n_tiles_tot, outp_unit
+      REAL(dp)                                           :: ehartree_rho, ehartree_rho_cstr
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_eta, v_D
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      CALL timeset(routineN, handle)
+
+      pw_grid => v%pw_grid
+      n = SIZE(v%array)
+      lda = MAX(1, n)
+
+      ASSOCIATE (env => poisson_env%implicit_env)
+         n_tiles_tot = SIZE(env%v_D)
+         ALLOCATE (Bxv(n_tiles_tot), lambda_eta(n_tiles_tot + 1))
+         CALL get_voltage(poisson_env%parameters%dbc_params%time, env%v_D, env%osc_frac, &
+                          env%frequency, env%phase, v_D)
+
+! solve R [\lambda; \eta] = [v_D - B * v_0; 1^t * 4 \pi \rho / N]
+         Bxv(:) = 0.0_dp
+         CALL DGEMV('T', n, n_tiles_tot, fourpi, env%Bt, lda, v%array, 1, 0.0_dp, Bxv, 1)
+         CALL pw_grid%para%group%sum(Bxv)
+         lambda_eta(:) = MATMUL(env%Rinv, [v_D - Bxv, fourpi*pw_integrate_function(density)/ &
+                                           (pw_grid%dvol*pw_grid%ngpts)])
+
+! v = v_0 - \Delta^-1(B^t) * \lambda + \eta / N
+         CALL DGEMV('N', n, n_tiles_tot, -1.0_dp, env%QAinvxBt, lda, lambda_eta, 1, fourpi, v%array, 1)
+         v%array = v%array + lambda_eta(n_tiles_tot + 1)/pw_grid%ngpts
+
+! evaluate B^t * \lambda
+         CALL DGEMV('N', n, n_tiles_tot, 1.0_dp, env%Bt, lda, lambda_eta, 1, 0.0_dp, env%cstr_charge%array, 1)
+
+         outp_unit = cp_logger_get_default_io_unit()
+         IF (outp_unit > 0) WRITE (outp_unit, '(T3,A)') "POISSON| Direct solution in vacuum."
+         IF (PRESENT(electric_enthalpy)) THEN
+! see compute_ehartree_mixed_bc, with B * v = v_D
+            ehartree_rho = 0.5_dp*pw_integral_ab(density, v)
+            ehartree_rho_cstr = 0.5_dp*pw_grid%dvol/fourpi*DOT_PRODUCT(lambda_eta(1:n_tiles_tot), v_D)
+            electric_enthalpy = ehartree_rho + ehartree_rho_cstr
+            env%electric_enthalpy = electric_enthalpy
+            env%ehartree = ehartree_rho - ehartree_rho_cstr
+         END IF
+         IF (poisson_env%parameters%dbc_params%verbose_output) THEN
+            Bxv(:) = 0.0_dp
+            CALL DGEMV('T', n, n_tiles_tot, 1.0_dp, env%Bt, lda, v%array, 1, 0.0_dp, Bxv, 1)
+            CALL pw_grid%para%group%sum(Bxv)
+            CALL ps_implicit_print_tiles(env, Bxv, lambda_eta, outp_unit)
+         END IF
+      END ASSOCIATE
+
+      CALL timestop(handle)
+
+   END SUBROUTINE solve_vacuum_constraints
 
 ! **************************************************************************************************
 !> \brief  allocates and zeroises initial guess for implicit (iterative) Poisson solver
@@ -1368,7 +1429,11 @@ CONTAINS
             CPABORT("Inversion of R failed!")
          END IF
 
-         DEALLOCATE (QAinvxBt, Bxunit_vec, R, work_arr, ipiv)
+         IF (.NOT. poisson_params%has_dielectric) THEN
+            CALL check_inverse(R, ps_implicit_env%Rinv)
+            CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
+         END IF
+         DEALLOCATE (Bxunit_vec, R, work_arr, ipiv)
 
          done_preparing = .TRUE.
          CALL pw_grid_orig%para%group%sum(done_preparing)
@@ -1404,6 +1469,34 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE ps_implicit_prepare_blocks
+
+! **************************************************************************************************
+!> \brief  stops if the Dirichlet constraints depend on each other
+!> \param R matrix of the constraints
+!> \param Rinv its computed inverse
+!> \note   If a region is given twice with different tiles, R is singular, but roundoff lets the LU
+!>         factorization succeed. The direct solution has no iterations that would correct R^-1.
+! **************************************************************************************************
+   SUBROUTINE check_inverse(R, Rinv)
+
+      REAL(dp), DIMENSION(:, :), INTENT(IN)              :: R, Rinv
+
+      INTEGER                                            :: i, n
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: deviation
+
+      n = SIZE(R, 1)
+      ALLOCATE (deviation(n, n))
+      CALL DGEMM('N', 'N', n, n, n, 1.0_dp, R, n, Rinv, n, 0.0_dp, deviation, n)
+      DO i = 1, n
+         deviation(i, i) = deviation(i, i) - 1.0_dp
+      END DO
+      IF (.NOT. ALL(ABS(deviation) < 1.0E-8_dp)) THEN
+         CALL cp_abort(__LOCATION__, &
+                       "R is (nearly) singular! Either the regions of two Dirichlet constraints "// &
+                       "coincide or you need to reduce the number of tiles.")
+      END IF
+
+   END SUBROUTINE check_inverse
 
 ! **************************************************************************************************
 !> \brief   Evaluates the action of the operator P on a given matrix v, defined
@@ -2038,6 +2131,36 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE ps_implicit_report_ehartree
+
+! **************************************************************************************************
+!> \brief  prints the potential and the Lagrange multiplier of every tile
+!> \param ps_implicit_env the implicit poisson solver environment
+!> \param v_tiles average of the potential over the tiles
+!> \param lambda Lagrange multipliers
+!> \param outp_unit output unit
+! **************************************************************************************************
+   SUBROUTINE ps_implicit_print_tiles(ps_implicit_env, v_tiles, lambda, outp_unit)
+
+      TYPE(ps_implicit_type), INTENT(IN)                 :: ps_implicit_env
+      REAL(dp), DIMENSION(:), INTENT(IN)                 :: v_tiles, lambda
+      INTEGER, INTENT(IN)                                :: outp_unit
+
+      INTEGER                                            :: ng, nt, nt_tot
+
+      IF (outp_unit <= 0) RETURN
+      WRITE (outp_unit, '(T3,A)') "======== verbose "//REPEAT('=', 61)
+      WRITE (outp_unit, '(T20,A)') "Drgn       tile      vhartree      lambda "
+      WRITE (outp_unit, '(T19,A)') REPEAT('-', 46)
+      nt_tot = 0
+      DO ng = 1, SIZE(ps_implicit_env%contacts)
+         DO nt = 1, ps_implicit_env%contacts(ng)%dirichlet_bc%n_tiles
+            nt_tot = nt_tot + 1
+            WRITE (outp_unit, '(T17,I6,5X,I6,3X,E13.4,E13.4)') ng, nt, v_tiles(nt_tot), lambda(nt_tot)
+         END DO
+      END DO
+      WRITE (outp_unit, '(T3,A)') REPEAT('=', 78)
+
+   END SUBROUTINE ps_implicit_print_tiles
 
 ! **************************************************************************************************
 !> \brief  reports the final number of iteration
