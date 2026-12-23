@@ -843,6 +843,13 @@ class   = 'GenericMatcher'
 pattern = 'FORCES| Total atomic force'
 column  = 5
 
+# CDFT log file: radius of atom 3 in the table of Gaussian radii
+[CDFT_gaussian_radius_atom_3]
+class   = 'GenericMatcher'
+pattern = '^\s+3\s+[A-Z][a-z]?\s+([0-9]+\.[0-9]+)\s*$'
+column  = 3
+regex   = true
+
 [Atomic_force_1_x]
 class   = 'GenericMatcher'
 pattern = '^\s*FORCES\|\s+1\s+'
