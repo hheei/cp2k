@@ -25,7 +25,10 @@ MODULE four_center_integral_interface
                                               eri4_image_group_type,&
                                               eri4_pgf_image_type,&
                                               eri4_pgf_pair_type
-   USE hfx_contraction_methods,         ONLY: contract_canonical
+   USE hfx_contraction_methods,         ONLY: accumulate_ket_stage,&
+                                              accumulate_spherical,&
+                                              contract_canonical,&
+                                              transform_c2s_canonical
    USE input_constants,                 ONLY: do_potential_mix_cl_trunc,&
                                               do_potential_short,&
                                               do_potential_truncated
@@ -47,7 +50,11 @@ MODULE four_center_integral_interface
    PUBLIC :: four_center_integral_init, four_center_integral_cleanup, four_center_work_bytes, &
              prepare_four_center_batch, prepare_four_center_image, evaluate_eri, &
              evaluate_deriv_eri, contract_image_derivatives, &
-             evaluate_eri_screen
+             evaluate_eri_screen, four_center_stage_max_elems, ensure_four_center_stage, &
+             evaluate_eri_ket_stage, accumulate_four_center_stage
+
+   ! Cap per-thread staged contraction workspace at 1 MiB to avoid shared LLC pressure.
+   INTEGER, PARAMETER :: four_center_stage_max_elems = 131072
 
 !> \brief Context owning the energy and first-derivative backend workspaces.
 !> \note Each thread owns its context. Pass it directly without intrinsic copying.
@@ -57,6 +64,7 @@ MODULE four_center_integral_interface
       TYPE(cp_libint_image_workspace_type), ALLOCATABLE :: image_workspace
       TYPE(eri_primitive_data_type), ALLOCATABLE :: products(:)
       TYPE(eri4_image_group_type), ALLOCATABLE :: image_groups(:)
+      REAL(dp), ALLOCATABLE :: stage_buf(:)
       INTEGER :: nproducts = 0, nimage_groups = 0
    END TYPE four_center_integral_context_type
 
@@ -83,12 +91,12 @@ CONTAINS
 
       TYPE(four_center_integral_context_type), &
          INTENT(INOUT)                                   :: context
-      TYPE(eri4_pgf_pair_type)                           :: list1, list2
+      TYPE(eri4_pgf_pair_type), INTENT(IN)               :: list1, list2
       INTEGER, INTENT(OUT)                               :: nproducts
       REAL(dp), INTENT(IN)                               :: log10_pmax, log10_eps_schwarz
       TYPE(eri4_cell_type), DIMENSION(:), POINTER        :: neighbor_cells
       TYPE(cell_type), POINTER                           :: cell
-      TYPE(coulomb_operator_type)                        :: potential_parameter
+      TYPE(coulomb_operator_type), INTENT(IN)            :: potential_parameter
       INTEGER, INTENT(IN)                                :: m_max
       LOGICAL, INTENT(IN)                                :: do_periodic, group_images
 
@@ -377,7 +385,27 @@ CONTAINS
          bytes = bytes + SIZE(context%image_groups, KIND=int_8)*(STORAGE_SIZE(context%image_groups)/8)
       END IF
       IF (ALLOCATED(context%image_workspace)) bytes = bytes + STORAGE_SIZE(context%image_workspace)/8
+      IF (ALLOCATED(context%stage_buf)) THEN
+         bytes = bytes + SIZE(context%stage_buf, KIND=int_8)*(STORAGE_SIZE(context%stage_buf)/8)
+      END IF
    END FUNCTION four_center_work_bytes
+
+! **************************************************************************************************
+!> \brief Ensure the thread-local staged contraction buffer has at least nelems doubles.
+!> \param context owning per-thread four-center integral context
+!> \param nelems required number of doubles (must not exceed four_center_stage_max_elems)
+! **************************************************************************************************
+   SUBROUTINE ensure_four_center_stage(context, nelems)
+      TYPE(four_center_integral_context_type), &
+         INTENT(INOUT)                                   :: context
+      INTEGER, INTENT(IN)                                :: nelems
+
+      IF (ALLOCATED(context%stage_buf)) THEN
+         IF (SIZE(context%stage_buf) >= nelems) RETURN
+         DEALLOCATE (context%stage_buf)
+      END IF
+      ALLOCATE (context%stage_buf(nelems))
+   END SUBROUTINE ensure_four_center_stage
 
 ! **************************************************************************************************
 !> \brief Release the workspaces of an owning four-center context.
@@ -388,6 +416,7 @@ CONTAINS
          INTENT(INOUT)                                   :: context
 
       IF (ALLOCATED(context%image_workspace)) DEALLOCATE (context%image_workspace, context%image_groups)
+      IF (ALLOCATED(context%stage_buf)) DEALLOCATE (context%stage_buf)
       CALL cp_libint_cleanup_eri(context%eri)
       CALL cp_libint_cleanup_eri1(context%deriv)
       DEALLOCATE (context%products)
@@ -748,14 +777,69 @@ CONTAINS
       REAL(dp), DIMENSION(ncoa*ncob*ncoc*ncod), TARGET   :: buffer1
       REAL(dp), DIMENSION(ncoa*ncob*ncoc*ncod)           :: buffer2
 
-      INTEGER                                            :: angular_momenta(4), group_index, i, &
-                                                            m_max, mysize, next_group, &
-                                                            permutation(4)
+      INTEGER                                            :: m_max, mysize, permutation(4)
       REAL(dp), POINTER                                  :: p_work(:)
 
       IF (context%nproducts == 0) RETURN
       mysize = ncoa*ncob*ncoc*ncod
       m_max = n_a + n_b + n_c + n_d
+      CALL eval_eri_canon_block(context, n_a, n_b, n_c, n_d, mysize, m_max, &
+                                max_contraction, tmp_max, neris, work2, buffer1, &
+                                permutation, p_work)
+      IF (tmp_max < eps_schwarz) RETURN
+      IF (m_max == 0) THEN
+         CALL contract_canonical(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
+                                 nl_a, nl_b, nl_c, nl_d, work2, [4, 3, 2, 1], &
+                                 angular_a, angular_b, angular_c, angular_d, &
+                                 weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
+                                 primitives(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1), &
+                                 buffer1, buffer2)
+      ELSE
+         ! p_work may alias buffer1 (nproducts > 1), so pass work2 and buffer2 as scratch.
+         CALL contract_canonical(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
+                                 nl_a, nl_b, nl_c, nl_d, p_work, permutation, &
+                                 angular_a, angular_b, angular_c, angular_d, &
+                                 weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
+                                 primitives(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1), &
+                                 work2, buffer2)
+      END IF
+
+   END SUBROUTINE evaluate_eri
+
+! **************************************************************************************************
+!> \brief Evaluate canonical Cartesian ERIs for one angular quartet into p_work or work2(1).
+!> \param context four-center integral context
+!> \param n_a ...
+!> \param n_b ...
+!> \param n_c ...
+!> \param n_d ...
+!> \param mysize Cartesian block size ncoa*ncob*ncoc*ncod
+!> \param m_max total angular momentum n_a + n_b + n_c + n_d
+!> \param max_contraction contraction bound
+!> \param tmp_max updated Schwarz estimate
+!> \param neris Cartesian integral counter
+!> \param work2 scalar target when m_max == 0
+!> \param buffer1 image accumulation buffer when nproducts > 1
+!> \param permutation canonical center permutation
+!> \param p_work pointer to canonical Cartesian block when m_max > 0
+! **************************************************************************************************
+   SUBROUTINE eval_eri_canon_block(context, n_a, n_b, n_c, n_d, mysize, m_max, &
+                                   max_contraction, tmp_max, neris, work2, buffer1, &
+                                   permutation, p_work)
+      TYPE(four_center_integral_context_type), &
+         INTENT(INOUT)                                   :: context
+      INTEGER, INTENT(IN)                                :: n_a, n_b, n_c, n_d, mysize, m_max
+      REAL(dp), INTENT(IN)                               :: max_contraction
+      REAL(dp), INTENT(INOUT)                            :: tmp_max
+      INTEGER(int_8), INTENT(INOUT)                      :: neris
+      REAL(dp), INTENT(INOUT)                            :: work2(*)
+      REAL(dp), DIMENSION(mysize), TARGET                :: buffer1
+      INTEGER, INTENT(OUT)                               :: permutation(4)
+      REAL(dp), POINTER                                  :: p_work(:)
+
+      INTEGER                                            :: angular_momenta(4), group_index, i, &
+                                                            next_group
+
       CALL get_eri_permutation(n_a, n_b, n_c, n_d, permutation)
       angular_momenta = [n_a, n_b, n_c, n_d]
       angular_momenta = angular_momenta(permutation)
@@ -787,32 +871,163 @@ CONTAINS
          IF (context%nproducts > 1) p_work => buffer1
          tmp_max = MAX(tmp_max, MAXVAL(ABS(p_work)))
       ELSE
-         work2 = 0.0_dp
+         work2(1) = 0.0_dp
          DO i = 1, context%nproducts
-            work2(1, 1, 1, 1) = work2(1, 1, 1, 1) + context%products(i)%Fm(1)
+            work2(1) = work2(1) + context%products(i)%Fm(1)
          END DO
-         tmp_max = MAX(tmp_max, ABS(work2(1, 1, 1, 1)))
+         tmp_max = MAX(tmp_max, ABS(work2(1)))
+         NULLIFY (p_work)
       END IF
       neris = neris + INT(context%nproducts, int_8)*mysize
       tmp_max = tmp_max*max_contraction
-      IF (tmp_max < eps_schwarz) RETURN
-      IF (m_max == 0) THEN
-         CALL contract_canonical(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
-                                 nl_a, nl_b, nl_c, nl_d, work2, [4, 3, 2, 1], &
-                                 angular_a, angular_b, angular_c, angular_d, &
-                                 weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
-                                 primitives(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1), &
-                                 buffer1, buffer2)
-      ELSE
-         ! p_work may alias buffer1 (nproducts > 1), so pass work2 and buffer2 as scratch.
-         CALL contract_canonical(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
-                                 nl_a, nl_b, nl_c, nl_d, p_work, permutation, &
-                                 angular_a, angular_b, angular_c, angular_d, &
-                                 weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
-                                 primitives(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1), &
-                                 work2, buffer2)
-      END IF
+   END SUBROUTINE eval_eri_canon_block
 
-   END SUBROUTINE evaluate_eri
+! **************************************************************************************************
+!> \brief Evaluate ERIs for one angular quartet and accumulate ket contractions into stage_buf.
+!> \param context four-center integral context owning stage_buf
+!> \param n_a ...
+!> \param n_b ...
+!> \param n_c ...
+!> \param n_d ...
+!> \param ncoa ...
+!> \param ncob ...
+!> \param ncoc ...
+!> \param ncod ...
+!> \param max_contraction ...
+!> \param tmp_max ...
+!> \param eps_schwarz ...
+!> \param neris ...
+!> \param nl_c ...
+!> \param nl_d ...
+!> \param nsoa ...
+!> \param nsob ...
+!> \param nsoc ...
+!> \param nsod ...
+!> \param angular_a ...
+!> \param angular_b ...
+!> \param angular_c ...
+!> \param angular_d ...
+!> \param weight_c ...
+!> \param weight_d ...
+!> \param work2 ...
+!> \param buffer1 ...
+!> \param buffer2 ...
+!> \param stage_offset 1-based start offset of this angular block in context%stage_buf
+!> \param block_size number of doubles reserved for this angular block in context%stage_buf
+!> \param first_hit overwrite stage_buf instead of adding when true
+!> \param hit set to true if tmp_max >= eps_schwarz and stage_buf was updated
+! **************************************************************************************************
+   SUBROUTINE evaluate_eri_ket_stage(context, &
+                                     n_a, n_b, n_c, n_d, &
+                                     ncoa, ncob, ncoc, ncod, &
+                                     max_contraction, tmp_max, eps_schwarz, neris, &
+                                     nl_c, nl_d, nsoa, nsob, nsoc, nsod, &
+                                     angular_a, angular_b, angular_c, angular_d, &
+                                     weight_c, weight_d, work2, buffer1, buffer2, &
+                                     stage_offset, block_size, first_hit, hit)
+      TYPE(four_center_integral_context_type), &
+         INTENT(INOUT)                                   :: context
+      INTEGER, INTENT(IN)                                :: n_a, n_b, n_c, n_d, ncoa, ncob, ncoc, &
+                                                            ncod
+      REAL(dp), INTENT(IN)                               :: max_contraction
+      REAL(dp), INTENT(INOUT)                            :: tmp_max
+      REAL(dp), INTENT(IN)                               :: eps_schwarz
+      INTEGER(int_8), INTENT(INOUT)                      :: neris
+      INTEGER, INTENT(IN)                                :: nl_c, nl_d, nsoa, nsob, nsoc, nsod
+      REAL(dp), DIMENSION(ncoa, nsoa), INTENT(IN)        :: angular_a
+      REAL(dp), DIMENSION(ncob, nsob), INTENT(IN)        :: angular_b
+      REAL(dp), DIMENSION(ncoc, nsoc), INTENT(IN)        :: angular_c
+      REAL(dp), DIMENSION(ncod, nsod), INTENT(IN)        :: angular_d
+      REAL(dp), INTENT(IN)                               :: weight_c(nl_c), weight_d(nl_d)
+      REAL(dp)                                           :: work2(ncoa*ncob*ncoc*ncod)
+      REAL(dp), DIMENSION(ncoa*ncob*ncoc*ncod), TARGET   :: buffer1
+      REAL(dp), DIMENSION(ncoa*ncob*ncoc*ncod)           :: buffer2
+      INTEGER, INTENT(IN)                                :: stage_offset, block_size
+      LOGICAL, INTENT(IN)                                :: first_hit
+      LOGICAL, INTENT(OUT)                               :: hit
+
+      INTEGER                                            :: m_max, mysize, n_abc, out_buf, &
+                                                            permutation(4)
+      REAL(dp), POINTER                                  :: p_work(:)
+
+      hit = .FALSE.
+      IF (context%nproducts == 0) RETURN
+      mysize = ncoa*ncob*ncoc*ncod
+      m_max = n_a + n_b + n_c + n_d
+      CALL eval_eri_canon_block(context, n_a, n_b, n_c, n_d, mysize, m_max, &
+                                max_contraction, tmp_max, neris, work2, buffer1, &
+                                permutation, p_work)
+      IF (tmp_max < eps_schwarz) RETURN
+      hit = .TRUE.
+      n_abc = nsoa*nsob*nsoc
+      IF (m_max == 0) THEN
+         CALL accumulate_ket_stage(1, 1, nl_c, nl_d, weight_c, weight_d, work2, &
+                                   context%stage_buf(stage_offset:stage_offset + block_size - 1), &
+                                   first_hit)
+      ELSE
+         CALL transform_c2s_canonical([ncoa, ncob, ncoc, ncod], [nsoa, nsob, nsoc, nsod], &
+                                      permutation, p_work, &
+                                      angular_a, angular_b, angular_c, angular_d, &
+                                      work2, buffer2, out_buf)
+         IF (out_buf == 1) THEN
+            CALL accumulate_ket_stage(n_abc, nsod, nl_c, nl_d, weight_c, weight_d, work2, &
+                                      context%stage_buf(stage_offset:stage_offset + block_size - 1), &
+                                      first_hit)
+         ELSE
+            CALL accumulate_ket_stage(n_abc, nsod, nl_c, nl_d, weight_c, weight_d, buffer2, &
+                                      context%stage_buf(stage_offset:stage_offset + block_size - 1), &
+                                      first_hit)
+         END IF
+      END IF
+   END SUBROUTINE evaluate_eri_ket_stage
+
+! **************************************************************************************************
+!> \brief Flush one ket-contracted stage block into primitive_integrals using bra radial weights.
+!> \param context four-center integral context owning stage_buf
+!> \param stage_offset 1-based start offset in context%stage_buf
+!> \param block_size number of doubles in this stage block
+!> \param nsoa ...
+!> \param nsob ...
+!> \param nsoc ...
+!> \param nsod ...
+!> \param nl_a ...
+!> \param nl_b ...
+!> \param nl_c ...
+!> \param nl_d ...
+!> \param weight_a ...
+!> \param weight_b ...
+!> \param nsgfa ...
+!> \param nsgfb ...
+!> \param nsgfc ...
+!> \param nsgfd ...
+!> \param s_offset_a ...
+!> \param s_offset_b ...
+!> \param s_offset_c ...
+!> \param s_offset_d ...
+!> \param primitives target shell quartet array
+! **************************************************************************************************
+   SUBROUTINE accumulate_four_center_stage(context, stage_offset, block_size, &
+                                           nsoa, nsob, nsoc, nsod, nl_a, nl_b, nl_c, nl_d, &
+                                           weight_a, weight_b, nsgfa, nsgfb, nsgfc, nsgfd, &
+                                           s_offset_a, s_offset_b, s_offset_c, s_offset_d, &
+                                           primitives)
+      TYPE(four_center_integral_context_type), &
+         INTENT(IN)                                      :: context
+      INTEGER, INTENT(IN)                                :: stage_offset, block_size, nsoa, nsob, &
+                                                            nsoc, nsod, nl_a, nl_b, nl_c, nl_d
+      REAL(dp), INTENT(IN)                               :: weight_a(nl_a), weight_b(nl_b)
+      INTEGER, INTENT(IN)                                :: nsgfa, nsgfb, nsgfc, nsgfd, s_offset_a, &
+                                                            s_offset_b, s_offset_c, s_offset_d
+      REAL(dp), DIMENSION(nsgfa, nsgfb, nsgfc, nsgfd), &
+         INTENT(INOUT)                                   :: primitives
+
+      REAL(dp), PARAMETER                                :: unit_w(1) = [1.0_dp]
+
+      CALL accumulate_spherical(nsoa, nsob, nsoc*nl_c, nsod*nl_d, nl_a, nl_b, 1, 1, &
+                                weight_a, weight_b, unit_w, unit_w, nsgfa, nsgfb, nsgfc, &
+                                context%stage_buf(stage_offset:stage_offset + block_size - 1), &
+                                primitives(s_offset_a + 1, s_offset_b + 1, &
+                                           s_offset_c + 1, s_offset_d + 1))
+   END SUBROUTINE accumulate_four_center_stage
 
 END MODULE four_center_integral_interface
