@@ -91,6 +91,8 @@ CONTAINS
 
       ! 3-point stencil central differences
       h(1:3) = 2.0_dp*f%pw_grid%dr(1:3)
+      ! transfer_rs2pw adds up the contributions of all ranks
+      IF (rs_desc%parallel .AND. .NOT. rs_desc%distributed) h(1:3) = h(1:3)*rs_desc%group_size
 !$OMP     PARALLEL DO DEFAULT(NONE) &
 !$OMP                 PRIVATE(i,j,k) &
 !$OMP                 SHARED(drdx,drdy,drdz,h,lb,r,ub)
@@ -160,6 +162,8 @@ CONTAINS
 
       ! 5-point stencil central differences
       h(1:3) = 12.0_dp*f%pw_grid%dr(1:3)
+      ! transfer_rs2pw adds up the contributions of all ranks
+      IF (rs_desc%parallel .AND. .NOT. rs_desc%distributed) h(1:3) = h(1:3)*rs_desc%group_size
 !$OMP     PARALLEL DO DEFAULT(NONE) &
 !$OMP                 PRIVATE(i,j,k) &
 !$OMP                 SHARED(drdx,drdy,drdz,h,lb,r,ub)
@@ -229,6 +233,8 @@ CONTAINS
 
       ! 7-point stencil central differences
       h(1:3) = 60.0_dp*f%pw_grid%dr(1:3)
+      ! transfer_rs2pw adds up the contributions of all ranks
+      IF (rs_desc%parallel .AND. .NOT. rs_desc%distributed) h(1:3) = h(1:3)*rs_desc%group_size
 !$OMP     PARALLEL DO DEFAULT(NONE) &
 !$OMP                 PRIVATE(i,j,k) &
 !$OMP                 SHARED(drdx,drdy,drdz,h,lb,r,ub)
