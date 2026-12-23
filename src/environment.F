@@ -15,6 +15,7 @@
 !> \author JGH,MK
 ! **************************************************************************************************
 MODULE environment
+   USE ISO_C_BINDING,                   ONLY: C_INT
    USE bibliography,                    ONLY: Frigo2005,&
                                               Marek2014,&
                                               Solca2024,&
@@ -22,6 +23,7 @@ MODULE environment
    USE cp2k_info,                       ONLY: &
         compile_arch, compile_date, compile_host, compile_revision, compile_with, cp2k_flags, &
         cp2k_home, cp2k_version, cp2k_year, get_runtime_info, r_host_name, r_pid, r_user_name
+   USE cp_blas_threads_api,             ONLY: cp_blas_threads_setup
    USE cp_cfm_elpa,                     ONLY: check_elpa_c_kernel_correctness
    USE cp_error_handling,               ONLY: warning_counter
    USE cp_files,                        ONLY: close_file,&
@@ -641,7 +643,7 @@ CONTAINS
       output_unit = cp_print_key_unit_nr(logger, global_section, "PROGRAM_RUN_INFO", &
                                          extension=".log")
 
-      CALL fm_setup(global_section)
+      CALL fm_setup(global_section, output_unit)
       CALL fm_diag_rules_setup(global_section)
       CALL dgemm_setup(global_section)
 
@@ -1255,12 +1257,14 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief ...
 !> \param glob_section ...
+!> \param output_unit ...
 ! **************************************************************************************************
-   SUBROUTINE fm_setup(glob_section)
+   SUBROUTINE fm_setup(glob_section, output_unit)
       TYPE(section_vals_type), POINTER                   :: glob_section
+      INTEGER, INTENT(IN)                                :: output_unit
 
-      INTEGER                                            :: mm_type, ncb, nrb
-      LOGICAL                                            :: force_me
+      INTEGER                                            :: mm_type, ncb, nrb, nthreads
+      LOGICAL                                            :: force_me, threaded_blas
       TYPE(section_vals_type), POINTER                   :: fm_section
 
       fm_section => section_vals_get_subs_vals(glob_section, "FM")
@@ -1272,6 +1276,12 @@ CONTAINS
 
       CALL section_vals_val_get(fm_section, "TYPE_OF_MATRIX_MULTIPLICATION", i_val=mm_type)
       CALL cp_fm_setup(mm_type)
+
+      CALL section_vals_val_get(fm_section, "THREADED_BLAS", l_val=threaded_blas)
+      nthreads = cp_blas_threads_setup(MERGE(1_C_INT, 0_C_INT, threaded_blas))
+      IF (threaded_blas .AND. output_unit > 0) THEN
+         WRITE (output_unit, '(T2,A,T71,I10)') "GLOBAL| BLAS threads during ScaLAPACK calls", nthreads
+      END IF
 
    END SUBROUTINE fm_setup
 

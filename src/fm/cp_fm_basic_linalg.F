@@ -12,6 +12,7 @@
 !> \author Fawzi Mohamed
 ! **************************************************************************************************
 MODULE cp_fm_basic_linalg
+   USE cp_blas_threads_api, ONLY: cp_blas_threads_raise, cp_blas_threads_restore
    USE cp_blacs_env, ONLY: cp_blacs_env_type
    USE cp_fm_struct, ONLY: cp_fm_struct_equivalent
    USE cp_fm_types, ONLY: &
@@ -530,8 +531,10 @@ CONTAINS
       descb(:) = matrix_b%matrix_struct%descriptor(:)
       descc(:) = matrix_c%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_raise()
       CALL pdgemm(transa, transb, m, n, k, alpha, a, i_a, j_a, desca, b, i_b, j_b, &
                   descb, beta, c, i_c, j_c, descc)
+      CALL cp_blas_threads_restore()
 
 #else
 
@@ -598,7 +601,9 @@ CONTAINS
       descb(:) = matrix_b%matrix_struct%descriptor(:)
       descc(:) = matrix_c%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_raise()
       CALL pdsymm(side, uplo, m, n, alpha, a(1, 1), 1, 1, desca, b(1, 1), 1, 1, descb, beta, c(1, 1), 1, 1, descc)
+      CALL cp_blas_threads_restore()
 
 #else
 
@@ -701,7 +706,9 @@ CONTAINS
       desca(:) = matrix_a%matrix_struct%descriptor(:)
       descc(:) = matrix_c%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_raise()
       CALL pdsyrk(uplo, trans, n, k, alpha, a(1, 1), ia, ja, desca, beta, c(1, 1), 1, 1, descc)
+      CALL cp_blas_threads_restore()
 #else
       lda = SIZE(a, 1)
       ldc = SIZE(c, 1)
@@ -1144,11 +1151,13 @@ CONTAINS
       IF (invert) THEN
 
 #if defined(__parallel)
+         CALL cp_blas_threads_raise()
          CALL pdtrsm(side_char, uplo, transa, unit_diag, m, n, al, &
                      triangular_matrix%local_data(1, 1), 1, 1, &
                      triangular_matrix%matrix_struct%descriptor, &
                      matrix_b%local_data(1, 1), 1, 1, &
                      matrix_b%matrix_struct%descriptor(1))
+         CALL cp_blas_threads_restore()
 #else
          CALL dtrsm(side_char, uplo, transa, unit_diag, m, n, al, &
                     triangular_matrix%local_data(1, 1), &
@@ -1159,11 +1168,13 @@ CONTAINS
       ELSE
 
 #if defined(__parallel)
+         CALL cp_blas_threads_raise()
          CALL pdtrmm(side_char, uplo, transa, unit_diag, m, n, al, &
                      triangular_matrix%local_data(1, 1), 1, 1, &
                      triangular_matrix%matrix_struct%descriptor, &
                      matrix_b%local_data(1, 1), 1, 1, &
                      matrix_b%matrix_struct%descriptor(1))
+         CALL cp_blas_threads_restore()
 #else
          CALL dtrmm(side_char, uplo, transa, unit_diag, m, n, al, &
                     triangular_matrix%local_data(1, 1), &
@@ -2507,7 +2518,9 @@ CONTAINS
       a => fm_matrix%local_data
 #if defined(__parallel)
       desca(:) = fm_matrix%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pdpotrf(myuplo, n, a(1, 1), 1, 1, desca, info)
+      CALL cp_blas_threads_restore()
 #else
       CALL dpotrf(myuplo, n, a(1, 1), SIZE(a, 1), info)
 #endif
@@ -2540,7 +2553,9 @@ CONTAINS
       a => fm_matrix%local_data
 #if defined(__parallel)
       desca(:) = fm_matrix%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pdpotri(myuplo, n, a(1, 1), 1, 1, desca, info)
+      CALL cp_blas_threads_restore()
 #else
       CALL dpotri(myuplo, n, a(1, 1), SIZE(a, 1), info)
 #endif

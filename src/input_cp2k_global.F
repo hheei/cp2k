@@ -800,7 +800,16 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
-      !
+      CALL keyword_create(keyword, __LOCATION__, name="THREADED_BLAS", &
+                          description="Lets BLAS use all OpenMP threads during ScaLAPACK calls, also if it is limited "// &
+                          "to one thread otherwise, e.g. by OPENBLAS_NUM_THREADS=1 or MKL_NUM_THREADS=1. "// &
+                          "Without it, all threads but one are idle during these calls. "// &
+                          "Works with MKL and with OpenBLAS built with pthreads.", &
+                          usage="THREADED_BLAS", &
+                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
    END SUBROUTINE create_fm_section
 ! **************************************************************************************************
 !> \brief   Creates the input section used to define the heuristic rules which determine if
