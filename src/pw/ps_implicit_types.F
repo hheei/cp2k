@@ -58,7 +58,6 @@ MODULE ps_implicit_types
          DIMENSION(:), ALLOCATABLE      :: contacts
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: QS
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Rinv
-      REAL(dp), DIMENSION(:, :), ALLOCATABLE :: B
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Bt
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: QAinvxBt ! \Delta^-1 B^t, in vacuum only
       REAL(dp), DIMENSION(:), ALLOCATABLE :: v_D
@@ -123,7 +122,6 @@ CONTAINS
          END IF
 
          IF (ALLOCATED(ps_implicit_env%initial_lambda)) DEALLOCATE (ps_implicit_env%initial_lambda)
-         DEALLOCATE (ps_implicit_env%B)
          DEALLOCATE (ps_implicit_env%Bt)
          DEALLOCATE (ps_implicit_env%QS)
          DEALLOCATE (ps_implicit_env%Rinv)
