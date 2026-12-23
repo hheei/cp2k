@@ -910,8 +910,9 @@ CONTAINS
             j = 1
             DO i = offset, offset + ntargets - 1
                mixed_cdft%dest_list(j) = i
-               mixed_cdft%dest_list_bo(:, j) = [bo_mixed(1, 1) + (bounds(i, 1) - bo_mixed(1, 1)), &
-                                                bo_mixed(2, 1) + (bounds(i, 2) - bo_mixed(2, 1))]
+               ! the target may also hold planes of my neighbors
+               mixed_cdft%dest_list_bo(:, j) = [MAX(bo_mixed(1, 1), bounds(i, 1)), &
+                                                MIN(bo_mixed(2, 1), bounds(i, 2))]
                j = j + 1
             END DO
             ALLOCATE (mixed_cdft%dest_list_save(ntargets), mixed_cdft%dest_bo_save(2, ntargets))
