@@ -12,7 +12,7 @@
 !> \author JGH
 ! **************************************************************************************************
 MODULE hirshfeld_methods
-   USE ao_util,                         ONLY: exp_radius_very_extended
+   USE ao_util,                         ONLY: exp_radius
    USE atom_kind_orbitals,              ONLY: calculate_atomic_density
    USE atomic_kind_types,               ONLY: atomic_kind_type,&
                                               get_atomic_kind
@@ -44,7 +44,8 @@ MODULE hirshfeld_methods
    USE periodic_table,                  ONLY: get_ptable_info
    USE pw_env_types,                    ONLY: pw_env_get,&
                                               pw_env_type
-   USE pw_methods,                      ONLY: pw_integrate_function
+   USE pw_methods,                      ONLY: pw_integrate_function,&
+                                              pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_r3d_rs_type
    USE qs_environment_types,            ONLY: get_qs_env,&
@@ -54,10 +55,10 @@ MODULE hirshfeld_methods
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
    USE realspace_grid_types,            ONLY: realspace_grid_desc_type,&
-                                              realspace_grid_type,&
-                                              rs_grid_zero,&
-                                              transfer_pw2rs,&
-                                              transfer_rs2pw
+                                              realspace_grid_type
+   USE util,                            ONLY: get_limit
+
+!$ USE OMP_LIB, ONLY: omp_get_max_threads
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -68,6 +69,20 @@ MODULE hirshfeld_methods
    PUBLIC :: create_shape_function, comp_hirshfeld_charges, &
              comp_hirshfeld_i_charges, write_hirshfeld_charges, &
              save_hirshfeld_charges
+
+! **************************************************************************************************
+!> \brief One term of the promolecule density
+!> \param atom the atom it belongs to
+!> \param r center
+!> \param zeta exponent
+!> \param coef height, including the charge of the atom
+!> \param radius cutoff radius
+! **************************************************************************************************
+   TYPE gaussian_type
+      INTEGER                                            :: atom = 0
+      REAL(KIND=dp), DIMENSION(3)                        :: r = 0.0_dp
+      REAL(KIND=dp)                                      :: zeta = 0.0_dp, coef = 0.0_dp, radius = 0.0_dp
+   END TYPE gaussian_type
 
 ! **************************************************************************************************
 
@@ -302,7 +317,6 @@ CONTAINS
             CPABORT("We need rho in real space")
          END IF
          CALL hirshfeld_integration(qs_env, hirshfeld_env, rhonorm, charges(:, is))
-         charges(:, is) = charges(:, is)*hirshfeld_env%charges(:)
       END DO
       CALL auxbas_pw_pool%give_back_pw(rhonorm)
 
@@ -398,7 +412,6 @@ CONTAINS
                CPABORT("We need rho in real space")
             END IF
             CALL hirshfeld_integration(qs_env, hirshfeld_env, rhonorm, charges(:, is))
-            charges(:, is) = charges(:, is)*hirshfeld_env%charges(:)
          END DO
          ! residual
          res = 0.0_dp
@@ -424,7 +437,83 @@ CONTAINS
    END SUBROUTINE comp_hirshfeld_i_charges
 
 ! **************************************************************************************************
-!> \brief ...
+!> \brief List the Gaussians that add up to the promolecule density
+!> \param qs_env ...
+!> \param hirshfeld_env shape functions and charges of the atoms
+!> \param gaussians ...
+! **************************************************************************************************
+   SUBROUTINE promolecule_gaussians(qs_env, hirshfeld_env, gaussians)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
+      TYPE(gaussian_type), ALLOCATABLE, DIMENSION(:), &
+         INTENT(OUT)                                     :: gaussians
+
+      INTEGER                                            :: iatom, iex, ikind, n
+      REAL(KIND=dp)                                      :: coef, zeta
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+
+      CALL get_qs_env(qs_env=qs_env, cell=cell, dft_control=dft_control, particle_set=particle_set)
+
+      n = 0
+      DO iatom = 1, SIZE(particle_set)
+         CALL get_atomic_kind(particle_set(iatom)%atomic_kind, kind_number=ikind)
+         n = n + MAX(0, hirshfeld_env%kind_shape_fn(ikind)%numexp)
+      END DO
+      ALLOCATE (gaussians(n))
+
+      n = 0
+      DO iatom = 1, SIZE(particle_set)
+         CALL get_atomic_kind(particle_set(iatom)%atomic_kind, kind_number=ikind)
+         DO iex = 1, hirshfeld_env%kind_shape_fn(ikind)%numexp
+            n = n + 1
+            zeta = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
+            coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)*hirshfeld_env%charges(iatom)
+            gaussians(n)%atom = iatom
+            gaussians(n)%r(:) = pbc(particle_set(iatom)%r, cell)
+            gaussians(n)%zeta = zeta
+            gaussians(n)%coef = coef
+            gaussians(n)%radius = exp_radius(0, zeta, dft_control%qs_control%eps_rho_rspace, 1.0_dp, &
+                                             epsabs=0.01_dp, polycoef=[ABS(coef)])
+         END DO
+      END DO
+
+   END SUBROUTINE promolecule_gaussians
+
+! **************************************************************************************************
+!> \brief Use planes of a PW grid as a real-space grid without borders. Gaussians are then evaluated
+!>        at the points of this process, without any communication.
+!> \param pw holds the data, which are not copied
+!> \param planes first and last plane in the third dimension
+!> \param desc descriptor of the real-space grid
+!> \param rs the real-space grid, not to be released
+! **************************************************************************************************
+   SUBROUTINE pw_as_rs_grid(pw, planes, desc, rs)
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: pw
+      INTEGER, DIMENSION(2), INTENT(IN)                  :: planes
+      TYPE(realspace_grid_desc_type), INTENT(OUT), &
+         TARGET                                          :: desc
+      TYPE(realspace_grid_type), INTENT(OUT)             :: rs
+
+      desc%lb(:) = pw%pw_grid%bounds(1, :)
+      desc%ub(:) = pw%pw_grid%bounds(2, :)
+      desc%perd(:) = 0
+      desc%dh(:, :) = pw%pw_grid%dh
+      desc%dh_inv(:, :) = pw%pw_grid%dh_inv
+      desc%orthorhombic = pw%pw_grid%orthorhombic
+
+      rs%desc => desc
+      rs%lb_local(:) = [pw%pw_grid%bounds_local(1, 1:2), planes(1)]
+      rs%ub_local(:) = [pw%pw_grid%bounds_local(2, 1:2), planes(2)]
+      rs%lb_real(:) = rs%lb_local
+      rs%ub_real(:) = rs%ub_local
+      rs%r(rs%lb_local(1):, rs%lb_local(2):, rs%lb_local(3):) => pw%array(:, :, planes(1):planes(2))
+
+   END SUBROUTINE pw_as_rs_grid
+
+! **************************************************************************************************
+!> \brief Calculate the promolecule density
 !> \param qs_env ...
 !> \param hirshfeld_env ...
 ! **************************************************************************************************
@@ -435,84 +524,20 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'calculate_hirshfeld_normalization'
 
-      INTEGER                                            :: atom_a, handle, iatom, iex, ikind, &
-                                                            ithread, j, natom, npme, nthread, &
-                                                            numexp, subpatch_pattern
-      INTEGER, DIMENSION(:), POINTER                     :: atom_list, cores
-      REAL(KIND=dp)                                      :: alpha, coef, eps_rho_rspace, radius
-      REAL(KIND=dp), DIMENSION(3)                        :: ra
+      INTEGER                                            :: handle, i, iblock, nblock
+      INTEGER, DIMENSION(2)                              :: planes
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: pab
-      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
-      TYPE(cell_type), POINTER                           :: cell
-      TYPE(dft_control_type), POINTER                    :: dft_control
-      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(gaussian_type), ALLOCATABLE, DIMENSION(:)     :: gaussians
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
       TYPE(pw_r3d_rs_type), POINTER                      :: fnorm
-      TYPE(realspace_grid_desc_type), POINTER            :: auxbas_rs_desc
-      TYPE(realspace_grid_type), POINTER                 :: rs_rho
+      TYPE(realspace_grid_desc_type), TARGET             :: desc
+      TYPE(realspace_grid_type)                          :: rs
 
       CALL timeset(routineN, handle)
 
-      CALL get_qs_env(qs_env=qs_env, atomic_kind_set=atomic_kind_set, cell=cell, &
-                      dft_control=dft_control, particle_set=particle_set, pw_env=pw_env)
-      CALL pw_env_get(pw_env, auxbas_rs_desc=auxbas_rs_desc, auxbas_rs_grid=rs_rho, &
-                      auxbas_pw_pool=auxbas_pw_pool)
-      ! be careful in parallel nsmax is chosen with multigrid in mind!
-      CALL rs_grid_zero(rs_rho)
-
-      eps_rho_rspace = dft_control%qs_control%eps_rho_rspace
-      ALLOCATE (pab(1, 1))
-      nthread = 1
-      ithread = 0
-
-      DO ikind = 1, SIZE(atomic_kind_set)
-         numexp = hirshfeld_env%kind_shape_fn(ikind)%numexp
-         IF (numexp <= 0) CYCLE
-         CALL get_atomic_kind(atomic_kind_set(ikind), natom=natom, atom_list=atom_list)
-         ALLOCATE (cores(natom))
-
-         DO iex = 1, numexp
-            alpha = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
-            coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)
-            npme = 0
-            cores = 0
-            DO iatom = 1, natom
-               atom_a = atom_list(iatom)
-               ra(:) = pbc(particle_set(atom_a)%r, cell)
-               IF (rs_rho%desc%parallel .AND. .NOT. rs_rho%desc%distributed) THEN
-                  ! replicated realspace grid, split the atoms up between procs
-                  IF (MODULO(iatom, rs_rho%desc%group_size) == rs_rho%desc%my_pos) THEN
-                     npme = npme + 1
-                     cores(npme) = iatom
-                  END IF
-               ELSE
-                  npme = npme + 1
-                  cores(npme) = iatom
-               END IF
-            END DO
-            DO j = 1, npme
-               iatom = cores(j)
-               atom_a = atom_list(iatom)
-               pab(1, 1) = hirshfeld_env%charges(atom_a)*coef
-               ra(:) = pbc(particle_set(atom_a)%r, cell)
-               subpatch_pattern = 0
-               radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
-                                                 ra=ra, rb=ra, rp=ra, zetp=alpha, eps=eps_rho_rspace, &
-                                                 pab=pab, o1=0, o2=0, &  ! without map_consistent
-                                                 prefactor=1.0_dp, cutoff=0.0_dp)
-
-               ! la_max==0 so set lmax_global to 0
-               CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
-                                          [0.0_dp, 0.0_dp, 0.0_dp], 1.0_dp, pab, 0, 0, rs_rho, &
-                                          radius=radius, ga_gb_function=GRID_FUNC_AB, &
-                                          use_subpatch=.TRUE., subpatch_pattern=subpatch_pattern)
-            END DO
-         END DO
-
-         DEALLOCATE (cores)
-      END DO
-      DEALLOCATE (pab)
+      CALL get_qs_env(qs_env=qs_env, pw_env=pw_env)
+      CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
 
       NULLIFY (fnorm)
       CALL get_hirshfeld_info(hirshfeld_env, fnorm=fnorm)
@@ -524,130 +549,99 @@ CONTAINS
       CALL auxbas_pw_pool%create_pw(fnorm)
       CALL set_hirshfeld_info(hirshfeld_env, fnorm=fnorm)
 
-      CALL transfer_rs2pw(rs_rho, fnorm)
+      CALL promolecule_gaussians(qs_env, hirshfeld_env, gaussians)
+      CALL pw_zero(fnorm)
+
+      ! each thread adds the Gaussians to planes of its own, a few blocks per thread balance the load
+      nblock = 1
+!$    nblock = MIN(4*omp_get_max_threads(), SIZE(fnorm%array, 3))
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) SHARED(fnorm, gaussians, nblock) &
+!$OMP             PRIVATE(desc, i, iblock, pab, planes, rs)
+      DO iblock = 0, nblock - 1
+         IF (SIZE(fnorm%array) == 0) CYCLE
+         planes(:) = get_limit(SIZE(fnorm%array, 3), nblock, iblock) + fnorm%pw_grid%bounds_local(1, 3) - 1
+         CALL pw_as_rs_grid(fnorm, planes, desc, rs)
+         ALLOCATE (pab(1, 1))
+         pab(1, 1) = 1.0_dp
+         DO i = 1, SIZE(gaussians)
+            CALL collocate_pgf_product(0, gaussians(i)%zeta, 0, 0, 0.0_dp, 0, gaussians(i)%r, &
+                                       [0.0_dp, 0.0_dp, 0.0_dp], gaussians(i)%coef, pab, 0, 0, rs, &
+                                       radius=gaussians(i)%radius, ga_gb_function=GRID_FUNC_AB, &
+                                       use_subpatch=.TRUE., subpatch_pattern=0)
+         END DO
+         DEALLOCATE (pab)
+      END DO
+!$OMP END PARALLEL DO
 
       CALL timestop(handle)
 
    END SUBROUTINE calculate_hirshfeld_normalization
 
 ! **************************************************************************************************
-!> \brief ...
+!> \brief Integrate a function with the density that each atom adds to the promolecule
 !> \param qs_env ...
 !> \param hirshfeld_env ...
-!> \param rfun ...
-!> \param fval ...
-!> \param fderiv ...
+!> \param rfun the function
+!> \param fval integral for each atom
+!> \param fderiv its derivative with respect to the position of the atom is added here,
+!>        not summed over the processes
 ! **************************************************************************************************
    SUBROUTINE hirshfeld_integration(qs_env, hirshfeld_env, rfun, fval, fderiv)
 
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
-      TYPE(pw_r3d_rs_type)                               :: rfun
-      REAL(KIND=dp), DIMENSION(:), INTENT(INOUT)         :: fval
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rfun
+      REAL(KIND=dp), DIMENSION(:), INTENT(OUT)           :: fval
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT), &
          OPTIONAL                                        :: fderiv
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'hirshfeld_integration'
 
-      INTEGER                                            :: atom_a, handle, iatom, iex, ikind, &
-                                                            ithread, j, natom, npme, nthread, &
-                                                            numexp
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: cores
-      INTEGER, DIMENSION(:), POINTER                     :: atom_list
-      LOGICAL                                            :: do_force
-      REAL(KIND=dp)                                      :: alpha, coef, dvol, eps_rho_rspace, radius
-      REAL(KIND=dp), DIMENSION(3)                        :: force_a, force_b, ra
+      INTEGER                                            :: handle, i, iatom
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: val
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: deriv
+      REAL(KIND=dp), DIMENSION(3)                        :: force_b
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: hab, pab
-      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
-      TYPE(cell_type), POINTER                           :: cell
-      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(gaussian_type), ALLOCATABLE, DIMENSION(:)     :: gaussians
       TYPE(mp_para_env_type), POINTER                    :: para_env
-      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
-      TYPE(pw_env_type), POINTER                         :: pw_env
-      TYPE(realspace_grid_desc_type), POINTER            :: auxbas_rs_desc
-      TYPE(realspace_grid_type), POINTER                 :: rs_v
+      TYPE(realspace_grid_desc_type), TARGET             :: desc
+      TYPE(realspace_grid_type)                          :: rs
 
       CALL timeset(routineN, handle)
 
-      do_force = PRESENT(fderiv)
-      fval = 0.0_dp
-      dvol = rfun%pw_grid%dvol
-
-      NULLIFY (pw_env, auxbas_rs_desc)
-      CALL get_qs_env(qs_env=qs_env, pw_env=pw_env)
-      CALL pw_env_get(pw_env=pw_env, auxbas_rs_desc=auxbas_rs_desc, &
-                      auxbas_rs_grid=rs_v)
-      CALL transfer_pw2rs(rs_v, rfun)
-
-      CALL get_qs_env(qs_env=qs_env, atomic_kind_set=atomic_kind_set, cell=cell, &
-                      dft_control=dft_control, particle_set=particle_set)
-      eps_rho_rspace = dft_control%qs_control%eps_rho_rspace
-
-      nthread = 1
-      ithread = 0
-      ALLOCATE (hab(1, 1), pab(1, 1))
-
-      DO ikind = 1, SIZE(atomic_kind_set)
-         numexp = hirshfeld_env%kind_shape_fn(ikind)%numexp
-         IF (numexp <= 0) CYCLE
-         CALL get_atomic_kind(atomic_kind_set(ikind), natom=natom, atom_list=atom_list)
-         ALLOCATE (cores(natom))
-
-         DO iex = 1, numexp
-            alpha = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
-            coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)
-            npme = 0
-            cores = 0
-            DO iatom = 1, natom
-               atom_a = atom_list(iatom)
-               ra(:) = pbc(particle_set(atom_a)%r, cell)
-               IF (rs_v%desc%parallel .AND. .NOT. rs_v%desc%distributed) THEN
-                  ! replicated realspace grid, split the atoms up between procs
-                  IF (MODULO(iatom, rs_v%desc%group_size) == rs_v%desc%my_pos) THEN
-                     npme = npme + 1
-                     cores(npme) = iatom
-                  END IF
-               ELSE
-                  npme = npme + 1
-                  cores(npme) = iatom
-               END IF
-            END DO
-
-            DO j = 1, npme
-               iatom = cores(j)
-               atom_a = atom_list(iatom)
-               ra(:) = pbc(particle_set(atom_a)%r, cell)
-               pab(1, 1) = coef
-               hab(1, 1) = 0.0_dp
-               force_a(:) = 0.0_dp
-               force_b(:) = 0.0_dp
-
-               radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
-                                                 ra=ra, rb=ra, rp=ra, &
-                                                 zetp=alpha, eps=eps_rho_rspace, &
-                                                 pab=pab, o1=0, o2=0, &  ! without map_consistent
-                                                 prefactor=1.0_dp, cutoff=1.0_dp)
-
-               CALL integrate_pgf_product(0, alpha, 0, &
-                                          0, 0.0_dp, 0, ra, [0.0_dp, 0.0_dp, 0.0_dp], &
-                                          rs_v, hab, pab=pab, o1=0, o2=0, &
-                                          radius=radius, calculate_forces=do_force, &
-                                          force_a=force_a, force_b=force_b, use_virial=.FALSE., &
-                                          use_subpatch=.TRUE., subpatch_pattern=0)
-               fval(atom_a) = fval(atom_a) + hab(1, 1)*dvol*coef
-               IF (do_force) THEN
-                  fderiv(:, atom_a) = fderiv(:, atom_a) + force_a(:)*dvol
-               END IF
-            END DO
-
-         END DO
-         DEALLOCATE (cores)
-
-      END DO
-
-      DEALLOCATE (hab, pab)
-
       CALL get_qs_env(qs_env=qs_env, para_env=para_env)
+      CALL promolecule_gaussians(qs_env, hirshfeld_env, gaussians)
+
+      fval = 0.0_dp
+      IF (SIZE(rfun%array) > 0) THEN
+         CALL pw_as_rs_grid(rfun, rfun%pw_grid%bounds_local(:, 3), desc, rs)
+         ALLOCATE (val(SIZE(gaussians)), deriv(3, SIZE(gaussians)))
+!$OMP PARALLEL DEFAULT(NONE) SHARED(deriv, fderiv, gaussians, rs, val) PRIVATE(force_b, hab, i, pab)
+         ALLOCATE (hab(1, 1), pab(1, 1))
+         pab(1, 1) = 1.0_dp
+!$OMP DO SCHEDULE(DYNAMIC)
+         DO i = 1, SIZE(gaussians)
+            hab(1, 1) = 0.0_dp
+            deriv(:, i) = 0.0_dp
+            force_b(:) = 0.0_dp
+            CALL integrate_pgf_product(0, gaussians(i)%zeta, 0, 0, 0.0_dp, 0, gaussians(i)%r, &
+                                       [0.0_dp, 0.0_dp, 0.0_dp], rs, hab, pab=pab, o1=0, o2=0, &
+                                       radius=gaussians(i)%radius, calculate_forces=PRESENT(fderiv), &
+                                       force_a=deriv(:, i), force_b=force_b, use_virial=.FALSE., &
+                                       use_subpatch=.TRUE., subpatch_pattern=0)
+            val(i) = hab(1, 1)
+         END DO
+!$OMP END DO
+         DEALLOCATE (hab, pab)
+!$OMP END PARALLEL
+         DO i = 1, SIZE(gaussians)
+            iatom = gaussians(i)%atom
+            ASSOCIATE (weight => gaussians(i)%coef*rfun%pw_grid%dvol)
+               fval(iatom) = fval(iatom) + weight*val(i)
+               IF (PRESENT(fderiv)) fderiv(:, iatom) = fderiv(:, iatom) + weight*deriv(:, i)
+            END ASSOCIATE
+         END DO
+      END IF
       CALL para_env%sum(fval)
 
       CALL timestop(handle)

@@ -6,7 +6,10 @@
 #
 "htest_1.inp" = [{matcher = "E_total", tol = 2e-14, ref = -17.14603641562187}]
 "htest_2.inp" = [{matcher = "E_total", tol = 2e-14, ref = -17.14603641562188}]
-"htest_3.inp" = [{matcher = "E_total", tol = 3e-14, ref = -17.14603641562188}]
+"htest_3.inp" = [
+  {matcher = "E_total", tol = 3e-14, ref = -17.14603641562188},
+  {matcher = "Hirshfeld_population_1", tol = 2e-4, ref = 6.334}
+]
 "htest_4.inp" = [{matcher = "E_total", tol = 2e-14, ref = -17.14603641562187}]
 "htest_5.inp" = [{matcher = "E_total", tol = 3e-14, ref = -17.14603641562187}]
 "htest_6.inp" = [{matcher = "E_total", tol = 2e-14, ref = -17.14603641562187}]
@@ -17,7 +20,10 @@
 "hlsd_2.inp"  = [{matcher = "E_total", tol = 2e-14, ref = -16.81101156911516}]
 "hlsd_3.inp"  = [{matcher = "E_total", tol = 2e-14, ref = -16.81101156911516}]
 "hlsd_4.inp"  = [{matcher = "E_total", tol = 2e-14, ref = -16.81101156911516}]
-"hlsd_5.inp"  = [{matcher = "E_total", tol = 2e-14, ref = -16.81101156911517}]
+"hlsd_5.inp"  = [
+  {matcher = "E_total", tol = 2e-14, ref = -16.81101156911517},
+  {matcher = "Hirshfeld_population_1", tol = 3e-4, ref = 3.561}
+]
 "hlsd_6.inp"  = [{matcher = "E_total", tol = 4e-14, ref = -16.80055680381858}]
 "hlsd_7.inp"  = [{matcher = "E_total", tol = 4e-14, ref = -16.80055680381858}]
 "hlsd_8.inp"  = [{matcher = "E_total", tol = 4e-14, ref = -16.80055680381859}]
