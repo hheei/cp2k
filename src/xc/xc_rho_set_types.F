@@ -609,10 +609,12 @@ CONTAINS
 !> \param spinflip ...
 !> \param ground_state_rho_set present for a response density: its gradient is set to zero at the same grid points
 !>        as the gradient of this ground-state density
+!> \param borrow_rho_r if true, alias rho_r instead of copying when unsmoothed and not spinflip;
+!>        caller must keep rho_r alive and unmodified until xc_rho_set_release
 ! **************************************************************************************************
          SUBROUTINE xc_rho_set_update(rho_set, rho_r, rho_g, tau, needs, &
                                       xc_deriv_method_id, xc_rho_smooth_id, pw_pool, spinflip, &
-                                      ground_state_rho_set)
+                                      ground_state_rho_set, borrow_rho_r)
             TYPE(xc_rho_set_type), INTENT(INOUT)               :: rho_set
             TYPE(pw_r3d_rs_type), DIMENSION(:), INTENT(IN)     :: rho_r
             TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER        :: rho_g
@@ -624,12 +626,14 @@ CONTAINS
             TYPE(pw_pool_type), POINTER                        :: pw_pool
             LOGICAL, OPTIONAL                                  :: spinflip
             TYPE(xc_rho_set_type), INTENT(IN), OPTIONAL        :: ground_state_rho_set
+            LOGICAL, INTENT(IN), OPTIONAL                      :: borrow_rho_r
 
             REAL(KIND=dp), PARAMETER                           :: f13 = (1.0_dp/3.0_dp)
 
             INTEGER                                            :: i, idir, ispin, j, k, nspins
-            LOGICAL                                            :: do_sf, gradient_f, my_rho_g_local, &
-                                                                  needs_laplace, needs_rho_g
+            LOGICAL                                            :: borrow, do_sf, gradient_f, &
+                                                                  my_rho_g_local, needs_laplace, &
+                                                                  needs_rho_g
             REAL(KIND=dp)                                      :: rho_cutoff
             TYPE(pw_c1d_gs_type)                               :: my_rho_g, tmp_g
             TYPE(pw_r3d_rs_type), DIMENSION(2)                 :: laplace_rho_r, my_rho_r
@@ -637,6 +641,9 @@ CONTAINS
 
             do_sf = .FALSE.
             IF (PRESENT(spinflip)) do_sf = spinflip
+            borrow = .FALSE.
+            IF (PRESENT(borrow_rho_r)) borrow = borrow_rho_r
+            borrow = borrow .AND. (xc_rho_smooth_id == xc_rho_no_smooth) .AND. (.NOT. do_sf)
 
             IF (ANY(rho_set%local_bounds /= pw_pool%pw_grid%bounds_local)) THEN
                CPABORT("pw_pool cr3d have different size than expected")
@@ -693,19 +700,29 @@ CONTAINS
                CALL pw_pool%create_pw(tmp_g)
             END IF
             DO ispin = 1, nspins
-               CALL pw_pool%create_pw(my_rho_r(ispin))
-               ! introduce a smoothing kernel on the density
-               IF (xc_rho_smooth_id == xc_rho_no_smooth) THEN
+               IF (borrow) THEN
                   IF (needs_rho_g) THEN
                      IF (ASSOCIATED(rho_g)) THEN
                         my_rho_g_local = .FALSE.
                         my_rho_g = rho_g(ispin)
                      END IF
                   END IF
-
-                  CALL pw_copy(rho_r(ispin), my_rho_r(ispin))
+                  my_rho_r(ispin) = rho_r(ispin)
                ELSE
-                  CALL xc_pw_smooth(rho_r(ispin), my_rho_r(ispin), xc_rho_smooth_id)
+                  CALL pw_pool%create_pw(my_rho_r(ispin))
+                  ! introduce a smoothing kernel on the density
+                  IF (xc_rho_smooth_id == xc_rho_no_smooth) THEN
+                     IF (needs_rho_g) THEN
+                        IF (ASSOCIATED(rho_g)) THEN
+                           my_rho_g_local = .FALSE.
+                           my_rho_g = rho_g(ispin)
+                        END IF
+                     END IF
+
+                     CALL pw_copy(rho_r(ispin), my_rho_r(ispin))
+                  ELSE
+                     CALL xc_pw_smooth(rho_r(ispin), my_rho_r(ispin), xc_rho_smooth_id)
+                  END IF
                END IF
 
                IF (gradient_f) THEN ! calculate the grad of rho
@@ -778,7 +795,7 @@ CONTAINS
                   IF (needs%rho) THEN
                      rho_set%rho => my_rho_r(1)%array
                      NULLIFY (my_rho_r(1)%array)
-                     rho_set%owns%rho = .TRUE.
+                     rho_set%owns%rho = (.NOT. borrow)
                      rho_set%has%rho = .TRUE.
                   END IF
                   IF (needs%norm_drho) THEN
@@ -894,23 +911,20 @@ CONTAINS
                   rho_set%owns%rho_spin_1_3 = .TRUE.
                   rho_set%has%rho_spin_1_3 = .TRUE.
                END IF
-               IF (needs%norm_drho) THEN
-
-                  CALL pw_pool%create_cr3d(rho_set%norm_drho)
-!$OMP           PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)
-                  DO k = rho_set%local_bounds(1, 3), rho_set%local_bounds(2, 3)
-                     DO j = rho_set%local_bounds(1, 2), rho_set%local_bounds(2, 2)
-                        DO i = rho_set%local_bounds(1, 1), rho_set%local_bounds(2, 1)
-                           rho_set%norm_drho(i, j, k) = SQRT( &
-                                                        (drho_r(1, 1)%array(i, j, k) + drho_r(1, 2)%array(i, j, k))**2 + &
-                                                        (drho_r(2, 1)%array(i, j, k) + drho_r(2, 2)%array(i, j, k))**2 + &
-                                                        (drho_r(3, 1)%array(i, j, k) + drho_r(3, 2)%array(i, j, k))**2)
-                        END DO
-                     END DO
-                  END DO
-
-                  rho_set%owns%norm_drho = .TRUE.
-                  rho_set%has%norm_drho = .TRUE.
+               IF (needs%norm_drho .OR. needs%norm_drho_spin) THEN
+                  IF (needs%norm_drho) THEN
+                     CALL pw_pool%create_cr3d(rho_set%norm_drho)
+                     rho_set%owns%norm_drho = .TRUE.
+                     rho_set%has%norm_drho = .TRUE.
+                  END IF
+                  IF (needs%norm_drho_spin) THEN
+                     CALL pw_pool%create_cr3d(rho_set%norm_drhoa)
+                     CALL pw_pool%create_cr3d(rho_set%norm_drhob)
+                     rho_set%owns%norm_drho_spin = .TRUE.
+                     rho_set%has%norm_drho_spin = .TRUE.
+                  END IF
+                  CALL compute_uks_norm_drho(rho_set%local_bounds, drho_r(:, 1), drho_r(:, 2), &
+                                             rho_set%norm_drho, rho_set%norm_drhoa, rho_set%norm_drhob)
                END IF
                IF (needs%rho_spin) THEN
 
@@ -920,40 +934,8 @@ CONTAINS
                   rho_set%rhob => my_rho_r(2)%array
                   NULLIFY (my_rho_r(2)%array)
 
-                  rho_set%owns%rho_spin = .TRUE.
+                  rho_set%owns%rho_spin = (.NOT. borrow)
                   rho_set%has%rho_spin = .TRUE.
-               END IF
-               IF (needs%norm_drho_spin) THEN
-
-                  CALL pw_pool%create_cr3d(rho_set%norm_drhoa)
-!$OMP           PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)
-                  DO k = rho_set%local_bounds(1, 3), rho_set%local_bounds(2, 3)
-                     DO j = rho_set%local_bounds(1, 2), rho_set%local_bounds(2, 2)
-                        DO i = rho_set%local_bounds(1, 1), rho_set%local_bounds(2, 1)
-                           rho_set%norm_drhoa(i, j, k) = SQRT( &
-                                                         drho_r(1, 1)%array(i, j, k)**2 + &
-                                                         drho_r(2, 1)%array(i, j, k)**2 + &
-                                                         drho_r(3, 1)%array(i, j, k)**2)
-                        END DO
-                     END DO
-                  END DO
-
-                  CALL pw_pool%create_cr3d(rho_set%norm_drhob)
-                  rho_set%owns%norm_drho_spin = .TRUE.
-!$OMP           PARALLEL DO DEFAULT(NONE) PRIVATE(i,j,k) SHARED(rho_set,drho_r)
-                  DO k = rho_set%local_bounds(1, 3), rho_set%local_bounds(2, 3)
-                     DO j = rho_set%local_bounds(1, 2), rho_set%local_bounds(2, 2)
-                        DO i = rho_set%local_bounds(1, 1), rho_set%local_bounds(2, 1)
-                           rho_set%norm_drhob(i, j, k) = SQRT( &
-                                                         drho_r(1, 2)%array(i, j, k)**2 + &
-                                                         drho_r(2, 2)%array(i, j, k)**2 + &
-                                                         drho_r(3, 2)%array(i, j, k)**2)
-                        END DO
-                     END DO
-                  END DO
-
-                  rho_set%owns%norm_drho_spin = .TRUE.
-                  rho_set%has%norm_drho_spin = .TRUE.
                END IF
                IF (needs%laplace_rho_spin) THEN
                   rho_set%laplace_rhoa => laplace_rho_r(1)%array
@@ -986,7 +968,7 @@ CONTAINS
                END DO
             END DO
             DO ispin = 1, nspins
-               CALL pw_pool%give_back_pw(my_rho_r(ispin))
+               IF (.NOT. borrow) CALL pw_pool%give_back_pw(my_rho_r(ispin))
             END DO
 
             ! tau part
@@ -1011,6 +993,86 @@ CONTAINS
             CPASSERT(xc_rho_cflags_equal(rho_set%has, needs))
 
          END SUBROUTINE xc_rho_set_update
+
+! **************************************************************************************************
+!> \brief Computes requested UKS gradient norms in a single OpenMP pass using 1D contiguous views.
+!> \param local_bounds local grid bounds
+!> \param drhoa_r alpha density gradient components
+!> \param drhob_r beta density gradient components
+!> \param norm_drho total density gradient norm (allocated only if requested)
+!> \param norm_drhoa alpha density gradient norm (allocated only if requested)
+!> \param norm_drhob beta density gradient norm (allocated only if requested)
+! **************************************************************************************************
+         SUBROUTINE compute_uks_norm_drho(local_bounds, drhoa_r, drhob_r, norm_drho, norm_drhoa, norm_drhob)
+            INTEGER, DIMENSION(2, 3), INTENT(IN)               :: local_bounds
+            TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(IN)     :: drhoa_r, drhob_r
+            REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+               POINTER                                         :: norm_drho, norm_drhoa, norm_drhob
+
+            INTEGER                                            :: i, npoints
+            LOGICAL                                            :: need_a, need_t
+            REAL(KIND=dp)                                      :: ax, ay, az, bx, by, bz
+            REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: gax, gay, gaz, gbx, gby, gbz, &
+                                                                  na, nb, nt
+
+            npoints = MAX(0, local_bounds(2, 1) - local_bounds(1, 1) + 1)* &
+                      MAX(0, local_bounds(2, 2) - local_bounds(1, 2) + 1)* &
+                      MAX(0, local_bounds(2, 3) - local_bounds(1, 3) + 1)
+            IF (npoints == 0) RETURN
+
+            need_t = ASSOCIATED(norm_drho)
+            need_a = ASSOCIATED(norm_drhoa)
+            CPASSERT(need_a .EQV. ASSOCIATED(norm_drhob))
+
+            gax(1:npoints) => drhoa_r(1)%array
+            gay(1:npoints) => drhoa_r(2)%array
+            gaz(1:npoints) => drhoa_r(3)%array
+            gbx(1:npoints) => drhob_r(1)%array
+            gby(1:npoints) => drhob_r(2)%array
+            gbz(1:npoints) => drhob_r(3)%array
+
+            IF (need_t .AND. need_a) THEN
+               nt(1:npoints) => norm_drho
+               na(1:npoints) => norm_drhoa
+               nb(1:npoints) => norm_drhob
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             SHARED(npoints,gax,gay,gaz,gbx,gby,gbz,nt,na,nb) &
+!$OMP             PRIVATE(i,ax,ay,az,bx,by,bz) SCHEDULE(STATIC)
+               DO i = 1, npoints
+                  ax = gax(i)
+                  ay = gay(i)
+                  az = gaz(i)
+                  bx = gbx(i)
+                  by = gby(i)
+                  bz = gbz(i)
+                  nt(i) = SQRT((ax + bx)**2 + (ay + by)**2 + (az + bz)**2)
+                  na(i) = SQRT(ax**2 + ay**2 + az**2)
+                  nb(i) = SQRT(bx**2 + by**2 + bz**2)
+               END DO
+!$OMP END PARALLEL DO
+            ELSE IF (need_a) THEN
+               na(1:npoints) => norm_drhoa
+               nb(1:npoints) => norm_drhob
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             SHARED(npoints,gax,gay,gaz,gbx,gby,gbz,na,nb) &
+!$OMP             PRIVATE(i) SCHEDULE(STATIC)
+               DO i = 1, npoints
+                  na(i) = SQRT(gax(i)**2 + gay(i)**2 + gaz(i)**2)
+                  nb(i) = SQRT(gbx(i)**2 + gby(i)**2 + gbz(i)**2)
+               END DO
+!$OMP END PARALLEL DO
+            ELSE IF (need_t) THEN
+               nt(1:npoints) => norm_drho
+!$OMP PARALLEL DO DEFAULT(NONE) &
+!$OMP             SHARED(npoints,gax,gay,gaz,gbx,gby,gbz,nt) &
+!$OMP             PRIVATE(i) SCHEDULE(STATIC)
+               DO i = 1, npoints
+                  nt(i) = SQRT((gax(i) + gbx(i))**2 + (gay(i) + gby(i))**2 + (gaz(i) + gbz(i))**2)
+               END DO
+!$OMP END PARALLEL DO
+            END IF
+
+         END SUBROUTINE compute_uks_norm_drho
 
 ! **************************************************************************************************
 !> \brief Sets the density gradient of all spins to zero at grid points where the density nearly vanishes while the
