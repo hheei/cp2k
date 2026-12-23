@@ -1268,6 +1268,7 @@ CONTAINS
          IF (calculate_forces) THEN
             ! Getting nuclear force contribution from the core charge density
             IF ((poisson_env%parameters%solver == pw_poisson_implicit) .AND. &
+                poisson_env%parameters%has_dielectric .AND. &
                 (poisson_env%parameters%dielectric_params%dielec_core_correction)) THEN
                BLOCK
                   TYPE(pw_r3d_rs_type) :: v_minus_veps
