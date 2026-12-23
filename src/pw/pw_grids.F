@@ -1110,7 +1110,8 @@ CONTAINS
             n = pw_grid%para%bo(2, 3, ipl, 3) - &
                 pw_grid%para%bo(1, 3, ipl, 3) + 1
             pw_grid%ngpts_cut_local = l*m*n
-            pw_grid%ngpts_local = pw_grid%ngpts_cut_local
+            ! points in real space (layout xyZ), not in the G-space layout Xyz
+            pw_grid%ngpts_local = PRODUCT(pw_grid%npts_local)
 
             pw_grid%para%yzq = 0
             ny = pw_grid%para%bo(2, 2, ipl, 3) - &
