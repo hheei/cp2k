@@ -47,37 +47,18 @@ MODULE qs_cdft_types
 !> \param cutoffs         element specific cutoffs
 !> \param cutoffs_tmp     same as cutoffs but a temporary read during parsing of this type
 !> \param eps_cavity      threshold used screen small values of the Gaussian cavity density
-!> \param in_memory       logical which determines if the gradients of the Becke potential should be
 !> \param print_cavity    logical to print the Gaussian confinement cavity
 !> \param radii           permanent copy of radii_tmp
 !> \param radii_tmp       temporary list of element specific atomic radii used to adjust the Becke cells
 !> \param rcavity         an optional global radius parameter used to define the Gaussian confinement cavity
 !> \param rglobal         global cutoff to use for building the constraint
-!>                        computed simultaneously with the potential instead of separately
-!> \param should_skip     logical which determines is grid points should be skipped if all constraint
-!>                        atoms are found to reside beyond the cutoff distance from it
 !> \param use_bohr        decides whether to use angstrom or bohr units for the confinement cavity radius
 ! **************************************************************************************************
-   ! Utility vector container for building becke constraint
-   TYPE becke_vector_buffer
-      LOGICAL                              :: store_vectors = .FALSE.
-      REAL(KIND=dp), ALLOCATABLE, &
-         DIMENSION(:)                      :: distances
-      REAL(KIND=dp), ALLOCATABLE, &
-         DIMENSION(:, :)                   :: distance_vecs, &
-                                              position_vecs, &
-                                              R12
-      REAL(KIND=dp), ALLOCATABLE, &
-         DIMENSION(:, :, :)                :: pair_dist_vecs
-   END TYPE becke_vector_buffer
-
    TYPE becke_constraint_type
       INTEGER                              :: cavity_shape = -1, cutoff_type = -1, &
                                               confine_bounds(2) = -1
-      LOGICAL                              :: in_memory = .FALSE., &
-                                              adjust = .FALSE., cavity_confine = .FALSE., &
-                                              should_skip = .FALSE., print_cavity = .FALSE., &
-                                              use_bohr = .FALSE.
+      LOGICAL                              :: adjust = .FALSE., cavity_confine = .FALSE., &
+                                              print_cavity = .FALSE., use_bohr = .FALSE.
       REAL(KIND=dp)                        :: rglobal = -1.0_dp, &
                                               rcavity = -1.0_dp, eps_cavity = -1.0_dp
       REAL(KIND=dp), DIMENSION(:), POINTER :: cutoffs => NULL(), cutoffs_tmp => NULL(), &
@@ -86,7 +67,6 @@ MODULE qs_cdft_types
          DIMENSION(:, :)                   :: aij => NULL()
       REAL(KIND=dp), POINTER, &
          DIMENSION(:, :, :)                :: cavity_mat => NULL()
-      TYPE(becke_vector_buffer)            :: vector_buffer = becke_vector_buffer()
       TYPE(hirshfeld_type), POINTER        :: cavity_env => NULL()
       TYPE(pw_r3d_rs_type)                      :: cavity = pw_r3d_rs_type()
    END TYPE becke_constraint_type
@@ -184,18 +164,8 @@ MODULE qs_cdft_types
       INTEGER                              :: constraint_type = -1
       ! Is the constraint fragment based
       LOGICAL                              :: is_fragment_constraint = .FALSE.
-      ! Temporary array holding a component of the weight function gradient that only includes
-      ! terms defined on constraint atoms
-      REAL(KIND=dp), ALLOCATABLE, &
-         DIMENSION(:, :)                   :: d_sum_const_dR
       ! Coefficients that determine how to sum up the atoms to form the constraint
       REAL(KIND=dp), POINTER, DIMENSION(:) :: coeff => NULL()
-      ! Result of integration dw/dR * rho_r dr where dw/dR is the weight function gradient
-      REAL(KIND=dp), POINTER, &
-         DIMENSION(:, :)                   :: integrated => NULL()
-      ! Atomic gradients of the weight function at every grid point
-      REAL(KIND=dp), POINTER, &
-         DIMENSION(:, :, :, :)             :: gradients => NULL()
       ! The weight function of this constraint group
       TYPE(pw_r3d_rs_type), POINTER                      :: weight => NULL()
    END TYPE cdft_group_type
@@ -269,16 +239,13 @@ CONTAINS
       becke_control%adjust = .FALSE.
       becke_control%cutoff_type = becke_cutoff_global
       becke_control%cavity_confine = .FALSE.
-      becke_control%should_skip = .FALSE.
       becke_control%print_cavity = .FALSE.
-      becke_control%in_memory = .FALSE.
       becke_control%use_bohr = .FALSE.
       becke_control%confine_bounds = 0
       becke_control%rcavity = 3.0_dp
       becke_control%rglobal = 6.0_dp
       becke_control%eps_cavity = 1.0e-6_dp
       becke_control%cavity_shape = radius_single
-      becke_control%vector_buffer%store_vectors = .TRUE.
       NULLIFY (becke_control%aij)
       NULLIFY (becke_control%cavity_mat)
       NULLIFY (becke_control%cavity_env)
@@ -297,23 +264,6 @@ CONTAINS
    SUBROUTINE becke_control_release(becke_control)
       TYPE(becke_constraint_type), INTENT(INOUT)         :: becke_control
 
-      IF (becke_control%vector_buffer%store_vectors) THEN
-         IF (ALLOCATED(becke_control%vector_buffer%distances)) THEN
-            DEALLOCATE (becke_control%vector_buffer%distances)
-         END IF
-         IF (ALLOCATED(becke_control%vector_buffer%distance_vecs)) THEN
-            DEALLOCATE (becke_control%vector_buffer%distance_vecs)
-         END IF
-         IF (ALLOCATED(becke_control%vector_buffer%position_vecs)) THEN
-            DEALLOCATE (becke_control%vector_buffer%position_vecs)
-         END IF
-         IF (ALLOCATED(becke_control%vector_buffer%R12)) THEN
-            DEALLOCATE (becke_control%vector_buffer%R12)
-         END IF
-         IF (ALLOCATED(becke_control%vector_buffer%pair_dist_vecs)) THEN
-            DEALLOCATE (becke_control%vector_buffer%pair_dist_vecs)
-         END IF
-      END IF
       IF (ASSOCIATED(becke_control%cutoffs)) THEN
          DEALLOCATE (becke_control%cutoffs)
       END IF
@@ -461,15 +411,6 @@ CONTAINS
             END IF
             IF (ASSOCIATED(cdft_control%group(i)%coeff)) THEN
                DEALLOCATE (cdft_control%group(i)%coeff)
-            END IF
-            IF (ALLOCATED(cdft_control%group(i)%d_sum_const_dR)) THEN
-               DEALLOCATE (cdft_control%group(i)%d_sum_const_dR)
-            END IF
-            IF (ASSOCIATED(cdft_control%group(i)%gradients)) THEN
-               DEALLOCATE (cdft_control%group(i)%gradients)
-            END IF
-            IF (ASSOCIATED(cdft_control%group(i)%integrated)) THEN
-               DEALLOCATE (cdft_control%group(i)%integrated)
             END IF
          END DO
          DEALLOCATE (cdft_control%group)

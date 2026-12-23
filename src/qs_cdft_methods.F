@@ -14,8 +14,7 @@
 MODULE qs_cdft_methods
    USE atomic_kind_types,               ONLY: atomic_kind_type,&
                                               get_atomic_kind_set
-   USE cell_types,                      ONLY: cell_type,&
-                                              pbc
+   USE cell_types,                      ONLY: cell_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_files,                        ONLY: close_file,&
                                               open_file
@@ -50,11 +49,20 @@ MODULE qs_cdft_methods
                                               pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_r3d_rs_type
+   USE qs_cdft_becke,                   ONLY: becke_partition_create,&
+                                              becke_partition_type,&
+                                              becke_strip_cells,&
+                                              becke_strip_create,&
+                                              becke_strip_gradient,&
+                                              becke_strip_type,&
+                                              becke_strip_weight,&
+                                              nstrip
    USE qs_cdft_types,                   ONLY: becke_constraint_type,&
                                               cdft_control_type,&
                                               cdft_group_type,&
                                               hirshfeld_constraint_type
    USE qs_cdft_utils,                   ONLY: becke_constraint_init,&
+                                              becke_setup,&
                                               cdft_constraint_print,&
                                               cdft_print_hirshfeld_density,&
                                               hirshfeld_constraint_init
@@ -107,7 +115,7 @@ CONTAINS
          IF (calc_pot) THEN
             ! Initialize the Becke constraint environment
             CALL becke_constraint_init(qs_env)
-            ! Calculate the Becke weight function and possibly the gradients
+            ! Calculate the Becke weight function
             CALL becke_constraint_low(qs_env)
          END IF
          ! Integrate the smooth density contribution. GAPW one-center terms are added
@@ -120,442 +128,62 @@ CONTAINS
    END SUBROUTINE becke_constraint
 
 ! **************************************************************************************************
-!> \brief Low level routine to build a Becke weight function and its gradients
+!> \brief Calculates the Becke weight functions and the weight functions of single atoms
 !> \param qs_env the qs_env where to build the constraint
-!> \param just_gradients optional logical which determines if only the gradients should be calculated
 !> \par   History
 !>        Created 03.2017 [Nico Holmberg]
 ! **************************************************************************************************
-   SUBROUTINE becke_constraint_low(qs_env, just_gradients)
+   SUBROUTINE becke_constraint_low(qs_env)
       TYPE(qs_environment_type), POINTER                 :: qs_env
-      LOGICAL, OPTIONAL                                  :: just_gradients
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'becke_constraint_low'
-      REAL(KIND=dp), PARAMETER :: eps_sum_cell_f_all = 1.0E-06_dp
 
-      INTEGER                                            :: handle, i, iatom, igroup, ip, j, jatom, &
-                                                            jp, k, natom, np(3), nskipped
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: catom
-      INTEGER, DIMENSION(2, 3)                           :: bo, bo_conf, bounds
-      LOGICAL                                            :: in_memory, my_just_gradients
-      LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_constraint, skip_me
-      LOGICAL, ALLOCATABLE, DIMENSION(:, :)              :: atom_in_group
-      REAL(KIND=dp)                                      :: dist1, dist2, dmyexp, dvol, eps_cavity, &
-                                                            my1, my1_homo, myexp, sum_cell_f_all, &
-                                                            th, tmp_const
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: cell_functions, ds_dR_i, ds_dR_j, &
-                                                            sum_cell_f_group
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: d_sum_Pm_dR, dP_i_dRi
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: dP_i_dRj
-      REAL(KIND=dp), DIMENSION(3)                        :: dist_vec, dmy_dR_i, dmy_dR_j, dr1_r2, &
-                                                            dr_i_dR, dr_ij_dR, dr_j_dR, grid_p, &
-                                                            k_c, p_shift, r, r1, rk, rkj
-      REAL(KIND=dp), DIMENSION(3, 3)                     :: dh
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: cutoffs
+      INTEGER                                            :: handle, i, iatom, igroup, j, k, n
+      INTEGER, DIMENSION(2, 3)                           :: bo
+      REAL(KIND=dp), DIMENSION(nstrip)                   :: weight
       TYPE(becke_constraint_type), POINTER               :: becke_control
+      TYPE(becke_partition_type)                         :: becke
+      TYPE(becke_strip_type)                             :: strip
       TYPE(cdft_control_type), POINTER                   :: cdft_control
-      TYPE(cdft_group_type), DIMENSION(:), POINTER       :: group
       TYPE(cell_type), POINTER                           :: cell
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
-      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: charge
 
-      NULLIFY (cutoffs, cell, dft_control, particle_set, group, charge, cdft_control)
       CALL timeset(routineN, handle)
-      ! Get simulation environment
-      CALL get_qs_env(qs_env, &
-                      cell=cell, &
-                      particle_set=particle_set, &
-                      natom=natom, &
-                      dft_control=dft_control)
+      CALL get_qs_env(qs_env, cell=cell, dft_control=dft_control, particle_set=particle_set)
       cdft_control => dft_control%qs_control%cdft_control
       becke_control => cdft_control%becke_control
-      group => cdft_control%group
-      cutoffs => becke_control%cutoffs
-      IF (cdft_control%atomic_charges) THEN
-         charge => cdft_control%charge
-      END IF
-      in_memory = .FALSE.
-      IF (cdft_control%save_pot) THEN
-         in_memory = becke_control%in_memory
-      END IF
-      eps_cavity = becke_control%eps_cavity
-      ! Decide if only gradients need to be calculated
-      my_just_gradients = .FALSE.
-      IF (PRESENT(just_gradients)) my_just_gradients = just_gradients
-      IF (my_just_gradients) THEN
-         in_memory = .TRUE.
-         !  Pairwise distances need to be recalculated
-         IF (becke_control%vector_buffer%store_vectors) THEN
-            ALLOCATE (becke_control%vector_buffer%distances(natom))
-            ALLOCATE (becke_control%vector_buffer%distance_vecs(3, natom))
-            IF (in_memory) ALLOCATE (becke_control%vector_buffer%pair_dist_vecs(3, natom, natom))
-            ALLOCATE (becke_control%vector_buffer%position_vecs(3, natom))
-         END IF
-         ALLOCATE (becke_control%vector_buffer%R12(natom, natom))
-         np = group(1)%weight%pw_grid%npts
-         k_c = 0.5_dp*REAL(np, dp)
-         p_shift = MATMUL(group(1)%weight%pw_grid%dh, k_c)
-         DO iatom = 1, natom - 1
-            DO jatom = iatom + 1, natom
-               r = pbc(particle_set(iatom)%r, cell, positive_range=.TRUE.) - p_shift
-               r1 = pbc(particle_set(jatom)%r, cell, positive_range=.TRUE.) - p_shift
-               dist_vec = pbc(r1, r, cell)
-               IF (becke_control%vector_buffer%store_vectors) THEN
-                  becke_control%vector_buffer%position_vecs(:, iatom) = r(:)
-                  IF (iatom == 1 .AND. jatom == natom) becke_control%vector_buffer%position_vecs(:, jatom) = r1(:)
-                  IF (in_memory) THEN
-                     becke_control%vector_buffer%pair_dist_vecs(:, iatom, jatom) = dist_vec(:)
-                     becke_control%vector_buffer%pair_dist_vecs(:, jatom, iatom) = -dist_vec(:)
-                  END IF
-               END IF
-               becke_control%vector_buffer%R12(iatom, jatom) = NORM2(dist_vec)
-               becke_control%vector_buffer%R12(jatom, iatom) = becke_control%vector_buffer%R12(iatom, jatom)
-            END DO
-         END DO
-      END IF
-      ALLOCATE (catom(cdft_control%natoms))
-      IF (cdft_control%save_pot .OR. &
-          becke_control%cavity_confine .OR. &
-          becke_control%should_skip) THEN
-         ALLOCATE (is_constraint(natom))
-         is_constraint = .FALSE.
-      END IF
-      ! This boolean is needed to prevent calculation of atom pairs ji when the pair ij has
-      ! already been calculated (data for pair ji is set using symmetry)
-      ! With gradient precomputation, symmetry exploited for both weight function and gradients
-      ALLOCATE (skip_me(natom))
-      DO i = 1, cdft_control%natoms
-         catom(i) = cdft_control%atoms(i)
-         ! Notice that here is_constraint=.TRUE. also for dummy atoms to properly compute their Becke charges
-         ! A subsequent check (atom_in_group) ensures that the gradients of these dummy atoms are correct
-         IF (cdft_control%save_pot .OR. &
-             becke_control%cavity_confine .OR. &
-             becke_control%should_skip) THEN
-            is_constraint(catom(i)) = .TRUE.
-         END IF
-      END DO
-      bo = group(1)%weight%pw_grid%bounds_local
-      bounds = group(1)%weight%pw_grid%bounds
-      dvol = group(1)%weight%pw_grid%dvol
-      np = group(1)%weight%pw_grid%npts
-      dh = group(1)%weight%pw_grid%dh
-      k_c = 0.5_dp*REAL(np, dp)
-      p_shift = MATMUL(dh, k_c)
-      ! If requested, allocate storage for gradients
-      IF (in_memory) THEN
-         bo_conf = bo
-         ! With confinement active, we dont need to store gradients outside
-         ! the confinement bounds since they vanish for all particles
-         IF (becke_control%cavity_confine) THEN
-            bo_conf(1, 3) = becke_control%confine_bounds(1)
-            bo_conf(2, 3) = becke_control%confine_bounds(2)
-         END IF
-         ALLOCATE (atom_in_group(SIZE(group), natom))
-         atom_in_group = .FALSE.
-         DO igroup = 1, SIZE(group)
-            ALLOCATE (group(igroup)%gradients(3*natom, bo_conf(1, 1):bo_conf(2, 1), &
-                                              bo_conf(1, 2):bo_conf(2, 2), &
-                                              bo_conf(1, 3):bo_conf(2, 3)))
-            group(igroup)%gradients = 0.0_dp
-            ALLOCATE (group(igroup)%d_sum_const_dR(3, natom))
-            group(igroup)%d_sum_const_dR = 0.0_dp
-            DO ip = 1, SIZE(group(igroup)%atoms)
-               atom_in_group(igroup, group(igroup)%atoms(ip)) = .TRUE.
-            END DO
-         END DO
-      END IF
-      ! Allocate remaining work
-      ALLOCATE (sum_cell_f_group(SIZE(group)))
-      ALLOCATE (cell_functions(natom))
-      IF (in_memory) THEN
-         ALLOCATE (ds_dR_j(3))
-         ALLOCATE (ds_dR_i(3))
-         ALLOCATE (d_sum_Pm_dR(3, natom))
-         ALLOCATE (dP_i_dRj(3, natom, natom))
-         ALLOCATE (dP_i_dRi(3, natom))
-         th = 1.0e-8_dp
-      END IF
-      ! Build constraint
-      DO k = bo(1, 1), bo(2, 1)
-         rk = (REAL(k - bounds(1, 1), dp) - k_c(1))*dh(:, 1)
-         DO j = bo(1, 2), bo(2, 2)
-            rkj = rk + (REAL(j - bounds(1, 2), dp) - k_c(2))*dh(:, 2)
-            DO i = bo(1, 3), bo(2, 3)
-               ! If the grid point is too far from all constraint atoms and cavity confinement is active,
-               ! we can skip this grid point as it does not contribute to the weight or gradients
-               IF (becke_control%cavity_confine) THEN
-                  IF (becke_control%cavity%array(k, j, i) < eps_cavity) CYCLE
-               END IF
-               grid_p = rkj + (REAL(i - bounds(1, 3), dp) - k_c(3))*dh(:, 3)
-               nskipped = 0
-               cell_functions = 1.0_dp
-               skip_me = .FALSE.
-               IF (becke_control%vector_buffer%store_vectors) becke_control%vector_buffer%distances = 0.0_dp
-               IF (in_memory) THEN
-                  d_sum_Pm_dR = 0.0_dp
-                  DO igroup = 1, SIZE(group)
-                     group(igroup)%d_sum_const_dR = 0.0_dp
-                  END DO
-                  dP_i_dRi = 0.0_dp
-               END IF
-               ! Iterate over all atoms in the system
-               DO iatom = 1, natom
-                  IF (skip_me(iatom)) THEN
-                     cell_functions(iatom) = 0.0_dp
-                     IF (becke_control%should_skip) THEN
-                        IF (is_constraint(iatom)) nskipped = nskipped + 1
-                        IF (nskipped == cdft_control%natoms) THEN
-                           IF (in_memory) THEN
-                              IF (becke_control%cavity_confine) THEN
-                                 becke_control%cavity%array(k, j, i) = 0.0_dp
-                              END IF
-                           END IF
-                           EXIT
-                        END IF
-                     END IF
-                     CYCLE
-                  END IF
-                  IF (becke_control%vector_buffer%store_vectors) THEN
-                     IF (becke_control%vector_buffer%distances(iatom) == 0.0_dp) THEN
-                        r = becke_control%vector_buffer%position_vecs(:, iatom)
-                        dist_vec = pbc(grid_p, r, cell)
-                        dist1 = NORM2(dist_vec)
-                        becke_control%vector_buffer%distance_vecs(:, iatom) = dist_vec
-                        becke_control%vector_buffer%distances(iatom) = dist1
-                     ELSE
-                        dist_vec = becke_control%vector_buffer%distance_vecs(:, iatom)
-                        dist1 = becke_control%vector_buffer%distances(iatom)
-                     END IF
-                  ELSE
-                     r = pbc(particle_set(iatom)%r, cell, positive_range=.TRUE.) - p_shift
-                     dist_vec = pbc(grid_p, r, cell)
-                     dist1 = NORM2(dist_vec)
-                  END IF
-                  IF (dist1 <= cutoffs(iatom)) THEN
-                     IF (in_memory) THEN
-                        IF (dist1 <= th) dist1 = th
-                        dr_i_dR(:) = dist_vec(:)/dist1
-                     END IF
-                     DO jatom = 1, natom
-                        IF (jatom /= iatom) THEN
-                           ! Using pairwise symmetry, execute block only for such j<i
-                           ! that have previously not been looped over
-                           ! Note that if skip_me(jatom) = .TRUE., this means that the outer
-                           ! loop over iatom skipped this index when iatom=jatom, but we still
-                           ! need to compute the pair for iatom>jatom
-                           IF (jatom < iatom) THEN
-                              IF (.NOT. skip_me(jatom)) CYCLE
-                           END IF
-                           IF (becke_control%vector_buffer%store_vectors) THEN
-                              IF (becke_control%vector_buffer%distances(jatom) == 0.0_dp) THEN
-                                 r1 = becke_control%vector_buffer%position_vecs(:, jatom)
-                                 dist_vec = pbc(grid_p, r1, cell)
-                                 dist2 = NORM2(dist_vec)
-                                 becke_control%vector_buffer%distance_vecs(:, jatom) = dist_vec
-                                 becke_control%vector_buffer%distances(jatom) = dist2
-                              ELSE
-                                 dist_vec = becke_control%vector_buffer%distance_vecs(:, jatom)
-                                 dist2 = becke_control%vector_buffer%distances(jatom)
-                              END IF
-                           ELSE
-                              r1 = pbc(particle_set(jatom)%r, cell, positive_range=.TRUE.) - p_shift
-                              dist_vec = pbc(grid_p, r1, cell)
-                              dist2 = NORM2(dist_vec)
-                           END IF
-                           IF (in_memory) THEN
-                              IF (becke_control%vector_buffer%store_vectors) THEN
-                                 dr1_r2 = becke_control%vector_buffer%pair_dist_vecs(:, iatom, jatom)
-                              ELSE
-                                 dr1_r2 = pbc(r1, r, cell)
-                              END IF
-                              IF (dist2 <= th) dist2 = th
-                              tmp_const = (becke_control%vector_buffer%R12(iatom, jatom)**3)
-                              dr_ij_dR(:) = dr1_r2(:)/tmp_const
-                              !derivative w.r.t. Rj
-                              dr_j_dR = dist_vec(:)/dist2
-                             dmy_dR_j(:) = -(dr_j_dR(:)/becke_control%vector_buffer%R12(iatom, jatom) - (dist1 - dist2)*dr_ij_dR(:))
-                              !derivative w.r.t. Ri
-                              dmy_dR_i(:) = dr_i_dR(:)/becke_control%vector_buffer%R12(iatom, jatom) - (dist1 - dist2)*dr_ij_dR(:)
-                           END IF
-                           ! myij
-                           my1 = (dist1 - dist2)/becke_control%vector_buffer%R12(iatom, jatom)
-                           IF (becke_control%adjust) THEN
-                              my1_homo = my1 ! Homonuclear quantity needed for gradient
-                              my1 = my1 + becke_control%aij(iatom, jatom)*(1.0_dp - my1**2)
-                           END IF
-                           ! f(myij)
-                           myexp = 1.5_dp*my1 - 0.5_dp*my1**3
-                           IF (in_memory) THEN
-                              dmyexp = 1.5_dp - 1.5_dp*my1**2
-                              tmp_const = (1.5_dp**2)*dmyexp*(1 - myexp**2)* &
-                                          (1.0_dp - ((1.5_dp*myexp - 0.5_dp*(myexp**3))**2))
-                              ! d s(myij)/d R_i
-                              ds_dR_i(:) = -0.5_dp*tmp_const*dmy_dR_i(:)
-                              ! d s(myij)/d R_j
-                              ds_dR_j(:) = -0.5_dp*tmp_const*dmy_dR_j(:)
-                              IF (becke_control%adjust) THEN
-                                 tmp_const = 1.0_dp - 2.0_dp*my1_homo* &
-                                             becke_control%aij(iatom, jatom)
-                                 ds_dR_i(:) = ds_dR_i(:)*tmp_const
-                                 ! tmp_const is same for both since aij=-aji and myij=-myji
-                                 ds_dR_j(:) = ds_dR_j(:)*tmp_const
-                              END IF
-                           END IF
-                           ! s(myij) = f[f(f{myij})]
-                           myexp = 1.5_dp*myexp - 0.5_dp*myexp**3
-                           myexp = 1.5_dp*myexp - 0.5_dp*myexp**3
-                           tmp_const = 0.5_dp*(1.0_dp - myexp)
-                           cell_functions(iatom) = cell_functions(iatom)*tmp_const
-                           IF (in_memory) THEN
-                              IF (ABS(tmp_const) <= th) tmp_const = tmp_const + th
-                              ! P_i independent part of dP_i/dR_i
-                              dP_i_dRi(:, iatom) = dP_i_dRi(:, iatom) + ds_dR_i(:)/tmp_const
-                              ! P_i independent part of dP_i/dR_j
-                              dP_i_dRj(:, iatom, jatom) = ds_dR_j(:)/tmp_const
-                           END IF
+      CALL becke_partition_create(becke, becke_control, cdft_control%atoms, particle_set, cell, &
+                                  cdft_control%group(1)%weight%pw_grid)
+      IF (becke_control%cavity_confine) becke%cavity => becke_control%cavity%array
+      bo(:, :) = becke%pw_grid%bounds_local
 
-                           IF (dist2 <= cutoffs(jatom)) THEN
-                              tmp_const = 0.5_dp*(1.0_dp + myexp) ! s(myji)
-                              cell_functions(jatom) = cell_functions(jatom)*tmp_const
-                              IF (in_memory) THEN
-                                 IF (ABS(tmp_const) <= th) tmp_const = tmp_const + th
-                                 ! P_j independent part of dP_j/dR_i
-                                 ! d s(myji)/d R_i = -d s(myij)/d R_i
-                                 dP_i_dRj(:, jatom, iatom) = -ds_dR_i(:)/tmp_const
-                                 ! P_j independent part of dP_j/dR_j
-                                 ! d s(myji)/d R_j = -d s(myij)/d R_j
-                                 dP_i_dRi(:, jatom) = dP_i_dRi(:, jatom) - ds_dR_j(:)/tmp_const
-                              END IF
-                           ELSE
-                              skip_me(jatom) = .TRUE.
-                           END IF
-                        END IF
-                     END DO ! jatom
-                     IF (in_memory) THEN
-                        ! Final value of dP_i_dRi
-                        dP_i_dRi(:, iatom) = cell_functions(iatom)*dP_i_dRi(:, iatom)
-                        ! Update relevant sums with value
-                        d_sum_Pm_dR(:, iatom) = d_sum_Pm_dR(:, iatom) + dP_i_dRi(:, iatom)
-                        IF (is_constraint(iatom)) THEN
-                           DO igroup = 1, SIZE(group)
-                              IF (.NOT. atom_in_group(igroup, iatom)) CYCLE
-                              DO jp = 1, SIZE(group(igroup)%atoms)
-                                 IF (iatom == group(igroup)%atoms(jp)) THEN
-                                    ip = jp
-                                    EXIT
-                                 END IF
-                              END DO
-                              group(igroup)%d_sum_const_dR(1:3, iatom) = group(igroup)%d_sum_const_dR(1:3, iatom) + &
-                                                                         group(igroup)%coeff(ip)*dP_i_dRi(:, iatom)
-                           END DO
-                        END IF
-                        DO jatom = 1, natom
-                           IF (jatom /= iatom) THEN
-                              ! Final value of dP_i_dRj
-                              dP_i_dRj(:, iatom, jatom) = cell_functions(iatom)*dP_i_dRj(:, iatom, jatom)
-                              ! Update where needed
-                              d_sum_Pm_dR(:, jatom) = d_sum_Pm_dR(:, jatom) + dP_i_dRj(:, iatom, jatom)
-                              IF (is_constraint(iatom)) THEN
-                                 DO igroup = 1, SIZE(group)
-                                    IF (.NOT. atom_in_group(igroup, iatom)) CYCLE
-                                    ip = -1
-                                    DO jp = 1, SIZE(group(igroup)%atoms)
-                                       IF (iatom == group(igroup)%atoms(jp)) THEN
-                                          ip = jp
-                                          EXIT
-                                       END IF
-                                    END DO
-                                    group(igroup)%d_sum_const_dR(1:3, jatom) = group(igroup)%d_sum_const_dR(1:3, jatom) + &
-                                                                               group(igroup)%coeff(ip)* &
-                                                                               dP_i_dRj(:, iatom, jatom)
-                                 END DO
-                              END IF
-                           END IF
-                        END DO
-                     END IF
-                  ELSE
-                     cell_functions(iatom) = 0.0_dp
-                     skip_me(iatom) = .TRUE.
-                     IF (becke_control%should_skip) THEN
-                        IF (is_constraint(iatom)) nskipped = nskipped + 1
-                        IF (nskipped == cdft_control%natoms) THEN
-                           IF (in_memory) THEN
-                              IF (becke_control%cavity_confine) THEN
-                                 becke_control%cavity%array(k, j, i) = 0.0_dp
-                              END IF
-                           END IF
-                           EXIT
-                        END IF
-                     END IF
-                  END IF
-               END DO !iatom
-               IF (nskipped == cdft_control%natoms) CYCLE
-               ! Sum up cell functions
-               sum_cell_f_group = 0.0_dp
-               DO igroup = 1, SIZE(group)
-                  DO ip = 1, SIZE(group(igroup)%atoms)
-                     sum_cell_f_group(igroup) = sum_cell_f_group(igroup) + group(igroup)%coeff(ip)* &
-                                                cell_functions(group(igroup)%atoms(ip))
-                  END DO
+!$OMP PARALLEL DEFAULT(NONE) SHARED(becke, bo, cdft_control) &
+!$OMP          PRIVATE(i, iatom, igroup, j, k, n, strip, weight)
+      CALL becke_strip_create(strip, becke)
+!$OMP DO COLLAPSE(2) SCHEDULE(DYNAMIC)
+      DO k = bo(1, 3), bo(2, 3)
+         DO j = bo(1, 2), bo(2, 2)
+            DO i = bo(1, 1), bo(2, 1), nstrip
+               n = MIN(nstrip, bo(2, 1) - i + 1)
+               CALL becke_strip_cells(strip, becke, [i, j, k], n)
+               IF (strip%empty) CYCLE
+               DO igroup = 1, SIZE(cdft_control%group)
+                  weight(:) = becke_strip_weight(strip, cdft_control%group(igroup)%atoms, &
+                                                 cdft_control%group(igroup)%coeff)
+                  cdft_control%group(igroup)%weight%array(i:i + n - 1, j, k) = weight(1:n)
                END DO
-               sum_cell_f_all = 0.0_dp
-               DO ip = 1, natom
-                  sum_cell_f_all = sum_cell_f_all + cell_functions(ip)
-               END DO
-               ! Gradients at (k,j,i)
-               IF (in_memory .AND. ABS(sum_cell_f_all) > eps_sum_cell_f_all) THEN
-                  DO igroup = 1, SIZE(group)
-                     DO iatom = 1, natom
-                        group(igroup)%gradients(3*(iatom - 1) + 1:3*(iatom - 1) + 3, k, j, i) = &
-                           group(igroup)%d_sum_const_dR(1:3, iatom)/sum_cell_f_all - sum_cell_f_group(igroup)* &
-                           d_sum_Pm_dR(1:3, iatom)/(sum_cell_f_all**2)
-                     END DO
+               IF (cdft_control%atomic_charges) THEN
+                  DO iatom = 1, cdft_control%natoms
+                     cdft_control%charge(iatom)%array(i:i + n - 1, j, k) = &
+                        strip%p(1:n, cdft_control%atoms(iatom))*strip%sum_inv(1:n)
                   END DO
-               END IF
-               ! Weight function(s) at (k,j,i)
-               IF (.NOT. my_just_gradients .AND. ABS(sum_cell_f_all) > eps_sum_cell_f_all) THEN
-                  DO igroup = 1, SIZE(group)
-                     group(igroup)%weight%array(k, j, i) = sum_cell_f_group(igroup)/sum_cell_f_all
-                  END DO
-                  IF (cdft_control%atomic_charges) THEN
-                     DO iatom = 1, cdft_control%natoms
-                        charge(iatom)%array(k, j, i) = cell_functions(catom(iatom))/sum_cell_f_all
-                     END DO
-                  END IF
                END IF
             END DO
          END DO
       END DO
-      ! Release storage
-      IF (in_memory) THEN
-         DEALLOCATE (ds_dR_j)
-         DEALLOCATE (ds_dR_i)
-         DEALLOCATE (d_sum_Pm_dR)
-         DEALLOCATE (dP_i_dRj)
-         DEALLOCATE (dP_i_dRi)
-         DO igroup = 1, SIZE(group)
-            DEALLOCATE (group(igroup)%d_sum_const_dR)
-         END DO
-         DEALLOCATE (atom_in_group)
-         IF (becke_control%vector_buffer%store_vectors) THEN
-            DEALLOCATE (becke_control%vector_buffer%pair_dist_vecs)
-         END IF
-      END IF
-      NULLIFY (cutoffs)
-      IF (ALLOCATED(is_constraint)) THEN
-         DEALLOCATE (is_constraint)
-      END IF
-      DEALLOCATE (catom)
-      DEALLOCATE (cell_functions)
-      DEALLOCATE (skip_me)
-      DEALLOCATE (sum_cell_f_group)
-      DEALLOCATE (becke_control%vector_buffer%R12)
-      IF (becke_control%vector_buffer%store_vectors) THEN
-         DEALLOCATE (becke_control%vector_buffer%distances)
-         DEALLOCATE (becke_control%vector_buffer%distance_vecs)
-         DEALLOCATE (becke_control%vector_buffer%position_vecs)
-      END IF
+!$OMP END DO
+!$OMP END PARALLEL
       CALL timestop(handle)
 
    END SUBROUTINE becke_constraint_low
@@ -870,7 +498,8 @@ CONTAINS
    END SUBROUTINE cdft_constraint_integrate
 
 ! **************************************************************************************************
-!> \brief Calculates atomic forces due to a Becke constraint
+!> \brief Calculates the forces due to a Becke constraint. The weights are functions of the cell
+!>        functions P_i of the atoms, w = SUM_i c_i*P_i/SUM_i P_i, so dw/dP_i = (c_i - w)/SUM_i P_i
 !> \param qs_env ...
 ! **************************************************************************************************
    SUBROUTINE becke_constraint_force(qs_env)
@@ -878,190 +507,90 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'becke_constraint_force'
 
-      INTEGER                                            :: handle, i, iatom, igroup, ikind, ispin, &
-                                                            j, k, natom, nvar
+      INTEGER                                            :: handle, i, iatom, igroup, ispin, j, k, &
+                                                            n, natom
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of
       INTEGER, DIMENSION(2, 3)                           :: bo
-      INTEGER, DIMENSION(3)                              :: lb, ub
-      REAL(KIND=dp)                                      :: dvol, eps_cavity, sign
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: strength
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: cutoffs
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: dcell, gradient
+      REAL(KIND=dp), DIMENSION(nstrip)                   :: rho_group, weight
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(becke_constraint_type), POINTER               :: becke_control
+      TYPE(becke_partition_type)                         :: becke
+      TYPE(becke_strip_type)                             :: strip
       TYPE(cdft_control_type), POINTER                   :: cdft_control
       TYPE(cdft_group_type), DIMENSION(:), POINTER       :: group
       TYPE(cell_type), POINTER                           :: cell
       TYPE(dft_control_type), POINTER                    :: dft_control
-      TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r
       TYPE(qs_force_type), DIMENSION(:), POINTER         :: force
       TYPE(qs_rho_type), POINTER                         :: rho
 
       CALL timeset(routineN, handle)
-      NULLIFY (atomic_kind_set, cell, para_env, dft_control, particle_set, &
-               rho, rho_r, force, cutoffs, becke_control, group)
-
-      CALL get_qs_env(qs_env, &
-                      atomic_kind_set=atomic_kind_set, &
-                      natom=natom, &
-                      particle_set=particle_set, &
-                      cell=cell, &
-                      rho=rho, &
-                      force=force, &
-                      dft_control=dft_control, &
-                      para_env=para_env)
+      CALL get_qs_env(qs_env, atomic_kind_set=atomic_kind_set, cell=cell, dft_control=dft_control, &
+                      force=force, natom=natom, particle_set=particle_set, rho=rho)
       CALL qs_rho_get(rho, rho_r=rho_r)
-
       cdft_control => dft_control%qs_control%cdft_control
       becke_control => cdft_control%becke_control
       group => cdft_control%group
-      nvar = SIZE(cdft_control%target)
-      ALLOCATE (strength(nvar))
-      strength(:) = cdft_control%strength(:)
-      cutoffs => cdft_control%becke_control%cutoffs
-      eps_cavity = cdft_control%becke_control%eps_cavity
-
-      CALL get_atomic_kind_set(atomic_kind_set=atomic_kind_set, &
-                               atom_of_kind=atom_of_kind, &
-                               kind_of=kind_of)
-      DO igroup = 1, SIZE(cdft_control%group)
-         ALLOCATE (cdft_control%group(igroup)%integrated(3, natom))
-         cdft_control%group(igroup)%integrated = 0.0_dp
-      END DO
-
-      lb(1:3) = rho_r(1)%pw_grid%bounds_local(1, 1:3)
-      ub(1:3) = rho_r(1)%pw_grid%bounds_local(2, 1:3)
-      bo = cdft_control%group(1)%weight%pw_grid%bounds_local
-      dvol = cdft_control%group(1)%weight%pw_grid%dvol
-      sign = 1.0_dp
-
-      IF (.NOT. cdft_control%becke_control%in_memory) THEN
-         CALL becke_constraint_low(qs_env, just_gradients=.TRUE.)
+      ! the weights may come from another force_eval
+      CALL becke_setup(becke_control, particle_set, atomic_kind_set)
+      CALL becke_partition_create(becke, becke_control, cdft_control%atoms, particle_set, cell, &
+                                  rho_r(1)%pw_grid)
+      bo(:, :) = becke%pw_grid%bounds_local
+      IF (ASSOCIATED(becke_control%cavity_mat)) THEN
+         becke%cavity => becke_control%cavity_mat
+         bo(:, 3) = [LBOUND(becke%cavity, 3), UBOUND(becke%cavity, 3)]
+      ELSE IF (becke_control%cavity_confine) THEN
+         becke%cavity => becke_control%cavity%array
       END IF
 
-      ! If no Becke Gaussian confinement
-      IF (.NOT. ASSOCIATED(becke_control%cavity_mat)) THEN
-         ! No external control
-         DO k = bo(1, 1), bo(2, 1)
-            DO j = bo(1, 2), bo(2, 2)
-               DO i = bo(1, 3), bo(2, 3)
-                  ! First check if this grid point should be skipped
-                  IF (cdft_control%becke_control%cavity_confine) THEN
-                     IF (cdft_control%becke_control%cavity%array(k, j, i) < eps_cavity) CYCLE
-                  END IF
-
-                  DO igroup = 1, SIZE(cdft_control%group)
-                     DO iatom = 1, natom
-                        DO ispin = 1, dft_control%nspins
-
-                           SELECT CASE (cdft_control%group(igroup)%constraint_type)
-                           CASE (cdft_charge_constraint)
-                              sign = 1.0_dp
-                           CASE (cdft_magnetization_constraint)
-                              IF (ispin == 1) THEN
-                                 sign = 1.0_dp
-                              ELSE
-                                 sign = -1.0_dp
-                              END IF
-                           CASE (cdft_alpha_constraint)
-                              sign = 1.0_dp
-                              IF (ispin == 2) CYCLE
-                           CASE (cdft_beta_constraint)
-                              sign = 1.0_dp
-                              IF (ispin == 1) CYCLE
-                           CASE DEFAULT
-                              CPABORT("Unknown constraint type.")
-                           END SELECT
-
-                           cdft_control%group(igroup)%integrated(:, iatom) = &
-                              cdft_control%group(igroup)%integrated(:, iatom) + sign* &
-                              cdft_control%group(igroup)%gradients(3*(iatom - 1) + 1:3*(iatom - 1) + 3, k, j, i) &
-                              *rho_r(ispin)%array(k, j, i) &
-                              *dvol
-
-                        END DO
-                     END DO
+      ALLOCATE (gradient(3, natom))
+      gradient = 0.0_dp
+!$OMP PARALLEL DEFAULT(NONE) REDUCTION(+:gradient) &
+!$OMP          SHARED(becke, bo, cdft_control, group, natom, rho_r) &
+!$OMP          PRIVATE(dcell, i, iatom, igroup, ispin, j, k, n, rho_group, strip, weight)
+      CALL becke_strip_create(strip, becke)
+      ALLOCATE (dcell(nstrip, natom))
+!$OMP DO COLLAPSE(2) SCHEDULE(DYNAMIC)
+      DO k = bo(1, 3), bo(2, 3)
+         DO j = bo(1, 2), bo(2, 2)
+            DO i = bo(1, 1), bo(2, 1), nstrip
+               n = MIN(nstrip, bo(2, 1) - i + 1)
+               CALL becke_strip_cells(strip, becke, [i, j, k], n)
+               IF (strip%empty) CYCLE
+               dcell = 0.0_dp
+               DO igroup = 1, SIZE(group)
+                  rho_group = 0.0_dp
+                  DO ispin = 1, SIZE(rho_r)
+                     rho_group(1:n) = rho_group(1:n) + rho_r(ispin)%array(i:i + n - 1, j, k)* &
+                                      cdft_spin_factor(group(igroup)%constraint_type, ispin)
+                  END DO
+                  rho_group(:) = rho_group*strip%sum_inv*cdft_control%strength(igroup)*becke%pw_grid%dvol
+                  weight(:) = becke_strip_weight(strip, group(igroup)%atoms, group(igroup)%coeff)
+                  DO iatom = 1, natom
+                     dcell(:, iatom) = dcell(:, iatom) - rho_group*weight
+                  END DO
+                  DO iatom = 1, SIZE(group(igroup)%atoms)
+                     ASSOCIATE (atom => group(igroup)%atoms(iatom))
+                        dcell(:, atom) = dcell(:, atom) + rho_group*group(igroup)%coeff(iatom)
+                     END ASSOCIATE
                   END DO
                END DO
+               CALL becke_strip_gradient(strip, becke, dcell, gradient)
             END DO
          END DO
-
-         ! If Becke Gaussian confinement
-      ELSE
-         DO k = LBOUND(cdft_control%becke_control%cavity_mat, 1), UBOUND(cdft_control%becke_control%cavity_mat, 1)
-            DO j = LBOUND(cdft_control%becke_control%cavity_mat, 2), UBOUND(cdft_control%becke_control%cavity_mat, 2)
-               DO i = LBOUND(cdft_control%becke_control%cavity_mat, 3), UBOUND(cdft_control%becke_control%cavity_mat, 3)
-
-                  ! First check if this grid point should be skipped
-                  IF (cdft_control%becke_control%cavity_mat(k, j, i) < eps_cavity) CYCLE
-
-                  DO igroup = 1, SIZE(group)
-                     DO iatom = 1, natom
-                        DO ispin = 1, dft_control%nspins
-                           SELECT CASE (group(igroup)%constraint_type)
-                           CASE (cdft_charge_constraint)
-                              sign = 1.0_dp
-                           CASE (cdft_magnetization_constraint)
-                              IF (ispin == 1) THEN
-                                 sign = 1.0_dp
-                              ELSE
-                                 sign = -1.0_dp
-                              END IF
-                           CASE (cdft_alpha_constraint)
-                              sign = 1.0_dp
-                              IF (ispin == 2) CYCLE
-                           CASE (cdft_beta_constraint)
-                              sign = 1.0_dp
-                              IF (ispin == 1) CYCLE
-                           CASE DEFAULT
-                              CPABORT("Unknown constraint type.")
-                           END SELECT
-
-                           ! Integrate gradient of weight function
-                           cdft_control%group(igroup)%integrated(:, iatom) = &
-                              cdft_control%group(igroup)%integrated(:, iatom) + sign* &
-                              cdft_control%group(igroup)%gradients(3*(iatom - 1) + 1:3*(iatom - 1) + 3, k, j, i) &
-                              *rho_r(ispin)%array(k, j, i) &
-                              *dvol
-
-                        END DO
-                     END DO
-                  END DO
-               END DO
-            END DO
-         END DO
-      END IF
-
-      IF (.NOT. cdft_control%transfer_pot) THEN
-         DO igroup = 1, SIZE(group)
-            DEALLOCATE (cdft_control%group(igroup)%gradients)
-         END DO
-      END IF
-
-      DO igroup = 1, SIZE(group)
-         CALL para_env%sum(group(igroup)%integrated)
       END DO
+!$OMP END DO
+!$OMP END PARALLEL
 
-      ! Update force only on master process. Otherwise force due to constraint becomes multiplied
-      ! by the number of processes when the final force%rho_elec is constructed in qs_force
-      ! by mp_summing [the final integrated(:,:) is distributed on all processors]
-      IF (para_env%is_source()) THEN
-         DO igroup = 1, SIZE(group)
-            DO iatom = 1, natom
-               ikind = kind_of(iatom)
-               i = atom_of_kind(iatom)
-               force(ikind)%rho_elec(:, i) = force(ikind)%rho_elec(:, i) + group(igroup)%integrated(:, iatom)*strength(igroup)
-            END DO
-         END DO
-      END IF
-
-      DEALLOCATE (strength)
-      DO igroup = 1, SIZE(group)
-         DEALLOCATE (group(igroup)%integrated)
+      ! The contributions of all processes are summed up in qs_force
+      CALL get_atomic_kind_set(atomic_kind_set, atom_of_kind=atom_of_kind, kind_of=kind_of)
+      DO iatom = 1, natom
+         ASSOCIATE (rho_elec => force(kind_of(iatom))%rho_elec(:, atom_of_kind(iatom)))
+            rho_elec(:) = rho_elec + gradient(:, iatom)
+         END ASSOCIATE
       END DO
-      NULLIFY (group)
-
       CALL timestop(handle)
 
    END SUBROUTINE becke_constraint_force

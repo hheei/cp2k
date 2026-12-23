@@ -341,8 +341,6 @@ but extensive testing is always necessary before starting production simulations
     CAVITY_CONFINE  TRUE
     CAVITY_SHAPE    VDW
     EPS_CAVITY      1.0E-7
-    IN_MEMORY       TRUE
-    SHOULD_SKIP     TRUE
 &END CDFT
 ```
 
@@ -711,25 +709,23 @@ section accepts some additional keywords, which have been described in the manua
 
 The keyword [NGROUPS](#CP2K_INPUT.FORCE_EVAL.MIXED.NGROUPS) is set to 1, which implies that the two
 CDFT states are treated sequentially utilizing the full set of $N$ MPI processes for the simulation.
-The CDFT weight function and its gradients are copied from state to state if the constraints
-definitions are identical in each CDFT state, because construction of these terms might be expensive
-in large systems.
+The CDFT weight function is copied from state to state if the constraints definitions are identical
+in each CDFT state.
 
 The keyword [NGROUPS](#CP2K_INPUT.FORCE_EVAL.MIXED.NGROUPS) could also be set to 2 or a larger value
 if using more than 2 CDFT states. In this case, each CDFT state is solved in parallel using
 $N/N_\mathrm{groups}$ processors. This will likely reduce the wall clock time of your simulation at
-the expense of more computing resources. However, you should note that the weight function and its
-gradients are computed separately for each state instead of copied from state to state (if
-possible). This can be costly for large solvated systems.
+the expense of more computing resources. However, you should note that the weight function is
+computed separately for each state instead of copied from state to state (if possible).
 
 A special run type is available for `NGROUPS 2` if the keyword
 [PARALLEL_BUILD](#CP2K_INPUT.FORCE_EVAL.MIXED.MIXED_CDFT.PARALLEL_BUILD) is activated. In this case,
-the CDFT weight function and gradients are first built in parallel on $N$ MPI processes, which are
-subsequently copied onto the two MPI processor groups of size $N/2$ which solve the CDFT states in
-parallel. This operating mode is limited to two CDFT states with one identically defined total
-charge density constraint. This operating mode is an advanced feature which might be useful for
-large scale MD simulations to save computational wallclock time at the expense of higher CPU core
-usage. The operating mode should only be used in conjuction with
+the CDFT weight function is first built in parallel on $N$ MPI processes and subsequently copied
+onto the two MPI processor groups of size $N/2$ which solve the CDFT states in parallel. This
+operating mode is limited to two CDFT states with one identically defined total charge density
+constraint. This operating mode is an advanced feature which might be useful for large scale MD
+simulations to save computational wallclock time at the expense of higher CPU core usage. The
+operating mode should only be used in conjuction with
 [dynamic load balancing](#CP2K_INPUT.FORCE_EVAL.MIXED.MIXED_CDFT.DLB) if possible, and will likely
 require tweaking the load balancing parameters.
 
