@@ -273,12 +273,6 @@ CONTAINS
          IF (input_settings%distribution_type == rsgrid_replicated) THEN
 
             n_slices = 1
-            IF (border_size > 0) THEN
-               CALL cp_abort(__LOCATION__, &
-                             "An explicit border size > 0 is not yet working for "// &
-                             "replicated realspace grids. Request DISTRIBUTION_TYPE "// &
-                             "distributed for RS_GRID explicitly.")
-            END IF
 
          ELSE
 
