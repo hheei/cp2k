@@ -1433,7 +1433,9 @@ CONTAINS
                                        #:if kind=="c3d" and kind2=="c1d"
                                           !..prepare input
                                           c_in => pw1%array
-                                          grays = z_zero
+                                          IF (.NOT. (pw1%pw_grid%para%ray_distribution .AND. &
+                                                     pw1%pw_grid%para%group%num_pe_cart(2) == 1 .AND. &
+                                                     .NOT. test)) grays = z_zero
                                           !..transform
                                           IF (pw1%pw_grid%para%ray_distribution) THEN
                                              CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
@@ -1457,7 +1459,7 @@ CONTAINS
 #endif
                                              IF (pw1%pw_grid%para%ray_distribution .AND. &
                                                  pw1%pw_grid%para%group%num_pe_cart(2) == 1) THEN
-                                                grays = z_zero
+                                                IF (test) grays = z_zero
                                                 CALL fft3d(FWFFT, n, pw1%array, grays, pw1%pw_grid%para%group, &
                                                            pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                            pw1%pw_grid%para%bo, debug=test)
