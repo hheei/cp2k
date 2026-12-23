@@ -703,6 +703,9 @@ CONTAINS
             WRITE (UNIT=iounit, FMT="(/,T2,A,T51,A30)") &
                "POISSON| Solver", "IMPLICIT (GENERALIZED)"
             boundary_condition = poisson_params%ps_implicit_params%boundary_condition
+            IF (poisson_params%ps_implicit_params%use_dct_z) THEN
+               boundary_condition = MERGE(NEUMANN_BC, MIXED_BC, boundary_condition == PERIODIC_BC)
+            END IF
             SELECT CASE (boundary_condition)
             CASE (PERIODIC_BC)
                WRITE (UNIT=iounit, FMT="(T2,A,T51,A30)") &

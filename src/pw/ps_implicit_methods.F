@@ -39,6 +39,7 @@ MODULE ps_implicit_methods
                                               NEUMANN_BC,&
                                               PERIODIC_BC,&
                                               ps_implicit_type
+   USE pw_dct_z,                        ONLY: pw_dct_z_inv_laplace
    USE pw_grid_types,                   ONLY: pw_grid_type
    USE pw_methods,                      ONLY: pw_axpy,&
                                               pw_copy,&
@@ -1603,6 +1604,11 @@ CONTAINS
       REAL(dp)                                           :: prefactor
       TYPE(pw_c1d_gs_type)                               :: pw_in_gs
       TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      IF (ASSOCIATED(green%dct_z)) THEN
+         CALL pw_dct_z_inv_laplace(green%dct_z, pw_in, pw_out)
+         RETURN
+      END IF
 
       CALL timeset(routineN, handle)
 

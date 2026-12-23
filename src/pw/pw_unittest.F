@@ -27,6 +27,9 @@ PROGRAM pw_unittest
    USE offload_api,                     ONLY: offload_get_device_count,&
                                               offload_set_chosen_device
    USE pw_copy_all,                     ONLY: pw_copy_match
+   USE pw_dct_z,                        ONLY: pw_dct_z_create,&
+                                              pw_dct_z_inv_laplace,&
+                                              pw_dct_z_type
    USE pw_grid_types,                   ONLY: FULLSPACE,&
                                               HALFSPACE,&
                                               pw_grid_type
@@ -70,6 +73,7 @@ PROGRAM pw_unittest
    max_error = 0.0_dp
    CALL check_real_fourier_aliases()
    CALL check_real_fft()
+   CALL check_dct_z()
    CALL check_pw_integral_and_poisson()
    CALL check_pw_products()
    CALL check_mt2d_kernel()
@@ -130,6 +134,81 @@ CONTAINS
 #endif
       CALL finalize_fft("")
    END SUBROUTINE check_real_fft
+
+! **************************************************************************************************
+!> \brief Solve the Poisson equation with Neumann boundaries in z for a sum of eigenfunctions.
+! **************************************************************************************************
+   SUBROUTINE check_dct_z()
+      INTEGER, DIMENSION(3, 4), PARAMETER :: &
+         sizes = RESHAPE([12, 10, 9, 15, 9, 8, 9, 25, 27, 16, 4, 5], [3, 4])
+
+      INTEGER                                            :: i, igrid, ix, iy, iz, mode(3), n(3), &
+                                                            status
+      REAL(dp)                                           :: cell(3, 3), error, g2, wave
+      TYPE(pw_dct_z_type)                                :: dct_z
+      TYPE(pw_grid_type), POINTER                        :: grid
+      TYPE(pw_r3d_rs_type)                               :: potential, reference, rho
+
+      CALL init_fft(FFT_LIBRARY_BACKEND_DEFAULT, alltoall=.FALSE., pool_limit=4, wisdom_file="", &
+                    plan_style=FFT_LIBRARY_FFTW_MODE_ESTIMATE, status=status)
+      IF (status /= 0) ERROR STOP "FFT library initialization failed"
+      cell = 0.0_dp
+      cell(1, 1) = 6.0_dp
+      cell(1, 2) = 1.5_dp
+      cell(2, 2) = 5.0_dp
+      cell(3, 3) = 7.0_dp
+      DO igrid = 1, SIZE(sizes, 2)
+         NULLIFY (grid)
+         CALL pw_grid_create(grid, para_env, cell, grid_span=FULLSPACE, npts=sizes(:, igrid), fft_usage=.TRUE.)
+         n(:) = grid%npts
+         CALL rho%create(grid)
+         CALL potential%create(grid)
+         CALL reference%create(grid)
+         ! the constant has to be ignored
+         rho%array = 0.5_dp
+         reference%array = 0.0_dp
+         DO i = 1, 6
+            SELECT CASE (i)
+            CASE (1)
+               mode = [0, 0, n(3) - 1]
+            CASE (2)
+               mode = [n(1)/2, 0, 0]
+            CASE (3)
+               mode = [0, -(n(2)/2), 1]
+            CASE (4)
+               mode = [1, -1, n(3)/2]
+            CASE (5)
+               mode = [2, (n(2) - 1)/2, (n(3) + 1)/2]
+            CASE (6)
+               mode = [n(1)/2, 0, n(3) - 1]
+            END SELECT
+            g2 = (2.0_dp*pi*mode(1)/cell(1, 1))**2 + (pi*mode(3)/cell(3, 3))**2 + &
+                 (2.0_dp*pi*(mode(2) - mode(1)*cell(1, 2)/cell(1, 1))/cell(2, 2))**2
+            DO iz = grid%bounds_local(1, 3), grid%bounds_local(2, 3)
+               DO iy = grid%bounds_local(1, 2), grid%bounds_local(2, 2)
+                  DO ix = grid%bounds_local(1, 1), grid%bounds_local(2, 1)
+                     wave = COS(2.0_dp*pi*(REAL(mode(1)*(ix - grid%bounds(1, 1)), dp)/n(1) + &
+                                           REAL(mode(2)*(iy - grid%bounds(1, 2)), dp)/n(2)) + 0.3_dp)* &
+                            COS(pi*mode(3)*(iz - grid%bounds(1, 3) + 0.5_dp)/n(3))/i
+                     rho%array(ix, iy, iz) = rho%array(ix, iy, iz) + wave
+                     reference%array(ix, iy, iz) = reference%array(ix, iy, iz) + wave/g2
+                  END DO
+               END DO
+            END DO
+         END DO
+         CALL pw_dct_z_create(dct_z, grid)
+         CALL pw_dct_z_inv_laplace(dct_z, rho, potential)
+         error = 0.0_dp
+         IF (SIZE(reference%array) > 0) error = MAXVAL(ABS(potential%array - reference%array))
+         CALL para_env%max(error)
+         IF (.NOT. error < 1.0E-11_dp) ERROR STOP "Neumann boundaries in z"
+         CALL reference%release()
+         CALL potential%release()
+         CALL rho%release()
+         CALL pw_grid_release(grid)
+      END DO
+      CALL finalize_fft("")
+   END SUBROUTINE check_dct_z
 
 #if (defined(__OFFLOAD_CUDA) || defined(__OFFLOAD_HIP)) && !defined(__NO_OFFLOAD_FFT)
 ! **************************************************************************************************
