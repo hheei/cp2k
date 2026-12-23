@@ -38,12 +38,14 @@ MODULE geo_opt
                                               default_fire2_method_id,&
                                               default_fire_method_id,&
                                               default_lbfgs_method_id,&
+                                              default_tric_method_id,&
                                               default_ts_method_id
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
                                               section_vals_type,&
                                               section_vals_val_get,&
                                               section_vals_val_set
    USE kinds,                           ONLY: dp
+   USE tric_optimizer,                  ONLY: geoopt_tric
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -202,6 +204,11 @@ CONTAINS
             CPABORT("FIRE and FIRE2 do not support DIMER optimization.")
          END IF
          CALL geoopt_fire(force_env, gopt_param, globenv, geo_section, gopt_env, x0)
+      CASE (default_tric_method_id)
+         IF (gopt_env%type_id == default_ts_method_id) THEN
+            CPABORT("TRIC does not support DIMER optimization.")
+         END IF
+         CALL geoopt_tric(force_env, gopt_param, globenv, geo_section, gopt_env, x0)
       CASE DEFAULT
          CPABORT("Invalid or not yet implemented method for optimization")
       END SELECT

@@ -487,6 +487,7 @@ list(
   "gemm_square_unittest"
   "memory_utilities_unittest"
   "cell_opt_utils_unittest"
+  "tric_unittest"
   "parallel_rng_types_unittest"
   "upf_inverse_unittest"
   "cp_cfm_diag_unittest"
@@ -579,6 +580,7 @@ add_executable(wannier90_projections_unittest wannier90_projections_unittest.F)
 add_executable(cell_types_unittest subsys/cell_types_unittest.F)
 add_executable(hfx_pair_list_methods_unittest hfx_pair_list_methods_unittest.F)
 add_executable(cell_opt_utils_unittest motion/cell_opt_utils_unittest.F)
+add_executable(tric_unittest motion/tric_unittest.F)
 add_executable(graph metadyn_tools/graph.F)
 add_executable(dumpdcd motion/dumpdcd.F)
 add_executable(xyz2dcd motion/xyz2dcd.F)
