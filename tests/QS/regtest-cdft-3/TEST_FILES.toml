@@ -18,8 +18,8 @@
 "HeH-mixed-cdft-4.inp"  = [{matcher = "M011", tol = 3e-13, ref = -2.432587831095995}]
 "HeH-mixed-cdft-5.inp"  = [{matcher = "M011", tol = 3e-13, ref = -2.432587831095995}]
 # MD tests
-"HeH-mixed-cdft-6.inp"  = [{matcher = "M011", tol = 2e-11, ref = -2.438344386048004}]
-"HeH-mixed-cdft-7.inp"  = [{matcher = "M011", tol = 2e-11, ref = -2.438344386048004}]
+"HeH-mixed-cdft-6.inp"  = [{matcher = "M011", tol = 2e-11, ref = -2.438344385942282}]
+"HeH-mixed-cdft-7.inp"  = [{matcher = "M011", tol = 2e-11, ref = -2.438344385942282}]
 # CDFT-CI
 "HeH-mixed-cdft-12.inp" = [{matcher = "M077", tol = 3e-12, ref = -2.98346079831154}]
 # Rerun some tests using serial mode (NGROUPS 1)
@@ -28,7 +28,7 @@
 # Energy/Force
 "HeH-mixed-cdft-9.inp"  = [{matcher = "M011", tol = 3e-13, ref = -2.432587831095995}]
 # MD
-"HeH-mixed-cdft-10.inp" = [{matcher = "M011", tol = 2e-12, ref = -2.438344386048001}]
+"HeH-mixed-cdft-10.inp" = [{matcher = "M011", tol = 2e-12, ref = -2.438344385942274}]
 # CDFT-CI
 "HeH-mixed-cdft-13.inp" = [{matcher = "M077", tol = 3e-12, ref = -2.98346079831154}]
 # Calculation with 3 CDFT states (prints out a couple of warnings because the last two are identical)
