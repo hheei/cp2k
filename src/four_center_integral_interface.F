@@ -582,6 +582,8 @@ CONTAINS
       IF (tmp_max_all >= eps_schwarz) THEN
          DO comp = 1, 12
             out_comp = 3*(permutation((comp - 1)/3 + 1) - 1) + MOD(comp - 1, 3) + 1
+            ! Omit original center D; forces4 reconstructs it by translational invariance.
+            IF (.NOT. use_virial .AND. out_comp > 9) CYCLE
             CALL contract_canonical(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
                                     nl_a, nl_b, nl_c, nl_d, work(1, comp), permutation, &
                                     angular_a, angular_b, angular_c, angular_d, &
