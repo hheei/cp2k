@@ -163,8 +163,8 @@ CONTAINS
                   my_adiabatic_rescale_factor, pmax_atom, pmax_blocks, pmax_entry, pmax_tmp, ra(3), rab2, &
                   rb(3), rc(3), rcd2, rd(3), spherical_estimate, spherical_estimate_virial, symm_fac, &
                   tmp_virial(3, 3)
-      REAL(dp), ALLOCATABLE, DIMENSION(:) :: ede_buffer1, ede_buffer2, ede_work, ede_work2, &
-                                          ede_work2_virial, ede_work_forces, ede_work_virial, pac_buf, pac_buf_beta, pac_buf_resp, &
+      REAL(dp), ALLOCATABLE, DIMENSION(:) :: ede_buffer1, ede_buffer2, ede_work, ede_work_forces, &
+                                             ede_work_virial, pac_buf, pac_buf_beta, pac_buf_resp, &
                                              pac_buf_resp_beta, pad_buf, pad_buf_beta, pad_buf_resp, pad_buf_resp_beta, pbc_buf, &
                                              pbc_buf_beta, pbc_buf_resp, pbc_buf_resp_beta, pbd_buf, pbd_buf_beta, pbd_buf_resp, &
                                              pbd_buf_resp_beta
@@ -333,7 +333,7 @@ CONTAINS
 !$OMP  buffer_start,cache_size,cartesian_estimate,cartesian_estimate_virial,&
 !$OMP  coeffs_kind_max0,compression_factor,counter,current_counter,&
 !$OMP  distribution_forces,do_dynamic_load_balancing,do_it,do_periodic,ede_buffer1,ede_buffer2,&
-!$OMP  ede_work,ede_work2,ede_work2_virial,ede_work_forces,ede_work_virial,eps_schwarz,eps_storage,estimate_to_store_int,&
+!$OMP  ede_work,ede_work_forces,ede_work_virial,eps_schwarz,eps_storage,estimate_to_store_int,&
 !$OMP  fac,forces_map,general_parameter,handle_bin,handle_getp,handle_load,&
 !$OMP  handle_main,hf_fraction,i_atom,iatom_end,iatom_start,ikind,integral_caches,integral_containers,&
 !$OMP  i_set_list_ij_start,i_set_list_ij_stop,i_set_list_kl_start,i_set_list_kl_stop,i_thread,iset,iw,j_atom,jatom_end,&
@@ -599,7 +599,6 @@ CONTAINS
       END IF
 
       ALLOCATE (ede_work(ncos_max**4*12))
-      ALLOCATE (ede_work2(ncos_max**4*12))
       ALLOCATE (ede_work_forces(ncos_max**4*12))
       ALLOCATE (ede_buffer1(ncos_max**4))
       ALLOCATE (ede_buffer2(ncos_max**4))
@@ -608,14 +607,12 @@ CONTAINS
          ALLOCATE (primitive_forces_virial(12*nsgf_max**4*3))
          primitive_forces_virial = 0.0_dp
          ALLOCATE (ede_work_virial(ncos_max**4*12*3))
-         ALLOCATE (ede_work2_virial(ncos_max**4*12*3))
          tmp_virial = 0.0_dp
       ELSE
          ! dummy allocation
          ALLOCATE (primitive_forces_virial(1))
          primitive_forces_virial = 0.0_dp
          ALLOCATE (ede_work_virial(1))
-         ALLOCATE (ede_work2_virial(1))
       END IF
 
       !! Start caluclating integrals of the form (ab|cd) or (ij|kl)
@@ -1219,9 +1216,9 @@ CONTAINS
                                         pgf_list_ij, pgf_list_kl, &
                                         basis_parameter(ikind)%contraction(:, iset), basis_parameter(jkind)%contraction(:, jset), &
                                         basis_parameter(kkind)%contraction(:, kset), basis_parameter(lkind)%contraction(:, lset), &
-                                        ede_work, ede_work2, ede_work_forces, &
+                                        ede_work, ede_work_forces, &
                                         ede_buffer1, ede_buffer2, &
-                                        nimages, do_periodic, use_virial, ede_work_virial, ede_work2_virial, &
+                                        nimages, do_periodic, use_virial, ede_work_virial, &
                                         primitive_forces_virial, &
                                         cartesian_estimate_virial)
 
@@ -1636,9 +1633,9 @@ CONTAINS
 
       DEALLOCATE (primitive_forces_virial)
 
-      DEALLOCATE (ede_work, ede_work2, ede_work_forces, ede_buffer1, ede_buffer2)
+      DEALLOCATE (ede_work, ede_work_forces, ede_buffer1, ede_buffer2)
 
-      DEALLOCATE (ede_work_virial, ede_work2_virial)
+      DEALLOCATE (ede_work_virial)
 
       DEALLOCATE (nimages)
 
