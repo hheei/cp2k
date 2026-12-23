@@ -21,6 +21,7 @@ MODULE pw_poisson_read_input
                                               use_perd_y,&
                                               use_perd_yz,&
                                               use_perd_z
+   USE dct,                             ONLY: neumannZ
    USE dirichlet_bc_types,              ONLY: xy_plane,&
                                               xz_plane,&
                                               yz_plane
@@ -29,6 +30,10 @@ MODULE pw_poisson_read_input
                                               section_vals_type,&
                                               section_vals_val_get
    USE kinds,                           ONLY: dp
+   USE ps_implicit_types,               ONLY: MIXED_BC,&
+                                              MIXED_PERIODIC_BC,&
+                                              NEUMANN_BC,&
+                                              PERIODIC_BC
    USE ps_wavelet_types,                ONLY: WAVELET0D,&
                                               WAVELET2D,&
                                               WAVELET3D
@@ -212,6 +217,13 @@ CONTAINS
       dielectric_section => section_vals_get_subs_vals(ps_implicit_section, "DIELECTRIC")
       CALL section_vals_get(dielectric_section, explicit=has_dielectric)
       params%has_dielectric = has_dielectric
+      ! in vacuum, Neumann boundaries in z need no extended grid
+      ASSOCIATE (ps => params%ps_implicit_params)
+         ps%use_dct_z = .NOT. has_dielectric .AND. ps%neumann_directions == neumannZ .AND. &
+                        (ps%boundary_condition == NEUMANN_BC .OR. ps%boundary_condition == MIXED_BC)
+         IF (ps%use_dct_z) ps%boundary_condition = MERGE(PERIODIC_BC, MIXED_PERIODIC_BC, &
+                                                         ps%boundary_condition == NEUMANN_BC)
+      END ASSOCIATE
       CALL dielectric_read_parameters(dielectric_section, params)
 
       ! parsing DIRICHLET_BC subsection
