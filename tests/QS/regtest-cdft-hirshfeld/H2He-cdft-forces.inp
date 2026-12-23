@@ -1,0 +1,91 @@
+! Forces of two constraint groups in a skewed cell
+&GLOBAL
+  PREFERRED_DIAG_LIBRARY SL
+  PRINT_LEVEL MEDIUM
+  PROJECT H2He-cdft-forces
+  RUN_TYPE ENERGY_FORCE
+&END GLOBAL
+
+&FORCE_EVAL
+  METHOD QS
+  &DFT
+    BASIS_SET_FILE_NAME BASIS_MOLOPT
+    CHARGE 1
+    LSD
+    POTENTIAL_FILE_NAME POTENTIAL
+    &MGRID
+      CUTOFF 100
+      NGRIDS 5
+    &END MGRID
+    &QS
+      EPS_DEFAULT 1.0E-12
+      METHOD GPW
+      &CDFT
+        STRENGTH 0.1 0.05
+        TARGET 1.0 0.0
+        TYPE_OF_CONSTRAINT HIRSHFELD
+        &ATOM_GROUP
+          ATOMS 1..3
+          COEFF 1 1 -1
+        &END ATOM_GROUP
+        &ATOM_GROUP
+          ATOMS 2
+          COEFF 1
+          CONSTRAINT_TYPE MAGNETIZATION
+        &END ATOM_GROUP
+        &HIRSHFELD_CONSTRAINT
+          SHAPE_FUNCTION DENSITY
+        &END HIRSHFELD_CONSTRAINT
+        &OUTER_SCF
+          MAX_SCF 0
+          OPTIMIZER BISECT
+          TYPE CDFT_CONSTRAINT
+        &END OUTER_SCF
+        &PROGRAM_RUN_INFO
+          COMMON_ITERATION_LEVELS 2
+          FILENAME ./H2He-cdft-forces
+        &END PROGRAM_RUN_INFO
+      &END CDFT
+    &END QS
+    &SCF
+      EPS_SCF 1.0E-7
+      SCF_GUESS ATOMIC
+      &OT
+        MINIMIZER CG
+        PRECONDITIONER FULL_ALL
+      &END OT
+      &OUTER_SCF
+        EPS_SCF 1.0E-7
+      &END OUTER_SCF
+    &END SCF
+    &XC
+      &XC_FUNCTIONAL PBE
+      &END XC_FUNCTIONAL
+    &END XC
+  &END DFT
+  &PRINT
+    &FORCES
+      NDIGITS 13
+    &END FORCES
+  &END PRINT
+  &SUBSYS
+    &CELL
+      A 6.0 0.0 0.0
+      B 1.2 6.0 0.0
+      C 0.6 -0.8 6.0
+    &END CELL
+    &COORD
+      H  3.0 3.0 2.2
+      H  3.3 3.1 3.1
+      He 2.8 2.7 4.0
+    &END COORD
+    &KIND H
+      BASIS_SET SZV-MOLOPT-SR-GTH
+      POTENTIAL GTH-PBE-q1
+    &END KIND
+    &KIND He
+      BASIS_SET SZV-MOLOPT-SR-GTH
+      POTENTIAL GTH-PBE-q2
+    &END KIND
+  &END SUBSYS
+&END FORCE_EVAL

@@ -19,3 +19,8 @@
   {matcher = "E_total", tol = 1e-11, ref = -3.691623836167},
   {matcher = "M071", tol = 1e-7, ref = 0.339053522995}
 ]
+# The Gaussians reach over the cell boundary
+"H2He-cdft-forces.inp" = [
+  {matcher = "QS_atom_1_force_z", tol = 1e-7, ref = -0.12391209889},
+  {matcher = "QS_atom_2_force_y", tol = 1e-7, ref = 0.03863832087}
+]

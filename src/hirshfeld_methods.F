@@ -68,7 +68,8 @@ MODULE hirshfeld_methods
 
    PUBLIC :: create_shape_function, comp_hirshfeld_charges, &
              comp_hirshfeld_i_charges, write_hirshfeld_charges, &
-             save_hirshfeld_charges
+             save_hirshfeld_charges, calculate_hirshfeld_normalization, &
+             promolecule_density, hirshfeld_integration, hfun_scale
 
 ! **************************************************************************************************
 !> \brief One term of the promolecule density
@@ -311,8 +312,7 @@ CONTAINS
       ! loop over spins
       DO is = 1, SIZE(rho_r)
          IF (rho_r_valid) THEN
-            CALL hfun_scale(rhonorm%array, rho_r(is)%array, &
-                            hirshfeld_env%fnorm%array)
+            CALL hfun_scale(rhonorm, rho_r(is), hirshfeld_env%fnorm, 1.0e-12_dp)
          ELSE
             CPABORT("We need rho in real space")
          END IF
@@ -321,41 +321,30 @@ CONTAINS
       CALL auxbas_pw_pool%give_back_pw(rhonorm)
 
    END SUBROUTINE comp_hirshfeld_charges
+
 ! **************************************************************************************************
 !> \brief Calculate fout = fun1/fun2
 !> \param fout ...
 !> \param fun1 ...
 !> \param fun2 ...
+!> \param small fout is zero where fun2 is not larger than this
 ! **************************************************************************************************
-   SUBROUTINE hfun_scale(fout, fun1, fun2)
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: fout
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: fun1, fun2
+   SUBROUTINE hfun_scale(fout, fun1, fun2, small)
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: fout
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: fun1, fun2
+      REAL(KIND=dp), INTENT(IN)                          :: small
 
-      REAL(KIND=dp), PARAMETER                           :: small = 1.0e-12_dp
+      INTEGER                                            :: k
 
-      INTEGER                                            :: i1, i2, i3, n1, n2, n3
-
-      n1 = SIZE(fout, 1)
-      n2 = SIZE(fout, 2)
-      n3 = SIZE(fout, 3)
-      CPASSERT(n1 == SIZE(fun1, 1))
-      CPASSERT(n2 == SIZE(fun1, 2))
-      CPASSERT(n3 == SIZE(fun1, 3))
-      CPASSERT(n1 == SIZE(fun2, 1))
-      CPASSERT(n2 == SIZE(fun2, 2))
-      CPASSERT(n3 == SIZE(fun2, 3))
-
-      DO i3 = 1, n3
-         DO i2 = 1, n2
-            DO i1 = 1, n1
-               IF (fun2(i1, i2, i3) > small) THEN
-                  fout(i1, i2, i3) = fun1(i1, i2, i3)/fun2(i1, i2, i3)
-               ELSE
-                  fout(i1, i2, i3) = 0.0_dp
-               END IF
-            END DO
-         END DO
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(fout, fun1, fun2, small)
+      DO k = LBOUND(fout%array, 3), UBOUND(fout%array, 3)
+         WHERE (fun2%array(:, :, k) > small)
+            fout%array(:, :, k) = fun1%array(:, :, k)/fun2%array(:, :, k)
+         ELSE WHERE
+            fout%array(:, :, k) = 0.0_dp
+         END WHERE
       END DO
+!$OMP END PARALLEL DO
 
    END SUBROUTINE hfun_scale
 
@@ -406,8 +395,7 @@ CONTAINS
          ! loop over spins
          DO is = 1, SIZE(rho_r)
             IF (rho_r_valid) THEN
-               CALL hfun_scale(rhonorm%array, rho_r(is)%array, &
-                               hirshfeld_env%fnorm%array)
+               CALL hfun_scale(rhonorm, rho_r(is), hirshfeld_env%fnorm, 1.0e-12_dp)
             ELSE
                CPABORT("We need rho in real space")
             END IF
@@ -441,32 +429,42 @@ CONTAINS
 !> \param qs_env ...
 !> \param hirshfeld_env shape functions and charges of the atoms
 !> \param gaussians ...
+!> \param eps the Gaussians are cut off at this value, EPS_RHO_RSPACE by default
+!> \param atoms use only these atoms
 ! **************************************************************************************************
-   SUBROUTINE promolecule_gaussians(qs_env, hirshfeld_env, gaussians)
+   SUBROUTINE promolecule_gaussians(qs_env, hirshfeld_env, gaussians, eps, atoms)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
       TYPE(gaussian_type), ALLOCATABLE, DIMENSION(:), &
          INTENT(OUT)                                     :: gaussians
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: eps
+      INTEGER, DIMENSION(:), INTENT(IN), OPTIONAL        :: atoms
 
       INTEGER                                            :: iatom, iex, ikind, n
-      REAL(KIND=dp)                                      :: coef, zeta
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: numexp
+      REAL(KIND=dp)                                      :: coef, my_eps, zeta
       TYPE(cell_type), POINTER                           :: cell
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
 
       CALL get_qs_env(qs_env=qs_env, cell=cell, dft_control=dft_control, particle_set=particle_set)
+      my_eps = dft_control%qs_control%eps_rho_rspace
+      IF (PRESENT(eps)) my_eps = eps
 
-      n = 0
+      ALLOCATE (numexp(SIZE(particle_set)))
       DO iatom = 1, SIZE(particle_set)
          CALL get_atomic_kind(particle_set(iatom)%atomic_kind, kind_number=ikind)
-         n = n + MAX(0, hirshfeld_env%kind_shape_fn(ikind)%numexp)
+         numexp(iatom) = MAX(0, hirshfeld_env%kind_shape_fn(ikind)%numexp)
+         IF (PRESENT(atoms)) THEN
+            IF (ALL(atoms /= iatom)) numexp(iatom) = 0
+         END IF
       END DO
-      ALLOCATE (gaussians(n))
+      ALLOCATE (gaussians(SUM(numexp)))
 
       n = 0
       DO iatom = 1, SIZE(particle_set)
          CALL get_atomic_kind(particle_set(iatom)%atomic_kind, kind_number=ikind)
-         DO iex = 1, hirshfeld_env%kind_shape_fn(ikind)%numexp
+         DO iex = 1, numexp(iatom)
             n = n + 1
             zeta = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
             coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)*hirshfeld_env%charges(iatom)
@@ -474,8 +472,7 @@ CONTAINS
             gaussians(n)%r(:) = pbc(particle_set(iatom)%r, cell)
             gaussians(n)%zeta = zeta
             gaussians(n)%coef = coef
-            gaussians(n)%radius = exp_radius(0, zeta, dft_control%qs_control%eps_rho_rspace, 1.0_dp, &
-                                             epsabs=0.01_dp, polycoef=[ABS(coef)])
+            gaussians(n)%radius = exp_radius(0, zeta, my_eps, 1.0_dp, epsabs=0.01_dp, polycoef=[ABS(coef)])
          END DO
       END DO
 
@@ -513,26 +510,84 @@ CONTAINS
    END SUBROUTINE pw_as_rs_grid
 
 ! **************************************************************************************************
-!> \brief Calculate the promolecule density
+!> \brief Calculate the density of all or some atoms in the promolecule
 !> \param qs_env ...
 !> \param hirshfeld_env ...
+!> \param density ...
+!> \param eps cutoff of the Gaussians
+!> \param atoms use only these atoms
+!> \param coeff factors for these atoms
 ! **************************************************************************************************
-   SUBROUTINE calculate_hirshfeld_normalization(qs_env, hirshfeld_env)
-
+   SUBROUTINE promolecule_density(qs_env, hirshfeld_env, density, eps, atoms, coeff)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: density
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: eps
+      INTEGER, DIMENSION(:), INTENT(IN), OPTIONAL        :: atoms
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN), OPTIONAL  :: coeff
 
-      CHARACTER(LEN=*), PARAMETER :: routineN = 'calculate_hirshfeld_normalization'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'promolecule_density'
 
       INTEGER                                            :: handle, i, iblock, nblock
       INTEGER, DIMENSION(2)                              :: planes
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: pab
       TYPE(gaussian_type), ALLOCATABLE, DIMENSION(:)     :: gaussians
+      TYPE(realspace_grid_desc_type), TARGET             :: desc
+      TYPE(realspace_grid_type)                          :: rs
+
+      CALL timeset(routineN, handle)
+
+      CALL promolecule_gaussians(qs_env, hirshfeld_env, gaussians, eps, atoms)
+      IF (PRESENT(atoms)) THEN
+         DO i = 1, SIZE(gaussians)
+            gaussians(i)%coef = gaussians(i)%coef*SUM(coeff, MASK=(atoms == gaussians(i)%atom))
+         END DO
+      END IF
+      CALL pw_zero(density)
+
+      ! each thread adds the Gaussians to planes of its own, a few blocks per thread balance the load
+      nblock = 1
+!$    nblock = MIN(4*omp_get_max_threads(), SIZE(density%array, 3))
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) SHARED(density, gaussians, nblock) &
+!$OMP             PRIVATE(desc, i, iblock, pab, planes, rs)
+      DO iblock = 0, nblock - 1
+         IF (SIZE(density%array) == 0) CYCLE
+         planes(:) = get_limit(SIZE(density%array, 3), nblock, iblock) + LBOUND(density%array, 3) - 1
+         CALL pw_as_rs_grid(density, planes, desc, rs)
+         ALLOCATE (pab(1, 1))
+         pab(1, 1) = 1.0_dp
+         DO i = 1, SIZE(gaussians)
+            CALL collocate_pgf_product(0, gaussians(i)%zeta, 0, 0, 0.0_dp, 0, gaussians(i)%r, &
+                                       [0.0_dp, 0.0_dp, 0.0_dp], gaussians(i)%coef, pab, 0, 0, rs, &
+                                       radius=gaussians(i)%radius, ga_gb_function=GRID_FUNC_AB, &
+                                       use_subpatch=.TRUE., subpatch_pattern=0)
+         END DO
+         DEALLOCATE (pab)
+      END DO
+!$OMP END PARALLEL DO
+
+      CALL timestop(handle)
+
+   END SUBROUTINE promolecule_density
+
+! **************************************************************************************************
+!> \brief Calculate the promolecule density and keep it as the normalization function
+!> \param qs_env ...
+!> \param hirshfeld_env ...
+!> \param eps cutoff of the Gaussians
+! **************************************************************************************************
+   SUBROUTINE calculate_hirshfeld_normalization(qs_env, hirshfeld_env, eps)
+
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: eps
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'calculate_hirshfeld_normalization'
+
+      INTEGER                                            :: handle
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
       TYPE(pw_r3d_rs_type), POINTER                      :: fnorm
-      TYPE(realspace_grid_desc_type), TARGET             :: desc
-      TYPE(realspace_grid_type)                          :: rs
 
       CALL timeset(routineN, handle)
 
@@ -549,29 +604,7 @@ CONTAINS
       CALL auxbas_pw_pool%create_pw(fnorm)
       CALL set_hirshfeld_info(hirshfeld_env, fnorm=fnorm)
 
-      CALL promolecule_gaussians(qs_env, hirshfeld_env, gaussians)
-      CALL pw_zero(fnorm)
-
-      ! each thread adds the Gaussians to planes of its own, a few blocks per thread balance the load
-      nblock = 1
-!$    nblock = MIN(4*omp_get_max_threads(), SIZE(fnorm%array, 3))
-!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) SHARED(fnorm, gaussians, nblock) &
-!$OMP             PRIVATE(desc, i, iblock, pab, planes, rs)
-      DO iblock = 0, nblock - 1
-         IF (SIZE(fnorm%array) == 0) CYCLE
-         planes(:) = get_limit(SIZE(fnorm%array, 3), nblock, iblock) + fnorm%pw_grid%bounds_local(1, 3) - 1
-         CALL pw_as_rs_grid(fnorm, planes, desc, rs)
-         ALLOCATE (pab(1, 1))
-         pab(1, 1) = 1.0_dp
-         DO i = 1, SIZE(gaussians)
-            CALL collocate_pgf_product(0, gaussians(i)%zeta, 0, 0, 0.0_dp, 0, gaussians(i)%r, &
-                                       [0.0_dp, 0.0_dp, 0.0_dp], gaussians(i)%coef, pab, 0, 0, rs, &
-                                       radius=gaussians(i)%radius, ga_gb_function=GRID_FUNC_AB, &
-                                       use_subpatch=.TRUE., subpatch_pattern=0)
-         END DO
-         DEALLOCATE (pab)
-      END DO
-!$OMP END PARALLEL DO
+      CALL promolecule_density(qs_env, hirshfeld_env, fnorm, eps)
 
       CALL timestop(handle)
 
@@ -585,8 +618,10 @@ CONTAINS
 !> \param fval integral for each atom
 !> \param fderiv its derivative with respect to the position of the atom is added here,
 !>        not summed over the processes
+!> \param eps cutoff of the Gaussians
+!> \param atoms use only these atoms, the integrals of the others are zero
 ! **************************************************************************************************
-   SUBROUTINE hirshfeld_integration(qs_env, hirshfeld_env, rfun, fval, fderiv)
+   SUBROUTINE hirshfeld_integration(qs_env, hirshfeld_env, rfun, fval, fderiv, eps, atoms)
 
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
@@ -594,6 +629,8 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:), INTENT(OUT)           :: fval
       REAL(KIND=dp), DIMENSION(:, :), INTENT(INOUT), &
          OPTIONAL                                        :: fderiv
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: eps
+      INTEGER, DIMENSION(:), INTENT(IN), OPTIONAL        :: atoms
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'hirshfeld_integration'
 
@@ -610,7 +647,7 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       CALL get_qs_env(qs_env=qs_env, para_env=para_env)
-      CALL promolecule_gaussians(qs_env, hirshfeld_env, gaussians)
+      CALL promolecule_gaussians(qs_env, hirshfeld_env, gaussians, eps, atoms)
 
       fval = 0.0_dp
       IF (SIZE(rfun%array) > 0) THEN

@@ -246,7 +246,7 @@ CONTAINS
             settings%si(4, iforce_eval) = SIZE(cdft_control%group)
             settings%si(5, iforce_eval) = cdft_control%type
             IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-               settings%si(6, iforce_eval) = cdft_control%hirshfeld_control%shape_function
+               settings%si(1, iforce_eval) = cdft_control%hirshfeld_control%shape_function
                settings%si(6, iforce_eval) = cdft_control%hirshfeld_control%gaussian_shape
             END IF
             ! Logicals
@@ -270,7 +270,9 @@ CONTAINS
                settings%sr(3, iforce_eval) = cdft_control%becke_control%eps_cavity
             END IF
             IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
+               settings%sr(1, iforce_eval) = cdft_control%hirshfeld_control%eps_cutoff
                settings%sr(2, iforce_eval) = cdft_control%hirshfeld_control%radius
+               settings%sr(3, iforce_eval) = cdft_control%hirshfeld_control%atomic_cutoff
             END IF
             settings%sr(4, iforce_eval) = dft_control%qs_control%eps_rho_rspace
             settings%sr(5, iforce_eval) = pw_env%cube_info(pw_env%auxbas_grid)%max_rad_ga
@@ -388,6 +390,12 @@ CONTAINS
             IF (settings%sr(i, 1) /= settings%sr(i, iforce_eval)) is_match = .FALSE.
          END DO
       END DO
+      IF (settings%si(5, 1) == outer_scf_hirshfeld_constraint) THEN
+         CALL force_env%para_env%sum(settings%radii)
+         DO iforce_eval = 2, nforce_eval
+            IF (ANY(settings%radii(:, 1) /= settings%radii(:, iforce_eval))) is_match = .FALSE.
+         END DO
+      END IF
       IF (.NOT. is_match) THEN
          CALL cp_abort(__LOCATION__, &
                        "Mismatch detected in the &CDFT settings of the CDFT force_evals.")
@@ -518,12 +526,6 @@ CONTAINS
                END IF
             ELSE IF (mixed_cdft%run_type == mixed_cdft_serial) THEN
                IF (iforce_eval == 1) CYCLE
-               DO igroup = 1, SIZE(cdft_control%group)
-                  IF (.NOT. dft_control%qs_control%gapw) THEN
-                     DEALLOCATE (cdft_control%group(igroup)%coeff)
-                     DEALLOCATE (cdft_control%group(igroup)%atoms)
-                  END IF
-               END DO
                IF (cdft_control%type == outer_scf_becke_constraint) THEN
                   IF (.NOT. cdft_control%atomic_charges) DEALLOCATE (cdft_control%atoms)
                   IF (cdft_control%becke_control%cavity_confine) THEN
