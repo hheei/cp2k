@@ -29,7 +29,8 @@ MODULE pw_poisson_methods
    USE ps_implicit_types,               ONLY: MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
-                                              PERIODIC_BC
+                                              PERIODIC_BC,&
+                                              ps_implicit_release
    USE ps_wavelet_methods,              ONLY: cp2k_distribution_to_z_slices,&
                                               ps_wavelet_create,&
                                               ps_wavelet_solve,&
@@ -119,6 +120,7 @@ CONTAINS
          CALL pw_green_release(poisson_env%green_fft, pw_pool=pw_pool)
          DEALLOCATE (poisson_env%green_fft)
       END IF
+      CALL ps_implicit_release(poisson_env%implicit_env, poisson_env%parameters%ps_implicit_params)
       poisson_env%rebuild = .TRUE.
 
    END SUBROUTINE pw_poisson_cleanup

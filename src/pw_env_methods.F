@@ -1166,6 +1166,10 @@ CONTAINS
       CASE (derivative_cd7)
          border_points = 3
       END SELECT
+      IF (ASSOCIATED(diel_rs_grid)) THEN
+         CALL rs_grid_release(diel_rs_grid)
+         DEALLOCATE (diel_rs_grid)
+      END IF
       CALL init_input_type(input_settings, 2*border_points + 1, rs_grid_section, &
                            1, [-1, -1, -1])
       CALL rs_grid_create_descriptor(rs_desc, pw_grid, input_settings, &
