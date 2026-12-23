@@ -41,6 +41,8 @@ MODULE ps_implicit_types
       REAL(KIND=dp)                     :: tol = 0.0_dp
       REAL(KIND=dp)                     :: omega = 0.0_dp
       INTEGER                           :: neumann_directions = 0
+      ! Neumann boundaries in z by a DCT on the density grid, boundary_condition describes the rest
+      LOGICAL                           :: use_dct_z = .FALSE.
    END TYPE ps_implicit_parameters
 
    TYPE :: ps_implicit_type
