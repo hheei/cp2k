@@ -1,0 +1,7 @@
+# Both explicit cluster encodings must reproduce the L-BFGS trajectory identically.
+"cluster_list.inp"    = [{matcher = "M011", tol = 3e-8, ref = -34.29975010}]
+"cluster_ids.inp"     = [{matcher = "M011", tol = 3e-8, ref = -34.29975010}]
+# Default L-BFGS trajectory without explicit &CLUSTER.
+"cluster_default.inp" = [{matcher = "M011", tol = 3e-8, ref = -34.29862988}]
+# Variable-cell TRIC optimization with CP2K cell manifold constraints (KEEP_ANGLES).
+"cell_opt_water.inp"  = [{matcher = "M011", tol = 3e-8, ref = -34.29474860}]

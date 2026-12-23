@@ -551,4 +551,5 @@ QMMM/QS/regtest-lrigpw
 QS/regtest-fde
 QS/regtest-wfn-restart
 NEB/regtest-solid-state
+QS/regtest-tric
 Fist/regtest-plumed2                                        plumed2
