@@ -1455,25 +1455,33 @@ CONTAINS
                                              CALL fft_gpu_r3dc1d_3d_ps(pw1, pw2)
                                           ELSE
 #endif
-!..   prepare input
-                                             nloc = pw1%pw_grid%npts_local
-                                             ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
-                                             CALL pw_copy_to_array(pw1, c_in)
-                                             grays = z_zero
-                                             !..transform
-                                             IF (pw1%pw_grid%para%ray_distribution) THEN
-                                                CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
+                                             IF (pw1%pw_grid%para%ray_distribution .AND. &
+                                                 pw1%pw_grid%para%group%num_pe_cart(2) == 1) THEN
+                                                grays = z_zero
+                                                CALL fft3d(FWFFT, n, pw1%array, grays, pw1%pw_grid%para%group, &
                                                            pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                            pw1%pw_grid%para%bo, debug=test)
                                              ELSE
-                                                CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
-                                                           pw1%pw_grid%para%bo, debug=test)
+!..   prepare input
+                                                nloc = pw1%pw_grid%npts_local
+                                                ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
+                                                CALL pw_copy_to_array(pw1, c_in)
+                                                grays = z_zero
+                                                !..transform
+                                                IF (pw1%pw_grid%para%ray_distribution) THEN
+                                                   CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
+                                                              pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
+                                                              pw1%pw_grid%para%bo, debug=test)
+                                                ELSE
+                                                   CALL fft3d(FWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
+                                                              pw1%pw_grid%para%bo, debug=test)
+                                                END IF
+                                                DEALLOCATE (c_in)
                                              END IF
                                              !..prepare output
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  PW_GATHER : 2d -> 1d "
                                              CALL pw_gather_p_${kind2}$ (pw2, grays)
-                                             DEALLOCATE (c_in)
 
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           END IF
@@ -1508,22 +1516,29 @@ CONTAINS
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  PW_SCATTER : 2d -> 1d "
                                              CALL pw_scatter_p_${kind}$ (pw1, grays)
-                                             nloc = pw2%pw_grid%npts_local
-                                             ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
-                                             !..transform
-                                             IF (pw1%pw_grid%para%ray_distribution) THEN
-                                                CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
+                                             IF (pw1%pw_grid%para%ray_distribution .AND. &
+                                                 pw1%pw_grid%para%group%num_pe_cart(2) == 1) THEN
+                                                CALL fft3d(BWFFT, n, pw2%array, grays, pw1%pw_grid%para%group, &
                                                            pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
                                                            pw1%pw_grid%para%bo, debug=test)
                                              ELSE
-                                                CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
-                                                           pw1%pw_grid%para%bo, debug=test)
+                                                nloc = pw2%pw_grid%npts_local
+                                                ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
+                                                !..transform
+                                                IF (pw1%pw_grid%para%ray_distribution) THEN
+                                                   CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
+                                                              pw1%pw_grid%para%yzp, pw1%pw_grid%para%nyzray, &
+                                                              pw1%pw_grid%para%bo, debug=test)
+                                                ELSE
+                                                   CALL fft3d(BWFFT, n, c_in, grays, pw1%pw_grid%para%group, &
+                                                              pw1%pw_grid%para%bo, debug=test)
+                                                END IF
+                                                CALL pw_copy_from_array(pw2, c_in)
+                                                DEALLOCATE (c_in)
                                              END IF
                                              !..prepare output
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  Real part "
-                                             CALL pw_copy_from_array(pw2, c_in)
-                                             DEALLOCATE (c_in)
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           END IF
 #endif

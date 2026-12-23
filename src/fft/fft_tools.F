@@ -170,7 +170,7 @@ MODULE fft_tools
    PUBLIC :: fft_scratch_sizes, fft_scratch_type
 
    INTERFACE fft3d
-      MODULE PROCEDURE fft3d_s, fft3d_ps, fft3d_pb
+      MODULE PROCEDURE fft3d_s, fft3d_ps, fft3d_ps_real, fft3d_pb
    END INTERFACE
 
 ! **************************************************************************************************
@@ -962,11 +962,9 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'fft3d_ps'
 
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
-         POINTER                                         :: pbuf, qbuf, rbuf, sbuf
-      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
-         POINTER                                         :: tbuf
-      INTEGER :: g_pos, handle, lg, lmax, mcx2, mcz1, mcz2, mg, mmax, mx1, mx2, my1, mz2, n1, n2, &
-         nmax, numtask, nx, ny, nz, output_unit, r_dim(2), r_pos(2), rp
+         POINTER                                         :: pbuf, qbuf, rbuf
+      INTEGER                                            :: g_pos, handle, lg, mg, numtask, nx, ny, &
+                                                            nz, output_unit, r_dim(2)
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: p2p
       LOGICAL                                            :: test
       REAL(KIND=dp)                                      :: norm, sum_data
@@ -982,75 +980,18 @@ CONTAINS
          test = .FALSE.
       END IF
 
-      g_pos = rs_group%mepos
-      numtask = rs_group%num_pe
-      r_dim = rs_group%num_pe_cart
-      r_pos = rs_group%mepos_cart
-
       IF (fsign) THEN
          norm = 1.0_dp/REAL(PRODUCT(n), KIND=dp)
       ELSE
          norm = 1.0_dp
       END IF
 
-      lg = SIZE(gin, 1)
-      mg = SIZE(gin, 2)
-
       nx = SIZE(cin, 1)
       ny = SIZE(cin, 2)
       nz = SIZE(cin, 3)
 
-      IF (mg == 0) THEN
-         mmax = 1
-      ELSE
-         mmax = mg
-      END IF
-      lmax = MAX(lg, (nx*ny*nz)/mmax + 1)
-
-      ALLOCATE (p2p(0:numtask - 1))
-
-      CALL rs_group%rank_compare(rs_group, p2p)
-
-      rp = p2p(g_pos)
-      mx1 = bo(2, 1, rp, 1) - bo(1, 1, rp, 1) + 1
-      my1 = bo(2, 2, rp, 1) - bo(1, 2, rp, 1) + 1
-      mx2 = bo(2, 1, rp, 2) - bo(1, 1, rp, 2) + 1
-      mz2 = bo(2, 3, rp, 2) - bo(1, 3, rp, 2) + 1
-
-      n1 = MAXVAL(bo(2, 1, :, 1) - bo(1, 1, :, 1) + 1)
-      n2 = MAXVAL(bo(2, 2, :, 1) - bo(1, 2, :, 1) + 1)
-      nmax = MAX((2*n2)/numtask, 2)*mx2*mz2
-      nmax = MAX(nmax, n1*MAXVAL(nyzray))
-      n1 = MAXVAL(bo(2, 1, :, 2))
-      n2 = MAXVAL(bo(2, 3, :, 2))
-
-      fft_scratch_size%nx = nx
-      fft_scratch_size%ny = ny
-      fft_scratch_size%nz = nz
-      fft_scratch_size%lmax = lmax
-      fft_scratch_size%mmax = mmax
-      fft_scratch_size%mx1 = mx1
-      fft_scratch_size%mx2 = mx2
-      fft_scratch_size%my1 = my1
-      fft_scratch_size%mz2 = mz2
-      fft_scratch_size%lg = lg
-      fft_scratch_size%mg = mg
-      fft_scratch_size%nbx = n1
-      fft_scratch_size%nbz = n2
-      mcz1 = MAXVAL(bo(2, 3, :, 1) - bo(1, 3, :, 1) + 1)
-      mcx2 = MAXVAL(bo(2, 1, :, 2) - bo(1, 1, :, 2) + 1)
-      mcz2 = MAXVAL(bo(2, 3, :, 2) - bo(1, 3, :, 2) + 1)
-      fft_scratch_size%mcz1 = mcz1
-      fft_scratch_size%mcx2 = mcx2
-      fft_scratch_size%mcz2 = mcz2
-      fft_scratch_size%nmax = nmax
-      fft_scratch_size%nmray = MAXVAL(nyzray)
-      fft_scratch_size%nyzray = nyzray(g_pos)
-      fft_scratch_size%rs_group = rs_group
-      fft_scratch_size%g_pos = g_pos
-      fft_scratch_size%r_pos = r_pos
-      fft_scratch_size%r_dim = r_dim
-      fft_scratch_size%numtask = numtask
+      CALL init_fft3d_ps_scratch(nx, ny, nz, gin, rs_group, nyzray, bo, &
+                                 p2p, fft_scratch_size, lg, mg, g_pos, numtask, r_dim)
 
       IF (test) THEN
          IF (g_pos == 0 .AND. output_unit > 0) THEN
@@ -1081,8 +1022,8 @@ CONTAINS
                CALL rs_group%sum(sum_data)
                IF (g_pos == 0 .AND. output_unit > 0) THEN
                   WRITE (output_unit, '(A)') "  Two step communication algorithm "
-                  WRITE (output_unit, '(A,T60,3I7)') "     Transform Z ", n(3), mx1*my1
-                  WRITE (output_unit, '(A,T60,3I7)') "     Transform Y ", n(2), mx2*mz2
+                  WRITE (output_unit, '(A,T60,3I7)') "     Transform Z ", n(3), fft_scratch_size%mx1*fft_scratch_size%my1
+                  WRITE (output_unit, '(A,T60,3I7)') "     Transform Y ", n(2), fft_scratch_size%mx2*fft_scratch_size%mz2
                   WRITE (output_unit, '(A,T67,2I7)') "     Transform X ", n(1), nyzray(g_pos)
                   WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(1) ", sum_data
                END IF
@@ -1162,8 +1103,8 @@ CONTAINS
                IF (g_pos == 0 .AND. output_unit > 0) THEN
                   WRITE (output_unit, '(A)') "  Two step communication algorithm "
                   WRITE (output_unit, '(A,T67,2I7)') "     Transform X ", n(1), nyzray(g_pos)
-                  WRITE (output_unit, '(A,T60,3I7)') "     Transform Y ", n(2), mx2*mz2
-                  WRITE (output_unit, '(A,T60,3I7)') "     Transform Z ", n(3), mx1*my1
+                  WRITE (output_unit, '(A,T60,3I7)') "     Transform Y ", n(2), fft_scratch_size%mx2*fft_scratch_size%mz2
+                  WRITE (output_unit, '(A,T60,3I7)') "     Transform Z ", n(3), fft_scratch_size%mx1*fft_scratch_size%my1
                   WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(1) ", sum_data
                END IF
             END IF
@@ -1239,117 +1180,8 @@ CONTAINS
 
       ELSE
 
-         !
-         ! real space is only distributed over x coordinate
-         ! we have one stage of communication, after the transform of
-         ! direction x
-         !
-
-         CALL get_fft_scratch(fft_scratch, tf_type=200, n=n, fft_sizes=fft_scratch_size)
-
-         sbuf => fft_scratch%r1buf
-         tbuf => fft_scratch%tbuf
-
-         sbuf = z_zero
-         tbuf = z_zero
-
-         IF (fsign) THEN
-            ! cin -> gin
-
-            IF (test) THEN
-               sum_data = ABS(SUM(cin))
-               CALL rs_group%sum(sum_data)
-               IF (g_pos == 0 .AND. output_unit > 0) THEN
-                  WRITE (output_unit, '(A)') "     One step communication algorithm "
-                  WRITE (output_unit, '(A,T60,3I7)') "     Transform YZ ", n(2), n(3), nx
-                  WRITE (output_unit, '(A,T67,2I7)') "     Transform X ", n(1), nyzray(g_pos)
-                  WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(1) ", sum_data
-               END IF
-            END IF
-
-            ! FFT along y and z
-            CALL fft_2d(fft_scratch%fft_plan(1), cin, tbuf, 1._dp)
-
-            IF (test) THEN
-               sum_data = ABS(SUM(tbuf))
-               CALL rs_group%sum(sum_data)
-               IF (g_pos == 0 .AND. output_unit > 0) THEN
-                  WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(2) TS", sum_data
-               END IF
-            END IF
-
-            ! Exchange data ( transpose of matrix ) and sort
-            CALL yz_to_x(tbuf, rs_group, g_pos, p2p, yzp, nyzray, &
-                         bo(:, :, :, 2), sbuf, fft_scratch)
-
-            IF (test) THEN
-               sum_data = ABS(SUM(sbuf))
-               CALL rs_group%sum(sum_data)
-               IF (g_pos == 0 .AND. output_unit > 0) THEN
-                  WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(3) TS", sum_data
-               END IF
-            END IF
-            ! FFT along x
-            CALL fft_1d(fft_scratch%fft_plan(3), sbuf, gin, norm)
-
-            IF (test) THEN
-               sum_data = ABS(SUM(gin))
-               CALL rs_group%sum(sum_data)
-               IF (g_pos == 0 .AND. output_unit > 0) THEN
-                  WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(4) ", sum_data
-               END IF
-            END IF
-
-         ELSE
-            ! gin -> cin
-
-            IF (test) THEN
-               sum_data = ABS(SUM(gin))
-               CALL rs_group%sum(sum_data)
-               IF (g_pos == 0 .AND. output_unit > 0) THEN
-                  WRITE (output_unit, '(A)') "  One step communication algorithm "
-                  WRITE (output_unit, '(A,T67,2I7)') "     Transform X ", n(1), nyzray(g_pos)
-                  WRITE (output_unit, '(A,T60,3I7)') "     Transform YZ ", n(2), n(3), nx
-                  WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(1) ", sum_data
-               END IF
-            END IF
-
-            ! FFT along x
-            CALL fft_1d(fft_scratch%fft_plan(4), gin, sbuf, norm)
-
-            IF (test) THEN
-               sum_data = ABS(SUM(sbuf))
-               CALL rs_group%sum(sum_data)
-               IF (g_pos == 0 .AND. output_unit > 0) THEN
-                  WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(2) TS", sum_data
-               END IF
-            END IF
-
-            ! Exchange data ( transpose of matrix ) and sort
-            CALL x_to_yz(sbuf, rs_group, g_pos, p2p, yzp, nyzray, &
-                         bo(:, :, :, 2), tbuf, fft_scratch)
-
-            IF (test) THEN
-               sum_data = ABS(SUM(tbuf))
-               CALL rs_group%sum(sum_data)
-               IF (g_pos == 0 .AND. output_unit > 0) THEN
-                  WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(3) TS", sum_data
-               END IF
-            END IF
-
-            ! FFT along y and z
-            CALL fft_2d(fft_scratch%fft_plan(5), tbuf, cin, 1._dp)
-
-            IF (test) THEN
-               sum_data = ABS(SUM(cin))
-               CALL rs_group%sum(sum_data)
-               IF (g_pos == 0 .AND. output_unit > 0) THEN
-                  WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(4) ", sum_data
-               END IF
-            END IF
-         END IF
-
-         CALL release_fft_scratch(fft_scratch)
+         CALL fft3d_ps_plane(fsign, n, gin, rs_group, yzp, nyzray, bo, p2p, &
+                             fft_scratch_size, test, norm, output_unit, cin=cin)
 
       END IF
 
@@ -1358,6 +1190,415 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE fft3d_ps
+
+! **************************************************************************************************
+!> \brief Distributed 1D X-slab (CASE 200) FFT for real-space arrays reusing r1buf.
+!> \param fsign ...
+!> \param n ...
+!> \param rinout ...
+!> \param gin ...
+!> \param rs_group ...
+!> \param yzp ...
+!> \param nyzray ...
+!> \param bo ...
+!> \param debug ...
+! **************************************************************************************************
+   SUBROUTINE fft3d_ps_real(fsign, n, rinout, gin, rs_group, yzp, nyzray, &
+                            bo, debug)
+
+      LOGICAL, INTENT(IN)                                :: fsign
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: n
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(INOUT)                                   :: rinout
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
+         INTENT(INOUT)                                   :: gin
+      TYPE(mp_cart_type), INTENT(IN)                     :: rs_group
+      INTEGER, CONTIGUOUS, DIMENSION(:, :, 0:), &
+         INTENT(IN)                                      :: yzp
+      INTEGER, CONTIGUOUS, DIMENSION(0:), INTENT(IN)     :: nyzray
+      INTEGER, CONTIGUOUS, DIMENSION(:, :, 0:, :), &
+         INTENT(IN)                                      :: bo
+      LOGICAL, INTENT(IN), OPTIONAL                      :: debug
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'fft3d_ps_real'
+
+      INTEGER                                            :: g_pos, handle, lg, mg, numtask, nx, ny, &
+                                                            nz, output_unit, r_dim(2)
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: p2p
+      LOGICAL                                            :: test
+      REAL(KIND=dp)                                      :: norm
+      TYPE(fft_scratch_sizes)                            :: fft_scratch_size
+
+      CALL timeset(routineN, handle)
+      output_unit = cp_logger_get_default_io_unit()
+
+      IF (PRESENT(debug)) THEN
+         test = debug
+      ELSE
+         test = .FALSE.
+      END IF
+
+      CPASSERT(rs_group%num_pe_cart(2) == 1)
+
+      IF (fsign) THEN
+         norm = 1.0_dp/REAL(PRODUCT(n), KIND=dp)
+      ELSE
+         norm = 1.0_dp
+      END IF
+
+      nx = SIZE(rinout, 1)
+      ny = SIZE(rinout, 2)
+      nz = SIZE(rinout, 3)
+
+      CALL init_fft3d_ps_scratch(nx, ny, nz, gin, rs_group, nyzray, bo, &
+                                 p2p, fft_scratch_size, lg, mg, g_pos, numtask, r_dim)
+
+      IF (test) THEN
+         IF (g_pos == 0 .AND. output_unit > 0) THEN
+            WRITE (output_unit, '(A)') "  Parallel 3D FFT : fft3d_ps"
+            WRITE (output_unit, '(A,T60,3I7)') "     Transform lengths ", n
+            WRITE (output_unit, '(A,T67,2I7)') "     Array dimensions (gin) ", lg, mg
+            WRITE (output_unit, '(A,T60,3I7)') "     Array dimensions (cin) ", nx, ny, nz
+         END IF
+      END IF
+
+      CALL fft3d_ps_plane(fsign, n, gin, rs_group, yzp, nyzray, bo, p2p, &
+                          fft_scratch_size, test, norm, output_unit, rinout=rinout)
+
+      DEALLOCATE (p2p)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE fft3d_ps_real
+
+! **************************************************************************************************
+!> \brief Initialize fft_scratch_sizes and rank mapping for fft3d_ps variants.
+!> \param nx ...
+!> \param ny ...
+!> \param nz ...
+!> \param gin ...
+!> \param rs_group ...
+!> \param nyzray ...
+!> \param bo ...
+!> \param p2p ...
+!> \param fft_scratch_size ...
+!> \param lg ...
+!> \param mg ...
+!> \param g_pos ...
+!> \param numtask ...
+!> \param r_dim ...
+! **************************************************************************************************
+   SUBROUTINE init_fft3d_ps_scratch(nx, ny, nz, gin, rs_group, nyzray, bo, &
+                                    p2p, fft_scratch_size, lg, mg, g_pos, numtask, r_dim)
+
+      INTEGER, INTENT(IN)                                :: nx, ny, nz
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
+         INTENT(IN)                                      :: gin
+      TYPE(mp_cart_type), INTENT(IN)                     :: rs_group
+      INTEGER, CONTIGUOUS, DIMENSION(0:), INTENT(IN)     :: nyzray
+      INTEGER, CONTIGUOUS, DIMENSION(:, :, 0:, :), &
+         INTENT(IN)                                      :: bo
+      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(OUT)    :: p2p
+      TYPE(fft_scratch_sizes), INTENT(OUT)               :: fft_scratch_size
+      INTEGER, INTENT(OUT)                               :: lg, mg, g_pos, numtask, r_dim(2)
+
+      INTEGER                                            :: lmax, mcx2, mcz1, mcz2, mmax, mx1, mx2, &
+                                                            my1, mz2, n1, n2, nmax, r_pos(2), rp
+
+      g_pos = rs_group%mepos
+      numtask = rs_group%num_pe
+      r_dim = rs_group%num_pe_cart
+      r_pos = rs_group%mepos_cart
+
+      lg = SIZE(gin, 1)
+      mg = SIZE(gin, 2)
+
+      IF (mg == 0) THEN
+         mmax = 1
+      ELSE
+         mmax = mg
+      END IF
+      lmax = MAX(lg, (nx*ny*nz)/mmax + 1)
+
+      ALLOCATE (p2p(0:numtask - 1))
+
+      CALL rs_group%rank_compare(rs_group, p2p)
+
+      rp = p2p(g_pos)
+      mx1 = bo(2, 1, rp, 1) - bo(1, 1, rp, 1) + 1
+      my1 = bo(2, 2, rp, 1) - bo(1, 2, rp, 1) + 1
+      mx2 = bo(2, 1, rp, 2) - bo(1, 1, rp, 2) + 1
+      mz2 = bo(2, 3, rp, 2) - bo(1, 3, rp, 2) + 1
+
+      n1 = MAXVAL(bo(2, 1, :, 1) - bo(1, 1, :, 1) + 1)
+      n2 = MAXVAL(bo(2, 2, :, 1) - bo(1, 2, :, 1) + 1)
+      nmax = MAX((2*n2)/numtask, 2)*mx2*mz2
+      nmax = MAX(nmax, n1*MAXVAL(nyzray))
+      n1 = MAXVAL(bo(2, 1, :, 2))
+      n2 = MAXVAL(bo(2, 3, :, 2))
+
+      fft_scratch_size%nx = nx
+      fft_scratch_size%ny = ny
+      fft_scratch_size%nz = nz
+      fft_scratch_size%lmax = lmax
+      fft_scratch_size%mmax = mmax
+      fft_scratch_size%mx1 = mx1
+      fft_scratch_size%mx2 = mx2
+      fft_scratch_size%my1 = my1
+      fft_scratch_size%mz2 = mz2
+      fft_scratch_size%lg = lg
+      fft_scratch_size%mg = mg
+      fft_scratch_size%nbx = n1
+      fft_scratch_size%nbz = n2
+      mcz1 = MAXVAL(bo(2, 3, :, 1) - bo(1, 3, :, 1) + 1)
+      mcx2 = MAXVAL(bo(2, 1, :, 2) - bo(1, 1, :, 2) + 1)
+      mcz2 = MAXVAL(bo(2, 3, :, 2) - bo(1, 3, :, 2) + 1)
+      fft_scratch_size%mcz1 = mcz1
+      fft_scratch_size%mcx2 = mcx2
+      fft_scratch_size%mcz2 = mcz2
+      fft_scratch_size%nmax = nmax
+      fft_scratch_size%nmray = MAXVAL(nyzray)
+      fft_scratch_size%nyzray = nyzray(g_pos)
+      fft_scratch_size%rs_group = rs_group
+      fft_scratch_size%g_pos = g_pos
+      fft_scratch_size%r_pos = r_pos
+      fft_scratch_size%r_dim = r_dim
+      fft_scratch_size%numtask = numtask
+
+   END SUBROUTINE init_fft3d_ps_scratch
+
+! **************************************************************************************************
+!> \brief Execute the one-step (CASE 200) distributed FFT for complex or real arrays.
+!>        For real inputs/outputs, r1buf is reused via a rank-3 staging view because the data
+!>        stored in r1buf as sbuf is no longer needed when the staging view is active.
+!> \param fsign ...
+!> \param n ...
+!> \param gin ...
+!> \param rs_group ...
+!> \param yzp ...
+!> \param nyzray ...
+!> \param bo ...
+!> \param p2p ...
+!> \param fft_scratch_size ...
+!> \param test ...
+!> \param norm ...
+!> \param output_unit ...
+!> \param cin ...
+!> \param rinout ...
+! **************************************************************************************************
+   SUBROUTINE fft3d_ps_plane(fsign, n, gin, rs_group, yzp, nyzray, bo, p2p, &
+                             fft_scratch_size, test, norm, output_unit, cin, rinout)
+
+      LOGICAL, INTENT(IN)                                :: fsign
+      INTEGER, DIMENSION(:), INTENT(IN)                  :: n
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
+         INTENT(INOUT)                                   :: gin
+      TYPE(mp_cart_type), INTENT(IN)                     :: rs_group
+      INTEGER, CONTIGUOUS, DIMENSION(:, :, 0:), &
+         INTENT(IN)                                      :: yzp
+      INTEGER, CONTIGUOUS, DIMENSION(0:), INTENT(IN)     :: nyzray
+      INTEGER, CONTIGUOUS, DIMENSION(:, :, 0:, :), &
+         INTENT(IN)                                      :: bo
+      INTEGER, CONTIGUOUS, DIMENSION(0:), INTENT(IN)     :: p2p
+      TYPE(fft_scratch_sizes), INTENT(IN)                :: fft_scratch_size
+      LOGICAL, INTENT(IN)                                :: test
+      REAL(KIND=dp), INTENT(IN)                          :: norm
+      INTEGER, INTENT(IN)                                :: output_unit
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(INOUT), OPTIONAL                         :: cin
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         INTENT(INOUT), OPTIONAL                         :: rinout
+
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+         POINTER                                         :: r1buf_1d
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
+         POINTER                                         :: sbuf
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
+         POINTER                                         :: c_view, tbuf
+      INTEGER                                            :: g_pos, ix, iy, iz, mg, nx, ny, nz
+      INTEGER(KIND=int_8)                                :: n_slab
+      LOGICAL                                            :: has_local_slab, use_real
+      REAL(KIND=dp)                                      :: sum_data
+      TYPE(fft_scratch_type), POINTER                    :: fft_scratch
+
+      CPASSERT(PRESENT(cin) .NEQV. PRESENT(rinout))
+
+      CALL get_fft_scratch(fft_scratch, tf_type=200, n=n, fft_sizes=fft_scratch_size)
+
+      sbuf => fft_scratch%r1buf
+      tbuf => fft_scratch%tbuf
+      NULLIFY (r1buf_1d, c_view)
+
+      g_pos = rs_group%mepos
+      nx = fft_scratch_size%nx
+      ny = fft_scratch_size%ny
+      nz = fft_scratch_size%nz
+      mg = fft_scratch_size%mg
+      has_local_slab = (nx > 0 .AND. ny > 0 .AND. nz > 0)
+      use_real = PRESENT(rinout)
+      IF (use_real .AND. has_local_slab) THEN
+         n_slab = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8)
+         CPASSERT(n_slab <= SIZE(sbuf, KIND=int_8))
+         CPASSERT(n_slab <= INT(HUGE(nx), KIND=int_8))
+      END IF
+
+      IF (fsign) THEN
+         ! cin/rinout -> gin
+         tbuf = z_zero
+         IF (use_real .AND. has_local_slab) THEN
+            r1buf_1d(1:SIZE(sbuf)) => sbuf
+            c_view(1:nx, 1:ny, 1:nz) => r1buf_1d(1:nx*ny*nz)
+!$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
+!$OMP             PRIVATE(ix, iy, iz) &
+!$OMP             SHARED(nx, ny, nz, c_view, rinout)
+            DO iz = 1, nz
+               DO iy = 1, ny
+                  DO ix = 1, nx
+                     c_view(ix, iy, iz) = CMPLX(rinout(ix, iy, iz), 0.0_dp, KIND=dp)
+                  END DO
+               END DO
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+
+         IF (test) THEN
+            IF (use_real) THEN
+               sum_data = 0.0_dp
+               IF (has_local_slab) sum_data = ABS(SUM(c_view))
+            ELSE
+               sum_data = ABS(SUM(cin))
+            END IF
+            CALL rs_group%sum(sum_data)
+            IF (g_pos == 0 .AND. output_unit > 0) THEN
+               WRITE (output_unit, '(A)') "     One step communication algorithm "
+               WRITE (output_unit, '(A,T60,3I7)') "     Transform YZ ", n(2), n(3), nx
+               WRITE (output_unit, '(A,T67,2I7)') "     Transform X ", n(1), nyzray(g_pos)
+               WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(1) ", sum_data
+            END IF
+         END IF
+
+         ! FFT along y and z; c_view (r1buf) is dead afterwards.
+         IF (use_real) THEN
+            IF (has_local_slab) CALL fft_2d(fft_scratch%fft_plan(1), c_view, tbuf, 1._dp)
+            NULLIFY (c_view, r1buf_1d)
+         ELSE
+            CALL fft_2d(fft_scratch%fft_plan(1), cin, tbuf, 1._dp)
+         END IF
+
+         ! Clear sbuf only after fft_2d so it never clobbers c_view (aliased to r1buf).
+         sbuf = z_zero
+
+         IF (test) THEN
+            sum_data = ABS(SUM(tbuf))
+            CALL rs_group%sum(sum_data)
+            IF (g_pos == 0 .AND. output_unit > 0) THEN
+               WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(2) TS", sum_data
+            END IF
+         END IF
+
+         ! Exchange data ( transpose of matrix ) and sort
+         CALL yz_to_x(tbuf, rs_group, g_pos, p2p, yzp, nyzray, &
+                      bo(:, :, :, 2), sbuf, fft_scratch)
+
+         IF (test) THEN
+            sum_data = ABS(SUM(sbuf))
+            CALL rs_group%sum(sum_data)
+            IF (g_pos == 0 .AND. output_unit > 0) THEN
+               WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(3) TS", sum_data
+            END IF
+         END IF
+
+         ! FFT along x
+         CALL fft_1d(fft_scratch%fft_plan(3), sbuf, gin, norm)
+
+         IF (test) THEN
+            sum_data = ABS(SUM(gin))
+            CALL rs_group%sum(sum_data)
+            IF (g_pos == 0 .AND. output_unit > 0) THEN
+               WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(4) ", sum_data
+            END IF
+         END IF
+
+      ELSE
+         ! gin -> cin/rinout
+         sbuf = z_zero
+         tbuf = z_zero
+
+         IF (test) THEN
+            sum_data = ABS(SUM(gin))
+            CALL rs_group%sum(sum_data)
+            IF (g_pos == 0 .AND. output_unit > 0) THEN
+               WRITE (output_unit, '(A)') "  One step communication algorithm "
+               WRITE (output_unit, '(A,T67,2I7)') "     Transform X ", n(1), nyzray(g_pos)
+               WRITE (output_unit, '(A,T60,3I7)') "     Transform YZ ", n(2), n(3), nx
+               WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(1) ", sum_data
+            END IF
+         END IF
+
+         ! FFT along x
+         CALL fft_1d(fft_scratch%fft_plan(4), gin, sbuf, norm)
+
+         IF (test) THEN
+            sum_data = ABS(SUM(sbuf))
+            CALL rs_group%sum(sum_data)
+            IF (g_pos == 0 .AND. output_unit > 0) THEN
+               WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(2) TS", sum_data
+            END IF
+         END IF
+
+         ! Exchange data ( transpose of matrix ) and sort
+         CALL x_to_yz(sbuf, rs_group, g_pos, p2p, yzp, nyzray, &
+                      bo(:, :, :, 2), tbuf, fft_scratch)
+
+         IF (test) THEN
+            sum_data = ABS(SUM(tbuf))
+            CALL rs_group%sum(sum_data)
+            IF (g_pos == 0 .AND. output_unit > 0) THEN
+               WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(3) TS", sum_data
+            END IF
+         END IF
+
+         IF (use_real) THEN
+            ! sbuf (r1buf) is dead after x_to_yz; reuse it via c_view for fft_2d output.
+            IF (has_local_slab) THEN
+               r1buf_1d(1:SIZE(sbuf)) => sbuf
+               c_view(1:nx, 1:ny, 1:nz) => r1buf_1d(1:nx*ny*nz)
+               CALL fft_2d(fft_scratch%fft_plan(5), tbuf, c_view, 1._dp)
+!$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
+!$OMP             PRIVATE(ix, iy, iz) &
+!$OMP             SHARED(nx, ny, nz, c_view, rinout)
+               DO iz = 1, nz
+                  DO iy = 1, ny
+                     DO ix = 1, nx
+                        rinout(ix, iy, iz) = REAL(c_view(ix, iy, iz), KIND=dp)
+                     END DO
+                  END DO
+               END DO
+!$OMP END PARALLEL DO
+            END IF
+         ELSE
+            ! FFT along y and z
+            CALL fft_2d(fft_scratch%fft_plan(5), tbuf, cin, 1._dp)
+         END IF
+
+         IF (test) THEN
+            IF (use_real) THEN
+               sum_data = 0.0_dp
+               IF (has_local_slab) sum_data = ABS(SUM(c_view))
+            ELSE
+               sum_data = ABS(SUM(cin))
+            END IF
+            CALL rs_group%sum(sum_data)
+            IF (g_pos == 0 .AND. output_unit > 0) THEN
+               WRITE (output_unit, '(A,T61,E20.14)') "     Sum of data(4) ", sum_data
+            END IF
+         END IF
+         NULLIFY (c_view, r1buf_1d)
+      END IF
+
+      CALL release_fft_scratch(fft_scratch)
+
+   END SUBROUTINE fft3d_ps_plane
 
 ! **************************************************************************************************
 !> \brief ...
