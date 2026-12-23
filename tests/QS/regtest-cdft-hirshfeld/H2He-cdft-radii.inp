@@ -1,0 +1,80 @@
+! More atoms than kinds with one Gaussian radius per kind
+&GLOBAL
+  PREFERRED_DIAG_LIBRARY SL
+  PRINT_LEVEL MEDIUM
+  PROJECT H2He-cdft-radii
+  RUN_TYPE ENERGY
+&END GLOBAL
+
+&FORCE_EVAL
+  METHOD QS
+  &DFT
+    BASIS_SET_FILE_NAME BASIS_MOLOPT
+    CHARGE 1
+    LSD
+    POTENTIAL_FILE_NAME POTENTIAL
+    &MGRID
+      CUTOFF 100
+      NGRIDS 5
+    &END MGRID
+    &QS
+      EPS_DEFAULT 1.0E-12
+      METHOD GPW
+      &CDFT
+        STRENGTH 0.1
+        TARGET 1.0
+        TYPE_OF_CONSTRAINT HIRSHFELD
+        &ATOM_GROUP
+          ATOMS 1..3
+          COEFF 1 1 -1
+        &END ATOM_GROUP
+        &HIRSHFELD_CONSTRAINT
+          ATOMIC_RADII 0.40 0.55
+          GAUSSIAN_SHAPE USER
+        &END HIRSHFELD_CONSTRAINT
+        &OUTER_SCF
+          MAX_SCF 0
+          OPTIMIZER BISECT
+          TYPE CDFT_CONSTRAINT
+        &END OUTER_SCF
+        &PROGRAM_RUN_INFO
+          COMMON_ITERATION_LEVELS 2
+          FILENAME ./H2He-cdft-radii
+        &END PROGRAM_RUN_INFO
+      &END CDFT
+    &END QS
+    &SCF
+      EPS_SCF 1.0E-6
+      SCF_GUESS ATOMIC
+      &OT
+        MINIMIZER CG
+        PRECONDITIONER FULL_ALL
+      &END OT
+      &OUTER_SCF
+        EPS_SCF 1.0E-6
+      &END OUTER_SCF
+    &END SCF
+    &XC
+      &XC_FUNCTIONAL PBE
+      &END XC_FUNCTIONAL
+    &END XC
+  &END DFT
+  &SUBSYS
+    &CELL
+      ABC 6.0 6.0 6.0
+    &END CELL
+    &COORD
+      H     3.0 3.0 2.2
+      H     3.0 3.0 3.0
+      He    3.0 3.0 4.0
+    &END COORD
+    &KIND H
+      BASIS_SET SZV-MOLOPT-SR-GTH
+      POTENTIAL GTH-PBE-q1
+    &END KIND
+    &KIND He
+      BASIS_SET SZV-MOLOPT-SR-GTH
+      POTENTIAL GTH-PBE-q2
+    &END KIND
+  &END SUBSYS
+&END FORCE_EVAL

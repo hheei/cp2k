@@ -1016,9 +1016,10 @@ CONTAINS
                WRITE (iw, '(T3,A)') &
                   'Atom   Element  Gaussian radius (angstrom)'
                DO iatom = 1, natom
-                  CALL get_atomic_kind(atomic_kind=particle_set(iatom)%atomic_kind, element_symbol=element_symbol)
+                  CALL get_atomic_kind(atomic_kind=particle_set(iatom)%atomic_kind, &
+                                       element_symbol=element_symbol, kind_number=ikind)
                   WRITE (iw, "(i7,T15,A2,T37,F8.3)") &
-                     iatom, ADJUSTR(element_symbol), cp_unit_from_cp2k(hirshfeld_control%radii(iatom), "angstrom")
+                     iatom, ADJUSTR(element_symbol), cp_unit_from_cp2k(hirshfeld_control%radii(ikind), "angstrom")
                END DO
                WRITE (iw, '(T3,A)') &
                   '------------------------------------------------------------------------'
