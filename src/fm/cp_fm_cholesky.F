@@ -12,6 +12,8 @@
 !> \author Fawzi Mohamed
 ! **************************************************************************************************
 MODULE cp_fm_cholesky
+   USE cp_blas_threads_api,             ONLY: cp_blas_threads_raise,&
+                                              cp_blas_threads_restore
    USE cp_dlaf_utils_api,               ONLY: cp_dlaf_create_grid,&
                                               cp_dlaf_initialize
    USE cp_fm_basic_linalg,              ONLY: cp_fm_uplo_to_full
@@ -95,7 +97,9 @@ CONTAINS
          CALL cp_pdpotrf_dlaf('U', my_n, a(:, :), 1, 1, desca, info)
       ELSE
 #endif
+         CALL cp_blas_threads_raise()
          CALL pdpotrf('U', my_n, a(1, 1), 1, 1, desca, info)
+         CALL cp_blas_threads_restore()
 #if defined(__DLAF)
       END IF
 #endif
@@ -153,7 +157,9 @@ CONTAINS
 #if defined(__parallel)
       desca(:) = matrix%matrix_struct%descriptor(:)
       descb(:) = matrixb%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pdpotrs('U', my_n, nrhs, a(1, 1), 1, 1, desca, b(1, 1), 1, 1, descb, info)
+      CALL cp_blas_threads_restore()
 #else
       CALL dpotrs('U', my_n, nrhs, a(1, 1), SIZE(a, 1), b(1, 1), SIZE(b, 1), info)
 #endif
@@ -220,7 +226,9 @@ CONTAINS
          CALL cp_pdpotri_dlaf('U', my_n, a(:, :), 1, 1, desca, info)
       ELSE
 #endif
+         CALL cp_blas_threads_raise()
          CALL pdpotri('U', my_n, a(1, 1), 1, 1, desca, info)
+         CALL cp_blas_threads_restore()
 #if defined(__DLAF)
       END IF
 #endif
@@ -285,7 +293,9 @@ CONTAINS
       desca(:) = matrix%matrix_struct%descriptor(:)
       descb(:) = matrixb%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_raise()
       CALL pdsygst(my_itype, 'U', n, a(1, 1), 1, 1, desca, b(1, 1), 1, 1, descb, scale, info)
+      CALL cp_blas_threads_restore()
 
       ! this is supposed to be one in current version of lapack
       ! if not, eigenvalues have to be scaled by this number
@@ -361,11 +371,13 @@ CONTAINS
       DO i = 1, neig
          CALL pdcopy(n, a(1, 1), 1, i, desca, 1, outm(1, 1), 1, i, descout, 1)
       END DO
+      CALL cp_blas_threads_raise()
       IF (op == "SOLVE") THEN
          CALL pdtrsm(chol_pos, 'U', chol_transa, 'N', n, neig, alpha, b(1, 1), 1, 1, descb, outm(1, 1), 1, 1, descout)
       ELSE
          CALL pdtrmm(chol_pos, 'U', chol_transa, 'N', n, neig, alpha, b(1, 1), 1, 1, descb, outm(1, 1), 1, 1, descout)
       END IF
+      CALL cp_blas_threads_restore()
 #elif defined(__MKL) && (2025 <= __INTEL_MKL__)
       beta = 0.0_dp
       IF (op == "SOLVE") THEN
