@@ -32,7 +32,8 @@ MODULE qs_cdft_utils
    USE cp_units,                        ONLY: cp_unit_from_cp2k
    USE grid_api,                        ONLY: GRID_FUNC_AB,&
                                               collocate_pgf_product
-   USE hirshfeld_methods,               ONLY: create_shape_function
+   USE hirshfeld_methods,               ONLY: create_shape_function,&
+                                              promolecule_density
    USE hirshfeld_types,                 ONLY: create_hirshfeld_type,&
                                               hirshfeld_type,&
                                               set_hirshfeld_info
@@ -83,7 +84,7 @@ MODULE qs_cdft_utils
 ! *** Public subroutines ***
    PUBLIC :: becke_cavity_bounds, becke_constraint_init, read_becke_section, &
              read_cdft_control_section
-   PUBLIC :: hfun_scale, hirshfeld_constraint_init, cdft_constraint_print, &
+   PUBLIC :: hirshfeld_constraint_init, cdft_constraint_print, &
              cdft_print_hirshfeld_density, cdft_print_weight_function
 
 CONTAINS
@@ -767,11 +768,6 @@ CONTAINS
                hirshfeld_constraint_section => section_vals_get_subs_vals(cdft_control_section, "HIRSHFELD_CONSTRAINT")
                CALL section_vals_get(hirshfeld_constraint_section, explicit=exists)
                IF (.NOT. exists) CPABORT("HIRSHFELD_CONSTRAINT section is missing.")
-               DO k = 1, nvar
-                  NULLIFY (cdft_control%group(k)%gradients_x)
-                  NULLIFY (cdft_control%group(k)%gradients_y)
-                  NULLIFY (cdft_control%group(k)%gradients_z)
-               END DO
                CALL read_hirshfeld_constraint_section(cdft_control, hirshfeld_constraint_section)
             CASE DEFAULT
                CPABORT("Unknown constraint type.")
@@ -797,7 +793,7 @@ CONTAINS
       TYPE(cdft_control_type), INTENT(INOUT)             :: cdft_control
       TYPE(section_vals_type), POINTER                   :: hirshfeld_section
 
-      LOGICAL                                            :: exists
+      LOGICAL                                            :: exists, use_atomic_cutoff
       REAL(KIND=dp), DIMENSION(:), POINTER               :: rtmplist
       TYPE(hirshfeld_constraint_type), POINTER           :: hirshfeld_control
 
@@ -809,10 +805,12 @@ CONTAINS
       CALL section_vals_val_get(hirshfeld_section, "GAUSSIAN_SHAPE", i_val=hirshfeld_control%gaussian_shape)
       CALL section_vals_val_get(hirshfeld_section, "GAUSSIAN_RADIUS", r_val=hirshfeld_control%radius)
       CALL section_vals_val_get(hirshfeld_section, "USE_BOHR", l_val=hirshfeld_control%use_bohr)
-      CALL section_vals_val_get(hirshfeld_section, "USE_ATOMIC_CUTOFF", l_val=hirshfeld_control%use_atomic_cutoff)
+      CALL section_vals_val_get(hirshfeld_section, "USE_ATOMIC_CUTOFF", l_val=use_atomic_cutoff)
       CALL section_vals_val_get(hirshfeld_section, "PRINT_DENSITY", l_val=hirshfeld_control%print_density)
       CALL section_vals_val_get(hirshfeld_section, "EPS_CUTOFF", r_val=hirshfeld_control%eps_cutoff)
       CALL section_vals_val_get(hirshfeld_section, "ATOMIC_CUTOFF", r_val=hirshfeld_control%atomic_cutoff)
+      ! Without a cutoff, only drop what is lost to rounding where the weight is defined
+      IF (.NOT. use_atomic_cutoff) hirshfeld_control%atomic_cutoff = EPSILON(1.0_dp)*hirshfeld_control%eps_cutoff
 
       IF (.NOT. hirshfeld_control%use_bohr) THEN
          hirshfeld_control%radius = cp_unit_from_cp2k(hirshfeld_control%radius, "angstrom")
@@ -836,56 +834,6 @@ CONTAINS
                               use_bohr=hirshfeld_control%use_bohr)
 
    END SUBROUTINE read_hirshfeld_constraint_section
-
-! **************************************************************************************************
-!> \brief Calculate fout = fun1/fun2 or fout = fun1*fun2
-!> \param fout the output 3D potential
-!> \param fun1 the first input 3D potential
-!> \param fun2 the second input 3D potential
-!> \param divide logical that decides whether to divide or multiply the input potentials
-!> \param small customisable parameter to determine lower bound of division
-! **************************************************************************************************
-   SUBROUTINE hfun_scale(fout, fun1, fun2, divide, small)
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(OUT)     :: fout
-      REAL(KIND=dp), DIMENSION(:, :, :), INTENT(IN)      :: fun1, fun2
-      LOGICAL, INTENT(IN)                                :: divide
-      REAL(KIND=dp), INTENT(IN)                          :: small
-
-      INTEGER                                            :: i1, i2, i3, n1, n2, n3
-
-      n1 = SIZE(fout, 1)
-      n2 = SIZE(fout, 2)
-      n3 = SIZE(fout, 3)
-      CPASSERT(n1 == SIZE(fun1, 1))
-      CPASSERT(n2 == SIZE(fun1, 2))
-      CPASSERT(n3 == SIZE(fun1, 3))
-      CPASSERT(n1 == SIZE(fun2, 1))
-      CPASSERT(n2 == SIZE(fun2, 2))
-      CPASSERT(n3 == SIZE(fun2, 3))
-
-      IF (divide) THEN
-         DO i3 = 1, n3
-            DO i2 = 1, n2
-               DO i1 = 1, n1
-                  IF (fun2(i1, i2, i3) > small) THEN
-                     fout(i1, i2, i3) = fun1(i1, i2, i3)/fun2(i1, i2, i3)
-                  ELSE
-                     fout(i1, i2, i3) = 0.0_dp
-                  END IF
-               END DO
-            END DO
-         END DO
-      ELSE
-         DO i3 = 1, n3
-            DO i2 = 1, n2
-               DO i1 = 1, n1
-                  fout(i1, i2, i3) = fun1(i1, i2, i3)*fun2(i1, i2, i3)
-               END DO
-            END DO
-         END DO
-      END IF
-
-   END SUBROUTINE hfun_scale
 
 ! **************************************************************************************************
 !> \brief Find the first and last active local Z planes, including any gaps between them.
@@ -1271,70 +1219,63 @@ CONTAINS
    SUBROUTINE cdft_print_hirshfeld_density(qs_env)
       TYPE(qs_environment_type), POINTER                 :: qs_env
 
-      CHARACTER(LEN=default_path_length)                 :: middle_name
-      INTEGER                                            :: iatom, igroup, unit_nr
-      LOGICAL                                            :: mpi_io
+      INTEGER                                            :: iatom, igroup
       TYPE(cdft_control_type), POINTER                   :: cdft_control
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dft_control_type), POINTER                    :: dft_control
-      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
       TYPE(particle_list_type), POINTER                  :: particles
       TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
+      TYPE(pw_r3d_rs_type)                               :: density
       TYPE(qs_subsys_type), POINTER                      :: subsys
       TYPE(section_vals_type), POINTER                   :: cdft_constraint_section
 
-      NULLIFY (cdft_constraint_section, logger, particles, dft_control, &
-               para_env, subsys, cdft_control, pw_env)
       logger => cp_get_default_logger()
 
-      CALL get_qs_env(qs_env, subsys=subsys, para_env=para_env, dft_control=dft_control, pw_env=pw_env)
+      CALL get_qs_env(qs_env, subsys=subsys, dft_control=dft_control, pw_env=pw_env)
       CALL qs_subsys_get(subsys, particles=particles)
+      CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
       cdft_control => dft_control%qs_control%cdft_control
+      hirshfeld_env => cdft_control%hirshfeld_control%hirshfeld_env
       cdft_constraint_section => section_vals_get_subs_vals(qs_env%input, "DFT%QS%CDFT")
 
-      mpi_io = .TRUE.
-
+      CALL auxbas_pw_pool%create_pw(density)
       DO igroup = 1, SIZE(cdft_control%group)
-
-         middle_name = "hw_rho_total"//TRIM(ADJUSTL(cp_to_string(igroup)))
-         unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io, &
-                                        file_position="REWIND", middle_name=middle_name, extension=".cube")
-
-         CALL cp_pw_to_cube(cdft_control%hw_rho_total, unit_nr, "CDFT Weight Function", mpi_io=mpi_io, &
-                  particles=particles, stride=section_get_ivals(cdft_constraint_section, "PROGRAM_RUN_INFO%WEIGHT_FUNCTION%STRIDE"))
-
-         CALL cp_print_key_finished_output(unit_nr, logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io)
-
+         CALL write_cube(hirshfeld_env%fnorm, "hw_rho_total"//TRIM(ADJUSTL(cp_to_string(igroup))))
+         CALL promolecule_density(qs_env, hirshfeld_env, density, cdft_control%hirshfeld_control%atomic_cutoff, &
+                                  cdft_control%group(igroup)%atoms, cdft_control%group(igroup)%coeff)
+         CALL write_cube(density, "hw_rho_total_constraint_"//TRIM(ADJUSTL(cp_to_string(igroup))))
       END DO
-
-      DO igroup = 1, SIZE(cdft_control%group)
-
-         middle_name = "hw_rho_total_constraint_"//TRIM(ADJUSTL(cp_to_string(igroup)))
-         unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io, &
-                                        file_position="REWIND", middle_name=middle_name, extension=".cube")
-
-         CALL cp_pw_to_cube(cdft_control%group(igroup)%hw_rho_total_constraint, unit_nr, &
-                            "CDFT Weight Function", mpi_io=mpi_io, particles=particles, &
-                            stride=section_get_ivals(cdft_constraint_section, "PROGRAM_RUN_INFO%WEIGHT_FUNCTION%STRIDE"))
-
-         CALL cp_print_key_finished_output(unit_nr, logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io)
-
-      END DO
-
-      ! The first group holds the densities of all constraint atoms
       DO iatom = 1, cdft_control%natoms
+         CALL promolecule_density(qs_env, hirshfeld_env, density, cdft_control%hirshfeld_control%atomic_cutoff, &
+                                  cdft_control%atoms(iatom:iatom), [1.0_dp])
+         CALL write_cube(density, "hw_rho_atomic_"//TRIM(ADJUSTL(cp_to_string(iatom))))
+      END DO
+      CALL auxbas_pw_pool%give_back_pw(density)
 
-         middle_name = "hw_rho_atomic_"//TRIM(ADJUSTL(cp_to_string(iatom)))
+   CONTAINS
+
+! **************************************************************************************************
+!> \brief Writes one density
+!> \param rho ...
+!> \param name part of the file name
+! **************************************************************************************************
+      SUBROUTINE write_cube(rho, name)
+         TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho
+         CHARACTER(LEN=*), INTENT(IN)                       :: name
+
+         INTEGER                                            :: unit_nr
+         LOGICAL                                            :: mpi_io
+
+         mpi_io = .TRUE.
          unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io, &
-                                        file_position="REWIND", middle_name=middle_name, extension=".cube")
-
-         CALL cp_pw_to_cube(cdft_control%group(1)%hw_rho_atomic(iatom), unit_nr, &
-                            "CDFT Weight Function", mpi_io=mpi_io, particles=particles, &
+                                        file_position="REWIND", middle_name=name, extension=".cube")
+         CALL cp_pw_to_cube(rho, unit_nr, "CDFT Weight Function", mpi_io=mpi_io, particles=particles, &
                             stride=section_get_ivals(cdft_constraint_section, "PROGRAM_RUN_INFO%WEIGHT_FUNCTION%STRIDE"))
-
          CALL cp_print_key_finished_output(unit_nr, logger, cdft_constraint_section, "PROGRAM_RUN_INFO", mpi_io=mpi_io)
 
-      END DO
+      END SUBROUTINE write_cube
 
    END SUBROUTINE cdft_print_hirshfeld_density
 

@@ -518,12 +518,6 @@ CONTAINS
                END IF
             ELSE IF (mixed_cdft%run_type == mixed_cdft_serial) THEN
                IF (iforce_eval == 1) CYCLE
-               DO igroup = 1, SIZE(cdft_control%group)
-                  IF (.NOT. dft_control%qs_control%gapw) THEN
-                     DEALLOCATE (cdft_control%group(igroup)%coeff)
-                     DEALLOCATE (cdft_control%group(igroup)%atoms)
-                  END IF
-               END DO
                IF (cdft_control%type == outer_scf_becke_constraint) THEN
                   IF (.NOT. cdft_control%atomic_charges) DEALLOCATE (cdft_control%atoms)
                   IF (cdft_control%becke_control%cavity_confine) THEN

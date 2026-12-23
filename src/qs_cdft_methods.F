@@ -12,9 +12,7 @@
 !> \author Nico Holmberg [03.2017]
 ! **************************************************************************************************
 MODULE qs_cdft_methods
-   USE ao_util,                         ONLY: exp_radius_very_extended
    USE atomic_kind_types,               ONLY: atomic_kind_type,&
-                                              get_atomic_kind,&
                                               get_atomic_kind_set
    USE cell_types,                      ONLY: cell_type,&
                                               pbc
@@ -26,8 +24,10 @@ MODULE qs_cdft_methods
    USE cp_output_handling,              ONLY: cp_print_key_finished_output,&
                                               cp_print_key_unit_nr
    USE cp_realspace_grid_cube,          ONLY: cp_cube_to_pw
-   USE grid_api,                        ONLY: GRID_FUNC_AB,&
-                                              collocate_pgf_product
+   USE hirshfeld_methods,               ONLY: calculate_hirshfeld_normalization,&
+                                              hfun_scale,&
+                                              hirshfeld_integration,&
+                                              promolecule_density
    USE hirshfeld_types,                 ONLY: hirshfeld_type
    USE input_constants,                 ONLY: cdft_alpha_constraint,&
                                               cdft_beta_constraint,&
@@ -46,7 +46,7 @@ MODULE qs_cdft_methods
    USE pw_methods,                      ONLY: pw_axpy,&
                                               pw_integral_ab,&
                                               pw_integrate_function,&
-                                              pw_set,&
+                                              pw_multiply,&
                                               pw_zero
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_r3d_rs_type
@@ -57,7 +57,6 @@ MODULE qs_cdft_methods
    USE qs_cdft_utils,                   ONLY: becke_constraint_init,&
                                               cdft_constraint_print,&
                                               cdft_print_hirshfeld_density,&
-                                              hfun_scale,&
                                               hirshfeld_constraint_init
    USE qs_energy_types,                 ONLY: qs_energy_type
    USE qs_environment_types,            ONLY: get_qs_env,&
@@ -67,12 +66,6 @@ MODULE qs_cdft_methods
                                               qs_rho_type
    USE qs_subsys_types,                 ONLY: qs_subsys_get,&
                                               qs_subsys_type
-   USE realspace_grid_types,            ONLY: realspace_grid_desc_type,&
-                                              realspace_grid_type,&
-                                              rs_grid_create,&
-                                              rs_grid_release,&
-                                              rs_grid_zero,&
-                                              transfer_rs2pw
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -120,7 +113,7 @@ CONTAINS
          ! Integrate the smooth density contribution. GAPW one-center terms are added
          ! while the Kohn-Sham matrix is assembled.
          CALL cdft_constraint_integrate(qs_env)
-         IF (calculate_forces) CALL cdft_constraint_force(qs_env)
+         IF (calculate_forces) CALL becke_constraint_force(qs_env)
       END IF
       CALL timestop(handle)
 
@@ -590,538 +583,181 @@ CONTAINS
          IF (calc_pot) THEN
             ! Initialize the Hirshfeld constraint environment
             CALL hirshfeld_constraint_init(qs_env)
-            ! Calculate the Hirshfeld weight function and possibly the gradients
+            ! Calculate the Hirshfeld weight function
             CALL hirshfeld_constraint_low(qs_env)
          END IF
          ! Integrate the smooth density contribution. GAPW one-center terms are added
          ! while the Kohn-Sham matrix is assembled.
          CALL cdft_constraint_integrate(qs_env)
-         IF (calculate_forces) CALL cdft_constraint_force(qs_env)
+         IF (calculate_forces) CALL hirshfeld_constraint_force(qs_env)
       END IF
       CALL timestop(handle)
 
    END SUBROUTINE hirshfeld_constraint
 
 ! **************************************************************************************************
-!> \brief Calculates Hirshfeld constraints
+!> \brief Calculates the Hirshfeld weight functions
 !> \param qs_env ...
-!> \param just_gradients ...
 ! **************************************************************************************************
-   SUBROUTINE hirshfeld_constraint_low(qs_env, just_gradients)
+   SUBROUTINE hirshfeld_constraint_low(qs_env)
       TYPE(qs_environment_type), POINTER                 :: qs_env
-      LOGICAL, OPTIONAL                                  :: just_gradients
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'hirshfeld_constraint_low'
 
-      INTEGER :: atom_a, atoms_memory, atoms_memory_num, handle, i, iatom, iex, igroup, ikind, &
-         ithread, j, k, natom, npme, nthread, num_atoms, num_species, numexp, subpatch_pattern
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: num_species_small
-      INTEGER, DIMENSION(2, 3)                           :: bo
-      INTEGER, DIMENSION(3)                              :: lb_pw, lb_rs, ub_pw, ub_rs
-      INTEGER, DIMENSION(:), POINTER                     :: atom_list, cores
-      LOGICAL                                            :: my_just_gradients
-      LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: compute_charge, is_constraint
-      REAL(KIND=dp)                                      :: alpha, coef, eps_rho_rspace, exp_eval, &
-                                                            prefactor, radius
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: coefficients
-      REAL(KIND=dp), DIMENSION(3)                        :: dr_rs, r2, r_pbc, ra
-      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: pab
-      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
+      INTEGER                                            :: handle, iatom, igroup
       TYPE(cdft_control_type), POINTER                   :: cdft_control
-      TYPE(cell_type), POINTER                           :: cell
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(hirshfeld_constraint_type), POINTER           :: hirshfeld_control
       TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
-      TYPE(mp_para_env_type), POINTER                    :: para_env
-      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
-      TYPE(pw_r3d_rs_type), ALLOCATABLE, DIMENSION(:)    :: pw_single_dr
-      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r
-      TYPE(qs_rho_type), POINTER                         :: rho
-      TYPE(realspace_grid_desc_type), POINTER            :: auxbas_rs_desc
-      TYPE(realspace_grid_type)                          :: rs_rho_all, rs_rho_constr
-      TYPE(realspace_grid_type), ALLOCATABLE, &
-         DIMENSION(:)                                    :: rs_single, rs_single_charge, rs_single_dr
-
-      NULLIFY (atom_list, atomic_kind_set, dft_control, &
-               hirshfeld_env, particle_set, pw_env, auxbas_pw_pool, para_env, &
-               auxbas_rs_desc, cdft_control, pab, &
-               hirshfeld_control, cell, rho_r, rho)
+      TYPE(pw_r3d_rs_type)                               :: rho_group
 
       CALL timeset(routineN, handle)
-      CALL get_qs_env(qs_env, &
-                      atomic_kind_set=atomic_kind_set, &
-                      particle_set=particle_set, &
-                      natom=natom, &
-                      cell=cell, &
-                      rho=rho, &
-                      dft_control=dft_control, &
-                      para_env=para_env, &
-                      pw_env=pw_env)
-      CALL qs_rho_get(rho, rho_r=rho_r)
-
-      num_atoms = natom
-
+      CALL get_qs_env(qs_env, dft_control=dft_control, pw_env=pw_env)
+      CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
       cdft_control => dft_control%qs_control%cdft_control
       hirshfeld_control => cdft_control%hirshfeld_control
       hirshfeld_env => hirshfeld_control%hirshfeld_env
 
-      ! Check if only gradient should be calculated, if gradients should be precomputed
-      my_just_gradients = .FALSE.
-      IF (PRESENT(just_gradients)) my_just_gradients = just_gradients
-      IF (my_just_gradients) THEN
-         cdft_control%in_memory = .TRUE.
-         hirshfeld_control%print_density = .FALSE.
-      END IF
+      ! The density of all atoms is kept for the forces
+      CALL calculate_hirshfeld_normalization(qs_env, hirshfeld_env, hirshfeld_control%atomic_cutoff)
 
-      ALLOCATE (coefficients(natom))
-      ALLOCATE (is_constraint(natom))
-
-      subpatch_pattern = 0
-      eps_rho_rspace = dft_control%qs_control%eps_rho_rspace
-      radius = 100.0_dp
-
-      lb_pw(1:3) = rho_r(1)%pw_grid%bounds_local(1, 1:3)
-      ub_pw(1:3) = rho_r(1)%pw_grid%bounds_local(2, 1:3)
-
-      CALL pw_env_get(pw_env, auxbas_rs_desc=auxbas_rs_desc, &
-                      auxbas_pw_pool=auxbas_pw_pool)
-      CALL rs_grid_create(rs_rho_all, auxbas_rs_desc)
-      CALL rs_grid_zero(rs_rho_all)
-
-      dr_rs(1) = rs_rho_all%desc%dh(1, 1)
-      dr_rs(2) = rs_rho_all%desc%dh(2, 2)
-      dr_rs(3) = rs_rho_all%desc%dh(3, 3)
-      lb_rs(1) = LBOUND(rs_rho_all%r(:, :, :), 1)
-      lb_rs(2) = LBOUND(rs_rho_all%r(:, :, :), 2)
-      lb_rs(3) = LBOUND(rs_rho_all%r(:, :, :), 3)
-      ub_rs(1) = UBOUND(rs_rho_all%r(:, :, :), 1)
-      ub_rs(2) = UBOUND(rs_rho_all%r(:, :, :), 2)
-      ub_rs(3) = UBOUND(rs_rho_all%r(:, :, :), 3)
-
-      ! For each CDFT group
+      CALL auxbas_pw_pool%create_pw(rho_group)
       DO igroup = 1, SIZE(cdft_control%group)
-
-         IF (igroup == 2 .AND. .NOT. cdft_control%in_memory) THEN
-            CALL rs_grid_zero(rs_rho_all)
-         END IF
-         bo = cdft_control%group(igroup)%weight%pw_grid%bounds_local
-
-         ! Coefficients
-         coefficients(:) = 0.0_dp
-         is_constraint = .FALSE.
-         DO i = 1, SIZE(cdft_control%group(igroup)%atoms)
-            coefficients(cdft_control%group(igroup)%atoms(i)) = cdft_control%group(igroup)%coeff(i)
-            is_constraint(cdft_control%group(igroup)%atoms(i)) = .TRUE.
-         END DO
-
-         ! rs_rho_constr: Sum of isolated Gaussian densities over constraint atoms in this constraint group
-         CALL rs_grid_create(rs_rho_constr, auxbas_rs_desc)
-         CALL rs_grid_zero(rs_rho_constr)
-
-         ! rs_single: Gaussian density over single atoms when required
-         IF (hirshfeld_control%print_density .AND. igroup == 1) THEN
-            ALLOCATE (cdft_control%group(igroup)%hw_rho_atomic(cdft_control%natoms))
-            ALLOCATE (rs_single(cdft_control%natoms))
-            DO i = 1, cdft_control%natoms
-               CALL rs_grid_create(rs_single(i), auxbas_rs_desc)
-               CALL rs_grid_zero(rs_single(i))
-            END DO
-         END IF
-
-         ! Setup pw
-         CALL pw_zero(cdft_control%group(igroup)%weight)
-
-         CALL auxbas_pw_pool%create_pw(cdft_control%group(igroup)%hw_rho_total_constraint)
-         CALL pw_set(cdft_control%group(igroup)%hw_rho_total_constraint, 1.0_dp)
-
-         IF (igroup == 1) THEN
-            CALL auxbas_pw_pool%create_pw(cdft_control%hw_rho_total)
-            CALL pw_set(cdft_control%hw_rho_total, 1.0_dp)
-
-            IF (hirshfeld_control%print_density) THEN
-               DO iatom = 1, cdft_control%natoms
-                  CALL auxbas_pw_pool%create_pw(cdft_control%group(igroup)%hw_rho_atomic(iatom))
-                  CALL pw_set(cdft_control%group(igroup)%hw_rho_atomic(iatom), 1.0_dp)
-               END DO
-            END IF
-         END IF
-
-         IF (cdft_control%atomic_charges .AND. igroup == 1) THEN
-            ALLOCATE (cdft_control%group(igroup)%hw_rho_atomic_charge(cdft_control%natoms))
-            ALLOCATE (rs_single_charge(cdft_control%natoms))
-            ALLOCATE (compute_charge(natom))
-            compute_charge = .FALSE.
-
-            DO i = 1, cdft_control%natoms
-               CALL rs_grid_create(rs_single_charge(i), auxbas_rs_desc)
-               CALL rs_grid_zero(rs_single_charge(i))
-               compute_charge(cdft_control%atoms(i)) = .TRUE.
-            END DO
-
-            DO iatom = 1, cdft_control%natoms
-               CALL auxbas_pw_pool%create_pw(cdft_control%group(igroup)%hw_rho_atomic_charge(iatom))
-               CALL pw_set(cdft_control%group(igroup)%hw_rho_atomic_charge(iatom), 1.0_dp)
-            END DO
-         END IF
-
-         ALLOCATE (pab(1, 1))
-         nthread = 1
-         ithread = 0
-
-         DO ikind = 1, SIZE(atomic_kind_set)
-            numexp = hirshfeld_env%kind_shape_fn(ikind)%numexp
-            IF (numexp <= 0) CYCLE
-            CALL get_atomic_kind(atomic_kind_set(ikind), natom=num_species, atom_list=atom_list)
-            ALLOCATE (cores(num_species))
-
-            DO iex = 1, numexp
-               alpha = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
-               coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)
-               npme = 0
-               cores = 0
-               DO iatom = 1, num_species
-                  atom_a = atom_list(iatom)
-                  ra(:) = pbc(particle_set(atom_a)%r, cell)
-                  IF (rs_rho_all%desc%parallel .AND. .NOT. rs_rho_all%desc%distributed) THEN
-                     IF (MODULO(iatom, rs_rho_all%desc%group_size) == rs_rho_all%desc%my_pos) THEN
-                        npme = npme + 1
-                        cores(npme) = iatom
-                     END IF
-                  ELSE
-                     npme = npme + 1
-                     cores(npme) = iatom
-                  END IF
-               END DO
-               DO j = 1, npme
-                  iatom = cores(j)
-                  atom_a = atom_list(iatom)
-                  pab(1, 1) = coef*hirshfeld_env%charges(atom_a)
-                  ra(:) = pbc(particle_set(atom_a)%r, cell)
-
-                  IF (hirshfeld_control%use_atomic_cutoff) THEN
-                     radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
-                                                       ra=ra, rb=ra, rp=ra, &
-                                                       zetp=alpha, eps=hirshfeld_control%atomic_cutoff, &
-                                                       pab=pab, o1=0, o2=0, &  ! without map_consistent
-                                                       prefactor=1.0_dp, cutoff=0.0_dp)
-                  END IF
-
-                  IF (igroup == 1) THEN
-                     CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
-                                                [0.0_dp, 0.0_dp, 0.0_dp], 1.0_dp, pab, 0, 0, &
-                                                rs_rho_all, radius=radius, &
-                                                ga_gb_function=GRID_FUNC_AB, use_subpatch=.TRUE., &
-                                                subpatch_pattern=subpatch_pattern)
-                  END IF
-
-                  IF (is_constraint(atom_a)) THEN
-                     CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
-                                                [0.0_dp, 0.0_dp, 0.0_dp], coefficients(atom_a), &
-                                                pab, 0, 0, rs_rho_constr, &
-                                                radius=radius, &
-                                                ga_gb_function=GRID_FUNC_AB, use_subpatch=.TRUE., &
-                                                subpatch_pattern=subpatch_pattern)
-                  END IF
-
-                  IF (hirshfeld_control%print_density .AND. igroup == 1) THEN
-                     DO iatom = 1, cdft_control%natoms
-                        IF (atom_a == cdft_control%atoms(iatom)) EXIT
-                     END DO
-                     IF (iatom <= cdft_control%natoms) THEN
-                        CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
-                                                   [0.0_dp, 0.0_dp, 0.0_dp], 1.0_dp, pab, 0, 0, &
-                                                   rs_single(iatom), radius=radius, &
-                                                   ga_gb_function=GRID_FUNC_AB, use_subpatch=.TRUE., &
-                                                   subpatch_pattern=subpatch_pattern)
-                     END IF
-                  END IF
-
-                  IF (cdft_control%atomic_charges .AND. igroup == 1) THEN
-                     IF (compute_charge(atom_a)) THEN
-                        DO iatom = 1, cdft_control%natoms
-                           IF (atom_a == cdft_control%atoms(iatom)) EXIT
-                        END DO
-                        CPASSERT(iatom <= cdft_control%natoms)
-                        CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
-                                                   [0.0_dp, 0.0_dp, 0.0_dp], 1.0_dp, pab, 0, 0, &
-                                                   rs_single_charge(iatom), radius=radius, &
-                                                   ga_gb_function=GRID_FUNC_AB, use_subpatch=.TRUE., &
-                                                   subpatch_pattern=subpatch_pattern)
-                     END IF
-                  END IF
-
-               END DO
-            END DO
-            DEALLOCATE (cores)
-         END DO
-         DEALLOCATE (pab)
-
-         IF (igroup == 1) THEN
-            CALL transfer_rs2pw(rs_rho_all, cdft_control%hw_rho_total)
-         END IF
-
-         CALL transfer_rs2pw(rs_rho_constr, cdft_control%group(igroup)%hw_rho_total_constraint)
-         CALL rs_grid_release(rs_rho_constr)
-
-         ! Calculate weight function
-         CALL hfun_scale(cdft_control%group(igroup)%weight%array, &
-                         cdft_control%group(igroup)%hw_rho_total_constraint%array, &
-                         cdft_control%hw_rho_total%array, divide=.TRUE., &
-                         small=hirshfeld_control%eps_cutoff)
-
-         ! Calculate charges
-         IF (cdft_control%atomic_charges .AND. igroup == 1) THEN
-            DO i = 1, cdft_control%natoms
-               CALL transfer_rs2pw(rs_single_charge(i), cdft_control%group(igroup)%hw_rho_atomic_charge(i))
-               CALL hfun_scale(cdft_control%charge(i)%array, &
-                               cdft_control%group(igroup)%hw_rho_atomic_charge(i)%array, &
-                               cdft_control%hw_rho_total%array, divide=.TRUE., &
-                               small=hirshfeld_control%eps_cutoff)
-            END DO
-         END IF
-
-         IF (hirshfeld_control%print_density .AND. igroup == 1) THEN
-            DO i = 1, cdft_control%natoms
-               CALL transfer_rs2pw(rs_single(i), cdft_control%group(igroup)%hw_rho_atomic(i))
-            END DO
-         END IF
-
+         CALL promolecule_density(qs_env, hirshfeld_env, rho_group, hirshfeld_control%atomic_cutoff, &
+                                  cdft_control%group(igroup)%atoms, cdft_control%group(igroup)%coeff)
+         CALL hfun_scale(cdft_control%group(igroup)%weight, rho_group, hirshfeld_env%fnorm, &
+                         hirshfeld_control%eps_cutoff)
       END DO
+      IF (cdft_control%atomic_charges) THEN
+         DO iatom = 1, cdft_control%natoms
+            CALL promolecule_density(qs_env, hirshfeld_env, rho_group, hirshfeld_control%atomic_cutoff, &
+                                     cdft_control%atoms(iatom:iatom), [1.0_dp])
+            CALL hfun_scale(cdft_control%charge(iatom), rho_group, hirshfeld_env%fnorm, &
+                            hirshfeld_control%eps_cutoff)
+         END DO
+      END IF
+      CALL auxbas_pw_pool%give_back_pw(rho_group)
 
-      ! Print the densities of all groups if requested
       IF (hirshfeld_control%print_density) CALL cdft_print_hirshfeld_density(qs_env)
-
-      DO igroup = 1, SIZE(cdft_control%group)
-
-         CALL auxbas_pw_pool%give_back_pw(cdft_control%group(igroup)%hw_rho_total_constraint)
-
-         IF (.NOT. cdft_control%in_memory .AND. igroup == 1) THEN
-            CALL auxbas_pw_pool%give_back_pw(cdft_control%hw_rho_total)
-         END IF
-
-         IF (hirshfeld_control%print_density .AND. igroup == 1) THEN
-            DO i = 1, cdft_control%natoms
-               CALL rs_grid_release(rs_single(i))
-               CALL auxbas_pw_pool%give_back_pw(cdft_control%group(igroup)%hw_rho_atomic(i))
-            END DO
-            DEALLOCATE (rs_single)
-            DEALLOCATE (cdft_control%group(igroup)%hw_rho_atomic)
-         END IF
-
-         IF (cdft_control%atomic_charges .AND. igroup == 1) THEN
-            DO i = 1, cdft_control%natoms
-               CALL rs_grid_release(rs_single_charge(i))
-               CALL auxbas_pw_pool%give_back_pw(cdft_control%group(igroup)%hw_rho_atomic_charge(i))
-            END DO
-            DEALLOCATE (rs_single_charge)
-            DEALLOCATE (compute_charge)
-            DEALLOCATE (cdft_control%group(igroup)%hw_rho_atomic_charge)
-         END IF
-
-      END DO
-
-      IF (cdft_control%in_memory) THEN
-         DO igroup = 1, SIZE(cdft_control%group)
-            ALLOCATE (cdft_control%group(igroup)%gradients_x(1*natom, lb_pw(1):ub_pw(1), &
-                                                             lb_pw(2):ub_pw(2), lb_pw(3):ub_pw(3)))
-            cdft_control%group(igroup)%gradients_x(:, :, :, :) = 0.0_dp
-         END DO
-      END IF
-
-      IF (cdft_control%in_memory) THEN
-         DO igroup = 1, SIZE(cdft_control%group)
-
-            ALLOCATE (pab(1, 1))
-            nthread = 1
-            ithread = 0
-            atoms_memory = hirshfeld_control%atoms_memory
-
-            DO ikind = 1, SIZE(atomic_kind_set)
-               numexp = hirshfeld_env%kind_shape_fn(ikind)%numexp
-               IF (numexp <= 0) CYCLE
-               CALL get_atomic_kind(atomic_kind_set(ikind), natom=num_species, atom_list=atom_list)
-
-               ALLOCATE (pw_single_dr(num_species))
-               ALLOCATE (rs_single_dr(num_species))
-
-               DO i = 1, num_species
-                  CALL auxbas_pw_pool%create_pw(pw_single_dr(i))
-                  CALL pw_zero(pw_single_dr(i))
-               END DO
-
-               atoms_memory_num = SIZE([(j, j=1, num_species, atoms_memory)])
-
-               ! Can't store all pw grids, therefore split into groups of size atom_memory
-               ! Ideally this code should be re-written to be more memory efficient
-               IF (num_species > atoms_memory) THEN
-                  ALLOCATE (num_species_small(atoms_memory_num + 1))
-                  num_species_small(1:atoms_memory_num) = [(j, j=1, num_species, atoms_memory)]
-                  num_species_small(atoms_memory_num + 1) = num_species
-               ELSE
-                  ALLOCATE (num_species_small(2))
-                  num_species_small(:) = [1, num_species]
-               END IF
-
-               DO k = 1, SIZE(num_species_small) - 1
-                  IF (num_species > atoms_memory) THEN
-                     ALLOCATE (cores(num_species_small(k + 1) - (num_species_small(k) - 1)))
-                  ELSE
-                     ALLOCATE (cores(num_species))
-                  END IF
-
-                  DO i = num_species_small(k), num_species_small(k + 1)
-                     CALL rs_grid_create(rs_single_dr(i), auxbas_rs_desc)
-                     CALL rs_grid_zero(rs_single_dr(i))
-                  END DO
-                  DO iex = 1, numexp
-
-                     alpha = hirshfeld_env%kind_shape_fn(ikind)%zet(iex)
-                     coef = hirshfeld_env%kind_shape_fn(ikind)%coef(iex)
-                     prefactor = 2.0_dp*alpha
-                     npme = 0
-                     cores = 0
-
-                     DO iatom = 1, SIZE(cores)
-                        atom_a = atom_list(iatom + (num_species_small(k) - 1))
-                        ra(:) = pbc(particle_set(atom_a)%r, cell)
-
-                        IF (rs_rho_all%desc%parallel .AND. .NOT. rs_rho_all%desc%distributed) THEN
-                           IF (MODULO(iatom, rs_rho_all%desc%group_size) == rs_rho_all%desc%my_pos) THEN
-                              npme = npme + 1
-                              cores(npme) = iatom
-                           END IF
-                        ELSE
-                           npme = npme + 1
-                           cores(npme) = iatom
-                        END IF
-                     END DO
-                     DO j = 1, npme
-                        iatom = cores(j)
-                        atom_a = atom_list(iatom + (num_species_small(k) - 1))
-                        pab(1, 1) = coef*hirshfeld_env%charges(atom_a)
-                        ra(:) = pbc(particle_set(atom_a)%r, cell)
-                        subpatch_pattern = 0
-
-                        ! Calculate cutoff
-                        IF (hirshfeld_control%use_atomic_cutoff) THEN
-                           radius = exp_radius_very_extended(la_min=0, la_max=0, lb_min=0, lb_max=0, &
-                                                             ra=ra, rb=ra, rp=ra, &
-                                                             zetp=alpha, eps=hirshfeld_control%atomic_cutoff, &
-                                                             pab=pab, o1=0, o2=0, &  ! without map_consistent
-                                                             prefactor=1.0_dp, cutoff=0.0_dp)
-                        END IF
-
-                        CALL collocate_pgf_product(0, alpha, 0, 0, 0.0_dp, 0, ra, &
-                                                   [0.0_dp, 0.0_dp, 0.0_dp], prefactor, &
-                                                   pab, 0, 0, rs_single_dr(iatom + (num_species_small(k) - 1)), &
-                                                   radius=radius, &
-                                                   ga_gb_function=GRID_FUNC_AB, use_subpatch=.TRUE., &
-                                                   subpatch_pattern=subpatch_pattern)
-
-                     END DO
-                  END DO
-
-                  DO iatom = num_species_small(k), num_species_small(k + 1)
-                     CALL transfer_rs2pw(rs_single_dr(iatom), pw_single_dr(iatom))
-                     CALL rs_grid_release(rs_single_dr(iatom))
-                  END DO
-
-                  DEALLOCATE (cores)
-               END DO
-
-               DO iatom = 1, num_species
-                  atom_a = atom_list(iatom)
-                  cdft_control%group(igroup)%gradients_x(atom_a, :, :, :) = pw_single_dr(iatom)%array(:, :, :)
-                  CALL auxbas_pw_pool%give_back_pw(pw_single_dr(iatom))
-               END DO
-
-               DEALLOCATE (rs_single_dr)
-               DEALLOCATE (num_species_small)
-               DEALLOCATE (pw_single_dr)
-            END DO
-            DEALLOCATE (pab)
-         END DO
-      END IF
-
-      IF (cdft_control%in_memory) THEN
-         DO igroup = 1, SIZE(cdft_control%group)
-            ALLOCATE (cdft_control%group(igroup)%gradients_y(1*num_atoms, lb_pw(1):ub_pw(1), &
-                                                             lb_pw(2):ub_pw(2), lb_pw(3):ub_pw(3)))
-            ALLOCATE (cdft_control%group(igroup)%gradients_z(1*num_atoms, lb_pw(1):ub_pw(1), &
-                                                             lb_pw(2):ub_pw(2), lb_pw(3):ub_pw(3)))
-            cdft_control%group(igroup)%gradients_y(:, :, :, :) = cdft_control%group(igroup)%gradients_x(:, :, :, :)
-            cdft_control%group(igroup)%gradients_z(:, :, :, :) = cdft_control%group(igroup)%gradients_x(:, :, :, :)
-         END DO
-      END IF
-
-      ! Calculate gradient if requested
-      IF (cdft_control%in_memory) THEN
-
-         DO igroup = 1, SIZE(cdft_control%group)
-
-            ! Coefficients
-            coefficients(:) = 0.0_dp
-            is_constraint = .FALSE.
-            DO i = 1, SIZE(cdft_control%group(igroup)%atoms)
-               coefficients(cdft_control%group(igroup)%atoms(i)) = cdft_control%group(igroup)%coeff(i)
-               is_constraint(cdft_control%group(igroup)%atoms(i)) = .TRUE.
-            END DO
-
-            DO k = lb_pw(3), ub_pw(3)
-               DO j = lb_pw(2), ub_pw(2)
-                  DO i = lb_pw(1), ub_pw(1)
-                  DO iatom = 1, natom
-
-                     ra(:) = particle_set(iatom)%r
-
-                     IF (cdft_control%hw_rho_total%array(i, j, k) > hirshfeld_control%eps_cutoff) THEN
-
-                        exp_eval = (coefficients(iatom) - &
-                                    cdft_control%group(igroup)%weight%array(i, j, k))/ &
-                                   cdft_control%hw_rho_total%array(i, j, k)
-
-                        r2 = REAL(i - rho_r(1)%pw_grid%bounds(1, 1), dp)* &
-                             rho_r(1)%pw_grid%dh(:, 1) + &
-                             REAL(j - rho_r(1)%pw_grid%bounds(1, 2), dp)* &
-                             rho_r(1)%pw_grid%dh(:, 2) + &
-                             REAL(k - rho_r(1)%pw_grid%bounds(1, 3), dp)* &
-                             rho_r(1)%pw_grid%dh(:, 3)
-                        r_pbc = pbc(ra, r2, cell)
-
-                        ! Store gradient d/dR_x w, including term: (r_x - R_x)
-                        cdft_control%group(igroup)%gradients_x(iatom, i, j, k) = &
-                           cdft_control%group(igroup)%gradients_x(iatom, i, j, k)* &
-                           r_pbc(1)*exp_eval
-
-                        ! Store gradient d/dR_y w, including term: (r_y - R_y)
-                        cdft_control%group(igroup)%gradients_y(iatom, i, j, k) = &
-                           cdft_control%group(igroup)%gradients_y(iatom, i, j, k)* &
-                           r_pbc(2)*exp_eval
-
-                        ! Store gradient d/dR_z w, including term:(r_z - R_z)
-                        cdft_control%group(igroup)%gradients_z(iatom, i, j, k) = &
-                           cdft_control%group(igroup)%gradients_z(iatom, i, j, k)* &
-                           r_pbc(3)*exp_eval
-
-                     END IF
-                  END DO
-                  END DO
-               END DO
-            END DO
-         END DO
-         CALL auxbas_pw_pool%give_back_pw(cdft_control%hw_rho_total)
-      END IF
-
-      CALL rs_grid_release(rs_rho_all)
-
-      IF (ALLOCATED(coefficients)) DEALLOCATE (coefficients)
-      IF (ALLOCATED(is_constraint)) DEALLOCATE (is_constraint)
 
       CALL timestop(handle)
 
    END SUBROUTINE hirshfeld_constraint_low
+
+! **************************************************************************************************
+!> \brief Calculates the forces due to a Hirshfeld constraint. With the promolecule density D, the
+!>        density n_A of atom A and the group weight w = SUM_A c_A*n_A/D
+!>           d/dR_A INT rho*w = c_A*INT rho/D*dn_A/dR_A - INT rho*w/D*dn_A/dR_A
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE hirshfeld_constraint_force(qs_env)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'hirshfeld_constraint_force'
+
+      INTEGER                                            :: handle, i, iatom, igroup, ispin, natom
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: integral
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: deriv, gradient
+      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
+      TYPE(cdft_control_type), POINTER                   :: cdft_control
+      TYPE(cdft_group_type), POINTER                     :: group
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(hirshfeld_constraint_type), POINTER           :: hirshfeld_control
+      TYPE(hirshfeld_type), POINTER                      :: hirshfeld_env
+      TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
+      TYPE(pw_r3d_rs_type)                               :: rho_group, rho_weight
+      TYPE(pw_r3d_rs_type), ALLOCATABLE, DIMENSION(:)    :: rho_norm
+      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r
+      TYPE(qs_force_type), DIMENSION(:), POINTER         :: force
+      TYPE(qs_rho_type), POINTER                         :: rho
+
+      CALL timeset(routineN, handle)
+      CALL get_qs_env(qs_env, atomic_kind_set=atomic_kind_set, dft_control=dft_control, force=force, &
+                      natom=natom, pw_env=pw_env, rho=rho)
+      CALL qs_rho_get(rho, rho_r=rho_r)
+      CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool)
+      cdft_control => dft_control%qs_control%cdft_control
+      hirshfeld_control => cdft_control%hirshfeld_control
+      hirshfeld_env => hirshfeld_control%hirshfeld_env
+
+      ALLOCATE (rho_norm(SIZE(rho_r)))
+      DO ispin = 1, SIZE(rho_r)
+         CALL auxbas_pw_pool%create_pw(rho_norm(ispin))
+         CALL hfun_scale(rho_norm(ispin), rho_r(ispin), hirshfeld_env%fnorm, hirshfeld_control%eps_cutoff)
+      END DO
+      CALL auxbas_pw_pool%create_pw(rho_group)
+      CALL auxbas_pw_pool%create_pw(rho_weight)
+      CALL pw_zero(rho_weight)
+
+      ALLOCATE (integral(natom), deriv(3, natom), gradient(3, natom))
+      gradient = 0.0_dp
+      DO igroup = 1, SIZE(cdft_control%group)
+         group => cdft_control%group(igroup)
+         CALL pw_zero(rho_group)
+         DO ispin = 1, SIZE(rho_r)
+            CALL pw_axpy(rho_norm(ispin), rho_group, &
+                         cdft_control%strength(igroup)*cdft_spin_factor(group%constraint_type, ispin))
+         END DO
+         CALL pw_multiply(rho_weight, rho_group, group%weight)
+         deriv = 0.0_dp
+         CALL hirshfeld_integration(qs_env, hirshfeld_env, rho_group, integral, deriv, &
+                                    hirshfeld_control%atomic_cutoff, group%atoms)
+         DO i = 1, SIZE(group%atoms)
+            iatom = group%atoms(i)
+            gradient(:, iatom) = gradient(:, iatom) + group%coeff(i)*deriv(:, iatom)
+         END DO
+      END DO
+      deriv = 0.0_dp
+      CALL hirshfeld_integration(qs_env, hirshfeld_env, rho_weight, integral, deriv, &
+                                 hirshfeld_control%atomic_cutoff)
+      gradient(:, :) = gradient - deriv
+
+      ! The contributions of all processes are summed up in qs_force
+      CALL get_atomic_kind_set(atomic_kind_set, atom_of_kind=atom_of_kind, kind_of=kind_of)
+      DO iatom = 1, natom
+         ASSOCIATE (rho_elec => force(kind_of(iatom))%rho_elec(:, atom_of_kind(iatom)))
+            rho_elec(:) = rho_elec + gradient(:, iatom)
+         END ASSOCIATE
+      END DO
+
+      DO ispin = 1, SIZE(rho_r)
+         CALL auxbas_pw_pool%give_back_pw(rho_norm(ispin))
+      END DO
+      CALL auxbas_pw_pool%give_back_pw(rho_group)
+      CALL auxbas_pw_pool%give_back_pw(rho_weight)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE hirshfeld_constraint_force
+
+! **************************************************************************************************
+!> \brief Factor of a spin density in the density that a constraint acts on
+!> \param constraint_type ...
+!> \param ispin ...
+!> \return ...
+! **************************************************************************************************
+   FUNCTION cdft_spin_factor(constraint_type, ispin) RESULT(factor)
+      INTEGER, INTENT(IN)                                :: constraint_type, ispin
+      REAL(KIND=dp)                                      :: factor
+
+      SELECT CASE (constraint_type)
+      CASE (cdft_charge_constraint)
+         factor = 1.0_dp
+      CASE (cdft_magnetization_constraint)
+         factor = MERGE(1.0_dp, -1.0_dp, ispin == 1)
+      CASE (cdft_alpha_constraint)
+         factor = MERGE(1.0_dp, 0.0_dp, ispin == 1)
+      CASE (cdft_beta_constraint)
+         factor = MERGE(1.0_dp, 0.0_dp, ispin == 2)
+      CASE DEFAULT
+         CPABORT("Unknown constraint type.")
+      END SELECT
+
+   END FUNCTION cdft_spin_factor
 
 ! **************************************************************************************************
 !> \brief Calculates the value of a CDFT constraint by integrating the product of the CDFT
@@ -1173,7 +809,6 @@ CONTAINS
       ALLOCATE (target_val(nvar))
       ALLOCATE (dE(nvar))
       strength(:) = cdft_control%strength(:)
-      sign = 1.0_dp
       dE = 0.0_dp
       dvol = group(1)%weight%pw_grid%dvol
       IF (cdft_control%atomic_charges) THEN
@@ -1184,24 +819,8 @@ CONTAINS
       ! Calculate value of constraint i.e. int ( rho(r) w(r) dr)
       DO i = 1, dft_control%nspins
          DO igroup = 1, SIZE(group)
-            SELECT CASE (group(igroup)%constraint_type)
-            CASE (cdft_charge_constraint)
-               sign = 1.0_dp
-            CASE (cdft_magnetization_constraint)
-               IF (i == 1) THEN
-                  sign = 1.0_dp
-               ELSE
-                  sign = -1.0_dp
-               END IF
-            CASE (cdft_alpha_constraint)
-               sign = 1.0_dp
-               IF (i == 2) CYCLE
-            CASE (cdft_beta_constraint)
-               sign = 1.0_dp
-               IF (i == 1) CYCLE
-            CASE DEFAULT
-               CPABORT("Unknown constraint type.")
-            END SELECT
+            sign = cdft_spin_factor(group(igroup)%constraint_type, i)
+            IF (sign == 0.0_dp) CYCLE
             IF (is_becke .AND. (cdft_control%external_control .AND. becke_control%cavity_confine)) THEN
                ! With external control, we can use cavity_mat as a mask to kahan sum
                eps_cavity = becke_control%eps_cavity
@@ -1251,13 +870,13 @@ CONTAINS
    END SUBROUTINE cdft_constraint_integrate
 
 ! **************************************************************************************************
-!> \brief Calculates atomic forces due to a CDFT constraint (Becke or Hirshfeld)
+!> \brief Calculates atomic forces due to a Becke constraint
 !> \param qs_env ...
 ! **************************************************************************************************
-   SUBROUTINE cdft_constraint_force(qs_env)
+   SUBROUTINE becke_constraint_force(qs_env)
       TYPE(qs_environment_type), POINTER                 :: qs_env
 
-      CHARACTER(LEN=*), PARAMETER :: routineN = 'cdft_constraint_force'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'becke_constraint_force'
 
       INTEGER                                            :: handle, i, iatom, igroup, ikind, ispin, &
                                                             j, k, natom, nvar
@@ -1317,15 +936,8 @@ CONTAINS
       dvol = cdft_control%group(1)%weight%pw_grid%dvol
       sign = 1.0_dp
 
-      IF (cdft_control%type == outer_scf_becke_constraint) THEN
-         IF (.NOT. cdft_control%becke_control%in_memory) THEN
-            CALL becke_constraint_low(qs_env, just_gradients=.TRUE.)
-         END IF
-
-      ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-         IF (.NOT. cdft_control%in_memory) THEN
-            CALL hirshfeld_constraint_low(qs_env, just_gradients=.TRUE.)
-         END IF
+      IF (.NOT. cdft_control%becke_control%in_memory) THEN
+         CALL becke_constraint_low(qs_env, just_gradients=.TRUE.)
       END IF
 
       ! If no Becke Gaussian confinement
@@ -1362,35 +974,11 @@ CONTAINS
                               CPABORT("Unknown constraint type.")
                            END SELECT
 
-                           IF (cdft_control%type == outer_scf_becke_constraint) THEN
-
-                              cdft_control%group(igroup)%integrated(:, iatom) = &
-                                 cdft_control%group(igroup)%integrated(:, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients(3*(iatom - 1) + 1:3*(iatom - 1) + 3, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                           ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-
-                              cdft_control%group(igroup)%integrated(1, iatom) = &
-                                 cdft_control%group(igroup)%integrated(1, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_x(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                              cdft_control%group(igroup)%integrated(2, iatom) = &
-                                 cdft_control%group(igroup)%integrated(2, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_y(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                              cdft_control%group(igroup)%integrated(3, iatom) = &
-                                 cdft_control%group(igroup)%integrated(3, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_z(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                           END IF
+                           cdft_control%group(igroup)%integrated(:, iatom) = &
+                              cdft_control%group(igroup)%integrated(:, iatom) + sign* &
+                              cdft_control%group(igroup)%gradients(3*(iatom - 1) + 1:3*(iatom - 1) + 3, k, j, i) &
+                              *rho_r(ispin)%array(k, j, i) &
+                              *dvol
 
                         END DO
                      END DO
@@ -1431,35 +1019,11 @@ CONTAINS
                            END SELECT
 
                            ! Integrate gradient of weight function
-                           IF (cdft_control%type == outer_scf_becke_constraint) THEN
-
-                              cdft_control%group(igroup)%integrated(:, iatom) = &
-                                 cdft_control%group(igroup)%integrated(:, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients(3*(iatom - 1) + 1:3*(iatom - 1) + 3, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                           ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-
-                              cdft_control%group(igroup)%integrated(1, iatom) = &
-                                 cdft_control%group(igroup)%integrated(1, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_x(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                              cdft_control%group(igroup)%integrated(2, iatom) = &
-                                 cdft_control%group(igroup)%integrated(2, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_y(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                              cdft_control%group(igroup)%integrated(3, iatom) = &
-                                 cdft_control%group(igroup)%integrated(3, iatom) + sign* &
-                                 cdft_control%group(igroup)%gradients_z(iatom, k, j, i) &
-                                 *rho_r(ispin)%array(k, j, i) &
-                                 *dvol
-
-                           END IF
+                           cdft_control%group(igroup)%integrated(:, iatom) = &
+                              cdft_control%group(igroup)%integrated(:, iatom) + sign* &
+                              cdft_control%group(igroup)%gradients(3*(iatom - 1) + 1:3*(iatom - 1) + 3, k, j, i) &
+                              *rho_r(ispin)%array(k, j, i) &
+                              *dvol
 
                         END DO
                      END DO
@@ -1470,17 +1034,9 @@ CONTAINS
       END IF
 
       IF (.NOT. cdft_control%transfer_pot) THEN
-         IF (cdft_control%type == outer_scf_becke_constraint) THEN
-            DO igroup = 1, SIZE(group)
-               DEALLOCATE (cdft_control%group(igroup)%gradients)
-            END DO
-         ELSE IF (cdft_control%type == outer_scf_hirshfeld_constraint) THEN
-            DO igroup = 1, SIZE(group)
-               DEALLOCATE (cdft_control%group(igroup)%gradients_x)
-               DEALLOCATE (cdft_control%group(igroup)%gradients_y)
-               DEALLOCATE (cdft_control%group(igroup)%gradients_z)
-            END DO
-         END IF
+         DO igroup = 1, SIZE(group)
+            DEALLOCATE (cdft_control%group(igroup)%gradients)
+         END DO
       END IF
 
       DO igroup = 1, SIZE(group)
@@ -1508,7 +1064,7 @@ CONTAINS
 
       CALL timestop(handle)
 
-   END SUBROUTINE cdft_constraint_force
+   END SUBROUTINE becke_constraint_force
 
 ! **************************************************************************************************
 !> \brief Prepare CDFT fragment constraints. Fragment densities are read from cube files, multiplied
