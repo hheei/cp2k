@@ -1473,7 +1473,6 @@ CONTAINS
 
       IF (fsign) THEN
          ! cin/rinout -> gin
-         tbuf = z_zero
          IF (use_real .AND. has_local_slab) THEN
             r1buf_1d(1:SIZE(sbuf)) => sbuf
             c_view(1:nx, 1:ny, 1:nz) => r1buf_1d(1:nx*ny*nz)
@@ -1515,7 +1514,7 @@ CONTAINS
          END IF
 
          ! Clear sbuf only after fft_2d so it never clobbers c_view (aliased to r1buf).
-         sbuf = z_zero
+         IF (test .OR. alltoall_sgl .OR. mg == 0) sbuf = z_zero
 
          IF (test) THEN
             sum_data = ABS(SUM(tbuf))
@@ -1550,8 +1549,15 @@ CONTAINS
 
       ELSE
          ! gin -> cin/rinout
-         sbuf = z_zero
-         tbuf = z_zero
+         ! Backward zeroing: sbuf needs clearing for debug, alltoall_sgl padding reads,
+         ! or zero local rays; tbuf needs clearing only for debug, zero local rays,
+         ! or incomplete YZ ray coverage.
+         IF (test .OR. alltoall_sgl .OR. mg == 0) sbuf = z_zero
+         IF (test .OR. mg == 0 .OR. &
+             SUM(INT(nyzray(0:fft_scratch_size%numtask - 1), KIND=int_8)) /= &
+             INT(ny, KIND=int_8)*INT(nz, KIND=int_8)) THEN
+            tbuf = z_zero
+         END IF
 
          IF (test) THEN
             sum_data = ABS(SUM(gin))
@@ -2070,7 +2076,7 @@ CONTAINS
       COMPLEX(KIND=sp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: ss, tt
       INTEGER                                            :: handle, ip, ir, ix, ixx, iy, iz, mpr, &
-                                                            nm, np, nr, nx
+                                                            nm, np, nr, nthreads, nx
       INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: rcount, rdispl, scount, sdispl
 
       CALL timeset(routineN, handle)
@@ -2120,28 +2126,55 @@ CONTAINS
       END IF
 
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
-!$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
-!$OMP             PRIVATE(ixx,ir,iy,iz,ix) &
-!$OMP             SHARED(np,nray,nx,alltoall_sgl,yzp,tt,rr,tb)
-      DO ip = 0, np - 1
+      nthreads = 1
+!$    nthreads = omp_get_max_threads()
+      IF (nx >= nthreads) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) &
+!$OMP             PRIVATE(ip, ixx, ir, iy, iz, ix) &
+!$OMP             SHARED(np, nray, nx, alltoall_sgl, yzp, tt, rr, tb)
          DO ix = 1, nx
-            ixx = nray(ip)*(ix - 1)
-            IF (alltoall_sgl) THEN
-               DO ir = 1, nray(ip)
-                  iy = yzp(1, ir, ip)
-                  iz = yzp(2, ir, ip)
-                  tb(iy, iz, ix) = tt(ir + ixx, ip)
-               END DO
-            ELSE
-               DO ir = 1, nray(ip)
-                  iy = yzp(1, ir, ip)
-                  iz = yzp(2, ir, ip)
-                  tb(iy, iz, ix) = rr(ir + ixx, ip)
-               END DO
-            END IF
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               IF (alltoall_sgl) THEN
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     tb(iy, iz, ix) = tt(ir + ixx, ip)
+                  END DO
+               ELSE
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     tb(iy, iz, ix) = rr(ir + ixx, ip)
+                  END DO
+               END IF
+            END DO
          END DO
-      END DO
 !$OMP END PARALLEL DO
+      ELSE
+!$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
+!$OMP             PRIVATE(ip, ixx, ir, iy, iz, ix) &
+!$OMP             SHARED(np, nray, nx, alltoall_sgl, yzp, tt, rr, tb)
+         DO ix = 1, nx
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               IF (alltoall_sgl) THEN
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     tb(iy, iz, ix) = tt(ir + ixx, ip)
+                  END DO
+               ELSE
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     tb(iy, iz, ix) = rr(ir + ixx, ip)
+                  END DO
+               END IF
+            END DO
+         END DO
+!$OMP END PARALLEL DO
+      END IF
 
       CALL timestop(handle)
 
@@ -2184,7 +2217,7 @@ CONTAINS
       COMPLEX(KIND=sp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: ss, tt
       INTEGER                                            :: handle, ip, ir, ix, ixx, iy, iz, mpr, &
-                                                            nm, np, nr, nx
+                                                            nm, np, nr, nthreads, nx
       INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: rcount, rdispl, scount, sdispl
 
       CALL timeset(routineN, handle)
@@ -2206,28 +2239,55 @@ CONTAINS
       END IF
 
       nx = bo(2, 1, mpr) - bo(1, 1, mpr) + 1
+      nthreads = 1
+!$    nthreads = omp_get_max_threads()
+      IF (nx >= nthreads) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) &
+!$OMP             PRIVATE(ip, ixx, ir, iy, iz, ix) &
+!$OMP             SHARED(np, nray, nx, alltoall_sgl, yzp, tb, tt, rr)
+         DO ix = 1, nx
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               IF (alltoall_sgl) THEN
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     tt(ir + ixx, ip) = CMPLX(tb(iy, iz, ix), KIND=sp)
+                  END DO
+               ELSE
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     rr(ir + ixx, ip) = tb(iy, iz, ix)
+                  END DO
+               END IF
+            END DO
+         END DO
+!$OMP END PARALLEL DO
+      ELSE
 !$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) &
 !$OMP             PRIVATE(ip, ixx, ir, iy, iz, ix) &
-!$OMP             SHARED(np,nray,nx,alltoall_sgl,yzp,tb,tt,rr)
-      DO ip = 0, np - 1
+!$OMP             SHARED(np, nray, nx, alltoall_sgl, yzp, tb, tt, rr)
          DO ix = 1, nx
-            ixx = nray(ip)*(ix - 1)
-            IF (alltoall_sgl) THEN
-               DO ir = 1, nray(ip)
-                  iy = yzp(1, ir, ip)
-                  iz = yzp(2, ir, ip)
-                  tt(ir + ixx, ip) = CMPLX(tb(iy, iz, ix), KIND=sp)
-               END DO
-            ELSE
-               DO ir = 1, nray(ip)
-                  iy = yzp(1, ir, ip)
-                  iz = yzp(2, ir, ip)
-                  rr(ir + ixx, ip) = tb(iy, iz, ix)
-               END DO
-            END IF
+            DO ip = 0, np - 1
+               ixx = nray(ip)*(ix - 1)
+               IF (alltoall_sgl) THEN
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     tt(ir + ixx, ip) = CMPLX(tb(iy, iz, ix), KIND=sp)
+                  END DO
+               ELSE
+                  DO ir = 1, nray(ip)
+                     iy = yzp(1, ir, ip)
+                     iz = yzp(2, ir, ip)
+                     rr(ir + ixx, ip) = tb(iy, iz, ix)
+                  END DO
+               END IF
+            END DO
          END DO
-      END DO
 !$OMP END PARALLEL DO
+      END IF
       nm = MAXVAL(nray(0:np - 1))
       nr = nray(my_pos)
 !$OMP PARALLEL DO DEFAULT(NONE), &
