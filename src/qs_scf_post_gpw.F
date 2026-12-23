@@ -136,6 +136,7 @@ MODULE qs_scf_post_gpw
                                               pw_derive,&
                                               pw_integrate_function,&
                                               pw_scale,&
+                                              pw_set,&
                                               pw_transfer,&
                                               pw_zero
    USE pw_poisson_methods,              ONLY: pw_poisson_solve
@@ -4104,16 +4105,20 @@ CONTAINS
          CALL auxbas_pw_pool%create_pw(aux_r)
 
          boundary_condition = pw_env%poisson_env%parameters%ps_implicit_params%boundary_condition
-         SELECT CASE (boundary_condition)
-         CASE (PERIODIC_BC, MIXED_PERIODIC_BC)
-            CALL pw_copy(poisson_env%implicit_env%dielectric%eps, aux_r)
-         CASE (MIXED_BC, NEUMANN_BC)
-            CALL pw_shrink(pw_env%poisson_env%parameters%ps_implicit_params%neumann_directions, &
-                           pw_env%poisson_env%implicit_env%dct_env%dests_shrink, &
-                           pw_env%poisson_env%implicit_env%dct_env%srcs_shrink, &
-                           pw_env%poisson_env%implicit_env%dct_env%bounds_local_shftd, &
-                           poisson_env%implicit_env%dielectric%eps, aux_r)
-         END SELECT
+         IF (.NOT. poisson_env%parameters%has_dielectric) THEN
+            CALL pw_set(aux_r, 1.0_dp)
+         ELSE
+            SELECT CASE (boundary_condition)
+            CASE (PERIODIC_BC, MIXED_PERIODIC_BC)
+               CALL pw_copy(poisson_env%implicit_env%dielectric%eps, aux_r)
+            CASE (MIXED_BC, NEUMANN_BC)
+               CALL pw_shrink(pw_env%poisson_env%parameters%ps_implicit_params%neumann_directions, &
+                              pw_env%poisson_env%implicit_env%dct_env%dests_shrink, &
+                              pw_env%poisson_env%implicit_env%dct_env%srcs_shrink, &
+                              pw_env%poisson_env%implicit_env%dct_env%bounds_local_shftd, &
+                              poisson_env%implicit_env%dielectric%eps, aux_r)
+            END SELECT
+         END IF
 
          CALL cp_pw_to_cube(aux_r, unit_nr, "DIELECTRIC CONSTANT", particles=particles, zeff=zcharge, &
                             stride=section_get_ivals(dft_section, "PRINT%IMPLICIT_PSOLVER%DIELECTRIC_CUBE%STRIDE"), &

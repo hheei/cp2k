@@ -103,21 +103,26 @@ CONTAINS
                CALL pw_pool%give_back_pw(ps_implicit_env%initial_guess)
                DEALLOCATE (ps_implicit_env%initial_guess)
             END IF
-            CALL pw_pool%give_back_pw(ps_implicit_env%v_eps)
+            IF (ASSOCIATED(ps_implicit_env%v_eps)) THEN
+               CALL pw_pool%give_back_pw(ps_implicit_env%v_eps)
+               DEALLOCATE (ps_implicit_env%v_eps)
+            END IF
             CALL pw_pool%give_back_pw(ps_implicit_env%cstr_charge)
-            DEALLOCATE (ps_implicit_env%v_eps, ps_implicit_env%cstr_charge)
+            DEALLOCATE (ps_implicit_env%cstr_charge)
             CALL dbc_release(ps_implicit_env%contacts, do_dbc_cube, pw_pool=pw_pool)
          ELSE
             IF (ASSOCIATED(ps_implicit_env%initial_guess)) THEN
                CALL ps_implicit_env%initial_guess%release()
                DEALLOCATE (ps_implicit_env%initial_guess)
             END IF
-            CALL ps_implicit_env%v_eps%release()
+            IF (ASSOCIATED(ps_implicit_env%v_eps)) THEN
+               CALL ps_implicit_env%v_eps%release()
+               DEALLOCATE (ps_implicit_env%v_eps)
+            END IF
             IF (ASSOCIATED(ps_implicit_env%cstr_charge)) THEN
                CALL ps_implicit_env%cstr_charge%release()
                DEALLOCATE (ps_implicit_env%cstr_charge)
             END IF
-            DEALLOCATE (ps_implicit_env%v_eps)
             CALL dbc_release(ps_implicit_env%contacts, do_dbc_cube)
          END IF
 

@@ -1683,7 +1683,8 @@ CONTAINS
             ! functional derivative of the Hartree energy wrt the density in the presence of dielectric
             ! (vhartree + v_eps); v_eps is nonzero only if the dielectric constant is defind as a function
             ! of the charge density
-            IF (poisson_env%parameters%solver == pw_poisson_implicit) THEN
+            IF (poisson_env%parameters%solver == pw_poisson_implicit .AND. &
+                poisson_env%parameters%has_dielectric) THEN
                dvol = poisson_env%implicit_env%v_eps%pw_grid%dvol
                CALL pw_axpy(poisson_env%implicit_env%v_eps, v_rspace_new(ispin), dvol)
             END IF
@@ -1819,7 +1820,8 @@ CONTAINS
                END DO
             END IF
             ! extra contribution attributed to the dependency of the dielectric constant to the charge density
-            IF (poisson_env%parameters%solver == pw_poisson_implicit) THEN
+            IF (poisson_env%parameters%solver == pw_poisson_implicit .AND. &
+                poisson_env%parameters%has_dielectric) THEN
                dvol = poisson_env%implicit_env%v_eps%pw_grid%dvol
                CALL pw_axpy(poisson_env%implicit_env%v_eps, v_rspace_used, dvol)
             END IF

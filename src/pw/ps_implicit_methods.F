@@ -112,25 +112,24 @@ CONTAINS
          boundary_condition = poisson_params%ps_implicit_params%boundary_condition
          neumann_directions = poisson_params%ps_implicit_params%neumann_directions
 
-! create dielectric
-         NULLIFY (ps_implicit_env%dielectric)
-         SELECT CASE (boundary_condition)
-         CASE (PERIODIC_BC, MIXED_PERIODIC_BC)
-            CALL dielectric_create(ps_implicit_env%dielectric, pw_pool, poisson_params%dielectric_params)
-         CASE (NEUMANN_BC, MIXED_BC)
-            CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
-            CALL dielectric_create(ps_implicit_env%dielectric, pw_pool_xpndd, poisson_params%dielectric_params)
-            CALL pw_pool_release(pw_pool_xpndd)
-         END SELECT
+! create dielectric and v_eps, neither is needed in vacuum
+         NULLIFY (ps_implicit_env%dielectric, ps_implicit_env%v_eps)
+         IF (poisson_params%has_dielectric) THEN
+            SELECT CASE (boundary_condition)
+            CASE (PERIODIC_BC, MIXED_PERIODIC_BC)
+               CALL dielectric_create(ps_implicit_env%dielectric, pw_pool, poisson_params%dielectric_params)
+            CASE (NEUMANN_BC, MIXED_BC)
+               CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
+               CALL dielectric_create(ps_implicit_env%dielectric, pw_pool_xpndd, poisson_params%dielectric_params)
+               CALL pw_pool_release(pw_pool_xpndd)
+            END SELECT
+            ALLOCATE (ps_implicit_env%v_eps)
+            CALL pw_pool%create_pw(ps_implicit_env%v_eps)
+            CALL pw_zero(ps_implicit_env%v_eps)
+         END IF
 
 ! initial guess
          NULLIFY (ps_implicit_env%initial_guess)
-
-! v_eps
-         NULLIFY (ps_implicit_env%v_eps)
-         ALLOCATE (ps_implicit_env%v_eps)
-         CALL pw_pool%create_pw(ps_implicit_env%v_eps)
-         CALL pw_zero(ps_implicit_env%v_eps)
 
 ! constraint charge
          NULLIFY (ps_implicit_env%cstr_charge)
@@ -213,6 +212,18 @@ CONTAINS
       dielectric => poisson_env%implicit_env%dielectric
       green => poisson_env%green_fft
       ps_implicit_env => poisson_env%implicit_env
+
+      IF (.NOT. poisson_env%parameters%has_dielectric) THEN
+! the operator P vanishes: \Delta(v) = 4 \pi \rho
+         CALL apply_inv_laplace_operator_fft(pw_pool, green, density, v_new)
+         CALL pw_scale(v_new, fourpi)
+         IF (PRESENT(ehartree)) THEN
+            CALL ps_implicit_compute_ehartree(density, v_new, ehartree)
+            ps_implicit_env%ehartree = ehartree
+         END IF
+         CALL timestop(handle)
+         RETURN
+      END IF
 
       tol = poisson_env%parameters%ps_implicit_params%tol
       omega = poisson_env%parameters%ps_implicit_params%omega
@@ -374,6 +385,29 @@ CONTAINS
       END SELECT
 
       CALL pw_pool_create(pw_pool_xpndd, pw_grid=poisson_env%dct_pw_grid)
+
+      IF (.NOT. poisson_env%parameters%has_dielectric) THEN
+! the operator P vanishes: \Delta(v) = 4 \pi \rho
+         CALL pw_pool_xpndd%create_pw(density_xpndd)
+         CALL pw_pool_xpndd%create_pw(v_new_xpndd)
+         CALL pw_expand(neumann_directions, &
+                        dct_env%recv_msgs_bnds, dct_env%dests_expand, dct_env%srcs_expand, &
+                        dct_env%flipg_stat, dct_env%bounds_shftd, density, density_xpndd)
+         CALL apply_inv_laplace_operator_dct(pw_pool_xpndd, green, density_xpndd, v_new_xpndd)
+         CALL pw_scale(v_new_xpndd, fourpi)
+         IF (PRESENT(ehartree)) THEN
+            CALL ps_implicit_compute_ehartree(density_xpndd, v_new_xpndd, ehartree)
+            ehartree = ehartree/vol_scfac
+            ps_implicit_env%ehartree = ehartree
+         END IF
+         CALL pw_shrink(neumann_directions, dct_env%dests_shrink, dct_env%srcs_shrink, &
+                        dct_env%bounds_local_shftd, v_new_xpndd, v_new)
+         CALL pw_pool_xpndd%give_back_pw(density_xpndd)
+         CALL pw_pool_xpndd%give_back_pw(v_new_xpndd)
+         CALL pw_pool_release(pw_pool_xpndd)
+         CALL timestop(handle)
+         RETURN
+      END IF
 
 ! check if this is the first scf iteration
       IF (times_called == 0) CALL ps_implicit_initial_guess_create(ps_implicit_env, pw_pool_xpndd)
