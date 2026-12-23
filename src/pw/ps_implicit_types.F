@@ -60,6 +60,7 @@ MODULE ps_implicit_types
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Rinv
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: B
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Bt
+      REAL(dp), DIMENSION(:, :), ALLOCATABLE :: QAinvxBt ! \Delta^-1 B^t, in vacuum only
       REAL(dp), DIMENSION(:), ALLOCATABLE :: v_D
       REAL(dp), DIMENSION(:), ALLOCATABLE :: osc_frac
       REAL(dp), DIMENSION(:), ALLOCATABLE :: frequency
@@ -99,23 +100,29 @@ CONTAINS
          do_dbc_cube = ps_implicit_env%do_dbc_cube
 
          IF (can_give_back) THEN
-            CALL pw_pool%give_back_pw(ps_implicit_env%initial_guess)
+            IF (ASSOCIATED(ps_implicit_env%initial_guess)) THEN
+               CALL pw_pool%give_back_pw(ps_implicit_env%initial_guess)
+               DEALLOCATE (ps_implicit_env%initial_guess)
+            END IF
             CALL pw_pool%give_back_pw(ps_implicit_env%v_eps)
             CALL pw_pool%give_back_pw(ps_implicit_env%cstr_charge)
-            DEALLOCATE (ps_implicit_env%initial_guess, ps_implicit_env%v_eps, ps_implicit_env%cstr_charge)
+            DEALLOCATE (ps_implicit_env%v_eps, ps_implicit_env%cstr_charge)
             CALL dbc_release(ps_implicit_env%contacts, do_dbc_cube, pw_pool=pw_pool)
          ELSE
-            CALL ps_implicit_env%initial_guess%release()
+            IF (ASSOCIATED(ps_implicit_env%initial_guess)) THEN
+               CALL ps_implicit_env%initial_guess%release()
+               DEALLOCATE (ps_implicit_env%initial_guess)
+            END IF
             CALL ps_implicit_env%v_eps%release()
             IF (ASSOCIATED(ps_implicit_env%cstr_charge)) THEN
                CALL ps_implicit_env%cstr_charge%release()
                DEALLOCATE (ps_implicit_env%cstr_charge)
             END IF
-            DEALLOCATE (ps_implicit_env%initial_guess, ps_implicit_env%v_eps)
+            DEALLOCATE (ps_implicit_env%v_eps)
             CALL dbc_release(ps_implicit_env%contacts, do_dbc_cube)
          END IF
 
-         DEALLOCATE (ps_implicit_env%initial_lambda)
+         IF (ALLOCATED(ps_implicit_env%initial_lambda)) DEALLOCATE (ps_implicit_env%initial_lambda)
          DEALLOCATE (ps_implicit_env%B)
          DEALLOCATE (ps_implicit_env%Bt)
          DEALLOCATE (ps_implicit_env%QS)
