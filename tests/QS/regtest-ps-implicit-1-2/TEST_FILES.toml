@@ -3,4 +3,5 @@
 "Ar_mixed_periodic_cylindrical.inp"         = [{matcher = "E_total", tol = 1e-12, ref = -21.074668222090018}]
 "Ar_mixed_periodic_cylindrical_yaa_zaa.inp" = [{matcher = "E_total", tol = 1e-12, ref = -21.074386262302514}]
 "Ar_neumann.inp"                            = [{matcher = "E_total", tol = 4e-12, ref = -21.074532520129981}]
+"Ar_neumann_cell_ref.inp"                   = [{matcher = "E_total", tol = 1e-12, ref = -21.074686242606944}]
 #EOF
