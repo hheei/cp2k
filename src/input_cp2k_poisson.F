@@ -66,7 +66,9 @@ MODULE input_cp2k_poisson
                                               do_multipole_dipole,&
                                               do_multipole_none,&
                                               do_multipole_quadrupole
-   USE ps_implicit_types,               ONLY: MIXED_BC,&
+   USE ps_implicit_types,               ONLY: IMPLICIT_ACCEL_ANDERSON,&
+                                              IMPLICIT_ACCEL_NONE,&
+                                              MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
                                               PERIODIC_BC
@@ -574,7 +576,7 @@ CONTAINS
       CALL section_create(section, __LOCATION__, name="IMPLICIT", &
                           description="Parameters for the implicit (generalized) Poisson solver.", &
                           citations=[BaniHashemian2016], &
-                          n_keywords=6, n_subsections=2, repeats=.FALSE.)
+                          n_keywords=8, n_subsections=2, repeats=.FALSE.)
 
       NULLIFY (subsection, keyword)
 
@@ -634,6 +636,25 @@ CONTAINS
          "grid of twice the size with the boundaries on the first point and one spacing behind the last. "// &
          "This requires a cell vector C along z.", &
          usage="NEUMANN_DIRECTIONS <direction>", default_i_val=neumannXYZ)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create( &
+         keyword, __LOCATION__, name="ACCELERATION", &
+         enum_c_vals=s2a('NONE', 'ANDERSON'), &
+         enum_desc=s2a('Plain damped Richardson iteration (default).', &
+                       'State-consistent Anderson acceleration across (v, lambda, p_k, res) '// &
+                       'for dielectric implicit solves (uses O(m * N_grid) memory).'), &
+         enum_i_vals=[IMPLICIT_ACCEL_NONE, IMPLICIT_ACCEL_ANDERSON], &
+         description="Iterative acceleration scheme for the dielectric implicit Poisson solver.", &
+         usage="ACCELERATION <method>", default_i_val=IMPLICIT_ACCEL_NONE)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="ANDERSON_HISTORY", &
+                          description="Number of history vectors m (>= 2) stored for Anderson acceleration. "// &
+                          "Allocates 2*m local real-space grids (O(m * N_grid) memory).", &
+                          usage="ANDERSON_HISTORY <integer>", default_i_val=5)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

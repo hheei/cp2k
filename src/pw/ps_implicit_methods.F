@@ -37,7 +37,10 @@ MODULE ps_implicit_methods
                                               int_8
    USE mathconstants,                   ONLY: fourpi,&
                                               pi
-   USE ps_implicit_types,               ONLY: MIXED_BC,&
+   USE mathlib,                         ONLY: diamat_all
+   USE message_passing,                 ONLY: mp_cart_type
+   USE ps_implicit_types,               ONLY: IMPLICIT_ACCEL_ANDERSON,&
+                                              MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
                                               PERIODIC_BC,&
@@ -84,6 +87,25 @@ MODULE ps_implicit_methods
    END INTERFACE ps_implicit_compute_ehartree
 
    REAL(dp), PRIVATE, PARAMETER         :: large_error = 1.0E4_dp
+
+   TYPE, PRIVATE :: anderson_state_type
+      LOGICAL                                      :: has_cstr = .FALSE.
+      INTEGER                                      :: m = 0
+      INTEGER                                      :: n_cols = 0
+      INTEGER                                      :: n_cstr = 0
+      INTEGER                                      :: n_hist = 0
+      INTEGER                                      :: n_tot = 0
+      INTEGER                                      :: n_skip = 0
+      INTEGER                                      :: last_slot = 0
+      REAL(dp)                                     :: wc2 = 1.0_dp
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: v_hist
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: res_hist
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: lambda_hist
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: rc_hist
+      REAL(dp), ALLOCATABLE, DIMENSION(:)          :: p_hist
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: g_pde
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: g_cstr
+   END TYPE anderson_state_type
 
 CONTAINS
 
@@ -227,9 +249,12 @@ CONTAINS
 
       INTEGER                                            :: handle, iter, max_iter, outp_unit, &
                                                             times_called
-      LOGICAL                                            :: reached_max_iter, reached_tol, &
-                                                            use_zero_initial_guess
-      REAL(dp)                                           :: nabs_error, omega, pres_error, tol
+      LOGICAL                                            :: aa_mixed, need_refresh, &
+                                                            reached_max_iter, reached_tol, &
+                                                            use_anderson, use_zero_initial_guess
+      REAL(dp)                                           :: nabs_error, omega, pres_error, &
+                                                            prev_pres_error, tol
+      TYPE(anderson_state_type)                          :: aa_state
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
@@ -260,6 +285,7 @@ CONTAINS
       omega = poisson_env%parameters%ps_implicit_params%omega
       max_iter = poisson_env%parameters%ps_implicit_params%max_iter
       use_zero_initial_guess = poisson_env%parameters%ps_implicit_params%zero_initial_guess
+      use_anderson = (poisson_env%parameters%ps_implicit_params%acceleration == IMPLICIT_ACCEL_ANDERSON)
       times_called = ps_implicit_env%times_called
 
 ! check if this is the first scf iteration
@@ -271,6 +297,12 @@ CONTAINS
       CALL pw_pool%create_pw(res_new)
       CALL pw_pool%create_pw(QAinvxres)
       CALL pw_pool%create_pw(PxQAinvxres)
+
+      IF (use_anderson) THEN
+         CALL anderson_init(aa_state, poisson_env%parameters%ps_implicit_params%anderson_history, &
+                            SIZE(v_new%array), 0, .FALSE., 0.0_dp)
+      END IF
+      prev_pres_error = 0.0_dp
 
       IF (use_zero_initial_guess) THEN
          CALL pw_zero(v_old)
@@ -298,12 +330,45 @@ CONTAINS
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) )
 !         = (1 - \omega) * res_old - \omega * PxQAinvxres
          CALL apply_P_operator(pw_pool, dielectric, QAinvxres, PxQAinvxres)
-         CALL pw_axpy(PxQAinvxres, res_new, alpha=-1.0_dp, beta=0.0_dp)
-         CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
+         need_refresh = use_anderson .AND. (MOD(iter, 20) == 0)
+         IF (.NOT. need_refresh) THEN
+            CALL pw_axpy(PxQAinvxres, res_new, alpha=-1.0_dp, beta=0.0_dp)
+            CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
+            aa_mixed = .FALSE.
+            IF (use_anderson) THEN
+               CALL anderson_push_and_mix(aa_state, pw_pool%pw_grid%para%group, &
+                                          pw_pool%pw_grid%ngpts, v_new%array, res_new%array, &
+                                          do_mix=.TRUE., mixed=aa_mixed)
+            END IF
 
 ! compute the error
-         CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
-                                            pres_error, nabs_error)
+            CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
+                                               pres_error, nabs_error)
+            IF (aa_mixed .AND. (pres_error > large_error .OR. &
+                                (prev_pres_error > 0.0_dp .AND. pres_error > 10.0_dp*prev_pres_error))) THEN
+               CALL anderson_restore_last(aa_state, v_new%array, res_new%array)
+               CALL anderson_reset(aa_state)
+               CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
+                                                  pres_error, nabs_error)
+            END IF
+            IF (use_anderson) need_refresh = (pres_error <= tol)
+         END IF
+
+         IF (need_refresh) THEN
+            CALL apply_P_operator(pw_pool, dielectric, v_new, PxQAinvxres)
+            CALL apply_laplace_operator_fft(pw_pool, green, v_new, res_new)
+            CALL pw_axpy(PxQAinvxres, res_new)
+            CALL pw_scale(res_new, -1.0_dp)
+            CALL pw_axpy(g, res_new)
+            CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
+                                               pres_error, nabs_error)
+            IF (MOD(iter, 20) == 0) THEN
+               CALL anderson_push_and_mix(aa_state, pw_pool%pw_grid%para%group, &
+                                          pw_pool%pw_grid%ngpts, v_new%array, res_new%array, &
+                                          do_mix=.FALSE., mixed=aa_mixed)
+            END IF
+         END IF
+         prev_pres_error = pres_error
 ! output
          CALL ps_implicit_output(iter, pres_error, nabs_error, outp_unit)
          IF (PRESENT(ehartree)) THEN
@@ -343,6 +408,8 @@ CONTAINS
          CALL ps_implicit_compute_veps(pw_pool, dielectric, v_new, v_eps)
       END BLOCK
 
+      IF (use_anderson) CALL anderson_release(aa_state)
+
       CALL pw_pool%give_back_pw(g)
       CALL pw_pool%give_back_pw(v_old)
       CALL pw_pool%give_back_pw(res_old)
@@ -378,10 +445,12 @@ CONTAINS
       INTEGER                                            :: handle, iter, max_iter, &
                                                             neumann_directions, outp_unit, &
                                                             times_called
-      LOGICAL                                            :: reached_max_iter, reached_tol, &
-                                                            use_zero_initial_guess
-      REAL(dp)                                           :: nabs_error, omega, pres_error, tol, &
-                                                            vol_scfac
+      LOGICAL                                            :: aa_mixed, need_refresh, &
+                                                            reached_max_iter, reached_tol, &
+                                                            use_anderson, use_zero_initial_guess
+      REAL(dp)                                           :: nabs_error, omega, pres_error, &
+                                                            prev_pres_error, tol, vol_scfac
+      TYPE(anderson_state_type)                          :: aa_state
       TYPE(dct_type), POINTER                            :: dct_env
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
@@ -403,6 +472,7 @@ CONTAINS
       omega = poisson_env%parameters%ps_implicit_params%omega
       max_iter = poisson_env%parameters%ps_implicit_params%max_iter
       use_zero_initial_guess = poisson_env%parameters%ps_implicit_params%zero_initial_guess
+      use_anderson = (poisson_env%parameters%ps_implicit_params%acceleration == IMPLICIT_ACCEL_ANDERSON)
       neumann_directions = poisson_env%parameters%ps_implicit_params%neumann_directions
       times_called = ps_implicit_env%times_called
 
@@ -453,6 +523,12 @@ CONTAINS
       CALL pw_pool_xpndd%create_pw(v_new_xpndd)
       CALL pw_pool_xpndd%create_pw(v_eps_xpndd)
 
+      IF (use_anderson) THEN
+         CALL anderson_init(aa_state, poisson_env%parameters%ps_implicit_params%anderson_history, &
+                            SIZE(v_new_xpndd%array), 0, .FALSE., 0.0_dp)
+      END IF
+      prev_pres_error = 0.0_dp
+
       IF (use_zero_initial_guess) THEN
          CALL pw_zero(v_old)
       ELSE
@@ -486,12 +562,45 @@ CONTAINS
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) )
 !         = (1 - \omega) * res_old - \omega * PxQAinvxres
          CALL apply_P_operator(pw_pool_xpndd, dielectric, QAinvxres, PxQAinvxres)
-         CALL pw_axpy(PxQAinvxres, res_new, alpha=-1.0_dp, beta=0.0_dp)
-         CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
+         need_refresh = use_anderson .AND. (MOD(iter, 20) == 0)
+         IF (.NOT. need_refresh) THEN
+            CALL pw_axpy(PxQAinvxres, res_new, alpha=-1.0_dp, beta=0.0_dp)
+            CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
+            aa_mixed = .FALSE.
+            IF (use_anderson) THEN
+               CALL anderson_push_and_mix(aa_state, poisson_env%dct_pw_grid%para%group, &
+                                          poisson_env%dct_pw_grid%ngpts, v_new_xpndd%array, &
+                                          res_new%array, do_mix=.TRUE., mixed=aa_mixed)
+            END IF
 
 ! compute the error
-         CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
-                                            pres_error, nabs_error)
+            CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
+                                               pres_error, nabs_error)
+            IF (aa_mixed .AND. (pres_error > large_error .OR. &
+                                (prev_pres_error > 0.0_dp .AND. pres_error > 10.0_dp*prev_pres_error))) THEN
+               CALL anderson_restore_last(aa_state, v_new_xpndd%array, res_new%array)
+               CALL anderson_reset(aa_state)
+               CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
+                                                  pres_error, nabs_error)
+            END IF
+            IF (use_anderson) need_refresh = (pres_error <= tol)
+         END IF
+
+         IF (need_refresh) THEN
+            CALL apply_P_operator(pw_pool_xpndd, dielectric, v_new_xpndd, PxQAinvxres)
+            CALL apply_laplace_operator_dct(pw_pool_xpndd, green, v_new_xpndd, res_new)
+            CALL pw_axpy(PxQAinvxres, res_new)
+            CALL pw_scale(res_new, -1.0_dp)
+            CALL pw_axpy(g, res_new)
+            CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
+                                               pres_error, nabs_error)
+            IF (MOD(iter, 20) == 0) THEN
+               CALL anderson_push_and_mix(aa_state, poisson_env%dct_pw_grid%para%group, &
+                                          poisson_env%dct_pw_grid%ngpts, v_new_xpndd%array, &
+                                          res_new%array, do_mix=.FALSE., mixed=aa_mixed)
+            END IF
+         END IF
+         prev_pres_error = pres_error
 ! output
          CALL ps_implicit_output(iter, pres_error, nabs_error, outp_unit)
          IF (PRESENT(ehartree)) THEN
@@ -537,6 +646,8 @@ CONTAINS
                         dct_env%bounds_local_shftd, v_eps_xpndd, v_eps)
       END BLOCK
 
+      IF (use_anderson) CALL anderson_release(aa_state)
+
       CALL pw_pool_xpndd%give_back_pw(g)
       CALL pw_pool_xpndd%give_back_pw(v_old)
       CALL pw_pool_xpndd%give_back_pw(res_old)
@@ -576,15 +687,18 @@ CONTAINS
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
-      LOGICAL                                            :: need_refresh, reached_max_iter, &
-                                                            reached_tol, use_zero_initial_guess
+      LOGICAL                                            :: aa_mixed, need_refresh, &
+                                                            reached_max_iter, reached_tol, &
+                                                            use_anderson, use_zero_initial_guess
       REAL(dp)                                           :: dp_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
-                                                            p_k, pres_error, tol
+                                                            p_k, pres_error, prev_pres_error, tol, &
+                                                            wc2
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
                                                             lambda_newNeta, lambda_old, QSxlambda, &
-                                                            v_D, w
+                                                            rc_new, v_D, w
       REAL(dp), ALLOCATABLE, DIMENSION(:, :, :)          :: Btxlambda_new3D, Btxlambda_old3D
+      TYPE(anderson_state_type)                          :: aa_state
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
@@ -627,6 +741,7 @@ CONTAINS
       omega = poisson_env%parameters%ps_implicit_params%omega
       max_iter = poisson_env%parameters%ps_implicit_params%max_iter
       use_zero_initial_guess = poisson_env%parameters%ps_implicit_params%zero_initial_guess
+      use_anderson = (poisson_env%parameters%ps_implicit_params%acceleration == IMPLICIT_ACCEL_ANDERSON)
       times_called = ps_implicit_env%times_called
 
       n_contacts = SIZE(ps_implicit_env%contacts)
@@ -660,6 +775,13 @@ CONTAINS
       ALLOCATE (lambda_newNeta(n_tiles_tot + 1))
       ALLOCATE (Bxv_bar(n_tiles_tot))
       ALLOCATE (Bxv_new(n_tiles_tot))
+      IF (use_anderson) THEN
+         ALLOCATE (rc_new(n_tiles_tot))
+         wc2 = (1.0_dp/pw_grid%dvol)**(4.0_dp/3.0_dp)
+         CALL anderson_init(aa_state, poisson_env%parameters%ps_implicit_params%anderson_history, &
+                            data_size, n_tiles_tot, .TRUE., wc2)
+      END IF
+      prev_pres_error = 0.0_dp
 
       CALL pw_pool%create_pw(g)
       CALL pw_pool%create_pw(v_old)
@@ -749,9 +871,37 @@ CONTAINS
             CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
             res_new%array = res_new%array + Btxlambda_old3D - Btxlambda_new3D
 
+            aa_mixed = .FALSE.
+            IF (use_anderson) THEN
+               IF (data_size /= 0) THEN
+                  CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new%array, Bxv_new, 1.0_dp)
+               ELSE
+                  Bxv_new = 0.0_dp
+               END IF
+               CALL pw_grid%para%group%sum(Bxv_new)
+               rc_new(:) = Bxv_new - v_D
+               CALL anderson_push_and_mix(aa_state, pw_grid%para%group, ngpts, v_new%array, &
+                                          res_new%array, lambda_arr=lambda_new, rc_arr=rc_new, &
+                                          p_val=p_k, do_mix=.TRUE., mixed=aa_mixed)
+               IF (aa_mixed .AND. data_size /= 0) THEN
+                  CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
+               END IF
+            END IF
+
 ! compute the error
             CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
                                                pres_error, nabs_error)
+            IF (aa_mixed .AND. (pres_error > large_error .OR. &
+                                (prev_pres_error > 0.0_dp .AND. pres_error > 10.0_dp*prev_pres_error))) THEN
+               CALL anderson_restore_last(aa_state, v_new%array, res_new%array, &
+                                          lambda_arr=lambda_new, rc_arr=rc_new, p_val=p_k)
+               CALL anderson_reset(aa_state)
+               IF (data_size /= 0) THEN
+                  CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
+               END IF
+               CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
+                                                  pres_error, nabs_error)
+            END IF
             need_refresh = (pres_error <= tol)
          END IF
 
@@ -766,7 +916,20 @@ CONTAINS
             res_new%array = res_new%array - Btxlambda_new3D
             CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
                                                pres_error, nabs_error)
+            IF (use_anderson .AND. MOD(iter, 20) == 0) THEN
+               IF (data_size /= 0) THEN
+                  CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new%array, Bxv_new, 1.0_dp)
+               ELSE
+                  Bxv_new = 0.0_dp
+               END IF
+               CALL pw_grid%para%group%sum(Bxv_new)
+               rc_new(:) = Bxv_new - v_D
+               CALL anderson_push_and_mix(aa_state, pw_grid%para%group, ngpts, v_new%array, &
+                                          res_new%array, lambda_arr=lambda_new, rc_arr=rc_new, &
+                                          p_val=p_k, do_mix=.FALSE., mixed=aa_mixed)
+            END IF
          END IF
+         prev_pres_error = pres_error
 
 ! output
          CALL ps_implicit_output(iter, pres_error, nabs_error, outp_unit)
@@ -824,6 +987,11 @@ CONTAINS
          CALL ps_implicit_compute_veps(pw_pool, dielectric, v_new, tmp)
       END BLOCK
 
+      IF (use_anderson) THEN
+         CALL anderson_release(aa_state)
+         DEALLOCATE (rc_new)
+      END IF
+
       CALL pw_pool%give_back_pw(g)
       CALL pw_pool%give_back_pw(v_old)
       CALL pw_pool%give_back_pw(res_old)
@@ -860,15 +1028,18 @@ CONTAINS
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
-      LOGICAL                                            :: need_refresh, reached_max_iter, &
-                                                            reached_tol, use_zero_initial_guess
+      LOGICAL                                            :: aa_mixed, need_refresh, &
+                                                            reached_max_iter, reached_tol, &
+                                                            use_anderson, use_zero_initial_guess
       REAL(dp)                                           :: dp_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
-                                                            p_k, pres_error, tol, vol_scfac
+                                                            p_k, pres_error, prev_pres_error, tol, &
+                                                            vol_scfac, wc2
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
                                                             lambda_newNeta, lambda_old, QSxlambda, &
-                                                            v_D, w
+                                                            rc_new, v_D, w
       REAL(dp), ALLOCATABLE, DIMENSION(:, :, :)          :: Btxlambda_new3D, Btxlambda_old3D
+      TYPE(anderson_state_type)                          :: aa_state
       TYPE(dct_type), POINTER                            :: dct_env
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
@@ -919,6 +1090,7 @@ CONTAINS
       omega = poisson_env%parameters%ps_implicit_params%omega
       max_iter = poisson_env%parameters%ps_implicit_params%max_iter
       use_zero_initial_guess = poisson_env%parameters%ps_implicit_params%zero_initial_guess
+      use_anderson = (poisson_env%parameters%ps_implicit_params%acceleration == IMPLICIT_ACCEL_ANDERSON)
       times_called = ps_implicit_env%times_called
 
       SELECT CASE (neumann_directions)
@@ -961,6 +1133,13 @@ CONTAINS
       ALLOCATE (lambda_newNeta(n_tiles_tot + 1))
       ALLOCATE (Bxv_bar(n_tiles_tot))
       ALLOCATE (Bxv_new(n_tiles_tot))
+      IF (use_anderson) THEN
+         ALLOCATE (rc_new(n_tiles_tot))
+         wc2 = (1.0_dp/dct_pw_grid%dvol)**(4.0_dp/3.0_dp)
+         CALL anderson_init(aa_state, poisson_env%parameters%ps_implicit_params%anderson_history, &
+                            data_size, n_tiles_tot, .TRUE., wc2)
+      END IF
+      prev_pres_error = 0.0_dp
 
       CALL pw_pool_xpndd%create_pw(g)
       CALL pw_pool_xpndd%create_pw(v_old)
@@ -1055,9 +1234,38 @@ CONTAINS
             CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
             res_new%array = res_new%array - Btxlambda_new3D + Btxlambda_old3D
 
+            aa_mixed = .FALSE.
+            IF (use_anderson) THEN
+               IF (data_size /= 0) THEN
+                  CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new_xpndd%array, Bxv_new, 1.0_dp)
+               ELSE
+                  Bxv_new = 0.0_dp
+               END IF
+               CALL dct_pw_grid%para%group%sum(Bxv_new)
+               rc_new(:) = Bxv_new - v_D
+               CALL anderson_push_and_mix(aa_state, dct_pw_grid%para%group, ngpts, &
+                                          v_new_xpndd%array, res_new%array, &
+                                          lambda_arr=lambda_new, rc_arr=rc_new, &
+                                          p_val=p_k, do_mix=.TRUE., mixed=aa_mixed)
+               IF (aa_mixed .AND. data_size /= 0) THEN
+                  CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
+               END IF
+            END IF
+
 ! compute the error
             CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
                                                pres_error, nabs_error)
+            IF (aa_mixed .AND. (pres_error > large_error .OR. &
+                                (prev_pres_error > 0.0_dp .AND. pres_error > 10.0_dp*prev_pres_error))) THEN
+               CALL anderson_restore_last(aa_state, v_new_xpndd%array, res_new%array, &
+                                          lambda_arr=lambda_new, rc_arr=rc_new, p_val=p_k)
+               CALL anderson_reset(aa_state)
+               IF (data_size /= 0) THEN
+                  CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
+               END IF
+               CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
+                                                  pres_error, nabs_error)
+            END IF
             need_refresh = (pres_error <= tol)
          END IF
 
@@ -1072,7 +1280,21 @@ CONTAINS
             res_new%array = res_new%array - Btxlambda_new3D
             CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
                                                pres_error, nabs_error)
+            IF (use_anderson .AND. MOD(iter, 20) == 0) THEN
+               IF (data_size /= 0) THEN
+                  CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new_xpndd%array, Bxv_new, 1.0_dp)
+               ELSE
+                  Bxv_new = 0.0_dp
+               END IF
+               CALL dct_pw_grid%para%group%sum(Bxv_new)
+               rc_new(:) = Bxv_new - v_D
+               CALL anderson_push_and_mix(aa_state, dct_pw_grid%para%group, ngpts, &
+                                          v_new_xpndd%array, res_new%array, &
+                                          lambda_arr=lambda_new, rc_arr=rc_new, &
+                                          p_val=p_k, do_mix=.FALSE., mixed=aa_mixed)
+            END IF
          END IF
+         prev_pres_error = pres_error
 
 ! output
          CALL ps_implicit_output(iter, pres_error, nabs_error, outp_unit)
@@ -1130,6 +1352,11 @@ CONTAINS
       CALL ps_implicit_compute_veps(pw_pool_xpndd, dielectric, v_new_xpndd, v_eps_xpndd)
       CALL pw_shrink(neumann_directions, dct_env%dests_shrink, dct_env%srcs_shrink, &
                      dct_env%bounds_local_shftd, v_eps_xpndd, ps_implicit_env%v_eps)
+
+      IF (use_anderson) THEN
+         CALL anderson_release(aa_state)
+         DEALLOCATE (rc_new)
+      END IF
 
       CALL pw_pool_xpndd%give_back_pw(g)
       CALL pw_pool_xpndd%give_back_pw(v_old)
@@ -2896,5 +3123,262 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE get_voltage
+
+! **************************************************************************************************
+!> \brief  Initializes rolling history buffers for state-consistent Anderson acceleration
+!> \param state Anderson state container
+!> \param m history depth (>= 2)
+!> \param n_cols local flattened real-space grid size
+!> \param n_cstr number of Dirichlet tile constraints (0 for periodic/Neumann)
+!> \param has_cstr whether mixed-BC constraint state (lambda, rc, p_k) is tracked
+!> \param wc2 squared weighting factor applied to normalized constraint residual Gram matrix
+! **************************************************************************************************
+   SUBROUTINE anderson_init(state, m, n_cols, n_cstr, has_cstr, wc2)
+
+      TYPE(anderson_state_type), INTENT(INOUT)           :: state
+      INTEGER, INTENT(IN)                                :: m, n_cols, n_cstr
+      LOGICAL, INTENT(IN)                                :: has_cstr
+      REAL(dp), INTENT(IN)                               :: wc2
+
+      state%has_cstr = has_cstr
+      state%m = m
+      state%n_cols = n_cols
+      state%n_cstr = n_cstr
+      state%n_hist = 0
+      state%n_tot = 0
+      state%n_skip = 0
+      state%last_slot = 0
+      state%wc2 = wc2
+
+      ALLOCATE (state%v_hist(n_cols, m), state%res_hist(n_cols, m))
+      ALLOCATE (state%g_pde(m, m), SOURCE=0.0_dp)
+      IF (has_cstr) THEN
+         ALLOCATE (state%lambda_hist(n_cstr, m), state%rc_hist(n_cstr, m), state%p_hist(m))
+         ALLOCATE (state%g_cstr(m, m), SOURCE=0.0_dp)
+      END IF
+
+   END SUBROUTINE anderson_init
+
+! **************************************************************************************************
+!> \brief  Clears Anderson history counters without reallocating buffers
+!> \param state Anderson state container
+! **************************************************************************************************
+   SUBROUTINE anderson_reset(state)
+
+      TYPE(anderson_state_type), INTENT(INOUT)           :: state
+
+      state%n_hist = 0
+      state%n_tot = 0
+      state%n_skip = 0
+      state%last_slot = 0
+      IF (ALLOCATED(state%g_pde)) state%g_pde = 0.0_dp
+      IF (ALLOCATED(state%g_cstr)) state%g_cstr = 0.0_dp
+
+   END SUBROUTINE anderson_reset
+
+! **************************************************************************************************
+!> \brief  Releases Anderson history buffers
+!> \param state Anderson state container
+! **************************************************************************************************
+   SUBROUTINE anderson_release(state)
+
+      TYPE(anderson_state_type), INTENT(INOUT)           :: state
+
+      IF (ALLOCATED(state%v_hist)) DEALLOCATE (state%v_hist)
+      IF (ALLOCATED(state%res_hist)) DEALLOCATE (state%res_hist)
+      IF (ALLOCATED(state%lambda_hist)) DEALLOCATE (state%lambda_hist)
+      IF (ALLOCATED(state%rc_hist)) DEALLOCATE (state%rc_hist)
+      IF (ALLOCATED(state%p_hist)) DEALLOCATE (state%p_hist)
+      IF (ALLOCATED(state%g_pde)) DEALLOCATE (state%g_pde)
+      IF (ALLOCATED(state%g_cstr)) DEALLOCATE (state%g_cstr)
+      state%n_hist = 0
+      state%n_tot = 0
+      state%n_skip = 0
+      state%last_slot = 0
+
+   END SUBROUTINE anderson_release
+
+! **************************************************************************************************
+!> \brief  Restores the latest unmixed fixed-point iterate from Anderson history
+!> \param state Anderson state container
+!> \param v_arr flattened potential array
+!> \param res_arr flattened residual array
+!> \param lambda_arr optional tile Lagrange multipliers
+!> \param rc_arr optional constraint residual vector
+!> \param p_val optional scalar mean(P v)
+! **************************************************************************************************
+   SUBROUTINE anderson_restore_last(state, v_arr, res_arr, lambda_arr, rc_arr, p_val)
+
+      TYPE(anderson_state_type), INTENT(IN)              :: state
+      REAL(dp), DIMENSION(*), INTENT(INOUT)              :: v_arr, res_arr
+      REAL(dp), DIMENSION(:), INTENT(INOUT), OPTIONAL    :: lambda_arr, rc_arr
+      REAL(dp), INTENT(INOUT), OPTIONAL                  :: p_val
+
+      INTEGER                                            :: slot
+
+      slot = state%last_slot
+      IF (slot <= 0) RETURN
+      IF (state%n_cols > 0) THEN
+         v_arr(1:state%n_cols) = state%v_hist(1:state%n_cols, slot)
+         res_arr(1:state%n_cols) = state%res_hist(1:state%n_cols, slot)
+      END IF
+      IF (state%has_cstr) THEN
+         IF (PRESENT(lambda_arr)) lambda_arr(1:state%n_cstr) = state%lambda_hist(1:state%n_cstr, slot)
+         IF (PRESENT(rc_arr)) rc_arr(1:state%n_cstr) = state%rc_hist(1:state%n_cstr, slot)
+         IF (PRESENT(p_val)) p_val = state%p_hist(slot)
+      END IF
+
+   END SUBROUTINE anderson_restore_last
+
+! **************************************************************************************************
+!> \brief  Records one fixed-point state and optionally computes a safeguarded Anderson update
+!> \param state Anderson state container
+!> \param group MPI cartesian communicator for global inner products
+!> \param ngpts global number of grid points
+!> \param v_arr flattened potential array (updated in place when mixed=.TRUE.)
+!> \param res_arr flattened residual array (updated in place when mixed=.TRUE.)
+!> \param lambda_arr optional tile Lagrange multipliers
+!> \param rc_arr optional constraint residual vector B*v - v_D
+!> \param p_val optional scalar mean(P v)
+!> \param do_mix whether to attempt Anderson extrapolation on this step
+!> \param mixed returns .TRUE. when state was replaced by extrapolated iterate
+! **************************************************************************************************
+   SUBROUTINE anderson_push_and_mix(state, group, ngpts, v_arr, res_arr, lambda_arr, rc_arr, &
+                                    p_val, do_mix, mixed)
+
+      TYPE(anderson_state_type), INTENT(INOUT)           :: state
+      TYPE(mp_cart_type), INTENT(IN)                     :: group
+      INTEGER(KIND=int_8), INTENT(IN)                    :: ngpts
+      REAL(dp), DIMENSION(*), INTENT(INOUT)              :: v_arr, res_arr
+      REAL(dp), DIMENSION(:), INTENT(INOUT), OPTIONAL    :: lambda_arr, rc_arr
+      REAL(dp), INTENT(INOUT), OPTIONAL                  :: p_val
+      LOGICAL, INTENT(IN)                                :: do_mix
+      LOGICAL, INTENT(OUT)                               :: mixed
+
+      REAL(dp), PARAMETER                                :: eig_tol = 1.0E-12_dp, &
+                                                            max_coeff_l1 = 100.0_dp, &
+                                                            sum_tol = 1.0E-8_dp
+
+      INTEGER                                            :: i, j, nh, nh1, slot
+      REAL(dp)                                           :: diag_max, ngpts_r, pred_norm2, &
+                                                            rc_acc_max, rc_cur_max
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: coeff, ev, g_row, rc_acc
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: a_mat, b_mat, g_mat
+
+      mixed = .FALSE.
+      ngpts_r = REAL(ngpts, dp)
+
+      state%n_tot = state%n_tot + 1
+      slot = MOD(state%n_tot - 1, state%m) + 1
+      state%last_slot = slot
+      IF (state%n_hist < state%m) state%n_hist = state%n_hist + 1
+      nh = state%n_hist
+
+      IF (state%n_cols > 0) THEN
+         state%v_hist(1:state%n_cols, slot) = v_arr(1:state%n_cols)
+         state%res_hist(1:state%n_cols, slot) = res_arr(1:state%n_cols)
+      END IF
+      IF (state%has_cstr) THEN
+         state%lambda_hist(1:state%n_cstr, slot) = lambda_arr(1:state%n_cstr)
+         state%rc_hist(1:state%n_cstr, slot) = rc_arr(1:state%n_cstr)
+         state%p_hist(slot) = p_val
+      END IF
+
+      ALLOCATE (g_row(nh))
+      IF (state%n_cols > 0) THEN
+         DO j = 1, nh
+            g_row(j) = accurate_dot_product(state%res_hist(1:state%n_cols, slot), &
+                                            state%res_hist(1:state%n_cols, j))/ngpts_r
+         END DO
+      ELSE
+         g_row = 0.0_dp
+      END IF
+      CALL group%sum(g_row)
+      DO j = 1, nh
+         state%g_pde(slot, j) = g_row(j)
+         state%g_pde(j, slot) = g_row(j)
+      END DO
+      DEALLOCATE (g_row)
+
+      IF (state%has_cstr) THEN
+         DO j = 1, nh
+            state%g_cstr(slot, j) = DOT_PRODUCT(state%rc_hist(1:state%n_cstr, slot), &
+                                                state%rc_hist(1:state%n_cstr, j))/REAL(state%n_cstr, dp)
+            state%g_cstr(j, slot) = state%g_cstr(slot, j)
+         END DO
+      END IF
+
+      IF ((.NOT. do_mix) .OR. nh < 2) RETURN
+
+      nh1 = nh + 1
+      ALLOCATE (g_mat(nh, nh), b_mat(nh1, nh1), a_mat(nh1, nh1), ev(nh1), coeff(nh))
+      IF (state%has_cstr) THEN
+         g_mat(1:nh, 1:nh) = state%g_pde(1:nh, 1:nh) + state%wc2*state%g_cstr(1:nh, 1:nh)
+      ELSE
+         g_mat(1:nh, 1:nh) = state%g_pde(1:nh, 1:nh)
+      END IF
+
+      diag_max = 0.0_dp
+      DO i = 1, nh
+         diag_max = MAX(diag_max, g_mat(i, i))
+      END DO
+      IF (diag_max <= 0.0_dp) RETURN
+
+! Solve constrained least-squares min c^T G c  s.t. sum(c) = 1 via symmetric eigendecomposition
+      b_mat(1:nh, 1:nh) = g_mat(1:nh, 1:nh)/diag_max
+      b_mat(1:nh, nh1) = -1.0_dp
+      b_mat(nh1, 1:nh) = -1.0_dp
+      b_mat(nh1, nh1) = 0.0_dp
+
+      ev = 0.0_dp
+      CALL diamat_all(b_mat, ev)
+
+      a_mat = b_mat
+      DO j = 1, nh1
+         IF (ABS(ev(j)) < eig_tol) THEN
+            a_mat(:, j) = 0.0_dp
+         ELSE
+            a_mat(:, j) = a_mat(:, j)/ev(j)
+         END IF
+      END DO
+      coeff(1:nh) = -MATMUL(a_mat(1:nh, 1:nh1), b_mat(nh1, 1:nh1))
+
+      IF (ABS(SUM(coeff) - 1.0_dp) > sum_tol .OR. SUM(ABS(coeff)) > max_coeff_l1) THEN
+         state%n_skip = state%n_skip + 1
+         IF (state%n_skip >= 3) CALL anderson_reset(state)
+         RETURN
+      END IF
+
+      pred_norm2 = DOT_PRODUCT(coeff, MATMUL(g_mat, coeff))
+      IF (pred_norm2 > 1.0001_dp*g_mat(slot, slot)) THEN
+         state%n_skip = state%n_skip + 1
+         IF (state%n_skip >= 3) CALL anderson_reset(state)
+         RETURN
+      END IF
+
+      IF (state%has_cstr) THEN
+         ALLOCATE (rc_acc(state%n_cstr))
+         CALL DGEMV('N', state%n_cstr, nh, 1.0_dp, state%rc_hist, state%n_cstr, coeff, 1, 0.0_dp, rc_acc, 1)
+         rc_cur_max = MAXVAL(ABS(state%rc_hist(1:state%n_cstr, slot)))
+         rc_acc_max = MAXVAL(ABS(rc_acc))
+         IF (rc_acc_max > MAX(1.5_dp*rc_cur_max, 1.0E-10_dp)) THEN
+            state%n_skip = state%n_skip + 1
+            IF (state%n_skip >= 3) CALL anderson_reset(state)
+            RETURN
+         END IF
+         rc_arr(1:state%n_cstr) = rc_acc
+         CALL DGEMV('N', state%n_cstr, nh, 1.0_dp, state%lambda_hist, state%n_cstr, coeff, 1, &
+                    0.0_dp, lambda_arr, 1)
+         p_val = DOT_PRODUCT(state%p_hist(1:nh), coeff)
+      END IF
+
+      IF (state%n_cols > 0) THEN
+         CALL DGEMV('N', state%n_cols, nh, 1.0_dp, state%v_hist, state%n_cols, coeff, 1, 0.0_dp, v_arr, 1)
+         CALL DGEMV('N', state%n_cols, nh, 1.0_dp, state%res_hist, state%n_cols, coeff, 1, 0.0_dp, res_arr, 1)
+      END IF
+      state%n_skip = 0
+      mixed = .TRUE.
+
+   END SUBROUTINE anderson_push_and_mix
 
 END MODULE ps_implicit_methods
