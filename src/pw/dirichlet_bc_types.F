@@ -99,6 +99,7 @@ MODULE dirichlet_bc_types
          DIMENSION(:), POINTER           :: tiles => NULL()
       INTEGER                           :: n_tiles = 0
       REAL(dp)                          :: smoothing_width = 0.0_dp
+      LOGICAL                           :: is_periodic = .FALSE.
    END TYPE dirichlet_bc_type
 
    TYPE :: dirichlet_bc_p_type
@@ -166,16 +167,16 @@ CONTAINS
 
       IF (ALLOCATED(contacts)) THEN
          n_contacts = SIZE(contacts)
-         IF (do_dbc_cube) THEN
-            DO i = 1, n_contacts
-               CALL dbc_tile_release(contacts(i)%dirichlet_bc, pw_pool)
+         DO i = 1, n_contacts
+            IF (ASSOCIATED(contacts(i)%dirichlet_bc)) THEN
+               IF (PRESENT(pw_pool)) THEN
+                  CALL dbc_tile_release(contacts(i)%dirichlet_bc, pw_pool)
+               ELSE
+                  CALL dbc_tile_release(contacts(i)%dirichlet_bc)
+               END IF
                DEALLOCATE (contacts(i)%dirichlet_bc)
-            END DO
-         ELSE
-            DO i = 1, n_contacts
-               DEALLOCATE (contacts(i)%dirichlet_bc)
-            END DO
-         END IF
+            END IF
+         END DO
          DEALLOCATE (contacts)
       END IF
 
@@ -199,24 +200,29 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'dbc_tile_release'
 
       INTEGER                                            :: handle, k, n_tiles
+      LOGICAL                                            :: can_give_back
 
       CALL timeset(routineN, handle)
 
-      n_tiles = dbc%n_tiles
-      IF (PRESENT(pw_pool)) THEN
+      IF (ASSOCIATED(dbc%tiles)) THEN
+         can_give_back = PRESENT(pw_pool)
+         IF (can_give_back) can_give_back = ASSOCIATED(pw_pool)
+         n_tiles = dbc%n_tiles
          DO k = 1, n_tiles
-            CALL pw_pool%give_back_pw(dbc%tiles(k)%tile%tile_pw)
-            DEALLOCATE (dbc%tiles(k)%tile%tile_pw)
-            DEALLOCATE (dbc%tiles(k)%tile)
+            IF (ASSOCIATED(dbc%tiles(k)%tile)) THEN
+               IF (ASSOCIATED(dbc%tiles(k)%tile%tile_pw)) THEN
+                  IF (can_give_back) THEN
+                     CALL pw_pool%give_back_pw(dbc%tiles(k)%tile%tile_pw)
+                  ELSE
+                     CALL dbc%tiles(k)%tile%tile_pw%release()
+                  END IF
+                  DEALLOCATE (dbc%tiles(k)%tile%tile_pw)
+               END IF
+               DEALLOCATE (dbc%tiles(k)%tile)
+            END IF
          END DO
          DEALLOCATE (dbc%tiles)
-      ELSE
-         DO k = 1, n_tiles
-            CALL dbc%tiles(k)%tile%tile_pw%release()
-            DEALLOCATE (dbc%tiles(k)%tile%tile_pw)
-            DEALLOCATE (dbc%tiles(k)%tile)
-         END DO
-         DEALLOCATE (dbc%tiles)
+         NULLIFY (dbc%tiles)
       END IF
 
       CALL timestop(handle)

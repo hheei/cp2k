@@ -45,7 +45,9 @@ MODULE dirichlet_bc_methods
    PRIVATE
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'dirichlet_bc_methods'
 
-   PUBLIC dirichlet_boundary_region_setup
+   PUBLIC dirichlet_boundary_region_setup, &
+      dirichlet_bc_compute_tile_pw, &
+      dirichlet_bc_check_cylinder
 
    REAL(dp), PARAMETER, PRIVATE         :: small_value = 1.0E-8_dp
    INTEGER, PARAMETER, PRIVATE          :: FWROT = 1, &
@@ -58,16 +60,18 @@ CONTAINS
 !> \param pw_pool pool of plane wave grid
 !> \param poisson_params poisson_env parameters
 !> \param dbcs the DBC region to be created
+!> \param allocate_tiles whether to allocate and populate all tile_pw grids eagerly (default .TRUE.)
 !> \par History
 !>       10.2014 created [Hossein Bani-Hashemian]
 !> \author Mohammad Hossein Bani-Hashemian
 ! **************************************************************************************************
-   SUBROUTINE dirichlet_boundary_region_setup(pw_pool, poisson_params, dbcs)
+   SUBROUTINE dirichlet_boundary_region_setup(pw_pool, poisson_params, dbcs, allocate_tiles)
 
       TYPE(pw_pool_type), INTENT(IN), POINTER            :: pw_pool
       TYPE(pw_poisson_parameter_type), INTENT(INOUT)     :: poisson_params
       TYPE(dirichlet_bc_p_type), ALLOCATABLE, &
          DIMENSION(:), INTENT(INOUT)                     :: dbcs
+      LOGICAL, INTENT(IN), OPTIONAL                      :: allocate_tiles
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'dirichlet_boundary_region_setup'
 
@@ -75,7 +79,7 @@ CONTAINS
          n_aa_cylindrical, n_aa_planar, n_dbcs, n_planar, parallel_axis, parallel_plane, unit_nr
       INTEGER, DIMENSION(3)                              :: n_prtn, npts
       INTEGER, DIMENSION(:), POINTER                     :: aa_cylindrical_nsides
-      LOGICAL                                            :: is_periodic, verbose
+      LOGICAL                                            :: do_alloc_tiles, is_periodic, verbose
       REAL(dp)                                           :: base_radius, delta_alpha, frequency, &
                                                             oscillating_fraction, phase, sigma, &
                                                             thickness, v_D
@@ -104,6 +108,8 @@ CONTAINS
       cell_xtnts(2, 3) = npts(3)*dr(3)
 
       verbose = poisson_params%dbc_params%verbose_output
+      do_alloc_tiles = .TRUE.
+      IF (PRESENT(allocate_tiles)) do_alloc_tiles = allocate_tiles
 
       n_aa_planar = poisson_params%dbc_params%n_aa_planar
       n_aa_cuboidal = poisson_params%dbc_params%n_aa_cuboidal
@@ -152,7 +158,8 @@ CONTAINS
                                      phase, dbc_id, verbose, dbcs(j)%dirichlet_bc)
 
             CALL dirichlet_bc_partition(sigma, n_prtn, pw_pool, cell_xtnts, &
-                                        x_locl, y_locl, z_locl, is_periodic, verbose, dbcs(j)%dirichlet_bc)
+                                        x_locl, y_locl, z_locl, is_periodic, verbose, &
+                                        dbcs(j)%dirichlet_bc, allocate_tiles=do_alloc_tiles)
          END DO
 
          l = n_aa_planar
@@ -180,7 +187,8 @@ CONTAINS
                                        phase, dbc_id, verbose, dbcs(j)%dirichlet_bc)
 
             CALL dirichlet_bc_partition(sigma, n_prtn, pw_pool, cell_xtnts, &
-                                        x_locl, y_locl, z_locl, is_periodic, verbose, dbcs(j)%dirichlet_bc)
+                                        x_locl, y_locl, z_locl, is_periodic, verbose, &
+                                        dbcs(j)%dirichlet_bc, allocate_tiles=do_alloc_tiles)
          END DO
 
          l = n_aa_planar + n_aa_cuboidal
@@ -210,7 +218,8 @@ CONTAINS
                                             phase, dbc_id, verbose, dbcs(j)%dirichlet_bc)
 
             CALL dirichlet_bc_partition(sigma, n_prtn, pw_pool, cell_xtnts, &
-                                        x_locl, y_locl, z_locl, is_periodic, verbose, dbcs(j)%dirichlet_bc)
+                                        x_locl, y_locl, z_locl, is_periodic, verbose, &
+                                        dbcs(j)%dirichlet_bc, allocate_tiles=do_alloc_tiles)
          END DO
 
          l = n_aa_planar + n_aa_cuboidal + n_planar
@@ -242,7 +251,8 @@ CONTAINS
                                           poisson_params%dbc_params%aa_cylindrical_xtnt(:, j), &
                                           base_center, base_radius, thickness, delta_alpha, sigma, v_D, &
                                           oscillating_fraction, frequency, phase, &
-                                          n_prtn, is_periodic, verbose, dbcs(ind_start:ind_end))
+                                          n_prtn, is_periodic, verbose, dbcs(ind_start:ind_end), &
+                                          allocate_tiles=do_alloc_tiles)
 
             l = l + aa_cylindrical_nsides(j)
          END DO
@@ -271,12 +281,14 @@ CONTAINS
 !> \param is_periodic whether or not the tile is periodic with a periodicity of one unit cell
 !> \param verbose whether or not to print out the coordinates of the vertices
 !> \param dirichlet_bc the dirichlet_bc object to be partitioned
+!> \param allocate_tiles whether to allocate and populate all tile_pw grids eagerly (default .TRUE.)
 !> \par History
 !>       10.2014 created [Hossein Bani-Hashemian]
 !> \author Mohammad Hossein Bani-Hashemian
 ! **************************************************************************************************
    SUBROUTINE dirichlet_bc_partition(sigma, n_prtn, pw_pool, cell_xtnts, &
-                                     x_locl, y_locl, z_locl, is_periodic, verbose, dirichlet_bc)
+                                     x_locl, y_locl, z_locl, is_periodic, verbose, dirichlet_bc, &
+                                     allocate_tiles)
 
       REAL(dp), INTENT(IN)                               :: sigma
       INTEGER, DIMENSION(3), INTENT(IN)                  :: n_prtn
@@ -285,12 +297,13 @@ CONTAINS
       REAL(dp), ALLOCATABLE, DIMENSION(:), INTENT(IN)    :: x_locl, y_locl, z_locl
       LOGICAL, INTENT(IN)                                :: is_periodic, verbose
       TYPE(dirichlet_bc_type), INTENT(INOUT), POINTER    :: dirichlet_bc
+      LOGICAL, INTENT(IN), OPTIONAL                      :: allocate_tiles
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'dirichlet_bc_partition'
 
       INTEGER                                            :: handle, i, k, n_tiles, unit_nr
-      REAL(dp)                                           :: cyl_maxval, tile_volume
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: tile_maxvals
+      LOGICAL                                            :: do_alloc_tiles
+      REAL(dp)                                           :: tile_volume
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(pw_r3d_rs_type), POINTER                      :: cylinder_pw
       TYPE(tile_p_type), DIMENSION(:), POINTER           :: tiles
@@ -304,131 +317,159 @@ CONTAINS
          unit_nr = -1
       END IF
 
+      do_alloc_tiles = .TRUE.
+      IF (PRESENT(allocate_tiles)) do_alloc_tiles = allocate_tiles
+      dirichlet_bc%is_periodic = is_periodic
+
       SELECT CASE (dirichlet_bc%dbc_geom)
-      CASE (PLANAR)
-
+      CASE (PLANAR, CYLINDRICAL)
          CALL arbitrary_dbc_partition(dirichlet_bc%vertices, n_prtn(1:2), tiles)
-         n_tiles = SIZE(tiles)
-         dirichlet_bc%n_tiles = n_tiles
-         ALLOCATE (dirichlet_bc%tiles(n_tiles))
-         dirichlet_bc%tiles = tiles
-         IF ((unit_nr > 0) .AND. verbose) WRITE (unit_nr, '(T7,A,I5)') "number of partitions : ", n_tiles
+      CASE (AA_PLANAR, AA_CUBOIDAL)
+         CALL aa_dbc_partition(dirichlet_bc%vertices, n_prtn, tiles)
+      END SELECT
 
-         ALLOCATE (tile_maxvals(n_tiles))
-         tile_maxvals = 0.0_dp
-         DO k = 1, n_tiles
-            ALLOCATE (dirichlet_bc%tiles(k)%tile%tile_pw)
-            CALL pw_pool%create_pw(dirichlet_bc%tiles(k)%tile%tile_pw)
-            CALL pw_zero(dirichlet_bc%tiles(k)%tile%tile_pw)
+      n_tiles = SIZE(tiles)
+      dirichlet_bc%n_tiles = n_tiles
+      ALLOCATE (dirichlet_bc%tiles(n_tiles))
+      dirichlet_bc%tiles = tiles
+      DEALLOCATE (tiles)
+      IF ((unit_nr > 0) .AND. verbose) WRITE (unit_nr, '(T7,A,I5)') "number of partitions : ", n_tiles
 
-            IF ((unit_nr > 0) .AND. verbose) THEN
-               WRITE (unit_nr, '(T7,A,I5)') "tile", k
-               DO i = 1, 8
-                  WRITE (unit_nr, '(T10,A,I1,3F10.3)') &
-                     "   vertex ", i, angstrom*dirichlet_bc%tiles(k)%tile%vertices(:, i)
-               END DO
-            END IF
-
-            CALL arbitrary_tile_pw_compute(cell_xtnts, x_locl, y_locl, z_locl, dirichlet_bc%tiles(k)%tile%vertices, &
-                                           sigma, dirichlet_bc%tiles(k)%tile%tile_pw)
-            tile_volume = SUM(dirichlet_bc%tiles(k)%tile%tile_pw%array)
-            CALL pw_pool%pw_grid%para%group%sum(tile_volume)
-            dirichlet_bc%tiles(k)%tile%volume = tile_volume
-         END DO
-
-         IF ((unit_nr > 0) .AND. verbose) WRITE (unit_nr, '(T3,A)') REPEAT('=', 78)
-
-         DEALLOCATE (tiles)
-
-      CASE (CYLINDRICAL)
-
-         CALL arbitrary_dbc_partition(dirichlet_bc%vertices, n_prtn(1:2), tiles)
-         n_tiles = SIZE(tiles)
-         dirichlet_bc%n_tiles = n_tiles
-         ALLOCATE (dirichlet_bc%tiles(n_tiles))
-         dirichlet_bc%tiles = tiles
-         IF ((unit_nr > 0) .AND. verbose) WRITE (unit_nr, '(T7,A,I5)') "number of partitions : ", n_tiles
-
-         NULLIFY (cylinder_pw)
+      NULLIFY (cylinder_pw)
+      IF (do_alloc_tiles .AND. dirichlet_bc%dbc_geom == CYLINDRICAL) THEN
          ALLOCATE (cylinder_pw)
          CALL pw_pool%create_pw(cylinder_pw)
          CALL pw_zero(cylinder_pw)
+      END IF
 
-         DO k = 1, n_tiles
-            ALLOCATE (dirichlet_bc%tiles(k)%tile%tile_pw)
-            CALL pw_pool%create_pw(dirichlet_bc%tiles(k)%tile%tile_pw)
-            CALL pw_zero(dirichlet_bc%tiles(k)%tile%tile_pw)
-
-            IF ((unit_nr > 0) .AND. verbose) THEN
-               WRITE (unit_nr, '(T7,A,I5)') "tile", k
-               DO i = 1, 8
-                  WRITE (unit_nr, '(T10,A,I1,3F10.3)') &
-                     "   vertex ", i, angstrom*dirichlet_bc%tiles(k)%tile%vertices(:, i)
-               END DO
-            END IF
-
-            CALL arbitrary_tile_pw_compute(cell_xtnts, x_locl, y_locl, z_locl, dirichlet_bc%tiles(k)%tile%vertices, &
-                                           sigma, dirichlet_bc%tiles(k)%tile%tile_pw)
-            CALL pw_axpy(dirichlet_bc%tiles(k)%tile%tile_pw, cylinder_pw)
-            tile_volume = SUM(dirichlet_bc%tiles(k)%tile%tile_pw%array)
-            CALL pw_pool%pw_grid%para%group%sum(tile_volume)
-            dirichlet_bc%tiles(k)%tile%volume = tile_volume
-         END DO
-
-         cyl_maxval = MAXVAL(cylinder_pw%array)
-         CALL pw_pool%pw_grid%para%group%max(cyl_maxval)
-         IF (cyl_maxval > 1.01_dp) THEN
-            CALL cp_abort(__LOCATION__, &
-                          "Inaccurate approximation of unit step function at cylindrical Dirichlet region. "// &
-                          "Increase the number of sides (N_SIDES) and/or the base radius. Alternatively, "// &
-                          "one can increase DELTA_ALPHA (see the reference manual).")
+      DO k = 1, n_tiles
+         IF ((unit_nr > 0) .AND. verbose) THEN
+            WRITE (unit_nr, '(T7,A,I5)') "tile", k
+            DO i = 1, 8
+               WRITE (unit_nr, '(T10,A,I1,3F10.3)') &
+                  "   vertex ", i, angstrom*dirichlet_bc%tiles(k)%tile%vertices(:, i)
+            END DO
          END IF
 
-         CALL pw_pool%give_back_pw(cylinder_pw)
-         DEALLOCATE (cylinder_pw)
-
-         IF ((unit_nr > 0) .AND. verbose) WRITE (unit_nr, '(T3,A)') REPEAT('=', 78)
-
-         DEALLOCATE (tiles)
-
-      CASE (AA_PLANAR, AA_CUBOIDAL)
-
-         CALL aa_dbc_partition(dirichlet_bc%vertices, n_prtn, tiles)
-         n_tiles = SIZE(tiles)
-         dirichlet_bc%n_tiles = n_tiles
-         ALLOCATE (dirichlet_bc%tiles(n_tiles))
-         dirichlet_bc%tiles = tiles
-         IF ((unit_nr > 0) .AND. verbose) WRITE (unit_nr, '(T7,A,I5)') "number of partitions : ", n_tiles
-
-         DO k = 1, n_tiles
+         IF (do_alloc_tiles) THEN
             ALLOCATE (dirichlet_bc%tiles(k)%tile%tile_pw)
             CALL pw_pool%create_pw(dirichlet_bc%tiles(k)%tile%tile_pw)
-            CALL pw_zero(dirichlet_bc%tiles(k)%tile%tile_pw)
-
-            IF ((unit_nr > 0) .AND. verbose) THEN
-               WRITE (unit_nr, '(T7,A,I5)') "tile", k
-               DO i = 1, 8
-                  WRITE (unit_nr, '(T10,A,I1,3F10.3)') &
-                     "   vertex ", i, angstrom*dirichlet_bc%tiles(k)%tile%vertices(:, i)
-               END DO
+            CALL dirichlet_bc_compute_tile_pw(pw_pool, dirichlet_bc, k, &
+                                              dirichlet_bc%tiles(k)%tile%tile_pw, tile_volume, &
+                                              cell_xtnts, x_locl, y_locl, z_locl)
+            IF (ASSOCIATED(cylinder_pw)) THEN
+               CALL pw_axpy(dirichlet_bc%tiles(k)%tile%tile_pw, cylinder_pw)
             END IF
+         END IF
+      END DO
 
-            CALL aa_tile_pw_compute(cell_xtnts, x_locl, y_locl, z_locl, dirichlet_bc%tiles(k)%tile%vertices, &
-                                    sigma, is_periodic, dirichlet_bc%tiles(k)%tile%tile_pw)
-            tile_volume = SUM(dirichlet_bc%tiles(k)%tile%tile_pw%array)
-            CALL pw_pool%pw_grid%para%group%sum(tile_volume)
-            dirichlet_bc%tiles(k)%tile%volume = tile_volume
-         END DO
+      IF (ASSOCIATED(cylinder_pw)) THEN
+         CALL dirichlet_bc_check_cylinder(pw_pool, cylinder_pw)
+         CALL pw_pool%give_back_pw(cylinder_pw)
+         DEALLOCATE (cylinder_pw)
+      END IF
 
-         IF ((unit_nr > 0) .AND. verbose) WRITE (unit_nr, '(T3,A)') REPEAT('=', 78)
-
-         DEALLOCATE (tiles)
-
-      END SELECT
+      IF ((unit_nr > 0) .AND. verbose) WRITE (unit_nr, '(T3,A)') REPEAT('=', 78)
 
       CALL timestop(handle)
 
    END SUBROUTINE dirichlet_bc_partition
+
+! **************************************************************************************************
+!> \brief Evaluates one tile's smoothed indicator function into a caller-owned pw buffer
+!> \param pw_pool pool of plane-wave grid
+!> \param dirichlet_bc the contact holding tile geometry and smoothing parameters
+!> \param tile_idx 1-based tile index within dirichlet_bc%tiles
+!> \param tile_pw caller-owned output real-space grid
+!> \param tile_volume global sum of tile_pw (also stored on dirichlet_bc%tiles(tile_idx)%tile%volume)
+!> \param cell_xtnts optional precomputed simulation cell extents
+!> \param x_locl optional precomputed local x grid coordinates
+!> \param y_locl optional precomputed local y grid coordinates
+!> \param z_locl optional precomputed local z grid coordinates
+! **************************************************************************************************
+   SUBROUTINE dirichlet_bc_compute_tile_pw(pw_pool, dirichlet_bc, tile_idx, tile_pw, tile_volume, &
+                                           cell_xtnts, x_locl, y_locl, z_locl)
+
+      TYPE(pw_pool_type), INTENT(IN), POINTER            :: pw_pool
+      TYPE(dirichlet_bc_type), INTENT(INOUT)             :: dirichlet_bc
+      INTEGER, INTENT(IN)                                :: tile_idx
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: tile_pw
+      REAL(dp), INTENT(OUT)                              :: tile_volume
+      REAL(dp), DIMENSION(2, 3), INTENT(IN), OPTIONAL    :: cell_xtnts
+      REAL(dp), ALLOCATABLE, DIMENSION(:), INTENT(IN), &
+         OPTIONAL                                        :: x_locl, y_locl, z_locl
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'dirichlet_bc_compute_tile_pw'
+
+      INTEGER                                            :: handle
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: x_glbl, xl, y_glbl, yl, z_glbl, zl
+      REAL(dp), DIMENSION(2, 3)                          :: c_xtnts
+
+      CALL timeset(routineN, handle)
+
+      CALL pw_zero(tile_pw)
+      IF (PRESENT(cell_xtnts) .AND. PRESENT(x_locl) .AND. PRESENT(y_locl) .AND. PRESENT(z_locl)) THEN
+         c_xtnts = cell_xtnts
+         SELECT CASE (dirichlet_bc%dbc_geom)
+         CASE (AA_PLANAR, AA_CUBOIDAL)
+            CALL aa_tile_pw_compute(c_xtnts, x_locl, y_locl, z_locl, &
+                                    dirichlet_bc%tiles(tile_idx)%tile%vertices, &
+                                    dirichlet_bc%smoothing_width, dirichlet_bc%is_periodic, tile_pw)
+         CASE (PLANAR, CYLINDRICAL)
+            CALL arbitrary_tile_pw_compute(c_xtnts, x_locl, y_locl, z_locl, &
+                                           dirichlet_bc%tiles(tile_idx)%tile%vertices, &
+                                           dirichlet_bc%smoothing_width, tile_pw)
+         CASE DEFAULT
+            CPABORT("Unknown Dirichlet boundary geometry.")
+         END SELECT
+      ELSE
+         c_xtnts = 0.0_dp
+         c_xtnts(2, :) = pw_pool%pw_grid%npts(:)*pw_pool%pw_grid%dr(:)
+         CALL setup_grid_axes(pw_pool%pw_grid, x_glbl, y_glbl, z_glbl, xl, yl, zl)
+         SELECT CASE (dirichlet_bc%dbc_geom)
+         CASE (AA_PLANAR, AA_CUBOIDAL)
+            CALL aa_tile_pw_compute(c_xtnts, xl, yl, zl, &
+                                    dirichlet_bc%tiles(tile_idx)%tile%vertices, &
+                                    dirichlet_bc%smoothing_width, dirichlet_bc%is_periodic, tile_pw)
+         CASE (PLANAR, CYLINDRICAL)
+            CALL arbitrary_tile_pw_compute(c_xtnts, xl, yl, zl, &
+                                           dirichlet_bc%tiles(tile_idx)%tile%vertices, &
+                                           dirichlet_bc%smoothing_width, tile_pw)
+         CASE DEFAULT
+            CPABORT("Unknown Dirichlet boundary geometry.")
+         END SELECT
+      END IF
+
+      tile_volume = SUM(tile_pw%array)
+      CALL pw_pool%pw_grid%para%group%sum(tile_volume)
+      dirichlet_bc%tiles(tile_idx)%tile%volume = tile_volume
+
+      CALL timestop(handle)
+
+   END SUBROUTINE dirichlet_bc_compute_tile_pw
+
+! **************************************************************************************************
+!> \brief Aborts if a cylindrical contact face violates the unit step-function bound
+!> \param pw_pool pool of plane-wave grid
+!> \param cylinder_pw summed indicator function for the tiles of one cylindrical face
+! **************************************************************************************************
+   SUBROUTINE dirichlet_bc_check_cylinder(pw_pool, cylinder_pw)
+
+      TYPE(pw_pool_type), INTENT(IN), POINTER            :: pw_pool
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: cylinder_pw
+
+      REAL(dp)                                           :: cyl_maxval
+
+      cyl_maxval = MAXVAL(cylinder_pw%array)
+      CALL pw_pool%pw_grid%para%group%max(cyl_maxval)
+      IF (cyl_maxval > 1.01_dp) THEN
+         CALL cp_abort(__LOCATION__, &
+                       "Inaccurate approximation of unit step function at cylindrical Dirichlet region. "// &
+                       "Increase the number of sides (N_SIDES) and/or the base radius. Alternatively, "// &
+                       "one can increase DELTA_ALPHA (see the reference manual).")
+      END IF
+
+   END SUBROUTINE dirichlet_bc_check_cylinder
 
 ! **************************************************************************************************
 !> \brief   Creates an axis-aligned planar Dirichlet region.
@@ -783,13 +824,15 @@ CONTAINS
 !> \param is_periodic whether or not the tile is periodic with a periodicity of one unit cell
 !> \param verbose whether or not to print out the coordinates of the vertices
 !> \param dbcs  the x-axis-aligned cylindrical gate region to be created
+!> \param allocate_tiles whether to allocate and populate all tile_pw grids eagerly (default .TRUE.)
 !> \par History
 !>       08.2014 created [Hossein Bani-Hashemian]
 !> \author Mohammad Hossein Bani-Hashemian
 ! **************************************************************************************************
    SUBROUTINE aa_cylindrical_dbc_setup(pw_pool, cell_xtnts, x_locl, y_locl, z_locl, apx_type, parallel_axis, &
                                        xtnt, base_center, base_radius, thickness, delta_alpha, &
-                                       sigma, v_D, osc_frac, frequency, phase, n_prtn, is_periodic, verbose, dbcs)
+                                       sigma, v_D, osc_frac, frequency, phase, n_prtn, is_periodic, verbose, dbcs, &
+                                       allocate_tiles)
 
       TYPE(pw_pool_type), POINTER                        :: pw_pool
       REAL(dp), DIMENSION(2, 3), INTENT(IN)              :: cell_xtnts
@@ -803,13 +846,15 @@ CONTAINS
       LOGICAL, INTENT(IN)                                :: is_periodic, verbose
       TYPE(dirichlet_bc_p_type), DIMENSION(:), &
          INTENT(INOUT)                                   :: dbcs
+      LOGICAL, INTENT(IN), OPTIONAL                      :: allocate_tiles
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'aa_cylindrical_dbc_setup'
 
       INTEGER                                            :: handle, i, intern_apx_type, j, n_dbcs, &
                                                             unit_nr
-      LOGICAL                                            :: forb_axis1, forb_axis2, forb_xtnt1, &
-                                                            forb_xtnt2, forb_xtnt3, forb_xtnt4
+      LOGICAL                                            :: do_alloc_tiles, forb_axis1, forb_axis2, &
+                                                            forb_xtnt1, forb_xtnt2, forb_xtnt3, &
+                                                            forb_xtnt4
       REAL(dp)                                           :: c1_lb, c1_ub, c2_lb, c2_ub, &
                                                             cntrlaxis_lb, cntrlaxis_ub, h, Lx, Ly, &
                                                             Lz, theta
@@ -880,6 +925,8 @@ CONTAINS
 
       intern_apx_type = CIRCUMSCRIBED
       IF (PRESENT(apx_type)) intern_apx_type = apx_type
+      do_alloc_tiles = .TRUE.
+      IF (PRESENT(allocate_tiles)) do_alloc_tiles = allocate_tiles
 
       n_dbcs = SIZE(dbcs)
 
@@ -960,7 +1007,8 @@ CONTAINS
             END IF
 
             CALL dirichlet_bc_partition(sigma, n_prtn, pw_pool, cell_xtnts, &
-                                        x_locl, y_locl, z_locl, is_periodic, verbose, dbcs(j)%dirichlet_bc)
+                                        x_locl, y_locl, z_locl, is_periodic, verbose, &
+                                        dbcs(j)%dirichlet_bc, allocate_tiles=do_alloc_tiles)
          END DO
       CASE (y_axis)
          DO j = 1, n_dbcs
@@ -1012,7 +1060,8 @@ CONTAINS
             END IF
 
             CALL dirichlet_bc_partition(sigma, n_prtn, pw_pool, cell_xtnts, &
-                                        x_locl, y_locl, z_locl, is_periodic, verbose, dbcs(j)%dirichlet_bc)
+                                        x_locl, y_locl, z_locl, is_periodic, verbose, &
+                                        dbcs(j)%dirichlet_bc, allocate_tiles=do_alloc_tiles)
          END DO
       CASE (z_axis)
          DO j = 1, n_dbcs
@@ -1064,7 +1113,8 @@ CONTAINS
             END IF
 
             CALL dirichlet_bc_partition(sigma, n_prtn, pw_pool, cell_xtnts, &
-                                        x_locl, y_locl, z_locl, is_periodic, verbose, dbcs(j)%dirichlet_bc)
+                                        x_locl, y_locl, z_locl, is_periodic, verbose, &
+                                        dbcs(j)%dirichlet_bc, allocate_tiles=do_alloc_tiles)
          END DO
       END SELECT
 
