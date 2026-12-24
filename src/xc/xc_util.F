@@ -12,7 +12,12 @@
 !> \author Frederick Stein
 ! **************************************************************************************************
 MODULE xc_util
-   USE mathconstants,                   ONLY: gaussi
+   USE kinds,                           ONLY: dp,&
+                                              int_8
+   USE mathconstants,                   ONLY: gaussi,&
+                                              twopi
+   USE pw_grid_types,                   ONLY: FULLSPACE,&
+                                              pw_grid_type
    USE pw_methods,                      ONLY: pw_axpy,&
                                               pw_copy,&
                                               pw_derive,&
@@ -26,6 +31,7 @@ MODULE xc_util
         pw_spline3_interpolate_values_g, pw_spline_scale_deriv, spline2_coeffs, &
         spline2_deriv_coeffs, spline3_coeffs, spline3_deriv_coeffs
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
+                                              pw_c3d_rs_type,&
                                               pw_r3d_rs_type
    USE xc_input_constants,              ONLY: &
         xc_deriv_nn10_smooth, xc_deriv_nn50_smooth, xc_deriv_pw, xc_deriv_spline2, &
@@ -38,7 +44,8 @@ MODULE xc_util
    PRIVATE
 
    PUBLIC :: xc_pw_smooth, xc_pw_laplace, xc_pw_divergence, xc_pw_derive, xc_requires_tmp_g, &
-             xc_pw_gradient
+             xc_pw_gradient, xc_pw_can_spin_pair, xc_pw_gradient_spin_paired, &
+             xc_pw_divergence_spin_paired
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'xc_util'
 
    INTERFACE xc_pw_derive
@@ -64,6 +71,347 @@ CONTAINS
                  (xc_deriv_id == xc_deriv_spline3) .OR. &
                  (xc_deriv_id == xc_deriv_pw)
    END FUNCTION xc_requires_tmp_g
+
+! **************************************************************************************************
+!> \brief Returns true when a PW grid supports spin-paired C2C FFTs (NS-FULLSPACE CPU).
+!> \param pw_grid plane-wave grid
+!> \return .TRUE. on FULLSPACE non-spherical CPU grids without single-precision alltoall
+! **************************************************************************************************
+   LOGICAL FUNCTION xc_pw_can_spin_pair(pw_grid) RESULT(can_pair)
+#if !defined(__OFFLOAD) || defined(__NO_OFFLOAD_FFT)
+      USE fft_tools, ONLY: alltoall_sgl
+#endif
+      TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+
+#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
+      MARK_USED(pw_grid)
+      can_pair = .FALSE.
+#else
+      can_pair = (.NOT. alltoall_sgl) .AND. (pw_grid%grid_span == FULLSPACE) .AND. &
+                 (.NOT. pw_grid%spherical)
+#endif
+   END FUNCTION xc_pw_can_spin_pair
+
+! **************************************************************************************************
+!> \brief Computes Nyquist Miller index magnitudes and inverse cell matrix for exact G_eff.
+!> \param pw_grid plane-wave grid
+!> \param nyq npts(j)/2 on even axes, -1 on odd axes
+!> \param h_inv inverse cell matrix (cell_h_inv = dh_inv / npts)
+! **************************************************************************************************
+   PURE SUBROUTINE pw_grid_nyquist_info(pw_grid, nyq, h_inv)
+      TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+      INTEGER, DIMENSION(3), INTENT(OUT)                 :: nyq
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(OUT)        :: h_inv
+
+      INTEGER                                            :: j
+
+      DO j = 1, 3
+         IF (MOD(pw_grid%npts(j), 2) == 0) THEN
+            nyq(j) = pw_grid%npts(j)/2
+         ELSE
+            nyq(j) = -1
+         END IF
+         h_inv(j, :) = pw_grid%dh_inv(j, :)/REAL(pw_grid%npts(j), KIND=dp)
+      END DO
+   END SUBROUTINE pw_grid_nyquist_info
+
+! **************************************************************************************************
+!> \brief Multiplies a G-space spectrum by i * G_eff(idir), zeroing Nyquist Miller indices so
+!>        conjugate symmetry is preserved for paired real fields on orthorhombic and oblique cells.
+!> \param pw_grid plane-wave grid
+!> \param nyq Nyquist Miller index magnitudes from pw_grid_nyquist_info
+!> \param h_inv inverse cell matrix from pw_grid_nyquist_info
+!> \param idir Cartesian derivative direction (1..3)
+!> \param zin input G-space spectrum
+!> \param zout output G-space spectrum (overwritten or accumulated)
+!> \param accumulate if true, add to zout instead of overwriting
+! **************************************************************************************************
+   SUBROUTINE xc_pw_ig_mul(pw_grid, nyq, h_inv, idir, zin, zout, accumulate)
+      TYPE(pw_grid_type), INTENT(IN)                     :: pw_grid
+      INTEGER, DIMENSION(3), INTENT(IN)                  :: nyq
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(IN)         :: h_inv
+      INTEGER, INTENT(IN)                                :: idir
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+         INTENT(IN)                                      :: zin
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+         INTENT(INOUT)                                   :: zout
+      LOGICAL, INTENT(IN)                                :: accumulate
+
+      COMPLEX(KIND=dp)                                   :: z
+      INTEGER                                            :: idx, k1, k2, k3, n1, n2, n3, ng, nyq_d
+      REAL(KIND=dp)                                      :: b1, b2, b3, g
+
+      ng = SIZE(zin)
+      IF (ng == 0) RETURN
+
+      IF (pw_grid%orthorhombic) THEN
+         nyq_d = nyq(idir)
+         IF (accumulate) THEN
+!$OMP PARALLEL DO IF(ng >= 8192) DEFAULT(NONE) SHARED(ng, pw_grid, zin, zout, idir, nyq_d) &
+!$OMP PRIVATE(idx, g, z) SCHEDULE(STATIC)
+            DO idx = 1, ng
+               IF (ABS(pw_grid%g_hat(idir, idx)) == nyq_d) THEN
+                  g = 0.0_dp
+               ELSE
+                  g = pw_grid%g(idir, idx)
+               END IF
+               z = zin(idx)
+               zout(idx) = zout(idx) + CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
+            END DO
+!$OMP END PARALLEL DO
+         ELSE
+!$OMP PARALLEL DO IF(ng >= 8192) DEFAULT(NONE) SHARED(ng, pw_grid, zin, zout, idir, nyq_d) &
+!$OMP PRIVATE(idx, g, z) SCHEDULE(STATIC)
+            DO idx = 1, ng
+               IF (ABS(pw_grid%g_hat(idir, idx)) == nyq_d) THEN
+                  g = 0.0_dp
+               ELSE
+                  g = pw_grid%g(idir, idx)
+               END IF
+               z = zin(idx)
+               zout(idx) = CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+      ELSE
+         n1 = nyq(1); n2 = nyq(2); n3 = nyq(3)
+         b1 = twopi*h_inv(1, idir); b2 = twopi*h_inv(2, idir); b3 = twopi*h_inv(3, idir)
+         IF (accumulate) THEN
+!$OMP PARALLEL DO IF(ng >= 8192) DEFAULT(NONE) &
+!$OMP SHARED(ng, pw_grid, zin, zout, idir, n1, n2, n3, b1, b2, b3) &
+!$OMP PRIVATE(idx, g, z, k1, k2, k3) SCHEDULE(STATIC)
+            DO idx = 1, ng
+               k1 = pw_grid%g_hat(1, idx)
+               k2 = pw_grid%g_hat(2, idx)
+               k3 = pw_grid%g_hat(3, idx)
+               IF (ABS(k1) == n1 .OR. ABS(k2) == n2 .OR. ABS(k3) == n3) THEN
+                  IF (ABS(k1) == n1) k1 = 0
+                  IF (ABS(k2) == n2) k2 = 0
+                  IF (ABS(k3) == n3) k3 = 0
+                  g = REAL(k1, dp)*b1 + REAL(k2, dp)*b2 + REAL(k3, dp)*b3
+               ELSE
+                  g = pw_grid%g(idir, idx)
+               END IF
+               z = zin(idx)
+               zout(idx) = zout(idx) + CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
+            END DO
+!$OMP END PARALLEL DO
+         ELSE
+!$OMP PARALLEL DO IF(ng >= 8192) DEFAULT(NONE) &
+!$OMP SHARED(ng, pw_grid, zin, zout, idir, n1, n2, n3, b1, b2, b3) &
+!$OMP PRIVATE(idx, g, z, k1, k2, k3) SCHEDULE(STATIC)
+            DO idx = 1, ng
+               k1 = pw_grid%g_hat(1, idx)
+               k2 = pw_grid%g_hat(2, idx)
+               k3 = pw_grid%g_hat(3, idx)
+               IF (ABS(k1) == n1 .OR. ABS(k2) == n2 .OR. ABS(k3) == n3) THEN
+                  IF (ABS(k1) == n1) k1 = 0
+                  IF (ABS(k2) == n2) k2 = 0
+                  IF (ABS(k3) == n3) k3 = 0
+                  g = REAL(k1, dp)*b1 + REAL(k2, dp)*b2 + REAL(k3, dp)*b3
+               ELSE
+                  g = pw_grid%g(idir, idx)
+               END IF
+               z = zin(idx)
+               zout(idx) = CMPLX(-AIMAG(z)*g, REAL(z, KIND=dp)*g, KIND=dp)
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+      END IF
+   END SUBROUTINE xc_pw_ig_mul
+
+! **************************************************************************************************
+!> \brief Spin-paired PW gradient for UKS on NS-FULLSPACE (1 C2C FWFFT + 3 C2C BWFFTs).
+!> \param rho_ra alpha density in real space
+!> \param rho_rb beta density in real space
+!> \param tmp_g scratch G-space grid
+!> \param pw_pool plane-wave pool
+!> \param drho_a alpha gradient in real space
+!> \param drho_b beta gradient in real space
+! **************************************************************************************************
+   SUBROUTINE xc_pw_gradient_spin_paired(rho_ra, rho_rb, tmp_g, pw_pool, drho_a, drho_b)
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_ra, rho_rb
+      TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: tmp_g
+      TYPE(pw_pool_type), INTENT(IN)                     :: pw_pool
+      TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(INOUT)  :: drho_a, drho_b
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'xc_pw_gradient_spin_paired'
+
+      COMPLEX(KIND=dp)                                   :: z
+      INTEGER                                            :: handle, i, idir, j, k, lb1, lb2, lb3, &
+                                                            ub1, ub2, ub3
+      INTEGER(KIND=int_8)                                :: npts
+      INTEGER, DIMENSION(3)                              :: nyq
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
+      TYPE(pw_c1d_gs_type)                               :: z_g
+      TYPE(pw_c3d_rs_type)                               :: tmp_c
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      CALL timeset(routineN, handle)
+
+      pw_grid => tmp_g%pw_grid
+      CPASSERT(ASSOCIATED(rho_ra%pw_grid, pw_grid))
+      CPASSERT(ASSOCIATED(rho_rb%pw_grid, pw_grid))
+      CPASSERT(xc_pw_can_spin_pair(pw_grid))
+      DO idir = 1, 3
+         CPASSERT(ASSOCIATED(drho_a(idir)%pw_grid, pw_grid))
+         CPASSERT(ASSOCIATED(drho_b(idir)%pw_grid, pw_grid))
+      END DO
+
+      CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
+      lb1 = pw_grid%bounds_local(1, 1); ub1 = pw_grid%bounds_local(2, 1)
+      lb2 = pw_grid%bounds_local(1, 2); ub2 = pw_grid%bounds_local(2, 2)
+      lb3 = pw_grid%bounds_local(1, 3); ub3 = pw_grid%bounds_local(2, 3)
+      npts = INT(MAX(0, ub1 - lb1 + 1), KIND=int_8)* &
+             INT(MAX(0, ub2 - lb2 + 1), KIND=int_8)* &
+             INT(MAX(0, ub3 - lb3 + 1), KIND=int_8)
+
+      CALL pw_pool%create_pw(tmp_c)
+      CALL pw_pool%create_pw(z_g)
+
+      IF (npts > 0_int_8) THEN
+!$OMP PARALLEL DO IF(npts >= 8192_int_8) DEFAULT(NONE) COLLAPSE(2) &
+!$OMP SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, rho_ra, rho_rb) PRIVATE(i, j, k) SCHEDULE(STATIC)
+         DO k = lb3, ub3
+            DO j = lb2, ub2
+               DO i = lb1, ub1
+                  tmp_c%array(i, j, k) = CMPLX(rho_ra%array(i, j, k), rho_rb%array(i, j, k), KIND=dp)
+               END DO
+            END DO
+         END DO
+!$OMP END PARALLEL DO
+      END IF
+
+      CALL pw_transfer(tmp_c, z_g)
+
+      DO idir = 1, 3
+         CALL xc_pw_ig_mul(pw_grid, nyq, h_inv, idir, z_g%array, tmp_g%array, accumulate=.FALSE.)
+         CALL pw_transfer(tmp_g, tmp_c)
+
+         IF (npts > 0_int_8) THEN
+!$OMP PARALLEL DO IF(npts >= 8192_int_8) DEFAULT(NONE) COLLAPSE(2) &
+!$OMP SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, drho_a, drho_b, idir) &
+!$OMP PRIVATE(i, j, k, z) SCHEDULE(STATIC)
+            DO k = lb3, ub3
+               DO j = lb2, ub2
+                  DO i = lb1, ub1
+                     z = tmp_c%array(i, j, k)
+                     drho_a(idir)%array(i, j, k) = REAL(z, KIND=dp)
+                     drho_b(idir)%array(i, j, k) = AIMAG(z)
+                  END DO
+               END DO
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+      END DO
+
+      CALL pw_pool%give_back_pw(z_g)
+      CALL pw_pool%give_back_pw(tmp_c)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE xc_pw_gradient_spin_paired
+
+! **************************************************************************************************
+!> \brief Spin-paired PW divergence for UKS on NS-FULLSPACE (3 C2C FWFFTs + 1 C2C BWFFT).
+!> \param pw_a alpha vector field in real space
+!> \param pw_b beta vector field in real space
+!> \param negated_a true if pw_a already carries the -1 sign
+!> \param negated_b true if pw_b already carries the -1 sign
+!> \param tmp_g scratch G-space grid
+!> \param vxc_g scratch G-space accumulator grid
+!> \param pw_pool plane-wave pool
+!> \param vxc_a alpha XC potential (updated in place)
+!> \param vxc_b beta XC potential (updated in place)
+! **************************************************************************************************
+   SUBROUTINE xc_pw_divergence_spin_paired(pw_a, pw_b, negated_a, negated_b, tmp_g, vxc_g, &
+                                           pw_pool, vxc_a, vxc_b)
+      TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(IN)     :: pw_a, pw_b
+      LOGICAL, INTENT(IN)                                :: negated_a, negated_b
+      TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: tmp_g, vxc_g
+      TYPE(pw_pool_type), INTENT(IN)                     :: pw_pool
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: vxc_a, vxc_b
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'xc_pw_divergence_spin_paired'
+
+      COMPLEX(KIND=dp)                                   :: z
+      INTEGER                                            :: handle, i, idir, j, k, lb1, lb2, lb3, &
+                                                            ub1, ub2, ub3
+      INTEGER(KIND=int_8)                                :: npts
+      INTEGER, DIMENSION(3)                              :: nyq
+      REAL(KIND=dp)                                      :: sa, sb
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
+      TYPE(pw_c3d_rs_type)                               :: tmp_c
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      CALL timeset(routineN, handle)
+
+      pw_grid => vxc_g%pw_grid
+      CPASSERT(ASSOCIATED(tmp_g%pw_grid, pw_grid))
+      CPASSERT(ASSOCIATED(vxc_a%pw_grid, pw_grid))
+      CPASSERT(ASSOCIATED(vxc_b%pw_grid, pw_grid))
+      CPASSERT(xc_pw_can_spin_pair(pw_grid))
+      DO idir = 1, 3
+         CPASSERT(ASSOCIATED(pw_a(idir)%pw_grid, pw_grid))
+         CPASSERT(ASSOCIATED(pw_b(idir)%pw_grid, pw_grid))
+      END DO
+
+      CALL pw_grid_nyquist_info(pw_grid, nyq, h_inv)
+      sa = MERGE(1.0_dp, -1.0_dp, negated_a)
+      sb = MERGE(1.0_dp, -1.0_dp, negated_b)
+      lb1 = pw_grid%bounds_local(1, 1); ub1 = pw_grid%bounds_local(2, 1)
+      lb2 = pw_grid%bounds_local(1, 2); ub2 = pw_grid%bounds_local(2, 2)
+      lb3 = pw_grid%bounds_local(1, 3); ub3 = pw_grid%bounds_local(2, 3)
+      npts = INT(MAX(0, ub1 - lb1 + 1), KIND=int_8)* &
+             INT(MAX(0, ub2 - lb2 + 1), KIND=int_8)* &
+             INT(MAX(0, ub3 - lb3 + 1), KIND=int_8)
+
+      CALL pw_pool%create_pw(tmp_c)
+
+      DO idir = 1, 3
+         IF (npts > 0_int_8) THEN
+!$OMP PARALLEL DO IF(npts >= 8192_int_8) DEFAULT(NONE) COLLAPSE(2) &
+!$OMP SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, pw_a, pw_b, idir, sa, sb) &
+!$OMP PRIVATE(i, j, k) SCHEDULE(STATIC)
+            DO k = lb3, ub3
+               DO j = lb2, ub2
+                  DO i = lb1, ub1
+                     tmp_c%array(i, j, k) = CMPLX(sa*pw_a(idir)%array(i, j, k), &
+                                                  sb*pw_b(idir)%array(i, j, k), KIND=dp)
+                  END DO
+               END DO
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+
+         CALL pw_transfer(tmp_c, tmp_g)
+         CALL xc_pw_ig_mul(pw_grid, nyq, h_inv, idir, tmp_g%array, vxc_g%array, &
+                           accumulate=(idir > 1))
+      END DO
+
+      CALL pw_transfer(vxc_g, tmp_c)
+
+      IF (npts > 0_int_8) THEN
+!$OMP PARALLEL DO IF(npts >= 8192_int_8) DEFAULT(NONE) COLLAPSE(2) &
+!$OMP SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, vxc_a, vxc_b) &
+!$OMP PRIVATE(i, j, k, z) SCHEDULE(STATIC)
+         DO k = lb3, ub3
+            DO j = lb2, ub2
+               DO i = lb1, ub1
+                  z = tmp_c%array(i, j, k)
+                  vxc_a%array(i, j, k) = vxc_a%array(i, j, k) + REAL(z, KIND=dp)
+                  vxc_b%array(i, j, k) = vxc_b%array(i, j, k) + AIMAG(z)
+               END DO
+            END DO
+         END DO
+!$OMP END PARALLEL DO
+      END IF
+
+      CALL pw_pool%give_back_pw(tmp_c)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE xc_pw_divergence_spin_paired
 
 ! **************************************************************************************************
 !> \brief ...

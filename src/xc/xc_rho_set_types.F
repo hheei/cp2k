@@ -36,7 +36,9 @@ MODULE xc_rho_set_types
    USE xc_rho_cflags_types,             ONLY: xc_rho_cflags_equal,&
                                               xc_rho_cflags_setall,&
                                               xc_rho_cflags_type
-   USE xc_util,                         ONLY: xc_pw_gradient,&
+   USE xc_util,                         ONLY: xc_pw_can_spin_pair,&
+                                              xc_pw_gradient,&
+                                              xc_pw_gradient_spin_paired,&
                                               xc_pw_laplace,&
                                               xc_pw_smooth
 #include "../base/base_uses.f90"
@@ -633,7 +635,7 @@ CONTAINS
             INTEGER                                            :: i, idir, ispin, j, k, nspins
             LOGICAL                                            :: borrow, do_sf, gradient_f, &
                                                                   my_rho_g_local, needs_laplace, &
-                                                                  needs_rho_g
+                                                                  needs_rho_g, pair_grad
             REAL(KIND=dp)                                      :: rho_cutoff
             TYPE(pw_c1d_gs_type)                               :: my_rho_g, tmp_g
             TYPE(pw_r3d_rs_type), DIMENSION(2)                 :: laplace_rho_r, my_rho_r
@@ -699,7 +701,31 @@ CONTAINS
             IF (needs_rho_g) THEN
                CALL pw_pool%create_pw(tmp_g)
             END IF
-            DO ispin = 1, nspins
+            pair_grad = .FALSE.
+            IF (nspins == 2) THEN
+               pair_grad = (.NOT. do_sf) .AND. gradient_f .AND. (.NOT. needs_laplace) .AND. &
+                           (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                           (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                           xc_pw_can_spin_pair(pw_pool%pw_grid) .AND. &
+                           ASSOCIATED(rho_r(1)%pw_grid, pw_pool%pw_grid) .AND. &
+                           ASSOCIATED(rho_r(2)%pw_grid, pw_pool%pw_grid)
+            END IF
+            IF (pair_grad) THEN
+               DO ispin = 1, 2
+                  IF (borrow) THEN
+                     my_rho_r(ispin) = rho_r(ispin)
+                  ELSE
+                     CALL pw_pool%create_pw(my_rho_r(ispin))
+                     CALL pw_copy(rho_r(ispin), my_rho_r(ispin))
+                  END IF
+                  DO idir = 1, 3
+                     CALL pw_pool%create_pw(drho_r(idir, ispin))
+                  END DO
+               END DO
+               CALL xc_pw_gradient_spin_paired(my_rho_r(1), my_rho_r(2), tmp_g, pw_pool, &
+                                               drho_r(:, 1), drho_r(:, 2))
+            ELSE
+               DO ispin = 1, nspins
                IF (borrow) THEN
                   IF (needs_rho_g) THEN
                      IF (ASSOCIATED(rho_g)) THEN
@@ -764,7 +790,8 @@ CONTAINS
 
                END IF
 
-            END DO
+               END DO
+            END IF
 
             IF (ASSOCIATED(tmp_g%pw_grid)) THEN
                CALL pw_pool%give_back_pw(tmp_g)
