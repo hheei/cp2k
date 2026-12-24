@@ -682,11 +682,17 @@ CONTAINS
       TYPE(fft_plan_type), INTENT(INOUT)                 :: plan
       LOGICAL, INTENT(IN)                                :: fsign
       INTEGER, DIMENSION(3), INTENT(IN)                  :: n
-      COMPLEX(KIND=dp), DIMENSION(PRODUCT(n)), &
-         INTENT(INOUT), TARGET                           :: zin, zout
+      COMPLEX(KIND=dp), DIMENSION(*), INTENT(INOUT), &
+         TARGET                                          :: zin, zout
+
+      INTEGER(KIND=int_8)                                :: n12_8
 
       CPASSERT(ALL(n >= 0))
-      CPASSERT(PRODUCT(INT(n, KIND=int_8)) <= INT(HUGE(0), KIND=int_8))
+      IF (ALL(n > 0)) THEN
+         n12_8 = INT(n(1), KIND=int_8)*INT(n(2), KIND=int_8)
+         CPASSERT(n12_8 <= INT(HUGE(0), KIND=int_8))
+         CPASSERT(n12_8*INT(n(3), KIND=int_8) <= INT(HUGE(0), KIND=int_8))
+      END IF
 
       plan%fsign = fsign
       plan%fft_in_place = .FALSE.
@@ -713,11 +719,17 @@ CONTAINS
       TYPE(fft_plan_type), INTENT(INOUT)                 :: plan
       LOGICAL, INTENT(IN)                                :: fsign
       INTEGER, DIMENSION(3), INTENT(IN)                  :: n
-      COMPLEX(KIND=dp), DIMENSION(PRODUCT(n)), &
-         INTENT(INOUT), TARGET                           :: zinout
+      COMPLEX(KIND=dp), DIMENSION(*), INTENT(INOUT), &
+         TARGET                                          :: zinout
+
+      INTEGER(KIND=int_8)                                :: n12_8
 
       CPASSERT(ALL(n >= 0))
-      CPASSERT(PRODUCT(INT(n, KIND=int_8)) <= INT(HUGE(0), KIND=int_8))
+      IF (ALL(n > 0)) THEN
+         n12_8 = INT(n(1), KIND=int_8)*INT(n(2), KIND=int_8)
+         CPASSERT(n12_8 <= INT(HUGE(0), KIND=int_8))
+         CPASSERT(n12_8*INT(n(3), KIND=int_8) <= INT(HUGE(0), KIND=int_8))
+      END IF
 
       plan%fsign = fsign
       plan%fft_in_place = .TRUE.
@@ -864,7 +876,7 @@ CONTAINS
       output_unit = cp_logger_get_default_io_unit()
 
       IF (fsign) THEN
-         norm = 1.0_dp/REAL(PRODUCT(INT(n, KIND=int_8)), KIND=dp)
+         norm = 1.0_dp/(REAL(n(1), KIND=dp)*REAL(n(2), KIND=dp)*REAL(n(3), KIND=dp))
       ELSE
          norm = 1.0_dp
       END IF
@@ -990,7 +1002,7 @@ CONTAINS
          POINTER                                         :: tbuf
       INTEGER :: g_pos, handle, lg, lmax, mcx2, mcz1, mcz2, mg, mmax, mx1, mx2, my1, mz2, n1, n2, &
          nmax, numtask, nx, ny, nz, output_unit, r_dim(2), r_pos(2), rp
-      INTEGER(KIND=int_8)                                :: lmax_8
+      INTEGER(KIND=int_8)                                :: lmax_8, nxy_8
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: p2p
       LOGICAL                                            :: test
       REAL(KIND=dp)                                      :: norm, sum_data
@@ -1012,7 +1024,7 @@ CONTAINS
       r_pos = rs_group%mepos_cart
 
       IF (fsign) THEN
-         norm = 1.0_dp/REAL(PRODUCT(INT(n, KIND=int_8)), KIND=dp)
+         norm = 1.0_dp/(REAL(n(1), KIND=dp)*REAL(n(2), KIND=dp)*REAL(n(3), KIND=dp))
       ELSE
          norm = 1.0_dp
       END IF
@@ -1029,8 +1041,16 @@ CONTAINS
       ELSE
          mmax = mg
       END IF
-      lmax_8 = MAX(INT(lg, KIND=int_8), &
-                   (INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8))/INT(mmax, KIND=int_8) + 1_int_8)
+      CPASSERT(nx >= 0 .AND. ny >= 0 .AND. nz >= 0 .AND. mmax > 0)
+      IF (nz > 0) THEN
+         nxy_8 = INT(nx, KIND=int_8)*INT(ny, KIND=int_8)
+         CPASSERT(nxy_8 <= HUGE(0_int_8)/INT(nz, KIND=int_8))
+         lmax_8 = (nxy_8*INT(nz, KIND=int_8))/INT(mmax, KIND=int_8)
+         CPASSERT(lmax_8 < INT(HUGE(0), KIND=int_8))
+         lmax_8 = MAX(INT(lg, KIND=int_8), lmax_8 + 1_int_8)
+      ELSE
+         lmax_8 = MAX(INT(lg, KIND=int_8), 1_int_8)
+      END IF
       CPASSERT(lmax_8 <= INT(HUGE(0), KIND=int_8))
       lmax = INT(lmax_8)
 
@@ -1455,7 +1475,7 @@ CONTAINS
       END IF
 
       IF (fsign) THEN
-         norm = 1.0_dp/REAL(PRODUCT(INT(n, KIND=int_8)), KIND=dp)
+         norm = 1.0_dp/(REAL(n(1), KIND=dp)*REAL(n(2), KIND=dp)*REAL(n(3), KIND=dp))
       ELSE
          norm = 1.0_dp
       END IF

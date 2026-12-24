@@ -63,9 +63,8 @@ static inline bool is_key_unaligned(const fft_key_t key) {
 
 static inline int checked_int_prod2(const int a, const int64_t b) {
   cp_assert(a >= 0 && b >= 0);
-  const int64_t prod = (int64_t)a * b;
-  cp_assert(prod <= INT_MAX);
-  return (int)prod;
+  cp_assert(a == 0 || b <= (int64_t)INT_MAX / a);
+  return (int)((int64_t)a * b);
 }
 
 /*******************************************************************************
@@ -95,14 +94,16 @@ static inline void set_nd_key(int *key, const int rank, const int fft_size[3],
   }
   if (is_r2c && rank > 0) {
     const int r = rank - 1;
+    cp_assert(fft_size[r] >= 0);
+    const int64_t half = (int64_t)(fft_size[r] / 2) + 1;
     if (direction) {
-      onembed[r] = fft_size[r] / 2 + 1;
+      onembed[r] = (int)half;
       if (inplace)
-        inembed[r] = 2 * (fft_size[r] / 2 + 1);
+        inembed[r] = checked_int_prod2(2, half);
     } else {
-      inembed[r] = fft_size[r] / 2 + 1;
+      inembed[r] = (int)half;
       if (inplace)
-        onembed[r] = 2 * (fft_size[r] / 2 + 1);
+        onembed[r] = checked_int_prod2(2, half);
     }
   }
   for (int d = 0; d < 4; d++) {
@@ -115,16 +116,12 @@ static inline void set_nd_key(int *key, const int rank, const int fft_size[3],
   key[3 + rank] = number_of_ffts;
   key[7] = istride;
   for (int d = 1; d < rank; d++) {
-    const int64_t next_in = (int64_t)key[7 + d - 1] * (int64_t)inembed[d - 1];
-    cp_assert(next_in >= 0 && next_in <= INT_MAX);
-    key[7 + d] = (int)next_in;
+    key[7 + d] = checked_int_prod2(key[7 + d - 1], (int64_t)inembed[d - 1]);
   }
   key[7 + rank] = idist;
   key[11] = ostride;
   for (int d = 1; d < rank; d++) {
-    const int64_t next_out = (int64_t)key[11 + d - 1] * (int64_t)onembed[d - 1];
-    cp_assert(next_out >= 0 && next_out <= INT_MAX);
-    key[11 + d] = (int)next_out;
+    key[11 + d] = checked_int_prod2(key[11 + d - 1], (int64_t)onembed[d - 1]);
   }
   key[11 + rank] = odist;
 }
@@ -243,10 +240,12 @@ static inline void get_key_3d(const bool direction, const int fft_size[3],
   cp_assert((!inplace || (transpose_in == transpose_out)) &&
             "Inplace plans need the same strides for input and output arrays!");
   cp_assert(fft_size[0] >= 0 && fft_size[1] >= 0 && fft_size[2] >= 0);
-  const int64_t volume_i64 =
-      (int64_t)fft_size[0] * (int64_t)fft_size[1] * (int64_t)fft_size[2];
-  cp_assert(volume_i64 >= 0 && volume_i64 <= INT_MAX);
-  const int volume = (int)volume_i64;
+  const int volume =
+      (fft_size[0] == 0 || fft_size[1] == 0 || fft_size[2] == 0)
+          ? 0
+          : checked_int_prod2(
+                fft_size[2],
+                (int64_t)checked_int_prod2(fft_size[0], (int64_t)fft_size[1]));
   const int istride = transpose_in ? number_of_ffts : 1;
   const int idist = transpose_in ? 1 : volume;
   const int ostride = transpose_out ? number_of_ffts : 1;
@@ -271,21 +270,20 @@ static inline void get_key_3d_r2c(const bool direction, const int fft_size[3],
   cp_assert((!inplace || (transpose_in == transpose_out)) &&
             "Inplace plans need the same strides for input and output arrays!");
   cp_assert(fft_size[0] >= 0 && fft_size[1] >= 0 && fft_size[2] >= 0);
-  const int64_t real_volume_i64 =
-      (int64_t)fft_size[0] * (int64_t)fft_size[1] * (int64_t)fft_size[2];
-  const int64_t complex_volume_i64 = (int64_t)fft_size[0] *
-                                     (int64_t)fft_size[1] *
-                                     ((int64_t)(fft_size[2] / 2) + 1);
-  const int64_t max_volume_i64 =
-      inplace ? 2 * complex_volume_i64 : real_volume_i64;
-  cp_assert(real_volume_i64 >= 0 && real_volume_i64 <= INT_MAX);
-  cp_assert(max_volume_i64 >= 0 && max_volume_i64 <= INT_MAX);
-  const int real_volume = (int)real_volume_i64;
-  const int complex_volume = (int)complex_volume_i64;
-  const int input_volume =
-      direction ? (inplace ? 2 * complex_volume : real_volume) : complex_volume;
-  const int output_volume =
-      direction ? complex_volume : (inplace ? 2 * complex_volume : real_volume);
+  const bool has_zero_dim =
+      (fft_size[0] == 0 || fft_size[1] == 0 || fft_size[2] == 0);
+  int real_volume = 0;
+  int complex_volume = 0;
+  int padded_real_volume = 0;
+  if (!has_zero_dim) {
+    const int plane = checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
+    real_volume = checked_int_prod2(fft_size[2], (int64_t)plane);
+    complex_volume = checked_int_prod2(plane, (int64_t)(fft_size[2] / 2) + 1);
+    padded_real_volume =
+        inplace ? checked_int_prod2(2, (int64_t)complex_volume) : real_volume;
+  }
+  const int input_volume = direction ? padded_real_volume : complex_volume;
+  const int output_volume = direction ? complex_volume : padded_real_volume;
   const int istride = transpose_in ? number_of_ffts : 1;
   const int idist = transpose_in ? 1 : input_volume;
   const int ostride = transpose_out ? number_of_ffts : 1;
