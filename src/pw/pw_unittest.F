@@ -50,7 +50,17 @@ PROGRAM pw_unittest
                                               pw_r3d_rs_type
    USE realspace_grid_cube,             ONLY: cube_to_pw,&
                                               cube_values_format
-   USE rs_methods,                      ONLY: sanitize_xtnt_1d
+   USE realspace_grid_types,            ONLY: realspace_grid_desc_type,&
+                                              realspace_grid_input_type,&
+                                              realspace_grid_type,&
+                                              rs_grid_create,&
+                                              rs_grid_create_descriptor,&
+                                              rs_grid_release,&
+                                              rs_grid_release_descriptor
+   USE rs_methods,                      ONLY: derive_fdm_cd3,&
+                                              derive_fdm_cd5,&
+                                              derive_fdm_cd7,&
+                                              sanitize_xtnt_1d
 
    IMPLICIT NONE
 
@@ -74,6 +84,7 @@ PROGRAM pw_unittest
    CALL check_pw_products()
    CALL check_mt2d_kernel()
    CALL check_sanitize_xtnt_1d()
+   CALL check_finite_differences()
    PRINT '(A,ES16.7)', 'PW integral and MT2D kernel maximum scaled error: ', max_error
    CALL cp2k_finalize()
 
@@ -780,5 +791,70 @@ CONTAINS
          ERROR STOP 'sanitize_xtnt_1d failed to reject out-of-bounds extents on negative cell bounds'
       END IF
    END SUBROUTINE check_sanitize_xtnt_1d
+
+! **************************************************************************************************
+!> \brief Compare finite differences of a plane wave in a skewed cell with the analytical gradient.
+! **************************************************************************************************
+   SUBROUTINE check_finite_differences()
+      INTEGER, DIMENSION(3), PARAMETER                   :: waves = [1, -1, 1]
+      REAL(dp), DIMENSION(3), PARAMETER :: tolerance = [2.0E-2_dp, 5.0E-4_dp, 2.0E-5_dp]
+
+      INTEGER                                            :: i, ix, iy, iz, method
+      REAL(dp)                                           :: cell(3, 3), error, g(3), phase
+      TYPE(pw_grid_type), POINTER                        :: grid
+      TYPE(pw_r3d_rs_type)                               :: df(3), f, reference(3)
+      TYPE(realspace_grid_desc_type), POINTER            :: rs_desc
+      TYPE(realspace_grid_input_type)                    :: rs_input
+      TYPE(realspace_grid_type)                          :: rs_grid
+
+      cell = RESHAPE([6.0_dp, 0.0_dp, 0.0_dp, 1.5_dp, 5.0_dp, 0.0_dp, -1.0_dp, 2.0_dp, 7.0_dp], [3, 3])
+      NULLIFY (grid)
+      CALL pw_grid_create(grid, para_env, cell, grid_span=FULLSPACE, npts=[24, 20, 27])
+      DO i = 1, 3
+         ! dh_inv maps a position to grid indices
+         g(i) = 2.0_dp*pi*SUM(waves*grid%dh_inv(:, i)/grid%npts)
+         CALL df(i)%create(grid)
+         CALL reference(i)%create(grid)
+      END DO
+      CALL f%create(grid)
+      DO iz = grid%bounds_local(1, 3), grid%bounds_local(2, 3)
+         DO iy = grid%bounds_local(1, 2), grid%bounds_local(2, 2)
+            DO ix = grid%bounds_local(1, 1), grid%bounds_local(2, 1)
+               phase = 2.0_dp*pi*SUM(REAL(waves*[ix, iy, iz], dp)/grid%npts)
+               f%array(ix, iy, iz) = SIN(phase)
+               DO i = 1, 3
+                  reference(i)%array(ix, iy, iz) = g(i)*COS(phase)
+               END DO
+            END DO
+         END DO
+      END DO
+      DO method = 1, 3
+         NULLIFY (rs_desc)
+         CALL rs_grid_create_descriptor(rs_desc, grid, rs_input, border_points=method)
+         CALL rs_grid_create(rs_grid, rs_desc)
+         SELECT CASE (method)
+         CASE (1)
+            CALL derive_fdm_cd3(f, df, rs_grid)
+         CASE (2)
+            CALL derive_fdm_cd5(f, df, rs_grid)
+         CASE (3)
+            CALL derive_fdm_cd7(f, df, rs_grid)
+         END SELECT
+         error = 0.0_dp
+         DO i = 1, 3
+            IF (SIZE(f%array) > 0) error = MAX(error, MAXVAL(ABS(df(i)%array - reference(i)%array)))
+         END DO
+         CALL para_env%max(error)
+         IF (.NOT. error < tolerance(method)*NORM2(g)) ERROR STOP "Finite differences"
+         CALL rs_grid_release(rs_grid)
+         CALL rs_grid_release_descriptor(rs_desc)
+      END DO
+      CALL f%release()
+      DO i = 1, 3
+         CALL df(i)%release()
+         CALL reference(i)%release()
+      END DO
+      CALL pw_grid_release(grid)
+   END SUBROUTINE check_finite_differences
 
 END PROGRAM pw_unittest
