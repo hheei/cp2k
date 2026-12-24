@@ -30,7 +30,9 @@ PROGRAM tric_unittest
                                               cp_logger_release,&
                                               cp_logger_type,&
                                               cp_rm_default_logger
-   USE ieee_arithmetic,                 ONLY: ieee_is_finite
+   USE ieee_arithmetic,                 ONLY: ieee_is_finite,&
+                                              ieee_quiet_nan,&
+                                              ieee_value
    USE input_constants,                 ONLY: tric_coord_auto,&
                                               tric_coord_block,&
                                               tric_coord_global
@@ -43,11 +45,11 @@ PROGRAM tric_unittest
    USE periodic_table,                  ONLY: init_periodic_table
    USE physcon,                         ONLY: bohr
    USE tric_coords,                     ONLY: &
-        tric_err_invalid, tric_max_frag_atoms, tric_ok, tric_transform_attempt_realize, &
-        tric_transform_calc_prims, tric_transform_cart_step, tric_transform_diff, &
-        tric_transform_grad, tric_transform_guess_hess_diag, tric_transform_init, &
-        tric_transform_needs_rebuild, tric_transform_project_prim, tric_transform_release, &
-        tric_transform_type
+        solve_metric_eigh, sym_eigh_workspace_ok, tric_err_invalid, tric_err_numerical, &
+        tric_max_frag_atoms, tric_ok, tric_transform_attempt_realize, tric_transform_calc_prims, &
+        tric_transform_cart_step, tric_transform_diff, tric_transform_grad, &
+        tric_transform_guess_hess_diag, tric_transform_init, tric_transform_needs_rebuild, &
+        tric_transform_project_prim, tric_transform_release, tric_transform_type
    USE tric_optimizer,                  ONLY: tric_backend_init,&
                                               tric_backend_observe_initial,&
                                               tric_backend_observe_trial,&
@@ -80,6 +82,7 @@ PROGRAM tric_unittest
    CALL test_rebuild_criteria(para_env)
    CALL test_periodic_drift(para_env)
    CALL test_trust_region_model()
+   CALL test_review_edge_cases(para_env)
 
    IF (para_env%is_source()) THEN
       WRITE (*, '(A,I0,A)') "ALL TRIC UNIT TESTS PASSED (MPI ranks = ", para_env%num_pe, ")"
@@ -122,7 +125,7 @@ CONTAINS
       REAL(KIND=dp)                                      :: err, tol
 
       err = ABS(got - ref); tol = atol + rtol*ABS(ref)
-      IF (err > tol) THEN
+      IF (.NOT. ieee_is_finite(err) .OR. err > tol) THEN
          WRITE (*, '(A,A,A,ES16.8,A,ES16.8,A,ES12.4)') &
             "TRIC_UNITTEST FAIL: ", TRIM(msg), " got=", got, " ref=", ref, " err=", err
          ERROR STOP 1
@@ -685,6 +688,16 @@ CONTAINS
       CALL check_true(accepted, "energy decrease is accepted")
       CALL tric_backend_release(be)
 
+      ! pred_de < 0, actual_de > energy_tol, -1 < q_ratio = -0.5 < 0 (POOR uphill step) -> reject
+      CALL tric_backend_init(be, 1, 5, 0.2_dp, 1.0E-5_dp, 1.0_dp, 1.0E-6_dp, [1.0_dp], status)
+      CALL check_true(status == tric_ok, "uphill poor backend init")
+      CALL tric_backend_observe_initial(be, 0.0_dp, [-0.2_dp])
+      CALL tric_backend_observe_trial(be, 0.01_dp, [0.1_dp], [0.2_dp], 0.2_dp, pred_de, accepted, status)
+      CALL check_close(pred_de, -0.02_dp, 1.0E-14_dp, 0.0_dp, "uphill poor pred_de")
+      CALL check_true(.NOT. accepted .AND. be%trust < 0.2_dp .AND. be%reject_count == 1, &
+                      "uphill poor step is rejected")
+      CALL tric_backend_release(be)
+
       ! A tiny step close to convergence still teaches the model the true curvature of 3
       CALL tric_backend_init(be, 1, 5, 0.2_dp, 1.0E-5_dp, 1.0_dp, 1.0E-6_dp, [1.0_dp], status)
       CALL tric_backend_observe_initial(be, 0.0_dp, [-6.0E-6_dp])
@@ -694,5 +707,123 @@ CONTAINS
       CALL check_close(dq(1), 1.0E-6_dp, 1.0E-14_dp, 0.0_dp, "curvature from a tiny step")
       CALL tric_backend_release(be)
    END SUBROUTINE test_trust_region_model
+
+! **************************************************************************************************
+!> \brief Test 10: Square-planar rotator, linear-angle singularity guard, rank-deficient metric,
+!>        and LP64 LAPACK workspace overflow guard (safe under -ffpe-trap=invalid,zero,overflow).
+!> \param para_env MPI environment
+! **************************************************************************************************
+   SUBROUTINE test_review_edge_cases(para_env)
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+
+      INTEGER, PARAMETER                                 :: cids3(3) = [1, 1, 1], &
+                                                            cids4(4) = [1, 1, 1, 1], &
+                                                            z_co2(3) = [6, 8, 8], &
+                                                            z_sq(4) = [6, 6, 6, 6]
+      REAL(KIND=dp), PARAMETER                           :: sq_s = 1.5_dp
+
+      INTEGER                                            :: status
+      LOGICAL                                            :: accepted, bork
+      REAL(KIND=dp) :: ang, b_full(2, 3), b_rank1(2, 3), b_tiny(2, 3), dq_c4(12), dq_lin(9), &
+         g_q(12), g_q9(9), nan_val, pred_de, rhs(2), rhs_nan(2), sol(2), x_c4(3, 4), &
+         x_c4_col(3, 4), x_c4_out(3, 4), x_co2(3, 3), x_out(3, 3), x_sq(3, 4), x_tilt(3, 3), &
+         x_y(3, 3)
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(tric_backend_type)                            :: be
+      TYPE(tric_transform_type)                          :: tf
+
+      CALL make_cubic_cell(cell, 50.0_dp, .FALSE.)
+
+      ! Square-planar symmetric cluster: quaternion overlap eigenvalues are [8s^2, 0, 0, -8s^2]
+      x_sq = RESHAPE([sq_s, sq_s, 0.0_dp, -sq_s, sq_s, 0.0_dp, &
+                      -sq_s, -sq_s, 0.0_dp, sq_s, -sq_s, 0.0_dp], [3, 4])
+      CALL tric_transform_init(tf, 4, z_sq, x_sq, cell, cids4, 1.15_dp, tric_coord_global, &
+                               para_env, status)
+      CALL check_true(status == tric_ok .AND. tf%q_size == 12, "square-planar cluster init")
+      CALL tric_transform_grad(tf, x_sq, x_sq, g_q, status)
+      CALL check_true(status == tric_ok .AND. ALL(ieee_is_finite(g_q)), "square-planar grad finite")
+      CALL tric_transform_release(tf)
+
+      ! Linear-angle singularity guard: CO2 initialized along x (e0 along y), pushed near/onto y
+      x_co2(:, 1) = 0.0_dp; x_co2(:, 2) = [2.2_dp, 0.0_dp, 0.0_dp]; x_co2(:, 3) = -x_co2(:, 2)
+      CALL tric_transform_init(tf, 3, z_co2, x_co2, cell, cids3, 1.15_dp, tric_coord_global, &
+                               para_env, status)
+      CALL check_true(status == tric_ok .AND. tf%q_size == 9, "CO2 linear init")
+
+      ! Tilt to cos(angle to e0=y) = 0.985, then request a step pushing past e0 (cos > 0.99)
+      ang = ACOS(0.985_dp)
+      x_tilt(:, 1) = 0.0_dp
+      x_tilt(:, 2) = 2.2_dp*[SIN(ang), COS(ang), 0.0_dp]; x_tilt(:, 3) = -x_tilt(:, 2)
+      x_y(:, 1) = 0.0_dp; x_y(:, 2) = [0.0_dp, 2.2_dp, 0.0_dp]; x_y(:, 3) = -x_y(:, 2)
+      CALL tric_transform_diff(tf, x_y, x_tilt, dq_lin, status)
+      CALL check_true(status == tric_ok, "CO2 diff onto e0 finite")
+      CALL tric_transform_attempt_realize(tf, x_tilt, dq_lin, x_out, bork, status)
+      CALL check_true(status == tric_ok .AND. bork, "CO2 step toward e0 sets bork cleanly")
+      CALL check_true(ALL(ieee_is_finite(x_out)), "CO2 bork output finite")
+
+      ! Exact collinear v || e0 (c1 == 0) must not trigger FPE traps
+      CALL tric_transform_grad(tf, x_y, x_y, g_q9, status)
+      CALL check_true(ALL(ieee_is_finite(g_q9)), "CO2 collinear grad finite")
+      CALL tric_transform_attempt_realize(tf, x_y, 0.01_dp*dq_lin, x_out, bork, status)
+      CALL check_true(status == tric_ok .AND. bork .AND. ALL(ieee_is_finite(x_out)), &
+                      "CO2 collinear realize sets bork without FPE")
+      CALL tric_transform_release(tf)
+
+      ! 4-carbon collinear torsion guard: A(-2.5,1.25,0), B(0,0,0), C(2.5,0,0), D(2.5,0,2.5)
+      ! Trial pushing A to (-2.5,0,0) makes A-B-C collinear (ATAN2(0,0) in unguarded torsion_val)
+      x_c4 = RESHAPE([-2.5_dp, 1.25_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, &
+                      2.5_dp, 0.0_dp, 0.0_dp, 2.5_dp, 0.0_dp, 2.5_dp], [3, 4])
+      x_c4_col = RESHAPE([-2.5_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, &
+                          2.5_dp, 0.0_dp, 0.0_dp, 2.5_dp, 0.0_dp, 2.5_dp], [3, 4])
+      CALL tric_transform_init(tf, 4, z_sq, x_c4, cell, cids4, 1.15_dp, tric_coord_global, &
+                               para_env, status)
+      CALL check_true(status == tric_ok .AND. tf%q_size == 12, "C4 torsion init")
+      CALL tric_transform_diff(tf, x_c4_col, x_c4, dq_c4, status)
+      CALL check_true(status == tric_ok .AND. ALL(ieee_is_finite(dq_c4)), &
+                      "C4 collinear torsion diff finite")
+      CALL tric_transform_attempt_realize(tf, x_c4, dq_c4, x_c4_out, bork, status)
+      CALL check_true(status == tric_ok .AND. bork .AND. ALL(ieee_is_finite(x_c4_out)), &
+                      "C4 collinear torsion realize sets bork cleanly")
+      CALL tric_transform_release(tf)
+      CALL cell_release(cell)
+
+      ! Gram matrix metric solver: full-rank ok, rank-deficient, near-singular, and NaN fail cleanly
+      rhs = [2.0_dp, 3.0_dp]
+      b_full = RESHAPE([1.0_dp, 0.0_dp, 0.0_dp, 1.0_dp, 0.0_dp, 0.0_dp], [2, 3])
+      CALL solve_metric_eigh(2, 3, b_full, rhs, sol, status)
+      CALL check_true(status == tric_ok, "full-rank metric solve ok")
+      CALL check_close(sol(1), 2.0_dp, 1.0E-12_dp, 0.0_dp, "full-rank sol(1)")
+      CALL check_close(sol(2), 3.0_dp, 1.0E-12_dp, 0.0_dp, "full-rank sol(2)")
+
+      nan_val = ieee_value(0.0_dp, ieee_quiet_nan)
+      rhs_nan = [nan_val, 1.0_dp]
+      CALL solve_metric_eigh(2, 3, b_full, rhs_nan, sol, status)
+      CALL check_true(status == tric_err_numerical, "NaN RHS metric solve returns error")
+
+      b_rank1 = RESHAPE([1.0_dp, 1.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp], [2, 3])
+      CALL solve_metric_eigh(2, 3, b_rank1, rhs, sol, status)
+      CALL check_true(status == tric_err_numerical, "rank-deficient metric returns error")
+
+      b_tiny = RESHAPE([1.0_dp, 0.0_dp, 0.0_dp, 1.0E-5_dp, 0.0_dp, 0.0_dp], [2, 3])
+      CALL solve_metric_eigh(2, 3, b_tiny, rhs, sol, status)
+      CALL check_true(status == tric_err_numerical, "near-singular metric returns error")
+
+      ! Nonfinite gradient must be rejected even with decreasing energy
+      CALL tric_backend_init(be, 1, 5, 0.2_dp, 1.0E-5_dp, 1.0_dp, 1.0E-6_dp, [1.0_dp], status)
+      CALL check_true(status == tric_ok, "NaN grad backend init")
+      CALL tric_backend_observe_initial(be, 0.0_dp, [-0.2_dp])
+      CALL tric_backend_observe_trial(be, -0.05_dp, [nan_val], [0.2_dp], 0.2_dp, pred_de, &
+                                      accepted, status)
+      CALL check_true(status == tric_err_numerical .AND. .NOT. accepted, &
+                      "NaN gradient rejected despite lower energy")
+      CALL tric_backend_release(be)
+
+      ! LP64 LAPACK dsyevd workspace overflow guard (no allocation, safe for HUGE(0))
+      CALL check_true(sym_eigh_workspace_ok(100), "workspace ok for n=100")
+      CALL check_true(sym_eigh_workspace_ok(32766), "workspace ok for n=32766")
+      CALL check_true(.NOT. sym_eigh_workspace_ok(32767), "workspace rejected for n=32767")
+      CALL check_true(.NOT. sym_eigh_workspace_ok(40000), "workspace rejected for n=40000")
+      CALL check_true(.NOT. sym_eigh_workspace_ok(HUGE(0)), "workspace rejected for n=HUGE(0)")
+   END SUBROUTINE test_review_edge_cases
 
 END PROGRAM tric_unittest

@@ -3168,8 +3168,10 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="MAX_EVALUATIONS", &
-                          description="Maximum number of energy/force evaluations including "// &
-                          "rejected trials. Zero disables the separate cap.", &
+                          description="Maximum number of optimization energy/force evaluations "// &
+                          "including rejected trials (excludes any final re-evaluation used "// &
+                          "to keep force_env consistent with the returned geometry). Zero "// &
+                          "disables the separate cap.", &
                           usage="MAX_EVALUATIONS {integer}", &
                           default_i_val=0)
       CALL section_add_keyword(section, keyword)

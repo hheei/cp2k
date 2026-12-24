@@ -131,6 +131,11 @@ CONTAINS
                                    l_val=gopt_param%cg_ls%grad_only)
       END SELECT
 
+      IF (gopt_param%type_id == default_ts_method_id .AND. &
+          gopt_param%method_id == default_tric_method_id) THEN
+         CPABORT("TRIC does not support DIMER optimization.")
+      END IF
+
       IF (gopt_param%type_id == default_ts_method_id) THEN
          CALL section_vals_val_get(gopt_section, "TRANSITION_STATE%METHOD", i_val=gopt_param%ts_method_id)
       ELSE

@@ -23,7 +23,8 @@ MODULE tric_coords
    USE ieee_arithmetic,                 ONLY: ieee_is_finite
    USE input_constants,                 ONLY: tric_coord_auto,&
                                               tric_coord_global
-   USE kinds,                           ONLY: dp
+   USE kinds,                           ONLY: dp,&
+                                              int_8
    USE mathconstants,                   ONLY: pi
    USE mathlib,                         ONLY: vector_product
    USE message_passing,                 ONLY: mp_para_env_type
@@ -60,6 +61,19 @@ MODULE tric_coords
    REAL(KIND=dp), PARAMETER, PUBLIC  :: tric_lin_thre = 0.95_dp
    ! |cos| of an angle built as a regular one (|cos| < tric_lin_thre) that requires a rebuild
    REAL(KIND=dp), PARAMETER, PRIVATE :: tric_lin_rebuild = 0.98_dp
+   ! |cos| between linear-angle axis and reference axis e0 triggering rebuild / blocking realization
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_lin_axis_rebuild = 0.9_dp
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_lin_axis_singular = 0.99_dp
+   ! Minimum |sin| of defining-plane angles in torsion/out-of-plane primitives during back-transform
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_torsion_sin_singular = 1.0E-3_dp
+   ! Quaternion overlap eigenvalue ratio evals(1)/evals(2) below which a fragment is regularized
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_quat_lin_ratio = 1.03_dp
+   ! Minimum eigenvalue gap evals(1) - evals(k) used in quaternion eigenvector derivatives
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_quat_gap_tol = 1.0E-6_dp
+   ! Fraction of pi rotation angle triggering a coordinate rebuild
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_rot_rebuild_frac = 0.9_dp
+   ! Maximum internal residual norm accepted at the end of damped-Newton back-transformation
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_bt_max_res = 0.1_dp
    REAL(KIND=dp), PARAMETER, PUBLIC  :: tric_dlc_eig_tol = 1.0E-6_dp
    INTEGER, PARAMETER, PUBLIC        :: tric_max_frag_atoms = 80
 
@@ -148,18 +162,51 @@ MODULE tric_coords
              tric_transform_cart_step, &
              tric_transform_attempt_realize, &
              tric_transform_needs_rebuild, &
-             tric_transform_guess_hess_diag
+             tric_transform_guess_hess_diag, &
+             sym_eigh_workspace_ok, &
+             solve_metric_eigh
 
    EXTERNAL :: dgemm, dgemv, dsyev, dsyevd
 
 CONTAINS
 
 ! **************************************************************************************************
+!> \brief Check whether dsyevd workspace sizes fit in default (LP64) INTEGER.
+!> \param n symmetric matrix dimension
+!> \return .TRUE. if workspace fits without integer overflow
+! **************************************************************************************************
+   PURE FUNCTION sym_eigh_workspace_ok(n) RESULT(ok)
+      INTEGER, INTENT(IN)                                :: n
+      LOGICAL                                            :: ok
+
+      INTEGER(KIND=int_8), PARAMETER :: max_dim_safe = 1000000000_int_8
+
+      INTEGER                                            :: i_lim
+      INTEGER(KIND=int_8)                                :: liwork_8, lwork_8, n_8
+
+      IF (n < 0) THEN
+         ok = .FALSE.; RETURN
+      END IF
+      IF (n <= 1) THEN
+         ok = .TRUE.; RETURN
+      END IF
+      n_8 = INT(n, int_8)
+      ! Bound n before squaring so 2*n_8*n_8 cannot overflow int_8 even for n = HUGE(0)
+      IF (n_8 > max_dim_safe) THEN
+         ok = .FALSE.; RETURN
+      END IF
+      lwork_8 = 1_int_8 + 6_int_8*n_8 + 2_int_8*n_8*n_8
+      liwork_8 = 3_int_8 + 5_int_8*n_8
+      i_lim = HUGE(i_lim)
+      ok = (lwork_8 <= INT(i_lim, int_8)) .AND. (liwork_8 <= INT(i_lim, int_8))
+   END FUNCTION sym_eigh_workspace_ok
+
+! **************************************************************************************************
 !> \brief Symmetric eigensolver (LAPACK dsyevd with dsyev fallback), ascending eigenvalues.
 !> \param n matrix dimension
 !> \param mat input symmetric matrix, overwritten with eigenvectors on exit
 !> \param evals eigenvalues in ascending order
-!> \param status tric_ok or tric_err_numerical
+!> \param status tric_ok, tric_err_invalid (workspace overflow), or tric_err_numerical
 ! **************************************************************************************************
    SUBROUTINE sym_eigh_asc(n, mat, evals, status)
       INTEGER, INTENT(IN)                                :: n
@@ -168,6 +215,7 @@ CONTAINS
       INTEGER, INTENT(OUT)                               :: status
 
       INTEGER                                            :: info, liwork, lwork
+      INTEGER(KIND=int_8)                                :: n_8
       INTEGER, ALLOCATABLE                               :: iwork(:)
       REAL(KIND=dp), ALLOCATABLE                         :: backup(:, :), work(:)
 
@@ -176,7 +224,12 @@ CONTAINS
       IF (n == 1) THEN
          evals(1) = mat(1, 1); mat(1, 1) = 1.0_dp; RETURN
       END IF
-      lwork = 1 + 6*n + 2*n*n; liwork = 3 + 5*n; info = 0
+      IF (.NOT. sym_eigh_workspace_ok(n)) THEN
+         status = tric_err_invalid; RETURN
+      END IF
+      n_8 = INT(n, int_8)
+      lwork = INT(1_int_8 + 6_int_8*n_8 + 2_int_8*n_8*n_8)
+      liwork = INT(3_int_8 + 5_int_8*n_8); info = 0
       ALLOCATE (backup(n, n), work(lwork), iwork(liwork))
       backup = mat
       CALL dsyevd('V', 'L', n, mat, n, evals, work, lwork, iwork, liwork, info)
@@ -265,8 +318,13 @@ CONTAINS
 
       CALL solve_quat_f(rot%natoms, rot%y_centered, rot%y_centered, [0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp], &
                         evals, evecs)
-      ratio = MERGE(evals(1)/evals(2), 1.0E30_dp, ABS(evals(2)) > 0.0_dp)
-      IF (ratio < 1.03_dp .AND. ratio > 0.0_dp) rot%rnorm = 0.1_dp*evals(1)
+      ! Guard against zero/tiny evals(2) (e.g. square-planar clusters have evals = [2s, 0, 0, -2s])
+      IF (ABS(evals(2)) > tric_geom_eps*ABS(evals(1))) THEN
+         ratio = evals(1)/evals(2)
+      ELSE
+         ratio = 1.0E30_dp
+      END IF
+      IF (ratio < tric_quat_lin_ratio .AND. ratio > 0.0_dp) rot%rnorm = 0.1_dp*evals(1)
    END SUBROUTINE rotator_reset
 
 ! **************************************************************************************************
@@ -302,7 +360,7 @@ CONTAINS
       minv = 0.0_dp
       DO k = 2, 4
          sv = evals(1) - evals(k)
-         IF (ABS(sv) > 1.0E-6_dp) THEN
+         IF (ABS(sv) > tric_quat_gap_tol) THEN
             minv = minv + (1.0_dp/sv)*SPREAD(evecs(:, k), 2, 4)*SPREAD(evecs(:, k), 1, 4)
          END IF
       END DO
@@ -428,14 +486,28 @@ CONTAINS
 
       INTEGER                                            :: i
       REAL(KIND=dp) :: c1(3), c2(3), dc1(3, 3), dc2(3, 3), de(3, 3), de1(3, 3), de2(3, 3), &
-                       deba(3, 3), debc(3, 3), dev(3, 3), e(3), e1(3), e2(3), eba(3), ebc(3), ev(3), &
-                       t_ba(3), t_bc(3), t_e(3), v(3), vba(3), vbc(3)
+                       deba(3, 3), debc(3, 3), dev(3, 3), e(3), e1(3), e2(3), eba(3), ebc(3), &
+                       ev(3), nc1, nc2, nv, nvba, nvbc, t_ba(3), t_bc(3), t_e(3), v(3), vba(3), &
+                       vbc(3)
 
-      v = xyz(1:3, prim%c) - xyz(1:3, prim%a); ev = v/NORM2(v)
-      c1 = vector_product(ev, prim%e0); e1 = c1/NORM2(c1)
-      c2 = vector_product(ev, e1); e2 = c2/NORM2(c2)
-      vba = xyz(1:3, prim%a) - xyz(1:3, prim%b); eba = vba/NORM2(vba)
-      vbc = xyz(1:3, prim%c) - xyz(1:3, prim%b); ebc = vbc/NORM2(vbc)
+      IF (PRESENT(val_out)) val_out = 0.0_dp
+      IF (PRESENT(da)) da = 0.0_dp
+      IF (PRESENT(db)) db = 0.0_dp
+      IF (PRESENT(dc)) dc = 0.0_dp
+
+      v = xyz(1:3, prim%c) - xyz(1:3, prim%a); nv = NORM2(v)
+      IF (nv < tric_geom_eps) RETURN
+      ev = v/nv
+      c1 = vector_product(ev, prim%e0); nc1 = NORM2(c1)
+      IF (nc1 < tric_geom_eps) RETURN
+      e1 = c1/nc1
+      c2 = vector_product(ev, e1); nc2 = NORM2(c2)
+      IF (nc2 < tric_geom_eps) RETURN
+      e2 = c2/nc2
+      vba = xyz(1:3, prim%a) - xyz(1:3, prim%b); nvba = NORM2(vba)
+      vbc = xyz(1:3, prim%c) - xyz(1:3, prim%b); nvbc = NORM2(vbc)
+      IF (nvba < tric_geom_eps .OR. nvbc < tric_geom_eps) RETURN
+      eba = vba/nvba; ebc = vbc/nvbc
       e = MERGE(e1, e2, prim%axis == 1)
       IF (PRESENT(val_out)) val_out = DOT_PRODUCT(eba, e) + DOT_PRODUCT(ebc, e)
       IF (.NOT. PRESENT(da)) RETURN
@@ -468,9 +540,13 @@ CONTAINS
          REAL(KIND=dp)                                      :: jmat(3, 3)
 
          INTEGER                                            :: k
-         REAL(KIND=dp)                                      :: inv_n
+         REAL(KIND=dp)                                      :: inv_n, nrm
 
-         inv_n = 1.0_dp/NORM2(a)
+         nrm = NORM2(a)
+         IF (nrm < tric_geom_eps) THEN
+            jmat = 0.0_dp; RETURN
+         END IF
+         inv_n = 1.0_dp/nrm
          jmat = -(inv_n**3)*SPREAD(a, 2, 3)*SPREAD(a, 1, 3)
          DO k = 1, 3
             jmat(k, k) = jmat(k, k) + inv_n
@@ -492,11 +568,20 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: a, b, c, d
       REAL(KIND=dp)                                      :: phi
 
-      REAL(KIND=dp)                                      :: cr1(3), cr2(3), v1(3), v2(3), v3(3)
+      REAL(KIND=dp)                                      :: c1, c2, cr1(3), cr2(3), n1, n2, n3, &
+                                                            v1(3), v2(3), v3(3)
 
       v1 = xyz(1:3, b) - xyz(1:3, a); v2 = xyz(1:3, c) - xyz(1:3, b); v3 = xyz(1:3, d) - xyz(1:3, c)
+      n1 = NORM2(v1); n2 = NORM2(v2); n3 = NORM2(v3)
+      IF (n1 < tric_geom_eps .OR. n2 < tric_geom_eps .OR. n3 < tric_geom_eps) THEN
+         phi = 0.0_dp; RETURN
+      END IF
       cr1 = vector_product(v2, v3); cr2 = vector_product(v1, v2)
-      phi = ATAN2(DOT_PRODUCT(v1, cr1)*NORM2(v2), DOT_PRODUCT(cr1, cr2))
+      c1 = NORM2(cr1); c2 = NORM2(cr2)
+      IF (c1 < tric_geom_eps*n2*n3 .OR. c2 < tric_geom_eps*n1*n2) THEN
+         phi = 0.0_dp; RETURN
+      END IF
+      phi = ATAN2(DOT_PRODUCT(v1, cr1)*n2, DOT_PRODUCT(cr1, cr2))
    END FUNCTION torsion_val
 
 ! **************************************************************************************************
@@ -522,6 +607,9 @@ CONTAINS
 
       up = xyz(1:3, m) - xyz(1:3, o); wp = xyz(1:3, p) - xyz(1:3, o); vp = xyz(1:3, n) - xyz(1:3, p)
       un = NORM2(up); wn = NORM2(wp); vn = NORM2(vp)
+      IF (un < tric_geom_eps .OR. wn < tric_geom_eps .OR. vn < tric_geom_eps) THEN
+         dm = 0.0_dp; do_g = 0.0_dp; dp_g = 0.0_dp; dn = 0.0_dp; RETURN
+      END IF
       u = up/un; w = wp/wn; v = vp/vn
       uw = DOT_PRODUCT(u, w); vw = DOT_PRODUCT(v, w)
       su2 = 1.0_dp - uw*uw; sv2 = 1.0_dp - vw*vw
@@ -875,7 +963,7 @@ CONTAINS
       INTEGER, ALLOCATABLE                               :: tmp_ln(:)
       LOGICAL                                            :: all_lin, changed, dup
       REAL(KIND=dp)                                      :: a1, a2, ang, ev(3), mean(3), n1(3), &
-                                                            n2(3), nn1, nn2, rg, v(3)
+                                                            n2(3), nn1, nn2, nv, rg, v(3)
       TYPE(int_line_type), ALLOCATABLE                   :: lines(:)
       TYPE(tric_prim_type)                               :: del_ang, prim
       TYPE(tric_prim_type), ALLOCATABLE                  :: plist(:)
@@ -898,7 +986,11 @@ CONTAINS
                   CALL prim_list_add_unique(plist, plen, &
                                             tric_prim_type(ptype=tric_prim_angle, a=a, b=b, c=c, w=1.0_dp))
                ELSE
-                  v = tf%reference_x(:, c) - tf%reference_x(:, a); ev = v/NORM2(v)
+                  v = tf%reference_x(:, c) - tf%reference_x(:, a); nv = NORM2(v)
+                  IF (nv < tric_geom_eps) THEN
+                     status = tric_err_invalid; RETURN
+                  END IF
+                  ev = v/nv
                   DO ax = 1, 2
                      prim = tric_prim_type(ptype=tric_prim_linear_angle, a=a, b=b, c=c, axis=ax, w=1.0_dp)
                      prim%e0(MINLOC(ev*ev, 1)) = 1.0_dp
@@ -1166,7 +1258,8 @@ CONTAINS
       INTEGER, ALLOCATABLE                               :: first_owner(:), parent(:), q_sizes(:), &
                                                             root_to_block(:), sort_wrk(:)
       LOGICAL                                            :: collapse_to_global
-      REAL(KIND=dp), ALLOCATABLE                         :: b_prim(:, :), evals(:), m_loc(:, :)
+      REAL(KIND=dp), ALLOCATABLE                         :: b_prim(:, :), evals(:), m_loc(:, :), &
+                                                            u_col(:)
 
       status = tric_ok
       IF (ALLOCATED(tf%blocks)) THEN
@@ -1267,6 +1360,9 @@ CONTAINS
          tf%blocks(b)%owner_rank = MOD(b - 1, num_pe)
          IF (mepos /= tf%blocks(b)%owner_rank .OR. status /= tric_ok) CYCLE
          nc = 3*tf%blocks(b)%n_atoms; np = tf%blocks(b)%n_prims
+         IF (.NOT. sym_eigh_workspace_ok(nc)) THEN
+            status = tric_err_invalid; CYCLE
+         END IF
          ALLOCATE (b_prim(np, nc), m_loc(nc, nc), evals(nc))
          CALL build_block_bprim(tf, tf%blocks(b), x_frame, b_prim)
          CALL dgemm('T', 'N', nc, nc, np, 1.0_dp, b_prim, np, b_prim, np, 0.0_dp, m_loc, nc)
@@ -1274,15 +1370,17 @@ CONTAINS
          IF (status == tric_ok) THEN
             qb = COUNT(evals > tric_dlc_eig_tol)
             IF (qb > 0) THEN
-               ALLOCATE (tf%blocks(b)%vectors_t(qb, np))
+               ALLOCATE (tf%blocks(b)%vectors_t(qb, np), u_col(np))
                col = 0
                DO i = 1, nc
                   IF (evals(i) > tric_dlc_eig_tol) THEN
                      col = col + 1
                      CALL dgemv('N', np, nc, 1.0_dp/SQRT(evals(i)), b_prim, np, &
-                                m_loc(:, i), 1, 0.0_dp, tf%blocks(b)%vectors_t(col, :), 1)
+                                m_loc(:, i), 1, 0.0_dp, u_col, 1)
+                     tf%blocks(b)%vectors_t(col, :) = u_col
                   END IF
                END DO
+               DEALLOCATE (u_col)
                q_sizes(b) = qb
             END IF
          END IF
@@ -1358,27 +1456,30 @@ CONTAINS
       REAL(KIND=dp), INTENT(OUT)                         :: sol(qb)
       INTEGER, INTENT(OUT)                               :: status
 
-      INTEGER                                            :: k, kept
+      INTEGER                                            :: k
       REAL(KIND=dp), ALLOCATABLE                         :: evals(:), gmat(:, :), tmp(:)
 
+      status = tric_ok; sol = 0.0_dp
+      IF (qb <= 0) RETURN
+      IF (.NOT. (ALL(ieee_is_finite(b_dlc)) .AND. ALL(ieee_is_finite(rhs)))) THEN
+         status = tric_err_numerical; RETURN
+      END IF
       ALLOCATE (gmat(qb, qb), evals(qb), tmp(qb))
       CALL dgemm('N', 'T', qb, qb, nc, 1.0_dp, b_dlc, qb, b_dlc, qb, 0.0_dp, gmat, qb)
       CALL sym_eigh_asc(qb, gmat, evals, status)
       IF (status /= tric_ok) THEN
          DEALLOCATE (gmat, evals, tmp); RETURN
       END IF
-      kept = 0
-      DO k = 1, qb
-         IF (ABS(evals(k)) > tric_dlc_eig_tol) THEN
-            kept = kept + 1; tmp(k) = DOT_PRODUCT(gmat(:, k), rhs)/evals(k)
-         ELSE
-            tmp(k) = 0.0_dp
-         END IF
-      END DO
-      IF (kept == 0) THEN
+      IF (.NOT. ALL(ieee_is_finite(evals)) .OR. ANY(evals <= tric_dlc_eig_tol)) THEN
          status = tric_err_numerical
-      ELSE
-         CALL dgemv('N', qb, qb, 1.0_dp, gmat, qb, tmp, 1, 0.0_dp, sol, 1)
+         DEALLOCATE (gmat, evals, tmp); RETURN
+      END IF
+      DO k = 1, qb
+         tmp(k) = DOT_PRODUCT(gmat(:, k), rhs)/evals(k)
+      END DO
+      CALL dgemv('N', qb, qb, 1.0_dp, gmat, qb, tmp, 1, 0.0_dp, sol, 1)
+      IF (.NOT. ALL(ieee_is_finite(sol))) THEN
+         sol = 0.0_dp; status = tric_err_numerical
       END IF
       DEALLOCATE (gmat, evals, tmp)
    END SUBROUTINE solve_metric_eigh
@@ -1617,6 +1718,7 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE                         :: p_blk(:)
 
       qvec = 0.0_dp
+      IF (tf%q_size == 0) RETURN
       DO b = 1, tf%nblocks
          IF (tf%para_env%mepos /= tf%blocks(b)%owner_rank) CYCLE
          np = tf%blocks(b)%n_prims; qb = tf%blocks(b)%q_size; qo = tf%blocks(b)%q_offset
@@ -1645,6 +1747,7 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE                         :: pdiff(:), xf0(:, :), xf1(:, :)
 
       status = tric_ok
+      IF (tf%q_size == 0) RETURN
       ALLOCATE (xf1(3, tf%natoms), xf0(3, tf%natoms), pdiff(tf%nprims))
       CALL tric_transform_frame_xyz(tf, xyz1, xf1)
       CALL tric_transform_frame_xyz(tf, xyz0, xf0)
@@ -1672,8 +1775,10 @@ CONTAINS
                                                             rhs(:), x_frame(:, :)
 
       status = tric_ok; g_q = 0.0_dp
+      IF (tf%q_size == 0) RETURN
+      IF (.NOT. ALL(ieee_is_finite(g_cart))) status = tric_err_numerical
       ALLOCATE (x_frame(3, tf%natoms))
-      CALL tric_transform_frame_xyz(tf, xyz, x_frame)
+      IF (status == tric_ok) CALL tric_transform_frame_xyz(tf, xyz, x_frame)
       DO b = 1, tf%nblocks
          IF (tf%para_env%mepos /= tf%blocks(b)%owner_rank .OR. status /= tric_ok) CYCLE
          np = tf%blocks(b)%n_prims; qb = tf%blocks(b)%q_size
@@ -1689,7 +1794,11 @@ CONTAINS
          DEALLOCATE (b_prim, b_dlc, g_loc, rhs)
       END DO
       CALL tf%para_env%max(status)
-      IF (status == tric_ok) CALL tf%para_env%sum(g_q)
+      IF (status == tric_ok) THEN
+         CALL tf%para_env%sum(g_q)
+      ELSE
+         g_q = 0.0_dp
+      END IF
       DEALLOCATE (x_frame)
    END SUBROUTINE tric_transform_grad
 
@@ -1715,6 +1824,7 @@ CONTAINS
                                                             sol(:), x_frame(:, :)
 
       status = tric_ok; dx_out = 0.0_dp; is_unwrapped = .FALSE.
+      IF (tf%q_size == 0) RETURN
       IF (PRESENT(already_unwrapped)) is_unwrapped = already_unwrapped
       ALLOCATE (x_frame(3, tf%natoms))
       IF (is_unwrapped) THEN
@@ -1742,7 +1852,11 @@ CONTAINS
          DEALLOCATE (b_prim, b_dlc, sol, dx_loc)
       END DO
       CALL tf%para_env%max(status)
-      IF (status == tric_ok) CALL tf%para_env%sum(dx_out)
+      IF (status == tric_ok) THEN
+         CALL tf%para_env%sum(dx_out)
+      ELSE
+         dx_out = 0.0_dp
+      END IF
       DEALLOCATE (x_frame)
    END SUBROUTINE tric_transform_cart_step
 
@@ -1762,18 +1876,24 @@ CONTAINS
       LOGICAL, INTENT(OUT)                               :: bork
       INTEGER, INTENT(OUT)                               :: status
 
-      INTEGER                                            :: fail_counter, microiter, nc, q
-      REAL(KIND=dp)                                      :: damp, ndq, ndqt, rmsd
+      INTEGER                                            :: bad_step, fail_counter, i, microiter, &
+                                                            nc, q
+      REAL(KIND=dp)                                      :: c1, c2, damp, n1, n2, n3, ndq, ndqt, nv, &
+                                                            rmsd, v(3), v1(3), v2(3), v3(3), &
+                                                            vba(3), vbc(3)
       REAL(KIND=dp), ALLOCATABLE                         :: dq1(:), dq_act(:), dxyz(:, :), pdiff(:), &
                                                             xyz1(:, :), xyz2(:, :), &
                                                             xyz_iter1(:, :), xyzsave(:, :)
 
-      status = tric_ok; nc = 3*tf%natoms; q = tf%q_size
+      status = tric_ok; nc = 3*tf%natoms; q = tf%q_size; bork = .FALSE.
+      IF (q == 0) THEN
+         CALL tric_transform_frame_xyz(tf, xyz0, x_out); RETURN
+      END IF
       ALLOCATE (xyz1(3, tf%natoms), xyz2(3, tf%natoms), xyzsave(3, tf%natoms), &
                 xyz_iter1(3, tf%natoms), dxyz(3, tf%natoms), dq1(q), dq_act(q), pdiff(tf%nprims))
       CALL tric_transform_frame_xyz(tf, xyz0, xyz1)
       dq1 = dq; xyzsave = xyz1; xyz_iter1 = xyz1
-      damp = 1.0_dp; fail_counter = 0; ndqt = HUGE(1.0_dp); bork = .FALSE.
+      damp = 1.0_dp; fail_counter = 0; ndqt = HUGE(1.0_dp)
 
       DO microiter = 1, 50
          CALL tric_transform_cart_step(tf, xyz1, dq1, dxyz, status, already_unwrapped=.TRUE.)
@@ -1782,7 +1902,43 @@ CONTAINS
             EXIT
          END IF
          xyz2 = xyz1 + damp*dxyz
+         bad_step = 0
          IF (.NOT. ALL(ieee_is_finite(xyz2))) THEN
+            bad_step = 1
+         ELSE
+            DO i = 1, tf%nprims
+               SELECT CASE (tf%prims(i)%ptype)
+               CASE (tric_prim_linear_angle)
+                  v = xyz2(:, tf%prims(i)%c) - xyz2(:, tf%prims(i)%a)
+                  vba = xyz2(:, tf%prims(i)%a) - xyz2(:, tf%prims(i)%b)
+                  vbc = xyz2(:, tf%prims(i)%c) - xyz2(:, tf%prims(i)%b)
+                  nv = NORM2(v)
+                  IF (nv < tric_geom_eps .OR. NORM2(vba) < tric_geom_eps .OR. &
+                      NORM2(vbc) < tric_geom_eps) THEN
+                     bad_step = 1; EXIT
+                  END IF
+                  IF (ABS(DOT_PRODUCT(v, tf%prims(i)%e0)) > tric_lin_axis_singular*nv) THEN
+                     bad_step = 1; EXIT
+                  END IF
+               CASE (tric_prim_dihedral, tric_prim_out_of_plane)
+                  v1 = xyz2(:, tf%prims(i)%b) - xyz2(:, tf%prims(i)%a)
+                  v2 = xyz2(:, tf%prims(i)%c) - xyz2(:, tf%prims(i)%b)
+                  v3 = xyz2(:, tf%prims(i)%d) - xyz2(:, tf%prims(i)%c)
+                  n1 = NORM2(v1); n2 = NORM2(v2); n3 = NORM2(v3)
+                  IF (n1 < tric_geom_eps .OR. n2 < tric_geom_eps .OR. n3 < tric_geom_eps) THEN
+                     bad_step = 1; EXIT
+                  END IF
+                  c1 = NORM2(vector_product(v2, v3))
+                  c2 = NORM2(vector_product(v1, v2))
+                  IF (c1 < tric_torsion_sin_singular*n2*n3 .OR. &
+                      c2 < tric_torsion_sin_singular*n1*n2) THEN
+                     bad_step = 1; EXIT
+                  END IF
+               END SELECT
+            END DO
+         END IF
+         CALL tf%para_env%max(bad_step)
+         IF (bad_step /= 0) THEN
             bork = .TRUE.; EXIT
          END IF
          IF (microiter == 1) THEN
@@ -1811,7 +1967,7 @@ CONTAINS
          dq1 = dq1 - dq_act; xyz1 = xyz2
       END DO
 
-      IF (bork .OR. ndqt > 0.1_dp) THEN
+      IF (bork .OR. ndqt > tric_bt_max_res) THEN
          bork = .TRUE.; x_out = xyz_iter1
       ELSE
          bork = .FALSE.; x_out = xyzsave
@@ -1834,22 +1990,29 @@ CONTAINS
       REAL(KIND=dp)                                      :: v(3)
       REAL(KIND=dp), ALLOCATABLE                         :: pvals(:), rot_vals(:, :), x_frame(:, :)
 
-      ALLOCATE (x_frame(3, tf%natoms), pvals(tf%nprims), rot_vals(3, tf%nrotators))
+      needs_rebuild = .FALSE.
+      ALLOCATE (x_frame(3, tf%natoms))
       ! An atom that drifts by more than half a cell from a fixed reference would jump to another image
       CALL tric_transform_frame_xyz(tf, xyz, x_frame)
       tf%reference_x = x_frame
+      IF (tf%q_size == 0) THEN
+         DEALLOCATE (x_frame); RETURN
+      END IF
+      ALLOCATE (pvals(tf%nprims), rot_vals(3, tf%nrotators))
       CALL prim_set_calculate_frame(tf, x_frame, pvals, rot_vals_out=rot_vals)
 
       ! Rebuild before a fragment has rotated by pi, before a linear angle is parallel to its reference
       ! axis e0, and when a regular angle gets linear
-      needs_rebuild = ANY(NORM2(rot_vals, DIM=1) > 0.9_dp*pi)
+      needs_rebuild = ANY(NORM2(rot_vals, DIM=1) > tric_rot_rebuild_frac*pi)
       DO i = 1, tf%nprims
          SELECT CASE (tf%prims(i)%ptype)
          CASE (tric_prim_angle)
             IF (ABS(COS(pvals(i))) > tric_lin_rebuild) needs_rebuild = .TRUE.
          CASE (tric_prim_linear_angle)
             v = x_frame(:, tf%prims(i)%c) - x_frame(:, tf%prims(i)%a)
-            IF (ABS(DOT_PRODUCT(v, tf%prims(i)%e0)) > 0.9_dp*NORM2(v)) needs_rebuild = .TRUE.
+            IF (ABS(DOT_PRODUCT(v, tf%prims(i)%e0)) > tric_lin_axis_rebuild*NORM2(v)) THEN
+               needs_rebuild = .TRUE.
+            END IF
          END SELECT
       END DO
       CALL tf%para_env%bcast(needs_rebuild, tf%para_env%source)
@@ -1874,6 +2037,7 @@ CONTAINS
       REAL(KIND=dp), ALLOCATABLE                         :: p_blk(:), pdiag(:), x_frame(:, :)
 
       status = tric_ok; hdiag = 0.0_dp
+      IF (tf%q_size == 0) RETURN
       ALLOCATE (x_frame(3, tf%natoms), pdiag(tf%nprims))
       CALL tric_transform_frame_xyz(tf, xyz, x_frame)
 

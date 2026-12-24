@@ -19,7 +19,10 @@ MODULE tric_optimizer
                                               get_atomic_kind_set
    USE cell_manifold_utils,             ONLY: cell_manifold_chart_eval,&
                                               info_ok,&
-                                              n_slot
+                                              n_slot,&
+                                              slot_bx,&
+                                              slot_cx,&
+                                              slot_cy
    USE cell_types,                      ONLY: cell_type,&
                                               pbc
    USE constraint_fxd,                  ONLY: fix_atom_control
@@ -60,7 +63,7 @@ MODULE tric_optimizer
    USE particle_types,                  ONLY: particle_type
    USE periodic_table,                  ONLY: get_ptable_info
    USE tric_coords,                     ONLY: &
-        tric_err_invalid, tric_err_numerical, tric_err_unrealizable, tric_ok, &
+        tric_err_invalid, tric_err_numerical, tric_err_unrealizable, tric_geom_eps, tric_ok, &
         tric_transform_attempt_realize, tric_transform_cart_step, tric_transform_diff, &
         tric_transform_grad, tric_transform_guess_hess_diag, tric_transform_init, &
         tric_transform_needs_rebuild, tric_transform_release, tric_transform_type
@@ -73,6 +76,10 @@ MODULE tric_optimizer
 
    REAL(KIND=dp), PARAMETER, PRIVATE :: tric_cell_distort_tol = 0.05_dp
    REAL(KIND=dp), PARAMETER, PRIVATE :: tric_max_strain_step = 0.05_dp
+   ! Trust-region actual/predicted energy change ratio thresholds
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_rho_good = 0.75_dp
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_rho_okay = 0.25_dp
+   REAL(KIND=dp), PARAMETER, PRIVATE :: tric_rho_reject = -1.0_dp
    INTEGER, PARAMETER, PRIVATE       :: tric_history_reset_rejects = 3
    INTEGER, PARAMETER, PRIVATE       :: tric_quality_good = 1, &
                                         tric_quality_okay = 2, &
@@ -104,8 +111,6 @@ MODULE tric_optimizer
              tric_backend_observe_initial, &
              tric_backend_raw_step, &
              tric_backend_observe_trial
-
-   EXTERNAL :: dgesv
 
 CONTAINS
 
@@ -259,6 +264,9 @@ CONTAINS
                  actual_rms >= 0.0_dp)) THEN
          status = tric_err_invalid; RETURN
       END IF
+      IF (.NOT. (ALL(ieee_is_finite(grad)) .AND. ALL(ieee_is_finite(realized_dq)))) THEN
+         status = tric_err_numerical; RETURN
+      END IF
 
       actual_de = energy - be%accepted_e
       ALLOCATE (bs(be%q_size))
@@ -273,19 +281,21 @@ CONTAINS
          quality = MERGE(tric_quality_poor, tric_quality_reject, actual_de < 0.0_dp)
       ELSE
          q_ratio = actual_de/pred_de
-         IF (q_ratio > 0.75_dp) THEN
+         IF (q_ratio > tric_rho_good) THEN
             quality = tric_quality_good
-         ELSE IF (q_ratio > 0.25_dp) THEN
+         ELSE IF (q_ratio > tric_rho_okay) THEN
             quality = tric_quality_okay
-         ELSE IF (q_ratio < -1.0_dp) THEN
+         ELSE IF (q_ratio < tric_rho_reject) THEN
             quality = tric_quality_reject
          ELSE
             quality = tric_quality_poor
          END IF
       END IF
 
-      accepted = (quality /= tric_quality_reject) .OR. &
-                 (energy < be%accepted_e .OR. ABS(actual_de) < be%energy_tol)
+      accepted = quality == tric_quality_good .OR. &
+                 quality == tric_quality_okay .OR. &
+                 energy < be%accepted_e .OR. &
+                 ABS(actual_de) < be%energy_tol
       step_trust = MIN(be%trust, actual_rms)
 
       IF (accepted) THEN
@@ -490,7 +500,9 @@ CONTAINS
       ALLOCATE (xyz_acc(3, natom), xyz_new(3, natom), dx(3, natom))
       xyz_acc = RESHAPE(x_acc(1:3*natom), [3, natom])
 
-      IF (linear_only) THEN
+      IF (qa == 0) THEN
+         dx = 0.0_dp
+      ELSE IF (linear_only) THEN
          CALL tric_transform_cart_step(tf, xyz_acc, dq_joint(1:qa), dx, status)
          IF (status /= tric_ok) THEN
             bork = .TRUE.; IF (status == tric_err_numerical) status = tric_ok
@@ -645,13 +657,11 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: natom, ndof_cell
       REAL(KIND=dp), INTENT(INOUT)                       :: x_acc(:), g_acc(:), cell_scale
 
-      INTEGER                                            :: info
-      INTEGER, ALLOCATABLE                               :: ipiv(:)
       REAL(KIND=dp)                                      :: h_cur(3, 3), h_cur_inv(3, 3), &
                                                             h_ref_old(3, 3), h_ref_old_inv(3, 3), &
                                                             opt_hmat_cur(3, 3)
-      REAL(KIND=dp), ALLOCATABLE                         :: g_u_old(:), g_u_rhs(:), overlap(:, :), &
-                                                            z_new(:, :), z_old(:, :)
+      REAL(KIND=dp), ALLOCATABLE                         :: g_u_old(:), overlap(:, :), z_new(:, :), &
+                                                            z_old(:, :)
 
       h_ref_old = gopt_env%h_ref; h_cur = cell%hmat
       opt_hmat_cur = gopt_env%cell_env%opt_cell%hmat
@@ -671,16 +681,11 @@ CONTAINS
 
       IF (ndof_cell > 0) THEN
          z_new = gopt_env%cell_env%manifold%Z(1:n_slot, 1:ndof_cell)
-         ALLOCATE (overlap(ndof_cell, ndof_cell), g_u_rhs(ndof_cell), ipiv(ndof_cell))
+         ALLOCATE (overlap(ndof_cell, ndof_cell))
          overlap = MATMUL(TRANSPOSE(z_old), z_new)
-         g_u_rhs = g_u_old
-         CALL dgesv(ndof_cell, 1, overlap, ndof_cell, ipiv, g_u_rhs, ndof_cell, info)
-         IF (info == 0) THEN
-            g_acc(3*natom + 1:3*natom + ndof_cell) = g_u_rhs
-         ELSE
-            g_acc(3*natom + 1:3*natom + ndof_cell) = MATMUL(TRANSPOSE(z_new), MATMUL(z_old, g_u_old))
-         END IF
-         DEALLOCATE (overlap, g_u_rhs, ipiv, z_new, z_old, g_u_old)
+         ! du_old = overlap * du_new => virtual work invariance requires g_new = overlap^T * g_old
+         g_acc(3*natom + 1:3*natom + ndof_cell) = MATMUL(TRANSPOSE(overlap), g_u_old)
+         DEALLOCATE (overlap, z_new, z_old, g_u_old)
       END IF
 
       cell_scale = 1.0_dp/MAX(1.0E-8_dp, ABS(cell%deth)**(1.0_dp/3.0_dp))
@@ -708,11 +713,11 @@ CONTAINS
       CHARACTER(LEN=5)                                   :: wildcard
       INTEGER :: coord_mode, eval_count, handle, i, ireject, iter_nr, its, last_accepted_its, &
                  lbfgs_history, max_consecutive_rejects, max_evaluations, maxiter, natom, ndf, &
-                 ndof_cell, output_unit, status
+                 ndof_cell, nfree_atom, output_unit, status
       INTEGER, ALLOCATABLE                               :: atomic_numbers(:), cluster_ids(:), &
                                                             pair_elements(:, :)
-      LOGICAL :: accepted, conv, hit_eval_limit, hit_reject_limit, is_cell_opt, needs_rebuild, &
-                 rebuilt, shell_present, should_stop, stop_after_failure
+      LOGICAL :: accepted, conv, force_env_dirty, hit_eval_limit, hit_reject_limit, is_cell_opt, &
+                 needs_rebuild, rebuilt, shell_present, should_stop, stop_after_failure
       LOGICAL, ALLOCATABLE                               :: is_free(:, :)
       REAL(KIND=dp) :: actual_rms, bond_scale, cell_scale, cell_stiffness, emin, energy_obj_acc, &
                        energy_obj_trial, energy_tolerance, eold, etot_acc, etot_trial, &
@@ -788,6 +793,18 @@ CONTAINS
       CALL fix_atom_control(force_env, fixed_w)
       CALL para_env%min(fixed_w)
       is_free = fixed_w > 0.5_dp
+      nfree_atom = COUNT(is_free)
+      IF (is_cell_opt .AND. ANY(ANY(is_free, DIM=1) .AND. .NOT. ALL(is_free, DIM=1))) THEN
+         IF (.NOT. cell%orthorhombic .OR. &
+             (ndof_cell > 0 .AND. &
+              ANY(ABS(gopt_env%cell_env%manifold%Z([slot_bx, slot_cx, slot_cy], &
+                                                   1:ndof_cell)) > tric_geom_eps))) THEN
+            CPABORT("TRIC: partial FIXED_ATOMS needs non-shearing orthorhombic CELL_OPT.")
+         END IF
+      END IF
+      IF (gopt_env%spgr%keep_space_group .AND. ANY(.NOT. is_free)) THEN
+         CPABORT("TRIC does not support combining FIXED_ATOMS with KEEP_SPACE_GROUP.")
+      END IF
 
       output_unit = cp_print_key_unit_nr(logger, geo_section, "PRINT%PROGRAM_RUN_INFO", &
                                          extension=".geoLog")
@@ -812,29 +829,44 @@ CONTAINS
          IF (ndof_cell > 0) cell_scale = 1.0_dp/MAX(1.0E-8_dp, ABS(cell%deth)**(1.0_dp/3.0_dp))
       END IF
 
-      CALL build_coordinates(trust_initial, status)
-      IF (status /= tric_ok) THEN
-         CPABORT("TRIC coordinates do not span all free degrees of freedom.")
+      conv = .FALSE.; force_env_dirty = .FALSE.; hit_eval_limit = .FALSE.
+      hit_reject_limit = .FALSE.; stop_after_failure = .FALSE.; last_accepted_its = iter_nr
+
+      IF (nfree_atom + ndof_cell == 0) THEN
+         emin = etot_acc; t_now = m_walltime(); t_diff = t_now - t_old; t_old = t_now
+         CALL gopt_f_io_init(gopt_env, output_unit, etot_acc, wildcard=wildcard, its=iter_nr, &
+                             used_time=t_diff)
+         IF (output_unit > 0) THEN
+            WRITE (UNIT=output_unit, FMT="(/,T2,A)") &
+               "TRIC| No free degrees of freedom; optimization converged."
+            CALL m_flush(output_unit)
+         END IF
+         conv = .TRUE.
+      ELSE
+         CALL build_coordinates(trust_initial, status)
+         IF (status == tric_err_invalid) THEN
+            CPABORT("TRIC coordinate construction failed (invalid input or LP64 LAPACK limit).")
+         ELSE IF (status /= tric_ok) THEN
+            CPABORT("TRIC coordinates do not span all free degrees of freedom.")
+         END IF
+
+         IF (output_unit > 0) THEN
+            WRITE (UNIT=output_unit, FMT="(/,T2,A,T61,I20)") "TRIC| Number of atoms: ", natom
+            WRITE (UNIT=output_unit, FMT="(T2,A,T61,I20)") "TRIC| Number of primitives: ", tf%nprims
+            WRITE (UNIT=output_unit, FMT="(T2,A,T61,I20)") "TRIC| Number of DLCs: ", tf%q_size
+            WRITE (UNIT=output_unit, FMT="(T2,A,T61,I20)") "TRIC| Number of DLC blocks: ", tf%nblocks
+            IF (is_cell_opt) WRITE (UNIT=output_unit, FMT="(T2,A,T61,I20)") &
+               "TRIC| Cell manifold DOFs: ", ndof_cell
+            CALL m_flush(output_unit)
+         END IF
+
+         emin = etot_acc; t_now = m_walltime(); t_diff = t_now - t_old; t_old = t_now
+         CALL gopt_f_io_init(gopt_env, output_unit, etot_acc, wildcard=wildcard, its=iter_nr, &
+                             used_time=t_diff)
       END IF
-
-      IF (output_unit > 0) THEN
-         WRITE (UNIT=output_unit, FMT="(/,T2,A,T61,I20)") "TRIC| Number of atoms: ", natom
-         WRITE (UNIT=output_unit, FMT="(T2,A,T61,I20)") "TRIC| Number of primitives: ", tf%nprims
-         WRITE (UNIT=output_unit, FMT="(T2,A,T61,I20)") "TRIC| Number of DLCs: ", tf%q_size
-         WRITE (UNIT=output_unit, FMT="(T2,A,T61,I20)") "TRIC| Number of DLC blocks: ", tf%nblocks
-         IF (is_cell_opt) WRITE (UNIT=output_unit, FMT="(T2,A,T61,I20)") &
-            "TRIC| Cell manifold DOFs: ", ndof_cell
-         CALL m_flush(output_unit)
-      END IF
-
-      emin = etot_acc; t_now = m_walltime(); t_diff = t_now - t_old; t_old = t_now
-      CALL gopt_f_io_init(gopt_env, output_unit, etot_acc, wildcard=wildcard, its=iter_nr, &
-                          used_time=t_diff)
-
-      conv = .FALSE.; hit_eval_limit = .FALSE.; hit_reject_limit = .FALSE.
-      stop_after_failure = .FALSE.; last_accepted_its = iter_nr
 
       outer_loop: DO its = iter_nr + 1, maxiter
+         IF (conv) EXIT outer_loop
          CALL external_control(should_stop, "GEO", globenv=globenv)
          IF (should_stop) EXIT outer_loop
          IF (max_evaluations > 0 .AND. eval_count >= max_evaluations) THEN
@@ -868,6 +900,7 @@ CONTAINS
             CALL para_env%bcast(x_trial, para_env%source)
             CALL cp_eval_at(gopt_env, x_trial, etot_trial, g_trial, master=para_env%source, &
                             para_env=para_env)
+            force_env_dirty = .TRUE.
             CALL para_env%bcast(etot_trial, para_env%source)
             CALL para_env%bcast(x_trial, para_env%source)
             CALL para_env%bcast(g_trial, para_env%source)
@@ -878,7 +911,7 @@ CONTAINS
 
             ALLOCATE (g_joint(be%q_size), realized_dq(be%q_size))
             CALL eval_joint_grad(x_trial, g_trial, g_joint, status)
-            IF (status == tric_ok) THEN
+            IF (status == tric_ok .AND. tf%q_size > 0) THEN
                CALL tric_transform_diff(tf, xyz_eval, xyz_acc, realized_dq(1:tf%q_size), status)
             END IF
             IF (status == tric_ok .AND. ndof_cell > 0) THEN
@@ -905,6 +938,7 @@ CONTAINS
             END IF
 
             IF (accepted) THEN
+               force_env_dirty = .FALSE.
                dr_cp2k = x_trial - x_acc; eold = etot_acc
                x_acc = x_trial; x0 = x_acc; g_acc = g_trial; xyz_acc = xyz_eval
                etot_acc = etot_trial; energy_obj_acc = energy_obj_trial
@@ -925,7 +959,8 @@ CONTAINS
                IF (etot_acc < emin) emin = etot_acc
                IF (conv .OR. its == maxiter) EXIT outer_loop
 
-               CALL tric_transform_needs_rebuild(tf, xyz_acc, needs_rebuild)
+               needs_rebuild = .FALSE.
+               IF (tf%q_size > 0) CALL tric_transform_needs_rebuild(tf, xyz_acc, needs_rebuild)
                IF (ndof_cell > 0) THEN
                   f_def = MATMUL(cell%hmat, inv_3x3(gopt_env%h_ref))
                   f_def(1, 1) = f_def(1, 1) - 1.0_dp
@@ -963,6 +998,24 @@ CONTAINS
             END IF
          END DO trial_loop
       END DO outer_loop
+
+      ! Restore force_env (energy, forces, virial) to match the returned accepted geometry x_acc
+      ! for callers such as glbopt_worker when exiting after a rejected trial evaluation.
+      IF (.NOT. conv .AND. force_env_dirty) THEN
+         IF (output_unit > 0) THEN
+            WRITE (UNIT=output_unit, FMT="(/,T2,A)") &
+               "TRIC| Re-evaluating accepted geometry to restore force environment."
+            CALL m_flush(output_unit)
+         END IF
+         CALL revert_accepted()
+         CALL cp_eval_at(gopt_env, x0, etot_acc, g_acc, master=para_env%source, para_env=para_env)
+         CALL para_env%bcast(etot_acc, para_env%source)
+         CALL para_env%bcast(x0, para_env%source)
+         CALL para_env%bcast(g_acc, para_env%source)
+         CALL gopt_f_project_vector(gopt_env, g_acc)
+         x_acc = x0
+         force_env_dirty = .FALSE.
+      END IF
 
       IF (.NOT. conv) THEN
          IF (hit_eval_limit .AND. output_unit > 0) THEN
@@ -1021,12 +1074,20 @@ CONTAINS
          REAL(KIND=dp), INTENT(OUT)                         :: gj(:)
          INTEGER, INTENT(OUT)                               :: st
 
-         CALL tric_transform_grad(tf, RESHAPE(x_v(1:3*natom), [3, natom]), &
-                                  RESHAPE(g_v(1:3*natom), [3, natom]), gj(1:tf%q_size), st)
+         st = tric_ok; gj = 0.0_dp
+         IF (.NOT. ALL(ieee_is_finite(g_v))) st = tric_err_numerical
+         CALL para_env%max(st)
+         IF (st == tric_ok .AND. tf%q_size > 0) THEN
+            CALL tric_transform_grad(tf, RESHAPE(x_v(1:3*natom), [3, natom]), &
+                                     RESHAPE(g_v(1:3*natom), [3, natom]), gj(1:tf%q_size), st)
+         END IF
          IF (st == tric_ok .AND. ndof_cell > 0) THEN
             gj(tf%q_size + 1:tf%q_size + ndof_cell) = &
                g_v(3*natom + 1:3*natom + ndof_cell)/cell_scale
          END IF
+         IF (st == tric_ok .AND. .NOT. ALL(ieee_is_finite(gj))) st = tric_err_numerical
+         CALL para_env%max(st)
+         IF (st /= tric_ok) gj = 0.0_dp
       END SUBROUTINE eval_joint_grad
 
 ! **************************************************************************************************
@@ -1050,7 +1111,7 @@ CONTAINS
 
          qa = tf%q_size; qt = qa + ndof_cell
          ALLOCATE (hdiag(qt), gj(qt))
-         CALL tric_transform_guess_hess_diag(tf, xyz_acc, hdiag(1:qa), st)
+         IF (qa > 0) CALL tric_transform_guess_hess_diag(tf, xyz_acc, hdiag(1:qa), st)
          IF (ndof_cell > 0) hdiag(qa + 1:qt) = MAX(1.0_dp, cell_stiffness*ABS(cell%deth))
          IF (st == tric_ok) CALL tric_backend_init(be, qt, lbfgs_history, trust_val, trust_min, &
                                                    trust_max, energy_tolerance, hdiag, st)
