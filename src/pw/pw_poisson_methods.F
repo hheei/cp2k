@@ -378,10 +378,6 @@ CONTAINS
 
          ! Skip calc_stress_and_gradient (h_stress is INTENT(OUT) there) and rhog for ESM
          IF (poisson_env%used_grid == use_esm_grid) THEN
-            IF (PRESENT(h_stress)) THEN
-               CALL cp_abort(__LOCATION__, &
-                             "Stress tensor not implemented for POISSON_SOLVER ESM (M3a).")
-            END IF
             IF (PRESENT(aux_density)) THEN
                CPABORT("POISSON_SOLVER ESM does not support aux_density in M1.")
             END IF
@@ -396,8 +392,8 @@ CONTAINS
                CALL pw_transfer(density, rhor)
             #:endif
             CALL solve_esm_dispatch(poisson_env, pw_pool, rhor, vhartree_rs, ehartree, &
-                                    rho_core=rho_core, rho_core_rs=rho_core_rs, &
-                                    homogeneous=homogeneous)
+                                    h_stress=h_stress, rho_core=rho_core, &
+                                    rho_core_rs=rho_core_rs, homogeneous=homogeneous)
             CALL pw_pool%give_back_pw(rhor)
             CALL pw_pool%give_back_pw(vhartree_rs)
             CALL timestop(handle)
@@ -655,10 +651,6 @@ CONTAINS
 
             ! Skip calc_stress_and_gradient (h_stress is INTENT(OUT) there) and rhog for ESM
             IF (poisson_env%used_grid == use_esm_grid) THEN
-               IF (PRESENT(h_stress)) THEN
-                  CALL cp_abort(__LOCATION__, &
-                                "Stress tensor not implemented for POISSON_SOLVER ESM (M3a).")
-               END IF
                IF (PRESENT(aux_density)) THEN
                   CPABORT("POISSON_SOLVER ESM does not support aux_density in M1.")
                END IF
@@ -668,13 +660,13 @@ CONTAINS
                #:if kindd == "r3d_rs"
                   #:if kindv == "r3d_rs"
                      CALL solve_esm_dispatch(poisson_env, pw_pool, density, vhartree, ehartree, &
-                                             rho_core=rho_core, rho_core_rs=rho_core_rs, &
-                                             homogeneous=homogeneous)
+                                             h_stress=h_stress, rho_core=rho_core, &
+                                             rho_core_rs=rho_core_rs, homogeneous=homogeneous)
                   #:else
                      CALL pw_pool%create_pw(vhartree_rs)
                      CALL solve_esm_dispatch(poisson_env, pw_pool, density, vhartree_rs, ehartree, &
-                                             rho_core=rho_core, rho_core_rs=rho_core_rs, &
-                                             homogeneous=homogeneous)
+                                             h_stress=h_stress, rho_core=rho_core, &
+                                             rho_core_rs=rho_core_rs, homogeneous=homogeneous)
                      CALL pw_transfer(vhartree_rs, vhartree)
                      CALL pw_pool%give_back_pw(vhartree_rs)
                   #:endif
@@ -683,13 +675,13 @@ CONTAINS
                   CALL pw_transfer(density, rhor)
                   #:if kindv == "r3d_rs"
                      CALL solve_esm_dispatch(poisson_env, pw_pool, rhor, vhartree, ehartree, &
-                                             rho_core=rho_core, rho_core_rs=rho_core_rs, &
-                                             homogeneous=homogeneous)
+                                             h_stress=h_stress, rho_core=rho_core, &
+                                             rho_core_rs=rho_core_rs, homogeneous=homogeneous)
                   #:else
                      CALL pw_pool%create_pw(vhartree_rs)
                      CALL solve_esm_dispatch(poisson_env, pw_pool, rhor, vhartree_rs, ehartree, &
-                                             rho_core=rho_core, rho_core_rs=rho_core_rs, &
-                                             homogeneous=homogeneous)
+                                             h_stress=h_stress, rho_core=rho_core, &
+                                             rho_core_rs=rho_core_rs, homogeneous=homogeneous)
                      CALL pw_transfer(vhartree_rs, vhartree)
                      CALL pw_pool%give_back_pw(vhartree_rs)
                   #:endif
@@ -1890,17 +1882,20 @@ CONTAINS
 !> \param density_rs ...
 !> \param vhartree_rs ...
 !> \param ehartree ...
+!> \param h_stress ...
 !> \param rho_core ...
 !> \param rho_core_rs ...
 !> \param homogeneous ...
 ! **************************************************************************************************
    SUBROUTINE solve_esm_dispatch(poisson_env, pw_pool, density_rs, vhartree_rs, ehartree, &
-                                 rho_core, rho_core_rs, homogeneous)
+                                 h_stress, rho_core, rho_core_rs, homogeneous)
       TYPE(pw_poisson_type), INTENT(INOUT)               :: poisson_env
       TYPE(pw_pool_type), POINTER                        :: pw_pool
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: density_rs
       TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: vhartree_rs
       REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: ehartree
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(OUT), &
+         OPTIONAL                                        :: h_stress
       TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: rho_core
       TYPE(pw_r3d_rs_type), INTENT(IN), OPTIONAL         :: rho_core_rs
       LOGICAL, INTENT(IN), OPTIONAL                      :: homogeneous
@@ -1910,18 +1905,18 @@ CONTAINS
       IF (PRESENT(rho_core_rs)) THEN
          CALL ps_esm_solve(poisson_env%esm_env, poisson_env%parameters%esm_params, &
                            density_rs, vhartree_rs, electric_enthalpy=ehartree, &
-                           rho_core_rs=rho_core_rs, skip_bias=homogeneous)
+                           h_stress=h_stress, rho_core_rs=rho_core_rs, skip_bias=homogeneous)
       ELSE IF (PRESENT(rho_core)) THEN
          CALL pw_pool%create_pw(rho_core_tmp)
          CALL pw_transfer(rho_core, rho_core_tmp)
          CALL ps_esm_solve(poisson_env%esm_env, poisson_env%parameters%esm_params, &
                            density_rs, vhartree_rs, electric_enthalpy=ehartree, &
-                           rho_core_rs=rho_core_tmp, skip_bias=homogeneous)
+                           h_stress=h_stress, rho_core_rs=rho_core_tmp, skip_bias=homogeneous)
          CALL pw_pool%give_back_pw(rho_core_tmp)
       ELSE
          CALL ps_esm_solve(poisson_env%esm_env, poisson_env%parameters%esm_params, &
                            density_rs, vhartree_rs, electric_enthalpy=ehartree, &
-                           skip_bias=homogeneous)
+                           h_stress=h_stress, skip_bias=homogeneous)
       END IF
 
    END SUBROUTINE solve_esm_dispatch

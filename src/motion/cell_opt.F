@@ -16,7 +16,8 @@ MODULE cell_opt
    USE cp_output_handling,              ONLY: cp_add_iter_level,&
                                               cp_iterate,&
                                               cp_rm_iter_level
-   USE force_env_types,                 ONLY: force_env_type
+   USE force_env_types,                 ONLY: force_env_type,&
+                                              use_qs_force
    USE geo_opt,                         ONLY: gopt_dispatch_optimizer
    USE global_types,                    ONLY: global_environment_type
    USE gopt_f_methods,                  ONLY: gopt_f_create_x0
@@ -31,6 +32,7 @@ MODULE cell_opt
                                               section_vals_val_get,&
                                               section_vals_val_set
    USE kinds,                           ONLY: dp
+   USE pw_poisson_types,                ONLY: pw_poisson_esm
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -53,7 +55,7 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'cp_cell_opt'
 
-      INTEGER                                            :: handle, step_start_val
+      INTEGER                                            :: handle, psolver, step_start_val
       REAL(KIND=dp), DIMENSION(:), POINTER               :: x0
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(gopt_f_type), POINTER                         :: gopt_env
@@ -73,6 +75,22 @@ CONTAINS
       CALL gopt_f_create(gopt_env, gopt_param, force_env=force_env, globenv=globenv, &
                          geo_opt_section=geo_section)
       CALL gopt_f_create_x0(gopt_env, x0)
+
+      IF (force_env%in_use == use_qs_force) THEN
+         CALL section_vals_val_get(force_env%force_env_section, &
+                                   "DFT%POISSON%POISSON_SOLVER", i_val=psolver)
+         IF (psolver == pw_poisson_esm .AND. ASSOCIATED(gopt_env%cell_env)) THEN
+            IF (gopt_env%cell_env%manifold%ndof > 0) THEN
+               IF (MAXVAL(ABS(gopt_env%cell_env%manifold%Z(4:6, &
+                                                           1:gopt_env%cell_env%manifold%ndof))) > &
+                   1.0E-10_dp) THEN
+                  CALL cp_abort(__LOCATION__, &
+                                "POISSON_SOLVER ESM requires a completely fixed c-axis "// &
+                                "during CELL_OPT (use CONSTRAINT Z and KEEP_ANGLES).")
+               END IF
+            END IF
+         END IF
+      END IF
 
       CALL section_vals_val_get(geo_section, "STEP_START_VAL", i_val=step_start_val)
       CALL cp_add_iter_level(logger, "CELL_OPT")
