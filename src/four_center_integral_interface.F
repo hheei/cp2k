@@ -25,7 +25,7 @@ MODULE four_center_integral_interface
                                               eri4_image_group_type,&
                                               eri4_pgf_image_type,&
                                               eri4_pgf_pair_type
-   USE hfx_contraction_methods,         ONLY: contract
+   USE hfx_contraction_methods,         ONLY: contract_canonical
    USE input_constants,                 ONLY: do_potential_mix_cl_trunc,&
                                               do_potential_short,&
                                               do_potential_truncated
@@ -37,7 +37,7 @@ MODULE four_center_integral_interface
         cp_libint_get_derivs, cp_libint_get_eris, cp_libint_get_image_derivs, &
         cp_libint_get_image_eris, cp_libint_image_workspace_type, cp_libint_init_eri, &
         cp_libint_init_eri1, cp_libint_set_contrdepth, cp_libint_set_params_eri, cp_libint_t, &
-        eri_primitive_data_type, get_eri_permutation, libint_can_contract_images, reorder_eri_block
+        eri_primitive_data_type, get_eri_permutation, libint_can_contract_images
    USE orbital_pointers,                ONLY: nco,&
                                               ncoset
 #include "./base/base_uses.f90"
@@ -436,13 +436,11 @@ CONTAINS
 !> \param weight_c radial weights of the selected primitive on C
 !> \param weight_d radial weights of the selected primitive on D
 !> \param work ...
-!> \param work2 ...
 !> \param work_forces ...
 !> \param buffer1 ...
 !> \param buffer2 ...
 !> \param use_virial ...
 !> \param work_virial ...
-!> \param work2_virial ...
 !> \param primitives_virial ...
 !> \param cell ...
 !> \param tmp_max_all_virial ...
@@ -461,8 +459,8 @@ CONTAINS
                                  nl_a, nl_b, nl_c, nl_d, nsoa, nsob, nsoc, nsod, &
                                  angular_a, angular_b, angular_c, angular_d, &
                                  weight_a, weight_b, weight_c, weight_d, &
-                                 work, work2, work_forces, buffer1, buffer2, &
-                                 use_virial, work_virial, work2_virial, &
+                                 work, work_forces, buffer1, buffer2, &
+                                 use_virial, work_virial, &
                                  primitives_virial, cell, tmp_max_all_virial)
 
       TYPE(four_center_integral_context_type), &
@@ -482,20 +480,18 @@ CONTAINS
       REAL(dp), DIMENSION(ncod, nsod), INTENT(IN)        :: angular_d
       REAL(dp), INTENT(IN)                               :: weight_a(nl_a), weight_b(nl_b), &
                                                             weight_c(nl_c), weight_d(nl_d)
-      REAL(dp) :: work(ncoa*ncob*ncoc*ncod, 12), work2(ncoa, ncob, ncoc, ncod, 12), &
-         work_forces(ncoa*ncob*ncoc*ncod, 12)
+      REAL(dp) :: work(ncoa*ncob*ncoc*ncod, 12), work_forces(ncoa*ncob*ncoc*ncod, 12)
       REAL(dp), DIMENSION(ncoa*ncob*ncoc*ncod)           :: buffer1, buffer2
       LOGICAL, INTENT(IN)                                :: use_virial
-      REAL(dp) :: work_virial(ncoa*ncob*ncoc*ncod, 12, 3), &
-         work2_virial(ncoa, ncob, ncoc, ncod, 12, 3)
+      REAL(dp) :: work_virial(ncoa*ncob*ncoc*ncod, 12, 3)
       REAL(dp), &
          DIMENSION(nsgfa, nsgfb, nsgfc, nsgfd, 12, 3)    :: primitives_virial
       TYPE(cell_type), POINTER                           :: cell
       REAL(dp)                                           :: tmp_max_all_virial
 
-      INTEGER                                            :: angular_momenta(4), group_index, i, j, &
-                                                            k, m, mysize, next_group, &
-                                                            permutation(4)
+      INTEGER                                            :: angular_momenta(4), comp, group_index, &
+                                                            i, j, k, m, mysize, next_group, &
+                                                            out_comp, permutation(4)
       REAL(dp)                                           :: scoord(12)
 
       mysize = ncoa*ncob*ncoc*ncod
@@ -555,27 +551,28 @@ CONTAINS
       END IF
 
       IF (tmp_max_all >= eps_schwarz) THEN
-         CALL reorder_eri_block(work, work2, [ncoa, ncob, ncoc, ncod], permutation, 12, 1)
-         DO i = 1, 12
-            CALL contract(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
-                          n_a, n_b, n_c, n_d, nl_a, nl_b, nl_c, nl_d, work2(1, 1, 1, 1, i), &
-                          angular_a, angular_b, angular_c, angular_d, &
-                          weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
-                          primitives(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1, i), &
-                          buffer1, buffer2)
+         DO comp = 1, 12
+            out_comp = 3*(permutation((comp - 1)/3 + 1) - 1) + MOD(comp - 1, 3) + 1
+            CALL contract_canonical(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
+                                    nl_a, nl_b, nl_c, nl_d, work(1, comp), permutation, &
+                                    angular_a, angular_b, angular_c, angular_d, &
+                                    weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
+                                    primitives(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1, out_comp), &
+                                    buffer1, buffer2)
          END DO
       END IF
 
       IF (use_virial .AND. tmp_max_all_virial >= eps_schwarz) THEN
-         CALL reorder_eri_block(work_virial, work2_virial, [ncoa, ncob, ncoc, ncod], permutation, 12, 3)
-         DO i = 1, 12
-            DO m = 1, 3
-               CALL contract(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
-                             n_a, n_b, n_c, n_d, nl_a, nl_b, nl_c, nl_d, work2_virial(1, 1, 1, 1, i, m), &
-                             angular_a, angular_b, angular_c, angular_d, &
-                             weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
-                             primitives_virial(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1, i, m), &
-                             buffer1, buffer2)
+         DO m = 1, 3
+            DO comp = 1, 12
+               out_comp = 3*(permutation((comp - 1)/3 + 1) - 1) + MOD(comp - 1, 3) + 1
+               CALL contract_canonical(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
+                                       nl_a, nl_b, nl_c, nl_d, work_virial(1, comp, m), permutation, &
+                                       angular_a, angular_b, angular_c, angular_d, &
+                                       weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
+                                       primitives_virial(s_offset_a + 1, s_offset_b + 1, &
+                                                         s_offset_c + 1, s_offset_d + 1, out_comp, m), &
+                                       buffer1, buffer2)
             END DO
          END DO
       END IF
@@ -799,14 +796,22 @@ CONTAINS
       neris = neris + INT(context%nproducts, int_8)*mysize
       tmp_max = tmp_max*max_contraction
       IF (tmp_max < eps_schwarz) RETURN
-      IF (m_max /= 0) CALL reorder_eri_block(p_work, work2, [ncoa, ncob, ncoc, ncod], permutation, 1, 1)
-
-      CALL contract(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
-                    n_a, n_b, n_c, n_d, nl_a, nl_b, nl_c, nl_d, work2, &
-                    angular_a, angular_b, angular_c, angular_d, &
-                    weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
-                    primitives(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1), &
-                    buffer1, buffer2)
+      IF (m_max == 0) THEN
+         CALL contract_canonical(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
+                                 nl_a, nl_b, nl_c, nl_d, work2, [4, 3, 2, 1], &
+                                 angular_a, angular_b, angular_c, angular_d, &
+                                 weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
+                                 primitives(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1), &
+                                 buffer1, buffer2)
+      ELSE
+         ! p_work may alias buffer1 (nproducts > 1), so pass work2 and buffer2 as scratch.
+         CALL contract_canonical(ncoa, ncob, ncoc, ncod, nsoa, nsob, nsoc, nsod, &
+                                 nl_a, nl_b, nl_c, nl_d, p_work, permutation, &
+                                 angular_a, angular_b, angular_c, angular_d, &
+                                 weight_a, weight_b, weight_c, weight_d, nsgfa, nsgfb, nsgfc, &
+                                 primitives(s_offset_a + 1, s_offset_b + 1, s_offset_c + 1, s_offset_d + 1), &
+                                 work2, buffer2)
+      END IF
 
    END SUBROUTINE evaluate_eri
 
