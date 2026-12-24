@@ -112,6 +112,7 @@ CONTAINS
          CALL transfer_rs2pw(drs_grid(i), df(i))
          CALL rs_grid_release(drs_grid(i))
       END DO
+      CALL lattice_to_cartesian(df)
 
       CALL timestop(handle)
 
@@ -183,6 +184,7 @@ CONTAINS
          CALL transfer_rs2pw(drs_grid(i), df(i))
          CALL rs_grid_release(drs_grid(i))
       END DO
+      CALL lattice_to_cartesian(df)
 
       CALL timestop(handle)
 
@@ -257,10 +259,47 @@ CONTAINS
          CALL transfer_rs2pw(drs_grid(i), df(i))
          CALL rs_grid_release(drs_grid(i))
       END DO
+      CALL lattice_to_cartesian(df)
 
       CALL timestop(handle)
 
    END SUBROUTINE derive_fdm_cd7
+
+! **************************************************************************************************
+!> \brief Turns derivatives along the cell vectors into derivatives along x, y, and z
+!> \param df derivatives of a function
+! **************************************************************************************************
+   SUBROUTINE lattice_to_cartesian(df)
+
+      TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(INOUT)  :: df
+
+      INTEGER                                            :: i, j, k
+      REAL(KIND=dp), DIMENSION(3)                        :: d
+      REAL(KIND=dp), DIMENSION(3, 3)                     :: t
+
+      ASSOCIATE (pw_grid => df(1)%pw_grid)
+         IF (pw_grid%orthorhombic) RETURN
+         ! t(i, j) is the derivative of the distance along cell vector i with respect to x(j)
+         DO i = 1, 3
+            t(i, :) = pw_grid%dh_inv(i, :)*pw_grid%dr(i)
+         END DO
+      END ASSOCIATE
+
+!$OMP PARALLEL DO COLLAPSE(2) DEFAULT(NONE) PRIVATE(i, j, k, d) SHARED(df, t)
+      DO k = LBOUND(df(1)%array, 3), UBOUND(df(1)%array, 3)
+         DO j = LBOUND(df(1)%array, 2), UBOUND(df(1)%array, 2)
+            DO i = LBOUND(df(1)%array, 1), UBOUND(df(1)%array, 1)
+               d = [df(1)%array(i, j, k), df(2)%array(i, j, k), df(3)%array(i, j, k)]
+               d = MATMUL(d, t)
+               df(1)%array(i, j, k) = d(1)
+               df(2)%array(i, j, k) = d(2)
+               df(3)%array(i, j, k) = d(3)
+            END DO
+         END DO
+      END DO
+!$OMP END PARALLEL DO
+
+   END SUBROUTINE lattice_to_cartesian
 
 ! **************************************************************************************************
 !> \brief returns the global axes and the portion of the axes that are local to
