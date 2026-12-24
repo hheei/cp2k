@@ -440,6 +440,8 @@ CONTAINS
       TYPE(cdft_control_type), INTENT(INOUT)             :: cdft_control
       TYPE(section_vals_type), POINTER                   :: becke_section
 
+      REAL(KIND=dp), PARAMETER                           :: eps_cutoff = 1.0E-10_dp
+
       INTEGER                                            :: j
       LOGICAL                                            :: exists
       REAL(KIND=dp), DIMENSION(:), POINTER               :: rtmplist
@@ -462,17 +464,18 @@ CONTAINS
          END DO
       END IF
 
-      ! Cutoff scheme
+      ! Cutoff scheme, grid points exactly at the cutoff distance belong to the cell
       CALL section_vals_val_get(becke_section, "CUTOFF_TYPE", i_val=becke_control%cutoff_type)
       SELECT CASE (becke_control%cutoff_type)
       CASE (becke_cutoff_global)
          CALL section_vals_val_get(becke_section, "GLOBAL_CUTOFF", r_val=becke_control%rglobal)
+         becke_control%rglobal = becke_control%rglobal + eps_cutoff
       CASE (becke_cutoff_element)
          CALL section_vals_val_get(becke_section, "ELEMENT_CUTOFF", r_vals=rtmplist)
          CPASSERT(SIZE(rtmplist) > 0)
          ALLOCATE (becke_control%cutoffs_tmp(SIZE(rtmplist)))
          DO j = 1, SIZE(rtmplist)
-            becke_control%cutoffs_tmp(j) = rtmplist(j)
+            becke_control%cutoffs_tmp(j) = rtmplist(j) + eps_cutoff
          END DO
       END SELECT
 
