@@ -167,7 +167,7 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'setup_dct_pw_grids'
 
-      INTEGER                                            :: blocked, handle, maxn_sendrecv, &
+      INTEGER                                            :: blocked, handle, i, maxn_sendrecv, &
                                                             srcs_shrink
       INTEGER, DIMENSION(2, 3)                           :: bounds_local_new, bounds_local_shftd, &
                                                             bounds_new, bounds_shftd
@@ -215,9 +215,15 @@ CONTAINS
                             bounds_shftd, bounds_local_shftd, recv_msgs_bnds, bounds_new, bounds_local_new)
 
       hmat2 = 0.0_dp
-      hmat2(1, 1) = scfac(1)*cell_hmat(1, 1)
-      hmat2(2, 2) = scfac(2)*cell_hmat(2, 2)
-      hmat2(3, 3) = scfac(3)*cell_hmat(3, 3)
+      DO i = 1, 3
+         hmat2(i, i) = cell_hmat(i, i)
+      END DO
+      IF (ANY(ABS(cell_hmat - hmat2) > 1.0E-8_dp*MAXVAL(ABS(cell_hmat)))) THEN
+         CPABORT("Neumann boundaries require cell vectors A, B, and C along x, y, and z.")
+      END IF
+      DO i = 1, 3
+         hmat2(i, i) = scfac(i)*hmat2(i, i)
+      END DO
 
       ! uses bounds_local_new that is 2*n-2 in size....this is only rarely fft-able by fftsg, and needs fftw3,
       ! where it might use sizes that are not declared available in fft_get_radix.
