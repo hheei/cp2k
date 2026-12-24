@@ -575,8 +575,9 @@ CONTAINS
       REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
                                                             pres_error, tol
-      REAL(dp), ALLOCATABLE, DIMENSION(:) :: Btxlambda_new, Btxlambda_old, Bxv_bar, Bxv_new, &
-         lambda0, lambda_new, lambda_newNeta, lambda_old, QSxlambda, v_bar1D, v_D, v_new1D, w
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
+                                                            lambda_newNeta, lambda_old, QSxlambda, &
+                                                            v_D, w
       REAL(dp), ALLOCATABLE, DIMENSION(:, :, :)          :: Btxlambda_new3D, Btxlambda_old3D
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
@@ -647,15 +648,11 @@ CONTAINS
       lb3 = bounds_local(1, 3); ub3 = bounds_local(2, 3)
 
       ALLOCATE (lambda0(n_tiles_tot), lambda_old(n_tiles_tot), lambda_new(n_tiles_tot))
-      ALLOCATE (Btxlambda_old(data_size), Btxlambda_new(data_size))
       ALLOCATE (Btxlambda_old3D(lb1:ub1, lb2:ub2, lb3:ub3), Btxlambda_new3D(lb1:ub1, lb2:ub2, lb3:ub3))
       ALLOCATE (QSxlambda(n_tiles_tot))
       ALLOCATE (w(n_tiles_tot + 1))
       ALLOCATE (lambda_newNeta(n_tiles_tot + 1))
-      ALLOCATE (v_bar1D(data_size))
       ALLOCATE (Bxv_bar(n_tiles_tot))
-
-      ALLOCATE (v_new1D(data_size))
       ALLOCATE (Bxv_new(n_tiles_tot))
 
       CALL pw_pool%create_pw(g)
@@ -685,9 +682,8 @@ CONTAINS
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
          CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                    lambda_old, 1, 0.0_dp, Btxlambda_old, 1)
+                    lambda_old, 1, 0.0_dp, Btxlambda_old3D, 1)
       END IF
-      CALL convert_1dto3d(ps_implicit_env%idx_1dto3d, Btxlambda_old, Btxlambda_old3D)
       res_old%array = res_old%array - Btxlambda_old3D
 
 ! evaluate \Delta^-1(res_old)
@@ -711,9 +707,8 @@ CONTAINS
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, ps_implicit_env%QS, n_tiles_tot, &
                     lambda_old, 1, 0.0_dp, QSxlambda, 1)
          IF (data_size /= 0) THEN
-            v_bar1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new%array, [data_size])
             CALL DGEMV('T', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                       v_bar1D, 1, 0.0_dp, Bxv_bar, 1)
+                       v_new%array, 1, 0.0_dp, Bxv_bar, 1)
          ELSE
             Bxv_bar = 0.0_dp
          END IF
@@ -732,9 +727,8 @@ CONTAINS
 ! evaluate B^t * \lambda_new
          IF (data_size /= 0) THEN
             CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                       lambda_new, 1, 0.0_dp, Btxlambda_new, 1)
+                       lambda_new, 1, 0.0_dp, Btxlambda_new3D, 1)
          END IF
-         CALL convert_1dto3d(ps_implicit_env%idx_1dto3d, Btxlambda_new, Btxlambda_new3D)
 
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
 !         = (1 - \omega) * res_old - \omega * P(QAinvxres_old) - B^t * ( \lambda_new - \lambda_old )
@@ -761,9 +755,8 @@ CONTAINS
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
             IF (data_size /= 0) THEN
-               v_new1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new%array, [data_size])
                CALL DGEMV('T', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                          v_new1D, 1, 0.0_dp, Bxv_new, 1)
+                          v_new%array, 1, 0.0_dp, Bxv_new, 1)
             ELSE
                Bxv_new = 0.0_dp
             END IF
@@ -847,8 +840,9 @@ CONTAINS
       REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
                                                             pres_error, tol, vol_scfac
-      REAL(dp), ALLOCATABLE, DIMENSION(:) :: Btxlambda_new, Btxlambda_old, Bxv_bar, Bxv_new, &
-         lambda0, lambda_new, lambda_newNeta, lambda_old, QSxlambda, v_bar1D, v_D, v_new1D, w
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
+                                                            lambda_newNeta, lambda_old, QSxlambda, &
+                                                            v_D, w
       REAL(dp), ALLOCATABLE, DIMENSION(:, :, :)          :: Btxlambda_new3D, Btxlambda_old3D
       TYPE(dct_type), POINTER                            :: dct_env
       TYPE(dielectric_type), POINTER                     :: dielectric
@@ -935,15 +929,11 @@ CONTAINS
       lb3 = bounds_local(1, 3); ub3 = bounds_local(2, 3)
 
       ALLOCATE (lambda0(n_tiles_tot), lambda_old(n_tiles_tot), lambda_new(n_tiles_tot))
-      ALLOCATE (Btxlambda_old(data_size), Btxlambda_new(data_size))
       ALLOCATE (Btxlambda_old3D(lb1:ub1, lb2:ub2, lb3:ub3), Btxlambda_new3D(lb1:ub1, lb2:ub2, lb3:ub3))
       ALLOCATE (QSxlambda(n_tiles_tot))
       ALLOCATE (w(n_tiles_tot + 1))
       ALLOCATE (lambda_newNeta(n_tiles_tot + 1))
-      ALLOCATE (v_bar1D(data_size))
       ALLOCATE (Bxv_bar(n_tiles_tot))
-
-      ALLOCATE (v_new1D(data_size))
       ALLOCATE (Bxv_new(n_tiles_tot))
 
       CALL pw_pool_xpndd%create_pw(g)
@@ -978,9 +968,8 @@ CONTAINS
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
          CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                    lambda_old, 1, 0.0_dp, Btxlambda_old, 1)
+                    lambda_old, 1, 0.0_dp, Btxlambda_old3D, 1)
       END IF
-      CALL convert_1dto3d(ps_implicit_env%idx_1dto3d, Btxlambda_old, Btxlambda_old3D)
       res_old%array = res_old%array - Btxlambda_old3D
 
 ! evaluate \Delta^-1(res_old)
@@ -1004,9 +993,8 @@ CONTAINS
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, ps_implicit_env%QS, n_tiles_tot, &
                     lambda_old, 1, 0.0_dp, QSxlambda, 1)
          IF (data_size /= 0) THEN
-            v_bar1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new_xpndd%array, [data_size])
             CALL DGEMV('T', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                       v_bar1D, 1, 0.0_dp, Bxv_bar, 1)
+                       v_new_xpndd%array, 1, 0.0_dp, Bxv_bar, 1)
          ELSE
             Bxv_bar = 0.0_dp
          END IF
@@ -1025,9 +1013,8 @@ CONTAINS
 ! evaluate B^t * \lambda_new
          IF (data_size /= 0) THEN
             CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                       lambda_new, 1, 0.0_dp, Btxlambda_new, 1)
+                       lambda_new, 1, 0.0_dp, Btxlambda_new3D, 1)
          END IF
-         CALL convert_1dto3d(ps_implicit_env%idx_1dto3d, Btxlambda_new, Btxlambda_new3D)
 
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
 !         = (1 - \omega) * res_old - \omega * P(QAinvxres_old) - B^t * ( \lambda_new - \lambda_old )
@@ -1055,9 +1042,8 @@ CONTAINS
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
             IF (data_size /= 0) THEN
-               v_new1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new_xpndd%array, [data_size])
                CALL DGEMV('T', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                          v_new1D, 1, 0.0_dp, Bxv_new, 1)
+                          v_new_xpndd%array, 1, 0.0_dp, Bxv_new, 1)
             ELSE
                Bxv_new = 0.0_dp
             END IF
@@ -1246,7 +1232,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_prepare_blocks'
 
       INTEGER                                            :: data_size, handle, i, indx1, indx2, j, &
-                                                            l, n_contacts, n_tiles, n_tiles_tot, &
+                                                            n_contacts, n_tiles, n_tiles_tot, &
                                                             neumann_directions, ngpts_local, &
                                                             unit_nr
       INTEGER(KIND=int_8)                                :: ngpts
@@ -1299,12 +1285,6 @@ CONTAINS
             data_size = PRODUCT(npts_local)
          END IF
 
-         ALLOCATE (ps_implicit_env%idx_1dto3d(data_size))
-         ! Flattening the local grid in Fortran array order gives consecutive indices.
-         DO l = 1, data_size
-            ps_implicit_env%idx_1dto3d(l) = l
-         END DO
-
          n_contacts = SIZE(ps_implicit_env%contacts)
          n_tiles_tot = 0
          DO j = 1, n_contacts
@@ -1341,11 +1321,11 @@ CONTAINS
 
                tile_volume = ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%volume
                CALL pw_scale(pw_in, 1.0_dp/(vol_scfac*tile_volume)) ! normalize tile_pw
-               ps_implicit_env%Bt(ps_implicit_env%idx_1dto3d, indx1 + i - 1) = RESHAPE(pw_in%array, [data_size])
+               ps_implicit_env%Bt(:, indx1 + i - 1) = RESHAPE(pw_in%array, [data_size])
 
                CALL pw_pool_xpndd%create_pw(pw_out)
                CALL apply_inv_laplace_operator_dct(pw_pool_xpndd, green, pw_in, pw_out)
-               QAinvxBt(ps_implicit_env%idx_1dto3d, indx1 + i - 1) = RESHAPE(pw_out%array, [data_size])
+               QAinvxBt(:, indx1 + i - 1) = RESHAPE(pw_out%array, [data_size])
                ! the electrostatic potential has opposite sign by internal convention
                ps_implicit_env%v_D(indx1 + i - 1) = -1.0_dp*ps_implicit_env%contacts(j)%dirichlet_bc%v_D
                ps_implicit_env%osc_frac(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%osc_frac
@@ -1404,12 +1384,6 @@ CONTAINS
             data_size = PRODUCT(npts_local)
          END IF
 
-         ALLOCATE (ps_implicit_env%idx_1dto3d(data_size))
-         ! Flattening the local grid in Fortran array order gives consecutive indices.
-         DO l = 1, data_size
-            ps_implicit_env%idx_1dto3d(l) = l
-         END DO
-
          n_contacts = SIZE(ps_implicit_env%contacts)
          n_tiles_tot = 0
          DO j = 1, n_contacts
@@ -1439,11 +1413,11 @@ CONTAINS
 
                tile_volume = ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%volume
                CALL pw_scale(pw_in, 1.0_dp/tile_volume) ! normalize tile_pw
-               ps_implicit_env%Bt(ps_implicit_env%idx_1dto3d, indx1 + i - 1) = RESHAPE(pw_in%array, [data_size])
+               ps_implicit_env%Bt(:, indx1 + i - 1) = RESHAPE(pw_in%array, [data_size])
 
                CALL pw_pool_orig%create_pw(pw_out)
                CALL apply_inv_laplace_operator_fft(pw_pool_orig, green, pw_in, pw_out)
-               QAinvxBt(ps_implicit_env%idx_1dto3d, indx1 + i - 1) = RESHAPE(pw_out%array, [data_size])
+               QAinvxBt(:, indx1 + i - 1) = RESHAPE(pw_out%array, [data_size])
                ! the electrostatic potential has opposite sign by internal convention
                ps_implicit_env%v_D(indx1 + i - 1) = -1.0_dp*ps_implicit_env%contacts(j)%dirichlet_bc%v_D
                ps_implicit_env%osc_frac(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%osc_frac
@@ -1481,7 +1455,6 @@ CONTAINS
 
       CASE (PERIODIC_BC, NEUMANN_BC)
 
-         ALLOCATE (ps_implicit_env%idx_1dto3d(1))
          ALLOCATE (ps_implicit_env%Bt(1, 1))
          ALLOCATE (ps_implicit_env%QS(1, 1))
          ALLOCATE (ps_implicit_env%Rinv(1, 1))
@@ -1490,7 +1463,6 @@ CONTAINS
          ALLOCATE (ps_implicit_env%frequency(1))
          ALLOCATE (ps_implicit_env%phase(1))
 
-         ps_implicit_env%idx_1dto3d = 1
          ps_implicit_env%Bt = 0.0_dp
          ps_implicit_env%QS = 0.0_dp
          ps_implicit_env%Rinv = 0.0_dp
@@ -2524,45 +2496,6 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE ps_implicit_print_convergence_msg
-
-! **************************************************************************************************
-!> \brief  converts a 1D array to a 3D array (contiguous layout)
-!> \param idx_1dto3d mapping of indices
-!> \param arr1d input 1D array
-!> \param arr3d input 3D array
-! **************************************************************************************************
-   SUBROUTINE convert_1dto3d(idx_1dto3d, arr1d, arr3d)
-
-      INTEGER, DIMENSION(:), INTENT(IN)                  :: idx_1dto3d
-      REAL(dp), DIMENSION(:), INTENT(IN)                 :: arr1d
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :, :), &
-         INTENT(INOUT)                                   :: arr3d
-
-      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'convert_1dto3d'
-
-      INTEGER                                            :: handle, i, j, k, l, lb1, lb2, lb3, &
-                                                            npts1, npts2, npts3, ub1, ub2, ub3
-
-      CALL timeset(routineN, handle)
-
-      lb1 = LBOUND(arr3d, 1); ub1 = UBOUND(arr3d, 1)
-      lb2 = LBOUND(arr3d, 2); ub2 = UBOUND(arr3d, 2)
-      lb3 = LBOUND(arr3d, 3); ub3 = UBOUND(arr3d, 3)
-
-      npts1 = ub1 - lb1 + 1
-      npts2 = ub2 - lb2 + 1
-      npts3 = ub3 - lb3 + 1
-
-      DO l = 1, SIZE(idx_1dto3d)
-         k = ((idx_1dto3d(l) - 1)/(npts1*npts2)) + lb3
-         j = ((idx_1dto3d(l) - 1) - (k - lb3)*npts1*npts2)/npts1 + lb2
-         i = idx_1dto3d(l) - ((j - lb2)*npts1 + (k - lb3)*npts1*npts2) + lb1 - 1
-         arr3d(i, j, k) = arr1d(l)
-      END DO
-
-      CALL timestop(handle)
-
-   END SUBROUTINE convert_1dto3d
 
 ! **************************************************************************************************
 !> \brief Returns the voltage of a tile. In case an alternating field is used, the oltage is a function of time
