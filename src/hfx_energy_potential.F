@@ -36,6 +36,7 @@ MODULE hfx_energy_potential
                                               cp_print_key_finished_output,&
                                               cp_print_key_should_output,&
                                               cp_print_key_unit_nr
+   USE four_center_integral_interface,  ONLY: four_center_stage_max_elems
    USE four_center_integral_methods,    ONLY: coulomb4
    USE hfx_communication,               ONLY: distribute_ks_matrix,&
                                               get_atomic_block_maps,&
@@ -173,9 +174,10 @@ CONTAINS
                  jkind, jset, katom
       INTEGER :: katom_block, katom_end, katom_set, katom_start, kind_kind_idx, kkind, kset, &
                  l_max, latom, latom_block, latom_end, latom_set, latom_start, lkind, lset, ma, max_am, &
-                 max_pgf, max_set, mb, my_bin_id, my_bin_size, my_nspins, my_thread_id, n_threads, natom, &
-                 nbits, ncos_max, nints, nkimages, nkind, nla, nneighbors, nseta, nsetb, nsgf_max, &
-                 pa, shared_dev, shm_task_counter, shm_total_bins, swap_id, tmp_i4
+                 max_nl_stage, max_pgf, max_set, mb, my_bin_id, my_bin_size, my_nspins, &
+                 my_thread_id, n_threads, natom, nbits, ncos_max, nints, nkimages, nkind, nla, &
+                 nneighbors, nseta, nsetb, nsgf_max, pa, shared_dev, shm_task_counter, shm_total_bins, &
+                 swap_id, tmp_i4
       INTEGER(int_8) :: atom_block, counter, estimate_to_store_int, max_val_memory, &
                         mb_size_buffers, mb_size_f, mb_size_p, mem_compression_counter, &
                         mem_compression_counter_disk, mem_eris, mem_eris_disk, mem_max_val, memsize_after, &
@@ -184,8 +186,8 @@ CONTAINS
                         shm_mem_compression_counter, shm_neris_disk, shm_neris_incore, shm_neris_onthefly, &
                         shm_neris_total, shm_nprim_ints, shm_stor_count_int_disk, shm_stor_count_max_val, &
                         shm_storage_counter_integrals, stor_count_int_disk
-      INTEGER(int_8) :: stor_count_max_val, storage_counter_integrals, subtr_size_mb, tmp_block, &
-                        tmp_i8(8)
+      INTEGER(int_8) :: stage_work_elems, stor_count_max_val, storage_counter_integrals, &
+                        subtr_size_mb, tmp_block, tmp_i8(8)
       INTEGER(int_8), ALLOCATABLE, DIMENSION(:)          :: tmp_task_list_cost
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: first_set_of_atom, kind_of, &
                                                             last_sgf_global, nimages, tmp_index
@@ -197,7 +199,7 @@ CONTAINS
       INTEGER, DIMENSION(:, :, :), POINTER               :: cell_to_index
       INTEGER, DIMENSION(:, :, :, :), POINTER            :: shm_set_offset
       INTEGER, SAVE                                      :: shm_number_of_p_entries
-      LOGICAL :: bins_left, buffer_overflow, cp2k_was_compiled_with_cuda_offload, &
+      LOGICAL :: bins_left, buffer_overflow, can_stage, cp2k_was_compiled_with_cuda_offload, &
                  cp2k_was_compiled_with_libGint, cp2k_was_compiled_with_libint, do_disk_storage, &
                  do_dynamic_load_balancing, do_it, do_kpoints, do_p_screening, do_periodic, &
                  do_print_load_balance_info, is_anti_symmetric, ks_fully_occ, my_geo_change, screened, &
@@ -417,7 +419,8 @@ CONTAINS
 !$OMP         ene_x_bb_diag,act_atomic_block_offset,act_set_offset,j,handle_dist_ks,tmp_i8,tmp_i4,dft_control,&
 !$OMP         nkimages,img,bin,eps_scaling_str,eps_schwarz_min_str, &
 !$OMP         i,inla,nla,gcc,first_set_of_atom,max_abs_delta_KS, screened, &
-!$OMP         iatom_set,jatom_set,katom_set,latom_set,use_only_alpha_spin)
+!$OMP         iatom_set,jatom_set,katom_set,latom_set,use_only_alpha_spin, &
+!$OMP         max_nl_stage,can_stage,stage_work_elems)
 
       ln_10 = LOG(10.0_dp)
       i_thread = 0
@@ -607,8 +610,29 @@ CONTAINS
             subtr_size_mb = subtr_size_mb + memory_parameter%size_p_screen
          END IF
       END IF
+      ! Reserve per-thread staged contraction workspace when staging is reachable.
+      stage_work_elems = 0_int_8
+      IF (use_libint .AND. max_pgf >= 2) THEN
+         max_nl_stage = 0
+         DO ikind = 1, nkind
+            max_nl_stage = MAX(max_nl_stage, MAXVAL(basis_parameter(ikind)%nsgfl))
+         END DO
+         can_stage = (max_nl_stage >= 3) .OR. (max_am >= 2 .AND. max_nl_stage >= 2)
+         IF (can_stage) THEN
+            ! Guard against int_8 overflow in nsgf_max**4 for extreme shell sets.
+            IF (INT(nsgf_max, int_8) > 1000_int_8) THEN
+               stage_work_elems = INT(four_center_stage_max_elems, int_8)
+            ELSE
+               stage_work_elems = MIN(INT(four_center_stage_max_elems, int_8), &
+                                      (INT(nsgf_max, int_8)**4)/3_int_8)
+            END IF
+         END IF
+      END IF
+
       ! ** primitive buffer (not shared by the threads)
       subtr_size_mb = subtr_size_mb + nsgf_max**4*n_threads
+      ! ** staged contraction buffer (not shared by the threads)
+      subtr_size_mb = subtr_size_mb + stage_work_elems*INT(n_threads, int_8)
       ! ** density + fock buffers
       subtr_size_mb = subtr_size_mb + 8_int_8*nsgf_max**2*n_threads
       ! ** screening functions (shared)
@@ -1903,6 +1927,8 @@ CONTAINS
       END IF
       !! size of primitive_integrals(not shared)
       mb_size_buffers = INT(nsgf_max, int_8)**4*n_threads
+      !! staged contraction buffer (not shared)
+      mb_size_buffers = mb_size_buffers + stage_work_elems*INT(n_threads, int_8)
       !! fock density buffers (not shared)
       mb_size_buffers = mb_size_buffers + INT(nsgf_max, int_8)**2*n_threads
       subtr_size_mb = subtr_size_mb + 8_int_8*nsgf_max**2*n_threads

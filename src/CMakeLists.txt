@@ -519,6 +519,7 @@ list(
   "wannier90_projections_unittest"
   "cell_types_unittest"
   "hfx_pair_list_methods_unittest"
+  "hfx_contraction_methods_unittest"
   "graph"
   "dumpdcd"
   "xyz2dcd"
@@ -579,6 +580,8 @@ add_executable(qs_ot_complex_ref_unittest qs_ot_complex_ref_unittest.F)
 add_executable(wannier90_projections_unittest wannier90_projections_unittest.F)
 add_executable(cell_types_unittest subsys/cell_types_unittest.F)
 add_executable(hfx_pair_list_methods_unittest hfx_pair_list_methods_unittest.F)
+add_executable(hfx_contraction_methods_unittest
+               hfxbase/hfx_contraction_methods_unittest.F)
 add_executable(cell_opt_utils_unittest motion/cell_opt_utils_unittest.F)
 add_executable(tric_unittest motion/tric_unittest.F)
 add_executable(graph metadyn_tools/graph.F)
