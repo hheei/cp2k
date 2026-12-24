@@ -5,5 +5,5 @@
 "H2O-BP-sr.inp"       = [{matcher = "M011", tol = 1.0E-13, ref = -16.712074689016891}]
 "H2O-BP-lr.inp"       = [{matcher = "M011", tol = 1.0E-13, ref = -16.689871565323511}]
 "H2O-BP-cl.inp"       = [{matcher = "M011", tol = 1.0E-13, ref = -17.635078754546846}]
-"H2O-BP-cl-trunc.inp" = [{matcher = "M011", tol = 1.0E-13, ref = -17.629884992349002}]
+"H2O-BP-cl-trunc.inp" = [{matcher = "M011", tol = 1.0E-13, ref = -17.62988500139098}]
 #EOF

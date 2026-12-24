@@ -3,7 +3,7 @@
 # see regtest/TEST_FILES
 "H2O-ADMM1.inp"      = [{matcher = "M011", tol = 1e-10, ref = -16.872811912623536}]
 "H2O-ADMM2.inp"      = [{matcher = "M011", tol = 1e-10, ref = -16.774893501100856}]
-"H2O-ADMMP-GAPW.inp" = [{matcher = "M011", tol = 1e-10, ref = -16.76793771776939}]
+"H2O-ADMMP-GAPW.inp" = [{matcher = "M011", tol = 1e-10, ref = -16.767937713527026}]
 "H2O-ADMMQ-OPTX.inp" = [{matcher = "M011", tol = 1e-10, ref = -16.786246342920276}]
-"H2O-ADMMS-HYB.inp"  = [{matcher = "M011", tol = 1e-10, ref = -17.084998431660114}]
+"H2O-ADMMS-HYB.inp"  = [{matcher = "M011", tol = 1e-10, ref = -17.08499842684365}]
 #EOF

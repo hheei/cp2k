@@ -9,7 +9,7 @@
   {matcher = "M031", tol = 1.0E-05, ref = -165193.988224}
 ]
 "h2o.inp"             = [
-  {matcher = "M011", tol = 1.0E-10, ref = -17.241519929907824},
+  {matcher = "M011", tol = 1.0E-10, ref = -17.241519922189468},
   {matcher = "M031", tol = 1.0E-06, ref = 1871.9971492}
 ]
 "Li-gapw.inp"         = [

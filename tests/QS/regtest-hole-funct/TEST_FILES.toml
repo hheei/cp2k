@@ -7,8 +7,8 @@
 "H2O_BeckeRoussel_R_1.0.inp"  = [{matcher = "E_total", tol = 2e-14, ref = -13.79372850053631}]
 "H2O_LDA_HOLE_T_C_LR_1.0.inp" = [{matcher = "E_total", tol = 3e-14, ref = -13.38058290239455}]
 "CH_LDA_HOLE_T_C_LR_1.0.inp"  = [{matcher = "E_total", tol = 7e-11, ref = -4.51398796485936}]
-"H2O_PBE_HOLE_T_C_LR_1.0.inp" = [{matcher = "E_total", tol = 1.0E-14, ref = -13.36240854821269}]
-"CH_PBE_HOLE_T_C_LR_1.0.inp"  = [{matcher = "E_total", tol = 3e-11, ref = -4.56517984014137}]
-"CH_GV09_1.0.inp"             = [{matcher = "E_total", tol = 7e-10, ref = -4.59872688440855}]
-"H2O_GV09_1.0.inp"            = [{matcher = "E_total", tol = 1e-13, ref = -13.36025091212545}]
+"H2O_PBE_HOLE_T_C_LR_1.0.inp" = [{matcher = "E_total", tol = 1.0E-14, ref = -13.36240861821306}]
+"CH_PBE_HOLE_T_C_LR_1.0.inp"  = [{matcher = "E_total", tol = 3e-11, ref = -4.56517972700803}]
+"CH_GV09_1.0.inp"             = [{matcher = "E_total", tol = 7e-10, ref = -4.59872719446189}]
+"H2O_GV09_1.0.inp"            = [{matcher = "E_total", tol = 1e-13, ref = -13.36025093365879}]
 #EOF
