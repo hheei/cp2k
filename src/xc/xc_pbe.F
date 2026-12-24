@@ -25,7 +25,8 @@ MODULE xc_pbe
                                               cite_reference
    USE input_section_types,             ONLY: section_vals_type,&
                                               section_vals_val_get
-   USE kinds,                           ONLY: dp
+   USE kinds,                           ONLY: dp,&
+                                              int_8
    USE mathconstants,                   ONLY: pi
    USE xc_derivative_desc,              ONLY: deriv_norm_drho,&
                                               deriv_norm_drhoa,&
@@ -54,6 +55,20 @@ MODULE xc_pbe
                                         c = 0.2533_dp, d = 0.349_dp
 
    INTEGER, PARAMETER, PRIVATE :: pbe_blk_size = 128
+   INTEGER(KIND=int_8), PARAMETER, PRIVATE :: pbe_cbrt_magic = INT(Z'2A9F84A372B80000', int_8), &
+                                              pbe_mant_mask = INT(Z'000FFFFFFFFFFFFF', int_8), &
+                                              pbe_sqrt_half = INT(Z'3FE6A09E667F3BCD', int_8), &
+                                              pbe_sqrt2_off = INT(Z'00095F619980C433', int_8), &
+                                              pbe_fp_magic_b = INT(Z'4330000000000000', int_8), &
+                                              pbe_exp_round_b = INT(Z'4338000000000000', int_8)
+   REAL(KIND=dp), PARAMETER, PRIVATE :: pbe_fast_rmin = 1.0e-30_dp, &
+                                        pbe_fast_rmax = 1.0e30_dp, &
+                                        pbe_fast_ndmax = 1.0e15_dp, &
+                                        pbe_fp_bias_magic = 4503599627370496.0_dp + 1023.0_dp, &
+                                        pbe_exp_round = 1.5_dp*4503599627370496.0_dp, &
+                                        pbe_inv_ln2 = 1.44269504088896339_dp, &
+                                        pbe_ln2_hi = 6.93147180485539138e-01_dp, &
+                                        pbe_ln2_lo = 7.44061711001239685e-11_dp
    REAL(KIND=dp), PARAMETER, PRIVATE :: pbe_third = 1.0_dp/3.0_dp, &
                                         pbe_inv_pi = 1.0_dp/pi, &
                                         pbe_gamma = (1.0_dp - LOG(2.0_dp))/(pi*pi), &
@@ -109,6 +124,149 @@ CONTAINS
          CPABORT("Unsupported parametrization")
       END SELECT
    END SUBROUTINE pbe_get_params
+
+! **************************************************************************************************
+!> \brief Vectorizable cube root y(1:nact) = x(1:nact)**(1/3) for positive normal FP64 inputs
+!> \param nact number of active points in block
+!> \param x strictly positive input densities
+!> \param y cube roots of x
+!> \param fast_ok true when all elements lie in the guaranteed normal fast-path domain
+! **************************************************************************************************
+   SUBROUTINE pbe_vec_cbrt(nact, x, y, fast_ok)
+      INTEGER, INTENT(IN)                                :: nact
+      REAL(KIND=dp), DIMENSION(nact), INTENT(IN)         :: x
+      REAL(KIND=dp), DIMENSION(nact), INTENT(OUT)        :: y
+      LOGICAL, INTENT(IN)                                :: fast_ok
+
+      INTEGER                                            :: k
+      INTEGER(KIND=int_8)                                :: bits, gb
+      REAL(KIND=dp)                                      :: g, g3, xx
+
+      IF (.NOT. fast_ok) THEN
+         DO k = 1, nact
+            y(k) = x(k)**pbe_third
+         END DO
+         RETURN
+      END IF
+
+      DO k = 1, nact
+         xx = x(k)
+         bits = TRANSFER(xx, 0_int_8)
+         gb = SHIFTR(bits, 2) + SHIFTR(bits, 4)
+         gb = gb + SHIFTR(gb, 4)
+         gb = gb + SHIFTR(gb, 8)
+         gb = gb + SHIFTR(gb, 16)
+         gb = gb + SHIFTR(gb, 32)
+         g = TRANSFER(gb + pbe_cbrt_magic, 0.0_dp)
+         g3 = g*g*g
+         g = g*(g3 + 2.0_dp*xx)/(2.0_dp*g3 + xx)
+         g3 = g*g*g
+         g = g*(g3 + 2.0_dp*xx)/(2.0_dp*g3 + xx)
+         g3 = g*g*g
+         y(k) = g*(g3 + 2.0_dp*xx)/(2.0_dp*g3 + xx)
+      END DO
+   END SUBROUTINE pbe_vec_cbrt
+
+! **************************************************************************************************
+!> \brief Vectorizable log1p y(1:nact) = log(1 + u(1:nact)) for finite u >= 0
+!> \param nact number of active points in block
+!> \param u non-negative input arguments
+!> \param y log(1 + u)
+!> \param fast_ok true when all elements lie in the guaranteed normal fast-path domain
+! **************************************************************************************************
+   SUBROUTINE pbe_vec_log1p(nact, u, y, fast_ok)
+      INTEGER, INTENT(IN)                                :: nact
+      REAL(KIND=dp), DIMENSION(nact), INTENT(IN)         :: u
+      REAL(KIND=dp), DIMENSION(nact), INTENT(OUT)        :: y
+      LOGICAL, INTENT(IN)                                :: fast_ok
+
+      INTEGER                                            :: k
+      INTEGER(KIND=int_8)                                :: adj, eb, mask
+      REAL(KIND=dp)                                      :: ed, lden, lm, lnum, lpoly, ls, ls2, lw, &
+                                                            lw2, lw4, lx, uu
+
+      IF (.NOT. fast_ok) THEN
+         DO k = 1, nact
+            y(k) = LOG(1.0_dp + u(k))
+         END DO
+         RETURN
+      END IF
+
+      DO k = 1, nact
+         uu = u(k)
+         lx = 1.0_dp + uu
+         adj = TRANSFER(lx, 0_int_8) + pbe_sqrt2_off
+         eb = SHIFTR(adj, 52)
+         ed = TRANSFER(IOR(eb, pbe_fp_magic_b), 0.0_dp) - pbe_fp_bias_magic
+         lm = TRANSFER(IAND(adj, pbe_mant_mask) + pbe_sqrt_half, 0.0_dp)
+         mask = NOT(SHIFTA(IOR(eb - 1023_int_8, 1023_int_8 - eb), 63))
+         lnum = TRANSFER(IOR(IAND(TRANSFER(uu, 0_int_8), mask), &
+                             IAND(TRANSFER(lm - 1.0_dp, 0_int_8), NOT(mask))), 0.0_dp)
+         lden = TRANSFER(IOR(IAND(TRANSFER(2.0_dp + uu, 0_int_8), mask), &
+                             IAND(TRANSFER(lm + 1.0_dp, 0_int_8), NOT(mask))), 0.0_dp)
+         ls = lnum/lden
+         lw = ls*ls
+         lw2 = lw*lw
+         lw4 = lw2*lw2
+         lpoly = (0.333333333333333259_dp + 0.19999999999551148_dp*lw) + &
+                 lw2*(0.142857143127516462_dp + 0.111111055182857757_dp*lw) + &
+                 lw4*((0.0909145090015862356_dp + 0.0766560092188171838_dp*lw) + &
+                      0.0731176284758713740_dp*lw2)
+         ls2 = ls + ls
+         y(k) = ed*pbe_ln2_hi + (ed*pbe_ln2_lo + (ls2 + (ls2*lw)*lpoly))
+      END DO
+   END SUBROUTINE pbe_vec_log1p
+
+! **************************************************************************************************
+!> \brief Vectorizable exp(x) and expm1(x) for positive bounded FP64 inputs x in (0, 500)
+!> \param nact number of active points in block
+!> \param x positive input exponents
+!> \param ex_v exp(x)
+!> \param em1 exp(x) - 1
+!> \param fast_ok true when all elements lie in the guaranteed normal fast-path domain
+! **************************************************************************************************
+   SUBROUTINE pbe_vec_exp_expm1(nact, x, ex_v, em1, fast_ok)
+      INTEGER, INTENT(IN)                                :: nact
+      REAL(KIND=dp), DIMENSION(nact), INTENT(IN)         :: x
+      REAL(KIND=dp), DIMENSION(nact), INTENT(OUT)        :: ex_v, em1
+      LOGICAL, INTENT(IN)                                :: fast_ok
+
+      INTEGER                                            :: k
+      INTEGER(KIND=int_8)                                :: kp
+      REAL(KIND=dp)                                      :: efk, ep0, ep1, ep2, ep3, epm1, epm1_lo, &
+                                                            epw2, er, er2, er4, er8, etail, ez, xx
+
+      IF (.NOT. fast_ok) THEN
+         DO k = 1, nact
+            ex_v(k) = EXP(x(k))
+            em1(k) = ex_v(k) - 1.0_dp
+         END DO
+         RETURN
+      END IF
+
+      DO k = 1, nact
+         xx = x(k)
+         ez = xx*pbe_inv_ln2 + pbe_exp_round
+         efk = ez - pbe_exp_round
+         er = (xx - efk*pbe_ln2_hi) - efk*pbe_ln2_lo
+         er2 = er*er
+         er4 = er2*er2
+         er8 = er4*er4
+         ep0 = 0.5_dp + er*(1.0_dp/6.0_dp)
+         ep1 = (1.0_dp/24.0_dp + er*(1.0_dp/120.0_dp)) + &
+               er2*(1.0_dp/720.0_dp + er*(1.0_dp/5040.0_dp))
+         ep2 = (1.0_dp/40320.0_dp + er*(1.0_dp/362880.0_dp)) + &
+               er2*(1.0_dp/3628800.0_dp + er*(1.0_dp/39916800.0_dp))
+         ep3 = 1.0_dp/479001600.0_dp + er*(1.0_dp/6227020800.0_dp)
+         etail = er2*ep0 + er4*ep1 + er8*(ep2 + er4*ep3)
+         epm1 = er + etail
+         epm1_lo = (er - epm1) + etail
+         kp = TRANSFER(ez, 0_int_8) - (pbe_exp_round_b - 1023_int_8)
+         epw2 = TRANSFER(SHIFTL(kp, 52), 0.0_dp)
+         ex_v(k) = (1.0_dp + epm1)*epw2
+         em1(k) = (epw2*epm1 + (epw2 - 1.0_dp)) + epw2*epm1_lo
+      END DO
+   END SUBROUTINE pbe_vec_exp_expm1
 
 ! **************************************************************************************************
 !> \brief return various information on the functional
@@ -476,11 +634,13 @@ CONTAINS
 
       INTEGER                                            :: i2, ib, ii, k, nact
       INTEGER, DIMENSION(pbe_blk_size)                   :: idx
-      LOGICAL                                            :: do_ec, do_ex
-      REAL(KIND=dp) :: a_var, beta_ov_g, ec0, ec_gga, em1, ex_u, ex_v, fx, gp, inv_dx, inv_gp, &
-         inv_o, inv_r, inv_r13, kf, ks, lg, mu_ov_k, r, r13, rho_cut, rs, rs_32, rs_h, rs_sq, s2, &
-         s_val, t2, t_lin, t_val, u_pw, x_exp, y, y_yy
-      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, nd_b, r13_b, r_b
+      LOGICAL                                            :: do_ec, do_ex, fast_ok
+      REAL(KIND=dp)                                      :: a_var, beta_ov_g, ec0, em1, ex_u, ex_v, &
+                                                            fx, gp, inv_dx, inv_o, inv_r, kf, ks, &
+                                                            mu_ov_k, r, rho_cut, rs, rs_h, s2, &
+                                                            s_val, t2, t_val, y, y_yy
+      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, em1_b, ex_b, lg_b, nd_b, r13_b, &
+                                                            r_b, rs_b, u_b, x_b
 
       rho_cut = MAX(epsilon_rho, 0.0_dp)
       do_ex = (ABS(scale_ex) > 0.0_dp)
@@ -492,6 +652,7 @@ CONTAINS
       DO ib = 1, npoints, pbe_blk_size
          i2 = MIN(ib + pbe_blk_size - 1, npoints)
          nact = 0
+         fast_ok = .TRUE.
          DO ii = ib, i2
             r = rho(ii)
             IF (r > rho_cut) THEN
@@ -499,12 +660,14 @@ CONTAINS
                idx(nact) = ii
                r_b(nact) = r
                nd_b(nact) = norm_drho(ii)
+               fast_ok = fast_ok .AND. (r >= pbe_fast_rmin) .AND. (r <= pbe_fast_rmax) .AND. &
+                         (ABS(nd_b(nact)) <= pbe_fast_ndmax)
             END IF
          END DO
          IF (nact == 0) CYCLE
 
+         CALL pbe_vec_cbrt(nact, r_b, r13_b, fast_ok)
          DO k = 1, nact
-            r13_b(k) = r_b(k)**pbe_third
             de0(k) = 0.0_dp
          END DO
 
@@ -523,35 +686,36 @@ CONTAINS
 
          IF (do_ec) THEN
             DO k = 1, nact
-               r = r_b(k)
-               r13 = r13_b(k)
-               inv_r = 1.0_dp/r
-               inv_r13 = 1.0_dp/r13
-               rs = pbe_c_rs*inv_r13
+               rs = pbe_c_rs/r13_b(k)
+               rs_b(k) = rs
                rs_h = SQRT(rs)
-               rs_32 = rs_h*rs
-               rs_sq = rs*rs
-
-               gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*rs_32 + pw92_b4_1*rs_sq
-               inv_gp = 1.0_dp/gp
-               u_pw = pw92_inv_2A1*inv_gp
-               lg = LOG(1.0_dp + u_pw)
-               t_lin = 1.0_dp + pw92_a1_1*rs
-               ec0 = (-2.0_dp*pw92_A1)*t_lin*lg
-
-               kf = pbe_c_kf*r13
+               gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*(rs_h*rs) + pw92_b4_1*(rs*rs)
+               u_b(k) = pw92_inv_2A1/gp
+            END DO
+            CALL pbe_vec_log1p(nact, u_b, lg_b, fast_ok)
+            DO k = 1, nact
+               ec0 = (-2.0_dp*pw92_A1)*(1.0_dp + pw92_a1_1*rs_b(k))*lg_b(k)
+               x_b(k) = -ec0*pbe_inv_gamma
+            END DO
+            CALL pbe_vec_exp_expm1(nact, x_b, ex_b, em1_b, fast_ok)
+            DO k = 1, nact
+               r = r_b(k)
+               inv_r = 1.0_dp/r
+               kf = pbe_c_kf*r13_b(k)
                ks = 2.0_dp*SQRT(kf*pbe_inv_pi)
                t_val = nd_b(k)*(0.5_dp*(inv_r/ks))
                t2 = t_val*t_val
-               x_exp = -ec0*pbe_inv_gamma
-               ex_v = EXP(x_exp)
-               em1 = ex_v - 1.0_dp
+               ex_v = ex_b(k)
+               em1 = em1_b(k)
                a_var = beta_ov_g/em1
                y = a_var*t2
                y_yy = y + y*y
                inv_o = 1.0_dp/(1.0_dp + ex_v*y_yy)
-               ec_gga = -pbe_gamma*LOG(1.0_dp + em1*inv_o)
-               de0(k) = de0(k) + scale_ec*(r*ec_gga)
+               u_b(k) = em1*inv_o
+            END DO
+            CALL pbe_vec_log1p(nact, u_b, lg_b, fast_ok)
+            DO k = 1, nact
+               de0(k) = de0(k) + scale_ec*(r_b(k)*(-pbe_gamma*lg_b(k)))
             END DO
          END IF
 
@@ -588,12 +752,14 @@ CONTAINS
 
       INTEGER                                            :: i2, ib, ii, k, nact
       INTEGER, DIMENSION(pbe_blk_size)                   :: idx
-      LOGICAL                                            :: do_ec, do_ex
+      LOGICAL                                            :: do_ec, do_ex, fast_ok
       REAL(KIND=dp) :: a_var, beta_ov_g, dec0_drs, dec_decu, dfx_ds, dgp, dh_dt, ec0, ec0_rho, &
          ec_gga, ec_gga_rho, em1, ex_u, ex_v, fx, gp, inv_dx, inv_gp, inv_o, inv_q, inv_r, &
-         inv_r13, inv_rsh, kf, ks, lg, mu_ov_k, one_p_2y_ov_o, r, r13, r_ex, rho_cut, rs, rs_32, &
-         rs_h, rs_rho, rs_sq, s2, s_nd, s_val, t2, t_lin, t_nd, t_rho, t_val, u_pw, x_exp, y, y_yy
-      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, dend, der, nd_b, r13_b, r_b
+         inv_rsh, kf, ks, lg, mu_ov_k, one_p_2y_ov_o, r, r_ex, rho_cut, rs, rs_h, rs_rho, s2, &
+         s_nd, s_val, t2, t_lin, t_nd, t_rho, t_val, u_pw, y, y_yy
+      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, dec0_b, dend, der, ec0_b, em1_b, &
+                                                            ex_b, inv_gp_b, lg_b, nd_b, r13_b, &
+                                                            r_b, rs_b, rs_h_b, u_b, x_b
 
       rho_cut = MAX(epsilon_rho, 0.0_dp)
       do_ex = (ABS(scale_ex) > 0.0_dp)
@@ -605,6 +771,7 @@ CONTAINS
       DO ib = 1, npoints, pbe_blk_size
          i2 = MIN(ib + pbe_blk_size - 1, npoints)
          nact = 0
+         fast_ok = .TRUE.
          DO ii = ib, i2
             r = rho(ii)
             IF (r > rho_cut) THEN
@@ -612,12 +779,14 @@ CONTAINS
                idx(nact) = ii
                r_b(nact) = r
                nd_b(nact) = norm_drho(ii)
+               fast_ok = fast_ok .AND. (r >= pbe_fast_rmin) .AND. (r <= pbe_fast_rmax) .AND. &
+                         (ABS(nd_b(nact)) <= pbe_fast_ndmax)
             END IF
          END DO
          IF (nact == 0) CYCLE
 
+         CALL pbe_vec_cbrt(nact, r_b, r13_b, fast_ok)
          DO k = 1, nact
-            r13_b(k) = r_b(k)**pbe_third
             de0(k) = 0.0_dp
             der(k) = 0.0_dp
             dend(k) = 0.0_dp
@@ -643,53 +812,66 @@ CONTAINS
 
          IF (do_ec) THEN
             DO k = 1, nact
-               r = r_b(k)
-               r13 = r13_b(k)
-               inv_r = 1.0_dp/r
-               inv_r13 = 1.0_dp/r13
-               rs = pbe_c_rs*inv_r13
+               rs = pbe_c_rs/r13_b(k)
                rs_h = SQRT(rs)
-               inv_rsh = 1.0_dp/rs_h
-               rs_32 = rs_h*rs
-               rs_sq = rs*rs
-
-               gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*rs_32 + pw92_b4_1*rs_sq
+               rs_b(k) = rs
+               rs_h_b(k) = rs_h
+               gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*(rs_h*rs) + pw92_b4_1*(rs*rs)
                inv_gp = 1.0_dp/gp
-               u_pw = pw92_inv_2A1*inv_gp
-               lg = LOG(1.0_dp + u_pw)
+               inv_gp_b(k) = inv_gp
+               u_b(k) = pw92_inv_2A1*inv_gp
+            END DO
+            CALL pbe_vec_log1p(nact, u_b, lg_b, fast_ok)
+            DO k = 1, nact
+               rs = rs_b(k)
+               rs_h = rs_h_b(k)
+               inv_rsh = 1.0_dp/rs_h
+               inv_gp = inv_gp_b(k)
+               u_pw = u_b(k)
+               lg = lg_b(k)
                t_lin = 1.0_dp + pw92_a1_1*rs
                ec0 = (-2.0_dp*pw92_A1)*t_lin*lg
                dgp = 0.5_dp*pw92_b1_1*inv_rsh + pw92_b2_1 + 1.5_dp*pw92_b3_1*rs_h + &
                      2.0_dp*pw92_b4_1*rs
                dec0_drs = ((t_lin*(inv_gp*inv_gp))*dgp)/(1.0_dp + u_pw) - &
                           (2.0_dp*pw92_A1*pw92_a1_1)*lg
-
-               kf = pbe_c_kf*r13
+               ec0_b(k) = ec0
+               dec0_b(k) = dec0_drs
+               x_b(k) = -ec0*pbe_inv_gamma
+            END DO
+            CALL pbe_vec_exp_expm1(nact, x_b, ex_b, em1_b, fast_ok)
+            DO k = 1, nact
+               r = r_b(k)
+               inv_r = 1.0_dp/r
+               kf = pbe_c_kf*r13_b(k)
                ks = 2.0_dp*SQRT(kf*pbe_inv_pi)
                t_nd = 0.5_dp*(inv_r/ks)
                t_val = nd_b(k)*t_nd
                t2 = t_val*t_val
-               x_exp = -ec0*pbe_inv_gamma
-               ex_v = EXP(x_exp)
-               em1 = ex_v - 1.0_dp
+               ex_v = ex_b(k)
+               em1 = em1_b(k)
                a_var = beta_ov_g/em1
                y = a_var*t2
                y_yy = y + y*y
                inv_q = 1.0_dp/(1.0_dp + y_yy)
                inv_o = 1.0_dp/(1.0_dp + ex_v*y_yy)
-               ec_gga = -pbe_gamma*LOG(1.0_dp + em1*inv_o)
-
+               u_b(k) = em1*inv_o
                one_p_2y_ov_o = (1.0_dp + 2.0_dp*y)*inv_o
                dec_decu = inv_o + (ex_v*(y*inv_q))*one_p_2y_ov_o
                dh_dt = (2.0_dp*beta)*((t_val*inv_q)*one_p_2y_ov_o)
-               rs_rho = (-pbe_third*rs)*inv_r
-               ec0_rho = dec0_drs*rs_rho
+               rs_rho = (-pbe_third*rs_b(k))*inv_r
+               ec0_rho = dec0_b(k)*rs_rho
                t_rho = ((-7.0_dp/6.0_dp)*t_val)*inv_r
                ec_gga_rho = dec_decu*ec0_rho + dh_dt*t_rho
-
-               de0(k) = de0(k) + scale_ec*(r*ec_gga)
-               der(k) = der(k) + scale_ec*(ec_gga + r*ec_gga_rho)
+               ec0_b(k) = ec_gga_rho
                dend(k) = dend(k) + scale_ec*(r*(dh_dt*t_nd))
+            END DO
+            CALL pbe_vec_log1p(nact, u_b, lg_b, fast_ok)
+            DO k = 1, nact
+               r = r_b(k)
+               ec_gga = -pbe_gamma*lg_b(k)
+               de0(k) = de0(k) + scale_ec*(r*ec_gga)
+               der(k) = der(k) + scale_ec*(ec_gga + r*ec0_b(k))
             END DO
          END IF
 
@@ -1821,14 +2003,14 @@ CONTAINS
 
       INTEGER                                            :: i2, ib, ii, k, nact
       INTEGER, DIMENSION(pbe_blk_size)                   :: idx
-      LOGICAL                                            :: do_ec, do_ex
+      LOGICAL                                            :: do_ec, do_ex, fast_ok
       REAL(KIND=dp) :: a2, a_var, ab, alc, b2, beta_ov_g, ca, cb, chi, chi2, chi4, d1, d2, ec0, &
-         ec1, ec_gga, ec_u, em1, ex_ua, ex_ub, ex_v, f_mid, f_spin, fxa, fxb, gamma_phi3, gp, &
-         inv_d1d2, inv_dxa, inv_dxb, inv_gp, inv_o, inv_phi, inv_r, inv_r13, kf, kf_a, kf_b, ks, &
-         lg, mu_ov_k, om_chi, om_chi4, op_chi, phi, phi3, r, r13, ra, rb, rs, rs_32, rs_h, rs_sq, &
-         sa, sa2, sb, sb2, t2, t_lin, t_val, u_pw, x_exp, y, y_yy
-      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, nd_b, nda_b, ndb_b, ra13_b, ra_b, &
-                                                            rb13_b, rb_b
+         ec1, ec_u, em1, ex_ua, ex_ub, ex_v, f_mid, f_spin, fxa, fxb, gp, inv_d1d2, inv_dxa, &
+         inv_dxb, inv_o, inv_phi, inv_r, inv_r13, kf, kf_a, kf_b, ks, mu_ov_k, om_chi, om_chi4, &
+         op_chi, phi, phi3, r, ra, rb, rs, rs_32, rs_h, rs_sq, sa, sa2, sb, sb2, t2, t_val, y, y_yy
+      REAL(KIND=dp), DIMENSION(pbe_blk_size) :: de0, em1_b, ex_b, lg1_b, lg2_b, lg3_b, nd_b, &
+         nda_b, ndb_b, phi3_b, phi_b, r13_b, r_b, ra13_b, ra_b, rb13_b, rb_b, rs_b, u1_b, u2_b, &
+         u3_b, x_b
 
       do_ex = (ABS(scale_ex) > 0.0_dp)
       do_ec = (ABS(scale_ec) > 0.0_dp)
@@ -1839,6 +2021,7 @@ CONTAINS
       DO ib = 1, npoints, pbe_blk_size
          i2 = MIN(ib + pbe_blk_size - 1, npoints)
          nact = 0
+         fast_ok = .TRUE.
          DO ii = ib, i2
             ra = MAX(rhoa(ii), 0.0_dp)
             rb = MAX(rhob(ii), 0.0_dp)
@@ -1847,16 +2030,19 @@ CONTAINS
                idx(nact) = ii
                ra_b(nact) = MAX(pbe_spin_floor, ra)
                rb_b(nact) = MAX(pbe_spin_floor, rb)
+               r_b(nact) = ra_b(nact) + rb_b(nact)
                nd_b(nact) = norm_drho(ii)
                nda_b(nact) = norm_drhoa(ii)
                ndb_b(nact) = norm_drhob(ii)
+               fast_ok = fast_ok .AND. (r_b(nact) <= pbe_fast_rmax) .AND. &
+                         (ABS(nd_b(nact)) <= pbe_fast_ndmax)
             END IF
          END DO
          IF (nact == 0) CYCLE
 
+         CALL pbe_vec_cbrt(nact, ra_b, ra13_b, fast_ok)
+         CALL pbe_vec_cbrt(nact, rb_b, rb13_b, fast_ok)
          DO k = 1, nact
-            ra13_b(k) = ra_b(k)**pbe_third
-            rb13_b(k) = rb_b(k)**pbe_third
             de0(k) = 0.0_dp
          END DO
 
@@ -1883,38 +2069,33 @@ CONTAINS
          END IF
 
          IF (do_ec) THEN
+            CALL pbe_vec_cbrt(nact, r_b, r13_b, fast_ok)
             DO k = 1, nact
-               ra = ra_b(k)
-               rb = rb_b(k)
-               r = ra + rb
-               inv_r = 1.0_dp/r
-               r13 = r**pbe_third
-               inv_r13 = 1.0_dp/r13
-               rs = pbe_c_rs*inv_r13
+               rs = pbe_c_rs/r13_b(k)
+               rs_b(k) = rs
                rs_h = SQRT(rs)
                rs_32 = rs_h*rs
                rs_sq = rs*rs
-
                gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*rs_32 + pw92_b4_1*rs_sq
-               inv_gp = 1.0_dp/gp
-               u_pw = pw92_inv_2A1*inv_gp
-               lg = LOG(1.0_dp + u_pw)
-               t_lin = 1.0_dp + pw92_a1_1*rs
-               ec0 = (-2.0_dp*pw92_A1)*t_lin*lg
-
+               u1_b(k) = pw92_inv_2A1/gp
                gp = pw92_b1_2*rs_h + pw92_b2_2*rs + pw92_b3_2*rs_32 + pw92_b4_2*rs_sq
-               inv_gp = 1.0_dp/gp
-               u_pw = pw92_inv_2A2*inv_gp
-               lg = LOG(1.0_dp + u_pw)
-               t_lin = 1.0_dp + pw92_a1_2*rs
-               ec1 = (-2.0_dp*pw92_A2)*t_lin*lg
-
+               u2_b(k) = pw92_inv_2A2/gp
                gp = pw92_b1_3*rs_h + pw92_b2_3*rs + pw92_b3_3*rs_32 + pw92_b4_3*rs_sq
-               inv_gp = 1.0_dp/gp
-               u_pw = pw92_inv_2A3*inv_gp
-               lg = LOG(1.0_dp + u_pw)
-               t_lin = 1.0_dp + pw92_a1_3*rs
-               alc = (2.0_dp*pw92_A3)*t_lin*lg
+               u3_b(k) = pw92_inv_2A3/gp
+            END DO
+            CALL pbe_vec_log1p(nact, u1_b, lg1_b, fast_ok)
+            CALL pbe_vec_log1p(nact, u2_b, lg2_b, fast_ok)
+            CALL pbe_vec_log1p(nact, u3_b, lg3_b, fast_ok)
+            DO k = 1, nact
+               ra = ra_b(k)
+               rb = rb_b(k)
+               r = r_b(k)
+               rs = rs_b(k)
+               inv_r = 1.0_dp/r
+               inv_r13 = 1.0_dp/r13_b(k)
+               ec0 = (-2.0_dp*pw92_A1)*(1.0_dp + pw92_a1_1*rs)*lg1_b(k)
+               ec1 = (-2.0_dp*pw92_A2)*(1.0_dp + pw92_a1_2*rs)*lg2_b(k)
+               alc = (2.0_dp*pw92_A3)*(1.0_dp + pw92_a1_3*rs)*lg3_b(k)
 
                chi = (ra - rb)*inv_r
                op_chi = (2.0_dp*ra)*inv_r
@@ -1936,21 +2117,30 @@ CONTAINS
 
                phi = 0.5_dp*(a2 + b2)
                phi3 = (phi*phi)*phi
-               inv_phi = 1.0_dp/phi
-               kf = pbe_c_kf*r13
+               phi_b(k) = phi
+               phi3_b(k) = phi3
+               x_b(k) = (-ec_u*pbe_inv_gamma)/phi3
+            END DO
+            CALL pbe_vec_exp_expm1(nact, x_b, ex_b, em1_b, fast_ok)
+            DO k = 1, nact
+               r = r_b(k)
+               inv_r = 1.0_dp/r
+               inv_phi = 1.0_dp/phi_b(k)
+               kf = pbe_c_kf*r13_b(k)
                ks = 2.0_dp*SQRT(kf*pbe_inv_pi)
                t_val = nd_b(k)*((0.5_dp*inv_phi)*(inv_r/ks))
                t2 = t_val*t_val
-               x_exp = (-ec_u*pbe_inv_gamma)/phi3
-               ex_v = EXP(x_exp)
-               em1 = ex_v - 1.0_dp
+               ex_v = ex_b(k)
+               em1 = em1_b(k)
                a_var = beta_ov_g/em1
                y = a_var*t2
                y_yy = y + y*y
                inv_o = 1.0_dp/(1.0_dp + ex_v*y_yy)
-               gamma_phi3 = pbe_gamma*phi3
-               ec_gga = -gamma_phi3*LOG(1.0_dp + em1*inv_o)
-               de0(k) = de0(k) + scale_ec*(r*ec_gga)
+               u1_b(k) = em1*inv_o
+            END DO
+            CALL pbe_vec_log1p(nact, u1_b, lg1_b, fast_ok)
+            DO k = 1, nact
+               de0(k) = de0(k) + scale_ec*(r_b(k)*((-pbe_gamma*phi3_b(k))*lg1_b(k)))
             END DO
          END IF
 
@@ -1995,20 +2185,21 @@ CONTAINS
 
       INTEGER                                            :: i2, ib, ii, k, nact
       INTEGER, DIMENSION(pbe_blk_size)                   :: idx
-      LOGICAL                                            :: do_ec, do_ex
+      LOGICAL                                            :: do_ec, do_ex, fast_ok
       REAL(KIND=dp) :: a2, a_var, ab, alc, b2, beta_ov_g, ca, cb, chi, chi2, chi3, chi4, d1, d12, &
          d2, d_ab, dalc, dchi_dra, dchi_drb, dec0, dec1, dec_dchi, dec_decu, dec_dphi, dec_dr, &
-         dec_dra, dec_drb, dec_drs, df_dchi, dfx_dsa, dfx_dsb, dgp, dh_dt, diff_ec, dphi_dchi, &
-         dphi_dra, dphi_drb, dt_dphi, ec0, ec1, ec_gga, ec_u, ecgga_dra, ecgga_drb, em1, ex_ua, &
-         ex_ub, ex_v, f_mid, f_spin, fxa, fxb, gamma_phi3, gp, inv_3ab, inv_all, inv_d1d2, &
-         inv_dxa, inv_dxb, inv_gp, inv_o, inv_phi, inv_q, inv_r, inv_r13, inv_r2, inv_rsh, kf, &
-         kf_a, kf_b, ks, lg, mu_ov_k, om_chi, om_chi4, one_p_2y_ov_o, op_chi, phi
-      REAL(KIND=dp) :: phi2, phi3, r, r13, r_exa, r_exb, ra, rb, rs, rs_32, rs_h, rs_rho, rs_sq, &
-         s_nda, s_ndb, sa, sa2, sb, sb2, t2, t_dr, t_dra, t_drb, t_lin, t_nd, t_val, three_ab, &
-         u_pw, x_exp, y, y_yy
-      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, dend, denda, dendb, dera, derb, &
-                                                            nd_b, nda_b, ndb_b, ra13_b, ra_b, &
-                                                            rb13_b, rb_b
+         dec_drs, df_dchi, dfx_dsa, dfx_dsb, dgp, dh_dt, diff_ec, dphi_dchi, dt_dphi, ec0, ec1, &
+         ec_gga, ec_u, ecgga_dra, ecgga_drb, em1, ex_ua, ex_ub, ex_v, f_mid, f_spin, fxa, fxb, gp, &
+         inv_3ab, inv_all, inv_d1d2, inv_dxa, inv_dxb, inv_gp, inv_o, inv_phi, inv_q, inv_r, &
+         inv_r13, inv_r2, inv_rsh, kf, kf_a, kf_b, ks, lg, mu_ov_k, om_chi, om_chi4, &
+         one_p_2y_ov_o, op_chi, phi, phi3, r, r_exa, r_exb, ra, rb, rs, rs_32, rs_h
+      REAL(KIND=dp) :: rs_rho, rs_sq, s_nda, s_ndb, sa, sa2, sb, sb2, t2, t_dr, t_lin, t_nd, &
+         t_val, three_ab, u_pw, y, y_yy
+      REAL(KIND=dp), DIMENSION(pbe_blk_size) :: de0, dec_decu_b, dec_dra_b, dec_drb_b, dend, &
+         denda, dendb, dera, derb, dh_dt_b, dphi_dra_b, dphi_drb_b, ec_u_b, em1_b, ex_b, &
+         inv_gp1_b, inv_gp2_b, inv_gp3_b, inv_phi_b, lg1_b, lg2_b, lg3_b, nd_b, nda_b, ndb_b, &
+         phi3_b, r13_b, r_b, ra13_b, ra_b, rb13_b, rb_b, rs_b, rs_h_b, t_dra_b, t_drb_b, u1_b, &
+         u2_b, u3_b, x_b
 
       do_ex = (ABS(scale_ex) > 0.0_dp)
       do_ec = (ABS(scale_ec) > 0.0_dp)
@@ -2019,6 +2210,7 @@ CONTAINS
       DO ib = 1, npoints, pbe_blk_size
          i2 = MIN(ib + pbe_blk_size - 1, npoints)
          nact = 0
+         fast_ok = .TRUE.
          DO ii = ib, i2
             ra = MAX(rhoa(ii), 0.0_dp)
             rb = MAX(rhob(ii), 0.0_dp)
@@ -2027,16 +2219,19 @@ CONTAINS
                idx(nact) = ii
                ra_b(nact) = MAX(pbe_spin_floor, ra)
                rb_b(nact) = MAX(pbe_spin_floor, rb)
+               r_b(nact) = ra_b(nact) + rb_b(nact)
                nd_b(nact) = norm_drho(ii)
                nda_b(nact) = norm_drhoa(ii)
                ndb_b(nact) = norm_drhob(ii)
+               fast_ok = fast_ok .AND. (r_b(nact) <= pbe_fast_rmax) .AND. &
+                         (ABS(nd_b(nact)) <= pbe_fast_ndmax)
             END IF
          END DO
          IF (nact == 0) CYCLE
 
+         CALL pbe_vec_cbrt(nact, ra_b, ra13_b, fast_ok)
+         CALL pbe_vec_cbrt(nact, rb_b, rb13_b, fast_ok)
          DO k = 1, nact
-            ra13_b(k) = ra_b(k)**pbe_third
-            rb13_b(k) = rb_b(k)**pbe_third
             de0(k) = 0.0_dp
             dera(k) = 0.0_dp
             derb(k) = 0.0_dp
@@ -2075,23 +2270,47 @@ CONTAINS
          END IF
 
          IF (do_ec) THEN
+            CALL pbe_vec_cbrt(nact, r_b, r13_b, fast_ok)
             DO k = 1, nact
-               ra = ra_b(k)
-               rb = rb_b(k)
-               r = ra + rb
-               inv_r = 1.0_dp/r
-               r13 = r**pbe_third
-               inv_r13 = 1.0_dp/r13
-               rs = pbe_c_rs*inv_r13
+               rs = pbe_c_rs/r13_b(k)
                rs_h = SQRT(rs)
-               inv_rsh = 1.0_dp/rs_h
+               rs_b(k) = rs
+               rs_h_b(k) = rs_h
                rs_32 = rs_h*rs
                rs_sq = rs*rs
 
                gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*rs_32 + pw92_b4_1*rs_sq
                inv_gp = 1.0_dp/gp
-               u_pw = pw92_inv_2A1*inv_gp
-               lg = LOG(1.0_dp + u_pw)
+               inv_gp1_b(k) = inv_gp
+               u1_b(k) = pw92_inv_2A1*inv_gp
+
+               gp = pw92_b1_2*rs_h + pw92_b2_2*rs + pw92_b3_2*rs_32 + pw92_b4_2*rs_sq
+               inv_gp = 1.0_dp/gp
+               inv_gp2_b(k) = inv_gp
+               u2_b(k) = pw92_inv_2A2*inv_gp
+
+               gp = pw92_b1_3*rs_h + pw92_b2_3*rs + pw92_b3_3*rs_32 + pw92_b4_3*rs_sq
+               inv_gp = 1.0_dp/gp
+               inv_gp3_b(k) = inv_gp
+               u3_b(k) = pw92_inv_2A3*inv_gp
+            END DO
+            CALL pbe_vec_log1p(nact, u1_b, lg1_b, fast_ok)
+            CALL pbe_vec_log1p(nact, u2_b, lg2_b, fast_ok)
+            CALL pbe_vec_log1p(nact, u3_b, lg3_b, fast_ok)
+
+            DO k = 1, nact
+               ra = ra_b(k)
+               rb = rb_b(k)
+               r = r_b(k)
+               rs = rs_b(k)
+               rs_h = rs_h_b(k)
+               inv_rsh = 1.0_dp/rs_h
+               inv_r = 1.0_dp/r
+               inv_r13 = 1.0_dp/r13_b(k)
+
+               inv_gp = inv_gp1_b(k)
+               u_pw = u1_b(k)
+               lg = lg1_b(k)
                t_lin = 1.0_dp + pw92_a1_1*rs
                ec0 = (-2.0_dp*pw92_A1)*t_lin*lg
                dgp = 0.5_dp*pw92_b1_1*inv_rsh + pw92_b2_1 + 1.5_dp*pw92_b3_1*rs_h + &
@@ -2099,10 +2318,9 @@ CONTAINS
                dec0 = ((t_lin*(inv_gp*inv_gp))*dgp)/(1.0_dp + u_pw) - &
                       (2.0_dp*pw92_A1*pw92_a1_1)*lg
 
-               gp = pw92_b1_2*rs_h + pw92_b2_2*rs + pw92_b3_2*rs_32 + pw92_b4_2*rs_sq
-               inv_gp = 1.0_dp/gp
-               u_pw = pw92_inv_2A2*inv_gp
-               lg = LOG(1.0_dp + u_pw)
+               inv_gp = inv_gp2_b(k)
+               u_pw = u2_b(k)
+               lg = lg2_b(k)
                t_lin = 1.0_dp + pw92_a1_2*rs
                ec1 = (-2.0_dp*pw92_A2)*t_lin*lg
                dgp = 0.5_dp*pw92_b1_2*inv_rsh + pw92_b2_2 + 1.5_dp*pw92_b3_2*rs_h + &
@@ -2110,10 +2328,9 @@ CONTAINS
                dec1 = ((t_lin*(inv_gp*inv_gp))*dgp)/(1.0_dp + u_pw) - &
                       (2.0_dp*pw92_A2*pw92_a1_2)*lg
 
-               gp = pw92_b1_3*rs_h + pw92_b2_3*rs + pw92_b3_3*rs_32 + pw92_b4_3*rs_sq
-               inv_gp = 1.0_dp/gp
-               u_pw = pw92_inv_2A3*inv_gp
-               lg = LOG(1.0_dp + u_pw)
+               inv_gp = inv_gp3_b(k)
+               u_pw = u3_b(k)
+               lg = lg3_b(k)
                t_lin = 1.0_dp + pw92_a1_3*rs
                alc = (2.0_dp*pw92_A3)*t_lin*lg
                dgp = 0.5_dp*pw92_b1_3*inv_rsh + pw92_b2_3 + 1.5_dp*pw92_b3_3*rs_h + &
@@ -2153,50 +2370,68 @@ CONTAINS
                           (alc*pbe_inv_fz20)*(df_dchi*om_chi4 - 4.0_dp*(f_spin*chi3))
 
                phi = 0.5_dp*(a2 + b2)
-               phi2 = phi*phi
-               phi3 = phi2*phi
+               phi3 = (phi*phi)*phi
                inv_phi = 1.0_dp/phi
-               kf = pbe_c_kf*r13
-               ks = 2.0_dp*SQRT(kf*pbe_inv_pi)
-               t_nd = (0.5_dp*inv_phi)*(inv_r/ks)
-               t_val = nd_b(k)*t_nd
-               t2 = t_val*t_val
-               x_exp = (-ec_u*pbe_inv_gamma)/phi3
-               ex_v = EXP(x_exp)
-               em1 = ex_v - 1.0_dp
-               a_var = beta_ov_g/em1
-               y = a_var*t2
-               y_yy = y + y*y
-               inv_q = 1.0_dp/(1.0_dp + y_yy)
-               inv_o = 1.0_dp/(1.0_dp + ex_v*y_yy)
-               one_p_2y_ov_o = (1.0_dp + 2.0_dp*y)*inv_o
-               dec_decu = inv_o + (ex_v*(y*inv_q))*one_p_2y_ov_o
-               dh_dt = (2.0_dp*beta*phi3)*((t_val*inv_q)*one_p_2y_ov_o)
-               gamma_phi3 = pbe_gamma*phi3
-               ec_gga = -gamma_phi3*LOG(1.0_dp + em1*inv_o)
-               dec_dphi = (3.0_dp*inv_phi)*(ec_gga - ec_u*dec_decu)
-
                inv_r2 = inv_r*inv_r
                dchi_dra = (2.0_dp*rb)*inv_r2
                dchi_drb = (-2.0_dp*ra)*inv_r2
                rs_rho = (-pbe_third*rs)*inv_r
                dec_dr = dec_drs*rs_rho
-               dec_dra = dec_dr + dec_dchi*dchi_dra
-               dec_drb = dec_dr + dec_dchi*dchi_drb
+               dec_dra_b(k) = dec_dr + dec_dchi*dchi_dra
+               dec_drb_b(k) = dec_dr + dec_dchi*dchi_drb
                dphi_dchi = (-d_ab)*inv_3ab
-               dphi_dra = dphi_dchi*dchi_dra
-               dphi_drb = dphi_dchi*dchi_drb
+               dphi_dra_b(k) = dphi_dchi*dchi_dra
+               dphi_drb_b(k) = dphi_dchi*dchi_drb
+               ec_u_b(k) = ec_u
+               phi3_b(k) = phi3
+               inv_phi_b(k) = inv_phi
+               x_b(k) = (-ec_u*pbe_inv_gamma)/phi3
+            END DO
+            CALL pbe_vec_exp_expm1(nact, x_b, ex_b, em1_b, fast_ok)
+
+            DO k = 1, nact
+               r = r_b(k)
+               inv_r = 1.0_dp/r
+               inv_phi = inv_phi_b(k)
+               phi3 = phi3_b(k)
+               kf = pbe_c_kf*r13_b(k)
+               ks = 2.0_dp*SQRT(kf*pbe_inv_pi)
+               t_nd = (0.5_dp*inv_phi)*(inv_r/ks)
+               t_val = nd_b(k)*t_nd
+               t2 = t_val*t_val
+               ex_v = ex_b(k)
+               em1 = em1_b(k)
+               a_var = beta_ov_g/em1
+               y = a_var*t2
+               y_yy = y + y*y
+               inv_q = 1.0_dp/(1.0_dp + y_yy)
+               inv_o = 1.0_dp/(1.0_dp + ex_v*y_yy)
+               u1_b(k) = em1*inv_o
+
+               one_p_2y_ov_o = (1.0_dp + 2.0_dp*y)*inv_o
+               dec_decu_b(k) = inv_o + (ex_v*(y*inv_q))*one_p_2y_ov_o
+               dh_dt = (2.0_dp*beta*phi3)*((t_val*inv_q)*one_p_2y_ov_o)
+               dh_dt_b(k) = dh_dt
                t_dr = ((-7.0_dp/6.0_dp)*t_val)*inv_r
                dt_dphi = -(t_val*inv_phi)
-               t_dra = t_dr + dt_dphi*dphi_dra
-               t_drb = t_dr + dt_dphi*dphi_drb
-               ecgga_dra = dec_decu*dec_dra + dec_dphi*dphi_dra + dh_dt*t_dra
-               ecgga_drb = dec_decu*dec_drb + dec_dphi*dphi_drb + dh_dt*t_drb
+               t_dra_b(k) = t_dr + dt_dphi*dphi_dra_b(k)
+               t_drb_b(k) = t_dr + dt_dphi*dphi_drb_b(k)
+               dend(k) = scale_ec*(r*(dh_dt*t_nd))
+            END DO
+            CALL pbe_vec_log1p(nact, u1_b, lg1_b, fast_ok)
+
+            DO k = 1, nact
+               r = r_b(k)
+               ec_gga = (-pbe_gamma*phi3_b(k))*lg1_b(k)
+               dec_decu = dec_decu_b(k)
+               dec_dphi = (3.0_dp*inv_phi_b(k))*(ec_gga - ec_u_b(k)*dec_decu)
+               dh_dt = dh_dt_b(k)
+               ecgga_dra = dec_decu*dec_dra_b(k) + dec_dphi*dphi_dra_b(k) + dh_dt*t_dra_b(k)
+               ecgga_drb = dec_decu*dec_drb_b(k) + dec_dphi*dphi_drb_b(k) + dh_dt*t_drb_b(k)
 
                de0(k) = de0(k) + scale_ec*(r*ec_gga)
                dera(k) = dera(k) + scale_ec*(ec_gga + r*ecgga_dra)
                derb(k) = derb(k) + scale_ec*(ec_gga + r*ecgga_drb)
-               dend(k) = scale_ec*(r*(dh_dt*t_nd))
             END DO
          END IF
 
