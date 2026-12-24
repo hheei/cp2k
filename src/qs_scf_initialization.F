@@ -140,7 +140,8 @@ MODULE qs_scf_initialization
                                               wfi_extrapolate,&
                                               wfi_get_method_label,&
                                               wfi_update
-   USE scf_control_types,               ONLY: scf_control_type
+   USE scf_control_types,               ONLY: scf_control_type,&
+                                              uses_step
    USE xas_env_types,                   ONLY: xas_environment_type
    USE xas_restart,                     ONLY: xas_initialize_rho
 #include "./base/base_uses.f90"
@@ -880,6 +881,7 @@ CONTAINS
          IF (dft_control%restricted) THEN
             CPABORT("OT only for restricted (ROKS)")
          END IF
+         IF (uses_step(scf_control)) CALL check_step_settings(scf_control, dft_control, do_kpoints, has_unit_metric)
          SELECT CASE (scf_control%diagonalization%method)
          CASE (diag_block_krylov, diag_block_davidson)
             IF (.NOT. not_se_or_tb) THEN
@@ -993,6 +995,51 @@ CONTAINS
       END DO
 
    END SUBROUTINE qs_scf_ensure_diagonalization
+
+! **************************************************************************************************
+!> \brief Stop if the state-targeted energy projection (MOM_TYPE STEP) cannot be used. It fills the
+!>        lowest orbitals of a shifted matrix with fixed integer occupations, hence every method that
+!>        solves another eigenproblem or sets the occupation numbers would silently lose the state.
+!> \param scf_control SCF settings
+!> \param dft_control DFT settings
+!> \param do_kpoints whether the calculation uses k-points
+!> \param has_unit_metric whether the basis is orthonormal
+! **************************************************************************************************
+   SUBROUTINE check_step_settings(scf_control, dft_control, do_kpoints, has_unit_metric)
+      TYPE(scf_control_type), INTENT(IN)                 :: scf_control
+      TYPE(dft_control_type), INTENT(IN)                 :: dft_control
+      LOGICAL, INTENT(IN)                                :: do_kpoints, has_unit_metric
+
+      IF (do_kpoints) THEN
+         CPABORT("MOM_TYPE STEP is not available with k-points")
+      END IF
+      IF (dft_control%roks) THEN
+         CPABORT("MOM_TYPE STEP is not available with ROKS")
+      END IF
+      IF (dft_control%do_xas_calculation) THEN
+         CPABORT("MOM_TYPE STEP is not available with XAS")
+      END IF
+      IF (scf_control%diagonalization%method /= diag_standard .OR. has_unit_metric) THEN
+         CPABORT("MOM_TYPE STEP requires ALGORITHM STANDARD and a non-orthogonal basis")
+      END IF
+      IF (scf_control%do_diag_sub) THEN
+         CPABORT("MOM_TYPE STEP is not available with DIAG_SUB_SCF")
+      END IF
+      IF (scf_control%diagonalization%update_method == diag_update_method_adiis) THEN
+         CPABORT("MOM_TYPE STEP is not available with UPDATE_METHOD ADIIS")
+      END IF
+      IF (scf_control%mixing_method /= direct_p_mix .OR. scf_control%max_diis < 2) THEN
+         CPABORT("MOM_TYPE STEP requires DIIS: METHOD DIRECT_P_MIXING and MAX_DIIS > 1")
+      END IF
+      IF (scf_control%level_shift /= 0.0_dp) THEN
+         CPABORT("MOM_TYPE STEP cannot be combined with SCF%LEVEL_SHIFT")
+      END IF
+      IF (dft_control%smear .OR. scf_control%smear%do_smear .OR. scf_control%gce%do_gce .OR. &
+          dft_control%hairy_probes .OR. dft_control%relax_multiplicity > 0.0_dp) THEN
+         CPABORT("MOM_TYPE STEP requires fixed integer occupation numbers")
+      END IF
+
+   END SUBROUTINE check_step_settings
 
 ! **************************************************************************************************
 !> \brief performs those initialisations that need to be done only once

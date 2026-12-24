@@ -78,7 +78,7 @@ MODULE bibliography
                             Bates2013, Andermatt2016, Zhu2016, Schuett2016, Lu2004, &
                             Becke1988b, Migliore2009, Mavros2015, Holmberg2017, Marek2014, &
                             Stoychev2016, Futera2017, Bailey2006, Papior2017, Lehtola2018, &
-                            Brieuc2016, Barca2018, Scheiber2018, Huang2011, Heaton_Burgess2007, &
+                            Brieuc2016, Barca2018, CarterFenk2020, Scheiber2018, Huang2011, Heaton_Burgess2007, &
                             Schuett2018, Holmberg2018, Togo2018, Staub2019, Grimme2013, Grimme2016, &
                             Grimme2017, Asgeirsson2017, Bannwarth2019, Katbashev2025, Kondov2007, Clabaut2020, &
                             Clabaut2021, Ren2011, Ren2013, Cohen2000, Rogers2002, Filippetti2000, &
@@ -1452,6 +1452,13 @@ CONTAINS
                          title="Simple models for difficult electronic excitations", &
                          source="J. Chem. Theory Comput.", volume="14", pages="1501-1509", &
                          year=2018, doi="10.1021/acs.jctc.7b00994")
+
+      CALL add_reference(key=CarterFenk2020, &
+                         authors=s2a("K. Carter-Fenk", "J. M. Herbert"), &
+                         title="State-Targeted Energy Projection: A Simple and Robust Approach to "// &
+                         "Orbital Relaxation of Non-Aufbau Self-Consistent Field Solutions", &
+                         source="J. Chem. Theory Comput.", volume="16", pages="5067-5082", &
+                         year=2020, doi="10.1021/acs.jctc.0c00502")
 
       CALL add_reference(key=Schonherr2014, &
                          authors=s2a("M. Schonherr", "B. Slater", "J. Hutter", "J. VandeVondele"), &

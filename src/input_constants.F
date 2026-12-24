@@ -242,7 +242,8 @@ MODULE input_constants
 
    ! Type of the MOM method
    INTEGER, PARAMETER, PUBLIC               :: momtype_mom = 0, &
-                                               momtype_imom = 1
+                                               momtype_imom = 1, &
+                                               momtype_step = 2
 
    INTEGER, PARAMETER, PUBLIC               :: almo_frz_none = 0, &
                                                almo_frz_isolated = 1, &

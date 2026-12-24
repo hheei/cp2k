@@ -217,6 +217,7 @@ CONTAINS
 !> \param s_matrix ...
 !> \param scf_section ...
 !> \param roks ...
+!> \param scale_errors normalize the error matrix, so that errors far below 1.0E-6 are not discarded
 !> \par History
 !>      - Creation (07.05.2001, Matthias Krack)
 !>      - Changed to BLACS matrix usage (08.06.2001, MK)
@@ -225,7 +226,7 @@ CONTAINS
 !> \author Matthias Krack
 ! **************************************************************************************************
    SUBROUTINE qs_diis_b_step(diis_buffer, mo_array, kc, sc, delta, error_max, &
-                             diis_step, eps_diis, nmixing, s_matrix, scf_section, roks)
+                             diis_step, eps_diis, nmixing, s_matrix, scf_section, roks, scale_errors)
 
       TYPE(qs_diis_buffer_type), POINTER                 :: diis_buffer
       TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mo_array
@@ -239,7 +240,7 @@ CONTAINS
       TYPE(dbcsr_p_type), DIMENSION(:), OPTIONAL, &
          POINTER                                         :: s_matrix
       TYPE(section_vals_type), POINTER                   :: scf_section
-      LOGICAL, INTENT(IN), OPTIONAL                      :: roks
+      LOGICAL, INTENT(IN), OPTIONAL                      :: roks, scale_errors
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_diis_b_step'
       REAL(KIND=dp), PARAMETER :: eigenvalue_threshold = 1.0E-12_dp
@@ -446,6 +447,11 @@ CONTAINS
          ! Set up the linear DIIS equation system
 
          b(1:nb, 1:nb) = diis_buffer%b_matrix(1:nb, 1:nb)
+         IF (PRESENT(scale_errors)) THEN
+            ! The coefficients do not depend on this factor, but the eigenvalue threshold below is absolute.
+            tmp = MAXVAL([(b(jb, jb), jb=1, nb)])
+            IF (scale_errors .AND. tmp > 0.0_dp) b(1:nb, 1:nb) = b(1:nb, 1:nb)/tmp
+         END IF
 
          b(1:nb, nb1) = -1.0_dp
          b(nb1, 1:nb) = -1.0_dp

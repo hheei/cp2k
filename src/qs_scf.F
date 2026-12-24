@@ -255,7 +255,8 @@ MODULE qs_scf
    USE qs_wf_history_methods,           ONLY: wfi_purge_history,&
                                               wfi_update
    USE scf_control_types,               ONLY: has_fixed_ot_virtuals,&
-                                              scf_control_type
+                                              scf_control_type,&
+                                              uses_step
    USE smeagol_interface,               ONLY: run_smeagol_bulktrans,&
                                               run_smeagol_emtrans
    USE soc_total_energy,                ONLY: spinor_density_matrix_in_scf_step
@@ -934,7 +935,7 @@ CONTAINS
             ! is really the last SCF step
             IF (exit_inner_loop) THEN
 
-               IF (fixed_ot_virtuals) THEN
+               IF (fixed_ot_virtuals .OR. uses_step(scf_control)) THEN
                   ! Label the optimized states without mixing different occupations or changing the density.
                   IF (do_kpoints) THEN
                      CALL get_qs_env(qs_env, matrix_ks_kp=matrix_ks_kp, matrix_s_kp=matrix_s_kp)

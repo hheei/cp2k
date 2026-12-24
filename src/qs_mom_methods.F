@@ -10,6 +10,7 @@
 ! **************************************************************************************************
 MODULE qs_mom_methods
    USE bibliography,                    ONLY: Barca2018,&
+                                              CarterFenk2020,&
                                               Gilbert2008,&
                                               cite_reference
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
@@ -19,21 +20,25 @@ MODULE qs_mom_methods
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
                                               cp_fm_struct_release,&
                                               cp_fm_struct_type
-   USE cp_fm_types,                     ONLY: cp_fm_create,&
-                                              cp_fm_get_info,&
-                                              cp_fm_maxabsval,&
-                                              cp_fm_to_fm,&
-                                              cp_fm_type,&
-                                              cp_fm_vectorsnorm,&
-                                              cp_fm_vectorssum
+   USE cp_fm_types,                     ONLY: &
+        cp_fm_create, cp_fm_get_info, cp_fm_maxabsval, cp_fm_release, cp_fm_set_all, cp_fm_to_fm, &
+        cp_fm_type, cp_fm_vectorsnorm, cp_fm_vectorssum
+   USE cp_log_handling,                 ONLY: cp_get_default_logger,&
+                                              cp_logger_type
+   USE cp_output_handling,              ONLY: cp_print_key_finished_output,&
+                                              cp_print_key_unit_nr,&
+                                              medium_print_level
    USE input_constants,                 ONLY: momproj_norm,&
                                               momproj_sum,&
                                               momtype_imom,&
-                                              momtype_mom
+                                              momtype_mom,&
+                                              momtype_step
    USE input_section_types,             ONLY: section_vals_type
    USE kinds,                           ONLY: dp
    USE parallel_gemm_api,               ONLY: parallel_gemm
    USE qs_density_matrices,             ONLY: calculate_density_matrix
+   USE qs_mo_methods,                   ONLY: make_basis_sm
+   USE qs_mo_occupation,                ONLY: set_mo_occupation
    USE qs_mo_types,                     ONLY: get_mo_set,&
                                               mo_set_type,&
                                               set_mo_set
@@ -53,6 +58,9 @@ MODULE qs_mom_methods
 
    PUBLIC  :: do_mom_guess, do_mom_diag
    PRIVATE :: mom_is_unique_orbital_indices, mom_reoccupy_orbitals
+
+   ! exceeds every orbital energy difference that separates an electron from a deep core hole
+   REAL(KIND=dp), PARAMETER, PRIVATE :: step_probe_shift = 1.0E4_dp
 
 CONTAINS
 
@@ -259,6 +267,8 @@ CONTAINS
          CALL cite_reference(Gilbert2008)
       ELSE IF (scf_control%diagonalization%mom_type == momtype_imom) THEN
          CALL cite_reference(Barca2018)
+      ELSE IF (scf_control%diagonalization%mom_type == momtype_step) THEN
+         CALL cite_reference(CarterFenk2020)
       END IF
 
       ! ensure we do not have duplicated orbital indices
@@ -309,6 +319,13 @@ CONTAINS
          END IF
       END DO
 
+      IF (is_mo .AND. scf_control%diagonalization%mom_type == momtype_step) THEN
+         DO ispin = 1, nspins
+            CALL step_check_guess(mos(ispin), excited=scf_control%diagonalization%mom_occA(1) > 0 .OR. &
+                                  scf_control%diagonalization%mom_occB(1) > 0)
+         END DO
+      END IF
+
       ! proceed alpha orbitals
       IF (nspins >= 1) THEN
          CALL mom_reoccupy_orbitals(mos(1), &
@@ -344,7 +361,8 @@ CONTAINS
          END IF
          scf_control%diagonalization%mom_start = scf_iter
       ELSE IF (scf_control%diagonalization%mom_start > scf_iter .AND. &
-               (scf_control%diagonalization%mom_occA(1) > 0 .OR. scf_control%diagonalization%mom_occB(1) > 0)) THEN
+               (scf_control%diagonalization%mom_occA(1) > 0 .OR. scf_control%diagonalization%mom_occB(1) > 0 .OR. &
+                scf_control%diagonalization%mom_type == momtype_step)) THEN
          ! the keyword START_ITER has been provided for an excited state calculation, ignore it
          CALL integer_to_string(scf_iter, str_iter)
          CALL cp_warn(__LOCATION__, &
@@ -374,6 +392,7 @@ CONTAINS
 !>    * 07.2014 created [Matt Watkins]
 !>    * 01.2016 release version [Sergey Chulkov]
 !>    * 03.2018 initial maximum overlap method [Sergey Chulkov]
+!>    * 12.2026 state-targeted energy projection
 ! **************************************************************************************************
    SUBROUTINE do_mom_diag(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section, diis_step)
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
@@ -388,7 +407,9 @@ CONTAINS
       INTEGER                                            :: handle, homo, iproj, ispin, lfomo, nao, &
                                                             nmo, nspins
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: inds
+      LOGICAL                                            :: do_step, new_reference
       REAL(KIND=dp)                                      :: maxocc
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: step_shift
       REAL(KIND=dp), DIMENSION(:), POINTER               :: occ_nums, proj, tmp_occ_nums
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(cp_fm_struct_type), POINTER                   :: ao_mo_fmstruct, mo_mo_fmstruct
@@ -403,6 +424,10 @@ CONTAINS
 
       ! number of spins == dft_control%nspins
       nspins = SIZE(matrix_ks)
+
+      do_step = scf_control%diagonalization%mom_type == momtype_step .AND. &
+                scf_env%iter_count >= scf_control%diagonalization%mom_start
+      new_reference = .NOT. ASSOCIATED(scf_env%mom_ref_mo_coeff)
 
       ! copy old molecular orbitals
       IF (scf_env%iter_count >= scf_control%diagonalization%mom_start) THEN
@@ -456,10 +481,26 @@ CONTAINS
          END IF
       END IF
 
-      ! solve the eigenproblem
-      CALL general_eigenproblem(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section, diis_step)
+      IF (do_step) THEN
+         IF (new_reference) THEN
+            CALL step_set_reference(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section)
+         END IF
+         ! S*C of the occupied orbitals that are lowered in this iteration
+         DO ispin = 1, nspins
+            CALL get_mo_set(mo_set=mos(ispin), homo=homo, mo_coeff=mo_coeff)
+            IF (homo > 0) THEN
+               CALL cp_dbcsr_sm_fm_multiply(matrix_s(1)%matrix, mo_coeff, scf_env%mom_s_mo_coeff(ispin), homo)
+            END IF
+         END DO
+         ALLOCATE (step_shift, SOURCE=scf_env%step_shift(1:nspins))
+      END IF
 
-      IF (scf_env%iter_count >= scf_control%diagonalization%mom_start) THEN
+      ! solve the eigenproblem; step_shift is absent unless it has been allocated
+      CALL general_eigenproblem(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section, diis_step, step_shift)
+
+      IF (do_step) THEN
+         CALL step_occupy(scf_env, mos, scf_section)
+      ELSE IF (scf_env%iter_count >= scf_control%diagonalization%mom_start) THEN
          DO ispin = 1, nspins
 
             ! TO DO: sparse-matrix variant; check if use_mo_coeff_b is set, and if yes use mo_coeff_b instead
@@ -535,5 +576,298 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE do_mom_diag
+
+! **************************************************************************************************
+!> \brief Check the orbitals from which a STEP calculation starts, because their occupation numbers
+!>        define the state that is followed.
+!> \param mo_set  molecular orbitals of one spin before any excitation
+!> \param excited whether an excitation with DEOCC_* and OCC_* has been requested
+! **************************************************************************************************
+   SUBROUTINE step_check_guess(mo_set, excited)
+      TYPE(mo_set_type), INTENT(INOUT)                   :: mo_set
+      LOGICAL, INTENT(IN)                                :: excited
+
+      REAL(KIND=dp), PARAMETER                           :: eps_occ = 1.0E-6_dp
+
+      INTEGER                                            :: ncol, nelectron, nmo
+      LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: empty, filled
+      REAL(KIND=dp)                                      :: maxocc
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: norm
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues, occ_nums
+      TYPE(cp_fm_type), POINTER                          :: mo_coeff
+
+      CALL get_mo_set(mo_set, maxocc=maxocc, nelectron=nelectron, nmo=nmo, mo_coeff=mo_coeff, &
+                      eigenvalues=eigenvalues, occupation_numbers=occ_nums)
+
+      IF (ABS(SUM(occ_nums(1:nmo)) - nelectron) > eps_occ .OR. &
+          ANY(ABS(occ_nums(1:nmo)) > eps_occ .AND. ABS(occ_nums(1:nmo) - maxocc) > eps_occ)) THEN
+         CALL cp_warn(__LOCATION__, &
+                      "The occupation numbers of the initial orbitals do not fit the charge, "// &
+                      "the multiplicity or the integer occupation of this calculation. "// &
+                      "The lowest orbitals are occupied instead.")
+         CALL set_mo_occupation(mo_set)
+      END IF
+
+      IF (excited) THEN
+         ! A second excitation of an excited state can lead back to the ground state.
+         CALL cp_fm_get_info(mo_coeff, ncol_global=ncol)
+         ALLOCATE (norm(ncol))
+         CALL cp_fm_vectorsnorm(mo_coeff, norm)
+         filled = occ_nums(1:nmo) > eps_occ
+         empty = .NOT. filled .AND. norm(1:nmo) > 0.0_dp
+         IF (ANY(filled) .AND. ANY(empty)) THEN
+            IF (MAXVAL(eigenvalues(1:nmo), MASK=filled) > MINVAL(eigenvalues(1:nmo), MASK=empty)) THEN
+               CALL cp_abort(__LOCATION__, &
+                             "DEOCC_* and OCC_* refer to a ground state, but the initial orbitals "// &
+                             "already describe an excited state. Remove these keywords to continue that state.")
+            END IF
+         END IF
+      END IF
+
+   END SUBROUTINE step_check_guess
+
+! **************************************************************************************************
+!> \brief Define the state followed by STEP from the present occupied orbitals, and its level shift.
+!>        Done once for every geometry.
+!> \param scf_env     SCF environment; receives S*C of the reference state and the level shifts
+!> \param mos         array of molecular orbitals; the occupied ones are moved to the front
+!> \param matrix_ks   sparse Kohn-Sham matrix
+!> \param matrix_s    sparse overlap matrix
+!> \param scf_control SCF control variables
+!> \param scf_section SCF input section
+! **************************************************************************************************
+   SUBROUTINE step_set_reference(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section)
+      TYPE(qs_scf_env_type), POINTER                     :: scf_env
+      TYPE(mo_set_type), DIMENSION(:), INTENT(INOUT)     :: mos
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_ks, matrix_s
+      TYPE(scf_control_type), POINTER                    :: scf_control
+      TYPE(section_vals_type), POINTER                   :: scf_section
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'step_set_reference'
+
+      INTEGER                                            :: handle, homo, ispin, nspins, output_unit
+      TYPE(cp_fm_type), POINTER                          :: mo_coeff
+      TYPE(cp_logger_type), POINTER                      :: logger
+
+      CALL timeset(routineN, handle)
+
+      nspins = SIZE(mos)
+      DO ispin = 1, nspins
+         CALL step_sort_orbitals(mos(ispin))
+         CALL get_mo_set(mo_set=mos(ispin), homo=homo, mo_coeff=mo_coeff)
+         IF (homo > 0) THEN
+            ! the orbitals may have been obtained for another geometry
+            CALL make_basis_sm(mo_coeff, homo, matrix_s(1)%matrix)
+            CALL cp_dbcsr_sm_fm_multiply(matrix_s(1)%matrix, mo_coeff, scf_env%mom_ref_mo_coeff(ispin), homo)
+         END IF
+      END DO
+
+      scf_env%step_warned = .FALSE.
+      IF (scf_control%diagonalization%step_shift_explicit) THEN
+         scf_env%step_shift(:) = scf_control%diagonalization%step_shift
+      ELSE
+         CALL step_automatic_shift(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section)
+      END IF
+
+      logger => cp_get_default_logger()
+      output_unit = cp_print_key_unit_nr(logger, scf_section, "PRINT%PROGRAM_RUN_INFO", extension=".scfLog")
+      IF (output_unit > 0) THEN
+         WRITE (UNIT=output_unit, FMT="(T3,A,T61,2F10.6)") &
+            "STEP| Level shift of the occupied orbitals [a.u.]", scf_env%step_shift(1:nspins)
+      END IF
+      CALL cp_print_key_finished_output(output_unit, logger, scf_section, "PRINT%PROGRAM_RUN_INFO")
+
+      ! Later SCF runs begin with the orbitals of this one. An iteration without the shift would lose the state.
+      scf_control%diagonalization%mom_start = 1
+
+      CALL timestop(handle)
+
+   END SUBROUTINE step_set_reference
+
+! **************************************************************************************************
+!> \brief Move the occupied orbitals to the front and mark them as uniformly occupied.
+!> \param mo_set molecular orbitals of one spin
+! **************************************************************************************************
+   SUBROUTINE step_sort_orbitals(mo_set)
+      TYPE(mo_set_type), INTENT(INOUT)                   :: mo_set
+
+      INTEGER                                            :: i, j, ncol, nmo, nocc
+      REAL(KIND=dp)                                      :: eigenvalue, maxocc
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: norm
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues, occ_nums
+      TYPE(cp_fm_type)                                   :: mo_copy
+      TYPE(cp_fm_type), POINTER                          :: mo_coeff
+
+      CALL get_mo_set(mo_set, maxocc=maxocc, nmo=nmo, mo_coeff=mo_coeff, eigenvalues=eigenvalues, &
+                      occupation_numbers=occ_nums)
+      nocc = COUNT(occ_nums(1:nmo) > 0.0_dp)
+
+      CALL cp_fm_get_info(mo_coeff, ncol_global=ncol)
+      ALLOCATE (norm(ncol))
+      CALL cp_fm_vectorsnorm(mo_coeff, norm)
+      IF (ANY(occ_nums(1:nmo) > 0.0_dp .AND. norm(1:nmo) <= 0.0_dp)) THEN
+         CALL cp_abort(__LOCATION__, &
+                       "An occupied orbital of the requested state is missing in the initial guess. "// &
+                       "Write the restart file with diagonalization and enough ADDED_MOS.")
+      END IF
+
+      IF (ANY(occ_nums(1:nocc) <= 0.0_dp)) THEN
+         CALL cp_fm_create(mo_copy, mo_coeff%matrix_struct)
+         CALL cp_fm_to_fm(mo_coeff, mo_copy)
+         j = nocc
+         DO i = 1, nocc
+            IF (occ_nums(i) > 0.0_dp) CYCLE
+            j = j + 1
+            DO WHILE (occ_nums(j) <= 0.0_dp)
+               j = j + 1
+            END DO
+            CALL cp_fm_to_fm(mo_copy, mo_coeff, 1, i, j)
+            CALL cp_fm_to_fm(mo_copy, mo_coeff, 1, j, i)
+            eigenvalue = eigenvalues(i)
+            eigenvalues(i) = eigenvalues(j)
+            eigenvalues(j) = eigenvalue
+         END DO
+         CALL cp_fm_release(mo_copy)
+      END IF
+      occ_nums(1:nocc) = maxocc
+      occ_nums(nocc + 1:) = 0.0_dp
+      CALL set_mo_set(mo_set, homo=nocc, lfomo=nocc + 1, uniform_occupation=.TRUE.)
+
+   END SUBROUTINE step_sort_orbitals
+
+! **************************************************************************************************
+!> \brief Level shift |E(HOMO) - E(LUMO)| + margin of the reference state. The energies belong to
+!>        the present Kohn-Sham matrix in the occupied and in the virtual space. Stored orbital
+!>        energies are of no use: a wavefunction optimized with OT has no virtual orbitals, and the
+!>        geometry or the external potential may have changed.
+!> \param scf_env     SCF environment with S*C of the reference state; receives the level shifts
+!> \param mos         array of molecular orbitals; receives virtual orbitals, keeps the occupied ones
+!> \param matrix_ks   sparse Kohn-Sham matrix
+!> \param matrix_s    sparse overlap matrix
+!> \param scf_control SCF control variables
+!> \param scf_section SCF input section
+! **************************************************************************************************
+   SUBROUTINE step_automatic_shift(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section)
+      TYPE(qs_scf_env_type), POINTER                     :: scf_env
+      TYPE(mo_set_type), DIMENSION(:), INTENT(INOUT)     :: mos
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_ks, matrix_s
+      TYPE(scf_control_type), POINTER                    :: scf_control
+      TYPE(section_vals_type), POINTER                   :: scf_section
+
+      INTEGER                                            :: homo, ispin, nao, nmo, nspins
+      LOGICAL                                            :: diis_step, skip_diis
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: shift, weight
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues
+      TYPE(cp_fm_type), ALLOCATABLE, DIMENSION(:)        :: reference
+      TYPE(cp_fm_type), POINTER                          :: mo_coeff
+
+      nspins = SIZE(mos)
+      ALLOCATE (reference(nspins), shift(nspins))
+      DO ispin = 1, nspins
+         CALL get_mo_set(mo_set=mos(ispin), homo=homo, nao=nao, nmo=nmo, mo_coeff=mo_coeff)
+         IF (homo == nmo .AND. nmo < nao) THEN
+            CPABORT("MOM_TYPE STEP needs ADDED_MOS for every spin unless STEP_SHIFT is given")
+         END IF
+         CALL cp_fm_create(reference(ispin), mo_coeff%matrix_struct)
+         CALL cp_fm_to_fm(mo_coeff, reference(ispin))
+      END DO
+
+      ! A huge shift decouples both spaces, so that one diagonalization gives the energies in each of them.
+      shift(:) = step_probe_shift
+      skip_diis = scf_env%skip_diis
+      scf_env%skip_diis = .TRUE.
+      CALL general_eigenproblem(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section, diis_step, shift)
+      scf_env%skip_diis = skip_diis
+
+      DO ispin = 1, nspins
+         CALL get_mo_set(mo_set=mos(ispin), homo=homo, nmo=nmo, mo_coeff=mo_coeff, eigenvalues=eigenvalues)
+         ALLOCATE (weight(nmo))
+         CALL step_space_weight(scf_env%mom_ref_mo_coeff(ispin), mos(ispin), scf_env%mom_overlap(ispin), weight)
+         eigenvalues(1:nmo) = eigenvalues(1:nmo) + shift(ispin)*weight(1:nmo)
+         scf_env%step_shift(ispin) = scf_control%diagonalization%step_margin
+         IF (homo > 0 .AND. homo < nmo) THEN
+            scf_env%step_shift(ispin) = scf_env%step_shift(ispin) + &
+                                        ABS(MAXVAL(eigenvalues(1:homo)) - MINVAL(eigenvalues(homo + 1:nmo)))
+         END IF
+         ! the density was built from the reference orbitals
+         IF (homo > 0) CALL cp_fm_to_fm(reference(ispin), mo_coeff, homo)
+         CALL cp_fm_release(reference(ispin))
+         DEALLOCATE (weight)
+      END DO
+
+   END SUBROUTINE step_automatic_shift
+
+! **************************************************************************************************
+!> \brief Squared norm of the projection of every orbital onto an occupied space.
+!> \param s_occupied S*C of the orthonormal orbitals that span the space
+!> \param mo_set     molecular orbitals; as many of them are occupied as the space has dimensions
+!> \param overlap    work matrix, number of MOs squared
+!> \param weight     sum_i <occupied_i|orbital_j>**2 for each orbital j
+! **************************************************************************************************
+   SUBROUTINE step_space_weight(s_occupied, mo_set, overlap, weight)
+      TYPE(cp_fm_type), INTENT(IN)                       :: s_occupied
+      TYPE(mo_set_type), INTENT(IN)                      :: mo_set
+      TYPE(cp_fm_type), INTENT(IN)                       :: overlap
+      REAL(KIND=dp), DIMENSION(:), INTENT(OUT)           :: weight
+
+      INTEGER                                            :: homo, nao, nmo
+      TYPE(cp_fm_type), POINTER                          :: mo_coeff
+
+      CALL get_mo_set(mo_set, homo=homo, nao=nao, nmo=nmo, mo_coeff=mo_coeff)
+      weight(:) = 0.0_dp
+      IF (homo == 0) RETURN
+      CALL cp_fm_set_all(overlap, 0.0_dp)
+      CALL parallel_gemm('T', 'N', homo, nmo, nao, 1.0_dp, s_occupied, mo_coeff, 0.0_dp, overlap)
+      CALL cp_fm_vectorsnorm(overlap, weight, squared=.TRUE.)
+
+   END SUBROUTINE step_space_weight
+
+! **************************************************************************************************
+!> \brief Occupy the lowest orbitals of the shifted eigenproblem, remove the shift from the orbital
+!>        energies and report how far the occupied space is from that of the reference state.
+!> \param scf_env     SCF environment
+!> \param mos         array of molecular orbitals
+!> \param scf_section SCF input section
+! **************************************************************************************************
+   SUBROUTINE step_occupy(scf_env, mos, scf_section)
+      TYPE(qs_scf_env_type), POINTER                     :: scf_env
+      TYPE(mo_set_type), DIMENSION(:), INTENT(INOUT)     :: mos
+      TYPE(section_vals_type), POINTER                   :: scf_section
+
+      INTEGER                                            :: homo, ispin, nmo, output_unit
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: distance, weight
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues
+      TYPE(cp_logger_type), POINTER                      :: logger
+
+      ALLOCATE (distance(SIZE(mos)))
+      DO ispin = 1, SIZE(mos)
+         CALL get_mo_set(mo_set=mos(ispin), homo=homo, nmo=nmo, eigenvalues=eigenvalues)
+         ALLOCATE (weight(nmo))
+         ! E = <C|F|C> at convergence, where every matrix in the DIIS buffer is F - shift*S*C_old*C_old^T*S
+         CALL step_space_weight(scf_env%mom_s_mo_coeff(ispin), mos(ispin), scf_env%mom_overlap(ispin), weight)
+         eigenvalues(1:nmo) = eigenvalues(1:nmo) + scf_env%step_shift(ispin)*weight(1:nmo)
+         CALL set_mo_occupation(mo_set=mos(ispin))
+         ! sum of sin**2 of the angles between both occupied spaces; about 1 for each exchanged orbital
+         CALL step_space_weight(scf_env%mom_ref_mo_coeff(ispin), mos(ispin), scf_env%mom_overlap(ispin), weight)
+         distance(ispin) = homo - SUM(weight(1:homo))
+         DEALLOCATE (weight)
+      END DO
+
+      IF (ANY(distance > 0.5_dp) .AND. .NOT. scf_env%step_warned) THEN
+         CALL cp_warn(__LOCATION__, &
+                      "The occupied orbitals are far from those of the initial state, and the calculation "// &
+                      "may have left this state. Consider a larger STEP_SHIFT or STEP_MARGIN.")
+         scf_env%step_warned = .TRUE.
+      END IF
+
+      logger => cp_get_default_logger()
+      output_unit = cp_print_key_unit_nr(logger, scf_section, "PRINT%PROGRAM_RUN_INFO", extension=".scfLog")
+      IF (output_unit > 0 .AND. logger%iter_info%print_level >= medium_print_level) THEN
+         WRITE (UNIT=output_unit, FMT="(T3,A,T61,2F10.6)") &
+            "STEP| Distance from the initial occupied space", distance
+      END IF
+      CALL cp_print_key_finished_output(output_unit, logger, scf_section, "PRINT%PROGRAM_RUN_INFO")
+
+   END SUBROUTINE step_occupy
 
 END MODULE qs_mom_methods
