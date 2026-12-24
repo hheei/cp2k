@@ -1822,6 +1822,11 @@ CONTAINS
          IF (do_kpoints) THEN
             CPABORT("Grand canonical SCF is not implemented with k-points.")
          END IF
+         IF (dft_control%nspins == 2 .AND. &
+             (scf_control%smear%fixed_mag_mom >= 0.0_dp .OR. &
+              scf_control%smear%fixed_mag_mom == -1.0_dp)) THEN
+            CPABORT("Grand canonical SCF (GCE) does not support FIXED_MAGNETIC_MOMENT in UKS/LSD.")
+         END IF
          IF (.NOT. scf_control%smear%do_smear) THEN
             CPABORT("Grand canonical SCF requires smearing.")
          END IF

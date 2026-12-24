@@ -479,7 +479,7 @@ CONTAINS
       CPASSERT(.NOT. ASSOCIATED(section))
       CALL section_create(section, __LOCATION__, name="interpolator", &
                           description="controls the interpolation for the G-space term", &
-                          n_keywords=12, n_subsections=0, repeats=.FALSE.)
+                          n_keywords=5, n_subsections=0, repeats=.FALSE.)
 
       NULLIFY (keyword, print_key)
 
@@ -1308,7 +1308,7 @@ CONTAINS
                           description="Parameters for the native 2+1D Effective Screening Medium (ESM) "// &
                           "Poisson solver. Physical boundary planes sit at z_left = -dz/2 and "// &
                           "z_right = Lz - dz/2 (matching pw_dct_z.F cell-centered DST conventions).", &
-                          n_keywords=5, n_subsections=0, repeats=.FALSE.)
+                          n_keywords=12, n_subsections=0, repeats=.FALSE.)
 
       NULLIFY (keyword)
 

@@ -128,10 +128,13 @@ CONTAINS
       TYPE(force_env_type), POINTER                      :: force_env
 
       INTEGER                                            :: aspc_order
-      LOGICAL                                            :: do_kpoints, magnetic, track_current, &
-                                                            track_current_int, vel_reprs
+      LOGICAL                                            :: do_kpoints, magnetic, t_start_explicit, &
+                                                            track_current, track_current_int, &
+                                                            vel_reprs
+      REAL(KIND=dp)                                      :: t_start
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(global_environment_type), POINTER             :: globenv
+      TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(qs_energy_type), POINTER                      :: energy
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(rt_prop_type), POINTER                        :: rtp
@@ -171,6 +174,32 @@ CONTAINS
          END IF
       END IF
 
+      ! Install restart clock before initial SCF/guess, KS matrix, and propagator construction
+      motion_section => section_vals_get_subs_vals(force_env%root_section, "MOTION")
+      md_section => section_vals_get_subs_vals(motion_section, "MD")
+      BLOCK
+         INTEGER :: i_start_tmp
+         REAL(KIND=dp) :: dt_tmp
+         CALL section_vals_val_get(md_section, "TIMESTEP", r_val=dt_tmp)
+         CALL section_vals_val_get(md_section, "STEP_START_VAL", i_val=i_start_tmp)
+         CALL section_vals_val_get(md_section, "TIME_START_VAL", r_val=t_start, &
+                                   explicit=t_start_explicit)
+         IF (t_start_explicit) THEN
+            qs_env%sim_time = t_start
+         ELSE
+            qs_env%sim_time = REAL(i_start_tmp, dp)*dt_tmp
+         END IF
+         qs_env%sim_step = i_start_tmp
+         NULLIFY (pw_env)
+         CALL get_qs_env(qs_env, pw_env=pw_env)
+         IF (ASSOCIATED(pw_env)) THEN
+            IF (ASSOCIATED(pw_env%poisson_env)) THEN
+               pw_env%poisson_env%parameters%dbc_params%time = qs_env%sim_time
+               pw_env%poisson_env%parameters%esm_params%time = qs_env%sim_time
+            END IF
+         END IF
+      END BLOCK
+
       ! Takes care that an initial wavefunction/density is available
       ! Can either be by performing an scf loop or reading a restart
       CALL rt_initial_guess(qs_env, force_env, rtp_control)
@@ -182,8 +211,6 @@ CONTAINS
       CALL rtp_history_create(rtp, aspc_order)
 
       ! Reads the simulation parameters from the input
-      motion_section => section_vals_get_subs_vals(force_env%root_section, "MOTION")
-      md_section => section_vals_get_subs_vals(motion_section, "MD")
       hfx_sections => section_vals_get_subs_vals(force_env%root_section, "FORCE_EVAL%DFT%XC%HF")
       rtp_section => section_vals_get_subs_vals(force_env%root_section, "FORCE_EVAL%DFT%REAL_TIME_PROPAGATION")
       print_moments_section => section_vals_get_subs_vals(force_env%root_section, "FORCE_EVAL%DFT%PRINT%MOMENTS")
@@ -384,7 +411,7 @@ CONTAINS
                                                             max_iter, max_steps, output_unit, &
                                                             unit_nr
       LOGICAL                                            :: moments_read, should_stop
-      REAL(KIND=dp)                                      :: eps_ener, time_iter_start, &
+      REAL(KIND=dp)                                      :: eps_ener, t_origin, time_iter_start, &
                                                             time_iter_stop, used_time
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: rho_new
@@ -409,6 +436,7 @@ CONTAINS
       END IF
 
       CALL get_qs_env(qs_env=qs_env, dft_control=dft_control, rtp=rtp, energy=energy, input=input)
+      t_origin = qs_env%sim_time - REAL(rtp%i_start, dp)*rtp%dt
 
       rtp_control => dft_control%rtp_control
       max_steps = MIN(rtp%nsteps, rtp%max_steps)
@@ -438,7 +466,7 @@ CONTAINS
          CALL recalculate_fields(rtp%fields, rtp%times, 0, rtp%i_start, dft_control)
          IF (.NOT. moments_read) THEN
             CALL calc_local_moment(rtp%local_moments, rho_new, rtp%local_moments_work, rtp%moments(:, :, 1))
-            qs_env%sim_time = REAL(rtp%i_start, dp)*rtp%dt
+            qs_env%sim_time = t_origin + REAL(rtp%i_start, dp)*rtp%dt
             rtp%times(1) = qs_env%sim_time
             CALL print_moments(moments_section, output_unit, rtp%moments(:, :, 1), &
                                qs_env%sim_time, rtp%track_imag_density)
@@ -451,7 +479,7 @@ CONTAINS
                "Real time propagation step:", i_step
          END IF
          energy%efield_core = 0.0_dp
-         qs_env%sim_time = REAL(i_step, dp)*rtp%dt
+         qs_env%sim_time = t_origin + REAL(i_step, dp)*rtp%dt
          CALL get_qs_env(qs_env, pw_env=pw_env)
          pw_env%poisson_env%parameters%dbc_params%time = qs_env%sim_time
          pw_env%poisson_env%parameters%esm_params%time = qs_env%sim_time
@@ -602,6 +630,7 @@ CONTAINS
       ! coming from RTP
       IF (.NOT. PRESENT(md_env)) THEN
          CALL section_vals_val_set(motion_section, "MD%STEP_START_VAL", i_val=force_env%qs_env%sim_step)
+         CALL section_vals_val_set(motion_section, "MD%TIME_START_VAL", r_val=force_env%qs_env%sim_time)
       END IF
 
       IF (dft_control%apply_vector_potential) THEN
@@ -644,8 +673,7 @@ CONTAINS
 
       SELECT CASE (rtp_control%initial_wfn)
       CASE (use_scf_wfn)
-         qs_env%sim_time = 0.0_dp
-         qs_env%sim_step = 0
+         ! Preserve sim_time / sim_step installed by rt_prop_setup (incl. nonzero TIME_START_VAL)
          energy_consistency = .TRUE.
          !in the linear scaling case we need a correct kohn-sham matrix, which we cannot get with consistent energies
          IF (rtp_control%linear_scaling) energy_consistency = .FALSE.

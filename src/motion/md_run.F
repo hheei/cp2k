@@ -37,6 +37,8 @@ MODULE md_run
    USE force_env_methods,               ONLY: force_env_calc_energy_force
    USE force_env_types,                 ONLY: force_env_get,&
                                               force_env_type,&
+                                              use_mixed_force,&
+                                              use_qmmm,&
                                               use_qs_force
    USE force_env_utils,                 ONLY: force_env_rattle
    USE free_energy_methods,             ONLY: free_energy_evaluate
@@ -445,6 +447,8 @@ CONTAINS
          CALL section_vals_val_get(md_section, "TIME_START_VAL", r_val=time)
          CALL section_vals_val_get(md_section, "ECONS_START_VAL", r_val=constant)
          CALL cp_iterate(logger%iter_info, iter_nr=itimes)
+         ! Install initial/restart clock before rt_prop_setup or step-0 force evaluation.
+         CALL force_env_time_update(force_env, time, itimes)
          IF (save_mem) THEN
             work_section => section_vals_get_subs_vals(subsys_section, "VELOCITY")
             CALL section_vals_remove_values(work_section)
@@ -481,9 +485,6 @@ CONTAINS
             END IF
          END IF
 
-         IF (ASSOCIATED(force_env%qs_env)) THEN
-            CALL qs_env_time_update(force_env%qs_env, time, itimes)
-         END IF
          ! Warm-up engines for metadynamics
          IF (ASSOCIATED(force_env%meta_env)) THEN
             ! Setup stuff for plumed if needed
@@ -595,10 +596,8 @@ CONTAINS
          ! Increase counters
          itimes = itimes + 1
          time = time + simpar%dt
-         !needed when electric field fields are applied
-         IF (ASSOCIATED(force_env%qs_env)) THEN
-            CALL qs_env_time_update(force_env%qs_env, time, itimes)
-         END IF
+         !needed when electric field fields or time-dependent ESM biases are applied
+         CALL force_env_time_update(force_env, time, itimes)
          IF (ehrenfest_md) force_env%qs_env%rtp%istep = istep
 
          IF (.NOT. logger%iter_info%last_iter(logger%iter_info%n_rlevel)) THEN
@@ -1157,5 +1156,41 @@ CONTAINS
                                 r_val=electrons%current_workfunction)
 
    END SUBROUTINE store_electrons_restart
+
+! **************************************************************************************************
+!> \brief Recursively propagate MD simulation time to QS, QM/MM, and MIXED sub-force environments.
+!> \param force_env force environment root
+!> \param time simulation time in internal atomic units
+!> \param itimes current MD step index
+! **************************************************************************************************
+   RECURSIVE SUBROUTINE force_env_time_update(force_env, time, itimes)
+      TYPE(force_env_type), POINTER                      :: force_env
+      REAL(KIND=dp), INTENT(IN)                          :: time
+      INTEGER, INTENT(IN)                                :: itimes
+
+      INTEGER                                            :: i
+
+      IF (.NOT. ASSOCIATED(force_env)) RETURN
+
+      SELECT CASE (force_env%in_use)
+      CASE (use_qs_force)
+         IF (ASSOCIATED(force_env%qs_env)) THEN
+            CALL qs_env_time_update(force_env%qs_env, time, itimes)
+         END IF
+      CASE (use_qmmm)
+         IF (ASSOCIATED(force_env%qmmm_env)) THEN
+            IF (ASSOCIATED(force_env%qmmm_env%qs_env)) THEN
+               CALL qs_env_time_update(force_env%qmmm_env%qs_env, time, itimes)
+            END IF
+         END IF
+      CASE (use_mixed_force)
+         IF (ASSOCIATED(force_env%sub_force_env)) THEN
+            DO i = 1, SIZE(force_env%sub_force_env)
+               CALL force_env_time_update(force_env%sub_force_env(i)%force_env, time, itimes)
+            END DO
+         END IF
+      END SELECT
+
+   END SUBROUTINE force_env_time_update
 
 END MODULE md_run

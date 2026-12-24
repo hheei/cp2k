@@ -2312,13 +2312,16 @@ CONTAINS
                           name="GCE", &
                           description="Enables grand canonical SCF calculations for "// &
                           "slab models with a target work function specified by the "// &
-                          "user. The current implementation is intended for three "// &
-                          "dimensional periodic calculations and should be used "// &
-                          "together with the planar counter charge model. The planar "// &
-                          "counter charge screens the net charge of the DFT slab, so "// &
-                          "that the work function can be obtained from the planar "// &
-                          "averaged Hartree potential in the implicit solvent region "// &
-                          "or vacuum region. During the SCF iterations, the work "// &
+                          "user. Supported modes are (1) three-dimensional periodic "// &
+                          "calculations with DFT%PLANAR_COUNTER_CHARGE (where the "// &
+                          "planar counter charge screens the slab and the reference "// &
+                          "potential is taken from the planar-averaged Hartree "// &
+                          "potential in the solvent or vacuum region), and (2) "// &
+                          "two-dimensional PERIODIC XY calculations with fixed-metal "// &
+                          "POISSON_SOLVER ESM (BC2, BC3, or BC3L), where the reference "// &
+                          "potential is the fixed electrode potential and energy%gce "// &
+                          "= -mu_target*(N_e - Z_tot) yields the true grand potential "// &
+                          "Omega_GC. During the SCF iterations, the work "// &
                           "function is mixed toward the target value. "// &
                           "The reported GCE charges during SCF iterations are the "// &
                           "current net charge of the DFT system excluding the planar "// &
