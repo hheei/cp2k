@@ -8,8 +8,9 @@
 ! **************************************************************************************************
 !> \brief Contains routines for contraction without dgemms.
 !> \notes Contracts Cartesian Gaussian integral blocks into spherical basis functions using
-!>        separable 1D Cartesian-to-spherical transforms along non-s axes (in D -> C -> B -> A
-!>        order without intermediate transposes) followed by radial weight accumulation into the
+!>        separable 1D Cartesian-to-spherical transforms along non-s axes (compressing canonical
+!>        Libint axes first and reordering active spherical axes only when needed) followed by
+!>        radial weight accumulation into the
 !>        target primitive block. Explicit sparse 1D transforms cover l = 1..4 (p..g); higher
 !>        angular momenta fall back to a general unit-stride loop. Skipping s axes relies on
 !>        CP2K's angular-preparation convention (T^(s)_11 = 1, with the common Cartesian
