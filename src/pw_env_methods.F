@@ -583,7 +583,7 @@ CONTAINS
       IF ((poisson_params%ps_implicit_params%boundary_condition == NEUMANN_BC) .OR. &
           (poisson_params%ps_implicit_params%boundary_condition == MIXED_BC)) THEN
          CALL setup_dct_pw_grids(pw_env%poisson_env%pw_pools(pw_env%poisson_env%pw_level)%pool%pw_grid, &
-                                 my_cell%hmat, poisson_params%ps_implicit_params%neumann_directions, &
+                                 cell%hmat, poisson_params%ps_implicit_params%neumann_directions, &
                                  pw_env%poisson_env%dct_pw_grid)
       END IF
       ! setup real space grid for finite difference derivatives of dielectric constant function
