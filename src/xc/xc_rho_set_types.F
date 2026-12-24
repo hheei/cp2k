@@ -36,7 +36,9 @@ MODULE xc_rho_set_types
    USE xc_rho_cflags_types,             ONLY: xc_rho_cflags_equal,&
                                               xc_rho_cflags_setall,&
                                               xc_rho_cflags_type
-   USE xc_util,                         ONLY: xc_pw_gradient,&
+   USE xc_util,                         ONLY: xc_pw_can_spin_pair,&
+                                              xc_pw_gradient,&
+                                              xc_pw_gradient_spin_paired,&
                                               xc_pw_laplace,&
                                               xc_pw_smooth
 #include "../base/base_uses.f90"
@@ -629,7 +631,7 @@ CONTAINS
 
             INTEGER                                            :: i, idir, ispin, j, k, nspins
             LOGICAL                                            :: do_sf, gradient_f, my_rho_g_local, &
-                                                                  needs_laplace, needs_rho_g
+                                                                  needs_laplace, needs_rho_g, pair_grad
             REAL(KIND=dp)                                      :: rho_cutoff
             TYPE(pw_c1d_gs_type)                               :: my_rho_g, tmp_g
             TYPE(pw_r3d_rs_type), DIMENSION(2)                 :: laplace_rho_r, my_rho_r
@@ -692,62 +694,83 @@ CONTAINS
             IF (needs_rho_g) THEN
                CALL pw_pool%create_pw(tmp_g)
             END IF
-            DO ispin = 1, nspins
-               CALL pw_pool%create_pw(my_rho_r(ispin))
-               ! introduce a smoothing kernel on the density
-               IF (xc_rho_smooth_id == xc_rho_no_smooth) THEN
-                  IF (needs_rho_g) THEN
-                     IF (ASSOCIATED(rho_g)) THEN
-                        my_rho_g_local = .FALSE.
-                        my_rho_g = rho_g(ispin)
-                     END IF
-                  END IF
-
+            pair_grad = .FALSE.
+            IF (nspins == 2) THEN
+               pair_grad = (.NOT. do_sf) .AND. gradient_f .AND. (.NOT. needs_laplace) .AND. &
+                           (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                           (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                           xc_pw_can_spin_pair(pw_pool%pw_grid) .AND. &
+                           ASSOCIATED(rho_r(1)%pw_grid, pw_pool%pw_grid) .AND. &
+                           ASSOCIATED(rho_r(2)%pw_grid, pw_pool%pw_grid)
+            END IF
+            IF (pair_grad) THEN
+               DO ispin = 1, 2
+                  CALL pw_pool%create_pw(my_rho_r(ispin))
                   CALL pw_copy(rho_r(ispin), my_rho_r(ispin))
-               ELSE
-                  CALL xc_pw_smooth(rho_r(ispin), my_rho_r(ispin), xc_rho_smooth_id)
-               END IF
-
-               IF (gradient_f) THEN ! calculate the grad of rho
-                  ! normally when you need the gradient you need the whole gradient
-                  ! (for the partial integration)
-                  ! deriv rho
                   DO idir = 1, 3
                      CALL pw_pool%create_pw(drho_r(idir, ispin))
                   END DO
-                  IF (needs_rho_g) THEN
-                     IF (.NOT. ASSOCIATED(my_rho_g%pw_grid)) THEN
-                        my_rho_g_local = .TRUE.
-                        CALL pw_pool%create_pw(my_rho_g)
-                        CALL pw_transfer(my_rho_r(ispin), my_rho_g)
+               END DO
+               CALL xc_pw_gradient_spin_paired(my_rho_r(1), my_rho_r(2), tmp_g, pw_pool, &
+                                               drho_r(:, 1), drho_r(:, 2))
+            ELSE
+               DO ispin = 1, nspins
+                  CALL pw_pool%create_pw(my_rho_r(ispin))
+                  ! introduce a smoothing kernel on the density
+                  IF (xc_rho_smooth_id == xc_rho_no_smooth) THEN
+                     IF (needs_rho_g) THEN
+                        IF (ASSOCIATED(rho_g)) THEN
+                           my_rho_g_local = .FALSE.
+                           my_rho_g = rho_g(ispin)
+                        END IF
                      END IF
-                     IF (.NOT. my_rho_g_local .AND. (xc_deriv_method_id == xc_deriv_spline2 .OR. &
-                                                     xc_deriv_method_id == xc_deriv_spline3)) THEN
-                        CALL pw_pool%create_pw(my_rho_g)
-                        my_rho_g_local = .TRUE.
-                        CALL pw_copy(rho_g(ispin), my_rho_g)
+
+                     CALL pw_copy(rho_r(ispin), my_rho_r(ispin))
+                  ELSE
+                     CALL xc_pw_smooth(rho_r(ispin), my_rho_r(ispin), xc_rho_smooth_id)
+                  END IF
+
+                  IF (gradient_f) THEN ! calculate the grad of rho
+                     ! normally when you need the gradient you need the whole gradient
+                     ! (for the partial integration)
+                     ! deriv rho
+                     DO idir = 1, 3
+                        CALL pw_pool%create_pw(drho_r(idir, ispin))
+                     END DO
+                     IF (needs_rho_g) THEN
+                        IF (.NOT. ASSOCIATED(my_rho_g%pw_grid)) THEN
+                           my_rho_g_local = .TRUE.
+                           CALL pw_pool%create_pw(my_rho_g)
+                           CALL pw_transfer(my_rho_r(ispin), my_rho_g)
+                        END IF
+                        IF (.NOT. my_rho_g_local .AND. (xc_deriv_method_id == xc_deriv_spline2 .OR. &
+                                                        xc_deriv_method_id == xc_deriv_spline3)) THEN
+                           CALL pw_pool%create_pw(my_rho_g)
+                           my_rho_g_local = .TRUE.
+                           CALL pw_copy(rho_g(ispin), my_rho_g)
+                        END IF
                      END IF
-                  END IF
-                  IF (needs%laplace_rho .OR. needs%laplace_rho_spin) THEN
-                     CALL pw_pool%create_pw(laplace_rho_r(ispin))
-                     CALL xc_pw_laplace(my_rho_g, pw_pool, xc_deriv_method_id, laplace_rho_r(ispin), tmp_g=tmp_g)
-                  END IF
-                  CALL xc_pw_gradient(my_rho_r(ispin), my_rho_g, tmp_g, drho_r(:, ispin), xc_deriv_method_id)
-
-                  IF (needs_rho_g) THEN
-                     IF (my_rho_g_local) THEN
-                        my_rho_g_local = .FALSE.
-                        CALL pw_pool%give_back_pw(my_rho_g)
+                     IF (needs%laplace_rho .OR. needs%laplace_rho_spin) THEN
+                        CALL pw_pool%create_pw(laplace_rho_r(ispin))
+                        CALL xc_pw_laplace(my_rho_g, pw_pool, xc_deriv_method_id, laplace_rho_r(ispin), tmp_g=tmp_g)
                      END IF
+                     CALL xc_pw_gradient(my_rho_r(ispin), my_rho_g, tmp_g, drho_r(:, ispin), xc_deriv_method_id)
+
+                     IF (needs_rho_g) THEN
+                        IF (my_rho_g_local) THEN
+                           my_rho_g_local = .FALSE.
+                           CALL pw_pool%give_back_pw(my_rho_g)
+                        END IF
+                     END IF
+
+                     IF (xc_deriv_method_id /= xc_deriv_pw) THEN
+                        CALL pw_spline_scale_deriv(drho_r(:, ispin))
+                     END IF
+
                   END IF
 
-                  IF (xc_deriv_method_id /= xc_deriv_pw) THEN
-                     CALL pw_spline_scale_deriv(drho_r(:, ispin))
-                  END IF
-
-               END IF
-
-            END DO
+               END DO
+            END IF
 
             IF (ASSOCIATED(tmp_g%pw_grid)) THEN
                CALL pw_pool%give_back_pw(tmp_g)

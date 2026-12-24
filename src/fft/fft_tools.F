@@ -161,7 +161,7 @@ MODULE fft_tools
    REAL(KIND=dp), PARAMETER :: ratio_sparse_alltoall = 0.5_dp
 
    ! these saved variables are FFT globals
-   LOGICAL, SAVE :: alltoall_sgl = .FALSE.
+   LOGICAL, SAVE, PUBLIC, PROTECTED :: alltoall_sgl = .FALSE.
 
    ! these are only needed for fft_gpu (-D__OFFLOAD)
    PUBLIC :: get_fft_scratch, release_fft_scratch

@@ -62,6 +62,8 @@ MODULE xc
                                   xc_derivative_type
    USE xc_derivatives, ONLY: xc_functionals_eval, &
                              xc_functionals_get_needs
+   USE xc_input_constants, ONLY: xc_deriv_pw, &
+                                 xc_rho_no_smooth
    USE skala_model_selection, ONLY: skala_functionals_kinetic_energy_density,&
                                     xc_section_uses_gauxc
 #if defined(__LIBXC)
@@ -73,7 +75,8 @@ MODULE xc
                                xc_rho_set_release, &
                                xc_rho_set_type, &
                                xc_rho_set_update, xc_rho_set_recover_pw
-   USE xc_util, ONLY: xc_pw_smooth, xc_pw_laplace, xc_pw_divergence, xc_requires_tmp_g
+   USE xc_util, ONLY: xc_pw_can_spin_pair, xc_pw_divergence, xc_pw_divergence_spin_paired, &
+                      xc_pw_laplace, xc_pw_smooth, xc_requires_tmp_g
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -503,7 +506,8 @@ CONTAINS
                                                             xc_rho_smooth_id
       INTEGER, DIMENSION(2, 3)                           :: bo
       LOGICAL :: dealloc_pw_to_deriv, dealloc_pw_to_deriv_rho, has_derivs, has_gradient, &
-         has_laplace, has_rho, has_tau, lsd, use_virial
+         has_laplace, has_rho, has_tau, lsd, pair_div, use_virial
+      LOGICAL, DIMENSION(2)                              :: dealloc_pw_to_deriv_s
       REAL(KIND=dp)                                      :: density_smooth_cut_range, drho_cutoff, &
                                                             rho_cutoff
       REAL(KIND=dp), DIMENSION(2)                        :: virial_scale
@@ -513,6 +517,7 @@ CONTAINS
       TYPE(pw_grid_type), POINTER                        :: pw_grid
       TYPE(pw_r3d_rs_type)                               :: v_drho_r, virial_pw
       TYPE(pw_r3d_rs_type), DIMENSION(3)                 :: pw_to_deriv, pw_to_deriv_rho
+      TYPE(pw_r3d_rs_type), DIMENSION(3, 2)              :: pw_to_deriv_s
       TYPE(xc_derivative_set_type)                       :: deriv_set
       TYPE(xc_derivative_type), POINTER                  :: deriv_att
       TYPE(xc_rho_set_type)                              :: rho_set
@@ -630,6 +635,109 @@ CONTAINS
          END IF
       END IF
 
+      pair_div = .FALSE.
+      IF (lsd) THEN
+         pair_div = has_gradient .AND. (.NOT. has_laplace) .AND. &
+                    (xc_deriv_method_id == xc_deriv_pw) .AND. &
+                    (xc_rho_smooth_id == xc_rho_no_smooth) .AND. &
+                    xc_pw_can_spin_pair(pw_grid) .AND. &
+                    ASSOCIATED(vxc_g%pw_grid) .AND. &
+                    ASSOCIATED(tmp_g%pw_grid, vxc_g%pw_grid) .AND. &
+                    ASSOCIATED(vxc_rho(1)%pw_grid, pw_grid) .AND. &
+                    ASSOCIATED(vxc_rho(2)%pw_grid, pw_grid)
+      END IF
+
+      IF (pair_div) THEN
+         DO ispin = 1, 2
+            dealloc_pw_to_deriv_s(ispin) = .FALSE.
+            IF (ispin == 1) THEN
+               CALL xc_rho_set_get(rho_set, norm_drhoa=norm_drho_spin, &
+                                   can_return_null=.TRUE.)
+               IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
+                  rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_s(1), drhoa=pw_to_deriv_s(:, 1))
+            ELSE
+               CALL xc_rho_set_get(rho_set, norm_drhob=norm_drho_spin, &
+                                   can_return_null=.TRUE.)
+               IF (ASSOCIATED(norm_drho_spin)) CALL xc_rho_set_recover_pw( &
+                  rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_s(2), drhob=pw_to_deriv_s(:, 2))
+            END IF
+
+            deriv_att => xc_dset_get_derivative(deriv_set, [norm_drho_spin_name(ispin)])
+            IF (ASSOCIATED(deriv_att)) THEN
+               CALL xc_derivative_get(deriv_att, deriv_data=deriv_data)
+
+               IF (use_virial) THEN
+                  CALL pw_pool%create_pw(virial_pw)
+                  CALL pw_zero(virial_pw)
+                  DO idir = 1, 3
+!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_data,pw_to_deriv_s,virial_pw,idir,ispin)
+                     virial_pw%array(:, :, :) = pw_to_deriv_s(idir, ispin)%array(:, :, :)*deriv_data(:, :, :)
+!$OMP END PARALLEL WORKSHARE
+                     DO jdir = 1, idir
+                        virial_xc(idir, jdir) = virial_xc(idir, jdir) - virial_scale(ispin)*pw_grid%dvol* &
+                                                accurate_dot_product(virial_pw%array(:, :, :), &
+                                                                     pw_to_deriv_s(jdir, ispin)%array(:, :, :))
+                        virial_xc(jdir, idir) = virial_xc(idir, jdir)
+                     END DO
+                  END DO
+                  CALL pw_pool%give_back_pw(virial_pw)
+               END IF
+
+               DO idir = 1, 3
+!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(deriv_data,idir,ispin,pw_to_deriv_s)
+                  pw_to_deriv_s(idir, ispin)%array(:, :, :) = deriv_data(:, :, :)* &
+                                                              pw_to_deriv_s(idir, ispin)%array(:, :, :)
+!$OMP END PARALLEL WORKSHARE
+               END DO
+            END IF
+
+            IF (ASSOCIATED(pw_to_deriv_rho(1)%array)) THEN
+               IF (.NOT. ASSOCIATED(pw_to_deriv_s(1, ispin)%array)) THEN
+                  pw_to_deriv_s(:, ispin) = pw_to_deriv_rho
+                  dealloc_pw_to_deriv_s(ispin) = .FALSE.
+               ELSE
+                  DO idir = 1, 3
+                     CALL pw_axpy(pw_to_deriv_rho(idir), pw_to_deriv_s(idir, ispin))
+                  END DO
+               END IF
+            END IF
+         END DO
+
+         IF (ASSOCIATED(pw_to_deriv_s(1, 1)%array) .AND. ASSOCIATED(pw_to_deriv_s(1, 2)%array)) THEN
+            CALL xc_pw_divergence_spin_paired(pw_to_deriv_s(:, 1), pw_to_deriv_s(:, 2), &
+                                              .FALSE., .FALSE., tmp_g, vxc_g, pw_pool, &
+                                              vxc_rho(1), vxc_rho(2))
+         ELSE
+            DO ispin = 1, 2
+               IF (ASSOCIATED(pw_to_deriv_s(1, ispin)%array)) THEN
+                  DO idir = 1, 3
+                     CALL pw_scale(pw_to_deriv_s(idir, ispin), -1.0_dp)
+                  END DO
+                  CALL xc_pw_divergence(xc_deriv_method_id, pw_to_deriv_s(:, ispin), tmp_g, &
+                                        vxc_g, vxc_rho(ispin))
+               END IF
+            END DO
+         END IF
+
+         DO ispin = 1, 2
+            IF (dealloc_pw_to_deriv_s(ispin)) THEN
+               DO idir = 1, 3
+                  CALL pw_pool%give_back_pw(pw_to_deriv_s(idir, ispin))
+               END DO
+            END IF
+         END DO
+         IF (ASSOCIATED(pw_to_deriv_rho(1)%array) .AND. dealloc_pw_to_deriv_rho) THEN
+            DO idir = 1, 3
+               CALL pw_pool%give_back_pw(pw_to_deriv_rho(idir))
+            END DO
+         END IF
+
+         DO ispin = 1, 2
+            CALL smooth_cutoff(pot=vxc_rho(ispin)%array, rho=rho, rhoa=rhoa, rhob=rhob, &
+                               rho_cutoff=rho_cutoff*density_smooth_cut_range, &
+                               rho_smooth_cutoff_range=density_smooth_cut_range)
+         END DO
+      ELSE
       DO ispin = 1, nspins
 
          IF (lsd) THEN
@@ -747,6 +855,7 @@ CONTAINS
          CALL xc_pw_smooth(v_drho_r, vxc_rho(ispin), xc_rho_smooth_id)
          CALL pw_pool%give_back_pw(v_drho_r)
       END DO
+      END IF
 
       CALL pw_pool%give_back_pw(vxc_g)
       CALL pw_pool%give_back_pw(tmp_g)
