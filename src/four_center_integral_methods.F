@@ -10,9 +10,13 @@
 ! **************************************************************************************************
 MODULE four_center_integral_methods
    USE cell_types,                      ONLY: cell_type
-   USE four_center_integral_interface,  ONLY: evaluate_deriv_eri,&
+   USE four_center_integral_interface,  ONLY: accumulate_four_center_stage,&
+                                              ensure_four_center_stage,&
+                                              evaluate_deriv_eri,&
                                               evaluate_eri,&
+                                              evaluate_eri_ket_stage,&
                                               four_center_integral_context_type,&
+                                              four_center_stage_max_elems,&
                                               prepare_four_center_batch
    USE four_center_integral_preparation,ONLY: min_image_gap_sq,&
                                               prepare_eri4_pair
@@ -293,9 +297,9 @@ CONTAINS
       INTEGER, DIMENSION(*)                              :: nimages
       LOGICAL, INTENT(IN)                                :: do_periodic
 
-      INTEGER                                            :: list_ij, list_kl, lmax(4), lmin(4), &
-                                                            max_l, nelements_ij, nelements_kl, &
-                                                            nproducts
+      INTEGER :: la, lb, lc, ld, list_ij, list_kl, lmax(4), lmin(4), max_l, min_r_stage, &
+         n_bra_stage, n_stage_blks, nelements_ij, nelements_kl, nla, nlb, nproducts
+      INTEGER(int_8)                                     :: n_ket_c, n_ket_d, stage_total
 
       cart_estimate = 0.0_dp
       neris_tmp = 0
@@ -316,6 +320,50 @@ CONTAINS
       lmax = [la_max, lb_max, lc_max, ld_max]
       max_l = SUM(lmax)
 
+      ! Require >2x theoretical radial FMA reduction K*R > 2*(K + R) using the
+      ! already-screened ket pair count nelements_kl (K>=3, R>=3) and keep
+      ! low-multiplicity pure s/p quartets (R <= 4) on the fused direct kernels,
+      ! enforcing the per-thread stage workspace cap.
+      IF (nelements_kl >= 3) THEN
+         min_r_stage = (2*nelements_kl)/(nelements_kl - 2) + 1
+         IF (MAXVAL(lmax) <= 1) min_r_stage = MAX(min_r_stage, 5)
+         n_bra_stage = 0
+         n_stage_blks = 0
+         DO la = la_min, la_max
+            nla = SIZE(contraction_a(la)%weights, 1)
+            DO lb = lb_min, lb_max
+               nlb = SIZE(contraction_b(lb)%weights, 1)
+               IF (nla*nlb >= min_r_stage) THEN
+                  n_bra_stage = n_bra_stage + nso(la)*nso(lb)
+                  n_stage_blks = n_stage_blks + 1
+               END IF
+            END DO
+         END DO
+         IF (n_stage_blks > 0) THEN
+            n_ket_c = 0
+            DO lc = lc_min, lc_max
+               n_ket_c = n_ket_c + INT(nso(lc)*SIZE(contraction_c(lc)%weights, 1), int_8)
+            END DO
+            n_ket_d = 0
+            DO ld = ld_min, ld_max
+               n_ket_d = n_ket_d + INT(nso(ld)*SIZE(contraction_d(ld)%weights, 1), int_8)
+            END DO
+            stage_total = INT(n_bra_stage, int_8)*n_ket_c*n_ket_d
+            n_stage_blks = n_stage_blks*(lc_max - lc_min + 1)*(ld_max - ld_min + 1)
+            IF (stage_total > 0_int_8 .AND. stage_total <= INT(four_center_stage_max_elems, int_8)) THEN
+               CALL ensure_four_center_stage(context, INT(stage_total))
+               CALL coulomb4_staged(context, lmin, lmax, max_l, min_r_stage, n_stage_blks, &
+                                    nelements_ij, nelements_kl, pgf_list_ij, pgf_list_kl, &
+                                    primitive_integrals, contraction_a, contraction_b, &
+                                    contraction_c, contraction_d, potential_parameter, &
+                                    neighbor_cells, cell, log10_pmax, log10_eps_schwarz, &
+                                    eps_schwarz, max_contraction_val, cart_estimate, neris_tmp, &
+                                    ee_work2, ee_buffer1, ee_buffer2, do_periodic)
+               RETURN
+            END IF
+         END IF
+      END IF
+
       DO list_ij = 1, nelements_ij
          DO list_kl = 1, nelements_kl
             CALL prepare_four_center_batch(context, pgf_list_ij(list_ij), pgf_list_kl(list_kl), &
@@ -331,6 +379,195 @@ CONTAINS
       END DO
 
    END SUBROUTINE coulomb4
+
+! **************************************************************************************************
+!> \brief Staged bra/ket radial contraction path for coulomb4 reducing KNRS work to KNS + NRS.
+!> \param context thread-local backend workspace owning stage_buf
+!> \param lmin lowest angular momentum on each center
+!> \param lmax highest angular momentum on each center
+!> \param max_l sum of lmax across all four centers
+!> \param min_r_stage minimum bra contraction multiplicity nl_a*nl_b required to stage a block
+!> \param n_stage_blks number of (la, lb, lc, ld) blocks with nl_a*nl_b >= min_r_stage
+!> \param nelements_ij number of screened bra primitive pairs
+!> \param nelements_kl number of screened ket primitive pairs
+!> \param pgf_list_ij screened bra primitive pairs
+!> \param pgf_list_kl screened ket primitive pairs
+!> \param primitive_integrals accumulated spherical shell quartet
+!> \param contraction_a angular transforms and radial weights on A
+!> \param contraction_b angular transforms and radial weights on B
+!> \param contraction_c angular transforms and radial weights on C
+!> \param contraction_d angular transforms and radial weights on D
+!> \param potential_parameter physical radial operator
+!> \param neighbor_cells periodic image translations
+!> \param cell simulation cell
+!> \param log10_pmax logarithmic density bound
+!> \param log10_eps_schwarz logarithmic Schwarz threshold
+!> \param eps_schwarz Schwarz screening threshold
+!> \param max_contraction_val Cartesian-to-spherical contraction bound
+!> \param cart_estimate largest weighted Cartesian estimate encountered
+!> \param neris_tmp Cartesian integral counter
+!> \param ee_work2 thread-local contraction workspace
+!> \param ee_buffer1 thread-local Cartesian integral buffer
+!> \param ee_buffer2 thread-local contraction buffer
+!> \param do_periodic whether periodic boundary conditions are active
+! **************************************************************************************************
+   SUBROUTINE coulomb4_staged(context, lmin, lmax, max_l, min_r_stage, n_stage_blks, &
+                              nelements_ij, nelements_kl, pgf_list_ij, pgf_list_kl, &
+                              primitive_integrals, contraction_a, contraction_b, &
+                              contraction_c, contraction_d, potential_parameter, &
+                              neighbor_cells, cell, log10_pmax, log10_eps_schwarz, &
+                              eps_schwarz, max_contraction_val, cart_estimate, neris_tmp, &
+                              ee_work2, ee_buffer1, ee_buffer2, do_periodic)
+      TYPE(four_center_integral_context_type), &
+         INTENT(INOUT)                                   :: context
+      INTEGER, INTENT(IN)                                :: lmin(4), lmax(4), max_l, min_r_stage, &
+                                                            n_stage_blks, nelements_ij, &
+                                                            nelements_kl
+      TYPE(eri4_pgf_pair_type), INTENT(IN)               :: pgf_list_ij(*), pgf_list_kl(*)
+      REAL(dp), CONTIGUOUS, INTENT(INOUT) :: primitive_integrals(:, :, :, :)
+      TYPE(eri4_contraction_type), INTENT(IN)            :: contraction_a(0:), contraction_b(0:), &
+                                                            contraction_c(0:), contraction_d(0:)
+      TYPE(coulomb_operator_type), INTENT(IN)            :: potential_parameter
+      TYPE(eri4_cell_type), DIMENSION(:), POINTER        :: neighbor_cells
+      TYPE(cell_type), POINTER                           :: cell
+      REAL(dp), INTENT(IN)                               :: log10_pmax, log10_eps_schwarz, &
+                                                            eps_schwarz, max_contraction_val
+      REAL(dp), INTENT(INOUT)                            :: cart_estimate
+      INTEGER(int_8), INTENT(INOUT)                      :: neris_tmp
+      REAL(dp), INTENT(INOUT)                            :: ee_work2(*), ee_buffer1(*), ee_buffer2(*)
+      LOGICAL, INTENT(IN)                                :: do_periodic
+
+      INTEGER :: blk_idx, blk_size, la, lb, lc, ld, list_ij, list_kl, nproducts, nsgf(4), off, &
+         stage_off, s_off_d(lmin(4):lmax(4)), s_off_c(lmin(3):lmax(3)), s_off_b(lmin(2):lmax(2)), &
+         s_off_a(lmin(1):lmax(1)), ns_d(lmin(4):lmax(4)), ns_c(lmin(3):lmax(3)), &
+         ns_b(lmin(2):lmax(2)), ns_a(lmin(1):lmax(1)), nl_d(lmin(4):lmax(4)), &
+         nl_c(lmin(3):lmax(3)), nl_b(lmin(2):lmax(2)), nl_a(lmin(1):lmax(1)), &
+         nc_d(lmin(4):lmax(4)), nc_c(lmin(3):lmax(3)), nc_b(lmin(2):lmax(2)), nc_a(lmin(1):lmax(1))
+      LOGICAL                                            :: any_hit, hit, touched(n_stage_blks)
+      REAL(dp)                                           :: tmp_max
+
+      nsgf = SHAPE(primitive_integrals)
+
+      ! Precompute shell-quartet layout once; offsets and extents are invariant across primitive pairs.
+      off = 0
+      DO la = lmin(1), lmax(1)
+         s_off_a(la) = off; nc_a(la) = nco(la); ns_a(la) = nso(la)
+         nl_a(la) = SIZE(contraction_a(la)%weights, 1)
+         off = off + ns_a(la)*nl_a(la)
+      END DO
+      off = 0
+      DO lb = lmin(2), lmax(2)
+         s_off_b(lb) = off; nc_b(lb) = nco(lb); ns_b(lb) = nso(lb)
+         nl_b(lb) = SIZE(contraction_b(lb)%weights, 1)
+         off = off + ns_b(lb)*nl_b(lb)
+      END DO
+      off = 0
+      DO lc = lmin(3), lmax(3)
+         s_off_c(lc) = off; nc_c(lc) = nco(lc); ns_c(lc) = nso(lc)
+         nl_c(lc) = SIZE(contraction_c(lc)%weights, 1)
+         off = off + ns_c(lc)*nl_c(lc)
+      END DO
+      off = 0
+      DO ld = lmin(4), lmax(4)
+         s_off_d(ld) = off; nc_d(ld) = nco(ld); ns_d(ld) = nso(ld)
+         nl_d(ld) = SIZE(contraction_d(ld)%weights, 1)
+         off = off + ns_d(ld)*nl_d(ld)
+      END DO
+
+      DO list_ij = 1, nelements_ij
+         touched = .FALSE.
+         any_hit = .FALSE.
+         DO list_kl = 1, nelements_kl
+            CALL prepare_four_center_batch(context, pgf_list_ij(list_ij), pgf_list_kl(list_kl), &
+                                           nproducts, log10_pmax, log10_eps_schwarz, &
+                                           neighbor_cells, cell, potential_parameter, max_l, &
+                                           do_periodic, group_images=.TRUE.)
+            IF (nproducts == 0) CYCLE
+
+            blk_idx = 0
+            stage_off = 1
+            DO la = lmin(1), lmax(1)
+               DO lb = lmin(2), lmax(2)
+                  IF (nl_a(la)*nl_b(lb) >= min_r_stage) THEN
+                     DO lc = lmin(3), lmax(3)
+                        DO ld = lmin(4), lmax(4)
+                           blk_idx = blk_idx + 1
+                           blk_size = ns_a(la)*ns_b(lb)*ns_c(lc)*nl_c(lc)*ns_d(ld)*nl_d(ld)
+                           tmp_max = 0.0_dp
+                           CALL evaluate_eri_ket_stage( &
+                              context, la, lb, lc, ld, nc_a(la), nc_b(lb), nc_c(lc), nc_d(ld), &
+                              max_contraction_val, tmp_max, eps_schwarz, neris_tmp, &
+                              nl_c(lc), nl_d(ld), ns_a(la), ns_b(lb), ns_c(lc), ns_d(ld), &
+                              contraction_a(la)%angular, contraction_b(lb)%angular, &
+                              contraction_c(lc)%angular, contraction_d(ld)%angular, &
+                              contraction_c(lc)%weights(:, pgf_list_kl(list_kl)%ipgf), &
+                              contraction_d(ld)%weights(:, pgf_list_kl(list_kl)%jpgf), &
+                              ee_work2, ee_buffer1, ee_buffer2, &
+                              stage_off, blk_size,.NOT. touched(blk_idx), hit)
+                           IF (hit) THEN
+                              touched(blk_idx) = .TRUE.
+                              any_hit = .TRUE.
+                           END IF
+                           stage_off = stage_off + blk_size
+                           cart_estimate = MAX(tmp_max, cart_estimate)
+                        END DO !ld
+                     END DO !lc
+                  ELSE
+                     DO lc = lmin(3), lmax(3)
+                        DO ld = lmin(4), lmax(4)
+                           tmp_max = 0.0_dp
+                           CALL evaluate_eri( &
+                              context, la, lb, lc, ld, nc_a(la), nc_b(lb), nc_c(lc), nc_d(ld), &
+                              nsgf(1), nsgf(2), nsgf(3), nsgf(4), primitive_integrals, &
+                              max_contraction_val, tmp_max, eps_schwarz, neris_tmp, &
+                              s_off_a(la), s_off_b(lb), s_off_c(lc), s_off_d(ld), &
+                              nl_a(la), nl_b(lb), nl_c(lc), nl_d(ld), &
+                              ns_a(la), ns_b(lb), ns_c(lc), ns_d(ld), &
+                              contraction_a(la)%angular, contraction_b(lb)%angular, &
+                              contraction_c(lc)%angular, contraction_d(ld)%angular, &
+                              contraction_a(la)%weights(:, pgf_list_ij(list_ij)%ipgf), &
+                              contraction_b(lb)%weights(:, pgf_list_ij(list_ij)%jpgf), &
+                              contraction_c(lc)%weights(:, pgf_list_kl(list_kl)%ipgf), &
+                              contraction_d(ld)%weights(:, pgf_list_kl(list_kl)%jpgf), &
+                              ee_work2, ee_buffer1, ee_buffer2)
+                           cart_estimate = MAX(tmp_max, cart_estimate)
+                        END DO !ld
+                     END DO !lc
+                  END IF
+               END DO !lb
+            END DO !la
+         END DO !list_kl
+
+         IF (.NOT. any_hit) CYCLE
+
+         blk_idx = 0
+         stage_off = 1
+         DO la = lmin(1), lmax(1)
+            DO lb = lmin(2), lmax(2)
+               IF (nl_a(la)*nl_b(lb) < min_r_stage) CYCLE
+               DO lc = lmin(3), lmax(3)
+                  DO ld = lmin(4), lmax(4)
+                     blk_idx = blk_idx + 1
+                     blk_size = ns_a(la)*ns_b(lb)*ns_c(lc)*nl_c(lc)*ns_d(ld)*nl_d(ld)
+                     IF (touched(blk_idx)) THEN
+                        CALL accumulate_four_center_stage( &
+                           context, stage_off, blk_size, &
+                           ns_a(la), ns_b(lb), ns_c(lc), ns_d(ld), &
+                           nl_a(la), nl_b(lb), nl_c(lc), nl_d(ld), &
+                           contraction_a(la)%weights(:, pgf_list_ij(list_ij)%ipgf), &
+                           contraction_b(lb)%weights(:, pgf_list_ij(list_ij)%jpgf), &
+                           nsgf(1), nsgf(2), nsgf(3), nsgf(4), &
+                           s_off_a(la), s_off_b(lb), s_off_c(lc), s_off_d(ld), &
+                           primitive_integrals)
+                     END IF
+                     stage_off = stage_off + blk_size
+                  END DO !ld
+               END DO !lc
+            END DO !lb
+         END DO !la
+      END DO !list_ij
+
+   END SUBROUTINE coulomb4_staged
 
 ! **************************************************************************************************
 !> \brief Accumulate a prepared quartet over the angular momenta of four shell sets.
