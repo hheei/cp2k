@@ -13,6 +13,11 @@
 // #include "../mpiwrap/cp_mpi.h"
 #include "fft_utils.h"
 
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #if defined(__FFTW3)
 #include <fftw3.h>
 
@@ -41,6 +46,13 @@ typedef int fft_key_t[KEY_SIZE];
 // The fifth bit encodes the direction (1 is forward, 0 is backward FFT)
 // 16 == 2^4
 #define FFT_KEY_FORWARD 16
+
+static inline int checked_int_prod2(const int a, const int64_t b) {
+  cp_assert(a >= 0 && b >= 0);
+  const int64_t prod = (int64_t)a * b;
+  cp_assert(prod <= INT_MAX);
+  return (int)prod;
+}
 
 /*******************************************************************************
  * \brief Fill the size and stride fields of a key for a non-Guru FFT.
@@ -88,12 +100,18 @@ static inline void set_nd_key(int *key, const int rank, const int fft_size[3],
     key[3 + d] = fft_size[d];
   key[3 + rank] = number_of_ffts;
   key[7] = istride;
-  for (int d = 1; d < rank; d++)
-    key[7 + d] = key[7 + d - 1] * inembed[d - 1];
+  for (int d = 1; d < rank; d++) {
+    const int64_t next_in = (int64_t)key[7 + d - 1] * (int64_t)inembed[d - 1];
+    cp_assert(next_in >= 0 && next_in <= INT_MAX);
+    key[7 + d] = (int)next_in;
+  }
   key[7 + rank] = idist;
   key[11] = ostride;
-  for (int d = 1; d < rank; d++)
-    key[11 + d] = key[11 + d - 1] * onembed[d - 1];
+  for (int d = 1; d < rank; d++) {
+    const int64_t next_out = (int64_t)key[11 + d - 1] * (int64_t)onembed[d - 1];
+    cp_assert(next_out >= 0 && next_out <= INT_MAX);
+    key[11 + d] = (int)next_out;
+  }
   key[11 + rank] = odist;
 }
 
@@ -158,6 +176,7 @@ static inline void get_key_2d(const bool direction, const int fft_size[2],
                               int *key) {
   cp_assert((!inplace || (transpose_in == transpose_out)) &&
             "Inplace plans need the same strides for input and output arrays!");
+  (void)checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
   const int fft_size_3d[3] = {fft_size[0], fft_size[1], 0};
   const int istride = transpose_in ? leading_dimension_in : 1;
   const int idist = transpose_in ? 1 : leading_dimension_in;
@@ -182,6 +201,9 @@ get_key_2d_r2c(const bool direction, const int fft_size[2],
                const bool inplace, int *key) {
   cp_assert((!inplace || (transpose_in == transpose_out)) &&
             "Inplace plans need the same strides for input and output arrays!");
+  (void)checked_int_prod2(fft_size[0], (int64_t)fft_size[1]);
+  const int64_t half = (int64_t)(fft_size[1] / 2) + 1;
+  (void)checked_int_prod2(fft_size[0], inplace ? 2 * half : half);
   const int fft_size_3d[3] = {fft_size[0], fft_size[1], 0};
   const int istride = transpose_in ? leading_dimension_in : 1;
   const int idist = transpose_in ? 1 : leading_dimension_in;
@@ -206,7 +228,11 @@ static inline void get_key_3d(const bool direction, const int fft_size[3],
                               int *key) {
   cp_assert((!inplace || (transpose_in == transpose_out)) &&
             "Inplace plans need the same strides for input and output arrays!");
-  const int volume = fft_size[0] * fft_size[1] * fft_size[2];
+  cp_assert(fft_size[0] >= 0 && fft_size[1] >= 0 && fft_size[2] >= 0);
+  const int64_t volume_i64 =
+      (int64_t)fft_size[0] * (int64_t)fft_size[1] * (int64_t)fft_size[2];
+  cp_assert(volume_i64 >= 0 && volume_i64 <= INT_MAX);
+  const int volume = (int)volume_i64;
   const int istride = transpose_in ? number_of_ffts : 1;
   const int idist = transpose_in ? 1 : volume;
   const int ostride = transpose_out ? number_of_ffts : 1;
@@ -230,8 +256,18 @@ static inline void get_key_3d_r2c(const bool direction, const int fft_size[3],
                                   const bool inplace, int *key) {
   cp_assert((!inplace || (transpose_in == transpose_out)) &&
             "Inplace plans need the same strides for input and output arrays!");
-  const int real_volume = fft_size[0] * fft_size[1] * fft_size[2];
-  const int complex_volume = fft_size[0] * fft_size[1] * (fft_size[2] / 2 + 1);
+  cp_assert(fft_size[0] >= 0 && fft_size[1] >= 0 && fft_size[2] >= 0);
+  const int64_t real_volume_i64 =
+      (int64_t)fft_size[0] * (int64_t)fft_size[1] * (int64_t)fft_size[2];
+  const int64_t complex_volume_i64 = (int64_t)fft_size[0] *
+                                     (int64_t)fft_size[1] *
+                                     ((int64_t)(fft_size[2] / 2) + 1);
+  const int64_t max_volume_i64 =
+      inplace ? 2 * complex_volume_i64 : real_volume_i64;
+  cp_assert(real_volume_i64 >= 0 && real_volume_i64 <= INT_MAX);
+  cp_assert(max_volume_i64 >= 0 && max_volume_i64 <= INT_MAX);
+  const int real_volume = (int)real_volume_i64;
+  const int complex_volume = (int)complex_volume_i64;
   const int input_volume =
       direction ? (inplace ? 2 * complex_volume : real_volume) : complex_volume;
   const int output_volume =
@@ -314,10 +350,12 @@ static inline void get_key_guru_r2c(const bool direction, int rank,
 }
 
 /*******************************************************************************
- * \brief Determine buffer size for a local FFT from a key
+ * \brief Determine input and output element counts for a local FFT from a key
  * \author Frederick Stein
  ******************************************************************************/
-static inline int get_buffer_size_from_key(const fft_key_t key) {
+static inline void get_buffer_sizes_from_key(const fft_key_t key,
+                                             size_t *in_elems,
+                                             size_t *out_elems) {
   const int rank = key[0] % 4;
   const bool is_r2c = (key[0] & FFT_KEY_R2C) == FFT_KEY_R2C;
   const bool direction = (key[0] & FFT_KEY_FORWARD) == FFT_KEY_FORWARD;
@@ -325,30 +363,34 @@ static inline int get_buffer_size_from_key(const fft_key_t key) {
   int used = 4;
   while (used > 0 && key[3 + used - 1] == 0)
     used--;
-  if (used == 0)
-    return 0;
-  int max_span = 1;
+  if (used == 0) {
+    *in_elems = 0;
+    *out_elems = 0;
+    return;
+  }
   for (int side = 0; side < 2; side++) {
     const int *strides = (side == 0) ? &key[7] : &key[11];
-    int span = 1;
+    size_t span = 1;
+    const bool complex_side =
+        is_r2c && ((side == 0 && !direction) || (side == 1 && direction));
+    const bool real_side = is_r2c && !complex_side;
     for (int d = 0; d < used; d++) {
       int n = key[3 + d];
-      const bool complex_side =
-          (side == 0 && !direction) || (side == 1 && direction);
-      if (is_r2c && d == rank - 1) {
-        const int half = n / 2 + 1;
-        if (complex_side)
-          n = inplace ? 2 * half : half;
-        else
-          n = inplace ? 2 * half : n;
+      if (d == rank - 1) {
+        if (complex_side) {
+          n = n / 2 + 1;
+        } else if (real_side) {
+          n = inplace ? 2 * (n / 2 + 1) : n;
+        }
       }
       if (n > 1)
-        span += (n - 1) * strides[d];
+        span += (size_t)(n - 1) * (size_t)strides[d];
     }
-    if (span > max_span)
-      max_span = span;
+    if (side == 0)
+      *in_elems = span;
+    else
+      *out_elems = span;
   }
-  return max_span;
 }
 
 /*******************************************************************************
