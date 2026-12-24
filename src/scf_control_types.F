@@ -25,7 +25,7 @@ MODULE scf_control_types
    USE ieee_arithmetic,                 ONLY: ieee_is_finite
    USE input_constants,                 ONLY: &
         atomic_guess, diag_ot, diag_update_method_adiis, diag_update_method_mixing, direct_p_mix, &
-        external_density_guess, general_roks, high_spin_roks, no_guess, no_mix, &
+        external_density_guess, general_roks, high_spin_roks, momtype_step, no_guess, no_mix, &
         ot_algo_taylor_or_diag, outer_scf_basis_center_opt, outer_scf_cdft_constraint, &
         outer_scf_ddapc_constraint, outer_scf_none, outer_scf_optimizer_bisect, &
         outer_scf_optimizer_broyden, outer_scf_optimizer_diis, outer_scf_optimizer_newton, &
@@ -76,7 +76,8 @@ MODULE scf_control_types
              scf_c_create, &
              scf_c_read_parameters, &
              scf_c_release, &
-             scf_c_write_parameters
+             scf_c_write_parameters, &
+             uses_step
 
 ! **************************************************************************************************
 !> \brief contains the parameters needed by a scf run
@@ -128,6 +129,12 @@ MODULE scf_control_types
       !  2 when the atomic guess method has been used
       INTEGER                               :: mom_start = -1
       INTEGER                               :: mom_type = -1
+      ! state-targeted energy projection: level shift for each spin if given explicitly,
+      ! otherwise the margin added to the frontier orbital gap
+      LOGICAL                               :: step_shift_explicit = .FALSE., &
+                                               step_dynamic = .FALSE.
+      REAL(KIND=dp), DIMENSION(2)           :: step_shift = 0.0_dp
+      REAL(KIND=dp)                         :: step_margin = 0.0_dp
       REAL(KIND=dp)                         :: eps_iter = -1.0_dp
       REAL(KIND=dp)                         :: eps_adapt = -1.0_dp
       TYPE(qs_ot_settings_type)             :: ot_settings = qs_ot_settings_type()
@@ -183,6 +190,18 @@ CONTAINS
       has_fixed_ot_virtuals = scf_control%use_ot .AND. ANY(scf_control%added_mos > 0) .AND. &
                               .NOT. (dft_smear .OR. scf_control%smear%do_smear)
    END FUNCTION has_fixed_ot_virtuals
+
+! **************************************************************************************************
+!> \brief Whether the SCF follows a selected state with the state-targeted energy projection.
+!> \param scf_control SCF settings
+!> \return true for diagonalization with MOM_TYPE STEP
+! **************************************************************************************************
+   PURE LOGICAL FUNCTION uses_step(scf_control)
+      TYPE(scf_control_type), INTENT(IN)                 :: scf_control
+
+      uses_step = scf_control%use_diag .AND. scf_control%diagonalization%mom .AND. &
+                  scf_control%diagonalization%mom_type == momtype_step
+   END FUNCTION uses_step
 
 ! **************************************************************************************************
 !> \brief allocates and initializes an scf control object with the default values
@@ -368,9 +387,9 @@ CONTAINS
       CHARACTER(LEN=default_string_length), &
          DIMENSION(:), POINTER                           :: added_mos
       INTEGER                                            :: added_mos_value, cholesky_flag, handle, &
-                                                            i, ialgo
-      LOGICAL                                            :: do_mixing, explicit
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: roks_parameter
+                                                            i, ialgo, mom_type
+      LOGICAL                                            :: do_mixing, do_mom, explicit
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: roks_parameter, step_shift
       TYPE(section_vals_type), POINTER                   :: adiis_section, gce_section, &
                                                             mixing_section, outer_scf_section, &
                                                             scf_section, smear_section
@@ -471,6 +490,42 @@ CONTAINS
 
             CALL section_vals_val_get(scf_section, "MOM%PROJ_FORMULA", &
                                       i_val=scf_control%diagonalization%mom_proj_formula)
+
+            CALL section_vals_val_get(scf_section, "MOM%STEP_MARGIN", &
+                                      r_val=scf_control%diagonalization%step_margin)
+
+            CALL section_vals_val_get(scf_section, "MOM%STEP_DYNAMIC", &
+                                      l_val=scf_control%diagonalization%step_dynamic)
+
+            CALL section_vals_val_get(scf_section, "MOM%STEP_SHIFT", &
+                                      explicit=scf_control%diagonalization%step_shift_explicit)
+            IF (scf_control%diagonalization%step_shift_explicit) THEN
+               CALL section_vals_val_get(scf_section, "MOM%STEP_SHIFT", r_vals=step_shift)
+               IF (SIZE(step_shift) > 2) THEN
+                  CPABORT("STEP_SHIFT takes one value, or one value for each spin")
+               END IF
+               scf_control%diagonalization%step_shift(:) = [step_shift(1), step_shift(SIZE(step_shift))]
+            END IF
+            IF (.NOT. ieee_is_finite(scf_control%diagonalization%step_margin) .OR. &
+                .NOT. ALL(ieee_is_finite(scf_control%diagonalization%step_shift))) THEN
+               CPABORT("STEP_SHIFT and STEP_MARGIN must be finite")
+            END IF
+            IF (scf_control%diagonalization%step_margin < 0.0_dp .OR. &
+                ANY(scf_control%diagonalization%step_shift < 0.0_dp)) THEN
+               CPABORT("STEP_SHIFT and STEP_MARGIN must not be negative")
+            END IF
+
+            IF (scf_control%diagonalization%mom_type == momtype_step) THEN
+               ! Without DIIS each STEP iteration lowers the energy, away from a state that is not a minimum.
+               CALL section_vals_val_get(scf_section, "EPS_DIIS", explicit=explicit)
+               IF (.NOT. explicit) scf_control%eps_diis = 1.0E3_dp
+            END IF
+         END IF
+      ELSE
+         CALL section_vals_val_get(scf_section, "MOM%_SECTION_PARAMETERS_", l_val=do_mom)
+         CALL section_vals_val_get(scf_section, "MOM%MOM_TYPE", i_val=mom_type)
+         IF (do_mom .AND. mom_type == momtype_step) THEN
+            CPABORT("MOM_TYPE STEP requires SCF%DIAGONALIZATION; it is not available with OT")
          END IF
       END IF
       ! Read ADIIS section
@@ -764,6 +819,19 @@ CONTAINS
             IF (scf_control%diagonalization%mom) THEN
                ! TODO extend the output with further parameters
                WRITE (UNIT=output_unit, FMT="(T25,A)") "MOM enabled"
+               IF (uses_step(scf_control)) THEN
+                  IF (scf_control%diagonalization%step_shift_explicit) THEN
+                     WRITE (UNIT=output_unit, FMT="(T25,A,T61,2F10.6)") &
+                        "STEP level shift [a.u.]:", scf_control%diagonalization%step_shift
+                  ELSE
+                     WRITE (UNIT=output_unit, FMT="(T25,A,T71,F10.6)") &
+                        "STEP level shift [a.u.]: |gap| +", scf_control%diagonalization%step_margin
+                  END IF
+                  IF (scf_control%diagonalization%step_dynamic) THEN
+                     WRITE (UNIT=output_unit, FMT="(T25,A,T80,L1)") &
+                        "STEP dynamic shift:", scf_control%diagonalization%step_dynamic
+                  END IF
+               END IF
             END IF
 
             IF (scf_control%mixing_method > 0 .AND. .NOT. scf_control%use_ot .AND. &

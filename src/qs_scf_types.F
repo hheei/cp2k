@@ -158,6 +158,14 @@ MODULE qs_scf_types
       TYPE(cp_fm_type), DIMENSION(:), POINTER          :: mom_ref_mo_coeff => NULL()
       !> MOM-related work matrices
       TYPE(cp_fm_type), DIMENSION(:), POINTER          :: mom_overlap => NULL(), mom_s_mo_coeff => NULL()
+      !> level shift of the state-targeted energy projection for each spin
+      REAL(KIND=dp), DIMENSION(2)                      :: step_shift = 0.0_dp
+      !> physical HOMO-LUMO gap from the previous converged STEP geometry (for STEP_DYNAMIC)
+      REAL(KIND=dp), DIMENSION(2)                      :: step_last_gap = 0.0_dp
+      !> whether step_last_gap(ispin) holds a valid canonicalized gap from a previous converged geometry
+      LOGICAL, DIMENSION(2)                            :: step_last_gap_valid = .FALSE.
+      !> whether the user has been told that the occupied orbitals are far from this state
+      LOGICAL                                          :: step_warned = .FALSE.
    END TYPE qs_scf_env_type
 
 CONTAINS
@@ -282,6 +290,8 @@ CONTAINS
          DEALLOCATE (scf_env%scf_subspace_buffer)
       END IF
       CALL cp_fm_release(scf_env%mom_ref_mo_coeff)
+      CALL cp_fm_release(scf_env%mom_overlap)
+      CALL cp_fm_release(scf_env%mom_s_mo_coeff)
 
       CALL timestop(handle)
 

@@ -1,0 +1,59 @@
+&GLOBAL
+  PRINT_LEVEL low
+  PROJECT h2o_pbe_step_s1_geo
+  RUN_TYPE geo_opt
+&END GLOBAL
+
+&MOTION
+  &GEO_OPT
+    MAX_ITER 3
+    OPTIMIZER BFGS
+  &END GEO_OPT
+&END MOTION
+
+&FORCE_EVAL
+  METHOD Quickstep
+  &DFT
+    BASIS_SET_FILE_NAME BASIS_SET
+    MULTIPLICITY 1
+    POTENTIAL_FILE_NAME POTENTIAL
+    UKS .true.
+    WFN_RESTART_FILE_NAME h2o_pbe_step_s1-RESTART.wfn
+    &MGRID
+      CUTOFF 200
+    &END MGRID
+    &SCF
+      ADDED_MOS 5
+      EPS_SCF 1.0E-7
+      MAX_DIIS 8
+      MAX_SCF 50
+      SCF_GUESS restart
+      &MOM
+        MOM_TYPE STEP
+        STEP_SHIFT 0.6 0.8
+      &END MOM
+    &END SCF
+    &XC
+      &XC_FUNCTIONAL pbe
+      &END XC_FUNCTIONAL
+    &END XC
+  &END DFT
+  &SUBSYS
+    &CELL
+      ABC 5.0 5.0 5.0
+    &END CELL
+    &COORD
+      O   0.000000    0.000000   -0.065587
+      H   0.000000   -0.757136    0.520545
+      H   0.000000    0.757136    0.520545
+    &END COORD
+    &KIND H
+      BASIS_SET DZVP-GTH-PADE
+      POTENTIAL GTH-PADE-q1
+    &END KIND
+    &KIND O
+      BASIS_SET DZVP-GTH-PADE
+      POTENTIAL GTH-PADE-q6
+    &END KIND
+  &END SUBSYS
+&END FORCE_EVAL

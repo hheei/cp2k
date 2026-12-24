@@ -10,18 +10,22 @@
 ! **************************************************************************************************
 MODULE qs_mom_types
    USE bibliography,                    ONLY: Barca2018,&
+                                              CarterFenk2020,&
                                               Gilbert2008
    USE input_constants,                 ONLY: momproj_norm,&
                                               momproj_sum,&
                                               momtype_imom,&
-                                              momtype_mom
+                                              momtype_mom,&
+                                              momtype_step
    USE input_keyword_types,             ONLY: keyword_create,&
                                               keyword_release,&
                                               keyword_type
    USE input_section_types,             ONLY: section_add_keyword,&
                                               section_create,&
                                               section_type
-   USE input_val_types,                 ONLY: integer_t
+   USE input_val_types,                 ONLY: integer_t,&
+                                              real_t
+   USE kinds,                           ONLY: dp
    USE string_utilities,                ONLY: s2a
 #include "./base/base_uses.f90"
 
@@ -62,8 +66,8 @@ CONTAINS
                           "The MOM procedures activated by this section are only active for diagonalization "// &
                           "methods, i.e. not with minimization methods based on OT. "// &
                           "Incompatible with core-level excitation spectra (XAS).", &
-                          n_keywords=8, n_subsections=0, repeats=.FALSE., &
-                          citations=[Gilbert2008, Barca2018])
+                          n_keywords=11, n_subsections=0, repeats=.FALSE., &
+                          citations=[Gilbert2008, Barca2018, CarterFenk2020])
 
       NULLIFY (keyword)
 
@@ -79,12 +83,21 @@ CONTAINS
       CALL keyword_create(keyword, __LOCATION__, name="MOM_TYPE", &
                           description="Revision of the maximum overlap method to be used", &
                           usage="MOM_TYPE mom", default_i_val=momtype_mom, &
-                          enum_c_vals=s2a("MOM", "IMOM"), &
+                          enum_c_vals=s2a("MOM", "IMOM", "STEP"), &
                           enum_desc=s2a( &
                           "Originally proposed MOM protocol which uses molecular orbitals"// &
                           " from the previous SCF cycle as reference", &
-                          "Initial-MOM which uses molecular orbitals of the initial guess as reference"), &
-                          enum_i_vals=[momtype_mom, momtype_imom])
+                          "Initial-MOM which uses molecular orbitals of the initial guess as reference", &
+                          "State-targeted energy projection: lowers the orbitals occupied in the previous SCF "// &
+                          "cycle by a level shift and then occupies the lowest orbitals. It follows the state "// &
+                          "of the initial guess, or the one selected with DEOCC_* and OCC_*. Orbital energies "// &
+                          "and forces do not contain the shift. The occupied orbitals come first in the output "// &
+                          "and in the restart file: continue from that file without DEOCC_* and OCC_*. "// &
+                          "Needs ALGORITHM STANDARD and DIIS (sets a large default EPS_DIIS so DIIS starts once "// &
+                          "history exists). "// &
+                          "MAX_DIIS 8 often saves many iterations. "// &
+                          "Not available with k-points, ROKS or smearing."), &
+                          enum_i_vals=[momtype_mom, momtype_imom, momtype_step])
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -142,6 +155,50 @@ CONTAINS
                           type_of_var=integer_t, &
                           default_i_val=0, &
                           usage="OCC_BETA 12 15 ...")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="STEP_SHIFT", &
+                          description="Level shift of MOM_TYPE STEP: one value, or one value for alpha and one for "// &
+                          "beta orbitals. It must exceed the amount by which occupied orbitals lie above "// &
+                          "unoccupied ones; larger values slow down the convergence. By default the shift is "// &
+                          "|E(HOMO)-E(LUMO)| + STEP_MARGIN, obtained at the beginning of every SCF run from one "// &
+                          "additional diagonalization, where HOMO and LUMO refer to the target state. "// &
+                          "With STEP_DYNAMIC enabled, an explicit STEP_SHIFT seeds the initial geometry "// &
+                          "(and is retained for spins lacking virtual MOs), while subsequent geometries "// &
+                          "with valid HOMO-LUMO gaps are governed by STEP_MARGIN.", &
+                          repeats=.FALSE., &
+                          n_var=-1, &
+                          type_of_var=real_t, &
+                          unit_str="hartree", &
+                          usage="STEP_SHIFT [eV] 4.0")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="STEP_MARGIN", &
+                          description="Energy added to |E(HOMO)-E(LUMO)| when STEP_SHIFT is not given. "// &
+                          "A larger value, for example 0.5, is safer for holes in deep orbitals", &
+                          repeats=.FALSE., &
+                          n_var=1, &
+                          type_of_var=real_t, &
+                          unit_str="hartree", &
+                          default_r_val=0.1_dp, &
+                          usage="STEP_MARGIN [hartree] 0.1")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="STEP_DYNAMIC", &
+                          description="Adapt the STEP level shift per geometry from the canonicalized frontier "// &
+                          "orbital gap of the previous converged geometry. When STEP_SHIFT is given, it seeds "// &
+                          "the initial geometry and is retained for spins lacking virtual MOs; otherwise the "// &
+                          "initial geometry uses the probe solve. Spins with valid HOMO-LUMO gaps above "// &
+                          "0.01 Ha use zero shift, while inverted or narrow-gap spins use "// &
+                          "max(0, E_HOMO - E_LUMO) + STEP_MARGIN. Constant within each SCF loop for DIIS "// &
+                          "consistency.", &
+                          repeats=.FALSE., &
+                          default_l_val=.FALSE., &
+                          lone_keyword_l_val=.TRUE., &
+                          usage="STEP_DYNAMIC T")
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
