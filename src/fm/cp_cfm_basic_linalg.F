@@ -14,20 +14,23 @@
 !> \author Joost VandeVondele
 ! **************************************************************************************************
 MODULE cp_cfm_basic_linalg
-   USE OMP_LIB,                         ONLY: omp_get_max_threads
-   USE cp_blacs_env,                    ONLY: cp_blacs_env_type
-   USE cp_cfm_types,                    ONLY: cp_cfm_create,&
-                                              cp_cfm_get_info,&
-                                              cp_cfm_release,&
-                                              cp_cfm_to_cfm,&
-                                              cp_cfm_type
-   USE cp_fm_struct,                    ONLY: cp_fm_struct_equivalent
-   USE cp_fm_types,                     ONLY: cp_fm_type
-   USE cp_log_handling,                 ONLY: cp_to_string
-   USE kahan_sum,                       ONLY: accurate_dot_product
-   USE kinds,                           ONLY: dp
-   USE mathconstants,                   ONLY: z_one,&
-                                              z_zero
+   USE OMP_LIB, ONLY: omp_get_max_threads
+   USE cp_blacs_env, ONLY: cp_blacs_env_type
+   USE cp_cfm_types, ONLY: cp_cfm_create, &
+                           cp_cfm_get_info, &
+                           cp_cfm_release, &
+                           cp_cfm_to_cfm, &
+                           cp_cfm_type
+   USE cp_fm_struct, ONLY: cp_fm_struct_equivalent
+   USE cp_fm_types, ONLY: cp_fm_type
+   USE cp_log_handling, ONLY: cp_to_string
+   USE kahan_sum, ONLY: accurate_dot_product
+   USE kinds, ONLY: dp
+   USE mathconstants, ONLY: z_one, &
+                            z_zero
+#if defined(__parallel)
+   USE cp_blas_threads_api, ONLY: cp_blas_threads_raise, cp_blas_threads_restore
+#endif
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -109,7 +112,9 @@ CONTAINS
 #if defined(__parallel)
       ! Use LU decomposition
       desca(:) = matrix_lu%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pzgetrf(n, n, a(1, 1), 1, 1, desca, ipivot, info)
+      CALL cp_blas_threads_restore()
       myprow = matrix_lu%matrix_struct%context%mepos(1)
       mypcol = matrix_lu%matrix_struct%context%mepos(2)
       nprow = matrix_lu%matrix_struct%context%num_pe(1)
@@ -486,7 +491,9 @@ CONTAINS
                            row_indices=row_indices, col_indices=col_indices)
 
       desca(:) = matrix_a%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pzgetrf(nrow_global, nrow_global, a(1, 1), 1, 1, desca, ipivot, info)
+      CALL cp_blas_threads_restore()
 
       counter = 0
       DO irow = 1, nrow_local
@@ -610,8 +617,10 @@ CONTAINS
       descb(:) = matrix_b%matrix_struct%descriptor(:)
       descc(:) = matrix_c%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_raise()
       CALL pzgemm(transa, transb, m, n, k, alpha, a(1, 1), i_a, j_a, desca, &
                   b(1, 1), i_b, j_b, descb, beta, c(1, 1), i_c, j_c, descc)
+      CALL cp_blas_threads_restore()
 #else
       lda = SIZE(a, 1)
       ldb = SIZE(b, 1)
@@ -763,7 +772,9 @@ CONTAINS
 #if defined(__parallel)
       desca(:) = matrix_a%matrix_struct%descriptor(:)
       descb(:) = general_a%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pzgetrf(nrow_global, nrow_global, a(1, 1), 1, 1, desca, ipivot, info)
+      CALL cp_blas_threads_restore()
       IF (PRESENT(determinant)) THEN
          CALL cp_cfm_get_info(matrix_a, nrow_local=nrow_local, ncol_local=ncol_local, &
                               row_indices=row_indices, col_indices=col_indices)
@@ -796,8 +807,10 @@ CONTAINS
          CALL matrix_a%matrix_struct%para_env%prod(determinant)
       END IF
 
+      CALL cp_blas_threads_raise()
       CALL pzgetrs("N", nrow_global, nrow_global, a(1, 1), 1, 1, desca, &
                    ipivot, a_general(1, 1), 1, 1, descb, info)
+      CALL cp_blas_threads_restore()
 #else
       lda = SIZE(a, 1)
       ldb = SIZE(a_general, 1)
@@ -858,8 +871,10 @@ CONTAINS
       ! do LU decomposition
 #if defined(__parallel)
       desca = matrix%matrix_struct%descriptor
+      CALL cp_blas_threads_raise()
       CALL pzgetrf(nrows_global, nrows_global, &
                    mat(1, 1), 1, 1, desca, ipivot, info)
+      CALL cp_blas_threads_restore()
 #else
       lda = SIZE(mat, 1)
       CALL zgetrf(nrows_global, nrows_global, &
@@ -877,8 +892,10 @@ CONTAINS
       liwork = INT(iwork1(1))
       ALLOCATE (work(lwork))
       ALLOCATE (iwork(liwork))
+      CALL cp_blas_threads_raise()
       CALL pzgetri(nrows_global, mat(1, 1), 1, 1, desca, &
                    ipivot, work, lwork, iwork, liwork, info)
+      CALL cp_blas_threads_restore()
       DEALLOCATE (iwork)
 #else
       CALL zgetri(nrows_global, mat(1, 1), lda, ipivot, work1, -1, info)
@@ -1061,11 +1078,13 @@ CONTAINS
       IF (invert) THEN
 
 #if defined(__parallel)
+         CALL cp_blas_threads_raise()
          CALL pztrsm(side_char, uplo, transa, unit_diag, m, n, al, &
                      triangular_matrix%local_data(1, 1), 1, 1, &
                      triangular_matrix%matrix_struct%descriptor, &
                      matrix_b%local_data(1, 1), 1, 1, &
                      matrix_b%matrix_struct%descriptor(1))
+         CALL cp_blas_threads_restore()
 #else
          CALL ztrsm(side_char, uplo, transa, unit_diag, m, n, al, &
                     triangular_matrix%local_data(1, 1), &
@@ -1076,11 +1095,13 @@ CONTAINS
       ELSE
 
 #if defined(__parallel)
+         CALL cp_blas_threads_raise()
          CALL pztrmm(side_char, uplo, transa, unit_diag, m, n, al, &
                      triangular_matrix%local_data(1, 1), 1, 1, &
                      triangular_matrix%matrix_struct%descriptor, &
                      matrix_b%local_data(1, 1), 1, 1, &
                      matrix_b%matrix_struct%descriptor(1))
+         CALL cp_blas_threads_restore()
 #else
          CALL ztrmm(side_char, uplo, transa, unit_diag, m, n, al, &
                     triangular_matrix%local_data(1, 1), &
@@ -1128,7 +1149,9 @@ CONTAINS
 
 #if defined(__parallel)
       desca(:) = matrix_a%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pztrtri(my_uplo, unit_diag, ncol_global, a(1, 1), 1, 1, desca, info)
+      CALL cp_blas_threads_restore()
 #else
       CALL ztrtri(my_uplo, unit_diag, ncol_global, a(1, 1), ncol_global, info)
 #endif

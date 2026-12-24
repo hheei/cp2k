@@ -96,7 +96,8 @@ MODULE environment
    USE machine,                         ONLY: &
         flush_should_flush, m_cpuid, m_cpuid_name, m_cpuid_static, m_cpuid_vlen, m_cpuinfo, &
         m_energy, m_getexe, m_memory_details, m_omp_get_stacksize, m_omp_trace_issues, m_procrun
-   USE message_passing,                 ONLY: mp_collect_timings,&
+   USE message_passing,                 ONLY: cp2k_is_parallel,&
+                                              mp_collect_timings,&
                                               mp_para_env_type
    USE mp_perf_env,                     ONLY: add_mp_perf_env,&
                                               describe_mp_perf_env,&
@@ -1278,9 +1279,11 @@ CONTAINS
       CALL cp_fm_setup(mm_type)
 
       CALL section_vals_val_get(fm_section, "THREADED_BLAS", l_val=threaded_blas)
-      nthreads = cp_blas_threads_setup(MERGE(1_C_INT, 0_C_INT, threaded_blas))
-      IF (threaded_blas .AND. output_unit > 0) THEN
-         WRITE (output_unit, '(T2,A,T71,I10)') "GLOBAL| BLAS threads during ScaLAPACK calls", nthreads
+      IF (cp2k_is_parallel) THEN
+         nthreads = cp_blas_threads_setup(MERGE(1_C_INT, 0_C_INT, threaded_blas))
+         IF (threaded_blas .AND. output_unit > 0) THEN
+            WRITE (output_unit, '(T2,A,T71,I10)') "GLOBAL| BLAS threads during ScaLAPACK calls", nthreads
+         END IF
       END IF
 
    END SUBROUTINE fm_setup

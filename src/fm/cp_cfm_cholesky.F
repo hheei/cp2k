@@ -11,6 +11,9 @@
 !>      12.2002 Moved routines from cp_cfm_basic_linalg to this new module [Rocco Meli]
 ! **************************************************************************************************
 MODULE cp_cfm_cholesky
+#if defined(__parallel)
+   USE cp_blas_threads_api, ONLY: cp_blas_threads_raise, cp_blas_threads_restore
+#endif
    USE cp_cfm_types, ONLY: cp_cfm_type
    USE kinds, ONLY: dp
 #if defined(__DLAF)
@@ -88,7 +91,9 @@ CONTAINS
          CALL cp_cfm_pzpotrf_dlaf('U', my_n, a(:, :), 1, 1, desca, info)
       ELSE
 #endif
+         CALL cp_blas_threads_raise()
          CALL pzpotrf('U', my_n, a(1, 1), 1, 1, desca, info)
+         CALL cp_blas_threads_restore()
 #if defined(__DLAF)
       END IF
 #endif
@@ -157,7 +162,9 @@ CONTAINS
          CALL cp_cfm_pzpotri_dlaf('U', my_n, aa(:, :), 1, 1, desca, info)
       ELSE
 #endif
+         CALL cp_blas_threads_raise()
          CALL pzpotri('U', my_n, aa(1, 1), 1, 1, desca, info)
+         CALL cp_blas_threads_restore()
 #if defined(__DLAF)
       END IF
 #endif

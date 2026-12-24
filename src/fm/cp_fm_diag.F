@@ -1288,8 +1288,10 @@ CONTAINS
       lwork = NINT(work(1))
       ALLOCATE (work(lwork))
 
+      CALL cp_blas_threads_raise()
       CALL pdgesvd('V', 'V', m, m, matrix_lu%local_data, 1, 1, desca, eigval, matrix_eigvl%local_data, &
                    1, 1, descu, matrix_eigvr_t%local_data, 1, 1, descvt, work, lwork, myinfo)
+      CALL cp_blas_threads_restore()
 
       IF (matrix_lu%matrix_struct%para_env%is_source() .AND. (myinfo /= 0)) THEN
          CALL cp_fm_error("ERROR in PDGESVD: Matrix diagonalization failed", myinfo, PRESENT(info))

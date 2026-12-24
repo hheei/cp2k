@@ -804,7 +804,7 @@ CONTAINS
                           description="Lets BLAS use all OpenMP threads during ScaLAPACK calls, also if it is limited "// &
                           "to one thread otherwise, e.g. by OPENBLAS_NUM_THREADS=1 or MKL_NUM_THREADS=1. "// &
                           "Without it, all threads but one are idle during these calls. "// &
-                          "Works with MKL and with OpenBLAS built with pthreads.", &
+                          "Works with MKL and with LP64 OpenBLAS built with pthreads.", &
                           usage="THREADED_BLAS", &
                           default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
       CALL section_add_keyword(section, keyword)

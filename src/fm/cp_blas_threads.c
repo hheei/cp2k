@@ -27,7 +27,7 @@ static int set_threads(const int nthreads) {
 #elif defined(_OPENMP) && defined(__OPENBLAS)
 
 #if defined(__linux__)
-#define _GNU_SOURCE
+#define _GNU_SOURCE 1
 #include <sched.h>
 #endif
 #include <omp.h>
@@ -72,7 +72,8 @@ static int set_threads(const int nthreads) {
                      sched_setaffinity(0, sizeof(cpu_set_t), &all_cpus) == 0;
   openblas_set_num_threads(nthreads);
   if (rebind) {
-    sched_setaffinity(0, sizeof(cpu_set_t), &own_cpus);
+    (void)sched_setaffinity(0, sizeof(cpu_set_t),
+                            &own_cpus); // best-effort restore
   }
 #else
   openblas_set_num_threads(nthreads);
@@ -88,6 +89,10 @@ static int set_threads(const int nthreads) {
 static int nthreads_scalapack = 1;
 
 // Setting to restore, -1 = nothing to restore.
+// The OpenBLAS path mutates process-global thread state (nthreads_previous,
+// nthreads_created, and openblas_set_num_threads) and assumes no concurrent
+// independent host threads enter cp_blas_threads_{raise,restore}
+// simultaneously.
 static int nthreads_previous = -1;
 
 /*******************************************************************************

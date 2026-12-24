@@ -13,6 +13,9 @@
 ! **************************************************************************************************
 MODULE cp_cfm_diag
    USE cp_blacs_env, ONLY: cp_blacs_env_type
+#if defined(__parallel)
+   USE cp_blas_threads_api, ONLY: cp_blas_threads_raise, cp_blas_threads_restore
+#endif
    USE cp_cfm_cholesky, ONLY: cp_cfm_cholesky_decompose
    USE cp_cfm_basic_linalg, ONLY: cp_cfm_gemm, &
                                   cp_cfm_column_scale, &
@@ -263,8 +266,10 @@ CONTAINS
       CALL ieee_set_halting_mode(IEEE_ALL, .FALSE.)
 #endif
 #if defined(__parallel)
+      CALL cp_blas_threads_raise()
       CALL pzheevd('V', 'U', n, m(1, 1), 1, 1, descm, eigenvalues(1), v(1, 1), 1, 1, descv, &
                    work(1), lwork, rwork(1), lrwork, iwork(1), liwork, info)
+      CALL cp_blas_threads_restore()
 #else
       CALL zheevd('V', 'U', n, m(1, 1), SIZE(m, 1), eigenvalues(1), &
                   work(1), lwork, rwork(1), lrwork, iwork(1), liwork, info)
@@ -667,10 +672,12 @@ CONTAINS
       CALL ieee_get_halting_mode(IEEE_ALL, halt)
       CALL ieee_set_halting_mode(IEEE_ALL, .FALSE.)
 #endif
+      CALL cp_blas_threads_raise()
       CALL pzhegvx(1, "V", "I", "U", n, a(1, 1), 1, 1, desca, b(1, 1), 1, 1, descb, &
                    vl, vu, 1, neig, abstol, m, nz, w(1), orfac, z(1, 1), 1, 1, descz, &
                    work(1), lwork, rwork(1), lrwork, iwork(1), liwork, ifail(1), &
                    iclustr(1), gap(1), info)
+      CALL cp_blas_threads_restore()
 #if defined (__HAS_IEEE_EXCEPTIONS)
       CALL ieee_set_halting_mode(IEEE_ALL, halt)
 #endif
