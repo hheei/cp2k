@@ -48,6 +48,7 @@ MODULE qs_scf_output
    USE message_passing,                 ONLY: mp_para_env_type
    USE particle_types,                  ONLY: particle_type
    USE physcon,                         ONLY: evolt,&
+                                              femtoseconds,&
                                               kcalmol
    USE preconditioner_types,            ONLY: preconditioner_type
    USE ps_implicit_types,               ONLY: MIXED_BC,&
@@ -845,6 +846,22 @@ CONTAINS
                      "First grid-plane V_grid(z_0) [V] (CP2K sign):  ", esm%v_vac_left*evolt, &
                      "Last grid-plane V_grid(z_Nz-1) [V] (CP2K sign):", esm%v_vac_right*evolt, &
                      "Exchange-correlation energy:                   ", exc_energy
+                  ASSOCIATE (ep => pw_env%poisson_env%parameters%esm_params)
+                     IF (ep%osc_frac_left /= 0.0_dp .OR. ep%osc_frac_right /= 0.0_dp) THEN
+                        WRITE (UNIT=output_unit, FMT="(T3,A,T56,F25.10)") &
+                           "ESM AC time [fs]:                              ", ep%time*femtoseconds
+                        WRITE (UNIT=output_unit, FMT="(T3,A,T56,F25.10)") &
+                           "ESM AC V_left(t) [V]:                          ", esm%v_left_eff*evolt
+                        WRITE (UNIT=output_unit, FMT="(T3,A,T56,F25.10)") &
+                           "ESM AC V_right(t) [V]:                         ", esm%v_right_eff*evolt
+                        WRITE (UNIT=output_unit, FMT="(T3,A,T56,ES25.10)") &
+                           "ESM AC dV_left/dt [Ha/au]:                     ", esm%dv_left_dt
+                        WRITE (UNIT=output_unit, FMT="(T3,A,T56,ES25.10)") &
+                           "ESM AC dV_right/dt [Ha/au]:                    ", esm%dv_right_dt
+                        WRITE (UNIT=output_unit, FMT="(T3,A,T56,ES25.10)") &
+                           "ESM AC electrode power [Ha/au]:                ", esm%p_elec
+                     END IF
+                  END ASSOCIATE
                END ASSOCIATE
             ELSE
                WRITE (UNIT=output_unit, FMT="(/,(T3,A,T56,F25.14))") &

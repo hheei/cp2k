@@ -137,6 +137,24 @@ CONTAINS
                params%esm_params%gce_ref /= ESM_GCE_REF_LEFT) THEN
          CPABORT("ESM BC3L has its metal electrode at z_left; GCE_REF must be METAL_LEFT.")
       END IF
+      CALL section_vals_val_get(esm_section, "OSCILLATING_FRACTION_LEFT", &
+                                r_val=params%esm_params%osc_frac_left)
+      CALL section_vals_val_get(esm_section, "OSCILLATING_FRACTION_RIGHT", &
+                                r_val=params%esm_params%osc_frac_right)
+      IF (params%esm_params%osc_frac_left < 0.0_dp .OR. &
+          params%esm_params%osc_frac_left > 1.0_dp .OR. &
+          params%esm_params%osc_frac_right < 0.0_dp .OR. &
+          params%esm_params%osc_frac_right > 1.0_dp) THEN
+         CPABORT("ESM OSCILLATING_FRACTION_LEFT/RIGHT must lie in [0, 1].")
+      END IF
+      CALL section_vals_val_get(esm_section, "FREQUENCY_LEFT", &
+                                r_val=params%esm_params%freq_left)
+      CALL section_vals_val_get(esm_section, "FREQUENCY_RIGHT", &
+                                r_val=params%esm_params%freq_right)
+      CALL section_vals_val_get(esm_section, "PHASE_LEFT", &
+                                r_val=params%esm_params%phase_left)
+      CALL section_vals_val_get(esm_section, "PHASE_RIGHT", &
+                                r_val=params%esm_params%phase_right)
 
    END SUBROUTINE pw_poisson_read_parameters
 
