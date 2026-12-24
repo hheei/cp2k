@@ -35,6 +35,9 @@ MODULE ps_implicit_types
                                            MIXED_PERIODIC_BC = 2, &
                                            NEUMANN_BC = 3
 
+   INTEGER, PARAMETER, PUBLIC           :: IMPLICIT_ACCEL_NONE = 0, &
+                                           IMPLICIT_ACCEL_ANDERSON = 1
+
    TYPE :: ps_implicit_parameters
       INTEGER                           :: boundary_condition = PERIODIC_BC
       LOGICAL                           :: zero_initial_guess = .FALSE.
@@ -44,6 +47,8 @@ MODULE ps_implicit_types
       INTEGER                           :: neumann_directions = 0
       ! Neumann boundaries in z by a DCT on the density grid, boundary_condition describes the rest
       LOGICAL                           :: use_dct_z = .FALSE.
+      INTEGER                           :: acceleration = IMPLICIT_ACCEL_NONE
+      INTEGER                           :: anderson_history = 5
    END TYPE ps_implicit_parameters
 
    ! Coefficients of a function in G space that are not negligible

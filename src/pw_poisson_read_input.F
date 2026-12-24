@@ -30,7 +30,8 @@ MODULE pw_poisson_read_input
                                               section_vals_type,&
                                               section_vals_val_get
    USE kinds,                           ONLY: dp
-   USE ps_implicit_types,               ONLY: MIXED_BC,&
+   USE ps_implicit_types,               ONLY: IMPLICIT_ACCEL_ANDERSON,&
+                                              MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
                                               PERIODIC_BC
@@ -212,6 +213,14 @@ CONTAINS
       CALL section_vals_val_get(ps_implicit_section, "omega", r_val=params%ps_implicit_params%omega)
       CALL section_vals_val_get(ps_implicit_section, "neumann_directions", &
                                 i_val=params%ps_implicit_params%neumann_directions)
+      CALL section_vals_val_get(ps_implicit_section, "ACCELERATION", &
+                                i_val=params%ps_implicit_params%acceleration)
+      CALL section_vals_val_get(ps_implicit_section, "ANDERSON_HISTORY", &
+                                i_val=params%ps_implicit_params%anderson_history)
+      IF (params%ps_implicit_params%acceleration == IMPLICIT_ACCEL_ANDERSON .AND. &
+          params%ps_implicit_params%anderson_history < 2) THEN
+         CPABORT("ANDERSON_HISTORY must be at least 2 when ACCELERATION ANDERSON is enabled.")
+      END IF
 
       ! parsing DIELECTRIC subsection
       dielectric_section => section_vals_get_subs_vals(ps_implicit_section, "DIELECTRIC")
