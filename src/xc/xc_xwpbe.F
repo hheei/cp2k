@@ -70,11 +70,6 @@ MODULE xc_xwpbe
                                F1 = 0.47965830_dp, &
                                F2 = 6.4753871_dp, &
                                clda = -0.73855876638202240588423_dp
-   REAL(KIND=dp), PARAMETER :: expcutoff = 700.0_dp, &
-                               exei1 = 4.0364_dp, &
-                               exei2 = 1.15198_dp, &
-                               exei3 = 5.03627_dp, &
-                               exei4 = 4.19160_dp
    REAL(KIND=dp), PARAMETER :: smax = 8.572844_dp, &
                                sconst = 18.79622316_dp, &
                                scutoff = 8.3_dp
@@ -390,7 +385,7 @@ CONTAINS
          sqrt_h = SQRT(h)
          t = t_pref*w*sqrt_h
          y = ERFC_SCALED(t)
-         g_q = exei(q)
+         CALL expint_e1_scaled_core(q, g_q)
          one_m_sqa_y = 1.0_dp - sqrt_A*y
          f_val = r*((7.0_dp/30.0_dp)*B + (0.1_dp*C)*bc*r) - (8.0_dp/15.0_dp)*A &
                  - four_rootpi_5*sqrt_m*one_m_sqa_y
@@ -464,7 +459,8 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: rho, ndrho, omega, sscale, sx
       INTEGER, INTENT(IN)                                :: order
 
-      REAL(KIND=dp) :: dQndrho, dQrho, Q, t1, t10, t1001, t1009, t1011, t102, t1024, t1035, t104, &
+      REAL(KIND=dp) :: dg_dq, dQndrho, dQrho, dr_dq, Q, sqrt_q, t1, t10, t1001, t1009, t1011, &
+                       t102, t1024, t1035, t104, &
                        t105, t1052, t1066, t1068, t1069, t108, t109, t11, t110, t111, t113, t115, t116, t117, &
                        t118, t119, t12, t120, t121, t123, t124, t125, t126, t127, t128, t129, t13, t131, t132, &
                        t133, t136, t14, t140, t141, t142, t144, t145, t147, t148, t149, t15, t150, t151, t152, &
@@ -643,13 +639,18 @@ CONTAINS
       t194 = t159*t193
       t195 = t194*t44
       t197 = f12*A
-      t198 = exei(Q)
+      IF (order >= 1) THEN
+         CALL expint_e1_scaled_core(Q, t198, dg_dq)
+      ELSE
+         CALL expint_e1_scaled_core(Q, t198)
+      END IF
       t199 = t71 + DD + t74
       t200 = 0.1e1_dp/t199
       t202 = LOG(t75*t200)
       t205 = SQRT(t199)
       t209 = t115*f34
-      t210 = exer(Q)
+      sqrt_q = SQRT(Q)
+      t210 = pi*ERFC_SCALED(sqrt_q)
       t213 = (t197*t97/t205 - t209*t210)*alpha1
       t214 = omega*t128
       t219 = (t197*t200 - f98*t198)*alpha2
@@ -869,7 +870,8 @@ CONTAINS
          t597 = t596*t222
          t602 = 0.1e1_dp/t227/t75
          t603 = f98*t602
-         t608 = dexerrho(Q, dQrho)
+         dr_dq = t210 - rootpi/sqrt_q
+         t608 = dQrho*dr_dq
          t613 = (t97*(-0.3e1_dp/0.2e1_dp*t221*t597*t409 + t603*t409/ &
                       0.2e1_dp) + f2716*t608*t233)*alpha3*t185
          t617 = f12*t481
@@ -896,7 +898,7 @@ CONTAINS
          t658 = t193*t332
          t659 = t658*t6
          t663 = t273*t409
-         t666 = dexeirho(Q, dQrho)
+         t666 = dQrho*dg_dq
          t669 = (t276*t409 - 2._dp*t197*t663 + t243*t666)*alpha4
          t673 = t97/t205/t199
          t679 = (-t197*t673*t409/0.2e1_dp - t209*t608)*alpha1
@@ -1022,10 +1024,10 @@ CONTAINS
                                                                 *t746*t951) + 0.3e1_dp/0.2e1_dp*(t746)*(t954))*t185
          t962 = t194*t44*t444
          t965 = t271*t918
-         t968 = dexeindrho(Q, dQndrho)
+         t968 = dQndrho*dg_dq
          t971 = t444*t200 - t769*t444
          t972 = t971*t239
-         t979 = dexerndrho(Q, dQndrho)
+         t979 = dQndrho*dr_dq
          t982 = (-t197*t673*t444/0.2e1_dp - t209*t979)*alpha1
          t988 = (-t197*t241*t444 - f98*t968)*alpha2
          t1001 = (t97*(-0.3e1_dp/0.2e1_dp*t221*t597*t444 + t603*t444/ &
@@ -1076,8 +1078,9 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: rho, ndrho, omega, sscale, sx
       INTEGER, INTENT(IN)                                :: order
 
-      REAL(KIND=dp) :: dQndrho, dQrho, Q, t1, t10, t100, t102, t103, t105, t106, t108, t109, t11, &
-                       t110, t111, t112, t113, t114, t115, t116, t117, t118, t12, t121, t122, t125, t126, t127, &
+      REAL(KIND=dp) :: dg_dq, dQndrho, dQrho, dr_dq, Q, sqrt_q, t1, t10, t100, t102, t103, &
+                       t105, t106, t108, t109, t11, t110, t111, t112, t113, t114, t115, t116, &
+                       t117, t118, t12, t121, t122, t125, t126, t127, &
                        t128, t129, t13, t133, t134, t136, t137, t14, t140, t141, t145, t146, t149, t15, t151, &
                        t153, t154, t155, t156, t158, t159, t16, t160, t161, t163, t166, t167, t17, t171, t172, &
                        t173, t176, t177, t18, t182, t184, t185, t186, t187, t19, t190, t191, t196, t2, t200, &
@@ -1223,7 +1226,11 @@ CONTAINS
       t155 = t118*t154
       t156 = t155*t44
       t158 = f12*A
-      t159 = exei(Q)
+      IF (order >= 1) THEN
+         CALL expint_e1_scaled_core(Q, t159, dg_dq)
+      ELSE
+         CALL expint_e1_scaled_core(Q, t159)
+      END IF
       t160 = t71 + DD + t74
       t161 = 0.1e1_dp/t160
       t163 = LOG(t75*t161)
@@ -1231,7 +1238,8 @@ CONTAINS
       t167 = SQRT(t160)
       t171 = SQRT(A)
       t172 = t171*f34
-      t173 = exer(Q)
+      sqrt_q = SQRT(Q)
+      t173 = pi*ERFC_SCALED(sqrt_q)
       t176 = (t158*t166/t167 - t172*t173)*alpha1
       t177 = omega*t134
       t182 = (t158*t161 - f98*t159)*alpha2
@@ -1411,7 +1419,8 @@ CONTAINS
          t489 = t209*t153
          t491 = t278*r3*t5
          t496 = t166/t167/t160
-         t500 = dexerrho(Q, dQrho)
+         dr_dq = t173 - rootpi/sqrt_q
+         t500 = dQrho*dr_dq
          t503 = (-t158*t496*t372/0.2e1_dp - t172*t500)*alpha1
          t505 = t106*t441
          t506 = t154*t295
@@ -1442,7 +1451,7 @@ CONTAINS
          t565 = 0.1e1_dp/t256
          t566 = f94*t565
          t569 = t284*t372
-         t574 = dexeirho(Q, dQrho)
+         t574 = dQrho*dg_dq
          t577 = (-4._dp*t281*t561*t372 + 3._dp*t566*t372 - 2._dp*t206*t569 &
                  + t243*t238*t372 + t289*t574)*alpha8
          t579 = -t133*t413/0.3e1_dp + t487*t151 - 0.4e1_dp/0.3e1_dp*t489* &
@@ -1549,10 +1558,10 @@ CONTAINS
                                                                 *t474*t802) + 0.3e1_dp/0.2e1_dp*(t474)*(t805))*t145
          t813 = t155*t44*t407
          t816 = t234*t769
-         t819 = dexeindrho(Q, dQndrho)
+         t819 = dQndrho*dg_dq
          t822 = t407*t161 - t626*t407
          t823 = t822*t202
-         t830 = dexerndrho(Q, dQndrho)
+         t830 = dQndrho*dr_dq
          t833 = (-t158*t496*t407/0.2e1_dp - t172*t830)*alpha1
          t839 = (-t158*t204*t407 - f98*t819)*alpha2
          t852 = (t166*(-0.3e1_dp/0.2e1_dp*t184*t710*t407 + t714*t407/ &
@@ -1602,7 +1611,8 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: rho, ndrho, omega, sscale, sx
       INTEGER, INTENT(IN)                                :: order
 
-      REAL(KIND=dp) :: dQndrho, dQrho, Q, t1, t10, t102, t104, t105, t108, t109, t11, t110, t111, &
+      REAL(KIND=dp) :: dg_dq, dQndrho, dQrho, Q, t1, t10, t102, t104, t105, t108, t109, t11, &
+                       t110, t111, &
                        t113, t115, t116, t117, t118, t119, t12, t120, t121, t123, t124, t125, t126, t127, t128, &
                        t129, t13, t131, t132, t133, t136, t14, t140, t141, t142, t144, t145, t147, t148, t149, &
                        t15, t150, t151, t152, t154, t155, t156, t157, t158, t159, t16, t162, t163, t166, t167, &
@@ -1771,7 +1781,11 @@ CONTAINS
       t194 = t159*t193
       t195 = t194*t44
       t197 = f12*A
-      t198 = exei(Q)
+      IF (order >= 1) THEN
+         CALL expint_e1_scaled_core(Q, t198, dg_dq)
+      ELSE
+         CALL expint_e1_scaled_core(Q, t198)
+      END IF
       t199 = t71 + DD + t74
       t200 = 0.1e1_dp/t199
       t202 = LOG(t75*t200)
@@ -1962,7 +1976,7 @@ CONTAINS
          t537 = t148*t500
          t538 = t193*t258
          t539 = t538*t6
-         t542 = dexeirho(Q, dQrho)
+         t542 = dQrho*dg_dq
          t544 = t199**2
          t545 = 0.1e1_dp/t544
          t546 = t75*t545
@@ -2027,7 +2041,7 @@ CONTAINS
                                                                 *t511*t670) + 0.3e1_dp/0.2e1_dp*(t511)*(t673))*t185
          t681 = t194*t44*t320
          t684 = t533*t637
-         t687 = dexeindrho(Q, dQndrho)
+         t687 = dQndrho*dg_dq
          t690 = t320*t200 - t546*t320
          t691 = t690*t549
          t695 = -t81*t93*t320 + t568*t94 - (2._dp*t91*t570) + t628 &
@@ -2064,8 +2078,8 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: rho, ndrho, omega, sscale, sx
       INTEGER, INTENT(IN)                                :: order
 
-      REAL(KIND=dp) :: dQndrho, dQrho, Q, t1, t10, t100, t102, t103, t105, t106, t108, t109, t11, &
-                       t110, t111, t113, t114, t115, t116, t117, t118, t12, t121, t122, t125, t126, t127, t128, &
+      REAL(KIND=dp) :: dg_dq, dQndrho, dQrho, Q, t1, t10, t100, t102, t103, t105, t106, t108, &
+                       t109, t11, t110, t111, t113, t114, t115, t116, t117, t118, t12, t121, t122, t125, t126, t127, t128, &
                        t129, t13, t133, t134, t136, t137, t14, t140, t141, t145, t146, t149, t15, t151, t153, &
                        t154, t155, t156, t158, t159, t16, t160, t161, t163, t167, t169, t17, t170, t171, t173, &
                        t174, t176, t177, t178, t179, t18, t180, t182, t183, t184, t185, t188, t189, t19, t192, &
@@ -2201,7 +2215,11 @@ CONTAINS
       t155 = t118*t154
       t156 = t155*t44
       t158 = f12*A
-      t159 = exei(Q)
+      IF (order >= 1) THEN
+         CALL expint_e1_scaled_core(Q, t159, dg_dq)
+      ELSE
+         CALL expint_e1_scaled_core(Q, t159)
+      END IF
       t160 = t71 + DD + t74
       t161 = 0.1e1_dp/t160
       t163 = LOG(t75*t161)
@@ -2352,7 +2370,7 @@ CONTAINS
          t426 = t106*t389
          t427 = t154*t219
          t428 = t427*t6
-         t431 = dexeirho(Q, dQrho)
+         t431 = dQrho*dg_dq
          t433 = t160**2
          t434 = 0.1e1_dp/t433
          t435 = t75*t434
@@ -2401,7 +2419,7 @@ CONTAINS
                                                                 *t400*t519) + 0.3e1_dp/0.2e1_dp*(t400)*(t522))*t145
          t530 = t155*t44*t281
          t533 = t422*t486
-         t536 = dexeindrho(Q, dQndrho)
+         t536 = dQndrho*dg_dq
          t539 = t281*t161 - t435*t281
          t540 = t539*t438
          t544 = -t81*t93*t281 + t457*t94 - (2._dp*t91*t459) + t477 &
@@ -2863,238 +2881,7 @@ CONTAINS
 
    END SUBROUTINE xwpbe_first_derivatives
 
-! **************************************************************************************************
-!> \brief These functions evaluate products exp(x)*Ei(x) and pi*exp(x)*erfc(sqrt(x)),
-!>      as well as their derivatives with respect to various combinations of
-!>      rho and norm_drho.
-!> \param Q , dQrho, dQndrho, d2Qrhondrho :
-!>        Argument Q and derivatives with respect to various combinations of
-!>        rho and norm_drho
-!> \param exp_q optional precomputed EXP(Q)
-!> \return ...
-!> \par History
-!>      05.2007 created [Manuel Guidon]
-!> \author Manuel Guidon
-!> \note
-!>     - In order to avoid numerical instabilities, these routines use Taylor-
-!>       expansions for the above core-products for large arguments.
-!>     - When adapting this module for higher order derivatives, appropriate
-!>       functions have to be provided!
-! **************************************************************************************************
-   FUNCTION exei(Q, exp_q)
-      REAL(dp), INTENT(IN)                               :: Q
-      REAL(dp), INTENT(IN), OPTIONAL                     :: exp_q
-      REAL(dp)                                           :: exei
-
-      exei = 0.0_dp
-      IF (Q < expcutoff) THEN
-         !Use exact product
-         IF (PRESENT(exp_q)) THEN
-            exei = exp_q*expint(1, Q, 1.0_dp/exp_q)
-         ELSE
-            exei = EXP(Q)*expint(1, Q)
-         END IF
-      ELSE
-         !Use approximation
-         exei = (1._dp/Q)*(Q*Q + exei1*Q + exei2)/(Q*Q + exei3*Q + exei4)
-      END IF
-   END FUNCTION exei
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \return ...
-! **************************************************************************************************
-   FUNCTION exer(Q)
-      REAL(dp), INTENT(IN)                               :: Q
-      REAL(dp)                                           :: exer
-
-      REAL(dp)                                           :: Q3, Q5
-
-      exer = 0.0_dp
-      IF (Q < expcutoff) THEN
-         !Use exact expression
-         exer = pi*EXP(Q)*erfc(SQRT(Q))
-      ELSE
-         !Use approximation
-         Q3 = Q*Q*Q
-         Q5 = Q3*Q*Q
-         exer = pi*(1.0_dp/SQRT(Q*pi) - 1.0_dp/(2.0_dp*SQRT(pi*Q3)) + 3.0_dp/(4.0_dp*(SQRT(pi*Q5))))
-      END IF
-   END FUNCTION exer
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQrho ...
-!> \param exei_q optional precomputed exei(Q)
-!> \return ...
-! **************************************************************************************************
-   FUNCTION dexeirho(Q, dQrho, exei_q)
-      REAL(dp), INTENT(IN)                               :: Q, dQrho
-      REAL(dp), INTENT(IN), OPTIONAL                     :: exei_q
-      REAL(dp)                                           :: dexeirho
-
-      IF (PRESENT(exei_q)) THEN
-         dexeirho = dQrho*(exei_q - 1.0_dp/Q)
-      ELSE
-         dexeirho = dQrho*(exei(Q) - 1.0_dp/Q)
-      END IF
-   END FUNCTION dexeirho
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQndrho ...
-!> \param exei_q optional precomputed exei(Q)
-!> \return ...
-! **************************************************************************************************
-   FUNCTION dexeindrho(Q, dQndrho, exei_q)
-      REAL(dp), INTENT(IN)                               :: Q, dQndrho
-      REAL(dp), INTENT(IN), OPTIONAL                     :: exei_q
-      REAL(dp)                                           :: dexeindrho
-
-      IF (PRESENT(exei_q)) THEN
-         dexeindrho = dQndrho*(exei_q - 1.0_dp/Q)
-      ELSE
-         dexeindrho = dQndrho*(exei(Q) - 1.0_dp/Q)
-      END IF
-   END FUNCTION dexeindrho
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQrho ...
-!> \return ...
-! **************************************************************************************************
-   FUNCTION dexerrho(Q, dQrho)
-      REAL(dp), INTENT(IN)                               :: Q, dQrho
-      REAL(dp)                                           :: dexerrho
-
-      dexerrho = dQrho*exer(Q) - dQrho*rootpi/SQRT(Q)
-   END FUNCTION dexerrho
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQndrho ...
-!> \return ...
-! **************************************************************************************************
-   FUNCTION dexerndrho(Q, dQndrho)
-      REAL(dp), INTENT(IN)                               :: Q, dQndrho
-      REAL(dp)                                           :: dexerndrho
-
-      dexerndrho = dQndrho*exer(Q) - dQndrho*rootpi/SQRT(Q)
-   END FUNCTION dexerndrho
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQrho ...
-!> \param d2Qrhorho ...
-!> \return ...
-! **************************************************************************************************
-   FUNCTION d2exeirhorho(Q, dQrho, d2Qrhorho)
-      REAL(dp), INTENT(IN)                               :: Q, dQrho, d2Qrhorho
-      REAL(dp)                                           :: d2exeirhorho
-
-      d2exeirhorho = exei(Q)*(d2Qrhorho + dQrho*dQrho) + &
-                     1.0_dp/(Q*Q)*(-Q*dQrho*dQrho - Q*d2Qrhorho + dQrho*dQrho)
-   END FUNCTION d2exeirhorho
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQrho ...
-!> \param d2Qrhorho ...
-!> \return ...
-! **************************************************************************************************
-   FUNCTION d2exerrhorho(Q, dQrho, d2Qrhorho)
-      REAL(dp), INTENT(IN)                               :: Q, dQrho, d2Qrhorho
-      REAL(dp)                                           :: d2exerrhorho
-
-      REAL(dp)                                           :: pi12, Q12
-
-      Q12 = SQRT(Q)
-      pi12 = rootpi
-
-      d2exerrhorho = exer(Q)*(d2Qrhorho + dQrho*dQrho) - dQrho*dQrho/(pi12*Q12) + &
-                     0.5_dp*dQrho*dQrho/(pi12*Q*Q12) - d2Qrhorho/(pi12*Q12)
-   END FUNCTION d2exerrhorho
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQrho ...
-!> \param dQndrho ...
-!> \param d2Qrhondrho ...
-!> \return ...
-! **************************************************************************************************
-   FUNCTION d2exeirhondrho(Q, dQrho, dQndrho, d2Qrhondrho)
-      REAL(dp), INTENT(IN)                               :: Q, dQrho, dQndrho, d2Qrhondrho
-      REAL(dp)                                           :: d2exeirhondrho
-
-      d2exeirhondrho = exei(Q)*(d2Qrhondrho + dQrho*dQndrho) - &
-                       1.0_dp/Q*(dQrho*dQndrho + d2Qrhondrho) + 1.0_dp/(Q*Q)*dQrho*dQndrho
-   END FUNCTION d2exeirhondrho
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQrho ...
-!> \param dQndrho ...
-!> \param d2Qrhondrho ...
-!> \return ...
-! **************************************************************************************************
-   FUNCTION d2exerrhondrho(Q, dQrho, dQndrho, d2Qrhondrho)
-      REAL(dp), INTENT(IN)                               :: Q, dQrho, dQndrho, d2Qrhondrho
-      REAL(dp)                                           :: d2exerrhondrho
-
-      REAL(dp)                                           :: pi12, Q12
-
-      Q12 = SQRT(Q)
-      pi12 = rootpi
-
-      d2exerrhondrho = exer(Q)*(d2Qrhondrho + dQrho*dQndrho) - 1.0_dp/(pi12*Q12)*dQrho*dQndrho &
-                       + 0.5_dp/(pi12*Q12*Q)*dQrho*dQndrho - 1.0_dp/(pi12*Q12)*d2Qrhondrho
-   END FUNCTION d2exerrhondrho
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQndrho ...
-!> \param d2Qndrhondrho ...
-!> \return ...
-! **************************************************************************************************
-   FUNCTION d2exeindrhondrho(Q, dQndrho, d2Qndrhondrho)
-      REAL(dp), INTENT(IN)                               :: Q, dQndrho, d2Qndrhondrho
-      REAL(dp)                                           :: d2exeindrhondrho
-
-      d2exeindrhondrho = exei(Q)*(d2Qndrhondrho + dQndrho*dQndrho) + &
-                         1.0_dp/(Q*Q)*(-Q*dQndrho*dQndrho - Q*d2Qndrhondrho + dQndrho*dQndrho)
-   END FUNCTION d2exeindrhondrho
-
-! **************************************************************************************************
-!> \brief ...
-!> \param Q ...
-!> \param dQndrho ...
-!> \param d2Qndrhondrho ...
-!> \return ...
-! **************************************************************************************************
-   FUNCTION d2exerndrhondrho(Q, dQndrho, d2Qndrhondrho)
-      REAL(dp), INTENT(IN)                               :: Q, dQndrho, d2Qndrhondrho
-      REAL(dp)                                           :: d2exerndrhondrho
-
-      REAL(dp)                                           :: pi12, Q12
-
-      Q12 = SQRT(Q)
-      pi12 = rootpi
-
-      d2exerndrhondrho = exer(Q)*(d2Qndrhondrho + dQndrho*dQndrho) - dQndrho*dQndrho/(pi12*Q12) &
-                         + 0.5_dp*dQndrho*dQndrho/(pi12*Q*Q12) - d2Qndrhondrho/(pi12*Q12)
-   END FUNCTION d2exerndrhondrho
-
-   @:define_expint(impure=0)
+   @:define_expint_e1_scaled()
 
 END MODULE xc_xwpbe
 

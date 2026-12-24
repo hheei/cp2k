@@ -6,7 +6,116 @@
 #!-------------------------------------------------------------------------------------------------!
 #:mute
 
+   #:def define_expint_e1_scaled(include_core=1)
+! **************************************************************************************************
+!> \brief computes E1(x) on 0 < x <= 1 via a degree-11 minimax polynomial for
+!>        R0(x) = (E1(x) + euler + ln(x)) / x (max relative approx error 1.08e-18).
+!> \param x positive argument in (0, 1]
+!> \return E1(x)
+! **************************************************************************************************
+      ELEMENTAL FUNCTION expint_e1_small(x) RESULT(e1)
+         REAL(dp), INTENT(IN)                               :: x
+         REAL(dp)                                           :: e1
+
+         REAL(dp), PARAMETER :: euler = 0.57721566490153286060651209_dp
+         REAL(dp), PARAMETER :: p0(0:11) = [ &
+                                +1.00000000000000000e+00_dp, -2.49999999999999695e-01_dp, &
+                                +5.55555555555410988e-02_dp, -1.04166666663988664e-02_dp, &
+                                +1.66666666409700202e-03_dp, -2.31481466897017483e-04_dp, &
+                                +2.83446185787029983e-05_dp, -3.10007297328617249e-06_dp, &
+                                +3.05991936927284274e-07_dp, -2.73438598689291869e-08_dp, &
+                                +2.13100981379350555e-09_dp, -1.13981680818085042e-10_dp]
+
+         REAL(dp)                                           :: r0
+
+         r0 = p0(0) + x*(p0(1) + x*(p0(2) + x*(p0(3) + x*(p0(4) + x*(p0(5) + &
+                                                          x*(p0(6) + x*(p0(7) + x*(p0(8) + x*(p0(9) + x*(p0(10) + x*p0(11)))))))))))
+         e1 = (x*r0 - euler) - LOG(x)
+      END FUNCTION expint_e1_small
+
+! **************************************************************************************************
+!> \brief computes G(x) = exp(x)*E1(x) and optionally its cancellation-free derivative
+!>        G'(x) = G(x) - 1/x = -z^2 * J(z) for x > 1 (z = 1/x) via Cody-Thacher style
+!>        degree-(7,7) minimax rational approximations for J(z) = x*(1 - x*G(x)) on
+!>        (1, 5] (max rel approx err 5.39e-17) and (5, inf) (5.70e-17, J(0)=1 exact).
+!> \param x argument > 1
+!> \param g scaled exponential integral G(x) = exp(x)*E1(x)
+!> \param dg optional derivative G'(x) = G(x) - 1/x
+! **************************************************************************************************
+      ELEMENTAL SUBROUTINE expint_e1_scaled_large(x, g, dg)
+         REAL(dp), INTENT(IN)                               :: x
+         REAL(dp), INTENT(OUT)                              :: g
+         REAL(dp), INTENT(OUT), OPTIONAL                    :: dg
+
+         REAL(dp), PARAMETER :: p1(0:7) = [ &
+                                +9.99999477991431962e-01_dp, +1.72120186200403893e+01_dp, &
+                                +9.94832204109119544e+01_dp, +2.39279229184309912e+02_dp, &
+                                +2.43125251983290212e+02_dp, +9.42466749880056796e+01_dp, &
+                                +1.01632395710040022e+01_dp, +9.50976366847309552e-03_dp]
+         REAL(dp), PARAMETER :: q1(0:7) = [ &
+                                +1.00000000000000000e+00_dp, +1.92119848819549510e+01_dp, &
+                                +1.31908304290699533e+02_dp, +4.11798396155646117e+02_dp, &
+                                +6.16826070238080547e+02_dp, +4.30084347955024782e+02_dp, &
+                                +1.23881562082958723e+02_dp, +1.06492756907842026e+01_dp]
+         REAL(dp), PARAMETER :: p2(0:7) = [ &
+                                +1.00000000000000000e+00_dp, +3.76321092316075507e+01_dp, &
+                                +5.15116762550852059e+02_dp, +3.20789643703918364e+03_dp, &
+                                +9.27543550099567256e+03_dp, +1.12459238560846425e+04_dp, &
+                                +4.15822452014361897e+03_dp, +3.83523503213171821e+01_dp]
+         REAL(dp), PARAMETER :: q2(0:7) = [ &
+                                +1.00000000000000000e+00_dp, +3.96321092316073873e+01_dp, &
+                                +5.88380981014216786e+02_dp, +4.17086574363117234e+03_dp, &
+                                +1.49180517311881758e+04_dp, +2.61421225670428175e+04_dp, &
+                                +1.99243863338467527e+04_dp, +4.76984232915020402e+03_dp]
+
+         REAL(dp)                                           :: j_val, p_val, q_val, z
+
+         z = 1.0_dp/x
+         IF (x <= 5.0_dp) THEN
+            p_val = p1(0) + z*(p1(1) + z*(p1(2) + z*(p1(3) + z*(p1(4) + &
+                                                                z*(p1(5) + z*(p1(6) + z*p1(7)))))))
+            q_val = q1(0) + z*(q1(1) + z*(q1(2) + z*(q1(3) + z*(q1(4) + &
+                                                                z*(q1(5) + z*(q1(6) + z*q1(7)))))))
+         ELSE
+            p_val = p2(0) + z*(p2(1) + z*(p2(2) + z*(p2(3) + z*(p2(4) + &
+                                                                z*(p2(5) + z*(p2(6) + z*p2(7)))))))
+            q_val = q2(0) + z*(q2(1) + z*(q2(2) + z*(q2(3) + z*(q2(4) + &
+                                                                z*(q2(5) + z*(q2(6) + z*q2(7)))))))
+         END IF
+         j_val = p_val/q_val
+         g = z*(1.0_dp - z*j_val)
+         IF (PRESENT(dg)) dg = -(z*z)*j_val
+      END SUBROUTINE expint_e1_scaled_large
+
+      #:if int(include_core)
+! **************************************************************************************************
+!> \brief pure numerical core for G(x) = exp(x)*E1(x) and optional G'(x) = G(x) - 1/x (x > 0).
+!> \param x positive argument
+!> \param g scaled exponential integral G(x) = exp(x)*E1(x)
+!> \param dg optional derivative G'(x) = G(x) - 1/x
+! **************************************************************************************************
+         ELEMENTAL SUBROUTINE expint_e1_scaled_core(x, g, dg)
+            REAL(dp), INTENT(IN)                               :: x
+            REAL(dp), INTENT(OUT)                              :: g
+            REAL(dp), INTENT(OUT), OPTIONAL                    :: dg
+
+            IF (x <= 1.0_dp) THEN
+               g = EXP(x)*expint_e1_small(x)
+               IF (PRESENT(dg)) dg = g - 1.0_dp/x
+            ELSE
+               CALL expint_e1_scaled_large(x, g, dg)
+            END IF
+         END SUBROUTINE expint_e1_scaled_core
+      #:endif
+   #:enddef
+
    #:def define_expint(impure=0)
+      #:if int(impure)
+         @:define_expint_e1_scaled(include_core=0)
+      #:else
+         @:define_expint_e1_scaled(include_core=1)
+      #:endif
+
 ! **************************************************************************************************
 !> \brief computes the exponential integral
 !>      En(x) = Int(exp(-x*t)/t^n,t=1..infinity)  x>0, n=0,1,..
@@ -30,8 +139,8 @@
                                 eps = 6.e-14_dp, euler = 0.5772156649015328606065120_dp
 
          INTEGER                                            :: i, ii, nm1
-         REAL(dp)                                           :: a, a0, a1, a2, b, b0, b1, b2, del, fact, &
-                                                               my_exp_mx, psi
+         REAL(dp)                                           :: a, a0, a1, a2, b, b0, b1, b2, del, &
+                                                               fact, g_val, my_exp_mx, psi
 
          nm1 = n - 1
 
@@ -51,6 +160,18 @@
             expint = 1.0_dp/nm1
          ELSE IF (x > 750.0_dp) THEN !E_n(x) <= exp(-x)/x underflows to zero in IEEE-754 dp.
             expint = 0.0_dp
+         ELSE IF (n == 1) THEN
+            IF (x <= 1.0_dp) THEN
+               expint = expint_e1_small(x)
+            ELSE
+               IF (PRESENT(exp_mx)) THEN
+                  my_exp_mx = exp_mx
+               ELSE
+                  my_exp_mx = EXP(-x)
+               END IF
+               CALL expint_e1_scaled_large(x, g_val)
+               expint = g_val*my_exp_mx
+            END IF
          ELSE IF (x > 1.0_dp) THEN !3-term continued-fraction recurrence.
             IF (PRESENT(exp_mx)) THEN
                my_exp_mx = exp_mx
