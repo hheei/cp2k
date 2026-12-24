@@ -69,7 +69,9 @@ MODULE input_cp2k_poisson
    USE ps_esm_types,                    ONLY: ESM_BC_MET_MET,&
                                               ESM_BC_MET_VAC,&
                                               ESM_BC_VAC_MET,&
-                                              ESM_BC_VAC_VAC
+                                              ESM_BC_VAC_VAC,&
+                                              ESM_GCE_REF_LEFT,&
+                                              ESM_GCE_REF_RIGHT
    USE ps_implicit_types,               ONLY: MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
@@ -477,7 +479,7 @@ CONTAINS
       CPASSERT(.NOT. ASSOCIATED(section))
       CALL section_create(section, __LOCATION__, name="interpolator", &
                           description="controls the interpolation for the G-space term", &
-                          n_keywords=5, n_subsections=0, repeats=.FALSE.)
+                          n_keywords=6, n_subsections=0, repeats=.FALSE.)
 
       NULLIFY (keyword, print_key)
 
@@ -1361,6 +1363,18 @@ CONTAINS
                           "DENSITY_CHECK_TOL.", &
                           usage="DENSITY_CHECK_ABORT <LOGICAL>", &
                           default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="GCE_REF", &
+                          description="Reference metal electrode face for fixed-metal SCF%GCE. "// &
+                          "Defaults to METAL_LEFT for BC3L and METAL_RIGHT for BC2/BC3.", &
+                          usage="GCE_REF (METAL_LEFT|METAL_RIGHT)", &
+                          enum_c_vals=s2a("METAL_LEFT", "METAL_RIGHT"), &
+                          enum_i_vals=[ESM_GCE_REF_LEFT, ESM_GCE_REF_RIGHT], &
+                          enum_desc=s2a("Use left electrode (z_left) potential as GCE reference.", &
+                                        "Use right electrode (z_right) potential as GCE reference."), &
+                          default_i_val=ESM_GCE_REF_RIGHT)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

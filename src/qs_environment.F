@@ -142,6 +142,7 @@ MODULE qs_environment
    USE particle_types,                  ONLY: particle_type
    USE physcon,                         ONLY: kelvin
    USE pw_env_types,                    ONLY: pw_env_type
+   USE pw_poisson_types,                ONLY: pw_poisson_esm
    USE qmmm_types_low,                  ONLY: qmmm_env_qm_type
    USE qs_basis_rotation_methods,       ONLY: qs_basis_rotation
    USE qs_dftb_parameters,              ONLY: qs_dftb_param_init
@@ -1806,8 +1807,20 @@ CONTAINS
       CALL scf_c_create(scf_control)
       CALL scf_c_read_parameters(scf_control, dft_section)
       IF (scf_control%gce%do_gce) THEN
-         IF (.NOT. ALL(cell%perd == 1)) THEN
-            CPABORT("Grand canonical SCF is only implemented for 3D periodic calculations.")
+         BLOCK
+            INTEGER :: gce_psolver
+            CALL section_vals_val_get(qs_env%input, "DFT%POISSON%POISSON_SOLVER", &
+                                      i_val=gce_psolver)
+            IF (gce_psolver == pw_poisson_esm) THEN
+               IF (.NOT. (cell%perd(1) == 1 .AND. cell%perd(2) == 1 .AND. cell%perd(3) == 0)) THEN
+                  CPABORT("ESM grand canonical SCF requires PERIODIC XY.")
+               END IF
+            ELSE IF (.NOT. ALL(cell%perd == 1)) THEN
+               CPABORT("Grand canonical SCF is only implemented for 3D periodic calculations.")
+            END IF
+         END BLOCK
+         IF (do_kpoints) THEN
+            CPABORT("Grand canonical SCF is not implemented with k-points.")
          END IF
          IF (.NOT. scf_control%smear%do_smear) THEN
             CPABORT("Grand canonical SCF requires smearing.")

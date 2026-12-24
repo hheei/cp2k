@@ -145,9 +145,25 @@ CONTAINS
          CALL SmearFixed(all_occ, mu, kTS, all_eigval, all_nelec, &
                          smear_width, 1._dp, smear%method, xas_estate, occ_estate)
       ELSE
-         gce%prev_workfunction = gce%ref_esp - mo_array(1)%mu
-         mu = gce%ref_esp - ((1.0_dp - gce%mixing_coef)*gce%prev_workfunction + gce%mixing_coef*gce%target_workfunction)
-         CALL SmearOcc(all_occ, all_nelec, kTS, all_eigval, mu, smear_width, 1._dp, smear%method)
+         xas_estate = -1
+         occ_estate = 0.0_dp
+         IF (gce%prev_workfunction < -1000.0_dp) THEN
+            all_nelec = REAL(mo_array(1)%nelectron + mo_array(2)%nelectron, dp)
+            CALL SmearFixed(all_occ, mu, kTS, all_eigval, all_nelec, &
+                            smear_width, 1._dp, smear%method, xas_estate, occ_estate)
+            gce%prev_workfunction = -501.0_dp
+         ELSE IF (gce%prev_workfunction < -500.0_dp) THEN
+            all_nelec = REAL(mo_array(1)%nelectron + mo_array(2)%nelectron, dp)
+            CALL SmearFixed(all_occ, mu, kTS, all_eigval, all_nelec, &
+                            smear_width, 1._dp, smear%method, xas_estate, occ_estate)
+            gce%prev_workfunction = gce%ref_esp - mu
+         ELSE
+            gce%prev_workfunction = gce%ref_esp - mo_array(1)%mu
+            mu = gce%ref_esp - ((1.0_dp - gce%mixing_coef)*gce%prev_workfunction + &
+                                gce%mixing_coef*gce%target_workfunction)
+            CALL SmearOcc(all_occ, all_nelec, kTS, all_eigval, mu, smear_width, 1._dp, smear%method)
+            gce%prev_workfunction = gce%ref_esp - mu
+         END IF
       END IF
 
       is_large = ABS(all_occ(1) - 1.0_dp) > smear%eps_fermi_dirac
