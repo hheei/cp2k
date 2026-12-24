@@ -66,7 +66,7 @@ CONTAINS
                           "The MOM procedures activated by this section are only active for diagonalization "// &
                           "methods, i.e. not with minimization methods based on OT. "// &
                           "Incompatible with core-level excitation spectra (XAS).", &
-                          n_keywords=10, n_subsections=0, repeats=.FALSE., &
+                          n_keywords=11, n_subsections=0, repeats=.FALSE., &
                           citations=[Gilbert2008, Barca2018, CarterFenk2020])
 
       NULLIFY (keyword)
@@ -180,6 +180,19 @@ CONTAINS
                           unit_str="hartree", &
                           default_r_val=0.1_dp, &
                           usage="STEP_MARGIN [hartree] 0.1")
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="STEP_DYNAMIC", &
+                          description="Adapt the STEP level shift per geometry from the canonicalized frontier "// &
+                          "orbital gap of the previous converged geometry (or the initial probe on the first "// &
+                          "geometry when STEP_SHIFT is omitted). Spins whose HOMO-LUMO gap exceeds 0.01 Ha use "// &
+                          "zero shift; inverted or narrow-gap spins use max(0, E_HOMO - E_LUMO) + STEP_MARGIN. "// &
+                          "Constant within each SCF loop for DIIS consistency.", &
+                          repeats=.FALSE., &
+                          default_l_val=.FALSE., &
+                          lone_keyword_l_val=.TRUE., &
+                          usage="STEP_DYNAMIC T")
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

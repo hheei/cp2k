@@ -52,6 +52,7 @@ MODULE qs_scf_diagonalization
    USE cp_fm_basic_linalg,              ONLY: cp_fm_column_scale,&
                                               cp_fm_scale_and_add,&
                                               cp_fm_symm,&
+                                              cp_fm_syrk,&
                                               cp_fm_uplo_to_full
    USE cp_fm_cholesky,                  ONLY: cp_fm_cholesky_reduce,&
                                               cp_fm_cholesky_restore
@@ -251,6 +252,31 @@ CONTAINS
    END SUBROUTINE shift_candidate_real
 
 ! **************************************************************************************************
+!> \brief Add -shift*(S*C_occ)*(S*C_occ)^T to a candidate Fock matrix using precomputed S*C_occ.
+!>        Requires uniform occupation of the first homo orbitals (as maintained by MOM_TYPE STEP).
+!> \param fock   Candidate Fock matrix; updated in place and kept full symmetric.
+!> \param sc_occ Precomputed S*C with at least homo columns.
+!> \param mos    Previous orbitals providing homo.
+!> \param shift  Nonnegative level shift in hartree.
+!> \param work   AO/AO work matrix with fock%matrix_struct, used to mirror the SYRK update.
+! **************************************************************************************************
+   SUBROUTINE shift_candidate_from_sc_real(fock, sc_occ, mos, shift, work)
+      TYPE(cp_fm_type), INTENT(INOUT)                    :: fock
+      TYPE(cp_fm_type), INTENT(IN)                       :: sc_occ
+      TYPE(mo_set_type), INTENT(IN)                      :: mos
+      REAL(KIND=dp), INTENT(IN)                          :: shift
+      TYPE(cp_fm_type), INTENT(INOUT)                    :: work
+
+      INTEGER                                            :: homo
+
+      IF (shift <= 0.0_dp) RETURN
+      CALL get_mo_set(mos, homo=homo)
+      IF (homo <= 0) RETURN
+      CALL cp_fm_syrk("U", "N", homo, -shift, sc_occ, 1, 1, 1.0_dp, fock)
+      CALL cp_fm_uplo_to_full(fock, work, uplo="U")
+   END SUBROUTINE shift_candidate_from_sc_real
+
+! **************************************************************************************************
 !> \brief Complex occupied-space shift, using conjugate transpose and existing eigensolver workspaces.
 !> \param fock Candidate Fock matrix, modified in place.
 !> \param overlap AO overlap, unchanged.
@@ -310,13 +336,15 @@ CONTAINS
 !> \param diis_step ...
 !> \param step_shift energy by which the present occupied orbitals of each spin are lowered in the
 !>        eigenproblem; the eigenvalues contain this shift
+!> \param step_sc_occ optional precomputed S*C_occ (first homo columns) for each spin; avoids
+!>        recomputing dense S*C and uses a symmetric rank-k update
 !> \par History
 !>      03.2006 created [Joost VandeVondele]
 ! **************************************************************************************************
 
    SUBROUTINE general_eigenproblem(scf_env, mos, matrix_ks, &
                                    matrix_s, scf_control, scf_section, &
-                                   diis_step, step_shift)
+                                   diis_step, step_shift, step_sc_occ)
 
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
       TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
@@ -325,6 +353,8 @@ CONTAINS
       TYPE(section_vals_type), POINTER                   :: scf_section
       LOGICAL, INTENT(INOUT)                             :: diis_step
       REAL(KIND=dp), DIMENSION(:), INTENT(IN), OPTIONAL  :: step_shift
+      TYPE(cp_fm_type), DIMENSION(:), INTENT(IN), &
+         OPTIONAL                                        :: step_sc_occ
 
       INTEGER                                            :: backend, cdiis_cholesky_method, &
                                                             cdiis_ncall, ispin, nspin
@@ -421,10 +451,21 @@ CONTAINS
             ! DIIS has to combine the projectors with the coefficients of their Kohn-Sham matrices. A shift
             ! of only the present orbitals after DIIS repels the density from every state that is not the
             ! ground state. The DIIS error does not depend on the shift, because S*P*S commutes with P.
-            CALL copy_dbcsr_to_fm(matrix_s(1)%matrix, scf_env%scf_work2, scf_env%fm_copy_plan(0), check_plan=.TRUE.)
-            DO ispin = 1, nspin
-               CALL shift_candidate_real(scf_env%scf_work1(ispin), scf_env%scf_work2, mos(ispin), step_shift(ispin))
-            END DO
+            IF (ANY(step_shift(1:nspin) > 0.0_dp)) THEN
+               IF (PRESENT(step_sc_occ)) THEN
+                  DO ispin = 1, nspin
+                     IF (step_shift(ispin) > 0.0_dp) THEN
+                        CALL shift_candidate_from_sc_real(scf_env%scf_work1(ispin), step_sc_occ(ispin), &
+                                                          mos(ispin), step_shift(ispin), scf_env%scf_work2)
+                     END IF
+                  END DO
+               ELSE
+                  CALL copy_dbcsr_to_fm(matrix_s(1)%matrix, scf_env%scf_work2, scf_env%fm_copy_plan(0), check_plan=.TRUE.)
+                  DO ispin = 1, nspin
+                     CALL shift_candidate_real(scf_env%scf_work1(ispin), scf_env%scf_work2, mos(ispin), step_shift(ispin))
+                  END DO
+               END IF
+            END IF
          END IF
          IF (scf_env%iter_count > 1 .AND. .NOT. scf_env%skip_diis) THEN
             CALL qs_diis_b_step(scf_env%scf_diis_buffer, mos, scf_env%scf_work1, &

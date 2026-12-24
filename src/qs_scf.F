@@ -201,6 +201,7 @@ MODULE qs_scf
                                               mo_set_restrict,&
                                               mo_set_type,&
                                               reassign_allocated_mos
+   USE qs_mom_methods,                  ONLY: step_record_gaps
    USE qs_ot,                           ONLY: qs_ot_complex_multiply,&
                                               qs_ot_new_preconditioner
    USE qs_ot_kp,                        ONLY: qs_ot_get_orbitals_local_batch,&
@@ -950,6 +951,7 @@ CONTAINS
                                                    0.0_dp, rotated, max_offdiag, mo_coeff_deriv)
                         CALL set_mo_occupation(mos(ispin))
                      END DO
+                     IF (uses_step(scf_control)) CALL step_record_gaps(scf_env, mos)
                   END IF
                END IF
 
