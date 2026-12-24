@@ -1469,10 +1469,17 @@ CONTAINS
          "GCE", "WF", "=", current_wf_ev, " eV", &
          "WF-TWF", "=", delta_wf_ev, " eV"
 
-      WRITE (UNIT=output_unit, &
-             FMT="(T13,A,T24,A,T27,F7.3,A,T40,A,T56,A,T59,F14.10,A)") &
-         "Charge", "=", charge, " e", &
-         "GCE free energy", "=", free_ener, " a.u."
+      IF (is_esm) THEN
+         WRITE (UNIT=output_unit, &
+                FMT="(T13,A,T24,A,T27,F7.3,A,T40,A,T56,A,T59,F14.10,A)") &
+            "Charge", "=", charge, " e", &
+            "GCE reservoir", "=", free_ener, " a.u."
+      ELSE
+         WRITE (UNIT=output_unit, &
+                FMT="(T13,A,T24,A,T27,F7.3,A,T40,A,T56,A,T59,F14.10,A)") &
+            "Charge", "=", charge, " e", &
+            "GCE free energy", "=", free_ener, " a.u."
+      END IF
 
    END SUBROUTINE qs_scf_gce_info
 

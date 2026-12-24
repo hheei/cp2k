@@ -109,6 +109,7 @@ MODULE pw_env_methods
         realspace_grid_desc_p_type, realspace_grid_desc_type, realspace_grid_input_type, &
         realspace_grid_type, rs_grid_create, rs_grid_create_descriptor, rs_grid_print, &
         rs_grid_release, rs_grid_release_descriptor
+   USE virial_types,                    ONLY: virial_type
    USE xc_input_constants,              ONLY: &
         xc_deriv_collocate, xc_deriv_nn10_smooth, xc_deriv_nn50_smooth, xc_deriv_pw, &
         xc_deriv_spline2, xc_deriv_spline2_smooth, xc_deriv_spline3, xc_deriv_spline3_smooth, &
@@ -200,6 +201,7 @@ CONTAINS
       TYPE(section_vals_type), POINTER                   :: efg_section, input, linres_section, &
                                                             poisson_section, print_section, &
                                                             rs_grid_section, xc_section
+      TYPE(virial_type), POINTER                         :: virial
 
       ! a very small safety factor might be needed for roundoff issues
       ! e.g. radius being computed here as 12.998 (13) and 13.002 (14) during the collocation
@@ -845,6 +847,18 @@ CONTAINS
           (dft_control%qs_control%method_id == do_method_lrigpw) .OR. &
           (dft_control%qs_control%method_id == do_method_rigpw) .OR. &
           (dft_control%qs_control%method_id == do_method_ofgpw)) THEN
+         IF (poisson_params%solver == pw_poisson_esm) THEN
+            NULLIFY (virial)
+            CALL get_qs_env(qs_env, virial=virial)
+            IF (ASSOCIATED(virial)) THEN
+               IF (virial%pv_availability .AND. .NOT. virial%pv_numer) THEN
+                  IF (ANY(cell%perd(1:3) /= [1, 1, 0])) THEN
+                     CALL cp_abort(__LOCATION__, &
+                                   "POISSON_SOLVER ESM analytical stress requires CELL PERIODIC XY.")
+                  END IF
+               END IF
+            END IF
+         END IF
          IF (poisson_params%solver /= pw_poisson_implicit) THEN
             IF (ANY(my_cell%perd(1:3) /= poisson_params%periodic(1:3))) THEN
                CALL cp_warn(__LOCATION__, &
