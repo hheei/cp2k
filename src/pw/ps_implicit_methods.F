@@ -38,9 +38,11 @@ MODULE ps_implicit_methods
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
                                               PERIODIC_BC,&
+                                              gspace_sparse_type,&
                                               ps_implicit_type
    USE pw_dct_z,                        ONLY: pw_dct_z_inv_laplace
-   USE pw_grid_types,                   ONLY: pw_grid_type
+   USE pw_grid_types,                   ONLY: HALFSPACE,&
+                                              pw_grid_type
    USE pw_methods,                      ONLY: pw_axpy,&
                                               pw_copy,&
                                               pw_integral_ab,&
@@ -63,6 +65,9 @@ MODULE ps_implicit_methods
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'ps_implicit_methods'
 
    PUBLIC ps_implicit_create, &
+      ps_implicit_get_cstr_charge, &
+      ps_implicit_solve_in_gspace, &
+      implicit_poisson_solver_vacuum, &
       implicit_poisson_solver_periodic, &
       implicit_poisson_solver_neumann, &
       implicit_poisson_solver_mixed_periodic, &
@@ -136,9 +141,11 @@ CONTAINS
          NULLIFY (ps_implicit_env%cstr_charge)
          SELECT CASE (boundary_condition)
          CASE (MIXED_PERIODIC_BC)
-            ALLOCATE (ps_implicit_env%cstr_charge)
-            CALL pw_pool%create_pw(ps_implicit_env%cstr_charge)
-            CALL pw_zero(ps_implicit_env%cstr_charge)
+            IF (.NOT. ps_implicit_solve_in_gspace(poisson_params)) THEN
+               ALLOCATE (ps_implicit_env%cstr_charge)
+               CALL pw_pool%create_pw(ps_implicit_env%cstr_charge)
+               CALL pw_zero(ps_implicit_env%cstr_charge)
+            END IF
          CASE (MIXED_BC)
             CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
             ALLOCATE (ps_implicit_env%cstr_charge)
@@ -175,6 +182,23 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE ps_implicit_create
+
+! **************************************************************************************************
+!> \brief  whether implicit_poisson_solver_vacuum solves the Poisson equation in G space
+!> \param poisson_params poisson parameters
+!> \return ...
+! **************************************************************************************************
+   PURE FUNCTION ps_implicit_solve_in_gspace(poisson_params) RESULT(in_gspace)
+
+      TYPE(pw_poisson_parameter_type), INTENT(IN)        :: poisson_params
+      LOGICAL                                            :: in_gspace
+
+      ASSOCIATE (params => poisson_params%ps_implicit_params)
+         in_gspace = .NOT. poisson_params%has_dielectric .AND. .NOT. params%use_dct_z .AND. &
+                     (params%boundary_condition == PERIODIC_BC .OR. params%boundary_condition == MIXED_PERIODIC_BC)
+      END ASSOCIATE
+
+   END FUNCTION ps_implicit_solve_in_gspace
 
 ! **************************************************************************************************
 !> \brief  implicit Poisson solver for periodic boundary conditions
@@ -557,6 +581,7 @@ CONTAINS
       TYPE(dielectric_type), POINTER                     :: dielectric
       TYPE(greens_fn_type), POINTER                      :: green
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
+      TYPE(pw_c1d_gs_type)                               :: density_gs, v_gs
       TYPE(pw_grid_type), POINTER                        :: pw_grid
       TYPE(pw_pool_type), POINTER                        :: pw_pool
       TYPE(pw_r3d_rs_type)                               :: Axvbar, g, PxQAinvxres, QAinvxres, &
@@ -571,8 +596,18 @@ CONTAINS
       ps_implicit_env => poisson_env%implicit_env
 
       IF (.NOT. poisson_env%parameters%has_dielectric) THEN
-         CALL apply_inv_laplace_operator_fft(pw_pool, green, density, v_new)
-         CALL solve_vacuum_constraints(poisson_env, density, v_new, electric_enthalpy)
+         IF (ps_implicit_solve_in_gspace(poisson_env%parameters)) THEN
+            CALL pw_pool%create_pw(density_gs)
+            CALL pw_pool%create_pw(v_gs)
+            CALL pw_transfer(density, density_gs)
+            CALL implicit_poisson_solver_vacuum(poisson_env, density_gs, v_gs, electric_enthalpy)
+            CALL pw_transfer(v_gs, v_new)
+            CALL pw_pool%give_back_pw(density_gs)
+            CALL pw_pool%give_back_pw(v_gs)
+         ELSE
+            CALL apply_inv_laplace_operator_fft(pw_pool, green, density, v_new)
+            CALL solve_vacuum_constraints(poisson_env, density, v_new, electric_enthalpy)
+         END IF
          CALL timestop(handle)
          RETURN
       END IF
@@ -1210,17 +1245,16 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_prepare_blocks'
 
-      INTEGER                                            :: data_size, handle, i, indx1, indx2, &
-                                                            info, j, l, n_contacts, n_tiles, &
-                                                            n_tiles_tot, neumann_directions, &
-                                                            ngpts_local, unit_nr
+      INTEGER                                            :: data_size, handle, i, indx1, indx2, j, &
+                                                            l, n_contacts, n_tiles, n_tiles_tot, &
+                                                            neumann_directions, ngpts_local, &
+                                                            unit_nr
       INTEGER(KIND=int_8)                                :: ngpts
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: ipiv
       INTEGER, DIMENSION(3)                              :: npts_local
       LOGICAL                                            :: done_preparing
       REAL(dp)                                           :: tile_volume, vol_scfac
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec, test_vec, work_arr
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: QAinvxBt, R
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec, test_vec
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: QAinvxBt
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dct_type), POINTER                            :: dct_env
       TYPE(pw_grid_type), POINTER                        :: pw_grid_orig
@@ -1288,8 +1322,6 @@ CONTAINS
          ALLOCATE (QAinvxBt(data_size, n_tiles_tot))
          ALLOCATE (Bxunit_vec(n_tiles_tot))
          ALLOCATE (test_vec(n_tiles_tot))
-         ALLOCATE (R(n_tiles_tot + 1, n_tiles_tot + 1))
-         ALLOCATE (work_arr(n_tiles_tot + 1), ipiv(n_tiles_tot + 1)) ! LAPACK work and ipiv arrays
 
 ! prepare pw_pool for evaluating inverse Laplacian of tile_pw's using DCT
          CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
@@ -1339,29 +1371,9 @@ CONTAINS
 ! evaluate B*1
          Bxunit_vec(:) = SUM(ps_implicit_env%Bt, 1)/ngpts
          CALL pw_grid_orig%para%group%sum(Bxunit_vec)
-! set up R = [QS B*1; (B*1)^t 0]
-         R = 0.0_dp
-         R(1:n_tiles_tot, 1:n_tiles_tot) = ps_implicit_env%QS
-         R(1:n_tiles_tot, n_tiles_tot + 1) = Bxunit_vec
-         R(n_tiles_tot + 1, 1:n_tiles_tot) = Bxunit_vec
-! evaluate R^(-1)
-         ps_implicit_env%Rinv(:, :) = R
-         CALL DGETRF(n_tiles_tot + 1, n_tiles_tot + 1, ps_implicit_env%Rinv, n_tiles_tot + 1, ipiv, info)
-         IF (info /= 0) THEN
-            CALL cp_abort(__LOCATION__, &
-                          "R is (nearly) singular! Either two Dirichlet constraints are identical or "// &
-                          "you need to reduce the number of tiles.")
-         END IF
-         CALL DGETRI(n_tiles_tot + 1, ps_implicit_env%Rinv, n_tiles_tot + 1, ipiv, work_arr, n_tiles_tot + 1, info)
-         IF (info /= 0) THEN
-            CPABORT("Inversion of R failed!")
-         END IF
-
-         IF (.NOT. poisson_params%has_dielectric) THEN
-            CALL check_inverse(R, ps_implicit_env%Rinv)
-            CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
-         END IF
-         DEALLOCATE (Bxunit_vec, R, work_arr, ipiv)
+         CALL set_up_Rinv(ps_implicit_env, Bxunit_vec, check=.NOT. poisson_params%has_dielectric)
+         IF (.NOT. poisson_params%has_dielectric) CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
+         DEALLOCATE (Bxunit_vec)
          CALL pw_pool_release(pw_pool_xpndd)
 
          done_preparing = .TRUE.
@@ -1371,6 +1383,13 @@ CONTAINS
          END IF
 
       CASE (MIXED_PERIODIC_BC)
+
+         IF (ps_implicit_solve_in_gspace(poisson_params)) THEN
+            CALL ps_implicit_prepare_vacuum(pw_pool_orig, green, ps_implicit_env)
+            IF (unit_nr > 0) WRITE (unit_nr, "(T3,A,/,T3,A,/,A)") "POISSON| ... Done. ", REPEAT('-', 78)
+            CALL timestop(handle)
+            RETURN
+         END IF
 
          ngpts_local = pw_grid_orig%ngpts_local
          ngpts = pw_grid_orig%ngpts
@@ -1408,8 +1427,6 @@ CONTAINS
          ALLOCATE (QAinvxBt(data_size, n_tiles_tot))
          ALLOCATE (Bxunit_vec(n_tiles_tot))
          ALLOCATE (test_vec(n_tiles_tot))
-         ALLOCATE (R(n_tiles_tot + 1, n_tiles_tot + 1))
-         ALLOCATE (work_arr(n_tiles_tot + 1), ipiv(n_tiles_tot + 1))
 
 ! set up B^t, (\Delta^-1)*B^t
          indx1 = 1
@@ -1452,29 +1469,9 @@ CONTAINS
 ! evaluate B*1
          Bxunit_vec(:) = SUM(ps_implicit_env%Bt, 1)/ngpts
          CALL pw_grid_orig%para%group%sum(Bxunit_vec)
-! set up R = [QS B*1; (B*1)^t 0]
-         R = 0.0_dp
-         R(1:n_tiles_tot, 1:n_tiles_tot) = ps_implicit_env%QS
-         R(1:n_tiles_tot, n_tiles_tot + 1) = Bxunit_vec
-         R(n_tiles_tot + 1, 1:n_tiles_tot) = Bxunit_vec
-! evaluate R^(-1)
-         ps_implicit_env%Rinv(:, :) = R
-         CALL DGETRF(n_tiles_tot + 1, n_tiles_tot + 1, ps_implicit_env%Rinv, n_tiles_tot + 1, ipiv, info)
-         IF (info /= 0) THEN
-            CALL cp_abort(__LOCATION__, &
-                          "R is (nearly) singular! Either two Dirichlet constraints are identical or "// &
-                          "you need to reduce the number of tiles.")
-         END IF
-         CALL DGETRI(n_tiles_tot + 1, ps_implicit_env%Rinv, n_tiles_tot + 1, ipiv, work_arr, n_tiles_tot + 1, info)
-         IF (info /= 0) THEN
-            CPABORT("Inversion of R failed!")
-         END IF
-
-         IF (.NOT. poisson_params%has_dielectric) THEN
-            CALL check_inverse(R, ps_implicit_env%Rinv)
-            CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
-         END IF
-         DEALLOCATE (Bxunit_vec, R, work_arr, ipiv)
+         CALL set_up_Rinv(ps_implicit_env, Bxunit_vec, check=.NOT. poisson_params%has_dielectric)
+         IF (.NOT. poisson_params%has_dielectric) CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
+         DEALLOCATE (Bxunit_vec)
 
          done_preparing = .TRUE.
          CALL pw_grid_orig%para%group%sum(done_preparing)
@@ -1508,6 +1505,287 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE ps_implicit_prepare_blocks
+
+! **************************************************************************************************
+!> \brief  sets up and inverts R = [QS B*1; (B*1)^t 0]
+!> \param ps_implicit_env the implicit env that contains QS and gets R^-1
+!> \param Bxunit_vec B*1
+!> \param check whether to check the inverse
+! **************************************************************************************************
+   SUBROUTINE set_up_Rinv(ps_implicit_env, Bxunit_vec, check)
+
+      TYPE(ps_implicit_type), INTENT(INOUT)              :: ps_implicit_env
+      REAL(dp), DIMENSION(:), INTENT(IN)                 :: Bxunit_vec
+      LOGICAL, INTENT(IN)                                :: check
+
+      INTEGER                                            :: info, n
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: ipiv
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: work_arr
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: R
+
+      n = SIZE(Bxunit_vec) + 1
+      ALLOCATE (R(n, n), SOURCE=0.0_dp)
+      ALLOCATE (work_arr(n), ipiv(n))
+      R(1:n - 1, 1:n - 1) = ps_implicit_env%QS
+      R(1:n - 1, n) = Bxunit_vec
+      R(n, 1:n - 1) = Bxunit_vec
+      ps_implicit_env%Rinv(:, :) = R
+      CALL DGETRF(n, n, ps_implicit_env%Rinv, n, ipiv, info)
+      IF (info /= 0) THEN
+         CALL cp_abort(__LOCATION__, &
+                       "R is (nearly) singular! Either two Dirichlet constraints are identical or "// &
+                       "you need to reduce the number of tiles.")
+      END IF
+      CALL DGETRI(n, ps_implicit_env%Rinv, n, ipiv, work_arr, n, info)
+      IF (info /= 0) THEN
+         CPABORT("Inversion of R failed!")
+      END IF
+      IF (check) CALL check_inverse(R, ps_implicit_env%Rinv)
+
+   END SUBROUTINE set_up_Rinv
+
+! **************************************************************************************************
+!> \brief  sets up the Dirichlet constraints in G space, for the direct solution in vacuum
+!> \param pw_pool pool of pw grid
+!> \param green green function for the inverse Laplacian
+!> \param ps_implicit_env the implicit env that contains the tiles
+!> \note   The coefficients of B^t decay fast in the directions in which a tile is smooth, and they
+!>         vanish where it covers the whole cell. Negligible coefficients are not stored.
+! **************************************************************************************************
+   SUBROUTINE ps_implicit_prepare_vacuum(pw_pool, green, ps_implicit_env)
+
+      TYPE(pw_pool_type), INTENT(IN), POINTER            :: pw_pool
+      TYPE(greens_fn_type), INTENT(IN)                   :: green
+      TYPE(ps_implicit_type), INTENT(INOUT)              :: ps_implicit_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_prepare_vacuum'
+      REAL(dp), PARAMETER                                :: negligible = 1.0E-16_dp
+
+      INTEGER                                            :: handle, i, ig, it, j, jt, n, n_tiles_tot
+      REAL(dp)                                           :: largest
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec
+      TYPE(pw_c1d_gs_type)                               :: tile_gs
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      CALL timeset(routineN, handle)
+
+      pw_grid => pw_pool%pw_grid
+      n_tiles_tot = 0
+      DO j = 1, SIZE(ps_implicit_env%contacts)
+         n_tiles_tot = n_tiles_tot + ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
+      END DO
+
+      ALLOCATE (ps_implicit_env%Bt_gs(n_tiles_tot))
+      ALLOCATE (ps_implicit_env%lambda(n_tiles_tot), SOURCE=0.0_dp)
+      ALLOCATE (ps_implicit_env%QS(n_tiles_tot, n_tiles_tot), SOURCE=0.0_dp)
+      ALLOCATE (ps_implicit_env%Rinv(n_tiles_tot + 1, n_tiles_tot + 1))
+      ALLOCATE (ps_implicit_env%v_D(n_tiles_tot), ps_implicit_env%osc_frac(n_tiles_tot), &
+                ps_implicit_env%frequency(n_tiles_tot), ps_implicit_env%phase(n_tiles_tot))
+      ALLOCATE (Bxunit_vec(n_tiles_tot), SOURCE=0.0_dp)
+
+      CALL pw_pool%create_pw(tile_gs)
+
+! set up B^t
+      it = 0
+      DO j = 1, SIZE(ps_implicit_env%contacts)
+         ASSOCIATE (bc => ps_implicit_env%contacts(j)%dirichlet_bc)
+            DO i = 1, bc%n_tiles
+               it = it + 1
+               ! the electrostatic potential has opposite sign by internal convention
+               ps_implicit_env%v_D(it) = -1.0_dp*bc%v_D
+               ps_implicit_env%osc_frac(it) = bc%osc_frac
+               ps_implicit_env%frequency(it) = bc%frequency
+               ps_implicit_env%phase(it) = bc%phase
+
+               CALL pw_transfer(bc%tiles(i)%tile%tile_pw, tile_gs)
+               CALL pw_scale(tile_gs, 1.0_dp/bc%tiles(i)%tile%volume) ! normalize tile_pw
+               largest = 0.0_dp
+               IF (SIZE(tile_gs%array) > 0) largest = MAXVAL(ABS(tile_gs%array))
+               CALL pw_grid%para%group%max(largest)
+               n = COUNT(ABS(tile_gs%array) > negligible*largest)
+               ASSOCIATE (Bt => ps_implicit_env%Bt_gs(it))
+                  ALLOCATE (Bt%idx(n), Bt%val(n))
+                  n = 0
+                  DO ig = 1, SIZE(tile_gs%array)
+                     IF (.NOT. ABS(tile_gs%array(ig)) > negligible*largest) CYCLE
+                     n = n + 1
+                     Bt%idx(n) = ig
+                     Bt%val(n) = tile_gs%array(ig)
+                  END DO
+               END ASSOCIATE
+
+! evaluate B*1/N
+               IF (pw_grid%have_g0) Bxunit_vec(it) = REAL(tile_gs%array(1), dp)
+            END DO
+         END ASSOCIATE
+      END DO
+
+! evaluate QS = - B*(\Delta^-1)*B^t
+      DO jt = 1, n_tiles_tot
+         CALL pw_zero(tile_gs)
+         ASSOCIATE (Bt => ps_implicit_env%Bt_gs(jt))
+            tile_gs%array(Bt%idx) = green%influence_fn%array(Bt%idx)*Bt%val/fourpi
+         END ASSOCIATE
+         DO it = 1, n_tiles_tot
+            ps_implicit_env%QS(it, jt) = -apply_B(ps_implicit_env%Bt_gs(it), tile_gs)
+         END DO
+      END DO
+      CALL pw_pool%give_back_pw(tile_gs)
+      CALL pw_grid%para%group%sum(ps_implicit_env%QS)
+      CALL pw_grid%para%group%sum(Bxunit_vec)
+      CALL set_up_Rinv(ps_implicit_env, Bxunit_vec, check=.TRUE.)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE ps_implicit_prepare_vacuum
+
+! **************************************************************************************************
+!> \brief  local contribution to B * v for one tile, i.e. to a sum over the points in real space
+!> \param Bt B^t for the tile in G space
+!> \param v function in G space
+!> \return ...
+! **************************************************************************************************
+   PURE FUNCTION apply_B(Bt, v) RESULT(Bxv)
+
+      TYPE(gspace_sparse_type), INTENT(IN)               :: Bt
+      TYPE(pw_c1d_gs_type), INTENT(IN)                   :: v
+      REAL(dp)                                           :: Bxv
+
+      INTEGER                                            :: i
+
+      Bxv = 0.0_dp
+      DO i = 1, SIZE(Bt%idx)
+         Bxv = Bxv + REAL(CONJG(Bt%val(i))*v%array(Bt%idx(i)), dp)
+      END DO
+      IF (v%pw_grid%grid_span == HALFSPACE) THEN
+         Bxv = 2.0_dp*Bxv
+         IF (v%pw_grid%have_g0 .AND. SIZE(Bt%idx) > 0) THEN
+            IF (Bt%idx(1) == 1) Bxv = Bxv - REAL(CONJG(Bt%val(1))*v%array(1), dp)
+         END IF
+      END IF
+      Bxv = Bxv*REAL(v%pw_grid%ngpts, dp)
+
+   END FUNCTION apply_B
+
+! **************************************************************************************************
+!> \brief  direct solution of the Poisson equation in vacuum, for periodic and for mixed periodic and
+!>         Dirichlet boundary conditions. See solve_vacuum_constraints for the equations; here they
+!>         are solved in G space, where \Delta is diagonal.
+!> \param poisson_env poisson environment
+!> \param density electron density
+!> \param v electrostatic potential
+!> \param electric_enthalpy electric enthalpy, the Hartree energy without Dirichlet constraints
+! **************************************************************************************************
+   SUBROUTINE implicit_poisson_solver_vacuum(poisson_env, density, v, electric_enthalpy)
+
+      TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+      TYPE(pw_c1d_gs_type), INTENT(IN)                   :: density
+      TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: v
+      REAL(dp), INTENT(OUT), OPTIONAL                    :: electric_enthalpy
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'implicit_poisson_solver_vacuum'
+
+      INTEGER                                            :: handle, i, ig, it, n_tiles_tot, outp_unit
+      REAL(dp)                                           :: ehartree_rho, ehartree_rho_cstr
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_eta, v_D
+      TYPE(greens_fn_type), POINTER                      :: green
+      TYPE(pw_grid_type), POINTER                        :: pw_grid
+
+      CALL timeset(routineN, handle)
+
+      pw_grid => v%pw_grid
+      green => poisson_env%green_fft
+      ASSOCIATE (env => poisson_env%implicit_env)
+! v_0 = \Delta^-1(4 \pi \rho)
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(density, green, v) PRIVATE(ig)
+         DO ig = 1, SIZE(v%array)
+            v%array(ig) = green%influence_fn%array(ig)*density%array(ig)
+         END DO
+!$OMP END PARALLEL DO
+
+         ehartree_rho_cstr = 0.0_dp
+         IF (ALLOCATED(env%Bt_gs)) THEN
+            n_tiles_tot = SIZE(env%Bt_gs)
+            ALLOCATE (Bxv(n_tiles_tot), lambda_eta(n_tiles_tot + 1))
+            CALL get_voltage(poisson_env%parameters%dbc_params%time, env%v_D, env%osc_frac, &
+                             env%frequency, env%phase, v_D)
+
+! solve R [\lambda; \eta] = [v_D - B * v_0; 1^t * 4 \pi \rho / N]
+            DO it = 1, n_tiles_tot
+               Bxv(it) = apply_B(env%Bt_gs(it), v)
+            END DO
+            CALL pw_grid%para%group%sum(Bxv)
+            lambda_eta(:) = MATMUL(env%Rinv, [v_D - Bxv, fourpi*pw_integrate_function(density)/ &
+                                              (pw_grid%dvol*pw_grid%ngpts)])
+            env%lambda(:) = lambda_eta(1:n_tiles_tot)
+
+! v = v_0 - \Delta^-1(B^t) * \lambda + \eta / N
+            DO it = 1, n_tiles_tot
+               ASSOCIATE (Bt => env%Bt_gs(it))
+                  DO i = 1, SIZE(Bt%idx)
+                     v%array(Bt%idx(i)) = v%array(Bt%idx(i)) - &
+                                          lambda_eta(it)/fourpi*green%influence_fn%array(Bt%idx(i))*Bt%val(i)
+                  END DO
+               END ASSOCIATE
+            END DO
+            IF (pw_grid%have_g0) v%array(1) = v%array(1) + lambda_eta(n_tiles_tot + 1)/pw_grid%ngpts
+
+            outp_unit = cp_logger_get_default_io_unit()
+            IF (outp_unit > 0) WRITE (outp_unit, '(T3,A)') "POISSON| Direct solution in vacuum."
+            IF (poisson_env%parameters%dbc_params%verbose_output) THEN
+               DO it = 1, n_tiles_tot
+                  Bxv(it) = apply_B(env%Bt_gs(it), v)
+               END DO
+               CALL pw_grid%para%group%sum(Bxv)
+               CALL ps_implicit_print_tiles(env, Bxv, lambda_eta, outp_unit)
+            END IF
+! see compute_ehartree_mixed_bc, with B * v = v_D
+            ehartree_rho_cstr = 0.5_dp*pw_grid%dvol/fourpi*DOT_PRODUCT(env%lambda, v_D)
+         END IF
+
+         IF (PRESENT(electric_enthalpy)) THEN
+            ehartree_rho = 0.5_dp*pw_integral_ab(density, v)
+            electric_enthalpy = ehartree_rho + ehartree_rho_cstr
+            env%electric_enthalpy = electric_enthalpy
+            env%ehartree = ehartree_rho - ehartree_rho_cstr
+         END IF
+      END ASSOCIATE
+
+      CALL timestop(handle)
+
+   END SUBROUTINE implicit_poisson_solver_vacuum
+
+! **************************************************************************************************
+!> \brief  constraint charge B^t * \lambda of the Dirichlet boundaries
+!> \param ps_implicit_env the implicit env
+!> \param pw_pool pool of pw grid
+!> \param cstr_charge ...
+! **************************************************************************************************
+   SUBROUTINE ps_implicit_get_cstr_charge(ps_implicit_env, pw_pool, cstr_charge)
+
+      TYPE(ps_implicit_type), INTENT(IN)                 :: ps_implicit_env
+      TYPE(pw_pool_type), INTENT(IN), POINTER            :: pw_pool
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: cstr_charge
+
+      INTEGER                                            :: it
+      TYPE(pw_c1d_gs_type)                               :: charge_gs
+
+      IF (.NOT. ALLOCATED(ps_implicit_env%Bt_gs)) THEN
+         CALL pw_copy(ps_implicit_env%cstr_charge, cstr_charge)
+         RETURN
+      END IF
+
+      CALL pw_pool%create_pw(charge_gs)
+      CALL pw_zero(charge_gs)
+      DO it = 1, SIZE(ps_implicit_env%Bt_gs)
+         ASSOCIATE (Bt => ps_implicit_env%Bt_gs(it))
+            charge_gs%array(Bt%idx) = charge_gs%array(Bt%idx) + ps_implicit_env%lambda(it)*Bt%val
+         END ASSOCIATE
+      END DO
+      CALL pw_transfer(charge_gs, cstr_charge)
+      CALL pw_pool%give_back_pw(charge_gs)
+
+   END SUBROUTINE ps_implicit_get_cstr_charge
 
 ! **************************************************************************************************
 !> \brief  stops if the Dirichlet constraints depend on each other

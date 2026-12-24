@@ -25,7 +25,9 @@ MODULE pw_poisson_methods
                                               implicit_poisson_solver_mixed_periodic,&
                                               implicit_poisson_solver_neumann,&
                                               implicit_poisson_solver_periodic,&
-                                              ps_implicit_create
+                                              implicit_poisson_solver_vacuum,&
+                                              ps_implicit_create,&
+                                              ps_implicit_solve_in_gspace
    USE ps_implicit_types,               ONLY: MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
@@ -571,7 +573,7 @@ CONTAINS
             TYPE(pw_pool_type), POINTER                        :: pw_pool
             TYPE(pw_r3d_rs_type)                                      :: &
                rhor, vhartree_rs
-            TYPE(pw_c1d_gs_type)                               :: influence_fn, rhog, rhog_aux
+            TYPE(pw_c1d_gs_type)                               :: influence_fn, rhog, rhog_aux, vhartree_gs
 
             CALL timeset(routineN, handle)
 
@@ -672,54 +674,78 @@ CONTAINS
                      END SELECT
                   END IF
 
-                  CALL pw_pool%create_pw(rhor)
-                  CALL pw_pool%create_pw(vhartree_rs)
-                  #:if kindd == "r3d_rs"
-                     CALL pw_copy(density, rhor)
-                  #:else
+                  IF (ps_implicit_solve_in_gspace(poisson_env%parameters)) THEN
+                     CALL pw_pool%create_pw(vhartree_gs)
+                     #:if kindd == "c1d_gs"
+                        CALL implicit_poisson_solver_vacuum(poisson_env, density, vhartree_gs, ehartree)
+                     #:else
+                        CALL pw_transfer(density, rhog)
+                        CALL implicit_poisson_solver_vacuum(poisson_env, rhog, vhartree_gs, ehartree)
+                     #:endif
+                     IF (PRESENT(aux_density)) THEN
+                        #:if kindd == "c1d_gs"
+                           ehartree = 0.5_dp*pw_integral_ab(aux_density, vhartree_gs)
+                        #:else
+                           CALL pw_transfer(aux_density, rhog_aux)
+                           ehartree = 0.5_dp*pw_integral_ab(rhog_aux, vhartree_gs)
+                        #:endif
+                     END IF
+                     #:if kindv == "c1d_gs"
+                        CALL pw_copy(vhartree_gs, vhartree)
+                     #:else
+                        CALL pw_transfer(vhartree_gs, vhartree)
+                     #:endif
+                     CALL pw_pool%give_back_pw(vhartree_gs)
+                  ELSE
+                     CALL pw_pool%create_pw(rhor)
+                     CALL pw_pool%create_pw(vhartree_rs)
                      #:if kindd == "r3d_rs"
                         CALL pw_copy(density, rhor)
                      #:else
-                        CALL pw_transfer(density, rhor)
+                        #:if kindd == "r3d_rs"
+                           CALL pw_copy(density, rhor)
+                        #:else
+                           CALL pw_transfer(density, rhor)
+                        #:endif
                      #:endif
-                  #:endif
 
-                  SELECT CASE (poisson_env%parameters%ps_implicit_params%boundary_condition)
-                  CASE (PERIODIC_BC)
-                     CALL implicit_poisson_solver_periodic(poisson_env, rhor, vhartree_rs, &
-                                                           ehartree=ehartree)
-                  CASE (NEUMANN_BC)
-                     CALL implicit_poisson_solver_neumann(poisson_env, rhor, vhartree_rs, &
-                                                          ehartree=ehartree)
-                  CASE (MIXED_PERIODIC_BC)
-                     CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
-                                                                 electric_enthalpy=ehartree)
-                  CASE (MIXED_BC)
-                     CALL implicit_poisson_solver_mixed(poisson_env, rhor, vhartree_rs, &
-                                                        electric_enthalpy=ehartree)
-                  END SELECT
+                     SELECT CASE (poisson_env%parameters%ps_implicit_params%boundary_condition)
+                     CASE (PERIODIC_BC)
+                        CALL implicit_poisson_solver_periodic(poisson_env, rhor, vhartree_rs, &
+                                                              ehartree=ehartree)
+                     CASE (NEUMANN_BC)
+                        CALL implicit_poisson_solver_neumann(poisson_env, rhor, vhartree_rs, &
+                                                             ehartree=ehartree)
+                     CASE (MIXED_PERIODIC_BC)
+                        CALL implicit_poisson_solver_mixed_periodic(poisson_env, rhor, vhartree_rs, &
+                                                                    electric_enthalpy=ehartree)
+                     CASE (MIXED_BC)
+                        CALL implicit_poisson_solver_mixed(poisson_env, rhor, vhartree_rs, &
+                                                           electric_enthalpy=ehartree)
+                     END SELECT
 
-                  IF (PRESENT(aux_density)) THEN
-                     #:if kindd == "r3d_rs"
-                        CALL pw_copy(aux_density, rhor)
-                     #:else
+                     IF (PRESENT(aux_density)) THEN
                         #:if kindd == "r3d_rs"
                            CALL pw_copy(aux_density, rhor)
                         #:else
-                           CALL pw_transfer(aux_density, rhor)
+                           #:if kindd == "r3d_rs"
+                              CALL pw_copy(aux_density, rhor)
+                           #:else
+                              CALL pw_transfer(aux_density, rhor)
+                           #:endif
                         #:endif
+                        ehartree = 0.5_dp*pw_integral_ab(rhor, vhartree_rs)
+                     END IF
+
+                     #:if kindv == "r3d_rs"
+                        CALL pw_copy(vhartree_rs, vhartree)
+                     #:else
+                        CALL pw_transfer(vhartree_rs, vhartree)
                      #:endif
-                     ehartree = 0.5_dp*pw_integral_ab(rhor, vhartree_rs)
+
+                     CALL pw_pool%give_back_pw(rhor)
+                     CALL pw_pool%give_back_pw(vhartree_rs)
                   END IF
-
-                  #:if kindv == "r3d_rs"
-                     CALL pw_copy(vhartree_rs, vhartree)
-                  #:else
-                     CALL pw_transfer(vhartree_rs, vhartree)
-                  #:endif
-
-                  CALL pw_pool%give_back_pw(rhor)
-                  CALL pw_pool%give_back_pw(vhartree_rs)
 
                CASE DEFAULT
                   CALL cp_abort(__LOCATION__, &

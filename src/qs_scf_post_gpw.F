@@ -124,6 +124,7 @@ MODULE qs_scf_post_gpw
    USE population_analyses,             ONLY: lowdin_population_analysis,&
                                               mulliken_population_analysis
    USE preconditioner_types,            ONLY: preconditioner_type
+   USE ps_implicit_methods,             ONLY: ps_implicit_get_cstr_charge
    USE ps_implicit_types,               ONLY: MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
@@ -4161,7 +4162,7 @@ CONTAINS
          boundary_condition = pw_env%poisson_env%parameters%ps_implicit_params%boundary_condition
          SELECT CASE (boundary_condition)
          CASE (MIXED_PERIODIC_BC)
-            CALL pw_copy(poisson_env%implicit_env%cstr_charge, aux_r)
+            CALL ps_implicit_get_cstr_charge(poisson_env%implicit_env, auxbas_pw_pool, aux_r)
          CASE (MIXED_BC)
             CALL pw_shrink(pw_env%poisson_env%parameters%ps_implicit_params%neumann_directions, &
                            pw_env%poisson_env%implicit_env%dct_env%dests_shrink, &

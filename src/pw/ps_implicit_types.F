@@ -45,6 +45,12 @@ MODULE ps_implicit_types
       LOGICAL                           :: use_dct_z = .FALSE.
    END TYPE ps_implicit_parameters
 
+   ! Coefficients of a function in G space that are not negligible
+   TYPE :: gspace_sparse_type
+      INTEGER, DIMENSION(:), ALLOCATABLE     :: idx
+      COMPLEX(dp), DIMENSION(:), ALLOCATABLE :: val
+   END TYPE gspace_sparse_type
+
    TYPE :: ps_implicit_type
       LOGICAL                           :: do_dbc_cube = .FALSE.
       TYPE(dielectric_type), POINTER    :: dielectric => NULL()
@@ -62,6 +68,9 @@ MODULE ps_implicit_types
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Rinv
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Bt
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: QAinvxBt ! \Delta^-1 B^t, in vacuum only
+      ! B^t for every tile in G space, instead of Bt and QAinvxBt, and the last \lambda
+      TYPE(gspace_sparse_type), DIMENSION(:), ALLOCATABLE :: Bt_gs
+      REAL(dp), DIMENSION(:), ALLOCATABLE :: lambda
       REAL(dp), DIMENSION(:), ALLOCATABLE :: v_D
       REAL(dp), DIMENSION(:), ALLOCATABLE :: osc_frac
       REAL(dp), DIMENSION(:), ALLOCATABLE :: frequency
@@ -69,7 +78,7 @@ MODULE ps_implicit_types
       INTEGER, DIMENSION(:), ALLOCATABLE :: idx_1dto3d
    END TYPE ps_implicit_type
 
-   PUBLIC ps_implicit_type, ps_implicit_parameters
+   PUBLIC ps_implicit_type, ps_implicit_parameters, gspace_sparse_type
    PUBLIC ps_implicit_release
 
 CONTAINS
@@ -109,8 +118,10 @@ CONTAINS
                CALL pw_pool%give_back_pw(ps_implicit_env%v_eps)
                DEALLOCATE (ps_implicit_env%v_eps)
             END IF
-            CALL pw_pool%give_back_pw(ps_implicit_env%cstr_charge)
-            DEALLOCATE (ps_implicit_env%cstr_charge)
+            IF (ASSOCIATED(ps_implicit_env%cstr_charge)) THEN
+               CALL pw_pool%give_back_pw(ps_implicit_env%cstr_charge)
+               DEALLOCATE (ps_implicit_env%cstr_charge)
+            END IF
             CALL dbc_release(ps_implicit_env%contacts, do_dbc_cube, pw_pool=pw_pool)
          ELSE
             IF (ASSOCIATED(ps_implicit_env%initial_guess)) THEN
@@ -129,14 +140,14 @@ CONTAINS
          END IF
 
          IF (ALLOCATED(ps_implicit_env%initial_lambda)) DEALLOCATE (ps_implicit_env%initial_lambda)
-         DEALLOCATE (ps_implicit_env%Bt)
+         IF (ALLOCATED(ps_implicit_env%Bt)) DEALLOCATE (ps_implicit_env%Bt)
          DEALLOCATE (ps_implicit_env%QS)
          DEALLOCATE (ps_implicit_env%Rinv)
          DEALLOCATE (ps_implicit_env%v_D)
          DEALLOCATE (ps_implicit_env%osc_frac)
          DEALLOCATE (ps_implicit_env%frequency)
          DEALLOCATE (ps_implicit_env%phase)
-         DEALLOCATE (ps_implicit_env%idx_1dto3d)
+         IF (ALLOCATED(ps_implicit_env%idx_1dto3d)) DEALLOCATE (ps_implicit_env%idx_1dto3d)
 
          CALL dielectric_release(ps_implicit_env%dielectric, pw_pool)
          boundary_condition = ps_implicit_params%boundary_condition
