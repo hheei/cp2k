@@ -36,7 +36,8 @@ MODULE md_run
    USE distribution_1d_types,           ONLY: distribution_1d_type
    USE force_env_methods,               ONLY: force_env_calc_energy_force
    USE force_env_types,                 ONLY: force_env_get,&
-                                              force_env_type
+                                              force_env_type,&
+                                              use_qs_force
    USE force_env_utils,                 ONLY: force_env_rattle
    USE free_energy_methods,             ONLY: free_energy_evaluate
    USE free_energy_types,               ONLY: fe_env_create,&
@@ -91,6 +92,7 @@ MODULE md_run
    USE physcon,                         ONLY: angstrom,&
                                               evolt,&
                                               femtoseconds
+   USE pw_poisson_types,                ONLY: pw_poisson_esm
    USE qs_electrons_charge_mixing,      ONLY: charge_mixing_maybe_rebuild,&
                                               charge_mixing_sync_endpoint_state,&
                                               compute_mixed_workfunction,&
@@ -217,7 +219,7 @@ CONTAINS
       CHARACTER(LEN=80)                                  :: md_step_line
       CHARACTER(LEN=default_string_length)               :: my_act, my_pos
       INTEGER                                            :: handle, i, istep, md_stride, &
-                                                            output_unit, run_type_id
+                                                            output_unit, psolver, run_type_id
       INTEGER, POINTER                                   :: itimes
       LOGICAL                                            :: check, ehrenfest_md, electrons_enabled, &
                                                             save_mem, should_stop, &
@@ -388,6 +390,31 @@ CONTAINS
           (simpar%ensemble == npe_i_ensemble) .OR. &
           (simpar%ensemble == nph_uniaxial_ensemble) .OR. &
           (simpar%ensemble == nph_uniaxial_damped_ensemble)) THEN
+         IF (force_env%in_use == use_qs_force) THEN
+            CALL section_vals_val_get(force_env_section, &
+                                      "DFT%POISSON%POISSON_SOLVER", i_val=psolver)
+            IF (psolver == pw_poisson_esm) THEN
+               CALL cp_abort(__LOCATION__, &
+                             "POISSON_SOLVER ESM does not support barostat MD "// &
+                             "ensembles that relax the c-axis.")
+            END IF
+         END IF
+         IF (ASSOCIATED(force_env%sub_force_env)) THEN
+            DO i = 1, SIZE(force_env%sub_force_env)
+               IF (ASSOCIATED(force_env%sub_force_env(i)%force_env)) THEN
+                  IF (force_env%sub_force_env(i)%force_env%in_use == use_qs_force) THEN
+                     CALL section_vals_val_get( &
+                        force_env%sub_force_env(i)%force_env%force_env_section, &
+                        "DFT%POISSON%POISSON_SOLVER", i_val=psolver)
+                     IF (psolver == pw_poisson_esm) THEN
+                        CALL cp_abort(__LOCATION__, &
+                                      "POISSON_SOLVER ESM does not support barostat MD "// &
+                                      "ensembles that relax the c-axis.")
+                     END IF
+                  END IF
+               END IF
+            END DO
+         END IF
          check = virial%pv_availability
          IF (.NOT. check) THEN
             CALL cp_abort(__LOCATION__, &

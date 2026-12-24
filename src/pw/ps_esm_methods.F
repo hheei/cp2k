@@ -404,15 +404,20 @@ CONTAINS
 !> \param esm_env ...
 !> \param rho_rs real-space charge density (must not alias v_rs)
 !> \param v_rs real-space homogeneous potential output
+!> \param h_stress_rho optional global reciprocal-space stress terms (area diagonal added in
+!>        ps_esm_solve)
 ! **************************************************************************************************
-   SUBROUTINE ps_esm_inv_laplace(esm_env, rho_rs, v_rs)
+   SUBROUTINE ps_esm_inv_laplace(esm_env, rho_rs, v_rs, h_stress_rho)
       TYPE(ps_esm_type), INTENT(INOUT)                   :: esm_env
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_rs
       TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: v_rs
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(OUT), &
+         OPTIONAL                                        :: h_stress_rho
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_esm_inv_laplace'
 
       INTEGER                                            :: handle, my_columns, my_pos, np
+      REAL(KIND=dp)                                      :: c_bnd, c_dir, stress_acc(6)
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: v_1d
       REAL(KIND=dp), TARGET                              :: dummy_r(1)
 
@@ -421,6 +426,7 @@ CONTAINS
       np = esm_env%metadata%np
       my_pos = esm_env%metadata%mepos
       my_columns = esm_env%metadata%my_columns
+      stress_acc(:) = 0.0_dp
 
       IF (esm_env%metadata%bc == ESM_BC_MET_MET) THEN
          ! BC2 fast path: 2 MPI alltoall collectives (z-cols <-> kz-planes)
@@ -436,18 +442,43 @@ CONTAINS
                                                   esm_env%metadata%column_displs, &
                                                   esm_env%work%planes, esm_env%metadata%plane_counts, &
                                                   esm_env%metadata%plane_displs)
-            CALL solve_planes_bc2(esm_env%metadata, my_pos, esm_env%work%planes)
+            IF (PRESENT(h_stress_rho)) THEN
+               CALL solve_planes_bc2(esm_env%metadata, my_pos, esm_env%work%planes, &
+                                     stress_acc=stress_acc)
+            ELSE
+               CALL solve_planes_bc2(esm_env%metadata, my_pos, esm_env%work%planes)
+            END IF
             CALL v_rs%pw_grid%para%group%alltoall(esm_env%work%planes, esm_env%metadata%plane_counts, &
                                                   esm_env%metadata%plane_displs, &
                                                   v_1d, esm_env%metadata%column_counts, &
                                                   esm_env%metadata%column_displs)
          ELSE
-            CALL solve_planes_bc2(esm_env%metadata, my_pos, v_rs%array)
+            IF (PRESENT(h_stress_rho)) THEN
+               CALL solve_planes_bc2(esm_env%metadata, my_pos, v_rs%array, &
+                                     stress_acc=stress_acc)
+            ELSE
+               CALL solve_planes_bc2(esm_env%metadata, my_pos, v_rs%array)
+            END IF
          END IF
          CALL esm_dst3_inverse_real(esm_env%metadata, my_columns, v_rs%array)
       ELSE
          ! BC1/BC3/BC3L open-boundary path: 4 MPI alltoall collectives (z-cols <-> z-planes <-> gxy-cols)
-         CALL solve_open_bc(esm_env, rho_rs, v_rs)
+         IF (PRESENT(h_stress_rho)) THEN
+            CALL solve_open_bc(esm_env, rho_rs, v_rs, stress_acc=stress_acc)
+         ELSE
+            CALL solve_open_bc(esm_env, rho_rs, v_rs)
+         END IF
+      END IF
+
+      IF (PRESENT(h_stress_rho)) THEN
+         CALL v_rs%pw_grid%para%group%sum(stress_acc)
+         c_dir = esm_env%metadata%area*esm_env%metadata%lz/fourpi
+         c_bnd = 0.5_dp*esm_env%metadata%area
+         h_stress_rho(:, :) = 0.0_dp
+         h_stress_rho(1, 1) = -c_dir*stress_acc(1) + c_bnd*stress_acc(4)
+         h_stress_rho(1, 2) = -c_dir*stress_acc(2) + c_bnd*stress_acc(5)
+         h_stress_rho(2, 1) = h_stress_rho(1, 2)
+         h_stress_rho(2, 2) = -c_dir*stress_acc(3) + c_bnd*stress_acc(6)
       END IF
 
       CALL timestop(handle)
@@ -463,7 +494,7 @@ CONTAINS
 !> \param rho_rs total charge density in real space (+rho_e - rho_ion)
 !> \param v_rs output electrostatic potential in real space (-phi_phys)
 !> \param electric_enthalpy output variational electric enthalpy Omega_es
-!> \param h_stress optional stress tensor (unsupported in M1; CPABORT if present)
+!> \param h_stress optional total global in-plane stress tensor h_stress(1:2, 1:2)
 !> \param rho_core_rs optional core charge density in real space for separate boundary check
 !> \param skip_bias optional flag to omit inhomogeneous bias u(t) and return homogeneous solve
 ! **************************************************************************************************
@@ -491,11 +522,6 @@ CONTAINS
 
       CALL timeset(routineN, handle)
 
-      IF (PRESENT(h_stress)) THEN
-         CALL cp_abort(__LOCATION__, &
-                       "Stress tensor not implemented for POISSON_SOLVER ESM (M3a).")
-      END IF
-
       do_skip_bias = .FALSE.
       IF (PRESENT(skip_bias)) do_skip_bias = skip_bias
 
@@ -509,12 +535,20 @@ CONTAINS
       ! Homogeneous perturbation path: strictly linear v = G_h rho, zero bias/omega_cap,
       ! no boundary-density warning or BC1 neutrality abort, preserves ground-state diagnostics.
       IF (do_skip_bias) THEN
-         CALL ps_esm_inv_laplace(esm_env, rho_rs, v_rs)
+         IF (PRESENT(h_stress)) THEN
+            CALL ps_esm_inv_laplace(esm_env, rho_rs, v_rs, h_stress_rho=h_stress)
+         ELSE
+            CALL ps_esm_inv_laplace(esm_env, rho_rs, v_rs)
+         END IF
          e_hom = 0.0_dp
          IF (esm_env%metadata%my_columns > 0 .AND. SIZE(rho_rs%array) > 0) THEN
             e_hom = 0.5_dp*dvol*accurate_dot_product(rho_rs%array, v_rs%array)
          END IF
          CALL rho_rs%pw_grid%para%group%sum(e_hom)
+         IF (PRESENT(h_stress)) THEN
+            h_stress(1, 1) = h_stress(1, 1) + e_hom
+            h_stress(2, 2) = h_stress(2, 2) + e_hom
+         END IF
          IF (PRESENT(electric_enthalpy)) electric_enthalpy = e_hom
          CALL timestop(handle)
          RETURN
@@ -601,7 +635,11 @@ CONTAINS
       END IF
 
       ! Homogeneous solve: v_rs = G_h rho_rs
-      CALL ps_esm_inv_laplace(esm_env, rho_rs, v_rs)
+      IF (PRESENT(h_stress)) THEN
+         CALL ps_esm_inv_laplace(esm_env, rho_rs, v_rs, h_stress_rho=h_stress)
+      ELSE
+         CALL ps_esm_inv_laplace(esm_env, rho_rs, v_rs)
+      END IF
 
       e_hom = 0.0_dp
       IF (esm_env%metadata%my_columns > 0 .AND. SIZE(rho_rs%array) > 0) THEN
@@ -680,6 +718,8 @@ CONTAINS
       esm_env%q_slab = q_slab
       esm_env%q_left = -q_l_cp2k
       esm_env%q_right = -q_r_cp2k
+      esm_env%e_hom = e_hom
+      esm_env%e_bias = e_bias_rho
       esm_env%omega_cap = omega_cap
       esm_env%slab_enthalpy = e_hom + e_bias_rho
       e_tot = esm_env%slab_enthalpy + omega_cap
@@ -688,6 +728,12 @@ CONTAINS
       field_e = 0.5_dp*(2.0_dp*e_hom + e_bias_rho) + &
                 0.5_dp*(esm_env%q_left*v_left_eff + esm_env%q_right*v_right_eff)
       esm_env%field_energy_full = field_e
+
+      ! Area diagonal is strictly E_hom - Omega_cap (linear bias <rho, u> is area-invariant)
+      IF (PRESENT(h_stress)) THEN
+         h_stress(1, 1) = h_stress(1, 1) + (e_hom - omega_cap)
+         h_stress(2, 2) = h_stress(2, 2) + (e_hom - omega_cap)
+      END IF
 
       IF (PRESENT(electric_enthalpy)) electric_enthalpy = e_tot
 
@@ -1017,26 +1063,34 @@ CONTAINS
 !> \param meta ...
 !> \param my_pos ...
 !> \param planes ...
+!> \param stress_acc optional local stress accumulator (dir_xx, dir_xy, dir_yy, bnd_*)
 ! **************************************************************************************************
-   SUBROUTINE solve_planes_bc2(meta, my_pos, planes)
+   SUBROUTINE solve_planes_bc2(meta, my_pos, planes, stress_acc)
       TYPE(ps_esm_metadata_type), INTENT(IN)             :: meta
       INTEGER, INTENT(IN)                                :: my_pos
       REAL(KIND=dp), INTENT(INOUT)                       :: planes(*)
+      REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: stress_acc(6)
 
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          POINTER                                         :: plane_g
       INTEGER                                            :: first, ip, ix, iy, k, m, my_planes, &
                                                             n_batch, n_fft, n_plane, nx, ny
-      LOGICAL                                            :: odd_xy
-      REAL(KIND=dp)                                      :: g2, gz2, scale_xy
+      LOGICAL                                            :: do_stress, odd_xy
+      REAL(KIND=dp)                                      :: dir_xx, dir_xy, dir_yy, g2, gz2, s_vd, &
+                                                            scale_xy, w_m, w_x
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), &
          POINTER                                         :: plane_r
 
+      do_stress = PRESENT(stress_acc)
+      IF (do_stress) stress_acc(:) = 0.0_dp
       my_planes = meta%z_count(my_pos)
       IF (my_planes == 0) RETURN
       nx = meta%nx
       ny = meta%ny
       scale_xy = fourpi/(REAL(nx, dp)*REAL(ny, dp))
+      dir_xx = 0.0_dp
+      dir_xy = 0.0_dp
+      dir_yy = 0.0_dp
 
       CALL alloc_plane_buffers(nx, ny, my_planes, odd_xy, n_batch, plane_r, plane_g)
       plane_r(:, :, :) = 0.0_dp
@@ -1057,15 +1111,26 @@ CONTAINS
          CALL fft_2d_r2c_local([nx, ny], n_fft, .FALSE., .FALSE., plane_r, plane_g)
 
 !$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) &
-!$OMP             SHARED(first, meta, my_pos, n_plane, nx, ny, plane_g, scale_xy) &
-!$OMP             PRIVATE(g2, gz2, ix, iy, k, m)
+!$OMP             SHARED(do_stress, first, meta, my_pos, n_plane, nx, ny, plane_g, scale_xy) &
+!$OMP             PRIVATE(g2, gz2, ix, iy, k, m, s_vd, w_m, w_x) &
+!$OMP             REDUCTION(+:dir_xx, dir_xy, dir_yy)
          DO k = 1, n_plane
             m = meta%z_first(my_pos) - 1 + first + k
             gz2 = meta%lambda_z(m)
+            w_m = MERGE(1.0_dp, 0.5_dp, m == meta%nz)
             DO iy = 1, ny
                DO ix = 1, nx/2 + 1
                   g2 = meta%gxy2(ix, iy) + gz2
                   plane_g(ix, iy, k) = plane_g(ix, iy, k)*(scale_xy/g2)
+                  IF (do_stress .AND. (ix > 1 .OR. iy > 1)) THEN
+                     w_x = 2.0_dp
+                     IF (ix == 1 .OR. (MOD(nx, 2) == 0 .AND. ix == nx/2 + 1)) w_x = 1.0_dp
+                     s_vd = w_x*w_m*(REAL(plane_g(ix, iy, k), KIND=dp)**2 + &
+                                     AIMAG(plane_g(ix, iy, k))**2)
+                     dir_xx = dir_xx + meta%k_xx(ix, iy)*s_vd
+                     dir_xy = dir_xy + meta%k_xy(ix, iy)*s_vd
+                     dir_yy = dir_yy + meta%k_yy(ix, iy)*s_vd
+                  END IF
                END DO
             END DO
          END DO
@@ -1083,6 +1148,12 @@ CONTAINS
 !$OMP END PARALLEL DO
       END DO
 
+      IF (do_stress) THEN
+         stress_acc(1) = dir_xx
+         stress_acc(2) = dir_xy
+         stress_acc(3) = dir_yy
+      END IF
+
       CALL fft_deallocate(plane_r)
       CALL fft_deallocate(plane_g)
 
@@ -1094,17 +1165,20 @@ CONTAINS
 !> \param esm_env ...
 !> \param rho_rs ...
 !> \param v_rs ...
+!> \param stress_acc optional local stress accumulator (dir_*, bnd_*)
 ! **************************************************************************************************
-   SUBROUTINE solve_open_bc(esm_env, rho_rs, v_rs)
+   SUBROUTINE solve_open_bc(esm_env, rho_rs, v_rs, stress_acc)
       TYPE(ps_esm_type), INTENT(INOUT)                   :: esm_env
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_rs
       TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: v_rs
+      REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: stress_acc(6)
 
       COMPLEX(KIND=dp), DIMENSION(:), POINTER            :: z_view
       INTEGER                                            :: my_columns, my_gcols, my_planes, np, nz
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER   :: rho_1d, v_1d
       REAL(KIND=dp), TARGET                              :: dummy_r(1)
 
+      IF (PRESENT(stress_acc)) stress_acc(:) = 0.0_dp
       np = esm_env%metadata%np
       nz = esm_env%metadata%nz
       my_columns = esm_env%metadata%my_columns
@@ -1113,7 +1187,11 @@ CONTAINS
 
       IF (np == 1) THEN
          CALL xy_r2c_to_gcols(esm_env%metadata, rho_rs%array, esm_env%work%gcols)
-         CALL solve_gcols_open_bc(esm_env%metadata, esm_env%work%gcols)
+         IF (PRESENT(stress_acc)) THEN
+            CALL solve_gcols_open_bc(esm_env%metadata, esm_env%work%gcols, stress_acc=stress_acc)
+         ELSE
+            CALL solve_gcols_open_bc(esm_env%metadata, esm_env%work%gcols)
+         END IF
          CALL gcols_to_xy_c2r(esm_env%metadata, esm_env%work%gcols, v_rs%array)
          RETURN
       END IF
@@ -1144,7 +1222,11 @@ CONTAINS
       CALL unpack_gcols(esm_env%metadata, z_view, esm_env%work%gcols)
 
       ! Batched 1D DST-II/III + spectral division + on-the-fly low-rank boundary update
-      CALL solve_gcols_open_bc(esm_env%metadata, esm_env%work%gcols)
+      IF (PRESENT(stress_acc)) THEN
+         CALL solve_gcols_open_bc(esm_env%metadata, esm_env%work%gcols, stress_acc=stress_acc)
+      ELSE
+         CALL solve_gcols_open_bc(esm_env%metadata, esm_env%work%gcols)
+      END IF
 
       ! Repack (nz, my_gcols) -> gcol_send (z_view inside work%planes)
       CALL pack_gcols(esm_env%metadata, esm_env%work%gcols, z_view)
@@ -1488,26 +1570,32 @@ CONTAINS
 !>        on-the-fly in L1/thread-local 1D storage via per-column initialized recurrence r_g=exp(-g*h).
 !> \param meta ...
 !> \param gcols ...
+!> \param stress_acc optional local stress accumulator (dir_*, bnd_*)
 ! **************************************************************************************************
-   SUBROUTINE solve_gcols_open_bc(meta, gcols)
+   SUBROUTINE solve_gcols_open_bc(meta, gcols, stress_acc)
       TYPE(ps_esm_metadata_type), INTENT(IN)             :: meta
       COMPLEX(KIND=dp), INTENT(INOUT)                    :: gcols(meta%nz, meta%my_gcols)
+      REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: stress_acc(6)
 
       COMPLEX(KIND=dp)                                   :: c_anti, c_re_im, c_sym, mp1, mp2, &
-                                                            p_anti, p_l, p_r, p_sym
+                                                            p_anti, p_l, p_r, p_sym, q_anti, q_l, &
+                                                            q_r, q_sym
       COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: spectrum
       INTEGER                                            :: bc, first, ig, ig_glob, ig_loc, ix, iy, &
                                                             j, k, m, mid_j, my_gcols, n_batch, &
                                                             n_cols, n_half, n_modes_batch, nx, nz
-      LOGICAL                                            :: use_sym_basis
-      REAL(KIND=dp)                                      :: dz, el, g, g2, gamma, inv_denom, lz, &
-                                                            mc1, om1, r_g, s_a_val, s_l_val, &
-                                                            s_r_val, s_s_val, t_j, u0, v_arg, x2
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: coef_col, s_l_col, s_r_col
+      LOGICAL                                            :: do_stress, use_sym_basis
+      REAL(KIND=dp) :: bnd_xx, bnd_xy, bnd_yy, dir_xx, dir_xy, dir_yy, dm11, dm12, dm_anti, dm_ll, &
+         dm_sym, ds_a_val, ds_l_val, ds_r_val, ds_s_val, dz, e2, el, er, g, g2, gamma, inv_denom, &
+         lz, mc1, om1, om2, om_l, q_ser, r_g, s_a_val, s_l_val, s_r_val, s_s_val, s_vd, t_j, term, &
+         u0, u02, u_l, u_l2, u_r, v_arg, w_m, w_x, x2, x_gl, xi, xi2
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: coef_col, ds_l_col, s_l_col, s_r_col
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: samples
 
+      do_stress = PRESENT(stress_acc)
+      IF (do_stress) stress_acc(:) = 0.0_dp
       my_gcols = meta%my_gcols
       IF (my_gcols == 0) RETURN
       nz = meta%nz
@@ -1515,6 +1603,12 @@ CONTAINS
       dz = meta%dz
       lz = meta%lz
       bc = meta%bc
+      dir_xx = 0.0_dp
+      dir_xy = 0.0_dp
+      dir_yy = 0.0_dp
+      bnd_xx = 0.0_dp
+      bnd_xy = 0.0_dp
+      bnd_yy = 0.0_dp
 
       CALL create_column_buffers(nz, n_batch, samples, spectrum)
       n_modes_batch = n_batch/2
@@ -1540,8 +1634,9 @@ CONTAINS
 
          ! 3. DST-II normalized spectral division + DST-III inverse pack via shared helpers
 !$OMP PARALLEL DEFAULT(NONE) &
-!$OMP          SHARED(first, meta, n_cols, nx, nz, spectrum) &
-!$OMP          PRIVATE(coef_col, g2, ig, ig_glob, ig_loc, ix, iy, m)
+!$OMP          SHARED(do_stress, first, meta, n_cols, nx, nz, spectrum) &
+!$OMP          PRIVATE(coef_col, g2, ig, ig_glob, ig_loc, ix, iy, m, s_vd, w_m, w_x) &
+!$OMP          REDUCTION(+:dir_xx, dir_xy, dir_yy)
          ALLOCATE (coef_col(nz))
 !$OMP DO SCHEDULE(STATIC)
          DO ig = 1, n_cols
@@ -1550,11 +1645,16 @@ CONTAINS
             iy = (ig_glob - 1)/(nx/2 + 1) + 1
             ix = ig_glob - (iy - 1)*(nx/2 + 1)
             g2 = meta%gxy2(ix, iy)
+            s_vd = 0.0_dp
 
             ! Re column
             CALL esm_dst2_forward_norm_col(nz, meta%twiddle, spectrum(:, 2*ig - 1), coef_col)
             DO m = 1, nz
                coef_col(m) = coef_col(m)*(fourpi/(g2 + meta%lambda_z(m)))
+               IF (do_stress .AND. ig_glob > 1) THEN
+                  w_m = MERGE(1.0_dp, 0.5_dp, m == nz)
+                  s_vd = s_vd + w_m*coef_col(m)*coef_col(m)
+               END IF
             END DO
             CALL esm_dst3_inverse_eval_col(nz, meta%twiddle, coef_col, spectrum(:, 2*ig - 1))
 
@@ -1562,8 +1662,21 @@ CONTAINS
             CALL esm_dst2_forward_norm_col(nz, meta%twiddle, spectrum(:, 2*ig), coef_col)
             DO m = 1, nz
                coef_col(m) = coef_col(m)*(fourpi/(g2 + meta%lambda_z(m)))
+               IF (do_stress .AND. ig_glob > 1) THEN
+                  w_m = MERGE(1.0_dp, 0.5_dp, m == nz)
+                  s_vd = s_vd + w_m*coef_col(m)*coef_col(m)
+               END IF
             END DO
             CALL esm_dst3_inverse_eval_col(nz, meta%twiddle, coef_col, spectrum(:, 2*ig))
+
+            IF (do_stress .AND. ig_glob > 1) THEN
+               w_x = 2.0_dp
+               IF (ix == 1 .OR. (MOD(nx, 2) == 0 .AND. ix == nx/2 + 1)) w_x = 1.0_dp
+               s_vd = w_x*s_vd
+               dir_xx = dir_xx + meta%k_xx(ix, iy)*s_vd
+               dir_xy = dir_xy + meta%k_xy(ix, iy)*s_vd
+               dir_yy = dir_yy + meta%k_yy(ix, iy)*s_vd
+            END IF
          END DO
 !$OMP END DO
          DEALLOCATE (coef_col)
@@ -1578,12 +1691,17 @@ CONTAINS
          n_half = nz/2
          mid_j = n_half + 1
 !$OMP PARALLEL DEFAULT(NONE) &
-!$OMP          SHARED(bc, dz, first, gcols, lz, meta, mid_j, n_cols, n_half, nx, nz, samples) &
-!$OMP          PRIVATE(c_anti, c_re_im, c_sym, el, g, g2, gamma, ig, ig_glob, ig_loc, inv_denom, &
-!$OMP                  ix, iy, j, k, mc1, mp1, mp2, om1, p_anti, p_l, p_r, p_sym, r_g, s_a_val, &
-!$OMP                  s_l_col, s_l_val, s_r_col, s_r_val, s_s_val, t_j, u0, use_sym_basis, &
-!$OMP                  v_arg, x2)
+!$OMP          SHARED(bc, do_stress, dz, first, gcols, lz, meta, mid_j, n_cols, n_half, nx, nz, &
+!$OMP                 samples) &
+!$OMP          PRIVATE(c_anti, c_re_im, c_sym, dm11, dm12, dm_anti, dm_ll, dm_sym, ds_a_val, &
+!$OMP                  ds_l_col, ds_l_val, ds_r_val, ds_s_val, e2, el, er, g, g2, gamma, ig, &
+!$OMP                  ig_glob, ig_loc, inv_denom, ix, iy, j, k, mc1, mp1, mp2, om1, om2, &
+!$OMP                  om_l, p_anti, p_l, p_r, p_sym, q_anti, q_l, q_r, q_ser, q_sym, r_g, &
+!$OMP                  s_a_val, s_l_col, s_l_val, s_r_col, s_r_val, s_s_val, term, t_j, u0, &
+!$OMP                  u02, u_l, u_l2, u_r, use_sym_basis, v_arg, w_x, x2, x_gl, xi, xi2) &
+!$OMP          REDUCTION(+:bnd_xx, bnd_xy, bnd_yy)
          ALLOCATE (s_l_col(nz), s_r_col(nz))
+         IF (do_stress) ALLOCATE (ds_l_col(nz))
 !$OMP DO SCHEDULE(STATIC)
          DO ig = 1, n_cols
             ig_loc = first + ig
@@ -1622,82 +1740,215 @@ CONTAINS
                END SELECT
             ELSE
                g = SQRT(g2)
-               IF (bc == ESM_BC_VAC_VAC .AND. g*lz <= 2.0_dp) THEN
+               x_gl = g*lz
+               IF (bc == ESM_BC_VAC_VAC .AND. x_gl <= 2.0_dp) THEN
                   ! Direct paired symmetric/antisymmetric eigenbasis prevents O(eps/g) monopole
                   ! leakage for small-gL antisymmetric dipoles (exact zero p_sym by parity)
                   use_sym_basis = .TRUE.
-                  u0 = 0.5_dp*g*lz
+                  u0 = 0.5_dp*x_gl
+                  u02 = u0*u0
                   gamma = meta%m_coeff(2, ig_loc)
-                  om1 = esm_one_minus_exp_neg(g*lz)
+                  om1 = esm_one_minus_exp_neg(x_gl)
+                  x2 = 2.0_dp*x_gl
+                  om2 = esm_one_minus_exp_neg(x2)
+                  e2 = EXP(-x2)
                   inv_denom = 1.0_dp/om1
                   p_sym = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
                   p_anti = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
+                  q_sym = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
+                  q_anti = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
                   DO j = 1, n_half
                      t_j = (REAL(j - 1, dp) + 0.5_dp)*dz
-                     v_arg = g*(0.5_dp*lz - t_j)
-                     s_s_val = 0.5_dp*(EXP(-(u0 - v_arg)) + EXP(-(u0 + v_arg)))/ &
-                               (1.0_dp + EXP(-2.0_dp*u0))
-                     s_a_val = 0.5_dp*EXP(-(u0 - v_arg))*(esm_one_minus_exp_neg(2.0_dp*v_arg)* &
-                                                          inv_denom)
+                     IF (x_gl < 1.0E-3_dp) THEN
+                        xi = 1.0_dp - 2.0_dp*t_j/lz
+                        xi2 = xi*xi
+                        s_s_val = 0.5_dp*(1.0_dp + 0.5_dp*(xi2 - 1.0_dp)*u02 + &
+                                          (xi2*xi2 - 6.0_dp*xi2 + 5.0_dp)*u02*u02/24.0_dp)
+                        s_a_val = 0.5_dp*xi*(1.0_dp + (xi2 - 1.0_dp)*u02/6.0_dp + &
+                                             (7.0_dp - 10.0_dp*xi2 + 3.0_dp*xi2*xi2)*u02*u02/360.0_dp)
+                        IF (do_stress) THEN
+                           ds_s_val = 0.25_dp*lz*((xi2 - 1.0_dp)*u0 + &
+                                                  (xi2*xi2 - 6.0_dp*xi2 + 5.0_dp)*u0*u02/6.0_dp)
+                           ds_a_val = 0.25_dp*lz*xi*((xi2 - 1.0_dp)*u0/3.0_dp + &
+                                                     (7.0_dp - 10.0_dp*xi2 + 3.0_dp*xi2*xi2)* &
+                                                     u0*u02/90.0_dp)
+                        END IF
+                     ELSE
+                        v_arg = g*(0.5_dp*lz - t_j)
+                        s_s_val = 0.5_dp*(EXP(-(u0 - v_arg)) + EXP(-(u0 + v_arg)))/ &
+                                  (1.0_dp + EXP(-2.0_dp*u0))
+                        s_a_val = 0.5_dp*EXP(-(u0 - v_arg))*(esm_one_minus_exp_neg(2.0_dp*v_arg)* &
+                                                             inv_denom)
+                        IF (do_stress) THEN
+                           el = EXP(-g*t_j)
+                           er = EXP(-g*(lz - t_j))
+                           s_l_val = el*(esm_one_minus_exp_neg(2.0_dp*g*(lz - t_j))/om2)
+                           s_r_val = er*(esm_one_minus_exp_neg(2.0_dp*g*t_j)/om2)
+                           ds_l_val = -t_j*s_l_val + &
+                                      2.0_dp*(lz - t_j)*EXP(-g*(2.0_dp*lz - t_j))/om2 - &
+                                      (2.0_dp*lz*e2/om2)*s_l_val
+                           ds_r_val = -(lz - t_j)*s_r_val + &
+                                      2.0_dp*t_j*EXP(-g*(lz + t_j))/om2 - &
+                                      (2.0_dp*lz*e2/om2)*s_r_val
+                           ds_s_val = 0.5_dp*(ds_l_val + ds_r_val)
+                           ds_a_val = 0.5_dp*(ds_l_val - ds_r_val)
+                        END IF
+                     END IF
                      s_l_col(j) = s_s_val
                      s_r_col(j) = s_a_val
                      p_sym = p_sym + s_s_val*(gcols(j, ig_loc) + gcols(nz + 1 - j, ig_loc))
                      p_anti = p_anti + s_a_val*(gcols(j, ig_loc) - gcols(nz + 1 - j, ig_loc))
+                     IF (do_stress) THEN
+                        q_sym = q_sym + ds_s_val*(gcols(j, ig_loc) + gcols(nz + 1 - j, ig_loc))
+                        q_anti = q_anti + ds_a_val*(gcols(j, ig_loc) - gcols(nz + 1 - j, ig_loc))
+                     END IF
                   END DO
                   IF (MOD(nz, 2) == 1) THEN
-                     s_s_val = EXP(-u0)/(1.0_dp + EXP(-2.0_dp*u0))
+                     IF (x_gl < 1.0E-3_dp) THEN
+                        s_s_val = 0.5_dp*(1.0_dp - 0.5_dp*u02 + 5.0_dp*u02*u02/24.0_dp)
+                        ds_s_val = 0.25_dp*lz*(-u0 + 5.0_dp*u0*u02/6.0_dp)
+                     ELSE
+                        s_s_val = EXP(-u0)/(1.0_dp + EXP(-2.0_dp*u0))
+                        IF (do_stress) THEN
+                           s_l_val = EXP(-u0)*(esm_one_minus_exp_neg(x_gl)/om2)
+                           ds_s_val = -0.5_dp*lz*s_l_val + &
+                                      lz*EXP(-1.5_dp*x_gl)/om2 - (2.0_dp*lz*e2/om2)*s_l_val
+                        END IF
+                     END IF
                      s_l_col(mid_j) = s_s_val
                      s_r_col(mid_j) = 0.0_dp
                      p_sym = p_sym + s_s_val*gcols(mid_j, ig_loc)
+                     IF (do_stress) q_sym = q_sym + ds_s_val*gcols(mid_j, ig_loc)
                   END IF
-                  c_sym = (dz*mc1)*(1.0_dp + gamma)*p_sym
-                  c_anti = (dz*mc1)*om1*p_anti
+                  p_sym = dz*p_sym
+                  p_anti = dz*p_anti
+                  c_sym = mc1*(1.0_dp + gamma)*p_sym
+                  c_anti = mc1*om1*p_anti
+                  IF (do_stress) THEN
+                     q_sym = dz*q_sym
+                     q_anti = dz*q_anti
+                     dm_sym = -(twopi/(g*g))*((1.0_dp + gamma) + x_gl*gamma)
+                     IF (x_gl < 1.0E-3_dp) THEN
+                        q_ser = -0.5_dp + x_gl*(1.0_dp/3.0_dp - x_gl*(0.125_dp - x_gl/30.0_dp))
+                        dm_anti = twopi*lz*lz*q_ser
+                     ELSE
+                        dm_anti = (twopi/(g*g))*(x_gl*gamma - om1)
+                     END IF
+                     term = 2.0_dp*(2.0_dp*REAL(CONJG(q_sym)*c_sym, KIND=dp) + &
+                                    dm_sym*REAL(CONJG(p_sym)*p_sym, KIND=dp) + &
+                                    2.0_dp*REAL(CONJG(q_anti)*c_anti, KIND=dp) + &
+                                    dm_anti*REAL(CONJG(p_anti)*p_anti, KIND=dp))/g
+                     w_x = 2.0_dp
+                     IF (ix == 1 .OR. (MOD(nx, 2) == 0 .AND. ix == nx/2 + 1)) w_x = 1.0_dp
+                     term = w_x*term
+                     bnd_xx = bnd_xx + meta%k_xx(ix, iy)*term
+                     bnd_xy = bnd_xy + meta%k_xy(ix, iy)*term
+                     bnd_yy = bnd_yy + meta%k_yy(ix, iy)*term
+                  END IF
                ELSE
                   ! g_par > 0: per-column initialized recurrence r_g = exp(-g*dz), refreshed every 64 steps
-                  r_g = EXP(-g*dz)
-                  x2 = 2.0_dp*g*lz
-                  inv_denom = 1.0_dp/esm_one_minus_exp_neg(x2)
-                  el = EXP(-0.5_dp*g*dz)
-                  DO j = 1, nz
-                     IF (MOD(j - 1, exp_refresh_stride) == 0) THEN
+                  x2 = 2.0_dp*x_gl
+                  om2 = esm_one_minus_exp_neg(x2)
+                  e2 = EXP(-x2)
+                  inv_denom = 1.0_dp/om2
+                  IF (x_gl < 1.0E-3_dp) THEN
+                     DO j = 1, nz
                         t_j = (REAL(j - 1, dp) + 0.5_dp)*dz
-                        el = EXP(-g*t_j)
-                     ELSE
-                        el = el*r_g
-                     END IF
-                     t_j = (REAL(j - 1, dp) + 0.5_dp)*dz
-                     x2 = 2.0_dp*g*(lz - t_j)
-                     IF (x2 <= exp_neg_cutoff) THEN
-                        s_l_col(j) = el*(esm_one_minus_exp_neg(x2)*inv_denom)
-                     ELSE
-                        s_l_col(j) = el*inv_denom
-                     END IF
-                  END DO
+                        u_r = t_j/lz
+                        u_l = 1.0_dp - u_r
+                        u_l2 = u_l*u_l
+                        s_l_col(j) = u_l*(1.0_dp + (u_l2 - 1.0_dp)*x_gl*x_gl/6.0_dp + &
+                                          (7.0_dp - 10.0_dp*u_l2 + 3.0_dp*u_l2*u_l2)* &
+                                          (x_gl**4)/360.0_dp)
+                        IF (do_stress) THEN
+                           ds_l_col(j) = lz*u_l*((u_l2 - 1.0_dp)*x_gl/3.0_dp + &
+                                                 (7.0_dp - 10.0_dp*u_l2 + 3.0_dp*u_l2*u_l2)* &
+                                                 (x_gl**3)/90.0_dp)
+                        END IF
+                     END DO
+                  ELSE
+                     r_g = EXP(-g*dz)
+                     el = EXP(-0.5_dp*g*dz)
+                     DO j = 1, nz
+                        IF (MOD(j - 1, exp_refresh_stride) == 0) THEN
+                           t_j = (REAL(j - 1, dp) + 0.5_dp)*dz
+                           el = EXP(-g*t_j)
+                        ELSE
+                           el = el*r_g
+                        END IF
+                        t_j = (REAL(j - 1, dp) + 0.5_dp)*dz
+                        om_l = 2.0_dp*g*(lz - t_j)
+                        IF (om_l <= exp_neg_cutoff) THEN
+                           s_l_col(j) = el*(esm_one_minus_exp_neg(om_l)*inv_denom)
+                        ELSE
+                           s_l_col(j) = el*inv_denom
+                        END IF
+                        IF (do_stress) THEN
+                           ds_l_col(j) = -t_j*s_l_col(j) + &
+                                         2.0_dp*(lz - t_j)*EXP(-g*(2.0_dp*lz - t_j))*inv_denom - &
+                                         (2.0_dp*lz*e2*inv_denom)*s_l_col(j)
+                        END IF
+                     END DO
+                  END IF
 
                   SELECT CASE (bc)
                   CASE (ESM_BC_VAC_MET)
                      p_l = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
+                     q_l = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
                      DO j = 1, nz
                         p_l = p_l + s_l_col(j)*gcols(j, ig_loc)
+                        IF (do_stress) q_l = q_l + ds_l_col(j)*gcols(j, ig_loc)
                      END DO
-                     mp1 = (dz*mc1)*p_l
+                     p_l = dz*p_l
+                     mp1 = mc1*p_l
                      mp2 = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
+                     IF (do_stress) THEN
+                        q_l = dz*q_l
+                        IF (x2 < 1.0E-3_dp) THEN
+                           q_ser = -0.5_dp + x2*(1.0_dp/3.0_dp - x2*(0.125_dp - x2/30.0_dp))
+                           dm_ll = 8.0_dp*pi*lz*lz*q_ser
+                        ELSE
+                           dm_ll = (twopi/(g*g))*(x2*e2 - om2)
+                        END IF
+                        term = (2.0_dp*REAL(CONJG(q_l)*mp1, KIND=dp) + &
+                                dm_ll*REAL(CONJG(p_l)*p_l, KIND=dp))/g
+                     END IF
                   CASE (ESM_BC_MET_VAC)
                      p_r = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
+                     q_r = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
                      DO j = 1, nz
                         p_r = p_r + s_l_col(nz + 1 - j)*gcols(j, ig_loc)
+                        IF (do_stress) q_r = q_r + ds_l_col(nz + 1 - j)*gcols(j, ig_loc)
                      END DO
+                     p_r = dz*p_r
                      mp1 = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
-                     mp2 = (dz*mc1)*p_r
+                     mp2 = mc1*p_r
+                     IF (do_stress) THEN
+                        q_r = dz*q_r
+                        IF (x2 < 1.0E-3_dp) THEN
+                           q_ser = -0.5_dp + x2*(1.0_dp/3.0_dp - x2*(0.125_dp - x2/30.0_dp))
+                           dm_ll = 8.0_dp*pi*lz*lz*q_ser
+                        ELSE
+                           dm_ll = (twopi/(g*g))*(x2*e2 - om2)
+                        END IF
+                        term = (2.0_dp*REAL(CONJG(q_r)*mp2, KIND=dp) + &
+                                dm_ll*REAL(CONJG(p_r)*p_r, KIND=dp))/g
+                     END IF
                   CASE (ESM_BC_VAC_VAC)
                      gamma = meta%m_coeff(2, ig_loc)
-                     om1 = esm_one_minus_exp_neg(g*lz)
+                     om1 = esm_one_minus_exp_neg(x_gl)
                      p_l = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
                      p_r = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
+                     q_l = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
+                     q_r = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
                      DO j = 1, nz
                         c_re_im = gcols(j, ig_loc)
                         p_l = p_l + s_l_col(j)*c_re_im
                         p_r = p_r + s_l_col(nz + 1 - j)*c_re_im
+                        IF (do_stress) THEN
+                           q_l = q_l + ds_l_col(j)*c_re_im
+                           q_r = q_r + ds_l_col(nz + 1 - j)*c_re_im
+                        END IF
                      END DO
                      p_l = dz*p_l
                      p_r = dz*p_r
@@ -1705,7 +1956,25 @@ CONTAINS
                      p_anti = 0.5_dp*(p_l - p_r)
                      mp1 = mc1*((1.0_dp + gamma)*p_sym + om1*p_anti)
                      mp2 = mc1*((1.0_dp + gamma)*p_sym - om1*p_anti)
+                     IF (do_stress) THEN
+                        q_l = dz*q_l
+                        q_r = dz*q_r
+                        dm11 = -twopi/(g*g)
+                        dm12 = -(twopi/(g*g))*gamma*(1.0_dp + x_gl)
+                        term = (2.0_dp*REAL(CONJG(q_l)*mp1 + CONJG(q_r)*mp2, KIND=dp) + &
+                                dm11*(REAL(CONJG(p_l)*p_l, KIND=dp) + &
+                                      REAL(CONJG(p_r)*p_r, KIND=dp)) + &
+                                2.0_dp*dm12*REAL(CONJG(p_l)*p_r, KIND=dp))/g
+                     END IF
                   END SELECT
+                  IF (do_stress) THEN
+                     w_x = 2.0_dp
+                     IF (ix == 1 .OR. (MOD(nx, 2) == 0 .AND. ix == nx/2 + 1)) w_x = 1.0_dp
+                     term = w_x*term
+                     bnd_xx = bnd_xx + meta%k_xx(ix, iy)*term
+                     bnd_xy = bnd_xy + meta%k_xy(ix, iy)*term
+                     bnd_yy = bnd_yy + meta%k_yy(ix, iy)*term
+                  END IF
                END IF
             END IF
 
@@ -1739,8 +2008,18 @@ CONTAINS
          END DO
 !$OMP END DO
          DEALLOCATE (s_l_col, s_r_col)
+         IF (do_stress) DEALLOCATE (ds_l_col)
 !$OMP END PARALLEL
       END DO
+
+      IF (do_stress) THEN
+         stress_acc(1) = dir_xx
+         stress_acc(2) = dir_xy
+         stress_acc(3) = dir_yy
+         stress_acc(4) = bnd_xx
+         stress_acc(5) = bnd_xy
+         stress_acc(6) = bnd_yy
+      END IF
 
       CALL fft_deallocate(samples)
       CALL fft_deallocate(spectrum)

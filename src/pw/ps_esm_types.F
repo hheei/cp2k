@@ -118,6 +118,8 @@ MODULE ps_esm_types
       TYPE(ps_esm_workspace_type)                        :: work = ps_esm_workspace_type()
       REAL(KIND=dp)                                      :: ehartree = 0.0_dp
       REAL(KIND=dp)                                      :: electric_enthalpy = 0.0_dp
+      REAL(KIND=dp)                                      :: e_hom = 0.0_dp
+      REAL(KIND=dp)                                      :: e_bias = 0.0_dp
       REAL(KIND=dp)                                      :: slab_enthalpy = 0.0_dp
       REAL(KIND=dp)                                      :: omega_cap = 0.0_dp
       REAL(KIND=dp)                                      :: field_energy_full = 0.0_dp

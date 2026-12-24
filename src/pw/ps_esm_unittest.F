@@ -83,6 +83,7 @@ PROGRAM ps_esm_unittest
    CALL test_p2_bc1_small_gl_dipole(max_err)
    CALL test_p2_use_level_invalidation()
    CALL test_p2_even_skewed_nyquist(max_err)
+   CALL test_m3a_in_plane_stress(max_err)
 
    IF (para_env%is_source()) THEN
       PRINT '(A,I0,A,ES14.6,A)', 'ps_esm_unittest PASSED (np=', para_env%num_pe, &
@@ -1142,5 +1143,237 @@ CONTAINS
       CALL pw_grid_release(grid)
 
    END SUBROUTINE test_p2_even_skewed_nyquist
+
+! **************************************************************************************************
+!> \brief M3a: In-plane stress tensor verification (g=pi/L => h_xx=0, charged+biased skewed
+!>        120-deg cell with even Nyquist modes vs 4th-order FD, small-gL BC1 stress FD).
+!> \param max_err ...
+! **************************************************************************************************
+   SUBROUTINE test_m3a_in_plane_stress(max_err)
+      REAL(KIND=dp), INTENT(INOUT)                       :: max_err
+
+      INTEGER, PARAMETER :: &
+         bcs(4) = [ESM_BC_VAC_VAC, ESM_BC_MET_MET, ESM_BC_VAC_MET, ESM_BC_MET_VAC], nx = 8, &
+         ny = 8, nz = 12
+      REAL(KIND=dp), PARAMETER                           :: d_eps = 1.0E-4_dp, lz = 14.0_dp
+
+      INTEGER                                            :: ibc, icomp, is, ix, iy, iz
+      REAL(KIND=dp) :: area0, cell(3, 3), cell_s(3, 3), e_h, e_s(4), eps_mat(2, 2), err, gl, &
+         h_an(3, 3), h_fd, ref_val, scale_rho, sigma, step(4), sx, sy, sz, t, t0
+      TYPE(ps_esm_parameters)                            :: params
+      TYPE(ps_esm_type), POINTER                         :: esm_env
+      TYPE(pw_grid_type), POINTER                        :: grid, grid_s
+      TYPE(pw_r3d_rs_type)                               :: rho, rho_s, v, v_s
+
+      ! 1. Unbiased BC2 single mode cos(g*x)*sin(pi*t/L) with g = pi/L => h_xx = 0
+      cell = 0.0_dp
+      cell(1, 1) = 2.0_dp*lz
+      cell(2, 2) = lz
+      cell(3, 3) = lz
+      NULLIFY (grid, esm_env)
+      CALL pw_grid_create(grid, para_env, cell, grid_span=FULLSPACE, npts=[16, 8, 16], &
+                          fft_usage=.TRUE., rs_dims=[para_env%num_pe, 1])
+      CALL rho%create(grid)
+      CALL v%create(grid)
+      DO iz = grid%bounds_local(1, 3), grid%bounds_local(2, 3)
+         sz = SIN(pi*(REAL(iz - grid%bounds(1, 3), dp) + 0.5_dp)/16.0_dp)
+         DO iy = grid%bounds_local(1, 2), grid%bounds_local(2, 2)
+            DO ix = grid%bounds_local(1, 1), grid%bounds_local(2, 1)
+               sx = COS(twopi*REAL(ix - grid%bounds(1, 1), dp)/16.0_dp)
+               rho%array(ix, iy, iz) = sx*sz
+            END DO
+         END DO
+      END DO
+      params%bc = ESM_BC_MET_MET
+      params%v_left = 0.0_dp
+      params%v_right = 0.0_dp
+      params%density_check_tol = 0.0_dp
+      CALL ps_esm_create(grid, params, esm_env)
+      CALL ps_esm_solve(esm_env, params, rho, v, electric_enthalpy=e_h, h_stress=h_an)
+      err = ABS(h_an(1, 1))/MAX(ABS(e_h), 1.0_dp)
+      IF (para_env%is_source()) THEN
+         PRINT '(A,ES12.4,A,ES12.4)', '  M3a BC2 g=pi/L |h_xx|/E=', err, &
+            ' |h_yy-E|/E=', ABS(h_an(2, 2) - e_h)/MAX(ABS(e_h), 1.0_dp)
+      END IF
+      IF (.NOT. (err < 1.0E-14_dp)) ERROR STOP "M3a BC2 g=pi/L h_xx/=0"
+      IF (.NOT. (ABS(h_an(2, 2) - e_h)/MAX(ABS(e_h), 1.0_dp) < 1.0E-14_dp)) THEN
+         ERROR STOP "M3a BC2 g=pi/L h_yy/=E"
+      END IF
+      max_err = MAX(max_err, err)
+      CALL ps_esm_release(esm_env)
+      CALL v%release()
+      CALL rho%release()
+      CALL pw_grid_release(grid)
+
+      ! 2. Skewed 120-deg cell (even 8x8x12 with Nyquist content) across all 4 BCs vs 4th-order FD
+      cell = 0.0_dp
+      cell(1, 1) = 8.0_dp
+      cell(1, 2) = -4.0_dp
+      cell(2, 2) = 4.0_dp*SQRT(3.0_dp)
+      cell(3, 3) = lz
+      area0 = ABS(cell(1, 1)*cell(2, 2))
+      step = [-2.0_dp*d_eps, -d_eps, d_eps, 2.0_dp*d_eps]
+
+      NULLIFY (grid)
+      CALL pw_grid_create(grid, para_env, cell, grid_span=FULLSPACE, npts=[nx, ny, nz], &
+                          fft_usage=.TRUE., rs_dims=[para_env%num_pe, 1])
+      CALL rho%create(grid)
+      CALL v%create(grid)
+      DO iz = grid%bounds_local(1, 3), grid%bounds_local(2, 3)
+         sz = (REAL(iz - grid%bounds(1, 3), dp) + 0.5_dp)/REAL(nz, dp)
+         DO iy = grid%bounds_local(1, 2), grid%bounds_local(2, 2)
+            sy = REAL(1 - 2*MOD(iy - grid%bounds(1, 2), 2), dp)
+            DO ix = grid%bounds_local(1, 1), grid%bounds_local(2, 1)
+               sx = REAL(1 - 2*MOD(ix - grid%bounds(1, 1), 2), dp)
+               rho%array(ix, iy, iz) = SIN(twopi*REAL(ix - grid%bounds(1, 1), dp)/REAL(nx, dp))* &
+                                       (0.6_dp + 0.4_dp*COS(2.0_dp*pi*sz)) + &
+                                       0.35_dp*sx*SIN(pi*sz) + 0.25_dp*sy*SIN(2.0_dp*pi*sz) + &
+                                       0.3_dp*sx*sy*SIN(3.0_dp*pi*sz)
+            END DO
+         END DO
+      END DO
+
+      DO ibc = 1, SIZE(bcs)
+         params%bc = bcs(ibc)
+         params%density_check_tol = 0.0_dp
+         IF (bcs(ibc) == ESM_BC_VAC_VAC) THEN
+            ! Neutral BC1 with smooth nonzero dipole and in-plane Nyquist modes
+            params%v_left = 0.0_dp
+            params%v_right = 0.0_dp
+            err = 0.0_dp
+            IF (SIZE(rho%array) > 0) err = SUM(rho%array)
+            CALL para_env%sum(err)
+            err = err/REAL(nx*ny*nz, dp)
+            IF (SIZE(rho%array) > 0) rho%array = rho%array - err
+         ELSE
+            ! Charged + biased metal BCs
+            params%v_left = -0.04_dp
+            params%v_right = 0.025_dp
+            IF (SIZE(rho%array) > 0) rho%array = rho%array + 0.015_dp
+         END IF
+         NULLIFY (esm_env)
+         CALL ps_esm_create(grid, params, esm_env)
+         CALL ps_esm_solve(esm_env, params, rho, v, electric_enthalpy=e_h, h_stress=h_an)
+         CALL ps_esm_release(esm_env)
+
+         DO icomp = 1, 3
+            DO is = 1, 4
+               eps_mat = 0.0_dp
+               SELECT CASE (icomp)
+               CASE (1)
+                  eps_mat(1, 1) = step(is)
+               CASE (2)
+                  eps_mat(1, 2) = 0.5_dp*step(is)
+                  eps_mat(2, 1) = 0.5_dp*step(is)
+               CASE (3)
+                  eps_mat(2, 2) = step(is)
+               END SELECT
+               cell_s = cell
+               cell_s(1:2, 1:2) = MATMUL(RESHAPE([1.0_dp, 0.0_dp, 0.0_dp, 1.0_dp], [2, 2]) + &
+                                         eps_mat, cell(1:2, 1:2))
+               scale_rho = area0/ABS(cell_s(1, 1)*cell_s(2, 2) - cell_s(1, 2)*cell_s(2, 1))
+               NULLIFY (grid_s, esm_env)
+               CALL pw_grid_create(grid_s, para_env, cell_s, grid_span=FULLSPACE, &
+                                   npts=[nx, ny, nz], fft_usage=.TRUE., &
+                                   rs_dims=[para_env%num_pe, 1])
+               CALL rho_s%create(grid_s)
+               CALL v_s%create(grid_s)
+               IF (SIZE(rho_s%array) > 0) rho_s%array = scale_rho*rho%array
+               CALL ps_esm_create(grid_s, params, esm_env)
+               CALL ps_esm_solve(esm_env, params, rho_s, v_s, electric_enthalpy=e_s(is))
+               CALL ps_esm_release(esm_env)
+               CALL v_s%release()
+               CALL rho_s%release()
+               CALL pw_grid_release(grid_s)
+            END DO
+            h_fd = -(8.0_dp*(e_s(3) - e_s(2)) - (e_s(4) - e_s(1)))/(12.0_dp*d_eps)
+            SELECT CASE (icomp)
+            CASE (1)
+               ref_val = h_an(1, 1)
+            CASE (2)
+               ref_val = h_an(1, 2)
+            CASE (3)
+               ref_val = h_an(2, 2)
+            END SELECT
+            err = ABS(ref_val - h_fd)/MAX(ABS(ref_val), ABS(h_fd), 1.0_dp)
+            IF (para_env%is_source()) THEN
+               PRINT '(A,I0,A,I0,A,ES12.4)', '  M3a skewed FD BC=', bcs(ibc), &
+                  ' comp=', icomp, ' rel_err=', err
+            END IF
+            IF (.NOT. (err < 1.0E-10_dp)) ERROR STOP "M3a skewed stress FD failed"
+            max_err = MAX(max_err, err)
+         END DO
+         IF (bcs(ibc) /= ESM_BC_VAC_VAC) THEN
+            IF (SIZE(rho%array) > 0) rho%array = rho%array - 0.015_dp
+         END IF
+      END DO
+      CALL v%release()
+      CALL rho%release()
+      CALL pw_grid_release(grid)
+
+      ! 3. Small-gL BC1 antisymmetric dipole stress vs 4th-order FD (gL = 1e-4 & 1e-12)
+      sigma = 1.0_dp
+      t0 = 10.0_dp
+      DO ibc = 1, 2
+         gl = MERGE(1.0E-4_dp, 1.0E-12_dp, ibc == 1)
+         cell = 0.0_dp
+         cell(1, 1) = twopi*20.0_dp/gl
+         cell(2, 2) = 10.0_dp
+         cell(3, 3) = 20.0_dp
+         area0 = cell(1, 1)*cell(2, 2)
+         NULLIFY (grid, esm_env)
+         CALL pw_grid_create(grid, para_env, cell, grid_span=FULLSPACE, npts=[4, 4, 64], &
+                             fft_usage=.TRUE., rs_dims=[para_env%num_pe, 1])
+         CALL rho%create(grid)
+         CALL v%create(grid)
+         DO iz = grid%bounds_local(1, 3), grid%bounds_local(2, 3)
+            t = (REAL(iz - grid%bounds(1, 3), dp) + 0.5_dp)*(20.0_dp/64.0_dp)
+            DO iy = grid%bounds_local(1, 2), grid%bounds_local(2, 2)
+               DO ix = grid%bounds_local(1, 1), grid%bounds_local(2, 1)
+                  sx = COS(twopi*REAL(ix - grid%bounds(1, 1), dp)/4.0_dp)
+                  rho%array(ix, iy, iz) = sx*(t - t0)*EXP(-0.5_dp*((t - t0)/sigma)**2)
+               END DO
+            END DO
+         END DO
+         params%bc = ESM_BC_VAC_VAC
+         params%v_left = 0.0_dp
+         params%v_right = 0.0_dp
+         params%density_check_tol = 0.0_dp
+         CALL ps_esm_create(grid, params, esm_env)
+         ! Use skip_bias=.TRUE. so dvol ~ 1e12 roundoff does not trip neutrality check
+         CALL ps_esm_solve(esm_env, params, rho, v, electric_enthalpy=e_h, h_stress=h_an, &
+                           skip_bias=.TRUE.)
+         CALL ps_esm_release(esm_env)
+         DO is = 1, 4
+            cell_s = cell
+            cell_s(1, 1) = (1.0_dp + step(is))*cell(1, 1)
+            scale_rho = area0/(cell_s(1, 1)*cell_s(2, 2))
+            NULLIFY (grid_s, esm_env)
+            CALL pw_grid_create(grid_s, para_env, cell_s, grid_span=FULLSPACE, npts=[4, 4, 64], &
+                                fft_usage=.TRUE., rs_dims=[para_env%num_pe, 1])
+            CALL rho_s%create(grid_s)
+            CALL v_s%create(grid_s)
+            IF (SIZE(rho_s%array) > 0) rho_s%array = scale_rho*rho%array
+            CALL ps_esm_create(grid_s, params, esm_env)
+            CALL ps_esm_solve(esm_env, params, rho_s, v_s, electric_enthalpy=e_s(is), &
+                              skip_bias=.TRUE.)
+            CALL ps_esm_release(esm_env)
+            CALL v_s%release()
+            CALL rho_s%release()
+            CALL pw_grid_release(grid_s)
+         END DO
+         h_fd = -(8.0_dp*(e_s(3) - e_s(2)) - (e_s(4) - e_s(1)))/(12.0_dp*d_eps)
+         err = ABS(h_an(1, 1) - h_fd)/MAX(ABS(h_an(1, 1)), ABS(h_fd), 1.0_dp)
+         IF (para_env%is_source()) THEN
+            PRINT '(A,ES8.1,A,ES12.4)', '  M3a BC1 small-gL=', gl, ' h_xx rel_err=', err
+         END IF
+         IF (.NOT. (err < 1.0E-9_dp)) ERROR STOP "M3a BC1 small-gL stress FD failed"
+         max_err = MAX(max_err, err)
+         CALL v%release()
+         CALL rho%release()
+         CALL pw_grid_release(grid)
+      END DO
+
+   END SUBROUTINE test_m3a_in_plane_stress
 
 END PROGRAM ps_esm_unittest

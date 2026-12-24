@@ -49,6 +49,10 @@ MODULE qs_force
    USE mp2_cphf,                        ONLY: update_mp2_forces
    USE mulliken,                        ONLY: mulliken_restraint
    USE particle_types,                  ONLY: particle_type
+   USE pw_env_types,                    ONLY: pw_env_get,&
+                                              pw_env_type
+   USE pw_poisson_types,                ONLY: pw_poisson_esm,&
+                                              pw_poisson_type
    USE qs_core_energies,                ONLY: calculate_ecore_overlap,&
                                               calculate_ecore_self
    USE qs_core_hamiltonian,             ONLY: build_core_hamiltonian_matrix
@@ -144,7 +148,7 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of, natom_of_kind
       LOGICAL :: do_admm, do_exx, do_gw, do_im_time, do_kpoints, has_unit_metric, &
          kp_hubbard_forces, omit_headers, perform_ec, reuse_hfx
-      REAL(dp)                                           :: dummy_real, dummy_real2(2)
+      REAL(dp)                                           :: dummy_real, dummy_real2(2), eh_vir
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(cell_type), POINTER                           :: cell
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -155,6 +159,8 @@ CONTAINS
       TYPE(lri_environment_type), POINTER                :: lri_env
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_poisson_type), POINTER                     :: poisson_env
       TYPE(qs_energy_type), POINTER                      :: energy
       TYPE(qs_force_type), DIMENSION(:), POINTER         :: force
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
@@ -472,11 +478,25 @@ CONTAINS
                   energy%exc_aux_fit = ec_env%exc_aux_fit
                END IF
             END IF
+            eh_vir = energy%hartree + energy%sccs_pol
+            IF (.NOT. perform_ec) THEN
+               NULLIFY (pw_env, poisson_env)
+               CALL get_qs_env(qs_env, pw_env=pw_env)
+               IF (ASSOCIATED(pw_env)) THEN
+                  CALL pw_env_get(pw_env, poisson_env=poisson_env)
+                  IF (ASSOCIATED(poisson_env)) THEN
+                     IF (poisson_env%parameters%solver == pw_poisson_esm .AND. &
+                         ASSOCIATED(poisson_env%esm_env)) THEN
+                        ! Real-space integration adds 2*E_hom + E_bias (not 2*Omega_es)
+                        eh_vir = poisson_env%esm_env%e_hom + &
+                                 0.5_dp*poisson_env%esm_env%e_bias + energy%sccs_pol
+                     END IF
+                  END IF
+               END IF
+            END IF
             DO i = 1, 3
-               virial%pv_ehartree(i, i) = virial%pv_ehartree(i, i) &
-                                          - 2.0_dp*(energy%hartree + energy%sccs_pol)
-               virial%pv_virial(i, i) = virial%pv_virial(i, i) - energy%exc &
-                                        - 2.0_dp*(energy%hartree + energy%sccs_pol)
+               virial%pv_ehartree(i, i) = virial%pv_ehartree(i, i) - 2.0_dp*eh_vir
+               virial%pv_virial(i, i) = virial%pv_virial(i, i) - energy%exc - 2.0_dp*eh_vir
                virial%pv_exc(i, i) = virial%pv_exc(i, i) - energy%exc
                IF (dft_control%do_admm) THEN
                   virial%pv_exc(i, i) = virial%pv_exc(i, i) - energy%exc_aux_fit

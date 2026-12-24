@@ -6,4 +6,8 @@
 "H2O_esm_bc1_debug_forces.inp"         = []
 "H2O_esm_bc2_q1_bias_debug_forces.inp" = []
 "H2O_esm_bc3_q1_debug_forces.inp"      = []
+"H2O_esm_bc2_stress.inp"               = [
+  {matcher = "E_total", tol = 1e-10, ref = -16.726885902347348},
+  {matcher = "M031", tol = 1e-5, ref = 6.28352624223E+03},
+]
 #EOF
