@@ -602,7 +602,9 @@ CONTAINS
       plan%n = n
       plan%m = m
 
-      IF (n*m /= 0) THEN
+      CPASSERT(n >= 0 .AND. m >= 0)
+      CPASSERT(INT(n, KIND=int_8)*INT(m, KIND=int_8) <= INT(HUGE(0), KIND=int_8))
+      IF (n > 0 .AND. m > 0) THEN
          CALL fft_register_1d_local(fsign, n, m, trans_in, trans_out, ldx_in, ldx_out, zin, zout)
          plan%valid = .TRUE.
       ELSE
@@ -629,21 +631,28 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(*), INTENT(INOUT), &
          TARGET                                          :: zin, zout
 
+      INTEGER(KIND=int_8)                                :: n12_8
+
+      CPASSERT(ALL(n >= 0) .AND. m >= 0)
+      n12_8 = INT(n(1), KIND=int_8)*INT(n(2), KIND=int_8)
+      CPASSERT(n12_8 <= INT(HUGE(0), KIND=int_8))
+      CPASSERT(n12_8*INT(m, KIND=int_8) <= INT(HUGE(0), KIND=int_8))
+
       plan%fsign = fsign
       plan%trans_in = trans_in
       plan%trans_out = trans_out
       IF (plan%trans_in) THEN
          plan%ldx_in = m
-         plan%ldy_in = n(1)*n(2)
+         plan%ldy_in = INT(n12_8)
       ELSE
-         plan%ldx_in = n(1)*n(2)
+         plan%ldx_in = INT(n12_8)
          plan%ldy_in = m
       END IF
       IF (plan%trans_out) THEN
          plan%ldx_out = m
-         plan%ldy_out = n(1)*n(2)
+         plan%ldy_out = INT(n12_8)
       ELSE
-         plan%ldx_out = n(1)*n(2)
+         plan%ldx_out = INT(n12_8)
          plan%ldy_out = m
       END IF
 
@@ -676,12 +685,19 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(PRODUCT(n)), &
          INTENT(INOUT), TARGET                           :: zin, zout
 
+      CPASSERT(ALL(n >= 0))
+      CPASSERT(PRODUCT(INT(n, KIND=int_8)) <= INT(HUGE(0), KIND=int_8))
+
       plan%fsign = fsign
       plan%fft_in_place = .FALSE.
       plan%n_3d = n
 
-      CALL fft_register_3d_local(fsign, n, 1, .FALSE., .FALSE., zin, zout)
-      plan%valid = .TRUE.
+      IF (ALL(n > 0)) THEN
+         CALL fft_register_3d_local(fsign, n, 1, .FALSE., .FALSE., zin, zout)
+         plan%valid = .TRUE.
+      ELSE
+         plan%valid = .FALSE.
+      END IF
 
    END SUBROUTINE fft_create_plan_3d
 
@@ -700,12 +716,19 @@ CONTAINS
       COMPLEX(KIND=dp), DIMENSION(PRODUCT(n)), &
          INTENT(INOUT), TARGET                           :: zinout
 
+      CPASSERT(ALL(n >= 0))
+      CPASSERT(PRODUCT(INT(n, KIND=int_8)) <= INT(HUGE(0), KIND=int_8))
+
       plan%fsign = fsign
       plan%fft_in_place = .TRUE.
       plan%n_3d = n
 
-      CALL fft_register_3d_local_inplace(fsign, n, 1, .FALSE., zinout)
-      plan%valid = .TRUE.
+      IF (ALL(n > 0)) THEN
+         CALL fft_register_3d_local_inplace(fsign, n, 1, .FALSE., zinout)
+         plan%valid = .TRUE.
+      ELSE
+         plan%valid = .FALSE.
+      END IF
 
    END SUBROUTINE fft_create_plan_3d_inplace
 
@@ -726,8 +749,8 @@ CONTAINS
 
       IF (ALL(plan%n_3d > 0)) THEN
          CALL fft_3d_local(plan%fsign, plan%n_3d, 1, .FALSE., .FALSE., zin, zout)
+         zout(1:PRODUCT(plan%n_3d)) = zout(1:PRODUCT(plan%n_3d))*scale
       END IF
-      zout(1:PRODUCT(plan%n_3d)) = zout(1:PRODUCT(plan%n_3d))*scale
 
    END SUBROUTINE fft_3d
 
@@ -747,8 +770,8 @@ CONTAINS
 
       IF (ALL(plan%n_3d > 0)) THEN
          CALL fft_3d_local_inplace(plan%fsign, plan%n_3d, 1, .FALSE., zinout)
+         IF (scale /= 1.0_dp) zinout(1:PRODUCT(plan%n_3d)) = zinout(1:PRODUCT(plan%n_3d))*scale
       END IF
-      IF (scale /= 1.0_dp) zinout(1:PRODUCT(plan%n_3d)) = zinout(1:PRODUCT(plan%n_3d))*scale
 
    END SUBROUTINE fft_3d_inplace
 
@@ -776,7 +799,7 @@ CONTAINS
          TARGET                                          :: zin, zout
       REAL(KIND=dp), INTENT(IN)                          :: scale
 
-      IF (plan%n*plan%m > 0) THEN
+      IF (plan%n > 0 .AND. plan%m > 0) THEN
          CALL fft_1d_local(plan%fsign, plan%n, plan%m, plan%trans_in, plan%trans_out, plan%ldx_in, plan%ldx_out, zin, zout)
          IF (scale /= 1.0_dp) zout(1:plan%n*plan%m) = zout(1:plan%n*plan%m)*scale
       END IF
@@ -841,7 +864,7 @@ CONTAINS
       output_unit = cp_logger_get_default_io_unit()
 
       IF (fsign) THEN
-         norm = 1.0_dp/REAL(PRODUCT(n), KIND=dp)
+         norm = 1.0_dp/REAL(PRODUCT(INT(n, KIND=int_8)), KIND=dp)
       ELSE
          norm = 1.0_dp
       END IF
@@ -967,6 +990,7 @@ CONTAINS
          POINTER                                         :: tbuf
       INTEGER :: g_pos, handle, lg, lmax, mcx2, mcz1, mcz2, mg, mmax, mx1, mx2, my1, mz2, n1, n2, &
          nmax, numtask, nx, ny, nz, output_unit, r_dim(2), r_pos(2), rp
+      INTEGER(KIND=int_8)                                :: lmax_8
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: p2p
       LOGICAL                                            :: test
       REAL(KIND=dp)                                      :: norm, sum_data
@@ -988,7 +1012,7 @@ CONTAINS
       r_pos = rs_group%mepos_cart
 
       IF (fsign) THEN
-         norm = 1.0_dp/REAL(PRODUCT(n), KIND=dp)
+         norm = 1.0_dp/REAL(PRODUCT(INT(n, KIND=int_8)), KIND=dp)
       ELSE
          norm = 1.0_dp
       END IF
@@ -1005,7 +1029,10 @@ CONTAINS
       ELSE
          mmax = mg
       END IF
-      lmax = MAX(lg, (nx*ny*nz)/mmax + 1)
+      lmax_8 = MAX(INT(lg, KIND=int_8), &
+                   (INT(nx, KIND=int_8)*INT(ny, KIND=int_8)*INT(nz, KIND=int_8))/INT(mmax, KIND=int_8) + 1_int_8)
+      CPASSERT(lmax_8 <= INT(HUGE(0), KIND=int_8))
+      lmax = INT(lmax_8)
 
       ALLOCATE (p2p(0:numtask - 1))
 
@@ -1428,7 +1455,7 @@ CONTAINS
       END IF
 
       IF (fsign) THEN
-         norm = 1.0_dp/REAL(PRODUCT(n), KIND=dp)
+         norm = 1.0_dp/REAL(PRODUCT(INT(n, KIND=int_8)), KIND=dp)
       ELSE
          norm = 1.0_dp
       END IF
