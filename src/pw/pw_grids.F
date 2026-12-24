@@ -1251,14 +1251,34 @@ CONTAINS
                pw_grid%para%yzq(y, z) = ip
                pw_grid%para%yzq(yp, zp) = ip
             ELSE
-               CALL assign_mirror_rays(pw_grid, yz_mask, y, z, ip)
-               CYCLE
+               gmax = yz_mask(y, z)
+               IF (gmax == 0) CYCLE
+               yz_mask(y, z) = 0
+               pw_grid%para%yzq(y, z) = ip
             END IF
             IF (ip == pw_grid%para%group%mepos) THEN
                pw_grid%ngpts_cut_local = pw_grid%ngpts_cut_local + gmax
             END IF
          END DO
       END DO
+
+      ! For full-space grids, pair any mirror rays not already owned by ref_grid onto the same rank
+      ! without overriding ref_grid ownership (e.g. blocked or half-space reference grids).
+      IF (pw_grid%grid_span == FULLSPACE) THEN
+         DO ip = 0, ref_grid%para%group%num_pe - 1
+            DO ig = 1, ref_grid%para%nyzray(ip)
+               y = ref_grid%para%yzp(1, ig, ip) - 1
+               IF (y >= (ny + 1)/2) y = y - ny
+               z = ref_grid%para%yzp(2, ig, ip) - 1
+               IF (z >= (nz + 1)/2) z = z - nz
+               IF (y < lby .OR. y > uby .OR. z < lbz .OR. z > ubz) CYCLE
+               y = y - lby + 1
+               z = z - lbz + 1
+               IF (pw_grid%para%yzq(y, z) /= ip) CYCLE
+               CALL assign_mirror_rays(pw_grid, yz_mask, y, z, ip)
+            END DO
+         END DO
+      END IF
 
    END SUBROUTINE pre_tag
 
