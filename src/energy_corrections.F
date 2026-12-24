@@ -2350,7 +2350,8 @@ CONTAINS
                                ehartree=dehartree, &
                                vhartree=v_hartree_gspace, & ! v_H[delta_n]
                                h_stress=h_stress, &
-                               aux_density=rho_tot_gspace)  ! n_in
+                               aux_density=rho_tot_gspace, &  ! n_in
+                               homogeneous=.TRUE.)
 
          CALL auxbas_pw_pool%give_back_pw(rho_tot_gspace)
 
@@ -2367,7 +2368,7 @@ CONTAINS
       ELSE
          ! v_H[dn]
          CALL pw_poisson_solve(poisson_env, rhodn_tot_gspace, dehartree, &
-                               v_hartree_gspace)
+                               v_hartree_gspace, homogeneous=.TRUE.)
       END IF
 
       CALL pw_transfer(v_hartree_gspace, dv_hartree_rspace)

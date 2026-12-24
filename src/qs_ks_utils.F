@@ -95,7 +95,8 @@ MODULE qs_ks_utils
                                               pw_transfer,&
                                               pw_zero
    USE pw_poisson_methods,              ONLY: pw_poisson_solve
-   USE pw_poisson_types,                ONLY: pw_poisson_implicit,&
+   USE pw_poisson_types,                ONLY: pw_poisson_esm,&
+                                              pw_poisson_implicit,&
                                               pw_poisson_type
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
@@ -839,7 +840,9 @@ CONTAINS
                                  ks_env=ks_env)
 
          ! compute the energy functional for this orbital and its derivative
-
+         IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+            CPABORT("POISSON_SOLVER ESM cannot be used with SIC in M1.")
+         END IF
          CALL pw_poisson_solve(poisson_env, orb_rho_g, ener, work_v_gspace)
          ! no PBC correction is done here, see "calc_v_sic_rspace" for SIC methods
          ! with PBC aware corrections
@@ -960,6 +963,9 @@ CONTAINS
       CALL qs_rho_get(rho, rho_g=rho_g)
 
       ! Hartree sic corrections
+      IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+         CPABORT("POISSON_SOLVER ESM cannot be used with SIC in M1.")
+      END IF
       SELECT CASE (dft_control%sic_method_id)
       CASE (sic_mauri_us, sic_mauri_spz)
          CALL pw_axpy(work_rho, rho_g(1), rho_g(2), alpha=-1._dp)
@@ -1307,6 +1313,13 @@ CONTAINS
                      "Hartree energy:                                ", energy%hartree, &
                      "Exchange-correlation energy:                   ", energy%exc + energy%exc_aux_fit
                END SELECT
+            ELSE IF (psolver == pw_poisson_esm) THEN
+               WRITE (UNIT=output_unit, FMT="(/,(T3,A,T61,F20.10))") &
+                  "Core Hamiltonian energy:                       ", energy%core, &
+                  "Electric enthalpy (ESM):                       ", energy%hartree, &
+                  "Exchange-correlation energy:                   ", energy%exc + energy%exc_aux_fit
+               WRITE (UNIT=output_unit, FMT="(T3,A)") &
+                  "Note: ESM omits electron-only Hartree decomposition."
             ELSE
                WRITE (UNIT=output_unit, FMT="(/,(T3,A,T61,F20.10))") &
                   "Core Hamiltonian energy:                       ", energy%core, &
@@ -1344,6 +1357,13 @@ CONTAINS
                         "Hartree energy:                                ", energy%hartree, &
                         "Exchange-correlation energy:                   ", energy%exc
                   END SELECT
+               ELSE IF (psolver == pw_poisson_esm) THEN
+                  WRITE (UNIT=output_unit, FMT="(/,(T3,A,T61,F20.10))") &
+                     "Core Hamiltonian energy:                       ", energy%core, &
+                     "Electric enthalpy (ESM):                       ", energy%hartree, &
+                     "Exchange-correlation energy:                   ", energy%exc
+                  WRITE (UNIT=output_unit, FMT="(T3,A)") &
+                     "Note: ESM omits electron-only Hartree decomposition."
                ELSE
                   WRITE (UNIT=output_unit, FMT="(/,(T3,A,T61,F20.10))") &
                      "Core Hamiltonian energy:                       ", energy%core, &
@@ -2103,6 +2123,9 @@ CONTAINS
             factor = -1.0_dp/nelectron
             CALL pw_axpy(rho_g(1), rho_eff_gspace, alpha=factor)
 
+            IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+               CPABORT("POISSON_SOLVER ESM cannot be used with ZMP in M1.")
+            END IF
             CALL pw_poisson_solve(poisson_env, rho_eff_gspace, vhartree=v_xc_gspace)
             CALL pw_transfer(v_xc_gspace, v_rspace_new(1))
             CALL pw_copy(v_rspace_new(1), v_xc_rspace)

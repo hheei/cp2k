@@ -1,0 +1,9 @@
+# testing native 2+1D ESM Poisson solver (BC1/BC2/BC3/BC3L)
+"H2O_esm_bc1.inp"                      = [{matcher = "E_total", tol = 1e-10, ref = -17.203380917029726}]
+"H2O_esm_bc2_q1_bias.inp"              = [{matcher = "E_total", tol = 1e-10, ref = -16.726885902347341}]
+"H2O_esm_bc3.inp"                      = [{matcher = "E_total", tol = 1e-10, ref = -16.576341832305378}]
+"H2O_esm_bc3l.inp"                     = [{matcher = "E_total", tol = 1e-10, ref = -16.570566469463056}]
+"H2O_esm_bc1_debug_forces.inp"         = []
+"H2O_esm_bc2_q1_bias_debug_forces.inp" = []
+"H2O_esm_bc3_q1_debug_forces.inp"      = []
+#EOF

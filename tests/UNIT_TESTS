@@ -45,6 +45,7 @@ fft_api_unittest
 qs_localization_complex_unittest
 spectral_localizer_unittest
 quadratic_pseudospectrum_unittest
+ps_esm_unittest
 pw_unittest
 
 kubo_unittest

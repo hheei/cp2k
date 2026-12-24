@@ -55,7 +55,8 @@ MODULE qs_scf_output
                                               NEUMANN_BC,&
                                               PERIODIC_BC
    USE pw_env_types,                    ONLY: pw_env_type
-   USE pw_poisson_types,                ONLY: pw_poisson_implicit
+   USE pw_poisson_types,                ONLY: pw_poisson_esm,&
+                                              pw_poisson_implicit
    USE qmmm_image_charge,               ONLY: print_image_coefficients
    USE qs_cdft_opt_types,               ONLY: cdft_opt_type_write
    USE qs_cdft_types,                   ONLY: cdft_control_type
@@ -827,6 +828,22 @@ CONTAINS
                      "Hartree energy:                                ", energy%hartree, &
                      "Exchange-correlation energy:                   ", exc_energy
                END SELECT
+            ELSE IF (psolver == pw_poisson_esm) THEN
+               ASSOCIATE (esm => pw_env%poisson_env%esm_env)
+                  WRITE (UNIT=output_unit, FMT="(/,(T3,A,T56,F25.14))") &
+                     "Overlap energy of the core charge distribution:", energy%core_overlap, &
+                     "Self energy of the core charge distribution:   ", energy%core_self, &
+                     "Core Hamiltonian energy:                       ", energy%core, &
+                     "Electric enthalpy (ESM):                       ", energy%hartree, &
+                     "Slab electric enthalpy (ESM):                  ", esm%slab_enthalpy, &
+                     "Empty-capacitor bias energy (ESM):             ", esm%omega_cap, &
+                     "Electrostatic field energy (full space, ESM):  ", esm%field_energy_full, &
+                     "Induced electrode charge left [e] (ESM):       ", esm%q_left, &
+                     "Induced electrode charge right [e] (ESM):      ", esm%q_right, &
+                     "First grid-plane V_grid(z_0) [V] (CP2K sign):  ", esm%v_vac_left*evolt, &
+                     "Last grid-plane V_grid(z_Nz-1) [V] (CP2K sign):", esm%v_vac_right*evolt, &
+                     "Exchange-correlation energy:                   ", exc_energy
+               END ASSOCIATE
             ELSE
                WRITE (UNIT=output_unit, FMT="(/,(T3,A,T56,F25.14))") &
                   "Overlap energy of the core charge distribution:", energy%core_overlap, &

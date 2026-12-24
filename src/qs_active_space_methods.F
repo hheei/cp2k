@@ -1957,7 +1957,7 @@ CONTAINS
                CALL pw_zero(rho_r)
                CALL pw_multiply(rho_r, wfn1, wfn2)
                CALL pw_transfer(rho_r, rho_g)
-               CALL pw_poisson_solve(poisson_env, rho_g, pair_int, pot_g)
+               CALL pw_poisson_solve(poisson_env, rho_g, pair_int, pot_g, homogeneous=.TRUE.)
 
                ! screening using pair_int
                IF (pair_int < eri_env%eps_integral) CYCLE

@@ -21,6 +21,9 @@ MODULE pw_poisson_methods
                                               MT1D,&
                                               MT2D,&
                                               mt2d_kernel_strain
+   USE ps_esm_methods,                  ONLY: ps_esm_create,&
+                                              ps_esm_solve
+   USE ps_esm_types,                    ONLY: ps_esm_release
    USE ps_implicit_methods,             ONLY: implicit_poisson_solver_mixed,&
                                               implicit_poisson_solver_mixed_periodic,&
                                               implicit_poisson_solver_neumann,&
@@ -52,7 +55,7 @@ MODULE pw_poisson_methods
                                               pw_transfer
    USE pw_poisson_types,                ONLY: &
         ANALYTIC0D, ANALYTIC1D, ANALYTIC2D, MULTIPOLE0D, PERIODIC3D, PS_IMPLICIT, do_ewald_spme, &
-        greens_fn_type, pw_green_create, pw_green_release, pw_poisson_analytic, &
+        greens_fn_type, pw_green_create, pw_green_release, pw_poisson_analytic, pw_poisson_esm, &
         pw_poisson_implicit, pw_poisson_mt, pw_poisson_multipole, pw_poisson_none, &
         pw_poisson_parameter_type, pw_poisson_periodic, pw_poisson_type, pw_poisson_wavelet
    USE pw_pool_types,                   ONLY: pw_pool_p_type,&
@@ -73,7 +76,8 @@ MODULE pw_poisson_methods
              pw_poisson_solve, pw_poisson_set, pw_func_u_convolution
 
    INTEGER, PARAMETER                       :: use_rs_grid = 0, &
-                                               use_gs_grid = 1
+                                               use_gs_grid = 1, &
+                                               use_esm_grid = 2
 
    INTERFACE pw_poisson_rebuild
       MODULE PROCEDURE pw_poisson_rebuild_nodens
@@ -123,6 +127,7 @@ CONTAINS
          DEALLOCATE (poisson_env%green_fft)
       END IF
       CALL ps_implicit_release(poisson_env%implicit_env, poisson_env%parameters%ps_implicit_params)
+      CALL ps_esm_release(poisson_env%esm_env)
       poisson_env%rebuild = .TRUE.
 
    END SUBROUTINE pw_poisson_cleanup
@@ -142,15 +147,26 @@ CONTAINS
       CPASSERT(ASSOCIATED(poisson_env%pw_pools))
       CPASSERT(poisson_env%pw_level >= LBOUND(poisson_env%pw_pools, 1))
       CPASSERT(poisson_env%pw_level <= UBOUND(poisson_env%pw_pools, 1))
+      IF (poisson_env%parameters%solver == pw_poisson_esm .AND. &
+          poisson_env%parameters%ewald_type == do_ewald_spme) THEN
+         CPABORT("Ewald/SPME does not support POISSON_SOLVER ESM.")
+      END IF
       green => poisson_env%green_fft
       wavelet => poisson_env%wavelet
       rebuild = poisson_env%rebuild
-      rebuild = rebuild .OR. (poisson_env%method /= poisson_env%parameters%solver) &
-                .OR. .NOT. ASSOCIATED(green)
+      IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+         rebuild = rebuild .OR. (poisson_env%method /= poisson_env%parameters%solver) &
+                   .OR. .NOT. ASSOCIATED(poisson_env%esm_env)
+      ELSE
+         rebuild = rebuild .OR. (poisson_env%method /= poisson_env%parameters%solver) &
+                   .OR. .NOT. ASSOCIATED(green)
+      END IF
       poisson_env%method = poisson_env%parameters%solver
 
       IF (poisson_env%method == pw_poisson_wavelet) THEN
          poisson_env%used_grid = use_rs_grid
+      ELSE IF (poisson_env%method == pw_poisson_esm) THEN
+         poisson_env%used_grid = use_esm_grid
       ELSE
          poisson_env%used_grid = use_gs_grid
       END IF
@@ -175,6 +191,9 @@ CONTAINS
             rebuild = (poisson_env%parameters%mt_alpha /= green%mt_alpha) .OR. rebuild
          CASE (pw_poisson_wavelet)
             rebuild = (poisson_env%parameters%wavelet_scf_type /= wavelet%itype_scf) .OR. rebuild
+         CASE (pw_poisson_esm)
+            ! Never rebuild on voltage/time changes; rebuild only when BC changes
+            rebuild = (poisson_env%parameters%esm_params%bc /= poisson_env%esm_env%metadata%bc) .OR. rebuild
          CASE default
             CPABORT("Unknown Poisson solver")
          END SELECT
@@ -227,6 +246,12 @@ CONTAINS
                                     poisson_env%parameters, &
                                     poisson_env%dct_pw_grid, &
                                     poisson_env%green_fft, poisson_env%implicit_env)
+         CASE (pw_poisson_esm)
+            IF (ANY(poisson_env%parameters%periodic /= [1, 1, 0])) THEN
+               CPABORT("POISSON_SOLVER ESM requires PERIODIC XY.")
+            END IF
+            CALL ps_esm_create(poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid, &
+                               poisson_env%parameters%esm_params, poisson_env%esm_env)
          CASE (pw_poisson_none)
          CASE default
             CPABORT("Unknown Poisson solver")
@@ -284,6 +309,12 @@ CONTAINS
                                        poisson_env%parameters, &
                                        poisson_env%dct_pw_grid, &
                                        poisson_env%green_fft, poisson_env%implicit_env)
+            CASE (pw_poisson_esm)
+               IF (ANY(poisson_env%parameters%periodic /= [1, 1, 0])) THEN
+                  CPABORT("POISSON_SOLVER ESM requires PERIODIC XY.")
+               END IF
+               CALL ps_esm_create(poisson_env%pw_pools(poisson_env%pw_level)%pool%pw_grid, &
+                                  poisson_env%parameters%esm_params, poisson_env%esm_env)
             CASE (pw_poisson_none)
             CASE default
                CPABORT("Unknown Poisson solver")
@@ -313,7 +344,8 @@ CONTAINS
 !> \author apsi
 ! **************************************************************************************************
       SUBROUTINE pw_poisson_solve_nov_nodv_${kindd}$ (poisson_env, density, ehartree, &
-                                                      h_stress, rho_core, greenfn, aux_density)
+                                                      h_stress, rho_core, greenfn, aux_density, &
+                                                      rho_core_rs, homogeneous)
 
          TYPE(pw_poisson_type), INTENT(INOUT)               :: poisson_env
          TYPE(pw_${kindd}$_type), INTENT(IN)                :: density
@@ -322,6 +354,8 @@ CONTAINS
             OPTIONAL                                        :: h_stress
          TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: rho_core, greenfn
          TYPE(pw_${kindd}$_type), INTENT(IN), OPTIONAL      :: aux_density
+         TYPE(pw_r3d_rs_type), INTENT(IN), OPTIONAL         :: rho_core_rs
+         LOGICAL, INTENT(IN), OPTIONAL                      :: homogeneous
 
          CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pw_poisson_solve'
 
@@ -341,6 +375,35 @@ CONTAINS
          ! point pw
          pw_pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
          pw_grid => pw_pool%pw_grid
+
+         ! Skip calc_stress_and_gradient (h_stress is INTENT(OUT) there) and rhog for ESM
+         IF (poisson_env%used_grid == use_esm_grid) THEN
+            IF (PRESENT(h_stress)) THEN
+               CALL cp_abort(__LOCATION__, &
+                             "Stress tensor not implemented for POISSON_SOLVER ESM (M3a).")
+            END IF
+            IF (PRESENT(aux_density)) THEN
+               CPABORT("POISSON_SOLVER ESM does not support aux_density in M1.")
+            END IF
+            IF (PRESENT(greenfn)) THEN
+               CPABORT("POISSON_SOLVER ESM does not support custom greenfn in M1.")
+            END IF
+            CALL pw_pool%create_pw(rhor)
+            CALL pw_pool%create_pw(vhartree_rs)
+            #:if kindd == "r3d_rs"
+               CALL pw_copy(density, rhor)
+            #:else
+               CALL pw_transfer(density, rhor)
+            #:endif
+            CALL solve_esm_dispatch(poisson_env, pw_pool, rhor, vhartree_rs, ehartree, &
+                                    rho_core=rho_core, rho_core_rs=rho_core_rs, &
+                                    homogeneous=homogeneous)
+            CALL pw_pool%give_back_pw(rhor)
+            CALL pw_pool%give_back_pw(vhartree_rs)
+            CALL timestop(handle)
+            RETURN
+         END IF
+
          ! density in G space
          CALL pw_pool%create_pw(rhog)
          IF (PRESENT(aux_density)) THEN
@@ -554,7 +617,8 @@ CONTAINS
 !> \author apsi
 ! **************************************************************************************************
          SUBROUTINE pw_poisson_solve_v_nodv_${kindd}$_${kindv}$ (poisson_env, density, ehartree, vhartree, &
-                                                                 h_stress, rho_core, greenfn, aux_density)
+                                                                 h_stress, rho_core, greenfn, aux_density, &
+                                                                 rho_core_rs, homogeneous)
 
             TYPE(pw_poisson_type), INTENT(INOUT)               :: poisson_env
             TYPE(pw_${kindd}$_type), INTENT(IN)                :: density
@@ -564,6 +628,8 @@ CONTAINS
                OPTIONAL                                        :: h_stress
             TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: rho_core, greenfn
             TYPE(pw_${kindd}$_type), INTENT(IN), OPTIONAL      :: aux_density
+            TYPE(pw_r3d_rs_type), INTENT(IN), OPTIONAL         :: rho_core_rs
+            LOGICAL, INTENT(IN), OPTIONAL                      :: homogeneous
 
             CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pw_poisson_solve'
 
@@ -571,8 +637,7 @@ CONTAINS
             LOGICAL                                            :: has_dielectric
             TYPE(pw_grid_type), POINTER                        :: pw_grid
             TYPE(pw_pool_type), POINTER                        :: pw_pool
-            TYPE(pw_r3d_rs_type)                                      :: &
-               rhor, vhartree_rs
+            TYPE(pw_r3d_rs_type)                               :: rhor, vhartree_rs
             TYPE(pw_c1d_gs_type)                               :: influence_fn, rhog, rhog_aux, vhartree_gs
 
             CALL timeset(routineN, handle)
@@ -587,6 +652,53 @@ CONTAINS
             IF (.NOT. pw_grid_compare(pw_pool%pw_grid, vhartree%pw_grid)) THEN
                CPABORT("vhartree has a different grid than the poisson solver")
             END IF
+
+            ! Skip calc_stress_and_gradient (h_stress is INTENT(OUT) there) and rhog for ESM
+            IF (poisson_env%used_grid == use_esm_grid) THEN
+               IF (PRESENT(h_stress)) THEN
+                  CALL cp_abort(__LOCATION__, &
+                                "Stress tensor not implemented for POISSON_SOLVER ESM (M3a).")
+               END IF
+               IF (PRESENT(aux_density)) THEN
+                  CPABORT("POISSON_SOLVER ESM does not support aux_density in M1.")
+               END IF
+               IF (PRESENT(greenfn)) THEN
+                  CPABORT("POISSON_SOLVER ESM does not support custom greenfn in M1.")
+               END IF
+               #:if kindd == "r3d_rs"
+                  #:if kindv == "r3d_rs"
+                     CALL solve_esm_dispatch(poisson_env, pw_pool, density, vhartree, ehartree, &
+                                             rho_core=rho_core, rho_core_rs=rho_core_rs, &
+                                             homogeneous=homogeneous)
+                  #:else
+                     CALL pw_pool%create_pw(vhartree_rs)
+                     CALL solve_esm_dispatch(poisson_env, pw_pool, density, vhartree_rs, ehartree, &
+                                             rho_core=rho_core, rho_core_rs=rho_core_rs, &
+                                             homogeneous=homogeneous)
+                     CALL pw_transfer(vhartree_rs, vhartree)
+                     CALL pw_pool%give_back_pw(vhartree_rs)
+                  #:endif
+               #:else
+                  CALL pw_pool%create_pw(rhor)
+                  CALL pw_transfer(density, rhor)
+                  #:if kindv == "r3d_rs"
+                     CALL solve_esm_dispatch(poisson_env, pw_pool, rhor, vhartree, ehartree, &
+                                             rho_core=rho_core, rho_core_rs=rho_core_rs, &
+                                             homogeneous=homogeneous)
+                  #:else
+                     CALL pw_pool%create_pw(vhartree_rs)
+                     CALL solve_esm_dispatch(poisson_env, pw_pool, rhor, vhartree_rs, ehartree, &
+                                             rho_core=rho_core, rho_core_rs=rho_core_rs, &
+                                             homogeneous=homogeneous)
+                     CALL pw_transfer(vhartree_rs, vhartree)
+                     CALL pw_pool%give_back_pw(vhartree_rs)
+                  #:endif
+                  CALL pw_pool%give_back_pw(rhor)
+               #:endif
+               CALL timestop(handle)
+               RETURN
+            END IF
+
             ! density in G space
             CALL pw_pool%create_pw(rhog)
             IF (PRESENT(aux_density)) THEN
@@ -848,12 +960,14 @@ CONTAINS
 !> \param rho_core ...
 !> \param greenfn ...
 !> \param aux_density Hartree energy and stress tensor between 2 different densities
+!> \param homogeneous Use homogeneous ESM operator (no electrode bias/warning)
 !> \par History
 !>      JGH (13-Mar-2001) : completely revised
 !> \author apsi
 ! **************************************************************************************************
          SUBROUTINE pw_poisson_solve_nov_dv_${kindd}$_${kindg}$ (poisson_env, density, ehartree, &
-                                                                 dvhartree, h_stress, rho_core, greenfn, aux_density)
+                                                                 dvhartree, h_stress, rho_core, greenfn, &
+                                                                 aux_density, homogeneous)
 
             TYPE(pw_poisson_type), INTENT(INOUT)               :: poisson_env
             TYPE(pw_${kindd}$_type), INTENT(IN)                :: density
@@ -863,6 +977,7 @@ CONTAINS
                OPTIONAL                                        :: h_stress
             TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: rho_core, greenfn
             TYPE(pw_${kindd}$_type), INTENT(IN), OPTIONAL      :: aux_density
+            LOGICAL, INTENT(IN), OPTIONAL                      :: homogeneous
 
             CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pw_poisson_solve'
 
@@ -876,6 +991,11 @@ CONTAINS
                                                                   tmpg
 
             CALL timeset(routineN, handle)
+            MARK_USED(homogeneous)
+
+            IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+               CPABORT("POISSON_SOLVER ESM does not support dvhartree in M1.")
+            END IF
 
             CALL pw_poisson_rebuild(poisson_env, density)
 
@@ -1071,12 +1191,14 @@ CONTAINS
 !> \param rho_core ...
 !> \param greenfn ...
 !> \param aux_density Hartree energy and stress tensor between 2 different densities
+!> \param homogeneous Use homogeneous ESM operator (no electrode bias/warning)
 !> \par History
 !>      JGH (13-Mar-2001) : completely revised
 !> \author apsi
 ! **************************************************************************************************
             SUBROUTINE pw_poisson_solve_v_dv_${kindd}$_${kindv}$_${kindg}$ (poisson_env, density, ehartree, vhartree, &
-                                                                            dvhartree, h_stress, rho_core, greenfn, aux_density)
+                                                                            dvhartree, h_stress, rho_core, greenfn, &
+                                                                            aux_density, homogeneous)
 
                TYPE(pw_poisson_type), INTENT(INOUT)               :: poisson_env
                TYPE(pw_${kindd}$_type), INTENT(IN)                :: density
@@ -1087,6 +1209,7 @@ CONTAINS
                   OPTIONAL                                        :: h_stress
                TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: rho_core, greenfn
                TYPE(pw_${kindd}$_type), INTENT(IN), OPTIONAL      :: aux_density
+               LOGICAL, INTENT(IN), OPTIONAL                      :: homogeneous
 
                CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pw_poisson_solve'
 
@@ -1098,6 +1221,11 @@ CONTAINS
                TYPE(pw_c1d_gs_type)                               :: influence_fn, rhog, rhog_aux
 
                CALL timeset(routineN, handle)
+               MARK_USED(homogeneous)
+
+               IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+                  CPABORT("POISSON_SOLVER ESM does not support dvhartree in M1.")
+               END IF
 
                CALL pw_poisson_rebuild(poisson_env, density)
 
@@ -1668,7 +1796,10 @@ CONTAINS
          END IF
       END IF
 
-      IF (PRESENT(use_level)) poisson_env%pw_level = use_level
+      IF (PRESENT(use_level)) THEN
+         IF (use_level /= poisson_env%pw_level) poisson_env%rebuild = .TRUE.
+         poisson_env%pw_level = use_level
+      END IF
 
       IF (PRESENT(dct_pw_grid)) THEN
          IF (ASSOCIATED(dct_pw_grid)) THEN
@@ -1726,6 +1857,9 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       CPASSERT(ASSOCIATED(poisson_env))
+      IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+         CPABORT("pw_func_u_convolution is not supported for POISSON_SOLVER ESM in M1.")
+      END IF
       CALL pw_poisson_rebuild(poisson_env, func)
 
       ! point pw
@@ -1748,5 +1882,48 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE pw_func_u_convolution
+
+! **************************************************************************************************
+!> \brief Centralized real-space ESM invocation handling rho_core_rs/rho_core and homogeneous mode.
+!> \param poisson_env ...
+!> \param pw_pool ...
+!> \param density_rs ...
+!> \param vhartree_rs ...
+!> \param ehartree ...
+!> \param rho_core ...
+!> \param rho_core_rs ...
+!> \param homogeneous ...
+! **************************************************************************************************
+   SUBROUTINE solve_esm_dispatch(poisson_env, pw_pool, density_rs, vhartree_rs, ehartree, &
+                                 rho_core, rho_core_rs, homogeneous)
+      TYPE(pw_poisson_type), INTENT(INOUT)               :: poisson_env
+      TYPE(pw_pool_type), POINTER                        :: pw_pool
+      TYPE(pw_r3d_rs_type), INTENT(IN)                   :: density_rs
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: vhartree_rs
+      REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: ehartree
+      TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: rho_core
+      TYPE(pw_r3d_rs_type), INTENT(IN), OPTIONAL         :: rho_core_rs
+      LOGICAL, INTENT(IN), OPTIONAL                      :: homogeneous
+
+      TYPE(pw_r3d_rs_type)                               :: rho_core_tmp
+
+      IF (PRESENT(rho_core_rs)) THEN
+         CALL ps_esm_solve(poisson_env%esm_env, poisson_env%parameters%esm_params, &
+                           density_rs, vhartree_rs, electric_enthalpy=ehartree, &
+                           rho_core_rs=rho_core_rs, skip_bias=homogeneous)
+      ELSE IF (PRESENT(rho_core)) THEN
+         CALL pw_pool%create_pw(rho_core_tmp)
+         CALL pw_transfer(rho_core, rho_core_tmp)
+         CALL ps_esm_solve(poisson_env%esm_env, poisson_env%parameters%esm_params, &
+                           density_rs, vhartree_rs, electric_enthalpy=ehartree, &
+                           rho_core_rs=rho_core_tmp, skip_bias=homogeneous)
+         CALL pw_pool%give_back_pw(rho_core_tmp)
+      ELSE
+         CALL ps_esm_solve(poisson_env%esm_env, poisson_env%parameters%esm_params, &
+                           density_rs, vhartree_rs, electric_enthalpy=ehartree, &
+                           skip_bias=homogeneous)
+      END IF
+
+   END SUBROUTINE solve_esm_dispatch
 
 END MODULE pw_poisson_methods

@@ -63,6 +63,12 @@ MODULE pw_env_methods
    USE kinds,                           ONLY: dp
    USE message_passing,                 ONLY: mp_comm_congruent,&
                                               mp_para_env_type
+   USE physcon,                         ONLY: angstrom,&
+                                              evolt
+   USE ps_esm_types,                    ONLY: ESM_BC_MET_MET,&
+                                              ESM_BC_MET_VAC,&
+                                              ESM_BC_VAC_MET,&
+                                              ESM_BC_VAC_VAC
    USE ps_implicit_types,               ONLY: MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
@@ -82,14 +88,10 @@ MODULE pw_env_methods
                                               pw_grid_retain
    USE pw_poisson_methods,              ONLY: pw_poisson_set
    USE pw_poisson_read_input,           ONLY: pw_poisson_read_parameters
-   USE pw_poisson_types,                ONLY: pw_poisson_analytic,&
-                                              pw_poisson_implicit,&
-                                              pw_poisson_mt,&
-                                              pw_poisson_multipole,&
-                                              pw_poisson_none,&
-                                              pw_poisson_parameter_type,&
-                                              pw_poisson_periodic,&
-                                              pw_poisson_wavelet
+   USE pw_poisson_types,                ONLY: &
+        pw_poisson_analytic, pw_poisson_esm, pw_poisson_implicit, pw_poisson_mt, &
+        pw_poisson_multipole, pw_poisson_none, pw_poisson_parameter_type, pw_poisson_periodic, &
+        pw_poisson_wavelet
    USE pw_pool_types,                   ONLY: pw_pool_create,&
                                               pw_pool_p_type,&
                                               pw_pool_release,&
@@ -573,6 +575,14 @@ CONTAINS
                              dct_pw_grid=dct_pw_grid, use_level=pw_env%auxbas_grid)
       END IF
 
+      IF (pw_env%poisson_env%parameters%solver == pw_poisson_esm .AND. qs_env%qmmm) THEN
+         IF (ASSOCIATED(qs_env%qmmm_env_qm)) THEN
+            IF (qs_env%qmmm_env_qm%image_charge) THEN
+               CPABORT("POISSON_SOLVER ESM cannot be used with QMMM%IMAGE_CHARGE.")
+            END IF
+         END IF
+      END IF
+
       IF ((poisson_params%ps_implicit_params%boundary_condition == MIXED_PERIODIC_BC) .OR. &
           (poisson_params%ps_implicit_params%boundary_condition == MIXED_BC)) THEN
          pw_env%poisson_env%parameters%dbc_params%do_dbc_cube = &
@@ -771,6 +781,42 @@ CONTAINS
             END IF
             WRITE (UNIT=iounit, FMT="(T2,A,T51,ES30.2)") &
                "POISSON| Relaxation parameter", poisson_params%ps_implicit_params%omega
+         CASE (pw_poisson_esm)
+            WRITE (UNIT=iounit, FMT="(/,T2,A,T51,A30)") &
+               "POISSON| Solver", "ESM (2+1D NATIVE)"
+            SELECT CASE (poisson_params%esm_params%bc)
+            CASE (ESM_BC_VAC_VAC)
+               WRITE (UNIT=iounit, FMT="(T2,A,T51,A30)") &
+                  "POISSON| ESM Boundary Condition", "BC1 (VAC_VAC)"
+            CASE (ESM_BC_MET_MET)
+               WRITE (UNIT=iounit, FMT="(T2,A,T51,A30)") &
+                  "POISSON| ESM Boundary Condition", "BC2 (MET_MET)"
+            CASE (ESM_BC_VAC_MET)
+               WRITE (UNIT=iounit, FMT="(T2,A,T51,A30)") &
+                  "POISSON| ESM Boundary Condition", "BC3 (VAC_MET)"
+            CASE (ESM_BC_MET_VAC)
+               WRITE (UNIT=iounit, FMT="(T2,A,T51,A30)") &
+                  "POISSON| ESM Boundary Condition", "BC3L (MET_VAC)"
+            CASE DEFAULT
+               CPABORT("Invalid ESM boundary condition.")
+            END SELECT
+            WRITE (UNIT=iounit, FMT="(T2,A,T51,F30.6)") &
+               "POISSON| ESM V_LEFT [V]", poisson_params%esm_params%v_left*evolt
+            WRITE (UNIT=iounit, FMT="(T2,A,T51,F30.6)") &
+               "POISSON| ESM V_RIGHT [V]", poisson_params%esm_params%v_right*evolt
+            WRITE (UNIT=iounit, FMT="(T2,A,T51,ES30.3)") &
+               "POISSON| ESM Density Check Tol [a.u.]", poisson_params%esm_params%density_check_tol
+            ASSOCIATE (g => pw_pools(pw_env%auxbas_grid)%pool%pw_grid)
+               WRITE (UNIT=iounit, FMT="(T2,A,T51,2F15.6)") &
+                  "POISSON| ESM z_left, z_right [bohr]", &
+                  -0.5_dp*g%dh(3, 3), REAL(g%npts(3), dp)*g%dh(3, 3) - 0.5_dp*g%dh(3, 3)
+               WRITE (UNIT=iounit, FMT="(T2,A,T51,2F15.6)") &
+                  "POISSON| ESM z_left, z_right [angstrom]", &
+                  (-0.5_dp*g%dh(3, 3))*angstrom, &
+                  (REAL(g%npts(3), dp)*g%dh(3, 3) - 0.5_dp*g%dh(3, 3))*angstrom
+               WRITE (UNIT=iounit, FMT="(T2,A)") &
+                  "POISSON| ESM Note: changing Nz shifts native half-grid faces by dh/2."
+            END ASSOCIATE
          CASE (pw_poisson_none)
             WRITE (UNIT=iounit, FMT="(/,T2,A,T51,A30)") &
                "POISSON| Solver", "NONE"

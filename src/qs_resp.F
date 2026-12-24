@@ -959,7 +959,7 @@ CONTAINS
          CALL calculate_rho_resp_single(rho_ga, qs_env, resp_env%eta, i)
          !calculate potential va and store the part needed for fitting in vpot
          CALL pw_zero(va_gspace)
-         CALL pw_poisson_solve(poisson_env, rho_ga, vhartree=va_gspace)
+         CALL pw_poisson_solve(poisson_env, rho_ga, vhartree=va_gspace, homogeneous=.TRUE.)
          CALL pw_zero(va_rspace)
          CALL pw_transfer(va_gspace, va_rspace)
          CALL pw_scale(va_rspace, normalize_factor)

@@ -233,7 +233,8 @@ CONTAINS
          END IF
       END IF
 
-      CALL pw_poisson_solve(poisson_env, rho_ia_g, pair_energy, work_v_gspace)
+      CALL pw_poisson_solve(poisson_env, rho_ia_g, pair_energy, work_v_gspace, &
+                            homogeneous=.TRUE.)
       CALL pw_transfer(work_v_gspace, work_v_rspace)
 
       ! (i a || j b) = ( i_alpha a_alpha + i_beta a_beta || j_alpha b_alpha + j_beta b_beta) =

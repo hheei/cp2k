@@ -44,7 +44,8 @@ MODULE hfx_pw_methods
                                               pw_transfer,&
                                               pw_zero
    USE pw_poisson_methods,              ONLY: pw_poisson_solve
-   USE pw_poisson_types,                ONLY: pw_poisson_type
+   USE pw_poisson_types,                ONLY: pw_poisson_esm,&
+                                              pw_poisson_type
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
                                               pw_r3d_rs_type
@@ -118,6 +119,10 @@ CONTAINS
       CALL section_vals_val_get(hfx_section, "PW_HFX", l_val=do_pw_hfx, i_rep_section=irep)
 
       IF (do_pw_hfx) THEN
+         IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "PW_HFX is not supported with POISSON_SOLVER ESM; use Gaussian HFX/ADMM2.")
+         END IF
          CALL section_vals_val_get(hfx_section, "FRACTION", r_val=fraction)
          CALL section_vals_val_get(hfx_section, "PW_HFX_BLOCKSIZE", i_val=blocksize)
 

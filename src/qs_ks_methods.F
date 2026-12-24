@@ -68,6 +68,7 @@ MODULE qs_ks_methods
                                               do_ppl_grid,&
                                               outer_scf_becke_constraint,&
                                               outer_scf_hirshfeld_constraint,&
+                                              sic_none,&
                                               smeagol_runtype_emtransport
    USE input_cp2k_hfx,                  ONLY: ri_pmat
    USE input_section_types,             ONLY: section_vals_get,&
@@ -96,7 +97,8 @@ MODULE qs_ks_methods
                                               pw_transfer,&
                                               pw_zero
    USE pw_poisson_methods,              ONLY: pw_poisson_solve
-   USE pw_poisson_types,                ONLY: pw_poisson_implicit,&
+   USE pw_poisson_types,                ONLY: pw_poisson_esm,&
+                                              pw_poisson_implicit,&
                                               pw_poisson_type
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
@@ -234,14 +236,14 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of
       LOGICAL :: ace_active, do_adiabatic_rescaling, do_ddapc, do_hfx, do_kpoints, do_ppl, gapw, &
          gapw_all_all_electron, gapw_all_pseudopotentials, gapw_mixed_core_representations, &
-         gapw_xc, gauxc_model_none, just_energy_xc, lrigpw, my_print, &
+         gapw_xc, gauxc_model_none, have_rho_core_rs, just_energy_xc, lrigpw, my_print, &
          native_direct_valence_atom_composite, native_gapw_all_electron_atom_composite, &
          native_gapw_atom_composite_reference, native_gapw_atom_composite_requested, &
          native_gapw_composite_direct_ao, native_gapw_composite_reference, &
          native_gapw_periodic_atom_composite, native_grid_diagnostics, native_grid_use_cuda, &
-         native_skala_evaluator, native_skala_restore_exc
-      LOGICAL :: paw_composite_representation, rigpw, upf_charge_admm, use_gauxc_matrix, &
-         use_virial, vhartree_in_rspace
+         native_skala_evaluator
+      LOGICAL :: native_skala_restore_exc, paw_composite_representation, rigpw, upf_charge_admm, &
+         use_gauxc_matrix, use_virial, vhartree_in_rspace
       LOGICAL, SAVE :: native_grid_cpu_kpoints_warned = .FALSE.
       REAL(KIND=dp) :: ecore_ppl, edisp, ee_ener, ekin_mol, mulliken_order_p, &
          native_skala_composite_contraction, native_skala_composite_rho_contraction, &
@@ -280,6 +282,7 @@ CONTAINS
       TYPE(pw_env_type), POINTER                         :: pw_env
       TYPE(pw_poisson_type), POINTER                     :: poisson_env
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
+      TYPE(pw_r3d_rs_type)                               :: rho_core_rspace
       TYPE(pw_r3d_rs_type), DIMENSION(2)                 :: v_hxc_rspace
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r, v_rspace_embed, v_rspace_new, &
                                                             v_rspace_new_aux_fit, v_tau_rspace, &
@@ -452,6 +455,26 @@ CONTAINS
       IF (gapw .AND. (poisson_env%parameters%solver == pw_poisson_implicit)) THEN
          CPABORT("The implicit Poisson solver cannot be used in conjunction with GAPW.")
       END IF
+      IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+         IF (gapw) CPABORT("POISSON_SOLVER ESM cannot be used in conjunction with GAPW in M1.")
+         IF (do_ddapc) CPABORT("POISSON_SOLVER ESM cannot be used with DDAPC in M1.")
+         IF (dft_control%correct_surf_dip) THEN
+            CPABORT("POISSON_SOLVER ESM cannot be used with SURFACE_DIPOLE_CORRECTION.")
+         END IF
+         IF (dft_control%do_sccs) CPABORT("POISSON_SOLVER ESM cannot be used with SCCS in M1.")
+         IF (dft_control%do_pcc) THEN
+            CPABORT("POISSON_SOLVER ESM cannot be used with PLANAR_COUNTER_CHARGE.")
+         END IF
+         IF (qs_env%scf_control%gce%do_gce) THEN
+            CPABORT("POISSON_SOLVER ESM with SCF%GCE is not yet implemented in M1 (M3b).")
+         END IF
+         IF (dft_control%apply_external_density .OR. dft_control%apply_external_vxc) THEN
+            CPABORT("POISSON_SOLVER ESM cannot be used with ZMP in M1.")
+         END IF
+         IF (dft_control%sic_method_id /= sic_none) THEN
+            CPABORT("POISSON_SOLVER ESM cannot be used with SIC in M1.")
+         END IF
+      END IF
 
       ! ***  Prepare densities for gapw ***
       IF (gapw .OR. gapw_xc) THEN
@@ -459,8 +482,9 @@ CONTAINS
       END IF
 
       ! Calculate the Hartree potential
-      ! The implicit solvers obtain it in real space: skip the detour over G space if possible
-      vhartree_in_rspace = (poisson_env%parameters%solver == pw_poisson_implicit) .AND. &
+      ! The implicit and ESM solvers obtain it in real space: skip the detour over G space if possible
+      vhartree_in_rspace = ((poisson_env%parameters%solver == pw_poisson_implicit) .OR. &
+                            (poisson_env%parameters%solver == pw_poisson_esm)) .AND. &
                            .NOT. do_ddapc .AND. .NOT. just_energy
       CALL auxbas_pw_pool%create_pw(v_hartree_gspace)
       CALL auxbas_pw_pool%create_pw(rho_tot_gspace)
@@ -470,7 +494,8 @@ CONTAINS
                                            "PRINT%DETAILED_ENERGY"), &
                 cp_p_file) .AND. &
           (.NOT. gapw) .AND. (.NOT. gapw_xc) .AND. &
-          (.NOT. (poisson_env%parameters%solver == pw_poisson_implicit))) THEN
+          (.NOT. (poisson_env%parameters%solver == pw_poisson_implicit)) .AND. &
+          (.NOT. (poisson_env%parameters%solver == pw_poisson_esm))) THEN
          CALL pw_zero(rho_tot_gspace)
          CALL calc_rho_tot_gspace(rho_tot_gspace, qs_env, rho, skip_nuclear_density=.TRUE.)
          CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%e_hartree, &
@@ -516,20 +541,57 @@ CONTAINS
       ELSE
          ! Getting the Hartree energy and Hartree potential.  Also getting the stress tensor
          ! from the Hartree term if needed.  No nuclear force information here
+         have_rho_core_rs = (poisson_env%parameters%solver == pw_poisson_esm) .AND. &
+                            ASSOCIATED(rho_core)
+         IF (have_rho_core_rs) THEN
+            CALL auxbas_pw_pool%create_pw(rho_core_rspace)
+            CALL pw_transfer(rho_core, rho_core_rspace)
+         END IF
          IF (use_virial .AND. calculate_forces) THEN
             h_stress(:, :) = 0.0_dp
-            CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
-                                  v_hartree_gspace, h_stress=h_stress, &
-                                  rho_core=rho_core)
+            IF (vhartree_in_rspace) THEN
+               IF (have_rho_core_rs) THEN
+                  CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                        v_hartree_rspace, h_stress=h_stress, &
+                                        rho_core=rho_core, rho_core_rs=rho_core_rspace)
+               ELSE
+                  CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                        v_hartree_rspace, h_stress=h_stress, &
+                                        rho_core=rho_core)
+               END IF
+            ELSE
+               IF (have_rho_core_rs) THEN
+                  CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                        v_hartree_gspace, h_stress=h_stress, &
+                                        rho_core=rho_core, rho_core_rs=rho_core_rspace)
+               ELSE
+                  CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                        v_hartree_gspace, h_stress=h_stress, &
+                                        rho_core=rho_core)
+               END IF
+            END IF
             virial%pv_ehartree = virial%pv_ehartree + h_stress/REAL(para_env%num_pe, dp)
             virial%pv_virial = virial%pv_virial + h_stress/REAL(para_env%num_pe, dp)
          ELSE IF (vhartree_in_rspace) THEN
-            CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
-                                  v_hartree_rspace, rho_core=rho_core)
+            IF (have_rho_core_rs) THEN
+               CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                     v_hartree_rspace, rho_core=rho_core, &
+                                     rho_core_rs=rho_core_rspace)
+            ELSE
+               CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                     v_hartree_rspace, rho_core=rho_core)
+            END IF
          ELSE
-            CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
-                                  v_hartree_gspace, rho_core=rho_core)
+            IF (have_rho_core_rs) THEN
+               CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                     v_hartree_gspace, rho_core=rho_core, &
+                                     rho_core_rs=rho_core_rspace)
+            ELSE
+               CALL pw_poisson_solve(poisson_env, rho_tot_gspace, energy%hartree, &
+                                     v_hartree_gspace, rho_core=rho_core)
+            END IF
          END IF
+         IF (have_rho_core_rs) CALL auxbas_pw_pool%give_back_pw(rho_core_rspace)
       END IF
 
       IF (dft_control%do_paep .OR. qs_env%scf_control%gce%do_gce) THEN

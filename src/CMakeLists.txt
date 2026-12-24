@@ -506,6 +506,7 @@ list(
   "qs_localization_complex_unittest"
   "spectral_localizer_unittest"
   "quadratic_pseudospectrum_unittest"
+  "ps_esm_unittest"
   "pw_unittest"
   "qs_wf_topology_phasons"
   "kpsym_unittest"
@@ -564,6 +565,7 @@ add_executable(qs_localization_complex_unittest
 add_executable(spectral_localizer_unittest spectral_localizer_unittest.F)
 add_executable(quadratic_pseudospectrum_unittest
                quadratic_pseudospectrum_unittest.F)
+add_executable(ps_esm_unittest pw/ps_esm_unittest.F)
 add_executable(pw_unittest pw/pw_unittest.F)
 add_executable(qs_wf_topology_phasons qs_wf_topology_phasons.F)
 add_executable(kpsym_unittest kpsym_unittest.F)

@@ -66,6 +66,10 @@ MODULE input_cp2k_poisson
                                               do_multipole_dipole,&
                                               do_multipole_none,&
                                               do_multipole_quadrupole
+   USE ps_esm_types,                    ONLY: ESM_BC_MET_MET,&
+                                              ESM_BC_MET_VAC,&
+                                              ESM_BC_VAC_MET,&
+                                              ESM_BC_VAC_VAC
    USE ps_implicit_types,               ONLY: IMPLICIT_ACCEL_ANDERSON,&
                                               IMPLICIT_ACCEL_NONE,&
                                               MIXED_BC,&
@@ -74,8 +78,8 @@ MODULE input_cp2k_poisson
                                               PERIODIC_BC
    USE pw_poisson_types,                ONLY: &
         do_ewald_ewald, do_ewald_none, do_ewald_pme, do_ewald_spme, pw_poisson_analytic, &
-        pw_poisson_implicit, pw_poisson_mt, pw_poisson_multipole, pw_poisson_periodic, &
-        pw_poisson_wavelet
+        pw_poisson_esm, pw_poisson_implicit, pw_poisson_mt, pw_poisson_multipole, &
+        pw_poisson_periodic, pw_poisson_wavelet
    USE pw_spline_utils,                 ONLY: no_precond,&
                                               precond_spl3_1,&
                                               precond_spl3_2,&
@@ -118,9 +122,9 @@ CONTAINS
                           variants=["POISSON", "PSOLVER"], &
                           description="Specify which kind of solver to use to solve the Poisson equation.", &
                           usage="POISSON_SOLVER char", &
-                          enum_c_vals=s2a("PERIODIC", "ANALYTIC", "MT", "MULTIPOLE", "WAVELET", "IMPLICIT"), &
+                          enum_c_vals=s2a("PERIODIC", "ANALYTIC", "MT", "MULTIPOLE", "WAVELET", "IMPLICIT", "ESM"), &
                           enum_i_vals=[pw_poisson_periodic, pw_poisson_analytic, pw_poisson_mt, pw_poisson_multipole, &
-                                       pw_poisson_wavelet, pw_poisson_implicit], &
+                                       pw_poisson_wavelet, pw_poisson_implicit, pw_poisson_esm], &
                           enum_desc=s2a("PERIODIC is only available for fully (3D) periodic systems.", &
                                         "ANALYTIC is available for 0D, 1D and 2D periodic solutions using analytical green "// &
                                         "functions in the g space (slow convergence).", &
@@ -133,7 +137,9 @@ CONTAINS
                                         "and YZ combinations are accepted. It does not "// &
                                         "require very large unit cells, only that the density goes to zero on the faces of "// &
                                         "the cell.", &
-                                        "IMPLICIT allows for 0D, 1D, 2D and 3D systems."), &
+                                        "IMPLICIT allows for 0D, 1D, 2D and 3D systems.", &
+                                        "ESM (Effective Screening Medium) provides native 2+1D slab electrostatics "// &
+                                        "(BC1/BC2/BC3/BC3L) for PERIODIC XY with orthogonal C along z."), &
                           citations=[Blochl1995, Martyna1999, Genovese2006, Genovese2007], &
                           default_i_val=pw_poisson_periodic)
       CALL section_add_keyword(section, keyword)
@@ -169,6 +175,10 @@ CONTAINS
       CALL section_release(subsection)
 
       CALL create_implicit_ps_section(subsection)
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
+      CALL create_esm_section(subsection)
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
    END SUBROUTINE create_poisson_section
@@ -1305,5 +1315,79 @@ CONTAINS
       CALL keyword_release(keyword)
 
    END SUBROUTINE create_aa_cuboidal_section
+
+! **************************************************************************************************
+!> \brief Creates the ESM (Effective Screening Medium) Poisson solver subsection.
+!> \param section the section to be created
+! **************************************************************************************************
+   SUBROUTINE create_esm_section(section)
+      TYPE(section_type), POINTER                        :: section
+
+      TYPE(keyword_type), POINTER                        :: keyword
+
+      CPASSERT(.NOT. ASSOCIATED(section))
+      CALL section_create(section, __LOCATION__, name="ESM", &
+                          description="Parameters for the native 2+1D Effective Screening Medium (ESM) "// &
+                          "Poisson solver. Physical boundary planes sit at z_left = -dz/2 and "// &
+                          "z_right = Lz - dz/2 (matching pw_dct_z.F cell-centered DST conventions).", &
+                          n_keywords=5, n_subsections=0, repeats=.FALSE.)
+
+      NULLIFY (keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="BC", &
+                          description="ESM boundary conditions along z (left/right faces). "// &
+                          "BC1=VAC_VAC (neutral slabs only in M1), BC2=MET_MET, "// &
+                          "BC3=VAC_MET (metal at right face z_right), BC3L=MET_VAC (metal at left face z_left).", &
+                          usage="BC (BC1|BC2|BC3|BC3L|VAC_VAC|MET_MET|VAC_MET|MET_VAC)", &
+                          enum_c_vals=s2a("BC1", "BC2", "BC3", "BC3L", &
+                                          "VAC_VAC", "MET_MET", "VAC_MET", "MET_VAC"), &
+                          enum_i_vals=[ESM_BC_VAC_VAC, ESM_BC_MET_MET, ESM_BC_VAC_MET, ESM_BC_MET_VAC, &
+                                       ESM_BC_VAC_VAC, ESM_BC_MET_MET, ESM_BC_VAC_MET, ESM_BC_MET_VAC], &
+                          enum_desc=s2a("Vacuum / Vacuum (neutral slabs only in M1).", &
+                                        "Metal / Metal.", &
+                                        "Vacuum (left) / Metal (right).", &
+                                        "Metal (left) / Vacuum (right).", &
+                                        "Alias for BC1 (Vacuum / Vacuum).", &
+                                        "Alias for BC2 (Metal / Metal).", &
+                                        "Alias for BC3 (Vacuum / Metal).", &
+                                        "Alias for BC3L (Metal / Vacuum)."), &
+                          default_i_val=ESM_BC_VAC_VAC)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="V_LEFT", &
+                          description="Physical electrode voltage at the left boundary plane z_left = -dz/2 "// &
+                          "(mapped internally to v_{D,L} = -V_LEFT in CP2K sign convention).", &
+                          usage="V_LEFT <real>", unit_str="volt", &
+                          default_r_val=0.0_dp, type_of_var=real_t)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="V_RIGHT", &
+                          description="Physical electrode voltage at the right boundary plane z_right = Lz - dz/2 "// &
+                          "(mapped internally to v_{D,R} = -V_RIGHT in CP2K sign convention).", &
+                          usage="V_RIGHT <real>", unit_str="volt", &
+                          default_r_val=0.0_dp, type_of_var=real_t)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DENSITY_CHECK_TOL", &
+                          description="Maximum allowed |rho_e| or |rho_core| (checked separately, in a.u.) "// &
+                          "on boundary planes j = 0 and j = Nz - 1 before warning or aborting. "// &
+                          "Set <= 0 to disable.", &
+                          usage="DENSITY_CHECK_TOL <real>", &
+                          default_r_val=1.0E-5_dp, type_of_var=real_t)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="DENSITY_CHECK_ABORT", &
+                          description="Abort instead of warning when boundary density leakage exceeds "// &
+                          "DENSITY_CHECK_TOL.", &
+                          usage="DENSITY_CHECK_ABORT <LOGICAL>", &
+                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+   END SUBROUTINE create_esm_section
 
 END MODULE input_cp2k_poisson
