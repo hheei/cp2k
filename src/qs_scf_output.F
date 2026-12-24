@@ -54,9 +54,11 @@ MODULE qs_scf_output
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
                                               PERIODIC_BC
-   USE pw_env_types,                    ONLY: pw_env_type
+   USE pw_env_types,                    ONLY: pw_env_get,&
+                                              pw_env_type
    USE pw_poisson_types,                ONLY: pw_poisson_esm,&
-                                              pw_poisson_implicit
+                                              pw_poisson_implicit,&
+                                              pw_poisson_type
    USE qmmm_image_charge,               ONLY: print_image_coefficients
    USE qs_cdft_opt_types,               ONLY: cdft_opt_type_write
    USE qs_cdft_types,                   ONLY: cdft_control_type
@@ -968,11 +970,20 @@ CONTAINS
                   WRITE (UNIT=output_unit, FMT="((T3,A,T56,ES25.10))") &
                      "GCE WF-TWF [eV]: ", (scf_control%gce%prev_workfunction - &
                                            scf_control%gce%target_workfunction)*evolt
-                  WRITE (UNIT=output_unit, FMT="((T3,A,T56,F25.14))") &
-                     "GCE charge [e]: ", dft_control%pcc_control%charge
-                  WRITE (UNIT=output_unit, FMT="((T3,A,T56,F25.14))") &
-                     "GCE free energy: ", (dft_control%pcc_control%charge + dft_control%charge) &
-                     *scf_control%gce%prev_workfunction*evolt
+                  IF (psolver == pw_poisson_esm) THEN
+                     ASSOCIATE (esm => pw_env%poisson_env%esm_env)
+                        WRITE (UNIT=output_unit, FMT="((T3,A,T56,F25.14))") &
+                           "GCE charge [e]: ", -(esm%q_left + esm%q_right)
+                        WRITE (UNIT=output_unit, FMT="((T3,A,T56,F25.14))") &
+                           "GCE reservoir energy [Ha]: ", energy%gce
+                     END ASSOCIATE
+                  ELSE IF (dft_control%do_pcc) THEN
+                     WRITE (UNIT=output_unit, FMT="((T3,A,T56,F25.14))") &
+                        "GCE charge [e]: ", dft_control%pcc_control%charge
+                     WRITE (UNIT=output_unit, FMT="((T3,A,T56,F25.14))") &
+                        "GCE free energy: ", (dft_control%pcc_control%charge + dft_control%charge) &
+                        *scf_control%gce%prev_workfunction*evolt
+                  END IF
                END IF
             END IF
          END IF
@@ -1400,9 +1411,13 @@ CONTAINS
       TYPE(qs_environment_type), POINTER                 :: qs_env
       LOGICAL, INTENT(IN)                                :: just_energy
 
+      LOGICAL                                            :: is_esm
       REAL(KIND=dp)                                      :: charge, current_wf_ev, delta_wf_ev, &
                                                             free_ener, target_wf_ev
       TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_poisson_type), POINTER                     :: poisson_env
+      TYPE(qs_energy_type), POINTER                      :: energy
 
       IF (output_unit <= 0) RETURN
       IF (just_energy) RETURN
@@ -1411,9 +1426,26 @@ CONTAINS
       target_wf_ev = qs_env%scf_control%gce%target_workfunction*evolt
       delta_wf_ev = current_wf_ev - target_wf_ev
 
-      CALL get_qs_env(qs_env, dft_control=dft_control)
-      charge = dft_control%pcc_control%charge
-      free_ener = (charge + dft_control%charge)*qs_env%scf_control%gce%prev_workfunction
+      NULLIFY (dft_control, energy, pw_env, poisson_env)
+      CALL get_qs_env(qs_env, dft_control=dft_control, energy=energy, pw_env=pw_env)
+      is_esm = .FALSE.
+      IF (ASSOCIATED(pw_env)) THEN
+         CALL pw_env_get(pw_env, poisson_env=poisson_env)
+         IF (ASSOCIATED(poisson_env)) THEN
+            is_esm = (poisson_env%parameters%solver == pw_poisson_esm .AND. &
+                      ASSOCIATED(poisson_env%esm_env))
+         END IF
+      END IF
+      IF (is_esm) THEN
+         charge = -(poisson_env%esm_env%q_left + poisson_env%esm_env%q_right)
+         free_ener = energy%gce
+      ELSE IF (dft_control%do_pcc) THEN
+         charge = dft_control%pcc_control%charge
+         free_ener = (charge + dft_control%charge)*qs_env%scf_control%gce%prev_workfunction
+      ELSE
+         charge = 0.0_dp
+         free_ener = 0.0_dp
+      END IF
 
       WRITE (UNIT=output_unit, &
              FMT="(T8,A,T13,A,T24,A,T27,F6.1,A,T40,A,T56,A,T59,ES10.2,A)") &

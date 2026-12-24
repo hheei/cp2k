@@ -79,6 +79,7 @@ MODULE qs_energy_types
                        singles_corr = 0.0_dp, &
                        ! excitation energy
                        excited_state = 0.0_dp, &
+                       gce = 0.0_dp, &
                        total = 0.0_dp, &
                        tot_old = 0.0_dp, &
                        kinetic = 0.0_dp, & !total kinetic energy [rk]
@@ -208,6 +209,7 @@ CONTAINS
          qs_energy%kinetic = 0.0_dp
          qs_energy%surf_dipole = 0.0_dp
          qs_energy%excited_state = 0.0_dp
+         qs_energy%gce = 0.0_dp
          qs_energy%total = 0.0_dp
          qs_energy%singles_corr = 0.0_dp
          qs_energy%nonscf_correction = 0.0_dp

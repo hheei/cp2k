@@ -75,6 +75,7 @@ MODULE qs_ks_methods
                                               section_vals_get_subs_vals,&
                                               section_vals_type,&
                                               section_vals_val_get
+   USE kahan_sum,                       ONLY: accurate_sum
    USE kg_correction,                   ONLY: kg_ekin_subset
    USE kinds,                           ONLY: default_string_length,&
                                               dp
@@ -87,6 +88,8 @@ MODULE qs_ks_methods
    USE mathlib,                         ONLY: abnormal_value
    USE message_passing,                 ONLY: mp_para_env_type
    USE particle_types,                  ONLY: particle_type
+   USE ps_esm_methods,                  ONLY: ps_esm_get_ref_esp
+   USE ps_esm_types,                    ONLY: ESM_BC_VAC_VAC
    USE pw_env_types,                    ONLY: pw_env_get,&
                                               pw_env_type
    USE pw_methods,                      ONLY: pw_axpy,&
@@ -232,7 +235,7 @@ CONTAINS
 
       CHARACTER(LEN=default_string_length)               :: name
       INTEGER :: ace_rebuild_frequency, atom_a, contribution, gapw_representation, handle, iatom, &
-         ikind, img, ispin, natom, nimages, nspins, output_unit
+         ikind, img, ispin, natom, nelectron_total, nimages, nspins, output_unit
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of
       LOGICAL :: ace_active, do_adiabatic_rescaling, do_ddapc, do_hfx, do_kpoints, do_ppl, gapw, &
          gapw_all_all_electron, gapw_all_pseudopotentials, gapw_mixed_core_representations, &
@@ -245,10 +248,10 @@ CONTAINS
       LOGICAL :: native_skala_restore_exc, paw_composite_representation, rigpw, upf_charge_admm, &
          use_gauxc_matrix, use_virial, vhartree_in_rspace
       LOGICAL, SAVE :: native_grid_cpu_kpoints_warned = .FALSE.
-      REAL(KIND=dp) :: ecore_ppl, edisp, ee_ener, ekin_mol, mulliken_order_p, &
+      REAL(KIND=dp) :: ecore_ppl, edisp, ee_ener, ekin_mol, mu_target, mulliken_order_p, &
          native_skala_composite_contraction, native_skala_composite_rho_contraction, &
          native_skala_composite_tau_contraction, native_skala_exc_scf, native_skala_total_scf, &
-         paw_energies(3), vscale(2)
+         nelec_cur, nelec_ref, paw_energies(3), vscale(2)
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: cdft_gapw_values
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: cdft_charge_correction, &
                                                             cdft_electronic_charge, &
@@ -273,6 +276,7 @@ CONTAINS
       TYPE(lri_density_type), POINTER                    :: lri_density
       TYPE(lri_environment_type), POINTER                :: lri_env
       TYPE(lri_kind_type), DIMENSION(:), POINTER         :: lri_v_int
+      TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(neighbor_list_set_p_type), DIMENSION(:), &
          POINTER                                         :: sab_orb
@@ -465,8 +469,9 @@ CONTAINS
          IF (dft_control%do_pcc) THEN
             CPABORT("POISSON_SOLVER ESM cannot be used with PLANAR_COUNTER_CHARGE.")
          END IF
-         IF (qs_env%scf_control%gce%do_gce) THEN
-            CPABORT("POISSON_SOLVER ESM with SCF%GCE is not yet implemented in M1 (M3b).")
+         IF (qs_env%scf_control%gce%do_gce .AND. &
+             poisson_env%parameters%esm_params%bc == ESM_BC_VAC_VAC) THEN
+            CPABORT("POISSON_SOLVER ESM with SCF%GCE requires a metal electrode (BC2, BC3, or BC3L).")
          END IF
          IF (dft_control%apply_external_density .OR. dft_control%apply_external_vxc) THEN
             CPABORT("POISSON_SOLVER ESM cannot be used with ZMP in M1.")
@@ -507,7 +512,8 @@ CONTAINS
       ! Get the total density in g-space [ions + electrons]
       CALL calc_rho_tot_gspace(rho_tot_gspace, qs_env, rho)
 
-      IF (qs_env%scf_control%gce%do_gce .AND. .NOT. dft_control%do_pcc) THEN
+      IF (qs_env%scf_control%gce%do_gce .AND. .NOT. dft_control%do_pcc .AND. &
+          poisson_env%parameters%solver /= pw_poisson_esm) THEN
          CPABORT("GCE requires DFT%PLANAR_COUNTER_CHARGE to define the countercharge plane.")
       END IF
 
@@ -594,9 +600,19 @@ CONTAINS
          IF (have_rho_core_rs) CALL auxbas_pw_pool%give_back_pw(rho_core_rspace)
       END IF
 
-      IF (dft_control%do_paep .OR. qs_env%scf_control%gce%do_gce) THEN
+      IF (qs_env%scf_control%gce%do_gce .AND. &
+          poisson_env%parameters%solver == pw_poisson_esm) THEN
+         qs_env%scf_control%gce%ref_esp = ps_esm_get_ref_esp(poisson_env%esm_env, &
+                                                             poisson_env%parameters%esm_params)
+         IF (dft_control%do_paep) THEN
+            IF (.NOT. vhartree_in_rspace) CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
+            CALL planar_averaged_v_hartree_3d(v_hartree_rspace, dft_control, .FALSE., &
+                                              qs_env%scf_control%gce%ref_esp, para_env)
+         END IF
+      ELSE IF (dft_control%do_paep .OR. qs_env%scf_control%gce%do_gce) THEN
          IF (.NOT. vhartree_in_rspace) CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
-         CALL planar_averaged_v_hartree_3d(v_hartree_rspace, dft_control, qs_env%scf_control%gce%do_gce, &
+         CALL planar_averaged_v_hartree_3d(v_hartree_rspace, dft_control, &
+                                           qs_env%scf_control%gce%do_gce, &
                                            qs_env%scf_control%gce%ref_esp, para_env)
       END IF
 
@@ -1663,6 +1679,29 @@ CONTAINS
             END DO
             energy%core = energy%core + ecore_ppl
          END IF
+      END IF
+
+      ! Grand-canonical reservoir term Omega_GC = F_ESM - mu_target*(N_e - Z_tot) for ESM GCE only
+      IF (qs_env%scf_control%gce%do_gce .AND. &
+          poisson_env%parameters%solver == pw_poisson_esm) THEN
+         NULLIFY (mos)
+         CALL get_qs_env(qs_env, mos=mos, nelectron_total=nelectron_total)
+         nelec_cur = 0.0_dp
+         IF (ASSOCIATED(mos)) THEN
+            DO ispin = 1, SIZE(mos)
+               IF (ASSOCIATED(mos(ispin)%occupation_numbers)) THEN
+                  nelec_cur = nelec_cur + accurate_sum(mos(ispin)%occupation_numbers)
+               END IF
+            END DO
+         ELSE
+            nelec_cur = REAL(nelectron_total, dp)
+         END IF
+         nelec_ref = REAL(nelectron_total, dp) + dft_control%charge
+         mu_target = qs_env%scf_control%gce%ref_esp - &
+                     qs_env%scf_control%gce%target_workfunction
+         energy%gce = -mu_target*(nelec_cur - nelec_ref)
+      ELSE
+         energy%gce = 0.0_dp
       END IF
 
       ! Sum all energy terms to obtain the total energy

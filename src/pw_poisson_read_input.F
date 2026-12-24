@@ -30,6 +30,10 @@ MODULE pw_poisson_read_input
                                               section_vals_type,&
                                               section_vals_val_get
    USE kinds,                           ONLY: dp
+   USE ps_esm_types,                    ONLY: ESM_BC_MET_VAC,&
+                                              ESM_BC_VAC_MET,&
+                                              ESM_GCE_REF_LEFT,&
+                                              ESM_GCE_REF_RIGHT
    USE ps_implicit_types,               ONLY: IMPLICIT_ACCEL_ANDERSON,&
                                               MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
@@ -67,6 +71,7 @@ CONTAINS
       TYPE(pw_poisson_parameter_type), INTENT(INOUT)     :: params
 
       INTEGER                                            :: periodic
+      LOGICAL                                            :: gce_ref_explicit
       TYPE(section_vals_type), POINTER                   :: esm_section, mt_section, wavelet_section
 
       NULLIFY (esm_section, mt_section, wavelet_section)
@@ -116,6 +121,22 @@ CONTAINS
                                 r_val=params%esm_params%density_check_tol)
       CALL section_vals_val_get(esm_section, "DENSITY_CHECK_ABORT", &
                                 l_val=params%esm_params%density_check_abort)
+      CALL section_vals_val_get(esm_section, "GCE_REF", &
+                                i_val=params%esm_params%gce_ref, &
+                                explicit=gce_ref_explicit)
+      IF (.NOT. gce_ref_explicit) THEN
+         IF (params%esm_params%bc == ESM_BC_MET_VAC) THEN
+            params%esm_params%gce_ref = ESM_GCE_REF_LEFT
+         ELSE
+            params%esm_params%gce_ref = ESM_GCE_REF_RIGHT
+         END IF
+      ELSE IF (params%esm_params%bc == ESM_BC_VAC_MET .AND. &
+               params%esm_params%gce_ref /= ESM_GCE_REF_RIGHT) THEN
+         CPABORT("ESM BC3 has its metal electrode at z_right; GCE_REF must be METAL_RIGHT.")
+      ELSE IF (params%esm_params%bc == ESM_BC_MET_VAC .AND. &
+               params%esm_params%gce_ref /= ESM_GCE_REF_LEFT) THEN
+         CPABORT("ESM BC3L has its metal electrode at z_left; GCE_REF must be METAL_LEFT.")
+      END IF
 
    END SUBROUTINE pw_poisson_read_parameters
 

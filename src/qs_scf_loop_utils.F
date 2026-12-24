@@ -72,6 +72,10 @@ MODULE qs_scf_loop_utils
    USE parallel_gemm_api,               ONLY: contract_ABA_diag,&
                                               parallel_gemm
    USE physcon,                         ONLY: evolt
+   USE pw_env_types,                    ONLY: pw_env_get,&
+                                              pw_env_type
+   USE pw_poisson_types,                ONLY: pw_poisson_esm,&
+                                              pw_poisson_type
    USE qs_density_matrices,             ONLY: calculate_density_matrix
    USE qs_density_mixing_types,         ONLY: broyden_mixing_nr,&
                                               direct_mixing_nr,&
@@ -3065,10 +3069,12 @@ CONTAINS
       LOGICAL, INTENT(OUT)                               :: u_changed
 
       INTEGER                                            :: ikind
-      LOGICAL                                            :: davidson_tightening, u_pending, &
-                                                            update_validated
-      REAL(KIND=dp)                                      :: eps_u, ramp, target_u, u
+      LOGICAL                                            :: davidson_tightening, gce_pending, &
+                                                            u_pending, update_validated
+      REAL(KIND=dp)                                      :: eps_u, gce_wf_tol, ramp, target_u, u
       TYPE(kpoint_type), POINTER                         :: kpoints
+      TYPE(pw_env_type), POINTER                         :: pw_env
+      TYPE(pw_poisson_type), POINTER                     :: poisson_env
       TYPE(qs_kind_type), POINTER                        :: qs_kinds(:)
 
       inner_loop_converged = .FALSE.
@@ -3105,7 +3111,23 @@ CONTAINS
          END IF
       END IF
       IF (u_changed) RETURN
-      IF (scf_env%iter_delta < scf_control%eps_scf .AND. update_validated .AND. .NOT. u_pending) THEN
+      gce_pending = .FALSE.
+      IF (scf_control%gce%do_gce) THEN
+         NULLIFY (pw_env, poisson_env)
+         CALL get_qs_env(qs_env, pw_env=pw_env)
+         IF (ASSOCIATED(pw_env)) THEN
+            CALL pw_env_get(pw_env, poisson_env=poisson_env)
+            IF (ASSOCIATED(poisson_env)) THEN
+               IF (poisson_env%parameters%solver == pw_poisson_esm) THEN
+                  gce_wf_tol = MAX(1.0E-8_dp, MIN(1.0E-7_dp, scf_control%eps_scf))
+                  gce_pending = ABS(scf_control%gce%prev_workfunction - &
+                                    scf_control%gce%target_workfunction) > gce_wf_tol
+               END IF
+            END IF
+         END IF
+      END IF
+      IF (scf_env%iter_delta < scf_control%eps_scf .AND. update_validated .AND. &
+          .NOT. u_pending .AND. .NOT. gce_pending) THEN
          ! nested IFs on purpose: a .AND. chain leaves the evaluation order
          ! unspecified. On non-Davidson runs the env array has size zero
          ! while the tightening test below indexes its first channel

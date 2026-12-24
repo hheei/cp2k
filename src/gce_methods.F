@@ -95,7 +95,9 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       IF (do_gce) THEN
-
+         IF (.NOT. ASSOCIATED(dft_control%pcc_control)) THEN
+            CPABORT("planar_averaged_v_hartree_3d with do_gce requires PLANAR_COUNTER_CHARGE.")
+         END IF
          ! a and b cell vectors are parallel to the surface, c vector is not.
          CALL get_planar_axes(dft_control%pcc_control%surf_normal, a, b, c)
 
