@@ -2796,6 +2796,26 @@ static int test_key_buffer_sizes(void) {
 #endif
 
 /*******************************************************************************
+ * \brief Verify FFTW pointer alignment class when SIMD alignment differs.
+ ******************************************************************************/
+#if defined(__FFTW3)
+static int check_fftw_ptr_alignment(const char *label, const char *kind,
+                                    double *raw, void *ptr, const int shift) {
+  if (fft_lib_backend_in_use() != FFT_LIB_FFTW) {
+    return 0;
+  }
+  const bool has_distinct_alignment =
+      (fftw_alignment_of(raw) != fftw_alignment_of(raw + 1));
+  if (has_distinct_alignment &&
+      ((fftw_alignment_of((double *)ptr) != 0) != (shift != 0))) {
+    printf("%s %s unexpected alignment shift=%d\n", label, kind, shift);
+    return 1;
+  }
+  return 0;
+}
+#endif
+
+/*******************************************************************************
  * \brief Test threaded 3D C2C, out-of-place R2C/C2R, and in-place R2C/C2R
  *        transforms at a given double-precision pointer alignment offset.
  * \param shift Element offset in doubles (0 = aligned, 1 = +8B misaligned).
@@ -2838,11 +2858,10 @@ static int run_3d_local_threaded_cases(const int shift) {
       double complex *c_in = (double complex *)(c_in_raw + shift);
       double complex *c_out = (double complex *)(c_out_raw + shift);
 #if defined(__FFTW3)
-      if ((fftw_alignment_of((double *)c_in) != 0) != (shift != 0) ||
-          (fftw_alignment_of((double *)c_out) != 0) != (shift != 0)) {
-        printf("%s C2C unexpected alignment shift=%d\n", label, shift);
-        errors++;
-      }
+      errors +=
+          check_fftw_ptr_alignment(label, "C2C in", c_in_raw, c_in, shift);
+      errors +=
+          check_fftw_ptr_alignment(label, "C2C out", c_out_raw, c_out, shift);
 #endif
 
       for (int batch = 0; batch < number_of_ffts; batch++) {
@@ -2917,11 +2936,10 @@ static int run_3d_local_threaded_cases(const int shift) {
       double *r_in = r_in_raw + shift;
       double complex *r_out = (double complex *)(r_out_raw + shift);
 #if defined(__FFTW3)
-      if ((fftw_alignment_of(r_in) != 0) != (shift != 0) ||
-          (fftw_alignment_of((double *)r_out) != 0) != (shift != 0)) {
-        printf("%s R2C unexpected alignment shift=%d\n", label, shift);
-        errors++;
-      }
+      errors +=
+          check_fftw_ptr_alignment(label, "R2C in", r_in_raw, r_in, shift);
+      errors +=
+          check_fftw_ptr_alignment(label, "R2C out", r_out_raw, r_out, shift);
 #endif
 
       for (int batch = 0; batch < number_of_ffts; batch++) {
@@ -2992,10 +3010,8 @@ static int run_3d_local_threaded_cases(const int shift) {
       double *ip_r = ip_raw + shift;
       double complex *ip_c = (double complex *)ip_r;
 #if defined(__FFTW3)
-      if ((fftw_alignment_of(ip_r) != 0) != (shift != 0)) {
-        printf("%s INPLACE R2C unexpected alignment shift=%d\n", label, shift);
-        errors++;
-      }
+      errors +=
+          check_fftw_ptr_alignment(label, "INPLACE R2C", ip_raw, ip_r, shift);
 #endif
 
       for (size_t i = 0; i < total_padded_r; i++) {
@@ -3083,6 +3099,130 @@ static int run_3d_local_threaded_cases(const int shift) {
       fft_free_double(ip_raw);
       fft_free_double(ip_ref);
     }
+  }
+  return errors;
+}
+
+/*******************************************************************************
+ * \brief Test +8B misaligned 1D and 2D C2C/R2C/C2R live-buffer preservation
+ *        and roundtrip accuracy.
+ ******************************************************************************/
+static int test_1d_2d_unaligned(void) {
+  int errors = 0;
+  const int n1 = 15, s2[2] = {6, 9}, batch = 5;
+  for (int dim = 1; dim <= 2; dim++) {
+    const int vol = (dim == 1) ? n1 : s2[0] * s2[1];
+    const int half = (dim == 1 ? n1 : s2[1]) / 2 + 1;
+    const int c_vol = (dim == 1) ? half : s2[0] * half;
+    const int nc = vol * batch, nrc = c_vol * batch;
+    const double tol = 1.0E-8 * (double)vol;
+    double *cin_raw = NULL, *cout_raw = NULL;
+    double complex *cin_ref = NULL, *cout_ref = NULL;
+    fft_allocate_double(2 * nc + 8, &cin_raw);
+    fft_allocate_double(2 * nc + 8, &cout_raw);
+    fft_allocate_complex(nc, &cin_ref);
+    fft_allocate_complex(nc, &cout_ref);
+    double complex *cin = (double complex *)(cin_raw + 1);
+    double complex *cout = (double complex *)(cout_raw + 1);
+#if defined(__FFTW3)
+    errors +=
+        check_fftw_ptr_alignment("UNALIGNED", "1D/2D C2C in", cin_raw, cin, 1);
+    errors += check_fftw_ptr_alignment("UNALIGNED", "1D/2D C2C out", cout_raw,
+                                       cout, 1);
+#endif
+    for (int i = 0; i < nc; i++) {
+      cin[i] = cexp(I * (0.11 * (double)(i + 1)));
+      cout[i] = (-1.5 + 0.07 * (double)(i % 19)) +
+                I * (0.75 - 0.05 * (double)(i % 17));
+      cin_ref[i] = cin[i];
+      cout_ref[i] = cout[i];
+    }
+    if (dim == 1) {
+      fft_register_1d_local(true, n1, batch, false, false, n1, n1, cin, cout);
+      fft_register_1d_local(false, n1, batch, false, false, n1, n1, cout, cin);
+    } else {
+      fft_register_2d_local(true, s2, batch, false, false, cin, cout);
+      fft_register_2d_local(false, s2, batch, false, false, cout, cin);
+    }
+    if (memcmp(cin, cin_ref, (size_t)nc * sizeof(double complex)) != 0 ||
+        memcmp(cout, cout_ref, (size_t)nc * sizeof(double complex)) != 0) {
+      printf("UNALIGNED LIVE %dD C2C register clobber\n", dim);
+      errors++;
+    }
+    if (dim == 1) {
+      fft_1d_local(true, n1, batch, false, false, n1, n1, cin, cout);
+      fft_1d_local(false, n1, batch, false, false, n1, n1, cout, cin);
+    } else {
+      fft_2d_local(true, s2, batch, false, false, cin, cout);
+      fft_2d_local(false, s2, batch, false, false, cout, cin);
+    }
+    for (int i = 0; i < nc; i++) {
+      const double err = cabs(cin[i] - (double)vol * cin_ref[i]);
+      if (!isfinite(err) || err > tol) {
+        printf("UNALIGNED %dD C2C roundtrip idx=%d err=%g\n", dim, i, err);
+        errors++;
+        break;
+      }
+    }
+    fft_free_double(cin_raw);
+    fft_free_double(cout_raw);
+    fft_free_complex(cin_ref);
+    fft_free_complex(cout_ref);
+
+    double *rin_raw = NULL, *rin_ref = NULL, *rout_raw = NULL;
+    double complex *rout_ref = NULL;
+    fft_allocate_double(nc + 8, &rin_raw);
+    fft_allocate_double(nc, &rin_ref);
+    fft_allocate_double(2 * nrc + 8, &rout_raw);
+    fft_allocate_complex(nrc, &rout_ref);
+    double *rin = rin_raw + 1;
+    double complex *rout = (double complex *)(rout_raw + 1);
+#if defined(__FFTW3)
+    errors +=
+        check_fftw_ptr_alignment("UNALIGNED", "1D/2D R2C in", rin_raw, rin, 1);
+    errors += check_fftw_ptr_alignment("UNALIGNED", "1D/2D R2C out", rout_raw,
+                                       rout, 1);
+#endif
+    for (int i = 0; i < nc; i++) {
+      rin[i] = sin(0.13 * (double)(i + 1)) + 0.25 * cos(0.07 * (double)(i + 3));
+      rin_ref[i] = rin[i];
+    }
+    for (int i = 0; i < nrc; i++) {
+      rout[i] = (2.25 - 0.09 * (double)(i % 23)) +
+                I * (-0.75 + 0.06 * (double)(i % 13));
+      rout_ref[i] = rout[i];
+    }
+    if (dim == 1) {
+      fft_register_1d_r2c_local(n1, batch, false, false, n1, half, rin, rout);
+      fft_register_1d_c2r_local(n1, batch, false, false, half, n1, rout, rin);
+    } else {
+      fft_register_2d_r2c_local(s2, batch, false, false, rin, rout);
+      fft_register_2d_c2r_local(s2, batch, false, false, rout, rin);
+    }
+    if (memcmp(rin, rin_ref, (size_t)nc * sizeof(double)) != 0 ||
+        memcmp(rout, rout_ref, (size_t)nrc * sizeof(double complex)) != 0) {
+      printf("UNALIGNED LIVE %dD R2C register clobber\n", dim);
+      errors++;
+    }
+    if (dim == 1) {
+      fft_1d_r2c_local(n1, batch, false, false, n1, half, rin, rout);
+      fft_1d_c2r_local(n1, batch, false, false, half, n1, rout, rin);
+    } else {
+      fft_2d_r2c_local(s2, batch, false, false, rin, rout);
+      fft_2d_c2r_local(s2, batch, false, false, rout, rin);
+    }
+    for (int i = 0; i < nc; i++) {
+      const double err = fabs(rin[i] - (double)vol * rin_ref[i]);
+      if (!isfinite(err) || err > tol) {
+        printf("UNALIGNED %dD R2C roundtrip idx=%d err=%g\n", dim, i, err);
+        errors++;
+        break;
+      }
+    }
+    fft_free_double(rin_raw);
+    fft_free_double(rin_ref);
+    fft_free_double(rout_raw);
+    fft_free_complex(rout_ref);
   }
   return errors;
 }
@@ -3193,6 +3333,7 @@ int fft_test_local() {
   errors += fft_test_2d_local_omp_r2c();
   errors += fft_test_3d_local_omp();
   errors += fft_test_3d_local_omp_r2c();
+  errors += test_1d_2d_unaligned();
   errors += fft_test_3d_local_threaded_r2c();
 
   clock_t end = clock();

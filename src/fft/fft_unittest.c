@@ -45,6 +45,29 @@ int run_unittests(const int backend, const int planning_mode,
 }
 
 /*******************************************************************************
+ * \brief Run ESTIMATE and MEASURE FFT unit-test passes for a backend.
+ ******************************************************************************/
+static int run_backend_unittests(const int backend, const double threshold) {
+  // First run tests with ESTIMATE mode, which is faster and should be
+  // sufficient to catch most errors
+  int errors = run_unittests(backend, FFT_ESTIMATE, true, threshold);
+
+  if (fft_lib_has_guru_interface()) {
+    errors += run_unittests(backend, FFT_ESTIMATE, false, threshold);
+  }
+
+  // Rerun the tests with MEASURE mode, which is slower but more accurate and
+  // should catch any remaining errors
+  errors += run_unittests(backend, FFT_MEASURE, true, threshold);
+
+  if (fft_lib_has_guru_interface()) {
+    errors += run_unittests(backend, FFT_MEASURE, false, threshold);
+  }
+
+  return errors;
+}
+
+/*******************************************************************************
  * \brief Entry point of the FFT unit-test program.
  * \param argc Number of command-line arguments.
  * \param argv Command-line arguments.
@@ -78,23 +101,13 @@ int main(int argc, char *argv[]) {
   }
   cp_mpi_barrier(cp_mpi_get_comm_world());
 
-  // First run tests with ESTIMATE mode, which is faster and should be
-  // sufficient to catch most errors
-  int errors = run_unittests(backend, FFT_ESTIMATE, true, threshold);
+  int errors = run_backend_unittests(backend, threshold);
 
-  if (fft_lib_has_guru_interface()) {
-
-    errors += run_unittests(backend, FFT_ESTIMATE, false, threshold);
+#if defined(__FFTW3)
+  if (backend != FFT_LIB_FFTW) {
+    errors += run_backend_unittests(FFT_LIB_FFTW, threshold);
   }
-
-  // Rerun the tests with MEASURE mode, which is slower but more accurate and
-  // should catch any remaining errors
-  errors += run_unittests(backend, FFT_MEASURE, true, threshold);
-
-  if (fft_lib_has_guru_interface()) {
-
-    errors += run_unittests(backend, FFT_MEASURE, false, threshold);
-  }
+#endif
 
   fft_finalize_lib(NULL, cp_mpi_get_comm_world());
   fft_finalize_timer();

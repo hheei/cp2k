@@ -161,15 +161,11 @@ static inline bool fft_ptrs_aligned(const void *in, const void *out,
 /*******************************************************************************
  * \brief Decide whether FFTW_ESTIMATE can plan directly on caller pointers.
  ******************************************************************************/
-static inline bool can_plan_with_caller_buffers(const fft_key_t key,
-                                                const void *grid_in,
+static inline bool can_plan_with_caller_buffers(const void *grid_in,
                                                 const void *grid_out,
                                                 const bool inplace) {
   return (fftw_planning_mode == FFTW_ESTIMATE) && (grid_in != NULL) &&
-         (grid_out != NULL) && ((grid_in == grid_out) == inplace) &&
-         (is_key_unaligned(key) ||
-          (fftw_alignment_of((double *)grid_in) == 0 &&
-           fftw_alignment_of((double *)grid_out) == 0));
+         (grid_out != NULL) && ((grid_in == grid_out) == inplace);
 }
 
 /*******************************************************************************
@@ -1209,7 +1205,7 @@ static fftw_plan *create_nd_plan(const fft_key_t key, double complex *grid_in,
                          (is_key_unaligned(key) ? FFTW_UNALIGNED : 0U);
   double complex *plan_in = NULL, *plan_out = NULL;
   const bool use_caller =
-      can_plan_with_caller_buffers(key, grid_in, grid_out, inplace);
+      can_plan_with_caller_buffers(grid_in, grid_out, inplace);
   if (use_caller) {
     plan_in = grid_in;
     plan_out = grid_out;
@@ -1272,7 +1268,7 @@ static fftw_plan *create_nd_plan_r2c(const fft_key_t key, void *grid_in,
   double *alloc1 = NULL;
   double complex *alloc2 = NULL;
   const bool use_caller =
-      can_plan_with_caller_buffers(key, grid_in, grid_out, inplace);
+      can_plan_with_caller_buffers(grid_in, grid_out, inplace);
   if (use_caller) {
     plan_in = grid_in;
     plan_out = grid_out;
@@ -1337,7 +1333,7 @@ static fftw_plan *create_guru_plan(const fft_key_t key, double complex *grid_in,
                          (is_key_unaligned(key) ? FFTW_UNALIGNED : 0U);
   double complex *plan_in = NULL, *plan_out = NULL;
   const bool use_caller =
-      can_plan_with_caller_buffers(key, grid_in, grid_out, inplace);
+      can_plan_with_caller_buffers(grid_in, grid_out, inplace);
   if (use_caller) {
     plan_in = grid_in;
     plan_out = grid_out;
@@ -1404,7 +1400,7 @@ static fftw_plan *create_guru_plan_r2c(const fft_key_t key, void *grid_in,
   double *alloc1 = NULL;
   double complex *alloc2 = NULL;
   const bool use_caller =
-      can_plan_with_caller_buffers(key, grid_in, grid_out, inplace);
+      can_plan_with_caller_buffers(grid_in, grid_out, inplace);
   if (use_caller) {
     plan_in = grid_in;
     plan_out = grid_out;
