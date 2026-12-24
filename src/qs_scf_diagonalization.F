@@ -308,13 +308,15 @@ CONTAINS
 !> \param scf_control ...
 !> \param scf_section ...
 !> \param diis_step ...
+!> \param step_shift energy by which the present occupied orbitals of each spin are lowered in the
+!>        eigenproblem; the eigenvalues contain this shift
 !> \par History
 !>      03.2006 created [Joost VandeVondele]
 ! **************************************************************************************************
 
    SUBROUTINE general_eigenproblem(scf_env, mos, matrix_ks, &
                                    matrix_s, scf_control, scf_section, &
-                                   diis_step)
+                                   diis_step, step_shift)
 
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
       TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
@@ -322,6 +324,7 @@ CONTAINS
       TYPE(scf_control_type), POINTER                    :: scf_control
       TYPE(section_vals_type), POINTER                   :: scf_section
       LOGICAL, INTENT(INOUT)                             :: diis_step
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN), OPTIONAL  :: step_shift
 
       INTEGER                                            :: backend, cdiis_cholesky_method, &
                                                             cdiis_ncall, ispin, nspin
@@ -414,12 +417,22 @@ CONTAINS
          END IF
          scf_env%scf_subspace_buffer%diis_weight = diis_weight
       ELSE
+         IF (PRESENT(step_shift)) THEN
+            ! DIIS has to combine the projectors with the coefficients of their Kohn-Sham matrices. A shift
+            ! of only the present orbitals after DIIS repels the density from every state that is not the
+            ! ground state. The DIIS error does not depend on the shift, because S*P*S commutes with P.
+            CALL copy_dbcsr_to_fm(matrix_s(1)%matrix, scf_env%scf_work2, scf_env%fm_copy_plan(0), check_plan=.TRUE.)
+            DO ispin = 1, nspin
+               CALL shift_candidate_real(scf_env%scf_work1(ispin), scf_env%scf_work2, mos(ispin), step_shift(ispin))
+            END DO
+         END IF
          IF (scf_env%iter_count > 1 .AND. .NOT. scf_env%skip_diis) THEN
             CALL qs_diis_b_step(scf_env%scf_diis_buffer, mos, scf_env%scf_work1, &
                                 scf_env%scf_work2, scf_env%iter_delta, diis_error, diis_step, &
                                 eps_diis, scf_control%nmixing, &
                                 s_matrix=matrix_s, &
-                                scf_section=scf_section)
+                                scf_section=scf_section, &
+                                scale_errors=PRESENT(step_shift))
          ELSE
             diis_step = .FALSE.
          END IF
@@ -438,7 +451,7 @@ CONTAINS
                         ((scf_control%density_guess == core_guess) .OR. &
                          (scf_env%iter_count > 1)))
 
-      IF (.NOT. use_adiis .AND. (scf_env%iter_count > 1) .AND. &
+      IF (.NOT. use_adiis .AND. .NOT. PRESENT(step_shift) .AND. (scf_env%iter_count > 1) .AND. &
           (scf_env%iter_delta < scf_control%diagonalization%eps_jacobi)) THEN
          use_jacobi = .TRUE.
       ELSE
@@ -479,7 +492,8 @@ CONTAINS
          END IF
       END IF
 
-      IF (scf_env%cholesky_method == cholesky_dbcsr .AND. .NOT. use_cdiis) THEN
+      ! The sparse solver reads the Kohn-Sham matrix itself and would miss a change of its dense copy.
+      IF (scf_env%cholesky_method == cholesky_dbcsr .AND. .NOT. (use_cdiis .OR. PRESENT(step_shift))) THEN
          ortho_dbcsr => scf_env%ortho_dbcsr
          DO ispin = 1, nspin
             effective_ks_dbcsr => matrix_ks(ispin)%matrix
