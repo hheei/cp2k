@@ -576,7 +576,12 @@ MODULE input_constants
                                                default_bfgs_method_id = 2, &
                                                default_cg_method_id = 3, &
                                                default_fire_method_id = 4, &
-                                               default_fire2_method_id = 5
+                                               default_fire2_method_id = 5, &
+                                               default_tric_method_id = 6
+
+   INTEGER, PARAMETER, PUBLIC               :: tric_coord_auto = 0, &
+                                               tric_coord_block = 1, &
+                                               tric_coord_global = 2
 
    INTEGER, PARAMETER, PUBLIC               :: bfgs_direct = 1, bfgs_inverse = 2
 

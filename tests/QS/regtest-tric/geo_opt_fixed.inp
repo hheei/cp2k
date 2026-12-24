@@ -1,0 +1,36 @@
+&GLOBAL
+  PRINT_LEVEL LOW
+  PROJECT geo_opt_fixed
+  RUN_TYPE GEO_OPT
+&END GLOBAL
+
+&MOTION
+  &CONSTRAINT
+    &FIXED_ATOMS
+      LIST 1 4 7
+    &END FIXED_ATOMS
+    &FIXED_ATOMS
+      COMPONENTS_TO_FIX Z
+      LIST 10
+    &END FIXED_ATOMS
+  &END CONSTRAINT
+  &GEO_OPT
+    MAX_DR 1.0E-4
+    MAX_FORCE 1.0E-6
+    MAX_ITER 40
+    OPTIMIZER TRIC
+    RMS_DR 1.0E-4
+    RMS_FORCE 1.0E-6
+    &TRIC
+      COORDINATE_MODE BLOCK
+      &CLUSTER
+        LIST 1..3
+        LIST 4..6
+        LIST 7..9
+        LIST 10..12
+      &END CLUSTER
+    &END TRIC
+  &END GEO_OPT
+&END MOTION
+
+@INCLUDE "water_triclinic.inc"

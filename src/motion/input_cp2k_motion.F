@@ -25,18 +25,18 @@ MODULE input_cp2k_motion
    USE input_constants,                 ONLY: &
         bfgs_direct, bfgs_inverse, debug_lbfgs, default_bfgs_method_id, default_cg_method_id, &
         default_dimer_method_id, default_fire2_method_id, default_fire_method_id, &
-        default_lbfgs_method_id, default_minimization_method_id, default_ts_method_id, &
-        dimer_init_molden, dimer_init_random, do_mc_gemc_npt, do_mc_gemc_nvt, do_mc_traditional, &
-        do_mc_virial, fmt_id_pdb, fmt_id_xyz, gaussian, helium_cell_shape_cube, &
-        helium_cell_shape_octahedron, helium_forces_average, helium_forces_last, &
-        helium_mdist_exponential, helium_mdist_gaussian, helium_mdist_linear, &
+        default_lbfgs_method_id, default_minimization_method_id, default_tric_method_id, &
+        default_ts_method_id, dimer_init_molden, dimer_init_random, do_mc_gemc_npt, &
+        do_mc_gemc_nvt, do_mc_traditional, do_mc_virial, fmt_id_pdb, fmt_id_xyz, gaussian, &
+        helium_cell_shape_cube, helium_cell_shape_octahedron, helium_forces_average, &
+        helium_forces_last, helium_mdist_exponential, helium_mdist_gaussian, helium_mdist_linear, &
         helium_mdist_quadratic, helium_mdist_singlev, helium_mdist_uniform, &
         helium_sampling_ceperley, helium_sampling_worm, helium_solute_intpot_mwater, &
         helium_solute_intpot_nnp, helium_solute_intpot_none, high_lbfgs, integrate_exact, &
         integrate_numeric, low_lbfgs, ls_2pnt, ls_fit, ls_gold, matrix_init_cholesky, &
         matrix_init_diagonal, medium_lbfgs, numerical, perm_cycle, perm_plain, propagator_bcmd, &
         propagator_cmd, propagator_pimd, propagator_rpmd, silent_lbfgs, transformation_normal, &
-        transformation_stage
+        transformation_stage, tric_coord_auto, tric_coord_block, tric_coord_global
    USE input_cp2k_constraints,          ONLY: create_constraint_section
    USE input_cp2k_fire,                 ONLY: create_fire_section
    USE input_cp2k_free_energy,          ONLY: create_fe_section
@@ -786,16 +786,18 @@ CONTAINS
       LOGICAL, INTENT(IN)                                :: just_optimizers, use_model_hessian, &
                                                             fire_optimizer
 
-      CHARACTER(LEN=128), PARAMETER :: optimizer_desc(5) = [CHARACTER(LEN=128) :: &
+      CHARACTER(LEN=128), PARAMETER :: optimizer_desc(6) = [CHARACTER(LEN=128) :: &
          "Most efficient minimizer, but only for small systems, as it relies on diagonalization of a full Hessian matrix."&
          , "Limited-memory BFGS, suitable for large systems.", &
          "Conjugate gradients with line search, also suitable for large systems.", &
          "Fast inertial relaxation engine using only forces.", &
-         "FIRE 2.0 with a half-step correction when the motion points uphill."]
+         "FIRE 2.0 with a half-step correction when the motion points uphill.", &
+         "Translation-Rotation Internal Coordinates optimizer."]
       CHARACTER(LEN=5), PARAMETER :: &
-         optimizers(5) = [CHARACTER(LEN=5) :: "BFGS", "LBFGS", "CG", "FIRE", "FIRE2"]
-      INTEGER, PARAMETER :: optimizer_ids(5) = [default_bfgs_method_id, default_lbfgs_method_id, &
-         default_cg_method_id, default_fire_method_id, default_fire2_method_id]
+         optimizers(6) = [CHARACTER(LEN=5) :: "BFGS", "LBFGS", "CG", "FIRE", "FIRE2", "TRIC"]
+      INTEGER, PARAMETER :: optimizer_ids(6) = [default_bfgs_method_id, default_lbfgs_method_id, &
+         default_cg_method_id, default_fire_method_id, default_fire2_method_id, &
+         default_tric_method_id]
 
       CHARACTER(LEN=64)                                  :: optimizer_usage
       INTEGER                                            :: nopt
@@ -824,7 +826,7 @@ CONTAINS
       optimizer_usage = "OPTIMIZER {BFGS|LBFGS|CG}"
       IF (fire_optimizer) THEN
          nopt = SIZE(optimizers)
-         optimizer_usage = "OPTIMIZER {BFGS|LBFGS|CG|FIRE|FIRE2}"
+         optimizer_usage = "OPTIMIZER {BFGS|LBFGS|CG|FIRE|FIRE2|TRIC}"
       END IF
       CALL keyword_create( &
          keyword, __LOCATION__, name="OPTIMIZER", &
@@ -959,6 +961,10 @@ CONTAINS
 
       IF (fire_optimizer) THEN
          CALL create_fire_section(subsection, band_opt=.FALSE., cell_opt=(label == "CELL_OPT"))
+         CALL section_add_subsection(section, subsection)
+         CALL section_release(subsection)
+
+         CALL create_tric_section(subsection)
          CALL section_add_subsection(section, subsection)
          CALL section_release(subsection)
       END IF
@@ -3096,5 +3102,160 @@ CONTAINS
 
       RETURN
    END SUBROUTINE create_helium_section
+
+! **************************************************************************************************
+!> \brief creates the TRIC section for native Translation-Rotation Internal Coordinates optimization
+!> \param section the section to be created
+! **************************************************************************************************
+   SUBROUTINE create_tric_section(section)
+      TYPE(section_type), POINTER                        :: section
+
+      TYPE(keyword_type), POINTER                        :: keyword
+      TYPE(section_type), POINTER                        :: subsection
+
+      NULLIFY (section, keyword, subsection)
+      CALL section_create(section, __LOCATION__, name="TRIC", &
+                          description="Parameters for the native Translation-Rotation Internal "// &
+                          "Coordinates (TRIC) optimizer. The L-BFGS history and the trust radius "// &
+                          "are not part of the restart file.", &
+                          n_keywords=12, n_subsections=2, repeats=.FALSE.)
+
+      CALL keyword_create(keyword, __LOCATION__, name="COORDINATE_MODE", &
+                          description="Selects the TRIC delocalized internal coordinate (DLC) mode.", &
+                          usage="COORDINATE_MODE (AUTO|BLOCK|GLOBAL)", &
+                          enum_c_vals=s2a("AUTO", "BLOCK", "GLOBAL"), &
+                          enum_desc=s2a("Automatically choose block or global DLC construction.", &
+                                        "Partition independent ownership components into DLC blocks.", &
+                                        "Build a single global DLC basis."), &
+                          enum_i_vals=[tric_coord_auto, tric_coord_block, tric_coord_global], &
+                          default_i_val=tric_coord_auto)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LBFGS_HISTORY", &
+                          description="Number of L-BFGS history pairs retained.", &
+                          usage="LBFGS_HISTORY {integer}", &
+                          default_i_val=10)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="TRUST_INITIAL", &
+                          description="Initial trust radius for the RMS displacement per atom.", &
+                          usage="TRUST_INITIAL {real}", unit_str="bohr", &
+                          default_r_val=cp_unit_to_cp2k(0.1_dp, "angstrom"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="TRUST_MIN", &
+                          description="Minimum trust radius.", &
+                          usage="TRUST_MIN {real}", unit_str="bohr", &
+                          default_r_val=cp_unit_to_cp2k(1.0E-5_dp, "angstrom"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="TRUST_MAX", &
+                          description="Maximum trust radius.", &
+                          usage="TRUST_MAX {real}", unit_str="bohr", &
+                          default_r_val=cp_unit_to_cp2k(1.0_dp, "angstrom"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="MAX_DISPLACEMENT", &
+                          description="Maximum Cartesian displacement of an atom per step.", &
+                          usage="MAX_DISPLACEMENT {real}", unit_str="bohr", &
+                          default_r_val=cp_unit_to_cp2k(0.35_dp, "angstrom"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="MAX_EVALUATIONS", &
+                          description="Maximum number of optimization energy/force evaluations "// &
+                          "including rejected trials (excludes any final re-evaluation used "// &
+                          "to keep force_env consistent with the returned geometry). Zero "// &
+                          "disables the separate cap.", &
+                          usage="MAX_EVALUATIONS {integer}", &
+                          default_i_val=0)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="MAX_CONSECUTIVE_REJECTS", &
+                          description="Maximum number of consecutive rejected trial geometries before stopping.", &
+                          usage="MAX_CONSECUTIVE_REJECTS {integer}", &
+                          default_i_val=5)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="BOND_SCALE", &
+                          description="Covalent radius scale factor for bond detection.", &
+                          usage="BOND_SCALE {real}", &
+                          default_r_val=1.15_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="ENERGY_TOLERANCE", &
+                          description="A step is never rejected if the energy changes by less than this "// &
+                          "value, which keeps numerical noise from stopping the final steps.", &
+                          usage="ENERGY_TOLERANCE {real}", unit_str="hartree", &
+                          default_r_val=1.0E-6_dp)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="CELL_STIFFNESS", &
+                          description="Stiffness modulus of the cell in the initial Hessian of a CELL_OPT.", &
+                          usage="CELL_STIFFNESS {real}", unit_str="au_p", &
+                          default_r_val=cp_unit_to_cp2k(148.0_dp, "kbar"))
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      ! Optional &CLUSTER subsection
+      CALL section_create(subsection, __LOCATION__, name="CLUSTER", &
+                          description="Defines the atomic groups that get translation-rotation coordinates, "// &
+                          "typically one group per molecule. Molecules are not grouped automatically: "// &
+                          "atoms outside of all groups get Cartesian coordinates, in addition to the "// &
+                          "bonds, angles, and dihedrals that are used for all atoms. "// &
+                          "Use either one or more LIST entries or a single IDS entry.", &
+                          n_keywords=2, n_subsections=0, repeats=.FALSE.)
+
+      CALL keyword_create(keyword, __LOCATION__, name="LIST", &
+                          description="1-based atom indices (ranges like 2..3 allowed) forming one TRIC cluster. "// &
+                          "Each occurrence is assigned a sequential group ID starting at 1.", &
+                          usage="LIST {integer} .. {integer}", &
+                          repeats=.TRUE., n_var=-1, type_of_var=integer_t)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="IDS", &
+                          description="Per-atom cluster IDs in CP2K atom order (length = natoms). "// &
+                          "0 marks ungrouped atoms; positive integers identify clusters.", &
+                          usage="IDS {integer} .. {integer}", &
+                          repeats=.FALSE., n_var=-1, type_of_var=integer_t)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
+      ! Optional repeatable &PAIR_CUTOFF subsection
+      CALL section_create(subsection, __LOCATION__, name="PAIR_CUTOFF", &
+                          description="Overrides the bond detection cutoff for an element pair.", &
+                          n_keywords=2, n_subsections=0, repeats=.TRUE.)
+
+      CALL keyword_create(keyword, __LOCATION__, name="ELEMENTS", &
+                          description="Two element symbols or atomic numbers specifying the pair.", &
+                          usage="ELEMENTS O H", &
+                          repeats=.FALSE., n_var=2, type_of_var=char_t)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="CUTOFF", &
+                          description="Pair bond cutoff distance.", &
+                          usage="CUTOFF {real}", unit_str="bohr", &
+                          repeats=.FALSE., type_of_var=real_t)
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
+   END SUBROUTINE create_tric_section
 
 END MODULE input_cp2k_motion
