@@ -12,6 +12,7 @@
 !> \author Fawzi Mohamed
 ! **************************************************************************************************
 MODULE cp_fm_basic_linalg
+   USE cp_blas_threads_api, ONLY: cp_blas_threads_raise, cp_blas_threads_restore
    USE cp_blacs_env, ONLY: cp_blacs_env_type
    USE cp_fm_struct, ONLY: cp_fm_struct_equivalent
    USE cp_fm_types, ONLY: &
@@ -131,7 +132,9 @@ CONTAINS
 #if defined(__parallel)
       ! Use LU decomposition
       desca(:) = matrix_lu%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pdgetrf(n, n, a, 1, 1, desca, ipivot, info)
+      CALL cp_blas_threads_restore()
       CALL cp_fm_get_diag(matrix_lu, diag)
       determinant = PRODUCT(diag)
       myprow = matrix_lu%matrix_struct%context%mepos(1)
@@ -414,7 +417,9 @@ CONTAINS
 #if defined(__parallel)
       MARK_USED(correct_sign)
       desca(:) = matrix_a%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pdgetrf(n, n, a, 1, 1, desca, ipivot, info)
+      CALL cp_blas_threads_restore()
 
       ALLOCATE (diag(n))
       diag(:) = 0.0_dp
@@ -530,8 +535,10 @@ CONTAINS
       descb(:) = matrix_b%matrix_struct%descriptor(:)
       descc(:) = matrix_c%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_raise()
       CALL pdgemm(transa, transb, m, n, k, alpha, a, i_a, j_a, desca, b, i_b, j_b, &
                   descb, beta, c, i_c, j_c, descc)
+      CALL cp_blas_threads_restore()
 
 #else
 
@@ -598,7 +605,9 @@ CONTAINS
       descb(:) = matrix_b%matrix_struct%descriptor(:)
       descc(:) = matrix_c%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_raise()
       CALL pdsymm(side, uplo, m, n, alpha, a(1, 1), 1, 1, desca, b(1, 1), 1, 1, descb, beta, c(1, 1), 1, 1, descc)
+      CALL cp_blas_threads_restore()
 
 #else
 
@@ -701,7 +710,9 @@ CONTAINS
       desca(:) = matrix_a%matrix_struct%descriptor(:)
       descc(:) = matrix_c%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_raise()
       CALL pdsyrk(uplo, trans, n, k, alpha, a(1, 1), ia, ja, desca, beta, c(1, 1), 1, 1, descc)
+      CALL cp_blas_threads_restore()
 #else
       lda = SIZE(a, 1)
       ldc = SIZE(c, 1)
@@ -1144,11 +1155,13 @@ CONTAINS
       IF (invert) THEN
 
 #if defined(__parallel)
+         CALL cp_blas_threads_raise()
          CALL pdtrsm(side_char, uplo, transa, unit_diag, m, n, al, &
                      triangular_matrix%local_data(1, 1), 1, 1, &
                      triangular_matrix%matrix_struct%descriptor, &
                      matrix_b%local_data(1, 1), 1, 1, &
                      matrix_b%matrix_struct%descriptor(1))
+         CALL cp_blas_threads_restore()
 #else
          CALL dtrsm(side_char, uplo, transa, unit_diag, m, n, al, &
                     triangular_matrix%local_data(1, 1), &
@@ -1159,11 +1172,13 @@ CONTAINS
       ELSE
 
 #if defined(__parallel)
+         CALL cp_blas_threads_raise()
          CALL pdtrmm(side_char, uplo, transa, unit_diag, m, n, al, &
                      triangular_matrix%local_data(1, 1), 1, 1, &
                      triangular_matrix%matrix_struct%descriptor, &
                      matrix_b%local_data(1, 1), 1, 1, &
                      matrix_b%matrix_struct%descriptor(1))
+         CALL cp_blas_threads_restore()
 #else
          CALL dtrmm(side_char, uplo, transa, unit_diag, m, n, al, &
                     triangular_matrix%local_data(1, 1), &
@@ -1512,7 +1527,9 @@ CONTAINS
          lwork = 3*n
          liwork = 3*n
          desca(:) = matrix_lu%matrix_struct%descriptor(:)
+         CALL cp_blas_threads_raise()
          CALL pdgetrf(n, n, a, 1, 1, desca, ipivot, info)
+         CALL cp_blas_threads_restore()
 
          IF (PRESENT(det_a) .OR. PRESENT(eigval)) THEN
 
@@ -1545,7 +1562,9 @@ CONTAINS
          alpha = 0.0_dp
          beta = 1.0_dp
          CALL cp_fm_set_all(matrix_inverse, alpha, beta)
+         CALL cp_blas_threads_raise()
          CALL pdgetrs('N', n, n, matrix_lu%local_data, 1, 1, desca, ipivot, matrix_inverse%local_data, 1, 1, desca, info)
+         CALL cp_blas_threads_restore()
       ELSE
          ! Use singular value decomposition
          CALL cp_fm_create(matrix=u, &
@@ -1568,8 +1587,10 @@ CONTAINS
          DEALLOCATE (work)
          ALLOCATE (work(lwork))
          ! SVD
+         CALL cp_blas_threads_raise()
          CALL pdgesvd('V', 'V', n, n, matrix_lu%local_data, 1, 1, desca, diag, u%local_data, &
                       1, 1, desca, vt%local_data, 1, 1, desca, work, lwork, info)
+         CALL cp_blas_threads_restore()
          ! info == n+1 implies homogeneity error when the number of procs is large
          ! this likely isnt a problem, but maybe we should handle it separately
          IF (info /= 0 .AND. info /= n + 1) &
@@ -1606,12 +1627,16 @@ CONTAINS
                            matrix_struct=matrix_a%matrix_struct, &
                            name="SINGULAR_VALUE_MATRIX")
          CALL cp_fm_set_all(inv_sigma_ut, alpha=0.0_dp)
+         CALL cp_blas_threads_raise()
          CALL pdgemm('N', 'T', n, n, n, 1.0_dp, sigma%local_data, 1, 1, desca, &
                      u%local_data, 1, 1, desca, 0.0_dp, inv_sigma_ut%local_data, 1, 1, desca)
+         CALL cp_blas_threads_restore()
          ! A^-1 = V * (Sigma^-1 * U^T)
          CALL cp_fm_set_all(matrix_inverse, alpha=0.0_dp)
+         CALL cp_blas_threads_raise()
          CALL pdgemm('T', 'N', n, n, n, 1.0_dp, vt%local_data, 1, 1, desca, &
                      inv_sigma_ut%local_data, 1, 1, desca, 0.0_dp, matrix_inverse%local_data, 1, 1, desca)
+         CALL cp_blas_threads_restore()
          ! Clean up
          DEALLOCATE (work)
          CALL cp_fm_release(u)
@@ -1671,7 +1696,9 @@ CONTAINS
 #if defined(__parallel)
       desca(:) = matrix_a%matrix_struct%descriptor(:)
 
+      CALL cp_blas_threads_raise()
       CALL pdtrtri(uplo, unit_diag, ncol_global, a(1, 1), 1, 1, desca, info)
+      CALL cp_blas_threads_restore()
 
 #else
       CALL dtrtri(uplo, unit_diag, ncol_global, a(1, 1), ncol_global, info)
@@ -1743,7 +1770,9 @@ CONTAINS
       lwork = INT(work(1))
       DEALLOCATE (work)
       ALLOCATE (work(lwork))
+      CALL cp_blas_threads_raise()
       CALL pdgeqrf(nrow, ncol, a, irow, icol, desca, tau, work, lwork, info)
+      CALL cp_blas_threads_restore()
 
 #else
       lwork = -1
@@ -1810,9 +1839,11 @@ CONTAINS
 #if defined(__parallel)
       desca(:) = matrix_a%matrix_struct%descriptor(:)
       descb(:) = general_a%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pdgetrf(n, n, a, 1, 1, desca, ipivot, info)
       CALL pdgetrs("N", n, nrhs, a, 1, 1, desca, ipivot, a_general, &
                    1, 1, descb, info)
+      CALL cp_blas_threads_restore()
 
 #else
       lda = SIZE(a, 1)
@@ -1956,8 +1987,10 @@ CONTAINS
       ! do LU decomposition
 #if defined(__parallel)
       desca = matrix%matrix_struct%descriptor
+      CALL cp_blas_threads_raise()
       CALL pdgetrf(nrows_global, nrows_global, &
                    mat, 1, 1, desca, ipivot, info)
+      CALL cp_blas_threads_restore()
 #else
       lda = SIZE(mat, 1)
       CALL dgetrf(nrows_global, nrows_global, &
@@ -1977,8 +2010,10 @@ CONTAINS
       liwork = INT(iwork(1))
       DEALLOCATE (iwork)
       ALLOCATE (iwork(liwork))
+      CALL cp_blas_threads_raise()
       CALL pdgetri(nrows_global, mat, 1, 1, desca, &
                    ipivot, work, lwork, iwork, liwork, info)
+      CALL cp_blas_threads_restore()
       DEALLOCATE (iwork)
 #else
       CALL dgetri(nrows_global, mat, lda, &
@@ -2169,7 +2204,9 @@ CONTAINS
       ipiv = 0
 
       ! Call SCALAPACK routine to get QR decomposition of CTs
+      CALL cp_blas_threads_raise()
       CALL pdgeqpf(nrow, ncol, a, first_row, first_col, descc, ipiv, tau, work, lwork, info)
+      CALL cp_blas_threads_restore()
 #else
       CPASSERT(first_row == 1 .AND. first_col == 1)
       lda = SIZE(a, 1)
@@ -2238,7 +2275,9 @@ CONTAINS
       ALLOCATE (work(lwork))
 
       ! Call SCALAPACK routine to get Q
+      CALL cp_blas_threads_raise()
       CALL pdorgqr(nrow, nrow, nrow, a, first_row, first_col, descc, tau, work, lwork, info)
+      CALL cp_blas_threads_restore()
 #else
       CPASSERT(first_row == 1 .AND. first_col == 1)
       lda = SIZE(a, 1)
@@ -2507,7 +2546,9 @@ CONTAINS
       a => fm_matrix%local_data
 #if defined(__parallel)
       desca(:) = fm_matrix%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pdpotrf(myuplo, n, a(1, 1), 1, 1, desca, info)
+      CALL cp_blas_threads_restore()
 #else
       CALL dpotrf(myuplo, n, a(1, 1), SIZE(a, 1), info)
 #endif
@@ -2540,7 +2581,9 @@ CONTAINS
       a => fm_matrix%local_data
 #if defined(__parallel)
       desca(:) = fm_matrix%matrix_struct%descriptor(:)
+      CALL cp_blas_threads_raise()
       CALL pdpotri(myuplo, n, a(1, 1), 1, 1, desca, info)
+      CALL cp_blas_threads_restore()
 #else
       CALL dpotri(myuplo, n, a(1, 1), SIZE(a, 1), info)
 #endif
