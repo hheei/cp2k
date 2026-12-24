@@ -18,7 +18,8 @@ MODULE xc_xwpbe
    USE input_section_types,             ONLY: section_vals_type,&
                                               section_vals_val_get
    USE kinds,                           ONLY: dp
-   USE mathconstants,                   ONLY: pi,&
+   USE mathconstants,                   ONLY: euler,&
+                                              pi,&
                                               rootpi
    USE xc_derivative_desc,              ONLY: deriv_norm_drho,&
                                               deriv_norm_drhoa,&
@@ -94,6 +95,10 @@ MODULE xc_xwpbe
                                r1 = 1.0_dp, f98 = 9.0_dp/8.0_dp, r15 = 15.0_dp, &
                                r3 = 3.0_dp, r4 = 4.0_dp, r16 = 16.0_dp, r8 = 8.0_dp, &
                                r6 = 6.0_dp, r2 = 2.0_dp
+
+   REAL(KIND=dp), PARAMETER :: k_f_pref = (3.0_dp*pi*pi)**(1.0_dp/3.0_dp), &
+                               gamma_s = 0.5_dp/k_f_pref, &
+                               c_eff = -f89*clda
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'xc_xwpbe'
 
@@ -261,8 +266,16 @@ CONTAINS
       INTEGER                                            :: ip
       REAL(dp)                                           :: gradient_before, gradient_increment, &
                                                             my_ndrho, my_rho, pullback
-      REAL(KIND=dp)                                      :: ss, ss2, sscale, t1, t2, t3, t4, t5, t6, &
-                                                            t7, t8, ww
+      REAL(KIND=dp)                                      :: inv_kf, rho13, ss, ss2, sscale, &
+                                                            sx0_eff, sx_eff, ww
+
+      IF (omega == 0.0_dp) THEN
+         sx0_eff = sx0 + sx
+         sx_eff = 0.0_dp
+      ELSE
+         sx0_eff = sx0
+         sx_eff = sx
+      END IF
 
 !$OMP     DO
 
@@ -272,55 +285,36 @@ CONTAINS
             gradient_before = e_ndrho(ip)
             my_ndrho = MAX(norm_drho(ip), 0.0_dp)
 
-            !Do some precalculation in order to catch the correct branch afterwards
+            ! Do some precalculation in order to catch the correct branch afterwards
             sscale = 1.0_dp
-            t1 = pi**2
-            t2 = t1*my_rho
-            t3 = t2**(0.1e1_dp/0.3e1_dp)
-            t4 = 0.1e1_dp/t3
-            t5 = omega*t4
-            ww = 0.6933612743506347048433524e0_dp*t5
-            t6 = my_ndrho*t4
-            t7 = 0.1e1_dp/my_rho
-            t8 = t7*sscale
-            ss = 0.3466806371753173524216762e0_dp*t6*t8
+            rho13 = my_rho**(1.0_dp/3.0_dp)
+            inv_kf = 1.0_dp/(k_f_pref*rho13)
+            ww = omega*inv_kf
+            ss = 0.5_dp*my_ndrho*inv_kf/my_rho
             IF (ss > scutoff) THEN
                ss2 = ss*ss
                sscale = (smax*ss2 - sconst)/(ss2*ss)
             END IF
 
-            IF (sx0 /= 0.0_dp) THEN
-               !original PBE hole
-               IF (ss*sscale > gcutoff) THEN
-                  CALL xwpbe_lda_calc_0(e_0(ip), e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, sscale, sx0, order)
-               ELSE
-                  CALL xwpbe_lda_calc_01(e_0(ip), e_rho(ip), e_ndrho(ip), my_rho, &
-                                         my_ndrho, sscale, sx0, order)
-               END IF
+            IF (sx0_eff /= 0.0_dp) THEN
+               ! Original PBE hole (omega = 0)
+               CALL xwpbe_lda_calc_omega0(e_0(ip), e_rho(ip), e_ndrho(ip), my_rho, &
+                                          rho13, ss, sscale, sx0_eff, order)
             END IF
 
-            IF (sx /= 0.0_dp) THEN
-               IF (omega == 0.0_dp) THEN
-                  IF (ss*sscale > gcutoff) THEN
-                     CALL xwpbe_lda_calc_0(e_0(ip), e_rho(ip), e_ndrho(ip), my_rho, &
-                                           my_ndrho, sscale, sx, order)
-                  ELSE
-                     CALL xwpbe_lda_calc_01(e_0(ip), e_rho(ip), e_ndrho(ip), my_rho, &
-                                            my_ndrho, sscale, sx, order)
-                  END IF
-               ELSE IF (ww < wcutoff .AND. ss*sscale > gcutoff) THEN
+            IF (sx_eff /= 0.0_dp) THEN
+               IF (ww < wcutoff .AND. ss*sscale > gcutoff) THEN
                   CALL xwpbe_lda_calc_1(e_0(ip), e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, omega, sscale, sx, order)
+                                        my_ndrho, omega, sscale, sx_eff, order)
                ELSE IF (ww < wcutoff .AND. ss*sscale <= gcutoff) THEN
                   CALL xwpbe_lda_calc_2(e_0(ip), e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, omega, sscale, sx, order)
+                                        my_ndrho, omega, sscale, sx_eff, order)
                ELSE IF (ww >= wcutoff .AND. ss*sscale > gcutoff) THEN
                   CALL xwpbe_lda_calc_3(e_0(ip), e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, omega, sscale, sx, order)
+                                        my_ndrho, omega, sscale, sx_eff, order)
                ELSE
                   CALL xwpbe_lda_calc_4(e_0(ip), e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, omega, sscale, sx, order)
+                                        my_ndrho, omega, sscale, sx_eff, order)
                END IF
             END IF
             IF (order >= 1 .AND. ss > scutoff) THEN
@@ -339,670 +333,121 @@ CONTAINS
    END SUBROUTINE xwpbe_lda_calc
 
 ! **************************************************************************************************
-!> \brief Evaluates the screened hole averaged PBE exchange functional for lda
+!> \brief Evaluates the unscreened (omega = 0) hole-averaged PBE exchange functional for LDA via
+!>        its exact 1D enhancement factor F(u), u = s * sscale.
 !> \param e_0 ...
 !> \param e_rho ...
 !> \param e_ndrho ...
-!> \param rho , ndrho: density and norm of the density gradient
-!> \param ndrho ...
-!> \param sscale scaling factor to enforce Lieb-Oxford bound
+!> \param rho electron density
+!> \param rho13 precomputed rho**(1/3)
+!> \param ss reduced density gradient s = |grad rho|/(2 k_F rho)
+!> \param sscale scaling factor to enforce Lieb-Oxford bound (held fixed during differentiation;
+!>        the outer caller applies the large-s pullback for s > scutoff)
 !> \param sx0 scaling factor
 !> \param order maximum degree of the derivative that should be evaluated
 !> \par History
 !>      05.2007 created [Manuel Guidon]
+!>      12.2026 reduced analytically to 1D enhancement factor F(u)
 !> \author Manuel Guidon
 !> \note
-!>      This routine evaluates the exact functional for omega=0.
+!>      For u > gcutoff, the functional is evaluated algebraically via F(u) and F'(u) using
+!>      ERFC_SCALED and the exact cancellation -Q'/Q + X'/X = 0.
+!>      For u <= gcutoff (Q <= 9.13e-7), L(Q) = exp(Q)*E1(Q) + ln(Q) is evaluated by its
+!>      3rd-order series around Q = 0 (truncation error < 1e-24), avoiding 1/Q cancellation
+!>      and handling u = 0 without division by zero.
 ! **************************************************************************************************
-   SUBROUTINE xwpbe_lda_calc_0(e_0, e_rho, e_ndrho, rho, ndrho, sscale, sx0, order)
+   SUBROUTINE xwpbe_lda_calc_omega0(e_0, e_rho, e_ndrho, rho, rho13, ss, sscale, sx0, order)
       REAL(KIND=dp), INTENT(INOUT)                       :: e_0, e_rho, e_ndrho
-      REAL(KIND=dp), INTENT(IN)                          :: rho, ndrho, sscale, sx0
+      REAL(KIND=dp), INTENT(IN)                          :: rho, rho13, ss, sscale, sx0
       INTEGER, INTENT(IN)                                :: order
 
-      REAL(KIND=dp) :: dQndrho, dQrho, Q, t1, t10, t100, t103, t105, t106, t109, t11, t110, t111, &
-                       t112, t114, t116, t117, t118, t119, t12, t120, t121, t122, t123, t125, t126, t127, t13, &
-                       t130, t134, t135, t136, t138, t139, t14, t142, t143, t145, t146, t147, t148, t149, t15, &
-                       t150, t152, t156, t158, t159, t16, t160, t163, t164, t165, t166, t169, t170, t172, t173, &
-                       t174, t175, t176, t18, t180, t183, t184, t185, t187, t188, t19, t190, t191, t192, t193, &
-                       t199, t2, t20, t200, t201, t202, t203, t207, t209, t21, t215, t218, t219, t22, t220, &
-                       t222, t223, t224, t225, t227, t228, t231, t233, t236, t237, t24
-      REAL(KIND=dp) :: t240, t241, t242, t245, t246, t247, t249, t25, t250, t253, t254, t258, t26, &
-                       t261, t262, t263, t265, t266, t269, t272, t274, t275, t278, t28, t281, t282, t284, t285, &
-                       t287, t288, t29, t290, t291, t294, t297, t3, t300, t301, t303, t304, t306, t307, t31, &
-                       t314, t32, t321, t323, t326, t327, t33, t330, t334, t335, t336, t337, t338, t339, t34, &
-                       t340, t342, t343, t344, t345, t347, t355, t356, t357, t358, t359, t36, t361, t362, t363, &
-                       t367, t368, t37, t372, t374, t376, t377, t381, t383, t384, t387, t388, t39, t390, t391, &
-                       t394, t397, t398, t4, t40, t400, t401, t402, t404, t405, t406
-      REAL(KIND=dp) :: t408, t409, t410, t411, t412, t413, t414, t415, t416, t417, t418, t42, &
-                       t423, t425, t426, t429, t430, t432, t433, t435, t44, t440, t443, t444, t446, t447, t449, &
-                       t46, t463, t465, t47, t471, t472, t475, t476, t478, t479, t480, t484, t485, t489, t491, &
-                       t495, t497, t5, t500, t501, t504, t505, t507, t508, t510, t511, t513, t514, t515, t52, &
-                       t520, t53, t54, t56, t58, t59, t6, t61, t63, t65, t66, t67, t68, t69, t7, t70, t71, t72, &
-                       t73, t74, t76, t77, t78, t79, t8, t80, t81, t83, t84, t86, t88, t89, t9, t91, t92, t93, &
-                       t94, t95, t97, t98
+      REAL(KIND=dp), PARAMETER :: four_rootpi_5 = 0.8_dp*rootpi, inv_q_pref = A/f94, &
+                                  q_pref = f94/A, sqrt_A = SQRT(A), t_pref = 1.5_dp/sqrt_A, &
+                                  two_over_rootpi = 2.0_dp/rootpi
 
-      t1 = ndrho**2
-      t2 = a1*t1
-      t3 = r2**2
-      t4 = 0.1e1_dp/t3
-      t5 = t2*t4
-      t6 = pi**2
-      t7 = r3*t6
-      t8 = t7*rho
-      t9 = t8**(0.1e1_dp/0.3e1_dp)
-      t10 = t9**2
-      t11 = 0.1e1_dp/t10
-      t12 = rho**2
-      t13 = 0.1e1_dp/t12
-      t14 = t11*t13
-      t15 = sscale**2
-      t16 = t14*t15
-      t18 = t1**2
-      t19 = a2*t18
-      t20 = t3**2
-      t21 = 0.1e1_dp/t20
-      t22 = t19*t21
-      t24 = 0.1e1_dp/t9/t8
-      t25 = t12**2
-      t26 = 0.1e1_dp/t25
-      t28 = t15**2
-      t29 = t24*t26*t28
-      t31 = t5*t16 + t22*t29
-      t32 = f94*t31
-      t33 = a3*t18
-      t34 = t33*t21
-      t36 = t18*ndrho
-      t37 = a4*t36
-      t39 = 0.1e1_dp/t20/r2
-      t40 = t37*t39
-      t42 = 0.1e1_dp/t10/t8
-      t44 = 0.1e1_dp/t25/rho
-      t46 = t28*sscale
-      t47 = t42*t44*t46
-      t52 = 0.1e1_dp/t20/t3
-      t53 = a5*t18*t1*t52
-      t54 = r3**2
-      t56 = t6**2
-      t58 = 0.1e1_dp/t54/t56
-      t59 = t25**2
-      t61 = t28*t15
-      t63 = t58/t59*t61
-      t65 = r1 + t34*t29 + t40*t47 + t53*t63
-      t66 = 0.1e1_dp/t65
-      t67 = t66*t1
-      t68 = t32*t67
-      t69 = t4*t11
-      t70 = t13*t15
-      t71 = 0.1e1_dp/A
-      t72 = t70*t71
-      t73 = t69*t72
-      Q = t68*t73
-      t74 = rho**(0.1e1_dp/0.3e1_dp)
-      t76 = t74*rho*f89
-      t77 = B*f12
-      t78 = t1*t4
-      t79 = t78*t11
-      t80 = t31*t66
-      t81 = t70*t80
-      t83 = t79*t81 + DD
-      t84 = 0.1e1_dp/t83
-      t86 = F2*t31
-      t88 = F1 + t86*t66
-      t89 = t70*t88
-      t91 = t79*t89 + r1
-      t92 = f12*t91
-      t93 = t83**2
-      t94 = 0.1e1_dp/t93
-      t95 = C*t94
-      t97 = f34*pi
-      t98 = rootpi
-      t100 = r6*C
-      t103 = r4*B
-      t105 = r8*A
-      t106 = t93*t83
-      t109 = t98*(r15*E + t100*t91*t83 + t103*t93 + t105*t106)
-      t110 = 0.1e1_dp/r16
-      t111 = SQRT(t83)
-      t112 = t111*t106
-      t114 = t110/t112
-      t116 = SQRT(A)
-      t117 = EXP(Q)
-      t118 = t116*t117
-      t119 = f32*ndrho
-      t120 = 0.1e1_dp/r2
-      t121 = t119*t120
-      t122 = 0.1e1_dp/t9
-      t123 = 0.1e1_dp/rho
-      t125 = t80*t71
-      t126 = SQRT(t125)
-      t127 = sscale*t126
-      t130 = erfc(t121*t122*t123*t127)
-      t134 = 0.1e1_dp/f1516
-      t135 = (t97 + t109*t114 - t97*t118*t130)*t134
-      t136 = 0.1e1_dp/t98
-      t138 = 0.1e1_dp/E
-      t139 = t136*t112*t138
-      t142 = (-t135*t139 + r1)*E
-      t143 = 0.1e1_dp/t106
-      t145 = f12*A
-      t146 = exei(Q, t117)
-      t147 = t78*t14
-      t148 = t15*t31
-      t149 = t66*t84
-      t150 = t148*t149
-      t152 = LOG(t147*t150)
-      t156 = (t77*t84 + t92*t95 + t142*t143 + t145*(t146 + t152)) &
-             *Clda
-      e_0 = e_0 + (-t76*t156)*sx0
+      REAL(KIND=dp) :: bc, bc_d, bc_p, df_du, dh, dh_p, ec, ec_p, f_val, g_q, h, h_p, inv_dh, &
+                       l_q, ln_q, log_term, m, one_m_sqa_y, pref, q, q_p, q_term, r, r2_m, r2_xp, &
+                       sqrt_h, sqrt_m, t, t_p, u, w, w2, x, x_p, y, y_p
+
+      u = ss*sscale
+      w = u*u
+      w2 = w*w
+      dh = 1.0_dp + w2*(a3 + u*a4 + w*a5)
+      inv_dh = 1.0_dp/dh
+      h = (a1 + a2*w)*inv_dh
+      x = w2*h
+      q = q_pref*x
+      m = DD + x
+      r = 1.0_dp/m
+      r2_m = r*r
+      bc = 1.0_dp + F1*w + F2*x
+
       IF (order >= 1) THEN
-         t158 = t4*t42
-         t159 = t2*t158
-         t160 = t70*t7
-         t163 = t12*rho
-         t164 = 0.1e1_dp/t163
-         t165 = t11*t164
-         t166 = t165*t15
-         t169 = t54*t56
-         t170 = t169*t12
-         t172 = 0.1e1_dp/t9/t170
-         t173 = t21*t172
-         t174 = t19*t173
-         t175 = t26*t28
-         t176 = t175*t7
-         t180 = t24*t44*t28
-         t183 = -0.2e1_dp/0.3e1_dp*t159*t160 - (2._dp*t5*t166) - 0.4e1_dp/ &
-                0.3e1_dp*t174*t176 - (4._dp*t22*t180)
-         t184 = f94*t183
-         t185 = t184*t67
-         t187 = t65**2
-         t188 = 0.1e1_dp/t187
-         t190 = t188*t1*t4
-         t191 = t32*t190
-         t192 = t15*t71
-         t193 = t33*t173
-         t199 = 0.1e1_dp/t10/t170
-         t200 = t39*t199
-         t201 = t37*t200
-         t202 = t44*t46
-         t203 = t202*t7
-         t207 = 0.1e1_dp/t25/t12
-         t209 = t42*t207*t46
-         t215 = t58/t59/rho*t61
-         t218 = -0.4e1_dp/0.3e1_dp*t193*t176 - (4._dp*t34*t180) - 0.5e1_dp &
-                /0.3e1_dp*t201*t203 - (5._dp*t40*t209) - (8._dp*t53*t215)
-         t219 = t192*t218
-         t220 = t14*t219
-         t222 = t67*t4
-         t223 = t32*t222
-         t224 = t42*t13
-         t225 = t224*t15
-         t227 = t71*r3*t6
-         t228 = t225*t227
-         t231 = t164*t15
-         t233 = t69*t231*t71
-         dQrho = t185*t73 - t191*t220 - 0.2e1_dp/0.3e1_dp*t223*t228 - (2._dp &
-                                                                       *t68*t233)
-         t236 = a1*ndrho
-         t237 = t236*t4
-         t240 = t1*ndrho
-         t241 = a2*t240
-         t242 = t241*t21
-         t245 = 2._dp*t237*t16 + 4._dp*t242*t29
-         t246 = f94*t245
-         t247 = t246*t67
-         t249 = a3*t240
-         t250 = t249*t21
-         t253 = a4*t18
-         t254 = t253*t39
-         t258 = a5*t36*t52
-         t261 = 4._dp*t250*t29 + 5._dp*t254*t47 + 6._dp*t258*t63
-         t262 = t192*t261
-         t263 = t14*t262
-         t265 = t66*ndrho
-         t266 = t32*t265
-         dQndrho = t247*t73 - t191*t263 + 2._dp*t266*t73
-         t269 = t74*f89
-         t272 = t78*t224
-         t274 = t66*r3*t6
-         t275 = t148*t274
-         t278 = t231*t80
-         t281 = t183*t66
-         t282 = t70*t281
-         t284 = t188*t218
-         t285 = t148*t284
-         t287 = -0.2e1_dp/0.3e1_dp*t272*t275 - (2._dp*t79*t278) + (t79 &
-                                                                   *t282) - t147*t285
-         t288 = t94*t287
-         t290 = t15*t88
-         t291 = t290*t7
-         t294 = t231*t88
-         t297 = F2*t183
-         t300 = t297*t66 - t86*t284
-         t301 = t70*t300
-         t303 = -0.2e1_dp/0.3e1_dp*t272*t291 - (2._dp*t79*t294) + (t79 &
-                                                                   *t301)
-         t304 = f12*t303
-         t306 = C*t143
-         t307 = t306*t287
-         t314 = t83*t287
-         t321 = t98*(t100*t303*t83 + t100*t91*t287 + 2._dp*t103*t314 &
-                     + 3._dp*t105*t93*t287)
-         t323 = t93**2
-         t326 = t110/t111/t323
-         t327 = t326*t287
-         t330 = t97*t116
-         t334 = rootpi
-         t335 = 0.1e1_dp/t334
-         t336 = t117*t335
-         t337 = f32**2
-         t338 = t337*t1
-         t339 = t338*t69
-         t340 = t70*t125
-         t342 = 1.0_dp/t117
-         t343 = t120*t24
-         t344 = t119*t343
-         t345 = t123*sscale
-         t347 = t126*r3*t6
-         t355 = t119*t120*t122
-         t356 = 0.1e1_dp/t126
-         t357 = t281*t71
-         t358 = t31*t188
-         t359 = t71*t218
-         t361 = t357 - t358*t359
-         t362 = t356*t361
-         t363 = t345*t362
-         t367 = t342*(-t344*t345*t347/0.3e1_dp - t121*t122*t13*t127 &
-                      + t355*t363/0.2e1_dp)
-         t368 = t336*t367
-         t372 = (t321*t114 - 0.7e1_dp/0.2e1_dp*t109*t327 - (t330*dQrho &
-                                                            *t117*t130) + (2._dp*t330*t368))*t134
-         t374 = t135*t136
-         t376 = t111*t93*t138
-         t377 = t376*t287
-         t381 = (-t372*t139 - 0.7e1_dp/0.2e1_dp*t374*t377)*E
-         t383 = 0.1e1_dp/t323
-         t384 = t383*t287
-         t387 = dexeirho(Q, dQrho, t146)
-         t388 = t78*t225
-         t390 = t84*r3*t6
-         t391 = t80*t390
-         t394 = t78*t165
-         t397 = t15*t183
-         t398 = t397*t149
-         t400 = t188*t84
-         t401 = t400*t218
-         t402 = t148*t401
-         t404 = t66*t94
-         t405 = t404*t287
-         t406 = t148*t405
-         t408 = -0.2e1_dp/0.3e1_dp*t388*t391 - (2._dp*t394*t150) + t147 &
-                *t398 - t147*t402 - t147*t406
-         t409 = 0.1e1_dp/t1
-         t410 = t408*t409
-         t411 = t3*t10
-         t412 = t410*t411
-         t413 = 0.1e1_dp/t15
-         t414 = t12*t413
-         t415 = 0.1e1_dp/t31
-         t416 = t415*t65
-         t417 = t416*t83
-         t418 = t414*t417
-         t423 = (-t77*t288 + t304*t95 - 2._dp*t92*t307 + t381*t143 - 3._dp &
-                 *t142*t384 + t145*(t387 + t412*t418))*Clda
-         e_rho = e_rho + (-0.4e1_dp/0.3e1_dp*t269*t156 - t76*t423)*sx0
-         t425 = ndrho*t4
-         t426 = t425*t11
-         t429 = t245*t66
-         t430 = t70*t429
-         t432 = t188*t261
-         t433 = t148*t432
-         t435 = 2._dp*t426*t81 + t79*t430 - t147*t433
-         t440 = F2*t245
-         t443 = t440*t66 - t86*t432
-         t444 = t70*t443
-         t446 = 2._dp*t426*t89 + t79*t444
-         t447 = f12*t446
-         t449 = t306*t435
-         t463 = t98*(t100*t446*t83 + t100*t91*t435 + 2._dp*t103*t83 &
-                     *t435 + 3._dp*t105*t93*t435)
-         t465 = t326*t435
-         t471 = f32*t120
-         t472 = t471*t122
-         t475 = t429*t71
-         t476 = t71*t261
-         t478 = t475 - t358*t476
-         t479 = t356*t478
-         t480 = t345*t479
-         t484 = t342*(t472*t345*t126 + t355*t480/0.2e1_dp)
-         t485 = t336*t484
-         t489 = (t463*t114 - 0.7e1_dp/0.2e1_dp*t109*t465 - (t330*dQndrho &
-                                                            *t117*t130) + (2._dp*t330*t485))*t134
-         t491 = t376*t435
-         t495 = (-t489*t139 - 0.7e1_dp/0.2e1_dp*t374*t491)*E
-         t497 = t383*t435
-         t500 = dexeindrho(Q, dQndrho, t146)
-         t501 = t425*t14
-         t504 = t15*t245
-         t505 = t504*t149
-         t507 = t400*t261
-         t508 = t148*t507
-         t510 = t404*t435
-         t511 = t148*t510
-         t513 = 2._dp*t501*t150 + t147*t505 - t147*t508 - t147*t511
-         t514 = t513*t409
-         t515 = t514*t411
-         t520 = (-t77*t94*t435 + t447*t95 - 2._dp*t92*t449 + t495*t143 &
-                 - 3._dp*t142*t497 + t145*(t500 + t515*t418))*Clda
-         e_ndrho = e_ndrho + (-t76*t520)*sx0
+         dh_p = u*w*(4.0_dp*a3 + 5.0_dp*a4*u + 6.0_dp*a5*w)
+         h_p = (2.0_dp*a2*u - h*dh_p)*inv_dh
+         x_p = 4.0_dp*u*w*h + w2*h_p
+         q_p = q_pref*x_p
+         bc_p = 2.0_dp*F1*u + F2*x_p
+         r2_xp = r2_m*x_p
+         bc_d = r2_m*(bc_p - 2.0_dp*bc*r*x_p)
       END IF
 
-   END SUBROUTINE xwpbe_lda_calc_0
-
-! **************************************************************************************************
-!> \brief Evaluates the screened hole averaged PBE exchange functional for lda
-!> \param e_0 ...
-!> \param e_rho ...
-!> \param e_ndrho ...
-!> \param rho , ndrho: density and norm of the density gradient
-!> \param ndrho ...
-!> \param sscale scaling factor to enforce Lieb-Oxford bound
-!> \param sx0 scaling factor
-!> \param order maximum degree of the derivative that should be evaluated
-!> \par History
-!>      05.2007 created [Manuel Guidon]
-!> \author Manuel Guidon
-!> \note
-!>      This routine evaluates the functional for omega=0 using a taylor
-!>      expansion for the parameter G.
-! **************************************************************************************************
-   SUBROUTINE xwpbe_lda_calc_01(e_0, e_rho, e_ndrho, rho, ndrho, sscale, sx0, order)
-      REAL(KIND=dp), INTENT(INOUT)                       :: e_0, e_rho, e_ndrho
-      REAL(KIND=dp), INTENT(IN)                          :: rho, ndrho, sscale, sx0
-      INTEGER, INTENT(IN)                                :: order
-
-      REAL(KIND=dp) :: dQndrho, dQrho, Q, t1, t10, t100, t101, t103, t104, t107, t109, t11, t111, &
-                       t112, t113, t114, t115, t116, t118, t12, t122, t124, t125, t126, t129, t13, t130, t131, &
-                       t132, t135, t136, t139, t14, t140, t141, t142, t146, t149, t15, t150, t151, t153, t154, &
-                       t156, t157, t158, t159, t16, t165, t166, t167, t168, t169, t173, t175, t18, t181, t184, &
-                       t185, t186, t188, t189, t19, t190, t191, t193, t194, t197, t199, t2, t20, t202, t203, &
-                       t206, t207, t208, t21, t211, t212, t213, t215, t216, t219, t22, t220, t224, t227, t228, &
-                       t229, t231, t232, t235, t238, t24, t240, t241, t244, t247, t248
-      REAL(KIND=dp) :: t25, t250, t251, t253, t254, t256, t257, t26, t260, t263, t266, t267, t270, &
-                       t272, t273, t276, t277, t28, t280, t283, t288, t29, t293, t294, t297, t299, t3, t300, &
-                       t301, t304, t305, t307, t308, t31, t311, t314, t315, t317, t318, t319, t32, t321, t322, &
-                       t323, t325, t326, t327, t328, t329, t33, t330, t331, t332, t333, t334, t335, t34, t340, &
-                       t342, t343, t346, t347, t349, t350, t352, t357, t36, t360, t361, t364, t366, t37, t371, &
-                       t372, t375, t376, t379, t380, t383, t385, t388, t389, t39, t392, t393, t395, t396, t398, &
-                       t399, t4, t40, t401, t402, t403, t408, t42, t44, t46, t47, t5
-      REAL(KIND=dp) :: t52, t53, t54, t56, t58, t59, t6, t61, t63, t65, t66, t67, t68, t69, t7, &
-                       t70, t71, t72, t73, t74, t76, t77, t78, t79, t8, t80, t81, t83, t84, t86, t88, t89, t9, &
-                       t92, t93, t94, t95, t97, t98
-
-      IF (ndrho == 0.0_dp) THEN
-         ! The cancelling exp(Q)*E1(Q)+log(Q) terms tend to -Euler's constant.
-         t1 = -f89*clda*(B/(2.0_dp*DD) + C/(2.0_dp*DD**2) + E/DD**3 + &
-                         0.5_dp*A*(-0.577215664901532860606512_dp + LOG(A/(f94*DD))))
-         e_0 = e_0 + sx0*t1*rho**(4.0_dp/3.0_dp)
-         IF (order >= 1) e_rho = e_rho + sx0*(4.0_dp/3.0_dp)*t1*rho**(1.0_dp/3.0_dp)
-         RETURN
+      IF (u > gcutoff) THEN
+         sqrt_m = SQRT(m)
+         sqrt_h = SQRT(h)
+         t = t_pref*w*sqrt_h
+         y = ERFC_SCALED(t)
+         g_q = exei(q)
+         one_m_sqa_y = 1.0_dp - sqrt_A*y
+         f_val = r*((7.0_dp/30.0_dp)*B + (0.1_dp*C)*bc*r) - (8.0_dp/15.0_dp)*A &
+                 - four_rootpi_5*sqrt_m*one_m_sqa_y
+         log_term = g_q + LOG(x*r)
+         IF (order >= 1) THEN
+            t_p = t_pref*(2.0_dp*u*sqrt_h + 0.5_dp*w*h_p/sqrt_h)
+            y_p = (2.0_dp*t*y - two_over_rootpi)*t_p
+            df_du = -(7.0_dp/30.0_dp)*B*r2_xp + (0.1_dp*C)*bc_d &
+                    - four_rootpi_5*(0.5_dp*x_p*(r*sqrt_m)*one_m_sqa_y - sqrt_m*sqrt_A*y_p)
+            q_term = q_p*g_q
+         END IF
+      ELSE
+         ec = 1.0_dp + w*(g1 + w*(g2 + w*g3))
+         IF (q > 0.0_dp) THEN
+            ln_q = LOG(q)
+            l_q = -euler + q*((1.0_dp - euler - ln_q) &
+                              + q*((0.75_dp - 0.5_dp*euler - 0.5_dp*ln_q) &
+                                   + q*(11.0_dp/36.0_dp - euler/6.0_dp - ln_q/6.0_dp)))
+         ELSE
+            ln_q = 0.0_dp
+            l_q = -euler
+         END IF
+         f_val = 0.5_dp*B*r + 0.5_dp*C*bc*r2_m + E*ec*(r2_m*r)
+         log_term = l_q + LOG(inv_q_pref*r)
+         IF (order >= 1) THEN
+            ec_p = 2.0_dp*u*(g1 + w*(2.0_dp*g2 + 3.0_dp*w*g3))
+            df_du = -0.5_dp*B*r2_xp + 0.5_dp*C*bc_d &
+                    + E*(r2_m*r)*(ec_p - 3.0_dp*ec*r*x_p)
+            IF (q > 0.0_dp) THEN
+               q_term = q_p*(l_q - ln_q)
+            ELSE
+               q_term = 0.0_dp
+            END IF
+         END IF
       END IF
 
-      t1 = ndrho**2
-      t2 = a1*t1
-      t3 = r2**2
-      t4 = 0.1e1_dp/t3
-      t5 = t2*t4
-      t6 = pi**2
-      t7 = r3*t6
-      t8 = t7*rho
-      t9 = t8**(0.1e1_dp/0.3e1_dp)
-      t10 = t9**2
-      t11 = 0.1e1_dp/t10
-      t12 = rho**2
-      t13 = 0.1e1_dp/t12
-      t14 = t11*t13
-      t15 = sscale**2
-      t16 = t14*t15
-      t18 = t1**2
-      t19 = a2*t18
-      t20 = t3**2
-      t21 = 0.1e1_dp/t20
-      t22 = t19*t21
-      t24 = 0.1e1_dp/t9/t8
-      t25 = t12**2
-      t26 = 0.1e1_dp/t25
-      t28 = t15**2
-      t29 = t24*t26*t28
-      t31 = t5*t16 + t22*t29
-      t32 = f94*t31
-      t33 = a3*t18
-      t34 = t33*t21
-      t36 = t18*ndrho
-      t37 = a4*t36
-      t39 = 0.1e1_dp/t20/r2
-      t40 = t37*t39
-      t42 = 0.1e1_dp/t10/t8
-      t44 = 0.1e1_dp/t25/rho
-      t46 = t28*sscale
-      t47 = t42*t44*t46
-      t52 = 0.1e1_dp/t20/t3
-      t53 = a5*t18*t1*t52
-      t54 = r3**2
-      t56 = t6**2
-      t58 = 0.1e1_dp/t54/t56
-      t59 = t25**2
-      t61 = t28*t15
-      t63 = t58/t59*t61
-      t65 = r1 + t34*t29 + t40*t47 + t53*t63
-      t66 = 0.1e1_dp/t65
-      t67 = t66*t1
-      t68 = t32*t67
-      t69 = t4*t11
-      t70 = t13*t15
-      t71 = 0.1e1_dp/A
-      t72 = t70*t71
-      t73 = t69*t72
-      Q = t68*t73
-      t74 = rho**(0.1e1_dp/0.3e1_dp)
-      t76 = t74*rho*f89
-      t77 = B*f12
-      t78 = t1*t4
-      t79 = t78*t11
-      t80 = t31*t66
-      t81 = t70*t80
-      t83 = t79*t81 + DD
-      t84 = 0.1e1_dp/t83
-      t86 = F2*t31
-      t88 = F1 + t86*t66
-      t89 = t70*t88
-      t92 = f12*(t79*t89 + r1)
-      t93 = t83**2
-      t94 = 0.1e1_dp/t93
-      t95 = C*t94
-      t97 = g2*t1
-      t98 = t97*t4
-      t100 = g3*t18
-      t101 = t100*t21
-      t103 = g1 + t98*t16 + t101*t29
-      t104 = t70*t103
-      t107 = (t79*t104 + r1)*E
-      t109 = 0.1e1_dp/t93/t83
-      t111 = f12*A
-      t112 = exei(Q)
-      t113 = t78*t14
-      t114 = t15*t31
-      t115 = t66*t84
-      t116 = t114*t115
-      t118 = LOG(t113*t116)
-      t122 = (t77*t84 + t92*t95 + t107*t109 + t111*(t112 + t118)) &
-             *Clda
-      e_0 = e_0 + (-t76*t122)*sx0
+      f_val = f_val + 0.5_dp*A*log_term
+      IF (order >= 1) df_du = df_du + 0.5_dp*A*(q_term - x_p*r)
+
+      ! f_val follows the original HJS sign/normalization (f_val(0) = -9/8 < 0),
+      ! related to the standard positive enhancement factor by F_x(u) = -(8/9)*f_val,
+      ! so e_x = sx0*clda*rho**(4/3)*F_x(u) = sx0*(-8/9*clda)*rho**(4/3)*f_val.
+      pref = sx0*c_eff
+      e_0 = e_0 + pref*rho*rho13*f_val
       IF (order >= 1) THEN
-         t124 = t4*t42
-         t125 = t2*t124
-         t126 = t70*t7
-         t129 = t12*rho
-         t130 = 0.1e1_dp/t129
-         t131 = t11*t130
-         t132 = t131*t15
-         t135 = t54*t56
-         t136 = t135*t12
-         t139 = t21/t9/t136
-         t140 = t19*t139
-         t141 = t26*t28
-         t142 = t141*t7
-         t146 = t24*t44*t28
-         t149 = -0.2e1_dp/0.3e1_dp*t125*t126 - (2._dp*t5*t132) - 0.4e1_dp/ &
-                0.3e1_dp*t140*t142 - (4._dp*t22*t146)
-         t150 = f94*t149
-         t151 = t150*t67
-         t153 = t65**2
-         t154 = 0.1e1_dp/t153
-         t156 = t154*t1*t4
-         t157 = t32*t156
-         t158 = t15*t71
-         t159 = t33*t139
-         t165 = 0.1e1_dp/t10/t136
-         t166 = t39*t165
-         t167 = t37*t166
-         t168 = t44*t46
-         t169 = t168*t7
-         t173 = 0.1e1_dp/t25/t12
-         t175 = t42*t173*t46
-         t181 = t58/t59/rho*t61
-         t184 = -0.4e1_dp/0.3e1_dp*t159*t142 - (4._dp*t34*t146) - 0.5e1_dp &
-                /0.3e1_dp*t167*t169 - (5._dp*t40*t175) - (8._dp*t53*t181)
-         t185 = t158*t184
-         t186 = t14*t185
-         t188 = t67*t4
-         t189 = t32*t188
-         t190 = t42*t13
-         t191 = t190*t15
-         t193 = t71*r3*t6
-         t194 = t191*t193
-         t197 = t130*t15
-         t199 = t69*t197*t71
-         dQrho = t151*t73 - t157*t186 - 0.2e1_dp/0.3e1_dp*t189*t194 - (2._dp &
-                                                                       *t68*t199)
-         t202 = a1*ndrho
-         t203 = t202*t4
-         t206 = t1*ndrho
-         t207 = a2*t206
-         t208 = t207*t21
-         t211 = 2._dp*t203*t16 + 4._dp*t208*t29
-         t212 = f94*t211
-         t213 = t212*t67
-         t215 = a3*t206
-         t216 = t215*t21
-         t219 = a4*t18
-         t220 = t219*t39
-         t224 = a5*t36*t52
-         t227 = 4._dp*t216*t29 + 5._dp*t220*t47 + 6._dp*t224*t63
-         t228 = t158*t227
-         t229 = t14*t228
-         t231 = t66*ndrho
-         t232 = t32*t231
-         dQndrho = t213*t73 - t157*t229 + 2._dp*t232*t73
-         t235 = t74*f89
-         t238 = t78*t190
-         t240 = t66*r3*t6
-         t241 = t114*t240
-         t244 = t197*t80
-         t247 = t149*t66
-         t248 = t70*t247
-         t250 = t154*t184
-         t251 = t114*t250
-         t253 = -0.2e1_dp/0.3e1_dp*t238*t241 - (2._dp*t79*t244) + (t79 &
-                                                                   *t248) - t113*t251
-         t254 = t94*t253
-         t256 = t15*t88
-         t257 = t256*t7
-         t260 = t197*t88
-         t263 = F2*t149
-         t266 = t263*t66 - t86*t250
-         t267 = t70*t266
-         t270 = f12*(-0.2e1_dp/0.3e1_dp*t238*t257 - (2._dp*t79*t260) + &
-                     (t79*t267))
-         t272 = C*t109
-         t273 = t272*t253
-         t276 = t15*t103
-         t277 = t276*t7
-         t280 = t197*t103
-         t283 = t97*t124
-         t288 = t100*t139
-         t293 = -0.2e1_dp/0.3e1_dp*t283*t126 - (2._dp*t98*t132) - 0.4e1_dp &
-                /0.3e1_dp*t288*t142 - (4._dp*t101*t146)
-         t294 = t70*t293
-         t297 = (-0.2e1_dp/0.3e1_dp*t238*t277 - (2._dp*t79*t280) + (t79 &
-                                                                    *t294))*E
-         t299 = t93**2
-         t300 = 0.1e1_dp/t299
-         t301 = t300*t253
-         t304 = dexeirho(Q, dQrho, t112)
-         t305 = t78*t191
-         t307 = t84*r3*t6
-         t308 = t80*t307
-         t311 = t78*t131
-         t314 = t15*t149
-         t315 = t314*t115
-         t317 = t154*t84
-         t318 = t317*t184
-         t319 = t114*t318
-         t321 = t66*t94
-         t322 = t321*t253
-         t323 = t114*t322
-         t325 = -0.2e1_dp/0.3e1_dp*t305*t308 - (2._dp*t311*t116) + t113 &
-                *t315 - t113*t319 - t113*t323
-         t326 = 0.1e1_dp/t1
-         t327 = t325*t326
-         t328 = t3*t10
-         t329 = t327*t328
-         t330 = 0.1e1_dp/t15
-         t331 = t12*t330
-         t332 = 0.1e1_dp/t31
-         t333 = t332*t65
-         t334 = t333*t83
-         t335 = t331*t334
-         t340 = (-t77*t254 + t270*t95 - 2._dp*t92*t273 + t297*t109 - 3._dp &
-                 *t107*t301 + t111*(t304 + t329*t335))*Clda
-         e_rho = e_rho + (-0.4e1_dp/0.3e1_dp*t235*t122 - t76*t340)*sx0
-         t342 = ndrho*t4
-         t343 = t342*t11
-         t346 = t211*t66
-         t347 = t70*t346
-         t349 = t154*t227
-         t350 = t114*t349
-         t352 = 2._dp*t343*t81 + t79*t347 - t113*t350
-         t357 = F2*t211
-         t360 = t357*t66 - t86*t349
-         t361 = t70*t360
-         t364 = f12*(2._dp*t343*t89 + t79*t361)
-         t366 = t272*t352
-         t371 = g2*ndrho
-         t372 = t371*t4
-         t375 = g3*t206
-         t376 = t375*t21
-         t379 = 2._dp*t372*t16 + 4._dp*t376*t29
-         t380 = t70*t379
-         t383 = (2._dp*t343*t104 + t79*t380)*E
-         t385 = t300*t352
-         t388 = dexeindrho(Q, dQndrho, t112)
-         t389 = t342*t14
-         t392 = t15*t211
-         t393 = t392*t115
-         t395 = t317*t227
-         t396 = t114*t395
-         t398 = t321*t352
-         t399 = t114*t398
-         t401 = 2._dp*t389*t116 + t113*t393 - t113*t396 - t113*t399
-         t402 = t401*t326
-         t403 = t402*t328
-         t408 = (-t77*t94*t352 + t364*t95 - 2._dp*t92*t366 + t383*t109 &
-                 - 3._dp*t107*t385 + t111*(t388 + t403*t335))*Clda
-         e_ndrho = e_ndrho + (-t76*t408)*sx0
+         e_rho = e_rho + (4.0_dp/3.0_dp)*pref*rho13*(f_val - u*df_du)
+         e_ndrho = e_ndrho + (pref*gamma_s)*sscale*df_du
       END IF
 
-   END SUBROUTINE xwpbe_lda_calc_01
+   END SUBROUTINE xwpbe_lda_calc_omega0
 
 ! **************************************************************************************************
 !> \brief Evaluates the screened hole averaged PBE exchange functional for lda.
@@ -3175,73 +2620,64 @@ CONTAINS
       REAL(dp)                                           :: e_0_temp, gradient_before, &
                                                             gradient_increment, my_ndrho, my_rho, &
                                                             pullback
-      REAL(KIND=dp)                                      :: ss, ss2, sscale, t1, t2, t3, t4, t5, t6, &
-                                                            t7, t8, ww
+      REAL(KIND=dp)                                      :: inv_kf, rho13, ss, ss2, sscale, &
+                                                            sx0_eff, sx_eff, ww
+
+      IF (omega == 0.0_dp) THEN
+         sx0_eff = sx0 + sx
+         sx_eff = 0.0_dp
+      ELSE
+         sx0_eff = sx0
+         sx_eff = sx
+      END IF
 
 !$OMP     DO
 
       DO ip = 1, npoints
-         !According to spin-scaling relation, we need twice the density and its gradient
+         ! According to spin-scaling relation, we need twice the density and its gradient
          my_rho = 2.0_dp*MAX(rho(ip), 0.0_dp)
          IF (my_rho > epsilon_rho) THEN
             gradient_before = e_ndrho(ip)
             my_ndrho = 2.0_dp*MAX(norm_drho(ip), 0.0_dp)
 
-            !Do some precalculation in order to catch the correct branch afterwards
+            ! Do some precalculation in order to catch the correct branch afterwards
             sscale = 1.0_dp
-            t1 = pi**2
-            t2 = t1*my_rho
-            t3 = t2**(0.1e1_dp/0.3e1_dp)
-            t4 = 0.1e1_dp/t3
-            t5 = omega*t4
-            ww = 0.6933612743506347048433524e0_dp*t5
-            t6 = my_ndrho*t4
-            t7 = 0.1e1_dp/my_rho
-            t8 = t7*sscale
-            ss = 0.3466806371753173524216762e0_dp*t6*t8
+            rho13 = my_rho**(1.0_dp/3.0_dp)
+            inv_kf = 1.0_dp/(k_f_pref*rho13)
+            ww = omega*inv_kf
+            ss = 0.5_dp*my_ndrho*inv_kf/my_rho
             IF (ss > scutoff) THEN
                ss2 = ss*ss
-               sscale = ((smax)*ss2 - (sconst))/(ss2*ss)
+               sscale = (smax*ss2 - sconst)/(ss2*ss)
             END IF
-            e_0_temp = 0.0_dp
-            IF (sx0 /= 0.0_dp) THEN
-               !original PBE hole
-               IF (ss*sscale > gcutoff) THEN
-                  CALL xwpbe_lda_calc_0(e_0_temp, e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, sscale, sx0, order)
-               ELSE
-                  CALL xwpbe_lda_calc_01(e_0_temp, e_rho(ip), e_ndrho(ip), my_rho, &
-                                         my_ndrho, sscale, sx0, order)
-               END IF
-               !According to spin-scaling relation, we need only half of the energy
+
+            IF (sx0_eff /= 0.0_dp) THEN
+               ! Original PBE hole (omega = 0)
+               e_0_temp = 0.0_dp
+               CALL xwpbe_lda_calc_omega0(e_0_temp, e_rho(ip), e_ndrho(ip), my_rho, &
+                                          rho13, ss, sscale, sx0_eff, order)
+               ! According to spin-scaling relation, we need only half of the energy
                e_0(ip) = e_0(ip) + 0.5_dp*e_0_temp
             END IF
-            e_0_temp = 0.0_dp
-            IF (sx /= 0.0_dp) THEN
-               IF (omega == 0.0_dp) THEN
-                  IF (ss*sscale > gcutoff) THEN
-                     CALL xwpbe_lda_calc_0(e_0_temp, e_rho(ip), e_ndrho(ip), my_rho, &
-                                           my_ndrho, sscale, sx, order)
-                  ELSE
-                     CALL xwpbe_lda_calc_01(e_0_temp, e_rho(ip), e_ndrho(ip), my_rho, &
-                                            my_ndrho, sscale, sx, order)
-                  END IF
-               ELSE IF (ww < wcutoff .AND. ss*sscale > gcutoff) THEN
+
+            IF (sx_eff /= 0.0_dp) THEN
+               e_0_temp = 0.0_dp
+               IF (ww < wcutoff .AND. ss*sscale > gcutoff) THEN
                   CALL xwpbe_lda_calc_1(e_0_temp, e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, omega, sscale, sx, order)
+                                        my_ndrho, omega, sscale, sx_eff, order)
                ELSE IF (ww < wcutoff .AND. ss*sscale <= gcutoff) THEN
                   CALL xwpbe_lda_calc_2(e_0_temp, e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, omega, sscale, sx, order)
+                                        my_ndrho, omega, sscale, sx_eff, order)
                ELSE IF (ww >= wcutoff .AND. ss*sscale > gcutoff) THEN
                   CALL xwpbe_lda_calc_3(e_0_temp, e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, omega, sscale, sx, order)
+                                        my_ndrho, omega, sscale, sx_eff, order)
                ELSE
                   CALL xwpbe_lda_calc_4(e_0_temp, e_rho(ip), e_ndrho(ip), my_rho, &
-                                        my_ndrho, omega, sscale, sx, order)
+                                        my_ndrho, omega, sscale, sx_eff, order)
                END IF
-               !According to spin-scaling relation, we need only half of the energy
+               ! According to spin-scaling relation, we need only half of the energy
+               e_0(ip) = e_0(ip) + 0.5_dp*e_0_temp
             END IF
-            e_0(ip) = e_0(ip) + 0.5_dp*e_0_temp
             IF (order >= 1 .AND. ss > scutoff) THEN
                ! Pull back g_eff = g*f(s), s = g/(2*k_F*rho), through the large-s scaling.
                ! The generated expressions differentiate at fixed f(s).
