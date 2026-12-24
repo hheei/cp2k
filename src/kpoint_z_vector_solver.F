@@ -1358,7 +1358,7 @@ CONTAINS
       ! h_stress = δ_αβ ehartree - 1/(4π) ∫ ∂_α v_H[n + n_core] ∂_β v_H[n_P]
       CALL calc_rho_tot_gspace(rho_tot_g, qs_env, rho)
       CALL pw_poisson_solve(poisson_env, density=rho_p_g, ehartree=ehartree, vhartree=pot_g, &
-                            h_stress=h_stress, aux_density=rho_tot_g)
+                            h_stress=h_stress, aux_density=rho_tot_g, homogeneous=.TRUE.)
       h_stress(:, :) = 2.0_dp*h_stress
       DO alpha = 1, 3
          h_stress(alpha, alpha) = h_stress(alpha, alpha) - 4.0_dp*ehartree - e_xc

@@ -249,6 +249,7 @@ QS/regtest-stress-analytical-2d
 QS/regtest-tddfpt-force-gapw-2                              libint
 QS/regtest-dft-d3-lib-ref                                   libint s_dftd3
 QS/regtest-ps-implicit-1-1                                  fftw3
+QS/regtest-esm                                              fftw3
 QS/regtest-skala-native-gpw-mech                            skala
 QS/regtest-harris
 QS/regtest-admm-2                                           libint

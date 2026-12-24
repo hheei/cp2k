@@ -234,7 +234,8 @@ CONTAINS
 
       CALL pw_poisson_solve(poisson_env, rho1_tot_gspace, &
                             energy_hartree, &
-                            v_hartree_gspace)
+                            v_hartree_gspace, &
+                            homogeneous=.TRUE.)
       CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
 
       CALL auxbas_pw_pool%give_back_pw(rho1_tot_gspace)
@@ -353,7 +354,8 @@ CONTAINS
          CALL calculate_drho_core(drho_core=drho_g, qs_env=qs_env, &
                                   beta=beta, lambda=dcdr_env%lambda)
          CALL pw_poisson_solve(poisson_env, drho_g, &
-                               vhartree=v_hartree_gspace)
+                               vhartree=v_hartree_gspace, &
+                               homogeneous=.TRUE.)
          CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
          CALL pw_scale(v_hartree_rspace, v_hartree_rspace%pw_grid%dvol)
 
@@ -485,7 +487,8 @@ CONTAINS
          END DO
          ! Get the Hartree potential corresponding to the perturbed density
          CALL pw_poisson_solve(poisson_env, drho_g_total, &
-                               vhartree=v_hartree_gspace)
+                               vhartree=v_hartree_gspace, &
+                               homogeneous=.TRUE.)
          CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
 
          ALLOCATE (drho)

@@ -1247,7 +1247,7 @@ CONTAINS
 
       ! get Hartree potential from rho_tot_gspace
       CALL pw_poisson_solve(poisson_env, rho_tot_gspace, &
-                            vhartree=v_hartree_gspace)
+                            vhartree=v_hartree_gspace, homogeneous=.TRUE.)
       CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
       CALL pw_scale(v_hartree_rspace, v_hartree_rspace%pw_grid%dvol)
 

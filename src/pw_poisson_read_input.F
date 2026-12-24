@@ -33,7 +33,7 @@ MODULE pw_poisson_read_input
                                               WAVELET2D,&
                                               WAVELET3D
    USE pw_poisson_types,                ONLY: &
-        do_ewald_none, pw_poisson_analytic, pw_poisson_implicit, pw_poisson_mt, &
+        do_ewald_none, pw_poisson_analytic, pw_poisson_esm, pw_poisson_implicit, pw_poisson_mt, &
         pw_poisson_multipole, pw_poisson_none, pw_poisson_parameter_type, pw_poisson_periodic, &
         pw_poisson_wavelet
 #include "./base/base_uses.f90"
@@ -61,9 +61,9 @@ CONTAINS
       TYPE(pw_poisson_parameter_type), INTENT(INOUT)     :: params
 
       INTEGER                                            :: periodic
-      TYPE(section_vals_type), POINTER                   :: mt_section, wavelet_section
+      TYPE(section_vals_type), POINTER                   :: esm_section, mt_section, wavelet_section
 
-      NULLIFY (mt_section, wavelet_section)
+      NULLIFY (esm_section, mt_section, wavelet_section)
 
       CALL section_vals_val_get(poisson_section, "POISSON_SOLVER", i_val=params%solver)
 
@@ -74,6 +74,11 @@ CONTAINS
       CASE (pw_poisson_periodic, pw_poisson_analytic, pw_poisson_mt, pw_poisson_multipole, &
             pw_poisson_implicit)
          CALL decode_periodic_green(periodic, params)
+      CASE (pw_poisson_esm)
+         CALL decode_periodic_green(periodic, params)
+         IF (ANY(params%periodic /= [1, 1, 0])) THEN
+            CPABORT("POISSON_SOLVER ESM requires PERIODIC XY.")
+         END IF
       CASE (pw_poisson_wavelet)
          CALL decode_periodic_wavelet(periodic, params)
       CASE (pw_poisson_none)
@@ -95,6 +100,16 @@ CONTAINS
 
       ! parsing IMPLICIT subsection
       CALL ps_implicit_read_parameters(poisson_section, params)
+
+      ! parsing ESM subsection
+      esm_section => section_vals_get_subs_vals(poisson_section, "ESM")
+      CALL section_vals_val_get(esm_section, "BC", i_val=params%esm_params%bc)
+      CALL section_vals_val_get(esm_section, "V_LEFT", r_val=params%esm_params%v_left)
+      CALL section_vals_val_get(esm_section, "V_RIGHT", r_val=params%esm_params%v_right)
+      CALL section_vals_val_get(esm_section, "DENSITY_CHECK_TOL", &
+                                r_val=params%esm_params%density_check_tol)
+      CALL section_vals_val_get(esm_section, "DENSITY_CHECK_ABORT", &
+                                l_val=params%esm_params%density_check_abort)
 
    END SUBROUTINE pw_poisson_read_parameters
 

@@ -464,7 +464,8 @@ CONTAINS
          CALL pw_axpy(compensation_charge_density, rho1_tot_gspace)
       END IF
       energy_hartree = 0.0_dp
-      CALL pw_poisson_solve(poisson_env, rho1_tot_gspace, energy_hartree, v_hartree_gspace)
+      CALL pw_poisson_solve(poisson_env, rho1_tot_gspace, energy_hartree, v_hartree_gspace, &
+                            homogeneous=.TRUE.)
       CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
       CALL pw_scale(v_hartree_rspace, v_hartree_rspace%pw_grid%dvol)
 
@@ -704,7 +705,8 @@ CONTAINS
       IF (.NOT. (nspins == 1 .AND. lr_triplet)) THEN
          CALL pw_poisson_solve(poisson_env, rho1_tot_gspace, &
                                energy_hartree, &
-                               v_hartree_gspace)
+                               v_hartree_gspace, &
+                               homogeneous=.TRUE.)
          CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
       END IF
 

@@ -981,7 +981,7 @@ CONTAINS
 
       ! calculate associated hartree potential
       CALL pw_poisson_solve(poisson_env, rho_tot_gspace, thartree, &
-                            v_hartree_gspace)
+                            v_hartree_gspace, homogeneous=.TRUE.)
       CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
       CALL pw_scale(v_hartree_rspace, v_hartree_rspace%pw_grid%dvol)
       IF (gapw) THEN

@@ -1543,7 +1543,8 @@ CONTAINS
                                ehartree=ehartree, &
                                vhartree=zv_hartree_gspace, &  ! v_H[n_z]
                                h_stress=h_stress, &
-                               aux_density=rho_tot_gspace)  ! n_in
+                               aux_density=rho_tot_gspace, &  ! n_in
+                               homogeneous=.TRUE.)
 
          CALL auxbas_pw_pool%give_back_pw(rho_tot_gspace)
 
@@ -1606,7 +1607,8 @@ CONTAINS
                CALL pw_axpy(local_rho_set_t%rho0_mpole%rhoz_cneo_s_gs, rhoz_tot_gspace)
             END IF
          END IF
-         CALL pw_poisson_solve(poisson_env, rhoz_tot_gspace, ehartree, zv_hartree_gspace)
+         CALL pw_poisson_solve(poisson_env, rhoz_tot_gspace, ehartree, zv_hartree_gspace, &
+                               homogeneous=.TRUE.)
 
       END IF ! use virial
       IF (gapw .OR. gapw_xc) THEN
@@ -1698,7 +1700,8 @@ CONTAINS
             NULLIFY (hartree_local_t)
             CALL hartree_local_create(hartree_local_t)
             CALL init_coulomb_local(hartree_local_t, natom)
-            CALL pw_poisson_solve(poisson_env, rho_tot_gspace_t, hartree_t, v_hartree_gspace_t)
+            CALL pw_poisson_solve(poisson_env, rho_tot_gspace_t, hartree_t, v_hartree_gspace_t, &
+                                  homogeneous=.TRUE.)
             CALL pw_transfer(v_hartree_gspace_t, v_hartree_rspace_t)
             CALL pw_scale(v_hartree_rspace_t, v_hartree_rspace_t%pw_grid%dvol)
             !

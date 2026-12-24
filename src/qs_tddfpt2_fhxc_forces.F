@@ -494,7 +494,7 @@ CONTAINS
             END IF
          END IF
          CALL pw_poisson_solve(poisson_env, rhox_tot_gspace, xehartree, &
-                               xv_hartree_gspace)
+                               xv_hartree_gspace, homogeneous=.TRUE.)
          CALL pw_transfer(xv_hartree_gspace, xv_hartree_rspace)
          CALL pw_scale(xv_hartree_rspace, xv_hartree_rspace%pw_grid%dvol)
          !

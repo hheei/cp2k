@@ -32,6 +32,9 @@ MODULE pw_poisson_types
                                               MT1D,&
                                               MT2D,&
                                               MTin_create_screen_fn
+   USE ps_esm_types,                    ONLY: ps_esm_parameters,&
+                                              ps_esm_release,&
+                                              ps_esm_type
    USE ps_implicit_types,               ONLY: MIXED_BC,&
                                               NEUMANN_BC,&
                                               ps_implicit_parameters,&
@@ -71,7 +74,8 @@ MODULE pw_poisson_types
                                                pw_poisson_hockney = 5, &
                                                pw_poisson_multipole = 4, &
                                                pw_poisson_wavelet = 6, &
-                                               pw_poisson_implicit = 7
+                                               pw_poisson_implicit = 7, &
+                                               pw_poisson_esm = 8
    ! EWALD methods
    INTEGER, PARAMETER, PUBLIC               :: do_ewald_none = 1, &
                                                do_ewald_ewald = 2, &
@@ -114,6 +118,7 @@ MODULE pw_poisson_types
       TYPE(dielectric_parameters)    :: dielectric_params = dielectric_parameters()
       TYPE(ps_implicit_parameters)   :: ps_implicit_params = ps_implicit_parameters()
       TYPE(dirichlet_bc_parameters)  :: dbc_params = dirichlet_bc_parameters()
+      TYPE(ps_esm_parameters)        :: esm_params = ps_esm_parameters()
    END TYPE pw_poisson_parameter_type
 
 ! **************************************************************************************************
@@ -132,6 +137,7 @@ MODULE pw_poisson_types
       TYPE(pw_pool_p_type), DIMENSION(:), POINTER :: pw_pools => NULL()
       TYPE(pw_grid_type), POINTER                 :: mt_super_ref_pw_grid => NULL()
       TYPE(ps_implicit_type), POINTER             :: implicit_env => NULL()
+      TYPE(ps_esm_type), POINTER                  :: esm_env => NULL()
       TYPE(pw_grid_type), POINTER                 :: dct_pw_grid => NULL()
       TYPE(realspace_grid_type), POINTER          :: diel_rs_grid => NULL()
    CONTAINS
@@ -595,6 +601,7 @@ CONTAINS
       CALL ps_wavelet_release(poisson_env%wavelet)
       CALL ps_implicit_release(poisson_env%implicit_env, &
                                poisson_env%parameters%ps_implicit_params)
+      CALL ps_esm_release(poisson_env%esm_env)
       CALL pw_grid_release(poisson_env%dct_pw_grid)
       IF (ASSOCIATED(poisson_env%diel_rs_grid)) THEN
          CALL rs_grid_release(poisson_env%diel_rs_grid)

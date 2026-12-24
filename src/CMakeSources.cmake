@@ -1350,6 +1350,8 @@ list(
   pw/lazy.F
   pw/mt_util.F
   pw_poisson_read_input.F
+  pw/ps_esm_methods.F
+  pw/ps_esm_types.F
   pw/ps_implicit_methods.F
   pw/ps_implicit_types.F
   pw/ps_wavelet_base.F

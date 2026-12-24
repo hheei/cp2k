@@ -1129,9 +1129,10 @@ CONTAINS
       ! overlap metric, we do not need the Coulomb operator
       IF (my_potential_type /= do_potential_id) THEN
          IF (PRESENT(dvg)) THEN
-            CALL pw_poisson_solve(poisson_env, rho_g, vhartree=pot_g, dvhartree=dvg)
+            CALL pw_poisson_solve(poisson_env, rho_g, vhartree=pot_g, dvhartree=dvg, &
+                                  homogeneous=.TRUE.)
          ELSE
-            CALL pw_poisson_solve(poisson_env, rho_g, vhartree=pot_g)
+            CALL pw_poisson_solve(poisson_env, rho_g, vhartree=pot_g, homogeneous=.TRUE.)
          END IF
          IF (my_potential_type == do_potential_long) CALL pw_gauss_damp(pot_g, potential_parameter%omega)
          IF (my_potential_type == do_potential_short) CALL pw_compl_gauss_damp(pot_g, potential_parameter%omega)

@@ -203,7 +203,8 @@ CONTAINS
          CALL auxbas_pw_pool%create_pw(v_hartree_gspace)
          CALL pw_poisson_solve(poisson_env, rho1_tot_gspace, &
                                energy_hartree, &
-                               v_hartree_gspace)
+                               v_hartree_gspace, &
+                               homogeneous=.TRUE.)
          CALL pw_transfer(v_hartree_gspace, v_hartree_rspace)
          CALL auxbas_pw_pool%give_back_pw(v_hartree_gspace)
       END BLOCK

@@ -1952,7 +1952,7 @@ CONTAINS
       END DO
 
       CALL pw_poisson_solve(poisson_env, rhoz_tot_gspace, ehartree, &
-                            zv_hartree_gspace)
+                            zv_hartree_gspace, homogeneous=.TRUE.)
 
       CALL pw_transfer(zv_hartree_gspace, zv_hartree_rspace)
       CALL pw_scale(zv_hartree_rspace, zv_hartree_rspace%pw_grid%dvol)
@@ -2996,7 +2996,8 @@ CONTAINS
                                   ehartree=ehartree, &
                                   vhartree=zv_hartree_gspace, &
                                   h_stress=h_stress, &
-                                  aux_density=rho_tot_gspace)
+                                  aux_density=rho_tot_gspace, &
+                                  homogeneous=.TRUE.)
 
             CALL auxbas_pw_pool%give_back_pw(rho_tot_gspace)
 
@@ -3006,7 +3007,7 @@ CONTAINS
 
          ELSE
             CALL pw_poisson_solve(poisson_env, rhoz_tot_gspace, ehartree, &
-                                  zv_hartree_gspace)
+                                  zv_hartree_gspace, homogeneous=.TRUE.)
          END IF
 
          CALL pw_transfer(zv_hartree_gspace, zv_hartree_rspace)
