@@ -771,16 +771,18 @@ CONTAINS
          DIMENSION(nsgfa, nsgfb, nsgfc, nsgfd, 12, 3)    :: primitive_integrals_virial
       REAL(dp)                                           :: cart_estimate_virial
 
-      INTEGER :: ipgf, jpgf, kpgf, la, lb, lc, ld, list_ij, list_kl, lpgf, max_l, ncoa, ncob, &
-         ncoc, ncod, nelements_ij, nelements_kl, nproducts, nsgfla, nsgflb, nsgflc, nsgfld, nsoa, &
-         nsob, nsoc, nsod, s_offset_a, s_offset_b, s_offset_c, s_offset_d
+      INTEGER :: coord, ipgf, jpgf, kpgf, la, lb, lc, ld, list_ij, list_kl, lpgf, max_l, ncoa, &
+         ncob, ncoc, ncod, nelements_ij, nelements_kl, nproducts, nsgfla, nsgflb, nsgflc, nsgfld, &
+         nsoa, nsob, nsoc, nsod, s_offset_a, s_offset_b, s_offset_c, s_offset_d
       REAL(dp)                                           :: tmp_max, tmp_max_virial
 
       cart_estimate = 0.0_dp
-      primitive_integrals = 0.0_dp
       IF (use_virial) THEN
+         primitive_integrals = 0.0_dp
          primitive_integrals_virial = 0.0_dp
          cart_estimate_virial = 0.0_dp
+      ELSE
+         primitive_integrals(:, :, :, :, 1:9) = 0.0_dp
       END IF
       neris_tmp = 0_int_8
 
@@ -788,12 +790,18 @@ CONTAINS
                                pgf1, R1_pgf, log10_pmax, log10_eps_schwarz, ra, rb, &
                                nelements_ij, &
                                neighbor_cells, nimages, do_periodic, cell)
-      IF (nelements_ij == 0) RETURN
+      IF (nelements_ij == 0) THEN
+         IF (.NOT. use_virial) primitive_integrals(:, :, :, :, 10:12) = 0.0_dp
+         RETURN
+      END IF
       CALL build_pair_list_pgf(npgfc, npgfd, pgf_list_kl, zetc, zetd, screen2, screen1, &
                                pgf2, R2_pgf, log10_pmax, log10_eps_schwarz, rc, rd, &
                                nelements_kl, &
                                neighbor_cells, nimages, do_periodic, cell)
-      IF (nelements_kl == 0) RETURN
+      IF (nelements_kl == 0) THEN
+         IF (.NOT. use_virial) primitive_integrals(:, :, :, :, 10:12) = 0.0_dp
+         RETURN
+      END IF
 
       max_l = la_max + lb_max + lc_max + ld_max + 1
       DO list_ij = 1, nelements_ij
@@ -861,6 +869,20 @@ CONTAINS
             END DO !la
          END DO
       END DO
+
+      IF (.NOT. use_virial) THEN
+         IF (cart_estimate >= eps_schwarz) THEN
+            ! Reconstruct original center D by translational invariance: dA + dB + dC + dD = 0.
+            DO coord = 1, 3
+               primitive_integrals(:, :, :, :, 9 + coord) = &
+                  -(primitive_integrals(:, :, :, :, coord) + &
+                    primitive_integrals(:, :, :, :, 3 + coord) + &
+                    primitive_integrals(:, :, :, :, 6 + coord))
+            END DO
+         ELSE
+            primitive_integrals(:, :, :, :, 10:12) = 0.0_dp
+         END IF
+      END IF
 
    END SUBROUTINE forces4
 
