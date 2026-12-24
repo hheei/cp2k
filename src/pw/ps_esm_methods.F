@@ -70,7 +70,8 @@ MODULE ps_esm_methods
              esm_dst3_inverse_eval, &
              esm_dst2_forward_norm_col, &
              esm_dst3_inverse_eval_col, &
-             esm_voltage
+             esm_voltage, &
+             esm_voltage_deriv
 
 CONTAINS
 
@@ -111,6 +112,27 @@ CONTAINS
       END IF
 
    END FUNCTION esm_voltage
+
+! **************************************************************************************************
+!> \brief Compute time derivative dV_j/dt of instantaneous electrode voltage V_j(t).
+!> \param v0 DC voltage (Ha)
+!> \param osc_frac oscillating fraction
+!> \param freq cyclic frequency (CP2K internal units, 1/au_time)
+!> \param phase phase shift (rad)
+!> \param t_cur simulation time (au_time)
+!> \return dV_j/dt (Ha/au_time)
+! **************************************************************************************************
+   PURE FUNCTION esm_voltage_deriv(v0, osc_frac, freq, phase, t_cur) RESULT(dval)
+      REAL(KIND=dp), INTENT(IN)                          :: v0, osc_frac, freq, phase, t_cur
+      REAL(KIND=dp)                                      :: dval
+
+      IF (osc_frac /= 0.0_dp .AND. freq /= 0.0_dp) THEN
+         dval = -v0*osc_frac*twopi*freq*SIN(twopi*freq*t_cur + phase)
+      ELSE
+         dval = 0.0_dp
+      END IF
+
+   END FUNCTION esm_voltage_deriv
 
 ! **************************************************************************************************
 !> \brief Return fixed-electrode reference electrostatic potential (-V_j in CP2K sign convention).
@@ -515,9 +537,9 @@ CONTAINS
       INTEGER                                            :: bc, handle, ix, iy, iz, iz_l, iz_r, lb1, &
                                                             lb2, nz, ub1, ub2
       LOGICAL                                            :: do_skip_bias
-      REAL(KIND=dp) :: area, bnd_core, bnd_e, dvol, e_bias_rho, e_hom, e_tot, field_e, inv_nxy, &
-         lz, omega_cap, q_l_cp2k, q_r_cp2k, q_s_l, q_s_r, q_slab, red_sum(5), s_l, s_r, &
-         v_left_eff, v_right_eff, vd_l, vd_r
+      REAL(KIND=dp) :: area, bnd_core, bnd_e, dv_l_dt, dv_r_dt, dvol, e_bias_rho, e_hom, e_tot, &
+         field_e, inv_nxy, lz, omega_cap, q_l_cp2k, q_r_cp2k, q_s_l, q_s_r, q_slab, red_sum(5), &
+         s_l, s_r, v_left_eff, v_right_eff, vd_l, vd_r
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: u_z
 
       CALL timeset(routineN, handle)
@@ -647,6 +669,8 @@ CONTAINS
       END IF
 
       ! Inhomogeneous harmonic bias u(t) (v_{D,j} = -V_j)
+      dv_l_dt = 0.0_dp
+      dv_r_dt = 0.0_dp
       IF (do_skip_bias) THEN
          v_left_eff = 0.0_dp
          v_right_eff = 0.0_dp
@@ -655,6 +679,18 @@ CONTAINS
                                   esm_params%freq_left, esm_params%phase_left, esm_params%time)
          v_right_eff = esm_voltage(esm_params%v_right, esm_params%osc_frac_right, &
                                    esm_params%freq_right, esm_params%phase_right, esm_params%time)
+         dv_l_dt = esm_voltage_deriv(esm_params%v_left, esm_params%osc_frac_left, &
+                                     esm_params%freq_left, esm_params%phase_left, esm_params%time)
+         dv_r_dt = esm_voltage_deriv(esm_params%v_right, esm_params%osc_frac_right, &
+                                     esm_params%freq_right, esm_params%phase_right, esm_params%time)
+         IF (bc == ESM_BC_VAC_VAC .OR. bc == ESM_BC_VAC_MET) THEN
+            v_left_eff = 0.0_dp
+            dv_l_dt = 0.0_dp
+         END IF
+         IF (bc == ESM_BC_VAC_VAC .OR. bc == ESM_BC_MET_VAC) THEN
+            v_right_eff = 0.0_dp
+            dv_r_dt = 0.0_dp
+         END IF
       END IF
       vd_l = -v_left_eff
       vd_r = -v_right_eff
@@ -728,6 +764,11 @@ CONTAINS
       field_e = 0.5_dp*(2.0_dp*e_hom + e_bias_rho) + &
                 0.5_dp*(esm_env%q_left*v_left_eff + esm_env%q_right*v_right_eff)
       esm_env%field_energy_full = field_e
+      esm_env%v_left_eff = v_left_eff
+      esm_env%v_right_eff = v_right_eff
+      esm_env%dv_left_dt = dv_l_dt
+      esm_env%dv_right_dt = dv_r_dt
+      esm_env%p_elec = -(esm_env%q_left*dv_l_dt + esm_env%q_right*dv_r_dt)
 
       ! Area diagonal is strictly E_hom - Omega_cap (linear bias <rho, u> is area-invariant)
       IF (PRESENT(h_stress)) THEN

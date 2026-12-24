@@ -12,4 +12,5 @@
 ]
 "Al_esm_bc3_gce.inp"                   = [{matcher = "E_total", tol = 1e-8, ref = -8.042658889874248}]
 "Al_esm_bc2_gce_uks.inp"               = [{matcher = "E_total", tol = 1e-8, ref = -8.042827296466838}]
+"H2O_esm_bc2_ac_md.inp"                = [{matcher = "E_total", tol = 1e-7, ref = -16.752819195013249}]
 #EOF

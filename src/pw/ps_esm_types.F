@@ -128,6 +128,11 @@ MODULE ps_esm_types
       REAL(KIND=dp)                                      :: q_slab = 0.0_dp
       REAL(KIND=dp)                                      :: v_vac_left = 0.0_dp
       REAL(KIND=dp)                                      :: v_vac_right = 0.0_dp
+      REAL(KIND=dp)                                      :: v_left_eff = 0.0_dp
+      REAL(KIND=dp)                                      :: v_right_eff = 0.0_dp
+      REAL(KIND=dp)                                      :: dv_left_dt = 0.0_dp
+      REAL(KIND=dp)                                      :: dv_right_dt = 0.0_dp
+      REAL(KIND=dp)                                      :: p_elec = 0.0_dp
       REAL(KIND=dp)                                      :: max_bnd_rho_e = 0.0_dp
       REAL(KIND=dp)                                      :: max_bnd_rho_core = 0.0_dp
    END TYPE ps_esm_type

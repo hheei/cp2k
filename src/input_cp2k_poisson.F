@@ -479,7 +479,7 @@ CONTAINS
       CPASSERT(.NOT. ASSOCIATED(section))
       CALL section_create(section, __LOCATION__, name="interpolator", &
                           description="controls the interpolation for the G-space term", &
-                          n_keywords=6, n_subsections=0, repeats=.FALSE.)
+                          n_keywords=12, n_subsections=0, repeats=.FALSE.)
 
       NULLIFY (keyword, print_key)
 
@@ -1375,6 +1375,48 @@ CONTAINS
                           enum_desc=s2a("Use left electrode (z_left) potential as GCE reference.", &
                                         "Use right electrode (z_right) potential as GCE reference."), &
                           default_i_val=ESM_GCE_REF_RIGHT)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="OSCILLATING_FRACTION_LEFT", &
+                          description="Harmonic modulation fraction (in [0, 1]) for V_LEFT(t) = "// &
+                          "V_LEFT*(1 - f + f*cos(2*pi*freq*t + phase)).", &
+                          usage="OSCILLATING_FRACTION_LEFT <real>", &
+                          default_r_val=0.0_dp, type_of_var=real_t)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="OSCILLATING_FRACTION_RIGHT", &
+                          description="Harmonic modulation fraction (in [0, 1]) for V_RIGHT(t) = "// &
+                          "V_RIGHT*(1 - f + f*cos(2*pi*freq*t + phase)).", &
+                          usage="OSCILLATING_FRACTION_RIGHT <real>", &
+                          default_r_val=0.0_dp, type_of_var=real_t)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="FREQUENCY_LEFT", &
+                          description="Cyclic modulation frequency for V_LEFT(t).", &
+                          usage="FREQUENCY_LEFT <real>", default_r_val=0.0_dp, &
+                          unit_str="s^-1", type_of_var=real_t)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="FREQUENCY_RIGHT", &
+                          description="Cyclic modulation frequency for V_RIGHT(t).", &
+                          usage="FREQUENCY_RIGHT <real>", default_r_val=0.0_dp, &
+                          unit_str="s^-1", type_of_var=real_t)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="PHASE_LEFT", &
+                          description="Phase shift (radians) for V_LEFT(t) modulation.", &
+                          usage="PHASE_LEFT <real>", default_r_val=0.0_dp, type_of_var=real_t)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="PHASE_RIGHT", &
+                          description="Phase shift (radians) for V_RIGHT(t) modulation.", &
+                          usage="PHASE_RIGHT <real>", default_r_val=0.0_dp, type_of_var=real_t)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 

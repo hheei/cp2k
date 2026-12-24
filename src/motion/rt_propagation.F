@@ -454,6 +454,7 @@ CONTAINS
          qs_env%sim_time = REAL(i_step, dp)*rtp%dt
          CALL get_qs_env(qs_env, pw_env=pw_env)
          pw_env%poisson_env%parameters%dbc_params%time = qs_env%sim_time
+         pw_env%poisson_env%parameters%esm_params%time = qs_env%sim_time
          qs_env%sim_step = i_step
          rtp%istep = i_step - rtp%i_start
          CALL calculate_ecore_efield(qs_env, .FALSE.)

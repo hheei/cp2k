@@ -488,6 +488,7 @@ CONTAINS
 
       !update the time in the poisson environment, to update time dependant constraints
       new_pw_env%poisson_env%parameters%dbc_params%time = qs_env%sim_time
+      new_pw_env%poisson_env%parameters%esm_params%time = qs_env%sim_time
 
       CALL timestop(handle)
 
@@ -505,11 +506,18 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: itimes
 
       TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(pw_env_type), POINTER                         :: pw_env
 
       qs_env%sim_time = time
       qs_env%sim_step = itimes
 
-      CALL get_qs_env(qs_env=qs_env, dft_control=dft_control)
+      NULLIFY (dft_control, pw_env)
+      CALL get_qs_env(qs_env=qs_env, dft_control=dft_control, pw_env=pw_env)
+      IF (ASSOCIATED(pw_env)) THEN
+         IF (ASSOCIATED(pw_env%poisson_env)) THEN
+            pw_env%poisson_env%parameters%esm_params%time = time
+         END IF
+      END IF
 
       IF (dft_control%apply_external_potential) THEN
          IF (.NOT. dft_control%expot_control%static) THEN

@@ -31,6 +31,8 @@ PROGRAM ps_esm_unittest
    USE ps_esm_methods,                  ONLY: esm_dst2_forward_norm,&
                                               esm_dst3_inverse_eval,&
                                               esm_one_minus_exp_neg,&
+                                              esm_voltage,&
+                                              esm_voltage_deriv,&
                                               ps_esm_create,&
                                               ps_esm_inv_laplace,&
                                               ps_esm_solve
@@ -84,6 +86,7 @@ PROGRAM ps_esm_unittest
    CALL test_p2_use_level_invalidation()
    CALL test_p2_even_skewed_nyquist(max_err)
    CALL test_m3a_in_plane_stress(max_err)
+   CALL test_m3c_ac_bias(max_err)
 
    IF (para_env%is_source()) THEN
       PRINT '(A,I0,A,ES14.6,A)', 'ps_esm_unittest PASSED (np=', para_env%num_pe, &
@@ -1375,5 +1378,133 @@ CONTAINS
       END DO
 
    END SUBROUTINE test_m3a_in_plane_stress
+
+! **************************************************************************************************
+!> \brief M3c verification: esm_voltage/esm_voltage_deriv, zero rebuild across time steps,
+!>        and FD (Omega_es(t+dt) - Omega_es(t-dt))/(2*dt) == p_elec(t) for BC2/BC3/BC3L.
+!> \param max_err running maximum error
+! **************************************************************************************************
+   SUBROUTINE test_m3c_ac_bias(max_err)
+      REAL(KIND=dp), INTENT(INOUT)                       :: max_err
+
+      INTEGER, PARAMETER :: bcs(3) = [ESM_BC_MET_MET, ESM_BC_VAC_MET, ESM_BC_MET_VAC]
+      REAL(KIND=dp), PARAMETER :: freq_l = 0.031_dp, freq_r = 0.019_dp, lz = 12.0_dp, &
+         osc_l = 0.6_dp, osc_r = 0.4_dp, ph_l = 0.35_dp, ph_r = -0.7_dp, vl0 = -0.04_dp, &
+         vr0 = 0.025_dp
+
+      INTEGER                                            :: bc, ibc, ix, iy, iz, lb(3), ub(3)
+      REAL(KIND=dp)                                      :: cell_h(3, 3), dt, dv_fd, e_m, e_m2, e_p, &
+                                                            e_p2, e_t0, err, p_fd, t0, v_m, v_p, &
+                                                            x, y, z
+      TYPE(ps_esm_parameters)                            :: params
+      TYPE(ps_esm_type), POINTER                         :: esm_env, esm_ptr
+      TYPE(pw_grid_type), POINTER                        :: grid
+      TYPE(pw_poisson_parameter_type)                    :: params_t
+      TYPE(pw_poisson_type)                              :: poisson_env
+      TYPE(pw_pool_p_type), POINTER                      :: pw_pools(:)
+      TYPE(pw_r3d_rs_type)                               :: rho, v
+
+      t0 = 1.7_dp
+      dt = 1.0E-5_dp
+      v_m = esm_voltage(vl0, osc_l, freq_l, ph_l, t0 - dt)
+      v_p = esm_voltage(vl0, osc_l, freq_l, ph_l, t0 + dt)
+      dv_fd = (v_p - v_m)/(2.0_dp*dt)
+      err = ABS(dv_fd - esm_voltage_deriv(vl0, osc_l, freq_l, ph_l, t0))/ &
+            MAX(ABS(dv_fd), 1.0_dp)
+      IF (para_env%is_source()) THEN
+         PRINT '(A,ES12.4)', '  M3c esm_voltage_deriv rel_err=', err
+      END IF
+      IF (.NOT. (err < 1.0E-11_dp)) ERROR STOP "M3c esm_voltage_deriv FD failed"
+      max_err = MAX(max_err, err)
+
+      cell_h(:, :) = 0.0_dp
+      cell_h(1, 1) = 8.0_dp
+      cell_h(2, 2) = 8.0_dp
+      cell_h(3, 3) = lz
+      NULLIFY (grid, pw_pools)
+      CALL pw_grid_create(grid, para_env, cell_h, grid_span=FULLSPACE, npts=[8, 8, 12], &
+                          fft_usage=.TRUE., rs_dims=[para_env%num_pe, 1])
+      CALL rho%create(grid)
+      CALL v%create(grid)
+      lb = rho%pw_grid%bounds_local(1, :)
+      ub = rho%pw_grid%bounds_local(2, :)
+      DO iz = lb(3), ub(3)
+         z = (REAL(iz - rho%pw_grid%bounds(1, 3), dp) + 0.5_dp)*lz/12.0_dp
+         DO iy = lb(2), ub(2)
+            y = REAL(iy - rho%pw_grid%bounds(1, 2), dp)/8.0_dp
+            DO ix = lb(1), ub(1)
+               x = REAL(ix - rho%pw_grid%bounds(1, 1), dp)/8.0_dp
+               rho%array(ix, iy, iz) = 0.01_dp*EXP(-0.8_dp*(z - 5.2_dp)**2)* &
+                                       (1.0_dp + 0.25_dp*COS(twopi*x) - 0.15_dp*SIN(twopi*y))
+            END DO
+         END DO
+      END DO
+
+      DO ibc = 1, SIZE(bcs)
+         bc = bcs(ibc)
+         params = ps_esm_parameters()
+         params%bc = bc
+         params%v_left = vl0
+         params%v_right = vr0
+         params%osc_frac_left = osc_l
+         params%osc_frac_right = osc_r
+         params%freq_left = freq_l
+         params%freq_right = freq_r
+         params%phase_left = ph_l
+         params%phase_right = ph_r
+         params%density_check_tol = 0.0_dp
+
+         NULLIFY (esm_env)
+         CALL ps_esm_create(grid, params, esm_env)
+
+         params%time = t0 - 2.0_dp*1.0E-2_dp
+         CALL ps_esm_solve(esm_env, params, rho, v, electric_enthalpy=e_m2)
+         params%time = t0 - 1.0E-2_dp
+         CALL ps_esm_solve(esm_env, params, rho, v, electric_enthalpy=e_m)
+         params%time = t0 + 1.0E-2_dp
+         CALL ps_esm_solve(esm_env, params, rho, v, electric_enthalpy=e_p)
+         params%time = t0 + 2.0_dp*1.0E-2_dp
+         CALL ps_esm_solve(esm_env, params, rho, v, electric_enthalpy=e_p2)
+         params%time = t0
+         CALL ps_esm_solve(esm_env, params, rho, v, electric_enthalpy=e_t0)
+
+         p_fd = (8.0_dp*(e_p - e_m) - (e_p2 - e_m2))/(12.0_dp*1.0E-2_dp)
+         err = ABS(esm_env%p_elec - p_fd)/MAX(ABS(p_fd), 1.0_dp)
+         IF (para_env%is_source()) THEN
+            PRINT '(A,I1,A,ES12.4,A,ES12.4)', '  M3c BC=', bc, &
+               ' p_elec=', esm_env%p_elec, ' rel_err=', err
+         END IF
+         IF (.NOT. (err < 1.0E-11_dp)) ERROR STOP "M3c electrode power FD failed"
+         max_err = MAX(max_err, err)
+         CALL ps_esm_release(esm_env)
+      END DO
+
+      ! Verify pw_poisson_set never sets rebuild=.TRUE. on time change
+      ALLOCATE (pw_pools(1))
+      CALL pw_pool_create(pw_pools(1)%pool, grid)
+      poisson_env%parameters%solver = pw_poisson_esm
+      poisson_env%parameters%periodic = [1, 1, 0]
+      poisson_env%parameters%esm_params = params
+      poisson_env%parameters%esm_params%bc = ESM_BC_MET_MET
+      poisson_env%parameters%esm_params%time = t0
+      CALL pw_poisson_set(poisson_env, cell_hmat=cell_h, pw_pools=pw_pools, use_level=1)
+      CALL pw_poisson_rebuild(poisson_env)
+      IF (poisson_env%rebuild) ERROR STOP "M3c unexpected rebuild after pw_poisson_rebuild"
+      esm_ptr => poisson_env%esm_env
+      params_t = poisson_env%parameters
+      params_t%esm_params%time = t0 + 10.0_dp
+      CALL pw_poisson_set(poisson_env, parameters=params_t, use_level=1)
+      IF (poisson_env%rebuild .OR. .NOT. ASSOCIATED(esm_ptr, poisson_env%esm_env)) THEN
+         ERROR STOP "M3c time change must not trigger ESM rebuild"
+      END IF
+      NULLIFY (esm_ptr)
+      CALL poisson_env%release()
+      CALL pw_pools_dealloc(pw_pools)
+
+      CALL v%release()
+      CALL rho%release()
+      CALL pw_grid_release(grid)
+
+   END SUBROUTINE test_m3c_ac_bias
 
 END PROGRAM ps_esm_unittest
