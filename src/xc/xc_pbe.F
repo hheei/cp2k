@@ -53,8 +53,62 @@ MODULE xc_pbe
    REAL(KIND=dp), PARAMETER, PRIVATE :: a = 0.04918_dp, b = 0.132_dp, &
                                         c = 0.2533_dp, d = 0.349_dp
 
+   INTEGER, PARAMETER, PRIVATE :: pbe_blk_size = 128
+   REAL(KIND=dp), PARAMETER, PRIVATE :: pbe_third = 1.0_dp/3.0_dp, &
+                                        pbe_inv_pi = 1.0_dp/pi, &
+                                        pbe_gamma = (1.0_dp - LOG(2.0_dp))/(pi*pi), &
+                                        pbe_inv_gamma = 1.0_dp/pbe_gamma, &
+                                        pbe_c_rs = (3.0_dp/(4.0_dp*pi))**pbe_third, &
+                                        pbe_c_kf = (3.0_dp*pi*pi)**pbe_third, &
+                                        pbe_cbrt2 = 2.0_dp**pbe_third, &
+                                        pbe_c_kf_spin = pbe_c_kf*pbe_cbrt2, &
+                                        pbe_f_denom_inv = 1.0_dp/(2.0_dp*pbe_cbrt2 - 2.0_dp), &
+                                        pbe_inv_fz20 = 9.0_dp/(8.0_dp*pbe_f_denom_inv), &
+                                        pbe_spin_floor = EPSILON(0.0_dp)*1.0e4_dp
+   REAL(KIND=dp), PARAMETER, PRIVATE :: pw92_A1 = 0.031091_dp, pw92_a1_1 = 0.21370_dp, &
+                                        pw92_b1_1 = 7.5957_dp, pw92_b2_1 = 3.5876_dp, &
+                                        pw92_b3_1 = 1.6382_dp, pw92_b4_1 = 0.49294_dp, &
+                                        pw92_inv_2A1 = 0.5_dp/pw92_A1
+   REAL(KIND=dp), PARAMETER, PRIVATE :: pw92_A2 = 0.015545_dp, pw92_a1_2 = 0.20548_dp, &
+                                        pw92_b1_2 = 14.1189_dp, pw92_b2_2 = 6.1977_dp, &
+                                        pw92_b3_2 = 3.3662_dp, pw92_b4_2 = 0.62517_dp, &
+                                        pw92_inv_2A2 = 0.5_dp/pw92_A2
+   REAL(KIND=dp), PARAMETER, PRIVATE :: pw92_A3 = 0.016887_dp, pw92_a1_3 = 0.11125_dp, &
+                                        pw92_b1_3 = 10.357_dp, pw92_b2_3 = 3.6231_dp, &
+                                        pw92_b3_3 = 0.88026_dp, pw92_b4_3 = 0.49671_dp, &
+                                        pw92_inv_2A3 = 0.5_dp/pw92_A3
+
    PUBLIC :: pbe_lda_info, pbe_lsd_info, pbe_lda_eval, pbe_lsd_eval
 CONTAINS
+
+! **************************************************************************************************
+!> \brief Return PBE parametrization constants (kappa, beta, mu)
+!> \param param PBE parametrization selector
+!> \param kappa exchange enhancement cap parameter
+!> \param beta correlation gradient coefficient
+!> \param mu exchange gradient coefficient
+! **************************************************************************************************
+   SUBROUTINE pbe_get_params(param, kappa, beta, mu)
+      INTEGER, INTENT(IN)                                :: param
+      REAL(KIND=dp), INTENT(OUT)                         :: kappa, beta, mu
+
+      SELECT CASE (param)
+      CASE (xc_pbe_orig)
+         kappa = 0.804_dp
+         beta = 0.066725_dp
+         mu = beta*pi*pi/3.0_dp
+      CASE (xc_pbe_rev)
+         kappa = 1.245_dp
+         beta = 0.066725_dp
+         mu = beta*pi*pi/3.0_dp
+      CASE (xc_pbe_sol)
+         kappa = 0.804_dp
+         beta = 0.046_dp
+         mu = 10.0_dp/81.0_dp
+      CASE DEFAULT
+         CPABORT("Unsupported parametrization")
+      END SELECT
+   END SUBROUTINE pbe_get_params
 
 ! **************************************************************************************************
 !> \brief return various information on the functional
@@ -284,13 +338,21 @@ CONTAINS
 
       INTEGER                                            :: handle, npoints, param
       INTEGER, DIMENSION(2, 3)                           :: bo
-      REAL(KIND=dp)                                      :: epsilon_rho, scale_ec, scale_ex
+      REAL(KIND=dp)                                      :: beta, epsilon_rho, kappa, mu, scale_ec, &
+                                                            scale_ex
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER :: dummy, e_0, e_ndrho, &
          e_ndrho_ndrho, e_ndrho_ndrho_ndrho, e_ndrho_ndrho_rho, e_ndrho_rho, e_ndrho_rho_rho, &
          e_rho, e_rho_rho, e_rho_rho_rho, norm_drho, rho
       TYPE(xc_derivative_type), POINTER                  :: deriv
 
       CALL timeset(routineN, handle)
+
+      IF (grad_deriv < 0) THEN
+         CPABORT("Negative derivative orders not supported")
+      END IF
+      IF (grad_deriv > 3) THEN
+         CPABORT("derivatives bigger than 3 not implemented")
+      END IF
 
       CALL xc_rho_set_get(rho_set, rho=rho, &
                           norm_drho=norm_drho, local_bounds=bo, rho_cutoff=epsilon_rho)
@@ -345,32 +407,301 @@ CONTAINS
                                          [deriv_norm_drho, deriv_norm_drho, deriv_norm_drho], allocate_deriv=.TRUE.)
          CALL xc_derivative_get(deriv, deriv_data=e_ndrho_ndrho_ndrho)
       END IF
-      IF (grad_deriv > 3) THEN
-         CPABORT("derivatives bigger than 3 not implemented")
-      END IF
 
       CALL section_vals_val_get(pbe_params, "scale_c", r_val=scale_ec)
       CALL section_vals_val_get(pbe_params, "scale_x", r_val=scale_ex)
       CALL section_vals_val_get(pbe_params, "parametrization", i_val=param)
+      CALL pbe_get_params(param, kappa, beta, mu)
 
+      IF (npoints <= 0 .OR. (ABS(scale_ex) <= 0.0_dp .AND. ABS(scale_ec) <= 0.0_dp)) THEN
+         CALL timestop(handle)
+         RETURN
+      END IF
+
+      IF (grad_deriv == 0) THEN
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP SHARED(rho,norm_drho,e_0,npoints,epsilon_rho,kappa,beta,mu,scale_ec,scale_ex)
+         CALL pbe_lda_calc_d0(npoints=npoints, rho=rho, norm_drho=norm_drho, e_0=e_0, &
+                              epsilon_rho=epsilon_rho, kappa=kappa, beta=beta, mu=mu, &
+                              scale_ec=scale_ec, scale_ex=scale_ex)
+!$OMP END PARALLEL
+      ELSE IF (grad_deriv == 1) THEN
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP SHARED(rho,norm_drho,e_0,e_rho,e_ndrho,npoints,epsilon_rho,kappa,beta,mu,scale_ec,scale_ex)
+         CALL pbe_lda_calc_d1(npoints=npoints, rho=rho, norm_drho=norm_drho, &
+                              e_0=e_0, e_rho=e_rho, e_ndrho=e_ndrho, &
+                              epsilon_rho=epsilon_rho, kappa=kappa, beta=beta, mu=mu, &
+                              scale_ec=scale_ec, scale_ex=scale_ex)
+!$OMP END PARALLEL
+      ELSE
 !$OMP PARALLEL DEFAULT(NONE), &
 !$OMP SHARED(rho,norm_drho,e_0,e_rho,e_ndrho,e_rho_rho,e_ndrho_rho),&
 !$OMP SHARED(e_ndrho_ndrho,e_rho_rho_rho,e_ndrho_rho_rho,e_ndrho_ndrho_rho),&
 !$OMP SHARED(e_ndrho_ndrho_ndrho,grad_deriv,npoints,epsilon_rho),&
-!$OMP SHARED(pbe_params),&
 !$OMP SHARED(param,scale_ec,scale_ex)
-      CALL pbe_lda_calc(rho=rho, norm_drho=norm_drho, &
-                        e_0=e_0, e_rho=e_rho, e_ndrho=e_ndrho, e_rho_rho=e_rho_rho, &
-                        e_ndrho_rho=e_ndrho_rho, e_ndrho_ndrho=e_ndrho_ndrho, &
-                        e_rho_rho_rho=e_rho_rho_rho, e_ndrho_rho_rho=e_ndrho_rho_rho, &
-                        e_ndrho_ndrho_rho=e_ndrho_ndrho_rho, e_ndrho_ndrho_ndrho=e_ndrho_ndrho_ndrho, &
-                        grad_deriv=grad_deriv, &
-                        npoints=npoints, epsilon_rho=epsilon_rho, &
-                        param=param, scale_ec=scale_ec, scale_ex=scale_ex)
+         CALL pbe_lda_calc(rho=rho, norm_drho=norm_drho, &
+                           e_0=e_0, e_rho=e_rho, e_ndrho=e_ndrho, e_rho_rho=e_rho_rho, &
+                           e_ndrho_rho=e_ndrho_rho, e_ndrho_ndrho=e_ndrho_ndrho, &
+                           e_rho_rho_rho=e_rho_rho_rho, e_ndrho_rho_rho=e_ndrho_rho_rho, &
+                           e_ndrho_ndrho_rho=e_ndrho_ndrho_rho, e_ndrho_ndrho_ndrho=e_ndrho_ndrho_ndrho, &
+                           grad_deriv=grad_deriv, &
+                           npoints=npoints, epsilon_rho=epsilon_rho, &
+                           param=param, scale_ec=scale_ec, scale_ex=scale_ex)
 !$OMP END PARALLEL
+      END IF
 
       CALL timestop(handle)
    END SUBROUTINE pbe_lda_eval
+
+! **************************************************************************************************
+!> \brief Fast block-compacted 0th-order PBE evaluation for spin-unpolarized densities
+!> \param npoints number of grid points
+!> \param rho total electron density
+!> \param norm_drho gradient norm of total electron density
+!> \param e_0 accumulated energy density
+!> \param epsilon_rho density cutoff
+!> \param kappa PBE exchange cap parameter
+!> \param beta PBE correlation gradient coefficient
+!> \param mu PBE exchange gradient coefficient
+!> \param scale_ec correlation scaling factor
+!> \param scale_ex exchange scaling factor
+! **************************************************************************************************
+   SUBROUTINE pbe_lda_calc_d0(npoints, rho, norm_drho, e_0, epsilon_rho, &
+                              kappa, beta, mu, scale_ec, scale_ex)
+      INTEGER, INTENT(IN)                                :: npoints
+      REAL(KIND=dp), DIMENSION(npoints), INTENT(IN)      :: rho, norm_drho
+      REAL(KIND=dp), DIMENSION(npoints), INTENT(INOUT)   :: e_0
+      REAL(KIND=dp), INTENT(IN)                          :: epsilon_rho, kappa, beta, mu, scale_ec, &
+                                                            scale_ex
+
+      INTEGER                                            :: i2, ib, ii, k, nact
+      INTEGER, DIMENSION(pbe_blk_size)                   :: idx
+      LOGICAL                                            :: do_ec, do_ex
+      REAL(KIND=dp) :: a_var, beta_ov_g, ec0, ec_gga, em1, ex_u, ex_v, fx, gp, inv_dx, inv_gp, &
+         inv_o, inv_r, inv_r13, kf, ks, lg, mu_ov_k, r, r13, rho_cut, rs, rs_32, rs_h, rs_sq, s2, &
+         s_val, t2, t_lin, t_val, u_pw, x_exp, y, y_yy
+      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, nd_b, r13_b, r_b
+
+      rho_cut = MAX(epsilon_rho, 0.0_dp)
+      do_ex = (ABS(scale_ex) > 0.0_dp)
+      do_ec = (ABS(scale_ec) > 0.0_dp)
+      mu_ov_k = mu/kappa
+      beta_ov_g = beta*pbe_inv_gamma
+
+!$OMP DO SCHEDULE(DYNAMIC, 1)
+      DO ib = 1, npoints, pbe_blk_size
+         i2 = MIN(ib + pbe_blk_size - 1, npoints)
+         nact = 0
+         DO ii = ib, i2
+            r = rho(ii)
+            IF (r > rho_cut) THEN
+               nact = nact + 1
+               idx(nact) = ii
+               r_b(nact) = r
+               nd_b(nact) = norm_drho(ii)
+            END IF
+         END DO
+         IF (nact == 0) CYCLE
+
+         DO k = 1, nact
+            r13_b(k) = r_b(k)**pbe_third
+            de0(k) = 0.0_dp
+         END DO
+
+         IF (do_ex) THEN
+            DO k = 1, nact
+               r = r_b(k)
+               kf = pbe_c_kf*r13_b(k)
+               ex_u = (-0.75_dp*pbe_inv_pi)*kf
+               s_val = nd_b(k)*(0.5_dp/(kf*r))
+               s2 = s_val*s_val
+               inv_dx = 1.0_dp/(1.0_dp + mu_ov_k*s2)
+               fx = 1.0_dp + mu*s2*inv_dx
+               de0(k) = scale_ex*((r*ex_u)*fx)
+            END DO
+         END IF
+
+         IF (do_ec) THEN
+            DO k = 1, nact
+               r = r_b(k)
+               r13 = r13_b(k)
+               inv_r = 1.0_dp/r
+               inv_r13 = 1.0_dp/r13
+               rs = pbe_c_rs*inv_r13
+               rs_h = SQRT(rs)
+               rs_32 = rs_h*rs
+               rs_sq = rs*rs
+
+               gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*rs_32 + pw92_b4_1*rs_sq
+               inv_gp = 1.0_dp/gp
+               u_pw = pw92_inv_2A1*inv_gp
+               lg = LOG(1.0_dp + u_pw)
+               t_lin = 1.0_dp + pw92_a1_1*rs
+               ec0 = (-2.0_dp*pw92_A1)*t_lin*lg
+
+               kf = pbe_c_kf*r13
+               ks = 2.0_dp*SQRT(kf*pbe_inv_pi)
+               t_val = nd_b(k)*(0.5_dp*(inv_r/ks))
+               t2 = t_val*t_val
+               x_exp = -ec0*pbe_inv_gamma
+               ex_v = EXP(x_exp)
+               em1 = ex_v - 1.0_dp
+               a_var = beta_ov_g/em1
+               y = a_var*t2
+               y_yy = y + y*y
+               inv_o = 1.0_dp/(1.0_dp + ex_v*y_yy)
+               ec_gga = -pbe_gamma*LOG(1.0_dp + em1*inv_o)
+               de0(k) = de0(k) + scale_ec*(r*ec_gga)
+            END DO
+         END IF
+
+         DO k = 1, nact
+            ii = idx(k)
+            e_0(ii) = e_0(ii) + de0(k)
+         END DO
+      END DO
+!$OMP END DO
+   END SUBROUTINE pbe_lda_calc_d0
+
+! **************************************************************************************************
+!> \brief Fast block-compacted 0th+1st-order PBE evaluation for spin-unpolarized densities
+!> \param npoints number of grid points
+!> \param rho total electron density
+!> \param norm_drho gradient norm of total electron density
+!> \param e_0 accumulated energy density
+!> \param e_rho accumulated dE/drho
+!> \param e_ndrho accumulated dE/d(|grad rho|)
+!> \param epsilon_rho density cutoff
+!> \param kappa PBE exchange cap parameter
+!> \param beta PBE correlation gradient coefficient
+!> \param mu PBE exchange gradient coefficient
+!> \param scale_ec correlation scaling factor
+!> \param scale_ex exchange scaling factor
+! **************************************************************************************************
+   SUBROUTINE pbe_lda_calc_d1(npoints, rho, norm_drho, e_0, e_rho, e_ndrho, epsilon_rho, &
+                              kappa, beta, mu, scale_ec, scale_ex)
+      INTEGER, INTENT(IN)                                :: npoints
+      REAL(KIND=dp), DIMENSION(npoints), INTENT(IN)      :: rho, norm_drho
+      REAL(KIND=dp), DIMENSION(npoints), INTENT(INOUT)   :: e_0, e_rho, e_ndrho
+      REAL(KIND=dp), INTENT(IN)                          :: epsilon_rho, kappa, beta, mu, scale_ec, &
+                                                            scale_ex
+
+      INTEGER                                            :: i2, ib, ii, k, nact
+      INTEGER, DIMENSION(pbe_blk_size)                   :: idx
+      LOGICAL                                            :: do_ec, do_ex
+      REAL(KIND=dp) :: a_var, beta_ov_g, dec0_drs, dec_decu, dfx_ds, dgp, dh_dt, ec0, ec0_rho, &
+         ec_gga, ec_gga_rho, em1, ex_u, ex_v, fx, gp, inv_dx, inv_gp, inv_o, inv_q, inv_r, &
+         inv_r13, inv_rsh, kf, ks, lg, mu_ov_k, one_p_2y_ov_o, r, r13, r_ex, rho_cut, rs, rs_32, &
+         rs_h, rs_rho, rs_sq, s2, s_nd, s_val, t2, t_lin, t_nd, t_rho, t_val, u_pw, x_exp, y, y_yy
+      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, dend, der, nd_b, r13_b, r_b
+
+      rho_cut = MAX(epsilon_rho, 0.0_dp)
+      do_ex = (ABS(scale_ex) > 0.0_dp)
+      do_ec = (ABS(scale_ec) > 0.0_dp)
+      mu_ov_k = mu/kappa
+      beta_ov_g = beta*pbe_inv_gamma
+
+!$OMP DO SCHEDULE(DYNAMIC, 1)
+      DO ib = 1, npoints, pbe_blk_size
+         i2 = MIN(ib + pbe_blk_size - 1, npoints)
+         nact = 0
+         DO ii = ib, i2
+            r = rho(ii)
+            IF (r > rho_cut) THEN
+               nact = nact + 1
+               idx(nact) = ii
+               r_b(nact) = r
+               nd_b(nact) = norm_drho(ii)
+            END IF
+         END DO
+         IF (nact == 0) CYCLE
+
+         DO k = 1, nact
+            r13_b(k) = r_b(k)**pbe_third
+            de0(k) = 0.0_dp
+            der(k) = 0.0_dp
+            dend(k) = 0.0_dp
+         END DO
+
+         IF (do_ex) THEN
+            DO k = 1, nact
+               r = r_b(k)
+               kf = pbe_c_kf*r13_b(k)
+               ex_u = (-0.75_dp*pbe_inv_pi)*kf
+               s_nd = 0.5_dp/(kf*r)
+               s_val = nd_b(k)*s_nd
+               s2 = s_val*s_val
+               inv_dx = 1.0_dp/(1.0_dp + mu_ov_k*s2)
+               fx = 1.0_dp + mu*s2*inv_dx
+               r_ex = r*ex_u
+               dfx_ds = (2.0_dp*mu*s_val)*(inv_dx*inv_dx)
+               de0(k) = scale_ex*(r_ex*fx)
+               der(k) = scale_ex*(((4.0_dp/3.0_dp)*ex_u)*(fx - s_val*dfx_ds))
+               dend(k) = scale_ex*((r_ex*dfx_ds)*s_nd)
+            END DO
+         END IF
+
+         IF (do_ec) THEN
+            DO k = 1, nact
+               r = r_b(k)
+               r13 = r13_b(k)
+               inv_r = 1.0_dp/r
+               inv_r13 = 1.0_dp/r13
+               rs = pbe_c_rs*inv_r13
+               rs_h = SQRT(rs)
+               inv_rsh = 1.0_dp/rs_h
+               rs_32 = rs_h*rs
+               rs_sq = rs*rs
+
+               gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*rs_32 + pw92_b4_1*rs_sq
+               inv_gp = 1.0_dp/gp
+               u_pw = pw92_inv_2A1*inv_gp
+               lg = LOG(1.0_dp + u_pw)
+               t_lin = 1.0_dp + pw92_a1_1*rs
+               ec0 = (-2.0_dp*pw92_A1)*t_lin*lg
+               dgp = 0.5_dp*pw92_b1_1*inv_rsh + pw92_b2_1 + 1.5_dp*pw92_b3_1*rs_h + &
+                     2.0_dp*pw92_b4_1*rs
+               dec0_drs = ((t_lin*(inv_gp*inv_gp))*dgp)/(1.0_dp + u_pw) - &
+                          (2.0_dp*pw92_A1*pw92_a1_1)*lg
+
+               kf = pbe_c_kf*r13
+               ks = 2.0_dp*SQRT(kf*pbe_inv_pi)
+               t_nd = 0.5_dp*(inv_r/ks)
+               t_val = nd_b(k)*t_nd
+               t2 = t_val*t_val
+               x_exp = -ec0*pbe_inv_gamma
+               ex_v = EXP(x_exp)
+               em1 = ex_v - 1.0_dp
+               a_var = beta_ov_g/em1
+               y = a_var*t2
+               y_yy = y + y*y
+               inv_q = 1.0_dp/(1.0_dp + y_yy)
+               inv_o = 1.0_dp/(1.0_dp + ex_v*y_yy)
+               ec_gga = -pbe_gamma*LOG(1.0_dp + em1*inv_o)
+
+               one_p_2y_ov_o = (1.0_dp + 2.0_dp*y)*inv_o
+               dec_decu = inv_o + (ex_v*(y*inv_q))*one_p_2y_ov_o
+               dh_dt = (2.0_dp*beta)*((t_val*inv_q)*one_p_2y_ov_o)
+               rs_rho = (-pbe_third*rs)*inv_r
+               ec0_rho = dec0_drs*rs_rho
+               t_rho = ((-7.0_dp/6.0_dp)*t_val)*inv_r
+               ec_gga_rho = dec_decu*ec0_rho + dh_dt*t_rho
+
+               de0(k) = de0(k) + scale_ec*(r*ec_gga)
+               der(k) = der(k) + scale_ec*(ec_gga + r*ec_gga_rho)
+               dend(k) = dend(k) + scale_ec*(r*(dh_dt*t_nd))
+            END DO
+         END IF
+
+         DO k = 1, nact
+            ii = idx(k)
+            e_0(ii) = e_0(ii) + de0(k)
+            e_rho(ii) = e_rho(ii) + der(k)
+            e_ndrho(ii) = e_ndrho(ii) + dend(k)
+         END DO
+      END DO
+!$OMP END DO
+   END SUBROUTINE pbe_lda_calc_d1
 
 ! **************************************************************************************************
 !> \brief evaluates the pbe correlation functional for lda
@@ -497,7 +828,7 @@ CONTAINS
       t69 = pi**2
       t627 = 0.1e1_dp/t69/pi
 
-!$OMP DO
+!$OMP DO SCHEDULE(DYNAMIC, 128)
       DO ii = 1, npoints
          my_rho = rho(ii)
          IF (my_rho > epsilon_rho) THEN
@@ -1315,7 +1646,8 @@ CONTAINS
 
       INTEGER                                            :: handle, npoints, param
       INTEGER, DIMENSION(2, 3)                           :: bo
-      REAL(KIND=dp)                                      :: epsilon_rho, scale_ec, scale_ex
+      REAL(KIND=dp)                                      :: beta, epsilon_rho, kappa, mu, scale_ec, &
+                                                            scale_ex
       REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :, :), POINTER :: dummy, e_0, e_ndr, e_ndr_ndr, &
          e_ndr_ra, e_ndr_rb, e_ndra, e_ndra_ndra, e_ndra_ra, e_ndrb, e_ndrb_ndrb, e_ndrb_rb, e_ra, &
          e_ra_ra, e_ra_rb, e_rb, e_rb_rb, norm_drho, norm_drhoa, norm_drhob, rhoa, rhob
@@ -1323,6 +1655,10 @@ CONTAINS
 
       CALL timeset(routineN, handle)
       NULLIFY (deriv)
+
+      IF (grad_deriv < 0) THEN
+         CPABORT("Negative derivative orders not supported")
+      END IF
 
       CALL xc_rho_set_get(rho_set, &
                           rhoa=rhoa, rhob=rhob, norm_drhoa=norm_drhoa, &
@@ -1408,28 +1744,484 @@ CONTAINS
       CALL section_vals_val_get(pbe_params, "scale_c", r_val=scale_ec)
       CALL section_vals_val_get(pbe_params, "scale_x", r_val=scale_ex)
       CALL section_vals_val_get(pbe_params, "parametrization", i_val=param)
+      CALL pbe_get_params(param, kappa, beta, mu)
 
+      IF (npoints <= 0 .OR. (ABS(scale_ex) <= 0.0_dp .AND. ABS(scale_ec) <= 0.0_dp)) THEN
+         CALL timestop(handle)
+         RETURN
+      END IF
+
+      IF (grad_deriv == 0) THEN
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP SHARED(rhoa,rhob,norm_drho,norm_drhoa,norm_drhob,e_0,npoints,epsilon_rho) &
+!$OMP SHARED(kappa,beta,mu,scale_ec,scale_ex)
+         CALL pbe_lsd_calc_d0(npoints=npoints, rhoa=rhoa, rhob=rhob, norm_drho=norm_drho, &
+                              norm_drhoa=norm_drhoa, norm_drhob=norm_drhob, e_0=e_0, &
+                              epsilon_rho=epsilon_rho, kappa=kappa, beta=beta, mu=mu, &
+                              scale_ec=scale_ec, scale_ex=scale_ex)
+!$OMP END PARALLEL
+      ELSE IF (grad_deriv == 1) THEN
+!$OMP PARALLEL DEFAULT(NONE) &
+!$OMP SHARED(rhoa,rhob,norm_drho,norm_drhoa,norm_drhob,e_0,e_ra,e_rb,e_ndr,e_ndra,e_ndrb) &
+!$OMP SHARED(npoints,epsilon_rho,kappa,beta,mu,scale_ec,scale_ex)
+         CALL pbe_lsd_calc_d1(npoints=npoints, rhoa=rhoa, rhob=rhob, norm_drho=norm_drho, &
+                              norm_drhoa=norm_drhoa, norm_drhob=norm_drhob, &
+                              e_0=e_0, e_ra=e_ra, e_rb=e_rb, e_ndr=e_ndr, e_ndra=e_ndra, &
+                              e_ndrb=e_ndrb, epsilon_rho=epsilon_rho, &
+                              kappa=kappa, beta=beta, mu=mu, scale_ec=scale_ec, scale_ex=scale_ex)
+!$OMP END PARALLEL
+      ELSE
 !$OMP PARALLEL DEFAULT(NONE),&
 !$OMP SHARED(rhoa,rhob,norm_drho,norm_drhoa,norm_drhob,e_0,e_ra,e_rb,e_ndra_ra),&
 !$OMP SHARED(e_ndrb_rb,e_ndr_ndr,e_ndra_ndra,e_ndrb_ndrb,e_ndr,e_ndra,e_ndrb),&
 !$OMP SHARED(e_ra_ra,e_ra_rb,e_rb_rb,e_ndr_ra,e_ndr_rb,grad_deriv,npoints),&
 !$OMP SHARED(epsilon_rho,param,scale_ec,scale_ex)
-      CALL pbe_lsd_calc( &
-         rhoa=rhoa, rhob=rhob, norm_drho=norm_drho, norm_drhoa=norm_drhoa, &
-         norm_drhob=norm_drhob, e_0=e_0, e_ra=e_ra, e_rb=e_rb, &
-         e_ra_ndra=e_ndra_ra, &
-         e_rb_ndrb=e_ndrb_rb, e_ndr_ndr=e_ndr_ndr, &
-         e_ndra_ndra=e_ndra_ndra, e_ndrb_ndrb=e_ndrb_ndrb, e_ndr=e_ndr, &
-         e_ndra=e_ndra, e_ndrb=e_ndrb, e_ra_ra=e_ra_ra, &
-         e_ra_rb=e_ra_rb, e_rb_rb=e_rb_rb, e_ra_ndr=e_ndr_ra, &
-         e_rb_ndr=e_ndr_rb, &
-         grad_deriv=grad_deriv, npoints=npoints, &
-         epsilon_rho=epsilon_rho, &
-         param=param, scale_ec=scale_ec, scale_ex=scale_ex)
+         CALL pbe_lsd_calc( &
+            rhoa=rhoa, rhob=rhob, norm_drho=norm_drho, norm_drhoa=norm_drhoa, &
+            norm_drhob=norm_drhob, e_0=e_0, e_ra=e_ra, e_rb=e_rb, &
+            e_ra_ndra=e_ndra_ra, &
+            e_rb_ndrb=e_ndrb_rb, e_ndr_ndr=e_ndr_ndr, &
+            e_ndra_ndra=e_ndra_ndra, e_ndrb_ndrb=e_ndrb_ndrb, e_ndr=e_ndr, &
+            e_ndra=e_ndra, e_ndrb=e_ndrb, e_ra_ra=e_ra_ra, &
+            e_ra_rb=e_ra_rb, e_rb_rb=e_rb_rb, e_ra_ndr=e_ndr_ra, &
+            e_rb_ndr=e_ndr_rb, &
+            grad_deriv=grad_deriv, npoints=npoints, &
+            epsilon_rho=epsilon_rho, &
+            param=param, scale_ec=scale_ec, scale_ex=scale_ex)
 !$OMP END PARALLEL
+      END IF
 
       CALL timestop(handle)
    END SUBROUTINE pbe_lsd_eval
+
+! **************************************************************************************************
+!> \brief Fast block-compacted 0th-order PBE evaluation for spin-polarized densities
+!> \param npoints number of grid points
+!> \param rhoa alpha spin density
+!> \param rhob beta spin density
+!> \param norm_drho total gradient norm |grad (rhoa + rhob)|
+!> \param norm_drhoa alpha gradient norm |grad rhoa|
+!> \param norm_drhob beta gradient norm |grad rhob|
+!> \param e_0 accumulated energy density
+!> \param epsilon_rho density cutoff
+!> \param kappa PBE exchange cap parameter
+!> \param beta PBE correlation gradient coefficient
+!> \param mu PBE exchange gradient coefficient
+!> \param scale_ec correlation scaling factor
+!> \param scale_ex exchange scaling factor
+! **************************************************************************************************
+   SUBROUTINE pbe_lsd_calc_d0(npoints, rhoa, rhob, norm_drho, norm_drhoa, norm_drhob, e_0, &
+                              epsilon_rho, kappa, beta, mu, scale_ec, scale_ex)
+      INTEGER, INTENT(IN)                                :: npoints
+      REAL(KIND=dp), DIMENSION(npoints), INTENT(IN)      :: rhoa, rhob, norm_drho, norm_drhoa, &
+                                                            norm_drhob
+      REAL(KIND=dp), DIMENSION(npoints), INTENT(INOUT)   :: e_0
+      REAL(KIND=dp), INTENT(IN)                          :: epsilon_rho, kappa, beta, mu, scale_ec, &
+                                                            scale_ex
+
+      INTEGER                                            :: i2, ib, ii, k, nact
+      INTEGER, DIMENSION(pbe_blk_size)                   :: idx
+      LOGICAL                                            :: do_ec, do_ex
+      REAL(KIND=dp) :: a2, a_var, ab, alc, b2, beta_ov_g, ca, cb, chi, chi2, chi4, d1, d2, ec0, &
+         ec1, ec_gga, ec_u, em1, ex_ua, ex_ub, ex_v, f_mid, f_spin, fxa, fxb, gamma_phi3, gp, &
+         inv_d1d2, inv_dxa, inv_dxb, inv_gp, inv_o, inv_phi, inv_r, inv_r13, kf, kf_a, kf_b, ks, &
+         lg, mu_ov_k, om_chi, om_chi4, op_chi, phi, phi3, r, r13, ra, rb, rs, rs_32, rs_h, rs_sq, &
+         sa, sa2, sb, sb2, t2, t_lin, t_val, u_pw, x_exp, y, y_yy
+      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, nd_b, nda_b, ndb_b, ra13_b, ra_b, &
+                                                            rb13_b, rb_b
+
+      do_ex = (ABS(scale_ex) > 0.0_dp)
+      do_ec = (ABS(scale_ec) > 0.0_dp)
+      mu_ov_k = mu/kappa
+      beta_ov_g = beta*pbe_inv_gamma
+
+!$OMP DO SCHEDULE(DYNAMIC, 1)
+      DO ib = 1, npoints, pbe_blk_size
+         i2 = MIN(ib + pbe_blk_size - 1, npoints)
+         nact = 0
+         DO ii = ib, i2
+            ra = MAX(rhoa(ii), 0.0_dp)
+            rb = MAX(rhob(ii), 0.0_dp)
+            IF (ra + rb > epsilon_rho) THEN
+               nact = nact + 1
+               idx(nact) = ii
+               ra_b(nact) = MAX(pbe_spin_floor, ra)
+               rb_b(nact) = MAX(pbe_spin_floor, rb)
+               nd_b(nact) = norm_drho(ii)
+               nda_b(nact) = norm_drhoa(ii)
+               ndb_b(nact) = norm_drhob(ii)
+            END IF
+         END DO
+         IF (nact == 0) CYCLE
+
+         DO k = 1, nact
+            ra13_b(k) = ra_b(k)**pbe_third
+            rb13_b(k) = rb_b(k)**pbe_third
+            de0(k) = 0.0_dp
+         END DO
+
+         IF (do_ex) THEN
+            DO k = 1, nact
+               ra = ra_b(k)
+               kf_a = pbe_c_kf_spin*ra13_b(k)
+               ex_ua = (-0.75_dp*pbe_inv_pi)*kf_a
+               sa = nda_b(k)*(0.5_dp/(kf_a*ra))
+               sa2 = sa*sa
+               inv_dxa = 1.0_dp/(1.0_dp + mu_ov_k*sa2)
+               fxa = 1.0_dp + mu*sa2*inv_dxa
+
+               rb = rb_b(k)
+               kf_b = pbe_c_kf_spin*rb13_b(k)
+               ex_ub = (-0.75_dp*pbe_inv_pi)*kf_b
+               sb = ndb_b(k)*(0.5_dp/(kf_b*rb))
+               sb2 = sb*sb
+               inv_dxb = 1.0_dp/(1.0_dp + mu_ov_k*sb2)
+               fxb = 1.0_dp + mu*sb2*inv_dxb
+
+               de0(k) = scale_ex*((ra*ex_ua)*fxa + (rb*ex_ub)*fxb)
+            END DO
+         END IF
+
+         IF (do_ec) THEN
+            DO k = 1, nact
+               ra = ra_b(k)
+               rb = rb_b(k)
+               r = ra + rb
+               inv_r = 1.0_dp/r
+               r13 = r**pbe_third
+               inv_r13 = 1.0_dp/r13
+               rs = pbe_c_rs*inv_r13
+               rs_h = SQRT(rs)
+               rs_32 = rs_h*rs
+               rs_sq = rs*rs
+
+               gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*rs_32 + pw92_b4_1*rs_sq
+               inv_gp = 1.0_dp/gp
+               u_pw = pw92_inv_2A1*inv_gp
+               lg = LOG(1.0_dp + u_pw)
+               t_lin = 1.0_dp + pw92_a1_1*rs
+               ec0 = (-2.0_dp*pw92_A1)*t_lin*lg
+
+               gp = pw92_b1_2*rs_h + pw92_b2_2*rs + pw92_b3_2*rs_32 + pw92_b4_2*rs_sq
+               inv_gp = 1.0_dp/gp
+               u_pw = pw92_inv_2A2*inv_gp
+               lg = LOG(1.0_dp + u_pw)
+               t_lin = 1.0_dp + pw92_a1_2*rs
+               ec1 = (-2.0_dp*pw92_A2)*t_lin*lg
+
+               gp = pw92_b1_3*rs_h + pw92_b2_3*rs + pw92_b3_3*rs_32 + pw92_b4_3*rs_sq
+               inv_gp = 1.0_dp/gp
+               u_pw = pw92_inv_2A3*inv_gp
+               lg = LOG(1.0_dp + u_pw)
+               t_lin = 1.0_dp + pw92_a1_3*rs
+               alc = (2.0_dp*pw92_A3)*t_lin*lg
+
+               chi = (ra - rb)*inv_r
+               op_chi = (2.0_dp*ra)*inv_r
+               om_chi = (2.0_dp*rb)*inv_r
+               ca = pbe_cbrt2*(ra13_b(k)*inv_r13)
+               cb = pbe_cbrt2*(rb13_b(k)*inv_r13)
+               a2 = ca*ca
+               b2 = cb*cb
+               ab = ca*cb
+               d1 = (a2 + ab) + b2
+               d2 = ((a2 + ca) + 1.0_dp)*((b2 + cb) + 1.0_dp)
+               inv_d1d2 = 1.0_dp/(d1*d2)
+               chi2 = chi*chi
+               chi4 = chi2*chi2
+               f_mid = (a2 + b2) + ab*((ab + (ca + cb)) + 1.0_dp)
+               f_spin = ((2.0_dp*pbe_f_denom_inv)*chi2)*(f_mid*inv_d1d2)
+               om_chi4 = (op_chi*om_chi)*(1.0_dp + chi2)
+               ec_u = ec0 + ((alc*f_spin)*pbe_inv_fz20)*om_chi4 + ((ec1 - ec0)*f_spin)*chi4
+
+               phi = 0.5_dp*(a2 + b2)
+               phi3 = (phi*phi)*phi
+               inv_phi = 1.0_dp/phi
+               kf = pbe_c_kf*r13
+               ks = 2.0_dp*SQRT(kf*pbe_inv_pi)
+               t_val = nd_b(k)*((0.5_dp*inv_phi)*(inv_r/ks))
+               t2 = t_val*t_val
+               x_exp = (-ec_u*pbe_inv_gamma)/phi3
+               ex_v = EXP(x_exp)
+               em1 = ex_v - 1.0_dp
+               a_var = beta_ov_g/em1
+               y = a_var*t2
+               y_yy = y + y*y
+               inv_o = 1.0_dp/(1.0_dp + ex_v*y_yy)
+               gamma_phi3 = pbe_gamma*phi3
+               ec_gga = -gamma_phi3*LOG(1.0_dp + em1*inv_o)
+               de0(k) = de0(k) + scale_ec*(r*ec_gga)
+            END DO
+         END IF
+
+         DO k = 1, nact
+            ii = idx(k)
+            e_0(ii) = e_0(ii) + de0(k)
+         END DO
+      END DO
+!$OMP END DO
+   END SUBROUTINE pbe_lsd_calc_d0
+
+! **************************************************************************************************
+!> \brief Fast block-compacted 0th+1st-order PBE evaluation for spin-polarized densities
+!> \param npoints number of grid points
+!> \param rhoa alpha spin density
+!> \param rhob beta spin density
+!> \param norm_drho total gradient norm |grad (rhoa + rhob)|
+!> \param norm_drhoa alpha gradient norm |grad rhoa|
+!> \param norm_drhob beta gradient norm |grad rhob|
+!> \param e_0 accumulated energy density
+!> \param e_ra accumulated dE/drhoa
+!> \param e_rb accumulated dE/drhob
+!> \param e_ndr accumulated dE/d(|grad rho|)
+!> \param e_ndra accumulated dE/d(|grad rhoa|)
+!> \param e_ndrb accumulated dE/d(|grad rhob|)
+!> \param epsilon_rho density cutoff
+!> \param kappa PBE exchange cap parameter
+!> \param beta PBE correlation gradient coefficient
+!> \param mu PBE exchange gradient coefficient
+!> \param scale_ec correlation scaling factor
+!> \param scale_ex exchange scaling factor
+! **************************************************************************************************
+   SUBROUTINE pbe_lsd_calc_d1(npoints, rhoa, rhob, norm_drho, norm_drhoa, norm_drhob, &
+                              e_0, e_ra, e_rb, e_ndr, e_ndra, e_ndrb, &
+                              epsilon_rho, kappa, beta, mu, scale_ec, scale_ex)
+      INTEGER, INTENT(IN)                                :: npoints
+      REAL(KIND=dp), DIMENSION(npoints), INTENT(IN)      :: rhoa, rhob, norm_drho, norm_drhoa, &
+                                                            norm_drhob
+      REAL(KIND=dp), DIMENSION(npoints), INTENT(INOUT)   :: e_0, e_ra, e_rb, e_ndr, e_ndra, e_ndrb
+      REAL(KIND=dp), INTENT(IN)                          :: epsilon_rho, kappa, beta, mu, scale_ec, &
+                                                            scale_ex
+
+      INTEGER                                            :: i2, ib, ii, k, nact
+      INTEGER, DIMENSION(pbe_blk_size)                   :: idx
+      LOGICAL                                            :: do_ec, do_ex
+      REAL(KIND=dp) :: a2, a_var, ab, alc, b2, beta_ov_g, ca, cb, chi, chi2, chi3, chi4, d1, d12, &
+         d2, d_ab, dalc, dchi_dra, dchi_drb, dec0, dec1, dec_dchi, dec_decu, dec_dphi, dec_dr, &
+         dec_dra, dec_drb, dec_drs, df_dchi, dfx_dsa, dfx_dsb, dgp, dh_dt, diff_ec, dphi_dchi, &
+         dphi_dra, dphi_drb, dt_dphi, ec0, ec1, ec_gga, ec_u, ecgga_dra, ecgga_drb, em1, ex_ua, &
+         ex_ub, ex_v, f_mid, f_spin, fxa, fxb, gamma_phi3, gp, inv_3ab, inv_all, inv_d1d2, &
+         inv_dxa, inv_dxb, inv_gp, inv_o, inv_phi, inv_q, inv_r, inv_r13, inv_r2, inv_rsh, kf, &
+         kf_a, kf_b, ks, lg, mu_ov_k, om_chi, om_chi4, one_p_2y_ov_o, op_chi, phi
+      REAL(KIND=dp) :: phi2, phi3, r, r13, r_exa, r_exb, ra, rb, rs, rs_32, rs_h, rs_rho, rs_sq, &
+         s_nda, s_ndb, sa, sa2, sb, sb2, t2, t_dr, t_dra, t_drb, t_lin, t_nd, t_val, three_ab, &
+         u_pw, x_exp, y, y_yy
+      REAL(KIND=dp), DIMENSION(pbe_blk_size)             :: de0, dend, denda, dendb, dera, derb, &
+                                                            nd_b, nda_b, ndb_b, ra13_b, ra_b, &
+                                                            rb13_b, rb_b
+
+      do_ex = (ABS(scale_ex) > 0.0_dp)
+      do_ec = (ABS(scale_ec) > 0.0_dp)
+      mu_ov_k = mu/kappa
+      beta_ov_g = beta*pbe_inv_gamma
+
+!$OMP DO SCHEDULE(DYNAMIC, 1)
+      DO ib = 1, npoints, pbe_blk_size
+         i2 = MIN(ib + pbe_blk_size - 1, npoints)
+         nact = 0
+         DO ii = ib, i2
+            ra = MAX(rhoa(ii), 0.0_dp)
+            rb = MAX(rhob(ii), 0.0_dp)
+            IF (ra + rb > epsilon_rho) THEN
+               nact = nact + 1
+               idx(nact) = ii
+               ra_b(nact) = MAX(pbe_spin_floor, ra)
+               rb_b(nact) = MAX(pbe_spin_floor, rb)
+               nd_b(nact) = norm_drho(ii)
+               nda_b(nact) = norm_drhoa(ii)
+               ndb_b(nact) = norm_drhob(ii)
+            END IF
+         END DO
+         IF (nact == 0) CYCLE
+
+         DO k = 1, nact
+            ra13_b(k) = ra_b(k)**pbe_third
+            rb13_b(k) = rb_b(k)**pbe_third
+            de0(k) = 0.0_dp
+            dera(k) = 0.0_dp
+            derb(k) = 0.0_dp
+         END DO
+
+         IF (do_ex) THEN
+            DO k = 1, nact
+               ra = ra_b(k)
+               kf_a = pbe_c_kf_spin*ra13_b(k)
+               ex_ua = (-0.75_dp*pbe_inv_pi)*kf_a
+               s_nda = 0.5_dp/(kf_a*ra)
+               sa = nda_b(k)*s_nda
+               sa2 = sa*sa
+               inv_dxa = 1.0_dp/(1.0_dp + mu_ov_k*sa2)
+               fxa = 1.0_dp + mu*sa2*inv_dxa
+               r_exa = ra*ex_ua
+               dfx_dsa = (2.0_dp*mu*sa)*(inv_dxa*inv_dxa)
+
+               rb = rb_b(k)
+               kf_b = pbe_c_kf_spin*rb13_b(k)
+               ex_ub = (-0.75_dp*pbe_inv_pi)*kf_b
+               s_ndb = 0.5_dp/(kf_b*rb)
+               sb = ndb_b(k)*s_ndb
+               sb2 = sb*sb
+               inv_dxb = 1.0_dp/(1.0_dp + mu_ov_k*sb2)
+               fxb = 1.0_dp + mu*sb2*inv_dxb
+               r_exb = rb*ex_ub
+               dfx_dsb = (2.0_dp*mu*sb)*(inv_dxb*inv_dxb)
+
+               de0(k) = scale_ex*(r_exa*fxa + r_exb*fxb)
+               dera(k) = scale_ex*(((4.0_dp/3.0_dp)*ex_ua)*(fxa - sa*dfx_dsa))
+               derb(k) = scale_ex*(((4.0_dp/3.0_dp)*ex_ub)*(fxb - sb*dfx_dsb))
+               denda(k) = scale_ex*((r_exa*dfx_dsa)*s_nda)
+               dendb(k) = scale_ex*((r_exb*dfx_dsb)*s_ndb)
+            END DO
+         END IF
+
+         IF (do_ec) THEN
+            DO k = 1, nact
+               ra = ra_b(k)
+               rb = rb_b(k)
+               r = ra + rb
+               inv_r = 1.0_dp/r
+               r13 = r**pbe_third
+               inv_r13 = 1.0_dp/r13
+               rs = pbe_c_rs*inv_r13
+               rs_h = SQRT(rs)
+               inv_rsh = 1.0_dp/rs_h
+               rs_32 = rs_h*rs
+               rs_sq = rs*rs
+
+               gp = pw92_b1_1*rs_h + pw92_b2_1*rs + pw92_b3_1*rs_32 + pw92_b4_1*rs_sq
+               inv_gp = 1.0_dp/gp
+               u_pw = pw92_inv_2A1*inv_gp
+               lg = LOG(1.0_dp + u_pw)
+               t_lin = 1.0_dp + pw92_a1_1*rs
+               ec0 = (-2.0_dp*pw92_A1)*t_lin*lg
+               dgp = 0.5_dp*pw92_b1_1*inv_rsh + pw92_b2_1 + 1.5_dp*pw92_b3_1*rs_h + &
+                     2.0_dp*pw92_b4_1*rs
+               dec0 = ((t_lin*(inv_gp*inv_gp))*dgp)/(1.0_dp + u_pw) - &
+                      (2.0_dp*pw92_A1*pw92_a1_1)*lg
+
+               gp = pw92_b1_2*rs_h + pw92_b2_2*rs + pw92_b3_2*rs_32 + pw92_b4_2*rs_sq
+               inv_gp = 1.0_dp/gp
+               u_pw = pw92_inv_2A2*inv_gp
+               lg = LOG(1.0_dp + u_pw)
+               t_lin = 1.0_dp + pw92_a1_2*rs
+               ec1 = (-2.0_dp*pw92_A2)*t_lin*lg
+               dgp = 0.5_dp*pw92_b1_2*inv_rsh + pw92_b2_2 + 1.5_dp*pw92_b3_2*rs_h + &
+                     2.0_dp*pw92_b4_2*rs
+               dec1 = ((t_lin*(inv_gp*inv_gp))*dgp)/(1.0_dp + u_pw) - &
+                      (2.0_dp*pw92_A2*pw92_a1_2)*lg
+
+               gp = pw92_b1_3*rs_h + pw92_b2_3*rs + pw92_b3_3*rs_32 + pw92_b4_3*rs_sq
+               inv_gp = 1.0_dp/gp
+               u_pw = pw92_inv_2A3*inv_gp
+               lg = LOG(1.0_dp + u_pw)
+               t_lin = 1.0_dp + pw92_a1_3*rs
+               alc = (2.0_dp*pw92_A3)*t_lin*lg
+               dgp = 0.5_dp*pw92_b1_3*inv_rsh + pw92_b2_3 + 1.5_dp*pw92_b3_3*rs_h + &
+                     2.0_dp*pw92_b4_3*rs
+               dalc = (2.0_dp*pw92_A3*pw92_a1_3)*lg - &
+                      ((t_lin*(inv_gp*inv_gp))*dgp)/(1.0_dp + u_pw)
+
+               chi = (ra - rb)*inv_r
+               op_chi = (2.0_dp*ra)*inv_r
+               om_chi = (2.0_dp*rb)*inv_r
+               ca = pbe_cbrt2*(ra13_b(k)*inv_r13)
+               cb = pbe_cbrt2*(rb13_b(k)*inv_r13)
+               a2 = ca*ca
+               b2 = cb*cb
+               ab = ca*cb
+               d1 = (a2 + ab) + b2
+               d2 = ((a2 + ca) + 1.0_dp)*((b2 + cb) + 1.0_dp)
+               d12 = d1*d2
+               three_ab = 3.0_dp*ab
+               inv_all = 1.0_dp/(d12*three_ab)
+               inv_d1d2 = three_ab*inv_all
+               inv_3ab = d12*inv_all
+
+               chi2 = chi*chi
+               chi3 = chi2*chi
+               chi4 = chi2*chi2
+               f_mid = (a2 + b2) + ab*((ab + (ca + cb)) + 1.0_dp)
+               f_spin = ((2.0_dp*pbe_f_denom_inv)*chi2)*(f_mid*inv_d1d2)
+               om_chi4 = (op_chi*om_chi)*(1.0_dp + chi2)
+               diff_ec = ec1 - ec0
+               ec_u = ec0 + ((alc*f_spin)*pbe_inv_fz20)*om_chi4 + (diff_ec*f_spin)*chi4
+               d_ab = (2.0_dp*chi)*(d2*inv_d1d2)
+               df_dchi = d_ab*((4.0_dp/3.0_dp)*pbe_f_denom_inv)
+               dec_drs = dec0 + ((dalc*f_spin)*pbe_inv_fz20)*om_chi4 + &
+                         ((dec1 - dec0)*f_spin)*chi4
+               dec_dchi = diff_ec*(df_dchi*chi4 + 4.0_dp*(f_spin*chi3)) + &
+                          (alc*pbe_inv_fz20)*(df_dchi*om_chi4 - 4.0_dp*(f_spin*chi3))
+
+               phi = 0.5_dp*(a2 + b2)
+               phi2 = phi*phi
+               phi3 = phi2*phi
+               inv_phi = 1.0_dp/phi
+               kf = pbe_c_kf*r13
+               ks = 2.0_dp*SQRT(kf*pbe_inv_pi)
+               t_nd = (0.5_dp*inv_phi)*(inv_r/ks)
+               t_val = nd_b(k)*t_nd
+               t2 = t_val*t_val
+               x_exp = (-ec_u*pbe_inv_gamma)/phi3
+               ex_v = EXP(x_exp)
+               em1 = ex_v - 1.0_dp
+               a_var = beta_ov_g/em1
+               y = a_var*t2
+               y_yy = y + y*y
+               inv_q = 1.0_dp/(1.0_dp + y_yy)
+               inv_o = 1.0_dp/(1.0_dp + ex_v*y_yy)
+               one_p_2y_ov_o = (1.0_dp + 2.0_dp*y)*inv_o
+               dec_decu = inv_o + (ex_v*(y*inv_q))*one_p_2y_ov_o
+               dh_dt = (2.0_dp*beta*phi3)*((t_val*inv_q)*one_p_2y_ov_o)
+               gamma_phi3 = pbe_gamma*phi3
+               ec_gga = -gamma_phi3*LOG(1.0_dp + em1*inv_o)
+               dec_dphi = (3.0_dp*inv_phi)*(ec_gga - ec_u*dec_decu)
+
+               inv_r2 = inv_r*inv_r
+               dchi_dra = (2.0_dp*rb)*inv_r2
+               dchi_drb = (-2.0_dp*ra)*inv_r2
+               rs_rho = (-pbe_third*rs)*inv_r
+               dec_dr = dec_drs*rs_rho
+               dec_dra = dec_dr + dec_dchi*dchi_dra
+               dec_drb = dec_dr + dec_dchi*dchi_drb
+               dphi_dchi = (-d_ab)*inv_3ab
+               dphi_dra = dphi_dchi*dchi_dra
+               dphi_drb = dphi_dchi*dchi_drb
+               t_dr = ((-7.0_dp/6.0_dp)*t_val)*inv_r
+               dt_dphi = -(t_val*inv_phi)
+               t_dra = t_dr + dt_dphi*dphi_dra
+               t_drb = t_dr + dt_dphi*dphi_drb
+               ecgga_dra = dec_decu*dec_dra + dec_dphi*dphi_dra + dh_dt*t_dra
+               ecgga_drb = dec_decu*dec_drb + dec_dphi*dphi_drb + dh_dt*t_drb
+
+               de0(k) = de0(k) + scale_ec*(r*ec_gga)
+               dera(k) = dera(k) + scale_ec*(ec_gga + r*ecgga_dra)
+               derb(k) = derb(k) + scale_ec*(ec_gga + r*ecgga_drb)
+               dend(k) = scale_ec*(r*(dh_dt*t_nd))
+            END DO
+         END IF
+
+         DO k = 1, nact
+            ii = idx(k)
+            e_0(ii) = e_0(ii) + de0(k)
+            IF (rhoa(ii) > pbe_spin_floor) e_ra(ii) = e_ra(ii) + dera(k)
+            IF (rhob(ii) > pbe_spin_floor) e_rb(ii) = e_rb(ii) + derb(k)
+         END DO
+         IF (do_ec) THEN
+            DO k = 1, nact
+               ii = idx(k)
+               e_ndr(ii) = e_ndr(ii) + dend(k)
+            END DO
+         END IF
+         IF (do_ex) THEN
+            DO k = 1, nact
+               ii = idx(k)
+               e_ndra(ii) = e_ndra(ii) + denda(k)
+               e_ndrb(ii) = e_ndrb(ii) + dendb(k)
+            END DO
+         END IF
+      END DO
+!$OMP END DO
+   END SUBROUTINE pbe_lsd_calc_d1
 
 ! **************************************************************************************************
 !> \brief low level calculation of the pbe exchange-correlation functional for lsd
@@ -1584,7 +2376,7 @@ CONTAINS
       t7 = 0.1e1_dp/pi
       t90 = pi**2
 
-!$OMP DO
+!$OMP DO SCHEDULE(DYNAMIC, 128)
       DO ii = 1, npoints
          my_rhoa = MAX(rhoa(ii), 0.0_dp)
          my_rhob = MAX(rhob(ii), 0.0_dp)
