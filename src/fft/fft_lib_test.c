@@ -9,6 +9,7 @@
 #include "fft_utils.h"
 
 #include "../mpiwrap/cp_mpi.h"
+#include "fft_key.h"
 #include "fft_lib.h"
 #include "fft_utils.h"
 
@@ -2699,6 +2700,101 @@ int fft_test_3d_local_omp_r2c(void) {
   return errors;
 }
 
+#if defined(__FFTW3)
+static int check_key_sizes(const char *label, const fft_key_t key,
+                           const size_t expected_in,
+                           const size_t expected_out) {
+  size_t in_elems = 0, out_elems = 0;
+  get_buffer_sizes_from_key(key, &in_elems, &out_elems);
+  if (in_elems != expected_in || out_elems != expected_out) {
+    printf("KEY %s size mismatch: got (%zu, %zu), expected (%zu, %zu)\n", label,
+           in_elems, out_elems, expected_in, expected_out);
+    return 1;
+  }
+  return 0;
+}
+
+static int test_key_buffer_sizes(void) {
+  int errors = 0;
+  fft_key_t key;
+
+  // 1D C2C and R2C: non-unit leading dimensions, contiguous & transposed.
+  get_key_1d(true, 17, 5, false, false, 20, 22, 1, false, key);
+  errors += check_key_sizes("1D C2C contig", key, 97, 105);
+
+  get_key_1d(true, 17, 5, true, false, 7, 20, 1, false, key);
+  errors += check_key_sizes("1D C2C trans-in", key, 117, 97);
+
+  get_key_1d_r2c(true, 17, 5, false, false, 20, 11, 1, false, key);
+  errors += check_key_sizes("1D R2C oop", key, 97, 53);
+
+  get_key_1d_r2c(true, 17, 5, false, false, 18, 9, 1, true, key);
+  errors += check_key_sizes("1D R2C inplace", key, 90, 45);
+
+  // 2D C2C and R2C: contiguous, transposed, out-of-place & in-place.
+  const int s2[2] = {5, 7};
+  get_key_2d(true, s2, 4, false, false, 35, 35, 1, false, key);
+  errors += check_key_sizes("2D C2C contig", key, 140, 140);
+
+  get_key_2d(false, s2, 4, true, false, 4, 35, 1, false, key);
+  errors += check_key_sizes("2D C2C trans-in", key, 140, 140);
+
+  get_key_2d_r2c(true, s2, 4, false, false, 35, 20, 1, false, key);
+  errors += check_key_sizes("2D R2C oop", key, 140, 80);
+
+  get_key_2d_r2c(true, s2, 4, false, false, 40, 20, 1, true, key);
+  errors += check_key_sizes("2D R2C inplace", key, 160, 80);
+
+  get_key_2d_r2c(false, s2, 4, false, false, 20, 40, 1, true, key);
+  errors += check_key_sizes("2D C2R inplace", key, 80, 160);
+
+  // 3D C2C and R2C/C2R: odd/even, tail batch, out-of-place & in-place.
+  const int k_size[3] = {6, 4, 129};
+  const int k_batch = 5;
+  const size_t real_elems =
+      (size_t)k_size[0] * (size_t)k_size[1] * (size_t)k_size[2] * k_batch;
+  const size_t half = (size_t)(k_size[2] / 2 + 1);
+  const size_t complex_elems =
+      (size_t)k_size[0] * (size_t)k_size[1] * half * k_batch;
+  const size_t padded_real_elems = 2 * complex_elems;
+
+  get_key_3d(true, k_size, k_batch, false, false, 1, false, key);
+  errors += check_key_sizes("3D C2C oop", key, real_elems, real_elems);
+
+  get_key_3d_r2c(true, k_size, k_batch, false, false, 1, false, key);
+  errors += check_key_sizes("3D R2C oop", key, real_elems, complex_elems);
+
+  get_key_3d_r2c(true, k_size, k_batch, false, false, 1, true, key);
+  errors +=
+      check_key_sizes("3D R2C inplace", key, padded_real_elems, complex_elems);
+
+  get_key_3d_r2c(false, k_size, k_batch, false, false, 1, false, key);
+  errors += check_key_sizes("3D C2R oop", key, complex_elems, real_elems);
+
+  get_key_3d_r2c(false, k_size, k_batch, false, false, 1, true, key);
+  errors +=
+      check_key_sizes("3D C2R inplace", key, complex_elems, padded_real_elems);
+
+  get_key_3d_r2c(true, k_size, 2, false, false, 1, false, key);
+  errors +=
+      check_key_sizes("3D R2C tail", key, 6 * 4 * 129 * 2, 6 * 4 * 65 * 2);
+
+  // Guru C2C (2D howmany with non-unit strides) & Guru R2C in-place.
+  const fftw_iodim g_c2c_dim = {.n = 4, .is = 129, .os = 129};
+  const fftw_iodim g_c2c_hm[2] = {{.n = 2, .is = 516, .os = 516},
+                                  {.n = 129, .is = 1, .os = 1}};
+  get_key_guru(true, 1, &g_c2c_dim, 2, g_c2c_hm, 1, false, key);
+  errors += check_key_sizes("Guru C2C 2D-howmany", key, 1032, 1032);
+
+  const fftw_iodim g_r2c_dim = {.n = 129, .is = 1, .os = 1};
+  const fftw_iodim g_r2c_hm = {.n = 7, .is = 130, .os = 65};
+  get_key_guru_r2c(true, 1, &g_r2c_dim, 1, &g_r2c_hm, 1, true, key);
+  errors += check_key_sizes("Guru R2C inplace", key, 910, 455);
+
+  return errors;
+}
+#endif
+
 /*******************************************************************************
  * \brief Test aligned threaded 3D C2C, out-of-place R2C/C2R, and in-place
  *        R2C/C2R transforms, analytic forward spectra, and roundtrips.
@@ -2706,6 +2802,10 @@ int fft_test_3d_local_omp_r2c(void) {
 int fft_test_3d_local_threaded_r2c(void) {
   int errors = 0;
   const double two_pi = 2.0 * acos(-1.0);
+
+#if defined(__FFTW3)
+  errors += test_key_buffer_sizes();
+#endif
 
   const int sizes[4][3] = {
       {3, 3, 257},
@@ -2731,15 +2831,13 @@ int fft_test_3d_local_threaded_r2c(void) {
       const size_t total_padded_r =
           (size_t)padded_real_volume * (size_t)number_of_ffts;
 
-      double complex *c_in = NULL, *c_out = NULL, *c_ref = NULL;
+      double complex *c_in = NULL, *c_out = NULL, *c_ref = NULL,
+                     *c_out_ref = NULL;
       fft_allocate_complex((int)total_c, &c_in);
       fft_allocate_complex((int)total_c, &c_out);
       fft_allocate_complex((int)total_c, &c_ref);
+      fft_allocate_complex((int)total_c, &c_out_ref);
 
-      fft_register_3d_local(true, fft_size, number_of_ffts, false, false, c_in,
-                            c_out);
-      fft_register_3d_local(false, fft_size, number_of_ffts, false, false,
-                            c_out, c_in);
       for (int batch = 0; batch < number_of_ffts; batch++) {
         for (int x = 0; x < fft_size[0]; x++) {
           for (int y = 0; y < fft_size[1]; y++) {
@@ -2755,6 +2853,20 @@ int fft_test_3d_local_threaded_r2c(void) {
             }
           }
         }
+      }
+      for (size_t i = 0; i < total_c; i++) {
+        c_out[i] = (-2.5 + 0.1 * (double)(i % 31)) +
+                   I * (1.25 - 0.07 * (double)(i % 29));
+        c_out_ref[i] = c_out[i];
+      }
+      fft_register_3d_local(true, fft_size, number_of_ffts, false, false, c_in,
+                            c_out);
+      fft_register_3d_local(false, fft_size, number_of_ffts, false, false,
+                            c_out, c_in);
+      if (memcmp(c_in, c_ref, total_c * sizeof(double complex)) != 0 ||
+          memcmp(c_out, c_out_ref, total_c * sizeof(double complex)) != 0) {
+        printf("LIVE C2C register clobber s=%d b=%d\n", s, b);
+        errors++;
       }
       fft_3d_local(true, fft_size, number_of_ffts, false, false, c_in, c_out);
       for (int batch = 0; batch < number_of_ffts; batch++) {
@@ -2786,17 +2898,15 @@ int fft_test_3d_local_threaded_r2c(void) {
       fft_free_complex(c_in);
       fft_free_complex(c_out);
       fft_free_complex(c_ref);
+      fft_free_complex(c_out_ref);
 
       double *r_in = NULL, *r_ref = NULL;
-      double complex *r_out = NULL;
+      double complex *r_out = NULL, *r_out_ref = NULL;
       fft_allocate_double((int)total_r, &r_in);
       fft_allocate_double((int)total_r, &r_ref);
       fft_allocate_complex((int)total_rc, &r_out);
+      fft_allocate_complex((int)total_rc, &r_out_ref);
 
-      fft_register_3d_r2c_local(fft_size, number_of_ffts, false, false, r_in,
-                                r_out);
-      fft_register_3d_c2r_local(fft_size, number_of_ffts, false, false, r_out,
-                                r_in);
       for (int batch = 0; batch < number_of_ffts; batch++) {
         for (int x = 0; x < fft_size[0]; x++) {
           for (int y = 0; y < fft_size[1]; y++) {
@@ -2810,6 +2920,20 @@ int fft_test_3d_local_threaded_r2c(void) {
             }
           }
         }
+      }
+      for (size_t i = 0; i < total_rc; i++) {
+        r_out[i] = (3.25 - 0.13 * (double)(i % 23)) +
+                   I * (-1.75 + 0.09 * (double)(i % 19));
+        r_out_ref[i] = r_out[i];
+      }
+      fft_register_3d_r2c_local(fft_size, number_of_ffts, false, false, r_in,
+                                r_out);
+      fft_register_3d_c2r_local(fft_size, number_of_ffts, false, false, r_out,
+                                r_in);
+      if (memcmp(r_in, r_ref, total_r * sizeof(double)) != 0 ||
+          memcmp(r_out, r_out_ref, total_rc * sizeof(double complex)) != 0) {
+        printf("LIVE R2C register clobber s=%d b=%d\n", s, b);
+        errors++;
       }
       fft_3d_r2c_local(fft_size, number_of_ffts, false, false, r_in, r_out);
       for (int batch = 0; batch < number_of_ffts; batch++) {
@@ -2843,15 +2967,42 @@ int fft_test_3d_local_threaded_r2c(void) {
       fft_free_double(r_in);
       fft_free_double(r_ref);
       fft_free_complex(r_out);
+      fft_free_complex(r_out_ref);
 
-      double *ip_r = NULL;
+      double *ip_r = NULL, *ip_ref = NULL;
       fft_allocate_double((int)total_padded_r, &ip_r);
+      fft_allocate_double((int)total_padded_r, &ip_ref);
       double complex *ip_c = (double complex *)ip_r;
 
+      for (size_t i = 0; i < total_padded_r; i++) {
+        ip_r[i] = -7.5 + 0.11 * (double)(i % 37);
+      }
+      for (int batch = 0; batch < number_of_ffts; batch++) {
+        for (int x = 0; x < fft_size[0]; x++) {
+          for (int y = 0; y < fft_size[1]; y++) {
+            for (int z = 0; z < fft_size[2]; z++) {
+              const int pidx = fft3d_index_padded(fft_size, x, y, z, batch,
+                                                  number_of_ffts, false);
+              const int ridx =
+                  fft3d_index(fft_size, x, y, z, batch, number_of_ffts, false);
+              const double phase = two_pi * ((double)x / (double)fft_size[0] +
+                                             (double)z / (double)fft_size[2]);
+              ip_r[pidx] = (1.0 + 0.25 * (double)batch) * cos(phase) +
+                           0.15 * sin(0.03 * (double)(ridx % 67));
+            }
+          }
+        }
+      }
+      memcpy(ip_ref, ip_r, total_padded_r * sizeof(double));
       fft_register_3d_r2c_local(fft_size, number_of_ffts, false, false, ip_r,
                                 ip_c);
       fft_register_3d_c2r_local(fft_size, number_of_ffts, false, false, ip_c,
                                 ip_r);
+      if (memcmp(ip_r, ip_ref, total_padded_r * sizeof(double)) != 0) {
+        printf("LIVE INPLACE R2C register clobber s=%d b=%d\n", s, b);
+        errors++;
+        goto next_inplace_iter;
+      }
       for (int batch = 0; batch < number_of_ffts; batch++) {
         for (int x = 0; x < fft_size[0]; x++) {
           for (int y = 0; y < fft_size[1]; y++) {
@@ -2905,6 +3056,7 @@ int fft_test_3d_local_threaded_r2c(void) {
       }
     next_inplace_iter:
       fft_free_double(ip_r);
+      fft_free_double(ip_ref);
     }
   }
   return errors;
