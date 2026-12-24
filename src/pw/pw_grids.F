@@ -1025,12 +1025,20 @@ CONTAINS
             i2 = SIZE(yz_mask, 2)
             ALLOCATE (yz_index(2, i1*i2))
             CALL order_mask(yz_mask, yz_index)
+            l = 0
             DO i = 1, i1*i2
                lo(1) = yz_index(1, i)
                lo(2) = yz_index(2, i)
                IF (lo(1)*lo(2) == 0) CYCLE
                gmax = yz_mask(lo(1), lo(2))
                IF (gmax == 0) CYCLE
+               IF (pw_grid%grid_span == FULLSPACE) THEN
+                  ip = MOD(l, 2*np)
+                  IF (ip > np - 1) ip = 2*np - ip - 1
+                  CALL assign_mirror_rays(pw_grid, yz_mask, lo(1), lo(2), ip)
+                  l = l + 1
+                  CYCLE
+               END IF
                yz_mask(lo(1), lo(2)) = 0
                ip = MOD(i - 1, 2*np)
                IF (ip > np - 1) ip = 2*np - ip - 1
@@ -1254,7 +1262,60 @@ CONTAINS
          END DO
       END DO
 
+      ! For full-space grids, pair any mirror rays not already owned by ref_grid onto the same rank
+      ! without overriding ref_grid ownership (e.g. blocked or half-space reference grids).
+      IF (pw_grid%grid_span == FULLSPACE) THEN
+         DO ip = 0, ref_grid%para%group%num_pe - 1
+            DO ig = 1, ref_grid%para%nyzray(ip)
+               y = ref_grid%para%yzp(1, ig, ip) - 1
+               IF (y >= (ny + 1)/2) y = y - ny
+               z = ref_grid%para%yzp(2, ig, ip) - 1
+               IF (z >= (nz + 1)/2) z = z - nz
+               IF (y < lby .OR. y > uby .OR. z < lbz .OR. z > ubz) CYCLE
+               y = y - lby + 1
+               z = z - lbz + 1
+               IF (pw_grid%para%yzq(y, z) /= ip) CYCLE
+               CALL assign_mirror_rays(pw_grid, yz_mask, y, z, ip)
+            END DO
+         END DO
+      END IF
+
    END SUBROUTINE pre_tag
+
+! **************************************************************************************************
+!> \brief Assign the rays (y,z), (-y,z), (y,-z), and (-y,-z) of a full space grid to one process, as
+!>        far as they are not yet assigned. FFTs of real fields need only one ray of a pair (y,z),
+!>        (-y,-z) on the same process. On the lower extreme plane of an even frequency window y and -y
+!>        are the same frequency, so that (y,z) and (y,-z) are such a pair. They are different pairs
+!>        of a larger reference grid, which therefore keeps all four rays together.
+!> \param pw_grid ...
+!> \param yz_mask number of G vectors of the rays that are not yet assigned
+!> \param y shifted coordinate
+!> \param z shifted coordinate
+!> \param ip ...
+! **************************************************************************************************
+   SUBROUTINE assign_mirror_rays(pw_grid, yz_mask, y, z, ip)
+
+      TYPE(pw_grid_type), INTENT(INOUT)                  :: pw_grid
+      INTEGER, DIMENSION(:, :), INTENT(INOUT)            :: yz_mask
+      INTEGER, INTENT(IN)                                :: y, z, ip
+
+      INTEGER                                            :: i, j, m, n
+
+      DO i = 1, 2
+         n = MERGE(z, -z - 2*pw_grid%bounds(1, 3) + 2, i == 1)
+         IF (n < 1 .OR. n > SIZE(yz_mask, 2)) CYCLE
+         DO j = 1, 2
+            m = MERGE(y, -y - 2*pw_grid%bounds(1, 2) + 2, j == 1)
+            IF (m < 1 .OR. m > SIZE(yz_mask, 1)) CYCLE
+            IF (yz_mask(m, n) == 0) CYCLE
+            IF (ip == pw_grid%para%group%mepos) pw_grid%ngpts_cut_local = pw_grid%ngpts_cut_local + yz_mask(m, n)
+            yz_mask(m, n) = 0
+            pw_grid%para%yzq(m, n) = ip
+         END DO
+      END DO
+
+   END SUBROUTINE assign_mirror_rays
 
 ! **************************************************************************************************
 !> \brief ...

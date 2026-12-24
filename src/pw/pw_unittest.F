@@ -83,6 +83,7 @@ PROGRAM pw_unittest
    max_error = 0.0_dp
    CALL check_real_fourier_aliases()
    CALL check_real_fft()
+   CALL check_real_rays()
    CALL check_dct_z()
    CALL check_pw_integral_and_poisson()
    CALL check_pw_products()
@@ -145,6 +146,88 @@ CONTAINS
 #endif
       CALL finalize_fft("")
    END SUBROUTINE check_real_fft
+
+! **************************************************************************************************
+!> \brief Compare the transforms of real and of complex fields on grids that are distributed in planes,
+!>        for coefficients without any symmetry. The second grid of a pair is distributed like the first.
+! **************************************************************************************************
+   SUBROUTINE check_real_rays()
+      INTEGER, DIMENSION(3, 4), PARAMETER :: &
+         first = RESHAPE([12, 20, 18, 9, 15, 25, 8, 9, 10, 16, 6, 5], [3, 4]), &
+         second = RESHAPE([6, 10, 8, 5, 8, 12, 16, 18, 20, 8, 6, 4], [3, 4])
+
+      INTEGER                                            :: i, igrid, ipair, npts(3), span, status
+      LOGICAL                                            :: spherical
+      REAL(dp)                                           :: cell(3, 3), errors(2)
+      TYPE(pw_c1d_gs_type)                               :: coefficients, reference
+      TYPE(pw_c3d_rs_type)                               :: complex_grid
+      TYPE(pw_grid_type), POINTER                        :: grid, ref_grid
+      TYPE(pw_r3d_rs_type)                               :: real_grid
+
+      CALL init_fft(FFT_LIBRARY_BACKEND_DEFAULT, alltoall=.FALSE., pool_limit=4, wisdom_file="", &
+                    plan_style=FFT_LIBRARY_FFTW_MODE_ESTIMATE, status=status)
+      IF (status /= 0) ERROR STOP "FFT library initialization failed"
+      cell = 0.0_dp
+      cell(1, 1) = 6.0_dp
+      cell(1, 2) = 1.5_dp
+      cell(2, 2) = 5.0_dp
+      cell(2, 3) = -0.5_dp
+      cell(3, 3) = 7.0_dp
+      DO ipair = 1, SIZE(first, 2)
+         DO span = FULLSPACE, HALFSPACE, -1
+            DO i = 1, 2
+               spherical = i == 2
+               NULLIFY (grid, ref_grid)
+               DO igrid = 1, 2
+                  ref_grid => grid
+                  NULLIFY (grid)
+                  npts(:) = MERGE(first(:, ipair), second(:, ipair), igrid == 1)
+                  IF (igrid == 1 .OR. spherical) THEN
+                     CALL pw_grid_create(grid, para_env, cell, grid_span=span, npts=npts, &
+                                         cutoff=8.0_dp, spherical=spherical, odd=span == HALFSPACE, &
+                                         fft_usage=.TRUE., rs_dims=[para_env%num_pe, 1])
+                  ELSE
+                     CALL pw_grid_create(grid, para_env, cell, grid_span=span, npts=npts, &
+                                         odd=span == HALFSPACE, fft_usage=.TRUE., &
+                                         rs_dims=[para_env%num_pe, 1], ref_grid=ref_grid)
+                  END IF
+                  CALL coefficients%create(grid)
+                  CALL reference%create(grid)
+                  CALL real_grid%create(grid)
+                  CALL complex_grid%create(grid)
+                  coefficients%array(:) = CMPLX(COS(50.0_dp*grid%gsq + grid%g(1, :)), &
+                                                SIN(20.0_dp*grid%g(2, :) + 9.0_dp*grid%g(3, :)), dp)
+                  IF (span == HALFSPACE .AND. grid%have_g0) coefficients%array(1) = 1.0_dp
+                  CALL pw_transfer(coefficients, complex_grid)
+                  CALL pw_transfer(coefficients, real_grid)
+                  errors = 0.0_dp
+                  IF (SIZE(real_grid%array) > 0) THEN
+                     errors(1) = MAXVAL(ABS(real_grid%array - REAL(complex_grid%array, dp)))
+                  END IF
+                  complex_grid%array = CMPLX(real_grid%array, 0.0_dp, dp)
+                  CALL pw_transfer(complex_grid, reference)
+                  CALL pw_transfer(real_grid, coefficients)
+                  IF (SIZE(reference%array) > 0) errors(2) = MAXVAL(ABS(coefficients%array - reference%array))
+                  CALL para_env%max(errors)
+                  IF (.NOT. ALL(errors < [1.0E-10_dp, 1.0E-14_dp])) ERROR STOP "FFT of real fields on rays"
+#if !defined(__OFFLOAD) || defined(__NO_OFFLOAD_FFT)
+                  IF (para_env%num_pe > 1) THEN
+                     IF (.NOT. ALLOCATED(grid%para%real_rays)) ERROR STOP "Real FFT not used"
+                     IF (.NOT. grid%para%real_rays%usable) ERROR STOP "Pair of rays on two processes"
+                  END IF
+#endif
+                  CALL complex_grid%release()
+                  CALL real_grid%release()
+                  CALL reference%release()
+                  CALL coefficients%release()
+               END DO
+               CALL pw_grid_release(grid)
+               CALL pw_grid_release(ref_grid)
+            END DO
+         END DO
+      END DO
+      CALL finalize_fft("")
+   END SUBROUTINE check_real_rays
 
 ! **************************************************************************************************
 !> \brief Solve the Poisson equation with Neumann boundaries in z for a sum of eigenfunctions.

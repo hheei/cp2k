@@ -26,8 +26,12 @@ MODULE pw_methods
    #:include "pw_types.fypp"
    USE cp_log_handling, ONLY: cp_logger_get_default_io_unit, &
                               cp_to_string
+   USE fft_real_rays, ONLY: fft_rays_to_real, &
+                            fft_real_rays_create, &
+                            fft_real_to_rays
    USE fft_tools, ONLY: BWFFT, &
                         FWFFT, &
+                        alltoall_sgl, &
                         fft3d, &
                         fft_scratch_type, &
                         get_fft_scratch, &
@@ -278,6 +282,35 @@ CONTAINS
          vectors(:, count) = vector
       END DO masks
    END SUBROUTINE pw_real_fourier_aliases
+
+#if !defined(__OFFLOAD) || defined(__NO_OFFLOAD_FFT)
+! **************************************************************************************************
+!> \brief Whether real fields on this grid can be transformed with real FFTs. This needs planes in
+!>        real space and rays in G space. Sets up the layout of the transform at its first use.
+!> \param grid ...
+!> \return ...
+! **************************************************************************************************
+   FUNCTION pw_use_real_rays(grid) RESULT(use_real_rays)
+      TYPE(pw_grid_type), INTENT(INOUT)                  :: grid
+      LOGICAL                                            :: use_real_rays
+
+      use_real_rays = grid%para%ray_distribution .AND. .NOT. alltoall_sgl
+      IF (.NOT. use_real_rays) RETURN
+      ASSOCIATE (bo => grid%para%bo, npts => grid%npts)
+         use_real_rays = ALL(bo(1, 2:3, :, 1) == 1) .AND. ALL(bo(2, 2, :, 1) == npts(2)) .AND. &
+                         ALL(bo(2, 3, :, 1) == npts(3))
+         IF (.NOT. use_real_rays) RETURN
+         IF (.NOT. ALLOCATED(grid%para%real_rays)) THEN
+            ALLOCATE (grid%para%real_rays)
+            CALL fft_real_rays_create(grid%para%real_rays, npts, bo(:, 1, :, 1), grid%para%yzp, &
+                                      grid%para%nyzray, grid%g_hatmap(1:SIZE(grid%gsq), 1), &
+                                      grid%grid_span == HALFSPACE, grid%para%group%mepos)
+         END IF
+      END ASSOCIATE
+      use_real_rays = grid%para%real_rays%usable
+
+   END FUNCTION pw_use_real_rays
+#endif
 
    #:for kind, type in pw_list
       #:for space in pw_spaces
@@ -1281,9 +1314,8 @@ CONTAINS
                                                                                        out_unit
                                  #:if (space=="rs" and kind=="r3d" and kind2=="c1d") or (space=="gs" and kind=="c1d" and kind2=="r3d")
                                     INTEGER, DIMENSION(3)                              :: nloc
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
-                                    LOGICAL                                            :: use_fft_gpu
-#else
+                                    LOGICAL                                            :: use_real_fft
+#if !defined(__OFFLOAD) || defined(__NO_OFFLOAD_FFT)
                                     TYPE(fft_scratch_type), POINTER :: workspace
                                     #:if space=="rs"
                                        REAL(dp) :: gather_scale
@@ -1450,11 +1482,14 @@ CONTAINS
                                        #:elif kind=="r3d" and kind2=="c1d"
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           ! (no ray dist. is not efficient in CUDA)
-                                          use_fft_gpu = pw1%pw_grid%para%ray_distribution
-                                          IF (use_fft_gpu) THEN
-                                             CALL fft_gpu_r3dc1d_3d_ps(pw1, pw2)
-                                          ELSE
+                                          use_real_fft = pw1%pw_grid%para%ray_distribution
+                                          IF (use_real_fft) CALL fft_gpu_r3dc1d_3d_ps(pw1, pw2)
+#else
+                                          use_real_fft = pw_use_real_rays(pw1%pw_grid)
+                                          IF (use_real_fft) CALL fft_real_to_rays(pw1%pw_grid%para%real_rays, &
+                                                                                  pw1%pw_grid%para%group, pw1%array, pw2%array)
 #endif
+                                          IF (.NOT. use_real_fft) THEN
 !..   prepare input
                                              nloc = pw1%pw_grid%npts_local
                                              ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
@@ -1474,10 +1509,7 @@ CONTAINS
                                                 WRITE (out_unit, '(A)') "  PW_GATHER : 2d -> 1d "
                                              CALL pw_gather_p_${kind2}$ (pw2, grays)
                                              DEALLOCATE (c_in)
-
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           END IF
-#endif
                                        #:endif
                                     #:else
                                        #:if kind=="c1d" and kind2=="c3d"
@@ -1499,11 +1531,14 @@ CONTAINS
                                        #:elif kind=="c1d" and kind2=="r3d"
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           ! (no ray dist. is not efficient in CUDA)
-                                          use_fft_gpu = pw1%pw_grid%para%ray_distribution
-                                          IF (use_fft_gpu) THEN
-                                             CALL fft_gpu_c1dr3d_3d_ps(pw1, pw2)
-                                          ELSE
+                                          use_real_fft = pw1%pw_grid%para%ray_distribution
+                                          IF (use_real_fft) CALL fft_gpu_c1dr3d_3d_ps(pw1, pw2)
+#else
+                                          use_real_fft = pw_use_real_rays(pw1%pw_grid)
+                                          IF (use_real_fft) CALL fft_rays_to_real(pw1%pw_grid%para%real_rays, &
+                                                                                  pw1%pw_grid%para%group, pw1%array, pw2%array)
 #endif
+                                          IF (.NOT. use_real_fft) THEN
 !..   prepare input
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  PW_SCATTER : 2d -> 1d "
@@ -1524,9 +1559,7 @@ CONTAINS
                                                 WRITE (out_unit, '(A)') "  Real part "
                                              CALL pw_copy_from_array(pw2, c_in)
                                              DEALLOCATE (c_in)
-#if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           END IF
-#endif
                                        #:endif
                                     #:endif
                                  END IF
