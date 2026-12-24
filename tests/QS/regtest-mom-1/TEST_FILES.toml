@@ -27,7 +27,7 @@
 "h2o_pbe_step_s1.inp"             = [{matcher = "E_total", tol = 1.0E-08, ref = -16.95846444419935}]
 # geometry optimization that continues this state from its restart file, without DEOCC_ALPHA and OCC_ALPHA
 "h2o_pbe_step_s1_geo.inp"         = [{matcher = "E_total", tol = 1.0E-07, ref = -17.05403694504117}]
-# geometry optimization with per-geometry STEP_DYNAMIC (beta spin auto-zeros its shift, zero probe solve on steps 1..3)
+# geometry optimization with STEP_DYNAMIC (probe on geometry 0, dynamic reuse on steps 1..3, beta auto-zeros)
 "h2o_pbe_step_s1_dynamic_geo.inp" = [{matcher = "E_total", tol = 1.0E-07, ref = -17.05403694504117}]
 # NH3+ next to He. The state of the restart file, written with OT, is followed into an electric field in which
 # it is not the ground state any more. Analytic and numerical forces are compared.

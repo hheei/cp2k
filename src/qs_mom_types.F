@@ -93,7 +93,8 @@ CONTAINS
                           "of the initial guess, or the one selected with DEOCC_* and OCC_*. Orbital energies "// &
                           "and forces do not contain the shift. The occupied orbitals come first in the output "// &
                           "and in the restart file: continue from that file without DEOCC_* and OCC_*. "// &
-                          "Needs ALGORITHM STANDARD and DIIS, which starts at once unless EPS_DIIS is given. "// &
+                          "Needs ALGORITHM STANDARD and DIIS (sets a large default EPS_DIIS so DIIS starts once "// &
+                          "history exists). "// &
                           "MAX_DIIS 8 often saves many iterations. "// &
                           "Not available with k-points, ROKS or smearing."), &
                           enum_i_vals=[momtype_mom, momtype_imom, momtype_step])
@@ -162,7 +163,10 @@ CONTAINS
                           "beta orbitals. It must exceed the amount by which occupied orbitals lie above "// &
                           "unoccupied ones; larger values slow down the convergence. By default the shift is "// &
                           "|E(HOMO)-E(LUMO)| + STEP_MARGIN, obtained at the beginning of every SCF run from one "// &
-                          "additional diagonalization, where HOMO and LUMO refer to the target state.", &
+                          "additional diagonalization, where HOMO and LUMO refer to the target state. "// &
+                          "With STEP_DYNAMIC enabled, an explicit STEP_SHIFT seeds the initial geometry "// &
+                          "(and is retained for spins lacking virtual MOs), while subsequent geometries "// &
+                          "with valid HOMO-LUMO gaps are governed by STEP_MARGIN.", &
                           repeats=.FALSE., &
                           n_var=-1, &
                           type_of_var=real_t, &
@@ -185,10 +189,12 @@ CONTAINS
 
       CALL keyword_create(keyword, __LOCATION__, name="STEP_DYNAMIC", &
                           description="Adapt the STEP level shift per geometry from the canonicalized frontier "// &
-                          "orbital gap of the previous converged geometry (or the initial probe on the first "// &
-                          "geometry when STEP_SHIFT is omitted). Spins whose HOMO-LUMO gap exceeds 0.01 Ha use "// &
-                          "zero shift; inverted or narrow-gap spins use max(0, E_HOMO - E_LUMO) + STEP_MARGIN. "// &
-                          "Constant within each SCF loop for DIIS consistency.", &
+                          "orbital gap of the previous converged geometry. When STEP_SHIFT is given, it seeds "// &
+                          "the initial geometry and is retained for spins lacking virtual MOs; otherwise the "// &
+                          "initial geometry uses the probe solve. Spins with valid HOMO-LUMO gaps above "// &
+                          "0.01 Ha use zero shift, while inverted or narrow-gap spins use "// &
+                          "max(0, E_HOMO - E_LUMO) + STEP_MARGIN. Constant within each SCF loop for DIIS "// &
+                          "consistency.", &
                           repeats=.FALSE., &
                           default_l_val=.FALSE., &
                           lone_keyword_l_val=.TRUE., &

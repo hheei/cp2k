@@ -201,7 +201,8 @@ MODULE qs_scf
                                               mo_set_restrict,&
                                               mo_set_type,&
                                               reassign_allocated_mos
-   USE qs_mom_methods,                  ONLY: step_record_gaps
+   USE qs_mom_methods,                  ONLY: step_record_gaps,&
+                                              step_sort_orbitals
    USE qs_ot,                           ONLY: qs_ot_complex_multiply,&
                                               qs_ot_new_preconditioner
    USE qs_ot_kp,                        ONLY: qs_ot_get_orbitals_local_batch,&
@@ -304,11 +305,12 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: gradient_history, variable_history
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
       TYPE(scf_control_type), POINTER                    :: scf_control
       TYPE(section_vals_type), POINTER                   :: dft_section, input, scf_section
 
-      NULLIFY (scf_env)
+      NULLIFY (scf_env, mos)
       logger => cp_get_default_logger()
       CPASSERT(ASSOCIATED(qs_env))
       IF (PRESENT(has_converged)) THEN
@@ -353,6 +355,10 @@ CONTAINS
 
          qs_env%scf_convergence_available = .TRUE.
          qs_env%scf_converged = converged
+         IF (converged .AND. uses_step(scf_control) .AND. scf_control%diagonalization%step_dynamic) THEN
+            CALL get_qs_env(qs_env, mos=mos)
+            CALL step_record_gaps(scf_env, mos)
+         END IF
 
          ! If SCF has not converged, then we should not start MP2
          IF (ASSOCIATED(qs_env%mp2_env)) qs_env%mp2_env%hf_fail = .NOT. converged
@@ -947,11 +953,12 @@ CONTAINS
                      DO ispin = 1, SIZE(mos)
                         NULLIFY (mo_coeff_deriv)
                         IF (ASSOCIATED(qs_env%mo_derivs)) mo_coeff_deriv => qs_env%mo_derivs(ispin)%matrix
+                        IF (uses_step(scf_control)) CALL step_sort_orbitals(mos(ispin))
                         CALL make_mo_set_canonical(mos(ispin), matrix_ks(ispin)%matrix, &
                                                    0.0_dp, rotated, max_offdiag, mo_coeff_deriv)
                         CALL set_mo_occupation(mos(ispin))
                      END DO
-                     IF (uses_step(scf_control)) CALL step_record_gaps(scf_env, mos)
+                     IF (uses_step(scf_control)) scf_control%diagonalization%mom_start = 1
                   END IF
                END IF
 

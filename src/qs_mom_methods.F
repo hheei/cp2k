@@ -20,9 +20,14 @@ MODULE qs_mom_methods
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
                                               cp_fm_struct_release,&
                                               cp_fm_struct_type
-   USE cp_fm_types,                     ONLY: &
-        cp_fm_create, cp_fm_get_info, cp_fm_maxabsval, cp_fm_release, cp_fm_set_all, cp_fm_to_fm, &
-        cp_fm_type, cp_fm_vectorsnorm, cp_fm_vectorssum
+   USE cp_fm_types,                     ONLY: cp_fm_create,&
+                                              cp_fm_get_info,&
+                                              cp_fm_release,&
+                                              cp_fm_set_all,&
+                                              cp_fm_to_fm,&
+                                              cp_fm_type,&
+                                              cp_fm_vectorsnorm,&
+                                              cp_fm_vectorssum
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
                                               cp_logger_type
    USE cp_output_handling,              ONLY: cp_print_key_finished_output,&
@@ -56,13 +61,15 @@ MODULE qs_mom_methods
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'qs_mom_methods'
 
-   PUBLIC  :: do_mom_guess, do_mom_diag, step_record_gaps
+   PUBLIC  :: do_mom_guess, do_mom_diag, step_record_gaps, step_sort_orbitals
    PRIVATE :: mom_is_unique_orbital_indices, mom_reoccupy_orbitals
 
    ! exceeds every orbital energy difference that separates an electron from a deep core hole
    REAL(KIND=dp), PARAMETER, PRIVATE :: step_probe_shift = 1.0E4_dp
    ! positive HOMO-LUMO gap above which STEP_DYNAMIC uses zero level shift
    REAL(KIND=dp), PARAMETER, PRIVATE :: step_safe_gap = 0.01_dp
+   ! occupation threshold for treating an MO as occupied in MOM_TYPE STEP
+   REAL(KIND=dp), PARAMETER, PRIVATE :: step_eps_occ = 1.0E-6_dp
 
 CONTAINS
 
@@ -256,9 +263,9 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'do_mom_guess'
 
       CHARACTER(LEN=10)                                  :: str_iter
-      INTEGER                                            :: handle, ispin, scf_iter
+      INTEGER                                            :: handle, ispin, ncol, nmo, scf_iter
       LOGICAL                                            :: is_mo
-      REAL(KIND=dp)                                      :: maxa
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: norm
       TYPE(cp_fm_type), POINTER                          :: mo_coeff
 
       CALL timeset(routineN, handle)
@@ -309,16 +316,19 @@ CONTAINS
       ! check if the molecular orbitals are actually there
       ! by finding at least one MO coefficient > 0
       DO ispin = 1, nspins
-         CALL get_mo_set(mo_set=mos(ispin), mo_coeff=mo_coeff)
-         CALL cp_fm_maxabsval(mo_coeff, maxa)
-         ! is_mo |= maxa > 0.0_dp
-         IF (maxa > 0.0_dp) THEN
+         CALL get_mo_set(mo_set=mos(ispin), nmo=nmo, mo_coeff=mo_coeff)
+         CALL cp_fm_get_info(mo_coeff, ncol_global=ncol)
+         ALLOCATE (norm(ncol))
+         CALL cp_fm_vectorsnorm(mo_coeff, norm)
+         IF (ANY(norm(1:nmo) > 0.0_dp)) THEN
+            DEALLOCATE (norm)
             is_mo = .TRUE.
             ! we already have the molecular orbitals (e.g. from a restart file);
             ! activate MOM immediately if the input keyword START_ITER is not given
             scf_iter = 1
             EXIT
          END IF
+         DEALLOCATE (norm)
       END DO
 
       IF (is_mo .AND. scf_control%diagonalization%mom_type == momtype_step) THEN
@@ -594,8 +604,6 @@ CONTAINS
       TYPE(mo_set_type), INTENT(INOUT)                   :: mo_set
       LOGICAL, INTENT(IN)                                :: excited
 
-      REAL(KIND=dp), PARAMETER                           :: eps_occ = 1.0E-6_dp
-
       INTEGER                                            :: ncol, nelectron, nmo
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: empty, filled
       REAL(KIND=dp)                                      :: maxocc
@@ -606,13 +614,19 @@ CONTAINS
       CALL get_mo_set(mo_set, maxocc=maxocc, nelectron=nelectron, nmo=nmo, mo_coeff=mo_coeff, &
                       eigenvalues=eigenvalues, occupation_numbers=occ_nums)
 
-      IF (ABS(SUM(occ_nums(1:nmo)) - nelectron) > eps_occ .OR. &
-          ANY(ABS(occ_nums(1:nmo)) > eps_occ .AND. ABS(occ_nums(1:nmo) - maxocc) > eps_occ)) THEN
+      IF (ABS(SUM(occ_nums(1:nmo)) - nelectron) > step_eps_occ .OR. &
+          ANY(ABS(occ_nums(1:nmo)) > step_eps_occ .AND. ABS(occ_nums(1:nmo) - maxocc) > step_eps_occ)) THEN
          CALL cp_warn(__LOCATION__, &
                       "The occupation numbers of the initial orbitals do not fit the charge, "// &
                       "the multiplicity or the integer occupation of this calculation. "// &
                       "The lowest orbitals are occupied instead.")
          CALL set_mo_occupation(mo_set)
+      ELSE
+         WHERE (occ_nums(1:nmo) > step_eps_occ)
+            occ_nums(1:nmo) = maxocc
+         ELSE WHERE
+            occ_nums(1:nmo) = 0.0_dp
+         END WHERE
       END IF
 
       IF (excited) THEN
@@ -620,7 +634,7 @@ CONTAINS
          CALL cp_fm_get_info(mo_coeff, ncol_global=ncol)
          ALLOCATE (norm(ncol))
          CALL cp_fm_vectorsnorm(mo_coeff, norm)
-         filled = occ_nums(1:nmo) > eps_occ
+         filled = occ_nums(1:nmo) > step_eps_occ
          empty = .NOT. filled .AND. norm(1:nmo) > 0.0_dp
          IF (ANY(filled) .AND. ANY(empty)) THEN
             IF (MAXVAL(eigenvalues(1:nmo), MASK=filled) > MINVAL(eigenvalues(1:nmo), MASK=empty)) THEN
@@ -652,7 +666,8 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'step_set_reference'
 
-      INTEGER                                            :: handle, homo, ispin, nspins, output_unit
+      INTEGER                                            :: handle, homo, ispin, nao, nmo, nspins, &
+                                                            output_unit
       TYPE(cp_fm_type), POINTER                          :: mo_coeff
       TYPE(cp_logger_type), POINTER                      :: logger
 
@@ -670,13 +685,23 @@ CONTAINS
       END DO
 
       scf_env%step_warned = .FALSE.
-      IF (scf_control%diagonalization%step_dynamic .AND. scf_env%step_has_last_gap) THEN
+      IF (scf_control%diagonalization%step_dynamic .AND. &
+          ANY(scf_env%step_last_gap_valid(1:nspins))) THEN
          DO ispin = 1, nspins
-            IF (scf_env%step_last_gap(ispin) > step_safe_gap) THEN
+            CALL get_mo_set(mo_set=mos(ispin), homo=homo, nao=nao, nmo=nmo)
+            IF (scf_env%step_last_gap_valid(ispin) .AND. homo > 0 .AND. homo < nmo) THEN
+               IF (scf_env%step_last_gap(ispin) > step_safe_gap) THEN
+                  scf_env%step_shift(ispin) = 0.0_dp
+               ELSE
+                  scf_env%step_shift(ispin) = MAX(0.0_dp, -scf_env%step_last_gap(ispin)) + &
+                                              scf_control%diagonalization%step_margin
+               END IF
+            ELSE IF (homo == 0 .OR. nmo == nao) THEN
                scf_env%step_shift(ispin) = 0.0_dp
+            ELSE IF (scf_control%diagonalization%step_shift_explicit) THEN
+               scf_env%step_shift(ispin) = scf_control%diagonalization%step_shift(ispin)
             ELSE
-               scf_env%step_shift(ispin) = MAX(0.0_dp, -scf_env%step_last_gap(ispin)) + &
-                                           scf_control%diagonalization%step_margin
+               CPABORT("MOM_TYPE STEP needs ADDED_MOS for every spin unless STEP_SHIFT is given")
             END IF
          END DO
       ELSE IF (scf_control%diagonalization%step_shift_explicit) THEN
@@ -716,25 +741,25 @@ CONTAINS
 
       CALL get_mo_set(mo_set, maxocc=maxocc, nmo=nmo, mo_coeff=mo_coeff, eigenvalues=eigenvalues, &
                       occupation_numbers=occ_nums)
-      nocc = COUNT(occ_nums(1:nmo) > 0.0_dp)
+      nocc = COUNT(occ_nums(1:nmo) > step_eps_occ)
 
       CALL cp_fm_get_info(mo_coeff, ncol_global=ncol)
       ALLOCATE (norm(ncol))
       CALL cp_fm_vectorsnorm(mo_coeff, norm)
-      IF (ANY(occ_nums(1:nmo) > 0.0_dp .AND. norm(1:nmo) <= 0.0_dp)) THEN
+      IF (ANY(occ_nums(1:nmo) > step_eps_occ .AND. norm(1:nmo) <= 0.0_dp)) THEN
          CALL cp_abort(__LOCATION__, &
                        "An occupied orbital of the requested state is missing in the initial guess. "// &
                        "Write the restart file with diagonalization and enough ADDED_MOS.")
       END IF
 
-      IF (ANY(occ_nums(1:nocc) <= 0.0_dp)) THEN
+      IF (ANY(occ_nums(1:nocc) <= step_eps_occ)) THEN
          CALL cp_fm_create(mo_copy, mo_coeff%matrix_struct)
          CALL cp_fm_to_fm(mo_coeff, mo_copy)
          j = nocc
          DO i = 1, nocc
-            IF (occ_nums(i) > 0.0_dp) CYCLE
+            IF (occ_nums(i) > step_eps_occ) CYCLE
             j = j + 1
-            DO WHILE (occ_nums(j) <= 0.0_dp)
+            DO WHILE (occ_nums(j) <= step_eps_occ)
                j = j + 1
             END DO
             CALL cp_fm_to_fm(mo_copy, mo_coeff, 1, i, j)
@@ -788,7 +813,8 @@ CONTAINS
          CALL cp_fm_to_fm(mo_coeff, reference(ispin))
       END DO
 
-      ! A huge shift decouples both spaces, so that one diagonalization gives the energies in each of them.
+      ! A large shift gives a finite-penalty Rayleigh-quotient approximation (O(||F_ov||^2 / shift))
+      ! that decouples the occupied and virtual spaces, so one diagonalization estimates both sets of energies.
       shift(:) = step_probe_shift
       skip_diis = scf_env%skip_diis
       scf_env%skip_diis = .TRUE.
@@ -905,7 +931,7 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Record the canonicalized frontier orbital gap of each spin after a STEP SCF converges,
 !>        so that STEP_DYNAMIC can update the per-geometry shift without an extra probe solve.
-!> \param scf_env SCF environment receiving step_last_gap and step_has_last_gap
+!> \param scf_env SCF environment receiving step_last_gap and step_last_gap_valid
 !> \param mos     canonicalized molecular orbitals at the end of the SCF run
 ! **************************************************************************************************
    SUBROUTINE step_record_gaps(scf_env, mos)
@@ -915,13 +941,13 @@ CONTAINS
       INTEGER                                            :: homo, ispin, nmo
       REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues
 
-      scf_env%step_has_last_gap = .TRUE.
+      scf_env%step_last_gap_valid(:) = .FALSE.
+      scf_env%step_last_gap(:) = 0.0_dp
       DO ispin = 1, SIZE(mos)
          CALL get_mo_set(mo_set=mos(ispin), homo=homo, nmo=nmo, eigenvalues=eigenvalues)
          IF (homo > 0 .AND. homo < nmo) THEN
             scf_env%step_last_gap(ispin) = MINVAL(eigenvalues(homo + 1:nmo)) - MAXVAL(eigenvalues(1:homo))
-         ELSE
-            scf_env%step_last_gap(ispin) = HUGE(1.0_dp)
+            scf_env%step_last_gap_valid(ispin) = .TRUE.
          END IF
       END DO
 

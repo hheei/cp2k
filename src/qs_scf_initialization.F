@@ -63,7 +63,7 @@ MODULE qs_scf_initialization
         diag_block_krylov, diag_filter_matrix, diag_ot, diag_standard, diag_update_method_adiis, &
         direct_p_mix, external_density_guess, gfn2xtb, kerker_mix, modified_broy_mix, &
         multisec_mix, new_pulay_mix, no_mix, ot2cdft, outer_scf_none, plus_u_lowdin, &
-        plus_u_tensorial, pulay_mix, restart_guess, smeagol_runtype_emtransport, &
+        plus_u_tensorial, pulay_mix, restart_guess, smeagol_runtype_emtransport, soc_method_none, &
         wfi_frozen_method_nr, wfi_ps_method_nr, wfi_use_guess_method_nr
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
                                               section_vals_type,&
@@ -1028,8 +1028,14 @@ CONTAINS
       IF (scf_control%diagonalization%update_method == diag_update_method_adiis) THEN
          CPABORT("MOM_TYPE STEP is not available with UPDATE_METHOD ADIIS")
       END IF
+      IF (dft_control%soc_method /= soc_method_none) THEN
+         CPABORT("MOM_TYPE STEP is not compatible with spin-orbit coupling (SOC)")
+      END IF
       IF (scf_control%mixing_method /= direct_p_mix .OR. scf_control%max_diis < 2) THEN
          CPABORT("MOM_TYPE STEP requires DIIS: METHOD DIRECT_P_MIXING and MAX_DIIS > 1")
+      END IF
+      IF (scf_control%eps_diis <= MAX(scf_control%eps_scf, scf_control%eps_scf_hist)) THEN
+         CPABORT("MOM_TYPE STEP requires EPS_DIIS > MAX(EPS_SCF, EPS_SCF_HISTORY)")
       END IF
       IF (scf_control%level_shift /= 0.0_dp) THEN
          CPABORT("MOM_TYPE STEP cannot be combined with SCF%LEVEL_SHIFT")

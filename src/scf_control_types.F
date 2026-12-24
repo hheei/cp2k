@@ -506,6 +506,10 @@ CONTAINS
                END IF
                scf_control%diagonalization%step_shift(:) = [step_shift(1), step_shift(SIZE(step_shift))]
             END IF
+            IF (.NOT. ieee_is_finite(scf_control%diagonalization%step_margin) .OR. &
+                .NOT. ALL(ieee_is_finite(scf_control%diagonalization%step_shift))) THEN
+               CPABORT("STEP_SHIFT and STEP_MARGIN must be finite")
+            END IF
             IF (scf_control%diagonalization%step_margin < 0.0_dp .OR. &
                 ANY(scf_control%diagonalization%step_shift < 0.0_dp)) THEN
                CPABORT("STEP_SHIFT and STEP_MARGIN must not be negative")

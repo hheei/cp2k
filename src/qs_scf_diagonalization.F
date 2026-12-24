@@ -450,7 +450,7 @@ CONTAINS
          IF (PRESENT(step_shift)) THEN
             ! DIIS has to combine the projectors with the coefficients of their Kohn-Sham matrices. A shift
             ! of only the present orbitals after DIIS repels the density from every state that is not the
-            ! ground state. The DIIS error does not depend on the shift, because S*P*S commutes with P.
+            ! ground state. The shift contribution cancels exactly in the generalized commutator F*P*S - S*P*F.
             IF (ANY(step_shift(1:nspin) > 0.0_dp)) THEN
                IF (PRESENT(step_sc_occ)) THEN
                   DO ispin = 1, nspin
