@@ -131,7 +131,8 @@ MODULE scf_control_types
       INTEGER                               :: mom_type = -1
       ! state-targeted energy projection: level shift for each spin if given explicitly,
       ! otherwise the margin added to the frontier orbital gap
-      LOGICAL                               :: step_shift_explicit = .FALSE.
+      LOGICAL                               :: step_shift_explicit = .FALSE., &
+                                               step_dynamic = .FALSE.
       REAL(KIND=dp), DIMENSION(2)           :: step_shift = 0.0_dp
       REAL(KIND=dp)                         :: step_margin = 0.0_dp
       REAL(KIND=dp)                         :: eps_iter = -1.0_dp
@@ -493,6 +494,9 @@ CONTAINS
             CALL section_vals_val_get(scf_section, "MOM%STEP_MARGIN", &
                                       r_val=scf_control%diagonalization%step_margin)
 
+            CALL section_vals_val_get(scf_section, "MOM%STEP_DYNAMIC", &
+                                      l_val=scf_control%diagonalization%step_dynamic)
+
             CALL section_vals_val_get(scf_section, "MOM%STEP_SHIFT", &
                                       explicit=scf_control%diagonalization%step_shift_explicit)
             IF (scf_control%diagonalization%step_shift_explicit) THEN
@@ -818,6 +822,10 @@ CONTAINS
                   ELSE
                      WRITE (UNIT=output_unit, FMT="(T25,A,T71,F10.6)") &
                         "STEP level shift [a.u.]: |gap| +", scf_control%diagonalization%step_margin
+                  END IF
+                  IF (scf_control%diagonalization%step_dynamic) THEN
+                     WRITE (UNIT=output_unit, FMT="(T25,A,T80,L1)") &
+                        "STEP dynamic shift:", scf_control%diagonalization%step_dynamic
                   END IF
                END IF
             END IF

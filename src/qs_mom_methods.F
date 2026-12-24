@@ -56,11 +56,13 @@ MODULE qs_mom_methods
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'qs_mom_methods'
 
-   PUBLIC  :: do_mom_guess, do_mom_diag
+   PUBLIC  :: do_mom_guess, do_mom_diag, step_record_gaps
    PRIVATE :: mom_is_unique_orbital_indices, mom_reoccupy_orbitals
 
    ! exceeds every orbital energy difference that separates an electron from a deep core hole
    REAL(KIND=dp), PARAMETER, PRIVATE :: step_probe_shift = 1.0E4_dp
+   ! positive HOMO-LUMO gap above which STEP_DYNAMIC uses zero level shift
+   REAL(KIND=dp), PARAMETER, PRIVATE :: step_safe_gap = 0.01_dp
 
 CONTAINS
 
@@ -488,7 +490,7 @@ CONTAINS
          ! S*C of the occupied orbitals that are lowered in this iteration
          DO ispin = 1, nspins
             CALL get_mo_set(mo_set=mos(ispin), homo=homo, mo_coeff=mo_coeff)
-            IF (homo > 0) THEN
+            IF (homo > 0 .AND. scf_env%step_shift(ispin) > 0.0_dp) THEN
                CALL cp_dbcsr_sm_fm_multiply(matrix_s(1)%matrix, mo_coeff, scf_env%mom_s_mo_coeff(ispin), homo)
             END IF
          END DO
@@ -496,7 +498,12 @@ CONTAINS
       END IF
 
       ! solve the eigenproblem; step_shift is absent unless it has been allocated
-      CALL general_eigenproblem(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section, diis_step, step_shift)
+      IF (do_step) THEN
+         CALL general_eigenproblem(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section, &
+                                   diis_step, step_shift, scf_env%mom_s_mo_coeff)
+      ELSE
+         CALL general_eigenproblem(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section, diis_step)
+      END IF
 
       IF (do_step) THEN
          CALL step_occupy(scf_env, mos, scf_section)
@@ -663,7 +670,16 @@ CONTAINS
       END DO
 
       scf_env%step_warned = .FALSE.
-      IF (scf_control%diagonalization%step_shift_explicit) THEN
+      IF (scf_control%diagonalization%step_dynamic .AND. scf_env%step_has_last_gap) THEN
+         DO ispin = 1, nspins
+            IF (scf_env%step_last_gap(ispin) > step_safe_gap) THEN
+               scf_env%step_shift(ispin) = 0.0_dp
+            ELSE
+               scf_env%step_shift(ispin) = MAX(0.0_dp, -scf_env%step_last_gap(ispin)) + &
+                                           scf_control%diagonalization%step_margin
+            END IF
+         END DO
+      ELSE IF (scf_control%diagonalization%step_shift_explicit) THEN
          scf_env%step_shift(:) = scf_control%diagonalization%step_shift
       ELSE
          CALL step_automatic_shift(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section)
@@ -776,7 +792,8 @@ CONTAINS
       shift(:) = step_probe_shift
       skip_diis = scf_env%skip_diis
       scf_env%skip_diis = .TRUE.
-      CALL general_eigenproblem(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section, diis_step, shift)
+      CALL general_eigenproblem(scf_env, mos, matrix_ks, matrix_s, scf_control, scf_section, &
+                                diis_step, shift, scf_env%mom_ref_mo_coeff)
       scf_env%skip_diis = skip_diis
 
       DO ispin = 1, nspins
@@ -784,10 +801,23 @@ CONTAINS
          ALLOCATE (weight(nmo))
          CALL step_space_weight(scf_env%mom_ref_mo_coeff(ispin), mos(ispin), scf_env%mom_overlap(ispin), weight)
          eigenvalues(1:nmo) = eigenvalues(1:nmo) + shift(ispin)*weight(1:nmo)
-         scf_env%step_shift(ispin) = scf_control%diagonalization%step_margin
          IF (homo > 0 .AND. homo < nmo) THEN
-            scf_env%step_shift(ispin) = scf_env%step_shift(ispin) + &
-                                        ABS(MAXVAL(eigenvalues(1:homo)) - MINVAL(eigenvalues(homo + 1:nmo)))
+            IF (scf_control%diagonalization%step_dynamic) THEN
+               IF (MINVAL(eigenvalues(homo + 1:nmo)) - MAXVAL(eigenvalues(1:homo)) > step_safe_gap) THEN
+                  scf_env%step_shift(ispin) = 0.0_dp
+               ELSE
+                  scf_env%step_shift(ispin) = MAX(0.0_dp, &
+                                                  MAXVAL(eigenvalues(1:homo)) - MINVAL(eigenvalues(homo + 1:nmo))) + &
+                                              scf_control%diagonalization%step_margin
+               END IF
+            ELSE
+               scf_env%step_shift(ispin) = scf_control%diagonalization%step_margin + &
+                                           ABS(MAXVAL(eigenvalues(1:homo)) - MINVAL(eigenvalues(homo + 1:nmo)))
+            END IF
+         ELSE IF (scf_control%diagonalization%step_dynamic) THEN
+            scf_env%step_shift(ispin) = 0.0_dp
+         ELSE
+            scf_env%step_shift(ispin) = scf_control%diagonalization%step_margin
          END IF
          ! the density was built from the reference orbitals
          IF (homo > 0) CALL cp_fm_to_fm(reference(ispin), mo_coeff, homo)
@@ -843,9 +873,11 @@ CONTAINS
       DO ispin = 1, SIZE(mos)
          CALL get_mo_set(mo_set=mos(ispin), homo=homo, nmo=nmo, eigenvalues=eigenvalues)
          ALLOCATE (weight(nmo))
-         ! E = <C|F|C> at convergence, where every matrix in the DIIS buffer is F - shift*S*C_old*C_old^T*S
-         CALL step_space_weight(scf_env%mom_s_mo_coeff(ispin), mos(ispin), scf_env%mom_overlap(ispin), weight)
-         eigenvalues(1:nmo) = eigenvalues(1:nmo) + scf_env%step_shift(ispin)*weight(1:nmo)
+         IF (scf_env%step_shift(ispin) > 0.0_dp) THEN
+            ! E = <C|F|C> at convergence, where every matrix in the DIIS buffer is F - shift*S*C_old*C_old^T*S
+            CALL step_space_weight(scf_env%mom_s_mo_coeff(ispin), mos(ispin), scf_env%mom_overlap(ispin), weight)
+            eigenvalues(1:nmo) = eigenvalues(1:nmo) + scf_env%step_shift(ispin)*weight(1:nmo)
+         END IF
          CALL set_mo_occupation(mo_set=mos(ispin))
          ! sum of sin**2 of the angles between both occupied spaces; about 1 for each exchanged orbital
          CALL step_space_weight(scf_env%mom_ref_mo_coeff(ispin), mos(ispin), scf_env%mom_overlap(ispin), weight)
@@ -869,5 +901,30 @@ CONTAINS
       CALL cp_print_key_finished_output(output_unit, logger, scf_section, "PRINT%PROGRAM_RUN_INFO")
 
    END SUBROUTINE step_occupy
+
+! **************************************************************************************************
+!> \brief Record the canonicalized frontier orbital gap of each spin after a STEP SCF converges,
+!>        so that STEP_DYNAMIC can update the per-geometry shift without an extra probe solve.
+!> \param scf_env SCF environment receiving step_last_gap and step_has_last_gap
+!> \param mos     canonicalized molecular orbitals at the end of the SCF run
+! **************************************************************************************************
+   SUBROUTINE step_record_gaps(scf_env, mos)
+      TYPE(qs_scf_env_type), POINTER                     :: scf_env
+      TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
+
+      INTEGER                                            :: homo, ispin, nmo
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eigenvalues
+
+      scf_env%step_has_last_gap = .TRUE.
+      DO ispin = 1, SIZE(mos)
+         CALL get_mo_set(mo_set=mos(ispin), homo=homo, nmo=nmo, eigenvalues=eigenvalues)
+         IF (homo > 0 .AND. homo < nmo) THEN
+            scf_env%step_last_gap(ispin) = MINVAL(eigenvalues(homo + 1:nmo)) - MAXVAL(eigenvalues(1:homo))
+         ELSE
+            scf_env%step_last_gap(ispin) = HUGE(1.0_dp)
+         END IF
+      END DO
+
+   END SUBROUTINE step_record_gaps
 
 END MODULE qs_mom_methods

@@ -192,6 +192,7 @@ MODULE qs_scf
                                               make_basis_sm,&
                                               make_mo_set_canonical
    USE qs_mo_occupation,                ONLY: set_mo_occupation
+   USE qs_mom_methods,                  ONLY: step_record_gaps
    USE qs_mo_types,                     ONLY: allocate_mo_set,&
                                               deallocate_mo_set,&
                                               duplicate_mo_set,&
@@ -949,6 +950,7 @@ CONTAINS
                                                    0.0_dp, rotated, max_offdiag, mo_coeff_deriv)
                         CALL set_mo_occupation(mos(ispin))
                      END DO
+                     IF (uses_step(scf_control)) CALL step_record_gaps(scf_env, mos)
                   END IF
                END IF
 
