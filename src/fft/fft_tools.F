@@ -36,6 +36,7 @@ MODULE fft_tools
         fft_1d_local, fft_2d_local, fft_3d_local, fft_3d_local_inplace, fft_allocate, &
         fft_deallocate, fft_library_finalize, fft_library_init, fft_register_1d_local, &
         fft_register_2d_local, fft_register_3d_local, fft_register_3d_local_inplace
+   USE fft_real_rays,                   ONLY: fft_real_rays_finalize
    USE kinds,                           ONLY: dp,&
                                               dp_size,&
                                               int_8,&
@@ -161,7 +162,7 @@ MODULE fft_tools
    REAL(KIND=dp), PARAMETER :: ratio_sparse_alltoall = 0.5_dp
 
    ! these saved variables are FFT globals
-   LOGICAL, SAVE :: alltoall_sgl = .FALSE.
+   LOGICAL, SAVE, PUBLIC, PROTECTED :: alltoall_sgl = .FALSE.
 
    ! these are only needed for fft_gpu (-D__OFFLOAD)
    PUBLIC :: get_fft_scratch, release_fft_scratch
@@ -230,6 +231,7 @@ CONTAINS
 ! release the FFT scratch pool
 
       CALL release_fft_scratch_pool()
+      CALL fft_real_rays_finalize()
 
       ! finalize fft libs
 

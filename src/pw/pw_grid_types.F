@@ -12,6 +12,7 @@
 ! **************************************************************************************************
 MODULE pw_grid_types
 
+   USE fft_real_rays,                   ONLY: fft_real_rays_type
    USE kinds,                           ONLY: dp,&
                                               int_8
    USE message_passing,                 ONLY: mp_cart_type
@@ -56,6 +57,7 @@ MODULE pw_grid_types
       INTEGER, DIMENSION(:), ALLOCATABLE :: pos_of_x ! what my_pos holds a given x plane
       ! Compact real-space axis -> cartesian-part lookups (layout xyZ of bo)
       INTEGER, DIMENSION(:), ALLOCATABLE :: part_of_x, part_of_y
+      TYPE(fft_real_rays_type), ALLOCATABLE :: real_rays ! transform of real fields, set up at its first use
       ! should go: hard-codes to plane distributed
    END TYPE pw_para_type
 
