@@ -103,6 +103,7 @@ MODULE ps_implicit_methods
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: lambda_hist
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: rc_hist
       REAL(dp), ALLOCATABLE, DIMENSION(:)          :: p_hist
+      REAL(dp), ALLOCATABLE, DIMENSION(:)          :: res_mean
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: g_pde
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)       :: g_cstr
    END TYPE anderson_state_type
@@ -687,13 +688,11 @@ CONTAINS
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
-      LOGICAL                                            :: aa_mixed, need_refresh, &
+      LOGICAL                                            :: aa_mixed, have_Bxv, need_refresh, &
                                                             reached_max_iter, reached_tol, &
                                                             use_anderson, use_zero_initial_guess
-      REAL(dp)                                           :: dp_avg, ehartree, eta, g_avg, &
-                                                            gminusAxvbar_avg, nabs_error, omega, &
-                                                            p_k, pres_error, prev_pres_error, tol, &
-                                                            wc2
+      REAL(dp) :: cstr_err, cstr_tol, dp_avg, ehartree, eta, g_avg, gminusAxvbar_avg, nabs_error, &
+         omega, p_k, pres_error, prev_pres_error, tol, wc2
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
                                                             lambda_newNeta, lambda_old, QSxlambda, &
                                                             rc_new, v_D, w
@@ -775,6 +774,9 @@ CONTAINS
       ALLOCATE (lambda_newNeta(n_tiles_tot + 1))
       ALLOCATE (Bxv_bar(n_tiles_tot))
       ALLOCATE (Bxv_new(n_tiles_tot))
+      cstr_tol = tol*MAX(1.0_dp, MAXVAL(ABS(v_D)))
+      cstr_err = HUGE(1.0_dp)
+      have_Bxv = .FALSE.
       IF (use_anderson) THEN
          ALLOCATE (rc_new(n_tiles_tot))
          wc2 = (1.0_dp/pw_grid%dvol)**(4.0_dp/3.0_dp)
@@ -863,6 +865,8 @@ CONTAINS
          END IF
 
 ! periodically and before declaring convergence, recompute true PDE residual and p_k directly
+         have_Bxv = .FALSE.
+         cstr_err = HUGE(1.0_dp)
          need_refresh = (MOD(iter, 20) == 0)
          IF (.NOT. need_refresh) THEN
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
@@ -879,12 +883,16 @@ CONTAINS
                   Bxv_new = 0.0_dp
                END IF
                CALL pw_grid%para%group%sum(Bxv_new)
+               have_Bxv = .TRUE.
                rc_new(:) = Bxv_new - v_D
                CALL anderson_push_and_mix(aa_state, pw_grid%para%group, ngpts, v_new%array, &
                                           res_new%array, lambda_arr=lambda_new, rc_arr=rc_new, &
                                           p_val=p_k, do_mix=.TRUE., mixed=aa_mixed)
-               IF (aa_mixed .AND. data_size /= 0) THEN
-                  CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
+               IF (aa_mixed) THEN
+                  have_Bxv = .FALSE.
+                  IF (data_size /= 0) THEN
+                     CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
+                  END IF
                END IF
             END IF
 
@@ -896,6 +904,7 @@ CONTAINS
                CALL anderson_restore_last(aa_state, v_new%array, res_new%array, &
                                           lambda_arr=lambda_new, rc_arr=rc_new, p_val=p_k)
                CALL anderson_reset(aa_state)
+               have_Bxv = .FALSE.
                IF (data_size /= 0) THEN
                   CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
                END IF
@@ -916,17 +925,21 @@ CONTAINS
             res_new%array = res_new%array - Btxlambda_new3D
             CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
                                                pres_error, nabs_error)
-            IF (use_anderson .AND. MOD(iter, 20) == 0) THEN
+            IF (use_anderson) THEN
                IF (data_size /= 0) THEN
                   CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new%array, Bxv_new, 1.0_dp)
                ELSE
                   Bxv_new = 0.0_dp
                END IF
                CALL pw_grid%para%group%sum(Bxv_new)
+               have_Bxv = .TRUE.
                rc_new(:) = Bxv_new - v_D
-               CALL anderson_push_and_mix(aa_state, pw_grid%para%group, ngpts, v_new%array, &
-                                          res_new%array, lambda_arr=lambda_new, rc_arr=rc_new, &
-                                          p_val=p_k, do_mix=.FALSE., mixed=aa_mixed)
+               cstr_err = MAXVAL(ABS(rc_new))
+               IF (MOD(iter, 20) == 0) THEN
+                  CALL anderson_push_and_mix(aa_state, pw_grid%para%group, ngpts, v_new%array, &
+                                             res_new%array, lambda_arr=lambda_new, rc_arr=rc_new, &
+                                             p_val=p_k, do_mix=.FALSE., mixed=aa_mixed)
+               END IF
             END IF
          END IF
          prev_pres_error = pres_error
@@ -944,19 +957,25 @@ CONTAINS
 
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
-            IF (data_size /= 0) THEN
-               CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new%array, Bxv_new, 1.0_dp)
-            ELSE
-               Bxv_new = 0.0_dp
+            IF (.NOT. have_Bxv) THEN
+               IF (data_size /= 0) THEN
+                  CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new%array, Bxv_new, 1.0_dp)
+               ELSE
+                  Bxv_new = 0.0_dp
+               END IF
+               CALL pw_grid%para%group%sum(Bxv_new)
             END IF
-            CALL pw_grid%para%group%sum(Bxv_new)
             CALL ps_implicit_print_tiles(ps_implicit_env, Bxv_new, lambda_new, outp_unit)
          END IF
 
 ! check the convergence
          iter = iter + 1
          reached_max_iter = iter > max_iter
-         reached_tol = pres_error <= tol
+         IF (use_anderson) THEN
+            reached_tol = (pres_error <= tol) .AND. (cstr_err <= cstr_tol)
+         ELSE
+            reached_tol = (pres_error <= tol)
+         END IF
          ps_implicit_env%times_called = ps_implicit_env%times_called + 1
          IF (pres_error > large_error) THEN
             CPABORT("Poisson solver did not converge.")
@@ -1028,13 +1047,11 @@ CONTAINS
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
-      LOGICAL                                            :: aa_mixed, need_refresh, &
+      LOGICAL                                            :: aa_mixed, have_Bxv, need_refresh, &
                                                             reached_max_iter, reached_tol, &
                                                             use_anderson, use_zero_initial_guess
-      REAL(dp)                                           :: dp_avg, ehartree, eta, g_avg, &
-                                                            gminusAxvbar_avg, nabs_error, omega, &
-                                                            p_k, pres_error, prev_pres_error, tol, &
-                                                            vol_scfac, wc2
+      REAL(dp) :: cstr_err, cstr_tol, dp_avg, ehartree, eta, g_avg, gminusAxvbar_avg, nabs_error, &
+         omega, p_k, pres_error, prev_pres_error, tol, vol_scfac, wc2
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
                                                             lambda_newNeta, lambda_old, QSxlambda, &
                                                             rc_new, v_D, w
@@ -1133,6 +1150,9 @@ CONTAINS
       ALLOCATE (lambda_newNeta(n_tiles_tot + 1))
       ALLOCATE (Bxv_bar(n_tiles_tot))
       ALLOCATE (Bxv_new(n_tiles_tot))
+      cstr_tol = tol*MAX(1.0_dp, MAXVAL(ABS(v_D)))
+      cstr_err = HUGE(1.0_dp)
+      have_Bxv = .FALSE.
       IF (use_anderson) THEN
          ALLOCATE (rc_new(n_tiles_tot))
          wc2 = (1.0_dp/dct_pw_grid%dvol)**(4.0_dp/3.0_dp)
@@ -1226,6 +1246,8 @@ CONTAINS
          END IF
 
 ! periodically and before declaring convergence, recompute true PDE residual and p_k directly
+         have_Bxv = .FALSE.
+         cstr_err = HUGE(1.0_dp)
          need_refresh = (MOD(iter, 20) == 0)
          IF (.NOT. need_refresh) THEN
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
@@ -1242,13 +1264,17 @@ CONTAINS
                   Bxv_new = 0.0_dp
                END IF
                CALL dct_pw_grid%para%group%sum(Bxv_new)
+               have_Bxv = .TRUE.
                rc_new(:) = Bxv_new - v_D
                CALL anderson_push_and_mix(aa_state, dct_pw_grid%para%group, ngpts, &
                                           v_new_xpndd%array, res_new%array, &
                                           lambda_arr=lambda_new, rc_arr=rc_new, &
                                           p_val=p_k, do_mix=.TRUE., mixed=aa_mixed)
-               IF (aa_mixed .AND. data_size /= 0) THEN
-                  CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
+               IF (aa_mixed) THEN
+                  have_Bxv = .FALSE.
+                  IF (data_size /= 0) THEN
+                     CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
+                  END IF
                END IF
             END IF
 
@@ -1260,6 +1286,7 @@ CONTAINS
                CALL anderson_restore_last(aa_state, v_new_xpndd%array, res_new%array, &
                                           lambda_arr=lambda_new, rc_arr=rc_new, p_val=p_k)
                CALL anderson_reset(aa_state)
+               have_Bxv = .FALSE.
                IF (data_size /= 0) THEN
                   CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
                END IF
@@ -1280,18 +1307,22 @@ CONTAINS
             res_new%array = res_new%array - Btxlambda_new3D
             CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
                                                pres_error, nabs_error)
-            IF (use_anderson .AND. MOD(iter, 20) == 0) THEN
+            IF (use_anderson) THEN
                IF (data_size /= 0) THEN
                   CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new_xpndd%array, Bxv_new, 1.0_dp)
                ELSE
                   Bxv_new = 0.0_dp
                END IF
                CALL dct_pw_grid%para%group%sum(Bxv_new)
+               have_Bxv = .TRUE.
                rc_new(:) = Bxv_new - v_D
-               CALL anderson_push_and_mix(aa_state, dct_pw_grid%para%group, ngpts, &
-                                          v_new_xpndd%array, res_new%array, &
-                                          lambda_arr=lambda_new, rc_arr=rc_new, &
-                                          p_val=p_k, do_mix=.FALSE., mixed=aa_mixed)
+               cstr_err = MAXVAL(ABS(rc_new))
+               IF (MOD(iter, 20) == 0) THEN
+                  CALL anderson_push_and_mix(aa_state, dct_pw_grid%para%group, ngpts, &
+                                             v_new_xpndd%array, res_new%array, &
+                                             lambda_arr=lambda_new, rc_arr=rc_new, &
+                                             p_val=p_k, do_mix=.FALSE., mixed=aa_mixed)
+               END IF
             END IF
          END IF
          prev_pres_error = pres_error
@@ -1310,19 +1341,25 @@ CONTAINS
 
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
-            IF (data_size /= 0) THEN
-               CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new_xpndd%array, Bxv_new, 1.0_dp)
-            ELSE
-               Bxv_new = 0.0_dp
+            IF (.NOT. have_Bxv) THEN
+               IF (data_size /= 0) THEN
+                  CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new_xpndd%array, Bxv_new, 1.0_dp)
+               ELSE
+                  Bxv_new = 0.0_dp
+               END IF
+               CALL dct_pw_grid%para%group%sum(Bxv_new)
             END IF
-            CALL dct_pw_grid%para%group%sum(Bxv_new)
             CALL ps_implicit_print_tiles(ps_implicit_env, Bxv_new, lambda_new, outp_unit)
          END IF
 
 ! check the convergence
          iter = iter + 1
          reached_max_iter = iter > max_iter
-         reached_tol = pres_error <= tol
+         IF (use_anderson) THEN
+            reached_tol = (pres_error <= tol) .AND. (cstr_err <= cstr_tol)
+         ELSE
+            reached_tol = (pres_error <= tol)
+         END IF
          ps_implicit_env%times_called = ps_implicit_env%times_called + 1
          IF (pres_error > large_error) THEN
             CPABORT("Poisson solver did not converge.")
@@ -2079,7 +2116,8 @@ CONTAINS
       IF (info /= 0) THEN
          CPABORT("Inversion of R failed!")
       END IF
-      IF (check) CALL check_inverse(R, ps_implicit_env%Rinv)
+      ! Run inverse-accuracy check on vacuum solves and on any ill-conditioned dielectric R
+      IF (check .OR. rcond < 1.0E-12_dp) CALL check_inverse(R, ps_implicit_env%Rinv)
 
    END SUBROUTINE set_up_Rinv
 
@@ -3151,6 +3189,7 @@ CONTAINS
       state%wc2 = wc2
 
       ALLOCATE (state%v_hist(n_cols, m), state%res_hist(n_cols, m))
+      ALLOCATE (state%res_mean(m), SOURCE=0.0_dp)
       ALLOCATE (state%g_pde(m, m), SOURCE=0.0_dp)
       IF (has_cstr) THEN
          ALLOCATE (state%lambda_hist(n_cstr, m), state%rc_hist(n_cstr, m), state%p_hist(m))
@@ -3171,6 +3210,7 @@ CONTAINS
       state%n_tot = 0
       state%n_skip = 0
       state%last_slot = 0
+      IF (ALLOCATED(state%res_mean)) state%res_mean = 0.0_dp
       IF (ALLOCATED(state%g_pde)) state%g_pde = 0.0_dp
       IF (ALLOCATED(state%g_cstr)) state%g_cstr = 0.0_dp
 
@@ -3186,6 +3226,7 @@ CONTAINS
 
       IF (ALLOCATED(state%v_hist)) DEALLOCATE (state%v_hist)
       IF (ALLOCATED(state%res_hist)) DEALLOCATE (state%res_hist)
+      IF (ALLOCATED(state%res_mean)) DEALLOCATE (state%res_mean)
       IF (ALLOCATED(state%lambda_hist)) DEALLOCATE (state%lambda_hist)
       IF (ALLOCATED(state%rc_hist)) DEALLOCATE (state%rc_hist)
       IF (ALLOCATED(state%p_hist)) DEALLOCATE (state%p_hist)
@@ -3260,9 +3301,9 @@ CONTAINS
                                                             sum_tol = 1.0E-8_dp
 
       INTEGER                                            :: i, j, nh, nh1, slot
-      REAL(dp)                                           :: diag_max, ngpts_r, pred_norm2, &
+      REAL(dp)                                           :: diag_max, g_proj, ngpts_r, pred_norm2, &
                                                             rc_acc_max, rc_cur_max
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: coeff, ev, g_row, rc_acc
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: coeff, ev, g_buf, rc_acc
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: a_mat, b_mat, g_mat
 
       mixed = .FALSE.
@@ -3284,21 +3325,26 @@ CONTAINS
          state%p_hist(slot) = p_val
       END IF
 
-      ALLOCATE (g_row(nh))
+! Reduce inner products and residual mean together, then project out the G=0 constant mode
+      ALLOCATE (g_buf(nh + 1))
       IF (state%n_cols > 0) THEN
          DO j = 1, nh
-            g_row(j) = accurate_dot_product(state%res_hist(1:state%n_cols, slot), &
+            g_buf(j) = accurate_dot_product(state%res_hist(1:state%n_cols, slot), &
                                             state%res_hist(1:state%n_cols, j))/ngpts_r
          END DO
+         g_buf(nh + 1) = accurate_sum(state%res_hist(1:state%n_cols, slot))/ngpts_r
       ELSE
-         g_row = 0.0_dp
+         g_buf = 0.0_dp
       END IF
-      CALL group%sum(g_row)
+      CALL group%sum(g_buf)
+      state%res_mean(slot) = g_buf(nh + 1)
       DO j = 1, nh
-         state%g_pde(slot, j) = g_row(j)
-         state%g_pde(j, slot) = g_row(j)
+         g_proj = g_buf(j) - state%res_mean(slot)*state%res_mean(j)
+         IF (j == slot) g_proj = MAX(0.0_dp, g_proj)
+         state%g_pde(slot, j) = g_proj
+         state%g_pde(j, slot) = g_proj
       END DO
-      DEALLOCATE (g_row)
+      DEALLOCATE (g_buf)
 
       IF (state%has_cstr) THEN
          DO j = 1, nh
