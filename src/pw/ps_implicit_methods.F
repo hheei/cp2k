@@ -570,11 +570,11 @@ CONTAINS
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
-      LOGICAL                                            :: reached_max_iter, reached_tol, &
-                                                            use_zero_initial_guess
-      REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
+      LOGICAL                                            :: need_refresh, reached_max_iter, &
+                                                            reached_tol, use_zero_initial_guess
+      REAL(dp)                                           :: dp_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
-                                                            pres_error, tol
+                                                            p_k, pres_error, tol
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
                                                             lambda_newNeta, lambda_old, QSxlambda, &
                                                             v_D, w
@@ -585,8 +585,8 @@ CONTAINS
       TYPE(pw_c1d_gs_type)                               :: density_gs, v_gs
       TYPE(pw_grid_type), POINTER                        :: pw_grid
       TYPE(pw_pool_type), POINTER                        :: pw_pool
-      TYPE(pw_r3d_rs_type)                               :: Axvbar, g, PxQAinvxres, QAinvxres, &
-                                                            res_new, res_old, v_old
+      TYPE(pw_r3d_rs_type)                               :: g, PxQAinvxres, QAinvxres, res_new, &
+                                                            res_old, v_old
 
       CALL timeset(routineN, handle)
 
@@ -661,7 +661,6 @@ CONTAINS
       CALL pw_pool%create_pw(res_new)
       CALL pw_pool%create_pw(QAinvxres)
       CALL pw_pool%create_pw(PxQAinvxres)
-      CALL pw_pool%create_pw(Axvbar)
 
       IF (use_zero_initial_guess) THEN
          CALL pw_zero(v_old)
@@ -673,11 +672,17 @@ CONTAINS
 
       g%array = fourpi*density%array/dielectric%eps%array
       g_avg = accurate_sum(g%array)/ngpts
+      CALL pw_grid%para%group%sum(g_avg)
 
       lambda_old(:) = lambda0
 
 ! res_old = g - \Delta(v_old) - P(v_old) - B^t * \lambda_old
-      CALL apply_poisson_operator_fft(pw_pool, green, dielectric, v_old, res_old)
+! initialize scalar state p_k = mean(P(v_old)) from the same apply_P_operator call
+      CALL apply_P_operator(pw_pool, dielectric, v_old, PxQAinvxres)
+      p_k = accurate_sum(PxQAinvxres%array)/ngpts
+      CALL pw_grid%para%group%sum(p_k)
+      CALL apply_laplace_operator_fft(pw_pool, green, v_old, res_old)
+      CALL pw_axpy(PxQAinvxres, res_old)
       CALL pw_scale(res_old, -1.0_dp)
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
@@ -696,12 +701,14 @@ CONTAINS
          CALL pw_scale(QAinvxres, omega)
          CALL pw_axpy(v_new, QAinvxres, v_old)
 
-! evaluate 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))
-!        = 1^t * (g - P(\bar{v}))
-         CALL apply_P_operator(pw_pool, dielectric, v_new, Axvbar)
-         Axvbar_avg = accurate_sum(Axvbar%array)/ngpts
-         gminusAxvbar_avg = g_avg - Axvbar_avg
-         CALL pw_grid%para%group%sum(gminusAxvbar_avg)
+! QAinvxres is already scaled by omega: compute P(\omega * \Delta^-1(res_old)) once
+! and update scalar p_k = mean(P(v_bar)) = mean(P(v_k)) + mean(P(QAinvxres))
+! (P * 1 = 0, so the gauge shift eta / ngpts leaves p_k unchanged)
+         CALL apply_P_operator(pw_pool, dielectric, QAinvxres, PxQAinvxres)
+         dp_avg = accurate_sum(PxQAinvxres%array)/ngpts
+         CALL pw_grid%para%group%sum(dp_avg)
+         p_k = p_k + dp_avg
+         gminusAxvbar_avg = g_avg - p_k
 
 ! evaluate Q_S * \lambda + v_D - B * \bar{v}
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, ps_implicit_env%QS, n_tiles_tot, &
@@ -730,17 +737,34 @@ CONTAINS
                        lambda_new, 1, 0.0_dp, Btxlambda_new3D, 1)
          END IF
 
+! periodically and before declaring convergence, recompute true PDE residual and p_k directly
+         need_refresh = (MOD(iter, 20) == 0)
+         IF (.NOT. need_refresh) THEN
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
 !         = (1 - \omega) * res_old - \omega * P(QAinvxres_old) - B^t * ( \lambda_new - \lambda_old )
-         CALL pw_zero(res_new)
-         CALL apply_P_operator(pw_pool, dielectric, QAinvxres, PxQAinvxres)
-         CALL pw_axpy(PxQAinvxres, res_new, -1.0_dp)
-         CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
-         res_new%array = res_new%array + Btxlambda_old3D - Btxlambda_new3D
+            CALL pw_axpy(PxQAinvxres, res_new, alpha=-1.0_dp, beta=0.0_dp)
+            CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
+            res_new%array = res_new%array + Btxlambda_old3D - Btxlambda_new3D
 
 ! compute the error
-         CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
-                                            pres_error, nabs_error)
+            CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
+                                               pres_error, nabs_error)
+            need_refresh = (pres_error <= tol)
+         END IF
+
+         IF (need_refresh) THEN
+            CALL apply_P_operator(pw_pool, dielectric, v_new, PxQAinvxres)
+            p_k = accurate_sum(PxQAinvxres%array)/ngpts
+            CALL pw_grid%para%group%sum(p_k)
+            CALL apply_laplace_operator_fft(pw_pool, green, v_new, res_new)
+            CALL pw_axpy(PxQAinvxres, res_new)
+            CALL pw_scale(res_new, -1.0_dp)
+            CALL pw_axpy(g, res_new)
+            res_new%array = res_new%array - Btxlambda_new3D
+            CALL ps_implicit_compute_error_fft(pw_pool, green, res_new, v_old, v_new, QAinvxres, &
+                                               pres_error, nabs_error)
+         END IF
+
 ! output
          CALL ps_implicit_output(iter, pres_error, nabs_error, outp_unit)
          IF (PRESENT(electric_enthalpy)) THEN
@@ -804,7 +828,6 @@ CONTAINS
       CALL pw_pool%give_back_pw(res_new)
       CALL pw_pool%give_back_pw(QAinvxres)
       CALL pw_pool%give_back_pw(PxQAinvxres)
-      CALL pw_pool%give_back_pw(Axvbar)
 
       CALL timestop(handle)
 
@@ -835,11 +858,11 @@ CONTAINS
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, DIMENSION(2, 3)                           :: bounds_local
       INTEGER, DIMENSION(3)                              :: npts_local
-      LOGICAL                                            :: reached_max_iter, reached_tol, &
-                                                            use_zero_initial_guess
-      REAL(dp)                                           :: Axvbar_avg, ehartree, eta, g_avg, &
+      LOGICAL                                            :: need_refresh, reached_max_iter, &
+                                                            reached_tol, use_zero_initial_guess
+      REAL(dp)                                           :: dp_avg, ehartree, eta, g_avg, &
                                                             gminusAxvbar_avg, nabs_error, omega, &
-                                                            pres_error, tol, vol_scfac
+                                                            p_k, pres_error, tol, vol_scfac
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv_bar, Bxv_new, lambda0, lambda_new, &
                                                             lambda_newNeta, lambda_old, QSxlambda, &
                                                             v_D, w
@@ -850,7 +873,7 @@ CONTAINS
       TYPE(ps_implicit_type), POINTER                    :: ps_implicit_env
       TYPE(pw_grid_type), POINTER                        :: dct_pw_grid, pw_grid
       TYPE(pw_pool_type), POINTER                        :: pw_pool, pw_pool_xpndd
-      TYPE(pw_r3d_rs_type)                               :: Axvbar, density_xpndd, g, PxQAinvxres, &
+      TYPE(pw_r3d_rs_type)                               :: density_xpndd, g, PxQAinvxres, &
                                                             QAinvxres, res_new, res_old, &
                                                             v_eps_xpndd, v_new_xpndd, v_old
 
@@ -942,7 +965,6 @@ CONTAINS
       CALL pw_pool_xpndd%create_pw(res_new)
       CALL pw_pool_xpndd%create_pw(QAinvxres)
       CALL pw_pool_xpndd%create_pw(PxQAinvxres)
-      CALL pw_pool_xpndd%create_pw(Axvbar)
       CALL pw_pool_xpndd%create_pw(v_eps_xpndd)
 
       IF (use_zero_initial_guess) THEN
@@ -959,11 +981,17 @@ CONTAINS
 
       g%array = fourpi*density_xpndd%array/dielectric%eps%array
       g_avg = accurate_sum(g%array)/ngpts
+      CALL dct_pw_grid%para%group%sum(g_avg)
 
       lambda_old(:) = lambda0
 
 ! res_old = g - \Delta(v_old) - P(v_old) - B^t * \lambda_old
-      CALL apply_poisson_operator_dct(pw_pool_xpndd, green, dielectric, v_old, res_old)
+! initialize scalar state p_k = mean(P(v_old)) from the same apply_P_operator call
+      CALL apply_P_operator(pw_pool_xpndd, dielectric, v_old, PxQAinvxres)
+      p_k = accurate_sum(PxQAinvxres%array)/ngpts
+      CALL dct_pw_grid%para%group%sum(p_k)
+      CALL apply_laplace_operator_dct(pw_pool_xpndd, green, v_old, res_old)
+      CALL pw_axpy(PxQAinvxres, res_old)
       CALL pw_scale(res_old, -1.0_dp)
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
@@ -982,12 +1010,14 @@ CONTAINS
          CALL pw_scale(QAinvxres, omega)
          CALL pw_axpy(v_new_xpndd, QAinvxres, v_old)
 
-! evaluate 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))
-!        = 1^t * (g - P(\bar{v}))
-         CALL apply_P_operator(pw_pool_xpndd, dielectric, v_new_xpndd, Axvbar)
-         Axvbar_avg = accurate_sum(Axvbar%array)/ngpts
-         gminusAxvbar_avg = g_avg - Axvbar_avg
-         CALL dct_pw_grid%para%group%sum(gminusAxvbar_avg)
+! QAinvxres is already scaled by omega: compute P(\omega * \Delta^-1(res_old)) once
+! and update scalar p_k = mean(P(v_bar)) = mean(P(v_k)) + mean(P(QAinvxres))
+! (P * 1 = 0, so the gauge shift eta / ngpts leaves p_k unchanged)
+         CALL apply_P_operator(pw_pool_xpndd, dielectric, QAinvxres, PxQAinvxres)
+         dp_avg = accurate_sum(PxQAinvxres%array)/ngpts
+         CALL dct_pw_grid%para%group%sum(dp_avg)
+         p_k = p_k + dp_avg
+         gminusAxvbar_avg = g_avg - p_k
 
 ! evaluate Q_S * \lambda + v_D - B * \bar{v}
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, ps_implicit_env%QS, n_tiles_tot, &
@@ -1016,17 +1046,34 @@ CONTAINS
                        lambda_new, 1, 0.0_dp, Btxlambda_new3D, 1)
          END IF
 
+! periodically and before declaring convergence, recompute true PDE residual and p_k directly
+         need_refresh = (MOD(iter, 20) == 0)
+         IF (.NOT. need_refresh) THEN
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) ) - B^t * ( \lambda_new - \lambda_old )
 !         = (1 - \omega) * res_old - \omega * P(QAinvxres_old) - B^t * ( \lambda_new - \lambda_old )
-         CALL pw_zero(res_new)
-         CALL apply_P_operator(pw_pool_xpndd, dielectric, QAinvxres, PxQAinvxres)
-         CALL pw_axpy(PxQAinvxres, res_new, -1.0_dp)
-         CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
-         res_new%array = res_new%array - Btxlambda_new3D + Btxlambda_old3D
+            CALL pw_axpy(PxQAinvxres, res_new, alpha=-1.0_dp, beta=0.0_dp)
+            CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
+            res_new%array = res_new%array - Btxlambda_new3D + Btxlambda_old3D
 
 ! compute the error
-         CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
-                                            pres_error, nabs_error)
+            CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
+                                               pres_error, nabs_error)
+            need_refresh = (pres_error <= tol)
+         END IF
+
+         IF (need_refresh) THEN
+            CALL apply_P_operator(pw_pool_xpndd, dielectric, v_new_xpndd, PxQAinvxres)
+            p_k = accurate_sum(PxQAinvxres%array)/ngpts
+            CALL dct_pw_grid%para%group%sum(p_k)
+            CALL apply_laplace_operator_dct(pw_pool_xpndd, green, v_new_xpndd, res_new)
+            CALL pw_axpy(PxQAinvxres, res_new)
+            CALL pw_scale(res_new, -1.0_dp)
+            CALL pw_axpy(g, res_new)
+            res_new%array = res_new%array - Btxlambda_new3D
+            CALL ps_implicit_compute_error_dct(pw_pool_xpndd, green, res_new, v_old, v_new_xpndd, QAinvxres, &
+                                               pres_error, nabs_error)
+         END IF
+
 ! output
          CALL ps_implicit_output(iter, pres_error, nabs_error, outp_unit)
          IF (PRESENT(electric_enthalpy)) THEN
@@ -1047,7 +1094,7 @@ CONTAINS
             ELSE
                Bxv_new = 0.0_dp
             END IF
-            CALL pw_grid%para%group%sum(Bxv_new)
+            CALL dct_pw_grid%para%group%sum(Bxv_new)
             CALL ps_implicit_print_tiles(ps_implicit_env, Bxv_new, lambda_new, outp_unit)
          END IF
 
@@ -1091,7 +1138,6 @@ CONTAINS
       CALL pw_pool_xpndd%give_back_pw(res_new)
       CALL pw_pool_xpndd%give_back_pw(QAinvxres)
       CALL pw_pool_xpndd%give_back_pw(PxQAinvxres)
-      CALL pw_pool_xpndd%give_back_pw(Axvbar)
       CALL pw_pool_xpndd%give_back_pw(density_xpndd)
       CALL pw_pool_xpndd%give_back_pw(v_new_xpndd)
       CALL pw_pool_xpndd%give_back_pw(v_eps_xpndd)
