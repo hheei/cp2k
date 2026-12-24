@@ -613,7 +613,7 @@ CONTAINS
             CALL pw_pool%give_back_pw(v_gs)
          ELSE
             CALL apply_inv_laplace_operator_fft(pw_pool, green, density, v_new)
-            CALL solve_vacuum_constraints(poisson_env, density, v_new, electric_enthalpy)
+            CALL solve_vacuum_constraints(poisson_env, pw_pool, density, v_new, .FALSE., electric_enthalpy)
          END IF
          CALL timestop(handle)
          RETURN
@@ -900,7 +900,8 @@ CONTAINS
 
       IF (.NOT. poisson_env%parameters%has_dielectric) THEN
          CALL apply_inv_laplace_operator_dct(pw_pool_xpndd, green, density_xpndd, v_new_xpndd)
-         CALL solve_vacuum_constraints(poisson_env, density_xpndd, v_new_xpndd, electric_enthalpy)
+         CALL solve_vacuum_constraints(poisson_env, pw_pool_xpndd, density_xpndd, v_new_xpndd, &
+                                       .TRUE., electric_enthalpy)
          CALL pw_shrink(neumann_directions, dct_env%dests_shrink, dct_env%srcs_shrink, &
                         dct_env%bounds_local_shftd, v_new_xpndd, v_new)
          CALL pw_pool_xpndd%give_back_pw(density_xpndd)
@@ -1148,8 +1149,10 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief  imposes the Dirichlet constraints on the solution of the Poisson equation in vacuum
 !> \param poisson_env poisson environment
+!> \param pw_pool plane-wave pool matching v and density
 !> \param density electron density
 !> \param v on entry \Delta^-1(density), on exit the electrostatic potential
+!> \param use_dct whether to apply the DCT inverse Laplacian (extended MIXED_BC grid)
 !> \param electric_enthalpy electric enthalpy
 !> \note   Without a dielectric the operator P vanishes, and
 !>            \Delta(v) + B^t * \lambda = 4 \pi \rho,  B * v = v_D,  1^t * (4 \pi \rho - B^t * \lambda) = 0
@@ -1158,12 +1161,15 @@ CONTAINS
 !>            [\lambda; \eta] = R^-1 * [v_D - B * v_0; 1^t * 4 \pi \rho / N]
 !>            v = v_0 - \Delta^-1(B^t) * \lambda + \eta / N
 !>         This is the fixed point of the iterative solvers.
+!>         When QAinvxBt is omitted (n_tiles_tot > 2), \Delta^-1(B^t * \lambda) is computed on demand.
 ! **************************************************************************************************
-   SUBROUTINE solve_vacuum_constraints(poisson_env, density, v, electric_enthalpy)
+   SUBROUTINE solve_vacuum_constraints(poisson_env, pw_pool, density, v, use_dct, electric_enthalpy)
 
       TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+      TYPE(pw_pool_type), INTENT(IN), POINTER            :: pw_pool
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: density
       TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: v
+      LOGICAL, INTENT(IN)                                :: use_dct
       REAL(dp), INTENT(OUT), OPTIONAL                    :: electric_enthalpy
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_vacuum_constraints'
@@ -1172,6 +1178,7 @@ CONTAINS
       REAL(dp)                                           :: ehartree_rho, ehartree_rho_cstr, images
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxv, lambda_eta, v_D
       TYPE(pw_grid_type), POINTER                        :: pw_grid
+      TYPE(pw_r3d_rs_type)                               :: Ainv_Btl
 
       CALL timeset(routineN, handle)
 
@@ -1195,12 +1202,23 @@ CONTAINS
          lambda_eta(:) = MATMUL(env%Rinv, [v_D - Bxv, fourpi*pw_integrate_function(density)/ &
                                            (pw_grid%dvol*pw_grid%ngpts)])
 
-! v = v_0 - \Delta^-1(B^t) * \lambda + \eta / N
-         CALL DGEMV('N', n, n_tiles_tot, -1.0_dp, env%QAinvxBt, lda, lambda_eta, 1, fourpi, v%array, 1)
-         v%array = v%array + lambda_eta(n_tiles_tot + 1)/pw_grid%ngpts
-
 ! evaluate B^t * \lambda
          IF (n /= 0) CALL csr_matvec_Bt(env%Bt_rs, lambda_eta(1:n_tiles_tot), env%cstr_charge%array, 0.0_dp)
+
+! v = v_0 - \Delta^-1(B^t * \lambda) + \eta / N
+         IF (ALLOCATED(env%QAinvxBt)) THEN
+            CALL DGEMV('N', n, n_tiles_tot, -1.0_dp, env%QAinvxBt, lda, lambda_eta, 1, fourpi, v%array, 1)
+         ELSE
+            CALL pw_pool%create_pw(Ainv_Btl)
+            IF (use_dct) THEN
+               CALL apply_inv_laplace_operator_dct(pw_pool, poisson_env%green_fft, env%cstr_charge, Ainv_Btl)
+            ELSE
+               CALL apply_inv_laplace_operator_fft(pw_pool, poisson_env%green_fft, env%cstr_charge, Ainv_Btl)
+            END IF
+            v%array = fourpi*v%array - Ainv_Btl%array
+            CALL pw_pool%give_back_pw(Ainv_Btl)
+         END IF
+         v%array = v%array + lambda_eta(n_tiles_tot + 1)/pw_grid%ngpts
 
          outp_unit = cp_logger_get_default_io_unit()
          IF (outp_unit > 0) WRITE (outp_unit, '(T3,A)') "POISSON| Direct solution in vacuum."
@@ -1353,7 +1371,7 @@ CONTAINS
          ALLOCATE (ps_implicit_env%phase(n_tiles_tot))
          ALLOCATE (Bxunit_vec(n_tiles_tot), qs_col(n_tiles_tot))
 
-         keep_qainv = .NOT. poisson_params%has_dielectric
+         keep_qainv = .NOT. poisson_params%has_dielectric .AND. n_tiles_tot <= 2
          IF (keep_qainv) ALLOCATE (ps_implicit_env%QAinvxBt(data_size, n_tiles_tot))
 
          cell_xtnts = 0.0_dp
@@ -1471,7 +1489,7 @@ CONTAINS
          ALLOCATE (ps_implicit_env%phase(n_tiles_tot))
          ALLOCATE (Bxunit_vec(n_tiles_tot), qs_col(n_tiles_tot))
 
-         keep_qainv = .NOT. poisson_params%has_dielectric
+         keep_qainv = .NOT. poisson_params%has_dielectric .AND. n_tiles_tot <= 2
          IF (keep_qainv) ALLOCATE (ps_implicit_env%QAinvxBt(data_size, n_tiles_tot))
 
          cell_xtnts = 0.0_dp
