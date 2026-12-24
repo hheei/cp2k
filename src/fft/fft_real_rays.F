@@ -70,7 +70,8 @@ MODULE fft_real_rays
    COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER, SAVE :: work_1 => NULL(), work_2 => NULL()
 
    PUBLIC :: fft_real_rays_type
-   PUBLIC :: fft_real_rays_create, fft_real_rays_finalize, fft_real_to_rays, fft_rays_to_real
+   PUBLIC :: fft_real_rays_create, fft_real_rays_finalize, fft_real_rays_pair_hermitian, &
+             fft_real_to_rays, fft_rays_to_real
 
 CONTAINS
 
@@ -600,5 +601,73 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE fft_rays_to_real
+
+! **************************************************************************************************
+!> \brief Combines two FULLSPACE G-space spectra into z_g = Herm(a_g) + i*Herm(b_g) using the
+!>        local conjugate ray-pair map, avoiding a forward FFT when pairing UKS gradients.
+!> \param rays real-ray layout (must have rays%usable == .TRUE. on a FULLSPACE grid)
+!> \param a_g first G-space spectrum (alpha spin)
+!> \param b_g second G-space spectrum (beta spin)
+!> \param z_g paired Hermitian-projected G-space spectrum
+! **************************************************************************************************
+   SUBROUTINE fft_real_rays_pair_hermitian(rays, a_g, b_g, z_g)
+      TYPE(fft_real_rays_type), INTENT(IN)               :: rays
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+         INTENT(IN)                                      :: a_g, b_g
+      COMPLEX(KIND=dp), CONTIGUOUS, DIMENSION(:), &
+         INTENT(OUT)                                     :: z_g
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'fft_real_rays_pair_hermitian'
+
+      COMPLEX(KIND=dp)                                   :: ca1, ca2, cb1, cb2, ha, hb
+      INTEGER                                            :: handle, i1, i2, ir, ix, nx
+
+      CALL timeset(routineN, handle)
+
+      CPASSERT(rays%usable)
+      CPASSERT(SIZE(a_g) == SIZE(z_g))
+      CPASSERT(SIZE(b_g) == SIZE(z_g))
+
+      nx = rays%n(1)
+
+!$OMP PARALLEL DO IF(SIZE(z_g) >= 8192) DEFAULT(NONE) SCHEDULE(STATIC) &
+!$OMP             SHARED(rays, a_g, b_g, z_g, nx) &
+!$OMP             PRIVATE(ir, ix, i1, i2, ca1, ca2, cb1, cb2, ha, hb)
+      DO ir = 1, rays%n_rays
+         DO ix = 1, nx
+            i1 = rays%member(1, ix, ir)
+            i2 = rays%member(2, ix, ir)
+            IF (i1 == 0 .AND. i2 == 0) CYCLE
+            IF (i1 > 0) THEN
+               ca1 = a_g(i1)
+               cb1 = b_g(i1)
+            ELSE
+               ca1 = z_zero
+               cb1 = z_zero
+            END IF
+            IF (i2 > 0) THEN
+               ca2 = a_g(i2)
+               cb2 = b_g(i2)
+            ELSE
+               ca2 = z_zero
+               cb2 = z_zero
+            END IF
+            ha = 0.5_dp*(ca1 + CONJG(ca2))
+            hb = 0.5_dp*(cb1 + CONJG(cb2))
+            IF (i1 > 0) THEN
+               z_g(i1) = CMPLX(REAL(ha, KIND=dp) - AIMAG(hb), &
+                               AIMAG(ha) + REAL(hb, KIND=dp), KIND=dp)
+            END IF
+            IF (i2 > 0 .AND. i2 /= i1) THEN
+               z_g(i2) = CMPLX(REAL(ha, KIND=dp) + AIMAG(hb), &
+                               -AIMAG(ha) + REAL(hb, KIND=dp), KIND=dp)
+            END IF
+         END DO
+      END DO
+!$OMP END PARALLEL DO
+
+      CALL timestop(handle)
+
+   END SUBROUTINE fft_real_rays_pair_hermitian
 
 END MODULE fft_real_rays

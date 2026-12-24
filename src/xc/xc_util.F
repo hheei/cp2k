@@ -12,6 +12,7 @@
 !> \author Frederick Stein
 ! **************************************************************************************************
 MODULE xc_util
+   USE fft_real_rays,                   ONLY: fft_real_rays_pair_hermitian
    USE kinds,                           ONLY: dp,&
                                               int_8
    USE mathconstants,                   ONLY: gaussi,&
@@ -221,19 +222,24 @@ CONTAINS
    END SUBROUTINE xc_pw_ig_mul
 
 ! **************************************************************************************************
-!> \brief Spin-paired PW gradient for UKS on NS-FULLSPACE (1 C2C FWFFT + 3 C2C BWFFTs).
+!> \brief Spin-paired PW gradient for UKS on NS-FULLSPACE (3 C2C BWFFTs when Hermitian-pairing
+!>        rho_ga/rho_gb via real_rays, else 1 C2C FWFFT + 3 C2C BWFFTs from rho_ra/rho_rb).
 !> \param rho_ra alpha density in real space
 !> \param rho_rb beta density in real space
 !> \param tmp_g scratch G-space grid
 !> \param pw_pool plane-wave pool
 !> \param drho_a alpha gradient in real space
 !> \param drho_b beta gradient in real space
+!> \param rho_ga optional alpha density in G space
+!> \param rho_gb optional beta density in G space
 ! **************************************************************************************************
-   SUBROUTINE xc_pw_gradient_spin_paired(rho_ra, rho_rb, tmp_g, pw_pool, drho_a, drho_b)
+   SUBROUTINE xc_pw_gradient_spin_paired(rho_ra, rho_rb, tmp_g, pw_pool, drho_a, drho_b, &
+                                         rho_ga, rho_gb)
       TYPE(pw_r3d_rs_type), INTENT(IN)                   :: rho_ra, rho_rb
       TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: tmp_g
       TYPE(pw_pool_type), INTENT(IN)                     :: pw_pool
       TYPE(pw_r3d_rs_type), DIMENSION(3), INTENT(INOUT)  :: drho_a, drho_b
+      TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: rho_ga, rho_gb
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'xc_pw_gradient_spin_paired'
 
@@ -242,6 +248,7 @@ CONTAINS
                                                             ub1, ub2, ub3
       INTEGER(KIND=int_8)                                :: npts
       INTEGER, DIMENSION(3)                              :: nyq
+      LOGICAL                                            :: use_g_pair
       REAL(KIND=dp), DIMENSION(3, 3)                     :: h_inv
       TYPE(pw_c1d_gs_type)                               :: z_g
       TYPE(pw_c3d_rs_type)                               :: tmp_c
@@ -269,20 +276,33 @@ CONTAINS
       CALL pw_pool%create_pw(tmp_c)
       CALL pw_pool%create_pw(z_g)
 
-      IF (npts > 0_int_8) THEN
-!$OMP PARALLEL DO IF(npts >= 8192_int_8) DEFAULT(NONE) COLLAPSE(2) &
-!$OMP SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, rho_ra, rho_rb) PRIVATE(i, j, k) SCHEDULE(STATIC)
-         DO k = lb3, ub3
-            DO j = lb2, ub2
-               DO i = lb1, ub1
-                  tmp_c%array(i, j, k) = CMPLX(rho_ra%array(i, j, k), rho_rb%array(i, j, k), KIND=dp)
-               END DO
-            END DO
-         END DO
-!$OMP END PARALLEL DO
+      use_g_pair = .FALSE.
+      IF (PRESENT(rho_ga) .AND. PRESENT(rho_gb)) THEN
+         IF (ASSOCIATED(rho_ga%pw_grid, pw_grid) .AND. ASSOCIATED(rho_gb%pw_grid, pw_grid) .AND. &
+             ALLOCATED(pw_grid%para%real_rays)) THEN
+            use_g_pair = pw_grid%para%real_rays%usable
+         END IF
       END IF
 
-      CALL pw_transfer(tmp_c, z_g)
+      IF (use_g_pair) THEN
+         CALL fft_real_rays_pair_hermitian(pw_grid%para%real_rays, rho_ga%array, rho_gb%array, &
+                                           z_g%array)
+      ELSE
+         IF (npts > 0_int_8) THEN
+!$OMP PARALLEL DO IF(npts >= 8192_int_8) DEFAULT(NONE) COLLAPSE(2) &
+!$OMP SHARED(lb1, ub1, lb2, ub2, lb3, ub3, tmp_c, rho_ra, rho_rb) PRIVATE(i, j, k) SCHEDULE(STATIC)
+            DO k = lb3, ub3
+               DO j = lb2, ub2
+                  DO i = lb1, ub1
+                     tmp_c%array(i, j, k) = CMPLX(rho_ra%array(i, j, k), rho_rb%array(i, j, k), KIND=dp)
+                  END DO
+               END DO
+            END DO
+!$OMP END PARALLEL DO
+         END IF
+
+         CALL pw_transfer(tmp_c, z_g)
+      END IF
 
       DO idir = 1, 3
          CALL xc_pw_ig_mul(pw_grid, nyq, h_inv, idir, z_g%array, tmp_g%array, accumulate=.FALSE.)

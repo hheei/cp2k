@@ -722,8 +722,14 @@ CONTAINS
                      CALL pw_pool%create_pw(drho_r(idir, ispin))
                   END DO
                END DO
-               CALL xc_pw_gradient_spin_paired(my_rho_r(1), my_rho_r(2), tmp_g, pw_pool, &
-                                               drho_r(:, 1), drho_r(:, 2))
+               IF (ASSOCIATED(rho_g)) THEN
+                  CALL xc_pw_gradient_spin_paired(my_rho_r(1), my_rho_r(2), tmp_g, pw_pool, &
+                                                  drho_r(:, 1), drho_r(:, 2), &
+                                                  rho_ga=rho_g(1), rho_gb=rho_g(2))
+               ELSE
+                  CALL xc_pw_gradient_spin_paired(my_rho_r(1), my_rho_r(2), tmp_g, pw_pool, &
+                                                  drho_r(:, 1), drho_r(:, 2))
+               END IF
             ELSE
                DO ispin = 1, nspins
                IF (borrow) THEN
