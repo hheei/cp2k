@@ -75,7 +75,6 @@ MODULE ps_implicit_types
       REAL(dp), DIMENSION(:), ALLOCATABLE :: osc_frac
       REAL(dp), DIMENSION(:), ALLOCATABLE :: frequency
       REAL(dp), DIMENSION(:), ALLOCATABLE :: phase
-      INTEGER, DIMENSION(:), ALLOCATABLE :: idx_1dto3d
    END TYPE ps_implicit_type
 
    PUBLIC ps_implicit_type, ps_implicit_parameters, gspace_sparse_type
@@ -147,7 +146,6 @@ CONTAINS
          DEALLOCATE (ps_implicit_env%osc_frac)
          DEALLOCATE (ps_implicit_env%frequency)
          DEALLOCATE (ps_implicit_env%phase)
-         IF (ALLOCATED(ps_implicit_env%idx_1dto3d)) DEALLOCATE (ps_implicit_env%idx_1dto3d)
 
          CALL dielectric_release(ps_implicit_env%dielectric, pw_pool)
          boundary_condition = ps_implicit_params%boundary_condition
