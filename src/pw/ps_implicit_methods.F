@@ -26,8 +26,11 @@ MODULE ps_implicit_methods
    USE dielectric_methods,              ONLY: derive_fft,&
                                               dielectric_create
    USE dielectric_types,                ONLY: dielectric_type
-   USE dirichlet_bc_methods,            ONLY: dirichlet_boundary_region_setup
-   USE dirichlet_bc_types,              ONLY: dbc_tile_release
+   USE dirichlet_bc_methods,            ONLY: dirichlet_bc_check_cylinder,&
+                                              dirichlet_bc_compute_tile_pw,&
+                                              dirichlet_boundary_region_setup
+   USE dirichlet_bc_types,              ONLY: CYLINDRICAL,&
+                                              dbc_tile_release
    USE kahan_sum,                       ONLY: accurate_dot_product,&
                                               accurate_sum
    USE kinds,                           ONLY: dp,&
@@ -39,7 +42,8 @@ MODULE ps_implicit_methods
                                               NEUMANN_BC,&
                                               PERIODIC_BC,&
                                               gspace_sparse_type,&
-                                              ps_implicit_type
+                                              ps_implicit_type,&
+                                              rspace_sparse_type
    USE pw_dct_z,                        ONLY: pw_dct_z_inv_laplace
    USE pw_grid_types,                   ONLY: HALFSPACE,&
                                               pw_grid_type
@@ -58,6 +62,7 @@ MODULE ps_implicit_methods
                                               pw_pool_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
                                               pw_r3d_rs_type
+   USE rs_methods,                      ONLY: setup_grid_axes
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -165,8 +170,9 @@ CONTAINS
             CALL dct_type_init(pw_pool%pw_grid, neumann_directions, ps_implicit_env%dct_env)
          END IF
 
-! prepare dirichlet bc
-         CALL dirichlet_boundary_region_setup(pw_pool, poisson_params, ps_implicit_env%contacts)
+! prepare dirichlet bc (stream tile_pw grids on demand unless cube output needs them retained)
+         CALL dirichlet_boundary_region_setup(pw_pool, poisson_params, ps_implicit_env%contacts, &
+                                              allocate_tiles=poisson_params%dbc_params%do_dbc_cube)
          CALL ps_implicit_prepare_blocks(pw_pool, dct_pw_grid, green, poisson_params, ps_implicit_env)
          ! release tiles if they are not supposed to be written into cube files
          IF ((boundary_condition == MIXED_PERIODIC_BC .OR. boundary_condition == MIXED_BC) .AND. &
@@ -686,8 +692,7 @@ CONTAINS
       CALL pw_scale(res_old, -1.0_dp)
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
-         CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                    lambda_old, 1, 0.0_dp, Btxlambda_old3D, 1)
+         CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_old, Btxlambda_old3D, 0.0_dp)
       END IF
       res_old%array = res_old%array - Btxlambda_old3D
 
@@ -714,8 +719,7 @@ CONTAINS
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, ps_implicit_env%QS, n_tiles_tot, &
                     lambda_old, 1, 0.0_dp, QSxlambda, 1)
          IF (data_size /= 0) THEN
-            CALL DGEMV('T', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                       v_new%array, 1, 0.0_dp, Bxv_bar, 1)
+            CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new%array, Bxv_bar, 1.0_dp)
          ELSE
             Bxv_bar = 0.0_dp
          END IF
@@ -733,8 +737,7 @@ CONTAINS
 
 ! evaluate B^t * \lambda_new
          IF (data_size /= 0) THEN
-            CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                       lambda_new, 1, 0.0_dp, Btxlambda_new3D, 1)
+            CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
          END IF
 
 ! periodically and before declaring convergence, recompute true PDE residual and p_k directly
@@ -779,8 +782,7 @@ CONTAINS
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
             IF (data_size /= 0) THEN
-               CALL DGEMV('T', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                          v_new%array, 1, 0.0_dp, Bxv_new, 1)
+               CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new%array, Bxv_new, 1.0_dp)
             ELSE
                Bxv_new = 0.0_dp
             END IF
@@ -995,8 +997,7 @@ CONTAINS
       CALL pw_scale(res_old, -1.0_dp)
       CALL pw_axpy(g, res_old)
       IF (data_size /= 0) THEN
-         CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                    lambda_old, 1, 0.0_dp, Btxlambda_old3D, 1)
+         CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_old, Btxlambda_old3D, 0.0_dp)
       END IF
       res_old%array = res_old%array - Btxlambda_old3D
 
@@ -1023,8 +1024,7 @@ CONTAINS
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, ps_implicit_env%QS, n_tiles_tot, &
                     lambda_old, 1, 0.0_dp, QSxlambda, 1)
          IF (data_size /= 0) THEN
-            CALL DGEMV('T', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                       v_new_xpndd%array, 1, 0.0_dp, Bxv_bar, 1)
+            CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new_xpndd%array, Bxv_bar, 1.0_dp)
          ELSE
             Bxv_bar = 0.0_dp
          END IF
@@ -1042,8 +1042,7 @@ CONTAINS
 
 ! evaluate B^t * \lambda_new
          IF (data_size /= 0) THEN
-            CALL DGEMV('N', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                       lambda_new, 1, 0.0_dp, Btxlambda_new3D, 1)
+            CALL csr_matvec_Bt(ps_implicit_env%Bt_rs, lambda_new, Btxlambda_new3D, 0.0_dp)
          END IF
 
 ! periodically and before declaring convergence, recompute true PDE residual and p_k directly
@@ -1089,8 +1088,7 @@ CONTAINS
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
             IF (data_size /= 0) THEN
-               CALL DGEMV('T', data_size, n_tiles_tot, 1.0_dp, ps_implicit_env%Bt, data_size, &
-                          v_new_xpndd%array, 1, 0.0_dp, Bxv_new, 1)
+               CALL csr_matvec_B(ps_implicit_env%Bt_rs, v_new_xpndd%array, Bxv_new, 1.0_dp)
             ELSE
                Bxv_new = 0.0_dp
             END IF
@@ -1188,8 +1186,11 @@ CONTAINS
                           env%frequency, env%phase, v_D)
 
 ! solve R [\lambda; \eta] = [v_D - B * v_0; 1^t * 4 \pi \rho / N]
-         Bxv(:) = 0.0_dp
-         CALL DGEMV('T', n, n_tiles_tot, fourpi, env%Bt, lda, v%array, 1, 0.0_dp, Bxv, 1)
+         IF (n /= 0) THEN
+            CALL csr_matvec_B(env%Bt_rs, v%array, Bxv, fourpi)
+         ELSE
+            Bxv(:) = 0.0_dp
+         END IF
          CALL pw_grid%para%group%sum(Bxv)
          lambda_eta(:) = MATMUL(env%Rinv, [v_D - Bxv, fourpi*pw_integrate_function(density)/ &
                                            (pw_grid%dvol*pw_grid%ngpts)])
@@ -1199,7 +1200,7 @@ CONTAINS
          v%array = v%array + lambda_eta(n_tiles_tot + 1)/pw_grid%ngpts
 
 ! evaluate B^t * \lambda
-         CALL DGEMV('N', n, n_tiles_tot, 1.0_dp, env%Bt, lda, lambda_eta, 1, 0.0_dp, env%cstr_charge%array, 1)
+         IF (n /= 0) CALL csr_matvec_Bt(env%Bt_rs, lambda_eta(1:n_tiles_tot), env%cstr_charge%array, 0.0_dp)
 
          outp_unit = cp_logger_get_default_io_unit()
          IF (outp_unit > 0) WRITE (outp_unit, '(T3,A)') "POISSON| Direct solution in vacuum."
@@ -1213,8 +1214,11 @@ CONTAINS
             env%ehartree = ehartree_rho - ehartree_rho_cstr
          END IF
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
-            Bxv(:) = 0.0_dp
-            CALL DGEMV('T', n, n_tiles_tot, 1.0_dp, env%Bt, lda, v%array, 1, 0.0_dp, Bxv, 1)
+            IF (n /= 0) THEN
+               CALL csr_matvec_B(env%Bt_rs, v%array, Bxv, 1.0_dp)
+            ELSE
+               Bxv(:) = 0.0_dp
+            END IF
             CALL pw_grid%para%group%sum(Bxv)
             CALL ps_implicit_print_tiles(env, Bxv, lambda_eta, outp_unit)
          END IF
@@ -1277,25 +1281,29 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_prepare_blocks'
 
-      INTEGER                                            :: data_size, handle, i, indx1, indx2, j, &
+      INTEGER                                            :: data_size, handle, i, it, j, jt, &
                                                             n_contacts, n_tiles, n_tiles_tot, &
                                                             neumann_directions, ngpts_local, &
                                                             unit_nr
-      INTEGER(KIND=int_8)                                :: ngpts
+      INTEGER(KIND=int_8)                                :: cap, ngpts, nnz
+      INTEGER(KIND=int_8), ALLOCATABLE, DIMENSION(:)     :: row_ptr
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: idx_buf
       INTEGER, DIMENSION(3)                              :: npts_local
-      LOGICAL                                            :: done_preparing
-      REAL(dp)                                           :: tile_volume, vol_scfac
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec, test_vec
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: QAinvxBt
+      LOGICAL                                            :: do_dbc_cube, done_preparing, keep_qainv
+      REAL(dp)                                           :: row_sum, tile_volume, vol_scfac
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec, qs_col, val_buf, x_glbl, &
+                                                            x_locl, y_glbl, y_locl, z_glbl, z_locl
+      REAL(dp), DIMENSION(2, 3)                          :: cell_xtnts
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dct_type), POINTER                            :: dct_env
       TYPE(pw_grid_type), POINTER                        :: pw_grid_orig
       TYPE(pw_pool_type), POINTER                        :: pw_pool_xpndd
-      TYPE(pw_r3d_rs_type)                               :: pw_in, pw_out
+      TYPE(pw_r3d_rs_type)                               :: cylinder_pw, pw_in, pw_out, tile_pw
 
       CALL timeset(routineN, handle)
 
       pw_grid_orig => pw_pool_orig%pw_grid
+      do_dbc_cube = poisson_params%dbc_params%do_dbc_cube
 
       logger => cp_get_default_logger()
       IF (logger%para_env%is_source()) THEN
@@ -1337,70 +1345,89 @@ CONTAINS
             n_tiles_tot = n_tiles_tot + ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
          END DO
 
-         ALLOCATE (ps_implicit_env%Bt(data_size, n_tiles_tot))
-         ALLOCATE (ps_implicit_env%QS(n_tiles_tot, n_tiles_tot))
+         ALLOCATE (ps_implicit_env%QS(n_tiles_tot, n_tiles_tot), SOURCE=0.0_dp)
          ALLOCATE (ps_implicit_env%Rinv(n_tiles_tot + 1, n_tiles_tot + 1))
          ALLOCATE (ps_implicit_env%v_D(n_tiles_tot))
          ALLOCATE (ps_implicit_env%osc_frac(n_tiles_tot))
          ALLOCATE (ps_implicit_env%frequency(n_tiles_tot))
          ALLOCATE (ps_implicit_env%phase(n_tiles_tot))
+         ALLOCATE (Bxunit_vec(n_tiles_tot), qs_col(n_tiles_tot))
 
-         ALLOCATE (QAinvxBt(data_size, n_tiles_tot))
-         ALLOCATE (Bxunit_vec(n_tiles_tot))
-         ALLOCATE (test_vec(n_tiles_tot))
+         keep_qainv = .NOT. poisson_params%has_dielectric
+         IF (keep_qainv) ALLOCATE (ps_implicit_env%QAinvxBt(data_size, n_tiles_tot))
 
-! prepare pw_pool for evaluating inverse Laplacian of tile_pw's using DCT
+         cell_xtnts = 0.0_dp
+         cell_xtnts(2, :) = pw_grid_orig%npts(:)*pw_grid_orig%dr(:)
+         IF (.NOT. do_dbc_cube) CALL setup_grid_axes(pw_grid_orig, x_glbl, y_glbl, z_glbl, x_locl, y_locl, z_locl)
+
+         CALL csr_init_buffer(idx_buf, val_buf, row_ptr, n_tiles_tot, data_size, cap, nnz)
          CALL pw_pool_create(pw_pool_xpndd, pw_grid=dct_pw_grid)
+         CALL pw_pool_orig%create_pw(tile_pw)
+         CALL pw_pool_xpndd%create_pw(pw_in)
 
-! set up B^t, (\Delta^-1)*B^t
-         indx1 = 1
+! Pass 1: stream one tile at a time into contiguous CSR Bt_rs
+         it = 0
          DO j = 1, n_contacts
-            n_tiles = ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
-            indx2 = indx1 + n_tiles - 1
-            DO i = 1, n_tiles
+            ASSOCIATE (bc => ps_implicit_env%contacts(j)%dirichlet_bc)
+               n_tiles = bc%n_tiles
+               IF (.NOT. do_dbc_cube .AND. bc%dbc_geom == CYLINDRICAL) THEN
+                  CALL pw_pool_orig%create_pw(cylinder_pw)
+                  CALL pw_zero(cylinder_pw)
+               END IF
+               DO i = 1, n_tiles
+                  it = it + 1
+                  IF (do_dbc_cube) THEN
+                     CALL pw_copy(bc%tiles(i)%tile%tile_pw, tile_pw)
+                     tile_volume = bc%tiles(i)%tile%volume
+                  ELSE
+                     CALL dirichlet_bc_compute_tile_pw(pw_pool_orig, bc, i, tile_pw, tile_volume, &
+                                                       cell_xtnts, x_locl, y_locl, z_locl)
+                     IF (bc%dbc_geom == CYLINDRICAL) CALL pw_axpy(tile_pw, cylinder_pw)
+                  END IF
 
-               CALL pw_pool_xpndd%create_pw(pw_in)
-               CALL pw_expand(neumann_directions, &
-                              dct_env%recv_msgs_bnds, dct_env%dests_expand, dct_env%srcs_expand, &
-                              dct_env%flipg_stat, dct_env%bounds_shftd, &
-                              ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%tile_pw, pw_in)
+                  CALL pw_expand(neumann_directions, &
+                                 dct_env%recv_msgs_bnds, dct_env%dests_expand, dct_env%srcs_expand, &
+                                 dct_env%flipg_stat, dct_env%bounds_shftd, tile_pw, pw_in)
+                  CALL pw_scale(pw_in, 1.0_dp/(vol_scfac*tile_volume)) ! normalize tile_pw
+                  CALL csr_append_row(pw_in%array, data_size, it, idx_buf, val_buf, row_ptr, &
+                                      nnz, cap, row_sum)
+                  Bxunit_vec(it) = row_sum/ngpts
 
-               tile_volume = ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%volume
-               CALL pw_scale(pw_in, 1.0_dp/(vol_scfac*tile_volume)) ! normalize tile_pw
-               ps_implicit_env%Bt(:, indx1 + i - 1) = RESHAPE(pw_in%array, [data_size])
-
-               CALL pw_pool_xpndd%create_pw(pw_out)
-               CALL apply_inv_laplace_operator_dct(pw_pool_xpndd, green, pw_in, pw_out)
-               QAinvxBt(:, indx1 + i - 1) = RESHAPE(pw_out%array, [data_size])
-               ! the electrostatic potential has opposite sign by internal convention
-               ps_implicit_env%v_D(indx1 + i - 1) = -1.0_dp*ps_implicit_env%contacts(j)%dirichlet_bc%v_D
-               ps_implicit_env%osc_frac(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%osc_frac
-               ps_implicit_env%frequency(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%frequency
-               ps_implicit_env%phase(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%phase
-
-               CALL pw_pool_xpndd%give_back_pw(pw_in)
-               CALL pw_pool_xpndd%give_back_pw(pw_out)
-            END DO
-            indx1 = indx2 + 1
+                  ! the electrostatic potential has opposite sign by internal convention
+                  ps_implicit_env%v_D(it) = -1.0_dp*bc%v_D
+                  ps_implicit_env%osc_frac(it) = bc%osc_frac
+                  ps_implicit_env%frequency(it) = bc%frequency
+                  ps_implicit_env%phase(it) = bc%phase
+               END DO
+               IF (.NOT. do_dbc_cube .AND. bc%dbc_geom == CYLINDRICAL) THEN
+                  CALL dirichlet_bc_check_cylinder(pw_pool_orig, cylinder_pw)
+                  CALL pw_pool_orig%give_back_pw(cylinder_pw)
+               END IF
+            END ASSOCIATE
          END DO
+         CALL pw_pool_orig%give_back_pw(tile_pw)
+         CALL csr_finalize(ps_implicit_env%Bt_rs, n_tiles_tot, data_size, row_ptr, idx_buf, val_buf, nnz)
 
-! evaluate QS = - B*(\Delta^-1)*B^t
-         IF (data_size /= 0) THEN
-            CALL DGEMM('T', 'N', n_tiles_tot, n_tiles_tot, data_size, &
-                       -1.0_dp, ps_implicit_env%Bt, data_size, QAinvxBt, &
-                       data_size, 0.0_dp, ps_implicit_env%QS, n_tiles_tot)
-         ELSE
-            ps_implicit_env%QS = 0.0_dp
-         END IF
+! Pass 2: assemble QS = -B*(\Delta^-1)*B^t using one reusable (pw_in, pw_out) pair
+         CALL pw_pool_xpndd%create_pw(pw_out)
+         DO jt = 1, n_tiles_tot
+            CALL pw_zero(pw_in)
+            IF (data_size /= 0) CALL csr_scatter_row(ps_implicit_env%Bt_rs, jt, pw_in%array)
+            CALL apply_inv_laplace_operator_dct(pw_pool_xpndd, green, pw_in, pw_out)
+            IF (data_size /= 0) THEN
+               CALL csr_matvec_B(ps_implicit_env%Bt_rs, pw_out%array, qs_col, -1.0_dp)
+               ps_implicit_env%QS(:, jt) = qs_col
+               IF (keep_qainv) ps_implicit_env%QAinvxBt(:, jt) = RESHAPE(pw_out%array, [data_size])
+            END IF
+         END DO
+         CALL pw_pool_xpndd%give_back_pw(pw_in)
+         CALL pw_pool_xpndd%give_back_pw(pw_out)
+         CALL pw_pool_release(pw_pool_xpndd)
+
          CALL pw_grid_orig%para%group%sum(ps_implicit_env%QS)
-
-! evaluate B*1
-         Bxunit_vec(:) = SUM(ps_implicit_env%Bt, 1)/ngpts
          CALL pw_grid_orig%para%group%sum(Bxunit_vec)
          CALL set_up_Rinv(ps_implicit_env, Bxunit_vec, check=.NOT. poisson_params%has_dielectric)
-         IF (.NOT. poisson_params%has_dielectric) CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
-         DEALLOCATE (Bxunit_vec)
-         CALL pw_pool_release(pw_pool_xpndd)
+         DEALLOCATE (Bxunit_vec, qs_col)
 
          done_preparing = .TRUE.
          CALL pw_grid_orig%para%group%sum(done_preparing)
@@ -1436,62 +1463,82 @@ CONTAINS
             n_tiles_tot = n_tiles_tot + ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
          END DO
 
-         ALLOCATE (ps_implicit_env%Bt(data_size, n_tiles_tot))
-         ALLOCATE (ps_implicit_env%QS(n_tiles_tot, n_tiles_tot))
+         ALLOCATE (ps_implicit_env%QS(n_tiles_tot, n_tiles_tot), SOURCE=0.0_dp)
          ALLOCATE (ps_implicit_env%Rinv(n_tiles_tot + 1, n_tiles_tot + 1))
          ALLOCATE (ps_implicit_env%v_D(n_tiles_tot))
          ALLOCATE (ps_implicit_env%osc_frac(n_tiles_tot))
          ALLOCATE (ps_implicit_env%frequency(n_tiles_tot))
          ALLOCATE (ps_implicit_env%phase(n_tiles_tot))
+         ALLOCATE (Bxunit_vec(n_tiles_tot), qs_col(n_tiles_tot))
 
-         ALLOCATE (QAinvxBt(data_size, n_tiles_tot))
-         ALLOCATE (Bxunit_vec(n_tiles_tot))
-         ALLOCATE (test_vec(n_tiles_tot))
+         keep_qainv = .NOT. poisson_params%has_dielectric
+         IF (keep_qainv) ALLOCATE (ps_implicit_env%QAinvxBt(data_size, n_tiles_tot))
 
-! set up B^t, (\Delta^-1)*B^t
-         indx1 = 1
+         cell_xtnts = 0.0_dp
+         cell_xtnts(2, :) = pw_grid_orig%npts(:)*pw_grid_orig%dr(:)
+         IF (.NOT. do_dbc_cube) CALL setup_grid_axes(pw_grid_orig, x_glbl, y_glbl, z_glbl, x_locl, y_locl, z_locl)
+
+         CALL csr_init_buffer(idx_buf, val_buf, row_ptr, n_tiles_tot, data_size, cap, nnz)
+         CALL pw_pool_orig%create_pw(pw_in)
+
+! Pass 1: stream one tile at a time into contiguous CSR Bt_rs
+         it = 0
          DO j = 1, n_contacts
-            n_tiles = ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
-            indx2 = indx1 + n_tiles - 1
-            DO i = 1, n_tiles
-               CALL pw_pool_orig%create_pw(pw_in)
-               CALL pw_copy(ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%tile_pw, pw_in)
+            ASSOCIATE (bc => ps_implicit_env%contacts(j)%dirichlet_bc)
+               n_tiles = bc%n_tiles
+               IF (.NOT. do_dbc_cube .AND. bc%dbc_geom == CYLINDRICAL) THEN
+                  CALL pw_pool_orig%create_pw(cylinder_pw)
+                  CALL pw_zero(cylinder_pw)
+               END IF
+               DO i = 1, n_tiles
+                  it = it + 1
+                  IF (do_dbc_cube) THEN
+                     CALL pw_copy(bc%tiles(i)%tile%tile_pw, pw_in)
+                     tile_volume = bc%tiles(i)%tile%volume
+                  ELSE
+                     CALL dirichlet_bc_compute_tile_pw(pw_pool_orig, bc, i, pw_in, tile_volume, &
+                                                       cell_xtnts, x_locl, y_locl, z_locl)
+                     IF (bc%dbc_geom == CYLINDRICAL) CALL pw_axpy(pw_in, cylinder_pw)
+                  END IF
 
-               tile_volume = ps_implicit_env%contacts(j)%dirichlet_bc%tiles(i)%tile%volume
-               CALL pw_scale(pw_in, 1.0_dp/tile_volume) ! normalize tile_pw
-               ps_implicit_env%Bt(:, indx1 + i - 1) = RESHAPE(pw_in%array, [data_size])
+                  CALL pw_scale(pw_in, 1.0_dp/tile_volume) ! normalize tile_pw
+                  CALL csr_append_row(pw_in%array, data_size, it, idx_buf, val_buf, row_ptr, &
+                                      nnz, cap, row_sum)
+                  Bxunit_vec(it) = row_sum/ngpts
 
-               CALL pw_pool_orig%create_pw(pw_out)
-               CALL apply_inv_laplace_operator_fft(pw_pool_orig, green, pw_in, pw_out)
-               QAinvxBt(:, indx1 + i - 1) = RESHAPE(pw_out%array, [data_size])
-               ! the electrostatic potential has opposite sign by internal convention
-               ps_implicit_env%v_D(indx1 + i - 1) = -1.0_dp*ps_implicit_env%contacts(j)%dirichlet_bc%v_D
-               ps_implicit_env%osc_frac(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%osc_frac
-               ps_implicit_env%frequency(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%frequency
-               ps_implicit_env%phase(indx1 + i - 1) = ps_implicit_env%contacts(j)%dirichlet_bc%phase
-
-               CALL pw_pool_orig%give_back_pw(pw_in)
-               CALL pw_pool_orig%give_back_pw(pw_out)
-            END DO
-            indx1 = indx2 + 1
+                  ! the electrostatic potential has opposite sign by internal convention
+                  ps_implicit_env%v_D(it) = -1.0_dp*bc%v_D
+                  ps_implicit_env%osc_frac(it) = bc%osc_frac
+                  ps_implicit_env%frequency(it) = bc%frequency
+                  ps_implicit_env%phase(it) = bc%phase
+               END DO
+               IF (.NOT. do_dbc_cube .AND. bc%dbc_geom == CYLINDRICAL) THEN
+                  CALL dirichlet_bc_check_cylinder(pw_pool_orig, cylinder_pw)
+                  CALL pw_pool_orig%give_back_pw(cylinder_pw)
+               END IF
+            END ASSOCIATE
          END DO
+         CALL csr_finalize(ps_implicit_env%Bt_rs, n_tiles_tot, data_size, row_ptr, idx_buf, val_buf, nnz)
 
-! evaluate QS = - B*(\Delta^-1)*B^t
-         IF (data_size /= 0) THEN
-            CALL DGEMM('T', 'N', n_tiles_tot, n_tiles_tot, data_size, &
-                       -1.0_dp, ps_implicit_env%Bt, data_size, QAinvxBt, &
-                       data_size, 0.0_dp, ps_implicit_env%QS, n_tiles_tot)
-         ELSE
-            ps_implicit_env%QS = 0.0_dp
-         END IF
+! Pass 2: assemble QS = -B*(\Delta^-1)*B^t using one reusable (pw_in, pw_out) pair
+         CALL pw_pool_orig%create_pw(pw_out)
+         DO jt = 1, n_tiles_tot
+            CALL pw_zero(pw_in)
+            IF (data_size /= 0) CALL csr_scatter_row(ps_implicit_env%Bt_rs, jt, pw_in%array)
+            CALL apply_inv_laplace_operator_fft(pw_pool_orig, green, pw_in, pw_out)
+            IF (data_size /= 0) THEN
+               CALL csr_matvec_B(ps_implicit_env%Bt_rs, pw_out%array, qs_col, -1.0_dp)
+               ps_implicit_env%QS(:, jt) = qs_col
+               IF (keep_qainv) ps_implicit_env%QAinvxBt(:, jt) = RESHAPE(pw_out%array, [data_size])
+            END IF
+         END DO
+         CALL pw_pool_orig%give_back_pw(pw_in)
+         CALL pw_pool_orig%give_back_pw(pw_out)
+
          CALL pw_grid_orig%para%group%sum(ps_implicit_env%QS)
-
-! evaluate B*1
-         Bxunit_vec(:) = SUM(ps_implicit_env%Bt, 1)/ngpts
          CALL pw_grid_orig%para%group%sum(Bxunit_vec)
          CALL set_up_Rinv(ps_implicit_env, Bxunit_vec, check=.NOT. poisson_params%has_dielectric)
-         IF (.NOT. poisson_params%has_dielectric) CALL MOVE_ALLOC(QAinvxBt, ps_implicit_env%QAinvxBt)
-         DEALLOCATE (Bxunit_vec)
+         DEALLOCATE (Bxunit_vec, qs_col)
 
          done_preparing = .TRUE.
          CALL pw_grid_orig%para%group%sum(done_preparing)
@@ -1501,7 +1548,6 @@ CONTAINS
 
       CASE (PERIODIC_BC, NEUMANN_BC)
 
-         ALLOCATE (ps_implicit_env%Bt(1, 1))
          ALLOCATE (ps_implicit_env%QS(1, 1))
          ALLOCATE (ps_implicit_env%Rinv(1, 1))
          ALLOCATE (ps_implicit_env%v_D(1))
@@ -1509,7 +1555,6 @@ CONTAINS
          ALLOCATE (ps_implicit_env%frequency(1))
          ALLOCATE (ps_implicit_env%phase(1))
 
-         ps_implicit_env%Bt = 0.0_dp
          ps_implicit_env%QS = 0.0_dp
          ps_implicit_env%Rinv = 0.0_dp
          ps_implicit_env%v_D = 0.0_dp
@@ -1525,6 +1570,219 @@ CONTAINS
    END SUBROUTINE ps_implicit_prepare_blocks
 
 ! **************************************************************************************************
+!> \brief  Initializes growable buffers for assembling contiguous CSR matrix Bt_rs
+!> \param idx_buf column index buffer
+!> \param val_buf nonzero value buffer
+!> \param row_ptr row offset array (1-based)
+!> \param n_rows number of rows (total tiles)
+!> \param data_size local flattened grid size
+!> \param cap allocated buffer capacity
+!> \param nnz running nonzero count
+! **************************************************************************************************
+   SUBROUTINE csr_init_buffer(idx_buf, val_buf, row_ptr, n_rows, data_size, cap, nnz)
+
+      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(OUT)    :: idx_buf
+      REAL(dp), ALLOCATABLE, DIMENSION(:), INTENT(OUT)   :: val_buf
+      INTEGER(KIND=int_8), ALLOCATABLE, DIMENSION(:), &
+         INTENT(OUT)                                     :: row_ptr
+      INTEGER, INTENT(IN)                                :: n_rows, data_size
+      INTEGER(KIND=int_8), INTENT(OUT)                   :: cap, nnz
+
+      cap = MAX(1024_int_8, INT(data_size, int_8))
+      ALLOCATE (idx_buf(cap), val_buf(cap))
+      ALLOCATE (row_ptr(n_rows + 1))
+      row_ptr(1) = 1_int_8
+      nnz = 0_int_8
+
+   END SUBROUTINE csr_init_buffer
+
+! **************************************************************************************************
+!> \brief  Appends exact nonzeros of one contiguous flattened grid vector as a CSR row
+!> \param grid_arr flattened real-space array of length data_size
+!> \param data_size number of local grid points
+!> \param row 1-based row index
+!> \param idx_buf growable column index buffer
+!> \param val_buf growable value buffer
+!> \param row_ptr row offset array
+!> \param nnz running nonzero count
+!> \param cap current allocated buffer capacity
+!> \param row_sum accurate sum of nonzero entries in this row
+! **************************************************************************************************
+   SUBROUTINE csr_append_row(grid_arr, data_size, row, idx_buf, val_buf, row_ptr, nnz, cap, row_sum)
+
+      REAL(dp), DIMENSION(*), INTENT(IN)                 :: grid_arr
+      INTEGER, INTENT(IN)                                :: data_size, row
+      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(INOUT)  :: idx_buf
+      REAL(dp), ALLOCATABLE, DIMENSION(:), INTENT(INOUT) :: val_buf
+      INTEGER(KIND=int_8), DIMENSION(:), INTENT(INOUT)   :: row_ptr
+      INTEGER(KIND=int_8), INTENT(INOUT)                 :: nnz, cap
+      REAL(dp), INTENT(OUT)                              :: row_sum
+
+      INTEGER                                            :: i
+      INTEGER(KIND=int_8)                                :: k1, new_cap
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: new_idx
+      REAL(dp)                                           :: val
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: new_val
+
+      k1 = nnz + 1_int_8
+      DO i = 1, data_size
+         val = grid_arr(i)
+         IF (val == 0.0_dp) CYCLE
+         IF (nnz == cap) THEN
+            new_cap = 2_int_8*cap
+            ALLOCATE (new_idx(new_cap), new_val(new_cap))
+            new_idx(1:nnz) = idx_buf(1:nnz)
+            new_val(1:nnz) = val_buf(1:nnz)
+            CALL MOVE_ALLOC(new_idx, idx_buf)
+            CALL MOVE_ALLOC(new_val, val_buf)
+            cap = new_cap
+         END IF
+         nnz = nnz + 1_int_8
+         idx_buf(nnz) = i
+         val_buf(nnz) = val
+      END DO
+      row_ptr(row + 1) = nnz + 1_int_8
+      IF (nnz >= k1) THEN
+         row_sum = accurate_sum(val_buf(k1:nnz))
+      ELSE
+         row_sum = 0.0_dp
+      END IF
+
+   END SUBROUTINE csr_append_row
+
+! **************************************************************************************************
+!> \brief  Shrinks growable CSR buffers to exact nnz size and transfers ownership into Bt_rs
+!> \param Bt_rs destination CSR matrix
+!> \param n_rows number of rows (total tiles)
+!> \param n_cols number of local grid columns
+!> \param row_ptr row offset array
+!> \param idx_buf growable column index buffer
+!> \param val_buf growable value buffer
+!> \param nnz final nonzero count
+! **************************************************************************************************
+   SUBROUTINE csr_finalize(Bt_rs, n_rows, n_cols, row_ptr, idx_buf, val_buf, nnz)
+
+      TYPE(rspace_sparse_type), INTENT(INOUT)            :: Bt_rs
+      INTEGER, INTENT(IN)                                :: n_rows, n_cols
+      INTEGER(KIND=int_8), ALLOCATABLE, DIMENSION(:), &
+         INTENT(INOUT)                                   :: row_ptr
+      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(INOUT)  :: idx_buf
+      REAL(dp), ALLOCATABLE, DIMENSION(:), INTENT(INOUT) :: val_buf
+      INTEGER(KIND=int_8), INTENT(IN)                    :: nnz
+
+      Bt_rs%n_rows = n_rows
+      Bt_rs%n_cols = n_cols
+      CALL MOVE_ALLOC(row_ptr, Bt_rs%row_ptr)
+      IF (nnz == INT(SIZE(idx_buf), int_8)) THEN
+         CALL MOVE_ALLOC(idx_buf, Bt_rs%col_idx)
+         CALL MOVE_ALLOC(val_buf, Bt_rs%val)
+      ELSE
+         ALLOCATE (Bt_rs%col_idx(nnz), Bt_rs%val(nnz))
+         IF (nnz > 0_int_8) THEN
+            Bt_rs%col_idx(1:nnz) = idx_buf(1:nnz)
+            Bt_rs%val(1:nnz) = val_buf(1:nnz)
+         END IF
+         DEALLOCATE (idx_buf, val_buf)
+      END IF
+
+   END SUBROUTINE csr_finalize
+
+! **************************************************************************************************
+!> \brief  Computes local contribution to Bxv = alpha * B * v_arr from CSR Bt_rs
+!> \param Bt_rs real-space CSR B^t (rows = tiles, cols = local grid points)
+!> \param v_arr contiguous real-space grid array
+!> \param Bxv output vector of length Bt_rs%n_rows
+!> \param alpha scalar multiplier
+! **************************************************************************************************
+   PURE SUBROUTINE csr_matvec_B(Bt_rs, v_arr, Bxv, alpha)
+
+      TYPE(rspace_sparse_type), INTENT(IN)               :: Bt_rs
+      REAL(dp), DIMENSION(*), INTENT(IN)                 :: v_arr
+      REAL(dp), DIMENSION(:), INTENT(INOUT)              :: Bxv
+      REAL(dp), INTENT(IN)                               :: alpha
+
+      INTEGER                                            :: row
+      INTEGER(KIND=int_8)                                :: k, k1, k2
+      REAL(dp)                                           :: acc
+
+      Bxv(1:Bt_rs%n_rows) = 0.0_dp
+      IF (Bt_rs%n_cols == 0 .OR. Bt_rs%n_rows == 0) RETURN
+      DO row = 1, Bt_rs%n_rows
+         k1 = Bt_rs%row_ptr(row)
+         k2 = Bt_rs%row_ptr(row + 1) - 1_int_8
+         acc = 0.0_dp
+         DO k = k1, k2
+            acc = acc + Bt_rs%val(k)*v_arr(Bt_rs%col_idx(k))
+         END DO
+         Bxv(row) = alpha*acc
+      END DO
+
+   END SUBROUTINE csr_matvec_B
+
+! **************************************************************************************************
+!> \brief  Computes out_arr = beta * out_arr + B^t * lambda from CSR Bt_rs
+!> \param Bt_rs real-space CSR B^t
+!> \param lambda tile Lagrange multipliers
+!> \param out_arr contiguous real-space output array
+!> \param beta scaling applied to existing out_arr entries
+! **************************************************************************************************
+   PURE SUBROUTINE csr_matvec_Bt(Bt_rs, lambda, out_arr, beta)
+
+      TYPE(rspace_sparse_type), INTENT(IN)               :: Bt_rs
+      REAL(dp), DIMENSION(:), INTENT(IN)                 :: lambda
+      REAL(dp), DIMENSION(*), INTENT(INOUT)              :: out_arr
+      REAL(dp), INTENT(IN)                               :: beta
+
+      INTEGER                                            :: i, row
+      INTEGER(KIND=int_8)                                :: k, k1, k2
+      REAL(dp)                                           :: lam
+
+      IF (Bt_rs%n_cols == 0) RETURN
+      IF (beta == 0.0_dp) THEN
+         DO i = 1, Bt_rs%n_cols
+            out_arr(i) = 0.0_dp
+         END DO
+      ELSE IF (beta /= 1.0_dp) THEN
+         DO i = 1, Bt_rs%n_cols
+            out_arr(i) = beta*out_arr(i)
+         END DO
+      END IF
+      DO row = 1, Bt_rs%n_rows
+         lam = lambda(row)
+         IF (lam == 0.0_dp) CYCLE
+         k1 = Bt_rs%row_ptr(row)
+         k2 = Bt_rs%row_ptr(row + 1) - 1_int_8
+         DO k = k1, k2
+            out_arr(Bt_rs%col_idx(k)) = out_arr(Bt_rs%col_idx(k)) + lam*Bt_rs%val(k)
+         END DO
+      END DO
+
+   END SUBROUTINE csr_matvec_Bt
+
+! **************************************************************************************************
+!> \brief  Scatters one CSR row of Bt_rs into a zeroed real-space grid array
+!> \param Bt_rs real-space CSR B^t
+!> \param row 1-based tile row index
+!> \param out_arr pre-zeroed contiguous real-space output array
+! **************************************************************************************************
+   PURE SUBROUTINE csr_scatter_row(Bt_rs, row, out_arr)
+
+      TYPE(rspace_sparse_type), INTENT(IN)               :: Bt_rs
+      INTEGER, INTENT(IN)                                :: row
+      REAL(dp), DIMENSION(*), INTENT(INOUT)              :: out_arr
+
+      INTEGER(KIND=int_8)                                :: k, k1, k2
+
+      IF (Bt_rs%n_cols == 0) RETURN
+      k1 = Bt_rs%row_ptr(row)
+      k2 = Bt_rs%row_ptr(row + 1) - 1_int_8
+      DO k = k1, k2
+         out_arr(Bt_rs%col_idx(k)) = Bt_rs%val(k)
+      END DO
+
+   END SUBROUTINE csr_scatter_row
+
+! **************************************************************************************************
 !> \brief  sets up and inverts R = [QS B*1; (B*1)^t 0]
 !> \param ps_implicit_env the implicit env that contains QS and gets R^-1
 !> \param Bxunit_vec B*1
@@ -1536,23 +1794,41 @@ CONTAINS
       REAL(dp), DIMENSION(:), INTENT(IN)                 :: Bxunit_vec
       LOGICAL, INTENT(IN)                                :: check
 
+      CHARACTER(LEN=256)                                 :: msg
       INTEGER                                            :: info, n
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: ipiv
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: work_arr
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: ipiv, iwork_con
+      REAL(dp)                                           :: anorm, rcond
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: work_arr, work_con
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: R
+      REAL(dp), EXTERNAL                                 :: DLANGE
 
       n = SIZE(Bxunit_vec) + 1
       ALLOCATE (R(n, n), SOURCE=0.0_dp)
-      ALLOCATE (work_arr(n), ipiv(n))
+      ALLOCATE (work_arr(n), work_con(4*n), ipiv(n), iwork_con(n))
       R(1:n - 1, 1:n - 1) = ps_implicit_env%QS
       R(1:n - 1, n) = Bxunit_vec
       R(n, 1:n - 1) = Bxunit_vec
       ps_implicit_env%Rinv(:, :) = R
+      anorm = DLANGE('1', n, n, R, n, work_con)
       CALL DGETRF(n, n, ps_implicit_env%Rinv, n, ipiv, info)
       IF (info /= 0) THEN
          CALL cp_abort(__LOCATION__, &
                        "R is (nearly) singular! Either two Dirichlet constraints are identical or "// &
                        "you need to reduce the number of tiles.")
+      END IF
+      CALL DGECON('1', n, ps_implicit_env%Rinv, n, anorm, rcond, work_con, iwork_con, info)
+      IF (info /= 0 .OR. anorm <= 0.0_dp .OR. rcond <= EPSILON(1.0_dp)) THEN
+         WRITE (msg, '(A,ES10.2,A)') &
+            "R is singular or numerically uninvertible (rcond=", rcond, &
+            "). Either two Dirichlet constraints coincide/are nearly identical or you need to reduce the number of tiles."
+         CALL cp_abort(__LOCATION__, TRIM(msg))
+      END IF
+      IF (rcond < 1.0E-12_dp) THEN
+         WRITE (msg, '(A,ES10.2,A,ES10.2,A)') &
+            "Dirichlet constraint matrix R is ill-conditioned (rcond=", rcond, &
+            ", cond1~", 1.0_dp/rcond, &
+            "). Consider reducing the number of tiles or separating coincident regions."
+         CPWARN(TRIM(msg))
       END IF
       CALL DGETRI(n, ps_implicit_env%Rinv, n, ipiv, work_arr, n, info)
       IF (info /= 0) THEN
@@ -1580,14 +1856,19 @@ CONTAINS
       REAL(dp), PARAMETER                                :: negligible = 1.0E-16_dp
 
       INTEGER                                            :: handle, i, ig, it, j, jt, n, n_tiles_tot
-      REAL(dp)                                           :: largest
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec
+      LOGICAL                                            :: do_dbc_cube
+      REAL(dp)                                           :: largest, tile_volume
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec, x_glbl, x_locl, y_glbl, &
+                                                            y_locl, z_glbl, z_locl
+      REAL(dp), DIMENSION(2, 3)                          :: cell_xtnts
       TYPE(pw_c1d_gs_type)                               :: tile_gs
       TYPE(pw_grid_type), POINTER                        :: pw_grid
+      TYPE(pw_r3d_rs_type)                               :: cylinder_pw, tile_pw
 
       CALL timeset(routineN, handle)
 
       pw_grid => pw_pool%pw_grid
+      do_dbc_cube = ps_implicit_env%do_dbc_cube
       n_tiles_tot = 0
       DO j = 1, SIZE(ps_implicit_env%contacts)
          n_tiles_tot = n_tiles_tot + ps_implicit_env%contacts(j)%dirichlet_bc%n_tiles
@@ -1602,11 +1883,21 @@ CONTAINS
       ALLOCATE (Bxunit_vec(n_tiles_tot), SOURCE=0.0_dp)
 
       CALL pw_pool%create_pw(tile_gs)
+      IF (.NOT. do_dbc_cube) THEN
+         cell_xtnts = 0.0_dp
+         cell_xtnts(2, :) = pw_grid%npts(:)*pw_grid%dr(:)
+         CALL setup_grid_axes(pw_grid, x_glbl, y_glbl, z_glbl, x_locl, y_locl, z_locl)
+         CALL pw_pool%create_pw(tile_pw)
+      END IF
 
-! set up B^t
+! set up B^t (streaming one reusable tile_pw when cube output is disabled)
       it = 0
       DO j = 1, SIZE(ps_implicit_env%contacts)
          ASSOCIATE (bc => ps_implicit_env%contacts(j)%dirichlet_bc)
+            IF (.NOT. do_dbc_cube .AND. bc%dbc_geom == CYLINDRICAL) THEN
+               CALL pw_pool%create_pw(cylinder_pw)
+               CALL pw_zero(cylinder_pw)
+            END IF
             DO i = 1, bc%n_tiles
                it = it + 1
                ! the electrostatic potential has opposite sign by internal convention
@@ -1615,8 +1906,16 @@ CONTAINS
                ps_implicit_env%frequency(it) = bc%frequency
                ps_implicit_env%phase(it) = bc%phase
 
-               CALL pw_transfer(bc%tiles(i)%tile%tile_pw, tile_gs)
-               CALL pw_scale(tile_gs, 1.0_dp/bc%tiles(i)%tile%volume) ! normalize tile_pw
+               IF (do_dbc_cube) THEN
+                  tile_volume = bc%tiles(i)%tile%volume
+                  CALL pw_transfer(bc%tiles(i)%tile%tile_pw, tile_gs)
+               ELSE
+                  CALL dirichlet_bc_compute_tile_pw(pw_pool, bc, i, tile_pw, tile_volume, &
+                                                    cell_xtnts, x_locl, y_locl, z_locl)
+                  IF (bc%dbc_geom == CYLINDRICAL) CALL pw_axpy(tile_pw, cylinder_pw)
+                  CALL pw_transfer(tile_pw, tile_gs)
+               END IF
+               CALL pw_scale(tile_gs, 1.0_dp/tile_volume) ! normalize tile_pw
                largest = 0.0_dp
                IF (SIZE(tile_gs%array) > 0) largest = MAXVAL(ABS(tile_gs%array))
                CALL pw_grid%para%group%max(largest)
@@ -1635,8 +1934,13 @@ CONTAINS
 ! evaluate B*1/N
                IF (pw_grid%have_g0) Bxunit_vec(it) = REAL(tile_gs%array(1), dp)
             END DO
+            IF (.NOT. do_dbc_cube .AND. bc%dbc_geom == CYLINDRICAL) THEN
+               CALL dirichlet_bc_check_cylinder(pw_pool, cylinder_pw)
+               CALL pw_pool%give_back_pw(cylinder_pw)
+            END IF
          END ASSOCIATE
       END DO
+      IF (.NOT. do_dbc_cube) CALL pw_pool%give_back_pw(tile_pw)
 
 ! evaluate QS = - B*(\Delta^-1)*B^t
       DO jt = 1, n_tiles_tot

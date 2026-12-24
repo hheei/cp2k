@@ -20,7 +20,8 @@ MODULE ps_implicit_types
                                               dielectric_type
    USE dirichlet_bc_types,              ONLY: dbc_release,&
                                               dirichlet_bc_p_type
-   USE kinds,                           ONLY: dp
+   USE kinds,                           ONLY: dp,&
+                                              int_8
    USE pw_pool_types,                   ONLY: pw_pool_type
    USE pw_types,                        ONLY: pw_r3d_rs_type
 #include "../base/base_uses.f90"
@@ -51,6 +52,16 @@ MODULE ps_implicit_types
       COMPLEX(dp), DIMENSION(:), ALLOCATABLE :: val
    END TYPE gspace_sparse_type
 
+   ! Real-space B^t stored in contiguous CSR format (exact nonzeros: 12*nnz + 8*(n_rows+1) bytes)
+   TYPE :: rspace_sparse_type
+      INTEGER                                :: n_rows = 0
+      INTEGER                                :: n_cols = 0
+      INTEGER(KIND=int_8), DIMENSION(:), &
+         ALLOCATABLE                         :: row_ptr
+      INTEGER, DIMENSION(:), ALLOCATABLE     :: col_idx
+      REAL(dp), DIMENSION(:), ALLOCATABLE    :: val
+   END TYPE rspace_sparse_type
+
    TYPE :: ps_implicit_type
       LOGICAL                           :: do_dbc_cube = .FALSE.
       TYPE(dielectric_type), POINTER    :: dielectric => NULL()
@@ -66,9 +77,9 @@ MODULE ps_implicit_types
          DIMENSION(:), ALLOCATABLE      :: contacts
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: QS
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Rinv
-      REAL(dp), DIMENSION(:, :), ALLOCATABLE :: Bt
+      TYPE(rspace_sparse_type)          :: Bt_rs = rspace_sparse_type()
       REAL(dp), DIMENSION(:, :), ALLOCATABLE :: QAinvxBt ! \Delta^-1 B^t, in vacuum only
-      ! B^t for every tile in G space, instead of Bt and QAinvxBt, and the last \lambda
+      ! B^t for every tile in G space, instead of Bt_rs and QAinvxBt, and the last \lambda
       TYPE(gspace_sparse_type), DIMENSION(:), ALLOCATABLE :: Bt_gs
       REAL(dp), DIMENSION(:), ALLOCATABLE :: lambda
       REAL(dp), DIMENSION(:), ALLOCATABLE :: v_D
@@ -77,7 +88,7 @@ MODULE ps_implicit_types
       REAL(dp), DIMENSION(:), ALLOCATABLE :: phase
    END TYPE ps_implicit_type
 
-   PUBLIC ps_implicit_type, ps_implicit_parameters, gspace_sparse_type
+   PUBLIC ps_implicit_type, ps_implicit_parameters, gspace_sparse_type, rspace_sparse_type
    PUBLIC ps_implicit_release
 
 CONTAINS
@@ -139,13 +150,20 @@ CONTAINS
          END IF
 
          IF (ALLOCATED(ps_implicit_env%initial_lambda)) DEALLOCATE (ps_implicit_env%initial_lambda)
-         IF (ALLOCATED(ps_implicit_env%Bt)) DEALLOCATE (ps_implicit_env%Bt)
-         DEALLOCATE (ps_implicit_env%QS)
-         DEALLOCATE (ps_implicit_env%Rinv)
-         DEALLOCATE (ps_implicit_env%v_D)
-         DEALLOCATE (ps_implicit_env%osc_frac)
-         DEALLOCATE (ps_implicit_env%frequency)
-         DEALLOCATE (ps_implicit_env%phase)
+         IF (ALLOCATED(ps_implicit_env%Bt_rs%row_ptr)) DEALLOCATE (ps_implicit_env%Bt_rs%row_ptr)
+         IF (ALLOCATED(ps_implicit_env%Bt_rs%col_idx)) DEALLOCATE (ps_implicit_env%Bt_rs%col_idx)
+         IF (ALLOCATED(ps_implicit_env%Bt_rs%val)) DEALLOCATE (ps_implicit_env%Bt_rs%val)
+         ps_implicit_env%Bt_rs%n_rows = 0
+         ps_implicit_env%Bt_rs%n_cols = 0
+         IF (ALLOCATED(ps_implicit_env%QAinvxBt)) DEALLOCATE (ps_implicit_env%QAinvxBt)
+         IF (ALLOCATED(ps_implicit_env%Bt_gs)) DEALLOCATE (ps_implicit_env%Bt_gs)
+         IF (ALLOCATED(ps_implicit_env%lambda)) DEALLOCATE (ps_implicit_env%lambda)
+         IF (ALLOCATED(ps_implicit_env%QS)) DEALLOCATE (ps_implicit_env%QS)
+         IF (ALLOCATED(ps_implicit_env%Rinv)) DEALLOCATE (ps_implicit_env%Rinv)
+         IF (ALLOCATED(ps_implicit_env%v_D)) DEALLOCATE (ps_implicit_env%v_D)
+         IF (ALLOCATED(ps_implicit_env%osc_frac)) DEALLOCATE (ps_implicit_env%osc_frac)
+         IF (ALLOCATED(ps_implicit_env%frequency)) DEALLOCATE (ps_implicit_env%frequency)
+         IF (ALLOCATED(ps_implicit_env%phase)) DEALLOCATE (ps_implicit_env%phase)
 
          CALL dielectric_release(ps_implicit_env%dielectric, pw_pool)
          boundary_condition = ps_implicit_params%boundary_condition
