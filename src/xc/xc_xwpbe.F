@@ -272,7 +272,7 @@ CONTAINS
          sx_eff = sx
       END IF
 
-!$OMP     DO SCHEDULE(DYNAMIC, 1024)
+!$OMP     DO SCHEDULE(DYNAMIC, 128)
 
       DO ip = 1, npoints
          my_rho = MAX(rho(ip), 0.0_dp)
@@ -2649,7 +2649,7 @@ CONTAINS
          sx_eff = sx
       END IF
 
-!$OMP     DO SCHEDULE(DYNAMIC, 1024)
+!$OMP     DO SCHEDULE(DYNAMIC, 128)
 
       DO ip = 1, npoints
          ! According to spin-scaling relation, we need twice the density and its gradient
